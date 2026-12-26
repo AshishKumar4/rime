@@ -41,15 +41,23 @@
 // Sets `condition` to the word at `flag`.
 .visible .entry rime_test(
     .param .u64 condition,
-    .param .u64 flag
+    .param .u64 flag,
+    .param .u64 stop
 )
 {
-    .reg .b64 %h, %f;
-    .reg .b32 %v;
+    .reg .b64 %h, %f, %stop;
+    .reg .b32 %v, %cancel;
+    .reg .pred %check;
     ld.param.u64 %h, [condition];
     ld.param.u64 %f, [flag];
     cvta.to.global.u64 %f, %f;
     ld.global.u32 %v, [%f];
+    // An aborted all-reduce may leave the previous nonzero word in place.
+    ld.param.u64 %stop, [stop];
+    setp.ne.u64 %check, %stop, 0;
+    @%check ld.acquire.sys.global.u32 %cancel, [%stop];
+    @%check setp.ne.u32 %check, %cancel, 0;
+    @%check mov.u32 %v, 0;
     {
         .param .b64 a0;
         .param .b32 a1;

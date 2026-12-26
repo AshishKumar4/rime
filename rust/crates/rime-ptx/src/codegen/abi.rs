@@ -80,14 +80,14 @@ pub struct FormalTmaExpectation {
 }
 
 /// Derives the exact `FormalTmaExpectation` matching `derive_tma_{2d,3d}_plan_with_swizzle`
-/// so launch-time TMA descriptor checks verify copy box, encoding, element stride, swizzle,
-/// interleave, and OOB fill directly against what the emitted PTX expects.
-pub fn derive_expected_tma_spec(
+/// for an explicit `TmaDataType` (used for both `TmaInput` and `TmaOutput` descriptors such as
+/// F32/BF16/F16/FP8 TMA stores).
+pub fn derive_expected_tma_spec_with_dtype(
     param_index: u8,
     rank: u8,
     outer_box: u32,
     inner_box: u32,
-    mma_dtype: MmaDType,
+    data_type: TmaDataType,
     swizzle: SwizzleMode,
 ) -> Result<FormalTmaExpectation, String> {
     if rank != 2 && rank != 3 {
@@ -99,14 +99,9 @@ pub fn derive_expected_tma_spec(
             crate::codegen::tma::TMA_MAX_BOX_DIM
         ));
     }
-    if mma_dtype.is_block_scaled_fp4() && !inner_box.is_multiple_of(2) {
-        return Err(format!("sub-byte FP4 TMA inner_box {inner_box} for param #{param_index} must be even"));
-    }
-    let data_type = mma_dtype_to_tma_dtype(mma_dtype);
     let swz = swizzle_mode_to_tma_swizzle(swizzle);
-    let req_inner_box = crate::codegen::tma::tma_physical_inner_elems(mma_dtype, inner_box);
     let (eff_inner_box, _subtiles, eff_swz) =
-        select_inner_box_swizzle_with_override(req_inner_box, data_type, Some(swz))
+        select_inner_box_swizzle_with_override(inner_box, data_type, Some(swz))
             .map_err(|e| format!("failed to derive FormalTmaExpectation for param #{param_index}: {e:?}"))?;
     Ok(FormalTmaExpectation {
         param_index,
@@ -118,6 +113,25 @@ pub fn derive_expected_tma_spec(
         interleave: TmaInterleave::None,
         oob_fill: TmaOobFill::Zero,
     })
+}
+
+/// Derives the exact `FormalTmaExpectation` matching `derive_tma_{2d,3d}_plan_with_swizzle`
+/// so launch-time TMA descriptor checks verify copy box, encoding, element stride, swizzle,
+/// interleave, and OOB fill directly against what the emitted PTX expects.
+pub fn derive_expected_tma_spec(
+    param_index: u8,
+    rank: u8,
+    outer_box: u32,
+    inner_box: u32,
+    mma_dtype: MmaDType,
+    swizzle: SwizzleMode,
+) -> Result<FormalTmaExpectation, String> {
+    if mma_dtype.is_block_scaled_fp4() && !inner_box.is_multiple_of(2) {
+        return Err(format!("sub-byte FP4 TMA inner_box {inner_box} for param #{param_index} must be even"));
+    }
+    let data_type = mma_dtype_to_tma_dtype(mma_dtype);
+    let req_inner_box = crate::codegen::tma::tma_physical_inner_elems(mma_dtype, inner_box);
+    derive_expected_tma_spec_with_dtype(param_index, rank, outer_box, req_inner_box, data_type, swizzle)
 }
 
 /// The map of a head's rows of `[B, S, H, D]` (rank 4): `rows` tokens of one head, `inner_box` wide, which lands in shared
@@ -366,6 +380,8 @@ pub enum DimConstraint {
     MulDivArgDim { arg: u8, dim: u8, mul: u16, div: u16 },
     EqRetDim { ret: u8, dim: u8 },
     AtLeast(u32),
+    /// Exact `val >= min && val % mul == 0` (e.g., grouped router `E >= G * min_per_group` with `E % G == 0`).
+    AtLeastMultipleOf { min: u32, mul: u32 },
     /// Exact `val == arg[arg].dim[dim] + add` (e.g., `offsets[G + 1]` in grouped GEMM).
     AddArgDim { arg: u8, dim: u8, add: u16 },
     /// Exact `logical(arg[arg].dim[dim])` divisible by `div` and `val == logical / div`
@@ -742,6 +758,11 @@ impl FormalKernelAbi {
                             return Err("DimConstraint minimum extent must be > 0".into());
                         }
                     }
+                    DimConstraint::AtLeastMultipleOf { min, mul } => {
+                        if min == 0 || mul == 0 {
+                            return Err("DimConstraint AtLeastMultipleOf min and mul must be > 0".into());
+                        }
+                    }
                     DimConstraint::AddArgDim { arg, dim, add } => {
                         if arg >= n_args || dim >= 5 || add == 0 {
                             return Err("DimConstraint::AddArgDim out of range".into());
@@ -870,6 +891,11 @@ fn encode_dim_constraint(out: &mut Vec<u8>, dc: DimConstraint) {
         DimConstraint::AtLeast(min) => {
             out.push(9);
             out.extend_from_slice(&min.to_le_bytes());
+        }
+        DimConstraint::AtLeastMultipleOf { min, mul } => {
+            out.push(17);
+            out.extend_from_slice(&min.to_le_bytes());
+            out.extend_from_slice(&mul.to_le_bytes());
         }
         DimConstraint::AddArgDim { arg, dim, add } => {
             out.push(10);
@@ -1259,6 +1285,10 @@ impl<'a> AbiCursor<'a> {
                 dim: self.read_u8()?,
                 div: self.read_u16()?,
                 mul: self.read_u16()?,
+            }),
+            17 => Ok(DimConstraint::AtLeastMultipleOf {
+                min: self.read_u32()?,
+                mul: self.read_u32()?,
             }),
             tag => Err(format!("unknown DimConstraint tag {tag}")),
         }
@@ -1861,6 +1891,9 @@ fn dim_rule_holds(
         DimConstraint::AnyPos => extent > 0,
         DimConstraint::Fixed(c) => extent == c,
         DimConstraint::AtLeast(min) => extent >= min as u64,
+        DimConstraint::AtLeastMultipleOf { min, mul } => {
+            extent >= min as u64 && positive_multiple(Some(extent), mul as u64)
+        }
         DimConstraint::MultipleOf(m) => positive_multiple(Some(extent), m as u64),
         DimConstraint::LogicalMultipleOf(m) => {
             positive_multiple(extent.checked_mul(pack), m as u64)
@@ -2620,6 +2653,7 @@ mod tests {
                 split_grads: false,
             },
             kv_head_major_pages: false,
+            has_spans: false,
         };
         let emitted = emit_flash_decode_split_kv_ptx(spec).expect("non-paged decode");
         assert_eq!(emitted.formal_abi.scalar_rules[9], ScalarParamRule::Fixed(0));

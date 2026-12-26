@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use rime_canon::framing::to_hex;
 use rime_graph::{Access, AccessKind, Memory, Plan};
-use rime_ptx::codegen::loops::resident_threads;
+use rime_ptx::codegen::loops::Parallelism;
 use rime_xla::wire::DeviceTarget;
 
 use crate::Error;
@@ -272,12 +272,12 @@ pub(crate) fn finish(
         let refused = BTreeSet::new();
         let hosted = &hosted;
         let facts = rime_xla::loops::facts(device).map_err(|why| Error::unimplemented(why.to_string()))?;
-        let threads = resident_threads(&facts);
+        let parallel = Parallelism::of(&facts).map_err(|why| Error::internal(format!("loop target: {why:?}")))?;
         let viewable = &viewable;
         let updated = HashMap::new();
         let program = &mut local.program;
         let constants = crate::flat::constants(program);
-        let mut fuser = Fuser { program, threads, views, constants, viewable, updated, refused, hosted };
+        let mut fuser = Fuser { program, parallel, views, constants, viewable, updated, refused, hosted };
         main = fuser.frame(main);
         if !fuser.refused.is_empty() {
             let refused: Vec<String> = without.into_iter().chain(fuser.refused).collect();
@@ -325,7 +325,10 @@ impl Placer<'_> {
 
     fn workspace(&mut self, shape: &Shape) -> usize {
         let bytes = shape.bytes() as u64;
-        self.add(shape, None, Memory::Workspace { bytes, least: bytes }, Space::Device)
+        // An empty tensor needs no producer to initialize its storage. A
+        // token still has an identity for the waits between its users.
+        let memory = if bytes == 0 { Memory::Elsewhere } else { Memory::Workspace { bytes, least: bytes } };
+        self.add(shape, None, memory, Space::Device)
     }
 
     /// The memory that `value` is in.
@@ -425,28 +428,21 @@ impl Placer<'_> {
     /// Whether `work` can compute `value` where `old` is: it does not read that, or only what it is about to replace.
     fn updates(&self, work: &mut Work, value: Value, old: Value) -> bool {
         let reads = self.reads(work, old);
-        let to = work.writes.iter().position(|write| *write == value).unwrap_or_default();
+        let to = work.writes.iter().position(|write| *write == value).expect("the result being placed");
         match reads[..] {
             [] => true,
             [from] if work.updates().contains(&(to, from)) => true,
-            [from] => match &mut work.doing {
-                Doing::Loops(loops) if loops.in_place.is_empty() && loops.can_update(to, from) => {
-                    loops.in_place.push((to, from));
-                    true
-                }
-                Doing::Phases(phases) => match (phases.stored(to), phases.given(from)) {
-                    (Some((phase, output)), Some((of, input))) if phase == of => {
-                        let loops = &mut phases.phases[phase];
-                        let fits = loops.in_place.is_empty() && loops.can_update(output, input);
-                        if fits {
-                            loops.in_place.push((output, input));
-                        }
-                        fits
-                    }
-                    _ => false,
-                },
-                _ => false,
-            },
+            [from] => {
+                let (loops, output, input) = match &mut work.doing {
+                    Doing::Loops(loops) => (loops.as_mut(), to, from),
+                    Doing::Phases(phases) => match (phases.stored(to), phases.given(from)) {
+                        (Some((phase, output)), Some((of, input))) if phase == of => (&mut phases.phases[phase], output, input),
+                        _ => return false,
+                    },
+                    _ => return false,
+                };
+                loops.try_update(output, input)
+            }
             _ => false,
         }
     }
@@ -741,7 +737,6 @@ impl Placer<'_> {
             tensor: *tensor,
             kind: AccessKind::Write { reads: false, all: true },
         }));
-        found.retain(|access| self.tensors[access.tensor].shape.bytes() > 0);
         found
     }
 

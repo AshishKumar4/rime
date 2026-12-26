@@ -54,7 +54,7 @@ pub(crate) enum Global {
 /// Where a tensor map's elements lie in its buffer (`TmaTiledSpec`): `dims` elements along each dimension, innermost
 /// first, each step along dimension `i > 0` `strides[i - 1]` bytes on, a copy taking a box of `boxes` elements at
 /// coordinates whose elements past `dims` it fills rather than reads.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MapGeometry {
     pub(crate) buffer: usize,
     pub(crate) rank: usize,
@@ -204,13 +204,12 @@ impl Tally {
         *self.work.macs.entry(bits).or_default() += macs;
     }
 
-    /// A tensor copy through map `param` of the box at `coords`, innermost first, which brings `box_bytes` to shared
-    /// memory: each of its rows within the map's dimensions is read.
-    /// A TMA box of the map of parameter `param` at `coords`: loaded (`Global::Copy`), or added into (`Global::Atomic`).
+    /// A TMA box of the map of parameter `param` at `coords`: loaded (`Global::Copy`), stored
+    /// (`Global::Store`), or added into (`Global::Atomic`).
     pub(crate) fn tensor_copy(&mut self, param: usize, coords: &[i64], box_bytes: u64, how: Global) -> Result<(), String> {
         self.work.shared_bytes += box_bytes;
         let map = self.maps.get(&param).ok_or_else(|| format!("parameter {param} is no tensor map the launch knows"))?;
-        let map = map.clone();
+        let map = *map;
         // The row's elements within the innermost dimension.
         let first = coords[0].max(0);
         let last = (coords[0] + i64::from(map.boxes[0])).min(map.dims[0] as i64);

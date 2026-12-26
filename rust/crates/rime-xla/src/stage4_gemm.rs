@@ -2764,7 +2764,8 @@ mod tests {
             false,
         );
         assert!(h100_swiglu.entry_symbol.contains("swiglu"));
-        assert_eq!(h100_swiglu.tma_descriptors.len(), 2);
+        assert_eq!(h100_swiglu.tma_descriptors.len(), 3);
+        assert!(h100_swiglu.tma_descriptors[2].is_result);
 
         // 3. A100 BF16 GEMM: compare in-place accumulation (`output_aliases = [ret 0 -> op 2]`)
         //    against out-of-place accumulation (`output_aliases = []`), both with zero TMA.

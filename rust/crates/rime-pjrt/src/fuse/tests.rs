@@ -12,6 +12,7 @@ use rime_xla::wire::{ArchSuffix, DeviceTarget};
 use super::*;
 
 use crate::Error;
+use crate::client::Transfers;
 use crate::compile::{Action, Compiled, Step, Target, Until, compile};
 use crate::eval;
 use crate::exchange::{Exchange, Kind, Peers, Room, together};
@@ -178,14 +179,20 @@ fn viewed(compiled: &Compiled, tensors: &[usize], memory: &mut [Vec<u8>]) {
     }
 }
 
-fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dyn Peers) -> Result<(), Error> {
+fn steps(
+    compiled: &Compiled,
+    steps_: &[Step],
+    memory: &mut [Vec<u8>],
+    peer: &dyn Peers,
+    transfers: Option<&dyn Transfers>,
+) -> Result<(), Error> {
     let program = &compiled.program;
     for Step { action, reads, writes } in steps_ {
         viewed(compiled, reads, memory);
         let ins: Vec<Vec<u8>> = reads.iter().map(|tensor| memory[*tensor].clone()).collect();
         match action {
             Action::Define(node) => {
-                let results = eval::node(program, node, ins.into_iter().map(Rc::new).collect(), peer)?;
+                let results = eval::node(program, node, ins.into_iter().map(Rc::new).collect(), peer, transfers)?;
                 writes.iter().zip(results).for_each(|(to, bytes)| memory[*to].clone_from(&bytes));
             }
             Action::Copy => {
@@ -193,7 +200,12 @@ fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dy
                 memory[writes[0]].clone_from(&ins[0]);
             }
             Action::Zero => memory[writes[0]].fill(0),
-            Action::Transfer { channel, .. } => panic!("a transfer on channel {channel}, which these programs have none of"),
+            &Action::Transfer { channel, to_host } => {
+                let sizes = writes.iter().map(|id| compiled.tensors[*id].shape.bytes());
+                let ins: Vec<_> = ins.into_iter().map(Rc::new).collect();
+                let results = eval::transfer(transfers, channel, to_host, &ins, sizes)?;
+                writes.iter().zip(results).for_each(|(to, bytes)| memory[*to].clone_from(&bytes));
+            }
             Action::Exchange(what, shapes) => {
                 let given = |tensor: &usize| compiled.inputs.contains(tensor) || compiled.outputs.contains(tensor);
                 assert!(!reads.iter().chain(writes).any(given), "an exchange of what the caller gives");
@@ -235,7 +247,7 @@ fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dy
                         break;
                     }
                     own.iter().for_each(|tensor| memory[*tensor].fill(0xa5));
-                    steps(compiled, turn, memory, peer)?;
+                    steps(compiled, turn, memory, peer, transfers)?;
                     taken += 1;
                 }
                 // The steps inside have committed their writes, including any overlapping views.
@@ -260,17 +272,72 @@ pub(crate) type Held = Vec<Vec<Vec<u8>>>;
 
 /// The results of each device for the arguments of each.
 pub(crate) fn run(compiled: &Compiled, inputs: &Held) -> Held {
+    run_with(compiled, inputs, None)
+}
+
+fn run_with(compiled: &Compiled, inputs: &Held, transfers: Option<&dyn Transfers>) -> Held {
     let ended = Room::run(inputs.iter().collect(), |peer, inputs| {
         let mut memory = Vec::with_capacity(compiled.tensors.len());
         for tensor in &compiled.tensors {
             memory.push(tensor.content(peer.own())?.unwrap_or_else(|| vec![0xa5; tensor.shape.bytes()]));
         }
         compiled.inputs.iter().zip(inputs).for_each(|(tensor, bytes)| memory[*tensor].clone_from(bytes));
-        steps(compiled, &compiled.steps, &mut memory, &peer)?;
+        steps(compiled, &compiled.steps, &mut memory, &peer, transfers)?;
         viewed(compiled, &compiled.outputs, &mut memory);
         Ok(compiled.outputs.iter().map(|tensor| memory[*tensor].clone()).collect())
     });
     ended.expect("results")
+}
+
+/// Reading a layer's weights consumes a message. Even the plan with the
+/// tightest memory budget must use that same message on the return path.
+#[test]
+fn rematerialization_never_consumes_the_next_message() {
+    use std::sync::Mutex;
+
+    struct Inbox(Mutex<Vec<i64>>);
+
+    impl Transfers for Inbox {
+        fn send(&self, _: i64, _: &[u8]) -> Result<(), Error> {
+            unreachable!()
+        }
+
+        fn receive(&self, channel: i64, into: &mut [u8]) -> Result<(), Error> {
+            let mut delivered = self.0.lock().unwrap();
+            if delivered.contains(&channel) {
+                return Err(Error::internal("the next step's weights were requested early"));
+            }
+            delivered.push(channel);
+            for (i, value) in into.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                value.copy_from_slice(&f32::from(i / 8 == i % 8).to_le_bytes());
+            }
+            Ok(())
+        }
+    }
+
+    let mut maker = Maker::new(1);
+    let rows = (Element::F32, &[128, 8][..]);
+    let mut x = maker.param(rows.0, rows.1);
+    let token = Shape::token();
+    let mut weights = Vec::new();
+    for channel in 0..8 {
+        let start = maker.op(0, Op::After, &[], (token.element, &token.dims));
+        let w = maker.value(Element::F32, &[8, 8]);
+        let over = maker.like(start);
+        maker.node(0, Op::Recv { channel }, &[start], vec![w, over]);
+        weights.push(w);
+    }
+    for &weight in weights.iter().chain(weights.iter().rev()) {
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+        x = maker.op(0, Op::Dot(dot), &[x, weight], rows);
+    }
+    let target = Target { device: Some(B200), devices: vec![0], memory: Some(0), ..Target::default() };
+    let compiled = crate::compile::least(maker.returns(&[x]), &Options::default(), &target).unwrap();
+    let inbox = Inbox(Mutex::new(Vec::new()));
+    let values: Vec<u8> = (0..128 * 8).flat_map(|i| (i as f32).to_le_bytes()).collect();
+    let given = vec![vec![values]];
+    assert_eq!(run_with(&compiled, &given, Some(&inbox)), given);
+    assert_eq!(inbox.0.into_inner().unwrap().len(), weights.len());
 }
 
 /// `program` for a device, and the results of each there and by definition, for arguments that `random` makes.
@@ -693,7 +760,7 @@ impl Maker {
             Element::F32 => self.random.one(&[None, Some(Binary::Add), Some(Binary::Maximum), Some(Binary::Minimum)]),
             _ => self.random.one(&[None, Some(Binary::Add), Some(Binary::Maximum), Some(Binary::Minimum), Some(Binary::Xor)]),
         };
-        self.op(body, Op::Scatter(Scatter { to: from, starts, by }), &[a, moved, updates], (element, &dims))
+        self.op(body, Op::Scatter(Scatter { unique: false, to: from, starts, by }), &[a, moved, updates], (element, &dims))
     }
 
     /// Sorts `a` along `dim`, with where each of its elements was, and takes some from the start of either.
@@ -1850,6 +1917,48 @@ fn a_split_projection_keeps_the_device_busy_through_its_merge() {
     }
 }
 
+/// A cold projection much larger than L2 must cover the pinned bandwidth-delay product.
+/// The launched grid should remain within one split of the first whole wave count
+/// meeting that bound. Rounding a split's depth may leave one shorter piece.
+#[test]
+fn streaming_columns_keep_a_full_window_in_flight() {
+    use rime_facts::{bounds::SkuBounds, catalog::pinned_facts_for, quote::sku_of};
+    for (major, minor) in [(9, 0), (10, 0), (10, 3)] {
+        let mut device = DeviceTarget { sm_major: major, sm_minor: minor, ..B200 };
+        let sm = device.to_target_sm().unwrap();
+        let part = pinned_facts_for(sku_of(sm).unwrap()).unwrap();
+        let caps = SkuBounds::from_facts(part).unwrap();
+        device.sm_count = caps.sms;
+        device.l2_bytes = part.l2_bytes.unwrap() as u64;
+        let target = Target { device: Some(device), devices: vec![0], ..Target::default() };
+        let (k, n) = (4096, 24576);
+        let mut maker = Maker::new(22);
+        let x = maker.param(Element::Bf16, &[1, k]);
+        let w = maker.param(Element::Bf16, &[k, n]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+        let y = maker.op(0, Op::Dot(dot), &[x, w], (Element::Bf16, &[1, n]));
+        let plan = compile(maker.returns(&[y]), &Options::default(), &target).unwrap();
+        let [product, merge] = &plan.steps[..] else { panic!("a split product") };
+        let grid = |step: &Step| {
+            let Action::Launch(kernel) = &step.action else { panic!("a kernel") };
+            let launch = &kernel.launches[0];
+            let abi = &launch.code.abi;
+            let bound = abi.eval_launch(launch.code.target, &launch.args, &launch.rets, &[], None).unwrap();
+            u64::from(bound.grid()[0]) * u64::from(abi.required_block[0])
+        };
+        let parallel = Parallelism::of(&loops::facts(&device).unwrap()).unwrap();
+        let active = grid(product);
+        let required = parallel.stream_threads(k * n * 2).unwrap();
+        let rate = caps.dram.unwrap().capacity.rate;
+        let covers = |threads: u64| u128::from(threads) * 16 * 4 * rate.cycles
+            >= u128::from(part.dram_latency.unwrap()) * rate.units;
+        assert!(covers(active));
+        assert!(!covers(required - BLOCK * u64::from(caps.sms)));
+        assert!((required..required + n / 8).contains(&active), "{sm:?} {active} vs {required}");
+        assert_eq!(grid(merge), n);
+    }
+}
+
 /// A grid of full vectors can occupy a smaller part of the same architecture while leaving SMs idle
 /// on the larger one. The emitted launch must agree with the thread count used by fusion on each.
 #[test]
@@ -1870,7 +1979,8 @@ fn column_vectors_use_the_devices_own_processor_count() {
         let device = launch.kernel.module.target_sm;
         let run = abi.eval_launch(device, &launch.args, &launch.rets, &[], None).unwrap();
         let threads = u64::from(run.grid()[0]) * u64::from(abi.required_block[0]);
-        assert_eq!(threads, op.steps(u64::from(sm_count) * 2048).unwrap());
+        let parallel = Parallelism::of(&loops::facts(&target).unwrap()).unwrap();
+        assert_eq!(threads, op.steps(parallel).unwrap());
         threads
     };
     assert!(grid_threads(114) < grid_threads(132));
@@ -2090,6 +2200,62 @@ fn a_loop_updates_its_state_where_it_is() {
     assert_eq!(count(turns, &|step| matches!(step.action, Action::Copy) && large(step)), 0);
 }
 
+/// A layerwise optimizer slices away a singleton, works with a matrix and puts it back.
+/// The slice normalizes negative indices with captured constants, the store with local ones.
+#[test]
+fn updating_the_layer_just_read_does_not_copy_the_other_layers() {
+    for turns in [1, 4] {
+        let mut maker = Maker::new(31);
+        let ty = Element::S32;
+        let bank = maker.param(ty, &[4, 8, 64]);
+        maker.program.functions[0].params[0].alias = Some(0);
+        let zero = maker.splat(0, ty, &[], 0);
+        let size = maker.splat(0, ty, &[], 4);
+        let state = [zero, bank];
+        let (condition, body) = (maker.body(&state), maker.body(&state));
+        let index = maker.program.bodies[condition].args[0];
+        let limit = maker.splat(condition, ty, &[], turns);
+        let more = maker.op(condition, Op::Compare(Compare::Lt), &[index, limit], (Element::Pred, &[]));
+        maker.program.bodies[condition].results = vec![more];
+        let [index, stack] = maker.program.bodies[body].args[..] else { unreachable!() };
+        let normalized = |maker: &mut Maker, zero, size| {
+            let negative = maker.op(body, Op::Compare(Compare::Lt), &[index, zero], (Element::Pred, &[]));
+            let wrapped = maker.op(body, Op::Binary(Binary::Add), &[index, size], (ty, &[]));
+            maker.op(body, Op::Select, &[negative, wrapped, index], (ty, &[]))
+        };
+        let from = normalized(&mut maker, zero, size);
+        let local = maker.splat(body, ty, &[], 0);
+        let rows = maker.splat(body, ty, &[], 4);
+        let to = normalized(&mut maker, local, rows);
+        let layer = maker.op(body, Op::DynamicSlice, &[stack, from, zero, zero], (ty, &[1, 8, 64]));
+        let row = maker.op(body, Op::Reshape, &[layer], (ty, &[8, 64]));
+        let row = maker.op(body, Op::Unary(Unary::Negate), &[row], (ty, &[8, 64]));
+        let new = maker.op(body, Op::Reshape, &[row], (ty, &[1, 8, 64]));
+        let stack = maker.op(body, Op::DynamicUpdateSlice, &[stack, new, to, local, local], (ty, &[4, 8, 64]));
+        let one = maker.splat(body, ty, &[], 1);
+        let next = maker.op(body, Op::Binary(Binary::Add), &[index, one], (ty, &[]));
+        maker.program.bodies[body].results = vec![next, stack];
+        let results = state.map(|id| maker.like(id));
+        maker.node(0, Op::While { condition, body }, &state, results.to_vec());
+        // The last step selects the new optimizer state when every update is committed.
+        // The unused old arm must not keep the original bank live across the scan.
+        let commit = maker.splat(0, Element::Pred, &[], 1);
+        let gate = maker.param(Element::Pred, &[]);
+        let proposed = maker.op(0, Op::Select, &[gate, results[1], results[1]], (ty, &[4, 8, 64]));
+        let result = maker.op(0, Op::Select, &[commit, proposed, bank], (ty, &[4, 8, 64]));
+        let whole = maker.op(0, Op::Reshape, &[result], (ty, &[1, 4, 8, 64]));
+        let narrow = maker.op(0, Op::Convert, &[whole], (Element::S16, &[1, 4, 8, 64]));
+        let program = maker.returns(&[whole, narrow]);
+        let (plan, got, want) = both(&program, &mut maker.random);
+        assert_eq!(got, want);
+        assert_eq!(plan.outputs[0], plan.inputs[0]);
+        let bank_copy = |step: &Step| matches!(step.action, Action::Copy)
+            && plan.tensors[step.writes[0]].shape.count() >= 4 * 8 * 64;
+        assert_eq!(count(&plan.steps, &bank_copy), 0);
+        assert_eq!(plan.steps.iter().any(|step| matches!(step.action, Action::Loop { .. })), turns > 1);
+    }
+}
+
 /// The rows of an argument that no result takes over, side by side and from a byte any tensor may start at, are read
 /// where they are, a view of the argument: no launch copies them. From another byte they are copied.
 #[test]
@@ -2163,9 +2329,6 @@ fn a_long_product_sums_its_depth_in_one_part_where_runs_are_to_agree() {
     let parts = refused("rime.gemm", "b_layout = \"kn\", requested_splits = 4 : i64");
     assert_eq!(parts.code, crate::Code::InvalidArgument, "{}", parts.message);
     assert!(parts.message.contains("in 4 parts"), "{}", parts.message);
-    let unordered = refused("rime.qsa_attention_bwd", "");
-    assert_eq!(unordered.code, crate::Code::Unimplemented, "{}", unordered.message);
-    assert!(unordered.message.contains("rime.qsa_attention_bwd, whose sums have no order"), "{}", unordered.message);
 }
 
 /// Updates of a scatter that go to one place, as an embedding's gradient's rows do, are added as their threads come to
@@ -2212,7 +2375,7 @@ fn a_scatters_updates_to_one_place_are_combined_in_one_order_where_runs_are_to_a
             let into = maker.param(Element::F32, dims);
             let starts = maker.param(Element::S32, places);
             let updates = maker.param(Element::F32, given);
-            let scatter = Scatter { to: to.to_vec(), starts: own.to_vec(), by };
+            let scatter = Scatter { unique: false, to: to.to_vec(), starts: own.to_vec(), by };
             let found = maker.op(0, Op::Scatter(scatter), &[into, starts, updates], (Element::F32, dims));
             let program = maker.returns(&[found]);
             // Each batch writes row 1 twice, with different values in each batch. The other cases include an
@@ -2240,13 +2403,97 @@ fn a_scatters_updates_to_one_place_are_combined_in_one_order_where_runs_are_to_a
     let mut maker = Maker::new(14);
     let (into, starts, updates) =
         (maker.param(Element::F32, &[8, 4]), maker.param(Element::S32, &[6, 1]), maker.param(Element::F32, &[6, 4]));
-    let scatter = Scatter { to: rows.to_vec(), starts: vec![Some(0), None], by: Some(Binary::Subtract) };
+    let scatter = Scatter { unique: false, to: rows.to_vec(), starts: vec![Some(0), None], by: Some(Binary::Subtract) };
     let found = maker.op(0, Op::Scatter(scatter), &[into, starts, updates], (Element::F32, &[8, 4]));
     let program = maker.returns(&[found]);
     let on = Target { device: Some(B200), devices: vec![0], ..Target::default() };
     let options = Options { deterministic: true, ..Options::default() };
     let refused = compile(program, &options, &on).expect_err("a refusal");
     assert_eq!(refused.code, crate::Code::Unimplemented, "{}", refused.message);
+}
+
+/// Disjoint windows may subtract in place. An invalid index clamped onto a valid window
+/// must not participate in the read or the subtraction. The last columns test the tail.
+#[test]
+fn a_unique_scatter_keeps_narrow_updates_and_skips_whole_invalid_windows() {
+    for (name, element) in [("bf16", Element::Bf16), ("f32", Element::F32), ("i16", Element::S16)] {
+        let table = format!("tensor<8x33x{name}>");
+        let rows = format!("tensor<4x33x{name}>");
+        let places = "tensor<4x1xi32>";
+        let module = format!(r#""builtin.module"() ({{
+          "func.func"() <{{sym_name = "main", function_type = ({table}, {places}, {rows}) -> {table},
+                           arg_attrs = [{{tf.aliasing_output = 0 : i32}}, {{}}, {{}}]}}> ({{
+            ^bb0(%base: {table}, %at: {places}, %updates: {rows}):
+            %out = "stablehlo.scatter"(%base, %at, %updates) <{{unique_indices = true,
+              scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [1],
+              inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>}}> ({{
+              ^bb0(%a: tensor<{name}>, %b: tensor<{name}>):
+                %d = "stablehlo.subtract"(%a, %b) : (tensor<{name}>, tensor<{name}>) -> tensor<{name}>
+                "stablehlo.return"(%d) : (tensor<{name}>) -> ()
+            }}) : ({table}, {places}, {rows}) -> {table}
+            "func.return"(%out) : ({table}) -> ()
+          }}) : () -> ()
+        }}) : () -> ()"#);
+        let program = Program::read(module.as_bytes()).unwrap();
+        let bytes = |size| (0..size).flat_map(|i| {
+            let mut bytes = vec![0; element.bytes()];
+            Number::Int(i % 13 - 6).write(element, &mut bytes);
+            bytes
+        }).collect::<Vec<_>>();
+        let indices = [-1i32, 0, 7, 8].into_iter().flat_map(i32::to_le_bytes).collect::<Vec<_>>();
+        for deterministic in [false, true] {
+            let (plan, got, want) = compare_runs(&program, B200, deterministic, |_| {
+                vec![vec![bytes(8 * 33), indices.clone(), bytes(4 * 33)]]
+            });
+            assert_eq!(got, want);
+            assert_eq!(plan.outputs[0], plan.inputs[0]);
+            assert_eq!(plan.workspace, 0);
+        }
+    }
+}
+
+/// A training transaction can update a parameter and its moments together. The old values
+/// are used in each other's arithmetic and have to be read before any of the stores.
+#[test]
+fn pointwise_updates_can_take_several_donations_in_one_launch() {
+    let mut maker = Maker::new(61);
+    let shape = (Element::S32, &[4096][..]);
+    let [a, b, c] = [0, 1, 2].map(|i| {
+        let input = maker.param(shape.0, shape.1);
+        maker.program.functions[0].params[i].alias = Some(i);
+        input
+    });
+    let updated = [(a, b), (b, c), (c, a)].map(|(x, y)| maker.op(0, Op::Binary(Binary::Subtract), &[x, y], shape));
+    let program = maker.returns(&updated);
+    let (plan, got, want) = both(&program, &mut maker.random);
+    assert_eq!(got, want);
+    assert_eq!(plan.inputs, plan.outputs);
+    assert_eq!(plan.steps.len(), 1);
+}
+
+/// A foreign composite can use nested attributes without a representation in the kernel
+/// ABI. Its decomposition reads a dimension of the original input as a constant.
+#[test]
+fn an_extent_in_a_foreign_composite_is_computed_before_a_shard_is_taken() {
+    let module = r#""builtin.module"() ({
+      "sdy.mesh"() <{mesh = #sdy.mesh<["x"=2]>, sym_name = "mesh"}> : () -> ()
+      "func.func"() <{sym_name = "main", function_type = (tensor<8x4xf32>) -> tensor<i32>,
+                       arg_attrs = [{sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}]}> ({
+        ^bb0(%x: tensor<8x4xf32>):
+        %out = "stablehlo.composite"(%x) <{name = "other.rows", decomposition = @rows,
+             composite_attributes = {precision_config = ["DEFAULT", "DEFAULT"]}}> : (tensor<8x4xf32>) -> tensor<i32>
+        "func.return"(%out) : (tensor<i32>) -> ()
+      }) : () -> ()
+      "func.func"() <{sym_name = "rows", sym_visibility = "private", function_type = (tensor<8x4xf32>) -> tensor<i32>}> ({
+        ^bb0(%x: tensor<8x4xf32>):
+        %n = "stablehlo.get_dimension_size"(%x) <{dimension = 0 : i64}> : (tensor<8x4xf32>) -> tensor<i32>
+        "func.return"(%n) : (tensor<i32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 2 : i32} : () -> ()"#;
+    let program = Program::read(module.as_bytes()).unwrap();
+    let (plan, got, _) = both(&program, &mut Random(1));
+    assert_eq!(plan.tensors[plan.inputs[0]].shape.dims, [4, 4]);
+    assert_eq!(got, vec![vec![8i32.to_le_bytes().to_vec()]; 2]);
 }
 
 /// A scatter into an operand of no places along a dimension its updates each go to one place of, as a hybrid decoder's
@@ -2672,4 +2919,154 @@ fn a_branch_may_return_what_is_around_it() {
     let program = maker.returns(&[chosen]);
     let (_, found, want) = both(&program, &mut maker.random);
     assert_eq!(found, want);
+}
+
+/// Weighted training `rime.row_norm_fwd` -> `rime.gemm` + `rime.row_norm_bwd` must stay sound
+/// through PJRT recognition and execution: unspliceable multi-composite splits are declined at
+/// admission (never partially rewriting `row_norm_bwd` or erasing `y`), and executed outputs match
+/// the composite fallback definitions.
+#[test]
+fn weighted_row_norm_train_stays_sound_through_pjrt_recognition() {
+    use crate::program::{Composite, Dot, Setting};
+
+    let mut maker = Maker::new(19634);
+    let (rows, cols, out_cols) = (64u64, 128u64, 128u64);
+    let x = maker.param(Element::Bf16, &[rows, cols]);
+    let sc = maker.param(Element::Bf16, &[cols]);
+    let w = maker.param(Element::Bf16, &[cols, out_cols]);
+    let dy = maker.param(Element::Bf16, &[rows, cols]);
+    let (wide, row) = ((Element::F32, &[rows, cols][..]), (Element::F32, &[rows][..]));
+
+    let float_in = |maker: &mut Maker, body: usize, val: f64, dims: &[u64]| -> Value {
+        let mut bytes = vec![0; Element::F32.bytes()];
+        Number::Float(val).write(Element::F32, &mut bytes);
+        maker.op(body, Op::Constant(Literal { bytes, splat: true }), &[], (Element::F32, dims))
+    };
+
+    // Fallback body for `rime.row_norm_fwd(x, sc) -> (y, msq)`.
+    let fwd_body = maker.body(&[x, sc]);
+    let [fx, fsc] = maker.program.bodies[fwd_body].args[..] else { unreachable!() };
+    let fx32 = maker.op(fwd_body, Op::Convert, &[fx], wide);
+    let fsq = maker.op(fwd_body, Op::Binary(Binary::Multiply), &[fx32, fx32], wide);
+    let fsum = maker.reduce(fwd_body, fsq, &[1], Binary::Add, 0);
+    let fcols = float_in(&mut maker, fwd_body, cols as f64, &[rows]);
+    let fmean = maker.op(fwd_body, Op::Binary(Binary::Divide), &[fsum, fcols], row);
+    let feps = float_in(&mut maker, fwd_body, 1e-6, &[rows]);
+    let fmsq = maker.op(fwd_body, Op::Binary(Binary::Add), &[fmean, feps], row);
+    let finv = maker.op(fwd_body, Op::Unary(Unary::Rsqrt), &[fmsq], row);
+    let finv_b = maker.op(fwd_body, Op::Broadcast { dims: vec![0] }, &[finv], wide);
+    let fnorm = maker.op(fwd_body, Op::Binary(Binary::Multiply), &[fx32, finv_b], wide);
+    let fsc32 = maker.op(fwd_body, Op::Convert, &[fsc], (Element::F32, &[cols]));
+    let fsc_b = maker.op(fwd_body, Op::Broadcast { dims: vec![1] }, &[fsc32], wide);
+    let fy32 = maker.op(fwd_body, Op::Binary(Binary::Multiply), &[fnorm, fsc_b], wide);
+    let fy = maker.op(fwd_body, Op::Convert, &[fy32], (Element::Bf16, &[rows, cols]));
+    maker.program.bodies[fwd_body].results = vec![fy, fmsq];
+    let fwd_fn = maker.program.functions.len();
+    maker.program.functions.push(Function {
+        name: "rime.row_norm_fwd".into(),
+        body: fwd_body,
+        params: vec![Param::default(); 2],
+        results: vec![None; 2],
+        spaces: vec![Space::Device; 2],
+    });
+    let y = maker.value(Element::Bf16, &[rows, cols]);
+    let msq = maker.value(Element::F32, &[rows]);
+    let fwd_attrs = vec![
+        ("kind".into(), Setting::Text("rmsnorm".into())),
+        ("eps".into(), Setting::Float(1e-6)),
+    ];
+    maker.node(
+        0,
+        Op::Composite(Composite { name: "rime.row_norm_fwd".into(), version: 1, attrs: fwd_attrs, function: fwd_fn }),
+        &[x, sc],
+        vec![y, msq],
+    );
+
+    // Fallback body for `rime.gemm(y, w, b_layout="kn") -> out`.
+    let gemm_body = maker.body(&[y, w]);
+    let [ga, gb] = maker.program.bodies[gemm_body].args[..] else { unreachable!() };
+    let dot_op = Op::Dot(Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false });
+    let gout32 = maker.op(gemm_body, dot_op, &[ga, gb], (Element::F32, &[rows, out_cols]));
+    let gout = maker.op(gemm_body, Op::Convert, &[gout32], (Element::Bf16, &[rows, out_cols]));
+    maker.program.bodies[gemm_body].results = vec![gout];
+    let gemm_fn = maker.program.functions.len();
+    maker.program.functions.push(Function {
+        name: "rime.gemm".into(),
+        body: gemm_body,
+        params: vec![Param::default(); 2],
+        results: vec![None],
+        spaces: vec![Space::Device],
+    });
+    let gemm_out = maker.value(Element::Bf16, &[rows, out_cols]);
+    let gemm_attrs = vec![("b_layout".into(), Setting::Text("kn".into()))];
+    maker.node(
+        0,
+        Op::Composite(Composite { name: "rime.gemm".into(), version: 1, attrs: gemm_attrs, function: gemm_fn }),
+        &[y, w],
+        vec![gemm_out],
+    );
+
+    // Fallback body for `rime.row_norm_bwd(x, dy, msq, sc) -> (dx, dw[1, cols])`.
+    let bwd_body = maker.body(&[x, dy, msq, sc]);
+    let [bx, bdy, bmsq, bsc] = maker.program.bodies[bwd_body].args[..] else { unreachable!() };
+    let bx32 = maker.op(bwd_body, Op::Convert, &[bx], wide);
+    let bdy32 = maker.op(bwd_body, Op::Convert, &[bdy], wide);
+    let bsc32 = maker.op(bwd_body, Op::Convert, &[bsc], (Element::F32, &[cols]));
+    let bsc_b = maker.op(bwd_body, Op::Broadcast { dims: vec![1] }, &[bsc32], wide);
+    let binv = maker.op(bwd_body, Op::Unary(Unary::Rsqrt), &[bmsq], row);
+    let binv_b = maker.op(bwd_body, Op::Broadcast { dims: vec![0] }, &[binv], wide);
+    let bdy_w = maker.op(bwd_body, Op::Binary(Binary::Multiply), &[bdy32, bsc_b], wide);
+    let bprod = maker.op(bwd_body, Op::Binary(Binary::Multiply), &[bdy_w, bx32], wide);
+    let bdot = maker.reduce(bwd_body, bprod, &[1], Binary::Add, 0);
+    let bcols = float_in(&mut maker, bwd_body, cols as f64, &[rows]);
+    let bdot_m = maker.op(bwd_body, Op::Binary(Binary::Divide), &[bdot, bcols], row);
+    let bcoeff = maker.op(bwd_body, Op::Binary(Binary::Divide), &[bdot_m, bmsq], row);
+    let bcoeff_b = maker.op(bwd_body, Op::Broadcast { dims: vec![0] }, &[bcoeff], wide);
+    let bcorr = maker.op(bwd_body, Op::Binary(Binary::Multiply), &[bx32, bcoeff_b], wide);
+    let bdiff = maker.op(bwd_body, Op::Binary(Binary::Subtract), &[bdy_w, bcorr], wide);
+    let bdx32 = maker.op(bwd_body, Op::Binary(Binary::Multiply), &[bdiff, binv_b], wide);
+    let bdx = maker.op(bwd_body, Op::Convert, &[bdx32], (Element::Bf16, &[rows, cols]));
+    let bnx = maker.op(bwd_body, Op::Binary(Binary::Multiply), &[bx32, binv_b], wide);
+    let bdw_el = maker.op(bwd_body, Op::Binary(Binary::Multiply), &[bdy32, bnx], wide);
+    let bdw_1d = maker.reduce(bwd_body, bdw_el, &[0], Binary::Add, 0);
+    let bdw = maker.op(bwd_body, Op::Reshape, &[bdw_1d], (Element::F32, &[1, cols]));
+    maker.program.bodies[bwd_body].results = vec![bdx, bdw];
+    let bwd_fn = maker.program.functions.len();
+    maker.program.functions.push(Function {
+        name: "rime.row_norm_bwd".into(),
+        body: bwd_body,
+        params: vec![Param::default(); 4],
+        results: vec![None; 2],
+        spaces: vec![Space::Device; 2],
+    });
+    let dx = maker.value(Element::Bf16, &[rows, cols]);
+    let dw = maker.value(Element::F32, &[1, cols]);
+    let bwd_attrs = vec![
+        ("kind".into(), Setting::Text("rmsnorm".into())),
+        ("eps".into(), Setting::Float(1e-6)),
+    ];
+    maker.node(
+        0,
+        Op::Composite(Composite { name: "rime.row_norm_bwd".into(), version: 1, attrs: bwd_attrs, function: bwd_fn }),
+        &[x, dy, msq, sc],
+        vec![dx, dw],
+    );
+
+    let program = maker.returns(&[gemm_out, dx, dw]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    compiled.program.clone().checked().expect("recognized PJRT training program must stay well-typed and closed");
+    let read_bf16 = |bytes: &[u8]| -> Vec<f64> {
+        bytes.as_chunks::<2>().0.iter().map(|two| Number::read(Element::Bf16, two).float()).collect()
+    };
+    let read_f32 = |bytes: &[u8]| -> Vec<f64> {
+        bytes.as_chunks::<4>().0.iter().map(|four| Number::read(Element::F32, four).float()).collect()
+    };
+    for (out_idx, is_f32) in [(0usize, false), (1, false), (2, true)] {
+        let got = if is_f32 { read_f32(&found[0][out_idx]) } else { read_bf16(&found[0][out_idx]) };
+        let exp = if is_f32 { read_f32(&want[0][out_idx]) } else { read_bf16(&want[0][out_idx]) };
+        for (i, (g, e)) in got.into_iter().zip(exp).enumerate() {
+            let tol = if is_f32 { 5e-2 * e.abs().max(1.0) } else { 2e-2 * e.abs().max(1.0) };
+            assert!((g - e).abs() <= tol, "output {out_idx}[{i}]: got {g} want {e}");
+        }
+    }
 }

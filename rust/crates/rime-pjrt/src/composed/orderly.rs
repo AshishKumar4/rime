@@ -57,6 +57,9 @@ impl Maker<'_> {
             self.becomes(into, node.results[0]);
             return Ok(true);
         }
+        if scatter.unique {
+            return Ok(false);
+        }
         match combined(scatter.by, whole.element) {
             Combined::InAnyOrder => return Ok(false),
             Combined::WithEachOther => {}
@@ -237,7 +240,7 @@ impl Maker<'_> {
             }
             None => combined,
         };
-        let put = Op::Scatter(Scatter { to, starts: starts_are, by: None });
+        let put = Op::Scatter(Scatter { unique: true, to, starts: starts_are, by: None });
         let found = self.like(put, &[into, starts, updates]);
         self.becomes(found, node.results[0]);
         Ok(true)

@@ -1690,19 +1690,20 @@ fn spans_price(
     wide_product(waves, span.saturating_add(each).saturating_add(join))
 }
 
-/// The fewest splits, at least `fewest` (and one) and at most `blocks`, whose `spans_price` is least.
-pub fn waved_spans(
+/// The fewest splits, at least `fewest` (and one) and at most `most`, whose `spans_price` is least.
+pub fn waved_spans_bounded(
     blocks: u64,
     each: u64,
     joined: u64,
     programs: u64,
     wave_size: NonZeroU64,
     fewest: u64,
+    most: u64,
 ) -> NonZeroU64 {
     let mut count = NonZeroU64::MIN.saturating_add(fewest.saturating_sub(1));
     let mut best_count = count;
     let mut best_price = spans_price(blocks, each, joined, programs, wave_size, count);
-    while count.get() < blocks {
+    while count.get() < most {
         count = count.saturating_add(1);
         let price = spans_price(blocks, each, joined, programs, wave_size, count);
         if cheaper(price, best_price) {
@@ -1713,21 +1714,47 @@ pub fn waved_spans(
     best_count
 }
 
+/// The fewest splits, at least `fewest` (and one) and at most `blocks`, whose `spans_price` is least.
+pub fn waved_spans(
+    blocks: u64,
+    each: u64,
+    joined: u64,
+    programs: u64,
+    wave_size: NonZeroU64,
+    fewest: u64,
+) -> NonZeroU64 {
+    waved_spans_bounded(blocks, each, joined, programs, wave_size, fewest, blocks)
+}
+
+/// The fewest parts (at most `max_parts`) to split `steps` steps into, for each of `outputs`
+/// outputs, that take the least time where `wave` programs run at once, or one if no split is faster.
+pub fn split_parts_at_most(
+    outputs: u64,
+    steps: u32,
+    output_steps: u32,
+    joined: u32,
+    wave: u32,
+    max_parts: u32,
+) -> u32 {
+    let cap = if max_parts < steps { max_parts } else { steps };
+    if wave == 0 || cap < 2 {
+        return 1;
+    }
+    let wave_size = at_least_one(wave as i64);
+    let (steps, each, joined) = (steps as u64, output_steps as u64, joined as u64);
+    let parts = waved_spans_bounded(steps, each, joined, outputs, wave_size, 2, cap as u64);
+    let split = spans_price(steps, each, joined, outputs, wave_size, parts);
+    let whole = spans_price(steps, 0, 0, outputs, wave_size, NonZeroU64::MIN);
+    // At most `cap` parts.
+    if cheaper(split, whole) { parts.get() as u32 } else { 1 }
+}
+
 /// The fewest parts to split `steps` steps into, for each of `outputs` outputs, that take the least time where `wave`
 /// programs run at once, or one if no split is faster. A part takes `output_steps` steps' time besides, to write its
 /// output. Where a launch of its own then brings the parts together, `joined` of them take it a step's time; where the
 /// parts add themselves to one output, `joined` is 0. Writing whole outputs counts as free.
 pub fn split_parts(outputs: u64, steps: u32, output_steps: u32, joined: u32, wave: u32) -> u32 {
-    if wave == 0 || steps < 2 {
-        return 1;
-    }
-    let wave_size = at_least_one(wave as i64);
-    let (steps, each, joined) = (steps as u64, output_steps as u64, joined as u64);
-    let parts = waved_spans(steps, each, joined, outputs, wave_size, 2);
-    let split = spans_price(steps, each, joined, outputs, wave_size, parts);
-    let whole = spans_price(steps, 0, 0, outputs, wave_size, NonZeroU64::MIN);
-    // At most `steps` parts.
-    if cheaper(split, whole) { parts.get() as u32 } else { 1 }
+    split_parts_at_most(outputs, steps, output_steps, joined, wave, steps)
 }
 
 /// The parts `split_parts` takes where they add themselves to one output that a launch of its own then reads again, in

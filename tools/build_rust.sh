@@ -21,9 +21,21 @@
 # later one does, not only where the machine that built it does (tools/ci/package.sh's wheel: 2.28).
 set -eu
 [ -d rust ] || exit 0
-crate=rime-py
-library=_rime
-extension=$library.abi3.so
+crate=${DEW_RUST_CRATE:-rime-py}
+case "$crate" in
+  rime-py)
+    library=_rime
+    extension=$library.abi3.so
+    ;;
+  rime-xla)
+    library=rime_xla
+    extension=lib$library.so
+    ;;
+  *)
+    echo "build_rust.sh: unsupported DEW_RUST_CRATE=$crate" >&2
+    exit 1
+    ;;
+esac
 destination=${DEW_RUST_DESTINATION:-src}/$extension
 tools=$(cd "$(dirname "$0")" && pwd)
 home=$(realpath -ms -- "${DEW_RUST_HOME:-$HOME/.cache/dew/rust}")
@@ -38,6 +50,8 @@ key=$({
   uname -m
   echo abi3-py312
   echo "glibc=${DEW_RUST_GLIBC:-}"
+  [ "$crate" = rime-py ] || echo "crate=$crate"
+  [ -z "${CARGO_PROFILE_RELEASE_LTO:-}" ] || printf 'LTO=%s\n' "$CARGO_PROFILE_RELEASE_LTO"
 } | sha256sum | cut -c1-32)
 kept_root=$(realpath -ms -- "${DEW_RUST_KEPT:-$HOME/.cache/dew/rust-artifacts}")
 kept=$kept_root/$key

@@ -1,6 +1,7 @@
 use std::ops::Range;
 use std::ptr::null_mut;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use cuda_core::{Context, DriverError, Event, IntoResult, RawDeviceBuffer, sys};
 use rime_graph::{Access, AccessKind, Memory, Plan, PlanError, Program, Schedule};
@@ -27,6 +28,12 @@ use crate::{Communicator, Gpu, Kernel, RuntimeError, Staging, Step, Stream, Tens
 pub struct Graph {
     gpu: Gpu,
     state: State,
+    /// Capture determines which loops can be controlled entirely by the device.
+    waits_for_host: bool,
+    cancel: Option<Cancellation>,
+    /// A submission that can still address a peer keeps that peer's allocations.
+    pub(crate) peers: Option<Arc<[RawDeviceBuffer]>>,
+    peer_writes: bool,
     /// Where all of it is. Of arguments, where they were the last time.
     layout: Layout,
     arguments: Vec<Argument>,
@@ -160,7 +167,7 @@ impl Layout {
 
 /// Checks that two ranges of memory, one of which is written, share none of it.
 pub(crate) fn apart((a, a_bytes): (u64, u64), (b, b_bytes): (u64, u64)) -> Result<(), RuntimeError> {
-    if a < b + b_bytes && b < a + a_bytes {
+    if rime_graph::overlap(a, a_bytes, b, b_bytes) {
         return Err(RuntimeError::Buffers(format!(
             "of {a_bytes} bytes at {a:#x} and {b_bytes} bytes at {b:#x}, which overlap, one is written"
         )));
@@ -457,6 +464,7 @@ pub(crate) struct Run {
     executables: Vec<Executable>,
     pieces: Vec<Piece>,
     bridge: Option<Bridge>,
+    cancel: Option<Cancellation>,
     /// The graphs NCCL made of its collectives that its own hold copies of, in loops written out, gone after them as
     /// what NCCL keeps for them may be theirs.
     #[expect(dead_code, reason = "held, for its drop")]
@@ -498,6 +506,47 @@ enum Turned {
     Zero(usize),
 }
 
+/// A rank's stop word, visible to its host and device without a stream or
+/// graph lock. Submissions keep it alive as long as a kernel can poll it.
+#[derive(Clone)]
+pub struct Cancellation(Arc<Staging>);
+
+impl Cancellation {
+    fn word(&self) -> &AtomicU32 {
+        // SAFETY: the word occupies its own naturally aligned, zeroed pinned
+        // allocation. Its only accesses are atomic, at system scope on CUDA.
+        unsafe { AtomicU32::from_ptr(self.0.host().cast()) }
+    }
+
+    fn address(&self) -> u64 {
+        self.0.tensor.storage().cu_deviceptr()
+    }
+
+    /// Permanently stop a program's ranks. Forbid new peer sends on every
+    /// rank before any receiver may stop waiting for a missing one. Already
+    /// issued sends still rendezvous at the second barrier (ragged.ptx).
+    pub fn stop_all<'a>(ranks: impl Iterator<Item = &'a Self> + Clone) {
+        for rank in ranks.clone() {
+            rank.word().store(1, Ordering::SeqCst);
+        }
+        for rank in ranks {
+            rank.word().store(2, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether the graph was stopped while its submissions could still be in flight.
+    pub fn stopped(&self) -> bool {
+        self.word().load(Ordering::Acquire) != 0
+    }
+
+    fn check(stop: Option<&Self>) -> Result<(), RuntimeError> {
+        if stop.is_some_and(Self::stopped) {
+            return Err(RuntimeError::Collective("a rank failed during submission".into()));
+        }
+        Ok(())
+    }
+}
+
 impl Run {
     /// Puts it on `stream`, waiting there for the word that says whether a loop goes on, and for what is before each
     /// transfer, which `hosted` takes or gives.
@@ -513,6 +562,7 @@ impl Run {
     /// As for [`launch`](Self::launch).
     unsafe fn run(&self, pieces: &[Piece], stream: sys::CUstream, hosted: Hosted<'_>) -> Result<(), RuntimeError> {
         for piece in pieces {
+            Cancellation::check(self.cancel.as_ref())?;
             match piece {
                 // SAFETY: the caller's promise, and the graph is complete.
                 Piece::Graph(nth) => unsafe { sys::cuGraphLaunch(self.executables[*nth].launchable, stream) }.result()?,
@@ -529,6 +579,7 @@ impl Run {
                         // holds a write lease on staging even if the event reports a failure.
                         let more = unsafe {
                             bridge.arrive(stream, Some(hosted.addresses[*flag]), size_of::<u32>())?;
+                            Cancellation::check(self.cancel.as_ref())?;
                             bridge.staging.host().cast::<u32>().read_unaligned()
                         };
                         if more == 0 {
@@ -548,6 +599,7 @@ impl Run {
                     // other streams cannot obtain its lease and this stream is past its last access.
                     let on_host = unsafe {
                         bridge.arrive(stream, source, bytes)?;
+                        Cancellation::check(self.cancel.as_ref())?;
                         std::slice::from_raw_parts_mut(bridge.staging.host().cast::<u8>(), bytes)
                     };
                     if to_host {
@@ -604,6 +656,30 @@ impl Bridge {
 }
 
 impl Graph {
+    /// Bind the lifetimes of graphs that send directly into peers' memory.
+    /// A stream retiring late after a failed rank may still write another
+    /// rank's table or received tensor. Keep the allocations themselves,
+    /// without retaining the peer streams or the graphs that own them.
+    pub fn retain_peers(graphs: &mut [&mut Self]) {
+        let shared: Arc<[RawDeviceBuffer]> = graphs.iter().filter(|graph| graph.peer_writes)
+            .flat_map(|graph| graph.buffers.iter().map(|(storage, _)| storage.clone())).collect();
+        for graph in graphs.iter_mut().filter(|graph| graph.peer_writes) {
+            graph.peers = Some(Arc::clone(&shared));
+        }
+    }
+
+    /// A handle an independent launcher can use even during a blocked replay.
+    pub fn cancellation(&self) -> Option<Cancellation> {
+        self.cancel.clone()
+    }
+
+    /// Whether replay can wait for queued work before it finishes submitting the
+    /// graph. If any rank does, its peers must be able to submit independently.
+    /// This is known after NCCL capture, before the first argument binding.
+    pub fn waits_for_host(&self) -> bool {
+        self.waits_for_host
+    }
+
     /// How the step was ordered and its workspace packed.
     pub fn plan(&self) -> &StepPlan {
         &self.plan
@@ -629,6 +705,7 @@ impl Graph {
 
     /// The error that a communicator of the step is known to have met.
     pub(crate) fn check_communicators(&self) -> Result<(), RuntimeError> {
+        Cancellation::check(self.cancel.as_ref())?;
         match &self.state {
             State::Unbuilt(prepared) => {
                 let mut captured = prepared.captured.iter();
@@ -683,7 +760,7 @@ impl Graph {
 
     fn build(&mut self) -> Result<(), RuntimeError> {
         if let State::Unbuilt(prepared) = std::mem::replace(&mut self.state, State::Lost) {
-            self.state = prepared.build(&self.gpu, &self.layout, &self.plan)?;
+            self.state = prepared.build(&self.gpu, &self.layout, &self.plan, self.cancellation())?;
         }
         Ok(())
     }
@@ -772,6 +849,7 @@ impl Graph {
         };
         let mut found = Vec::new();
         ragged(&frame, &mut found);
+        let peer_writes = found.iter().any(|(_, among, _)| among.is_some());
         let ragged = match found.is_empty() {
             true => None,
             false => {
@@ -819,6 +897,10 @@ impl Graph {
         let graph = Self {
             gpu: gpu.clone(),
             state: State::Unbuilt(Box::new(prepared)),
+            waits_for_host: false,
+            peer_writes,
+            peers: None,
+            cancel: collective.then(|| gpu.staging(size_of::<u32>()).map(|word| Cancellation(Arc::new(word)))).transpose()?,
             layout,
             bindings: Bindings::new(&buffers, arguments.len()),
             arguments,
@@ -832,7 +914,7 @@ impl Graph {
     /// Has NCCL make its part, and CUDA all of the graph unless it has to wait for arguments.
     fn complete(&mut self) -> Result<(), RuntimeError> {
         if let State::Unbuilt(prepared) = &mut self.state {
-            prepared.capture_all()?;
+            self.waits_for_host = prepared.capture_all()? == Control::Host;
         }
         match self.arguments.is_empty() {
             true => self.build(),
@@ -879,8 +961,8 @@ enum Patch {
     Test { function: Arc<EntryPoint>, handle: sys::CUgraphConditionalHandle, flag: usize },
 }
 
-fn test_flag(function: &Arc<EntryPoint>, handle: sys::CUgraphConditionalHandle, word: u64) -> Work {
-    one_thread(function.clone(), vec![Param::U64(handle), Param::U64(word)])
+fn test_flag(function: &Arc<EntryPoint>, handle: sys::CUgraphConditionalHandle, word: u64, stop: u64) -> Work {
+    one_thread(function.clone(), vec![Param::U64(handle), Param::U64(word), Param::U64(stop)])
 }
 
 /// Gives the nodes of `uses` in the graphs of `run` the addresses of `layout`.
@@ -894,7 +976,8 @@ fn rebind<'a>(
     let mut works = Vec::new();
     for (_, _, patch) in uses.clone() {
         let work = match patch {
-            Patch::Test { function, handle, flag } => test_flag(function, *handle, layout.flag(*flag)?),
+            Patch::Test { function, handle, flag } =>
+                test_flag(function, *handle, layout.flag(*flag)?, run.cancel.as_ref().map_or(0, Cancellation::address)),
             Patch::Plain(action) => match action.as_ref() {
                 Action::Launch { kernel, certified, args, rets, scratch } => layout.bind(kernel, certified, args, rets, scratch)?,
                 _ => continue,
@@ -968,17 +1051,16 @@ impl Prepared {
 
     /// Has NCCL make its part of the graph. Nothing that could fail comes before it, which would leave other ranks
     /// waiting for this one in NCCL.
-    fn capture_all(&mut self) -> Result<(), RuntimeError> {
+    fn capture_all(&mut self) -> Result<Control, RuntimeError> {
         if let Some(capture) = self.capture.take() {
             // SAFETY: the slots are as long as `exchange` in step.rs found them, and the `Graph` this is part of holds
             // them.
             self.captured = unsafe { capture.go() }?;
         }
-        controls(&self.frame, &mut self.captured.iter(), &mut self.control);
-        Ok(())
+        Ok(controls(&self.frame, &mut self.captured.iter(), &mut self.control))
     }
 
-    fn build(self, gpu: &Gpu, layout: &Layout, plan: &StepPlan) -> Result<State, RuntimeError> {
+    fn build(self, gpu: &Gpu, layout: &Layout, plan: &StepPlan, cancel: Option<Cancellation>) -> Result<State, RuntimeError> {
         gpu.context().bind_to_thread()?;
         let Self {
             frame,
@@ -1007,6 +1089,7 @@ impl Prepared {
             at: Cursor::default(),
             writing_out: false,
             staging_bytes: 0,
+            stop: cancel.as_ref().map_or(0, Cancellation::address),
             control,
             first: Some(first),
             executables: Vec::new(),
@@ -1028,7 +1111,7 @@ impl Prepared {
             unsafe { sys::cuGraphInstantiateWithFlags(&mut executable.launchable, executable.graph, 0) }.result()?;
         }
         Ok(State::Built {
-            executable: Arc::new(Run { executables, pieces, captured, bridge }),
+            executable: Arc::new(Run { executables, pieces, captured, bridge, cancel }),
             uses,
             users,
             dirty: Vec::new(),
@@ -1166,6 +1249,7 @@ struct Builder<'a> {
     writing_out: bool,
     /// The largest payload or condition crossing a host boundary.
     staging_bytes: usize,
+    stop: u64,
     control: Vec<Control>,
     /// The graph made first, until a piece takes it; the graphs of the run, and the one it is adding to.
     first: Option<Executable>,
@@ -1327,7 +1411,7 @@ impl Builder<'_> {
                 Action::Test { condition, flag } => {
                     let handle = self.conditions[condition];
                     let function = self.condition_kernels().test.clone();
-                    let work = test_flag(&function, handle, self.layout.addresses[flag]);
+                    let work = test_flag(&function, handle, self.layout.addresses[flag], self.stop);
                     let added = self.launch(graph, &waits, work)?;
                     if given {
                         self.remember(node, added, Patch::Test { function, handle, flag });
@@ -1355,6 +1439,9 @@ impl Builder<'_> {
                         at(offsets[1]),
                         at(offsets[2]),
                         Param::U64(table),
+                        Param::U64(among.as_ref().map_or(0, |group| {
+                            table + (table_words(group.ranks().len() as u64) - 1) * size_of::<u64>() as u64
+                        })),
                         Param::U32(kinds),
                         Param::U32(per_peer),
                         Param::U64(row_bytes),
@@ -1377,8 +1464,9 @@ impl Builder<'_> {
                         Some(among) => {
                             let ranks = u32::try_from(among.ranks().len()).expect("a group's ranks are counted in a u32");
                             let own = u32::try_from(among.own()).expect("as are its places");
+                            let stop = self.stop;
                             let barrier = || {
-                                let params = vec![Param::U64(table), Param::U32(ranks), Param::U32(own)];
+                                let params = vec![Param::U64(table), Param::U32(ranks), Param::U32(own), Param::U64(stop)];
                                 one_thread(kernels.barrier.clone(), params)
                             };
                             let ready = self.launch(graph, &waits, barrier())?;
@@ -1601,9 +1689,10 @@ struct RaggedKernels {
 }
 
 /// The words of the table of a ragged all-to-all among `ranks` ranks: the address of each rank's received buffer and
-/// of its counts, then this rank's count of each, and how many times it waited for them (`rime_ragged_barrier`).
+/// of its counts, then this rank's count of each, how many times it waited for them
+/// (`rime_ragged_barrier`), and the word that inhibits a send after cancellation.
 const fn table_words(ranks: u64) -> u64 {
-    3 * ranks + 1
+    3 * ranks + 2
 }
 
 /// The received buffer of each ragged all-to-all of `frame` and its loops, with the ranks it is among and the bytes of

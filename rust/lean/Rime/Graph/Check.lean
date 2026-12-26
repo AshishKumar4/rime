@@ -665,7 +665,7 @@ def Shares (p : Program) (plan : Plan) (a b : ℕ) : Prop :=
   ∃ m l m' l', Held p a m l ∧ Held p b m' l' ∧ Share (offset plan a, m) (offset plan b, m')
 
 theorem share_spec (hw : plan.offsets.val.length = p.tensors.val.length)
-    (hplaced : ∀ t < p.tensors.val.length, Placed p plan t) (users : Slice (alloc.vec.Vec Std.Usize))
+    (users : Slice (alloc.vec.Vec Std.Usize))
     (hu : UsersOf p users.val) (a b : Std.Usize) (ha : a.val < p.tensors.val.length)
     (hb : b.val < p.tensors.val.length) :
     check.share p plan users a b ⦃ r => r = true ↔ Shares p plan a.val b.val ⦄ := by
@@ -733,39 +733,14 @@ theorem share_spec (hw : plan.offsets.val.length = p.tensors.val.length)
       exact ⟨s.val, l.val, s'.val, l'.val, ⟨⟨s, l, hma, rfl, rfl⟩, hua⟩,
         ⟨⟨s', l', hmb, rfl, rfl⟩, hub⟩, h2⟩
   rw [key]
-  have hpa := ((hplaced _ ha) s l hma).2 hua
-  have hpb := ((hplaced _ hb) s' l' hmb).2 hub
-  have hmax : plan.bytes.val ≤ U64.max := by scalar_tac
-  simp only
-  unfold Share
-  simp only
-  by_cases h1 : 0 < s.val
-  swap
-  · rw [if_neg' (fun h2 => h1 (u64_pos.mp h2)), WP.spec_ok]
-    exact ⟨fun h2 => absurd h2 (by decide), fun h2 => absurd h2.1 h1⟩
-  rw [if_pos' (u64_pos.mpr h1)]
-  by_cases h2 : 0 < s'.val
-  swap
-  · rw [if_neg' (fun h3 => h2 (u64_pos.mp h3)), WP.spec_ok]
-    exact ⟨fun h3 => absurd h3 (by decide), fun h3 => absurd h3.2.1 h2⟩
-  rw [if_pos' (u64_pos.mpr h2)]
   have hao : a.val < plan.offsets.val.length := by omega
   have hbo : b.val < plan.offsets.val.length := by omega
   refine WP.spec_bind (alloc.vec.Vec.index_usize_spec _ _ hao) fun oa hoa => ?_
   refine WP.spec_bind (alloc.vec.Vec.index_usize_spec _ _ hbo) fun ob hob => ?_
   have hoav : offset plan a.val = oa.val := by rw [offset_eq hao, hoa]
   have hobv : offset plan b.val = ob.val := by rw [offset_eq hbo, hob]
-  rw [hoav] at hpa ⊢
-  rw [hobv] at hpb ⊢
-  refine WP.spec_bind (U64.add_spec (x := ob) (y := s') (by omega)) fun eb heb1 => ?_
-  by_cases h3 : oa.val < eb.val
-  swap
-  · rw [if_neg' (fun h4 => h3 ((UScalar.lt_equiv _ _).mp h4)), WP.spec_ok]
-    exact ⟨fun h4 => absurd h4 (by decide), fun h4 => by omega⟩
-  rw [if_pos' ((UScalar.lt_equiv _ _).mpr h3)]
-  refine WP.spec_bind (U64.add_spec (x := oa) (y := s) (by omega)) fun ea1 hea1 => ?_
-  rw [WP.spec_ok, decide_eq_true_iff, UScalar.lt_equiv]
-  omega
+  rw [hoav, hobv]
+  exact overlap_spec oa s ob s'
 
 theorem in_workspace_spec (users : Slice (alloc.vec.Vec Std.Usize)) (hu : UsersOf p users.val)
     (t : Std.Usize) (ht : t.val < p.tensors.val.length) :
@@ -803,7 +778,7 @@ theorem in_workspace_spec (users : Slice (alloc.vec.Vec Std.Usize)) (hu : UsersO
 
 theorem check_sharing_spec (hops : p.ops.val.length = n)
     (hw : plan.offsets.val.length = p.tensors.val.length)
-    (hplaced : ∀ t < p.tensors.val.length, Placed p plan t) (hk : HoldsTo kept n n (Waits plan))
+    (hk : HoldsTo kept n n (Waits plan))
     (users : Slice (alloc.vec.Vec Std.Usize)) (hu : UsersOf p users.val) :
     check.check_sharing p plan kept users ⦃ r => Decides r (∀ b < p.tensors.val.length, ∀ a < b,
       Shares p plan a b → Over p plan a b ∨ Over p plan b a) ⦄ := by
@@ -833,7 +808,7 @@ theorem check_sharing_spec (hops : p.ops.val.length = n)
         have hau : a.val < users.val.length := by omega
         unfold check.shares_apart_loop.body
         rw [if_pos' ((UScalar.lt_equiv _ _).mpr ha)]
-        refine WP.spec_bind (share_spec hw hplaced users hu a b (by omega) hb) fun s hs => ?_
+        refine WP.spec_bind (share_spec hw users hu a b (by omega) hb) fun s hs => ?_
         cases s with
         | false =>
           simp only [Bool.false_eq_true, ↓reduceIte]
@@ -1246,7 +1221,7 @@ theorem check_spec (p : Program) (plan : Plan) (hfit : Fits p) :
     refine hrefused hr fun h => ⟨h.whole, fun t _ b l hm => ⟨h.least t b l hm, fun hj =>
       h.placed t b.val l.val ⟨⟨b, l, hm, rfl, rfl⟩, hj⟩⟩⟩
   simp only [branch_ok, bind_ok]
-  refine WP.spec_bind (check_sharing_spec rfl hoffsets hplaced hk _ hu) fun r hr => ?_
+  refine WP.spec_bind (check_sharing_spec rfl hoffsets hk _ hu) fun r hr => ?_
   rcases hr with ⟨rfl, hapart⟩ | ⟨⟨e, rfl⟩, hr⟩
   swap
   · simp only [branch_err, from_residual_err, bind_ok, WP.spec_ok]
@@ -1304,6 +1279,54 @@ theorem accepted_undisturbed (p : Program) (plan : Plan) (hfit : Fits p) :
   WP.spec_mono (check_spec p plan hfit) fun _ hr hok _ _ hs =>
     ⟨fun _ _ _ _ _ _ hab ha hb hshare => (hr.mp hok).undisturbed hs hab ha hb hshare,
       fun _ _ hx h1 h2 => (hr.mp hok).written_before hs hx h1 h2⟩
+
+/-- A producer gives its result to a later consumer. In particular a callback
+can give a token to a join or to another callback. Tensor identity carries the
+dependency even if the token occupies no bytes in the workspace. -/
+def Gives (p : Program) (i j : ℕ) : Prop :=
+  i < j ∧ ∃ x ∈ touches p i, ∃ y ∈ touches p j,
+    writesAll x = true ∧ reads y = true ∧ x.tensor = y.tensor
+
+/-- Every producer in a chain of tokens has completed before the final
+consumer may run. This includes every incoming chain of an after-all join
+and holds even if intermediate operations take zero time. -/
+theorem accepted_tokens (p : Program) (plan : Plan) (hfit : Fits p) :
+    check.check p plan ⦃ r => r = .Ok () → ∀ t s, Respects t (Waits plan) s →
+      ∀ i j, Before (Gives p) i j → s i + t.done i ≤ s j ⦄ := by
+  refine WP.spec_mono (check_spec p plan hfit) ?_
+  intro r hr hok t s hs i j chain
+  have edge : ∀ a b, Gives p a b → Needs p a b := by
+    rintro a b ⟨lt, x, hx, y, hy, hw, _, same⟩
+    exact ⟨lt, touches_lt hy, x, hx, y, hy, .inl (writes_of_all hw), .inl (by rw [same])⟩
+  have before : Before (Needs p) i j := by
+    induction chain with
+    | single h => exact .single (edge _ _ h)
+    | tail _ h ih => exact ih.tail (edge _ _ h)
+  exact (((hr.mp hok).order i j).mp before).over hs
+
+/-- **An old reader of a donated slice is done before the first write of any byte it reads.**
+The placer records read and write accesses on the backing tensor, retaining each view's interval.
+For each old reader other than the kernel's own update operand, it checks disjointness if the
+reader is at or after the writer in program order. This includes simultaneous sibling reads.
+For an earlier reader, the graph's checked waits establish the order in actual execution.
+The claim quantifies over every such access, including a loop's captured reads. The kernel's
+own permitted input-output alias and the correspondence of accesses to launches are premises. -/
+theorem accepted_donation (p : Program) (plan : Plan) (hfit : Fits p) :
+    check.check p plan ⦃ r => r = .Ok () → ∀ t s, Respects t (Waits plan) s →
+      ∀ i j, ∀ x ∈ touches p i, ∀ y ∈ touches p j,
+      reads x = true → writes y = true → x.tensor = y.tensor →
+      ∀ a n b m : Std.U64, (j ≤ i → check.overlap a n b m = ok false) →
+      ∀ byte, byte ∈ bytesOf (a.val, n.val) → byte ∈ bytesOf (b.val, m.val) →
+      s i + t.done i ≤ s j ⦄ := by
+  refine WP.spec_mono (check_spec p plan hfit) ?_
+  intro r hr hok t s hs i j x hx y hy _ hw heq a n b m apart byte ha hb
+  have earlier : i < j := by
+    by_contra! h
+    have test := overlap_spec a n b m
+    rw [apart h, WP.spec_ok] at test
+    exact Bool.false_ne_true (test.mpr (share_iff.mpr ⟨byte, ha, hb⟩))
+  have need : Needs p i j := ⟨earlier, touches_lt hy, x, hx, y, hy, .inr hw, .inl (by rw [heq])⟩
+  exact (((hr.mp hok).order i j).mp (.single need)).over hs
 
 /-- **The bound is one**: an accepted plan's bound is no larger than the workspace of any accepted plan of
 the same program, so a plan as small as its bound is the smallest. -/

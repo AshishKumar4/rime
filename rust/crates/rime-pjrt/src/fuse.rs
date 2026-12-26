@@ -10,8 +10,9 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use rime_ptx::codegen::loops::Parallelism;
 use rime_xla::loops::{
-    self, BLOCK, Buffer, Fold, Index, Loops, MOST_BUFFERS, Part, Phases, Sort, Store, Ty, has_binary, has_reduction,
+    self, BLOCK, Buffer, Fold, Index, Loops, MOST_BUFFERS, Part, Phases, Sort, Store, Ty, has_binary,
     has_unary,
 };
 
@@ -38,8 +39,7 @@ pub(crate) struct Views {
 
 pub(crate) struct Fuser<'p> {
     pub(crate) program: &'p mut Program,
-    /// The threads that all the GPU's processors hold at once.
-    pub(crate) threads: u64,
+    pub(crate) parallel: Parallelism,
     pub(crate) views: Views,
     pub(crate) constants: HashMap<Value, i128>,
     /// Values in the device's memory all a run long, so that what is side by side in them may be read there: the
@@ -104,6 +104,7 @@ struct Put {
     inside: Vec<usize>,
     /// What it is combined with what is there by, if it does not take its place.
     by: Option<loops::Binary>,
+    unique: bool,
 }
 
 /// How an element is computed.
@@ -330,7 +331,7 @@ const fn is_root(op: &Op) -> bool {
 }
 
 /// Each dimension's own counter.
-fn counters(rank: usize) -> Vec<Index> {
+pub(crate) fn counters(rank: usize) -> Vec<Index> {
     (0..rank).map(Index::dim).collect()
 }
 
@@ -340,7 +341,7 @@ impl Open {
     }
 
     fn put(&mut self, result: usize, at: Index, of: At) {
-        self.stores.push(Put { result, at, of, inside: Vec::new(), by: None });
+        self.stores.push(Put { result, at, of, inside: Vec::new(), by: None, unique: false });
     }
 
     fn extents(&self) -> Vec<u64> {
@@ -539,7 +540,7 @@ impl Fuser<'_> {
     /// phase updates in place of what a phase before it stored, and nothing after it reads, nor the frame's `results`,
     /// it updates in that memory; and what one updates that is to stay as it was, a constant or what is read after it,
     /// it copies in a phase first. What the frame is given (`args`), the caller may hand over to be updated.
-    fn after(&mut self, work: Vec<Work>, (args, results): (&[Value], &[Value]), device: u64) -> Vec<Work> {
+    fn after(&mut self, work: Vec<Work>, (args, results): (&[Value], &[Value]), device: Parallelism) -> Vec<Work> {
         let small = |work: &Work| match &work.doing {
             Doing::Loops(loops) => loops.steps(device).is_ok_and(|steps| steps <= BLOCK),
             Doing::Phases(_) => true,
@@ -680,8 +681,8 @@ impl Fuser<'_> {
                 // Starts are not only moved.
                 Op::DynamicSlice | Op::Gather(_) => (1..node.operands.len()).all(|nth| of(nth).is_some()),
                 Op::DynamicUpdateSlice => (2..node.operands.len()).all(|nth| of(nth).is_some()),
-                Op::Scatter(Scatter { by, .. }) => {
-                    let has = |by: Binary| binary(by).zip(of(0)).is_some_and(|(by, ty)| has_reduction(by, ty));
+                Op::Scatter(Scatter { by, unique, .. }) => {
+                    let has = |by: Binary| binary(by).zip(of(0)).is_some_and(|(by, ty)| Store::can_combine(by, ty, *unique));
                     of(1).is_some() && by.is_none_or(has)
                 }
                 Op::While { .. }
@@ -772,7 +773,7 @@ impl Fuser<'_> {
                 Err(group) => work.extend(groups[group].take().and_then(|group| self.finish(group))),
             }
         }
-        let device = self.threads;
+        let device = self.parallel;
         let work = beside(work, &self.views, self.program);
         Frame { work: self.after(work, (&args, &results), device), args, results }
     }
@@ -801,7 +802,7 @@ impl Fuser<'_> {
         self.scalars(&mut part, &body.nodes);
         part.put(0, Index::default(), (body.results[0], Vec::new()));
         // It has two elements of each tensor, whether it looks at them or not.
-        let mut writer = Writer { program: self.program, inputs: body.args.clone() };
+        let mut writer = Writer { program: self.program, constants: &self.constants, inputs: body.args.clone() };
         let parts = vec![writer.part(part)];
         let (inputs, outputs) = (self.buffers(&body.args), self.buffers(&body.results));
         let before = Loops { inputs, outputs, parts, in_place: Vec::new() };
@@ -816,7 +817,7 @@ impl Fuser<'_> {
         if let Some(into) = group.updates {
             self.updated.insert(group.results[0], into);
         }
-        let mut writer = Writer { program: self.program, inputs: group.updates.into_iter().collect() };
+        let mut writer = Writer { program: self.program, constants: &self.constants, inputs: group.updates.into_iter().collect() };
         let parts = group.parts.into_iter().map(|part| writer.part(part)).collect();
         let mut reads = writer.inputs;
         let in_place = if group.updates.is_some() { vec![(0, 0)] } else { Vec::new() };
@@ -856,7 +857,7 @@ impl Fuser<'_> {
 /// launch is worth: the launch that they save as a phase of their neighbours' is worth more than the turns that the
 /// warp saves each step (`FOLD`). A fold that goes over steps after it stays shared: the warp's threads store those side
 /// by side, and a thread alone would one after another.
-fn alone(loops: &Loops, device: u64) -> Option<Loops> {
+fn alone(loops: &Loops, device: Parallelism) -> Option<Loops> {
     let shared = |part: &Part| part.fold.as_ref().is_some_and(|fold| !fold.joined.is_empty());
     let short = |part: &Part| {
         part.fold.as_ref().is_none_or(|fold| fold.then.is_empty() && fold.dims.iter().product::<u64>() <= FOLD)
@@ -1014,27 +1015,29 @@ impl Views {
 
     pub(crate) fn overlaps(&self, program: &Program, left: Value, right: Value) -> bool {
         let ((a, start), (b, at)) = (self.viewed(left), self.viewed(right));
-        a == b && (start == at || (start < at + program.values[right].bytes() as u64
-            && at < start + program.values[left].bytes() as u64))
+        a == b && (left == right || rime_graph::overlap(
+            start, program.values[left].bytes() as u64, at, program.values[right].bytes() as u64,
+        ))
     }
 }
 
 /// A view preserves the distance between any two elements and starts on a tensor boundary.
-pub(crate) fn view_offset(from: &Index, to: &Index, bytes: u64) -> Option<u64> {
-    from.offset_from(to)?.checked_mul(bytes).filter(|at| at.is_multiple_of(rime_graph::ALIGN))
+pub(crate) fn view_offset(from: &Index, to: &Index, dims: &[u64], bytes: u64) -> Option<u64> {
+    let elements = from.over(dims).offset_from(&to.over(dims))?;
+    elements.checked_mul(bytes).filter(|at| at.is_multiple_of(rime_graph::ALIGN))
 }
 
 /// Source and destination of a part that only moves bytes. A bitcast changes neither the
 /// layout nor the element size. The indices below decide which side is contiguous.
-fn copy_indices(loops: &Loops, part: &Part) -> Option<(usize, Index, Index)> {
-    let [Store { output, at, of, when: None, by: None }] = &part.stores[..] else { return None };
+fn copy_indices<'a>(loops: &Loops, part: &'a Part) -> Option<(usize, &'a Index, &'a Index)> {
+    let [Store { output, at, of, when: None, by: None, .. }] = &part.stores[..] else { return None };
     let from = match &part.nodes[*of] {
         loops::Node::Bitcast(_, of) => &part.nodes[*of],
         node => node,
     };
     let loops::Node::Load { input, at: from } = from else { return None };
     let same_width = loops.inputs[*input].ty.bytes() == loops.outputs[*output].ty.bytes();
-    (same_width && part.fold.is_none()).then(|| (*input, from.over(&part.dims), at.over(&part.dims)))
+    (same_width && part.fold.is_none()).then_some((*input, from, at))
 }
 
 /// The byte offset of a contiguous copy. Sources of views already start on a tensor boundary.
@@ -1042,7 +1045,7 @@ fn copied_from(loops: &Loops) -> Option<u64> {
     let ([input], [output], [part]) = (&loops.inputs[..], &loops.outputs[..], &loops.parts[..]) else { return None };
     let (_, from, at) = copy_indices(loops, part)?;
     let bytes = input.ty.bytes();
-    let offset = view_offset(&from, &at, bytes)?;
+    let offset = view_offset(from, at, &part.dims, bytes)?;
     let fits = offset / bytes <= input.count.checked_sub(output.count)?;
     (loops.in_place.is_empty() && fits && part.dims.iter().product::<u64>() == output.count).then_some(offset)
 }
@@ -1064,10 +1067,11 @@ pub(crate) fn assembled(loops: &Loops, output: usize, prior: Option<usize>) -> O
     for part in loops.parts.iter().filter(writes) {
         let (input, from, at) = copy_indices(loops, part)?;
         let buffer = loops.inputs[input];
-        let offset = view_offset(&at, &from, buffer.ty.bytes())?;
-        let entire = Index::ravel(&counters(part.dims.len()), &part.dims).over(&part.dims);
+        let offset = view_offset(at, from, &part.dims, buffer.ty.bytes())?;
+        let entire = Index::ravel(&counters(part.dims.len()), &part.dims);
         if (offset != end && (prior.is_none() || !pieces.is_empty()))
-            || part.dims.iter().product::<u64>() != buffer.count || from != entire
+            || part.dims.iter().product::<u64>() != buffer.count
+            || view_offset(from, &entire, &part.dims, buffer.ty.bytes()) != Some(0)
         {
             return None;
         }
@@ -1217,7 +1221,11 @@ impl Pass<'_, '_> {
         };
         // A result that one loop asks for every element of once, each where it is, that loop makes and stores beside
         // what it stores already: one launch, which reads nothing that another stored.
-        if needed && self.stores_where_asked(node, &asked, &results[0]) {
+        // A returned view of a parameter is already in memory. Emitting it as a second
+        // output of its compute cast would copy the entire parameter bank at each step.
+        if needed && crate::apart::renamed(node, &self.fuser.program.values).is_none()
+            && self.stores_where_asked(node, &asked, &results[0])
+        {
             let (group, part, at) = asked.into_iter().next().expect("the one loop that asks for it");
             let result = node.results[0];
             self.groups[group].asks.remove(&result);
@@ -1445,7 +1453,7 @@ impl Pass<'_, '_> {
             to.push(place);
         }
         let by = scatter.by.and_then(binary);
-        part.stores.push(Put { result: 0, at: Index::ravel(&to, &whole), of: (updates, own), inside, by });
+        part.stores.push(Put { result: 0, at: Index::ravel(&to, &whole), of: (updates, own), inside, by, unique: scatter.unique });
         self.updated(part, asks, into, node);
     }
 
@@ -1552,7 +1560,7 @@ impl Pass<'_, '_> {
             return;
         }
         // A fold of no more turns than a launch is worth is one launch.
-        let threads = self.fuser.threads;
+        let threads = self.fuser.parallel.resident;
         let steps: u64 = dims.iter().product();
         let turn: Vec<Index> = (dims.len()..dims.len() + over.len()).map(Index::dim).collect();
         let across = self.across(inputs, &place(&own, &turn), dims.len());
@@ -1569,7 +1577,16 @@ impl Pass<'_, '_> {
         // The first fold distributes whole pieces over the resident threads. Their storage order
         // is chosen by the second fold: a warp can sum a column's partials together if they are
         // contiguous. For a short sum, adjacent threads read the partials of adjacent columns.
-        let piece = (alone * lanes).next_multiple_of(16);
+        let mut piece = (alone * lanes).next_multiple_of(16);
+        if across && let Some(&matrix) = inputs.iter().max_by_key(|input| self.shape(**input).bytes()) {
+            let shape = self.shape(matrix);
+            if let Some(ty) = stored(shape.element)
+                && let Some(limit) = self.fuser.parallel.stream_piece(Buffer { ty, count: shape.count() as u64 }, count, steps)
+                && !self.shared((count.div_ceil(limit.min(piece)), steps), false)
+            {
+                piece = piece.min(limit);
+            }
+        }
         let (whole, rest) = (count / piece, count % piece);
         let pieces = whole + u64::from(rest > 0);
         let by_column = across && !self.shared((pieces, steps), false);
@@ -1665,7 +1682,7 @@ impl Pass<'_, '_> {
     /// side by side `across` the part's steps instead, threads side by side take steps side by side, each folding by
     /// itself, reading side by side where a warp that shared a fold would read apart.
     fn shared(&self, (count, steps): (u64, u64), across: bool) -> bool {
-        !across && count >= WARP && steps.saturating_mul(WARP) <= self.fuser.threads
+        !across && count >= WARP && steps.saturating_mul(WARP) <= self.fuser.parallel.resident
     }
 
     /// Folds `node`, a reduction or a product whose result steps of parts ask for, in each of those parts' own steps,
@@ -1701,7 +1718,7 @@ impl Pass<'_, '_> {
             return false;
         };
         let count = over.iter().product::<u64>();
-        let threads = self.fuser.threads;
+        let threads = self.fuser.parallel.resident;
         let mut within = Vec::with_capacity(asked.len());
         for (group, part, at) in asked {
             let open = &self.groups[group].parts[part];
@@ -1852,6 +1869,7 @@ impl Pass<'_, '_> {
 
 /// Writes down the loops of one kernel.
 struct Writer<'p> {
+    constants: &'p HashMap<Value, i128>,
     program: &'p Program,
     inputs: Vec<Value>,
 }
@@ -1962,7 +1980,7 @@ impl Writer<'_> {
             let joined = joined.iter().map(|joined| self.element(&mut nodes, &known, joined)).collect();
             Fold { dims, inits, next, joined, then }
         });
-        let stores = stores.into_iter().map(|Put { result, at, of, inside, by }| {
+        let stores = stores.into_iter().map(|Put { result, at, of, inside, by, unique }| {
             for value in values(&known, &at) {
                 self.element(&mut nodes, &known, &value);
             }
@@ -1975,7 +1993,7 @@ impl Writer<'_> {
                     when = Some(when.map_or(fits, |when| nodes.binary(loops::Binary::And, when, fits)));
                 }
             }
-            Store { output: result, at: nodes.place(&known, &at), of, when, by }
+            Store { output: result, at: nodes.place(&known, &at), of, when, by, unique }
         });
         let stores = stores.collect();
         Part { dims, nodes: nodes.nodes, fold, stores }
@@ -2016,6 +2034,12 @@ impl Writer<'_> {
         // Every type here has one: an operation of another is refused before.
         let ty = stored(shape.element).unwrap_or(Ty::U8);
         match made {
+            // An integer captured by the loop and the same literal in its body must
+            // produce the same start expression, including for a dynamic layer update.
+            None if self.constants.contains_key(&at.0) => {
+                let bits = self.constants[&at.0] as u64;
+                nodes.add(loops::Node::Const(ty, bits & (u64::MAX >> (64 - 8 * ty.bytes()))))
+            }
             None => {
                 let input = self.inputs.iter().position(|value| *value == at.0).unwrap_or_else(|| {
                     self.inputs.push(at.0);

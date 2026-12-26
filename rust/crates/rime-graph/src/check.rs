@@ -108,6 +108,16 @@ fn rising(list: &[usize], i: usize) -> bool {
     i == 0 || list[i - 1] < list[i]
 }
 
+/// Whether two intervals share a byte. No end address needs to be representable, and an
+/// empty interval shares nothing, including when its start falls inside the other.
+pub fn overlap(a: u64, a_bytes: u64, b: u64, b_bytes: u64) -> bool {
+    if a <= b {
+        b_bytes > 0 && b - a < a_bytes
+    } else {
+        a_bytes > 0 && a - b < b_bytes
+    }
+}
+
 /// Whether two tensors have a byte in common, wherever a plan puts the workspace: a tensor and itself,
 /// or two whose given addresses overlap.
 pub(crate) fn same_bytes(tensors: &[Memory], a: usize, b: usize) -> bool {
@@ -124,13 +134,7 @@ pub(crate) fn same_bytes(tensors: &[Memory], a: usize, b: usize) -> bool {
                 start: b,
                 bytes: b_bytes,
             },
-        ) => {
-            if a <= b {
-                b_bytes > 0 && b - a < a_bytes
-            } else {
-                a_bytes > 0 && a - b < b_bytes
-            }
-        }
+        ) => overlap(a, a_bytes, b, b_bytes),
         _ => false,
     }
 }
@@ -391,13 +395,7 @@ fn share(program: &Program, plan: &Plan, users: &[Vec<usize>], a: usize, b: usiz
         (
             Memory::Workspace { bytes: a_bytes, .. },
             Memory::Workspace { bytes: b_bytes, .. },
-        ) => {
-            // `check_places` has shown that neither sum overflows.
-            a_bytes > 0
-                && b_bytes > 0
-                && plan.offsets[a] < plan.offsets[b] + b_bytes
-                && plan.offsets[b] < plan.offsets[a] + a_bytes
-        }
+        ) => overlap(plan.offsets[a], a_bytes, plan.offsets[b], b_bytes),
         _ => false,
     }
 }

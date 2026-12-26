@@ -99,7 +99,7 @@ impl Stream {
         self.submit(
             graph.context(),
             buffers,
-            (executable.clone(), turn),
+            (executable.clone(), turn, graph.peers.clone()),
             |raw| {
                 raw.context().bind_to_thread()?;
                 let hosted = Hosted { host, addresses: graph.addresses() };

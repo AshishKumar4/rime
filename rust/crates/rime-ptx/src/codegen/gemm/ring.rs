@@ -38,7 +38,7 @@ use crate::codegen::gemm::grouped::{
 };
 use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Kept, epilogue_element};
 use crate::codegen::gemm::persistent::{
-    Stage4GemmSpec, b_rows, emit_gated_rows, emit_load_b_part, emit_tma_2d_atoms_stage4, tma_up,
+    Stage4GemmSpec, b_rows, dense_a_box_rows, emit_gated_rows, emit_load_b_part, emit_tma_2d_atoms_stage4, tma_up,
 };
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmLaunchPlan, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
@@ -366,6 +366,13 @@ impl WsRing<'_> {
         body.push(format!("{guard}{} [%r_fbar];", self.arrive));
     }
 
+    /// Once-per-warpgroup arrival freeing the WGMMA slot at `at`, guarded by `pred` (`%p_rel` or `%p_held`, which
+    /// holds only on thread `%r_twg == 0` of each consumer warpgroup).
+    fn free_wgmma_slot(&self, body: &mut Vec<String>, at: &str, pred: &str) {
+        body.push(format!("@{pred} add.u32 %r_fbar, {}, {at};", self.empty));
+        body.push(format!("@{pred} {} [%r_fbar];", self.arrive));
+    }
+
     /// The consumers' walk of the K steps (loop `L_WS_CK`): each step waits for its slot's full barrier at its phase,
     /// `compute`s its stage (given the step's index and the slot's base, `%r_kidx` and `%r_sbase`), then frees the slot:
     /// a proxy fence first where the slot's next stage is written by TMA (`async_writes`), the consumers' barrier, and
@@ -429,18 +436,19 @@ impl WsRing<'_> {
         self.side(WsRole::Consumer(Consumed::Wgmma { copied, in_flight: true }))
     }
 
-    /// Every consumer thread's arrival on the empty barrier of the slot a walk holds (`%r_hoff`), where `steps`, the
-    /// steps it has taken, is not 0.
+    /// Per-warpgroup arrival on the empty barrier of the slot a walk holds (`%r_hoff`), where `steps`, the steps it
+    /// has taken, is not 0 and this thread is a warpgroup signaling lane (`%p_rel`).
     fn free_held(&self, body: &mut Vec<String>, steps: &str) {
         body.push(format!("setp.ne.u32 %p_held, {steps}, 0;"));
-        self.free_slot(body, "%r_hoff", "@%p_held ");
+        body.push("and.pred %p_held, %p_held, %p_rel;".into());
+        self.free_wgmma_slot(body, "%r_hoff", "%p_held");
     }
 
     /// The consumers' walk of the K steps as Hopper's tensor cores take them (`wgmma`, loop `L_WS_CK`), whose products
     /// a stage reads as each step's land: each step waits for its slot's full barrier at its phase, fences the async
     /// proxy where producers wrote the slot through the generic one (`copied`), issues `multiply`'s asynchronous
     /// products of the slot (given `%r_kidx` and `%r_sbase`) between `wgmma.fence` and their commit, waits for them to
-    /// have read it, and frees it: every consumer thread arrives on its empty barrier. Then `after` (given `%r_kidx`)
+    /// have read it, and frees it once per warpgroup per destination CTA (`%p_rel`). Then `after` (given `%r_kidx`)
     /// does what the step's products leave to its registers alone, the slot already free.
     pub(crate) fn consume_wgmma_read<M, A>(&self, body: &mut Vec<String>, copied: bool, multiply: M, after: A) -> Ring
     where
@@ -455,7 +463,7 @@ impl WsRing<'_> {
         multiply(body, "%r_kidx", "%r_sbase");
         body.push("wgmma.commit_group.sync.aligned;".into());
         body.push("wgmma.wait_group.sync.aligned 0;".into());
-        self.free_slot(body, "%r_boff", "");
+        self.free_wgmma_slot(body, "%r_boff", "%p_rel");
         after(body, "%r_kidx");
         self.consume_tail(body);
         self.side(WsRole::Consumer(Consumed::Wgmma { copied, in_flight: false }))
@@ -688,6 +696,7 @@ pub(crate) fn emit_coalesced_row_stores(
         match out_dtype {
             GemmOutputDType::F32 if n.is_multiple_of(4) => 16,
             GemmOutputDType::Bf16 | GemmOutputDType::F16 if n.is_multiple_of(8) => 16,
+            GemmOutputDType::Bf16 | GemmOutputDType::F16 if n.is_multiple_of(4) => 8,
             GemmOutputDType::F8E4M3 if n.is_multiple_of(16) => 16,
             GemmOutputDType::F8E4M3 if n.is_multiple_of(8) => 8,
             _ => 0,
@@ -725,24 +734,34 @@ pub(crate) fn emit_coalesced_row_stores(
                     ));
                 }
                 GemmOutputDType::Bf16 => {
-                    for p in 0..4usize {
+                    let n_words = (vec_bytes / 4) as usize;
+                    for p in 0..n_words {
                         body.push(format!(
                             "cvt.rn.bf16x2.f32 %r_pk{p}, {}, {};",
                             regs[b + 2 * p + 1],
                             regs[b + 2 * p]
                         ));
                     }
-                    body.push(format!("st.global.v4.b32 {dst}, {{%r_pk0,%r_pk1,%r_pk2,%r_pk3}};"));
+                    if n_words == 4 {
+                        body.push(format!("st.global.v4.b32 {dst}, {{%r_pk0,%r_pk1,%r_pk2,%r_pk3}};"));
+                    } else {
+                        body.push(format!("st.global.v2.b32 {dst}, {{%r_pk0,%r_pk1}};"));
+                    }
                 }
                 GemmOutputDType::F16 => {
-                    for p in 0..4usize {
+                    let n_words = (vec_bytes / 4) as usize;
+                    for p in 0..n_words {
                         body.push(format!(
                             "cvt.rn.f16x2.f32 %r_pk{p}, {}, {};",
                             regs[b + 2 * p + 1],
                             regs[b + 2 * p]
                         ));
                     }
-                    body.push(format!("st.global.v4.b32 {dst}, {{%r_pk0,%r_pk1,%r_pk2,%r_pk3}};"));
+                    if n_words == 4 {
+                        body.push(format!("st.global.v4.b32 {dst}, {{%r_pk0,%r_pk1,%r_pk2,%r_pk3}};"));
+                    } else {
+                        body.push(format!("st.global.v2.b32 {dst}, {{%r_pk0,%r_pk1}};"));
+                    }
                 }
                 GemmOutputDType::F8E4M3 => {
                     let n_words = (vec_bytes / 4) as usize;
@@ -1503,8 +1522,10 @@ fn build_ws_tcgen05_kernel(
     let local_n = plan.tile_n / cta_group;
     let a_bytes = req.dtype.checked_tile_bytes(local_m * plan.tile_k).unwrap_or(0);
     let b_bytes = req.dtype.checked_tile_bytes(local_n * plan.tile_k).unwrap_or(0);
+    let a_box_rows = if is_gmm { local_m } else { dense_a_box_rows(&req, &plan) };
+    let a_tx_bytes = req.dtype.checked_tile_bytes(a_box_rows * plan.tile_k).unwrap_or(0);
     let row_bytes = req.dtype.checked_tile_bytes(plan.tile_k).unwrap_or(0);
-    let tx_bytes = u32::from(a_uses_tma) * a_bytes + u32::from(b_uses_tma) * b_bytes;
+    let tx_bytes = u32::from(a_uses_tma) * a_tx_bytes + u32::from(b_uses_tma) * b_bytes;
     let stage_stride = plan.stage_stride_bytes;
     let stages = plan.stages;
     let turns = plan.tmem_turns.max(1);
@@ -1873,9 +1894,9 @@ fn build_ws_tcgen05_kernel(
         }
     }
     body.push("L_AFTER_MBAR:".into());
-    if a_copied {
-        // Each stage's A tile zeroed once: a tile copies only its whole groups of eight rows, and the products read
-        // the groups past them, rows no output keeps, which then hold an earlier tile's rows or these zeros.
+    if a_copied || (a_uses_tma && a_box_rows < local_m) {
+        // Each stage's A tile zeroed once: a gathered tile copies only its whole groups of eight rows, and a few-row
+        // dense TMA product loads only `a_box_rows < local_m` rows; the tensor cores read all `local_m` rows.
         body.push("mov.b32 %r_pk0, 0;".into());
         body.push("shl.b32 %r_off, %r_tid, 4;".into());
         body.push("L_ZERO_A:".into());

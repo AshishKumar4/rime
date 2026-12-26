@@ -1610,4 +1610,16 @@ theorem accepted_never_stuck (S : Slice rime_graph.ranks.Schedule) (hfit : Ranks
   obtain ⟨rk, st, hR, hM, hall⟩ := ho h
   exact never_stuck (hM.meetings_of hR hall) (fun r hr => hR.nested hr) hs
 
+/-- **Independent rank launchers preserve progress through host waits.**
+This holds for any subset of ranks blocked on already submitted events. -/
+theorem accepted_hosted (S : Slice rime_graph.ranks.Schedule) (hfit : RanksFit S.val) :
+    rime_graph.ranks.agree S ⦃ o => o = .Ok () →
+      ∀ s, Reachable What.ranks AllReduces S.val.length (scheduleOf S.val) s →
+        ∀ posted, (∀ r < S.val.length, (s r).at_ = (scheduleOf S.val r).length) ∨
+          ∃ s' posted', Hosted What.ranks AllReduces S.val.length (scheduleOf S.val) s posted s' posted' ⦄ := by
+  refine WP.spec_mono (accepted_never_stuck S hfit) fun _ progress ok s hs posted => ?_
+  rcases progress ok s hs with done | ⟨_, step⟩
+  · exact .inl done
+  · exact .inr (hosted_progress _ _ _ _ posted step)
+
 end Rime.Graph.Ranks

@@ -1433,7 +1433,7 @@ impl Maker<'_> {
         let (starts, updates) = (self.reshape(found[1], &[given, 1]), self.reshape(source, &[given]));
         let into = self.spread(init, &[count]);
         let to = vec![Along { start: Some(0), at: None, size: 1 }];
-        let sums = self.like(Op::Scatter(Scatter { to, starts: vec![Some(0), None], by: Some(by) }), &[into, starts, updates]);
+        let sums = self.like(Op::Scatter(Scatter { unique: false, to, starts: vec![Some(0), None], by: Some(by) }), &[into, starts, updates]);
         self.becomes(sums, result);
     }
 }
@@ -1898,6 +1898,10 @@ impl Maker<'_> {
     /// A scatter by operations that a device does on memory that others change at the same time. Nothing where it is one
     /// already, or cannot be made of those.
     fn scatter(&mut self, scatter: &Scatter, node: &Node) -> Option<()> {
+        // A unique update does its arithmetic in registers and needs no atomic widening.
+        if scatter.unique {
+            return None;
+        }
         let [into, starts, updates] = node.operands[..] else {
             return None;
         };

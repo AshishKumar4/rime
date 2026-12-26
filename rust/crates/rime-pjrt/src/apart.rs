@@ -11,7 +11,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::Error;
-use crate::fuse::view_offset;
+use crate::fuse::{counters, view_offset};
 use rime_xla::loops::Index;
 use crate::flat::{Copied, Counted, constant, constants, copy, counted, counted_on, rename};
 use crate::partition::Local;
@@ -59,7 +59,7 @@ fn untried(program: &Program, tried: &BTreeSet<usize>) -> Option<(usize, usize)>
 
 /// The operand of `node` whose bytes its result is, as they are, where it only names them otherwise: a reshape, a bitcast,
 /// or a broadcast that only adds dimensions of one.
-fn renamed(node: &Node, values: &[Shape]) -> Option<Value> {
+pub(crate) fn renamed(node: &Node, values: &[Shape]) -> Option<Value> {
     let count = |value: Value| values[value].dims.iter().product::<u64>();
     match &node.op {
         Op::Reshape | Op::Bitcast => Some(node.operands[0]),
@@ -122,13 +122,11 @@ fn viewed_slice(of: &Shape, sizes: &[u64]) -> bool {
     };
     // The innermost dimension with a variable start has the smallest stride. Every other
     // possible displacement is a multiple of this one. Singleton counters never move.
-    let mut indices: Vec<_> = sizes.iter().enumerate()
-        .map(|(dim, size)| if *size == 1 { Index::default() } else { Index::dim(dim) })
-        .collect();
+    let mut indices = counters(sizes.len());
     let to = Index::ravel(&indices, sizes);
     indices[cut] = indices[cut].clone().plus(&Index::constant(1));
     let from = Index::ravel(&indices, &of.dims);
-    view_offset(&from, &to, of.element.bytes() as u64).is_some()
+    view_offset(&from, &to, sizes, of.element.bytes() as u64).is_some()
 }
 
 /// Writes out the loop at place `nth` of body `at`, turn by turn, if its turns take layers of one of `viewable`; and says

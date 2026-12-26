@@ -10,7 +10,7 @@ use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, CollapsedHookOut, CollapsedHooks,
-    GateActivation, GateForm, GatedReadSpec, MhcCollapsedNormSpec, MhcCollapsedOptions,
+    GateActivation, GateForm, GatedReadHooks, GatedReadSpec, MhcCollapsedNormSpec, MhcCollapsedOptions,
     MixedSourcesKind, MixedSourcesOptions, MixedSourcesSpec, ResidualMode, RowMapOut, RowMapSpec,
     RowNormEpilogue, RowNormKind, RowNormOperands, RowNormSpec,
     emit_block_quantize_ptx_with_options, emit_gated_read_ptx_with_facts,
@@ -810,7 +810,10 @@ fn gated_read_interleaved_forward_and_reverse_match_truth() {
         threads_per_block: 64,
         row_width_hint: cols as u32,
     };
-    let k_fwd = load(&gpu, &emit_gated_read_ptx_with_facts(fwd_spec, None, facts).unwrap());
+    let k_fwd = load(
+        &gpu,
+        &emit_gated_read_ptx_with_facts(fwd_spec, GatedReadHooks::default(), facts).unwrap(),
+    );
     let out_t = gpu.zeros(&mut stream, BufferDType::Bf16, &[rows as u64, cols as u64]).unwrap();
     stream.run(k_fwd.launch(&[&d_up, &d_st], &[&out_t], &[]).unwrap()).unwrap();
 
@@ -819,7 +822,10 @@ fn gated_read_interleaved_forward_and_reverse_match_truth() {
         has_other: true,
         ..fwd_spec
     };
-    let k_bwd = load(&gpu, &emit_gated_read_ptx_with_facts(bwd_spec, None, facts).unwrap());
+    let k_bwd = load(
+        &gpu,
+        &emit_gated_read_ptx_with_facts(bwd_spec, GatedReadHooks::default(), facts).unwrap(),
+    );
     let r_dup = gpu.zeros(&mut stream, BufferDType::Bf16, &[rows as u64, (ways * cols) as u64]).unwrap();
     let r_dst = gpu.zeros(&mut stream, BufferDType::Bf16, &[rows as u64, (ways * cols) as u64]).unwrap();
     stream
@@ -850,7 +856,7 @@ fn gated_read_interleaved_forward_and_reverse_match_truth() {
         &gpu,
         &emit_gated_read_ptx_with_facts(
             GatedReadSpec { has_other: false, ..bwd_spec },
-            Some((&hook, &outs)),
+            GatedReadHooks { streams_prologue: None, cotangent: Some((&hook, &outs)) },
             facts,
         )
         .unwrap(),
@@ -929,10 +935,10 @@ fn gated_read_interleaved_forward_and_reverse_match_truth() {
     let il_fwd_spec = GatedReadSpec { run_cols: c_cols as u32, ..contig_fwd_spec };
     let il_bwd_spec = GatedReadSpec { run_cols: c_cols as u32, ..contig_bwd_spec };
 
-    let k_cf = load(&gpu, &emit_gated_read_ptx_with_facts(contig_fwd_spec, None, facts).unwrap());
-    let k_cb = load(&gpu, &emit_gated_read_ptx_with_facts(contig_bwd_spec, None, facts).unwrap());
-    let k_if = load(&gpu, &emit_gated_read_ptx_with_facts(il_fwd_spec, None, facts).unwrap());
-    let k_ib = load(&gpu, &emit_gated_read_ptx_with_facts(il_bwd_spec, None, facts).unwrap());
+    let k_cf = load(&gpu, &emit_gated_read_ptx_with_facts(contig_fwd_spec, GatedReadHooks::default(), facts).unwrap());
+    let k_cb = load(&gpu, &emit_gated_read_ptx_with_facts(contig_bwd_spec, GatedReadHooks::default(), facts).unwrap());
+    let k_if = load(&gpu, &emit_gated_read_ptx_with_facts(il_fwd_spec, GatedReadHooks::default(), facts).unwrap());
+    let k_ib = load(&gpu, &emit_gated_read_ptx_with_facts(il_bwd_spec, GatedReadHooks::default(), facts).unwrap());
 
     let c_out = gpu.zeros(&mut stream, BufferDType::Bf16, &[1, c_cols as u64]).unwrap();
     let i_out = gpu.zeros(&mut stream, BufferDType::Bf16, &[1, c_cols as u64]).unwrap();

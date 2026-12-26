@@ -33,12 +33,12 @@ use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, FormalScratchSpec,
     GridDimRule, ScalarParamRule, ScratchFactor, logical_pack_factor,
 };
-use crate::codegen::inst::{PtxInst, PtxStmt};
 use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
     AffineScope, AxisSizeBound, BoxShape, Buffer, Coverage, Launch, Machine, MapGeometry, ParamValue, Program,
-    Pattern, Rounds, Run, ScratchSizeBound, ScratchTarget, Tally, Watch, Words, only_reduces_into, verify_affine_scratch_coverage,
+    Pattern, Rounds, Run, ScratchSizeBound, ScratchTarget, Tally, TensorMapTarget, Watch, Words, only_reduces_into,
+    verify_affine_scratch_coverage,
 };
 pub use crate::codegen::machine::EmittedWork;
 use crate::codegen::semantics::Swizzle;
@@ -101,18 +101,24 @@ pub fn audit_protocol(
     facts: NvidiaTargetFacts,
     turns: u64,
 ) -> Result<Audited, String> {
-    let stmts = kernel.body.stmts()?;
-    let program = Program::lower(stmts)?;
+    let program = Program::lower(kernel.body.stmts()?)?;
+    audit_program(kernel, abi, facts, turns, &program)
+}
+
+fn audit_program(
+    kernel: &PtxKernel,
+    abi: &FormalKernelAbi,
+    facts: NvidiaTargetFacts,
+    turns: u64,
+    program: &Program<'_>,
+) -> Result<Audited, String> {
     let mut audit = Audit {
         kernel,
         abi,
         facts,
         turns,
         free: free_dims(abi),
-        steals_tiles: stmts.iter().any(|stmt| {
-            matches!(stmt, PtxStmt::Op { inst: PtxInst::ClcTryCancel { .. }, .. })
-        }),
-        coverage: Coverage::new(&program, abi.smem_bytes),
+        coverage: Coverage::new(program, abi.smem_bytes),
         launches: 0,
         clusters: 0,
         moved_clusters: Cell::new(0),
@@ -120,7 +126,7 @@ pub fn audit_protocol(
         looks: Vec::new(),
         audited: Vec::new(),
         checked_scratches: vec![false; abi.scratch_specs.len()],
-        program: &program,
+        program,
     };
     audit.looks = audit.looked_at();
     let audited = audit.sweep().and_then(|defects| {
@@ -232,6 +238,7 @@ const fn is_free(rule: DimConstraint) -> bool {
         rule,
         DimConstraint::AnyPos
             | DimConstraint::AtLeast(_)
+            | DimConstraint::AtLeastMultipleOf { .. }
             | DimConstraint::MultipleOf(_)
             | DimConstraint::LogicalMultipleOf(_)
     )
@@ -260,6 +267,7 @@ fn source_of(rule: DimConstraint) -> Option<(DimRef, u64)> {
         )),
         DimConstraint::AnyPos
         | DimConstraint::AtLeast(_)
+        | DimConstraint::AtLeastMultipleOf { .. }
         | DimConstraint::MultipleOf(_)
         | DimConstraint::LogicalMultipleOf(_)
         | DimConstraint::Fixed(_)
@@ -326,6 +334,7 @@ fn free_dims(abi: &FormalKernelAbi) -> Vec<FreeDim> {
                     (u64::from(m) / gcd(m.into(), pack_of(abi, at)), 1)
                 }
                 DimConstraint::AtLeast(least) => (1, least.into()),
+                DimConstraint::AtLeastMultipleOf { min, mul } => (mul.into(), min.into()),
                 _ => (1, 1),
             };
             FreeDim { at, step, least, tile: None, cluster_tiles: 1, in_grid: false }
@@ -496,6 +505,10 @@ enum Integers {
     /// hold every element, however late their place (lengths past every end, a cache's keys a row of its table's pages
     /// holds among them), while the operands past them agree, as ids that must match do, and hold bits.
     Raised,
+    /// `[0, i32::MAX)` bounds in operands 0..2, `i32::MAX` length in operand 2, and `0` in trailing index tables
+    /// (e.g. `page_table` after `span_start`, `span_end`, `kv_lens`) so valid-page loops execute alongside `Raised`'s
+    /// out-of-bounds skip coverage.
+    RaisedIndexed,
 }
 
 impl Integers {
@@ -506,6 +519,7 @@ impl Integers {
         match self {
             Self::Each(pattern) => pattern,
             Self::Raised => Pattern::Constant(if before == 0 { 0 } else { i32::MAX as u32 }),
+            Self::RaisedIndexed => Pattern::Constant(if before == 1 || before == 2 { i32::MAX as u32 } else { 0 }),
         }
     }
 }
@@ -677,16 +691,19 @@ fn build_launch(
                         ));
                     }
                 };
-                ParamValue::TensorMap(BoxShape {
-                    rows,
-                    row_bytes: row as u32,
-                    swizzle,
-                    rank: spec.rank as u8,
-                    data_type: spec.data_type,
-                    is_output: false,
-                    writable: false,
-                    initialized: true,
-                })
+                ParamValue::TensorMap(
+                    BoxShape {
+                        rows,
+                        row_bytes: row as u32,
+                        swizzle,
+                        rank: spec.rank as u8,
+                        data_type: spec.data_type,
+                        is_output: false,
+                        writable: false,
+                        initialized: true,
+                    },
+                    TensorMapTarget::ReadOnlyInput,
+                )
             }
             KernelParamBinding::TmaOutput { ret_index, spec } => {
                 let row = spec
@@ -707,16 +724,30 @@ fn build_launch(
                     }
                 };
                 let slot = storage_slot(abi, usize::from(ret_index));
-                ParamValue::TensorMap(BoxShape {
-                    rows,
-                    row_bytes: row as u32,
-                    swizzle,
-                    rank: spec.rank as u8,
-                    data_type: spec.data_type,
-                    is_output: true,
-                    writable: buffers[slot].writable,
-                    initialized: buffers[slot].initialized,
-                })
+                let element_bytes = spec
+                    .data_type
+                    .element_bytes()
+                    .ok_or_else(|| format!("tensor map of `{}` packs elements", param.name))?;
+                ParamValue::TensorMap(
+                    BoxShape {
+                        rows,
+                        row_bytes: row as u32,
+                        swizzle,
+                        rank: spec.rank as u8,
+                        data_type: spec.data_type,
+                        is_output: true,
+                        writable: buffers[slot].writable,
+                        initialized: buffers[slot].initialized,
+                    },
+                    TensorMapTarget::Output(MapGeometry {
+                        buffer: slot,
+                        rank: spec.rank as usize,
+                        dims: spec.global_dim,
+                        strides: spec.global_stride_bytes,
+                        boxes: spec.box_dim,
+                        element_bytes,
+                    }),
+                )
             }
         };
         params.push((param.name.clone(), value));
@@ -741,6 +772,11 @@ fn min_dim_lower_bound(constraint: Option<&DimConstraint>) -> i128 {
     match constraint {
         Some(DimConstraint::Fixed(v)) => i128::from((*v).max(1)),
         Some(DimConstraint::MultipleOf(v)) | Some(DimConstraint::AtLeast(v)) => i128::from((*v).max(1)),
+        Some(DimConstraint::AtLeastMultipleOf { min, mul }) => {
+            let m = u64::from((*mul).max(1));
+            let lo = u64::from((*min).max(1)).div_ceil(m) * m;
+            i128::from(lo)
+        }
         _ => 1,
     }
 }
@@ -1319,7 +1355,6 @@ struct Audit<'a> {
     turns: u64,
     program: &'a Program<'a>,
     free: Vec<FreeDim>,
-    steals_tiles: bool,
     coverage: Coverage,
     launches: usize,
     /// Clusters in them that were to be run.
@@ -1484,13 +1519,30 @@ impl Audit<'_> {
             let mut shape = vec![Extent::Whole(1); self.free.len()];
             shape[i] = extent;
             let reach = self.free[i].size(extent);
-            for (dim, extent) in self.free.iter().zip(&mut shape) {
+            let mut grew_companion = false;
+            for (j, (dim, ext)) in self.free.iter().zip(&mut shape).enumerate() {
+                if j == i {
+                    continue;
+                }
                 // A grid axis of single elements counts batches or heads, not positions.
                 if let Some(tile) = dim.tile.filter(|tile| dim.in_grid && *tile > 1) {
-                    *extent = Extent::Whole(reach.div_ceil(tile * dim.cluster_tiles));
+                    *ext = Extent::Whole(reach.div_ceil(tile * dim.cluster_tiles));
                 }
             }
-            self.run_shapes(&[(shape, Values::Uniform)])?;
+            self.run_shapes(&[(shape.clone(), Values::Uniform)])?;
+            if self.missed().is_some() || !self.coverage.pipelines.turned_over() {
+                for (j, (dim, ext)) in self.free.iter().zip(&mut shape).enumerate() {
+                    if j != i && !dim.in_grid && dim.tile.is_none() && self.steers(dim.at) {
+                        // Grow companion integer/bitmask axes (e.g. `key_words` for `spans.bits`)
+                        // alongside the walked loop so tiles past word 0 are audited too.
+                        *ext = Extent::Whole(reach.div_ceil(16).max(tiles));
+                        grew_companion = true;
+                    }
+                }
+                if grew_companion {
+                    self.run_shapes(&[(shape, Values::Uniform)])?;
+                }
+            }
             if self.missed().is_none() && self.coverage.pipelines.turned_over() {
                 break;
             }
@@ -1538,7 +1590,7 @@ impl Audit<'_> {
     fn run_planned(&mut self, planned: Vec<Planned>) -> Result<(), String> {
         self.launches += planned.len();
         audit_dump::batch("sweep")?;
-        let ran = Self::run((self.program, self.steals_tiles), &planned, self.clusters, &mut self.coverage);
+        let ran = Self::run(self.program, &planned, self.clusters, &mut self.coverage);
         audit_dump::verdict(&ran)?;
         self.clusters += ran?;
         for plan in &planned {
@@ -1562,7 +1614,7 @@ impl Audit<'_> {
     /// Runs the clusters of `planned`, before which there were `before`: those that do the same as one, and those that
     /// differ at the same time. How many they are.
     fn run(
-        (program, steals_tiles): (&Program<'_>, bool),
+        program: &Program<'_>,
         planned: &[Planned],
         before: usize,
         coverage: &mut Coverage,
@@ -1573,8 +1625,10 @@ impl Audit<'_> {
         let stealing: Vec<Option<Launch>> = planned
             .iter()
             .map(|Planned { launch, origins, .. }| {
-                let pending_tiles = origins.iter().skip(1).copied().take(3).collect();
-                (steals_tiles && !origins.is_empty()).then(|| Launch { pending_tiles, ..launch.clone() })
+                (program.steals_tiles && !origins.is_empty()).then(|| Launch {
+                    pending_tiles: origins.iter().skip(1).copied().take(TILES_PER_CTA as usize).collect(),
+                    ..launch.clone()
+                })
             })
             .collect();
         let mut runs: Vec<Run<'_>> = Vec::new();
@@ -1752,7 +1806,7 @@ impl Audit<'_> {
     fn raise(&self, starts: &mut [u32], moved: &[Planned]) -> Result<bool, String> {
         let mut coverage = Coverage::new(self.program, self.abi.smem_bytes);
         audit_dump::batch("alignment")?;
-        let ran = Self::run((self.program, self.steals_tiles), moved, 0, &mut coverage);
+        let ran = Self::run(self.program, moved, 0, &mut coverage);
         audit_dump::verdict(&ran)?;
         self.moved_clusters.set(self.moved_clusters.get() + ran?);
         let moves = coverage.moves.iter().map(|((buffer, _), moves)| (*buffer, moves.bytes));
@@ -1809,6 +1863,7 @@ impl Audit<'_> {
         let most = ends.last().copied().unwrap_or(0);
         // Bounds in two operands hold elements only where the operands differ; one integer operand has nothing to raise.
         let raised = (integer_operands > 1).then_some(Integers::Raised);
+        let raised_indexed = (integer_operands > 2).then_some(Integers::RaisedIndexed);
         let contents = match (steered, values) {
             (false, _) => vec![Integers::ZERO],
             (true, Values::Ordinary) => vec![split(most)],
@@ -1824,6 +1879,7 @@ impl Audit<'_> {
             ]
             .into_iter()
             .chain(raised)
+            .chain(raised_indexed)
             .chain(ends.iter().map(|end| split(*end)))
             .collect(),
         };
@@ -1997,15 +2053,14 @@ impl Audit<'_> {
 mod tests {
     use super::*;
     use crate::codegen::pipeline::OverlapRule;
-    use crate::codegen::reduction::ReductionIoDType;
     use rime_facts::TargetSm;
     use crate::codegen::abi::{FormalScratchSpec, decode_formal_abi, dtype_bit, encode_formal_abi};
     use crate::codegen::attention::{
         AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionPlanRequest, GRADIENTS_MADE, AttentionScheduleKind, AttentionSurface,
-        QsaAttentionSpec, emit_attention_ptx, emit_qsa_attention_fwd_ptx,
+        emit_attention_ptx,
     };
     use crate::codegen::gemm::{GemmCodegenSpec, emit_gemm_ptx};
-    use crate::codegen::inst::{Guard, Imm, Operand, ScalarOp, parse_ptx_body};
+    use crate::codegen::inst::{Guard, Imm, Operand, PtxInst, PtxStmt, ScalarOp, parse_ptx_body};
     use crate::codegen::ir::{
         GeneratedKernel, KernelDirectives, MmaDType, PtxParam, PtxParamKind, PtxType, SwizzleMode,
         encode_smem_matrix_desc, swizzle_lbo_sbo,
@@ -2460,14 +2515,16 @@ mod tests {
         }
     }
 
-    /// TMA reads Hopper's tile of `dQ` (`bwd::reduces_dq`) out of the stage the step has done with until thread 0, which
-    /// sent it, waits for the reads, before the ring loads the stage again or the CTA ends.
+    /// TMA reads Hopper's tile of `dQ` (`bwd::reduces_dq`) out of its staging buffer until the elected lane waits for
+    /// the reads, before the next tile overwrites the buffer (or the ring reloads its stage) and before the CTA ends.
     #[test]
     fn a_tile_of_dq_is_read_before_its_stage_is_loaded_again_or_the_cta_ends() {
         const IS_READ: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::BulkWait { read: true, .. });
         let (_, generated) = backward_of(TargetSm::Sm90a);
         assert_eq!(audit(&generated, TargetSm::Sm90a, |_| {}).map(|_| ()), Ok(()));
-        let ended = audit(&generated, TargetSm::Sm90a, |s| drop_first(s, IS_READ)).expect_err("ended during a read");
+        let overwritten = audit(&generated, TargetSm::Sm90a, |s| drop_first(s, IS_READ)).expect_err("overwrote during a read");
+        assert!(overwritten.contains("cp.reduce.async.bulk.tensor") || overwritten.contains("bulk copies"), "{overwritten}");
+        let ended = audit(&generated, TargetSm::Sm90a, |s| drop_last(s, IS_READ)).expect_err("ended during a read");
         assert!(ended.contains("bulk copies"), "{ended}");
     }
 
@@ -2812,19 +2869,33 @@ mod tests {
 
     /// The body of that block, which takes its second operand from the descriptor `second` puts in `%rd5`.
     fn wgmma_body(fill: &str, publish: &str, second: &str) -> String {
+        let tile = format!(
+            "mov.u32 %r2, 0;
+             L_FILL: add.u32 %r3, %r1, %r2;
+             {fill}
+             add.u32 %r2, %r2, 16;
+             setp.lt.u32 %p0, %r2, 64;
+             @%p0 bra L_FILL;"
+        );
+        wgmma_tiles("", &tile, publish, second, 1)
+    }
+
+    fn wgmma_tiles(setup: &str, tile: &str, publish: &str, second: &str, turns: u32) -> String {
         let (lbo, sbo) = swizzle_lbo_sbo(SwizzleMode::B128);
         let desc = encode_smem_matrix_desc(0, lbo, sbo, 0, SwizzleMode::B128);
+        let repeat = if turns > 1 {
+            format!("bar.sync 0; add.u32 %r7, %r7, 1; setp.lt.u32 %p7, %r7, {turns}; @%p7 bra L_TURN;")
+        } else {
+            String::new()
+        };
         format!(
             "ld.param.u64 %rd0, [out];
              ld.param.u64 %rd1, [in];
              mov.u32 %r0, %tid.x;
              mul.lo.u32 %r1, %r0, 64;
-             mov.u32 %r2, 0;
-             L_FILL: add.u32 %r3, %r1, %r2;
-             {fill}
-             add.u32 %r2, %r2, 16;
-             setp.lt.u32 %p0, %r2, 64;
-             @%p0 bra L_FILL;
+             {setup}
+             mov.u32 %r7, 0;
+             L_TURN: {tile}
              {publish}
              mov.f32 %f0, 0f00000000; mov.f32 %f1, %f0; mov.f32 %f2, %f0; mov.f32 %f3, %f0;
              mov.u64 %rd2, {desc};
@@ -2833,6 +2904,7 @@ mod tests {
              wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {{%f0, %f1, %f2, %f3}}, %rd2, %rd5, 1, 1, 1, 0, 0;
              wgmma.commit_group.sync.aligned;
              wgmma.wait_group.sync.aligned 0;
+             {repeat}
              mov.u32 %r4, %ctaid.x;
              mul.lo.u32 %r4, %r4, 128;
              add.u32 %r4, %r4, %r0;
@@ -2904,6 +2976,115 @@ mod tests {
             subbyte_fp4: false,
             starts: Default::default(),
             ptx_blake3: [0; 32],
+        }
+    }
+
+    /// The final lane's clamp excludes lane 1 so it reads its own word. This
+    /// is both an observable value and, used as an index, an out-of-bounds
+    /// access the other lanes' clamps cannot justify.
+    #[test]
+    fn shuffled_indices_obey_the_receiving_lanes_clamp() {
+        use crate::codegen::machine::launch::{ParamVal, read_u32s, s32_bytes, try_run_ptx_stmts};
+
+        let body = |clamp: &str, source: &str| format!(
+            "ld.param.u64 %rd0, [in];
+             ld.param.u64 %rd1, [out];
+             mov.u32 %r0, %tid.x;
+             and.b32 %r1, %r0, 31;
+             mov.u32 %r2, 31;
+             mov.u32 %r5, 1;
+             {clamp}
+             shfl.sync.idx.b32 %r3, {source}, 1, %r2, 0xffffffff;
+             mul.wide.u32 %rd2, %r3, 4;
+             add.u64 %rd3, %rd0, %rd2;
+             ld.global.u32 %r4, [%rd3];
+             mul.wide.u32 %rd4, %r0, 4;
+             add.u64 %rd5, %rd1, %rd4;
+             st.global.u32 [%rd5], %r4;
+             ret;"
+        );
+        let varying = body("xor.b32 %r2, %r1, 31;", "%r1");
+        let result = try_run_ptx_stmts(
+            &parse_ptx_body(&[&varying]).unwrap(), None, [1; 3], [1; 3], 32, 0,
+            &[("in", ParamVal::Buf(0)), ("out", ParamVal::Buf(1))],
+            vec![s32_bytes(&(0..32).collect::<Vec<_>>()), vec![0; 128]],
+        ).unwrap();
+        let mut expected = [1; 32];
+        expected[31] = 31;
+        assert_eq!(read_u32s(&result.buffers[1]), expected);
+
+        let mut abi = row_of_floats(1);
+        abi.arg_specs[0].dims[0] = DimConstraint::Fixed(2);
+        let params = [("in", PtxType::U64), ("out", PtxType::U64)];
+        let audit = |body| audit_of(TargetSm::Sm90a, &params, &abi, body);
+        audit(body("", "%r1")).unwrap();
+        audit(varying).expect_err("lane 31 reads past the pair");
+        let unknown = "setp.eq.u32 %p0, %r1, 31; @%p0 ld.global.u32 %r2, [%rd0];";
+        audit(body(unknown, "%r5")).expect_err("even a uniform source needs a known clamp in every lane");
+    }
+
+    /// An inner loop recomputes the row address from the enclosing loop's counter.
+    /// Reentering it must see the next row even if a cached input is a vector of
+    /// thread indices. A later row may overrun or change the membership of a
+    /// shuffle. A missing barrier lets another warp see a producer too early.
+    #[test]
+    fn a_reentered_address_run_keeps_the_single_step_hazards() {
+        let mut abi = row_of_floats(1);
+        abi.arg_specs[0].dims[0] = DimConstraint::Fixed(256);
+        let param = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
+        for (rows, wait, mask, clean) in [
+            (2, "bar.sync 0;", "0xffffffff", true),
+            (3, "bar.sync 0;", "0xffffffff", false),
+            (2, "", "0xffffffff", false),
+            (2, "bar.sync 0;", "%r7", false),
+        ] {
+            let body = format!(
+                "ld.param.u64 %rd0, [in];
+                 ld.param.u64 %rd1, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 L_ROW:
+                 sub.u32 %r7, 0xffffffff, %r1;
+                 mov.u32 %r2, 0;
+                 L_TURN:
+                 shfl.sync.bfly.b32 %r6, %r0, 1, 31, {mask};
+                 mad.lo.u32 %r3, %r1, 128, %r6;
+                 mul.wide.u32 %rd2, %r3, 4;
+                 add.u64 %rd3, %rd0, %rd2;
+                 ld.global.f32 %f1, [%rd3];
+                 shl.b32 %r4, %r0, 2;
+                 xor.b32 %r5, %r4, 128;
+                 st.shared.f32 [%r4], %f1;
+                 {wait}
+                 ld.shared.f32 %f2, [%r5];
+                 bar.sync 0;
+                 add.u32 %r2, %r2, 1;
+                 setp.lt.u32 %p0, %r2, 5;
+                 @%p0 bra L_TURN;
+                 add.u32 %r1, %r1, 1;
+                 setp.lt.u32 %p1, %r1, {rows};
+                 @%p1 bra L_ROW;
+                 mul.wide.u32 %rd4, %r0, 4;
+                 add.u64 %rd5, %rd1, %rd4;
+                 st.global.f32 [%rd5], %f2;
+                 ret;"
+            );
+            let kernel = PtxKernel {
+                name: "reentered".into(), params: vec![param("in"), param("out")],
+                directives: KernelDirectives::default(), extern_shared_sym: None,
+                reg_decls: Vec::new(), body: vec![body].into(),
+            };
+            let mut program = Program::lower(kernel.body.stmts().unwrap()).unwrap();
+            let run = |p: &Program<'_>| audit_program(&kernel, &abi, facts(TargetSm::Sm90a), 0, p)
+                .map(|found| (found.starts, found.defects, found.alike_turns));
+            let accelerated = run(&program);
+            let reused = program.single_step();
+            if !wait.is_empty() {
+                assert!(reused);
+            }
+            let reference = run(&program);
+            assert_eq!(reference.is_ok(), clean, "{reference:?}");
+            assert_eq!(accelerated, reference);
         }
     }
 
@@ -5284,6 +5465,49 @@ mod tests {
             });
             assert!(broken.contains(&OverlapRule::LoadsInFlight), "{target:?}: {broken:?}");
         }
+
+        // A pair held over from outside the loop cannot supply overlap
+        // for the other two words, which arrive one at a time every turn.
+        for (together, hoisted, pad_from) in [
+            (true, false, None), (false, false, None), (false, true, None),
+            (false, false, Some(0)), (false, false, Some(1)),
+        ] {
+            let setup = if hoisted {
+                "ld.global.v2.f32 {%f4,%f5}, [%rd1];
+                 ld.global.v2.f32 {%f6,%f7}, [%rd1+8];
+                 cvt.rn.bf16x2.f32 %r8, %f5, %f4;
+                 cvt.rn.bf16x2.f32 %r9, %f7, %f6;"
+            } else { "" };
+            let mut tile = String::new();
+            for offset in [0, 16, 32, 48] {
+                let first = "ld.global.v4.f32 {%f4,%f5,%f6,%f7}, [%rd1];";
+                let next = "ld.global.v4.f32 {%f8,%f9,%f10,%f11}, [%rd1+16];";
+                let pack = "cvt.rn.bf16x2.f32 %r8, %f5, %f4;
+                            cvt.rn.bf16x2.f32 %r9, %f7, %f6;";
+                if hoisted {
+                    tile += "ld.global.v2.f32 {%f8,%f9}, [%rd1+16];
+                             cvt.rn.bf16x2.f32 %r10, %f9, %f8;
+                             ld.global.v2.f32 {%f10,%f11}, [%rd1+24];";
+                } else {
+                    let (a, b) = if together { (next, pack) } else { (pack, next) };
+                    tile += &format!("{first} {a} {b} cvt.rn.bf16x2.f32 %r10, %f9, %f8;");
+                }
+                tile += "cvt.rn.bf16x2.f32 %r11, %f11, %f10;";
+                if let Some(turn) = pad_from {
+                    tile += "mov.u32 %r6, %laneid; setp.eq.u32 %p6, %r6, 0;";
+                    tile += &format!("setp.ge.u32 %p5, %r7, {turn}; and.pred %p6, %p6, %p5;");
+                    for reg in 8..12 {
+                        tile += &format!("@%p6 mov.b32 %r{reg}, 0;");
+                    }
+                }
+                tile += &format!("st.shared.v4.b32 [%r1+{offset}], {{%r8,%r9,%r10,%r11}};\n");
+            }
+            let code = wgmma_tiles(setup, &tile, "fence.proxy.async.shared::cta; bar.sync 0;", "mov.u64 %rd5, %rd2;", 2);
+            let result = audited(TargetSm::Sm90a, 1, code).unwrap();
+            let serial = result.defects.iter().any(|d| d.rule == OverlapRule::LoadsInFlight);
+            assert_eq!(serial, !together);
+            assert!(!result.defects.iter().any(|d| d.rule == OverlapRule::LiveBuffers));
+        }
     }
 
     #[test]
@@ -5304,45 +5528,39 @@ mod tests {
         assert_eq!(broken, [OverlapRule::NeededWaits]);
     }
 
-    /// Copies, scores and values of three key tiles at once, in tensor memory.
-    fn qsa(target_sm: TargetSm) -> GeneratedKernel {
-        let req = AttentionPlanRequest {
-            kind: AttentionScheduleKind::QsaForward,
+    /// Copies, scores and values of key tiles in flight together (`emit_attention_ptx`).
+    fn prefill_attention(target_sm: TargetSm) -> GeneratedKernel {
+        let is_blackwell = target_sm == TargetSm::Sm100a;
+        let spec = AttentionCodegenSpec {
+            symbol: format!("rime_protocol_attn_{target_sm:?}").to_lowercase(),
+            target_sm,
+            direction: AttentionDirection::Forward,
             dtype: MmaDType::Bf16,
-            batch: 1,
-            seq_q: 1024,
-            seq_kv: 1024,
-            num_q_heads: 8,
-            num_kv_heads: 2,
+            block_q: if is_blackwell { 128 } else { 64 },
+            block_kv: 64,
             head_dim: 64,
             value_dim: 64,
-            page_size: 0,
+            stages: if is_blackwell { 3 } else { 2 },
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
             mask: AttentionMask::Causal,
             softcap: false,
-            has_sinks: false,
-            has_doc_ids: false,
-            accurate: false,
-            uses_pdl: false,
-            requested_block_q: 0,
-            requested_block_kv: 0,
-            requested_stages: 0,
-            requested_splits: 0,
-            keeps_probabilities: false,
-            staged_key_bytes: 0,
-            values_in_key: false,
-            makes: GRADIENTS_MADE,
-            split_grads: false,
+            gqa_ratio: 1,
+            swizzle: if is_blackwell { SwizzleMode::B128 } else { SwizzleMode::None },
+            surface: AttentionSurface::default(),
+            kv_splits: 1,
+            packed_heads: 1,
         };
-        let spec = QsaAttentionSpec { target_sm, io_dtype: ReductionIoDType::Bf16, req };
-        emit_qsa_attention_fwd_ptx(spec).expect("a legal kernel")
+        emit_attention_ptx(&spec).expect("a legal attention kernel")
     }
 
     #[test]
     fn dependent_products_of_different_tiles_overlap() {
-        let target = TargetSm::Sm100a;
-        let clean = qsa(target);
-        assert!(clean.known_defects.is_empty());
-        let broken = newly_broken(&clean, target, |stmts, _| {
+        let ampere = prefill_attention(TargetSm::Sm80);
+        assert!(ampere.known_defects.is_empty());
+        let broken = newly_broken(&ampere, TargetSm::Sm80, |stmts, _| {
             for stmt in stmts.iter_mut() {
                 if let Some(PtxInst::CpAsyncWait { pending }) = inst_mut(stmt) {
                     *pending = 0;
@@ -5350,14 +5568,21 @@ mod tests {
             }
         });
         assert!(broken.contains(&OverlapRule::LoadsInFlight), "{broken:?}");
+
+        let target = TargetSm::Sm100a;
+        let clean = prefill_attention(target);
+        assert!(clean.known_defects.is_empty());
         let broken = newly_broken(&clean, target, |stmts, _| {
-            // Wait for the values of a tile before the scores of the next are multiplied.
-            let values = all(stmts, |i| matches!(i, PtxInst::Tcgen05Commit { .. }))[1];
+            // Wait for the values of a tile (`o_full`) before the scores of the next are multiplied.
+            let mma_loop = label(stmts, "L_MMA_LOOP");
+            let values = (mma_loop..stmts.len())
+                .find(|&i| matches!(inst(&stmts[i]), Some(PtxInst::Tcgen05Commit { .. })))
+                .expect("PV commit in MMA loop");
             insert(
                 stmts,
                 values + 1,
                 "L_MUTANT_WAIT:
-                 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar_pv], %r_turn;
+                 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_b;
                  @!%p_wait bra L_MUTANT_WAIT;",
             );
         });
@@ -5411,6 +5636,81 @@ mod tests {
         ] {
             assert!(parse_ptx_body(&[stmt]).is_err(), "{stmt}");
         }
+    }
+
+    #[test]
+    fn tma_store_rejects_readonly_input_map_and_rank_mismatch() {
+        let facts = facts(TargetSm::Sm90a);
+        let spec = crate::codegen::gemm::Stage4GemmSpec {
+            target_sm: TargetSm::Sm90a,
+            req: crate::codegen::gemm::GemmPlanRequest {
+                kind: crate::codegen::gemm::GemmKernelKind::Dense,
+                dtype: MmaDType::Bf16,
+                output_dtype: crate::codegen::gemm::GemmOutputDType::Bf16,
+                epilogue: crate::codegen::gemm::GemmEpilogue::Plain,
+                scale_mode: crate::codegen::gemm::GemmScaleMode::None,
+                gather_mode: crate::codegen::gemm::GemmGatherMode::None,
+                m: 128,
+                n: 128,
+                k: 64,
+                groups: 1,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: true,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 128,
+                requested_tile_n: 128,
+                requested_tile_k: 64,
+                requested_stages: 0,
+                requested_splits: 0,
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: crate::codegen::gemm::GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let kernel = crate::codegen::gemm::emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
+
+        // 1. Retargeting a TMA store to read-only input `tmap_a` MUST fail audit.
+        let base_stmts = kernel.module.kernels[0].body.stmts().expect("typed body");
+        let input_map = base_stmts
+            .iter()
+            .find_map(|stmt| match inst(stmt) {
+                Some(PtxInst::TmaLoad { map, .. }) => Some(map.clone()),
+                _ => None,
+            })
+            .expect("expected TmaLoad in Hopper dense kernel");
+        let mut stmts_in = base_stmts.to_vec();
+        let mut patched = false;
+        for stmt in &mut stmts_in {
+            if let Some(PtxInst::TmaStore { map, .. }) = inst_mut(stmt) {
+                *map = input_map.clone();
+                patched = true;
+            }
+        }
+        assert!(patched, "expected TmaStore in Hopper dense TMA-epilogue kernel");
+        let mut k_in = kernel.module.kernels[0].clone();
+        k_in.body = stmts_in.into();
+        let err_in = audit_protocol(&k_in, &kernel.formal_abi, facts, kernel.turns)
+            .expect_err("TMA store targeting ReadOnlyInput tmap_a must be rejected");
+        assert!(err_in.contains("read-only input"), "unexpected error: {err_in}");
+
+        // 2. Mismatched coordinate rank (3 coords on 2D TmaOutput) MUST fail audit.
+        let mut stmts_rank = base_stmts.to_vec();
+        for stmt in &mut stmts_rank {
+            if let Some(PtxInst::TmaStore { coords, .. }) = inst_mut(stmt) {
+                let extra = coords[0].clone();
+                coords.push(extra);
+            }
+        }
+        let mut k_rank = kernel.module.kernels[0].clone();
+        k_rank.body = stmts_rank.into();
+        let err_rank = audit_protocol(&k_rank, &kernel.formal_abi, facts, kernel.turns)
+            .expect_err("TMA store with mismatched coordinate rank must be rejected");
+        assert!(err_rank.contains("coordinate rank"), "unexpected error: {err_rank}");
     }
 
     #[test]

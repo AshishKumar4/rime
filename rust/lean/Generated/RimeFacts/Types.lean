@@ -580,14 +580,14 @@ structure work.Latencies where
   per_byte : F64
 
 /-- [rime_facts::work::Serial]
-    Source: 'crates/rime-facts/src/work.rs', lines 1778:0-1781:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1805:0-1808:1
     Visibility: public -/
 structure work.Serial where
   consumers : Std.I64
   ahead : F64
 
 /-- [rime_facts::work::ResidentWave]
-    Source: 'crates/rime-facts/src/work.rs', lines 1803:0-1815:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1830:0-1842:1 -/
 structure work.ResidentWave where
   per_program : work.Work
   «at» : work.Rates
@@ -602,19 +602,19 @@ structure work.ResidentWave where
   lone : F64
 
 /-- [rime_facts::work::FusedSchedule]
-    Source: 'crates/rime-facts/src/work.rs', lines 1950:0-1952:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1977:0-1979:1
     Visibility: public -/
 structure work.FusedSchedule where
   facts : work.PricedTarget
 
 /-- [rime_facts::work::WalkSchedule]
-    Source: 'crates/rime-facts/src/work.rs', lines 1986:0-1988:1
+    Source: 'crates/rime-facts/src/work.rs', lines 2013:0-2015:1
     Visibility: public -/
 structure work.WalkSchedule where
   facts : work.PricedTarget
 
 /-- [rime_facts::work::KernelFormsKind]
-    Source: 'crates/rime-facts/src/work.rs', lines 2036:0-2040:1
+    Source: 'crates/rime-facts/src/work.rs', lines 2063:0-2067:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive work.KernelFormsKind where

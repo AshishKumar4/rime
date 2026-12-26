@@ -27,6 +27,7 @@ pub mod chunk_bwd;
 pub mod chunk_fwd;
 pub mod conv1d;
 pub mod gates;
+mod gram;
 mod heads;
 mod inverse;
 mod lanes;
@@ -68,7 +69,7 @@ pub use step::{
 
 use rime_facts::TargetSm;
 
-use chunk_bwd::{Tail, emit_copy_rows};
+use chunk_bwd::{CopyOrder, Tail, emit_copy_rows};
 use crate::codegen::abi::FormalKernelAbi;
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::prefetch::{Copies, StepRing, emit_shared_ring, with_ring_registers};
@@ -2514,7 +2515,7 @@ fn build_mma_sync_rec_kernel(
         body.push(format!("mul.wide.u32 %rd_off, {actual_chunk}, {k_tile_bytes};"));
         body.push("add.u64 %rd_ck, %rd_k, %rd_off;".into());
         emit_copy_rows(
-            body, "%rd_ck", "%r_sbase", spec.chunk_size, k_row_bytes, k_row_bytes, u64::from(k_row_bytes), false,
+            body, "%rd_ck", "%r_sbase", spec.chunk_size, k_row_bytes, k_row_bytes, u64::from(k_row_bytes), CopyOrder::Linear,
             Tail::Zeros, threads_per_block, &format!("RK_{suffix}"),
         );
         if loads_b {
@@ -2522,7 +2523,7 @@ fn build_mma_sync_rec_kernel(
             body.push("add.u64 %rd_cv, %rd_v, %rd_off;".into());
             let tail = if values_are_states { Tail::Whole } else { Tail::Zeros };
             emit_copy_rows(
-                body, "%rd_cv", "%r_load_v", b_rows, b_row_bytes, b_row_bytes, u64::from(b_row_bytes), false, tail,
+                body, "%rd_cv", "%r_load_v", b_rows, b_row_bytes, b_row_bytes, u64::from(b_row_bytes), CopyOrder::Linear, tail,
                 threads_per_block, &format!("RV_{suffix}"),
             );
         }
@@ -4033,13 +4034,13 @@ mod tests {
         };
         let s32_bytes = |v: &[i32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
 
-        // 1. Forked / checkpointed `RecurrentStepPool` with `LDG.E.128` (`dv = 16`, multiple of 4):
-        //    `slots = 4`, `B = 4`, `H = 2`, `Dk = 8`, `Dv = 16`, delta-rule + PerKeyDim + skip.
+        // 1. Forked / checkpointed `RecurrentStepPool` across two value stripes:
+        //    `slots = 4`, `B = 4`, `H = 2`, `Dk = 8`, `Dv = 48`, delta-rule + PerKeyDim + skip.
         //    - b=0: fork slot 0 -> slot 1 (slot 0 must stay untouched!)
         //    - b=1: fork slot 0 -> slot 2 (shared prefix parent -> two independent child slots!)
         //    - b=2: zero-init `src=-1` -> slot 3
         //    - b=3: read-only `src=0`, `dst=-1` (no state writeback!)
-        let (b_sz, n_slots, h_cnt, dk, dv) = (4usize, 4usize, 2usize, 8usize, 16usize);
+        let (b_sz, n_slots, h_cnt, dk, dv) = (4usize, 4usize, 2usize, 8usize, 48usize);
         let q: Vec<f32> = (0..b_sz * h_cnt * dk).map(|i| (((i * 7 + 1) % 11) as f32 - 5.0) * 0.1).collect();
         let k: Vec<f32> = (0..b_sz * h_cnt * dk).map(|i| (((i * 5 + 3) % 13) as f32 - 6.0) * 0.1).collect();
         let v: Vec<f32> = (0..b_sz * h_cnt * dv).map(|i| (((i * 3 + 5) % 9) as f32 - 4.0) * 0.15).collect();
@@ -4086,7 +4087,7 @@ mod tests {
             PtxInst::Store { space: Space::Global, ty: PtxType::F32, src, .. } if src.len() == 4)));
 
         // Enforce strictly disjoint snapshot-safe pool buffers at the ABI boundary:
-        // aliasing `(arg3 -> ret1)` MUST be rejected, disjoint `[]` accepted on `grid = [H, 1, 1]`.
+        // aliasing `(arg3 -> ret1)` MUST be rejected, disjoint `[]` accepted on `grid = [H, 2, 1]`.
         {
             use crate::codegen::abi::validate_stage4_launch_against_abi;
             use crate::codegen::tma::{BufferContract, BufferDType as Bt, KernelParamBinding as Kpb};
@@ -4121,7 +4122,7 @@ mod tests {
             assert!(
                 validate_stage4_launch_against_abi(
                     &pool_k.formal_abi, &p_bind, TargetSm::Sm103a, &p_args, &p_rets,
-                    [h_cnt as u32, 1, 1], [128, 1, 1], [1, 1, 1],
+                    [h_cnt as u32, 2, 1], [128, 1, 1], [1, 1, 1],
                     pool_k.smem_bytes, Some(&[(3, 1)]),
                 )
                 .is_err(),
@@ -4130,7 +4131,7 @@ mod tests {
             assert!(
                 validate_stage4_launch_against_abi(
                     &pool_k.formal_abi, &p_bind, TargetSm::Sm103a, &p_args, &p_rets,
-                    [h_cnt as u32, 1, 1], [128, 1, 1], [1, 1, 1],
+                    [h_cnt as u32, 2, 1], [128, 1, 1], [1, 1, 1],
                     pool_k.smem_bytes, Some(&[]),
                 )
                 .is_ok(),
@@ -4139,7 +4140,7 @@ mod tests {
         }
         let pool_res = run_ptx_grid(
             &pool_k.ptx_text,
-            [h_cnt as u32, 1],
+            [h_cnt as u32, 2],
             pool_k.threads_per_block,
             pool_k.smem_bytes,
             &[
