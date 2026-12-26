@@ -20,7 +20,7 @@ use rime_xla::stage4_gemm::{Stage4GemmPlan, is_stage4_gemm_composite};
 use rime_xla::stage4_gemm_ext::{Stage4GemmExtKind, Stage4GemmExtPlan, is_stage4_gemm_ext_composite};
 use rime_xla::schema::{COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_VERSION};
 use rime_xla::plan::{PlanOutcome, plan_region};
-use rime_xla::schema::{SUMMED_IN_NO_ORDER, SUMMED_IN_PARTS};
+use rime_xla::schema::SUMMED_IN_PARTS;
 use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, stage4_gemm_work};
 use rime_xla::stage4_gemm_ext::COMPOSITE_BATCHED_GEMM;
 use rime_xla::wire::{
@@ -365,10 +365,6 @@ impl Kernel {
         let Some(Wanted { name, version, mut attrs, operands, results }) = wanted(program, node) else {
             return Ok(Found::Nothing(None));
         };
-        // Its kernel's sums differ from run to run, where XLA's debug options ask that runs agree.
-        if deterministic && SUMMED_IN_NO_ORDER.contains(&name.as_str()) {
-            return Ok(Found::Nothing(Some(format!("{name}, whose sums have no order, under deterministic ops"))));
-        }
         if deterministic && SUMMED_IN_PARTS.contains(&name.as_str()) {
             in_one_part(&name, &mut attrs)?;
         }

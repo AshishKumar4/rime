@@ -34,12 +34,10 @@ pub const COMPOSITE_REDUCTION: &str = "rime.reduction";
 pub const COMPOSITE_ATTENTION: &str = "rime.attention";
 pub const COMPOSITE_RECURRENCE: &str = "rime.recurrence";
 
-// Stage 4 FlashDecoding / QSA attention family.
+// Stage 4 FlashDecoding attention family.
 pub const COMPOSITE_ATTENTION_DECODE_SPLIT_KV: &str = "rime.attention_decode_split_kv";
 pub const COMPOSITE_ATTENTION_DECODE_MERGE: &str = "rime.attention_decode_merge";
 pub const COMPOSITE_ATTENTION_DECODE_DIRECT: &str = "rime.attention_decode_direct";
-pub const COMPOSITE_QSA_ATTENTION_FWD: &str = "rime.qsa_attention_fwd";
-pub const COMPOSITE_QSA_ATTENTION_BWD: &str = "rime.qsa_attention_bwd";
 
 // Stage 4 GEMM / grouped GEMM / Split-K GEMV / Linear-CE family.
 pub const COMPOSITE_STAGE4_GEMM: &str = "rime.gemm";
@@ -53,10 +51,6 @@ pub const COMPOSITE_LINEAR_CE_MERGE: &str = "rime.linear_ce_merge";
 /// The composites whose kernels may sum a product's depth in parts (`requested_splits`, 0 where the planner chooses),
 /// each adding its own into the output as it ends, in whatever order they end: in one part, each sum has one order.
 pub const SUMMED_IN_PARTS: [&str; 2] = [COMPOSITE_STAGE4_GEMM, COMPOSITE_GROUPED_TGMM];
-
-/// The composites whose kernels add into their results in whatever order their blocks end, with no order to ask for:
-/// their sums differ from run to run.
-pub const SUMMED_IN_NO_ORDER: [&str; 1] = [COMPOSITE_QSA_ATTENTION_BWD];
 
 // Stage 4 specialized GEMM family.
 pub const COMPOSITE_SYRK: &str = "rime.syrk";
@@ -605,20 +599,6 @@ const ATTENTION_DECODE_MERGE_ATTRS: &[AttrSpec] = &[
     opt_str_none("initial", &["carried", "carried_values"]),
     opt_str_none("gate", &["sigmoid", "silu", "softplus", "softplus2"]),
     opt_f64_none("output_scale"),
-    opt_bool("accurate", false),
-    opt_str("precision", "default", &["default", "highest"]),
-    opt_bool("uses_pdl", false),
-];
-
-const QSA_ATTENTION_ATTRS: &[AttrSpec] = &[
-    req_str("mask", MASK_NAMES),
-    opt_u32_inferred("window_size"),
-    req_f64("scale"),
-    opt_bool("softcap", false),
-    opt_f64_none("softcap_val"),
-    opt_bool("has_sinks", false),
-    opt_bool("has_doc_ids", false),
-    opt_u32("requested_block_kv", 0),
     opt_bool("accurate", false),
     opt_str("precision", "default", &["default", "highest"]),
     opt_bool("uses_pdl", false),
@@ -1391,47 +1371,6 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         ],
         // A decode keeps neither the ungated output nor its prologued queries (`stage4_families::decode_on_forward`).
         results: &[req_slot("out"), req_slot("lse")],
-    },
-    CompositeSchema {
-        name: COMPOSITE_QSA_ATTENTION_FWD,
-        family: CompositeFamily::AttentionDecodeQsa,
-        version: COMPOSITE_VERSION,
-        attrs: QSA_ATTENTION_ATTRS,
-        operands: &[
-            req_slot("q"),
-            req_slot("k"),
-            req_slot("v"),
-            opt_slot("sinks", "has_sinks"),
-            opt_slot("q_doc_ids", "has_doc_ids"),
-            opt_slot("k_doc_ids", "has_doc_ids"),
-        ],
-        results: &[req_slot("out"), req_slot("lse")],
-    },
-    CompositeSchema {
-        name: COMPOSITE_QSA_ATTENTION_BWD,
-        family: CompositeFamily::AttentionDecodeQsa,
-        version: COMPOSITE_VERSION,
-        attrs: QSA_ATTENTION_ATTRS,
-        operands: &[
-            req_slot("q"),
-            req_slot("k"),
-            req_slot("v"),
-            req_slot("o"),
-            req_slot("dout"),
-            req_slot("lse"),
-            opt_slot("sinks", "has_sinks"),
-            opt_slot("q_doc_ids", "has_doc_ids"),
-            opt_slot("k_doc_ids", "has_doc_ids"),
-            req_slot("dk_init"),
-            req_slot("dv_init"),
-            opt_slot("ds_init", "has_sinks"),
-        ],
-        results: &[
-            req_slot("dq"),
-            req_slot("dk"),
-            req_slot("dv"),
-            opt_slot("ds", "has_sinks"),
-        ],
     },
     // --- Stage 4 GEMM / grouped GEMM / Split-K GEMV / Linear-CE ---
     CompositeSchema {
