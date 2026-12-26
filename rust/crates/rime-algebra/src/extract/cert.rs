@@ -2174,16 +2174,8 @@ mod tests {
         assert!(cert_deep.levels[0].len() > depth * 2);
 
         // 4. Zero-cost pin level still charges its Bound leaf against `node_budget`.
-        let p_zero = ChoiceProblem {
-            num_classes: 1,
-            roots: vec![0],
-            node_owner: vec![0],
-            child_indptr: vec![0, 0],
-            child_classes: vec![],
-            sums: vec![vec![0.0]],
-            maxes: vec![],
-            cuts: vec![],
-        };
+        let mut p_zero = p_lex.clone();
+        p_zero.sums = vec![vec![0.0, 0.0], vec![0.0, 0.0]];
         let obj_zero = Objective {
             levels: vec![LevelSpec {
                 pieces: vec![0],
@@ -2191,13 +2183,12 @@ mod tests {
                 added: None,
             }],
         };
-        let choice_zero = Choice { chosen: vec![Some(0)] };
-        assert!(matches!(
-            certify_choice_outcome(&p_zero, &obj_zero, &choice_zero, None, 0),
+        assert_eq!(
+            certify_optimal_choice_outcome(&p_zero, &obj_zero, &choice_a, None, 0),
             CertOutcome::Incomplete
-        ));
+        );
         assert!(matches!(
-            certify_choice_outcome(&p_zero, &obj_zero, &choice_zero, None, 1),
+            certify_optimal_choice_outcome(&p_zero, &obj_zero, &choice_a, None, 1),
             CertOutcome::Certified(_)
         ));
     }
