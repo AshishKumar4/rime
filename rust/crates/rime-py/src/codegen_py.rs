@@ -4184,6 +4184,7 @@ struct WalkCall<'a> {
 /// is past zero (`WalkSlots`).
 enum WalkShape<'a> {
     Diagonal { gate_group: u32 },
+    Wkv4,
     Selective { states: u32, rows_dtype: Option<&'a str>, biased: bool, slots_given: u32, slots_held: u32 },
 }
 
@@ -4193,6 +4194,7 @@ impl WalkCall<'_> {
         let io = parse_io_dtype(self.io_dtype)?;
         let (kind, gate_group) = match shape {
             WalkShape::Diagonal { gate_group } => (WalkKind::Diagonal, gate_group),
+            WalkShape::Wkv4 => (WalkKind::Wkv4, 1),
             WalkShape::Selective { states, rows_dtype, biased, slots_given, slots_held } => {
                 let slots = (slots_given > 0 || slots_held > 0)
                     .then_some(WalkSlots { given: slots_given, held: slots_held });
@@ -4328,6 +4330,7 @@ fn codegen_emit_selective_scan_ptx<'py>(
 /// plan XLA's lowering makes of the composite (`codegen_plan_xla_composite`); a `ValueError` where it refuses the
 /// call. The diagonal recurrence's where `states` is zero (its decays a group of `gate_group` channels each),
 /// Mamba's selective scan's of `states` states a channel past it (forked where `slots_given` or `slots_held` is).
+/// With `wkv4`, keys and values take the two token dtypes and the checkpoint stride is the turn.
 #[pyfunction]
 #[pyo3(signature = (
     target_sm,
@@ -4336,6 +4339,7 @@ fn codegen_emit_selective_scan_ptx<'py>(
     channels,
     *,
     states=0,
+    wkv4=false,
     io_dtype="bf16",
     gate_dtype=None,
     rows_dtype=None,
@@ -4357,6 +4361,7 @@ fn codegen_plan_channel_walk<'py>(
     seq_len: u32,
     channels: u32,
     states: u32,
+    wkv4: bool,
     io_dtype: &str,
     gate_dtype: Option<&str>,
     rows_dtype: Option<&str>,
@@ -4371,7 +4376,12 @@ fn codegen_plan_channel_walk<'py>(
     slots_held: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let walk = WalkCall { target_sm, batch, seq_len, channels, io_dtype, gate_dtype, has_starts, uses_pdl, span_tokens };
-    let shape = if states == 0 {
+    let shape = if wkv4 {
+        if states != 0 || gate_group != 1 || biased || rows_dtype.is_some() || slots_given != 0 || slots_held != 0 {
+            return Err(val_err("a WKV4 walk has one key and value per channel and no selective operands"));
+        }
+        WalkShape::Wkv4
+    } else if states == 0 {
         WalkShape::Diagonal { gate_group }
     } else {
         WalkShape::Selective { states, rows_dtype, biased, slots_given, slots_held }
