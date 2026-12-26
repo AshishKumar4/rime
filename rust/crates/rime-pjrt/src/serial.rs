@@ -12,19 +12,20 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use rime_facts::TargetSm;
-use rime_graph::{Access, AccessKind, Bound, Memory, Plan};
+use rime_graph::placement::Placement;
+use rime_graph::{Bound, Plan};
 use rime_ptx::codegen::abi::{FormalKernelAbi, decode_formal_abi, encode_formal_abi};
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 use rime_xla::loops::Pass;
 use rime_xla::wire::{ArchSuffix, DeviceTarget, ScratchZeroRegion};
 
 use crate::{BUILD, Error};
-use crate::compile::{Action, Compiled, Constant, Step, Tensor, Until};
+use crate::compile::{Action, Compiled, Constant, Schedule, Step, Tensor, Until};
 use crate::exchange::{Exchange, Kind};
 use crate::kernel::{Code, Kernel, Launch};
 use crate::number::Element;
 use crate::program::{
-    Along, Binary, Body, Compare, Composite, Dot, Function, Gather, Literal, Node, Op, Origin, Param, Program, Scatter,
+    Along, Binary, Body, Compare, Composite, Dot, Function, Gather, Grouped, Literal, Node, Op, Origin, Param, Program, Scatter,
     Setting, Shape, Space, Unary,
 };
 use crate::sharding::{Axis, Dim, Sharding, Split};
@@ -33,7 +34,7 @@ use crate::sharding::{Axis, Dim, Sharding, Split};
 const DOMAIN: &str = "rime.pjrt.executable";
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 5;
+const FORMAT: u32 = 6;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -368,7 +369,7 @@ macro_rules! variants {
 }
 
 fields!(Compiled {
-    program, steps, graph, plan, workspace, tensors, inputs, outputs, results, splits, aliases, fingerprint, stacked
+    program, steps, schedule, workspace, external, tensors, inputs, outputs, results, splits, aliases, fingerprint, stacked
 });
 fields!(Tensor { shape, constant, space, origin, within });
 fields!(Origin { name, source, names });
@@ -382,8 +383,9 @@ variants!(Action {
     4 => Exchange(exchange, shapes),
     5 => Loop { until, own, steps },
     6 => Transfer { channel, to_host },
+    7 => Barrier,
 });
-variants!(Until { 0 => Count(count), 1 => Zero(flag) });
+variants!(Until { 0 => Count(count), 1 => Zero(flag), 2 => Choice });
 
 /// A kernel that steps launch is the number of its place among those written before them.
 impl Serial for Arc<Kernel> {
@@ -466,10 +468,8 @@ fields!(Sharding { devices, dims, replicated });
 fields!(Dim { axes, open });
 fields!(Axis { stride, size });
 
-fields!(rime_graph::Program { tensors, ops });
-variants!(Memory { 0 => At { start, bytes }, 1 => Elsewhere, 2 => Workspace { bytes, least } });
-fields!(Access { tensor, kind });
-variants!(AccessKind { 0 => Read, 1 => Write { reads, all } });
+variants!(Schedule { 0 => Host(plan), 1 => Device { classes, placements } });
+fields!(Placement { local, exchanged });
 fields!(Plan { waits, offsets, bytes, bound });
 fields!(Bound { tensors, bytes });
 
@@ -522,7 +522,10 @@ variants!(Op {
     37 => After,
     38 => Send { channel },
     39 => Recv { channel },
+    40 => Barrier,
+    41 => Grouped(kind),
 });
+variants!(Grouped { 0 => Forward, 1 => Input, 2 => Weight });
 fields!(Gather { from, starts });
 fields!(Scatter { unique, to, starts, by });
 fields!(Along { start, at, size });

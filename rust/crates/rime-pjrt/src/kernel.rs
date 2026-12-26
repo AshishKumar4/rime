@@ -5,16 +5,23 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use rime_facts::TargetSm;
-use rime_ptx::codegen::abi::FormalKernelAbi;
-use rime_ptx::codegen::tma::BufferContract;
 use rime_fusion::deterministic_splits;
+use rime_ptx::codegen::abi::FormalKernelAbi;
+use rime_ptx::codegen::attention::{AttentionDirection, AttentionLayout, AttentionMask, two_passes};
+use rime_ptx::codegen::recurrence::{DecayKind, RECURRENCE_CHUNK, RecurrenceStage};
+use rime_ptx::codegen::tma::BufferContract;
 use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
 use rime_xla::loops::{Loops, Phases, Sort, compile_loops, compile_phases, compile_sort};
 use rime_xla::plan::{PlanOutcome, plan_region};
-use rime_xla::schema::SUMMED_IN_PARTS;
-use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, stage4_gemm_work};
-use rime_xla::stage4_gemm_ext::COMPOSITE_BATCHED_GEMM;
+use rime_xla::schema::{COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_VERSION, SUMMED_IN_PARTS};
+use rime_xla::stage4_attention::{Stage4AttentionKind as Attention, Stage4AttentionPlan, is_stage4_attention_composite};
+use rime_xla::stage4_families::{MAGIC_STAGE4_FAMILIES_PLAN, Stage4FamilyPlan};
+use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, Stage4GemmPlan, is_stage4_gemm_composite, stage4_gemm_work};
+use rime_xla::stage4_gemm_ext::{
+    COMPOSITE_BATCHED_GEMM, Stage4GemmExtKind, Stage4GemmExtPlan, is_stage4_gemm_ext_composite,
+};
+use rime_xla::stage4_recurrence::{Stage4RecurrenceKind as Recurrence, Stage4RecurrencePlan, is_stage4_recurrence_composite};
 use rime_xla::wire::{
     AttrValue, CompileKernelRequest, DeviceTarget, Dtype, RegionPlanRequest, RegionPlanResponse, ScratchZeroRegion,
     TensorDesc,
@@ -22,7 +29,7 @@ use rime_xla::wire::{
 
 use crate::Error;
 use crate::number::Element;
-use crate::program::{Composite, Dot, Node, Op, Program, Setting, Shape, Value};
+use crate::program::{Composite, Dot, Grouped, Node, Op, Program, Setting, Shape, Value};
 
 /// Kernels that compute one operation, or many in one loop, launched one after the other, with all a launch of them needs.
 #[derive(Debug)]
@@ -222,6 +229,16 @@ fn wanted(program: &Program, node: &Node) -> Option<Wanted> {
     let shapes = |values: &[Value]| values.iter().map(|value| program.values[*value].clone()).collect::<Vec<_>>();
     let (operands, results) = (|| shapes(&node.operands), || shapes(&node.results));
     match &node.op {
+        Op::Grouped(kind) => {
+            let (name, attrs) = match kind {
+                Grouped::Weight => (COMPOSITE_GROUPED_TGMM, Vec::new()),
+                Grouped::Forward | Grouped::Input => {
+                    let layout = if *kind == Grouped::Forward { "kn" } else { "nk" };
+                    (COMPOSITE_GROUPED_GMM, vec![("b_layout".into(), AttrValue::Str(layout.into()))])
+                }
+            };
+            Some(Wanted { name: name.into(), version: COMPOSITE_VERSION, attrs, operands: operands(), results: results() })
+        }
         Op::Composite(Composite { name, version, attrs, .. }) => {
             let attr = |(name, setting): &(String, Setting)| {
                 let value = match setting.clone() {
@@ -383,11 +400,8 @@ impl Kernel {
             return Ok(Found::Loops);
         }
         let RegionPlanRequest { operands, results, target, .. } = request;
-        // A product's every result sums the depth of its first operand's rows, `[.., M, K]` in kernel order.
-        let is_product = name == COMPOSITE_STAGE4_GEMM || name == COMPOSITE_BATCHED_GEMM;
-        let depth = operands.first().and_then(|first| first.dims.last()).copied().unwrap_or(0);
-        let count = |tensor: &TensorDesc| tensor.dims.iter().product::<u64>() as f64;
-        let products = if is_product { results.iter().map(count).sum::<f64>() * depth as f64 } else { 0.0 };
+        let (products, turns) = work_of(&name, &plan.backend_config, &operands)
+            .map_err(|why| Error::internal(format!("{name}: {why}")))?;
         let updates = plan.output_aliases.iter();
         let updates = updates.map(|alias| (alias.result_index as usize, alias.operand_index as usize)).collect();
         let request = CompileKernelRequest {
@@ -403,6 +417,271 @@ impl Kernel {
         let compiled = compile_kernel_with_abi(&request).map_err(|why| Error::internal(format!("{name}: {why}")))?;
         let scratch = compiled.response.scratch_buffers.iter().map(|buffer| buffer.size_bytes).collect();
         let launches = compiled.emitted.into_iter().map(Launch::from).collect();
-        Ok(Found::Kernel(Arc::new(Self { name, launches, scratch, products, turns: 0.0, updates })))
+        Ok(Found::Kernel(Arc::new(Self { name, launches, scratch, products, turns, updates })))
+    }
+}
+
+/// Logical multiply-adds on tensor cores and on CUDA cores. These are for
+/// the overlap schedule. A tile's padding is not part of a logical product.
+fn work_of(name: &str, config: &[u8], operands: &[TensorDesc]) -> Result<(f64, f64), XlaError> {
+    use rime_xla::schema::{COMPOSITE_LINEAR_CE_MERGE, COMPOSITE_SPLITK_GEMV_MERGE};
+    let (config, _) = rime_xla::compile::plan_config(config)?;
+    if config.starts_with(MAGIC_STAGE4_FAMILIES_PLAN) {
+        return Ok(family_work(Stage4FamilyPlan::decode(config)?, operands));
+    }
+    let products = match name {
+        COMPOSITE_SPLITK_GEMV_MERGE | COMPOSITE_LINEAR_CE_MERGE => {
+            return Ok((0.0, operands.iter().map(|op| op.dims.iter().product::<u64>() as f64).sum()));
+        }
+        // The plan restores packed depths and pre-gate widths. In both
+        // grouped directions its rows already count every group's tokens.
+        _ if is_stage4_gemm_composite(name) => {
+            let req = Stage4GemmPlan::decode(config)?.req;
+            f64::from(req.m) * f64::from(req.n) * f64::from(req.k)
+        }
+        _ if is_stage4_gemm_ext_composite(name) => {
+            match Stage4GemmExtPlan::decode(config)?.kind {
+                Stage4GemmExtKind::BatchedGemm { batch, m, n, k, .. } =>
+                    f64::from(batch) * f64::from(m) * f64::from(n) * f64::from(k),
+                Stage4GemmExtKind::Syrk { m, k, .. } =>
+                    f64::from(m) * (f64::from(m) + 1.0) * f64::from(k) / 2.0,
+                Stage4GemmExtKind::ChainedGemm { m, k, num_outputs, n_dims, .. } => {
+                    let columns: f64 = n_dims[..usize::from(num_outputs)].iter().copied().map(f64::from).sum();
+                    f64::from(m) * f64::from(k) * columns
+                }
+            }
+        }
+        _ if is_stage4_attention_composite(name) => {
+            let p = Stage4AttentionPlan::decode(config)?;
+            let [b, h, q, n, d, v] = [p.batch, p.num_q_heads, p.seq_q, p.seq_kv, p.head_dim, p.value_dim].map(f64::from);
+            let turns = match p.kind {
+                Attention::DecodeDirect | Attention::DecodeSplitKv => b * h * q * n * (d + v),
+                // The merge receives [B·H, Sq, splits, Dv].
+                Attention::DecodeMerge => b * q * v * f64::from(p.requested_splits),
+            };
+            return Ok((0.0, turns));
+        }
+        _ if is_stage4_recurrence_composite(name) => {
+            let p = Stage4RecurrencePlan::decode(config)?;
+            // Zero is an omitted request. A packed table has a row per
+            // chunk, including any padding needed between documents.
+            let chunk = match p.requested_chunk_size {
+                0 => RECURRENCE_CHUNK,
+                size => size,
+            };
+            let [b, h, t, k, v, c] = [p.batch, p.num_heads, p.seq_len, p.key_dim, p.value_dim, chunk].map(f64::from);
+            let state = k * v;
+            let rows = b * h * if p.chunks == 0 { t } else { c * f64::from(p.chunks) };
+            let delta = f64::from(u8::from(p.delta_rule));
+            let work = match p.kind {
+                Recurrence::DepthwiseConv1dFwd | Recurrence::DepthwiseConv1dBwd => {
+                    let passes = if p.kind == Recurrence::DepthwiseConv1dFwd { 1.0 } else { 2.0 };
+                    return Ok((0.0, passes * rows * v * f64::from(p.conv_width)));
+                }
+                Recurrence::RecurrentStep | Recurrence::RecurrentStepPool | Recurrence::RecurrentStepStaged =>
+                    return Ok((0.0, rows * state * (2.0 + delta))),
+                Recurrence::RecurrentBackward => return Ok((0.0, rows * state * (4.0 + 2.0 * delta))),
+                // Per token, multiply by the state (K×V) or the chunk's
+                // rows (C×K, C×V). The WY solve also contracts across C.
+                Recurrence::ChunkFwdWu => c * (2.0 * k + v + c),
+                Recurrence::ChunkWuBwd => 2.0 * c * (2.0 * k + v + c),
+                Recurrence::ChunkFwdH => (1.0 + delta) * state,
+                Recurrence::ChunkFwdO => state + c * (k + v),
+                Recurrence::ChunkBwdDqDh => (2.0 + delta) * state + c * (k + v),
+                Recurrence::ChunkBwdWyKey => (2.0 + delta) * state + c * (2.0 * k + v),
+            };
+            rows * work
+        }
+        _ => 0.0,
+    };
+    Ok((products, 0.0))
+}
+
+fn pairs(queries: f64, keys: f64, mask: AttentionMask) -> f64 {
+    let causal = |q: f64| {
+        let triangle = q.min(keys);
+        triangle * (triangle + 1.0) / 2.0 + (q - triangle) * keys
+    };
+    match mask {
+        AttentionMask::Full => queries * keys,
+        AttentionMask::Causal => causal(queries),
+        AttentionMask::SlidingWindow { window_size } => causal(queries) - causal((queries - f64::from(window_size)).max(0.0)),
+    }
+}
+
+/// Unified prefill, decode on the forward kernel, and chunked recurrence.
+/// The launch plan holds the tile choices. Its sequence lengths are ABI
+/// parameters and come from the concrete operands of the planned call.
+fn family_work(plan: Stage4FamilyPlan, operands: &[TensorDesc]) -> (f64, f64) {
+    let products = match plan {
+        Stage4FamilyPlan::Reduction { .. } => 0.0,
+        Stage4FamilyPlan::Attention { direction, surface, mask, head_dim, value_dim, .. } => {
+            let q = &operands[0].dims;
+            let tokens = q[1] as f64;
+            let heads = q[0] as f64;
+            let heads = match surface.layout {
+                AttentionLayout::Bhsd => heads,
+                AttentionLayout::Bshd => heads * q[2] as f64,
+            };
+            let (d, v) = (f64::from(head_dim), f64::from(value_dim));
+            let keys = if let Some(pages) = surface.cache.and_then(|cache| cache.pages) {
+                let spans = surface.spans.map_or(0, |s| 2 + 2 * usize::from(s.ids) + usize::from(s.bits));
+                let table = 3 + usize::from(!surface.values_in_key) + usize::from(surface.gate.is_some()) + spans;
+                operands[table].dims[1] as f64 * f64::from(pages.size)
+            } else {
+                operands[1].dims[1] as f64
+            };
+            let scores = if surface.fill || surface.cache.is_some() {
+                tokens * keys
+            } else {
+                pairs(tokens, keys, mask)
+            };
+            let grad = if surface.split_grads { 2.0 * v } else { v };
+            let per_head = match direction {
+                AttentionDirection::Forward => scores * (d + v),
+                _ if surface.delta && !surface.delta_products => tokens * grad,
+                _ if surface.delta => scores * (d + grad),
+                AttentionDirection::BackwardDq => scores * (2.0 * d + grad),
+                AttentionDirection::BackwardDkvDq => {
+                    let scores_and_dp = d + grad;
+                    let dk_dv = if surface.dq_only { 0.0 } else { d + grad };
+                    let walks_keys = !surface.dq_only || surface.bias_grads;
+                    let again = if two_passes(&surface) && walks_keys { scores_and_dp } else { 0.0 };
+                    scores * (scores_and_dp + d + dk_dv + again)
+                }
+            };
+            heads * per_head
+        }
+        Stage4FamilyPlan::Recurrence { stage, key_dim, value_block, chunk_size, decay, .. } => {
+            let heads = operands[0].dims[0] as f64;
+            let [k, v, c] = [key_dim, value_block, chunk_size].map(f64::from);
+            let blocks = heads * operands[0].dims[1].div_ceil(chunk_size.into()) as f64;
+            // Each standalone stage has one product. Per-key decays
+            // evaluate the strict lower triangle directly in FP32.
+            match stage {
+                RecurrenceStage::IntraChunkSolve if decay == DecayKind::PerKeyDim =>
+                    return (0.0, blocks * c * (c - 1.0) / 2.0 * k),
+                RecurrenceStage::IntraChunkSolve => blocks * c * c * k,
+                RecurrenceStage::InterChunkState | RecurrenceStage::ChunkOutput => blocks * c * k * v,
+            }
+        }
+    };
+    (products, 0.0)
+}
+
+#[test]
+fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
+    use rime_xla::schema::{
+        COMPOSITE_ATTENTION, COMPOSITE_ATTENTION_DECODE_DIRECT, COMPOSITE_DEPTHWISE_CONV1D_FWD, COMPOSITE_RECURRENCE_CHUNK_WU,
+    };
+
+    let tensor = |dtype, dims: &[u64]| TensorDesc { dtype, dims: dims.to_vec(), minor_to_major: row_major(dims.len()) };
+    let tokens = |width| tensor(Dtype::Bf16, &[2, 100, 2, width]);
+    let gates = || tensor(Dtype::F32, &[2, 100, 2]);
+    let mut request = RegionPlanRequest {
+        composite_name: COMPOSITE_RECURRENCE_CHUNK_WU.into(),
+        composite_version: COMPOSITE_VERSION,
+        target: crate::fuse::tests::B200,
+        operands: vec![tokens(128), tokens(128), gates(), gates()],
+        results: vec![tokens(128), tokens(128), tokens(RECURRENCE_CHUNK.into())],
+        attrs: vec![("decay".into(), AttrValue::Str("per_head".into()))],
+        has_inplace_accumulator: false,
+    };
+    let work = |req: &RegionPlanRequest| {
+        let PlanOutcome::Accepted(plan) = plan_region(req).unwrap() else { panic!("no plan for {}", req.composite_name) };
+        work_of(&req.composite_name, &plan.backend_config, &req.operands).unwrap()
+    };
+    let implicit = work(&request);
+    request.attrs.push(("requested_chunk_size".into(), AttrValue::I64(RECURRENCE_CHUNK.into())));
+    assert_eq!(implicit, work(&request));
+    assert!(implicit.0 > 0.0);
+    // A packed gate halves the output width and keeps both products.
+    let input = tensor(Dtype::Bf16, &[256, 256]);
+    request.composite_name = COMPOSITE_STAGE4_GEMM.into();
+    request.operands = vec![input.clone(), tensor(Dtype::Bf16, &[512, 256])];
+    request.results = vec![input];
+    request.attrs = vec![("epilogue".into(), AttrValue::Str("swiglu".into()))];
+    assert_eq!(work(&request), (256.0 * 512.0 * 256.0, 0.0));
+    // Each token has one independent four-tap product per channel.
+    request.composite_name = COMPOSITE_DEPTHWISE_CONV1D_FWD.into();
+    let x = tensor(Dtype::Bf16, &[2, 64, 256]);
+    request.operands = vec![x.clone(), tensor(Dtype::F32, &[256, 4])];
+    request.results = vec![x];
+    request.attrs.clear();
+    assert_eq!(work(&request), (0.0, 2.0 * 64.0 * 256.0 * 4.0));
+
+    let q = tensor(Dtype::Bf16, &[4, 256, 64]);
+    let stats = tensor(Dtype::F32, &[4, 256]);
+    request.composite_name = COMPOSITE_ATTENTION.into();
+    request.operands = vec![q; 3];
+    request.results = vec![tensor(Dtype::F32, &[4, 256, 64]), stats.clone(), stats];
+    request.attrs = vec![
+        ("direction".into(), AttrValue::Str("forward".into())),
+        ("mask".into(), AttrValue::Str("causal".into())),
+        ("scale".into(), AttrValue::F64(0.125)),
+    ];
+    assert_eq!(work(&request), (4.0 * (256.0 * 257.0 / 2.0) * (64.0 + 64.0), 0.0));
+
+    // The query-stationary backward alone never runs a second walk.
+    request.target.sm_count = 148;
+    let q = tensor(Dtype::Bf16, &[2, 2048, 8, 128]);
+    let kv = tensor(Dtype::Bf16, &[2, 2048, 2, 128]);
+    let stats = tensor(Dtype::F32, &[2, 8, 2048]);
+    let dq = tensor(Dtype::F32, &[2, 2048, 8, 128]);
+    request.operands = vec![q.clone(), kv.clone(), kv, q, stats.clone(), stats.clone(), stats, dq.clone()];
+    request.results = vec![dq];
+    request.attrs = vec![
+        ("direction".into(), AttrValue::Str("backward".into())),
+        ("grads".into(), AttrValue::Str("dq".into())),
+        ("layout".into(), AttrValue::Str("bshd".into())),
+        ("heads".into(), AttrValue::I64(8)),
+        ("mask".into(), AttrValue::Str("causal".into())),
+        ("scale".into(), AttrValue::F64(1.0 / 128.0f64.sqrt())),
+    ];
+    assert_eq!(work(&request), (16.0 * (2048.0 * 2049.0 / 2.0) * 3.0 * 128.0, 0.0));
+
+    // A decode with spans uses prefill kernels, despite the name of the
+    // source composite. Its queries can reach the entire key cache.
+    let span = tensor(Dtype::S32, &[2, 4]);
+    let q = tensor(Dtype::F32, &[2, 4, 2, 64]);
+    let kv = tensor(Dtype::F32, &[2, 64, 2, 64]);
+    request.composite_name = COMPOSITE_ATTENTION_DECODE_DIRECT.into();
+    request.operands = vec![q.clone(), kv.clone(), kv, span.clone(), span, tensor(Dtype::S32, &[2])];
+    request.results = vec![q, tensor(Dtype::F32, &[2, 2, 4])];
+    request.attrs = vec![
+        ("spans".into(), AttrValue::Bool(true)),
+        ("mask".into(), AttrValue::Str("causal".into())),
+        ("scale".into(), AttrValue::F64(0.125)),
+    ];
+    assert_eq!(work(&request), (2.0 * 4.0 * 2.0 * 64.0 * (64.0 + 64.0), 0.0));
+    request.composite_name = rime_xla::schema::COMPOSITE_ATTENTION_DECODE_MERGE.into();
+    request.operands = vec![
+        tensor(Dtype::F32, &[16, 4, 2, 64]),
+        tensor(Dtype::F32, &[16, 4, 2]),
+        tensor(Dtype::F32, &[8]),
+    ];
+    request.results = vec![tensor(Dtype::Bf16, &[16, 4, 64]), tensor(Dtype::F32, &[16, 4])];
+    request.attrs = vec![("sinks".into(), AttrValue::Str("head".into()))];
+    assert_eq!(work(&request), (0.0, 8192.0));
+
+    request.composite_name = rime_xla::schema::COMPOSITE_RECURRENCE.into();
+    let keys = tensor(Dtype::Bf16, &[4, 200, 64]);
+    let chunks = tensor(Dtype::F32, &[4, 4, 64, 64]);
+    request.results = vec![chunks.clone()];
+    for (stage, rows, expected) in [
+        ("intra_chunk_solve", 200, (0.0, 16.0 * 64.0 * 63.0 / 2.0 * 64.0)),
+        ("inter_chunk_state", 200, (16.0 * 64.0 * 64.0 * 64.0, 0.0)),
+        ("chunk_output", 256, (16.0 * 64.0 * 64.0 * 64.0, 0.0)),
+    ] {
+        request.operands = vec![
+            keys.clone(), tensor(Dtype::Bf16, &[4, rows, 64]), chunks.clone(), tensor(Dtype::F32, &[4, 4, 64]),
+        ];
+        request.attrs = vec![
+            ("stage".into(), AttrValue::Str(stage.into())),
+            ("decay".into(), AttrValue::Str("per_key_dim".into())),
+            ("delta_rule".into(), AttrValue::Bool(true)),
+            ("chunk_size".into(), AttrValue::I64(64)),
+        ];
+        assert_eq!(work(&request), expected);
     }
 }

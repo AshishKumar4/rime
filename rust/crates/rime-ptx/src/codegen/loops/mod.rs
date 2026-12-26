@@ -35,7 +35,7 @@ use crate::codegen::abi::{
     dtype_bit,
 };
 use crate::codegen::certify::{EmitError, certify_kernel_turning};
-use crate::codegen::inst::RedOp;
+use crate::codegen::inst::{PtxBody, RedOp};
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind, PtxType,
 };
@@ -1054,6 +1054,11 @@ fn certified(
     let digest = blake3::hash(written.body.join("\n").as_bytes()).to_hex();
     let kind = if emitter == Emitter::Sort { "sort" } else { "loops" };
     let turns = written.turns;
+    let mut body = PtxBody::from(written.body);
+    // The grid fits u32 and the parts occur in thread order. Several
+    // short folds can therefore share a single probe.
+    body.fold_blocks = written.fold_edges.into_iter().map(|thread| (thread / threads) as u32).collect();
+    body.fold_blocks.dedup();
     let pointer = |name: String| PtxParam { name, kind: PtxParamKind::Scalar(PtxType::U64) };
     let kernel = PtxKernel {
         name: format!("rime_{kind}_{}", &digest[..16]),
@@ -1061,7 +1066,7 @@ fn certified(
         directives: KernelDirectives { reqntid: Some([threads as u32, 1, 1]), ..KernelDirectives::default() },
         extern_shared_sym: (smem_bytes > 0).then(|| sort::SHARED.into()),
         reg_decls: written.registers,
-        body: written.body.into(),
+        body,
     };
     certify_kernel_turning(emitter, facts, plan, 0, kernel, abi, turns)
 }
