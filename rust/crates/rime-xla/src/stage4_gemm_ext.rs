@@ -393,7 +393,7 @@ impl Stage4GemmExtPlan {
                 if *num_outputs < 2 || *m == 0 || *k == 0 || n_dims.len() != usize::from(*num_outputs) {
                     return Err("ChainedGemm dimensions or num_outputs invalid".into());
                 }
-                if n_dims.iter().any(|&np| np == 0) {
+                if n_dims.contains(&0) {
                     return Err("ChainedGemm requires positive n_dims".into());
                 }
                 Ok(())
