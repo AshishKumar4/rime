@@ -119,19 +119,26 @@ fn products_of(dtype: MmaDType, flops: f64) -> Option<Work> {
     multiplied(mode_work_field(mode), flops).ok()
 }
 
-/// What one program waits for in turn: each step's products, which add to the last step's, the barrier
-/// that ends the step, and its copy. Hopper warp-specialized, Blackwell 3-role `tcgen05` TMA, and
-/// `mma.sync` ring loops overlap copies across the multi-stage ring; only serial fallback loops wait
-/// on each step's copy in series.
-fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFamily) -> Chain {
-    let k_steps = match req.kind {
+/// Longest per-CTA K-step walk for one tile (`ring.rs:1788-91` divides dense K tiles across splits;
+/// `grouped.rs` divides each group's rows across TGMM splits).
+fn gemm_cta_k_steps(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
+    match req.kind {
         GemmKernelKind::GroupedTgmm => {
             let m_per_g = req.m.div_ceil(req.groups.max(1));
             let split_rows = m_per_g.div_ceil(plan.splits.max(1));
             split_rows.div_ceil(plan.tile_k)
         }
+        GemmKernelKind::Dense => req.k.div_ceil(plan.tile_k).div_ceil(plan.splits.max(1)),
         _ => req.k.div_ceil(plan.tile_k),
-    };
+    }
+}
+
+/// What one program waits for in turn: each step's products, which add to the last step's, the barrier
+/// that ends the step, and its copy. Hopper warp-specialized, Blackwell 3-role `tcgen05` TMA, and
+/// `mma.sync` ring loops overlap copies across the multi-stage ring; only serial fallback loops wait
+/// on each step's copy in series.
+fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFamily) -> Chain {
+    let k_steps = gemm_cta_k_steps(req, plan);
     let steps = f64::from(k_steps);
     let columns = steps * f64::from(plan.tile_n);
     // A CTA stages its part of the tile's rows (a pair's, `cta_group::2`, half of each; a Hopper or
@@ -423,15 +430,16 @@ fn rank_dense_gemm_tiles(
             && ((req.k >= row_k && !plan.tile_k.is_multiple_of(row_k))
                 || b_swizzle.is_some_and(|swizzle| swizzle.bytes() < SwizzleMode::B64.bytes()))
     };
-    // At a tie the deepest in-flight K depth `(stages * tile_k).min(req.k)` ranks first, then the fewer K steps.
-    // A price counts a program's steps' waits (`chained`) only where they outlast its streaming, though each step hands
-    // a slot from producer to consumer and back: a few-row product's K tiles of 64 and 128 price alike, and an H100 ran
-    // a 64-row 4096 x 4096 one 1.24 times as long at 64. Measuring in-flight K depth rather than raw stage count keeps
-    // wider K tiles from losing solely because a larger stage divides fixed SMEM into fewer slots, and capping by
-    // `req.k` stops unused stages past the K-loop trip count from skewing ties.
+    // At a tie the deepest in-flight K depth `(stages.min(k_steps) * tile_k).min(req.k)` ranks first, then the fewer
+    // per-CTA K steps. A price counts a program's steps' waits (`chained`) only where they outlast its streaming, though
+    // each step hands a slot from producer to consumer and back: a few-row product's K tiles of 64 and 128 price alike,
+    // and an H100 ran a 64-row 4096 x 4096 one 1.24 times as long at 64. Measuring in-flight K depth rather than raw
+    // stage count keeps wider K tiles from losing solely because a larger stage divides fixed SMEM into fewer slots,
+    // and bounding by the longest split's `k_steps` stops unused stages past a split CTA's walk from skewing ties.
     let walk = |plan: &GemmLaunchPlan| -> KWalk {
-        let in_flight_k = plan.stages.saturating_mul(plan.tile_k).min(req.k);
-        (std::cmp::Reverse(in_flight_k), req.k.div_ceil(plan.tile_k))
+        let k_steps = gemm_cta_k_steps(&req, plan);
+        let in_flight_k = plan.stages.min(k_steps).saturating_mul(plan.tile_k).min(req.k);
+        (std::cmp::Reverse(in_flight_k), k_steps)
     };
     let mut scored: Vec<(bool, f64, KWalk, Option<TileTriple>)> = Vec::new();
     let (own_err, own_tma) = match derive_gemm_plan_for_layout(req, *facts, b_layout, reads) {
@@ -3270,5 +3278,28 @@ mod tests {
             chain.copy_bytes,
             expected_copy,
         );
+
+        // Dense split-K divides K tiles across splits per CTA (`ring.rs:1788-91`): 4 splits over
+        // 4 K-tiles gives 1 copy/product step per CTA (`whole_copies = 1`, `copies = 0`), while
+        // `gemm_work` retains whole-launch work across all 4 K-tiles.
+        let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let split_req = GemmPlanRequest {
+            output_dtype: GemmOutputDType::F32,
+            persistent: false,
+            requested_tile_m: 128,
+            requested_tile_n: 128,
+            requested_tile_k: 64,
+            requested_splits: 4,
+            ..request(128, 128, 256)
+        };
+        let split_plan = derive_gemm_plan(split_req, b200).unwrap();
+        assert_eq!(split_plan.splits, 4);
+        assert!(split_plan.stages > 1);
+        let split_chain = gemm_chain(&split_req, &split_plan, b200.family);
+        assert_eq!(split_chain.products, 1.0);
+        assert_eq!(split_chain.copies, 0.0);
+        assert_eq!(split_chain.whole_copies, 1.0);
+        let split_work = gemm_work(&split_req, &split_plan, b200.family, GemmReads::NONE).unwrap();
+        assert_eq!(split_work.flops, 2.0 * 128.0 * 128.0 * 256.0);
     }
 }
