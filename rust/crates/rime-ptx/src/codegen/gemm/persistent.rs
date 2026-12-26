@@ -29,7 +29,7 @@ use crate::codegen::gemm::epilogue::{
 };
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
-    GemmPlanError, GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_tma_box_mn, finished_splits,
+    GemmPlanError, GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_box_mn, derive_gemm_tma_box_mn, finished_splits,
     gemm_stage_trailer_bytes, hopper_epilogue_tma_box,
 };
 use crate::codegen::gemm::ring::{
@@ -378,7 +378,7 @@ pub(crate) const fn b_rows(b_parts: u8) -> &'static str {
 /// did: the tensor cores read every row of a stage. A staged A's threads fill its rows themselves, and an
 /// unswizzled stage lies in core matrices.
 pub(crate) fn dense_a_box_rows(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
-    let (box_m, _) = derive_gemm_tma_box_mn(*plan, req.epilogue);
+    let (box_m, _) = derive_gemm_box_mn(*plan, req.epilogue);
     let one_tile = matches!(
         plan.family,
         NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
@@ -568,7 +568,8 @@ fn build_stage4_gemm_abi_and_params(
         DimConstraint::EqArgDim { arg: 1, dim: b_n_dim }
     };
     let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
-    let (tile_box_m, tma_box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
+    let (tile_box_m, _) = derive_gemm_box_mn(plan, req.epilogue);
+    let (_, tma_box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
     let tma_box_m = dense_a_box_rows(&req, &plan);
 
     let mut params = Vec::with_capacity(16);
@@ -1061,7 +1062,7 @@ fn build_stage4_hopper_wgmma(
     let b_bytes = req.dtype.checked_tile_bytes(plan.tile_n * plan.tile_k).unwrap_or(0);
     let (a_uses_tma, b_uses_tma) = (plan.uses_tma, plan.b_uses_tma);
     // A's box rows (`dense_a_box_rows`): its stage keeps the tile's rows, its transactions the box's.
-    let (tile_rows, _) = derive_gemm_tma_box_mn(plan, req.epilogue);
+    let (tile_rows, _) = derive_gemm_box_mn(plan, req.epilogue);
     let a_rows = dense_a_box_rows(&req, &plan);
     let a_loaded = req.dtype.checked_tile_bytes(a_rows * plan.tile_k).unwrap_or(0);
     let tx_bytes = u32::from(a_uses_tma) * a_loaded + u32::from(b_uses_tma) * b_bytes;

@@ -1142,14 +1142,24 @@ pub(crate) struct Buffer {
     pub(crate) async_rows: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TensorMapTarget {
+    /// ABI-declared read-only `TmaInput`; TMA stores through this map are forbidden.
+    ReadOnlyInput,
+    /// ABI-declared `TmaOutput` targeting a buffer with exact rank, dims, boxes, and strides.
+    Output(MapGeometry),
+    /// Numerical PTX evaluator (`machine::numbers`) map backed by `Tally::tensor_store`.
+    Numerical,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum ParamValue {
     /// A scalar, as the 8 bytes `ld.param` reads.
     Word(u64),
     /// The address of the buffer with number `buffer`, `offset` bytes after its [`Buffer::first`].
     Buffer { buffer: usize, offset: u64 },
-    /// A tensor map copying boxes of this shape, with target buffer geometry when bound to an output.
-    TensorMap(BoxShape, Option<MapGeometry>),
+    /// A tensor map copying boxes of this shape, tagged with its read-only/output/numerical target.
+    TensorMap(BoxShape, TensorMapTarget),
 }
 
 /// The rows that a copy of a tensor map's box puts into shared memory.
@@ -6006,6 +6016,27 @@ impl<'a> Machine<'a> {
         for coord in coords {
             at_coords.push(i64::from(self.known_operand(place, coord, "a tile coordinate")? as u32 as i32));
         }
+        match target {
+            TensorMapTarget::ReadOnlyInput => {
+                return Err(format!("TMA store writes read-only input tensor map parameter {index}"));
+            }
+            TensorMapTarget::Output(geom) => {
+                if !self.launch.buffers[geom.buffer].writable {
+                    return Err(format!("TMA store writes read-only buffer {}", geom.buffer));
+                }
+                if at_coords.len() != geom.rank {
+                    return Err(format!(
+                        "TMA store coordinate rank {} != tensor map rank {}",
+                        at_coords.len(),
+                        geom.rank
+                    ));
+                }
+                if geom.rank != 2 {
+                    return Err(format!("TMA store output rank {} is not modelled", geom.rank));
+                }
+            }
+            TensorMapTarget::Numerical => {}
+        }
         let at = self.shared_addr(place, src)?;
         self.check_aligned(at, 128)?;
         let ticket = match self.ctas[c].warps[w].bulk_open[lane] {
@@ -6021,24 +6052,19 @@ impl<'a> Machine<'a> {
         for &(off, bytes) in &shape.pieces(at) {
             self.shared_read(c, by, off, bytes, access)?;
         }
-        if let Some(geom) = target {
+        if let TensorMapTarget::Output(geom) = target {
             if self.followers.on != 0 {
                 self.followers.keep(0);
             }
-            if !self.launch.buffers[geom.buffer].writable {
-                return Err(format!("TMA store writes read-only buffer {}", geom.buffer));
-            }
-            if geom.rank == 2 && at_coords.len() == 2 {
-                let c0 = at_coords[0].max(0).min(geom.dims[0] as i64) as u64;
-                let c1 = (at_coords[0] + i64::from(geom.boxes[0])).max(0).min(geom.dims[0] as i64) as u64;
-                let r0 = at_coords[1].max(0).min(geom.dims[1] as i64) as u64;
-                let r1 = (at_coords[1] + i64::from(geom.boxes[1])).max(0).min(geom.dims[1] as i64) as u64;
-                if c0 < c1 && r0 < r1 {
-                    let span_bytes = ((c1 - c0) * geom.element_bytes) as usize;
-                    for r in r0..r1 {
-                        let start = (r * geom.strides[0] + c0 * geom.element_bytes) as usize;
-                        self.mark_span(geom.buffer, start..start + span_bytes);
-                    }
+            let c0 = at_coords[0].max(0).min(geom.dims[0] as i64) as u64;
+            let c1 = (at_coords[0] + i64::from(geom.boxes[0])).max(0).min(geom.dims[0] as i64) as u64;
+            let r0 = at_coords[1].max(0).min(geom.dims[1] as i64) as u64;
+            let r1 = (at_coords[1] + i64::from(geom.boxes[1])).max(0).min(geom.dims[1] as i64) as u64;
+            if c0 < c1 && r0 < r1 {
+                let span_bytes = ((c1 - c0) * geom.element_bytes) as usize;
+                for r in r0..r1 {
+                    let start = (r * geom.strides[0] + c0 * geom.element_bytes) as usize;
+                    self.mark_span(geom.buffer, start..start + span_bytes);
                 }
             }
         }
