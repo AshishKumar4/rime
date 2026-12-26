@@ -39,6 +39,7 @@ use std::sync::Arc;
 pub(crate) use affine::{
     AffineError, AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, only_reduces_into,
     verify_affine_scratch_coverage, verify_affine_scratch_coverage_classified,
+    verify_reduction_bounds_sound,
 };
 pub(crate) use followers::{Run, Watch};
 use followers::{Followers, Reach};

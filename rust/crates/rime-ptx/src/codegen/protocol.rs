@@ -40,6 +40,7 @@ use crate::codegen::machine::{
     AffineError, AffineScope, AxisSizeBound, BoxShape, Buffer, Coverage, Launch, Machine, MapGeometry, ParamValue,
     Program, Rounds, Run, ScratchSizeBound, ScratchTarget, Tally, TensorMapTarget, Watch, Words, only_reduces_into,
     verify_affine_scratch_coverage, verify_affine_scratch_coverage_classified,
+    verify_reduction_bounds_sound,
 };
 pub use crate::codegen::machine::EmittedWork;
 use crate::codegen::semantics::Swizzle;
@@ -557,6 +558,9 @@ struct Planned {
     owes: Vec<(OwedTarget, usize)>,
     /// Scratches verified by symbolic per-store affine range/stride/race prover.
     affine_scratches: Vec<ScratchTarget>,
+    /// Growing commuting-reduction scratch indices eligible for `verify_reduction_bounds_sound`
+    /// when persistent/non-affine control flow cannot be summarized by the affine prover.
+    accum_scratches: Vec<usize>,
     /// Scope controlling which grid axes and scalar params are symbolically universal.
     affine_scope: AffineScope,
     /// Its operands, for diagnostics.
@@ -1082,94 +1086,55 @@ pub fn verify_launch_scratch_coverage(
     } else {
         let check_aligns =
             |checked: &[ScratchTarget], aligns: &std::collections::HashMap<usize, u32>| -> Result<(), String> {
-            for target in checked {
-                if let Some(&need) = aligns.get(&target.buffer) {
-                    let certified_align = u32::from(
-                        abi.starts.scratches.get(target.scratch).copied().unwrap_or(0),
-                    )
-                    .max(abi.scratch_specs[target.scratch].min_align);
-                    if need > certified_align {
-                        return Err(format!(
-                            "scratch {} requires {need}-byte alignment, exceeding ABI alignment {certified_align}",
-                            target.scratch
-                        ));
+                for target in checked {
+                    if let Some(&need) = aligns.get(&target.buffer) {
+                        let certified_align = u32::from(
+                            abi.starts.scratches.get(target.scratch).copied().unwrap_or(0),
+                        )
+                        .max(abi.scratch_specs[target.scratch].min_align);
+                        if need > certified_align {
+                            return Err(format!(
+                                "scratch {} requires {need}-byte alignment, exceeding ABI alignment {certified_align}",
+                                target.scratch
+                            ));
+                        }
                     }
                 }
-            }
-            Ok(())
-        };
-        let (mut accum, mut non_accum): (Vec<ScratchTarget>, Vec<ScratchTarget>) = (Vec::new(), Vec::new());
+                Ok(())
+            };
+        let (mut commuting, mut other): (Vec<ScratchTarget>, Vec<ScratchTarget>) = (Vec::new(), Vec::new());
         for mut target in targets {
             let is_commuting = abi.scratch_specs[target.scratch].needs_initialized
                 && only_reduces_into(&program, &launch, target.buffer);
             target.commuting_reductions = is_commuting;
-            if is_commuting && grows_with_operands(&abi.scratch_specs[target.scratch], abi) {
-                accum.push(target);
+            if is_commuting {
+                commuting.push(target);
             } else {
-                non_accum.push(target);
+                other.push(target);
             }
         }
-        // Every non-growing or read/write scratch MUST pass full symbolic affine proof across all clusters.
-        if !non_accum.is_empty() {
+        if !other.is_empty() {
             let aligns =
-                verify_affine_scratch_coverage(&program, &launch, &non_accum, &AffineScope::Concrete)?;
-            check_aligns(&non_accum, &aligns)?;
+                verify_affine_scratch_coverage(&program, &launch, &other, &AffineScope::Concrete)?;
+            check_aligns(&other, &aligns)?;
         }
-        // Growing reduction-only scratches (`accum`) ALSO run the affine prover first (catching any
-        // proven OOB/alignment/writability defect across all clusters); only if a persistent or
-        // data-dependent loop is symbolically `Unproven` do we check concrete bounds, alignment,
-        // and writability by running sampled boundary+midpoint clusters through `Queue::run`.
-        if !accum.is_empty() {
-            match verify_affine_scratch_coverage_classified(
+        // Commuting reduction-only scratches MUST be proven across ALL clusters (zero sampling):
+        // try exact affine verification first, falling back ONLY to the sound CFG interval +
+        // alignment prover (`verify_reduction_bounds_sound`) on non-affine control flow.
+        if !commuting.is_empty() {
+            let aligns = match verify_affine_scratch_coverage_classified(
                 &program,
                 &launch,
-                &accum,
+                &commuting,
                 &AffineScope::Concrete,
             ) {
-                Ok(aligns) => check_aligns(&accum, &aligns)?,
+                Ok(aligns) => aligns,
                 Err(AffineError::Defect(why)) => return Err(why),
                 Err(AffineError::Unproven(_)) => {
-                    let most = args
-                        .iter()
-                        .flat_map(|arg| arg.dims.into_iter().take(arg.rank.into()))
-                        .max()
-                        .unwrap_or(0);
-                    let sampled_launch = build_launch(
-                        kernel,
-                        abi,
-                        target_sm,
-                        args,
-                        rets,
-                        &certified,
-                        Some(Integers::Split { end: most }),
-                        0,
-                    )?;
-                    let sample_axis = |axis: usize| -> Vec<u32> {
-                        let count = grid[axis] / cluster[axis];
-                        let mut picks = vec![0, 1, count / 2, count.saturating_sub(1)];
-                        picks.retain(|&i| i < count);
-                        picks.sort_unstable();
-                        picks.dedup();
-                        picks.into_iter().map(|i| i * cluster[axis]).collect()
-                    };
-                    let (xs, ys, zs) = (sample_axis(0), sample_axis(1), sample_axis(2));
-                    let origins: Vec<[u32; 3]> = zs
-                        .iter()
-                        .flat_map(|&z| ys.iter().map(move |&y| (y, z)))
-                        .flat_map(|(y, z)| xs.iter().map(move |&x| [x, y, z]))
-                        .collect();
-                    let mut coverage = Coverage::new(&program, sampled_launch.smem_bytes);
-                    coverage.begin(std::iter::once((&sampled_launch, Vec::new())));
-                    let runs: Vec<Run<'_>> = origins
-                        .iter()
-                        .map(|&origin| Run { launch: &sampled_launch, index: 0, origin })
-                        .collect();
-                    if let Some((_, why)) = Queue::run(&program, &runs, 0, &mut coverage) {
-                        return Err(why);
-                    }
-                    coverage.end(0);
+                    verify_reduction_bounds_sound(&program, &launch, &commuting)?
                 }
-            }
+            };
+            check_aligns(&commuting, &aligns)?;
         }
         Ok(())
     }
@@ -1660,15 +1625,40 @@ impl Audit<'_> {
                 }
             }
             if !plan.affine_scratches.is_empty() {
-                let aligns = verify_affine_scratch_coverage(
-                    program,
-                    &plan.launch,
-                    &plan.affine_scratches,
-                    &plan.affine_scope,
-                )
-                .map_err(describe)?;
-                for (buf, align) in aligns {
-                    coverage.note_need(buf, align);
+                let (accum, other): (Vec<ScratchTarget>, Vec<ScratchTarget>) = plan
+                    .affine_scratches
+                    .iter()
+                    .copied()
+                    .partition(|t| t.commuting_reductions && plan.accum_scratches.contains(&t.scratch));
+                if !other.is_empty() {
+                    let aligns = verify_affine_scratch_coverage(
+                        program,
+                        &plan.launch,
+                        &other,
+                        &plan.affine_scope,
+                    )
+                    .map_err(describe)?;
+                    for (buf, align) in aligns {
+                        coverage.note_need(buf, align);
+                    }
+                }
+                if !accum.is_empty() {
+                    let aligns = match verify_affine_scratch_coverage_classified(
+                        program,
+                        &plan.launch,
+                        &accum,
+                        &plan.affine_scope,
+                    ) {
+                        Ok(aligns) => aligns,
+                        Err(AffineError::Defect(why)) => return Err(describe(why)),
+                        Err(AffineError::Unproven(_)) => {
+                            verify_reduction_bounds_sound(program, &plan.launch, &accum)
+                                .map_err(describe)?
+                        }
+                    };
+                    for (buf, align) in aligns {
+                        coverage.note_need(buf, align);
+                    }
                 }
             }
         }
@@ -2016,13 +2006,18 @@ impl Audit<'_> {
         // accumulator of zeros, checked as such a result is, its bounds and its races with other clusters (reductions
         // commuting) on the clusters run.
         let run_affine = (!every || has_open_abi) && swept.is_none();
+        let mut accum_scratches = Vec::new();
         for mut target in scratch_targets(abi, scratch_base, true) {
             if target.must_cover && every {
                 owes.push((OwedTarget::Scratch(target.scratch), target.buffer));
             }
-            if run_affine && !accumulates(self.program, &launch, abi, target) {
-                target.commuting_reductions = abi.scratch_specs[target.scratch].needs_initialized
+            if run_affine {
+                let is_commuting = abi.scratch_specs[target.scratch].needs_initialized
                     && only_reduces_into(self.program, &launch, target.buffer);
+                target.commuting_reductions = is_commuting;
+                if accumulates(self.program, &launch, abi, target) {
+                    accum_scratches.push(target.scratch);
+                }
                 affine_scratches.push(target);
             }
         }
@@ -2037,7 +2032,7 @@ impl Audit<'_> {
             dims(args),
             dims(rets)
         );
-        Ok(Some(Planned { launch, origins, owes, affine_scratches, affine_scope, about }))
+        Ok(Some(Planned { launch, origins, owes, affine_scratches, accum_scratches, affine_scope, about }))
     }
 }
 
@@ -3388,6 +3383,74 @@ mod tests {
         assert!(any_oob.is_err(), "OOB reduction at scratch+4 must still fail when scratch grows");
         let (_, any_ok) = run_case(DimConstraint::AnyPos, "red.global.add.f32 [%rd1], %f0;");
         assert!(any_ok.is_ok(), "valid commuting reduction at scratch+0 must pass: {any_ok:?}");
+
+        // 3. Unsampled interior-CTA OOB (`ctaid.x == 17 ? 4 : 0` via `selp`) MUST fail in BOTH
+        //    `verify_launch_scratch_coverage` and `audit_protocol` (no sampling escape hatch!).
+        let mut abi_selp = row_of_floats(2);
+        abi_selp.arg_specs[0].dims[0] = DimConstraint::AnyPos;
+        abi_selp.ret_specs[0].dims[0] = DimConstraint::AnyPos;
+        abi_selp.grid_rules[0] = GridDimRule::Fixed(65);
+        abi_selp.scratch_specs = vec![FormalScratchSpec {
+            min_align: 16,
+            size_factors: [
+                ScratchFactor::SubArgDim { arg: 0, dim: 0, sub: 1 },
+                ScratchFactor::Fixed(4),
+                ScratchFactor::One,
+                ScratchFactor::One,
+            ],
+            needs_initialized: true,
+            writes_output: true,
+        }];
+        abi_selp.param_roles = vec![
+            FormalParamRole::DeviceArg(0),
+            FormalParamRole::Scratch(0),
+            FormalParamRole::DeviceRet(0),
+        ];
+        abi_selp.scalar_rules = vec![ScalarParamRule::Any; 3];
+        let selp_kernel = PtxKernel {
+            name: "red_selp_cta17_oob".into(),
+            params: vec![
+                PtxParam { name: "in".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                PtxParam { name: "scratch".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                PtxParam { name: "out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+            ],
+            directives: KernelDirectives {
+                reqntid: Some([32, 1, 1]),
+                maxntid: None,
+                minnctapersm: Some(1),
+                reqnctapercluster: None,
+            },
+            extern_shared_sym: None,
+            reg_decls: vec![
+                PtxRegDecl::named(PtxType::Pred, &["%p0"]),
+                PtxRegDecl::named(PtxType::U32, &["%r0"]),
+                PtxRegDecl::named(PtxType::U64, &["%rd0", "%rd1", "%rd2", "%rd3"]),
+                PtxRegDecl::named(PtxType::F32, &["%f0"]),
+            ],
+            body: vec![
+                "ld.param.u64 %rd0, [in];".to_string(),
+                "ld.param.u64 %rd1, [scratch];".to_string(),
+                "ld.param.u64 %rd2, [out];".to_string(),
+                "mov.f32 %f0, 0f3F800000;".to_string(),
+                "mov.u32 %r0, %ctaid.x;".to_string(),
+                "setp.eq.u32 %p0, %r0, 17;".to_string(),
+                "selp.b64 %rd3, 4, 0, %p0;".to_string(),
+                "add.u64 %rd1, %rd1, %rd3;".to_string(),
+                "red.global.add.f32 [%rd1], %f0;".to_string(),
+                "ret;".to_string(),
+            ]
+            .into(),
+        };
+        let args = [BufferContract { dtype: BufferDType::F32, rank: 1, dims: [2, 0, 0, 0, 0] }];
+        let rets = [BufferContract { dtype: BufferDType::F32, rank: 1, dims: [2, 0, 0, 0, 0] }];
+        assert!(
+            verify_launch_scratch_coverage(&selp_kernel, &abi_selp, TargetSm::Sm90a, &args, &rets, &[]).is_err(),
+            "unsampled CTA 17 OOB via selp MUST be rejected by verify_launch_scratch_coverage"
+        );
+        assert!(
+            audit_protocol(&selp_kernel, &abi_selp, facts(TargetSm::Sm90a), 0).is_err(),
+            "unsampled CTA 17 OOB via selp MUST be rejected by audit_protocol"
+        );
     }
 
     /// The CTAs of a grid that each write scratch of their own, which the audit showed none reads or writes another's

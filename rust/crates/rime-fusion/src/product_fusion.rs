@@ -313,12 +313,9 @@ fn try_fuse_batched_matmul(
     // Candidate 2: bare `rime.batched_gemm`.
     consider(GemmEpilogue::Plain, Vec::new(), bm.out_val, vec![dot_id], 0.0);
     candidates.sort_by(|a, b| {
-        let diff = b.0 - a.0;
-        if diff.abs() > 1e-12 {
-            diff.total_cmp(&0.0)
-        } else {
-            b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2))
-        }
+        b.0.total_cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
     });
     for (_, _, _, rep) in candidates {
         if admit(&rep) {
@@ -876,14 +873,10 @@ fn try_fuse_matmul(
         candidates.push((saved_seconds, n_rep, hook_count, variant_ord, candidate));
     }
     candidates.sort_by(|a, b| {
-        let diff = b.0 - a.0;
-        if diff.abs() > 1e-12 {
-            diff.total_cmp(&0.0)
-        } else {
-            b.1.cmp(&a.1)
-                .then_with(|| a.2.cmp(&b.2))
-                .then_with(|| a.3.cmp(&b.3))
-        }
+        b.0.total_cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
     });
     for (_, _, _, _, rep) in candidates {
         if admit(&rep) {

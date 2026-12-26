@@ -1175,7 +1175,6 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
         );
         let n_chunks = plan.tile_n / chunk;
         if n_chunks > 1 {
-            body.push("mov.u32 %r_ch, 0;".into());
             body.push("mov.u32 %r_ch_off, 0;".into());
             body.push("L_EP_CH:".into());
         }
@@ -1209,7 +1208,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
         }
         body.push("tcgen05.wait::ld.sync.aligned;".into());
         if n_chunks > 1 {
-            body.push(format!("setp.eq.u32 %p_last_k, %r_ch, {};", n_chunks - 1));
+            body.push(format!("setp.eq.u32 %p_last_k, %r_ch_off, {};", plan.tile_n - chunk));
             body.push("@!%p_last_k bra L_EP_NOREL;".into());
             on_tmem_released(body);
             body.push("L_EP_NOREL:".into());
@@ -1255,8 +1254,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
         store_kept(body, hooked, element.stored, chunk, "EL");
         if n_chunks > 1 {
             body.push(format!("add.u32 %r_ch_off, %r_ch_off, {chunk};"));
-            body.push("add.u32 %r_ch, %r_ch, 1;".into());
-            body.push(format!("setp.lt.u32 %p_v, %r_ch, {n_chunks};"));
+            body.push(format!("setp.lt.u32 %p_v, %r_ch_off, {};", plan.tile_n));
             body.push("@%p_v bra L_EP_CH;".into());
         }
     } else {
@@ -4342,7 +4340,6 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     } else {
         emit_turn_full(&mut body);
         if n_chunks > 1 {
-            body.push("mov.u32 %r_ch, 0;".into());
             body.push("mov.u32 %r_ch_off, 0;".into());
             body.push("L_TE_CH:".into());
         }
@@ -4359,7 +4356,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             }
         });
         if n_chunks > 1 {
-            body.push(format!("setp.eq.u32 %p_last_k, %r_ch, {};", n_chunks - 1));
+            body.push(format!("setp.eq.u32 %p_last_k, %r_ch_off, {};", tile_n - chunk));
             body.push("@!%p_last_k bra L_EP_REL_DONE;".into());
         }
         emit_turn_release(&mut body, "L_EP_REL_DONE");
@@ -4371,8 +4368,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         emit_chunk_store(&mut body, &drained, "TE");
         if n_chunks > 1 {
             body.push(format!("add.u32 %r_ch_off, %r_ch_off, {chunk};"));
-            body.push("add.u32 %r_ch, %r_ch, 1;".into());
-            body.push(format!("setp.lt.u32 %p_v, %r_ch, {n_chunks};"));
+            body.push(format!("setp.lt.u32 %p_v, %r_ch_off, {tile_n};"));
             body.push("@%p_v bra L_TE_CH;".into());
         }
         emit_next_turn(&mut body, turns);

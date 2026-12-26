@@ -13118,17 +13118,36 @@ mod tests {
             );
         }
 
-        // 5. Block-quantized outputs (`MxFp8` / `NvFp4`) must be rejected before F32 sums rewrite.
+        // 5. Block-quantized outputs (`MxFp8` / `NvFp4`) with an F32 hook (which passes `Hooked::fits`)
+        //    must be rejected by `check_gemm_grouped_caps` before F32 sums rewrite: first prove the
+        //    identical F32 hook succeeds for `GemmOutputDType::F32`, then switch only `output_dtype`.
+        let mut f32_b = Builder::new(1);
+        let f32_lane = f32_b.lane(0).unwrap();
+        let f32_half = f32_b.constant(0.5).unwrap();
+        let f32_scaled = f32_b.binary(Binary::Mul, f32_lane, f32_half).unwrap();
+        let f32_side = f32_b
+            .side(Dtype::Bf16, Index { group: true, row: Axis::EACH, col: Axis::EACH })
+            .unwrap();
+        let f32_sum = f32_b.binary(Binary::Add, f32_scaled, f32_side).unwrap();
+        f32_b.output(f32_sum, Dtype::F32).unwrap();
+        let f32_ep = f32_b.finish().unwrap();
+        let f32_hooks = Hooks { epilogue: Some(&f32_ep), ..Hooks::default() };
+        let mut ok_f32_spec = make_spec(TargetSm::Sm90a, 2);
+        ok_f32_spec.req.output_dtype = GemmOutputDType::F32;
+        assert!(
+            plan_grouped_tgmm_pair(ok_f32_spec, sm90, f32_hooks).unwrap().is_some(),
+            "F32 hook control must succeed for GemmOutputDType::F32"
+        );
         for bad_out in [GemmOutputDType::MxFp8, GemmOutputDType::NvFp4] {
-            let mut bad_spec = make_spec(TargetSm::Sm90a, 2);
+            let mut bad_spec = ok_f32_spec;
             bad_spec.req.output_dtype = bad_out;
             assert!(
-                plan_grouped_tgmm_pair(bad_spec, sm90, hooks).is_err(),
-                "plan_grouped_tgmm_pair must reject {bad_out:?}"
+                plan_grouped_tgmm_pair(bad_spec, sm90, f32_hooks).is_err(),
+                "plan_grouped_tgmm_pair must reject {bad_out:?} even with F32 hook"
             );
             assert!(
-                emit_grouped_tgmm_pair(bad_spec, sm90, hooks).is_err(),
-                "emit_grouped_tgmm_pair must reject {bad_out:?}"
+                emit_grouped_tgmm_pair(bad_spec, sm90, f32_hooks).is_err(),
+                "emit_grouped_tgmm_pair must reject {bad_out:?} even with F32 hook"
             );
         }
 

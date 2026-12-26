@@ -2830,6 +2830,982 @@ pub(crate) fn verify_affine_scratch_coverage_classified(
     Ok(ctx.max_aligns)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Linear2D {
+    base_lo: u128,
+    base_hi: u128,
+    row: u32,
+    stride: u128,
+    col: u32,
+    scale: u128,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AbsVal {
+    Top,
+    Param(usize),
+    Int { lo: u128, hi: u128, align: u64 },
+    Ptr { buf: usize, lo: u128, hi: u128, align: u64, linear: Option<Linear2D> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegOrigin {
+    None,
+    Alias(u32),
+    AddConst(u32, u128),
+    MulConst(u32, u128),
+    SumLinear { row: u32, stride: u128, col: u32 },
+    ScaledLinear { row: u32, stride: u128, col: u32, scale: u128 },
+    LowBitsOf(u32),
+    MaskedPtr(u32, u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PredFact {
+    Contradiction,
+    Upper(u32, u128),
+    Lower(u32, u128),
+    AlignPtr(u32, u64),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PredInfo {
+    when_true: Vec<PredFact>,
+    when_false: Vec<PredFact>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AbsState {
+    regs: Vec<AbsVal>,
+    origins: Vec<RegOrigin>,
+    preds: Vec<PredInfo>,
+}
+
+fn pow2_align(v: u64) -> u64 {
+    if v == 0 { 1u64 << 63 } else { 1u64 << v.trailing_zeros().min(63) }
+}
+
+fn gcd_pow2(a: u64, b: u64) -> u64 {
+    a.min(b).max(1)
+}
+
+fn mul_pow2(a: u64, b: u64) -> u64 {
+    let sa = a.trailing_zeros().min(63);
+    let sb = b.trailing_zeros().min(63);
+    1u64 << (sa + sb).min(63)
+}
+
+fn join_val(a: AbsVal, b: AbsVal) -> AbsVal {
+    match (a, b) {
+        (AbsVal::Param(x), AbsVal::Param(y)) if x == y => AbsVal::Param(x),
+        (
+            AbsVal::Int { lo: l1, hi: h1, align: a1 },
+            AbsVal::Int { lo: l2, hi: h2, align: a2 },
+        ) => AbsVal::Int { lo: l1.min(l2), hi: h1.max(h2), align: gcd_pow2(a1, a2) },
+        (
+            AbsVal::Ptr { buf: b1, lo: l1, hi: h1, align: a1, linear: lin1 },
+            AbsVal::Ptr { buf: b2, lo: l2, hi: h2, align: a2, linear: lin2 },
+        ) if b1 == b2 => {
+            let linear = match (lin1, lin2) {
+                (Some(x), Some(y))
+                    if x.row == y.row
+                        && x.stride == y.stride
+                        && x.col == y.col
+                        && x.scale == y.scale =>
+                {
+                    Some(Linear2D {
+                        base_lo: x.base_lo.min(y.base_lo),
+                        base_hi: x.base_hi.max(y.base_hi),
+                        ..x
+                    })
+                }
+                _ => None,
+            };
+            AbsVal::Ptr {
+                buf: b1,
+                lo: l1.min(l2),
+                hi: h1.max(h2),
+                align: gcd_pow2(a1, a2),
+                linear,
+            }
+        }
+        _ => AbsVal::Top,
+    }
+}
+
+fn widen_val(old: AbsVal, joined: AbsVal) -> AbsVal {
+    if old == joined {
+        old
+    } else {
+        match (old, joined) {
+            (
+                AbsVal::Ptr { buf: b1, .. },
+                AbsVal::Ptr { buf: b2, .. },
+            ) if b1 == b2 => AbsVal::Top,
+            _ => AbsVal::Top,
+        }
+    }
+}
+
+fn join_facts(a: &[PredFact], b: &[PredFact]) -> Vec<PredFact> {
+    a.iter().copied().filter(|f| b.contains(f)).collect()
+}
+
+fn fact_mentions(f: PredFact, reg: u32) -> bool {
+    match f {
+        PredFact::Contradiction => false,
+        PredFact::Upper(r, _) | PredFact::Lower(r, _) | PredFact::AlignPtr(r, _) => r == reg,
+    }
+}
+
+fn origin_mentions(o: RegOrigin, reg: u32) -> bool {
+    match o {
+        RegOrigin::None => false,
+        RegOrigin::Alias(r)
+        | RegOrigin::AddConst(r, _)
+        | RegOrigin::MulConst(r, _)
+        | RegOrigin::LowBitsOf(r)
+        | RegOrigin::MaskedPtr(r, _) => r == reg,
+        RegOrigin::SumLinear { row, col, .. } | RegOrigin::ScaledLinear { row, col, .. } => {
+            row == reg || col == reg
+        }
+    }
+}
+
+impl AbsState {
+    fn invalidate(&mut self, reg: u32) {
+        self.origins[reg as usize] = RegOrigin::None;
+        for o in &mut self.origins {
+            if origin_mentions(*o, reg) {
+                *o = RegOrigin::None;
+            }
+        }
+        for v in &mut self.regs {
+            if let AbsVal::Ptr { linear: Some(lin), .. } = v
+                && (lin.row == reg || lin.col == reg)
+            {
+                *v = match *v {
+                    AbsVal::Ptr { buf, lo, hi, align, .. } => {
+                        AbsVal::Ptr { buf, lo, hi, align, linear: None }
+                    }
+                    other => other,
+                };
+            }
+        }
+        for p in &mut self.preds {
+            p.when_true.retain(|&f| !fact_mentions(f, reg));
+            p.when_false.retain(|&f| !fact_mentions(f, reg));
+        }
+        self.preds[reg as usize] = PredInfo::default();
+    }
+
+    fn join(&self, other: &Self) -> Self {
+        let regs = self.regs.iter().zip(&other.regs).map(|(&a, &b)| join_val(a, b)).collect();
+        let origins = self
+            .origins
+            .iter()
+            .zip(&other.origins)
+            .map(|(&a, &b)| if a == b { a } else { RegOrigin::None })
+            .collect();
+        let preds = self
+            .preds
+            .iter()
+            .zip(&other.preds)
+            .map(|(a, b)| PredInfo {
+                when_true: join_facts(&a.when_true, &b.when_true),
+                when_false: join_facts(&a.when_false, &b.when_false),
+            })
+            .collect();
+        Self { regs, origins, preds }
+    }
+
+    fn widen(&self, joined: &Self) -> Self {
+        let regs = self.regs.iter().zip(&joined.regs).map(|(&a, &b)| widen_val(a, b)).collect();
+        let origins = self
+            .origins
+            .iter()
+            .zip(&joined.origins)
+            .map(|(&a, &b)| if a == b { a } else { RegOrigin::None })
+            .collect();
+        let preds = self
+            .preds
+            .iter()
+            .zip(&joined.preds)
+            .map(|(a, b)| PredInfo {
+                when_true: join_facts(&a.when_true, &b.when_true),
+                when_false: join_facts(&a.when_false, &b.when_false),
+            })
+            .collect();
+        Self { regs, origins, preds }
+    }
+
+    /// Applies predicate guard facts; returns `None` when the refined branch is provably unreachable.
+    fn refine(&self, pred: u32, want_true: bool) -> Option<Self> {
+        let mut out = self.clone();
+        if let AbsVal::Int { lo, hi, .. } = out.regs[pred as usize] {
+            if want_true && hi == 0 {
+                return None;
+            }
+            if !want_true && lo > 0 {
+                return None;
+            }
+        }
+        let facts = if want_true {
+            out.preds[pred as usize].when_true.clone()
+        } else {
+            out.preds[pred as usize].when_false.clone()
+        };
+        for fact in facts {
+            match fact {
+                PredFact::Contradiction => return None,
+                PredFact::Upper(r, ub) => match out.regs[r as usize] {
+                    AbsVal::Int { lo, hi, align } => {
+                        if lo > ub {
+                            return None;
+                        }
+                        out.regs[r as usize] = AbsVal::Int { lo, hi: hi.min(ub), align };
+                    }
+                    AbsVal::Top => {
+                        out.regs[r as usize] = AbsVal::Int { lo: 0, hi: ub, align: 1 };
+                    }
+                    _ => {}
+                },
+                PredFact::Lower(r, lb) => match out.regs[r as usize] {
+                    AbsVal::Int { lo, hi, align } => {
+                        if lb > hi {
+                            return None;
+                        }
+                        out.regs[r as usize] = AbsVal::Int { lo: lo.max(lb), hi, align };
+                    }
+                    _ => {}
+                },
+                PredFact::AlignPtr(r, align) => {
+                    if let AbsVal::Ptr { buf, lo, hi, align: cur, linear } = out.regs[r as usize] {
+                        out.regs[r as usize] =
+                            AbsVal::Ptr { buf, lo, hi, align: cur.max(align), linear };
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    fn const_u128(&self, r: u32) -> Option<u128> {
+        match self.regs[r as usize] {
+            AbsVal::Int { lo, hi, .. } if lo == hi => Some(lo),
+            _ => None,
+        }
+    }
+
+    fn eval_scalar(&mut self, sop: ScalarOp, dst: u32, srcs: &[u32]) {
+        let u32_max = u128::from(u32::MAX);
+        let u64_max = u128::from(u64::MAX);
+        let r0 = srcs.first().copied();
+        let r1 = srcs.get(1).copied();
+        let r2 = srcs.get(2).copied();
+        let v0 = r0.map_or(AbsVal::Top, |r| self.regs[r as usize]);
+        let v1 = r1.map_or(AbsVal::Top, |r| self.regs[r as usize]);
+        let v2 = r2.map_or(AbsVal::Top, |r| self.regs[r as usize]);
+        let o0 = r0.map_or(RegOrigin::None, |r| self.origins[r as usize]);
+        let o1 = r1.map_or(RegOrigin::None, |r| self.origins[r as usize]);
+        let p0 = r0.map(|r| self.preds[r as usize].clone());
+        let p1 = r1.map(|r| self.preds[r as usize].clone());
+        let c1 = r1.and_then(|r| self.const_u128(r));
+
+        let mut new_val = AbsVal::Top;
+        let mut new_origin = RegOrigin::None;
+        let mut new_pred = PredInfo::default();
+
+        match sop {
+            ScalarOp::MovU64 | ScalarOp::MovB64 | ScalarOp::CvtaGlobalU64 | ScalarOp::CvtaParamU64 => {
+                new_val = v0;
+                new_origin = o0;
+            }
+            ScalarOp::MovU32 | ScalarOp::MovB32 | ScalarOp::MovS32 | ScalarOp::MovF32 => {
+                if let AbsVal::Int { hi, .. } = v0
+                    && hi <= u32_max
+                {
+                    new_val = v0;
+                    new_origin = o0;
+                }
+            }
+            ScalarOp::CvtU64U32 => {
+                new_val = match v0 {
+                    AbsVal::Int { hi, .. } if hi <= u32_max => v0,
+                    _ => AbsVal::Int { lo: 0, hi: u32_max, align: 1 },
+                };
+                new_origin = r0.map_or(RegOrigin::None, RegOrigin::Alias);
+            }
+            ScalarOp::CvtU32U64 => match v0 {
+                AbsVal::Int { hi, .. } if hi <= u32_max => {
+                    new_val = v0;
+                    new_origin = o0;
+                }
+                AbsVal::Ptr { align, .. } => {
+                    new_val = AbsVal::Int { lo: 0, hi: u32_max, align: align.min(1 << 32) };
+                    new_origin = r0.map_or(RegOrigin::None, RegOrigin::LowBitsOf);
+                }
+                _ => {}
+            },
+            ScalarOp::AddU32 => {
+                if let (
+                    AbsVal::Int { lo: l0, hi: h0, align: a0 },
+                    AbsVal::Int { lo: l1, hi: h1, align: a1 },
+                ) = (v0, v1)
+                    && h0 <= u32_max
+                    && h1 <= u32_max
+                    && h0 + h1 <= u32_max
+                {
+                    new_val = AbsVal::Int { lo: l0 + l1, hi: h0 + h1, align: gcd_pow2(a0, a1) };
+                    if let (Some(base_r), Some(c)) = (r0, c1) {
+                        new_origin = RegOrigin::AddConst(base_r, c);
+                    }
+                }
+            }
+            ScalarOp::SubU32 => {
+                if let (
+                    AbsVal::Int { lo: l0, hi: h0, align: a0 },
+                    AbsVal::Int { lo: l1, hi: h1, align: a1 },
+                ) = (v0, v1)
+                    && h0 <= u32_max
+                    && h1 <= u32_max
+                    && l0 >= h1
+                {
+                    new_val = AbsVal::Int { lo: l0 - h1, hi: h0 - l1, align: gcd_pow2(a0, a1) };
+                }
+            }
+            ScalarOp::MulLoU32 => {
+                if let (
+                    AbsVal::Int { lo: l0, hi: h0, align: a0 },
+                    AbsVal::Int { lo: l1, hi: h1, align: a1 },
+                ) = (v0, v1)
+                    && h0 <= u32_max
+                    && h1 <= u32_max
+                    && h0 * h1 <= u32_max
+                {
+                    new_val = AbsVal::Int { lo: l0 * l1, hi: h0 * h1, align: mul_pow2(a0, a1) };
+                }
+            }
+            ScalarOp::MulWideU32 => {
+                if let (
+                    AbsVal::Int { lo: l0, hi: h0, align: a0 },
+                    AbsVal::Int { lo: l1, hi: h1, align: a1 },
+                ) = (v0, v1)
+                    && h0 <= u32_max
+                    && h1 <= u32_max
+                {
+                    new_val = AbsVal::Int { lo: l0 * l1, hi: h0 * h1, align: mul_pow2(a0, a1) };
+                    if let (Some(row_r), Some(stride)) = (r0, c1) {
+                        new_origin = RegOrigin::MulConst(row_r, stride);
+                    }
+                }
+            }
+            ScalarOp::MadLoU32 => {
+                if let (
+                    AbsVal::Int { lo: l0, hi: h0, align: a0 },
+                    AbsVal::Int { lo: l1, hi: h1, align: a1 },
+                    AbsVal::Int { lo: l2, hi: h2, align: a2 },
+                ) = (v0, v1, v2)
+                    && h0 <= u32_max
+                    && h1 <= u32_max
+                    && h2 <= u32_max
+                    && h0 * h1 + h2 <= u32_max
+                {
+                    new_val = AbsVal::Int {
+                        lo: l0 * l1 + l2,
+                        hi: h0 * h1 + h2,
+                        align: gcd_pow2(mul_pow2(a0, a1), a2),
+                    };
+                }
+            }
+            ScalarOp::DivU32 | ScalarOp::DivU64 => {
+                let lim = if matches!(sop, ScalarOp::DivU32) { u32_max } else { u64_max };
+                if let (AbsVal::Int { lo: l0, hi: h0, .. }, AbsVal::Int { lo: l1, hi: h1, .. }) =
+                    (v0, v1)
+                    && h0 <= lim
+                    && h1 <= lim
+                    && l1 > 0
+                {
+                    new_val = AbsVal::Int { lo: l0 / h1, hi: h0 / l1, align: 1 };
+                }
+            }
+            ScalarOp::RemU32 | ScalarOp::RemU64 => {
+                let lim = if matches!(sop, ScalarOp::RemU32) { u32_max } else { u64_max };
+                if let (AbsVal::Int { hi: h0, .. }, AbsVal::Int { lo: l1, hi: h1, .. }) = (v0, v1)
+                    && h0 <= lim
+                    && h1 <= lim
+                    && l1 > 0
+                {
+                    new_val = AbsVal::Int { lo: 0, hi: h0.min(h1 - 1), align: 1 };
+                }
+            }
+            ScalarOp::MinU32 | ScalarOp::MinU64 => {
+                let lim = if matches!(sop, ScalarOp::MinU32) { u32_max } else { u64_max };
+                if let (
+                    AbsVal::Int { lo: l0, hi: h0, align: a0 },
+                    AbsVal::Int { lo: l1, hi: h1, align: a1 },
+                ) = (v0, v1)
+                    && h0 <= lim
+                    && h1 <= lim
+                {
+                    new_val = AbsVal::Int { lo: l0.min(l1), hi: h0.min(h1), align: gcd_pow2(a0, a1) };
+                }
+            }
+            ScalarOp::MaxU32 | ScalarOp::MaxU64 => {
+                let lim = if matches!(sop, ScalarOp::MaxU32) { u32_max } else { u64_max };
+                if let (
+                    AbsVal::Int { lo: l0, hi: h0, align: a0 },
+                    AbsVal::Int { lo: l1, hi: h1, align: a1 },
+                ) = (v0, v1)
+                    && h0 <= lim
+                    && h1 <= lim
+                {
+                    new_val = AbsVal::Int { lo: l0.max(l1), hi: h0.max(h1), align: gcd_pow2(a0, a1) };
+                }
+            }
+            ScalarOp::ShlB32 | ScalarOp::ShlB64 => {
+                let (w, lim) = if matches!(sop, ScalarOp::ShlB32) { (32u32, u32_max) } else { (64u32, u64_max) };
+                if let (AbsVal::Int { lo: l0, hi: h0, align: a0 }, Some(sh)) = (v0, c1)
+                    && sh < u128::from(w)
+                    && let Some(hi_s) = h0.checked_shl(sh as u32)
+                    && hi_s <= lim
+                {
+                    let scale = 1u128 << (sh as u32);
+                    new_val = AbsVal::Int {
+                        lo: l0 << (sh as u32),
+                        hi: hi_s,
+                        align: mul_pow2(a0, 1u64 << (sh as u32).min(63)),
+                    };
+                    if let RegOrigin::SumLinear { row, stride, col } = o0 {
+                        new_origin = RegOrigin::ScaledLinear { row, stride, col, scale };
+                    }
+                }
+            }
+            ScalarOp::ShrU32 | ScalarOp::ShrU64 => {
+                let (w, lim) = if matches!(sop, ScalarOp::ShrU32) { (32u32, u32_max) } else { (64u32, u64_max) };
+                if let (AbsVal::Int { lo: l0, hi: h0, .. }, Some(sh)) = (v0, c1)
+                    && sh < u128::from(w)
+                    && h0 <= lim
+                {
+                    new_val = AbsVal::Int { lo: l0 >> (sh as u32), hi: h0 >> (sh as u32), align: 1 };
+                }
+            }
+            ScalarOp::AndB32 | ScalarOp::AndB64 => {
+                let lim = if matches!(sop, ScalarOp::AndB32) { u32_max } else { u64_max };
+                if let Some(m) = c1
+                    && m <= lim
+                {
+                    let hi = match v0 {
+                        AbsVal::Int { hi, .. } => hi.min(m),
+                        _ => m,
+                    };
+                    let al = if m > 0 { 1u64 << m.trailing_zeros().min(63) } else { 1u64 << 63 };
+                    new_val = AbsVal::Int { lo: 0, hi, align: al };
+                    if let RegOrigin::LowBitsOf(ptr_r) = o0
+                        && m < u128::from(u64::MAX)
+                        && (m + 1).is_power_of_two()
+                    {
+                        new_origin = RegOrigin::MaskedPtr(ptr_r, (m + 1) as u64);
+                    }
+                }
+            }
+            ScalarOp::AddU64 => match (v0, v1) {
+                (
+                    AbsVal::Int { lo: l0, hi: h0, align: a0 },
+                    AbsVal::Int { lo: l1, hi: h1, align: a1 },
+                ) if h0.checked_add(h1).is_some_and(|s| s <= u64_max) => {
+                    new_val = AbsVal::Int { lo: l0 + l1, hi: h0 + h1, align: gcd_pow2(a0, a1) };
+                    if let RegOrigin::MulConst(row, stride) = o0 {
+                        let col = match o1 {
+                            RegOrigin::Alias(c) => Some(c),
+                            _ => r1,
+                        };
+                        if let Some(col) = col {
+                            new_origin = RegOrigin::SumLinear { row, stride, col };
+                        }
+                    }
+                }
+                (
+                    AbsVal::Ptr { buf, lo: pl, hi: ph, align: pa, linear: plin },
+                    AbsVal::Int { lo: il, hi: ih, align: ia },
+                ) if ph.checked_add(ih).is_some_and(|s| s <= u64_max) => {
+                    let lin = if plin.is_none()
+                        && let RegOrigin::ScaledLinear { row, stride, col, scale } = o1
+                    {
+                        Some(Linear2D { base_lo: pl, base_hi: ph, row, stride, col, scale })
+                    } else {
+                        None
+                    };
+                    new_val = AbsVal::Ptr {
+                        buf,
+                        lo: pl + il,
+                        hi: ph + ih,
+                        align: gcd_pow2(pa, ia),
+                        linear: lin,
+                    };
+                }
+                (
+                    AbsVal::Int { lo: il, hi: ih, align: ia },
+                    AbsVal::Ptr { buf, lo: pl, hi: ph, align: pa, linear: plin },
+                ) if ph.checked_add(ih).is_some_and(|s| s <= u64_max) => {
+                    let lin = if plin.is_none()
+                        && let RegOrigin::ScaledLinear { row, stride, col, scale } = o0
+                    {
+                        Some(Linear2D { base_lo: pl, base_hi: ph, row, stride, col, scale })
+                    } else {
+                        None
+                    };
+                    new_val = AbsVal::Ptr {
+                        buf,
+                        lo: pl + il,
+                        hi: ph + ih,
+                        align: gcd_pow2(pa, ia),
+                        linear: lin,
+                    };
+                }
+                _ => {}
+            },
+            ScalarOp::MulLoU64 => {
+                if let (
+                    AbsVal::Int { lo: l0, hi: h0, align: a0 },
+                    AbsVal::Int { lo: l1, hi: h1, align: a1 },
+                ) = (v0, v1)
+                    && h0.checked_mul(h1).is_some_and(|p| p <= u64_max)
+                {
+                    new_val = AbsVal::Int { lo: l0 * l1, hi: h0 * h1, align: mul_pow2(a0, a1) };
+                }
+            }
+            ScalarOp::SelpU32 | ScalarOp::SelpB32 | ScalarOp::SelpB64 | ScalarOp::SelpU16 | ScalarOp::SelpF32 => {
+                new_val = match r2.and_then(|r| self.const_u128(r)) {
+                    Some(p) if p != 0 => v0,
+                    Some(_) => v1,
+                    None => join_val(v0, v1),
+                };
+            }
+            ScalarOp::SetpLtU32 | ScalarOp::SetpLtU64 | ScalarOp::SetpGeU32 | ScalarOp::SetpGeU64 => {
+                let is_lt = matches!(sop, ScalarOp::SetpLtU32 | ScalarOp::SetpLtU64);
+                let mut lt_facts = Vec::new();
+                let mut ge_facts = Vec::new();
+                if let (Some(x), AbsVal::Int { lo: lb, hi: ub, .. }) = (r0, v1) {
+                    if ub == 0 {
+                        lt_facts.push(PredFact::Contradiction);
+                    } else {
+                        lt_facts.push(PredFact::Upper(x, ub - 1));
+                        if let RegOrigin::AddConst(base, c) = o0 {
+                            if ub - 1 < c {
+                                lt_facts.push(PredFact::Contradiction);
+                            } else {
+                                lt_facts.push(PredFact::Upper(base, (ub - 1) - c));
+                            }
+                        }
+                    }
+                    ge_facts.push(PredFact::Lower(x, lb));
+                }
+                new_pred = if is_lt {
+                    PredInfo { when_true: lt_facts, when_false: ge_facts }
+                } else {
+                    PredInfo { when_true: ge_facts, when_false: lt_facts }
+                };
+                if let (AbsVal::Int { lo: l0, hi: h0, .. }, AbsVal::Int { lo: l1, hi: h1, .. }) = (v0, v1) {
+                    if h0 < l1 {
+                        let b = u128::from(is_lt);
+                        new_val = AbsVal::Int { lo: b, hi: b, align: 1 };
+                    } else if l0 >= h1 {
+                        let b = u128::from(!is_lt);
+                        new_val = AbsVal::Int { lo: b, hi: b, align: 1 };
+                    }
+                }
+            }
+            ScalarOp::SetpLeU32 | ScalarOp::SetpLeU64 | ScalarOp::SetpGtU32 | ScalarOp::SetpGtU64 => {
+                let is_le = matches!(sop, ScalarOp::SetpLeU32 | ScalarOp::SetpLeU64);
+                let mut le_facts = Vec::new();
+                let mut gt_facts = Vec::new();
+                if let (Some(x), AbsVal::Int { lo: lb, hi: ub, .. }) = (r0, v1) {
+                    le_facts.push(PredFact::Upper(x, ub));
+                    if let RegOrigin::AddConst(base, c) = o0 {
+                        if ub < c {
+                            le_facts.push(PredFact::Contradiction);
+                        } else {
+                            le_facts.push(PredFact::Upper(base, ub - c));
+                        }
+                    }
+                    if let Some(lb1) = lb.checked_add(1) {
+                        gt_facts.push(PredFact::Lower(x, lb1));
+                    }
+                }
+                new_pred = if is_le {
+                    PredInfo { when_true: le_facts, when_false: gt_facts }
+                } else {
+                    PredInfo { when_true: gt_facts, when_false: le_facts }
+                };
+            }
+            ScalarOp::SetpEqU32 | ScalarOp::SetpEqU64 | ScalarOp::SetpNeU32 | ScalarOp::SetpNeU64 => {
+                let is_eq = matches!(sop, ScalarOp::SetpEqU32 | ScalarOp::SetpEqU64);
+                let mut eq_facts = Vec::new();
+                if let Some(c) = c1 {
+                    if c == 0 && let RegOrigin::MaskedPtr(ptr_r, align) = o0 {
+                        eq_facts.push(PredFact::AlignPtr(ptr_r, align));
+                    }
+                    if let Some(x) = r0 {
+                        eq_facts.push(PredFact::Lower(x, c));
+                        eq_facts.push(PredFact::Upper(x, c));
+                    }
+                }
+                new_pred = if is_eq {
+                    PredInfo { when_true: eq_facts, when_false: Vec::new() }
+                } else {
+                    PredInfo { when_true: Vec::new(), when_false: eq_facts }
+                };
+                if let (Some(a), Some(b)) = (r0.and_then(|r| self.const_u128(r)), c1) {
+                    let bit = u128::from((a == b) == is_eq);
+                    new_val = AbsVal::Int { lo: bit, hi: bit, align: 1 };
+                }
+            }
+            ScalarOp::AndPred => {
+                if let (Some(a), Some(b)) = (p0, p1) {
+                    let mut wt = a.when_true;
+                    for f in b.when_true {
+                        if !wt.contains(&f) {
+                            wt.push(f);
+                        }
+                    }
+                    new_pred = PredInfo { when_true: wt, when_false: Vec::new() };
+                }
+            }
+            ScalarOp::OrPred => {
+                if let (Some(a), Some(b)) = (p0, p1) {
+                    let mut wf = a.when_false;
+                    for f in b.when_false {
+                        if !wf.contains(&f) {
+                            wf.push(f);
+                        }
+                    }
+                    new_pred = PredInfo { when_true: Vec::new(), when_false: wf };
+                }
+            }
+            ScalarOp::NotPred => {
+                if let Some(a) = p0 {
+                    new_pred = PredInfo { when_true: a.when_false, when_false: a.when_true };
+                }
+            }
+            ScalarOp::MovPred => {
+                if let Some(a) = p0 {
+                    new_pred = a;
+                }
+            }
+            _ => {}
+        }
+
+        if origin_mentions(new_origin, dst) {
+            new_origin = RegOrigin::None;
+        }
+        self.invalidate(dst);
+        self.regs[dst as usize] = new_val;
+        self.origins[dst as usize] = new_origin;
+        self.preds[dst as usize] = new_pred;
+    }
+
+    fn effective_ptr(&self, base_reg: u32) -> Option<(usize, u128, u128, u64)> {
+        let AbsVal::Ptr { buf, mut lo, mut hi, align, linear } = self.regs[base_reg as usize] else {
+            return None;
+        };
+        if let Some(lin) = linear
+            && let (
+                AbsVal::Int { lo: rlo, hi: rhi, .. },
+                AbsVal::Int { lo: clo, hi: chi, .. },
+            ) = (self.regs[lin.row as usize], self.regs[lin.col as usize])
+            && let Some(lin_hi) = rhi
+                .checked_mul(lin.stride)
+                .and_then(|v| v.checked_add(chi))
+                .and_then(|v| v.checked_mul(lin.scale))
+                .and_then(|v| v.checked_add(lin.base_hi))
+        {
+            let lin_lo = lin.base_lo + (rlo * lin.stride + clo) * lin.scale;
+            lo = lo.max(lin_lo);
+            hi = hi.min(lin_hi);
+        }
+        Some((buf, lo, hi, align))
+    }
+}
+
+/// Sound CFG interval + alignment abstract interpreter proving bounds, natural alignment, and
+/// writability for commuting reduction-only scratches (`red.global`) across ALL clusters
+/// `0..grid` and ALL threads `0..block` simultaneously (zero sampling; refuses any unprovable,
+/// wrapping, misaligned, or out-of-bounds access).
+pub(crate) fn verify_reduction_bounds_sound(
+    program: &Program<'_>,
+    launch: &Launch,
+    scratches: &[ScratchTarget],
+) -> Result<HashMap<usize, u32>, String> {
+    if scratches.is_empty() || program.ops.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let target_map: HashMap<usize, ScratchTarget> = scratches.iter().map(|t| (t.buffer, *t)).collect();
+    let scratch_set: HashSet<usize> = target_map.keys().copied().collect();
+    let may_scratch = compute_may_point_to_scratch(program, launch, &scratch_set);
+
+    let cluster_size = u64::from(launch.cluster[0]) * u64::from(launch.cluster[1]) * u64::from(launch.cluster[2]);
+    let mut init = AbsState {
+        regs: vec![AbsVal::Top; program.n_regs],
+        origins: vec![RegOrigin::None; program.n_regs],
+        preds: vec![PredInfo::default(); program.n_regs],
+    };
+    for &(reg, ref constant) in &program.constants {
+        init.regs[reg as usize] = match constant {
+            Constant::Bits(bits) => AbsVal::Int { lo: u128::from(*bits), hi: u128::from(*bits), align: pow2_align(*bits) },
+            Constant::Symbol(name) => {
+                if let Some(idx) = launch.params.iter().position(|(p, _)| p == name) {
+                    AbsVal::Param(idx)
+                } else if launch.shared_symbol.as_deref() == Some(name.as_str()) {
+                    AbsVal::Int { lo: 0, hi: 0, align: 1 << 16 }
+                } else {
+                    AbsVal::Top
+                }
+            }
+            Constant::Special(special) => match *special {
+                SpecialReg::Ctaid(ax) => {
+                    let g = u128::from(launch.grid[ax.index()]);
+                    if g == 0 { AbsVal::Top } else { AbsVal::Int { lo: 0, hi: g - 1, align: 1 } }
+                }
+                SpecialReg::Nctaid(ax) => {
+                    let g = u64::from(launch.grid[ax.index()]);
+                    AbsVal::Int { lo: u128::from(g), hi: u128::from(g), align: pow2_align(g) }
+                }
+                SpecialReg::Tid(ax) => {
+                    let b = u128::from(launch.block[ax.index()]);
+                    if b == 0 { AbsVal::Top } else { AbsVal::Int { lo: 0, hi: b - 1, align: 1 } }
+                }
+                SpecialReg::Ntid(ax) => {
+                    let b = u64::from(launch.block[ax.index()]);
+                    AbsVal::Int { lo: u128::from(b), hi: u128::from(b), align: pow2_align(b) }
+                }
+                SpecialReg::LaneId => AbsVal::Int { lo: 0, hi: 31, align: 1 },
+                SpecialReg::ClusterCtaRank => {
+                    if cluster_size == 0 { AbsVal::Top } else { AbsVal::Int { lo: 0, hi: u128::from(cluster_size - 1), align: 1 } }
+                }
+            },
+        };
+    }
+
+    let n_ops = program.ops.len();
+    let mut in_states: Vec<Option<AbsState>> = vec![None; n_ops];
+    let mut backedge_visits: Vec<u8> = vec![0; n_ops];
+    let mut work: std::collections::BinaryHeap<std::cmp::Reverse<usize>> =
+        std::collections::BinaryHeap::new();
+    let mut in_queue = vec![false; n_ops];
+    in_states[0] = Some(init);
+    work.push(std::cmp::Reverse(0usize));
+    in_queue[0] = true;
+
+    let propagate = |from_pc: usize,
+                     next_pc: usize,
+                     next_state: AbsState,
+                     in_states: &mut [Option<AbsState>],
+                     backedge_visits: &mut [u8],
+                     work: &mut std::collections::BinaryHeap<std::cmp::Reverse<usize>>,
+                     in_queue: &mut [bool]| {
+        if next_pc >= n_ops {
+            return;
+        }
+        match &in_states[next_pc] {
+            None => {
+                in_states[next_pc] = Some(next_state);
+                if !in_queue[next_pc] {
+                    in_queue[next_pc] = true;
+                    work.push(std::cmp::Reverse(next_pc));
+                }
+            }
+            Some(old) => {
+                let joined = old.join(&next_state);
+                if joined == *old {
+                    return;
+                }
+                let is_backedge = from_pc >= next_pc;
+                if is_backedge {
+                    backedge_visits[next_pc] = backedge_visits[next_pc].saturating_add(1);
+                }
+                let updated = if is_backedge && backedge_visits[next_pc] >= 16 {
+                    old.widen(&joined)
+                } else {
+                    joined
+                };
+                if updated != *old {
+                    in_states[next_pc] = Some(updated);
+                    if !in_queue[next_pc] {
+                        in_queue[next_pc] = true;
+                        work.push(std::cmp::Reverse(next_pc));
+                    }
+                }
+            }
+        }
+    };
+
+    while let Some(std::cmp::Reverse(pc)) = work.pop() {
+        in_queue[pc] = false;
+        let state = in_states[pc].clone().unwrap();
+        let op = &program.ops[pc];
+
+        match &op.inst {
+            PtxInst::Ret => match &op.guard {
+                None => {}
+                Some(g) => {
+                    if let Some(fall) = state.refine(g.pred, g.negated) {
+                        propagate(pc, pc + 1, fall, &mut in_states, &mut backedge_visits, &mut work, &mut in_queue);
+                    }
+                }
+            },
+            PtxInst::Bra { .. } => match &op.guard {
+                None => {
+                    propagate(pc, op.target, state, &mut in_states, &mut backedge_visits, &mut work, &mut in_queue);
+                }
+                Some(g) => {
+                    if let Some(taken) = state.refine(g.pred, !g.negated) {
+                        propagate(pc, op.target, taken, &mut in_states, &mut backedge_visits, &mut work, &mut in_queue);
+                    }
+                    if let Some(fall) = state.refine(g.pred, g.negated) {
+                        propagate(pc, pc + 1, fall, &mut in_states, &mut backedge_visits, &mut work, &mut in_queue);
+                    }
+                }
+            },
+            _ => {
+                let apply_step = |s: &mut AbsState| match &op.inst {
+                    PtxInst::Scalar { op: sop, dst, .. } => s.eval_scalar(*sop, *dst, &op.srcs),
+                    PtxInst::Load { space: Space::Param, dst, addr, .. } => {
+                        let loaded = match s.regs[reg_of(&addr.base) as usize] {
+                            AbsVal::Param(idx) if addr.offset == 0 => {
+                                match launch.params.get(idx).map(|(_, v)| v) {
+                                    Some(ParamValue::Buffer { buffer, offset }) => AbsVal::Ptr {
+                                        buf: *buffer,
+                                        lo: u128::from(*offset),
+                                        hi: u128::from(*offset),
+                                        align: pow2_align(*offset),
+                                        linear: None,
+                                    },
+                                    Some(ParamValue::Word(w)) => AbsVal::Int {
+                                        lo: u128::from(*w),
+                                        hi: u128::from(*w),
+                                        align: pow2_align(*w),
+                                    },
+                                    _ => AbsVal::Top,
+                                }
+                            }
+                            _ => AbsVal::Top,
+                        };
+                        let d = dst[0];
+                        s.invalidate(d);
+                        s.regs[d as usize] = loaded;
+                    }
+                    _ => {
+                        for &d in &op.defs {
+                            s.invalidate(d);
+                            s.regs[d as usize] = AbsVal::Top;
+                        }
+                    }
+                };
+
+                let next_state = match &op.guard {
+                    None => {
+                        let mut s = state;
+                        apply_step(&mut s);
+                        Some(s)
+                    }
+                    Some(g) => {
+                        let taken = state.refine(g.pred, !g.negated).map(|mut s| {
+                            apply_step(&mut s);
+                            s
+                        });
+                        let skip = state.refine(g.pred, g.negated);
+                        match (taken, skip) {
+                            (Some(a), Some(b)) => Some(a.join(&b)),
+                            (Some(a), None) | (None, Some(a)) => Some(a),
+                            (None, None) => None,
+                        }
+                    }
+                };
+                if let Some(ns) = next_state {
+                    propagate(pc, pc + 1, ns, &mut in_states, &mut backedge_visits, &mut work, &mut in_queue);
+                }
+            }
+        }
+    }
+
+    let mut max_aligns: HashMap<usize, u32> = HashMap::new();
+    for (pc, op) in program.ops.iter().enumerate() {
+        let Some(ref state) = in_states[pc] else {
+            continue;
+        };
+        let Some(base) = inst_global_base(&op.inst) else {
+            continue;
+        };
+        if !may_scratch[base as usize] {
+            continue;
+        }
+        let exec_state = match &op.guard {
+            None => state.clone(),
+            Some(g) => match state.refine(g.pred, !g.negated) {
+                Some(s) => s,
+                None => continue,
+            },
+        };
+        let PtxInst::RedGlobal { op: red_op, addr, src } = &op.inst else {
+            return Err(format!(
+                "non-reduction scratch access at `{}` in commuting reduction audit",
+                program.text(pc)
+            ));
+        };
+        let Some((buf, lo, hi, align)) = exec_state.effective_ptr(base) else {
+            return Err(format!(
+                "unproven reduction address at `{}` across grid {:?}",
+                program.text(pc),
+                launch.grid
+            ));
+        };
+        if !target_map.contains_key(&buf) {
+            return Err(format!(
+                "reduction at `{}` targets non-scratch buffer {buf}",
+                program.text(pc)
+            ));
+        }
+        let buffer = &launch.buffers[buf];
+        if !buffer.writable {
+            return Err(format!(
+                "reduction at `{}` writes read-only scratch buffer {buf}",
+                program.text(pc)
+            ));
+        }
+        let bytes = red_op.bytes() * src.len() as u32;
+        if addr.offset < 0 {
+            return Err(format!(
+                "reduction at `{}` uses negative offset {}",
+                program.text(pc),
+                addr.offset
+            ));
+        }
+        let off = addr.offset as u128;
+        let Some(end) = hi.checked_add(off).and_then(|v| v.checked_add(u128::from(bytes))) else {
+            return Err(format!("reduction at `{}` overflows address range", program.text(pc)));
+        };
+        if lo.checked_add(off).is_none() || end > u128::from(buffer.bytes) {
+            return Err(format!(
+                "reduction at `{}` may exceed scratch buffer {buf} ({} B, max end {end} B)",
+                program.text(pc),
+                buffer.bytes
+            ));
+        }
+        let need_align = u64::from(bytes);
+        if align < need_align || (addr.offset as u64) % need_align != 0 {
+            return Err(format!(
+                "reduction at `{}` is not {bytes}-byte aligned (proven align {align})",
+                program.text(pc)
+            ));
+        }
+        let entry = max_aligns.entry(buf).or_insert(1);
+        *entry = (*entry).max(bytes);
+    }
+
+    Ok(max_aligns)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
