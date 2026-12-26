@@ -60,8 +60,8 @@ jobs:
       - &emulator
         name: Install the emulated GPUs
         env:
-          BUNDLE: https://github.com/AshishKumar4/nvgpu-lean/releases/download/bundle-22e4e5a7a73a/nvgpu-lean-bundle.tar.gz
-          SHA256: 92cd13e2a6c4f830c4a3d8da7e2b5184c084ca8b0edf18d888114a10f6726897
+          BUNDLE: https://github.com/AshishKumar4/nvgpu-lean/releases/download/bundle-396be7d3f9c8/nvgpu-lean-bundle.tar.gz
+          SHA256: bc128bf64607eafea41e9fb48ac06a02d0a6c4e58e5344fcb55dd4b03a27a186
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o bundle.tar.gz "$BUNDLE"

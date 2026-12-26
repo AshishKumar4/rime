@@ -184,6 +184,45 @@ pub(crate) const fn b_rows(b_parts: u8) -> &'static str {
     if b_parts == 2 { "%r_ldo" } else { "%r_N" }
 }
 
+/// Rows of A a Hopper dense product's TMA box loads: the tile's, or A's own where one tile holds them all, so no box
+/// runs past A's rows. A box past a tensor is filled with zeros a K step at a time: an H100's 8-row decode products ran
+/// 1.5 times as long as the same kernels at 64 rows, the boxes past A's rows the one difference. The stage rows past A's,
+/// which no box writes, the consumers zero once (`emit_zeroed_a_rows`), as the fill did: the tensor cores read every
+/// row of a stage. A staged A's threads fill its rows themselves, and an unswizzled stage lies in core matrices.
+fn hopper_a_box_rows(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
+    let (box_m, _) = derive_gemm_tma_box_mn(*plan, req.epilogue);
+    let one_tile = plan.family == NvidiaIsaFamily::HopperWgmmaTma
+        && req.kind == GemmKernelKind::Dense
+        && plan.uses_tma
+        && plan.swizzle != SwizzleMode::None;
+    if one_tile { box_m.min(req.m) } else { box_m }
+}
+
+/// Zeroes, once, the rows past `rows` (`hopper_a_box_rows`) of every A atom of every stage: a TMA box lays its rows
+/// one after another, `atom_bytes` each (its swizzle moves pieces within a row only), so they are bytes `[rows,
+/// tile_m)` of each atom's rows. The consumers' `threads` share them in 16-byte stores, fence them to the tensor
+/// cores' proxy and wait for one another before their first product; the producer's boxes write the rows before them.
+fn emit_zeroed_a_rows(body: &mut Vec<String>, plan: &GemmLaunchPlan, atom_bytes: u32, atoms: u32, rows: u32, threads: u32) {
+    let chunks = (plan.tile_m - rows) * atom_bytes / 16;
+    body.push("sub.u32 %r_z, %r_tid, 128;".into());
+    body.push("L_ZERO_A:".into());
+    body.push(format!("setp.ge.u32 %p_z, %r_z, {};", plan.stages * atoms * chunks));
+    body.push("@%p_z bra L_ZERO_A_DONE;".into());
+    body.push(format!("div.u32 %r_zr, %r_z, {chunks};"));
+    body.push(format!("rem.u32 %r_zw, %r_z, {chunks};"));
+    body.push(format!("div.u32 %r_zs, %r_zr, {atoms};"));
+    body.push(format!("rem.u32 %r_za, %r_zr, {atoms};"));
+    body.push(format!("mad.lo.u32 %r_zaddr, %r_zs, {}, %r_smem;", plan.stage_stride_bytes));
+    body.push(format!("mad.lo.u32 %r_zaddr, %r_za, {}, %r_zaddr;", plan.tile_m * atom_bytes));
+    body.push("mad.lo.u32 %r_zaddr, %r_zw, 16, %r_zaddr;".into());
+    body.push(format!("st.shared.v4.b32 [%r_zaddr + {}], {{0, 0, 0, 0}};", rows * atom_bytes));
+    body.push(format!("add.u32 %r_z, %r_z, {threads};"));
+    body.push("bra L_ZERO_A;".into());
+    body.push("L_ZERO_A_DONE:".into());
+    body.push("fence.proxy.async.shared::cta;".into());
+    body.push(format!("bar.sync 1, {threads};"));
+}
+
 /// Emits contiguous swizzle-atom 2D TMA loads for A `[rows_a, tile_k]` and B `[rows_b, tile_k]`.
 ///
 /// `swiglu_b_segments`:
@@ -334,7 +373,8 @@ fn build_stage4_gemm_abi_and_params(
         DimConstraint::EqArgDim { arg: 1, dim: b_n_dim }
     };
     let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
-    let (tma_box_m, tma_box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
+    let (tile_box_m, tma_box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
+    let tma_box_m = hopper_a_box_rows(&req, &plan);
 
     let mut params = Vec::with_capacity(16);
     let mut param_roles = Vec::with_capacity(16);
@@ -454,6 +494,10 @@ fn build_stage4_gemm_abi_and_params(
         // (`Stage4GemmPlan`): its addresses of the sums, rows of N, affine in its blocks.
         arg_specs[0].dims[0] = DimConstraint::Fixed(req.m.into());
         arg_specs[1].dims[usize::from(b_n_dim)] = DimConstraint::Fixed(req.n.into());
+    }
+    if tma_box_m < tile_box_m {
+        // A's box holds its rows, and no more of them.
+        arg_specs[0].dims[0] = DimConstraint::Fixed(req.m.into());
     }
     if parted {
         // Its second part lies as the first, row for row.
@@ -785,7 +829,11 @@ fn build_stage4_hopper_wgmma(
     let a_bytes = req.dtype.checked_tile_bytes(plan.tile_m * plan.tile_k).unwrap_or(0);
     let b_bytes = req.dtype.checked_tile_bytes(plan.tile_n * plan.tile_k).unwrap_or(0);
     let (a_uses_tma, b_uses_tma) = (plan.uses_tma, plan.b_uses_tma);
-    let tx_bytes = u32::from(a_uses_tma) * a_bytes + u32::from(b_uses_tma) * b_bytes;
+    // A's box rows (`hopper_a_box_rows`): its stage keeps the tile's rows, its transactions the box's.
+    let (tile_rows, _) = derive_gemm_tma_box_mn(plan, req.epilogue);
+    let a_rows = hopper_a_box_rows(&req, &plan);
+    let a_loaded = req.dtype.checked_tile_bytes(a_rows * plan.tile_k).unwrap_or(0);
+    let tx_bytes = u32::from(a_uses_tma) * a_loaded + u32::from(b_uses_tma) * b_bytes;
     let stage_stride = plan.stage_stride_bytes;
     let stages = plan.stages;
     let bars_base = stage_stride * stages;
@@ -1057,6 +1105,10 @@ fn build_stage4_hopper_wgmma(
     // and releasing `empty_bars` after WGMMA so epilogue overlaps the peer WG's MMA!).
     body.push("L_CONSUMER:".into());
     body.push(format!("setmaxnreg.inc.sync.aligned.u32 {cons_inc_regs};"));
+    if a_rows < tile_rows {
+        let atoms = req.dtype.checked_tile_bytes(plan.tile_k).unwrap_or(0) / atom_bytes;
+        emit_zeroed_a_rows(&mut body, &plan, atom_bytes, atoms, a_rows, consumer_threads);
+    }
     body.push("sub.u32 %r_cwg, %r_wg, 1;".into());
     body.push(format!("mul.lo.u32 %r_cwg_a, %r_cwg, {cwg_a_stride_bytes};"));
     if plan.pingpong {
@@ -1409,7 +1461,7 @@ fn build_stage4_hopper_wgmma(
             &[
                 "%p_t0", "%p_prod", "%p_tdone", "%p_kdone", "%p_wait", "%p_held", "%p_wrap", "%p_owner", "%p_m_ok",
                 "%p_r0_ok", "%p_r1_ok", "%p_col_ok",
-                "%p_store", "%p_ps0", "%p_sig_zero", "%p_qfin", "%p_qgt8", "%p_qpos",
+                "%p_store", "%p_ps0", "%p_sig_zero", "%p_qfin", "%p_qgt8", "%p_qpos", "%p_z",
             ],
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
@@ -1429,7 +1481,7 @@ fn build_stage4_hopper_wgmma(
                 "%r_pr", "%r_gr0", "%r_gr1", "%r_gc_tile", "%r_gc0", "%r_gcol", "%r_bcol_ep",
                 "%r_cvt", "%r_ps0", "%r_ps1", "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5",
                 "%r_qpeak", "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qib", "%r_qblk",
-                "%r_qnblks", "%r_st0", "%r_st1", "%r_st2",
+                "%r_qnblks", "%r_st0", "%r_st1", "%r_st2", "%r_z", "%r_zr", "%r_zw", "%r_zs", "%r_za", "%r_zaddr",
             ],
         ),
         PtxRegDecl::named(
