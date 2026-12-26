@@ -2336,7 +2336,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
                     n => unreachable!("unsupported wpr bwd elements per lane: {n}"),
                 };
                 body.push(format!("mul.lo.u32 %r_soff, %r_lane, {lane_bytes};"));
-                let mut emit_wpr_partial_flush =
+                let emit_wpr_partial_flush =
                     |body: &mut Vec<String>, acc_regs: &[&str], out_ptr: &str, tag: &str| {
                         body.push(format!("mad.lo.u32 %r_saddr, %r_warp, {warp_bytes}, %r_stage_base;"));
                         body.push("add.u32 %r_saddr, %r_saddr, %r_soff;".into());

@@ -6143,9 +6143,9 @@ mod tests {
         )
         .unwrap();
 
-        let x_bf: Vec<f32> = (0..r_g * c_g).map(|i| round_bf16(((i as f32) * 0.13).sin() * 1.3)).collect();
-        let dy_bf: Vec<f32> = (0..r_g * c_g).map(|i| round_bf16(((i as f32) * 0.19 + 0.4).cos() * 0.9)).collect();
-        let g_bf: Vec<f32> = (0..r_g * c_g).map(|i| round_bf16(((i as f32) * 0.07 - 0.3).sin() * 2.0)).collect();
+        let x_bf: Vec<f32> = (0..r_g * c_g).map(|i| ((i as f32) * 0.13).sin() * 1.3).collect();
+        let dy_bf: Vec<f32> = (0..r_g * c_g).map(|i| ((i as f32) * 0.19 + 0.4).cos() * 0.9).collect();
+        let g_bf: Vec<f32> = (0..r_g * c_g).map(|i| ((i as f32) * 0.07 - 0.3).sin() * 2.0).collect();
         let w_f32: Vec<f32> = (0..c_g).map(|j| 0.75 + 0.5 * ((j as f32) * 0.11).cos()).collect();
         let msq_g: Vec<f32> = (0..r_g)
             .map(|r| {
@@ -6153,7 +6153,7 @@ mod tests {
                 (s / (c_g as f64) + eps) as f32
             })
             .collect();
-        let run_g = |k: &GeneratedKernel| {
+        let run_g = |k: &crate::codegen::ir::GeneratedKernel| {
             run_ptx_grid(
                 &k.ptx_text,
                 [ctas_g, 1],
