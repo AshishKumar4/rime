@@ -168,7 +168,6 @@ fn viewed(compiled: &Compiled, tensors: &[usize], memory: &mut [Vec<u8>]) {
 fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dyn Peers) -> Result<(), Error> {
     let program = &compiled.program;
     for Step { action, reads, writes } in steps_ {
-        assert!(writes.iter().all(|tensor| compiled.tensors[*tensor].within.is_none()), "a step writes a view");
         viewed(compiled, reads, memory);
         let ins: Vec<Vec<u8>> = reads.iter().map(|tensor| memory[*tensor].clone()).collect();
         match action {
@@ -210,6 +209,16 @@ fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dy
                         memory[scratch[zero.scratch_index as usize]][first..][..bytes].fill(0);
                     }
                     launch(each, &at(reads, &each.operands), &at(results, &each.results), &own, memory);
+                }
+                // The oracle holds each view separately. Commit the new bytes to the backing tensor
+                // only for an alias the launched kernel declared and used.
+                for (output, &tensor) in results.iter().enumerate() {
+                    if let Some((root, offset)) = compiled.tensors[tensor].within {
+                        assert!(kernel.updates.iter().any(|&(to, from)| to == output && reads[from] == tensor));
+                        let offset = offset as usize;
+                        let bytes = memory[tensor].clone();
+                        memory[root][offset..offset + bytes.len()].copy_from_slice(&bytes);
+                    }
                 }
             }
             Action::Loop { until, own, steps: turn } => {
@@ -2302,6 +2311,62 @@ fn a_stack_updated_in_place_is_read_a_layer_at_a_time_where_it_is() {
         let program = maker.returns(&results);
         let (_, found, want) = both(&program, &mut maker.random);
         assert!(found == want, "the versions before the updates, the stack's result first {first}");
+    }
+}
+
+/// A donated stack returned as the concatenation of its updated layers stays where it is.
+/// A later loop carrying an overlapping slice must still see the old bytes, and putting layers
+/// back in another order cannot overwrite one before it has been read.
+#[test]
+fn a_donated_stack_is_written_through_its_disjoint_slices() {
+    for (donate, overlap, reverse) in [(true, false, false), (false, false, false), (true, true, false), (true, false, true)] {
+        let mut maker = Maker::new(91);
+        let ty = Element::S32;
+        let stack = maker.param(ty, &[3, 1024]);
+        let mut update = maker.param(ty, &[1, 512]);
+        maker.program.functions[0].params[0].alias = donate.then_some(0);
+        let zero = maker.splat(0, ty, &[], 0);
+        let mut parts = Vec::new();
+        for layer in 0..3 {
+            let cut = Op::Slice { start: vec![layer, 0], stride: vec![1, 1] };
+            let old = maker.op(0, cut, &[stack], (ty, &[1, 1024]));
+            let next = maker.op(0, Op::DynamicUpdateSlice, &[old, update, zero, zero], (ty, &[1, 1024]));
+            parts.push(next);
+            if layer == 0 && overlap {
+                let cut = Op::Slice { start: vec![0, 256], stride: vec![1, 1] };
+                let saved = maker.op(0, cut.clone(), &[old], (ty, &[1, 512]));
+                let current = maker.op(0, cut, &[next], (ty, &[1, 512]));
+                let state = [zero, current, saved];
+                let (condition, body) = (maker.body(&state), maker.body(&state));
+                let i = maker.program.bodies[condition].args[0];
+                let limit = maker.splat(condition, ty, &[], 2);
+                let more = maker.op(condition, Op::Compare(Compare::Lt), &[i, limit], (Element::Pred, &[]));
+                maker.program.bodies[condition].results = vec![more];
+                let [i, new, prior] = maker.program.bodies[body].args[..] else { unreachable!() };
+                let one = maker.splat(body, ty, &[], 1);
+                let advance = maker.op(body, Op::Binary(Binary::Add), &[i, one], (ty, &[]));
+                let sum = maker.op(body, Op::Binary(Binary::Add), &[new, prior], (ty, &[1, 512]));
+                maker.program.bodies[body].results = vec![advance, sum, prior];
+                let results = state.map(|value| maker.like(value));
+                maker.node(0, Op::While { condition, body }, &state, results.to_vec());
+                update = results[1];
+            }
+        }
+        if reverse {
+            parts.reverse();
+        }
+        let result = maker.op(0, Op::Concatenate { dim: 0 }, &parts, (ty, &[3, 1024]));
+        let program = maker.returns(&[result]);
+        let (compiled, found, want) = both(&program, &mut maker.random);
+        assert_eq!(found, want, "donated {donate}, overlap {overlap}, reversed {reverse}");
+        let inplace = compiled.steps.iter().flat_map(|step| &step.writes)
+            .filter_map(|tensor| compiled.tensors[*tensor].within).count();
+        if donate && !overlap && !reverse {
+            assert_eq!(inplace, 3);
+            assert_eq!(compiled.workspace, 0);
+        } else {
+            assert_eq!(inplace, 0);
+        }
     }
 }
 

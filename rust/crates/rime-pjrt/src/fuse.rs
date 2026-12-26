@@ -1019,28 +1019,100 @@ pub(crate) fn view_offset(from: &Index, to: &Index, bytes: u64) -> Option<u64> {
     from.offset_from(to)?.checked_mul(bytes).filter(|at| at.is_multiple_of(rime_graph::ALIGN))
 }
 
-/// The byte offset of a contiguous copy. Sources of views already start on a tensor boundary.
-fn copied_from(loops: &Loops) -> Option<u64> {
-    let ([input], [output], [part]) = (&loops.inputs[..], &loops.outputs[..], &loops.parts[..]) else {
-        return None;
-    };
-    let [Store { at, of, when: None, by: None, .. }] = &part.stores[..] else {
-        return None;
-    };
+/// Source and destination of a part that only moves bytes. A bitcast changes neither the
+/// layout nor the element size. The indices below decide which side is contiguous.
+fn copy_indices<'a>(loops: &Loops, part: &'a Part) -> Option<(usize, &'a Index, &'a Index)> {
+    let [Store { output, at, of, when: None, by: None }] = &part.stores[..] else { return None };
     let from = match &part.nodes[*of] {
         loops::Node::Bitcast(_, of) => &part.nodes[*of],
         node => node,
     };
-    let loops::Node::Load { at: from, .. } = from else {
-        return None;
-    };
-    if !loops.in_place.is_empty() || input.ty.bytes() != output.ty.bytes() || part.fold.is_some() {
-        return None;
-    }
+    let loops::Node::Load { input, at: from } = from else { return None };
+    let same_width = loops.inputs[*input].ty.bytes() == loops.outputs[*output].ty.bytes();
+    (same_width && part.fold.is_none()).then_some((*input, from, at))
+}
+
+/// The byte offset of a contiguous copy. Sources of views already start on a tensor boundary.
+fn copied_from(loops: &Loops) -> Option<u64> {
+    let ([input], [output], [part]) = (&loops.inputs[..], &loops.outputs[..], &loops.parts[..]) else { return None };
+    let (_, from, at) = copy_indices(loops, part)?;
     let bytes = input.ty.bytes();
     let offset = view_offset(from, at, bytes)?;
     let fits = offset / bytes <= input.count.checked_sub(output.count)?;
-    (fits && part.dims.iter().product::<u64>() == output.count).then_some(offset)
+    (loops.in_place.is_empty() && fits && part.dims.iter().product::<u64>() == output.count).then_some(offset)
+}
+
+/// The inverse of a slice: a result assembled from entire inputs, each in one aligned interval.
+/// Require a partition of the result so removing these stores accounts for every output byte.
+pub(crate) fn assembled(loops: &Loops, output: usize) -> Option<Vec<(usize, u64)>> {
+    if loops.in_place.iter().any(|&(out, _)| out == output) {
+        return None;
+    }
+    let writes = |part: &&Part| part.stores.iter().any(|store| store.output == output);
+    let mut pieces = Vec::new();
+    let mut end = 0;
+    for part in loops.parts.iter().filter(writes) {
+        let (input, from, at) = copy_indices(loops, part)?;
+        let buffer = loops.inputs[input];
+        let offset = view_offset(at, from, buffer.ty.bytes())?;
+        if offset != end || part.dims.iter().product::<u64>() != buffer.count
+            || *from != Index::ravel(&counters(part.dims.len()), &part.dims)
+        {
+            return None;
+        }
+        pieces.push((input, offset));
+        end += buffer.count * buffer.ty.bytes();
+    }
+    let written = loops.outputs[output];
+    (end == written.count * written.ty.bytes()).then_some(pieces)
+}
+
+/// Remove the copies of results already in place, retaining everything they were fused with.
+/// Only whole parts are removed: each eliminated store was its part's sole output (copy_indices).
+pub(crate) fn omit_assembled(work: &mut Work, placed: &HashSet<Value>) -> bool {
+    let Doing::Loops(loops) = &mut work.doing else { return true };
+    if !work.writes.iter().any(|value| placed.contains(value)) {
+        return true;
+    }
+    let mut keep = Vec::new();
+    let mut outputs = vec![0; work.writes.len()];
+    for (nth, value) in work.writes.iter().enumerate() {
+        if !placed.contains(value) {
+            outputs[nth] = keep.len();
+            keep.push(nth);
+        }
+    }
+    if keep.is_empty() {
+        return false;
+    }
+    loops.parts.retain(|part| part.stores.iter().any(|store| !placed.contains(&work.writes[store.output])));
+    work.writes = keep.iter().map(|&index| work.writes[index]).collect();
+    loops.outputs = keep.iter().map(|&index| loops.outputs[index]).collect();
+    let mut inputs = vec![None; work.reads.len()];
+    let mut reads = Vec::new();
+    let mut take = |slot: &mut usize| {
+        *slot = *inputs[*slot].get_or_insert_with(|| {
+            reads.push(*slot);
+            reads.len() - 1
+        });
+    };
+    for part in &mut loops.parts {
+        for store in &mut part.stores {
+            store.output = outputs[store.output];
+        }
+        for node in &mut part.nodes {
+            if let loops::Node::Load { input, .. } = node {
+                take(input);
+            }
+        }
+    }
+    for (output, input) in &mut loops.in_place {
+        *output = outputs[*output];
+        take(input);
+    }
+    work.reads = reads.iter().map(|&index| work.reads[index]).collect();
+    loops.inputs = reads.iter().map(|&index| loops.inputs[index]).collect();
+    true
 }
 
 /// One frame's operations, from the last to the first.
