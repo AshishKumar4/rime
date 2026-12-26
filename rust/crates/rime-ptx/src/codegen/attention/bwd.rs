@@ -4589,11 +4589,15 @@ fn emit_mma_sync_gemm(
                 body.push(format!("{ld_b} {{%r_b0, %r_b1}}, [%r_ld_b];"));
             }
             let r0 = ng * 4;
-            let [a0, a1, a2, a3] = [0, 1, 2, 3].map(|off| format!("{acc_prefix}{}", r0 + off));
-            let acc_quad = format!("{{{a0}, {a1}, {a2}, {a3}}}");
+            let acc_quad = format!(
+                "{{{acc_prefix}{r0}, {acc_prefix}{}, {acc_prefix}{}, {acc_prefix}{}}}",
+                r0 + 1,
+                r0 + 2,
+                r0 + 3
+            );
             if split {
                 emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
-                emit_split_products(body, dtype, [&a0, &a1, &a2, &a3], &acc_quad);
+                emit_split_products(body, dtype, (&acc_quad, &acc_quad));
             } else if halved != Halved::Neither {
                 // The halved operand's `lo` first, then its `hi` onto it.
                 let (a_lo, b_lo) = match halved {
