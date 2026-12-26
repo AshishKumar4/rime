@@ -1239,6 +1239,85 @@ ptxas: &Path, version: Version) -> Report {
             }
         }
     }
+    // Hopper warp-specialized FA3 backward: 64x128 2-WG KV-split (3-stage overlapped, D=64/128)
+    // and 64x64 2-WG col-split single-pass D=256 (0 B spills under setmaxnreg 40 / 232).
+    if ptxas_supports_target(version, TargetSm::Sm90a) {
+        for (label, bkv, hd, stages) in [
+            ("attn_bwd_kvsplit_d64_sm90a", 128u32, 64u32, 3u32),
+            ("attn_bwd_kvsplit_d128_sm90a", 128, 128, 3),
+            ("attn_bwd_colsplit_d256_sm90a", 64, 256, 2),
+        ] {
+            let spec = AttentionCodegenSpec {
+                symbol: format!("rime_{label}"),
+                target_sm: TargetSm::Sm90a,
+                direction: AttentionDirection::BackwardDkvDq,
+                dtype: MmaDType::Bf16,
+                block_q: 64,
+                block_kv: bkv,
+                head_dim: hd,
+                value_dim: hd,
+                stages,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: true,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                gqa_ratio: 4,
+                swizzle: SwizzleMode::B128,
+                surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: 8, ..AttentionSurface::default() },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+            check_clean_cubin(label, &generated, TargetSm::Sm90a, &spec.symbol, ptxas, &scratch, &mut report);
+        }
+        // Gated packed wide-head (D=256) two-pass backward (`split_grads` FP32 dO + packed `spans`/`ids` + rotary
+        // pullback on both query and key): certifies in-place halves conversion fits SMEM on Hopper and Blackwell at 0 B spill.
+        for (sm_tag, sm) in [("sm90a", TargetSm::Sm90a), ("sm100a", TargetSm::Sm100a)] {
+            if !ptxas_supports_target(version, sm) {
+                continue;
+            }
+            for (dir_tag, direction) in [("dkv", AttentionDirection::BackwardDkvDq), ("dq", AttentionDirection::BackwardDq)] {
+                let label = format!("attn_bwd_d256_split_grads_rope_{dir_tag}_{sm_tag}");
+                let spec = AttentionCodegenSpec {
+                    symbol: format!("rime_{label}"),
+                    target_sm: sm,
+                    direction,
+                    dtype: MmaDType::Bf16,
+                    block_q: 64,
+                    block_kv: 64,
+                    head_dim: 256,
+                    value_dim: 256,
+                    stages: 1,
+                    cluster_ctas: 1,
+                    allow_nonportable_cluster: false,
+                    uses_cta_group_2: false,
+                    uses_pdl: false,
+                    mask: AttentionMask::Full,
+                    softcap: false,
+                    gqa_ratio: 4,
+                    swizzle: SwizzleMode::B128,
+                    surface: AttentionSurface {
+                        layout: AttentionLayout::Bshd,
+                        heads: 16,
+                        spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
+                        rope_pullback: Some(RopePullback {
+                            rope: Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: true },
+                            query: true,
+                            key: true,
+                        }),
+                        split_grads: true,
+                        ..AttentionSurface::default()
+                    },
+                    kv_splits: 1,
+                    packed_heads: 1,
+                };
+                let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+                check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            }
+        }
+    }
     // Tiles of 128 queries and 128 keys on Blackwell, whose maps of rows make no lane: the gradients of a key's own bias and
     // of a separable bias's columns, summed in the order of the warps.
     for (label, sm) in [("attn_bwd_square_sm100a", TargetSm::Sm100a), ("attn_bwd_square_sm103a", TargetSm::Sm103a)] {
@@ -3437,6 +3516,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             io_dtype: ReductionIoDType::Bf16,
             req: base_req,
             kv_head_major_pages: false,
+            has_spans: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -3616,6 +3696,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             io_dtype: ReductionIoDType::Bf16,
             req: mla576_req,
             kv_head_major_pages: false,
+            has_spans: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -3846,6 +3927,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 split_grads: false,
             },
             kv_head_major_pages: false,
+            has_spans: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -3853,6 +3935,52 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             &mla_dir,
             TargetSm::Sm103a,
             &mla_dir.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
+        );
+    }
+    if ptxas_supports_target(version, TargetSm::Sm86) {
+        // A10 (sm_86) BF16 head-major paged direct decode with 1-run spans, softcap, and sinks (D=256).
+        let paged_spans_dir = rime_ptx::codegen::attention::emit_flash_decode_direct_ptx(FlashDecodeSpec {
+            target_sm: TargetSm::Sm86,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeDirect,
+                dtype: MmaDType::Bf16,
+                batch: 2,
+                seq_q: 1,
+                seq_kv: 32,
+                num_q_heads: 4,
+                num_kv_heads: 2,
+                head_dim: 256,
+                value_dim: 256,
+                page_size: 16,
+                mask: AttentionMask::Full,
+                softcap: true,
+                has_sinks: true,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 1,
+                keeps_probabilities: false,
+                staged_key_bytes: 0,
+                values_in_key: false,
+                makes: GRADIENTS_MADE,
+                split_grads: false,
+            },
+            kv_head_major_pages: true,
+            has_spans: true,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "attn_decode_direct_paged_spans_softcap_sinks_d256_sm86",
+            &paged_spans_dir,
+            TargetSm::Sm86,
+            &paged_spans_dir.module.kernels[0].name,
             ptxas,
             &scratch,
             &mut report,
