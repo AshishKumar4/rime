@@ -2625,7 +2625,8 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
         body.push("mul.wide.u32 %rd_row, %r_warp, %r_ncta; add.u64 %rd_row, %rd_row, %rd_ptr;".into());
         body.push(format!("mul.wide.u32 %rd_row_step, %r_ncta, {warps};"));
         body.push("@%p_smem bra L_wpr_bwd_loop;".into());
-        body.push("setp.eq.u32 %p_w0, %r_warp, 0; selp.u64 %rd_row, %rd_ptr, %rd_rows, %p_w0;".into());
+        body.push("setp.eq.u32 %p_w0, %r_warp, 0;".into());
+        body.push("@%p_w0 mov.u64 %rd_row, %rd_ptr; @!%p_w0 mov.u64 %rd_row, %rd_rows;".into());
         body.push("cvt.u64.u32 %rd_row_step, %r_ncta;".into());
 
         body.push("L_wpr_bwd_loop:".into());
