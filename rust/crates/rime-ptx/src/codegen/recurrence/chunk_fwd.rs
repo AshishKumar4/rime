@@ -49,7 +49,7 @@ use crate::codegen::recurrence::heads::{
 };
 use crate::codegen::recurrence::plan::{
     CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError,
-    RecurrencePlanRequest,
+    RecurrencePlanRequest, round_tmem_cols,
 };
 use crate::codegen::recurrence::{
     DecayKind, PlannedRecurrenceKernel, finalize_planned_recurrence_kernel, inverse, legalize_recurrence_request,
@@ -147,7 +147,7 @@ fn plan_chunk_fwd_wu_internal(
         value_block: dv,
         stages: 1,
         smem_bytes: layout.total_bytes,
-        tile_n: dk.max(dv).min(64),
+        tile_n: SLICE_COLUMNS,
     };
     Ok((planned_chunk_launch(spec, facts, ChunkStage::Wu, launch)?, layout))
 }
@@ -309,7 +309,7 @@ fn planned_chunk_launch(
     let ChunkLaunch { shape, mut params, arg_specs, ret_specs, grid_rules, value_block, stages, smem_bytes, tile_n } =
         launch;
     let family = facts.family;
-    let tmem_columns = if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) { SLICE_COLUMNS } else { 0 };
+    let tmem_columns = if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) { round_tmem_cols(tile_n)? } else { 0 };
     let plan = RecurrenceLaunchPlan {
         family,
         chunk_size: CHUNK,
@@ -402,10 +402,10 @@ fn planned_chunk_launch(
     })
 }
 
-/// A launch's lanes set up: on Blackwell DC (`is_bw`) its tensor memory's slice allocated (`%r_tmem`), the products'
+/// A launch's lanes set up: on Blackwell DC its planned tensor memory slice allocated (`%r_tmem`), the products'
 /// barrier initialized and each lane's row of the slice (`%r_lrow`); elsewhere `mma.sync`'s (`emit_non_bw_lane_setup`).
-fn emit_lane_setup(body: &mut Vec<String>, is_bw: bool) {
-    if !is_bw {
+fn emit_lane_setup(body: &mut Vec<String>, columns: u32) {
+    if columns == 0 {
         emit_non_bw_lane_setup(body);
         return;
     }
@@ -413,7 +413,7 @@ fn emit_lane_setup(body: &mut Vec<String>, is_bw: bool) {
         "add.u32 %r_bar_mma, %r_smem_base, 0;".into(),
         "add.u32 %r_taddr, %r_smem_base, 64;".into(),
         "@!%p_w0 bra L_BW_ALLOC_DONE;".into(),
-        format!("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r_taddr], {SLICE_COLUMNS};"),
+        format!("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r_taddr], {columns};"),
         "tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;".into(),
         "L_BW_ALLOC_DONE:".into(),
         "@!%p_t0 bra L_BW_MB_DONE;".into(),
@@ -431,11 +431,11 @@ fn emit_lane_setup(body: &mut Vec<String>, is_bw: bool) {
     body.push("mov.u32 %r_turn, 0;".into());
 }
 
-/// A launch's tensor-memory slice released, on Blackwell DC (`is_bw`).
-fn emit_tmem_release(body: &mut Vec<String>, is_bw: bool) {
-    if is_bw {
+/// Release the same tensor-memory columns the plan allocated.
+fn emit_tmem_release(body: &mut Vec<String>, columns: u32) {
+    if columns != 0 {
         let end = body.len();
-        insert_tmem_free(body, end, ("%r_tmem", SLICE_COLUMNS), 1, "%p_w0");
+        insert_tmem_free(body, end, ("%r_tmem", columns), 1, "%p_w0");
     }
 }
 
@@ -773,7 +773,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     ] {
         body.push(format!("add.u32 {reg}, %r_smem_base, {off};"));
     }
-    emit_lane_setup(&mut body, is_bw);
+    emit_lane_setup(&mut body, plan.tmem_columns);
 
     // 1. The chunk's exponents (a tail's past its last token its last one's, so no decay runs past it) and write
     //    gates (a tail's zero), its keys and values (a tail's rows zero), and the Gram matrix's zeros.
@@ -941,7 +941,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
             off += n;
         }
     }
-    emit_tmem_release(&mut body, is_bw);
+    emit_tmem_release(&mut body, plan.tmem_columns);
     emit_exit(&mut body, req.uses_pdl);
 
     let preds = [
@@ -1046,16 +1046,18 @@ fn plan_chunk_fwd_h_internal(
     let req = spec.req;
     let (dk, dv, hv) = (req.key_dim, req.value_dim, req.num_heads);
     let heads = u64::from(req.batch) * u64::from(hv);
-    let mut capacity = facts.resident_threads / THREADS;
-    if facts.family == NvidiaIsaFamily::BlackwellTcgen05Tmem {
-        capacity = capacity.min(facts.max_tmem_columns / SLICE_COLUMNS);
-    }
+    let buffers = spec.stages(2);
     let (bv, stages, layout, _, _) = value_blocks(req)
         .filter_map(|bv| {
-            let (stages, layout) = [2, 1].into_iter().find_map(|stages| {
+            let (stages, layout) = (1..=buffers).rev().find_map(|stages| {
                 let layout = derive_chunk_fwd_h_layout(req.decay, req.delta_rule, spec.gated, dk, bv, stages).ok()?;
                 (layout.total_bytes <= facts.max_smem_bytes).then_some((stages, layout))
             })?;
+            let mut capacity = facts.resident_threads / THREADS;
+            if facts.family == NvidiaIsaFamily::BlackwellTcgen05Tmem {
+                let columns = round_tmem_cols(bv.min(SLICE_COLUMNS)).ok()?;
+                capacity = capacity.min(facts.max_tmem_columns / columns);
+            }
             let resident = capacity.min(facts.max_smem_bytes / layout.total_bytes);
             let slots = std::num::NonZeroU64::new(u64::from(facts.multiprocessors) * u64::from(resident))?;
             let blocks = heads * u64::from(dv / bv);
@@ -1123,7 +1125,7 @@ fn plan_chunk_fwd_h_internal(
         value_block: bv,
         stages,
         smem_bytes: layout.total_bytes,
-        tile_n: bv.min(64),
+        tile_n: bv.min(SLICE_COLUMNS),
     };
     Ok((planned_chunk_launch(spec, facts, ChunkStage::H, launch)?, layout))
 }
@@ -1261,7 +1263,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     if delta {
         body.push("add.u64 %rd_vn_v, %rd_vn, %rd_tmp;".into());
     }
-    emit_lane_setup(&mut body, is_bw);
+    emit_lane_setup(&mut body, plan.tmem_columns);
 
     // The state's block, `[Dk_pad, Bv]`: the entering state's or zeros, the rows past the keys zero (a forked call's
     // first document enters its own slot).
@@ -1619,10 +1621,13 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
             body.push("L_CHUNK_SKIP:".into());
         }
     };
-    let ring = StepRing { stages: plan.stages, stage_stride: layout.stage_bytes, steps: "%r_NC", smem: "%r_ring", refills: true };
+    let ring = StepRing {
+        stages: plan.stages, stage_stride: layout.stage_bytes, steps: "%r_NC", smem: "%r_ring",
+        refills: spec.refills(plan.stages),
+    };
     emit_shared_ring(&mut body, ring, Copies::CpAsync { tensor_cores: core_matrix }, "L_CHUNK_END", &load, &step, &|_| {});
     body.push("L_CHUNK_END:".into());
-    emit_tmem_release(&mut body, is_bw);
+    emit_tmem_release(&mut body, plan.tmem_columns);
     if req.has_state_out {
         emit_state_rows(&mut body, (dk, bv), "HF", |body| {
             body.push(format!("mad.lo.u32 %r_idx, %r_lr, {dv}, %r_lc;"));
@@ -1759,7 +1764,8 @@ fn plan_chunk_fwd_o_internal(
         value_block: bv,
         stages: 1,
         smem_bytes: layout.total_bytes,
-        tile_n: bv.min(64),
+        // A per-key score is computed on the threads. Otherwise the score product spans the whole chunk.
+        tile_n: if req.decay == DecayKind::PerKeyDim { bv.min(SLICE_COLUMNS) } else { CHUNK },
     };
     Ok((planned_chunk_launch(spec, facts, ChunkStage::O, launch)?, layout))
 }
@@ -1864,7 +1870,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     ] {
         body.push(format!("add.u32 {reg}, %r_smem_base, {off};"));
     }
-    emit_lane_setup(&mut body, is_bw);
+    emit_lane_setup(&mut body, plan.tmem_columns);
 
     // 1. The chunk's exponents (a tail's past its last token its last one's), queries, keys and `V_new`'s block (a
     //    tail's rows zero), and its entering state's block in the tokens' dtype (rows past the keys zero).
@@ -2096,7 +2102,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
         body.push("bar.sync 0;".into());
         off += n;
     }
-    emit_tmem_release(&mut body, is_bw);
+    emit_tmem_release(&mut body, plan.tmem_columns);
     emit_exit(&mut body, req.uses_pdl);
 
     let preds = [
@@ -2371,7 +2377,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     ] {
         body.push(format!("add.u32 {reg}, %r_smem_base, {off};"));
     }
-    emit_lane_setup(&mut body, is_bw);
+    emit_lane_setup(&mut body, plan.tmem_columns);
     // Key dimension `d`'s exponent of token `row` (`F32 [C, Dk]` at `%r_g_addr`) into `exponent`.
     let key_exponent = |body: &mut Vec<String>, row: &str, d: &str, exponent: &str| {
         body.push(format!("mad.lo.u32 %r_idx, {row}, {dk}, {d};"));
@@ -2915,7 +2921,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         body.push("st.global.f32 [%rd_ptr], %f_tmp;".into());
     }
     body.push("L_VOUT_DONE:".into());
-    emit_tmem_release(&mut body, is_bw);
+    emit_tmem_release(&mut body, plan.tmem_columns);
     emit_exit(&mut body, req.uses_pdl);
 
     let preds = [
@@ -3356,6 +3362,33 @@ mod tests {
         assert_eq!(run(1, facts.multiprocessors), (2, 1));
         assert_eq!(run(16, facts.multiprocessors), (4, 2));
         assert_eq!(run(1, 32), (4, 2));
+        let mut narrow = spec;
+        narrow.target_sm = TargetSm::Sm103a;
+        narrow.req.requested_value_block = 32;
+        let state = emit_recurrence_chunk_fwd_h_ptx(narrow).unwrap();
+        assert_eq!(state.tmem_columns, 32);
+        narrow.req.kind = RecurrenceKernelKind::ChunkOutput;
+        narrow.req.has_state_in = false;
+        narrow.req.has_state_out = false;
+        narrow.req.decay = DecayKind::PerKeyDim;
+        let output = emit_recurrence_chunk_fwd_o_ptx(narrow).unwrap();
+        assert_eq!(output.tmem_columns, state.tmem_columns);
+        // A single entry in a packed table fixes the number of steps even though the token
+        // count is a launch parameter. Only the current chunk will occupy the ring.
+        spec.req.seq_len = 40;
+        spec.requested_chunks = 1;
+        spec.req.requested_value_block = 64;
+        let emitted = emit_recurrence_chunk_fwd_h_ptx_with_facts(spec, facts).unwrap();
+        let current = derive_chunk_fwd_h_layout(spec.req.decay, true, false, 128, 64, 1).unwrap();
+        assert_eq!(emitted.smem_bytes, current.total_bytes);
+
+        spec.req.kind = RecurrenceKernelKind::ChunkBwdDqDh;
+        spec.req.has_state_in = false;
+        let reverse = emit_recurrence_chunk_bwd_dq_dh_ptx(spec).unwrap();
+        let current = crate::codegen::recurrence::derive_chunk_bwd_smem_layout(
+            false, spec.req.decay, true, CHUNK, spec.req.key_dim, spec.req.requested_value_block,
+        ).unwrap();
+        assert_eq!(reverse.smem_bytes, current.total_bytes);
     }
 
     /// The delta rule's state launch on every family against float64 over the WY launch's own `W` and `U`: two heads

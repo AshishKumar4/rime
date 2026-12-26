@@ -299,6 +299,15 @@ impl ChunkRecurrenceBwdSpec {
         if self.requested_chunks == 0 { self.req.seq_len.div_ceil(CHUNK) } else { self.requested_chunks }
     }
 
+    /// Only the chunk table fixes the trip count at emission. A dense launch reads it from `p_seq`.
+    pub(super) fn stages(&self, fitting: u32) -> u32 {
+        if self.requested_chunks == 0 { fitting } else { fitting.min(self.requested_chunks) }
+    }
+
+    pub(super) fn refills(&self, stages: u32) -> bool {
+        self.requested_chunks == 0 || self.requested_chunks > stages
+    }
+
     /// Whether every chunked launch of the spec takes its rows' chunks: a table holds at least a row's chunks of
     /// its tokens in turn (a packed row's documents only add chunks), its chunks those of `C` tokens.
     pub const fn chunks_cover(&self) -> bool {
@@ -937,7 +946,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     if !spec.grouped() || !spec.chunks_cover() {
         return Err(RecurrencePlanError::InvalidDimensions);
     }
-    let plan: RecurrenceLaunchPlan = derive_recurrence_plan(spec.req, facts)?;
+    let mut plan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let c = plan.chunk_size; // 64
@@ -945,8 +954,12 @@ fn plan_chunk_bwd_dq_dh_internal(
     let dv = req.value_dim;
     let bv = plan.value_block;
     let threads = plan.threads_per_block; // 128
-    let smem_bytes = plan.smem_bytes;
     let layout = derive_chunk_bwd_smem_layout(false, req.decay, req.delta_rule, c, dk, bv)?;
+    plan.stages = spec.stages(plan.stages);
+    if plan.stages == 1 {
+        plan.smem_bytes = layout.total_bytes;
+    }
+    let smem_bytes = plan.smem_bytes;
 
     let kernel_name = format!(
         "rime_rec_cbwd_dqdh_{}_{}_{}_c{}_dk{}_dv{}_bv{}{}{}{}{}{}_{}",
@@ -1114,7 +1127,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         stage_stride: layout.total_bytes - layout.g_off,
         steps: "%r_NC",
         smem: "%r_ring",
-        refills: true,
+        refills: spec.refills(plan.stages),
     };
     let slots = [
         ("%r_g_addr", layout.g_off),

@@ -429,7 +429,7 @@ fn chunked_threads(family: NvidiaIsaFamily, stage: RecurrenceStage, tile_m: u32)
     }
 }
 
-fn round_tmem_cols(raw: u32) -> Result<u32, RecurrencePlanError> {
+pub(super) fn round_tmem_cols(raw: u32) -> Result<u32, RecurrencePlanError> {
     if raw > 512 {
         return Err(RecurrencePlanError::TmemBudgetExceeded);
     }
