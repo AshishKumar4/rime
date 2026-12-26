@@ -3380,7 +3380,7 @@ mod tests {
 
     #[test]
     fn bshd_and_bhsd_backward_quotes_and_walk_direction_agree() {
-        use crate::codegen::attention::plan::{BackwardMakes, backward_walks_keys};
+        use crate::codegen::attention::plan::{BackwardMakes, GRADIENTS_MADE, backward_walks_keys};
         let sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let sm100 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
         // Equivalent 32Q:8KV (B=2) problems in BHSD (batch=16, q=4, kv=1, grid_z=(1,1)) vs
