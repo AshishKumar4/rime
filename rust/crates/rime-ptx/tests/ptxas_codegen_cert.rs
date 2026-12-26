@@ -1367,6 +1367,39 @@ ptxas: &Path, version: Version) -> Report {
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
         }
+        // P1-4: SM120a TMA forward with `spans.bits` continuous cross-chunk compaction compiles at 0 B spill.
+        if ptxas_supports_target(version, TargetSm::Sm120a) {
+            let label = "attn_fwd_sm120a_spans_bits";
+            let spec = AttentionCodegenSpec {
+                symbol: format!("rime_{label}"),
+                target_sm: TargetSm::Sm120a,
+                direction: AttentionDirection::Forward,
+                dtype: MmaDType::Bf16,
+                block_q: 64,
+                block_kv: 64,
+                head_dim: 128,
+                value_dim: 128,
+                stages: 2,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Full,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: SwizzleMode::B128,
+                surface: AttentionSurface {
+                    layout: AttentionLayout::Bhsd,
+                    heads: 4,
+                    spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
+                    ..AttentionSurface::default()
+                },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+            check_clean_cubin(label, &generated, TargetSm::Sm120a, &spec.symbol, ptxas, &scratch, &mut report);
+        }
     }
     // Tiles of 128 queries and 128 keys on Blackwell, whose maps of rows make no lane: the gradients of a key's own bias and
     // of a separable bias's columns, summed in the order of the warps.

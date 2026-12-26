@@ -3328,11 +3328,19 @@ fn backward_handles_all_neg_inf_bias_and_fp16_ds_overflow() {
     }
 
     // 4. P1-4: Forward `spans.bits` active-tile compaction (only KV tile 1 = keys 64..128 active, tile 0 skipped).
+    //    Poison skipped V rows (`ki < 64`) with NaN while keeping the oracle over `ki >= 64` finite so a full walk
+    //    that fails to skip tile 0 cannot pass.
     {
         let (sq, skv, h) = (64usize, 128usize, 1usize);
         let q_h = filled(h * sq * d, 53);
         let k_h = filled(h * skv * d, 59);
-        let v_h = filled(h * skv * d, 61);
+        let v_clean = filled(h * skv * d, 61);
+        let mut v_h = v_clean.clone();
+        for ki in 0..64 {
+            for ci in 0..d {
+                v_h[ki * d + ci] = f32::NAN;
+            }
+        }
         let start_h = vec![0i32; sq];
         let end_h = vec![skv as i32; sq];
         let words = skv.div_ceil(32); // 4 words: words 0..2 = 0 (skip tile 0), words 2..4 = -1 (tile 1 active)
@@ -3363,11 +3371,12 @@ fn backward_handles_all_neg_inf_bias_and_fp16_ds_overflow() {
         stream
             .run(load(&gpu, &emit_attention_ptx(&fwd_spec).unwrap()).launch(&[&q, &k, &v, &starts, &ends, &bits], &[&out, &lse, &tail], &[scale_s]).unwrap())
             .unwrap();
+        let v_oracle = wide(&v_clean);
         let reference = Reference {
             call,
             sees: &|_, _, ki| ki >= 64,
             initial: &|_, _, _| None,
-            values: &wide(&v_h),
+            values: &v_oracle,
             value_heads_width: d,
             bias: &|_, _, _, _| 0.0,
             fill: None,
@@ -3395,6 +3404,7 @@ fn backward_handles_all_neg_inf_bias_and_fp16_ds_overflow() {
             layout: AttentionLayout::Bshd,
             heads: hq as u32,
             cache: Some(KeyCache { pages: None, sources: false, partials: false, codes: None }),
+            batch_on_x: true,
             ..AttentionSurface::default()
         };
         let dec_spec = AttentionCodegenSpec {

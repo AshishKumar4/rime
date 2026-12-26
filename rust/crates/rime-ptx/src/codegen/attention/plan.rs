@@ -841,17 +841,21 @@ fn plan_decode_forward(
     let rows = decode_tile_rows(req, facts.family, gqa_ratio);
     let packed = decode_packed_heads(gqa_ratio, rows);
     let (stages, block_q, block_kv, res) = pick_decode_key_tile(decode_tile_request(req, rows, packed), req.page_size, facts)?;
-    // The grid of one split: batch rows on `grid.x` (up to 2^31 - 1), tiles of queries (`block_q / packed` queries
-    // each, times groups of a key head's heads) on `grid.y` (up to 65535), and heads on `grid.z`.
+    // The grid of one split: either natural `(q_tiles * groups, B, heads)` (admitting large `seq_q` up to
+    // `CUDA_MAX_GRID_X` when `B <= 65535`) or swapped `(B, q_tiles * groups, heads)` (admitting flattened
+    // `B > 65535` batches when `q_tiles * groups <= 65535`), whichever fits CUDA's grid limits.
     let tile_tokens = block_q / packed;
     if tile_tokens == 0 {
         return Err(AttentionPlanError::InvalidDimensions);
     }
     let q_tiles = (req.seq_q as u64 - 1) / tile_tokens as u64 + 1;
     let groups = if packed > 1 { gqa_ratio / packed } else { 1 };
-    let grid_y = q_tiles.saturating_mul(groups as u64);
+    let q_blks = q_tiles.saturating_mul(groups as u64);
     let heads = if packed > 1 { req.num_kv_heads } else { req.num_q_heads };
-    if req.batch > CUDA_MAX_GRID_X || grid_y > CUDA_MAX_GRID_YZ as u64 || heads > CUDA_MAX_GRID_YZ {
+    let fits_natural = q_blks <= CUDA_MAX_GRID_X as u64 && req.batch <= CUDA_MAX_GRID_YZ;
+    let fits_swapped = req.batch <= CUDA_MAX_GRID_X && q_blks <= CUDA_MAX_GRID_YZ as u64;
+    let fits_grid = fits_natural || fits_swapped;
+    if !fits_grid || heads > CUDA_MAX_GRID_YZ {
         return Err(AttentionPlanError::InvalidDimensions);
     }
     // Each part of the value head (`value_parts`) is a CTA of its own beside the heads of every split, unless the CTA
@@ -863,7 +867,7 @@ fn plan_decode_forward(
         req.requested_splits
     } else {
         let part_ctas = forward_part_ctas(facts.family, req.dtype, req.values_in_key, req.staged_key_bytes, block_q, block_kv, req.value_dim);
-        let ctas = (req.batch as u64).saturating_mul(grid_y).saturating_mul(heads as u64).saturating_mul(part_ctas as u64);
+        let ctas = (req.batch as u64).saturating_mul(q_blks).saturating_mul(heads as u64).saturating_mul(part_ctas as u64);
         let tiles = (req.seq_kv - 1) / block_kv + 1;
         split_parts(ctas, tiles, 1, PARTS_MERGED_AT_ONCE, facts.multiprocessors.saturating_mul(2))
     };

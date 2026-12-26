@@ -784,6 +784,7 @@ fn backward_attention_work_with_grid(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
     grid_z: (u32, u32),
+    (has_spans, has_dropout): (bool, bool),
 ) -> Option<Work> {
     let makes = req.makes;
     let walks_keys = crate::codegen::attention::plan::backward_walks_keys(true, makes);
@@ -820,8 +821,8 @@ fn backward_attention_work_with_grid(
                     plan.block_kv,
                     plan.head_dim,
                     plan.value_dim,
-                    false,
-                    false,
+                    has_spans,
+                    has_dropout,
                     makes.bias_grads,
                     req.softcap,
                     req.split_grads,
@@ -932,6 +933,7 @@ fn attention_launch_geometry_with_grid(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
     grid_z: (u32, u32),
+    surface: (bool, bool),
     facts: &NvidiaTargetFacts,
 ) -> Option<(Work, (i64, i64, u32, u32))> {
     let (work, programs) = match req.kind {
@@ -956,7 +958,7 @@ fn attention_launch_geometry_with_grid(
         AttentionScheduleKind::PrefillBackward
             if !crate::codegen::attention::plan::delta_of_output(true, req.makes) =>
         {
-            let work = backward_attention_work_with_grid(req, plan, grid_z)?;
+            let work = backward_attention_work_with_grid(req, plan, grid_z, surface)?;
             let walks_keys = crate::codegen::attention::plan::backward_walks_keys(true, req.makes);
             let programs = if walks_keys {
                 i64::from(req.seq_q.div_ceil(plan.block_q))
@@ -993,6 +995,21 @@ fn attention_launch_geometry_with_grid(
     Some((work, (programs, resident, plan.threads_per_block, plan.smem_bytes)))
 }
 
+/// Predicted seconds of a prefill forward or backward launch of `plan` with explicit `grid_z = (q_heads, kv_heads)`
+/// and `(has_spans, has_dropout)` surface flags (matching `bwd::hopper_bwd_two_walk_wide`).
+pub fn attention_plan_seconds_with_surface(
+    req: &AttentionPlanRequest,
+    plan: &AttentionLaunchPlan,
+    grid_z: (u32, u32),
+    surface: (bool, bool),
+    facts: &NvidiaTargetFacts,
+) -> Result<Option<f64>, AttentionPlanError> {
+    let Some((work, launch)) = attention_launch_geometry_with_grid(req, plan, grid_z, surface, facts) else {
+        return Ok(None);
+    };
+    quoted(facts, "attention", work, launch).map(Some).map_err(AttentionPlanError::Legalize)
+}
+
 /// Predicted seconds of a prefill forward or backward launch of `plan` with explicit `grid_z = (q_heads, kv_heads)`.
 pub fn attention_plan_seconds_with_grid(
     req: &AttentionPlanRequest,
@@ -1000,10 +1017,7 @@ pub fn attention_plan_seconds_with_grid(
     grid_z: (u32, u32),
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
-    let Some((work, launch)) = attention_launch_geometry_with_grid(req, plan, grid_z, facts) else {
-        return Ok(None);
-    };
-    quoted(facts, "attention", work, launch).map(Some).map_err(AttentionPlanError::Legalize)
+    attention_plan_seconds_with_surface(req, plan, grid_z, (false, false), facts)
 }
 
 /// Predicted seconds of a prefill forward or backward launch of `plan`, which `facts`' planner derived for `req`.
@@ -1022,22 +1036,23 @@ pub fn attention_plan_rank_key(
     plan: &AttentionLaunchPlan,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
-    attention_plan_rank_key_with_grid(req, plan, (1, 1), facts)
+    attention_plan_rank_key_with_grid(req, plan, (1, 1), (false, false), facts)
 }
 
 fn attention_plan_rank_key_with_grid(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
     grid_z: (u32, u32),
+    surface: (bool, bool),
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
-    let Some((work, launch)) = attention_launch_geometry_with_grid(req, plan, grid_z, facts) else {
+    let Some((work, launch)) = attention_launch_geometry_with_grid(req, plan, grid_z, surface, facts) else {
         return Ok(None);
     };
     ranked(facts, "attention", work, launch).map(Some).map_err(AttentionPlanError::Legalize)
 }
 
-type PrefillAttentionCacheKey = (AttentionPlanRequest, NvidiaTargetFacts, (u32, u32));
+type PrefillAttentionCacheKey = (AttentionPlanRequest, NvidiaTargetFacts, (u32, u32), (bool, bool));
 
 struct RankedAttentionTiles {
     own_err: Option<AttentionPlanError>,
@@ -1114,12 +1129,13 @@ fn effective_attention_plan(
 fn rank_prefill_attention_tiles(
     req: AttentionPlanRequest,
     grid_z: (u32, u32),
+    surface: (bool, bool),
     facts: &NvidiaTargetFacts,
 ) -> Result<RankedAttentionTiles, AttentionPlanError> {
     let mut scored: Vec<(f64, Option<TileTriple>)> = Vec::new();
     let own_err = match effective_attention_plan(req, grid_z, *facts) {
         Ok(plan) => {
-            if let Some(key) = attention_plan_rank_key_with_grid(&req, &plan, grid_z, facts)? {
+            if let Some(key) = attention_plan_rank_key_with_grid(&req, &plan, grid_z, surface, facts)? {
                 scored.push((key, None));
                 None
             } else {
@@ -1147,7 +1163,7 @@ fn rank_prefill_attention_tiles(
         for block_kv in asked(req.requested_block_kv, &block_kvs) {
             let tile = AttentionPlanRequest { requested_block_q: block_q, requested_block_kv: block_kv, ..req };
             let Ok(plan) = effective_attention_plan(tile, grid_z, *facts) else { continue };
-            if let Some(key) = attention_plan_rank_key_with_grid(&tile, &plan, grid_z, facts)? {
+            if let Some(key) = attention_plan_rank_key_with_grid(&tile, &plan, grid_z, surface, facts)? {
                 scored.push((key, Some((plan.block_q, plan.block_kv, plan.stages))));
             }
         }
@@ -1158,14 +1174,12 @@ fn rank_prefill_attention_tiles(
 }
 
 /// `req` with the prefill forward or backward tile whose normalized plan has the lowest CM02 rank key among
-/// legal plans accepted by `effective_attention_plan` and `admit`. `grid_z = (q_heads, kv_heads)`
-/// scales head counts and launch programs when a caller maps heads onto grid Z (e.g. `Bshd`).
-/// What `req` states stays (with `stages` normalized to `min(stages, most_tiles)` and
-/// `values_in_key` swizzles matching `plan_attention_with_facts`), and ties keep the planner's own
-/// tile. Fatal `EmitError::Internal` defects from `admit` propagate immediately without masking.
-pub fn cheapest_attention_request_with_admit(
+/// legal plans accepted by `effective_attention_plan` and `admit`, carrying `(has_spans, has_dropout)` so
+/// Hopper `two_walk_wide` costing matches `bwd.rs`.
+pub fn cheapest_attention_request_with_surface_admit(
     req: AttentionPlanRequest,
     grid_z: (u32, u32),
+    surface: (bool, bool),
     facts: &NvidiaTargetFacts,
     mut admit: impl FnMut(&AttentionLaunchPlan) -> Result<(), EmitError<AttentionPlanError>>,
 ) -> Result<(AttentionPlanRequest, AttentionLaunchPlan), EmitError<AttentionPlanError>> {
@@ -1180,7 +1194,7 @@ pub fn cheapest_attention_request_with_admit(
         return Ok((req, plan));
     }
 
-    let cache_key: PrefillAttentionCacheKey = (req, *facts, norm_grid);
+    let cache_key: PrefillAttentionCacheKey = (req, *facts, norm_grid, surface);
     let cached = {
         let guard = prefill_attention_rank_cache()
             .lock()
@@ -1190,7 +1204,7 @@ pub fn cheapest_attention_request_with_admit(
     let ranked = match cached {
         Some(entry) => entry,
         None => {
-            let computed = Arc::new(rank_prefill_attention_tiles(req, norm_grid, facts)?);
+            let computed = Arc::new(rank_prefill_attention_tiles(req, norm_grid, surface, facts)?);
             let mut guard = prefill_attention_rank_cache()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1228,6 +1242,18 @@ pub fn cheapest_attention_request_with_admit(
             .or(ranked.own_err)
             .unwrap_or(AttentionPlanError::TileUnsupportedOnFamily),
     ))
+}
+
+/// `req` with the prefill forward or backward tile whose normalized plan has the lowest CM02 rank key among
+/// legal plans accepted by `effective_attention_plan` and `admit`. `grid_z = (q_heads, kv_heads)`
+/// scales head counts and launch programs when a caller maps heads onto grid Z (e.g. `Bshd`).
+pub fn cheapest_attention_request_with_admit(
+    req: AttentionPlanRequest,
+    grid_z: (u32, u32),
+    facts: &NvidiaTargetFacts,
+    admit: impl FnMut(&AttentionLaunchPlan) -> Result<(), EmitError<AttentionPlanError>>,
+) -> Result<(AttentionPlanRequest, AttentionLaunchPlan), EmitError<AttentionPlanError>> {
+    cheapest_attention_request_with_surface_admit(req, grid_z, (false, false), facts, admit)
 }
 
 /// `req` with the prefill forward tile whose plan has the lowest rank key, of those the planner allows. What `req` states
@@ -3633,6 +3659,28 @@ mod tests {
         assert_eq!(h100_plan.block_q, 64);
         assert!(matches!(h100_plan.block_kv, 64 | 128));
         assert!(attention_plan_seconds(&h100_chosen, &h100_plan, &sm90).unwrap().is_some());
+
+        // Hopper wide-head (`D=Dv=256`, 64x64) two-walk pricing agrees with `bwd::hopper_bwd_two_walk_wide`:
+        // spans+dropout triggers two walks (`2x S`), strictly raising the CM02 quote over bare `(false, false)`.
+        let wide_h100 = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillBackward,
+            head_dim: 256,
+            value_dim: 256,
+            requested_block_q: 64,
+            requested_block_kv: 64,
+            ..base
+        };
+        let wide_plan = derive_attention_plan(wide_h100, sm90).unwrap();
+        let t_bare = attention_plan_seconds_with_surface(&wide_h100, &wide_plan, (1, 1), (false, false), &sm90)
+            .unwrap()
+            .unwrap();
+        let t_both = attention_plan_seconds_with_surface(&wide_h100, &wide_plan, (1, 1), (true, true), &sm90)
+            .unwrap()
+            .unwrap();
+        assert!(
+            t_both > t_bare,
+            "Hopper D=256 spans+dropout two_walk_wide must price strictly above single-walk ({t_both} vs {t_bare})"
+        );
 
         // Blackwell backward ranks 128x128 / 128x64 / 64x128 tiles.
         let b200_bwd = AttentionPlanRequest { kind: AttentionScheduleKind::PrefillBackward, ..base };

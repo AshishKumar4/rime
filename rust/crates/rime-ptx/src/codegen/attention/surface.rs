@@ -321,6 +321,9 @@ pub struct AttentionSurface {
     /// Backward: cost-selected query-stationary `dQ` pass (`R10`): runs `BackwardDq` (no global `dQ` atomics) and
     /// `BackwardDkvDq` (`adds_query_grads = false`) whenever CM02 prices two passes faster than one atomic pass.
     pub separate_dq: bool,
+    /// Forward decode over a cache: place batch rows on `grid.x` (`<= CUDA_MAX_GRID_X`) and query tiles on `grid.y`
+    /// (`<= 65535`) when `batch > 65535`, while keeping natural `[q_blks, batch, z]` whenever `batch <= 65535`.
+    pub batch_on_x: bool,
 }
 
 impl Default for AttentionSurface {
@@ -351,6 +354,7 @@ impl Default for AttentionSurface {
             highest: false,
             split_grads: false,
             separate_dq: false,
+            batch_on_x: false,
         }
     }
 }
@@ -2863,6 +2867,40 @@ fn emit_store_query_element(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
     body.extend([format!("{cvt} %h_pl, {src};"), format!("st.shared.b16 [{at}], %h_pl;")]);
 }
 
+/// Computes the 64-bit byte offset `((batch * seq + tok) * (rotary_dim / 2)) * 4` into `dst_u64`
+/// for token `tok` of head `bh` on `side` without 32-bit overflow even when `B * S * half >= 2^32`.
+pub(super) fn emit_rope_row_byte_offset(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    rope: Rope,
+    side: Side,
+    (tok, bh): (&str, &str),
+    (dst_u64, tmp_u64, tmp_u32): (&str, &str, &str),
+) {
+    let half = rope.rotary_dim / 2;
+    let (seq, heads) = match side {
+        Side::Query => ("%r_seq_q", spec.surface.heads),
+        Side::Key => ("%r_seq_kv", spec.surface.heads / spec.gqa_ratio),
+    };
+    if rope.rows {
+        let batch = match spec.surface.layout {
+            AttentionLayout::Bshd => "%r_batch",
+            AttentionLayout::Bhsd => {
+                body.push(format!("div.u32 {tmp_u32}, {bh}, {heads};"));
+                tmp_u32
+            }
+        };
+        body.extend([
+            format!("mul.wide.u32 {dst_u64}, {batch}, {seq};"),
+            format!("cvt.u64.u32 {tmp_u64}, {tok};"),
+            format!("add.u64 {dst_u64}, {dst_u64}, {tmp_u64};"),
+            format!("mul.lo.u64 {dst_u64}, {dst_u64}, {};", 4 * half),
+        ]);
+    } else {
+        body.push(format!("mul.wide.u32 {dst_u64}, {tok}, {};", 4 * half));
+    }
+}
+
 /// Emits the query prologue (`AttentionSurface::query_prologue`) over rows `0..num_rows` of the tile of queries at
 /// `tile` laid out `layout` (with logical block row offset `logical_base`, `None` for 0), striped across `num_warps`
 /// warps (`warp_id` in `0..num_warps`). Each warp cooperates across its 32 lanes on one row at a time:
@@ -2928,21 +2966,8 @@ pub(super) fn emit_query_prologue(
     ]);
     let element = |body: &mut Vec<String>, col: &str, dst: &str| emit_query_element(body, spec, (tile, layout), ("%r_pl_r", col), dst);
     if let Some(rope) = prologue.rope {
-        let half = rope.rotary_dim / 2;
-        if rope.rows {
-            let batch = match spec.surface.layout {
-                AttentionLayout::Bshd => "%r_batch".to_string(),
-                AttentionLayout::Bhsd => {
-                    body.push(format!("div.u32 %r_pl_b, {}, {};", row.bh, spec.surface.heads));
-                    "%r_pl_b".to_string()
-                }
-            };
-            body.push(format!("mad.lo.u32 %r_pl_t, {batch}, %r_seq_q, {};", row.tok));
-        } else {
-            body.push(format!("mov.u32 %r_pl_t, {};", row.tok));
-        }
+        emit_rope_row_byte_offset(body, spec, rope, Side::Query, (&row.tok, &row.bh), ("%rd_pl_cs", "%rd_pl_ptr", "%r_pl_b"));
         body.extend([
-            format!("mul.wide.u32 %rd_pl_cs, %r_pl_t, {};", 4 * half),
             "add.u64 %rd_pl_cos, %rd_pl_cs, %rd_pl_cos_base;".into(),
             "add.u64 %rd_pl_cs, %rd_pl_cs, %rd_pl_sin_base;".into(),
         ]);

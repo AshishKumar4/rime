@@ -231,7 +231,10 @@ impl AttentionCodegenSpec {
             softcap: req.softcap,
             gqa_ratio: plan.gqa_ratio,
             swizzle: plan.swizzle,
-            surface,
+            surface: AttentionSurface {
+                batch_on_x: surface.batch_on_x || req.batch > CUDA_MAX_GRID_YZ,
+                ..surface
+            },
             kv_splits: plan.kv_splits,
             packed_heads: plan.gqa_group_tile,
         }
@@ -460,9 +463,9 @@ impl AttentionCodegenSpec {
     }
 
     /// Whether a forward kernel places batch rows on `grid.x` (up to `CUDA_MAX_GRID_X`) and query tiles on `grid.y`
-    /// (`<= 65535`): cache decodes, where flattened query batches (e.g. 65,536 sparse-selection rows) exceed `65535`.
+    /// (`<= 65535`): cache decodes whose flattened batch exceeds `65535` (`surface.batch_on_x`).
     pub(super) fn swaps_decode_grid(&self) -> bool {
-        matches!(self.direction, AttentionDirection::Forward) && self.surface.cache.is_some()
+        matches!(self.direction, AttentionDirection::Forward) && self.surface.batch_on_x
     }
 
     /// Whether the forward's output takes the queries' type: a cache's whole call, as decoding takes it.
@@ -714,6 +717,7 @@ pub fn plan_attention_with_facts(
                 || spec.uses_cta_group_2
                 || !forward)
         || surface.cache.is_some() && (!forward || spec.uses_cta_group_2 || spec.cluster_ctas > 1)
+        || surface.batch_on_x && (!forward || surface.cache.is_none())
         || spec.kv_splits == 0
         || spec.kv_splits > 1 && !spec.writes_partials()
         || spec.writes_partials() && (surface.fill || surface.starts_with_state())
@@ -876,7 +880,7 @@ pub fn plan_attention_with_facts(
     let plan = legalize_nvidia_request_with_facts(req, facts).map_err(AttentionPlanError::Legalize)?;
     if !forward
         && bwd::walk_adds_dq(&normalized_spec)
-        && !bwd::single_pass_query_rope_supported(&normalized_spec, plan.family)
+        && !bwd::single_pass_query_rope_supported(&normalized_spec, plan.family, threads_per_block)
     {
         return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
     }
@@ -6046,16 +6050,15 @@ fn build_mma_sync_attn_kernel(
     // A call that rounds its probabilities walks the key tiles twice, the first time for its rows' peaks: step `t` is
     // then tile `t mod tiles`, and the first walk's (`%p_peak`) below `tiles`.
     let rounds = spec.surface.rounds.is_some();
-    // P1-4: compact active `spans.bits` KV tiles in 32-tile chunks BEFORE `cp.async` loading on Ampere/Ada/SM120
-    // (reusing `bwd::emit_scan_active_q_chunk` inside the existing 1024-byte header with zero extra SMEM).
-    let skip_bits = !keys_by_tma
-        && spec.surface.spans.is_some_and(|s| s.bits)
+    // P1-4: compact active `spans.bits` KV tiles in 32-tile chunks BEFORE loading on Ampere/Ada/SM120
+    // (both `cp.async` and SM120a TMA, carrying ring stage/parity seamlessly across chunks with zero extra SMEM).
+    let skip_bits = spec.surface.spans.is_some_and(|s| s.bits)
         && !spec.surface.fill
         && !rounds
         && block_kv.is_multiple_of(32)
         && spec.tile_tokens().div_ceil(32) * 32 <= threads_per_block;
     let skip_smem = bwd::BwdSkipSmem::of(spec, slots_off, threads_per_block);
-    debug_assert!(!skip_bits || skip_smem.active_q_off + 4 * bwd::BWD_Q_CHUNK <= q_off);
+    debug_assert!(!skip_bits || skip_smem.stage_meta_off + 4 * spec.stages <= q_off);
     if rounds {
         body.push("shl.b32 %r_kv_steps, %r_kv_tiles, 1;".into());
     }
@@ -6092,7 +6095,9 @@ fn build_mma_sync_attn_kernel(
     };
     // The first walk loads the keys alone.
     let load = |body: &mut Vec<String>, tile: &str, suffix: &str| {
-        position(body, tile, "%r_load_kv");
+        if !skip_bits {
+            position(body, tile, "%r_load_kv");
+        }
         body.push(values_of("%r_sbase"));
         if keys_by_tma {
             if rounds {
@@ -6205,7 +6210,9 @@ fn build_mma_sync_attn_kernel(
             }
             body.push("L_QUERIES_HERE:".into());
         }
-        position(body, "%r_kidx", "%r_kv");
+        if !skip_bits {
+            position(body, "%r_kidx", "%r_kv");
+        }
         // The stage's tiles, or with codes the one set.
         let tiles = if codes.is_some() { "%r_kv_smem" } else { "%r_sbase" };
         body.extend([format!("mov.u32 %r_k_addr, {tiles};"), values_of(tiles)]);
@@ -6421,26 +6428,117 @@ fn build_mma_sync_attn_kernel(
             emit_tf32_round_tile(&mut body, ("%r_q_addr", raw_q_bytes), ("%r_tid", threads_per_block), "Q");
             body.push("bar.sync 0;".into());
         }
+        // Continuous cross-chunk ring: prefills up to `stages` active tiles across 32-tile chunks before
+        // consuming the first tile and refills 1-for-1 per step, preserving TMA parity and `LoadsInFlight`
+        // overlap across chunk boundaries on both Ampere/Ada `cp.async` and SM120a TMA.
+        let stage_stride = ring.stage_stride;
+        let smem_base = ring.smem;
         body.extend([
             "mov.u32 %r_q_tiles_tot, %r_kv_tiles;".into(),
             "mov.u32 %r_qchunk, 0;".into(),
-            "L_KV_CHUNK:".into(),
+            "mov.u32 %r_load_tile, 0;".into(),
+            "mov.u32 %r_kv_tiles, 0;".into(),
+            "mov.u32 %r_load_stage, 0;".into(),
+            "mov.u32 %r_stage, 0;".into(),
+            "mov.u32 %r_par, 0;".into(),
+            "mov.u32 %r_in_flight, 0;".into(),
+            format!("mov.u32 %r_pre_left, {};", spec.stages),
+            "L_MF_CHK:".into(),
+            "setp.lt.u32 %p_kdone, %r_load_tile, %r_kv_tiles;".into(),
+            "@%p_kdone bra L_MF_HAVE;".into(),
             "setp.ge.u32 %p_kdone, %r_qchunk, %r_q_tiles_tot;".into(),
-            "@%p_kdone bra L_MMA_EXIT;".into(),
+            "@%p_kdone bra L_MF_CONSUME;".into(),
         ]);
         bwd::emit_scan_active_q_chunk(&mut body, spec, skip_smem, "MF");
         body.extend([
-            "setp.eq.u32 %p_kdone, %r_n_active, 0;".into(),
-            "@%p_kdone bra L_KV_CHUNK_NEXT;".into(),
-            "mov.u32 %r_kv_tiles, %r_n_active;".into(),
-        ]);
-        emit_shared_ring(&mut body, ring, copies, "L_KV_CHUNK_DONE", &load, &step, &|_| {});
-        body.extend([
-            "L_KV_CHUNK_DONE:".into(),
-            "bar.sync 0;".into(),
-            "L_KV_CHUNK_NEXT:".into(),
             format!("add.u32 %r_qchunk, %r_qchunk, {};", bwd::BWD_Q_CHUNK),
-            "bra L_KV_CHUNK;".into(),
+            "setp.eq.u32 %p_kdone, %r_n_active, 0;".into(),
+            "@%p_kdone bra L_MF_CHK;".into(),
+            "mov.u32 %r_load_tile, 0;".into(),
+            "mov.u32 %r_kv_tiles, %r_n_active;".into(),
+            "L_MF_HAVE:".into(),
+            "shl.b32 %r_kv_meta, %r_load_tile, 2;".into(),
+            "add.u32 %r_kv_meta, %r_kv_meta, %r_smem32;".into(),
+            format!("ld.shared.u32 %r_load_kv, [%r_kv_meta + {}];", skip_smem.active_q_off),
+            format!("mad.lo.u32 %r_load_kv, %r_load_kv, {block_kv}, %r_kv0;"),
+            format!("mad.lo.u32 %r_sbase, %r_load_stage, {stage_stride}, {smem_base};"),
+            "shl.b32 %r_kv_meta, %r_load_stage, 2;".into(),
+            "add.u32 %r_kv_meta, %r_kv_meta, %r_smem32;".into(),
+        ]);
+        if keys_by_tma {
+            body.extend([
+                "shl.b32 %r_kv_bar, %r_load_stage, 3;".into(),
+                "add.u32 %r_kv_bar, %r_kv_bar, %r_kv_bars;".into(),
+                "setp.lt.u32 %p_done, %r_tid, 32;".into(),
+            ]);
+            emit_elected_tma_issue(&mut body, "%p_done", "L_MF_TMA_DONE", false, |body| {
+                // Written before `mbarrier.arrive.expect_tx.release.cta` -> visible to all threads after `try_wait.acquire.cta`.
+                body.push(format!("st.shared.u32 [%r_kv_meta + {}], %r_load_kv;", skip_smem.stage_meta_off));
+                load(body, "%r_load_tile", "MF");
+            });
+        } else {
+            body.push(format!("@%p_w0 st.shared.u32 [%r_kv_meta + {}], %r_load_kv;", skip_smem.stage_meta_off));
+            load(&mut body, "%r_load_tile", "MF");
+            body.push("cp.async.commit_group;".into());
+        }
+        body.extend([
+            "add.u32 %r_load_tile, %r_load_tile, 1;".into(),
+            "add.u32 %r_load_stage, %r_load_stage, 1;".into(),
+            format!("setp.eq.u32 %p_wrap, %r_load_stage, {};", spec.stages),
+            "@%p_wrap mov.u32 %r_load_stage, 0;".into(),
+            "add.u32 %r_in_flight, %r_in_flight, 1;".into(),
+            "setp.gt.u32 %p_kdone, %r_pre_left, 0;".into(),
+            "@!%p_kdone bra L_MF_CONSUME;".into(),
+            "sub.u32 %r_pre_left, %r_pre_left, 1;".into(),
+            "setp.gt.u32 %p_kdone, %r_pre_left, 0;".into(),
+            "@%p_kdone bra L_MF_CHK;".into(),
+            "L_MF_CONSUME:".into(),
+            "setp.eq.u32 %p_kdone, %r_in_flight, 0;".into(),
+            "@%p_kdone bra L_MMA_EXIT;".into(),
+            format!("mad.lo.u32 %r_sbase, %r_stage, {stage_stride}, {smem_base};"),
+        ]);
+        if keys_by_tma {
+            body.extend([
+                "shl.b32 %r_kv_bar, %r_stage, 3;".into(),
+                "add.u32 %r_kv_bar, %r_kv_bar, %r_kv_bars;".into(),
+                "L_MF_SPIN_TMA:".into(),
+                "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_done, [%r_kv_bar], %r_par;".into(),
+                "@!%p_done bra L_MF_SPIN_TMA;".into(),
+            ]);
+        } else {
+            let max_pend = (spec.stages - 1).min(crate::codegen::prefetch::CP_ASYNC_PENDING);
+            for pend in (1..=max_pend).rev() {
+                body.extend([
+                    format!("setp.le.u32 %p_done, %r_in_flight, {pend};"),
+                    format!("@%p_done bra L_MF_CPW_{};", pend - 1),
+                    format!("cp.async.wait_group {pend};"),
+                    "bra L_MF_CPW_DONE;".into(),
+                    format!("L_MF_CPW_{}:", pend - 1),
+                ]);
+            }
+            body.extend([
+                "cp.async.wait_group 0;".into(),
+                "L_MF_CPW_DONE:".into(),
+                "bar.sync 0;".into(),
+            ]);
+        }
+        body.extend([
+            "shl.b32 %r_kv_meta, %r_stage, 2;".into(),
+            "add.u32 %r_kv_meta, %r_kv_meta, %r_smem32;".into(),
+            format!("ld.shared.u32 %r_kv, [%r_kv_meta + {}];", skip_smem.stage_meta_off),
+        ]);
+        step(&mut body);
+        if keys_by_tma {
+            body.push("fence.proxy.async.shared::cta;".into());
+        }
+        body.extend([
+            "bar.sync 0;".into(),
+            "sub.u32 %r_in_flight, %r_in_flight, 1;".into(),
+            "add.u32 %r_stage, %r_stage, 1;".into(),
+            format!("setp.eq.u32 %p_wrap, %r_stage, {};", spec.stages),
+            "@%p_wrap mov.u32 %r_stage, 0;".into(),
+            "@%p_wrap xor.b32 %r_par, %r_par, 1;".into(),
+            "bra L_MF_CHK;".into(),
             "L_MMA_EXIT:".into(),
         ]);
     } else {
@@ -6495,7 +6593,7 @@ fn build_mma_sync_attn_kernel(
                     &[
                         "%r_q_tiles_tot", "%r_qchunk", "%r_n_active", "%r_bt_len", "%r_bt_w0", "%r_bt_q",
                         "%r_bt_i", "%r_bt_any", "%r_bt_t", "%r_bt_v", "%r_bt_bal", "%r_bt_bit", "%r_bt_mask",
-                        "%r_bt_slot",
+                        "%r_bt_slot", "%r_load_stage", "%r_load_tile", "%r_in_flight", "%r_pre_left", "%r_kv_meta",
                     ],
                 ),
                 PtxRegDecl::named(PtxType::U64, &["%rd_bt_wstride", "%rd_bt_ptr", "%rd_bt_tmp", "%rd_bt_cur"]),

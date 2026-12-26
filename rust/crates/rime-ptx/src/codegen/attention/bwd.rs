@@ -125,7 +125,11 @@ pub(crate) fn hopper_bwd_two_walk_wide(
 /// Blackwell (TMEM) and Hopper TMA-reduce (`reduces_dq`) support every rotary layout; non-TMA-reduce
 /// Table-139 paths require the rotary slice to fit inside one register chunk (`rope_fits_in_regs`),
 /// letting CM02 (`R10`) fall back to two-pass `separate_dq` only for cross-part half-split cases.
-pub(super) fn single_pass_query_rope_supported(spec: &AttentionCodegenSpec, family: NvidiaIsaFamily) -> bool {
+pub(super) fn single_pass_query_rope_supported(
+    spec: &AttentionCodegenSpec,
+    family: NvidiaIsaFamily,
+    threads_per_block: u32,
+) -> bool {
     let Some(rope) = spec.surface.rope_pullback.filter(|back| back.query).map(|back| back.rope) else {
         return true;
     };
@@ -158,12 +162,7 @@ pub(super) fn single_pass_query_rope_supported(spec: &AttentionCodegenSpec, fami
             rope_fits_in_regs(spec, rope, &chunks)
         }
         NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
-            let threads = if wide_heads(spec.dtype, spec.head_cols(), spec.value_cols()) {
-                256
-            } else {
-                spec.block_q / 16 * 32
-            };
-            let grid = WarpGrid::of(spec.block_q, threads);
+            let grid = WarpGrid::of(spec.block_q, threads_per_block);
             let d_parts = grid.parts(spec.head_cols(), 8);
             rope_fits_in_regs(spec, rope, &d_parts)
         }
@@ -352,29 +351,12 @@ fn emit_turn_end_bar(body: &mut Vec<String>, spec: &AttentionCodegenSpec, tag: &
 
 /// Emits `%rd_rt_cos` and `%rd_rt_cs` (sin) pointing to token `tok` of head `bh` on `side` in the RoPE tables.
 fn emit_rope_row_ptrs(body: &mut Vec<String>, spec: &AttentionCodegenSpec, rope: surface::Rope, side: Side, (tok, bh): (&str, &str)) {
-    let half = rope.rotary_dim / 2;
-    let (seq, cos, sin) = match side {
-        Side::Query => ("%r_seq_q", "ptr_query_cos", "ptr_query_sin"),
-        Side::Key => ("%r_seq_kv", "ptr_key_cos", "ptr_key_sin"),
+    let (cos, sin) = match side {
+        Side::Query => ("ptr_query_cos", "ptr_query_sin"),
+        Side::Key => ("ptr_key_cos", "ptr_key_sin"),
     };
-    if rope.rows {
-        let batch = match spec.surface.layout {
-            AttentionLayout::Bshd => "%r_batch".to_string(),
-            AttentionLayout::Bhsd => {
-                let heads = match side {
-                    Side::Query => spec.surface.heads,
-                    Side::Key => spec.surface.heads / spec.gqa_ratio,
-                };
-                body.push(format!("div.u32 %r_rt_b, {bh}, {heads};"));
-                "%r_rt_b".to_string()
-            }
-        };
-        body.push(format!("mad.lo.u32 %r_rt_t, {batch}, {seq}, {tok};"));
-    } else {
-        body.push(format!("mov.u32 %r_rt_t, {tok};"));
-    }
+    surface::emit_rope_row_byte_offset(body, spec, rope, side, (tok, bh), ("%rd_rt_cs", "%rd_rt_ptr", "%r_rt_b"));
     body.extend([
-        format!("mul.wide.u32 %rd_rt_cs, %r_rt_t, {};", 4 * half),
         format!("ld.param.u64 %rd_rt_ptr, [{cos}];"),
         "cvta.to.global.u64 %rd_rt_ptr, %rd_rt_ptr;".into(),
         "add.u64 %rd_rt_cos, %rd_rt_cs, %rd_rt_ptr;".into(),
@@ -2561,6 +2543,8 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                     ]);
                 }
             }
+            // Zero out Layout F inactive lanes (`16..31` when `block_q=64`) and OOB query lanes before CTA max.
+            body.push("selp.f32 %f_ds_max, %f_ds_max, 0f00000000, %p_load_q;".into());
             body.push(format!("add.u32 %r_ds_w, %r_smem32, {slots_off};"));
             emit_f16_ds_reduce_and_grow(
                 &mut body,
@@ -2616,6 +2600,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 }
             }
             if f16_ds && keep_p_regs {
+                body.push("selp.f32 %f_ds_max, %f_ds_max, 0f00000000, %p_load_q;".into());
                 body.push(format!("add.u32 %r_ds_w, %r_smem32, {slots_off};"));
                 emit_f16_ds_reduce_and_grow(
                     &mut body,
@@ -2690,6 +2675,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 ]);
             }
         }
+        body.push("selp.f32 %f_ds_max, %f_ds_max, 0f00000000, %p_load_q;".into());
         body.push(format!("add.u32 %r_ds_w, %r_smem32, {slots_off};"));
         emit_f16_ds_reduce_and_grow(
             &mut body,
@@ -3464,6 +3450,7 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
                     ]);
                 }
             }
+            body.push("selp.f32 %f_ds_max, %f_ds_max, 0f00000000, %p_load_q;".into());
             body.push(format!("add.u32 %r_ds_w, %r_smem32, {slots_off};"));
             emit_f16_ds_reduce_and_grow(
                 body,
@@ -4525,23 +4512,7 @@ fn emit_staged_grads_bar(
             // The chunk's first pair, and its token's row of the tables (of its batch row where they have rows).
             format!("sub.u32 %r_go_c, %r_go_j, {lead_lo};"),
         ]);
-        if rope.rows {
-            let batch = match spec.surface.layout {
-                AttentionLayout::Bshd => "%r_batch".to_string(),
-                AttentionLayout::Bhsd => {
-                    let heads = match side {
-                        Side::Query => spec.surface.heads,
-                        Side::Key => spec.surface.heads / spec.gqa_ratio,
-                    };
-                    body.push(format!("div.u32 %r_rt_b, {bh}, {heads};"));
-                    "%r_rt_b".to_string()
-                }
-            };
-            body.push(format!("mad.lo.u32 %r_go_t, {batch}, {seq}, %r_go_tok;"));
-        } else {
-            body.push("mov.u32 %r_go_t, %r_go_tok;".into());
-        }
-        body.push(format!("mul.lo.u32 %r_go_t, %r_go_t, {half};"));
+        surface::emit_rope_row_byte_offset(body, spec, rope, side, ("%r_go_tok", bh), ("%rd_go_cs", "%rd_go_ptr", "%r_go_t"));
         let (a, b, c, sn) = (
             "{%f_go_a0, %f_go_a1, %f_go_a2, %f_go_a3}",
             "{%f_go_b0, %f_go_b1, %f_go_b2, %f_go_b3}",
@@ -4553,12 +4524,11 @@ fn emit_staged_grads_bar(
             // Four columns are two pairs side by side, from pair `2c` on.
             body.extend([
                 "shl.b32 %r_go_c, %r_go_c, 1;".into(),
-                "add.u32 %r_go_t, %r_go_t, %r_go_c;".into(),
-                "mul.wide.u32 %rd_go_ptr, %r_go_t, 4;".into(),
-                "add.u64 %rd_go_ptr, %rd_go_ptr, %rd_go_cos;".into(),
+                "mul.wide.u32 %rd_go_ptr, %r_go_c, 4;".into(),
+                "add.u64 %rd_go_cs, %rd_go_cs, %rd_go_ptr;".into(),
+                "add.u64 %rd_go_ptr, %rd_go_cs, %rd_go_cos;".into(),
                 "ld.global.v2.f32 {%f_go_c0, %f_go_c1}, [%rd_go_ptr];".into(),
-                "mul.wide.u32 %rd_go_ptr, %r_go_t, 4;".into(),
-                "add.u64 %rd_go_ptr, %rd_go_ptr, %rd_go_sin;".into(),
+                "add.u64 %rd_go_ptr, %rd_go_cs, %rd_go_sin;".into(),
                 "ld.global.v2.f32 {%f_go_s0, %f_go_s1}, [%rd_go_ptr];".into(),
                 // The chunk's columns: `start + 2c` on.
                 format!("mad.lo.u32 %r_go_c, %r_go_c, 8, {};", 4 * start),
@@ -4573,12 +4543,11 @@ fn emit_staged_grads_bar(
             // Four pairs from pair `4c` on: columns `start + 4c` and `half` past them.
             body.extend([
                 "shl.b32 %r_go_c, %r_go_c, 2;".into(),
-                "add.u32 %r_go_t, %r_go_t, %r_go_c;".into(),
-                "mul.wide.u32 %rd_go_ptr, %r_go_t, 4;".into(),
-                "add.u64 %rd_go_ptr, %rd_go_ptr, %rd_go_cos;".into(),
+                "mul.wide.u32 %rd_go_ptr, %r_go_c, 4;".into(),
+                "add.u64 %rd_go_cs, %rd_go_cs, %rd_go_ptr;".into(),
+                "add.u64 %rd_go_ptr, %rd_go_cs, %rd_go_cos;".into(),
                 format!("ld.global.v4.f32 {c}, [%rd_go_ptr];"),
-                "mul.wide.u32 %rd_go_ptr, %r_go_t, 4;".into(),
-                "add.u64 %rd_go_ptr, %rd_go_ptr, %rd_go_sin;".into(),
+                "add.u64 %rd_go_ptr, %rd_go_cs, %rd_go_sin;".into(),
                 format!("ld.global.v4.f32 {sn}, [%rd_go_ptr];"),
                 format!("mad.lo.u32 %r_go_c, %r_go_c, 4, {};", 4 * start),
                 "add.u32 %r_go_t, %r_go_srow, %r_go_c;".into(),
@@ -4634,7 +4603,7 @@ fn staged_grad_registers() -> Vec<PtxRegDecl> {
             PtxType::U32,
             &["%r_go_stage", "%r_go_row0", "%r_go_row1", "%r_go_i", "%r_go_row", "%r_go_j", "%r_go_tok", "%r_go_srow", "%r_go_c", "%r_go_t"],
         ),
-        PtxRegDecl::named(PtxType::U64, &["%rd_go_row", "%rd_go_ptr", "%rd_go_cos", "%rd_go_sin"]),
+        PtxRegDecl::named(PtxType::U64, &["%rd_go_row", "%rd_go_ptr", "%rd_go_cs", "%rd_go_cos", "%rd_go_sin"]),
         PtxRegDecl::named(PtxType::F32, &["%f_go_x", "%f_go_y"]),
         PtxRegDecl::bank(PtxType::F32, "%f_go_a", 4),
         PtxRegDecl::bank(PtxType::F32, "%f_go_b", 4),
@@ -4786,21 +4755,9 @@ fn emit_two_row_fused_rope_write(
                 emit_store_group(body, g, row_off);
             }
         }
-        // 2. Rotate and immediately write each rotary group/pair using a single row byte offset `%rd_rt_cs`.
+        // 2. Rotate and immediately write each rotary group/pair using a single 64-bit row byte offset `%rd_rt_cs`.
         if overlaps {
-            if rope.rows {
-                let batch = match spec.surface.layout {
-                    AttentionLayout::Bshd => "%r_batch".to_string(),
-                    AttentionLayout::Bhsd => {
-                        body.push(format!("div.u32 %r_rt_b, {bh_reg}, {bhsd_heads};"));
-                        "%r_rt_b".to_string()
-                    }
-                };
-                body.push(format!("mad.lo.u32 %r_rt_t, {batch}, {seq_reg}, %r_row_cur;"));
-            } else {
-                body.push("mov.u32 %r_rt_t, %r_row_cur;".into());
-            }
-            body.push(format!("mul.wide.u32 %rd_rt_cs, %r_rt_t, {};", 4 * half));
+            surface::emit_rope_row_byte_offset(body, spec, rope, side, ("%r_row_cur", bh_reg), ("%rd_rt_cs", "%rd_rt_ptr", "%r_rt_b"));
             if rope.interleaved {
                 body.push("shl.b32 %r_rt_a, %r_col_lane, 2;".into());
                 for g in (0..d_groups).take_while(|g| first + g * 8 < width) {
@@ -4954,22 +4911,8 @@ fn emit_smem_swizzled_dq_rope_in_place(
         "setp.ge.u32 %p_rt, %r_rt_tok, %r_seq_q;".into(),
         format!("@%p_rt bra L_DQ_RT_NEXT_{tag};"),
     ]);
-    if rope.rows {
-        let batch = match spec.surface.layout {
-            AttentionLayout::Bshd => "%r_batch".to_string(),
-            AttentionLayout::Bhsd => {
-                body.push(format!("div.u32 %r_rt_b, %r_bid_bh, {};", spec.surface.heads));
-                "%r_rt_b".to_string()
-            }
-        };
-        body.push(format!("mad.lo.u32 %r_rt_t, {batch}, %r_seq_q, %r_rt_tok;"));
-    } else {
-        body.push("mov.u32 %r_rt_t, %r_rt_tok;".into());
-    }
-    body.extend([
-        format!("mul.lo.u32 %r_rt_t, %r_rt_t, {half};"),
-        format!("mul.lo.u32 %r_rt_a, %r_rt_r, {span};"),
-    ]);
+    surface::emit_rope_row_byte_offset(body, spec, rope, Side::Query, ("%r_rt_tok", "%r_bid_bh"), ("%rd_rt_row", "%rd_rt_ptr", "%r_rt_b"));
+    body.push(format!("mul.lo.u32 %r_rt_a, %r_rt_r, {span};"));
     if xor_mask != 0 {
         body.extend([
             "shr.u32 %r_rt_swz, %r_rt_a, 3;".into(),
@@ -4979,9 +4922,8 @@ fn emit_smem_swizzled_dq_rope_in_place(
     body.push(format!("add.u32 %r_rt_a, %r_rt_a, {dq_stage_base};"));
     if rope.interleaved {
         body.extend([
-            "shl.b32 %r_rt_bc, %r_rt_j, 1;".into(),
-            "add.u32 %r_rt_t, %r_rt_t, %r_rt_bc;".into(),
-            "mul.wide.u32 %rd_rt_ptr, %r_rt_t, 4;".into(),
+            "mul.wide.u32 %rd_rt_ptr, %r_rt_j, 8;".into(),
+            "add.u64 %rd_rt_ptr, %rd_rt_row, %rd_rt_ptr;".into(),
             "add.u64 %rd_rt_a, %rd_rt_cos, %rd_rt_ptr;".into(),
             "ld.global.v2.f32 {%f_rt_c0, %f_rt_c1}, [%rd_rt_a];".into(),
             "add.u64 %rd_rt_a, %rd_rt_cs, %rd_rt_ptr;".into(),
@@ -4995,9 +4937,8 @@ fn emit_smem_swizzled_dq_rope_in_place(
         body.push("st.shared.v4.f32 [%r_rt_addr_a], {%f_rt_a0, %f_rt_a1, %f_rt_a2, %f_rt_a3};".into());
     } else {
         body.extend([
-            "shl.b32 %r_rt_bc, %r_rt_j, 2;".into(),
-            "add.u32 %r_rt_t, %r_rt_t, %r_rt_bc;".into(),
-            "mul.wide.u32 %rd_rt_ptr, %r_rt_t, 4;".into(),
+            "mul.wide.u32 %rd_rt_ptr, %r_rt_j, 16;".into(),
+            "add.u64 %rd_rt_ptr, %rd_rt_row, %rd_rt_ptr;".into(),
             "add.u64 %rd_rt_a, %rd_rt_cos, %rd_rt_ptr;".into(),
             "ld.global.v4.f32 {%f_rt_c0, %f_rt_c1, %f_rt_c2, %f_rt_c3}, [%rd_rt_a];".into(),
             "add.u64 %rd_rt_a, %rd_rt_cs, %rd_rt_ptr;".into(),

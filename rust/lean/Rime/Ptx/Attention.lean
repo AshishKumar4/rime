@@ -4470,6 +4470,8 @@ private theorem plan_decode_forward_spec
   have hnot_dm : req.kind ≠ .DecodeMerge := by rcases hkind with h | h <;> simp [h]
   have hx : codegen.attention.plan.CUDA_MAX_GRID_X.val = 2147483647 := by
     simp [codegen.attention.plan.CUDA_MAX_GRID_X]
+  have hyz_top : codegen.attention.plan.CUDA_MAX_GRID_YZ.val = 65535 := by
+    simp [codegen.attention.plan.CUDA_MAX_GRID_YZ]
   have hk :
       (match req.kind with
        | .PrefillForward => ok (codegen.attention.plan.AttentionScheduleKind.PrefillForward, false)
@@ -4548,15 +4550,34 @@ private theorem plan_decode_forward_spec
         simp only [WP.spec_ok, this, ↓reduceIte]
     intro heads hheads
     have hheads_pos : 1 ≤ heads.val := by rw [hheads]; split <;> omega
-    split
-    · exact (WP.spec_ok _).mpr trivial
-    rename_i hbatch
-    have hbatch_le : req.batch.val ≤ 2147483647 := by
-      have : req.batch.val ≤ codegen.attention.plan.CUDA_MAX_GRID_X.val := by scalar_tac
-      omega
     simp only [lift, bind_ok]
+    apply WP.spec_bind (Pₘ := fun (b : Bool) => b = true → req.batch.val ≤ 2147483647)
+    · split
+      · refine (WP.spec_ok _).mpr (fun hb => ?_)
+        have : req.batch.val ≤ codegen.attention.plan.CUDA_MAX_GRID_YZ.val := by scalar_tac
+        omega
+      · exact (WP.spec_ok _).mpr (fun h => by cases h)
+    intro fits_natural hnat
+    apply WP.spec_bind (Pₘ := fun (b : Bool) => b = true → req.batch.val ≤ 2147483647)
+    · split
+      · simp only [lift, bind_ok]
+        refine (WP.spec_ok _).mpr (fun _ => ?_)
+        have : req.batch.val ≤ codegen.attention.plan.CUDA_MAX_GRID_X.val := by scalar_tac
+        omega
+      · exact (WP.spec_ok _).mpr (fun h => by cases h)
+    intro fits_swapped hsw
+    apply WP.spec_bind (Pₘ := fun (b : Bool) => b = true → req.batch.val ≤ 2147483647)
+    · split
+      · rename_i hn
+        exact (WP.spec_ok _).mpr (fun _ => hnat hn)
+      · exact (WP.spec_ok _).mpr hsw
+    intro fits_grid hgrid
     split
     · exact (WP.spec_ok _).mpr trivial
+    rename_i hfits
+    have hbatch_le : req.batch.val ≤ 2147483647 := by
+      apply hgrid
+      cases hfg : fits_grid <;> simp_all
     split
     · exact (WP.spec_ok _).mpr trivial
     -- Each part of the value head (`value_parts`) is a CTA of its own beside the heads of every split.
