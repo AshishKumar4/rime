@@ -385,7 +385,26 @@ impl Stage4RecurrencePlan {
         self.kind.composite_name()
     }
 
+    fn chunk_spec(&self) -> ChunkRecurrenceBwdSpec {
+        ChunkRecurrenceBwdSpec {
+            target_sm: self.target_sm,
+            io_dtype: self.io_dtype,
+            requested_key_heads: self.key_heads,
+            requested_chunks: self.chunks,
+            reads: self.reads,
+            slots: self.slots,
+            gated: self.gated,
+            readout: self.readout,
+            wide: self.wide,
+            own: self.own,
+            req: self.to_plan_request(),
+        }
+    }
+
     fn validate_self(&self) -> Result<(), String> {
+        if !self.chunk_spec().slots_taken() {
+            return Err(format!("invalid state slots for {:?}", self.kind));
+        }
         if !f32::from_bits(self.query_scale_bits).is_finite() {
             return Err("query scale must be finite".into());
         }
@@ -714,55 +733,12 @@ impl Stage4RecurrencePlan {
                     has_active: false,
                 })
             }
-            Stage4RecurrenceKind::ChunkBwdDqDh => {
-                Stage4RecurrenceSpec::ChunkBwdDqDh(ChunkRecurrenceBwdSpec {
-                    target_sm: self.target_sm,
-                    io_dtype: self.io_dtype,
-                    requested_key_heads: self.key_heads,
-                    requested_chunks: self.chunks,
-                    reads: self.reads,
-                    slots: self.slots,
-                    gated: self.gated,
-                    readout: self.readout,
-                    wide: self.wide,
-                    own: self.own,
-                    req,
-                })
-            }
-            Stage4RecurrenceKind::ChunkBwdWyKey => {
-                Stage4RecurrenceSpec::ChunkBwdWyKey(ChunkRecurrenceBwdSpec {
-                    target_sm: self.target_sm,
-                    io_dtype: self.io_dtype,
-                    requested_key_heads: self.key_heads,
-                    requested_chunks: self.chunks,
-                    reads: self.reads,
-                    slots: self.slots,
-                    gated: self.gated,
-                    readout: self.readout,
-                    wide: self.wide,
-                    own: self.own,
-                    req,
-                })
-            }
+            Stage4RecurrenceKind::ChunkBwdDqDh => Stage4RecurrenceSpec::ChunkBwdDqDh(self.chunk_spec()),
+            Stage4RecurrenceKind::ChunkBwdWyKey => Stage4RecurrenceSpec::ChunkBwdWyKey(self.chunk_spec()),
             Stage4RecurrenceKind::ChunkFwdWu
             | Stage4RecurrenceKind::ChunkFwdH
             | Stage4RecurrenceKind::ChunkFwdO
-            | Stage4RecurrenceKind::ChunkWuBwd => {
-                let chunked = ChunkRecurrenceBwdSpec {
-                    target_sm: self.target_sm,
-                    io_dtype: self.io_dtype,
-                    requested_key_heads: self.key_heads,
-                    requested_chunks: self.chunks,
-                    reads: self.reads,
-                    slots: self.slots,
-                    gated: self.gated,
-                    readout: self.readout,
-                    wide: self.wide,
-                    own: self.own,
-                    req,
-                };
-                Stage4RecurrenceSpec::ChunkFwd(self.kind, chunked)
-            }
+            | Stage4RecurrenceKind::ChunkWuBwd => Stage4RecurrenceSpec::ChunkFwd(self.kind, self.chunk_spec()),
             Stage4RecurrenceKind::DepthwiseConv1dFwd => Stage4RecurrenceSpec::Conv1dFwd(self.conv_spec()),
             Stage4RecurrenceKind::DepthwiseConv1dBwd => {
                 return Err(EmitError::Internal("a conv backward is two launches (`plan_conv_backward`)".into()));
@@ -1044,7 +1020,14 @@ impl Stage4RecurrencePlan {
         let (slots, gated) = if kind.chunked() {
             let (given, held, entries) = (cur.read_u32()?, cur.read_u32()?, cur.read_u32()?);
             let flags = cur.read_flags_u8(3, "chunk state")?;
-            let turns = if flags & 4 == 0 { 0 } else { cur.read_u32()? };
+            let turns = if flags & 4 == 0 {
+                0
+            } else {
+                match cur.read_u32()? {
+                    0 => return Err(XlaError::Wire("empty slot rotation in a chunked plan".into())),
+                    pairs => pairs,
+                }
+            };
             (ChunkSlots { given, held, entries, turns, independent: flags & 2 != 0 }, flags & 1 != 0)
         } else {
             (ChunkSlots::NONE, false)
@@ -3181,6 +3164,17 @@ mod tests {
             assert_eq!(decoded.encode().unwrap(), plan.backend_config);
             assert_eq!(decoded.slots, ChunkSlots { entries: 2, turns: (d / 4) as u32, ..ChunkSlots::of(2, 1) });
             compile_planned(&req, &plan);
+
+            // The optional pair count precedes readout, ranks, wide and own.
+            let end = plan.backend_config.len() - 7;
+            for pairs in [0u32, decoded.key_dim / 2 + 1] {
+                let mut wire = plan.backend_config.clone();
+                wire[end - 4..end].copy_from_slice(&pairs.to_le_bytes());
+                assert!(Stage4RecurrencePlan::decode(&wire).is_err());
+            }
+            let mut no_slots = decoded;
+            no_slots.slots = ChunkSlots { turns: 1, ..ChunkSlots::NONE };
+            assert!(no_slots.encode().is_err());
         }
         // The output launch reads each readout (`ChunkReadout`), before the update and apart from each group of
         // two tokens' writes; the states' launch reads after the update alone.
