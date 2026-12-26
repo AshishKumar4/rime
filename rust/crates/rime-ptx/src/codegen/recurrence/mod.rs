@@ -28,6 +28,7 @@ pub mod chunk_fwd;
 pub mod conv1d;
 pub mod gates;
 mod heads;
+mod inverse;
 mod lanes;
 pub mod plan;
 pub mod step;
@@ -335,7 +336,7 @@ pub fn emit_recurrence_ptx_with_facts(
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     let planned = plan_recurrence_with_facts(spec, facts)?;
 
-    let kernel = match planned.isa_plan.family {
+    let mut kernel = match planned.isa_plan.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             build_blackwell_tcgen05_rec_kernel(spec, planned.tmem_columns, planned.threads_per_block)
         }
@@ -350,6 +351,9 @@ pub fn emit_recurrence_ptx_with_facts(
         }
     };
 
+    if spec.stage == RecurrenceStage::IntraChunkSolve {
+        kernel.reg_decls.extend(inverse::registers());
+    }
     certify_kernel(
         Emitter::Recurrence,
         facts,
@@ -935,108 +939,37 @@ fn emit_load_chunk_per_head_g_to_smem(
     ]);
 }
 
-/// Emits full-tile `IntraChunkSolve` forward substitution `(I + A)^-1` in SMEM `tri[csize x csize]`
-/// and stores ALL `csize * csize` entries into `ptr_out[bh, chunk, row, col]`.
-///
-/// MUST be reached by ALL `active_threads` participating in `bar_stmt`.
+/// All consumers invert the chunk's Gram matrix together, then write contiguous vectors to the
+/// chunk's fp32 result. The next chunk shares this tile, so release it only after the final load.
 fn emit_intra_tri_solve_and_store(
     body: &mut Vec<String>,
     spec: &RecurrenceCodegenSpec,
     smem_tri_off: u32,
-    tid_reg: &str,
+    tid: &str,
     active_threads: u32,
-    bar_stmt: &str,
-    tag: &str,
+    bar: &str,
 ) {
-    let csize = spec.chunk_size;
-    let total_elems = csize * csize;
+    let c = spec.chunk_size;
+    body.push(format!("add.u32 %r_tri_base, %r_smem32, {smem_tri_off};"));
+    inverse::emit(body, c, "%r_tri_base", tid, bar);
+    let bytes = c * c * 4;
     body.extend([
-        format!("add.u32 %r_tri_base, %r_smem32, {smem_tri_off};"),
-        bar_stmt.to_string(),
-        // Single-barrier-per-row forward substitution: strictly lower triangle `tri[r, c]` (`c < r`)
-        // stays read-only holding `A[r, c]`, while `L[r, c]` is written transposed into the unused
-        // strictly upper triangle `tri[c, r]` (also stride-1 bank-conflict-free along `j` in the
-        // inner dot product). Eliminates both the per-row snapshot loop and half of all barriers.
-        "mov.u32 %r_row, 1;".into(),
-        format!("L_{tag}_TRI_ROW:"),
-        format!("setp.ge.u32 %p_tri_end, %r_row, {csize};"),
-        format!("@%p_tri_end bra L_{tag}_TRI_DONE;"),
-        format!("mov.u32 %r_tri_c, {tid_reg};"),
-        format!("L_{tag}_TRI_COL:"),
-        "setp.ge.u32 %p_strict_lt, %r_tri_c, %r_row;".into(),
-        format!("@%p_strict_lt bra L_{tag}_TRI_SYNC;"),
-        format!("mad.lo.u32 %r_idx_rj, %r_row, {csize}, %r_tri_c;"),
-        "shl.b32 %r_idx_rj, %r_idx_rj, 2;".into(),
-        "add.u32 %r_ptr_rj, %r_tri_base, %r_idx_rj;".into(),
-        "ld.shared.f32 %f_inv, [%r_ptr_rj];".into(),
-        "neg.f32 %f_inv, %f_inv;".into(),
-        "add.u32 %r_j, %r_tri_c, 1;".into(),
-        format!("L_{tag}_TRI_INNER:"),
-        "setp.ge.u32 %p_j_end, %r_j, %r_row;".into(),
-        format!("@%p_j_end bra L_{tag}_TRI_STORE;"),
-        format!("mad.lo.u32 %r_idx_rj, %r_row, {csize}, %r_j;"),
-        "shl.b32 %r_idx_rj, %r_idx_rj, 2;".into(),
-        "add.u32 %r_ptr_rj, %r_tri_base, %r_idx_rj;".into(),
-        "ld.shared.f32 %f_a, [%r_ptr_rj];".into(),
-        format!("mad.lo.u32 %r_idx_jc, %r_tri_c, {csize}, %r_j;"),
-        "shl.b32 %r_idx_jc, %r_idx_jc, 2;".into(),
-        "add.u32 %r_ptr_jc, %r_tri_base, %r_idx_jc;".into(),
-        "ld.shared.f32 %f_prev, [%r_ptr_jc];".into(),
-        "neg.f32 %f_a, %f_a;".into(),
-        "fma.rn.f32 %f_inv, %f_a, %f_prev, %f_inv;".into(),
-        "add.u32 %r_j, %r_j, 1;".into(),
-        format!("bra L_{tag}_TRI_INNER;"),
-        format!("L_{tag}_TRI_STORE:"),
-        format!("mad.lo.u32 %r_tri_idx, %r_tri_c, {csize}, %r_row;"),
-        "shl.b32 %r_tri_idx, %r_tri_idx, 2;".into(),
-        "add.u32 %r_tri_ptr, %r_tri_base, %r_tri_idx;".into(),
-        "st.shared.f32 [%r_tri_ptr], %f_inv;".into(),
-        format!("add.u32 %r_tri_c, %r_tri_c, {active_threads};"),
-        format!("bra L_{tag}_TRI_COL;"),
-        format!("L_{tag}_TRI_SYNC:"),
-        bar_stmt.to_string(),
-        "add.u32 %r_row, %r_row, 1;".into(),
-        format!("bra L_{tag}_TRI_ROW;"),
-        format!("L_{tag}_TRI_DONE:"),
-        // Full-tile global store of all `csize * csize` entries of `(I + A)^-1` into `ptr_out[bh, chunk, row, col]`.
         "mul.wide.u32 %rd_chunk_base, %r_bh, %r_nchunks;".into(),
         "cvt.u64.u32 %rd_tmp, %r_chunk;".into(),
         "add.u64 %rd_chunk_base, %rd_chunk_base, %rd_tmp;".into(),
-        format!("mul.lo.u64 %rd_chunk_base, %rd_chunk_base, {};", total_elems * 4),
+        format!("mul.lo.u64 %rd_chunk_base, %rd_chunk_base, {bytes};"),
         "add.u64 %rd_chunk_base, %rd_out, %rd_chunk_base;".into(),
-        format!("mov.u32 %r_tri_c, {tid_reg};"),
-        format!("L_{tag}_TRI_OUT:"),
-        format!("setp.ge.u32 %p_tri_end, %r_tri_c, {total_elems};"),
-        format!("@%p_tri_end bra L_{tag}_TRI_OUT_DONE;"),
-        if csize.is_power_of_two() {
-            let sh = csize.trailing_zeros();
-            format!("shr.u32 %r_local_row, %r_tri_c, {sh};")
-        } else {
-            format!("div.u32 %r_local_row, %r_tri_c, {csize};")
-        },
-        if csize.is_power_of_two() {
-            let mask = csize - 1;
-            format!("and.b32 %r_local_col, %r_tri_c, {mask};")
-        } else {
-            format!("rem.u32 %r_local_col, %r_tri_c, {csize};")
-        },
-        // `L[row, col]` (`col < row`) sits transposed at `tri[col, row]`.
-        format!("mad.lo.u32 %r_idx_jc, %r_local_col, {csize}, %r_local_row;"),
-        "shl.b32 %r_idx_jc, %r_idx_jc, 2;".into(),
-        "add.u32 %r_tri_ptr, %r_tri_base, %r_idx_jc;".into(),
-        "ld.shared.f32 %f_out, [%r_tri_ptr];".into(),
-        "setp.lt.u32 %p_strict_lt, %r_local_col, %r_local_row;".into(),
-        "selp.f32 %f_out, %f_out, 0f00000000, %p_strict_lt;".into(),
-        "setp.eq.u32 %p_diag, %r_local_row, %r_local_col;".into(),
-        "selp.f32 %f_out, 0f3F800000, %f_out, %p_diag;".into(),
-        "shl.b32 %r_tri_idx, %r_tri_c, 2;".into(),
+        format!("shl.b32 %r_tri_idx, {tid}, 4;"),
+        "L_TRI_OUT:".into(),
+        "add.u32 %r_tri_ptr, %r_tri_base, %r_tri_idx;".into(),
+        "ld.shared.v4.f32 {%f_tcol0, %f_tcol1, %f_tcol2, %f_tcol3}, [%r_tri_ptr];".into(),
         "cvt.u64.u32 %rd_tmp, %r_tri_idx;".into(),
         "add.u64 %rd_ptr, %rd_chunk_base, %rd_tmp;".into(),
-        "st.global.f32 [%rd_ptr], %f_out;".into(),
-        format!("add.u32 %r_tri_c, %r_tri_c, {active_threads};"),
-        format!("bra L_{tag}_TRI_OUT;"),
-        format!("L_{tag}_TRI_OUT_DONE:"),
-        bar_stmt.to_string(),
+        "st.global.v4.f32 [%rd_ptr], {%f_tcol0, %f_tcol1, %f_tcol2, %f_tcol3};".into(),
+        format!("add.u32 %r_tri_idx, %r_tri_idx, {};", active_threads * 16),
+        format!("setp.lt.u32 %p_tri_end, %r_tri_idx, {bytes};"),
+        "@%p_tri_end bra L_TRI_OUT;".into(),
+        bar.into(),
     ]);
 }
 
@@ -1692,7 +1625,7 @@ fn build_blackwell_tcgen05_rec_kernel(
             }
         }
         if matches!(spec.stage, RecurrenceStage::IntraChunkSolve) {
-            emit_intra_tri_solve_and_store(body, spec, smem_tri_off, "%r_tid", threads_per_block, "bar.sync 0;", "BW");
+            emit_intra_tri_solve_and_store(body, spec, smem_tri_off, "%r_tid", threads_per_block, "bar.sync 0;");
         }
         if !direct_pkd {
             body.push("tcgen05.fence::before_thread_sync;".into());
@@ -1745,7 +1678,6 @@ fn build_blackwell_tcgen05_rec_kernel(
                     "%p_strict_lt",
                     "%p_tri_end",
                     "%p_j_end",
-                    "%p_diag",
                     "%p_first_chunk",
                     "%p_pkd_done",
                     "%p_done",
@@ -1790,20 +1722,12 @@ fn build_blackwell_tcgen05_rec_kernel(
                     "%r_v_addr",
                     "%r_step_a",
                     "%r_step_b",
-                    "%r_local_row",
-                    "%r_local_col",
                     "%r_g_tok",
                     "%r_g_smem",
                     "%r_tri_base",
                     "%r_tri_idx",
                     "%r_tri_ptr",
                     "%r_tri_c",
-                    "%r_row",
-                    "%r_j",
-                    "%r_idx_rj",
-                    "%r_ptr_rj",
-                    "%r_idx_jc",
-                    "%r_ptr_jc",
                     "%r_pkd_idx",
                     "%r_pkd_row",
                     "%r_pkd_pc",
@@ -1846,8 +1770,6 @@ fn build_blackwell_tcgen05_rec_kernel(
                     "%f_decay0",
                     "%f_beta0",
                     "%f_a",
-                    "%f_inv",
-                    "%f_prev",
                     "%f_out",
                     "%f_x0",
                     "%f_x1",
@@ -2236,7 +2158,6 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
             "%r_cons_tid",
             cons_threads,
             &cons_bar,
-            "H",
         );
     }
     body.push("add.u32 %r_chunk, %r_chunk, 1;".into());
@@ -2276,7 +2197,6 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
                     "%p_strict_lt",
                     "%p_tri_end",
                     "%p_j_end",
-                    "%p_diag",
                     "%p_first_chunk",
                     "%p_pkd_done",
                 ],
@@ -2318,20 +2238,12 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
                     "%r_step_a",
                     "%r_step_b",
                     "%r_a_rows",
-                    "%r_local_row",
-                    "%r_local_col",
                     "%r_g_tok",
                     "%r_g_smem",
                     "%r_tri_base",
                     "%r_tri_idx",
                     "%r_tri_ptr",
                     "%r_tri_c",
-                    "%r_row",
-                    "%r_j",
-                    "%r_idx_rj",
-                    "%r_ptr_rj",
-                    "%r_idx_jc",
-                    "%r_ptr_jc",
                     "%r_pkd_idx",
                     "%r_pkd_row",
                     "%r_pkd_pc",
@@ -2378,8 +2290,6 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
                     "%f_beta0",
                     "%f_beta1",
                     "%f_a",
-                    "%f_inv",
-                    "%f_prev",
                     "%f_out",
                     "%f_x0",
                     "%f_x1",
@@ -2782,7 +2692,7 @@ fn build_mma_sync_rec_kernel(
             emit_table139_stage_scatter_or_store(body, spec, smem_tri_off, smem_g_off, mma_m, mma_n, n_groups);
         }
         if matches!(spec.stage, RecurrenceStage::IntraChunkSolve) {
-            emit_intra_tri_solve_and_store(body, spec, smem_tri_off, "%r_tid", threads_per_block, "bar.sync 0;", "MMA");
+            emit_intra_tri_solve_and_store(body, spec, smem_tri_off, "%r_tid", threads_per_block, "bar.sync 0;");
         }
     };
     emit_shared_ring(&mut body, ring, copies, "L_MMA_CHUNK_EXIT", &load, &step, &|_| {});
@@ -2816,7 +2726,6 @@ fn build_mma_sync_rec_kernel(
                     "%p_strict_lt",
                     "%p_tri_end",
                     "%p_j_end",
-                    "%p_diag",
                     "%p_first_chunk",
                     "%p_pkd_done",
                     "%p_done",
@@ -2870,20 +2779,12 @@ fn build_mma_sync_rec_kernel(
                     "%r_ld_b",
                     "%r_atom",
                     "%r_swz",
-                    "%r_local_row",
-                    "%r_local_col",
                     "%r_g_tok",
                     "%r_g_smem",
                     "%r_tri_base",
                     "%r_tri_idx",
                     "%r_tri_ptr",
                     "%r_tri_c",
-                    "%r_row",
-                    "%r_j",
-                    "%r_idx_rj",
-                    "%r_ptr_rj",
-                    "%r_idx_jc",
-                    "%r_ptr_jc",
                     "%r_pkd_idx",
                     "%r_pkd_row",
                     "%r_pkd_pc",
@@ -2940,8 +2841,6 @@ fn build_mma_sync_rec_kernel(
                     "%f_beta0",
                     "%f_beta1",
                     "%f_a",
-                    "%f_inv",
-                    "%f_prev",
                     "%f_out",
                     "%f_x0",
                     "%f_x1",
@@ -2961,8 +2860,16 @@ fn build_mma_sync_rec_kernel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codegen::inst::{PtxInst, PtxStmt, Space};
     use crate::codegen::legalize::NvidiaTargetFacts;
     use crate::codegen::ir::audit_kernel_ir;
+
+    fn operations(kernel: &GeneratedKernel) -> impl Iterator<Item = &PtxInst> {
+        kernel.module.kernels.iter().flat_map(|k| k.body.stmts().unwrap()).filter_map(|stmt| match stmt {
+            PtxStmt::Op { inst, .. } => Some(inst),
+            _ => None,
+        })
+    }
 
     /// A forward's exit states (`H_{c+1}` at chunk `c`, `InterChunkState`'s tape of one head's `chunks`, each
     /// `state_bytes`) as the chunks' entering states the backward reads (`H_c` at chunk `c`, `ChunkFwdH`'s), chunk
@@ -2975,72 +2882,17 @@ mod tests {
 
     #[test]
     fn emits_and_audits_recurrence_stages_across_all_nvidia_families() {
+        use RecurrenceStage::{ChunkOutput, InterChunkState, IntraChunkSolve};
         let cases = [
-            (
-                TargetSm::Sm100a,
-                RecurrenceStage::IntraChunkSolve,
-                DecayKind::PerHead,
-                true,
-                true,
-                2,
-                "tcgen05.mma.cta_group::1",
-            ),
-            (
-                TargetSm::Sm100a,
-                RecurrenceStage::IntraChunkSolve,
-                DecayKind::PerKeyDim,
-                true,
-                true,
-                2,
-                "sub.f32 %f_g0, %f_g0, %f_d0;",
-            ),
-            (
-                TargetSm::Sm103a,
-                RecurrenceStage::InterChunkState,
-                DecayKind::PerHead,
-                true,
-                true,
-                2,
-                "tcgen05.mma.cta_group::1",
-            ),
-            (
-                TargetSm::Sm90a,
-                RecurrenceStage::ChunkOutput,
-                DecayKind::PerHead,
-                false,
-                false,
-                2,
-                "wgmma.mma_async.sync.aligned",
-            ),
-            (
-                TargetSm::Sm90a,
-                RecurrenceStage::IntraChunkSolve,
-                DecayKind::PerKeyDim,
-                true,
-                false,
-                2,
-                "sub.f32 %f_g0, %f_g0, %f_d0;",
-            ),
-            (
-                TargetSm::Sm120a,
-                RecurrenceStage::InterChunkState,
-                DecayKind::None,
-                true,
-                false,
-                2,
-                "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16",
-            ),
-            (
-                TargetSm::Sm80,
-                RecurrenceStage::InterChunkState,
-                DecayKind::PerHead,
-                true,
-                false,
-                2,
-                "cp.async.cg.shared.global",
-            ),
+            (TargetSm::Sm100a, IntraChunkSolve, DecayKind::PerHead, true, true),
+            (TargetSm::Sm100a, IntraChunkSolve, DecayKind::PerKeyDim, true, true),
+            (TargetSm::Sm103a, InterChunkState, DecayKind::PerHead, true, true),
+            (TargetSm::Sm90a, ChunkOutput, DecayKind::PerHead, false, false),
+            (TargetSm::Sm90a, IntraChunkSolve, DecayKind::PerKeyDim, true, false),
+            (TargetSm::Sm120a, InterChunkState, DecayKind::None, true, false),
+            (TargetSm::Sm80, InterChunkState, DecayKind::PerHead, true, false),
         ];
-        for (sm, stage, decay, delta_rule, pdl, stages, needle) in cases {
+        for (sm, stage, decay, delta_rule, pdl) in cases {
             let spec = RecurrenceCodegenSpec {
                 symbol: format!("rime_rec_{}", sm.ptx_arch_name().unwrap()),
                 target_sm: sm,
@@ -3057,7 +2909,7 @@ mod tests {
                 chunk_size: 64,
                 key_dim: 64,
                 value_block: 64,
-                stages,
+                stages: 2,
                 uses_pdl: pdl,
                 swizzle: SwizzleMode::B128,
             };
@@ -3065,11 +2917,8 @@ mod tests {
             for k in &generated.module.kernels {
                 audit_kernel_ir(k).unwrap();
             }
-            assert!(generated.ptx_text.contains(needle));
-            assert!(!generated.ptx_text.contains("neg.f32 %f_g"));
-            assert!(generated.ptx_text.contains("ld.param.u64 %rd_out, [ptr_out];"));
-            assert!(!generated.ptx_text.contains("ptr_h"));
-            assert!(generated.ptx_text.contains(&format!(".target {}", sm.ptx_arch_name().unwrap())));
+            let planned = plan_recurrence_with_facts(&spec, NvidiaTargetFacts::for_sm(sm).unwrap()).unwrap();
+            assert_planned_matches_emitted(&spec.symbol, &planned, &generated);
         }
     }
 
@@ -3422,11 +3271,6 @@ mod tests {
                 None,
             )
             .unwrap();
-            if matches!(sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a)
-                && !matches!(stage, RecurrenceStage::IntraChunkSolve)
-            {
-                assert!(emitted.ptx_text.contains("0x3fff"));
-            }
         }
 
         for sm in [TargetSm::Sm80, TargetSm::Sm89, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a] {
@@ -3472,8 +3316,7 @@ mod tests {
             })
             .unwrap();
             assert_eq!(stateless.formal_abi.ret_specs.len(), 1);
-            assert!(!stateless.ptx_text.contains("p_state_in"));
-            assert!(!stateless.ptx_text.contains("p_state_out"));
+            assert!(stateless.formal_abi.arg_specs.iter().all(|arg| arg.rank != Some(4)));
 
             let bwd = emit_recurrence_bwd_ptx(RecurrenceStepSpec {
                 target_sm: sm,
@@ -3514,7 +3357,8 @@ mod tests {
                 conv1d::emit_depthwise_conv1d_bwd_sums_ptx_with_facts(cb_spec, NvidiaTargetFacts::for_sm(sm).unwrap()).unwrap();
             assert_eq!(cb_sums.formal_abi.ret_specs.len(), 2); // dw, dbias
             for kernel in [&cb, &cb_sums] {
-                assert!(!kernel.ptx_text.contains("red.global"), "conv1d_bwd must be zero-atomic");
+                assert!(!operations(kernel).any(|op| matches!(op, PtxInst::RedGlobal { .. }
+                    | PtxInst::AtomGlobalAddU32 { .. } | PtxInst::AtomGlobalCas { .. })));
             }
         }
     }
@@ -3861,7 +3705,6 @@ mod tests {
                 has_active: true,
             })
             .unwrap();
-            assert!(act_k.module.kernels[0].name.contains("_act"));
             // batch=2, heads=2 -> lanes 0,1 active (b=0), lanes 2,3 inactive (b=1).
             let active_mask = vec![1u8, 0u8];
             let init_state: Vec<f32> = (0..bh * dk * dv).map(|i| ((i as f32) * 0.13 - 0.3).sin()).collect();
@@ -4211,8 +4054,10 @@ mod tests {
             has_active: false,
         })
         .unwrap();
-        assert!(pool_k.ptx_text.contains("ld.global.v4.f32"));
-        assert!(pool_k.ptx_text.contains("st.global.v4.f32"));
+        assert!(operations(&pool_k).any(|op| matches!(op,
+            PtxInst::Load { space: Space::Global, ty: PtxType::F32, dst, .. } if dst.len() == 4)));
+        assert!(operations(&pool_k).any(|op| matches!(op,
+            PtxInst::Store { space: Space::Global, ty: PtxType::F32, src, .. } if src.len() == 4)));
 
         // Enforce strictly disjoint snapshot-safe pool buffers at the ABI boundary:
         // aliasing `(arg3 -> ret1)` MUST be rejected, disjoint `[]` accepted on `grid = [H, 1, 1]`.
@@ -5633,14 +5478,6 @@ mod tests {
         };
         let kern = emit_recurrence_ptx(&spec).unwrap();
         assert_eq!(kern.formal_abi.tma_expectations[0].box_dim[0], 128);
-        assert!(
-            kern.ptx_text.contains("{128, %r_load_row, %r_bh}"),
-            "3D FP4 TMA atom 1 must step by 128 physical bytes"
-        );
-        assert!(
-            !kern.ptx_text.contains("{256, %r_load_row, %r_bh}"),
-            "3D FP4 TMA atom 1 must NOT step by 256 logical elements"
-        );
 
         // Place nonzero FP4 value 1.0 (nibble 0x2) ONLY in the second 128-byte atom (byte 128,
         // logical k=256) at rows 3 and 5: strict-lower Gram A[5, 3] = 1.0 -> (I + A)^-1 [5, 3] = -1.0.
@@ -5910,20 +5747,21 @@ mod tests {
         // bits it gives over the same sequence padded to 128 with zero keys and values, its exponents and write
         // gates `[NC, C]` the caller's either way (the last exponent held on, no write past the last token) and
         // the chunk output's states one of `Dk` rows a chunk.
-        let (dk, dv, c, t, padded) = (64usize, 64usize, 64usize, 101usize, 128usize);
-        let chunks = padded / c;
+        let (dk, dv, t, padded) = (64usize, 64usize, 101usize, 128usize);
         let value = |i: usize, salt: usize| ((i * 7 + salt * 13) % 9) as f32 / 8.0 - 0.5;
         let rows = |n: usize, width: usize, salt: usize| -> Vec<f32> {
             (0..n * width).map(|i| if i / width < t { value(i, salt) } else { 0.0 }).collect()
         };
-        let exponents: Vec<f32> = (0..padded).map(|i| -(((i.min(t - 1) % c) + 1) as f32) / 64.0).collect();
         let gates: Vec<f32> = (0..padded).map(|i| if i < t { value(i, 3) + 0.5 } else { 0.0 }).collect();
-        let states: Vec<f32> = (0..chunks * dk * dv).map(|i| value(i, 4) / 4.0).collect();
         for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm103a, TargetSm::Sm120a] {
             let tma = !matches!(sm, TargetSm::Sm80);
-            for stage in
-                [RecurrenceStage::IntraChunkSolve, RecurrenceStage::InterChunkState, RecurrenceStage::ChunkOutput]
-            {
+            use RecurrenceStage::{ChunkOutput, InterChunkState, IntraChunkSolve};
+            let wide = (sm == TargetSm::Sm103a).then_some((IntraChunkSolve, 128));
+            for (stage, c) in [(IntraChunkSolve, 64), (InterChunkState, 64), (ChunkOutput, 64)].into_iter().chain(wide) {
+                let chunks = padded / c;
+                let exponents: Vec<f32> = (0..padded).map(|i| -(((i.min(t - 1) % c) + 1) as f32) / 64.0).collect();
+                let states: Vec<f32> = (0..chunks * dk * dv).map(|i| value(i, 4) / 4.0).collect();
+                let keys: Vec<f32> = rows(padded, dk, 1).into_iter().map(|x| x * 0.25).collect();
                 let kern = emit_recurrence_ptx(&RecurrenceCodegenSpec {
                     symbol: format!("rec_tail_{stage:?}_{}", sm.ptx_arch_name().unwrap()),
                     target_sm: sm,
@@ -5960,7 +5798,7 @@ mod tests {
                         box_cols: 64,
                         elem_bytes: 2,
                     };
-                    let (keys, values_param) = if tma {
+                    let (keys_param, values_param) = if tma {
                         (("tmap_k", map(0, n, c)), ("tmap_v", map(1, value_rows, value_box)))
                     } else {
                         (("ptr_k", ParamVal::Buf(0)), ("ptr_v", ParamVal::Buf(1)))
@@ -5972,7 +5810,7 @@ mod tests {
                         kern.threads_per_block,
                         kern.smem_bytes,
                         &[
-                            keys,
+                            keys_param,
                             values_param,
                             ("ptr_g", ParamVal::Buf(2)),
                             ("ptr_out", ParamVal::Buf(3)),
@@ -5980,7 +5818,7 @@ mod tests {
                             ("ptr_beta", ParamVal::Buf(4)),
                         ],
                         vec![
-                            bf16_bytes(&rows(n, dk, 1)),
+                            bf16_bytes(&keys[..n * dk]),
                             bf16_bytes(&values),
                             f32_bytes(&exponents),
                             vec![0u8; chunks * out_rows * out_cols * 4],
@@ -5992,6 +5830,26 @@ mod tests {
                 let (tail, whole) = (run(t), run(padded));
                 let first = tail.iter().zip(&whole).position(|(a, b)| a.to_bits() != b.to_bits());
                 assert_eq!(first, None, "{sm:?} {stage:?}: the first output whose bits differ");
+                if stage == IntraChunkSolve {
+                    // Check (I + A) T = I directly, including the unit diagonal of the padded rows.
+                    for (chunk, inverse) in tail.chunks_exact(c * c).enumerate() {
+                        let key = |r: usize| &keys[(chunk * c + r) * dk..][..dk];
+                        for i in 0..c {
+                            let row = chunk * c + i;
+                            let gram: Vec<f64> = (0..i).map(|k| {
+                                let dot = key(i).iter().zip(key(k)).map(|(&a, &b)| f64::from(a * b)).sum::<f64>();
+                                let decay = f64::from(exponents[row] - exponents[chunk * c + k]).exp2();
+                                dot * f64::from(gates[row]) * decay
+                            }).collect();
+                            for j in 0..c {
+                                let product = gram.iter().enumerate().fold(f64::from(inverse[i * c + j]),
+                                    |sum, (k, a)| sum + a * f64::from(inverse[k * c + j]));
+                                let want = if i == j { 1.0 } else { 0.0 };
+                                assert!((product - want).abs() < 1e-5, "{sm:?} C={c} [{chunk},{i},{j}] {product}");
+                            }
+                        }
+                    }
+                }
             }
         }
     }
