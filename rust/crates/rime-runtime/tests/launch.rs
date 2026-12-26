@@ -1376,6 +1376,7 @@ fn arguments_and_views_are_refused_where_they_cannot_be() {
     flags.repeat_while(flag, |step| step.zero(flag)).unwrap();
     let mut flags = gpu.compile(&mut stream, flags).unwrap();
     let aligned = gpu.from_host(&mut stream, BufferDType::U8, &[4], &[1u8; 4]).unwrap();
+    assert!(matches!(flags.ready(&[&odd]), Err(RuntimeError::Misaligned { .. })));
     flags.ready(&[&aligned]).unwrap();
     assert!(matches!(flags.ready(&[&odd]), Err(RuntimeError::Misaligned { .. })));
     stream.replay_with(&mut flags, &[&aligned], None).unwrap();

@@ -137,6 +137,12 @@ impl Layout {
         node.accesses.iter().any(|access| Slot::argument_root(&self.slots, access.tensor).is_some())
     }
 
+    fn flag(&self, slot: usize) -> Result<u64, RuntimeError> {
+        let word = self.addresses[slot];
+        crate::tensor::aligned(word, BufferDType::U32)?;
+        Ok(word)
+    }
+
     /// Copy and fill parameters are identical at construction and after a relocation.
     fn memory_node(&self, context: &Context, action: &Action) -> Option<sys::CUgraphNodeParams> {
         Some(match *action {
@@ -873,9 +879,8 @@ enum Patch {
     Test { function: Arc<EntryPoint>, handle: sys::CUgraphConditionalHandle, flag: usize },
 }
 
-fn test_flag(function: &Arc<EntryPoint>, handle: sys::CUgraphConditionalHandle, word: u64) -> Result<Work, RuntimeError> {
-    crate::tensor::aligned(word, BufferDType::U32)?;
-    Ok(one_thread(function.clone(), vec![Param::U64(handle), Param::U64(word)]))
+fn test_flag(function: &Arc<EntryPoint>, handle: sys::CUgraphConditionalHandle, word: u64) -> Work {
+    one_thread(function.clone(), vec![Param::U64(handle), Param::U64(word)])
 }
 
 /// Gives the nodes of `uses` in the graphs of `run` the addresses of `layout`.
@@ -889,7 +894,7 @@ fn rebind<'a>(
     let mut works = Vec::new();
     for (_, _, patch) in uses.clone() {
         let work = match patch {
-            Patch::Test { function, handle, flag } => test_flag(function, *handle, layout.addresses[*flag])?,
+            Patch::Test { function, handle, flag } => test_flag(function, *handle, layout.flag(*flag)?),
             Patch::Plain(action) => match action.as_ref() {
                 Action::Launch { kernel, certified, args, rets, scratch } => layout.bind(kernel, certified, args, rets, scratch)?,
                 _ => continue,
@@ -1052,6 +1057,9 @@ fn bind_all(
             }
             Action::Copy { .. } | Action::Collective { .. } | Action::Ragged { .. } if known => {
                 layout.check_apart(&node.accesses)?
+            }
+            Action::Test { flag, .. } if known => {
+                layout.flag(*flag)?;
             }
             Action::Loop { body, .. } => bind_all(layout, body, given, works)?,
             _ => {}
@@ -1319,7 +1327,7 @@ impl Builder<'_> {
                 Action::Test { condition, flag } => {
                     let handle = self.conditions[condition];
                     let function = self.condition_kernels().test.clone();
-                    let work = test_flag(&function, handle, self.layout.addresses[flag])?;
+                    let work = test_flag(&function, handle, self.layout.addresses[flag]);
                     let added = self.launch(graph, &waits, work)?;
                     if given {
                         self.remember(node, added, Patch::Test { function, handle, flag });
