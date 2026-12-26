@@ -230,6 +230,13 @@ pub(crate) fn run(compiled: &Compiled, inputs: &Held) -> Held {
             memory.push(tensor.content(peer.own())?.unwrap_or_else(|| vec![0xa5; tensor.shape.bytes()]));
         }
         compiled.inputs.iter().zip(inputs).for_each(|(tensor, bytes)| memory[*tensor].clone_from(bytes));
+        // A view is of what nothing writes, so its bytes are those it starts with.
+        for (tensor, of) in compiled.tensors.iter().enumerate() {
+            if let Some((within, from)) = of.within {
+                let from = usize::try_from(from).expect("a byte of memory");
+                memory[tensor] = memory[within][from..from + of.shape.bytes()].to_vec();
+            }
+        }
         steps(compiled, &compiled.steps, &mut memory, &peer)?;
         Ok(compiled.outputs.iter().map(|tensor| memory[*tensor].clone()).collect())
     });
@@ -1939,6 +1946,58 @@ fn a_loop_updates_its_state_where_it_is() {
     let turns = turns.expect("a loop of 30 turns");
     let large = |step: &Step| step.writes.iter().any(|tensor| compiled.tensors[*tensor].shape.count() > 64);
     assert_eq!(count(turns, &|step| matches!(step.action, Action::Copy) && large(step)), 0);
+}
+
+/// The rows of an argument that no result takes over, side by side and from a byte any tensor may start at, are read
+/// where they are, a view of the argument: no launch copies them. From another byte they are copied.
+#[test]
+fn rows_side_by_side_of_an_argument_are_read_where_they_are() {
+    let rows = |first: u64| {
+        let mut maker = Maker::new(5);
+        let all = maker.param(Element::F32, &[4096]);
+        let slice = Op::Slice { start: vec![first], stride: vec![1] };
+        let some = maker.op(0, slice, &[all], (Element::F32, &[1024]));
+        let program = maker.returns(&[some]);
+        let (compiled, found, want) = both(&program, &mut maker.random);
+        assert_eq!(found, want);
+        let launched = count(&compiled.steps, &|step| matches!(step.action, Action::Launch(_)));
+        let views: Vec<(usize, u64)> = compiled.tensors.iter().filter_map(|tensor| tensor.within).collect();
+        (launched, views, compiled.inputs[0])
+    };
+    let (launched, views, all) = rows(64);
+    assert_eq!((launched, views), (0, vec![(all, 256)]));
+    let (launched, views, _) = rows(10);
+    assert_eq!((launched, views.len()), (1, 0));
+}
+
+/// A loop of known turns whose product takes a layer of a stack of weights at its count, as a scan over a model's layers
+/// does, is written out turn by turn, each layer at a place known before the program runs; and computes as the loop.
+#[test]
+fn a_scan_whose_products_take_layers_is_written_out() {
+    let mut maker = Maker::new(9);
+    let (x, layers) = (maker.param(Element::S32, &[4, 16]), maker.param(Element::S32, &[3, 16, 16]));
+    let zero = maker.splat(0, Element::S32, &[], 0);
+    let state = [zero, x];
+    let (condition, turn) = (maker.body(&state), maker.body(&state));
+    let counter = maker.program.bodies[condition].args[0];
+    let limit = maker.splat(condition, Element::S32, &[], 3);
+    let pred = maker.op(condition, Op::Compare(Compare::Lt), &[counter, limit], (Element::Pred, &[]));
+    maker.program.bodies[condition].results = vec![pred];
+    let [counter, rows] = maker.program.bodies[turn].args[..] else { unreachable!("it has two") };
+    let start = maker.splat(turn, Element::S32, &[], 0);
+    let layer = maker.op(turn, Op::DynamicSlice, &[layers, counter, start, start], (Element::S32, &[1, 16, 16]));
+    let layer = maker.op(turn, Op::Reshape, &[layer], (Element::S32, &[16, 16]));
+    let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+    let next = maker.op(turn, Op::Dot(dot), &[rows, layer], (Element::S32, &[4, 16]));
+    let one = maker.splat(turn, Element::S32, &[], 1);
+    let count_up = maker.op(turn, Op::Binary(Binary::Add), &[counter, one], (Element::S32, &[]));
+    maker.program.bodies[turn].results = vec![count_up, next];
+    let results: Vec<Value> = state.iter().map(|value| maker.like(*value)).collect();
+    maker.node(0, Op::While { condition, body: turn }, &state, results.clone());
+    let program = maker.returns(&results[1..]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    assert_eq!(found, want);
+    assert_eq!(count(&compiled.steps, &|step| matches!(step.action, Action::Loop { .. })), 0);
 }
 
 /// A result that loops make, and another made of each of its elements where it is, are one launch, which stores both.
