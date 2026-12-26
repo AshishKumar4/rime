@@ -111,6 +111,12 @@ def chunkBwdGramBytes (decay : codegen.recurrence.DecayKind) (c : Nat) : Nat :=
   | .PerKeyDim => alignUp1024 (c * c * 2)
   | _ => 0
 
+/-- When the Gram matrix has its own storage, W occupies Q's retired tile. -/
+def chunkBwdW (decay : codegen.recurrence.DecayKind) (q tail width : Nat) : Nat × Nat :=
+  match decay with
+  | .PerKeyDim => (q, 0)
+  | _ => (tail, width)
+
 /-- Exact layout-size SMEM bytes for `ChunkBwdDqDh` (`is_wy_key = false`) and
 `ChunkBwdWyKey` (`is_wy_key = true`) matching `derive_chunk_bwd_smem_layout` byte-for-byte. -/
 def chunkBwdSmemBytes (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
@@ -119,7 +125,7 @@ def chunkBwdSmemBytes (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) 
   if is_wy_key = false then
     let dk_pad := alignUp dk 64
     let qk := alignUp1024 (c * dk_pad * 2)
-    let w := if delta_rule = true then qk else 0
+    let w := (chunkBwdW decay 0 0 (if delta_rule = true then qk else 0)).2
     1024 + g + qk + qk +
     alignUp1024 (c * vb * 2) + w +
     chunkBwdGramBytes decay c +
@@ -133,11 +139,11 @@ def chunkBwdSmemBytes (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) 
     let sb := alignUp1024 (max (max c dk * vb * 2) (c * dk * 2))
     1024 + g + ds + grad + grad + dw + sa + sb
 
-/-- The operands of one `ChunkBwdDqDh` chunk, `g | Q | K | dO | W`, which every stage repeats. -/
+/-- The operands of one `ChunkBwdDqDh` chunk, `g | Q | K | dO` and W where it has its own tile. -/
 def chunkBwdStageBytes (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
     (c dk vb : Nat) : Nat :=
   let qk := alignUp1024 (c * alignUp dk 64 * 2)
-  let w := if delta_rule = true then qk else 0
+  let w := (chunkBwdW decay 0 0 (if delta_rule = true then qk else 0)).2
   chunkBwdGBytes decay c dk + qk + qk + alignUp1024 (c * vb * 2) + w
 
 /-- Blackwell TMEM columns that hold values at once, before power-of-2 rounding: a slice of at most 64 and,
@@ -150,9 +156,8 @@ def chunkBwdTmemMin (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind)
   | false, _ => min vb 64 + c
   | true, _ => c
 
-/-- Exact prefix-sum disjointness invariant certified by `derive_chunk_bwd_smem_layout`:
-every buffer starts at `previous_offset + previous_aligned_byte_extent`, and the final buffer
-ends at exact `lay.total_bytes = chunkBwdSmemBytes ...` (proving zero SMEM overlap). -/
+/-- Exact prefix sums of the disjoint tiles. For keywise decay, W reuses precisely Q's tile.
+The last tile ends at `lay.total_bytes = chunkBwdSmemBytes ...`. -/
 def ChunkBwdSmemLayoutOk (lay : codegen.recurrence.plan.ChunkBwdSmemLayout)
     (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
     (c dk vb : Nat) : Prop :=
@@ -170,8 +175,8 @@ def ChunkBwdSmemLayoutOk (lay : codegen.recurrence.plan.ChunkBwdSmemLayout)
     lay.q_off.val = 1024 + g ∧
     lay.k_off.val = lay.q_off.val + qk ∧
     lay.do_off.val = lay.k_off.val + qk ∧
-    lay.w_off.val = lay.do_off.val + do_b ∧
-    lay.s_off.val = lay.w_off.val + (if delta_rule = true then qk else 0) ∧
+    lay.w_off.val = (chunkBwdW decay lay.q_off.val (lay.do_off.val + do_b) 0).1 ∧
+    lay.s_off.val = lay.do_off.val + do_b + (chunkBwdW decay 0 0 (if delta_rule = true then qk else 0)).2 ∧
     lay.s_off.val % 1024 = 0 ∧
     lay.dh_f32_off.val = lay.s_off.val + s_b ∧
     lay.dh_16_off.val = lay.dh_f32_off.val + dh_f32 ∧
@@ -2695,7 +2700,19 @@ theorem derive_chunk_bwd_smem_layout_spec
             cases delta_rule
             · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact ⟨rfl, by decide⟩
             · simp only [↓reduceIte, WP.spec_ok]; exact ⟨trivial, by rw [h1024] at hv3_m; exact hv3_m⟩
-          apply WP.spec_bind hdw; intro w_b ⟨hw_eq, hw_m⟩
+          apply WP.spec_bind hdw; intro separate ⟨hw_eq, hw_m⟩
+          have hplace : (match decay with
+                | codegen.recurrence.DecayKind.None => ok (v15, separate)
+                | codegen.recurrence.DecayKind.PerHead => ok (v15, separate)
+                | codegen.recurrence.DecayKind.PerKeyDim => ok (v1, 0#u32)) ⦃ w =>
+              w.1.val = (chunkBwdW decay v1.val (v14.val + v5.val) 0).1 ∧
+              w.2.val = (chunkBwdW decay 0 0 separate.val).2 ∧ w.2.val % 1024 = 0 ⦄ := by
+            cases decay
+            · rw [WP.spec_ok]; exact ⟨hv15, rfl, hw_m⟩
+            · rw [WP.spec_ok]; exact ⟨hv15, rfl, hw_m⟩
+            · rw [WP.spec_ok]; exact ⟨rfl, rfl, by decide⟩
+          apply WP.spec_bind hplace; rintro ⟨w_off, w_b⟩ ⟨hoff, hwidth, halign⟩
+          dsimp only at hoff hwidth halign ⊢
           cases ha19 : U32.checked_add v15 w_b with | none => simp only [WP.spec_ok] | some v16 =>
           have hv16 := rec_u32_checked_add_some ha19; dsimp only
           rw [hb2, hv6] at hv7_eq; rw [h1024] at hv7_m
@@ -2720,6 +2737,8 @@ theorem derive_chunk_bwd_smem_layout_spec
           rw [hval_eq] at hv1; rw [hb, hv2, hdkp] at hv3_eq; rw [hb1, hv4] at hv5_eq
           rw [hv9, hv8, hdkp] at hv10_eq; rw [hv11, hv8, hdkp] at hv12_eq
           rw [hv3_eq] at hw_eq
+          rw [hv5_eq] at hoff
+          rw [hw_eq] at hwidth
           exact ⟨by omega, by omega, h1024,
             (fun _ => ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩),
             (fun h => by cases h)⟩

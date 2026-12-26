@@ -1363,7 +1363,7 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
         copy("%rd_q", 1, keys, core_matrix, Tail::Zeros, "Q");
         copy("%rd_k", 2, keys, core_matrix, Tail::Zeros, "K");
         copy("%rd_do_v", 3, (bv * 2, bv * 2, token_stride(hv, dv) * 2), core_matrix, Tail::Zeros, "DO");
-        if req.delta_rule {
+        if req.delta_rule && !by_threads {
             copy("%rd_w", 4, (dk * 2, dk_pad * 2, token_stride(hv, dk) * 2), core_matrix, Tail::Zeros, "W");
         }
     };
@@ -1684,6 +1684,20 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
             }
         }
 
+        // The last query product has drained on every warp. A keywise score already lives in S,
+        // so its W can take the retiring Q slot. Read this chunk's rows, not the ring's next load.
+        if by_threads && req.delta_rule {
+            body.push(format!("mul.lo.u64 %rd_load_src, %rd_cidx, {};", token_stride(hv, dk) * 2));
+            body.push("add.u64 %rd_load_src, %rd_load_src, %rd_w;".into());
+            emit_stage_tile(
+                body, Staged::Narrow, "%rd_load_src", "%r_w_addr", (c, "%r_valid"), (dk, dk_pad), hv * dk,
+                core_matrix, threads, "W",
+            );
+            if core_matrix {
+                body.push("fence.proxy.async.shared::cta;".into());
+            }
+            body.push("bar.sync 0;".into());
+        }
         // `S` replaces `Q_c`, whose last product is done, once its rows are decayed and cut off at the diagonal.
         if !by_threads {
             if is_bw {
@@ -1990,6 +2004,9 @@ pub fn emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(
     f32_names.extend((0..32).map(|i| format!("{}{i}", GRAM.registers)));
 
     let reg_decls = with_ring_registers(vec![
+        PtxRegDecl::named(PtxType::Pred, &STAGE_PRED),
+        PtxRegDecl::named(PtxType::U32, &STAGE_U32),
+        PtxRegDecl::named(PtxType::B32, &STAGE_B32),
         PtxRegDecl::named(
             PtxType::Pred,
             &[
