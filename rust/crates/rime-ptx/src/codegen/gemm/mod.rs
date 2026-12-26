@@ -13063,6 +13063,73 @@ mod tests {
             "explicit requested_splits=8 with requested_stages=2 (> ceil(8/8)=1) must reject"
         );
     }
+
+    #[test]
+    fn blackwell_single_tile_persistent_dense_uses_single_tmem_turn_and_passes_live_buffers() {
+        // Serving decode/admitting shapes (`M = 8`, `N = 320`/`384`, `K = 1024`, `b_kn = true`,
+        // `persistent = true`, `splits > 1`) launch 1 tile per CTA (`total_tiles <= active_ctas`),
+        // so Turn 1 of TMEM never executes. Allocating `tmem_turns = 1` (`256` cols instead of
+        // `512`) passes `LiveBuffers` while multi-tile launches still double-buffer (`turns = 2`).
+        for (target_sm, n_dim, expect_tn) in [
+            (TargetSm::Sm103a, 320u32, 160u32),
+            (TargetSm::Sm100a, 384u32, 192u32),
+        ] {
+            let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::Dense,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m: 8,
+                n: n_dim,
+                k: 1024,
+                groups: 1,
+                persistent: true,
+                uses_clc: false,
+                uses_pdl: false,
+                accumulate: false,
+                tiled_scales: false,
+                accurate: false,
+                requested_tile_m: 0,
+                requested_tile_n: 0,
+                requested_tile_k: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+            };
+            let lp = derive_gemm_plan(GemmPlanRequest { requested_tile_m: 64, requested_tile_n: expect_tn, ..req }, facts).unwrap();
+            assert_eq!(lp.tile_n, expect_tn, "{target_sm:?} N={n_dim}: {lp:?}");
+            assert_eq!(lp.tmem_turns, 1, "1-tile-per-CTA persistent dense must allocate 1 TMEM turn: {lp:?}");
+            assert_eq!(lp.tmem_columns, 256, "tile_n={expect_tn} single turn must allocate 256 cols: {lp:?}");
+            let spec = Stage4GemmSpec {
+                target_sm,
+                req: GemmPlanRequest { requested_tile_m: 64, requested_tile_n: expect_tn, ..req },
+                b_kn: true,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            emit_stage4_gemm_ptx_hooked(spec, facts, Hooks::default())
+                .unwrap_or_else(|e| panic!("{target_sm:?} N={n_dim} must pass LiveBuffers: {e:?}"));
+
+            // Also exercise the exact `sums_persist` split-pair cost-search path (`output_dtype = Bf16`).
+            let pair_spec = Stage4GemmSpec {
+                req: GemmPlanRequest { output_dtype: GemmOutputDType::Bf16, ..req },
+                ..spec
+            };
+            let _ = emit_stage4_gemm_pair(pair_spec, facts, Hooks::default())
+                .unwrap_or_else(|e| panic!("{target_sm:?} N={n_dim} split-pair must pass LiveBuffers: {e:?}"));
+
+            // Multi-tile control: large M exceeding SM count still double-buffers (`turns = 2`, `512` cols).
+            let multi_req = GemmPlanRequest { m: 16384, requested_tile_m: 64, requested_tile_n: expect_tn, ..req };
+            let multi_lp = derive_gemm_plan(multi_req, facts).unwrap();
+            assert_eq!(multi_lp.tile_n, expect_tn);
+            assert_eq!(multi_lp.tmem_turns, 2, "multi-tile persistent dense must keep 2 TMEM turns: {multi_lp:?}");
+            assert_eq!(multi_lp.tmem_columns, 512);
+        }
+    }
 }
 
 #[cfg(kani)]

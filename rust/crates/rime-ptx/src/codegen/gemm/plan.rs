@@ -2486,14 +2486,43 @@ fn gemm_threads(
     Ok(threads)
 }
 
+/// Whether a Blackwell CTA can execute more than one TMEM turn: per-step scaling overlaps turns across
+/// K-steps, grouped/CLC kernels walk tiles dynamically, and persistent dense kernels take turns only when
+/// total output tiles across splits exceed the number of launched CTA clusters.
+fn gemm_tmem_takes_turns(
+    req: GemmPlanRequest,
+    tile_m: u32,
+    tile_n: u32,
+    cluster_ctas: u32,
+    splits: u32,
+    active_ctas: u32,
+    persistent: bool,
+) -> bool {
+    if req.scale_mode.is_per_step() || req.kind.is_grouped() || req.uses_clc {
+        return true;
+    }
+    if !persistent || req.m == 0 || req.n == 0 || tile_m == 0 || tile_n == 0 || cluster_ctas == 0 {
+        return false;
+    }
+    let tiles_m = ((req.m - 1) / tile_m + 1) as u64;
+    let tiles_n = ((req.n - 1) / tile_n + 1) as u64;
+    let total_tiles = tiles_m.saturating_mul(tiles_n).saturating_mul(splits as u64);
+    let clusters = (active_ctas / cluster_ctas) as u64;
+    total_tiles > clusters
+}
+
 /// Accumulators a block takes turns with, and the TMEM columns of all of them with their scales.
-#[allow(clippy::question_mark)]
+#[allow(clippy::question_mark, clippy::too_many_arguments)]
 fn gemm_tmem(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
     facts: NvidiaTargetFacts,
+    tile_m: u32,
     tile_n: u32,
     tile_k: u32,
+    cluster_ctas: u32,
+    splits: u32,
+    active_ctas: u32,
     persistent: bool,
 ) -> Result<(u32, u32), GemmPlanError> {
     if !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
@@ -2502,8 +2531,8 @@ fn gemm_tmem(
     let scale_columns = block_scale_tmem_cols(req, tile_n, tile_k);
     let (turns, columns) =
         derive_blackwell_tmem_turns_with_scales(tile_n, scale_columns, facts.max_tmem_columns)?;
-    // A block that runs one tile, all steps of it scaled alike, has nothing to take turns with.
-    if persistent || req.scale_mode.is_per_step() || req.kind.is_grouped() {
+    // A block that runs at most one tile, all steps of it scaled alike, has nothing to take turns with.
+    if gemm_tmem_takes_turns(req, tile_m, tile_n, cluster_ctas, splits, active_ctas, persistent) {
         Ok((turns, columns))
     } else {
         // 32 columns are the least there is to allocate.
@@ -2893,8 +2922,6 @@ fn plan_gemm_rows(
     let tile = (tile_m, tile_n, tile_k, cta_group);
     let (swizzle, loaded, raw_bytes) = gemm_lay_rows(req, exec_family, rows, tile)?;
     let threads_per_block = gemm_threads(req, exec_family, facts, warpgroups, loaded.a_tma)?;
-    let (tmem_turns, tmem_columns) =
-        gemm_tmem(req, exec_family, facts, tile_n, tile_k, persistent)?;
     if tile_k == 0 {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
@@ -2910,6 +2937,18 @@ fn plan_gemm_rows(
         cluster_ctas,
         persistent,
         stage_split_cap,
+    )?;
+    let (tmem_turns, tmem_columns) = gemm_tmem(
+        req,
+        exec_family,
+        facts,
+        tile_m,
+        tile_n,
+        tile_k,
+        cluster_ctas,
+        splits,
+        active_ctas,
+        persistent,
     )?;
     let (stages, stage_stride_bytes, base_smem) = gemm_stages(
         req,
