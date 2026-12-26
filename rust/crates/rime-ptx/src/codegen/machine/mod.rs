@@ -6547,8 +6547,11 @@ impl<'a> Machine<'a> {
         };
         let ctas = match group {
             1 => c..c + 1,
-            _ if self.ctas.len() == 2 => 0..2,
-            _ => return Err("cta_group::2 needs a cluster of 2 CTAs".into()),
+            _ if self.ctas.len().is_multiple_of(2) => {
+                let pair = c & !1;
+                pair..pair + 2
+            }
+            _ => return Err("cta_group::2 needs an even cluster of CTAs".into()),
         };
         let regs = &self.ctas[c].warps[w].regs;
         let idesc = self.known(regs.get(*idesc, lane), "an instruction descriptor")?;
@@ -6629,8 +6632,11 @@ impl<'a> Machine<'a> {
         let to = self.shared_addr(place, dst)?;
         let ctas = match group {
             1 => c..c + 1,
-            _ if self.ctas.len() == 2 => 0..2,
-            _ => return Err("cta_group::2 needs a cluster of 2 CTAs".into()),
+            _ if self.ctas.len().is_multiple_of(2) => {
+                let pair = c & !1;
+                pair..pair + 2
+            }
+            _ => return Err("cta_group::2 needs an even cluster of CTAs".into()),
         };
         let mut causes = Vec::new();
         for cta in ctas {

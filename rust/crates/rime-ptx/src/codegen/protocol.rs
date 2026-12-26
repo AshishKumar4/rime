@@ -2929,10 +2929,21 @@ mod tests {
                     drop_first(s, |i| matches!(i, PtxInst::MbarArrive { expect_tx: None, .. }));
                 }),
                 ("products do not wait for the peer's loads", |s| {
-                    let at = all(s, |i| {
+                    let first_mma = all(s, |i| matches!(i, PtxInst::Tcgen05Mma { .. }))[0];
+                    let local_full = all(s, |i| {
+                        matches!(i, PtxInst::MbarTryWait { scope: crate::codegen::inst::Scope::Cta, .. })
+                    })
+                    .into_iter()
+                    .filter(|&i| i < first_mma)
+                    .next_back()
+                    .expect("expected local CTA full-stage wait before first tcgen05.mma");
+                    let peer_full = all(s, |i| {
                         matches!(i, PtxInst::MbarTryWait { scope: crate::codegen::inst::Scope::Cluster, .. })
-                    })[0];
-                    s.drain(at..at + 2);
+                    })
+                    .into_iter()
+                    .find(|&i| i > local_full && i < first_mma)
+                    .expect("expected peer-full cluster wait between local full wait and first tcgen05.mma");
+                    s.drain(peer_full..peer_full + 2);
                 }),
                 ("tensor memory is freed under the peer", |s| drop_last(s, IS_CLUSTER_WAIT)),
             ],

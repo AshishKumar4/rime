@@ -446,7 +446,14 @@ pub(crate) fn emit_shared_ring_walks(
 
 /// `plan` for a kernel that runs one tile and exits, which never needs a second turn of tensor memory.
 pub(crate) fn one_tile(plan: GemmLaunchPlan) -> GemmLaunchPlan {
-    GemmLaunchPlan { tmem_columns: plan.tmem_columns / plan.tmem_turns.max(1), tmem_turns: 1, ..plan }
+    GemmLaunchPlan {
+        tmem_columns: crate::codegen::gemm::plan::single_turn_tmem_cols(
+            plan.tmem_turns.max(1),
+            plan.tmem_columns,
+        ),
+        tmem_turns: 1,
+        ..plan
+    }
 }
 
 /// Frees tensor memory at `at` in `body`, right after the last load from it, so that the last stores do not

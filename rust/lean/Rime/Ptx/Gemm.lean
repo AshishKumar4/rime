@@ -5386,6 +5386,28 @@ def GemmTmemTakesTurns (req : codegen.gemm.plan.GemmPlanRequest)
     min U64.max (min U64.max (((req.m.val - 1) / tile_m + 1) * ((req.n.val - 1) / tile_n + 1)) * splits) >
       active_ctas / cluster_ctas)
 
+@[step]
+private theorem single_turn_tmem_cols_spec (turns columns : Std.U32)
+    (ht : turns.val = 1 ∨ turns.val = 2) (hvalid : ValidTmemCols columns.val) :
+    codegen.gemm.plan.single_turn_tmem_cols turns columns ⦃ c =>
+      c.val ≤ columns.val ∧ 32 ≤ c.val ⦄ := by
+  unfold codegen.gemm.plan.single_turn_tmem_cols
+  have h32 : 32 ≤ columns.val := by rcases hvalid with h | h | h | h | h <;> omega
+  by_cases hc : columns > 32#u32
+  · simp only [hc, ↓reduceIte]
+    have ht0 : turns > 0#u32 := by scalar_tac
+    simp only [ht0, ↓reduceIte]
+    have hc64 : 64 ≤ columns.val := by
+      have : columns.val > 32 := by scalar_tac
+      rcases hvalid with h | h | h | h | h <;> omega
+    have h0 : turns.val ≠ 0 := by omega
+    step as ⟨one, hone⟩
+    have hle : one.val ≤ columns.val := by rw [hone]; exact Nat.div_le_self _ _
+    have hge : 32 ≤ one.val := by rcases ht with h | h <;> rw [hone, h] <;> omega
+    exact ⟨hle, hge⟩
+  · simp only [hc, ↓reduceIte, WP.spec_ok]
+    exact ⟨le_refl _, h32⟩
+
 /-- One or two accumulators within what the device has, and on Blackwell never none: its kernels stay on its tensor
 cores, whoever loads the operands. When `takes_turns = false`, it allocates a single TMEM turn. -/
 @[step]
@@ -5419,18 +5441,10 @@ private theorem gemm_tmem_spec (req : codegen.gemm.plan.GemmPlanRequest)
         rcases hvalid with h | h | h | h | h <;> omega
       cases takes_turns
       · simp only [Bool.false_eq_true, ↓reduceIte]
-        change (if columns > 32#u32 then _ else _) ⦃ _ ⦄
-        split_ifs with hc
-        · have hc64 : 64 ≤ columns.val := by
-            have : columns.val > 32 := by scalar_tac
-            rcases hvalid with h | h | h | h | h <;> omega
-          have h0 : turns.val ≠ 0 := by omega
-          step as ⟨one, hone⟩
-          have hle : one.val ≤ columns.val := by rw [hone]; exact Nat.div_le_self _ _
-          have hge : 32 ≤ one.val := by
-            rcases ht with h | h <;> rw [hone, h] <;> omega
-          exact ⟨Or.inl rfl, by omega, by omega, fun _ => hge, rfl⟩
-        · exact (WP.spec_ok _).mpr ⟨Or.inl rfl, hmax, h512, fun _ => h32, fun _ => rfl⟩
+        change (do let c ← codegen.gemm.plan.single_turn_tmem_cols turns columns; ok (core.result.Result.Ok (1#u32, c))) ⦃ _ ⦄
+        apply WP.spec_bind (single_turn_tmem_cols_spec turns columns ht hvalid)
+        intro c ⟨hle, hge⟩
+        exact (WP.spec_ok _).mpr ⟨Or.inl rfl, le_trans hle hmax, le_trans hle h512, fun _ => hge, fun _ => rfl⟩
       · simp only [↓reduceIte]
         exact (WP.spec_ok _).mpr ⟨ht, hmax, h512, fun _ => h32, fun h => by cases h⟩
 

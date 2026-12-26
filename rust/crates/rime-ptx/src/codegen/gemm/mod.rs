@@ -224,7 +224,7 @@ impl GemmCodegenSpec {
                             tile_k: self.tile_k,
                         },
                     })?;
-            alloc_cols / turns
+            plan::single_turn_tmem_cols(turns, alloc_cols)
         } else {
             0
         };
@@ -12225,6 +12225,54 @@ mod tests {
             assert_eq!(multi_lp.tile_n, expect_tn);
             assert_eq!(multi_lp.tmem_turns, 2, "multi-tile persistent dense must keep 2 TMEM turns: {multi_lp:?}");
             assert_eq!(multi_lp.tmem_columns, 512);
+        }
+    }
+
+    #[test]
+    fn legacy_blackwell_cluster_directive_and_narrow_tmem_min_certify() {
+        // 1. Legacy Blackwell dense specs with explicit cluster sizes exceeding `cta_group`
+        //    (`cluster_ctas = 2, group2 = false` and `cluster_ctas = 4, group2 = true`) must emit
+        //    matching `.reqnctapercluster` directives and certify cleanly.
+        for (tile_m, cluster_ctas, uses_cta_group_2) in [(128u32, 2u32, false), (256, 4, true)] {
+            let spec = GemmCodegenSpec {
+                symbol: format!("legacy_cluster_m{tile_m}_c{cluster_ctas}"),
+                target_sm: TargetSm::Sm100a,
+                dtype: MmaDType::Bf16,
+                tile_m,
+                tile_n: 64,
+                tile_k: 64,
+                stages: 2,
+                swizzle: SwizzleMode::B128,
+                cluster_ctas,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2,
+                uses_pdl: false,
+            };
+            let kern = emit_gemm_ptx(&spec)
+                .unwrap_or_else(|e| panic!("M={tile_m} cluster={cluster_ctas} g2={uses_cta_group_2}: {e:?}"));
+            assert_eq!(kern.formal_abi.required_cluster, [cluster_ctas, 1, 1]);
+        }
+
+        // 2. Narrow Blackwell `tile_n ∈ {8, 16}` preserves the 32-column hardware TMEM minimum
+        //    via `single_turn_tmem_cols` instead of halving 32 into illegal 16.
+        for tile_n in [8u32, 16u32] {
+            let spec = GemmCodegenSpec {
+                symbol: format!("legacy_narrow_n{tile_n}"),
+                target_sm: TargetSm::Sm100a,
+                dtype: MmaDType::Bf16,
+                tile_m: 128,
+                tile_n,
+                tile_k: 64,
+                stages: 2,
+                swizzle: SwizzleMode::B128,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+            };
+            let kern = emit_gemm_ptx(&spec)
+                .unwrap_or_else(|e| panic!("narrow tile_n={tile_n} must certify with 32 TMEM cols: {e:?}"));
+            assert_eq!(kern.tmem_columns, 32, "tile_n={tile_n} must allocate >= 32 TMEM cols");
         }
     }
 }
