@@ -13,15 +13,16 @@ use rime_fusion::deterministic_splits;
 use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
 use rime_xla::loops::{Loops, Phases, Sort, compile_loops, compile_phases, compile_sort};
-use rime_xla::plan::{PlanOutcome, plan_region};
 use rime_xla::stage4_attention::{Stage4AttentionKind as Attention, Stage4AttentionPlan, is_stage4_attention_composite};
 use rime_xla::stage4_families::{MAGIC_STAGE4_FAMILIES_PLAN, Stage4FamilyPlan};
 use rime_xla::stage4_recurrence::{Stage4RecurrenceKind as Recurrence, Stage4RecurrencePlan, is_stage4_recurrence_composite};
-use rime_xla::schema::{COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_VERSION, SUMMED_IN_NO_ORDER, SUMMED_IN_PARTS};
-use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, Stage4GemmPlan, is_stage4_gemm_composite, stage4_gemm_work};
-use rime_xla::stage4_gemm_ext::{
-    COMPOSITE_BATCHED_GEMM, Stage4GemmExtKind, Stage4GemmExtPlan, is_stage4_gemm_ext_composite,
-};
+use rime_xla::stage4_gemm::{Stage4GemmPlan, is_stage4_gemm_composite};
+use rime_xla::stage4_gemm_ext::{Stage4GemmExtKind, Stage4GemmExtPlan, is_stage4_gemm_ext_composite};
+use rime_xla::schema::{COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_VERSION};
+use rime_xla::plan::{PlanOutcome, plan_region};
+use rime_xla::schema::{SUMMED_IN_NO_ORDER, SUMMED_IN_PARTS};
+use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, stage4_gemm_work};
+use rime_xla::stage4_gemm_ext::COMPOSITE_BATCHED_GEMM;
 use rime_xla::wire::{
     AttrValue, CompileKernelRequest, DeviceTarget, Dtype, RegionPlanRequest, RegionPlanResponse, ScratchZeroRegion,
     TensorDesc,
@@ -458,10 +459,7 @@ fn work_of(name: &str, config: &[u8], operands: &[TensorDesc]) -> Result<(f64, f
         _ if is_stage4_attention_composite(name) => {
             let p = Stage4AttentionPlan::decode(config)?;
             let [b, h, q, n, d, v] = [p.batch, p.num_q_heads, p.seq_q, p.seq_kv, p.head_dim, p.value_dim].map(f64::from);
-            let pairs = pairs(q, n, p.mask);
-            b * h * match p.kind {
-                Attention::QsaForward => pairs * (d + v), // QKᵀ, PV
-                Attention::QsaBackward => pairs * (3.0 * d + 2.0 * v), // recompute QKᵀ, dP, dV, dQ, dK
+            match p.kind {
                 Attention::DecodeDirect | Attention::DecodeSplitKv => return Ok((0.0, b * h * q * n * (d + v))),
                 // The merge receives [B·H, Sq, splits, Dv].
                 Attention::DecodeMerge => return Ok((0.0, b * q * v * f64::from(p.requested_splits))),
