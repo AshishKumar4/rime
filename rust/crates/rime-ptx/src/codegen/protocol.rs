@@ -856,13 +856,17 @@ fn scratch_size_bound(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> Scratc
 /// (`grows_with_operands`), so that the sweep's shapes bound it as they bound a result.
 fn accumulates(program: &Program<'_>, launch: &Launch, abi: &FormalKernelAbi, target: ScratchTarget) -> bool {
     let spec = &abi.scratch_specs[target.scratch];
-    spec.needs_initialized && grows_with_operands(spec) && only_reduces_into(program, launch, target.buffer)
+    spec.needs_initialized && grows_with_operands(spec, abi) && only_reduces_into(program, launch, target.buffer)
 }
 
-/// Whether a scratch's bytes grow with its launch's operands: each factor of its size an operand's extents (`ArgDim`,
-/// `ArgDims`) but
-/// for at most one fixed element width (a lane's widest access, 16 bytes), so that no launch outgrows a fixed size.
-fn grows_with_operands(spec: &FormalScratchSpec) -> bool {
+/// Whether a scratch's bytes grow with its launch's operands: either every factor is an operand extent (`ArgDim`,
+/// `ArgDims`) plus at most one fixed element width up to 16 bytes, or the scratch is a validated gathered
+/// query-shared band accumulator (`[Fixed(4 * W), B, (Hq), CeilDivArgDim(Skv, block_kv)]`) whose `CeilDivArgDim`
+/// matches `grid_rules[0]` and whose `W` matches `dims[3]` of a rank-4 F32 `[_, _, 1, W]` band operand.
+fn grows_with_operands(spec: &FormalScratchSpec, abi: &FormalKernelAbi) -> bool {
+    if is_gathered_band_scratch(spec, abi) {
+        return true;
+    }
     let (mut extents, mut widths) = (0, 0);
     for factor in spec.size_factors {
         match factor {
@@ -873,6 +877,62 @@ fn grows_with_operands(spec: &FormalScratchSpec) -> bool {
         }
     }
     extents > 0 && widths <= 1
+}
+
+/// Strictly validates the 4-factor per-key-tile gathered band scratch emitted by `attention::gathered_bias_grads`:
+/// - BSHD (`Q` rank 4): `[Fixed(4 * W), ArgDim(Q, 0), ArgDim(Q, 2), CeilDivArgDim(K, 1, div)]`
+/// - BHSD (`Q` rank 3): `[Fixed(4 * W), ArgDim(Q, 0), CeilDivArgDim(K, 1, div), One]`
+///
+/// `div > 0` matches `abi.grid_rules[0]` (`CeilDivArgDim { arg: 1, dim: 1, div, mul >= 1 }`) and `W` matches
+/// `dims[3] == Fixed(W)` of an actual rank-4 F32 operand with `dims[2] == Fixed(1)` (query-shared band bias).
+fn is_gathered_band_scratch(spec: &FormalScratchSpec, abi: &FormalKernelAbi) -> bool {
+    use crate::codegen::abi::{GridDimRule, dtype_bit};
+    use crate::codegen::tma::BufferDType;
+
+    let q_rank = abi.arg_specs.first().and_then(|a| a.rank);
+    let k_ok = abi.arg_specs.get(1).and_then(|a| a.rank).is_some_and(|r| r >= 2);
+    if !k_ok {
+        return false;
+    }
+    let (bytes, div) = match (q_rank, spec.size_factors) {
+        (
+            Some(4),
+            [
+                ScratchFactor::Fixed(bytes),
+                ScratchFactor::ArgDim { arg: 0, dim: 0 },
+                ScratchFactor::ArgDim { arg: 0, dim: 2 },
+                ScratchFactor::CeilDivArgDim { arg: 1, dim: 1, div },
+            ],
+        )
+        | (
+            Some(3),
+            [
+                ScratchFactor::Fixed(bytes),
+                ScratchFactor::ArgDim { arg: 0, dim: 0 },
+                ScratchFactor::CeilDivArgDim { arg: 1, dim: 1, div },
+                ScratchFactor::One,
+            ],
+        ) => (bytes, div),
+        _ => return false,
+    };
+    if bytes == 0 || !bytes.is_multiple_of(4) || div == 0 {
+        return false;
+    }
+    let matches_grid_x = matches!(
+        abi.grid_rules[0],
+        GridDimRule::CeilDivArgDim { arg: 1, dim: 1, div: g_div, mul } if g_div == div && mul >= 1
+    );
+    if !matches_grid_x {
+        return false;
+    }
+    let f32_mask = dtype_bit(BufferDType::F32);
+    let width = bytes / 4;
+    abi.arg_specs.iter().any(|arg| {
+        arg.dtype_mask == f32_mask
+            && arg.rank == Some(4)
+            && arg.dims[2] == DimConstraint::Fixed(1)
+            && arg.dims[3] == DimConstraint::Fixed(width)
+    })
 }
 
 fn scratch_targets(abi: &FormalKernelAbi, scratch_base: usize, abi_wide: bool) -> Vec<ScratchTarget> {
@@ -5295,6 +5355,88 @@ mod tests {
         ] {
             assert!(parse_ptx_body(&[stmt]).is_err(), "{stmt}");
         }
+    }
+
+    #[test]
+    fn gathered_band_scratch_rejects_wrong_width_and_divisor() {
+        use crate::codegen::abi::dtype_bit;
+        use crate::codegen::attention::{
+            AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionSurface, Bias,
+            emit_attention_ptx,
+        };
+        use crate::codegen::tma::BufferDType;
+
+        let kernel = emit_attention_ptx(&AttentionCodegenSpec {
+            symbol: "band_scratch_guard".into(),
+            target_sm: TargetSm::Sm90a,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: 64,
+            value_dim: 64,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: 4,
+                bias: Some(Bias::Band { width: 48, rows: false, heads: true, queries: false, origin_rows: false }),
+                bias_grads: true,
+                deterministic: true,
+                ..AttentionSurface::default()
+            },
+            kv_splits: 1,
+            packed_heads: 1,
+        })
+        .expect("deterministic query-shared band backward emits");
+        let abi = &kernel.formal_abi;
+        let scratch = &abi.scratch_specs[0];
+        assert!(grows_with_operands(scratch, abi), "valid gathered band scratch must qualify");
+
+        // 1. Wrong Fixed width matching an unrelated non-F32 dim (head_dim = 64 -> 256 B) must be rejected.
+        let mut bad_width = *scratch;
+        bad_width.size_factors[0] = ScratchFactor::Fixed(4 * 64);
+        assert!(!grows_with_operands(&bad_width, abi), "unrelated Fixed(4 * head_dim) must not qualify");
+
+        // 2. Wrong CeilDivArgDim divisor mismatching grid_rules[0] (div = 32 vs block_kv = 64) must be rejected.
+        let mut bad_div = *scratch;
+        bad_div.size_factors[3] = ScratchFactor::CeilDivArgDim { arg: 1, dim: 1, div: 32 };
+        assert!(!grows_with_operands(&bad_div, abi), "mismatched CeilDivArgDim divisor must not qualify");
+
+        // 3. Non-F32 band operand or non-query-shared (dims[2] != Fixed(1)) must be rejected.
+        let band_arg = abi
+            .arg_specs
+            .iter()
+            .position(|a| {
+                a.dtype_mask == dtype_bit(BufferDType::F32)
+                    && a.rank == Some(4)
+                    && a.dims[2] == DimConstraint::Fixed(1)
+                    && a.dims[3] == DimConstraint::Fixed(48)
+            })
+            .expect("band operand");
+        let mut non_f32 = abi.clone();
+        non_f32.arg_specs[band_arg].dtype_mask = dtype_bit(BufferDType::Bf16);
+        assert!(!grows_with_operands(scratch, &non_f32), "non-F32 band operand must not qualify");
+
+        let mut per_query = abi.clone();
+        per_query.arg_specs[band_arg].dims[2] = DimConstraint::AnyPos;
+        assert!(!grows_with_operands(scratch, &per_query), "per-query band operand must not qualify");
+
+        // 4. Dropping Hq (`size_factors[2] = One`) on rank-4 BSHD or replacing Q's batch with the band's singleton axis must be rejected.
+        let mut dropped_hq = *scratch;
+        dropped_hq.size_factors[2] = ScratchFactor::One;
+        assert!(!grows_with_operands(&dropped_hq, abi), "dropping Hq on rank-4 BSHD must not qualify");
+
+        let mut singleton_batch = *scratch;
+        singleton_batch.size_factors[1] = ScratchFactor::ArgDim { arg: band_arg as u8, dim: 0 };
+        assert!(!grows_with_operands(&singleton_batch, abi), "band singleton batch axis must not replace Q[0]");
     }
 
     #[test]
