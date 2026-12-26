@@ -31,6 +31,11 @@ pub(crate) struct Fuser<'p> {
     pub(crate) threads: u64,
     /// Values that have the same bytes as others, and are not computed.
     pub(crate) same: HashMap<Value, Value>,
+    /// Values that are bytes of others from the byte after their value, and are not computed: of `viewable`.
+    pub(crate) within: HashMap<Value, (Value, u64)>,
+    /// Values whose bytes no one writes while the program runs, so that what is side by side in them may be read there:
+    /// the arguments that no result takes over.
+    pub(crate) viewable: &'p HashSet<Value>,
     /// Operations that no loop computes.
     pub(crate) refused: BTreeSet<String>,
     /// Values in the host's memory (`spaces`).
@@ -815,6 +820,17 @@ impl Fuser<'_> {
             self.same.insert(group.results[0], reads[0]);
             return None;
         }
+        // Bytes side by side of what nothing writes, as a layer of a stack of weights, are read where they are, from a
+        // place where any tensor may start.
+        if let Some(first) = copied_from(&loops) {
+            let ((from, at), bytes) = (self.viewed(reads[0]), loops.inputs[0].ty.bytes());
+            let hosted = self.hosted.contains(&group.results[0]) || self.hosted.contains(&reads[0]);
+            let at = at + first * bytes;
+            if !hosted && self.viewable.contains(&from) && at.is_multiple_of(rime_graph::ALIGN) {
+                self.within.insert(group.results[0], (from, at));
+                return None;
+            }
+        }
         Some(Work { reads, writes: group.results, doing: Doing::Loops(Box::new(loops)) })
     }
 }
@@ -952,6 +968,48 @@ fn join(before: Work, next: Work) -> Work {
     }
     let writes = [before.writes, next.writes].concat();
     Work { reads, writes, doing: Doing::Loops(Box::new(mine.beside(*theirs, &inputs))) }
+}
+
+impl Fuser<'_> {
+    /// The value whose bytes `value` is, and the byte of those it starts at.
+    fn viewed(&self, mut value: Value) -> (Value, u64) {
+        let mut at = 0;
+        loop {
+            if let Some(same) = self.same.get(&value) {
+                value = *same;
+            } else if let Some((within, from)) = self.within.get(&value) {
+                (value, at) = (*within, at + from);
+            } else {
+                return (value, at);
+            }
+        }
+    }
+}
+
+/// Where `loops` only stores each element of its input from the one it starts at in that order, all of them in one
+/// piece, whatever type either says they have: the element of its input that it starts at.
+fn copied_from(loops: &Loops) -> Option<u64> {
+    let ([input], [output], [part]) = (&loops.inputs[..], &loops.outputs[..], &loops.parts[..]) else {
+        return None;
+    };
+    let [Store { at, of, when: None, by: None, .. }] = &part.stores[..] else {
+        return None;
+    };
+    let from = match &part.nodes[*of] {
+        loops::Node::Bitcast(_, of) => &part.nodes[*of],
+        node => node,
+    };
+    let loops::Node::Load { at: from, .. } = from else {
+        return None;
+    };
+    // Each step stores the next element, and loads the one as far from it as the first is from the first.
+    let steps = Index::ravel(&counters(part.dims.len()), &part.dims);
+    let first = from.value(&vec![0; part.dims.len()], &|_| 0);
+    let whole = part.fold.is_none() && *at == steps && part.dims.iter().product::<u64>() == output.count;
+    let alike = *from == steps.plus(&Index::constant(first)) && input.ty.bytes() == output.ty.bytes();
+    let first = u64::try_from(first).ok()?;
+    let fits = first.checked_add(output.count).is_some_and(|end| end <= input.count);
+    (whole && alike && fits && loops.in_place.is_empty()).then_some(first)
 }
 
 /// Whether `loops` only stores every element of its input where it was, whatever type either says they have.
@@ -1388,14 +1446,19 @@ impl Pass<'_, '_> {
             return;
         }
         // A fold of no more turns than a launch is worth is one launch. Where there are few to fold for, the threads of
-        // a warp share each fold, so that each takes a 32nd of its turns.
+        // a warp share each fold, so that each takes a 32nd of its turns: where its largest input lies side by side
+        // along the fold. Where that lies side by side along the last of the part's own counters, as a matrix's columns
+        // that a row is multiplied by do, threads side by side take steps side by side, each folding by itself.
         let threads = self.fuser.threads;
         let steps: u64 = dims.iter().product();
-        let shared = count > WARP && steps.saturating_mul(WARP) <= threads;
+        let turn: Vec<Index> = (dims.len()..dims.len() + over.len()).map(Index::dim).collect();
+        let largest = (inputs.iter().zip(place(&own, &turn))).max_by_key(|(input, _)| self.shape(**input).count());
+        let along = |at: &Index| dims.len().checked_sub(1).is_some_and(|last| at.counters() == [last]);
+        let across = largest.is_some_and(|(_, at)| at.last().is_some_and(along));
+        let shared = !across && count > WARP && steps.saturating_mul(WARP) <= threads;
         let lanes = if shared { WARP } else { 1 };
         let alone = count.saturating_mul(steps).div_ceil(threads);
         if count <= alone.max(FOLD) * lanes {
-            let turn: Vec<Index> = (dims.len()..dims.len() + over.len()).map(Index::dim).collect();
             let to = Index::ravel(&own, dims);
             let part = self.folded(folding, inits, (dims, over), (&folding.out, &to), shared);
             let group = self.group(vec![part], results);
@@ -1430,13 +1493,18 @@ impl Pass<'_, '_> {
         let to = [dims, &[pieces]].concat();
         let mut parts = Vec::new();
         let mut asks = Vec::new();
-        let all = [dims, &[whole]].concat();
-        let at = Index::ravel(&counters(rank + 1), &to);
-        // Shared pieces take a warp each, and as many of those as there are threads in all.
+        // Shared pieces take a warp each, and as many of those as there are threads in all. Where steps side by side
+        // read side by side, the part's own counters are the last, after the piece's.
+        let (all, own_at, nth) = if across {
+            ([&[whole], dims].concat(), (1..=rank).map(Index::dim).collect(), Index::dim(0))
+        } else {
+            ([dims, &[whole]].concat(), own.clone(), Index::dim(rank))
+        };
+        let at = Index::ravel(&[&own_at[..], std::slice::from_ref(&nth)].concat(), &to);
         parts.push(self.folded(folding, inits, (&all, &[piece]), (&folding.held, &at), shared));
-        let turn = Index::dim(rank).times(piece as i64).plus(&Index::dim(rank + 1));
+        let turn = nth.times(piece as i64).plus(&Index::dim(rank + 1));
         let extents = [&all[..], &[piece]].concat();
-        asks.push(place(&own, &turn.unravel(over, &extents)));
+        asks.push(place(&own_at, &turn.unravel(over, &extents)));
         if rest > 0 {
             let at = [&own[..], &[Index::constant(whole as i64)]].concat();
             let to = Index::ravel(&at, &to);

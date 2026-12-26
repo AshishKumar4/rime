@@ -11,6 +11,7 @@ use std::rc::Rc;
 use crate::Error;
 use crate::eval::{self, Alone, Bytes};
 use crate::flat::rename;
+use crate::number::Number;
 use crate::program::{Literal, Node, Op, Program, Shape, Value};
 
 /// What makes two nodes of one body alike: what they do, their bodies by what those compute, of what, and what they
@@ -33,7 +34,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
             }
             let made = match folded(program, &node, &known)? {
                 Some(literals) => node.results.iter().zip(literals).map(|(value, literal)| constant(*value, literal)).collect(),
-                None => vec![node],
+                None => vec![sliced(program, node, &known)],
             };
             for node in made {
                 if let Op::Constant(literal) = &node.op {
@@ -196,6 +197,25 @@ fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Re
         .collect::<Result<_, _>>()?;
     let results = eval::node(program, node, ins, &Alone(0))?;
     Ok(Some(results.iter().zip(&made).map(|(bytes, shape)| literal(bytes, shape)).collect()))
+}
+
+/// `node`, or where it is a dynamic slice at starts that are constants, the slice there: each start moved in as far as
+/// the slice then fits, as a dynamic slice moves it. A layer of a scan written out turn by turn is so (`apart`).
+fn sliced(program: &Program, node: Node, known: &HashMap<Value, Literal>) -> Node {
+    let (Op::DynamicSlice, [of, starts @ ..]) = (&node.op, &node.operands[..]) else {
+        return node;
+    };
+    let (from, to) = (&program.values[*of].dims, &program.values[node.results[0]].dims);
+    let start = |(start, (from, to)): (&Value, (&u64, &u64))| {
+        let element = program.values[*start].element;
+        let at = Number::read(element, &known.get(start)?.bytes).integer(element);
+        u64::try_from(at.clamp(0, i128::from(from - to))).ok()
+    };
+    let start: Option<Vec<u64>> = starts.iter().zip(from.iter().zip(to)).map(start).collect();
+    match start {
+        Some(start) => Node { op: Op::Slice { stride: vec![1; start.len()], start }, operands: vec![*of], ..node },
+        None => node,
+    }
 }
 
 /// `bytes` of `shape` as a literal: one element where there are some, all the same.

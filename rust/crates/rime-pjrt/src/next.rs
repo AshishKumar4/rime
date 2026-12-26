@@ -12,10 +12,10 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::Error;
-use crate::flat::{Copied, Counted, constants, copy, counted, rename, steady};
-use crate::number::{Element, Number};
+use crate::flat::{Copied, Counted, constant, constants, copy, counted, counted_on, rename, value};
+use crate::number::Element;
 use crate::partition::Local;
-use crate::program::{Binary, Body, Compare, Literal, Node, Op, Program, Shape, Value};
+use crate::program::{Binary, Body, Compare, Node, Op, Program, Shape, Value};
 
 /// Has each loop of `local` that can gather for its next turn do so, and says whether there was one.
 pub(crate) fn ahead(local: &mut Local) -> Result<bool, Error> {
@@ -58,20 +58,6 @@ fn untried(program: &Program, tried: &BTreeSet<usize>) -> Option<(usize, usize)>
     None
 }
 
-fn value(program: &mut Program, shape: Shape) -> Value {
-    program.values.push(shape);
-    program.values.len() - 1
-}
-
-/// A scalar of the type of `like` that is `val`, and the node that makes it.
-fn constant(program: &mut Program, like: Value, val: i128) -> (Value, Node) {
-    let element = program.values[like].element;
-    let mut bytes = vec![0; element.bytes()];
-    Number::Int(val as i64).write(element, &mut bytes);
-    let at = value(program, Shape { element, dims: Vec::new() });
-    (at, Node { op: Op::Constant(Literal { bytes, splat: true }), results: vec![at], ..Node::default() })
-}
-
 /// `a + b`, and the node that makes it.
 fn sum(program: &mut Program, a: Value, b: Value) -> (Value, Node) {
     let at = value(program, program.values[a].clone());
@@ -93,15 +79,9 @@ fn pipeline(local: &mut Local, at: usize, nth: usize, tried: &mut BTreeSet<usize
     };
     let turn = &program.bodies[body];
     let counter = turn.args[slot];
-    // What depends on nothing that changes from turn to turn but the count, and of that what depends on the count: what
-    // depends on nothing at all is the same in every turn, and is not made again for each.
-    let steady: HashSet<Value> = steady(turn, slot).into_iter().collect();
-    let mut counted_on = HashSet::from([counter]);
-    for node in turn.nodes.iter().filter(|node| node.results.iter().all(|at| steady.contains(at))) {
-        if node.operands.iter().chain(&node.captures).any(|of| counted_on.contains(of)) {
-            counted_on.extend(&node.results);
-        }
-    }
+    // What depends on the count and on nothing else that changes from turn to turn: what depends on nothing at all is the
+    // same in every turn, and is not made again for each.
+    let counted_on = counted_on(turn, slot);
     // What exchanges of that need, but for what needs nothing, which each copy makes for itself.
     let made: HashMap<Value, usize> =
         turn.nodes.iter().enumerate().flat_map(|(nth, node)| node.results.iter().map(move |at| (*at, nth))).collect();

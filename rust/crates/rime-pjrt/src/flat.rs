@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::Error;
 use crate::number::Number;
-use crate::program::{Binary, Body, Compare, Composite, Function, Node, Op, Program, Value};
+use crate::program::{Binary, Body, Compare, Composite, Function, Literal, Node, Op, Program, Shape, Value};
 
 /// `program` in that form.
 pub(crate) fn flat(program: &Program) -> Result<Program, Error> {
@@ -222,6 +222,34 @@ pub(crate) fn steady(turn: &Body, counter: usize) -> Vec<Value> {
         }
     }
     found
+}
+
+/// Of the values of `turn` that depend on nothing that changes from turn to turn but the count ([`steady`]), those that
+/// depend on the count, its argument `counter` among them: what depends on nothing at all is the same in every turn.
+pub(crate) fn counted_on(turn: &Body, counter: usize) -> HashSet<Value> {
+    let steady: HashSet<Value> = steady(turn, counter).into_iter().collect();
+    let mut counted_on = HashSet::from([turn.args[counter]]);
+    for node in turn.nodes.iter().filter(|node| node.results.iter().all(|at| steady.contains(at))) {
+        if node.operands.iter().chain(&node.captures).any(|of| counted_on.contains(of)) {
+            counted_on.extend(&node.results);
+        }
+    }
+    counted_on
+}
+
+/// A new value of `program` of `shape`.
+pub(crate) fn value(program: &mut Program, shape: Shape) -> Value {
+    program.values.push(shape);
+    program.values.len() - 1
+}
+
+/// A scalar of the type of `like` that is `val`, and the node that makes it.
+pub(crate) fn constant(program: &mut Program, like: Value, val: i128) -> (Value, Node) {
+    let element = program.values[like].element;
+    let mut bytes = vec![0; element.bytes()];
+    Number::Int(val as i64).write(element, &mut bytes);
+    let at = value(program, Shape { element, dims: Vec::new() });
+    (at, Node { op: Op::Constant(Literal { bytes, splat: true }), results: vec![at], ..Node::default() })
 }
 
 /// The turns of a loop that counts up to a limit, where both ends and the step are known: `inits` is what its state

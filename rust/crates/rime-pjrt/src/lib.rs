@@ -19,6 +19,7 @@
 mod abi;
 mod ahead;
 mod alike;
+mod apart;
 pub mod client;
 pub mod compile;
 mod composed;
