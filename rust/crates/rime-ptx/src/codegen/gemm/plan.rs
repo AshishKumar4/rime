@@ -18,14 +18,14 @@ use rime_schedule::plan::snake_band;
 pub const GEMM_MAX_STAGES: u32 = 32;
 
 /// Trailer bytes reserved past `stages` ring slots for mbarriers, TMEM address, CLC buffer, and
-/// cached gathered-row indices (1024 B up to 8 stages, 2048 B for 9..=29, 3072 B for 30..=32).
+/// cached gathered-row indices (1024 B up to 8 stages, 2048 B for 9..=32; worst-case 32-stage
+/// layout uses `40*32 + 80 + 512 = 1872 B <= 2048 B` while leaving `< 2048 B` unused on `2048 B`
+/// minimum TMA stages).
 pub const fn gemm_stage_trailer_bytes(stages: u32) -> u32 {
     if stages <= 8 {
         1024
-    } else if stages <= 29 {
-        2048
     } else {
-        3072
+        2048
     }
 }
 
@@ -505,8 +505,8 @@ pub fn gemm_stage_budget_bounded(
         }
         return Ok((requested_stages, stage_stride, total));
     }
-    // Closed-form fit across the three trailer tiers:
-    // stages <= 8 -> 1024B trailer; 9..=29 -> 2048B trailer; 30..=32 -> 3072B trailer.
+    // Closed-form fit across the two trailer tiers:
+    // stages <= 8 -> 1024B trailer; 9..=32 -> 2048B trailer.
     let fit1 = if max_smem_bytes > 1024 {
         let n = (max_smem_bytes - 1024) / stage_stride;
         let c = if cap < 8 { cap } else { 8 };
@@ -516,24 +516,11 @@ pub fn gemm_stage_budget_bounded(
     };
     let fit2 = if cap > 8 && max_smem_bytes > 2048 {
         let n = (max_smem_bytes - 2048) / stage_stride;
-        let c = if cap < 29 { cap } else { 29 };
-        if n > c { c } else { n }
-    } else {
-        0
-    };
-    let fit3 = if cap > 29 && max_smem_bytes > 3072 {
-        let n = (max_smem_bytes - 3072) / stage_stride;
         if n > cap { cap } else { n }
     } else {
         0
     };
-    let stages = if fit3 > 29 {
-        fit3
-    } else if fit2 > 8 {
-        fit2
-    } else {
-        fit1
-    };
+    let stages = if fit2 > 8 { fit2 } else { fit1 };
     if stages < 2 {
         return Err(GemmPlanError::SmemBudgetExceeded);
     }

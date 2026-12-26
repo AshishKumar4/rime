@@ -5492,9 +5492,22 @@ mod tests {
                 bs_b_ref[c * 256 + kk] = decode_e2m1(nib) * decode_ue4m3(bs_sfb[c * 16 + kk / 16]);
             }
         }
+        let bs_tma_a = bs_nv_k
+            .formal_abi
+            .tma_expectations
+            .iter()
+            .find(|t| t.param_index == 0)
+            .expect("tmap_a expectation");
+        let bs_tma_b = bs_nv_k
+            .formal_abi
+            .tma_expectations
+            .iter()
+            .find(|t| t.param_index == 1)
+            .expect("tmap_b expectation");
+        let bs_cluster_x = bs_nv_k.formal_abi.required_cluster[0].max(1);
         let bs_res = run_ptx_grid(
             &bs_nv_k.ptx_text,
-            [1, 1],
+            [bs_cluster_x, 1],
             bs_nv_k.threads_per_block,
             bs_nv_k.smem_bytes,
             &[
@@ -5504,8 +5517,8 @@ mod tests {
                         buf: 0,
                         rows: 128,
                         cols: 128,
-                        box_rows: 128,
-                        box_cols: 64,
+                        box_rows: bs_tma_a.box_dim[1],
+                        box_cols: bs_tma_a.box_dim[0],
                         elem_bytes: 1,
                     },
                 ),
@@ -5515,8 +5528,8 @@ mod tests {
                         buf: 1,
                         rows: 192,
                         cols: 128,
-                        box_rows: 192,
-                        box_cols: 64,
+                        box_rows: bs_tma_b.box_dim[1],
+                        box_cols: bs_tma_b.box_dim[0],
                         elem_bytes: 1,
                     },
                 ),
