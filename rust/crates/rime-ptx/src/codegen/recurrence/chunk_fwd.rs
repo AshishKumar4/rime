@@ -1599,11 +1599,11 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                 body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
                 emit_tile_addr(body, core_matrix, "%r_k_addr", "%r_lr", "%r_lcb", dk_pad * 2);
                 body.push("ld.shared.v2.b32 {%r_pk0, %r_pk1}, [%r_saddr];".into());
-                for (pair, adjacent) in QUAD.chunks_exact(2).enumerate() {
+                for (pair, &[low, high]) in QUAD.as_chunks::<2>().0.iter().enumerate() {
                     body.push(format!("mov.b32 {{%h0, %h1}}, %r_pk{pair};"));
-                    emit_unpack_16_to_f32(body, adjacent[0], dtype);
+                    emit_unpack_16_to_f32(body, low, dtype);
                     body.push("mov.b16 %h0, %h1;".into());
-                    emit_unpack_16_to_f32(body, adjacent[1], dtype);
+                    emit_unpack_16_to_f32(body, high, dtype);
                 }
                 for (value, scale) in QUAD.into_iter().zip(scales.iter().cycle()) {
                     body.push(format!("mul.f32 {value}, {value}, {scale};"));
