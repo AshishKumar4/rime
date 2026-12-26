@@ -60,8 +60,8 @@ jobs:
       - &emulator
         name: Install the emulated GPUs
         env:
-          BUNDLE: https://github.com/AshishKumar4/nvgpu-lean/releases/download/bundle-89595c3c7d10/nvgpu-lean-bundle.tar.gz
-          SHA256: 2557a9379347671072e1918d8cd6cf6a04e6655d0fdb6838377afcd946e30313
+          BUNDLE: https://github.com/AshishKumar4/nvgpu-lean/releases/download/bundle-ff5c2ea98faf/nvgpu-lean-bundle.tar.gz
+          SHA256: 1b317da853e46c460ad8ae20d18f74d1fef3b7be6b9bd6b9411bdcf1b3078a9d
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o bundle.tar.gz "$BUNDLE"
@@ -82,7 +82,9 @@ jobs:
           . "$RUNNER_TEMP/nvgpu-lean/env.sh"
           sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --release --locked --lib
           # What needs four devices that run kernels and wait for each other, as nvgpu-lean's do, one test at a time.
-          NVGPU_LEAN_GPU=b200x4 sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml \
+          # An interrupted rank may never enter the first barrier. Let its peers
+          # execute the cancellation path even when no fourth launch arrives.
+          NVGPU_LEAN_GPU=b200x4 NVGPU_LEAN_GANG_MS=5000 sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml \
             --release --locked --lib -- --ignored running:: --test-threads=1
           PJRT_NAMES_AND_LIBRARY_PATHS="rime_cuda:$target/release/librime_pjrt_cuda.so" \
             "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-cuda/tests/jax_client.py

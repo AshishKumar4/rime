@@ -12,7 +12,7 @@ use crate::Error;
 use crate::client::Transfers;
 use crate::exchange::{Exchange, Kind, Peers};
 use crate::number::{Class, Element, Number, fused};
-use crate::program::{Binary, Compare, Composite, Dot, Literal, Node, Op, Program, Shape, Unary, Value};
+use crate::program::{Binary, Compare, Composite, Dot, Grouped, Literal, Node, Op, Program, Shape, Unary, Value};
 
 /// A tensor's elements in row-major order.
 pub(crate) type Bytes = Rc<Vec<u8>>;
@@ -317,7 +317,7 @@ pub(crate) fn compute(
     ins: &[&[u8]],
     to: &[&Shape],
 ) -> Result<Vec<Vec<u8>>, Error> {
-    if matches!(op, Op::Same | Op::Constrain(_) | Op::Place(_)) {
+    if matches!(op, Op::Same | Op::Barrier | Op::Constrain(_) | Op::Place(_)) {
         return Ok(ins.iter().map(|bytes| bytes.to_vec()).collect());
     }
     // A token holds nothing.
@@ -377,6 +377,7 @@ pub(crate) fn compute(
         }
         Op::Bitcast | Op::Reshape => out.copy_from_slice(ins[0]),
         Op::Dot(dot) => dots(dot, of, ins, to, &mut out),
+        Op::Grouped(kind) => grouped(*kind, of, ins, to, &mut out)?,
         Op::Concatenate { dim } => {
             let inner = size * to.dims[dim + 1..].iter().product::<u64>() as usize;
             let mut filled = 0;
@@ -550,6 +551,40 @@ fn moves(op: &Op, of: &[&Shape], ins: &[&[u8]], to: &Shape, out: &mut [u8]) -> R
             });
         }
         other => return Err(Error::internal(format!("{other:?} was to be computed as one operation"))),
+    }
+    Ok(())
+}
+
+/// Execute the dense product on each group's own rows. Empty experts'
+/// gradients are zero, and no unused row participates in another expert.
+fn grouped(kind: Grouped, of: &[&Shape], ins: &[&[u8]], to: &Shape, out: &mut [u8]) -> Result<(), Error> {
+    let word = |bytes: &[u8]| Number::read(Element::S32, bytes).int() as u64;
+    let offsets: Vec<_> = ins[2].as_chunks::<4>().0.iter().map(|bytes| word(bytes)).collect();
+    let contract = match kind {
+        Grouped::Forward => (1, 0),
+        Grouped::Input => (1, 1),
+        Grouped::Weight => (0, 0),
+    };
+    let dot = Dot { batch: Vec::new(), contract: vec![contract], tf32: false };
+    for (group, span) in offsets.windows(2).enumerate() {
+        let (start, end) = (span[0], span[1]);
+        if start > end || end > of[0].dims[0] {
+            return Err(Error::invalid("group offsets are not a partition of the rows"));
+        }
+        let part = |of: &Shape| {
+            let mut shape = of.clone();
+            let row = of.bytes() / of.dims[0] as usize;
+            let range = if of.dims.len() == 3 {
+                shape.dims.remove(0);
+                group * row..(group + 1) * row
+            } else {
+                shape.dims[0] = end - start;
+                start as usize * row..end as usize * row
+            };
+            (shape, range)
+        };
+        let [(a, left), (b, right), (c, result)] = [of[0], of[1], to].map(part);
+        dots(&dot, &[&a, &b], &[&ins[0][left], &ins[1][right]], &c, &mut out[result]);
     }
     Ok(())
 }

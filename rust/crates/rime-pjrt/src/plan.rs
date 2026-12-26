@@ -94,6 +94,7 @@ fn flatten(compiled: &Compiled, steps: &[Step], said: &mut Vec<Said>, loops: &mu
             Action::Copy | Action::Zero => "copy",
             Action::Exchange(..) => "exchange",
             Action::Transfer { .. } => "transfer",
+            Action::Barrier => "barrier",
             Action::Loop { steps, .. } => {
                 let start = said.len();
                 said.push(Said { kind: "loop_start", reads, writes: Vec::new() });

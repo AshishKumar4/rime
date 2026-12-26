@@ -144,6 +144,8 @@ class SkuBoundsSummaryDict(TypedDict):
     tensor_macs_16_per_cycle: float | None
     tensor_macs_tf32_per_cycle: float | None
     tensor_macs_8_per_cycle: float | None
+    tensor_macs_4_per_cycle: float | None
+    tensor_macs_4_k96_per_cycle: float | None
     pipes: dict[str, tuple[int, int]]
 
 class SkuRooflineBoundDict(TypedDict):
@@ -1106,6 +1108,8 @@ def facts_sku_roofline_bound(
     macs_16: int = 0,
     macs_tf32: int = 0,
     macs_8: int = 0,
+    macs_4: int = 0,
+    macs_4_k96: int = 0,
     macs_f64: int = 0,
     issued_warps: int = 0,
     pipe_warps: Mapping[str, int] = ...,
