@@ -670,12 +670,13 @@ fn sums_that_are_folded_together_are_whole_where_one_has_to_be() {
 }
 
 /// Weights that each layer brings together are in memory for a few layers, and not all of them from the start. Those that
-/// are used again on the way back are brought together again only where there is no memory to hold them until then. However
-/// that is, the device waits for the first of them alone: the others come while it computes the layers before theirs.
+/// are used again on the way back are brought together again only where there is no memory to hold them until then, those
+/// that would be held the longest first, as few as fit. However that is, the device waits for the first of them alone: the
+/// others come while it computes the layers before theirs. Less memory than the least that holds them is refused.
 #[test]
 fn layers_hold_only_the_weights_they_are_about_to_use() {
     const LAYERS: usize = 12;
-    let compiled = |back: bool, memory: Option<u64>, way: fn(Program, &Options, &Target) -> Result<Compiled, Error>| {
+    let program = |back: bool| {
         let mut maker = Maker::new(1);
         // It takes less to bring a layer's weights together than to add up its results in parts, and less than the layer.
         let of = (Element::F32, &[1 << 16, 4096][..]);
@@ -688,25 +689,34 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
         let mut program = maker.returns(&[x]);
         program.partitions = 8;
         program.functions[0].params.iter_mut().for_each(|param| param.sharding = Some(over(vec![along(&[DATA]), along(&[])])));
-        let on = Target { device: Some(B200), devices: (0..8).collect(), memory, ..Target::default() };
-        let compiled = way(program, &anywhere(), &on).expect("a program");
+        program
+    };
+    let on = |memory| Target { device: Some(B200), devices: (0..8).collect(), memory, ..Target::default() };
+    let compiled = |back: bool, memory: Option<u64>, way: fn(Program, &Options, &Target) -> Result<Compiled, Error>| {
+        let compiled = way(program(back), &anywhere(), &on(memory)).expect("a program");
         let is_gather = |step: &&Step| matches!(&step.action, Action::Exchange(what, _) if matches!(what.kind, Kind::AllGather { .. }));
         let gathers: Vec<&Step> = compiled.steps.iter().filter(is_gather).collect();
         let tensors: BTreeSet<usize> = gathers.iter().flat_map(|step| &step.writes).copied().collect();
         let (waits, one) = exposed(&compiled.steps, &compiled.tensors, &Speeds::of(Some(&B200), &[]));
         assert!(waits < 1.01 * one, "{waits} s of waiting, where an exchange takes {one}: {back} {memory:?}");
-        (gathers.len(), tensors.len(), compiled.plan.bytes)
+        (gathers.len(), tensors.len(), compiled.bytes())
     };
     let (gathers, tensors, few) = compiled(false, None, compile);
     assert!(gathers == LAYERS && tensors <= 4, "{tensors} tensors of {gathers}");
     let (gathers, tensors, all) = compiled(true, Some(1 << 40), compile);
     assert_eq!((gathers, tensors), (LAYERS, LAYERS));
-    // In a memory that no way of it fits, which compiling refuses, the way of it that takes the least.
-    let (gathers, tensors, less) = compiled(true, Some(1 << 30), least);
+    // In a memory that no way of it fits, the way of it that takes the least.
+    let (most, tensors, less) = compiled(true, Some(1 << 30), least);
     // Those that are used again soon are held from one use to the other, beside those on their way.
-    let held = 2 * LAYERS - gathers;
-    assert!((3 * LAYERS / 2..2 * LAYERS).contains(&gathers) && tensors <= held + 4, "{tensors} tensors of {gathers}");
+    let held = 2 * LAYERS - most;
+    assert!((3 * LAYERS / 2..2 * LAYERS).contains(&most) && tensors <= held + 4, "{tensors} tensors of {most}");
     assert!(few < less && less < all, "{less} bytes of {all}, and {few} on the way there");
+    // Halfway between, some are gathered again, and fewer than where all that can be are.
+    let between = less + (all - less) / 2;
+    let (gathers, _, bytes) = compiled(true, Some(between), compile);
+    assert!(bytes <= between && (LAYERS + 1..most).contains(&gathers), "{gathers} gathers of {most} in {bytes} bytes of {between}");
+    let refused = compile(program(true), &anywhere(), &on(Some(less - 1))).expect_err("too little memory");
+    assert_eq!(refused.code, crate::Code::ResourceExhausted, "{}", refused.message);
 }
 
 /// A loop of `layers` layers, each of which uses its weights of all that devices hold in parts, as JAX's scan of a model's

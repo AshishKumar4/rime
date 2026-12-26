@@ -1185,6 +1185,12 @@ def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
         )
 
 
+def unemitted(walk: dict) -> dict:
+    """An emitted channel walk as Rime plans it (`codegen_plan_channel_walk`): its launches without their kernels."""
+    launches = [{key: value for key, value in launch.items() if key != "kernel"} for launch in walk["launches"]]
+    return {**walk, "launches": launches}
+
+
 def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> None:
     # Canonical lowercase swizzle + plan -> emit chunked recurrence round-trip across SMs,
     # including coherent unpinned C=64 matching chunk_bwd, explicit requested_chunk_size=128,
@@ -1279,12 +1285,17 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
             assert "red.global" not in launch["ptx_text"]
             kernels.append(launch)
     # A diagonal recurrence's forward and backward over rows of spans: a summary, a join and a walk through
-    # their scratch, each launch bound to the composite's operands, results and scratch buffers.
+    # their scratch, each launch bound to the composite's operands, results and scratch buffers; planned without
+    # emitting, the same launches without their kernels, and a call the emitter refuses refused.
     for backward in (False, True):
         walked = rime.codegen_emit_diagonal_scan_ptx("sm_103a", 8, 4096, 2560, has_starts=True, backward=backward)
         assert [launch["stage"] for launch in walked["launches"]] == ["summary", "join", "walk"]
         assert len(walked["scratch"]) == (3 if backward else 2) and walked["layout"]["spans"] > 1
+        planned = rime.codegen_plan_channel_walk("sm_103a", 8, 4096, 2560, has_starts=True, backward=backward)
+        assert (planned.pop("admitted"), planned.pop("reason")) == (True, None) and planned == unemitted(walked)
         kernels.extend(launch["kernel"] for launch in walked["launches"])
+    declined = rime.codegen_plan_channel_walk("sm_103a", 1, 64, 96, gate_group=5)
+    assert not declined["admitted"] and declined["reason"] and not declined["launches"]
     # Mamba's selective scan over one 4096-token row of 5120 channels and 16 states, its step biased: spans, and the
     # backward's B and C gradients summed over the blocks by a reduction of its own.
     for backward in (False, True):
@@ -1294,6 +1305,10 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         stages = ["summary", "join", "walk"] + (["reduce"] if backward else [])
         assert [launch["stage"] for launch in scanned["launches"]] == stages
         assert len(scanned["scratch"]) == (4 if backward else 2) and scanned["layout"]["spans"] > 1
+        planned = rime.codegen_plan_channel_walk(
+            "sm_103a", 1, 4096, 5120, states=16, biased=True, has_starts=True, backward=backward
+        )
+        assert (planned.pop("admitted"), planned.pop("reason")) == (True, None) and planned == unemitted(scanned)
         kernels.extend(launch["kernel"] for launch in scanned["launches"])
     # A forked scan over one 4096-token row of a decision tree's documents, a given state and 64 held: one span, the
     # forward a walk through no scratch, the backward its walk and reduction.
