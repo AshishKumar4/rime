@@ -2384,7 +2384,7 @@ fn gemm_raw_bytes(
 }
 
 /// Whether what TMA cannot load is staged as TMA would have put it, so that tensor cores read it as the rest.
-const fn stages_rows(req: GemmPlanRequest, exec_family: NvidiaIsaFamily) -> bool {
+pub(crate) const fn stages_rows(req: GemmPlanRequest, exec_family: NvidiaIsaFamily) -> bool {
     is_tensor_core_family(exec_family) && !req.kind.is_tgmm()
 }
 
