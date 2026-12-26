@@ -264,14 +264,10 @@ pub fn emit_where(
                     Binary::Sub => format!("sub.f32 {dst}, {a}, {b};"),
                     Binary::Mul => format!("mul.f32 {dst}, {a}, {b};"),
                     Binary::Div if site.accurate => format!("div.rn.f32 {dst}, {a}, {b};"),
-                    Binary::Div => format!("div.full.f32 {dst}, {a}, {b};"),
-                    // NaN where either is: the larger or smaller, else a quiet NaN.
-                    Binary::Max | Binary::Min => {
-                        let op = if op == Binary::Max { "max" } else { "min" };
-                        body.push(format!("{op}.f32 {dst}, {a}, {b};"));
-                        body.push(format!("setp.nan.f32 {SCRATCH_PREDICATE}0, {a}, {b};"));
-                        format!("selp.f32 {dst}, 0f7FFFFFFF, {dst}, {SCRATCH_PREDICATE}0;")
-                    }
+                    Binary::Div => format!("div.approx.f32 {dst}, {a}, {b};"),
+                    // NaN where either is: single hardware NaN-propagating min/max.
+                    Binary::Max => format!("max.NaN.f32 {dst}, {a}, {b};"),
+                    Binary::Min => format!("min.NaN.f32 {dst}, {a}, {b};"),
                 };
                 body.push(line);
             }
@@ -703,7 +699,7 @@ fn emit_erf(body: &mut Vec<String>, a: &str, dst: &str, accurate: bool) {
     if accurate {
         body.push(format!("div.rn.f32 {dst}, {p}, {q};"));
     } else {
-        body.push(format!("div.full.f32 {dst}, {p}, {q};"));
+        body.push(format!("div.approx.f32 {dst}, {p}, {q};"));
     }
 }
 

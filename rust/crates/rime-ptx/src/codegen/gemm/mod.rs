@@ -226,23 +226,18 @@ impl GemmCodegenSpec {
             check_tma_swizzle_row(self.target_sm, self.dtype, self.tile_k, self.swizzle)?;
         }
         let tmem_columns = if is_blackwell_dc {
-            // Single source of truth shared with Stage 4 persistent GEMM (`derive_blackwell_tmem_turns`):
-            // reserves 4 A-scale cols + `ceil(tile_n/32)` rounded to 4-col `x4` chunks (`8` for `<=128`,
-            // `12` for `129..=256`, covering `tile_n = 192 / 248 / 256` without overflowing 256 cols).
-            let (turns, alloc_cols) =
-                derive_blackwell_tmem_turns(self.tile_n, self.dtype.is_block_scaled_fp4(), 512)
-                    .map_err(|e| match e {
-                        GemmPlanError::TmemBudgetExceeded => IsaLegalityError::TmemExceedsBudget {
-                            need: self.tile_n.saturating_add(12),
-                            max: 512,
-                        },
-                        _ => IsaLegalityError::TileAlignmentInvalid {
-                            tile_m: self.tile_m,
-                            tile_n: self.tile_n,
-                            tile_k: self.tile_k,
-                        },
-                    })?;
-            alloc_cols / turns
+            // Single-turn TMEM allocation: reserves 4 A-scale cols + `ceil(tile_n/32)` rounded to
+            // 4-col `x4` chunks (`8` for `<=128`, `12` for `129..=256`).
+            let scale_cols = if self.dtype.is_block_scaled_fp4() {
+                if self.tile_n > 128 { 12 } else { 8 }
+            } else {
+                0
+            };
+            let need = self.tile_n.saturating_add(scale_cols);
+            plan::next_tmem_pow2(need).map_err(|_| IsaLegalityError::TmemExceedsBudget {
+                need,
+                max: 512,
+            })?
         } else {
             0
         };
@@ -4989,9 +4984,12 @@ mod tests {
         //    exact TMEM columns (`tile_n = 248 -> 248 + 12 = 260 -> 512`, no 256-col overflow!).
         assert_eq!(derive_blackwell_tmem_turns(8, false, 512), Ok((2, 32)));
         assert_eq!(derive_blackwell_tmem_turns(16, false, 512), Ok((2, 32)));
+        assert_eq!(derive_blackwell_tmem_turns(112, true, 512), Ok((2, 256)));
         assert_eq!(derive_blackwell_tmem_turns(192, true, 512), Ok((2, 512)));
-        assert_eq!(derive_blackwell_tmem_turns(248, true, 512), Ok((1, 512)));
+        assert_eq!(derive_blackwell_tmem_turns(248, true, 512), Ok((2, 512)));
         assert_eq!(derive_blackwell_tmem_turns(256, true, 512), Ok((1, 512)));
+        assert_eq!(plan::derive_blackwell_tmem_turns_with_scales(240, 24, 512), Ok((2, 512)));
+        assert_eq!(plan::derive_blackwell_tmem_turns_with_scales(224, 48, 512), Ok((2, 512)));
 
         // Attention and the transposed stages of a chunked recurrence have no transposed TF32 on Blackwell, whose tensor
         // cores read it only swizzled in pieces of 32 bytes (PTX ISA 9.7.18.10.1).
@@ -5761,6 +5759,7 @@ mod tests {
             "%r_row",
             "%r_col0",
             "%r_ld",
+            false,
         );
         tbody.push("L_DONE: ret;".into());
         let tk = PtxModule {
@@ -5787,7 +5786,7 @@ mod tests {
                     PtxRegDecl::named(PtxType::U16, &["%uh0"]),
                     PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
                     PtxRegDecl::named(PtxType::B8, &["%b8_qp"]),
-                    PtxRegDecl::named(PtxType::B32, &["%b_qf16x2", "%b_qpair"]),
+                    PtxRegDecl::named(PtxType::B32, &["%b_qf16x2", "%b_qpair", "%r_pk0", "%r_pk1"]),
                     PtxRegDecl::named(
                         PtxType::U32,
                         &[
@@ -5860,6 +5859,7 @@ mod tests {
             "%r_pr",
             "%r_ld",
             "qw",
+            false,
         );
         qbody.push("ret;".into());
         let qk = PtxModule {
@@ -12855,6 +12855,373 @@ mod tests {
             let p = derive_gemm_plan(req, sm90).unwrap();
             let secs = gemm_plan_seconds(&req, &p, &sm90, GemmReads::NONE).unwrap();
             assert!(secs.is_some_and(|v| v > 0.0), "{kind:?} should be priced: {secs:?}");
+        }
+    }
+
+    #[test]
+    fn blackwell_peak_shared_tmem_smem_epilogue_mxfp4_256_and_grouped_search_behavioral() {
+        use crate::codegen::abi::GridDimRule;
+        use crate::codegen::cost::cheapest_gemm_request_for_layout;
+        use crate::codegen::gemm::GemmEpilogueScales;
+        use crate::codegen::gemm::grouped::{
+            GroupedCall, GroupedGemmSpec, emit_grouped_gmm_ptx_called,
+        };
+        use crate::codegen::gemm::persistent::{
+            Stage4GemmSpec, emit_stage4_gemm_pair, emit_stage4_gemm_ptx_with_facts,
+        };
+        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, read_bf16s, read_f32s, run_ptx_grid};
+
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+
+        // 1. P0-5: Shared scale-factor TMEM unlocks `tmem_turns == 2` at `tile_n = 240` (NVFP4)
+        // and `tile_n = 224, tile_k = 256` (NVFP4), and P1-5 defaults `MxFp4` at `K >= 256` to `tile_k = 256`.
+        let nv_240 = GemmPlanRequest {
+            kind: GemmKernelKind::Dense,
+            dtype: MmaDType::NvFp4,
+            output_dtype: GemmOutputDType::Bf16,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::BlockScaledNvFp4,
+            gather_mode: GemmGatherMode::None,
+            m: 256,
+            n: 480,
+            k: 256,
+            groups: 1,
+            persistent: true,
+            uses_clc: false,
+            uses_pdl: false,
+            accumulate: false,
+            tiled_scales: false,
+            accurate: false,
+            requested_tile_m: 128,
+            requested_tile_n: 240,
+            requested_tile_k: 128,
+            requested_stages: 0,
+            requested_splits: 1,
+        };
+        let p_nv240 = derive_gemm_plan(nv_240, b300).unwrap();
+        assert_eq!(p_nv240.tmem_turns, 2);
+        assert_eq!(p_nv240.tmem_columns, 512);
+
+        let mx4_req = GemmPlanRequest {
+            dtype: MmaDType::MxFp4,
+            scale_mode: GemmScaleMode::BlockScaledNvFp4,
+            m: 128,
+            n: 128,
+            k: 256,
+            requested_tile_m: 0,
+            requested_tile_n: 0,
+            requested_tile_k: 0,
+            ..nv_240
+        };
+        let p_mx4 = derive_gemm_plan(mx4_req, b300).unwrap();
+        assert_eq!(p_mx4.tile_k, 256, "MxFp4 at K>=256 must default to tile_k=256");
+        assert_eq!(p_mx4.tmem_turns, 2);
+
+        // 2. P0-10: 256-expert MoE (`m_per_g = 16`) picks small `tile_m` on Blackwell (not 256!)
+        // and `cheapest_gemm_request_for_layout` searches GroupedGmm tiles on Hopper & Blackwell.
+        let moe_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::Bf16,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::None,
+            gather_mode: GemmGatherMode::None,
+            m: 4096,
+            n: 4096,
+            k: 4096,
+            groups: 256,
+            persistent: true,
+            uses_clc: false,
+            uses_pdl: false,
+            accumulate: false,
+            tiled_scales: false,
+            accurate: false,
+            requested_tile_m: 0,
+            requested_tile_n: 0,
+            requested_tile_k: 0,
+            requested_stages: 0,
+            requested_splits: 1,
+        };
+        let p_moe_bw = derive_gemm_plan(moe_req, b300).unwrap();
+        assert_eq!(p_moe_bw.tile_m, 64, "256-expert m_per_g=16 BF16 GroupedGmm should pick tile_m=64");
+        let p_moe_h = derive_gemm_plan(moe_req, h100).unwrap();
+        assert_eq!((p_moe_h.tile_m, p_moe_h.tile_n), (64, 128));
+        let (_, searched_h, _) =
+            cheapest_gemm_request_for_layout(moe_req, &h100, (false, 1), GemmReads::NONE, |_, _| Ok(()))
+                .unwrap();
+        assert!(searched_h.tile_m == 64 && searched_h.tile_n >= 128);
+
+        // 3. P0-3: Blackwell `local_m=64` and `local_m=128` Dense BF16 GEMMs use the warp-local
+        // coalesced SMEM store path (`smem_bytes >= base + local_m * 32`) and match exact math.
+        for (m, n, k, tm) in [(64u32, 64u32, 64u32, 64u32), (128, 128, 64, 128)] {
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::Dense,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m,
+                n,
+                k,
+                groups: 1,
+                persistent: true,
+                uses_clc: false,
+                uses_pdl: false,
+                accumulate: false,
+                tiled_scales: false,
+                accurate: false,
+                requested_tile_m: tm,
+                requested_tile_n: n,
+                requested_tile_k: 64,
+                requested_stages: 0,
+                requested_splits: 1,
+            };
+            let lp = derive_gemm_plan(req, b300).unwrap();
+            let k_out = emit_stage4_gemm_ptx_with_facts(
+                Stage4GemmSpec {
+                    target_sm: TargetSm::Sm103a,
+                    req,
+                    b_kn: false,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                b300,
+            )
+            .unwrap();
+            let base = lp.stage_stride_bytes * lp.stages + plan::gemm_stage_trailer_bytes(lp.stages);
+            assert_eq!(lp.smem_bytes, base + tm * 32);
+            assert_eq!(k_out.smem_bytes, lp.smem_bytes);
+            let a_vals: Vec<f32> = (0..(m * k) as usize)
+                .map(|i| (((i * 7 + 3) % 9) as f32 - 4.0) * 0.25)
+                .collect();
+            let b_vals: Vec<f32> = (0..(n * k) as usize)
+                .map(|i| (((i * 5 + 1) % 7) as f32 - 3.0) * 0.25)
+                .collect();
+            let a_exp = &k_out.formal_abi.tma_expectations[0];
+            let b_exp = &k_out.formal_abi.tma_expectations[1];
+            let res = run_ptx_grid(
+                &k_out.ptx_text,
+                [lp.active_ctas, 1],
+                k_out.threads_per_block,
+                k_out.smem_bytes,
+                &[
+                    (
+                        "tmap_a",
+                        ParamVal::Tma2d {
+                            buf: 0,
+                            rows: m,
+                            cols: k,
+                            box_rows: a_exp.box_dim[1],
+                            box_cols: a_exp.box_dim[0],
+                            elem_bytes: 2,
+                        },
+                    ),
+                    (
+                        "tmap_b",
+                        ParamVal::Tma2d {
+                            buf: 1,
+                            rows: n,
+                            cols: k,
+                            box_rows: b_exp.box_dim[1],
+                            box_cols: b_exp.box_dim[0],
+                            elem_bytes: 2,
+                        },
+                    ),
+                    ("p_out", ParamVal::Buf(2)),
+                    ("p_m", ParamVal::U32(m)),
+                    ("p_n", ParamVal::U32(n)),
+                    ("p_k", ParamVal::U32(k)),
+                ],
+                vec![bf16_bytes(&a_vals), bf16_bytes(&b_vals), vec![0u8; (m * n * 2) as usize]],
+            );
+            let got = read_bf16s(&res.buffers[2]);
+            for r in 0..m as usize {
+                for c in 0..n as usize {
+                    let mut acc = 0.0f32;
+                    for kk in 0..k as usize {
+                        acc += a_vals[r * k as usize + kk] * b_vals[c * k as usize + kk];
+                    }
+                    let exp = f32::from_bits(acc.to_bits() & 0xffff_0000);
+                    let g = got[r * n as usize + c];
+                    assert!((g - exp).abs() <= 0.125, "tm={tm} ({r},{c}) got={g} exp={exp}");
+                }
+            }
+        }
+
+        // 4. P1-3: `build_dense_finish` 2D grid (`grid.y > 1`) + v4 vectorization + unaligned tail.
+        for n in [1024u32, 1026u32] {
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::Dense,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m: 4,
+                n,
+                k: 512,
+                groups: 1,
+                persistent: false,
+                uses_clc: false,
+                uses_pdl: false,
+                accumulate: false,
+                tiled_scales: false,
+                accurate: false,
+                requested_tile_m: 64,
+                requested_tile_n: 64,
+                requested_tile_k: 64,
+                requested_stages: 0,
+                requested_splits: 2,
+            };
+            let pair = emit_stage4_gemm_pair(
+                Stage4GemmSpec {
+                    target_sm: TargetSm::Sm103a,
+                    req,
+                    b_kn: false,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                b300,
+                Hooks::default(),
+            )
+            .unwrap()
+            .unwrap();
+            let fin = &pair.finish;
+            let gy = match fin.formal_abi.grid_rules[1] {
+                GridDimRule::Fixed(v) => v,
+                other => panic!("unexpected finish grid.y: {other:?}"),
+            };
+            if n == 1026 {
+                assert_eq!(gy, 2, "N=1026 with 256*4=1024 cols/CTA must launch 2 column blocks");
+            }
+            let sums: Vec<f32> = (0..(4 * n) as usize)
+                .map(|i| ((i % 19) as f32 - 9.0) * 0.5)
+                .collect();
+            let sum_bytes: Vec<u8> = sums.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let res = run_ptx_grid(
+                &fin.ptx_text,
+                [4, gy],
+                fin.threads_per_block,
+                0,
+                &[
+                    ("p_sums", ParamVal::Buf(0)),
+                    ("p_out", ParamVal::Buf(1)),
+                    ("p_m", ParamVal::U32(4)),
+                    ("p_n", ParamVal::U32(n)),
+                ],
+                vec![sum_bytes, vec![0u8; (4 * n * 2) as usize]],
+            );
+            let got = read_bf16s(&res.buffers[1]);
+            for idx in 0..(4 * n) as usize {
+                assert_eq!(got[idx], sums[idx], "n={n} idx={idx}");
+            }
+        }
+
+        // 5. P0-3 scattered GroupedGmm through warp-local SMEM coalesced store with sentinel `-1`.
+        let g_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::F32,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::None,
+            gather_mode: GemmGatherMode::None,
+            m: 64,
+            n: 64,
+            k: 64,
+            groups: 1,
+            persistent: true,
+            uses_clc: false,
+            uses_pdl: false,
+            accumulate: false,
+            tiled_scales: false,
+            accurate: false,
+            requested_tile_m: 64,
+            requested_tile_n: 64,
+            requested_tile_k: 64,
+            requested_stages: 0,
+            requested_splits: 1,
+        };
+        let g_lp = derive_gemm_plan(g_req, b300).unwrap();
+        let g_gen = emit_grouped_gmm_ptx_called(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: g_req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            b300,
+            GroupedCall { scatter: true, ..GroupedCall::default() },
+        )
+        .unwrap();
+        let a_vals: Vec<f32> = vec![1.0f32; 64 * 64];
+        let w_vals: Vec<f32> = vec![0.5f32; 64 * 64];
+        let offs: Vec<u8> = [0u32, 64u32].into_iter().flat_map(u32::to_le_bytes).collect();
+        let scatter: Vec<u8> = (0..64u32)
+            .map(|r| if r == 1 { u32::MAX } else { 63 - r })
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let ga_exp = &g_gen.formal_abi.tma_expectations[0];
+        let gw_exp = &g_gen.formal_abi.tma_expectations[1];
+        let g_res = run_ptx_grid(
+            &g_gen.ptx_text,
+            [g_lp.active_ctas, 1],
+            g_gen.threads_per_block,
+            g_gen.smem_bytes,
+            &[
+                (
+                    "tmap_a",
+                    ParamVal::Swizzled(
+                        Box::new(ParamVal::Tma2d {
+                            buf: 0,
+                            rows: 64,
+                            cols: 64,
+                            box_rows: ga_exp.box_dim[1],
+                            box_cols: ga_exp.box_dim[0],
+                            elem_bytes: 2,
+                        }),
+                        ga_exp.swizzle,
+                    ),
+                ),
+                (
+                    "tmap_w",
+                    ParamVal::Swizzled(
+                        Box::new(ParamVal::Tma3d {
+                            buf: 1,
+                            batches: 1,
+                            rows: 64,
+                            cols: 64,
+                            box_rows: gw_exp.box_dim[1],
+                            box_cols: gw_exp.box_dim[0],
+                            elem_bytes: 2,
+                        }),
+                        gw_exp.swizzle,
+                    ),
+                ),
+                ("p_offsets", ParamVal::Buf(2)),
+                ("p_scatter", ParamVal::Buf(3)),
+                ("p_out", ParamVal::Buf(4)),
+                ("p_groups", ParamVal::U32(1)),
+                ("p_m_src", ParamVal::U32(64)),
+                ("p_m_out", ParamVal::U32(64)),
+                ("p_n", ParamVal::U32(64)),
+                ("p_k", ParamVal::U32(64)),
+            ],
+            vec![bf16_bytes(&a_vals), bf16_bytes(&w_vals), offs, scatter, vec![0u8; 64 * 64 * 4]],
+        );
+        let g_out = read_f32s(&g_res.buffers[4]);
+        for c in 0..64 {
+            assert_eq!(g_out[63 * 64 + c], 32.0, "scattered row 0 -> 63 col {c}");
+            assert_eq!(g_out[62 * 64 + c], 0.0, "sentinel row 1 must not write col {c}");
+            assert_eq!(g_out[61 * 64 + c], 32.0, "scattered row 2 -> 61 col {c}");
         }
     }
 }

@@ -336,7 +336,7 @@ pub fn next_tmem_pow2(cols: u32) -> Result<u32, GemmPlanError> {
 }
 
 /// Derives Blackwell `tcgen05` double-buffered TMEM turns `(turns, alloc_tmem_columns)` with
-/// explicit `scale_cols` reserved alongside `tile_n` accumulator columns.
+/// explicit `scale_cols` reserved once beside the accumulator turns (`turns * tile_n + scale_cols <= alloc`).
 pub fn derive_blackwell_tmem_turns_with_scales(
     tile_n: u32,
     scale_cols: u32,
@@ -353,11 +353,13 @@ pub fn derive_blackwell_tmem_turns_with_scales(
     if single > max_tmem_cols {
         return Err(GemmPlanError::TmemBudgetExceeded);
     }
-    if single <= 256 {
-        let doubled = if raw <= 16 { 32 } else { single * 2 };
-        if doubled <= max_tmem_cols && doubled <= 512 {
-            return Ok((2, doubled));
-        }
+    if let Some(two_acc) = tile_n.checked_mul(2)
+        && let Some(raw_double) = two_acc.checked_add(scale_cols)
+        && raw_double <= 512
+        && let Ok(doubled) = next_tmem_pow2(raw_double)
+        && doubled <= max_tmem_cols
+    {
+        return Ok((2, doubled));
     }
     Ok((1, single))
 }
@@ -1084,7 +1086,6 @@ fn derive_gemm_tile_k(
                 req.kind,
                 GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
             )
-            && matches!(req.dtype, MmaDType::NvFp4)
             && red_k >= 256
         {
             256
@@ -1136,8 +1137,9 @@ fn derive_gemm_tile_k(
     if has_step_scales && tile_k != 128 {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    if (matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8)
-        || matches!(req.dtype, MmaDType::MxFp4))
+    if !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && (matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8)
+            || matches!(req.dtype, MmaDType::MxFp4))
         && tile_k > 128
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
@@ -1375,11 +1377,7 @@ fn blackwell_select_raw_tile(
         };
         return (req.requested_tile_m, tn, cg_req);
     }
-    let eff_m = if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
-        req.n
-    } else {
-        req.m
-    };
+    let eff_m = hopper_tile_rows(req);
     let eff_n = if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
         req.k
     } else {
@@ -1489,7 +1487,7 @@ fn hopper_select_raw_tile(req: GemmPlanRequest) -> (u32, u32) {
     };
     let tn = if req.requested_tile_n > 0 {
         req.requested_tile_n
-    } else if eff_n >= 128 && (eff_m >= 128 || matches!(req.kind, GemmKernelKind::GroupedTgmm)) {
+    } else if eff_n >= 128 {
         128
     } else {
         64
@@ -2056,7 +2054,7 @@ pub const fn uses_blackwell_warp_spec(
 }
 
 /// Number of `tcgen05.cp.32x128b.warpx4` scale subtile slots staged per K-step on Blackwell
-/// warp-specialized block-scaled kernels (`1` for MXFP8/MxFp4, `tile_k / 64` for NVFP4).
+/// warp-specialized block-scaled kernels (`tile_k / 64` for NVFP4, `tile_k / 128` for MXFP8/MxFp4).
 pub const fn block_scale_sf_slots(req: GemmPlanRequest, tile_k: u32) -> u32 {
     if matches!(req.scale_mode, GemmScaleMode::BlockScaledNvFp4)
         && matches!(req.dtype, MmaDType::NvFp4)
@@ -2067,7 +2065,8 @@ pub const fn block_scale_sf_slots(req: GemmPlanRequest, tile_k: u32) -> u32 {
         req.scale_mode,
         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
     ) {
-        1
+        let slots = tile_k / 128;
+        if slots == 0 { 1 } else if slots > 128 { 128 } else { slots }
     } else {
         0
     }
@@ -2486,14 +2485,22 @@ fn gemm_tmem(
         return Ok((1, 0));
     }
     let scale_columns = block_scale_tmem_cols(req, tile_n, tile_k);
-    let (turns, columns) =
-        derive_blackwell_tmem_turns_with_scales(tile_n, scale_columns, facts.max_tmem_columns)?;
     // A block that runs one tile, all steps of it scaled alike, has nothing to take turns with.
     if persistent || req.scale_mode.is_per_step() || req.kind.is_grouped() {
-        Ok((turns, columns))
+        derive_blackwell_tmem_turns_with_scales(tile_n, scale_columns, facts.max_tmem_columns)
     } else {
-        // 32 columns are the least there is to allocate.
-        Ok((1, if columns > 32 { columns / turns } else { columns }))
+        if tile_n == 0 || tile_n > 256 || !tile_n.is_multiple_of(8) {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
+        let raw = match tile_n.checked_add(scale_columns) {
+            Some(v) => v,
+            None => return Err(GemmPlanError::TmemBudgetExceeded),
+        };
+        let single = next_tmem_pow2(raw)?;
+        if single > facts.max_tmem_columns {
+            return Err(GemmPlanError::TmemBudgetExceeded);
+        }
+        Ok((1, single))
     }
 }
 
@@ -2527,11 +2534,14 @@ fn gemm_ring(
     } else {
         crate::codegen::prefetch::CP_ASYNC_PENDING + 1
     };
-    // On Hopper dense/grouped kernels without an explicit stage request, derive the epilogue SMEM
-    // reserve from `hopper_epilogue_tma_box` itself (zero when the shape/dtype cannot use the SMEM
-    // epilogue, e.g. unaligned N=513 or grouped F8E4M3) whenever >= 4 mainloop stages still fit.
+    // On Hopper/Blackwell dense/grouped kernels without an explicit stage request, derive the
+    // epilogue SMEM reserve from the eligible epilogue helper itself (zero when the shape/dtype
+    // cannot use it) whenever >= 4 mainloop stages still fit.
     let budget = if requested_stages == 0
-        && matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma)
+        && matches!(
+            exec_family,
+            NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
+        )
         && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
     {
         match checked_align_up(raw_stage, 1024) {
@@ -2548,16 +2558,21 @@ fn gemm_ring(
                 } else {
                     0
                 };
-                let (atom, _, ep_bytes) = hopper_epilogue_tma_box(
-                    req,
-                    exec_family,
-                    warpgroups,
-                    tile_n,
-                    avail,
-                    loaded.a_tma || loaded.b_tma,
-                    req.persistent,
-                );
-                if atom > 0 && facts.max_smem_bytes > ep_bytes + 1024 {
+                let ep_bytes = if matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) {
+                    let (atom, _, bytes) = hopper_epilogue_tma_box(
+                        req,
+                        exec_family,
+                        warpgroups,
+                        tile_n,
+                        avail,
+                        loaded.a_tma || loaded.b_tma,
+                        req.persistent,
+                    );
+                    if atom > 0 { bytes } else { 0 }
+                } else {
+                    blackwell_epilogue_smem_bytes(req, exec_family, tile_m, tile_n, cta_group, avail)
+                };
+                if ep_bytes > 0 && facts.max_smem_bytes > ep_bytes + 1024 {
                     facts.max_smem_bytes - ep_bytes
                 } else {
                     facts.max_smem_bytes
@@ -2786,6 +2801,52 @@ pub fn hopper_epilogue_tma_box(
     hopper_ep_try_atom(out_tile_bytes, warpgroups, slack_smem, 16, is_dense, persistent)
 }
 
+/// SMEM bytes reserved for the Blackwell `tcgen05` warp-local coalesced store epilogue
+/// (`local_m * 32`: 2,048 B for `local_m == 64`, 4,096 B for `local_m == 128`, 0 bank conflicts,
+/// 32 B/row coalesced global stores), or `0` where the shape/dtype/slack does not use it.
+pub fn blackwell_epilogue_smem_bytes(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    tile_m: u32,
+    tile_n: u32,
+    cta_group: u32,
+    avail_smem: u32,
+) -> u32 {
+    if !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        || !matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
+        || !matches!(
+            req.output_dtype,
+            GemmOutputDType::F32 | GemmOutputDType::Bf16 | GemmOutputDType::F16
+        )
+    {
+        return 0;
+    }
+    if cta_group == 0 {
+        return 0;
+    }
+    let local_m = tile_m / cta_group;
+    if local_m != 64 && local_m != 128 {
+        return 0;
+    }
+    let out_elem = req.output_dtype.element_bytes();
+    let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
+    let out_row_bytes = (out_n as u64) * (out_elem as u64);
+    if out_row_bytes < 32 || !out_row_bytes.is_multiple_of(16) {
+        return 0;
+    }
+    let seg_n = if req.epilogue.is_gated_packed() {
+        (tile_n / cta_group) / 2
+    } else {
+        tile_n
+    };
+    let seg_bytes = (seg_n as u64) * (out_elem as u64);
+    if seg_bytes < 32 || !seg_bytes.is_multiple_of(32) {
+        return 0;
+    }
+    let need = local_m * 32;
+    if avail_smem >= need { need } else { 0 }
+}
+
 /// Free SMEM per CTA within the same resident-CTA occupancy tier as `base_smem` on `max_smem_bytes`.
 pub fn hopper_epilogue_slack_smem(max_smem_bytes: u32, base_smem: u32) -> u32 {
     if base_smem == 0 || base_smem >= max_smem_bytes {
@@ -2817,7 +2878,7 @@ fn plan_gemm_rows(
     let (stages, stage_stride_bytes, base_smem) =
         gemm_stages(req, exec_family, facts, tile, warpgroups, loaded, raw_bytes)?;
     let ep_slack = hopper_epilogue_slack_smem(facts.max_smem_bytes, base_smem);
-    let (_, _, ep_smem) = hopper_epilogue_tma_box(
+    let (_, _, hop_ep) = hopper_epilogue_tma_box(
         req,
         exec_family,
         warpgroups,
@@ -2826,6 +2887,9 @@ fn plan_gemm_rows(
         loaded.a_tma || loaded.b_tma,
         persistent,
     );
+    let bw_ep =
+        blackwell_epilogue_smem_bytes(req, exec_family, tile_m, tile_n, cta_group, ep_slack);
+    let ep_smem = if hop_ep > 0 { hop_ep } else { bw_ep };
     let smem_bytes = base_smem + ep_smem;
     let (splits, active_ctas, grid_block_n) =
         gemm_grid(req, exec_family, facts, (tile_m, tile_n, tile_k), cluster_ctas, persistent)?;

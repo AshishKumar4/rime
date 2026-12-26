@@ -178,13 +178,25 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
         (0.0, 0.0)
     };
     let waited = match family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma => Chain {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => Chain {
             products: steps,
             columns,
             stores: ep_stores,
             store_bytes: ep_store_bytes,
             ..Chain::default()
         },
+        NvidiaIsaFamily::HopperWgmmaTma => {
+            // Cooperative `128×N` issues `warpgroups` `m64nN` WGMMAs per K-step; ping-pong
+            // (`plan.pingpong`) runs 1 consumer warpgroup per `64×N` tile while the peer drains.
+            let wgs_per_tile = f64::from(if plan.pingpong { 1 } else { plan.warpgroups.max(1) });
+            Chain {
+                products: steps * wgs_per_tile,
+                columns: columns * wgs_per_tile,
+                stores: ep_stores,
+                store_bytes: ep_store_bytes,
+                ..Chain::default()
+            }
+        }
         NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
             Chain { mma_products: steps, mma_columns: columns, ..Chain::default() }
         }
@@ -438,7 +450,12 @@ fn rank_dense_gemm_tiles(
     // and bounding by the longest split's `k_steps` stops unused stages past a split CTA's walk from skewing ties.
     let walk = |plan: &GemmLaunchPlan| -> KWalk {
         let k_steps = gemm_cta_k_steps(&req, plan);
-        let in_flight_k = plan.stages.min(k_steps).saturating_mul(plan.tile_k).min(req.k);
+        let red_k = if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
+            req.m.div_ceil(req.groups.max(1))
+        } else {
+            req.k
+        };
+        let in_flight_k = plan.stages.min(k_steps).saturating_mul(plan.tile_k).min(red_k);
         (std::cmp::Reverse(in_flight_k), k_steps)
     };
     let mut scored: Vec<(bool, f64, KWalk, Option<TileTriple>)> = Vec::new();
@@ -467,7 +484,11 @@ fn rank_dense_gemm_tiles(
             (vec![64, 128, 256], 8, 256, 256 * 256, dtype.tcgen05_k(), 16)
         }
         NvidiaIsaFamily::HopperWgmmaTma => (
-            if facts.supports_pingpong && (req.persistent || req.uses_clc) && req.m >= 128 {
+            if matches!(req.kind, GemmKernelKind::Dense)
+                && facts.supports_pingpong
+                && (req.persistent || req.uses_clc)
+                && req.m >= 128
+            {
                 vec![0, 64, 128]
             } else {
                 vec![64, 128]
@@ -566,8 +587,10 @@ pub fn cheapest_gemm_request_for_layout(
     reads: GemmReads,
     admit: impl Fn(&GemmLaunchPlan, Option<SwizzleMode>) -> Result<(), GemmPlanError>,
 ) -> Result<(GemmPlanRequest, GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
-    if req.kind != GemmKernelKind::Dense
-        || (req.requested_tile_m > 0 && req.requested_tile_n > 0 && req.requested_tile_k > 0)
+    if !matches!(
+        req.kind,
+        GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
+    ) || (req.requested_tile_m > 0 && req.requested_tile_n > 0 && req.requested_tile_k > 0)
     {
         let (plan, swz) = derive_gemm_plan_for_layout(req, *facts, b_layout, reads)?;
         admit(&plan, swz)?;
