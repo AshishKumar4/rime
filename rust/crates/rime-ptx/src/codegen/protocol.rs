@@ -2624,7 +2624,11 @@ mod tests {
                     }
                 }),
                 ("tensor memory is freed under the other warps' loads", |s| drop_last(s, IS_BAR)),
-                ("loads are not ordered before the teardown barrier", |s| drop_last(s, IS_BEFORE)),
+                ("loads are not ordered before the teardown barrier", |s| {
+                    for at in all(s, IS_BEFORE).into_iter().skip(1).rev() {
+                        s.remove(at);
+                    }
+                }),
                 ("the allocation permit is kept", |s| {
                     drop_first(s, |i| matches!(i, PtxInst::Tcgen05Relinquish { .. }));
                 }),
@@ -2670,9 +2674,10 @@ mod tests {
                     drop_first(s, |i| matches!(i, PtxInst::MbarArrive { expect_tx: None, .. }));
                 }),
                 ("products do not wait for the peer's loads", |s| {
-                    let counts = parse_ptx_body(&["@%p_leader mov.u32 %r26, 2;"]).expect("a count");
-                    let at = s.iter().position(|stmt| *stmt == counts[0]).expect("the leader's count");
-                    s.remove(at);
+                    let at = all(s, |i| {
+                        matches!(i, PtxInst::MbarTryWait { scope: crate::codegen::inst::Scope::Cluster, .. })
+                    })[0];
+                    s.drain(at..at + 2);
                 }),
                 ("tensor memory is freed under the peer", |s| drop_last(s, IS_CLUSTER_WAIT)),
             ],
