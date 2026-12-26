@@ -870,7 +870,7 @@ fn backward_attention_work_with_grid(
         + dq_l2_bytes;
     let p_stage_bytes = if walks_keys {
         block_q * block_kv * element
-    } else if makes.key_grads || makes.query_grads || makes.bias_grads {
+    } else if crate::codegen::attention::plan::makes_gradients(makes) {
         2.0 * block_q * block_kv * element
     } else {
         0.0

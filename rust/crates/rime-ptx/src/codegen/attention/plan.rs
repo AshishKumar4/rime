@@ -133,10 +133,16 @@ pub const GRADIENTS_MADE: BackwardMakes = BackwardMakes {
     ordered_band: false,
 };
 
+/// Whether a backward call makes at least one gradient (`dK`/`dV`, `dQ`, or bias gradients), as opposed to a delta
+/// call (`D` alone).
+pub const fn makes_gradients(makes: BackwardMakes) -> bool {
+    makes.key_grads || makes.query_grads || makes.bias_grads
+}
+
 /// Whether a call is a backward's delta of the output alone (`BackwardMakes::delta_of_output`), which runs a kernel of
 /// its own without a ring, on a forward's grid of its queries' tiles, heads and batch rows.
 pub const fn delta_of_output(is_bwd: bool, makes: BackwardMakes) -> bool {
-    is_bwd && !makes.query_grads && makes.delta_of_output
+    is_bwd && !makes_gradients(makes) && makes.delta_of_output
 }
 
 /// Whether a backward call is the query-stationary pass (`AttentionDirection::BackwardDq`), which holds a tile of
@@ -158,10 +164,10 @@ pub const fn deltas_take(dtype: MmaDType) -> bool {
     dtype.element_bits() >= 16
 }
 
-/// Whether a backward of `dtype` makes what `makes` asks as its emission takes it: a delta call (no queries' gradient),
+/// Whether a backward of `dtype` makes what `makes` asks as its emission takes it: a delta call (no gradients),
 /// of either form, of the types a delta takes (`deltas_take`).
 pub const fn makes_take(is_bwd: bool, makes: BackwardMakes, dtype: MmaDType) -> bool {
-    !is_bwd || makes.query_grads || deltas_take(dtype)
+    !is_bwd || makes_gradients(makes) || deltas_take(dtype)
 }
 
 /// Certified hardware launch plan for Stage 4 attention / decode / QSA kernels.
@@ -2437,7 +2443,7 @@ pub fn derive_prefill_resources(
             one_tile: walks_one_key_tile(is_bwd, mask, block_q, block_kv),
             walks_keys: backward_walks_keys(is_bwd, makes),
             key_grads: !is_bwd || makes.key_grads,
-            query_grads: !is_bwd || makes.key_grads || makes.query_grads || makes.bias_grads,
+            query_grads: !is_bwd || makes_gradients(makes),
             adds_query_grads: is_bwd && makes.adds_query_grads,
             keeps_probabilities: keeps,
             staged_key_bytes: staged,

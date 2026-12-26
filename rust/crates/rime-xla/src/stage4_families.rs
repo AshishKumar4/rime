@@ -1819,7 +1819,10 @@ fn build_family_plan(
             let (block_q, block_kv, stages, swizzle) = if cluster_ctas == 1 && !uses_cta_group_2 {
                 if let (Some(sw), false) = (
                     req_swizzle,
-                    req_block_q == 0 || req_block_kv == 0 || req_stages == 0,
+                    req_block_q == 0
+                        || req_block_kv == 0
+                        || req_stages == 0
+                        || (direction == AttentionDirection::BackwardDkvDq && two_passes(&surface)),
                 ) {
                     (req_block_q, req_block_kv, req_stages, sw)
                 } else {
@@ -4907,15 +4910,46 @@ mod tests {
             has_inplace_accumulator: false,
         };
         let PlanOutcome::Accepted(sep_plan) = plan_region(&sep_auto).expect("sep dq_only auto plan") else {
-            panic!("expected one-pass dq_only + separable bias_grads accepted");
+            panic!("expected dq_only + separable bias_grads accepted");
         };
-        let Stage4FamilyPlan::Attention { surface: sep_surf, .. } =
+        let Stage4FamilyPlan::Attention { surface: sep_surf, dq_tile: sep_auto_dq, .. } =
             Stage4FamilyPlan::decode(&sep_plan.backend_config).unwrap()
         else {
             panic!("expected Attention plan");
         };
-        assert!(!sep_surf.separate_dq, "dq_only + separable bias_grads must stay one-pass so both row and col bias grads are written");
-        assert_eq!(sep_plan.output_aliases.len(), 3, "one-pass owns dQ + dbias_rows + dbias_cols");
+        if sep_surf.separate_dq {
+            assert!(sep_auto_dq.is_some());
+            assert_eq!(
+                sep_plan.output_aliases,
+                vec![
+                    OutputAlias { result_index: 1, operand_index: 10 },
+                    OutputAlias { result_index: 2, operand_index: 11 },
+                ],
+                "two-pass winner owns dbias_rows + dbias_cols aliases (omitting unused dQ_zeros)"
+            );
+        } else {
+            assert!(sep_auto_dq.is_none());
+            assert_eq!(
+                sep_plan.output_aliases,
+                vec![
+                    OutputAlias { result_index: 0, operand_index: 7 },
+                    OutputAlias { result_index: 1, operand_index: 10 },
+                    OutputAlias { result_index: 2, operand_index: 11 },
+                ],
+                "one-pass winner owns dQ + dbias_rows + dbias_cols aliases"
+            );
+        }
+        let sep_auto_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: sep_plan.backend_config,
+            target: h100,
+            operands: sep_ops(true, false),
+            results: sep_rets(true),
+            output_aliases: sep_plan.output_aliases,
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .expect("sep dq_only auto compile");
+        assert_eq!(sep_auto_compiled.launches.len(), if sep_surf.separate_dq { 2 } else { 1 });
 
         let mut sep_det = sep_auto;
         sep_det.operands = sep_ops(false, true);
@@ -5138,5 +5172,41 @@ mod tests {
         assert_eq!(pp_bq, 64);
         let (pp_dq_bq, _, _) = pp_dq_tile.expect("partial-pinned forced two-pass must persist admitted dq_tile");
         assert_eq!(pp_dq_bq, 64, "BackwardDq must honor caller's partial block_q pin");
+
+        // 8. FP8 (`F8E4M3Fn`) two-pass deterministic backward on `sm_103a`: key pass (`query_grads=false`,
+        //    `key_grads=true`) is a gradient pass (`makes_gradients`), NOT a delta, and must plan cleanly.
+        let b300 = target(10, 3, true, 232_448, 148);
+        let fp8_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::F8E4M3Fn, &[1, 256, 4, 128], false),
+                tensor(Dtype::F8E4M3Fn, &[1, 256, 4, 128], false),
+                tensor(Dtype::F8E4M3Fn, &[1, 256, 4, 128], false),
+                tensor(Dtype::F8E4M3Fn, &[1, 256, 4, 128], false),
+                tensor(Dtype::F32, &[1, 4, 256], false),
+                tensor(Dtype::F32, &[1, 4, 256], false),
+                tensor(Dtype::F32, &[1, 4, 256], false),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[1, 256, 4, 128], false),
+                tensor(Dtype::F32, &[1, 256, 4, 128], false),
+                tensor(Dtype::F32, &[1, 256, 4, 128], false),
+            ],
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("backward".into())),
+                ("layout".into(), AttrValue::Str("bshd".into())),
+                ("heads".into(), AttrValue::I64(4)),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.125)),
+                ("deterministic".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        assert!(
+            matches!(plan_region(&fp8_req).expect("fp8 det bwd plan"), PlanOutcome::Accepted(_)),
+            "two-pass deterministic FP8 backward on sm_103a must be accepted"
+        );
     }
 }

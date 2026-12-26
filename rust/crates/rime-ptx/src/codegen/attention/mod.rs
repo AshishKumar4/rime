@@ -7647,6 +7647,18 @@ mod tests {
             let fp8 = AttentionPlanRequest { dtype: MmaDType::F8E4M3, ..request(128, 128, makes) };
             assert_eq!(derive_attention_plan(fp8, b300).unwrap_err(), AttentionPlanError::UnsupportedDTypeOnTarget);
         }
+        // Two-pass key walks (`query_grads = false`, making `key_grads` or `bias_grads`) are gradient passes, not deltas:
+        // they must remain legal at `F8E4M3` on `sm_103a`.
+        for makes in [
+            BackwardMakes { key_grads: true, ..walk },
+            BackwardMakes { bias_grads: true, ..walk },
+        ] {
+            let fp8 = AttentionPlanRequest { dtype: MmaDType::F8E4M3, ..request(128, 128, makes) };
+            assert!(
+                derive_attention_plan(fp8, b300).is_ok(),
+                "two-pass key walk {makes:?} must accept F8E4M3 on sm_103a"
+            );
+        }
     }
 
     #[test]
