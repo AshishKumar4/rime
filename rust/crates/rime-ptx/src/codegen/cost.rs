@@ -1416,27 +1416,27 @@ impl RowPriceSpec {
     }
 }
 
-/// Resident CTAs per SM for a `rows` launch bounded by threads, shared memory, live registers,
-/// and the catalog SM block ceiling.
+/// Resident CTAs per SM for a `rows` launch bounded by threads, shared memory (including per-CTA
+/// hardware reservation), live registers, and the SM resident-block ceiling.
 fn rows_resident(
     facts: &NvidiaTargetFacts,
     threads: u32,
     smem_bytes: u32,
     live_regs: u32,
 ) -> Result<i64, IsaLegalityError> {
-    let target = priced_target(facts)?;
     let by_threads = i64::from(facts.resident_threads / threads.max(1));
-    let by_memory = facts.max_smem_bytes.checked_div(smem_bytes).map_or(i64::MAX, i64::from);
+    let cta_smem = u64::from(smem_bytes) + u64::from(facts.reserved_smem_per_cta);
+    let by_memory = if cta_smem > 0 {
+        (u64::from(facts.smem_per_sm) / cta_smem) as i64
+    } else {
+        i64::MAX
+    };
     let by_regs = if live_regs > 0 {
         i64::from(facts.block_registers / threads.max(1).saturating_mul(live_regs).max(1))
     } else {
         i64::MAX
     };
-    let by_blocks = target
-        .spec()
-        .architecture()
-        .multiprocessor
-        .map_or(i64::MAX, |mp| mp.resident_blocks.max(1));
+    let by_blocks = i64::from(facts.resident_blocks.max(1));
     Ok(by_threads.min(by_memory).min(by_regs).min(by_blocks).max(1))
 }
 
@@ -1818,7 +1818,8 @@ fn row_launch_work(
                 // `pointwise.rs` saves `kept_checkpoints` snapshots in the forward pass and reloads
                 // one snapshot per backward round (`iters - 1`), zero when `kept == 0`.
                 if spec.backward && plan.kept_checkpoints > 0 && spec.iters > 1 {
-                    mat_elems * 4.0 * f64::from(plan.kept_checkpoints + (spec.iters - 1))
+                    let transfers = u64::from(plan.kept_checkpoints) + u64::from(spec.iters - 1);
+                    mat_elems * 4.0 * (transfers as f64)
                 } else {
                     0.0
                 }
@@ -3628,6 +3629,14 @@ mod tests {
         let (w_h4, ..) =
             row_launch_work(RowPriceSpec::Sinkhorn(sink_h4_spec), 1024, 16, &b200).unwrap();
         assert_eq!(w_h4.shared_bytes, 1024.0 * 16.0 * 4.0 * f64::from(7 + 19));
+        // B200 with a 64 KiB opt-in per-block cap still has 228 KiB/SM: a 56 KiB CTA fits 3 CTAs/SM.
+        let mut b200_opt64 = b200;
+        b200_opt64.max_smem_bytes = 65_536;
+        let opt64_plan = validate_sinkhorn_spec(sink_h4_spec, b200_opt64).unwrap();
+        assert!(opt64_plan.smem_bytes <= 65_536);
+        let (_, _, opt64_threads, opt64_smem, opt64_regs) =
+            row_launch_work(RowPriceSpec::Sinkhorn(sink_h4_spec), 1024, 16, &b200_opt64).unwrap();
+        assert_eq!(rows_resident(&b200_opt64, opt64_threads, opt64_smem, opt64_regs).unwrap(), 3);
 
         // Narrow head-dim gated RMSNorm (H100 [133120, 128] BF16) must use zero-SMEM multi-row
         // warp-per-row (<= 256 threads, NEVER 1024 threads with 1008 idle lanes), and narrow
