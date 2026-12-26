@@ -437,12 +437,14 @@ fn copies_to_the_host_go_on_the_stream_and_wait_for_nothing() {
     let remote = Gpu::open(2).unwrap();
     let mut dest = remote.stream().unwrap();
     let source = gpu.pinned(BufferDType::F32, &[16]).unwrap();
-    source.write(&mut stream, &values).unwrap();
     driver.journal();
     driver.seen.clear();
+    // The mapped allocation starts at zero. With the source held, a
+    // premature read sees those zeros and a late one sees the overwrite.
     driver.hold(handle);
+    source.write(&mut stream, &values).unwrap();
     let pulled = remote.from_peer(&mut dest, &mut stream, &source, false).unwrap();
-    source.write(&mut stream, &[0.0f32; 16]).unwrap();
+    source.write(&mut stream, &[-1.0f32; 16]).unwrap();
     driver.finish(handle);
     stream.synchronize().unwrap();
     assert_eq!(pulled.to_host::<f32>(&mut dest).unwrap(), values);
