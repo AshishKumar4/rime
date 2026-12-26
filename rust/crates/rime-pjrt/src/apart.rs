@@ -100,14 +100,26 @@ fn takes_layers(turn: &Body, counter: usize, (viewable, values): (&HashSet<Value
         value
     };
     let layer = |value: Value| match made.get(&source(value)) {
-        Some(Node { op: Op::DynamicSlice, operands, .. }) => {
+        Some(Node { op: Op::DynamicSlice, operands, results, .. }) => {
             let (of, starts) = (operands[0], &operands[1..]);
-            viewable.contains(&of) && starts.iter().any(|start| counted_on.contains(start))
+            let viewed = viewed_slice(&values[of], &values[results[0]].dims);
+            viewable.contains(&of) && viewed && starts.iter().any(|start| counted_on.contains(start))
         }
         _ => false,
     };
     let takes = |node: &Node| matches!(node.op, Op::Dot(_) | Op::Composite(_));
     turn.nodes.iter().any(|node| takes(node) && node.operands.iter().any(|operand| layer(*operand)))
+}
+
+/// Whether a slice of `of` of extents `sizes`, wherever it starts, is bytes side by side of it from a place where any
+/// tensor may start: what the fuser makes a view of a copy of (`Fuser::finish`, `rime_graph::ALIGN`), as a layer of a
+/// stack is. Its extents are the whole of `of`'s past the innermost one that is not, and one before that.
+fn viewed_slice(of: &Shape, sizes: &[u64]) -> bool {
+    let Some(cut) = (0..of.dims.len()).rfind(|dim| sizes[*dim] != of.dims[*dim]) else {
+        return true;
+    };
+    let stride = of.dims[cut + 1..].iter().product::<u64>() * of.element.bytes() as u64;
+    sizes[..cut].iter().all(|size| *size == 1) && stride.is_multiple_of(rime_graph::ALIGN)
 }
 
 /// Writes out the loop at place `nth` of body `at`, turn by turn, if its turns take layers of one of `viewable`; and says
