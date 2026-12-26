@@ -2570,6 +2570,58 @@ mod tests {
             assert_eq!(got, expected.as_slice(), "radix u8 top_k_mask mismatch on row {ri}");
         }
 
+        // Vectorized 4-aligned (`V = 512`) check exercising `L_P4V`, Pass-0 `%p_exact` early skip,
+        // `has_keep` active-quad tail skip, tie cutoff across warps, and `allowed < K` shortage.
+        let cols_v = 512usize;
+        let rows_v = 3usize;
+        let mut sc_v = vec![-5.0f32; rows_v * cols_v];
+        let mut keep_v = vec![1u8; rows_v * cols_v];
+        for c in 0..cols_v {
+            // Row 0: exactly `k_val` entries in distinct high exponent bins -> Pass-0 exact boundary.
+            sc_v[c] = if c % 23 == 0 && c / 23 < k_val { 100.0 + (c as f32) } else { -10.0 };
+            // Row 1: trailing half masked out (`act_quads` skip) + heavy ties at cutoff across warps.
+            let r1 = cols_v + c;
+            if c >= 224 {
+                keep_v[r1] = 0;
+                sc_v[r1] = 999.0;
+            } else if c % 5 == 0 {
+                sc_v[r1] = 3.25;
+            } else {
+                sc_v[r1] = ((c * 17) % 19) as f32 * 0.125 - 1.0;
+            }
+            // Row 2: shortage (`allowed = 7 < k_val`), so `%r_prefix == 0`.
+            let r2 = 2 * cols_v + c;
+            keep_v[r2] = u8::from(c < 28 && c % 4 == 1);
+            sc_v[r2] = (c as f32) * 0.25;
+        }
+        let rv_res = run_ptx_grid(
+            &radix_u8.ptx_text,
+            [rows_v as u32, 1],
+            radix_u8.threads_per_block,
+            radix_u8.smem_bytes,
+            &[
+                ("p_logits", ParamVal::Buf(0)),
+                ("p_keep", ParamVal::Buf(1)),
+                ("p_masked", ParamVal::Buf(2)),
+                ("p_rows", ParamVal::U32(rows_v as u32)),
+                ("p_cols", ParamVal::U32(cols_v as u32)),
+            ],
+            vec![f32_bytes(&sc_v), keep_v.clone(), vec![0u8; rows_v * cols_v]],
+        );
+        for ri in 0..rows_v {
+            let mut pairs: Vec<(u32, usize)> = (0..cols_v)
+                .filter(|&c| keep_v[ri * cols_v + c] != 0)
+                .map(|c| (order_key(sc_v[ri * cols_v + c]), c))
+                .collect();
+            pairs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let mut expected = vec![0u8; cols_v];
+            for &(_, c) in pairs.iter().take(k_val) {
+                expected[c] = 1;
+            }
+            let got = &rv_res.buffers[2][ri * cols_v..(ri + 1) * cols_v];
+            assert_eq!(got, expected.as_slice(), "vectorized radix u8 top_k_mask mismatch on row {ri}");
+        }
+
         // Also test radix logit-mask mode (`mask_output=false, has_keep=false`) on row 0.
         let radix_logit = emit_top_k_mask_ptx(TopKMaskSpec {
             target_sm: TargetSm::Sm103a,
