@@ -697,6 +697,25 @@ fn loops_that_ranks_could_leave_apart_are_refused() {
 #[test]
 fn a_ragged_all_to_all_comes_in_the_ranks_order() {
     let mut driver = Driver::take();
+    // The ranks agree on their schedule but both claim slot zero.
+    // A replay would overwrite the same slice and wait forever for slot one.
+    on_ranks(2, |mut rank| {
+        let duplicate = Communicator::direct(&rank.gpu, &[0, 1], 0).unwrap();
+        let mut views = Step::new();
+        let width = rime_graph::ALIGN;
+        let source = views.argument(BufferDType::U8, &[width]).unwrap();
+        let whole = views.argument(BufferDType::U8, &[width * 4]).unwrap();
+        let [start, middle, end] = [0, width, 2 * width]
+            .map(|at| views.within(whole, at, BufferDType::U8, &[2 * width]).unwrap());
+        let mut pair = |other| views.distribute(&duplicate, Collective::AllGather, [(source, start), (source, other)]);
+        assert!(matches!(pair(middle), Err(RuntimeError::Buffers(_))));
+        pair(end).unwrap();
+        let mut step = Step::new();
+        let send = step.argument(BufferDType::U32, &[1]).unwrap();
+        let receive = step.workspace(BufferDType::U32, &[2]).unwrap();
+        step.distribute(&duplicate, Collective::AllGather, [(send, receive)]).unwrap();
+        assert!(matches!(rank.compile(step), Err(RuntimeError::Collective(_))));
+    });
     let errors = on_ranks(2, |mut rank| {
         let world = rank.world();
         let [operand, output, result] = [(); 3].map(|()| rank.words(&[0; 4]));

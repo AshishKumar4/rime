@@ -207,9 +207,12 @@ fn steps(
                 let results = eval::transfer(transfers, channel, to_host, &ins, sizes)?;
                 writes.iter().zip(results).for_each(|(to, bytes)| memory[*to].clone_from(&bytes));
             }
-            Action::Exchange(what, shapes) => {
+            Action::Exchange(what, shapes) | Action::Peer(what, shapes) => {
                 let given = |tensor: &usize| compiled.inputs.contains(tensor) || compiled.outputs.contains(tensor);
-                assert!(!reads.iter().chain(writes).any(given), "an exchange of what the caller gives");
+                assert!(!writes.iter().any(given), "a captured receive buffer must be fixed");
+                if matches!(action, Action::Exchange(..)) && what.kind != Kind::RaggedAllToAll {
+                    assert!(!reads.iter().any(given), "NCCL captured a variable binding");
+                }
                 if what.kind == Kind::RaggedAllToAll {
                     let of: Vec<&Shape> = shapes.iter().collect();
                     let ins: Vec<&[u8]> = ins.iter().map(|bytes| &bytes[..]).collect();
@@ -2200,6 +2203,17 @@ fn a_loop_updates_its_state_where_it_is() {
     let turns = turns.expect("a loop of 30 turns");
     let large = |step: &Step| step.writes.iter().any(|tensor| compiled.tensors[*tensor].shape.count() > 64);
     assert_eq!(count(turns, &|step| matches!(step.action, Action::Copy) && large(step)), 0);
+
+    // When only a reduction of the transformed stack escapes, the
+    // pointwise transform needs no second stack, even across a cut.
+    let scaled = maker.op(0, Op::Unary(Unary::Negate), &[results[2]], (Element::F32, &[rows, 64]));
+    let cut = maker.like(scaled);
+    maker.node(0, Op::Barrier, &[scaled], vec![cut]);
+    let reduced = maker.reduce(0, cut, &[0], Binary::Minimum, 0);
+    let program = maker.returns(&[results[1], reduced]);
+    let (compiled, found, want) = both(&program, &mut maker.random);
+    assert_eq!(found, want);
+    assert!(compiled.workspace < 2 * rows * 64 * 4, "{} bytes of workspace", compiled.workspace);
 }
 
 /// A layerwise optimizer slices away a singleton, works with a matrix and puts it back.

@@ -167,6 +167,12 @@ pub(crate) struct Speeds {
 }
 
 impl Speeds {
+    /// Fraction of a uniformly distributed result arriving from other
+    /// devices. Each receiver supplies its own interval locally.
+    pub(crate) fn remote(devices: f64) -> f64 {
+        (devices - 1.0) / devices
+    }
+
     /// Those of `device`, or where a program is only run by its definition, those of a B200, so that it is split the same.
     /// So are speeds of `device` that are not known. Its links along axes are as `links` say, where they say.
     pub(crate) fn of(device: Option<&DeviceTarget>, links: &[(Axis, f64)]) -> Self {
@@ -847,9 +853,9 @@ impl Costs<'_> {
             }
             devices
         };
-        held /= send(among(folded, &new, true), |devices| 1.0 - 1.0 / devices, held);
-        send(among(folded, &new, false), |devices| 2.0 * (1.0 - 1.0 / devices), held);
-        send(among(&gone, &new, true), |devices| 1.0 - 1.0 / devices, held);
+        held /= send(among(folded, &new, true), Speeds::remote, held);
+        send(among(folded, &new, false), |devices| 2.0 * Speeds::remote(devices), held);
+        send(among(&gone, &new, true), Speeds::remote, held);
         held *= send(among(&gone, &new, false), |devices| devices - 1.0, held);
         seconds + held / memory
     }

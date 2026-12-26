@@ -2499,6 +2499,8 @@ def codegen_emit_reduction_ptx(
     row_width_hint: int = 4096,
 ) -> GeneratedKernelDict: ...
 class RowLaunchPlanDict(TypedDict):
+    admitted: bool
+    reason: str | None
     threads_per_block: int
     warps_per_block: int
     vec_elems: int
@@ -2506,7 +2508,7 @@ class RowLaunchPlanDict(TypedDict):
     stage_smem_bytes: int
     total_smem_bytes: int
     min_cta_per_sm: int
-    cache_tier: str
+    cache_tier: str | None
     persistent_ctas: int | None
 
 def codegen_plan_row_launch(

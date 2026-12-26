@@ -123,7 +123,13 @@ fn check_by(
     let want = run(&one, &vec![inputs.clone()]).remove(0);
     let count = options.partitions as usize;
     let memory = memory(maker);
-    let on = Target { device: Some(B200), devices: (0..i64::from(options.partitions)).collect(), memory, ..Target::default() };
+    let mut on = Target { device: Some(B200), devices: (0..i64::from(options.partitions)).collect(), memory, ..Target::default() };
+    // Pairs within each four-device island can issue peer stores.
+    for &a in &on.devices {
+        for &b in &on.devices {
+            if a != b && a / 4 == b / 4 { on.peers.insert((a, b)); }
+        }
+    }
     let [defined, compiled] = [&Target::default(), &on].map(|target| {
         by(program.clone(), options, target).unwrap_or_else(|why| panic!("{name}: {why}\n{program:#?}"))
     });
@@ -151,7 +157,7 @@ fn anywhere() -> Options {
 /// The exchanges that a device makes, in loops and out of them.
 fn exchanges(steps: &[Step]) -> Vec<Kind> {
     let kinds = |step: &Step| match &step.action {
-        Action::Exchange(what, _) => vec![what.kind.clone()],
+        Action::Exchange(what, _) | Action::Peer(what, _) => vec![what.kind.clone()],
         Action::Loop { steps, .. } => exchanges(steps),
         _ => Vec::new(),
     };
@@ -530,7 +536,7 @@ fn a_loop_that_sums_shares_exchanges_the_sum() {
             param.sharding = Some(over(vec![along(&[DATA]), along(&[])]));
         }
         let compiled = check(&program, &anywhere(), &mut maker, "a sum of shares");
-        let outside = compiled.steps.iter().filter(|step| matches!(step.action, Action::Exchange(..))).count();
+        let outside = compiled.steps.iter().filter(|step| matches!(step.action, Action::Exchange(..) | Action::Peer(..))).count();
         assert_eq!((outside, exchanges(&compiled.steps).len()), (1, 1), "{own:?}: {:#?}", compiled.steps);
     }
 }
@@ -694,7 +700,7 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
     let on = |memory| Target { device: Some(B200), devices: (0..8).collect(), memory, ..Target::default() };
     let compiled = |back: bool, memory: Option<u64>, way: fn(Program, &Options, &Target) -> Result<Compiled, Error>| {
         let compiled = way(program(back), &anywhere(), &on(memory)).expect("a program");
-        let is_gather = |step: &&Step| matches!(&step.action, Action::Exchange(what, _) if matches!(what.kind, Kind::AllGather { .. }));
+        let is_gather = |step: &&Step| matches!(&step.action, Action::Exchange(what, _) | Action::Peer(what, _) if matches!(what.kind, Kind::AllGather { .. }));
         let gathers: Vec<&Step> = compiled.steps.iter().filter(is_gather).collect();
         let tensors: BTreeSet<usize> = gathers.iter().flat_map(|step| &step.writes).copied().collect();
         let (waits, one) = exposed(&compiled.steps, &compiled.tensors, &Speeds::of(Some(&B200), &[]));
@@ -758,7 +764,7 @@ fn scanned(maker: &mut Maker, layers: u64, [batch, width]: [u64; 2], kept: bool)
 
 /// How often `steps` gather, counting each turn of their loops; and how often before any loop.
 fn gathers(steps: &[Step]) -> (u32, u32) {
-    let is_gather = |step: &Step| matches!(&step.action, Action::Exchange(what, _) if matches!(what.kind, Kind::AllGather { .. }));
+    let is_gather = |step: &Step| matches!(&step.action, Action::Exchange(what, _) | Action::Peer(what, _) if matches!(what.kind, Kind::AllGather { .. }));
     let mut all = 0;
     for step in steps {
         all += match &step.action {
