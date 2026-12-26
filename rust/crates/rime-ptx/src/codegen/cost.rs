@@ -242,6 +242,9 @@ pub fn gemm_plan_rank_key(
 type DenseGemmCacheKey = (GemmPlanRequest, NvidiaTargetFacts, (bool, u8), GemmReads);
 type TileTriple = (u32, u32, u32);
 
+/// How a tile's plan walks its K steps, the deeper ring and then the fewer steps first (`rank_dense_gemm_tiles`).
+type KWalk = (std::cmp::Reverse<u32>, u32);
+
 struct RankedGemmTiles {
     own_err: Option<GemmPlanError>,
     /// Legal tile overrides sorted stably by CM02 rank key, then by the deeper ring and the fewer K steps (`None`
@@ -298,8 +301,8 @@ fn rank_dense_gemm_tiles(
     // At a tie the deeper ring ranks first, then the fewer K steps. A price counts a program's steps' waits (`chained`)
     // only where they outlast its streaming, though each step hands a slot from producer to consumer and back: a few-row
     // product's K tiles of 64 and 128 price alike, and an H100 ran a 64-row 4096 x 4096 one 1.24 times as long at 64.
-    let walk = |plan: &GemmLaunchPlan| (std::cmp::Reverse(plan.stages), req.k.div_ceil(plan.tile_k));
-    let mut scored: Vec<(bool, f64, (std::cmp::Reverse<u32>, u32), Option<TileTriple>)> = Vec::new();
+    let walk = |plan: &GemmLaunchPlan| -> KWalk { (std::cmp::Reverse(plan.stages), req.k.div_ceil(plan.tile_k)) };
+    let mut scored: Vec<(bool, f64, KWalk, Option<TileTriple>)> = Vec::new();
     let (own_err, own_tma) = match derive_gemm_plan_for_layout(req, *facts, b_layout, reads) {
         Ok((plan, b_swizzle)) => {
             if let Some(key) = gemm_plan_rank_key(&req, &plan, facts)? {
