@@ -178,11 +178,13 @@ fn register_budget(facts: NvidiaTargetFacts) -> u32 {
 /// bias partials. Reserve a load beside each total, plus the index and
 /// address registers of the sums launch. Fold a power of two in pairs.
 /// The compensated form keeps its single serial recurrence.
-fn sum_streams(facts: NvidiaTargetFacts, vec: u32, accurate: bool) -> u32 {
+fn sum_streams(facts: NvidiaTargetFacts, threads: u32, vec: u32, accurate: bool) -> u32 {
     if accurate {
         return 1;
     }
-    let budget = register_budget(facts);
+    // The sums launch has only one block per channel tile and tap. Its independent
+    // loads fill the memory pipeline within that block, without the walk's spans.
+    let budget = facts.thread_registers.min(facts.block_registers / threads);
     let scalar = 2 * 9 + 10;
     let streams = budget.saturating_sub(scalar) / (2 * vec);
     1 << streams.max(1).ilog2()
@@ -249,15 +251,22 @@ pub fn derive_conv1d_layout(
     let holds = |vec: u32| {
         spec.pieces.iter().all(|piece| piece.width.is_multiple_of(vec) && piece.head.is_multiple_of(vec))
     };
-    let fits = |vec: u32| thread_registers(per_channel, vec, scalars) <= u64::from(budget);
-    // A head a warp's butterfly sums within the budget, else the budget alone, a budget before the line a
-    // warp fills; one channel a thread where no wider one fits.
-    let needed = widest_head.next_power_of_two();
-    let accepts: [&dyn Fn(u32) -> bool; 2] =
-        [&|vec| holds(vec) && vec >= needed && fits(vec), &|vec| holds(vec) && fits(vec)];
-    let vec = accepts
-        .iter()
-        .find_map(|accept| candidates.iter().copied().find(|&vec| accept(vec)))
+    // If an entire normalized head fits a warp, every token avoids shared partials
+    // and two CTA barriers in the pullback. Price that warp against actual register
+    // capacity. For instance a 128-channel head at four channels per lane no longer
+    // needs four warps synchronizing at each token. Other pieces favor residency.
+    let warp_budget = facts.thread_registers.min(facts.block_registers / base_threads);
+    let warp_local = |vec: u32| {
+        widest_head > 0 && spec.pieces.iter().all(|piece| {
+            let group = piece.head / vec;
+            group == 0 || (group <= 32 && group.is_power_of_two())
+        })
+    };
+    let fitting = |limit| candidates.iter().copied().filter(move |&vec| {
+        holds(vec) && thread_registers(per_channel, vec, scalars) <= u64::from(limit)
+    });
+    let vec = fitting(warp_budget).find(|&vec| warp_local(vec))
+        .or_else(|| fitting(budget).next())
         .unwrap_or(1);
     let sums: Vec<Option<HeadSum>> = spec
         .pieces
@@ -309,7 +318,7 @@ pub fn derive_conv1d_layout(
         // Balance the two serial depths: tokens in a span and partials
         // per accumulator in the second pass. More spans also expose more
         // independent channel blocks when the first pass is bandwidth bound.
-        let streams = sum_streams(facts, vec, false);
+        let streams = sum_streams(facts, threads, vec, false);
         let terms = (u64::from(req.batch) * u64::from(length)).div_ceil(u64::from(streams));
         target = target.min(terms.isqrt() as u32);
     }
@@ -1977,7 +1986,7 @@ pub fn emit_depthwise_conv1d_bwd_sums_ptx_with_facts(
     let programs = req.batch * layout.spans;
     let row_bytes = block_row_bytes(&layout);
     let lane = |prefix: &str| -> Vec<String> { (0..vec).map(|v| format!("{prefix}{v}")).collect() };
-    let streams = sum_streams(facts, vec, req.accurate).min(1 << programs.ilog2());
+    let streams = sum_streams(facts, layout.threads, vec, req.accurate).min(1 << programs.ilog2());
     let totals: Vec<_> = (0..streams).map(|i| lane(&format!("%f_sum{i}_"))).collect();
     let (terms, comps) = (lane("%f_term"), lane("%f_comp"));
     let mut body = Vec::with_capacity(64);
@@ -2627,6 +2636,9 @@ mod tests {
             assert!(layout.spans > 1 || layout.streamed || length < taps, "the walk crosses spans: {layout:?}");
             // The input's and `state_in`'s gradients each rounded once to bf16, and bf16 parameters' theirs: half a
             // unit of its value.
+            if head == 128 {
+                assert_eq!(layout.smem_bytes, 0, "warps can normalize these heads independently");
+            }
             for (index, (name, (got, want))) in ["dx", "dstate_in", "dw", "db"].iter().zip(got.iter().zip(&want)).enumerate() {
                 let scale = want.iter().fold(1.0f64, |most, v| most.max(v.abs()));
                 let rounded = if index < 2 || params == Bf16 { 2f64.powi(-8) } else { 0.0 };
