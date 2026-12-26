@@ -135,16 +135,15 @@ fn validate_block_quant_with_options(
     let parts = opts.effective_parts(spec);
     let group_blocks = opts.effective_scale_group_blocks();
     let is_mx = matches!(spec.format, BlockQuantFormat::MxFp8);
-    if opts.has_slices() {
-        if is_mx
+    if opts.has_slices()
+        && (is_mx
             || spec.dual_orientation
             || spec.fused_gated_swiglu
             || opts.decoded_dtype.is_some()
             || opts.slice_copies() == 0
-            || opts.slice_copies() > u32::from(u16::MAX)
-        {
-            return Err(RowSpecError::InvalidBlockQuantConfig);
-        }
+            || opts.slice_copies() > u32::from(u16::MAX))
+    {
+        return Err(RowSpecError::InvalidBlockQuantConfig);
     }
     if opts.prologue.is_some() && spec.fused_gated_swiglu {
         return Err(RowSpecError::InvalidBlockQuantConfig);

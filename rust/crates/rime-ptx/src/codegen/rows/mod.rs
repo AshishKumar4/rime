@@ -3986,7 +3986,7 @@ mod tests {
                 let mut gscores = Vec::with_capacity(g_cnt);
                 for g in 0..g_cnt {
                     let mut vals: Vec<f32> = sel[g * per_g..(g + 1) * per_g].to_vec();
-                    vals.sort_by(|&a, &b| order_key(b).cmp(&order_key(a)));
+                    vals.sort_by_key(|&a| std::cmp::Reverse(order_key(a)));
                     let gs = match opts.group_score {
                         RouterGroupScore::Max => vals[0],
                         RouterGroupScore::Top2 => vals[0] + vals[1],
