@@ -4760,7 +4760,11 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         }
     };
     let emit_tma_dq_commit = |body: &mut Vec<String>, tag: &str, wait_now: bool| {
-        body.extend(["fence.proxy.async.shared::cta;".into(), consumer_bar.clone()]);
+        body.extend([
+            "fence.proxy.async.shared::cta;".into(),
+            consumer_bar.clone(),
+            "setp.lt.u32 %p_done, %r_tid, 32;".into(),
+        ]);
         emit_elected_tma_issue(body, "%p_done", &format!("L_DQ_REDUCE_{tag}"), false, |body| {
             body.extend(["mov.u64 %rd_tmap_dq, tmap_dq;".into(), "cvta.param.u64 %rd_tmap_dq, %rd_tmap_dq;".into()]);
             emit_tma_tile_atoms_offset(
@@ -4786,13 +4790,14 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         }
     };
     let emit_tma_dq_wait = |body: &mut Vec<String>, tag: &str| {
+        body.push("setp.lt.u32 %p_done, %r_tid, 32;".into());
         emit_elected_tma_issue(body, "%p_done", &format!("L_DQ_WAIT_{tag}"), false, |body| {
             body.push("cp.async.bulk.wait_group.read 0;".into());
         });
         body.push(consumer_bar.clone());
     };
     let emit_stage_and_reduce_dq = |body: &mut Vec<String>, tag: &str, wait_now: bool| {
-        body.push(consumer_bar.clone());
+        body.extend(["fence.proxy.async.shared::cta;".into(), consumer_bar.clone()]);
         if col_split {
             // Stage `t` (`%r_q_addr..`) is free after `dV`+`dK` drained; compute chunked `dQ` reusing `%f_s`+`%f_dp`
             // (`extra_dq_regs == 0`) directly into its swizzled slice of `%r_q_addr`.
@@ -5045,18 +5050,17 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             emit_stage_step(&mut body);
             body.extend([
                 "setp.ge.u32 %p_kdone, %r_kidx, %r_tiles;".into(),
-                "@%p_kdone bra L_H_OV_LAST;".into(),
+                "@%p_kdone bra L_H_OV_WAIT;".into(),
             ]);
-            emit_acquire_stage(&mut body, "NEXT", "L_H_OV_LAST");
+            emit_acquire_stage(&mut body, "NEXT", "L_H_OV_WAIT");
             emit_issue_s_dp(&mut body, "NEXT", true);
+            body.push("L_H_OV_WAIT:".into());
             emit_tma_dq_wait(&mut body, "OV");
             body.extend([
                 "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_prev];".into(),
-                "bra L_H_OV_STEP;".into(),
-                "L_H_OV_LAST:".into(),
+                "setp.lt.u32 %p_kdone, %r_kidx, %r_tiles;".into(),
+                "@%p_kdone bra L_H_OV_STEP;".into(),
             ]);
-            emit_tma_dq_wait(&mut body, "LAST");
-            body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_prev];".into());
         } else {
             if !col_split {
                 // Wait ONLY for `dQ_t` while `dV_t` and `dK_t` still execute in Tensor Cores!
