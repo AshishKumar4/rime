@@ -832,11 +832,24 @@ fn backward_attention_work_with_grid(
     };
     let kv_bytes = f64::from(req.seq_kv) * (head_cols + value_cols) * element * kv_heads;
     let q_bytes = f64::from(req.seq_q) * (head_cols * element + value_cols * grad_elem) * q_heads;
-    let dq_writes = if walks_keys {
-        // Query-stationary dQ writes each query row once without global atomics.
+    let dq_tensor_bytes = if makes.query_grads {
         f64::from(req.seq_q) * f64::from(req.head_dim) * 4.0 * q_heads
+    } else {
+        0.0
+    };
+    let dq_dram_bytes = if walks_keys {
+        // Query-stationary dQ writes each query row once without global atomics or dQ_zeros reads.
+        dq_tensor_bytes
     } else if makes.query_grads && makes.adds_query_grads {
-        // Each walked query tile reduces `block_q * head_dim` FP32 words into `dQ` (read + write).
+        // One-pass atomic dQ reads dQ_zeros and writes final dQ once in DRAM; repeated tile adds hit L2.
+        2.0 * dq_tensor_bytes
+    } else {
+        0.0
+    };
+    let dq_l2_bytes = if walks_keys {
+        dq_tensor_bytes
+    } else if makes.query_grads && makes.adds_query_grads {
+        // Each walked query tile reduces `block_q * head_dim` FP32 words into `dQ` in L2 (read + write).
         2.0 * walked * block_q * f64::from(req.head_dim) * 4.0 * kv_heads
     } else {
         0.0
@@ -849,11 +862,11 @@ fn backward_attention_work_with_grid(
     work.exponentials = scores;
     work.operations = 7.0 * scores;
     work.conversions = 2.0 * scores;
-    work.device_bytes = kv_bytes + q_bytes + dk_dv_writes + dq_writes + 2.0 * f64::from(req.seq_q) * q_heads * 4.0;
+    work.device_bytes = kv_bytes + q_bytes + dk_dv_writes + dq_dram_bytes + 2.0 * f64::from(req.seq_q) * q_heads * 4.0;
     work.l2_bytes = split_ctas * walked * stage_bytes * active_heads
         + if walks_keys { q_bytes } else { split_ctas * kv_bytes }
         + dk_dv_writes
-        + dq_writes;
+        + dq_l2_bytes;
     let p_stage_bytes = if walks_keys {
         block_q * block_kv * element
     } else if makes.query_grads {
