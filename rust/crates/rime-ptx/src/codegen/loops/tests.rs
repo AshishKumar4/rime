@@ -105,7 +105,7 @@ fn a_middle_warp_fold_is_audited_without_sweeping_the_grid() {
     };
     let kernel = emit(&loops, target).expect("a kernel");
     let GridDimRule::Fixed(grid) = kernel.formal_abi.grid_rules[0] else { unreachable!("loops have a grid of their own") };
-    let audit = |entry| crate::codegen::protocol::audit_protocol(entry, &kernel.formal_abi, facts, kernel.turns)
+    let audit = |entry: &PtxKernel| crate::codegen::protocol::audit_protocol(entry, &kernel.formal_abi, facts, kernel.turns)
         .expect("a synchronized kernel");
     let mut entry = kernel.module.kernels[0].clone();
     let audited = audit(&entry);
