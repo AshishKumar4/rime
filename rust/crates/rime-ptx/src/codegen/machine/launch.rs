@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::codegen::inst::parse_ptx_body;
+use crate::codegen::inst::{PtxStmt, parse_ptx_body};
 use crate::codegen::numbers::{self, Argument, Shape, TensorMap};
 use crate::codegen::semantics::{self, BF16, E4M3, F16, F32, Format, Rounding, Swizzle};
 use crate::codegen::tma::TmaSwizzle;
@@ -176,22 +176,15 @@ pub fn run_ptx_grid(
     run_ptx_grid_3d(ptx_text, [grid[0], grid[1], 1], threads, smem_bytes, params, buffers)
 }
 
-/// Runs `ptx_text` across a 3D `grid = [gx, gy, gz]` of CTAs (`threads` threads, `smem_bytes`).
-pub fn run_ptx_grid_3d(
-    ptx_text: &str,
-    grid: [u32; 3],
-    threads: u32,
-    smem_bytes: u32,
-    params: &[(&str, ParamVal)],
-    buffers: Vec<Vec<u8>>,
-) -> EvalResult {
+/// Parses `ptx_text` into its body statements, extern shared symbol name, and cluster shape.
+pub fn parse_ptx_kernel_body(ptx_text: &str) -> Result<(Vec<PtxStmt>, Option<&str>, [u32; 3]), String> {
     let lines = || ptx_text.lines().map(str::trim);
     // `.extern .shared .align 128 .b8 name[];`
     let shared = lines().find(|line| line.starts_with('.') && line.contains(".shared "));
     let shared = shared.and_then(|line| line.split_once('[')?.0.split_whitespace().last());
     let body = lines().skip_while(|line| *line != "{").skip(1).take_while(|line| *line != "}");
     let body: Vec<&str> = body.filter(|line| !line.starts_with('.')).collect();
-    let body = parse_ptx_body(&body).unwrap_or_else(|why| panic!("{why}"));
+    let body = parse_ptx_body(&body)?;
     let cluster = lines()
         .take_while(|line| *line != "{")
         .find_map(|line| line.strip_prefix(".reqnctapercluster"))
@@ -208,12 +201,41 @@ pub fn run_ptx_grid_3d(
             ]
         })
         .unwrap_or([1; 3]);
+    Ok((body, shared, cluster))
+}
+
+/// Fallible execution of already-parsed PTX statements across a 3D grid (`threads` threads, `smem_bytes`).
+#[allow(clippy::too_many_arguments)]
+pub fn try_run_ptx_stmts(
+    body: &[PtxStmt],
+    shared: Option<&str>,
+    grid: [u32; 3],
+    cluster: [u32; 3],
+    threads: u32,
+    smem_bytes: u32,
+    params: &[(&str, ParamVal)],
+    buffers: Vec<Vec<u8>>,
+) -> Result<EvalResult, String> {
     let shape = Shape { grid, block: [threads, 1, 1], cluster, shared_bytes: smem_bytes, turns: 0 };
     let arguments: Vec<(&str, Argument)> = params.iter().map(|(name, val)| (*name, argument(val))).collect();
-    let run = numbers::run(&body, shared, shape, &arguments, buffers).unwrap_or_else(|why| panic!("{why}"));
-    EvalResult {
+    let run = numbers::run(body, shared, shape, &arguments, buffers)?;
+    Ok(EvalResult {
         buffers: run.buffers,
         label_hits: run.label_hits,
         mbar_wait_tids: run.waiters.into_iter().map(|(at, threads)| (at, threads.into_iter().collect())).collect(),
-    }
+    })
+}
+
+/// Runs `ptx_text` across a 3D `grid = [gx, gy, gz]` of CTAs (`threads` threads, `smem_bytes`).
+pub fn run_ptx_grid_3d(
+    ptx_text: &str,
+    grid: [u32; 3],
+    threads: u32,
+    smem_bytes: u32,
+    params: &[(&str, ParamVal)],
+    buffers: Vec<Vec<u8>>,
+) -> EvalResult {
+    let (body, shared, cluster) = parse_ptx_kernel_body(ptx_text).unwrap_or_else(|why| panic!("{why}"));
+    try_run_ptx_stmts(&body, shared, grid, cluster, threads, smem_bytes, params, buffers)
+        .unwrap_or_else(|why| panic!("{why}"))
 }
