@@ -1050,7 +1050,7 @@ structure codegen.recurrence.plan.ChunkedRecurrenceResources where
   direct_pkd_gram : Bool
 
 /-- [rime_ptx::codegen::recurrence::plan::ChunkBwdSmemLayout]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 992:0-1008:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 993:0-1009:1
     Visibility: public -/
 structure codegen.recurrence.plan.ChunkBwdSmemLayout where
   total_bytes : Std.U32
@@ -1070,7 +1070,7 @@ structure codegen.recurrence.plan.ChunkBwdSmemLayout where
   sb_off : Std.U32
 
 /-- [rime_ptx::codegen::recurrence::plan::StagedStepSmemLayout]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1447:0-1458:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1465:0-1476:1
     Visibility: public -/
 structure codegen.recurrence.plan.StagedStepSmemLayout where
   q_off : Std.U32

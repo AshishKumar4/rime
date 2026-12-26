@@ -2870,19 +2870,33 @@ mod tests {
 
     /// The body of that block, which takes its second operand from the descriptor `second` puts in `%rd5`.
     fn wgmma_body(fill: &str, publish: &str, second: &str) -> String {
+        let tile = format!(
+            "mov.u32 %r2, 0;
+             L_FILL: add.u32 %r3, %r1, %r2;
+             {fill}
+             add.u32 %r2, %r2, 16;
+             setp.lt.u32 %p0, %r2, 64;
+             @%p0 bra L_FILL;"
+        );
+        wgmma_tiles("", &tile, publish, second, 1)
+    }
+
+    fn wgmma_tiles(setup: &str, tile: &str, publish: &str, second: &str, turns: u32) -> String {
         let (lbo, sbo) = swizzle_lbo_sbo(SwizzleMode::B128);
         let desc = encode_smem_matrix_desc(0, lbo, sbo, 0, SwizzleMode::B128);
+        let repeat = if turns > 1 {
+            format!("bar.sync 0; add.u32 %r7, %r7, 1; setp.lt.u32 %p7, %r7, {turns}; @%p7 bra L_TURN;")
+        } else {
+            String::new()
+        };
         format!(
             "ld.param.u64 %rd0, [out];
              ld.param.u64 %rd1, [in];
              mov.u32 %r0, %tid.x;
              mul.lo.u32 %r1, %r0, 64;
-             mov.u32 %r2, 0;
-             L_FILL: add.u32 %r3, %r1, %r2;
-             {fill}
-             add.u32 %r2, %r2, 16;
-             setp.lt.u32 %p0, %r2, 64;
-             @%p0 bra L_FILL;
+             {setup}
+             mov.u32 %r7, 0;
+             L_TURN: {tile}
              {publish}
              mov.f32 %f0, 0f00000000; mov.f32 %f1, %f0; mov.f32 %f2, %f0; mov.f32 %f3, %f0;
              mov.u64 %rd2, {desc};
@@ -2891,6 +2905,7 @@ mod tests {
              wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {{%f0, %f1, %f2, %f3}}, %rd2, %rd5, 1, 1, 1, 0, 0;
              wgmma.commit_group.sync.aligned;
              wgmma.wait_group.sync.aligned 0;
+             {repeat}
              mov.u32 %r4, %ctaid.x;
              mul.lo.u32 %r4, %r4, 128;
              add.u32 %r4, %r4, %r0;
@@ -5450,6 +5465,49 @@ mod tests {
                 }
             });
             assert!(broken.contains(&OverlapRule::LoadsInFlight), "{target:?}: {broken:?}");
+        }
+
+        // A pair held over from outside the loop cannot supply overlap
+        // for the other two words, which arrive one at a time every turn.
+        for (together, hoisted, pad_from) in [
+            (true, false, None), (false, false, None), (false, true, None),
+            (false, false, Some(0)), (false, false, Some(1)),
+        ] {
+            let setup = if hoisted {
+                "ld.global.v2.f32 {%f4,%f5}, [%rd1];
+                 ld.global.v2.f32 {%f6,%f7}, [%rd1+8];
+                 cvt.rn.bf16x2.f32 %r8, %f5, %f4;
+                 cvt.rn.bf16x2.f32 %r9, %f7, %f6;"
+            } else { "" };
+            let mut tile = String::new();
+            for offset in [0, 16, 32, 48] {
+                let first = "ld.global.v4.f32 {%f4,%f5,%f6,%f7}, [%rd1];";
+                let next = "ld.global.v4.f32 {%f8,%f9,%f10,%f11}, [%rd1+16];";
+                let pack = "cvt.rn.bf16x2.f32 %r8, %f5, %f4;
+                            cvt.rn.bf16x2.f32 %r9, %f7, %f6;";
+                if hoisted {
+                    tile += "ld.global.v2.f32 {%f8,%f9}, [%rd1+16];
+                             cvt.rn.bf16x2.f32 %r10, %f9, %f8;
+                             ld.global.v2.f32 {%f10,%f11}, [%rd1+24];";
+                } else {
+                    let (a, b) = if together { (next, pack) } else { (pack, next) };
+                    tile += &format!("{first} {a} {b} cvt.rn.bf16x2.f32 %r10, %f9, %f8;");
+                }
+                tile += "cvt.rn.bf16x2.f32 %r11, %f11, %f10;";
+                if let Some(turn) = pad_from {
+                    tile += "mov.u32 %r6, %laneid; setp.eq.u32 %p6, %r6, 0;";
+                    tile += &format!("setp.ge.u32 %p5, %r7, {turn}; and.pred %p6, %p6, %p5;");
+                    for reg in 8..12 {
+                        tile += &format!("@%p6 mov.b32 %r{reg}, 0;");
+                    }
+                }
+                tile += &format!("st.shared.v4.b32 [%r1+{offset}], {{%r8,%r9,%r10,%r11}};\n");
+            }
+            let code = wgmma_tiles(setup, &tile, "fence.proxy.async.shared::cta; bar.sync 0;", "mov.u64 %rd5, %rd2;", 2);
+            let result = audited(TargetSm::Sm90a, 1, code).unwrap();
+            let serial = result.defects.iter().any(|d| d.rule == OverlapRule::LoadsInFlight);
+            assert_eq!(serial, !together);
+            assert!(!result.defects.iter().any(|d| d.rule == OverlapRule::LiveBuffers));
         }
     }
 
