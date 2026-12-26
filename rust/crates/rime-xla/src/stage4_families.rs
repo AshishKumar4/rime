@@ -5304,5 +5304,71 @@ mod tests {
         })
         .expect("sm_103a B=1 S=4096 H16/4 D=128 BF16 RoPE backward must compile cleanly through both launches");
         assert_eq!(rope_compiled.launches.len(), 2);
+
+        // 10. Non-8-aligned head/value widths (`D=8, V=4` and `D=12, V=12` F32/TF32 BSHD): tail-group lanes
+        //     with `col >= width` must be predicated out so `st.global.v2.f32` / `red.global.add` stays in bounds.
+        for (d, v) in [(8u64, 4u64), (12, 12)] {
+            for dev in [
+                target(8, 0, false, 166_912, 108),
+                target(9, 0, true, 232_448, 132),
+                target(10, 0, true, 232_448, 148),
+                target(12, 0, true, 101_376, 170),
+            ] {
+                let narrow_req = RegionPlanRequest {
+                    composite_name: COMPOSITE_ATTENTION.into(),
+                    composite_version: 1,
+                    target: dev,
+                    operands: vec![
+                        tensor(Dtype::F32, &[1, 1, 2, d], false),
+                        tensor(Dtype::F32, &[1, 1, 2, d], false),
+                        tensor(Dtype::F32, &[1, 1, 2, v], false),
+                        tensor(Dtype::F32, &[1, 1, 2, v], false),
+                        tensor(Dtype::F32, &[1, 2, 1], false),
+                        tensor(Dtype::F32, &[1, 2, 1], false),
+                        tensor(Dtype::F32, &[1, 2, 1], false),
+                        tensor(Dtype::F32, &[1, 1, 2, d], false),
+                    ],
+                    results: vec![
+                        tensor(Dtype::F32, &[1, 1, 2, d], false),
+                        tensor(Dtype::F32, &[1, 1, 2, d], false),
+                        tensor(Dtype::F32, &[1, 1, 2, v], false),
+                    ],
+                    attrs: vec![
+                        ("direction".into(), AttrValue::Str("backward".into())),
+                        ("layout".into(), AttrValue::Str("bshd".into())),
+                        ("heads".into(), AttrValue::I64(2)),
+                        ("mask".into(), AttrValue::Str("causal".into())),
+                        ("scale".into(), AttrValue::F64(0.3535533905932738)),
+                    ],
+                    has_inplace_accumulator: false,
+                };
+                let PlanOutcome::Accepted(narrow_plan) = plan_region(&narrow_req).expect("narrow bwd plan") else {
+                    panic!("F32 D={d} V={v} backward on sm_{}{} must be accepted", dev.sm_major, dev.sm_minor);
+                };
+                compile_kernel(&CompileKernelRequest {
+                    backend_config: narrow_plan.backend_config,
+                    target: dev,
+                    operands: vec![
+                        tensor(Dtype::F32, &[1, 1, 2, d], true),
+                        tensor(Dtype::F32, &[1, 1, 2, d], true),
+                        tensor(Dtype::F32, &[1, 1, 2, v], true),
+                        tensor(Dtype::F32, &[1, 1, 2, v], true),
+                        tensor(Dtype::F32, &[1, 2, 1], true),
+                        tensor(Dtype::F32, &[1, 2, 1], true),
+                        tensor(Dtype::F32, &[1, 2, 1], true),
+                        tensor(Dtype::F32, &[1, 1, 2, d], true),
+                    ],
+                    results: vec![
+                        tensor(Dtype::F32, &[1, 1, 2, d], true),
+                        tensor(Dtype::F32, &[1, 1, 2, d], true),
+                        tensor(Dtype::F32, &[1, 1, 2, v], true),
+                    ],
+                    output_aliases: narrow_plan.output_aliases,
+                    ptxas_path: None,
+                    scratch_dir: None,
+                })
+                .unwrap_or_else(|e| panic!("F32 D={d} V={v} sm_{}{} must compile cleanly: {e}", dev.sm_major, dev.sm_minor));
+            }
+        }
     }
 }
