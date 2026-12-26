@@ -24448,26 +24448,26 @@ def codegen.recurrence.plan.derive_chunk_bwd_smem_layout
                                             ok (core.result.Result.Err
                                               codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
                                           | some v15 =>
-                                            let separate ←
+                                            let w_b ←
                                               if delta_rule
                                               then ok v3
                                               else ok 0#u32
-                                            let (w_off, w_b) ←
+                                            let w_b1 ←
                                               match decay with
                                               |
                                                 codegen.recurrence.DecayKind.None
                                                 =>
-                                                ok (v15, separate)
+                                                ok w_b
                                               |
                                                 codegen.recurrence.DecayKind.PerHead
                                                 =>
-                                                ok (v15, separate)
+                                                ok w_b
                                               |
                                                 codegen.recurrence.DecayKind.PerKeyDim
                                                 =>
-                                                ok (v1, 0#u32)
+                                                ok 0#u32
                                             let o19 ←
-                                              lift (U32.checked_add v15 w_b)
+                                              lift (U32.checked_add v15 w_b1)
                                             match o19 with
                                             | none =>
                                               ok (core.result.Result.Err
@@ -24517,7 +24517,7 @@ def codegen.recurrence.plan.derive_chunk_bwd_smem_layout
                                                         q_off := v1,
                                                         k_off := v13,
                                                         do_off := v14,
-                                                        w_off,
+                                                        w_off := v15,
                                                         s_off := v16,
                                                         dh_f32_off := v17,
                                                         dh_16_off := v18,

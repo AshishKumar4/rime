@@ -2710,10 +2710,7 @@ theorem derive_chunk_bwd_smem_layout_spec
             · rw [WP.spec_ok]; exact ⟨rfl, hw_m⟩
             · rw [WP.spec_ok]; exact ⟨rfl, hw_m⟩
             · rw [WP.spec_ok]; exact ⟨rfl, rfl⟩
-          apply WP.spec_bind hplace; intro w_b hw
-          have hwidth := hw.1
-          have halign := hw.2
-          dsimp only
+          apply WP.spec_bind hplace; rintro w_b ⟨hwidth, halign⟩
           cases ha19 : U32.checked_add v15 w_b with | none => simp only [WP.spec_ok] | some v16 =>
           have hv16 := rec_u32_checked_add_some ha19; dsimp only
           rw [hb2, hv6] at hv7_eq; rw [h1024] at hv7_m
