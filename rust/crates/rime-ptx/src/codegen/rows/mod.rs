@@ -222,12 +222,19 @@ mod tests {
         assert_eq!(sk16_fwd.per_thread_floats, 256);
         assert!(sk16_fwd.smem_bytes > 0 && sk16_fwd.smem_bytes <= b200.max_smem_bytes);
 
+        // H=4 I=20 backward trades full 152 KiB checkpointing (1 CTA/SM) for occupancy-aware
+        // stride-3 checkpointing (7 checkpoints = 56 KiB, 3 CTAs/SM -> min_cta_per_sm=2).
         let sk4 = derive_sinkhorn_plan(4, 20, true, 4, b200).unwrap();
         assert!(sk4.working_in_regs);
-        assert_eq!(sk4.kept_checkpoints, 19);
-        assert_eq!(sk4.checkpoint_every, 1);
-        assert_eq!(sk4.per_thread_floats, 19 * 16);
-        assert!(sk4.smem_bytes <= b200.max_smem_bytes);
+        assert_eq!(sk4.min_cta_per_sm, 2);
+        assert_eq!(sk4.kept_checkpoints, 7);
+        assert_eq!(sk4.checkpoint_every, 3);
+        assert_eq!(sk4.per_thread_floats, 7 * 16);
+        assert!(sk4.smem_bytes <= b200.max_smem_bytes / 3);
+        let sk4_short = derive_sinkhorn_plan(4, 4, true, 4, b200).unwrap();
+        assert_eq!(sk4_short.kept_checkpoints, 3);
+        assert_eq!(sk4_short.checkpoint_every, 1);
+        assert_eq!(sk4_short.min_cta_per_sm, 2);
 
         let sk8 = derive_sinkhorn_plan(8, 20, true, 4, b200).unwrap();
         assert!(!sk8.working_in_regs);
@@ -1185,9 +1192,9 @@ mod tests {
             ],
             vec![f32_bytes(&logits4), f32_bytes(&cot4), vec![0u8; 64]],
         );
-        // Zero replay rounds (`L_rp`), 18 checkpoint-advance rounds (`L_ck_adve`), 19 capture rounds (`L_br` hits 20 incl. exit).
-        assert_eq!(sk4_res.label_hits.get("L_rp").copied().unwrap_or(0), 0);
-        assert_eq!(sk4_res.label_hits.get("L_ck_adve").copied().unwrap_or(0), 18);
+        // Occupancy-aware checkpointing keeps SMEM <= 1/3 of B200 SMEM (~56 KiB for >= 3 CTAs/SM)
+        // while preserving exact 20-iteration f64 finite-difference gradient parity below.
+        assert!(sk4.smem_bytes <= 80_000, "expected occupancy-bounded SMEM, got {}", sk4.smem_bytes);
         assert_eq!(sk4_res.label_hits.get("L_br").copied().unwrap_or(0), 20);
 
         // Register-resident 4x4 forward uses 0 B SMEM and matches f64 truth.

@@ -599,6 +599,108 @@ pub struct SinkhornPlan {
     pub min_cta_per_sm: u32,
 }
 
+const fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    match a.checked_mul(b) {
+        Some(v) => v,
+        None => u64::MAX,
+    }
+}
+
+const fn sat_add_u64(a: u64, b: u64) -> u64 {
+    match a.checked_add(b) {
+        Some(v) => v,
+        None => u64::MAX,
+    }
+}
+
+const fn sinkhorn_work(iters: u32, rounds: u64, avail: u32, per_ckpt_smem: u32) -> u64 {
+    let kept = (avail / per_ckpt_smem) as u64;
+    let used = if kept < rounds { kept } else { rounds };
+    let stride = match (rounds - 1).checked_div(used) {
+        Some(q) => q + 1,
+        None => rounds,
+    };
+    sat_add_u64(
+        sat_mul_u64(4u64, iters as u64),
+        sat_mul_u64(stride - 1, rounds),
+    )
+}
+
+/// Pure Aeneas-extractable occupancy-aware SMEM checkpoint budget for Sinkhorn backward.
+///
+/// Instead of letting one CTA consume 100% of `facts.max_smem_bytes` (pinning SM occupancy to
+/// 6-9%), evaluates target CTA residencies `c` up to the register/thread limit and picks the
+/// per-CTA checkpoint budget `avail <= facts.max_smem_bytes - base_smem` that minimizes
+/// recomputation-adjusted passes per resident CTA (`work / c`).
+const fn sinkhorn_ckpt_budget(
+    iters: u32,
+    threads: u32,
+    work_floats: u32,
+    working_in_regs: bool,
+    base_smem: u32,
+    per_ckpt_smem: u32,
+    facts: NvidiaTargetFacts,
+) -> u32 {
+    if base_smem > facts.max_smem_bytes {
+        return 0;
+    }
+    let full_avail = facts.max_smem_bytes - base_smem;
+    if per_ckpt_smem == 0 || iters <= 1 || threads == 0 {
+        return full_avail;
+    }
+    let live_regs = if working_in_regs {
+        match work_floats.checked_add(ROW_CONTROL_REGISTERS) {
+            Some(v) => v,
+            None => return full_avail,
+        }
+    } else {
+        ROW_CONTROL_REGISTERS
+    };
+    let max_by_threads = facts.resident_threads / threads;
+    let max_by_regs = match threads.checked_mul(live_regs) {
+        Some(cta_regs) if cta_regs > 0 => facts.block_registers / cta_regs,
+        _ => max_by_threads,
+    };
+    let mut max_ctas = if max_by_threads < max_by_regs {
+        max_by_threads
+    } else {
+        max_by_regs
+    };
+    if max_ctas > 16 {
+        max_ctas = 16;
+    }
+    if max_ctas <= 1 {
+        return full_avail;
+    }
+
+    let rounds = (iters - 1) as u64;
+    let mut best_c = 1u64;
+    let mut best_work = sinkhorn_work(iters, rounds, full_avail, per_ckpt_smem);
+    let mut best_avail = full_avail;
+
+    let mut c = 2u32;
+    while c <= max_ctas {
+        let cta_smem = facts.max_smem_bytes / c;
+        if cta_smem < base_smem {
+            break;
+        }
+        let avail = cta_smem - base_smem;
+        let work = sinkhorn_work(iters, rounds, avail, per_ckpt_smem);
+        let c64 = c as u64;
+        if sat_mul_u64(work, best_c) <= sat_mul_u64(best_work, c64) {
+            best_c = c64;
+            best_work = work;
+            best_avail = avail;
+        }
+        c += 1;
+    }
+    if best_avail <= full_avail {
+        best_avail
+    } else {
+        full_avail
+    }
+}
+
 /// Pure Aeneas-extractable register/SMEM workspace and checkpoint planner for Sinkhorn forward/backward.
 ///
 /// Derives residency from `per_thread_regs - ROW_CONTROL_REGISTERS`: keeps working state in registers
@@ -680,7 +782,15 @@ pub const fn derive_sinkhorn_plan(
             Some(v) => v,
             None => return Err(RowSpecError::SmemBudgetInsufficient),
         };
-        let avail_ckpt_smem = facts.max_smem_bytes - base_smem;
+        let avail_ckpt_smem = sinkhorn_ckpt_budget(
+            iters,
+            threads,
+            work_floats,
+            working_in_regs,
+            base_smem,
+            per_ckpt_smem,
+            facts,
+        );
         let max_kept = avail_ckpt_smem / per_ckpt_smem;
         let used_kept = if max_kept < rounds { max_kept } else { rounds };
         if used_kept == 0 {
