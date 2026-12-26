@@ -2622,9 +2622,29 @@ private theorem validate_topk_radix_plan_spec
           · simp only [hgt, ↓reduceIte]
             have hv_le : v.val ≤ facts.max_smem_bytes.val := by scalar_tac
             step as ⟨i, _⟩
-            apply WP.spec_bind
-              (sinkhorn_fits_two_spec v i p.threads_per_block facts.resident_threads
-                codegen.rows.plan.TOPK_RADIX_REGISTERS facts.block_registers (by omega))
+            have hfits :
+                (if v ≤ i then
+                  if p.threads_per_block ≤ 512#u32 then do
+                    let i2 ← p.threads_per_block * 2#u32
+                    if i2 ≤ facts.resident_threads then do
+                      let i3 ← facts.block_registers / i2
+                      ok (decide (codegen.rows.plan.TOPK_RADIX_REGISTERS ≤ i3))
+                    else ok false
+                  else ok false
+                else ok false) ⦃ _ => True ⦄ := by
+              by_cases hc1 : v ≤ i
+              · simp only [hc1, ↓reduceIte]
+                by_cases hc2 : p.threads_per_block ≤ 512#u32
+                · simp only [hc2, ↓reduceIte]
+                  have hth_le : p.threads_per_block.val ≤ 512 := by scalar_tac
+                  step as ⟨i2, hi2⟩
+                  have hi2_pos : 0 < i2.val := by omega
+                  by_cases hc3 : i2 ≤ facts.resident_threads
+                  · simp only [hc3, ↓reduceIte]; step
+                  · simp only [hc3, ↓reduceIte, WP.spec_ok]
+                · simp only [hc2, ↓reduceIte, WP.spec_ok]
+              · simp only [hc1, ↓reduceIte, WP.spec_ok]
+            apply WP.spec_bind hfits
             intro fits_two _
             cases fits_two
             · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, RowPlanOk]
