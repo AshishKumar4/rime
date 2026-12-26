@@ -5645,8 +5645,8 @@ private theorem gemm_uses_mbarrier_spec (f : codegen.legalize.NvidiaIsaFamily)
 private theorem pinned_ring_k_cap_spec (req : codegen.gemm.plan.GemmPlanRequest)
     (persistent uses_mbarrier : Bool) (loaded : codegen.gemm.plan.GemmRows) (tile_k : Std.U32) :
     codegen.gemm.plan.pinned_ring_k_cap req persistent uses_mbarrier loaded tile_k ⦃ cap =>
-      ((tile_k.val > 0 ∧ (uses_mbarrier = false ∨ persistent = false) ∧
-        (isPackedRaw loaded.a_raw ∨ isPackedRaw loaded.b_raw)) →
+      (tile_k.val > 0 → (uses_mbarrier = false ∨ persistent = false) →
+        (isPackedRaw loaded.a_raw ∨ isPackedRaw loaded.b_raw) →
         cap.val = pinnedRingKCapNat req.k.val tile_k.val) ∧
       (¬(tile_k.val > 0 ∧ (uses_mbarrier = false ∨ persistent = false) ∧
          (isPackedRaw loaded.a_raw ∨ isPackedRaw loaded.b_raw)) →
@@ -5654,8 +5654,7 @@ private theorem pinned_ring_k_cap_spec (req : codegen.gemm.plan.GemmPlanRequest)
   unfold codegen.gemm.plan.pinned_ring_k_cap pinnedRingKCapNat
   by_cases htk : tile_k = 0#u32
   · simp only [htk, ↓reduceIte, WP.spec_ok]
-    have h0 : tile_k.val = 0 := by scalar_tac
-    exact ⟨fun h => absurd h.1 (by omega), fun _ => rfl⟩
+    exact ⟨fun h _ _ => by scalar_tac, fun _ => rfl⟩
   · simp only [htk, ↓reduceIte]
     have htk_pos : tile_k.val > 0 := by
       have hne : tile_k.val ≠ 0 := fun h => htk (by scalar_tac)
@@ -5677,21 +5676,21 @@ private theorem pinned_ring_k_cap_spec (req : codegen.gemm.plan.GemmPlanRequest)
         have hna : ¬isPackedRaw loaded.a_raw := fun ha => by have := hb_iff.mpr ha; simp at this
         simpa [hna] using hb2
       · simp only [↓reduceIte, WP.spec_ok]
-        exact ⟨fun _ => Or.inl (hb_iff.mp rfl), fun _ => rfl⟩
+        exact ⟨fun _ => Or.inl (hb_iff.mp rfl), fun _ => trivial⟩
     apply WP.spec_bind hpin
     intro k_pinned hpin_iff
     cases resets_per_tile
     · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
       have hnr : ¬(uses_mbarrier = false ∨ persistent = false) := fun h => by
         have := hres_iff.mpr h; simp at this
-      exact ⟨fun h => absurd h.2.1 hnr, fun _ => rfl⟩
+      exact ⟨fun _ h _ => absurd h hnr, fun _ => rfl⟩
     · simp only [↓reduceIte]
       have hr_ok : uses_mbarrier = false ∨ persistent = false := hres_iff.mp rfl
       cases k_pinned
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
         have hnp : ¬(isPackedRaw loaded.a_raw ∨ isPackedRaw loaded.b_raw) := fun h => by
           have := hpin_iff.mpr h; simp at this
-        exact ⟨fun h => absurd h.2.2 hnp, fun _ => rfl⟩
+        exact ⟨fun _ _ h => absurd h hnp, fun _ => rfl⟩
       · simp only [↓reduceIte]
         have hp_ok : isPackedRaw loaded.a_raw ∨ isPackedRaw loaded.b_raw := hpin_iff.mp rfl
         have htk_ne : tile_k.val ≠ 0 := by omega
@@ -5709,15 +5708,17 @@ private theorem pinned_ring_k_cap_spec (req : codegen.gemm.plan.GemmPlanRequest)
             have htk_ge2 : 2 ≤ tile_k.val := by omega
             have hq_fit : q.val + 1 ≤ U32.max := by
               have hku : req.k.val ≤ U32.max := by scalar_tac
-              have : 2 * q.val ≤ tile_k.val * q.val := Nat.mul_le_mul_right q.val htk_ge2
+              have h2 : 2 * q.val ≤ tile_k.val * (req.k.val / tile_k.val) := by
+                rw [← hq]; exact Nat.mul_le_mul_right q.val htk_ge2
               rw [U32.max_eq] at hku ⊢
               omega
             step as ⟨kt, hkt_eq⟩
+            have hmul : q.val * tile_k.val = tile_k.val * (req.k.val / tile_k.val) := by
+              rw [hq, Nat.mul_comm]
             have hceil : (req.k.val + tile_k.val - 1) / tile_k.val = q.val + 1 := by
-              symm
               apply Nat.div_eq_of_lt_le
-              · nlinarith
-              · nlinarith
+              · rw [Nat.add_mul, Nat.one_mul]; omega
+              · rw [Nat.add_mul, Nat.add_mul, Nat.one_mul]; omega
             omega
           · simp only [hr_pos, ↓reduceIte, WP.spec_ok]
             have hr0 : req.k.val % tile_k.val = 0 := by scalar_tac
@@ -5726,11 +5727,12 @@ private theorem pinned_ring_k_cap_spec (req : codegen.gemm.plan.GemmPlanRequest)
               have hceil0 : (req.k.val + tile_k.val - 1) / tile_k.val = 0 := by
                 rw [hk0]; exact Nat.div_eq_of_lt (by omega)
               omega
-            · have hceil : (req.k.val + tile_k.val - 1) / tile_k.val = q.val := by
-                symm
+            · have hmul : q.val * tile_k.val = req.k.val := by
+                rw [hq, Nat.mul_comm]; omega
+              have hceil : (req.k.val + tile_k.val - 1) / tile_k.val = q.val := by
                 apply Nat.div_eq_of_lt_le
-                · nlinarith
-                · nlinarith
+                · omega
+                · rw [Nat.add_mul, Nat.one_mul]; omega
               omega
         apply WP.spec_bind hkt
         intro kt hkt_val
@@ -5742,12 +5744,12 @@ private theorem pinned_ring_k_cap_spec (req : codegen.gemm.plan.GemmPlanRequest)
         · simp only [hkt0, ↓reduceIte, WP.spec_ok]
           have : kt.val = 0 := by scalar_tac
           have h0 : (req.k.val + tile_k.val - 1) / tile_k.val = 0 := by omega
-          exact ⟨fun _ => by simp [h0], fun hn => absurd hcond hn⟩
+          exact ⟨fun _ _ _ => by simp [h0], fun hn => absurd hcond hn⟩
         · simp only [hkt0, ↓reduceIte, WP.spec_ok]
           have : kt.val ≥ 1 := by
             have : kt.val ≠ 0 := fun h => hkt0 (by scalar_tac)
             omega
-          exact ⟨fun _ => by omega, fun hn => absurd hcond hn⟩
+          exact ⟨fun _ _ _ => by omega, fun hn => absurd hcond hn⟩
 
 /-- `gemm_ring` never panics and certifies the stage budget's ring: `stages ∈ [1, min(32, max_stages)]`
 (`≥ 2` when auto-derived), a 1024-byte-aligned positive stride, and exact
@@ -5999,11 +6001,8 @@ private theorem gemm_stages_spec (req : codegen.gemm.plan.GemmPlanRequest)
         stages.val ≤ pinnedRingKCapNat req.k.val tile_k.val := fun hreset hpack => by
       have hres_mb : uses_mbarrier = false ∨ persistent = false :=
         hreset.elim (fun hcp => Or.inl (hmbar_spec.mpr hcp)) Or.inr
-      have hcond :
-          tile_k.val > 0 ∧ (uses_mbarrier = false ∨ persistent = false) ∧
-          (isPackedRaw loaded.a_raw ∨ isPackedRaw loaded.b_raw) :=
-        ⟨by omega, hres_mb, hpack⟩
-      have hkcap_eq : k_cap.val = pinnedRingKCapNat req.k.val tile_k.val := hkcap_spec.1 hcond
+      have hkcap_eq : k_cap.val = pinnedRingKCapNat req.k.val tile_k.val :=
+        hkcap_spec (by omega) hres_mb hpack
       have hpos_cap : k_cap.val > 0 := by
         rw [hkcap_eq]; unfold pinnedRingKCapNat; omega
       have := hms2_kcap hpos_cap
