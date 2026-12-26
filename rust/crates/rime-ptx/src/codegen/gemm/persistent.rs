@@ -29,7 +29,7 @@ use crate::codegen::gemm::epilogue::{
     step_scale_registers, step_scale_row, validate_gemm_round_pre_act,
 };
 use crate::codegen::gemm::plan::{
-    GemmEpilogue, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
+    GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
     GemmPlanError, GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_box_mn, derive_gemm_tma_box_mn, finished_splits,
     gemm_stage_trailer_bytes, hopper_epilogue_tma_box,
 };
@@ -276,7 +276,7 @@ impl Launch {
 
 /// The threads of a finish's block (`Launch::Finish`): whole warps capped at 256 so narrow-M
 /// Split-K launches distribute columns across SMs along `grid.y`.
-fn finish_threads(columns: u32, facts: NvidiaTargetFacts) -> u32 {
+pub(crate) fn finish_threads(columns: u32, facts: NvidiaTargetFacts) -> u32 {
     columns.next_multiple_of(32).min(facts.max_threads_per_block).min(256)
 }
 
@@ -1070,6 +1070,27 @@ fn build_stage4_gemm_abi_and_params(
 
 /// Emits Blackwell Datacenter (`sm_100a`/`sm_103a`) Stage 4 persistent / CLC / double-buffered
 /// TMEM `tcgen05.mma` GEMM with fused epilogues, block-scaled inputs, and arbitrary `(M, N, K)`.
+/// Loads dense `(M, N, K)` dimensions from either standard Stage 4 `(p_m, p_n, p_k)` params or
+/// legacy `GemmCodegenSpec` `(k_tiles, ld_out)` params (where `M = %nctaid.y * tile_m`).
+pub(crate) fn emit_dense_dim_loads(
+    body: &mut Vec<String>,
+    legacy_params: bool,
+    tile_m: u32,
+    tile_k: u32,
+) {
+    if legacy_params {
+        body.push("mov.u32 %r_M, %nctaid.y;".into());
+        body.push(format!("mul.lo.u32 %r_M, %r_M, {tile_m};"));
+        body.push("ld.param.u32 %r_N, [ld_out];".into());
+        body.push("ld.param.u32 %r_K, [k_tiles];".into());
+        body.push(format!("mul.lo.u32 %r_K, %r_K, {tile_k};"));
+    } else {
+        body.push("ld.param.u32 %r_M, [p_m];".into());
+        body.push("ld.param.u32 %r_N, [p_n];".into());
+        body.push("ld.param.u32 %r_K, [p_k];".into());
+    }
+}
+
 fn build_stage4_blackwell_tcgen05(
     spec: Stage4GemmSpec,
     plan: GemmLaunchPlan,
@@ -1079,7 +1100,7 @@ fn build_stage4_blackwell_tcgen05(
     hooks: Hooks<'_>,
 ) -> PtxKernel {
     let dense_split_k = uses_dense_split_k(spec.req, plan, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    build_ws_tcgen05_dense_kernel(spec, plan, b_kn_swz, dense_split_k, kernel_name, params, hooks)
+    build_ws_tcgen05_dense_kernel(spec, plan, b_kn_swz, dense_split_k, false, kernel_name, params, hooks)
 }
 
 /// Emits Hopper (`sm_90a`) persistent cooperative / ping-pong warp-specialized `wgmma.mma_async`
@@ -1088,6 +1109,7 @@ fn build_stage4_hopper_wgmma(
     spec: Stage4GemmSpec,
     plan: GemmLaunchPlan,
     b_kn_swz: Option<SwizzleMode>,
+    legacy_params: bool,
     kernel_name: String,
     params: Vec<PtxParam>,
     hooks: Hooks<'_>,
@@ -1158,7 +1180,11 @@ fn build_stage4_hopper_wgmma(
     let k_sub_stride_bytes = req.dtype.checked_tile_bytes(wk).unwrap_or(16);
     let consumer_wgs = plan.warpgroups;
     let consumer_threads = consumer_wgs * 128;
-    let tma_ep = hopper_tma_epilogue(req, plan, NvidiaIsaFamily::HopperWgmmaTma, Launch::Whole);
+    let tma_ep = if legacy_params {
+        None
+    } else {
+        hopper_tma_epilogue(req, plan, NvidiaIsaFamily::HopperWgmmaTma, Launch::Whole)
+    };
     let empty_bar_count = if plan.pingpong { 1 } else { consumer_wgs };
     let atom_bytes = stage_atom_bytes(req.dtype, plan.swizzle, plan.tile_k);
     let b_kn_atom_bytes = b_kn_swz.map(|b_swz| {
@@ -1208,7 +1234,8 @@ fn build_stage4_hopper_wgmma(
         body.push("mov.u64 %rd_tmap_out, tmap_out;".into());
         body.push("cvta.param.u64 %rd_tmap_out, %rd_tmap_out;".into());
     } else {
-        body.push("ld.param.u64 %rd_out, [p_out];".into());
+        let out_param = if legacy_params { "out_ptr" } else { "p_out" };
+        body.push(format!("ld.param.u64 %rd_out, [{out_param}];"));
         body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
     }
     hooks.loads(&mut body);
@@ -1217,9 +1244,7 @@ fn build_stage4_hopper_wgmma(
         body.push("cvta.to.global.u64 %rd_os, %rd_os;".into());
     }
     emit_load_epilogue_scales(&mut body, spec.epilogue_scales, false);
-    body.push("ld.param.u32 %r_M, [p_m];".into());
-    body.push("ld.param.u32 %r_N, [p_n];".into());
-    body.push("ld.param.u32 %r_K, [p_k];".into());
+    emit_dense_dim_loads(&mut body, legacy_params, plan.tile_m, plan.tile_k);
     emit_gated_rows(&mut body, is_swiglu, spec.b_parts);
     emit_step_scale_row(&mut body, spec.input_tiled_scales && spec.req.scale_mode.is_per_step());
     staging.emit_setup(&mut body);
@@ -1962,6 +1987,7 @@ fn build_stage4_hopper_wgmma(
 fn build_stage4_mma_sync(
     spec: Stage4GemmSpec,
     plan: GemmLaunchPlan,
+    legacy_params: bool,
     kernel_name: String,
     params: Vec<PtxParam>,
     hooks: Hooks<'_>,
@@ -2031,9 +2057,10 @@ fn build_stage4_mma_sync(
         body.push("mov.u64 %rd_tmap_b, tmap_b;".into());
         body.push("cvta.param.u64 %rd_tmap_b, %rd_tmap_b;".into());
     } else {
-        body.push("ld.param.u64 %rd_a, [p_a];".into());
+        let (a_param, b_param) = if legacy_params { ("a_ptr", "b_ptr") } else { ("p_a", "p_b") };
+        body.push(format!("ld.param.u64 %rd_a, [{a_param}];"));
         body.push("cvta.to.global.u64 %rd_a, %rd_a;".into());
-        body.push("ld.param.u64 %rd_b, [p_b];".into());
+        body.push(format!("ld.param.u64 %rd_b, [{b_param}];"));
         body.push("cvta.to.global.u64 %rd_b, %rd_b;".into());
     }
     emit_load_b_part(&mut body, spec.b_parts, uses_tma, "b");
@@ -2055,16 +2082,15 @@ fn build_stage4_mma_sync(
         body.push("ld.param.u64 %rd_acc_in, [p_acc_in];".into());
         body.push("cvta.to.global.u64 %rd_acc_in, %rd_acc_in;".into());
     }
-    body.push("ld.param.u64 %rd_out, [p_out];".into());
+    let out_param = if legacy_params { "out_ptr" } else { "p_out" };
+    body.push(format!("ld.param.u64 %rd_out, [{out_param}];"));
     body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
     hooks.loads(&mut body);
     if req.output_dtype.is_block_quant() {
         body.push("ld.param.u64 %rd_os, [p_out_scales];".into());
         body.push("cvta.to.global.u64 %rd_os, %rd_os;".into());
     }
-    body.push("ld.param.u32 %r_M, [p_m];".into());
-    body.push("ld.param.u32 %r_N, [p_n];".into());
-    body.push("ld.param.u32 %r_K, [p_k];".into());
+    emit_dense_dim_loads(&mut body, legacy_params, plan.tile_m, plan.tile_k);
     if matches!(req.output_dtype, GemmOutputDType::NvFp4)
         && !spec.epilogue_scales.has_out_tensor_scale_buf
     {
@@ -3135,10 +3161,10 @@ fn emit_dense(
             build_stage4_blackwell_tcgen05(spec, plan, b_kn_swz, kernel_name, params, hooks)
         }
         NvidiaIsaFamily::HopperWgmmaTma => {
-            build_stage4_hopper_wgmma(spec, plan, b_kn_swz, kernel_name, params, hooks)
+            build_stage4_hopper_wgmma(spec, plan, b_kn_swz, false, kernel_name, params, hooks)
         }
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
-            build_stage4_mma_sync(spec, plan, kernel_name, params, hooks)
+            build_stage4_mma_sync(spec, plan, false, kernel_name, params, hooks)
         }
     };
     certify_kernel(
@@ -3149,6 +3175,114 @@ fn emit_dense(
         kernel,
         planned.formal_abi,
     )
+}
+
+/// Lowers an explicit low-level [`super::GemmCodegenSpec`] directly through the single shared Stage 4
+/// dense GEMM emitter family (`build_ws_tcgen05_dense_kernel` / `build_stage4_hopper_wgmma` /
+/// `build_stage4_mma_sync`), preserving the 5-param `(tmap_a/a_ptr, tmap_b/b_ptr, out_ptr, k_tiles, ld_out)` ABI.
+pub(crate) fn build_legacy_dense_gemm_kernel(
+    spec: &super::GemmCodegenSpec,
+    plan: &crate::codegen::legalize::LegalizedIsaPlan,
+    smem_bytes: u32,
+    tmem_columns: u32,
+    threads_per_block: u32,
+    uses_tma: bool,
+) -> PtxKernel {
+    let cta_div = if spec.uses_cta_group_2 { 2 } else { 1 };
+    let a_bytes = spec.dtype.checked_tile_bytes((spec.tile_m / cta_div) * spec.tile_k).unwrap_or(0);
+    let b_bytes = spec.dtype.checked_tile_bytes((spec.tile_n / cta_div) * spec.tile_k).unwrap_or(0);
+    let stage_stride_bytes = crate::codegen::ir::checked_align_up(a_bytes + b_bytes, 1024).unwrap_or(0);
+    let warpgroups = if matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma) {
+        (spec.tile_m / 64).max(1)
+    } else {
+        1
+    };
+    let req = GemmPlanRequest {
+        kind: GemmKernelKind::Dense,
+        dtype: spec.dtype,
+        output_dtype: GemmOutputDType::F32,
+        epilogue: GemmEpilogue::Plain,
+        scale_mode: GemmScaleMode::None,
+        gather_mode: GemmGatherMode::None,
+        m: spec.tile_m,
+        n: spec.tile_n,
+        k: spec.tile_k,
+        groups: 1,
+        accumulate: false,
+        tiled_scales: false,
+        persistent: false,
+        uses_pdl: spec.uses_pdl,
+        uses_clc: false,
+        accurate: false,
+        requested_tile_m: spec.tile_m,
+        requested_tile_n: spec.tile_n,
+        requested_tile_k: spec.tile_k,
+        requested_stages: spec.stages,
+        requested_splits: 1,
+    };
+    let stage4 = Stage4GemmSpec {
+        target_sm: spec.target_sm,
+        req,
+        b_kn: false,
+        b_parts: 1,
+        epilogue_scales: GemmEpilogueScales::default(),
+        input_tiled_scales: false,
+        round_pre_act: false,
+    };
+    let launch_plan = GemmLaunchPlan {
+        family: plan.family,
+        tile_m: spec.tile_m,
+        tile_n: spec.tile_n,
+        tile_k: spec.tile_k,
+        stages: spec.stages,
+        cluster_ctas: spec.cluster_ctas.max(1),
+        uses_cta_group_2: spec.uses_cta_group_2,
+        warpgroups,
+        threads_per_block,
+        stage_stride_bytes,
+        smem_bytes,
+        tmem_columns,
+        tmem_turns: 1,
+        grid_block_n: 1,
+        pingpong: false,
+        persistent: false,
+        uses_clc: false,
+        uses_tma,
+        b_uses_tma: uses_tma,
+        splits: 1,
+        swizzle: spec.swizzle,
+        active_ctas: 1,
+    };
+    let params = if uses_tma {
+        vec![
+            PtxParam { name: "tmap_a".into(), kind: PtxParamKind::TensorMap },
+            PtxParam { name: "tmap_b".into(), kind: PtxParamKind::TensorMap },
+            PtxParam { name: "out_ptr".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+            PtxParam { name: "k_tiles".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
+            PtxParam { name: "ld_out".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
+        ]
+    } else {
+        vec![
+            PtxParam { name: "a_ptr".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+            PtxParam { name: "b_ptr".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+            PtxParam { name: "out_ptr".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+            PtxParam { name: "k_tiles".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
+            PtxParam { name: "ld_out".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
+        ]
+    };
+    match plan.family {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => build_ws_tcgen05_dense_kernel(
+            stage4, launch_plan, None, false, true, spec.symbol.clone(), params, Hooks::default(),
+        ),
+        NvidiaIsaFamily::HopperWgmmaTma => build_stage4_hopper_wgmma(
+            stage4, launch_plan, None, true, spec.symbol.clone(), params, Hooks::default(),
+        ),
+        NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
+            build_stage4_mma_sync(
+                stage4, launch_plan, true, spec.symbol.clone(), params, Hooks::default(),
+            )
+        }
+    }
 }
 
 /// A dense product whose depth its blocks split where its own kernel cannot add the parts (`split_sums`): `sums`, each

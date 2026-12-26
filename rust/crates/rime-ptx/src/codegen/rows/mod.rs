@@ -31,7 +31,7 @@ pub use chain::{
     plan_row_chain_with_facts, validate_row_chain_ops,
 };
 pub use gated_read::{
-    GatedReadSpec, emit_gated_read_ptx_with_facts, plan_gated_read_with_facts,
+    GatedReadHooks, GatedReadSpec, emit_gated_read_ptx_with_facts, plan_gated_read_with_facts,
 };
 pub use hooked::{CollapsedHookOut, CollapsedHooks};
 pub use norm::{
@@ -3898,6 +3898,228 @@ mod tests {
         )
         .is_err());
         assert!(emit_row_norm_bwd_ptx_with_operands(base, inv_ops, facts).is_err());
+
+        // 6. StatsOnly forward with `emit_msq=true` stores BOTH `inv_rms` (`p_stat0`) and exact
+        //    `mean(x^2) + eps` (`p_stat1`) so escaped residuals stay bit-identical and tuple arity
+        //    is preserved when `y` is absorbed into consumers.
+        let msq_ops = RowNormOperands { emit_msq: true, ..Default::default() };
+        let fwd_msq = emit_row_norm_fwd_ptx_with_operands(base, msq_ops, facts).unwrap();
+        let res_msq = run_ptx_grid(
+            &fwd_msq.ptx_text,
+            [rows as u32, 1],
+            fwd_msq.threads_per_block,
+            fwd_msq.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_stat0", ParamVal::Buf(1)),
+                ("p_stat1", ParamVal::Buf(2)),
+                ("p_rows", ParamVal::U32(rows as u32)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+                ("p_eps", ParamVal::U32(eps.to_bits())),
+            ],
+            vec![bf16_bytes(&x), vec![0u8; rows * 4], vec![0u8; rows * 4]],
+        );
+        let got_inv2 = read_f32s(&res_msq.buffers[1]);
+        let got_msq = read_f32s(&res_msq.buffers[2]);
+        for r in 0..rows {
+            let mut sum_sq = 0.0f64;
+            for c in 0..cols {
+                let xv = x[r * cols + c] as f64;
+                sum_sq += xv * xv;
+            }
+            let exp_msq = sum_sq / (cols as f64) + (eps as f64);
+            let exp_inv = 1.0 / exp_msq.sqrt();
+            assert!(
+                (got_inv2[r] as f64 - exp_inv).abs() <= 1e-4 * exp_inv.max(1.0),
+                "emit_msq inv[{r}]: got {} exp {exp_inv}",
+                got_inv2[r]
+            );
+            assert!(
+                (got_msq[r] as f64 - exp_msq).abs() <= 1e-4 * exp_msq.max(1.0),
+                "emit_msq msq[{r}]: got {} exp {exp_msq}",
+                got_msq[r]
+            );
+        }
+        assert!(emit_row_norm_fwd_ptx_with_operands(full_spec, msq_ops, facts).is_err());
+        assert!(emit_row_norm_bwd_ptx_with_operands(base, msq_ops, facts).is_err());
+
+        // 7. Forward `gated_read` with `streams_prologue` must round the prologue output to its
+        //    declared BF16 dtype before multiplying by `logistic(up)`, matching materialized
+        //    `row_norm_fwd(Plain)` -> `gated_read` bit-for-bit at a BF16 rounding boundary
+        //    (`x = [1, 1, 3, 5]`, unit weight, `inv = 1/3`, `up = 0` -> `0.1669921875`, not
+        //    unrounded `0.16666667`) across both contiguous (`run_cols=0`) and interleaved
+        //    (`run_cols=2`) read layouts.
+        use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index};
+        let gr_rows = 1usize;
+        let gr_ways = 4usize;
+        let gr_cols = 4usize;
+        let gr_wcols = gr_ways * gr_cols;
+        let mut hb = Builder::new(1);
+        let lane0 = hb.lane(0).unwrap();
+        let inv_side = hb
+            .side(
+                HookDtype::F32,
+                Index { group: false, row: Axis::EACH, col: Axis::Block(gr_cols as u16) },
+            )
+            .unwrap();
+        let sc_side = hb
+            .side(
+                HookDtype::Bf16,
+                Index { group: false, row: Axis::Broadcast, col: Axis::EACH },
+            )
+            .unwrap();
+        let one = hb.constant(1.0).unwrap();
+        let sc_add = hb.binary(Binary::Add, sc_side, one).unwrap();
+        let sc_p1 = hb.round(HookDtype::Bf16, sc_add).unwrap();
+        let x_inv = hb.binary(Binary::Mul, lane0, inv_side).unwrap();
+        let normed = hb.binary(Binary::Mul, x_inv, sc_p1).unwrap();
+        hb.output(normed, HookDtype::Bf16).unwrap();
+        let gr_prog = hb.finish().unwrap();
+
+        let gr_x: Vec<f32> = (0..gr_ways).flat_map(|_| [1.0f32, 1.0, 3.0, 5.0]).collect();
+        let gr_sc = vec![0.0f32; gr_wcols];
+        let mat_norm_spec = RowNormSpec {
+            target_sm: TargetSm::Sm103a,
+            kind: RowNormKind::RmsNorm,
+            io_dtype: ReductionIoDType::Bf16,
+            residual: ResidualMode::None,
+            gate_form: GateForm::None,
+            gate_activation: GateActivation::Silu,
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: true,
+            has_bias: false,
+            weight_offset: true,
+            after_cast: false,
+            inverse_rounded: false,
+            weight_first: false,
+            weight_period: gr_ways as u32,
+            inject_group_size: 1,
+            has_stream_cotangent: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 64,
+            row_width_hint: gr_cols as u32,
+        };
+        let mat_norm = emit_row_norm_fwd_ptx_with_operands(
+            mat_norm_spec,
+            RowNormOperands::default(),
+            facts,
+        )
+        .unwrap();
+        let mat_norm_res = run_ptx_grid(
+            &mat_norm.ptx_text,
+            [gr_ways as u32, 1],
+            mat_norm.threads_per_block,
+            mat_norm.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_y", ParamVal::Buf(1)),
+                ("p_stat0", ParamVal::Buf(2)),
+                ("p_w", ParamVal::Buf(3)),
+                ("p_rows", ParamVal::U32(gr_ways as u32)),
+                ("p_cols", ParamVal::U32(gr_cols as u32)),
+                ("p_eps", ParamVal::U32(0.0f32.to_bits())),
+            ],
+            vec![
+                bf16_bytes(&gr_x),
+                vec![0u8; gr_wcols * 2],
+                vec![0u8; gr_ways * 4],
+                bf16_bytes(&gr_sc),
+            ],
+        );
+        let mat_y_bytes = mat_norm_res.buffers[1].clone();
+        let gr_inv_bytes: Vec<u8> = vec![1.0f32 / 3.0; gr_ways]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+
+        for &(run_cols, up_dt, out_dt) in &[
+            (0u32, ReductionIoDType::F32, ReductionIoDType::F32),
+            (2u32, ReductionIoDType::F32, ReductionIoDType::F32),
+            (0u32, ReductionIoDType::Bf16, ReductionIoDType::Bf16),
+        ] {
+            let gr_spec = GatedReadSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                up_dtype: up_dt,
+                out_dtype: out_dt,
+                ways: gr_ways as u32,
+                run_cols,
+                backward: false,
+                has_other: false,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 64,
+                row_width_hint: gr_cols as u32,
+            };
+            let plain_gr = emit_gated_read_ptx_with_facts(
+                gr_spec,
+                GatedReadHooks::default(),
+                facts,
+            )
+            .unwrap();
+            let fused_gr = emit_gated_read_ptx_with_facts(
+                gr_spec,
+                GatedReadHooks { streams_prologue: Some(&gr_prog), cotangent: None },
+                facts,
+            )
+            .unwrap();
+            let up_bytes = if matches!(up_dt, ReductionIoDType::F32) {
+                vec![0u8; gr_rows * gr_wcols * 4]
+            } else {
+                bf16_bytes(&vec![0.0f32; gr_rows * gr_wcols])
+            };
+            let out_bytes = gr_rows * gr_cols * (out_dt.element_bytes() as usize);
+            let plain_res = run_ptx_grid(
+                &plain_gr.ptx_text,
+                [gr_rows as u32, 1],
+                plain_gr.threads_per_block,
+                plain_gr.smem_bytes,
+                &[
+                    ("p_up", ParamVal::Buf(0)),
+                    ("p_streams", ParamVal::Buf(1)),
+                    ("p_out", ParamVal::Buf(2)),
+                    ("p_rows", ParamVal::U32(gr_rows as u32)),
+                    ("p_cols", ParamVal::U32(gr_cols as u32)),
+                ],
+                vec![up_bytes.clone(), mat_y_bytes.clone(), vec![0u8; out_bytes]],
+            );
+            let fused_res = run_ptx_grid(
+                &fused_gr.ptx_text,
+                [gr_rows as u32, 1],
+                fused_gr.threads_per_block,
+                fused_gr.smem_bytes,
+                &[
+                    ("p_up", ParamVal::Buf(0)),
+                    ("p_streams", ParamVal::Buf(1)),
+                    ("p_hook_a0", ParamVal::Buf(2)),
+                    ("p_hook_a1", ParamVal::Buf(3)),
+                    ("p_out", ParamVal::Buf(4)),
+                    ("p_rows", ParamVal::U32(gr_rows as u32)),
+                    ("p_cols", ParamVal::U32(gr_cols as u32)),
+                ],
+                vec![
+                    up_bytes,
+                    bf16_bytes(&gr_x),
+                    gr_inv_bytes.clone(),
+                    bf16_bytes(&gr_sc),
+                    vec![0u8; out_bytes],
+                ],
+            );
+            assert_eq!(
+                fused_res.buffers[4], plain_res.buffers[2],
+                "gated_read streams_prologue must match materialized row_norm_fwd->gated_read bit-for-bit (run_cols={run_cols}, up={up_dt:?}, out={out_dt:?})"
+            );
+            if matches!(out_dt, ReductionIoDType::F32) {
+                let got_f32 = read_f32s(&fused_res.buffers[4]);
+                assert_eq!(
+                    got_f32[0],
+                    171.0_f32 / 1024.0,
+                    "expected BF16-rounded 1/3 * 0.5 = 171/1024 = 0.1669921875 (not unrounded 1/6), got {}",
+                    got_f32[0]
+                );
+            }
+        }
     }
 
     #[test]
@@ -4024,6 +4246,7 @@ mod tests {
                     excluded_group_score_bits: None,
                     weight_sum_epsilon_bits: 1e-20f32.to_bits(),
                     weight_sum_min_bits: 0.0f32.to_bits(),
+                    atomic_counts: false,
                 },
             ),
             // DeepSeek-V3 uncached (E > 8 * stride): tests global fallback with bias + groups + linear renorm
@@ -4044,6 +4267,7 @@ mod tests {
                     excluded_group_score_bits: Some(0.0f32.to_bits()),
                     weight_sum_epsilon_bits: 1e-20f32.to_bits(),
                     weight_sum_min_bits: 0.0f32.to_bits(),
+                    atomic_counts: false,
                 },
             ),
             // DeepSeek-V4.1 sqrt(softplus) + bias_in_weights + max group score + weight_sum_min + top_k > 32
@@ -4064,6 +4288,7 @@ mod tests {
                     excluded_group_score_bits: None,
                     weight_sum_epsilon_bits: 1e-6f32.to_bits(),
                     weight_sum_min_bits: 0.25f32.to_bits(),
+                    atomic_counts: false,
                 },
             ),
             // Softmax + bias (not in weights) + unrenormalized
@@ -4084,6 +4309,7 @@ mod tests {
                     excluded_group_score_bits: None,
                     weight_sum_epsilon_bits: 0.0f32.to_bits(),
                     weight_sum_min_bits: 0.0f32.to_bits(),
+                    atomic_counts: false,
                 },
             ),
         ];
@@ -4255,6 +4481,227 @@ mod tests {
                 }
                 assert_eq!(got_c, exp_c, "{label} counts mismatch");
             }
+        }
+
+        // Multi-token (`rows = 4`) 1-warp-per-token register-only butterfly grouped router
+        // (`E=256, G=8, P=32, groups_per_token=4, top_k=8`, sigmoid + visible eps + atomic
+        // `emit_counts`) plus softmax Max grouped variant (comparing against selected logits),
+        // matching float64 reference across all tokens and summing atomic counts across CTAs.
+        for &(mlabel, score_fn, gscore, eps_val) in &[
+            ("warp_deepseek_256_sig_top2_multi", RouterScore::Sigmoid, RouterGroupScore::Top2, 0.05f32),
+            ("warp_grouped_256_sm_max_multi", RouterScore::Softmax, RouterGroupScore::Max, 0.0f32),
+        ] {
+            let t_rows = 4usize;
+            let experts = 256usize;
+            let top_k = 8u32;
+            let opts = RouterOptions {
+                score_function: score_fn,
+                has_bias: true,
+                bias_in_weights: false,
+                expert_groups: 8,
+                groups_per_token: 4,
+                group_score: gscore,
+                excluded_group_score_bits: Some(0.0f32.to_bits()),
+                weight_sum_epsilon_bits: eps_val.to_bits(),
+                weight_sum_min_bits: 0.0f32.to_bits(),
+                atomic_counts: true,
+            };
+            let spec = RouterSpec {
+                target_sm: sm,
+                top_k,
+                renormalize: true,
+                emit_counts: true,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 32,
+            };
+            let kern = emit_router_ptx_with_options(spec, opts, facts).unwrap();
+            assert_eq!(kern.formal_abi.zeroed_ret_indices, vec![3]);
+            let logits: Vec<f32> = (0..t_rows * experts)
+                .map(|i| (((i * 37 + 11) % 97) as f32 - 48.0) * 0.07)
+                .collect();
+            let bias: Vec<f32> = (0..experts)
+                .map(|e| (((e * 13 + 5) % 29) as f32 - 14.0) * 0.04)
+                .collect();
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [t_rows as u32, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &[
+                    ("p_logits", ParamVal::Buf(0)),
+                    ("p_bias", ParamVal::Buf(1)),
+                    ("p_weights", ParamVal::Buf(2)),
+                    ("p_indices", ParamVal::Buf(3)),
+                    ("p_scores", ParamVal::Buf(4)),
+                    ("p_counts", ParamVal::Buf(5)),
+                    ("p_rows", ParamVal::U32(t_rows as u32)),
+                    ("p_experts", ParamVal::U32(experts as u32)),
+                ],
+                vec![
+                    f32_bytes(&logits),
+                    f32_bytes(&bias),
+                    vec![0u8; t_rows * (top_k as usize) * 4],
+                    vec![0u8; t_rows * (top_k as usize) * 4],
+                    vec![0u8; t_rows * experts * 4],
+                    vec![0u8; experts * 4],
+                ],
+            );
+            let got_w = read_f32s(&res.buffers[2]);
+            let got_idx = read_u32s(&res.buffers[3]);
+            let got_sc = read_f32s(&res.buffers[4]);
+            let got_cnt = read_u32s(&res.buffers[5]);
+            let mut exp_cnt = vec![0u32; experts];
+            for r in 0..t_rows {
+                let row_log = &logits[r * experts..(r + 1) * experts];
+                let row_sc = &got_sc[r * experts..(r + 1) * experts];
+                let ref_sc: Vec<f64> = match score_fn {
+                    RouterScore::Softmax => {
+                        let m = row_log.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b as f64));
+                        let ex: Vec<f64> = row_log.iter().map(|&v| ((v as f64) - m).exp()).collect();
+                        let s: f64 = ex.iter().sum();
+                        ex.into_iter().map(|v| v / s).collect()
+                    }
+                    _ => row_log.iter().map(|&v| 1.0 / (1.0 + (-(v as f64)).exp())).collect(),
+                };
+                for (e, (&gs, &es)) in row_sc.iter().zip(ref_sc.iter()).enumerate() {
+                    assert!((gs as f64 - es).abs() <= 2e-4, "{mlabel}[{r},{e}]: {gs} vs {es}");
+                }
+                let mut sel: Vec<f32> = (0..experts).map(|e| row_sc[e] + bias[e]).collect();
+                let mut gscores = Vec::with_capacity(8);
+                for g in 0..8 {
+                    let mut vals: Vec<f32> = sel[g * 32..(g + 1) * 32].to_vec();
+                    vals.sort_by_key(|&a| std::cmp::Reverse(order_key(a)));
+                    let gs = match gscore {
+                        RouterGroupScore::Max => vals[0],
+                        RouterGroupScore::Top2 => vals[0] + vals[1],
+                    };
+                    gscores.push((order_key(gs), g));
+                }
+                gscores.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let mut kept = [false; 8];
+                for &(_, g) in gscores.iter().take(4) {
+                    kept[g] = true;
+                }
+                for (e, s) in sel.iter_mut().enumerate() {
+                    if !kept[e / 32] {
+                        *s = 0.0;
+                    }
+                }
+                let mut order: Vec<usize> = (0..experts).collect();
+                order.sort_by(|&a, &b| order_key(sel[b]).cmp(&order_key(sel[a])).then_with(|| a.cmp(&b)));
+                let exp_idx: Vec<u32> = order.iter().take(top_k as usize).map(|&i| i as u32).collect();
+                assert_eq!(&got_idx[r * 8..(r + 1) * 8], &exp_idx[..], "{mlabel} row {r} idx");
+                for &i in &exp_idx {
+                    exp_cnt[i as usize] += 1;
+                }
+                let exp_w: Vec<f64> = match score_fn {
+                    RouterScore::Softmax => {
+                        let chosen_l: Vec<f64> = exp_idx.iter().map(|&i| f64::from(row_log[i as usize])).collect();
+                        let m = chosen_l.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        let ex: Vec<f64> = chosen_l.iter().map(|&v| (v - m).exp()).collect();
+                        let s: f64 = ex.iter().sum();
+                        ex.into_iter().map(|v| v / s).collect()
+                    }
+                    _ => {
+                        let chosen: Vec<f64> = exp_idx.iter().map(|&i| ref_sc[i as usize]).collect();
+                        let total = chosen.iter().sum::<f64>() + f64::from(eps_val);
+                        chosen.into_iter().map(|c| c / total).collect()
+                    }
+                };
+                for (j, (&gw, &ew)) in got_w[r * 8..(r + 1) * 8].iter().zip(exp_w.iter()).enumerate() {
+                    assert!((gw as f64 - ew).abs() <= 2e-4, "{mlabel} row {r} w[{j}]: {gw} vs {ew}");
+                }
+            }
+            assert_eq!(got_cnt, exp_cnt, "{mlabel} multi-token atomic counts mismatch");
+        }
+
+        // Grouped router ABI MUST reject indivisible E=5, G=2, Top2, k=1 and raw PTX exits cleanly;
+        // single-token raw FFI `emit_counts` (`atomic_counts=false`) needs no pre-zeroing.
+        {
+            let g2_opts = RouterOptions {
+                expert_groups: 2,
+                groups_per_token: 1,
+                group_score: RouterGroupScore::Top2,
+                ..RouterOptions::default()
+            };
+            let g2_spec = RouterSpec {
+                target_sm: sm,
+                top_k: 1,
+                renormalize: false,
+                emit_counts: true,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 32,
+            };
+            let g2_k = emit_router_ptx_with_options(g2_spec, g2_opts, facts).unwrap();
+            assert!(g2_k.formal_abi.zeroed_ret_indices.is_empty());
+            let bad_div = validate_stage4_launch_against_abi(
+                &g2_k.formal_abi,
+                &[
+                    KernelParamBinding::DeviceArg(0),
+                    KernelParamBinding::DeviceRet(0),
+                    KernelParamBinding::DeviceRet(1),
+                    KernelParamBinding::DeviceRet(2),
+                    KernelParamBinding::DeviceRet(3),
+                    KernelParamBinding::ScalarU32(1),
+                    KernelParamBinding::ScalarU32(5),
+                ],
+                sm,
+                &[buf2(BufferDType::F32, 1, 5)],
+                &[
+                    buf2(BufferDType::F32, 1, 1),
+                    buf2(BufferDType::S32, 1, 1),
+                    buf2(BufferDType::F32, 1, 5),
+                    buf1(BufferDType::S32, 5),
+                ],
+                [1, 1, 1],
+                g2_k.formal_abi.required_block,
+                g2_k.formal_abi.required_cluster,
+                g2_k.smem_bytes,
+                Some(&[]),
+            );
+            assert!(bad_div.is_err(), "grouped router ABI must reject E=5 not divisible by G=2");
+            let sentinel = vec![0x77u8; 20];
+            let res_bad = run_ptx_grid(
+                &g2_k.ptx_text,
+                [1, 1],
+                g2_k.threads_per_block,
+                g2_k.smem_bytes,
+                &[
+                    ("p_logits", ParamVal::Buf(0)),
+                    ("p_weights", ParamVal::Buf(1)),
+                    ("p_indices", ParamVal::Buf(2)),
+                    ("p_scores", ParamVal::Buf(3)),
+                    ("p_counts", ParamVal::Buf(4)),
+                    ("p_rows", ParamVal::U32(1)),
+                    ("p_experts", ParamVal::U32(5)),
+                ],
+                vec![f32_bytes(&[0.1, 0.2, 0.3, 0.4, 0.5]), vec![0u8; 4], vec![0u8; 4], sentinel.clone(), sentinel.clone()],
+            );
+            assert_eq!(res_bad.buffers[3], sentinel, "indivisible E=5 must exit without touching scores");
+            assert_eq!(res_bad.buffers[4], sentinel, "indivisible E=5 must exit without touching counts");
+
+            // Valid 1-token E=4 overwrites dirty `p_counts` without caller pre-zeroing.
+            let dirty_cnt = s32_bytes(&[99, 99, 99, 99]);
+            let res_ok = run_ptx_grid(
+                &g2_k.ptx_text,
+                [1, 1],
+                g2_k.threads_per_block,
+                g2_k.smem_bytes,
+                &[
+                    ("p_logits", ParamVal::Buf(0)),
+                    ("p_weights", ParamVal::Buf(1)),
+                    ("p_indices", ParamVal::Buf(2)),
+                    ("p_scores", ParamVal::Buf(3)),
+                    ("p_counts", ParamVal::Buf(4)),
+                    ("p_rows", ParamVal::U32(1)),
+                    ("p_experts", ParamVal::U32(4)),
+                ],
+                vec![f32_bytes(&[0.1, 0.2, 0.8, 0.4]), vec![0u8; 4], vec![0u8; 4], vec![0u8; 16], dirty_cnt],
+            );
+            assert_eq!(read_u32s(&res_ok.buffers[2]), vec![2]);
+            assert_eq!(read_u32s(&res_ok.buffers[4]), vec![0, 0, 1, 0]);
         }
     }
 
@@ -5022,6 +5469,556 @@ mod tests {
                 "mhc_stream_mix emit_squares[{r}] mismatch: got={} exp={exp_sq}",
                 sm_sq[r]
             );
+        }
+    }
+
+    #[test]
+    fn vectorized_norm_fwd_bwd_fp8_mixed_and_mhc_collapsed_parity() {
+        let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let eps = 1e-6f32;
+
+        // 1. Mixed-dtype F32 -> BF16 RowNorm forward (vectorized v2.b32 store + scalar tail).
+        for cols in [128usize, 131] {
+            let rows = 2usize;
+            let x: Vec<f32> = (0..rows * cols).map(|i| ((i % 29) as f32 - 14.0) * 0.13).collect();
+            let w: Vec<f32> = (0..cols).map(|i| 0.7 + ((i % 11) as f32) * 0.05).collect();
+            let spec = RowNormSpec {
+                target_sm: TargetSm::Sm100a,
+                kind: RowNormKind::RmsNorm,
+                io_dtype: ReductionIoDType::F32,
+                residual: ResidualMode::None,
+                gate_form: GateForm::None,
+                gate_activation: GateActivation::Silu,
+                epilogue: RowNormEpilogue::Plain,
+                has_weight: true,
+                has_bias: false,
+                weight_offset: false,
+                after_cast: false,
+                inverse_rounded: false,
+                weight_first: false,
+                weight_period: 1,
+                inject_group_size: 1,
+                has_stream_cotangent: false,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 64,
+                row_width_hint: 512,
+            };
+            let ops = RowNormOperands {
+                out_dtype: Some(ReductionIoDType::Bf16),
+                weight_dtype: Some(ReductionIoDType::Bf16),
+                ..Default::default()
+            };
+            let k = emit_row_norm_fwd_ptx_with_operands(spec, ops, b200).unwrap();
+            let res = run_ptx_grid(
+                &k.ptx_text,
+                [rows as u32, 1],
+                k.threads_per_block,
+                k.smem_bytes,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_y", ParamVal::Buf(1)),
+                    ("p_stat0", ParamVal::Buf(2)),
+                    ("p_w", ParamVal::Buf(3)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                    ("p_eps", ParamVal::F32(eps)),
+                ],
+                vec![f32_bytes(&x), vec![0u8; rows * cols * 2], vec![0u8; rows * 4], bf16_bytes(&w)],
+            );
+            let y_got = read_bf16s(&res.buffers[1]);
+            for r in 0..rows {
+                let msq: f64 = x[r * cols..(r + 1) * cols].iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>()
+                    / (cols as f64)
+                    + f64::from(eps);
+                let inv = 1.0 / msq.sqrt();
+                for c in 0..cols {
+                    let wq = f64::from(bf16_to_f32(f32_to_bf16(w[c])));
+                    let exp = bf16_to_f32(f32_to_bf16((f64::from(x[r * cols + c]) * inv * wq) as f32));
+                    let got = y_got[r * cols + c];
+                    assert!((got - exp).abs() <= 1e-2, "mixed F32->BF16 cols={cols} ({r},{c}): got={got} exp={exp}");
+                }
+            }
+        }
+
+        // 2. FP8 RowNorm forward (vectorized v2.b32 store on D=128 + scalar tail on D=131).
+        for cols in [128usize, 131] {
+            let rows = 2usize;
+            let x: Vec<f32> = (0..rows * cols).map(|i| ((i % 23) as f32 - 11.0) * 0.17).collect();
+            let w: Vec<f32> = (0..cols).map(|i| 0.8 + ((i % 7) as f32) * 0.05).collect();
+            let spec = RowNormSpec {
+                target_sm: TargetSm::Sm100a,
+                kind: RowNormKind::RmsNorm,
+                io_dtype: ReductionIoDType::Bf16,
+                residual: ResidualMode::None,
+                gate_form: GateForm::None,
+                gate_activation: GateActivation::Silu,
+                epilogue: RowNormEpilogue::RowQuantizeFp8E4M3,
+                has_weight: true,
+                has_bias: false,
+                weight_offset: false,
+                after_cast: false,
+                inverse_rounded: false,
+                weight_first: false,
+                weight_period: 1,
+                inject_group_size: 1,
+                has_stream_cotangent: false,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 64,
+                row_width_hint: cols as u32,
+            };
+            let k = emit_row_norm_fwd_ptx_with_facts(spec, b200).unwrap();
+            let res = run_ptx_grid(
+                &k.ptx_text,
+                [rows as u32, 1],
+                k.threads_per_block,
+                k.smem_bytes,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_y", ParamVal::Buf(1)),
+                    ("p_stat0", ParamVal::Buf(2)),
+                    ("p_scale_out", ParamVal::Buf(3)),
+                    ("p_w", ParamVal::Buf(4)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                    ("p_eps", ParamVal::F32(eps)),
+                ],
+                vec![bf16_bytes(&x), vec![0u8; rows * cols], vec![0u8; rows * 4], vec![0u8; rows * 4], bf16_bytes(&w)],
+            );
+            let scales = read_f32s(&res.buffers[3]);
+            for r in 0..rows {
+                let xq: Vec<f64> = x[r * cols..(r + 1) * cols].iter().map(|&v| f64::from(bf16_to_f32(f32_to_bf16(v)))).collect();
+                let msq: f64 = xq.iter().map(|&v| v * v).sum::<f64>() / (cols as f64) + f64::from(eps);
+                let inv = 1.0 / msq.sqrt();
+                let ys: Vec<f64> = (0..cols)
+                    .map(|c| xq[c] * inv * f64::from(bf16_to_f32(f32_to_bf16(w[c]))))
+                    .collect();
+                let absmax = ys.iter().map(|v| v.abs()).fold(0.0f64, f64::max).max(1e-12);
+                let exp_scale = (absmax / 448.0) as f32;
+                assert!((scales[r] - exp_scale).abs() <= 1e-4, "fp8 scale[{r}] cols={cols}: got={} exp={exp_scale}", scales[r]);
+                for c in 0..cols {
+                    let got_val = e4m3fn_to_f32(res.buffers[1][r * cols + c]) * scales[r];
+                    let exp_val = e4m3fn_to_f32(f32_to_e4m3fn_satfinite((ys[c] / f64::from(exp_scale)) as f32)) * exp_scale;
+                    assert!((got_val - exp_val).abs() <= 0.15, "fp8 cols={cols} ({r},{c}): got={got_val} exp={exp_val}");
+                }
+            }
+        }
+
+        // 3. RowNorm backward Tier A (1-warp D=128 QK-norm), Tier B (single-chunk D=512), and Tier C (multi-chunk D=640 on 64 threads).
+        for (cols, threads, rows) in [(128usize, 32u32, 4usize), (512, 64, 2), (640, 64, 2)] {
+            let x: Vec<f32> = (0..rows * cols).map(|i| ((i % 19) as f32 - 9.0) * 0.11).collect();
+            let dy: Vec<f32> = (0..rows * cols).map(|i| ((i % 17) as f32 - 8.0) * 0.09).collect();
+            let w: Vec<f32> = (0..cols).map(|i| 0.75 + ((i % 9) as f32) * 0.05).collect();
+            let msq: Vec<f32> = (0..rows)
+                .map(|r| {
+                    let s: f64 = x[r * cols..(r + 1) * cols]
+                        .iter()
+                        .map(|&v| {
+                            let q = f64::from(bf16_to_f32(f32_to_bf16(v)));
+                            q * q
+                        })
+                        .sum();
+                    (s / (cols as f64) + f64::from(eps)) as f32
+                })
+                .collect();
+            let spec = RowNormSpec {
+                target_sm: TargetSm::Sm100a,
+                kind: RowNormKind::RmsNorm,
+                io_dtype: ReductionIoDType::Bf16,
+                residual: ResidualMode::None,
+                gate_form: GateForm::None,
+                gate_activation: GateActivation::Silu,
+                epilogue: RowNormEpilogue::Plain,
+                has_weight: true,
+                has_bias: false,
+                weight_offset: false,
+                after_cast: false,
+                inverse_rounded: false,
+                weight_first: false,
+                weight_period: 1,
+                inject_group_size: 1,
+                has_stream_cotangent: false,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: threads,
+                row_width_hint: cols as u32,
+            };
+            let k = emit_row_norm_bwd_ptx_with_facts(spec, b200).unwrap();
+            let ctas = 2u32;
+            let res = run_ptx_grid(
+                &k.ptx_text,
+                [ctas, 1],
+                k.threads_per_block,
+                k.smem_bytes,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_dy", ParamVal::Buf(1)),
+                    ("p_stat0", ParamVal::Buf(2)),
+                    ("p_w", ParamVal::Buf(3)),
+                    ("p_dx", ParamVal::Buf(4)),
+                    ("p_dw", ParamVal::Buf(5)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ],
+                vec![
+                    bf16_bytes(&x),
+                    bf16_bytes(&dy),
+                    f32_bytes(&msq),
+                    bf16_bytes(&w),
+                    vec![0u8; rows * cols * 2],
+                    vec![0u8; (ctas as usize) * cols * 4],
+                ],
+            );
+            let dx_got = read_bf16s(&res.buffers[4]);
+            let dw_partials = read_f32s(&res.buffers[5]);
+            let mut exp_dw = vec![0.0f64; cols];
+            for r in 0..rows {
+                let inv = 1.0 / f64::from(msq[r]).sqrt();
+                let mut dot = 0.0f64;
+                for c in 0..cols {
+                    let xv = f64::from(bf16_to_f32(f32_to_bf16(x[r * cols + c])));
+                    let dyv = f64::from(bf16_to_f32(f32_to_bf16(dy[r * cols + c])));
+                    let wv = f64::from(bf16_to_f32(f32_to_bf16(w[c])));
+                    dot += dyv * wv * xv * inv;
+                    exp_dw[c] += dyv * xv * inv;
+                }
+                let corr = -0.5 * dot / (f64::from(msq[r]) * (cols as f64));
+                for c in 0..cols {
+                    let xv = f64::from(bf16_to_f32(f32_to_bf16(x[r * cols + c])));
+                    let dyv = f64::from(bf16_to_f32(f32_to_bf16(dy[r * cols + c])));
+                    let wv = f64::from(bf16_to_f32(f32_to_bf16(w[c])));
+                    let exp_dx = bf16_to_f32(f32_to_bf16((dyv * wv * inv + 2.0 * xv * corr) as f32));
+                    let got = dx_got[r * cols + c];
+                    assert!((got - exp_dx).abs() <= 2e-2, "bwd cols={cols} thr={threads} ({r},{c}): got={got} exp={exp_dx}");
+                }
+            }
+            for c in 0..cols {
+                let got_dw: f64 = (0..ctas as usize).map(|g| f64::from(dw_partials[g * cols + c])).sum();
+                assert!((got_dw - exp_dw[c]).abs() <= 5e-3, "bwd dw cols={cols} thr={threads} c={c}: got={got_dw} exp={}", exp_dw[c]);
+            }
+        }
+
+        // 4. 4-stream MhcCollapsedNorm fwd & bwd (D=128 vectorized v4 + D=131 scalar tail, weighted + dread).
+        for cols in [128usize, 131] {
+            let rows = 2usize;
+            let s_cnt = 4usize;
+            let streams: Vec<f32> = (0..rows * s_cnt * cols).map(|i| ((i % 23) as f32 - 11.0) * 0.08).collect();
+            let pre: Vec<f32> = (0..rows * s_cnt).map(|i| 0.2 + ((i % 5) as f32) * 0.1).collect();
+            let w: Vec<f32> = (0..cols).map(|i| 0.8 + ((i % 7) as f32) * 0.04).collect();
+            let dy: Vec<f32> = (0..rows * cols).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
+            let dread: Vec<f32> = (0..rows * cols).map(|i| ((i % 11) as f32 - 5.0) * 0.05).collect();
+
+            let fwd_spec = MhcCollapsedNormSpec {
+                target_sm: TargetSm::Sm100a,
+                io_dtype: ReductionIoDType::Bf16,
+                streams: s_cnt as u32,
+                backward: false,
+                has_weight: true,
+                weight_offset: false,
+                after_cast: false,
+                has_read_cotangent: false,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 64,
+                row_width_hint: cols as u32,
+            };
+            let kf = emit_mhc_collapsed_norm_ptx_with_facts(fwd_spec, b200).unwrap();
+            let rf = run_ptx_grid(
+                &kf.ptx_text,
+                [rows as u32, 1],
+                kf.threads_per_block,
+                kf.smem_bytes,
+                &[
+                    ("p_streams", ParamVal::Buf(0)),
+                    ("p_pre", ParamVal::Buf(1)),
+                    ("p_w", ParamVal::Buf(2)),
+                    ("p_y", ParamVal::Buf(3)),
+                    ("p_read", ParamVal::Buf(4)),
+                    ("p_msq", ParamVal::Buf(5)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                    ("p_eps", ParamVal::F32(eps)),
+                ],
+                vec![
+                    bf16_bytes(&streams),
+                    f32_bytes(&pre),
+                    bf16_bytes(&w),
+                    vec![0u8; rows * cols * 2],
+                    vec![0u8; rows * cols * 2],
+                    vec![0u8; rows * 4],
+                ],
+            );
+            let y_got = read_bf16s(&rf.buffers[3]);
+            let read_got = read_bf16s(&rf.buffers[4]);
+            let msq_got = read_f32s(&rf.buffers[5]);
+
+            let bwd_spec = MhcCollapsedNormSpec {
+                backward: true,
+                has_read_cotangent: true,
+                ..fwd_spec
+            };
+            let kb = emit_mhc_collapsed_norm_ptx_with_facts(bwd_spec, b200).unwrap();
+            let rb = run_ptx_grid(
+                &kb.ptx_text,
+                [rows as u32, 1],
+                kb.threads_per_block,
+                kb.smem_bytes,
+                &[
+                    ("p_streams", ParamVal::Buf(0)),
+                    ("p_pre", ParamVal::Buf(1)),
+                    ("p_w", ParamVal::Buf(2)),
+                    ("p_dy", ParamVal::Buf(3)),
+                    ("p_msq", ParamVal::Buf(4)),
+                    ("p_dread", ParamVal::Buf(5)),
+                    ("p_dstreams", ParamVal::Buf(6)),
+                    ("p_dpre", ParamVal::Buf(7)),
+                    ("p_dw", ParamVal::Buf(8)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ],
+                vec![
+                    bf16_bytes(&streams),
+                    f32_bytes(&pre),
+                    bf16_bytes(&w),
+                    bf16_bytes(&dy),
+                    f32_bytes(&msq_got),
+                    bf16_bytes(&dread),
+                    vec![0u8; rows * s_cnt * cols * 2],
+                    vec![0u8; rows * s_cnt * 4],
+                    vec![0u8; rows * cols * 4],
+                ],
+            );
+            let dst_got = read_bf16s(&rb.buffers[6]);
+            let dpre_got = read_f32s(&rb.buffers[7]);
+            let dw_got = read_f32s(&rb.buffers[8]);
+
+            let mut exp_dw = vec![0.0f64; cols];
+            for r in 0..rows {
+                let mut read_r = vec![0.0f64; cols];
+                for c in 0..cols {
+                    let mut acc = 0.0f64;
+                    for s in 0..s_cnt {
+                        let sv = f64::from(bf16_to_f32(f32_to_bf16(streams[(r * s_cnt + s) * cols + c])));
+                        acc += f64::from(pre[r * s_cnt + s]) * sv;
+                    }
+                    let rq = f64::from(bf16_to_f32(f32_to_bf16(acc as f32)));
+                    read_r[c] = rq;
+                    assert!((f64::from(read_got[r * cols + c]) - rq).abs() <= 1e-2);
+                }
+                let msq = read_r.iter().map(|&v| v * v).sum::<f64>() / (cols as f64) + f64::from(eps);
+                let inv = 1.0 / msq.sqrt();
+                assert!((f64::from(msq_got[r]) - msq).abs() <= 1e-4);
+                let mut dot = 0.0f64;
+                for c in 0..cols {
+                    let wv = f64::from(bf16_to_f32(f32_to_bf16(w[c])));
+                    let yexp = bf16_to_f32(f32_to_bf16((read_r[c] * inv * wv) as f32));
+                    assert!((y_got[r * cols + c] - yexp).abs() <= 2e-2);
+                    let dyv = f64::from(bf16_to_f32(f32_to_bf16(dy[r * cols + c])));
+                    dot += dyv * wv * read_r[c] * inv;
+                    exp_dw[c] += dyv * read_r[c] * inv;
+                }
+                let corr = -0.5 * dot / (msq * (cols as f64));
+                let mut exp_dpre = [0.0f64; 4];
+                for c in 0..cols {
+                    let wv = f64::from(bf16_to_f32(f32_to_bf16(w[c])));
+                    let dyv = f64::from(bf16_to_f32(f32_to_bf16(dy[r * cols + c])));
+                    let dr = f64::from(bf16_to_f32(f32_to_bf16(dread[r * cols + c])));
+                    let dx = dyv * wv * inv + 2.0 * read_r[c] * corr + dr;
+                    for s in 0..s_cnt {
+                        let sv = f64::from(bf16_to_f32(f32_to_bf16(streams[(r * s_cnt + s) * cols + c])));
+                        exp_dpre[s] += sv * dx;
+                        let exp_ds = bf16_to_f32(f32_to_bf16((f64::from(pre[r * s_cnt + s]) * dx) as f32));
+                        let got_ds = dst_got[(r * s_cnt + s) * cols + c];
+                        assert!((got_ds - exp_ds).abs() <= 2e-2, "mhc bwd cols={cols} ({r},{s},{c}): got={got_ds} exp={exp_ds}");
+                    }
+                }
+                for s in 0..s_cnt {
+                    assert!((f64::from(dpre_got[r * s_cnt + s]) - exp_dpre[s]).abs() <= 1e-2);
+                }
+            }
+            for c in 0..cols {
+                let got_dw: f64 = (0..rows).map(|r| f64::from(dw_got[r * cols + c])).sum();
+                assert!((got_dw - exp_dw[c]).abs() <= 5e-3);
+            }
+        }
+
+        // 5. GMEM partial-accumulator ordering witness (`row_width_hint = 0`, `stage_cap == 0`,
+        //    1-warp F32 RMSNorm bwd at `cols = 132` and `cols = 129`, 2 persistent rows on 1 CTA).
+        for cols in [132usize, 129] {
+            let rows = 2usize;
+            let x: Vec<f32> = (0..rows * cols).map(|i| ((i % 13) as f32 - 6.0) * 0.2).collect();
+            let dy: Vec<f32> = (0..rows * cols).map(|i| ((i % 11) as f32 - 5.0) * 0.15).collect();
+            let w: Vec<f32> = (0..cols).map(|i| 0.9 + ((i % 5) as f32) * 0.05).collect();
+            let msq: Vec<f32> = (0..rows)
+                .map(|r| {
+                    let s: f64 = x[r * cols..(r + 1) * cols].iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+                    (s / (cols as f64) + f64::from(eps)) as f32
+                })
+                .collect();
+            let spec = RowNormSpec {
+                target_sm: TargetSm::Sm100a,
+                kind: RowNormKind::RmsNorm,
+                io_dtype: ReductionIoDType::F32,
+                residual: ResidualMode::None,
+                gate_form: GateForm::None,
+                gate_activation: GateActivation::Silu,
+                epilogue: RowNormEpilogue::Plain,
+                has_weight: true,
+                has_bias: false,
+                weight_offset: false,
+                after_cast: false,
+                inverse_rounded: false,
+                weight_first: false,
+                weight_period: 1,
+                inject_group_size: 1,
+                has_stream_cotangent: false,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 32,
+                row_width_hint: 0,
+            };
+            let k = emit_row_norm_bwd_ptx_with_facts(spec, b200).unwrap();
+            let res = run_ptx_grid(
+                &k.ptx_text,
+                [1, 1],
+                k.threads_per_block,
+                k.smem_bytes,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_dy", ParamVal::Buf(1)),
+                    ("p_stat0", ParamVal::Buf(2)),
+                    ("p_w", ParamVal::Buf(3)),
+                    ("p_dx", ParamVal::Buf(4)),
+                    ("p_dw", ParamVal::Buf(5)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ],
+                vec![
+                    f32_bytes(&x),
+                    f32_bytes(&dy),
+                    f32_bytes(&msq),
+                    f32_bytes(&w),
+                    vec![0u8; rows * cols * 4],
+                    vec![0u8; cols * 4],
+                ],
+            );
+            let dw_got = read_f32s(&res.buffers[5]);
+            for c in 0..cols {
+                let mut exp_dw = 0.0f64;
+                for r in 0..rows {
+                    let inv = 1.0 / f64::from(msq[r]).sqrt();
+                    exp_dw += f64::from(dy[r * cols + c]) * f64::from(x[r * cols + c]) * inv;
+                }
+                assert!((f64::from(dw_got[c]) - exp_dw).abs() <= 1e-4, "gmem partial cols={cols} c={c}: got={} exp={exp_dw}", dw_got[c]);
+            }
+        }
+
+        // 6. mHC `weight_first` discontinuous-slope parity witness: F32 `read=3, w=7, msq=9`
+        //    gives `(read * w) * (1/3) == 7.0`, whereas `read * ((1/3) * w) == nextafter(7.0, +inf)`.
+        //    Forward & backward epilogue hooks with threshold `y_pre > 7.0` must both evaluate `false`.
+        {
+            use crate::codegen::hooks::{Builder, Compare, Dtype as HookDtype};
+
+            let thresh_slope = {
+                let mut b = Builder::new(1);
+                let y = b.lane(0).unwrap();
+                let seven = b.constant(7.0).unwrap();
+                let zero = b.constant(0.0).unwrap();
+                let one = b.constant(1.0).unwrap();
+                let gt = b.compare(Compare::Gt, y, seven).unwrap();
+                let sel = b.select(gt, one, zero).unwrap();
+                b.output(sel, HookDtype::F32).unwrap();
+                b.finish().unwrap()
+            };
+            let cols = 4usize;
+            let opts = MhcCollapsedOptions {
+                weight_first: true,
+                ..Default::default()
+            };
+            let base = MhcCollapsedNormSpec {
+                target_sm: TargetSm::Sm100a,
+                io_dtype: ReductionIoDType::F32,
+                streams: 1,
+                backward: false,
+                has_weight: true,
+                weight_offset: false,
+                after_cast: false,
+                has_read_cotangent: false,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 32,
+                row_width_hint: 4,
+            };
+            let kf = emit_mhc_collapsed_norm_ptx_with_options(
+                base,
+                opts,
+                CollapsedHooks { epilogue: Some(&thresh_slope), ..Default::default() },
+                b200,
+            )
+            .unwrap();
+            let kb = emit_mhc_collapsed_norm_ptx_with_options(
+                MhcCollapsedNormSpec { backward: true, ..base },
+                opts,
+                CollapsedHooks { epilogue: Some(&thresh_slope), ..Default::default() },
+                b200,
+            )
+            .unwrap();
+            let rf = run_ptx_grid(
+                &kf.ptx_text,
+                [1, 1],
+                kf.threads_per_block,
+                kf.smem_bytes,
+                &[
+                    ("p_streams", ParamVal::Buf(0)),
+                    ("p_pre", ParamVal::Buf(1)),
+                    ("p_w", ParamVal::Buf(2)),
+                    ("p_y", ParamVal::Buf(3)),
+                    ("p_read", ParamVal::Buf(4)),
+                    ("p_msq", ParamVal::Buf(5)),
+                    ("p_rows", ParamVal::U32(1)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                    ("p_eps", ParamVal::F32(0.0)),
+                ],
+                vec![
+                    f32_bytes(&[3.0; 4]),
+                    f32_bytes(&[1.0]),
+                    f32_bytes(&[7.0; 4]),
+                    vec![0u8; 16],
+                    vec![0u8; 16],
+                    vec![0u8; 4],
+                ],
+            );
+            assert_eq!(read_f32s(&rf.buffers[3]), vec![0.0; 4], "fwd weight_first (3*7)*(1/3) must equal 7.0");
+            let rb = run_ptx_grid(
+                &kb.ptx_text,
+                [1, 1],
+                kb.threads_per_block,
+                kb.smem_bytes,
+                &[
+                    ("p_streams", ParamVal::Buf(0)),
+                    ("p_pre", ParamVal::Buf(1)),
+                    ("p_w", ParamVal::Buf(2)),
+                    ("p_dy", ParamVal::Buf(3)),
+                    ("p_msq", ParamVal::Buf(4)),
+                    ("p_dstreams", ParamVal::Buf(5)),
+                    ("p_dpre", ParamVal::Buf(6)),
+                    ("p_dw", ParamVal::Buf(7)),
+                    ("p_rows", ParamVal::U32(1)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ],
+                vec![
+                    f32_bytes(&[3.0; 4]),
+                    f32_bytes(&[1.0]),
+                    f32_bytes(&[7.0; 4]),
+                    f32_bytes(&[1.0; 4]),
+                    f32_bytes(&[9.0]),
+                    vec![0u8; 16],
+                    vec![0u8; 4],
+                    vec![0u8; 16],
+                ],
+            );
+            assert_eq!(read_f32s(&rb.buffers[7]), vec![0.0; 4], "bwd weight_first hook must reconstruct (3*7)*(1/3) == 7.0, giving 0 slope");
         }
     }
 }

@@ -478,6 +478,12 @@ def test_stage4_rows_family_direct_ptx_codegen_and_abi() -> None:
     assert p2560["cache_tier"] == "smem_staged" and p2560["persistent_ctas"] is not None
     p4096 = rime.codegen_plan_row_launch("sm_100a", "bf16", width_hint=4096)
     assert p4096["warps_per_block"] == 8
+    # Active target facts override canonical SM facts without changing target_sm.
+    p_h100_sxm = rime.codegen_plan_row_launch("sm_90a", "bf16", width_hint=512, rows=1024)
+    p_h100_pcie = rime.codegen_plan_row_launch("sm_90a", "bf16", width_hint=512, rows=1024, sm_count=114)
+    assert p_h100_sxm["persistent_ctas"] == 528 and p_h100_pcie["persistent_ctas"] == 456
+    p_tight_smem = rime.codegen_plan_row_launch("sm_100a", "bf16", width_hint=2560, smem_per_block_optin=4096)
+    assert p_tight_smem["cache_tier"] == "streaming"
 
     # Router ABI rejects E < K and accepts E >= K; Gather routes=64 composes with K=64 router
     # and binds source_rows (`p_src_rows`) directly to `rows.shape[0]`.
@@ -716,7 +722,7 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     plan_mxfp8_m64 = rime.codegen_plan_gemm_launch(
         "sm_100a", 64, 256, 256, dtype="f8e4m3", scale_mode="mxfp8", output_dtype="bf16"
     )
-    assert plan_mxfp8_m64["tile_m"] == 128 and plan_mxfp8_m64["tmem_turns"] == 2
+    assert plan_mxfp8_m64["tile_m"] == 128 and plan_mxfp8_m64["tmem_turns"] == 1
     # H100 grouped GEMM shares 512 rows across 8 groups (64 rows/group): Hopper warp-specialized WGMMA + 3D TMA,
     # as its emitter launches it, and Blackwell B300 `M=64, N=192` applies `Tcgen05Rings64` `halves_swizzle`
     # (`b64`, not `b128`).
@@ -1068,7 +1074,7 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
         )
 
 
-def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
+def test_stage4_attention_decode_direct_ptx_codegen_and_abi() -> None:
     # FlashDecoding GQA-packed paged split-KV plan on Blackwell B300 (asymmetric MLA 192/128);
     # split decode refuses sinks (sinks fold at merge) via `{admitted: False, reason: ...}`.
     declined_sinks = rime.codegen_plan_attention_launch(
@@ -1088,9 +1094,6 @@ def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
     for bad_plan in (
         rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 30, 8, 128),
         rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 32, 4, 128, has_doc_ids=True),
-        rime.codegen_plan_attention_launch(
-            "sm_103a", 2, 64, 64, 8, 4, 128, kind="qsa_fwd", page_size=16
-        ),
     ):
         assert bad_plan["admitted"] is False and bad_plan["reason"]
     with pytest.raises(ValueError):
@@ -1117,17 +1120,9 @@ def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
         "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, merge=True, page_size=16,
         mask="sliding_window", window_size=4096, softcap=True, has_sinks=True, uses_pdl=True,
     )
-    qsa_fwd_gen = rime.codegen_emit_qsa_attention_ptx(
-        "sm_100a", 2, 1024, 1024, 32, 4, 192, value_dim=128,
-        mask="causal", softcap=True, has_sinks=True, has_doc_ids=True, uses_pdl=True,
-    )
-    qsa_bwd_gen = rime.codegen_emit_qsa_attention_ptx(
-        "sm_100a", 2, 1024, 1024, 32, 4, 192, value_dim=128, backward=True,
-        mask="causal", softcap=True, has_sinks=True, has_doc_ids=True, uses_pdl=True,
-    )
     assert split_gen["smem_bytes"] == plan_dec["smem_bytes"]
     assert merge_gen["smem_bytes"] == plan_mrg["smem_bytes"]
-    for gen in (split_gen, merge_gen, qsa_fwd_gen, qsa_bwd_gen):
+    for gen in (split_gen, merge_gen):
         assert (
             rime.codegen_validate_generated_ptx(gen["ptx_text"], gen["symbol"], gen["abi_spec"])[0]
             == gen["ptx_blake3"]
@@ -1156,19 +1151,7 @@ def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
         assert pre_gen["smem_bytes"] == pre_plan["smem_bytes"]
         assert pre_gen["tmem_columns"] == pre_plan["tmem_columns"]
 
-    # Absorbed MLA Dqk=576 (512+64), Dv=512 and large B=1024, Hq=64 CUDA-legal grids.
-    mla576_plan = rime.codegen_plan_attention_launch(
-        "sm_103a", 1024, 8, 8, 64, 64, 576, value_dim=512, kind="qsa_bwd"
-    )
-    assert mla576_plan["smem_bytes"] == 6784
-    assert mla576_plan["uses_tensor_core"] is False
-    mla576_gen = rime.codegen_emit_qsa_attention_ptx(
-        "sm_103a", 1024, 8, 8, 64, 64, 576, value_dim=512, backward=True
-    )
-    assert mla576_gen["smem_bytes"] == 6784
-
-    # Theme #7: Fused direct decode (`kind="decode_direct"`, `direct=True`), tensor-core GQA-packed
-    # decode (`gqa >= 8`), and tensor-core QSA fwd/bwd (`D=128`, sinks + doc_ids + softcap).
+    # Fused direct decode (`kind="decode_direct"`, `direct=True`) with tensor-core GQA-packed decode (`gqa >= 8`).
     dir_plan = rime.codegen_plan_attention_launch(
         "sm_103a", 1, 1, 65536, 32, 4, 128, kind="decode_direct", has_sinks=True, softcap=True, uses_pdl=True
     )
@@ -1187,28 +1170,6 @@ def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
     )
     with pytest.raises(ValueError):
         rime.codegen_emit_flash_decode_ptx("sm_103a", 1, 1, 128, 8, 1, 64, merge=True, direct=True)
-
-    tc_qsa_f_plan = rime.codegen_plan_attention_launch(
-        "sm_103a", 2, 1024, 1024, 32, 4, 128, kind="qsa_fwd", has_sinks=True, has_doc_ids=True, softcap=True
-    )
-    assert tc_qsa_f_plan["uses_tensor_core"] is True and tc_qsa_f_plan["block_q"] == 128
-    tc_qsa_b_plan = rime.codegen_plan_attention_launch(
-        "sm_103a", 2, 1024, 1024, 32, 4, 128, kind="qsa_bwd", has_sinks=True, has_doc_ids=True, softcap=True
-    )
-    assert tc_qsa_b_plan["uses_tensor_core"] is True and tc_qsa_b_plan["block_q"] == 64
-    tc_qsa_f = rime.codegen_emit_qsa_attention_ptx(
-        "sm_103a", 2, 1024, 1024, 32, 4, 128, has_sinks=True, has_doc_ids=True, softcap=True
-    )
-    tc_qsa_b = rime.codegen_emit_qsa_attention_ptx(
-        "sm_103a", 2, 1024, 1024, 32, 4, 128, backward=True, has_sinks=True, has_doc_ids=True, softcap=True
-    )
-    for gen, pl in ((tc_qsa_f, tc_qsa_f_plan), (tc_qsa_b, tc_qsa_b_plan)):
-        assert gen["smem_bytes"] == pl["smem_bytes"]
-        assert gen["tmem_columns"] == pl["tmem_columns"]
-        assert (
-            rime.codegen_validate_generated_ptx(gen["ptx_text"], gen["symbol"], gen["abi_spec"])[0]
-            == gen["ptx_blake3"]
-        )
 
 
 def unemitted(walk: dict) -> dict:

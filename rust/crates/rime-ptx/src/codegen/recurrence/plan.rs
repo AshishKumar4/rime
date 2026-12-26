@@ -985,8 +985,10 @@ fn compute_chunk_bwd_g_bytes(
 /// `ChunkBwdWyKey`), used identically by both `derive_recurrence_plan` (verified in Lean 4)
 /// and `chunk_bwd.rs` PTX emission so proved totals and emitted offsets can never drift.
 /// The operands of a `ChunkBwdDqDh` chunk lie together from `g_off` to `s_off`; its second stage holds the same
-/// block again after `total_bytes`. The Gram matrix `S` has a buffer of its own only for `PerKeyDim`, whose threads
-/// compute it there and then reuse that tile for each stripe of `W`. Other decays replace `Q` by `S`.
+/// block again after `total_bytes`. Equal successive offsets denote an empty prefetched tile. A single-stage
+/// walk can load `dO` over the retired decay and `W` over the consumed half-precision state. A keywise decay
+/// always uses the retired Gram tile for `W` in stripes. Other decays replace `Q` by the Gram matrix.
+/// When `dh_f32_off == dh_16_off`, the carry remains in the updating products' lane fragments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkBwdSmemLayout {
     pub total_bytes: u32,
@@ -1015,6 +1017,50 @@ pub fn derive_chunk_bwd_smem_layout(
     chunk_size: u32,
     key_dim: u32,
     value_block: u32,
+) -> Result<ChunkBwdSmemLayout, RecurrencePlanError> {
+    backward_tiles(is_wy_key, decay, delta_rule, chunk_size, key_dim, value_block, false, 0)
+}
+
+/// Count the registers still available beside the largest live row and product
+/// fragments. The shared carry body uses 96–116 registers on SM86 through SM120
+/// (ptxas, 128 × 128 packed bf16), rounded to the warp's 256-register quantum.
+/// A tcgen05 tile has 64 row owners. A warpgroup tile has 128 participant lanes.
+/// A slot transfer can overlap a second fragment of the same size with the
+/// carry, so charge two fp32 registers per owned element.
+fn carry_register_bytes(facts: NvidiaTargetFacts, layout: ChunkBwdSmemLayout) -> u32 {
+    let bytes = layout.dh_16_off - layout.dh_f32_off;
+    let owners = if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) { 64 } else { 128 };
+    let registers = 120 + bytes / (2 * owners);
+    if registers <= facts.thread_registers && registers <= facts.block_registers / 128 { bytes } else { 0 }
+}
+
+/// Keep all loads in flight when they fit. Only a walk whose inputs and carry exceed the
+/// device budget reuses a retired tile. The next stage prefetches the same inputs as the first.
+pub(super) fn resident_backward_tiles(
+    req: RecurrencePlanRequest, facts: NvidiaTargetFacts, is_wy_key: bool, chunk: u32, vb: u32,
+) -> Result<ChunkBwdSmemLayout, RecurrencePlanError> {
+    let full = derive_chunk_bwd_smem_layout(is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb)?;
+    if full.total_bytes > facts.max_smem_bytes {
+        let registers = carry_register_bytes(facts, full);
+        return backward_tiles(is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, true, registers);
+    }
+    Ok(full)
+}
+
+fn prefetched_bytes(reuse: bool, need: u32, retired: u32) -> u32 {
+    if reuse && need <= retired { 0 } else { need }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn backward_tiles(
+    is_wy_key: bool,
+    decay: DecayKind,
+    delta_rule: bool,
+    chunk_size: u32,
+    key_dim: u32,
+    value_block: u32,
+    reuse: bool,
+    register_bytes: u32,
 ) -> Result<ChunkBwdSmemLayout, RecurrencePlanError> {
     let dk_pad = match checked_align_up(key_dim, 64) {
         Some(v) => v,
@@ -1087,7 +1133,8 @@ pub fn derive_chunk_bwd_smem_layout(
             Some(v) => v,
             None => return Err(RecurrencePlanError::SmemBudgetExceeded),
         };
-        let s4 = match s3.checked_add(do_b) {
+        let do_input = prefetched_bytes(reuse, do_b, g_bytes);
+        let s4 = match s3.checked_add(do_input) {
             Some(v) => v,
             None => return Err(RecurrencePlanError::SmemBudgetExceeded),
         };
@@ -1096,7 +1143,8 @@ pub fn derive_chunk_bwd_smem_layout(
             DecayKind::PerKeyDim => 0,
             DecayKind::None | DecayKind::PerHead => separate,
         };
-        let s5 = match s4.checked_add(w_b) {
+        let w_input = prefetched_bytes(reuse, w_b, dh2_b);
+        let s5 = match s4.checked_add(w_input) {
             Some(v) => v,
             None => return Err(RecurrencePlanError::SmemBudgetExceeded),
         };
@@ -1108,7 +1156,8 @@ pub fn derive_chunk_bwd_smem_layout(
             Some(v) => v,
             None => return Err(RecurrencePlanError::SmemBudgetExceeded),
         };
-        let s7 = match s6.checked_add(dh4_b) {
+        let carry_bytes = prefetched_bytes(reuse, dh4_b, register_bytes);
+        let s7 = match s6.checked_add(carry_bytes) {
             Some(v) => v,
             None => return Err(RecurrencePlanError::SmemBudgetExceeded),
         };
@@ -1280,14 +1329,7 @@ fn chunk_bwd_tmem_cols(
     if vb < 16 || vb > 128 || !vb.is_multiple_of(16) || !req.value_dim.is_multiple_of(vb) {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
-    let layout = derive_chunk_bwd_smem_layout(
-        is_wy_key,
-        req.decay,
-        req.delta_rule,
-        chunk_size,
-        req.key_dim,
-        vb,
-    )?;
+    let layout = resident_backward_tiles(req, facts, is_wy_key, chunk_size, vb)?;
     let smem_bytes = chunk_bwd_smem_bytes(layout, stages)?;
     if smem_bytes > facts.max_smem_bytes {
         return Err(RecurrencePlanError::SmemBudgetExceeded);

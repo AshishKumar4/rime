@@ -36,7 +36,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
 pub(crate) use affine::{
-    AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, only_reduces_into, verify_affine_scratch_coverage,
+    AffineError, AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, only_reduces_into,
+    verify_affine_scratch_coverage, verify_affine_scratch_coverage_classified,
+    verify_reduction_bounds_sound,
 };
 pub(crate) use followers::{Run, Watch};
 use followers::{Followers, Reach};
@@ -347,6 +349,84 @@ struct Op {
     ticket: bool,
     /// Of a store into shared memory in a loop, whether it stores what global loads brought, as it came ([`as_loaded`]).
     as_loaded: bool,
+    /// The second of two independent global loads, on both loads and
+    /// the stores that consume the pair.
+    packet: Option<usize>,
+    /// A straight-line run of register instructions in a loop, on its first instruction only.
+    arithmetic: Option<Box<Arithmetic>>,
+}
+
+/// At full warp width all these instructions execute together. A shuffle meets
+/// the lanes. With no memory or waits in between, meeting again changes nothing.
+/// Every operand read before its first definition is an input, including each
+/// shuffle's member mask, limit and lane. No control or memory step is cached.
+struct Arithmetic {
+    slot: usize,
+    len: usize,
+    meets: bool,
+    inputs: Vec<u32>,
+    outputs: Vec<u32>,
+}
+
+/// Identify vectors whose *entire* payload was loaded together. A conversion
+/// carries its load only when all its inputs are from that one instruction.
+/// The two loads and conversions must run in one straight line, in the store's
+/// loop, with the same predicate. At execution the warp also checks that this
+/// turn issued the packet for every lane storing it.
+fn mark_packets(ops: &mut [Op], loops: &[Loop], registers: usize) {
+    let mut loaded = vec![None; registers];
+    let mut packed = vec![None; registers];
+    for pc in 0..ops.len() {
+        let op = &ops[pc];
+        let converted = match op.inst {
+            PtxInst::Scalar { op: ScalarOp::CvtBf16x2F32 | ScalarOp::CvtF16x2F32, .. } => {
+                let source = loaded[op.srcs[0] as usize];
+                source.filter(|_| op.srcs.iter().all(|r| loaded[*r as usize] == source))
+            }
+            _ => None,
+        };
+        let load = matches!(op.inst, PtxInst::Load { space: Space::Global, .. });
+        for &dst in &op.defs {
+            loaded[dst as usize] = load.then_some(pc);
+            packed[dst as usize] = converted.map(|from| (from, pc));
+        }
+        let PtxInst::Store { space: Space::Shared, src, .. } = &op.inst else { continue };
+        let mut first = pc;
+        let mut second = 0;
+        let mut last = 0;
+        for part in src {
+            let Some((from, made)) = packed[reg_of(part) as usize] else {
+                first = pc;
+                break;
+            };
+            first = first.min(from);
+            second = second.max(from);
+            last = last.max(made);
+        }
+        if second != first + 1 || !loops.iter().any(|l| l.contains(pc))
+            || loops.iter().any(|l| l.contains(pc) != l.contains(first))
+        {
+            continue;
+        }
+        let (a, b) = (&ops[first], &ops[second]);
+        if ops[first..=last].iter().enumerate().any(|(i, op)| {
+            op.stmt != a.stmt + i || matches!(op.inst, PtxInst::Bra { .. } | PtxInst::Ret)
+                || op.guard.as_ref().is_some_and(|p| a.guard.as_ref() != Some(p))
+                || a.guard.as_ref().is_some_and(|p| op.defs.contains(&p.pred))
+        }) || a.guard != b.guard || a.defs.iter().any(|r| b.uses.contains(r) || b.defs.contains(r)) {
+            continue;
+        }
+        let (PtxInst::Load { addr: x, ty: tx, dst: dx, .. }, PtxInst::Load { addr: y, ty: ty_, dst: dy, .. })
+            = (&a.inst, &b.inst) else { continue };
+        let bytes = if x.offset <= y.offset { tx.bytes() * dx.len() as u32 } else { ty_.bytes() * dy.len() as u32 };
+        if x.base == y.base && x.offset.abs_diff(y.offset) >= u64::from(bytes) {
+            ops[pc].packet = Some(second);
+            ops[first].packet = Some(second);
+            ops[first].around = Around::new(loops, first);
+            ops[second].packet = Some(second);
+            ops[second].around = Around::new(loops, second);
+        }
+    }
 }
 
 /// Whether the statements of `body` that write `reg` all load it from global memory, or move into it what such
@@ -385,6 +465,8 @@ pub(crate) struct Program<'a> {
     fences_registers: bool,
     /// Whether some statement reads or reduces global memory (needing uninitialized-byte tracking).
     reads_global: bool,
+    /// Whether a CTA can steal a tile by cancelling a pending cluster.
+    pub(crate) steals_tiles: bool,
     /// Whether some statement gives all lanes one value that is unknown.
     votes: bool,
     /// The back edges of the spins by which CTAs wait for their turns ([`Program::find_turns`]), and the rank each
@@ -395,6 +477,9 @@ pub(crate) struct Program<'a> {
     /// By its first statement, each loop whose alike turns a warp takes at once ([`alike`]): a word a statement, which
     /// every step looks at.
     alike: Vec<Option<Box<alike::Alike>>>,
+    arithmetic_runs: usize,
+    #[cfg(test)]
+    reused: std::sync::atomic::AtomicBool,
 }
 
 /// Numbers for registers and constants.
@@ -555,7 +640,7 @@ impl<'a> Program<'a> {
             let (differs, around) = (false, Around::default());
             ops.push(Op {
                 guard, inst, target, repeats, counts: false, uses, defs, stmt: index, plain, srcs, differs, decides, around,
-                ticket: false, as_loaded: false,
+                ticket: false, as_loaded: false, packet: None, arithmetic: None,
             });
         }
         // A register that nothing writes holds what the GPU leaves undefined, on every path that reads it.
@@ -604,8 +689,10 @@ impl<'a> Program<'a> {
             )
         });
         let copies_arrive = uses(|inst| matches!(inst, PtxInst::CpAsyncMbarArrive { .. }));
+        let steals_tiles = uses(|inst| matches!(inst, PtxInst::ClcTryCancel { .. }));
         let votes = uses(|inst| matches!(inst, PtxInst::VoteBallot { .. }));
         let n_regs = names.count as usize;
+        mark_packets(&mut ops, &loops, n_regs);
         let mut constants: Vec<_> = names.constants.into_iter().map(|(constant, reg)| (reg, constant)).collect();
         // As the program names them, which is how the first that is wrong is reported.
         constants.sort_unstable_by_key(|(reg, _)| *reg);
@@ -618,11 +705,15 @@ impl<'a> Program<'a> {
             copies_arrive,
             fences_registers,
             reads_global,
+            steals_tiles,
             votes,
             turn_waits: Vec::new(),
             turn_ranks: Vec::new(),
             n_regs,
             alike: Vec::new(),
+            arithmetic_runs: 0,
+            #[cfg(test)]
+            reused: std::sync::atomic::AtomicBool::new(false),
         };
         program.find_differences();
         program.find_turns()?;
@@ -630,7 +721,61 @@ impl<'a> Program<'a> {
             program.ops[last].counts = program.counts(first..last + 1);
         }
         program.alike = alike::find(&program);
+        program.lower_arithmetic();
         Ok(program)
+    }
+
+    /// A run stops at every loop header so the machine still accounts for its
+    /// turns. Branches into a run simply execute the original instructions.
+    fn lower_arithmetic(&mut self) {
+        if self.loops.is_empty() || self.votes || self.fences_registers {
+            return;
+        }
+        let mut ends = vec![0; self.ops.len()];
+        for &Loop { first, last } in &self.loops {
+            ends[first] = ends[first].max(last);
+        }
+        let (mut at, mut end) = (0, 0);
+        while at < self.ops.len() {
+            end = end.max(ends[at]);
+            let start = at;
+            let (mut inputs, mut outputs) = (BTreeSet::new(), BTreeSet::new());
+            let mut meets = false;
+            while at < end && (at == start || ends[at] == 0) {
+                let op = &self.ops[at];
+                if op.guard.is_some() {
+                    break;
+                }
+                match op.inst {
+                    PtxInst::Scalar { .. } => {}
+                    PtxInst::Shfl { .. } => meets = true,
+                    _ => break,
+                }
+                inputs.extend(op.uses.iter().filter(|src| !outputs.contains(*src)).copied());
+                outputs.extend(op.defs.iter().copied());
+                at += 1;
+            }
+            let len = at - start;
+            if len == 0 {
+                at += 1;
+            } else if len > 1 {
+                self.ops[start].arithmetic = Some(Box::new(Arithmetic {
+                    slot: self.arithmetic_runs,
+                    len,
+                    meets,
+                    inputs: inputs.into_iter().collect(),
+                    outputs: outputs.into_iter().collect(),
+                }));
+                self.arithmetic_runs += 1;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn single_step(&mut self) -> bool {
+        self.arithmetic_runs = 0;
+        self.ops.iter_mut().for_each(|op| op.arithmetic = None);
+        *self.reused.get_mut()
     }
 
     /// Whether the loop `turn` is over some time whatever is read from memory in it: every turn comes to one of its ends
@@ -1269,6 +1414,22 @@ pub(crate) struct Launch {
     pub(crate) turns: u64,
 }
 
+/// Extracts element `elem` at `byte_offset + elem * ty.bytes()` of a little-endian scalar parameter
+/// word for `ld.param[.v2|.v4].<ty>` (PTX ISA 9.7.10.8).
+pub(crate) fn extract_param_elem(word: u64, ty: PtxType, byte_offset: i64, elem: usize) -> Option<u64> {
+    let bytes = ty.bytes();
+    if !matches!(bytes, 1 | 2 | 4 | 8) || byte_offset < 0 {
+        return None;
+    }
+    let off = u32::try_from(byte_offset).ok()?.checked_add((elem as u32).checked_mul(bytes)?)?;
+    if off.checked_add(bytes)? > 8 {
+        return None;
+    }
+    let shifted = word >> (off * 8);
+    let mask = if bytes == 8 { u64::MAX } else { (1u64 << (bytes * 8)) - 1 };
+    Some(shifted & mask)
+}
+
 impl Launch {
     /// Steps after which one warp of the launch counts as looping forever, so that a kernel that never exits is
     /// reported: as many as its program has statements, once more than the words of memory the launch holds and the
@@ -1281,11 +1442,15 @@ impl Launch {
     }
 
     /// What `ld.param` reads of parameter `index`.
-    fn param(&self, index: usize) -> Option<u64> {
+    fn param_elem(&self, index: usize, ty: PtxType, byte_offset: i64, elem: usize) -> Option<u64> {
         match self.params.get(index)?.1 {
-            ParamValue::Word(word) => Some(word),
-            ParamValue::Buffer { buffer, offset } => Some(buffer_address(buffer) + self.buffers[buffer].first + offset),
-            ParamValue::TensorMap(..) => None,
+            ParamValue::Word(word) => extract_param_elem(word, ty, byte_offset, elem),
+            ParamValue::Buffer { buffer, offset }
+                if elem == 0 && byte_offset == 0 && ty.bytes() == 8 =>
+            {
+                Some(buffer_address(buffer) + self.buffers[buffer].first + offset)
+            }
+            _ => None,
         }
     }
 
@@ -1311,6 +1476,28 @@ impl Launch {
 /// Bits of one page of [`Bytes`], a byte each.
 const PAGE_WORDS: usize = 64;
 const PAGE_BYTES: usize = PAGE_WORDS * 64;
+
+/// Exactly the adjacent spans a warp touches in lane order. Repeated and nonmonotone
+/// addresses stay separate. Coverage, race detection and initialization use the same spans.
+fn intervals(mask: u32, at: &[u64; LANES], bytes: u32, mut visit: impl FnMut(Range<usize>) -> bool) -> bool {
+    let mut active = lanes(mask);
+    let Some(first) = active.next() else { return true };
+    let width = bytes as usize;
+    let offset = |lane: usize| (at[lane] & ((1 << BUFFER_SHIFT) - 1)) as usize;
+    let mut start = offset(first);
+    let mut end = start + width;
+    for lane in active {
+        let next = offset(lane);
+        if next != end {
+            if !visit(start..end) {
+                return false;
+            }
+            start = next;
+        }
+        end = next + width;
+    }
+    visit(start..end)
+}
 
 /// A set of a buffer's bytes, in pages that exist once a byte of theirs is in it: the clusters a launch runs touch
 /// little of a long buffer, and the set takes the memory of what they touched, not of the buffer.
@@ -1355,15 +1542,7 @@ impl Bytes {
 
     /// Inserts the `bytes` from each address that a lane of `mask` has in `at`, all in this buffer.
     fn insert_lanes(&mut self, mask: u32, at: &[u64; LANES], bytes: u32) {
-        let mut span = 0..0;
-        for lane in lanes(mask) {
-            let offset = (at[lane] & ((1 << BUFFER_SHIFT) - 1)) as usize;
-            if offset != span.end {
-                self.insert(std::mem::replace(&mut span, offset..offset));
-            }
-            span.end = offset + bytes as usize;
-        }
-        self.insert(span);
+        intervals(mask, at, bytes, |span| { self.insert(span); true });
     }
 
     /// Whether all of `span` is in it: a page at a time, and of each page a word at a time, as [`Self::insert`] puts
@@ -1426,15 +1605,7 @@ impl Spans {
     }
 
     fn insert_lanes(&mut self, mask: u32, at: &[u64; LANES], bytes: u32) {
-        let mut span = 0..0;
-        for lane in lanes(mask) {
-            let offset = (at[lane] & ((1 << BUFFER_SHIFT) - 1)) as usize;
-            if offset != span.end {
-                self.insert(std::mem::replace(&mut span, offset..offset));
-            }
-            span.end = offset + bytes as usize;
-        }
-        self.insert(span);
+        intervals(mask, at, bytes, |span| { self.insert(span); true });
     }
 
     fn normalize(&mut self) {
@@ -1831,6 +2002,7 @@ struct Warp {
     laps: Vec<u32>,
     /// Of each of the program's loops, how the warp fared taking its turns at once ([`alike`]).
     alike_tries: Vec<alike::Tries>,
+    arithmetic: Vec<values::Saved>,
     /// What its products so far had reason to wait for, what its loads had, and what it needed to know to
     /// read values out of shared memory that may steer it.
     product_needs: Knowledge,
@@ -1841,8 +2013,10 @@ struct Warp {
     copy_bytes: u32,
     groups: u32,
     copies_of_lane_0: Stages,
-    /// Lane 0's ordinary stores into shared memory, by statement.
+    /// Ordinary stores into shared memory, by statement.
     fills: BTreeMap<usize, Fills>,
+    /// Loads actually issued, by program location: loop turn and participating lanes.
+    packets: BTreeMap<usize, (u64, u32)>,
     /// The first global store since the last load from tensor memory; `None` before any store.
     drained: Option<Drained>,
     store_runs: LaneRuns,
@@ -1886,6 +2060,8 @@ struct Stages {
 struct Fills {
     stages: Stages,
     epoch: u32,
+    /// A lane that supplied data, which may follow zero-filled lanes.
+    observer: usize,
     /// Whether tensor cores read any of it: otherwise it is no stage of theirs.
     feeds_products: bool,
 }
@@ -1934,6 +2110,7 @@ impl Warp {
             past: Vec::new(),
             laps: vec![0; program.loops.len()],
             alike_tries: vec![alike::Tries::default(); program.loops.len()],
+            arithmetic: (0..program.arithmetic_runs).map(|_| values::Saved::default()).collect(),
             product_needs: Vec::new(),
             load_needs: Vec::new(),
             informed: Vec::new(),
@@ -1942,6 +2119,7 @@ impl Warp {
             groups: 0,
             copies_of_lane_0: Stages::default(),
             fills: BTreeMap::new(),
+            packets: BTreeMap::new(),
             drained: None,
             store_runs: LaneRuns::default(),
             open: vec![(0, 0); pages],
@@ -1961,12 +2139,20 @@ impl Warp {
 
     fn advance(&mut self, mask: u32) {
         self.parked &= !mask;
+        if mask == ALL_LANES {
+            self.pc.iter_mut().for_each(|pc| *pc += 1);
+            return;
+        }
         for lane in lanes(mask) {
             self.pc[lane] += 1;
         }
     }
 
     fn jump(&mut self, mask: u32, pc: usize) {
+        if mask == ALL_LANES {
+            self.pc.fill(pc as u32);
+            return;
+        }
         for lane in lanes(mask) {
             self.pc[lane] = pc as u32;
         }
@@ -2504,6 +2690,10 @@ impl<'a> Machine<'a> {
         while !self.followers.needless() {
             let warp = &self.ctas[c].warps[w];
             let ready = warp.live & !warp.parked;
+            if ready == ALL_LANES && warp.pc.iter().all(|pc| *pc == warp.pc[0]) {
+                progress |= self.run_lanes((c, w), ready, warp.pc[0] as usize, usize::MAX)?;
+                continue;
+            }
             let Some(pc) = lanes(ready).map(|l| warp.pc[l]).min() else {
                 return Ok(progress);
             };
@@ -2522,6 +2712,21 @@ impl<'a> Machine<'a> {
         loop {
             if let Some(alike) = program.alike.get(pc).and_then(Option::as_ref) {
                 self.take_alike_turns((c, w), mask, alike);
+            }
+            if let Some(run) = program.ops.get(pc).and_then(|op| op.arithmetic.as_deref())
+                && mask == ALL_LANES && self.numbers.is_none() && self.tally.is_none()
+                && self.followers.on == 0 && self.undeclared.is_empty()
+            {
+                let warp = &self.ctas[c].warps[w];
+                let count = run.len;
+                if warp.n_busy == 0 && count as u64 <= self.runaway.saturating_sub(warp.steps) {
+                    self.arithmetic((c, w), pc, run)?;
+                    self.coverage.executed[pc..pc + count].fill(true);
+                    self.ctas[c].warps[w].steps += count as u64;
+                    pc += count;
+                    moved = true;
+                    continue;
+                }
             }
             self.note_visit(w, mask, pc);
             if self.tally.is_some() {
@@ -2552,6 +2757,36 @@ impl<'a> Machine<'a> {
                 return Ok(true);
             }
         }
+    }
+
+    /// Runs of registers alone, with no follower, tally, numerical evaluation,
+    /// pending register operation, undeclared symbol or register fence. A cache
+    /// hit still accounts for the shuffle rendezvous and all instruction steps.
+    fn arithmetic(&mut self, (c, w): (usize, usize), start: usize, run: &Arithmetic) -> Step<()> {
+        let warp = &mut self.ctas[c].warps[w];
+        if warp.regs.restore(run, &mut warp.arithmetic[run.slot]) {
+            if run.meets {
+                warp.meet();
+            }
+            #[cfg(test)]
+            self.program.reused.store(true, std::sync::atomic::Ordering::Relaxed);
+            return Ok(());
+        }
+        for pc in start..start + run.len {
+            let op = &self.program.ops[pc];
+            if let PtxInst::Scalar { op: scalar, dst, .. } = &op.inst {
+                let regs = &mut self.ctas[c].warps[w].regs;
+                let out = regs.eval(*scalar, &op.srcs, ALL_LANES, pc);
+                regs.put(*dst, ALL_LANES, out);
+            } else {
+                self.pc = pc as u32;
+                self.ctas[c].warps[w].jump(ALL_LANES, pc);
+                self.exec_warp(c, w, pc).map_err(|why| self.fault(c, w, ALL_LANES, pc, &why))?;
+            }
+        }
+        let warp = &mut self.ctas[c].warps[w];
+        warp.regs.remember(run, &mut warp.arithmetic[run.slot]);
+        Ok(())
     }
 
     /// Executes the plain instruction `op` at `pc` for `mask`.
@@ -3504,6 +3739,7 @@ impl<'a> Machine<'a> {
         let mut merging = (usize::MAX, 0);
         let mut vals = Vec::with_capacity(src.len());
         let mut staged = false;
+        let mut observed = false;
         for lane in lanes(mask) {
             let place = (c, w, lane);
             vals.clear();
@@ -3521,8 +3757,34 @@ impl<'a> Machine<'a> {
                 self.check_aligned(at, total)?;
             }
             let span = self.shared_span(at, total)?;
-            if lane == 0 && vals.iter().any(|val| self.program.is_loaded(*val)) {
-                self.note_fill((c, w), pc, (at, total));
+            if !observed && vals.iter().any(|val| self.program.is_loaded(*val)) {
+                let warp = &self.ctas[c].warps[w];
+                let paired = self.program.ops[pc].packet.is_some_and(|second| {
+                    let turn = self.program.ops[second].around.turn(&warp.laps);
+                    (second - 1..=second).all(|i| warp.packets.get(&i).is_some_and(|&(issued, participating)| {
+                        issued == turn && mask & !participating == 0
+                    })) && lanes(mask).all(|lane| {
+                        let mut halves = [false; 2];
+                        for reg in src {
+                            // Val::by is the instruction number plus one.
+                            let by = warp.regs.get(reg_of(reg), lane).by as usize;
+                            if by == second {
+                                halves[0] = true;
+                            } else if by == second + 1 {
+                                halves[1] = true;
+                            } else {
+                                return false;
+                            }
+                        }
+                        halves == [true, true]
+                    })
+                });
+                // The warp may pad different lanes on successive turns.
+                // Identify the stage by the physical store, including that
+                // padding, and follow the loaded word for consumption.
+                let stage = places.as_ref().map_or(at, |p| lanes(mask).fold(at, |lo, l| lo.min(p.at[l])));
+                self.note_fill((c, w, lane), pc, (stage, at, total), paired);
+                observed = true;
             }
             if footprint.is_none() {
                 self.check_write(c, self.agent(c, w, lane, Proxy::Generic), (at, total), None)?;
@@ -4007,6 +4269,7 @@ impl<'a> Machine<'a> {
         let laps = self.ctas[c].warps[w].laps.clone();
         let batch = Batch {
             closed_by,
+            paired: false,
             stage: at,
             end,
             bytes,
@@ -4054,6 +4317,7 @@ impl<'a> Machine<'a> {
         let laps = warp.laps.clone();
         warp.copy_batch = Some(Batch {
             closed_by: pc,
+            paired: false,
             stage: at,
             end: at + 16,
             bytes: 16,
@@ -4082,9 +4346,11 @@ impl<'a> Machine<'a> {
         *cta.copied.entry((pc, warp.groups)).or_default() += std::mem::take(&mut warp.copy_bytes);
     }
 
-    /// An ordinary store by lane 0 of a warp about to write `bytes` it loaded from global memory at `at`. Tensor
+    /// An ordinary store by a warp about to write `bytes` it loaded from global memory at `at`. Tensor
     /// cores may read what it fills; such a batch is complete once they have.
-    fn note_fill(&mut self, (c, w): (usize, usize), pc: usize, (at, bytes): (u32, u32)) {
+    fn note_fill(
+        &mut self, (c, w, lane): (usize, usize, usize), pc: usize, (stage, at, bytes): (u32, u32, u32), paired: bool,
+    ) {
         let last = (at as usize / 4, (self.warp_comp(c, w), self.ctas[c].warps[w].now));
         // Changing what a load brought is work on its stage, not another stage.
         let loaded = |write: Access| {
@@ -4100,18 +4366,20 @@ impl<'a> Machine<'a> {
         let warp = &mut self.ctas[c].warps[w];
         let epoch = warp.epoch;
         let mut fills = warp.fills.remove(&pc).unwrap_or_default();
+        fills.observer = lane;
         let open = fills.epoch == epoch;
         if let Some(batch) = fills.stages.batches.last_mut().filter(|_| open) {
-            batch.stage = batch.stage.min(at);
-            batch.end = batch.end.max(at + bytes);
+            batch.paired &= paired;
+            batch.stage = batch.stage.min(stage);
+            batch.end = batch.end.max(stage + bytes);
             batch.bytes += bytes;
             if let Some(end) = fills.stages.last.last_mut() {
                 *end = last;
             }
         } else {
-            let fed = |i: &usize| self.used_up((c, w, 0), fills.stages.last[*i]).1;
+            let fed = |i: &usize| self.used_up((c, w, lane), fills.stages.last[*i]).1;
             fills.feeds_products |= fills.stages.live.iter().any(fed);
-            let mut live = self.still_live((c, w, 0), &fills.stages);
+            let mut live = self.still_live((c, w, lane), &fills.stages);
             let nth = fills.stages.batches.len();
             let used = live.first().copied().unwrap_or(nth) as u32;
             let queue = self.fill_comp(c, w);
@@ -4120,8 +4388,9 @@ impl<'a> Machine<'a> {
             fills.epoch = epoch;
             fills.stages.batches.push(Batch {
                 closed_by: pc,
-                stage: at,
-                end: at + bytes,
+                paired,
+                stage,
+                end: stage + bytes,
                 bytes,
                 done: (queue, nth as u32 + 1),
                 needed: known.clone(),
@@ -4240,7 +4509,7 @@ impl<'a> Machine<'a> {
         for (c, cta) in self.ctas.iter().enumerate() {
             for (w, warp) in cta.warps.iter().enumerate() {
                 for (pc, fills) in &warp.fills {
-                    let feeds = |i: &usize| self.used_up((c, w, 0), fills.stages.last[*i]).1;
+                    let feeds = |i: &usize| self.used_up((c, w, fills.observer), fills.stages.last[*i]).1;
                     if fills.feeds_products || fills.stages.live.iter().any(feeds) {
                         fed.insert((c, w, *pc));
                     }
@@ -4421,7 +4690,7 @@ impl<'a> Machine<'a> {
                 }
                 self.followers.same(warp, *dst, mask);
             }
-            PtxInst::Load { space: Space::Param, dst, addr, .. } => {
+            PtxInst::Load { space: Space::Param, ty, dst, addr } => {
                 let mut left = mask;
                 while left != 0 {
                     let lane = left.trailing_zeros() as usize;
@@ -4429,11 +4698,19 @@ impl<'a> Machine<'a> {
                     let group = if same { left } else { 1 << lane };
                     let at = self.known_operand((c, w, lane), &addr.base, "a parameter address")?;
                     let index = ((at ^ PARAM_BASE) >> PARAM_SHIFT) as usize;
-                    let val = self.launch.param(index).filter(|_| addr.offset == 0);
-                    let val = val.ok_or("reads a parameter that is not a scalar")?;
-                    self.ctas[c].warps[w].regs.fill(dst[0], group, Val::known(val));
-                    if self.followers.on != 0 {
-                        self.followers.load_param(warp, dst[0], group, index);
+                    let mut vals = Vec::with_capacity(dst.len());
+                    for elem in 0..dst.len() {
+                        let val = self
+                            .launch
+                            .param_elem(index, *ty, addr.offset, elem)
+                            .ok_or("reads a parameter that is not a scalar")?;
+                        vals.push(val);
+                    }
+                    for (elem, (&d, val)) in dst.iter().zip(vals).enumerate() {
+                        self.ctas[c].warps[w].regs.fill(d, group, Val::known(val));
+                        if self.followers.on != 0 {
+                            self.followers.load_param(warp, d, group, index, *ty, addr.offset, elem);
+                        }
                     }
                     left &= !group;
                 }
@@ -5009,20 +5286,29 @@ impl<'a> Machine<'a> {
         match inst {
             PtxInst::Shfl { mode, dst, src, lane: delta, limit, mask } => {
                 self.full_mask(c, w, mask)?;
-                let limit = self.known_operand((c, w, 0), limit, "a shuffle limit")? as u32;
                 let shuffle = match mode {
                     ShflMode::Up => Shuffle::Up,
                     ShflMode::Down => Shuffle::Down,
                     ShflMode::Bfly => Shuffle::Butterfly,
                     ShflMode::Idx => Shuffle::Index,
                 };
-                for lane in 0..LANES {
-                    let by = self.known_operand((c, w, lane), delta, "a shuffle lane")? as u32;
-                    let (from, _) = semantics::shuffle_source(shuffle, lane as u32, by, limit);
-                    let regs = &mut self.ctas[c].warps[w].regs;
-                    regs.compute(lane, regs.get(*src, from as usize));
+                let regs = &self.ctas[c].warps[w].regs;
+                // PTX shfl.sync computes the sending lane from the receiver's b and c.
+                // Even a uniform source doesn't establish that every control is known.
+                if let Some(value) = regs.same(*src, ALL_LANES)
+                    && [delta, limit].iter().all(|op| regs.same(reg_of(op), ALL_LANES).is_some_and(Val::is_known))
+                {
+                    self.ctas[c].warps[w].regs.fill(*dst, ALL_LANES, value);
+                } else {
+                    for lane in 0..LANES {
+                        let by = self.known_operand((c, w, lane), delta, "a shuffle lane")? as u32;
+                        let clamp = self.known_operand((c, w, lane), limit, "a shuffle limit")? as u32;
+                        let (from, _) = semantics::shuffle_source(shuffle, lane as u32, by, clamp);
+                        let regs = &mut self.ctas[c].warps[w].regs;
+                        regs.compute(lane, regs.get(*src, from as usize));
+                    }
+                    self.ctas[c].warps[w].regs.put(*dst, ALL_LANES, Out::Row);
                 }
-                self.ctas[c].warps[w].regs.put(*dst, ALL_LANES, Out::Row);
             }
             PtxInst::VoteBallot { dst, pred, mask } => {
                 self.full_mask(c, w, mask)?;
@@ -5371,16 +5657,19 @@ impl<'a> Machine<'a> {
     }
 
     fn full_mask(&self, c: usize, w: usize, mask: &Operand<u32>) -> Step<()> {
-        for lane in 0..LANES {
-            let value = self.known_operand((c, w, lane), mask, "a member mask")?;
+        let regs = &self.ctas[c].warps[w].regs;
+        let check = |val| {
+            let value = self.known(val, "a member mask")?;
             if value as u32 != ALL_LANES {
                 return Err(format!("member mask {value:#x} leaves out lanes that execute it"));
             }
-            if matches!(mask, Operand::Imm(_)) {
-                break;
-            }
+            Ok(())
+        };
+        let reg = reg_of(mask);
+        if let Some(common) = regs.same(reg, ALL_LANES) {
+            return check(common);
         }
-        Ok(())
+        (0..LANES).try_for_each(|lane| check(regs.get(reg, lane)))
     }
 
     /// An address every lane of the warp must agree on.
@@ -5666,6 +5955,11 @@ impl<'a> Machine<'a> {
         ty: PtxType,
         (dst, addr): (&[u32], &Addr<u32>),
     ) -> Step<()> {
+        if self.program.ops[pc].packet.is_some() {
+            let warp = &mut self.ctas[c].warps[w];
+            let turn = self.program.ops[pc].around.turn(&warp.laps);
+            warp.packets.insert(pc, (turn, mask));
+        }
         let warp = self.warp_comp(c, w) as usize;
         let bytes = ty.bytes();
         let total = bytes * dst.len() as u32;
@@ -5678,7 +5972,11 @@ impl<'a> Machine<'a> {
         };
         if let Some(reach) = self
             .reach((c, w), mask, addr, (total, total))
-            .filter(|reach| self.unzeroed[reach.buffer].is_none())
+            .filter(|reach| self.unzeroed[reach.buffer].as_ref().is_none_or(|written| {
+                // Initialization belongs to one run. A follower has its own
+                // history and cannot borrow the leader's evidence.
+                self.followers.on == 0 && intervals(mask, &reach.at, total, |span| written.has(span))
+            }))
         {
             ragged(self, reach.buffer);
             if let Some(tally) = self.tally.as_deref_mut() {

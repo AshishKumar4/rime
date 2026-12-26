@@ -99,6 +99,51 @@ inductive Reachable : (ℕ → Rank) → Prop
   | start {s : ℕ → Rank} : (∀ r, (s r).at_ = 0 ∧ (s r).loops = []) → Reachable s
   | step {s s' : ℕ → Rank} : Reachable s → Step ranks agrees n S s s' → Reachable s'
 
+/-- A posted rank can be waiting on its stream (including a flag read). A
+rank with no pending event can submit independently even if all other launchers
+wait. Local work and callbacks are assumed to return. Device progress clears
+the pending events of precisely the advancing ranks. -/
+inductive Hosted : (ℕ → Rank) → (ℕ → Prop) → (ℕ → Rank) → (ℕ → Prop) → Prop
+  | submit {s : ℕ → Rank} {posted : ℕ → Prop} (r : ℕ) :
+      r < n → (s r).at_ ≠ (S r).length → ¬ posted r →
+      Hosted s posted s (fun q => posted q ∨ q = r)
+  | finish {s s' : ℕ → Rank} {posted : ℕ → Prop} :
+      Step ranks agrees n S s s' →
+      (∀ r < n, s r ≠ s' r → posted r) →
+      Hosted s posted s' (fun r => posted r ∧ s r = s' r)
+
+/-- A host transition preserves reachability of the underlying rank state. -/
+theorem hosted_reachable {s s' : ℕ → Rank} {p p' : ℕ → Prop}
+    (hs : Reachable ranks agrees n S s) (go : Hosted ranks agrees n S s p s' p') :
+    Reachable ranks agrees n S s' := by
+  cases go with
+  | submit => exact hs
+  | finish step _ => exact .step hs step
+
+/-- Any device step can either run or has an independently runnable submitter. -/
+theorem hosted_progress {s s' : ℕ → Rank} (posted : ℕ → Prop)
+    (go : Step ranks agrees n S s s') :
+    ∃ nextRank nextPosted, Hosted ranks agrees n S s posted nextRank nextPosted := by
+  by_cases ready : ∀ r < n, s r ≠ s' r → posted r
+  · exact ⟨_, _, .finish go ready⟩
+  push Not at ready
+  obtain ⟨r, hr, changes, missing⟩ := ready
+  refine ⟨_, _, .submit r hr ?_ missing⟩
+  intro done
+  have endOfRank : (S r)[(s r).at_]? = none := by simp [done]
+  cases go with
+  | @alone q x _ step =>
+    by_cases h : r = q
+    · subst q
+      simp [next, endOfRank] at step
+    · exact changes (by simp [h])
+  | meet d _ _ members _ =>
+    by_cases h : r ∈ ranks d
+    · have atEvent := (members r h).2
+      rw [endOfRank] at atEvent
+      contradiction
+    · exact changes (by simp [h])
+
 end Model
 
 /-! ## What numbers the events must have -/

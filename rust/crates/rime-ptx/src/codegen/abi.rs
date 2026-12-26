@@ -235,6 +235,8 @@ pub enum ScratchFactor {
     GridDim(u8),
     /// The product of `count` of an argument's dims from `first`: whole rows of it, each of its own.
     ArgDims { arg: u8, first: u8, count: u8 },
+    /// An argument dimension minus a constant positive offset (e.g. `offsets.len() - 1 = groups`).
+    SubArgDim { arg: u8, dim: u8, sub: u32 },
 }
 
 /// Formal contract on one kernel-declared scratch buffer view (`FormalParamRole::Scratch(idx)`).
@@ -316,6 +318,28 @@ impl FormalScratchSpec {
                     }
                     b.dims[dims].iter().product()
                 }
+                ScratchFactor::SubArgDim { arg, dim, sub } => {
+                    let b = args.get(usize::from(arg)).ok_or_else(|| {
+                        format!(
+                            "FormalScratchSpec SubArgDim arg {arg} out of range ({})",
+                            args.len()
+                        )
+                    })?;
+                    if dim >= b.rank {
+                        return Err(format!(
+                            "FormalScratchSpec SubArgDim dim {dim} >= arg {arg} rank {}",
+                            b.rank
+                        ));
+                    }
+                    b.dims[usize::from(dim)]
+                        .checked_sub(u64::from(sub))
+                        .ok_or_else(|| {
+                            format!(
+                                "FormalScratchSpec SubArgDim arg {arg} dim {dim} ({}) < sub {sub}",
+                                b.dims[usize::from(dim)]
+                            )
+                        })?
+                }
                 ScratchFactor::CeilDivArgDim { arg, dim, div } => {
                     if div == 0 {
                         return Err("FormalScratchSpec CeilDivArgDim div == 0".into());
@@ -380,6 +404,8 @@ pub enum DimConstraint {
     MulDivArgDim { arg: u8, dim: u8, mul: u16, div: u16 },
     EqRetDim { ret: u8, dim: u8 },
     AtLeast(u32),
+    /// Exact `val >= min && val % mul == 0` (e.g., grouped router `E >= G * min_per_group` with `E % G == 0`).
+    AtLeastMultipleOf { min: u32, mul: u32 },
     /// Exact `val == arg[arg].dim[dim] + add` (e.g., `offsets[G + 1]` in grouped GEMM).
     AddArgDim { arg: u8, dim: u8, add: u16 },
     /// Exact `logical(arg[arg].dim[dim])` divisible by `div` and `val == logical / div`
@@ -541,6 +567,13 @@ impl FormalKernelAbi {
                         if usize::from(arg) >= self.arg_specs.len() || count == 0 || usize::from(first) + usize::from(count) > 5 {
                             return Err(format!(
                                 "FormalKernelAbi scratch_specs[{i}] ArgDims({arg}, {first}, {count}) out of range"
+                            ));
+                        }
+                    }
+                    ScratchFactor::SubArgDim { arg, dim, .. } => {
+                        if usize::from(arg) >= self.arg_specs.len() || dim >= 5 {
+                            return Err(format!(
+                                "FormalKernelAbi scratch_specs[{i}] SubArgDim({arg}, {dim}) out of range"
                             ));
                         }
                     }
@@ -756,6 +789,11 @@ impl FormalKernelAbi {
                             return Err("DimConstraint minimum extent must be > 0".into());
                         }
                     }
+                    DimConstraint::AtLeastMultipleOf { min, mul } => {
+                        if min == 0 || mul == 0 {
+                            return Err("DimConstraint AtLeastMultipleOf min and mul must be > 0".into());
+                        }
+                    }
                     DimConstraint::AddArgDim { arg, dim, add } => {
                         if arg >= n_args || dim >= 5 || add == 0 {
                             return Err("DimConstraint::AddArgDim out of range".into());
@@ -884,6 +922,11 @@ fn encode_dim_constraint(out: &mut Vec<u8>, dc: DimConstraint) {
         DimConstraint::AtLeast(min) => {
             out.push(9);
             out.extend_from_slice(&min.to_le_bytes());
+        }
+        DimConstraint::AtLeastMultipleOf { min, mul } => {
+            out.push(17);
+            out.extend_from_slice(&min.to_le_bytes());
+            out.extend_from_slice(&mul.to_le_bytes());
         }
         DimConstraint::AddArgDim { arg, dim, add } => {
             out.push(10);
@@ -1129,6 +1172,12 @@ pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
                     ScratchFactor::ArgDims { arg, first, count } => {
                         out.extend([6, arg, first, count]);
                     }
+                    ScratchFactor::SubArgDim { arg, dim, sub } => {
+                        out.push(7);
+                        out.push(arg);
+                        out.push(dim);
+                        out.extend_from_slice(&sub.to_le_bytes());
+                    }
                 }
             }
         }
@@ -1207,6 +1256,11 @@ impl<'a> AbiCursor<'a> {
                 first: self.read_u8()?,
                 count: self.read_u8()?,
             }),
+            7 => Ok(ScratchFactor::SubArgDim {
+                arg: self.read_u8()?,
+                dim: self.read_u8()?,
+                sub: self.read_u32()?,
+            }),
             tag => Err(format!("unknown ScratchFactor tag {tag}")),
         }
     }
@@ -1273,6 +1327,10 @@ impl<'a> AbiCursor<'a> {
                 dim: self.read_u8()?,
                 div: self.read_u16()?,
                 mul: self.read_u16()?,
+            }),
+            17 => Ok(DimConstraint::AtLeastMultipleOf {
+                min: self.read_u32()?,
+                mul: self.read_u32()?,
             }),
             tag => Err(format!("unknown DimConstraint tag {tag}")),
         }
@@ -1875,6 +1933,9 @@ fn dim_rule_holds(
         DimConstraint::AnyPos => extent > 0,
         DimConstraint::Fixed(c) => extent == c,
         DimConstraint::AtLeast(min) => extent >= min as u64,
+        DimConstraint::AtLeastMultipleOf { min, mul } => {
+            extent >= min as u64 && positive_multiple(Some(extent), mul as u64)
+        }
         DimConstraint::MultipleOf(m) => positive_multiple(Some(extent), m as u64),
         DimConstraint::LogicalMultipleOf(m) => {
             positive_multiple(extent.checked_mul(pack), m as u64)
@@ -2634,6 +2695,7 @@ mod tests {
                 split_grads: false,
             },
             kv_head_major_pages: false,
+            has_spans: false,
         };
         let emitted = emit_flash_decode_split_kv_ptx(spec).expect("non-paged decode");
         assert_eq!(emitted.formal_abi.scalar_rules[9], ScalarParamRule::Fixed(0));

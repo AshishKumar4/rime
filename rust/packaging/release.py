@@ -958,6 +958,9 @@ def build_extension_binary(repo_root: Path, work_dir: Path, *, glibc: str | None
                 ["sh", str(toolchain), *cmd] if sys.platform == "linux" and toolchain.is_file() else cmd
             )
             env = {**os.environ}
+            if sys.platform == "linux" and not env.get("CARGO_TARGET_DIR"):
+                rust_home = Path(env.get("DEW_RUST_HOME") or (Path.home() / ".cache" / "dew" / "rust"))
+                env["CARGO_TARGET_DIR"] = str(rust_home / "target")
             env.setdefault("CARGO_TARGET_DIR", short_target_dir)
             env.setdefault("PYO3_PYTHON", sys.executable)
             proc = subprocess.run(full_cmd, cwd=repo_root, env=env, capture_output=True, text=True)
@@ -991,6 +994,29 @@ def build_xla_cdylib(
         raise ValueError(f"librime_xla.so cdylib is Linux-only, got {triple!r}")
     if not _TRIPLE_RE.fullmatch(triple):
         raise ValueError(f"invalid Rust target triple: {triple!r}")
+    build_script = repo_root / "tools" / "build_rust.sh"
+    if (
+        sys.platform == "linux"
+        and target_dir is None
+        and triple == default_target_triple()
+        and build_script.is_file()
+    ):
+        # Route through `tools/build_rust.sh` so `rime-xla` builds from the exact same synced
+        # `$DEW_RUST_HOME/src` and `$DEW_RUST_HOME/target` as `rime-py`, reusing all 14 shared
+        # workspace crates and prebuilt HiGHS instead of cold-compiling a second time.
+        env = {
+            **os.environ,
+            "DEW_RUST_CRATE": "rime-xla",
+            "DEW_RUST_DESTINATION": str(work_dir),
+        }
+        if glibc:
+            _parse_glibc(glibc)
+            env["DEW_RUST_GLIBC"] = glibc
+        subprocess.run(["sh", str(build_script)], cwd=repo_root, env=env, check=True)
+        built = work_dir / "librime_xla.so"
+        if not built.is_file() or built.stat().st_size == 0:
+            raise FileNotFoundError(f"built librime_xla.so missing or empty at {built}")
+        return built
     with tempfile.TemporaryDirectory(prefix="rx_", dir=work_dir) as short_target_dir:
         cargo_sub = "build"
         if glibc:
@@ -1021,8 +1047,12 @@ def build_xla_cdylib(
         env = dict(os.environ)
         if target_dir is not None:
             env["CARGO_TARGET_DIR"] = str(target_dir)
-        else:
-            env.setdefault("CARGO_TARGET_DIR", short_target_dir)
+        elif not env.get("CARGO_TARGET_DIR"):
+            # Share the node's Cargo target dir with `tools/build_rust.sh` so `rime-xla` reuses
+            # compiled `libhighs.a` and all 14 shared workspace crates instead of cold-building twice.
+            rust_home = Path(env.get("DEW_RUST_HOME") or (Path.home() / ".cache" / "dew" / "rust"))
+            env["CARGO_TARGET_DIR"] = str(rust_home / "target")
+        env.setdefault("CARGO_TARGET_DIR", short_target_dir)
         proc = subprocess.run(full_cmd, cwd=repo_root, env=env, capture_output=True, text=True)
         if proc.returncode != 0:
             raise RuntimeError(

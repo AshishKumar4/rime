@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use rime_canon::framing::to_hex;
 use rime_graph::{Access, AccessKind, Memory, Plan};
-use rime_ptx::codegen::loops::resident_threads;
+use rime_ptx::codegen::loops::Parallelism;
 use rime_xla::wire::DeviceTarget;
 
 use crate::Error;
@@ -272,12 +272,12 @@ pub(crate) fn finish(
         let refused = BTreeSet::new();
         let hosted = &hosted;
         let facts = rime_xla::loops::facts(device).map_err(|why| Error::unimplemented(why.to_string()))?;
-        let threads = resident_threads(&facts);
+        let parallel = Parallelism::of(&facts).map_err(|why| Error::internal(format!("loop target: {why:?}")))?;
         let viewable = &viewable;
         let updated = HashMap::new();
         let program = &mut local.program;
         let constants = crate::flat::constants(program);
-        let mut fuser = Fuser { program, threads, views, constants, viewable, updated, refused, hosted };
+        let mut fuser = Fuser { program, parallel, views, constants, viewable, updated, refused, hosted };
         main = fuser.frame(main);
         if !fuser.refused.is_empty() {
             let refused: Vec<String> = without.into_iter().chain(fuser.refused).collect();
@@ -325,7 +325,10 @@ impl Placer<'_> {
 
     fn workspace(&mut self, shape: &Shape) -> usize {
         let bytes = shape.bytes() as u64;
-        self.add(shape, None, Memory::Workspace { bytes, least: bytes }, Space::Device)
+        // An empty tensor needs no producer to initialize its storage. A
+        // token still has an identity for the waits between its users.
+        let memory = if bytes == 0 { Memory::Elsewhere } else { Memory::Workspace { bytes, least: bytes } };
+        self.add(shape, None, memory, Space::Device)
     }
 
     /// The memory that `value` is in.
@@ -734,7 +737,6 @@ impl Placer<'_> {
             tensor: *tensor,
             kind: AccessKind::Write { reads: false, all: true },
         }));
-        found.retain(|access| self.tensors[access.tensor].shape.bytes() > 0);
         found
     }
 

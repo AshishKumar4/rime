@@ -1,6 +1,7 @@
 --start-from=rime_ptx::codegen::legalize::isa_family_for
 --start-from=rime_ptx::codegen::legalize::dtype_supported_on
 --start-from=rime_ptx::codegen::legalize::legalize_nvidia_request_with_facts
+--start-from=rime_ptx::codegen::loops::stream_waves
 --start-from=rime_ptx::codegen::tma::validate_tma_tiled_spec
 --start-from=rime_ptx::codegen::tma::TmaTiledSpec::encode_wire
 --start-from=rime_ptx::codegen::tma::TmaTiledSpec::decode_wire

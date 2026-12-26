@@ -11,7 +11,7 @@ use crate::codegen::ir::{MmaDType, SwizzleMode, checked_align_up};
 use crate::codegen::legalize::{
     IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts, dtype_supported_on,
 };
-use rime_facts::work::{finished_parts, split_parts};
+use rime_facts::work::{finished_parts, split_parts, split_parts_at_most};
 use rime_schedule::plan::snake_band;
 
 /// Maximum ring stages bounded by the 32-bit phase mask (`%r_fpar_mask`).
@@ -811,7 +811,7 @@ fn check_gemm_scale_mode(
     }
 }
 
-fn check_gemm_grouped_caps(req: GemmPlanRequest) -> Result<(), GemmPlanError> {
+pub(crate) fn check_gemm_grouped_caps(req: GemmPlanRequest) -> Result<(), GemmPlanError> {
     if !matches!(req.kind, GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm) {
         return Ok(());
     }
@@ -1989,6 +1989,7 @@ fn derive_plan_splits_and_ctas(
     tiles_n: u32,
     k_tiles: u32,
     output_steps: u32,
+    stage_split_cap: bool,
 ) -> Result<(u32, u32), GemmPlanError> {
     let outputs = (tiles_m as u64 * tiles_n as u64).saturating_mul(req.groups as u64);
     let may_split = gemm_splits_k(req, exec_family);
@@ -1998,7 +1999,18 @@ fn derive_plan_splits_and_ctas(
     } else if pays {
         // Each group has its own share of the rows a `tgmm` sums over.
         let steps = if req.groups > 1 { (k_tiles - 1) / req.groups + 1 } else { k_tiles };
-        split_parts(outputs, steps, output_steps, 0, facts.multiprocessors / cluster_ctas)
+        let wave = facts.multiprocessors / cluster_ctas;
+        let cap_splits = stage_split_cap && req.requested_stages > 1;
+        if cap_splits {
+            let cap = if steps >= req.requested_stages {
+                (steps - 1) / (req.requested_stages - 1)
+            } else {
+                1
+            };
+            split_parts_at_most(outputs, steps, output_steps, 0, wave, cap)
+        } else {
+            split_parts(outputs, steps, output_steps, 0, wave)
+        }
     } else {
         1
     };
@@ -2301,8 +2313,8 @@ fn gemm_tile_k(
     if req.requested_tile_k > 0 || raw_bytes == 0 {
         return Ok(tile_k);
     }
-    let two_stages = GemmPlanRequest { requested_stages: 2, ..req };
-    match gemm_stages(two_stages, exec_family, facts, tile, 1, loaded, raw_bytes) {
+    let probe = GemmPlanRequest { requested_stages: 0, ..req };
+    match gemm_stages(probe, exec_family, facts, tile, 1, false, loaded, raw_bytes, 1) {
         Ok(_) => Ok(tile_k),
         Err(_) => Ok(tile_k / 2),
     }
@@ -2344,7 +2356,8 @@ fn gemm_stage_swizzle(
     }
 }
 
-/// Splits of K, blocks at work, and tile columns walked together.
+/// Splits of K, blocks at work, tile columns walked together, and whether a Blackwell CTA can take
+/// more than one TMEM turn.
 fn gemm_grid(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
@@ -2352,7 +2365,8 @@ fn gemm_grid(
     tile: (u32, u32, u32),
     cluster_ctas: u32,
     persistent: bool,
-) -> Result<(u32, u32, u32), GemmPlanError> {
+    stage_split_cap: bool,
+) -> Result<(u32, u32, u32, bool), GemmPlanError> {
     let (tile_m, tile_n, tile_k) = tile;
     let is_tgmm = req.kind.is_tgmm();
     let (out_m, out_n, red_k) =
@@ -2370,6 +2384,7 @@ fn gemm_grid(
         tiles_n,
         k_tiles,
         output_steps(req.dtype, tile_m, tile_n, tile_k),
+        stage_split_cap,
     )?;
     // Blocks take a tile each, or as many as are at work share all tiles.
     let launches = if persistent && !req.uses_clc {
@@ -2386,7 +2401,17 @@ fn gemm_grid(
         let programs = facts.multiprocessors / cluster_ctas;
         derive_planar_snake_band((tile_m, tile_n), (tiles_m, tiles_n), programs, req.gather_mode)
     };
-    Ok((splits, active_ctas, band))
+    // Per-step scaling overlaps turns across K-steps, grouped/CLC kernels walk tiles dynamically,
+    // and persistent dense kernels take turns only when total output tiles exceed launched clusters.
+    let takes_turns = req.scale_mode.is_per_step()
+        || req.kind.is_grouped()
+        || req.uses_clc
+        || (persistent
+            && (tiles_m as u64)
+                .saturating_mul(tiles_n as u64)
+                .saturating_mul(splits as u64)
+                > (active_ctas / cluster_ctas) as u64);
+    Ok((splits, active_ctas, band, takes_turns))
 }
 
 /// Bytes a stage keeps for operands staged by threads: none where TMA loads them, and grouped `tgmm` and
@@ -2479,14 +2504,14 @@ fn gemm_tmem(
     facts: NvidiaTargetFacts,
     tile_n: u32,
     tile_k: u32,
-    persistent: bool,
+    takes_turns: bool,
 ) -> Result<(u32, u32), GemmPlanError> {
     if !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
         return Ok((1, 0));
     }
     let scale_columns = block_scale_tmem_cols(req, tile_n, tile_k);
-    // A block that runs one tile, all steps of it scaled alike, has nothing to take turns with.
-    if persistent || req.scale_mode.is_per_step() || req.kind.is_grouped() {
+    // A block that runs at most one tile, all steps of it scaled alike, has nothing to take turns with.
+    if takes_turns {
         derive_blackwell_tmem_turns_with_scales(tile_n, scale_columns, facts.max_tmem_columns)
     } else {
         if tile_n == 0 || tile_n > 256 || !tile_n.is_multiple_of(8) {
@@ -2504,10 +2529,66 @@ fn gemm_tmem(
     }
 }
 
-/// The ring of a block: its stages, bytes from one to the next, and shared memory with its trailer
-/// (`gemm_stage_budget_bounded`), each stage `ring_stage_bytes`. `cp.async` rings (`!uses_mbarrier`)
-/// are bounded by `CP_ASYNC_PENDING + 1` so `cp.async.wait_group (stages - 1)` stays legal; mbarrier
-/// TMA rings use up to `GEMM_MAX_STAGES`.
+const fn is_packed_raw(raw: RawOperand) -> bool {
+    matches!(raw, RawOperand::Packed { .. })
+}
+
+const fn gemm_uses_mbarrier(exec_family: NvidiaIsaFamily, loaded: GemmRows) -> bool {
+    matches!(
+        exec_family,
+        NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
+    ) || (matches!(exec_family, NvidiaIsaFamily::BlackwellConsumerMmaTma)
+        && loaded.a_tma
+        && loaded.b_tma)
+}
+
+/// Whether the CTA's staged operand ring streams across persistent tiles instead of resetting to slot 0 per tile.
+const fn ring_streams_across_tiles(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    persistent: bool,
+    uses_mbarrier: bool,
+) -> bool {
+    persistent && (uses_mbarrier || copies_beside(req, exec_family))
+}
+
+/// Maximum stages a ring that resets at stage 0 per tile can ever occupy when a packed read
+/// prologue pins `K = Fixed(req.k)` in `FormalKernelAbi`: `max(1, ceil(ceil(req.k / tile_k) / div))`
+/// (with `div = splits` on Dense Split-K, else `1`) when `tile_k > 0`, the ring does NOT stream
+/// across tiles (`!streams_across_tiles`, i.e. neither a persistent mbarrier ring nor a persistent
+/// Ampere `copies_beside` streaming `WsRing`), the kernel is not `GroupedTgmm`, and either operand
+/// is `RawOperand::Packed`, else `0` (unbounded). Applies to both auto and explicit stage requests
+/// so planning rejects unreachable stage counts instead of failing `live-buffers` at emission.
+fn pinned_ring_k_cap(
+    req: GemmPlanRequest,
+    streams_across_tiles: bool,
+    loaded: GemmRows,
+    tile_k: u32,
+    splits: u32,
+) -> u32 {
+    if tile_k == 0 || streams_across_tiles {
+        return 0;
+    }
+    let k_pinned = is_packed_raw(loaded.a_raw) || is_packed_raw(loaded.b_raw);
+    if !k_pinned || req.kind.is_tgmm() {
+        return 0;
+    }
+    let q = req.k / tile_k;
+    let r = req.k % tile_k;
+    let kt = if r > 0 { q + 1 } else { q };
+    let div = if matches!(req.kind, GemmKernelKind::Dense) && splits > 1 {
+        splits
+    } else {
+        1
+    };
+    let sq = kt / div;
+    let sr = kt % div;
+    let steps = if sr > 0 { sq + 1 } else { sq };
+    if steps == 0 { 1 } else { steps }
+}
+
+/// The ring of a block: its stages (up to `max_stages`), bytes from one to the next, and shared
+/// memory with its trailer (`gemm_stage_budget_bounded`), each stage `ring_stage_bytes`.
 #[allow(clippy::too_many_arguments, clippy::implicit_saturating_sub)]
 fn gemm_ring(
     req: GemmPlanRequest,
@@ -2518,22 +2599,13 @@ fn gemm_ring(
     tile_k: u32,
     cta_group: u32,
     warpgroups: u32,
+    persistent: bool,
     loaded: GemmRows,
     extra: u32,
     requested_stages: u32,
+    max_stages: u32,
 ) -> Result<(u32, u32, u32), GemmPlanError> {
     let raw_stage = ring_stage_bytes(req, exec_family, tile_m, tile_n, tile_k, cta_group, loaded, extra)?;
-    let uses_mbarrier = matches!(
-        exec_family,
-        NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
-    ) || (matches!(exec_family, NvidiaIsaFamily::BlackwellConsumerMmaTma)
-        && loaded.a_tma
-        && loaded.b_tma);
-    let max_stages = if uses_mbarrier {
-        GEMM_MAX_STAGES
-    } else {
-        crate::codegen::prefetch::CP_ASYNC_PENDING + 1
-    };
     // On Hopper/Blackwell dense/grouped kernels without an explicit stage request, derive the
     // epilogue SMEM reserve from the eligible epilogue helper itself (zero when the shape/dtype
     // cannot use it) whenever >= 4 mainloop stages still fit.
@@ -2566,7 +2638,7 @@ fn gemm_ring(
                         tile_n,
                         avail,
                         loaded.a_tma || loaded.b_tma,
-                        req.persistent,
+                        persistent,
                     );
                     if atom > 0 { bytes } else { 0 }
                 } else {
@@ -2616,15 +2688,17 @@ fn ring_stage_bytes(
 }
 
 /// Stages, bytes from one to the next, and shared memory of a block, with `raw_bytes` in each stage beside the operands.
-#[allow(clippy::question_mark)]
+#[allow(clippy::question_mark, clippy::too_many_arguments)]
 fn gemm_stages(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
     facts: NvidiaTargetFacts,
     tile: (u32, u32, u32, u32),
     warpgroups: u32,
+    persistent: bool,
     loaded: GemmRows,
     raw_bytes: u32,
+    splits: u32,
 ) -> Result<(u32, u32, u32), GemmPlanError> {
     let (tile_m, tile_n, tile_k, cta_group) = tile;
     let uses_tma = loaded.a_tma;
@@ -2633,19 +2707,35 @@ fn gemm_stages(
         Some(v) => v,
         None => return Err(GemmPlanError::SmemBudgetExceeded),
     };
+    if tile_k == 0 {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    let uses_mbarrier = gemm_uses_mbarrier(exec_family, loaded);
+    let streams_across_tiles =
+        ring_streams_across_tiles(req, exec_family, persistent, uses_mbarrier);
+    let base_max_stages = if uses_mbarrier {
+        GEMM_MAX_STAGES
+    } else {
+        crate::codegen::prefetch::CP_ASYNC_PENDING + 1
+    };
+    let k_cap = pinned_ring_k_cap(req, streams_across_tiles, loaded, tile_k, splits);
+    let max_stages = if k_cap > 0 && k_cap < base_max_stages {
+        k_cap
+    } else {
+        base_max_stages
+    };
     // A `tgmm` whose threads all multiply each step also wait for each step's loads, its issuer among them, so a second
-    // stage would sit idle; Blackwell's and Hopper's roles run its ring ahead.
-    let requested_stages = if req.kind.is_tgmm()
-        && !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma)
-        && req.requested_stages == 0
+    // stage would sit idle; Blackwell's and Hopper's roles run its ring ahead. Likewise, a packed read prologue whose
+    // ABI fixes K to a single K-tile on a per-tile-resetting ring only ever occupies 1 stage.
+    let requested_stages = if req.requested_stages == 0
+        && (k_cap == 1
+            || (req.kind.is_tgmm()
+                && !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma)))
     {
         1
     } else {
         req.requested_stages
     };
-    if tile_k == 0 {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
-    }
     let (stages, stage_bytes, smem_bytes) = gemm_ring(
         req,
         exec_family,
@@ -2655,9 +2745,11 @@ fn gemm_stages(
         tile_k,
         cta_group,
         warpgroups,
+        persistent,
         loaded,
         extra_bytes,
         requested_stages,
+        max_stages,
     )?;
     let summary_bytes = linear_ce_summary_scratch_bytes(req.kind, exec_family, tile_m)?;
     if summary_bytes > facts.max_smem_bytes {
@@ -2873,10 +2965,35 @@ fn plan_gemm_rows(
     let tile = (tile_m, tile_n, tile_k, cta_group);
     let (swizzle, loaded, raw_bytes) = gemm_lay_rows(req, exec_family, rows, tile)?;
     let threads_per_block = gemm_threads(req, exec_family, facts, warpgroups, loaded.a_tma)?;
+    if tile_k == 0 {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    let uses_mbarrier = gemm_uses_mbarrier(exec_family, loaded);
+    let streams = ring_streams_across_tiles(req, exec_family, persistent, uses_mbarrier);
+    let packed = is_packed_raw(loaded.a_raw) || is_packed_raw(loaded.b_raw);
+    let stage_split_cap = !streams && packed && req.kind.is_dense();
+    let (splits, active_ctas, grid_block_n, takes_turns) = gemm_grid(
+        req,
+        exec_family,
+        facts,
+        (tile_m, tile_n, tile_k),
+        cluster_ctas,
+        persistent,
+        stage_split_cap,
+    )?;
     let (tmem_turns, tmem_columns) =
-        gemm_tmem(req, exec_family, facts, tile_n, tile_k, persistent)?;
-    let (stages, stage_stride_bytes, base_smem) =
-        gemm_stages(req, exec_family, facts, tile, warpgroups, loaded, raw_bytes)?;
+        gemm_tmem(req, exec_family, facts, tile_n, tile_k, takes_turns)?;
+    let (stages, stage_stride_bytes, base_smem) = gemm_stages(
+        req,
+        exec_family,
+        facts,
+        tile,
+        warpgroups,
+        persistent,
+        loaded,
+        raw_bytes,
+        splits,
+    )?;
     let ep_slack = hopper_epilogue_slack_smem(facts.max_smem_bytes, base_smem);
     let (_, _, hop_ep) = hopper_epilogue_tma_box(
         req,
@@ -2891,8 +3008,6 @@ fn plan_gemm_rows(
         blackwell_epilogue_smem_bytes(req, exec_family, tile_m, tile_n, cta_group, ep_slack);
     let ep_smem = if hop_ep > 0 { hop_ep } else { bw_ep };
     let smem_bytes = base_smem + ep_smem;
-    let (splits, active_ctas, grid_block_n) =
-        gemm_grid(req, exec_family, facts, (tile_m, tile_n, tile_k), cluster_ctas, persistent)?;
 
     Ok(GemmLaunchPlan {
         family: facts.family,
