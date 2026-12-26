@@ -3598,12 +3598,48 @@ mod tests {
             "non-affine Any-k selection shifted to 0 must pass AbiWide audit_protocol"
         );
 
-        // 6. Narrow `ld.param.u8` of an `EqArgDim` scalar tied to `Fixed(256)` loads `0` (not 256):
-        //    guarding the CTA-17 OOB reduction by `setp.eq.u32 %p1, %r1, 0;` MUST remain reachable
-        //    and fail in both concrete and `AbiWide` audits (and likewise for dynamic `AnyPos`).
-        for (name, dim1_rule) in [
-            ("red_selp_param_u8_fixed256_oob", DimConstraint::Fixed(256)),
-            ("red_selp_param_u8_anypos_oob", DimConstraint::AnyPos),
+        // 6. Narrow scalar (`ld.param.u8`) and vector (`ld.param.v4.u8`) loads of an `EqArgDim`
+        //    parameter tied to `Fixed(256)` (and dynamic `AnyPos`): byte 0 is `0`, byte 1 is `1`,
+        //    and vector loads must update every destination lane rather than leaving stale values.
+        for (name, dim1_rule, load_insts) in [
+            (
+                "red_selp_param_u8_fixed256_oob",
+                DimConstraint::Fixed(256),
+                &["ld.param.u8 %r1, [p_n];", "setp.eq.u32 %p1, %r1, 0;"][..],
+            ),
+            (
+                "red_selp_param_u8_anypos_oob",
+                DimConstraint::AnyPos,
+                &[
+                    "ld.param.u32 %r2, [p_n];",
+                    "mov.u32 %r3, 0;",
+                    "setp.lt.u32 %p2, %r3, %r2;",
+                    "@!%p2 bra L_U8_SKIP;",
+                    "ld.param.u8 %r1, [p_n];",
+                    "sub.u32 %r1, %r1, %r3;",
+                    "setp.eq.u32 %p1, %r1, 0;",
+                    "@%p1 red.global.add.f32 [%rd1], %f0;",
+                    "L_U8_SKIP:",
+                ][..],
+            ),
+            (
+                "red_selp_param_v4_u8_fixed256_oob",
+                DimConstraint::Fixed(256),
+                &[
+                    "mov.u32 %r1, 0;",
+                    "ld.param.v4.u8 {%r2, %r1, %r3, %r4}, [p_n];",
+                    "setp.eq.u32 %p1, %r1, 1;",
+                ][..],
+            ),
+            (
+                "red_selp_param_v4_u8_anypos_oob",
+                DimConstraint::AnyPos,
+                &[
+                    "mov.u32 %r1, 0;",
+                    "ld.param.v4.u8 {%r2, %r1, %r3, %r4}, [p_n];",
+                    "setp.eq.u32 %p1, %r1, 1;",
+                ][..],
+            ),
         ] {
             let mut abi_u8 = abi_selp.clone();
             abi_u8.arg_specs[0].rank = Some(2);
@@ -3612,41 +3648,42 @@ mod tests {
             abi_u8.scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 1 });
             let mut u8_params = selp_kernel.params.clone();
             u8_params.push(PtxParam { name: "p_n".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+            let mut body = vec![
+                "ld.param.u64 %rd0, [in];".to_string(),
+                "ld.param.u64 %rd1, [scratch];".to_string(),
+                "ld.param.u64 %rd2, [out];".to_string(),
+                "mov.f32 %f0, 0f3F800000;".to_string(),
+                "mov.u32 %r0, %ctaid.x;".to_string(),
+                "setp.eq.u32 %p0, %r0, 17;".to_string(),
+                "selp.b64 %rd3, 4, 0, %p0;".to_string(),
+                "add.u64 %rd1, %rd1, %rd3;".to_string(),
+            ];
+            body.extend(load_insts.iter().map(|s| (*s).to_string()));
+            if !load_insts.iter().any(|s| s.contains("red.global")) {
+                body.push("@%p1 red.global.add.f32 [%rd1], %f0;".to_string());
+            }
+            body.push("ret;".to_string());
             let u8_kernel = PtxKernel {
                 name: name.into(),
                 params: u8_params,
                 reg_decls: vec![
-                    PtxRegDecl::named(PtxType::Pred, &["%p0", "%p1"]),
-                    PtxRegDecl::named(PtxType::U32, &["%r0", "%r1"]),
+                    PtxRegDecl::named(PtxType::Pred, &["%p0", "%p1", "%p2"]),
+                    PtxRegDecl::named(PtxType::U32, &["%r0", "%r1", "%r2", "%r3", "%r4"]),
                     PtxRegDecl::named(PtxType::U64, &["%rd0", "%rd1", "%rd2", "%rd3"]),
                     PtxRegDecl::named(PtxType::F32, &["%f0"]),
                 ],
-                body: vec![
-                    "ld.param.u64 %rd0, [in];".to_string(),
-                    "ld.param.u64 %rd1, [scratch];".to_string(),
-                    "ld.param.u64 %rd2, [out];".to_string(),
-                    "ld.param.u8 %r1, [p_n];".to_string(),
-                    "mov.f32 %f0, 0f3F800000;".to_string(),
-                    "mov.u32 %r0, %ctaid.x;".to_string(),
-                    "setp.eq.u32 %p0, %r0, 17;".to_string(),
-                    "selp.b64 %rd3, 4, 0, %p0;".to_string(),
-                    "add.u64 %rd1, %rd1, %rd3;".to_string(),
-                    "setp.eq.u32 %p1, %r1, 0;".to_string(),
-                    "@%p1 red.global.add.f32 [%rd1], %f0;".to_string(),
-                    "ret;".to_string(),
-                ]
-                .into(),
+                body: body.into(),
                 ..selp_kernel.clone()
             };
             let args_2d =
                 [BufferContract { dtype: BufferDType::F32, rank: 2, dims: [2, 256, 0, 0, 0] }];
             assert!(
                 verify_launch_scratch_coverage(&u8_kernel, &abi_u8, TargetSm::Sm90a, &args_2d, &rets, &[]).is_err(),
-                "{name}: narrow ld.param.u8==0 guard over OOB reduction MUST remain reachable in concrete check"
+                "{name}: narrow/vector ld.param guard over OOB reduction MUST remain reachable in concrete check"
             );
             assert!(
                 audit_protocol(&u8_kernel, &abi_u8, facts(TargetSm::Sm90a), 0).is_err(),
-                "{name}: narrow ld.param.u8==0 guard over OOB reduction MUST remain reachable in audit_protocol"
+                "{name}: narrow/vector ld.param guard over OOB reduction MUST remain reachable in audit_protocol"
             );
         }
     }

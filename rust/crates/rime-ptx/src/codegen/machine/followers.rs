@@ -254,9 +254,19 @@ impl<'a> Followers<'a> {
         known != 0 && mask & !known != 0
     }
 
-    /// The lanes of `mask` loaded parameter `index` as `ty` into `reg`.
-    pub(super) fn load_param(&mut self, warp: usize, reg: u32, mask: u32, index: usize, ty: crate::codegen::ir::PtxType) {
-        let word = |run: &Run<'_>| run.launch.param_typed(index, ty).unwrap_or(0);
+    /// The lanes of `mask` loaded element `elem` of parameter `index` at `offset` as `ty` into `reg`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_param(
+        &mut self,
+        warp: usize,
+        reg: u32,
+        mask: u32,
+        index: usize,
+        ty: crate::codegen::ir::PtxType,
+        offset: i32,
+        elem: usize,
+    ) {
+        let word = |run: &Run<'_>| run.launch.param_elem(index, ty, offset, elem).unwrap_or(0);
         let ours = word(&self.lead);
         for (new, run) in self.new.iter_mut().zip(&self.runs) {
             *new = word(run).wrapping_sub(ours);

@@ -23,7 +23,8 @@ use std::ops::Range;
 
 use super::{Constant, Launch, Op, ParamValue, Program, reg_of, special_value};
 use crate::codegen::abi::{
-    DimConstraint, FormalKernelAbi, FormalScratchSpec, GridDimRule, ScalarParamRule, ScratchFactor,
+    DimConstraint, FormalKernelAbi, FormalParamRole, FormalScratchSpec, GridDimRule,
+    ScalarParamRule, ScratchFactor,
 };
 use crate::codegen::inst::{PtxInst, ScalarOp, Space, SpecialReg};
 use crate::codegen::machine::values::eval_scalar;
@@ -540,25 +541,32 @@ fn eval_data_op(
             regs[*dst as usize] = eval_sym_scalar(*sop, &op.srcs, regs, max_idx);
         }
         PtxInst::Load { space: Space::Param, ty, dst, addr } => {
-            regs[dst[0] as usize] = match regs[reg_of(&addr.base) as usize] {
-                Sym::Param(idx) if addr.offset == 0 => match launch.params.get(idx).map(|(_, v)| v) {
-                    Some(ParamValue::Buffer { buffer, offset }) if ty.bytes() == 8 => Sym::Affine {
-                        buf: Some(*buffer),
-                        base: i128::from(*offset),
-                        coeff: [0, 0, 0, 0],
-                    },
-                    Some(ParamValue::Word(w)) => {
-                        if fixed_params.is_none_or(|fp| fp.get(idx) == Some(&true)) {
-                            super::truncate_param_word(*w, *ty)
-                                .map_or(Sym::Unknown, Sym::const_u64)
-                        } else {
-                            Sym::Unknown
+            let base = regs[reg_of(&addr.base) as usize].clone();
+            for &d in dst {
+                regs[d as usize] = Sym::Unknown;
+            }
+            if let Sym::Param(idx) = base {
+                match launch.params.get(idx).map(|(_, v)| v) {
+                    Some(ParamValue::Buffer { buffer, offset })
+                        if dst.len() == 1 && addr.offset == 0 && ty.bytes() == 8 =>
+                    {
+                        regs[dst[0] as usize] = Sym::Affine {
+                            buf: Some(*buffer),
+                            base: i128::from(*offset),
+                            coeff: [0, 0, 0, 0],
+                        };
+                    }
+                    Some(ParamValue::Word(w))
+                        if fixed_params.is_none_or(|fp| fp.get(idx) == Some(&true)) =>
+                    {
+                        for (elem, &d) in dst.iter().enumerate() {
+                            regs[d as usize] = super::extract_param_elem(*w, *ty, addr.offset, elem)
+                                .map_or(Sym::Unknown, Sym::const_u64);
                         }
                     }
-                    _ => Sym::Unknown,
-                },
-                _ => Sym::Unknown,
-            };
+                    _ => {}
+                }
+            }
         }
         PtxInst::Pack { dst, srcs } => {
             let bits = 32 / srcs.len() as u32;
@@ -4713,95 +4721,102 @@ pub(crate) fn verify_reduction_bounds_sound(
                     PtxInst::Scalar { op: sop, dst, .. } => {
                         s.eval_scalar(*sop, *dst, &op.srcs, &is_const_bits, &is_wide_reg)
                     }
-                    PtxInst::Load { space: Space::Param, ty, dst, addr, .. } => {
-                        let loaded = if dst.len() == 1 {
-                            match s.regs[reg_of(&addr.base) as usize] {
-                                AbsVal::Param(idx) if addr.offset == 0 => {
-                                    match launch.params.get(idx).map(|(_, v)| v) {
-                                        Some(ParamValue::Buffer { buffer, offset })
-                                            if ty.bytes() == 8 =>
+                    PtxInst::Load { space: Space::Param, ty, dst, addr } => {
+                        let base_val = s.regs[reg_of(&addr.base) as usize].clone();
+                        let mut loaded = vec![AbsVal::Top; dst.len()];
+                        if let AbsVal::Param(idx) = base_val {
+                            match launch.params.get(idx).map(|(_, v)| v) {
+                                Some(ParamValue::Buffer { buffer, offset })
+                                    if dst.len() == 1 && addr.offset == 0 && ty.bytes() == 8 =>
+                                {
+                                    loaded[0] = AbsVal::Ptr {
+                                        buf: *buffer,
+                                        lo: u128::from(*offset),
+                                        hi: u128::from(*offset),
+                                        align: pow2_align(*offset),
+                                        linear: None,
+                                        sym: Some((
+                                            Vec::new(),
+                                            u128::from(*offset),
+                                            u128::from(*offset),
+                                        )),
+                                    };
+                                }
+                                Some(ParamValue::Word(w)) => {
+                                    let is_fixed = fixed_params
+                                        .is_none_or(|fp| fp.get(idx).copied().unwrap_or(false));
+                                    for (elem, slot) in loaded.iter_mut().enumerate() {
+                                        *slot = if is_fixed {
+                                            super::extract_param_elem(*w, *ty, addr.offset, elem)
+                                                .map_or(AbsVal::Top, |val| AbsVal::Int {
+                                                    lo: u128::from(val),
+                                                    hi: u128::from(val),
+                                                    align: pow2_align(val),
+                                                })
+                                        } else if let Some(rule) = abi.scalar_rules.get(idx).copied()
+                                            && let Some(sp) = canon_scalar_rule(abi, rule)
                                         {
-                                            AbsVal::Ptr {
-                                                buf: *buffer,
-                                                lo: u128::from(*offset),
-                                                hi: u128::from(*offset),
-                                                align: pow2_align(*offset),
-                                                linear: None,
-                                                sym: Some((
-                                                    Vec::new(),
-                                                    u128::from(*offset),
-                                                    u128::from(*offset),
-                                                )),
-                                            }
-                                        }
-                                        Some(ParamValue::Word(w)) => {
-                                            let is_fixed = fixed_params
-                                                .is_none_or(|fp| fp.get(idx).copied().unwrap_or(false));
-                                            if is_fixed {
-                                                super::truncate_param_word(*w, *ty).map_or(
-                                                    AbsVal::Top,
-                                                    |val| AbsVal::Int {
-                                                        lo: u128::from(val),
-                                                        hi: u128::from(val),
-                                                        align: pow2_align(val),
-                                                    },
+                                            if sp.atoms.is_empty() {
+                                                super::extract_param_elem(
+                                                    sp.scale,
+                                                    *ty,
+                                                    addr.offset,
+                                                    elem,
                                                 )
-                                            } else if let Some(rule) = abi.scalar_rules.get(idx).copied()
-                                                && let Some(sp) = canon_scalar_rule(abi, rule)
-                                            {
-                                                if sp.atoms.is_empty() {
-                                                    super::truncate_param_word(sp.scale, *ty)
-                                                        .map_or(AbsVal::Top, |val| AbsVal::Int {
-                                                            lo: u128::from(val),
-                                                            hi: u128::from(val),
-                                                            align: pow2_align(val),
-                                                        })
-                                                } else {
-                                                    let role_bytes = match abi.param_roles.get(idx).copied() {
-                                                        Some(FormalParamRole::ScalarU32 | FormalParamRole::ScalarF32) => {
-                                                            Some(4u32)
-                                                        }
-                                                        Some(FormalParamRole::ScalarU64 | FormalParamRole::ScalarF64) => {
-                                                            Some(8u32)
-                                                        }
-                                                        _ => None,
-                                                    };
-                                                    // Retain symbolic ABI extent only when the load
-                                                    // width is lossless for the parameter's ABI type.
-                                                    if role_bytes.is_some_and(|rb| ty.bytes() >= rb)
-                                                        && ty.bytes() <= 8
-                                                    {
-                                                        AbsVal::Sym(sp, role_bytes == Some(4))
-                                                    } else {
-                                                        super::truncate_param_word(u64::MAX, *ty)
-                                                            .map_or(AbsVal::Top, |max_v| AbsVal::Int {
-                                                                lo: 0,
-                                                                hi: u128::from(max_v),
-                                                                align: 1,
-                                                            })
-                                                    }
-                                                }
+                                                .map_or(AbsVal::Top, |val| AbsVal::Int {
+                                                    lo: u128::from(val),
+                                                    hi: u128::from(val),
+                                                    align: pow2_align(val),
+                                                })
                                             } else {
-                                                // Unconstrained `ScalarParamRule::Any` (or dynamic
-                                                // scalar not tied to a scratch dimension): must stay
-                                                // Top so arbitrary values like k==17 are explored.
-                                                AbsVal::Top
+                                                let role_bytes = match abi.param_roles.get(idx).copied() {
+                                                    Some(FormalParamRole::ScalarU32 | FormalParamRole::ScalarF32) => {
+                                                        Some(4u32)
+                                                    }
+                                                    Some(FormalParamRole::ScalarU64 | FormalParamRole::ScalarF64) => {
+                                                        Some(8u32)
+                                                    }
+                                                    _ => None,
+                                                };
+                                                // Retain symbolic ABI extent only for a single
+                                                // offset-0 load wide enough for the parameter role.
+                                                if dst.len() == 1
+                                                    && addr.offset == 0
+                                                    && role_bytes.is_some_and(|rb| ty.bytes() >= rb)
+                                                    && ty.bytes() <= 8
+                                                {
+                                                    AbsVal::Sym(sp, role_bytes == Some(4))
+                                                } else {
+                                                    super::extract_param_elem(
+                                                        u64::MAX,
+                                                        *ty,
+                                                        addr.offset,
+                                                        elem,
+                                                    )
+                                                    .map_or(AbsVal::Top, |max_v| AbsVal::Int {
+                                                        lo: 0,
+                                                        hi: u128::from(max_v),
+                                                        align: 1,
+                                                    })
+                                                }
                                             }
-                                        }
-                                        _ => AbsVal::Top,
+                                        } else {
+                                            // Unconstrained `ScalarParamRule::Any` (or dynamic
+                                            // scalar not tied to a scratch dimension): must stay
+                                            // Top so arbitrary values like k==17 are explored.
+                                            AbsVal::Top
+                                        };
                                     }
                                 }
-                                _ => AbsVal::Top,
+                                _ => {}
                             }
-                        } else {
-                            AbsVal::Top
-                        };
+                        }
                         for &d in &op.defs {
                             s.invalidate(d);
                             s.regs[d as usize] = AbsVal::Top;
                         }
-                        if dst.len() == 1 {
-                            s.regs[dst[0] as usize] = loaded;
+                        for (&d, val) in dst.iter().zip(loaded) {
+                            s.regs[d as usize] = val;
                         }
                     }
                     _ => {
