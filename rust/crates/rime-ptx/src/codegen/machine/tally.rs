@@ -217,7 +217,7 @@ impl Tally {
     fn tensor_transfer(&mut self, param: usize, coords: &[i64], box_bytes: u64, how: Global) -> Result<(), String> {
         self.work.shared_bytes += box_bytes;
         let map = self.maps.get(&param).ok_or_else(|| format!("parameter {param} is no tensor map the launch knows"))?;
-        let map = map.clone();
+        let map = *map;
         // The row's elements within the innermost dimension.
         let first = coords[0].max(0);
         let last = (coords[0] + i64::from(map.boxes[0])).min(map.dims[0] as i64);

@@ -1105,17 +1105,17 @@ fn build_syrk_mma_sync(
 // =================================================================================================
 
 /// Complete specification for Stage 5.4 single-TMA shared-`X` multi-output GEMM (`rime.chained_gemm`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainedGemmSpec {
     pub target_sm: TargetSm,
     pub dtype: MmaDType,
     pub output_dtype: GemmOutputDType,
-    /// Number of parallel weight/output projections (`2` for Gate+Up, `3` for QKV).
+    /// Number of parallel weight/output projections (`num_outputs >= 2`, bounded by TMEM/SMEM/register capacity).
     pub num_outputs: u8,
     pub m: u32,
     pub k: u32,
-    /// Leading output widths (`n_dims[0] >= n_dims[p]` for `p < num_outputs`; unused slots 0).
-    pub n_dims: [u32; 3],
+    /// Output widths (`n_dims.len() == num_outputs`, each positive, arbitrary ordering).
+    pub n_dims: Vec<u32>,
     pub has_bias: bool,
     pub uses_pdl: bool,
 }
@@ -1123,18 +1123,18 @@ pub struct ChainedGemmSpec {
 /// Emits shared-`X` multi-output QKV / Gate+Up GEMM (`rime.chained_gemm`) across `sm_80`..`sm_120a`.
 pub fn emit_chained_gemm_ptx(spec: ChainedGemmSpec) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(GemmPlanError::Legalize)?;
-    emit_chained_gemm_ptx_with_facts(spec, facts)
+    emit_chained_gemm_ptx_with_facts(&spec, facts)
 }
 
 /// Plans shared-`X` multi-output GEMM under explicit [`NvidiaTargetFacts`] without emitting PTX
 /// or running `audit_protocol`.
 pub fn plan_chained_gemm_with_facts(
-    spec: ChainedGemmSpec,
+    spec: &ChainedGemmSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
     let p_cnt = usize::from(spec.num_outputs);
     if facts.target_sm != spec.target_sm
-        || !(2..=3).contains(&p_cnt)
+        || p_cnt < 2
         || spec.dtype.is_block_scaled_fp4()
         || !matches!(
             spec.output_dtype,
@@ -1143,19 +1143,35 @@ pub fn plan_chained_gemm_with_facts(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    if spec.m == 0 || spec.k == 0 || spec.n_dims[0] == 0 {
+    if spec.m == 0 || spec.k == 0 || spec.n_dims.len() != p_cnt || spec.n_dims.iter().any(|&n| n == 0) {
         return Err(GemmPlanError::InvalidDimensions.into());
     }
-    for p in 0..p_cnt {
-        if spec.n_dims[p] == 0 || spec.n_dims[p] > spec.n_dims[0] {
-            return Err(GemmPlanError::InvalidDimensions.into());
-        }
-    }
-    // Derive base tile/swizzle/K via `derive_gemm_plan`, sizing N-tile so all `P` accumulators
-    // fit cleanly in TMEM (Blackwell `P * tile_n <= 512`) or registers (Hopper/Ampere/SM120 `tile_n = 64`).
+    let widest_idx = (0..p_cnt)
+        .max_by_key(|&p| spec.n_dims[p])
+        .ok_or(GemmPlanError::InvalidDimensions)?;
+    let max_n = spec.n_dims[widest_idx];
+
+    // Derive tile/swizzle/K via `derive_gemm_plan`, sizing N-tile so all `P` accumulators
+    // fit cleanly in TMEM (Blackwell `P * tile_n <= max_tmem_columns`) or registers (Hopper/MMA-sync).
     let is_blackwell_dc = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
     let tile_m_req = if is_blackwell_dc && spec.m >= 128 { 128 } else { 64 };
-    let tile_n_req = if is_blackwell_dc && spec.n_dims[0] >= 128 { 128 } else { 64 };
+    let tile_n_req = if is_blackwell_dc {
+        if max_n >= 128 && (p_cnt as u32) * 128 <= facts.max_tmem_columns {
+            128
+        } else if (p_cnt as u32) * 64 <= facts.max_tmem_columns {
+            64
+        } else if (p_cnt as u32) * 32 <= facts.max_tmem_columns {
+            32
+        } else {
+            return Err(GemmPlanError::TmemBudgetExceeded.into());
+        }
+    } else if (p_cnt as u32) * 32 <= 192 {
+        64
+    } else if (p_cnt as u32) * 16 <= 192 {
+        32
+    } else {
+        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
+    };
     let base_req = GemmPlanRequest {
         kind: GemmKernelKind::Dense,
         dtype: spec.dtype,
@@ -1164,7 +1180,7 @@ pub fn plan_chained_gemm_with_facts(
         scale_mode: GemmScaleMode::None,
         gather_mode: GemmGatherMode::None,
         m: spec.m,
-        n: spec.n_dims[0],
+        n: max_n,
         k: spec.k,
         groups: 1,
         accumulate: false,
@@ -1335,7 +1351,7 @@ pub fn plan_chained_gemm_with_facts(
     ret_specs, scratch_specs: Vec::new(), allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
     required_cluster: [1, 1, 1],
     grid_rules: [
-        GridDimRule::CeilDivArgDim { arg: 1, dim: 0, div: plan.tile_n, mul: 1 },
+        GridDimRule::CeilDivArgDim { arg: (1 + widest_idx) as u8, dim: 0, div: plan.tile_n, mul: 1 },
         GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: plan.tile_m, mul: 1 },
         GridDimRule::Fixed(1),
     ],
@@ -1360,7 +1376,7 @@ pub fn plan_chained_gemm_with_facts(
 
 /// Emits shared-`X` multi-output GEMM under explicit [`NvidiaTargetFacts`].
 pub fn emit_chained_gemm_ptx_with_facts(
-    spec: ChainedGemmSpec,
+    spec: &ChainedGemmSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<GemmPlanError>> {
     let planned = plan_chained_gemm_with_facts(spec, facts)?;
@@ -1389,7 +1405,7 @@ pub fn emit_chained_gemm_ptx_with_facts(
 }
 
 fn build_chained_blackwell(
-    spec: ChainedGemmSpec,
+    spec: &ChainedGemmSpec,
     plan: GemmLaunchPlan,
     kernel_name: String,
     params: Vec<PtxParam>,
@@ -1416,9 +1432,10 @@ fn build_chained_blackwell(
     let k_subtiles = (tile_k / k_unit).max(1);
     let k_sub_stride_bytes = spec.dtype.checked_tile_bytes(k_unit).unwrap_or(16);
     let atom_bytes = stage_atom_bytes(spec.dtype, plan.swizzle, tile_k);
+    let n_regs: Vec<String> = (0..p_cnt).map(|p| format!("%r_N{p}")).collect();
     let mut operands = vec![("%r_arow", "%r_M", tile_m, 0)];
-    for (p, columns) in ["%r_N0", "%r_N1", "%r_N2"].into_iter().enumerate().take(p_cnt) {
-        operands.push(("%r_bcol", columns, tile_n, a_bytes + (p as u32) * b_bytes));
+    for (p, columns) in n_regs.iter().enumerate() {
+        operands.push(("%r_bcol", columns.as_str(), tile_n, a_bytes + (p as u32) * b_bytes));
     }
     let staging = Staging::of_tile(spec.dtype, plan, tx_bytes, &operands);
 
@@ -1673,12 +1690,12 @@ fn build_chained_blackwell(
 }
 
 fn build_chained_hopper(
-    spec: ChainedGemmSpec,
+    spec: &ChainedGemmSpec,
     plan: GemmLaunchPlan,
     kernel_name: String,
     params: Vec<PtxParam>,
 ) -> PtxKernel {
-    // Hopper WGMMA (`tile_m=64, tile_n=64`): single consumer warpgroup holds `P * 32 <= 96` acc regs
+    // Hopper WGMMA: consumer warpgroups hold `P * (tile_n / 2) <= 192` acc regs
     // alongside 1 producer warpgroup issuing 1 shared `X` TMA + `P` weight TMAs per stage.
     let p_cnt = usize::from(spec.num_outputs);
     let tile_m = plan.tile_m;
@@ -1703,9 +1720,10 @@ fn build_chained_hopper(
     let k_subtiles = (tile_k / wk).max(1);
     let k_sub_stride_bytes = spec.dtype.checked_tile_bytes(wk).unwrap_or(16);
     let atom_bytes = stage_atom_bytes(spec.dtype, plan.swizzle, tile_k);
+    let n_regs: Vec<String> = (0..p_cnt).map(|p| format!("%r_N{p}")).collect();
     let mut operands = vec![("%r_arow", "%r_M", tile_m, 0)];
-    for (p, columns) in ["%r_N0", "%r_N1", "%r_N2"].into_iter().enumerate().take(p_cnt) {
-        operands.push(("%r_bcol", columns, tile_n, a_bytes + (p as u32) * b_bytes));
+    for (p, columns) in n_regs.iter().enumerate() {
+        operands.push(("%r_bcol", columns.as_str(), tile_n, a_bytes + (p as u32) * b_bytes));
     }
     let staging = Staging::of_tile(spec.dtype, plan, tx_bytes, &operands);
 
@@ -1924,7 +1942,7 @@ fn build_chained_hopper(
 }
 
 fn build_chained_mma_sync(
-    spec: ChainedGemmSpec,
+    spec: &ChainedGemmSpec,
     plan: GemmLaunchPlan,
     kernel_name: String,
     params: Vec<PtxParam>,
@@ -3685,7 +3703,7 @@ mod tests {
                 num_outputs: 3,
                 m: m as u32,
                 k: k as u32,
-                n_dims: [nq as u32, nk as u32, nv as u32],
+                n_dims: vec![nq as u32, nk as u32, nv as u32],
                 has_bias: true,
                 uses_pdl: false,
             })
@@ -3946,5 +3964,96 @@ mod tests {
         )
         .unwrap();
         assert!(paired.uses_cta_group_2);
+    }
+
+    #[test]
+    fn row_20390_r15_chained_gemm_four_outputs_non_first_widest_emulated() {
+        let (m, k) = (64usize, 64usize);
+        let widths = [32usize, 64, 32, 96];
+        let mk_mat = |rows: usize, cols: usize, seed: usize| -> Vec<f32> {
+            (0..rows * cols)
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * (seed + 5) + seed) % 13) as f32 - 6.0) * 0.125)))
+                .collect()
+        };
+        let x = mk_mat(m, k, 1);
+        let ws: Vec<Vec<f32>> = widths.iter().enumerate().map(|(p, &n)| mk_mat(n, k, 2 + p)).collect();
+        let to_bf16_bytes = |v: &[f32]| -> Vec<u8> {
+            v.iter().flat_map(|&f| f32_to_bf16(f).to_le_bytes()).collect()
+        };
+        let tensor_map = |gk: &GeneratedKernel, arg: usize, buf: usize, [batches, rows, cols]: [usize; 3]| {
+            let tma = &gk.formal_abi.tma_expectations[arg];
+            let (box_cols, box_rows) = (tma.box_dim[0], tma.box_dim[1]);
+            let (rows, cols, elem_bytes) = (rows as u32, cols as u32, 2);
+            let map = if tma.rank == 3 {
+                ParamVal::Tma3d { buf, batches: batches as u32, rows, cols, box_rows, box_cols, elem_bytes }
+            } else {
+                ParamVal::Tma2d { buf, rows, cols, box_rows, box_cols, elem_bytes }
+            };
+            if gk.ptx_text.contains("ldmatrix") { ParamVal::Swizzled(Box::new(map), tma.swizzle) } else { map }
+        };
+        for target_sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a] {
+            let spec = ChainedGemmSpec {
+                target_sm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                num_outputs: 4,
+                m: m as u32,
+                k: k as u32,
+                n_dims: widths.iter().map(|&n| n as u32).collect(),
+                has_bias: false,
+                uses_pdl: false,
+            };
+            let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+            let planned = plan_chained_gemm_with_facts(&spec, facts).unwrap();
+            let lp = planned.launch_plan.unwrap();
+            let gk = emit_chained_gemm_ptx(spec).unwrap();
+            let max_n = *widths.iter().max().unwrap();
+            let gx = max_n.div_ceil(lp.tile_n as usize) as u32;
+            let gy = m.div_ceil(lp.tile_m as usize) as u32;
+            let mut params = Vec::new();
+            if gk.uses_tma {
+                params.push(("tmap_x", tensor_map(&gk, 0, 0, [1, m, k])));
+                for (p, &n) in widths.iter().enumerate() {
+                    params.push((
+                        Box::leak(format!("tmap_w{p}").into_boxed_str()),
+                        tensor_map(&gk, 1 + p, 1 + p, [1, n, k]),
+                    ));
+                }
+            } else {
+                params.push(("p_x", ParamVal::Buf(0)));
+                for p in 0..widths.len() {
+                    params.push((Box::leak(format!("p_w{p}").into_boxed_str()), ParamVal::Buf(1 + p)));
+                }
+            }
+            for p in 0..widths.len() {
+                params.push((Box::leak(format!("p_out{p}").into_boxed_str()), ParamVal::Buf(5 + p)));
+            }
+            params.push(("p_m", ParamVal::U32(m as u32)));
+            params.push(("p_k", ParamVal::U32(k as u32)));
+            for (p, &n) in widths.iter().enumerate() {
+                params.push((Box::leak(format!("p_n{p}").into_boxed_str()), ParamVal::U32(n as u32)));
+            }
+            let mut bufs = vec![to_bf16_bytes(&x)];
+            for w in &ws {
+                bufs.push(to_bf16_bytes(w));
+            }
+            for &n in &widths {
+                bufs.push(vec![0u8; m * n * 4]);
+            }
+            let res = run_ptx_grid(&gk.ptx_text, [gx, gy], gk.threads_per_block, gk.smem_bytes, &params, bufs);
+            for (p, &n) in widths.iter().enumerate() {
+                let got = read_f32s(&res.buffers[5 + p]);
+                for r in 0..m {
+                    for c in 0..n {
+                        let exp: f32 = (0..k).map(|kk| x[r * k + kk] * ws[p][c * k + kk]).sum();
+                        assert!(
+                            (got[r * n + c] - exp).abs() < 1e-2,
+                            "{target_sm:?} 4-out non-first-widest out {p} mismatch at ({r},{c}): got {} vs {exp}",
+                            got[r * n + c]
+                        );
+                    }
+                }
+            }
+        }
     }
 }

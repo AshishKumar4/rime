@@ -831,6 +831,17 @@ fn scratch_size_bound(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> Scratc
                     arg_dim(abi, &mut axes, &mut base_bytes, (arg, dim));
                 }
             }
+            ScratchFactor::SubArgDim { arg, dim, sub } => {
+                let c = abi
+                    .arg_specs
+                    .get(usize::from(arg))
+                    .and_then(|s| s.dims.get(usize::from(dim)));
+                let lb = match c {
+                    Some(DimConstraint::Fixed(v)) => i128::from(*v).saturating_sub(i128::from(sub)).max(1),
+                    _ => min_dim_lower_bound(c).saturating_sub(i128::from(sub)).max(1),
+                };
+                base_bytes = base_bytes.saturating_mul(lb);
+            }
             ScratchFactor::CeilDivArgDim { arg, dim, div } => {
                 let d = i128::from(div.max(1));
                 let c = abi
@@ -895,7 +906,9 @@ fn grows_with_operands(spec: &FormalScratchSpec) -> bool {
     for factor in spec.size_factors {
         match factor {
             ScratchFactor::One => {}
-            ScratchFactor::ArgDim { .. } | ScratchFactor::ArgDims { .. } => extents += 1,
+            ScratchFactor::ArgDim { .. }
+            | ScratchFactor::ArgDims { .. }
+            | ScratchFactor::SubArgDim { .. } => extents += 1,
             ScratchFactor::Fixed(bytes) if bytes <= 16 => widths += 1,
             _ => return false,
         }

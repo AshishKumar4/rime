@@ -339,7 +339,7 @@ fn gemm_launch_geometry(
             (65_536u32 / cta_regs.max(1), u32::MAX)
         }
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            let by_tmem = if plan.tmem_columns > 0 { 512 / plan.tmem_columns } else { u32::MAX };
+            let by_tmem = 512u32.checked_div(plan.tmem_columns).unwrap_or(u32::MAX);
             (65_536u32 / plan.threads_per_block.saturating_mul(128).max(1), by_tmem)
         }
         _ => (u32::MAX, u32::MAX),

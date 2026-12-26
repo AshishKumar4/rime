@@ -1817,4 +1817,113 @@ mod tests {
             assert_eq!(rep.replaced_nodes.len(), 3, "shared reshape+convert must stay alive for dot");
         }
     }
+
+    #[test]
+    fn row_20390_r14_batched_dot_and_global_region_ranking() {
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+
+        // 1. Batched 3D dot (`[4, 64, 128] @ [4, 128, 128]^T`) + residual add fuses into `rime.batched_gemm`.
+        {
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 128])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 128, 128])]);
+            let (_, res) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 128])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims {
+                    lhs_batch: vec![0],
+                    rhs_batch: vec![0],
+                    lhs_contract: vec![2],
+                    rhs_contract: vec![2],
+                }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::Bf16, [4, 64, 128])],
+            );
+            let (_, added) = g.push_node(
+                Op::Binary(BinaryOp::Add),
+                vec![dot[0], res[0]],
+                vec![Shape::new(Dtype::Bf16, [4, 64, 128])],
+            );
+            g.outputs = vec![added[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.batched_gemm");
+            assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("residual".into())));
+            assert_eq!(rep.operands.len(), 3);
+            assert_eq!(rep.results.len(), 1);
+            assert_eq!(rep.results[0].value, Some(added[0]));
+            assert_eq!(rep.replaced_nodes.len(), 2);
+        }
+
+        // 2. Multi-dim batched plain dot (`[2, 3, 64, 128] @ [2, 3, 96, 128]^T`) flattens batch=6 into `rime.batched_gemm`.
+        {
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [2, 3, 64, 128])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [2, 3, 96, 128])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims {
+                    lhs_batch: vec![0, 1],
+                    rhs_batch: vec![0, 1],
+                    lhs_contract: vec![3],
+                    rhs_contract: vec![3],
+                }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::Bf16, [2, 3, 64, 96])],
+            );
+            g.outputs = vec![dot[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.batched_gemm");
+            assert_eq!(rep.operands[0].composite_dims, vec![6, 64, 128]);
+            assert_eq!(rep.operands[1].composite_dims, vec![6, 96, 128]);
+            assert_eq!(rep.results[0].composite_dims, vec![6, 64, 96]);
+        }
+
+        // 3. Global variant ranking: when both prologue_a (private, saves DRAM) and prologue_b (shared,
+        //    replayed — net negative if forced with B!) plus epilogue are fusible, global ranking skips
+        //    the worse `(true, true, true)` variant and selects the strictly higher-savings `(true, false, true)`
+        //    subset instead of returning on first-match.
+        {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
+            let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [2048, 1024])]);
+            let (_, bias) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [2048])]);
+            let (_, ax) = g.push_node(Op::Unary(UnaryOp::Neg), vec![x[0]], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
+            // Shared `bw = neg(w)` escapes to graph outputs -> absorbing B prologue replays W bytes!
+            let (_, bw) = g.push_node(Op::Unary(UnaryOp::Neg), vec![w[0]], vec![Shape::new(Dtype::Bf16, [2048, 1024])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims {
+                    lhs_batch: vec![],
+                    rhs_batch: vec![],
+                    lhs_contract: vec![1],
+                    rhs_contract: vec![1],
+                }),
+                vec![ax[0], bw[0]],
+                vec![Shape::new(Dtype::Bf16, [1024, 2048])],
+            );
+            let (_, bcast) = g.push_node(
+                Op::Broadcast { dims: vec![1] },
+                vec![bias[0]],
+                vec![Shape::new(Dtype::Bf16, [1024, 2048])],
+            );
+            let (_, out) = g.push_node(
+                Op::Binary(BinaryOp::Add),
+                vec![dot[0], bcast[0]],
+                vec![Shape::new(Dtype::Bf16, [1024, 2048])],
+            );
+            g.outputs = vec![out[0], bw[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.gemm");
+            assert!(rep.attrs.iter().any(|(k, _)| k == "hook"), "epilogue must fuse");
+            assert!(
+                !rep.attrs.iter().any(|(k, _)| k == "prologue_b"),
+                "global ranking must reject replayed shared prologue_b in favor of higher-savings subset: {:?}",
+                rep.attrs
+            );
+            assert!(rep.estimated_saved_seconds > 0.0);
+        }
+    }
 }
