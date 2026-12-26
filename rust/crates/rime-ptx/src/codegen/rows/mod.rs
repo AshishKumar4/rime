@@ -3685,6 +3685,110 @@ mod tests {
             ..base
         })
         .is_err());
+
+        // 5. Full RMSNorm backward with `stat_is_inv=true` consumes `StatsOnly` forward's
+        //    `inv_rms` directly and combines direct + correction in FP32 before BF16
+        //    rounding, matching f64 reference for both default and `inverse_rounded=true`.
+        let facts = NvidiaTargetFacts::for_sm(base.target_sm).unwrap();
+        let inv_ops = RowNormOperands { stat_is_inv: true, ..Default::default() };
+        let full_spec = RowNormSpec {
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: true,
+            accurate: true,
+            ..base
+        };
+        let dy: Vec<f32> = (0..rows * cols)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 17 + 11) % 47) as f32 - 23.0) * 0.06)))
+            .collect();
+        let w: Vec<f32> = (0..cols)
+            .map(|c| bf16_to_f32(f32_to_bf16(0.75 + ((c * 7) % 13) as f32 * 0.04)))
+            .collect();
+        let res_plain_fwd = run_ptx_grid(
+            &fwd_plain.ptx_text,
+            [rows as u32, 1],
+            fwd_plain.threads_per_block,
+            fwd_plain.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_stat0", ParamVal::Buf(1)),
+                ("p_rows", ParamVal::U32(rows as u32)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+                ("p_eps", ParamVal::U32(eps.to_bits())),
+            ],
+            vec![bf16_bytes(&x), vec![0u8; rows * 4]],
+        );
+        let fwd_inv = read_f32s(&res_plain_fwd.buffers[1]);
+        for &(accurate, inverse_rounded) in &[(true, false), (false, false), (true, true)] {
+            let s = RowNormSpec { accurate, inverse_rounded, ..full_spec };
+            let bwd_inv = emit_row_norm_bwd_ptx_with_operands(s, inv_ops, facts).unwrap();
+            assert!(bwd_inv.symbol.contains("_sinv"));
+            let res_bwd_inv = run_ptx_grid(
+                &bwd_inv.ptx_text,
+                [rows as u32, 1],
+                bwd_inv.threads_per_block,
+                bwd_inv.smem_bytes,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_dy", ParamVal::Buf(1)),
+                    ("p_stat0", ParamVal::Buf(2)),
+                    ("p_w", ParamVal::Buf(3)),
+                    ("p_dx", ParamVal::Buf(4)),
+                    ("p_dw", ParamVal::Buf(5)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ],
+                vec![
+                    bf16_bytes(&x),
+                    bf16_bytes(&dy),
+                    res_plain_fwd.buffers[1].clone(),
+                    bf16_bytes(&w),
+                    vec![0u8; rows * cols * 2],
+                    vec![0u8; rows * cols * 4],
+                ],
+            );
+            let got_dx_inv = read_bf16s(&res_bwd_inv.buffers[4]);
+            let got_dw_part = read_f32s(&res_bwd_inv.buffers[5]);
+            for r in 0..rows {
+                let mut sum_sq = 0.0f64;
+                for c in 0..cols {
+                    let xv = x[r * cols + c] as f64;
+                    sum_sq += xv * xv;
+                }
+                let msq = sum_sq / (cols as f64) + (eps as f64);
+                let inv = 1.0 / msq.sqrt();
+                assert!((fwd_inv[r] as f64 - inv).abs() <= 1e-4 * inv);
+                let mut dot = 0.0f64;
+                for c in 0..cols {
+                    dot += (dy[r * cols + c] as f64) * (w[c] as f64) * (x[r * cols + c] as f64) * inv;
+                }
+                let corr = -0.5 * dot / (msq * (cols as f64));
+                for c in 0..cols {
+                    let exp_dx = (dy[r * cols + c] as f64) * (w[c] as f64) * inv
+                        + 2.0 * (x[r * cols + c] as f64) * corr;
+                    let tol = if inverse_rounded { 3e-2 } else { 1.5e-2 };
+                    assert!(
+                        (got_dx_inv[r * cols + c] as f64 - exp_dx).abs() <= tol * exp_dx.abs().max(1.0),
+                        "stat_is_inv dx[{r},{c}] (acc={accurate},ir={inverse_rounded}): got {} exp {exp_dx}",
+                        got_dx_inv[r * cols + c]
+                    );
+                    let exp_dw = (dy[r * cols + c] as f64) * (x[r * cols + c] as f64) * inv;
+                    assert!(
+                        (got_dw_part[r * cols + c] as f64 - exp_dw).abs() <= 2e-2 * exp_dw.abs().max(1.0),
+                        "stat_is_inv dw[{r},{c}] (acc={accurate},ir={inverse_rounded}): got {} exp {exp_dw}",
+                        got_dw_part[r * cols + c]
+                    );
+                }
+            }
+        }
+        // Reject invalid stat_is_inv combinations cleanly.
+        assert!(emit_row_norm_fwd_ptx_with_operands(full_spec, inv_ops, facts).is_err());
+        assert!(emit_row_norm_bwd_ptx_with_operands(
+            RowNormSpec { kind: RowNormKind::LayerNorm, ..full_spec },
+            inv_ops,
+            facts,
+        )
+        .is_err());
+        assert!(emit_row_norm_bwd_ptx_with_operands(base, inv_ops, facts).is_err());
     }
 
     #[test]

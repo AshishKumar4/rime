@@ -11,6 +11,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::Error;
+use crate::fuse::view_offset;
+use rime_xla::loops::Index;
 use crate::flat::{Copied, Counted, constant, constants, copy, counted, counted_on, rename};
 use crate::partition::Local;
 use crate::program::{Body, Node, Op, Program, Shape, Value};
@@ -118,8 +120,15 @@ fn viewed_slice(of: &Shape, sizes: &[u64]) -> bool {
     let Some(cut) = (0..of.dims.len()).rfind(|dim| sizes[*dim] != of.dims[*dim]) else {
         return true;
     };
-    let stride = of.dims[cut + 1..].iter().product::<u64>() * of.element.bytes() as u64;
-    sizes[..cut].iter().all(|size| *size == 1) && stride.is_multiple_of(rime_graph::ALIGN)
+    // The innermost dimension with a variable start has the smallest stride. Every other
+    // possible displacement is a multiple of this one. Singleton counters never move.
+    let mut indices: Vec<_> = sizes.iter().enumerate()
+        .map(|(dim, size)| if *size == 1 { Index::default() } else { Index::dim(dim) })
+        .collect();
+    let to = Index::ravel(&indices, sizes);
+    indices[cut] = indices[cut].clone().plus(&Index::constant(1));
+    let from = Index::ravel(&indices, &of.dims);
+    view_offset(&from, &to, of.element.bytes() as u64).is_some()
 }
 
 /// Writes out the loop at place `nth` of body `at`, turn by turn, if its turns take layers of one of `viewable`; and says

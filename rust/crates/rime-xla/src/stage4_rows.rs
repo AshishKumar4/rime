@@ -198,6 +198,7 @@ pub enum Stage4RowsPlan {
         gate_dtype: Option<ReductionIoDType>,
         branch_dtype: Option<ReductionIoDType>,
         has_total: bool,
+        stat_is_inv: bool,
         epilogue_hook: Option<Program>,
         cotangent: Option<Program>,
     },
@@ -603,6 +604,7 @@ impl Stage4RowsPlan {
                     gate_dtype: *gate_dtype,
                     branch_dtype: *branch_dtype,
                     has_total: *has_total,
+                    stat_is_inv: false,
                     epilogue_hook: epilogue_hook.as_ref(),
                     cotangent_hook: None,
                 },
@@ -615,6 +617,7 @@ impl Stage4RowsPlan {
                 weight_dtype,
                 gate_dtype,
                 branch_dtype,
+                stat_is_inv,
                 epilogue_hook,
                 cotangent,
                 ..
@@ -626,6 +629,7 @@ impl Stage4RowsPlan {
                     gate_dtype: *gate_dtype,
                     branch_dtype: *branch_dtype,
                     has_total: false,
+                    stat_is_inv: *stat_is_inv,
                     epilogue_hook: epilogue_hook.as_ref(),
                     cotangent_hook: cotangent.as_ref(),
                 },
@@ -722,6 +726,7 @@ impl Stage4RowsPlan {
                     gate_dtype: *gate_dtype,
                     branch_dtype: *branch_dtype,
                     has_total: *has_total,
+                    stat_is_inv: false,
                     epilogue_hook: epilogue_hook.as_ref(),
                     cotangent_hook: None,
                 },
@@ -734,6 +739,7 @@ impl Stage4RowsPlan {
                 weight_dtype,
                 gate_dtype,
                 branch_dtype,
+                stat_is_inv,
                 epilogue_hook,
                 cotangent,
                 ..
@@ -745,6 +751,7 @@ impl Stage4RowsPlan {
                     gate_dtype: *gate_dtype,
                     branch_dtype: *branch_dtype,
                     has_total: false,
+                    stat_is_inv: *stat_is_inv,
                     epilogue_hook: epilogue_hook.as_ref(),
                     cotangent_hook: cotangent.as_ref(),
                 },
@@ -826,6 +833,7 @@ impl Stage4RowsPlan {
                 backward,
                 eps_bits,
                 has_total,
+                stat_is_inv,
                 cotangent,
                 ..
             } => {
@@ -834,6 +842,9 @@ impl Stage4RowsPlan {
                 }
                 if *has_total && *backward {
                     return Err("RowNorm has_total is valid on forward only".into());
+                }
+                if *stat_is_inv && !*backward {
+                    return Err("RowNorm stat_is_inv is valid on backward only".into());
                 }
                 if cotangent.is_some() && !*backward {
                     return Err("RowNorm cotangent hook is valid on backward only".into());
@@ -994,6 +1005,7 @@ impl Stage4RowsPlan {
                 gate_dtype,
                 branch_dtype,
                 has_total,
+                stat_is_inv,
                 epilogue_hook,
                 cotangent,
             } => {
@@ -1041,7 +1053,8 @@ impl Stage4RowsPlan {
                     | (u16::from(cotangent.is_some()) << 9)
                     | (u16::from(*has_total) << 10)
                     | (u16::from(epilogue_hook.is_some()) << 11)
-                    | (u16::from(has_mixed) << 12);
+                    | (u16::from(has_mixed) << 12)
+                    | (u16::from(*stat_is_inv) << 13);
                 out.extend_from_slice(&flags.to_le_bytes());
                 push_u32(&mut out, spec.weight_period);
                 push_u32(&mut out, spec.inject_group_size);
@@ -1497,7 +1510,7 @@ impl Stage4RowsPlan {
                     v => return Err(XlaError::Wire(format!("unknown RowNormEpilogue {v}"))),
                 };
                 let flags = cur.read_u16()?;
-                if (flags >> 13) != 0 {
+                if (flags >> 14) != 0 {
                     return Err(XlaError::Wire(format!("unknown RowNorm flags {flags:#x}")));
                 }
                 let weight_period = cur.read_u32()?;
@@ -1516,6 +1529,12 @@ impl Stage4RowsPlan {
                     None
                 };
                 let has_total = (flags & (1 << 10)) != 0;
+                let stat_is_inv = (flags & (1 << 13)) != 0;
+                if stat_is_inv && !backward {
+                    return Err(XlaError::Wire(
+                        "RowNorm stat_is_inv flag set on forward plan".into(),
+                    ));
+                }
                 let epilogue_hook = if (flags & (1 << 11)) != 0 {
                     Some(decode_hook_program(&mut cur)?)
                 } else {
@@ -1568,6 +1587,7 @@ impl Stage4RowsPlan {
                     gate_dtype,
                     branch_dtype,
                     has_total,
+                    stat_is_inv,
                     epilogue_hook,
                     cotangent,
                 }
@@ -2458,6 +2478,11 @@ fn build_rows_plan(
             } else {
                 attrs.take_bool("has_total", false)?
             };
+            let stat_is_inv = if backward {
+                attrs.take_bool("stat_is_inv", false)?
+            } else {
+                false
+            };
             let epilogue_hook = if backward {
                 match attrs.take_str("epilogue_hook")? {
                     None => None,
@@ -2579,6 +2604,7 @@ fn build_rows_plan(
                 gate_dtype,
                 branch_dtype,
                 has_total,
+                stat_is_inv,
                 epilogue_hook,
                 cotangent,
             }
@@ -5076,6 +5102,7 @@ mod tests {
                 gate_dtype: None,
                 branch_dtype: None,
                 has_total: false,
+                stat_is_inv: false,
                 epilogue_hook: None,
                 cotangent: None,
             },
@@ -5091,6 +5118,7 @@ mod tests {
                 gate_dtype: None,
                 branch_dtype: None,
                 has_total: false,
+                stat_is_inv: true,
                 epilogue_hook: None,
                 cotangent: None,
             },
@@ -5764,7 +5792,8 @@ mod tests {
             ],
         );
 
-        // R1b: supplied sum-of-squares total input (`has_total=true`) skipping Pass 1.
+        // R1b: supplied sum-of-squares total input (`has_total=true`) skipping Pass 1,
+        // plus full backward accepting `stats_only` forward `inv_rms` directly (`stat_is_inv=true`).
         let _ = plan_and_compile(
             COMPOSITE_ROW_NORM_FWD,
             vec![
@@ -5782,6 +5811,45 @@ mod tests {
                 ("has_total", AttrValue::Bool(true)),
             ],
         );
+        let sinv_compiled = plan_and_compile(
+            COMPOSITE_ROW_NORM_BWD,
+            vec![
+                tensor(Dtype::Bf16, &[16, 1024], false),
+                tensor(Dtype::Bf16, &[16, 1024], false),
+                tensor(Dtype::F32, &[16], false),
+                tensor(Dtype::F32, &[1024], false),
+            ],
+            vec![
+                tensor(Dtype::Bf16, &[16, 1024], false),
+                tensor(Dtype::F32, &[16, 1024], false),
+            ],
+            vec![
+                ("kind", AttrValue::Str("rmsnorm".into())),
+                ("has_weight", AttrValue::Bool(true)),
+                ("stat_is_inv", AttrValue::Bool(true)),
+            ],
+        );
+        assert!(sinv_compiled.entry_symbol.contains("_sinv"));
+        let sinv_ln = crate::plan::plan_region(&RegionPlanRequest {
+            composite_name: COMPOSITE_ROW_NORM_BWD.into(),
+            composite_version: 1,
+            target: b300_target(),
+            operands: vec![
+                tensor(Dtype::Bf16, &[16, 1024], false),
+                tensor(Dtype::Bf16, &[16, 1024], false),
+                tensor(Dtype::F32, &[16], false),
+                tensor(Dtype::F32, &[16], false),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[16, 1024], false)],
+            attrs: vec![
+                ("kind".into(), AttrValue::Str("layernorm".into())),
+                ("has_weight".into(), AttrValue::Bool(false)),
+                ("stat_is_inv".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        })
+        .unwrap();
+        assert!(matches!(sinv_ln, PlanOutcome::Declined { .. }));
 
         // R1c: element-program epilogue on fwd (`hook=`) + epilogue derivative & cotangent hooks on bwd.
         let (fwd_ep, bwd_ep, bwd_cot) = {

@@ -52,6 +52,25 @@ def near(found, wanted, by=0.02):
     np.testing.assert_allclose(np.asarray(found).astype(np.float64), wanted, rtol=by, atol=by)
 
 
+# Packed block weights have their even depths in the low nibble. Converting back after scaling
+# checks the device's rounding as well as the order of the two halves.
+@jax.jit
+def block_values(packed, scales):
+    values = lax.bitcast_convert_type(packed, jnp.float4_e2m1fn).astype(BF16)
+    scaled = values * scales[:, None, None]
+    return values.reshape(packed.shape[0], -1), lax.bitcast_convert_type(scaled.astype(jnp.float4_e2m1fn), jnp.uint8)
+
+
+packed = np.arange(256, dtype=np.uint8).reshape(16, 16)
+scales = np.tile(np.array([0.5, 1., 1.25, -1.], dtype=BF16), 4)
+codes = np.stack((packed & 15, packed >> 4), axis=-1)
+values = codes.view(jnp.float4_e2m1fn).astype(BF16)
+scaled = (values * scales[:, None, None]).astype(jnp.float4_e2m1fn).view(np.uint8)
+decoded, encoded = block_values(packed, scales)
+np.testing.assert_array_equal(np.asarray(decoded), values.reshape(16, 32))
+np.testing.assert_array_equal(np.asarray(encoded), scaled[..., 0] | (scaled[..., 1] << 4))
+
+
 # Products are exact, by the columns of the second or its rows. One program runs on other arrays each time, before
 # the times before have ended.
 columns = jax.jit(jnp.dot)
