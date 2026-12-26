@@ -411,8 +411,16 @@ fn copies_to_the_host_go_on_the_stream_and_wait_for_nothing() {
     let copy = gpu.uninitialized(&mut stream, BufferDType::F32, &[16]).unwrap();
     driver.hold(handle);
     tensor.copy_into(&mut stream, &copy).unwrap();
+    let consumer = gpu.context().new_stream().unwrap();
+    let ready = stream.mark().unwrap();
+    // SAFETY: the consumer belongs to this context and outlives the wait.
+    unsafe { ready.wait_on(consumer.cu_stream()) }.unwrap();
+    drop(ready);
+    // SAFETY: the stream is live. Waiting must leave its producer pending.
+    assert_eq!(unsafe { sys::cuStreamQuery(consumer.cu_stream()) }, sys::cudaError_enum_CUDA_ERROR_NOT_READY);
     staging.copy_from(&mut stream, &copy, 8, 16).unwrap();
     driver.finish(handle);
+    consumer.synchronize().unwrap();
     stream.synchronize().unwrap();
     // SAFETY: the stream is past the copy.
     let bytes = unsafe { staging.bytes(16) };

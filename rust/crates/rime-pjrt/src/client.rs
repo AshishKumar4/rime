@@ -18,6 +18,10 @@ pub trait Backend: Send + Sync {
     fn target(&self) -> &Target;
     /// What kind of device `device` is.
     fn kind(&self, device: i64) -> &str;
+    /// A stream reserved for producers of externally owned memory.
+    fn external_stream(&self, _device: i64) -> Result<isize, Error> {
+        Err(Error::unimplemented("this backend has no device streams"))
+    }
     /// How much of `device`'s memory is held, where its backend can say.
     fn memory(&self, device: i64) -> Result<Option<Held>, Error>;
     /// `bytes` bytes of `device`'s memory `space`, holding anything.
@@ -164,6 +168,21 @@ pub struct Event(Arc<Pending>);
 
 type Callback = Box<dyn FnOnce(Result<(), Error>) + Send>;
 
+/// A live platform stream borrowed from the PJRT caller for one call.
+/// The consumer owns the stream and keeps it alive through the wait.
+pub struct ExternalStream<'a>(pub(crate) &'a isize);
+
+impl ExternalStream<'_> {
+    pub fn handle(self) -> isize {
+        *self.0
+    }
+}
+
+/// An ordered marker at the exact point where a buffer became ready.
+pub trait Producer: Send + Sync {
+    fn wait_on(&self, stream: ExternalStream<'_>) -> Result<(), Error>;
+}
+
 #[derive(Default)]
 struct Pending {
     state: Mutex<State>,
@@ -174,9 +193,25 @@ struct Pending {
 struct State {
     outcome: Option<Result<(), Error>>,
     callbacks: Vec<Callback>,
+    producer: Option<Arc<dyn Producer>>,
 }
 
 impl Event {
+    /// Until completion the producer can order a consumer stream directly,
+    /// without enqueueing another marker after unrelated work.
+    pub fn from_producer(producer: Arc<dyn Producer>) -> Self {
+        let state = State { producer: Some(producer), ..State::default() };
+        Self(Arc::new(Pending { state: Mutex::new(state), over: Condvar::new() }))
+    }
+
+    pub(crate) fn wait_on(&self, stream: ExternalStream<'_>) -> Result<(), Error> {
+        let state = lock(&self.0.state);
+        if let Some(outcome) = &state.outcome { return outcome.clone(); }
+        let producer = state.producer.clone().ok_or_else(|| Error::precondition("the buffer has no stream marker"))?;
+        drop(state);
+        producer.wait_on(stream)
+    }
+
     /// One that is over already.
     pub fn over(outcome: Result<(), Error>) -> Self {
         let event = Self::default();
@@ -197,9 +232,11 @@ impl Event {
             return None;
         }
         state.outcome = Some(outcome.clone());
+        let producer = state.producer.take();
         let callbacks = std::mem::take(&mut state.callbacks);
         drop(state);
         self.0.over.notify_all();
+        drop(producer);
         Some(move || callbacks.into_iter().for_each(|callback| callback(outcome.clone())))
     }
 
@@ -1036,7 +1073,20 @@ mod tests {
 
     #[test]
     fn events_call_back_once_and_wake_whoever_waits() {
-        let event = Event::default();
+        struct Recording(Mutex<Vec<isize>>);
+        impl Producer for Recording {
+            fn wait_on(&self, stream: ExternalStream<'_>) -> Result<(), Error> {
+                lock(&self.0).push(stream.handle());
+                Ok(())
+            }
+        }
+        let recording = Arc::new(Recording(Mutex::default()));
+        let event = Event::from_producer(recording.clone());
+        event.wait_on(ExternalStream(&17)).unwrap();
+        event.wait_on(ExternalStream(&0)).unwrap();
+        assert_eq!(*lock(&recording.0), [17, 0]);
+        let lifetime = Arc::downgrade(&recording);
+        drop(recording);
         let calls = Arc::new(Mutex::new(Vec::new()));
         let note = |event: &Event| {
             let calls = Arc::clone(&calls);
@@ -1050,6 +1100,8 @@ mod tests {
         });
         assert!(event.set(Err(Error::invalid("no"))));
         assert!(!event.set(Ok(())));
+        assert!(lifetime.upgrade().is_none());
+        assert_eq!(event.wait_on(ExternalStream(&0)), Err(Error::invalid("no")));
         note(&event);
         assert!(waiting.join().expect("no panic").is_err());
         assert_eq!(*calls.lock().expect("no panic"), [false, false]);

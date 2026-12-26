@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::Builder;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use rime_pjrt::client::{Delivery, Event, Held, Loaded, Memory, Release, Run, Then, Transfers, through_host};
+use rime_pjrt::client::{Delivery, Event, ExternalStream, Held, Loaded, Memory, Producer, Release, Run, Then, Transfers, through_host};
 use rime_pjrt::compile::{Action, Compiled, Step as Operation, Target, Tensor as Shaped, Until};
 use rime_pjrt::exchange::{Exchange, Kind, Peer, Peers, Room};
 use rime_pjrt::kernel::{Kernel, Launch};
@@ -57,7 +57,21 @@ struct Device {
     limit: u64,
     work: Arc<Mutex<Stream>>,
     reads: Mutex<Stream>,
+    /// External producers may put waits here without stalling unrelated work.
+    external: Arc<rime_runtime::cuda_core::Stream>,
     ends: Ends,
+}
+
+struct Recorded(rime_runtime::Marker);
+
+impl Producer for Recorded {
+    #[allow(unsafe_code)]
+    fn wait_on(&self, stream: ExternalStream<'_>) -> Result<(), Error> {
+        let stream = std::ptr::with_exposed_provenance_mut(stream.handle() as usize);
+        // SAFETY: PJRT lends a CUDA stream of the buffer's device until
+        // this call returns. The recording belongs to this producer.
+        unsafe { self.0.wait_on(stream) }.map_err(failed)
+    }
 }
 
 /// Waits for work that ends in the order it is added, and says when each does.
@@ -86,7 +100,10 @@ impl Ends {
 
     /// The event that is over once `wait` returns.
     fn add(&self, wait: impl FnOnce() -> Result<(), Error> + Send + 'static) -> Result<Event, Error> {
-        let event = Event::default();
+        self.track(Event::default(), wait)
+    }
+
+    fn track(&self, event: Event, wait: impl FnOnce() -> Result<(), Error> + Send + 'static) -> Result<Event, Error> {
         let sent = self.0.send((Box::new(wait), event.clone()));
         sent.map_err(|_| Error::internal("the device's thread has ended"))?;
         Ok(event)
@@ -110,6 +127,7 @@ impl Device {
             limit: gpu.free_memory()?,
             work: Arc::new(Mutex::new(gpu.stream()?)),
             reads: Mutex::new(gpu.stream()?),
+            external: gpu.context().new_stream()?,
             ends: Ends::new(ordinal)?,
             gpu,
         })
@@ -118,10 +136,10 @@ impl Device {
     /// The event that is over once all that was put on `work`, which is this device's, has ended, and nothing holds the
     /// memory it used on its behalf. It fails where one of `after` does, which are events of this device from before.
     fn end_of(&self, work: &mut Stream, after: &[Event], cancel: Option<Cancellation>) -> Result<Event, Error> {
-        let marker = work.mark().map_err(failed)?;
+        let marker = Arc::new(Recorded(work.mark().map_err(failed)?));
         let (after, stream) = (after.to_vec(), Arc::clone(&self.work));
-        self.ends.add(move || {
-            let ended = marker.wait().and_then(|()| lock(&stream).release_finished()).map_err(failed);
+        self.ends.track(Event::from_producer(marker.clone()), move || {
+            let ended = marker.0.wait().and_then(|()| lock(&stream).release_finished()).map_err(failed);
             // All of them are over by now.
             after.iter().try_for_each(Event::wait).and(ended)?;
             if cancel.as_ref().is_some_and(Cancellation::stopped) {
@@ -205,6 +223,10 @@ impl Backend for Cuda {
 
     fn kind(&self, device: i64) -> &str {
         self.device(device).map_or("", |device| &device.kind)
+    }
+
+    fn external_stream(&self, device: i64) -> Result<isize, Error> {
+        Ok(self.device(device)?.external.cu_stream().expose_provenance() as isize)
     }
 
     /// What the driver says is free of the device, of all it has, and what a program can have of it.

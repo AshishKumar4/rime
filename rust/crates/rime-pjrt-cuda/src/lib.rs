@@ -18,6 +18,8 @@ use device::Cuda;
 struct CudaPlugin;
 
 impl Plugin for CudaPlugin {
+    const STREAMS: bool = true;
+
     fn open(options: &[(String, Value)]) -> Result<Box<dyn Backend>, Error> {
         if let Some((name, value)) = options.first() {
             return Err(Error::invalid(format!("the CUDA plugin has no option {name} of {value:?}")));

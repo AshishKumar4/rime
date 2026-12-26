@@ -252,9 +252,26 @@ pub struct Marker(Owned<Event>);
 
 impl Marker {
     pub(crate) fn enqueue(&self, stream: &cuda_core::Stream) -> Result<(), DriverError> {
-        // SAFETY: the stream and recorded event are both live. CUDA allows
-        // cuStreamWaitEvent across device contexts.
-        unsafe { sys::cuStreamWaitEvent(stream.cu_stream(), self.0.cu_event(), 0) }.result()
+        // SAFETY: the stream is live and the caller made its context current.
+        unsafe { self.enqueue_raw(stream.cu_stream()) }
+    }
+
+    /// Order an external consumer after this recording without waiting
+    /// on the host. CUDA takes the current recording by value.
+    ///
+    /// # Safety
+    /// `stream` must be a live CUDA stream of this device or a CUDA
+    /// default stream handle.
+    pub unsafe fn wait_on(&self, stream: sys::CUstream) -> Result<(), RuntimeError> {
+        self.0.context().bind_to_thread()?;
+        // SAFETY: the caller owns the stream through this call.
+        Ok(unsafe { self.enqueue_raw(stream) }?)
+    }
+
+    unsafe fn enqueue_raw(&self, stream: sys::CUstream) -> Result<(), DriverError> {
+        // SAFETY: the stream and recorded event are both live. CUDA
+        // permits cuStreamWaitEvent across device contexts.
+        unsafe { sys::cuStreamWaitEvent(stream, self.0.cu_event(), 0) }.result()
     }
 
     /// Waits until the work before the mark is done. An error is the device's: that work may not have run.
