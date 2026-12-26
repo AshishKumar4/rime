@@ -276,7 +276,8 @@ pub(crate) fn finish(
         let viewable = &viewable;
         let updated = HashMap::new();
         let program = &mut local.program;
-        let mut fuser = Fuser { program, threads, views, viewable, updated, refused, hosted };
+        let constants = crate::flat::constants(program);
+        let mut fuser = Fuser { program, threads, views, constants, viewable, updated, refused, hosted };
         main = fuser.frame(main);
         if !fuser.refused.is_empty() {
             let refused: Vec<String> = without.into_iter().chain(fuser.refused).collect();
@@ -485,34 +486,67 @@ impl Placer<'_> {
         let mut producers = HashMap::new();
         let mut placed = HashSet::new();
         for (nth, work) in frame.work.iter().enumerate() {
-            for (output, input) in work.updates() {
+            let updates = work.updates();
+            for &(output, input) in &updates {
                 producers.insert(work.writes[output], (nth, input));
             }
             let Doing::Loops(loops) = &work.doing else { continue };
             for (output, &result) in work.writes.iter().enumerate() {
                 let Some(&destination) = self.of.get(&result) else { continue };
-                let Some(parts) = crate::fuse::assembled(loops, output) else { continue };
+                if !self.is_given(destination) {
+                    continue;
+                }
+                let prior = updates.iter().find_map(|&(out, input)| (output == out).then_some(input));
+                let Some(parts) = crate::fuse::assembled(loops, output, prior) else { continue };
+                let changes = frame.work[nth + 1..].iter().any(|node| {
+                    node.writes.iter().any(|value| self.of.get(value) == Some(&destination))
+                });
                 let fits = |(input, offset): (usize, u64)| {
-                    let updated = self.views.is(work.reads[input]);
-                    let &(writer, from) = producers.get(&updated)?;
-                    let old = self.views.is(frame.work[writer].reads[from]);
-                    let &(base, at) = self.views.within.get(&old)?;
-                    let base = self.views.is(base);
-                    if self.of.contains_key(&updated) || !frame.args.contains(&base)
-                        || self.of.get(&base) != Some(&destination) || offset != at
-                    {
+                    let mut value = self.views.is(work.reads[input]);
+                    if changes && !self.is_over(frame, value, nth) {
+                        return None;
+                    }
+                    // A layer may pass through several admitted updates. Each consumes the last
+                    // use of its predecessor. Only the final value may escape to another reader.
+                    let mut chain = Vec::new();
+                    let (old, writer, from) = loop {
+                        let &(writer, from) = producers.get(&value)?;
+                        let producer = &frame.work[writer];
+                        let old = self.views.is(producer.reads[from]);
+                        if self.of.contains_key(&value) || self.program.values[old].bytes() != self.program.values[value].bytes() {
+                            return None;
+                        }
+                        chain.push(value);
+                        if self.views.within.contains_key(&old) {
+                            break (old, writer, from);
+                        }
+                        if !self.is_over(frame, old, writer) || self.reads(producer, old) != [from] {
+                            return None;
+                        }
+                        value = old;
+                    };
+                    let (base, at) = self.views.viewed(old);
+                    let same = match prior {
+                        Some(slot) => base == self.views.is(work.reads[slot]),
+                        None => frame.args.contains(&base),
+                    };
+                    if !same || self.of.get(&base) != Some(&destination) || offset != at {
                         return None;
                     }
                     let overlaps = |&value: &Value| self.views.overlaps(self.program, old, value);
+                    // An update of the stack passes its other bytes through; it reads none of
+                    // the layer itself. The same is not true for any other input of this work.
                     let used = frame.work[writer..].iter().enumerate().any(|(later, node)| {
-                        node.reads.iter().enumerate().any(|(index, read)| (later != 0 || index != from) && overlaps(read))
+                        node.reads.iter().enumerate().any(|(index, read)| {
+                            (later != 0 || index != from) && (writer + later != nth || prior != Some(index)) && overlaps(read)
+                        })
                     });
-                    (!used && !frame.results.iter().any(overlaps)).then_some((updated, old))
+                    (!used && !frame.results.iter().any(overlaps)).then_some((chain, old))
                 };
-                if let Some(updates) = parts.into_iter().map(fits).collect::<Option<Vec<_>>>() {
-                    for (updated, old) in updates {
+                if let Some(layers) = parts.into_iter().map(fits).collect::<Option<Vec<_>>>() {
+                    for (chain, old) in layers {
                         let view = self.tensor(old);
-                        self.of.insert(updated, view);
+                        self.of.extend(chain.into_iter().map(|value| (value, view)));
                     }
                     placed.insert(result);
                 }

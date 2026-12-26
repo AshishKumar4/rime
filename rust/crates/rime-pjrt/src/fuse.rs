@@ -41,6 +41,7 @@ pub(crate) struct Fuser<'p> {
     /// The threads that all the GPU's processors hold at once.
     pub(crate) threads: u64,
     pub(crate) views: Views,
+    pub(crate) constants: HashMap<Value, i128>,
     /// Values in the device's memory all a run long, so that what is side by side in them may be read there: the
     /// arguments in the device's memory.
     pub(crate) viewable: &'p HashSet<Value>,
@@ -1025,7 +1026,7 @@ pub(crate) fn view_offset(from: &Index, to: &Index, bytes: u64) -> Option<u64> {
 
 /// Source and destination of a part that only moves bytes. A bitcast changes neither the
 /// layout nor the element size. The indices below decide which side is contiguous.
-fn copy_indices<'a>(loops: &Loops, part: &'a Part) -> Option<(usize, &'a Index, &'a Index)> {
+fn copy_indices(loops: &Loops, part: &Part) -> Option<(usize, Index, Index)> {
     let [Store { output, at, of, when: None, by: None }] = &part.stores[..] else { return None };
     let from = match &part.nodes[*of] {
         loops::Node::Bitcast(_, of) => &part.nodes[*of],
@@ -1033,7 +1034,7 @@ fn copy_indices<'a>(loops: &Loops, part: &'a Part) -> Option<(usize, &'a Index, 
     };
     let loops::Node::Load { input, at: from } = from else { return None };
     let same_width = loops.inputs[*input].ty.bytes() == loops.outputs[*output].ty.bytes();
-    (same_width && part.fold.is_none()).then_some((*input, from, at))
+    (same_width && part.fold.is_none()).then(|| (*input, from.over(&part.dims), at.over(&part.dims)))
 }
 
 /// The byte offset of a contiguous copy. Sources of views already start on a tensor boundary.
@@ -1041,15 +1042,20 @@ fn copied_from(loops: &Loops) -> Option<u64> {
     let ([input], [output], [part]) = (&loops.inputs[..], &loops.outputs[..], &loops.parts[..]) else { return None };
     let (_, from, at) = copy_indices(loops, part)?;
     let bytes = input.ty.bytes();
-    let offset = view_offset(from, at, bytes)?;
+    let offset = view_offset(&from, &at, bytes)?;
     let fits = offset / bytes <= input.count.checked_sub(output.count)?;
     (loops.in_place.is_empty() && fits && part.dims.iter().product::<u64>() == output.count).then_some(offset)
 }
 
-/// The inverse of a slice: a result assembled from entire inputs, each in one aligned interval.
-/// Require a partition of the result so removing these stores accounts for every output byte.
-pub(crate) fn assembled(loops: &Loops, output: usize) -> Option<Vec<(usize, u64)>> {
-    if loops.in_place.iter().any(|&(out, _)| out == output) {
+/// A result assembled from entire inputs. A fresh one needs a partition of the whole result.
+/// An update keeps the bytes outside its written interval, so long as no other part reads
+/// that input. Its only use then is the alias that passes the rest through unchanged.
+pub(crate) fn assembled(loops: &Loops, output: usize, prior: Option<usize>) -> Option<Vec<(usize, u64)>> {
+    if let Some(prior) = prior
+        && loops.parts.iter().flat_map(|part| &part.nodes).any(|node| {
+            matches!(node, loops::Node::Load { input, .. } if *input == prior)
+        })
+    {
         return None;
     }
     let writes = |part: &&Part| part.stores.iter().any(|store| store.output == output);
@@ -1058,17 +1064,19 @@ pub(crate) fn assembled(loops: &Loops, output: usize) -> Option<Vec<(usize, u64)
     for part in loops.parts.iter().filter(writes) {
         let (input, from, at) = copy_indices(loops, part)?;
         let buffer = loops.inputs[input];
-        let offset = view_offset(at, from, buffer.ty.bytes())?;
-        if offset != end || part.dims.iter().product::<u64>() != buffer.count
-            || *from != Index::ravel(&counters(part.dims.len()), &part.dims)
+        let offset = view_offset(&at, &from, buffer.ty.bytes())?;
+        let entire = Index::ravel(&counters(part.dims.len()), &part.dims).over(&part.dims);
+        if (offset != end && (prior.is_none() || !pieces.is_empty()))
+            || part.dims.iter().product::<u64>() != buffer.count || from != entire
         {
             return None;
         }
         pieces.push((input, offset));
-        end += buffer.count * buffer.ty.bytes();
+        end = offset + buffer.count * buffer.ty.bytes();
     }
     let written = loops.outputs[output];
-    (end == written.count * written.ty.bytes()).then_some(pieces)
+    let size = written.count * written.ty.bytes();
+    (!pieces.is_empty() && (end == size || (prior.is_some() && end < size))).then_some(pieces)
 }
 
 /// Remove the copies of results already in place, retaining everything they were fused with.
@@ -1090,6 +1098,7 @@ pub(crate) fn omit_assembled(work: &mut Work, placed: &HashSet<Value>) -> bool {
         return false;
     }
     loops.parts.retain(|part| part.stores.iter().any(|store| !placed.contains(&work.writes[store.output])));
+    loops.in_place.retain(|&(output, _)| !placed.contains(&work.writes[output]));
     work.writes = keep.iter().map(|&index| work.writes[index]).collect();
     loops.outputs = keep.iter().map(|&index| loops.outputs[index]).collect();
     let mut inputs = vec![None; work.reads.len()];
@@ -1396,10 +1405,16 @@ impl Pass<'_, '_> {
         let mut to = Vec::with_capacity(own.len());
         for (dim, start) in starts.iter().enumerate() {
             let most = whole[dim] - dims[dim];
-            to.push(part.start(Start::Element((*start, Vec::new())), most).plus(&own[dim]));
-            if most > 0 {
-                asks.push((*start, Vec::new()));
-            }
+            let at = if let Some(&known) = self.fuser.constants.get(start) {
+                Index::constant(known.clamp(0, i128::from(most)) as i64)
+            } else if most == 0 {
+                Index::default()
+            } else {
+                let at = (*start, Vec::new());
+                asks.push(at.clone());
+                part.start(Start::Element(at), most)
+            };
+            to.push(at.plus(&own[dim]));
         }
         part.put(0, Index::ravel(&to, &whole), (*from, own));
         self.updated(part, asks, *into, node);

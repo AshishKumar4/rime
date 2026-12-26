@@ -2388,6 +2388,50 @@ fn a_donated_stack_is_written_through_its_disjoint_slices() {
     }
 }
 
+/// Each turn of a scan reads a layer, updates it twice and puts it back. Starts past the
+/// ends clamp to exactly the intervals that were read. A dynamic destination or an old
+/// version returned to the caller cannot use the same storage this way.
+#[test]
+fn a_donated_stack_takes_its_layers_back_at_their_own_offsets() {
+    for (dynamic, save) in [(false, false), (true, false), (false, true)] {
+        let mut maker = Maker::new(76);
+        let ty = Element::S32;
+        let mut stack = maker.param(ty, &[3, 1, 1024]);
+        let patch = maker.param(ty, &[1, 512]);
+        let index = maker.param(ty, &[]);
+        maker.program.functions[0].params[0].alias = Some(0);
+        let zero = maker.splat(0, ty, &[], 0);
+        let mut results = Vec::new();
+        for (layer, start) in [-1, 1, 4].into_iter().enumerate() {
+            let slice = Op::Slice { start: vec![layer as u64, 0, 0], stride: vec![1; 3] };
+            let old = maker.op(0, slice, &[stack], (ty, &[1, 1, 1024]));
+            let old = maker.op(0, Op::Reshape, &[old], (ty, &[1, 1024]));
+            let first = maker.op(0, Op::DynamicUpdateSlice, &[old, patch, zero, index], (ty, &[1, 1024]));
+            let next = maker.op(0, Op::DynamicUpdateSlice, &[first, patch, zero, zero], (ty, &[1, 1024]));
+            if save && layer == 0 {
+                results.push(first);
+            }
+            let updated = maker.op(0, Op::Reshape, &[next], (ty, &[1, 1, 1024]));
+            let at = if dynamic { index } else { maker.splat(0, ty, &[], start) };
+            stack = maker.op(0, Op::DynamicUpdateSlice, &[stack, updated, at, zero, zero], (ty, &[3, 1, 1024]));
+        }
+        results.insert(0, stack);
+        let program = maker.returns(&results);
+        let (compiled, found, want) = both(&program, &mut maker.random);
+        assert_eq!(found, want);
+        let layers = compiled.steps.iter().flat_map(|step| &step.writes)
+            .filter_map(|id| compiled.tensors[*id].within).count();
+        if !dynamic && !save {
+            assert_eq!(compiled.workspace, 0);
+            assert_eq!(layers, 6);
+        } else if dynamic {
+            assert_eq!(layers, 0);
+        } else {
+            assert_eq!(layers, 4);
+        }
+    }
+}
+
 /// A loop can replace a layer with a fresh value or by copying a different carry into it.
 /// In either case the following reader of the stack sees the bytes from the final turn.
 #[test]
