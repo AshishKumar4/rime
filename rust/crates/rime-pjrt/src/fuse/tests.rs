@@ -1691,6 +1691,25 @@ fn short_folds_are_folded_alone_as_phases_of_one_launch() {
     assert!(found == want);
 }
 
+/// Each row's sum, of a few rows, added to each of the row's elements: the warp that shares a row's fold goes over the
+/// row after it several columns at a time, their loads first, and each element comes out as one at a time makes it,
+/// rows of more columns than that and of fewer alike.
+#[test]
+fn a_rows_sum_is_added_to_each_of_its_elements_several_at_a_time() {
+    for columns in [300, 129, 64] {
+        let mut maker = Maker::new(19);
+        let x = maker.param(Element::S32, &[4, columns]);
+        let sums = maker.reduce(0, x, &[1], Binary::Add, 0);
+        let each = maker.op(0, Op::Broadcast { dims: vec![0] }, &[sums], (Element::S32, &[4, columns]));
+        let shifted = maker.op(0, Op::Binary(Binary::Add), &[x, each], (Element::S32, &[4, columns]));
+        let program = maker.returns(&[shifted]);
+        let (compiled, found, want) = both(&program, &mut maker.random);
+        let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
+        assert_eq!(compiled.steps.iter().filter(launched).count(), 1, "{columns} columns");
+        assert!(found == want, "{columns} columns");
+    }
+}
+
 /// A product whose kernel's blocks leave most of a device's processors idle, as a router's of a few rows into a few
 /// experts, is folded in loops over the device, which read it again from L2; one of many tiles is the kernel's, and so
 /// is the router's on a device of one processor.
