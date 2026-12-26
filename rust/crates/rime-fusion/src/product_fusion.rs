@@ -338,12 +338,7 @@ fn try_fuse_batched_matmul(
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| a.2.cmp(&b.2))
     });
-    for (_, _, _, rep) in candidates {
-        if admit(&rep) {
-            return Some(rep);
-        }
-    }
-    None
+    candidates.into_iter().map(|(_, _, _, rep)| rep).find(|rep| admit(rep))
 }
 
 /// Extracts dense or grouped matmul geometry from an unhooked, plain `rime.gemm` or
@@ -1011,12 +1006,7 @@ fn try_fuse_matmul(
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(&b.3))
     });
-    for (_, _, _, _, rep) in candidates {
-        if admit(&rep) {
-            return Some(rep);
-        }
-    }
-    None
+    candidates.into_iter().map(|(_, _, _, _, rep)| rep).find(|rep| admit(rep))
 }
 
 /// Walks backward from a GEMM operand (`target_val`) along a linear chain of entrywise/cast/
