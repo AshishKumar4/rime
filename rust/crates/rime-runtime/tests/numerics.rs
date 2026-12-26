@@ -209,6 +209,58 @@ fn graphs_that_share_a_workspace_compute_as_by_themselves() {
     assert_eq!(small_to.to_host::<u32>(&mut stream).unwrap(), small_words);
 }
 
+/// Where a graph of one rank left the shared workspace mapped in a piece too small for the buffer of a later collective,
+/// that buffer is in the next piece, whole: NCCL hangs registering one that spans two, where its ranks are of one process.
+/// The ranks sum through it, and the earlier graph still computes as by itself.
+#[test]
+fn ranks_sum_through_a_workspace_that_a_graph_of_one_rank_left_in_pieces() {
+    let count: u32 = 3 << 18;
+    let found = on_ranks(2, |mut rank| {
+        rank.gpu.share_workspace().unwrap();
+        let mut stream = rank.gpu.stream().unwrap();
+        let small = (rank.number == 0).then(|| {
+            let words: Vec<u32> = (7..7 + 1024).collect();
+            let from = rank.gpu.from_host(&mut stream, BufferDType::U32, &[1024], &words).unwrap();
+            let to = rank.gpu.zeros(&mut stream, BufferDType::U32, &[1024]).unwrap();
+            let mut step = Step::new();
+            let (from_, to_) = (step.tensor(&from), step.tensor(&to));
+            let between = step.workspace(BufferDType::U32, &[1024]).unwrap();
+            step.copy(from_, between).unwrap();
+            step.copy(between, to_).unwrap();
+            let graph = rank.gpu.compile(&mut stream, step).unwrap();
+            stream.synchronize().unwrap();
+            (graph, to, words, rank.gpu.workspace_bytes().unwrap())
+        });
+        let world = rank.world();
+        let offset = u32::try_from(rank.number).unwrap();
+        let from = rank.words(&(0..count).map(|at| at % 1000 + offset).collect::<Vec<u32>>());
+        let to = rank.words(&vec![0; count as usize]);
+        let mut step = Step::new();
+        let (from_, to_) = (step.tensor(&from), step.tensor(&to));
+        let between = step.workspace(BufferDType::U32, &[u64::from(count)]).unwrap();
+        step.copy(from_, between).unwrap();
+        let add = rime_runtime::Collective::AllReduce(rime_runtime::Reduction::Sum);
+        step.collective(&world, add, &[(between, between)]).unwrap();
+        step.copy(between, to_).unwrap();
+        let mut graph = rank.compile(step).unwrap();
+        rank.replay(&mut graph);
+        let mapped = rank.gpu.workspace_bytes().unwrap();
+        let small = small.map(|(mut small, to, words, first)| {
+            rank.replay(&mut small);
+            (rank.read(&to) == words, first)
+        });
+        (rank.read(&to), mapped, small)
+    });
+    let sums: Vec<u32> = (0..count).map(|at| 2 * (at % 1000) + 1).collect();
+    for (number, (sum, _, _)) in found.iter().enumerate() {
+        assert!(*sum == sums, "rank {number}'s sum");
+    }
+    let (computes, first) = found[0].2.expect("rank 0 has the graph of one rank");
+    assert!(computes, "the graph of one rank, after the sum");
+    // Rank 0's sum is through what rank 1's is, past the piece mapped for the graph of one rank.
+    assert_eq!(found[0].1, first + found[1].1);
+}
+
 #[test]
 fn a_row_norm_computes_each_row() {
     let (gpu, mut stream, target) = device();
