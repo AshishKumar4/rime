@@ -2997,4 +2997,42 @@ mod tests {
         let best_sink = cheapest_row_spec(sink, 1024, 64, &tight).unwrap();
         assert!(row_plan_seconds(best_sink, 1024, 64, &tight).unwrap().is_finite());
     }
+
+    #[test]
+    fn non_tma_sm86_prices_nonzero_a_rows_and_chain_bytes() {
+        let sm86 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
+        let req = request(256, 256, 512);
+        let plan = derive_gemm_plan(req, sm86).unwrap();
+        assert!(!plan.uses_tma && !plan.b_uses_tma, "expected non-TMA plan on sm86: {plan:?}");
+        assert_eq!(
+            crate::codegen::gemm::persistent::hopper_a_box_rows(&req, &plan),
+            plan.tile_m,
+            "non-TMA plan must preserve physical A tile_m rows"
+        );
+        let work = gemm_work(&req, &plan, sm86.family, GemmReads::NONE).unwrap();
+        let chain = gemm_chain(&req, &plan, sm86.family);
+        let tiles_m = f64::from(req.m.div_ceil(plan.tile_m));
+        let tiles_n = f64::from(req.n.div_ceil(plan.tile_n));
+        let steps = tiles_m * tiles_n * f64::from(req.k / plan.tile_k);
+        let result = f64::from(req.m) * f64::from(req.n) * 2.0;
+        let b_only_l2 = steps * f64::from(plan.tile_n) * f64::from(plan.tile_k) * 2.0 + result;
+        let expected_ab_l2 =
+            steps * f64::from(plan.tile_m + plan.tile_n) * f64::from(plan.tile_k) * 2.0 + result;
+        assert!(
+            (work.l2_bytes - expected_ab_l2).abs() < 1.0 && work.l2_bytes > b_only_l2,
+            "non-TMA sm86 must price both A and B L2 traffic: got {}, expected {}",
+            work.l2_bytes,
+            expected_ab_l2,
+        );
+        let expected_copy = f64::from(req.k / plan.tile_k)
+            * f64::from(plan.tile_m + plan.tile_n)
+            * f64::from(plan.tile_k)
+            * 2.0;
+        assert!(
+            (chain.copy_bytes - expected_copy).abs() < 1.0,
+            "non-TMA sm86 must price both A and B chain copy bytes: got {}, expected {}",
+            chain.copy_bytes,
+            expected_copy,
+        );
+    }
 }
