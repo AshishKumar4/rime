@@ -120,6 +120,39 @@ impl<'a> PlanCursor<'a> {
         Ok(u64::from_le_bytes(self.read_exact::<8>()?))
     }
 
+    pub(crate) fn read_wire<T: WireCodec>(&mut self) -> Result<T, XlaError> {
+        T::wire_decode(self)
+    }
+
+    pub(crate) fn read_flags_u8(&mut self, bits: u32, label: &str) -> Result<u8, XlaError> {
+        let flags = self.read_u8()?;
+        if bits < 8 && (flags >> bits) != 0 {
+            return Err(XlaError::Wire(format!("unknown {label} flags {flags:#x}")));
+        }
+        Ok(flags)
+    }
+
+    pub(crate) fn read_flags_u16(&mut self, bits: u32, label: &str) -> Result<u16, XlaError> {
+        let flags = self.read_u16()?;
+        if bits < 16 && (flags >> bits) != 0 {
+            return Err(XlaError::Wire(format!("unknown {label} flags {flags:#x}")));
+        }
+        Ok(flags)
+    }
+
+    pub(crate) fn read_bytes_bounded(&mut self, count: usize, label: &str) -> Result<Vec<u8>, XlaError> {
+        if count > self.remaining() {
+            return Err(XlaError::Wire(format!(
+                "{label} length {count} exceeds remaining {} bytes",
+                self.remaining()
+            )));
+        }
+        let end = self.pos + count;
+        let out = self.bytes[self.pos..end].to_vec();
+        self.pos = end;
+        Ok(out)
+    }
+
     pub(crate) fn finish(self) -> Result<(), XlaError> {
         if self.pos != self.bytes.len() {
             return Err(XlaError::Wire(format!(
@@ -132,67 +165,224 @@ impl<'a> PlanCursor<'a> {
     }
 }
 
-pub(crate) fn io_dtype_to_u8(dt: ReductionIoDType) -> u8 {
-    match dt {
-        ReductionIoDType::F32 => 0,
-        ReductionIoDType::Bf16 => 1,
-        ReductionIoDType::F16 => 2,
+/// Bidirectional canonical binary codec shared across Stage 4 plan encoders and decoders.
+pub(crate) trait WireCodec: Sized {
+    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError>;
+    fn wire_decode(cur: &mut PlanCursor<'_>) -> Result<Self, XlaError>;
+}
+
+pub(crate) fn write_wire<T: WireCodec>(out: &mut Vec<u8>, val: &T) -> Result<(), XlaError> {
+    val.wire_encode(out)
+}
+
+pub(crate) fn pack_flags_u8(bits: &[bool]) -> u8 {
+    debug_assert!(bits.len() <= 8);
+    let mut flags = 0u8;
+    for (idx, &flag) in bits.iter().enumerate() {
+        flags |= u8::from(flag) << idx;
     }
+    flags
+}
+
+pub(crate) fn pack_flags_u16(bits: &[bool]) -> u16 {
+    debug_assert!(bits.len() <= 16);
+    let mut flags = 0u16;
+    for (idx, &flag) in bits.iter().enumerate() {
+        flags |= u16::from(flag) << idx;
+    }
+    flags
+}
+
+pub(crate) fn write_plan_header(
+    magic: &[u8; 4],
+    target_sm: TargetSm,
+    max_smem_bytes: u32,
+    sm_count: u32,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(80);
+    out.extend_from_slice(magic);
+    out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
+    out.extend_from_slice(&target_sm.as_u16().to_le_bytes());
+    out.extend_from_slice(&max_smem_bytes.to_le_bytes());
+    out.extend_from_slice(&sm_count.to_le_bytes());
+    out
+}
+
+pub(crate) fn read_plan_header<'a>(
+    bytes: &'a [u8],
+    magic: &[u8; 4],
+    label: &'static str,
+) -> Result<(PlanCursor<'a>, TargetSm, u32, u32), XlaError> {
+    let mut cur = PlanCursor::new(bytes, magic, label)?;
+    let target_sm: TargetSm = cur.read_wire()?;
+    let max_smem_bytes = cur.read_u32()?;
+    let sm_count = cur.read_u32()?;
+    Ok((cur, target_sm, max_smem_bytes, sm_count))
+}
+
+macro_rules! wire_enum {
+    ($ty:ty, $name:literal => { $($tag:literal => $variant:path),+ $(,)? }) => {
+        impl crate::stage4_bridge::WireCodec for $ty {
+            fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), crate::XlaError> {
+                out.push(match self {
+                    $($variant => $tag,)+
+                });
+                Ok(())
+            }
+
+            fn wire_decode(
+                cur: &mut crate::stage4_bridge::PlanCursor<'_>,
+            ) -> Result<Self, crate::XlaError> {
+                match cur.read_u8()? {
+                    $($tag => Ok($variant),)+
+                    v => Err(crate::XlaError::Wire(format!("unknown {} tag {v}", $name))),
+                }
+            }
+        }
+    };
+}
+pub(crate) use wire_enum;
+
+impl WireCodec for bool {
+    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
+        out.push(u8::from(*self));
+        Ok(())
+    }
+    fn wire_decode(cur: &mut PlanCursor<'_>) -> Result<Self, XlaError> {
+        cur.read_bool()
+    }
+}
+
+impl WireCodec for u8 {
+    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
+        out.push(*self);
+        Ok(())
+    }
+    fn wire_decode(cur: &mut PlanCursor<'_>) -> Result<Self, XlaError> {
+        cur.read_u8()
+    }
+}
+
+impl WireCodec for u16 {
+    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
+        out.extend_from_slice(&self.to_le_bytes());
+        Ok(())
+    }
+    fn wire_decode(cur: &mut PlanCursor<'_>) -> Result<Self, XlaError> {
+        cur.read_u16()
+    }
+}
+
+impl WireCodec for u32 {
+    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
+        out.extend_from_slice(&self.to_le_bytes());
+        Ok(())
+    }
+    fn wire_decode(cur: &mut PlanCursor<'_>) -> Result<Self, XlaError> {
+        cur.read_u32()
+    }
+}
+
+impl WireCodec for u64 {
+    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
+        out.extend_from_slice(&self.to_le_bytes());
+        Ok(())
+    }
+    fn wire_decode(cur: &mut PlanCursor<'_>) -> Result<Self, XlaError> {
+        cur.read_u64()
+    }
+}
+
+impl WireCodec for TargetSm {
+    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
+        self.as_u16().wire_encode(out)
+    }
+    fn wire_decode(cur: &mut PlanCursor<'_>) -> Result<Self, XlaError> {
+        let code = cur.read_u16()?;
+        TargetSm::from_u16(code)
+            .ok_or_else(|| XlaError::Wire(format!("unknown TargetSm code {code}")))
+    }
+}
+
+impl WireCodec for Program {
+    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
+        encode_hook_program(out, self)
+    }
+    fn wire_decode(cur: &mut PlanCursor<'_>) -> Result<Self, XlaError> {
+        decode_hook_program(cur)
+    }
+}
+
+wire_enum!(ReductionIoDType, "ReductionIoDType" => {
+    0 => ReductionIoDType::F32,
+    1 => ReductionIoDType::Bf16,
+    2 => ReductionIoDType::F16,
+});
+
+impl WireCodec for Option<ReductionIoDType> {
+    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
+        match self {
+            None => out.push(0),
+            Some(dt) => out.push(io_dtype_to_u8(*dt) + 1),
+        }
+        Ok(())
+    }
+    fn wire_decode(cur: &mut PlanCursor<'_>) -> Result<Self, XlaError> {
+        match cur.read_u8()? {
+            0 => Ok(None),
+            v => Ok(Some(io_dtype_from_u8(v - 1)?)),
+        }
+    }
+}
+
+wire_enum!(MmaDType, "MmaDType" => {
+    0 => MmaDType::Bf16,
+    1 => MmaDType::F16,
+    2 => MmaDType::Tf32,
+    3 => MmaDType::F8E4M3,
+    4 => MmaDType::F8E5M2,
+    5 => MmaDType::NvFp4,
+    6 => MmaDType::MxFp4,
+});
+
+wire_enum!(SwizzleMode, "SwizzleMode" => {
+    0 => SwizzleMode::None,
+    1 => SwizzleMode::B32,
+    2 => SwizzleMode::B64,
+    3 => SwizzleMode::B128,
+});
+
+pub(crate) fn io_dtype_to_u8(dt: ReductionIoDType) -> u8 {
+    let mut b = Vec::with_capacity(1);
+    let _ = dt.wire_encode(&mut b);
+    b[0]
 }
 
 pub(crate) fn io_dtype_from_u8(v: u8) -> Result<ReductionIoDType, XlaError> {
-    match v {
-        0 => Ok(ReductionIoDType::F32),
-        1 => Ok(ReductionIoDType::Bf16),
-        2 => Ok(ReductionIoDType::F16),
-        other => Err(XlaError::Wire(format!(
-            "unknown ReductionIoDType tag {other}"
-        ))),
-    }
+    let mut cur = PlanCursor { bytes: &[v], pos: 0, label: "ReductionIoDType" };
+    cur.read_wire()
 }
 
 pub(crate) fn mma_dtype_to_u8(dt: MmaDType) -> u8 {
-    match dt {
-        MmaDType::Bf16 => 0,
-        MmaDType::F16 => 1,
-        MmaDType::Tf32 => 2,
-        MmaDType::F8E4M3 => 3,
-        MmaDType::F8E5M2 => 4,
-        MmaDType::NvFp4 => 5,
-        MmaDType::MxFp4 => 6,
-    }
+    let mut b = Vec::with_capacity(1);
+    let _ = dt.wire_encode(&mut b);
+    b[0]
 }
 
 pub(crate) fn mma_dtype_from_u8(v: u8) -> Result<MmaDType, XlaError> {
-    match v {
-        0 => Ok(MmaDType::Bf16),
-        1 => Ok(MmaDType::F16),
-        2 => Ok(MmaDType::Tf32),
-        3 => Ok(MmaDType::F8E4M3),
-        4 => Ok(MmaDType::F8E5M2),
-        5 => Ok(MmaDType::NvFp4),
-        6 => Ok(MmaDType::MxFp4),
-        other => Err(XlaError::Wire(format!("unknown MmaDType tag {other}"))),
-    }
+    let mut cur = PlanCursor { bytes: &[v], pos: 0, label: "MmaDType" };
+    cur.read_wire()
 }
 
 pub(crate) fn swizzle_to_u8(sw: SwizzleMode) -> u8 {
-    match sw {
-        SwizzleMode::None => 0,
-        SwizzleMode::B32 => 1,
-        SwizzleMode::B64 => 2,
-        SwizzleMode::B128 => 3,
-    }
+    let mut b = Vec::with_capacity(1);
+    let _ = sw.wire_encode(&mut b);
+    b[0]
 }
 
 pub(crate) fn swizzle_from_u8(v: u8) -> Result<SwizzleMode, XlaError> {
-    match v {
-        0 => Ok(SwizzleMode::None),
-        1 => Ok(SwizzleMode::B32),
-        2 => Ok(SwizzleMode::B64),
-        3 => Ok(SwizzleMode::B128),
-        other => Err(XlaError::Wire(format!("unknown SwizzleMode tag {other}"))),
-    }
+    let mut cur = PlanCursor { bytes: &[v], pos: 0, label: "SwizzleMode" };
+    cur.read_wire()
 }
 
 pub(crate) fn parse_swizzle_str(s: &str) -> Result<SwizzleMode, String> {
