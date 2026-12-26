@@ -33,7 +33,6 @@ use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, FormalScratchSpec,
     GridDimRule, ScalarParamRule, ScratchFactor, logical_pack_factor,
 };
-use crate::codegen::inst::{PtxInst, PtxStmt};
 use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
@@ -102,18 +101,24 @@ pub fn audit_protocol(
     facts: NvidiaTargetFacts,
     turns: u64,
 ) -> Result<Audited, String> {
-    let stmts = kernel.body.stmts()?;
-    let program = Program::lower(stmts)?;
+    let program = Program::lower(kernel.body.stmts()?)?;
+    audit_program(kernel, abi, facts, turns, &program)
+}
+
+fn audit_program(
+    kernel: &PtxKernel,
+    abi: &FormalKernelAbi,
+    facts: NvidiaTargetFacts,
+    turns: u64,
+    program: &Program<'_>,
+) -> Result<Audited, String> {
     let mut audit = Audit {
         kernel,
         abi,
         facts,
         turns,
         free: free_dims(abi),
-        steals_tiles: stmts.iter().any(|stmt| {
-            matches!(stmt, PtxStmt::Op { inst: PtxInst::ClcTryCancel { .. }, .. })
-        }),
-        coverage: Coverage::new(&program, abi.smem_bytes),
+        coverage: Coverage::new(program, abi.smem_bytes),
         launches: 0,
         clusters: 0,
         moved_clusters: Cell::new(0),
@@ -121,7 +126,7 @@ pub fn audit_protocol(
         looks: Vec::new(),
         audited: Vec::new(),
         checked_scratches: vec![false; abi.scratch_specs.len()],
-        program: &program,
+        program,
     };
     audit.looks = audit.looked_at();
     let audited = audit.sweep().and_then(|defects| {
@@ -1337,7 +1342,6 @@ struct Audit<'a> {
     turns: u64,
     program: &'a Program<'a>,
     free: Vec<FreeDim>,
-    steals_tiles: bool,
     coverage: Coverage,
     launches: usize,
     /// Clusters in them that were to be run.
@@ -1573,7 +1577,7 @@ impl Audit<'_> {
     fn run_planned(&mut self, planned: Vec<Planned>) -> Result<(), String> {
         self.launches += planned.len();
         audit_dump::batch("sweep")?;
-        let ran = Self::run((self.program, self.steals_tiles), &planned, self.clusters, &mut self.coverage);
+        let ran = Self::run(self.program, &planned, self.clusters, &mut self.coverage);
         audit_dump::verdict(&ran)?;
         self.clusters += ran?;
         for plan in &planned {
@@ -1597,7 +1601,7 @@ impl Audit<'_> {
     /// Runs the clusters of `planned`, before which there were `before`: those that do the same as one, and those that
     /// differ at the same time. How many they are.
     fn run(
-        (program, steals_tiles): (&Program<'_>, bool),
+        program: &Program<'_>,
         planned: &[Planned],
         before: usize,
         coverage: &mut Coverage,
@@ -1608,8 +1612,10 @@ impl Audit<'_> {
         let stealing: Vec<Option<Launch>> = planned
             .iter()
             .map(|Planned { launch, origins, .. }| {
-                let pending_tiles = origins.iter().skip(1).copied().take(3).collect();
-                (steals_tiles && !origins.is_empty()).then(|| Launch { pending_tiles, ..launch.clone() })
+                (program.steals_tiles && !origins.is_empty()).then(|| Launch {
+                    pending_tiles: origins.iter().skip(1).copied().take(TILES_PER_CTA as usize).collect(),
+                    ..launch.clone()
+                })
             })
             .collect();
         let mut runs: Vec<Run<'_>> = Vec::new();
@@ -1787,7 +1793,7 @@ impl Audit<'_> {
     fn raise(&self, starts: &mut [u32], moved: &[Planned]) -> Result<bool, String> {
         let mut coverage = Coverage::new(self.program, self.abi.smem_bytes);
         audit_dump::batch("alignment")?;
-        let ran = Self::run((self.program, self.steals_tiles), moved, 0, &mut coverage);
+        let ran = Self::run(self.program, moved, 0, &mut coverage);
         audit_dump::verdict(&ran)?;
         self.moved_clusters.set(self.moved_clusters.get() + ran?);
         let moves = coverage.moves.iter().map(|((buffer, _), moves)| (*buffer, moves.bytes));
@@ -2040,7 +2046,7 @@ mod tests {
         QsaAttentionSpec, emit_attention_ptx, emit_qsa_attention_fwd_ptx,
     };
     use crate::codegen::gemm::{GemmCodegenSpec, emit_gemm_ptx};
-    use crate::codegen::inst::{Guard, Imm, Operand, ScalarOp, parse_ptx_body};
+    use crate::codegen::inst::{Guard, Imm, Operand, PtxInst, PtxStmt, ScalarOp, parse_ptx_body};
     use crate::codegen::ir::{
         GeneratedKernel, KernelDirectives, MmaDType, PtxParam, PtxParamKind, PtxType, SwizzleMode,
         encode_smem_matrix_desc, swizzle_lbo_sbo,
@@ -2939,6 +2945,71 @@ mod tests {
             subbyte_fp4: false,
             starts: Default::default(),
             ptx_blake3: [0; 32],
+        }
+    }
+
+    /// An inner loop recomputes the row address from the enclosing loop's counter.
+    /// Reentering it must see the next row even if a cached input is a vector of
+    /// thread indices. A later row may overrun or change the membership of a
+    /// shuffle. A missing barrier lets another warp see a producer too early.
+    #[test]
+    fn a_reentered_address_run_keeps_the_single_step_hazards() {
+        let mut abi = row_of_floats(1);
+        abi.arg_specs[0].dims[0] = DimConstraint::Fixed(256);
+        let param = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
+        for (rows, wait, mask, clean) in [
+            (2, "bar.sync 0;", "0xffffffff", true),
+            (3, "bar.sync 0;", "0xffffffff", false),
+            (2, "", "0xffffffff", false),
+            (2, "bar.sync 0;", "%r7", false),
+        ] {
+            let body = format!(
+                "ld.param.u64 %rd0, [in];
+                 ld.param.u64 %rd1, [out];
+                 mov.u32 %r0, %tid.x;
+                 mov.u32 %r1, 0;
+                 L_ROW:
+                 sub.u32 %r7, 0xffffffff, %r1;
+                 mov.u32 %r2, 0;
+                 L_TURN:
+                 shfl.sync.bfly.b32 %r6, %r0, 1, 31, {mask};
+                 mad.lo.u32 %r3, %r1, 128, %r6;
+                 mul.wide.u32 %rd2, %r3, 4;
+                 add.u64 %rd3, %rd0, %rd2;
+                 ld.global.f32 %f1, [%rd3];
+                 shl.b32 %r4, %r0, 2;
+                 xor.b32 %r5, %r4, 128;
+                 st.shared.f32 [%r4], %f1;
+                 {wait}
+                 ld.shared.f32 %f2, [%r5];
+                 bar.sync 0;
+                 add.u32 %r2, %r2, 1;
+                 setp.lt.u32 %p0, %r2, 5;
+                 @%p0 bra L_TURN;
+                 add.u32 %r1, %r1, 1;
+                 setp.lt.u32 %p1, %r1, {rows};
+                 @%p1 bra L_ROW;
+                 mul.wide.u32 %rd4, %r0, 4;
+                 add.u64 %rd5, %rd1, %rd4;
+                 st.global.f32 [%rd5], %f2;
+                 ret;"
+            );
+            let kernel = PtxKernel {
+                name: "reentered".into(), params: vec![param("in"), param("out")],
+                directives: KernelDirectives::default(), extern_shared_sym: None,
+                reg_decls: Vec::new(), body: vec![body].into(),
+            };
+            let mut program = Program::lower(kernel.body.stmts().unwrap()).unwrap();
+            let run = |p: &Program<'_>| audit_program(&kernel, &abi, facts(TargetSm::Sm90a), 0, p)
+                .map(|found| (found.starts, found.defects, found.alike_turns));
+            let accelerated = run(&program);
+            let reused = program.single_step();
+            if !wait.is_empty() {
+                assert!(reused);
+            }
+            let reference = run(&program);
+            assert_eq!(reference.is_ok(), clean, "{reference:?}");
+            assert_eq!(accelerated, reference);
         }
     }
 
