@@ -1232,7 +1232,9 @@ theorem derive_sinkhorn_plan_spec
                                         have h1 : 1 ≤ threads.val * hh.val := Nat.mul_pos (by omega) hhh_lo
                                         omega
                                       step as ⟨avail_ckpt_smem, havail⟩
-                                      step as ⟨⟨kept_checkpoints, checkpoint_every⟩, hkept_bound, hce_pos, hcov⟩
+                                      step as ⟨sched, hkept_bound, hce_pos, hcov⟩
+                                      rcases sched with ⟨kept_checkpoints, checkpoint_every⟩
+                                      dsimp only at hkept_bound hce_pos hcov ⊢
                                       have hkept_max : kept_checkpoints.val * (threads.val * hh.val * 4) ≤
                                           facts.max_smem_bytes.val - base_smem.val := by
                                         rw [hpc] at hkept_bound; omega
