@@ -43,11 +43,11 @@ use rime_ptx::codegen::rows::plan::GateActivation;
 use crate::plan::{PlanOutcome, PlanResult};
 use crate::compile::CompiledKernel;
 use crate::stage4_bridge::{
-    AttrMap, PlanCursor, Stage4LaunchInput, Stage4LaunchPlan, check_compile_target, check_plan_target,
-    decay_kind_from_u8, decay_kind_to_u8, device_facts, emission_failure, emit_reason,
-    finalize_stage4_compile, finalize_stage4_compile_launches, finalize_stage4_plan_abi,
-    finalize_stage4_plan_launches, io_dtype_from_u8, io_dtype_to_u8, parse_recurrence_decay_attr,
-    positive_u32_dim, wire_dtype_to_io_dtype,
+    AttrMap, PlanCursor, Stage4LaunchInput, Stage4LaunchPlan, check_compile_target,
+    check_plan_target, device_facts, emission_failure, emit_reason, finalize_stage4_compile,
+    finalize_stage4_compile_launches, finalize_stage4_plan_abi, finalize_stage4_plan_launches,
+    io_dtype_from_u8, io_dtype_to_u8, pack_flags_u8, parse_recurrence_decay_attr,
+    positive_u32_dim, wire_dtype_to_io_dtype, wire_enum, write_wire,
 };
 use crate::wire::{CompileKernelRequest, Dtype, OutputAlias, RegionPlanRequest, ScratchBufferSpec};
 use crate::{RIME_XLA_ABI_VERSION, XlaError};
@@ -123,23 +123,6 @@ impl Stage4RecurrenceKind {
         }
     }
 
-    const fn to_u8(self) -> u8 {
-        match self {
-            Self::RecurrentStep => 0,
-            Self::RecurrentBackward => 1,
-            Self::DepthwiseConv1dFwd => 2,
-            Self::DepthwiseConv1dBwd => 3,
-            Self::RecurrentStepPool => 4,
-            Self::ChunkBwdDqDh => 5,
-            Self::ChunkBwdWyKey => 6,
-            Self::RecurrentStepStaged => 7,
-            Self::ChunkFwdWu => 8,
-            Self::ChunkFwdH => 9,
-            Self::ChunkFwdO => 10,
-            Self::ChunkWuBwd => 11,
-        }
-    }
-
     /// Whether it is a chunked stage, whose plan carries the requested chunk size and value block and states its
     /// keys' heads (`Stage4RecurrencePlan::key_heads`): each reads the layer's `[B, T, H, D]` operands and grouped
     /// keys in place.
@@ -150,27 +133,22 @@ impl Stage4RecurrenceKind {
                 | Self::ChunkWuBwd
         )
     }
-
-    fn from_u8(tag: u8) -> Result<Self, XlaError> {
-        match tag {
-            0 => Ok(Self::RecurrentStep),
-            1 => Ok(Self::RecurrentBackward),
-            2 => Ok(Self::DepthwiseConv1dFwd),
-            3 => Ok(Self::DepthwiseConv1dBwd),
-            4 => Ok(Self::RecurrentStepPool),
-            5 => Ok(Self::ChunkBwdDqDh),
-            6 => Ok(Self::ChunkBwdWyKey),
-            7 => Ok(Self::RecurrentStepStaged),
-            8 => Ok(Self::ChunkFwdWu),
-            9 => Ok(Self::ChunkFwdH),
-            10 => Ok(Self::ChunkFwdO),
-            11 => Ok(Self::ChunkWuBwd),
-            other => Err(XlaError::Wire(format!(
-                "unknown Stage4RecurrenceKind tag {other}"
-            ))),
-        }
-    }
 }
+
+wire_enum!(Stage4RecurrenceKind, "Stage4RecurrenceKind" => {
+    0 => Stage4RecurrenceKind::RecurrentStep,
+    1 => Stage4RecurrenceKind::RecurrentBackward,
+    2 => Stage4RecurrenceKind::DepthwiseConv1dFwd,
+    3 => Stage4RecurrenceKind::DepthwiseConv1dBwd,
+    4 => Stage4RecurrenceKind::RecurrentStepPool,
+    5 => Stage4RecurrenceKind::ChunkBwdDqDh,
+    6 => Stage4RecurrenceKind::ChunkBwdWyKey,
+    7 => Stage4RecurrenceKind::RecurrentStepStaged,
+    8 => Stage4RecurrenceKind::ChunkFwdWu,
+    9 => Stage4RecurrenceKind::ChunkFwdH,
+    10 => Stage4RecurrenceKind::ChunkFwdO,
+    11 => Stage4RecurrenceKind::ChunkWuBwd,
+});
 
 /// Extra fields carried exclusively by `Stage4RecurrenceKind::RecurrentStepStaged`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,28 +245,14 @@ impl StagedStepExtra {
     }
 }
 
-fn conv_order_to_u8(order: ConvChannelOrder) -> u8 {
-    match order {
-        ConvChannelOrder::Qkv => 0,
-        ConvChannelOrder::Vqk => 1,
-        ConvChannelOrder::Kqv => 2,
-        ConvChannelOrder::Qvk => 3,
-        ConvChannelOrder::Kvq => 4,
-        ConvChannelOrder::Vkq => 5,
-    }
-}
-
-fn conv_order_from_u8(tag: u8) -> Result<ConvChannelOrder, XlaError> {
-    match tag {
-        0 => Ok(ConvChannelOrder::Qkv),
-        1 => Ok(ConvChannelOrder::Vqk),
-        2 => Ok(ConvChannelOrder::Kqv),
-        3 => Ok(ConvChannelOrder::Qvk),
-        4 => Ok(ConvChannelOrder::Kvq),
-        5 => Ok(ConvChannelOrder::Vkq),
-        other => Err(XlaError::Wire(format!("unknown ConvChannelOrder tag {other}"))),
-    }
-}
+wire_enum!(ConvChannelOrder, "ConvChannelOrder" => {
+    0 => ConvChannelOrder::Qkv,
+    1 => ConvChannelOrder::Vqk,
+    2 => ConvChannelOrder::Kqv,
+    3 => ConvChannelOrder::Qvk,
+    4 => ConvChannelOrder::Kvq,
+    5 => ConvChannelOrder::Vkq,
+});
 
 /// Canonical lossless plan record persisted in `RXR4` backend configs (every field is encoded
 /// and round-trips byte-for-byte with zero silently dropped fields).
@@ -850,27 +814,27 @@ impl Stage4RecurrencePlan {
         self.validate_self().map_err(XlaError::Wire)?;
         let mut out = Vec::with_capacity(72);
         out.extend_from_slice(MAGIC_STAGE4_RECURRENCE_PLAN);
-        out.extend_from_slice(&RIME_XLA_ABI_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.target_sm.as_u16().to_le_bytes());
-        out.push(self.kind.to_u8());
-        out.push(io_dtype_to_u8(self.io_dtype));
-        out.push(decay_kind_to_u8(self.decay));
-        out.push(u8::from(self.delta_rule));
-        out.extend_from_slice(&self.batch.to_le_bytes());
-        out.extend_from_slice(&self.seq_len.to_le_bytes());
-        out.extend_from_slice(&self.num_heads.to_le_bytes());
-        out.extend_from_slice(&self.key_dim.to_le_bytes());
-        out.extend_from_slice(&self.value_dim.to_le_bytes());
-        out.extend_from_slice(&self.conv_width.to_le_bytes());
-        out.push(u8::from(self.has_skip));
-        out.push(u8::from(self.has_state_in));
-        out.push(u8::from(self.has_state_out));
-        out.push(u8::from(self.has_silu));
-        out.push(u8::from(self.has_bias));
-        out.push(u8::from(self.accurate));
-        out.push(u8::from(self.uses_pdl));
-        out.extend_from_slice(&self.max_smem_bytes.to_le_bytes());
-        out.extend_from_slice(&self.sm_count.to_le_bytes());
+        write_wire(&mut out, &RIME_XLA_ABI_VERSION)?;
+        write_wire(&mut out, &self.target_sm)?;
+        write_wire(&mut out, &self.kind)?;
+        write_wire(&mut out, &self.io_dtype)?;
+        write_wire(&mut out, &self.decay)?;
+        write_wire(&mut out, &self.delta_rule)?;
+        write_wire(&mut out, &self.batch)?;
+        write_wire(&mut out, &self.seq_len)?;
+        write_wire(&mut out, &self.num_heads)?;
+        write_wire(&mut out, &self.key_dim)?;
+        write_wire(&mut out, &self.value_dim)?;
+        write_wire(&mut out, &self.conv_width)?;
+        write_wire(&mut out, &self.has_skip)?;
+        write_wire(&mut out, &self.has_state_in)?;
+        write_wire(&mut out, &self.has_state_out)?;
+        write_wire(&mut out, &self.has_silu)?;
+        write_wire(&mut out, &self.has_bias)?;
+        write_wire(&mut out, &self.accurate)?;
+        write_wire(&mut out, &self.uses_pdl)?;
+        write_wire(&mut out, &self.max_smem_bytes)?;
+        write_wire(&mut out, &self.sm_count)?;
         if matches!(self.kind, Stage4RecurrenceKind::RecurrentStep) {
             // Preserve ABI v3 wire compatibility for unmasked `RecurrentStep` plans (absent trailer
             // means `has_active = false`); append `1u8` only when `has_active = true`.
@@ -878,71 +842,70 @@ impl Stage4RecurrencePlan {
                 out.push(1u8);
             }
         } else if self.kind.chunked() {
-            out.extend_from_slice(&self.requested_chunk_size.to_le_bytes());
-            out.extend_from_slice(&self.requested_value_block.to_le_bytes());
-            out.extend_from_slice(&self.key_heads.to_le_bytes());
-            out.extend_from_slice(&self.chunks.to_le_bytes());
-            out.push(u8::from(self.reads));
-            out.extend_from_slice(&self.slots.given.to_le_bytes());
-            out.extend_from_slice(&self.slots.held.to_le_bytes());
-            out.extend_from_slice(&self.slots.entries.to_le_bytes());
-            out.push(u8::from(self.gated) | (u8::from(self.slots.independent) << 1));
+            write_wire(&mut out, &self.requested_chunk_size)?;
+            write_wire(&mut out, &self.requested_value_block)?;
+            write_wire(&mut out, &self.key_heads)?;
+            write_wire(&mut out, &self.chunks)?;
+            write_wire(&mut out, &self.reads)?;
+            write_wire(&mut out, &self.slots.given)?;
+            write_wire(&mut out, &self.slots.held)?;
+            write_wire(&mut out, &self.slots.entries)?;
+            out.push(pack_flags_u8(&[self.gated, self.slots.independent]));
             let (form, ranks) = match self.readout {
                 ChunkReadout::After => (0u8, 1u32),
                 ChunkReadout::Before => (1, 1),
                 ChunkReadout::Apart { ranks } => (2, ranks),
             };
             out.push(form);
-            out.extend_from_slice(&ranks.to_le_bytes());
-            out.push(u8::from(self.wide));
-            out.push(u8::from(self.own));
+            write_wire(&mut out, &ranks)?;
+            write_wire(&mut out, &self.wide)?;
+            write_wire(&mut out, &self.own)?;
         } else if matches!(self.kind, Stage4RecurrenceKind::RecurrentStepStaged) {
             let st = self.staged.ok_or_else(|| {
                 XlaError::Wire("RecurrentStepStaged missing staged metadata".into())
             })?;
-            out.push(io_dtype_to_u8(st.state_dtype));
-            out.push(io_dtype_to_u8(st.hist_dtype));
-            out.push(io_dtype_to_u8(st.taps_dtype));
-            out.push(io_dtype_to_u8(st.cbias_dtype));
-            out.push(io_dtype_to_u8(st.out_weight_dtype));
-            out.extend_from_slice(&st.key_heads.to_le_bytes());
-            out.push(conv_order_to_u8(st.conv_order));
-            let flags = u8::from(st.has_active)
-                | (u8::from(st.qk_l2norm) << 1)
-                | (u8::from(st.has_gated_rmsnorm) << 2)
-                | (u8::from(st.gate_first) << 3)
-                | (u8::from(st.norm_round_in) << 4)
-                | (u8::from(st.stochastic_bf16_state) << 5)
-                | (u8::from(st.last_only) << 6)
-                | (u8::from(!st.has_output) << 7);
-            out.push(flags);
-            out.extend_from_slice(&st.q_scale_bits.to_le_bytes());
-            out.extend_from_slice(&st.norm_eps_bits.to_le_bytes());
+            write_wire(&mut out, &st.state_dtype)?;
+            write_wire(&mut out, &st.hist_dtype)?;
+            write_wire(&mut out, &st.taps_dtype)?;
+            write_wire(&mut out, &st.cbias_dtype)?;
+            write_wire(&mut out, &st.out_weight_dtype)?;
+            write_wire(&mut out, &st.key_heads)?;
+            write_wire(&mut out, &st.conv_order)?;
+            out.push(pack_flags_u8(&[
+                st.has_active,
+                st.qk_l2norm,
+                st.has_gated_rmsnorm,
+                st.gate_first,
+                st.norm_round_in,
+                st.stochastic_bf16_state,
+                st.last_only,
+                !st.has_output,
+            ]));
+            write_wire(&mut out, &st.q_scale_bits)?;
+            write_wire(&mut out, &st.norm_eps_bits)?;
             // The options past the flags byte, a trailer of their own where any is not its default (a plan
             // of none ends as one before them did).
             if st.options() != 0 || st.out_dtype != self.io_dtype {
                 out.push(st.options());
-                out.push(io_dtype_to_u8(st.out_dtype));
+                write_wire(&mut out, &st.out_dtype)?;
                 st.encode_gates(&mut out);
             }
         } else if let Some(conv) = &self.conv {
             // A conv's options, a trailer where it has any (a plain conv's plan ends as before): its taps' and
             // bias's dtypes after its eps where either is not fp32 (bit 2).
-            out.push(
-                u8::from(conv.has_valid) | (u8::from(conv.has_documents) << 1) | (u8::from(conv.typed_params()) << 2),
-            );
-            out.extend_from_slice(&conv.norm_eps_bits.to_le_bytes());
+            out.push(pack_flags_u8(&[conv.has_valid, conv.has_documents, conv.typed_params()]));
+            write_wire(&mut out, &conv.norm_eps_bits)?;
             if conv.typed_params() {
-                out.push(io_dtype_to_u8(conv.taps_dtype));
-                out.push(io_dtype_to_u8(conv.bias_dtype));
+                write_wire(&mut out, &conv.taps_dtype)?;
+                write_wire(&mut out, &conv.bias_dtype)?;
             }
             let count = u32::try_from(conv.pieces.len())
                 .map_err(|_| XlaError::Wire("DepthwiseConv1d piece count exceeds u32".into()))?;
-            out.extend_from_slice(&count.to_le_bytes());
+            write_wire(&mut out, &count)?;
             for piece in &conv.pieces {
-                out.extend_from_slice(&piece.width.to_le_bytes());
-                out.extend_from_slice(&piece.head.to_le_bytes());
-                out.push(io_dtype_to_u8(piece.out_dtype));
+                write_wire(&mut out, &piece.width)?;
+                write_wire(&mut out, &piece.head)?;
+                write_wire(&mut out, &piece.out_dtype)?;
             }
         }
         Ok(out)
@@ -950,12 +913,10 @@ impl Stage4RecurrencePlan {
 
     pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
         let mut cur = PlanCursor::new(bytes, MAGIC_STAGE4_RECURRENCE_PLAN, "Stage4RecurrencePlan")?;
-        let sm_code = cur.read_u16()?;
-        let target_sm = TargetSm::from_u16(sm_code)
-            .ok_or_else(|| XlaError::Wire(format!("unknown TargetSm code {sm_code}")))?;
-        let kind = Stage4RecurrenceKind::from_u8(cur.read_u8()?)?;
-        let io_dtype = io_dtype_from_u8(cur.read_u8()?)?;
-        let decay = decay_kind_from_u8(cur.read_u8()?)?;
+        let target_sm: TargetSm = cur.read_wire()?;
+        let kind: Stage4RecurrenceKind = cur.read_wire()?;
+        let io_dtype: ReductionIoDType = cur.read_wire()?;
+        let decay: DecayKind = cur.read_wire()?;
         let delta_rule = cur.read_bool()?;
         let batch = cur.read_u32()?;
         let seq_len = cur.read_u32()?;
@@ -991,19 +952,19 @@ impl Stage4RecurrencePlan {
         } else if kind.chunked() {
             (false, cur.read_u32()?, cur.read_u32()?, None)
         } else if matches!(kind, Stage4RecurrenceKind::RecurrentStepStaged) {
-            let state_dtype = io_dtype_from_u8(cur.read_u8()?)?;
-            let hist_dtype = io_dtype_from_u8(cur.read_u8()?)?;
-            let taps_dtype = io_dtype_from_u8(cur.read_u8()?)?;
-            let cbias_dtype = io_dtype_from_u8(cur.read_u8()?)?;
-            let out_weight_dtype = io_dtype_from_u8(cur.read_u8()?)?;
+            let state_dtype = cur.read_wire()?;
+            let hist_dtype = cur.read_wire()?;
+            let taps_dtype = cur.read_wire()?;
+            let cbias_dtype = cur.read_wire()?;
+            let out_weight_dtype = cur.read_wire()?;
             let key_heads = cur.read_u32()?;
-            let conv_order = conv_order_from_u8(cur.read_u8()?)?;
+            let conv_order = cur.read_wire()?;
             let flags = cur.read_u8()?;
             let q_scale_bits = cur.read_u32()?;
             let norm_eps_bits = cur.read_u32()?;
             let (options, out_dtype) = if cur.remaining() > 0 {
-                let options = cur.read_u8()?;
-                let out_dtype = io_dtype_from_u8(cur.read_u8()?)?;
+                let options = cur.read_flags_u8(7, "RecurrentStepStaged option")?;
+                let out_dtype: ReductionIoDType = cur.read_wire()?;
                 if options == 0 && out_dtype == io_dtype {
                     return Err(XlaError::Wire(
                         "non-canonical default options trailer in RecurrentStepStaged plan".into(),
@@ -1013,11 +974,6 @@ impl Stage4RecurrencePlan {
             } else {
                 (0, io_dtype)
             };
-            if options & 0x80 != 0 {
-                return Err(XlaError::Wire(format!(
-                    "unknown RecurrentStepStaged option bits {options:#x}"
-                )));
-            }
             let gates = if options & 0x40 != 0 { StagedStepExtra::decode_gates(&mut cur)? } else { StepGates::Given };
             let readout = match (options >> 4) & 3 {
                 0 => StagedReadout::After,
@@ -1070,10 +1026,7 @@ impl Stage4RecurrencePlan {
         let reads = kind.chunked() && cur.read_u8()? != 0;
         let (slots, gated) = if kind.chunked() {
             let (given, held, entries) = (cur.read_u32()?, cur.read_u32()?, cur.read_u32()?);
-            let flags = cur.read_u8()?;
-            if flags & !3 != 0 {
-                return Err(XlaError::Wire(format!("unknown chunk state flags {flags}")));
-            }
+            let flags = cur.read_flags_u8(2, "chunk state")?;
             (ChunkSlots { given, held, entries, independent: flags & 2 != 0 }, flags & 1 != 0)
         } else {
             (ChunkSlots::NONE, false)
@@ -1094,13 +1047,10 @@ impl Stage4RecurrencePlan {
         let conv = if matches!(kind, Stage4RecurrenceKind::DepthwiseConv1dFwd | Stage4RecurrenceKind::DepthwiseConv1dBwd)
             && cur.remaining() > 0
         {
-            let flags = cur.read_u8()?;
-            if flags & !7 != 0 {
-                return Err(XlaError::Wire(format!("unknown DepthwiseConv1d option bits {flags:#x}")));
-            }
+            let flags = cur.read_flags_u8(3, "DepthwiseConv1d option")?;
             let norm_eps_bits = cur.read_u32()?;
             let (taps_dtype, bias_dtype) = if flags & 4 != 0 {
-                (io_dtype_from_u8(cur.read_u8()?)?, io_dtype_from_u8(cur.read_u8()?)?)
+                (cur.read_wire()?, cur.read_wire()?)
             } else {
                 (ReductionIoDType::F32, ReductionIoDType::F32)
             };
@@ -1113,7 +1063,7 @@ impl Stage4RecurrencePlan {
             for _ in 0..count {
                 let width = cur.read_u32()?;
                 let head = cur.read_u32()?;
-                pieces.push(ConvPiece { width, head, out_dtype: io_dtype_from_u8(cur.read_u8()?)? });
+                pieces.push(ConvPiece { width, head, out_dtype: cur.read_wire()? });
             }
             let conv = ConvExtra {
                 pieces,

@@ -313,6 +313,47 @@ impl WireCodec for Program {
     }
 }
 
+impl WireCodec for Option<u32> {
+    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
+        match self {
+            Some(v) => {
+                out.push(1);
+                v.wire_encode(out)
+            }
+            None => {
+                out.push(0);
+                Ok(())
+            }
+        }
+    }
+    fn wire_decode(cur: &mut PlanCursor<'_>) -> Result<Self, XlaError> {
+        if cur.read_bool()? {
+            Ok(Some(cur.read_u32()?))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl WireCodec for AttentionMask {
+    fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), XlaError> {
+        let (tag, window_size) = attention_mask_to_wire(*self);
+        out.push(tag);
+        window_size.wire_encode(out)
+    }
+    fn wire_decode(cur: &mut PlanCursor<'_>) -> Result<Self, XlaError> {
+        let tag = cur.read_u8()?;
+        let window_size = cur.read_u32()?;
+        attention_mask_from_wire(tag, window_size)
+    }
+}
+
+wire_enum!(DecayKind, "DecayKind" => {
+    0 => DecayKind::None,
+    1 => DecayKind::PerHead,
+    2 => DecayKind::PerKeyDim,
+});
+
 wire_enum!(ReductionIoDType, "ReductionIoDType" => {
     0 => ReductionIoDType::F32,
     1 => ReductionIoDType::Bf16,
@@ -371,17 +412,6 @@ pub(crate) fn mma_dtype_to_u8(dt: MmaDType) -> u8 {
 
 pub(crate) fn mma_dtype_from_u8(v: u8) -> Result<MmaDType, XlaError> {
     let mut cur = PlanCursor { bytes: &[v], pos: 0, label: "MmaDType" };
-    cur.read_wire()
-}
-
-pub(crate) fn swizzle_to_u8(sw: SwizzleMode) -> u8 {
-    let mut b = Vec::with_capacity(1);
-    let _ = sw.wire_encode(&mut b);
-    b[0]
-}
-
-pub(crate) fn swizzle_from_u8(v: u8) -> Result<SwizzleMode, XlaError> {
-    let mut cur = PlanCursor { bytes: &[v], pos: 0, label: "SwizzleMode" };
     cur.read_wire()
 }
 
@@ -1382,23 +1412,6 @@ pub(crate) fn positive_u32_dim(val: u64, label: &str) -> Result<u32, String> {
         return Err(format!("{label} must be positive"));
     }
     u32::try_from(val).map_err(|_| format!("{label}={val} exceeds u32::MAX"))
-}
-
-pub(crate) fn decay_kind_to_u8(decay: DecayKind) -> u8 {
-    match decay {
-        DecayKind::None => 0,
-        DecayKind::PerHead => 1,
-        DecayKind::PerKeyDim => 2,
-    }
-}
-
-pub(crate) fn decay_kind_from_u8(tag: u8) -> Result<DecayKind, XlaError> {
-    match tag {
-        0 => Ok(DecayKind::None),
-        1 => Ok(DecayKind::PerHead),
-        2 => Ok(DecayKind::PerKeyDim),
-        other => Err(XlaError::Wire(format!("unknown DecayKind tag {other}"))),
-    }
 }
 
 pub(crate) fn parse_recurrence_decay_attr(s: &str) -> Result<DecayKind, String> {
