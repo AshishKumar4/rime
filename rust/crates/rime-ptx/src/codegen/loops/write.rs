@@ -1184,7 +1184,14 @@ impl<'a> Body<'a> {
             }
             address
         });
-        (address, by.unwrap_or(0) * step as i64 * bytes as i64)
+        let offset = by.unwrap_or(0) * step as i64 * bytes as i64;
+        // What an address adds to its register is a signed word of 32 bits (PTX ISA, "Addresses as Operands"); more
+        // than that, as a step of a vector along a stride of gigabytes is, is added to the register first.
+        if i32::try_from(offset).is_ok() {
+            return (address, offset);
+        }
+        let op = if offset < 0 { "sub.u64" } else { "add.u64" };
+        (self.out.op(Bank::B64, op, &[&address, &offset.unsigned_abs().to_string()]), 0)
     }
 
     /// The register with an element, or with its bits where it is a float of 16.
