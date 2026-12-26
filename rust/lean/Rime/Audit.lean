@@ -936,6 +936,12 @@ def guarantees : List Guarantee := [
       tensors that share a byte, all uses of one are over before any of the other starts; and what is read \
       of a workspace tensor, an operation that writes all of it has written before" },
   { entry := `rime_graph.check.check,
+    proof := `Rime.Graph.accepted_donation
+    runs := [`rime_graph.check.overlap]
+    domain := "given root accesses for a donated slice and each other old reader, the placer's \
+      interval check for same-step and later readers and the plan's waits imply every reader \
+      of a written byte is finished before the write, assuming the kernel's own alias contract" },
+  { entry := `rime_graph.check.check,
     proof := `Rime.Graph.accepted_bound
     domain := "the same, of two accepted plans of one program: neither's bound is above the other's \
       workspace, so a plan as small as its bound is the smallest" },

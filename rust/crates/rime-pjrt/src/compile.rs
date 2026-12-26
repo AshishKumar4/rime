@@ -425,28 +425,21 @@ impl Placer<'_> {
     /// Whether `work` can compute `value` where `old` is: it does not read that, or only what it is about to replace.
     fn updates(&self, work: &mut Work, value: Value, old: Value) -> bool {
         let reads = self.reads(work, old);
-        let to = work.writes.iter().position(|write| *write == value).unwrap_or_default();
+        let to = work.writes.iter().position(|write| *write == value).expect("the result being placed");
         match reads[..] {
             [] => true,
             [from] if work.updates().contains(&(to, from)) => true,
-            [from] => match &mut work.doing {
-                Doing::Loops(loops) if loops.in_place.is_empty() && loops.can_update(to, from) => {
-                    loops.in_place.push((to, from));
-                    true
-                }
-                Doing::Phases(phases) => match (phases.stored(to), phases.given(from)) {
-                    (Some((phase, output)), Some((of, input))) if phase == of => {
-                        let loops = &mut phases.phases[phase];
-                        let fits = loops.in_place.is_empty() && loops.can_update(output, input);
-                        if fits {
-                            loops.in_place.push((output, input));
-                        }
-                        fits
-                    }
-                    _ => false,
-                },
-                _ => false,
-            },
+            [from] => {
+                let (loops, output, input) = match &mut work.doing {
+                    Doing::Loops(loops) => (loops.as_mut(), to, from),
+                    Doing::Phases(phases) => match (phases.stored(to), phases.given(from)) {
+                        (Some((phase, output)), Some((of, input))) if phase == of => (&mut phases.phases[phase], output, input),
+                        _ => return false,
+                    },
+                    _ => return false,
+                };
+                loops.try_update(output, input)
+            }
             _ => false,
         }
     }

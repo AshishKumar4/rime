@@ -32,6 +32,22 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     *value = *other;
                 }
             }
+            // An optimizer may select a whole parameter bank against its old value. A
+            // uniform predicate or identical alternatives need no data from the other arm.
+            // Resolve the name here, before donation and before the last-use analysis.
+            if let (Op::Select, [predicate, yes, no]) = (&node.op, &node.operands[..]) {
+                let selected = if yes == no {
+                    Some(yes)
+                } else {
+                    known.get(predicate).filter(|literal| literal.splat).map(|literal| {
+                        if literal.bytes[0] == 0 { no } else { yes }
+                    })
+                };
+                if let Some(&value) = selected {
+                    same.insert(node.results[0], value);
+                    continue;
+                }
+            }
             let made = match folded(program, &node, &known)? {
                 Some(literals) => node.results.iter().zip(literals).map(|(value, literal)| constant(*value, literal)).collect(),
                 None => vec![sliced(program, node, &known)],
@@ -77,7 +93,7 @@ fn key(program: &Program, node: &Node) -> Option<Key> {
             | Op::Send { .. }
             | Op::Recv { .. }
     );
-    if own {
+    if own || matches!(&node.op, Op::Composite(c) if crate::frames::transfers_in(program, &[program.functions[c.function].body])) {
         return None;
     }
     let made = node.results.iter().map(|value| program.values[*value].clone()).collect();
@@ -195,7 +211,7 @@ fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Re
     let ins: Vec<Bytes> = (literals.iter().zip(&shapes))
         .map(|(literal, shape)| eval::literal(literal, shape).map(Rc::new))
         .collect::<Result<_, _>>()?;
-    let results = eval::node(program, node, ins, &Alone(0))?;
+    let results = eval::node(program, node, ins, &Alone(0), None)?;
     Ok(Some(results.iter().zip(&made).map(|(bytes, shape)| literal(bytes, shape)).collect()))
 }
 

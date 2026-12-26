@@ -4817,8 +4817,11 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         ]);
     }
     // A stage of codes lands in its own area, and only its conversion into the tiles waits (`emit_code_stage_end`).
-    let refills = spec.walked_tiles() > spec.stages || (skip_bits && spec.walked_tiles() >= spec.stages);
-    if refills && codes.is_none() {
+    // Inside the tile loop `%r_iter < walked_tiles()`, so a tile refills a stage only when `walked_tiles() > stages`;
+    // the post-loop `skip_bits` sentinel pushes one extra entry, so it refills when `walked_tiles() >= stages`.
+    let tile_refills = spec.walked_tiles() > spec.stages;
+    let sentinel_refills = skip_bits && spec.walked_tiles() >= spec.stages;
+    if tile_refills && codes.is_none() {
         body.extend([
             format!("setp.lt.u32 %p_prefill, %r_iter, {};", spec.stages),
             "@%p_prefill bra L_H_PROD_ISSUE;".into(),
@@ -4912,7 +4915,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     // The values of a ring of their own wait for their stage apart from the keys; a tile of the first walk has none, and
     // its stage's values' barrier completes bare, so that both rings take every tile.
     if values_ring {
-        if refills {
+        if tile_refills {
             body.extend([
                 format!("setp.lt.u32 %p_prefill, %r_iter, {};", spec.stages),
                 "@%p_prefill bra L_H_PROD_V;".into(),
@@ -5000,7 +5003,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             format!("add.u32 %r_empty_bar, %r_kv_bar, {empty_bar_base};"),
             "add.u32 %r_kv_bar, %r_kv_bar, 8;".into(),
         ]);
-        if refills {
+        if sentinel_refills {
             body.extend([
                 format!("setp.lt.u32 %p_prefill, %r_iter, {};", spec.stages),
                 "@%p_prefill bra L_H_PROD_SENT_WR;".into(),
@@ -5021,7 +5024,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     // The last stage of codes, once its copies land.
     if let Some(codes) = &codes {
         body.extend(["L_H_PROD_DRAIN:".into(), "@!%p_cc_pending bra L_H_PROD_EXIT;".into(), "cp.async.wait_group 0;".into()]);
-        emit_code_stage_end(&mut body, spec, codes, (k_layout, v_layout), spec.block_kv, refills, "H_DRAIN");
+        emit_code_stage_end(&mut body, spec, codes, (k_layout, v_layout), spec.block_kv, tile_refills, "H_DRAIN");
     }
     body.extend([
         "L_H_PROD_EXIT:".into(),
@@ -7362,6 +7365,48 @@ mod tests {
                     assert_eq!(got_dq2[qi * d + j], 0.0, "skipped chunk0/1 {sm:?} dQ2[{qi},{j}]");
                 }
             }
+        }
+
+        // Case 3: Hopper `spans.bits` QSA (`runs: 1, bits: true`) with deeper rings (`stages = 3, 4`)
+        // and exact `walked_tiles == stages` window must pass full protocol audit (`L_H_SPIN_EMPTY`
+        // exercised when `walked_tiles > stages` and omitted inside the loop when `walked_tiles == stages`).
+        let bits_only_surface = AttentionSurface {
+            layout: AttentionLayout::Bhsd,
+            heads: 4,
+            spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
+            ..AttentionSurface::default()
+        };
+        for &(block_kv, stages, mask) in &[
+            (64u32, 3u32, AttentionMask::Causal),
+            (128u32, 3u32, AttentionMask::Causal),
+            (64u32, 4u32, AttentionMask::Causal),
+            (128u32, 2u32, AttentionMask::SlidingWindow { window_size: 128 }),
+        ] {
+            let spec = AttentionCodegenSpec {
+                symbol: format!("rime_attn_bits_only_sm90_bkv{block_kv}_st{stages}"),
+                target_sm: TargetSm::Sm90a,
+                direction: AttentionDirection::Forward,
+                dtype: MmaDType::Bf16,
+                block_q: 128,
+                block_kv,
+                head_dim: 64,
+                value_dim: 64,
+                stages,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: SwizzleMode::B128,
+                surface: bits_only_surface,
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            emit_attention_ptx(&spec).unwrap_or_else(|e| {
+                panic!("Hopper bits-only bkv={block_kv} st={stages} mask={mask:?} failed: {e}")
+            });
         }
     }
 

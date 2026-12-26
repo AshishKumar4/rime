@@ -326,7 +326,7 @@ fn take_apart(program: &mut Program, places: &BTreeSet<(usize, usize)>) {
     for (body, nth) in places.iter().rev() {
         let node = program.bodies[*body].nodes[*nth].clone();
         if let Op::Composite(Composite { function, .. }) = node.op {
-            let (nodes, same) = definition(program, &node, function);
+            let (nodes, same) = definition(&node, program.body_of(function));
             program.bodies[*body].nodes.splice(*nth..=*nth, nodes);
             names.extend(same);
         }

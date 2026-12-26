@@ -104,7 +104,7 @@ fn shares(part: &Part, loops: &Loops, (sums, device): (bool, u64)) -> Shares {
         let whole = part.stores.iter().all(|store| {
             let ty = loops.outputs[store.output].ty;
             let alike = store.when.is_none_or(|when| !needs[when].axis);
-            let has = store.by.is_none_or(|by| sums && (by, ty) == (Binary::Add, Ty::F32));
+            let has = store.unique || store.by.is_none_or(|by| sums && (by, ty) == (Binary::Add, Ty::F32));
             alike && has && is_vector(&store.at, axis, VECTOR / ty.bytes(), &needs)
         });
         whole.then(|| (axis, width, widest(axis, &needs)))
@@ -289,7 +289,7 @@ pub(super) fn write(loops: &Loops, target: TargetSm, device: u64) -> Result<Writ
             let then = if fold.then.is_empty() { 0 } else { product(&fold.then) };
             product(&fold.dims).saturating_add(then)
         });
-        let combined = part.stores.iter().filter(|store| store.by.is_some()).count() as u64;
+        let combined = part.stores.iter().filter(|store| store.by.is_some() && !store.unique).count() as u64;
         shares.lanes.saturating_mul(folds.saturating_add(combined.saturating_mul(steps)))
     });
     let turns = turns.max().unwrap_or(0);
@@ -366,7 +366,7 @@ pub(super) fn write_phases(phases: &Phases, target: TargetSm, device: u64) -> Re
                 let then = if fold.then.is_empty() { 0 } else { product(&fold.then) };
                 product(&fold.dims).saturating_add(then)
             });
-            let combined = part.stores.iter().filter(|store| store.by.is_some()).count() as u64;
+            let combined = part.stores.iter().filter(|store| store.by.is_some() && !store.unique).count() as u64;
             shares.lanes.saturating_mul(folds.saturating_add(combined.saturating_mul(steps)))
         });
         each.max().unwrap_or(0)
@@ -1196,30 +1196,42 @@ impl<'a> Body<'a> {
         let per = VECTOR / ty.bytes();
         if !(self.vectors && self.axis.is_some_and(|axis| is_vector(at, axis, per, &self.needs))) {
             let (address, offset) = self.address((node, false), at, (&base, ty.bytes()), step);
-            let bits = self.out.op(moved_in(ty), &format!("ld.global.{}", moved_as(ty)), &[&place(&address, offset)]);
-            return if is_half(ty) { bits } else { self.element(ty, &bits, 0) };
+            return self.load_element(ty, &place(&address, offset));
         }
         let first = step / per * per;
         let known = |step: u64| if is_half(ty) { Known::Raw(node, step) } else { Known::Node(node, step) };
         let (address, offset) = self.address((node, false), at, (&base, ty.bytes()), first);
+        let elements = self.load_vector(ty, &place(&address, offset));
+        let found = elements[(step - first) as usize].clone();
+        for (at, element) in (first..).zip(elements) {
+            self.know(known(at), &element);
+        }
+        found
+    }
+
+    fn load_element(&mut self, ty: Ty, from: &str) -> String {
+        let bits = self.out.op(moved_in(ty), &format!("ld.global.{}", moved_as(ty)), &[from]);
+        if is_half(ty) { bits } else { self.element(ty, &bits, 0) }
+    }
+
+    fn load_vector(&mut self, ty: Ty, from: &str) -> Vec<String> {
         let (bank, op, words) =
             if ty.bytes() == 8 { (Bank::B64, "ld.global.v2.b64", 2) } else { (Bank::B32, "ld.global.v4.b32", 4) };
         let words: Vec<String> = (0..words).map(|_| self.out.reg(bank)).collect();
-        self.out.put(format!("{op} {{{}}}, {};", words.join(", "), place(&address, offset)));
+        self.out.put(format!("{op} {{{}}}, {from};", words.join(", ")));
+        let per = VECTOR / ty.bytes();
         let in_word = per / words.len() as u64;
-        for (nth, word) in words.iter().enumerate() {
-            let elements: Vec<String> = if is_half(ty) {
+        let mut elements = Vec::with_capacity(per as usize);
+        for word in &words {
+            if is_half(ty) {
                 let halves = [self.out.reg(Bank::B16), self.out.reg(Bank::B16)];
                 self.out.put(format!("mov.b32 {{{}, {}}}, {word};", halves[0], halves[1]));
-                halves.into()
+                elements.extend(halves);
             } else {
-                (0..in_word).map(|at| self.element(ty, word, at)).collect()
-            };
-            for (at, element) in (first + nth as u64 * in_word..).zip(elements) {
-                self.know(known(at), &element);
+                elements.extend((0..in_word).map(|at| self.element(ty, word, at)));
             }
         }
-        self.find(&known(step)).unwrap_or_default()
+        elements
     }
 
     /// Element `nth` of those that a word holds, which is not of floats of 16 bits.
@@ -1246,28 +1258,52 @@ impl<'a> Body<'a> {
     }
 
     fn store(&mut self, nth: usize, store: &'a Store, count: u64) {
-        let Store { output, at, of, when, by } = store;
+        let Store { output, at, of, when, by, unique } = store;
         let ty = self.loops.outputs[*output].ty;
         let base = self.outputs[*output].clone();
         let per = VECTOR / ty.bytes();
         let vectors = self.vectors && !self.folds;
-        let tried = by.filter(|by| reduction(*by, ty).is_none());
+        let exclusive = by.filter(|_| *unique);
+        let atomic = by.filter(|_| !unique);
+        let tried = atomic.filter(|by| reduction(*by, ty).is_none());
         let mut step = 0;
         while step < count {
             let elements = if vectors { per } else { 1 };
             let mut values = Vec::with_capacity(elements as usize);
             for step in step..step + elements {
-                values.push(self.bits(ty, *of, step));
+                values.push(if exclusive.is_some() { self.node(*of, step) } else { self.bits(ty, *of, step) });
             }
             let (address, offset) = self.address((nth, true), at, (&base, ty.bytes()), step);
             let to = place(&address, offset);
+            let mut guard = when.map(|when| self.node(when, step));
             if let Some(by) = tried {
-                let guard = when.map(|when| self.node(when, step));
                 self.combine(by, ty, (&to, &values[0]), guard.as_deref());
                 step += elements;
                 continue;
             }
-            let statement = if let Some(op) = by.and_then(|by| reduction(by, ty)) {
+            // An out-of-bounds window's clamped address can be another update's valid
+            // destination. Skip the read too. Only private, uncached registers follow the branch.
+            let mut done = None;
+            if let Some(by) = exclusive {
+                if let Some(predicate) = guard.take() {
+                    let skip = self.out.label();
+                    self.out.put(format!("@!{predicate} bra {skip};"));
+                    done = Some(skip);
+                }
+                let old = if vectors { self.load_vector(ty, &to) } else { vec![self.load_element(ty, &to)] };
+                for (was, value) in old.into_iter().zip(&mut values) {
+                    let was = if is_half(ty) { self.out.widen(ty, &was) } else { was };
+                    let new = self.out.binary(by, ty, &was, value);
+                    *value = if is_half(ty) {
+                        self.out.narrow(ty, &new)
+                    } else if ty == Ty::Pred {
+                        self.out.op(Bank::B32, "selp.b32", &["1", "0", &new])
+                    } else {
+                        new
+                    };
+                }
+            }
+            let statement = if let Some(op) = atomic.and_then(|by| reduction(by, ty)) {
                 if vectors {
                     // Sums of floats of 32 bits, the only ones that have vectors.
                     format!("red.global.add.v4.f32 {to}, {{{}}};", values.join(", "))
@@ -1281,8 +1317,10 @@ impl<'a> Body<'a> {
             } else {
                 format!("st.global.{} {to}, {};", moved_as(ty), values[0])
             };
-            let guard = when.map(|when| self.node(when, step));
             self.out.put(guard.map_or(statement.clone(), |guard| format!("@{guard} {statement}")));
+            if let Some(skip) = done {
+                self.out.put(format!("{skip}:"));
+            }
             step += elements;
         }
     }
