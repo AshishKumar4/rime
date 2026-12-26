@@ -34,7 +34,7 @@ use crate::codegen::ir::{MmaDType, SwizzleMode};
 use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::gated_read::{GatedReadSpec, validate_gated_read_spec};
-use crate::codegen::rows::norm::RowNormPriceOpts;
+use crate::codegen::rows::norm::{RowNormPriceOpts, row_norm_fwd_warp_per_row};
 use crate::codegen::rows::plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GatherRowKind,
     GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesSpec, ROW_CONTROL_REGISTERS,
@@ -994,6 +994,7 @@ fn row_launch_work(
                 1.0
             };
             if !backward {
+                let warp_per_row = row_norm_fwd_warp_per_row(spec, opts);
                 let out_elem = match spec.epilogue {
                     RowNormEpilogue::Plain => y_elem,
                     RowNormEpilogue::RowQuantizeFp8E4M3 => 1.0,
@@ -1017,7 +1018,7 @@ fn row_launch_work(
                     + if !matches!(spec.residual, ResidualMode::None) { elems * elem } else { 0.0 }
                     + r * if is_ln { 8.0 } else { 4.0 };
                 let device_bytes = reads + writes;
-                let reread = if is_stats_only || opts.has_total {
+                let reread = if warp_per_row || is_stats_only || opts.has_total {
                     0.0
                 } else {
                     match base.cache_tier {
@@ -1028,15 +1029,33 @@ fn row_launch_work(
                     }
                 };
                 let l2_bytes = device_bytes + reread + if spec.has_weight { elems * w_elem } else { 0.0 };
-                let (stage_traffic, smem_bytes) = if opts.has_total {
-                    (0.0, base.reduce_scratch_bytes)
-                } else {
-                    let st = match base.cache_tier {
-                        RowCacheTier::SmemStaged { stage_bytes } => r * f64::from(stage_bytes) * 2.0,
-                        RowCacheTier::Streaming => 0.0,
+                let (stage_traffic, smem_bytes, shared_bytes, shuffles, whole_reductions, programs, live_regs) =
+                    if warp_per_row {
+                        let progs = i64::from(rows.div_ceil(base.warps_per_block));
+                        let regs = if is_gated { 40 } else { 32 };
+                        (0.0, 0u32, 0.0, r * 32.0 * 5.0 * red_count, 0.0, progs, regs)
+                    } else {
+                        let (st, sm) = if opts.has_total {
+                            (0.0, base.reduce_scratch_bytes)
+                        } else {
+                            let st = match base.cache_tier {
+                                RowCacheTier::SmemStaged { stage_bytes } => r * f64::from(stage_bytes) * 2.0,
+                                RowCacheTier::Streaming => 0.0,
+                            };
+                            (st, base.total_smem_bytes)
+                        };
+                        let regs = if is_gated { 44 } else { 36 };
+                        (
+                            st,
+                            sm,
+                            warp_reduce_smem(r, base.warps_per_block, red_count) + st,
+                            warp_reduce_shuffles(r, base.threads_per_block, red_count),
+                            r * red_count,
+                            i64::from(rows),
+                            regs,
+                        )
                     };
-                    (st, base.total_smem_bytes)
-                };
+                let _ = stage_traffic;
                 let narrow_terms = f64::from(u8::from(elem < 4.0))
                     + f64::from(u8::from(out_elem > 0.0 && out_elem < 4.0))
                     + f64::from(u8::from(is_gated && g_elem < 4.0))
@@ -1045,7 +1064,7 @@ fn row_launch_work(
                 let work = Work {
                     device_bytes,
                     l2_bytes,
-                    shared_bytes: warp_reduce_smem(r, base.warps_per_block, red_count) + stage_traffic,
+                    shared_bytes,
                     operations: elems
                         * (if opts.has_total {
                             2.0
@@ -1057,12 +1076,12 @@ fn row_launch_work(
                             + if !matches!(spec.residual, ResidualMode::None) { 2.0 } else { 0.0 }),
                     exponentials: if is_gated { elems } else { 0.0 },
                     conversions: elems * narrow_terms,
-                    shuffles: warp_reduce_shuffles(r, base.threads_per_block, red_count),
-                    whole_reductions: r * red_count,
+                    shuffles,
+                    whole_reductions,
                     kernels: 1.0,
                     ..Work::default()
                 };
-                Ok((work, i64::from(rows), base.threads_per_block, smem_bytes, 0))
+                Ok((work, programs, base.threads_per_block, smem_bytes, live_regs))
             } else {
                 if matches!(spec.epilogue, RowNormEpilogue::RowQuantizeFp8E4M3) {
                     return Err(RowSpecError::InvalidBlockQuantConfig);
@@ -1134,7 +1153,7 @@ fn row_launch_work(
                     kernels: 1.0,
                     ..Work::default()
                 };
-                Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, 0))
+                Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, 48))
             }
         }
         RowPriceSpec::Swiglu(spec) => {
@@ -1731,6 +1750,68 @@ pub fn row_plan_rank_key(
         .map_err(RowSpecError::Legalize)
 }
 
+/// Legal and active warp-count candidates for one `rows` decision so narrow rows never evaluate
+/// dead-thread CTAs (e.g. 1,024 threads on a 128-element row where only 16 threads touch data).
+fn row_candidate_warps(
+    spec: RowPriceSpec,
+    rows: u32,
+    cols: u32,
+    facts: &NvidiaTargetFacts,
+) -> Vec<u32> {
+    let max_warps = facts.max_threads_per_block.min(1024) / 32;
+    let pow2 = |cap: u32| -> Vec<u32> {
+        let limit = max_warps.min(cap.max(1));
+        [1u32, 2, 4, 8, 16, 32]
+            .into_iter()
+            .filter(|&w| w <= limit)
+            .collect()
+    };
+    match spec {
+        RowPriceSpec::Sinkhorn(_) => (1..=max_warps).collect(),
+        RowPriceSpec::BlockQuantize { spec: bq, .. } if bq.dual_orientation => vec![4],
+        RowPriceSpec::BlockQuantize { scale_group_blocks: 4, .. } => [4u32, 8, 16, 32]
+            .into_iter()
+            .filter(|w| *w <= max_warps)
+            .collect(),
+        // `ChunkedPrefixScan` restarts its prefix every `4 * threads_per_block`, so changing
+        // `threads_per_block` alters the mathematical chunk boundaries; keep its planned tile.
+        RowPriceSpec::ChunkedPrefixScan(_) => Vec::new(),
+        RowPriceSpec::RowNorm { spec: rn, backward: false, opts, .. }
+            if row_norm_fwd_warp_per_row(rn, opts) =>
+        {
+            [1u32, 2, 4, 8]
+                .into_iter()
+                .filter(|&w| w <= max_warps && (w == 1 || rows >= w))
+                .collect()
+        }
+        RowPriceSpec::RowNorm { spec: rn, backward, opts, .. } => {
+            let scalar_pass = !backward
+                && (matches!(rn.epilogue, RowNormEpilogue::RowQuantizeFp8E4M3)
+                    || opts.has_epilogue_hook);
+            let vec_elems = if scalar_pass { 1 } else { 16 / rn.io_dtype.element_bytes() };
+            pow2(cols.div_ceil(vec_elems * 32))
+        }
+        RowPriceSpec::Swiglu(sw) => {
+            let vec_elems = if sw.io_dtype == sw.up_dtype {
+                16 / sw.io_dtype.element_bytes()
+            } else {
+                1
+            };
+            pow2(cols.div_ceil(vec_elems * 32))
+        }
+        RowPriceSpec::BlockQuantize { .. } => pow2(cols.div_ceil(16)),
+        RowPriceSpec::MhcCollapsedNorm(..)
+        | RowPriceSpec::MhcStreamMix(..)
+        | RowPriceSpec::MixedSources(..)
+        | RowPriceSpec::GatedRead(_)
+        | RowPriceSpec::Router(_)
+        | RowPriceSpec::GatherRow(_)
+        | RowPriceSpec::RowChain(_)
+        | RowPriceSpec::RowMap { .. }
+        | RowPriceSpec::TopKMask(_) => pow2(cols.div_ceil(32)),
+    }
+}
+
 /// `spec` with the legal `threads_per_block` whose `"rows"` [`rank_key`] is lowest. A nonzero
 /// `threads_per_block` that `spec` already states stays, and ties keep the integer planner's own choice.
 /// The planner's error stands only where no candidate thread count is legal.
@@ -1744,6 +1825,7 @@ pub fn cheapest_row_spec(
         let _ = row_plan_rank_key(spec, rows, cols, facts)?;
         return Ok(spec);
     }
+    let candidates = row_candidate_warps(spec, rows, cols, facts);
     let own = row_launch_work(spec, rows, cols, facts).and_then(|(work, programs, threads, shared, live_regs)| {
         let resident = rows_resident(facts, threads, shared, live_regs).map_err(RowSpecError::Legalize)?;
         let key = score_launch(facts, "rows", work, (programs, resident, threads, shared), live_regs, rank_key)
@@ -1751,24 +1833,11 @@ pub fn cheapest_row_spec(
         Ok((threads, key))
     });
     let (mut least, mut best) = match own {
-        Ok((threads, key)) => (key, Ok(spec.with_threads(threads))),
+        Ok((threads, key)) if candidates.is_empty() || candidates.contains(&(threads / 32)) => {
+            (key, Ok(spec.with_threads(threads)))
+        }
+        Ok(_) => (f64::INFINITY, Err(RowSpecError::InvalidThreadsPerBlock)),
         Err(err) => (f64::INFINITY, Err(err)),
-    };
-    let max_warps = facts.max_threads_per_block.min(1024) / 32;
-    let candidates: Vec<u32> = match spec {
-        RowPriceSpec::Sinkhorn(_) => (1..=max_warps).collect(),
-        RowPriceSpec::BlockQuantize { spec: bq, .. } if bq.dual_orientation => vec![4],
-        RowPriceSpec::BlockQuantize { scale_group_blocks: 4, .. } => [4u32, 8, 16, 32]
-            .into_iter()
-            .filter(|w| *w <= max_warps)
-            .collect(),
-        // `ChunkedPrefixScan` restarts its prefix every `4 * threads_per_block`, so changing
-        // `threads_per_block` alters the mathematical chunk boundaries; keep its planned tile.
-        RowPriceSpec::ChunkedPrefixScan(_) => Vec::new(),
-        _ => [1u32, 2, 4, 8, 16, 32]
-            .into_iter()
-            .filter(|w| *w <= max_warps)
-            .collect(),
     };
     for warps in candidates {
         let threads = warps * 32;
@@ -2587,7 +2656,7 @@ mod tests {
                 if matches!(spec, RowPriceSpec::ChunkedPrefixScan(_)) {
                     assert_eq!(best.requested_threads(), 256, "ChunkedPrefixScan must preserve default 256-thread chunk size");
                 } else {
-                    for warps in [1u32, 2, 4, 8, 16, 32] {
+                    for warps in row_candidate_warps(spec, rows, cols, &facts) {
                         let cand = spec.with_threads(warps * 32);
                         if let Ok(other) = row_plan_rank_key(cand, rows, cols, &facts) {
                             assert!(other >= least, "{sm:?} {cand:?}: {other} < {least}");
@@ -2883,5 +2952,50 @@ mod tests {
         assert!(w_one_warp.operations < w_two_warps.operations);
         let best_sink = cheapest_row_spec(sink, 1024, 64, &tight).unwrap();
         assert!(row_plan_seconds(best_sink, 1024, 64, &tight).unwrap().is_finite());
+
+        // Narrow head-dim gated RMSNorm (H100 [133120, 128] BF16) must use zero-SMEM multi-row
+        // warp-per-row (<= 256 threads, NEVER 1024 threads with 1008 idle lanes), and narrow
+        // backward must cap to 1 active warp (32 threads).
+        let narrow_gated = RowNormSpec {
+            gate_form: crate::codegen::rows::plan::GateForm::GateAfter,
+            row_width_hint: 128,
+            ..rms_norm_spec(TargetSm::Sm90a, 128)
+        };
+        let fwd_narrow = cheapest_row_spec(
+            RowPriceSpec::RowNorm {
+                spec: narrow_gated,
+                backward: false,
+                fixed_ctas: None,
+                opts: RowNormPriceOpts::default(),
+            },
+            133_120,
+            128,
+            &h100,
+        )
+        .unwrap();
+        let fwd_threads = fwd_narrow.requested_threads();
+        assert!(
+            (32..=256).contains(&fwd_threads),
+            "narrow 128-col gated RMSNorm must stay within 1..8 warps/CTA, got {fwd_threads}"
+        );
+        let (_, fwd_progs, _, fwd_smem, fwd_regs) =
+            row_launch_work(fwd_narrow, 133_120, 128, &h100).unwrap();
+        assert_eq!(fwd_smem, 0);
+        assert!(fwd_regs > 0);
+        assert_eq!(fwd_progs, i64::from(133_120u32.div_ceil(fwd_threads / 32)));
+
+        let bwd_narrow = cheapest_row_spec(
+            RowPriceSpec::RowNorm {
+                spec: narrow_gated,
+                backward: true,
+                fixed_ctas: None,
+                opts: RowNormPriceOpts::default(),
+            },
+            133_120,
+            128,
+            &h100,
+        )
+        .unwrap();
+        assert_eq!(bwd_narrow.requested_threads(), 32);
     }
 }

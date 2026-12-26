@@ -467,6 +467,7 @@ impl Stage4RowsPlan {
                     gate_dtype,
                     branch_dtype,
                     has_total,
+                    epilogue_hook,
                     ..
                 } if spec.threads_per_block == 0 => {
                     let fixed_ctas = if *backward && (spec.has_weight || spec.has_bias) {
@@ -488,6 +489,7 @@ impl Stage4RowsPlan {
                                 gate_dtype: *gate_dtype,
                                 branch_dtype: *branch_dtype,
                                 has_total: *has_total,
+                                has_epilogue_hook: epilogue_hook.is_some(),
                             },
                         },
                         dim_u32(op0, 0)?,
@@ -3793,6 +3795,33 @@ mod tests {
         assert!(norm.arg_bindings.contains(&KernelArgBinding::ScalarU32(2560)));
         assert!(norm.arg_bindings.contains(&KernelArgBinding::ScalarF32Bits(1e-6f32.to_bits())));
         assert!(matches!(norm.payload, CompiledKernelPayload::Ptx(ref p) if p.contains(&norm.entry_symbol)));
+
+        // 1b. Narrow gated RMSNorm forward (BF16 [133120, 128], weight BF16 [128], gate BF16 [133120, 128])
+        //     must lower to the zero-SMEM multi-row warp-per-row kernel (<= 256 threads, zero bar.sync).
+        let narrow_gated = plan_and_compile(
+            COMPOSITE_ROW_NORM_FWD,
+            vec![
+                tensor(Dtype::Bf16, &[133_120, 128], false),
+                tensor(Dtype::Bf16, &[128], false),
+                tensor(Dtype::Bf16, &[133_120, 128], false),
+            ],
+            vec![
+                tensor(Dtype::Bf16, &[133_120, 128], false),
+                tensor(Dtype::F32, &[133_120], false),
+            ],
+            vec![
+                ("kind", AttrValue::Str("rmsnorm".into())),
+                ("gate_form", AttrValue::Str("gate_after".into())),
+                ("gate_activation", AttrValue::Str("silu".into())),
+                ("eps", AttrValue::F64(1e-6)),
+            ],
+        );
+        assert!(narrow_gated.entry_symbol.contains("_wpr"), "{}", narrow_gated.entry_symbol);
+        assert_eq!(narrow_gated.shared_memory_bytes, 0);
+        assert!((32..=256).contains(&narrow_gated.block_dims[0]), "{:?}", narrow_gated.block_dims);
+        let warps = narrow_gated.block_dims[0] / 32;
+        assert_eq!(narrow_gated.grid_dims, [133_120u32.div_ceil(warps), 1, 1]);
+        assert!(matches!(narrow_gated.payload, CompiledKernelPayload::Ptx(ref p) if !p.contains("bar.sync")));
 
         // 2. Zero-copy packed SwiGLU forward (BF16 [256, 4096] -> [256, 2048])
         let swiglu = plan_and_compile(

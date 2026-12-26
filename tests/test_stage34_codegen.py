@@ -603,14 +603,19 @@ def test_stage4_rows_family_direct_ptx_codegen_and_abi() -> None:
     with pytest.raises(ValueError):
         rime.codegen_emit_sinkhorn_ptx("sm_120a", dim=8, backward=True, threads_per_block=128)
 
-    # Gate-first BF16 stages FP32 (`2x` IO bytes) so staged and streaming agree bit-for-bit.
+    # Gate-first BF16 stages FP32 (`2x` IO bytes) for wide block-per-row widths so staged and
+    # streaming agree bit-for-bit, while narrow rows (<=512B) stay register-resident with 0 SMEM.
     gf_staged = rime.codegen_emit_row_norm_ptx(
-        "sm_100a", kind="rmsnorm", gate_form="gate_first", gate_activation="sigmoid", accurate=True, threads_per_block=64, row_width_hint=128
+        "sm_100a", kind="rmsnorm", gate_form="gate_first", gate_activation="sigmoid", accurate=True, threads_per_block=64, row_width_hint=512
     )
     gf_stream = rime.codegen_emit_row_norm_ptx(
         "sm_100a", kind="rmsnorm", gate_form="gate_first", gate_activation="sigmoid", accurate=True, threads_per_block=64, row_width_hint=0
     )
-    assert gf_staged["smem_bytes"] - gf_stream["smem_bytes"] >= 128 * 4
+    assert gf_staged["smem_bytes"] - gf_stream["smem_bytes"] >= 512 * 4
+    gf_narrow = rime.codegen_emit_row_norm_ptx(
+        "sm_100a", kind="rmsnorm", gate_form="gate_first", gate_activation="sigmoid", accurate=True, threads_per_block=64, row_width_hint=128
+    )
+    assert gf_narrow["smem_bytes"] == 0
 
     # All remaining Stage 4 rows emitters emit valid ABI-certified PTX.
     for gen in (
