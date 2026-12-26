@@ -85,10 +85,10 @@ pub fn update(tensor: usize) -> Access {
     Access { tensor, kind: AccessKind::Write { reads: true, all: true } }
 }
 
-/// Every participant contributes one disjoint slice of `to`. The exit
-/// rendezvous makes their union a complete write before a local reader.
-pub fn distribution(from: usize, to: usize, network: usize) -> Vec<Access> {
-    vec![read(from), write(to), write(network)]
+/// Every participant contributes one disjoint slice of each destination.
+/// One exit rendezvous completes every write before a local reader.
+pub fn distribution(pairs: impl IntoIterator<Item = (usize, usize)>, network: usize) -> Vec<Access> {
+    pairs.into_iter().flat_map(|(from, to)| [read(from), write(to)]).chain([write(network)]).collect()
 }
 
 /// A write through a view preserves the rest of its root. Resolve all

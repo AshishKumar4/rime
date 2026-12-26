@@ -65,17 +65,15 @@ impl Writer<'_> {
                     }
                 }
                 // Its devices meet as in a collective, in the order of the others.
-                Action::Send { among: Some(among), route, .. } => {
-                    let (kind, count, element) = route.description();
+                Action::Send { among: Some(among), pieces } => {
                     firsts[op] = Some(self.schedule.events.len());
                     let group = add(&mut self.schedule.groups, among.group());
-                    self.schedule.events.push(Event::Collective(Collective {
-                        group,
-                        kind,
-                        element,
-                        count,
-                        joined: false,
-                    }));
+                    for (index, piece) in pieces.iter().enumerate() {
+                        let (kind, count, element) = piece.route.description();
+                        self.schedule.events.push(Event::Collective(Collective {
+                            group, kind, element, count, joined: index != 0,
+                        }));
+                    }
                 }
                 Action::Loop { until, body, .. } => {
                     let (_, turn) = loops.next().expect("every loop has a plan");

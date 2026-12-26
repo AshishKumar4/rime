@@ -1209,12 +1209,18 @@ impl Builder<'_> {
     /// Register each node against the argument whose relocation changes it, including through nested views.
     fn remember(&mut self, node: &Node, added: sys::CUgraphNode, patch: Patch) {
         let nth = self.uses.len();
-        for access in &node.accesses {
-            let Some(root) = Slot::argument_root(&self.layout.slots, access.tensor) else { continue };
+        let mut record = |slot| {
+            let Some(root) = Slot::argument_root(&self.layout.slots, slot) else { return };
             let users = &mut self.users[root];
             if users.last() != Some(&nth) {
                 users.push(nth);
             }
+        };
+        match &patch {
+            // A grouped send has several independent kernels. Relocating
+            // one operand changes only that piece's kernel parameters.
+            Patch::Send { slots, .. } => slots.iter().copied().for_each(record),
+            _ => node.accesses.iter().for_each(|access| record(access.tensor)),
         }
         self.uses.push((self.current, added, patch));
     }
@@ -1363,14 +1369,12 @@ impl Builder<'_> {
                     }
                     added
                 }
-                Action::Send { operand, route, ref among, .. } => {
+                Action::Send { ref pieces, ref among } => {
                     let table = self.tables[self.at.table];
-                    self.at.table += 1;
                     let kernels = self.peer_kernels.clone().expect("a step with peer writes has its kernels");
                     let ranks = among.as_ref().map_or(1, |group| group.ranks().len() as u32);
                     let own = among.as_ref().map_or(0, |group| group.own() as u32);
                     let skip = among.as_ref().map_or(0, |_| table + (table_words(ranks.into()) - 1) * 8);
-                    let (work, slots) = kernels.send(self.layout, operand, route, table, skip, [own, ranks]);
                     let stop = self.stop;
                     let barrier = || {
                         let params = vec![Param::U64(table), Param::U32(ranks), Param::U32(own), Param::U64(stop)];
@@ -1381,10 +1385,19 @@ impl Builder<'_> {
                         first = [self.launch(graph, &waits, barrier())?];
                         &first[..]
                     } else { &waits[..] };
-                    let patch = given.then(|| Patch::Send { work: work.clone(), slots });
-                    let sent = self.launch(graph, waits, work)?;
-                    if let Some(patch) = patch { self.remember(node, sent, patch); }
-                    if among.is_some() { self.launch(graph, &[sent], barrier())? } else { sent }
+                    let mut sent = Vec::with_capacity(pieces.len());
+                    for piece in pieces {
+                        let table = self.tables[self.at.table];
+                        self.at.table += 1;
+                        let (work, slots) = kernels.send(self.layout, piece.operand, piece.route, table, skip, [own, ranks]);
+                        let moves = given && slots.iter().any(|&slot| Slot::argument_root(&self.layout.slots, slot).is_some());
+                        let patch = moves.then(|| Patch::Send { work: work.clone(), slots });
+                        let added = self.launch(graph, waits, work)?;
+                        if let Some(patch) = patch { self.remember(node, added, patch); }
+                        sent.push(added);
+                    }
+                    // A local indexed transfer has exactly one piece.
+                    if among.is_some() { self.launch(graph, &sent, barrier())? } else { sent[0] }
                 }
                 Action::Loop {
                     condition,
@@ -1656,6 +1669,8 @@ struct PeerTables {
 struct Table {
     received: usize,
     group: Option<Communicator>,
+    /// Only the first table of a group holds its barrier counters.
+    leader: bool,
     occurrence: usize,
     moved: (u64, u32),
     first: usize,
@@ -1671,13 +1686,20 @@ impl PeerTables {
         fn collect(frame: &Frame, tables: &mut Vec<Table>, words: &mut usize) {
             for node in &frame.nodes {
                 match &node.action {
-                    Action::Send { received, among, route, .. } => {
-                        let (_, bytes, updates) = route.description();
-                        tables.push(Table {
-                            received: *received, group: among.clone(), occurrence: 0,
-                            moved: (bytes, updates), first: *words, address: 0,
-                        });
-                        *words += among.as_ref().map_or(1, |c| table_words(c.ranks().len() as u64) as usize);
+                    Action::Send { pieces, among } => {
+                        for (index, piece) in pieces.iter().enumerate() {
+                            let (_, bytes, updates) = piece.route.description();
+                            let leader = index == 0;
+                            tables.push(Table {
+                                received: piece.received, group: among.clone(), leader, occurrence: 0,
+                                moved: (bytes, updates), first: *words, address: 0,
+                            });
+                            *words += match among {
+                                Some(group) if leader => table_words(group.ranks().len() as u64) as usize,
+                                Some(group) => group.ranks().len(),
+                                None => 1,
+                            };
+                        }
                     }
                     Action::Loop { body, .. } => collect(body, tables, words),
                     _ => {}
@@ -1737,7 +1759,7 @@ impl Graph {
             for table in &tables.tables {
                 let Some(group) = &table.group else { continue };
                 let name = group.group().name;
-                let counts = table.address + 2 * size_of::<u64>() as u64 * group.ranks().len() as u64;
+                let counts = table.leader.then(|| table.address + 2 * size_of::<u64>() as u64 * group.ranks().len() as u64);
                 sends.insert((name, table.occurrence), Destination {
                     sender: group.own(), at: self.layout.addresses[table.received], counts,
                     bytes: self.layout.slots[table.received].bytes, moved: table.moved,
@@ -1778,7 +1800,9 @@ impl Graph {
                         Some(dst) if (dst.bytes, dst.moved) != (slot.bytes, table.moved) => "moves other sizes",
                         Some(dst) => {
                             entries[table.first + index] = dst.at;
-                            entries[table.first + group.ranks().len() + index] = dst.counts;
+                            if let Some(counts) = dst.counts {
+                                entries[table.first + group.ranks().len() + index] = counts;
+                            }
                             if let Some(pool) = pool {
                                 reach(&self.gpu, pool, peer.device)?;
                             }
@@ -1815,7 +1839,7 @@ struct Destination {
     /// Index used by the sender both for its slice and its barrier signal.
     sender: usize,
     at: u64,
-    counts: u64,
+    counts: Option<u64>,
     bytes: u64,
     moved: (u64, u32),
 }

@@ -199,14 +199,13 @@ impl Recording<'_> {
         let group = what.group(self.rank);
         let joined = group.len() > 1;
         if matches!(step.action, Action::Peer(..)) {
-            for (&from, &to) in step.reads.iter().zip(&step.writes) {
-                if self.bytes(from) == 0 { continue; }
-                if joined {
-                    let network = self.network();
-                    self.push(frame, placement::distribution(from, to, network));
-                } else {
-                    self.copy(frame, from, to);
-                }
+            let pairs = step.reads.iter().copied().zip(step.writes.iter().copied());
+            if !joined {
+                for (from, to) in pairs { self.copy(frame, from, to); }
+            } else if step.reads.iter().any(|&id| self.bytes(id) != 0) {
+                let network = self.network();
+                let nonempty = pairs.filter(|&(from, _)| self.bytes(from) > 0);
+                self.push(frame, placement::distribution(nonempty, network));
             }
             return;
         }

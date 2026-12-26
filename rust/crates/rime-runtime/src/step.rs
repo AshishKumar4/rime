@@ -179,11 +179,16 @@ pub(crate) enum Action {
     },
     /// Sends each slice directly between two system-scope rendezvous.
     Send {
-        operand: usize,
-        route: Route,
-        received: usize,
+        pieces: Vec<Piece>,
         among: Option<Communicator>,
     },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Piece {
+    pub(crate) operand: usize,
+    pub(crate) route: Route,
+    pub(crate) received: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -675,25 +680,42 @@ impl Step {
 
     /// Write a gather or an all-to-all from a replay's binding directly
     /// into peer workspace. All ranks must have mutual peer access.
-    pub fn distribute(&mut self, among: &Communicator, kind: Kind, from: Value, to: Value) -> Result<(), RuntimeError> {
-        let (_, slots) = self.operands(&[from, to])?;
-        let (operand, received) = (slots[0], slots[1]);
+    /// All pairs can issue in parallel, so no destination can overlap
+    /// another operand or destination. They share one pair of barriers.
+    pub fn distribute(
+        &mut self,
+        among: &Communicator,
+        kind: Kind,
+        pairs: impl IntoIterator<Item = (Value, Value)>,
+    ) -> Result<(), RuntimeError> {
         let ranks = among.ranks().len() as u64;
-        let input = self.slots[operand].bytes;
-        let bytes = match kind {
-            Kind::AllGather => input,
-            Kind::AllToAll if input.is_multiple_of(ranks) => input / ranks,
-            _ => return Err(RuntimeError::Collective(format!("{kind:?} cannot distribute {input} bytes evenly"))),
-        };
-        let output = self.slots[received].bytes;
-        if bytes.checked_mul(ranks) != Some(output) {
-            return Err(RuntimeError::Collective(format!("{ranks} pieces of {bytes} bytes do not fill {output} bytes")));
+        let mut pieces = Vec::new();
+        for (from, to) in pairs {
+            let (_, slots) = self.operands(&[from, to])?;
+            let (operand, received) = (slots[0], slots[1]);
+            let input = self.slots[operand].bytes;
+            let bytes = match kind {
+                Kind::AllGather => input,
+                Kind::AllToAll if input.is_multiple_of(ranks) => input / ranks,
+                _ => return Err(RuntimeError::Collective(format!("{kind:?} cannot distribute {input} bytes evenly"))),
+            };
+            let output = self.slots[received].bytes;
+            if bytes.checked_mul(ranks) != Some(output) {
+                return Err(RuntimeError::Collective(format!("{ranks} pieces of {bytes} bytes do not fill {output} bytes")));
+            }
+            pieces.push(Piece { operand, route: Route::Uniform { kind, bytes }, received });
         }
-        let received = self.receiver(received);
-        let accesses = rime_graph::placement::distribution(operand, received, self.network());
-        let route = Route::Uniform { kind, bytes };
-        self.push(accesses, Action::Send { operand, received, route, among: Some(among.clone()) });
-        self.deliver(received, slots[1]);
+        if pieces.is_empty() { return Ok(()); }
+        let mut copies = Vec::new();
+        for piece in &mut pieces {
+            let to = piece.received;
+            piece.received = self.receiver(to);
+            if piece.received != to { copies.push((piece.received, to)); }
+        }
+        let pairs = pieces.iter().map(|piece| (piece.operand, piece.received));
+        let accesses = rime_graph::placement::distribution(pairs, self.network());
+        self.push(accesses, Action::Send { pieces, among: Some(among.clone()) });
+        for (from, to) in copies { self.deliver(from, to); }
         Ok(())
     }
 
@@ -784,7 +806,8 @@ impl Step {
             row_bytes,
             rows: [bytes(0) / row_bytes, bytes(5) / row_bytes],
         };
-        self.push(accesses, Action::Send { operand: slots[0], received, route, among: among.cloned() });
+        let pieces = vec![Piece { operand: slots[0], received, route }];
+        self.push(accesses, Action::Send { pieces, among: among.cloned() });
         self.deliver(received, slots[5]);
         Ok(())
     }

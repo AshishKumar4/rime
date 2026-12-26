@@ -100,7 +100,7 @@ pub trait Memory: Send + Sync {
         self.read(at, &mut bytes)?;
         Ok(Box::new(move |then| {
             then(&bytes);
-            Ok(Event::over(Ok(())))
+            Event::over(Ok(()))
         }))
     }
 
@@ -120,7 +120,7 @@ pub type Then = Box<dyn FnOnce(&[u8]) + Send>;
 
 /// The snapshot is retained through delivery. Only a successful copy
 /// runs the consumer, and its completion includes the consumer's work.
-pub type Delivery = Box<dyn FnOnce(Then) -> Result<Event, Error> + Send>;
+pub type Delivery = Box<dyn FnOnce(Then) -> Event + Send>;
 
 /// What one device is given to run a program on.
 pub struct Run {
@@ -221,15 +221,15 @@ impl Event {
 
     /// Ends it and calls everyone who asked to be. Whether it was not over before.
     pub fn set(&self, outcome: Result<(), Error>) -> bool {
-        self.end(outcome).map(|call| call()).is_some()
+        self.dispatch(outcome, |call| call())
     }
 
-    /// Ends it, and returns what calls everyone who asked to be. They may wait for other events, so whoever ends those
-    /// leaves the calls to someone else. `None` if it was over before.
-    pub fn end(&self, outcome: Result<(), Error>) -> Option<impl FnOnce() + Send + use<>> {
+    /// Notify waiters before dispatching each callback independently.
+    /// A callback may itself depend on other device work or callbacks.
+    pub fn dispatch(&self, outcome: Result<(), Error>, mut send: impl FnMut(Release)) -> bool {
         let mut state = lock(&self.0.state);
         if state.outcome.is_some() {
-            return None;
+            return false;
         }
         state.outcome = Some(outcome.clone());
         let producer = state.producer.take();
@@ -237,7 +237,11 @@ impl Event {
         drop(state);
         self.0.over.notify_all();
         drop(producer);
-        Some(move || callbacks.into_iter().for_each(|callback| callback(outcome.clone())))
+        for callback in callbacks {
+            let result = outcome.clone();
+            send(Box::new(move || callback(result)));
+        }
+        true
     }
 
     /// How it ended, if it did.
@@ -482,7 +486,7 @@ impl Buffer {
         let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
         let pending = memory.as_ref().ok_or_else(deleted)?.start_read(at, len, &self.ready)?;
         drop(memory);
-        pending(then)
+        Ok(pending(then))
     }
 
     /// Another tensor with the same elements, in any memory of its client: another device's, another of its device's,

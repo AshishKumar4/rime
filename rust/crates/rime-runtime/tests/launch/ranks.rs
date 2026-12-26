@@ -704,7 +704,7 @@ fn a_ragged_all_to_all_comes_in_the_ranks_order() {
         let mut step = Step::new();
         let send = step.argument(BufferDType::U32, &[1]).unwrap();
         let receive = step.workspace(BufferDType::U32, &[2]).unwrap();
-        step.distribute(&duplicate, Collective::AllGather, send, receive).unwrap();
+        step.distribute(&duplicate, Collective::AllGather, [(send, receive)]).unwrap();
         assert!(matches!(rank.compile(step), Err(RuntimeError::Collective(_))));
     });
     let errors = on_ranks(2, |mut rank| {
