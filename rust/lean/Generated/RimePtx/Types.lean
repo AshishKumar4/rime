@@ -485,7 +485,7 @@ inductive codegen.attention.plan.AttentionScheduleKind where
 | DecodeDirect : codegen.attention.plan.AttentionScheduleKind
 
 /-- [rime_ptx::codegen::legalize::IsaLegalityError]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 249:0-273:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 270:0-294:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.legalize.IsaLegalityError where
@@ -595,7 +595,7 @@ structure codegen.attention.plan.AttentionPlanRequest where
   requested_splits : Std.U32
 
 /-- [rime_ptx::codegen::legalize::NvidiaIsaFamily]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 203:0-212:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 224:0-233:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.legalize.NvidiaIsaFamily where
@@ -671,7 +671,7 @@ structure codegen.attention.plan.PrefillResources where
   pv_k : Std.U32
 
 /-- [rime_ptx::codegen::legalize::RingTiming]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 60:0-69:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 67:0-76:1
     Visibility: public -/
 structure codegen.legalize.RingTiming where
   copy_latency_cycles : Std.U32
@@ -679,15 +679,18 @@ structure codegen.legalize.RingTiming where
   macs_per_cycle_16 : Std.U32
 
 /-- [rime_ptx::codegen::legalize::NvidiaTargetFacts]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 24:0-55:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 24:0-62:1
     Visibility: public -/
 structure codegen.legalize.NvidiaTargetFacts where
   target_sm : rime_facts.TargetSm
   family : codegen.legalize.NvidiaIsaFamily
   max_smem_bytes : Std.U32
+  smem_per_sm : Std.U32
+  reserved_smem_per_cta : Std.U32
   max_tmem_columns : Std.U32
   max_threads_per_block : Std.U32
   resident_threads : Std.U32
+  resident_blocks : Std.U32
   thread_registers : Std.U32
   block_registers : Std.U32
   multiprocessors : Std.U32
@@ -703,7 +706,7 @@ structure codegen.legalize.NvidiaTargetFacts where
   ring : Option codegen.legalize.RingTiming
 
 /-- [rime_ptx::codegen::legalize::RingStep]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 74:0-79:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 81:0-86:1
     Visibility: public -/
 structure codegen.legalize.RingStep where
   load_busy : Std.U32
@@ -896,7 +899,7 @@ structure codegen.ir.Tcgen05Shape where
   b_mn_major : Bool
 
 /-- [rime_ptx::codegen::legalize::IsaRequest]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 216:0-233:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 237:0-254:1
     Visibility: public -/
 structure codegen.legalize.IsaRequest where
   target_sm : rime_facts.TargetSm
@@ -917,7 +920,7 @@ structure codegen.legalize.IsaRequest where
   uses_pdl : Bool
 
 /-- [rime_ptx::codegen::legalize::LegalizedIsaPlan]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 237:0-245:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 258:0-266:1
     Visibility: public -/
 structure codegen.legalize.LegalizedIsaPlan where
   family : codegen.legalize.NvidiaIsaFamily
@@ -1450,7 +1453,7 @@ structure codegen.rows.plan.SinkhornPlan where
   min_cta_per_sm : Std.U32
 
 /-- [rime_ptx::codegen::rows::plan::RowChainReduce]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1370:0-1385:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1409:0-1424:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.rows.plan.RowChainReduce where
@@ -1463,7 +1466,7 @@ inductive codegen.rows.plan.RowChainReduce where
 | Softmax : codegen.rows.plan.RowChainReduce
 
 /-- [rime_ptx::codegen::rows::plan::RowChainSpec]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1403:0-1415:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1442:0-1454:1
     Visibility: public -/
 structure codegen.rows.plan.RowChainSpec where
   target_sm : rime_facts.TargetSm
@@ -1479,7 +1482,7 @@ structure codegen.rows.plan.RowChainSpec where
   row_width_hint : Std.U32
 
 /-- [rime_ptx::codegen::rows::plan::TopKMaskSpec]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1421:0-1433:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1460:0-1472:1
     Visibility: public -/
 structure codegen.rows.plan.TopKMaskSpec where
   target_sm : rime_facts.TargetSm
@@ -1493,7 +1496,7 @@ structure codegen.rows.plan.TopKMaskSpec where
   threads_per_block : Std.U32
 
 /-- [rime_ptx::codegen::rows::plan::PrefixScanOp]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1437:0-1446:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1476:0-1485:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.rows.plan.PrefixScanOp where
@@ -1503,7 +1506,7 @@ inductive codegen.rows.plan.PrefixScanOp where
 | Affine : codegen.rows.plan.PrefixScanOp
 
 /-- [rime_ptx::codegen::rows::plan::ChunkedPrefixScanSpec]
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1461:0-1470:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1500:0-1509:1
     Visibility: public -/
 structure codegen.rows.plan.ChunkedPrefixScanSpec where
   target_sm : rime_facts.TargetSm
