@@ -1016,23 +1016,21 @@ impl Drop for Owner {
     }
 }
 
-/// Waits for what a test expects of another thread. `what` is how it failed.
-/// Waits until a tensor of `bytes` on `stream` has the memory at `at`, which a tensor of as many let go of: of the
-/// next few tensors of that size, held together so that each has other memory than those before it, one has it. The
-/// one that has it is let go of last, for the next tensor of its size to have.
+/// Wait for retirement without recycling the same probes. If retirement
+/// happens between a batch's last allocation and its drop, a LIFO pool
+/// would otherwise put that entire batch back above the wanted address.
 fn had_again(gpu: &Gpu, stream: &mut Stream, bytes: usize, at: u64) {
-    const FEW: usize = 16;
+    let mut held = Vec::new();
     wait_until("its memory is another tensor's", || {
-        let mut held = Vec::with_capacity(FEW);
-        for _ in 0..FEW {
-            let tensor = gpu.uninitialized(stream, BufferDType::U8, &[bytes as u64]).unwrap();
-            if address(&tensor) == at {
-                drop(held);
-                return true;
-            }
+        let tensor = gpu.uninitialized(stream, BufferDType::U8, &[bytes as u64]).unwrap();
+        if address(&tensor) == at {
+            // Return the wanted address last, for the next allocation.
+            held.clear();
+            true
+        } else {
             held.push(tensor);
+            false
         }
-        false
     });
 }
 
@@ -1041,6 +1039,7 @@ fn other_than(gpu: &Gpu, stream: &mut Stream, bytes: usize, at: u64) -> bool {
     address(&gpu.uninitialized(stream, BufferDType::U8, &[bytes as u64]).unwrap()) != at
 }
 
+/// Waits for what a test expects of another thread. `what` is how it failed.
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
