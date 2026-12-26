@@ -724,7 +724,7 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
             if spec.surface.orders_band_grads() && !spec.walks_keys() {
                 b32s.extend(
                     [
-                        "%r_bd_vq", "%r_bd_vk", "%r_bd_r", "%r_bd_c", "%r_bd_j", "%r_bd_k", "%r_bd_jlo", "%r_bd_jhi",
+                        "%r_bd_vq", "%r_bd_vk", "%r_bd_r", "%r_bd_c", "%r_bd_j", "%r_bd_jlo", "%r_bd_jhi",
                         "%r_bd_omin", "%r_bd_omax", "%r_bd_o", "%r_bd_at",
                     ]
                     .map(String::from),

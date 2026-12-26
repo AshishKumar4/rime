@@ -3431,6 +3431,11 @@ private theorem try_prefill_candidate_spec
       · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
         step as ⟨one_tile, hone⟩
         step as ⟨wk, hwk⟩
+        have hqg : (if makes.key_grads = true then ok true
+            else if makes.query_grads = true then ok true
+            else ok makes.bias_grads) = ok (makes.key_grads || makes.query_grads || makes.bias_grads) := by
+          cases makes.key_grads <;> cases makes.query_grads <;> rfl
+        simp only [hqg, bind_ok]
         apply WP.spec_bind
           (derive_prefill_resources_spec
             { family := facts.family, is_bwd := true, dtype, block_q, block_kv, head_dim, value_dim, stages, cta_div := 1#u32,

@@ -555,11 +555,12 @@ inductive codegen.ir.MmaDType where
 | MxFp4 : codegen.ir.MmaDType
 
 /-- [rime_ptx::codegen::attention::plan::BackwardMakes]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 113:0-123:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 113:0-124:1
     Visibility: public -/
 structure codegen.attention.plan.BackwardMakes where
   key_grads : Bool
   query_grads : Bool
+  bias_grads : Bool
   delta_of_output : Bool
   adds_query_grads : Bool
   ordered_band : Bool
@@ -615,7 +616,7 @@ inductive codegen.ir.SwizzleMode where
 | B128 : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::attention::plan::AttentionLaunchPlan]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 167:0-189:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 169:0-191:1
     Visibility: public -/
 structure codegen.attention.plan.AttentionLaunchPlan where
   family : codegen.legalize.NvidiaIsaFamily
@@ -638,7 +639,7 @@ structure codegen.attention.plan.AttentionLaunchPlan where
   swizzle : codegen.ir.SwizzleMode
 
 /-- [rime_ptx::codegen::attention::plan::PrefillTileConfig]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 193:0-228:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 195:0-230:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillTileConfig where
   family : codegen.legalize.NvidiaIsaFamily
@@ -662,7 +663,7 @@ structure codegen.attention.plan.PrefillTileConfig where
   ordered_band : Bool
 
 /-- [rime_ptx::codegen::attention::plan::PrefillResources]
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 352:0-357:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 354:0-359:1
     Visibility: public -/
 structure codegen.attention.plan.PrefillResources where
   smem_bytes : Std.U32
