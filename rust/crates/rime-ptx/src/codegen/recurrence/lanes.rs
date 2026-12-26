@@ -11,6 +11,37 @@ use crate::codegen::recurrence::plan::RecurrencePlanError;
 use crate::codegen::recurrence::{PlannedRecurrenceKernel, legalize_recurrence_request};
 use crate::codegen::reduction::ReductionIoDType;
 
+/// A shuffle of `src` to the lane `offset` across into `dst`, through the transfers' words.
+pub(super) fn emit_exchange(body: &mut Vec<String>, src: &str, dst: &str, offset: u32) {
+    body.push(format!("mov.b32 %b_shfl_in, {src};"));
+    body.push(format!("shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {offset}, 31, 0xffffffff;"));
+    body.push(format!("mov.b32 {dst}, %b_shfl_out;"));
+}
+
+/// Sum `value` over each aligned power-of-two group of `lanes` in a warp, leaving the sum on every lane.
+pub(super) fn emit_lane_sum(body: &mut Vec<String>, value: &str, tmp: &str, lanes: u32) {
+    let mut offset = lanes / 2;
+    while offset > 0 {
+        emit_exchange(body, value, tmp, offset);
+        body.push(format!("add.f32 {value}, {value}, {tmp};"));
+        offset /= 2;
+    }
+}
+
+/// A normalized head's inverse length, in `%f_inv`. The accurate form rounds the root and division separately.
+pub(super) fn emit_inverse_norm(body: &mut Vec<String>, total: &str, eps_bits: u32, accurate: bool) {
+    body.push(format!("add.f32 %f_inv, {total}, 0f{eps_bits:08x};"));
+    if accurate {
+        body.push("sqrt.rn.f32 %f_inv, %f_inv;".into());
+        body.push("div.rn.f32 %f_inv, 0f3f800000, %f_inv;".into());
+    } else if f32::from_bits(eps_bits) >= f32::MIN_POSITIVE {
+        // A normal positive epsilon bounds the sum of squares away from the subnormal range.
+        body.push("rsqrt.approx.ftz.f32 %f_inv, %f_inv;".into());
+    } else {
+        body.push("rsqrt.approx.f32 %f_inv, %f_inv;".into());
+    }
+}
+
 /// Loads `dsts.len()` (1, 2 or 4) adjacent `dtype` elements at `%rd_ptr` into fp32 `dsts` where `pred` holds,
 /// zero where it does not, in one transfer (the caller's elements aligned to their bytes).
 pub(super) fn emit_lanes_load(body: &mut Vec<String>, dsts: &[String], dtype: ReductionIoDType, pred: &str) {
