@@ -5145,4 +5145,376 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn vectorized_norm_fwd_bwd_fp8_mixed_and_mhc_collapsed_parity() {
+        let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let eps = 1e-6f32;
+
+        // 1. Mixed-dtype F32 -> BF16 RowNorm forward (vectorized v2.b32 store + scalar tail).
+        for cols in [128usize, 131] {
+            let rows = 2usize;
+            let x: Vec<f32> = (0..rows * cols).map(|i| ((i % 29) as f32 - 14.0) * 0.13).collect();
+            let w: Vec<f32> = (0..cols).map(|i| 0.7 + ((i % 11) as f32) * 0.05).collect();
+            let spec = RowNormSpec {
+                target_sm: TargetSm::Sm100a,
+                kind: RowNormKind::RmsNorm,
+                io_dtype: ReductionIoDType::F32,
+                residual: ResidualMode::None,
+                gate_form: GateForm::None,
+                gate_activation: GateActivation::Silu,
+                epilogue: RowNormEpilogue::Plain,
+                has_weight: true,
+                has_bias: false,
+                weight_offset: false,
+                after_cast: false,
+                inverse_rounded: false,
+                weight_first: false,
+                weight_period: 1,
+                inject_group_size: 1,
+                has_stream_cotangent: false,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 64,
+                row_width_hint: 512,
+            };
+            let ops = RowNormOperands {
+                out_dtype: Some(ReductionIoDType::Bf16),
+                weight_dtype: Some(ReductionIoDType::Bf16),
+                ..Default::default()
+            };
+            let k = emit_row_norm_fwd_ptx_with_operands(spec, ops, b200).unwrap();
+            let res = run_ptx_grid(
+                &k.ptx_text,
+                [rows as u32, 1],
+                k.threads_per_block,
+                k.smem_bytes,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_y", ParamVal::Buf(1)),
+                    ("p_stat0", ParamVal::Buf(2)),
+                    ("p_w", ParamVal::Buf(3)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                    ("p_eps", ParamVal::F32(eps)),
+                ],
+                vec![f32_bytes(&x), vec![0u8; rows * cols * 2], vec![0u8; rows * 4], bf16_bytes(&w)],
+            );
+            let y_got = read_bf16s(&res.buffers[1]);
+            for r in 0..rows {
+                let msq: f64 = x[r * cols..(r + 1) * cols].iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>()
+                    / (cols as f64)
+                    + f64::from(eps);
+                let inv = 1.0 / msq.sqrt();
+                for c in 0..cols {
+                    let wq = f64::from(bf16_to_f32(f32_to_bf16(w[c])));
+                    let exp = bf16_to_f32(f32_to_bf16((f64::from(x[r * cols + c]) * inv * wq) as f32));
+                    let got = y_got[r * cols + c];
+                    assert!((got - exp).abs() <= 1e-2, "mixed F32->BF16 cols={cols} ({r},{c}): got={got} exp={exp}");
+                }
+            }
+        }
+
+        // 2. FP8 RowNorm forward (vectorized v2.b32 store on D=128 + scalar tail on D=131).
+        for cols in [128usize, 131] {
+            let rows = 2usize;
+            let x: Vec<f32> = (0..rows * cols).map(|i| ((i % 23) as f32 - 11.0) * 0.17).collect();
+            let w: Vec<f32> = (0..cols).map(|i| 0.8 + ((i % 7) as f32) * 0.05).collect();
+            let spec = RowNormSpec {
+                target_sm: TargetSm::Sm100a,
+                kind: RowNormKind::RmsNorm,
+                io_dtype: ReductionIoDType::Bf16,
+                residual: ResidualMode::None,
+                gate_form: GateForm::None,
+                gate_activation: GateActivation::Silu,
+                epilogue: RowNormEpilogue::RowQuantizeFp8E4M3,
+                has_weight: true,
+                has_bias: false,
+                weight_offset: false,
+                after_cast: false,
+                inverse_rounded: false,
+                weight_first: false,
+                weight_period: 1,
+                inject_group_size: 1,
+                has_stream_cotangent: false,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 64,
+                row_width_hint: cols as u32,
+            };
+            let k = emit_row_norm_fwd_ptx_with_facts(spec, b200).unwrap();
+            let res = run_ptx_grid(
+                &k.ptx_text,
+                [rows as u32, 1],
+                k.threads_per_block,
+                k.smem_bytes,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_y", ParamVal::Buf(1)),
+                    ("p_stat0", ParamVal::Buf(2)),
+                    ("p_scale_out", ParamVal::Buf(3)),
+                    ("p_w", ParamVal::Buf(4)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                    ("p_eps", ParamVal::F32(eps)),
+                ],
+                vec![bf16_bytes(&x), vec![0u8; rows * cols], vec![0u8; rows * 4], vec![0u8; rows * 4], bf16_bytes(&w)],
+            );
+            let scales = read_f32s(&res.buffers[3]);
+            for r in 0..rows {
+                let xq: Vec<f64> = x[r * cols..(r + 1) * cols].iter().map(|&v| f64::from(bf16_to_f32(f32_to_bf16(v)))).collect();
+                let msq: f64 = xq.iter().map(|&v| v * v).sum::<f64>() / (cols as f64) + f64::from(eps);
+                let inv = 1.0 / msq.sqrt();
+                let ys: Vec<f64> = (0..cols)
+                    .map(|c| xq[c] * inv * f64::from(bf16_to_f32(f32_to_bf16(w[c]))))
+                    .collect();
+                let absmax = ys.iter().map(|v| v.abs()).fold(0.0f64, f64::max).max(1e-12);
+                let exp_scale = (absmax / 448.0) as f32;
+                assert!((scales[r] - exp_scale).abs() <= 1e-4, "fp8 scale[{r}] cols={cols}: got={} exp={exp_scale}", scales[r]);
+                for c in 0..cols {
+                    let got_val = e4m3fn_to_f32(res.buffers[1][r * cols + c]) * scales[r];
+                    let exp_val = e4m3fn_to_f32(f32_to_e4m3fn_satfinite((ys[c] / f64::from(exp_scale)) as f32)) * exp_scale;
+                    assert!((got_val - exp_val).abs() <= 0.15, "fp8 cols={cols} ({r},{c}): got={got_val} exp={exp_val}");
+                }
+            }
+        }
+
+        // 3. RowNorm backward Tier A (1-warp D=128 QK-norm), Tier B (single-chunk D=512), and Tier C (multi-chunk D=640 on 64 threads).
+        for (cols, threads, rows) in [(128usize, 32u32, 4usize), (512, 64, 2), (640, 64, 2)] {
+            let x: Vec<f32> = (0..rows * cols).map(|i| ((i % 19) as f32 - 9.0) * 0.11).collect();
+            let dy: Vec<f32> = (0..rows * cols).map(|i| ((i % 17) as f32 - 8.0) * 0.09).collect();
+            let w: Vec<f32> = (0..cols).map(|i| 0.75 + ((i % 9) as f32) * 0.05).collect();
+            let msq: Vec<f32> = (0..rows)
+                .map(|r| {
+                    let s: f64 = x[r * cols..(r + 1) * cols]
+                        .iter()
+                        .map(|&v| {
+                            let q = f64::from(bf16_to_f32(f32_to_bf16(v)));
+                            q * q
+                        })
+                        .sum();
+                    (s / (cols as f64) + f64::from(eps)) as f32
+                })
+                .collect();
+            let spec = RowNormSpec {
+                target_sm: TargetSm::Sm100a,
+                kind: RowNormKind::RmsNorm,
+                io_dtype: ReductionIoDType::Bf16,
+                residual: ResidualMode::None,
+                gate_form: GateForm::None,
+                gate_activation: GateActivation::Silu,
+                epilogue: RowNormEpilogue::Plain,
+                has_weight: true,
+                has_bias: false,
+                weight_offset: false,
+                after_cast: false,
+                inverse_rounded: false,
+                weight_first: false,
+                weight_period: 1,
+                inject_group_size: 1,
+                has_stream_cotangent: false,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: threads,
+                row_width_hint: cols as u32,
+            };
+            let k = emit_row_norm_bwd_ptx_with_facts(spec, b200).unwrap();
+            let ctas = 2u32;
+            let res = run_ptx_grid(
+                &k.ptx_text,
+                [ctas, 1],
+                k.threads_per_block,
+                k.smem_bytes,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_dy", ParamVal::Buf(1)),
+                    ("p_stat0", ParamVal::Buf(2)),
+                    ("p_w", ParamVal::Buf(3)),
+                    ("p_dx", ParamVal::Buf(4)),
+                    ("p_dw", ParamVal::Buf(5)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ],
+                vec![
+                    bf16_bytes(&x),
+                    bf16_bytes(&dy),
+                    f32_bytes(&msq),
+                    bf16_bytes(&w),
+                    vec![0u8; rows * cols * 2],
+                    vec![0u8; (ctas as usize) * cols * 4],
+                ],
+            );
+            let dx_got = read_bf16s(&res.buffers[4]);
+            let dw_partials = read_f32s(&res.buffers[5]);
+            let mut exp_dw = vec![0.0f64; cols];
+            for r in 0..rows {
+                let inv = 1.0 / f64::from(msq[r]).sqrt();
+                let mut dot = 0.0f64;
+                for c in 0..cols {
+                    let xv = f64::from(bf16_to_f32(f32_to_bf16(x[r * cols + c])));
+                    let dyv = f64::from(bf16_to_f32(f32_to_bf16(dy[r * cols + c])));
+                    let wv = f64::from(bf16_to_f32(f32_to_bf16(w[c])));
+                    dot += dyv * wv * xv * inv;
+                    exp_dw[c] += dyv * xv * inv;
+                }
+                let corr = -0.5 * dot / (f64::from(msq[r]) * (cols as f64));
+                for c in 0..cols {
+                    let xv = f64::from(bf16_to_f32(f32_to_bf16(x[r * cols + c])));
+                    let dyv = f64::from(bf16_to_f32(f32_to_bf16(dy[r * cols + c])));
+                    let wv = f64::from(bf16_to_f32(f32_to_bf16(w[c])));
+                    let exp_dx = bf16_to_f32(f32_to_bf16((dyv * wv * inv + 2.0 * xv * corr) as f32));
+                    let got = dx_got[r * cols + c];
+                    assert!((got - exp_dx).abs() <= 2e-2, "bwd cols={cols} thr={threads} ({r},{c}): got={got} exp={exp_dx}");
+                }
+            }
+            for c in 0..cols {
+                let got_dw: f64 = (0..ctas as usize).map(|g| f64::from(dw_partials[g * cols + c])).sum();
+                assert!((got_dw - exp_dw[c]).abs() <= 5e-3, "bwd dw cols={cols} thr={threads} c={c}: got={got_dw} exp={}", exp_dw[c]);
+            }
+        }
+
+        // 4. 4-stream MhcCollapsedNorm fwd & bwd (D=128 vectorized v4 + D=131 scalar tail, weighted + dread).
+        for cols in [128usize, 131] {
+            let rows = 2usize;
+            let s_cnt = 4usize;
+            let streams: Vec<f32> = (0..rows * s_cnt * cols).map(|i| ((i % 23) as f32 - 11.0) * 0.08).collect();
+            let pre: Vec<f32> = (0..rows * s_cnt).map(|i| 0.2 + ((i % 5) as f32) * 0.1).collect();
+            let w: Vec<f32> = (0..cols).map(|i| 0.8 + ((i % 7) as f32) * 0.04).collect();
+            let dy: Vec<f32> = (0..rows * cols).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
+            let dread: Vec<f32> = (0..rows * cols).map(|i| ((i % 11) as f32 - 5.0) * 0.05).collect();
+
+            let fwd_spec = MhcCollapsedNormSpec {
+                target_sm: TargetSm::Sm100a,
+                io_dtype: ReductionIoDType::Bf16,
+                streams: s_cnt as u32,
+                backward: false,
+                has_weight: true,
+                weight_offset: false,
+                after_cast: false,
+                has_read_cotangent: false,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 64,
+                row_width_hint: cols as u32,
+            };
+            let kf = emit_mhc_collapsed_norm_ptx_with_facts(fwd_spec, b200).unwrap();
+            let rf = run_ptx_grid(
+                &kf.ptx_text,
+                [rows as u32, 1],
+                kf.threads_per_block,
+                kf.smem_bytes,
+                &[
+                    ("p_streams", ParamVal::Buf(0)),
+                    ("p_pre", ParamVal::Buf(1)),
+                    ("p_w", ParamVal::Buf(2)),
+                    ("p_y", ParamVal::Buf(3)),
+                    ("p_read", ParamVal::Buf(4)),
+                    ("p_msq", ParamVal::Buf(5)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                    ("p_eps", ParamVal::F32(eps)),
+                ],
+                vec![
+                    bf16_bytes(&streams),
+                    f32_bytes(&pre),
+                    bf16_bytes(&w),
+                    vec![0u8; rows * cols * 2],
+                    vec![0u8; rows * cols * 2],
+                    vec![0u8; rows * 4],
+                ],
+            );
+            let y_got = read_bf16s(&rf.buffers[3]);
+            let read_got = read_bf16s(&rf.buffers[4]);
+            let msq_got = read_f32s(&rf.buffers[5]);
+
+            let bwd_spec = MhcCollapsedNormSpec {
+                backward: true,
+                has_read_cotangent: true,
+                ..fwd_spec
+            };
+            let kb = emit_mhc_collapsed_norm_ptx_with_facts(bwd_spec, b200).unwrap();
+            let rb = run_ptx_grid(
+                &kb.ptx_text,
+                [rows as u32, 1],
+                kb.threads_per_block,
+                kb.smem_bytes,
+                &[
+                    ("p_streams", ParamVal::Buf(0)),
+                    ("p_pre", ParamVal::Buf(1)),
+                    ("p_w", ParamVal::Buf(2)),
+                    ("p_dy", ParamVal::Buf(3)),
+                    ("p_msq", ParamVal::Buf(4)),
+                    ("p_dread", ParamVal::Buf(5)),
+                    ("p_dstreams", ParamVal::Buf(6)),
+                    ("p_dpre", ParamVal::Buf(7)),
+                    ("p_dw", ParamVal::Buf(8)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ],
+                vec![
+                    bf16_bytes(&streams),
+                    f32_bytes(&pre),
+                    bf16_bytes(&w),
+                    bf16_bytes(&dy),
+                    f32_bytes(&msq_got),
+                    bf16_bytes(&dread),
+                    vec![0u8; rows * s_cnt * cols * 2],
+                    vec![0u8; rows * s_cnt * 4],
+                    vec![0u8; rows * cols * 4],
+                ],
+            );
+            let dst_got = read_bf16s(&rb.buffers[6]);
+            let dpre_got = read_f32s(&rb.buffers[7]);
+            let dw_got = read_f32s(&rb.buffers[8]);
+
+            let mut exp_dw = vec![0.0f64; cols];
+            for r in 0..rows {
+                let mut read_r = vec![0.0f64; cols];
+                for c in 0..cols {
+                    let mut acc = 0.0f64;
+                    for s in 0..s_cnt {
+                        let sv = f64::from(bf16_to_f32(f32_to_bf16(streams[(r * s_cnt + s) * cols + c])));
+                        acc += f64::from(pre[r * s_cnt + s]) * sv;
+                    }
+                    let rq = f64::from(bf16_to_f32(f32_to_bf16(acc as f32)));
+                    read_r[c] = rq;
+                    assert!((f64::from(read_got[r * cols + c]) - rq).abs() <= 1e-2);
+                }
+                let msq = read_r.iter().map(|&v| v * v).sum::<f64>() / (cols as f64) + f64::from(eps);
+                let inv = 1.0 / msq.sqrt();
+                assert!((f64::from(msq_got[r]) - msq).abs() <= 1e-4);
+                let mut dot = 0.0f64;
+                for c in 0..cols {
+                    let wv = f64::from(bf16_to_f32(f32_to_bf16(w[c])));
+                    let yexp = bf16_to_f32(f32_to_bf16((read_r[c] * inv * wv) as f32));
+                    assert!((y_got[r * cols + c] - yexp).abs() <= 2e-2);
+                    let dyv = f64::from(bf16_to_f32(f32_to_bf16(dy[r * cols + c])));
+                    dot += dyv * wv * read_r[c] * inv;
+                    exp_dw[c] += dyv * read_r[c] * inv;
+                }
+                let corr = -0.5 * dot / (msq * (cols as f64));
+                let mut exp_dpre = [0.0f64; 4];
+                for c in 0..cols {
+                    let wv = f64::from(bf16_to_f32(f32_to_bf16(w[c])));
+                    let dyv = f64::from(bf16_to_f32(f32_to_bf16(dy[r * cols + c])));
+                    let dr = f64::from(bf16_to_f32(f32_to_bf16(dread[r * cols + c])));
+                    let dx = dyv * wv * inv + 2.0 * read_r[c] * corr + dr;
+                    for s in 0..s_cnt {
+                        let sv = f64::from(bf16_to_f32(f32_to_bf16(streams[(r * s_cnt + s) * cols + c])));
+                        exp_dpre[s] += sv * dx;
+                        let exp_ds = bf16_to_f32(f32_to_bf16((f64::from(pre[r * s_cnt + s]) * dx) as f32));
+                        let got_ds = dst_got[(r * s_cnt + s) * cols + c];
+                        assert!((got_ds - exp_ds).abs() <= 2e-2, "mhc bwd cols={cols} ({r},{s},{c}): got={got_ds} exp={exp_ds}");
+                    }
+                }
+                for s in 0..s_cnt {
+                    assert!((f64::from(dpre_got[r * s_cnt + s]) - exp_dpre[s]).abs() <= 1e-2);
+                }
+            }
+            for c in 0..cols {
+                let got_dw: f64 = (0..rows).map(|r| f64::from(dw_got[r * cols + c])).sum();
+                assert!((got_dw - exp_dw[c]).abs() <= 5e-3);
+            }
+        }
+    }
 }

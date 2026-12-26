@@ -1514,7 +1514,12 @@ fn row_launch_work(
                     kernels: 1.0,
                     ..Work::default()
                 };
-                Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, 48))
+                let io_vlen = 16 / spec.io_dtype.element_bytes();
+                let single_reg = !is_stats_only
+                    && !opts.has_epilogue_hook
+                    && cols <= plan.threads_per_block * io_vlen;
+                let live_regs = if single_reg { 4 * io_vlen + 32 } else { 56 };
+                Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, live_regs))
             }
         }
         RowPriceSpec::Swiglu(spec) => {
@@ -1545,7 +1550,8 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, 0, 0))
+            let sw_vlen = if spec.io_dtype == spec.up_dtype { 16 / spec.io_dtype.element_bytes() } else { 1 };
+            Ok((work, i64::from(rows), plan.threads_per_block, 0, 3 * sw_vlen + 24))
         }
         RowPriceSpec::MhcCollapsedNorm(spec, opts) => {
             let plan = validate_mhc_collapsed_spec(spec, *facts)?;
@@ -1579,9 +1585,18 @@ fn row_launch_work(
                     + 2.0 * r * s * 4.0
                     + r * 4.0
                     + if spec.has_weight { c * w_elem + (programs as f64) * c * 4.0 } else { 0.0 };
-                let l2 = db + elems * elem * (s * (s + 1.0));
+                let l2 = if spec.streams <= 8 {
+                    db + elems * (elem * s + y_elem)
+                } else {
+                    db + elems * elem * (s * (s + 1.0))
+                };
                 let sm = warp_reduce_smem(r, plan.warps_per_block, 1.0 + s) + r * s * 4.0 * (s + 2.0);
-                (db, l2, sm, elems * (2.0 * s * (s + 1.0) + 6.0), 1.0 + s)
+                let bwd_ops = if spec.streams <= 8 {
+                    elems * (4.0 * s + 6.0)
+                } else {
+                    elems * (2.0 * s * (s + 1.0) + 6.0)
+                };
+                (db, l2, sm, bwd_ops, 1.0 + s)
             };
             let narrow = (if elem < 4.0 { elems * (s + 1.0) } else { 0.0 })
                 + (if y_elem < 4.0 { elems } else { 0.0 });
@@ -1596,7 +1611,16 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, 0))
+            let vlen = 16 / spec.io_dtype.element_bytes();
+            let live_regs = if !spec.backward {
+                2 * vlen + 32
+            } else if spec.streams <= 8 {
+                let vb = if spec.streams <= 4 { vlen } else { 4 };
+                spec.streams * vb + 2 * vb + 36
+            } else {
+                48
+            };
+            Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, live_regs))
         }
         RowPriceSpec::MhcStreamMix(spec, opts) => {
             if opts.emit_squares && spec.backward {
@@ -1644,7 +1668,14 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, smem, 0))
+            let live_regs = if spec.streams <= 4 {
+                spec.streams * (16 / spec.io_dtype.element_bytes()) + 32
+            } else if spec.streams <= 8 {
+                spec.streams * 4 + 32
+            } else {
+                40
+            };
+            Ok((work, i64::from(rows), plan.threads_per_block, smem, live_regs))
         }
         RowPriceSpec::Sinkhorn(spec) => {
             let plan = validate_sinkhorn_spec(spec, *facts)?;
@@ -1846,7 +1877,7 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, 0, 0))
+            Ok((work, i64::from(rows), plan.threads_per_block, 0, (spec.ways * 4 + 32).min(128)))
         }
         RowPriceSpec::BlockQuantize {
             spec,
@@ -1910,13 +1941,14 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, programs, threads, shared, 0))
+            let live_regs = if spec.dual_orientation { 64 } else { 40 };
+            Ok((work, programs, threads, shared, live_regs))
         }
         RowPriceSpec::Router(spec) => {
             let plan = validate_router_spec(spec, *facts)?;
             let k = f64::from(spec.top_k);
             // Reads `p_logits` (`elems * 4`), writes `p_scores` (`elems * 4`), `p_weights` & `p_indices` (`r * k * 8`),
-            // and optionally zeroes/updates `p_counts`.
+            // and optionally atomically updates pre-zeroed `p_counts`.
             let device_bytes = elems * 8.0
                 + r * k * 8.0
                 + if spec.emit_counts { c * 4.0 + r * k * 8.0 } else { 0.0 };
@@ -1937,7 +1969,8 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, 0))
+            let live_regs = if cached { 64 } else { 48 };
+            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, live_regs))
         }
         RowPriceSpec::GatherRow(spec) => {
             let plan = validate_gather_row_spec(spec, *facts)?;
@@ -1968,7 +2001,7 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, 0))
+            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, 40))
         }
         RowPriceSpec::RowChain(spec) => {
             let plan = validate_row_chain_spec(spec, *facts)?;
@@ -2005,7 +2038,7 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, 0))
+            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, 48))
         }
         RowPriceSpec::RowMap { spec, io_bytes, row_sums, ops } => {
             let plan = derive_row_launch_plan(
@@ -2029,7 +2062,7 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, smem, 0))
+            Ok((work, i64::from(rows), plan.threads_per_block, smem, 40))
         }
         RowPriceSpec::TopKMask(spec) => {
             let plan = validate_top_k_mask_spec(spec, *facts)?;
@@ -2052,7 +2085,7 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            let live_regs = if radix { TOPK_RADIX_REGISTERS } else { 0 };
+            let live_regs = if radix { TOPK_RADIX_REGISTERS } else { 48 };
             Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, live_regs))
         }
         RowPriceSpec::ChunkedPrefixScan(spec) => {
@@ -2078,7 +2111,8 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, 0))
+            let live_regs = if matches!(spec.op, crate::codegen::rows::plan::PrefixScanOp::Affine) { 56 } else { 44 };
+            Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, live_regs))
         }
     }
 }
@@ -2145,11 +2179,8 @@ fn row_candidate_warps(
                 .filter(|&w| w <= max_warps && (w == 1 || rows >= w))
                 .collect()
         }
-        RowPriceSpec::RowNorm { spec: rn, backward, opts, .. } => {
-            let scalar_pass = !backward
-                && (matches!(rn.epilogue, RowNormEpilogue::RowQuantizeFp8E4M3)
-                    || opts.has_epilogue_hook);
-            let vec_elems = if scalar_pass { 1 } else { 16 / rn.io_dtype.element_bytes() };
+        RowPriceSpec::RowNorm { spec: rn, .. } => {
+            let vec_elems = 16 / rn.io_dtype.element_bytes();
             pow2(cols.div_ceil(vec_elems * 32))
         }
         RowPriceSpec::Swiglu(sw) => {
@@ -2160,10 +2191,26 @@ fn row_candidate_warps(
             };
             pow2(cols.div_ceil(vec_elems * 32))
         }
+        RowPriceSpec::MhcCollapsedNorm(mc, _) => {
+            let vec_elems = if mc.backward && mc.streams > 4 && mc.streams <= 8 {
+                4
+            } else {
+                16 / mc.io_dtype.element_bytes()
+            };
+            pow2(cols.div_ceil(vec_elems * 32))
+        }
+        RowPriceSpec::MhcStreamMix(sm, _) => {
+            let vec_elems = if sm.streams <= 4 {
+                16 / sm.io_dtype.element_bytes()
+            } else if sm.streams <= 8 {
+                4
+            } else {
+                1
+            };
+            pow2(cols.div_ceil(vec_elems * 32))
+        }
         RowPriceSpec::BlockQuantize { .. } => pow2(cols.div_ceil(16)),
-        RowPriceSpec::MhcCollapsedNorm(..)
-        | RowPriceSpec::MhcStreamMix(..)
-        | RowPriceSpec::MixedSources(..)
+        RowPriceSpec::MixedSources(..)
         | RowPriceSpec::GatedRead(_)
         | RowPriceSpec::Router(_)
         | RowPriceSpec::GatherRow(_)
