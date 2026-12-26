@@ -2031,10 +2031,10 @@ mod tests {
         assert_eq!(p_dense.tmem_turns, 2);
         assert_eq!(p_dense.tmem_columns, 512);
         assert!(p_dense.grid_block_n >= 4);
-        // Smaller dense shapes below cluster-fill threshold keep 2-CTA 256×128 (2 TMEM turns, 256 cols).
+        // Smaller dense shapes below cluster-fill threshold keep 2-CTA 256×128 (32 tiles <= 70 clusters -> 1 turn, 128 cols).
         let p_dense_med = derive_gemm_plan(GemmPlanRequest { m: 1024, n: 1024, ..dense_req }, b300).unwrap();
         assert!(p_dense_med.uses_cta_group_2 && p_dense_med.cluster_ctas == 2);
-        assert_eq!((p_dense_med.tile_m, p_dense_med.tile_n, p_dense_med.tmem_turns, p_dense_med.tmem_columns), (256, 128, 2, 256));
+        assert_eq!((p_dense_med.tile_m, p_dense_med.tile_n, p_dense_med.tmem_turns, p_dense_med.tmem_columns), (256, 128, 1, 128));
 
         // Blackwell block-scaled NVFP4 with N=256 falls back cleanly to 1 TMEM turn (512 cols).
         let (turns256, cols256) = derive_blackwell_tmem_turns(256, true, 512).unwrap();
@@ -4911,7 +4911,7 @@ mod tests {
             ..base
         };
         let mx_plan = derive_gemm_plan(mx_req, b200).unwrap();
-        assert_eq!((mx_plan.tile_m, mx_plan.tile_n, mx_plan.tmem_turns, mx_plan.tmem_columns), (128, 128, 2, 512));
+        assert_eq!((mx_plan.tile_m, mx_plan.tile_n, mx_plan.tmem_turns, mx_plan.tmem_columns), (128, 128, 1, 256));
         let mx_spec = Stage4GemmSpec { target_sm: TargetSm::Sm100a, req: mx_req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false };
         let mx_emitted = plan_stage4_gemm_with_facts(mx_spec, b200).unwrap();
         let mx_k = emit_stage4_gemm_ptx(mx_spec).unwrap();
@@ -12855,6 +12855,287 @@ mod tests {
             let p = derive_gemm_plan(req, sm90).unwrap();
             let secs = gemm_plan_seconds(&req, &p, &sm90, GemmReads::NONE).unwrap();
             assert!(secs.is_some_and(|v| v > 0.0), "{kind:?} should be priced: {secs:?}");
+        }
+    }
+
+    #[test]
+    fn sm80_packed_depth_bounds_cp_async_stages_and_passes_live_buffers() {
+        use crate::codegen::gemm::hooked::{Hooks, Read, Stored};
+        use crate::codegen::gemm::persistent::{
+            Stage4GemmSpec, emit_stage4_gemm_ptx_hooked, plan_stage4_gemm_hooked,
+        };
+        use crate::codegen::gemm::plan::{
+            GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest,
+            GemmScaleMode,
+        };
+        let sm80 = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
+        let (packing, prog) = nvfp4_natural(false);
+        let hooks = Hooks {
+            epilogue: None,
+            a: None,
+            b: Some(Read { stored: Stored::Packed(packing), program: &prog }),
+        };
+        for (req_tk, want_stages) in [(128u32, 2u32), (256u32, 1u32)] {
+            let spec = Stage4GemmSpec {
+                target_sm: TargetSm::Sm80,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::Dense,
+                    dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::F32,
+                    epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::None,
+                    gather_mode: GemmGatherMode::None,
+                    m: 256,
+                    n: 384,
+                    k: 256,
+                    groups: 1,
+                    accumulate: false,
+                    tiled_scales: false,
+                    persistent: true,
+                    uses_pdl: false,
+                    uses_clc: false,
+                    accurate: false,
+                    requested_tile_m: 64,
+                    requested_tile_n: 64,
+                    requested_tile_k: req_tk,
+                    requested_stages: 0,
+                    requested_splits: 1,
+                },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let planned = plan_stage4_gemm_hooked(spec, sm80, hooks).unwrap();
+            assert_eq!(planned.launch_plan.unwrap().stages, want_stages);
+            let emitted = emit_stage4_gemm_ptx_hooked(spec, sm80, hooks)
+                .expect("sm80 packed-depth GEMM must pass audit_protocol without LiveBuffers idle stages");
+            assert!(emitted.smem_bytes <= sm80.max_smem_bytes);
+            // Explicit stage requests above the ABI-pinned K depth must be rejected cleanly at
+            // planning rather than emitting dead SMEM stages that trip LiveBuffers at audit.
+            let over_spec = Stage4GemmSpec {
+                req: GemmPlanRequest { requested_stages: want_stages + 1, ..spec.req },
+                ..spec
+            };
+            assert!(
+                matches!(
+                    plan_stage4_gemm_hooked(over_spec, sm80, hooks),
+                    Err(EmitError::Plan(GemmPlanError::SmemBudgetExceeded))
+                ),
+                "expected SmemBudgetExceeded for requested_stages={} > k_cap={want_stages}",
+                want_stages + 1
+            );
+        }
+
+        // Non-persistent packed Split-K on Blackwell (`Sm103a`, K=256, tile_k=64, splits=2): each
+        // CTA executes only `ceil(4 / 2) = 2` K steps starting from stage 0, so planning must derive
+        // `splits` first and cap stages at 2 (passing `LiveBuffers` and rejecting explicit 3).
+        let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let split_spec = Stage4GemmSpec {
+            target_sm: TargetSm::Sm103a,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::Dense,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m: 256,
+                n: 384,
+                k: 256,
+                groups: 1,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: false,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 128,
+                requested_tile_n: 128,
+                requested_tile_k: 64,
+                requested_stages: 0,
+                requested_splits: 2,
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let split_planned = plan_stage4_gemm_hooked(split_spec, sm103, hooks).unwrap();
+        let split_lp = split_planned.launch_plan.unwrap();
+        assert_eq!(split_lp.splits, 2);
+        assert_eq!(split_lp.stages, 2);
+        let split_emitted = emit_stage4_gemm_ptx_hooked(split_spec, sm103, hooks)
+            .expect("sm103 non-persistent packed split-K GEMM must pass LiveBuffers");
+        assert!(split_emitted.smem_bytes <= sm103.max_smem_bytes);
+        let split_over = Stage4GemmSpec {
+            req: GemmPlanRequest { requested_stages: 3, ..split_spec.req },
+            ..split_spec
+        };
+        assert!(
+            matches!(
+                plan_stage4_gemm_hooked(split_over, sm103, hooks),
+                Err(EmitError::Plan(GemmPlanError::SmemBudgetExceeded))
+            ),
+            "expected SmemBudgetExceeded for non-persistent packed split-K requested_stages=3 > 2"
+        );
+
+        // Persistent Ampere `GroupedGmm` (`copies_beside == true`) streams its `WsRing` across
+        // tiles without resetting to slot 0, so `stages = 3` (> 2 K-tiles at K=256, tile_k=128)
+        // must remain admissible and pass `audit_protocol` / `LiveBuffers`.
+        let (grp_packing, grp_prog) = nvfp4_natural(true);
+        let grp_hooks = Hooks {
+            epilogue: None,
+            a: None,
+            b: Some(Read { stored: Stored::Packed(grp_packing), program: &grp_prog }),
+        };
+        let grp_spec = GroupedGemmSpec {
+            target_sm: TargetSm::Sm80,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m: 4096,
+                n: 512,
+                k: 256,
+                groups: 2,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: true,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 64,
+                requested_tile_n: 64,
+                requested_tile_k: 128,
+                requested_stages: 3,
+                requested_splits: 1,
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let grp_call = GroupedCall { hooks: grp_hooks, ..GroupedCall::default() };
+        let grp_planned = plan_grouped_gmm_called(grp_spec, sm80, grp_call)
+            .expect("SM80 persistent copies_beside GroupedGmm must admit stages=3 across streaming tiles");
+        assert_eq!(grp_planned.launch_plan.unwrap().stages, 3);
+        let grp_emitted = emit_grouped_gmm_ptx_called(grp_spec, sm80, grp_call)
+            .expect("SM80 persistent copies_beside GroupedGmm stages=3 must pass LiveBuffers");
+        assert!(grp_emitted.smem_bytes <= sm80.max_smem_bytes);
+
+        // Non-persistent packed auto-split with explicit `requested_stages = 2` (`K=512`, `tile_k=64`,
+        // `k_tiles = 8`): unbounded auto-split would pick 8 splits (1 K-step each) and reject
+        // `requested_stages = 2`; constraining automatic split candidates selects 4 splits (2 K-steps
+        // each, cheapest valid option) while explicit `requested_splits = 8` still fails cleanly.
+        let auto_split_spec = Stage4GemmSpec {
+            req: GemmPlanRequest {
+                k: 512,
+                requested_splits: 0,
+                requested_stages: 2,
+                ..split_spec.req
+            },
+            ..split_spec
+        };
+        let auto_planned = plan_stage4_gemm_hooked(auto_split_spec, sm103, hooks)
+            .expect("auto-split must pick cheapest valid split count satisfying requested_stages=2");
+        let auto_lp = auto_planned.launch_plan.unwrap();
+        assert_eq!(auto_lp.splits, 4);
+        assert_eq!(auto_lp.stages, 2);
+        let auto_emitted = emit_stage4_gemm_ptx_hooked(auto_split_spec, sm103, hooks)
+            .expect("sm103 non-persistent packed auto-split=4 stages=2 must pass LiveBuffers");
+        assert!(auto_emitted.smem_bytes <= sm103.max_smem_bytes);
+        let explicit_conflict = Stage4GemmSpec {
+            req: GemmPlanRequest { requested_splits: 8, ..auto_split_spec.req },
+            ..auto_split_spec
+        };
+        assert!(
+            matches!(
+                plan_stage4_gemm_hooked(explicit_conflict, sm103, hooks),
+                Err(EmitError::Plan(GemmPlanError::SmemBudgetExceeded))
+            ),
+            "explicit requested_splits=8 with requested_stages=2 (> ceil(8/8)=1) must reject"
+        );
+    }
+
+    #[test]
+    fn blackwell_single_tile_persistent_dense_uses_single_tmem_turn_and_passes_live_buffers() {
+        // Serving decode/admitting shapes (`M = 8`, `N = 320`/`384`, `K = 1024`, `b_kn = true`,
+        // `persistent = true`, `splits > 1`) launch 1 tile per CTA (`total_tiles <= active_ctas`),
+        // so Turn 1 of TMEM never executes. Allocating `tmem_turns = 1` (`256` cols instead of
+        // `512`) passes `LiveBuffers` while multi-tile launches still double-buffer (`turns = 2`).
+        for (target_sm, n_dim, expect_tn) in [
+            (TargetSm::Sm103a, 320u32, 160u32),
+            (TargetSm::Sm100a, 384u32, 192u32),
+        ] {
+            let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::Dense,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m: 8,
+                n: n_dim,
+                k: 1024,
+                groups: 1,
+                persistent: true,
+                uses_clc: false,
+                uses_pdl: false,
+                accumulate: false,
+                tiled_scales: false,
+                accurate: false,
+                requested_tile_m: 0,
+                requested_tile_n: 0,
+                requested_tile_k: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+            };
+            let lp = derive_gemm_plan(GemmPlanRequest { requested_tile_m: 64, requested_tile_n: expect_tn, ..req }, facts).unwrap();
+            assert_eq!(lp.tile_n, expect_tn, "{target_sm:?} N={n_dim}: {lp:?}");
+            assert_eq!(lp.tmem_turns, 1, "1-tile-per-CTA persistent dense must allocate 1 TMEM turn: {lp:?}");
+            assert_eq!(lp.tmem_columns, 256, "tile_n={expect_tn} single turn must allocate 256 cols: {lp:?}");
+            let spec = Stage4GemmSpec {
+                target_sm,
+                req: GemmPlanRequest { requested_tile_m: 64, requested_tile_n: expect_tn, ..req },
+                b_kn: true,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            emit_stage4_gemm_ptx_hooked(spec, facts, Hooks::default())
+                .unwrap_or_else(|e| panic!("{target_sm:?} N={n_dim} must pass LiveBuffers: {e:?}"));
+
+            // Also exercise the exact `sums_persist` split-pair path (`output_dtype = Bf16`, `splits = 2`).
+            let pair_spec = Stage4GemmSpec {
+                req: GemmPlanRequest {
+                    output_dtype: GemmOutputDType::Bf16,
+                    requested_tile_m: 64,
+                    requested_tile_n: expect_tn,
+                    requested_splits: 2,
+                    ..req
+                },
+                ..spec
+            };
+            let pair = emit_stage4_gemm_pair(pair_spec, facts, Hooks::default())
+                .unwrap_or_else(|e| panic!("{target_sm:?} N={n_dim} split-pair must pass LiveBuffers: {e:?}"))
+                .unwrap_or_else(|| panic!("{target_sm:?} N={n_dim} requested_splits=2 must emit a SplitPair"));
+            assert_eq!(pair.sums.tmem_columns, 256, "{target_sm:?} N={n_dim} split-pair sums must use single-turn 256 TMEM cols");
+
+            // Multi-tile control: large M exceeding SM count still double-buffers (`turns = 2`, `512` cols).
+            let multi_req = GemmPlanRequest { m: 16384, requested_tile_m: 64, requested_tile_n: expect_tn, ..req };
+            let multi_lp = derive_gemm_plan(multi_req, facts).unwrap();
+            assert_eq!(multi_lp.tile_n, expect_tn);
+            assert_eq!(multi_lp.tmem_turns, 2, "multi-tile persistent dense must keep 2 TMEM turns: {multi_lp:?}");
+            assert_eq!(multi_lp.tmem_columns, 512);
         }
     }
 }
