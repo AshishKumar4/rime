@@ -4567,11 +4567,8 @@ pub fn emit_mixed_sources_ptx_with_options(
                 body.push("rcp.approx.ftz.f32 %f_tmp, %f_vcnt; mul.f32 %f_bar, %f_bar, %f_tmp;".into());
             }
         }
-        // Per-source d_score, d_known, d_starts_row, alpha, beta.
-        body.push(format!("mul.wide.u32 %rd_tmp, %r_row, {}; ld.param.u64 %rd_base, [p_dstarts]; cvta.to.global.u64 %rd_base, %rd_base; add.u64 %rd_dst_row, %rd_base, %rd_tmp;", n_src * 4));
-        if spec.has_known {
-            body.push("ld.param.u64 %rd_base, [p_dknown]; cvta.to.global.u64 %rd_base, %rd_base; add.u64 %rd_dkn_row, %rd_base, %rd_tmp;".into());
-        }
+        // Per-source d_score, d_known, d_starts_row, alpha, beta (staged in dead SMEM slots so
+        // Pass 2 writes `p_dstarts` / `p_dknown` coalesced across threads after `L_ms_p2`).
         body.push("mov.u32 %r_s, 0;".into());
         body.push(format!("L_bprep: setp.ge.u32 %p_sd, %r_s, {n_src}; @%p_sd bra L_ms_p2;"));
         body.push("shl.b32 %r_off, %r_s, 2;".into());
@@ -4583,13 +4580,10 @@ pub fn emit_mixed_sources_ptx_with_options(
         // d_score_s = share_s * (dsh_s - bar)
         body.push("sub.f32 %f_tmp, %f_dsh, %f_bar; mul.f32 %f_dsc, %f_sc, %f_tmp;".into());
         if spec.has_known {
-            body.push("mul.wide.u32 %rd_ptr, %r_s, 4; add.u64 %rd_ptr, %rd_dkn_row, %rd_ptr; st.global.f32 [%rd_ptr], %f_dsc;".into());
-            if opts.want_dweights {
-                // Reuse dead `sc` slot in SMEM to hold `d_score_s` for `d_weights += d_score @ known.T`.
-                body.push("add.u32 %r_saddr, %r_sc_base, %r_off; st.shared.f32 [%r_saddr], %f_dsc;".into());
-            }
+            // Reuse dead `sc` slot in SMEM for coalesced `p_dknown` write and `d_weights += d_score @ known.T`.
+            body.push("add.u32 %r_saddr, %r_sc_base, %r_off; st.shared.f32 [%r_saddr], %f_dsc;".into());
         }
-        // d_starts_row[r, s]
+        // d_starts_row[r, s] staged into dead `dv` slot in SMEM after `%f_dv` was read above.
         if is_anchored {
             body.push("sub.f32 %f_tmp, %f_sc, 0f3f800000; mul.f32 %f_tmp, %f_tmp, %f_dv;".into());
         } else {
@@ -4598,7 +4592,7 @@ pub fn emit_mixed_sources_ptx_with_options(
         if opts.emit_stream {
             body.push("add.u32 %r_saddr, %r_bt_base, %r_off; ld.shared.f32 %f_dsd, [%r_saddr]; add.f32 %f_tmp, %f_tmp, %f_dsd;".into());
         }
-        body.push("mul.wide.u32 %rd_ptr, %r_s, 4; add.u64 %rd_ptr, %rd_dst_row, %rd_ptr; st.global.f32 [%rd_ptr], %f_tmp;".into());
+        body.push("add.u32 %r_saddr, %r_dv_base, %r_off; st.shared.f32 [%r_saddr], %f_tmp;".into());
         // alpha_s = d_score_s * fac * inv_s; beta_s = -(alpha_s * dot_s * inv_s^2) / cols
         body.push("mul.f32 %f_al, %f_dsc, %f_fac; mul.f32 %f_al, %f_al, %f_inv;".into());
         body.push("add.u32 %r_saddr, %r_al_base, %r_off; st.shared.f32 [%r_saddr], %f_al;".into());
@@ -4616,6 +4610,19 @@ pub fn emit_mixed_sources_ptx_with_options(
     // Pass 2: forward combination OR backward per-column cotangents (+ sparse table partials & d_weights).
     body.push("L_ms_p2: bar.sync 0;".into());
     if opts.backward {
+        body.push(format!("mul.wide.u32 %rd_tmp, %r_row, {}; ld.param.u64 %rd_base, [p_dstarts]; cvta.to.global.u64 %rd_base, %rd_base; add.u64 %rd_dst_row, %rd_base, %rd_tmp;", n_src * 4));
+        if spec.has_known {
+            body.push("ld.param.u64 %rd_base, [p_dknown]; cvta.to.global.u64 %rd_base, %rd_base; add.u64 %rd_dkn_row, %rd_base, %rd_tmp;".into());
+        }
+        body.push("mov.u32 %r_s, %r_tid;".into());
+        body.push(format!("L_bst: setp.ge.u32 %p_sd, %r_s, {n_src}; @%p_sd bra L_bste;"));
+        body.push("shl.b32 %r_off, %r_s, 2; add.u32 %r_saddr, %r_dv_base, %r_off; ld.shared.f32 %f_tmp, [%r_saddr];".into());
+        body.push("mul.wide.u32 %rd_ptr, %r_s, 4; add.u64 %rd_ptr, %rd_dst_row, %rd_ptr; st.global.f32 [%rd_ptr], %f_tmp;".into());
+        if spec.has_known {
+            body.push("add.u32 %r_saddr, %r_sc_base, %r_off; ld.shared.f32 %f_dsc, [%r_saddr];".into());
+            body.push("mul.wide.u32 %rd_ptr, %r_s, 4; add.u64 %rd_ptr, %rd_dkn_row, %rd_ptr; st.global.f32 [%rd_ptr], %f_dsc;".into());
+        }
+        body.push(format!("add.u32 %r_s, %r_s, {stride}; bra L_bst; L_bste:"));
         if explicit_n > 0 {
             body.push("ld.param.u64 %rd_base, [p_dsources]; cvta.to.global.u64 %rd_base, %rd_base; add.u64 %rd_dsrc_row, %rd_base, %rd_src_off;".into());
         }

@@ -6425,6 +6425,40 @@ mod tests {
         );
         assert_eq!(ms_tbwd.grid_dims, [4, 1, 1]);
         assert!(ms_tbwd.entry_symbol.contains("_tbl8_dw"));
+        // Anchored n=4 table-folded backward without known/valid/stream (`k0_v0_sh1_fast_bwd_part_tbl3`):
+        // exercises coalesced multi-thread `p_dstarts` write after `L_ms_p2` (zero scalar thread-0 run).
+        let ms_n4_k0 = plan_and_compile(
+            COMPOSITE_MIXED_SOURCES,
+            vec![
+                tensor(Dtype::Bf16, &[16, 3 * 256], false),
+                tensor(Dtype::F32, &[1, 3], false),
+                tensor(Dtype::F32, &[3, 256], false),
+                tensor(Dtype::F32, &[4], false),
+                tensor(Dtype::F32, &[3, 4 * 256], false),
+                tensor(Dtype::Bf16, &[16, 256], false),
+                tensor(Dtype::Bf16, &[16, 256], false),
+                tensor(Dtype::Bf16, &[16, 256], false),
+            ],
+            vec![
+                tensor(Dtype::Bf16, &[16, 3 * 256], false),
+                tensor(Dtype::F32, &[4, 3, 256], false),
+                tensor(Dtype::F32, &[16, 4], false),
+                tensor(Dtype::F32, &[4, 3, 4 * 256], false),
+                tensor(Dtype::Bf16, &[16, 256], false),
+                tensor(Dtype::Bf16, &[16, 256], false),
+            ],
+            vec![
+                ("kind", AttrValue::Str("anchored".into())),
+                ("sources", AttrValue::I64(4)),
+                ("scaled", AttrValue::Bool(true)),
+                ("backward", AttrValue::Bool(true)),
+                ("table_rows", AttrValue::I64(3)),
+                ("shifted", AttrValue::Bool(true)),
+                ("last_partial", AttrValue::Bool(true)),
+            ],
+        );
+        assert_eq!(ms_n4_k0.grid_dims, [4, 1, 1]);
+        assert!(ms_n4_k0.entry_symbol.contains("_n4_sc1_k0_v0_sh1_fast_bwd_part_tbl3_"));
         // Single-partial table-folded (`sources=1, last_partial=true, table_rows=4`): `p_state` carries `[R, D]`.
         let _ = plan_and_compile(
             COMPOSITE_MIXED_SOURCES,
