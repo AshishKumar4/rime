@@ -91,19 +91,34 @@ pub(crate) fn hopper_bwd_two_walk_wide(
     } else {
         hopper_setmaxnreg_budgets(1 + consumer_wgs, 1).1
     };
-    let s_regs = (block_kv / 2) / 2;
-    let d_regs = (head_cols / 2) / 2;
-    let dv_regs = (value_cols / 2) / 2;
-    let halves_regs = if split_grads {
-        8 * (block_q * value_cols / 8).div_ceil(consumer_threads)
+    let wg_grid = WarpGrid::of(block_q, consumer_threads);
+    let elem = dtype.checked_tile_bytes(1).unwrap_or(2);
+    let d_swz = effective_local_swizzle(dtype, head_cols, SwizzleMode::B128);
+    let v_swz = effective_local_swizzle(dtype, value_cols, SwizzleMode::B128);
+    let d_atom = tma_atom_bytes(dtype, d_swz, head_cols) / elem;
+    let v_atom = tma_atom_bytes(dtype, v_swz, value_cols) / elem;
+    let s_regs = wg_grid.parts(block_kv, 8)[0].1 / 2;
+    let d_regs = wg_grid.parts(head_cols, d_atom)[0].1 / 2;
+    let dv_regs = wg_grid.parts(value_cols, v_atom)[0].1 / 2;
+    let v_atom_bytes = tma_atom_bytes(dtype, v_swz, value_cols);
+    let v_row_bytes = dtype.checked_tile_bytes(value_cols).unwrap_or(0);
+    let num_v_atoms = v_row_bytes.checked_div(v_atom_bytes).unwrap_or(1).max(1);
+    let halves_passes = if split_grads {
+        let chunks = if num_v_atoms >= 2 && (block_q * v_row_bytes).is_multiple_of(1024) {
+            block_q * (value_cols / num_v_atoms) / 8
+        } else {
+            block_q * value_cols / 8
+        };
+        chunks.div_ceil(consumer_threads)
     } else {
         0
     };
-    let surface_regs = u32::from(has_spans) * 16
+    let halves_regs = 8 * halves_passes;
+    let surface_regs = u32::from(has_spans) * 24
         + u32::from(has_dropout) * 24
         + u32::from(bias_grads) * 24
         + u32::from(softcap) * 4;
-    d_regs + dv_regs + (2 * s_regs).max(halves_regs) + surface_regs + 32 > cons_inc_regs
+    d_regs + dv_regs + (2 * s_regs).max(halves_regs) + surface_regs + 36 > cons_inc_regs
 }
 
 /// Whether single-pass `BackwardDkvDq` supports in-tile inverse RoPE on `dQ` for `spec` on `family`.
@@ -468,6 +483,7 @@ pub(super) fn turn_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
             "%r_rt_tok", "%r_rt_b", "%r_rt_t", "%r_rt_p", "%r_rt_a", "%r_rt_bc",
             "%r_rt_r", "%r_rt_j", "%r_rt_swz", "%r_rt_addr_a", "%r_rt_addr_b",
         ]),
+        PtxRegDecl::named(PtxType::B32, &["%b_rt_sh"]),
         PtxRegDecl::named(PtxType::U64, &["%rd_tk", "%rd_ticket", "%rd_turn", "%rd_rt_row", "%rd_rt_cs", "%rd_rt_cos", "%rd_rt_ptr", "%rd_rt_a", "%rd_rt_b"]),
         PtxRegDecl::named(PtxType::F32, &["%f_rt_x", "%f_rt_y"]),
         PtxRegDecl::bank(PtxType::F32, "%f_rt_a", 4),
@@ -4694,7 +4710,7 @@ fn emit_two_row_fused_rope_write(
         Side::Query => ("ptr_query_cos", "ptr_query_sin", spec.surface.heads),
         Side::Key => ("ptr_key_cos", "ptr_key_sin", spec.surface.heads / spec.gqa_ratio),
     };
-    let op = if is_atomic { "red.global.add.v2.f32" } else { "st.global.v2.f32" };
+    let vec_atomic = is_atomic && target_reduces_vectors(spec.target_sm);
     body.push("shl.b32 %r_col_base, %r_col_lane, 1;".into());
     let emit_store_group = |body: &mut Vec<String>, g: u32, row_off: u32| {
         let col0 = first + g * 8;
@@ -4711,7 +4727,16 @@ fn emit_two_row_fused_rope_write(
         };
         let r0 = reg_at(g * 4 + row_off);
         let r1 = reg_at(g * 4 + row_off + 1);
-        body.push(format!("{guard}{op} [%rd_ptr], {{{r0}, {r1}}};"));
+        if !is_atomic {
+            body.push(format!("{guard}st.global.v2.f32 [%rd_ptr], {{{r0}, {r1}}};"));
+        } else if vec_atomic {
+            body.push(format!("{guard}red.global.add.v2.f32 [%rd_ptr], {{{r0}, {r1}}};"));
+        } else {
+            body.extend([
+                format!("{guard}red.global.add.f32 [%rd_ptr], {r0};"),
+                format!("{guard}red.global.add.f32 [%rd_ptr + 4], {r1};"),
+            ]);
+        }
     };
     for (dr, row_off) in [(0u32, 0u32), (8, 2)] {
         let lbl = format!("{tag}_{dr}");
@@ -4722,8 +4747,12 @@ fn emit_two_row_fused_rope_write(
             let r0 = reg_at(4 * g + row_off);
             let r1 = reg_at(4 * g + row_off + 1);
             body.extend([
-                format!("shfl.sync.bfly.b32 %f_rt_a0, {r0}, 2, 31, 0xffffffff;"),
-                format!("shfl.sync.bfly.b32 %f_rt_a1, {r1}, 2, 31, 0xffffffff;"),
+                format!("mov.b32 %b_rt_sh, {r0};"),
+                "shfl.sync.bfly.b32 %b_rt_sh, %b_rt_sh, 2, 31, 0xffffffff;".into(),
+                "mov.b32 %f_rt_a0, %b_rt_sh;".into(),
+                format!("mov.b32 %b_rt_sh, {r1};"),
+                "shfl.sync.bfly.b32 %b_rt_sh, %b_rt_sh, 2, 31, 0xffffffff;".into(),
+                "mov.b32 %f_rt_a1, %b_rt_sh;".into(),
             ]);
             Some(g)
         } else {
@@ -5953,14 +5982,11 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                 "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
                 format!("ld.global.f32 {lse_r}, [%rd_ptr];"),
             ]);
+            emit_normalize_lse(body, lse_r, "%p_in_row");
             emit_d_row_load(body, spec, drow_r);
             surface::emit_lse_tail_load(body, spec, slot);
             body.push(format!("{lbl}:"));
         }
-        // Normalize absent LSE (`-inf` -> `+inf`) after both `lse` and `drow` loads finish so
-        // `%rd_lse_base`/`%rd_drow_base`/`%rd_off` die immediately and both loads issue back-to-back.
-        emit_normalize_lse(body, "%f_lse0", "%p_in_row");
-        emit_normalize_lse(body, "%f_lse1", "%p_in_row");
         if split {
             body.extend([
                 "mov.u32 %r_dhi_addr, %r_do_addr;".into(),
@@ -7380,6 +7406,31 @@ fn emit_halves_tiles(
     emit_halves_tiles_bar(body, spec, (src, hi, lo), threads, tag, meets, "bar.sync 0;");
 }
 
+/// Number of register passes per thread needed by `emit_halves_tiles_bar`: per-atom conversion holds only one
+/// 16-bit TMA atom (`atom_passes`, e.g. 2 passes = 16 regs for `D=256`) live at a time instead of the whole tile.
+fn halves_register_passes(spec: &AttentionCodegenSpec, threads: u32) -> (bool, u32) {
+    let (rows, cols) = (spec.block_q, spec.value_cols());
+    let (grad, grad_swz) = grad_tile(spec);
+    let v_swz = effective_local_swizzle(spec.dtype, cols, spec.swizzle);
+    let words_row = grad.checked_tile_bytes(cols).unwrap_or(0);
+    let words_atom = tma_atom_bytes(grad, grad_swz, cols);
+    let halves_row = spec.dtype.checked_tile_bytes(cols).unwrap_or(0);
+    let halves_atom = tma_atom_bytes(spec.dtype, v_swz, cols);
+    let num_v_atoms = halves_row.checked_div(halves_atom).unwrap_or(1).max(1);
+    let atom_tile_bytes = rows * halves_atom;
+    let per_atom = num_v_atoms >= 2
+        && (num_v_atoms * atom_tile_bytes).is_multiple_of(1024)
+        && words_row == 2 * halves_row
+        && (2 * halves_atom).is_multiple_of(words_atom)
+        && cols.is_multiple_of(num_v_atoms);
+    let chunks = if per_atom {
+        rows * (cols / num_v_atoms) / 8
+    } else {
+        rows * cols / 8
+    };
+    (per_atom, chunks.div_ceil(threads.max(1)).max(1))
+}
+
 fn emit_halves_tiles_bar(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
@@ -7400,11 +7451,131 @@ fn emit_halves_tiles_bar(
         atoms: true,
     };
     let (words, halves) = (tile(grad, grad_swz), tile(spec.dtype, v_swz));
-    let chunks = rows * cols / 8;
-    let passes = chunks.div_ceil(threads);
+    let (per_atom, passes) = halves_register_passes(spec, threads);
     if meets_first {
         body.push(bar.into());
     }
+    if per_atom {
+        // Per-atom in-place conversion: each 16-bit atom `k in 0..n` occupies exactly two contiguous FP32 atoms
+        // `[2k, 2k+2) * atom_tile_bytes`. Converting one atom at a time holds `1/n` the live registers (16 vs 64
+        // regs on Hopper D=256), writing `[hi_k, lo_k]` into `[2k, 2k+1]`, followed by minimal in-place block swaps
+        // to produce `[hi_0..hi_{n-1}, lo_0..lo_{n-1}]` at `(hi, lo)`.
+        let v_atom_bytes = halves.atom_bytes;
+        let num_v_atoms = halves.row_bytes / v_atom_bytes;
+        let v_atom_cols = cols / num_v_atoms;
+        let atom_tile_bytes = rows * v_atom_bytes;
+        let atom_chunks = rows * v_atom_cols / 8;
+        let single_atom = TileLayout {
+            row_bytes: v_atom_bytes,
+            swizzle: v_swz,
+            atom_bytes: v_atom_bytes,
+            pitch: rows,
+            atoms: true,
+        };
+        for k in 0..num_v_atoms {
+            let col8_base = k * (v_atom_cols / 8);
+            for pass in 0..passes {
+                body.extend([
+                    format!("add.u32 %r_hf_c, %r_tid, {};", pass * threads),
+                    format!("setp.ge.u32 %p_hf, %r_hf_c, {atom_chunks};"),
+                    format!("@%p_hf bra L_HALVES_RD_{tag}_{k}_{pass};"),
+                    format!("div.u32 %r_hf_r, %r_hf_c, {};", v_atom_cols / 8),
+                    format!("rem.u32 %r_hf_c, %r_hf_c, {};", v_atom_cols / 8),
+                    format!("add.u32 %r_hf_c, %r_hf_c, {col8_base};"),
+                ]);
+                for half in 0..2u32 {
+                    body.push(format!("mad.lo.u32 %r_hf_col, %r_hf_c, 32, {};", 16 * half));
+                    words.emit_place(body, ("%r_hf_addr", src), ("%r_hf_r", "%r_hf_col", "%r_hf_atom"));
+                    body.push(format!(
+                        "ld.shared.v4.f32 {{%f_hf{}, %f_hf{}, %f_hf{}, %f_hf{}}}, [%r_hf_addr];",
+                        4 * half,
+                        4 * half + 1,
+                        4 * half + 2,
+                        4 * half + 3
+                    ));
+                }
+                let base = pass * 4;
+                for pair in 0..4u32 {
+                    emit_halves(
+                        body,
+                        spec.dtype,
+                        (&format!("%f_hf{}", 2 * pair), &format!("%f_hf{}", 2 * pair + 1)),
+                        (&format!("%r_hf_hi{}", base + pair), &format!("%r_hf_lo{}", base + pair)),
+                    );
+                }
+                body.push(format!("L_HALVES_RD_{tag}_{k}_{pass}:"));
+            }
+            body.push(bar.into());
+            let hi_off = 2 * k * atom_tile_bytes;
+            let lo_off = (2 * k + 1) * atom_tile_bytes;
+            for pass in 0..passes {
+                let base = pass * 4;
+                body.extend([
+                    format!("add.u32 %r_hf_c, %r_tid, {};", pass * threads),
+                    format!("setp.ge.u32 %p_hf, %r_hf_c, {atom_chunks};"),
+                    format!("@%p_hf bra L_HALVES_WR_{tag}_{k}_{pass};"),
+                    format!("div.u32 %r_hf_r, %r_hf_c, {};", v_atom_cols / 8),
+                    format!("rem.u32 %r_hf_c, %r_hf_c, {};", v_atom_cols / 8),
+                    "shl.b32 %r_hf_col, %r_hf_c, 4;".into(),
+                ]);
+                single_atom.emit_place(body, ("%r_hf_addr", src), ("%r_hf_r", "%r_hf_col", "%r_hf_atom"));
+                body.extend([
+                    format!(
+                        "st.shared.v4.b32 [%r_hf_addr + {hi_off}], {{%r_hf_hi{}, %r_hf_hi{}, %r_hf_hi{}, %r_hf_hi{}}};",
+                        base,
+                        base + 1,
+                        base + 2,
+                        base + 3
+                    ),
+                    format!(
+                        "st.shared.v4.b32 [%r_hf_addr + {lo_off}], {{%r_hf_lo{}, %r_hf_lo{}, %r_hf_lo{}, %r_hf_lo{}}};",
+                        base,
+                        base + 1,
+                        base + 2,
+                        base + 3
+                    ),
+                    format!("L_HALVES_WR_{tag}_{k}_{pass}:"),
+                ]);
+            }
+        }
+        // Permute `[hi_0, lo_0, ..., hi_{n-1}, lo_{n-1}]` in-place to `[hi_0..hi_{n-1}, lo_0..lo_{n-1}]`.
+        let n = num_v_atoms as usize;
+        let mut cur: Vec<usize> = (0..n).flat_map(|k| [k, n + k]).collect();
+        let mut swaps: Vec<(usize, usize)> = Vec::new();
+        for target in 0..2 * n {
+            while cur[target] != target {
+                let dst = cur[target];
+                swaps.push((target, dst));
+                cur.swap(target, dst);
+            }
+        }
+        let vecs = atom_tile_bytes / 16;
+        for (si, (a, b)) in swaps.into_iter().enumerate() {
+            let off_a = (a as u32) * atom_tile_bytes;
+            let off_b = (b as u32) * atom_tile_bytes;
+            body.extend([
+                bar.into(),
+                "mov.u32 %r_hf_c, %r_tid;".into(),
+                format!("L_HALVES_SW_{tag}_{si}:"),
+                format!("setp.ge.u32 %p_hf, %r_hf_c, {vecs};"),
+                format!("@%p_hf bra L_HALVES_SWE_{tag}_{si};"),
+                "shl.b32 %r_hf_col, %r_hf_c, 4;".into(),
+                format!("add.u32 %r_hf_addr, {src}, %r_hf_col;"),
+                format!("ld.shared.v4.b32 {{%r_hf_hi0, %r_hf_hi1, %r_hf_hi2, %r_hf_hi3}}, [%r_hf_addr + {off_a}];"),
+                format!("ld.shared.v4.b32 {{%r_hf_lo0, %r_hf_lo1, %r_hf_lo2, %r_hf_lo3}}, [%r_hf_addr + {off_b}];"),
+                format!("st.shared.v4.b32 [%r_hf_addr + {off_a}], {{%r_hf_lo0, %r_hf_lo1, %r_hf_lo2, %r_hf_lo3}};"),
+                format!("st.shared.v4.b32 [%r_hf_addr + {off_b}], {{%r_hf_hi0, %r_hf_hi1, %r_hf_hi2, %r_hf_hi3}};"),
+                format!("add.u32 %r_hf_c, %r_hf_c, {threads};"),
+                format!("bra L_HALVES_SW_{tag}_{si};"),
+                format!("L_HALVES_SWE_{tag}_{si}:"),
+            ]);
+        }
+        if meets_after {
+            body.extend(["fence.proxy.async.shared::cta;".into(), bar.into()]);
+        }
+        return;
+    }
+    let chunks = rows * cols / 8;
     // Phase 1: read all fp32 chunks out of `src` into per-pass registers before overwriting `src` in-place.
     for pass in 0..passes {
         body.extend([
@@ -7476,7 +7647,7 @@ fn halves_registers(spec: &AttentionCodegenSpec, threads: u32) -> Vec<PtxRegDecl
     if !spec.surface.split_grads {
         return Vec::new();
     }
-    let passes = (spec.block_q * spec.value_cols() / 8).div_ceil(threads.max(1)).max(1);
+    let (_, passes) = halves_register_passes(spec, threads);
     vec![
         PtxRegDecl::named(PtxType::B32, &["%r_ga0", "%r_ga1", "%r_ga2", "%r_ga3", "%r_gb0", "%r_gb1"]),
         PtxRegDecl::bank(PtxType::B32, "%r_hf_hi", 4 * passes),
@@ -7766,14 +7937,11 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 "add.u64 %rd_ptr, %rd_lse_base, %rd_off;".into(),
                 format!("ld.global.f32 {lse_r}, [%rd_ptr];"),
             ]);
+            emit_normalize_lse(body, lse_r, "%p_in_row");
             emit_d_row_load(body, spec, drow_r);
             surface::emit_lse_tail_load(body, spec, slot);
             body.push(format!("{lbl}:"));
         }
-        // Normalize absent LSE (`-inf` -> `+inf`) after both `lse` and `drow` loads finish so
-        // `%rd_lse_base`/`%rd_drow_base`/`%rd_off` die immediately and both loads issue back-to-back.
-        emit_normalize_lse(body, "%f_lse0", "%p_in_row");
-        emit_normalize_lse(body, "%f_lse1", "%p_in_row");
     };
     // The held tiles round on the first step, the ring's on each.
     let (held_tiles, ring_tiles) = if keys_walk {

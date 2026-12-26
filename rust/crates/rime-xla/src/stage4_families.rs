@@ -4752,10 +4752,64 @@ mod tests {
                 scratch_dir: None,
             })
             .expect("d256 split_grads compile");
-            // P1-8: non-deterministic query-RoPE backward rotates dQ in-tile and zeroes dQ via
-            // `zeroed_output_indices = [0]`, eliminating the extra pass over S and dP.
-            assert_eq!(compiled.launches.len(), 1, "P1-8 single-pass RoPE backward emits 1 launch");
-            assert_eq!(compiled.launches[0].zeroed_output_indices, vec![0]);
+            // P1-8: CM02 compares admitted 1-pass (in-tile dQ RoPE + zeroed_output_indices=[0]) vs 2-pass;
+            // long full-mask S=6144 may pick either 1 or 2 launches based on L2 atomic contention vs FLOPs.
+            assert!(
+                (1..=2).contains(&compiled.launches.len()),
+                "D=256 split_grads RoPE backward emits 1 or 2 launches"
+            );
+
+            // Full-occupancy causal D=256 split_grads RoPE (`B=8, S=512, Hq=16, Hkv=4` -> 256 CTAs):
+            // 1-pass wins on CM02 (1 launch, `zeroed_output_indices = [0]`).
+            let make_short_ops = |laid: bool| {
+                vec![
+                    tensor(Dtype::Bf16, &[8, 512, 16, 256], laid),
+                    tensor(Dtype::Bf16, &[8, 512, 4, 256], laid),
+                    tensor(Dtype::Bf16, &[8, 512, 4, 256], laid),
+                    tensor(Dtype::F32, &[8, 512, 16, 256], laid),
+                    tensor(Dtype::F32, &[8, 16, 512], laid),
+                    tensor(Dtype::F32, &[8, 16, 512], laid),
+                    tensor(Dtype::F32, &[8, 16, 512], laid),
+                    tensor(Dtype::S32, &[8, 512], laid),
+                    tensor(Dtype::S32, &[8, 512], laid),
+                    tensor(Dtype::S32, &[8, 512], laid),
+                    tensor(Dtype::S32, &[8, 512], laid),
+                    tensor(Dtype::F32, &[8, 512, 32], laid),
+                    tensor(Dtype::F32, &[8, 512, 32], laid),
+                    tensor(Dtype::F32, &[8, 512, 32], laid),
+                    tensor(Dtype::F32, &[8, 512, 32], laid),
+                ]
+            };
+            let make_short_rets = |laid: bool| {
+                vec![
+                    tensor(Dtype::F32, &[8, 512, 16, 256], laid),
+                    tensor(Dtype::F32, &[8, 512, 4, 256], laid),
+                    tensor(Dtype::F32, &[8, 512, 4, 256], laid),
+                ]
+            };
+            let mut short_req = req.clone();
+            short_req.operands = make_short_ops(false);
+            short_req.results = make_short_rets(false);
+            for (k, v) in &mut short_req.attrs {
+                if k == "mask" {
+                    *v = AttrValue::Str("causal".into());
+                }
+            }
+            let PlanOutcome::Accepted(short_plan) = plan_region(&short_req).expect("short d256 rope plan") else {
+                panic!("sm_{sm_major}{sm_minor} must admit causal S=512 D=256 split_grads RoPE backward");
+            };
+            let short_compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: short_plan.backend_config,
+                target,
+                operands: make_short_ops(true),
+                results: make_short_rets(true),
+                output_aliases: short_plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("short d256 rope compile");
+            assert_eq!(short_compiled.launches.len(), 1, "P1-8 causal S=512 D=256 RoPE wins as 1-pass");
+            assert_eq!(short_compiled.launches[0].zeroed_output_indices, vec![0]);
 
             // Deterministic mode keeps two passes (`BackwardDq` + `BackwardDkvDq`) with zero atomics.
             let mut det_req = req;
@@ -5437,6 +5491,7 @@ mod tests {
                 ("mask".into(), AttrValue::Str("causal".into())),
                 ("scale".into(), AttrValue::F64(0.08838834764831845)),
                 ("rope".into(), AttrValue::Str("half".into())),
+                ("deterministic".into(), AttrValue::Bool(true)),
             ],
             has_inplace_accumulator: false,
         };

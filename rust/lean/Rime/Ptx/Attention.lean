@@ -4214,7 +4214,7 @@ private theorem decode_packed_heads_spec (gqa_ratio rows : Std.U32) (hrows : 1 �
     · exact hstart
   · intro p hp
     split
-    · exact (WP.spec_ok _).mpr ⟨by decide, by omega⟩
+    · exact (WP.spec_ok _).mpr ⟨by decide, by scalar_tac⟩
     · rename_i hne
       have hp1 : 1 ≤ p.val := by scalar_tac
       exact (WP.spec_ok _).mpr ⟨hp1, hp⟩
@@ -4468,6 +4468,8 @@ private theorem plan_decode_forward_spec
   have hnot_pf : req.kind ≠ .PrefillForward := by rcases hkind with h | h <;> simp [h]
   have hnot_pb : req.kind ≠ .PrefillBackward := by rcases hkind with h | h <;> simp [h]
   have hnot_dm : req.kind ≠ .DecodeMerge := by rcases hkind with h | h <;> simp [h]
+  have hx : codegen.attention.plan.CUDA_MAX_GRID_X.val = 2147483647 := by
+    simp [codegen.attention.plan.CUDA_MAX_GRID_X]
   have hk :
       (match req.kind with
        | .PrefillForward => ok (codegen.attention.plan.AttentionScheduleKind.PrefillForward, false)
@@ -4550,10 +4552,9 @@ private theorem plan_decode_forward_spec
     · exact (WP.spec_ok _).mpr trivial
     rename_i hbatch
     have hbatch_le : req.batch.val ≤ 2147483647 := by
-      have hx : codegen.attention.plan.CUDA_MAX_GRID_X.val = 2147483647 := by
-        simp [codegen.attention.plan.CUDA_MAX_GRID_X]
       have : req.batch.val ≤ codegen.attention.plan.CUDA_MAX_GRID_X.val := by scalar_tac
       omega
+    simp only [lift, bind_ok]
     split
     · exact (WP.spec_ok _).mpr trivial
     split
@@ -4574,6 +4575,7 @@ private theorem plan_decode_forward_spec
           refine (WP.spec_ok _).mpr ⟨by scalar_tac, fun hd => absurd (hdirect.mpr hd) hnd, fun _ _ => rfl⟩
         · rename_i hreq
           step as ⟨part_ctas⟩
+          simp only [lift, bind_ok]
           step as ⟨c1, _⟩
           step as ⟨c2, _⟩
           step as ⟨ctas, _⟩

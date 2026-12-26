@@ -1330,7 +1330,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(tc_compiled.launches.len(), 1);
-        assert_eq!(tc_compiled.launches[0].grid_dims, [1, 2, 2]);
+        assert_eq!(tc_compiled.launches[0].grid_dims, [2, 1, 2]);
         assert!(tc_compiled.launches[0].use_pdl);
 
         // MLA-wide heads (640 = 512 + 128 of rope, values 512) whose 8 packed queries leave no tile of keys room in 99 KiB

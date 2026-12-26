@@ -3427,14 +3427,23 @@ fn backward_handles_all_neg_inf_bias_and_fp16_ds_overflow() {
         let out_buf = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[b, sq, hq, hd])).unwrap();
         let lse_buf = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[b, hq, sq])).unwrap();
         let launch = load(&gpu, &emitted).launch(&[&q_buf, &k_buf, &v_buf, &lens_buf], &[&out_buf, &lse_buf], &[scale_s]).unwrap();
-        // Verify P1-5 swapped grid (`grid.x = batch = 2`, `grid.y = ceil(10 / 9) = 2`, `grid.z = hkv = 2`).
-        assert_eq!(launch.grid, [b as u32, 2, hkv as u32]);
+        // Verify P1-5 swapped grid (`grid.x = batch`, `grid.y = ceil(seq_q / 9)`, `grid.z = hkv = 2`).
+        assert_eq!(
+            emitted.formal_abi.grid_rules,
+            [
+                rime_ptx::codegen::abi::GridDimRule::EqArgDim { arg: 0, dim: 0 },
+                rime_ptx::codegen::abi::GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: 9, mul: 1 },
+                rime_ptx::codegen::abi::GridDimRule::Fixed(hkv as u32),
+            ]
+        );
         stream.run(launch).unwrap();
+        let dec_sees = move |bi: usize, _: usize, ki: usize| (ki as i32) < lens_h[bi];
+        let v_w = wide(&v_h);
         let reference = Reference {
             call,
-            sees: &|bi, _, ki| (ki as i32) < lens_h[bi],
+            sees: &dec_sees,
             initial: &|_, _, _| None,
-            values: &wide(&v_h),
+            values: &v_w,
             value_heads_width: hd,
             bias: &|_, _, _, _| 0.0,
             fill: None,
@@ -3520,11 +3529,13 @@ fn backward_handles_all_neg_inf_bias_and_fp16_ds_overflow() {
                 }
             }
             let sc_log2e = (scale_of(hd) * std::f64::consts::LOG2_E) as f32;
+            let bwd_sees = move |_bi: usize, qi: usize, ki: usize| !with_spans || (qi < 32) == (ki < 32);
+            let v_w = wide(&v_h);
             let reference = Reference {
                 call,
-                sees: &|bi, qi, ki| !with_spans || qids_h[bi * sq + qi] == kids_h[bi * skv + ki],
+                sees: &bwd_sees,
                 initial: &|_, _, _| None,
-                values: &wide(&v_h),
+                values: &v_w,
                 value_heads_width: hd,
                 bias: &|_, _, _, _| 0.0,
                 fill: None,
@@ -3569,7 +3580,7 @@ fn backward_handles_all_neg_inf_bias_and_fp16_ds_overflow() {
                 block_kv: 64,
                 head_dim: hd as u32,
                 value_dim: hd as u32,
-                stages: 1,
+                stages: if hd == 256 { 1 } else { 2 },
                 cluster_ctas: 1,
                 allow_nonportable_cluster: false,
                 uses_cta_group_2: false,
@@ -3584,6 +3595,9 @@ fn backward_handles_all_neg_inf_bias_and_fp16_ds_overflow() {
             };
             let emitted = emit_attention_ptx(&bwd_spec).unwrap_or_else(|e| panic!("P1-8 {tag}: {e}"));
             assert_eq!(emitted.formal_abi.zeroed_ret_indices, vec![0], "P1-8 {tag} must request zeroed dQ ret");
+            let f32s = |stream: &mut rime_runtime::Stream, dims: &[usize], data: &[f32]| {
+                gpu.from_host(stream, BufferDType::F32, &sizes(dims), data).unwrap()
+            };
             let q_buf = upload(&gpu, &mut stream, &sizes(&[b, sq, hq, hd]), &q_h);
             let k_buf = upload(&gpu, &mut stream, &sizes(&[b, skv, hkv, hd]), &k_h);
             let v_buf = upload(&gpu, &mut stream, &sizes(&[b, skv, hkv, hd]), &v_h);
@@ -3610,7 +3624,7 @@ fn backward_handles_all_neg_inf_bias_and_fp16_ds_overflow() {
                 args.extend([&starts_buf, &ends_buf, &qids_buf, &kids_buf]);
             }
             args.extend([&cos_buf, &sin_buf, &cos_buf, &sin_buf]);
-            stream.run(load(&gpu, &emitted).launch(&args, &[&dq_buf, &dk_buf, &dv_buf], &[sc_log2e]).unwrap()).unwrap();
+            stream.run(load(&gpu, &emitted).launch(&args, &[&dq_buf, &dk_buf, &dv_buf], &[rime_runtime::Scalar::F32(sc_log2e)]).unwrap()).unwrap();
             assert_near(&format!("P1-8 {tag} dQ"), &values(&mut stream, &dq_buf), &want_dq, 0.05);
             assert_near(&format!("P1-8 {tag} dK"), &values(&mut stream, &dk_buf), &want_dk, 0.05);
             assert_near(&format!("P1-8 {tag} dV"), &values(&mut stream, &dv_buf), &want_dv, 0.05);

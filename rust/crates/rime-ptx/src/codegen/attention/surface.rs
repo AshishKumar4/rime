@@ -1421,13 +1421,22 @@ pub(super) fn emit_span_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
     if spans.bits {
         body.push(format!("mov.u64 %rd_sf_bits{slot}, %rd_sf_bits;"));
     }
+    // Materialize `ptr_span_start`, `ptr_span_end`, and `ptr_query_ids` on demand from kernel params so
+    // those three 64-bit pointers (6 registers) are not held live across the main WGMMA / halves loop.
     body.extend([
         format!("setp.lt.u32 %p_sf, {q_tok}, %r_seq_q;"),
         format!("@!%p_sf bra L_SF_ROW_{tag};"),
-        format!("mul.wide.u32 %rd_sf, {q_tok}, {};", 4 * spans.runs),
+        "mul.wide.u32 %rd_sf, %r_batch, %r_seq_q;".into(),
+        format!("cvt.u64.u32 %rd_sf_ptr, {q_tok};"),
+        "add.u64 %rd_sf, %rd_sf, %rd_sf_ptr;".into(),
+        format!("mul.lo.u64 %rd_sf, %rd_sf, {};", 4 * spans.runs),
     ]);
-    for (bank, base) in [("lo", "%rd_sf_start"), ("hi", "%rd_sf_end")] {
-        body.push(format!("add.u64 %rd_sf_ptr, {base}, %rd_sf;"));
+    for (bank, param) in [("lo", "ptr_span_start"), ("hi", "ptr_span_end")] {
+        body.extend([
+            format!("ld.param.u64 %rd_sf_ptr, [{param}];"),
+            "cvta.to.global.u64 %rd_sf_ptr, %rd_sf_ptr;".into(),
+            "add.u64 %rd_sf_ptr, %rd_sf_ptr, %rd_sf;".into(),
+        ]);
         for r in 0..spans.runs {
             // Bounds below the first key are the first key's, so that keys compare with them unsigned.
             body.extend([
@@ -1436,15 +1445,23 @@ pub(super) fn emit_span_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
             ]);
         }
     }
-    body.push(format!("mul.wide.u32 %rd_sf, {q_tok}, 4;"));
     if spans.ids {
         body.extend([
-            "add.u64 %rd_sf_ptr, %rd_sf_qids, %rd_sf;".into(),
+            "mul.wide.u32 %rd_sf, %r_batch, %r_seq_q;".into(),
+            format!("cvt.u64.u32 %rd_sf_ptr, {q_tok};"),
+            "add.u64 %rd_sf, %rd_sf, %rd_sf_ptr;".into(),
+            "shl.b64 %rd_sf, %rd_sf, 2;".into(),
+            "ld.param.u64 %rd_sf_ptr, [ptr_query_ids];".into(),
+            "cvta.to.global.u64 %rd_sf_ptr, %rd_sf_ptr;".into(),
+            "add.u64 %rd_sf_ptr, %rd_sf_ptr, %rd_sf;".into(),
             format!("ld.global.u32 %r_sf_id{slot}, [%rd_sf_ptr];"),
         ]);
     }
     if spans.bits {
-        body.push(format!("add.u64 %rd_sf_bits{slot}, %rd_sf_bits, %rd_sf;"));
+        body.extend([
+            format!("mul.wide.u32 %rd_sf, {q_tok}, 4;"),
+            format!("add.u64 %rd_sf_bits{slot}, %rd_sf_bits, %rd_sf;"),
+        ]);
     }
     body.push(format!("L_SF_ROW_{tag}:"));
 }
