@@ -81,6 +81,8 @@ pub(crate) type Knowledge = Vec<u32>;
 pub(crate) struct Batch {
     /// The statement that closes it.
     pub(crate) closed_by: usize,
+    /// Every vector stored in this batch combines independently issued global loads.
+    pub(crate) paired: bool,
     /// The lowest shared address it fills, and the end of the highest.
     pub(crate) stage: u32,
     pub(crate) end: u32,
@@ -735,7 +737,8 @@ fn note_trip(trips: &mut BTreeMap<usize, usize>, batches: usize, in_flight: usiz
 /// The fewest batches in flight, itself included, when a batch of `trip` after the first was issued: those of the
 /// trip, and all that their issuer issued since the one before. Loads ahead of a loop may be statements of
 /// their own, which only a longer loop shows to be part of the ring. A trip of one batch has nothing to
-/// overlap with.
+/// overlap with. Plain loads can also overlap within a fill, when every
+/// store combines two reads issued before either result was consumed.
 fn in_flight(trip: &[usize], issued: &[Batch]) -> usize {
     let mut least = usize::MAX;
     let mut pending: Vec<usize> = Vec::new();
@@ -748,7 +751,7 @@ fn in_flight(trip: &[usize], issued: &[Batch]) -> usize {
             least = least.min(pending.len() + others.count());
         }
     }
-    least
+    if trip.iter().all(|i| issued[*i].paired) { least.max(2) } else { least }
 }
 
 /// The loops around a statement: the innermost, and those around that one.
@@ -764,6 +767,11 @@ impl Around {
         let innermost = (0..loops.len()).filter(around).min_by_key(|l| loops[*l].last - loops[*l].first);
         let outer = (0..loops.len()).filter(around).filter(|l| Some(*l) != innermost).collect();
         Self { innermost, outer }
+    }
+
+    /// A new turn begins whenever any enclosing loop takes its back edge.
+    pub(crate) fn turn(&self, laps: &[u32]) -> u64 {
+        self.innermost.iter().chain(&self.outer).map(|i| u64::from(laps[*i])).sum()
     }
 
     /// The innermost loop, and the laps taken of the others, of the `laps` taken of each loop.
