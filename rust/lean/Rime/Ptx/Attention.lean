@@ -4550,7 +4550,7 @@ private theorem plan_decode_forward_spec
         simp only [WP.spec_ok, this, ↓reduceIte]
     intro heads hheads
     have hheads_pos : 1 ≤ heads.val := by rw [hheads]; split <;> omega
-    simp only [lift, bind_ok]
+    try simp only [lift, bind_ok]
     apply WP.spec_bind (Pₘ := fun (b : Bool) => b = true → req.batch.val ≤ 2147483647)
     · split
       · refine (WP.spec_ok _).mpr (fun hb => ?_)
@@ -4560,7 +4560,7 @@ private theorem plan_decode_forward_spec
     intro fits_natural hnat
     apply WP.spec_bind (Pₘ := fun (b : Bool) => b = true → req.batch.val ≤ 2147483647)
     · split
-      · simp only [lift, bind_ok]
+      · try simp only [lift, bind_ok]
         refine (WP.spec_ok _).mpr (fun _ => ?_)
         have : req.batch.val ≤ codegen.attention.plan.CUDA_MAX_GRID_X.val := by scalar_tac
         omega
@@ -4573,11 +4573,10 @@ private theorem plan_decode_forward_spec
       · exact (WP.spec_ok _).mpr hsw
     intro fits_grid hgrid
     split
+    swap
     · exact (WP.spec_ok _).mpr trivial
     rename_i hfits
-    have hbatch_le : req.batch.val ≤ 2147483647 := by
-      apply hgrid
-      cases hfg : fits_grid <;> simp_all
+    have hbatch_le : req.batch.val ≤ 2147483647 := hgrid hfits
     split
     · exact (WP.spec_ok _).mpr trivial
     -- Each part of the value head (`value_parts`) is a CTA of its own beside the heads of every split.
