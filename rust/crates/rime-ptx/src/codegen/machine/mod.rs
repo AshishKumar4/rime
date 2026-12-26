@@ -746,7 +746,9 @@ impl<'a> Program<'a> {
                 }
                 match op.inst {
                     PtxInst::Scalar { .. } => {}
-                    PtxInst::Shfl { .. } => meets = true,
+                    PtxInst::Shfl { ref mask, .. } if self.constants.iter().any(|(reg, value)| {
+                        *reg == reg_of(mask) && matches!(value, Constant::Bits(bits) if *bits as u32 == ALL_LANES)
+                    }) => meets = true,
                     _ => break,
                 }
                 inputs.extend(op.uses.iter().filter(|src| !outputs.contains(*src)).copied());
@@ -2753,7 +2755,7 @@ impl<'a> Machine<'a> {
             } else {
                 self.pc = pc as u32;
                 self.ctas[c].warps[w].jump(ALL_LANES, pc);
-                self.exec_warp(c, w, pc).map_err(|why| self.fault(c, w, ALL_LANES, pc, &why))?;
+                self.shuffle(c, w, pc, ALL_LANES).map_err(|why| self.fault(c, w, ALL_LANES, pc, &why))?;
             }
         }
         let warp = &mut self.ctas[c].warps[w];
@@ -2829,7 +2831,11 @@ impl<'a> Machine<'a> {
         self.coverage.executed[pc] = true;
         self.check_declared(op)?;
         let warp = self.warp_comp(c, w) as usize;
-        let all = if op.inst.is_collective() { ALL_LANES } else { on };
+        let all = if op.inst.is_collective() && !matches!(op.inst, PtxInst::Shfl { .. }) {
+            ALL_LANES
+        } else {
+            on
+        };
         if op.differs {
             for &reg in &op.decides {
                 self.followers.agree(warp, reg, all);
@@ -4788,6 +4794,9 @@ impl<'a> Machine<'a> {
     fn exec(&mut self, c: usize, w: usize, pc: usize, mask: u32) -> Step<Next> {
         let program = self.program;
         let inst = &program.ops[pc].inst;
+        if matches!(inst, PtxInst::Shfl { .. }) {
+            return self.shuffle(c, w, pc, mask);
+        }
         if inst.is_collective() {
             let warp = &mut self.ctas[c].warps[w];
             if warp.live != ALL_LANES {
@@ -5231,6 +5240,76 @@ impl<'a> Machine<'a> {
         }
     }
 
+    /// Rendezvous each shuffle's named lanes. Different non-overlapping
+    /// groups can reach this instruction independently. The source belongs
+    /// to the receiver's group, even for a uniform input.
+    fn shuffle(&mut self, c: usize, w: usize, pc: usize, on: u32) -> Step<Next> {
+        let op = &self.program.ops[pc];
+        let PtxInst::Shfl { mode, dst, src, lane: delta, limit, mask } = &op.inst else {
+            unreachable!()
+        };
+        let shuffle = match mode {
+            ShflMode::Up => Shuffle::Up,
+            ShflMode::Down => Shuffle::Down,
+            ShflMode::Bfly => Shuffle::Butterfly,
+            ShflMode::Idx => Shuffle::Index,
+        };
+        let warp = &self.ctas[c].warps[w];
+        let here = on | (warp.parked & warp.lanes_at(pc));
+        let mut unexamined = here;
+        let mut sources = [0; LANES];
+        let mut done = 0;
+        while unexamined != 0 {
+            let leader = unexamined.trailing_zeros() as usize;
+            let group = self.known_operand((c, w, leader), mask, "a member mask")? as u32;
+            let arrived = group & here;
+            if group & (1 << leader) == 0 || arrived & !unexamined != 0
+                || warp.regs.same(reg_of(mask), arrived).is_none()
+            {
+                return Err(format!("shuffle lane {leader} names inconsistent members {group:#x}"));
+            }
+            unexamined &= !arrived;
+            if group & warp.live != arrived {
+                continue;
+            }
+            done |= arrived;
+            if arrived == ALL_LANES && warp.regs.same(*src, arrived).is_some()
+                && [delta, limit].iter().all(|x| warp.regs.same(reg_of(x), arrived).is_some_and(Val::is_known))
+            {
+                break;
+            }
+            for lane in lanes(arrived) {
+                let by = self.known_operand((c, w, lane), delta, "a shuffle lane")? as u32;
+                let clamp = self.known_operand((c, w, lane), limit, "a shuffle limit")? as u32;
+                let (from, _) = semantics::shuffle_source(shuffle, lane as u32, by, clamp);
+                if arrived & (1 << from) == 0 {
+                    return Err(format!("shuffle lane {lane} reads inactive lane {from}"));
+                }
+                sources[lane] = from as usize;
+            }
+        }
+        if done == 0 {
+            return Ok(Next::Wait(Park::Warp));
+        }
+        let warp = &mut self.ctas[c].warps[w];
+        warp.park(on & !done, Park::Warp);
+        if done == ALL_LANES && warp.regs.same(reg_of(mask), done).is_some() {
+            warp.meet();
+        }
+        let regs = &mut warp.regs;
+        if let Some(value) = regs.same(*src, done) {
+            regs.fill(*dst, done, value);
+        } else {
+            for lane in lanes(done) {
+                regs.compute(lane, regs.get(*src, sources[lane]));
+            }
+            regs.put(*dst, done, Out::Row);
+        }
+        warp.define(&op.defs);
+        warp.advance(done);
+        Ok(Next::Moved(done))
+    }
+
     /// Instructions all 32 lanes execute together.
     fn exec_warp(&mut self, c: usize, w: usize, pc: usize) -> Step<Next> {
         let program = self.program;
@@ -5249,32 +5328,6 @@ impl<'a> Machine<'a> {
         }
         let results = self.results((c, w), ALL_LANES, inst)?;
         match inst {
-            PtxInst::Shfl { mode, dst, src, lane: delta, limit, mask } => {
-                self.full_mask(c, w, mask)?;
-                let shuffle = match mode {
-                    ShflMode::Up => Shuffle::Up,
-                    ShflMode::Down => Shuffle::Down,
-                    ShflMode::Bfly => Shuffle::Butterfly,
-                    ShflMode::Idx => Shuffle::Index,
-                };
-                let regs = &self.ctas[c].warps[w].regs;
-                // PTX shfl.sync computes the sending lane from the receiver's b and c.
-                // Even a uniform source doesn't establish that every control is known.
-                if let Some(value) = regs.same(*src, ALL_LANES)
-                    && [delta, limit].iter().all(|op| regs.same(reg_of(op), ALL_LANES).is_some_and(Val::is_known))
-                {
-                    self.ctas[c].warps[w].regs.fill(*dst, ALL_LANES, value);
-                } else {
-                    for lane in 0..LANES {
-                        let by = self.known_operand((c, w, lane), delta, "a shuffle lane")? as u32;
-                        let clamp = self.known_operand((c, w, lane), limit, "a shuffle limit")? as u32;
-                        let (from, _) = semantics::shuffle_source(shuffle, lane as u32, by, clamp);
-                        let regs = &mut self.ctas[c].warps[w].regs;
-                        regs.compute(lane, regs.get(*src, from as usize));
-                    }
-                    self.ctas[c].warps[w].regs.put(*dst, ALL_LANES, Out::Row);
-                }
-            }
             PtxInst::VoteBallot { dst, pred, mask } => {
                 self.full_mask(c, w, mask)?;
                 let regs = &mut self.ctas[c].warps[w].regs;

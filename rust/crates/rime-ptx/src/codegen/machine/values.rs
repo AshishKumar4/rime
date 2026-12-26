@@ -48,9 +48,9 @@ impl Payload {
     }
 
     pub(super) fn loads(self) -> impl Iterator<Item = usize> {
-        self.0.into_iter().enumerate().filter_map(move |(at, origin)| {
-            (origin != 0 && (at == 0 || self.0[at - 1] != origin)).then(|| origin as usize - 1)
-        })
+        self.0.into_iter().enumerate()
+            .filter(move |&(at, origin)| origin != 0 && (at == 0 || self.0[at - 1] != origin))
+            .map(|(_, origin)| origin as usize - 1)
     }
 
     pub(super) fn bytes(self, at: u32, count: u32) -> Self {
@@ -357,21 +357,24 @@ fn transported(op: ScalarOp, a: Val, b: Val) -> Payload {
     match op {
         MovB16 | MovU16 | CvtU16U32 | CvtU32U16 => x.bytes(0, 2),
         MovB32 | MovF32 | MovS32 | MovU32 | CvtS32U32 | CvtU32S32 | CvtU32U64 | CvtU64U32 => x.bytes(0, 4),
-        MovB64 => x,
-        ShlB32 if b.is_known() && b.bits < 32 && b.bits.is_multiple_of(8) => {
-            let at = (b.bits / 8) as u32;
-            let mut dst = Payload::EMPTY;
-            dst.insert(at, x, 0, 4 - at);
-            dst
+        MovB64 | MovU64 => x,
+        ShlB32 | ShlB64 | ShrU32 | ShrU64 if b.is_known() && b.bits.is_multiple_of(8) => {
+            let width = if matches!(op, ShlB32 | ShrU32) { 4 } else { 8 };
+            let shift = (b.bits / 8).min(width) as u32;
+            let count = width as u32 - shift;
+            if matches!(op, ShlB32 | ShlB64) {
+                let mut dst = Payload::EMPTY;
+                dst.insert(shift, x, 0, count);
+                dst
+            } else {
+                x.bytes(shift, count)
+            }
         }
-        ShrU32 if b.is_known() && b.bits < 32 && b.bits.is_multiple_of(8) => {
-            let at = (b.bits / 8) as u32;
-            x.bytes(at, 4 - at)
-        }
-        AndB32 if a.is_known() || b.is_known() => {
+        AndB32 | AndB64 if a.is_known() || b.is_known() => {
             let (src, mask) = if a.is_known() { (y, a.bits) } else { (x, b.bits) };
             let mut dst = Payload::EMPTY;
-            for i in 0..4 {
+            let width = if op == AndB32 { 4 } else { 8 };
+            for i in 0..width {
                 if mask >> (i * 8) & 255 == 255 {
                     dst.0[i] = src.0[i];
                 }

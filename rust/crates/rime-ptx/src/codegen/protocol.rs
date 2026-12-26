@@ -3062,6 +3062,12 @@ mod tests {
         audit(varying).expect_err("lane 31 reads past the pair");
         let unknown = "setp.eq.u32 %p0, %r1, 31; @%p0 ld.global.u32 %r2, [%rd0];";
         audit(body(unknown, "%r5")).expect_err("even a uniform source needs a known clamp in every lane");
+
+        let half = |peer| body("mov.u32 %r3, 0; setp.lt.u32 %p0, %r1, 16;", "%r1")
+            .replace("shfl.sync.idx.b32 %r3, %r1, 1, %r2, 0xffffffff;",
+                     &format!("@%p0 shfl.sync.idx.b32 %r3, %r1, {peer}, %r2, 0xffff;"));
+        audit(half(1)).unwrap();
+        audit(half(16)).expect_err("a shuffle cannot read a nonparticipant");
     }
 
     /// An inner loop recomputes the row address from the enclosing loop's counter.
@@ -5584,6 +5590,18 @@ mod tests {
             let serial = result.defects.iter().any(|d| d.rule == OverlapRule::LoadsInFlight);
             assert_eq!(serial, copies, "{operation}");
         }
+
+        let mut wide = String::new();
+        for offset in (0..64).step_by(8) {
+            wide += &format!(
+                "ld.global.u64 %rd6, [%rd1]; mov.u64 %rd7, %rd6;
+                 shl.b64 %rd8, %rd7, 32; and.b64 %rd9, %rd8, 0xffffffff00000000;
+                 shr.u64 %rd10, %rd9, 32; st.shared.u64 [%r1+{offset}], %rd10;"
+            );
+        }
+        let code = wgmma_tiles("", &wide, "fence.proxy.async.shared::cta; bar.sync 0;", "mov.u64 %rd5, %rd2;", 2);
+        let result = audited(TargetSm::Sm90a, 1, code).unwrap();
+        assert!(result.defects.iter().any(|d| d.rule == OverlapRule::LoadsInFlight));
     }
 
     #[test]
