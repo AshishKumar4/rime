@@ -2031,10 +2031,10 @@ mod tests {
         assert_eq!(p_dense.tmem_turns, 2);
         assert_eq!(p_dense.tmem_columns, 512);
         assert!(p_dense.grid_block_n >= 4);
-        // Smaller dense shapes below cluster-fill threshold keep 2-CTA 256×128 (2 TMEM turns, 256 cols).
+        // Smaller dense shapes below cluster-fill threshold keep 2-CTA 256×128 (32 tiles <= 70 clusters -> 1 turn, 128 cols).
         let p_dense_med = derive_gemm_plan(GemmPlanRequest { m: 1024, n: 1024, ..dense_req }, b300).unwrap();
         assert!(p_dense_med.uses_cta_group_2 && p_dense_med.cluster_ctas == 2);
-        assert_eq!((p_dense_med.tile_m, p_dense_med.tile_n, p_dense_med.tmem_turns, p_dense_med.tmem_columns), (256, 128, 2, 256));
+        assert_eq!((p_dense_med.tile_m, p_dense_med.tile_n, p_dense_med.tmem_turns, p_dense_med.tmem_columns), (256, 128, 1, 128));
 
         // Blackwell block-scaled NVFP4 with N=256 falls back cleanly to 1 TMEM turn (512 cols).
         let (turns256, cols256) = derive_blackwell_tmem_turns(256, true, 512).unwrap();
@@ -4911,7 +4911,7 @@ mod tests {
             ..base
         };
         let mx_plan = derive_gemm_plan(mx_req, b200).unwrap();
-        assert_eq!((mx_plan.tile_m, mx_plan.tile_n, mx_plan.tmem_turns, mx_plan.tmem_columns), (128, 128, 2, 512));
+        assert_eq!((mx_plan.tile_m, mx_plan.tile_n, mx_plan.tmem_turns, mx_plan.tmem_columns), (128, 128, 1, 256));
         let mx_spec = Stage4GemmSpec { target_sm: TargetSm::Sm100a, req: mx_req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false };
         let mx_emitted = plan_stage4_gemm_with_facts(mx_spec, b200).unwrap();
         let mx_k = emit_stage4_gemm_ptx(mx_spec).unwrap();
@@ -13114,13 +13114,21 @@ mod tests {
             emit_stage4_gemm_ptx_hooked(spec, facts, Hooks::default())
                 .unwrap_or_else(|e| panic!("{target_sm:?} N={n_dim} must pass LiveBuffers: {e:?}"));
 
-            // Also exercise the exact `sums_persist` split-pair cost-search path (`output_dtype = Bf16`).
+            // Also exercise the exact `sums_persist` split-pair path (`output_dtype = Bf16`, `splits = 2`).
             let pair_spec = Stage4GemmSpec {
-                req: GemmPlanRequest { output_dtype: GemmOutputDType::Bf16, ..req },
+                req: GemmPlanRequest {
+                    output_dtype: GemmOutputDType::Bf16,
+                    requested_tile_m: 64,
+                    requested_tile_n: expect_tn,
+                    requested_splits: 2,
+                    ..req
+                },
                 ..spec
             };
-            let _ = emit_stage4_gemm_pair(pair_spec, facts, Hooks::default())
-                .unwrap_or_else(|e| panic!("{target_sm:?} N={n_dim} split-pair must pass LiveBuffers: {e:?}"));
+            let pair = emit_stage4_gemm_pair(pair_spec, facts, Hooks::default())
+                .unwrap_or_else(|e| panic!("{target_sm:?} N={n_dim} split-pair must pass LiveBuffers: {e:?}"))
+                .unwrap_or_else(|| panic!("{target_sm:?} N={n_dim} requested_splits=2 must emit a SplitPair"));
+            assert_eq!(pair.sums.tmem_columns, 256, "{target_sm:?} N={n_dim} split-pair sums must use single-turn 256 TMEM cols");
 
             // Multi-tile control: large M exceeding SM count still double-buffers (`turns = 2`, `512` cols).
             let multi_req = GemmPlanRequest { m: 16384, requested_tile_m: 64, requested_tile_n: expect_tn, ..req };

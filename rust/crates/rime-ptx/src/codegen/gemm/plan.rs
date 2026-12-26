@@ -2357,7 +2357,8 @@ fn gemm_stage_swizzle(
     }
 }
 
-/// Splits of K, blocks at work, and tile columns walked together.
+/// Splits of K, blocks at work, tile columns walked together, and whether a Blackwell CTA can take
+/// more than one TMEM turn.
 fn gemm_grid(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
@@ -2366,7 +2367,7 @@ fn gemm_grid(
     cluster_ctas: u32,
     persistent: bool,
     stage_split_cap: bool,
-) -> Result<(u32, u32, u32), GemmPlanError> {
+) -> Result<(u32, u32, u32, bool), GemmPlanError> {
     let (tile_m, tile_n, tile_k) = tile;
     let is_tgmm = req.kind.is_tgmm();
     let (out_m, out_n, red_k) =
@@ -2401,7 +2402,17 @@ fn gemm_grid(
         let programs = facts.multiprocessors / cluster_ctas;
         derive_planar_snake_band((tile_m, tile_n), (tiles_m, tiles_n), programs, req.gather_mode)
     };
-    Ok((splits, active_ctas, band))
+    // Per-step scaling overlaps turns across K-steps, grouped/CLC kernels walk tiles dynamically,
+    // and persistent dense kernels take turns only when total output tiles exceed launched clusters.
+    let takes_turns = req.scale_mode.is_per_step()
+        || req.kind.is_grouped()
+        || req.uses_clc
+        || (persistent
+            && (tiles_m as u64)
+                .saturating_mul(tiles_n as u64)
+                .saturating_mul(splits as u64)
+                > (active_ctas / cluster_ctas) as u64);
+    Ok((splits, active_ctas, band, takes_turns))
 }
 
 /// Bytes a stage keeps for operands staged by threads: none where TMA loads them, and grouped `tgmm` and
@@ -2486,44 +2497,15 @@ fn gemm_threads(
     Ok(threads)
 }
 
-/// Whether a Blackwell CTA can execute more than one TMEM turn: per-step scaling overlaps turns across
-/// K-steps, grouped/CLC kernels walk tiles dynamically, and persistent dense kernels take turns only when
-/// total output tiles across splits exceed the number of launched CTA clusters.
-fn gemm_tmem_takes_turns(
-    req: GemmPlanRequest,
-    tile_m: u32,
-    tile_n: u32,
-    cluster_ctas: u32,
-    splits: u32,
-    active_ctas: u32,
-    persistent: bool,
-) -> bool {
-    if req.scale_mode.is_per_step() || req.kind.is_grouped() || req.uses_clc {
-        return true;
-    }
-    if !persistent || req.m == 0 || req.n == 0 || tile_m == 0 || tile_n == 0 || cluster_ctas == 0 {
-        return false;
-    }
-    let tiles_m = ((req.m - 1) / tile_m + 1) as u64;
-    let tiles_n = ((req.n - 1) / tile_n + 1) as u64;
-    let total_tiles = tiles_m.saturating_mul(tiles_n).saturating_mul(splits as u64);
-    let clusters = (active_ctas / cluster_ctas) as u64;
-    total_tiles > clusters
-}
-
 /// Accumulators a block takes turns with, and the TMEM columns of all of them with their scales.
-#[allow(clippy::question_mark, clippy::too_many_arguments)]
+#[allow(clippy::question_mark)]
 fn gemm_tmem(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
     facts: NvidiaTargetFacts,
-    tile_m: u32,
     tile_n: u32,
     tile_k: u32,
-    cluster_ctas: u32,
-    splits: u32,
-    active_ctas: u32,
-    persistent: bool,
+    takes_turns: bool,
 ) -> Result<(u32, u32), GemmPlanError> {
     if !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
         return Ok((1, 0));
@@ -2532,7 +2514,7 @@ fn gemm_tmem(
     let (turns, columns) =
         derive_blackwell_tmem_turns_with_scales(tile_n, scale_columns, facts.max_tmem_columns)?;
     // A block that runs at most one tile, all steps of it scaled alike, has nothing to take turns with.
-    if gemm_tmem_takes_turns(req, tile_m, tile_n, cluster_ctas, splits, active_ctas, persistent) {
+    if takes_turns {
         Ok((turns, columns))
     } else {
         // 32 columns are the least there is to allocate.
@@ -2929,7 +2911,7 @@ fn plan_gemm_rows(
     let streams = ring_streams_across_tiles(req, exec_family, persistent, uses_mbarrier);
     let packed = is_packed_raw(loaded.a_raw) || is_packed_raw(loaded.b_raw);
     let stage_split_cap = !streams && packed && req.kind.is_dense();
-    let (splits, active_ctas, grid_block_n) = gemm_grid(
+    let (splits, active_ctas, grid_block_n, takes_turns) = gemm_grid(
         req,
         exec_family,
         facts,
@@ -2938,18 +2920,8 @@ fn plan_gemm_rows(
         persistent,
         stage_split_cap,
     )?;
-    let (tmem_turns, tmem_columns) = gemm_tmem(
-        req,
-        exec_family,
-        facts,
-        tile_m,
-        tile_n,
-        tile_k,
-        cluster_ctas,
-        splits,
-        active_ctas,
-        persistent,
-    )?;
+    let (tmem_turns, tmem_columns) =
+        gemm_tmem(req, exec_family, facts, tile_n, tile_k, takes_turns)?;
     let (stages, stage_stride_bytes, base_smem) = gemm_stages(
         req,
         exec_family,

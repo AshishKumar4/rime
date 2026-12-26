@@ -716,7 +716,7 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     plan_mxfp8_m64 = rime.codegen_plan_gemm_launch(
         "sm_100a", 64, 256, 256, dtype="f8e4m3", scale_mode="mxfp8", output_dtype="bf16"
     )
-    assert plan_mxfp8_m64["tile_m"] == 128 and plan_mxfp8_m64["tmem_turns"] == 2
+    assert plan_mxfp8_m64["tile_m"] == 128 and plan_mxfp8_m64["tmem_turns"] == 1
     # H100 grouped GEMM shares 512 rows across 8 groups (64 rows/group): Hopper warp-specialized WGMMA + 3D TMA,
     # as its emitter launches it, and Blackwell B300 `M=64, N=192` applies `Tcgen05Rings64` `halves_swizzle`
     # (`b64`, not `b128`).
