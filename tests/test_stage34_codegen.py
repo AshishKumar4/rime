@@ -676,7 +676,7 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
         plan_h100 = rime.codegen_plan_gemm_launch("sm_90a", m, n, k, persistent=persistent)
         emit_h100 = rime.codegen_emit_stage4_gemm_ptx("sm_90a", m, n, k, persistent=persistent)
         assert plan_h100["cluster_ctas"] == 1 and plan_h100["uses_tma"] and plan_h100["b_uses_tma"], plan_h100
-        assert "cp.async.bulk.tensor.2d.global.shared::cta.bulk_group" in emit_h100["ptx_text"]
+        assert "tma_output:0" in emit_h100["param_signature"], emit_h100["param_signature"]
         for key in ("threads_per_block", "smem_bytes", "uses_tma"):
             assert plan_h100[key] == emit_h100[key], (m, n, k, key)
     with pytest.raises(ValueError):

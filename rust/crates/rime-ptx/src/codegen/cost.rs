@@ -129,15 +129,8 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
     // A CTA stages its part of the tile's rows (a pair's, `cta_group::2`, half of each; a Hopper dense
     // one-M-tile TMA product's A box is `req.m` rows).
     let cluster = f64::from(plan.cluster_ctas);
-    let a_rows = if matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
-        && matches!(req.kind, GemmKernelKind::Dense)
-        && plan.uses_tma
-        && !matches!(plan.swizzle, SwizzleMode::None)
-    {
-        plan.tile_m.min(req.m)
-    } else {
-        plan.tile_m
-    };
+    let a_rows = crate::codegen::gemm::persistent::hopper_a_box_rows(req, plan)
+        * if plan.uses_cta_group_2 { 2 } else { 1 };
     let rows = (f64::from(a_rows) + f64::from(plan.tile_n)) / cluster;
     let staged = steps * rows * f64::from(plan.tile_k) * f64::from(req.dtype.element_bits()) / 8.0;
     let waited = match family {
@@ -186,16 +179,8 @@ fn gemm_work(
     let result =
         f64::from(req.m) * f64::from(out_n) * f64::from(req.output_dtype.element_bytes());
     let steps = tiles_m as f64 * tiles_n as f64 * (depth / i64::from(plan.tile_k)) as f64;
-    let a_rows = if matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
-        && matches!(req.kind, GemmKernelKind::Dense)
-        && plan.uses_tma
-        && !matches!(plan.swizzle, SwizzleMode::None)
-        && req.m < plan.tile_m
-    {
-        req.m
-    } else {
-        plan.tile_m
-    };
+    let a_rows = crate::codegen::gemm::persistent::hopper_a_box_rows(req, plan)
+        * if plan.uses_cta_group_2 { 2 } else { 1 };
     // Each operand's rows of a tile's steps as they lie (`RawOperand::row_bytes`): one read through a program as its
     // storage packs it, the rest in the product's type.
     let lying = |read: Option<RawOperand>, rows: u32| {

@@ -273,7 +273,7 @@ pub(crate) const fn b_rows(b_parts: u8) -> &'static str {
 /// 1.5 times as long as the same kernels at 64 rows, the boxes past A's rows the one difference. The stage rows past A's,
 /// which no box writes, the consumers zero once (`emit_zeroed_a_rows`), as the fill did: the tensor cores read every
 /// row of a stage. A staged A's threads fill its rows themselves, and an unswizzled stage lies in core matrices.
-fn hopper_a_box_rows(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
+pub(crate) fn hopper_a_box_rows(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
     let (box_m, _) = derive_gemm_tma_box_mn(*plan, req.epilogue);
     let one_tile = plan.family == NvidiaIsaFamily::HopperWgmmaTma
         && req.kind == GemmKernelKind::Dense

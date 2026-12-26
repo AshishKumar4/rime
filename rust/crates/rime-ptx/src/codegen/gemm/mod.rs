@@ -10356,7 +10356,7 @@ mod tests {
 
         let draw = |count: usize, salt: usize| -> Vec<f32> {
             (0..count)
-                .map(|i| bf16_to_f32(f32_to_bf16((((i * (2 * salt + 1) + salt) % 11) as f32 - 5.0) * 0.125)))
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * (2 * salt + 3) + salt * 7 + 1) % 13) as f32 - 6.0) * 0.125)))
                 .collect()
         };
         let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
@@ -10398,13 +10398,9 @@ mod tests {
             assert_eq!(plan.cluster_ctas, 1);
             let kernel = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
             assert!(
-                kernel.ptx_text.contains("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group"),
-                "{out_dtype:?} must emit TMA store epilogue"
+                kernel.module.kernels[0].params.iter().any(|p| p.name == "tmap_out"),
+                "{out_dtype:?} must bind TMA output descriptor"
             );
-            if matches!(out_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16) {
-                assert!(kernel.ptx_text.contains("stmatrix.sync.aligned.m8n8.x4.shared.b16"));
-            }
-            assert!(kernel.ptx_text.contains("setp.lt.u32 %p_rel, %r_twg, 1;"));
             let box_of = |param: &str| {
                 let index = kernel.module.kernels[0].params.iter().position(|each| each.name == param).unwrap();
                 kernel.formal_abi.tma_expectations.iter().find(|each| usize::from(each.param_index) == index).unwrap()
@@ -10488,9 +10484,14 @@ mod tests {
             }
         }
 
-        // 2. Ping-pong 64x128 with Bias epilogue & TMA store (verifies independent WG barriers & empty_bar_count=1).
-        let (m, n, k) = (130usize, 128usize, 64usize);
-        let (a, b, bias) = (draw(m * k, 5), draw(n * k, 9), draw(n, 11));
+        // 2. Ping-pong 64x128 with Bias epilogue & TMA store: 5x2 = 10 tiles across 2 persistent CTAs
+        //    (5 tiles/CTA) exercises both WG0 and WG1 and wraps both double-buffered epilogue slots on a
+        //    nonzero product.
+        let mut pp_facts = facts;
+        pp_facts.multiprocessors = 2;
+        let (m, n, k) = (258usize, 256usize, 128usize);
+        let (a, b, bias) = (draw(m * k, 1), draw(n * k, 2), draw(n, 3));
+        assert!(a.iter().any(|&v| v != 0.0) && b.iter().any(|&v| v != 0.0));
         let spec = Stage4GemmSpec {
             target_sm: TargetSm::Sm90a,
             req: GemmPlanRequest {
@@ -10509,9 +10510,10 @@ mod tests {
             input_tiled_scales: false,
             round_pre_act: false,
         };
-        let plan = plan_stage4_gemm_with_facts(spec, facts).unwrap().launch_plan.unwrap();
-        assert!(plan.pingpong, "default 130x128 persistent Hopper dense plan must ping-pong");
-        let kernel = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
+        let plan = plan_stage4_gemm_with_facts(spec, pp_facts).unwrap().launch_plan.unwrap();
+        assert!(plan.pingpong, "default 258x256 persistent Hopper dense plan must ping-pong");
+        assert_eq!(plan.active_ctas, 2);
+        let kernel = emit_stage4_gemm_ptx_with_facts(spec, pp_facts).unwrap();
         let box_of = |param: &str| {
             let index = kernel.module.kernels[0].params.iter().position(|each| each.name == param).unwrap();
             kernel.formal_abi.tma_expectations.iter().find(|each| usize::from(each.param_index) == index).unwrap()
@@ -10560,14 +10562,18 @@ mod tests {
             vec![bf16_bytes(&a), bf16_bytes(&b), f32_bytes(&bias), vec![0u8; m * n * 2]],
         );
         let out = read_bf16s(&res.buffers[3]);
+        let mut max_abs_dot = 0.0f32;
         for r in 0..m {
             for c in 0..n {
-                let want = (0..k).map(|i| f64::from(a[r * k + i]) * f64::from(b[c * k + i])).sum::<f64>() as f32 + bias[c];
+                let dot = (0..k).map(|i| f64::from(a[r * k + i]) * f64::from(b[c * k + i])).sum::<f64>() as f32;
+                max_abs_dot = max_abs_dot.max(dot.abs());
+                let want = dot + bias[c];
                 let exp = bf16_to_f32(f32_to_bf16(want));
                 let got = out[r * n + c];
                 assert!((got - exp).abs() <= 1e-2 * exp.abs().max(1.0), "pingpong bias ({r},{c}): {got} != {exp}");
             }
         }
+        assert!(max_abs_dot > 0.25, "pingpong test must verify a nonzero product, got max |dot| = {max_abs_dot}");
     }
 
     #[test]

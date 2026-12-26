@@ -12,8 +12,8 @@ use std::sync::atomic::AtomicBool;
 use super::shadow::PAGE;
 use super::values::{ALL_LANES, LANES, NOTHING, Out, Val, lanes};
 use super::{
-    BoxShape, Buffer, Coverage, GROUP_WARPS, Launch, Machine, PARAM_BASE, PARAM_SHIFT, ParamValue, Product, Program, Run,
-    Step, TMEM_COLUMNS, Watch, elem_bits, matrix,
+    BoxShape, Buffer, Coverage, GROUP_WARPS, Launch, Machine, PARAM_BASE, PARAM_SHIFT, ParamValue, Product, Program,
+    Run, Step, TMEM_COLUMNS, TensorMapTarget, Watch, elem_bits, matrix,
 };
 use crate::codegen::abi::GridDimRule;
 use crate::codegen::inst::{
@@ -101,7 +101,7 @@ pub fn run(
                     return Err(format!("`{name}` is of {bytes} bytes, which no buffer {} has", map.buffer));
                 }
                 maps.insert(nth, map);
-                ParamValue::TensorMap(map.shape(), None)
+                ParamValue::TensorMap(map.shape(), TensorMapTarget::Numerical)
             }
         };
         params.push(((*name).to_string(), value));
