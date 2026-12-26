@@ -218,12 +218,21 @@ fn each_way(
     Ok(None)
 }
 
+/// The arguments of `program` that no result takes over, in the device's memory: nothing writes them, so what reads
+/// them may read them where they are.
+fn viewable(program: &Program) -> HashSet<Value> {
+    let read = |param: &Param| param.alias.is_none() && !param.donor && param.space == Space::Device;
+    let args = program.bodies[program.main().body].args.iter();
+    args.zip(&program.main().params).filter(|(_, param)| read(param)).map(|(arg, _)| *arg).collect()
+}
+
 /// [`compile`] once the program is what each device does.
 pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> Result<Compiled, Error> {
     // What Rime's recognition finds of its kernels becomes their composites, before products are put in their order:
     // of each layer of a scan, written out turn by turn, as of a program that has its layers apart.
+    let viewable = viewable(&local.program);
     if let Some(device) = &target.device {
-        crate::apart::write_out(&mut local)?;
+        crate::apart::write_out(&mut local, &viewable)?;
         crate::fusion::recognize(&mut local.program, device)?;
         for_kernels(&mut local.program, device)?;
         crate::simplify::simplify(&mut local.program)?;
@@ -251,10 +260,6 @@ pub(crate) fn finish(mut local: Local, target: &Target, fingerprint: String) -> 
         let refused = BTreeSet::new();
         let hosted = &hosted;
         let threads = resident_threads(device)?;
-        // The arguments that no result takes over, in the device's memory: nothing writes them.
-        let read = |param: &Param| param.alias.is_none() && !param.donor && param.space == Space::Device;
-        let params = main.args.iter().zip(&local.program.main().params);
-        let viewable: HashSet<Value> = params.filter(|(_, param)| read(param)).map(|(arg, _)| *arg).collect();
         let viewable = &viewable;
         let mut fuser = Fuser { program: &mut local.program, threads, same, within, viewable, refused, hosted };
         main = fuser.frame(main);

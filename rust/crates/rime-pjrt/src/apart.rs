@@ -1,7 +1,9 @@
-//! Loops of a known number of turns whose products take a slice, at the turn's count, of a stack that the loop leaves as
-//! it is, as a scan over a model's layers takes each layer's weights: written out turn by turn. Each turn's layer is then
-//! a slice of the stack at a place known before the program runs, which a kernel reads where it is (a view, `compile`),
-//! where a loop's turn would copy it out of the stack before its product could read it.
+//! Loops of a known number of turns whose products take a slice, at the turn's count, of an argument that nothing
+//! writes, as a scan over a model's layers takes each layer's weights: written out turn by turn. Each turn's layer is
+//! then a slice of the argument at a place known before the program runs, which a kernel reads where it is (a view,
+//! `compile`), where a loop's turn would copy it out before its product could read it. A slice of what the program
+//! computes has no such view: a loop that takes only those stays a loop, whose turns are one kernel each, where turns
+//! written out would each be kernels of their own, reading at places of their own.
 //!
 //! Loops whose turns exchange what they slice so, as a layer's weights gathered from other devices, stay loops: `next`
 //! gathers each turn's ahead in the one before it.
@@ -13,16 +15,16 @@ use crate::flat::{Copied, Counted, constant, constants, copy, counted, counted_o
 use crate::partition::Local;
 use crate::program::{Body, Node, Op, Program, Value};
 
-/// Has each loop of `local` that takes its products' operands from slices of a stack at its count written out turn by
-/// turn.
-pub(crate) fn write_out(local: &mut Local) -> Result<(), Error> {
+/// Has each loop of `local` that takes its products' operands from slices, at its count, of one of `viewable` (arguments
+/// that nothing writes) written out turn by turn.
+pub(crate) fn write_out(local: &mut Local, viewable: &HashSet<Value>) -> Result<(), Error> {
     let mut tried = BTreeSet::new();
     while let Some((at, nth)) = untried(&local.program, &tried) {
         let Op::While { body, .. } = local.program.bodies[at].nodes[nth].op else {
             return Err(Error::internal("an untried loop is no loop"));
         };
         tried.insert(body);
-        if written(local, at, nth) {
+        if written(local, (at, nth), viewable) {
             local.program = local.program.clone().checked()?;
         }
     }
@@ -53,15 +55,13 @@ fn untried(program: &Program, tried: &BTreeSet<usize>) -> Option<(usize, usize)>
 }
 
 /// Whether a product of `turn`, whose counter is its argument `counter`, takes an operand that is a slice, at a place
-/// that depends on the count, of what is made around the loop, where nothing of the turn exchanges what depends on the
-/// count alone.
-fn takes_layers(turn: &Body, counter: usize) -> bool {
+/// that depends on the count, of one of `viewable`, where nothing of the turn exchanges what depends on the count alone.
+fn takes_layers(turn: &Body, counter: usize, viewable: &HashSet<Value>) -> bool {
     let counted_on = counted_on(turn, counter);
     let gathers = |node: &Node| matches!(node.op, Op::Exchange(_)) && node.results.iter().all(|at| counted_on.contains(at));
     if turn.nodes.iter().any(gathers) {
         return false;
     }
-    let inside: HashSet<Value> = turn.args.iter().chain(turn.nodes.iter().flat_map(|node| &node.results)).copied().collect();
     let made: HashMap<Value, &Node> = turn.nodes.iter().flat_map(|node| node.results.iter().map(move |at| (*at, node))).collect();
     // What a value is the bytes of, through what only moves them.
     let source = |mut value: Value| {
@@ -73,16 +73,17 @@ fn takes_layers(turn: &Body, counter: usize) -> bool {
     let layer = |value: Value| match made.get(&source(value)) {
         Some(Node { op: Op::DynamicSlice, operands, .. }) => {
             let (of, starts) = (operands[0], &operands[1..]);
-            !inside.contains(&of) && starts.iter().any(|start| counted_on.contains(start))
+            viewable.contains(&of) && starts.iter().any(|start| counted_on.contains(start))
         }
         _ => false,
     };
     turn.nodes.iter().any(|node| matches!(node.op, Op::Dot(_)) && node.operands.iter().any(|operand| layer(*operand)))
 }
 
-/// Writes out the loop at place `nth` of body `at`, turn by turn, if its turns take layers of a stack; and says whether it
-/// did. The bodies within copies of its turn are as those they are copies of in whether all devices agree on them.
-fn written(local: &mut Local, at: usize, nth: usize) -> bool {
+/// Writes out the loop at place `nth` of body `at`, turn by turn, if its turns take layers of one of `viewable`; and says
+/// whether it did. The bodies within copies of its turn are as those they are copies of in whether all devices agree on
+/// them.
+fn written(local: &mut Local, (at, nth): (usize, usize), viewable: &HashSet<Value>) -> bool {
     let program = &local.program;
     let node = program.bodies[at].nodes[nth].clone();
     let Op::While { condition, body } = node.op else {
@@ -93,7 +94,7 @@ fn written(local: &mut Local, at: usize, nth: usize) -> bool {
         return false;
     };
     let turn = &program.bodies[body];
-    if !takes_layers(turn, slot) {
+    if !takes_layers(turn, slot, viewable) {
         return false;
     }
     let (args, nodes, results) = (turn.args.clone(), turn.nodes.clone(), turn.results.clone());

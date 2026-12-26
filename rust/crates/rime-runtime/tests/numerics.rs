@@ -305,6 +305,37 @@ fn a_row_norm_computes_each_row() {
     }
 }
 
+/// A product's right matrix that is the second of two in one tensor, a view of it there as a stack's layer is, is
+/// read where it is: its product is of that matrix, launched and replayed from a graph given the view each time. A view
+/// past the tensor's end is none.
+#[test]
+fn a_matrix_product_reads_a_matrix_where_it_is_in_a_stack() {
+    let (gpu, mut stream, target) = device();
+    let shape @ [m, n, k] = CLUSTERED;
+    let bf16 = |values: &[i32]| -> Vec<u16> { values.iter().map(|&value| ((value as f32).to_bits() >> 16) as u16).collect() };
+    let (left, first, second) = (matrix(m, k as usize, 1), matrix(n, k as usize, 2), matrix(n, k as usize, 3));
+    let both = [first, second.clone()].concat();
+    let stack = gpu.from_host(&mut stream, BufferDType::Bf16, &[2 * n, k], &bf16(&both)).unwrap();
+    let layer_bytes = n * k * 2;
+    let layer = stack.within(layer_bytes, BufferDType::Bf16, &[n, k]).unwrap();
+    let a = gpu.from_host(&mut stream, BufferDType::Bf16, &[m, k], &bf16(&left)).unwrap();
+    let y = gpu.zeros(&mut stream, BufferDType::F32, &[m, n]).unwrap();
+    let kernel = load(&gpu, &gemm(target, shape));
+    stream.run(kernel.launch(&[&a, &layer], &[&y], &[]).unwrap()).unwrap();
+    let want = product(&left, &second, k as usize);
+    assert!(y.to_host::<f32>(&mut stream).unwrap() == want, "launched");
+
+    let mut step = Step::new();
+    let by = step.argument(BufferDType::Bf16, &[n, k]).unwrap();
+    let [from, to] = [&a, &y].map(|tensor| step.tensor(tensor));
+    step.launch(&kernel, &[from, by], &[to], &[]).unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    graph.ready(&[&layer]).unwrap();
+    stream.replay_with(&mut graph, &[&layer], None).unwrap();
+    assert!(y.to_host::<f32>(&mut stream).unwrap() == want, "replayed");
+    assert!(stack.within(layer_bytes + 2, BufferDType::Bf16, &[n, k]).is_err());
+}
+
 /// `a @ b.T` over small integers, which BF16 holds and F32 sums exactly: launched, then replayed
 /// from a graph after its input changes, then from a graph that is given other tensors each time.
 #[test]
