@@ -55,7 +55,9 @@ std::map<std::string, World*> worlds;  // The last of each id.
 std::map<CUcontext, int> under_way;
 bool delaying = false;      // Whether NCCL returns at once, and goes on by itself.
 bool refusing = false;      // Whether no one can join.
-unsigned reaching_out = 0;  // The devices whose collectives go to another machine, for which the host is called.
+// The plugin runs with an asymmetric capture: only device 0 needs a host node.
+// The runtime tests select their own masks with stand_in_reach_out.
+unsigned reaching_out = 1;
 thread_local int depth = 0;
 thread_local ncclResult_t grouped_error = ncclSuccess;
 thread_local std::vector<std::pair<Comm*, Call>> grouped;

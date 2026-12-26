@@ -2514,6 +2514,8 @@ def codegen_plan_row_launch(
     threads_per_block: int = 0,
     rows: int = 0,
     weight_period: int = 1,
+    sm_count: int = 0,
+    smem_per_block_optin: int = 0,
 ) -> RowLaunchPlanDict: ...
 def codegen_emit_row_norm_ptx(
     target_sm: str,
@@ -2985,28 +2987,6 @@ def codegen_emit_flash_decode_ptx(
     requested_block_kv: int = 0,
     requested_splits: int = 0,
 ) -> GeneratedKernelDict: ...
-def codegen_emit_qsa_attention_ptx(
-    target_sm: str,
-    batch: int,
-    seq_q: int,
-    seq_kv: int,
-    num_q_heads: int,
-    num_kv_heads: int,
-    head_dim: int,
-    *,
-    value_dim: int = 0,
-    backward: bool = False,
-    io_dtype: str = "bf16",
-    mask: str = "causal",
-    window_size: int = 0,
-    softcap: bool = False,
-    has_sinks: bool = False,
-    has_doc_ids: bool = False,
-    accurate: bool = False,
-    uses_pdl: bool = False,
-    requested_block_q: int = 0,
-    requested_block_kv: int = 0,
-) -> GeneratedKernelDict: ...
 class RecurrenceLaunchPlanDict(TypedDict):
     admitted: bool
     reason: str | None
@@ -3349,6 +3329,7 @@ def codegen_plan_channel_walk(
     channels: int,
     *,
     states: int = 0,
+    wkv4: bool = False,
     io_dtype: str = "bf16",
     gate_dtype: str | None = None,
     rows_dtype: str | None = None,

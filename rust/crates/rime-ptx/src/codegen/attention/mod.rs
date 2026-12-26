@@ -20,7 +20,6 @@ mod bwd;
 mod codes;
 pub mod decode;
 pub mod plan;
-pub mod qsa;
 mod surface;
 
 pub use bwd::two_passes;
@@ -41,10 +40,6 @@ pub use plan::{
     validate_paged_kv_alignment,
     validate_prefill_tiles, value_part, value_parts, values_share_keys, walk_columns, walks_one_key_tile, hopper_probability_words,
     hopper_value_warpgroups, probability_slot_bytes, hopper_values_ring, ring_barrier_bytes,
-};
-pub use qsa::{
-    QsaAttentionSpec, emit_qsa_attention_bwd_ptx, emit_qsa_attention_bwd_ptx_with_facts,
-    emit_qsa_attention_fwd_ptx, emit_qsa_attention_fwd_ptx_with_facts,
 };
 pub use surface::{
     AttentionLayout, AttentionSurface, Bias, Carried, CodeKind, CodeScales, Codes, Dropout, Gate, GateAct, KeyCache, KeySpans,
@@ -169,8 +164,6 @@ impl AttentionScheduleKind {
             "decode_split" => Ok(Self::DecodeSplitKv),
             "decode_merge" => Ok(Self::DecodeMerge),
             "decode_direct" => Ok(Self::DecodeDirect),
-            "qsa_fwd" => Ok(Self::QsaForward),
-            "qsa_bwd" => Ok(Self::QsaBackward),
             other => Err(format!("unknown AttentionScheduleKind {other:?}")),
         }
     }
@@ -751,8 +744,9 @@ pub fn plan_attention_with_facts(
             forward || surface.delta || !(back.query || back.key) || back.key && surface.dq_only || !rope_fits(back.rope, spec.head_dim)
         })
         || surface.deterministic && forward
-        // A call of two passes makes the queries' gradient alone by its walk of the keys (`bwd::two_passes`).
-        || spec.direction == AttentionDirection::BackwardDkvDq && surface.dq_only && bwd::two_passes(&surface)
+        // A call of two passes makes the queries' gradient alone by its walk of the keys (`bwd::two_passes`),
+        // unless it also computes bias gradients (whose column/point terms still require the key walk).
+        || spec.direction == AttentionDirection::BackwardDkvDq && surface.dq_only && bwd::two_passes(&surface) && !surface.bias_grads
         // The pass of the queries' gradient makes `dQ`, not a delta call's `D`. Of the call's surface it makes what the
         // queries' rows take whole: `dQ` turned back by the queries' rotations, and of the bias's gradient a separable
         // bias's rows' sums; the walk of the queries of the call's two passes makes the rest (`bwd::two_passes`).
@@ -6590,12 +6584,6 @@ mod tests {
     use crate::codegen::legalize::NvidiaTargetFacts;
     use crate::codegen::ir::audit_kernel_ir;
 
-    /// How often the threads of `run` skipped a tile whose documents do not meet the queries'.
-    fn skipped_documents(run: &crate::codegen::machine::launch::EvalResult) -> usize {
-        let hits = run.label_hits.iter();
-        hits.filter(|(label, _)| label.starts_with("L_QSA_DOC_SKIP")).map(|(_, hits)| hits).sum()
-    }
-
     #[test]
     fn emits_and_audits_attention_across_all_nvidia_families() {
         let cases = [
@@ -7726,7 +7714,7 @@ mod tests {
             makes,
             split_grads: false,
         };
-        let walk = BackwardMakes { key_grads: false, query_grads: false, delta_of_output: false, adds_query_grads: false, ordered_band: false };
+        let walk = BackwardMakes { key_grads: false, query_grads: false, bias_grads: false, delta_of_output: false, adds_query_grads: false, ordered_band: false };
         let of_output = BackwardMakes { delta_of_output: true, ..walk };
         // Deterministic walks over column groups of warps (`mma.sync`'s two of 32 rows and four of heads wider than 128,
         // Hopper's two warpgroups of such heads) add the groups' sums in order through shared memory the plan holds
@@ -7784,6 +7772,18 @@ mod tests {
         for makes in [walk, of_output] {
             let fp8 = AttentionPlanRequest { dtype: MmaDType::F8E4M3, ..request(128, 128, makes) };
             assert_eq!(derive_attention_plan(fp8, b300).unwrap_err(), AttentionPlanError::UnsupportedDTypeOnTarget);
+        }
+        // Two-pass key walks (`query_grads = false`, making `key_grads` or `bias_grads`) are gradient passes, not deltas:
+        // they must remain legal at `F8E4M3` on `sm_103a`.
+        for makes in [
+            BackwardMakes { key_grads: true, ..walk },
+            BackwardMakes { bias_grads: true, ..walk },
+        ] {
+            let fp8 = AttentionPlanRequest { dtype: MmaDType::F8E4M3, ..request(128, 128, makes) };
+            assert!(
+                derive_attention_plan(fp8, b300).is_ok(),
+                "two-pass key walk {makes:?} must accept F8E4M3 on sm_103a"
+            );
         }
     }
 
@@ -7894,15 +7894,6 @@ mod tests {
                 };
                 emitted("direct decode", emit_flash_decode_direct_ptx(decode(AttentionScheduleKind::DecodeDirect)));
                 emitted("split decode", emit_flash_decode_split_kv_ptx(decode(AttentionScheduleKind::DecodeSplitKv)));
-                for has_doc_ids in [false, true] {
-                    let qsa = |kind| QsaAttentionSpec {
-                        target_sm: sm,
-                        io_dtype,
-                        req: AttentionPlanRequest { has_doc_ids, ..request(kind, 1, 256) },
-                    };
-                    emitted("QSA", emit_qsa_attention_fwd_ptx(qsa(AttentionScheduleKind::QsaForward)));
-                    emitted("QSA backward", emit_qsa_attention_bwd_ptx(qsa(AttentionScheduleKind::QsaBackward)));
-                }
             }
         }
     }
@@ -8000,7 +7991,7 @@ mod tests {
     }
 
     #[test]
-    fn stage4_attention_planner_decode_paged_split_merge_and_qsa_emit_cleanly() {
+    fn stage4_attention_planner_decode_paged_split_merge_emit_cleanly() {
         use crate::codegen::reduction::ReductionIoDType;
 
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
@@ -8066,22 +8057,6 @@ mod tests {
             AttentionPlanError::TileUnsupportedOnFamily
         );
         assert_eq!(derive_attention_plan(AttentionPlanRequest { requested_stages: 2, ..dec_req }, b300).unwrap().stages, 2);
-        assert_eq!(
-            derive_attention_plan(
-                AttentionPlanRequest { kind: AttentionScheduleKind::QsaForward, page_size: 16, ..dec_req },
-                b300
-            )
-            .unwrap_err(),
-            AttentionPlanError::InvalidPageAlignment
-        );
-        assert_eq!(
-            derive_attention_plan(
-                AttentionPlanRequest { kind: AttentionScheduleKind::QsaForward, page_size: 0, requested_splits: 2, ..dec_req },
-                b300
-            )
-            .unwrap_err(),
-            AttentionPlanError::InvalidSplitCount
-        );
         // A prefill backward of heads 256 wide gives each tile of keys two CTAs, `dV` in one and `dK` with `dQ` in the
         // other, as the 768 columns of all three pass a CTA's 512; its queries and output gradients then fit shared memory
         // one stage at a time.
@@ -8225,55 +8200,6 @@ mod tests {
                 merge_k.formal_abi.arg_specs[0].dims[3],
                 crate::codegen::abi::DimConstraint::Fixed(128)
             );
-
-            let qsa_fwd_req = AttentionPlanRequest {
-                kind: AttentionScheduleKind::QsaForward,
-                seq_q: 1024,
-                seq_kv: 1024,
-                page_size: 0,
-                has_doc_ids: true,
-                has_sinks: true,
-                uses_pdl: pdl,
-                ..dec_req
-            };
-            let qsa_fwd_plan = derive_attention_plan(qsa_fwd_req, hw).unwrap();
-            let qsa_fwd = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                req: qsa_fwd_req,
-            })
-            .unwrap();
-            assert_eq!(qsa_fwd.smem_bytes, qsa_fwd_plan.smem_bytes);
-            assert_eq!(
-                qsa_fwd.formal_abi.arg_specs[0].dims[3],
-                crate::codegen::abi::DimConstraint::Fixed(192)
-            );
-
-            let qsa_bwd_req = AttentionPlanRequest {
-                kind: AttentionScheduleKind::QsaBackward,
-                seq_q: 1024,
-                seq_kv: 1024,
-                page_size: 0,
-                has_doc_ids: true,
-                has_sinks: true,
-                uses_pdl: pdl,
-                ..dec_req
-            };
-            let qsa_bwd_plan = derive_attention_plan(qsa_bwd_req, hw).unwrap();
-            let qsa_bwd = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                req: qsa_bwd_req,
-            })
-            .unwrap();
-            assert_eq!(qsa_bwd.smem_bytes, qsa_bwd_plan.smem_bytes);
-            assert_eq!(
-                qsa_bwd.formal_abi.arg_specs[2].dims[3],
-                crate::codegen::abi::DimConstraint::Fixed(128)
-            );
-            // QSA backward must require exact in-place aliases for atomic dK, dV, and d_sinks.
-            assert_eq!(qsa_bwd.formal_abi.allowed_aliases.len(), 3);
-            assert!(qsa_bwd.formal_abi.allowed_aliases.iter().all(|a| a.required));
         }
 
         // Distinct masks, head dims, KV heads, and accurate modes must produce distinct symbols.
@@ -8316,55 +8242,36 @@ mod tests {
         assert_ne!(sym_a, sym_b);
         assert_ne!(sym_a, sym_c);
 
-        // CUDA grid-legality for large B=1024, Hq=64, Sq=Skv=8, D=64 across QSA and Decode.
-        let big_qsa_req = AttentionPlanRequest {
-            kind: AttentionScheduleKind::QsaForward,
-            dtype: MmaDType::Bf16,
-            batch: 1024,
-            seq_q: 8,
-            seq_kv: 8,
-            num_q_heads: 64,
-            num_kv_heads: 64,
-            head_dim: 64,
-            value_dim: 64,
-            page_size: 0,
-            mask: AttentionMask::Causal,
-            softcap: false,
-            has_sinks: false,
-            has_doc_ids: false,
-            accurate: false,
-            uses_pdl: false,
-            requested_block_q: 0,
-            requested_block_kv: 0,
-            requested_stages: 0,
-            requested_splits: 0,
-            keeps_probabilities: false,
-            staged_key_bytes: 0,
-            values_in_key: false,
-            makes: GRADIENTS_MADE,
-            split_grads: false,
-        };
-        let big_qsa = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
-            target_sm: TargetSm::Sm100a,
-            io_dtype: ReductionIoDType::Bf16,
-            req: big_qsa_req,
-        })
-        .unwrap();
-        // Grid = (Sq=8, B=1024, Hq=64) -> every axis within CUDA limits (grid.y/z <= 65535).
-        assert_eq!(
-            big_qsa.formal_abi.grid_rules,
-            [
-                crate::codegen::abi::GridDimRule::EqArgDim { arg: 0, dim: 1 },
-                crate::codegen::abi::GridDimRule::EqArgDim { arg: 0, dim: 0 },
-                crate::codegen::abi::GridDimRule::Fixed(64),
-            ]
-        );
+        // CUDA grid-legality for large B=1024, Hq=64, Sq=Skv=8, D=64 on Decode.
         let big_dec = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
             target_sm: TargetSm::Sm100a,
             io_dtype: ReductionIoDType::Bf16,
             req: AttentionPlanRequest {
                 kind: AttentionScheduleKind::DecodeSplitKv,
-                ..big_qsa_req
+                dtype: MmaDType::Bf16,
+                batch: 1024,
+                seq_q: 8,
+                seq_kv: 8,
+                num_q_heads: 64,
+                num_kv_heads: 64,
+                head_dim: 64,
+                value_dim: 64,
+                page_size: 0,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+                keeps_probabilities: false,
+                staged_key_bytes: 0,
+                values_in_key: false,
+                makes: GRADIENTS_MADE,
+                split_grads: false,
             },
             kv_head_major_pages: false,
             has_spans: false,
@@ -8392,18 +8299,6 @@ mod tests {
         assert_eq!(mla576_dec.gqa_group_tile, 8);
         assert!(!mla576_dec.uses_tensor_core);
         assert_eq!(mla576_dec.smem_bytes, 34_944);
-        let mla576_qsab = derive_attention_plan(
-            AttentionPlanRequest {
-                kind: AttentionScheduleKind::QsaBackward,
-                head_dim: 576,
-                value_dim: 512,
-                page_size: 0,
-                ..dec_req
-            },
-            b300,
-        )
-        .unwrap();
-        assert_eq!(mla576_qsab.smem_bytes, 6784);
         // A forward's parts of the value head sit beside its heads on the grid's third axis, and `[BH, S, D]`'s rows are
         // the batch rows' heads: 512 rows of 64 heads, two parts each, plan; values in the keys are no wider than them.
         let wide = AttentionPlanRequest {
@@ -8530,19 +8425,6 @@ mod tests {
         })
         .unwrap();
         assert!(!fast_dec.ptx_text.contains("div.rn.f32"), "fast default decode must avoid div.rn.f32");
-        let fast_qsab = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
-            target_sm: TargetSm::Sm100a,
-            io_dtype: ReductionIoDType::Bf16,
-            req: AttentionPlanRequest {
-                kind: AttentionScheduleKind::QsaBackward,
-                page_size: 0,
-                accurate: false,
-                softcap: true,
-                ..dec_req
-            },
-        })
-        .unwrap();
-        assert!(!fast_qsab.ptx_text.contains("div.rn.f32"), "fast default QSA bwd must avoid div.rn.f32");
         let bwd_cap = emit_attention_ptx(&AttentionCodegenSpec {
             symbol: "rime_bwd_softcap_sech2".into(),
             target_sm: TargetSm::Sm100a,
@@ -8572,9 +8454,8 @@ mod tests {
     /// End-to-end multi-thread PTX behavioral witness for FlashDecoding Split-KV + Merge
     /// (GQA 2:1, paged KV with shuffled pages + invalid `-1` sentinel page, sliding window,
     /// softcap, learned attention sinks, asymmetric MLA `Dqk=16, Dv=8`, and empty-row zero-NaN)
-    /// plus QSA Forward + Backward (`doc_ids` isolation, sinks + `d_sinks`, softcap, MLA) vs f64.
     #[test]
-    fn behavioral_witness_flash_decode_paged_split_merge_and_qsa_fwd_bwd_vs_f64() {
+    fn behavioral_witness_flash_decode_paged_split_merge_vs_f64() {
         use crate::codegen::reduction::ReductionIoDType;
         use crate::codegen::machine::launch::{
             ParamVal, f32_bytes, read_f32s, run_ptx_grid, run_ptx_grid_3d, s32_bytes,
@@ -8813,443 +8694,6 @@ mod tests {
             }
         }
 
-        // 2. QSA Forward + Backward (`batch=2, hq=2` exercising nonzero ctaid.y and ctaid.z,
-        // packed doc_ids, sinks + `d_sinks`, softcap, causal mask, GQA 2:1, asymmetric MLA 16/8).
-        let q_batch = 2usize;
-        let s_len = 4usize;
-        let qsa_req = AttentionPlanRequest {
-            kind: AttentionScheduleKind::QsaForward,
-            dtype: MmaDType::Tf32,
-            batch: q_batch as u32,
-            seq_q: s_len as u32,
-            seq_kv: s_len as u32,
-            num_q_heads: hq as u32,
-            num_kv_heads: hkv as u32,
-            head_dim: dqk as u32,
-            value_dim: dv as u32,
-            page_size: 0,
-            mask: AttentionMask::Causal,
-            softcap: true,
-            has_sinks: true,
-            has_doc_ids: true,
-            accurate: true,
-            uses_pdl: false,
-            requested_block_q: 0,
-            requested_block_kv: 0,
-            requested_stages: 0,
-            requested_splits: 0,
-            keeps_probabilities: false,
-            staged_key_bytes: 0,
-            values_in_key: false,
-            makes: GRADIENTS_MADE,
-            split_grads: false,
-        };
-        let qsa_fwd = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
-            target_sm: TargetSm::Sm100a,
-            io_dtype: ReductionIoDType::F32,
-            req: qsa_req,
-        })
-        .unwrap();
-        let qsa_bwd = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
-            target_sm: TargetSm::Sm100a,
-            io_dtype: ReductionIoDType::F32,
-            req: AttentionPlanRequest {
-                kind: AttentionScheduleKind::QsaBackward,
-                ..qsa_req
-            },
-        })
-        .unwrap();
-
-        let qq: Vec<f32> = (0..q_batch * s_len * hq * dqk)
-            .map(|i| ((i as f32) * 0.27).sin() * 0.6)
-            .collect();
-        let kk: Vec<f32> = (0..q_batch * s_len * hkv * dqk)
-            .map(|i| ((i as f32) * 0.33 + 0.1).cos() * 0.6)
-            .collect();
-        let vv: Vec<f32> = (0..q_batch * s_len * hkv * dv)
-            .map(|i| ((i as f32) * 0.19 - 0.2).sin() * 0.8)
-            .collect();
-        let d_o: Vec<f32> = (0..q_batch * s_len * hq * dv)
-            .map(|i| ((i as f32) * 0.43 + 0.3).cos() * 0.5)
-            .collect();
-        let doc_ids = vec![0i32, 0, 1, 1, 2, 2, 2, 3];
-        let q_sinks = vec![0.35f32, -0.25f32];
-        let qcap = 15.0f64;
-
-        let fwd_res = run_ptx_grid_3d(
-            &qsa_fwd.ptx_text,
-            [s_len as u32, q_batch as u32, hq as u32],
-            qsa_fwd.threads_per_block,
-            qsa_fwd.smem_bytes,
-            &[
-                ("p_q", ParamVal::Buf(0)),
-                ("p_k", ParamVal::Buf(1)),
-                ("p_v", ParamVal::Buf(2)),
-                ("p_sinks", ParamVal::Buf(3)),
-                ("p_q_doc", ParamVal::Buf(4)),
-                ("p_k_doc", ParamVal::Buf(5)),
-                ("p_out", ParamVal::Buf(6)),
-                ("p_lse", ParamVal::Buf(7)),
-                ("p_batch", ParamVal::U32(q_batch as u32)),
-                ("p_seq_q", ParamVal::U32(s_len as u32)),
-                ("p_seq_kv", ParamVal::U32(s_len as u32)),
-                ("p_scale_log2e", ParamVal::F32(scale_log2e)),
-                ("p_softcap", ParamVal::F32(qcap as f32)),
-            ],
-            vec![
-                f32_bytes(&qq),
-                f32_bytes(&kk),
-                f32_bytes(&vv),
-                f32_bytes(&q_sinks),
-                s32_bytes(&doc_ids),
-                s32_bytes(&doc_ids),
-                vec![0u8; q_batch * s_len * hq * dv * 4],
-                vec![0u8; q_batch * hq * s_len * 4],
-            ],
-        );
-
-        let bwd_res = run_ptx_grid_3d(
-            &qsa_bwd.ptx_text,
-            [s_len as u32, q_batch as u32, hq as u32],
-            qsa_bwd.threads_per_block,
-            qsa_bwd.smem_bytes,
-            &[
-                ("p_q", ParamVal::Buf(0)),
-                ("p_k", ParamVal::Buf(1)),
-                ("p_v", ParamVal::Buf(2)),
-                ("p_o", ParamVal::Buf(3)),
-                ("p_do", ParamVal::Buf(4)),
-                ("p_lse", ParamVal::Buf(5)),
-                ("p_sinks", ParamVal::Buf(6)),
-                ("p_q_doc", ParamVal::Buf(7)),
-                ("p_k_doc", ParamVal::Buf(8)),
-                ("p_dq", ParamVal::Buf(9)),
-                ("p_dk", ParamVal::Buf(10)),
-                ("p_dv", ParamVal::Buf(11)),
-                ("p_dsinks", ParamVal::Buf(12)),
-                ("p_batch", ParamVal::U32(q_batch as u32)),
-                ("p_seq_q", ParamVal::U32(s_len as u32)),
-                ("p_seq_kv", ParamVal::U32(s_len as u32)),
-                ("p_scale_log2e", ParamVal::F32(scale_log2e)),
-                ("p_softcap", ParamVal::F32(qcap as f32)),
-            ],
-            vec![
-                f32_bytes(&qq),
-                f32_bytes(&kk),
-                f32_bytes(&vv),
-                fwd_res.buffers[6].clone(),
-                f32_bytes(&d_o),
-                fwd_res.buffers[7].clone(),
-                f32_bytes(&q_sinks),
-                s32_bytes(&doc_ids),
-                s32_bytes(&doc_ids),
-                vec![0u8; q_batch * s_len * hq * dqk * 4],
-                vec![0u8; q_batch * s_len * hkv * dqk * 4],
-                vec![0u8; q_batch * s_len * hkv * dv * 4],
-                vec![0u8; hq * 4],
-            ],
-        );
-
-        let qsa_loss_f64 = |qf: &[f64], kf: &[f64], vf: &[f64], sf: &[f64]| -> (Vec<f64>, f64) {
-            let mut out = vec![0.0f64; q_batch * s_len * hq * dv];
-            let mut loss = 0.0f64;
-            for b in 0..q_batch {
-                for qi in 0..s_len {
-                    for (h, &sink) in sf.iter().enumerate().take(hq) {
-                        let mut logits = vec![sink];
-                        let mut ks = Vec::new();
-                        let q_row = (b * s_len + qi) * hq + h;
-                        for ki in 0..=qi {
-                            if doc_ids[b * s_len + ki] == doc_ids[b * s_len + qi] {
-                                let kv_row = b * s_len + ki;
-                                let mut dot = 0.0f64;
-                                for d in 0..dqk {
-                                    dot += qf[q_row * dqk + d] * kf[kv_row * dqk + d];
-                                }
-                                logits.push(qcap * ((dot * scale) / qcap).tanh());
-                                ks.push(kv_row);
-                            }
-                        }
-                        let m = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                        let exps: Vec<f64> = logits.iter().map(|&l| (l - m).exp()).collect();
-                        let sum: f64 = exps.iter().sum();
-                        for d in 0..dv {
-                            let mut acc = 0.0f64;
-                            for (idx, &kv_row) in ks.iter().enumerate() {
-                                acc += (exps[idx + 1] / sum) * vf[kv_row * dv + d];
-                            }
-                            let o_idx = q_row * dv + d;
-                            out[o_idx] = acc;
-                            loss += acc * (d_o[o_idx] as f64);
-                        }
-                    }
-                }
-            }
-            (out, loss)
-        };
-
-        let qf: Vec<f64> = qq.iter().map(|&x| x as f64).collect();
-        let kf: Vec<f64> = kk.iter().map(|&x| x as f64).collect();
-        let vf: Vec<f64> = vv.iter().map(|&x| x as f64).collect();
-        let sf: Vec<f64> = q_sinks.iter().map(|&x| x as f64).collect();
-        let (ref_o, _) = qsa_loss_f64(&qf, &kf, &vf, &sf);
-        let got_o = read_f32s(&fwd_res.buffers[6]);
-        for (i, (&g, &r)) in got_o.iter().zip(&ref_o).enumerate() {
-            assert!(((g as f64) - r).abs() < 2e-4, "QSA fwd O[{i}]={g}, ref={r}");
-        }
-
-        let got_dq = read_f32s(&bwd_res.buffers[9]);
-        let got_dk = read_f32s(&bwd_res.buffers[10]);
-        let got_dv = read_f32s(&bwd_res.buffers[11]);
-        let got_ds = read_f32s(&bwd_res.buffers[12]);
-        let eps = 1e-6f64;
-        for h in 0..hq {
-            let mut sp = sf.clone();
-            let mut sm = sf.clone();
-            sp[h] += eps;
-            sm[h] -= eps;
-            let fd = (qsa_loss_f64(&qf, &kf, &vf, &sp).1 - qsa_loss_f64(&qf, &kf, &vf, &sm).1) / (2.0 * eps);
-            assert!(((got_ds[h] as f64) - fd).abs() < 5e-4, "QSA d_sinks[{h}]={}, fd={fd}", got_ds[h]);
-        }
-        for i in [0usize, 17, 133, 240] {
-            let mut qp = qf.clone();
-            let mut qm = qf.clone();
-            qp[i] += eps;
-            qm[i] -= eps;
-            let fd = (qsa_loss_f64(&qp, &kf, &vf, &sf).1 - qsa_loss_f64(&qm, &kf, &vf, &sf).1) / (2.0 * eps);
-            assert!(((got_dq[i] as f64) - fd).abs() < 5e-4, "QSA dQ[{i}]={}, fd={fd}", got_dq[i]);
-        }
-        for i in [0usize, 15, 78, 127] {
-            let mut kp = kf.clone();
-            let mut km = kf.clone();
-            kp[i] += eps;
-            km[i] -= eps;
-            let fd = (qsa_loss_f64(&qf, &kp, &vf, &sf).1 - qsa_loss_f64(&qf, &km, &vf, &sf).1) / (2.0 * eps);
-            assert!(((got_dk[i] as f64) - fd).abs() < 5e-4, "QSA dK[{i}]={}, fd={fd}", got_dk[i]);
-        }
-        for i in [0usize, 7, 39, 63] {
-            let mut vp = vf.clone();
-            let mut vm = vf.clone();
-            vp[i] += eps;
-            vm[i] -= eps;
-            let fd = (qsa_loss_f64(&qf, &kf, &vp, &sf).1 - qsa_loss_f64(&qf, &kf, &vm, &sf).1) / (2.0 * eps);
-            assert!(((got_dv[i] as f64) - fd).abs() < 5e-4, "QSA dV[{i}]={}, fd={fd}", got_dv[i]);
-        }
-
-        // 3. Large-magnitude negative & positive softcap (|z| ≈ 8..50) + SlidingWindow Sq > Skv
-        // exercised in BOTH fast default (`accurate=false`, zero `div.rn.f32`) AND `accurate=true`.
-        let sw_sq = 6usize;
-        let sw_skv = 4usize;
-        let sw_win = 2u32;
-        let sw_d = 4usize;
-        let sw_cap = 0.5f64;
-        let sw_scale = 1.0f64; // large raw scores -> |z| ≈ 8..50
-        let sw_scale_log2e = (sw_scale * log2e) as f32;
-        for accurate in [false, true] {
-            let sw_req = AttentionPlanRequest {
-                kind: AttentionScheduleKind::QsaForward,
-                dtype: MmaDType::Tf32,
-                batch: 1,
-                seq_q: sw_sq as u32,
-                seq_kv: sw_skv as u32,
-                num_q_heads: 1,
-                num_kv_heads: 1,
-                head_dim: sw_d as u32,
-                value_dim: sw_d as u32,
-                page_size: 0,
-                mask: AttentionMask::SlidingWindow { window_size: sw_win },
-                softcap: true,
-                has_sinks: false,
-                has_doc_ids: false,
-                accurate,
-                uses_pdl: false,
-                requested_block_q: 0,
-                requested_block_kv: 0,
-                requested_stages: 0,
-                requested_splits: 0,
-                keeps_probabilities: false,
-                staged_key_bytes: 0,
-                values_in_key: false,
-                makes: GRADIENTS_MADE,
-                split_grads: false,
-            };
-            let sw_fwd = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
-                target_sm: TargetSm::Sm100a,
-                io_dtype: ReductionIoDType::F32,
-                req: sw_req,
-            })
-            .unwrap();
-            let sw_bwd = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
-                target_sm: TargetSm::Sm100a,
-                io_dtype: ReductionIoDType::F32,
-                req: AttentionPlanRequest { kind: AttentionScheduleKind::QsaBackward, ..sw_req },
-            })
-            .unwrap();
-            if !accurate {
-                // Verify QSA backward rejects non-aliased dK/dV and accepts exact in-place aliases.
-                use crate::codegen::abi::validate_runtime_buffers;
-                use crate::codegen::tma::{BufferContract, BufferDType};
-                let mk_c = |dims: [u64; 4], rank: u8| BufferContract {
-                    dtype: BufferDType::F32,
-                    rank,
-                    dims: [dims[0], dims[1], dims[2], dims[3], 1],
-                };
-                let q_c = mk_c([1, sw_sq as u64, 1, sw_d as u64], 4);
-                let k_c = mk_c([1, sw_skv as u64, 1, sw_d as u64], 4);
-                let lse_c = mk_c([1, 1, sw_sq as u64, 1], 3);
-                let arg_cs = vec![q_c, k_c, k_c, q_c, q_c, lse_c, k_c, k_c];
-                let ret_cs = vec![q_c, k_c, k_c];
-                let arg_addrs = vec![0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000, 0x8000];
-                let bad_ret_addrs = vec![0x9000, 0xA000, 0xB000];
-                assert!(
-                    validate_runtime_buffers(&sw_bwd.formal_abi, &arg_addrs, &arg_cs, &bad_ret_addrs, &ret_cs).is_err(),
-                    "QSA backward must reject unaliased dK/dV"
-                );
-                let ok_ret_addrs = vec![0x9000, 0x7000, 0x8000];
-                validate_runtime_buffers(&sw_bwd.formal_abi, &arg_addrs, &arg_cs, &ok_ret_addrs, &ret_cs).unwrap();
-            }
-            let sw_q: Vec<f32> = vec![
-                -5.0, -5.0, -5.0, -5.0,
-                 2.0,  0.0,  0.0,  0.0,
-                -2.0,  1.0,  0.0,  0.0,
-                 2.0,  2.0,  0.0,  0.0,
-                 1.0,  1.0,  1.0,  1.0,
-                 3.0,  3.0,  3.0,  3.0,
-            ];
-            let sw_k: Vec<f32> = vec![
-                 1.25, 1.25, 1.25, 1.25,
-                 2.0,  0.5,  0.0,  0.0,
-                 1.5, -1.0,  0.5,  0.0,
-                 1.0,  1.0,  1.0,  1.0,
-            ];
-            let sw_v: Vec<f32> = (0..sw_skv * sw_d)
-                .map(|i| ((i as f32) * 0.5 + 0.2).sin())
-                .collect();
-            let sw_do: Vec<f32> = (0..sw_sq * sw_d)
-                .map(|i| ((i as f32) * 0.3 - 0.1).cos())
-                .collect();
-            let sw_fwd_res = run_ptx_grid_3d(
-                &sw_fwd.ptx_text,
-                [sw_sq as u32, 1, 1],
-                sw_fwd.threads_per_block,
-                sw_fwd.smem_bytes,
-                &[
-                    ("p_q", ParamVal::Buf(0)),
-                    ("p_k", ParamVal::Buf(1)),
-                    ("p_v", ParamVal::Buf(2)),
-                    ("p_out", ParamVal::Buf(3)),
-                    ("p_lse", ParamVal::Buf(4)),
-                    ("p_batch", ParamVal::U32(1)),
-                    ("p_seq_q", ParamVal::U32(sw_sq as u32)),
-                    ("p_seq_kv", ParamVal::U32(sw_skv as u32)),
-                    ("p_scale_log2e", ParamVal::F32(sw_scale_log2e)),
-                    ("p_softcap", ParamVal::F32(sw_cap as f32)),
-                ],
-                vec![
-                    f32_bytes(&sw_q),
-                    f32_bytes(&sw_k),
-                    f32_bytes(&sw_v),
-                    vec![0u8; sw_sq * sw_d * 4],
-                    vec![0u8; sw_sq * 4],
-                ],
-            );
-            let sw_bwd_res = run_ptx_grid_3d(
-                &sw_bwd.ptx_text,
-                [sw_sq as u32, 1, 1],
-                sw_bwd.threads_per_block,
-                sw_bwd.smem_bytes,
-                &[
-                    ("p_q", ParamVal::Buf(0)),
-                    ("p_k", ParamVal::Buf(1)),
-                    ("p_v", ParamVal::Buf(2)),
-                    ("p_o", ParamVal::Buf(3)),
-                    ("p_do", ParamVal::Buf(4)),
-                    ("p_lse", ParamVal::Buf(5)),
-                    ("p_dq", ParamVal::Buf(6)),
-                    ("p_dk", ParamVal::Buf(7)),
-                    ("p_dv", ParamVal::Buf(8)),
-                    ("p_batch", ParamVal::U32(1)),
-                    ("p_seq_q", ParamVal::U32(sw_sq as u32)),
-                    ("p_seq_kv", ParamVal::U32(sw_skv as u32)),
-                    ("p_scale_log2e", ParamVal::F32(sw_scale_log2e)),
-                    ("p_softcap", ParamVal::F32(sw_cap as f32)),
-                ],
-                vec![
-                    f32_bytes(&sw_q),
-                    f32_bytes(&sw_k),
-                    f32_bytes(&sw_v),
-                    sw_fwd_res.buffers[3].clone(),
-                    f32_bytes(&sw_do),
-                    sw_fwd_res.buffers[4].clone(),
-                    vec![0u8; sw_sq * sw_d * 4],
-                    vec![0u8; sw_skv * sw_d * 4],
-                    vec![0u8; sw_skv * sw_d * 4],
-                ],
-            );
-            let sw_got_o = read_f32s(&sw_fwd_res.buffers[3]);
-            let sw_got_lse = read_f32s(&sw_fwd_res.buffers[4]);
-            let sw_got_dq = read_f32s(&sw_bwd_res.buffers[6]);
-            assert!(sw_got_lse[0].is_finite(), "z=-50 softcap must not overflow (accurate={accurate}): {}", sw_got_lse[0]);
-            for d in 0..sw_d {
-                assert!((sw_got_o[d] - sw_v[d]).abs() < 1e-5);
-                assert!(
-                    (sw_got_o[4 * sw_d + d] - sw_v[3 * sw_d + d]).abs() < 1e-5,
-                    "Sq>Skv sliding window row 4 must attend only to k=3: got {}, v3={}",
-                    sw_got_o[4 * sw_d + d],
-                    sw_v[3 * sw_d + d]
-                );
-            }
-            assert!(sw_got_lse[5].is_infinite() && sw_got_lse[5].is_sign_negative());
-            for d in 0..sw_d {
-                assert_eq!(sw_got_o[5 * sw_d + d], 0.0);
-                assert_eq!(sw_got_dq[5 * sw_d + d], 0.0);
-            }
-            let sw_loss = |qf: &[f64]| -> f64 {
-                let mut loss = 0.0f64;
-                for qi in 0..sw_sq {
-                    let q_hi = qi + 1;
-                    let klo = q_hi.saturating_sub(sw_win as usize);
-                    let khi = sw_skv.min(q_hi);
-                    if klo >= khi {
-                        continue;
-                    }
-                    let mut logits = Vec::new();
-                    for ki in klo..khi {
-                        let mut dot = 0.0f64;
-                        for d in 0..sw_d {
-                            dot += qf[qi * sw_d + d] * (sw_k[ki * sw_d + d] as f64);
-                        }
-                        logits.push(sw_cap * (dot * sw_scale / sw_cap).tanh());
-                    }
-                    let m = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    let exps: Vec<f64> = logits.iter().map(|&l| (l - m).exp()).collect();
-                    let sum: f64 = exps.iter().sum();
-                    for d in 0..sw_d {
-                        let mut acc = 0.0f64;
-                        for (idx, ki) in (klo..khi).enumerate() {
-                            acc += (exps[idx] / sum) * (sw_v[ki * sw_d + d] as f64);
-                        }
-                        loss += acc * (sw_do[qi * sw_d + d] as f64);
-                    }
-                }
-                loss
-            };
-            let sw_qf: Vec<f64> = sw_q.iter().map(|&x| x as f64).collect();
-            for i in 12..16usize {
-                let mut qp = sw_qf.clone();
-                let mut qm = sw_qf.clone();
-                qp[i] += eps;
-                qm[i] -= eps;
-                let fd = (sw_loss(&qp) - sw_loss(&qm)) / (2.0 * eps);
-                let rel = ((sw_got_dq[i] as f64) - fd).abs() / fd.abs().max(1e-9);
-                assert!(
-                    rel < 1e-2,
-                    "large-|z| sech^2(8) (accurate={accurate}) dQ[{i}]={}, fd={fd} (rel={rel})",
-                    sw_got_dq[i]
-                );
-            }
-        }
-
         // DecodeMerge with an empty split (`partial_lse = -inf`) whose `partial_o` holds NaN must not pollute output.
         let mut nan_po = vec![0.0f32; batch * hq * sq * splits * dv];
         for d in 0..dv {
@@ -9290,10 +8734,10 @@ mod tests {
     }
 
     #[test]
-    fn behavioral_witness_stage4_theme7_tc_gqa_decode_direct_and_qsa_doc_skip_vs_f64() {
+    fn behavioral_witness_stage4_theme7_tc_gqa_decode_direct_vs_f64() {
         use crate::codegen::reduction::ReductionIoDType;
         use crate::codegen::machine::launch::{
-            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, read_f32s,
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s,
             run_ptx_grid_3d, s32_bytes,
         };
 
@@ -9401,288 +8845,6 @@ mod tests {
             }
         }
 
-        // 3. Tensor-Core QSA Forward & Q-Stationary Backward with CTA Disjoint-Doc Interval Skip
-        //    across ALL 3 tensor-core backends (`sm_103a`, `sm_90a`, `sm_80`):
-        //    Sq=70, Skv=130 (non-power-of-2!), Hq=2, Hkv=1 (GQA=2), D=16, Causal + Sinks + Softcap + DocIds.
-        let (q_sq, q_skv, q_hq, q_hkv, q_d) = (70usize, 130usize, 2usize, 1usize, 16usize);
-        let q_scale = 1.0f64 / (q_d as f64).sqrt();
-        let q_scale_l2 = (q_scale * log2e) as f32;
-        let q_cap = 15.0f64;
-        let q_q: Vec<f32> = (0..q_sq * q_hq * q_d)
-            .map(|i| rbf16((((i * 7 + 1) % 11) as f32 - 5.0) * 0.1))
-            .collect();
-        let q_k: Vec<f32> = (0..q_skv * q_hkv * q_d)
-            .map(|i| rbf16((((i * 5 + 3) % 13) as f32 - 6.0) * 0.09))
-            .collect();
-        let q_v: Vec<f32> = (0..q_skv * q_hkv * q_d)
-            .map(|i| rbf16((((i * 3 + 5) % 9) as f32 - 4.0) * 0.12))
-            .collect();
-        let q_do: Vec<f32> = (0..q_sq * q_hq * q_d)
-            .map(|i| rbf16((((i * 11 + 2) % 7) as f32 - 3.0) * 0.14))
-            .collect();
-        let q_sinks = vec![-0.25f32, 0.35f32];
-        // Q tile 0 (0..64) has doc=1, Q tile 1 (64..70) has doc=2;
-        // K tile 0 (0..64) has doc=1, K tile 1 (64..128) has doc=2, K tile 2 (128..130) has doc=3.
-        // Thus Q tile 1 skips K tile 0 via CTA disjoint-doc interval check (`q_min=2 > k_max=1`).
-        let q_doc: Vec<i32> = (0..q_sq).map(|i| if i < 64 { 1 } else { 2 }).collect();
-        let k_doc: Vec<i32> = (0..q_skv)
-            .map(|i| if i < 64 { 1 } else if i < 128 { 2 } else { 3 })
-            .collect();
-
-        // Exact f64 reference for Forward + Backward.
-        let mut ref_o = vec![0.0f64; q_sq * q_hq * q_d];
-        let mut ref_lse = vec![0.0f64; q_hq * q_sq];
-        for h in 0..q_hq {
-            for qi in 0..q_sq {
-                let mut valid_ks = Vec::new();
-                let mut logits = vec![q_sinks[h] as f64];
-                for ki in 0..=qi.min(q_skv - 1) {
-                    if q_doc[qi] != k_doc[ki] {
-                        continue;
-                    }
-                    valid_ks.push(ki);
-                    let mut dot = 0.0f64;
-                    for j in 0..q_d {
-                        dot += (q_q[(qi * q_hq + h) * q_d + j] as f64)
-                            * (q_k[ki * q_d + j] as f64);
-                    }
-                    logits.push(q_cap * (dot * q_scale / q_cap).tanh());
-                }
-                let m = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                let exps: Vec<f64> = logits.iter().map(|&l| (l - m).exp()).collect();
-                let lsum: f64 = exps.iter().sum();
-                ref_lse[h * q_sq + qi] = (m + lsum.ln()) * log2e;
-                for (idx, &ki) in valid_ks.iter().enumerate() {
-                    let p = exps[idx + 1] / lsum;
-                    for j in 0..q_d {
-                        ref_o[(qi * q_hq + h) * q_d + j] += p * (q_v[ki * q_d + j] as f64);
-                    }
-                }
-            }
-        }
-        let ref_o_bf16: Vec<f32> = ref_o.iter().map(|&x| rbf16(x as f32)).collect();
-        let ref_lse_f32: Vec<f32> = ref_lse.iter().map(|&x| x as f32).collect();
-
-        let mut ref_dq = vec![0.0f64; q_sq * q_hq * q_d];
-        let mut ref_dk = vec![0.0f64; q_skv * q_hkv * q_d];
-        let mut ref_dv = vec![0.0f64; q_skv * q_hkv * q_d];
-        let mut ref_dsinks = vec![0.0f64; q_hq];
-        for h in 0..q_hq {
-            for qi in 0..q_sq {
-                let drow: f64 = (0..q_d)
-                    .map(|j| {
-                        (ref_o_bf16[(qi * q_hq + h) * q_d + j] as f64)
-                            * (q_do[(qi * q_hq + h) * q_d + j] as f64)
-                    })
-                    .sum();
-                let lse_nat = (ref_lse_f32[h * q_sq + qi] as f64) / log2e;
-                ref_dsinks[h] += -((q_sinks[h] as f64) - lse_nat).exp() * drow;
-                for ki in 0..=qi.min(q_skv - 1) {
-                    if q_doc[qi] != k_doc[ki] {
-                        continue;
-                    }
-                    let mut dot = 0.0f64;
-                    let mut dp = 0.0f64;
-                    for j in 0..q_d {
-                        dot += (q_q[(qi * q_hq + h) * q_d + j] as f64)
-                            * (q_k[ki * q_d + j] as f64);
-                        dp += (q_do[(qi * q_hq + h) * q_d + j] as f64)
-                            * (q_v[ki * q_d + j] as f64);
-                    }
-                    let t = (dot * q_scale / q_cap).tanh();
-                    let s_eff = q_cap * t;
-                    let dcap = 1.0 - t * t;
-                    let p = (s_eff - lse_nat).exp();
-                    let ds = p * (dp - drow) * dcap * q_scale;
-                    for j in 0..q_d {
-                        ref_dq[(qi * q_hq + h) * q_d + j] += ds * (q_k[ki * q_d + j] as f64);
-                        ref_dk[ki * q_d + j] += ds * (q_q[(qi * q_hq + h) * q_d + j] as f64);
-                        ref_dv[ki * q_d + j] += p * (q_do[(qi * q_hq + h) * q_d + j] as f64);
-                    }
-                }
-            }
-        }
-
-        for sm in [TargetSm::Sm103a, TargetSm::Sm90a, TargetSm::Sm80] {
-            let fwd_req = AttentionPlanRequest {
-                kind: AttentionScheduleKind::QsaForward,
-                dtype: MmaDType::Bf16,
-                batch: 1,
-                seq_q: q_sq as u32,
-                seq_kv: q_skv as u32,
-                num_q_heads: q_hq as u32,
-                num_kv_heads: q_hkv as u32,
-                head_dim: q_d as u32,
-                value_dim: q_d as u32,
-                page_size: 0,
-                mask: AttentionMask::Causal,
-                softcap: true,
-                has_sinks: true,
-                has_doc_ids: true,
-                accurate: true,
-                uses_pdl: false,
-                requested_block_q: 64,
-                requested_block_kv: 64,
-                requested_stages: 0,
-                requested_splits: 0,
-                keeps_probabilities: false,
-                staged_key_bytes: 0,
-                values_in_key: false,
-                makes: GRADIENTS_MADE,
-                split_grads: false,
-            };
-            let fwd_k = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                req: fwd_req,
-            })
-            .unwrap();
-            let fwd_res = run_ptx_grid_3d(
-                &fwd_k.ptx_text,
-                [2, 1, q_hq as u32],
-                fwd_k.threads_per_block,
-                fwd_k.smem_bytes,
-                &[
-                    ("p_q", ParamVal::Buf(0)),
-                    ("p_k", ParamVal::Buf(1)),
-                    ("p_v", ParamVal::Buf(2)),
-                    ("p_sinks", ParamVal::Buf(3)),
-                    ("p_q_doc", ParamVal::Buf(4)),
-                    ("p_k_doc", ParamVal::Buf(5)),
-                    ("p_out", ParamVal::Buf(6)),
-                    ("p_lse", ParamVal::Buf(7)),
-                    ("p_batch", ParamVal::U32(1)),
-                    ("p_seq_q", ParamVal::U32(q_sq as u32)),
-                    ("p_seq_kv", ParamVal::U32(q_skv as u32)),
-                    ("p_scale_log2e", ParamVal::F32(q_scale_l2)),
-                    ("p_softcap", ParamVal::F32(q_cap as f32)),
-                ],
-                vec![
-                    bf16_bytes(&q_q),
-                    bf16_bytes(&q_k),
-                    bf16_bytes(&q_v),
-                    f32_bytes(&q_sinks),
-                    s32_bytes(&q_doc),
-                    s32_bytes(&k_doc),
-                    vec![0u8; q_sq * q_hq * q_d * 2],
-                    vec![0u8; q_hq * q_sq * 4],
-                ],
-            );
-            assert!(
-                skipped_documents(&fwd_res) >= 2,
-                "TC QSA Fwd ({sm:?}) must skip disjoint KV tiles via CTA interval check"
-            );
-            let got_o = read_bf16s(&fwd_res.buffers[6]);
-            let got_lse = read_f32s(&fwd_res.buffers[7]);
-            for i in 0..ref_o.len() {
-                assert!(
-                    ((got_o[i] as f64) - ref_o[i]).abs() < 2e-2,
-                    "TC QSA Fwd ({sm:?}) O[{i}] got={} ref={}",
-                    got_o[i],
-                    ref_o[i]
-                );
-            }
-            for i in 0..ref_lse.len() {
-                assert!(
-                    ((got_lse[i] as f64) - ref_lse[i]).abs() < 2e-2,
-                    "TC QSA Fwd ({sm:?}) LSE[{i}] got={} ref={}",
-                    got_lse[i],
-                    ref_lse[i]
-                );
-            }
-
-            let bwd_k = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                req: AttentionPlanRequest {
-                    kind: AttentionScheduleKind::QsaBackward,
-                    ..fwd_req
-                },
-            })
-            .unwrap();
-            let bwd_res = run_ptx_grid_3d(
-                &bwd_k.ptx_text,
-                [2, 1, q_hq as u32],
-                bwd_k.threads_per_block,
-                bwd_k.smem_bytes,
-                &[
-                    ("p_q", ParamVal::Buf(0)),
-                    ("p_k", ParamVal::Buf(1)),
-                    ("p_v", ParamVal::Buf(2)),
-                    ("p_o", ParamVal::Buf(3)),
-                    ("p_do", ParamVal::Buf(4)),
-                    ("p_lse", ParamVal::Buf(5)),
-                    ("p_sinks", ParamVal::Buf(6)),
-                    ("p_q_doc", ParamVal::Buf(7)),
-                    ("p_k_doc", ParamVal::Buf(8)),
-                    ("p_dq", ParamVal::Buf(9)),
-                    ("p_dk", ParamVal::Buf(10)),
-                    ("p_dv", ParamVal::Buf(11)),
-                    ("p_dsinks", ParamVal::Buf(12)),
-                    ("p_batch", ParamVal::U32(1)),
-                    ("p_seq_q", ParamVal::U32(q_sq as u32)),
-                    ("p_seq_kv", ParamVal::U32(q_skv as u32)),
-                    ("p_scale_log2e", ParamVal::F32(q_scale_l2)),
-                    ("p_softcap", ParamVal::F32(q_cap as f32)),
-                ],
-                vec![
-                    bf16_bytes(&q_q),
-                    bf16_bytes(&q_k),
-                    bf16_bytes(&q_v),
-                    bf16_bytes(&ref_o_bf16),
-                    bf16_bytes(&q_do),
-                    f32_bytes(&ref_lse_f32),
-                    f32_bytes(&q_sinks),
-                    s32_bytes(&q_doc),
-                    s32_bytes(&k_doc),
-                    vec![0u8; q_sq * q_hq * q_d * 2],
-                    vec![0u8; q_skv * q_hkv * q_d * 4],
-                    vec![0u8; q_skv * q_hkv * q_d * 4],
-                    vec![0u8; q_hq * 4],
-                ],
-            );
-            assert!(
-                skipped_documents(&bwd_res) >= 2,
-                "TC QSA Bwd ({sm:?}) must skip disjoint KV tiles via CTA interval check"
-            );
-            let got_dq = read_bf16s(&bwd_res.buffers[9]);
-            let got_dk = read_f32s(&bwd_res.buffers[10]);
-            let got_dv = read_f32s(&bwd_res.buffers[11]);
-            let got_ds = read_f32s(&bwd_res.buffers[12]);
-            for i in 0..ref_dq.len() {
-                assert!(
-                    ((got_dq[i] as f64) - ref_dq[i]).abs() < 3e-2,
-                    "TC QSA Bwd ({sm:?}) dQ[{i}] got={} ref={}",
-                    got_dq[i],
-                    ref_dq[i]
-                );
-            }
-            for i in 0..ref_dk.len() {
-                assert!(
-                    ((got_dk[i] as f64) - ref_dk[i]).abs() < 3e-2,
-                    "TC QSA Bwd ({sm:?}) dK[{i}] got={} ref={}",
-                    got_dk[i],
-                    ref_dk[i]
-                );
-            }
-            for i in 0..ref_dv.len() {
-                assert!(
-                    ((got_dv[i] as f64) - ref_dv[i]).abs() < 3e-2,
-                    "TC QSA Bwd ({sm:?}) dV[{i}] got={} ref={}",
-                    got_dv[i],
-                    ref_dv[i]
-                );
-            }
-            for h in 0..q_hq {
-                assert!(
-                    ((got_ds[h] as f64) - ref_dsinks[h]).abs() < 2e-2,
-                    "TC QSA Bwd ({sm:?}) d_sinks[{h}] got={} ref={}",
-                    got_ds[h],
-                    ref_dsinks[h]
-                );
-            }
-        }
-
         // 4. Planner witnesses: `page_size=96` lines up with key tiles of 32 on the forward, whose merge walks no keys and
         //    takes the split's parts whatever its tile; tight `max_smem=49,152` BF16 D=192 finds a legal `64x16` tensor-core QSA tile, auto and at `block_q=64`.
         {
@@ -9725,168 +8887,6 @@ mod tests {
                     assert_eq!((p.block_kv, p.kv_splits), (1, split.kv_splits));
                 } else {
                     assert_eq!(p.block_kv, 32, "page_size=96 must select legal block_kv=32 for {kind:?}");
-                }
-            }
-            let tight = NvidiaTargetFacts { max_smem_bytes: 49_152, ..facts103 };
-            for req_bq in [0u32, 64] {
-                let p_qsa = derive_attention_plan(
-                    AttentionPlanRequest {
-                        kind: AttentionScheduleKind::QsaForward,
-                        dtype: MmaDType::Bf16,
-                        batch: 1,
-                        seq_q: 64,
-                        seq_kv: 64,
-                        num_q_heads: 8,
-                        num_kv_heads: 1,
-                        head_dim: 192,
-                        value_dim: 192,
-                        page_size: 0,
-                        mask: AttentionMask::Causal,
-                        softcap: false,
-                        has_sinks: false,
-                        has_doc_ids: false,
-                        accurate: false,
-                        uses_pdl: false,
-                        requested_block_q: req_bq,
-                        requested_block_kv: 0,
-                        requested_stages: 0,
-                        requested_splits: 1,
-                        keeps_probabilities: false,
-                        staged_key_bytes: 0,
-                        values_in_key: false,
-                        makes: GRADIENTS_MADE,
-                        split_grads: false,
-                    },
-                    tight,
-                )
-                .unwrap();
-                assert!(
-                    p_qsa.uses_tensor_core && p_qsa.block_q == 64 && p_qsa.block_kv == 16 && p_qsa.smem_bytes <= 49_152,
-                    "tight SMEM QSA req_bq={req_bq} must select 64x16 TC"
-                );
-            }
-
-        }
-    }
-
-    /// Q-stationary backward of heads 256 wide (Qwen4's QSA, row 19720) on Hopper's and Ampere's tensor cores, where
-    /// `dQ` holds a whole row and `dK` and `dV` come in columns as many as a tile has keys: every gradient as the f64
-    /// reference has it, over a partial tile of queries and keys.
-    #[test]
-    fn qsa_backward_takes_heads_256_wide_on_hopper_and_ampere() {
-        use crate::codegen::reduction::ReductionIoDType;
-        use crate::codegen::machine::launch::{
-            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid_3d,
-        };
-
-        let rbf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
-        let log2e = std::f64::consts::LOG2_E;
-        let (sq, skv, d) = (70usize, 90usize, 256usize);
-        let scale = 1.0 / (d as f64).sqrt();
-        let filled = |len: usize, (step, period, by): (usize, usize, f32)| -> Vec<f32> {
-            (0..len).map(|i| rbf16((((i * step + 1) % period) as f32 - (period / 2) as f32) * by)).collect()
-        };
-        let (q, k, v, d_o) =
-            (filled(sq * d, (7, 11, 0.03)), filled(skv * d, (5, 13, 0.03)), filled(skv * d, (3, 9, 0.12)), filled(sq * d, (11, 7, 0.14)));
-        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum::<f64>();
-        let row = |of: &[f32], at: usize| -> Vec<f32> { of[at * d..][..d].to_vec() };
-        // The weights of the keys, the output in BF16 and the LSE in base 2 as the forward leaves them.
-        let mut weights = vec![0.0f64; sq * skv];
-        let (mut out, mut lse) = (vec![0.0f32; sq * d], vec![0.0f32; sq]);
-        for qi in 0..sq {
-            let logits: Vec<f64> = (0..skv).map(|ki| dot(&row(&q, qi), &row(&k, ki)) * scale).collect();
-            let peak = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let total: f64 = logits.iter().map(|l| (l - peak).exp()).sum();
-            lse[qi] = ((peak + total.ln()) * log2e) as f32;
-            for ki in 0..skv {
-                weights[qi * skv + ki] = (logits[ki] - peak).exp() / total;
-            }
-            for j in 0..d {
-                out[qi * d + j] = rbf16((0..skv).map(|ki| weights[qi * skv + ki] * f64::from(v[ki * d + j])).sum::<f64>() as f32);
-            }
-        }
-        let (mut dq, mut dk, mut dv) = (vec![0.0f64; sq * d], vec![0.0f64; skv * d], vec![0.0f64; skv * d]);
-        for qi in 0..sq {
-            let along = dot(&row(&out, qi), &row(&d_o, qi));
-            for ki in 0..skv {
-                let p = weights[qi * skv + ki];
-                let ds = p * (dot(&row(&d_o, qi), &row(&v, ki)) - along) * scale;
-                for j in 0..d {
-                    dq[qi * d + j] += ds * f64::from(k[ki * d + j]);
-                    dk[ki * d + j] += ds * f64::from(q[qi * d + j]);
-                    dv[ki * d + j] += p * f64::from(d_o[qi * d + j]);
-                }
-            }
-        }
-        for sm in [TargetSm::Sm90a, TargetSm::Sm80] {
-            let req = AttentionPlanRequest {
-                kind: AttentionScheduleKind::QsaBackward,
-                dtype: MmaDType::Bf16,
-                batch: 1,
-                seq_q: sq as u32,
-                seq_kv: skv as u32,
-                num_q_heads: 1,
-                num_kv_heads: 1,
-                head_dim: d as u32,
-                value_dim: d as u32,
-                page_size: 0,
-                mask: AttentionMask::Full,
-                softcap: false,
-                has_sinks: false,
-                has_doc_ids: false,
-                accurate: true,
-                uses_pdl: false,
-                requested_block_q: 0,
-                requested_block_kv: 0,
-                requested_stages: 0,
-                requested_splits: 0,
-                keeps_probabilities: false,
-                staged_key_bytes: 0,
-                values_in_key: false,
-                makes: GRADIENTS_MADE,
-                split_grads: false,
-            };
-            let plan = derive_attention_plan(req, NvidiaTargetFacts::for_sm(sm).unwrap()).unwrap();
-            assert!(plan.uses_tensor_core && plan.block_kv < d as u32, "{sm:?}: {plan:?}");
-            let kernel = emit_qsa_attention_bwd_ptx(QsaAttentionSpec { target_sm: sm, io_dtype: ReductionIoDType::Bf16, req })
-                .unwrap_or_else(|why| panic!("{sm:?}: {why}"));
-            let ran = run_ptx_grid_3d(
-                &kernel.ptx_text,
-                [sq.div_ceil(plan.block_q as usize) as u32, 1, 1],
-                kernel.threads_per_block,
-                kernel.smem_bytes,
-                &[
-                    ("p_q", ParamVal::Buf(0)),
-                    ("p_k", ParamVal::Buf(1)),
-                    ("p_v", ParamVal::Buf(2)),
-                    ("p_o", ParamVal::Buf(3)),
-                    ("p_do", ParamVal::Buf(4)),
-                    ("p_lse", ParamVal::Buf(5)),
-                    ("p_dq", ParamVal::Buf(6)),
-                    ("p_dk", ParamVal::Buf(7)),
-                    ("p_dv", ParamVal::Buf(8)),
-                    ("p_batch", ParamVal::U32(1)),
-                    ("p_seq_q", ParamVal::U32(sq as u32)),
-                    ("p_seq_kv", ParamVal::U32(skv as u32)),
-                    ("p_scale_log2e", ParamVal::F32((scale * log2e) as f32)),
-                    ("p_softcap", ParamVal::F32(0.0)),
-                ],
-                vec![
-                    bf16_bytes(&q),
-                    bf16_bytes(&k),
-                    bf16_bytes(&v),
-                    bf16_bytes(&out),
-                    bf16_bytes(&d_o),
-                    f32_bytes(&lse),
-                    vec![0u8; sq * d * 2],
-                    vec![0u8; skv * d * 4],
-                    vec![0u8; skv * d * 4],
-                ],
-            );
-            let got = [read_bf16s(&ran.buffers[6]), read_f32s(&ran.buffers[7]), read_f32s(&ran.buffers[8])];
-            for ((name, got), want) in ["dQ", "dK", "dV"].into_iter().zip(&got).zip([&dq, &dk, &dv]) {
-                for (i, (got, want)) in got.iter().zip(want.iter()).enumerate() {
-                    assert!((f64::from(*got) - want).abs() < 3e-2 * want.abs().max(1.0), "{sm:?} {name}[{i}] got={got} ref={want}");
                 }
             }
         }

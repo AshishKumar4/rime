@@ -89,30 +89,6 @@ pub(super) fn emit_unpack_ldg128_to_f32(body: &mut Vec<String>, io_dtype: Reduct
     }
 }
 
-/// Emits K-major core-matrix SMEM byte address (`SwizzleMode::None`: 8 rows × 16B = 128B atom,
-/// `LBO = 128, SBO = 8 * row_bytes`). Uses `%r_cm_t` as scratch.
-pub(super) fn emit_core_matrix_k_major_addr(
-    body: &mut Vec<String>,
-    dst_reg: &str,
-    base_reg: &str,
-    row_reg: &str,
-    col_byte_reg: &str,
-    row_bytes: u32,
-) {
-    body.push(format!("shr.u32 %r_cm_t, {row_reg}, 3;"));
-    body.push(format!("mul.lo.u32 {dst_reg}, %r_cm_t, {};", 8 * row_bytes));
-    body.push(format!("shr.u32 %r_cm_t, {col_byte_reg}, 4;"));
-    body.push("shl.b32 %r_cm_t, %r_cm_t, 7;".into());
-    body.push(format!("add.u32 {dst_reg}, {dst_reg}, %r_cm_t;"));
-    body.push(format!("and.b32 %r_cm_t, {row_reg}, 7;"));
-    body.push("shl.b32 %r_cm_t, %r_cm_t, 4;".into());
-    body.push(format!("add.u32 {dst_reg}, {dst_reg}, %r_cm_t;"));
-    body.push(format!("and.b32 %r_cm_t, {col_byte_reg}, 15;"));
-    body.push(format!("add.u32 {dst_reg}, {dst_reg}, %r_cm_t;"));
-    body.push(format!("add.u32 {dst_reg}, {base_reg}, {dst_reg};"));
-}
-
-
 /// Emits GQA-packed FlashDecoding Split-KV kernel (`[B, Sq, Hq, Dqk]` × `[B/P, Skv, Hkv, Dqk/Dv]` ->
 /// FP32 `partial_o[B*Hq, Sq, splits, Dv]` + `partial_lse[B*Hq, Sq, splits]`).
 pub fn emit_flash_decode_split_kv_ptx(
@@ -124,7 +100,7 @@ pub fn emit_flash_decode_split_kv_ptx(
 }
 
 /// Emission-free ISA plan, launch geometry, and formal launch ABI shared by Stage 4 FlashDecoding
-/// and QSA attention plan-only admission and compile-time PTX emission.
+/// and FlashDecoding plan-only admission and compile-time PTX emission.
 #[derive(Debug, Clone)]
 pub struct PlannedAttentionKernel {
     pub target_sm: TargetSm,
@@ -1402,112 +1378,6 @@ fn build_vec_gqa_decode_kernel(
     }
 }
 
-
-/// `plan` without the stages that no tile can reach through `mask`: a CTA goes over the keys that `rows`
-/// queries in a row attend to, in tiles of `tile` that start at the first of them. `ring_bytes` is the shared
-/// memory that a number of stages takes.
-pub(super) fn within_window(
-    plan: AttentionLaunchPlan,
-    mask: AttentionMask,
-    rows: u32,
-    tile: u64,
-    ring_bytes: impl Fn(u32) -> u32,
-) -> AttentionLaunchPlan {
-    let stages = plan.stages.min(tiles_in_window(mask, rows, tile));
-    let smem_bytes = plan.smem_bytes - (ring_bytes(plan.stages) - ring_bytes(stages));
-    AttentionLaunchPlan { stages, smem_bytes, ..plan }
-}
-
-/// The most tiles of `tile` keys, from the first attended to, that `rows` queries in a row reach through `mask`.
-pub(super) fn tiles_in_window(mask: AttentionMask, rows: u32, tile: u64) -> u32 {
-    match mask {
-        AttentionMask::SlidingWindow { window_size } => {
-            (u64::from(rows) + u64::from(window_size) - 1).div_ceil(tile) as u32
-        }
-        AttentionMask::Full | AttentionMask::Causal => u32::MAX,
-    }
-}
-
-
-/// Shared Table-139 2-row post-mask online softmax + register O rescale + register-resident P
-/// packing reused across both FlashDecoding (`decode.rs`) and Tensor-Core QSA (`qsa.rs`).
-pub(super) fn emit_tc_two_row_post_mask_softmax_and_pack_p(
-    body: &mut Vec<String>,
-    s_groups: u32,
-    o_groups: u32,
-    pv_steps: u32,
-    pack_op: &str,
-    ex2: &str,
-) {
-    for (rmax, mr, al) in [
-        ("%f_rmax0", "%f_m0", "%f_al0"),
-        ("%f_rmax1", "%f_m1", "%f_al1"),
-    ] {
-        for delta in [2u32, 1u32] {
-            body.push(format!("mov.b32 %b_shfl_in, {rmax};"));
-            body.push(format!(
-                "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
-            ));
-            body.push("mov.b32 %f_shfl, %b_shfl_out;".into());
-            body.push(format!("max.f32 {rmax}, {rmax}, %f_shfl;"));
-        }
-        body.push(format!("max.f32 %f_mnew, {mr}, {rmax};"));
-        body.push("setp.eq.f32 %p_allm, %f_mnew, 0fFF800000;".into());
-        body.push(format!("sub.f32 {al}, {mr}, %f_mnew;"));
-        body.push(format!("selp.f32 {al}, 0f00000000, {al}, %p_allm;"));
-        body.push(format!("{ex2} {al}, {al};"));
-        body.push(format!("mov.f32 {mr}, %f_mnew;"));
-    }
-    for g in 0..o_groups {
-        let r0 = g * 4;
-        body.push(format!("mul.f32 %f_o{r0}, %f_o{r0}, %f_al0;"));
-        body.push(format!("mul.f32 %f_o{}, %f_o{}, %f_al0;", r0 + 1, r0 + 1));
-        body.push(format!("mul.f32 %f_o{}, %f_o{}, %f_al1;", r0 + 2, r0 + 2));
-        body.push(format!("mul.f32 %f_o{}, %f_o{}, %f_al1;", r0 + 3, r0 + 3));
-    }
-    body.push("mov.f32 %f_rsum0, 0f00000000;".into());
-    body.push("mov.f32 %f_rsum1, 0f00000000;".into());
-    for g in 0..s_groups {
-        let r0 = g * 4;
-        for (si, mr, rsum) in [
-            (r0, "%f_m0", "%f_rsum0"),
-            (r0 + 1, "%f_m0", "%f_rsum0"),
-            (r0 + 2, "%f_m1", "%f_rsum1"),
-            (r0 + 3, "%f_m1", "%f_rsum1"),
-        ] {
-            body.push(format!("setp.gt.f32 %p_mask, %f_s{si}, 0fFF800000;"));
-            body.push(format!("sub.f32 %f_tmp, %f_s{si}, {mr};"));
-            body.push(format!("{ex2} %f_tmp, %f_tmp;"));
-            body.push(format!("selp.f32 %f_s{si}, %f_tmp, 0f00000000, %p_mask;"));
-            body.push(format!("add.f32 {rsum}, {rsum}, %f_s{si};"));
-        }
-    }
-    for (rsum, lr, al) in [
-        ("%f_rsum0", "%f_l0", "%f_al0"),
-        ("%f_rsum1", "%f_l1", "%f_al1"),
-    ] {
-        for delta in [2u32, 1u32] {
-            body.push(format!("mov.b32 %b_shfl_in, {rsum};"));
-            body.push(format!(
-                "shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff;"
-            ));
-            body.push("mov.b32 %f_shfl, %b_shfl_out;".into());
-            body.push(format!("add.f32 {rsum}, {rsum}, %f_shfl;"));
-        }
-        body.push(format!("fma.rn.f32 {lr}, {lr}, {al}, {rsum};"));
-    }
-    for step in 0..pv_steps {
-        let g0 = step * 2;
-        let g1 = g0 + 1;
-        let p0 = step * 4;
-        body.push(format!("{pack_op} %r_p{p0}, %f_s{}, %f_s{};", g0 * 4 + 1, g0 * 4));
-        body.push(format!("{pack_op} %r_p{}, %f_s{}, %f_s{};", p0 + 1, g0 * 4 + 3, g0 * 4 + 2));
-        body.push(format!("{pack_op} %r_p{}, %f_s{}, %f_s{};", p0 + 2, g1 * 4 + 1, g1 * 4));
-        body.push(format!("{pack_op} %r_p{}, %f_s{}, %f_s{};", p0 + 3, g1 * 4 + 3, g1 * 4 + 2));
-    }
-}
-
-
 /// A merge of a split decode's partials (`[BH, Sq, splits, Dv]` `f32`, each normalized with its LSE `[BH, Sq, splits]`,
 /// by powers of 2 as every statistic of Rime's) into the output (`[BH, Sq, Dv]` in `io_dtype`) and its LSE (`[BH, Sq]`),
 /// each row's sink (`f32 [Hq]`, or `[B, Sq, Hq]`) and carried state (peak and total `[B, Hq, Sq]`, values
@@ -1976,11 +1846,6 @@ pub fn emit_decode_merge_ptx_with_facts(
 mod plan_only_tests {
     use super::*;
     use crate::codegen::ir::MmaDType;
-    use crate::codegen::attention::qsa::{
-        QsaAttentionSpec, emit_qsa_attention_bwd_ptx_with_facts,
-        emit_qsa_attention_fwd_ptx_with_facts, plan_qsa_attention_bwd_with_facts,
-        plan_qsa_attention_fwd_with_facts,
-    };
 
     fn assert_planned_attention_matches_emitted(
         label: &str,
@@ -2006,7 +1871,7 @@ mod plan_only_tests {
     }
 
     #[test]
-    fn planned_decode_and_qsa_match_emitted_and_honor_facts() {
+    fn planned_decode_matches_emitted_and_honors_facts() {
         let sm = TargetSm::Sm100a;
         let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
         let other_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
@@ -2102,49 +1967,9 @@ mod plan_only_tests {
             &emit_decode_merge_ptx_with_facts(merge_spec, facts).unwrap(),
         );
 
-        let qsa_fwd_spec = QsaAttentionSpec {
-            target_sm: sm,
-            io_dtype: ReductionIoDType::Bf16,
-            req: AttentionPlanRequest {
-                kind: AttentionScheduleKind::QsaForward,
-                seq_q: 64,
-                seq_kv: 64,
-                num_q_heads: 4,
-                num_kv_heads: 2,
-                has_doc_ids: true,
-                requested_splits: 0,
-                ..base_req
-            },
-        };
-        let qsa_fwd_plan = plan_qsa_attention_fwd_with_facts(qsa_fwd_spec, facts).unwrap();
-        let qsa_fwd_emit = emit_qsa_attention_fwd_ptx_with_facts(qsa_fwd_spec, facts).unwrap();
-        assert_planned_attention_matches_emitted("qsa_fwd", &qsa_fwd_plan, &qsa_fwd_emit);
-        assert!(plan_qsa_attention_fwd_with_facts(qsa_fwd_spec, other_facts).is_err());
-
-        let qsa_bwd_spec = QsaAttentionSpec {
-            req: AttentionPlanRequest {
-                kind: AttentionScheduleKind::QsaBackward,
-                ..qsa_fwd_spec.req
-            },
-            ..qsa_fwd_spec
-        };
-        let qsa_bwd_plan = plan_qsa_attention_bwd_with_facts(qsa_bwd_spec, facts).unwrap();
-        let qsa_bwd_emit = emit_qsa_attention_bwd_ptx_with_facts(qsa_bwd_spec, facts).unwrap();
-        assert_planned_attention_matches_emitted("qsa_bwd", &qsa_bwd_plan, &qsa_bwd_emit);
-        assert!(plan_qsa_attention_bwd_with_facts(qsa_bwd_spec, other_facts).is_err());
-
-        let mut narrow_facts = facts;
-        narrow_facts.max_smem_bytes = qsa_fwd_plan.formal_abi.smem_bytes.saturating_sub(16);
-        if let Ok(narrow_plan) = plan_qsa_attention_fwd_with_facts(qsa_fwd_spec, narrow_facts) {
-            let narrow_emit =
-                emit_qsa_attention_fwd_ptx_with_facts(qsa_fwd_spec, narrow_facts).unwrap();
-            assert!(narrow_plan.formal_abi.smem_bytes <= narrow_facts.max_smem_bytes);
-            assert_planned_attention_matches_emitted("qsa_fwd_narrow", &narrow_plan, &narrow_emit);
-        }
-
         let mut tiny_facts = facts;
         tiny_facts.max_smem_bytes = 256;
-        assert!(plan_qsa_attention_fwd_with_facts(qsa_fwd_spec, tiny_facts).is_err());
-        assert!(emit_qsa_attention_fwd_ptx_with_facts(qsa_fwd_spec, tiny_facts).is_err());
+        assert!(plan_flash_decode_split_kv_with_facts(split_spec, tiny_facts).is_err());
+        assert!(emit_flash_decode_split_kv_ptx_with_facts(split_spec, tiny_facts).is_err());
     }
 }

@@ -1533,7 +1533,8 @@ fn resolve_ret_dim_provenance(
         DimConstraint::AnyPos
         | DimConstraint::MultipleOf(_)
         | DimConstraint::LogicalMultipleOf(_)
-        | DimConstraint::AtLeast(_) => None,
+        | DimConstraint::AtLeast(_)
+        | DimConstraint::AtLeastMultipleOf { .. } => None,
     }
 }
 
