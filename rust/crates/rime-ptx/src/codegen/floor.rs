@@ -1,9 +1,9 @@
 //! The floor a launch's own work puts under its time (row 20063's gate).
 //!
 //! nvgpu-lean's `NV.Bounds.launchBound` charges a launch's work (`protocol::emitted_work`, its `NV.Bounds.Work`) the
-//! part's capacities: the L2 slices for the distinct bytes it reads and writes, the SMs' data stages for its shared
-//! bytes, their TMA units for the bytes tensor copies read, the tensor cores for its multiply-adds. Its per-SM
-//! resources are here every SM's, which only weakens the bound where a launch has fewer CTAs than the part SMs.
+//! part's capacities: the L2 slices for the distinct bytes it reads and writes, and the active SMs (`min(sms, ctas)`)
+//! for its shared bytes, TMA units, and tensor cores so per-SM work bounds and `LOADS_IN_FLIGHT` compare on the same
+//! active SM count.
 //!
 //! Beside those, Little's law for its plain global loads: each sector a plain load is the first of the launch to read
 //! leaves an L2 slice for its SM, no sooner than the part's nearest L2 hit, while its warp holds it in flight; an SM
@@ -36,7 +36,11 @@ pub struct LaunchShape {
 pub fn emitted_floor(sm: TargetSm, work: &EmittedWork, shape: LaunchShape) -> Result<Bound, String> {
     let sku = sku_of(sm).ok_or_else(|| format!("{sm:?} has no catalog part"))?;
     let facts = pinned_facts_for(sku).ok_or_else(|| format!("{sku} has no nvgpu-lean facts"))?;
-    let bounds = SkuBounds::from_facts(facts).map_err(|e| format!("{sku}: {e:?}"))?;
+    let sms = facts.sms.map(|sms| u64::from(sms.get())).ok_or_else(|| format!("{sku} has no SM count"))?;
+    let active_sms = sms.min(shape.ctas.max(1));
+    let mut active_facts = facts.clone();
+    active_facts.sms = std::num::NonZeroU32::new(active_sms as u32);
+    let bounds = SkuBounds::from_facts(&active_facts).map_err(|e| format!("{sku}: {e:?}"))?;
     let macs = |bits: u32| u128::from(work.macs.get(&bits).copied().unwrap_or(0));
     let demands = WorkloadDemands {
         l2_bytes: u128::from(work.read_bytes + work.write_bytes),
@@ -49,7 +53,6 @@ pub fn emitted_floor(sm: TargetSm, work: &EmittedWork, shape: LaunchShape) -> Re
     };
     let mut bound = bounds.roofline_bound("emitted", &demands).map_err(|e| format!("{sku}: {e:?}"))?;
     if work.load_sectors > 0 {
-        let sms = facts.sms.map(|sms| u64::from(sms.get())).ok_or_else(|| format!("{sku} has no SM count"))?;
         let latency = facts.l2_near_hit_latency.ok_or_else(|| format!("{sku} has no L2 hit latency"))?;
         let resident = resident_ctas(facts, shape).map_err(|missing| format!("{sku} has no {missing}"))?;
         let in_flight = u128::from(resident) * u128::from(work.load_sectors_in_flight);
@@ -57,7 +60,7 @@ pub fn emitted_floor(sm: TargetSm, work: &EmittedWork, shape: LaunchShape) -> Re
         bound.terms.push(BoundTerm {
             resource: LOADS_IN_FLIGHT.into(),
             unit: "32-byte sectors".into(),
-            demand: Demand::Rate(Capacity { instances: sms.min(shape.ctas).into(), rate }, work.load_sectors.into()),
+            demand: Demand::Rate(Capacity { instances: active_sms.into(), rate }, work.load_sectors.into()),
         });
     }
     Ok(bound)

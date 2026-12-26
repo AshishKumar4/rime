@@ -2502,14 +2502,16 @@ mod tests {
         }
     }
 
-    /// TMA reads Hopper's tile of `dQ` (`bwd::reduces_dq`) out of the stage the step has done with until thread 0, which
-    /// sent it, waits for the reads, before the ring loads the stage again or the CTA ends.
+    /// TMA reads Hopper's tile of `dQ` (`bwd::reduces_dq`) out of its staging buffer until the elected lane waits for
+    /// the reads, before the next tile overwrites the buffer (or the ring reloads its stage) and before the CTA ends.
     #[test]
     fn a_tile_of_dq_is_read_before_its_stage_is_loaded_again_or_the_cta_ends() {
         const IS_READ: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::BulkWait { read: true, .. });
         let (_, generated) = backward_of(TargetSm::Sm90a);
         assert_eq!(audit(&generated, TargetSm::Sm90a, |_| {}).map(|_| ()), Ok(()));
-        let ended = audit(&generated, TargetSm::Sm90a, |s| drop_first(s, IS_READ)).expect_err("ended during a read");
+        let overwritten = audit(&generated, TargetSm::Sm90a, |s| drop_first(s, IS_READ)).expect_err("overwrote during a read");
+        assert!(overwritten.contains("cp.reduce.async.bulk.tensor") || overwritten.contains("bulk copies"), "{overwritten}");
+        let ended = audit(&generated, TargetSm::Sm90a, |s| drop_last(s, IS_READ)).expect_err("ended during a read");
         assert!(ended.contains("bulk copies"), "{ended}");
     }
 
