@@ -796,8 +796,22 @@ fn backward_attention_work_with_grid(
     let (head_cols, value_cols) = (f64::from(plan.head_dim), f64::from(plan.value_dim));
     let element = f64::from(req.dtype.element_bits()) / 8.0;
     let grad_elem = if req.split_grads { 4.0 } else { element };
+    let split_ctas = if !walks_keys
+        && plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+        && crate::codegen::attention::plan::splits_key_tile(
+            plan.block_kv,
+            plan.head_dim,
+            plan.value_dim,
+            makes.key_grads,
+        )
+    {
+        2.0
+    } else {
+        1.0
+    };
     // Contraction widths per (block_q * block_kv) tile: S (D) + dP (Dv) + dV (Dv) + dK (D) + dQ (D).
-    let score_widths = head_cols + value_cols * if req.split_grads { 2.0 } else { 1.0 };
+    // When Blackwell splits a key tile across 2 CTAs (one for dV, one for dK+dQ), both CTAs run S, dP, and softmax.
+    let score_widths = split_ctas * (head_cols + value_cols * if req.split_grads { 2.0 } else { 1.0 });
     let key_widths = if makes.key_grads {
         head_cols + value_cols * if req.split_grads { 2.0 } else { 1.0 }
     } else {
@@ -810,7 +824,7 @@ fn backward_attention_work_with_grid(
     };
     let total_widths = score_widths + key_widths + dq_widths;
     let mut work = products_of(req.dtype, 2.0 * walked * block_q * block_kv * total_widths * active_heads)?;
-    let scores = walked * block_q * block_kv * active_heads;
+    let scores = split_ctas * walked * block_q * block_kv * active_heads;
     let stage_bytes = if walks_keys {
         block_kv * (head_cols + value_cols) * element
     } else {
@@ -836,8 +850,8 @@ fn backward_attention_work_with_grid(
     work.operations = 7.0 * scores;
     work.conversions = 2.0 * scores;
     work.device_bytes = kv_bytes + q_bytes + dk_dv_writes + dq_writes + 2.0 * f64::from(req.seq_q) * q_heads * 4.0;
-    work.l2_bytes = walked * stage_bytes * active_heads
-        + if walks_keys { q_bytes } else { kv_bytes }
+    work.l2_bytes = split_ctas * walked * stage_bytes * active_heads
+        + if walks_keys { q_bytes } else { split_ctas * kv_bytes }
         + dk_dv_writes
         + dq_writes;
     let p_stage_bytes = if walks_keys {
@@ -855,8 +869,8 @@ fn backward_attention_work_with_grid(
         ),
         _ => 1,
     });
-    work.shared_bytes = walked * (stage_bytes + p_stage_bytes + consumers * stage_bytes) * active_heads
-        + if walks_keys { q_bytes } else { kv_bytes };
+    work.shared_bytes = split_ctas * walked * (stage_bytes + p_stage_bytes + consumers * stage_bytes) * active_heads
+        + if walks_keys { q_bytes } else { split_ctas * kv_bytes };
     work.kernels = 1.0;
     let mmas_per_step = 2.0
         + if makes.key_grads { 2.0 } else { 0.0 }
@@ -942,17 +956,27 @@ fn attention_launch_geometry_with_grid(
     Some((work, (programs, resident, plan.threads_per_block, plan.smem_bytes)))
 }
 
-/// Predicted seconds of a prefill forward launch of `plan`, which `facts`' planner derived for `req`. `None` for the other
-/// kinds, which `attention_work` does not describe.
+/// Predicted seconds of a prefill forward or backward launch of `plan` with explicit `grid_z = (q_heads, kv_heads)`.
+pub fn attention_plan_seconds_with_grid(
+    req: &AttentionPlanRequest,
+    plan: &AttentionLaunchPlan,
+    grid_z: (u32, u32),
+    facts: &NvidiaTargetFacts,
+) -> Result<Option<f64>, AttentionPlanError> {
+    let Some((work, launch)) = attention_launch_geometry_with_grid(req, plan, grid_z, facts) else {
+        return Ok(None);
+    };
+    quoted(facts, "attention", work, launch).map(Some).map_err(AttentionPlanError::Legalize)
+}
+
+/// Predicted seconds of a prefill forward or backward launch of `plan`, which `facts`' planner derived for `req`.
+/// `None` for the other kinds, which `attention_work` does not describe.
 pub fn attention_plan_seconds(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
-    let Some((work, launch)) = attention_launch_geometry_with_grid(req, plan, (1, 1), facts) else {
-        return Ok(None);
-    };
-    quoted(facts, "attention", work, launch).map(Some).map_err(AttentionPlanError::Legalize)
+    attention_plan_seconds_with_grid(req, plan, (1, 1), facts)
 }
 
 /// Within-group candidate rank key (lower is better) for a prefill forward launch of `plan`.

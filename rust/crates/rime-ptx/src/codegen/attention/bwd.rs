@@ -51,7 +51,10 @@ const LN2_F32_HEX: &str = "0f3F317218";
 /// one place of `dQ` meet in no order, and one that turns `dQ` back by its rotations, which takes `dQ` whole; a delta call
 /// makes `D` alone.
 pub fn two_passes(surface: &AttentionSurface) -> bool {
-    !surface.delta && (surface.deterministic || surface.rope_pullback.is_some_and(|back| back.query))
+    !surface.delta
+        && (surface.deterministic
+            || surface.separate_dq
+            || surface.rope_pullback.is_some_and(|back| back.query))
 }
 
 /// Whether a walk of the queries adds each tile's part into `dQ` (`ptr_dq`): a backward's of one pass (`two_passes`),

@@ -17,7 +17,7 @@ use rime_ptx::codegen::attention::{
     validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
-use rime_ptx::codegen::cost::cheapest_attention_request_with_admit;
+use rime_ptx::codegen::cost::{attention_plan_seconds_with_grid, cheapest_attention_request_with_admit};
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts, isa_family_for};
@@ -219,6 +219,7 @@ fn parse_attention_surface(
         highest,
         // The output gradient's operand states it, read beside the call's shape.
         split_grads: false,
+        separate_dq: false,
     };
     Ok(Ok(ParsedSurface { surface, bias, fill }))
 }
@@ -445,9 +446,23 @@ impl GatheredBias {
         ScratchZeroRegion { scratch_index: 0, offset_bytes: 0, size_bytes: self.bytes }
     }
 
-    /// Every operand of the call but the gradient's zeros, which the passes take.
-    fn pass_operands(&self, operands: usize) -> Vec<u32> {
-        (0..operands as u32).filter(|operand| *operand != self.operand).collect()
+    /// The composite operand indices forwarded to each pass of a two-pass backward: omits the caller's
+    /// unused `dQ_zeros` operand when `separate_dq` was cost-selected on a one-pass signature, and omits
+    /// `gathered.operand` when bias gradients are gathered through scratch.
+    fn pass_operand_indices(
+        spec: &AttentionCodegenSpec,
+        total_operands: usize,
+        gathered: Option<&GatheredBias>,
+    ) -> Vec<u32> {
+        let caller_two_passes = !spec.surface.delta
+            && (spec.surface.deterministic || spec.surface.rope_pullback.is_some_and(|back| back.query));
+        let unused_dq_zeros = (spec.surface.separate_dq && !caller_two_passes).then(|| {
+            (2 + usize::from(!spec.surface.values_in_key) + usize::from(spec.surface.gate.is_some()) + 4) as u32
+        });
+        let gathered_op = gathered.map(|g| g.operand);
+        (0..total_operands as u32)
+            .filter(|op| Some(*op) != unused_dq_zeros && Some(*op) != gathered_op)
+            .collect()
     }
 
     /// The sum's aliases of its result to its operand, as the call's.
@@ -870,6 +885,7 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurfac
         deterministic: false,
         highest: false,
         split_grads: false,
+        separate_dq: false,
     }, extended))
 }
 
@@ -931,6 +947,8 @@ pub enum Stage4FamilyPlan {
         kv_splits: u32,
         /// The query heads a tile packs (`AttentionCodegenSpec::packed_heads`).
         packed_heads: u32,
+        /// Independent `(block_q, block_kv, stages)` for Pass 0 (`BackwardDq`) of a two-pass backward.
+        dq_tile: Option<(u32, u32, u32)>,
     },
     Recurrence {
         target_sm: TargetSm,
@@ -1141,23 +1159,43 @@ impl Stage4FamilyPlan {
         let spec = self
             .attention_spec(encoded_plan)
             .ok_or_else(|| EmitError::Internal("Stage4FamilyPlan::Attention spec missing".into()))?;
+        let dq_tile = match *self {
+            Self::Attention { dq_tile, .. } => dq_tile,
+            _ => None,
+        };
         let keys = !spec.surface.dq_only;
         let bias = bias_results(&spec);
-        let queries = (1..=spec.stages)
-            .rev()
-            .map(|stages| AttentionCodegenSpec {
+        let dq_surface = AttentionSurface { dq_only: false, ..spec.surface };
+        let queries = if let Some((dq_bq, dq_bkv, dq_st)) = dq_tile {
+            let q_spec = AttentionCodegenSpec {
                 symbol: format!("{}_dq", spec.symbol),
                 direction: AttentionDirection::BackwardDq,
-                stages,
+                block_q: dq_bq,
+                block_kv: dq_bkv,
+                stages: dq_st,
+                surface: dq_surface,
                 ..spec.clone()
-            })
-            .find(|queries| plan_attention_with_facts(queries, facts).is_ok())
-            .ok_or_else(|| {
-                EmitError::Plan(format!(
-                    "the pass of the queries' gradient holds no stage of {} keys beside {} queries",
-                    spec.block_kv, spec.block_q
-                ))
-            })?;
+            };
+            plan_attention_with_facts(&q_spec, facts).map_err(emit_reason)?;
+            q_spec
+        } else {
+            (1..=spec.stages)
+                .rev()
+                .map(|stages| AttentionCodegenSpec {
+                    symbol: format!("{}_dq", spec.symbol),
+                    direction: AttentionDirection::BackwardDq,
+                    stages,
+                    surface: dq_surface,
+                    ..spec.clone()
+                })
+                .find(|queries| plan_attention_with_facts(queries, facts).is_ok())
+                .ok_or_else(|| {
+                    EmitError::Plan(format!(
+                        "the pass of the queries' gradient holds no stage of {} keys beside {} queries",
+                        spec.block_kv, spec.block_q
+                    ))
+                })?
+        };
         let mut passes = vec![(queries, std::iter::once(0).chain(bias.clone()).collect())];
         if keys {
             passes.push((spec, [1, 2].into_iter().chain(bias).collect()));
@@ -1321,6 +1359,7 @@ impl Stage4FamilyPlan {
                 surface,
                 kv_splits,
                 packed_heads,
+                dq_tile,
                 ..
             } => {
                 out.push(2);
@@ -1337,7 +1376,9 @@ impl Stage4FamilyPlan {
                 let flags: u8 = u8::from(allow_nonportable_cluster)
                     | (u8::from(uses_cta_group_2) << 1)
                     | (u8::from(uses_pdl) << 2)
-                    | (u8::from(softcap) << 3);
+                    | (u8::from(softcap) << 3)
+                    | (u8::from(surface.separate_dq) << 4)
+                    | (u8::from(dq_tile.is_some()) << 5);
                 out.push(flags);
                 push_u32(&mut out, block_q);
                 push_u32(&mut out, block_kv);
@@ -1358,6 +1399,11 @@ impl Stage4FamilyPlan {
                 }
                 if extended {
                     encode_attention_extensions(&mut out, &surface, kv_splits, packed_heads);
+                }
+                if let Some((dq_bq, dq_bkv, dq_st)) = dq_tile {
+                    push_u32(&mut out, dq_bq);
+                    push_u32(&mut out, dq_bkv);
+                    push_u32(&mut out, dq_st);
                 }
             }
             Self::Recurrence {
@@ -1452,8 +1498,15 @@ impl Stage4FamilyPlan {
                 let mask_tag = cur.read_u8()?;
                 let swizzle = swizzle_from_u8(cur.read_u8()?)?;
                 let flags = cur.read_u8()?;
-                if (flags >> 4) != 0 {
+                if (flags >> 6) != 0 {
                     return Err(XlaError::Wire(format!("unknown Attention flags {flags:#x}")));
+                }
+                let separate_dq = (flags & (1 << 4)) != 0;
+                let has_dq_tile = (flags & (1 << 5)) != 0;
+                if separate_dq && (direction != AttentionDirection::BackwardDkvDq || delta) {
+                    return Err(XlaError::Wire(
+                        "Attention separate_dq is only valid on non-delta BackwardDkvDq plans".into(),
+                    ));
                 }
                 let block_q = cur.read_u32()?;
                 let block_kv = cur.read_u32()?;
@@ -1482,6 +1535,21 @@ impl Stage4FamilyPlan {
                 }
                 let (kv_splits, packed_heads) =
                     if extended { decode_attention_extensions(&mut cur, &mut surface)? } else { (1, 1) };
+                surface.separate_dq = separate_dq;
+                let dq_tile = if has_dq_tile {
+                    if direction != AttentionDirection::BackwardDkvDq || !two_passes(&surface) {
+                        return Err(XlaError::Wire(
+                            "Attention dq_tile is only valid on two-pass BackwardDkvDq plans".into(),
+                        ));
+                    }
+                    let (dq_bq, dq_bkv, dq_st) = (cur.read_u32()?, cur.read_u32()?, cur.read_u32()?);
+                    if dq_bq == 0 || dq_bkv == 0 || dq_st == 0 {
+                        return Err(XlaError::Wire("Attention dq_tile extents must be positive".into()));
+                    }
+                    Some((dq_bq, dq_bkv, dq_st))
+                } else {
+                    None
+                };
                 Self::Attention {
                     target_sm,
                     direction,
@@ -1505,6 +1573,7 @@ impl Stage4FamilyPlan {
                     fill_bits,
                     kv_splits,
                     packed_heads,
+                    dq_tile,
                 }
             }
             3 => {
@@ -1720,6 +1789,8 @@ fn build_family_plan(
                 )));
             };
 
+            let mut surface = surface;
+            let mut dq_tile: Option<(u32, u32, u32)> = None;
             let (block_q, block_kv, stages, swizzle) = if cluster_ctas == 1 && !uses_cta_group_2 {
                 if let (Some(sw), false) = (
                     req_swizzle,
@@ -1746,65 +1817,47 @@ fn build_family_plan(
                     if surface.layout == AttentionLayout::Bshd && heads > CUDA_MAX_GRID_YZ {
                         return Ok(Err(format!("rime.attention {heads} heads exceed the grid's {CUDA_MAX_GRID_YZ}")));
                     }
-                    // A backward makes what its surface asks (the queries' gradient alone, or a delta call's `D` by either form).
-                    let makes = match direction {
-                        AttentionDirection::Forward => GRADIENTS_MADE,
-                        AttentionDirection::BackwardDkvDq => BackwardMakes {
-                            key_grads: !surface.dq_only,
-                            query_grads: !surface.delta,
-                            delta_of_output: surface.delta && !surface.delta_products,
-                            adds_query_grads: !surface.delta && !two_passes(&surface),
-                            ordered_band: surface.orders_band_grads(),
-                        },
-                        AttentionDirection::BackwardDq => BackwardMakes {
-                            key_grads: false,
-                            query_grads: true,
-                            delta_of_output: false,
-                            adds_query_grads: false,
-                            ordered_band: false,
-                        },
+                    let make_plan_req = |pass_dir: AttentionDirection, pass_surface: AttentionSurface, pass_makes: BackwardMakes, pinned: bool| {
+                        AttentionPlanRequest {
+                            kind: match pass_dir {
+                                AttentionDirection::Forward => AttentionScheduleKind::PrefillForward,
+                                AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq => {
+                                    AttentionScheduleKind::PrefillBackward
+                                }
+                            },
+                            dtype,
+                            batch: plan_batch,
+                            seq_q,
+                            seq_kv,
+                            num_q_heads: plan_q_heads,
+                            num_kv_heads: 1,
+                            head_dim,
+                            value_dim,
+                            page_size: 0,
+                            mask: walk_mask,
+                            softcap,
+                            has_sinks: false,
+                            has_doc_ids: false,
+                            accurate: pass_surface.accurate,
+                            uses_pdl,
+                            requested_block_q: if pinned { req_block_q } else { 0 },
+                            requested_block_kv: if pinned { req_block_kv } else { 0 },
+                            requested_stages: if pinned { req_stages } else { 0 },
+                            requested_splits: 1,
+                            keeps_probabilities: pass_surface.keeps_probabilities(),
+                            staged_key_bytes: pass_surface.staged_key_bytes(head_dim, value_dim),
+                            values_in_key: pass_surface.values_in_key,
+                            makes: pass_makes,
+                            split_grads: pass_surface.split_grads,
+                        }
                     };
-                    let plan_req = AttentionPlanRequest {
-                        kind: match direction {
-                            AttentionDirection::Forward => AttentionScheduleKind::PrefillForward,
-                            AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq => {
-                                AttentionScheduleKind::PrefillBackward
-                            }
-                        },
-                        dtype,
-                        batch: plan_batch,
-                        seq_q,
-                        seq_kv,
-                        num_q_heads: plan_q_heads,
-                        num_kv_heads: 1,
-                        head_dim,
-                        value_dim,
-                        page_size: 0,
-                        mask: walk_mask,
-                        softcap,
-                        has_sinks: false,
-                        has_doc_ids: false,
-                        accurate: surface.accurate,
-                        uses_pdl,
-                        requested_block_q: req_block_q,
-                        requested_block_kv: req_block_kv,
-                        requested_stages: req_stages,
-                        requested_splits: 1,
-                        keeps_probabilities: surface.keeps_probabilities(),
-                        staged_key_bytes: surface.staged_key_bytes(head_dim, value_dim),
-                        values_in_key: surface.values_in_key,
-                        makes,
-                        split_grads: surface.split_grads,
-                    };
-                    let (_, derived) = match cheapest_attention_request_with_admit(
-                        plan_req,
-                        grid_z,
-                        &facts,
-                        |plan| {
+                    let rank_pass = |pass_dir: AttentionDirection, pass_surface: AttentionSurface, pass_makes: BackwardMakes, pinned: bool| {
+                        let pass_req = make_plan_req(pass_dir, pass_surface, pass_makes, pinned);
+                        cheapest_attention_request_with_admit(pass_req, grid_z, &facts, |plan| {
                             let spec = AttentionCodegenSpec {
                                 symbol: "rime_attn_admit".into(),
                                 target_sm,
-                                direction,
+                                direction: pass_dir,
                                 dtype,
                                 block_q: plan.block_q,
                                 block_kv: plan.block_kv,
@@ -1819,13 +1872,42 @@ fn build_family_plan(
                                 softcap,
                                 gqa_ratio,
                                 swizzle: req_swizzle.unwrap_or(plan.swizzle),
-                                surface,
+                                surface: pass_surface,
                                 kv_splits: 1,
                                 packed_heads: 1,
                             };
                             plan_attention_with_facts(&spec, facts).map(|_| ())
+                        })
+                    };
+                    let stationary_dq_makes = BackwardMakes {
+                        key_grads: false,
+                        query_grads: true,
+                        delta_of_output: false,
+                        adds_query_grads: false,
+                        ordered_band: false,
+                    };
+                    // A backward makes what its surface asks (the queries' gradient alone, or a delta call's `D` by either form).
+                    let makes = match direction {
+                        AttentionDirection::Forward => GRADIENTS_MADE,
+                        AttentionDirection::BackwardDkvDq => BackwardMakes {
+                            key_grads: !surface.dq_only,
+                            query_grads: !surface.delta,
+                            delta_of_output: surface.delta && !surface.delta_products,
+                            adds_query_grads: !surface.delta && !two_passes(&surface),
+                            ordered_band: surface.orders_band_grads(),
                         },
-                    ) {
+                        AttentionDirection::BackwardDq => stationary_dq_makes,
+                    };
+                    let can_compete_two_pass = direction == AttentionDirection::BackwardDkvDq
+                        && !surface.delta
+                        && !two_passes(&surface)
+                        && req_block_q == 0
+                        && req_block_kv == 0
+                        && req_stages == 0
+                        && !(surface.dq_only
+                            && surface.bias_grads
+                            && surface.bias != Some(Bias::Separable));
+                    let (chosen_req, derived) = match rank_pass(direction, surface, makes, true) {
                         Ok(p) => p,
                         Err(EmitError::Plan(err)) => {
                             return Ok(Err(format!(
@@ -1836,11 +1918,69 @@ fn build_family_plan(
                             return Err(emission_failure(COMPOSITE_ATTENTION, emit_reason(internal)));
                         }
                     };
+                    // R10: compare actual admitted one-pass atomic backward vs admitted stationary-dQ two-pass
+                    // schedule on CM02 (and rank Pass 0 BackwardDq independently on caller-requested two-pass).
+                    let mut final_plan = derived;
+                    if can_compete_two_pass {
+                        let surface_two = AttentionSurface { separate_dq: true, ..surface };
+                        let surface_dq = AttentionSurface { dq_only: false, ..surface_two };
+                        let t_one = attention_plan_seconds_with_grid(&chosen_req, &derived, grid_z, &facts)
+                            .ok()
+                            .flatten();
+                        let dq_cand = rank_pass(AttentionDirection::BackwardDq, surface_dq, stationary_dq_makes, false).ok();
+                        let dkv_cand = if surface.dq_only {
+                            None
+                        } else {
+                            let dkv_makes = BackwardMakes { adds_query_grads: false, ..makes };
+                            rank_pass(AttentionDirection::BackwardDkvDq, surface_two, dkv_makes, false).ok()
+                        };
+                        if let (Some(t_one), Some((req_dq, plan_dq))) = (t_one, dq_cand) {
+                            let t_dq = attention_plan_seconds_with_grid(&req_dq, &plan_dq, grid_z, &facts)
+                                .ok()
+                                .flatten();
+                            let t_dkv = match &dkv_cand {
+                                Some((req_dkv, plan_dkv)) => {
+                                    attention_plan_seconds_with_grid(req_dkv, plan_dkv, grid_z, &facts)
+                                        .ok()
+                                        .flatten()
+                                }
+                                None if surface.dq_only => Some(0.0),
+                                None => None,
+                            };
+                            if let (Some(t_dq), Some(t_dkv)) = (t_dq, t_dkv)
+                                && t_dq + t_dkv < t_one
+                            {
+                                surface = surface_two;
+                                if let Some((_, plan_dkv)) = dkv_cand {
+                                    dq_tile = Some((plan_dq.block_q, plan_dq.block_kv, plan_dq.stages));
+                                    final_plan = plan_dkv;
+                                } else {
+                                    final_plan = plan_dq;
+                                }
+                            }
+                        }
+                    } else if direction == AttentionDirection::BackwardDkvDq
+                        && two_passes(&surface)
+                        && req_block_q == 0
+                        && req_block_kv == 0
+                        && req_stages == 0
+                    {
+                        let surface_dq = AttentionSurface { dq_only: false, ..surface };
+                        if let Ok((_, plan_dq)) =
+                            rank_pass(AttentionDirection::BackwardDq, surface_dq, stationary_dq_makes, false)
+                        {
+                            if surface.dq_only {
+                                final_plan = plan_dq;
+                            } else {
+                                dq_tile = Some((plan_dq.block_q, plan_dq.block_kv, plan_dq.stages));
+                            }
+                        }
+                    }
                     (
-                        derived.block_q,
-                        derived.block_kv,
-                        derived.stages,
-                        req_swizzle.unwrap_or(derived.swizzle),
+                        final_plan.block_q,
+                        final_plan.block_kv,
+                        final_plan.stages,
+                        req_swizzle.unwrap_or(final_plan.swizzle),
                     )
                 }
             } else {
@@ -2005,6 +2145,7 @@ fn build_family_plan(
                 fill_bits,
                 kv_splits: 1,
                 packed_heads: 1,
+                dq_tile,
             }));
         }
         name @ (crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT
@@ -2368,6 +2509,7 @@ fn decode_on_forward(
         fill_bits: None,
         kv_splits: plan.kv_splits,
         packed_heads: plan.gqa_group_tile,
+        dq_tile: None,
     }))
 }
 
@@ -2651,16 +2793,20 @@ fn plan_stage4_family_composite_inner(
             }
             Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
         };
-        let operands: Vec<u32> = match &gathered {
-            Some(gathered) => gathered.pass_operands(req.operands.len()),
-            None => (0..req.operands.len() as u32).collect(),
-        };
+        let spec = plan
+            .attention_spec(&backend_config)
+            .ok_or_else(|| EmitError::Internal("Stage4FamilyPlan::Attention spec missing".into()))
+            .map_err(|err| emission_failure(plan.composite_name(), err))?;
+        let operands = GatheredBias::pass_operand_indices(&spec, req.operands.len(), gathered.as_ref());
         let free_scalars: Vec<KernelParamBinding> = scalar_f32_bits.iter().map(|&bits| KernelParamBinding::ScalarF32Bits(bits)).collect();
-        // Each pass's required aliases (the bias's gradients' zeros), as the call's results take them, once.
+        // Each pass's required aliases (the bias's gradients' zeros), remapped to the composite's operand & result indices.
         let mut aliases: Vec<OutputAlias> = Vec::new();
         for (kernel, results) in &planned {
             for alias in required_output_aliases(&kernel.formal_abi) {
-                let alias = OutputAlias { result_index: results[alias.result_index as usize], ..alias };
+                let alias = OutputAlias {
+                    result_index: results[alias.result_index as usize],
+                    operand_index: operands[alias.operand_index as usize],
+                };
                 if !aliases.contains(&alias) {
                     aliases.push(alias);
                 }
@@ -2745,10 +2891,11 @@ pub fn compile_stage4_family_kernel(
         let (passes, gathered) = plan
             .attention_launches(&req.backend_config, facts, &req.operands)
             .map_err(|err| emission_failure(plan.composite_name(), err))?;
-        let operands: Vec<u32> = match &gathered {
-            Some(gathered) => gathered.pass_operands(req.operands.len()),
-            None => (0..req.operands.len() as u32).collect(),
-        };
+        let spec = plan
+            .attention_spec(&req.backend_config)
+            .ok_or_else(|| EmitError::Internal("Stage4FamilyPlan::Attention spec missing".into()))
+            .map_err(|err| emission_failure(plan.composite_name(), err))?;
+        let operands = GatheredBias::pass_operand_indices(&spec, req.operands.len(), gathered.as_ref());
         let scratch_bindings: Vec<(u32, u64)> = gathered.iter().map(|_| (0, 0)).collect();
         let mut launches = passes
             .into_iter()
@@ -2869,6 +3016,7 @@ mod tests {
                     fill_bits: None,
                     kv_splits: 2,
                     packed_heads: 8,
+                    dq_tile: None,
                 };
                 assert_eq!(Stage4FamilyPlan::decode(&plan.encode()).unwrap(), plan, "{kind:?} {scales:?}");
             }
@@ -4463,5 +4611,153 @@ mod tests {
             .expect("d256 split_grads compile");
             assert_eq!(compiled.launches.len(), 2, "two-pass RoPE backward emits dKV + dQ launches");
         }
+    }
+
+    /// R10: CM02 compares the actual admitted one-pass atomic backward against the admitted stationary-`dQ`
+    /// schedule and propagates the chosen ownership (`separate_dq` + independent `dq_tile`) through wire encoding,
+    /// ABI operand projection, output aliases, and compilation.
+    #[test]
+    fn stage4_attention_bwd_r10_cost_selected_separate_dq_plans_and_compiles() {
+        let h100 = target(9, 0, true, 232_448, 132);
+        let b200 = target(10, 0, true, 232_448, 148);
+
+        // 1. Ordinary `grads="dq"` (dq_only) backward on H100 & B200: stationary BackwardDq matches FLOPs while
+        //    eliminating global dQ atomic reductions, so CM02 selects `separate_dq = true` (1 launch, 0 aliases,
+        //    dropping the caller's unused `dQ_zeros` operand via `pass_operand_indices`).
+        for dev in [h100, b200] {
+            let make_ops = |laid: bool| {
+                vec![
+                    tensor(Dtype::Bf16, &[2, 2048, 8, 128], laid),
+                    tensor(Dtype::Bf16, &[2, 2048, 2, 128], laid),
+                    tensor(Dtype::Bf16, &[2, 2048, 2, 128], laid),
+                    tensor(Dtype::Bf16, &[2, 2048, 8, 128], laid),
+                    tensor(Dtype::F32, &[2, 8, 2048], laid),
+                    tensor(Dtype::F32, &[2, 8, 2048], laid),
+                    tensor(Dtype::F32, &[2, 8, 2048], laid),
+                    tensor(Dtype::F32, &[2, 2048, 8, 128], laid), // caller's dQ_zeros
+                ]
+            };
+            let make_rets = |laid: bool| vec![tensor(Dtype::F32, &[2, 2048, 8, 128], laid)];
+            let req = RegionPlanRequest {
+                composite_name: COMPOSITE_ATTENTION.into(),
+                composite_version: 1,
+                target: dev,
+                operands: make_ops(false),
+                results: make_rets(false),
+                attrs: vec![
+                    ("direction".into(), AttrValue::Str("backward".into())),
+                    ("grads".into(), AttrValue::Str("dq".into())),
+                    ("layout".into(), AttrValue::Str("bshd".into())),
+                    ("heads".into(), AttrValue::I64(8)),
+                    ("mask".into(), AttrValue::Str("causal".into())),
+                    ("scale".into(), AttrValue::F64(0.08838834764831845)),
+                ],
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(plan) = plan_region(&req).expect("R10 dq_only plan") else {
+                panic!("expected R10 dq_only backward accepted on sm_{}{}", dev.sm_major, dev.sm_minor);
+            };
+            let decoded = Stage4FamilyPlan::decode(&plan.backend_config).unwrap();
+            let Stage4FamilyPlan::Attention { surface, .. } = &decoded else {
+                panic!("expected Attention plan");
+            };
+            assert!(surface.separate_dq, "CM02 must pick stationary BackwardDq for dq_only on sm_{}{}", dev.sm_major, dev.sm_minor);
+            assert!(plan.output_aliases.is_empty(), "stationary BackwardDq needs zero dQ_zeros alias");
+            assert_eq!(decoded.encode(), plan.backend_config);
+
+            let compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: dev,
+                operands: make_ops(true),
+                results: make_rets(true),
+                output_aliases: plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("R10 dq_only compile");
+            assert_eq!(compiled.launches.len(), 1);
+        }
+
+        // 2. Two-pass `separate_dq = true` with independent `dq_tile` AND dense `bias_grads = true` remaps
+        //    `dbias_zeros` alias past the omitted `dQ_zeros` slot cleanly across wire roundtrip, planning, and compile.
+        let make_bias_ops = |laid: bool| {
+            vec![
+                tensor(Dtype::Bf16, &[1, 128, 4, 64], laid),
+                tensor(Dtype::Bf16, &[1, 128, 4, 64], laid),
+                tensor(Dtype::Bf16, &[1, 128, 4, 64], laid),
+                tensor(Dtype::Bf16, &[1, 128, 4, 64], laid),
+                tensor(Dtype::F32, &[1, 4, 128], laid),
+                tensor(Dtype::F32, &[1, 4, 128], laid),
+                tensor(Dtype::F32, &[1, 4, 128], laid),
+                tensor(Dtype::F32, &[1, 128, 4, 64], laid), // 7: caller's unused dQ_zeros
+                tensor(Dtype::F32, &[1, 4, 128, 128], laid), // 8: dense bias
+                tensor(Dtype::F32, &[1, 4, 128, 128], laid), // 9: dbias_zeros
+            ]
+        };
+        let make_bias_rets = |laid: bool| {
+            vec![
+                tensor(Dtype::F32, &[1, 128, 4, 64], laid),
+                tensor(Dtype::F32, &[1, 128, 4, 64], laid),
+                tensor(Dtype::F32, &[1, 128, 4, 64], laid),
+                tensor(Dtype::F32, &[1, 4, 128, 128], laid),
+            ]
+        };
+        let two_pass_plan = Stage4FamilyPlan::Attention {
+            target_sm: TargetSm::Sm90a,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: 64,
+            value_dim: 64,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: 4,
+                bias: Some(Bias::Dense { rows: true, heads: true }),
+                bias_grads: true,
+                separate_dq: true,
+                ..AttentionSurface::default()
+            },
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B128,
+            scale_log2e_bits: (0.125f32 * std::f32::consts::LOG2_E).to_bits(),
+            softcap_val_bits: None,
+            fill_bits: None,
+            kv_splits: 1,
+            packed_heads: 1,
+            dq_tile: Some((64, 64, 2)),
+        };
+        let encoded = two_pass_plan.encode();
+        assert_eq!(Stage4FamilyPlan::decode(&encoded).unwrap(), two_pass_plan);
+        let compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: encoded,
+            target: h100,
+            operands: make_bias_ops(true),
+            results: make_bias_rets(true),
+            output_aliases: vec![OutputAlias { result_index: 3, operand_index: 9 }],
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .expect("R10 two-pass with remapped dbias alias compiles cleanly");
+        assert_eq!(compiled.launches.len(), 2);
+
+        // 3. Negative wire checks: reject `separate_dq` on Forward and reject `dq_tile` on one-pass plans.
+        let mut bad_fwd = two_pass_plan.clone();
+        if let Stage4FamilyPlan::Attention { direction, .. } = &mut bad_fwd {
+            *direction = AttentionDirection::Forward;
+        }
+        assert!(Stage4FamilyPlan::decode(&bad_fwd.encode()).is_err());
+        let mut bad_dq_tile = two_pass_plan;
+        if let Stage4FamilyPlan::Attention { surface, .. } = &mut bad_dq_tile {
+            surface.separate_dq = false;
+        }
+        assert!(Stage4FamilyPlan::decode(&bad_dq_tile.encode()).is_err());
     }
 }
