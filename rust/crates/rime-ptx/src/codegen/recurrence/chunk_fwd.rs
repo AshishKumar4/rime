@@ -33,7 +33,7 @@ use crate::codegen::recurrence::chunk_bwd::{
     ChunkRecurrenceBwdSpec, ChunkSlots, CopyOrder, READOUT_PRED, READOUT_U32, SLICE, STAGE_B32, STAGE_F32, STAGE_PRED,
     STAGE_U32, SmemAccumMode, Staged, Tail, decay_tag, emit_copy_rows,
     emit_drain_tc_to_smem_f32, emit_load_global_ptr, emit_non_bw_lane_setup, emit_pack_f32_to_16, emit_pack_quad,
-    emit_query_exponent, emit_readout_mask, emit_rec_bwd_tc_mma_ss, emit_stage_tile, emit_tile_addr, emit_unpack_16_to_f32,
+    emit_query_exponent, emit_readout_mask, emit_rec_bwd_tc_mma_ss, emit_stage_tile, emit_tile_addr, emit_tmem_eight, emit_unpack_16_to_f32,
     slice_byte_offset,
 };
 use crate::codegen::recurrence::heads::{
@@ -539,9 +539,7 @@ fn emit_store_product(
         let groups = n / 8;
         for c8 in 0..groups {
             let col0 = c8 * 8;
-            body.push(format!("add.u32 %r_tcol, %r_tmem_row, {col0};"));
-            body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_c0,%f_c1,%f_c2,%f_c3,%f_c4,%f_c5,%f_c6,%f_c7}, [%r_tcol];".into());
-            body.push("tcgen05.wait::ld.sync.aligned;".into());
+            emit_tmem_eight(body, col0);
             if c8 + 1 == groups {
                 // The next product may overwrite these columns while their last values are stored.
                 emit_tmem_barrier(body, 1);
@@ -1404,9 +1402,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                     let groups = n / 8;
                     for c8 in 0..groups {
                         let col0 = off + c8 * 8;
-                        body.push(format!("add.u32 %r_tcol, %r_tmem_row, {};", c8 * 8));
-                        body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_c0,%f_c1,%f_c2,%f_c3,%f_c4,%f_c5,%f_c6,%f_c7}, [%r_tcol];".into());
-                        body.push("tcgen05.wait::ld.sync.aligned;".into());
+                        emit_tmem_eight(body, c8 * 8);
                         if c8 + 1 == groups {
                             emit_tmem_barrier(body, 1);
                         }
@@ -1919,9 +1915,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
                 emit_document_first_row(&mut body, "%r_dfirst", "%r_lrow");
             }
             for c8 in 0..(c / 8) {
-                body.push(format!("add.u32 %r_tcol, %r_tmem_row, {};", c8 * 8));
-                body.push("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%f_c0,%f_c1,%f_c2,%f_c3,%f_c4,%f_c5,%f_c6,%f_c7}, [%r_tcol];".into());
-                body.push("tcgen05.wait::ld.sync.aligned;".into());
+                emit_tmem_eight(&mut body, c8 * 8);
                 if c8 + 1 == c / 8 {
                     emit_tmem_barrier(&mut body, 1);
                 }
@@ -3819,6 +3813,7 @@ mod tests {
         for (sm, dk, decay, bv) in [
             (TargetSm::Sm90a, 80, DecayKind::PerKeyDim, 128),
             (TargetSm::Sm86, 128, DecayKind::PerKeyDim, 32),
+            (TargetSm::Sm86, 128, DecayKind::PerKeyDim, 64),
             (TargetSm::Sm86, 128, DecayKind::PerHead, 64),
         ] {
             carry_slices(sm, dk, decay, bv);
