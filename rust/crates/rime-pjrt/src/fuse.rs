@@ -1535,7 +1535,7 @@ impl Pass<'_, '_> {
         if rest > 0 {
             let last = [Index::constant(whole as i64)];
             let to = Index::ravel(&partials(&own, &last), &to);
-            parts.push(self.folded(folding, inits, (dims, &[rest]), (&folding.held, &to), shared && rest > WARP));
+            parts.push(self.folded(folding, inits, (dims, &[rest]), (&folding.held, &to), shared && rest >= WARP));
             let turn = Index::constant((whole * piece) as i64).plus(&Index::dim(rank));
             asks.push(place(&own, &turn.unravel(over, &[dims, &[rest]].concat())));
         }
@@ -1574,7 +1574,7 @@ impl Pass<'_, '_> {
     /// side by side `across` the part's steps instead, threads side by side take steps side by side, each folding by
     /// itself, reading side by side where a warp that shared a fold would read apart.
     fn shared(&self, (count, steps): (u64, u64), across: bool) -> bool {
-        !across && count > WARP && steps.saturating_mul(WARP) <= self.fuser.threads
+        !across && count >= WARP && steps.saturating_mul(WARP) <= self.fuser.threads
     }
 
     /// Folds `node`, a reduction or a product whose result steps of parts ask for, in each of those parts' own steps,

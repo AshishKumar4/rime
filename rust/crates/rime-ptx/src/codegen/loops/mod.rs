@@ -638,8 +638,18 @@ impl Loops {
     }
 }
 
-/// The kernel for `loops` on `target`.
+/// Resident thread capacity shared by fold planning and vector selection.
+pub fn resident_threads(facts: &NvidiaTargetFacts) -> u64 {
+    u64::from(facts.multiprocessors) * u64::from(facts.resident_threads)
+}
+
+/// The kernel for `loops` on the catalog part of `target`.
 pub fn emit(loops: &Loops, target: TargetSm) -> Result<GeneratedKernel, EmitError<LoopsError>> {
+    emit_with_facts(loops, NvidiaTargetFacts::for_sm(target).map_err(LoopsError::Target)?)
+}
+
+/// The kernel for a device with its actual multiprocessor count.
+pub fn emit_with_facts(loops: &Loops, facts: NvidiaTargetFacts) -> Result<GeneratedKernel, EmitError<LoopsError>> {
     check(loops)?;
     if loops.inputs.len() + loops.outputs.len() > MOST_BUFFERS {
         return Err(LoopsError::TooLarge.into());
@@ -649,9 +659,7 @@ pub fn emit(loops: &Loops, target: TargetSm) -> Result<GeneratedKernel, EmitErro
     }
     let mut loops = loops.clone();
     loops.parts.iter_mut().for_each(Part::simplify);
-    let facts = NvidiaTargetFacts::for_sm(target).map_err(LoopsError::Target)?;
-    let device = u64::from(facts.multiprocessors) * u64::from(facts.resident_threads);
-    let written = write::write(&loops, target, device)?;
+    let written = write::write(&loops, facts.target_sm, resident_threads(&facts))?;
     let threads = threads(written.steps);
     let buffers = Buffers { inputs: &loops.inputs, outputs: &loops.outputs, in_place: &loops.in_place };
     certified(Emitter::Loops, written, &buffers, (threads, 0), facts)
@@ -777,6 +785,11 @@ impl Loops {
 
 /// The kernel for `phases` on `target`, of one block, whose threads take each phase's steps in turn.
 pub fn emit_phases(phases: &Phases, target: TargetSm) -> Result<GeneratedKernel, EmitError<LoopsError>> {
+    emit_phases_with_facts(phases, NvidiaTargetFacts::for_sm(target).map_err(LoopsError::Target)?)
+}
+
+/// As [`emit_phases`], on the part described by `facts`.
+pub fn emit_phases_with_facts(phases: &Phases, facts: NvidiaTargetFacts) -> Result<GeneratedKernel, EmitError<LoopsError>> {
     let malformed = |why: &str| Err(LoopsError::Malformed(why.into()).into());
     if phases.phases.len() < 2 || phases.bound.len() != phases.phases.len() {
         return malformed("phases are of more than one loops, each with what of its inputs is bound");
@@ -808,9 +821,7 @@ pub fn emit_phases(phases: &Phases, target: TargetSm) -> Result<GeneratedKernel,
     if inputs.len() + outputs.len() > MOST_BUFFERS {
         return Err(LoopsError::TooLarge.into());
     }
-    let facts = NvidiaTargetFacts::for_sm(target).map_err(LoopsError::Target)?;
-    let device = u64::from(facts.multiprocessors) * u64::from(facts.resident_threads);
-    let written = write::write_phases(&simple, target, device)?;
+    let written = write::write_phases(&simple, facts.target_sm, resident_threads(&facts))?;
     // One block, so that a barrier is all a phase waits at.
     let threads = threads(written.steps);
     if written.steps > threads {

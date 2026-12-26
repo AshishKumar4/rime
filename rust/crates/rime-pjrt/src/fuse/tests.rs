@@ -1807,7 +1807,7 @@ fn a_row_against_columns_side_by_side_is_folded_a_column_a_thread() {
 fn a_split_projection_keeps_the_device_busy_through_its_merge() {
     let device = DeviceTarget { sm_major: 9, sm_count: 132, ..B200 };
     let target = Target { device: Some(device), devices: vec![0], ..Target::default() };
-    for (depth, columns) in [(4096, 4096), (4096, 6144), (12288, 4096)] {
+    for (depth, columns) in [(4096, 4096), (4096, 6144), (4096, 8192), (12288, 4096)] {
         let mut maker = Maker::new(23);
         let x = maker.param(Element::Bf16, &[1, depth]);
         let w = maker.param(Element::Bf16, &[depth, columns]);
@@ -1825,6 +1825,32 @@ fn a_split_projection_keeps_the_device_busy_through_its_merge() {
             assert!(blocks >= device.sm_count, "{depth} x {columns}: {blocks} blocks for {:?}", launch.args);
         }
     }
+}
+
+/// A grid of full vectors can occupy a smaller part of the same architecture while leaving SMs idle
+/// on the larger one. The emitted launch must agree with the thread count used by fusion on each.
+#[test]
+fn column_vectors_use_the_devices_own_processor_count() {
+    let count = 1 << 20;
+    let buffer = Buffer { ty: Ty::F32, count };
+    let part = Part {
+        dims: vec![count],
+        nodes: vec![loops::Node::Load { input: 0, at: Index::dim(0) }, loops::Node::Unary(loops::Unary::Abs, 0)],
+        fold: None,
+        stores: vec![Store::new(0, Index::dim(0), 1)],
+    };
+    let op = Loops { inputs: vec![buffer], outputs: vec![buffer], parts: vec![part], in_place: Vec::new() };
+    let grid_threads = |sm_count| {
+        let target = DeviceTarget { sm_major: 9, sm_count, ..B200 };
+        let launch = loops::compile_loops(&op, &target).unwrap();
+        let abi = &launch.kernel.formal_abi;
+        let device = launch.kernel.module.target_sm;
+        let run = abi.eval_launch(device, &launch.args, &launch.rets, &[], None).unwrap();
+        let threads = u64::from(run.grid()[0]) * u64::from(abi.required_block[0]);
+        assert_eq!(threads, op.steps(u64::from(sm_count) * 2048).unwrap());
+        threads
+    };
+    assert!(grid_threads(114) < grid_threads(132));
 }
 
 /// A product whose kernel's blocks leave most of a device's processors idle, as a router's of a few rows into a few
