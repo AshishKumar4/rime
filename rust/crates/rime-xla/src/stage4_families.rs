@@ -3572,10 +3572,12 @@ mod tests {
             let launches = &compiled.launches;
             assert_eq!(launches.iter().map(|launch| bound(launch, results)).collect::<Vec<_>>(), [vec![0], vec![1, 2], vec![3]], "{what}");
             assert_eq!(launches.iter().map(|launch| bound(launch, zeros)).collect::<Vec<_>>(), [vec![], vec![], vec![8]], "{what}");
-            assert!(launches.iter().all(|launch| bound(launch, scratch) == [0]), "{what}");
+            // Launch 0 (`BackwardDq`) never touches gathered bias scratch; Launch 1 (`BackwardDkvDq`) zeroes and writes
+            // scratch, and Launch 2 (`gathered.sum`) reads scratch into the bias gradient result.
+            assert_eq!(launches.iter().map(|launch| bound(launch, scratch)).collect::<Vec<_>>(), [vec![], vec![0], vec![0]], "{what}");
             let zeroed = ScratchZeroRegion { scratch_index: 0, offset_bytes: 0, size_bytes: 4 * bh * seq };
             let starts: Vec<&[ScratchZeroRegion]> = launches.iter().map(|launch| launch.zeroed_scratch_regions.as_slice()).collect();
-            assert_eq!(starts, [&[zeroed][..], &[], &[]], "{what}");
+            assert_eq!(starts, [&[][..], &[zeroed][..], &[]], "{what}");
         }
     }
 
@@ -5204,9 +5206,31 @@ mod tests {
             ],
             has_inplace_accumulator: false,
         };
-        assert!(
-            matches!(plan_region(&fp8_req).expect("fp8 det bwd plan"), PlanOutcome::Accepted(_)),
-            "two-pass deterministic FP8 backward on sm_103a must be accepted"
-        );
+        let PlanOutcome::Accepted(fp8_plan) = plan_region(&fp8_req).expect("fp8 det bwd plan") else {
+            panic!("two-pass deterministic FP8 backward on sm_103a must be accepted");
+        };
+        let fp8_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: fp8_plan.backend_config,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::F8E4M3Fn, &[1, 256, 4, 128], true),
+                tensor(Dtype::F8E4M3Fn, &[1, 256, 4, 128], true),
+                tensor(Dtype::F8E4M3Fn, &[1, 256, 4, 128], true),
+                tensor(Dtype::F8E4M3Fn, &[1, 256, 4, 128], true),
+                tensor(Dtype::F32, &[1, 4, 256], true),
+                tensor(Dtype::F32, &[1, 4, 256], true),
+                tensor(Dtype::F32, &[1, 4, 256], true),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[1, 256, 4, 128], true),
+                tensor(Dtype::F32, &[1, 256, 4, 128], true),
+                tensor(Dtype::F32, &[1, 256, 4, 128], true),
+            ],
+            output_aliases: fp8_plan.output_aliases,
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .expect("two-pass deterministic FP8 backward compiles through both launches on sm_103a");
+        assert_eq!(fp8_compiled.launches.len(), 2);
     }
 }
