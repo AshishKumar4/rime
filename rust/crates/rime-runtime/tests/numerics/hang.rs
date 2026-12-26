@@ -193,7 +193,15 @@ fn one_backward() {
     }
     kernel.formal_abi.ptx_blake3 = rime_ptx::codegen::abi::compute_ptx_blake3(&kernel.ptx_text);
     let threads = kernel.threads_per_block as usize;
-    let kernel = load(&gpu, &kernel);
+    // `CUBIN` `1`: machine code from the ptxas `DEW_PTXAS` names, rather than the driver's own compile of the PTX.
+    let kernel = if std::env::var("CUBIN").is_ok_and(|cubin| cubin == "1") {
+        let image = crate::common::image(&kernel);
+        eprintln!("cubin of {}", std::env::var("DEW_PTXAS").unwrap_or_default());
+        // SAFETY: rime-ptx emitted the PTX and its ABI together, and ptxas compiled that PTX.
+        unsafe { rime_runtime::Kernel::load(&gpu, &image) }.unwrap()
+    } else {
+        load(&gpu, &kernel)
+    };
     eprintln!("loaded");
     let dims = |count: u32| [u64::from(heads), u64::from(count), u64::from(head_dim)];
     let values = |count: u32, seed: usize| -> Vec<f32> {
@@ -455,4 +463,322 @@ fn shapes_heads_64_alone_have() {
         .map(|shape| format!("`{shape}`"))
         .collect();
     panic!("alone {}: {} ## missing {}: {}", alone.len(), alone.join(" ; "), missing.len(), missing.join(" ; "));
+}
+
+/// The SASS of the TF32 backward of heads 64 wide (`HIGHEST` its products split), by the ptxas `DEW_PTXAS` names and
+/// an `nvdisasm` installed beside it: its registers, and its instructions from the start to the second wait on a barrier
+/// (the queries', then the keys'), each `SYNCS`, `UTMALDG`, `BAR` and branch in full, the rest by opcode.
+fn sass_before_keys(highest: bool, retries: bool) -> String {
+    sass_of(highest, retries, None)
+}
+
+/// Window `window` of 11 whole instructions from the kernel's first `BAR.SYNC` on, with their indices.
+fn sass_window(highest: bool, window: usize) -> String {
+    sass_of(highest, false, Some(window))
+}
+
+fn sass_of(highest: bool, retries: bool, window: Option<usize>) -> String {
+    let target = TargetSm::Sm90a;
+    let family = products_family(NvidiaTargetFacts::for_sm(target).unwrap().family, MmaDType::Tf32);
+    let kernel = emit_attention_ptx(&AttentionCodegenSpec {
+        symbol: "hang".into(),
+        target_sm: target,
+        direction: AttentionDirection::BackwardDkvDq,
+        dtype: MmaDType::Tf32,
+        block_q: 32,
+        block_kv: 32,
+        head_dim: 64,
+        value_dim: 64,
+        stages: 2,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_cta_group_2: false,
+        uses_pdl: false,
+        mask: AttentionMask::Full,
+        softcap: false,
+        gqa_ratio: 1,
+        swizzle: derive_gemm_swizzle(family, MmaDType::Tf32, 64),
+        surface: AttentionSurface { highest, ..AttentionSurface::default() },
+        kv_splits: 1,
+        packed_heads: 1,
+    })
+    .unwrap();
+    let ptxas = std::path::PathBuf::from(std::env::var_os("DEW_PTXAS").expect("DEW_PTXAS"));
+    let venv = ptxas.ancestors().nth(7).unwrap().to_path_buf();
+    let dir = std::env::temp_dir().join(format!("rc55-sass-{highest}-{retries}-{window:?}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("k.ptx"), &kernel.ptx_text).unwrap();
+    let built = std::process::Command::new(&ptxas)
+        .args(["-arch=sm_90a", "-v", "-o"])
+        .arg(dir.join("k.cubin"))
+        .arg(dir.join("k.ptx"))
+        .output()
+        .unwrap();
+    let verbose = String::from_utf8_lossy(&built.stderr).to_string();
+    assert!(built.status.success(), "ptxas: {verbose}");
+    let regs = verbose.lines().find(|l| l.contains("registers")).unwrap_or("").trim().to_string();
+    let pip = std::process::Command::new(venv.join("bin/pip"))
+        .args(["install", "-q", "--disable-pip-version-check", "--no-deps", "nvidia-cuda-nvdisasm>=13,<14"])
+        .output()
+        .unwrap();
+    assert!(pip.status.success(), "pip at {venv:?}: {}", String::from_utf8_lossy(&pip.stderr));
+    let found = std::process::Command::new("find").arg(&venv).args(["-name", "nvdisasm", "-type", "f"]).output().unwrap();
+    let nvdisasm = String::from_utf8_lossy(&found.stdout).lines().next().expect("nvdisasm").to_string();
+    let sass = std::process::Command::new(&nvdisasm).arg("-c").arg(dir.join("k.cubin")).output().unwrap();
+    let text = String::from_utf8_lossy(&sass.stdout).to_string();
+    let code_of = |line: &str| -> Option<String> {
+        let code = line.split("*/").nth(1)?.trim().trim_end_matches(" ;").trim_end_matches(';').trim().to_string();
+        (!code.is_empty()).then_some(code)
+    };
+    if window == Some(99) {
+        // Every instruction before the first barrier wait that writes a uniform register the key tile's copies read.
+        let codes: Vec<String> = text.lines().filter_map(code_of).collect();
+        let end = codes.iter().position(|c| c.contains("PHASECHK")).unwrap();
+        let wanted = ["UR4,", "UR5,", "UR12,", "UR32,", "UR33,", "UR40,", "UR41,", "UR42,", "UR43,", "UR44,", "UP0,", "UR6,", "UR7,"];
+        return codes[..end]
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                let words: Vec<&str> = c.split_whitespace().filter(|w| !w.starts_with('@')).collect();
+                words.get(1).is_some_and(|dst| wanted.contains(dst)) || c.contains("VOTEU") || c.contains("S2UR")
+            })
+            .map(|(i, c)| format!("{i}: {}", c.split_whitespace().collect::<Vec<_>>().join(" ")))
+            .collect::<Vec<_>>()
+            .join(" | ");
+    }
+    if let Some(window) = window {
+        let codes: Vec<String> = text.lines().filter_map(code_of).collect();
+        // Windows from 50 on reach back before the barrier: 50 the 33 instructions before it, in three.
+        let bar = codes.iter().position(|c| c.contains("BAR.SYNC")).unwrap();
+        let from = if window >= 50 { bar - 33 + 11 * (window - 50) } else { bar + 11 * window };
+        return codes[from..(from + 11).min(codes.len())]
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{}: {}", from + i, c.split_whitespace().collect::<Vec<_>>().join(" ")))
+            .collect::<Vec<_>>()
+            .join(" | ");
+    }
+    if retries {
+        // Each barrier wait's instruction with the three after it, wherever ptxas put it.
+        let codes: Vec<String> = text.lines().filter_map(code_of).collect();
+        let mut seen = Vec::new();
+        for (i, code) in codes.iter().enumerate() {
+            if code.contains("PHASECHK") {
+                let after: Vec<String> = codes[i + 1..(i + 4).min(codes.len())].iter().map(|c| c.replace("  ", " ")).collect();
+                seen.push(format!("{i}: {} -> {}", code.replace("SYNCS.", "S."), after.join(" ; ")));
+            }
+        }
+        return seen.join(" || ");
+    }
+    let mut waits = 0;
+    let mut shown = Vec::new();
+    let mut met = false;
+    for line in text.lines() {
+        let Some(code) = line.split("*/").nth(1).map(str::trim) else { continue };
+        let code = code.trim_end_matches(" ;").trim_end_matches(';').trim();
+        if code.is_empty() {
+            continue;
+        }
+        let op = code.split_whitespace().find(|t| !t.starts_with('@')).unwrap_or("");
+        met |= op.starts_with("SYNCS.PHASECHK") || op.starts_with("SYNCS.ARRIVE") && waits > 0;
+        if op.starts_with("SYNCS.PHASECHK") && waits == 0 {
+            shown.push("##".into());
+        }
+        if !met {
+            continue;
+        }
+        let full = op.starts_with("SYNCS") || op.starts_with("BAR") || op.starts_with("BRA") || op.starts_with("FENCE") || op.starts_with("ISETP") || op.starts_with("NANOSLEEP")
+            || op.starts_with("UBLKCP") || op.starts_with("UTMALDG") || op.starts_with("WARPSYNC") || op.starts_with("ELECT");
+        shown.push(if full { code.replace("  ", " ").replace("SYNCS.", "S.").replace("DEFER_BLOCKING", "") } else { op.to_string() });
+        if op.starts_with("SYNCS.PHASECHK") {
+            waits += 1;
+        }
+        if waits >= 2 && shown.len() > 60 {
+            break;
+        }
+    }
+    // Opcodes alone run together: `IMAD*3`.
+    let mut runs: Vec<(String, usize)> = Vec::new();
+    for each in shown {
+        match runs.last_mut() {
+            Some((last, n)) if *last == each => *n += 1,
+            _ => runs.push((each, 1)),
+        }
+    }
+    let body: Vec<String> = runs.into_iter().map(|(each, n)| if n > 1 { format!("{each}*{n}") } else { each }).collect();
+    format!("{regs} || {}", body.join(" | "))
+}
+
+/// Scratch: the SASS of the waits of the TF32 backward of heads 64 wide that never ends on an H100.
+#[test]
+fn sass_before_keys_rounded() {
+    panic!("{}", sass_before_keys(false, false));
+}
+
+/// Scratch: the same of the one whose products split, which ends.
+#[test]
+fn sass_before_keys_split() {
+    panic!("{}", sass_before_keys(true, false));
+}
+
+/// Scratch: every barrier wait of the one that never ends, with what follows it.
+#[test]
+fn sass_before_keys_rounded_retries() {
+    panic!("{}", sass_before_keys(false, true));
+}
+
+/// Scratch: the same of the one that ends.
+#[test]
+fn sass_before_keys_split_retries() {
+    panic!("{}", sass_before_keys(true, true));
+}
+
+/// Scratch: window 0 of the SASS of the TF32 backward that never ends, from its first barrier.
+#[test]
+fn sass_window_rounded_0() {
+    panic!("{}", sass_window(false, 0));
+}
+
+/// Scratch: window 1 of the SASS of the TF32 backward that never ends, from its first barrier.
+#[test]
+fn sass_window_rounded_1() {
+    panic!("{}", sass_window(false, 1));
+}
+
+/// Scratch: window 2 of the SASS of the TF32 backward that never ends, from its first barrier.
+#[test]
+fn sass_window_rounded_2() {
+    panic!("{}", sass_window(false, 2));
+}
+
+/// Scratch: window 3 of the SASS of the TF32 backward that never ends, from its first barrier.
+#[test]
+fn sass_window_rounded_3() {
+    panic!("{}", sass_window(false, 3));
+}
+
+/// Scratch: window 4 of the SASS of the TF32 backward that never ends, from its first barrier.
+#[test]
+fn sass_window_rounded_4() {
+    panic!("{}", sass_window(false, 4));
+}
+
+/// Scratch: window 5 of the SASS of the TF32 backward that never ends, from its first barrier.
+#[test]
+fn sass_window_rounded_5() {
+    panic!("{}", sass_window(false, 5));
+}
+
+/// Scratch: window 6 of the SASS of the TF32 backward that never ends, from its first barrier.
+#[test]
+fn sass_window_rounded_6() {
+    panic!("{}", sass_window(false, 6));
+}
+
+/// Scratch: window 7 of the SASS of the TF32 backward that never ends, from its first barrier.
+#[test]
+fn sass_window_rounded_7() {
+    panic!("{}", sass_window(false, 7));
+}
+
+/// Scratch: window 8 of the SASS of the TF32 backward that never ends, from its first barrier.
+#[test]
+fn sass_window_rounded_8() {
+    panic!("{}", sass_window(false, 8));
+}
+
+/// Scratch: window 9 of the SASS of the TF32 backward that never ends, from its first barrier.
+#[test]
+fn sass_window_rounded_9() {
+    panic!("{}", sass_window(false, 9));
+}
+
+/// Scratch: window 10 of the SASS of the TF32 backward that never ends, from its first barrier.
+#[test]
+fn sass_window_rounded_10() {
+    panic!("{}", sass_window(false, 10));
+}
+
+/// Scratch: window 11 of the SASS of the TF32 backward that never ends, from its first barrier.
+#[test]
+fn sass_window_rounded_11() {
+    panic!("{}", sass_window(false, 11));
+}
+
+/// Scratch: window 12 of the SASS of the TF32 backward that never ends, from its first barrier.
+#[test]
+fn sass_window_rounded_12() {
+    panic!("{}", sass_window(false, 12));
+}
+
+/// Scratch: window 13 of the SASS of the TF32 backward that never ends, from its first barrier.
+#[test]
+fn sass_window_rounded_13() {
+    panic!("{}", sass_window(false, 13));
+}
+
+/// Scratch: window 14 of the SASS of the TF32 backward that never ends, from its first barrier.
+#[test]
+fn sass_window_rounded_14() {
+    panic!("{}", sass_window(false, 14));
+}
+
+/// Scratch: what writes the registers the key tile's copies read, in the TF32 backward that never ends.
+#[test]
+fn sass_window_rounded_regs() {
+    panic!("{}", sass_window(false, 99));
+}
+
+/// Scratch: window 50 of the SASS of the TF32 backward that never ends, before its first barrier.
+#[test]
+fn sass_window_rounded_50() {
+    panic!("{}", sass_window(false, 50));
+}
+
+/// Scratch: window 50 of the SASS of the TF32 backward whose products split, which ends.
+#[test]
+fn sass_window_split_50() {
+    panic!("{}", sass_window(true, 50));
+}
+
+/// Scratch: window 51 of the SASS of the TF32 backward that never ends, before its first barrier.
+#[test]
+fn sass_window_rounded_51() {
+    panic!("{}", sass_window(false, 51));
+}
+
+/// Scratch: window 51 of the SASS of the TF32 backward whose products split, which ends.
+#[test]
+fn sass_window_split_51() {
+    panic!("{}", sass_window(true, 51));
+}
+
+/// Scratch: window 52 of the SASS of the TF32 backward that never ends, before its first barrier.
+#[test]
+fn sass_window_rounded_52() {
+    panic!("{}", sass_window(false, 52));
+}
+
+/// Scratch: window 52 of the SASS of the TF32 backward whose products split, which ends.
+#[test]
+fn sass_window_split_52() {
+    panic!("{}", sass_window(true, 52));
+}
+
+/// Scratch: window 0 of the SASS of the TF32 backward whose products split, which ends.
+#[test]
+fn sass_window_split_0() {
+    panic!("{}", sass_window(true, 0));
+}
+
+/// Scratch: window 1 of the SASS of the TF32 backward whose products split, which ends.
+#[test]
+fn sass_window_split_1() {
+    panic!("{}", sass_window(true, 1));
+}
+
+/// Scratch: window 2 of the SASS of the TF32 backward whose products split, which ends.
+#[test]
+fn sass_window_split_2() {
+    panic!("{}", sass_window(true, 2));
 }
