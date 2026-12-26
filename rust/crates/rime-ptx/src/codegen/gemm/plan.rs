@@ -277,7 +277,8 @@ pub struct GemmLaunchPlan {
     pub pingpong: bool,
     pub persistent: bool,
     pub uses_clc: bool,
-    /// Whether TMA loads A, and B where it lies K-minor as A does. What it cannot load is staged (`gemm::staging`).
+    /// Whether TMA loads A, and B where it lies K-minor as A does, but where one of the two is read through a program
+    /// on a family whose staged rows lie as TMA's (`read_rows`). What it cannot load is staged (`gemm::staging`).
     pub uses_tma: bool,
     /// Whether TMA loads B.
     pub b_uses_tma: bool,
@@ -287,6 +288,12 @@ pub struct GemmLaunchPlan {
 }
 
 impl GemmLaunchPlan {
+    /// Whether TMA loads rows along K, each whole pieces of 16 bytes: A's, or B's where it lies K-minor (not `b_kn`),
+    /// as it may beside an A read through a program (`read_rows`).
+    pub const fn loads_k_rows_by_tma(self, b_kn: bool) -> bool {
+        self.uses_tma || (self.b_uses_tma && !b_kn)
+    }
+
     /// The family whose instructions the kernel is of: the device's own, but that SM120 runs Ampere's `cp.async` kernel
     /// where TMA loads nothing. Both multiply by `mma.sync`.
     pub const fn exec_family(self) -> NvidiaIsaFamily {
@@ -2377,7 +2384,7 @@ fn gemm_raw_bytes(
 }
 
 /// Whether what TMA cannot load is staged as TMA would have put it, so that tensor cores read it as the rest.
-const fn stages_rows(req: GemmPlanRequest, exec_family: NvidiaIsaFamily) -> bool {
+pub(crate) const fn stages_rows(req: GemmPlanRequest, exec_family: NvidiaIsaFamily) -> bool {
     is_tensor_core_family(exec_family) && !req.kind.is_tgmm()
 }
 
@@ -2817,14 +2824,17 @@ pub fn derive_gemm_plan_for_b(
         a_raw: RawOperand::Elements(req.dtype),
         b_raw: RawOperand::Elements(req.dtype),
     };
-    plan_gemm_rows(req, facts, read_rows(rows, reads))
+    plan_gemm_rows(req, facts, read_rows(rows, reads, stages_rows(req, facts.family)))
 }
 
 /// `rows` where `reads` names operands read through programs: each lies in its raw slot as its own type and is
-/// staged, never loaded by TMA, and so is a B lying K-minor beside such an A, or an A beside such a B, so that TMA
-/// loads both K-minor operands or neither (`GemmLaunchPlan::uses_tma`).
-fn read_rows(rows: GemmRows, reads: GemmReads) -> GemmRows {
-    let beside = !rows.b_n_minor;
+/// staged, never loaded by TMA. Where staged rows lie as TMA would have put them (`apart`, `stages_rows`), TMA still
+/// loads the other operand, which the kernels stage apart (`GemmLaunchPlan::b_uses_tma`); elsewhere a kernel loads
+/// both K-minor operands by TMA or neither (`GemmLaunchPlan::uses_tma`), so a B lying K-minor beside such an A, or
+/// an A beside such a B, is staged too.
+fn read_rows(rows: GemmRows, reads: GemmReads, apart: bool) -> GemmRows {
+    let alone = apart || rows.b_n_minor;
+    let beside = !alone;
     let staged_a = reads.a.is_some() || (beside && reads.b.is_some());
     let staged_b = reads.b.is_some() || (beside && reads.a.is_some());
     GemmRows {
