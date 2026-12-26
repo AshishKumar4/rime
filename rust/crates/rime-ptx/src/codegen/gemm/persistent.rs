@@ -993,7 +993,10 @@ fn build_stage4_hopper_wgmma(
     // which warps 2..3 put in their place. Lanes with nothing to do leave.
     body.push(format!("setmaxnreg.dec.sync.aligned.u32 {prod_dec_regs};"));
     if staging.is_empty() {
-        body.push("@!%p_t0 bra L_PROD_EXIT;".into());
+        body.push("setp.lt.u32 %p_wrap, %r_tid, 32;".into());
+        body.push("@!%p_wrap bra L_PROD_EXIT;".into());
+        body.push("elect.sync _|%p_wrap, 0xffffffff;".into());
+        body.push("@!%p_wrap bra L_PROD_EXIT;".into());
     } else {
         body.push("setp.ge.u32 %p_wrap, %r_tid, 64;".into());
         body.push("@%p_wrap bra L_PROD_SETTLE;".into());
@@ -2281,7 +2284,9 @@ fn build_stage4_mma_sync(
 
     if uses_tma {
         body.push("L_SM120_PROD:".into());
-        body.push("setp.eq.u32 %p_p0, %r_tid, 128;".into());
+        body.push("setp.eq.u32 %p_p0, %r_w, 4;".into());
+        body.push("@!%p_p0 bra L_EXIT;".into());
+        body.push("elect.sync _|%p_p0, 0xffffffff;".into());
         body.push("@!%p_p0 bra L_EXIT;".into());
         WsRing::start(&mut body);
         if plan.persistent {

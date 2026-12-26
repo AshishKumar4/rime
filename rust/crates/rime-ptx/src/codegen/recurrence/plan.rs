@@ -427,7 +427,7 @@ fn chunked_threads(family: NvidiaIsaFamily, stage: RecurrenceStage, tile_m: u32)
     }
 }
 
-fn round_tmem_cols(raw: u32) -> Result<u32, RecurrencePlanError> {
+pub(super) fn round_tmem_cols(raw: u32) -> Result<u32, RecurrencePlanError> {
     if raw > 512 {
         return Err(RecurrencePlanError::TmemBudgetExceeded);
     }
@@ -984,7 +984,7 @@ fn compute_chunk_bwd_g_bytes(
 /// and `chunk_bwd.rs` PTX emission so proved totals and emitted offsets can never drift.
 /// The operands of a `ChunkBwdDqDh` chunk lie together from `g_off` to `s_off`; its second stage holds the same
 /// block again after `total_bytes`. The Gram matrix `S` has a buffer of its own only for `PerKeyDim`, whose threads
-/// compute it there. A tensor core's waits in the accumulators and replaces `Q` once that is used up.
+/// compute it there and then reuse that tile for each stripe of `W`. Other decays replace `Q` by `S`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkBwdSmemLayout {
     pub total_bytes: u32,
@@ -1089,7 +1089,11 @@ pub fn derive_chunk_bwd_smem_layout(
             Some(v) => v,
             None => return Err(RecurrencePlanError::SmemBudgetExceeded),
         };
-        let w_b: u32 = if delta_rule { qk_b } else { 0 };
+        let separate = if delta_rule { qk_b } else { 0 };
+        let w_b = match decay {
+            DecayKind::PerKeyDim => 0,
+            DecayKind::None | DecayKind::PerHead => separate,
+        };
         let s5 = match s4.checked_add(w_b) {
             Some(v) => v,
             None => return Err(RecurrencePlanError::SmemBudgetExceeded),

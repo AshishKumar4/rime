@@ -603,19 +603,36 @@ def test_stage4_rows_family_direct_ptx_codegen_and_abi() -> None:
     with pytest.raises(ValueError):
         rime.codegen_emit_sinkhorn_ptx("sm_120a", dim=8, backward=True, threads_per_block=128)
 
-    # Gate-first BF16 stages FP32 (`2x` IO bytes) so staged and streaming agree bit-for-bit.
+    # Gate-first BF16 stages FP32 (`2x` IO bytes) for wide block-per-row widths so staged and
+    # streaming agree bit-for-bit, while narrow rows (<=512B) stay register-resident with 0 SMEM.
     gf_staged = rime.codegen_emit_row_norm_ptx(
-        "sm_100a", kind="rmsnorm", gate_form="gate_first", gate_activation="sigmoid", accurate=True, threads_per_block=64, row_width_hint=128
+        "sm_100a", kind="rmsnorm", gate_form="gate_first", gate_activation="sigmoid", accurate=True, threads_per_block=64, row_width_hint=512
     )
     gf_stream = rime.codegen_emit_row_norm_ptx(
         "sm_100a", kind="rmsnorm", gate_form="gate_first", gate_activation="sigmoid", accurate=True, threads_per_block=64, row_width_hint=0
     )
-    assert gf_staged["smem_bytes"] - gf_stream["smem_bytes"] >= 128 * 4
+    assert gf_staged["smem_bytes"] - gf_stream["smem_bytes"] >= 512 * 4
+    gf_narrow = rime.codegen_emit_row_norm_ptx(
+        "sm_100a", kind="rmsnorm", gate_form="gate_first", gate_activation="sigmoid", accurate=True, threads_per_block=64, row_width_hint=128
+    )
+    assert gf_narrow["smem_bytes"] == 0
 
     # All remaining Stage 4 rows emitters emit valid ABI-certified PTX.
+    bwd_msq = rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", backward=True, residual="add", has_stream_cotangent=True, row_width_hint=2560)
+    bwd_inv = rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", backward=True, residual="add", has_stream_cotangent=True, stat_is_inv=True, row_width_hint=2560)
+    assert "_sinv" in bwd_inv["symbol"] and bwd_inv["symbol"] != bwd_msq["symbol"]
+    for bad_kw in (
+        {"kind": "rmsnorm", "backward": False, "stat_is_inv": True},
+        {"kind": "layernorm", "backward": True, "stat_is_inv": True},
+        {"kind": "rmsnorm", "backward": True, "epilogue": "stats_only", "has_weight": False, "stat_is_inv": True},
+    ):
+        with pytest.raises(ValueError):
+            rime.codegen_emit_row_norm_ptx("sm_100a", **bad_kw)
+
     for gen in (
         rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", residual="add", weight_offset=True, row_width_hint=2560, uses_pdl=True),
-        rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", backward=True, residual="add", has_stream_cotangent=True, row_width_hint=2560),
+        bwd_msq,
+        bwd_inv,
         rime.codegen_emit_swiglu_ptx("sm_100a", packed=True, backward=False, row_width_hint=5120),
         rime.codegen_emit_swiglu_ptx("sm_100a", packed=True, backward=True, accurate=True, row_width_hint=5120),
         rime.codegen_emit_swiglu_ptx("sm_100a", io_dtype="f32", up_dtype="bf16", packed=False, backward=False, row_width_hint=5120),
@@ -1356,6 +1373,20 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
     )
     assert bwd_wy_plan["chunk_size"] == 64 and bwd_wy_plan["value_block"] == 128
     assert bwd_wy_plan["tmem_columns"] == 64
+
+    striped = rime.codegen_plan_recurrence_launch(
+        "sm_86", 2, 256, 8, 128, 128, kind="chunk_bwd_wy_key", decay="per_head", delta_rule=True
+    )
+    assert striped["key_dim"] == 128 and 0 < striped["key_block"] < striped["key_dim"]
+    assert striped["key_dim"] % striped["key_block"] == 0
+    tile = rime.codegen_plan_recurrence_launch(
+        "sm_86", 2, 256, 8, striped["key_block"], 128, kind="chunk_bwd_wy_key",
+        decay="per_head", delta_rule=True, requested_value_block=striped["value_block"],
+    )
+    launch = rime.codegen_emit_recurrence_chunk_bwd_ptx(
+        "sm_86", 2, 256, 8, 128, 128, stage="wy_key", decay="per_head", delta_rule=True
+    )
+    assert launch["smem_bytes"] == striped["smem_bytes"] == tile["smem_bytes"] <= launch["max_smem_bytes"]
 
     # Sequence/Mapping RowChain + Clamp validation + large K=100 / 9-side / 5-aux.
     from types import MappingProxyType

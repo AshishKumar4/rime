@@ -52,6 +52,25 @@ def near(found, wanted, by=0.02):
     np.testing.assert_allclose(np.asarray(found).astype(np.float64), wanted, rtol=by, atol=by)
 
 
+# Packed block weights have their even depths in the low nibble. Converting back after scaling
+# checks the device's rounding as well as the order of the two halves.
+@jax.jit
+def block_values(packed, scales):
+    values = lax.bitcast_convert_type(packed, jnp.float4_e2m1fn).astype(BF16)
+    scaled = values * scales[:, None, None]
+    return values.reshape(packed.shape[0], -1), lax.bitcast_convert_type(scaled.astype(jnp.float4_e2m1fn), jnp.uint8)
+
+
+packed = np.arange(256, dtype=np.uint8).reshape(16, 16)
+scales = np.tile(np.array([0.5, 1., 1.25, -1.], dtype=BF16), 4)
+codes = np.stack((packed & 15, packed >> 4), axis=-1)
+values = codes.view(jnp.float4_e2m1fn).astype(BF16)
+scaled = (values * scales[:, None, None]).astype(jnp.float4_e2m1fn).view(np.uint8)
+decoded, encoded = block_values(packed, scales)
+np.testing.assert_array_equal(np.asarray(decoded), values.reshape(16, 32))
+np.testing.assert_array_equal(np.asarray(encoded), scaled[..., 0] | (scaled[..., 1] << 4))
+
+
 # Products are exact, by the columns of the second or its rows. One program runs on other arrays each time, before
 # the times before have ended.
 columns = jax.jit(jnp.dot)
@@ -146,6 +165,22 @@ for _ in range(3):
     assert before.is_deleted()
 near(state, y)
 np.testing.assert_array_equal(np.asarray(kept), x)
+
+# Disjoint writes through views share the donated input. Replaying on a new stack must also
+# relocate the views. The untouched suffix of each row distinguishes the two inputs.
+@jax.jit(donate_argnums=0)
+def update_layers(stack, updates):
+    layers = [lax.dynamic_update_slice(stack[i:i + 1], updates[i:i + 1], (0, 0)) for i in range(len(stack))]
+    return jnp.concatenate(layers)
+
+
+for seed in (63, 64):
+    original = integers(seed, 3, 1024)
+    updates = integers(seed + 2, 3, 512)
+    stack = jax.device_put(original)
+    updated = update_layers(stack, updates)
+    assert stack.is_deleted()
+    np.testing.assert_array_equal(np.asarray(updated), np.concatenate((updates, original[:, 512:]), axis=1))
 
 # Rows that belong to no group are zero, whatever was in their memory: here that of the argument it takes over.
 def grouped(x, w, offsets, *acc):

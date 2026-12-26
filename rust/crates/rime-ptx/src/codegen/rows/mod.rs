@@ -39,7 +39,7 @@ pub use norm::{
     emit_row_norm_bwd_ptx_with_facts, emit_row_norm_bwd_ptx_with_operands, emit_row_norm_fwd_ptx,
     emit_row_norm_fwd_ptx_with_facts, emit_row_norm_fwd_ptx_with_operands,
     plan_row_norm_bwd_hooked, plan_row_norm_bwd_with_facts, plan_row_norm_bwd_with_operands,
-    plan_row_norm_fwd_with_facts, plan_row_norm_fwd_with_operands,
+    plan_row_norm_fwd_with_facts, plan_row_norm_fwd_with_operands, row_norm_fwd_warp_per_row,
 };
 pub use plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec,
@@ -587,14 +587,16 @@ mod tests {
         assert_eq!(code1, 5, "second code must be E2M1 5 (3.0), not 6 (4.0)");
     }
 
-    /// Behavioral witness (F3): Gate-first preserves unrounded FP32 across staged and streaming
-    /// paths for bulk (`D=128`), scalar tail (`D=131`), and FP8 epilogue.
+    /// Behavioral witness (F3): Gate-first preserves unrounded FP32 across warp-per-row
+    /// register-resident (`D=128`/`131`), SMEM-staged (`D=512`/`515` + FP8 `D=128`), and streaming.
     #[test]
     fn behavioral_witness_gate_first_fp32_staged_vs_streaming_parity() {
-        for (cols, epilogue) in [
-            (128u32, RowNormEpilogue::Plain),
-            (131u32, RowNormEpilogue::Plain),
-            (128u32, RowNormEpilogue::RowQuantizeFp8E4M3),
+        for (cols, epilogue, expect_smem) in [
+            (128u32, RowNormEpilogue::Plain, false),
+            (131u32, RowNormEpilogue::Plain, false),
+            (512u32, RowNormEpilogue::Plain, true),
+            (515u32, RowNormEpilogue::Plain, true),
+            (128u32, RowNormEpilogue::RowQuantizeFp8E4M3, true),
         ] {
             let make_spec = |hint: u32| RowNormSpec {
                 target_sm: TargetSm::Sm100a,
@@ -620,7 +622,12 @@ mod tests {
             };
             let staged = emit_row_norm_fwd_ptx(make_spec(cols)).unwrap();
             let stream = emit_row_norm_fwd_ptx(make_spec(0)).unwrap();
-            assert!(staged.smem_bytes > stream.smem_bytes, "staged path must allocate FP32 SMEM");
+            if expect_smem {
+                assert!(staged.smem_bytes > stream.smem_bytes, "staged path must allocate FP32 SMEM for cols={cols}");
+            } else {
+                assert_eq!(staged.smem_bytes, 0, "narrow warp-per-row path must use zero SMEM for cols={cols}");
+                assert!(!staged.ptx_text.contains("bar.sync"), "narrow warp-per-row path must emit zero CTA barriers");
+            }
 
             let x = bf16_bytes(&vec![1.0f32; cols as usize]);
             let w = bf16_bytes(&vec![1.0f32; cols as usize]);
@@ -695,7 +702,7 @@ mod tests {
             accurate: true,
             uses_pdl: false,
             threads_per_block: 32,
-            row_width_hint: 128,
+            row_width_hint: 512,
         })
         .unwrap();
         let ln_res = run_ptx_grid(
@@ -727,6 +734,108 @@ mod tests {
         let y_mean: f32 = ln_y.iter().sum::<f32>() / (cols as f32);
         assert!(y_mean.abs() < 1e-2, "1-warp LayerNorm mean should be ~0, got {y_mean}");
 
+        // 1b. Multi-row-per-CTA warp-resident gated RMSNorm (D=128 BF16, F32 weight, non-multiple rows=19, 4 rows/CTA)
+        //     and runtime wider fallback (cols=192 on row_width_hint=128).
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let wpr_spec = RowNormSpec {
+            target_sm: TargetSm::Sm90a,
+            kind: RowNormKind::RmsNorm,
+            io_dtype: ReductionIoDType::Bf16,
+            residual: ResidualMode::None,
+            gate_form: GateForm::GateAfter,
+            gate_activation: GateActivation::Silu,
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: true,
+            has_bias: false,
+            weight_offset: false,
+            after_cast: false,
+            inverse_rounded: false,
+            weight_first: false,
+            weight_period: 1,
+            inject_group_size: 1,
+            has_stream_cotangent: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 128,
+            row_width_hint: 128,
+        };
+        let wpr_ops = RowNormOperands {
+            weight_dtype: Some(ReductionIoDType::F32),
+            ..Default::default()
+        };
+        let wpr = emit_row_norm_fwd_ptx_with_operands(wpr_spec, wpr_ops, h100).unwrap();
+        assert_eq!(wpr.smem_bytes, 0);
+        assert!(!wpr.ptx_text.contains("bar.sync"));
+        assert!(wpr.module.kernels[0].name.contains("_wpr4_"));
+        for &(nrows, ncols) in &[(19usize, 128usize), (5usize, 192usize)] {
+            let x_vals: Vec<f32> = (0..nrows * ncols)
+                .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.125)
+                .collect();
+            let g_vals: Vec<f32> = (0..nrows * ncols)
+                .map(|i| (((i * 11 + 5) % 23) as f32 - 11.0) * 0.125)
+                .collect();
+            let w_vals: Vec<f32> = (0..ncols)
+                .map(|j| 0.75 + ((j % 9) as f32) * 0.0625)
+                .collect();
+            let w_bytes: Vec<u8> = w_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let grid_x = nrows.div_ceil(4) as u32;
+            let res = run_ptx_grid(
+                &wpr.ptx_text,
+                [grid_x, 1],
+                wpr.threads_per_block,
+                wpr.smem_bytes,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_y", ParamVal::Buf(1)),
+                    ("p_stat0", ParamVal::Buf(2)),
+                    ("p_w", ParamVal::Buf(3)),
+                    ("p_gate", ParamVal::Buf(4)),
+                    ("p_rows", ParamVal::U32(nrows as u32)),
+                    ("p_cols", ParamVal::U32(ncols as u32)),
+                    ("p_eps", ParamVal::F32(1e-6)),
+                ],
+                vec![
+                    bf16_bytes(&x_vals),
+                    vec![0u8; nrows * ncols * 2],
+                    vec![0u8; nrows * 4],
+                    w_bytes,
+                    bf16_bytes(&g_vals),
+                ],
+            );
+            let got_y = read_bf16s(&res.buffers[1]);
+            let got_msq: Vec<f32> = res.buffers[2]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            let x_q = read_bf16s(&bf16_bytes(&x_vals));
+            let g_q = read_bf16s(&bf16_bytes(&g_vals));
+            for r in 0..nrows {
+                let row_x = &x_q[r * ncols..(r + 1) * ncols];
+                let row_g = &g_q[r * ncols..(r + 1) * ncols];
+                let msq: f64 = row_x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>()
+                    / (ncols as f64)
+                    + 1e-6;
+                assert!(
+                    (f64::from(got_msq[r]) - msq).abs() <= 1e-4 * msq.max(1.0),
+                    "row {r} cols={ncols} msq mismatch: got {} want {msq}",
+                    got_msq[r]
+                );
+                let inv = 1.0 / msq.sqrt();
+                for c in 0..ncols {
+                    let g = f64::from(row_g[c]);
+                    let silu = g / (1.0 + (-g).exp());
+                    let want = f64::from(row_x[c]) * inv * f64::from(w_vals[c]) * silu;
+                    let got = f64::from(got_y[r * ncols + c]);
+                    assert!(
+                        (got - want).abs() <= 2e-2 * want.abs().max(1.0),
+                        "row {r} col {c} cols={ncols}: got {got} want {want}"
+                    );
+                }
+            }
+        }
+
         // 2. Single-warp aligned BF16 FP8 row norm (v4 store -> scalar FP8 absmax/out cross-lane read).
         let fp8 = emit_row_norm_fwd_ptx(RowNormSpec {
             target_sm: TargetSm::Sm100a,
@@ -748,7 +857,7 @@ mod tests {
             accurate: true,
             uses_pdl: false,
             threads_per_block: 32,
-            row_width_hint: 128,
+            row_width_hint: 512,
         })
         .unwrap();
         let fp8_res = run_ptx_grid(
@@ -3685,6 +3794,110 @@ mod tests {
             ..base
         })
         .is_err());
+
+        // 5. Full RMSNorm backward with `stat_is_inv=true` consumes `StatsOnly` forward's
+        //    `inv_rms` directly and combines direct + correction in FP32 before BF16
+        //    rounding, matching f64 reference for both default and `inverse_rounded=true`.
+        let facts = NvidiaTargetFacts::for_sm(base.target_sm).unwrap();
+        let inv_ops = RowNormOperands { stat_is_inv: true, ..Default::default() };
+        let full_spec = RowNormSpec {
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: true,
+            accurate: true,
+            ..base
+        };
+        let dy: Vec<f32> = (0..rows * cols)
+            .map(|i| bf16_to_f32(f32_to_bf16((((i * 17 + 11) % 47) as f32 - 23.0) * 0.06)))
+            .collect();
+        let w: Vec<f32> = (0..cols)
+            .map(|c| bf16_to_f32(f32_to_bf16(0.75 + ((c * 7) % 13) as f32 * 0.04)))
+            .collect();
+        let res_plain_fwd = run_ptx_grid(
+            &fwd_plain.ptx_text,
+            [rows as u32, 1],
+            fwd_plain.threads_per_block,
+            fwd_plain.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_stat0", ParamVal::Buf(1)),
+                ("p_rows", ParamVal::U32(rows as u32)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+                ("p_eps", ParamVal::U32(eps.to_bits())),
+            ],
+            vec![bf16_bytes(&x), vec![0u8; rows * 4]],
+        );
+        let fwd_inv = read_f32s(&res_plain_fwd.buffers[1]);
+        for &(accurate, inverse_rounded) in &[(true, false), (false, false), (true, true)] {
+            let s = RowNormSpec { accurate, inverse_rounded, ..full_spec };
+            let bwd_inv = emit_row_norm_bwd_ptx_with_operands(s, inv_ops, facts).unwrap();
+            assert!(bwd_inv.symbol.contains("_sinv"));
+            let res_bwd_inv = run_ptx_grid(
+                &bwd_inv.ptx_text,
+                [rows as u32, 1],
+                bwd_inv.threads_per_block,
+                bwd_inv.smem_bytes,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_dy", ParamVal::Buf(1)),
+                    ("p_stat0", ParamVal::Buf(2)),
+                    ("p_w", ParamVal::Buf(3)),
+                    ("p_dx", ParamVal::Buf(4)),
+                    ("p_dw", ParamVal::Buf(5)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ],
+                vec![
+                    bf16_bytes(&x),
+                    bf16_bytes(&dy),
+                    res_plain_fwd.buffers[1].clone(),
+                    bf16_bytes(&w),
+                    vec![0u8; rows * cols * 2],
+                    vec![0u8; rows * cols * 4],
+                ],
+            );
+            let got_dx_inv = read_bf16s(&res_bwd_inv.buffers[4]);
+            let got_dw_part = read_f32s(&res_bwd_inv.buffers[5]);
+            for r in 0..rows {
+                let mut sum_sq = 0.0f64;
+                for c in 0..cols {
+                    let xv = x[r * cols + c] as f64;
+                    sum_sq += xv * xv;
+                }
+                let msq = sum_sq / (cols as f64) + (eps as f64);
+                let inv = 1.0 / msq.sqrt();
+                assert!((fwd_inv[r] as f64 - inv).abs() <= 1e-4 * inv);
+                let mut dot = 0.0f64;
+                for c in 0..cols {
+                    dot += (dy[r * cols + c] as f64) * (w[c] as f64) * (x[r * cols + c] as f64) * inv;
+                }
+                let corr = -0.5 * dot / (msq * (cols as f64));
+                for c in 0..cols {
+                    let exp_dx = (dy[r * cols + c] as f64) * (w[c] as f64) * inv
+                        + 2.0 * (x[r * cols + c] as f64) * corr;
+                    let tol = if inverse_rounded { 3e-2 } else { 1.5e-2 };
+                    assert!(
+                        (got_dx_inv[r * cols + c] as f64 - exp_dx).abs() <= tol * exp_dx.abs().max(1.0),
+                        "stat_is_inv dx[{r},{c}] (acc={accurate},ir={inverse_rounded}): got {} exp {exp_dx}",
+                        got_dx_inv[r * cols + c]
+                    );
+                    let exp_dw = (dy[r * cols + c] as f64) * (x[r * cols + c] as f64) * inv;
+                    assert!(
+                        (got_dw_part[r * cols + c] as f64 - exp_dw).abs() <= 2e-2 * exp_dw.abs().max(1.0),
+                        "stat_is_inv dw[{r},{c}] (acc={accurate},ir={inverse_rounded}): got {} exp {exp_dw}",
+                        got_dw_part[r * cols + c]
+                    );
+                }
+            }
+        }
+        // Reject invalid stat_is_inv combinations cleanly.
+        assert!(emit_row_norm_fwd_ptx_with_operands(full_spec, inv_ops, facts).is_err());
+        assert!(emit_row_norm_bwd_ptx_with_operands(
+            RowNormSpec { kind: RowNormKind::LayerNorm, ..full_spec },
+            inv_ops,
+            facts,
+        )
+        .is_err());
+        assert!(emit_row_norm_bwd_ptx_with_operands(base, inv_ops, facts).is_err());
     }
 
     #[test]
