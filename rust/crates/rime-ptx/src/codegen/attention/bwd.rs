@@ -4519,10 +4519,10 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             "cvta.param.u64 %rd_tmap_do, %rd_tmap_do;".into(),
         ]);
     }
-    let prod_done = if two_walk_wide {
-        "L_H_PROD_PASS_END"
-    } else if skip_bits {
+    let prod_done = if skip_bits {
         "L_H_PROD_SENTINEL"
+    } else if two_walk_wide {
+        "L_H_PROD_PASS_END"
     } else {
         "L_H_PROD_EXIT"
     };
@@ -4548,8 +4548,34 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         format!("@%p_done bra {prod_done};"),
     ]);
     emit_tile_origin_stepped(&mut body, spec, ("%r_qt", "%r_g"), ("%r_load_q", "%r_load_bh", "%r_load_head"));
-    let refills = spec.most_tiles() * (1 + u32::from(two_walk_wide)) > spec.stages
-        || (skip_bits && spec.most_tiles() >= spec.stages);
+    let tile_refills = spec
+        .most_tiles()
+        .saturating_mul(1 + u32::from(two_walk_wide))
+        .saturating_add(u32::from(two_walk_wide && skip_bits))
+        > spec.stages;
+    let sentinel_refills = spec
+        .most_tiles()
+        .saturating_add(u32::from(skip_bits))
+        .saturating_mul(1 + u32::from(two_walk_wide))
+        > spec.stages;
+    let emit_prod_advance = |body: &mut Vec<String>| {
+        if spec.stages == 1 {
+            body.extend([
+                "setp.ge.u32 %p_wrap, %r_iter, 1;".into(),
+                "@%p_wrap xor.b32 %r_par, %r_par, 1;".into(),
+            ]);
+        } else {
+            body.extend([
+                "add.u32 %r_stage, %r_stage, 1;".into(),
+                format!("setp.eq.u32 %p_wrap, %r_stage, {};", spec.stages),
+                "@%p_wrap mov.u32 %r_stage, 0;".into(),
+                format!("setp.ge.u32 %p_loads, %r_iter, {};", spec.stages),
+                "and.pred %p_wrap, %p_wrap, %p_loads;".into(),
+                "@%p_wrap xor.b32 %r_par, %r_par, 1;".into(),
+            ]);
+        }
+        body.push("add.u32 %r_iter, %r_iter, 1;".into());
+    };
     if skip_bits {
         // Warp-0 32-lane `spans.bits` check over all 64 query rows (2 passes of 32 lanes) -> zero `bar.sync 0`.
         let words = spec.block_kv / 32;
@@ -4603,7 +4629,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         "add.u32 %r_load_bar, %r_load_bar, %r_boff;".into(),
         format!("add.u32 %r_empty_bar, %r_load_bar, {};", empty_bars_off - full_bars_off),
     ]);
-    if refills {
+    if tile_refills {
         body.extend([
             format!("setp.lt.u32 %p_loads, %r_iter, {};", spec.stages),
             "@%p_loads bra L_H_PROD_ISSUE;".into(),
@@ -4628,22 +4654,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
     if skip_bits {
         body.extend(["L_H_PROD_AFTER_TMA:".into(), "bar.warp.sync 0xffffffff;".into()]);
     }
-    if spec.stages == 1 {
-        body.extend([
-            "setp.ge.u32 %p_wrap, %r_iter, 1;".into(),
-            "@%p_wrap xor.b32 %r_par, %r_par, 1;".into(),
-        ]);
-    } else {
-        body.extend([
-            "add.u32 %r_stage, %r_stage, 1;".into(),
-            format!("setp.eq.u32 %p_wrap, %r_stage, {};", spec.stages),
-            "@%p_wrap mov.u32 %r_stage, 0;".into(),
-            format!("setp.ge.u32 %p_loads, %r_iter, {};", spec.stages),
-            "and.pred %p_wrap, %p_wrap, %p_loads;".into(),
-            "@%p_wrap xor.b32 %r_par, %r_par, 1;".into(),
-        ]);
-    }
-    body.push("add.u32 %r_iter, %r_iter, 1;".into());
+    emit_prod_advance(&mut body);
     if skip_bits {
         body.push("L_H_PROD_SKIP:".into());
     }
@@ -4656,30 +4667,17 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         ]);
     }
     body.push("bra L_H_PROD_LOOP;".into());
-    if two_walk_wide {
-        body.extend([
-            "L_H_PROD_PASS_END:".into(),
-            "add.u32 %r_pass, %r_pass, 1;".into(),
-            "setp.lt.u32 %p_done, %r_pass, 2;".into(),
-            "@%p_done bra L_H_PROD_PASS;".into(),
-        ]);
-        if skip_bits {
-            body.push("bra L_H_PROD_SENTINEL;".into());
-        } else {
-            body.push("bra L_H_PROD_EXIT;".into());
-        }
-    }
     if skip_bits {
         body.extend([
             "L_H_PROD_SENTINEL:".into(),
             "elect.sync _|%p_done, 0xffffffff;".into(),
-            "@!%p_done bra L_H_PROD_EXIT;".into(),
+            format!("@!%p_done bra {};", if two_walk_wide { "L_H_PROD_SENT_DONE" } else { "L_H_PROD_EXIT" }),
             "shl.b32 %r_boff, %r_stage, 3;".into(),
             format!("add.u32 %r_load_bar, %r_smem32, {full_bars_off};"),
             "add.u32 %r_load_bar, %r_load_bar, %r_boff;".into(),
             format!("add.u32 %r_empty_bar, %r_load_bar, {};", empty_bars_off - full_bars_off),
         ]);
-        if refills {
+        if sentinel_refills {
             body.extend([
                 format!("setp.lt.u32 %p_loads, %r_iter, {};", spec.stages),
                 "@%p_loads bra L_H_PROD_SENT_WR;".into(),
@@ -4693,6 +4691,18 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             "add.u32 %r_boff, %r_smem32, %r_boff;".into(),
             format!("st.shared.u32 [%r_boff + {stage_meta_off}], 0xFFFFFFFF;"),
             "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_load_bar];".into(),
+        ]);
+        if two_walk_wide {
+            body.extend(["L_H_PROD_SENT_DONE:".into(), "bar.warp.sync 0xffffffff;".into()]);
+            emit_prod_advance(&mut body);
+        }
+    }
+    if two_walk_wide {
+        body.extend([
+            "L_H_PROD_PASS_END:".into(),
+            "add.u32 %r_pass, %r_pass, 1;".into(),
+            "setp.lt.u32 %p_done, %r_pass, 2;".into(),
+            "@%p_done bra L_H_PROD_PASS;".into(),
         ]);
     }
     body.extend([
@@ -5349,10 +5359,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         if two_walk_wide {
             // Pass 0 (`dV` only, accumulating into `%f_dk` so `%f_dv` is never allocated -> -64 regs).
             body.push("L_H_BWD_VAL_LOOP:".into());
-            body.extend([
-                "setp.ge.u32 %p_kdone, %r_kidx, %r_tiles;".into(),
-                "@%p_kdone bra L_H_BWD_VAL_DONE;".into(),
-            ]);
+            if !skip_bits {
+                body.extend([
+                    "setp.ge.u32 %p_kdone, %r_kidx, %r_tiles;".into(),
+                    "@%p_kdone bra L_H_BWD_VAL_DONE;".into(),
+                ]);
+            }
             emit_acquire_stage(&mut body, "VAL", "L_H_BWD_VAL_DONE");
             emit_issue_s_dp(&mut body, "VAL", false);
             emit_softmax_and_sync(&mut body, "VAL", Pass::Values);
@@ -5381,6 +5393,13 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             body.extend([
                 "bra L_H_BWD_VAL_LOOP;".into(),
                 "L_H_BWD_VAL_DONE:".into(),
+            ]);
+            if skip_bits {
+                // Release Pass 0's sentinel stage and advance to Pass 1's starting stage/parity.
+                body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_bar];".into());
+                emit_stage_step(&mut body);
+            }
+            body.extend([
                 "ld.param.u64 %rd_dv_base, [ptr_dv];".into(),
                 "cvta.to.global.u64 %rd_dv_base, %rd_dv_base;".into(),
             ]);

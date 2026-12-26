@@ -30,7 +30,8 @@ pub use decode::{
     emit_flash_decode_split_kv_ptx, emit_flash_decode_split_kv_ptx_with_facts,
 };
 pub use plan::{
-    AttentionLaunchPlan, BackwardMakes, GRADIENTS_MADE, checked_tile_cols, deltas_take, grad_dtype, halves_tiled,
+    AttentionLaunchPlan, BackwardMakes, GRADIENTS_MADE, backward_walks_keys, checked_tile_cols, deltas_take,
+    grad_dtype, halves_tiled,
     output_delta_resources, passes_take,
     AttentionPlanError, AttentionPlanRequest, AttentionScheduleKind, CUDA_MAX_GRID_X,
     CUDA_MAX_GRID_YZ, PrefillResources, PrefillTileConfig, backward_columns, blackwell_prefill_consumers, owns_probability_tile, splits_key_tile,
@@ -2030,6 +2031,16 @@ fn emit_two_row_scores(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_gr
         "mov.f32 %f_row_max0, 0fFF800000;".into(),
         "mov.f32 %f_row_max1, 0fFF800000;".into(),
     ]);
+    if fused_scale {
+        // When runtime `scale_log2e <= 0`, prescale raw scores once before masking so `scale == 0` never forms
+        // `(-inf) * 0 = NaN` and negative scales maximize scaled logits; positive scales skip in 1 uniform branch.
+        let prescale_done = format!("L_SM2_PS_{}", body.len());
+        body.push(format!("@%p_pos_scale bra {prescale_done};"));
+        for r in 0..4 * s_groups {
+            body.push(format!("mul.rn.f32 %f_s{r}, %f_s{r}, %f_scale;"));
+        }
+        body.push(format!("{prescale_done}:"));
+    }
     // The thread's columns' bits, which start at `%r_kv_col`.
     for slot in ["0", "1"] {
         surface::emit_span_bits(body, spec, slot, "%r_kv", Some("%r_kv_col"));
@@ -2121,7 +2132,7 @@ fn emit_two_row_softmax(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_g
         body.push(format!("setp.eq.f32 {all_masked_p}, {m_new}, 0fFF800000;"));
         body.push(format!("sub.f32 {alpha_reg}, {m_reg}, {m_new};"));
         if fused_scale {
-            body.push(format!("mul.f32 {alpha_reg}, {alpha_reg}, %f_scale;"));
+            body.push(format!("mul.f32 {alpha_reg}, {alpha_reg}, %f_s_eff;"));
         }
         body.push(format!(
             "selp.f32 {alpha_reg}, 0f00000000, {alpha_reg}, {all_masked_p};"
@@ -2130,11 +2141,12 @@ fn emit_two_row_softmax(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_g
         body.push(format!("mov.f32 {m_reg}, {m_new};"));
     }
     if fused_scale {
-        // Precompute `-m * scale_log2e` once per row so every score takes one `fma.rn.f32(s, scale_log2e, -m_scaled)`.
+        // Precompute `-m * %f_s_eff` once per row (`%f_s_eff = scale` if positive, `1.0` if prescaled) so every
+        // score takes one `fma.rn.f32(s, %f_s_eff, -m_scaled)` with zero NaN at `scale == 0` and exact negative scale.
         body.extend([
-            "mul.f32 %f_m0_new, %f_m0, %f_scale;".into(),
+            "mul.f32 %f_m0_new, %f_m0, %f_s_eff;".into(),
             "neg.f32 %f_m0_new, %f_m0_new;".into(),
-            "mul.f32 %f_m1_new, %f_m1, %f_scale;".into(),
+            "mul.f32 %f_m1_new, %f_m1, %f_s_eff;".into(),
             "neg.f32 %f_m1_new, %f_m1_new;".into(),
         ]);
     }
@@ -2150,7 +2162,7 @@ fn emit_two_row_softmax(body: &mut Vec<String>, spec: &AttentionCodegenSpec, s_g
         ] {
             for r in regs {
                 if fused_scale {
-                    body.push(format!("fma.rn.f32 %f_s{r}, %f_s{r}, %f_scale, {neg_ms};"));
+                    body.push(format!("fma.rn.f32 %f_s{r}, %f_s{r}, %f_s_eff, {neg_ms};"));
                 } else {
                     body.push(format!("sub.f32 %f_s{r}, %f_s{r}, {m_reg};"));
                 }
@@ -2423,7 +2435,7 @@ fn emit_two_row_o_epilogue(
         for m in ["%f_m0", "%f_m1"] {
             body.extend([
                 format!("setp.ne.f32 %p_zero_l, {m}, 0fFF800000;"),
-                format!("@%p_zero_l mul.f32 {m}, {m}, %f_scale;"),
+                format!("@%p_zero_l mul.f32 {m}, {m}, %f_s_eff;"),
             ]);
         }
     }
@@ -4763,6 +4775,8 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         "ld.param.u32 %r_seq_q, [seq_q];".into(),
         "ld.param.u32 %r_seq_kv, [seq_kv];".into(),
         "ld.param.f32 %f_scale, [scale_log2e];".into(),
+        "setp.gt.f32 %p_pos_scale, %f_scale, 0f00000000;".into(),
+        "selp.f32 %f_s_eff, %f_scale, 0f3f800000, %p_pos_scale;".into(),
         "mov.u64 %rd_tmap_q, tmap_q;".into(),
         "cvta.param.u64 %rd_tmap_q, %rd_tmap_q;".into(),
     ]);
@@ -5548,6 +5562,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
                     "%p_lse_w",
                     "%p_in_q",
                     "%p_first_kv",
+                    "%p_pos_scale",
                     "%p_bt_any",
                     "%p_bt_qok",
                     "%p_bt_ld",
@@ -5634,6 +5649,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
                 PtxType::F32,
                 &[
                     "%f_scale",
+                    "%f_s_eff",
                     "%f_cap",
                     "%f_m0",
                     "%f_l0",
@@ -5743,6 +5759,8 @@ fn build_mma_sync_attn_kernel(
         "ld.param.u32 %r_seq_q, [seq_q];".into(),
         "ld.param.u32 %r_seq_kv, [seq_kv];".into(),
         "ld.param.f32 %f_scale, [scale_log2e];".into(),
+        "setp.gt.f32 %p_pos_scale, %f_scale, 0f00000000;".into(),
+        "selp.f32 %f_s_eff, %f_scale, 0f3f800000, %p_pos_scale;".into(),
     ]);
     surface::emit_forward_heads(&mut body, spec);
     surface::emit_surface_setup(&mut body, spec);
@@ -6275,6 +6293,7 @@ fn build_mma_sync_attn_kernel(
                     "%p_zero_l",
                     "%p_lse_w",
                     "%p_in_q",
+                    "%p_pos_scale",
                 ],
             ),
             PtxRegDecl::bank(PtxType::B32, "%r_p", p_regs),
@@ -6368,6 +6387,7 @@ fn build_mma_sync_attn_kernel(
                 PtxType::F32,
                 &[
                     "%f_scale",
+                    "%f_s_eff",
                     "%f_cap",
                     "%f_m0",
                     "%f_l0",

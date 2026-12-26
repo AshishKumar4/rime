@@ -137,6 +137,13 @@ pub const fn delta_of_output(is_bwd: bool, makes: BackwardMakes) -> bool {
     is_bwd && !makes.query_grads && makes.delta_of_output
 }
 
+/// Whether a backward call is the query-stationary pass (`AttentionDirection::BackwardDq`), which holds a tile of
+/// queries and walks the keys on its ring (`PrefillTileConfig::walks_keys`): makes `dQ` alone without global `dQ`
+/// reductions (`!key_grads && query_grads && !adds_query_grads && !delta_of_output`).
+pub const fn backward_walks_keys(is_bwd: bool, makes: BackwardMakes) -> bool {
+    is_bwd && !makes.key_grads && makes.query_grads && !makes.adds_query_grads && !makes.delta_of_output
+}
+
 /// Whether a call's passes of 16-bit elements, the gate's, the query prologue's and the rotations' pullback's loads and
 /// stores, take `dtype`: the 16-bit types.
 pub const fn passes_take(dtype: MmaDType) -> bool {
@@ -2426,7 +2433,7 @@ pub fn derive_prefill_resources(
             stages,
             cta_div: 1,
             one_tile: walks_one_key_tile(is_bwd, mask, block_q, block_kv),
-            walks_keys: false,
+            walks_keys: backward_walks_keys(is_bwd, makes),
             key_grads: !is_bwd || makes.key_grads,
             query_grads: !is_bwd || makes.query_grads,
             adds_query_grads: is_bwd && makes.adds_query_grads,
@@ -2693,7 +2700,7 @@ fn prefill_ring_stages(
     // A stage is refilled only by a walk longer than the ring: one deeper than a stage short of its tiles holds nothing.
     // Nor deeper than `cp.async.wait_group` leaves loads on their way, where its copies are `cp.async` (an `mma.sync`
     // family's without TMA, or keys gathered on any): a deeper ring would wait on stages its products do not read.
-    let walk = walk_tiles(is_bwd, req.seq_q, req.seq_kv, block_q, block_kv);
+    let walk = walk_tiles(is_bwd && !backward_walks_keys(is_bwd, req.makes), req.seq_q, req.seq_kv, block_q, block_kv);
     let refilled = at_most(walk.saturating_sub(1), CP_ASYNC_PENDING as u64 + 1);
     match ring.step(bytes, macs, req.dtype.element_bits(), held_steps) {
         Some(step) => at_most(ring_stages(step), refilled),
@@ -2847,7 +2854,7 @@ fn check_prefill_caps(
     if !makes_take(is_bwd, req.makes, req.dtype) {
         return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
     }
-    let walks_keys = is_bwd && !delta_of_output(is_bwd, req.makes);
+    let walks_keys = is_bwd && !delta_of_output(is_bwd, req.makes) && !backward_walks_keys(is_bwd, req.makes);
     let grid_y_heads = if walks_keys {
         req.num_kv_heads
     } else {

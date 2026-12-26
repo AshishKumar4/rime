@@ -1947,7 +1947,7 @@ fn build_family_plan(
                                         stages: st,
                                         cta_div,
                                         one_tile: output_over_scores(is_bwd, walk_mask, (bq, bkv), &surface),
-                                        walks_keys: false,
+                                        walks_keys: matches!(direction, AttentionDirection::BackwardDq),
                                         key_grads: !surface.dq_only,
                                         query_grads: !surface.delta,
                                         adds_query_grads: matches!(direction, AttentionDirection::BackwardDkvDq)
