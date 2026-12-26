@@ -533,7 +533,30 @@ fn build_attention_plan(
             if kv_head_major_pages && page_size == 0 {
                 return Ok(Err("kv_head_major_pages requires page_size > 0".into()));
             }
-            let has_sinks = attrs.take_bool("has_sinks", false)?;
+            let has_sinks_attr = attrs.take_bool("has_sinks", false)?;
+            let sinks_head = match attrs.take_str("sinks")? {
+                None => false,
+                Some("head") if is_direct => true,
+                Some("head") => {
+                    return Ok(Err(format!(
+                        "{}: a split call's sinks go to its merge",
+                        req.composite_name
+                    )));
+                }
+                Some(other) => {
+                    return Ok(Err(format!(
+                        "{}: vector decode takes sinks=\"head\", not {other:?}",
+                        req.composite_name
+                    )));
+                }
+            };
+            if has_sinks_attr && sinks_head {
+                return Ok(Err(format!(
+                    "{} takes has_sinks or sinks, not both",
+                    req.composite_name
+                )));
+            }
+            let has_sinks = has_sinks_attr || sinks_head;
             let requested_block_kv = attrs.take_u32("requested_block_kv", 0)?;
             let requested_splits = if is_direct {
                 1
@@ -549,6 +572,9 @@ fn build_attention_plan(
             // whose values are its keys' or that states spans, or any other surface, is declined before its operands are read.
             if attrs.take_bool("spans", false)? {
                 return Ok(Err(format!("{}: the vector decode kernels take no spans", req.composite_name)));
+            }
+            if attrs.take_bool("sources", false)? {
+                return Ok(Err(format!("{}: the vector decode kernels take no sources", req.composite_name)));
             }
             if let Some(values) = attrs.take_str("values")?.filter(|values| *values != "value") {
                 return Ok(Err(format!("{}: the vector decode kernels read values of their own, not {values:?}", req.composite_name)));
@@ -1705,5 +1731,176 @@ mod tests {
         let mut bad_hm = dec_hm;
         bad_hm.page_size = 0;
         assert!(bad_hm.encode().is_err());
+
+        // 6. Float32 decode with explicit `precision="highest"` routes to true FP32 vector decode (`RXA4`)
+        //    for both split-KV softcap and direct `sinks="head"` calls, while `precision="default"` stays on
+        //    TF32 tensor-core forward (`RXF4`) and `sinks="head"` on split-KV is refused.
+        let highest_split_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION_DECODE_SPLIT_KV.into(),
+            composite_version: 1,
+            target: target(8, 0, false, 166_912, 108),
+            operands: vec![
+                tensor(Dtype::F32, &[4, 1, 16, 128], false),
+                tensor(Dtype::F32, &[4, 512, 8, 128], false),
+                tensor(Dtype::F32, &[4, 512, 8, 128], false),
+                tensor(Dtype::S32, &[4], false),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[64, 1, 4, 128], false),
+                tensor(Dtype::F32, &[64, 1, 4], false),
+            ],
+            attrs: vec![
+                ("mask".into(), AttrValue::Str("full".into())),
+                ("scale".into(), AttrValue::F64(0.08838834764831845)),
+                ("softcap".into(), AttrValue::Bool(true)),
+                ("softcap_val".into(), AttrValue::F64(30.0)),
+                ("requested_splits".into(), AttrValue::I64(4)),
+                ("page_size".into(), AttrValue::I64(0)),
+                ("precision".into(), AttrValue::Str("highest".into())),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(hi_plan) = plan_region(&highest_split_req).unwrap() else {
+            panic!("expected highest f32 split decode accepted");
+        };
+        assert_eq!(&hi_plan.backend_config[..4], MAGIC_STAGE4_ATTENTION_PLAN);
+        let dec_hi = Stage4AttentionPlan::decode(&hi_plan.backend_config).unwrap();
+        assert_eq!(dec_hi.kind, Stage4AttentionKind::DecodeSplitKv);
+        assert_eq!(dec_hi.io_dtype, ReductionIoDType::F32);
+        assert_eq!(dec_hi.requested_splits, 4);
+        assert!(dec_hi.softcap);
+        let hi_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: hi_plan.backend_config,
+            target: highest_split_req.target,
+            operands: vec![
+                tensor(Dtype::F32, &[4, 1, 16, 128], true),
+                tensor(Dtype::F32, &[4, 512, 8, 128], true),
+                tensor(Dtype::F32, &[4, 512, 8, 128], true),
+                tensor(Dtype::S32, &[4], true),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[64, 1, 4, 128], true),
+                tensor(Dtype::F32, &[64, 1, 4], true),
+            ],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(hi_compiled.launches.len(), 1);
+        assert_eq!(hi_compiled.launches[0].grid_dims, [32, 4, 1]);
+        assert!(hi_compiled.launches[0].tma_descriptors.is_empty());
+
+        let mut default_split_req = highest_split_req.clone();
+        default_split_req.attrs.pop();
+        default_split_req
+            .attrs
+            .push(("precision".into(), AttrValue::Str("default".into())));
+        let PlanOutcome::Accepted(def_plan) = plan_region(&default_split_req).unwrap() else {
+            panic!("expected default f32 split decode accepted");
+        };
+        assert_eq!(
+            &def_plan.backend_config[..4],
+            crate::stage4_families::MAGIC_STAGE4_FAMILIES_PLAN
+        );
+
+        let highest_direct_sinks_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
+            composite_version: 1,
+            target: target(9, 0, true, 232_448, 132),
+            operands: vec![
+                tensor(Dtype::F32, &[4, 1, 16, 64], false),
+                tensor(Dtype::F32, &[4, 512, 8, 64], false),
+                tensor(Dtype::F32, &[4, 512, 8, 64], false),
+                tensor(Dtype::S32, &[4], false),
+                tensor(Dtype::F32, &[16], false),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[4, 1, 16, 64], false),
+                tensor(Dtype::F32, &[4, 16, 1], false),
+            ],
+            attrs: vec![
+                ("mask".into(), AttrValue::Str("full".into())),
+                ("scale".into(), AttrValue::F64(0.125)),
+                ("page_size".into(), AttrValue::I64(0)),
+                ("sinks".into(), AttrValue::Str("head".into())),
+                ("precision".into(), AttrValue::Str("highest".into())),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(sinks_plan) = plan_region(&highest_direct_sinks_req).unwrap() else {
+            panic!("expected highest f32 direct decode with sinks=\"head\" accepted");
+        };
+        assert_eq!(&sinks_plan.backend_config[..4], MAGIC_STAGE4_ATTENTION_PLAN);
+        let dec_sinks = Stage4AttentionPlan::decode(&sinks_plan.backend_config).unwrap();
+        assert_eq!(dec_sinks.kind, Stage4AttentionKind::DecodeDirect);
+        assert_eq!(dec_sinks.io_dtype, ReductionIoDType::F32);
+        assert!(dec_sinks.has_sinks);
+        let sinks_compiled = compile_kernel(&CompileKernelRequest {
+            backend_config: sinks_plan.backend_config,
+            target: highest_direct_sinks_req.target,
+            operands: vec![
+                tensor(Dtype::F32, &[4, 1, 16, 64], true),
+                tensor(Dtype::F32, &[4, 512, 8, 64], true),
+                tensor(Dtype::F32, &[4, 512, 8, 64], true),
+                tensor(Dtype::S32, &[4], true),
+                tensor(Dtype::F32, &[16], true),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[4, 1, 16, 64], true),
+                tensor(Dtype::F32, &[4, 16, 1], true),
+            ],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .unwrap();
+        assert_eq!(sinks_compiled.launches.len(), 1);
+        assert_eq!(sinks_compiled.launches[0].grid_dims, [32, 1, 1]);
+        assert!(sinks_compiled.launches[0].tma_descriptors.is_empty());
+
+        let mut with_sources_false = highest_split_req.clone();
+        with_sources_false.attrs.push(("sources".into(), AttrValue::Bool(false)));
+        let PlanOutcome::Accepted(src_false_plan) = plan_region(&with_sources_false).unwrap() else {
+            panic!("expected highest f32 split decode with sources=false accepted");
+        };
+        assert_eq!(&src_false_plan.backend_config[..4], MAGIC_STAGE4_ATTENTION_PLAN);
+
+        // Unaligned page_size=24 with requested_block_kv=32 is rejected by vector decode and falls through to RXF4.
+        let unaligned_paged_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
+            composite_version: 1,
+            target: target(8, 0, false, 166_912, 108),
+            operands: vec![
+                tensor(Dtype::F32, &[2, 1, 16, 64], false),
+                tensor(Dtype::F32, &[8, 24, 8, 64], false),
+                tensor(Dtype::F32, &[8, 24, 8, 64], false),
+                tensor(Dtype::S32, &[2], false),
+                tensor(Dtype::S32, &[2, 4], false),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[2, 1, 16, 64], false),
+                tensor(Dtype::F32, &[2, 16, 1], false),
+            ],
+            attrs: vec![
+                ("mask".into(), AttrValue::Str("full".into())),
+                ("scale".into(), AttrValue::F64(0.125)),
+                ("page_size".into(), AttrValue::I64(24)),
+                ("requested_block_kv".into(), AttrValue::I64(32)),
+                ("precision".into(), AttrValue::Str("highest".into())),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(unaligned_plan) = plan_region(&unaligned_paged_req).unwrap() else {
+            panic!("expected highest f32 unaligned paged decode to fall through to RXF4");
+        };
+        assert_eq!(
+            &unaligned_plan.backend_config[..4],
+            crate::stage4_families::MAGIC_STAGE4_FAMILIES_PLAN
+        );
+
+        let mut bad_split_sinks = highest_split_req;
+        bad_split_sinks.attrs.push(("sinks".into(), AttrValue::Str("head".into())));
+        assert!(matches!(plan_region(&bad_split_sinks).unwrap(), PlanOutcome::Declined(_)));
     }
 }
