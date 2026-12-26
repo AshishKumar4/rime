@@ -5668,6 +5668,56 @@ private theorem hopper_epilogue_tma_box_spec (req : codegen.gemm.plan.GemmPlanRe
     all_goals try exact ⟨by scalar_tac, fun _ => rfl⟩
     all_goals (simpa only [↓reduceIte, Bool.false_eq_true] using (hcore .GroupedGmm _ false true (fun h => by cases h) (fun _ => rfl) (Or.inr rfl)))
 
+@[step]
+private theorem is_packed_raw_spec (raw : codegen.gemm.plan.RawOperand) :
+    codegen.gemm.plan.is_packed_raw raw ⦃ _ => True ⦄ := by
+  unfold codegen.gemm.plan.is_packed_raw
+  cases raw <;> simp [WP.spec_ok]
+
+@[step]
+private theorem gemm_uses_mbarrier_spec (f : codegen.legalize.NvidiaIsaFamily)
+    (loaded : codegen.gemm.plan.GemmRows) :
+    codegen.gemm.plan.gemm_uses_mbarrier f loaded ⦃ b =>
+      b = false ↔
+        (f = .AmpereAdaMmaSync ∨
+          (f = .BlackwellConsumerMmaTma ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true))) ⦄ := by
+  unfold codegen.gemm.plan.gemm_uses_mbarrier
+  cases f <;> cases loaded.a_tma <;> cases loaded.b_tma <;> simp [bind_ok, WP.spec_ok]
+
+@[step]
+private theorem pinned_ring_k_cap_spec (req : codegen.gemm.plan.GemmPlanRequest)
+    (uses_mbarrier : Bool) (loaded : codegen.gemm.plan.GemmRows) (tile_k : Std.U32) :
+    codegen.gemm.plan.pinned_ring_k_cap req uses_mbarrier loaded tile_k ⦃ _ => True ⦄ := by
+  unfold codegen.gemm.plan.pinned_ring_k_cap
+  by_cases htk : tile_k = 0#u32
+  · simp only [htk, ↓reduceIte, WP.spec_ok]
+  · simp only [htk, ↓reduceIte]
+    by_cases hrs : req.requested_stages != 0#u32
+    · simp only [hrs, ↓reduceIte, WP.spec_ok]
+    · simp only [hrs]
+      apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
+      · cases uses_mbarrier <;> simp only [↓reduceIte, Bool.false_eq_true, WP.spec_ok]
+      intro resets_per_tile _
+      step as ⟨b⟩
+      apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
+      · cases b
+        · simp only [Bool.false_eq_true, ↓reduceIte]; exact is_packed_raw_spec _
+        · simp only [↓reduceIte, WP.spec_ok]
+      intro k_pinned _
+      cases resets_per_tile
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+      · simp only [↓reduceIte]
+        cases k_pinned
+        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+        · simp only [↓reduceIte]
+          have htk_ne : tile_k.val ≠ 0 := fun h => htk (by scalar_tac)
+          step as ⟨q, _⟩
+          step as ⟨r, _⟩
+          apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
+          · split_ifs <;> simp only [WP.spec_ok]
+          intro kt _
+          split_ifs <;> simp only [WP.spec_ok]
+
 /-- `gemm_ring` never panics and certifies the stage budget's ring: `stages ∈ [1, 32]` (`≤ 8` on `cp.async` rings,
 `≥ 2` when auto-derived), a 1024-byte-aligned positive stride, and exact
 `total = stride * stages + gemmStageTrailerNat stages ≤ max_smem_bytes`. -/
@@ -5692,30 +5742,7 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
   | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
   | Ok raw =>
     simp only [try_branch_ok, bind_ok]
-    apply WP.spec_bind (Pₘ := fun (b : Bool) => b = true ↔ (f = .HopperWgmmaTma ∨ f = .BlackwellTcgen05Tmem))
-    · cases f <;> simp [WP.spec_ok]
-    intro b hb
-    have hmbar :
-        (if b = true then ok (f, loaded, true)
-         else do
-           let b1 ← match f with
-             | .AmpereAdaMmaSync => ok false
-             | .HopperWgmmaTma => ok false
-             | .BlackwellTcgen05Tmem => ok false
-             | .BlackwellConsumerMmaTma => ok true
-           let (gr, b2) ←
-             if b1 = true then do
-               let b3 ← if loaded.a_tma = true then ok loaded.b_tma else ok false
-               ok (loaded, b3)
-             else ok (loaded, false)
-           ok (f, gr, b2)) ⦃ t =>
-          t.2.2 = false ↔
-            (f = .AmpereAdaMmaSync ∨
-              (f = .BlackwellConsumerMmaTma ∧ ¬(loaded.a_tma = true ∧ loaded.b_tma = true))) ⦄ := by
-      cases f <;> cases b <;> cases loaded.a_tma <;> cases loaded.b_tma <;> simp_all [bind_ok, WP.spec_ok]
-    apply WP.spec_bind hmbar
-    rintro ⟨exec_family1, loaded1, uses_mbarrier⟩ hmbar_spec
-    dsimp only at hmbar_spec ⊢
+    step as ⟨uses_mbarrier, hmbar_spec⟩
     have hms :
         (if uses_mbarrier = true then ok codegen.gemm.plan.GEMM_MAX_STAGES
          else codegen.prefetch.CP_ASYNC_PENDING + 1#u32) ⦃ ms => uses_mbarrier = false → ms.val = 8 ⦄ := by
@@ -5729,16 +5756,23 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
         omega
       · simp only [↓reduceIte, WP.spec_ok]; intro h; cases h
     apply WP.spec_bind hms
-    intro max_stages hms_spec
+    intro base_max_stages hms_spec
+    step as ⟨k_cap⟩
+    have hms2 :
+        (if k_cap >= 2#u32 then if k_cap < base_max_stages then ok k_cap else ok base_max_stages
+         else ok base_max_stages) ⦃ ms => ms.val ≤ base_max_stages.val ⦄ := by
+      split_ifs <;> simp only [WP.spec_ok] <;> scalar_tac
+    apply WP.spec_bind hms2
+    intro max_stages hms2_le
     have hbud :
         (if requested_stages = 0#u32 then do
-           let b1 ← match exec_family1 with
+           let b ← match f with
              | .AmpereAdaMmaSync => ok false
              | .HopperWgmmaTma => ok true
              | .BlackwellTcgen05Tmem => ok false
              | .BlackwellConsumerMmaTma => ok false
-           if b1 = true then do
-             let (gkk, b2) ← match req.kind with
+           if b = true then do
+             let (gkk, b1) ← match req.kind with
                | .Dense => ok (codegen.gemm.plan.GemmKernelKind.Dense, true)
                | .GroupedGmm => ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, true)
                | .GroupedTgmm => ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, false)
@@ -5746,7 +5780,7 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
                | .SplitKGemvMerge => ok (codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge, false)
                | .LinearCe => ok (codegen.gemm.plan.GemmKernelKind.LinearCe, false)
                | .LinearCeMerge => ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, false)
-             if b2 = true then do
+             if b1 = true then do
                let o ← codegen.ir.checked_align_up raw 1024#u32
                match o with
                | none => ok facts.max_smem_bytes
@@ -5763,11 +5797,11 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
                    let avail ←
                      if facts1.max_smem_bytes > min_ring then facts1.max_smem_bytes - min_ring
                      else ok 0#u32
-                   let b3 ← if loaded1.a_tma = true then ok true else ok loaded1.b_tma
+                   let b2 ← if loaded.a_tma = true then ok true else ok loaded.b_tma
                    let (atom, _, ep_bytes) ←
                      codegen.gemm.plan.hopper_epilogue_tma_box
-                       { req with kind := gkk } exec_family1 warpgroups tile_n
-                       avail b3 req.persistent
+                       { req with kind := gkk } f warpgroups tile_n
+                       avail b2 req.persistent
                    if atom > 0#u32 then do
                      let i ← ep_bytes + 1024#u32
                      if facts1.max_smem_bytes > i then facts1.max_smem_bytes - ep_bytes
@@ -5779,7 +5813,7 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
          else ok facts.max_smem_bytes) ⦃ bud => bud.val ≤ facts.max_smem_bytes.val ⦄ := by
       by_cases hr0 : requested_stages = 0#u32
       · simp only [hr0, ↓reduceIte]
-        cases exec_family1 <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+        cases f <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
         all_goals try exact le_refl _
         cases req.kind <;> simp only [bind_ok, uncurry, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
         all_goals try exact le_refl _
@@ -5832,9 +5866,9 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
               apply WP.spec_bind havail
               intro avail hav_fit
               apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
-              · cases loaded1.a_tma <;> simp only [↓reduceIte, Bool.false_eq_true, WP.spec_ok]
-              intro b3 _
-              apply WP.spec_bind (hopper_epilogue_tma_box_spec _ .HopperWgmmaTma warpgroups tile_n avail b3 req.persistent)
+              · cases loaded.a_tma <;> simp only [↓reduceIte, Bool.false_eq_true, WP.spec_ok]
+              intro b2 _
+              apply WP.spec_bind (hopper_epilogue_tma_box_spec _ .HopperWgmmaTma warpgroups tile_n avail b2 req.persistent)
               rintro ⟨atom, _, ep_bytes⟩ ⟨hep_le, _⟩
               dsimp only [uncurry] at hep_le ⊢
               by_cases ha0 : atom > 0#u32
@@ -5879,20 +5913,27 @@ private theorem gemm_stages_spec (req : codegen.gemm.plan.GemmPlanRequest)
   split
   · simp only [WP.spec_ok]
   rename_i extra _
-  step as ⟨is_tgmm, _⟩
-  apply WP.spec_bind (Pₘ := fun (p : codegen.legalize.NvidiaIsaFamily × Std.U32) => p.1 = f)
-  · cases is_tgmm
-    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-    · simp only [↓reduceIte]
-      cases f <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-      all_goals split_ifs <;> simp only [bind_ok, WP.spec_ok]
-  rintro ⟨f1, requested⟩ hf1
-  dsimp only [uncurry] at hf1 ⊢
-  subst f1
   by_cases hk : tile_k = 0#u32
   · simp only [hk, ↓reduceIte, WP.spec_ok]
   simp only [hk, ↓reduceIte]
   have hk1 : 1 ≤ tile_k.val := by scalar_tac
+  step as ⟨uses_mbarrier, _⟩
+  step as ⟨k_cap⟩
+  apply WP.spec_bind (Pₘ := fun (p : codegen.legalize.NvidiaIsaFamily × Std.U32) => p.1 = f)
+  · by_cases hr0 : req.requested_stages = 0#u32
+    · simp only [hr0, ↓reduceIte]
+      by_cases hk1_cap : k_cap = 1#u32
+      · simp only [hk1_cap, ↓reduceIte, WP.spec_ok]
+      · simp only [hk1_cap, ↓reduceIte]
+        step as ⟨is_tgmm, _⟩
+        cases is_tgmm
+        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+        · simp only [↓reduceIte]
+          cases f <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    · simp only [hr0, ↓reduceIte, WP.spec_ok]
+  rintro ⟨f1, requested⟩ hf1
+  dsimp only [uncurry] at hf1 ⊢
+  subst f1
   step as ⟨r, hr⟩
   cases r with
   | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]

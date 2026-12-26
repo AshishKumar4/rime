@@ -2510,6 +2510,42 @@ fn gemm_tmem(
     }
 }
 
+const fn is_packed_raw(raw: RawOperand) -> bool {
+    matches!(raw, RawOperand::Packed { .. })
+}
+
+const fn gemm_uses_mbarrier(exec_family: NvidiaIsaFamily, loaded: GemmRows) -> bool {
+    matches!(
+        exec_family,
+        NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
+    ) || (matches!(exec_family, NvidiaIsaFamily::BlackwellConsumerMmaTma)
+        && loaded.a_tma
+        && loaded.b_tma)
+}
+
+/// Maximum stages a ring that resets at stage 0 per tile can ever occupy when a packed read
+/// prologue pins `K = Fixed(req.k)` in `FormalKernelAbi`: `ceil(req.k / tile_k)` (`>= 1`), or `0`
+/// when unbounded (`K` varies across launches or the ring persists across tiles).
+fn pinned_ring_k_cap(
+    req: GemmPlanRequest,
+    uses_mbarrier: bool,
+    loaded: GemmRows,
+    tile_k: u32,
+) -> u32 {
+    if tile_k == 0 || req.requested_stages != 0 {
+        return 0;
+    }
+    let resets_per_tile = !uses_mbarrier || !req.persistent;
+    let k_pinned = is_packed_raw(loaded.a_raw) || is_packed_raw(loaded.b_raw);
+    if !resets_per_tile || !k_pinned {
+        return 0;
+    }
+    let q = req.k / tile_k;
+    let r = req.k % tile_k;
+    let kt = if r > 0 { q.saturating_add(1) } else { q };
+    if kt == 0 { 1 } else { kt }
+}
+
 /// The ring of a block: its stages, bytes from one to the next, and shared memory with its trailer
 /// (`gemm_stage_budget_bounded`), each stage `ring_stage_bytes`. `cp.async` rings (`!uses_mbarrier`)
 /// are bounded by `CP_ASYNC_PENDING + 1` so `cp.async.wait_group (stages - 1)` stays legal; mbarrier
@@ -2529,16 +2565,17 @@ fn gemm_ring(
     requested_stages: u32,
 ) -> Result<(u32, u32, u32), GemmPlanError> {
     let raw_stage = ring_stage_bytes(req, exec_family, tile_m, tile_n, tile_k, cta_group, loaded, extra)?;
-    let uses_mbarrier = matches!(
-        exec_family,
-        NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
-    ) || (matches!(exec_family, NvidiaIsaFamily::BlackwellConsumerMmaTma)
-        && loaded.a_tma
-        && loaded.b_tma);
-    let max_stages = if uses_mbarrier {
+    let uses_mbarrier = gemm_uses_mbarrier(exec_family, loaded);
+    let base_max_stages = if uses_mbarrier {
         GEMM_MAX_STAGES
     } else {
         crate::codegen::prefetch::CP_ASYNC_PENDING + 1
+    };
+    let k_cap = pinned_ring_k_cap(req, uses_mbarrier, loaded, tile_k);
+    let max_stages = if k_cap >= 2 && k_cap < base_max_stages {
+        k_cap
+    } else {
+        base_max_stages
     };
     // On Hopper dense/grouped kernels without an explicit stage request, derive the epilogue SMEM
     // reserve from `hopper_epilogue_tma_box` itself (zero when the shape/dtype cannot use the SMEM
@@ -2631,19 +2668,23 @@ fn gemm_stages(
         Some(v) => v,
         None => return Err(GemmPlanError::SmemBudgetExceeded),
     };
+    if tile_k == 0 {
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
+    let uses_mbarrier = gemm_uses_mbarrier(exec_family, loaded);
+    let k_cap = pinned_ring_k_cap(req, uses_mbarrier, loaded, tile_k);
     // A `tgmm` whose threads all multiply each step also wait for each step's loads, its issuer among them, so a second
-    // stage would sit idle; Blackwell's and Hopper's roles run its ring ahead.
-    let requested_stages = if req.kind.is_tgmm()
-        && !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma)
-        && req.requested_stages == 0
+    // stage would sit idle; Blackwell's and Hopper's roles run its ring ahead. Likewise, a packed read prologue whose
+    // ABI fixes K to a single K-tile on a per-tile-resetting ring only ever occupies 1 stage.
+    let requested_stages = if req.requested_stages == 0
+        && (k_cap == 1
+            || (req.kind.is_tgmm()
+                && !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma)))
     {
         1
     } else {
         req.requested_stages
     };
-    if tile_k == 0 {
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
-    }
     let (stages, stage_bytes, smem_bytes) = gemm_ring(
         req,
         exec_family,

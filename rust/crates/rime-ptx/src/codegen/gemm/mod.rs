@@ -12844,6 +12844,63 @@ mod tests {
             assert!(secs.is_some_and(|v| v > 0.0), "{kind:?} should be priced: {secs:?}");
         }
     }
+
+    #[test]
+    fn sm80_packed_depth_bounds_cp_async_stages_and_passes_live_buffers() {
+        use crate::codegen::gemm::hooked::{Hooks, Read, Stored};
+        use crate::codegen::gemm::persistent::{
+            Stage4GemmSpec, emit_stage4_gemm_ptx_hooked, plan_stage4_gemm_hooked,
+        };
+        use crate::codegen::gemm::plan::{
+            GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest,
+            GemmScaleMode,
+        };
+        let sm80 = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
+        let (packing, prog) = nvfp4_natural(false);
+        let hooks = Hooks {
+            epilogue: None,
+            a: None,
+            b: Some(Read { stored: Stored::Packed(packing), program: &prog }),
+        };
+        for (req_tk, want_stages) in [(128u32, 2u32), (256u32, 1u32)] {
+            let spec = Stage4GemmSpec {
+                target_sm: TargetSm::Sm80,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::Dense,
+                    dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::F32,
+                    epilogue: GemmEpilogue::Plain,
+                    scale_mode: GemmScaleMode::None,
+                    gather_mode: GemmGatherMode::None,
+                    m: 256,
+                    n: 384,
+                    k: 256,
+                    groups: 1,
+                    accumulate: false,
+                    tiled_scales: false,
+                    persistent: true,
+                    uses_pdl: false,
+                    uses_clc: false,
+                    accurate: false,
+                    requested_tile_m: 64,
+                    requested_tile_n: 64,
+                    requested_tile_k: req_tk,
+                    requested_stages: 0,
+                    requested_splits: 1,
+                },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let planned = plan_stage4_gemm_hooked(spec, sm80, hooks).unwrap();
+            assert_eq!(planned.launch_plan.unwrap().stages, want_stages);
+            let emitted = emit_stage4_gemm_ptx_hooked(spec, sm80, hooks)
+                .expect("sm80 packed-depth GEMM must pass audit_protocol without LiveBuffers idle stages");
+            assert!(emitted.smem_bytes <= sm80.max_smem_bytes);
+        }
+    }
 }
 
 #[cfg(kani)]
