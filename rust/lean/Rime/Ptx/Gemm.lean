@@ -433,26 +433,20 @@ theorem derive_planar_snake_band_spec
 
 /-- Trailer bytes reserved past `stages` ring slots (`gemm_stage_trailer_bytes`). -/
 def gemmStageTrailerNat (stages : ℕ) : ℕ :=
-  if stages ≤ 8 then 1024 else if stages ≤ 29 then 2048 else 3072
+  if stages ≤ 8 then 1024 else 2048
 
 @[step]
 theorem gemm_stage_trailer_bytes_spec (stages : Std.U32) :
     codegen.gemm.plan.gemm_stage_trailer_bytes stages ⦃ t =>
-      t.val = gemmStageTrailerNat stages.val ∧ 1024 ≤ t.val ∧ t.val ≤ 3072 ⦄ := by
+      t.val = gemmStageTrailerNat stages.val ∧ 1024 ≤ t.val ∧ t.val ≤ 2048 ⦄ := by
   unfold codegen.gemm.plan.gemm_stage_trailer_bytes gemmStageTrailerNat
   by_cases h8 : stages ≤ 8#u32
   · simp only [h8, ↓reduceIte, WP.spec_ok]
     have : stages.val ≤ 8 := by scalar_tac
     simp [this]
-  · simp only [h8, ↓reduceIte]
+  · simp only [h8, ↓reduceIte, WP.spec_ok]
     have hgt8 : ¬ stages.val ≤ 8 := by scalar_tac
-    by_cases h29 : stages ≤ 29#u32
-    · simp only [h29, ↓reduceIte, WP.spec_ok]
-      have : stages.val ≤ 29 := by scalar_tac
-      simp [hgt8, this]
-    · simp only [h29, ↓reduceIte, WP.spec_ok]
-      have hgt29 : ¬ stages.val ≤ 29 := by scalar_tac
-      simp [hgt8, hgt29]
+    simp [hgt8]
 
 /-- `gemm_stage_budget_bounded` never panics and certifies `stages ∈ [1, min(32, max_stages)]` (`≥ 2` when
 auto-derived), a 1024-byte-aligned positive `stage_stride`, and exact
@@ -571,54 +565,15 @@ theorem gemm_stage_budget_bounded_spec
                if max_smem_bytes > 2048#u32 then do
                  let i ← max_smem_bytes - 2048#u32
                  let n ← i / v
-                 let c ← if cap < 29#u32 then ok cap else ok 29#u32
-                 if n > c then ok c else ok n
+                 if n > cap then ok cap else ok n
                else ok 0#u32
              else ok 0#u32) ⦃ f2 =>
-              f2.val ≤ 29 ∧ f2.val ≤ cap.val ∧ (f2.val > 0 → v.val * f2.val + 2048 ≤ max_smem_bytes.val) ⦄ := by
+              f2.val ≤ 32 ∧ f2.val ≤ cap.val ∧ (f2.val > 0 → v.val * f2.val + 2048 ≤ max_smem_bytes.val) ⦄ := by
           by_cases hc8 : cap > 8#u32
           · simp only [hc8, ↓reduceIte]
             by_cases hsm : max_smem_bytes > 2048#u32
             · simp only [hsm, ↓reduceIte]
               have hsub : 2048 ≤ max_smem_bytes.val := by scalar_tac
-              step as ⟨i, hi⟩
-              step as ⟨n, hn⟩
-              have hc : (if cap < 29#u32 then ok cap else ok 29#u32) ⦃ c => c.val ≤ 29 ∧ c.val ≤ cap.val ⦄ := by
-                by_cases hlt : cap < 29#u32
-                · simp only [hlt, ↓reduceIte, WP.spec_ok]; exact ⟨by scalar_tac, le_refl _⟩
-                · simp only [hlt, ↓reduceIte, WP.spec_ok]; exact ⟨by decide, by scalar_tac⟩
-              apply WP.spec_bind hc
-              intro c ⟨hc_le, hc_cap⟩
-              by_cases hgt : n > c
-              · simp only [hgt, ↓reduceIte, WP.spec_ok]
-                have hle : c.val ≤ n.val := by scalar_tac
-                have hmul : v.val * c.val ≤ i.val :=
-                  le_trans (Nat.mul_le_mul_left v.val hle) (by rw [hn]; exact Nat.mul_div_le i.val v.val)
-                exact ⟨hc_le, hc_cap, fun _ => by omega⟩
-              · simp only [hgt, ↓reduceIte, WP.spec_ok]
-                have hle : n.val ≤ c.val := by scalar_tac
-                have hmul : v.val * n.val ≤ i.val := by rw [hn]; exact Nat.mul_div_le i.val v.val
-                exact ⟨by omega, by omega, fun _ => by omega⟩
-            · simp only [hsm, ↓reduceIte, WP.spec_ok]
-              exact ⟨by decide, Nat.zero_le _, fun h => by simp at h⟩
-          · simp only [hc8, ↓reduceIte, WP.spec_ok]
-            exact ⟨by decide, Nat.zero_le _, fun h => by simp at h⟩
-        apply WP.spec_bind hfit2
-        intro fit2 hf2
-        have hfit3 :
-            (if cap > 29#u32 then
-               if max_smem_bytes > 3072#u32 then do
-                 let i ← max_smem_bytes - 3072#u32
-                 let n ← i / v
-                 if n > cap then ok cap else ok n
-               else ok 0#u32
-             else ok 0#u32) ⦃ f3 =>
-              f3.val ≤ 32 ∧ f3.val ≤ cap.val ∧ (f3.val > 0 → v.val * f3.val + 3072 ≤ max_smem_bytes.val) ⦄ := by
-          by_cases hc29 : cap > 29#u32
-          · simp only [hc29, ↓reduceIte]
-            by_cases hsm : max_smem_bytes > 3072#u32
-            · simp only [hsm, ↓reduceIte]
-              have hsub : 3072 ≤ max_smem_bytes.val := by scalar_tac
               step as ⟨i, hi⟩
               step as ⟨n, hn⟩
               by_cases hgt : n > cap
@@ -633,33 +588,24 @@ theorem gemm_stage_budget_bounded_spec
                 exact ⟨by omega, hle, fun _ => by omega⟩
             · simp only [hsm, ↓reduceIte, WP.spec_ok]
               exact ⟨by decide, Nat.zero_le _, fun h => by simp at h⟩
-          · simp only [hc29, ↓reduceIte, WP.spec_ok]
+          · simp only [hc8, ↓reduceIte, WP.spec_ok]
             exact ⟨by decide, Nat.zero_le _, fun h => by simp at h⟩
-        apply WP.spec_bind hfit3
-        intro fit3 hf3
+        apply WP.spec_bind hfit2
+        intro fit2 hf2
         have hst :
-            (if fit3 > 29#u32 then ok fit3
-             else if fit2 > 8#u32 then ok fit2
-             else ok fit1) ⦃ st =>
+            (if fit2 > 8#u32 then ok fit2 else ok fit1) ⦃ st =>
               st.val ≤ 32 ∧ st.val ≤ cap.val ∧
               (st.val > 0 → v.val * st.val + gemmStageTrailerNat st.val ≤ max_smem_bytes.val) ⦄ := by
-          by_cases h3 : fit3 > 29#u32
-          · simp only [h3, ↓reduceIte, WP.spec_ok]
-            have h3v : fit3.val > 29 := by scalar_tac
-            have htr : gemmStageTrailerNat fit3.val = 3072 := by
+          by_cases h2 : fit2 > 8#u32
+          · simp only [h2, ↓reduceIte, WP.spec_ok]
+            have h2v : fit2.val > 8 := by scalar_tac
+            have htr : gemmStageTrailerNat fit2.val = 2048 := by
               unfold gemmStageTrailerNat; split_ifs <;> omega
-            exact ⟨hf3.1, hf3.2.1, fun _ => by rw [htr]; exact hf3.2.2 (by omega)⟩
-          · simp only [h3, ↓reduceIte]
-            by_cases h2 : fit2 > 8#u32
-            · simp only [h2, ↓reduceIte, WP.spec_ok]
-              have h2v : fit2.val > 8 := by scalar_tac
-              have htr : gemmStageTrailerNat fit2.val = 2048 := by
-                unfold gemmStageTrailerNat; split_ifs <;> omega
-              exact ⟨by omega, hf2.2.1, fun _ => by rw [htr]; exact hf2.2.2 (by omega)⟩
-            · simp only [h2, ↓reduceIte, WP.spec_ok]
-              have htr : gemmStageTrailerNat fit1.val = 1024 := by
-                unfold gemmStageTrailerNat; split_ifs <;> omega
-              exact ⟨by omega, hf1.2.1, fun hpos => by rw [htr]; exact hf1.2.2 hpos⟩
+            exact ⟨hf2.1, hf2.2.1, fun _ => by rw [htr]; exact hf2.2.2 (by omega)⟩
+          · simp only [h2, ↓reduceIte, WP.spec_ok]
+            have htr : gemmStageTrailerNat fit1.val = 1024 := by
+              unfold gemmStageTrailerNat; split_ifs <;> omega
+            exact ⟨by omega, hf1.2.1, fun hpos => by rw [htr]; exact hf1.2.2 hpos⟩
         apply WP.spec_bind hst
         intro st ⟨hst_le, hst_cap, hst_fit⟩
         by_cases hlt2 : st < 2#u32
