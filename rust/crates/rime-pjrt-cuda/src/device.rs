@@ -36,6 +36,8 @@ fn failed(why: RuntimeError) -> Error {
     const NO_MEMORY: DriverError = DriverError(sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY);
     match why {
         RuntimeError::Driver(NO_MEMORY) => Error::exhausted("the device has no memory left for this"),
+        // Another rank failed, which says why itself.
+        RuntimeError::Peer { .. } => rime_pjrt::exchange::left_alone(),
         why => Error::internal(why.to_string()),
     }
 }
