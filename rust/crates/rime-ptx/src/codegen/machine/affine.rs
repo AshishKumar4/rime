@@ -150,12 +150,32 @@ impl ScratchSizeBound {
     }
 }
 
+/// Outcome distinction for [`verify_affine_scratch_coverage_classified`]: a proven safety/race
+/// defect versus a non-affine control-flow/address pattern the symbolic prover cannot summarize.
+#[derive(Debug, Clone)]
+pub(crate) enum AffineError {
+    Defect(String),
+    Unproven(String),
+}
+
+impl AffineError {
+    pub(crate) fn into_string(self) -> String {
+        match self {
+            Self::Defect(s) | Self::Unproven(s) => s,
+        }
+    }
+}
+
 /// Scratch buffer target verified by [`verify_affine_scratch_coverage`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ScratchTarget {
     pub(crate) scratch: usize,
     pub(crate) buffer: usize,
     pub(crate) must_cover: bool,
+    /// True when the scratch starts initialized and the kernel only performs commuting global
+    /// reductions (`red.global`) into it: bounds, natural alignment, and writable permission are
+    /// still verified across every cluster, while cross-cluster write/read race checks are relaxed.
+    pub(crate) commuting_reductions: bool,
     /// Guaranteed multilinear lower bound on this scratch buffer's byte length across all
     /// launches admitted by the ABI (`None` under `Concrete`, which uses exact `buffer.bytes`).
     pub(crate) abi_size_bound: Option<ScratchSizeBound>,
@@ -615,7 +635,7 @@ fn reject_reachable_scratch_accesses(
     seeds: &[usize],
     may_scratch: &[bool],
     reason: &str,
-) -> Result<(), String> {
+) -> Result<(), AffineError> {
     let mut visited = vec![false; program.ops.len()];
     let mut work = VecDeque::new();
     for &seed in seeds {
@@ -629,7 +649,10 @@ fn reject_reachable_scratch_accesses(
         if let Some(base) = inst_global_base(&op.inst)
             && may_scratch[base as usize]
         {
-            return Err(format!("unverified scratch access at `{}` {reason}", program.text(at)));
+            return Err(AffineError::Unproven(format!(
+                "unverified scratch access at `{}` {reason}",
+                program.text(at)
+            )));
         }
         let mut enqueue = |next: usize| {
             if next < program.ops.len() && !visited[next] {
@@ -857,7 +880,7 @@ impl CheckCtx<'_> {
         written_ctx: (&LoopScratchSpans, &LoopScratchSpans),
         k_max: i128,
         stmt_text: &str,
-    ) -> Result<Option<(usize, AffineSpan, LoopSpan)>, String> {
+    ) -> Result<Option<(usize, AffineSpan, LoopSpan)>, AffineError> {
         let max_idx4 = self.max_idx4(k_max);
         let addr_sym = match regs[access.base_reg as usize] {
             Sym::Affine { buf: Some(b), base, coeff } => match base.checked_add(i128::from(access.offset)) {
@@ -876,20 +899,22 @@ impl CheckCtx<'_> {
                 let buf = &self.launch.buffers[b];
                 let coeff3 = [coeff[0], coeff[1], coeff[2]];
                 if access.write && !buf.writable {
-                    return Err(format!("scratch access at `{stmt_text}` writes read-only buffer {b}"));
+                    return Err(AffineError::Defect(format!(
+                        "scratch access at `{stmt_text}` writes read-only buffer {b}"
+                    )));
                 }
                 if align > 1
                     && (base.rem_euclid(align) != 0
                         || (0..4).any(|a| max_idx4[a] > 0 && coeff[a].rem_euclid(align) != 0))
                 {
-                    return Err(format!(
+                    return Err(AffineError::Defect(format!(
                         "scratch access at `{stmt_text}` is not {align}-byte aligned across all clusters"
-                    ));
+                    )));
                 }
                 if !(0..3).all(|a| self.fixed_axes[a] || coeff[a] >= 0) {
-                    return Err(format!(
+                    return Err(AffineError::Defect(format!(
                         "scratch access at `{stmt_text}` has negative stride on a dynamic grid axis"
-                    ));
+                    )));
                 }
                 let buf_bytes = i128::from(buf.bytes);
                 let check_endpoint = |ep_base: i128| -> bool {
@@ -914,9 +939,9 @@ impl CheckCtx<'_> {
                 let endpoints_ok = check_endpoint(base)
                     && (k_max == 0 || end_base.is_some_and(check_endpoint));
                 if !endpoints_ok {
-                    return Err(format!(
+                    return Err(AffineError::Defect(format!(
                         "scratch access at `{stmt_text}` may exceed bounds of buffer {b} ({buf_bytes} B)"
-                    ));
+                    )));
                 }
                 let loop_span = LoopSpan {
                     base,
@@ -926,7 +951,9 @@ impl CheckCtx<'_> {
                     trip: k_max + 1,
                 };
                 let Some(hull_span) = loop_span.hull_span() else {
-                    return Err(format!("scratch access at `{stmt_text}` overflows loop hull"));
+                    return Err(AffineError::Defect(format!(
+                        "scratch access at `{stmt_text}` overflows loop hull"
+                    )));
                 };
                 if access.reads_prior && !buf.initialized {
                     let (prior_written, pass_written) = written_ctx;
@@ -1062,9 +1089,9 @@ impl CheckCtx<'_> {
                             merged.iter().any(|&(lo, hi)| lo <= base && base + total <= hi)
                         });
                     if !(covered_by_prior || covered_by_pass) {
-                        return Err(format!(
+                        return Err(AffineError::Defect(format!(
                             "scratch access at `{stmt_text}` may read uninitialized buffer {b}"
-                        ));
+                        )));
                     }
                 }
                 Ok(Some((b, hull_span, loop_span)))
@@ -1072,7 +1099,9 @@ impl CheckCtx<'_> {
             Sym::Affine { buf: Some(_), .. } => Ok(None),
             _ => {
                 if self.may_scratch[access.base_reg as usize] {
-                    Err(format!("scratch access at `{stmt_text}` has non-affine or wrapping address"))
+                    Err(AffineError::Unproven(format!(
+                        "scratch access at `{stmt_text}` has non-affine or wrapping address"
+                    )))
                 } else {
                     Ok(None)
                 }
@@ -1086,7 +1115,7 @@ impl CheckCtx<'_> {
         regs: &[Sym],
         thread_written: &LoopScratchSpans,
         stmt_text: &str,
-    ) -> Result<Option<(usize, LoopSpan)>, String> {
+    ) -> Result<Option<(usize, LoopSpan)>, AffineError> {
         let empty_pass = LoopScratchSpans::new();
         let Some((b, hull_span, loop_span)) =
             self.validate_access(access, regs, (thread_written, &empty_pass), 0, stmt_text)?
@@ -1570,7 +1599,7 @@ fn eval_unknown_diamond(
     written_ctx: (&LoopScratchSpans, &LoopScratchSpans),
     fixed_params: Option<&[bool]>,
     batch: &mut AccessBatch,
-) -> Result<(), String> {
+) -> Result<(), AffineError> {
     let max_idx4 = ctx.max_idx4(k_max);
     let mut branch_regs = regs.to_vec();
     let mut pending_forgets: Vec<(usize, Range<usize>)> = Vec::new();
@@ -1871,7 +1900,7 @@ fn simulate_loop_range(
     fixed_params: Option<&[bool]>,
     check_accesses: bool,
     batch: &mut AccessBatch,
-) -> Result<Option<Option<(Sym, Sym)>>, String> {
+) -> Result<Option<Option<(Sym, Sym)>>, AffineError> {
     let max_idx4 = ctx.max_idx4(k_cur);
     let mut setp_operands: Option<(Sym, Sym)> = None;
     let mut pc = start_pc;
@@ -2001,7 +2030,7 @@ fn simulate_loop_pass(
     pre_loop_written: &LoopScratchSpans,
     fixed_params: Option<&[bool]>,
     check_accesses: bool,
-) -> Result<Option<LoopPassResult>, String> {
+) -> Result<Option<LoopPassResult>, AffineError> {
     let mut regs = regs_start.to_vec();
     let mut batch = AccessBatch::default();
     let mut pass_written = LoopScratchSpans::new();
@@ -2083,7 +2112,7 @@ fn try_summarize_fixed_loop(
     must_writes: &mut LoopScratchSpans,
     thread_written: &mut LoopScratchSpans,
     fixed_params: Option<&[bool]>,
-) -> Result<Option<(Vec<Sym>, usize)>, String> {
+) -> Result<Option<(Vec<Sym>, usize)>, AffineError> {
     let Some(info) = analyze_natural_loop(program, header, latch, Some(ctx.may_scratch)) else {
         return Ok(None);
     };
@@ -2391,7 +2420,7 @@ fn check_reads_race_free(
     slab_hi: i128,
     fixed_axes: [bool; 3],
     concrete_idx: [i128; 3],
-) -> Result<(), String> {
+) -> Result<(), AffineError> {
     let w_range = affine_bounds(slab_lo, write_stride, concrete_idx).and_then(|(lo, _)| {
         affine_bounds(slab_hi, write_stride, concrete_idx).map(|(_, hi)| (lo, hi))
     });
@@ -2410,10 +2439,10 @@ fn check_reads_race_free(
             r.coeff == [0, 0, 0] && r.base + r.width <= slab_lo && non_neg_write
         };
         if !disjoint_from_all_writes {
-            return Err(format!(
+            return Err(AffineError::Defect(format!(
                 "scratch {scratch} read [{}, +{}) with stride {:?} may race with another cluster's write slab [{slab_lo}, {slab_hi}) stride {:?}",
                 r.base, r.width, r.coeff, write_stride
-            ));
+            )));
         }
     }
     Ok(())
@@ -2429,12 +2458,22 @@ pub(crate) fn verify_affine_scratch_coverage(
     scratches: &[ScratchTarget],
     scope: &AffineScope,
 ) -> Result<HashMap<usize, u32>, String> {
+    verify_affine_scratch_coverage_classified(program, launch, scratches, scope)
+        .map_err(AffineError::into_string)
+}
+
+pub(crate) fn verify_affine_scratch_coverage_classified(
+    program: &Program<'_>,
+    launch: &Launch,
+    scratches: &[ScratchTarget],
+    scope: &AffineScope,
+) -> Result<HashMap<usize, u32>, AffineError> {
     if scratches.is_empty() {
         return Ok(HashMap::new());
     }
     let counts: [u64; 3] = std::array::from_fn(|a| u64::from(launch.grid[a] / launch.cluster[a]));
     if counts.contains(&0) {
-        return Err(format!("invalid empty cluster grid {:?}", launch.grid));
+        return Err(AffineError::Defect(format!("invalid empty cluster grid {:?}", launch.grid)));
     }
     let (fixed_axes, max_counts, fixed_params): ([bool; 3], [u64; 3], Option<&[bool]>) = match scope
     {
@@ -2534,7 +2573,9 @@ pub(crate) fn verify_affine_scratch_coverage(
                 from_backedge = false;
                 steps += 1;
                 if steps > MAX_STEPS {
-                    return Err("symbolic affine scratch audit exceeded step limit".into());
+                    return Err(AffineError::Unproven(
+                        "symbolic affine scratch audit exceeded step limit".into(),
+                    ));
                 }
                 let op = &program.ops[pc];
                 let guard_state = match &op.guard {
@@ -2646,10 +2687,10 @@ pub(crate) fn verify_affine_scratch_coverage(
         let mut cluster_write_slab: Option<([i128; 3], i128, i128)> = None;
         if must_cover {
             let Some(raw_list) = must_writes.get(&buf) else {
-                return Err(format!(
+                return Err(AffineError::Defect(format!(
                     "uninitialized producer scratch {s} has no unconditional wrap-free affine stores on grid {:?}",
                     launch.grid
-                ));
+                )));
             };
             let list = collapse_must_writes(raw_list);
             let mut by_stride: BTreeMap<[i128; 3], Vec<(i128, i128)>> = BTreeMap::new();
@@ -2720,31 +2761,31 @@ pub(crate) fn verify_affine_scratch_coverage(
                 }
             }
             let Some((win_coeff, a0, end0)) = cluster_write_slab else {
-                return Err(format!(
+                return Err(AffineError::Defect(format!(
                     "uninitialized producer scratch {s} lacks a disjoint, wrap-free, common-stride affine tiling of all {total_bytes} B on grid {:?}",
                     launch.grid
-                ));
+                )));
             };
             if multi_cluster && let Some(all_w) = ctx.may_writes.get(&buf) {
                 for w in all_w {
                     if w.coeff != win_coeff || w.base < a0 || w.base + w.width > end0 {
-                        return Err(format!(
+                        return Err(AffineError::Defect(format!(
                             "scratch {s} write [{}, +{}) with stride {:?} conflicts with cluster tile [{a0}, {end0}) stride {:?}",
                             w.base, w.width, w.coeff, win_coeff
-                        ));
+                        )));
                     }
                 }
             }
-        } else if multi_cluster && let Some(all_w) = ctx.may_writes.get(&buf) {
+        } else if multi_cluster && !target.commuting_reductions && let Some(all_w) = ctx.may_writes.get(&buf) {
             let stride = all_w[0].coeff;
             let mut min_b = all_w[0].base;
             let mut max_e = all_w[0].base + all_w[0].width;
             for w in all_w {
                 if w.coeff != stride {
-                    return Err(format!(
+                    return Err(AffineError::Defect(format!(
                         "scratch {s} mixes write strides {:?} and {:?} across clusters",
                         stride, w.coeff
-                    ));
+                    )));
                 }
                 min_b = min_b.min(w.base);
                 max_e = max_e.max(w.base + w.width);
@@ -2754,9 +2795,9 @@ pub(crate) fn verify_affine_scratch_coverage(
             for a in 0..3 {
                 if counts[a] > 1 {
                     if stride[a] == 0 {
-                        return Err(format!(
+                        return Err(AffineError::Defect(format!(
                             "scratch {s} write has zero stride on active grid axis {a} (cross-cluster race)"
-                        ));
+                        )));
                     }
                     active.push((u128::from(counts[a]), stride[a].unsigned_abs()));
                 }
@@ -2765,13 +2806,13 @@ pub(crate) fn verify_affine_scratch_coverage(
             let mut span = slab;
             for (count, abs_s) in active {
                 if abs_s < span {
-                    return Err(format!(
+                    return Err(AffineError::Defect(format!(
                         "scratch {s} cluster write stride {abs_s} overlaps slab width {span}"
-                    ));
+                    )));
                 }
                 let Some(next) = (count - 1).checked_mul(abs_s).and_then(|v| span.checked_add(v))
                 else {
-                    return Err(format!("scratch {s} affine write span overflow"));
+                    return Err(AffineError::Defect(format!("scratch {s} affine write span overflow")));
                 };
                 span = next;
             }
@@ -2848,6 +2889,7 @@ mod tests {
             scratch: 0,
             buffer: 1,
             must_cover,
+            commuting_reductions: false,
             abi_size_bound: None,
         };
         verify_affine_scratch_coverage(&program, &launch, &[target], &AffineScope::Concrete)

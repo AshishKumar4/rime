@@ -210,7 +210,7 @@ fn try_fuse_batched_matmul(
     ) else {
         return None;
     };
-    let mut best: Option<(f64, usize, Replacement)> = None;
+    let mut candidates: Vec<(f64, usize, usize, Replacement)> = Vec::new();
     let mut consider = |epilogue: GemmEpilogue,
                         extra_ops: Vec<SlotShape>,
                         out_val: ValueId,
@@ -255,6 +255,8 @@ fn try_fuse_batched_matmul(
             ("accurate".to_owned(), AttrVal::Bool(options.accurate)),
             ("output_dtype".to_owned(), AttrVal::Str(out_shape.dtype.wire_tag().to_owned())),
         ];
+        let ord = candidates.len();
+        let n_rep = replaced_nodes.len();
         let candidate = Replacement {
             anchor: dot_id,
             replaced_nodes,
@@ -264,21 +266,17 @@ fn try_fuse_batched_matmul(
             results,
             estimated_saved_seconds: saved_seconds,
         };
-        if admit(&candidate) {
-            let key = (saved_seconds, candidate.replaced_nodes.len());
-            let better = match &best {
-                None => true,
-                Some((bs, bn, _)) => key.0 > *bs + 1e-12 || ((key.0 - *bs).abs() <= 1e-12 && key.1 > *bn),
-            };
-            if better {
-                best = Some((key.0, key.1, candidate));
-            }
-        }
+        candidates.push((saved_seconds, n_rep, ord, candidate));
     };
 
-    // Candidate 1: single-consumer residual add `dot_out + residual` (when `dot_out` does not escape).
+    // Candidate 1: single-consumer residual add `dot_out + residual` (when `dot_out` does not escape
+    // AND `dot_out` is F32 — `rime.batched_gemm` adds residual in FP32 before narrowing, so folding
+    // BF16/F16 residuals would drop the intermediate dot rounding).
     let dot_users = index.users_of(bm.out_val);
-    if dot_users.len() == 1 && !index.is_graph_output(bm.out_val) {
+    if graph.value_shape(bm.out_val).dtype == Dtype::F32
+        && dot_users.len() == 1
+        && !index.is_graph_output(bm.out_val)
+    {
         let user_id = dot_users[0];
         if !claimed.contains(&user_id) {
             let user = graph.node(user_id);
@@ -314,7 +312,20 @@ fn try_fuse_batched_matmul(
 
     // Candidate 2: bare `rime.batched_gemm`.
     consider(GemmEpilogue::Plain, Vec::new(), bm.out_val, vec![dot_id], 0.0);
-    best.map(|(_, _, rep)| rep)
+    candidates.sort_by(|a, b| {
+        let diff = b.0 - a.0;
+        if diff.abs() > 1e-12 {
+            diff.total_cmp(&0.0)
+        } else {
+            b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2))
+        }
+    });
+    for (_, _, _, rep) in candidates {
+        if admit(&rep) {
+            return Some(rep);
+        }
+    }
+    None
 }
 
 /// Extracts dense matmul geometry from an unhooked, plain `rime.gemm` composite so surrounding
@@ -513,8 +524,9 @@ fn try_fuse_matmul(
     };
     let epi = capture_epilogue(graph, index, claimed, dot_id, mm.out_val, &out_grid);
 
-    // Evaluate all 8 `(use_a, use_b, use_e)` hook subsets and rank globally by CM02 whole-region
-    // savings (`estimated_saved_seconds`), breaking ties by most absorbed nodes.
+    // Collect all feasible `(use_a, use_b, use_e)` hook subsets WITHOUT committing to the
+    // contracted DAG yet, rank them globally by CM02 whole-region savings (`estimated_saved_seconds`,
+    // breaking ties by most absorbed nodes), and commit the highest-scoring admissible candidate.
     let variants: [(bool, bool, bool); 8] = [
         (true, true, true),
         (true, false, true),
@@ -526,8 +538,8 @@ fn try_fuse_matmul(
         (false, false, false),
     ];
 
-    let mut best: Option<(f64, usize, Replacement)> = None;
-    for (use_a, use_b, use_e) in variants {
+    let mut candidates: Vec<(f64, usize, u8, usize, Replacement)> = Vec::new();
+    for (variant_ord, (use_a, use_b, use_e)) in variants.into_iter().enumerate() {
         if require_hook && !(use_a || use_b || use_e) {
             continue;
         }
@@ -720,7 +732,6 @@ fn try_fuse_matmul(
             let mut credited_pro_nodes: HashSet<NodeId> = HashSet::new();
             let mut any_pro_materialized = false;
             let mut replayed_bytes = 0u64;
-            let mut dominated_kept_prologue = false;
             for (pro, target_val) in [(ca, mm.a_val), (cb, mm.b_val)] {
                 let Some(pro) = pro else {
                     continue;
@@ -736,31 +747,28 @@ fn try_fuse_matmul(
                 }
                 any_pro_materialized = true;
                 let any_kept = mat_nodes.iter().any(|n| keep.contains(n));
-                if any_kept {
-                    let mut pro_read_bytes = graph.value_shape(pro.root_val).byte_size().unwrap_or(0);
+                let any_removed = mat_nodes.iter().any(|n| !keep.contains(n));
+                if any_kept && !any_removed {
+                    // Entire prologue still runs standalone and writes `target_val` (zero launch
+                    // elimination). `bare_s - fused_s` already prices any `root` vs `target_val`
+                    // narrowing via `GemmReads`; replaying the prologue still pays extra DRAM reads
+                    // for any side buffers that bare GEMM would not touch.
                     for side in &pro.hook.sides {
                         if let Some(sv) = side.value {
-                            pro_read_bytes = pro_read_bytes
+                            replayed_bytes = replayed_bytes
                                 .saturating_add(graph.value_shape(sv).byte_size().unwrap_or(0));
                         }
                     }
-                    let target_bytes = graph.value_shape(target_val).byte_size().unwrap_or(0);
-                    // A kept prologue still runs standalone and writes `target_val`: replaying it
-                    // inside the GEMM can only save bandwidth when `root + sides` is strictly
-                    // narrower than `target_val` (e.g. narrow stored weights).
-                    if pro_read_bytes >= target_bytes {
-                        dominated_kept_prologue = true;
-                        break;
-                    }
-                    replayed_bytes = replayed_bytes.saturating_add(pro_read_bytes);
-                } else if mat_nodes.iter().any(|&n| credited_pro_nodes.insert(n)) {
+                } else if mat_nodes.iter().any(|&n| !keep.contains(&n) && credited_pro_nodes.insert(n)) {
                     for &n in &mat_nodes {
-                        credited_pro_nodes.insert(n);
+                        if !keep.contains(&n) {
+                            credited_pro_nodes.insert(n);
+                        }
                     }
                     // The eliminated intermediate buffer is `target_val` (written by the standalone
-                    // prologue and read by the bare GEMM); both paths still read `pro.root_val`, while
-                    // `bare_s` and `fused_s` both price the operand's device bytes at the MMA dtype (the
-                    // fused one its staged rows as they lie, `GemmReads`).
+                    // prologue and read by the bare GEMM); both paths still read the frontier
+                    // (`pro.root_val`), while `bare_s` and `fused_s` both price the operand's
+                    // device bytes at the MMA dtype (the fused one its staged rows as they lie).
                     let target_bytes = graph.value_shape(target_val).byte_size().unwrap_or(0);
                     boundary_saved_bytes =
                         boundary_saved_bytes.saturating_add(target_bytes.saturating_mul(2));
@@ -773,12 +781,12 @@ fn try_fuse_matmul(
                         &mut only_region_memo,
                     );
                     severed_bytes = severed_bytes.saturating_add(s_bytes);
-                    if s_cnt == 0 {
+                    if s_cnt == 0 && !any_kept {
                         net_eliminated_kernels += 1.0;
                     }
                 }
             }
-            if dominated_kept_prologue || (!ce_materialized && !any_pro_materialized) {
+            if !ce_materialized && !any_pro_materialized {
                 continue;
             }
             let bw_bytes_per_s = crate::dram_bytes_per_sec(target);
@@ -854,6 +862,8 @@ fn try_fuse_matmul(
             attrs.push(("prologue_b".to_owned(), AttrVal::Str(b.hook.program.canonical())));
         }
 
+        let n_rep = replaced_nodes.len();
+        let hook_count = u8::from(use_a) + u8::from(use_b) + u8::from(use_e);
         let candidate = Replacement {
             anchor: dot_id,
             replaced_nodes,
@@ -863,21 +873,24 @@ fn try_fuse_matmul(
             results,
             estimated_saved_seconds: saved_seconds,
         };
-        if admit(&candidate) {
-            let key = (saved_seconds, candidate.replaced_nodes.len());
-            let better = match &best {
-                None => true,
-                Some((best_s, best_n, _)) => {
-                    key.0 > *best_s + 1e-12
-                        || ((key.0 - *best_s).abs() <= 1e-12 && key.1 > *best_n)
-                }
-            };
-            if better {
-                best = Some((key.0, key.1, candidate));
-            }
+        candidates.push((saved_seconds, n_rep, hook_count, variant_ord, candidate));
+    }
+    candidates.sort_by(|a, b| {
+        let diff = b.0 - a.0;
+        if diff.abs() > 1e-12 {
+            diff.total_cmp(&0.0)
+        } else {
+            b.1.cmp(&a.1)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        }
+    });
+    for (_, _, _, _, rep) in candidates {
+        if admit(&rep) {
+            return Some(rep);
         }
     }
-    best.map(|(_, _, rep)| rep)
+    None
 }
 
 /// Walks backward from a GEMM operand (`target_val`) along a linear chain of entrywise/cast/
@@ -908,6 +921,27 @@ fn capture_prologue(
 
     let mut cur = target_val;
     let root_val = loop {
+        // Stop at the kept frontier: if an upstream intermediate escapes to another consumer or
+        // graph output (and its producer is not a widening cast from a strictly narrower stored
+        // dtype), keep that intermediate outside and fuse the private suffix cleanly.
+        if cur != target_val {
+            let escapes = index.is_graph_output(cur)
+                || index
+                    .users_of(cur)
+                    .iter()
+                    .any(|&u| u != dot_id && !seen.contains(&u));
+            if escapes {
+                let narrows = index.producer_of(cur).is_some_and(|(pid, _)| {
+                    let p = graph.node(pid);
+                    p.operands.len() == 1
+                        && graph.value_shape(p.operands[0]).byte_size()
+                            < graph.value_shape(cur).byte_size()
+                });
+                if !narrows {
+                    break cur;
+                }
+            }
+        }
         let Some((nid, _)) = index.producer_of(cur) else {
             break cur;
         };

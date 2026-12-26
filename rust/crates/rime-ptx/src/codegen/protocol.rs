@@ -37,9 +37,9 @@ use crate::codegen::inst::{PtxInst, PtxStmt};
 use crate::codegen::ir::PtxKernel;
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::machine::{
-    AffineScope, AxisSizeBound, BoxShape, Buffer, Coverage, Launch, Machine, MapGeometry, ParamValue, Program,
-    Rounds, Run, ScratchSizeBound, ScratchTarget, Tally, TensorMapTarget, Watch, Words, only_reduces_into,
-    verify_affine_scratch_coverage,
+    AffineError, AffineScope, AxisSizeBound, BoxShape, Buffer, Coverage, Launch, Machine, MapGeometry, ParamValue,
+    Program, Rounds, Run, ScratchSizeBound, ScratchTarget, Tally, TensorMapTarget, Watch, Words, only_reduces_into,
+    verify_affine_scratch_coverage, verify_affine_scratch_coverage_classified,
 };
 pub use crate::codegen::machine::EmittedWork;
 use crate::codegen::semantics::Swizzle;
@@ -896,20 +896,52 @@ fn scratch_size_bound(abi: &FormalKernelAbi, spec: &FormalScratchSpec) -> Scratc
 /// (`grows_with_operands`), so that the sweep's shapes bound it as they bound a result.
 fn accumulates(program: &Program<'_>, launch: &Launch, abi: &FormalKernelAbi, target: ScratchTarget) -> bool {
     let spec = &abi.scratch_specs[target.scratch];
-    spec.needs_initialized && grows_with_operands(spec) && only_reduces_into(program, launch, target.buffer)
+    spec.needs_initialized && grows_with_operands(spec, abi) && only_reduces_into(program, launch, target.buffer)
+}
+
+/// Whether operand axis `(arg, dim)` can grow across launches admitted by `abi` (not pinned to a
+/// constant `DimConstraint::Fixed(_)` directly or through a single-hop constraint).
+fn arg_dim_grows(abi: &FormalKernelAbi, arg: u8, dim: u8) -> bool {
+    let Some(spec) = abi.arg_specs.get(usize::from(arg)) else {
+        return false;
+    };
+    let Some(&c) = spec.dims.get(usize::from(dim)) else {
+        return false;
+    };
+    match c {
+        DimConstraint::Fixed(_) => false,
+        DimConstraint::EqArgDim { arg: a2, dim: d2 }
+        | DimConstraint::DivArgDim { arg: a2, dim: d2, .. }
+        | DimConstraint::SubMulArgDim { arg: a2, dim: d2, .. }
+            if (a2, d2) != (arg, dim) =>
+        {
+            !matches!(
+                abi.arg_specs.get(usize::from(a2)).and_then(|s| s.dims.get(usize::from(d2))),
+                Some(DimConstraint::Fixed(_)) | None
+            )
+        }
+        _ => true,
+    }
 }
 
 /// Whether a scratch's bytes grow with its launch's operands: each factor of its size an operand's extents (`ArgDim`,
-/// `ArgDims`) but
-/// for at most one fixed element width (a lane's widest access, 16 bytes), so that no launch outgrows a fixed size.
-fn grows_with_operands(spec: &FormalScratchSpec) -> bool {
+/// `ArgDims`, `SubArgDim` on non-fixed axes) but for at most one fixed element width (a lane's widest access, 16 bytes),
+/// so that no launch outgrows a fixed size.
+fn grows_with_operands(spec: &FormalScratchSpec, abi: &FormalKernelAbi) -> bool {
     let (mut extents, mut widths) = (0, 0);
     for factor in spec.size_factors {
         match factor {
             ScratchFactor::One => {}
-            ScratchFactor::ArgDim { .. }
-            | ScratchFactor::ArgDims { .. }
-            | ScratchFactor::SubArgDim { .. } => extents += 1,
+            ScratchFactor::ArgDim { arg, dim } | ScratchFactor::SubArgDim { arg, dim, .. } => {
+                if arg_dim_grows(abi, arg, dim) {
+                    extents += 1;
+                }
+            }
+            ScratchFactor::ArgDims { arg, first, count } => {
+                if (first..first.saturating_add(count)).any(|dim| arg_dim_grows(abi, arg, dim)) {
+                    extents += 1;
+                }
+            }
             ScratchFactor::Fixed(bytes) if bytes <= 16 => widths += 1,
             _ => return false,
         }
@@ -925,6 +957,7 @@ fn scratch_targets(abi: &FormalKernelAbi, scratch_base: usize, abi_wide: bool) -
             scratch: s,
             buffer: scratch_base + s,
             must_cover: spec.writes_output && !spec.needs_initialized,
+            commuting_reductions: false,
             abi_size_bound: abi_wide.then(|| scratch_size_bound(abi, spec)),
         })
         .collect()
@@ -1047,25 +1080,94 @@ pub fn verify_launch_scratch_coverage(
         }
         Ok(())
     } else {
-        // An accumulator of zeros takes no affine proof (`Audit::planned`).
-        let targets: Vec<ScratchTarget> =
-            targets.into_iter().filter(|target| !accumulates(&program, &launch, abi, *target)).collect();
-        if targets.is_empty() {
-            return Ok(());
+        let check_aligns =
+            |checked: &[ScratchTarget], aligns: &std::collections::HashMap<usize, u32>| -> Result<(), String> {
+            for target in checked {
+                if let Some(&need) = aligns.get(&target.buffer) {
+                    let certified_align = u32::from(
+                        abi.starts.scratches.get(target.scratch).copied().unwrap_or(0),
+                    )
+                    .max(abi.scratch_specs[target.scratch].min_align);
+                    if need > certified_align {
+                        return Err(format!(
+                            "scratch {} requires {need}-byte alignment, exceeding ABI alignment {certified_align}",
+                            target.scratch
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        };
+        let (mut accum, mut non_accum): (Vec<ScratchTarget>, Vec<ScratchTarget>) = (Vec::new(), Vec::new());
+        for mut target in targets {
+            let is_commuting = abi.scratch_specs[target.scratch].needs_initialized
+                && only_reduces_into(&program, &launch, target.buffer);
+            target.commuting_reductions = is_commuting;
+            if is_commuting && grows_with_operands(&abi.scratch_specs[target.scratch], abi) {
+                accum.push(target);
+            } else {
+                non_accum.push(target);
+            }
         }
-        let aligns =
-            verify_affine_scratch_coverage(&program, &launch, &targets, &AffineScope::Concrete)?;
-        for target in &targets {
-            if let Some(&need) = aligns.get(&target.buffer) {
-                let certified_align = u32::from(
-                    abi.starts.scratches.get(target.scratch).copied().unwrap_or(0),
-                )
-                .max(abi.scratch_specs[target.scratch].min_align);
-                if need > certified_align {
-                    return Err(format!(
-                        "scratch {} requires {need}-byte alignment, exceeding ABI alignment {certified_align}",
-                        target.scratch
-                    ));
+        // Every non-growing or read/write scratch MUST pass full symbolic affine proof across all clusters.
+        if !non_accum.is_empty() {
+            let aligns =
+                verify_affine_scratch_coverage(&program, &launch, &non_accum, &AffineScope::Concrete)?;
+            check_aligns(&non_accum, &aligns)?;
+        }
+        // Growing reduction-only scratches (`accum`) ALSO run the affine prover first (catching any
+        // proven OOB/alignment/writability defect across all clusters); only if a persistent or
+        // data-dependent loop is symbolically `Unproven` do we check concrete bounds, alignment,
+        // and writability by running sampled boundary+midpoint clusters through `Queue::run`.
+        if !accum.is_empty() {
+            match verify_affine_scratch_coverage_classified(
+                &program,
+                &launch,
+                &accum,
+                &AffineScope::Concrete,
+            ) {
+                Ok(aligns) => check_aligns(&accum, &aligns)?,
+                Err(AffineError::Defect(why)) => return Err(why),
+                Err(AffineError::Unproven(_)) => {
+                    let most = args
+                        .iter()
+                        .flat_map(|arg| arg.dims.into_iter().take(arg.rank.into()))
+                        .max()
+                        .unwrap_or(0);
+                    let sampled_launch = build_launch(
+                        kernel,
+                        abi,
+                        target_sm,
+                        args,
+                        rets,
+                        &certified,
+                        Some(Integers::Split { end: most }),
+                        0,
+                    )?;
+                    let sample_axis = |axis: usize| -> Vec<u32> {
+                        let count = grid[axis] / cluster[axis];
+                        let mut picks = vec![0, 1, count / 2, count.saturating_sub(1)];
+                        picks.retain(|&i| i < count);
+                        picks.sort_unstable();
+                        picks.dedup();
+                        picks.into_iter().map(|i| i * cluster[axis]).collect()
+                    };
+                    let (xs, ys, zs) = (sample_axis(0), sample_axis(1), sample_axis(2));
+                    let origins: Vec<[u32; 3]> = zs
+                        .iter()
+                        .flat_map(|&z| ys.iter().map(move |&y| (y, z)))
+                        .flat_map(|(y, z)| xs.iter().map(move |&x| [x, y, z]))
+                        .collect();
+                    let mut coverage = Coverage::new(&program, sampled_launch.smem_bytes);
+                    coverage.begin(std::iter::once((&sampled_launch, Vec::new())));
+                    let runs: Vec<Run<'_>> = origins
+                        .iter()
+                        .map(|&origin| Run { launch: &sampled_launch, index: 0, origin })
+                        .collect();
+                    if let Some((_, why)) = Queue::run(&program, &runs, 0, &mut coverage) {
+                        return Err(why);
+                    }
+                    coverage.end(0);
                 }
             }
         }
@@ -1914,11 +2016,13 @@ impl Audit<'_> {
         // accumulator of zeros, checked as such a result is, its bounds and its races with other clusters (reductions
         // commuting) on the clusters run.
         let run_affine = (!every || has_open_abi) && swept.is_none();
-        for target in scratch_targets(abi, scratch_base, true) {
+        for mut target in scratch_targets(abi, scratch_base, true) {
             if target.must_cover && every {
                 owes.push((OwedTarget::Scratch(target.scratch), target.buffer));
             }
             if run_affine && !accumulates(self.program, &launch, abi, target) {
+                target.commuting_reductions = abi.scratch_specs[target.scratch].needs_initialized
+                    && only_reduces_into(self.program, &launch, target.buffer);
                 affine_scratches.push(target);
             }
         }
@@ -3205,6 +3309,85 @@ mod tests {
         let read = body("@%p1 red.global.add.f32 [%rd1], %f0;\n @!%p1 ld.global.f32 %f1, [%rd1];");
         let raced = audit_of(TargetSm::Sm90a, &params, &abi, read).expect_err("a read of bytes another cluster adds to");
         assert!(raced.contains("cross-cluster data race"), "{raced}");
+    }
+
+    #[test]
+    fn reduction_scratch_above_full_cluster_limit_checks_bounds_and_fixed_sub_arg_dim() {
+        use crate::codegen::abi::ScratchFactor;
+        use crate::codegen::ir::{KernelDirectives, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
+        let run_case = |dim_constraint: DimConstraint, scratch_op: &str| {
+            let mut abi = row_of_floats(2);
+            abi.arg_specs[0].dims[0] = dim_constraint;
+            abi.ret_specs[0].dims[0] = DimConstraint::AnyPos;
+            abi.grid_rules[0] = GridDimRule::Fixed(65);
+            abi.scratch_specs = vec![FormalScratchSpec {
+                min_align: 16,
+                size_factors: [
+                    ScratchFactor::SubArgDim { arg: 0, dim: 0, sub: 1 },
+                    ScratchFactor::Fixed(4),
+                    ScratchFactor::One,
+                    ScratchFactor::One,
+                ],
+                needs_initialized: true,
+                writes_output: true,
+            }];
+            abi.param_roles = vec![
+                FormalParamRole::DeviceArg(0),
+                FormalParamRole::Scratch(0),
+                FormalParamRole::DeviceRet(0),
+            ];
+            abi.scalar_rules = vec![ScalarParamRule::Any; 3];
+            let kernel = PtxKernel {
+                name: "red_oob_above_64".into(),
+                params: vec![
+                    PtxParam { name: "in".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                    PtxParam { name: "scratch".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                    PtxParam { name: "out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                ],
+                directives: KernelDirectives {
+                    reqntid: Some([32, 1, 1]),
+                    maxntid: None,
+                    minnctapersm: Some(1),
+                    reqnctapercluster: None,
+                },
+                extern_shared_sym: None,
+                reg_decls: vec![
+                    PtxRegDecl::named(PtxType::U64, &["%rd0", "%rd1", "%rd2"]),
+                    PtxRegDecl::named(PtxType::F32, &["%f0"]),
+                ],
+                body: vec![
+                    "ld.param.u64 %rd0, [in];".to_string(),
+                    "ld.param.u64 %rd1, [scratch];".to_string(),
+                    "ld.param.u64 %rd2, [out];".to_string(),
+                    "mov.f32 %f0, 0f3F800000;".to_string(),
+                    scratch_op.to_string(),
+                    "ret;".to_string(),
+                ]
+                .into(),
+            };
+            let args = [BufferContract { dtype: BufferDType::F32, rank: 1, dims: [2, 0, 0, 0, 0] }];
+            let rets = [BufferContract { dtype: BufferDType::F32, rank: 1, dims: [2, 0, 0, 0, 0] }];
+            (
+                grows_with_operands(&abi.scratch_specs[0], &abi),
+                verify_launch_scratch_coverage(&kernel, &abi, TargetSm::Sm90a, &args, &rets, &[]),
+            )
+        };
+
+        // 1. Fixed(2) with SubArgDim(sub=1) does NOT grow; >64 clusters with OOB +4 must fail and +0 must pass.
+        let (fixed_grows, fixed_oob) =
+            run_case(DimConstraint::Fixed(2), "red.global.add.f32 [%rd1 + 4], %f0;");
+        assert!(!fixed_grows, "SubArgDim over Fixed(2) must not count as operand growth");
+        assert!(fixed_oob.is_err(), "OOB reduction at scratch+4 on 4-byte scratch (>64 clusters) must fail");
+        let (_, fixed_ok) = run_case(DimConstraint::Fixed(2), "red.global.add.f32 [%rd1], %f0;");
+        assert!(fixed_ok.is_ok(), "in-bounds commuting reduction at scratch+0 (>64 clusters) must pass: {fixed_ok:?}");
+
+        // 2. Even with AnyPos (grows_with_operands == true), OOB reduction at scratch+4 on >64 clusters MUST fail.
+        let (any_grows, any_oob) =
+            run_case(DimConstraint::AnyPos, "red.global.add.f32 [%rd1 + 4], %f0;");
+        assert!(any_grows, "SubArgDim over AnyPos grows with operands");
+        assert!(any_oob.is_err(), "OOB reduction at scratch+4 must still fail when scratch grows");
+        let (_, any_ok) = run_case(DimConstraint::AnyPos, "red.global.add.f32 [%rd1], %f0;");
+        assert!(any_ok.is_ok(), "valid commuting reduction at scratch+0 must pass: {any_ok:?}");
     }
 
     /// The CTAs of a grid that each write scratch of their own, which the audit showed none reads or writes another's

@@ -238,6 +238,9 @@ impl Stage4GemmExtPlan {
                 for &d in n_dims {
                     out.extend_from_slice(&d.to_le_bytes());
                 }
+                if *num_outputs == 2 {
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                }
                 out.push(u8::from(*has_bias));
             }
             Stage4GemmExtKind::BatchedGemm {
@@ -297,6 +300,14 @@ impl Stage4GemmExtPlan {
                 let mut n_dims = Vec::with_capacity(usize::from(num_outputs));
                 for _ in 0..usize::from(num_outputs) {
                     n_dims.push(cur.read_u32()?);
+                }
+                if num_outputs == 2 {
+                    let pad = cur.read_u32()?;
+                    if pad != 0 {
+                        return Err(XlaError::Wire(format!(
+                            "ChainedGemm num_outputs=2 expected 0 padding width, got {pad}"
+                        )));
+                    }
                 }
                 let has_bias = cur.read_bool()?;
                 Stage4GemmExtKind::ChainedGemm {
@@ -845,6 +856,16 @@ mod tests {
             bad_w1.is_err(),
             "ChainedGemm must reject W1 wider than planned n_dims[1]"
         );
+
+        // Backward-compatible legacy P=2 wire encoding carries a zero 3rd width before `has_bias`;
+        // nonzero padding in that slot is rejected cleanly.
+        let mut legacy_p2 = plan_res.backend_config.clone();
+        let dec_p2 = Stage4GemmExtPlan::decode(&legacy_p2).unwrap();
+        assert_eq!(dec_p2.encode().unwrap(), legacy_p2);
+        let pad_off = legacy_p2.len() - 5;
+        assert_eq!(&legacy_p2[pad_off..pad_off + 4], &0u32.to_le_bytes());
+        legacy_p2[pad_off..pad_off + 4].copy_from_slice(&64u32.to_le_bytes());
+        assert!(Stage4GemmExtPlan::decode(&legacy_p2).is_err());
 
         // Mismatched n_dims.len() != num_outputs is rejected symmetrically by encode() & decode().
         let mut bad_n = dec;

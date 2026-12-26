@@ -49,8 +49,9 @@ use crate::codegen::hooks::emit::{defect, emit_load_in};
 use crate::codegen::hooks::{Dtype, Extent};
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
-    GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_box_mn, derive_gemm_tma_box_mn,
-    gemm_n_minor_swizzle, gemm_row_stride_tma_aligned, gemm_tma_swizzle_legal, tgmm_gathers, weight_only_codes,
+    GemmPlanRequest, GemmScaleMode, check_gemm_grouped_caps, copy_bytes, derive_gemm_box_mn,
+    derive_gemm_tma_box_mn, gemm_n_minor_swizzle, gemm_row_stride_tma_aligned,
+    gemm_tma_swizzle_legal, tgmm_gathers, weight_only_codes,
 };
 use crate::codegen::gemm::ring::{
     Arrival, Fetched, RawSlots, WsRing, build_ws_tcgen05_gmm_kernel, build_ws_tcgen05_tgmm_kernel,
@@ -5794,6 +5795,7 @@ fn plan_tgmm_pair<'a>(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
+    check_gemm_grouped_caps(spec.req)?;
     let sums_spec = GroupedGemmSpec {
         req: GemmPlanRequest {
             output_dtype: GemmOutputDType::F32,
@@ -6122,7 +6124,8 @@ fn build_tgmm_finish(
     let reg_decls = vec![
         PtxRegDecl::named(PtxType::Pred, &["%p_oob"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
-        PtxRegDecl::named(PtxType::B16, &["%h0"]),
+        PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
+        PtxRegDecl::named(PtxType::B32, &["%b_qf16x2"]),
         PtxRegDecl::named(PtxType::U32, &["%r_G", "%r_N", "%r_K", "%r_g", "%r_row", "%r_col", "%r_cvt"]),
         PtxRegDecl::named(
             PtxType::U64,
