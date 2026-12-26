@@ -1730,6 +1730,22 @@ pub fn split_parts(outputs: u64, steps: u32, output_steps: u32, joined: u32, wav
     if cheaper(split, whole) { parts.get() as u32 } else { 1 }
 }
 
+/// The parts `split_parts` takes where they add themselves to one output that a launch of its own then reads again, in
+/// as many steps' time for each output as a part takes to write it (`output_steps`): one where the parts and that
+/// reading are not faster than the steps whole. The reading is a wave of the outputs, each `output_steps` long, which
+/// the steps whole are spared.
+pub fn finished_parts(outputs: u64, steps: u32, output_steps: u32, wave: u32) -> u32 {
+    let parts = split_parts(outputs, steps, output_steps, 0, wave);
+    if parts == 1 || steps <= output_steps {
+        return 1;
+    }
+    let wave_size = at_least_one(wave as i64);
+    let count = NonZeroU64::MIN.saturating_add(parts as u64 - 1);
+    let split = spans_price(steps as u64, output_steps as u64, 0, outputs, wave_size, count);
+    let spared = spans_price((steps - output_steps) as u64, 0, 0, outputs, wave_size, NonZeroU64::MIN);
+    if cheaper(split, spared) { parts } else { 1 }
+}
+
 pub fn sharing(programs: i64, resident: i64, target: &TargetSpec) -> i64 {
     match target.multiprocessors {
         None => resident,

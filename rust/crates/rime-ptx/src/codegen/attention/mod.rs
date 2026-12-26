@@ -6451,17 +6451,17 @@ mod tests {
         for qi in 0..sq {
             for ki in 0..skv {
                 let on = if qi < 64 {
-                    (ki >= 19 && ki < 63 && (qi + ki) % 3 == 0)
-                        || (ki >= 147 && ki < 190 && (qi * 3 + ki) % 4 == 0)
+                    ((19..63).contains(&ki) && (qi + ki) % 3 == 0)
+                        || ((147..190).contains(&ki) && (qi * 3 + ki) % 4 == 0)
                 } else if qi < 128 {
                     false
                 } else {
-                    (ki >= 83 && ki < 146 && (qi + ki * 2) % 3 == 0)
-                        || (ki >= 211 && ki < 250 && (qi + ki) % 5 == 0)
+                    ((83..146).contains(&ki) && (qi + ki * 2) % 3 == 0)
+                        || ((211..250).contains(&ki) && (qi + ki) % 5 == 0)
                 };
                 if on {
                     key_bits[(ki / 32) * sq + qi] |= 1i32 << (ki % 32);
-                    visible[qi * skv + ki] = ki >= 19 && ki < skv;
+                    visible[qi * skv + ki] = (19..skv).contains(&ki);
                 }
             }
         }
@@ -6567,7 +6567,7 @@ mod tests {
                 softcap: false,
                 gqa_ratio: gqa as u32,
                 swizzle: SwizzleMode::B128,
-                surface: surface.clone(),
+                surface,
                 kv_splits: 1,
                 packed_heads: 1,
             };
@@ -6684,7 +6684,7 @@ mod tests {
                 softcap: false,
                 gqa_ratio: gqa as u32,
                 swizzle: SwizzleMode::B128,
-                surface: surface.clone(),
+                surface,
                 kv_splits: 1,
                 packed_heads: 1,
             };
@@ -6975,7 +6975,7 @@ mod tests {
                 softcap: false,
                 gqa_ratio: 1,
                 swizzle: SwizzleMode::B128,
-                surface: surface2.clone(),
+                surface: surface2,
                 kv_splits: 1,
                 packed_heads: 1,
             };
