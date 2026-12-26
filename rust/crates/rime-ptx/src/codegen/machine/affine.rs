@@ -597,6 +597,17 @@ fn inst_global_base(inst: &PtxInst<u32>) -> Option<u32> {
     }
 }
 
+/// Whether every access of `program` that may reach scratch buffer `buffer` of `launch` is a reduction into it (`red`),
+/// which reads nothing back and commutes with the others: the scratch is an accumulator, as a result of zeros a split
+/// product's parts add into is.
+pub(crate) fn only_reduces_into(program: &Program<'_>, launch: &Launch, buffer: usize) -> bool {
+    let may_scratch = compute_may_point_to_scratch(program, launch, &HashSet::from([buffer]));
+    program.ops.iter().all(|op| match inst_global_base(&op.inst) {
+        Some(base) if may_scratch[base as usize] => matches!(op.inst, PtxInst::RedGlobal { .. }),
+        _ => true,
+    })
+}
+
 /// Rejects any scratch-derived global access statically reachable in the CFG from `seeds`
 /// (including revisited loop bodies via backward branches and any tail past an unknown exit).
 fn reject_reachable_scratch_accesses(
