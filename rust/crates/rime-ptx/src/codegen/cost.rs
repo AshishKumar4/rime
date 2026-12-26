@@ -33,7 +33,9 @@ use crate::codegen::gemm::plan::{
 use crate::codegen::ir::{MmaDType, SwizzleMode, hopper_setmaxnreg_budgets};
 use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
-use crate::codegen::rows::gated_read::{GatedReadSpec, validate_gated_read_spec};
+use crate::codegen::rows::gated_read::{
+    GatedReadHooks, GatedReadSpec, validate_gated_read_spec,
+};
 use crate::codegen::rows::norm::{RowNormPriceOpts, row_norm_fwd_warp_per_row};
 use crate::codegen::rows::plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GatherRowKind,
@@ -1847,7 +1849,7 @@ fn row_launch_work(
             ))
         }
         RowPriceSpec::GatedRead(spec) => {
-            let plan = validate_gated_read_spec(spec, None, *facts)?;
+            let plan = validate_gated_read_spec(spec, GatedReadHooks::default(), *facts)?;
             let w = f64::from(spec.ways);
             let io_e = f64::from(spec.io_dtype.element_bytes());
             let up_e = f64::from(spec.up_dtype.element_bytes());

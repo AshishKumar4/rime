@@ -19,7 +19,8 @@ use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, ChunkedPrefixScanSpec,
-    CollapsedHookOut, CollapsedHooks, GateActivation, GateForm, GatedReadSpec, GatherRowKind,
+    CollapsedHookOut, CollapsedHooks, GateActivation, GateForm, GatedReadHooks, GatedReadSpec,
+    GatherRowKind,
     GatherRowSpec, MhcCollapsedNormSpec, MhcCollapsedOptions, MhcStreamMixOptions,
     MhcStreamMixSpec, MixedSourcesKind, MixedSourcesOptions, MixedSourcesSpec, PlannedRowKernel,
     PrefixScanOp, ResidualMode, RouterGroupScore, RouterOptions, RouterScore, RouterSpec,
@@ -198,6 +199,7 @@ pub enum Stage4RowsPlan {
         gate_dtype: Option<ReductionIoDType>,
         branch_dtype: Option<ReductionIoDType>,
         has_total: bool,
+        emit_msq: bool,
         stat_is_inv: bool,
         epilogue_hook: Option<Program>,
         cotangent: Option<Program>,
@@ -228,6 +230,7 @@ pub enum Stage4RowsPlan {
     },
     GatedRead {
         spec: GatedReadSpec,
+        streams_prologue: Option<Program>,
         cotangent: Option<(Program, Vec<CollapsedHookOut>)>,
     },
     BlockQuantize {
@@ -596,6 +599,7 @@ impl Stage4RowsPlan {
                 gate_dtype,
                 branch_dtype,
                 has_total,
+                emit_msq,
                 epilogue_hook,
                 ..
             } => plan_row_norm_fwd_with_operands(
@@ -606,6 +610,7 @@ impl Stage4RowsPlan {
                     gate_dtype: *gate_dtype,
                     branch_dtype: *branch_dtype,
                     has_total: *has_total,
+                    emit_msq: *emit_msq,
                     stat_is_inv: false,
                     epilogue_hook: epilogue_hook.as_ref(),
                     cotangent_hook: None,
@@ -631,6 +636,7 @@ impl Stage4RowsPlan {
                     gate_dtype: *gate_dtype,
                     branch_dtype: *branch_dtype,
                     has_total: false,
+                    emit_msq: false,
                     stat_is_inv: *stat_is_inv,
                     epilogue_hook: epilogue_hook.as_ref(),
                     cotangent_hook: cotangent.as_ref(),
@@ -662,9 +668,16 @@ impl Stage4RowsPlan {
             Self::MixedSources { spec, opts, .. } => {
                 plan_mixed_sources_with_options(*spec, *opts, facts)
             }
-            Self::GatedRead { spec, cotangent } => plan_gated_read_with_facts(
+            Self::GatedRead {
+                spec,
+                streams_prologue,
+                cotangent,
+            } => plan_gated_read_with_facts(
                 *spec,
-                cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
+                GatedReadHooks {
+                    streams_prologue: streams_prologue.as_ref(),
+                    cotangent: cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
+                },
                 facts,
             ),
             Self::BlockQuantize {
@@ -718,6 +731,7 @@ impl Stage4RowsPlan {
                 gate_dtype,
                 branch_dtype,
                 has_total,
+                emit_msq,
                 epilogue_hook,
                 ..
             } => emit_row_norm_fwd_ptx_with_operands(
@@ -728,6 +742,7 @@ impl Stage4RowsPlan {
                     gate_dtype: *gate_dtype,
                     branch_dtype: *branch_dtype,
                     has_total: *has_total,
+                    emit_msq: *emit_msq,
                     stat_is_inv: false,
                     epilogue_hook: epilogue_hook.as_ref(),
                     cotangent_hook: None,
@@ -753,6 +768,7 @@ impl Stage4RowsPlan {
                     gate_dtype: *gate_dtype,
                     branch_dtype: *branch_dtype,
                     has_total: false,
+                    emit_msq: false,
                     stat_is_inv: *stat_is_inv,
                     epilogue_hook: epilogue_hook.as_ref(),
                     cotangent_hook: cotangent.as_ref(),
@@ -784,9 +800,16 @@ impl Stage4RowsPlan {
             Self::MixedSources { spec, opts, .. } => {
                 emit_mixed_sources_ptx_with_options(*spec, *opts, facts)
             }
-            Self::GatedRead { spec, cotangent } => emit_gated_read_ptx_with_facts(
+            Self::GatedRead {
+                spec,
+                streams_prologue,
+                cotangent,
+            } => emit_gated_read_ptx_with_facts(
                 *spec,
-                cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
+                GatedReadHooks {
+                    streams_prologue: streams_prologue.as_ref(),
+                    cotangent: cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
+                },
                 facts,
             ),
             Self::BlockQuantize {
@@ -835,6 +858,7 @@ impl Stage4RowsPlan {
                 backward,
                 eps_bits,
                 has_total,
+                emit_msq,
                 stat_is_inv,
                 cotangent,
                 ..
@@ -845,6 +869,9 @@ impl Stage4RowsPlan {
                 if *has_total && *backward {
                     return Err("RowNorm has_total is valid on forward only".into());
                 }
+                if *emit_msq && *backward {
+                    return Err("RowNorm emit_msq is valid on forward only".into());
+                }
                 if *stat_is_inv && !*backward {
                     return Err("RowNorm stat_is_inv is valid on backward only".into());
                 }
@@ -852,7 +879,14 @@ impl Stage4RowsPlan {
                     return Err("RowNorm cotangent hook is valid on backward only".into());
                 }
             }
-            Self::GatedRead { spec, cotangent } => {
+            Self::GatedRead {
+                spec,
+                streams_prologue,
+                cotangent,
+            } => {
+                if streams_prologue.is_some() && spec.backward {
+                    return Err("GatedRead streams_prologue is valid on forward only".into());
+                }
                 if cotangent.is_some() && !spec.backward {
                     return Err("GatedRead cotangent hook is valid on backward only".into());
                 }
@@ -1007,6 +1041,7 @@ impl Stage4RowsPlan {
                 gate_dtype,
                 branch_dtype,
                 has_total,
+                emit_msq,
                 stat_is_inv,
                 epilogue_hook,
                 cotangent,
@@ -1056,7 +1091,8 @@ impl Stage4RowsPlan {
                     | (u16::from(*has_total) << 10)
                     | (u16::from(epilogue_hook.is_some()) << 11)
                     | (u16::from(has_mixed) << 12)
-                    | (u16::from(*stat_is_inv) << 13);
+                    | (u16::from(*stat_is_inv) << 13)
+                    | (u16::from(*emit_msq) << 14);
                 out.extend_from_slice(&flags.to_le_bytes());
                 push_u32(&mut out, spec.weight_period);
                 push_u32(&mut out, spec.inject_group_size);
@@ -1223,7 +1259,11 @@ impl Stage4RowsPlan {
                     }
                 }
             }
-            Self::GatedRead { spec, cotangent } => {
+            Self::GatedRead {
+                spec,
+                streams_prologue,
+                cotangent,
+            } => {
                 out.push(13);
                 out.push(io_dtype_to_u8(spec.io_dtype));
                 out.push(io_dtype_to_u8(spec.up_dtype));
@@ -1232,12 +1272,16 @@ impl Stage4RowsPlan {
                     | (u8::from(spec.has_other) << 1)
                     | (u8::from(spec.accurate) << 2)
                     | (u8::from(spec.uses_pdl) << 3)
-                    | (u8::from(cotangent.is_some()) << 4);
+                    | (u8::from(cotangent.is_some()) << 4)
+                    | (u8::from(streams_prologue.is_some()) << 5);
                 out.push(flags);
                 push_u32(&mut out, spec.ways);
                 push_u32(&mut out, spec.run_cols);
                 push_u32(&mut out, spec.threads_per_block);
                 push_u32(&mut out, spec.row_width_hint);
+                if let Some(prog) = streams_prologue {
+                    encode_hook_program(&mut out, prog)?;
+                }
                 if let Some((prog, outs)) = cotangent {
                     encode_hook_program(&mut out, prog)?;
                     let n_outs = u8::try_from(outs.len()).map_err(|_| {
@@ -1512,7 +1556,7 @@ impl Stage4RowsPlan {
                     v => return Err(XlaError::Wire(format!("unknown RowNormEpilogue {v}"))),
                 };
                 let flags = cur.read_u16()?;
-                if (flags >> 14) != 0 {
+                if (flags >> 15) != 0 {
                     return Err(XlaError::Wire(format!("unknown RowNorm flags {flags:#x}")));
                 }
                 let weight_period = cur.read_u32()?;
@@ -1532,9 +1576,15 @@ impl Stage4RowsPlan {
                 };
                 let has_total = (flags & (1 << 10)) != 0;
                 let stat_is_inv = (flags & (1 << 13)) != 0;
+                let emit_msq = (flags & (1 << 14)) != 0;
                 if stat_is_inv && !backward {
                     return Err(XlaError::Wire(
                         "RowNorm stat_is_inv flag set on forward plan".into(),
+                    ));
+                }
+                if emit_msq && backward {
+                    return Err(XlaError::Wire(
+                        "RowNorm emit_msq flag set on backward plan".into(),
                     ));
                 }
                 let epilogue_hook = if (flags & (1 << 11)) != 0 {
@@ -1589,6 +1639,7 @@ impl Stage4RowsPlan {
                     gate_dtype,
                     branch_dtype,
                     has_total,
+                    emit_msq,
                     stat_is_inv,
                     epilogue_hook,
                     cotangent,
@@ -2236,7 +2287,7 @@ impl Stage4RowsPlan {
                 let up_dtype = io_dtype_from_u8(cur.read_u8()?)?;
                 let out_dtype = io_dtype_from_u8(cur.read_u8()?)?;
                 let flags = cur.read_u8()?;
-                if (flags >> 5) != 0 {
+                if (flags >> 6) != 0 {
                     return Err(XlaError::Wire(format!("unknown GatedRead flags {flags:#x}")));
                 }
                 let ways = cur.read_u32()?;
@@ -2244,6 +2295,16 @@ impl Stage4RowsPlan {
                 let threads_per_block = cur.read_u32()?;
                 let row_width_hint = cur.read_u32()?;
                 let backward = (flags & 1) != 0;
+                let streams_prologue = if (flags & (1 << 5)) != 0 {
+                    if backward {
+                        return Err(XlaError::Wire(
+                            "GatedRead streams_prologue flag set on backward plan".into(),
+                        ));
+                    }
+                    Some(decode_hook_program(&mut cur)?)
+                } else {
+                    None
+                };
                 let cotangent = if (flags & (1 << 4)) != 0 {
                     if !backward {
                         return Err(XlaError::Wire(
@@ -2277,6 +2338,7 @@ impl Stage4RowsPlan {
                         threads_per_block,
                         row_width_hint,
                     },
+                    streams_prologue,
                     cotangent,
                 }
             }
@@ -2480,6 +2542,11 @@ fn build_rows_plan(
             } else {
                 attrs.take_bool("has_total", false)?
             };
+            let emit_msq = if backward {
+                false
+            } else {
+                attrs.take_bool("emit_msq", false)?
+            };
             let stat_is_inv = if backward {
                 attrs.take_bool("stat_is_inv", false)?
             } else {
@@ -2606,6 +2673,7 @@ fn build_rows_plan(
                 gate_dtype,
                 branch_dtype,
                 has_total,
+                emit_msq,
                 stat_is_inv,
                 epilogue_hook,
                 cotangent,
@@ -3003,6 +3071,18 @@ fn build_rows_plan(
                     .and_then(|t| wire_dtype_to_io_dtype(t.dtype))
                     .unwrap_or(io_dtype)
             };
+            let streams_prologue = match attrs.take_str("streams_prologue")? {
+                None => None,
+                Some(_) if backward => {
+                    return Ok(Err("gated_read streams_prologue is valid on forward only".into()));
+                }
+                Some(text) => match Program::parse(text) {
+                    Ok(p) => Some(p),
+                    Err(err) => {
+                        return Ok(Err(format!("invalid gated_read streams_prologue: {err}")));
+                    }
+                },
+            };
             let hook_attr = attrs.take_str("hook")?;
             let hook_outs_attr = attrs.take_str("hook_outs")?;
             let cotangent = match (hook_attr, hook_outs_attr) {
@@ -3044,6 +3124,7 @@ fn build_rows_plan(
                     threads_per_block: threads,
                     row_width_hint: hint,
                 },
+                streams_prologue,
                 cotangent,
             }
         }
@@ -5131,6 +5212,7 @@ mod tests {
                 gate_dtype: None,
                 branch_dtype: None,
                 has_total: false,
+                emit_msq: false,
                 stat_is_inv: false,
                 epilogue_hook: None,
                 cotangent: None,
@@ -5147,6 +5229,7 @@ mod tests {
                 gate_dtype: None,
                 branch_dtype: None,
                 has_total: false,
+                emit_msq: false,
                 stat_is_inv: true,
                 epilogue_hook: None,
                 cotangent: None,
@@ -5324,6 +5407,7 @@ mod tests {
                     threads_per_block: 0,
                     row_width_hint: 2048,
                 },
+                streams_prologue: None,
                 cotangent: None,
             },
             Stage4RowsPlan::BlockQuantize {

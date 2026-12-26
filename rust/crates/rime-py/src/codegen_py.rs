@@ -1293,6 +1293,7 @@ fn codegen_plan_row_launch<'py>(
     stat_is_inv=false,
     epilogue_hook=None,
     hook=None,
+    emit_msq=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_row_norm_ptx<'py>(
@@ -1326,6 +1327,7 @@ fn codegen_emit_row_norm_ptx<'py>(
     stat_is_inv: bool,
     epilogue_hook: Option<&str>,
     hook: Option<&str>,
+    emit_msq: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let rk = match kind {
         "rmsnorm" => RowNormKind::RmsNorm,
@@ -1396,6 +1398,7 @@ fn codegen_emit_row_norm_ptx<'py>(
         gate_dtype: gate_dtype.map(parse_io_dtype).transpose()?,
         branch_dtype: branch_dtype.map(parse_io_dtype).transpose()?,
         has_total,
+        emit_msq,
         stat_is_inv,
         epilogue_hook: if backward { ep_prog.as_ref() } else { ep_prog.as_ref().or(cot_prog.as_ref()) },
         cotangent_hook: if backward { cot_prog.as_ref() } else { None },
@@ -1742,6 +1745,7 @@ fn codegen_emit_mixed_sources_ptx<'py>(
     row_width_hint=2048,
     hook=None,
     hook_outs=None,
+    streams_prologue=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_gated_read_ptx<'py>(
@@ -1760,10 +1764,21 @@ fn codegen_emit_gated_read_ptx<'py>(
     row_width_hint: u32,
     hook: Option<&str>,
     hook_outs: Option<&str>,
+    streams_prologue: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let sm = parse_target_sm(target_sm)?;
     let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
     let io_dt = parse_io_dtype(io_dtype)?;
+    let streams_prog = match streams_prologue {
+        None => None,
+        Some(_) if backward => {
+            return Err(val_err("gated_read streams_prologue is valid on forward only"));
+        }
+        Some(text) => Some(
+            Program::parse(text)
+                .map_err(|e| val_err(format!("invalid gated_read streams_prologue: {e}")))?,
+        ),
+    };
     let cotangent = match (hook, hook_outs) {
         (None, None) => None,
         (None, Some(_)) => return Err(val_err("gated_read hook_outs requires hook")),
@@ -1794,7 +1809,10 @@ fn codegen_emit_gated_read_ptx<'py>(
     };
     let generated = emit_gated_read_ptx_with_facts(
         spec,
-        cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
+        rime_ptx::codegen::rows::GatedReadHooks {
+            streams_prologue: streams_prog.as_ref(),
+            cotangent: cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
+        },
         facts,
     )
     .map_err(|err| emit_err("gated read", err))?;
