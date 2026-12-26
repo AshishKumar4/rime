@@ -478,6 +478,12 @@ def test_stage4_rows_family_direct_ptx_codegen_and_abi() -> None:
     assert p2560["cache_tier"] == "smem_staged" and p2560["persistent_ctas"] is not None
     p4096 = rime.codegen_plan_row_launch("sm_100a", "bf16", width_hint=4096)
     assert p4096["warps_per_block"] == 8
+    # Active target facts override canonical SM facts without changing target_sm.
+    p_h100_sxm = rime.codegen_plan_row_launch("sm_90a", "bf16", width_hint=512, rows=1024)
+    p_h100_pcie = rime.codegen_plan_row_launch("sm_90a", "bf16", width_hint=512, rows=1024, sm_count=114)
+    assert p_h100_sxm["persistent_ctas"] == 528 and p_h100_pcie["persistent_ctas"] == 456
+    p_tight_smem = rime.codegen_plan_row_launch("sm_100a", "bf16", width_hint=2560, smem_per_block_optin=4096)
+    assert p_tight_smem["cache_tier"] == "streaming"
 
     # Router ABI rejects E < K and accepts E >= K; Gather routes=64 composes with K=64 router
     # and binds source_rows (`p_src_rows`) directly to `rows.shape[0]`.
@@ -603,19 +609,36 @@ def test_stage4_rows_family_direct_ptx_codegen_and_abi() -> None:
     with pytest.raises(ValueError):
         rime.codegen_emit_sinkhorn_ptx("sm_120a", dim=8, backward=True, threads_per_block=128)
 
-    # Gate-first BF16 stages FP32 (`2x` IO bytes) so staged and streaming agree bit-for-bit.
+    # Gate-first BF16 stages FP32 (`2x` IO bytes) for wide block-per-row widths so staged and
+    # streaming agree bit-for-bit, while narrow rows (<=512B) stay register-resident with 0 SMEM.
     gf_staged = rime.codegen_emit_row_norm_ptx(
-        "sm_100a", kind="rmsnorm", gate_form="gate_first", gate_activation="sigmoid", accurate=True, threads_per_block=64, row_width_hint=128
+        "sm_100a", kind="rmsnorm", gate_form="gate_first", gate_activation="sigmoid", accurate=True, threads_per_block=64, row_width_hint=512
     )
     gf_stream = rime.codegen_emit_row_norm_ptx(
         "sm_100a", kind="rmsnorm", gate_form="gate_first", gate_activation="sigmoid", accurate=True, threads_per_block=64, row_width_hint=0
     )
-    assert gf_staged["smem_bytes"] - gf_stream["smem_bytes"] >= 128 * 4
+    assert gf_staged["smem_bytes"] - gf_stream["smem_bytes"] >= 512 * 4
+    gf_narrow = rime.codegen_emit_row_norm_ptx(
+        "sm_100a", kind="rmsnorm", gate_form="gate_first", gate_activation="sigmoid", accurate=True, threads_per_block=64, row_width_hint=128
+    )
+    assert gf_narrow["smem_bytes"] == 0
 
     # All remaining Stage 4 rows emitters emit valid ABI-certified PTX.
+    bwd_msq = rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", backward=True, residual="add", has_stream_cotangent=True, row_width_hint=2560)
+    bwd_inv = rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", backward=True, residual="add", has_stream_cotangent=True, stat_is_inv=True, row_width_hint=2560)
+    assert "_sinv" in bwd_inv["symbol"] and bwd_inv["symbol"] != bwd_msq["symbol"]
+    for bad_kw in (
+        {"kind": "rmsnorm", "backward": False, "stat_is_inv": True},
+        {"kind": "layernorm", "backward": True, "stat_is_inv": True},
+        {"kind": "rmsnorm", "backward": True, "epilogue": "stats_only", "has_weight": False, "stat_is_inv": True},
+    ):
+        with pytest.raises(ValueError):
+            rime.codegen_emit_row_norm_ptx("sm_100a", **bad_kw)
+
     for gen in (
         rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", residual="add", weight_offset=True, row_width_hint=2560, uses_pdl=True),
-        rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", backward=True, residual="add", has_stream_cotangent=True, row_width_hint=2560),
+        bwd_msq,
+        bwd_inv,
         rime.codegen_emit_swiglu_ptx("sm_100a", packed=True, backward=False, row_width_hint=5120),
         rime.codegen_emit_swiglu_ptx("sm_100a", packed=True, backward=True, accurate=True, row_width_hint=5120),
         rime.codegen_emit_swiglu_ptx("sm_100a", io_dtype="f32", up_dtype="bf16", packed=False, backward=False, row_width_hint=5120),
@@ -699,7 +722,7 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     plan_mxfp8_m64 = rime.codegen_plan_gemm_launch(
         "sm_100a", 64, 256, 256, dtype="f8e4m3", scale_mode="mxfp8", output_dtype="bf16"
     )
-    assert plan_mxfp8_m64["tile_m"] == 128 and plan_mxfp8_m64["tmem_turns"] == 2
+    assert plan_mxfp8_m64["tile_m"] == 128 and plan_mxfp8_m64["tmem_turns"] == 1
     # H100 grouped GEMM shares 512 rows across 8 groups (64 rows/group): Hopper warp-specialized WGMMA + 3D TMA,
     # as its emitter launches it, and Blackwell B300 `M=64, N=192` applies `Tcgen05Rings64` `halves_swizzle`
     # (`b64`, not `b128`).
@@ -1051,7 +1074,7 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
         )
 
 
-def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
+def test_stage4_attention_decode_direct_ptx_codegen_and_abi() -> None:
     # FlashDecoding GQA-packed paged split-KV plan on Blackwell B300 (asymmetric MLA 192/128);
     # split decode refuses sinks (sinks fold at merge) via `{admitted: False, reason: ...}`.
     declined_sinks = rime.codegen_plan_attention_launch(
@@ -1071,9 +1094,6 @@ def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
     for bad_plan in (
         rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 30, 8, 128),
         rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 32, 4, 128, has_doc_ids=True),
-        rime.codegen_plan_attention_launch(
-            "sm_103a", 2, 64, 64, 8, 4, 128, kind="qsa_fwd", page_size=16
-        ),
     ):
         assert bad_plan["admitted"] is False and bad_plan["reason"]
     with pytest.raises(ValueError):
@@ -1100,17 +1120,9 @@ def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
         "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, merge=True, page_size=16,
         mask="sliding_window", window_size=4096, softcap=True, has_sinks=True, uses_pdl=True,
     )
-    qsa_fwd_gen = rime.codegen_emit_qsa_attention_ptx(
-        "sm_100a", 2, 1024, 1024, 32, 4, 192, value_dim=128,
-        mask="causal", softcap=True, has_sinks=True, has_doc_ids=True, uses_pdl=True,
-    )
-    qsa_bwd_gen = rime.codegen_emit_qsa_attention_ptx(
-        "sm_100a", 2, 1024, 1024, 32, 4, 192, value_dim=128, backward=True,
-        mask="causal", softcap=True, has_sinks=True, has_doc_ids=True, uses_pdl=True,
-    )
     assert split_gen["smem_bytes"] == plan_dec["smem_bytes"]
     assert merge_gen["smem_bytes"] == plan_mrg["smem_bytes"]
-    for gen in (split_gen, merge_gen, qsa_fwd_gen, qsa_bwd_gen):
+    for gen in (split_gen, merge_gen):
         assert (
             rime.codegen_validate_generated_ptx(gen["ptx_text"], gen["symbol"], gen["abi_spec"])[0]
             == gen["ptx_blake3"]
@@ -1139,19 +1151,7 @@ def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
         assert pre_gen["smem_bytes"] == pre_plan["smem_bytes"]
         assert pre_gen["tmem_columns"] == pre_plan["tmem_columns"]
 
-    # Absorbed MLA Dqk=576 (512+64), Dv=512 and large B=1024, Hq=64 CUDA-legal grids.
-    mla576_plan = rime.codegen_plan_attention_launch(
-        "sm_103a", 1024, 8, 8, 64, 64, 576, value_dim=512, kind="qsa_bwd"
-    )
-    assert mla576_plan["smem_bytes"] == 6784
-    assert mla576_plan["uses_tensor_core"] is False
-    mla576_gen = rime.codegen_emit_qsa_attention_ptx(
-        "sm_103a", 1024, 8, 8, 64, 64, 576, value_dim=512, backward=True
-    )
-    assert mla576_gen["smem_bytes"] == 6784
-
-    # Theme #7: Fused direct decode (`kind="decode_direct"`, `direct=True`), tensor-core GQA-packed
-    # decode (`gqa >= 8`), and tensor-core QSA fwd/bwd (`D=128`, sinks + doc_ids + softcap).
+    # Fused direct decode (`kind="decode_direct"`, `direct=True`) with tensor-core GQA-packed decode (`gqa >= 8`).
     dir_plan = rime.codegen_plan_attention_launch(
         "sm_103a", 1, 1, 65536, 32, 4, 128, kind="decode_direct", has_sinks=True, softcap=True, uses_pdl=True
     )
@@ -1170,28 +1170,6 @@ def test_stage4_attention_decode_and_qsa_direct_ptx_codegen_and_abi() -> None:
     )
     with pytest.raises(ValueError):
         rime.codegen_emit_flash_decode_ptx("sm_103a", 1, 1, 128, 8, 1, 64, merge=True, direct=True)
-
-    tc_qsa_f_plan = rime.codegen_plan_attention_launch(
-        "sm_103a", 2, 1024, 1024, 32, 4, 128, kind="qsa_fwd", has_sinks=True, has_doc_ids=True, softcap=True
-    )
-    assert tc_qsa_f_plan["uses_tensor_core"] is True and tc_qsa_f_plan["block_q"] == 128
-    tc_qsa_b_plan = rime.codegen_plan_attention_launch(
-        "sm_103a", 2, 1024, 1024, 32, 4, 128, kind="qsa_bwd", has_sinks=True, has_doc_ids=True, softcap=True
-    )
-    assert tc_qsa_b_plan["uses_tensor_core"] is True and tc_qsa_b_plan["block_q"] == 64
-    tc_qsa_f = rime.codegen_emit_qsa_attention_ptx(
-        "sm_103a", 2, 1024, 1024, 32, 4, 128, has_sinks=True, has_doc_ids=True, softcap=True
-    )
-    tc_qsa_b = rime.codegen_emit_qsa_attention_ptx(
-        "sm_103a", 2, 1024, 1024, 32, 4, 128, backward=True, has_sinks=True, has_doc_ids=True, softcap=True
-    )
-    for gen, pl in ((tc_qsa_f, tc_qsa_f_plan), (tc_qsa_b, tc_qsa_b_plan)):
-        assert gen["smem_bytes"] == pl["smem_bytes"]
-        assert gen["tmem_columns"] == pl["tmem_columns"]
-        assert (
-            rime.codegen_validate_generated_ptx(gen["ptx_text"], gen["symbol"], gen["abi_spec"])[0]
-            == gen["ptx_blake3"]
-        )
 
 
 def unemitted(walk: dict) -> dict:
@@ -1357,6 +1335,20 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
     assert bwd_wy_plan["chunk_size"] == 64 and bwd_wy_plan["value_block"] == 128
     assert bwd_wy_plan["tmem_columns"] == 64
 
+    striped = rime.codegen_plan_recurrence_launch(
+        "sm_86", 2, 256, 8, 128, 128, kind="chunk_bwd_wy_key", decay="per_head", delta_rule=True
+    )
+    assert striped["key_dim"] == 128 and 0 < striped["key_block"] < striped["key_dim"]
+    assert striped["key_dim"] % striped["key_block"] == 0
+    tile = rime.codegen_plan_recurrence_launch(
+        "sm_86", 2, 256, 8, striped["key_block"], 128, kind="chunk_bwd_wy_key",
+        decay="per_head", delta_rule=True, requested_value_block=striped["value_block"],
+    )
+    launch = rime.codegen_emit_recurrence_chunk_bwd_ptx(
+        "sm_86", 2, 256, 8, 128, 128, stage="wy_key", decay="per_head", delta_rule=True
+    )
+    assert launch["smem_bytes"] == striped["smem_bytes"] == tile["smem_bytes"] <= launch["max_smem_bytes"]
+
     # Sequence/Mapping RowChain + Clamp validation + large K=100 / 9-side / 5-aux.
     from types import MappingProxyType
 
@@ -1512,3 +1504,54 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         rime.codegen_plan_gemm_launch(
             "sm_100a", 64, 128, 128, kind="grouped_tgmm", dtype="nvfp4", output_dtype="f32"
         )
+
+    # Typed hook program metadata, authoritative row_chain_ops parser, and block-scale tile layout.
+    hb = rime.HookBuilder(2, [1])
+    l0 = hb.lane(0)
+    l1 = hb.lane(1)
+    s0 = hb.side("f32", True, "@16.1.4", "%8")
+    p0 = hb.declare("bf16", False, "+*/2", "*")
+    e0 = hb.entry(p0, 1)
+    c_row = hb.coordinate("row", False)
+    i_col = hb.coordinate("col", True)
+    cst = hb.constant(2.5)
+    iv = hb.integer(7)
+    u = hb.binary("band", l1, i_col)
+    u2 = hb.binary("iadd", u, iv)
+    uf = hb.convert("to_f32", u2)
+    a0 = hb.binary("add", l0, s0)
+    a1 = hb.binary("mul", a0, e0)
+    a2 = hb.binary("add", a1, c_row)
+    a3 = hb.binary("add", a2, cst)
+    a4 = hb.binary("add", a3, uf)
+    rnd = hb.round("bf16", a4)
+    hb.output(rnd, "bf16")
+    hb.output_summed(a4, 32)
+    hp = hb.finish()
+    info = rime.hook_program_info(hp)
+    assert info["lanes"] == 2
+    assert info["unsigned"] == [1]
+    assert info["sides"] == [
+        ("f32", True, ("member", 16, 1, 4), ("periodic", 8, 0, 0)),
+        ("bf16", False, ("parts", 0, 0, 2), ("block", 1, 0, 0)),
+    ]
+    assert info["outputs"][0][1:] == ("bf16", None)
+    assert info["outputs"][1][1:] == ("f32", 32)
+    node_ops = [op for op, _, _ in info["nodes"]]
+    assert {"lane", "side", "entry", "coord", "at", "const", "int", "band", "iadd", "to_f32", "round"} <= set(node_ops)
+    with pytest.raises(rime.HookRefused):
+        rime.hook_program_info("not a valid hook program")
+
+    parsed_chain = rime.row_chain_ops("add_side:0;scale_const:0.5;bias_const:-1.0;silu;exp2;cast_round_io;clamp:-2.0,3.5;tee_aux_out:1")
+    assert [op for op, _ in parsed_chain] == [
+        "add_side", "scale_const", "bias_const", "silu", "exp2", "cast_round_io", "clamp", "tee_aux_out"
+    ]
+    assert parsed_chain[0][1] == (0,)
+    assert parsed_chain[1][1] == (0.5,)
+    assert parsed_chain[2][1] == (-1.0,)
+    assert parsed_chain[6][1] == (-2.0, 3.5)
+    assert parsed_chain[7][1] == (1,)
+    with pytest.raises(ValueError):
+        rime.row_chain_ops("add_const:1.0")
+
+    assert rime.block_scale_layout() == (128, 4, 32, (0, 3, 2, 1, 4))

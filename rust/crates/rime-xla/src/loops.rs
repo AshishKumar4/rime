@@ -18,14 +18,13 @@ use crate::wire::DeviceTarget;
 /// Compiles `loops` for `target`, whose driver assembles it. Where it is too large for one kernel, that is
 /// [`XlaError::UnsupportedLoops`].
 pub fn compile_loops(loops: &Loops, target: &DeviceTarget) -> Result<EmittedKernel, XlaError> {
-    let facts = facts(target)?;
-    emitted(rime_ptx::codegen::loops::emit(loops, facts.target_sm), &loops.inputs, &loops.outputs)
+    emitted(rime_ptx::codegen::loops::emit_with_facts(loops, facts(target)?), &loops.inputs, &loops.outputs)
 }
 
 /// Compiles `phases` for `target`, as [`compile_loops`] does loops.
 pub fn compile_phases(phases: &Phases, target: &DeviceTarget) -> Result<EmittedKernel, XlaError> {
     let [inputs, outputs] = phases.buffers();
-    emitted(rime_ptx::codegen::loops::emit_phases(phases, facts(target)?.target_sm), &inputs, &outputs)
+    emitted(rime_ptx::codegen::loops::emit_phases_with_facts(phases, facts(target)?), &inputs, &outputs)
 }
 
 /// Compiles `sort` for `target`, as [`compile_loops`] does loops.
@@ -40,7 +39,8 @@ pub fn sort_passes(length: u64, wanted: u64, bytes: u64, target: &DeviceTarget) 
     Ok(rime_ptx::codegen::loops::passes(length, wanted, bytes, &facts(target)?).ok())
 }
 
-fn facts(target: &DeviceTarget) -> Result<NvidiaTargetFacts, XlaError> {
+/// Hardware facts for planning and emitting loops on this particular device.
+pub fn facts(target: &DeviceTarget) -> Result<NvidiaTargetFacts, XlaError> {
     let known = target.to_target_sm();
     let known = known.filter(|sm| driver_ptx_supports_target(*sm, target.driver_ptx_major, target.driver_ptx_minor));
     let sm = known.ok_or_else(|| XlaError::Verification(format!("no kernel can be compiled for {target:?}")))?;

@@ -421,7 +421,7 @@ const BIT: Words = {
 };
 
 /// A value for each lane.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
     /// The low and high halves of [`Val::bits`].
     lo: Words,
@@ -473,7 +473,7 @@ impl Row {
 }
 
 /// One register across the warp.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Reg {
     Same(Val),
     /// 0 or 1 in every lane: a predicate.
@@ -484,6 +484,14 @@ enum Reg {
 }
 
 impl Reg {
+    /// Preserve the storage of vector registers across repeated evaluations.
+    fn assign(&mut self, from: &Self) {
+        match (self, from) {
+            (Self::Each(into), Self::Each(value)) => into.clone_from(value),
+            (slot, value) => slot.clone_from(value),
+        }
+    }
+
     fn same(&self, mask: u32) -> Option<Val> {
         match self {
             Self::Same(val) => Some(*val),
@@ -624,7 +632,41 @@ pub(super) struct Regs {
     spare: Option<Box<Row>>,
 }
 
+/// One completed evaluation of a register run in this warp. Keep the actual
+/// contents including all lanes' unknown bounds and provenance.
+#[derive(Default)]
+pub(super) struct Saved {
+    inputs: Vec<Reg>,
+    outputs: Vec<Reg>,
+}
+
 impl Regs {
+    fn save(&self, regs: &[u32], saved: &mut Vec<Reg>) {
+        if saved.is_empty() {
+            saved.extend(regs.iter().map(|&reg| self.regs[reg as usize].clone()));
+        } else {
+            for (&reg, value) in regs.iter().zip(saved) {
+                value.assign(&self.regs[reg as usize]);
+            }
+        }
+    }
+
+    pub(super) fn remember(&self, run: &super::Arithmetic, saved: &mut Saved) {
+        self.save(&run.outputs, &mut saved.outputs);
+    }
+
+    pub(super) fn restore(&mut self, run: &super::Arithmetic, saved: &mut Saved) -> bool {
+        if saved.outputs.is_empty() || !run.inputs.iter().map(|&reg| &self.regs[reg as usize]).eq(&saved.inputs) {
+            self.save(&run.inputs, &mut saved.inputs);
+            return false;
+        }
+        for (&reg, value) in run.outputs.iter().zip(&saved.outputs) {
+            self.regs[reg as usize].assign(value);
+            self.uniform[reg as usize] = false;
+        }
+        true
+    }
+
     /// `count` registers nothing wrote.
     pub(super) fn new(count: usize) -> Self {
         Self {
@@ -939,6 +981,14 @@ impl Regs {
 
     /// What the lanes of `mask` compute by `op` at `pc`: [`eval_val`] of each lane's operands.
     pub(super) fn eval(&mut self, op: ScalarOp, srcs: &[u32], mask: u32, pc: usize) -> Out {
+        let mut uniform = [Val::known(0); 3];
+        if srcs.iter().enumerate().all(|(nth, &src)| {
+            let Reg::Same(value) = self.regs[src as usize] else { return false };
+            uniform[nth] = value;
+            true
+        }) {
+            return Out::Same(eval_val(op, uniform, srcs.len(), pc));
+        }
         for &src in srcs {
             self.ready(src, mask);
         }

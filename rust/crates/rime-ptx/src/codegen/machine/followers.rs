@@ -254,9 +254,19 @@ impl<'a> Followers<'a> {
         known != 0 && mask & !known != 0
     }
 
-    /// The lanes of `mask` loaded parameter `index` into `reg`.
-    pub(super) fn load_param(&mut self, warp: usize, reg: u32, mask: u32, index: usize) {
-        let word = |run: &Run<'_>| run.launch.param(index).unwrap_or(0);
+    /// The lanes of `mask` loaded element `elem` of parameter `index` at `offset` as `ty` into `reg`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_param(
+        &mut self,
+        warp: usize,
+        reg: u32,
+        mask: u32,
+        index: usize,
+        ty: crate::codegen::ir::PtxType,
+        offset: i64,
+        elem: usize,
+    ) {
+        let word = |run: &Run<'_>| run.launch.param_elem(index, ty, offset, elem).unwrap_or(0);
         let ours = word(&self.lead);
         for (new, run) in self.new.iter_mut().zip(&self.runs) {
             *new = word(run).wrapping_sub(ours);
@@ -435,7 +445,7 @@ impl<'a> Followers<'a> {
                     let word = |run: &Run<'_>, by: u64| run.launch.word(reach.at[lane].wrapping_add(by), i, bytes);
                     match (word(&self.lead, 0), word(&self.runs[run], by)) {
                         (Some(ours), Some(theirs)) => {
-                            let by = u64::from(theirs).wrapping_sub(ours.into());
+                            let by = theirs.wrapping_sub(ours);
                             same &= *found.get_or_insert(by) == by;
                         }
                         (ours, theirs) => same &= ours == theirs,

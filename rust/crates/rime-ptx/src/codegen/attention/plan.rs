@@ -20,8 +20,8 @@ pub const CUDA_MAX_GRID_YZ: u32 = 65_535;
 /// CUDA maximum `grid.x` launch extent (`2^31 - 1`).
 pub const CUDA_MAX_GRID_X: u32 = 2_147_483_647;
 
-/// Attention schedule family covering training prefill, serving decode (split-KV, merge, and
-/// fused single-launch direct decode), and QSA/sink/packed-doc variants.
+/// Attention schedule family covering training prefill and serving decode (split-KV, merge, and
+/// fused single-launch direct decode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AttentionScheduleKind {
     PrefillForward,
@@ -29,8 +29,6 @@ pub enum AttentionScheduleKind {
     DecodeSplitKv,
     DecodeMerge,
     DecodeDirect,
-    QsaForward,
-    QsaBackward,
 }
 
 impl AttentionScheduleKind {
@@ -41,8 +39,6 @@ impl AttentionScheduleKind {
             Self::DecodeSplitKv => "decode_split",
             Self::DecodeMerge => "decode_merge",
             Self::DecodeDirect => "decode_direct",
-            Self::QsaForward => "qsa_fwd",
-            Self::QsaBackward => "qsa_bwd",
         }
     }
 }
@@ -113,20 +109,43 @@ pub struct AttentionPlanRequest {
 pub struct BackwardMakes {
     pub key_grads: bool,
     pub query_grads: bool,
+    pub bias_grads: bool,
     pub delta_of_output: bool,
     /// Whether the walk of the queries adds its part of each query tile's gradient into it: a call of one pass, not a
     /// delta call (`bwd::walk_adds_dq`).
     pub adds_query_grads: bool,
+    /// Backward: whether the walk of the queries stages fp32 logits' gradients and row origins for deterministic
+    /// query-shared band bias gradients (`AttentionSurface::orders_band_grads`).
+    pub ordered_band: bool,
 }
 
 /// What a backward of every gradient makes, and what a forward's request names.
-pub const GRADIENTS_MADE: BackwardMakes =
-    BackwardMakes { key_grads: true, query_grads: true, delta_of_output: false, adds_query_grads: true };
+pub const GRADIENTS_MADE: BackwardMakes = BackwardMakes {
+    key_grads: true,
+    query_grads: true,
+    bias_grads: false,
+    delta_of_output: false,
+    adds_query_grads: true,
+    ordered_band: false,
+};
+
+/// Whether a backward call makes at least one gradient (`dK`/`dV`, `dQ`, or bias gradients), as opposed to a delta
+/// call (`D` alone).
+pub const fn makes_gradients(makes: BackwardMakes) -> bool {
+    makes.key_grads || makes.query_grads || makes.bias_grads
+}
 
 /// Whether a call is a backward's delta of the output alone (`BackwardMakes::delta_of_output`), which runs a kernel of
 /// its own without a ring, on a forward's grid of its queries' tiles, heads and batch rows.
 pub const fn delta_of_output(is_bwd: bool, makes: BackwardMakes) -> bool {
-    is_bwd && !makes.query_grads && makes.delta_of_output
+    is_bwd && !makes_gradients(makes) && makes.delta_of_output
+}
+
+/// Whether a backward call is the query-stationary pass (`AttentionDirection::BackwardDq`), which holds a tile of
+/// queries and walks the keys on its ring (`PrefillTileConfig::walks_keys`): makes `dQ` alone without global `dQ`
+/// reductions (`!key_grads && query_grads && !adds_query_grads && !delta_of_output`).
+pub const fn backward_walks_keys(is_bwd: bool, makes: BackwardMakes) -> bool {
+    is_bwd && !makes.key_grads && makes.query_grads && !makes.adds_query_grads && !makes.delta_of_output
 }
 
 /// Whether a call's passes of 16-bit elements, the gate's, the query prologue's and the rotations' pullback's loads and
@@ -141,10 +160,10 @@ pub const fn deltas_take(dtype: MmaDType) -> bool {
     dtype.element_bits() >= 16
 }
 
-/// Whether a backward of `dtype` makes what `makes` asks as its emission takes it: a delta call (no queries' gradient),
+/// Whether a backward of `dtype` makes what `makes` asks as its emission takes it: a delta call (no gradients),
 /// of either form, of the types a delta takes (`deltas_take`).
 pub const fn makes_take(is_bwd: bool, makes: BackwardMakes, dtype: MmaDType) -> bool {
-    !is_bwd || makes.query_grads || deltas_take(dtype)
+    !is_bwd || makes_gradients(makes) || deltas_take(dtype)
 }
 
 /// Certified hardware launch plan for Stage 4 attention / decode / QSA kernels.
@@ -208,6 +227,8 @@ pub struct PrefillTileConfig {
     pub values_in_key: bool,
     /// Backward: the output gradient's tiles are fp32 words (`AttentionPlanRequest::split_grads`, `grad_dtype`).
     pub split_grads: bool,
+    /// Backward: stages fp32 logits' gradients and row origins for deterministic query-shared band bias gradients.
+    pub ordered_band: bool,
 }
 
 /// The type of the output gradient's tiles in a call of `dtype`: fp32 words, as TF32's, where it arrives in fp32
@@ -230,6 +251,90 @@ fn delta_grad_bytes(family: NvidiaIsaFamily, dtype: MmaDType, split_grads: bool,
         halves_bytes(family, dtype, split_grads, elems)
     } else {
         checked_aligned_tile_bytes(grad_dtype(dtype, split_grads), elems)
+    }
+}
+
+/// Shared memory for a deterministic backward of a query-shared band bias (`AttentionSurface::orders_band_grads`):
+/// the step's fp32 logits' gradients (`local_q * block_kv`) and row origins (`local_q`), aligned to 1024 B.
+pub(crate) fn band_scratch_bytes(
+    ordered_band: bool,
+    walks_keys: bool,
+    local_q: u32,
+    block_kv: u32,
+) -> Result<u32, AttentionPlanError> {
+    if !ordered_band || walks_keys {
+        return Ok(0);
+    }
+    let cols = match block_kv.checked_add(1) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let elems = match local_q.checked_mul(cols) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    checked_aligned_tile_bytes(MmaDType::Tf32, elems)
+}
+
+/// Shared memory of Hopper backward's dedicated fp32 `dQ` TMA reduction buffer (`4 * local_q * head_dim`, aligned to
+/// 1024 B): allocated for non-wide 16-bit query-walks with `head_dim <= value_dim` and no `split_grads` / `ordered_band`,
+/// letting `dQ` stage and fire `cp.reduce.async.bulk.tensor.add` overlapped with `dV`+`dK` and `S_{t+1}`+`dP_{t+1}`
+/// without draining WGMMA to reuse stage `t`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hopper_dq_buf_bytes(
+    family: NvidiaIsaFamily,
+    dtype: MmaDType,
+    walks_keys: bool,
+    adds_query_grads: bool,
+    split_grads: bool,
+    ordered_band: bool,
+    local_q: u32,
+    head_dim: u32,
+    value_dim: u32,
+) -> Result<u32, AttentionPlanError> {
+    let is_hopper = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
+    if !is_hopper
+        || walks_keys
+        || !adds_query_grads
+        || split_grads
+        || ordered_band
+        || wide_heads(dtype, head_dim, value_dim)
+        || head_dim > value_dim
+    {
+        return Ok(0);
+    }
+    let elems = match local_q.checked_mul(head_dim) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    checked_aligned_tile_bytes(MmaDType::Tf32, elems)
+}
+
+/// Adds backward's optional trailing scratch (`band_scratch_bytes` + `hopper_dq_buf_bytes`) onto `base`.
+fn add_bwd_tail_smem(
+    base: u32,
+    cfg: PrefillTileConfig,
+    local_q: u32,
+) -> Result<u32, AttentionPlanError> {
+    let band = band_scratch_bytes(cfg.ordered_band, cfg.walks_keys, local_q, cfg.block_kv)?;
+    let with_band = match base.checked_add(band) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let dq_buf = hopper_dq_buf_bytes(
+        cfg.family,
+        cfg.dtype,
+        cfg.walks_keys,
+        cfg.adds_query_grads,
+        cfg.split_grads,
+        cfg.ordered_band,
+        local_q,
+        cfg.head_dim,
+        cfg.value_dim,
+    )?;
+    match with_band.checked_add(dq_buf) {
+        Some(v) => Ok(v),
+        None => Err(AttentionPlanError::SmemBudgetExceeded),
     }
 }
 
@@ -365,6 +470,7 @@ const fn overlapped_stages(family: NvidiaIsaFamily, is_bwd: bool) -> u32 {
                 3
             }
         }
+        NvidiaIsaFamily::HopperWgmmaTma if is_bwd => 3,
         _ => 2,
     }
 }
@@ -444,39 +550,6 @@ pub fn derive_decode_gqa_group_tile(
         Err(AttentionPlanError::SmemBudgetExceeded)
     } else {
         Ok((g_blk, smem_bytes))
-    }
-}
-
-fn compute_scalar_scratch_smem(
-    dqk_mult: u32,
-    head_dim: u32,
-    value_dim: u32,
-    max_smem_bytes: u32,
-) -> Result<u32, AttentionPlanError> {
-    let dqk_bytes = match head_dim.checked_mul(dqk_mult) {
-        Some(v) => v,
-        None => return Err(AttentionPlanError::SmemBudgetExceeded),
-    };
-    let dv_bytes = match value_dim.checked_mul(4) {
-        Some(v) => v,
-        None => return Err(AttentionPlanError::SmemBudgetExceeded),
-    };
-    let s1 = match 128u32.checked_add(dqk_bytes) {
-        Some(v) => v,
-        None => return Err(AttentionPlanError::SmemBudgetExceeded),
-    };
-    let raw_smem = match s1.checked_add(dv_bytes) {
-        Some(v) => v,
-        None => return Err(AttentionPlanError::SmemBudgetExceeded),
-    };
-    let smem_bytes = match checked_align_up(raw_smem, 128) {
-        Some(v) => v,
-        None => return Err(AttentionPlanError::SmemBudgetExceeded),
-    };
-    if smem_bytes > max_smem_bytes {
-        Err(AttentionPlanError::SmemBudgetExceeded)
-    } else {
-        Ok(smem_bytes)
     }
 }
 
@@ -863,489 +936,6 @@ fn plan_decode_merge(
         page_size: req.page_size,
         swizzle: SwizzleMode::None,
     })
-}
-
-fn check_qsa_caps(req: AttentionPlanRequest) -> Result<(), AttentionPlanError> {
-    if !matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16 | MmaDType::Tf32) {
-        return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
-    }
-    if req.page_size > 0 {
-        return Err(AttentionPlanError::InvalidPageAlignment);
-    }
-    if req.requested_splits > 1 {
-        return Err(AttentionPlanError::InvalidSplitCount);
-    }
-    // `overlapped_stages` decides how deep the ring is.
-    if req.requested_stages > 0 {
-        return Err(AttentionPlanError::TileUnsupportedOnFamily);
-    }
-    if req.requested_block_q > 1 && req.requested_block_q != 64 && req.requested_block_q != 128 {
-        return Err(AttentionPlanError::TileUnsupportedOnFamily);
-    }
-    if req.requested_block_kv > 1
-        && req.requested_block_kv != 16
-        && req.requested_block_kv != 32
-        && req.requested_block_kv != 64
-    {
-        return Err(AttentionPlanError::TileUnsupportedOnFamily);
-    }
-    if req.seq_q > CUDA_MAX_GRID_X || req.batch > CUDA_MAX_GRID_YZ {
-        return Err(AttentionPlanError::InvalidDimensions);
-    }
-    Ok(())
-}
-
-fn qsa_tc_valid_block_q(is_blackwell_dc: bool, is_bwd: bool, block_q: u32) -> bool {
-    match block_q {
-        64 => true,
-        128 => is_blackwell_dc && !is_bwd,
-        _ => false,
-    }
-}
-
-fn qsa_tc_valid_block_kv(family: NvidiaIsaFamily, is_bwd: bool, block_kv: u32) -> bool {
-    match block_kv {
-        64 => true,
-        16 | 32 => {
-            !is_bwd
-                || !matches!(
-                    family,
-                    NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
-                )
-        }
-        _ => false,
-    }
-}
-
-fn qsa_tc_doc_bytes(has_doc_ids: bool, block_q: u32, block_kv: u32, stages: u32) -> Option<u32> {
-    if !has_doc_ids {
-        return Some(0);
-    }
-    // A ring of any depth: its stages' ids are counted in checked arithmetic.
-    let ids = match block_kv.checked_mul(stages) {
-        Some(keys) => block_q.checked_add(keys),
-        None => None,
-    };
-    match ids {
-        Some(ids) => match ids.checked_mul(4) {
-            Some(bytes) => checked_align_up(bytes, 1024),
-            None => None,
-        },
-        None => None,
-    }
-}
-
-#[allow(clippy::question_mark)]
-fn qsa_tc_smem_bytes(
-    req: AttentionPlanRequest,
-    is_blackwell_dc: bool,
-    is_bwd: bool,
-    block_q: u32,
-    block_kv: u32,
-    stages: u32,
-) -> Option<u32> {
-    let doc_bytes = match qsa_tc_doc_bytes(req.has_doc_ids, block_q, block_kv, stages) {
-        Some(v) => v,
-        None => return None,
-    };
-    let q_bytes = match checked_aligned_tile_bytes(req.dtype, block_q * req.head_dim) {
-        Ok(v) => v,
-        Err(_) => return None,
-    };
-    let kv_elems = match (block_kv * req.head_dim * 2).checked_mul(stages) {
-        Some(v) => v,
-        None => return None,
-    };
-    let kv_bytes = match checked_aligned_tile_bytes(req.dtype, kv_elems) {
-        Ok(v) => v,
-        Err(_) => return None,
-    };
-    if is_bwd {
-        let p_ds_bytes = match checked_aligned_tile_bytes(req.dtype, block_q * block_kv * 2) {
-            Ok(v) => v,
-            Err(_) => return None,
-        };
-        let row_meta = match checked_align_up(block_q * 8, 1024) {
-            Some(v) => v,
-            None => return None,
-        };
-        let s1 = match 1024u32.checked_add(doc_bytes) {
-            Some(v) => v,
-            None => return None,
-        };
-        let s2 = match s1.checked_add(q_bytes) {
-            Some(v) => v,
-            None => return None,
-        };
-        let s3 = match s2.checked_add(q_bytes) {
-            Some(v) => v,
-            None => return None,
-        };
-        let s4 = match s3.checked_add(kv_bytes) {
-            Some(v) => v,
-            None => return None,
-        };
-        let s5 = match s4.checked_add(p_ds_bytes) {
-            Some(v) => v,
-            None => return None,
-        };
-        s5.checked_add(row_meta)
-    } else {
-        let p_bytes = if is_blackwell_dc {
-            match checked_aligned_tile_bytes(req.dtype, block_q * block_kv) {
-                Ok(v) => v,
-                Err(_) => return None,
-            }
-        } else {
-            0
-        };
-        let s1 = match 1024u32.checked_add(doc_bytes) {
-            Some(v) => v,
-            None => return None,
-        };
-        let s2 = match s1.checked_add(q_bytes) {
-            Some(v) => v,
-            None => return None,
-        };
-        let s3 = match s2.checked_add(kv_bytes) {
-            Some(v) => v,
-            None => return None,
-        };
-        s3.checked_add(p_bytes)
-    }
-}
-
-fn qsa_requests_scalar(req: AttentionPlanRequest) -> bool {
-    matches!(
-        (req.requested_block_q, req.requested_block_kv),
-        (1, _) | (_, 1)
-    )
-}
-
-fn qsa_requests_explicit_tc(req: AttentionPlanRequest) -> bool {
-    matches!(
-        (req.requested_block_q, req.requested_block_kv),
-        (64.., _) | (_, 16..)
-    )
-}
-
-fn qsa_allows_auto_tc(req: AttentionPlanRequest) -> bool {
-    matches!(
-        (req.requested_block_q, req.requested_block_kv, req.seq_q),
-        (0, 0, 16..)
-    )
-}
-
-fn plan_attention_qsa_scalar(
-    req: AttentionPlanRequest,
-    facts: NvidiaTargetFacts,
-    gqa_ratio: u32,
-    is_bwd: bool,
-) -> Result<AttentionLaunchPlan, AttentionPlanError> {
-    let dqk_mult = if is_bwd { 8u32 } else { 4u32 };
-    let smem_bytes =
-        compute_scalar_scratch_smem(dqk_mult, req.head_dim, req.value_dim, facts.max_smem_bytes)?;
-    Ok(AttentionLaunchPlan {
-        family: facts.family,
-        block_q: 1,
-        block_kv: 1,
-        head_dim: req.head_dim,
-        value_dim: req.value_dim,
-        gqa_ratio,
-        gqa_packed_q: false,
-        gqa_group_tile: 1,
-        uses_tensor_core: false,
-        stages: 1,
-        cluster_ctas: 1,
-        uses_cta_group_2: false,
-        threads_per_block: 128,
-        smem_bytes,
-        tmem_columns: 0,
-        kv_splits: 1,
-        page_size: 0,
-        swizzle: SwizzleMode::None,
-    })
-}
-
-/// Computes exact SMEM and TMEM resources for tensor-core QSA forward / Q-stationary backward
-/// (`head_dim == value_dim`, `Bf16`/`F16`, direct 4D `[B, S, H, D]` core-matrix staging with
-/// CTA-level disjoint-doc interval skip, learned per-head sinks, and hoisted softcap).
-#[allow(clippy::question_mark, clippy::manual_range_contains)]
-fn try_qsa_tensor_core(
-    req: AttentionPlanRequest,
-    facts: NvidiaTargetFacts,
-    is_bwd: bool,
-    block_q: u32,
-    block_kv: u32,
-    stages: u32,
-) -> Option<(u32, u32)> {
-    let is_blackwell_dc = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    if req.head_dim != req.value_dim
-        || !matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16)
-        || req.head_dim < 16
-        || !req.head_dim.is_multiple_of(16)
-    {
-        return None;
-    }
-    // A whole row of the output's or `dQ`'s accumulators is at most `wgmma`'s widest product, beside a tile of scores
-    // (whose registers the backward's `dK` and `dV` take in columns as many); `tcgen05` holds them in its columns.
-    if req.head_dim > 256 {
-        return None;
-    }
-    if !qsa_tc_valid_block_q(is_blackwell_dc, is_bwd, block_q) {
-        return None;
-    }
-    if !qsa_tc_valid_block_kv(facts.family, is_bwd, block_kv) {
-        return None;
-    }
-    let smem_bytes = match qsa_tc_smem_bytes(req, is_blackwell_dc, is_bwd, block_q, block_kv, stages) {
-        Some(v) => v,
-        None => return None,
-    };
-    if smem_bytes > facts.max_smem_bytes {
-        return None;
-    }
-    let tmem_columns = if is_blackwell_dc {
-        let needed = if is_bwd {
-            // Q-stationary: pin `dQ` in `[0, D)` and sequentially reuse `[D, D + max(bkv, D))`
-            // for `S` -> `dP` -> `dV` -> `dK`.
-            let scratch = if block_kv >= req.head_dim {
-                block_kv
-            } else {
-                req.head_dim
-            };
-            req.head_dim + scratch
-        } else {
-            block_kv + req.head_dim
-        };
-        if needed > 512 {
-            return None;
-        }
-        let cols = if needed <= 32 {
-            32
-        } else if needed <= 64 {
-            64
-        } else if needed <= 128 {
-            128
-        } else if needed <= 256 {
-            256
-        } else {
-            512
-        };
-        if cols > facts.max_tmem_columns {
-            return None;
-        }
-        cols
-    } else {
-        0
-    };
-    Some((smem_bytes, tmem_columns))
-}
-
-fn pick_qsa_tc_for_bq(
-    req: AttentionPlanRequest,
-    facts: NvidiaTargetFacts,
-    is_bwd: bool,
-    bq: u32,
-    stages: u32,
-) -> Option<(u32, u32, u32, u32)> {
-    if req.requested_block_kv > 0 {
-        if let Some((sm, tm)) =
-            try_qsa_tensor_core(req, facts, is_bwd, bq, req.requested_block_kv, stages)
-        {
-            return Some((bq, req.requested_block_kv, sm, tm));
-        }
-        return None;
-    }
-    if let Some((sm, tm)) = try_qsa_tensor_core(req, facts, is_bwd, bq, 64, stages) {
-        return Some((bq, 64, sm, tm));
-    }
-    if let Some((sm, tm)) = try_qsa_tensor_core(req, facts, is_bwd, bq, 32, stages) {
-        return Some((bq, 32, sm, tm));
-    }
-    if let Some((sm, tm)) = try_qsa_tensor_core(req, facts, is_bwd, bq, 16, stages) {
-        return Some((bq, 16, sm, tm));
-    }
-    None
-}
-
-fn pick_qsa_tc_tile(
-    req: AttentionPlanRequest,
-    facts: NvidiaTargetFacts,
-    is_bwd: bool,
-    stages: u32,
-) -> Option<(u32, u32, u32, u32)> {
-    if req.requested_block_q > 0 {
-        return pick_qsa_tc_for_bq(req, facts, is_bwd, req.requested_block_q, stages);
-    }
-    let is_blackwell_dc = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    if !is_blackwell_dc || is_bwd || (req.seq_q < 128 && req.requested_block_kv == 0) {
-        return pick_qsa_tc_for_bq(req, facts, is_bwd, 64, stages);
-    }
-    if let Some(found) = pick_qsa_tc_for_bq(req, facts, is_bwd, 128, stages) {
-        return Some(found);
-    }
-    pick_qsa_tc_for_bq(req, facts, is_bwd, 64, stages)
-}
-
-/// The tensor-core tile of a QSA kernel, as `(stages, block_q, block_kv, smem, tmem)`: with one stage only
-/// where no tile leaves room for the ring, and else as deep as its part's latencies take where that fits (`deepen_qsa`).
-fn pick_qsa_tc(
-    req: AttentionPlanRequest,
-    facts: NvidiaTargetFacts,
-    is_bwd: bool,
-) -> Option<(u32, u32, u32, u32, u32)> {
-    let full = overlapped_stages(facts.family, is_bwd);
-    if let Some((bq, bkv, smem, tmem)) = pick_qsa_tc_tile(req, facts, is_bwd, full) {
-        return Some(deepen_qsa(req, facts, is_bwd, full, bq, bkv, smem, tmem));
-    }
-    if let Some((bq, bkv, smem, tmem)) = pick_qsa_tc_tile(req, facts, is_bwd, 1) {
-        return Some((1, bq, bkv, smem, tmem));
-    }
-    None
-}
-
-/// The stages a QSA ring of tiles of `block_q` queries and `block_kv` keys takes on `facts`' part
-/// (`legalize::ring_stages`): its step loads a tile of keys and of values, a head wide each, with their documents' ids, and
-/// makes the forward's two products of them or the backward's five. 0, which deepens nothing, where the part has no timing
-/// or a step outgrows its counts.
-fn qsa_ring_stages(req: AttentionPlanRequest, facts: NvidiaTargetFacts, is_bwd: bool, block_q: u32, block_kv: u32) -> u64 {
-    let Some(ring) = facts.ring else {
-        return 0;
-    };
-    let (bytes, macs) = qsa_step_work(req, is_bwd, block_q, block_kv);
-    // Its copies are `cp.async`: no deeper than their groups wait (`deepen_prefill`'s bounds), nor than its walk refills.
-    let walk = walk_tiles(false, req.seq_q, req.seq_kv, block_q, block_kv);
-    let refilled = at_most(walk.saturating_sub(1), CP_ASYNC_PENDING as u64 + 1);
-    match ring.step(bytes, macs, req.dtype.element_bits(), 1) {
-        Some(step) => at_most(ring_stages(step), refilled),
-        None => 0,
-    }
-}
-
-/// What a step of a QSA ring does, as `(bytes loaded, multiply-adds)` (`qsa_ring_stages`); a count past `u64` stays at its
-/// largest, which no step of a ring takes (`RingTiming::step`).
-const fn qsa_step_work(req: AttentionPlanRequest, is_bwd: bool, block_q: u32, block_kv: u32) -> (u64, u64) {
-    let tile = (block_kv as u64).saturating_mul(req.head_dim as u64);
-    let ids = (block_kv as u64).saturating_mul(qsa_id_bits(req.has_doc_ids));
-    let bits = tile.saturating_mul(2).saturating_mul(req.dtype.element_bits() as u64).saturating_add(ids);
-    (div_ceil_u64(bits, 8), (block_q as u64).saturating_mul(tile).saturating_mul(qsa_products(is_bwd)))
-}
-
-/// The bits of a key's document id a QSA stage holds beside its keys.
-const fn qsa_id_bits(has_doc_ids: bool) -> u64 {
-    if has_doc_ids { 32 } else { 0 }
-}
-
-/// The products a QSA step makes of its tiles: the forward's scores and values, the backward's five.
-const fn qsa_products(is_bwd: bool) -> u64 {
-    if is_bwd { 5 } else { 2 }
-}
-
-/// The QSA tile found with `stages` stages, with one more at a time while its ring takes more (`qsa_ring_stages`) and they
-/// fit: `deepen_prefill`'s, of a QSA kernel.
-#[allow(clippy::too_many_arguments)]
-fn deepen_qsa(
-    req: AttentionPlanRequest,
-    facts: NvidiaTargetFacts,
-    is_bwd: bool,
-    stages: u32,
-    block_q: u32,
-    block_kv: u32,
-    smem: u32,
-    tmem: u32,
-) -> (u32, u32, u32, u32, u32) {
-    let want = qsa_ring_stages(req, facts, is_bwd, block_q, block_kv);
-    let mut stages = stages;
-    let mut smem = smem;
-    let mut tmem = tmem;
-    let mut fits = true;
-    while fits && (stages as u64) < want {
-        match stages.checked_add(1) {
-            None => fits = false,
-            Some(next) => match try_qsa_tensor_core(req, facts, is_bwd, block_q, block_kv, next) {
-                Some((deeper_smem, deeper_tmem)) => {
-                    stages = next;
-                    smem = deeper_smem;
-                    tmem = deeper_tmem;
-                }
-                None => fits = false,
-            },
-        }
-    }
-    (stages, block_q, block_kv, smem, tmem)
-}
-
-fn plan_attention_qsa(
-    req: AttentionPlanRequest,
-    facts: NvidiaTargetFacts,
-    gqa_ratio: u32,
-) -> Result<AttentionLaunchPlan, AttentionPlanError> {
-    check_qsa_caps(req)?;
-    let threads_per_block: u32 = 128;
-    if threads_per_block > facts.max_threads_per_block {
-        return Err(AttentionPlanError::TileUnsupportedOnFamily);
-    }
-    let is_bwd = matches!(req.kind, AttentionScheduleKind::QsaBackward);
-    let force_scalar = qsa_requests_scalar(req);
-    let explicit_tc = qsa_requests_explicit_tc(req);
-    if force_scalar {
-        if explicit_tc {
-            return Err(AttentionPlanError::TileUnsupportedOnFamily);
-        }
-        return plan_attention_qsa_scalar(req, facts, gqa_ratio, is_bwd);
-    }
-    if explicit_tc {
-        let Some((stages, bq, bkv, smem_bytes, tmem_columns)) = pick_qsa_tc(req, facts, is_bwd) else {
-            return Err(AttentionPlanError::TileUnsupportedOnFamily);
-        };
-        return Ok(AttentionLaunchPlan {
-            family: facts.family,
-            block_q: bq,
-            block_kv: bkv,
-            head_dim: req.head_dim,
-            value_dim: req.value_dim,
-            gqa_ratio,
-            gqa_packed_q: false,
-            gqa_group_tile: 1,
-            uses_tensor_core: true,
-            stages,
-            cluster_ctas: 1,
-            uses_cta_group_2: false,
-            threads_per_block,
-            smem_bytes,
-            tmem_columns,
-            kv_splits: 1,
-            page_size: 0,
-            swizzle: SwizzleMode::None,
-        });
-    }
-    if !qsa_allows_auto_tc(req) {
-        return plan_attention_qsa_scalar(req, facts, gqa_ratio, is_bwd);
-    }
-    if let Some((stages, bq, bkv, smem_bytes, tmem_columns)) = pick_qsa_tc(req, facts, is_bwd) {
-        return Ok(AttentionLaunchPlan {
-            family: facts.family,
-            block_q: bq,
-            block_kv: bkv,
-            head_dim: req.head_dim,
-            value_dim: req.value_dim,
-            gqa_ratio,
-            gqa_packed_q: false,
-            gqa_group_tile: 1,
-            uses_tensor_core: true,
-            stages,
-            cluster_ctas: 1,
-            uses_cta_group_2: false,
-            threads_per_block,
-            smem_bytes,
-            tmem_columns,
-            kv_splits: 1,
-            page_size: 0,
-            swizzle: SwizzleMode::None,
-        });
-    }
-    plan_attention_qsa_scalar(req, facts, gqa_ratio, is_bwd)
 }
 
 /// The resources of a delta call from the output (`BackwardMakes::delta_of_output`): a CTA of 128 threads a tile of
@@ -1841,8 +1431,7 @@ pub const fn wide_heads(dtype: MmaDType, head_dim: u32, value_dim: u32) -> bool 
 /// a backward with `mma.sync` also holds 32, its warps in two column groups, or four where its heads are wide
 /// (`wide_heads`, `derive_prefill_resources`), and only 32 there: 64 rows' accumulators of such heads, two column groups' half
 /// of the tile's gradients a thread, leave its surfaces too few of a thread's 255 registers. Hopper's warpgroups, whose
-/// products take 64 rows, walk such a backward's queries twice instead (`bwd::hopper_passes`), each gradient's
-/// accumulators alone.
+/// products take 64 rows, split wide heads across two consumer warpgroups (`hopper_bwd_consumers`) under `setmaxnreg`.
 const fn warpgroups_hold(is_hopper: bool, is_bwd: bool, wide: bool, rows: u32) -> bool {
     if rows == 64 {
         is_hopper || !(is_bwd && wide)
@@ -1861,6 +1450,30 @@ const fn warp_mma_takes(is_hopper: bool, dtype: MmaDType) -> bool {
         MmaDType::Bf16 | MmaDType::F16 => true,
         MmaDType::Tf32 => !is_hopper,
         MmaDType::F8E4M3 | MmaDType::F8E5M2 | MmaDType::NvFp4 | MmaDType::MxFp4 => false,
+    }
+}
+
+/// Consumer warpgroups of a Hopper backward CTA (`1` or `2`), beside its dedicated TMA producer warpgroup:
+/// two for wide heads (splitting head columns in half so `D=256` runs in a single pass under `setmaxnreg 232`) or
+/// for `block_kv == 128` query-walks (splitting keys 64 per warpgroup with zero cross-WG sync), and one otherwise.
+pub const fn hopper_bwd_consumers(walks_keys: bool, wide: bool, block_kv: u32) -> u32 {
+    if wide || (!walks_keys && block_kv == 128) { 2 } else { 1 }
+}
+
+/// Whether a non-Blackwell backward key tile `block_kv` is legal for `local_q` query rows:
+/// Hopper supports `64` (1 WG, or 2 col-split WGs for wide heads) and `128` (2 KV-split WGs when `!wide`);
+/// `mma.sync` stays square (`block_kv == local_q`).
+const fn backward_kv_ok(is_hopper: bool, wide: bool, local_q: u32, block_kv: u32) -> bool {
+    if is_hopper {
+        if block_kv == 64 {
+            true
+        } else if block_kv == 128 {
+            !wide
+        } else {
+            false
+        }
+    } else {
+        block_kv == local_q
     }
 }
 
@@ -1917,15 +1530,13 @@ const fn warp_mma_takes(is_hopper: bool, dtype: MmaDType) -> bool {
         if !warp_mma_takes(is_hopper, dtype) {
             return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
         }
-        if uses_cta_group_2 || !warpgroups_hold(is_hopper, is_bwd, wide_heads(dtype, head_dim, value_dim), local_q) {
+        let wide = wide_heads(dtype, head_dim, value_dim);
+        if uses_cta_group_2 || !warpgroups_hold(is_hopper, is_bwd, wide, local_q) {
             return Err(AttentionPlanError::TileUnsupportedOnFamily);
         }
         let max_kv = if is_hopper { 256 } else { 128 };
         if is_bwd {
-            // A backward's tile is square, its warps' rows of keys those of its queries, and its heads at most 256 (its
-            // column groups take parts of them); a forward's query and key heads are the `K` of its scores, as wide as
-            // shared memory holds their tiles.
-            if block_kv != local_q || head_dim > 256 {
+            if !backward_kv_ok(is_hopper, wide, local_q, block_kv) || head_dim > 256 {
                 return Err(AttentionPlanError::TileUnsupportedOnFamily);
             }
         } else {
@@ -2059,12 +1670,8 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        // An fp32 output gradient's halves, where the products read them from tiles of their own (`halves_tiled`).
-        let halves = halves_bytes(cfg.family, cfg.dtype, cfg.split_grads, do_elems)?;
-        let s3 = match s3.checked_add(halves) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
+        // An fp32 output gradient (`split_grads`) converts in-place into its two 16-bit halves (`dhi`, `dlo`) inside
+        // its own `do_bytes` slot (`emit_halves_tiles_bar`), requiring zero extra SMEM (unblocking `D=256` gated bwd).
         // A walk of the keys writes `dQ` through an fp32 tile over the tiles it held and its ring, past the header: its
         // rows of `head_dim` words and 8 more (`bwd::query_grads_pitch`). Its CTA makes no `dV`, whose probabilities a
         // third tile would hold (`owns_probability_tile` of no key gradients).
@@ -2094,14 +1701,15 @@ fn compute_prefill_smem_for_cfg(
             cfg.key_grads,
             cfg.keeps_probabilities,
         );
-        if owns {
+        let s3 = if owns {
             match s3.checked_add(p_bytes) {
-                Some(v) => Ok(v),
-                None => Err(AttentionPlanError::SmemBudgetExceeded),
+                Some(v) => v,
+                None => return Err(AttentionPlanError::SmemBudgetExceeded),
             }
         } else {
-            Ok(s3)
-        }
+            s3
+        };
+        add_bwd_tail_smem(s3, cfg, local_q)
     } else {
         let k_elems = match local_kv.checked_mul(cfg.head_dim) {
             Some(v) => v,
@@ -2248,7 +1856,13 @@ pub fn derive_prefill_resources(
     // 64 rows and four for 32, whose accumulators then take at most 64 of a thread's registers.
     let wide = wide_heads(cfg.dtype, cfg.head_dim, cfg.value_dim);
     let threads_per_block = if cfg.is_bwd {
-        if !is_blackwell_dc && wide { 256 } else { 128 }
+        if is_hopper {
+            128 * (1 + hopper_bwd_consumers(cfg.walks_keys, wide, cfg.block_kv))
+        } else if !is_blackwell_dc && wide {
+            256
+        } else {
+            128
+        }
     } else if is_hopper {
         match value_warpgroups {
             Some(warpgroups) => 128 * (1 + warpgroups),
@@ -2302,14 +1916,15 @@ pub fn derive_prefill_resources(
             stages,
             cta_div: 1,
             one_tile: walks_one_key_tile(is_bwd, mask, block_q, block_kv),
-            walks_keys: false,
+            walks_keys: backward_walks_keys(is_bwd, makes),
             key_grads: !is_bwd || makes.key_grads,
-            query_grads: !is_bwd || makes.query_grads,
+            query_grads: !is_bwd || makes_gradients(makes),
             adds_query_grads: is_bwd && makes.adds_query_grads,
             keeps_probabilities: keeps,
             staged_key_bytes: staged,
             values_in_key,
             split_grads,
+            ordered_band: is_bwd && makes.ordered_band,
         })?
     };
     if res.smem_bytes > facts.max_smem_bytes {
@@ -2345,16 +1960,22 @@ fn pick_prefill_kv(
         )?;
         return Ok((req.requested_block_kv, res));
     }
-    // A backward's tile takes as many keys as rows where they fit, else 64 where its family takes fewer keys than rows
-    // (Blackwell's: `validate_prefill_tiles`, which refuses the narrower tile elsewhere).
+    // Backward tile selection along KV:
+    // - Hopper / Blackwell: try 128 keys first (2 KV-split consumer WGs on Hopper, full N=128 tcgen05 on Blackwell),
+    //   then fall back to 64.
+    // - `mma.sync`: square (`block_q x block_q`).
     if is_bwd {
+        let first_kv = match facts.family {
+            NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem => 128,
+            _ => block_q,
+        };
         return match try_prefill_candidate(
             facts,
             true,
             req.dtype,
             req.mask,
             block_q,
-            block_q,
+            first_kv,
             req.head_dim,
             req.value_dim,
             stages,
@@ -2364,9 +1985,9 @@ fn pick_prefill_kv(
             req.makes,
             req.split_grads,
         ) {
-            Ok(res) => Ok((block_q, res)),
+            Ok(res) => Ok((first_kv, res)),
             Err(why) => {
-                if block_q == 64 {
+                if first_kv == 64 {
                     return Err(why);
                 }
                 match try_prefill_candidate(
@@ -2488,6 +2109,15 @@ fn pick_prefill(
     if !is_bwd {
         return pick_prefill_staged(req, facts, false, 0);
     }
+    if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        return match pick_prefill_staged(req, facts, true, 128) {
+            Ok(tile) => Ok(tile),
+            Err(first_err) => match pick_prefill_staged(req, facts, true, 64) {
+                Ok(tile) => Ok(tile),
+                Err(_) => Err(first_err),
+            },
+        };
+    }
     match pick_prefill_staged(req, facts, true, 64) {
         Ok(tile) => Ok(tile),
         Err(first_err) => match pick_prefill_staged(req, facts, true, 32) {
@@ -2553,7 +2183,7 @@ fn prefill_ring_stages(
     // A stage is refilled only by a walk longer than the ring: one deeper than a stage short of its tiles holds nothing.
     // Nor deeper than `cp.async.wait_group` leaves loads on their way, where its copies are `cp.async` (an `mma.sync`
     // family's without TMA, or keys gathered on any): a deeper ring would wait on stages its products do not read.
-    let walk = walk_tiles(is_bwd, req.seq_q, req.seq_kv, block_q, block_kv);
+    let walk = walk_tiles(is_bwd && !backward_walks_keys(is_bwd, req.makes), req.seq_q, req.seq_kv, block_q, block_kv);
     let refilled = at_most(walk.saturating_sub(1), CP_ASYNC_PENDING as u64 + 1);
     match ring.step(bytes, macs, req.dtype.element_bits(), held_steps) {
         Some(step) => at_most(ring_stages(step), refilled),
@@ -2707,7 +2337,7 @@ fn check_prefill_caps(
     if !makes_take(is_bwd, req.makes, req.dtype) {
         return Err(AttentionPlanError::UnsupportedDTypeOnTarget);
     }
-    let walks_keys = is_bwd && !delta_of_output(is_bwd, req.makes);
+    let walks_keys = is_bwd && !delta_of_output(is_bwd, req.makes) && !backward_walks_keys(is_bwd, req.makes);
     let grid_y_heads = if walks_keys {
         req.num_kv_heads
     } else {
@@ -2800,9 +2430,6 @@ pub fn derive_attention_plan(
             } else {
                 plan_attention_decode(req, facts, gqa_ratio)
             }
-        }
-        AttentionScheduleKind::QsaForward | AttentionScheduleKind::QsaBackward => {
-            plan_attention_qsa(req, facts, gqa_ratio)
         }
         AttentionScheduleKind::PrefillForward | AttentionScheduleKind::PrefillBackward => {
             plan_attention_prefill(tiled?, facts, gqa_ratio)
@@ -2905,60 +2532,5 @@ mod tests {
             }
         }
         assert!(deepened > 0, "some part's latencies take a ring deeper than its emission's");
-    }
-
-    /// A QSA ring is as deep as its part's latencies take where that fits beside its tile (`qsa_ring_stages`), no deeper,
-    /// and one stage more leaves no room where it is short: forward and backward, heads 64 and 128, causal and over
-    /// documents.
-    #[test]
-    fn a_qsa_ring_hides_its_loads_where_they_fit() {
-        for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a] {
-            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
-            for (kind, head, has_doc_ids) in [
-                (AttentionScheduleKind::QsaForward, 64, false),
-                (AttentionScheduleKind::QsaForward, 128, true),
-                (AttentionScheduleKind::QsaBackward, 64, false),
-                (AttentionScheduleKind::QsaBackward, 128, true),
-            ] {
-                let is_bwd = matches!(kind, AttentionScheduleKind::QsaBackward);
-                let req = AttentionPlanRequest {
-                    kind,
-                    dtype: MmaDType::Bf16,
-                    batch: 2,
-                    seq_q: 2048,
-                    seq_kv: 2048,
-                    num_q_heads: 8,
-                    num_kv_heads: 8,
-                    head_dim: head,
-                    value_dim: head,
-                    page_size: 0,
-                    mask: AttentionMask::Causal,
-                    softcap: false,
-                    has_sinks: false,
-                    has_doc_ids,
-                    accurate: false,
-                    uses_pdl: false,
-                    keeps_probabilities: false,
-                    staged_key_bytes: 0,
-                    values_in_key: false,
-                    makes: GRADIENTS_MADE,
-                    split_grads: false,
-                    requested_block_q: 0,
-                    requested_block_kv: 0,
-                    requested_stages: 0,
-                    requested_splits: 0,
-                };
-                let Some((stages, bq, bkv, _, _)) = pick_qsa_tc(req, facts, is_bwd) else {
-                    panic!("{sm:?} {kind:?} {head}: no tensor-core tile");
-                };
-                let floor = overlapped_stages(facts.family, is_bwd);
-                let want = qsa_ring_stages(req, facts, is_bwd, bq, bkv);
-                let at = format!("{sm:?} {kind:?} {head} docs {has_doc_ids}: {stages} stages of {bq}x{bkv}, {want} wanted");
-                assert!(u64::from(stages) <= want.max(u64::from(floor)), "{at}");
-                if u64::from(stages) < want {
-                    assert!(try_qsa_tensor_core(req, facts, is_bwd, bq, bkv, stages + 1).is_none(), "{at}: one more fits");
-                }
-            }
-        }
     }
 }

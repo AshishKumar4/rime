@@ -11,10 +11,9 @@ use rime_facts::TargetSm;
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, BackwardMakes, GRADIENTS_MADE,
     AttentionScheduleKind, AttentionSurface, Bias, Carried, CodeKind, CodeScales, Codes, DecodeMergeSpec, Dropout, FlashDecodeSpec, KeyCache, KeySpans, Pages,
-    Gate, GateAct, QsaAttentionSpec, QueryPrologue, Rope, RopePullback, Sinks,
+    Gate, GateAct, QueryPrologue, Rope, RopePullback, Sinks,
     Rounds, derive_attention_plan, emit_attention_ptx, two_passes,
-    emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx, emit_qsa_attention_bwd_ptx,
-    emit_qsa_attention_fwd_ptx,
+    emit_decode_merge_ptx, emit_flash_decode_split_kv_ptx,
 };
 use rime_ptx::codegen::gemm::{
     BatchedGemmSpec, ChainedGemmSpec, SyrkSpec, emit_batched_gemm_ptx, emit_chained_gemm_ptx,
@@ -34,6 +33,9 @@ use rime_ptx::codegen::loops::{
 use rime_ptx::codegen::recurrence::chunk_fwd::{
     derive_chunk_wu_bwd_layout, emit_recurrence_chunk_fwd_h_ptx, emit_recurrence_chunk_fwd_o_ptx,
     emit_recurrence_chunk_fwd_wu_ptx, emit_recurrence_chunk_wu_bwd_ptx,
+};
+use rime_ptx::codegen::recurrence::walk::{
+    ChannelWalkSpec, WalkKind, WalkSlots, emit_channel_walk_with_facts,
 };
 use rime_ptx::codegen::recurrence::{
     ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
@@ -97,7 +99,7 @@ fn ptxas_accepts_every_family() {
         certify_recurrence,
         certify_rows,
         certify_stage4_gemm,
-        certify_decode_and_qsa,
+        certify_decode,
         certify_recurrence_steps,
         certify_loops,
     ];
@@ -1239,6 +1241,85 @@ ptxas: &Path, version: Version) -> Report {
             }
         }
     }
+    // Hopper warp-specialized FA3 backward: 64x128 2-WG KV-split (3-stage overlapped, D=64/128)
+    // and 64x64 2-WG col-split single-pass D=256 (0 B spills under setmaxnreg 40 / 232).
+    if ptxas_supports_target(version, TargetSm::Sm90a) {
+        for (label, bkv, hd, stages) in [
+            ("attn_bwd_kvsplit_d64_sm90a", 128u32, 64u32, 3u32),
+            ("attn_bwd_kvsplit_d128_sm90a", 128, 128, 3),
+            ("attn_bwd_colsplit_d256_sm90a", 64, 256, 2),
+        ] {
+            let spec = AttentionCodegenSpec {
+                symbol: format!("rime_{label}"),
+                target_sm: TargetSm::Sm90a,
+                direction: AttentionDirection::BackwardDkvDq,
+                dtype: MmaDType::Bf16,
+                block_q: 64,
+                block_kv: bkv,
+                head_dim: hd,
+                value_dim: hd,
+                stages,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: true,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                gqa_ratio: 4,
+                swizzle: SwizzleMode::B128,
+                surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: 8, ..AttentionSurface::default() },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+            check_clean_cubin(label, &generated, TargetSm::Sm90a, &spec.symbol, ptxas, &scratch, &mut report);
+        }
+        // Gated packed wide-head (D=256) two-pass backward (`split_grads` FP32 dO + packed `spans`/`ids` + rotary
+        // pullback on both query and key): certifies in-place halves conversion fits SMEM on Hopper and Blackwell at 0 B spill.
+        for (sm_tag, sm) in [("sm90a", TargetSm::Sm90a), ("sm100a", TargetSm::Sm100a)] {
+            if !ptxas_supports_target(version, sm) {
+                continue;
+            }
+            for (dir_tag, direction) in [("dkv", AttentionDirection::BackwardDkvDq), ("dq", AttentionDirection::BackwardDq)] {
+                let label = format!("attn_bwd_d256_split_grads_rope_{dir_tag}_{sm_tag}");
+                let spec = AttentionCodegenSpec {
+                    symbol: format!("rime_{label}"),
+                    target_sm: sm,
+                    direction,
+                    dtype: MmaDType::Bf16,
+                    block_q: 64,
+                    block_kv: 64,
+                    head_dim: 256,
+                    value_dim: 256,
+                    stages: 1,
+                    cluster_ctas: 1,
+                    allow_nonportable_cluster: false,
+                    uses_cta_group_2: false,
+                    uses_pdl: false,
+                    mask: AttentionMask::Full,
+                    softcap: false,
+                    gqa_ratio: 4,
+                    swizzle: SwizzleMode::B128,
+                    surface: AttentionSurface {
+                        layout: AttentionLayout::Bshd,
+                        heads: 16,
+                        spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
+                        rope_pullback: Some(RopePullback {
+                            rope: Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: true },
+                            query: true,
+                            key: true,
+                        }),
+                        split_grads: true,
+                        ..AttentionSurface::default()
+                    },
+                    kv_splits: 1,
+                    packed_heads: 1,
+                };
+                let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+                check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            }
+        }
+    }
     // Tiles of 128 queries and 128 keys on Blackwell, whose maps of rows make no lane: the gradients of a key's own bias and
     // of a separable bias's columns, summed in the order of the warps.
     for (label, sm) in [("attn_bwd_square_sm100a", TargetSm::Sm100a), ("attn_bwd_square_sm103a", TargetSm::Sm103a)] {
@@ -1421,7 +1502,7 @@ ptxas: &Path, version: Version) -> Report {
             for &(suffix, split_grads, delta, delta_products) in deltas {
                 let label = format!("{label}_{suffix}");
                 let makes = if delta {
-                    BackwardMakes { key_grads: false, query_grads: false, delta_of_output: !delta_products, adds_query_grads: false }
+                    BackwardMakes { key_grads: false, query_grads: false, bias_grads: false, delta_of_output: !delta_products, adds_query_grads: false, ordered_band: false }
                 } else {
                     GRADIENTS_MADE
                 };
@@ -1576,6 +1657,7 @@ fn certify_recurrence(ptxas: &Path, version: Version) -> Report {
 
     for sm in [
         TargetSm::Sm80,
+        TargetSm::Sm86,
         TargetSm::Sm90a,
         TargetSm::Sm100a,
         TargetSm::Sm103a,
@@ -1584,7 +1666,31 @@ fn certify_recurrence(ptxas: &Path, version: Version) -> Report {
         if !ptxas_supports_target(version, sm) {
             continue;
         }
-        let swz = if matches!(sm, TargetSm::Sm80) {
+        // A Mamba-1 walk back through documents entering a given or held state.
+        let forked = ChannelWalkSpec {
+            target_sm: sm,
+            kind: WalkKind::Selective {
+                states: 16,
+                biased: true,
+                rows_dtype: ReductionIoDType::Bf16,
+                slots: Some(WalkSlots { given: 2, held: 1 }),
+            },
+            io_dtype: ReductionIoDType::Bf16,
+            gate_dtype: ReductionIoDType::Bf16,
+            gate_group: 1,
+            batch: 2,
+            seq_len: 128,
+            channels: 256,
+            has_starts: false,
+            uses_pdl: false,
+            span_tokens: 0,
+        };
+        let walk = emit_channel_walk_with_facts(forked, NvidiaTargetFacts::for_sm(sm).unwrap(), true).unwrap();
+        for launch in walk.launches {
+            let kernel = launch.kernel;
+            check_clean_cubin("selective_fork_bwd", &kernel, sm, &kernel.symbol, ptxas, &scratch, &mut report);
+        }
+        let swz = if matches!(sm, TargetSm::Sm80 | TargetSm::Sm86) {
             SwizzleMode::None
         } else {
             SwizzleMode::B128
@@ -1684,9 +1790,26 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             row_width_hint: 128,
             ..stream_rms
         };
+        let wpr2_ungated_rms = RowNormSpec {
+            gate_form: GateForm::None,
+            residual: ResidualMode::None,
+            has_stream_cotangent: false,
+            weight_offset: true,
+            threads_per_block: 64,
+            row_width_hint: 128,
+            ..stream_rms
+        };
+        let wpr2_gated_rms = RowNormSpec {
+            gate_form: GateForm::GateAfter,
+            weight_offset: false,
+            threads_per_block: 64,
+            ..gated_rms
+        };
         for (tag, g) in [
             ("rows_gated_rmsnorm_fwd", emit_row_norm_fwd_ptx(gated_rms).unwrap()),
             ("rows_gated_rmsnorm_bwd", emit_row_norm_bwd_ptx(gated_rms).unwrap()),
+            ("rows_wpr2_ungated_rmsnorm_fwd_128", emit_row_norm_fwd_ptx(wpr2_ungated_rms).unwrap()),
+            ("rows_wpr2_gated_rmsnorm_fwd_128", emit_row_norm_fwd_ptx(wpr2_gated_rms).unwrap()),
         ] {
             let sym = &g.module.kernels[0].name;
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
@@ -3369,7 +3492,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
     report
 }
 
-fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
+fn certify_decode(ptxas: &Path, version: Version) -> Report {
     let scratch = scratch_root();
     let mut report = Report::default();
 
@@ -3420,6 +3543,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             io_dtype: ReductionIoDType::Bf16,
             req: base_req,
             kv_head_major_pages: false,
+            has_spans: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -3454,111 +3578,6 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             &mg,
             sm,
             &mg.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
-
-        let qf = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
-            target_sm: sm,
-            io_dtype: ReductionIoDType::Bf16,
-            req: AttentionPlanRequest {
-                kind: AttentionScheduleKind::QsaForward,
-                seq_q: 1024,
-                seq_kv: 1024,
-                page_size: 0,
-                has_doc_ids: true,
-                has_sinks: true,
-                ..base_req
-            },
-        })
-        .unwrap();
-        check_clean_cubin(
-            "attn_s4_qsa_fwd_doc_sink_mla",
-            &qf,
-            sm,
-            &qf.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
-
-        let qf_plain = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
-            target_sm: sm,
-            io_dtype: ReductionIoDType::Bf16,
-            req: AttentionPlanRequest {
-                kind: AttentionScheduleKind::QsaForward,
-                seq_q: 1024,
-                seq_kv: 1024,
-                num_q_heads: 8,
-                num_kv_heads: 2,
-                head_dim: 128,
-                page_size: 0,
-                mask: AttentionMask::Causal,
-                softcap: false,
-                has_sinks: false,
-                ..base_req
-            },
-        })
-        .unwrap();
-        check_clean_cubin(
-            "attn_s4_qsa_fwd_causal",
-            &qf_plain,
-            sm,
-            &qf_plain.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
-
-        let qb = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
-            target_sm: sm,
-            io_dtype: ReductionIoDType::Bf16,
-            req: AttentionPlanRequest {
-                kind: AttentionScheduleKind::QsaBackward,
-                seq_q: 1024,
-                seq_kv: 1024,
-                page_size: 0,
-                has_doc_ids: true,
-                has_sinks: true,
-                ..base_req
-            },
-        })
-        .unwrap();
-        check_clean_cubin(
-            "attn_s4_qsa_bwd_doc_sink_mla",
-            &qb,
-            sm,
-            &qb.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
-
-        let qb_plain = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
-            target_sm: sm,
-            io_dtype: ReductionIoDType::Bf16,
-            req: AttentionPlanRequest {
-                kind: AttentionScheduleKind::QsaBackward,
-                seq_q: 1024,
-                seq_kv: 1024,
-                num_q_heads: 8,
-                num_kv_heads: 1,
-                head_dim: 64,
-                value_dim: 64,
-                page_size: 0,
-                mask: AttentionMask::SlidingWindow { window_size: 40 },
-                softcap: false,
-                has_sinks: false,
-                ..base_req
-            },
-        })
-        .unwrap();
-        check_clean_cubin(
-            "attn_s4_qsa_bwd_short_window",
-            &qb_plain,
-            sm,
-            &qb_plain.module.kernels[0].name,
             ptxas,
             &scratch,
             &mut report,
@@ -3599,6 +3618,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             io_dtype: ReductionIoDType::Bf16,
             req: mla576_req,
             kv_head_major_pages: false,
+            has_spans: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -3606,29 +3626,6 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             &sp576,
             TargetSm::Sm103a,
             &sp576.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
-        let qb576 = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
-            target_sm: TargetSm::Sm103a,
-            io_dtype: ReductionIoDType::Bf16,
-            req: AttentionPlanRequest {
-                kind: AttentionScheduleKind::QsaBackward,
-                seq_q: 128,
-                seq_kv: 128,
-                page_size: 0,
-                has_doc_ids: true,
-                has_sinks: true,
-                ..mla576_req
-            },
-        })
-        .unwrap();
-        check_clean_cubin(
-            "attn_s4_qsa_bwd_mla576",
-            &qb576,
-            TargetSm::Sm103a,
-            &qb576.module.kernels[0].name,
             ptxas,
             &scratch,
             &mut report,
@@ -3701,102 +3698,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
         );
     }
 
-    // Theme #7: LDG.E.128 MLA 576/512 DecodeDirect, and tensor-core QSA Forward + Q-Stationary Backward across ALL 6
-    // NVIDIA SMs (decoding on tensor cores runs on the forward, above).
-    for sm in [
-        TargetSm::Sm80,
-        TargetSm::Sm89,
-        TargetSm::Sm90a,
-        TargetSm::Sm100a,
-        TargetSm::Sm103a,
-        TargetSm::Sm120a,
-    ] {
-        if !ptxas_supports_target(version, sm) {
-            continue;
-        }
-        let pdl = matches!(sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a);
-        let tc_qsa_req = AttentionPlanRequest {
-            kind: AttentionScheduleKind::QsaForward,
-            dtype: MmaDType::Bf16,
-            batch: 2,
-            seq_q: 1024,
-            seq_kv: 1024,
-            num_q_heads: 32,
-            num_kv_heads: 4,
-            head_dim: 128,
-            value_dim: 128,
-            page_size: 0,
-            mask: AttentionMask::Causal,
-            softcap: true,
-            has_sinks: true,
-            has_doc_ids: true,
-            accurate: false,
-            uses_pdl: pdl,
-            requested_block_q: 0,
-            requested_block_kv: 0,
-            requested_stages: 0,
-            requested_splits: 0,
-            keeps_probabilities: false,
-            staged_key_bytes: 0,
-            values_in_key: false,
-            makes: GRADIENTS_MADE,
-            split_grads: false,
-        };
-        let qsa_f = emit_qsa_attention_fwd_ptx(QsaAttentionSpec {
-            target_sm: sm,
-            io_dtype: ReductionIoDType::Bf16,
-            req: tc_qsa_req,
-        })
-        .unwrap();
-        check_clean_cubin(
-            "attn_t7_tc_qsa_fwd",
-            &qsa_f,
-            sm,
-            &qsa_f.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
-        let qsa_b = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
-            target_sm: sm,
-            io_dtype: ReductionIoDType::Bf16,
-            req: AttentionPlanRequest {
-                kind: AttentionScheduleKind::QsaBackward,
-                ..tc_qsa_req
-            },
-        })
-        .unwrap();
-        check_clean_cubin(
-            "attn_t7_tc_qsa_bwd",
-            &qsa_b,
-            sm,
-            &qsa_b.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
-        // Heads 256 wide (row 19720): a whole row of `dQ` beside a tile of scores, `dK` and `dV` in columns as many.
-        let qsa_b256 = emit_qsa_attention_bwd_ptx(QsaAttentionSpec {
-            target_sm: sm,
-            io_dtype: ReductionIoDType::Bf16,
-            req: AttentionPlanRequest {
-                kind: AttentionScheduleKind::QsaBackward,
-                head_dim: 256,
-                value_dim: 256,
-                ..tc_qsa_req
-            },
-        })
-        .unwrap();
-        check_clean_cubin(
-            "attn_t7_tc_qsa_bwd_d256",
-            &qsa_b256,
-            sm,
-            &qsa_b256.module.kernels[0].name,
-            ptxas,
-            &scratch,
-            &mut report,
-        );
-    }
+    // LDG.E.128 MLA 576/512 DecodeDirect on Blackwell B300.
     if ptxas_supports_target(version, TargetSm::Sm103a) {
         let mla_dir = rime_ptx::codegen::attention::emit_flash_decode_direct_ptx(FlashDecodeSpec {
             target_sm: TargetSm::Sm103a,
@@ -3829,6 +3731,7 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
                 split_grads: false,
             },
             kv_head_major_pages: false,
+            has_spans: false,
         })
         .unwrap();
         check_clean_cubin(
@@ -3836,6 +3739,52 @@ fn certify_decode_and_qsa(ptxas: &Path, version: Version) -> Report {
             &mla_dir,
             TargetSm::Sm103a,
             &mla_dir.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
+        );
+    }
+    if ptxas_supports_target(version, TargetSm::Sm86) {
+        // A10 (sm_86) BF16 head-major paged direct decode with 1-run spans, softcap, and sinks (D=256).
+        let paged_spans_dir = rime_ptx::codegen::attention::emit_flash_decode_direct_ptx(FlashDecodeSpec {
+            target_sm: TargetSm::Sm86,
+            io_dtype: ReductionIoDType::Bf16,
+            req: AttentionPlanRequest {
+                kind: AttentionScheduleKind::DecodeDirect,
+                dtype: MmaDType::Bf16,
+                batch: 2,
+                seq_q: 1,
+                seq_kv: 32,
+                num_q_heads: 4,
+                num_kv_heads: 2,
+                head_dim: 256,
+                value_dim: 256,
+                page_size: 16,
+                mask: AttentionMask::Full,
+                softcap: true,
+                has_sinks: true,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 1,
+                keeps_probabilities: false,
+                staged_key_bytes: 0,
+                values_in_key: false,
+                makes: GRADIENTS_MADE,
+                split_grads: false,
+            },
+            kv_head_major_pages: true,
+            has_spans: true,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "attn_decode_direct_paged_spans_softcap_sinks_d256_sm86",
+            &paged_spans_dir,
+            TargetSm::Sm86,
+            &paged_spans_dir.module.kernels[0].name,
             ptxas,
             &scratch,
             &mut report,
@@ -4392,8 +4341,8 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
 
 /// Every operation on elements of every type that has it, on vectors and what is left over of them, and a fold.
 fn certify_loops(ptxas: &Path, version: Version) -> Report {
-    const TYPES: [Ty; 13] = [
-        Ty::Pred, Ty::S8, Ty::S16, Ty::S32, Ty::S64, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::F16, Ty::Bf16, Ty::F32,
+    const TYPES: [Ty; 14] = [
+        Ty::Pred, Ty::S8, Ty::S16, Ty::S32, Ty::S64, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::E2m1, Ty::F16, Ty::Bf16, Ty::F32,
         Ty::F64,
     ];
     const UNARY: [Unary; 25] = [

@@ -1525,9 +1525,41 @@ pub(crate) enum TileRows<'a> {
     Pages { row: &'a str, page: &'a str, head: &'a str },
 }
 
-/// Emits contiguous swizzle-atom `cp.async.bulk.tensor` loads covering `inner_elems` elements across `rows` rows at `at`,
-/// starting at optional runtime column register `col_base_reg`. A box of a head's rows lands in shared memory as a box of
-/// `[BH, S, D]` does: its unit dimensions add nothing.
+/// What the elected TMA lane's boxes of a tile do: load into shared memory, completing the barrier at the address
+/// given, or add the boxes that lie in shared memory into the tensor (`cp.reduce.async.bulk.tensor`, in the thread's
+/// open bulk group).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TmaCopy<'a> {
+    Load(&'a str),
+    ReduceAdd,
+}
+
+/// Wraps a single-lane TMA issue batch (`mbarrier.arrive.expect_tx` + its copies, or bulk reductions + commit/wait)
+/// in one converged `elect.sync` block so `ptxas` never if-converts a uniform `UTMALDG`/`UTMAREDG` across divergent
+/// groups of a warp. When `single_warp` is false, warps other than warp 0 skip via a uniform `%r_tid < 32` branch;
+/// when true, the caller already branched uniformly to a single warp whose 32 lanes arrive converged.
+pub(crate) fn emit_elected_tma_issue(
+    body: &mut Vec<String>,
+    pred: &str,
+    done_label: &str,
+    single_warp: bool,
+    issue: impl FnOnce(&mut Vec<String>),
+) {
+    if !single_warp {
+        body.push(format!("setp.lt.u32 {pred}, %r_tid, 32;"));
+        body.push(format!("@!{pred} bra {done_label};"));
+    }
+    body.push(format!("elect.sync _|{pred}, 0xffffffff;"));
+    body.push(format!("@!{pred} bra {done_label};"));
+    issue(body);
+    body.push(format!("{done_label}:"));
+}
+
+/// Emits unpredicated contiguous swizzle-atom `cp.async.bulk.tensor` copies (`copy`) covering `inner_elems` elements
+/// across `rows` rows at `at`, starting at optional runtime column register `col_base_reg`, between the tensor and the
+/// shared memory at `dst_reg`. Callers must already be inside a single-lane elected region (see
+/// [`emit_elected_tma_issue`]). A box of a head's rows lies in shared memory as a box of `[BH, S, D]` does: its unit
+/// dimensions add nothing.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tma_tile_atoms_offset(
     body: &mut Vec<String>,
@@ -1540,7 +1572,7 @@ pub(crate) fn emit_tma_tile_atoms_offset(
     col_base_reg: Option<&str>,
     tmp_col_reg: &str,
     at: TileRows<'_>,
-    bar_expr: &str,
+    copy: TmaCopy<'_>,
 ) {
     let row_bytes = dtype.checked_tile_bytes(inner_elems).unwrap_or(0);
     let atom_bytes = tma_atom_bytes(dtype, swizzle, inner_elems);
@@ -1560,7 +1592,7 @@ pub(crate) fn emit_tma_tile_atoms_offset(
             None => format!("{col_off}"),
             Some(base) if col_off == 0 => base.to_string(),
             Some(base) => {
-                body.push(format!("@%p_w0 add.u32 {tmp_col_reg}, {base}, {col_off};"));
+                body.push(format!("add.u32 {tmp_col_reg}, {base}, {col_off};"));
                 tmp_col_reg.to_string()
             }
         };
@@ -1575,7 +1607,7 @@ pub(crate) fn emit_tma_tile_atoms_offset(
                 row_reg.to_string()
             } else {
                 body.push(format!(
-                    "@%p_w0 add.u32 %r_tma_row, {row_reg}, {};",
+                    "add.u32 %r_tma_row, {row_reg}, {};",
                     os * outer_box
                 ));
                 "%r_tma_row".to_string()
@@ -1585,9 +1617,14 @@ pub(crate) fn emit_tma_tile_atoms_offset(
                 TileRows::Tokens { head, batch, .. } => (4, format!("{col_expr}, {head}, {row_expr}, {batch}")),
                 TileRows::Pages { page, head, .. } => (4, format!("{col_expr}, {row_expr}, {page}, {head}")),
             };
-            body.push(format!(
-                "@%p_w0 cp.async.bulk.tensor.{rank}d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{tmap_reg}, {{{coords}}}], [{bar_expr}];"
-            ));
+            body.push(match copy {
+                TmaCopy::Load(bar) => format!(
+                    "cp.async.bulk.tensor.{rank}d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{tmap_reg}, {{{coords}}}], [{bar}];"
+                ),
+                TmaCopy::ReduceAdd => format!(
+                    "cp.reduce.async.bulk.tensor.{rank}d.global.shared::cta.add.tile.bulk_group [{tmap_reg}, {{{coords}}}], {dst};"
+                ),
+            });
         }
     }
 }
@@ -1617,7 +1654,7 @@ pub(crate) fn emit_tma_tile_atoms(
         None,
         "",
         at,
-        bar_expr,
+        TmaCopy::Load(bar_expr),
     );
 }
 

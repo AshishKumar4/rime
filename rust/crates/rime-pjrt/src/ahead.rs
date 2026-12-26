@@ -36,16 +36,12 @@ pub(crate) fn share(steps: &mut Vec<Step>, own: Option<&mut Vec<usize>>, tensors
         Some(own) => own.contains(tensor),
         None => matches!(memory[*tensor], Memory::Workspace { .. }),
     };
-    let times = Times::of(steps, &is_own, tensors, speeds);
+    let uses = Uses::of(steps, tensors);
+    let times = Times::of(steps, &is_own, &uses, speeds);
     let mut order = times.order();
     let mut places = vec![0; order.len()];
     order.iter().enumerate().for_each(|(place, nth)| places[*nth] = place);
-    let [mut written, mut read]: [HashMap<usize, Vec<usize>>; 2] = Default::default();
-    for (nth, step) in steps.iter().enumerate() {
-        step.writes.iter().for_each(|tensor| written.entry(*tensor).or_default().push(nth));
-        step.reads.iter().for_each(|tensor| read.entry(*tensor).or_default().push(nth));
-    }
-    let readers = |tensor: usize| read.get(&tensor).into_iter().flatten().copied();
+    let readers = |tensor: usize| uses.read(tensor).iter().copied();
     // When nothing needs a tensor any more, and the last place where something does.
     let over = |tensor: usize, by: usize| {
         let users = || readers(tensor).chain([by]);
@@ -54,7 +50,7 @@ pub(crate) fn share(steps: &mut Vec<Step>, own: Option<&mut Vec<usize>>, tensors
     };
     // Whether a tensor holds one thing from the step `by` on, and nothing before.
     let is_once = |tensor: usize, by: usize| {
-        is_own(&tensor) && written[&tensor].len() == 1 && readers(tensor).all(|nth| places[nth] > places[by])
+        is_own(&tensor) && uses.wrote(tensor).len() == 1 && readers(tensor).all(|nth| places[nth] > places[by])
     };
     // The tensors so far that hold one thing, by their bytes, with when they are free.
     let mut held: HashMap<usize, Vec<(usize, End)>> = HashMap::new();
@@ -108,16 +104,12 @@ pub(crate) fn cuts(all: &[Made]) -> Vec<f64> {
 /// than it takes to make.
 pub(crate) fn made(steps: &[Step], tensors: &[Tensor], memory: &[Memory], speeds: &Speeds) -> Vec<Made> {
     let is_own = |tensor: &usize| matches!(memory[*tensor], Memory::Workspace { .. });
-    let Times { early, begins, ends } = Times::of(steps, &is_own, tensors, speeds);
-    let [mut writers, mut readers]: [HashMap<usize, Vec<usize>>; 2] = Default::default();
-    for (nth, step) in steps.iter().enumerate() {
-        step.writes.iter().for_each(|tensor| writers.entry(*tensor).or_default().push(nth));
-        step.reads.iter().for_each(|tensor| readers.entry(*tensor).or_default().push(nth));
-    }
-    let wrote = |tensor: &usize| writers.get(tensor).map_or(&[][..], Vec::as_slice);
+    let accesses = Uses::of(steps, tensors);
+    let Times { early, begins, ends } = Times::of(steps, &is_own, &accesses, speeds);
+    let wrote = |tensor: &usize| accesses.wrote(*tensor);
     let mut all = Vec::new();
     for made in (0..steps.len()).filter(|nth| early[*nth]) {
-        let used = steps[made].writes.iter().filter_map(|tensor| readers.get(tensor)).flatten();
+        let used = steps[made].writes.iter().flat_map(|tensor| accesses.read(*tensor));
         let used: BTreeSet<usize> = used.copied().filter(|nth| !early[*nth]).collect();
         let mut from = BTreeSet::from([made]);
         let mut left = vec![made];
@@ -202,29 +194,51 @@ struct Times {
     ends: Vec<f64>,
 }
 
-/// For each of `steps`, those before it that have to be over: what made what it reads, and what needs or made what it puts
-/// something else for.
-fn waits(steps: &[Step]) -> Vec<Vec<usize>> {
-    let [mut written, mut read]: [HashMap<usize, Vec<usize>>; 2] = Default::default();
-    let mut waits = Vec::with_capacity(steps.len());
-    for (nth, step) in steps.iter().enumerate() {
-        let made = step.reads.iter().chain(&step.writes).filter_map(|tensor| written.get(tensor));
-        let needed = step.writes.iter().filter_map(|tensor| read.get(tensor));
-        waits.push(made.chain(needed).flatten().copied().collect());
-        step.writes.iter().for_each(|tensor| written.entry(*tensor).or_default().push(nth));
-        step.reads.iter().for_each(|tensor| read.entry(*tensor).or_default().push(nth));
+/// Versions belong to storage. A view has its own launch parameter, but a write through it
+/// changes its root for scheduling, sharing and rematerialization alike.
+struct Uses<'a> {
+    tensors: &'a [Tensor],
+    writers: HashMap<usize, Vec<usize>>,
+    readers: HashMap<usize, Vec<usize>>,
+    waits: Vec<Vec<usize>>,
+}
+
+impl<'a> Uses<'a> {
+    fn of(steps: &[Step], tensors: &'a [Tensor]) -> Self {
+        let mut writers: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut readers: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut waits = Vec::with_capacity(steps.len());
+        let root = |id: &usize| Tensor::root(tensors, *id);
+        for (nth, step) in steps.iter().enumerate() {
+            let made = step.reads.iter().chain(&step.writes).filter_map(|id| writers.get(&root(id)));
+            let needed = step.writes.iter().filter_map(|id| readers.get(&root(id)));
+            waits.push(made.chain(needed).flatten().copied().collect());
+            for (ids, uses) in [(&step.writes, &mut writers), (&step.reads, &mut readers)] {
+                for id in ids {
+                    let places = uses.entry(root(id)).or_default();
+                    if places.last() != Some(&nth) {
+                        places.push(nth);
+                    }
+                }
+            }
+        }
+        Self { tensors, writers, readers, waits }
     }
-    waits
+
+    fn wrote(&self, id: usize) -> &[usize] {
+        self.writers.get(&Tensor::root(self.tensors, id)).map_or(&[], Vec::as_slice)
+    }
+
+    fn read(&self, id: usize) -> &[usize] {
+        self.readers.get(&Tensor::root(self.tensors, id)).map_or(&[], Vec::as_slice)
+    }
 }
 
 impl Times {
-    fn of(steps: &[Step], is_own: &dyn Fn(&usize) -> bool, tensors: &[Tensor], speeds: &Speeds) -> Self {
-        let mut writers: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (nth, step) in steps.iter().enumerate() {
-            step.writes.iter().for_each(|tensor| writers.entry(*tensor).or_default().push(nth));
-        }
-        let wrote = |tensor: &usize| writers.get(tensor).map_or(&[][..], Vec::as_slice);
-        let waits = waits(steps);
+    fn of(steps: &[Step], is_own: &dyn Fn(&usize) -> bool, accesses: &Uses<'_>, speeds: &Speeds) -> Self {
+        let tensors = accesses.tensors;
+        let waits = &accesses.waits;
+        let wrote = |tensor: &usize| accesses.wrote(*tensor);
         // How much later each could begin than what it waits for lets it, if all that waits for nothing went on at once, and
         // still hold nothing up. Of the steps that take the longest one after the other, that is none.
         let takes: Vec<f64> = steps.iter().map(|step| seconds(step, tensors, speeds)).collect();
@@ -239,8 +253,10 @@ impl Times {
         }
         let mut early = vec![false; steps.len()];
         for (nth, step) in steps.iter().enumerate() {
-            let made = |tensor: &usize| is_own(tensor) && wrote(tensor).len() == 1 && !step.reads.contains(tensor);
-            early[nth] = !matches!(step.action, Action::Loop { .. })
+            let made = |tensor: &usize| is_own(tensor) && wrote(tensor).len() == 1 && !accesses.read(*tensor).contains(&nth);
+            // A receive consumes the next message even if its value is used
+            // twice. Its send and every step that depends on it stay ordered.
+            early[nth] = !matches!(step.action, Action::Loop { .. } | Action::Transfer { .. })
                 && latest[nth] - soonest[nth] > 2.0 * takes[nth]
                 && step.writes.iter().all(made)
                 && step.reads.iter().all(|tensor| wrote(tensor).iter().filter(|by| **by < nth).all(|by| early[*by]));
@@ -319,7 +335,7 @@ fn seconds(step: &Step, tensors: &[Tensor], speeds: &Speeds) -> f64 {
 /// others. Then how long the longest exchange takes.
 #[cfg(test)]
 pub(crate) fn exposed(steps: &[Step], tensors: &[Tensor], speeds: &Speeds) -> (f64, f64) {
-    let waits = waits(steps);
+    let waits = Uses::of(steps, tensors).waits;
     let takes: Vec<f64> = steps.iter().map(|step| seconds(step, tensors, speeds)).collect();
     let is_exchange: Vec<bool> = steps.iter().map(|step| matches!(step.action, Action::Exchange(..))).collect();
     let mut ends: Vec<Option<f64>> = vec![None; steps.len()];

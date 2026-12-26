@@ -16,6 +16,7 @@
     .param .u64 send_sizes,
     .param .u64 output_offsets,
     .param .u64 table,
+    .param .u64 skip,
     .param .u32 kinds,
     .param .u32 per_peer,
     .param .u64 row_bytes,
@@ -27,6 +28,12 @@
     .reg .b32 %i, %kinds, %kind, %log, %u, %width, %bits, %per, %peer, %thread, %threads, %narrow, %x, %y, %z, %w;
     .reg .b64 %array, %at, %off, %size, %out, %rb, %rows, %end, %src, %dst, %base, %bytes, %k, %step, %align, %t;
     .reg .b16 %h, %c;
+
+    ld.param.u64 %at, [skip];
+    setp.ne.u64 %p, %at, 0;
+    @%p ld.global.u32 %x, [%at];
+    @%p setp.ne.u32 %p, %x, 0;
+    @%p ret;
 
     mov.u32 %i, %ctaid.x;
     mov.u32 %thread, %tid.x;
@@ -198,24 +205,26 @@ DONE:
 
 // The ranks of a group come to it together, as their devices run it: none goes on before all have come. `table` is the
 // ragged all-to-all's: after each rank's received buffer, `ranks` words, the address of each rank's count of the
-// others, then this rank's own count of each, which the others write, and last how many times it came. Each time it
+// others, then this rank's own count of each, which the others write, how many times it came and a skip word. Each time it
 // comes it counts once more, and tells each rank so in its place of the counts, then waits for all to say as many.
 // What a device did before it is seen by the others once they go on, and the counts only grow, so a rank that comes
 // again before a slower one went on is no harm, nor are the turns of a loop or the runs of a graph.
 .visible .entry rime_ragged_barrier(
     .param .u64 table,
     .param .u32 ranks,
-    .param .u32 own
+    .param .u32 own,
+    .param .u64 stop
 )
 {
-    .reg .pred %p;
-    .reg .b32 %ranks, %own, %k;
-    .reg .b64 %table, %count, %turn, %at, %place, %got, %t;
+    .reg .pred %p, %before;
+    .reg .b32 %ranks, %own, %k, %cancel;
+    .reg .b64 %table, %count, %turn, %at, %place, %got, %t, %stop, %entry;
 
     ld.param.u64 %table, [table];
     cvta.to.global.u64 %table, %table;
     ld.param.u32 %ranks, [ranks];
     ld.param.u32 %own, [own];
+    ld.param.u64 %stop, [stop];
     mul.wide.u32 %t, %ranks, 24;
     add.u64 %count, %table, %t;
     ld.global.u64 %turn, [%count];
@@ -238,6 +247,12 @@ TELL:
     setp.lt.u32 %p, %k, %ranks;
     @%p bra TELL;
 
+    // Odd turns precede the send. Publish every arrival before checking
+    // whether a send may start. A skipped send still runs its exit barrier.
+    and.b64 %t, %turn, 1;
+    setp.ne.u64 %before, %t, 0;
+    sub.u64 %entry, %turn, 1;
+    fence.sc.sys;
     mov.u32 %k, 0;
 HEAR:
     mul.wide.u32 %t, %ranks, 16;
@@ -246,10 +261,31 @@ HEAR:
     add.u64 %at, %at, %t;
 WAIT:
     ld.acquire.sys.global.u64 %got, [%at];
-    setp.lt.u64 %p, %got, %turn;
+    setp.ge.u64 %p, %got, %turn;
+    @%p bra NEXT;
+    ld.acquire.sys.global.u32 %cancel, [%stop];
+    setp.eq.u32 %p, %cancel, 0;
     @%p bra WAIT;
+    @%before bra SKIP;
+    // No new send may start on any rank once the second phase is
+    // published. A peer which already announced entry may have a write
+    // in flight: wait for its exit. The graph submits both barriers and
+    // the send together, with no host boundary or loop test between them.
+    setp.lt.u32 %p, %cancel, 2;
+    @%p bra WAIT;
+    fence.sc.sys;
+    ld.acquire.sys.global.u64 %got, [%at];
+    setp.eq.u64 %p, %got, %entry;
+    @%p bra WAIT;
+NEXT:
     add.u32 %k, %k, 1;
     setp.lt.u32 %p, %k, %ranks;
     @%p bra HEAR;
+    @!%before ret;
+    ld.acquire.sys.global.u32 %cancel, [%stop];
+    setp.eq.u32 %p, %cancel, 0;
+    @%p ret;
+SKIP:
+    st.global.u32 [%count+8], %cancel;
     ret;
 }

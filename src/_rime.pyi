@@ -863,6 +863,24 @@ class HookBuilder:
     def output_summed(self, a: int, span: int) -> None: ...
     def finish(self) -> str: ...
 
+class HookProgramInfoDict(TypedDict):
+    lanes: int
+    unsigned: list[int]
+    sides: list[
+        tuple[
+            str,
+            bool,
+            tuple[str, int, int, int],
+            tuple[str, int, int, int],
+        ]
+    ]
+    nodes: list[tuple[str, tuple[int, ...], str | None]]
+    outputs: list[tuple[int, str, int | None]]
+
+def hook_program_info(text: str) -> HookProgramInfoDict: ...
+def row_chain_ops(ops_spec: str) -> list[tuple[str, tuple[int | float, ...]]]: ...
+def block_scale_layout() -> tuple[int, int, int, tuple[int, int, int, int, int]]: ...
+
 class RegionBuilder:
     def __init__(self) -> None: ...
     def add_aval(
@@ -2496,6 +2514,8 @@ def codegen_plan_row_launch(
     threads_per_block: int = 0,
     rows: int = 0,
     weight_period: int = 1,
+    sm_count: int = 0,
+    smem_per_block_optin: int = 0,
 ) -> RowLaunchPlanDict: ...
 def codegen_emit_row_norm_ptx(
     target_sm: str,
@@ -2524,8 +2544,10 @@ def codegen_emit_row_norm_ptx(
     gate_dtype: str | None = None,
     branch_dtype: str | None = None,
     has_total: bool = False,
+    stat_is_inv: bool = False,
     epilogue_hook: str | None = None,
     hook: str | None = None,
+    emit_msq: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_swiglu_ptx(
     target_sm: str,
@@ -2616,6 +2638,7 @@ def codegen_emit_gated_read_ptx(
     row_width_hint: int = 2048,
     hook: str | None = None,
     hook_outs: str | None = None,
+    streams_prologue: str | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_block_quantize_ptx(
     target_sm: str,
@@ -2964,34 +2987,13 @@ def codegen_emit_flash_decode_ptx(
     requested_block_kv: int = 0,
     requested_splits: int = 0,
 ) -> GeneratedKernelDict: ...
-def codegen_emit_qsa_attention_ptx(
-    target_sm: str,
-    batch: int,
-    seq_q: int,
-    seq_kv: int,
-    num_q_heads: int,
-    num_kv_heads: int,
-    head_dim: int,
-    *,
-    value_dim: int = 0,
-    backward: bool = False,
-    io_dtype: str = "bf16",
-    mask: str = "causal",
-    window_size: int = 0,
-    softcap: bool = False,
-    has_sinks: bool = False,
-    has_doc_ids: bool = False,
-    accurate: bool = False,
-    uses_pdl: bool = False,
-    requested_block_q: int = 0,
-    requested_block_kv: int = 0,
-) -> GeneratedKernelDict: ...
 class RecurrenceLaunchPlanDict(TypedDict):
     admitted: bool
     reason: str | None
     family: str | None
     chunk_size: int
     key_dim: int
+    key_block: int
     value_block: int
     conv_width: int
     stages: int
@@ -3197,6 +3199,10 @@ def codegen_emit_recurrence_chunk_fwd_ptx(
     key_heads: int | None = None,
     chunks: int = 0,
     reads: bool = False,
+    slots_given: int = 0,
+    slots_held: int = 0,
+    slots_entries: int = 0,
+    independent: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_row_chain_ptx(
     target_sm: str,
@@ -3323,6 +3329,7 @@ def codegen_plan_channel_walk(
     channels: int,
     *,
     states: int = 0,
+    wkv4: bool = False,
     io_dtype: str = "bf16",
     gate_dtype: str | None = None,
     rows_dtype: str | None = None,

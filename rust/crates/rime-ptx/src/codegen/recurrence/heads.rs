@@ -92,12 +92,13 @@ pub(super) fn push_chunk_table(
 /// A kernel name's mark of a packed row's table of `requested_chunks` chunks and a forked call's table of memories
 /// (`ChunkSlots`), none without them.
 pub(super) fn table_tag(spec: ChunkRecurrenceBwdSpec) -> String {
-    let ChunkSlots { given, held, entries } = spec.slots;
+    let ChunkSlots { given, held, entries, independent } = spec.slots;
+    let mode = if independent { "_ind" } else { "" };
     match (spec.requested_chunks, spec.slots.forked(), entries) {
         (0, _, _) => String::new(),
         (chunks, false, _) => format!("_t{chunks}"),
-        (chunks, true, 0) => format!("_t{chunks}_f{given}x{held}"),
-        (chunks, true, entries) => format!("_t{chunks}_f{given}x{held}e{entries}"),
+        (chunks, true, 0) => format!("_t{chunks}_f{given}x{held}{mode}"),
+        (chunks, true, entries) => format!("_t{chunks}_f{given}x{held}e{entries}{mode}"),
     }
 }
 
@@ -121,7 +122,7 @@ pub(super) fn slot_states(heads: u32, key_dim: u32, value_dim: u32, slots: u32) 
 /// at a chunk entering a slot alone.
 pub(super) fn emit_fork_entry(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, chunk: &str) {
     let entry = u64::from(fork_words(spec.slots)) * 4;
-    let ChunkSlots { given, held, entries } = spec.slots;
+    let ChunkSlots { given, held, entries, independent } = spec.slots;
     body.push("cvt.u64.u32 %rd_ft, %r_b;".into());
     body.push(format!("mul.lo.u64 %rd_ft, %rd_ft, {};", u64::from(spec.requested_chunks) * entry));
     body.push(format!("mul.wide.u32 %rd_tmp, {chunk}, {entry};"));
@@ -130,7 +131,8 @@ pub(super) fn emit_fork_entry(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSp
     body.push("ld.global.s32 %r_fload, [%rd_ft];".into());
     body.push("ld.global.s32 %r_fstore, [%rd_ft+4];".into());
     body.push("max.s32 %r_fload, %r_fload, -1;".into());
-    body.push(format!("min.s32 %r_fload, %r_fload, {};", u64::from(given) + u64::from(held)));
+    let readable = u64::from(given) + if independent { 0 } else { u64::from(held) };
+    body.push(format!("min.s32 %r_fload, %r_fload, {readable};"));
     body.push("max.s32 %r_fstore, %r_fstore, 0;".into());
     body.push(format!("min.s32 %r_fstore, %r_fstore, {held};"));
     body.push("setp.ge.s32 %p_enter, %r_fload, 0;".into());
@@ -187,7 +189,7 @@ fn emit_block_address(
 
 /// `%rd_ptr`, element `(%r_lr, %r_lc)` of the block at `block` (`emit_block_address`'s), its rows `value_dim` floats
 /// apart.
-fn emit_block_element(body: &mut Vec<String>, block: &str, value_dim: u32) {
+pub(super) fn emit_block_element(body: &mut Vec<String>, block: &str, value_dim: u32) {
     body.push(format!("mad.lo.u32 %r_idx, %r_lr, {value_dim}, %r_lc;"));
     body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
     body.push(format!("add.u64 %rd_ptr, {block}, %rd_off;"));
@@ -215,9 +217,8 @@ pub(super) fn emit_each_element(
     body.push(format!("L_ELE_{tag}:"));
 }
 
-/// Every four columns `(%r_lr, %r_lc..%r_lc + 3)` of a `[rows, cols]` fp32 tile by the CTA's `threads` in turn (`%r_i`
-/// the quad's index, `4 %r_i` its first element's in a row-major tile), `each` emitting its work on the quad's 16
-/// bytes at once: a state's rows moved four values a load and store rather than one. `cols` holds whole quads.
+/// Visit four columns per thread. The state and key tiles have whole 16-column rows.
+/// `%r_i` indexes quads and `%r_lc` names the first column of each quad.
 pub(super) fn emit_each_quad(
     body: &mut Vec<String>,
     rows: u32,
@@ -226,19 +227,10 @@ pub(super) fn emit_each_quad(
     tag: &str,
     each: impl FnOnce(&mut Vec<String>),
 ) {
-    assert!(cols.is_multiple_of(4), "a state's rows are whole quads");
-    let quads = cols / 4;
-    body.push("mov.u32 %r_i, %r_tid;".into());
-    body.push(format!("L_EQ_{tag}:"));
-    body.push(format!("setp.ge.u32 %p_done, %r_i, {};", rows * quads));
-    body.push(format!("@%p_done bra L_EQE_{tag};"));
-    body.push(format!("div.u32 %r_lr, %r_i, {quads};"));
-    body.push(format!("rem.u32 %r_lc, %r_i, {quads};"));
-    body.push("shl.b32 %r_lc, %r_lc, 2;".into());
-    each(body);
-    body.push(format!("add.u32 %r_i, %r_i, {threads};"));
-    body.push(format!("bra L_EQ_{tag};"));
-    body.push(format!("L_EQE_{tag}:"));
+    emit_each_element(body, rows, cols / 4, threads, tag, |body| {
+        body.push("shl.b32 %r_lc, %r_lc, 2;".into());
+        each(body);
+    });
 }
 
 /// `%rd_ptr`, element `(%r_lr, %r_lc)` of the slot block at `%rd_slot` (`emit_slot_block`), its rows `value_dim`
@@ -440,6 +432,19 @@ pub(super) fn emit_document_end_row(body: &mut Vec<String>, dst: &str, row: &str
     body.push("and.b64 %rd_sd1, %rd_sd1, %rd_sd0;".into());
     body.push("sub.u64 %rd_sd1, %rd_sd1, 1;".into());
     body.push(format!("popc.b64 {dst}, %rd_sd1;"));
+}
+
+/// Scan the keys of `row`'s document in `%r_j`. Its first key and exclusive end bound both sides of
+/// the backward's relative decays. Across a reset even a zero product times the ratio can be NaN.
+pub(super) fn emit_key_range(body: &mut Vec<String>, documents: bool, row: &str) -> String {
+    if documents {
+        emit_document_first_row(body, "%r_j", row);
+        emit_document_end_row(body, "%r_dend", row);
+        "%r_dend".into()
+    } else {
+        body.push("mov.u32 %r_j, 0;".into());
+        CHUNK.to_string()
+    }
 }
 
 /// A parallel launch's chunk `%r_cidx` (`emit_chunk_span`): its tokens in `%r_valid`, its last in `%r_last`, its

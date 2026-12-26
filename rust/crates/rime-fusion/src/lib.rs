@@ -15,6 +15,7 @@ pub mod hook_build;
 pub mod ir;
 pub mod product_fusion;
 pub mod recognize;
+pub mod rms_split_fusion;
 pub mod row_hook_fusion;
 
 use std::cell::RefCell;
@@ -131,6 +132,24 @@ where
         state.commit_replacement(graph, rep, check);
         true
     };
+    let admit_group = |dependents: &[Replacement], producer: &Replacement| -> bool {
+        if !admit(producer) || dependents.iter().any(|r| !admit(r)) {
+            return false;
+        }
+        let mut staged = contracted.borrow().clone();
+        for rep in dependents {
+            let Some(check) = staged.check_replacement(graph, &index, rep) else {
+                return false;
+            };
+            staged.commit_replacement(graph, rep, check);
+        }
+        let Some(prod_check) = staged.check_replacement(graph, &index, producer) else {
+            return false;
+        };
+        staged.commit_replacement(graph, producer, prod_check);
+        *contracted.borrow_mut() = staged;
+        true
+    };
     let mut replacements: Vec<Replacement> = Vec::new();
 
     if options.recognize_patterns {
@@ -139,6 +158,17 @@ where
         }
     }
     if options.fuse_products {
+        for rep in rms_split_fusion::split_row_norms(
+            graph,
+            &index,
+            target,
+            options,
+            &admit,
+            &admit_group,
+            &mut claimed,
+        ) {
+            replacements.push(rep);
+        }
         for rep in product_fusion::fuse_products(graph, &index, target, options, &safe_admit, &mut claimed) {
             replacements.push(rep);
         }
@@ -146,6 +176,16 @@ where
     if options.fuse_row_hooks {
         for rep in row_hook_fusion::fuse_row_hooks(graph, &index, target, options, &safe_admit, &mut claimed) {
             replacements.push(rep);
+        }
+    }
+
+    // Populate model & hardware FLOPs from replaced `Op::Dot` nodes when not explicitly stated
+    // by a recognizer (e.g. causal/sliding-window attention computes visible-pair FLOPs).
+    for rep in &mut replacements {
+        if rep.model_flops == 0.0 && rep.hardware_flops == 0.0 {
+            let flops = graph.replaced_dot_flops(&rep.replaced_nodes);
+            rep.model_flops = flops;
+            rep.hardware_flops = flops;
         }
     }
 
@@ -172,6 +212,7 @@ struct ApprovedContraction {
 /// Every local/chain replacement whose operand producers all precede `min_rep_ord` checks and
 /// commits in `O(|replaced_nodes| + |operands|)` with zero graph traversal; overlapping multi-branch
 /// contractions bound BFS and topological repair strictly to `[min_rep_ord, max_prod_ord]`.
+#[derive(Clone)]
 struct ContractedDag {
     node_to_rep: Vec<Option<usize>>,
     single_ord: Vec<usize>,
@@ -1822,8 +1863,56 @@ mod tests {
     fn row_20390_r14_batched_dot_and_global_region_ranking() {
         let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
 
-        // 1. Batched 3D dot (`[4, 64, 128] @ [4, 128, 128]^T`) + residual add fuses into `rime.batched_gemm`.
+        // 1a. FP32-output batched 3D dot (`[4, 64, 128] @ [4, 128, 128]^T`) + FP32 residual add
+        //     fuses into `rime.batched_gemm(epilogue="residual")` with exact FP32 semantics.
         {
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 128])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 128, 128])]);
+            let (_, res) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [4, 64, 128])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims {
+                    lhs_batch: vec![0],
+                    rhs_batch: vec![0],
+                    lhs_contract: vec![2],
+                    rhs_contract: vec![2],
+                }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::F32, [4, 64, 128])],
+            );
+            let (_, added) = g.push_node(
+                Op::Binary(BinaryOp::Add),
+                vec![dot[0], res[0]],
+                vec![Shape::new(Dtype::F32, [4, 64, 128])],
+            );
+            g.outputs = vec![added[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.batched_gemm");
+            assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("residual".into())));
+            assert_eq!(rep.operands.len(), 3);
+            assert_eq!(rep.results.len(), 1);
+            assert_eq!(rep.results[0].value, Some(added[0]));
+            assert_eq!(rep.replaced_nodes.len(), 2);
+        }
+
+        // 1b. BF16 cancellation witness: `bf16(1 + 2^-9) + (-1)` equals `0`, whereas folding the
+        //     BF16 residual into `rime.batched_gemm`'s FP32 accumulator before cast gives `2^-9`.
+        //     The rewrite must preserve seed rounding by keeping the BF16 add outside (`epilogue="plain"`).
+        {
+            let round_bf16 = |x: f32| -> f32 {
+                let bits = x.to_bits();
+                let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) & 0xffff_0000;
+                f32::from_bits(rounded)
+            };
+            let acc = 1.0f32 + 2.0f32.powi(-9);
+            let res_v = -1.0f32;
+            let graph_val = round_bf16(round_bf16(acc) + res_v);
+            let fused_fp32_val = round_bf16(acc + res_v);
+            assert_eq!(graph_val, 0.0);
+            assert_eq!(fused_fp32_val, 2.0f32.powi(-9));
+
             let mut g = Graph::default();
             let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 128])]);
             let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 128, 128])]);
@@ -1838,7 +1927,7 @@ mod tests {
                 vec![a[0], b[0]],
                 vec![Shape::new(Dtype::Bf16, [4, 64, 128])],
             );
-            let (_, added) = g.push_node(
+            let (add_id, added) = g.push_node(
                 Op::Binary(BinaryOp::Add),
                 vec![dot[0], res[0]],
                 vec![Shape::new(Dtype::Bf16, [4, 64, 128])],
@@ -1848,11 +1937,13 @@ mod tests {
             assert_eq!(plan.replacements.len(), 1);
             let rep = &plan.replacements[0];
             assert_eq!(rep.composite_name, "rime.batched_gemm");
-            assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("residual".into())));
-            assert_eq!(rep.operands.len(), 3);
-            assert_eq!(rep.results.len(), 1);
-            assert_eq!(rep.results[0].value, Some(added[0]));
-            assert_eq!(rep.replaced_nodes.len(), 2);
+            assert!(
+                rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("plain".into())),
+                "BF16 batched residual must not fold into unrounded FP32 epilogue: {:?}",
+                rep.attrs
+            );
+            assert!(!rep.replaced_nodes.contains(&add_id));
+            assert_eq!(rep.results[0].value, Some(dot[0]));
         }
 
         // 2. Multi-dim batched plain dot (`[2, 3, 64, 128] @ [2, 3, 96, 128]^T`) flattens batch=6 into `rime.batched_gemm`.
@@ -1880,18 +1971,19 @@ mod tests {
             assert_eq!(rep.results[0].composite_dims, vec![6, 64, 96]);
         }
 
-        // 3. Global variant ranking: when both prologue_a (private, saves DRAM) and prologue_b (shared,
-        //    replayed — net negative if forced with B!) plus epilogue are fusible, global ranking skips
-        //    the worse `(true, true, true)` variant and selects the strictly higher-savings `(true, false, true)`
-        //    subset instead of returning on first-match.
+        // 3. Global variant ranking across multiple admissible variants: both `(A+B+E)` (earlier
+        //    loop variant) and `(A+E)` (later loop variant) are admissible with positive savings,
+        //    and `(A+E)` scores strictly higher because `bw = w + b_side` escapes and replaying B
+        //    forces an extra DRAM read of `b_side` without eliminating the `bw` kernel.
+        //    Collect-sort-admit must present `(A+E)` FIRST, claim `ax`, and leave `bw` unclaimed.
         {
             let mut g = Graph::default();
             let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
             let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [2048, 1024])]);
             let (_, bias) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [2048])]);
-            let (_, ax) = g.push_node(Op::Unary(UnaryOp::Neg), vec![x[0]], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
-            // Shared `bw = neg(w)` escapes to graph outputs -> absorbing B prologue replays W bytes!
-            let (_, bw) = g.push_node(Op::Unary(UnaryOp::Neg), vec![w[0]], vec![Shape::new(Dtype::Bf16, [2048, 1024])]);
+            let (_, b_side) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [2048, 1024])]);
+            let (ax_id, ax) = g.push_node(Op::Unary(UnaryOp::Neg), vec![x[0]], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
+            let (bw_id, bw) = g.push_node(Op::Binary(BinaryOp::Add), vec![w[0], b_side[0]], vec![Shape::new(Dtype::Bf16, [2048, 1024])]);
             let (_, dot) = g.push_node(
                 Op::Dot(DotDims {
                     lhs_batch: vec![],
@@ -1913,17 +2005,205 @@ mod tests {
                 vec![Shape::new(Dtype::Bf16, [1024, 2048])],
             );
             g.outputs = vec![out[0], bw[0]];
+
             let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
             assert_eq!(plan.replacements.len(), 1);
             let rep = &plan.replacements[0];
             assert_eq!(rep.composite_name, "rime.gemm");
             assert!(rep.attrs.iter().any(|(k, _)| k == "hook"), "epilogue must fuse");
+            assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"), "private prologue_a must fuse");
             assert!(
                 !rep.attrs.iter().any(|(k, _)| k == "prologue_b"),
-                "global ranking must reject replayed shared prologue_b in favor of higher-savings subset: {:?}",
+                "global ranking must beat admissible (A+B+E) with higher-scoring (A+E): {:?}",
                 rep.attrs
             );
-            assert!(rep.estimated_saved_seconds > 0.0);
+            assert!(rep.replaced_nodes.contains(&ax_id), "private A prologue node must be claimed");
+            assert!(!rep.replaced_nodes.contains(&bw_id), "escaping B node must stay unclaimed");
+
+            // Confirm the earlier `(A+B+E)` variant is genuinely admissible with strictly lower score.
+            let abe_plan = rewrite_graph_with_admission(&g, facts, &RewriteOptions::default(), |cand| {
+                cand.attrs.iter().any(|(k, _)| k == "prologue_b")
+            });
+            assert_eq!(abe_plan.replacements.len(), 1, "(A+B+E) must also be an admissible variant");
+            assert!(abe_plan.replacements[0].estimated_saved_seconds > 0.0);
+            assert!(
+                rep.estimated_saved_seconds > abe_plan.replacements[0].estimated_saved_seconds,
+                "chosen (A+E) score {} must strictly exceed admissible (A+B+E) score {}",
+                rep.estimated_saved_seconds,
+                abe_plan.replacements[0].estimated_saved_seconds
+            );
         }
+
+        // 4. Kept-frontier prologue suffix: `h = neg(x)` escapes to graph outputs while
+        //    `y = silu(h)` is private to `dot(y, W)`. Capture stops at `h`, fusing `silu` into
+        //    `prologue_a` while keeping `neg` outside.
+        {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
+            let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [2048, 1024])]);
+            let (neg_id, h) = g.push_node(Op::Unary(UnaryOp::Neg), vec![x[0]], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
+            let (silu_id, y) = g.push_node(Op::Unary(UnaryOp::Silu), vec![h[0]], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims {
+                    lhs_batch: vec![],
+                    rhs_batch: vec![],
+                    lhs_contract: vec![1],
+                    rhs_contract: vec![1],
+                }),
+                vec![y[0], w[0]],
+                vec![Shape::new(Dtype::Bf16, [1024, 2048])],
+            );
+            g.outputs = vec![dot[0], h[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.gemm");
+            assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"), "private suffix silu(h) must fuse");
+            assert!(rep.replaced_nodes.contains(&silu_id), "private silu must be claimed");
+            assert!(!rep.replaced_nodes.contains(&neg_id), "escaping neg must stay unclaimed");
+            assert_eq!(rep.operands[0].value, Some(h[0]), "prologue root must bind to kept frontier h");
+        }
+    }
+
+    #[test]
+    fn fuses_f32_master_b_kn_and_grouped_gmm_prologues_and_epilogues() {
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+
+        // 1. Plain `rime.gemm` (`b_layout="kn"`) with `f32`-master B cast to BF16 fuses into `prologue_b`
+        //    when CM02 proves net DRAM+launch savings (small-M where B is read once per tile).
+        {
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [64, 2048])]);
+            let (_, b_f32) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::F32, [2048, 4096])]);
+            let (_, b_bf16) = g.push_node(Op::Convert, vec![b_f32[0]], vec![Shape::new(Dtype::Bf16, [2048, 4096])]);
+            let (_, gemm) = g.push_node(
+                Op::Composite {
+                    name: "rime.gemm".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("b_layout".into(), AttrVal::Str("kn".into())),
+                        ("output_dtype".into(), AttrVal::Str("bf16".into())),
+                    ],
+                },
+                vec![a[0], b_bf16[0]],
+                vec![Shape::new(Dtype::Bf16, [64, 4096])],
+            );
+            g.outputs = vec![gemm[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1, "b_kn f32-master B should fuse: {plan:?}");
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.gemm");
+            assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_b"), "{:?}", rep.attrs);
+            assert_eq!(rep.operands[1].value, Some(b_f32[0]));
+            assert_eq!(rep.operands[1].dtype, Dtype::F32);
+        }
+
+        // 2. Plain `rime.grouped_gmm` absorbs RMSNorm `x * inv * scale` prologue_a, f32-master W
+        //    prologue_b, and SiLU epilogue hook in one Stage 5 replacement.
+        {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [256, 512])]);
+            let (_, inv) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::F32, [256])]);
+            let (_, scale) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [512])]);
+            let (_, w_f32) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [4, 1024, 512])]);
+            let (_, offsets) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::S32, [5])]);
+            let (_, xf) = g.push_node(Op::Convert, vec![x[0]], vec![Shape::new(Dtype::F32, [256, 512])]);
+            let (_, inv_bc) = g.push_node(Op::Broadcast { dims: vec![0] }, vec![inv[0]], vec![Shape::new(Dtype::F32, [256, 512])]);
+            let (_, sc_f) = g.push_node(Op::Convert, vec![scale[0]], vec![Shape::new(Dtype::F32, [512])]);
+            let (_, sc_bc) = g.push_node(Op::Broadcast { dims: vec![1] }, vec![sc_f[0]], vec![Shape::new(Dtype::F32, [256, 512])]);
+            let (_, p1) = g.push_node(Op::Binary(BinaryOp::Mul), vec![xf[0], inv_bc[0]], vec![Shape::new(Dtype::F32, [256, 512])]);
+            let (_, p2) = g.push_node(Op::Binary(BinaryOp::Mul), vec![p1[0], sc_bc[0]], vec![Shape::new(Dtype::F32, [256, 512])]);
+            let (_, a_in) = g.push_node(Op::Convert, vec![p2[0]], vec![Shape::new(Dtype::Bf16, [256, 512])]);
+            let (_, w_bf16) = g.push_node(Op::Convert, vec![w_f32[0]], vec![Shape::new(Dtype::Bf16, [4, 1024, 512])]);
+            let (_, gmm) = g.push_node(
+                Op::Composite {
+                    name: "rime.grouped_gmm".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("b_layout".into(), AttrVal::Str("nk".into())),
+                        ("output_dtype".into(), AttrVal::Str("bf16".into())),
+                    ],
+                },
+                vec![a_in[0], w_bf16[0], offsets[0]],
+                vec![Shape::new(Dtype::Bf16, [256, 1024])],
+            );
+            let (_, yf) = g.push_node(Op::Convert, vec![gmm[0]], vec![Shape::new(Dtype::F32, [256, 1024])]);
+            let (_, sig) = g.push_node(Op::Unary(UnaryOp::Sigmoid), vec![yf[0]], vec![Shape::new(Dtype::F32, [256, 1024])]);
+            let (_, silu) = g.push_node(Op::Binary(BinaryOp::Mul), vec![yf[0], sig[0]], vec![Shape::new(Dtype::F32, [256, 1024])]);
+            let (_, out) = g.push_node(Op::Convert, vec![silu[0]], vec![Shape::new(Dtype::Bf16, [256, 1024])]);
+            g.outputs = vec![out[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1, "grouped_gmm should fuse: {plan:?}");
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.grouped_gmm");
+            assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"), "{:?}", rep.attrs);
+            assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_b"), "{:?}", rep.attrs);
+            assert!(rep.attrs.iter().any(|(k, _)| k == "hook"), "{:?}", rep.attrs);
+            assert_eq!(rep.operands[0].value, Some(x[0]));
+            assert_eq!(rep.operands[1].value, Some(w_f32[0]));
+            assert_eq!(rep.operands[2].value, Some(offsets[0]));
+            assert_eq!(rep.results[0].value, Some(out[0]));
+        }
+    }
+
+    #[test]
+    fn stage5_preserves_decode_bare_dots_and_omits_value_dim_on_three_operand_mla_attention() {
+        let facts = sm103_facts();
+
+        // 1. Bare 1..=16-row decode Op::Dot (no prologue/epilogue hooks) must NOT be hijacked away
+        //    from the per-site best-reference decode route (cuBLASLt/XLA).
+        for decode_rows in [1u64, 8, 16] {
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [decode_rows, 2048])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [2048, 4096])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::Bf16, [decode_rows, 4096])],
+            );
+            g.outputs = vec![dot[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert!(
+                plan.replacements.is_empty(),
+                "bare {decode_rows}-row decode dot should not be rewritten to bare rime.gemm: {plan:?}"
+            );
+        }
+
+        // 2. MLA D192/128 3-operand (Q, K, V) attention omits `value_dim` (valid only with `values=key`).
+        let mut g = Graph::default();
+        let (_, q) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 192])]);
+        let (_, k) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 192])]);
+        let (_, v) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 128])]);
+        let (_, sc) = g.push_node(Op::Constant(ScalarConst::F32(0.07216878f32.to_bits())), vec![], vec![Shape::new(Dtype::F32, [])]);
+        let (_, sc_bc) = g.push_node(Op::Broadcast { dims: vec![] }, vec![sc[0]], vec![Shape::new(Dtype::F32, [4, 64, 64])]);
+        let (_, qk) = g.push_node(
+            Op::Dot(DotDims { lhs_batch: vec![0], rhs_batch: vec![0], lhs_contract: vec![2], rhs_contract: vec![2] }),
+            vec![q[0], k[0]],
+            vec![Shape::new(Dtype::F32, [4, 64, 64])],
+        );
+        let (_, scaled) = g.push_node(Op::Binary(BinaryOp::Mul), vec![qk[0], sc_bc[0]], vec![Shape::new(Dtype::F32, [4, 64, 64])]);
+        let (_, mx) = g.push_node(Op::Reduce { kind: ReduceKind::Max, dims: vec![2] }, vec![scaled[0]], vec![Shape::new(Dtype::F32, [4, 64])]);
+        let (_, mx_bc) = g.push_node(Op::Broadcast { dims: vec![0, 1] }, vec![mx[0]], vec![Shape::new(Dtype::F32, [4, 64, 64])]);
+        let (_, diff) = g.push_node(Op::Binary(BinaryOp::Sub), vec![scaled[0], mx_bc[0]], vec![Shape::new(Dtype::F32, [4, 64, 64])]);
+        let (_, ex) = g.push_node(Op::Unary(UnaryOp::Exp), vec![diff[0]], vec![Shape::new(Dtype::F32, [4, 64, 64])]);
+        let (_, sm) = g.push_node(Op::Reduce { kind: ReduceKind::Sum, dims: vec![2] }, vec![ex[0]], vec![Shape::new(Dtype::F32, [4, 64])]);
+        let (_, sm_bc) = g.push_node(Op::Broadcast { dims: vec![0, 1] }, vec![sm[0]], vec![Shape::new(Dtype::F32, [4, 64, 64])]);
+        let (_, p) = g.push_node(Op::Binary(BinaryOp::Div), vec![ex[0], sm_bc[0]], vec![Shape::new(Dtype::F32, [4, 64, 64])]);
+        let (_, p_bf) = g.push_node(Op::Convert, vec![p[0]], vec![Shape::new(Dtype::Bf16, [4, 64, 64])]);
+        let (_, out) = g.push_node(
+            Op::Dot(DotDims { lhs_batch: vec![0], rhs_batch: vec![0], lhs_contract: vec![2], rhs_contract: vec![1] }),
+            vec![p_bf[0], v[0]],
+            vec![Shape::new(Dtype::F32, [4, 64, 128])],
+        );
+        g.outputs = vec![out[0]];
+        let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+        assert_eq!(plan.replacements.len(), 1, "MLA attention should be recognized: {plan:?}");
+        let rep = &plan.replacements[0];
+        assert_eq!(rep.composite_name, "rime.attention");
+        assert!(
+            !rep.attrs.iter().any(|(k, _)| k == "value_dim"),
+            "3-operand MLA attention must not emit value_dim: {:?}",
+            rep.attrs
+        );
     }
 }

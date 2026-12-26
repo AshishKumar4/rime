@@ -20,7 +20,7 @@
 
 use super::*;
 use crate::codegen::recurrence::gates::{GATE_LAW_F32, LN_2_BITS, emit_sigmoid, emit_softplus};
-use crate::codegen::recurrence::lanes::emit_mask_ptr;
+use crate::codegen::recurrence::lanes::{emit_exchange, emit_mask_ptr};
 
 /// A selective walk's registers a token of its turn as ptxas allocates its walk back, the walk's peak: its step, its
 /// write `delta x`, its output's cotangent, the two sums its gradients gather, a state's decay, entering state and
@@ -43,22 +43,27 @@ fn turn_values(forked: bool) -> u32 {
     if forked { TURN_VALUES + FORKED_VALUES } else { TURN_VALUES }
 }
 
-/// A thread's registers beside its turn's (`TURN_VALUES`): its rates, its states' carries and its rates' gradient a
-/// state each, its skip, its bias and their gradients, a chunk's B and C rows (`CHUNK`), and the walk's scalars.
-fn held(states: u32) -> u32 {
-    3 * states + 4 + 2 * CHUNK + WALK_SCALARS
+/// A thread's rates, carries and rate gradients, skip and bias with their gradients,
+/// a chunk's B and C rows, and the walk's scalars. The forked reverse walk also
+/// pipelines slot loads across the unrolled states. Count each stream once a state:
+/// the replayed input (`emit_taken`), its accumulated gradient (`emit_taken_bar`)
+/// and a held output's incoming gradient (`emit_left_bar`).
+fn held(spec: &ChannelWalkSpec, backward: bool) -> u32 {
+    let slot_loads = if backward && spec.slots().is_some() { 2 + u32::from(spec.held() > 0) } else { 0 };
+    (3 + slot_loads) * spec.width() + 4 + 2 * CHUNK + WALK_SCALARS
 }
 
-/// The turn of a selective walk of `states` states, both directions': the most tokens, a power of two, whose values
-/// (`turn_values`) a thread's registers hold beside its own (`held`).
-pub(super) fn turn(states: u32, forked: bool, facts: NvidiaTargetFacts) -> u32 {
-    let room = facts.thread_registers.saturating_sub(held(states)) / turn_values(forked);
-    if room >= 2 { 1 << room.ilog2() } else { 1 }
-}
-
-/// A thread's registers at a selective walk's peak, which its residency reads.
-pub(super) fn registers(states: u32, forked: bool, turn: u32) -> u32 {
-    turn_values(forked) * turn + held(states)
+/// Both directions agree on the spans. A reverse turn can be shorter than the
+/// forward's, which it divides, so its checkpoints still lie inside the span.
+pub(super) fn turns(spec: &ChannelWalkSpec, facts: NvidiaTargetFacts, backward: bool) -> (u32, u32, u32) {
+    let values = turn_values(spec.slots().is_some());
+    let fits = |reverse| {
+        let room = facts.thread_registers.saturating_sub(held(spec, reverse)) / values;
+        1 << room.max(1).ilog2()
+    };
+    let forward = spec.seq_len.min(fits(false)).next_power_of_two();
+    let turn = if backward { fits(true).min(forward) } else { forward };
+    (forward, turn, held(spec, false) + values * forward)
 }
 
 /// The partial rows a backward program writes a turn: its tokens' B and C gradients, `turn 2N` values, a thread's
@@ -133,7 +138,7 @@ impl WalkBody<'_> {
     fn rows_dtype(&self) -> ReductionIoDType {
         match self.spec.kind {
             WalkKind::Selective { rows_dtype, .. } => rows_dtype,
-            WalkKind::Diagonal => self.spec.io_dtype,
+            WalkKind::Diagonal | WalkKind::Wkv4 => self.spec.io_dtype,
         }
     }
 
@@ -543,7 +548,7 @@ impl WalkBody<'_> {
     fn emit_checkpoint_ptr(&self, body: &mut Vec<String>, n: u32) {
         let states = self.states();
         body.push(format!("mul.wide.u32 %rd_k, %r_k, {};", u64::from(states) * self.layout.row_bytes()));
-        self.emit_scratch_ptr(body, Scratch::Checkpoints, self.layout.turns * states, n, None);
+        self.emit_scratch_ptr(body, Scratch::Checkpoints, u64::from(self.layout.turns) * u64::from(states), n, None);
         body.push("add.u64 %rd_sp, %rd_sp, %rd_k;".into());
     }
 
@@ -763,19 +768,19 @@ impl WalkBody<'_> {
                 body.push("add.f32 %f_sum, %f_sum, %f_v;".into());
             }
             body.push(format!("mul.wide.u32 %rd_k, %r_k, {};", u64::from(rows) * self.layout.row_bytes()));
-            self.emit_scratch_ptr(body, Scratch::Partials, self.layout.turns * rows, r, None);
+            self.emit_scratch_ptr(body, Scratch::Partials, u64::from(self.layout.turns) * u64::from(rows), r, None);
             body.push("add.u64 %rd_sp, %rd_sp, %rd_k;".into());
             emit_scratch_lanes(body, true, "%rd_sp", &["%f_sum".to_string()]);
         }
     }
 
-    /// Each token's B and C gradients of turn `%r_blk` (the grid's third axis) of the program's span: each value of
+    /// Each token's B and C gradients of turn `%r_blk` of the program's span: each value of
     /// the turn's partial rows summed over the row's blocks in order, in B's and C's dtype.
     pub(super) fn emit_selective_reduce(&self, body: &mut Vec<String>) {
         let (states, turn, threads) = (self.states(), self.layout.turn, self.layout.threads);
         let (total, rows) = (2 * turn * states, partial_rows(self.layout, states));
         let row_bytes = self.layout.row_bytes();
-        let program_bytes = u64::from(self.layout.turns * rows) * row_bytes;
+        let program_bytes = u64::from(self.layout.turns) * u64::from(rows) * row_bytes;
         for r in 0..rows {
             body.push(format!("add.u32 %r_o, %r_tid, {};", r * threads));
             body.push(format!("mov.f32 %f_sum, {ZERO};"));
@@ -1289,6 +1294,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_forked_reverse_launch_addresses_all_the_turns_of_a_long_row() {
+        // At two tokens per reverse turn this row needs 65536 reductions.
+        let mut scan = spec(2, 131_072, 256, 16, false, true);
+        scan.kind = WalkKind::Selective {
+            states: 16,
+            biased: true,
+            rows_dtype: ReductionIoDType::Bf16,
+            slots: Some(WalkSlots { given: 2, held: 1 }),
+        };
+        let facts = NvidiaTargetFacts::for_sm(scan.target_sm).unwrap();
+        let walk = plan_channel_walk_with_facts(scan, facts, true).unwrap();
+        let reduction = walk.launches.iter().find(|launch| launch.stage == WalkStage::Reduce).unwrap();
+        let [x, y, z] = reduction.kernel.formal_abi.grid_rules.map(|axis| match axis {
+            GridDimRule::Fixed(size) => size,
+            other => panic!("a walk lays a fixed grid: {other:?}"),
+        });
+        assert!(x <= CUDA_MAX_GRID_X && y <= CUDA_MAX_GRID_YZ && z <= CUDA_MAX_GRID_YZ);
+        assert_eq!(u64::from(x) * u64::from(y) * u64::from(z), u64::from(scan.batch) * u64::from(walk.layout.turns));
     }
 
     #[test]

@@ -509,6 +509,32 @@ theorem kept_order_spec (plan : Plan) {n : ℕ} (hn : plan.waits.val.length = n)
     exact ⟨fun h1 => absurd h1 (by decide), fun h1 => absurd h1.1 (Nat.not_lt_zero _)⟩
 
 /-! ## The order needed -/
+/-- The interval comparison in the graph checker, PJRT's view placer and CUDA's replay
+checks decides whether there is an actual common byte, including empty ranges and addresses
+whose one-past end would not fit in a machine word. -/
+theorem overlap_spec (s l s' l' : Std.U64) :
+    check.overlap s l s' l' ⦃ r => r = true ↔ Share (s.val, l.val) (s'.val, l'.val) ⦄ := by
+  unfold check.overlap
+  unfold Share
+  simp only
+  by_cases h1 : s.val ≤ s'.val
+  · rw [if_pos' ((UScalar.le_equiv _ _).mpr h1)]
+    by_cases h2 : 0 < l'.val
+    · rw [if_pos' (u64_pos.mpr h2)]
+      step with U64.sub_spec as ⟨d, hd⟩
+      rw [decide_eq_true_iff, UScalar.lt_equiv]
+      omega
+    · rw [if_neg' (fun h3 => h2 (u64_pos.mp h3)), WP.spec_ok]
+      exact ⟨fun h3 => absurd h3 (by decide), fun h3 => absurd h3.2.1 h2⟩
+  · rw [if_neg' (fun h2 => h1 ((UScalar.le_equiv _ _).mp h2))]
+    by_cases h2 : 0 < l.val
+    · rw [if_pos' (u64_pos.mpr h2)]
+      step with U64.sub_spec as ⟨d, hd⟩
+      rw [decide_eq_true_iff, UScalar.lt_equiv]
+      omega
+    · rw [if_neg' (fun h3 => h2 (u64_pos.mp h3)), WP.spec_ok]
+      exact ⟨fun h3 => absurd h3 (by decide), fun h3 => absurd h3.1 h2⟩
+
 
 theorem same_bytes_spec (p : Program) (a b : Std.Usize) (ha : a.val < p.tensors.val.length)
     (hb : b.val < p.tensors.val.length) :
@@ -562,26 +588,7 @@ theorem same_bytes_spec (p : Program) (a b : Std.Usize) (ha : a.val < p.tensors.
         · intro h2
           exact .inr ⟨s, l, s', l', hma, hmb, h2⟩
       rw [key]
-      have h0 : (0#u64 : Std.U64).val = 0 := rfl
-      unfold Share
-      simp only
-      by_cases h1 : s.val ≤ s'.val
-      · rw [if_pos' ((UScalar.le_equiv _ _).mpr h1)]
-        by_cases h2 : 0 < l'.val
-        · rw [if_pos' (u64_pos.mpr h2)]
-          step with U64.sub_spec as ⟨d, hd⟩
-          rw [decide_eq_true_iff, UScalar.lt_equiv]
-          omega
-        · rw [if_neg' (fun h3 => h2 (u64_pos.mp h3)), WP.spec_ok]
-          exact ⟨fun h3 => absurd h3 (by decide), fun h3 => absurd h3.2.1 h2⟩
-      · rw [if_neg' (fun h2 => h1 ((UScalar.le_equiv _ _).mp h2))]
-        by_cases h2 : 0 < l.val
-        · rw [if_pos' (u64_pos.mpr h2)]
-          step with U64.sub_spec as ⟨d, hd⟩
-          rw [decide_eq_true_iff, UScalar.lt_equiv]
-          omega
-        · rw [if_neg' (fun h3 => h2 (u64_pos.mp h3)), WP.spec_ok]
-          exact ⟨fun h3 => absurd h3 (by decide), fun h3 => absurd h3.1 h2⟩
+      exact overlap_spec s l s' l'
 
 /-- Two accesses touch the same bytes and one of them writes. -/
 def Clash (p : Program) (x y : Access) : Prop :=

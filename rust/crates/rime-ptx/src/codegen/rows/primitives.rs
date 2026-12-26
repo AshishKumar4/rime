@@ -226,7 +226,7 @@ pub fn emit_v4_global_store_from_f32(
     }
 }
 
-/// 64-bit coalesced global load of `4` BF16/FP16 elements into `4` f32 registers.
+/// 64-bit coalesced global load into `2` (F32) or `4` (BF16/FP16) f32 registers.
 /// Caller must ensure `ptr_u64` is 8-byte aligned.
 pub fn emit_v2_global_load_to_f32(
     body: &mut Vec<String>,
@@ -234,12 +234,18 @@ pub fn emit_v2_global_load_to_f32(
     ptr_u64: &str,
     io_dtype: ReductionIoDType,
 ) {
-    debug_assert!(!matches!(io_dtype, ReductionIoDType::F32));
-    body.push(format!("ld.global.v2.b32 {{%b_vp0, %b_vp1}}, [{ptr_u64}];"));
-    emit_unpack_b32s_to_f32s(body, &["%b_vp0", "%b_vp1"], dsts, io_dtype);
+    match io_dtype {
+        ReductionIoDType::F32 => {
+            body.push(format!("ld.global.v2.f32 {{{}, {}}}, [{ptr_u64}];", dsts[0], dsts[1]));
+        }
+        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
+            body.push(format!("ld.global.v2.b32 {{%b_vp0, %b_vp1}}, [{ptr_u64}];"));
+            emit_unpack_b32s_to_f32s(body, &["%b_vp0", "%b_vp1"], dsts, io_dtype);
+        }
+    }
 }
 
-/// 64-bit coalesced global store of `4` BF16/FP16 elements from `4` f32 registers.
+/// 64-bit coalesced global store from `2` (F32) or `4` (BF16/FP16) f32 registers.
 /// Caller must ensure `ptr_u64` is 8-byte aligned.
 pub fn emit_v2_global_store_from_f32(
     body: &mut Vec<String>,
@@ -247,9 +253,114 @@ pub fn emit_v2_global_store_from_f32(
     srcs: &[&str],
     io_dtype: ReductionIoDType,
 ) {
+    match io_dtype {
+        ReductionIoDType::F32 => {
+            body.push(format!("st.global.v2.f32 [{ptr_u64}], {{{}, {}}};", srcs[0], srcs[1]));
+        }
+        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
+            emit_pack_f32s_to_b32s(body, &["%b_vp0", "%b_vp1"], srcs, io_dtype);
+            body.push(format!("st.global.v2.b32 [{ptr_u64}], {{%b_vp0, %b_vp1}};"));
+        }
+    }
+}
+
+/// 32-bit coalesced global load of `2` BF16/FP16 elements into `2` f32 registers.
+/// Caller must ensure `ptr_u64` is 4-byte aligned.
+pub fn emit_b32_global_load_to_f32(
+    body: &mut Vec<String>,
+    dsts: &[&str],
+    ptr_u64: &str,
+    io_dtype: ReductionIoDType,
+) {
     debug_assert!(!matches!(io_dtype, ReductionIoDType::F32));
-    emit_pack_f32s_to_b32s(body, &["%b_vp0", "%b_vp1"], srcs, io_dtype);
-    body.push(format!("st.global.v2.b32 [{ptr_u64}], {{%b_vp0, %b_vp1}};"));
+    body.push(format!("ld.global.b32 %b_vp0, [{ptr_u64}];"));
+    emit_unpack_b32s_to_f32s(body, &["%b_vp0"], dsts, io_dtype);
+}
+
+/// 32-bit coalesced global store of `2` BF16/FP16 elements from `2` f32 registers.
+/// Caller must ensure `ptr_u64` is 4-byte aligned.
+pub fn emit_b32_global_store_from_f32(
+    body: &mut Vec<String>,
+    ptr_u64: &str,
+    srcs: &[&str],
+    io_dtype: ReductionIoDType,
+) {
+    debug_assert!(!matches!(io_dtype, ReductionIoDType::F32));
+    emit_pack_f32s_to_b32s(body, &["%b_vp0"], srcs, io_dtype);
+    body.push(format!("st.global.b32 [{ptr_u64}], %b_vp0;"));
+}
+
+fn emit_matching_vec_addr(
+    body: &mut Vec<String>,
+    base_reg: &str,
+    coff_reg: &str,
+    ptr_reg: &str,
+    io_dtype: ReductionIoDType,
+    op_dtype: ReductionIoDType,
+) {
+    let io_b = io_dtype.element_bytes();
+    let op_b = op_dtype.element_bytes();
+    if op_b == io_b {
+        body.push(format!("add.u64 {ptr_reg}, {base_reg}, {coff_reg};"));
+    } else if op_b == 4 && io_b == 2 {
+        body.push(format!("shl.b64 {ptr_reg}, {coff_reg}, 1;"));
+        body.push(format!("add.u64 {ptr_reg}, {base_reg}, {ptr_reg};"));
+    } else {
+        debug_assert_eq!(op_b, 2);
+        debug_assert_eq!(io_b, 4);
+        body.push(format!("shr.u64 {ptr_reg}, {coff_reg}, 1;"));
+        body.push(format!("add.u64 {ptr_reg}, {base_reg}, {ptr_reg};"));
+    }
+}
+
+/// Coalesced vector global load of `regs.len()` elements of `op_dtype` at `base_reg + coff_reg * (op_bytes / io_bytes)`,
+/// where `coff_reg` is the byte offset in `io_dtype` units. Handles all `2B`/`4B` `(io_dtype, op_dtype)` pairs
+/// (`v4`, `2x v4`, or `v2`) using `ptr_reg` as address scratch. Caller must ensure 16B base alignment.
+pub(crate) fn emit_vec_global_load_matching(
+    body: &mut Vec<String>,
+    regs: &[&str],
+    base_reg: &str,
+    coff_reg: &str,
+    ptr_reg: &str,
+    io_dtype: ReductionIoDType,
+    op_dtype: ReductionIoDType,
+) {
+    emit_matching_vec_addr(body, base_reg, coff_reg, ptr_reg, io_dtype, op_dtype);
+    match regs.len() * (op_dtype.element_bytes() as usize) {
+        32 => {
+            emit_v4_global_load_to_f32(body, &regs[0..4], ptr_reg, op_dtype);
+            body.push(format!("add.u64 {ptr_reg}, {ptr_reg}, 16;"));
+            emit_v4_global_load_to_f32(body, &regs[4..8], ptr_reg, op_dtype);
+        }
+        16 => emit_v4_global_load_to_f32(body, regs, ptr_reg, op_dtype),
+        8 => emit_v2_global_load_to_f32(body, regs, ptr_reg, op_dtype),
+        other => unreachable!("unsupported matching vector load byte count: {other}"),
+    }
+}
+
+/// Coalesced vector global store of `regs.len()` elements of `op_dtype` at `base_reg + coff_reg * (op_bytes / io_bytes)`,
+/// where `coff_reg` is the byte offset in `io_dtype` units. Handles all `2B`/`4B` `(io_dtype, op_dtype)` pairs
+/// (`v4`, `2x v4`, or `v2`) using `ptr_reg` as address scratch. Caller must ensure 16B base alignment.
+pub(crate) fn emit_vec_global_store_matching(
+    body: &mut Vec<String>,
+    base_reg: &str,
+    coff_reg: &str,
+    ptr_reg: &str,
+    regs: &[&str],
+    io_dtype: ReductionIoDType,
+    op_dtype: ReductionIoDType,
+) {
+    emit_matching_vec_addr(body, base_reg, coff_reg, ptr_reg, io_dtype, op_dtype);
+    match regs.len() * (op_dtype.element_bytes() as usize) {
+        32 => {
+            emit_v4_global_store_from_f32(body, ptr_reg, &regs[0..4], op_dtype);
+            body.push(format!("add.u64 {ptr_reg}, {ptr_reg}, 16;"));
+            emit_v4_global_store_from_f32(body, ptr_reg, &regs[4..8], op_dtype);
+        }
+        16 => emit_v4_global_store_from_f32(body, ptr_reg, regs, op_dtype),
+        8 => emit_v2_global_store_from_f32(body, ptr_reg, regs, op_dtype),
+        other => unreachable!("unsupported matching vector store byte count: {other}"),
+    }
 }
 
 /// Registers of the results a store loop writes together.

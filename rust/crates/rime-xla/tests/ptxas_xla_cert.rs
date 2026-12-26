@@ -22,7 +22,7 @@ use rime_xla::c_api::{
 };
 use rime_xla::stage4_attention::{
     COMPOSITE_ATTENTION_DECODE_DIRECT, COMPOSITE_ATTENTION_DECODE_MERGE,
-    COMPOSITE_ATTENTION_DECODE_SPLIT_KV, COMPOSITE_QSA_ATTENTION_BWD, COMPOSITE_QSA_ATTENTION_FWD,
+    COMPOSITE_ATTENTION_DECODE_SPLIT_KV,
 };
 use rime_xla::stage4_families::{COMPOSITE_ATTENTION, COMPOSITE_RECURRENCE, COMPOSITE_REDUCTION};
 use rime_xla::stage4_gemm::{
@@ -288,6 +288,17 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
         ));
         return;
     }
+    // Every 4-byte output TMA descriptor (e.g. Hopper backward dQ `cp.reduce.async.bulk.tensor.add`)
+    // must carry exact CUDA `Float32` (`7`), never untyped `Uint32` (`2`), across the ABI v6 wire.
+    for desc in &launch.tma_descriptors {
+        if desc.is_result && desc.element_byte_width == 4 && desc.data_type != 7 {
+            failures.push(format!(
+                "{}: 4-byte output TMA descriptor carries data_type {} != Float32 (7)",
+                case.label, desc.data_type
+            ));
+            return;
+        }
+    }
     if launch.use_pdl != case.expect_pdl {
         failures.push(format!(
             "{}: use_pdl {} != expected {}",
@@ -309,8 +320,6 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
     let expected_tc_launch: Option<([u32; 3], Option<u32>)> = match case.label {
         // On the forward: one tile of a key head's 8 packed query heads, each batch row and key head.
         "attn_decode_direct_tc_gqa8_b300" => Some(([1, 2, 2], None)),
-        "qsa_fwd_tc_b300_sink_doc" => Some(([1, 2, 8], None)),
-        "qsa_bwd_tc_b300_sink_doc" => Some(([2, 2, 8], None)),
         _ => None,
     };
     if let Some((expect_grid, expect_smem)) = expected_tc_launch {
@@ -509,7 +518,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             results: vec![tensor(Dtype::Bf16, &[256, 256])],
             attrs: vec![("epilogue".into(), AttrValue::Str("swiglu".into()))],
             has_inplace_accumulator: false,
-            expect_tma: 2,
+            expect_tma: 3,
             expect_pdl: false,
             expect_aliases: Vec::new(),
             expect_bindings: vec![
@@ -740,7 +749,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ("scale".into(), AttrValue::F64(0.125)),
             ],
             has_inplace_accumulator: false,
-            expect_tma: 4,
+            expect_tma: 5,
             expect_pdl: false,
             expect_aliases: vec![OutputAlias {
                 result_index: 0,
@@ -1567,118 +1576,6 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             ],
         },
         CertCase {
-            label: "qsa_fwd_tc_b300_sink_doc",
-            composite: COMPOSITE_QSA_ATTENTION_FWD,
-            target: b300,
-            operands: vec![
-                tensor(Dtype::Bf16, &[2, 128, 8, 128]),
-                tensor(Dtype::Bf16, &[2, 128, 2, 128]),
-                tensor(Dtype::Bf16, &[2, 128, 2, 128]),
-                tensor(Dtype::F32, &[8]),
-                tensor(Dtype::S32, &[2, 128]),
-                tensor(Dtype::S32, &[2, 128]),
-            ],
-            results: vec![
-                tensor(Dtype::Bf16, &[2, 128, 8, 128]),
-                tensor(Dtype::F32, &[2, 8, 128]),
-            ],
-            attrs: vec![
-                ("mask".into(), AttrValue::Str("causal".into())),
-                ("scale".into(), AttrValue::F64(0.125)),
-                ("has_sinks".into(), AttrValue::Bool(true)),
-                ("has_doc_ids".into(), AttrValue::Bool(true)),
-                ("softcap".into(), AttrValue::Bool(true)),
-                ("softcap_val".into(), AttrValue::F64(30.0)),
-            ],
-            has_inplace_accumulator: false,
-            expect_tma: 0,
-            expect_pdl: false,
-            expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Operand(2),
-                Operand(3),
-                Operand(4),
-                Operand(5),
-                Res(0),
-                Res(1),
-                ScalarU32(2),
-                ScalarU32(128),
-                ScalarU32(128),
-                ScalarF32Bits(attn_scale_log2e),
-                ScalarF32Bits((30.0_f32).to_bits()),
-            ],
-        },
-        CertCase {
-            label: "qsa_bwd_tc_b300_sink_doc",
-            composite: COMPOSITE_QSA_ATTENTION_BWD,
-            target: b300,
-            operands: vec![
-                tensor(Dtype::Bf16, &[2, 128, 8, 128]),
-                tensor(Dtype::Bf16, &[2, 128, 2, 128]),
-                tensor(Dtype::Bf16, &[2, 128, 2, 128]),
-                tensor(Dtype::Bf16, &[2, 128, 8, 128]),
-                tensor(Dtype::Bf16, &[2, 128, 8, 128]),
-                tensor(Dtype::F32, &[2, 8, 128]),
-                tensor(Dtype::F32, &[8]),
-                tensor(Dtype::S32, &[2, 128]),
-                tensor(Dtype::S32, &[2, 128]),
-                tensor(Dtype::F32, &[2, 128, 2, 128]),
-                tensor(Dtype::F32, &[2, 128, 2, 128]),
-                tensor(Dtype::F32, &[8]),
-            ],
-            results: vec![
-                tensor(Dtype::Bf16, &[2, 128, 8, 128]),
-                tensor(Dtype::F32, &[2, 128, 2, 128]),
-                tensor(Dtype::F32, &[2, 128, 2, 128]),
-                tensor(Dtype::F32, &[8]),
-            ],
-            attrs: vec![
-                ("mask".into(), AttrValue::Str("causal".into())),
-                ("scale".into(), AttrValue::F64(0.125)),
-                ("has_sinks".into(), AttrValue::Bool(true)),
-                ("has_doc_ids".into(), AttrValue::Bool(true)),
-            ],
-            has_inplace_accumulator: false,
-            expect_tma: 0,
-            expect_pdl: false,
-            expect_aliases: vec![
-                OutputAlias {
-                    result_index: 1,
-                    operand_index: 9,
-                },
-                OutputAlias {
-                    result_index: 2,
-                    operand_index: 10,
-                },
-                OutputAlias {
-                    result_index: 3,
-                    operand_index: 11,
-                },
-            ],
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Operand(2),
-                Operand(3),
-                Operand(4),
-                Operand(5),
-                Operand(6),
-                Operand(7),
-                Operand(8),
-                Res(0),
-                Res(1),
-                Res(2),
-                Res(3),
-                ScalarU32(2),
-                ScalarU32(128),
-                ScalarU32(128),
-                ScalarF32Bits(attn_scale_log2e),
-                ScalarF32Bits(0),
-            ],
-        },
-        CertCase {
             label: "attn_decode_split_b300_mla",
             composite: COMPOSITE_ATTENTION_DECODE_SPLIT_KV,
             target: b300,
@@ -1783,118 +1680,6 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ScalarU32(1),
             ],
         },
-        CertCase {
-            label: "qsa_fwd_b300_mla_sink_doc",
-            composite: COMPOSITE_QSA_ATTENTION_FWD,
-            target: b300,
-            operands: vec![
-                tensor(Dtype::Bf16, &[2, 64, 8, 192]),
-                tensor(Dtype::Bf16, &[2, 64, 2, 192]),
-                tensor(Dtype::Bf16, &[2, 64, 2, 128]),
-                tensor(Dtype::F32, &[8]),
-                tensor(Dtype::S32, &[2, 64]),
-                tensor(Dtype::S32, &[2, 64]),
-            ],
-            results: vec![
-                tensor(Dtype::Bf16, &[2, 64, 8, 128]),
-                tensor(Dtype::F32, &[2, 8, 64]),
-            ],
-            attrs: vec![
-                ("mask".into(), AttrValue::Str("causal".into())),
-                ("scale".into(), AttrValue::F64(0.125)),
-                ("has_sinks".into(), AttrValue::Bool(true)),
-                ("has_doc_ids".into(), AttrValue::Bool(true)),
-                ("softcap".into(), AttrValue::Bool(true)),
-                ("softcap_val".into(), AttrValue::F64(30.0)),
-            ],
-            has_inplace_accumulator: false,
-            expect_tma: 0,
-            expect_pdl: false,
-            expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Operand(2),
-                Operand(3),
-                Operand(4),
-                Operand(5),
-                Res(0),
-                Res(1),
-                ScalarU32(2),
-                ScalarU32(64),
-                ScalarU32(64),
-                ScalarF32Bits(attn_scale_log2e),
-                ScalarF32Bits((30.0_f32).to_bits()),
-            ],
-        },
-        CertCase {
-            label: "qsa_bwd_b300_mla_sink_doc",
-            composite: COMPOSITE_QSA_ATTENTION_BWD,
-            target: b300,
-            operands: vec![
-                tensor(Dtype::Bf16, &[2, 32, 8, 192]),
-                tensor(Dtype::Bf16, &[2, 32, 2, 192]),
-                tensor(Dtype::Bf16, &[2, 32, 2, 128]),
-                tensor(Dtype::Bf16, &[2, 32, 8, 128]),
-                tensor(Dtype::Bf16, &[2, 32, 8, 128]),
-                tensor(Dtype::F32, &[2, 8, 32]),
-                tensor(Dtype::F32, &[8]),
-                tensor(Dtype::S32, &[2, 32]),
-                tensor(Dtype::S32, &[2, 32]),
-                tensor(Dtype::F32, &[2, 32, 2, 192]),
-                tensor(Dtype::F32, &[2, 32, 2, 128]),
-                tensor(Dtype::F32, &[8]),
-            ],
-            results: vec![
-                tensor(Dtype::Bf16, &[2, 32, 8, 192]),
-                tensor(Dtype::F32, &[2, 32, 2, 192]),
-                tensor(Dtype::F32, &[2, 32, 2, 128]),
-                tensor(Dtype::F32, &[8]),
-            ],
-            attrs: vec![
-                ("mask".into(), AttrValue::Str("causal".into())),
-                ("scale".into(), AttrValue::F64(0.125)),
-                ("has_sinks".into(), AttrValue::Bool(true)),
-                ("has_doc_ids".into(), AttrValue::Bool(true)),
-            ],
-            has_inplace_accumulator: false,
-            expect_tma: 0,
-            expect_pdl: false,
-            expect_aliases: vec![
-                OutputAlias {
-                    result_index: 1,
-                    operand_index: 9,
-                },
-                OutputAlias {
-                    result_index: 2,
-                    operand_index: 10,
-                },
-                OutputAlias {
-                    result_index: 3,
-                    operand_index: 11,
-                },
-            ],
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Operand(2),
-                Operand(3),
-                Operand(4),
-                Operand(5),
-                Operand(6),
-                Operand(7),
-                Operand(8),
-                Res(0),
-                Res(1),
-                Res(2),
-                Res(3),
-                ScalarU32(2),
-                ScalarU32(32),
-                ScalarU32(32),
-                ScalarF32Bits(attn_scale_log2e),
-                ScalarF32Bits(0),
-            ],
-        },
         // 22-24. Zero-manual-tile auto-derived prefill attention across B300 (GQA 4x), H100 (bwd),
         //        and A100 (non-TMA swizzle=None).
         CertCase {
@@ -1957,7 +1742,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ("scale".into(), AttrValue::F64(0.125)),
             ],
             has_inplace_accumulator: false,
-            expect_tma: 4,
+            expect_tma: 5,
             expect_pdl: false,
             expect_aliases: vec![OutputAlias {
                 result_index: 0,
@@ -3815,7 +3600,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ("b_layout".into(), AttrValue::Str("kn".into())),
             ],
             has_inplace_accumulator: false,
-            expect_tma: 2,
+            expect_tma: 3,
             expect_pdl: false,
             expect_aliases: Vec::new(),
             expect_bindings: vec![

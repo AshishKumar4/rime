@@ -39,6 +39,7 @@ struct Node;
 struct Stream {
     uint64_t submitted = 0, completed = 0;
     bool held = false;
+    bool timed_out = false;
     std::deque<Op> waiting;
     // The graph its work is captured in, and the nodes the next would wait for.
     Graph* capture = nullptr;
@@ -161,10 +162,12 @@ CUresult wait(Stream* stream, uint64_t position) {
     for (;; std::this_thread::sleep_for(std::chrono::microseconds(200))) {
         Guard guard(lock);
         stream->held = false;
+        if (stream->timed_out) return CUDA_ERROR_LAUNCH_TIMEOUT;
         run_streams();
         if (stream->completed >= position) return CUDA_SUCCESS;
         if (std::chrono::steady_clock::now() > end) {
             note("stuck ", id(stream));
+            stream->timed_out = true;
             return CUDA_ERROR_LAUNCH_TIMEOUT;
         }
     }
@@ -274,7 +277,9 @@ std::function<void(Shape)> launch(CUfunction handle, Shape grid, Shape block, un
             uint32_t count = ++*parameter<uint32_t*>(params[1]);
             *parameter<uint32_t*>(params[0]) = count < parameter<uint32_t>(params[2]);
         } else if (symbol == "rime_test") {
-            *parameter<uint32_t*>(params[0]) = *parameter<uint32_t*>(params[1]);
+            auto* stop = parameter<uint32_t*>(params[2]);
+            *parameter<uint32_t*>(params[0]) =
+                stop && __atomic_load_n(stop, __ATOMIC_ACQUIRE) ? 0 : *parameter<uint32_t*>(params[1]);
         }
     };
 }
@@ -890,6 +895,10 @@ CUresult CUDAAPI cuGraphGetNodes(CUgraph graph, CUgraphNode* out, size_t* count)
 CUresult CUDAAPI cuGraphNodeGetType(CUgraphNode node, CUgraphNodeType* type) {
     *type = reinterpret_cast<Node*>(node)->type;
     return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuGraphChildGraphNodeGetGraph(CUgraphNode node, CUgraph* graph) {
+    *graph = reinterpret_cast<CUgraph>(reinterpret_cast<Node*>(node)->child);
+    return *graph ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
 }
 
 CUresult CUDAAPI cuStreamBeginCapture(CUstream stream, CUstreamCaptureMode mode) {

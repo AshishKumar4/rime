@@ -23,6 +23,10 @@
 //! each token's table slot loaded and held slot stored; its forward returns its held states `[B, held, N, C]` in
 //! the entering states' place (where it holds any), which its backward reads after the given ones, and its
 //! backward the given states' gradient in `dstate`'s place and the held ones' last.
+//!
+//! `rime.wkv4` reads keys and values in their own dtypes, a decay and bonus
+//! per channel, and a normalized fp32 state [B, 3, C]. It checkpoints this
+//! state every turn. The reverse returns parameter gradients per row.
 
 #![forbid(unsafe_code)]
 
@@ -45,6 +49,7 @@ use crate::{RIME_XLA_ABI_VERSION, XlaError};
 
 pub use crate::schema::{
     COMPOSITE_DIAGONAL_SCAN, COMPOSITE_DIAGONAL_SCAN_BWD, COMPOSITE_SELECTIVE_SCAN, COMPOSITE_SELECTIVE_SCAN_BWD,
+    COMPOSITE_WKV4, COMPOSITE_WKV4_BWD,
 };
 
 /// Binary magic header for encoded Stage 4 channel-walk plans (`"RXW4"`).
@@ -55,6 +60,7 @@ pub fn is_stage4_walk_composite(composite_name: &str) -> bool {
     matches!(
         composite_name,
         COMPOSITE_DIAGONAL_SCAN | COMPOSITE_DIAGONAL_SCAN_BWD | COMPOSITE_SELECTIVE_SCAN | COMPOSITE_SELECTIVE_SCAN_BWD
+            | COMPOSITE_WKV4 | COMPOSITE_WKV4_BWD
     )
 }
 
@@ -72,6 +78,8 @@ impl WalkPlan {
         match (self.spec.kind, self.backward) {
             (WalkKind::Diagonal, false) => COMPOSITE_DIAGONAL_SCAN,
             (WalkKind::Diagonal, true) => COMPOSITE_DIAGONAL_SCAN_BWD,
+            (WalkKind::Wkv4, false) => COMPOSITE_WKV4,
+            (WalkKind::Wkv4, true) => COMPOSITE_WKV4_BWD,
             (WalkKind::Selective { .. }, false) => COMPOSITE_SELECTIVE_SCAN,
             (WalkKind::Selective { .. }, true) => COMPOSITE_SELECTIVE_SCAN_BWD,
         }
@@ -88,14 +96,14 @@ impl WalkPlan {
         out.push(io_dtype_to_u8(spec.gate_dtype));
         out.push(u8::from(spec.has_starts));
         out.push(u8::from(spec.uses_pdl));
-        // The kind: the diagonal's, or the selective scan's states, bias, rows' dtype and table (none, zero slots).
-        let (selective, states, biased, rows_dtype) = match spec.kind {
-            WalkKind::Diagonal => (false, 1, false, spec.io_dtype),
-            WalkKind::Selective { states, biased, rows_dtype, .. } => (true, states, biased, rows_dtype),
+        let (kind, biased, rows_dtype) = match spec.kind {
+            WalkKind::Diagonal => (0, false, spec.io_dtype),
+            WalkKind::Selective { biased, rows_dtype, .. } => (1, biased, rows_dtype),
+            WalkKind::Wkv4 => (2, false, spec.io_dtype),
         };
-        out.extend([u8::from(selective), u8::from(biased), io_dtype_to_u8(rows_dtype)]);
+        out.extend([kind, u8::from(biased), io_dtype_to_u8(rows_dtype)]);
         let WalkSlots { given, held } = spec.slots().unwrap_or(WalkSlots { given: 0, held: 0 });
-        let sizes = [spec.batch, spec.seq_len, spec.channels, spec.gate_group, spec.span_tokens, states, given, held];
+        let sizes = [spec.batch, spec.seq_len, spec.channels, spec.gate_group, spec.span_tokens, spec.width(), given, held];
         for value in sizes.into_iter().chain([self.max_smem_bytes, self.sm_count]) {
             out.extend_from_slice(&value.to_le_bytes());
         }
@@ -112,7 +120,7 @@ impl WalkPlan {
         let gate_dtype = io_dtype_from_u8(cur.read_u8()?)?;
         let has_starts = cur.read_bool()?;
         let uses_pdl = cur.read_bool()?;
-        let (selective, biased, rows_dtype) = (cur.read_bool()?, cur.read_bool()?, io_dtype_from_u8(cur.read_u8()?)?);
+        let (tag, biased, rows_dtype) = (cur.read_u8()?, cur.read_bool()?, io_dtype_from_u8(cur.read_u8()?)?);
         let (batch, seq_len, channels, gate_group) = (cur.read_u32()?, cur.read_u32()?, cur.read_u32()?, cur.read_u32()?);
         let (span_tokens, states) = (cur.read_u32()?, cur.read_u32()?);
         let (given, held) = (cur.read_u32()?, cur.read_u32()?);
@@ -121,8 +129,12 @@ impl WalkPlan {
             return Err(XlaError::Wire("trailing bytes after Stage4WalkPlan".into()));
         }
         let slots = (given > 0 || held > 0).then_some(WalkSlots { given, held });
-        let kind =
-            if selective { WalkKind::Selective { states, biased, rows_dtype, slots } } else { WalkKind::Diagonal };
+        let kind = match tag {
+            0 => WalkKind::Diagonal,
+            1 => WalkKind::Selective { states, biased, rows_dtype, slots },
+            2 => WalkKind::Wkv4,
+            _ => return Err(XlaError::Wire(format!("unknown channel walk kind {tag}"))),
+        };
         let spec = ChannelWalkSpec {
             target_sm,
             kind,
@@ -152,7 +164,8 @@ impl WalkPlan {
 fn build_walk_plan(req: &RegionPlanRequest, target_sm: TargetSm) -> Result<Result<WalkPlan, String>, XlaError> {
     let name = req.composite_name.as_str();
     let selective = matches!(name, COMPOSITE_SELECTIVE_SCAN | COMPOSITE_SELECTIVE_SCAN_BWD);
-    let backward = matches!(name, COMPOSITE_DIAGONAL_SCAN_BWD | COMPOSITE_SELECTIVE_SCAN_BWD);
+    let normalized = matches!(name, COMPOSITE_WKV4 | COMPOSITE_WKV4_BWD);
+    let backward = matches!(name, COMPOSITE_DIAGONAL_SCAN_BWD | COMPOSITE_SELECTIVE_SCAN_BWD | COMPOSITE_WKV4_BWD);
     let mut attrs = AttrMap::build(name, &req.attrs)?;
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
     let span_tokens = attrs.take_u32("span_tokens", 0)?;
@@ -167,7 +180,8 @@ fn build_walk_plan(req: &RegionPlanRequest, target_sm: TargetSm) -> Result<Resul
     // bias among them, a forked one's forks table and its backward's held states, and the backward's two
     // cotangents.
     let forked = slots.map_or(0, |slots| 1 + usize::from(backward && slots.held > 0));
-    let fixed = if selective { 7 + usize::from(biased) + forked } else { 3 } + if backward { 2 } else { 0 };
+    let inputs = if selective { 7 + usize::from(biased) + forked } else if normalized { 5 } else { 3 };
+    let fixed = inputs + if backward { 2 } else { 0 };
     let has_starts = match req.operands.len() {
         n if n == fixed => false,
         n if n == fixed + 1 => true,
@@ -200,6 +214,8 @@ fn build_walk_plan(req: &RegionPlanRequest, target_sm: TargetSm) -> Result<Resul
             return Ok(Err(format!("{name}: A must be [C, N]")));
         };
         WalkKind::Selective { states, biased, rows_dtype, slots }
+    } else if normalized {
+        WalkKind::Wkv4
     } else {
         WalkKind::Diagonal
     };
@@ -220,7 +236,7 @@ fn build_walk_plan(req: &RegionPlanRequest, target_sm: TargetSm) -> Result<Resul
     match device_facts(target_sm, max_smem_bytes, sm_count)
         .and_then(|facts| derive_walk_layout(&spec, facts, false).map_err(|reason| format!("{reason:?}")))
     {
-        Ok(layout) => spec.span_tokens = layout.tokens,
+        Ok(layout) => spec.span_tokens = if normalized { layout.turn } else { layout.tokens },
         Err(reason) => return Ok(Err(format!("{name}: span_tokens {span_tokens}: {reason}"))),
     }
     Ok(Ok(WalkPlan { spec, backward, max_smem_bytes, sm_count }))
@@ -345,6 +361,49 @@ mod tests {
 
     fn laid(tensors: &[TensorDesc], layouts: &[Vec<u32>]) -> Vec<TensorDesc> {
         tensors.iter().zip(layouts).map(|(t, l)| TensorDesc { minor_to_major: l.clone(), ..t.clone() }).collect()
+    }
+
+    #[test]
+    fn a_normalized_walk_and_its_reverse_share_the_checkpoint_layout() {
+        let (rows, length, channels) = (2u64, 301u64, 128u64);
+        let facts = device_facts(TargetSm::Sm103a, b300().smem_per_block_optin, b300().sm_count).unwrap();
+        let spec = ChannelWalkSpec {
+            target_sm: TargetSm::Sm103a,
+            kind: WalkKind::Wkv4,
+            io_dtype: ReductionIoDType::Bf16,
+            gate_dtype: ReductionIoDType::F32,
+            gate_group: 1,
+            batch: rows as u32,
+            seq_len: length as u32,
+            channels: channels as u32,
+            has_starts: true,
+            uses_pdl: false,
+            span_tokens: 0,
+        };
+        let layout = derive_walk_layout(&spec, facts, false).unwrap();
+        let k = tensor(Dtype::Bf16, &[rows, length, channels]);
+        let v = tensor(Dtype::F32, &[rows, length, channels]);
+        let param = tensor(Dtype::F32, &[channels]);
+        let row = tensor(Dtype::F32, &[rows, channels]);
+        let state = tensor(Dtype::F32, &[rows, 3, channels]);
+        let entering = tensor(Dtype::F32, &[rows, u64::from(layout.turns), 3, channels]);
+        let starts = tensor(Dtype::S32, &[rows, length]);
+        let forward = RegionPlanRequest {
+            composite_name: COMPOSITE_WKV4.into(),
+            composite_version: 1,
+            target: b300(),
+            operands: vec![k.clone(), v.clone(), param.clone(), param.clone(), state.clone(), starts.clone()],
+            results: vec![v.clone(), state.clone(), entering.clone()],
+            attrs: vec![("span_tokens".into(), AttrValue::I64(i64::from(layout.turn)))],
+            has_inplace_accumulator: false,
+        };
+        let backward = RegionPlanRequest {
+            composite_name: COMPOSITE_WKV4_BWD.into(),
+            operands: vec![k.clone(), v.clone(), param.clone(), param, entering, starts, v.clone(), state.clone()],
+            results: vec![k, v, row.clone(), row, state],
+            ..forward.clone()
+        };
+        planned_and_compiled(&forward, &backward, rows, [1, 1]);
     }
 
     #[test]

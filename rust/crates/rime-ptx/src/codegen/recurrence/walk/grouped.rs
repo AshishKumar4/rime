@@ -13,6 +13,7 @@
 //! run.
 
 use super::*;
+use crate::codegen::recurrence::lanes::emit_lane_sum;
 
 /// A grouped backward's programs (`grouping`), which lay its walk (`laid`).
 #[derive(Debug, Clone, Copy)]
@@ -177,12 +178,7 @@ impl WalkBody<'_> {
                 body.push(format!("@{pred} ld.shared.f32 %f_v, [%r_x+{}];", m * lanes * 4));
                 body.push("add.f32 %f_gs, %f_gs, %f_v;".into());
             }
-            let mut offset = lanes / 2;
-            while offset > 0 {
-                emit_exchange(body, "%f_gs", "%f_v", offset);
-                body.push("add.f32 %f_gs, %f_gs, %f_v;".into());
-                offset /= 2;
-            }
+            emit_lane_sum(body, "%f_gs", "%f_v", lanes);
             body.push("and.pred %p_x, %p_lead, %p_pair;".into());
             body.push("shl.b32 %r_y, %r_pair, 2;".into());
             body.push("add.u32 %r_y, %r_y, %r_smem;".into());
@@ -241,13 +237,13 @@ impl WalkBody<'_> {
                 body.push(format!("@%p_o ld.shared.f32 {value}, [%r_x+{sums}];"));
             }
             body.push(format!("mul.wide.u32 %rd_k, %r_k, {};", u64::from(rows) * self.layout.row_bytes()));
-            self.emit_scratch_ptr(body, Scratch::Partials, self.layout.turns * rows, r, None);
+            self.emit_scratch_ptr(body, Scratch::Partials, u64::from(self.layout.turns) * u64::from(rows), r, None);
             body.push("add.u64 %rd_sp, %rd_sp, %rd_k;".into());
             emit_scratch_lanes(body, true, "%rd_sp", &values);
         }
     }
 
-    /// Each decay's gradient of turn `%r_blk` (the grid's third axis) of the program's span, in `g`'s dtype: its
+    /// Each decay's gradient of turn `%r_blk` of the program's span, in `g`'s dtype: its
     /// group's parts' sums of each of the turn's tokens summed in order, value `o` of `[turn, decays]` a thread's in
     /// turn. A thread past the values reads the turn's last token's, and writes nothing: every read lies in the
     /// partials.
@@ -257,7 +253,7 @@ impl WalkBody<'_> {
         let decays = spec.channels / spec.gate_group;
         let (values, lanes, rows) = (turn * decays, threads * layout.vec, partial_rows(layout));
         let row_bytes = layout.row_bytes();
-        let program_bytes = u64::from(layout.turns * rows) * row_bytes;
+        let program_bytes = u64::from(layout.turns) * u64::from(rows) * row_bytes;
         for r in 0..values.div_ceil(threads) {
             body.push(format!("add.u32 %r_o, %r_tid, {};", r * threads));
             body.push(format!("div.u32 %r_i, %r_o, {decays};"));

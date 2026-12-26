@@ -918,7 +918,7 @@ fn zeros_keep_their_sign_over_devices() {
     let slices = vec![row(None, Some(0)), row(Some(1), None)];
     let gather = Gather { from: slices.clone(), starts: vec![Some(0)] };
     let found = maker.op(0, Op::Gather(gather), &[table, places], (Element::F32, &[8, 16]));
-    let scatter = Scatter { to: slices, starts: vec![Some(0)], by: Some(Binary::Add) };
+    let scatter = Scatter { unique: false, to: slices, starts: vec![Some(0)], by: Some(Binary::Add) };
     let put = maker.op(0, Op::Scatter(scatter), &[table, places, rows], (Element::F32, &[64, 16]));
     let mut program = maker.returns(&[found, put]);
     program.partitions = 8;

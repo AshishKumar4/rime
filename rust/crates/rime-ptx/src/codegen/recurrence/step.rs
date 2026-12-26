@@ -21,8 +21,9 @@ use crate::codegen::recurrence::{
 use crate::codegen::recurrence::gates::{
     GATE_LAW_F32, GateLaw, LOG2_E_BITS, StepGates, emit_gate_law, emit_sigmoid,
 };
+use crate::codegen::recurrence::lanes::emit_inverse_norm;
 use crate::codegen::recurrence::plan::{
-    RecurrenceKernelKind, RecurrencePlanError, RecurrencePlanRequest, StagedStepSmemLayout,
+    CUDA_MAX_GRID_YZ, RecurrenceKernelKind, RecurrencePlanError, RecurrencePlanRequest, StagedStepSmemLayout,
     derive_recurrence_plan, derive_staged_step_plan,
 };
 use crate::codegen::reduction::ReductionIoDType;
@@ -54,9 +55,8 @@ fn decay_tag(decay: DecayKind) -> &'static str {
 }
 
 /// Emits fused single-step recurrent decode kernel for GDN / KDA / SSD / GLA:
-/// - Grid: `(batch * num_heads, 1, 1)` — 128 threads parallelize across `value_dim` columns,
-///   using coalesced `LDG.E.128` (`ld.global.v4.f32` / `st.global.v4.f32`) 4-column FP32 state
-///   accesses whenever `value_dim % 4 == 0`.
+/// - One x coordinate per batch row and head. On a short grid, independent value stripes on y.
+///   Key groups hold the entering state for the delta projection and the readout.
 /// - Per-head (`PerHead`), per-key-dim (`PerKeyDim`), or zero (`None`) log2 decay.
 /// - Honors `has_state_in` (reads `p_state_in` vs zero initial state `H_0 = 0`) and
 ///   `has_state_out` (writes `p_state_out`, allowing exact in-place alias when both are set).
@@ -100,7 +100,7 @@ pub fn emit_recurrence_step_ptx_with_facts(
 /// - Writes `H_out` to `p_state_pool_out[dst_slots[b], h, :, :]` (`dst_slot < 0` or `>= num_slots`
 ///   skips state writeback; `dst_slot == src_slot` updates in-place; `dst_slot != src_slot` forks /
 ///   checkpoints a prefix state slot into a child slot with zero D2D copies!).
-/// - Uses coalesced `LDG.E.128` (`v4.f32`) state loads & stores whenever `value_dim % 4 == 0`.
+/// - Uses the same register carry and column stripes as a direct step.
 pub fn emit_recurrence_step_pool_ptx(
     spec: RecurrenceStepSpec,
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
@@ -219,14 +219,14 @@ fn plan_recurrence_step_core(
     }
     let plan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let threads = plan.threads_per_block;
     let dk = req.key_dim;
     let dv = req.value_dim;
     let heads = req.num_heads;
+    let stripes = StepStripe::new(spec, facts, threads).blocks;
 
     let kernel_name = format!(
-        "rime_rec_{}_{}_{}_{}_h{}_dk{}_dv{}{}{}{}{}{}{}_{}",
+        "rime_rec_{}_{}_{}_{}_h{}_dk{}_dv{}_y{}{}{}{}{}{}{}_{}",
         if is_pool { "step_pool" } else { "step" },
         spec.io_dtype.tag(),
         if req.delta_rule { "delta" } else { "lin" },
@@ -234,13 +234,14 @@ fn plan_recurrence_step_core(
         heads,
         dk,
         dv,
+        stripes,
         if !is_pool && req.has_state_in { "_sin" } else { "" },
         if !is_pool && req.has_state_out { "_sout" } else { "" },
         if req.has_skip { "_skip" } else { "" },
         if !is_pool && spec.has_active { "_act" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
-        arch,
+        spec.target_sm,
     );
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
@@ -390,7 +391,7 @@ fn plan_recurrence_step_core(
         } else {
             GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: 1, mul: req.num_heads }
         },
-        GridDimRule::Fixed(1),
+        GridDimRule::Fixed(stripes),
         GridDimRule::Fixed(1),
     ],
     smem_bytes: plan.smem_bytes,
@@ -429,6 +430,182 @@ fn plan_recurrence_step_core(
     })
 }
 
+/// One warp streams adjacent columns. Groups of its lanes split the keys so
+/// the delta dot and the readout see the same state registers. Wider states
+/// use more groups before any column needs a second pass through memory.
+struct StepStripe {
+    blocks: u32,
+    columns: u32,
+    rows: u32,
+    registers: u32,
+}
+
+impl StepStripe {
+    fn new(spec: RecurrenceStepSpec, facts: NvidiaTargetFacts, threads: u32) -> Self {
+        let req = spec.req;
+        let reads_twice = req.delta_rule && req.has_state_in;
+        // ptxas can schedule the key and query streams alongside each
+        // retained state element. Include all three streams as well as
+        // live pointer pairs, scalar gates and reductions.
+        let budget = facts.thread_registers.min(facts.block_registers / threads);
+        let available = budget.saturating_sub(40) / 3;
+        // Distribute short grids over the device without fragmenting an
+        // aligned warp's state reads below a 32-byte sector. The pool
+        // walks its rows in order, so only heads count along x there.
+        let rows = if req.kind == RecurrenceKernelKind::RecurrentStepPool { 1 } else { req.batch };
+        let demand = facts.multiprocessors.div_ceil(rows * req.num_heads);
+        let warps = threads / 32;
+        let sectors = req.value_dim.div_ceil(warps * (32 / size_of::<f32>() as u32));
+        let cap = sectors.min(CUDA_MAX_GRID_YZ);
+        let useful = demand.min(cap).next_power_of_two().min(cap);
+        let blocks = 1 << useful.ilog2();
+        let mut columns = req.value_dim.div_ceil(warps * blocks).min(32).next_power_of_two();
+        while reads_twice && columns > 1 && req.key_dim.div_ceil(32 / columns) > available {
+            columns /= 2;
+        }
+        let rows = 32 / columns;
+        let depth = req.key_dim.div_ceil(rows);
+        let registers = if reads_twice && depth <= available { depth } else { 0 };
+        Self { blocks, columns, rows, registers }
+    }
+
+    fn visit(
+        &self, body: &mut Vec<String>, spec: RecurrenceStepSpec, pool: bool, writing: bool,
+    ) {
+        let req = spec.req;
+        let (dk, dv) = (req.key_dim, req.value_dim);
+        let tag = if writing { "WRITE" } else { "CORRECT" };
+        let held = self.registers > 0;
+        let load = req.has_state_in && (!writing || !held);
+        let store = writing && req.has_state_out;
+        let masked = spec.has_active && self.rows > 1;
+        if masked {
+            body.push(format!("@%p_inact bra L_{tag}_END;"));
+        }
+        if !held {
+            body.push("mov.u32 %r_i, %r_part;".into());
+            body.push(format!("L_{tag}:"));
+            body.push(format!("setp.ge.u32 %p_idone, %r_i, {dk};"));
+            body.push(format!("@%p_idone bra L_{tag}_END;"));
+        }
+        for step in 0..self.registers.max(1) {
+            let state = if held { format!("%f_held{step}") } else { "%f_h".to_owned() };
+            let tail = held && (step + 1) * self.rows > dk;
+            if held {
+                body.push(format!("add.u32 %r_i, %r_part, {};", step * self.rows));
+            }
+            if tail {
+                body.push(format!("setp.ge.u32 %p_idone, %r_i, {dk};"));
+                body.push(format!("@%p_idone bra L_{tag}_END;"));
+            }
+            if load || store {
+                body.push(format!("mad.lo.u32 %r_idx, %r_i, {dv}, %r_j;"));
+                body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
+            }
+            body.push("shl.b32 %r_soff, %r_i, 2;".into());
+            if load {
+                body.push("add.u64 %rd_ptr, %rd_sin_h, %rd_off;".into());
+                body.push(format!("mov.f32 {state}, 0f00000000;"));
+                let src = if pool { "%p_has_src" } else { "%p_column" };
+                body.push(format!("@{src} ld.global.f32 {state}, [%rd_ptr];"));
+                let decay = match req.decay {
+                    DecayKind::PerKeyDim => {
+                        body.push("add.u32 %r_saddr, %r_g_base, %r_soff;".into());
+                        body.push("ld.shared.f32 %f_dec, [%r_saddr];".into());
+                        Some("%f_dec")
+                    }
+                    DecayKind::PerHead => Some("%f_g_head"),
+                    DecayKind::None => None,
+                };
+                if let Some(scale) = decay {
+                    body.push(format!("mul.f32 {state}, {state}, {scale};"));
+                }
+            }
+            body.push("add.u32 %r_saddr, %r_k_base, %r_soff;".into());
+            body.push("ld.shared.f32 %f_kv, [%r_saddr];".into());
+            if writing {
+                if req.has_state_in {
+                    body.push(format!("fma.rn.f32 {state}, %f_kv, %f_dv, {state};"));
+                } else {
+                    body.push(format!("mul.f32 {state}, %f_kv, %f_dv;"));
+                }
+                if store {
+                    body.push("add.u64 %rd_ptr, %rd_sout_h, %rd_off;".into());
+                    let dst = if pool { "%p_has_dst" } else { "%p_column" };
+                    body.push(format!("@{dst} st.global.f32 [%rd_ptr], {state};"));
+                }
+                body.push("add.u32 %r_saddr, %r_q_base, %r_soff;".into());
+                body.push("ld.shared.f32 %f_qv, [%r_saddr];".into());
+                body.push(format!("fma.rn.f32 %f_y, %f_qv, {state}, %f_y;"));
+            } else {
+                body.push(format!("fma.rn.f32 %f_vhat, %f_kv, {state}, %f_vhat;"));
+            }
+        }
+        if !held {
+            body.push(format!("add.u32 %r_i, %r_i, {};", self.rows));
+            body.push(format!("bra L_{tag};"));
+        }
+        if masked || !held || !dk.is_multiple_of(self.rows) {
+            body.push(format!("L_{tag}_END:"));
+        }
+    }
+
+    fn emit(&self, body: &mut Vec<String>, spec: RecurrenceStepSpec, pool: bool, threads: u32, done: &str) {
+        let req = spec.req;
+        let bytes = spec.io_dtype.element_bytes();
+        let step = threads / self.rows;
+        body.push("and.b32 %r_part, %r_tid, 31;".into());
+        body.push(format!("shr.u32 %r_part, %r_part, {};", self.columns.ilog2()));
+        body.push("shr.u32 %r_j, %r_tid, 5;".into());
+        body.push(format!("and.b32 %r_jc, %r_tid, {};", self.columns - 1));
+        body.push(format!("mad.lo.u32 %r_j, %r_j, {}, %r_jc;", self.columns));
+        body.push("L_COL:".into());
+        // Every lane of a warp takes the same loop edge.
+        body.push(format!("setp.ge.u32 %p_done, %r_j, {};", req.value_dim.next_multiple_of(self.columns)));
+        body.push(format!("@%p_done bra {done};"));
+        body.push(format!("setp.lt.u32 %p_column, %r_j, {};", req.value_dim));
+        if spec.has_active && self.rows > 1 {
+            body.push("not.pred %p_done, %p_inact;".into());
+            body.push("and.pred %p_column, %p_column, %p_done;".into());
+        }
+        if pool {
+            body.push("and.pred %p_has_src, %p_has_src, %p_column;".into());
+            body.push("and.pred %p_has_dst, %p_has_dst, %p_column;".into());
+        }
+        body.push(format!("mul.wide.u32 %rd_v_off, %r_j, {bytes};"));
+        body.push("add.u64 %rd_ptr, %rd_vrow, %rd_v_off;".into());
+        body.push("mov.f32 %f_v, 0f00000000;".into());
+        body.push("@!%p_column bra L_NO_VALUE;".into());
+        emit_scalar_load_to_f32(body, "%f_v", "%rd_ptr", spec.io_dtype);
+        body.push("L_NO_VALUE:".into());
+        if req.delta_rule && req.has_state_in {
+            body.push("mov.f32 %f_vhat, 0f00000000;".into());
+            self.visit(body, spec, pool, false);
+            super::lanes::emit_strided_lane_sum(body, "%f_vhat", "%f_tmp", self.rows, self.columns);
+            body.push("sub.f32 %f_dv, %f_v, %f_vhat;".into());
+        } else {
+            body.push("mov.f32 %f_dv, %f_v;".into());
+        }
+        if req.delta_rule {
+            body.push("mul.f32 %f_dv, %f_dv, %f_beta;".into());
+        }
+        body.push("mov.f32 %f_y, 0f00000000;".into());
+        self.visit(body, spec, pool, true);
+        super::lanes::emit_strided_lane_sum(body, "%f_y", "%f_tmp", self.rows, self.columns);
+        if req.has_skip {
+            body.push("fma.rn.f32 %f_y, %f_skip, %f_v, %f_y;".into());
+        }
+        body.push("setp.eq.u32 %p_done, %r_part, 0;".into());
+        body.push("and.pred %p_done, %p_done, %p_column;".into());
+        body.push("@!%p_done bra L_NEXT_COL;".into());
+        body.push("add.u64 %rd_ptr, %rd_orow, %rd_v_off;".into());
+        emit_scalar_store_from_f32(body, "%rd_ptr", "%f_y", spec.io_dtype);
+        body.push("L_NEXT_COL:".into());
+        body.push(format!("add.u32 %r_j, %r_j, {step};"));
+        body.push("bra L_COL;".into());
+    }
+}
+
 fn emit_recurrence_step_core(
     spec: RecurrenceStepSpec,
     facts: NvidiaTargetFacts,
@@ -451,7 +628,7 @@ fn emit_recurrence_step_core(
     let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
 
     let mut body = Vec::with_capacity(320);
-    body.push("// Stage 4 fused single-step recurrent decode (GDN/KDA/SSD/GLA, LDG.E.128, optional state-pool fork/checkpoint)".into());
+    body.push("// Stage 4 fused single-step recurrent decode (GDN/KDA/SSD/GLA, coalesced state stripes, optional state-pool fork/checkpoint)".into());
     if req.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
@@ -494,10 +671,14 @@ fn emit_recurrence_step_core(
         body.push("cvta.to.global.u64 %rd_sout, %rd_sout;".into());
     }
     let state_bytes_per_head = dk * dv * 4;
+    let stripe = StepStripe::new(spec, facts, threads);
+    let workers = threads * stripe.blocks;
+    body.push("mov.u32 %r_local, %tid.x;".into());
+    body.push("mov.u32 %r_tid, %ctaid.y;".into());
+    body.push(format!("mad.lo.u32 %r_tid, %r_tid, {threads}, %r_local;"));
     if is_pool {
         body.push("ld.param.u32 %r_B, [p_batch];".into());
         body.push("ld.param.u32 %r_nslots, [p_num_slots];".into());
-        body.push("mov.u32 %r_tid, %tid.x;".into());
         body.push("mov.u32 %r_h, %ctaid.x;".into());
         body.push(format!("setp.ge.u32 %p_oob, %r_h, {heads};"));
         body.push("@%p_oob bra L_EXIT;".into());
@@ -547,7 +728,7 @@ fn emit_recurrence_step_core(
             emit_guarded_v4_load_f32(&mut body, "%rd_ptr", ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], "PCP_LD");
             body.push("add.u64 %rd_ptr, %rd_cp_out, %rd_off;".into());
             emit_guarded_v4_store_f32(&mut body, "%rd_ptr", ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], "PCP_ST");
-            body.push(format!("add.u32 %r_cp, %r_cp, {};", threads * 4));
+            body.push(format!("add.u32 %r_cp, %r_cp, {};", workers * 4));
             body.push("bra L_POOL_CP_EL;".into());
         } else {
             body.push("mov.u32 %r_cp, %r_tid;".into());
@@ -559,7 +740,7 @@ fn emit_recurrence_step_core(
             body.push("ld.global.f32 %f_h, [%rd_ptr];".into());
             body.push("add.u64 %rd_ptr, %rd_cp_out, %rd_off;".into());
             body.push("st.global.f32 [%rd_ptr], %f_h;".into());
-            body.push(format!("add.u32 %r_cp, %r_cp, {threads};"));
+            body.push(format!("add.u32 %r_cp, %r_cp, {workers};"));
             body.push("bra L_POOL_CP_EL;".into());
         }
         body.push("L_POOL_CP_NEXT:".into());
@@ -578,7 +759,6 @@ fn emit_recurrence_step_core(
     } else {
         body.push("ld.param.u32 %r_BH, [p_batch];".into());
         body.push(format!("mul.lo.u32 %r_BH, %r_BH, {heads};"));
-        body.push("mov.u32 %r_tid, %tid.x;".into());
         body.push("mov.u32 %r_bh, %ctaid.x;".into());
         body.push("setp.ge.u32 %p_oob, %r_bh, %r_BH;".into());
         body.push("@%p_oob bra L_EXIT;".into());
@@ -634,7 +814,7 @@ fn emit_recurrence_step_core(
         body.push("ld.global.f32 %f_skip, [%rd_ptr];".into());
     }
 
-    body.push("mov.u32 %r_i, %r_tid;".into());
+    body.push("mov.u32 %r_i, %r_local;".into());
     body.push("L_STAGE_QK:".into());
     body.push(format!("setp.ge.u32 %p_done, %r_i, {dk};"));
     body.push("@%p_done bra L_STAGE_QKE;".into());
@@ -730,7 +910,7 @@ fn emit_recurrence_step_core(
                     emit_guarded_v2_store_16(&mut body, "%rd_ptr", "%r_pk0", "%r_pk0", "INACT_O16");
                 }
             }
-            body.push(format!("add.u32 %r_j, %r_j, {};", threads * 4));
+            body.push(format!("add.u32 %r_j, %r_j, {};", workers * 4));
             body.push("bra L_INACT_OUT;".into());
         } else {
             body.push("mov.u32 %r_j, %r_tid;".into());
@@ -741,7 +921,7 @@ fn emit_recurrence_step_core(
             body.push(format!("mul.wide.u32 %rd_off, %r_j, {elem_bytes};"));
             body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
             emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_y", spec.io_dtype);
-            body.push(format!("add.u32 %r_j, %r_j, {threads};"));
+            body.push(format!("add.u32 %r_j, %r_j, {workers};"));
             body.push("bra L_INACT_OUT;".into());
         }
         body.push("L_INACT_ST:".into());
@@ -769,7 +949,7 @@ fn emit_recurrence_step_core(
                     body.push("add.u64 %rd_ptr, %rd_sout_h, %rd_off;".into());
                     emit_guarded_v4_store_f32(&mut body, "%rd_ptr", ["%f_h0", "%f_h0", "%f_h0", "%f_h0"], "INACT_SZ");
                 }
-                body.push(format!("add.u32 %r_cp, %r_cp, {};", threads * 4));
+                body.push(format!("add.u32 %r_cp, %r_cp, {};", workers * 4));
                 body.push("bra L_INACT_CP;".into());
             } else {
                 if !req.has_state_in {
@@ -786,298 +966,19 @@ fn emit_recurrence_step_core(
                 }
                 body.push("add.u64 %rd_ptr, %rd_sout_h, %rd_off;".into());
                 body.push("st.global.f32 [%rd_ptr], %f_h;".into());
-                body.push(format!("add.u32 %r_cp, %r_cp, {threads};"));
+                body.push(format!("add.u32 %r_cp, %r_cp, {workers};"));
                 body.push("bra L_INACT_CP;".into());
             }
         }
         body.push("L_INACT_DONE:".into());
         body.push("L_ACTIVE_ROW:".into());
-        body.push("@%p_inact bra L_STEP_DONE;".into());
+        // Every lane must reach the key reductions. A split column masks
+        // its two local passes, a whole column can skip the loop outright.
+        if stripe.rows == 1 {
+            body.push("@%p_inact bra L_STEP_DONE;".into());
+        }
     }
-    if vec4 {
-        // Coalesced `LDG.E.128` 4-column FP32 state path (`dv % 4 == 0`).
-        body.push("shl.b32 %r_j, %r_tid, 2;".into());
-        body.push("L_COL:".into());
-        body.push(format!("setp.ge.u32 %p_done, %r_j, {dv};"));
-        body.push(format!("@%p_done bra {col_done_lbl};"));
-        if matches!(spec.io_dtype, ReductionIoDType::F32) {
-            body.push("mul.wide.u32 %rd_off, %r_j, 4;".into());
-            body.push("add.u64 %rd_ptr, %rd_vrow, %rd_off;".into());
-            emit_guarded_v4_load_f32(&mut body, "%rd_ptr", ["%f_v0", "%f_v1", "%f_v2", "%f_v3"], "ACT_V");
-        } else {
-            for lane in 0..4u32 {
-                body.push(format!("add.u32 %r_jc, %r_j, {lane};"));
-                body.push(format!("mul.wide.u32 %rd_off, %r_jc, {elem_bytes};"));
-                body.push("add.u64 %rd_ptr, %rd_vrow, %rd_off;".into());
-                emit_scalar_load_to_f32(&mut body, &format!("%f_v{lane}"), "%rd_ptr", spec.io_dtype);
-            }
-        }
-
-        if req.delta_rule {
-            for lane in 0..4u32 {
-                body.push(format!("mov.f32 %f_vh{lane}, 0f00000000;"));
-            }
-            if is_pool || req.has_state_in {
-                if is_pool {
-                    body.push("@!%p_has_src bra L_P1E;".into());
-                }
-                body.push("mov.u32 %r_i, 0;".into());
-                body.push("L_P1:".into());
-                body.push(".pragma \"nounroll\";".into());
-                body.push(format!("setp.ge.u32 %p_idone, %r_i, {dk};"));
-                body.push("@%p_idone bra L_P1E;".into());
-                body.push(format!("mad.lo.u32 %r_idx, %r_i, {dv}, %r_j;"));
-                body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
-                body.push("add.u64 %rd_ptr, %rd_sin_h, %rd_off;".into());
-                emit_guarded_v4_load_f32(&mut body, "%rd_ptr", ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], "P1_H");
-                body.push("shl.b32 %r_soff, %r_i, 2;".into());
-                if matches!(req.decay, DecayKind::PerKeyDim) {
-                    body.push("add.u32 %r_saddr, %r_g_base, %r_soff;".into());
-                    body.push("ld.shared.f32 %f_dec, [%r_saddr];".into());
-                    for lane in 0..4u32 {
-                        body.push(format!("mul.f32 %f_h{lane}, %f_h{lane}, %f_dec;"));
-                    }
-                } else if matches!(req.decay, DecayKind::PerHead) {
-                    for lane in 0..4u32 {
-                        body.push(format!("mul.f32 %f_h{lane}, %f_h{lane}, %f_g_head;"));
-                    }
-                }
-                body.push("add.u32 %r_saddr, %r_k_base, %r_soff;".into());
-                body.push("ld.shared.f32 %f_kv, [%r_saddr];".into());
-                for lane in 0..4u32 {
-                    body.push(format!("fma.rn.f32 %f_vh{lane}, %f_kv, %f_h{lane}, %f_vh{lane};"));
-                }
-                body.push("add.u32 %r_i, %r_i, 1;".into());
-                body.push("bra L_P1;".into());
-                body.push("L_P1E:".into());
-            }
-            for lane in 0..4u32 {
-                body.push(format!("sub.f32 %f_dv{lane}, %f_v{lane}, %f_vh{lane};"));
-                body.push(format!("mul.f32 %f_dv{lane}, %f_dv{lane}, %f_beta;"));
-            }
-        } else {
-            for lane in 0..4u32 {
-                body.push(format!("mov.f32 %f_dv{lane}, %f_v{lane};"));
-            }
-        }
-
-        for lane in 0..4u32 {
-            body.push(format!("mov.f32 %f_y{lane}, 0f00000000;"));
-        }
-        body.push("mov.u32 %r_i, 0;".into());
-        body.push("L_P2:".into());
-        body.push(".pragma \"nounroll\";".into());
-        body.push(format!("setp.ge.u32 %p_idone, %r_i, {dk};"));
-        body.push("@%p_idone bra L_P2E;".into());
-        body.push("shl.b32 %r_soff, %r_i, 2;".into());
-        if is_pool || req.has_state_in || req.has_state_out {
-            body.push(format!("mad.lo.u32 %r_idx, %r_i, {dv}, %r_j;"));
-            body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
-        }
-        body.push("add.u32 %r_saddr, %r_k_base, %r_soff;".into());
-        body.push("ld.shared.f32 %f_kv, [%r_saddr];".into());
-        if is_pool {
-            for lane in 0..4u32 {
-                body.push(format!("mov.f32 %f_h{lane}, 0f00000000;"));
-            }
-            body.push("@!%p_has_src bra L_P2_LD_DONE;".into());
-            body.push("add.u64 %rd_ptr, %rd_sin_h, %rd_off;".into());
-            emit_guarded_v4_load_f32(&mut body, "%rd_ptr", ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], "P2P_H");
-            if matches!(req.decay, DecayKind::PerKeyDim) {
-                body.push("add.u32 %r_saddr, %r_g_base, %r_soff;".into());
-                body.push("ld.shared.f32 %f_dec, [%r_saddr];".into());
-                for lane in 0..4u32 {
-                    body.push(format!("mul.f32 %f_h{lane}, %f_h{lane}, %f_dec;"));
-                }
-            } else if matches!(req.decay, DecayKind::PerHead) {
-                for lane in 0..4u32 {
-                    body.push(format!("mul.f32 %f_h{lane}, %f_h{lane}, %f_g_head;"));
-                }
-            }
-            body.push("L_P2_LD_DONE:".into());
-            for lane in 0..4u32 {
-                body.push(format!("fma.rn.f32 %f_h{lane}, %f_kv, %f_dv{lane}, %f_h{lane};"));
-            }
-        } else if req.has_state_in {
-            body.push("add.u64 %rd_ptr, %rd_sin_h, %rd_off;".into());
-            emit_guarded_v4_load_f32(&mut body, "%rd_ptr", ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], "P2S_H");
-            if matches!(req.decay, DecayKind::PerKeyDim) {
-                body.push("add.u32 %r_saddr, %r_g_base, %r_soff;".into());
-                body.push("ld.shared.f32 %f_dec, [%r_saddr];".into());
-                for lane in 0..4u32 {
-                    body.push(format!("mul.f32 %f_h{lane}, %f_h{lane}, %f_dec;"));
-                }
-            } else if matches!(req.decay, DecayKind::PerHead) {
-                for lane in 0..4u32 {
-                    body.push(format!("mul.f32 %f_h{lane}, %f_h{lane}, %f_g_head;"));
-                }
-            }
-            for lane in 0..4u32 {
-                body.push(format!("fma.rn.f32 %f_h{lane}, %f_kv, %f_dv{lane}, %f_h{lane};"));
-            }
-        } else {
-            for lane in 0..4u32 {
-                body.push(format!("mul.f32 %f_h{lane}, %f_kv, %f_dv{lane};"));
-            }
-        }
-        if is_pool {
-            body.push("@!%p_has_dst bra L_P2_ST_DONE;".into());
-            body.push("add.u64 %rd_ptr, %rd_sout_h, %rd_off;".into());
-            emit_guarded_v4_store_f32(&mut body, "%rd_ptr", ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], "P2P_ST");
-            body.push("L_P2_ST_DONE:".into());
-        } else if req.has_state_out {
-            body.push("add.u64 %rd_ptr, %rd_sout_h, %rd_off;".into());
-            emit_guarded_v4_store_f32(&mut body, "%rd_ptr", ["%f_h0", "%f_h1", "%f_h2", "%f_h3"], "P2S_ST");
-        }
-        body.push("add.u32 %r_saddr, %r_q_base, %r_soff;".into());
-        body.push("ld.shared.f32 %f_qv, [%r_saddr];".into());
-        for lane in 0..4u32 {
-            body.push(format!("fma.rn.f32 %f_y{lane}, %f_qv, %f_h{lane}, %f_y{lane};"));
-        }
-        body.push("add.u32 %r_i, %r_i, 1;".into());
-        body.push("bra L_P2;".into());
-        body.push("L_P2E:".into());
-
-        if req.has_skip {
-            for lane in 0..4u32 {
-                body.push(format!("fma.rn.f32 %f_y{lane}, %f_skip, %f_v{lane}, %f_y{lane};"));
-            }
-        }
-        match spec.io_dtype {
-            ReductionIoDType::F32 => {
-                body.push("mul.wide.u32 %rd_off, %r_j, 4;".into());
-                body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
-                emit_guarded_v4_store_f32(&mut body, "%rd_ptr", ["%f_y0", "%f_y1", "%f_y2", "%f_y3"], "ACT_OF");
-            }
-            ReductionIoDType::Bf16 => {
-                body.push("cvt.rn.bf16x2.f32 %r_pk0, %f_y1, %f_y0;".into());
-                body.push("cvt.rn.bf16x2.f32 %r_pk1, %f_y3, %f_y2;".into());
-                body.push("mul.wide.u32 %rd_off, %r_j, 2;".into());
-                body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
-                emit_guarded_v2_store_16(&mut body, "%rd_ptr", "%r_pk0", "%r_pk1", "ACT_OB");
-            }
-            ReductionIoDType::F16 => {
-                body.push("cvt.rn.f16x2.f32 %r_pk0, %f_y1, %f_y0;".into());
-                body.push("cvt.rn.f16x2.f32 %r_pk1, %f_y3, %f_y2;".into());
-                body.push("mul.wide.u32 %rd_off, %r_j, 2;".into());
-                body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
-                emit_guarded_v2_store_16(&mut body, "%rd_ptr", "%r_pk0", "%r_pk1", "ACT_OH");
-            }
-        }
-        body.push(format!("add.u32 %r_j, %r_j, {};", threads * 4));
-        body.push("bra L_COL;".into());
-    } else {
-        // Scalar fallback for non-multiple-of-4 `dv`.
-        body.push("mov.u32 %r_j, %r_tid;".into());
-        body.push("L_COL:".into());
-        body.push(format!("setp.ge.u32 %p_done, %r_j, {dv};"));
-        body.push(format!("@%p_done bra {col_done_lbl};"));
-        body.push(format!("mul.wide.u32 %rd_off, %r_j, {elem_bytes};"));
-        body.push("add.u64 %rd_ptr, %rd_vrow, %rd_off;".into());
-        emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
-
-        if req.delta_rule {
-            body.push("mov.f32 %f_vhat, 0f00000000;".into());
-            if is_pool || req.has_state_in {
-                if is_pool {
-                    body.push("@!%p_has_src bra L_P1E;".into());
-                }
-                body.push("mov.u32 %r_i, 0;".into());
-                body.push("L_P1:".into());
-                body.push(".pragma \"nounroll\";".into());
-                body.push(format!("setp.ge.u32 %p_idone, %r_i, {dk};"));
-                body.push("@%p_idone bra L_P1E;".into());
-                body.push(format!("mad.lo.u32 %r_idx, %r_i, {dv}, %r_j;"));
-                body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
-                body.push("add.u64 %rd_ptr, %rd_sin_h, %rd_off;".into());
-                body.push("ld.global.f32 %f_h, [%rd_ptr];".into());
-                body.push("shl.b32 %r_soff, %r_i, 2;".into());
-                if matches!(req.decay, DecayKind::PerKeyDim) {
-                    body.push("add.u32 %r_saddr, %r_g_base, %r_soff;".into());
-                    body.push("ld.shared.f32 %f_dec, [%r_saddr];".into());
-                    body.push("mul.f32 %f_h, %f_h, %f_dec;".into());
-                } else if matches!(req.decay, DecayKind::PerHead) {
-                    body.push("mul.f32 %f_h, %f_h, %f_g_head;".into());
-                }
-                body.push("add.u32 %r_saddr, %r_k_base, %r_soff;".into());
-                body.push("ld.shared.f32 %f_kv, [%r_saddr];".into());
-                body.push("fma.rn.f32 %f_vhat, %f_kv, %f_h, %f_vhat;".into());
-                body.push("add.u32 %r_i, %r_i, 1;".into());
-                body.push("bra L_P1;".into());
-                body.push("L_P1E:".into());
-            }
-            body.push("sub.f32 %f_dv, %f_v, %f_vhat;".into());
-            body.push("mul.f32 %f_dv, %f_dv, %f_beta;".into());
-        } else {
-            body.push("mov.f32 %f_dv, %f_v;".into());
-        }
-
-        body.push("mov.f32 %f_y, 0f00000000;".into());
-        body.push("mov.u32 %r_i, 0;".into());
-        body.push("L_P2:".into());
-        body.push(".pragma \"nounroll\";".into());
-        body.push(format!("setp.ge.u32 %p_idone, %r_i, {dk};"));
-        body.push("@%p_idone bra L_P2E;".into());
-        body.push("shl.b32 %r_soff, %r_i, 2;".into());
-        if is_pool || req.has_state_in || req.has_state_out {
-            body.push(format!("mad.lo.u32 %r_idx, %r_i, {dv}, %r_j;"));
-            body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
-        }
-        body.push("add.u32 %r_saddr, %r_k_base, %r_soff;".into());
-        body.push("ld.shared.f32 %f_kv, [%r_saddr];".into());
-        if is_pool {
-            body.push("mov.f32 %f_h, 0f00000000;".into());
-            body.push("@!%p_has_src bra L_P2_LD_DONE;".into());
-            body.push("add.u64 %rd_ptr, %rd_sin_h, %rd_off;".into());
-            body.push("ld.global.f32 %f_h, [%rd_ptr];".into());
-            if matches!(req.decay, DecayKind::PerKeyDim) {
-                body.push("add.u32 %r_saddr, %r_g_base, %r_soff;".into());
-                body.push("ld.shared.f32 %f_dec, [%r_saddr];".into());
-                body.push("mul.f32 %f_h, %f_h, %f_dec;".into());
-            } else if matches!(req.decay, DecayKind::PerHead) {
-                body.push("mul.f32 %f_h, %f_h, %f_g_head;".into());
-            }
-            body.push("L_P2_LD_DONE:".into());
-            body.push("fma.rn.f32 %f_h, %f_kv, %f_dv, %f_h;".into());
-        } else if req.has_state_in {
-            body.push("add.u64 %rd_ptr, %rd_sin_h, %rd_off;".into());
-            body.push("ld.global.f32 %f_h, [%rd_ptr];".into());
-            if matches!(req.decay, DecayKind::PerKeyDim) {
-                body.push("add.u32 %r_saddr, %r_g_base, %r_soff;".into());
-                body.push("ld.shared.f32 %f_dec, [%r_saddr];".into());
-                body.push("mul.f32 %f_h, %f_h, %f_dec;".into());
-            } else if matches!(req.decay, DecayKind::PerHead) {
-                body.push("mul.f32 %f_h, %f_h, %f_g_head;".into());
-            }
-            body.push("fma.rn.f32 %f_h, %f_kv, %f_dv, %f_h;".into());
-        } else {
-            body.push("mul.f32 %f_h, %f_kv, %f_dv;".into());
-        }
-        if is_pool {
-            body.push("@!%p_has_dst bra L_P2_ST_DONE;".into());
-            body.push("add.u64 %rd_ptr, %rd_sout_h, %rd_off;".into());
-            body.push("st.global.f32 [%rd_ptr], %f_h;".into());
-            body.push("L_P2_ST_DONE:".into());
-        } else if req.has_state_out {
-            body.push("add.u64 %rd_ptr, %rd_sout_h, %rd_off;".into());
-            body.push("st.global.f32 [%rd_ptr], %f_h;".into());
-        }
-        body.push("add.u32 %r_saddr, %r_q_base, %r_soff;".into());
-        body.push("ld.shared.f32 %f_qv, [%r_saddr];".into());
-        body.push("fma.rn.f32 %f_y, %f_qv, %f_h, %f_y;".into());
-        body.push("add.u32 %r_i, %r_i, 1;".into());
-        body.push("bra L_P2;".into());
-        body.push("L_P2E:".into());
-
-        if req.has_skip {
-            body.push("fma.rn.f32 %f_y, %f_skip, %f_v, %f_y;".into());
-        }
-        body.push(format!("mul.wide.u32 %rd_off, %r_j, {elem_bytes};"));
-        body.push("add.u64 %rd_ptr, %rd_orow, %rd_off;".into());
-        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_y", spec.io_dtype);
-        body.push(format!("add.u32 %r_j, %r_j, {threads};"));
-        body.push("bra L_COL;".into());
-    }
+    stripe.emit(&mut body, spec, is_pool, workers, col_done_lbl);
     if is_pool {
         body.push("L_BATCH_NEXT:".into());
         body.push("bar.sync 0;".into());
@@ -1094,23 +995,23 @@ fn emit_recurrence_step_core(
     }
     body.push("ret;".into());
 
-    let reg_decls = vec![
+    let mut reg_decls = vec![
         PtxRegDecl::named(
             PtxType::Pred,
             &[
                 "%p_oob", "%p_done", "%p_idone", "%p_sge0", "%p_slt", "%p_has_src", "%p_dge0",
                 "%p_dlt", "%p_has_dst", "%p_sdone", "%p_written", "%p_chk", "%p_eqs", "%p_cdone",
-                "%p_bdone", "%p_inact", "%p_alias", "%p_al",
+                "%p_bdone", "%p_inact", "%p_alias", "%p_al", "%p_column",
             ],
         ),
         PtxRegDecl::named(PtxType::B16, &["%h0"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
-        PtxRegDecl::named(PtxType::B32, &["%r_pk0", "%r_pk1"]),
+        PtxRegDecl::named(PtxType::B32, &["%r_pk0", "%b_shfl_in", "%b_shfl_out"]),
         PtxRegDecl::named(PtxType::S32, &["%s_src", "%s_dst", "%s_chk"]),
         PtxRegDecl::named(
             PtxType::U32,
             &[
-                "%r_BH", "%r_B", "%r_nslots", "%r_tid", "%r_bh", "%r_h", "%r_b", "%r_slot",
+                "%r_local", "%r_part", "%r_BH", "%r_B", "%r_nslots", "%r_tid", "%r_bh", "%r_h", "%r_b", "%r_slot",
                 "%r_cb", "%r_cp", "%r_sh_cp", "%r_src_u", "%r_dst_u", "%r_sh", "%r_dh",
                 "%r_smem_base", "%r_q_base", "%r_k_base", "%r_g_base", "%r_i", "%r_j", "%r_jc",
                 "%r_soff", "%r_saddr", "%r_idx", "%r_cvt", "%r_act", "%r_al",
@@ -1129,13 +1030,14 @@ fn emit_recurrence_step_core(
         PtxRegDecl::named(
             PtxType::F32,
             &[
-                "%f_g_head", "%f_tmp", "%f_beta", "%f_skip", "%f_qv", "%f_kv", "%f_v", "%f_v0",
-                "%f_v1", "%f_v2", "%f_v3", "%f_vhat", "%f_vh0", "%f_vh1", "%f_vh2", "%f_vh3",
-                "%f_h", "%f_h0", "%f_h1", "%f_h2", "%f_h3", "%f_dec", "%f_dv", "%f_dv0", "%f_dv1",
-                "%f_dv2", "%f_dv3", "%f_y", "%f_y0", "%f_y1", "%f_y2", "%f_y3",
+                "%f_g_head", "%f_tmp", "%f_beta", "%f_skip", "%f_qv", "%f_kv", "%f_v", "%f_vhat",
+                "%f_h", "%f_h0", "%f_h1", "%f_h2", "%f_h3", "%f_dec", "%f_dv", "%f_y", "%f_y0",
             ],
         ),
     ];
+    if stripe.registers > 0 {
+        reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_held", stripe.registers));
+    }
 
     finalize_planned_recurrence_kernel(
         Emitter::RecurrenceStep,
@@ -1178,7 +1080,6 @@ pub fn plan_recurrence_bwd_with_facts(
     }
     let plan = derive_recurrence_plan(spec.req, facts)?;
     let req = spec.req;
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let threads = plan.threads_per_block;
     let dk = req.key_dim;
     let dv = req.value_dim;
@@ -1197,7 +1098,7 @@ pub fn plan_recurrence_bwd_with_facts(
         if req.has_skip { "_skip" } else { "" },
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
-        arch,
+        spec.target_sm,
     );
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
@@ -2216,81 +2117,105 @@ fn emit_salted_bf16_to_uh0(body: &mut Vec<String>, state_f32: &str, key_f32: &st
 /// head's, which the first value head of each group writes (`%p_wqk`).
 type StagedStream = (&'static str, u32, &'static str, &'static str, bool);
 
-/// Copies a staged step's shared-memory state (`state_elems` elements of `state_eb` bytes, `dtype`) to global
-/// memory at `dst_reg`, the program's `threads` striding its elements, its labels prefixed `tag`.
-fn emit_staged_state_copy(
-    body: &mut Vec<String>,
-    tag: &str,
-    dst_reg: &str,
-    state_elems: u32,
-    state_eb: u32,
-    threads: u32,
-    dtype: ReductionIoDType,
-) {
-    body.push("mov.u32 %r_i, %r_tid;".into());
-    body.push(format!("L_{tag}_ST:"));
-    body.push(format!("setp.ge.u32 %p_done, %r_i, {state_elems};"));
-    body.push(format!("@%p_done bra L_{tag}_STE;"));
-    body.push(format!("mul.lo.u32 %r_soff, %r_i, {state_eb};"));
-    body.push("add.u32 %r_saddr, %r_st_base, %r_soff;".into());
-    body.push(format!("mul.wide.u32 %rd_off, %r_i, {state_eb};"));
-    body.push(format!("add.u64 %rd_ptr, {dst_reg}, %rd_off;"));
-    if matches!(dtype, ReductionIoDType::Bf16) {
-        body.push("ld.shared.u16 %uh0, [%r_saddr];".into());
-        body.push("st.global.u16 [%rd_ptr], %uh0;".into());
-    } else {
-        body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
-        body.push("st.global.f32 [%rd_ptr], %f_tmp;".into());
-    }
-    body.push(format!("add.u32 %r_i, %r_i, {threads};"));
-    body.push(format!("bra L_{tag}_ST;"));
-    body.push(format!("L_{tag}_STE:"));
+/// Movement of an unmodified state or history row. Both addresses and the
+/// row stride have the same alignment, derived from all participating widths.
+#[derive(Clone, Copy)]
+enum StageTransfer {
+    Load,
+    Store,
 }
 
-/// Copies a staged step's shared-memory conv history (`hist_len` rows of each of its `streams`, `[K-1, C]` of
-/// `total_conv_c` channels in `hist_eb`-byte entries, `shape`) to global memory at `dst_reg`, the program's
-/// `threads` striding each stream's channels, its labels prefixed `tag`.
-fn emit_staged_history_copy(
-    body: &mut Vec<String>,
-    tag: &str,
-    dst_reg: &str,
-    streams: &[StagedStream],
-    shape: (u32, u32, u32),
-    threads: u32,
-) {
-    let (hist_len, total_conv_c, hist_eb) = shape;
-    for &(stream, width, cbase_reg, held_smem_reg, is_qk) in streams {
-        if is_qk {
-            body.push(format!("@!%p_wqk bra L_{tag}H_SKIP_{stream};"));
+impl StageTransfer {
+    /// Check the start once for a foreign sliced buffer. All heads and
+    /// history rows then have the same alignment throughout this transfer.
+    fn aligned(
+        body: &mut Vec<String>, tag: &str, global: &str, bytes: u32, size: u32,
+        emit: impl Fn(&mut Vec<String>, &str, u32),
+    ) {
+        if bytes > size {
+            body.push(format!("cvt.u32.u64 %r_soff, {global};"));
+            body.push(format!("and.b32 %r_soff, %r_soff, {};", bytes - 1));
+            body.push("setp.ne.u32 %p_done, %r_soff, 0;".into());
+            body.push(format!("@%p_done bra L_{tag}_SLICE;"));
+            emit(body, tag, bytes);
+            body.push(format!("bra L_{tag}_DONE;"));
+            body.push(format!("L_{tag}_SLICE:"));
+            emit(body, &format!("{tag}_NAT"), size);
+            body.push(format!("L_{tag}_DONE:"));
+        } else {
+            emit(body, tag, size);
         }
-        for j in 0..hist_len {
-            body.push("mov.u32 %r_i, %r_tid;".into());
-            body.push(format!("L_{tag}H_{stream}_{j}:"));
-            body.push(format!("setp.ge.u32 %p_done, %r_i, {width};"));
-            body.push(format!("@%p_done bra L_{tag}HE_{stream}_{j};"));
-            body.push(format!("add.u32 %r_soff, %r_i, {};", j * width));
-            body.push(format!("mul.lo.u32 %r_soff, %r_soff, {hist_eb};"));
-            body.push(format!("add.u32 %r_saddr, {held_smem_reg}, %r_soff;"));
-            body.push(format!("add.u32 %r_hc, {cbase_reg}, %r_i;"));
-            if j > 0 {
-                body.push(format!("add.u32 %r_hc, %r_hc, {};", j * total_conv_c));
+    }
+
+    fn copy(self, body: &mut Vec<String>, bytes: u32) {
+        let (from, src, to, dst) = match self {
+            Self::Load => ("global", "%rd_ptr", "shared", "%r_saddr"),
+            Self::Store => ("shared", "%r_saddr", "global", "%rd_ptr"),
+        };
+        let (ty, data) = match bytes {
+            16 => ("v4.b32", "{%b_cp0, %b_cp1, %b_cp2, %b_cp3}"),
+            8 => ("v2.b32", "{%b_cp0, %b_cp1}"),
+            4 => ("b32", "%b_cp0"),
+            _ => ("u16", "%uh0"),
+        };
+        body.push(format!("ld.{from}.{ty} {data}, [{src}];"));
+        body.push(format!("st.{to}.{ty} [{dst}], {data};"));
+    }
+
+    fn state(self, body: &mut Vec<String>, tag: &str, global: &str, entries: u32, size: u32, threads: u32) {
+        let extent = entries * size;
+        let vector = 1 << extent.trailing_zeros().min(4);
+        Self::aligned(body, &format!("{tag}_ST"), global, vector, size, |body, tag, bytes| {
+            body.push(format!("mul.lo.u32 %r_i, %r_tid, {bytes};"));
+            body.push(format!("L_{tag}:"));
+            body.push(format!("setp.ge.u32 %p_done, %r_i, {extent};"));
+            body.push(format!("@%p_done bra L_{tag}_END;"));
+            body.push("add.u32 %r_saddr, %r_st_base, %r_i;".into());
+            body.push("cvt.u64.u32 %rd_off, %r_i;".into());
+            body.push(format!("add.u64 %rd_ptr, {global}, %rd_off;"));
+            self.copy(body, bytes);
+            body.push(format!("add.u32 %r_i, %r_i, {};", threads * bytes));
+            body.push(format!("bra L_{tag};"));
+            body.push(format!("L_{tag}_END:"));
+        });
+    }
+
+    fn history(
+        self, body: &mut Vec<String>, tag: &str, global: &str, streams: &[StagedStream],
+        (length, stride, size): (u32, u32, u32), threads: u32,
+    ) {
+        let whole = streams.iter().fold(stride, |all, stream| all | stream.1);
+        let vector = (1 << whole.trailing_zeros()).min(16 / size) * size;
+        Self::aligned(body, &format!("{tag}_HIST"), global, vector, size, |body, tag, bytes| {
+            let width = bytes / size;
+            for &(stream, columns, offset, shared, grouped) in streams {
+                let owner_only = grouped && matches!(self, Self::Store);
+                if owner_only {
+                    body.push(format!("@!%p_wqk bra L_{tag}H_SKIP_{stream};"));
+                }
+                for j in 0..length {
+                    body.push(format!("mul.lo.u32 %r_i, %r_tid, {width};"));
+                    body.push(format!("L_{tag}H_{stream}_{j}:"));
+                    body.push(format!("setp.ge.u32 %p_done, %r_i, {columns};"));
+                    body.push(format!("@%p_done bra L_{tag}HE_{stream}_{j};"));
+                    body.push(format!("mad.lo.u32 %r_soff, %r_i, {size}, {};", j * columns * size));
+                    body.push(format!("add.u32 %r_saddr, {shared}, %r_soff;"));
+                    body.push(format!("add.u32 %r_hc, {offset}, %r_i;"));
+                    if j > 0 {
+                        body.push(format!("add.u32 %r_hc, %r_hc, {};", j * stride));
+                    }
+                    body.push(format!("mul.wide.u32 %rd_off, %r_hc, {size};"));
+                    body.push(format!("add.u64 %rd_ptr, {global}, %rd_off;"));
+                    self.copy(body, bytes);
+                    body.push(format!("add.u32 %r_i, %r_i, {};", threads * width));
+                    body.push(format!("bra L_{tag}H_{stream}_{j};"));
+                    body.push(format!("L_{tag}HE_{stream}_{j}:"));
+                }
+                if owner_only {
+                    body.push(format!("L_{tag}H_SKIP_{stream}:"));
+                }
             }
-            body.push(format!("mul.wide.u32 %rd_off, %r_hc, {hist_eb};"));
-            body.push(format!("add.u64 %rd_ptr, {dst_reg}, %rd_off;"));
-            if hist_eb == 2 {
-                body.push("ld.shared.u16 %uh0, [%r_saddr];".into());
-                body.push("st.global.u16 [%rd_ptr], %uh0;".into());
-            } else {
-                body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
-                body.push("st.global.f32 [%rd_ptr], %f_tmp;".into());
-            }
-            body.push(format!("add.u32 %r_i, %r_i, {threads};"));
-            body.push(format!("bra L_{tag}H_{stream}_{j};"));
-            body.push(format!("L_{tag}HE_{stream}_{j}:"));
-        }
-        if is_qk {
-            body.push(format!("L_{tag}H_SKIP_{stream}:"));
-        }
+        });
     }
 }
 
@@ -2385,7 +2310,6 @@ fn plan_recurrence_step_staged_internal(
     let (plan, layout) = derive_staged_step_plan(req, state_eb, hist_eb, facts)?;
     let threads = plan.threads_per_block; // 128
     let warps = threads / 32; // 4
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let q_scale_bits = spec.q_scale_bits;
     let apply_q_scale = q_scale_bits != 1.0f32.to_bits();
     let norm_eps_bits = spec.norm_eps_bits;
@@ -2500,7 +2424,7 @@ fn plan_recurrence_step_staged_internal(
         kernel_name.push_str(&tag);
     }
     kernel_name.push('_');
-    kernel_name.push_str(arch);
+    kernel_name.push_str(&spec.target_sm.to_string());
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let st_mask = dtype_bit(io_to_buffer_dtype(spec.state_dtype));
@@ -3043,60 +2967,12 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     body.push("add.u64 %rd_sin_h, %rd_sin, %rd_s_off;".into());
     body.push(format!("mul.lo.u64 %rd_s_step, %rd_BH, {state_bytes_per_head};"));
 
-    body.push("mov.u32 %r_i, %r_tid;".into());
-    body.push("L_INIT_ST:".into());
-    body.push(format!("setp.ge.u32 %p_done, %r_i, {state_elems};"));
-    body.push("@%p_done bra L_INIT_STE;".into());
-    body.push(format!("mul.wide.u32 %rd_off, %r_i, {state_eb};"));
-    body.push("add.u64 %rd_ptr, %rd_sin_h, %rd_off;".into());
-    body.push(format!("mul.lo.u32 %r_soff, %r_i, {state_eb};"));
-    body.push("add.u32 %r_saddr, %r_st_base, %r_soff;".into());
-    if matches!(spec.state_dtype, ReductionIoDType::Bf16) {
-        body.push("ld.global.u16 %uh0, [%rd_ptr];".into());
-        body.push("st.shared.u16 [%r_saddr], %uh0;".into());
-    } else {
-        body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
-        body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
-    }
-    body.push(format!("add.u32 %r_i, %r_i, {threads};"));
-    body.push("bra L_INIT_ST;".into());
-    body.push("L_INIT_STE:".into());
-
+    StageTransfer::Load.state(&mut body, "INIT", "%rd_sin_h", state_elems, state_eb, threads);
     if has_conv {
         body.push(format!("mul.wide.u32 %rd_h_row, %r_row, {hist_row_stride_bytes};"));
         body.push("add.u64 %rd_hin_r, %rd_hin, %rd_h_row;".into());
         body.push(format!("mul.wide.u32 %rd_h_step, %r_B, {hist_row_stride_bytes};"));
-        for (tag, width, cbase_reg, smem_base_reg) in [
-            ("V", dv, "%r_vc_off", "%r_hv_base"),
-            ("Q", dk, "%r_qc_off", "%r_hq_base"),
-            ("K", dk, "%r_kc_off", "%r_hk_base"),
-        ] {
-            for j in 0..hist_len {
-                body.push("mov.u32 %r_i, %r_tid;".into());
-                body.push(format!("L_IH_{tag}_{j}:"));
-                body.push(format!("setp.ge.u32 %p_done, %r_i, {width};"));
-                body.push(format!("@%p_done bra L_IHE_{tag}_{j};"));
-                body.push(format!("add.u32 %r_c, {cbase_reg}, %r_i;"));
-                if j > 0 {
-                    body.push(format!("add.u32 %r_c, %r_c, {};", j * total_conv_c));
-                }
-                body.push(format!("mul.wide.u32 %rd_off, %r_c, {hist_eb};"));
-                body.push("add.u64 %rd_ptr, %rd_hin_r, %rd_off;".into());
-                body.push(format!("add.u32 %r_soff, %r_i, {};", j * width));
-                body.push(format!("mul.lo.u32 %r_soff, %r_soff, {hist_eb};"));
-                body.push(format!("add.u32 %r_saddr, {smem_base_reg}, %r_soff;"));
-                if hist_eb == 2 {
-                    body.push("ld.global.u16 %uh0, [%rd_ptr];".into());
-                    body.push("st.shared.u16 [%r_saddr], %uh0;".into());
-                } else {
-                    body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
-                    body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
-                }
-                body.push(format!("add.u32 %r_i, %r_i, {threads};"));
-                body.push(format!("bra L_IH_{tag}_{j};"));
-                body.push(format!("L_IHE_{tag}_{j}:"));
-            }
-        }
+        StageTransfer::Load.history(&mut body, "INIT", "%rd_hin_r", &streams, (hist_len, total_conv_c, hist_eb), threads);
     }
     body.push("bar.sync 0;".into());
 
@@ -3310,13 +3186,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             body.push(format!("bra L_L2S_{tag};"));
             body.push(format!("L_L2SE_{tag}:"));
             emit_block_reduce_f32(&mut body, "%f_sq", "%f_inv", ReduceOp::Sum, warps, 0, &format!("l2_{tag}"));
-            body.push(format!("add.f32 %f_inv, %f_inv, 0f{l2_eps:08x};"));
-            if req.accurate {
-                body.push("sqrt.rn.f32 %f_inv, %f_inv;".into());
-                body.push("div.rn.f32 %f_inv, 0f3f800000, %f_inv;".into());
-            } else {
-                body.push("rsqrt.approx.ftz.f32 %f_inv, %f_inv;".into());
-            }
+            emit_inverse_norm(&mut body, "%f_inv", l2_eps, req.accurate);
             if apply_scale && apply_q_scale {
                 body.push(format!("mul.f32 %f_inv, %f_inv, 0f{q_scale_bits:08x};"));
             }
@@ -3614,13 +3484,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         emit_block_reduce_f32(&mut body, "%f_sq", "%f_inv", ReduceOp::Sum, warps, 0, "gn_rms");
         let inv_dv_bits = (1.0f32 / (dv as f32)).to_bits();
         body.push(format!("mul.f32 %f_inv, %f_inv, 0f{inv_dv_bits:08x};"));
-        body.push(format!("add.f32 %f_inv, %f_inv, 0f{norm_eps_bits:08x};"));
-        if req.accurate {
-            body.push("sqrt.rn.f32 %f_inv, %f_inv;".into());
-            body.push("div.rn.f32 %f_inv, 0f3f800000, %f_inv;".into());
-        } else {
-            body.push("rsqrt.approx.ftz.f32 %f_inv, %f_inv;".into());
-        }
+        emit_inverse_norm(&mut body, "%f_inv", norm_eps_bits, req.accurate);
 
         body.push("mov.u32 %r_col, %r_tid;".into());
         body.push("L_GN2:".into());
@@ -3661,7 +3525,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         // 2e. INACTIVE TOKEN: preserve SMEM state & history untouched; emit zero output & copy unchanged state/history.
         body.push("L_IDLE:".into());
         if !spec.last_only {
-            emit_staged_state_copy(&mut body, "ID", "%rd_sout_t", state_elems, state_eb, threads, spec.state_dtype);
+            StageTransfer::Store.state(&mut body, "ID", "%rd_sout_t", state_elems, state_eb, threads);
         }
         if spec.has_output {
             body.push("mov.f32 %f_y0, 0f00000000;".into());
@@ -3677,7 +3541,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
             body.push("L_ID_OE:".into());
         }
         if has_conv && !spec.last_only {
-            emit_staged_history_copy(&mut body, "ID", "%rd_hout_t", &streams, (hist_len, total_conv_c, hist_eb), threads);
+            StageTransfer::Store.history(&mut body, "ID", "%rd_hout_t", &streams, (hist_len, total_conv_c, hist_eb), threads);
         }
     }
 
@@ -3691,10 +3555,10 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
     body.push("L_DONE:".into());
     if spec.last_only {
         body.push("add.u64 %rd_sout_t, %rd_sout, %rd_s_off;".into());
-        emit_staged_state_copy(&mut body, "FIN", "%rd_sout_t", state_elems, state_eb, threads, spec.state_dtype);
+        StageTransfer::Store.state(&mut body, "FIN", "%rd_sout_t", state_elems, state_eb, threads);
         if has_conv {
             body.push("add.u64 %rd_hout_t, %rd_hout, %rd_h_row;".into());
-            emit_staged_history_copy(&mut body, "FIN", "%rd_hout_t", &streams, (hist_len, total_conv_c, hist_eb), threads);
+            StageTransfer::Store.history(&mut body, "FIN", "%rd_hout_t", &streams, (hist_len, total_conv_c, hist_eb), threads);
         }
     }
 
@@ -3715,7 +3579,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(PtxType::B16, &["%h0"]),
-        PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]),
+        PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out", "%b_cp0", "%b_cp1", "%b_cp2", "%b_cp3"]),
         PtxRegDecl::named(
             PtxType::U32,
             &[

@@ -241,6 +241,8 @@ pub struct Gather {
 /// whole, as XLA has it and JAX promises; by the text of StableHLO, only its elements outside would be.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Scatter {
+    /// StableHLO's guarantee that no two updates write the same result element.
+    pub unique: bool,
     /// Where an element of a slice goes, along each dimension of the operand. Its place in the slices is `at`.
     pub to: Vec<Along>,
     /// The dimension of the slices that each dimension of the starts is. The numbers of one start lie along the one that
@@ -762,6 +764,9 @@ impl Builder {
         let outs: Vec<Shape> = results.iter().map(|value| self.values[*value].clone()).collect();
         let name = self.module.ops[op].name.clone();
         let found = self.op(op, &name, &ins, &outs)?;
+        // A shape query folds before partitioning: it measures the logical tensor, not a
+        // device's shard. Keeping a data edge here would keep that entire tensor alive.
+        let operands = if matches!(found, Op::Constant(_)) { Vec::new() } else { operands };
         let origin = self.origin(op);
         if origin != Origin::default() {
             self.origins.extend(results.iter().map(|value| (*value, origin.clone())));
@@ -1186,6 +1191,11 @@ impl Builder {
         }
         let number = ins.iter().chain(outs).all(|shape| shape.element.is_number());
         let found = match (short, ins, outs) {
+            ("get_dimension_size", [of], [out]) if *out == Shape::scalar(Element::S32) => {
+                let dim = self.dim(op, "dimension", of.dims.len())?;
+                let bytes = (of.dims[dim] as i32).to_le_bytes().to_vec();
+                Some(Op::Constant(Literal { bytes, splat: true }))
+            }
             ("constant", [], [out]) => {
                 let Attr::Dense(dense) = self.value(op, "value")? else {
                     return Ok(Op::Unknown(name.into()));
@@ -1223,7 +1233,7 @@ impl Builder {
                 (a == b && b == c && c == out).then_some(Op::Fma)
             }
             ("convert", [from], [to]) if number || from == to => (from.dims == to.dims).then_some(Op::Convert),
-            // Of a type whose values Rime has no arithmetic of, such as a float of four bits.
+            // Of a type whose values Rime has no arithmetic of, such as an exponent-only float.
             ("convert", [from], [to]) if from.dims == to.dims => {
                 return Ok(Op::Unknown(format!("{name} of {} into {}", from.element, to.element)));
             }
@@ -1280,7 +1290,7 @@ impl Builder {
             }
             ("gather", [from, starts], [to]) => self.gather(op, from, starts, to)?,
             ("scatter", [into, starts, updates], [to]) if into == to => {
-                let by = match (self.combines(op, 0), self.is_second(op)) {
+                let by = match (self.combiner(op, 0, true), self.is_second(op)) {
                     _ if into.count() == 0 || updates.count() == 0 => None,
                     (_, true) => None,
                     (Some(by), _) => Some(by),
@@ -1366,13 +1376,13 @@ impl Builder {
             }
             ("composite", _, _) => {
                 let function = self.function_of(op, "decomposition")?;
+                let name = self.text(op, "name")?;
                 let version = self.attr(op, "version").map_or(Ok(0), |_| self.integer(op, "version"))?;
-                Some(Op::Composite(Composite {
-                    name: self.text(op, "name")?,
-                    version: u32::try_from(version).or_else(|_| self.unfit(op, "version"))?,
-                    attrs: self.settings(op)?,
-                    function,
-                }))
+                let version = u32::try_from(version).or_else(|_| self.unfit(op, "version"))?;
+                match self.settings(op, &name)? {
+                    Some(attrs) => Some(Op::Composite(Composite { name, version, attrs, function })),
+                    None => Some(Op::Call { function }),
+                }
             }
             _ => return Ok(Op::Unknown(name.into())),
         };
@@ -1400,32 +1410,39 @@ impl Builder {
         Space::named(name).ok_or_else(|| Error::unimplemented(format!("memory of kind {name}")))
     }
 
-    fn settings(&self, op: OpId) -> Result<Vec<(String, Setting)>, Error> {
+    /// A foreign composite can have attributes outside the kernel ABI, e.g. the nested
+    /// dimension lists of chlo.ragged_dot. Its semantics are its decomposition, just as
+    /// when no kernel takes it. Never send a kernel a partial set of attributes.
+    fn settings(&self, op: OpId, composite: &str) -> Result<Option<Vec<(String, Setting)>>, Error> {
         let Some(attr) = self.attr(op, "composite_attributes") else {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         };
         let Attr::Dict(items) = &self.module.attrs[attr] else {
             return self.unfit(op, "composite_attributes");
         };
-        let setting = |(name, attr): &(String, AttrId)| {
+        let mut settings = Vec::new();
+        for (name, attr) in items {
+            if name == "mhlo.frontend_attributes" {
+                continue;
+            }
             let setting = match &self.module.attrs[*attr] {
                 Attr::Bool(val) => Setting::Bool(*val),
                 Attr::Integer { value, .. } => Setting::Integer(*value),
                 Attr::Float { ty, bits } => match self.float(*ty, *bits) {
                     Some(val) => Setting::Float(val),
+                    None if !composite.starts_with("rime.") => return Ok(None),
                     None => return self.unfit(op, name),
                 },
                 Attr::String(text) => Setting::Text(text.clone()),
                 _ => match self.listed(*attr) {
                     Some(items) => Setting::Integers(items),
+                    None if !composite.starts_with("rime.") => return Ok(None),
                     None => return self.unfit(op, name),
                 },
             };
-            Ok((name.clone(), setting))
-        };
-        // XLA's annotations of the call (`mhlo.frontend_attributes`), which JAX writes among the attributes of a
-        // composite of its own (`chlo.top_k`), say nothing of what it computes.
-        items.iter().filter(|(name, _)| name != "mhlo.frontend_attributes").map(setting).collect()
+            settings.push((name.clone(), setting));
+        }
+        Ok(Some(settings))
     }
 
     fn slice(&self, op: OpId, from: &Shape, to: &Shape) -> Result<Option<Op>, Error> {
@@ -1561,7 +1578,8 @@ impl Builder {
             to.push(Along { start, at, size });
         }
         fits &= outer.next().is_none() && inner.next().is_none();
-        Ok(fits.then_some(Op::Scatter(Scatter { to, starts: own, by })))
+        let unique = matches!(self.attr(op, "unique_indices").map(|id| &self.module.attrs[id]), Some(Attr::Bool(true)));
+        Ok(fits.then_some(Op::Scatter(Scatter { unique, to, starts: own, by })))
     }
 
     /// The product `op` is, of one type that its result's holds; where it says how to round its operands and sum their
@@ -1710,13 +1728,19 @@ impl Builder {
 
     /// The operation that combines two elements in body `nth` of `op`, in whatever order, if that is all it does.
     fn combines(&self, op: OpId, nth: usize) -> Option<Binary> {
-        let (one, _) = self.on_two(op, nth)?;
+        self.combiner(op, nth, false)
+    }
+
+    /// A scatter applies the operation to the old element first. Only a commutative
+    /// operation also works in the opposite order, or for an unordered reduction.
+    fn combiner(&self, op: OpId, nth: usize, ordered: bool) -> Option<Binary> {
+        let (one, in_order) = self.on_two(op, nth)?;
         let (by, _) = binary(self.module.ops[one].name.strip_prefix("stablehlo.")?)?;
         let commutes = matches!(
             by,
             Binary::Add | Binary::And | Binary::Maximum | Binary::Minimum | Binary::Multiply | Binary::Or | Binary::Xor
         );
-        commutes.then_some(by)
+        (commutes || (ordered && in_order)).then_some(by)
     }
 
     /// How body `nth` of `op` compares the first of two elements to the second, if that is all it does.
@@ -2489,11 +2513,11 @@ mod tests {
         assert!(with("tensor<?xf32>", "%r = \"stablehlo.negate\"(%a) : (tensor<?xf32>) -> tensor<?xf32>").is_err());
         // Floats that nothing is calculated with have an order all the same.
         for (order, unknown) in [("TOTALORDER", &[][..]), ("FLOAT", &["stablehlo.compare"][..])] {
-            let program = with("tensor<4xf4E2M1FN>", &format!(
+            let program = with("tensor<4xf8E3M4>", &format!(
                 "%c = \"stablehlo.compare\"(%a, %a) <{{comparison_direction = #stablehlo<comparison_direction LT>, \
                  compare_type = #stablehlo<comparison_type {order}>}}> : \
-                 (tensor<4xf4E2M1FN>, tensor<4xf4E2M1FN>) -> tensor<4xi1>\n \
-                 %r = \"stablehlo.select\"(%c, %a, %a) : (tensor<4xi1>, tensor<4xf4E2M1FN>, tensor<4xf4E2M1FN>) -> tensor<4xf4E2M1FN>"
+                 (tensor<4xf8E3M4>, tensor<4xf8E3M4>) -> tensor<4xi1>\n \
+                 %r = \"stablehlo.select\"(%c, %a, %a) : (tensor<4xi1>, tensor<4xf8E3M4>, tensor<4xf8E3M4>) -> tensor<4xf8E3M4>"
             ));
             assert_eq!(program.expect("a module").unknown(), unknown);
         }

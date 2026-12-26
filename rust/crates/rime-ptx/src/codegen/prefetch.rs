@@ -7,8 +7,6 @@
 //! - [`emit_producer`]: the loading half of the same on Hopper, where a warpgroup of its own loads.
 //! - [`emit_shared_ring`]: all threads load and multiply (`mma.sync`, or `cp.async` operands). The first
 //!   stages are loaded before the loop, and each step refills the stage it used.
-//! - [`emit_overlapped_ring`]: all threads copy, and each step has two dependent `tcgen05` products. The first
-//!   of the next step runs beside the second of this one.
 //!
 //! All loops keep the step in `%r_kidx`, its stage in `%r_stage` and the stage's address in `%r_sbase`;
 //! the kernel declares its registers through [`with_ring_registers`].
@@ -114,10 +112,16 @@ impl StepRing<'_> {
 
     /// Loads step `%r_ring_step`, if there is one, into the current stage.
     fn emit_load(&self, body: &mut Vec<String>, copies: Copies<'_>, load: EmitLoad<'_>, suffix: &str) {
-        body.push(format!("setp.lt.u32 %p_ring_skip, %r_ring_step, {};", self.steps));
         if matches!(copies, Copies::Tma { .. }) {
-            body.push("and.pred %p_ring_skip, %p_ring_skip, %p_t0;".into());
+            body.extend([
+                "mov.u32 %r_ring_next, %tid.x;".into(),
+                "setp.lt.u32 %p_ring_skip, %r_ring_next, 32;".into(),
+                format!("@!%p_ring_skip bra L_LOADED_{suffix};"),
+                "elect.sync _|%p_ring_skip, 0xffffffff;".into(),
+                format!("@!%p_ring_skip bra L_LOADED_{suffix};"),
+            ]);
         }
+        body.push(format!("setp.lt.u32 %p_ring_skip, %r_ring_step, {};", self.steps));
         body.push(format!("@!%p_ring_skip bra L_LOADED_{suffix};"));
         load(body, "%r_ring_step", suffix);
         body.push(format!("L_LOADED_{suffix}:"));
@@ -230,7 +234,8 @@ pub(crate) fn emit_split_ring(
     };
     body.push("setp.eq.u32 %p_ring_mma, %r_tid, 32;".into());
     if staging.is_empty() {
-        body.push("@%p_t0 bra L_LOADER;".into());
+        body.push("setp.lt.u32 %p_ring_skip, %r_tid, 32;".into());
+        body.push("@%p_ring_skip bra L_LOADER;".into());
         body.push("@%p_ring_mma bra L_MULTIPLIER;".into());
         body.push("bra L_RING_JOIN;".into());
     } else {
@@ -244,6 +249,10 @@ pub(crate) fn emit_split_ring(
     }
 
     body.push("L_LOADER:".into());
+    if staging.is_empty() {
+        body.push("elect.sync _|%p_ring_skip, 0xffffffff;".into());
+        body.push("@!%p_ring_skip bra L_RING_JOIN;".into());
+    }
     // The first lap waits for no product, and the second for the products of phase 0.
     start(body, 1);
     body.push("L_LOAD_LOOP:".into());
@@ -315,7 +324,12 @@ pub(crate) fn emit_producer(
     load: EmitIssue<'_>,
 ) -> Vec<Ring> {
     if staging.is_empty() {
-        body.push("@!%p_t0 bra L_PROD_EXIT;".into());
+        body.extend([
+            "setp.lt.u32 %p_wrap, %r_tid, 32;".into(),
+            "@!%p_wrap bra L_PROD_EXIT;".into(),
+            "elect.sync _|%p_wrap, 0xffffffff;".into(),
+            "@!%p_wrap bra L_PROD_EXIT;".into(),
+        ]);
         WsRing::start(body);
         return vec![ws.produce(body, ("PROD", "L_PROD_K", "L_PROD_EXIT"), Arrival::Transactions(bytes), load)];
     }
@@ -428,133 +442,6 @@ pub(crate) fn emit_shared_ring_walks(
         body.push(format!("{exit}:"));
         done(body);
     }
-}
-
-/// Registers with the addresses of the barriers an [`emit_overlapped_ring`]'s products complete. `%r_turn` holds the
-/// phase of both; it is 0 once they are initialized, and a kernel that runs the loop again leaves it alone.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct TurnBarriers<'a> {
-    pub(crate) scored: &'a str,
-    pub(crate) valued: &'a str,
-}
-
-/// What an [`emit_overlapped_ring`] does in a step.
-#[derive(Clone, Copy)]
-pub(crate) struct Turn<'e> {
-    /// Issues the first products of the stage at `%r_sbase`, in thread 0.
-    pub(crate) scores: &'e dyn Fn(&mut Vec<String>),
-    /// Reads what they left in tensor memory for step `%r_kidx`, in all threads, and writes to shared memory
-    /// what the second products read.
-    pub(crate) weigh: &'e dyn Fn(&mut Vec<String>),
-    /// Issues the second products of the stage at `%r_sbase`, in thread 0.
-    pub(crate) values: &'e dyn Fn(&mut Vec<String>),
-}
-
-/// Emits a step loop all threads run, with `cp.async` operands and two dependent `tcgen05` products a step.
-/// While the second products of a step run, its successor's first do, and the stages after that keep loading.
-/// That takes three stages, or one for each step; with fewer the products run one after the other. Bit `s`
-/// of register `live`, if given, is what `load` last found of stage `s`: whether it has anything to multiply. The
-/// loop leaves through `exit` with all products read.
-pub(crate) fn emit_overlapped_ring(
-    body: &mut Vec<String>,
-    ring: StepRing<'_>,
-    bars: TurnBarriers<'_>,
-    live: Option<&str>,
-    exit: &str,
-    load: EmitLoad<'_>,
-    turn: Turn<'_>,
-) {
-    let copies = Copies::CpAsync { tensor_cores: true };
-    let skip_idle = |body: &mut Vec<String>, stage: &str, to: &str| {
-        if let Some(live) = live {
-            body.push(format!("shr.u32 %r_ring_bar, {live}, {stage};"));
-            body.push("and.b32 %r_ring_bar, %r_ring_bar, 1;".into());
-            body.push("setp.ne.u32 %p_ring_live, %r_ring_bar, 0;".into());
-            body.push(format!("@!%p_ring_live bra {to};"));
-        }
-    };
-    let issue = |body: &mut Vec<String>, products: &dyn Fn(&mut Vec<String>), bar: &str, to: &str| {
-        body.push(format!("@!%p_t0 bra {to};"));
-        body.push("tcgen05.fence::after_thread_sync;".into());
-        products(body);
-        body.push(format!(
-            "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [{bar}];"
-        ));
-    };
-    if ring.stages == 1 || (ring.stages == 2 && ring.refills) {
-        let step = |body: &mut Vec<String>| {
-            skip_idle(body, "%r_stage", "L_TURNED");
-            issue(body, turn.scores, bars.scored, "L_SPIN_SCORED");
-            emit_spin(body, "L_SPIN_SCORED", bars.scored, "%r_turn");
-            body.push("tcgen05.fence::after_thread_sync;".into());
-            (turn.weigh)(body);
-            body.push("tcgen05.fence::before_thread_sync;".into());
-            emit_slot_release(body, true);
-            issue(body, turn.values, bars.valued, "L_SPIN_VALUED");
-            emit_spin(body, "L_SPIN_VALUED", bars.valued, "%r_turn");
-            body.push("xor.b32 %r_turn, %r_turn, 1;".into());
-            body.push("L_TURNED:".into());
-        };
-        emit_shared_ring(body, ring, copies, exit, load, &step, &|_| {});
-        return;
-    }
-    // Waits until `pending` or fewer of this thread's loads are on their way, and then for the block.
-    let arrive = |body: &mut Vec<String>, pending: u32| {
-        body.push(format!("cp.async.wait_group {};", pending_groups(pending)));
-        body.push("fence.proxy.async.shared::cta;".into());
-        body.push("bar.sync 0;".into());
-    };
-
-    ring.emit_prefill(body, copies, load);
-    arrive(body, ring.stages - 1);
-    ring.emit_stage(body, copies);
-    body.push(format!("setp.ge.u32 %p_kdone, %r_kidx, {};", ring.steps));
-    body.push("@%p_kdone bra L_K_LOOP;".into());
-    skip_idle(body, "%r_stage", "L_K_LOOP");
-    issue(body, turn.scores, bars.scored, "L_K_LOOP");
-
-    body.push("L_K_LOOP:".into());
-    body.push(format!("setp.ge.u32 %p_kdone, %r_kidx, {};", ring.steps));
-    body.push(format!("@%p_kdone bra {exit};"));
-    ring.emit_stage(body, copies);
-    skip_idle(body, "%r_stage", "L_VALUES_RUN");
-    emit_spin(body, "L_SPIN_SCORED", bars.scored, "%r_turn");
-    body.push("tcgen05.fence::after_thread_sync;".into());
-    (turn.weigh)(body);
-    body.push("tcgen05.fence::before_thread_sync;".into());
-    emit_slot_release(body, true);
-    issue(body, turn.values, bars.valued, "L_VALUES_RUN");
-    body.push("L_VALUES_RUN:".into());
-
-    // The scores of the next step, from the stage after this one.
-    arrive(body, ring.stages - 2);
-    body.push("add.u32 %r_ring_next, %r_kidx, 1;".into());
-    body.push(format!("setp.ge.u32 %p_kdone, %r_ring_next, {};", ring.steps));
-    body.push("@%p_kdone bra L_SCORES_RUN;".into());
-    body.push("add.u32 %r_ring_next, %r_stage, 1;".into());
-    body.push(format!("setp.eq.u32 %p_wrap, %r_ring_next, {};", ring.stages));
-    body.push("@%p_wrap mov.u32 %r_ring_next, 0;".into());
-    skip_idle(body, "%r_ring_next", "L_SCORES_RUN");
-    body.push(format!(
-        "mad.lo.u32 %r_sbase, %r_ring_next, {}, {};",
-        ring.stage_stride, ring.smem
-    ));
-    issue(body, turn.scores, bars.scored, "L_SCORES_RUN");
-    body.push("L_SCORES_RUN:".into());
-
-    ring.emit_stage(body, copies);
-    skip_idle(body, "%r_stage", "L_STAGE_READ");
-    emit_spin(body, "L_SPIN_VALUED", bars.valued, "%r_turn");
-    // The next step writes with ordinary stores what these products read.
-    body.push("fence.proxy.async.shared::cta;".into());
-    body.push("xor.b32 %r_turn, %r_turn, 1;".into());
-    body.push("L_STAGE_READ:".into());
-    ring.emit_refill(body, copies, load, "");
-    body.push("add.u32 %r_stage, %r_stage, 1;".into());
-    body.push(format!("setp.eq.u32 %p_wrap, %r_stage, {};", ring.stages));
-    body.push("@%p_wrap mov.u32 %r_stage, 0;".into());
-    body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
-    body.push("bra L_K_LOOP;".into());
 }
 
 /// `plan` for a kernel that runs one tile and exits, which never needs a second turn of tensor memory.
