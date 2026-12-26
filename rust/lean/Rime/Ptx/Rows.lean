@@ -690,57 +690,6 @@ private theorem sinkhorn_work_spec
   step as ⟨i5⟩
   step
 
-private theorem sinkhorn_ckpt_budget_body_spec
-    (iters base_smem per_ckpt_smem max_smem max_ctas : Std.U32)
-    (rounds best_c best_work : Std.U64) (best_avail c : Std.U32)
-    (hmax_le : max_ctas.val ≤ 16)
-    (hr_pos : 1 ≤ rounds.val) (hr_le : rounds.val ≤ U32.max)
-    (hpc_pos : 0 < per_ckpt_smem.val)
-    (hc_lo : 2 ≤ c.val) (hc_hi : c.val ≤ 17) :
-    (if c ≤ max_ctas then do
-       let cta_smem ← max_smem / c
-       if cta_smem < base_smem then ok (ControlFlow.done best_avail)
-       else do
-         let avail ← cta_smem - base_smem
-         let work ← codegen.rows.plan.sinkhorn_work iters rounds avail per_ckpt_smem
-         let c64 ← lift (UScalar.cast .U64 c)
-         let i1 ← codegen.rows.plan.sat_mul_u64 work best_c
-         let i2 ← codegen.rows.plan.sat_mul_u64 best_work c64
-         let (best_c1, best_work1, best_avail1) ←
-           if i1 ≤ i2 then ok (c64, work, avail) else ok (best_c, best_work, best_avail)
-         let c1 ← c + 1#u32
-         ok (ControlFlow.cont (best_c1, best_work1, best_avail1, c1))
-     else ok (ControlFlow.done best_avail)) ⦃ cf =>
-      match cf with
-      | .done _ => True
-      | .cont s' => (2 ≤ s'.2.2.2.val ∧ s'.2.2.2.val ≤ 17) ∧ 17 - s'.2.2.2.val < 17 - c.val ⦄ := by
-  by_cases hc : c ≤ max_ctas
-  · simp only [hc, ↓reduceIte]
-    have hc_le : c.val ≤ 16 := by have : c.val ≤ max_ctas.val := hc; omega
-    step as ⟨cta_smem, _⟩
-    by_cases hlt : cta_smem < base_smem
-    · simp only [hlt, ↓reduceIte, WP.spec_ok]
-    · simp only [hlt, ↓reduceIte]
-      have hbs_le : base_smem.val ≤ cta_smem.val := by scalar_tac
-      step as ⟨avail, _⟩
-      step as ⟨work⟩
-      simp only [lift, bind_ok]
-      step as ⟨i1⟩
-      step as ⟨i2⟩
-      have hpick :
-          (if i1 ≤ i2 then ok (UScalar.cast .U64 c, work, avail)
-           else ok (best_c, best_work, best_avail)) ⦃ _ => True ⦄ := by
-        split_ifs <;> simp only [WP.spec_ok]
-      apply WP.spec_bind hpick
-      rintro ⟨bc1, bw1, ba1⟩ _
-      dsimp only
-      have hc1_fit : c.val + (1#u32 : Std.U32).val ≤ U32.max := by
-        have h1 : (1#u32 : Std.U32).val = 1 := rfl
-        rw [U32.max_eq]; omega
-      step as ⟨c1, hc1⟩
-      exact ⟨⟨by omega, by omega⟩, by omega⟩
-  · simp only [hc, ↓reduceIte, WP.spec_ok]
-
 @[step]
 private theorem sinkhorn_ckpt_budget_loop0_spec
     (iters base_smem per_ckpt_smem max_smem max_ctas : Std.U32)
@@ -760,9 +709,32 @@ private theorem sinkhorn_ckpt_budget_loop0_spec
     simp only at hlo hhi
     dsimp only
     unfold codegen.rows.plan.sinkhorn_ckpt_budget_loop0.body
-    exact sinkhorn_ckpt_budget_body_spec
-      iters base_smem per_ckpt_smem max_smem max_ctas rounds bc bw ba c'
-      hmax_le hr_pos hr_le hpc_pos hlo hhi
+    by_cases hc : c' ≤ max_ctas
+    · simp only [hc, ↓reduceIte]
+      have hc_le : c'.val ≤ 16 := by have : c'.val ≤ max_ctas.val := hc; omega
+      step as ⟨cta_smem, _⟩
+      by_cases hlt : cta_smem < base_smem
+      · simp only [hlt, ↓reduceIte, WP.spec_ok]
+      · simp only [hlt, ↓reduceIte]
+        have hbs_le : base_smem.val ≤ cta_smem.val := by scalar_tac
+        step as ⟨avail, _⟩
+        step as ⟨work⟩
+        simp only [lift, bind_ok]
+        step as ⟨i1⟩
+        step as ⟨i2⟩
+        have hpick :
+            (if i1 ≤ i2 then ok (UScalar.cast .U64 c', work, avail)
+             else ok (bc, bw, ba)) ⦃ _ => True ⦄ := by
+          split_ifs <;> simp only [WP.spec_ok]
+        apply WP.spec_bind hpick
+        rintro ⟨bc1, bw1, ba1⟩ _
+        dsimp only
+        have hc1_fit : c'.val + (1#u32 : Std.U32).val ≤ U32.max := by
+          have h1 : (1#u32 : Std.U32).val = 1 := rfl
+          rw [U32.max_eq]; omega
+        step as ⟨c1, hc1⟩
+        exact ⟨⟨by omega, by omega⟩, by omega⟩
+    · simp only [hc, ↓reduceIte, WP.spec_ok]
   · exact ⟨hc_lo, hc_hi⟩
 
 @[step]
@@ -784,9 +756,32 @@ private theorem sinkhorn_ckpt_budget_loop1_spec
     simp only at hlo hhi
     dsimp only
     unfold codegen.rows.plan.sinkhorn_ckpt_budget_loop1.body
-    exact sinkhorn_ckpt_budget_body_spec
-      iters base_smem per_ckpt_smem max_smem max_ctas rounds bc bw ba c'
-      hmax_le hr_pos hr_le hpc_pos hlo hhi
+    by_cases hc : c' ≤ max_ctas
+    · simp only [hc, ↓reduceIte]
+      have hc_le : c'.val ≤ 16 := by have : c'.val ≤ max_ctas.val := hc; omega
+      step as ⟨cta_smem, _⟩
+      by_cases hlt : cta_smem < base_smem
+      · simp only [hlt, ↓reduceIte, WP.spec_ok]
+      · simp only [hlt, ↓reduceIte]
+        have hbs_le : base_smem.val ≤ cta_smem.val := by scalar_tac
+        step as ⟨avail, _⟩
+        step as ⟨work⟩
+        simp only [lift, bind_ok]
+        step as ⟨i1⟩
+        step as ⟨i2⟩
+        have hpick :
+            (if i1 ≤ i2 then ok (UScalar.cast .U64 c', work, avail)
+             else ok (bc, bw, ba)) ⦃ _ => True ⦄ := by
+          split_ifs <;> simp only [WP.spec_ok]
+        apply WP.spec_bind hpick
+        rintro ⟨bc1, bw1, ba1⟩ _
+        dsimp only
+        have hc1_fit : c'.val + (1#u32 : Std.U32).val ≤ U32.max := by
+          have h1 : (1#u32 : Std.U32).val = 1 := rfl
+          rw [U32.max_eq]; omega
+        step as ⟨c1, hc1⟩
+        exact ⟨⟨by omega, by omega⟩, by omega⟩
+    · simp only [hc, ↓reduceIte, WP.spec_ok]
   · exact ⟨hc_lo, hc_hi⟩
 
 @[step]
