@@ -7751,6 +7751,7 @@ mod tests {
                     io_dtype,
                     req: request(kind, 1, 1),
                     kv_head_major_pages: false,
+                    has_spans: false,
                 };
                 emitted("direct decode", emit_flash_decode_direct_ptx(decode(AttentionScheduleKind::DecodeDirect)));
                 emitted("split decode", emit_flash_decode_split_kv_ptx(decode(AttentionScheduleKind::DecodeSplitKv)));
@@ -7985,6 +7986,7 @@ mod tests {
                 io_dtype: ReductionIoDType::F16,
                 req: dec_req, // req.dtype is Bf16
                 kv_head_major_pages: false,
+                has_spans: false,
             })
             .unwrap_err(),
             AttentionPlanError::UnsupportedDTypeOnTarget.into()
@@ -8061,6 +8063,7 @@ mod tests {
                 io_dtype: ReductionIoDType::Bf16,
                 req: split_req,
                 kv_head_major_pages: false,
+                has_spans: false,
             })
             .unwrap();
             assert_eq!(split_k.smem_bytes, split_plan.smem_bytes);
@@ -8140,6 +8143,7 @@ mod tests {
             io_dtype: ReductionIoDType::Bf16,
             req: dec_req,
             kv_head_major_pages: false,
+            has_spans: false,
         })
         .unwrap()
         .module
@@ -8151,6 +8155,7 @@ mod tests {
             io_dtype: ReductionIoDType::Bf16,
             req: AttentionPlanRequest { mask: AttentionMask::Causal, ..dec_req },
             kv_head_major_pages: false,
+            has_spans: false,
         })
         .unwrap()
         .module
@@ -8162,6 +8167,7 @@ mod tests {
             io_dtype: ReductionIoDType::Bf16,
             req: AttentionPlanRequest { accurate: true, ..dec_req },
             kv_head_major_pages: false,
+            has_spans: false,
         })
         .unwrap()
         .module
@@ -8222,6 +8228,7 @@ mod tests {
                 ..big_qsa_req
             },
             kv_head_major_pages: false,
+            has_spans: false,
         })
         .unwrap();
         // Grid = (B*Hkv=65536, splits=1, Sq=8) -> large product lives on grid.x (<= 2^31 - 1).
@@ -8380,6 +8387,7 @@ mod tests {
             io_dtype: ReductionIoDType::Bf16,
             req: AttentionPlanRequest { accurate: false, softcap: true, ..dec_req },
             kv_head_major_pages: false,
+            has_spans: false,
         })
         .unwrap();
         assert!(!fast_dec.ptx_text.contains("div.rn.f32"), "fast default decode must avoid div.rn.f32");
@@ -8483,6 +8491,7 @@ mod tests {
             io_dtype: ReductionIoDType::F32,
             req: dec_req,
             kv_head_major_pages: false,
+            has_spans: false,
         })
         .unwrap();
         // The merge folds the heads' sinks after the parts.
@@ -9196,6 +9205,7 @@ mod tests {
             io_dtype: ReductionIoDType::Bf16,
             req: mla_req,
             kv_head_major_pages: false,
+            has_spans: false,
         })
         .unwrap();
         let mla_res = run_ptx_grid_3d(
@@ -9813,6 +9823,7 @@ mod tests {
                 io_dtype: ReductionIoDType::Bf16,
                 req,
                 kv_head_major_pages: false,
+                has_spans: false,
             })
             .unwrap();
             let k_hm_gen = emit_flash_decode_direct_ptx(FlashDecodeSpec {
@@ -9820,6 +9831,7 @@ mod tests {
                 io_dtype: ReductionIoDType::Bf16,
                 req,
                 kv_head_major_pages: true,
+                has_spans: false,
             })
             .unwrap();
             let run_one = |k: &GeneratedKernel, kv_k: &[f32], kv_v: &[f32]| {
@@ -9892,6 +9904,7 @@ mod tests {
                 split_grads: false,
             },
             kv_head_major_pages: true,
+            has_spans: false,
         }).is_err());
     }
 

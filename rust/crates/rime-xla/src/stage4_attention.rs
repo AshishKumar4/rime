@@ -112,6 +112,7 @@ pub struct Stage4AttentionPlan {
     pub value_dim: u32,
     pub page_size: u32,
     pub kv_head_major_pages: bool,
+    pub has_spans: bool,
     pub mask: AttentionMask,
     pub softcap: bool,
     pub has_sinks: bool,
@@ -184,6 +185,7 @@ impl Stage4AttentionPlan {
                     io_dtype: self.io_dtype,
                     req: plan_req,
                     kv_head_major_pages: self.kv_head_major_pages,
+                    has_spans: self.has_spans,
                 })
             }
             Stage4AttentionKind::DecodeMerge => Stage4AttentionSpec::DecodeMerge(DecodeMergeSpec {
@@ -204,6 +206,7 @@ impl Stage4AttentionPlan {
                     io_dtype: self.io_dtype,
                     req: plan_req,
                     kv_head_major_pages: self.kv_head_major_pages,
+                    has_spans: self.has_spans,
                 })
             }
             Stage4AttentionKind::QsaForward => Stage4AttentionSpec::QsaForward(QsaAttentionSpec {
@@ -273,6 +276,7 @@ impl Stage4AttentionPlan {
                     || self.head_dim != self.value_dim
                     || self.page_size != 0
                     || self.kv_head_major_pages
+                    || self.has_spans
                     || self.mask != AttentionMask::Full
                     || self.softcap
                     || self.has_sinks
@@ -325,7 +329,7 @@ impl Stage4AttentionPlan {
                 )
             }
             Stage4AttentionKind::QsaForward | Stage4AttentionKind::QsaBackward => {
-                if self.page_size != 0 || self.kv_head_major_pages || self.requested_splits != 0 {
+                if self.page_size != 0 || self.kv_head_major_pages || self.has_spans || self.requested_splits != 0 {
                     return Err(XlaError::Wire(
                         "QSA attention plan carries unsupported decode-only fields".into(),
                     ));
@@ -376,7 +380,7 @@ impl Stage4AttentionPlan {
         out.extend_from_slice(&self.max_smem_bytes.to_le_bytes());
         out.extend_from_slice(&self.sm_count.to_le_bytes());
         // A trailer of flags where any is set: bit 0 head-major pages (the one a v4 plan had), bits 1-2 the merge's sinks,
-        // bits 3-4 its carried state and bit 5 its gate, whose activation and scale follow.
+        // bits 3-4 its carried state, bit 5 its gate (whose activation and scale follow), and bit 6 decode 1-run spans.
         let sinks: u8 = match self.merge_sinks {
             None => 0,
             Some(Sinks::Head) => 1,
@@ -387,7 +391,11 @@ impl Stage4AttentionPlan {
             Some(Carried { values: false }) => 1,
             Some(Carried { values: true }) => 2,
         };
-        let trailer = u8::from(self.kv_head_major_pages) | (sinks << 1) | (carried << 3) | (u8::from(self.merge_gate.is_some()) << 5);
+        let trailer = u8::from(self.kv_head_major_pages)
+            | (sinks << 1)
+            | (carried << 3)
+            | (u8::from(self.merge_gate.is_some()) << 5)
+            | (u8::from(self.has_spans) << 6);
         if trailer != 0 {
             out.push(trailer);
         }
@@ -467,7 +475,8 @@ impl Stage4AttentionPlan {
         } else {
             None
         };
-        if trailer >> 6 != 0 {
+        let has_spans = trailer & 64 != 0;
+        if trailer >> 7 != 0 {
             return Err(XlaError::Wire(format!("unknown Stage4AttentionPlan trailer flags {trailer}")));
         }
         cur.finish()?;
@@ -484,6 +493,7 @@ impl Stage4AttentionPlan {
             value_dim,
             page_size,
             kv_head_major_pages,
+            has_spans,
             mask,
             softcap,
             has_sinks,
@@ -568,10 +578,20 @@ fn build_attention_plan(
             } else {
                 attrs.take_u32("seq_kv", 0)?
             };
-            // The vector kernels read Q, K, V and kv_lens by place, and the forward the rest (`decodes_on_forward`): a call
-            // whose values are its keys' or that states spans, or any other surface, is declined before its operands are read.
-            if attrs.take_bool("spans", false)? {
-                return Ok(Err(format!("{}: the vector decode kernels take no spans", req.composite_name)));
+            // Vector decode supports 1-run per-query spans (`span_start`, `span_end` immediately before `kv_lens`);
+            // multi-run spans, ids/bits, sources, and values-in-keys stay on the forward cache emitter.
+            let has_spans = attrs.take_bool("spans", false)?;
+            let span_runs = attrs.take_u32("runs", 1)?;
+            let span_ids = attrs.take_bool("ids", false)?;
+            let span_bits = attrs.take_bool("bits", false)?;
+            if !has_spans && (span_runs != 1 || span_ids || span_bits) {
+                return Ok(Err(format!("{}: runs/ids/bits require spans=true", req.composite_name)));
+            }
+            if has_spans && (span_runs != 1 || span_ids || span_bits) {
+                return Ok(Err(format!(
+                    "{}: the vector decode kernels take 1-run spans without ids or bits",
+                    req.composite_name
+                )));
             }
             if attrs.take_bool("sources", false)? {
                 return Ok(Err(format!("{}: the vector decode kernels take no sources", req.composite_name)));
@@ -582,11 +602,12 @@ fn build_attention_plan(
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
-            if req.operands.len() < 4 || (!results_optional && req.results.len() != 2) {
+            let kv_lens_at = 3 + 2 * usize::from(has_spans);
+            if req.operands.len() < kv_lens_at + 1 || (!results_optional && req.results.len() != 2) {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
                     detail: format!(
-                        "{} requires Q, K, V, kv_lens (plus optional page_table, sinks) and 2 results",
+                        "{} requires Q, K, V, [span_start, span_end,] kv_lens (plus optional page_table, sinks) and 2 results",
                         req.composite_name
                     ),
                 });
@@ -594,12 +615,13 @@ fn build_attention_plan(
             if req.operands[0].dims.len() != 4
                 || req.operands[1].dims.len() != 4
                 || req.operands[2].dims.len() != 4
-                || req.operands[3].dims.len() != 1
+                || (has_spans && (req.operands[3].dims.len() != 2 || req.operands[4].dims.len() != 2))
+                || req.operands[kv_lens_at].dims.len() != 1
             {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
                     detail: format!(
-                        "{} requires rank-4 Q/K/V and rank-1 kv_lens",
+                        "{} requires rank-4 Q/K/V, rank-2 spans (when spans=true), and rank-1 kv_lens",
                         req.composite_name
                     ),
                 });
@@ -614,10 +636,13 @@ fn build_attention_plan(
             let seq_kv_raw = if explicit_seq_kv > 0 {
                 u64::from(explicit_seq_kv)
             } else if page_size > 0 {
-                let Some(pt) = req.operands.get(4) else {
+                let pt_at = kv_lens_at + 1;
+                let Some(pt) = req.operands.get(pt_at) else {
                     return Err(XlaError::InvalidContract {
                         composite: req.composite_name.clone(),
-                        detail: "paged decode (page_size > 0) requires operand 4 page_table [B, max_pages]".into(),
+                        detail: format!(
+                            "paged decode (page_size > 0) requires operand {pt_at} page_table [B, max_pages]"
+                        ),
                     });
                 };
                 if pt.dims.len() != 2 {
@@ -677,6 +702,7 @@ fn build_attention_plan(
                 value_dim,
                 page_size,
                 kv_head_major_pages,
+                has_spans,
                 mask,
                 softcap,
                 has_sinks,
@@ -791,6 +817,7 @@ fn build_attention_plan(
                 value_dim: dv,
                 page_size: 0,
                 kv_head_major_pages: false,
+                has_spans: false,
                 mask: AttentionMask::Full,
                 softcap: false,
                 has_sinks: false,
@@ -889,6 +916,7 @@ fn build_attention_plan(
                 value_dim,
                 page_size: 0,
                 kv_head_major_pages: false,
+                has_spans: false,
                 mask,
                 softcap,
                 has_sinks,
@@ -1358,6 +1386,7 @@ mod tests {
                 value_dim: 64,
                 page_size: 0,
                 kv_head_major_pages: false,
+                has_spans: false,
                 mask: AttentionMask::Causal,
                 softcap: false,
                 has_sinks: false,
@@ -1376,13 +1405,14 @@ mod tests {
             }
             .to_plan_request(),
             kv_head_major_pages: false,
+            has_spans: false,
         };
         assert!(emit_flash_decode_split_kv_ptx_with_facts(bad_spec, b300_facts).is_err());
     }
 
     /// A decode the vector kernels take, of fp32 heads 640 wide whose packed queries leave no tile of keys room in 99 KiB
-    /// (sm_86): as given it is planned there; with spans or with values in its keys, operands the vector kernels do not
-    /// read by place, it is declined with the reason, not refused as malformed.
+    /// (sm_86): as given or with 1-run spans it is planned on the vector kernels; with multi-run spans (`runs=2`), `ids`,
+    /// or `values="key"`, it is declined with the reason, not refused as malformed.
     #[test]
     fn a_vector_decode_declines_spans_and_values_in_its_keys() {
         let request = |operands: Vec<TensorDesc>, surface: Vec<(String, AttrValue)>| RegionPlanRequest {
@@ -1406,9 +1436,24 @@ mod tests {
             other => panic!("{other:?}"),
         }
         let span = tensor(Dtype::S32, &[1, 1], false);
-        let spans = request(vec![q.clone(), k.clone(), v, span.clone(), span, lens.clone()], vec![("spans".into(), AttrValue::Bool(true))]);
+        let one_run_spans = request(
+            vec![q.clone(), k.clone(), v.clone(), span.clone(), span.clone(), lens.clone()],
+            vec![("spans".into(), AttrValue::Bool(true))],
+        );
+        match plan_region(&one_run_spans) {
+            Ok(PlanOutcome::Accepted(plan)) => {
+                let dec = Stage4AttentionPlan::decode(&plan.backend_config).expect("1-run spans on vector decode");
+                assert!(dec.has_spans);
+            }
+            other => panic!("1-run spans: {other:?}"),
+        }
+        let multi_run_span = tensor(Dtype::S32, &[1, 1, 2], false);
+        let multi_runs = request(
+            vec![q.clone(), k.clone(), v, multi_run_span.clone(), multi_run_span, lens.clone()],
+            vec![("spans".into(), AttrValue::Bool(true)), ("runs".into(), AttrValue::I64(2))],
+        );
         let in_key = request(vec![q, k, lens], vec![("values".into(), AttrValue::Str("key".into()))]);
-        for (what, call) in [("spans", spans), ("values in the keys", in_key)] {
+        for (what, call) in [("multi-run spans", multi_runs), ("values in the keys", in_key)] {
             match plan_region(&call) {
                 Ok(PlanOutcome::Declined(reason)) => assert!(!reason.is_empty(), "{what}"),
                 other => panic!("{what}: {other:?}"),
@@ -1902,5 +1947,144 @@ mod tests {
         let mut bad_split_sinks = highest_split_req;
         bad_split_sinks.attrs.push(("sinks".into(), AttrValue::Str("head".into())));
         assert!(matches!(plan_region(&bad_split_sinks).unwrap(), PlanOutcome::Declined(_)));
+    }
+
+    /// Underfilled BF16 decode (`seq_q * gqa_ratio < 4`, e.g. `B=2, Sq=1, Hq=4, Hkv=2`) routes to FP32-accumulating
+    /// vector decode (`RXA4`) across `D ∈ {64, 256}`, with/without head-major pages, 1-run `spans`, `softcap`, and
+    /// `sinks="head"`, while explicit `requested_block_kv` and unsupported surfaces preserve `RXF4`.
+    #[test]
+    fn underfilled_bf16_paged_and_windowed_decode_routes_to_vector_rxa4() {
+        let a10 = target(8, 6, false, 101_376, 72);
+        let laid = |t: &TensorDesc| tensor(t.dtype, &t.dims, true);
+        for d in [64u64, 256u64] {
+            for paged in [false, true] {
+                for has_spans in [false, true] {
+                    for softcap in [false, true] {
+                        for has_sinks in [false, true] {
+                            let mut operands = vec![
+                                tensor(Dtype::Bf16, &[2, 1, 4, d], false),
+                                if paged {
+                                    tensor(Dtype::Bf16, &[2, 4, 16, d], false)
+                                } else {
+                                    tensor(Dtype::Bf16, &[2, 32, 2, d], false)
+                                },
+                                if paged {
+                                    tensor(Dtype::Bf16, &[2, 4, 16, d], false)
+                                } else {
+                                    tensor(Dtype::Bf16, &[2, 32, 2, d], false)
+                                },
+                            ];
+                            if has_spans {
+                                operands.push(tensor(Dtype::S32, &[2, 1], false));
+                                operands.push(tensor(Dtype::S32, &[2, 1], false));
+                            }
+                            operands.push(tensor(Dtype::S32, &[2], false));
+                            if paged {
+                                operands.push(tensor(Dtype::S32, &[2, 2], false));
+                            }
+                            if has_sinks {
+                                operands.push(tensor(Dtype::F32, &[4], false));
+                            }
+                            let mut attrs = vec![
+                                ("mask".into(), AttrValue::Str("full".into())),
+                                ("scale".into(), AttrValue::F64(1.0 / (d as f64).sqrt())),
+                                ("accurate".into(), AttrValue::Bool(false)),
+                                ("uses_pdl".into(), AttrValue::Bool(false)),
+                            ];
+                            if paged {
+                                attrs.push(("page_size".into(), AttrValue::I64(16)));
+                                attrs.push(("kv_head_major_pages".into(), AttrValue::Bool(true)));
+                            }
+                            if has_spans {
+                                attrs.push(("spans".into(), AttrValue::Bool(true)));
+                            }
+                            if softcap {
+                                attrs.push(("softcap".into(), AttrValue::Bool(true)));
+                                attrs.push(("softcap_val".into(), AttrValue::F64(0.5)));
+                            }
+                            if has_sinks {
+                                attrs.push(("sinks".into(), AttrValue::Str("head".into())));
+                            }
+                            let req = RegionPlanRequest {
+                                composite_name: COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
+                                composite_version: 1,
+                                target: a10,
+                                operands,
+                                results: vec![
+                                    tensor(Dtype::Bf16, &[2, 1, 4, d], false),
+                                    tensor(Dtype::F32, &[2, 4, 1], false),
+                                ],
+                                attrs,
+                                has_inplace_accumulator: false,
+                            };
+                            let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
+                                panic!("expected vector plan for d={d} paged={paged} spans={has_spans} cap={softcap} sinks={has_sinks}");
+                            };
+                            assert_eq!(&plan.backend_config[..4], MAGIC_STAGE4_ATTENTION_PLAN);
+                            let decoded = Stage4AttentionPlan::decode(&plan.backend_config).unwrap();
+                            assert_eq!(decoded.has_spans, has_spans);
+                            assert_eq!(decoded.kv_head_major_pages, paged);
+                            assert_eq!(decoded.has_sinks, has_sinks);
+                            assert_eq!(decoded.softcap, softcap);
+                            assert_eq!(decoded.encode().unwrap(), plan.backend_config);
+
+                            // Trace-time output dims (empty results) agree with full plan.
+                            let mut trace_req = req.clone();
+                            trace_req.results.clear();
+                            assert!(crate::plan::plan_composite_output_dims(&trace_req).unwrap().is_some());
+
+                            // Compile the representative full-featured case (D=256 paged+spans+softcap+sinks).
+                            if d == 256 && paged && has_spans && softcap && has_sinks {
+                                let compiled = compile_kernel(&CompileKernelRequest {
+                                    backend_config: plan.backend_config,
+                                    target: a10,
+                                    operands: req.operands.iter().map(laid).collect(),
+                                    results: req.results.iter().map(laid).collect(),
+                                    output_aliases: plan.output_aliases,
+                                    ptxas_path: None,
+                                    scratch_dir: None,
+                                })
+                                .unwrap();
+                                assert_eq!(compiled.launches.len(), 1);
+                                assert!(compiled.launches[0].tma_descriptors.is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Explicit `requested_block_kv > 0` preserves native `RXF4` tensor-core selection.
+        let explicit_tc = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
+            composite_version: 1,
+            target: a10,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 1, 4, 256], false),
+                tensor(Dtype::Bf16, &[2, 4, 16, 256], false),
+                tensor(Dtype::Bf16, &[2, 4, 16, 256], false),
+                tensor(Dtype::S32, &[2, 1], false),
+                tensor(Dtype::S32, &[2, 1], false),
+                tensor(Dtype::S32, &[2], false),
+                tensor(Dtype::S32, &[2, 2], false),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[2, 1, 4, 256], false),
+                tensor(Dtype::F32, &[2, 4, 1], false),
+            ],
+            attrs: vec![
+                ("mask".into(), AttrValue::Str("full".into())),
+                ("scale".into(), AttrValue::F64(0.0625)),
+                ("page_size".into(), AttrValue::I64(16)),
+                ("kv_head_major_pages".into(), AttrValue::Bool(true)),
+                ("spans".into(), AttrValue::Bool(true)),
+                ("requested_block_kv".into(), AttrValue::I64(32)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(tc_plan) = plan_region(&explicit_tc).unwrap() else {
+            panic!("explicit requested_block_kv must still plan on RXF4");
+        };
+        assert_eq!(&tc_plan.backend_config[..4], crate::stage4_families::MAGIC_STAGE4_FAMILIES_PLAN);
     }
 }
