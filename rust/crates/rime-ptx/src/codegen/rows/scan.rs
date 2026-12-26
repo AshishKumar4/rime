@@ -13,8 +13,8 @@ use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, Pt
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::{
-    ChunkedPrefixScanSpec, PrefixScanOp, RowLaunchPlan, RowSpecError, TopKMaskSpec,
-    validate_chunked_prefix_scan_spec, validate_top_k_mask_spec,
+    ChunkedPrefixScanSpec, PrefixScanOp, RowCacheTier, RowLaunchPlan, RowSpecError, TopKMaskSpec,
+    derive_row_warps, validate_chunked_prefix_scan_spec, validate_top_k_mask_spec,
 };
 use crate::codegen::rows::primitives::{
     PlannedRowKernel, emit_branch_unless_vector_aligned, emit_f32_order_key_u32,
@@ -148,7 +148,7 @@ pub fn emit_top_k_mask_ptx_with_facts(
     if !spec.emit_indices && !spec.emit_values {
         return emit_top_k_mask_radix_ptx(spec, facts, plan, planned);
     }
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
+    let arch = spec.target_sm;
     let eb = spec.io_dtype.element_bytes();
     let threads = plan.threads_per_block;
     let warps = plan.warps_per_block;
@@ -510,7 +510,7 @@ fn emit_top_k_mask_radix_ptx(
     plan: RowLaunchPlan,
     planned: PlannedRowKernel,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
+    let arch = spec.target_sm;
     let eb = spec.io_dtype.element_bytes();
     let threads = plan.threads_per_block;
     let warps = plan.warps_per_block;
@@ -822,84 +822,79 @@ pub fn emit_chunked_prefix_scan_ptx(
 fn plan_chunked_prefix_scan_inner(
     spec: ChunkedPrefixScanSpec,
     facts: NvidiaTargetFacts,
+    channels_last: bool,
 ) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
-    let plan = validate_chunked_prefix_scan_spec(spec, facts)?;
+    let plan = if channels_last {
+        // Each lane owns its entire carry. No allocation or budget is
+        // needed for cross-warp totals. plan_row_kernel checks PDL.
+        let warps = derive_row_warps(0, false, spec.threads_per_block, facts)?;
+        let threads = warps * 32;
+        RowLaunchPlan {
+            threads_per_block: threads,
+            warps_per_block: warps,
+            vec_elems: 1,
+            reduce_scratch_bytes: 0,
+            stage_smem_bytes: 0,
+            total_smem_bytes: 0,
+            min_cta_per_sm: if 2 * threads <= facts.resident_threads { 2 } else { 1 },
+            cache_tier: RowCacheTier::Streaming,
+        }
+    } else {
+        validate_chunked_prefix_scan_spec(spec, facts)?
+    };
     let threads = plan.threads_per_block;
     let tile_elems = threads * 4;
-    let is_affine = matches!(spec.op, PrefixScanOp::Affine);
-
-    let f32_mask = dtype_bit(BufferDType::F32);
-    let d_any = DimConstraint::AnyPos;
-    let eq_r = DimConstraint::EqArgDim { arg: 0, dim: 0 };
-    let eq_t = DimConstraint::EqArgDim { arg: 0, dim: 1 };
-    let tiles_dim = DimConstraint::CeilDivArgDim { arg: 0, dim: 1, div: tile_elems as u16 };
-
+    let affine = matches!(spec.op, PrefixScanOp::Affine);
+    let rank = if channels_last { 3 } else { 2 };
     let mut params = Vec::new();
     let mut arg_specs = Vec::new();
     let mut ret_specs = Vec::new();
     let mut param_roles = Vec::new();
     let mut scalar_rules = Vec::new();
 
-    if is_affine {
-        params.push(PtxParam { name: "p_a".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [d_any, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
-    }
-    params.push(PtxParam { name: "p_b".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-    arg_specs.push(FormalBufferSpec {
-        dtype_mask: f32_mask,
-        rank: Some(2),
-        dims: if is_affine { [eq_r, eq_t, d_any, d_any, d_any] } else { [d_any, d_any, d_any, d_any, d_any] },
-        same_dtype_as_arg: None,
-    });
-    scalar_rules.push(ScalarParamRule::Any);
-
-    if spec.has_carry_in {
-        if is_affine {
-            params.push(PtxParam { name: "p_carry_a".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-            arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_r, tiles_dim, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
+    for (output, tiles, used, names) in [
+        (false, false, true, ["p_a", "p_b"]),
+        (false, true, spec.has_carry_in, ["p_carry_a", "p_carry_b"]),
+        (true, false, true, ["p_out_a", "p_out_b"]),
+        (true, true, spec.emit_chunk_totals, ["p_tot_a", "p_tot_b"]),
+    ] {
+        if !used {
+            continue;
+        }
+        for name in &names[usize::from(!affine)..] {
+            let mut dims = [DimConstraint::AnyPos; 5];
+            if !arg_specs.is_empty() {
+                for dim in 0..rank {
+                    dims[usize::from(dim)] = DimConstraint::EqArgDim { arg: 0, dim };
+                }
+                if tiles {
+                    dims[1] = DimConstraint::CeilDivArgDim { arg: 0, dim: 1, div: tile_elems as u16 };
+                }
+            }
+            let buffer = FormalBufferSpec {
+                dtype_mask: dtype_bit(BufferDType::F32),
+                rank: Some(rank),
+                dims,
+                same_dtype_as_arg: None,
+            };
+            params.push(PtxParam { name: (*name).into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            if output {
+                param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
+                ret_specs.push(buffer);
+            } else {
+                param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+                arg_specs.push(buffer);
+            }
             scalar_rules.push(ScalarParamRule::Any);
         }
-        params.push(PtxParam { name: "p_carry_b".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_r, tiles_dim, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
     }
-
-    if is_affine {
-        params.push(PtxParam { name: "p_out_a".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
-        ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_r, eq_t, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
+    let sizes = ["p_rows", "p_len", "p_channels"];
+    for dim in u8::from(channels_last)..rank {
+        let name = sizes[usize::from(dim)];
+        params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+        param_roles.push(FormalParamRole::ScalarU32);
+        scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim });
     }
-    params.push(PtxParam { name: "p_out_b".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
-    ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_r, eq_t, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-    scalar_rules.push(ScalarParamRule::Any);
-
-    if spec.emit_chunk_totals {
-        if is_affine {
-            params.push(PtxParam { name: "p_tot_a".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
-            ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_r, tiles_dim, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-            scalar_rules.push(ScalarParamRule::Any);
-        }
-        params.push(PtxParam { name: "p_tot_b".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(ret_specs.len() as u8));
-        ret_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_r, tiles_dim, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
-    }
-
-    params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    params.push(PtxParam { name: "p_len".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
-    scalar_rules.extend([
-        ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
-        ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
-    ]);
 
     let formal_abi = FormalKernelAbi {
         param_roles,
@@ -920,7 +915,11 @@ fn plan_chunked_prefix_scan_inner(
                 mul: 1,
                 max: 65_535,
             },
-            GridDimRule::Fixed(1),
+            if channels_last {
+                GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 2, div: threads, mul: 1, max: 65_535 }
+            } else {
+                GridDimRule::Fixed(1)
+            },
         ],
         smem_bytes: plan.total_smem_bytes,
         subbyte_fp4: false,
@@ -946,16 +945,200 @@ pub fn plan_chunked_prefix_scan_with_facts(
     spec: ChunkedPrefixScanSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedRowKernel, RowSpecError> {
-    plan_chunked_prefix_scan_inner(spec, facts).map(|(_, planned)| planned)
+    plan_chunked_prefix_scan_inner(spec, facts, false).map(|(_, planned)| planned)
 }
 
-/// Emits hierarchical chunked prefix scan kernel using caller-supplied hardware facts.
+/// A scan along the middle axis of [rows, sequence, channels]. Each lane
+/// carries one channel, with no shared-memory exchange between channels.
+pub fn plan_channel_prefix_scan(
+    spec: ChunkedPrefixScanSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    plan_chunked_prefix_scan_inner(spec, facts, true).map(|(_, planned)| planned)
+}
+
+fn scan_identity(op: PrefixScanOp) -> (&'static str, &'static str) {
+    let value = match op {
+        PrefixScanOp::Add | PrefixScanOp::Affine => "0f00000000",
+        PrefixScanOp::Mul => "0f3f800000",
+        PrefixScanOp::LogSumExp => "0fff800000",
+    };
+    ("0f3f800000", value)
+}
+
+/// Scan the middle axis directly. A warp reads adjacent channels from
+/// each token, with several token loads in flight before it advances
+/// its local carries. The tile boundaries are those of the row scan.
+pub fn emit_channel_prefix_scan(
+    spec: ChunkedPrefixScanSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let (plan, planned) = plan_chunked_prefix_scan_inner(spec, facts, true)?;
+    let threads = plan.threads_per_block;
+    let tile = threads * 4;
+    let affine = spec.op == PrefixScanOp::Affine;
+    let fields = if affine { &["a", "b"][..] } else { &["b"][..] };
+    let (id_a, id_b) = scan_identity(spec.op);
+    let mut body = Vec::new();
+    if spec.uses_pdl {
+        body.push("griddepcontrol.wait;".into());
+    }
+    let mut pointers = Vec::new();
+    for field in fields {
+        for (role, used) in [("", true), ("out_", true), ("carry_", spec.has_carry_in), ("tot_", spec.emit_chunk_totals)] {
+            if used {
+                let ptr = format!("%rd_{role}{field}");
+                body.push(format!("ld.param.u64 {ptr}, [p_{role}{field}];"));
+                body.push(format!("cvta.to.global.u64 {ptr}, {ptr};"));
+                pointers.push(ptr);
+            }
+        }
+    }
+    body.extend([
+        "ld.param.u32 %r_len, [p_len];".into(),
+        "ld.param.u32 %r_channels, [p_channels];".into(),
+        "mov.u32 %r_row, %ctaid.x;".into(),
+        "mov.u32 %r_gy, %nctaid.y;".into(),
+        "mov.u32 %r_c, %ctaid.z;".into(),
+        "mov.u32 %r_stride, %nctaid.z;".into(),
+        "mov.u32 %r_tid, %tid.x;".into(),
+        format!("mad.lo.u32 %r_c, %r_c, {threads}, %r_tid;"),
+        format!("mul.lo.u32 %r_stride, %r_stride, {threads};"),
+        "sub.u32 %r_ntiles, %r_len, 1;".into(),
+        format!("div.u32 %r_ntiles, %r_ntiles, {tile};"),
+        "add.u32 %r_ntiles, %r_ntiles, 1;".into(),
+        "setp.ge.u32 %p_done, %r_c, %r_channels;".into(),
+        "@%p_done bra L_exit;".into(),
+        "mul.wide.u32 %rd_row, %r_row, %r_len;".into(),
+        "mul.wide.u32 %rd_tot, %r_row, %r_ntiles;".into(),
+        "cvt.u64.u32 %rd_step, %r_channels;".into(),
+        "shl.b64 %rd_step, %rd_step, 2;".into(),
+        "L_CHANNEL:".into(),
+        "cvt.u64.u32 %rd_c, %r_c;".into(),
+        "shl.b64 %rd_c, %rd_c, 2;".into(),
+        "mov.u32 %r_tile, %ctaid.y;".into(),
+        "L_TILE:".into(),
+        format!("mul.lo.u32 %r_first, %r_tile, {tile};"),
+        "sub.u32 %r_count, %r_len, %r_first;".into(),
+        format!("min.u32 %r_count, %r_count, {tile};"),
+    ]);
+    if spec.has_carry_in || spec.emit_chunk_totals {
+        body.push("cvt.u64.u32 %rd_index, %r_tile;".into());
+        body.push("add.u64 %rd_index, %rd_tot, %rd_index;".into());
+        body.push("mad.lo.u64 %rd_slot, %rd_index, %rd_step, %rd_c;".into());
+    }
+    for field in fields {
+        if spec.has_carry_in {
+            body.push(format!("add.u64 %rd_ptr, %rd_carry_{field}, %rd_slot;"));
+            body.push(format!("ld.global.f32 %f_carry_{field}, [%rd_ptr];"));
+        } else {
+            let id = if *field == "a" { id_a } else { id_b };
+            body.push(format!("mov.f32 %f_carry_{field}, {id};"));
+        }
+    }
+    if spec.reverse {
+        body.push("sub.u32 %r_first, %r_len, %r_first;".into());
+        body.push("sub.u32 %r_first, %r_first, 1;".into());
+    }
+    body.push("cvt.u64.u32 %rd_index, %r_first;".into());
+    body.push("add.u64 %rd_index, %rd_row, %rd_index;".into());
+    body.push("mad.lo.u64 %rd_pos, %rd_index, %rd_step, %rd_c;".into());
+    body.push("L_TOKENS:".into());
+    let advance = if spec.reverse { "sub" } else { "add" };
+    const LOADS: u32 = 8;
+    for i in 0..LOADS {
+        body.push(format!("setp.gt.u32 %p_in{i}, %r_count, {i};"));
+        body.push(format!("mov.u64 %rd_at{i}, %rd_pos;"));
+        for field in fields {
+            body.push(format!("add.u64 %rd_ptr, %rd_{field}, %rd_pos;"));
+            body.push(format!("@%p_in{i} ld.global.f32 %f_{field}{i}, [%rd_ptr];"));
+        }
+        body.push(format!("{advance}.u64 %rd_pos, %rd_pos, %rd_step;"));
+    }
+    for i in 0..LOADS {
+        body.push(format!("@!%p_in{i} bra L_TOTAL;"));
+        let store = |body: &mut Vec<String>| {
+            for field in fields {
+                body.push(format!("add.u64 %rd_ptr, %rd_out_{field}, %rd_at{i};"));
+                body.push(format!("st.global.f32 [%rd_ptr], %f_carry_{field};"));
+            }
+        };
+        if spec.exclusive {
+            store(&mut body);
+        }
+        emit_scan_combine(
+            &mut body, spec.op, ("%f_carry_a", "%f_carry_b"), (&format!("%f_a{i}"), &format!("%f_b{i}")), ("%f_carry_a", "%f_carry_b"),
+        );
+        if !spec.exclusive {
+            store(&mut body);
+        }
+    }
+    body.push(format!("sub.u32 %r_count, %r_count, {LOADS};"));
+    body.push("setp.ne.u32 %p_done, %r_count, 0;".into());
+    body.push("@%p_done bra L_TOKENS;".into());
+    body.push("L_TOTAL:".into());
+    if spec.emit_chunk_totals {
+        for field in fields {
+            body.push(format!("add.u64 %rd_ptr, %rd_tot_{field}, %rd_slot;"));
+            body.push(format!("st.global.f32 [%rd_ptr], %f_carry_{field};"));
+        }
+    }
+    body.extend([
+        "add.u32 %r_tile, %r_tile, %r_gy;".into(),
+        "setp.lt.u32 %p_done, %r_tile, %r_ntiles;".into(),
+        "@%p_done bra L_TILE;".into(),
+        "sub.u32 %r_count, %r_channels, %r_c;".into(),
+        "add.u32 %r_c, %r_c, %r_stride;".into(),
+        "setp.gt.u32 %p_done, %r_count, %r_stride;".into(),
+        "@%p_done bra L_CHANNEL;".into(),
+        "L_exit:".into(),
+    ]);
+    if spec.uses_pdl {
+        body.push("bar.sync 0;".into());
+        body.push("griddepcontrol.launch_dependents;".into());
+    }
+    body.push("ret;".into());
+    let regs = vec![
+        PtxRegDecl::Named { ty: PtxType::U64, names: pointers },
+        PtxRegDecl::named(PtxType::U32, &[
+            "%r_len", "%r_channels", "%r_row", "%r_c", "%r_stride", "%r_tid", "%r_tile", "%r_gy", "%r_first",
+            "%r_ntiles", "%r_count",
+        ]),
+        PtxRegDecl::named(PtxType::U64, &[
+            "%rd_row", "%rd_tot", "%rd_step", "%rd_c", "%rd_index", "%rd_slot", "%rd_ptr", "%rd_pos",
+        ]),
+        PtxRegDecl::named(PtxType::F32, &["%f_carry_a", "%f_carry_b", "%f_mx", "%f_mn", "%f_df", "%f_nb"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_done", "%p_ninf"]),
+        PtxRegDecl::bank(PtxType::U64, "%rd_at", LOADS),
+        PtxRegDecl::bank(PtxType::Pred, "%p_in", LOADS),
+        PtxRegDecl::bank(PtxType::F32, "%f_a", LOADS),
+        PtxRegDecl::bank(PtxType::F32, "%f_b", LOADS),
+    ];
+    let symbol = scan_symbol(spec, tile, "_channels");
+    finalize_planned_row_kernel(Emitter::PrefixScan, facts, planned, symbol, None, regs, body)
+}
+
+fn scan_symbol(spec: ChunkedPrefixScanSpec, tile: u32, layout: &str) -> String {
+    format!(
+        "rime_rows_scan_{}_{}_{}_t{tile}{layout}{}_{}",
+        spec.op.tag(),
+        if spec.exclusive { "excl" } else { "incl" },
+        if spec.reverse { "rev" } else { "fwd" },
+        [
+            if spec.emit_chunk_totals { "_tot" } else { "" },
+            if spec.has_carry_in { "_cin" } else { "" },
+            if spec.uses_pdl { "_pdl" } else { "" },
+        ].concat(),
+        spec.target_sm,
+    )
+}
+
+/// Emit a hierarchical row scan using the target's hardware facts.
 pub fn emit_chunked_prefix_scan_ptx_with_facts(
     spec: ChunkedPrefixScanSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-    let (plan, planned) = plan_chunked_prefix_scan_inner(spec, facts)?;
-    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
+    let (plan, planned) = plan_chunked_prefix_scan_inner(spec, facts, false)?;
     let threads = plan.threads_per_block;
     let warps = plan.warps_per_block;
     let tile_elems = threads * 4;
@@ -963,24 +1146,8 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
     let wa_off = plan.reduce_scratch_bytes;
     let wb_off = wa_off + warps * 4;
 
-    let (id_a, id_b) = match spec.op {
-        PrefixScanOp::Add => ("0f3f800000", "0f00000000"),
-        PrefixScanOp::Mul => ("0f3f800000", "0f3f800000"),
-        PrefixScanOp::LogSumExp => ("0f3f800000", "0fff800000"),
-        PrefixScanOp::Affine => ("0f3f800000", "0f00000000"),
-    };
-
-    let kernel_name = format!(
-        "rime_rows_scan_{}_{}_{}_t{}{}{}{}_{}",
-        spec.op.tag(),
-        if spec.exclusive { "excl" } else { "incl" },
-        if spec.reverse { "rev" } else { "fwd" },
-        tile_elems,
-        if spec.emit_chunk_totals { "_tot" } else { "" },
-        if spec.has_carry_in { "_cin" } else { "" },
-        if spec.uses_pdl { "_pdl" } else { "" },
-        arch,
-    );
+    let (id_a, id_b) = scan_identity(spec.op);
+    let kernel_name = scan_symbol(spec, tile_elems, "");
 
     let mut body = Vec::with_capacity(320);
     body.push("// Stage 4 hierarchical 2-level chunked prefix scan (4x coarsened, warp shfl.up)".into());
@@ -1338,4 +1505,62 @@ pub fn emit_chunked_prefix_scan_ptx_with_facts(
         reg_decls,
         body,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::machine::launch::{ParamVal, f32_bytes, read_f32s, run_ptx_grid_3d};
+    use rime_facts::TargetSm;
+
+    #[test]
+    fn channel_scans_keep_each_tiles_carry_across_resets_and_partial_warps() {
+        let sm = TargetSm::Sm86;
+        let facts = NvidiaTargetFacts { max_smem_bytes: 128, ..NvidiaTargetFacts::for_sm(sm).unwrap() };
+        let (rows, len, channels) = (2usize, 137usize, 35usize);
+        let tile = 128usize;
+        let tiles = len.div_ceil(tile);
+        let n = rows * len * channels;
+        let slots = rows * tiles * channels;
+        let a: Vec<_> = (0..n).map(|i| if i % 47 == 0 { 0.0 } else { 1.0 }).collect();
+        let b: Vec<_> = (0..n).map(|i| (i % 13) as f32 - 6.0).collect();
+        let ca = vec![1.0; slots];
+        let cb: Vec<_> = (0..slots).map(|i| i as f32).collect();
+        for (reverse, exclusive) in [(false, false), (true, true)] {
+            let kernel = emit_channel_prefix_scan(ChunkedPrefixScanSpec {
+                target_sm: sm, op: PrefixScanOp::Affine, exclusive, reverse,
+                emit_chunk_totals: true, has_carry_in: true, uses_pdl: false, threads_per_block: 32,
+            }, facts).unwrap();
+            // On the reverse pass let one block walk both grid strides.
+            let grid = if reverse { [rows as u32, 1, 1] } else { [rows as u32, tiles as u32, channels.div_ceil(32) as u32] };
+            let actual = run_ptx_grid_3d(
+                &kernel.ptx_text, grid,
+                kernel.threads_per_block, kernel.smem_bytes,
+                &[
+                    ("p_a", ParamVal::Buf(0)), ("p_b", ParamVal::Buf(1)),
+                    ("p_carry_a", ParamVal::Buf(2)), ("p_carry_b", ParamVal::Buf(3)),
+                    ("p_out_a", ParamVal::Buf(4)), ("p_out_b", ParamVal::Buf(5)),
+                    ("p_tot_a", ParamVal::Buf(6)), ("p_tot_b", ParamVal::Buf(7)),
+                    ("p_len", ParamVal::U32(len as u32)), ("p_channels", ParamVal::U32(channels as u32)),
+                ],
+                vec![
+                    f32_bytes(&a), f32_bytes(&b), f32_bytes(&ca), f32_bytes(&cb),
+                    vec![0xff; n * 4], vec![0xff; n * 4], vec![0xff; slots * 4], vec![0xff; slots * 4],
+                ],
+            );
+            let [oa, ob, ta, tb] = [4, 5, 6, 7].map(|i| read_f32s(&actual.buffers[i]));
+            for s in 0..slots {
+                let (r, t, col) = (s / channels / tiles, s / channels % tiles, s % channels);
+                let mut carry = (ca[s], cb[s]);
+                for k in t * tile..((t + 1) * tile).min(len) {
+                    let token = if reverse { len - 1 - k } else { k };
+                    let i = (r * len + token) * channels + col;
+                    let prior = carry;
+                    carry = (carry.0 * a[i], a[i] * carry.1 + b[i]);
+                    assert_eq!((oa[i], ob[i]), if exclusive { prior } else { carry });
+                }
+                assert_eq!((ta[s], tb[s]), carry);
+            }
+        }
+    }
 }
