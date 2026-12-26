@@ -1175,6 +1175,39 @@ mod tests {
             Kpb::ScalarU32(256),
         ];
         // Both packed U8[128,128] and native F4E2M1Fn[128,256] must require sfa/sfb [*, 16].
+        let a = buf2(Bt::F4E2M1Fn, 128, 256);
+        let scales = buf2(Bt::U8, 128, 16);
+        let measured = crate::codegen::floor::Evidence::of(
+            &k, &[a, a, scales, scales], &[buf2(Bt::Bf16, 128, 128)], &[],
+        ).unwrap();
+        let macs = u64::from(plan.tile_m) * u64::from(plan.tile_n) * 256
+            * u64::from(grid[0]) * u64::from(grid[1]);
+        assert_eq!(measured.work.macs.get(&4), Some(&macs));
+        let limits = rime_facts::bounds::SkuBounds::for_sku("b200").unwrap();
+        let cap = limits.tensor_macs_4.as_ref().unwrap().capacity;
+        let active = rime_facts::bounds::Capacity { instances: measured.shape.ctas.into(), ..cap };
+        assert!(measured.bound.terms.iter().any(|term| matches!(term.demand,
+            rime_facts::bounds::Demand::Rate(cap, n) if cap == active && n == u128::from(macs)
+        )));
+        // The same product in two narrower tiles. Check both possible
+        // selections against the launch prices and the rival's floor.
+        let narrow = GemmPlanRequest { requested_tile_n: 64, ..req };
+        let other = Stage4GemmSpec { req: narrow, ..spec };
+        let tiled = plan_stage4_gemm_with_facts(other, facts).unwrap().launch_plan.unwrap();
+        let alternate = crate::codegen::floor::Evidence::of(
+            &emit_stage4_gemm_ptx(other).unwrap(), &[a, a, scales, scales], &[buf2(Bt::Bf16, 128, 128)], &[],
+        ).unwrap();
+        let price = |request, launch| {
+            let secs = crate::codegen::cost::gemm_plan_seconds(request, launch, &facts, GemmReads::NONE).unwrap().unwrap();
+            (secs * limits.clock_mhz as f64 * 1e6).ceil() as u128
+        };
+        let choices = [(&measured, price(&req, &plan)), (&alternate, price(&narrow, &tiled))];
+        let floors = choices.map(|(e, _)| e.bound.cycles().unwrap());
+        let [first, second] = [0, 1].map(|i| choices[i].1.max(floors[i]));
+        let best = usize::from(second < first);
+        let choice = crate::codegen::floor::certify_choice(&choices, best).unwrap();
+        assert_eq!((choice.lower, choice.price), (floors[0].min(floors[1]), first.min(second)));
+        assert!(crate::codegen::floor::certify_choice(&choices, 1 - best).is_err());
         for (in_dt, in_k) in [(Bt::U8, 128u64), (Bt::F4E2M1Fn, 256u64)] {
             validate_stage4_launch_against_abi(
                 &k.formal_abi,

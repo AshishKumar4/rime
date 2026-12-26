@@ -1339,4 +1339,59 @@ theorem accepted_bound (p : Program) (plan plan' : Plan) (hfit : Fits p)
     exact h1.mp rfl
   exact WP.spec_mono (check_spec p plan hfit) fun _ hr hok => (hr.mp hok).bound_least hvalid
 
+/-- A physical byte touched through a view lies in the arena that owns its
+root. This also applies to a loop's entire child arena at its parent offset. -/
+theorem Valid.physical {p : Program} {plan : Plan} (h : Valid p plan)
+    {a n l base off len byte : ℕ} (ha : Held p a n l) (inside : off + len ≤ n)
+    (lo : base + offset plan a + off ≤ byte) (hi : byte < base + offset plan a + off + len) :
+    base ≤ byte ∧ byte < base + plan.bytes.val := by
+  have := (h.placed _ _ _ ha).2
+  omega
+
+/-- Both the ordinary and collective arena are independently checked. With
+disjoint base allocations their views share no physical byte, even if their
+offsets coincide. The two bounds add, including nested turn reservations. -/
+theorem accepted_arenas (p q : Program) (plan net : Plan) (hp : Fits p) (hq : Fits q)
+    (okNet : check.check q net = ok (.Ok ())) :
+    check.check p plan ⦃ r => r = .Ok () →
+      (∀ a b m l n k base addr i j u v byte,
+        Held p a m l → Held q b n k → ¬ Share (base, plan.bytes.val) (addr, net.bytes.val) →
+        i + u ≤ m → j + v ≤ n →
+        base + offset plan a + i ≤ byte → byte < base + offset plan a + i + u →
+        addr + offset net b + j ≤ byte → byte < addr + offset net b + j + v → False) ∧
+      ∀ x y, Valid p x → Valid q y →
+        plan.bound.bytes.val + net.bound.bytes.val ≤ x.bytes.val + y.bytes.val ⦄ := by
+  have other := check_spec q net hq
+  rw [okNet, WP.spec_ok] at other
+  have hn := other.mp rfl
+  refine WP.spec_mono (check_spec p plan hp) ?_
+  intro r hr hok
+  have h := hr.mp hok
+  constructor
+  · intro a b m l n k base addr i j u v byte ha hb apart ia ib al ah bl bh
+    have ra := h.physical ha ia al ah
+    have rb := hn.physical hb ib bl bh
+    apply apart
+    unfold Share
+    dsimp
+    omega
+  · intro x y hx hy
+    exact Nat.add_le_add (h.bound_least hx) (hn.bound_least hy)
+
+/-- Physical overlap of two views of distinct arena slots implies overlap
+of their roots. The checker therefore orders all uses, even at nonzero
+offsets from the allocation's actual address. -/
+theorem accepted_views (p : Program) (plan : Plan) (hf : Fits p) :
+    check.check p plan ⦃ r => r = .Ok () → ∀ t s, Respects t (Waits plan) s →
+      ∀ a b m l n k base i j u v,
+      a ≠ b → Held p a m l → Held p b n k → i + u ≤ m → j + v ≤ n →
+      Share (base + offset plan a + i, u) (base + offset plan b + j, v) →
+      (∀ x y, Uses p a x → Uses p b y → s x + t.done x ≤ s y) ∨
+      ∀ x y, Uses p a x → Uses p b y → s y + t.done y ≤ s x ⦄ := by
+  refine WP.spec_mono (check_spec p plan hf) ?_
+  intro r hr hok t s hs a b m l n k base i j u v ne ha hb ia ib overlap
+  apply (hr.mp hok).undisturbed hs ne ha hb
+  simp only [Share] at overlap ⊢
+  omega
+
 end Rime.Graph

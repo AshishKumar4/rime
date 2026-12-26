@@ -2,7 +2,7 @@
 //!
 //! When a plain `rime.row_norm_fwd` composite's normalized output `y` feeds exclusively fusible
 //! consumers (`Op::Dot`, plain `rime.gemm`, plain `rime.grouped_gmm`, or forward `rime.gated_read`,
-//! optionally through dtype-preserving `Reshape`/`Bitcast` views), splits `rime.row_norm_fwd` into
+//! optionally through dtype-preserving `Reshape`/`Bitcast`/identity `Convert` views), splits `rime.row_norm_fwd` into
 //! a `stats_only` producer (`emit_msq = true`, keeping `msq` semantics and tuple arity unchanged so
 //! every replacement stays independently sound) and absorbs `x * rsqrt(msq) * scale` directly into
 //! each consumer's prologue hook:
@@ -80,6 +80,8 @@ struct NormConsumer {
     kind: ConsumerKind,
 }
 
+pub type GroupAdmitFn<'a> = dyn Fn(&[Replacement], &Replacement, &[NodeId]) -> bool + 'a;
+
 /// Splits eligible whole `rime.row_norm_fwd` composites whose `y` output is fully absorbed by
 /// downstream GEMM / grouped-GEMM / `gated_read` consumers.
 pub fn split_row_norms(
@@ -88,7 +90,7 @@ pub fn split_row_norms(
     target: NvidiaTargetFacts,
     options: &RewriteOptions,
     admit_single: &dyn Fn(&Replacement) -> bool,
-    admit_group: &dyn Fn(&[Replacement], &Replacement) -> bool,
+    admit_group: &GroupAdmitFn<'_>,
     claimed: &mut HashSet<NodeId>,
 ) -> Vec<Replacement> {
     let mut out = Vec::new();
@@ -105,15 +107,18 @@ pub fn split_row_norms(
         let Some(norm) = match_splittable_row_norm(graph, index, node.id, attrs) else {
             continue;
         };
-        let Some((dependents, norm_rep)) =
+        let Some((dependents, norm_rep, view_nodes)) =
             try_split_row_norm(graph, index, target, options, admit_single, claimed, &norm)
         else {
             continue;
         };
-        if !admit_group(&dependents, &norm_rep) {
+        if !admit_group(&dependents, &norm_rep, &view_nodes) {
             continue;
         }
         for &nid in &norm_rep.replaced_nodes {
+            claimed.insert(nid);
+        }
+        for &nid in &view_nodes {
             claimed.insert(nid);
         }
         for rep in &dependents {
@@ -355,7 +360,7 @@ fn try_split_row_norm(
     admit_single: &dyn Fn(&Replacement) -> bool,
     claimed: &HashSet<NodeId>,
     norm: &SplittableRowNorm,
-) -> Option<(Vec<Replacement>, Replacement)> {
+) -> Option<(Vec<Replacement>, Replacement, Vec<NodeId>)> {
     // 1. Collect the entire view tree hanging off `val_y` and verify every leaf consumer is
     //    absorbable (no external/non-fusible users, no escaping view).
     let mut view_nodes: Vec<NodeId> = Vec::new();
@@ -375,11 +380,13 @@ fn try_split_row_norm(
                 return None;
             }
             let u = graph.node(uid);
-            let is_view = (matches!(u.op, Op::Reshape)
-                || (matches!(u.op, Op::Bitcast)
-                    && u.results.len() == 1
-                    && graph.value_shape(u.results[0]).dtype == graph.value_shape(v).dtype))
-                && u.results.len() == 1;
+            let is_view = u.results.len() == 1
+                && (matches!(u.op, Op::Reshape)
+                    || (matches!(u.op, Op::Bitcast)
+                        && graph.value_shape(u.results[0]).dtype == graph.value_shape(v).dtype)
+                    || (matches!(u.op, Op::Convert)
+                        && u.operands.len() == 1
+                        && graph.value_shape(u.results[0]).dtype == graph.value_shape(v).dtype));
             if is_view {
                 let res = u.results[0];
                 if index.is_graph_output(res) {
@@ -708,14 +715,13 @@ fn try_split_row_norm(
         ));
     }
 
-    let mut norm_replaced = Vec::with_capacity(1 + view_nodes.len());
-    norm_replaced.push(norm.node_id);
-    norm_replaced.extend(view_nodes);
-    norm_replaced.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
-
+    // Keep `norm_rep.replaced_nodes` to `[norm.node_id]` alone: intermediate views (including
+    // identity `reduce-precision` / `Convert` ops carrying `checkpoint_name` frontend attributes)
+    // become dead once `dependents` rewrite every consumer, and are retired via `admit_group`
+    // without tripping per-region frontend-attribute matching in XLA's rewriter.
     let norm_rep = Replacement {
         anchor: norm.node_id,
-        replaced_nodes: norm_replaced,
+        replaced_nodes: vec![norm.node_id],
         composite_name: "rime.row_norm_fwd".to_owned(),
         attrs: norm_attrs,
         operands: norm_operands,
@@ -725,7 +731,7 @@ fn try_split_row_norm(
         hardware_flops: 0.0,
     };
 
-    Some((dependents, norm_rep))
+    Some((dependents, norm_rep, view_nodes))
 }
 
 fn match_forward_gated_read(

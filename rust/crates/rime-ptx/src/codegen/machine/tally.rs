@@ -30,6 +30,8 @@ pub struct EmittedWork {
     pub tma_bytes: u64,
     /// Multiply-adds by the bits of an input element.
     pub macs: BTreeMap<u32, u64>,
+    /// Of the 4-bit multiply-adds, those issued at depth 96.
+    pub macs_4_k96: u64,
     /// The 32-byte sectors a plain global load is the first of the launch to read.
     pub load_sectors: u64,
     /// The most sectors of plain global loads one CTA has in flight: over its warps, the most each issued that it had
@@ -200,8 +202,11 @@ impl Tally {
         self.work.staged_bytes += bytes;
     }
 
-    pub(crate) fn products(&mut self, bits: u32, macs: u64) {
+    pub(crate) fn products(&mut self, bits: u32, k: u32, macs: u64) {
         *self.work.macs.entry(bits).or_default() += macs;
+        if (bits, k) == (4, 96) {
+            self.work.macs_4_k96 += macs;
+        }
     }
 
     /// A TMA box of the map of parameter `param` at `coords`: loaded (`Global::Copy`), stored

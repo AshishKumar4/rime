@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use cuda_core::{Context, DriverError, Event, IntoResult, RawDeviceBuffer, sys};
-use rime_graph::{Access, AccessKind, Memory, Plan, PlanError, Program, Schedule};
+use rime_graph::placement::Placement;
+use rime_graph::{Access, Memory, Plan, PlanError, Program, Schedule, Violation};
 use rime_ptx::codegen::abi::CertifiedLaunch;
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
@@ -291,86 +292,44 @@ impl StepPlan {
             .map(|(op, turn)| format!("[{op}, {}]", turn.certificate()))
             .collect();
         let own = rime_graph::certificate(&self.program, &self.plan);
-        format!("{{\"step\": {own}, \"loops\": [{}]}}", loops.join(", "))
+        let exchange = rime_graph::certificate(&self.collective, &self.collective_plan);
+        format!("{{\"step\": {own}, \"collective\": {exchange}, \"loops\": [{}]}}", loops.join(", "))
     }
 
     /// Plans `frame`, its loops first, and checks each plan against its operations: the slots that `collective` says
     /// are apart from the rest.
-    fn make(slots: &mut [Slot], frame: &Frame, collective: &[bool]) -> Result<Self, RuntimeError> {
+    fn make(
+        slots: &[Slot],
+        frame: &Frame,
+        collective: &[bool],
+        placements: &mut Option<std::vec::IntoIter<Placement>>,
+    ) -> Result<Self, RuntimeError> {
         let mut loops = Vec::new();
         for (op, node) in frame.nodes.iter().enumerate() {
-            if let Action::Loop {
-                workspace, body, ..
-            } = &node.action
-            {
-                let turn = Self::make(slots, body, collective)?;
-                // A turn is over before the next, so every turn can use the same memory.
-                slots[*workspace].bytes = turn.plan.bytes;
-                slots[*workspace].least = turn.plan.bound.bytes;
-                loops.push((op, turn));
+            if let Action::Loop { body, .. } = &node.action {
+                loops.push((op, Self::make(slots, body, collective, placements)?));
             }
         }
-        let mut program = Program {
-            tensors: Vec::new(),
-            ops: Vec::new(),
+        let ops = frame.nodes.iter().map(|node| crate::step::of_whole(&node.accesses, slots)).collect();
+        let memory = |id: usize| {
+            let slot = &slots[id];
+            let place = if let Some(tensor) = &slot.tensor {
+                Memory::At { start: tensor.storage().cu_deviceptr(), bytes: slot.bytes }
+            } else if slot.argument.is_some() || slot.frame != frame.id {
+                Memory::Elsewhere
+            } else {
+                Memory::Workspace { bytes: slot.bytes, least: slot.least }
+            };
+            (place, collective[id])
         };
-        let mut used = Vec::new();
-        let mut places = vec![None; slots.len()];
-        for node in &frame.nodes {
-            let mut accesses = crate::step::of_whole(&node.accesses, slots);
-            for access in &mut accesses {
-                let slot = access.tensor;
-                access.tensor = *places[slot].get_or_insert_with(|| {
-                    program.tensors.push(match &slots[slot] {
-                        Slot {
-                            tensor: Some(tensor),
-                            bytes,
-                            ..
-                        } => Memory::At {
-                            start: tensor.storage().cu_deviceptr(),
-                            bytes: *bytes,
-                        },
-                        // An argument is given apart from all that is written: see `Graph::give`.
-                        Slot {
-                            argument: Some(_), ..
-                        } => Memory::Elsewhere,
-                        Slot {
-                            frame: owner,
-                            bytes,
-                            least,
-                            ..
-                        } if *owner == frame.id => Memory::Workspace {
-                            bytes: *bytes,
-                            least: *least,
-                        },
-                        // Workspace of a frame around this one. The loop there uses it, and its other
-                        // such workspace, all at once, so none of them share memory.
-                        _ => Memory::Elsewhere,
-                    });
-                    used.push(slot);
-                    used.len() - 1
-                });
-            }
-            program.ops.push(accesses);
-        }
-        let mut apart = program.clone();
-        for (tensor, &slot) in used.iter().enumerate() {
-            if let Memory::Workspace { .. } = program.tensors[tensor] {
-                let other = if collective[slot] { &mut program } else { &mut apart };
-                other.tensors[tensor] = Memory::Elsewhere;
-            }
-        }
-        // A turn's buffers are its loop's while it runs.
-        for (nth, (op, turn)) in loops.iter().enumerate() {
-            let (bytes, least) = (turn.collective_plan.bytes, turn.collective_plan.bound.bytes);
-            apart.tensors.push(Memory::Workspace { bytes, least });
-            let kind = AccessKind::Write { reads: false, all: true };
-            apart.ops[*op].push(Access { tensor: used.len() + nth, kind });
-        }
-        let plan = rime_graph::plan(&program)?;
-        rime_graph::check(&program, &plan)?;
-        let collective_plan = rime_graph::plan(&apart)?;
-        rime_graph::check(&apart, &collective_plan)?;
+        let turns = loops.iter().map(|(op, child)| (*op, &child.plan, &child.collective_plan));
+        let (used, program, apart) = Placement::split(ops, memory, turns);
+        let placement = match placements {
+            Some(plans) => plans.next().ok_or(Violation::Shape)?,
+            None => Placement::make(&program, &apart)?,
+        };
+        placement.check(&program, &apart)?;
+        let Placement { local: plan, exchanged: collective_plan } = placement;
         Ok(Self {
             program,
             plan,
@@ -393,12 +352,9 @@ impl StepPlan {
             }
         }
         for (nth, (op, turn)) in self.loops.iter().enumerate() {
-            if let Action::Loop {
-                workspace, body, ..
-            } = &frame.nodes[*op].action
-            {
-                let turns = collective + self.collective_plan.offsets[self.slots.len() + nth];
-                turn.place((addresses[*workspace], turns), body, addresses);
+            if let Action::Loop { body, .. } = &frame.nodes[*op].action {
+                let at = self.slots.len() + nth;
+                turn.place((base + self.plan.offsets[at], collective + self.collective_plan.offsets[at]), body, addresses);
             }
         }
     }
@@ -771,14 +727,19 @@ impl Graph {
         stream: &mut Stream,
         step: Step,
     ) -> Result<(Self, Schedule), RuntimeError> {
-        let (mut slots, network, frame) = step.finish()?;
+        let mut step = step;
+        let mut placements = step.placement.take().map(Vec::into_iter);
+        let (slots, network, frame) = step.finish()?;
         let context = gpu.context();
         if !of_device(&frame, gpu) {
             return Err(INVALID_CONTEXT.into());
         }
         let mut collective = vec![false; slots.len()];
         collective_slots(&slots, &frame, &mut collective);
-        let plan = StepPlan::make(&mut slots, &frame, &collective)?;
+        let plan = StepPlan::make(&slots, &frame, &collective, &mut placements)?;
+        if placements.is_some_and(|mut plans| plans.next().is_some()) {
+            return Err(Violation::Shape.into());
+        }
         let schedule = schedule(&plan, &frame, &slots, network)?;
 
         let mut buffers = Vec::new();
@@ -790,7 +751,9 @@ impl Graph {
         }
         let mut written = vec![false; slots.len()];
         for access in plan.program.ops.iter().flatten().filter(|access| access.writes()) {
-            written[plan.slots[access.tensor]] = true;
+            if let Some(&slot) = plan.slots.get(access.tensor) {
+                written[slot] = true;
+            }
         }
         for &slot in &plan.slots {
             if let Some(bound) = &slots[slot].tensor {
@@ -1205,7 +1168,7 @@ fn of_device(frame: &Frame, gpu: &Gpu) -> bool {
             among.as_ref().is_none_or(|among| Arc::ptr_eq(among.network(), gpu.network()))
         }
         Action::Loop { body, .. } => of_device(body, gpu),
-        Action::Fill { .. } | Action::Copy { .. } | Action::Count { .. } | Action::Test { .. } | Action::Transfer { .. } => {
+        Action::Barrier | Action::Fill { .. } | Action::Copy { .. } | Action::Count { .. } | Action::Test { .. } | Action::Transfer { .. } => {
             true
         }
     })
@@ -1382,7 +1345,7 @@ impl Builder<'_> {
             nodes.push(match node.action {
                 Action::Collective { .. } => self.collective(graph, &waits)?,
                 // The host's, between the graphs of a run (`pieces`).
-                Action::Transfer { .. } => self.empty(graph, &waits)?,
+                Action::Transfer { .. } | Action::Barrier => self.empty(graph, &waits)?,
                 Action::Launch { .. } | Action::Fill { .. } | Action::Copy { .. } => {
                     let added = self.plain(graph, &waits, &node.action)?;
                     if given {
@@ -1873,23 +1836,13 @@ fn reach(gpu: &Gpu, devices: &[sys::CUdevice]) -> Result<(), RuntimeError> {
     let own = gpu.context().cu_device();
     gpu.context().bind_to_thread()?;
     for &device in devices.iter().filter(|device| **device != own) {
-        let mut can = 0;
-        // SAFETY: both are devices of the driver, which writes one integer.
-        unsafe { sys::cuDeviceCanAccessPeer(&mut can, own, device) }.result()?;
-        if can == 0 {
+        if !gpu.expose_to(device)? {
             let what = format!(
-                "a ragged all-to-all writes into the memory of the other ranks' devices, and device {own} cannot reach \
-                 device {device}'s: devices that are not peers need NCCL's symmetric memory"
+                "a ragged all-to-all writes into the memory of the other ranks' devices, and device {device} cannot reach \
+                 device {own}'s: devices that are not peers need NCCL's symmetric memory"
             );
             return Err(RuntimeError::Collective(what));
         }
-        // SAFETY: all of a `CUmemAccessDesc`'s bytes zero are one, which is then filled in.
-        let mut access: sys::CUmemAccessDesc = unsafe { std::mem::zeroed() };
-        access.location.type_ = sys::CUmemLocationType_enum_CU_MEM_LOCATION_TYPE_DEVICE;
-        sys::set_mem_location_id(&mut access.location, device);
-        access.flags = sys::CUmemAccess_flags_enum_CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        // SAFETY: the pool is the device's, whose context is current, and the one description outlives the call.
-        unsafe { sys::cuMemPoolSetAccess(gpu.pool().cu_pool(), &access, 1) }.result()?;
     }
     Ok(())
 }

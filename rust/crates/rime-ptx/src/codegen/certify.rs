@@ -47,9 +47,9 @@ impl<P: std::fmt::Debug> std::fmt::Display for EmitError<P> {
 }
 
 /// A kernel as [`audit_protocol`] executed it: the digest of its printed text, the shared memory it was planned for
-/// and the turns its emitter states.
+/// and the turns and additional fold blocks its emitter states.
 #[cfg(not(miri))]
-type KernelOnDevice = ([u8; 32], u32, u64);
+type KernelOnDevice = ([u8; 32], u32, u64, Vec<u32>);
 
 /// What [`audit_protocol`] found in each kernel it accepted in this process ([`KernelOnDevice`]). Emission is
 /// deterministic and a compiler emits one kernel for every plan, compile and repeated layer, so each is executed once.
@@ -67,7 +67,7 @@ fn audit_once(
 ) -> Result<Audited, String> {
     let digest = *blake3::hash(&encode_formal_abi(formal_abi)?).as_bytes();
     // A kernel's turns are its emitter's to state: the same text audited for more of them proves nothing for fewer.
-    let kernel_on_device: KernelOnDevice = (digest, facts.max_smem_bytes, turns);
+    let kernel_on_device = (digest, facts.max_smem_bytes, turns, kernel.body.fold_blocks.clone());
     let audited = || AUDITED.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(found) = audited().get(&kernel_on_device) {
         return Ok(found.clone());

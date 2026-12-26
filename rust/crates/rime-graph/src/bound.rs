@@ -2,21 +2,14 @@ use std::collections::BTreeMap;
 
 /// The heaviest set of `tensors` no two of which can share memory, each listed with its weight.
 ///
-/// `over(a, b)` says every use of `a` is over before `b` starts. That is a partial order, and the sets
+/// Bit `b` of `after[a]` says every use of `a` is over before `b` starts. That is a partial order, and the sets
 /// wanted are those with no two in order. By Dilworth's theorem with weights, the heaviest weighs what
 /// all the tensors do less the most that can be matched along the order, each tensor matched at most its
 /// weight on either side; and what a largest matching leaves unreached is such a set.
 pub(crate) fn heaviest_together(
     tensors: &[(usize, u64)],
-    over: impl Fn(usize, usize) -> bool,
+    after: &[Vec<u64>],
 ) -> Vec<(usize, u64)> {
-    let after = (tensors.iter())
-        .map(|&(a, _)| {
-            (0..tensors.len())
-                .filter(|&b| over(a, tensors[b].0))
-                .collect()
-        })
-        .collect();
     let mut matching = Matching {
         after,
         first: tensors.iter().map(|&(_, weight)| weight).collect(),
@@ -41,9 +34,9 @@ pub(crate) fn heaviest_together(
 }
 
 /// Dinic's maximum flow from each tensor as the first of a pair to each as the next.
-struct Matching {
+struct Matching<'a> {
     /// The tensors that can follow each.
-    after: Vec<Vec<usize>>,
+    after: &'a [Vec<u64>],
     /// The weight each has left as the first of a pair, and as the next.
     first: Vec<u64>,
     next: Vec<u64>,
@@ -59,7 +52,7 @@ struct Levels {
     open: bool,
 }
 
-impl Matching {
+impl Matching<'_> {
     fn levels(&self) -> Levels {
         let count = self.after.len();
         let mut levels = Levels {
@@ -72,11 +65,16 @@ impl Matching {
             levels.first[i] = Some(0);
         }
         let mut level = 0;
+        let mut seen = vec![0u64; count.div_ceil(64)];
         while !reached.is_empty() {
             let mut further = Vec::new();
             for &a in &reached {
-                for &b in &self.after[a] {
-                    if levels.next[b].is_none() {
+                for (word, (&all, seen)) in self.after[a].iter().zip(&mut seen).enumerate() {
+                    let mut fresh = all & !*seen;
+                    *seen |= all;
+                    while fresh != 0 {
+                        let b = word * 64 + fresh.trailing_zeros() as usize;
+                        fresh &= fresh - 1;
                         levels.next[b] = Some(level + 1);
                         levels.open |= self.next[b] > 0;
                         for &back in self.matched[b].keys() {
@@ -97,8 +95,9 @@ impl Matching {
     /// Matches up to `want` more of `a`, along shortest ways only, and returns how much it did.
     fn send(&mut self, levels: &Levels, tried: &mut [usize], a: usize, want: u64) -> u64 {
         let mut sent = 0;
-        while sent < want && tried[a] < self.after[a].len() {
-            let b = self.after[a][tried[a]];
+        while sent < want {
+            let Some(b) = crate::plan::next_bit(&self.after[a], tried[a], false) else { break };
+            tried[a] = b;
             if levels.next[b] == levels.first[a].map(|level| level + 1) {
                 let mut more = self.next[b].min(want - sent);
                 self.next[b] -= more;
