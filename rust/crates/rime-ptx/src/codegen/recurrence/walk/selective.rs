@@ -20,7 +20,7 @@
 
 use super::*;
 use crate::codegen::recurrence::gates::{GATE_LAW_F32, LN_2_BITS, emit_sigmoid, emit_softplus};
-use crate::codegen::recurrence::lanes::emit_mask_ptr;
+use crate::codegen::recurrence::lanes::{emit_exchange, emit_mask_ptr};
 
 /// A selective walk's registers a token of its turn as ptxas allocates its walk back, the walk's peak: its step, its
 /// write `delta x`, its output's cotangent, the two sums its gradients gather, a state's decay, entering state and
