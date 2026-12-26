@@ -1970,34 +1970,43 @@ fn rows_side_by_side_of_an_argument_are_read_where_they_are() {
     assert_eq!((launched, views.len()), (1, 0));
 }
 
-/// A loop of known turns whose product takes a layer of a stack of weights at its count, as a scan over a model's layers
-/// does, is written out turn by turn, each layer at a place known before the program runs; and computes as the loop.
+/// A scan whose products take each turn's layer of a stack among the program's arguments is written out turn by turn,
+/// which then reads each layer where it is; one whose stack the program computes stays a loop, its turn one kernel. Both
+/// compute what the loop does.
 #[test]
-fn a_scan_whose_products_take_layers_is_written_out() {
-    let mut maker = Maker::new(9);
-    let (x, layers) = (maker.param(Element::S32, &[4, 16]), maker.param(Element::S32, &[3, 16, 16]));
-    let zero = maker.splat(0, Element::S32, &[], 0);
-    let state = [zero, x];
-    let (condition, turn) = (maker.body(&state), maker.body(&state));
-    let counter = maker.program.bodies[condition].args[0];
-    let limit = maker.splat(condition, Element::S32, &[], 3);
-    let pred = maker.op(condition, Op::Compare(Compare::Lt), &[counter, limit], (Element::Pred, &[]));
-    maker.program.bodies[condition].results = vec![pred];
-    let [counter, rows] = maker.program.bodies[turn].args[..] else { unreachable!("it has two") };
-    let start = maker.splat(turn, Element::S32, &[], 0);
-    let layer = maker.op(turn, Op::DynamicSlice, &[layers, counter, start, start], (Element::S32, &[1, 16, 16]));
-    let layer = maker.op(turn, Op::Reshape, &[layer], (Element::S32, &[16, 16]));
-    let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
-    let next = maker.op(turn, Op::Dot(dot), &[rows, layer], (Element::S32, &[4, 16]));
-    let one = maker.splat(turn, Element::S32, &[], 1);
-    let count_up = maker.op(turn, Op::Binary(Binary::Add), &[counter, one], (Element::S32, &[]));
-    maker.program.bodies[turn].results = vec![count_up, next];
-    let results: Vec<Value> = state.iter().map(|value| maker.like(*value)).collect();
-    maker.node(0, Op::While { condition, body: turn }, &state, results.clone());
-    let program = maker.returns(&results[1..]);
-    let (compiled, found, want) = both(&program, &mut maker.random);
-    assert_eq!(found, want);
-    assert_eq!(count(&compiled.steps, &|step| matches!(step.action, Action::Loop { .. })), 0);
+fn a_scan_whose_products_take_layers_of_an_argument_is_written_out() {
+    for computed in [false, true] {
+        let mut maker = Maker::new(9);
+        let (x, layers) = (maker.param(Element::S32, &[4, 16]), maker.param(Element::S32, &[3, 16, 16]));
+        let layers = if computed {
+            maker.op(0, Op::Binary(Binary::Add), &[layers, layers], (Element::S32, &[3, 16, 16]))
+        } else {
+            layers
+        };
+        let zero = maker.splat(0, Element::S32, &[], 0);
+        let state = [zero, x];
+        let (condition, turn) = (maker.body(&state), maker.body(&state));
+        let counter = maker.program.bodies[condition].args[0];
+        let limit = maker.splat(condition, Element::S32, &[], 3);
+        let pred = maker.op(condition, Op::Compare(Compare::Lt), &[counter, limit], (Element::Pred, &[]));
+        maker.program.bodies[condition].results = vec![pred];
+        let [counter, rows] = maker.program.bodies[turn].args[..] else { unreachable!("it has two") };
+        let start = maker.splat(turn, Element::S32, &[], 0);
+        let layer = maker.op(turn, Op::DynamicSlice, &[layers, counter, start, start], (Element::S32, &[1, 16, 16]));
+        let layer = maker.op(turn, Op::Reshape, &[layer], (Element::S32, &[16, 16]));
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+        let next = maker.op(turn, Op::Dot(dot), &[rows, layer], (Element::S32, &[4, 16]));
+        let one = maker.splat(turn, Element::S32, &[], 1);
+        let count_up = maker.op(turn, Op::Binary(Binary::Add), &[counter, one], (Element::S32, &[]));
+        maker.program.bodies[turn].results = vec![count_up, next];
+        let results: Vec<Value> = state.iter().map(|value| maker.like(*value)).collect();
+        maker.node(0, Op::While { condition, body: turn }, &state, results.clone());
+        let program = maker.returns(&results[1..]);
+        let (compiled, found, want) = both(&program, &mut maker.random);
+        assert_eq!(found, want, "computed {computed}");
+        let loops = count(&compiled.steps, &|step| matches!(step.action, Action::Loop { .. }));
+        assert_eq!(loops, usize::from(computed), "computed {computed}");
+    }
 }
 
 /// A result that loops make, and another made of each of its elements where it is, are one launch, which stores both.
