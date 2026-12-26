@@ -185,7 +185,7 @@ fn steps(compiled: &Compiled, steps_: &[Step], memory: &mut [Vec<u8>], peer: &dy
         let ins: Vec<Vec<u8>> = reads.iter().map(|tensor| memory[*tensor].clone()).collect();
         match action {
             Action::Define(node) => {
-                let results = eval::node(program, node, ins.into_iter().map(Rc::new).collect(), peer)?;
+                let results = eval::node(program, node, ins.into_iter().map(Rc::new).collect(), peer, None)?;
                 writes.iter().zip(results).for_each(|(to, bytes)| memory[*to].clone_from(&bytes));
             }
             Action::Copy => {
@@ -2133,10 +2133,12 @@ fn updating_the_layer_just_read_does_not_copy_the_other_layers() {
         let gate = maker.param(Element::Pred, &[]);
         let proposed = maker.op(0, Op::Select, &[gate, results[1], results[1]], (ty, &[4, 8, 64]));
         let result = maker.op(0, Op::Select, &[commit, proposed, bank], (ty, &[4, 8, 64]));
-        let program = maker.returns(&[result]);
+        let whole = maker.op(0, Op::Reshape, &[result], (ty, &[1, 4, 8, 64]));
+        let narrow = maker.op(0, Op::Convert, &[whole], (Element::S16, &[1, 4, 8, 64]));
+        let program = maker.returns(&[whole, narrow]);
         let (plan, got, want) = both(&program, &mut maker.random);
         assert_eq!(got, want);
-        assert_eq!(plan.outputs, [plan.inputs[0]]);
+        assert_eq!(plan.outputs[0], plan.inputs[0]);
         let bank_copy = |step: &Step| matches!(step.action, Action::Copy)
             && plan.tensors[step.writes[0]].shape.count() >= 4 * 8 * 64;
         assert_eq!(count(&plan.steps, &bank_copy), 0);

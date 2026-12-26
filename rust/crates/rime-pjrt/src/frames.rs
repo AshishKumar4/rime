@@ -74,6 +74,18 @@ pub(crate) enum Turns {
 }
 
 impl Work {
+    /// A host transfer is observable through every level of control flow enclosing it.
+    fn transfers(&self, program: &Program) -> bool {
+        match &self.doing {
+            Doing::Transfer { .. } => true,
+            Doing::Loop { turns, body } => body.transfers(program)
+                || matches!(turns, Turns::While(condition) if condition.transfers(program)),
+            Doing::Choose { frames, .. } => frames.iter().any(|frame| frame.transfers(program)),
+            Doing::Node(node) => transfers_in(program, &node.op.bodies()),
+            _ => false,
+        }
+    }
+
     /// An operation that has no bodies.
     fn of(node: Node) -> Self {
         Self { reads: node.operands.clone(), writes: node.results.clone(), doing: Doing::Node(node) }
@@ -333,7 +345,7 @@ impl Writer<'_> {
         }
         let results = self.named(&results);
         let mut frame = Frame { args, work, results };
-        frame.drop_unused();
+        frame.drop_unused(self.program);
         frame.join(self.program, crate::partition::sent_at_start(self.device, &self.program.links));
         Ok(frame)
     }
@@ -529,13 +541,24 @@ pub(crate) fn within(program: &Program, bodies: &[usize]) -> Vec<usize> {
     found
 }
 
+/// A condition with transfers has to run on each test, including the last false test.
+pub(crate) fn transfers_in(program: &Program, bodies: &[usize]) -> bool {
+    within(program, bodies).into_iter().any(|body| {
+        program.bodies[body].nodes.iter().any(|node| matches!(node.op, Op::Send { .. } | Op::Recv { .. }))
+    })
+}
+
 impl Frame {
+    fn transfers(&self, program: &Program) -> bool {
+        self.work.iter().any(|work| work.transfers(program))
+    }
+
     /// Drops the work whose results nothing needs.
-    fn drop_unused(&mut self) {
+    fn drop_unused(&mut self, program: &Program) {
         let mut needed: BTreeSet<Value> = self.results.iter().copied().collect();
         let mut kept: Vec<Work> = Vec::with_capacity(self.work.len());
         for work in std::mem::take(&mut self.work).into_iter().rev() {
-            if matches!(work.doing, Doing::Transfer { .. }) || work.writes.iter().any(|value| needed.contains(value)) {
+            if work.writes.iter().any(|value| needed.contains(value)) || work.transfers(program) {
                 needed.extend(&work.reads);
                 kept.push(work);
             }

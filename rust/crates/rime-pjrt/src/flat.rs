@@ -279,6 +279,9 @@ pub(crate) fn counted(
     inits: &[Value],
     fixed: &HashMap<Value, i128>,
 ) -> Option<Counted> {
+    if crate::frames::transfers_in(program, &[condition]) {
+        return None;
+    }
     let made = |body: &Body, value: Value| body.nodes.iter().find(|node| node.results.contains(&value)).cloned();
     let (condition, body) = (&program.bodies[condition], &program.bodies[body]);
     let test = made(condition, *condition.results.first()?)?;

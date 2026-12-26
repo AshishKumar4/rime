@@ -1221,7 +1221,11 @@ impl Pass<'_, '_> {
         };
         // A result that one loop asks for every element of once, each where it is, that loop makes and stores beside
         // what it stores already: one launch, which reads nothing that another stored.
-        if needed && self.stores_where_asked(node, &asked, &results[0]) {
+        // A returned view of a parameter is already in memory. Emitting it as a second
+        // output of its compute cast would copy the entire parameter bank at each step.
+        if needed && crate::apart::renamed(node, &self.fuser.program.values).is_none()
+            && self.stores_where_asked(node, &asked, &results[0])
+        {
             let (group, part, at) = asked.into_iter().next().expect("the one loop that asks for it");
             let result = node.results[0];
             self.groups[group].asks.remove(&result);

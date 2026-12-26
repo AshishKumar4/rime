@@ -93,7 +93,7 @@ fn key(program: &Program, node: &Node) -> Option<Key> {
             | Op::Send { .. }
             | Op::Recv { .. }
     );
-    if own {
+    if own || matches!(&node.op, Op::Composite(c) if crate::frames::transfers_in(program, &[program.functions[c.function].body])) {
         return None;
     }
     let made = node.results.iter().map(|value| program.values[*value].clone()).collect();
@@ -211,7 +211,7 @@ fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Re
     let ins: Vec<Bytes> = (literals.iter().zip(&shapes))
         .map(|(literal, shape)| eval::literal(literal, shape).map(Rc::new))
         .collect::<Result<_, _>>()?;
-    let results = eval::node(program, node, ins, &Alone(0))?;
+    let results = eval::node(program, node, ins, &Alone(0), None)?;
     Ok(Some(results.iter().zip(&made).map(|(bytes, shape)| literal(bytes, shape)).collect()))
 }
 
