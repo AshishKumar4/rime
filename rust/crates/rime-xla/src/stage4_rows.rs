@@ -33,7 +33,7 @@ use rime_ptx::codegen::rows::{
     emit_row_chain_ptx_with_facts,
     emit_row_map_ptx_with_facts, emit_row_norm_bwd_ptx_with_operands,
     emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx_with_facts, emit_swiglu_ptx_with_facts,
-    emit_top_k_mask_ptx_with_facts, plan_block_quantize_with_options,
+    emit_top_k_mask_ptx_with_facts, parse_row_chain_ops, plan_block_quantize_with_options,
     plan_chunked_prefix_scan_with_facts, plan_gated_read_with_facts, plan_gather_row_with_facts,
     plan_mhc_collapsed_norm_with_options, plan_mhc_stream_mix_with_options,
     plan_mixed_sources_with_options, plan_router_with_options, plan_row_chain_with_facts,
@@ -76,100 +76,6 @@ fn parse_io_dtype_attr(s: &str) -> Result<ReductionIoDType, String> {
         "f32" | "float32" => Ok(ReductionIoDType::F32),
         other => Err(format!("unsupported row_chain dtype {other:?}")),
     }
-}
-
-fn parse_finite_f32(s: &str, label: &str) -> Result<f32, String> {
-    let val: f32 = s
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid {label} float {s:?}"))?;
-    if !val.is_finite() {
-        return Err(format!("{label} must be finite f32, got {s:?}"));
-    }
-    Ok(val)
-}
-
-fn parse_non_nan_f32(s: &str, label: &str) -> Result<f32, String> {
-    let val: f32 = s
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid {label} float {s:?}"))?;
-    if val.is_nan() {
-        return Err(format!("{label} must be non-NaN f32, got {s:?}"));
-    }
-    Ok(val)
-}
-
-fn parse_row_chain_ops_str(raw: &str) -> Result<Vec<RowChainOp>, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut ops = Vec::new();
-    for token in trimmed.split(';') {
-        let item = token.trim();
-        if item.is_empty() {
-            continue;
-        }
-        let op = if let Some((name, arg)) = item.split_once(':') {
-            let arg = arg.trim();
-            match name.trim() {
-                "add_side" => RowChainOp::AddSide(
-                    arg.parse::<u8>()
-                        .map_err(|_| format!("invalid add_side index {arg:?}"))?,
-                ),
-                "sub_side" => RowChainOp::SubSide(
-                    arg.parse::<u8>()
-                        .map_err(|_| format!("invalid sub_side index {arg:?}"))?,
-                ),
-                "mul_side" => RowChainOp::MulSide(
-                    arg.parse::<u8>()
-                        .map_err(|_| format!("invalid mul_side index {arg:?}"))?,
-                ),
-                "tee_aux_out" => RowChainOp::TeeAuxOut(
-                    arg.parse::<u8>()
-                        .map_err(|_| format!("invalid tee_aux_out index {arg:?}"))?,
-                ),
-                "scale_const" => RowChainOp::ScaleConst(parse_finite_f32(arg, "scale_const")?.to_bits()),
-                "bias_const" => RowChainOp::BiasConst(parse_finite_f32(arg, "bias_const")?.to_bits()),
-                "clamp" => {
-                    let Some((lo_s, hi_s)) = arg.split_once(',') else {
-                        return Err(format!("clamp requires 'clamp:lo,hi', got {item:?}"));
-                    };
-                    let lo = parse_non_nan_f32(lo_s, "clamp lo")?;
-                    let hi = parse_non_nan_f32(hi_s, "clamp hi")?;
-                    if lo > hi {
-                        return Err(format!("clamp requires lo <= hi, got {lo} > {hi}"));
-                    }
-                    RowChainOp::Clamp {
-                        lo_bits: lo.to_bits(),
-                        hi_bits: hi.to_bits(),
-                    }
-                }
-                other => return Err(format!("unknown RowChainOp {other:?}")),
-            }
-        } else {
-            match item {
-                "silu" => RowChainOp::Silu,
-                "sigmoid" => RowChainOp::Sigmoid,
-                "gelu" => RowChainOp::Gelu,
-                "tanh" => RowChainOp::Tanh,
-                "relu_sq" => RowChainOp::ReluSq,
-                "neg" => RowChainOp::Neg,
-                "abs" => RowChainOp::Abs,
-                "exp2" => RowChainOp::Exp2,
-                "cast_round_io" => RowChainOp::CastRoundIo,
-                "pre_sub_red" => RowChainOp::PreSubRed,
-                "pre_div_red" => RowChainOp::PreDivRed,
-                other => return Err(format!("unknown RowChainOp {other:?}")),
-            }
-        };
-        ops.push(op);
-    }
-    if u16::try_from(ops.len()).is_err() {
-        return Err(format!("row_chain op count {} exceeds u16::MAX", ops.len()));
-    }
-    Ok(ops)
 }
 
 fn encode_row_chain_ops(out: &mut Vec<u8>, ops: &[RowChainOp]) -> Result<(), XlaError> {
@@ -3472,14 +3378,14 @@ fn build_rows_plan(
             let fixed_ops = 1usize + usize::from(has_weight) + usize::from(has_bias);
             let inferred_sides = req.operands.len().saturating_sub(fixed_ops) as u32;
             let pre_ops = match attrs.take_str("pre_ops")? {
-                Some(s) => match parse_row_chain_ops_str(s) {
+                Some(s) => match parse_row_chain_ops(s) {
                     Ok(ops) => ops,
                     Err(reason) => return Ok(Err(reason)),
                 },
                 None => Vec::new(),
             };
             let post_ops = match attrs.take_str("post_ops")? {
-                Some(s) => match parse_row_chain_ops_str(s) {
+                Some(s) => match parse_row_chain_ops(s) {
                     Ok(ops) => ops,
                     Err(reason) => return Ok(Err(reason)),
                 },

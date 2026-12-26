@@ -41,7 +41,7 @@ use crate::codegen::recurrence::{
 use crate::codegen::recurrence::heads::{
     CHUNK, Column, SPAN_F32, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand,
     documents_within, emit_batch_rows, emit_chunk_count, emit_chunk_span, emit_chunk_starts,
-    emit_document_end_row, emit_document_first_row, emit_each_element, emit_first_document, emit_fork_entry,
+    emit_document_first_row, emit_each_element, emit_first_document, emit_fork_entry, emit_key_range,
     emit_heads, emit_entry_block, emit_entry_element, emit_last_document, emit_launch_chunk, emit_load_chunk,
     emit_one_document_throughout, emit_row_address, emit_slot_block, emit_slot_element, head_state,
     leading_operand, pointer, push_chunk_table,
@@ -2757,12 +2757,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("mov.f32 %f_sum2, 0f00000000;".into());
         // `dQ_intra[lr, lc] = sum_{mask(lr, j)} dS_raw[lr, j] * K[j, lc] * exp2(gq[lr, lc] - g[j, lc])`, its rows
         // from the first of `lr`'s document (a packed chunk's documents' pairs none).
-        if documents {
-            emit_document_first_row(&mut body, "%r_j", "%r_lr");
-            emit_document_end_row(&mut body, "%r_dend", "%r_lr");
-        } else {
-            body.push("mov.u32 %r_j, 0;".into());
-        }
+        let end = emit_key_range(&mut body, documents, "%r_lr");
         body.push("L_PKD_J1:".into());
         body.push(".pragma \"nounroll\";".into());
         emit_readout_mask(&mut body, readout, "%p_in", "%r_j", "%r_lr");
@@ -2796,7 +2791,6 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("mov.u32 %r_j, %r_lr;".into());
         body.push("L_PKD_J2:".into());
         body.push(".pragma \"nounroll\";".into());
-        let end = if documents { "%r_dend".to_string() } else { c.to_string() };
         body.push(format!("setp.ge.u32 %p_jdone, %r_j, {end};"));
         body.push("@%p_jdone bra L_PKD_J2E;".into());
         if !matches!(readout, ChunkReadout::After) {
