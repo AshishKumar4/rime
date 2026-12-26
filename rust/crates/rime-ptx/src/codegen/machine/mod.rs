@@ -452,6 +452,11 @@ fn deciding(inst: &PtxInst<u32>, uses: &[u32]) -> Vec<u32> {
             decide.push(*map);
             decide
         }
+        PtxInst::TmaStore { map, src, .. } => {
+            let mut decide: Vec<u32> = bases(&[src]);
+            decide.push(*map);
+            decide
+        }
         PtxInst::CpAsync { dst, src_bytes, .. } => {
             let mut decide: Vec<u32> = bases(&[dst]);
             decide.extend(src_bytes.iter().map(reg_of));
@@ -525,6 +530,7 @@ impl<'a> Program<'a> {
                 && matches!(
                     inst,
                     PtxInst::TmaLoad { .. }
+                        | PtxInst::TmaStore { .. }
                         | PtxInst::TmaReduceAdd { .. }
                         | PtxInst::BulkCommit
                         | PtxInst::BulkWait { .. }
@@ -711,6 +717,7 @@ impl<'a> Program<'a> {
                 op.inst,
                 PtxInst::Load { space: Space::Global, .. }
                     | PtxInst::Store { space: Space::Global, .. }
+                    | PtxInst::TmaStore { .. }
                     | PtxInst::RedGlobal { .. }
                     | PtxInst::AtomGlobalCas { .. }
                     | PtxInst::AtomGlobalAddU32 { .. }
@@ -1173,14 +1180,24 @@ pub(crate) struct Buffer {
     pub(crate) async_rows: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TensorMapTarget {
+    /// ABI-declared read-only `TmaInput`; TMA stores through this map are forbidden.
+    ReadOnlyInput,
+    /// ABI-declared `TmaOutput` targeting a buffer with exact rank, dims, boxes, and strides.
+    Output(MapGeometry),
+    /// Numerical PTX evaluator (`machine::numbers`) map backed by `Tally::tensor_store`.
+    Numerical,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum ParamValue {
     /// A scalar, as the 8 bytes `ld.param` reads.
     Word(u64),
     /// The address of the buffer with number `buffer`, `offset` bytes after its [`Buffer::first`].
     Buffer { buffer: usize, offset: u64 },
-    /// A tensor map copying boxes of this shape.
-    TensorMap(BoxShape),
+    /// A tensor map copying boxes of this shape, tagged with its read-only/output/numerical target.
+    TensorMap(BoxShape, TensorMapTarget),
 }
 
 /// The rows that a copy of a tensor map's box puts into shared memory.
@@ -1268,7 +1285,7 @@ impl Launch {
         match self.params.get(index)?.1 {
             ParamValue::Word(word) => Some(word),
             ParamValue::Buffer { buffer, offset } => Some(buffer_address(buffer) + self.buffers[buffer].first + offset),
-            ParamValue::TensorMap(_) => None,
+            ParamValue::TensorMap(..) => None,
         }
     }
 
@@ -1685,6 +1702,12 @@ impl Coverage {
     fn mark(&mut self, index: usize, buffer: usize, mask: u32, at: &[u64; LANES], bytes: u32) {
         if let Some(written) = &mut self.launches[index].written[buffer] {
             written.insert_lanes(mask, at, bytes);
+        }
+    }
+
+    fn mark_span(&mut self, index: usize, buffer: usize, span: Range<usize>) {
+        if let Some(written) = &mut self.launches[index].written[buffer] {
+            written.insert(span);
         }
     }
 
@@ -4707,6 +4730,12 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Next::Advance)
             }
+            PtxInst::TmaStore { map, coords, src } => {
+                for lane in lanes(mask) {
+                    self.tma_store((c, w, lane), (*map, coords, src))?;
+                }
+                Ok(Next::Advance)
+            }
             PtxInst::TmaReduceAdd { map, coords, src } => {
                 for lane in lanes(mask) {
                     self.tma_reduce((c, w, lane), (*map, coords, src))?;
@@ -4942,6 +4971,7 @@ impl<'a> Machine<'a> {
             | PtxInst::ElectSync { .. }
             | PtxInst::BarWarpSync { .. }
             | PtxInst::LdMatrix { .. }
+            | PtxInst::StMatrix { .. }
             | PtxInst::MmaSync { .. }
             | PtxInst::ClusterArrive
             | PtxInst::ClusterWait
@@ -5022,6 +5052,28 @@ impl<'a> Machine<'a> {
                 self.shared_reads((c, w), ALL_LANES, addr, 16)?;
                 for &reg in dst {
                     self.ctas[c].warps[w].regs.fill(reg, ALL_LANES, Val::unknown(pc));
+                }
+            }
+            PtxInst::StMatrix { addr, src, .. } => {
+                let n = src.len();
+                if !matches!(n, 1 | 2 | 4) {
+                    return Err(format!("stmatrix.m8n8 expects 1, 2 or 4 matrices, got {n}"));
+                }
+                if let Some(tally) = self.tally.as_deref_mut() {
+                    tally.shared(128 * n as u64);
+                }
+                for lane in 0..LANES {
+                    for &reg in src {
+                        self.check_written(self.ctas[c].warps[w].regs.get(reg, lane))?;
+                    }
+                }
+                let access = self.access(c, w, ALL_LANES);
+                let addr_mask = if n == 4 { ALL_LANES } else { (1u32 << (8 * n)) - 1 };
+                for lane in lanes(addr_mask) {
+                    let at = self.shared_addr((c, w, lane), addr)?;
+                    self.check_aligned(at, 16)?;
+                    let by = self.agent(c, w, lane, Proxy::Generic);
+                    self.shared_write(c, by, (at, 16), access.by_lane(lane), None, Val::unknown(pc))?;
                 }
             }
             PtxInst::MmaSync { d, k, a_elem, .. } => {
@@ -5212,7 +5264,22 @@ impl<'a> Machine<'a> {
         match &op.inst {
             PtxInst::SetMaxNReg { .. } => {}
             PtxInst::WgmmaFence => {
-                for warp in &mut self.ctas[c].warps[group.clone()] {
+                // `wgmma.fence.sync.aligned` lowers to a warpgroup execution rendezvous across all 4 warps
+                // (`WARPGROUP.ARRIVE` + `WARPGROUP.WAIT`), ordering prior waits (`over`) without ordering
+                // generic shared memory accesses (`sync` / `proxy` stay untouched).
+                let mut group_over = Clock::default();
+                for peer in group.clone() {
+                    let before = self.before_now((c, peer), ALL_LANES);
+                    join(&mut group_over.over, &before.over);
+                    group_over.hear(&self.word_of_operation((c, peer), ALL_LANES));
+                }
+                for peer in group.clone() {
+                    let warp = &mut self.ctas[c].warps[peer];
+                    join(&mut warp.clock.over, &group_over.over);
+                    for word in &group_over.lanes {
+                        warp.clock.hear(word);
+                    }
+                    warp.close_time();
                     warp.wgmma_fence = Some(warp.steps);
                 }
             }
@@ -5545,6 +5612,13 @@ impl<'a> Machine<'a> {
         self.coverage.mark(self.index, buffer, mask, at, bytes);
         if let Some(own) = &mut self.unzeroed[buffer] {
             own.insert_lanes(mask, at, bytes);
+        }
+    }
+
+    fn mark_span(&mut self, buffer: usize, span: Range<usize>) {
+        self.coverage.mark_span(self.index, buffer, span.clone());
+        if let Some(own) = &mut self.unzeroed[buffer] {
+            own.insert(span);
         }
     }
 
@@ -5968,7 +6042,7 @@ impl<'a> Machine<'a> {
         let map = self.known(self.ctas[c].warps[w].regs.get(map, lane), "a tensor map")?;
         let index = (map ^ PARAM_BASE) >> PARAM_SHIFT;
         let shape = match self.launch.params.get(index as usize) {
-            Some((_, ParamValue::TensorMap(shape))) => *shape,
+            Some((_, ParamValue::TensorMap(shape, _))) => *shape,
             _ => return Err("the tensor map is not a tensor-map parameter".into()),
         };
         if shape.is_output {
@@ -6023,6 +6097,78 @@ impl<'a> Machine<'a> {
         }
     }
 
+    fn tma_store(
+        &mut self,
+        place: (usize, usize, usize),
+        (map, coords, src): (u32, &[Operand<u32>], &Addr<u32>),
+    ) -> Step<()> {
+        let (c, w, lane) = place;
+        self.bulk_issuer(place)?;
+        let map = self.known(self.ctas[c].warps[w].regs.get(map, lane), "a tensor map")?;
+        let index = (map ^ PARAM_BASE) >> PARAM_SHIFT;
+        let (shape, target) = match self.launch.params.get(index as usize) {
+            Some((_, ParamValue::TensorMap(shape, target))) => (*shape, *target),
+            _ => return Err("the tensor map is not a tensor-map parameter".into()),
+        };
+        let mut at_coords = Vec::with_capacity(coords.len());
+        for coord in coords {
+            at_coords.push(i64::from(self.known_operand(place, coord, "a tile coordinate")? as u32 as i32));
+        }
+        match target {
+            TensorMapTarget::ReadOnlyInput => {
+                return Err(format!("TMA store writes read-only input tensor map parameter {index}"));
+            }
+            TensorMapTarget::Output(geom) => {
+                if !shape.is_output || !shape.writable || !self.launch.buffers[geom.buffer].writable {
+                    return Err(format!("TMA store writes read-only buffer {}", geom.buffer));
+                }
+                if at_coords.len() != geom.rank || at_coords.len() != usize::from(shape.rank) {
+                    return Err(format!(
+                        "TMA store coordinate rank {} != tensor map rank {}",
+                        at_coords.len(),
+                        geom.rank
+                    ));
+                }
+                if geom.rank != 2 {
+                    return Err(format!("TMA store output rank {} is not modelled", geom.rank));
+                }
+            }
+            TensorMapTarget::Numerical => {}
+        }
+        let at = self.shared_addr(place, src)?;
+        self.check_aligned(at, 128)?;
+        let ticket = match self.ctas[c].warps[w].bulk_open {
+            Some(ticket) => ticket,
+            None => self.open_ticket(None),
+        };
+        self.ctas[c].warps[w].bulk_open = Some(ticket);
+        let by = self.agent(c, w, lane, Proxy::Async);
+        let access = self.ticket_access(ticket, Proxy::Async).by_lane(lane);
+        for &(off, bytes) in &shape.pieces(at) {
+            self.shared_read(c, by, off, bytes, access)?;
+        }
+        if let TensorMapTarget::Output(geom) = target {
+            if self.followers.on != 0 {
+                self.followers.keep(0);
+            }
+            let c0 = at_coords[0].max(0).min(geom.dims[0] as i64) as u64;
+            let c1 = (at_coords[0] + i64::from(geom.boxes[0])).max(0).min(geom.dims[0] as i64) as u64;
+            let r0 = at_coords[1].max(0).min(geom.dims[1] as i64) as u64;
+            let r1 = (at_coords[1] + i64::from(geom.boxes[1])).max(0).min(geom.dims[1] as i64) as u64;
+            if c0 < c1 && r0 < r1 {
+                let span_bytes = ((c1 - c0) * geom.element_bytes) as usize;
+                for r in r0..r1 {
+                    let start = (r * geom.strides[0] + c0 * geom.element_bytes) as usize;
+                    self.mark_span(geom.buffer, start..start + span_bytes);
+                }
+            }
+        }
+        if let Some(tally) = self.tally.as_deref_mut() {
+            tally.tensor_copy(index as usize, &at_coords, shape.bytes().into(), Global::Store)?;
+        }
+        Ok(())
+    }
+
     /// `cp.reduce.async.bulk.tensor ... .add`: the box at `src`, read through the async proxy as a load of it lands, added
     /// into the tensor of `map` at `coords`, in the open bulk group of the warp's one issuing lane, which finishes reading
     /// once that lane waits for it (`cp.async.bulk.wait_group.read`). The tensor map drops what lies past the tensor.
@@ -6032,7 +6178,7 @@ impl<'a> Machine<'a> {
         let map = self.known(self.ctas[c].warps[w].regs.get(map, lane), "a tensor map")?;
         let index = (map ^ PARAM_BASE) >> PARAM_SHIFT;
         let shape = match self.launch.params.get(index as usize) {
-            Some((_, ParamValue::TensorMap(shape))) => *shape,
+            Some((_, ParamValue::TensorMap(shape, _))) => *shape,
             _ => return Err("the tensor map is not a tensor-map parameter".into()),
         };
         if !shape.is_output || !shape.writable {

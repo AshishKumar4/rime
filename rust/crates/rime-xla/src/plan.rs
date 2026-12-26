@@ -9,8 +9,7 @@
 use rime_facts::TargetSm;
 
 use crate::schema::{CompositeFamily, schema_for};
-use crate::stage4_attention::plan_stage4_attention_composite_detailed;
-use crate::stage4_families::plan_stage4_family_composite_detailed;
+use crate::stage4_families::{plan_stage4_decode_qsa_detailed, plan_stage4_family_composite_detailed};
 use crate::stage4_gemm::plan_stage4_gemm_composite_detailed;
 use crate::stage4_gemm_ext::plan_stage4_gemm_ext_composite_detailed;
 use crate::stage4_recurrence::plan_stage4_recurrence_composite_detailed;
@@ -109,12 +108,8 @@ fn dispatch_plan(req: &RegionPlanRequest, results_optional: bool) -> Result<Plan
         | CompositeFamily::RecurrenceChunked => {
             plan_stage4_family_composite_detailed(req, results_optional)
         }
-        // A decode that runs on the forward's kernel (`decodes_on_forward`) is planned as the attention family's.
-        CompositeFamily::AttentionDecodeQsa if crate::stage4_families::decodes_on_forward(req) => {
-            plan_stage4_family_composite_detailed(req, results_optional)
-        }
         CompositeFamily::AttentionDecodeQsa => {
-            plan_stage4_attention_composite_detailed(req, results_optional)
+            plan_stage4_decode_qsa_detailed(req, results_optional)
         }
         CompositeFamily::RecurrenceStep => {
             plan_stage4_recurrence_composite_detailed(req, results_optional)

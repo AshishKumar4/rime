@@ -938,6 +938,7 @@ fn check_kernel(kernel: &PtxKernel) -> Result<(), String> {
                 return Err(format!("`{stmt}` branches to an undefined label"));
             }
             PtxInst::Store { space: Space::Global, .. }
+            | PtxInst::TmaStore { .. }
             | PtxInst::RedGlobal { .. }
             | PtxInst::AtomGlobalCas { .. }
             | PtxInst::AtomGlobalAddU32 { .. }

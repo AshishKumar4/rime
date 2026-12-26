@@ -2234,6 +2234,20 @@ fn build_family_plan(
     Ok(Ok(plan))
 }
 
+/// Whether `req` is a float32 decode composite explicitly requesting `"highest"` precision, which should try
+/// true 24-bit IEEE FP32 vector decode (`stage4_attention.rs`) before 2-part TF32 tensor-core emulation (`RXF4`).
+pub(crate) fn prefers_vector_highest_f32_decode(req: &RegionPlanRequest) -> bool {
+    matches!(
+        req.composite_name.as_str(),
+        crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT
+            | crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_SPLIT_KV
+    ) && req.operands.first().is_some_and(|t| t.dtype == Dtype::F32)
+        && req
+            .attrs
+            .iter()
+            .any(|(k, v)| k == "precision" && matches!(v, AttrValue::Str(s) if s == "highest"))
+}
+
 /// Whether a decode composite (`rime.attention_decode_direct` or `_split_kv`) decodes on the prefill forward, as
 /// `derive_attention_plan` routes it (`decode_runs_on_forward`): where tensor cores take its queries' type and heads and a
 /// tile of the forward fits the target. The vector kernels take the rest. A call the forward's reading refuses stays with
@@ -2519,17 +2533,47 @@ pub fn plan_stage4_family_composite(req: &RegionPlanRequest) -> Result<PlanOutco
     Ok(plan_stage4_family_composite_detailed(req, false)?.outcome)
 }
 
+/// Single dispatch for `AttentionDecodeQsa` (`plan.rs` and direct family callers):
+/// float32 decode with explicit `precision="highest"` tries the true 24-bit IEEE FP32 vector planner
+/// (`stage4_attention.rs`) first and falls through to `RXF4` whenever unsupported; all other decode/QSA
+/// requests follow `decodes_on_forward`.
+pub(crate) fn plan_stage4_decode_qsa_detailed(
+    req: &RegionPlanRequest,
+    results_optional: bool,
+) -> Result<PlanResult, XlaError> {
+    if prefers_vector_highest_f32_decode(req) {
+        let vector = crate::stage4_attention::plan_stage4_attention_composite_detailed(
+            req,
+            results_optional,
+        );
+        if matches!(&vector, Ok(res) if matches!(res.outcome, PlanOutcome::Accepted(_)))
+            || !decodes_on_forward(req)
+        {
+            return vector;
+        }
+        return plan_stage4_family_composite_inner(req, results_optional);
+    }
+    if decodes_on_forward(req) {
+        plan_stage4_family_composite_inner(req, results_optional)
+    } else {
+        crate::stage4_attention::plan_stage4_attention_composite_detailed(req, results_optional)
+    }
+}
+
 pub(crate) fn plan_stage4_family_composite_detailed(
     req: &RegionPlanRequest,
     results_optional: bool,
 ) -> Result<PlanResult, XlaError> {
-    // A decode that runs on the forward's kernel is planned as the attention family's.
-    if crate::stage4_attention::is_stage4_attention_composite(&req.composite_name) && !decodes_on_forward(req) {
-        return crate::stage4_attention::plan_stage4_attention_composite_detailed(
-            req,
-            results_optional,
-        );
+    if crate::stage4_attention::is_stage4_attention_composite(&req.composite_name) {
+        return plan_stage4_decode_qsa_detailed(req, results_optional);
     }
+    plan_stage4_family_composite_inner(req, results_optional)
+}
+
+fn plan_stage4_family_composite_inner(
+    req: &RegionPlanRequest,
+    results_optional: bool,
+) -> Result<PlanResult, XlaError> {
     if crate::stage4_recurrence::is_stage4_recurrence_composite(&req.composite_name) {
         return crate::stage4_recurrence::plan_stage4_recurrence_composite_detailed(
             req,
