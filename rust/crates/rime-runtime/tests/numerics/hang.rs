@@ -2,6 +2,79 @@
 //! which ends and which never does on silicon (`cargo test --release --test numerics -- --ignored --nocapture
 //! hang::one_backward`). `DTYPE` is `bf16` or `tf32`, `MASK` `full` or `causal`, `TILE` `block_q,block_kv,ctas,stages`,
 //! `SHAPE` `heads,queries,keys,head_dim`, the layout `[BH, S, D]`; `TARGET` `sm80` takes Ampere's PTX on a later GPU.
+//! `SPINS` `1`: each `mbarrier` wait gives up after two seconds, which its thread notes in `dQ` (whose adds it drops),
+//! with the step it was at, so that the kernel ends and tells which waits never ended. `DIRECTION` `fwd` takes the
+//! forward of the same tile instead.
+
+/// The PTX with each `mbarrier` wait loop given up after two seconds: a thread that gives up sets its wait's bit in a
+/// word it stores at `dQ[tid]` as it returns, with the step (`%r_kidx`) of its first one plus one at `dQ[blockDim + tid]`,
+/// where it leaves `dQ`'s adds. The waits' labels, in the order of their bits.
+fn give_up_spins(ptx: &str, threads: u32, dq_base: Option<&str>) -> (String, Vec<String>) {
+    let lines: Vec<&str> = ptx.lines().collect();
+    let mut out = Vec::with_capacity(lines.len() + 64);
+    let mut labels = Vec::new();
+    let mut opened = false;
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if !opened && t == "{" && i > 0 && lines[..i].iter().rev().take(40).any(|l| l.contains(".entry")) {
+            out.push(line.to_string());
+            out.extend([
+                ".reg .u32 %r_dbg, %r_dbg_k, %r_dbg_at;".to_string(),
+                ".reg .u64 %rd_dbg_t, %rd_dbg_now, %rd_dbg_a;".into(),
+                ".reg .pred %p_dbg;".into(),
+                "mov.u32 %r_dbg, 0;".into(),
+                "mov.u32 %r_dbg_k, 0;".into(),
+                "mov.u64 %rd_dbg_t, %globaltimer;".into(),
+            ]);
+            opened = true;
+            continue;
+        }
+        if dq_base.is_some() && t.starts_with("red.global.add") {
+            continue;
+        }
+        if t == "ret;" || t.ends_with(" ret;") {
+            if let Some(base) = dq_base {
+                out.extend([
+                    "mov.u32 %r_dbg_at, %tid.x;".to_string(),
+                    "mul.wide.u32 %rd_dbg_a, %r_dbg_at, 4;".into(),
+                    format!("add.u64 %rd_dbg_a, {base}, %rd_dbg_a;"),
+                    "st.global.u32 [%rd_dbg_a], %r_dbg;".into(),
+                    format!("st.global.u32 [%rd_dbg_a + {}], %r_dbg_k;", 4 * threads),
+                ]);
+            }
+            out.push(line.to_string());
+            continue;
+        }
+        // `@!%p bra L;` closing a loop from label `L` that waits on an mbarrier.
+        if let Some(rest) = t.strip_prefix("@!") {
+            if let Some((pred, target)) = rest.split_once(" bra ") {
+                let target = target.trim_end_matches(';').trim();
+                let from = lines[..i].iter().rposition(|l| l.trim() == format!("{target}:"));
+                if let Some(from) = from.filter(|from| i - from < 12 && lines[*from..i].iter().any(|l| l.contains("mbarrier.try_wait") || l.contains("mbarrier.test_wait"))) {
+                    let _ = from;
+                    let bit = labels.len() as u32;
+                    labels.push(target.to_string());
+                    let ok = format!("{target}_DBG_OK{bit}");
+                    out.extend([
+                        format!("@{pred} bra {ok};"),
+                        "mov.u64 %rd_dbg_now, %globaltimer;".to_string(),
+                        "sub.u64 %rd_dbg_now, %rd_dbg_now, %rd_dbg_t;".into(),
+                        "setp.lt.u64 %p_dbg, %rd_dbg_now, 2000000000;".into(),
+                        format!("@%p_dbg bra {target};"),
+                        "setp.eq.u32 %p_dbg, %r_dbg, 0;".into(),
+                        "@%p_dbg add.u32 %r_dbg_k, %r_kidx, 1;".into(),
+                        format!("or.b32 %r_dbg, %r_dbg, {};", 1u32 << bit.min(31)),
+                        format!("{ok}:"),
+                    ]);
+                    continue;
+                }
+            }
+        }
+        out.push(line.to_string());
+    }
+    assert!(opened, "no entry body");
+    (out.join("\n"), labels)
+}
 
 use rime_ptx::codegen::attention::{
     AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionSurface, emit_attention_ptx, products_family,
@@ -29,10 +102,11 @@ fn one_backward() {
     let [block_q, block_kv, cluster_ctas, stages] = numbers("TILE")[..] else { panic!("TILE") };
     let [heads, queries, keys, head_dim] = numbers("SHAPE")[..] else { panic!("SHAPE") };
     let family = products_family(NvidiaTargetFacts::for_sm(target).unwrap().family, dtype);
-    let kernel = emit_attention_ptx(&AttentionCodegenSpec {
+    let forward = std::env::var("DIRECTION").is_ok_and(|direction| direction == "fwd");
+    let mut kernel = emit_attention_ptx(&AttentionCodegenSpec {
         symbol: "hang".into(),
         target_sm: target,
-        direction: AttentionDirection::BackwardDkvDq,
+        direction: if forward { AttentionDirection::Forward } else { AttentionDirection::BackwardDkvDq },
         dtype,
         block_q,
         block_kv,
@@ -54,6 +128,16 @@ fn one_backward() {
     .unwrap();
     eprintln!("case {dtype:?} {mask:?} tile {block_q}x{block_kv} x{stages} shape {heads},{queries},{keys},{head_dim}: {} threads, {} bytes",
         kernel.threads_per_block, kernel.smem_bytes);
+    let spins = std::env::var("SPINS").is_ok_and(|spins| spins == "1");
+    let mut labels = Vec::new();
+    if spins {
+        let base = if forward { None } else { Some("%rd_dq_base") };
+        let (ptx, waits) = give_up_spins(&kernel.ptx_text, kernel.threads_per_block, base);
+        kernel.ptx_text = ptx;
+        labels = waits;
+        eprintln!("waits that give up: {labels:?}");
+    }
+    let threads = kernel.threads_per_block as usize;
     let kernel = load(&gpu, &kernel);
     eprintln!("loaded");
     let dims = |count: u32| [u64::from(heads), u64::from(count), u64::from(head_dim)];
@@ -77,9 +161,97 @@ fn one_backward() {
     let dq = gpu.zeros(&mut stream, BufferDType::F32, &dims(queries)).unwrap();
     let [dk, dv] = [(); 2].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &dims(keys)).unwrap());
     let scale = Scalar::F32(std::f32::consts::LOG2_E / (head_dim as f32).sqrt());
+    if forward {
+        let output = gpu.zeros(&mut stream, if dtype == MmaDType::Tf32 { BufferDType::F32 } else { BufferDType::Bf16 }, &dims(queries)).unwrap();
+        let launch = kernel.launch(&[&q, &k, &v], &[&output, &lse, &tail], &[scale]).unwrap();
+        eprintln!("launching");
+        stream.run(launch).unwrap();
+        stream.synchronize().unwrap();
+        eprintln!("ended");
+        return;
+    }
     let launch = kernel.launch(&[&q, &k, &v, &d_out, &lse, &tail, &d_row, &dq], &[&dq, &dk, &dv], &[scale]).unwrap();
     eprintln!("launching");
     stream.run(launch).unwrap();
     stream.synchronize().unwrap();
     eprintln!("ended");
+    if spins {
+        let words: Vec<u32> = dq.to_host::<f32>(&mut stream).unwrap().into_iter().map(f32::to_bits).collect();
+        let mut seen = std::collections::BTreeMap::<(u32, u32), Vec<usize>>::new();
+        for tid in 0..threads {
+            seen.entry((words[tid], words[threads + tid])).or_default().push(tid);
+        }
+        for ((bits, step), tids) in seen {
+            let waits: Vec<&String> = labels.iter().enumerate().filter(|(i, _)| bits >> i & 1 == 1).map(|(_, l)| l).collect();
+            eprintln!("threads {}..={} ({}): gave up {waits:?} first at step {}", tids[0], tids[tids.len() - 1], tids.len(), i64::from(step) - 1);
+        }
+    }
+}
+
+/// Scratch: the waits `give_up_spins` finds in the TF32 backward of 32x32 tiles on Hopper, and its text about them.
+#[test]
+fn spins_give_up_where_they_wait() {
+    let target = TargetSm::Sm90a;
+    let family = products_family(NvidiaTargetFacts::for_sm(target).unwrap().family, MmaDType::Tf32);
+    let kernel = emit_attention_ptx(&AttentionCodegenSpec {
+        symbol: "hang".into(),
+        target_sm: target,
+        direction: AttentionDirection::BackwardDkvDq,
+        dtype: MmaDType::Tf32,
+        block_q: 32,
+        block_kv: 32,
+        head_dim: 64,
+        value_dim: 64,
+        stages: 2,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_cta_group_2: false,
+        uses_pdl: false,
+        mask: AttentionMask::Full,
+        softcap: false,
+        gqa_ratio: 1,
+        swizzle: derive_gemm_swizzle(family, MmaDType::Tf32, 64),
+        surface: AttentionSurface::default(),
+        kv_splits: 1,
+        packed_heads: 1,
+    })
+    .unwrap();
+    let (ptx, labels) = give_up_spins(&kernel.ptx_text, kernel.threads_per_block, Some("%rd_dq_base"));
+    assert_eq!(labels.len(), 3, "{labels:?}");
+    assert!(ptx.contains("%rd_dbg_t, %globaltimer"));
+    // Each line that moves an mbarrier or a bulk copy, as a token: `E` expects bytes, `T` copies a box, `I` inits, `W`
+    // waits, `A` arrives; with each map's box and swizzle, and the shared memory's alignment.
+    let short = |text: &str| text.replace("%r_smem32", "s").replace("%r_", "").replace("%rd_", "");
+    let tokens: Vec<String> = kernel
+        .ptx_text
+        .lines()
+        .map(str::trim)
+        .filter_map(|l| {
+            let operands = l.split_once(' ').map_or("", |(_, rest)| rest).trim_end_matches(';');
+            let brackets: Vec<&str> = operands.split('[').skip(1).map(|b| b.split(']').next().unwrap_or("")).collect();
+            if l.contains("expect_tx") {
+                Some(format!("E{}[{}]", operands.rsplit(',').next().unwrap_or("").trim(), short(brackets.first().copied().unwrap_or(""))))
+            } else if l.contains("cp.async.bulk.tensor") {
+                let map = brackets.get(1).and_then(|b| b.split(',').next()).unwrap_or("");
+                Some(format!("T{}[{}]", short(map), short(brackets.last().copied().unwrap_or(""))))
+            } else if l.contains("mbarrier.init") {
+                Some(format!("I[{}]{}", short(brackets.first().copied().unwrap_or("")), operands.rsplit(',').next().unwrap_or("").trim()))
+            } else if l.contains("mbarrier.try_wait") || l.contains("mbarrier.test_wait") {
+                Some(format!("W[{}]", short(brackets.first().copied().unwrap_or(""))))
+            } else if l.contains("mbarrier.arrive") {
+                Some(format!("A[{}]", short(brackets.first().copied().unwrap_or(""))))
+            } else if l.contains(".shared") && l.contains(".align") && !l.starts_with("ld") && !l.starts_with("st") {
+                Some(format!("S({l})"))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let boxes: Vec<String> = kernel
+        .formal_abi
+        .tma_expectations
+        .iter()
+        .map(|e| format!("p{}:{:?}x{}x{}:{:?}", e.param_index, e.data_type, e.box_dim[0], e.box_dim[1], e.swizzle))
+        .collect();
+    panic!("{} | {} | {}", boxes.join(" "), kernel.threads_per_block, tokens.join(" "));
 }
