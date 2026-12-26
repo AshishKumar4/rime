@@ -2570,28 +2570,35 @@ mod tests {
             assert_eq!(got, expected.as_slice(), "radix u8 top_k_mask mismatch on row {ri}");
         }
 
-        // Vectorized 4-aligned (`V = 512`) check exercising `L_P4V`, Pass-0 `%p_exact` early skip,
-        // `has_keep` active-quad tail skip, tie cutoff across warps, and `allowed < K` shortage.
-        let cols_v = 512usize;
+        // Multi-chunk vectorized 4-aligned (`V = 1540`, 4 `L_P4V` iterations at 128 threads,
+        // exercising both ping-pong banks and bank-0 reuse) with 0xff-seeded outputs so any missed
+        // write fails loudly, covering Pass-0 `%p_exact`, ties across the 3rd chunk, `act_quads`
+        // tail skip, `allowed < K` shortage, and narrow BF16 vectorized loads.
+        let cols_v = 1540usize;
         let rows_v = 3usize;
         let mut sc_v = vec![-5.0f32; rows_v * cols_v];
         let mut keep_v = vec![1u8; rows_v * cols_v];
         for c in 0..cols_v {
-            // Row 0: exactly `k_val` entries in distinct high exponent bins -> Pass-0 exact boundary.
-            sc_v[c] = if c % 23 == 0 && c / 23 < k_val { 100.0 + (c as f32) } else { -10.0 };
-            // Row 1: trailing half masked out (`act_quads` skip) + heavy ties at cutoff across warps.
+            // Row 0: exactly `k_val` entries in distinct high exponent bins spread across all chunks.
+            sc_v[c] = if c % 79 == 0 && c / 79 < k_val { 100.0 + (c as f32) } else { -10.0 };
+            // Row 1: trailing tail masked out (`c >= 1472`), 9 strictly larger values plus 19
+            // cutoff ties spread across chunks 0, 1, and 2 (`c = 1024..1472` reuses bank 0).
             let r1 = cols_v + c;
-            if c >= 224 {
+            if c >= 1472 {
                 keep_v[r1] = 0;
                 sc_v[r1] = 999.0;
-            } else if c % 5 == 0 {
+            } else if c < 9 {
+                sc_v[r1] = 8.0 + (c as f32);
+            } else if c >= 1024 && (c - 1024) % 23 == 0 && (c - 1024) / 23 < 19 {
+                sc_v[r1] = 3.25;
+            } else if c == 200 || c == 600 {
                 sc_v[r1] = 3.25;
             } else {
                 sc_v[r1] = ((c * 17) % 19) as f32 * 0.125 - 1.0;
             }
             // Row 2: shortage (`allowed = 7 < k_val`), so `%r_prefix == 0`.
             let r2 = 2 * cols_v + c;
-            keep_v[r2] = u8::from(c < 28 && c % 4 == 1);
+            keep_v[r2] = u8::from(matches!(c, 1 | 5 | 513 | 1025 | 1030 | 1200 | 1539));
             sc_v[r2] = (c as f32) * 0.25;
         }
         let rv_res = run_ptx_grid(
@@ -2606,7 +2613,7 @@ mod tests {
                 ("p_rows", ParamVal::U32(rows_v as u32)),
                 ("p_cols", ParamVal::U32(cols_v as u32)),
             ],
-            vec![f32_bytes(&sc_v), keep_v.clone(), vec![0u8; rows_v * cols_v]],
+            vec![f32_bytes(&sc_v), keep_v.clone(), vec![0xffu8; rows_v * cols_v]],
         );
         for ri in 0..rows_v {
             let mut pairs: Vec<(u32, usize)> = (0..cols_v)
@@ -2619,7 +2626,49 @@ mod tests {
                 expected[c] = 1;
             }
             let got = &rv_res.buffers[2][ri * cols_v..(ri + 1) * cols_v];
-            assert_eq!(got, expected.as_slice(), "vectorized radix u8 top_k_mask mismatch on row {ri}");
+            assert_eq!(got, expected.as_slice(), "vectorized f32 radix u8 top_k_mask mismatch on row {ri}");
+        }
+
+        // Narrow BF16 multi-chunk (`V = 1540`) witness with 0xff-seeded output and 3rd-chunk ties.
+        let radix_bf16 = emit_top_k_mask_ptx(TopKMaskSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            top_k: k_val as u32,
+            emit_indices: false,
+            emit_values: false,
+            has_keep: true,
+            mask_output: true,
+            uses_pdl: false,
+            threads_per_block: 128,
+        })
+        .unwrap();
+        let sc_v_bf16: Vec<f32> = sc_v.iter().map(|&v| bf16_to_f32(f32_to_bf16(v))).collect();
+        let rv_bf16_res = run_ptx_grid(
+            &radix_bf16.ptx_text,
+            [rows_v as u32, 1],
+            radix_bf16.threads_per_block,
+            radix_bf16.smem_bytes,
+            &[
+                ("p_logits", ParamVal::Buf(0)),
+                ("p_keep", ParamVal::Buf(1)),
+                ("p_masked", ParamVal::Buf(2)),
+                ("p_rows", ParamVal::U32(rows_v as u32)),
+                ("p_cols", ParamVal::U32(cols_v as u32)),
+            ],
+            vec![bf16_bytes(&sc_v), keep_v.clone(), vec![0xffu8; rows_v * cols_v]],
+        );
+        for ri in 0..rows_v {
+            let mut pairs: Vec<(u32, usize)> = (0..cols_v)
+                .filter(|&c| keep_v[ri * cols_v + c] != 0)
+                .map(|c| (order_key(sc_v_bf16[ri * cols_v + c]), c))
+                .collect();
+            pairs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let mut expected = vec![0u8; cols_v];
+            for &(_, c) in pairs.iter().take(k_val) {
+                expected[c] = 1;
+            }
+            let got = &rv_bf16_res.buffers[2][ri * cols_v..(ri + 1) * cols_v];
+            assert_eq!(got, expected.as_slice(), "vectorized bf16 radix u8 top_k_mask mismatch on row {ri}");
         }
 
         // Also test radix logit-mask mode (`mask_output=false, has_keep=false`) on row 0.

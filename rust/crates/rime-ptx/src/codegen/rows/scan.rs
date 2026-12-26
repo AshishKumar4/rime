@@ -18,8 +18,9 @@ use crate::codegen::rows::plan::{
 };
 use crate::codegen::rows::primitives::{
     PlannedRowKernel, emit_branch_unless_vector_aligned, emit_f32_order_key_u32,
-    emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_warp_argmax_key_idx,
-    finalize_planned_row_kernel, io_to_buffer_dtype, plan_row_kernel,
+    emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_v2_global_load_to_f32,
+    emit_v4_global_load_to_f32, emit_warp_argmax_key_idx, finalize_planned_row_kernel,
+    io_to_buffer_dtype, plan_row_kernel,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -579,22 +580,11 @@ fn emit_top_k_mask_radix_ptx(
     body.push("mov.u32 %r_act_quads, %r_vquads;".into());
 
     let emit_load4_f32 = |body: &mut Vec<String>, ptr: &str| {
-        match spec.io_dtype {
-            ReductionIoDType::F32 => {
-                body.push(format!("ld.global.v4.f32 {{%f_v0, %f_v1, %f_v2, %f_v3}}, [{ptr}];"));
-            }
-            ReductionIoDType::Bf16 => {
-                body.push(format!("ld.global.v2.b32 {{%r_w0, %r_w1}}, [{ptr}];"));
-                body.push("shl.b32 %r_cvt, %r_w0, 16; mov.b32 %f_v0, %r_cvt;".into());
-                body.push("and.b32 %r_cvt, %r_w0, 0xffff0000; mov.b32 %f_v1, %r_cvt;".into());
-                body.push("shl.b32 %r_cvt, %r_w1, 16; mov.b32 %f_v2, %r_cvt;".into());
-                body.push("and.b32 %r_cvt, %r_w1, 0xffff0000; mov.b32 %f_v3, %r_cvt;".into());
-            }
-            ReductionIoDType::F16 => {
-                body.push(format!("ld.global.v2.b32 {{%r_w0, %r_w1}}, [{ptr}];"));
-                body.push("mov.b32 {%h0, %h1}, %r_w0; cvt.f32.f16 %f_v0, %h0; cvt.f32.f16 %f_v1, %h1;".into());
-                body.push("mov.b32 {%h0, %h1}, %r_w1; cvt.f32.f16 %f_v2, %h0; cvt.f32.f16 %f_v3, %h1;".into());
-            }
+        let dsts = ["%f_v0", "%f_v1", "%f_v2", "%f_v3"];
+        if spec.io_dtype == ReductionIoDType::F32 {
+            emit_v4_global_load_to_f32(body, &dsts, ptr, spec.io_dtype);
+        } else {
+            emit_v2_global_load_to_f32(body, &dsts, ptr, spec.io_dtype);
         }
     };
 
@@ -984,19 +974,18 @@ fn emit_top_k_mask_radix_ptx(
         ),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
-        PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]),
+        PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out", "%b_vp0", "%b_vp1", "%b_cvt"]),
         PtxRegDecl::named(
             PtxType::U32,
             &[
                 "%r_rows", "%r_cols", "%r_vcols", "%r_vquads", "%r_row", "%r_tid", "%r_lane", "%r_warp",
                 "%r_smem_base", "%r_hist_base", "%r_warp_base", "%r_state_base", "%r_prefix",
                 "%r_rem_k", "%r_i", "%r_c", "%r_soff", "%r_saddr", "%r_kv", "%r_k4", "%r_zcnt",
-                "%r_w0", "%r_w1", "%r_key", "%r_tmp", "%r_bin", "%r_seg_hi", "%r_cnt", "%r_j",
-                "%r_b", "%r_hv", "%r_incl", "%r_peer", "%r_excl", "%r_acc", "%r_next_acc",
-                "%r_new_rem", "%r_new_pre", "%r_run_ties", "%r_cbase", "%r_bmask", "%r_wcnt",
-                "%r_lmask", "%r_lrank", "%r_wpre", "%r_cties", "%r_trank", "%r_mbyte", "%r_cvt",
-                "%r_ok_pos", "%r_ok_neg", "%r_tcnt", "%r_amask", "%r_tmask", "%r_flip",
-                "%r_max_q", "%r_act_quads",
+                "%r_key", "%r_tmp", "%r_bin", "%r_seg_hi", "%r_cnt", "%r_j", "%r_b", "%r_hv",
+                "%r_incl", "%r_peer", "%r_excl", "%r_acc", "%r_next_acc", "%r_new_rem", "%r_new_pre",
+                "%r_run_ties", "%r_cbase", "%r_bmask", "%r_wcnt", "%r_lmask", "%r_lrank", "%r_wpre",
+                "%r_cties", "%r_trank", "%r_mbyte", "%r_cvt", "%r_ok_pos", "%r_ok_neg", "%r_tcnt",
+                "%r_amask", "%r_tmask", "%r_flip", "%r_max_q", "%r_act_quads",
             ],
         ),
         PtxRegDecl::named(
