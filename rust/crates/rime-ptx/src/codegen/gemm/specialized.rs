@@ -1143,7 +1143,7 @@ pub fn plan_chained_gemm_with_facts(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    if spec.m == 0 || spec.k == 0 || spec.n_dims.len() != p_cnt || spec.n_dims.iter().any(|&n| n == 0) {
+    if spec.m == 0 || spec.k == 0 || spec.n_dims.len() != p_cnt || spec.n_dims.contains(&0) {
         return Err(GemmPlanError::InvalidDimensions.into());
     }
     let widest_idx = (0..p_cnt)

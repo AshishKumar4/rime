@@ -541,7 +541,7 @@ fn eval_data_op(
             regs[*dst as usize] = eval_sym_scalar(*sop, &op.srcs, regs, max_idx);
         }
         PtxInst::Load { space: Space::Param, ty, dst, addr } => {
-            let base = regs[reg_of(&addr.base) as usize].clone();
+            let base = regs[reg_of(&addr.base) as usize];
             for &d in dst {
                 regs[d as usize] = Sym::Unknown;
             }
@@ -2853,9 +2853,9 @@ struct Linear2D {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum SymAtom {
-    ArgDim(u8, u8),
-    DivArgDim(u8, u8, u16),
-    SubArgDim(u8, u8, u32),
+    Dim(u8, u8),
+    Div(u8, u8, u16),
+    Sub(u8, u8, u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2871,12 +2871,12 @@ impl SymProd {
 
     fn simplify(mut atoms: Vec<SymAtom>, mut scale: u64) -> Self {
         for atom in &mut atoms {
-            if let SymAtom::DivArgDim(a, d, div) = *atom
+            if let SymAtom::Div(a, d, div) = *atom
                 && div > 0
                 && scale.is_multiple_of(u64::from(div))
             {
                 scale /= u64::from(div);
-                *atom = SymAtom::ArgDim(a, d);
+                *atom = SymAtom::Dim(a, d);
             }
         }
         atoms.sort_unstable();
@@ -3300,15 +3300,14 @@ impl AbsState {
                     }
                     _ => {}
                 },
-                PredFact::Lower(r, lb) => match out.regs[r as usize] {
-                    AbsVal::Int { lo, hi, align } => {
+                PredFact::Lower(r, lb) => {
+                    if let AbsVal::Int { lo, hi, align } = out.regs[r as usize] {
                         if lb > hi {
                             return None;
                         }
                         out.regs[r as usize] = AbsVal::Int { lo: lo.max(lb), hi, align };
                     }
-                    _ => {}
-                },
+                }
                 PredFact::AlignPtr(r, align) => {
                     if let AbsVal::Ptr { align: cur, .. } = &mut out.regs[r as usize] {
                         *cur = (*cur).max(align);
@@ -4296,14 +4295,14 @@ fn canon_arg_dim_walk(
             Some(DimConstraint::DivArgDim { arg: a2, dim: d2, div }) if div > 1 => {
                 return match canon_arg_dim_walk(abi, a2, d2, seen) {
                     Err(c) if c.is_multiple_of(u64::from(div)) => Err(c / u64::from(div)),
-                    Ok(SymAtom::ArgDim(ca, cd)) => Ok(SymAtom::DivArgDim(ca, cd, div)),
-                    _ => Ok(SymAtom::ArgDim(arg, dim)),
+                    Ok(SymAtom::Dim(ca, cd)) => Ok(SymAtom::Div(ca, cd, div)),
+                    _ => Ok(SymAtom::Dim(arg, dim)),
                 };
             }
             _ => break,
         }
     }
-    Ok(SymAtom::ArgDim(arg, dim))
+    Ok(SymAtom::Dim(arg, dim))
 }
 
 fn canon_arg_dim(abi: &FormalKernelAbi, arg: u8, dim: u8) -> Result<SymAtom, u64> {
@@ -4323,8 +4322,8 @@ fn canon_scratch_factor(abi: &FormalKernelAbi, factor: ScratchFactor) -> Option<
         ScratchFactor::SubArgDim { arg, dim, sub } => match canon_arg_dim(abi, arg, dim) {
             Err(c) if c > u64::from(sub) => Some(SymProd::constant(c - u64::from(sub))),
             Err(_) => None,
-            Ok(SymAtom::ArgDim(a, d)) => {
-                Some(SymProd { atoms: vec![SymAtom::SubArgDim(a, d, sub)], scale: 1 })
+            Ok(SymAtom::Dim(a, d)) => {
+                Some(SymProd { atoms: vec![SymAtom::Sub(a, d, sub)], scale: 1 })
             }
             Ok(_) => None,
         },
@@ -4949,7 +4948,7 @@ pub(crate) fn verify_reduction_bounds_sound(
             }
         }
         let need_align = u64::from(bytes);
-        if align < need_align || (addr.offset as u64) % need_align != 0 {
+        if align < need_align || !(addr.offset as u64).is_multiple_of(need_align) {
             return Err(format!(
                 "reduction at `{}` is not {bytes}-byte aligned (proven align {align})",
                 program.text(pc)

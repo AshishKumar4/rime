@@ -13168,8 +13168,10 @@ mod tests {
             ],
         );
         let sums_f32: Vec<f32> = sums_out.buffers[3]
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_le_bytes(b))
             .collect();
         let decode_e4m3fn = |b: u8| -> f32 {
             let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
