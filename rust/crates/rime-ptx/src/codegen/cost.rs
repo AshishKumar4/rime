@@ -187,9 +187,10 @@ fn gemm_chains(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFa
     let columns = steps * f64::from(plan.tile_n);
     // A CTA stages its part of the tile's rows (a cluster pair's half of A; a Hopper or
     // 1-CTA Blackwell dense one-M-tile TMA product's A box is `req.m` rows).
-    let cluster = f64::from(plan.cluster_ctas);
-    let a_rows = crate::codegen::gemm::persistent::dense_a_box_rows(req, plan) * plan.cluster_ctas;
-    let staged = steps * stage_payload(req, plan, a_rows) / cluster;
+    let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
+    let a_m_mult = if matches!(family, NvidiaIsaFamily::HopperWgmmaTma) { plan.cluster_ctas } else { cta_div };
+    let a_rows = crate::codegen::gemm::persistent::dense_a_box_rows(req, plan) * a_m_mult;
+    let staged = steps * stage_payload(req, plan, a_rows) / f64::from(a_m_mult);
     // Price scalarized Hopper epilogue fallback when SMEM-staged/TMA epilogue does not fit, and
     // Hopper's TMA epilogue drain (`fence.proxy.async` + `cp.async.bulk.wait_group`) when it does.
     // In 2-WG ping-pong (`plan.pingpong`), the peer consumer warpgroup runs the next tile's WGMMAs
@@ -697,7 +698,7 @@ fn stage_payload(req: &GemmPlanRequest, plan: &GemmLaunchPlan, a_rows: u32) -> f
         row
     };
     // Hopper 2×1 cluster multicast writes the full B tile into each CTA's SMEM from one L2 read.
-    let b_copies = if plan.cluster_ctas > 1 && !plan.uses_cta_group_2 {
+    let b_copies = if matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma) && plan.cluster_ctas > 1 {
         f64::from(plan.cluster_ctas)
     } else {
         1.0
@@ -881,10 +882,16 @@ fn gemm_work(
         dtype => products_of(dtype, 2.0 * area as f64 * depth as f64)?,
     };
     let steps = tiles_m as f64 * tiles_n as f64 * (depth / i64::from(plan.tile_k)) as f64;
-    let a_rows = crate::codegen::gemm::persistent::dense_a_box_rows(req, plan) * plan.cluster_ctas;
+    let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
+    let n_peers = crate::codegen::gemm::plan::blackwell_a_mcast_peers(family, cta_div, plan.cluster_ctas);
+    let a_m_mult = if matches!(family, NvidiaIsaFamily::HopperWgmmaTma) { plan.cluster_ctas } else { cta_div };
+    let a_rows = crate::codegen::gemm::persistent::dense_a_box_rows(req, plan) * a_m_mult;
     // Each operand's rows of a tile's steps as they lie (`RawOperand::row_bytes`): one read through a program as its
-    // storage packs it, the rest in the product's type.
-    let a_lying = steps * f64::from(a_rows) * row(reads.a, plan.tile_k)?;
+    // storage packs it, the rest in the product's type. Blackwell cluster A-multicast reads A once per N-peer cluster.
+    let a_steps = tiles_m as f64
+        * (tiles_n as u64).div_ceil(u64::from(n_peers)) as f64
+        * (depth / i64::from(plan.tile_k)) as f64;
+    let a_lying = a_steps * f64::from(a_rows) * row(reads.a, plan.tile_k)?;
     let b_lying = steps * f64::from(plan.tile_n) * b_row(plan.tile_k)?;
     let staged = steps * stage_payload(req, plan, a_rows);
     let per_piece_prod = 128 / req.dtype.element_bits();
@@ -1157,7 +1164,15 @@ fn gemm_launch_geometry_with_hooks(
         };
         return Some((work, (plan.active_ctas.into(), resident.into(), threads, 0)));
     }
-    let programs = i64::try_from(gemm_tiles(req, plan)? * u64::from(plan.cluster_ctas)).ok()?;
+    let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
+    let n_peers = crate::codegen::gemm::plan::blackwell_a_mcast_peers(plan.family, cta_group, plan.cluster_ctas);
+    let clusters = match req.kind {
+        GemmKernelKind::Dense if n_peers > 1 => u64::from(req.m.div_ceil(plan.tile_m))
+            * u64::from(req.n.div_ceil(plan.tile_n).div_ceil(n_peers))
+            * u64::from(plan.splits.max(1)),
+        _ => gemm_tiles(req, plan)?,
+    };
+    let programs = i64::try_from(clusters * u64::from(plan.cluster_ctas)).ok()?;
     let by_threads = facts.resident_threads / plan.threads_per_block.max(1);
     let cta_smem = u64::from(plan.smem_bytes) + u64::from(facts.reserved_smem_per_cta);
     let by_memory = u64::from(facts.smem_per_sm)

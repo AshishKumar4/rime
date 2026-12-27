@@ -1775,17 +1775,90 @@ pub const fn derive_gemm_tma_box_mn(plan: GemmLaunchPlan, epilogue: GemmEpilogue
 
 /// Rows of A and of B that lie together in a stage, whoever loads them: a CTA's part of a pair's tile, and one half
 /// of a gated B.
-pub const fn derive_gemm_box_mn(plan: GemmLaunchPlan, epilogue: GemmEpilogue) -> (u32, u32) {
-    let m_div = if plan.uses_cta_group_2 {
-        2u32
-    } else if matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma) && plan.cluster_ctas >= 2 {
-        plan.cluster_ctas
+/// Rows of A each CTA in a cluster holds (`tile_m / cluster_ctas` on Hopper 2×1 B-multicast,
+/// else `tile_m / cta_group`).
+pub const fn gemm_local_m(
+    exec_family: NvidiaIsaFamily,
+    tile_m: u32,
+    cta_group: u32,
+    cluster_ctas: u32,
+) -> u32 {
+    let div = if matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) && cluster_ctas >= 2 {
+        cluster_ctas
     } else {
-        1u32
+        cta_group
     };
-    let n_div = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
-    let box_m = plan.tile_m / m_div;
-    let local_n = plan.tile_n / n_div;
+    if div == 0 { tile_m } else { tile_m / div }
+}
+
+/// Adjacent N-tile peers sharing one multicast A tile on Blackwell `tcgen05`
+/// (`cluster_ctas / cta_group ∈ {1, 2, 4}` on `BlackwellTcgen05Tmem`, else `1`).
+pub const fn blackwell_a_mcast_peers(
+    exec_family: NvidiaIsaFamily,
+    cta_group: u32,
+    cluster_ctas: u32,
+) -> u32 {
+    if matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && cta_group > 0
+        && cluster_ctas > cta_group
+        && cluster_ctas.is_multiple_of(cta_group)
+    {
+        cluster_ctas / cta_group
+    } else {
+        1
+    }
+}
+
+/// Selects the portable cluster size (`cta_group * n_peers` with `n_peers ∈ {1, 2, 4}`) for
+/// Blackwell `tcgen05` persistent dense TMA GEMMs sharing A via hardware TMA cluster multicast
+/// across adjacent N-tiles while preserving `>= 90%` SM fill.
+fn blackwell_a_mcast_cluster(
+    req: GemmPlanRequest,
+    facts: NvidiaTargetFacts,
+    tile_n: u32,
+    cta_group: u32,
+    persistent: bool,
+    loaded: GemmRows,
+) -> u32 {
+    if !matches!(req.kind, GemmKernelKind::Dense)
+        || !persistent
+        || req.uses_clc
+        || !loaded.a_tma
+        || !loaded.b_tma
+        || req.scale_mode.is_per_step()
+        || tile_n == 0
+        || cta_group == 0
+    {
+        return cta_group;
+    }
+    let tiles_n = (req.n - 1) / tile_n + 1;
+    let max_cluster = facts.portable_cluster_ctas;
+    let sms = facts.multiprocessors;
+    let c4 = cta_group * 4;
+    if c4 <= max_cluster
+        && c4 <= sms
+        && tiles_n >= 4
+        && (tiles_n % 4 == 0 || tiles_n >= 16)
+        && (((sms / c4) * c4) as u64) * 10 >= (sms as u64) * 9
+    {
+        return c4;
+    }
+    let c2 = cta_group * 2;
+    if c2 <= max_cluster
+        && c2 <= sms
+        && tiles_n >= 2
+        && (tiles_n % 2 == 0 || tiles_n >= 8)
+        && (((sms / c2) * c2) as u64) * 10 >= (sms as u64) * 9
+    {
+        return c2;
+    }
+    cta_group
+}
+
+pub const fn derive_gemm_box_mn(plan: GemmLaunchPlan, epilogue: GemmEpilogue) -> (u32, u32) {
+    let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
+    let box_m = gemm_local_m(plan.family, plan.tile_m, cta_group, plan.cluster_ctas);
+    let local_n = plan.tile_n / cta_group;
     let box_n = if epilogue.is_gated_packed() {
         match plan.family {
             NvidiaIsaFamily::BlackwellConsumerMmaTma => plan.tile_n / 4,
@@ -2118,7 +2191,10 @@ fn derive_plan_splits_and_ctas(
 /// FP32 sums and their finish where only load steps are known. See
 /// `derive_plan_splits_and_ctas` for the per-tile model.
 pub(crate) fn finished_splits(req: GemmPlanRequest, plan: GemmLaunchPlan, facts: NvidiaTargetFacts) -> bool {
-    let outputs = u64::from(req.m.div_ceil(plan.tile_m)) * u64::from(req.n.div_ceil(plan.tile_n));
+    let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
+    let n_peers = blackwell_a_mcast_peers(plan.family, cta_group, plan.cluster_ctas);
+    let tiles_n = req.n.div_ceil(plan.tile_n).div_ceil(n_peers);
+    let outputs = u64::from(req.m.div_ceil(plan.tile_m)) * u64::from(tiles_n);
     let steps = req.k.div_ceil(plan.tile_k);
     let output_steps = output_steps(req.dtype, plan.tile_m, plan.tile_n, plan.tile_k);
     finished_parts(outputs, steps, output_steps, facts.multiprocessors / plan.cluster_ctas) > 1
@@ -2373,7 +2449,7 @@ fn gemm_lay_rows(
     tile: (u32, u32, u32, u32, u32),
 ) -> Result<(SwizzleMode, GemmRows, u32), GemmPlanError> {
     let (tile_m, tile_n, tile_k, cta_group, cluster_ctas) = tile;
-    let local_m = tile_m / cluster_ctas;
+    let local_m = gemm_local_m(exec_family, tile_m, cta_group, cluster_ctas);
     let local_n = tile_n / cta_group;
     let swizzle = gemm_stage_swizzle(req, exec_family, rows, local_m, tile_n, tile_k);
     let loaded = gemm_loaded_rows(req, exec_family, rows, local_n, tile_k, swizzle);
@@ -2448,6 +2524,7 @@ fn gemm_grid(
     exec_family: NvidiaIsaFamily,
     facts: NvidiaTargetFacts,
     tile: (u32, u32, u32),
+    cta_group: u32,
     cluster_ctas: u32,
     persistent: bool,
     stage_split_cap: bool,
@@ -2457,7 +2534,9 @@ fn gemm_grid(
     let (out_m, out_n, red_k) =
         if is_tgmm { (req.n, req.k, req.m) } else { (req.m, req.n, req.k) };
     let tiles_m = (out_m - 1) / tile_m + 1;
-    let tiles_n = (out_n - 1) / tile_n + 1;
+    let tiles_n_raw = (out_n - 1) / tile_n + 1;
+    let n_peers = blackwell_a_mcast_peers(exec_family, cta_group, cluster_ctas);
+    let tiles_n = (tiles_n_raw - 1) / n_peers + 1;
     let k_tiles = (red_k - 1) / tile_k + 1;
     let (splits, active_ctas) = derive_plan_splits_and_ctas(
         req,
@@ -2484,7 +2563,7 @@ fn gemm_grid(
         1
     } else {
         let programs = facts.multiprocessors / cluster_ctas;
-        derive_planar_snake_band((tile_m, tile_n), (tiles_m, tiles_n), programs, req.gather_mode)
+        derive_planar_snake_band((tile_m, tile_n * n_peers), (tiles_m, tiles_n), programs, req.gather_mode)
     };
     // Per-step scaling overlaps turns across K-steps, grouped/CLC kernels walk tiles dynamically,
     // and persistent dense kernels take turns only when total output tiles exceed launched clusters.
@@ -2762,7 +2841,7 @@ fn ring_stage_bytes(
     {
         return placed_stage_bytes(
             req.dtype,
-            tile_m / cluster_ctas,
+            gemm_local_m(exec_family, tile_m, cta_group, cluster_ctas),
             tile_n / cta_group,
             tile_k,
             1,
@@ -3074,6 +3153,12 @@ fn plan_gemm_rows(
     if matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) && cluster_ctas > 1 && !loaded.b_tma {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
+    let cluster_ctas = if matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        blackwell_a_mcast_cluster(req, facts, tile_n, cta_group, persistent, loaded)
+    } else {
+        cluster_ctas
+    };
+    let tile = (tile_m, tile_n, tile_k, cta_group, cluster_ctas);
     let threads_per_block = gemm_threads(req, exec_family, facts, warpgroups, loaded.a_tma)?;
     if tile_k == 0 {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
@@ -3087,6 +3172,7 @@ fn plan_gemm_rows(
         exec_family,
         facts,
         (tile_m, tile_n, tile_k),
+        cta_group,
         cluster_ctas,
         persistent,
         stage_split_cap,

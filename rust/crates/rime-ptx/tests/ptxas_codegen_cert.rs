@@ -4098,6 +4098,42 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
         }
+
+        // Blackwell `tcgen05` cluster TMA A-multicast (`cta_group::1` 4-CTA and `cta_group::2` 8-CTA):
+        // certify 0 B spills across K-minor, N-minor (`b_kn`), and SwiGLU.
+        if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+            for (tag, tm, tn, ep, b_kn, want_cl) in [
+                ("bw_amcast_g1_cl4_bkn", 64u32, 64u32, GemmEpilogue::Plain, true, 4u32),
+                ("bw_amcast_g2_cl8_kminor", 256, 128, GemmEpilogue::Plain, false, 8),
+                ("bw_amcast_g2_cl8_bkn", 256, 64, GemmEpilogue::Plain, true, 8),
+                ("bw_amcast_g2_cl8_swiglu", 256, 128, GemmEpilogue::SwigluPacked, true, 8),
+            ] {
+                let k = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                    target_sm: sm,
+                    req: GemmPlanRequest {
+                        kind: GemmKernelKind::Dense,
+                        dtype: MmaDType::Bf16,
+                        output_dtype: GemmOutputDType::Bf16,
+                        epilogue: ep,
+                        m: 256,
+                        n: 4096,
+                        k: 4096,
+                        requested_tile_m: tm,
+                        requested_tile_n: tn,
+                        requested_tile_k: 64,
+                        ..base_req
+                    },
+                    b_kn,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                })
+                .unwrap();
+                assert_eq!(k.formal_abi.required_cluster, [want_cl, 1, 1], "{tag}");
+                check_clean_cubin(tag, &k, sm, &k.module.kernels[0].name, ptxas, &scratch, &mut report);
+            }
+        }
     }
     report
 }
