@@ -3946,7 +3946,7 @@ mod tests {
         for &(accurate, inverse_rounded) in &[(true, false), (false, false), (true, true)] {
             let s = RowNormSpec { accurate, inverse_rounded, ..full_spec };
             let bwd_inv = emit_row_norm_bwd_ptx_with_operands(s, inv_ops, facts).unwrap();
-            assert!(bwd_inv.symbol.contains("_sinv"));
+            assert!(bwd_inv.symbol.starts_with("rime_rows_rmsnorm_bwd_bf16_"));
             let res_bwd_inv = run_ptx_grid(
                 &bwd_inv.ptx_text,
                 [rows as u32, 1],

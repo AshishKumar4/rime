@@ -386,7 +386,7 @@ jobs:
           target = rime.facts_catalog_targets()["sm103"]
           assert type(target).__module__ == "rime._rime"
           assert pickle.loads(pickle.dumps(target)) == target
-          assert ".entry rime_gemm_s4_" in rime.codegen_emit_stage4_gemm_ptx("sm_103a", m=128, n=128, k=128)["ptx_text"]
+          assert ".entry rime_gemm_bf16_" in rime.codegen_emit_stage4_gemm_ptx("sm_103a", m=128, n=128, k=128)["ptx_text"]
           # Every public name has its sources' digest, and nothing else has one.
           import importlib.resources, json
           parts = json.loads((importlib.resources.files("rime") / "parts.json").read_text())

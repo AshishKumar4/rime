@@ -2568,11 +2568,34 @@ mod tests {
                 has_inplace_accumulator: false,
             };
             let splits = plan_region_with_output_dims(&request).expect("plan_region").splits;
-            let (_, launch) = plan_and_compile(COMPOSITE_GROUPED_TGMM, h100, operands, results, Vec::new(), false);
-            let ran: u32 = launch.entry_symbol.split("_sp").nth(1).and_then(|rest| rest.split('_').next())
-                .and_then(|parts| parts.parse().ok())
-                .unwrap_or_else(|| panic!("{}: no splits in its name", launch.entry_symbol));
-            assert_eq!(splits, Some(ran), "{sm_count} SMs: {}", launch.entry_symbol);
+            let (_, compiled) =
+                plan_and_compile_emitted(COMPOSITE_GROUPED_TGMM, h100, operands, results, Vec::new(), false);
+            let ptx_splits: Option<u32> = compiled.emitted[0]
+                .kernel
+                .module
+                .kernels[0]
+                .body
+                .stmts()
+                .iter()
+                .flat_map(|s| s.iter())
+                .find_map(|stmt| match stmt {
+                    rime_ptx::codegen::inst::PtxStmt::Op {
+                        inst: rime_ptx::codegen::inst::PtxInst::Scalar {
+                            op: rime_ptx::codegen::inst::ScalarOp::DivU32,
+                            dst,
+                            srcs,
+                        },
+                        ..
+                    } if dst.to_string() == "%r_sp_sz" => match srcs.get(1) {
+                        Some(rime_ptx::codegen::inst::Operand::Imm(
+                            rime_ptx::codegen::inst::Imm::Dec(n),
+                        )) => u32::try_from(*n).ok(),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+            let ran = ptx_splits.unwrap_or(1);
+            assert_eq!(splits, Some(ran), "{sm_count} SMs: {}", compiled.response.launches[0].entry_symbol);
         }
     }
 
@@ -2746,7 +2769,7 @@ mod tests {
             false,
         );
         assert!(b300_plan.output_aliases.is_empty());
-        assert!(b300_res.entry_symbol.contains("rime_gemm_s4_bf16"));
+        assert!(b300_res.entry_symbol.starts_with("rime_gemm_bf16_"));
         assert_eq!(b300_res.tma_descriptors.len(), 2);
         assert!(b300_res.tma_descriptors.iter().all(|t| t.rank == 2 && !t.is_result));
         assert!(b300_res.use_pdl);
@@ -2764,7 +2787,8 @@ mod tests {
             vec![("epilogue".into(), AttrValue::Str("swiglu".into()))],
             false,
         );
-        assert!(h100_swiglu.entry_symbol.contains("swiglu"));
+        assert!(h100_swiglu.entry_symbol.starts_with("rime_gemm_bf16_"));
+        assert_ne!(h100_swiglu.entry_symbol, b300_res.entry_symbol);
         assert_eq!(h100_swiglu.tma_descriptors.len(), 3);
         assert!(h100_swiglu.tma_descriptors[2].is_result);
 
@@ -2823,8 +2847,7 @@ mod tests {
             ],
             false,
         );
-        assert!(fp8_step.entry_symbol.contains("step128"));
-        assert!(fp8_step.entry_symbol.contains("f8e4m3"));
+        assert!(fp8_step.entry_symbol.starts_with("rime_gemm_f8e4m3_"));
 
         // 5. B300 post-GEMM NVFP4 quantizing epilogue (2 results + explicit f32 `out_tensor_scale`).
         for splits in [1, 2] {
@@ -2983,7 +3006,7 @@ mod tests {
             vec![("gather_mode".into(), AttrValue::Str("gathered_steps".into()))],
             false,
         );
-        assert!(tgmm_f32.entry_symbol.contains("rime_tgmm_bf16_f32_sp32_gath"));
+        assert!(tgmm_f32.entry_symbol.starts_with("rime_tgmm_bf16_"));
         assert!(tgmm_f32_plan.output_aliases.is_empty());
         assert_eq!(tgmm_f32.zeroed_output_indices, vec![0]);
         assert!(tgmm_f32.arg_bindings.contains(&KernelArgBinding::ScalarU32(4)));
@@ -3003,7 +3026,7 @@ mod tests {
             ],
             false,
         );
-        assert!(tgmm_acc.entry_symbol.contains("rime_tgmm_bf16_f32_sp32_gath"));
+        assert!(tgmm_acc.entry_symbol.starts_with("rime_tgmm_bf16_"));
         assert_eq!(
             tgmm_acc_plan.output_aliases,
             vec![OutputAlias { result_index: 0, operand_index: 4 }]
@@ -3021,7 +3044,8 @@ mod tests {
             ],
             false,
         );
-        assert!(tgmm_det.entry_symbol.contains("rime_tgmm_bf16_f32_sp1_gath"));
+        assert!(tgmm_det.entry_symbol.starts_with("rime_tgmm_bf16_"));
+        assert_ne!(tgmm_det.entry_symbol, tgmm_f32.entry_symbol);
         assert!(tgmm_det.zeroed_output_indices.is_empty());
         assert_eq!(
             Stage4GemmPlan::decode(&tgmm_det_plan.backend_config)
@@ -3051,7 +3075,8 @@ mod tests {
             ],
             false,
         );
-        assert!(tgmm_both.entry_symbol.contains("rime_tgmm_bf16_f32_sp1_gboth"), "{}", tgmm_both.entry_symbol);
+        assert!(tgmm_both.entry_symbol.starts_with("rime_tgmm_bf16_"), "{}", tgmm_both.entry_symbol);
+        assert_ne!(tgmm_both.entry_symbol, tgmm_det.entry_symbol);
         for rows in [16_384, 6_000, 8_192] {
             assert!(tgmm_both.arg_bindings.contains(&KernelArgBinding::ScalarU32(rows)), "{rows}");
         }
@@ -3064,7 +3089,8 @@ mod tests {
             vec![("gather_mode".into(), AttrValue::Str("gathered_steps".into()))],
             false,
         );
-        assert!(tgmm_bf16.entry_symbol.contains("rime_tgmm_bf16_bf16_sp1_gath"));
+        assert!(tgmm_bf16.entry_symbol.starts_with("rime_tgmm_bf16_"));
+        assert_ne!(tgmm_bf16.entry_symbol, tgmm_det.entry_symbol);
         assert!(tgmm_bf16.zeroed_output_indices.is_empty());
 
         // Skinny BLOCK_M=16 weight-only MXFP8 grouped_gmm (`scale_mode="mxfp8_w"`).
@@ -3087,7 +3113,7 @@ mod tests {
             ],
             false,
         );
-        assert!(wmx.entry_symbol.contains("rime_gmm_bf16_bf16_swiglu_gath_mxfp8_w_rpa_16x64x64"));
+        assert!(wmx.entry_symbol.starts_with("rime_gmm_bf16_"));
         assert_eq!(
             Stage4GemmPlan::decode(&wmx_plan.backend_config).unwrap().encode().unwrap(),
             wmx_plan.backend_config
@@ -3112,7 +3138,8 @@ mod tests {
             ],
             false,
         );
-        assert!(wnv.entry_symbol.contains("rime_gmm_bf16_f32_plain_gath_nvfp4_w_16x64x64"));
+        assert!(wnv.entry_symbol.starts_with("rime_gmm_bf16_"));
+        assert_ne!(wnv.entry_symbol, wmx.entry_symbol);
         assert_eq!(
             Stage4GemmPlan::decode(&wnv_plan.backend_config).unwrap().encode().unwrap(),
             wnv_plan.backend_config
@@ -3133,7 +3160,7 @@ mod tests {
                 Vec::new(),
                 false,
             );
-            assert!(small_tgmm.entry_symbol.contains("rime_tgmm_bf16_f32_sp"));
+            assert!(small_tgmm.entry_symbol.starts_with("rime_tgmm_bf16_"));
         }
 
         // Reject legacy `[splits * G, N, K]` return shape `[32, 128, 128]`.
@@ -3771,7 +3798,7 @@ mod tests {
             ],
             false,
         );
-        assert!(gmm_kn_comp.entry_symbol.contains("_kn"));
+        assert!(gmm_kn_comp.entry_symbol.starts_with("rime_gmm_bf16_"));
         assert_eq!(gmm_kn_comp.tma_descriptors.len(), 2);
         let dec_gkn = Stage4GemmPlan::decode(&gmm_kn_plan.backend_config).unwrap();
         assert!(dec_gkn.b_kn && dec_gkn.req.n == 256 && dec_gkn.req.k == 512);
@@ -3871,7 +3898,8 @@ mod tests {
             ],
             false,
         );
-        assert!(gsc_comp.entry_symbol.contains("_kn_sc7"));
+        assert!(gsc_comp.entry_symbol.starts_with("rime_gmm_bf16_"));
+        assert_ne!(gsc_comp.entry_symbol, gmm_kn_comp.entry_symbol);
         let dec_gsc = Stage4GemmPlan::decode(&gsc_plan.backend_config).unwrap();
         assert_eq!(dec_gsc.epilogue_scales.to_mask(), 0x07);
         assert_eq!(dec_gsc.encode().unwrap(), gsc_plan.backend_config);
@@ -3897,7 +3925,7 @@ mod tests {
         let dec_mx_ti = Stage4GemmPlan::decode(&mx_ti_plan.backend_config).unwrap();
         assert!(dec_mx_ti.input_tiled_scales && !dec_mx_ti.req.tiled_scales);
         assert_eq!(dec_mx_ti.encode().unwrap(), mx_ti_plan.backend_config);
-        assert!(mx_ti_comp.entry_symbol.contains("_its"));
+        assert!(mx_ti_comp.entry_symbol.starts_with("rime_gemm_f8e4m3_"));
 
         let (gmm_mx_plan, gmm_mx_comp) = plan_and_compile(
             COMPOSITE_GROUPED_GMM,
@@ -3931,8 +3959,7 @@ mod tests {
                 && dec_gmm_mx.epilogue_scales.to_mask() == 0x07
         );
         assert_eq!(dec_gmm_mx.encode().unwrap(), gmm_mx_plan.backend_config);
-        assert!(gmm_mx_comp.entry_symbol.contains("_its"));
-        assert!(gmm_mx_comp.entry_symbol.contains("_rpa"));
+        assert!(gmm_mx_comp.entry_symbol.starts_with("rime_gmm_f8e4m3_"));
 
         // Dense `round_pre_act=true` on `swiglu_packed` + rejection on `plain`.
         let (rpa_plan, rpa_comp) = plan_and_compile(
@@ -3949,7 +3976,7 @@ mod tests {
             ],
             false,
         );
-        assert!(rpa_comp.entry_symbol.contains("_rpa"));
+        assert!(rpa_comp.entry_symbol.starts_with("rime_gemm_bf16_"));
         let dec_rpa = Stage4GemmPlan::decode(&rpa_plan.backend_config).unwrap();
         assert!(dec_rpa.round_pre_act);
         assert_eq!(dec_rpa.encode().unwrap(), rpa_plan.backend_config);
@@ -3993,7 +4020,7 @@ mod tests {
         let dec_tgmm_nv = Stage4GemmPlan::decode(&tgmm_nv_plan.backend_config).unwrap();
         assert!(dec_tgmm_nv.input_tiled_scales && dec_tgmm_nv.req.m == 512);
         assert_eq!(dec_tgmm_nv.encode().unwrap(), tgmm_nv_plan.backend_config);
-        assert!(tgmm_nv_comp.entry_symbol.contains("_its"));
+        assert!(tgmm_nv_comp.entry_symbol.starts_with("rime_tgmm_nvfp4_"));
 
         // Native F4E2M1Fn inputs + F8E4M3Fn scales (dense NVFP4) and native F8E8M0Fnu scales (MXFP8 + hook).
         let (nv_native_plan, nv_native_comp) = plan_and_compile(

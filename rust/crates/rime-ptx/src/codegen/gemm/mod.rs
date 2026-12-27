@@ -11174,7 +11174,7 @@ mod tests {
             GroupedCall { first: true, ..GroupedCall::default() },
         )
         .unwrap();
-        assert!(banked.symbol.contains("gath_kn_bank"), "{}", banked.symbol);
+        assert!(banked.symbol.starts_with("rime_gmm_bf16_"), "{}", banked.symbol);
     }
 
     #[test]
@@ -11234,7 +11234,7 @@ mod tests {
                 facts,
             )
             .unwrap();
-            assert!(k.symbol.contains("nvfp4_w_16x64x64"), "{}", k.symbol);
+            assert!(k.symbol.starts_with("rime_gmm_bf16_"), "{}", k.symbol);
             let res = run_ptx_grid(
                 &k.ptx_text,
                 [plan.active_ctas, 1],

@@ -446,15 +446,15 @@ pub fn emit_row_map_ptx_with_facts(
         sig.push('|');
         sig.push_str(&out.tag_string());
     }
-    let digest = &blake3::hash(sig.as_bytes()).to_hex()[..12];
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_rows_map_{}{}_t{}_{}_{}",
         if spec.accurate { "acc" } else { "fast" },
         if spec.uses_pdl { "_pdl" } else { "" },
         stride,
-        digest,
+        sig,
         arch,
     );
+    let kernel_name = crate::codegen::ir::kernel_symbol("rime_rows_map", &spec_key);
 
     let mut body = Vec::with_capacity(256);
     body.push("// Stage 4 general row-wise element program (rime.row_map)".into());

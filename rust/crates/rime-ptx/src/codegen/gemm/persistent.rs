@@ -3261,7 +3261,7 @@ fn plan_dense(
         String::new()
     };
     let hook_tag = hooks.tag();
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}_{}",
         spec.req.dtype.ptx_elem(),
         spec.req.output_dtype.tag(),
@@ -3286,6 +3286,10 @@ fn plan_dense(
         if spec.req.uses_pdl { "_pdl" } else { "" },
         hook_tag,
         arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_gemm_{}", spec.req.dtype.tag()),
+        &spec_key,
     );
 
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family, facts)?;
@@ -3609,7 +3613,7 @@ fn plan_pair<'a>(
     } else {
         String::new()
     };
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_gemm_s4_finish_{}_{}{}{}{}{}{}{}_{}",
         req.output_dtype.tag(),
         req.epilogue.tag(),
@@ -3620,6 +3624,10 @@ fn plan_pair<'a>(
         geom_tag,
         Hooks { a: None, b: None, ..hooks }.tag(),
         spec.target_sm.ptx_arch_name().unwrap_or("sm_100a"),
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_gemm_finish_{}", req.output_dtype.tag()),
+        &spec_key,
     );
     // The sums' arguments: A and B and their input scales, then their programs' sides, the whole product's last.
     let finish_args = formal_abi.arg_specs.len() as u32;

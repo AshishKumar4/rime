@@ -4049,7 +4049,7 @@ pub fn plan_grouped_gmm_called(
         if call.first { "_bank" } else { "" },
         if call.scatter { "_sct" } else { "" }
     );
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
@@ -4069,6 +4069,10 @@ pub fn plan_grouped_gmm_called(
         plan.tile_n,
         plan.tile_k,
         arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_gmm_{}", req.dtype.tag()),
+        &spec_key,
     );
 
     let (params, formal_abi) = build_gmm_abi_and_params(spec, plan, b_kn_swz, call)?;
@@ -6273,7 +6277,7 @@ fn plan_grouped_tgmm_internal(
         }
         _ => String::new(),
     };
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_tgmm_{}_{}_sp{}_{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
@@ -6296,6 +6300,10 @@ fn plan_grouped_tgmm_internal(
         plan.tile_n,
         plan.tile_k,
         arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_tgmm_{}", req.dtype.tag()),
+        &spec_key,
     );
 
     let in_mask = mma_dtype_mask(req.dtype);
@@ -6993,7 +7001,7 @@ fn plan_tgmm_pair<'a>(
         .collect();
 
     let sc_tag = if scales.any() { format!("_sc{:x}", scales.to_mask()) } else { String::new() };
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_tgmm_finish_{}_sp{}{}{}{}{}_{}",
         req.output_dtype.tag(),
         sums_plan.splits,
@@ -7002,6 +7010,10 @@ fn plan_tgmm_pair<'a>(
         if req.accurate { "_accurate" } else { "" },
         Hooks { a: None, b: None, ..hooks }.tag(),
         spec.target_sm.ptx_arch_name().unwrap_or("sm_100a"),
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_tgmm_finish_{}", req.output_dtype.tag()),
+        &spec_key,
     );
     let finish = PlannedGemmKernel {
         target_sm: spec.target_sm,

@@ -252,7 +252,7 @@ pub fn emit_reduction_kernel_with_facts(
         ReductionEpilogue::SiluGate => "silugate",
         ReductionEpilogue::RowQuantizeFp8E4M3 => "fp8q",
     };
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_{}_{}_{}_{}_w{}_b{}_r{}{}_{}",
         spec.kind.tag(),
         spec.io_dtype.tag(),
@@ -263,6 +263,10 @@ pub fn emit_reduction_kernel_with_facts(
         u8::from(spec.has_residual),
         if spec.uses_pdl { "_pdl" } else { "" },
         arch_tag,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_{}_{}", spec.kind.tag(), spec.io_dtype.tag()),
+        &spec_key,
     );
 
     let mut params = vec![

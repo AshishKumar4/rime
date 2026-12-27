@@ -379,7 +379,7 @@ pub fn plan_splitk_gemv_hooked(
         req.output_dtype,
     )?;
 
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_gemv_{}{}_{}_{}_bk{}_sp{}{}{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if is_quant_w {
@@ -398,6 +398,10 @@ pub fn plan_splitk_gemv_hooked(
         if req.uses_pdl { "_pdl" } else { "" },
         hooks.tag(),
         arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_gemv_{}", spec.io_dtype.tag()),
+        &spec_key,
     );
 
     let in_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
@@ -1626,7 +1630,7 @@ pub fn plan_splitk_gemv_merge_with_facts(
     };
     let isa_plan = legalize_gemm_aux_request(legalize_req, facts, req.dtype, req.output_dtype)?;
 
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_gemv_merge_{}_{}_{}_sp{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         req.output_dtype.tag(),
@@ -1637,6 +1641,10 @@ pub fn plan_splitk_gemv_merge_with_facts(
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
         arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_gemv_merge_{}", spec.io_dtype.tag()),
+        &spec_key,
     );
 
     let out_mask = gemv_output_mask(req.output_dtype);

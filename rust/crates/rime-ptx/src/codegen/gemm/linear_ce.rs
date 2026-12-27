@@ -1676,7 +1676,7 @@ pub fn plan_linear_ce_fwd_with_facts(
     let isa_plan =
         legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
 
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_lce_fwd_{}_{}{}{}{}{}{}_{}x{}x{}_{}",
         req.dtype.ptx_elem(),
         req.epilogue.tag(),
@@ -1689,6 +1689,10 @@ pub fn plan_linear_ce_fwd_with_facts(
         plan.tile_n,
         plan.tile_k,
         arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_lce_fwd_{}", req.dtype.tag()),
+        &spec_key,
     );
 
     let (params, formal_abi) = build_linear_ce_fwd_abi(spec, plan)?;
@@ -1781,14 +1785,16 @@ pub fn plan_linear_ce_merge_with_facts(
         uses_pdl: req.uses_pdl,
     };
     let isa_plan = legalize_gemm_aux_request(legalize_req, facts, req.dtype, req.output_dtype)?;
-
-    let kernel_name = format!(
-        "rime_lce_merge{}{}{}{}_{}",
-        if spec.emit_best { "_best" } else { "" },
-        if spec.keep_oob_logsumexp { "_oob_lse" } else { "" },
-        if req.accurate { "_acc" } else { "" },
-        if req.uses_pdl { "_pdl" } else { "" },
-        arch,
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        "rime_lce_merge",
+        &format!(
+            "rime_lce_merge{}{}{}{}_{}",
+            if spec.emit_best { "_best" } else { "" },
+            if spec.keep_oob_logsumexp { "_oob_lse" } else { "" },
+            if req.accurate { "_acc" } else { "" },
+            if req.uses_pdl { "_pdl" } else { "" },
+            arch,
+        ),
     );
 
     let f32_mask = dtype_bit(BufferDType::F32);

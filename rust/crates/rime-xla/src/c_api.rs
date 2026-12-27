@@ -446,7 +446,7 @@ mod tests {
         });
         assert_eq!(kresp.launches.len(), 1);
         let launch = &kresp.launches[0];
-        assert!(launch.entry_symbol.starts_with("rime_gemm_s4_"));
+        assert!(launch.entry_symbol.starts_with("rime_gemm_bf16_"));
         assert_eq!(launch.block_dims, [256, 1, 1]);
         assert_eq!(
             launch.arg_bindings,
