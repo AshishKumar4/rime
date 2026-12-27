@@ -38,6 +38,7 @@ use crate::codegen::recurrence::{
     DecayKind, PlannedRecurrenceKernel, finalize_planned_recurrence_kernel, gram,
     legalize_recurrence_request, select_recurrence_tile,
 };
+use crate::codegen::recurrence::chunk_fwd::publish_copies;
 use crate::codegen::recurrence::heads::{
     CHUNK, Column, SPAN_F32, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand,
     documents_within, emit_batch_rows, emit_chunk_count, emit_chunk_span, emit_chunk_starts,
@@ -3080,10 +3081,15 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         }
         body.push("bar.sync 0;".into());
     };
+    // A chunk's rows of 16-bit tokens, `width` wide, every 16-byte copy of the CTA in flight at once (`cp.async`),
+    // zero past its tokens; published once the copies a step needs have landed.
+    let copied = |body: &mut Vec<String>, src: &str, dst: &str, width: u32, stride: u64, label: &str| {
+        emit_copy_rows(body, src, dst, c, width * 2, width * 2, stride * 2, CopyOrder::Matrix { core: core_matrix },
+                       Tail::Zeros("%r_valid"), threads, label);
+    };
     let tokens = |body: &mut Vec<String>, src, dst, label| {
-        emit_stage_tile(body, Staged::Narrow, src, dst, (c, "%r_valid"), (vq, vq), token_stride(hv, dv),
-                        core_matrix, threads, label);
-        publish(body);
+        copied(body, src, dst, vq, token_stride(hv, dv), label);
+        publish_copies(body, core_matrix);
     };
     let product = |body: &mut Vec<String>, op, dst, sign, adjoint: bool, columns: u32| {
         // dH held in registers replaces dO a chunk at a time. The
@@ -3179,15 +3185,9 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     //    exp2(g_end[d] - g[i, d])`, and stage `Q_c[C, dk]` into `stage_a` and `K_c[C, dk]` into `stage_b`: a packed
     //    chunk's `dQ_inter` past its first document zero (the entering state its first document's) and `dK_inter`
     //    before its last document zero (the leaving state its last's).
-    emit_stage_tile(
-        &mut body, Staged::Narrow, "%rd_q_c", "%r_sa_addr", (c, "%r_valid"), (dk, dk), token_stride(hk, width), core_matrix,
-        plan.threads_per_block, "QC",
-    );
-    emit_stage_tile(
-        &mut body, Staged::Narrow, "%rd_k_c", "%r_sb_addr", (c, "%r_valid"), (dk, dk), token_stride(hk, width), core_matrix,
-        plan.threads_per_block, "KC",
-    );
-    publish(&mut body);
+    copied(&mut body, "%rd_q_c", "%r_sa_addr", dk, token_stride(hk, width), "QC");
+    copied(&mut body, "%rd_k_c", "%r_sb_addr", dk, token_stride(hk, width), "KC");
+    publish_copies(&mut body, core_matrix);
     if decays || documents {
         scale_inter(&mut body, spec, core_matrix, dk, c, threads / 32);
         body.push("bar.sync 0;".into());
