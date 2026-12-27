@@ -2620,15 +2620,14 @@ mod tests {
                 operand_index: 5,
             }]
         );
-        assert_eq!(
-            Stage4RecurrencePlan::decode(&dqdh_plan.backend_config)
-                .unwrap()
-                .encode()
-                .unwrap(),
-            dqdh_plan.backend_config
-        );
+        let decoded = Stage4RecurrencePlan::decode(&dqdh_plan.backend_config).unwrap();
+        assert_eq!(decoded.encode().unwrap(), dqdh_plan.backend_config);
         let dqdh_compiled = compile_planned(&dqdh_req, &dqdh_plan);
-        assert_eq!(dqdh_compiled.grid_dims, [4, 1, 1]);
+        // The grid must cover every value column of each head exactly once,
+        // including when the device has room for several CTAs per head.
+        let tile = decoded.plan_kernel().unwrap().launch_plan.unwrap();
+        let [heads, blocks, depth] = dqdh_compiled.grid_dims;
+        assert_eq!([heads, blocks * tile.value_block, depth], [4, 128, 1]);
         assert!(dqdh_compiled.use_pdl);
 
         // Explicit `requested_value_block = 64` splits Dv=128 into 2 CTAs along grid.y (`[4, 2, 1]`)
