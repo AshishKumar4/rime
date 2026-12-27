@@ -3448,38 +3448,36 @@ private theorem blackwell_select_raw_tile_spec
               step as ⟨i, _⟩
               simp only [lift, bind_ok]
               step as ⟨i2, _⟩
-              simp only [lift, bind_ok]
               step as ⟨i4, _⟩
-              try simp only [lift, bind_ok, WP.spec_ok]
-              try rfl
             · simp only [hn256, ↓reduceIte, WP.spec_ok]
           · simp only [hm128, ↓reduceIte, WP.spec_ok]
     apply WP.spec_bind hgrp_wide
     rintro ⟨facts1, grp_wide_n⟩ hf1
     dsimp only at hf1
     subst facts1
-    have hdef_tn :
-        (do
-          let b4 ← codegen.gemm.plan.is_dense_2cta_256n
-            { req with kind := gkk, scale_mode := gsm }
-            facts eff_m eff_n min_1cta_tn
-          if b4 = true then ok 256#u32
-          else if grp_wide_n = true then ok 256#u32
-          else do
-            let b5 ← codegen.gemm.plan.is_dense_odd_half_n
-              { req with kind := gkk, scale_mode := gsm } eff_n min_1cta_tn
-            if b5 = true then eff_n / 2#u32
-            else if eff_n ≥ 128#u32 then ok 128#u32
-            else if grp_plain = true then
-              if eff_n ≤ 16#u32 then ok 16#u32
-              else if grp_plain = true then
-                if eff_n ≤ 32#u32 then ok 32#u32
-                else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32
-              else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32
-            else if grp_plain = true then
-              if eff_n ≤ 32#u32 then ok 32#u32
-              else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32
-            else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32) ⦃ _ => True ⦄ := by
+    let def_tn : Result Std.U32 := do
+      let b4 ← codegen.gemm.plan.is_dense_2cta_256n
+        { req with kind := gkk, scale_mode := gsm }
+        facts eff_m eff_n min_1cta_tn
+      if b4 = true then ok 256#u32
+      else if grp_wide_n = true then ok 256#u32
+      else do
+        let b5 ← codegen.gemm.plan.is_dense_odd_half_n
+          { req with kind := gkk, scale_mode := gsm } eff_n min_1cta_tn
+        if b5 = true then eff_n / 2#u32
+        else if eff_n ≥ 128#u32 then ok 128#u32
+        else if grp_plain = true then
+          if eff_n ≤ 16#u32 then ok 16#u32
+          else if grp_plain = true then
+            if eff_n ≤ 32#u32 then ok 32#u32
+            else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32
+          else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32
+        else if grp_plain = true then
+          if eff_n ≤ 32#u32 then ok 32#u32
+          else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32
+        else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32
+    have hdef_tn : def_tn ⦃ _ => True ⦄ := by
+      dsimp only [def_tn]
       step as ⟨b_2cta⟩
       cases b_2cta
       · simp only [Bool.false_eq_true, ↓reduceIte]
@@ -3494,8 +3492,8 @@ private theorem blackwell_select_raw_tile_spec
     have hetn :
         (if req.requested_tile_n > 0#u32 then ok req.requested_tile_n
          else if rows_lie = true then
-           if eff_n ≥ 128#u32 then ok eff_tn else _
-         else _) ⦃ _ => True ⦄ := by
+           if eff_n ≥ 128#u32 then ok eff_tn else def_tn
+         else def_tn) ⦃ _ => True ⦄ := by
       by_cases hrtn : req.requested_tile_n > 0#u32
       · simp only [hrtn, ↓reduceIte, WP.spec_ok]
       · simp only [hrtn, ↓reduceIte]
@@ -3546,23 +3544,66 @@ private theorem blackwell_select_raw_tile_spec
             · simp only [hn128, ↓reduceIte]
               simp only [lift, bind_ok]
               step as ⟨i1, _⟩
-              simp only [lift, bind_ok]
               step as ⟨i3, _⟩
-              simp only [lift, bind_ok, WP.spec_ok]
             · simp only [hn128, ↓reduceIte, WP.spec_ok]
           · simp only [hg1, ↓reduceIte, WP.spec_ok]
     apply WP.spec_bind hsparse
     rintro ⟨facts2, sparse_gmm_n128⟩ hf2
-    dsimp only at hf2
-    subst hf2
+    dsimp only at hf2 ⊢
+    subst facts2
+    have hsmall :
+        (if req.requested_tile_n > 0#u32 then ok (64#u32, eff_tn1, 1#u32)
+         else if min_1cta_tn > 64#u32 then ok (64#u32, min_1cta_tn, 1#u32)
+         else if sparse_gmm_n128 = true then ok (64#u32, 128#u32, 1#u32)
+         else ok (64#u32, 64#u32, 1#u32))
+        ⦃ res => (res.2.2.val = 1 ∨ res.2.2.val = 2) ∧ (¬ KindAllows2Cta req.kind → res.2.2.val = 1) ⦄ := by
+      by_cases h1 : req.requested_tile_n > 0#u32
+      · simp only [h1, ↓reduceIte, WP.spec_ok]; exact ⟨Or.inl rfl, fun _ => rfl⟩
+      simp only [h1, ↓reduceIte]
+      by_cases h2 : min_1cta_tn > 64#u32
+      · simp only [h2, ↓reduceIte, WP.spec_ok]; exact ⟨Or.inl rfl, fun _ => rfl⟩
+      simp only [h2, ↓reduceIte]
+      cases sparse_gmm_n128
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact ⟨Or.inl rfl, fun _ => rfl⟩
+      · simp only [↓reduceIte, WP.spec_ok]; exact ⟨Or.inl rfl, fun _ => rfl⟩
+    have h1cta :
+        (if eff_m ≥ 128#u32 then ok (128#u32, eff_tn1, 1#u32)
+         else if needs_m128 = true then ok (128#u32, eff_tn1, 1#u32)
+         else if grp_plain = true then
+           if eff_tn1 < 64#u32 then ok (128#u32, eff_tn1, 1#u32)
+           else if req.k < 64#u32 then ok (128#u32, eff_tn1, 1#u32)
+           else if req.requested_tile_n > 0#u32 then ok (64#u32, eff_tn1, 1#u32)
+           else if min_1cta_tn > 64#u32 then ok (64#u32, min_1cta_tn, 1#u32)
+           else if sparse_gmm_n128 = true then ok (64#u32, 128#u32, 1#u32)
+           else ok (64#u32, 64#u32, 1#u32)
+         else if req.requested_tile_n > 0#u32 then ok (64#u32, eff_tn1, 1#u32)
+         else if min_1cta_tn > 64#u32 then ok (64#u32, min_1cta_tn, 1#u32)
+         else if sparse_gmm_n128 = true then ok (64#u32, 128#u32, 1#u32)
+         else ok (64#u32, 64#u32, 1#u32))
+        ⦃ res => (res.2.2.val = 1 ∨ res.2.2.val = 2) ∧ (¬ KindAllows2Cta req.kind → res.2.2.val = 1) ⦄ := by
+      by_cases hm : eff_m ≥ 128#u32
+      · simp only [hm, ↓reduceIte, WP.spec_ok]; exact ⟨Or.inl rfl, fun _ => rfl⟩
+      simp only [hm, ↓reduceIte]
+      cases needs_m128
+      swap
+      · simp only [↓reduceIte, WP.spec_ok]; exact ⟨Or.inl rfl, fun _ => rfl⟩
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      cases grp_plain
+      · simp only [Bool.false_eq_true, ↓reduceIte]; exact hsmall
+      simp only [↓reduceIte]
+      by_cases htn : eff_tn1 < 64#u32
+      · simp only [htn, ↓reduceIte, WP.spec_ok]; exact ⟨Or.inl rfl, fun _ => rfl⟩
+      simp only [htn, ↓reduceIte]
+      by_cases hk : req.k < 64#u32
+      · simp only [hk, ↓reduceIte, WP.spec_ok]; exact ⟨Or.inl rfl, fun _ => rfl⟩
+      simp only [hk, ↓reduceIte]; exact hsmall
     -- A kernel gradient whose rows lie takes one CTA's tile, its CTA group 1.
     cases rows_lie
     swap
     · simp only [↓reduceIte]
       step as ⟨b5⟩
       cases b5
-      · simp only [Bool.false_eq_true, ↓reduceIte]
-        split_ifs <;> simp only [WP.spec_ok] <;> exact ⟨Or.inl rfl, fun _ => rfl⟩
+      · simp only [Bool.false_eq_true, ↓reduceIte]; exact h1cta
       · simp only [↓reduceIte, WP.spec_ok]
         exact ⟨Or.inl rfl, fun _ => rfl⟩
     simp only [Bool.false_eq_true, ↓reduceIte]
@@ -3571,8 +3612,7 @@ private theorem blackwell_select_raw_tile_spec
     · simp only [Bool.false_eq_true, ↓reduceIte]
       step as ⟨b6⟩
       cases b6
-      · simp only [Bool.false_eq_true, ↓reduceIte]
-        split_ifs <;> simp only [WP.spec_ok] <;> exact ⟨Or.inl rfl, fun _ => rfl⟩
+      · simp only [Bool.false_eq_true, ↓reduceIte]; exact h1cta
       · simp only [↓reduceIte, WP.spec_ok]
         exact ⟨Or.inl rfl, fun _ => rfl⟩
     · simp only [↓reduceIte, WP.spec_ok]
@@ -5421,6 +5461,39 @@ theorem tgmm_mn_rows_spec (req : codegen.gemm.plan.GemmPlanRequest) :
   unfold codegen.gemm.plan.tgmm_mn_rows MnTgmm
   cases req.kind <;> cases req.scale_mode <;> simp
 
+@[step]
+private theorem stages_apart_spec (req : codegen.gemm.plan.GemmPlanRequest)
+    (f : codegen.legalize.NvidiaIsaFamily) (reads : codegen.gemm.plan.GemmReads) :
+    codegen.gemm.plan.stages_apart req f reads
+      ⦃ b => b = true → (TensorCores f ∧ req.kind ≠ .GroupedTgmm) ∨ MnTgmm req ⦄ := by
+  unfold codegen.gemm.plan.stages_apart
+  step as ⟨sr, hsr⟩
+  cases sr
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    step as ⟨mn, hmn⟩
+    cases mn
+    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; simp at h
+    · simp only [↓reduceIte]
+      unfold codegen.gemm.plan.tgmm_mn_reads_supported codegen.gemm.plan.raw_is_elements
+      cases reads.a with
+      | none =>
+        simp only [bind_ok, ↓reduceIte]
+        cases reads.b with
+        | none => simp only [WP.spec_ok]; intro _; exact Or.inr (hmn.mp rfl)
+        | some rb => cases rb <;> simp only [WP.spec_ok] <;> intro _ <;> exact Or.inr (hmn.mp rfl)
+      | some ra =>
+        cases ra with
+        | Elements _ =>
+          simp only [bind_ok, ↓reduceIte]
+          cases reads.b with
+          | none => simp only [WP.spec_ok]; intro _; exact Or.inr (hmn.mp rfl)
+          | some rb => cases rb <;> simp only [WP.spec_ok] <;> intro _ <;> exact Or.inr (hmn.mp rfl)
+        | Packed _ _ =>
+          simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; simp at h
+  · simp only [↓reduceIte, WP.spec_ok]
+    intro _
+    exact Or.inl (hsr.mp rfl)
+
 /-- TMA loads a kernel gradient's operand as it lies only on a family of tensor cores. -/
 @[step]
 private theorem tgmm_operand_lies_spec (req : codegen.gemm.plan.GemmPlanRequest)
@@ -5604,7 +5677,7 @@ private theorem gemm_tmem_spec (req : codegen.gemm.plan.GemmPlanRequest)
         by_cases hgt : single > facts.max_tmem_columns
         · simp only [hgt, ↓reduceIte, WP.spec_ok]
         · simp only [hgt, ↓reduceIte, WP.spec_ok]
-          exact ⟨Or.inl rfl, by scalar_tac, hs512, fun _ => h32, fun _ => rfl⟩
+          exact ⟨Or.inl rfl, by scalar_tac, hs512, fun _ => h32, rfl⟩
     · simp only [↓reduceIte]
       apply WP.spec_mono (derive_blackwell_tmem_turns_with_scales_spec tile_n scale_columns facts.max_tmem_columns)
       intro r hr
@@ -7736,13 +7809,16 @@ theorem derive_gemm_plan_for_b_sound (req : codegen.gemm.plan.GemmPlanRequest)
     { a_tma, b_tma, b_n_minor := minor, a_raw := .Elements req.dtype, b_raw := .Elements req.dtype } reads apart)
   intro rows hrows
   obtain ⟨hrows_minor, -, -, -, -, -, hrows_none, hrows_a, hrows_b, hrows_both, -, -⟩ := hrows
-  -- Staged rows lie as TMA's where tensor cores multiply them, but in a kernel gradient (`stages_rows`).
-  have hjoint : (¬ TensorCores facts.family ∨ req.kind = .GroupedTgmm) → apart = false := fun h => by
-    cases ha : apart
-    · rfl
-    · rcases h with h | h
-      · exact absurd (hapart.mp ha).1 h
-      · exact absurd h (hapart.mp ha).2
+  -- Staged rows lie as TMA's where tensor cores multiply them, or in an MN-major kernel gradient (`stages_apart`).
+  have hjoint : ¬ MnTgmm req → (¬ TensorCores facts.family ∨ req.kind = .GroupedTgmm) → apart = false :=
+    fun hnot_mn h => by
+      cases ha : apart
+      · rfl
+      · rcases hapart ha with ⟨htc, hntg⟩ | hmn
+        · rcases h with h | h
+          · exact absurd htc h
+          · exact absurd h hntg
+        · exact absurd hmn hnot_mn
   apply WP.spec_mono (plan_gemm_rows_spec req facts rows hm hn hk hpdl hclc
     (fun h => ⟨(hgrp h).1, (hgrp h).2.1⟩) hnot_gemv hnot_merge hnot_wo
     (fun h => by
@@ -7764,7 +7840,7 @@ theorem derive_gemm_plan_for_b_sound (req : codegen.gemm.plan.GemmPlanRequest)
           · rfl
           · exact absurd ((hb hm1).2 hmn h) hntc
         rw [hrows_a ha, hrows_b hbf]
-      · exact hrows_both (hjoint (Or.inl hntc)) (fun _ => (hb hm1).1 hmn) hrm))
+      · exact hrows_both (hjoint hmn (Or.inl hntc)) (fun _ => (hb hm1).1 hmn) hrm))
   intro r hr
   cases r with
   | Err _ => trivial
@@ -7778,7 +7854,7 @@ theorem derive_gemm_plan_for_b_sound (req : codegen.gemm.plan.GemmPlanRequest)
     · obtain ⟨hra, hrb⟩ := hrows_none hna hnb
       rw [hra, hrb]
       exact hin
-    · exact hrows_both (hjoint hcase) (fun _ => hin) hrm
+    · exact hrows_both (hjoint hmn hcase) (fun _ => hin) hrm
 
 /-- `derive_gemm_plan` is the same for a B that lies K-minor. -/
 theorem derive_gemm_plan_sound (req : codegen.gemm.plan.GemmPlanRequest)

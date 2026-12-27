@@ -18,7 +18,7 @@ use rime_ptx::codegen::attention::{
 };
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::cost::{
-    attention_plan_seconds_with_surface, cheapest_attention_request_with_surface_admit,
+    AttentionCostSurface, attention_plan_seconds_with_surface, cheapest_attention_request_with_surface_admit,
 };
 #[cfg(test)]
 use rime_ptx::codegen::cost::cheapest_attention_request_with_admit;
@@ -1213,22 +1213,40 @@ impl Stage4FamilyPlan {
             plan_attention_with_facts(&q_spec, facts).map_err(emit_reason)?;
             q_spec
         } else {
+            // Only derive a wider (128, 64) dQ tile when falling back from a 2-pass plan without a stored `dq_tile`;
+            // a single-pass `dQ`-only launch (`!keys`) already carries its exact planned `(block_q, block_kv, stages)`.
+            let tile_order: &[(u32, u32)] = if keys
+                && matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                && !spec.surface.split_grads
+                && spec.head_dim <= 256
+                && spec.value_dim <= 256
+                && (spec.block_q != 128 || spec.block_kv != 64)
+            {
+                &[(128, 64), (spec.block_q, spec.block_kv)]
+            } else {
+                &[(spec.block_q, spec.block_kv)]
+            };
+            let max_stages = if keys { spec.stages.max(2) } else { spec.stages };
             let mut found = None;
-            for stages in (1..=spec.stages).rev() {
-                let q_spec = AttentionCodegenSpec {
-                    symbol: format!("{}_dq", spec.symbol),
-                    direction: AttentionDirection::BackwardDq,
-                    stages,
-                    surface: dq_surface,
-                    ..spec.clone()
-                };
-                match plan_attention_with_facts(&q_spec, facts) {
-                    Ok(_) => {
-                        found = Some(q_spec);
-                        break;
+            'search: for &(block_q, block_kv) in tile_order {
+                for stages in (1..=max_stages).rev() {
+                    let q_spec = AttentionCodegenSpec {
+                        symbol: format!("{}_dq", spec.symbol),
+                        direction: AttentionDirection::BackwardDq,
+                        block_q,
+                        block_kv,
+                        stages,
+                        surface: dq_surface,
+                        ..spec.clone()
+                    };
+                    match plan_attention_with_facts(&q_spec, facts) {
+                        Ok(_) => {
+                            found = Some(q_spec);
+                            break 'search;
+                        }
+                        Err(EmitError::Plan(_)) => {}
+                        Err(internal) => return Err(emit_reason(internal)),
                     }
-                    Err(EmitError::Plan(_)) => {}
-                    Err(internal) => return Err(emit_reason(internal)),
                 }
             }
             found.ok_or_else(|| {
@@ -1875,7 +1893,11 @@ fn build_family_plan(
                     };
                     let rank_pass = |pass_dir: AttentionDirection, pass_surface: AttentionSurface, pass_makes: BackwardMakes, pinned: bool| {
                         let pass_req = make_plan_req(pass_dir, pass_surface, pass_makes, pinned);
-                        let cost_surface = (pass_surface.spans.is_some(), pass_surface.dropout.is_some());
+                        let cost_surface = AttentionCostSurface {
+                            has_spans: pass_surface.spans.is_some(),
+                            has_dropout: pass_surface.dropout.is_some(),
+                            split_products: pass_surface.highest && dtype == MmaDType::Tf32,
+                        };
                         cheapest_attention_request_with_surface_admit(pass_req, grid_z, cost_surface, &facts, |plan| {
                             let spec = AttentionCodegenSpec {
                                 symbol: "rime_attn_admit".into(),
@@ -2014,7 +2036,11 @@ fn build_family_plan(
                         };
                         match (one_res, two_res) {
                             (Ok((req_one, plan_one)), Ok(((req_dq, plan_dq), dkv_opt))) => {
-                                let cost_surface = (surface.spans.is_some(), surface.dropout.is_some());
+                                let cost_surface = AttentionCostSurface {
+                                    has_spans: surface.spans.is_some(),
+                                    has_dropout: surface.dropout.is_some(),
+                                    split_products: surface.highest && dtype == MmaDType::Tf32,
+                                };
                                 let t_one = attention_plan_seconds_with_surface(&req_one, &plan_one, grid_z, cost_surface, &facts)
                                     .ok()
                                     .flatten();

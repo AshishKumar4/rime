@@ -433,7 +433,7 @@ fn split_along(rank: usize, dim: usize, axes: &[Axis]) -> Sharding {
     if let Some(dim) = dims.get_mut(dim) {
         dim.axes = axes.to_vec();
     }
-    Sharding { devices: vec![0, 1, 3, 2], dims, replicated: Vec::new() }
+    Sharding { devices: vec![0, 1, 3, 2], dims, ..Sharding::default() }
 }
 
 impl Maker {
@@ -3024,6 +3024,107 @@ fn a_branch_may_return_what_is_around_it() {
         let given = vec![vec![index.to_le_bytes().to_vec(), words(0)]];
         assert_eq!(run(&compiled, &given)[0][0], words(u32::from(index != 0)));
     }
+}
+
+/// A final product consumes the first activation and the end of a
+/// chain. Replaying the first product after that chain must free its
+/// intervening storage and produce exactly the same values.
+#[test]
+fn a_saved_activation_is_recomputed_inside_the_memory_budget() {
+    let mut maker = Maker::new(17);
+    let shape = (Element::F32, &[128, 128][..]);
+    let (x, w) = (maker.param(shape.0, shape.1), maker.param(shape.0, shape.1));
+    let product = |maker: &mut Maker, a, b| {
+        let op = Op::Dot(Dot { batch: vec![], contract: vec![(1, 0)], tf32: true });
+        maker.op(0, op, &[a, b], shape)
+    };
+    let saved = product(&mut maker, x, w);
+    let mut next = saved;
+    for _ in 0..3 { next = product(&mut maker, next, w); }
+    let result = product(&mut maker, next, saved);
+    let program = maker.returns(&[result]);
+    let on = |memory| Target { device: Some(B200), devices: vec![0], memory, ..Target::default() };
+    let full = compile(program.clone(), &Options::default(), &on(None)).unwrap();
+    let budget = full.bytes() - 1;
+    let fitted = compile(program, &Options::default(), &on(Some(budget))).unwrap();
+    assert!(fitted.bytes() <= budget);
+    let words = |f: fn(usize) -> f32| (0..128 * 128).flat_map(|i| f(i).to_le_bytes()).collect::<Vec<_>>();
+    let inputs = vec![vec![words(|_| 1.0002441), words(|i| if i / 128 == i % 128 { 1. } else { 0. })]];
+    let want = run(&full, &inputs);
+    assert_eq!(run(&fitted, &inputs), want);
+    // The small increment is below a TF32 ulp. Full FP32 arithmetic
+    // would retain it through the identity products.
+    assert_eq!(want[0][0], words(|_| 128.0));
+    let precise = Op::Dot(Dot { batch: vec![], contract: vec![(1, 0)], tf32: false });
+    let copied = maker.op(0, precise, &[x, w], shape);
+    let exact = compile(maker.returns(&[copied]), &Options::default(), &on(None)).unwrap();
+    assert_eq!(run(&exact, &inputs)[0][0], inputs[0][0]);
+}
+
+/// Saving the larger activation is cheap to undo, but its first
+/// consumer can run in parallel with the replay. Both copies then
+/// coexist. Only replaying the smaller, more expensive one fits.
+#[test]
+fn replay_can_fit_when_replaying_more_does_not() {
+    let mut maker = Maker::new(17);
+    let ty = Element::Bf16;
+    let d = 128;
+    let matrix = |maker: &mut Maker, m, n| maker.param(ty, &[m, n]);
+    let product = |maker: &mut Maker, a, b, rhs| {
+        let dims = [maker.shape(a).dims[0], maker.shape(b).dims[1 - rhs]];
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, rhs)], tf32: false };
+        maker.op(0, Op::Dot(dot), &[a, b], (ty, &dims))
+    };
+    let layer = |maker: &mut Maker, a, n| {
+        let k = maker.shape(a).dims[1];
+        let w = matrix(maker, k, n);
+        product(maker, a, w, 0)
+    };
+    let x = matrix(&mut maker, 9 * d / 2, 16);
+    let cut = maker.like(x);
+    maker.node(0, Op::Barrier, &[x], vec![cut]);
+    let a = layer(&mut maker, cut, 2 * d);
+    let first = layer(&mut maker, a, 16);
+    let y = matrix(&mut maker, 2 * d, 8 * d);
+    let b = layer(&mut maker, y, d);
+    let c = layer(&mut maker, b, 2 * d);
+    let middle = layer(&mut maker, c, 2 * d);
+    let e = layer(&mut maker, middle, d);
+    let second = product(&mut maker, b, e, 1);
+    let last = product(&mut maker, a, second, 0);
+    let program = maker.returns(&[first, second, last]);
+    let on = |memory| Target { device: Some(B200), devices: vec![0], memory, ..Target::default() };
+    let options = Options { deterministic: true, ..Options::default() };
+    let full = compile(program.clone(), &options, &on(None)).unwrap();
+    // The 9-block A stays live alongside C and D, 4 blocks each.
+    let budget = full.bytes() - full.workspace + 17 * d * d * ty.bytes() as u64;
+    assert!(full.bytes() > budget);
+    let fitted = compile(program, &options, &on(Some(budget))).unwrap();
+    assert!(fitted.bytes() <= budget);
+}
+
+#[test]
+fn a_whole_slice_gather_ignores_its_indices_even_after_sharding() {
+    let mut maker = Maker::new(8);
+    let values = maker.param(Element::S32, &[1, 2]);
+    let indices = maker.param(Element::S32, &[4]);
+    let rows = Gather {
+        from: vec![
+            Along { start: Some(0), at: None, size: 1 },
+            Along { start: None, at: Some(1), size: 2 },
+        ],
+        starts: vec![Some(0)],
+    };
+    let y = maker.op(0, Op::Gather(rows), &[values, indices], (Element::S32, &[4, 2]));
+    let mut program = maker.returns(&[y]);
+    program.partitions = 2;
+    program.functions[0].results[0] = Some(Sharding {
+        dims: vec![Dim { axes: vec![Axis { size: 2, stride: 1 }], open: false }, Dim::default()],
+        ..Sharding::default()
+    });
+    let (plan, found, want) = both(&program, &mut maker.random);
+    assert_eq!(found, want);
+    assert!(plan.steps.iter().all(|step| !step.reads.contains(&plan.inputs[1])));
 }
 
 /// A stage hands a parameter and a saved activation to the following
