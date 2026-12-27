@@ -3446,9 +3446,9 @@ private theorem blackwell_select_raw_tile_spec
             by_cases hn256 : eff_n ≥ 256#u32
             · simp only [hn256, ↓reduceIte]
               step as ⟨i, _⟩
-              simp only [lift, bind_ok]
+              try simp only [lift, bind_ok]
               step as ⟨i2, _⟩
-              simp only [lift, bind_ok]
+              try simp only [lift, bind_ok]
               step as ⟨i4, _⟩
               try simp only [lift, bind_ok, WP.spec_ok]
               try rfl
@@ -5521,7 +5521,7 @@ private theorem gemm_tmem_spec (req : codegen.gemm.plan.GemmPlanRequest)
         by_cases hgt : single > facts.max_tmem_columns
         · simp only [hgt, ↓reduceIte, WP.spec_ok]
         · simp only [hgt, ↓reduceIte, WP.spec_ok]
-          exact ⟨Or.inl rfl, by scalar_tac, hs512, fun _ => h32, fun _ => rfl⟩
+          exact ⟨Or.inl rfl, by scalar_tac, hs512, fun _ => h32, rfl⟩
     · simp only [↓reduceIte]
       apply WP.spec_mono (derive_blackwell_tmem_turns_with_scales_spec tile_n scale_columns facts.max_tmem_columns)
       intro r hr

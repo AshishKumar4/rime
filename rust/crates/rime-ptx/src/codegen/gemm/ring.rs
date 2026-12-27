@@ -980,6 +980,8 @@ fn emit_blackwell_smem_coalesced_stores(
     let sub_elems = 32 / elem_bytes; // 8 for F32, 16 for BF16/F16
     let vec_elems = 16 / elem_bytes; // 4 for F32, 8 for BF16/F16
     let n_subs = n / sub_elems;
+    let ptr_reg = if dense_split_k { "%rd_red_ptr" } else { "%rd_ep_ptr" };
+    let al_reg = if dense_split_k { "%r_red_al" } else { "%r_tmp" };
     body.push(format!("shl.b32 %r_sbase, %r_warp, {warp_shift};"));
     body.push(format!("add.u32 %r_sbase, %r_sbase, {ep_off};"));
     body.push("add.u32 %r_sbase, %r_sbase, %r_smem;".into());
@@ -1007,9 +1009,9 @@ fn emit_blackwell_smem_coalesced_stores(
         body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
         body.push("setp.eq.u32 %p_col_ok, %r_tmp, 0;".into());
         body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
-        body.push(format!("cvt.u32.u64 %r_tmp, {out_ptr};"));
-        body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
-        body.push("setp.eq.u32 %p_col_ok, %r_tmp, 0;".into());
+        body.push(format!("cvt.u32.u64 {al_reg}, {out_ptr};"));
+        body.push(format!("and.b32 {al_reg}, {al_reg}, 15;"));
+        body.push(format!("setp.eq.u32 %p_col_ok, {al_reg}, 0;"));
         body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
 
         // 1. Pack & write lane's 32 B row into warp SMEM (`swz_v = v ^ ((lane >> 2) & 1)`).
@@ -1085,10 +1087,9 @@ fn emit_blackwell_smem_coalesced_stores(
             body.push("shl.b32 %r_tcol, %r_lr, 5;".into());
             body.push("add.u32 %r_tcol, %r_tcol, %r_tmp;".into());
             body.push("add.u32 %r_tcol, %r_tcol, %r_sbase;".into());
-            let ptr_reg = if dense_split_k { "%rd_red_ptr" } else { "%rd_ep_ptr" };
             body.push(format!("mul.wide.u32 %rd_ep_off, %r_c1, {ldo_reg};"));
-            body.push(format!("cvt.u64.u32 {ptr_reg}, %r_dst;"));
-            body.push(format!("add.u64 %rd_ep_off, %rd_ep_off, {ptr_reg};"));
+            body.push("cvt.u64.u32 %rd_ep_ptr, %r_dst;".into());
+            body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
             if elem_bytes == 4 {
                 body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
             } else {
@@ -1099,9 +1100,9 @@ fn emit_blackwell_smem_coalesced_stores(
             body.push("cvt.u64.u32 %rd_ep_off, %r_tmp;".into());
             body.push(format!("add.u64 {ptr_reg}, {ptr_reg}, %rd_ep_off;"));
             if dense_split_k {
-                body.push(format!("cvt.u32.u64 %r_tmp, {ptr_reg};"));
-                body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
-                body.push("setp.eq.u32 %p_col_ok, %r_tmp, 0;".into());
+                body.push(format!("cvt.u32.u64 {al_reg}, {ptr_reg};"));
+                body.push(format!("and.b32 {al_reg}, {al_reg}, 15;"));
+                body.push(format!("setp.eq.u32 %p_col_ok, {al_reg}, 0;"));
                 body.push(format!("@!%p_col_ok bra L_BWS_SK_{tag}_{sub}_{g};"));
                 body.push("ld.shared.v4.f32 {%f_qenc, %f_qheld, %f_qheld6, %f_qsc}, [%r_tcol];".into());
                 body.push(format!(
