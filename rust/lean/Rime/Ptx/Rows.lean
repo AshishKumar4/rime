@@ -825,7 +825,7 @@ private theorem sinkhorn_ckpt_budget_loop_spec
                   match r with
                   | ControlFlow.done y => y.val ≤ i.val - base_smem.val
                   | ControlFlow.cont x' =>
-                    (x'.2.2.1.val ≤ i.val - base_smem.val ∧ 2 ≤ x'.2.2.2.val ∧ x'.2.2.2.val ≤ max_ctas1.val) ∧
+                    x'.2.2.1.val ≤ i.val - base_smem.val ∧ 2 ≤ x'.2.2.2.val ∧ x'.2.2.2.val ≤ max_ctas1.val ∧
                       max_ctas1.val - x'.2.2.2.val < max_ctas1.val - c'.val ⦄ := by
             intro bc1 bw1 ba1 hba1
             by_cases heq : c' = max_ctas1
@@ -839,8 +839,7 @@ private theorem sinkhorn_ckpt_budget_loop_spec
                 have h1 : (1#u32 : Std.U32).val = 1 := rfl
                 omega
               step as ⟨c1, hc1⟩
-              simp only [WP.spec_ok]
-              exact ⟨⟨hba1, by omega, by omega⟩, by omega⟩
+              exact ⟨hba1, by omega, by omega, by omega⟩
           by_cases hcmp : i11 ≤ i12
           · simp only [hcmp, ↓reduceIte, bind_ok]
             exact hstep (UScalar.cast .U64 c') work avail havail_le
