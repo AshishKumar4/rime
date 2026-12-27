@@ -664,7 +664,9 @@ pub(super) fn pull(
         block.score(body, "%r_lr", "%r_lr", "%f_tmp", false);
         tile(body, left, "%r_lr", KEY);
         for (sum, k) in COLUMN.into_iter().zip(KEY) {
-            body.push(format!("mul.f32 {k}, %f_tmp, {k};"));
+            // Round the score product before the sum, as in the
+            // off-diagonal update where the FMA applies the decay.
+            body.push(format!("mul.rn.f32 {k}, %f_tmp, {k};"));
             body.push(format!("add.f32 {sum}, {sum}, {k};"));
         }
     }
