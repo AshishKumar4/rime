@@ -4115,12 +4115,19 @@ mod tests {
                     ];
                     launch(&kernel, [chunks as u32, ROWS as u32, 1], &names, values, t).split_off(8)
                 };
-                let striped = run(TargetSm::Sm86);
                 let whole = run(TargetSm::Sm90a);
-                for ((actual, expected), name) in striped.iter().zip(&whole).zip(&names[8..]) {
-                    let read = if *name == "p_dg" { read_f32s } else { read_bf16s };
-                    let first = read(actual).into_iter().zip(read(expected)).position(|(a, b)| !a.is_finite() || a != b);
-                    assert_eq!(first, None, "{decay:?} {width} {name} first different or unwritten element");
+                let compare = |sm| {
+                    for ((actual, expected), name) in run(sm).iter().zip(&whole).zip(&names[8..]) {
+                        let read = if *name == "p_dg" { read_f32s } else { read_bf16s };
+                        let first = read(actual).into_iter().zip(read(expected)).position(|(a, b)| !a.is_finite() || a != b);
+                        assert_eq!(first, None, "{sm:?} {decay:?} {width} {name} first different or unwritten element");
+                    }
+                };
+                compare(TargetSm::Sm86);
+                if decay == DecayKind::PerHead {
+                    // Blackwell reads the first slice of dH from the future
+                    // dK tile and all following slices from packed lanes.
+                    compare(TargetSm::Sm100a);
                 }
             }
         }

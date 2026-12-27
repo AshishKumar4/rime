@@ -2549,11 +2549,11 @@ struct StatePairs {
     lanes: u32,
     rows: u32,
     core: bool,
-    adjoint: Option<&'static str>,
+    adjoint: Option<(&'static str, u32)>,
 }
 
 impl StatePairs {
-    fn new(keys: u32, values: u32, threads: u32, core: bool, adjoint: Option<&'static str>) -> Self {
+    fn new(keys: u32, values: u32, threads: u32, core: bool, adjoint: Option<(&'static str, u32)>) -> Self {
         // A group fills one 128-byte line or the largest power-of-two
         // part of one that divides every row. Each lane issues both
         // halves of its 32 bytes together, then stores one packed vector.
@@ -2565,8 +2565,20 @@ impl StatePairs {
         self.keys.div_ceil(self.rows)
     }
 
+    /// The first keys can already occupy shared memory. Only the
+    /// remaining groups need to survive in registers beyond their store.
+    fn shared(&self) -> u32 {
+        self.adjoint.map_or(0, |(_, keys)| keys)
+    }
+
+    fn tile(&self, first: u32) -> Option<&'static str> {
+        self.adjoint.filter(|&(_, keys)| first < keys).map(|(tile, _)| tile)
+    }
+
     fn words(&self) -> u32 {
-        if self.adjoint.is_some() { 4 } else { self.groups() * self.values / (2 * self.lanes) }
+        let groups = (self.keys - self.shared()).div_ceil(self.rows);
+        // A single vector suffices when every group stores immediately.
+        (groups * self.values / (2 * self.lanes)).max(4)
     }
 
     fn start(&self, body: &mut Vec<String>) {
@@ -2589,7 +2601,12 @@ impl StatePairs {
                 ""
             };
             for col in (0..self.values).step_by((self.lanes * 8) as usize) {
-                let word = (group * self.values + col) / (2 * self.lanes);
+                let word = if first + dr < self.shared() {
+                    0
+                } else {
+                    let held = (first + dr - self.shared()) / self.rows;
+                    (held * self.values + col) / (2 * self.lanes)
+                };
                 body.push(format!("add.u32 %r_lc, %r_vi, {col};"));
                 body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
                 visit(body, group, word, pred);
@@ -2616,14 +2633,13 @@ impl StatePairs {
                     body.push(format!("{pred}fma.rn.f32 %f_state{group}, %f_sg{i}, %f_sg{}, %f_state{group};", i + 8));
                 }
             }
-            let word = if self.adjoint.is_some() { 0 } else { word };
             for pair in 0..4 {
                 let lo = 8 + pair * 2;
                 body.push(format!("{pred}{pack} %b_adj{}, %f_sg{}, %f_sg{lo};", word + pair, lo + 1));
                 body.push(format!("{pred}{pack} %r_pk{pair}, %f_sg{}, %f_sg{};", lo - 7, lo - 8));
             }
             body.push(format!("{pred}st.shared.v4.b32 [%r_saddr], {{%r_pk0, %r_pk1, %r_pk2, %r_pk3}};"));
-            if let Some(tile) = self.adjoint {
+            if let Some(tile) = self.tile(group * self.rows) {
                 self.store(body, tile, word, pred);
             }
         });
@@ -2913,17 +2929,18 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("setp.eq.u32 %p_first_stripe, %r_stripe, 0;".into());
     }
     let threads = plan.threads_per_block;
-    // With a single value block there is no running dK sum. A product
-    // retiring all keys together can consume dH out of dK's shared
-    // tile before writing any part of dK there.
+    // Before the exponents arrive their tile can hold dH. Otherwise,
+    // without a running dK sum, dK's first product can consume dH from
+    // the space it will write. Later products must keep their keys
+    // elsewhere, since the first store can overwrite any row of dK.
     let single = vq == dv;
-    let adjoint_bytes = dk * vq * 2;
-    let in_exponents = adjoint_bytes <= ds_off - g_off;
-    let in_output = !in_exponents && single && product_columns(family, dk) == dk && adjoint_bytes <= dw_off - dk_off;
+    let first_keys = product_columns(family, dk);
+    let in_exponents = dk * vq * 2 <= ds_off - g_off;
+    let in_output = !in_exponents && single && first_keys * vq * 2 <= dw_off - dk_off;
     let adjoint_tile = if in_exponents {
-        Some("%r_g_addr")
+        Some(("%r_g_addr", dk))
     } else if in_output {
-        Some("%r_dk_addr")
+        Some(("%r_dk_addr", first_keys))
     } else {
         None
     };
@@ -3009,7 +3026,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     let product = |body: &mut Vec<String>, op, dst, sign, adjoint: bool, columns: u32| {
         // dH held in registers replaces dO a chunk at a time. The
         // other products use both operands in place at their full widths.
-        let resident = if adjoint && pairs.adjoint.is_none() { c.min(columns) } else { columns };
+        let resident = if adjoint && pairs.shared() < columns { c.min(columns) } else { columns };
         let span = product_columns(family, resident);
         for offset in (0..columns).step_by(span as usize) {
             let n = (columns - offset).min(span);
@@ -3017,7 +3034,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             let slice = slice_byte_offset(offset, vq * 2, false, core_matrix);
             let (a, b, start) = if !adjoint {
                 ("%r_sa_addr", "%r_sb_addr", slice)
-            } else if let Some(tile) = pairs.adjoint {
+            } else if let Some(tile) = pairs.tile(offset) {
                 ("%r_sb_addr", tile, slice)
             } else {
                 // Stage A has at least one chunk's worth of rows. Reuse it
@@ -3028,7 +3045,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             };
             emit_rec_bwd_tc_mma_ss(body, family, SLICE, req.dtype, n, vq, a, 0, vq * 2, false,
                                    b, start, vq * 2, false, false, false, &tag);
-            if adjoint && in_output && !is_bw {
+            if adjoint && in_output && offset == 0 && !is_bw {
                 body.push("bar.sync 0;".into());
             }
             if single && matches!(sign, SmemAccumMode::Sub) {
