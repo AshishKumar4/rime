@@ -1972,9 +1972,10 @@ mod tests {
                 input_tiled_scales: false,
                 round_pre_act: false,
             };
-            // Size N=2048 so K=128 (1 wave) vs K=1024 (multi-wave on 148-SM B300) replays hooked A across waves.
-            let req_small = GemmPlanRequest { n: 2048, ..make_req(128, GemmGatherMode::None) };
-            let req_wide = GemmPlanRequest { n: 2048, ..make_req(1024, GemmGatherMode::None) };
+            // Size above B300's 321 FLOPs/B ridge point and wave width (`M=16384, N=4096`, `K=512` vs `K=1024`)
+            // so quotes are compute/schedule-bound rather than DRAM-tail-bound and replay grows across waves.
+            let req_small = GemmPlanRequest { m: 16384, n: 4096, ..make_req(512, GemmGatherMode::None) };
+            let req_wide = GemmPlanRequest { m: 16384, n: 4096, ..make_req(1024, GemmGatherMode::None) };
             let hooks_a = Hooks { epilogue: None, a: Some(read_a), b: None };
             let bare_s_p = plan_grouped_tgmm_called(make_spec(req_small), facts, Hooks::default()).unwrap();
             let hook_s_p = plan_grouped_tgmm_called(make_spec(req_small), facts, hooks_a).unwrap();
