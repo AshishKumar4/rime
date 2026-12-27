@@ -1419,15 +1419,28 @@ mod tests {
         // dense bf16, f32-master B, grouped experts, in-graph training (`stat_is_inv=true`),
         // escaped-`msq` training (`emit_msq=true`), and HC `residual="injected"` fan-out into
         // both `down+inject` `rime.gemm` and `rime.gated_read(streams_prologue=...)`.
-        let assert_all_plan_and_compile = |graph: &Graph, want_names: &[&str]| -> RewritePlan {
+        let assert_all_plan_and_compile = |label: &str, graph: &Graph, want_names: &[&str]| -> RewritePlan {
             let plan = rewrite_graph_admitted(graph, target, &RewriteOptions::default())
                 .expect("rms split rewrite");
             for &name in want_names {
-                assert!(
-                    plan.replacements.iter().any(|r| r.composite_name == name),
-                    "expected replacement {name}, got {:?}",
-                    plan.replacements.iter().map(|r| &r.composite_name).collect::<Vec<_>>()
-                );
+                if !plan.replacements.iter().any(|r| r.composite_name == name) {
+                    let nogate = rewrite_graph_admitted(
+                        graph,
+                        target,
+                        &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() },
+                    )
+                    .expect("nogate rms split rewrite");
+                    let saved = nogate
+                        .replacements
+                        .iter()
+                        .find(|r| r.composite_name == "rime.row_norm_fwd")
+                        .map(|r| r.estimated_saved_seconds);
+                    panic!(
+                        "[{label}] expected replacement {name}, got {:?} (use_cost_gate=false -> {:?}, net_saved_s={saved:?})",
+                        plan.replacements.iter().map(|r| &r.composite_name).collect::<Vec<_>>(),
+                        nogate.replacements.iter().map(|r| &r.composite_name).collect::<Vec<_>>(),
+                    );
+                }
             }
             for rep in &plan.replacements {
                 let plan_resp = plan_replacement(target, rep).expect("rms split replacement must plan");
@@ -1502,7 +1515,7 @@ mod tests {
                         vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
                     );
                     g.outputs = vec![out[0]];
-                    let p = assert_all_plan_and_compile(&g, &["rime.row_norm_fwd", "rime.gemm"]);
+                    let p = assert_all_plan_and_compile(kind, &g, &["rime.row_norm_fwd", "rime.gemm"]);
                     assert!(p.replacements[0].attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())));
                     assert!(p.replacements[0].attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true)));
                     assert_eq!(p.replacements[0].results.len(), 2);
@@ -1541,7 +1554,7 @@ mod tests {
                         vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
                     );
                     cg.outputs = vec![cout[0]];
-                    let cp = assert_all_plan_and_compile(&cg, &["rime.row_norm_fwd", "rime.gemm"]);
+                    let cp = assert_all_plan_and_compile("dense_ckpt", &cg, &["rime.row_norm_fwd", "rime.gemm"]);
                     assert_eq!(cp.replacements[0].replaced_nodes, vec![cnorm_id]);
                     assert_eq!(cp.replacements[1].operands.len(), 4);
 
@@ -1569,7 +1582,7 @@ mod tests {
                         vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
                     );
                     g.outputs = vec![out[0]];
-                    let p = assert_all_plan_and_compile(&g, &["rime.row_norm_fwd", "rime.gemm"]);
+                    let p = assert_all_plan_and_compile(kind, &g, &["rime.row_norm_fwd", "rime.gemm"]);
                     assert!(p.replacements[1].attrs.iter().any(|(k, _)| k == "prologue_a"));
                     assert!(p.replacements[1].attrs.iter().any(|(k, _)| k == "prologue_b"));
                 }
@@ -1586,7 +1599,7 @@ mod tests {
                         vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
                     );
                     g.outputs = vec![out[0]];
-                    let p = assert_all_plan_and_compile(&g, &["rime.row_norm_fwd", "rime.grouped_gmm"]);
+                    let p = assert_all_plan_and_compile("experts", &g, &["rime.row_norm_fwd", "rime.grouped_gmm"]);
                     assert_eq!(p.replacements[1].operands.len(), 5);
                 }
                 "train" => {
@@ -1621,6 +1634,7 @@ mod tests {
                     );
                     g.outputs = vec![out[0], bwd[0], bwd[1]];
                     let p = assert_all_plan_and_compile(
+                        "train",
                         &g,
                         &["rime.row_norm_fwd", "rime.gemm"],
                     );
@@ -1641,7 +1655,7 @@ mod tests {
                         vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
                     );
                     g.outputs = vec![out[0], msq_val];
-                    let p = assert_all_plan_and_compile(&g, &["rime.row_norm_fwd", "rime.gemm"]);
+                    let p = assert_all_plan_and_compile(kind, &g, &["rime.row_norm_fwd", "rime.gemm"]);
                     assert!(p.replacements[0].attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true)));
                     assert_eq!(p.replacements[0].results.len(), 2);
                 }
@@ -1703,6 +1717,7 @@ mod tests {
         );
         hcg.outputs = vec![hc_down[0], hc_read[0], hc_norm[1]];
         let hc_plan = assert_all_plan_and_compile(
+            "hc_fwd",
             &hcg,
             &["rime.row_norm_fwd", "rime.gemm", "rime.gated_read"],
         );
@@ -1794,6 +1809,7 @@ mod tests {
         );
         tcg.outputs = vec![tc_down[0], tc_read[0], tc_read_bwd[0], tc_read_bwd[1], tc_tgmm[0], tc_norm[1], tc_norm[2]];
         let tc_plan = assert_all_plan_and_compile(
+            "hc_train_tgmm",
             &tcg,
             &["rime.row_norm_fwd", "rime.gemm", "rime.gated_read", "rime.gated_read", "rime.grouped_tgmm"],
         );
@@ -1832,7 +1848,7 @@ mod tests {
             vec![Shape::new(FusionDtype::F32, [1, 128, 256])],
         );
         tbg.outputs = vec![tb_tgmm[0], tb_norm[1]];
-        let tb_plan = assert_all_plan_and_compile(&tbg, &["rime.row_norm_fwd", "rime.grouped_tgmm"]);
+        let tb_plan = assert_all_plan_and_compile("tgmm_prologue_b", &tbg, &["rime.row_norm_fwd", "rime.grouped_tgmm"]);
         assert!(tb_plan.replacements[1].attrs.iter().any(|(k, _)| k == "prologue_b"));
 
         // TGMM prologue planning & pricing check: threading `hooks.reads()` disables TMA on both
