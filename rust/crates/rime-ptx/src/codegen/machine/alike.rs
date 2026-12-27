@@ -324,8 +324,18 @@ fn of_loop(program: &Program<'_>, decides: &[bool], nth: usize, this: Loop) -> O
             whole.extend(op.defs.iter().copied());
         }
     }
+    // A lane not covered by a write retains its incoming value, even
+    // when the first read of that value occurs after the loop.
+    for &reg in &made {
+        if decides[reg as usize] && !whole.contains(&reg) && !carried.contains(&reg) {
+            carried.push(reg);
+        }
+    }
     let data = made.iter().copied().filter(|reg| !decides[*reg as usize]).collect();
-    let mut stays: Vec<u32> = ops.iter().flat_map(|op| op.uses.iter().copied()).filter(|reg| !is_made(*reg)).collect();
+    let mut stays: Vec<u32> = ops.iter()
+        .flat_map(|op| op.uses.iter().copied().chain(op.guard.as_ref().map(|g| g.pred)))
+        .filter(|reg| !is_made(*reg))
+        .collect();
     stays.sort_unstable();
     stays.dedup();
     Some(Alike { nth, first, last, made, carried, data, stays, steps, rows })
@@ -447,7 +457,11 @@ impl Machine<'_> {
                 let turns3 = (&first, &second, &last);
                 let reached = self.reaches_alike(alike, turns3, (launch, Some(by))).is_some_and(|theirs| theirs == reaches);
                 // As far in each register that decides as one number, which is all the follower can be.
-                let one_each = by.end.iter().flatten().all(|apart| lanes(mask).all(|lane| apart[lane] == apart[mask.trailing_zeros() as usize]));
+                let one_each = alike.made.iter().zip(&by.end).all(|(reg, shift)| {
+                    alike.data.binary_search(reg).is_ok() || shift.is_some_and(|apart| {
+                        lanes(mask).all(|lane| apart[lane] == apart[mask.trailing_zeros() as usize])
+                    })
+                });
                 one_each && reached && Self::alike_for(alike, (&first, &second), Some(by)) >= turns
             });
             match theirs {
@@ -518,7 +532,8 @@ impl Machine<'_> {
             }
             let mut runs = [0u64; u64::BITS as usize];
             for (run, by) in &follow {
-                runs[*run] = by.end[at].map_or(0, |apart| apart[mask.trailing_zeros() as usize]);
+                runs[*run] = by.end[at].as_ref().expect("a known difference for each deciding register")
+                    [mask.trailing_zeros() as usize];
             }
             self.followers.wrote_apart(comp, reg, mask, |run| runs[run]);
         }
@@ -549,10 +564,9 @@ impl Machine<'_> {
         }
         let mut theirs = ours.clone();
         for &(reg, by) in moved.iter().filter(|(_, by)| *by != 0) {
-            if let Some(row) = theirs.known_row(reg, mask) {
-                lanes(mask).for_each(|lane| theirs.compute(lane, Val::known(row[lane].wrapping_add(by))));
-                theirs.put(reg, mask, Out::Row);
-            }
+            let row = theirs.known_row(reg, mask)?;
+            lanes(mask).for_each(|lane| theirs.compute(lane, Val::known(row[lane].wrapping_add(by))));
+            theirs.put(reg, mask, Out::Row);
         }
         let from: Vec<[u64; LANES]> = alike.carried.iter().map(|reg| theirs.known_row(*reg, mask)).collect::<Option<_>>()?;
         let one = turn(&mut theirs, mask, alike, &from, true).ok()?;
