@@ -174,11 +174,10 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
     let k_steps = gemm_cta_k_steps(req, plan);
     let steps = f64::from(k_steps);
     let columns = steps * f64::from(plan.tile_n);
-    // A CTA stages its part of the tile's rows (a pair's, `cta_group::2`, half of each; a Hopper or
+    // A CTA stages its part of the tile's rows (a cluster pair's half of A; a Hopper or
     // 1-CTA Blackwell dense one-M-tile TMA product's A box is `req.m` rows).
     let cluster = f64::from(plan.cluster_ctas);
-    let a_rows = crate::codegen::gemm::persistent::dense_a_box_rows(req, plan)
-        * if plan.uses_cta_group_2 { 2 } else { 1 };
+    let a_rows = crate::codegen::gemm::persistent::dense_a_box_rows(req, plan) * plan.cluster_ctas;
     let staged = steps * stage_payload(req, plan, a_rows) / cluster;
     // Price scalarized Hopper epilogue fallback when SMEM-staged/TMA epilogue does not fit.
     let (ep_stores, ep_store_bytes) = if matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
@@ -201,7 +200,8 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
         );
         if atom == 0 {
             let out_tile_n = if req.epilogue.is_gated_packed() { plan.tile_n / 2 } else { plan.tile_n };
-            let elems_per_thr = f64::from(plan.tile_m * out_tile_n) / f64::from((plan.warpgroups * 128).max(1));
+            let local_m = plan.tile_m / plan.cluster_ctas;
+            let elems_per_thr = f64::from(local_m * out_tile_n) / f64::from((plan.warpgroups * 128).max(1));
             (elems_per_thr, elems_per_thr * f64::from(req.output_dtype.element_bytes()))
         } else {
             (0.0, 0.0)
@@ -606,12 +606,18 @@ fn output_row_bytes(dtype: GemmOutputDType, cols: u32) -> f64 {
 
 fn stage_payload(req: &GemmPlanRequest, plan: &GemmLaunchPlan, a_rows: u32) -> f64 {
     let row = f64::from(plan.tile_k) * f64::from(req.dtype.element_bits()) / 8.0;
-    let weight = if req.scale_mode.is_weight_only() && plan.tmem_columns == 0 {
+    let weight = if req.scale_mode.is_weight_only() && !crate::codegen::gemm::plan::is_weight_only_tcgen05(*req, *plan) {
         weight_bytes(req.scale_mode, plan.tile_k)
     } else {
         row
     };
-    f64::from(a_rows) * row + f64::from(plan.tile_n) * weight
+    // Hopper 2×1 cluster multicast writes the full B tile into each CTA's SMEM from one L2 read.
+    let b_copies = if plan.cluster_ctas > 1 && !plan.uses_cta_group_2 {
+        f64::from(plan.cluster_ctas)
+    } else {
+        1.0
+    };
+    f64::from(a_rows) * row + f64::from(plan.tile_n) * b_copies * weight
 }
 
 /// Weight expansion in build_gmm_weight_only and the vector dot loops.
@@ -732,8 +738,7 @@ fn gemm_work(
 ) -> Option<Work> {
     let [programs, resident] = launch_ctas;
     let weights = req.scale_mode.is_weight_only();
-    let tcgen05_weights =
-        weights && matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem) && plan.tmem_columns > 0;
+    let tcgen05_weights = crate::codegen::gemm::plan::is_weight_only_tcgen05(*req, *plan);
     let family = if weights && !tcgen05_weights { NvidiaIsaFamily::AmpereAdaMmaSync } else { plan.exec_family() };
     let tiles = |extent: u32, tile: u32| i64::from(extent.div_ceil(tile));
     let element = f64::from(req.dtype.element_bits()) / 8.0;
@@ -791,8 +796,7 @@ fn gemm_work(
         dtype => products_of(dtype, 2.0 * area as f64 * depth as f64)?,
     };
     let steps = tiles_m as f64 * tiles_n as f64 * (depth / i64::from(plan.tile_k)) as f64;
-    let a_rows = crate::codegen::gemm::persistent::dense_a_box_rows(req, plan)
-        * if plan.uses_cta_group_2 { 2 } else { 1 };
+    let a_rows = crate::codegen::gemm::persistent::dense_a_box_rows(req, plan) * plan.cluster_ctas;
     // Each operand's rows of a tile's steps as they lie (`RawOperand::row_bytes`): one read through a program as its
     // storage packs it, the rest in the product's type.
     let a_lying = steps * f64::from(a_rows) * row(reads.a, plan.tile_k)?;
@@ -849,9 +853,6 @@ fn gemm_work(
         }
         producer_work.shared_bytes = w_elems * element;
         producer_work.l2_bytes = b_lying;
-        tensor.integer_operations += producer_work.integer_operations;
-        tensor.operations += producer_work.operations;
-        tensor.conversions += producer_work.conversions;
     } else if weights {
         let (warps_m, _, _) = weight_only_warps(plan.tile_m, plan.tile_n);
         let codes = steps * f64::from(plan.tile_n * plan.tile_k * warps_m);
@@ -1584,25 +1585,28 @@ fn rank_dense_gemm_tiles(
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             (vec![64, 128, 256], 8, 256, 256 * 256, dtype.tcgen05_k(), 16)
         }
-        NvidiaIsaFamily::HopperWgmmaTma => (
-            if matches!(req.kind, GemmKernelKind::Dense)
+        NvidiaIsaFamily::HopperWgmmaTma => {
+            let can_cluster = matches!(req.kind, GemmKernelKind::Dense)
+                && (req.persistent || req.uses_clc)
+                && !req.uses_clc
+                && facts.multiprocessors >= 2
+                && req.m > 128;
+            let mut ms = if matches!(req.kind, GemmKernelKind::Dense)
                 && facts.supports_pingpong
                 && (req.persistent || req.uses_clc)
                 && req.m >= 128
             {
                 // Persistent dense Hopper at m >= 128 compares 2-WG ping-pong 64xN (`0`)
-                // against 2-WG cooperative 128xN (`128`); 1-WG 64xN (`64`) keeps identical
-                // occupancy and tile traffic without overlapping epilogue and WGMMA.
+                // against 2-WG cooperative 128xN (`128`), plus 2×1 cluster multicast 256xN (`256`).
                 vec![0, 128]
             } else {
                 vec![64, 128]
-            },
-            8,
-            256,
-            128 * 256,
-            dtype.wgmma_k(),
-            8,
-        ),
+            };
+            if can_cluster {
+                ms.push(256);
+            }
+            (ms, 8, 256, 256 * 256, dtype.wgmma_k(), 8)
+        }
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
             // `derive_mma_sync_tile` bounds `(tile_m, tile_n)` solely by area and alignment
             // (`tile_m % 32 == 0`, `tile_n % n_align == 0`, `tile_m * tile_n <= max_area`).
@@ -1646,12 +1650,17 @@ fn rank_dense_gemm_tiles(
     };
     for tile_m in m_sides {
         let eff_m = if tile_m == 0 { 64 } else { tile_m };
+        let local_m = if matches!(facts.family, NvidiaIsaFamily::HopperWgmmaTma) && tile_m == 256 {
+            128
+        } else {
+            eff_m
+        };
         let max_n = u64::from(n_cap).min(area_cap / u64::from(eff_m.max(1)));
         if req.requested_tile_n > 0 && u64::from(req.requested_tile_n) > max_n {
             continue;
         }
         for tile_n in sides(req.requested_tile_n, n_step, max_n) {
-            for tile_k in sides(req.requested_tile_k, step_k, deepest(eff_m, tile_n)) {
+            for tile_k in sides(req.requested_tile_k, step_k, deepest(local_m, tile_n)) {
                 let asked = GemmPlanRequest {
                     requested_tile_m: tile_m,
                     requested_tile_n: tile_n,

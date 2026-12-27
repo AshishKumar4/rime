@@ -27,6 +27,8 @@ use crate::codegen::tma::{emit_tma_swizzle, tma_atom_bytes};
 pub(crate) const FETCH_LANES: u32 = 32;
 /// Threads that move rows to their place.
 pub(crate) const SETTLE_THREADS: u32 = 64;
+/// Size of the `%r_sg_pw` unpacked-word register bank in `StagedRows::emit_settle_read`.
+const PACKING_WORD_REGS: u32 = 32;
 /// Arrivals that say a raw slot's rows have come: one for each lane's copies, and one for its notes, which
 /// `cp.async.mbarrier.arrive` does not order (PTX ISA 8.9.1.1).
 const FETCH_ARRIVALS: u32 = 2 * FETCH_LANES;
@@ -171,7 +173,7 @@ fn with_read_registers(mut kernels: Vec<PtxRegDecl>, words: u32) -> Vec<PtxRegDe
         PtxRegDecl::named(PtxType::U32, &["%r_sg_g0", "%r_sg_kw", "%r_sg_gw", "%r_sg_in", "%r_sg_wi", "%r_sg_sh"]),
         // The words a column's codes lie in where a step fixes them (`emit_fixed_words`): one a stream an element
         // at most, sixteen elements of two streams; and an E2M1 column's pairs (`emit_scaled_e2m1`).
-        PtxRegDecl::bank(PtxType::B32, "%r_sg_pw", 32),
+        PtxRegDecl::bank(PtxType::B32, "%r_sg_pw", PACKING_WORD_REGS),
         PtxRegDecl::named(PtxType::B32, &["%r_sg_pa", "%r_sg_pb", "%r_sg_ps", "%r_sg_pk", "%r_sg_pz"]),
         PtxRegDecl::named(PtxType::B8, &["%b8_sg0", "%b8_sg1", "%b8_sg2", "%b8_sg3"]),
         PtxRegDecl::bank(PtxType::B16, "%rs_sg_h", 2),
@@ -728,7 +730,7 @@ impl StagedRows<'_> {
         let held = read.hooked.held(Run { along: Coordinate::Col, length: elements as u16 });
         let reuse_group = fixed
             && group > elements
-            && packing.words <= 32
+            && packing.words <= PACKING_WORD_REGS
             && read.hooked.held(Run { along: Coordinate::Col, length: group as u16 }) == held;
         let scaled = if fixed && placed == MmaDType::Bf16 {
             scaled_e2m1(read.hooked.program, packing, &held, hw_e2m1)
@@ -1610,9 +1612,10 @@ impl<'a> Staging<'a> {
         Self { dtype, tile_k, k, n, stages, beside_tma, raw, hw_e2m1: false, operands: Vec::new() }
     }
 
-    /// Enables Blackwell hardware `cvt.rn.f16x2.e2m1x2` + `2^112` FMA in packed NVFP4 staging settle.
-    pub(crate) fn with_hw_e2m1(mut self) -> Self {
-        self.hw_e2m1 = true;
+    /// Sets whether packed NVFP4 settle uses hardware `cvt.rn.f16x2.e2m1x2` + `2^112` FMA
+    /// (derived from `NvidiaTargetFacts::supports_fp4`).
+    pub(crate) fn with_hw_e2m1(mut self, enabled: bool) -> Self {
+        self.hw_e2m1 = enabled;
         self
     }
 

@@ -25,7 +25,7 @@ use crate::codegen::gemm::epilogue::{
     emit_quadlane_block_quantize_store, emit_stage_kn_b_tile_to_smem, emit_warp_block_quantize_store,
     NMinorB, StageLayout, emit_mma_sync_row_swizzle, emit_stage_rowmajor_tile_to_smem,
     emit_step_scale_column, emit_step_scale_row, mma_sync_row_swizzle,
-    emit_tma_kn_b_atoms, format_hopper_wgmma_ss_inst_major, legalize_gemm_aux_request, legalize_gemm_isa_request,
+    emit_tma_kn_b_atoms_masked, format_hopper_wgmma_ss_inst_major, legalize_gemm_aux_request, legalize_gemm_isa_request,
     step_scale_registers, step_scale_row, validate_gemm_round_pre_act,
 };
 use crate::codegen::gemm::plan::{
@@ -451,7 +451,7 @@ pub(crate) fn dense_a_box_rows(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> 
         plan.family,
         NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
     ) && req.kind == GemmKernelKind::Dense
-        && !plan.uses_cta_group_2
+        && plan.cluster_ctas == 1
         && plan.uses_tma
         && plan.swizzle != SwizzleMode::None;
     if one_tile { box_m.min(req.m) } else { box_m }
@@ -510,6 +510,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
     a_bytes: u32,
     swiglu_b_segments: u32,
     b_kn_swz: Option<SwizzleMode>,
+    b_mcast_mask: Option<&str>,
 ) {
     let k_row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
     let atom_bytes = tma_atom_bytes(dtype, swizzle, tile_k);
@@ -519,8 +520,87 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
     let a_atom_bytes = rows_a * atom_bytes;
     let b_atom_bytes = rows_b * atom_bytes;
     body.push(format!("add.u32 {b_base_reg}, {a_base_reg}, {a_bytes};"));
+    if let Some(mask) = b_mcast_mask.filter(|_| load_b) {
+        let b_k_reg = if load_a && num_atoms > 1 {
+            body.push(format!("mov.u32 %r_kcoord_b, {k_reg};"));
+            "%r_kcoord_b"
+        } else {
+            k_reg
+        };
+        if load_a {
+            for atom in 0..num_atoms {
+                if atom > 0 {
+                    body.push(format!("add.u32 {k_reg}, {k_reg}, {atom_elems};"));
+                }
+                let a_off = atom * a_atom_bytes;
+                let a_dst = if a_off == 0 {
+                    format!("[{a_base_reg}]")
+                } else {
+                    format!("[{a_base_reg} + {a_off}]")
+                };
+                body.push(format!(
+                    "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {a_dst}, [%rd_tmap_a, {{{k_reg}, {m_reg}}}], [{bar_reg}];"
+                ));
+            }
+        }
+        body.push("@!%p_leader bra L_MCAST_B_DONE;".into());
+        if let Some(b_swz) = b_kn_swz {
+            emit_tma_kn_b_atoms_masked(
+                body,
+                dtype,
+                b_swz,
+                tile_k,
+                rows_b,
+                "%rd_tmap_b",
+                b_base_reg,
+                n_reg,
+                b_k_reg,
+                None,
+                (up_map, up_rows),
+                bar_reg,
+                swiglu_b_segments == 2,
+                Some(mask),
+            );
+        } else {
+            if swiglu_b_segments == 2 {
+                body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_rows};"));
+            }
+            for atom in 0..num_atoms {
+                if atom > 0 {
+                    body.push(format!("add.u32 {b_k_reg}, {b_k_reg}, {atom_elems};"));
+                }
+                let b_off = atom * b_atom_bytes;
+                if swiglu_b_segments == 2 {
+                    let seg_bytes = (rows_b / 2) * atom_bytes;
+                    let dst0 = if b_off == 0 {
+                        format!("[{b_base_reg}]")
+                    } else {
+                        format!("[{b_base_reg} + {b_off}]")
+                    };
+                    let dst1 = format!("[{b_base_reg} + {}]", b_off + seg_bytes);
+                    body.push(format!(
+                        "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster {dst0}, [%rd_tmap_b, {{{b_k_reg}, {n_reg}}}], [{bar_reg}], {mask};"
+                    ));
+                    body.push(format!(
+                        "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster {dst1}, [{up_map}, {{{b_k_reg}, %r_bcol_u}}], [{bar_reg}], {mask};"
+                    ));
+                } else {
+                    let b_dst = if b_off == 0 {
+                        format!("[{b_base_reg}]")
+                    } else {
+                        format!("[{b_base_reg} + {b_off}]")
+                    };
+                    body.push(format!(
+                        "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster {b_dst}, [%rd_tmap_b, {{{b_k_reg}, {n_reg}}}], [{bar_reg}], {mask};"
+                    ));
+                }
+            }
+        }
+        body.push("L_MCAST_B_DONE:".into());
+        return;
+    }
     if let Some(b_swz) = b_kn_swz.filter(|_| load_b) {
-        emit_tma_kn_b_atoms(
+        emit_tma_kn_b_atoms_masked(
             body,
             dtype,
             b_swz,
@@ -534,6 +614,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
             (up_map, up_rows),
             bar_reg,
             swiglu_b_segments == 2,
+            None,
         );
     } else if swiglu_b_segments == 2 {
         body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_rows};"));
@@ -1163,7 +1244,10 @@ fn build_stage4_hopper_wgmma(
 ) -> PtxKernel {
     let hooked = hooks.epilogue();
     let req = spec.req;
-    let a_bytes = req.dtype.checked_tile_bytes(plan.tile_m * plan.tile_k).unwrap_or(0);
+    let mcast = plan.cluster_ctas > 1;
+    let local_m = plan.tile_m / plan.cluster_ctas;
+    let work_stride = plan.active_ctas / plan.cluster_ctas;
+    let a_bytes = req.dtype.checked_tile_bytes(local_m * plan.tile_k).unwrap_or(0);
     let b_bytes = req.dtype.checked_tile_bytes(plan.tile_n * plan.tile_k).unwrap_or(0);
     let (a_uses_tma, b_uses_tma) = (plan.uses_tma, plan.b_uses_tma);
     // A's box rows (`dense_a_box_rows`): its stage keeps the tile's rows, its transactions the box's.
@@ -1182,7 +1266,7 @@ fn build_stage4_hopper_wgmma(
     let raw_bars_base = full_bars_1_base + stages * 8;
     let is_swiglu = req.epilogue.is_gated_packed();
     let has_step_scales = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
-    let scale_bytes = if has_step_scales { 4 * (plan.tile_m + plan.tile_n) } else { 0 };
+    let scale_bytes = if has_step_scales { 4 * (local_m + plan.tile_n) } else { 0 };
     let mut staging = Staging::new(
         req.dtype,
         plan.tile_k,
@@ -1196,7 +1280,7 @@ fn build_stage4_hopper_wgmma(
     let (a_read, b_read) = staged_reads(hooks, ("%r_M", "%r_N"), None, spec.req.accurate);
     if !a_uses_tma {
         let rows = TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_M" };
-        staging.add_k_minor("%rd_a", rows, plan.tile_m, 0, plan.swizzle, "A", a_read);
+        staging.add_k_minor("%rd_a", rows, local_m, 0, plan.swizzle, "A", a_read);
     }
     // A gated pair's values where they lie apart from its gates (`Stage4GemmSpec::b_parts`).
     let up = (spec.b_parts == 2).then_some("%rd_b1");
@@ -1215,7 +1299,7 @@ fn build_stage4_hopper_wgmma(
         let (lbo, sbo) = stage_lbo_sbo(plan.swizzle, rows);
         encode_smem_matrix_desc(0, lbo, sbo, 0, plan.swizzle)
     };
-    let desc_template = k_minor_desc(plan.tile_m);
+    let desc_template = k_minor_desc(local_m);
     let desc_b_template = if let Some(b_swz) = b_kn_swz {
         let (b_lbo, b_sbo) = swizzle_mn_major_lbo_sbo(b_swz, plan.tile_k);
         encode_smem_matrix_desc(0, b_lbo, b_sbo, 0, b_swz)
@@ -1234,7 +1318,8 @@ fn build_stage4_hopper_wgmma(
     } else {
         hopper_tma_epilogue(req, plan, NvidiaIsaFamily::HopperWgmmaTma, Launch::Whole)
     };
-    let empty_bar_count = if plan.pingpong { 1 } else { consumer_wgs };
+    let local_empty_count = if plan.pingpong { 1 } else { consumer_wgs };
+    let leader_empty_count = plan.cluster_ctas * local_empty_count;
     let atom_bytes = stage_atom_bytes(req.dtype, plan.swizzle, plan.tile_k);
     let b_kn_atom_bytes = b_kn_swz.map(|b_swz| {
         let b_seg_n = if is_swiglu { plan.tile_n / 2 } else { plan.tile_n };
@@ -1319,6 +1404,14 @@ fn build_stage4_hopper_wgmma(
     body.push("shr.u32 %r_wg, %r_tid, 7;".into());
     body.push("mov.u32 %r_cx, %ctaid.x;".into());
     body.push("mov.u32 %r_cy, %ctaid.y;".into());
+    if mcast {
+        body.push("shr.u32 %r_clx, %r_cx, 1;".into());
+        body.push("mov.u32 %r_rank, %cluster_ctarank;".into());
+        body.push("setp.eq.u32 %p_leader, %r_rank, 0;".into());
+        body.push("setp.ne.u32 %p_nonleader, %r_rank, 0;".into());
+        body.push("xor.b32 %r_peer, %r_rank, 1;".into());
+        body.push("mov.u16 %rh_mcast, 3;".into());
+    }
     body.push("mov.u64 %rd_smem, smem_pool;".into());
     body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
     body.push(format!("add.u32 %r_full_bars, %r_smem, {bars_base};"));
@@ -1329,20 +1422,32 @@ fn build_stage4_hopper_wgmma(
 
     body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
     body.push("@!%p_t0 bra L_MBAR_DONE;".into());
+    if mcast {
+        body.push(format!("selp.u32 %r_ecnt, {leader_empty_count}, {local_empty_count}, %p_leader;"));
+    }
     for s in 0..stages {
         let off = s * 8;
         body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {full_arrivals};"));
-        body.push(format!(
-            "mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {empty_bar_count};"
-        ));
+        if mcast {
+            body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], %r_ecnt;"));
+        } else {
+            body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {local_empty_count};"));
+        }
         if plan.pingpong {
             body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars1 + {off}], {full_arrivals};"));
         }
         staging.emit_bar_init(&mut body, s);
     }
     body.push("L_MBAR_DONE:".into());
-    body.push("fence.proxy.async.shared::cta;".into());
-    body.push("bar.sync 0;".into());
+    if mcast {
+        body.push("fence.mbarrier_init.release.cluster;".into());
+        body.push("fence.proxy.async.shared::cta;".into());
+        body.push("barrier.cluster.arrive.release.aligned;".into());
+        body.push("barrier.cluster.wait.acquire.aligned;".into());
+    } else {
+        body.push("fence.proxy.async.shared::cta;".into());
+        body.push("bar.sync 0;".into());
+    }
 
     body.push("setp.eq.u32 %p_prod, %r_wg, 0;".into());
     body.push("@!%p_prod bra L_CONSUMER;".into());
@@ -1367,12 +1472,17 @@ fn build_stage4_hopper_wgmma(
     // (`sync_check`). Ping-pong consumers take the tiles in turns, the producer's tile `piter` warpgroup
     // `piter % 2`'s, each tile's slots filling on its warpgroup's full barriers (`%r_fb_sel`).
     let full = if plan.pingpong { "%r_fb_sel" } else { "%r_full_bars" };
-    let ring = WsRing::acquiring(stages, stage_stride, full, "%r_empty_bars");
+    let ring = if mcast {
+        WsRing::acquiring_cluster(stages, stage_stride, full, "%r_empty_bars", "%r_peer")
+    } else {
+        WsRing::acquiring(stages, stage_stride, full, "%r_empty_bars")
+    };
+    let linear_idx = if mcast { "%r_clx" } else { "%r_cx" };
     // A side's view of the ring, its turn counted in `counter` where it takes turns.
     // A CTA revisits the same split when its work stride is divisible by the split count.
-    let varying = dense_split_k && plan.pingpong && !plan.active_ctas.is_multiple_of(splits);
+    let varying = dense_split_k && plan.pingpong && !work_stride.is_multiple_of(splits);
     let side = |counter| {
-        let splits = varying.then_some((splits, plan.active_ctas));
+        let splits = varying.then_some((splits, work_stride));
         if plan.pingpong { ring.taking_turns(Turns { counter, splits, full: ["%r_full_bars", "%r_full_bars1"] }) } else { ring }
     };
     let producer_ring = side("%r_piter");
@@ -1395,9 +1505,9 @@ fn build_stage4_hopper_wgmma(
         body.push("mov.u32 %r_piter, 0;".into());
         if plan.persistent {
             if dense_split_k {
-                body.push("mov.u32 %r_work_idx, %r_cx;".into());
+                body.push(format!("mov.u32 %r_work_idx, {linear_idx};"));
             } else {
-                body.push("mov.u32 %r_tile_idx, %r_cx;".into());
+                body.push(format!("mov.u32 %r_tile_idx, {linear_idx};"));
             }
         } else {
             body.push("mad.lo.u32 %r_tile_idx, %r_cy, %r_tn, %r_cx;".into());
@@ -1418,15 +1528,18 @@ fn build_stage4_hopper_wgmma(
         emit_split_k_range(body);
         emit_planar_snake_coords(body, "%r_tile_idx", "%r_tm", "%r_tn", plan.grid_block_n, "%r_mt", "%r_nt");
         body.push(format!("mul.lo.u32 %r_arow, %r_mt, {};", plan.tile_m));
+        if mcast {
+            body.push(format!("mad.lo.u32 %r_arow, %r_rank, {local_m}, %r_arow;"));
+        }
         body.push(format!("mul.lo.u32 %r_bcol, %r_nt, {out_tile_n};"));
         steps(body);
         body.push(format!("L_{p}_NEXT_TILE:"));
         if plan.persistent {
             body.push("add.u32 %r_piter, %r_piter, 1;".into());
             if dense_split_k {
-                body.push(format!("add.u32 %r_work_idx, %r_work_idx, {};", plan.active_ctas));
+                body.push(format!("add.u32 %r_work_idx, %r_work_idx, {work_stride};"));
             } else {
-                body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {};", plan.active_ctas));
+                body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {work_stride};"));
             }
             body.push(format!("bra L_{p}_TILE;"));
         } else {
@@ -1447,7 +1560,7 @@ fn build_stage4_hopper_wgmma(
             req.dtype,
             plan.swizzle,
             plan.tile_k,
-            plan.tile_m,
+            local_m,
             plan.tile_n,
             (a_uses_tma, b_uses_tma),
             sbase,
@@ -1460,6 +1573,7 @@ fn build_stage4_hopper_wgmma(
             a_bytes,
             if is_swiglu { 2 } else { 0 },
             b_kn_swz,
+            mcast.then_some("%rh_mcast"),
         );
     };
     if staged {
@@ -1502,6 +1616,13 @@ fn build_stage4_hopper_wgmma(
         });
     }
     body.push("L_PROD_EXIT:".into());
+    if mcast {
+        body.push("barrier.cluster.arrive.release.aligned;".into());
+        body.push("barrier.cluster.wait.acquire.aligned;".into());
+        if req.uses_pdl {
+            body.push("@%p_t0 griddepcontrol.launch_dependents;".into());
+        }
+    }
     body.push("ret;".into());
 
     // Consumer warpgroup(s): cooperative (both WGs share each tile) or ping-pong (WG 0 takes even
@@ -1542,17 +1663,17 @@ fn build_stage4_hopper_wgmma(
         Turns::start(&mut body);
         body.push("mov.u32 %r_citer, %r_cwg;".into());
         if dense_split_k {
-            body.push(format!("mad.lo.u32 %r_work_idx, %r_cwg, {}, %r_cx;", plan.active_ctas));
+            body.push(format!("mad.lo.u32 %r_work_idx, %r_cwg, {work_stride}, {linear_idx};"));
         } else {
-            body.push(format!("mad.lo.u32 %r_tile_idx, %r_cwg, {}, %r_cx;", plan.active_ctas));
+            body.push(format!("mad.lo.u32 %r_tile_idx, %r_cwg, {work_stride}, {linear_idx};"));
         }
     } else {
         WsRing::start(&mut body);
         if plan.persistent {
             if dense_split_k {
-                body.push("mov.u32 %r_work_idx, %r_cx;".into());
+                body.push(format!("mov.u32 %r_work_idx, {linear_idx};"));
             } else {
-                body.push("mov.u32 %r_tile_idx, %r_cx;".into());
+                body.push(format!("mov.u32 %r_tile_idx, {linear_idx};"));
             }
         } else {
             body.push("mad.lo.u32 %r_tile_idx, %r_cy, %r_tn, %r_cx;".into());
@@ -1586,7 +1707,7 @@ fn build_stage4_hopper_wgmma(
     // Each step's products of its slot, its K sub-tiles one `wgmma` each from the descriptors of its A and B atoms.
     let multiply = |body: &mut Vec<String>, _kidx: &str, _sbase: &str| {
         for ks in 0..k_subtiles {
-            let a_sub_off = tma_atom_subtile_offset(plan.tile_m, atom_bytes, k_sub_stride_bytes, ks);
+            let a_sub_off = tma_atom_subtile_offset(local_m, atom_bytes, k_sub_stride_bytes, ks);
             let b_sub_off = a_bytes
                 + if let Some(b_ab) = b_kn_atom_bytes {
                     ks * wk * b_ab
@@ -1633,6 +1754,9 @@ fn build_stage4_hopper_wgmma(
                 body.push("mad.lo.u32 %r_gr0, %r_cwg, 64, %r_gr0;".into());
             }
             body.push(format!("mad.lo.u32 %r_gr0, %r_mt, {}, %r_gr0;", plan.tile_m));
+            if mcast {
+                body.push(format!("mad.lo.u32 %r_gr0, %r_rank, {local_m}, %r_gr0;"));
+            }
             body.push("add.u32 %r_gr1, %r_gr0, 8;".into());
             body.push(format!("mad.lo.u32 %r_gc0, %r_nt, {out_tile_n}, %r_pr;"));
             // Load row0/row1 scales.
@@ -1741,6 +1865,9 @@ fn build_stage4_hopper_wgmma(
         body.push("mad.lo.u32 %r_gr0, %r_cwg, 64, %r_gr0;".into());
     }
     body.push(format!("mad.lo.u32 %r_gr0, %r_mt, {}, %r_gr0;", plan.tile_m));
+    if mcast {
+        body.push(format!("mad.lo.u32 %r_gr0, %r_rank, {local_m}, %r_gr0;"));
+    }
     body.push("add.u32 %r_gr1, %r_gr0, 8;".into());
     body.push(format!("mul.lo.u32 %r_gc_tile, %r_nt, {out_tile_n};"));
     body.push("add.u32 %r_gc0, %r_gc_tile, %r_pr;".into());
@@ -1884,6 +2011,9 @@ fn build_stage4_hopper_wgmma(
                     || spec.epilogue_scales.has_input_scales()));
         // Base global row of this consumer warpgroup's 64-row TMA output box.
         body.push(format!("mul.lo.u32 %r_ep_row, %r_mt, {};", plan.tile_m));
+        if mcast {
+            body.push(format!("mad.lo.u32 %r_ep_row, %r_rank, {local_m}, %r_ep_row;"));
+        }
         if !plan.pingpong {
             body.push("mad.lo.u32 %r_ep_row, %r_cwg, 64, %r_ep_row;".into());
         }
@@ -2037,16 +2167,16 @@ fn build_stage4_hopper_wgmma(
     if plan.pingpong {
         body.push("add.u32 %r_citer, %r_citer, 2;".into());
         if dense_split_k {
-            body.push(format!("add.u32 %r_work_idx, %r_work_idx, {};", plan.active_ctas * 2));
+            body.push(format!("add.u32 %r_work_idx, %r_work_idx, {};", work_stride * 2));
         } else {
-            body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {};", plan.active_ctas * 2));
+            body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {};", work_stride * 2));
         }
         body.push("bra L_CONS_TILE;".into());
     } else if plan.persistent {
         if dense_split_k {
-            body.push(format!("add.u32 %r_work_idx, %r_work_idx, {};", plan.active_ctas));
+            body.push(format!("add.u32 %r_work_idx, %r_work_idx, {work_stride};"));
         } else {
-            body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {};", plan.active_ctas));
+            body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {work_stride};"));
         }
         body.push("bra L_CONS_TILE;".into());
     }
@@ -2059,7 +2189,10 @@ fn build_stage4_hopper_wgmma(
             body.push("cp.async.bulk.wait_group 0;".into());
         });
     }
-    if req.uses_pdl {
+    if mcast {
+        body.push("barrier.cluster.arrive.release.aligned;".into());
+        body.push("barrier.cluster.wait.acquire.aligned;".into());
+    } else if req.uses_pdl {
         body.push(format!("bar.sync 1, {consumer_threads};"));
         body.push("griddepcontrol.launch_dependents;".into());
     }
@@ -2117,6 +2250,12 @@ fn build_stage4_hopper_wgmma(
             ],
         ),
     ];
+    if mcast {
+        reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_leader", "%p_nonleader", "%p_peer_rel"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::U16, &["%rh_mcast"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_rank", "%r_peer", "%r_clx", "%r_kcoord_b", "%r_ecnt"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_pbar"]));
+    }
     if has_step_scales {
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_s", n_acc_regs));
         reg_decls.push(step_scale_registers());
@@ -3038,6 +3177,7 @@ fn build_stage4_mma_sync(
                 a_region,
                 if is_swiglu { 4 } else { 0 },
                 None,
+                None,
             );
         };
         rings.push(ws_ring.produce(&mut body, ("P", "L_P_K", "L_P_NEXT"), Arrival::Transactions(tx_bytes), load_tma));
@@ -3272,6 +3412,8 @@ fn plan_dense(
             "clc"
         } else if plan.pingpong {
             "pp"
+        } else if plan.cluster_ctas > 1 && !plan.uses_cta_group_2 {
+            "mcast"
         } else if plan.persistent {
             "persist"
         } else {
