@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/rime-cute",
     "crates/rime-facts",
     "crates/rime-canon",
     "crates/rime-fs",

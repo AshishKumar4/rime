@@ -1,0 +1,1072 @@
+//! Hierarchical and flat CuTe Layout Algebra (`Shape`, `Stride`, `Layout`, `coalesce`,
+//! `compose`, `complement`, `logical_divide`, `logical_product`, `zipped_divide`).
+//!
+//! Mathematical model:
+//! A layout `L = (S, D)` maps natural coordinates in `[0, size(S))` (ordered colexicographically,
+//! i.e. mode 0 fastest-varying, matching CuTe) to integer memory offsets via:
+//! `L(i) = sum_k ((i / prod_{j<k} S_j) % S_k) * D_k`.
+//!
+//! All flat-layout algebra functions live on [`FlatLayout`] with simple loops and checked
+//! arithmetic so Charon/Aeneas extracts them directly into Lean 4 without recursive enum overhead.
+
+/// Errors produced by layout construction and algebraic transformations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutError {
+    /// A shape mode had extent 0 (layouts require strictly positive extents).
+    ZeroExtent,
+    /// Shape and stride trees were not congruent (different rank or nested structure).
+    CongruenceMismatch,
+    /// Integer arithmetic overflowed `u64`.
+    Overflow,
+    /// Mode stride / extent was not divisible as required by exact layout composition.
+    IndivisibleCompose,
+    /// Complement cotarget was smaller than the layout's cosize or could not factor the stride gap.
+    InvalidComplement,
+    /// Coordinate or index exceeded the layout domain.
+    OutOfBounds,
+}
+
+/// One flat layout mode `(shape, stride)` with `shape >= 1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Mode {
+    pub shape: u64,
+    pub stride: u64,
+}
+
+impl Mode {
+    #[inline]
+    pub const fn new(shape: u64, stride: u64) -> Result<Self, LayoutError> {
+        if shape == 0 {
+            Err(LayoutError::ZeroExtent)
+        } else {
+            Ok(Self { shape, stride })
+        }
+    }
+
+    #[inline]
+    pub const fn span(self) -> Option<u64> {
+        let Some(last) = self.shape.checked_sub(1) else {
+            return None;
+        };
+        last.checked_mul(self.stride)
+    }
+}
+
+/// Flat colexicographical layout `[(shape_0, stride_0), ...]` (mode 0 fastest-varying).
+///
+/// Forms the Aeneas-extractable algebraic core beneath hierarchical [`Layout`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FlatLayout {
+    pub modes: Vec<Mode>,
+}
+
+impl FlatLayout {
+    /// Constructs a validated flat layout; empty mode list represents the unit scalar layout `(1:0)`.
+    pub fn new(modes: Vec<Mode>) -> Result<Self, LayoutError> {
+        let mut i = 0;
+        while i < modes.len() {
+            if modes[i].shape == 0 {
+                return Err(LayoutError::ZeroExtent);
+            }
+            i += 1;
+        }
+        if modes.is_empty() {
+            Ok(Self {
+                modes: vec![Mode { shape: 1, stride: 0 }],
+            })
+        } else {
+            Ok(Self { modes })
+        }
+    }
+
+    /// Constructs a compact column-major (mode-0 contiguous) layout from `shapes`.
+    pub fn compact_col_major(shapes: &[u64]) -> Result<Self, LayoutError> {
+        if shapes.is_empty() {
+            return Self::new(Vec::new());
+        }
+        let mut modes = Vec::with_capacity(shapes.len());
+        let mut stride: u64 = 1;
+        let mut i = 0;
+        while i < shapes.len() {
+            let s = shapes[i];
+            if s == 0 {
+                return Err(LayoutError::ZeroExtent);
+            }
+            modes.push(Mode { shape: s, stride });
+            stride = stride.checked_mul(s).ok_or(LayoutError::Overflow)?;
+            i += 1;
+        }
+        Ok(Self { modes })
+    }
+
+    /// Constructs a compact row-major (last-mode contiguous) layout from `shapes`.
+    pub fn compact_row_major(shapes: &[u64]) -> Result<Self, LayoutError> {
+        if shapes.is_empty() {
+            return Self::new(Vec::new());
+        }
+        let mut modes = vec![Mode { shape: 1, stride: 0 }; shapes.len()];
+        let mut stride: u64 = 1;
+        let mut i = shapes.len();
+        while i > 0 {
+            i -= 1;
+            let s = shapes[i];
+            if s == 0 {
+                return Err(LayoutError::ZeroExtent);
+            }
+            modes[i] = Mode { shape: s, stride };
+            stride = stride.checked_mul(s).ok_or(LayoutError::Overflow)?;
+        }
+        Ok(Self { modes })
+    }
+
+    /// Total number of domain elements (`prod_k shape_k`).
+    pub fn size(&self) -> Result<u64, LayoutError> {
+        let mut acc: u64 = 1;
+        let mut i = 0;
+        while i < self.modes.len() {
+            acc = acc
+                .checked_mul(self.modes[i].shape)
+                .ok_or(LayoutError::Overflow)?;
+            i += 1;
+        }
+        Ok(acc)
+    }
+
+    /// Smallest codomain extent covering all offsets (`1 + max_{c} L(c)`).
+    pub fn cosize(&self) -> Result<u64, LayoutError> {
+        let mut max_off: u64 = 0;
+        let mut i = 0;
+        while i < self.modes.len() {
+            let span = self.modes[i].span().ok_or(LayoutError::Overflow)?;
+            max_off = max_off.checked_add(span).ok_or(LayoutError::Overflow)?;
+            i += 1;
+        }
+        max_off.checked_add(1).ok_or(LayoutError::Overflow)
+    }
+
+    /// Evaluates the layout at a 1D flat domain index `idx` (colexicographical order).
+    pub fn crd2idx(&self, mut idx: u64) -> Result<u64, LayoutError> {
+        let mut off: u64 = 0;
+        let mut i = 0;
+        while i < self.modes.len() {
+            let m = self.modes[i];
+            if m.shape == 0 {
+                return Err(LayoutError::ZeroExtent);
+            }
+            let coord = idx % m.shape;
+            idx /= m.shape;
+            let term = coord
+                .checked_mul(m.stride)
+                .ok_or(LayoutError::Overflow)?;
+            off = off.checked_add(term).ok_or(LayoutError::Overflow)?;
+            i += 1;
+        }
+        Ok(off)
+    }
+
+    /// Evaluates the layout at an explicit multi-mode coordinate vector (mode 0 first).
+    pub fn eval_coords(&self, coords: &[u64]) -> Result<u64, LayoutError> {
+        if coords.len() != self.modes.len() {
+            return Err(LayoutError::CongruenceMismatch);
+        }
+        let mut off: u64 = 0;
+        let mut i = 0;
+        while i < self.modes.len() {
+            let m = self.modes[i];
+            if coords[i] >= m.shape {
+                return Err(LayoutError::OutOfBounds);
+            }
+            let term = coords[i]
+                .checked_mul(m.stride)
+                .ok_or(LayoutError::Overflow)?;
+            off = off.checked_add(term).ok_or(LayoutError::Overflow)?;
+            i += 1;
+        }
+        Ok(off)
+    }
+
+    /// Decomposes flat index `idx` into its colexicographical natural coordinates (mode 0 fastest).
+    pub fn idx2crd(&self, mut idx: u64) -> Result<Vec<u64>, LayoutError> {
+        let mut coords = Vec::with_capacity(self.modes.len());
+        let mut i = 0;
+        while i < self.modes.len() {
+            let m = self.modes[i];
+            if m.shape == 0 {
+                return Err(LayoutError::ZeroExtent);
+            }
+            coords.push(idx % m.shape);
+            idx /= m.shape;
+            i += 1;
+        }
+        Ok(coords)
+    }
+
+    /// Decomposes a row-major flat index `idx` into per-mode coordinates (last mode fastest,
+    /// inverse of [`Self::compact_row_major`] followed by [`Self::eval_coords`]).
+    pub fn row_major_idx2crd(&self, mut idx: u64) -> Result<Vec<u64>, LayoutError> {
+        let mut coords = vec![0u64; self.modes.len()];
+        let mut i = self.modes.len();
+        while i > 0 {
+            i -= 1;
+            let m = self.modes[i];
+            if m.shape == 0 {
+                return Err(LayoutError::ZeroExtent);
+            }
+            coords[i] = idx % m.shape;
+            idx /= m.shape;
+        }
+        Ok(coords)
+    }
+
+    /// Projects this layout onto the ordered subset of mode indices `axes` (CuTe `select<I...>`).
+    pub fn select(&self, axes: &[usize]) -> Result<Self, LayoutError> {
+        let mut modes = Vec::with_capacity(axes.len());
+        let mut i = 0;
+        while i < axes.len() {
+            let axis = axes[i];
+            if axis >= self.modes.len() {
+                return Err(LayoutError::OutOfBounds);
+            }
+            modes.push(self.modes[axis]);
+            i += 1;
+        }
+        Self::new(modes)
+    }
+
+    /// Precomputes an allocation-free reusable projection from a row-major flat rank in `self`
+    /// onto the ordered subset `axes` (`0..prod_{a in axes} shape[a]`).
+    ///
+    /// Requires `self` to carry row-major strides (as built by [`Self::compact_row_major`]);
+    /// builds once and calls [`AxisProjection::project`] with zero heap allocations per rank.
+    pub fn row_major_projection(&self, axes: &[usize]) -> Result<AxisProjection, LayoutError> {
+        // Compute compact row-major source strides from `self.modes[k].shape` so any layout with
+        // valid shapes can project row-major ranks cleanly.
+        let mut src_strides = vec![1u64; self.modes.len()];
+        let mut stride: u64 = 1;
+        let mut k = self.modes.len();
+        while k > 0 {
+            k -= 1;
+            let s = self.modes[k].shape;
+            if s == 0 {
+                return Err(LayoutError::ZeroExtent);
+            }
+            src_strides[k] = stride;
+            stride = stride.checked_mul(s).ok_or(LayoutError::Overflow)?;
+        }
+        let mut dst_strides = vec![1u64; axes.len()];
+        let mut dst_size: u64 = 1;
+        let mut j = axes.len();
+        while j > 0 {
+            j -= 1;
+            let axis = axes[j];
+            if axis >= self.modes.len() {
+                return Err(LayoutError::OutOfBounds);
+            }
+            dst_strides[j] = dst_size;
+            dst_size = dst_size
+                .checked_mul(self.modes[axis].shape)
+                .ok_or(LayoutError::Overflow)?;
+        }
+        let mut entries = Vec::with_capacity(axes.len());
+        let mut i = 0;
+        while i < axes.len() {
+            let axis = axes[i];
+            entries.push(ProjectionAxis {
+                src_stride: src_strides[axis],
+                shape: self.modes[axis].shape,
+                dst_stride: dst_strides[i],
+            });
+            i += 1;
+        }
+        Ok(AxisProjection {
+            axes: entries,
+            codomain_size: dst_size,
+        })
+    }
+
+    /// Returns `Some(base_stride)` if the image of `self` is a single contiguous strided slice
+    /// `{0, base_stride, 2*base_stride, ..., (size - 1)*base_stride}` (order-independent across
+    /// row-major, column-major, or permuted compact modes), or `None` if gaps or broadcasts exist.
+    pub fn contiguous_stride(&self) -> Result<Option<u64>, LayoutError> {
+        let mut active: Vec<Mode> = Vec::with_capacity(self.modes.len());
+        let mut i = 0;
+        while i < self.modes.len() {
+            let m = self.modes[i];
+            if m.shape == 0 {
+                return Err(LayoutError::ZeroExtent);
+            }
+            if m.shape > 1 {
+                if m.stride == 0 {
+                    return Ok(None);
+                }
+                active.push(m);
+            }
+            i += 1;
+        }
+        if active.is_empty() {
+            return Ok(Some(1));
+        }
+        let mut a = 1;
+        while a < active.len() {
+            let cur = active[a];
+            let mut b = a;
+            while b > 0 && active[b - 1].stride > cur.stride {
+                active[b] = active[b - 1];
+                b -= 1;
+            }
+            active[b] = cur;
+            a += 1;
+        }
+        let base = active[0].stride;
+        let mut expected = base;
+        let mut k = 0;
+        while k < active.len() {
+            let m = active[k];
+            if m.stride != expected {
+                return Ok(None);
+            }
+            expected = expected.checked_mul(m.shape).ok_or(LayoutError::Overflow)?;
+            k += 1;
+        }
+        Ok(Some(base))
+    }
+
+    /// Whether the layout covers a single unit-stride contiguous slice `0..size()`.
+    pub fn is_contiguous(&self) -> Result<bool, LayoutError> {
+        Ok(self.contiguous_stride()? == Some(1))
+    }
+
+    /// Coalesces adjacent contiguous modes and drops trivial size-1 modes while preserving
+    /// `crd2idx(i)` pointwise for every `i in 0..size()`.
+    pub fn coalesce(&self) -> Result<Self, LayoutError> {
+        let mut out: Vec<Mode> = Vec::with_capacity(self.modes.len());
+        let mut i = 0;
+        while i < self.modes.len() {
+            let m = self.modes[i];
+            if m.shape == 0 {
+                return Err(LayoutError::ZeroExtent);
+            }
+            if m.shape == 1 {
+                i += 1;
+                continue;
+            }
+            if let Some(prev) = out.last_mut() {
+                if prev.stride == 0 && m.stride == 0 {
+                    prev.shape = prev
+                        .shape
+                        .checked_mul(m.shape)
+                        .ok_or(LayoutError::Overflow)?;
+                } else if let Some(next_stride) = prev.shape.checked_mul(prev.stride)
+                    && next_stride == m.stride
+                {
+                    prev.shape = prev
+                        .shape
+                        .checked_mul(m.shape)
+                        .ok_or(LayoutError::Overflow)?;
+                } else {
+                    out.push(m);
+                }
+            } else {
+                out.push(m);
+            }
+            i += 1;
+        }
+        if out.is_empty() {
+            out.push(Mode { shape: 1, stride: 0 });
+        }
+        Ok(Self { modes: out })
+    }
+
+    /// CuTe complement `complement(self, cotarget)`: returns a layout whose image is disjoint from
+    /// `self`'s image (at offset 0) and whose combined `(self, complement)` covers `[0, cotarget)`
+    /// cleanly (coalesced).
+    pub fn complement(&self, cotarget: u64) -> Result<Self, LayoutError> {
+        if cotarget == 0 {
+            return Err(LayoutError::InvalidComplement);
+        }
+        // Filter out size-1 and broadcast (stride-0) modes, then sort ascending by stride.
+        let mut active: Vec<Mode> = Vec::with_capacity(self.modes.len());
+        let mut i = 0;
+        while i < self.modes.len() {
+            let m = self.modes[i];
+            if m.shape == 0 {
+                return Err(LayoutError::ZeroExtent);
+            }
+            if m.shape > 1 && m.stride > 0 {
+                active.push(m);
+            }
+            i += 1;
+        }
+        // Simple insertion sort (deterministic, Aeneas-friendly).
+        let mut a = 1;
+        while a < active.len() {
+            let cur = active[a];
+            let mut b = a;
+            while b > 0 && active[b - 1].stride > cur.stride {
+                active[b] = active[b - 1];
+                b -= 1;
+            }
+            active[b] = cur;
+            a += 1;
+        }
+
+        let mut comp: Vec<Mode> = Vec::with_capacity(active.len() + 1);
+        let mut current_stride: u64 = 1;
+        let mut k = 0;
+        while k < active.len() {
+            let m = active[k];
+            if m.stride < current_stride || !m.stride.is_multiple_of(current_stride) {
+                return Err(LayoutError::InvalidComplement);
+            }
+            let gap = m.stride / current_stride;
+            if gap > 1 {
+                comp.push(Mode {
+                    shape: gap,
+                    stride: current_stride,
+                });
+            }
+            current_stride = m
+                .stride
+                .checked_mul(m.shape)
+                .ok_or(LayoutError::Overflow)?;
+            k += 1;
+        }
+        if cotarget > current_stride {
+            let tail = cotarget.div_ceil(current_stride);
+            if tail > 1 {
+                comp.push(Mode {
+                    shape: tail,
+                    stride: current_stride,
+                });
+            }
+        }
+        if comp.is_empty() {
+            comp.push(Mode { shape: 1, stride: 0 });
+        }
+        Self { modes: comp }.coalesce()
+    }
+
+    /// Composes `self` with a single flat mode `(b_shape, b_stride)`: computes `self ∘ (b_shape:b_stride)`.
+    fn compose_mode(&self, b_shape: u64, b_stride: u64) -> Result<Vec<Mode>, LayoutError> {
+        if b_shape == 0 {
+            return Err(LayoutError::ZeroExtent);
+        }
+        if b_shape == 1 || b_stride == 0 {
+            return Ok(vec![Mode {
+                shape: b_shape,
+                stride: 0,
+            }]);
+        }
+        let mut out: Vec<Mode> = Vec::new();
+        let mut rem_shape = b_shape;
+        let mut rem_stride = b_stride;
+        let mut i = 0;
+        while i < self.modes.len() && rem_shape > 1 {
+            let a = self.modes[i];
+            if rem_stride >= a.shape {
+                if !rem_stride.is_multiple_of(a.shape) {
+                    return Err(LayoutError::IndivisibleCompose);
+                }
+                rem_stride /= a.shape;
+                i += 1;
+                continue;
+            }
+            if !a.shape.is_multiple_of(rem_stride) {
+                return Err(LayoutError::IndivisibleCompose);
+            }
+            let avail = a.shape / rem_stride;
+            let eff_stride = a
+                .stride
+                .checked_mul(rem_stride)
+                .ok_or(LayoutError::Overflow)?;
+            if rem_shape <= avail {
+                out.push(Mode {
+                    shape: rem_shape,
+                    stride: eff_stride,
+                });
+                rem_shape = 1;
+            } else {
+                if !rem_shape.is_multiple_of(avail) {
+                    return Err(LayoutError::IndivisibleCompose);
+                }
+                out.push(Mode {
+                    shape: avail,
+                    stride: eff_stride,
+                });
+                rem_shape /= avail;
+                rem_stride = 1;
+            }
+            i += 1;
+        }
+        // Any remaining factor extends the outermost mode of `self` (CuTe open last-mode rule).
+        if rem_shape > 1 {
+            let last = self
+                .modes
+                .last()
+                .copied()
+                .unwrap_or(Mode { shape: 1, stride: 0 });
+            let eff_stride = last
+                .stride
+                .checked_mul(rem_stride)
+                .ok_or(LayoutError::Overflow)?;
+            out.push(Mode {
+                shape: rem_shape,
+                stride: eff_stride,
+            });
+        }
+        if out.is_empty() {
+            out.push(Mode { shape: 1, stride: 0 });
+        }
+        Ok(out)
+    }
+
+    /// CuTe functional composition `A ∘ B` satisfying `(A ∘ B)(i) == A(B(i))` for all `i in 0..B.size()`.
+    pub fn compose(&self, rhs: &Self) -> Result<Self, LayoutError> {
+        let coal_a = self.coalesce()?;
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < rhs.modes.len() {
+            let m = rhs.modes[i];
+            let piece = coal_a.compose_mode(m.shape, m.stride)?;
+            out.extend_from_slice(&piece);
+            i += 1;
+        }
+        Self::new(out)?.coalesce()
+    }
+
+    /// CuTe logical divide `A / B = (A ∘ B, A ∘ complement(B, size(A)))`.
+    pub fn logical_divide(&self, tiler: &Self) -> Result<(Self, Self), LayoutError> {
+        let total = self.size()?;
+        let comp = tiler.complement(total)?;
+        let tile_part = self.compose(tiler)?;
+        let rest_part = self.compose(&comp)?;
+        Ok((tile_part, rest_part))
+    }
+
+    /// CuTe logical product `A * B = (A, complement(A, size(A) * cosize(B)) ∘ B)`.
+    pub fn logical_product(&self, tiler: &Self) -> Result<(Self, Self), LayoutError> {
+        let a_size = self.size()?;
+        let b_cosize = tiler.cosize()?;
+        let cotarget = a_size.checked_mul(b_cosize).ok_or(LayoutError::Overflow)?;
+        let comp = self.complement(cotarget)?;
+        let rep = comp.compose(tiler)?;
+        Ok((self.clone(), rep))
+    }
+
+    /// Whether the layout maps distinct indices in `0..size()` to distinct offsets (checked
+    /// algebraically via sorted non-overlapping stride intervals, O(rank^2) with zero enumeration).
+    pub fn is_injective(&self) -> Result<bool, LayoutError> {
+        let mut active: Vec<Mode> = Vec::with_capacity(self.modes.len());
+        let mut i = 0;
+        while i < self.modes.len() {
+            let m = self.modes[i];
+            if m.shape == 0 {
+                return Err(LayoutError::ZeroExtent);
+            }
+            if m.shape > 1 {
+                if m.stride == 0 {
+                    return Ok(false);
+                }
+                active.push(m);
+            }
+            i += 1;
+        }
+        // Sort ascending by stride.
+        let mut a = 1;
+        while a < active.len() {
+            let cur = active[a];
+            let mut b = a;
+            while b > 0 && active[b - 1].stride > cur.stride {
+                active[b] = active[b - 1];
+                b -= 1;
+            }
+            active[b] = cur;
+            a += 1;
+        }
+        let mut max_span: u64 = 0;
+        let mut k = 0;
+        while k < active.len() {
+            let m = active[k];
+            if m.stride <= max_span {
+                return Ok(false);
+            }
+            let span = m.span().ok_or(LayoutError::Overflow)?;
+            max_span = max_span.checked_add(span).ok_or(LayoutError::Overflow)?;
+            k += 1;
+        }
+        Ok(true)
+    }
+
+    /// Whether the layout is a bijection onto `0..size()` (`is_injective() && cosize() == size()`).
+    pub fn is_bijective(&self) -> Result<bool, LayoutError> {
+        Ok(self.is_injective()? && self.cosize()? == self.size()?)
+    }
+}
+
+/// One precomputed axis entry for allocation-free [`AxisProjection`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProjectionAxis {
+    pub src_stride: u64,
+    pub shape: u64,
+    pub dst_stride: u64,
+}
+
+/// Reusable, allocation-free projection of a row-major flat rank onto an ordered subset of axes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AxisProjection {
+    pub axes: Vec<ProjectionAxis>,
+    pub codomain_size: u64,
+}
+
+impl AxisProjection {
+    /// Projects one row-major flat `rank` onto the selected axes with zero heap allocations.
+    #[inline]
+    pub fn project(&self, rank: u64) -> u64 {
+        let mut out: u64 = 0;
+        let mut i = 0;
+        while i < self.axes.len() {
+            let a = self.axes[i];
+            let coord = (rank / a.src_stride) % a.shape;
+            out += coord * a.dst_stride;
+            i += 1;
+        }
+        out
+    }
+
+    /// Number of distinct projected indices (`prod_{a in axes} shape[a]`, 1 for empty axis list).
+    #[inline]
+    pub const fn size(&self) -> u64 {
+        self.codomain_size
+    }
+}
+
+/// Hierarchical integer tuple (`Shape` or `Stride`), matching CuTe's nested tuple grammar.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum IntTuple {
+    Leaf(u64),
+    Tuple(Vec<IntTuple>),
+}
+
+impl IntTuple {
+    pub fn leaf(v: u64) -> Self {
+        Self::Leaf(v)
+    }
+
+    pub fn tuple(items: Vec<IntTuple>) -> Self {
+        Self::Tuple(items)
+    }
+
+    pub fn pair(a: IntTuple, b: IntTuple) -> Self {
+        Self::Tuple(vec![a, b])
+    }
+
+    /// Top-level rank (1 for a leaf, `items.len()` for a tuple).
+    pub fn rank(&self) -> usize {
+        match self {
+            Self::Leaf(_) => 1,
+            Self::Tuple(v) => v.len(),
+        }
+    }
+
+    /// Nesting depth (0 for a leaf, `1 + max child depth` for a tuple).
+    pub fn depth(&self) -> usize {
+        match self {
+            Self::Leaf(_) => 0,
+            Self::Tuple(v) => 1 + v.iter().map(Self::depth).max().unwrap_or(0),
+        }
+    }
+
+    /// Product of all leaf values.
+    pub fn size(&self) -> Result<u64, LayoutError> {
+        match self {
+            Self::Leaf(v) => Ok(*v),
+            Self::Tuple(v) => {
+                let mut acc: u64 = 1;
+                for item in v {
+                    acc = acc.checked_mul(item.size()?).ok_or(LayoutError::Overflow)?;
+                }
+                Ok(acc)
+            }
+        }
+    }
+
+    /// Whether two `IntTuple` trees have identical nesting structure.
+    pub fn is_congruent(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Leaf(_), Self::Leaf(_)) => true,
+            (Self::Tuple(a), Self::Tuple(b)) => {
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.is_congruent(y))
+            }
+            _ => false,
+        }
+    }
+
+    /// Flattens leaves in colexicographical left-to-right order.
+    pub fn flatten(&self, out: &mut Vec<u64>) {
+        match self {
+            Self::Leaf(v) => out.push(*v),
+            Self::Tuple(items) => {
+                for item in items {
+                    item.flatten(out);
+                }
+            }
+        }
+    }
+}
+
+/// Hierarchical CuTe `Layout = (Shape, Stride)` with congruent shape and stride trees.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Layout {
+    pub shape: IntTuple,
+    pub stride: IntTuple,
+}
+
+impl Layout {
+    /// Constructs a validated hierarchical layout from congruent `shape` and `stride` trees.
+    pub fn new(shape: IntTuple, stride: IntTuple) -> Result<Self, LayoutError> {
+        if !shape.is_congruent(&stride) {
+            return Err(LayoutError::CongruenceMismatch);
+        }
+        let mut s_flat = Vec::new();
+        shape.flatten(&mut s_flat);
+        if s_flat.contains(&0) {
+            return Err(LayoutError::ZeroExtent);
+        }
+        Ok(Self { shape, stride })
+    }
+
+    /// Constructs a 1-level column-major layout from flat extents.
+    pub fn col_major(extents: &[u64]) -> Result<Self, LayoutError> {
+        Self::from_flat(&FlatLayout::compact_col_major(extents)?)
+    }
+
+    /// Constructs a 1-level row-major layout from flat extents.
+    pub fn row_major(extents: &[u64]) -> Result<Self, LayoutError> {
+        Self::from_flat(&FlatLayout::compact_row_major(extents)?)
+    }
+
+    /// Lifts a [`FlatLayout`] to a [`Layout`].
+    pub fn from_flat(flat: &FlatLayout) -> Result<Self, LayoutError> {
+        if flat.modes.len() == 1 {
+            Self::new(
+                IntTuple::Leaf(flat.modes[0].shape),
+                IntTuple::Leaf(flat.modes[0].stride),
+            )
+        } else {
+            let shapes = flat.modes.iter().map(|m| IntTuple::Leaf(m.shape)).collect();
+            let strides = flat.modes.iter().map(|m| IntTuple::Leaf(m.stride)).collect();
+            Self::new(IntTuple::Tuple(shapes), IntTuple::Tuple(strides))
+        }
+    }
+
+    /// Flattens this hierarchical layout into its equivalent [`FlatLayout`].
+    pub fn flatten(&self) -> Result<FlatLayout, LayoutError> {
+        let mut s = Vec::new();
+        let mut d = Vec::new();
+        self.shape.flatten(&mut s);
+        self.stride.flatten(&mut d);
+        if s.len() != d.len() {
+            return Err(LayoutError::CongruenceMismatch);
+        }
+        let modes = s
+            .into_iter()
+            .zip(d)
+            .map(|(shape, stride)| Mode { shape, stride })
+            .collect();
+        FlatLayout::new(modes)
+    }
+
+    /// Extracts top-level sub-layout `mode_idx`.
+    pub fn mode(&self, mode_idx: usize) -> Result<Self, LayoutError> {
+        match (&self.shape, &self.stride) {
+            (IntTuple::Tuple(sv), IntTuple::Tuple(dv)) => {
+                let s = sv.get(mode_idx).ok_or(LayoutError::OutOfBounds)?.clone();
+                let d = dv.get(mode_idx).ok_or(LayoutError::OutOfBounds)?.clone();
+                Self::new(s, d)
+            }
+            (IntTuple::Leaf(_), IntTuple::Leaf(_)) if mode_idx == 0 => Ok(self.clone()),
+            _ => Err(LayoutError::OutOfBounds),
+        }
+    }
+
+    /// Projects this hierarchical layout onto the ordered subset of top-level modes `axes`.
+    pub fn select(&self, axes: &[usize]) -> Result<Self, LayoutError> {
+        if axes.is_empty() {
+            return Self::new(IntTuple::Leaf(1), IntTuple::Leaf(0));
+        }
+        if axes.len() == 1 {
+            return self.mode(axes[0]);
+        }
+        let mut out_s = Vec::with_capacity(axes.len());
+        let mut out_d = Vec::with_capacity(axes.len());
+        for &axis in axes {
+            let sub = self.mode(axis)?;
+            out_s.push(sub.shape);
+            out_d.push(sub.stride);
+        }
+        Self::new(IntTuple::Tuple(out_s), IntTuple::Tuple(out_d))
+    }
+
+    /// Top-level rank.
+    pub fn rank(&self) -> usize {
+        self.shape.rank()
+    }
+
+    /// Domain size.
+    pub fn size(&self) -> Result<u64, LayoutError> {
+        self.shape.size()
+    }
+
+    /// Codomain extent.
+    pub fn cosize(&self) -> Result<u64, LayoutError> {
+        self.flatten()?.cosize()
+    }
+
+    /// Evaluates the layout at 1D flat domain index `idx`.
+    pub fn crd2idx(&self, idx: u64) -> Result<u64, LayoutError> {
+        self.flatten()?.crd2idx(idx)
+    }
+
+    /// Evaluates the layout at top-level mode coordinates (each coordinate may be a flat index into
+    /// its sub-layout).
+    pub fn eval_modes(&self, coords: &[u64]) -> Result<u64, LayoutError> {
+        if coords.len() != self.rank() {
+            return Err(LayoutError::CongruenceMismatch);
+        }
+        let mut off: u64 = 0;
+        for (i, &c) in coords.iter().enumerate() {
+            let sub = self.mode(i)?;
+            if c >= sub.size()? {
+                return Err(LayoutError::OutOfBounds);
+            }
+            let part = sub.crd2idx(c)?;
+            off = off.checked_add(part).ok_or(LayoutError::Overflow)?;
+        }
+        Ok(off)
+    }
+
+    /// Coalesces the entire layout into its minimal flat form.
+    pub fn coalesce(&self) -> Result<Self, LayoutError> {
+        Self::from_flat(&self.flatten()?.coalesce()?)
+    }
+
+    /// Composes `self ∘ rhs` (preserving top-level tuple structure of `rhs` when mode-wise).
+    pub fn compose(&self, rhs: &Self) -> Result<Self, LayoutError> {
+        let a_flat = self.flatten()?;
+        match (&rhs.shape, &rhs.stride) {
+            (IntTuple::Tuple(rs), IntTuple::Tuple(rd)) => {
+                let mut out_s = Vec::with_capacity(rs.len());
+                let mut out_d = Vec::with_capacity(rd.len());
+                for (s, d) in rs.iter().zip(rd.iter()) {
+                    let sub_rhs = Self::new(s.clone(), d.clone())?;
+                    let sub_res = Self::from_flat(&a_flat.compose(&sub_rhs.flatten()?)?)?;
+                    out_s.push(sub_res.shape);
+                    out_d.push(sub_res.stride);
+                }
+                Self::new(IntTuple::Tuple(out_s), IntTuple::Tuple(out_d))
+            }
+            _ => Self::from_flat(&a_flat.compose(&rhs.flatten()?)?),
+        }
+    }
+
+    /// CuTe complement `complement(self, cotarget)`.
+    pub fn complement(&self, cotarget: u64) -> Result<Self, LayoutError> {
+        Self::from_flat(&self.flatten()?.complement(cotarget)?)
+    }
+
+    /// CuTe logical divide `self / tiler`: returns a 2-mode layout `(tile, rest)` when `tiler` is
+    /// a single layout, or mode-wise `((tile_0, rest_0), (tile_1, rest_1), ...)` when both `self`
+    /// and `tiler` are tuples of matching rank.
+    pub fn logical_divide(&self, tiler: &Self) -> Result<Self, LayoutError> {
+        if let (IntTuple::Tuple(asv), IntTuple::Tuple(adv), IntTuple::Tuple(tsv), IntTuple::Tuple(tdv)) =
+            (&self.shape, &self.stride, &tiler.shape, &tiler.stride)
+            && asv.len() == tsv.len()
+        {
+            let mut out_s = Vec::with_capacity(asv.len());
+            let mut out_d = Vec::with_capacity(asv.len());
+            for i in 0..asv.len() {
+                let sub_a = Self::new(asv[i].clone(), adv[i].clone())?;
+                let sub_t = Self::new(tsv[i].clone(), tdv[i].clone())?;
+                let (tile, rest) = sub_a.flatten()?.logical_divide(&sub_t.flatten()?)?;
+                let tile_l = Self::from_flat(&tile)?;
+                let rest_l = Self::from_flat(&rest)?;
+                out_s.push(IntTuple::pair(tile_l.shape, rest_l.shape));
+                out_d.push(IntTuple::pair(tile_l.stride, rest_l.stride));
+            }
+            return Self::new(IntTuple::Tuple(out_s), IntTuple::Tuple(out_d));
+        }
+        let (tile, rest) = self.flatten()?.logical_divide(&tiler.flatten()?)?;
+        let tile_l = Self::from_flat(&tile)?;
+        let rest_l = Self::from_flat(&rest)?;
+        Self::new(
+            IntTuple::pair(tile_l.shape, rest_l.shape),
+            IntTuple::pair(tile_l.stride, rest_l.stride),
+        )
+    }
+
+    /// CuTe zipped divide: partitions each mode `k` by `tilers[k]` and groups all tile modes into
+    /// mode 0 and all rest modes into mode 1: `((tile_0, ..., tile_{r-1}), (rest_0, ..., rest_{r-1}))`.
+    pub fn zipped_divide(&self, tilers: &[Layout]) -> Result<Self, LayoutError> {
+        if tilers.len() != self.rank() {
+            return Err(LayoutError::CongruenceMismatch);
+        }
+        let mut tile_s = Vec::with_capacity(tilers.len());
+        let mut tile_d = Vec::with_capacity(tilers.len());
+        let mut rest_s = Vec::with_capacity(tilers.len());
+        let mut rest_d = Vec::with_capacity(tilers.len());
+        for (i, tiler) in tilers.iter().enumerate() {
+            let sub = self.mode(i)?;
+            let (tile, rest) = sub.flatten()?.logical_divide(&tiler.flatten()?)?;
+            let tl = Self::from_flat(&tile)?;
+            let rl = Self::from_flat(&rest)?;
+            tile_s.push(tl.shape);
+            tile_d.push(tl.stride);
+            rest_s.push(rl.shape);
+            rest_d.push(rl.stride);
+        }
+        Self::new(
+            IntTuple::pair(IntTuple::Tuple(tile_s), IntTuple::Tuple(rest_s)),
+            IntTuple::pair(IntTuple::Tuple(tile_d), IntTuple::Tuple(rest_d)),
+        )
+    }
+
+    /// CuTe logical product `self * tiler` returning 2-mode layout `(tile, repetition)`.
+    pub fn logical_product(&self, tiler: &Self) -> Result<Self, LayoutError> {
+        let (base, rep) = self.flatten()?.logical_product(&tiler.flatten()?)?;
+        let base_l = Self::from_flat(&base)?;
+        let rep_l = Self::from_flat(&rep)?;
+        Self::new(
+            IntTuple::pair(base_l.shape, rep_l.shape),
+            IntTuple::pair(base_l.stride, rep_l.stride),
+        )
+    }
+
+    /// Returns `Some(base_stride)` if the flattened image is a single contiguous strided slice.
+    pub fn contiguous_stride(&self) -> Result<Option<u64>, LayoutError> {
+        self.flatten()?.contiguous_stride()
+    }
+
+    /// Whether the flattened layout covers a unit-stride contiguous slice `0..size()`.
+    pub fn is_contiguous(&self) -> Result<bool, LayoutError> {
+        self.flatten()?.is_contiguous()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesce_preserves_crd2idx_pointwise() {
+        let layout = FlatLayout::new(vec![
+            Mode { shape: 4, stride: 1 },
+            Mode { shape: 1, stride: 99 },
+            Mode { shape: 8, stride: 4 },
+            Mode { shape: 2, stride: 64 },
+            Mode { shape: 3, stride: 128 },
+        ])
+        .unwrap();
+        let coal = layout.coalesce().unwrap();
+        assert_eq!(
+            coal.modes,
+            vec![
+                Mode { shape: 32, stride: 1 },
+                Mode { shape: 6, stride: 64 },
+            ]
+        );
+        let n = layout.size().unwrap();
+        assert_eq!(coal.size().unwrap(), n);
+        for i in 0..n {
+            assert_eq!(layout.crd2idx(i).unwrap(), coal.crd2idx(i).unwrap(), "at {i}");
+        }
+    }
+
+    #[test]
+    fn compose_matches_pointwise_application_on_2d_tiles() {
+        // 16x32 row-major matrix: shape (16, 32), stride (32, 1)
+        let mat = FlatLayout::compact_row_major(&[16, 32]).unwrap();
+        // Strided 4x8 sub-tile sampling every 2nd row and every 4th col:
+        // flat domain index of (r, c) in mat is `r + 16*c` (colex):
+        // Wait: in colex flat index, mode 0 is rows (extent 16), mode 1 is cols (extent 32),
+        // so `(r, c)` has flat index `r + 16*c`.
+        let sub = FlatLayout::new(vec![
+            Mode { shape: 4, stride: 2 },
+            Mode { shape: 8, stride: 64 },
+        ])
+        .unwrap();
+        let comp = mat.compose(&sub).unwrap();
+        for i in 0..sub.size().unwrap() {
+            let lhs = comp.crd2idx(i).unwrap();
+            let rhs = mat.crd2idx(sub.crd2idx(i).unwrap()).unwrap();
+            assert_eq!(lhs, rhs, "compose mismatch at {i}");
+        }
+    }
+
+    #[test]
+    fn complement_and_logical_divide_partition_domain_bijectively() {
+        let mat = Layout::row_major(&[64, 128]).unwrap();
+        let tiler_m = Layout::col_major(&[16]).unwrap();
+        let tiler_n = Layout::col_major(&[32]).unwrap();
+        let zipped = mat.zipped_divide(&[tiler_m, tiler_n]).unwrap();
+        assert_eq!(zipped.size().unwrap(), 64 * 128);
+        let tile_layout = zipped.mode(0).unwrap();
+        let rest_layout = zipped.mode(1).unwrap();
+        assert_eq!(tile_layout.size().unwrap(), 16 * 32);
+        assert_eq!(rest_layout.size().unwrap(), 4 * 4);
+        // Verify every tile coordinate `(tm, tn)` and block coordinate `(bm, bn)` maps to the exact
+        // `(bm*16 + tm, bn*32 + tn)` element of `mat`.
+        for bm in 0..4u64 {
+            for bn in 0..4u64 {
+                for tm in 0..16u64 {
+                    for tn in 0..32u64 {
+                        let got = tile_layout.eval_modes(&[tm, tn]).unwrap()
+                            + rest_layout.eval_modes(&[bm, bn]).unwrap();
+                        let exp = mat.eval_modes(&[bm * 16 + tm, bn * 32 + tn]).unwrap();
+                        assert_eq!(got, exp);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn logical_product_replicates_tile_without_overlap() {
+        let tile = Layout::col_major(&[4, 8]).unwrap();
+        let grid = Layout::row_major(&[2, 3]).unwrap();
+        let prod = tile.logical_product(&grid).unwrap();
+        let flat = prod.flatten().unwrap();
+        assert_eq!(flat.size().unwrap(), 4 * 8 * 2 * 3);
+        assert!(flat.is_bijective().unwrap());
+    }
+
+    #[test]
+    fn axis_projection_and_contiguous_stride_match_mesh_and_slice_semantics() {
+        let mesh = FlatLayout::compact_row_major(&[2, 4, 3]).unwrap();
+        assert!(mesh.is_contiguous().unwrap());
+        assert_eq!(mesh.contiguous_stride().unwrap(), Some(1));
+        assert_eq!(FlatLayout::compact_row_major(&[]).unwrap().size().unwrap(), 1);
+        assert_eq!(FlatLayout::compact_row_major(&[2, 0, 3]), Err(LayoutError::ZeroExtent));
+
+        let proj = mesh.row_major_projection(&[2, 0]).unwrap();
+        assert_eq!(proj.size(), 6);
+        for d0 in 0..2u64 {
+            for d1 in 0..4u64 {
+                for d2 in 0..3u64 {
+                    let rank = mesh.eval_coords(&[d0, d1, d2]).unwrap();
+                    assert_eq!(mesh.row_major_idx2crd(rank).unwrap(), vec![d0, d1, d2]);
+                    assert_eq!(proj.project(rank), d2 * 2 + d0);
+                }
+            }
+        }
+        // Trailing slice (axes [1, 2]) is unit-stride contiguous; skipping middle axis ([0, 2]) is not.
+        let tail = mesh.select(&[1, 2]).unwrap();
+        assert!(tail.is_contiguous().unwrap());
+        let gapped = mesh.select(&[0, 2]).unwrap();
+        assert!(!gapped.is_contiguous().unwrap());
+        assert_eq!(gapped.contiguous_stride().unwrap(), None);
+        // Uniformly strided slice (axis [1], stride 3) reports base stride 3.
+        let strided = mesh.select(&[1]).unwrap();
+        assert_eq!(strided.contiguous_stride().unwrap(), Some(3));
+        assert!(!strided.is_contiguous().unwrap());
+    }
+}

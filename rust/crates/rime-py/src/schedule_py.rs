@@ -122,9 +122,9 @@ fn parse_role_kind(s: &str) -> PyResult<RoleKind> {
 fn parse_swizzle(s: &str) -> PyResult<SwizzleMode> {
     match s {
         "none" => Ok(SwizzleMode::None),
-        "b32" | "32" => Ok(SwizzleMode::Bytes32),
-        "b64" | "64" => Ok(SwizzleMode::Bytes64),
-        "b128" | "128" => Ok(SwizzleMode::Bytes128),
+        "b32" | "32" => Ok(SwizzleMode::B32),
+        "b64" | "64" => Ok(SwizzleMode::B64),
+        "b128" | "128" => Ok(SwizzleMode::B128),
         other => Err(val_err(format!("unknown SwizzleMode {other:?}"))),
     }
 }

@@ -92,55 +92,9 @@ impl PtxType {
     }
 }
 
-/// Shared memory swizzle mode matching CUDA `CUtensorMapSwizzle` and WGMMA/tcgen05 descriptors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SwizzleMode {
-    None,
-    B32,
-    B64,
-    B128,
-}
-
-impl SwizzleMode {
-    /// Canonical lowercase name accepted by `parse_swizzle` and `parse_tma_swizzle_name`.
-    pub const fn tag(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::B32 => "b32",
-            Self::B64 => "b64",
-            Self::B128 => "b128",
-        }
-    }
-
-    pub const fn bytes(self) -> u32 {
-        match self {
-            Self::None => 0,
-            Self::B32 => 32,
-            Self::B64 => 64,
-            Self::B128 => 128,
-        }
-    }
-
-    /// WGMMA / tcgen05 shared-memory descriptor swizzle encoding (`bits [63:62]`).
-    pub const fn desc_code(self) -> u64 {
-        match self {
-            Self::None => 0,
-            Self::B128 => 1,
-            Self::B64 => 2,
-            Self::B32 => 3,
-        }
-    }
-
-    /// Byte-offset XOR mask for NVIDIA TMA `Swizzle<B, 4, 3>` (`off ^ ((off >> 3) & mask)`).
-    pub const fn tma_xor_mask(self) -> u32 {
-        match self {
-            Self::None => 0,
-            Self::B32 => 0x10,
-            Self::B64 => 0x30,
-            Self::B128 => 0x70,
-        }
-    }
-}
+/// Shared memory swizzle mode matching CUDA `CUtensorMapSwizzle` and WGMMA/tcgen05 descriptors
+/// (owned once by `rime-cute`).
+pub use rime_cute::SwizzleMode;
 
 /// Kernel `.param` declaration kind (scalar pointer/value or 128-byte aligned `CUtensorMap`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -481,40 +435,10 @@ pub const fn core_matrix_lbo_sbo(row_bytes: u32, mn_major: bool) -> (u32, u32) {
     if mn_major { (down, along) } else { (along, down) }
 }
 
-/// The fields `wgmma` and `tcgen05.mma` read from a shared-memory matrix descriptor, as nvgpu-lean's `Desc.decode` reads
-/// them (`Rime.Ptx.decode_smem_matrix_desc_spec`): the start, leading and stride offsets in bytes, the base offset and
-/// the swizzle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SmemMatrixDesc {
-    pub start: u32,
-    pub lbo: u32,
-    pub sbo: u32,
-    /// Which 128-byte line of the swizzle's pattern the matrix starts at (bits 49..52).
-    pub base_offset: u8,
-    pub swizzle: SwizzleMode,
-}
-
-/// Reads a shared-memory matrix descriptor (`encode_smem_matrix_desc`'s and `encode_tcgen05_smem_desc`'s inverse).
-pub const fn decode_smem_matrix_desc(desc: u64) -> SmemMatrixDesc {
-    // Each offset keeps 14 bits of 16-byte units, at bits 0, 16 and 32; the swizzle is bits 62 and 63.
-    let code = desc / (1 << 62);
-    let swizzle = if code == 0 {
-        SwizzleMode::None
-    } else if code == 1 {
-        SwizzleMode::B128
-    } else if code == 2 {
-        SwizzleMode::B64
-    } else {
-        SwizzleMode::B32
-    };
-    SmemMatrixDesc {
-        start: (desc % (1 << 14) * 16) as u32,
-        lbo: (desc / (1 << 16) % (1 << 14) * 16) as u32,
-        sbo: (desc / (1 << 32) % (1 << 14) * 16) as u32,
-        base_offset: (desc / (1 << 49) % 8) as u8,
-        swizzle,
-    }
-}
+/// Shared-memory matrix descriptor and Hopper/Blackwell encoders/decoders (owned once by `rime-cute`).
+pub use rime_cute::{
+    SmemMatrixDesc, decode_smem_matrix_desc, encode_smem_matrix_desc, encode_tcgen05_smem_desc,
+};
 
 /// The shape and majors a `tcgen05.mma` instruction descriptor gives, as nvgpu-lean's `IDesc.decode` (and, for the
 /// block-scaled kinds, `IDesc.decodeScaled`) read them (`Rime.Ptx.decode_tcgen05_idesc_spec`).
@@ -537,41 +461,6 @@ pub const fn decode_tcgen05_idesc(idesc: u32, scaled: bool) -> Tcgen05Shape {
         a_mn_major: idesc / (1 << 15) % 2 == 1,
         b_mn_major: idesc / (1 << 16) % 2 == 1,
     }
-}
-
-/// Encodes a 64-bit Hopper `wgmma` shared-memory matrix descriptor (`bit 46 = 0`)
-/// from base SMEM offset, leading/stride byte offsets, and `SwizzleMode` (all in 16-byte units).
-pub const fn encode_smem_matrix_desc(
-    start_addr_bytes: u32,
-    leading_dim_bytes: u32,
-    stride_dim_bytes: u32,
-    base_offset: u8,
-    swizzle: SwizzleMode,
-) -> u64 {
-    let start_enc = ((start_addr_bytes >> 4) as u64) & 0x3FFF;
-    let lbo_enc = ((leading_dim_bytes >> 4) as u64) & 0x3FFF;
-    let sbo_enc = ((stride_dim_bytes >> 4) as u64) & 0x3FFF;
-    let base_enc = (base_offset as u64) & 0x7;
-    let swiz_enc = swizzle.desc_code() & 0x3;
-    start_enc | (lbo_enc << 16) | (sbo_enc << 32) | (base_enc << 49) | (swiz_enc << 62)
-}
-
-/// Encodes a 64-bit Blackwell `tcgen05` shared-memory matrix descriptor (`bit 46 = 1` per PTX 8.7+
-/// and verified against `nvgpu-lean` `tcgen05_gemm.cu`).
-pub const fn encode_tcgen05_smem_desc(
-    start_addr_bytes: u32,
-    leading_dim_bytes: u32,
-    stride_dim_bytes: u32,
-    base_offset: u8,
-    swizzle: SwizzleMode,
-) -> u64 {
-    encode_smem_matrix_desc(
-        start_addr_bytes,
-        leading_dim_bytes,
-        stride_dim_bytes,
-        base_offset,
-        swizzle,
-    ) | (1u64 << 46)
 }
 
 /// Emits a 14-bit masked SMEM matrix descriptor (`((addr >> 4) & 0x3FFF) | desc_base`) per PTX ISA
