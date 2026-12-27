@@ -1123,9 +1123,8 @@ theorem derive_sinkhorn_plan_spec
                       have hsum_fit : wf.val + codegen.rows.plan.ROW_CONTROL_REGISTERS.val ≤ U32.max := by
                         have := per_thread_regs.hBounds; omega
                       step as ⟨lr, hlr⟩
-                      rw [decide_eq_true hle]; simp only [↓reduceIte]; omega
-                    · rw [decide_eq_false hle]
-                      simp only [hle, ↓reduceIte, WP.spec_ok, Bool.false_eq_true,
+                      simp only [decide_true, ↓reduceIte]; omega
+                    · simp only [hle, ↓reduceIte, WP.spec_ok, decide_false, Bool.false_eq_true,
                         codegen.rows.plan.ROW_CONTROL_REGISTERS]
                       rfl
                   have h_base_step :
