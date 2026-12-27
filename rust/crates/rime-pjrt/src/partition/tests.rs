@@ -311,6 +311,34 @@ fn unreduced_inputs_keep_their_summands_until_consumed() {
     }
 }
 
+/// Sorting columns must not restart the eigenvector row at zero on
+/// every device when the input matrix was replicated.
+#[test]
+fn sorted_eigenvectors_keep_their_global_rows() {
+    let text = r#""builtin.module"() ({
+       "sdy.mesh"() <{mesh = #sdy.mesh<["row"=2]>, sym_name = "mesh"}> : () -> ()
+       "func.func"() <{sym_name = "main", function_type = (tensor<2x2xf32>) -> (tensor<2x2xf32>, tensor<2xf32>),
+         arg_attrs = [{sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>}],
+         res_attrs = [{sdy.sharding = #sdy.sharding<@mesh, [{"row"}, {}]>},
+                      {sdy.sharding = #sdy.sharding<@mesh, [{}]>}]}> ({
+        ^bb0(%x: tensor<2x2xf32>):
+         %r:2 = "stablehlo.custom_call"(%x) <{call_target_name = "Eigh", api_version = 1 : i32,
+           backend_config = "1,1,100,1e-6"}> : (tensor<2x2xf32>) -> (tensor<2x2xf32>, tensor<2xf32>)
+         "func.return"(%r#0, %r#1) : (tensor<2x2xf32>, tensor<2xf32>) -> ()
+       }) : () -> ()
+    }) {mhlo.num_partitions = 2 : i32} : () -> ()"#;
+    let program = Program::read(text.as_bytes()).unwrap();
+    let bytes = |xs: &[f32]| xs.iter().copied().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+    let inputs = vec![vec![bytes(&[2., 0., 0., 1.])]; 2];
+    let options = Options { partitions: 2, ..Options::default() };
+    let rows = [[0., 1.], [1., 0.]].map(|row| vec![bytes(&row), bytes(&[1., 2.])]);
+    for device in [None, Some(B200)] {
+        let target = Target { device, devices: vec![0, 1], ..Target::default() };
+        let plan = compile(program.clone(), &options, &target).unwrap();
+        assert_eq!(run(&plan, &inputs), rows);
+    }
+}
+
 /// An exchange along axes goes as fast as the slowest link along them that the program says, and along those it says
 /// nothing of, as rime-facts has the devices' links.
 #[test]

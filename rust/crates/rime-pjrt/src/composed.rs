@@ -2021,8 +2021,11 @@ impl Maker<'_> {
     /// The elements of `value` that `places` says along `dim`, each at its own place along all other dimensions.
     fn along(&mut self, value: Value, dim: usize, places: Value) -> Value {
         let (Shape { element, dims }, to) = (self.shape(value), self.shape(places).dims);
-        let from = dims.iter().enumerate().map(|(own, size)| {
-            if own == dim { Along { start: Some(0), at: None, size: 1 } } else { Along { start: None, at: Some(own), size: *size } }
+        // Every coordinate except the indexed one is a paired batch
+        // dimension of the source and the index array. Its slice has
+        // extent one even if the full tensor has many rows per device.
+        let from = (0..dims.len()).map(|own| Along {
+            start: (own == dim).then_some(0), at: (own != dim).then_some(own), size: 1,
         });
         let gather = Gather { from: from.collect(), starts: (0..to.len()).map(Some).collect() };
         self.op(Op::Gather(gather), &[value, places], element, &to)
