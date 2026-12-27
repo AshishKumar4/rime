@@ -3556,15 +3556,60 @@ private theorem blackwell_select_raw_tile_spec
     apply WP.spec_bind hsparse
     rintro ⟨facts2, sparse_gmm_n128⟩ hf2
     dsimp only at hf2
-    subst facts2
+    rw [hf2]
+    have hsmall :
+        (if req.requested_tile_n > 0#u32 then ok (64#u32, eff_tn1, 1#u32)
+         else if min_1cta_tn > 64#u32 then ok (64#u32, min_1cta_tn, 1#u32)
+         else if sparse_gmm_n128 = true then ok (64#u32, 128#u32, 1#u32)
+         else ok (64#u32, 64#u32, 1#u32))
+        ⦃ res => (res.2.2.val = 1 ∨ res.2.2.val = 2) ∧ (¬ KindAllows2Cta req.kind → res.2.2.val = 1) ⦄ := by
+      by_cases h1 : req.requested_tile_n > 0#u32
+      · simp only [h1, ↓reduceIte, WP.spec_ok]; exact ⟨Or.inl rfl, fun _ => rfl⟩
+      simp only [h1, ↓reduceIte]
+      by_cases h2 : min_1cta_tn > 64#u32
+      · simp only [h2, ↓reduceIte, WP.spec_ok]; exact ⟨Or.inl rfl, fun _ => rfl⟩
+      simp only [h2, ↓reduceIte]
+      cases sparse_gmm_n128
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact ⟨Or.inl rfl, fun _ => rfl⟩
+      · simp only [↓reduceIte, WP.spec_ok]; exact ⟨Or.inl rfl, fun _ => rfl⟩
+    have h1cta :
+        (if eff_m ≥ 128#u32 then ok (128#u32, eff_tn1, 1#u32)
+         else if needs_m128 = true then ok (128#u32, eff_tn1, 1#u32)
+         else if grp_plain = true then
+           if eff_tn1 < 64#u32 then ok (128#u32, eff_tn1, 1#u32)
+           else if req.k < 64#u32 then ok (128#u32, eff_tn1, 1#u32)
+           else if req.requested_tile_n > 0#u32 then ok (64#u32, eff_tn1, 1#u32)
+           else if min_1cta_tn > 64#u32 then ok (64#u32, min_1cta_tn, 1#u32)
+           else if sparse_gmm_n128 = true then ok (64#u32, 128#u32, 1#u32)
+           else ok (64#u32, 64#u32, 1#u32)
+         else if req.requested_tile_n > 0#u32 then ok (64#u32, eff_tn1, 1#u32)
+         else if min_1cta_tn > 64#u32 then ok (64#u32, min_1cta_tn, 1#u32)
+         else if sparse_gmm_n128 = true then ok (64#u32, 128#u32, 1#u32)
+         else ok (64#u32, 64#u32, 1#u32))
+        ⦃ res => (res.2.2.val = 1 ∨ res.2.2.val = 2) ∧ (¬ KindAllows2Cta req.kind → res.2.2.val = 1) ⦄ := by
+      by_cases hm : eff_m ≥ 128#u32
+      · simp only [hm, ↓reduceIte, WP.spec_ok]; exact ⟨Or.inl rfl, fun _ => rfl⟩
+      simp only [hm, ↓reduceIte]
+      cases needs_m128
+      swap
+      · simp only [↓reduceIte, WP.spec_ok]; exact ⟨Or.inl rfl, fun _ => rfl⟩
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      cases grp_plain
+      · simp only [Bool.false_eq_true, ↓reduceIte]; exact hsmall
+      simp only [↓reduceIte]
+      by_cases htn : eff_tn1 < 64#u32
+      · simp only [htn, ↓reduceIte, WP.spec_ok]; exact ⟨Or.inl rfl, fun _ => rfl⟩
+      simp only [htn, ↓reduceIte]
+      by_cases hk : req.k < 64#u32
+      · simp only [hk, ↓reduceIte, WP.spec_ok]; exact ⟨Or.inl rfl, fun _ => rfl⟩
+      simp only [hk, ↓reduceIte]; exact hsmall
     -- A kernel gradient whose rows lie takes one CTA's tile, its CTA group 1.
     cases rows_lie
     swap
     · simp only [↓reduceIte]
       step as ⟨b5⟩
       cases b5
-      · simp only [Bool.false_eq_true, ↓reduceIte]
-        split_ifs <;> simp only [WP.spec_ok] <;> exact ⟨Or.inl rfl, fun _ => rfl⟩
+      · simp only [Bool.false_eq_true, ↓reduceIte]; exact h1cta
       · simp only [↓reduceIte, WP.spec_ok]
         exact ⟨Or.inl rfl, fun _ => rfl⟩
     simp only [Bool.false_eq_true, ↓reduceIte]
@@ -3573,8 +3618,7 @@ private theorem blackwell_select_raw_tile_spec
     · simp only [Bool.false_eq_true, ↓reduceIte]
       step as ⟨b6⟩
       cases b6
-      · simp only [Bool.false_eq_true, ↓reduceIte]
-        split_ifs <;> simp only [WP.spec_ok] <;> exact ⟨Or.inl rfl, fun _ => rfl⟩
+      · simp only [Bool.false_eq_true, ↓reduceIte]; exact h1cta
       · simp only [↓reduceIte, WP.spec_ok]
         exact ⟨Or.inl rfl, fun _ => rfl⟩
     · simp only [↓reduceIte, WP.spec_ok]
