@@ -18,6 +18,8 @@
 //! Walked back, a storing token first takes up its held slot's gradient, and a document's first token adds its
 //! entering states' cotangent to its slot's gradient (`%rd_fg{i}`) and carries none to the token before it.
 
+use rime_cute::SmemStorage;
+
 use super::*;
 use crate::codegen::recurrence::gates::{GATE_LAW_F32, LN_2_BITS, emit_sigmoid, emit_softplus};
 use crate::codegen::recurrence::lanes::{emit_exchange, emit_mask_ptr};
@@ -68,47 +70,43 @@ pub(super) fn partial_rows(layout: &WalkLayout, states: u32) -> u32 {
     (layout.turn * 2 * states).div_ceil(layout.threads)
 }
 
-/// A turn's staged rows' bytes, `[rows, N, turn]` fp32.
-fn staged_bytes(layout: &WalkLayout, states: u32, rows: u32) -> u32 {
-    rows * states * layout.turn * 4
-}
-
-fn adjoint_bytes(layout: &WalkLayout, states: u32) -> u32 {
-    staged_bytes(layout, states, 2) * (1 + layout.threads / 32)
-}
-
 /// Ampere and Ada schedule neighbouring B and C loads across the reductions in
 /// the straight-line reverse walk. The peak at two tokens and 32 states
 /// includes 40 registers per token. Keep the rate gradients beside the
 /// rows when that live set fills a thread, preserving the span geometry.
-fn shared_rates(spec: &ChannelWalkSpec, layout: &WalkLayout, facts: NvidiaTargetFacts) -> u32 {
-    if matches!(facts.family, crate::codegen::legalize::NvidiaIsaFamily::AmpereAdaMmaSync)
+fn rates_beside(spec: &ChannelWalkSpec, layout: &WalkLayout, facts: NvidiaTargetFacts) -> bool {
+    matches!(facts.family, crate::codegen::legalize::NvidiaIsaFamily::AmpereAdaMmaSync)
         && spec.slots().is_none()
         && layout.turns > 1
         && held(spec, true) + 40 * layout.turn > facts.thread_registers
-    {
-        let room = facts.max_smem_bytes.saturating_sub(adjoint_bytes(layout, spec.width()));
-        (room / (4 * layout.threads)).min(spec.width())
-    } else {
-        0
-    }
 }
 
-/// The shared memory a selective launch takes: a turn's staged rows (B the forward's summary's, C the backward's,
-/// both the walks'), and the backward walk's warps' halved B and C gradients after them, `[warps, N, 2 turn]` fp32.
-pub(super) fn smem_bytes(
+/// The shared memory a selective launch takes (`WalkSmem`): a turn's staged rows, `[rows, N, turn]` fp32 (B the
+/// forward's summary's, C the backward's, both the walks'); after them the backward walk's warps' halved B and C
+/// gradients, `[warps, N, 2 turn]`, and as many rows of its rates' gradients, `[rates, threads]`, as the rest of the
+/// device's shared memory holds where its threads keep them beside their rows (`rates_beside`).
+pub(super) fn smem(
     spec: &ChannelWalkSpec, facts: NvidiaTargetFacts, layout: &WalkLayout, backward: bool, stage: WalkStage,
-) -> u32 {
+) -> Result<WalkSmem, RecurrencePlanError> {
     let states = spec.width();
-    match (stage, backward) {
-        (WalkStage::Summary, _) => staged_bytes(layout, states, 1),
-        (WalkStage::Walk, false) => staged_bytes(layout, states, 2),
-        (WalkStage::Walk, true) => {
-            let rows = shared_rates(spec, layout, facts);
-            adjoint_bytes(layout, states) + rows * layout.threads * 4
-        }
-        (WalkStage::Join | WalkStage::Reduce, _) => 0,
-    }
+    let rows = match stage {
+        WalkStage::Summary => 1,
+        WalkStage::Walk => 2,
+        WalkStage::Join | WalkStage::Reduce => 0,
+    };
+    let walks_back = backward && stage == WalkStage::Walk;
+    let run = states.checked_mul(layout.turn).ok_or(RecurrencePlanError::SmemBudgetExceeded)?;
+    let mut storage = SmemStorage::new(4)?;
+    storage.tile(rows, run, 4)?;
+    let warps = if walks_back { layout.threads / 32 } else { 0 };
+    let reduced_off = storage.tile(2 * warps, run, 4)?;
+    let rates = if walks_back && rates_beside(spec, layout, facts) {
+        (facts.max_smem_bytes.saturating_sub(storage.bytes()) / (4 * layout.threads)).min(states)
+    } else {
+        0
+    };
+    let rates_off = storage.tile(rates, layout.threads, 4)?;
+    Ok(WalkSmem { reduced_off, rates_off, rates, bytes: storage.bytes() })
 }
 
 /// A decay's and the step's exponential, the hardware's (mamba_ssm's `exp2f` of a scaled argument).
@@ -593,7 +591,7 @@ impl WalkBody<'_> {
         body.push(format!("mad.lo.u32 %r_x, %r_warp, {}, %r_x;", states * values));
         body.push("shl.b32 %r_x, %r_x, 2;".into());
         body.push("add.u32 %r_red, %r_x, %r_smem;".into());
-        body.push(format!("add.u32 %r_red, %r_red, {};", staged_bytes(self.layout, states, 2)));
+        body.push(format!("add.u32 %r_red, %r_red, {};", self.smem.reduced_off));
     }
 
     /// Each token's gradients from its span's last: a walk forward from the entering states leaves each turn's in
@@ -614,11 +612,11 @@ impl WalkBody<'_> {
         for d in rates_bar.iter().map(String::as_str).chain(["%f_dD", "%f_dbias"]) {
             body.push(format!("mov.f32 {d}, {ZERO};"));
         }
-        let shared = shared_rates(self.spec, self.layout, self.facts);
+        let shared = self.smem.rates;
         let address = |n: u32| format!("[%r_da + {}]", n * self.layout.threads * 4);
         if shared > 0 {
             body.push("mad.lo.u32 %r_da, %r_tid, 4, %r_smem;".into());
-            body.push(format!("add.u32 %r_da, %r_da, {};", adjoint_bytes(self.layout, states)));
+            body.push(format!("add.u32 %r_da, %r_da, {};", self.smem.rates_off));
             for (n, value) in (0..shared).zip(&rates_bar) {
                 body.push(format!("st.shared.f32 {}, {value};", address(n)));
             }
@@ -777,7 +775,7 @@ impl WalkBody<'_> {
     fn emit_partials(&self, body: &mut Vec<String>) {
         let (states, turn, threads) = (self.states(), self.layout.turn, self.layout.threads);
         let (values, total, rows) = (2 * turn, 2 * turn * states, partial_rows(self.layout, states));
-        let red = staged_bytes(self.layout, states, 2);
+        let red = self.smem.reduced_off;
         for r in 0..rows {
             body.push(format!("add.u32 %r_o, %r_tid, {};", r * threads));
             body.push(format!("setp.lt.u32 %p_o, %r_o, {total};"));

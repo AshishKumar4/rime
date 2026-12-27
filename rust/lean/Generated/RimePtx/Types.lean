@@ -989,7 +989,7 @@ inductive codegen.recurrence.plan.RecurrencePlanError where
   codegen.recurrence.plan.RecurrencePlanError
 
 /-- [rime_ptx::codegen::recurrence::RecurrenceStage]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 190:0-197:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 191:0-198:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.recurrence.RecurrenceStage where
@@ -998,7 +998,7 @@ inductive codegen.recurrence.RecurrenceStage where
 | ChunkOutput : codegen.recurrence.RecurrenceStage
 
 /-- [rime_ptx::codegen::recurrence::DecayKind]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 201:0-205:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 202:0-206:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.recurrence.DecayKind where
@@ -1090,8 +1090,36 @@ structure codegen.recurrence.plan.ChunkedRecurrenceResources where
   threads_per_block : Std.U32
   direct_pkd_gram : Bool
 
+/-- [rime_ptx::codegen::recurrence::plan::StepSmemLayout]
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 177:0-185:1
+    Visibility: public -/
+structure codegen.recurrence.plan.StepSmemLayout where
+  q_off : Std.U32
+  k_off : Std.U32
+  g_off : Std.U32
+  do_off : Std.U32
+  v_off : Std.U32
+  u_off : Std.U32
+  total_bytes : Std.U32
+
+/-- [rime_ptx::codegen::recurrence::plan::ChunkedSmemLayout]
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 482:0-496:1
+    Visibility: public -/
+structure codegen.recurrence.plan.ChunkedSmemLayout where
+  keys_bytes : Std.U32
+  values_bytes : Std.U32
+  release_off : Std.U32
+  tmem_slot_off : Std.U32
+  ring_off : Std.U32
+  stage_stride : Std.U32
+  stage_bytes : Std.U32
+  values_off : Std.U32
+  tri_off : Std.U32
+  g_off : Std.U32
+  total_bytes : Std.U32
+
 /-- [rime_ptx::codegen::recurrence::plan::ChunkBwdSmemLayout]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 976:0-992:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 941:0-957:1
     Visibility: public -/
 structure codegen.recurrence.plan.ChunkBwdSmemLayout where
   total_bytes : Std.U32
@@ -1111,7 +1139,7 @@ structure codegen.recurrence.plan.ChunkBwdSmemLayout where
   sb_off : Std.U32
 
 /-- [rime_ptx::codegen::recurrence::plan::StagedStepSmemLayout]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1285:0-1296:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1250:0-1261:1
     Visibility: public -/
 structure codegen.recurrence.plan.StagedStepSmemLayout where
   q_off : Std.U32
