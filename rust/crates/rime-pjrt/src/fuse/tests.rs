@@ -3917,3 +3917,66 @@ fn matrix_first_dot_with_output_transpose_avoids_weight_transpose_and_workspace(
         no_tx_compiled.workspace
     );
 }
+
+/// Lossless `bf16 -> f32 -> bf16` cast round-trips on GEMM operands cancel in `simplify` so
+/// `product_fusion` never wraps `A`/`B` in no-op software-staged prologues and both operands keep
+/// hardware TMA descriptors on H100 and B300; lossy `f32 -> bf16 -> f32` round-trips are preserved.
+#[test]
+fn lossless_cast_roundtrip_on_gemm_operands_keeps_hardware_tma() {
+    let head_mlir = r#"
+"builtin.module"() <{sym_name = "jit_untied_head_cast_roundtrip"}> ({
+  "func.func"() <{function_type = (tensor<256x4096xbf16>, tensor<4096x2048xbf16>) -> tensor<256x2048xf32>, sym_name = "main", sym_visibility = "public"}> ({
+  ^bb0(%x: tensor<256x4096xbf16>, %w: tensor<4096x2048xbf16>):
+    %xw = "stablehlo.convert"(%x) : (tensor<256x4096xbf16>) -> tensor<256x4096xf32>
+    %ww = "stablehlo.convert"(%w) : (tensor<4096x2048xbf16>) -> tensor<4096x2048xf32>
+    %xn = "stablehlo.convert"(%xw) : (tensor<256x4096xf32>) -> tensor<256x4096xbf16>
+    %wn = "stablehlo.convert"(%ww) : (tensor<4096x2048xf32>) -> tensor<4096x2048xbf16>
+    %y = "stablehlo.dot_general"(%xn, %wn) <{dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>, precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]}> : (tensor<256x4096xbf16>, tensor<4096x2048xbf16>) -> tensor<256x2048xf32>
+    "func.return"(%y) : (tensor<256x2048xf32>) -> ()
+  }) : () -> ()
+}) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()
+"#;
+    for sku in ["h100:1", "b300:1"] {
+        let target = Target::cuda_offline(sku, &[]).unwrap();
+        let prog = Program::read(head_mlir.as_bytes()).unwrap();
+        let compiled = compile(prog, &Options::default(), &target).unwrap();
+        let gemm_launches: Vec<_> = compiled
+            .steps
+            .iter()
+            .filter_map(|s| match &s.action {
+                Action::Launch(k) if k.name == "rime.gemm" => Some(&k.launches),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(gemm_launches.len(), 1, "{sku}: expected one rime.gemm launch");
+        assert!(
+            gemm_launches[0].code.abi.tma_descriptors.len() >= 2,
+            "{sku}: both A and B must keep hardware TMA descriptors (no software-staged no-op prologue), got {}",
+            gemm_launches[0].code.abi.tma_descriptors.len()
+        );
+        assert_eq!(compiled.workspace, 0, "{sku}: no workspace expected for bare TMA GEMM");
+    }
+
+    // Lossy `f32 -> bf16 -> f32` must NOT cancel (must still round to bf16 precision).
+    let lossy_mlir = r#"
+"builtin.module"() <{sym_name = "jit_lossy_roundtrip"}> ({
+  "func.func"() <{function_type = (tensor<4xf32>) -> tensor<4xf32>, sym_name = "main", sym_visibility = "public"}> ({
+  ^bb0(%x: tensor<4xf32>):
+    %b = "stablehlo.convert"(%x) : (tensor<4xf32>) -> tensor<4xbf16>
+    %f = "stablehlo.convert"(%b) : (tensor<4xbf16>) -> tensor<4xf32>
+    "func.return"(%f) : (tensor<4xf32>) -> ()
+  }) : () -> ()
+}) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()
+"#;
+    let lossy = Program::read(lossy_mlir.as_bytes()).unwrap();
+    let compiled = compile(lossy, &Options::default(), &Target::default()).unwrap();
+    let input: Vec<u8> = [1.0001f32, 1.00390625, 3.1415927, -0.33333334]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let out = run(&compiled, &[vec![input]]);
+    let got: Vec<f32> = out[0][0].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    assert_eq!(got[0], 1.0, "lossy f32->bf16->f32 must still round 1.0001 to 1.0");
+    assert_ne!(got[2], 3.1415927, "lossy f32->bf16->f32 must still round pi");
+}

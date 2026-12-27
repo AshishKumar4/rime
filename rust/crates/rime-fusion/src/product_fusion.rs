@@ -783,8 +783,14 @@ fn try_fuse_matmul_inner(
             requested_splits: if mm.grouped.is_some() { 0 } else { mm.controls.requested_splits },
         };
 
-        let read_a = ca.map(|a| Read { stored: a.root_stored, program: &a.hook.program });
-        let read_b = cb.map(|b| Read { stored: b.root_stored, program: &b.hook.program });
+        let a_is_identity = ca.is_some_and(|a| is_identity_prologue(a, mm.mma_dtype));
+        let b_is_identity = cb.is_some_and(|b| is_identity_prologue(b, mm.mma_dtype));
+        let read_a = ca
+            .filter(|_| !a_is_identity)
+            .map(|a| Read { stored: a.root_stored, program: &a.hook.program });
+        let read_b = cb
+            .filter(|_| !b_is_identity)
+            .map(|b| Read { stored: b.root_stored, program: &b.hook.program });
         let plan_dense_actual = |spec: Stage4GemmSpec, h: Hooks<'_>| match plan_stage4_gemm_pair(spec, target, h) {
             Ok(Some(pair)) => Ok((pair.sums, true)),
             Ok(None) => plan_stage4_gemm_hooked(spec, target, h).map(|p| (p, false)),
@@ -1093,10 +1099,10 @@ fn try_fuse_matmul_inner(
         } else if let Some(e) = ce {
             attrs.push(("hook".to_owned(), AttrVal::Str(e.hook.program.canonical())));
         }
-        if let Some(a) = ca {
+        if let Some(a) = ca.filter(|_| !a_is_identity) {
             attrs.push(("prologue_a".to_owned(), AttrVal::Str(a.hook.program.canonical())));
         }
-        if let Some(b) = cb {
+        if let Some(b) = cb.filter(|_| !b_is_identity) {
             attrs.push(("prologue_b".to_owned(), AttrVal::Str(b.hook.program.canonical())));
         }
 
@@ -1466,6 +1472,42 @@ const fn wire_to_gemm_out_dtype(dt: Dtype) -> Option<GemmOutputDType> {
     }
 }
 
+/// Whether `pro` is a no-op identity on a tensor already stored in `target_mma` (for example a
+/// `bf16 -> f32 -> bf16` cast round-trip with no sides), so the GEMM should consume `pro.root_val`
+/// directly over hardware TMA instead of emitting a software-staged prologue hook.
+fn is_identity_prologue(pro: &PrologueCapture, target_mma: MmaDType) -> bool {
+    use rime_ptx::codegen::hooks::Dtype as HookDtype;
+    if pro.root_stored != Stored::Elements(target_mma)
+        || !pro.hook.sides.is_empty()
+        || !pro.hook.program.sides().is_empty()
+    {
+        return false;
+    }
+    let Some(expected_hdt) = target_mma_to_hook_dtype(target_mma) else {
+        return false;
+    };
+    let [out] = pro.hook.program.outputs() else {
+        return false;
+    };
+    if out.summed.is_some() || out.dtype != expected_hdt {
+        return false;
+    }
+    let nodes = pro.hook.program.nodes();
+    let mut cur = out.value;
+    loop {
+        match nodes[cur.index()] {
+            HookNode::Lane(0) => return true,
+            HookNode::Round(dt, inner)
+                if dt == expected_hdt
+                    || (dt == HookDtype::F32 && matches!(expected_hdt, HookDtype::Bf16 | HookDtype::F16)) =>
+            {
+                cur = inner;
+            }
+            _ => return false,
+        }
+    }
+}
+
 const fn target_mma_to_hook_dtype(dt: MmaDType) -> Option<rime_ptx::codegen::hooks::Dtype> {
     match dt {
         MmaDType::Bf16 => Some(rime_ptx::codegen::hooks::Dtype::Bf16),
@@ -1473,5 +1515,45 @@ const fn target_mma_to_hook_dtype(dt: MmaDType) -> Option<rime_ptx::codegen::hoo
         MmaDType::F8E4M3 => Some(rime_ptx::codegen::hooks::Dtype::F8E4M3),
         MmaDType::F8E5M2 => Some(rime_ptx::codegen::hooks::Dtype::F8E5M2),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::Shape;
+    use rime_ptx::codegen::ir::TargetSm;
+
+    #[test]
+    fn lossless_cast_roundtrip_prologues_strip_without_disabling_tma() {
+        let mut g = Graph::default();
+        let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [256, 4096])]);
+        let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4096, 2048])]);
+        let (xw_n, xw) = g.push_node(Op::Convert, vec![x[0]], vec![Shape::new(Dtype::F32, [256, 4096])]);
+        let (ww_n, ww) = g.push_node(Op::Convert, vec![w[0]], vec![Shape::new(Dtype::F32, [4096, 2048])]);
+        let (xn_n, xn) = g.push_node(Op::Convert, vec![xw[0]], vec![Shape::new(Dtype::Bf16, [256, 4096])]);
+        let (wn_n, wn) = g.push_node(Op::Convert, vec![ww[0]], vec![Shape::new(Dtype::Bf16, [4096, 2048])]);
+        let (dot_n, out) = g.push_node(
+            Op::Dot(DotDims {
+                lhs_batch: vec![],
+                rhs_batch: vec![],
+                lhs_contract: vec![1],
+                rhs_contract: vec![0],
+            }),
+            vec![xn[0], wn[0]],
+            vec![Shape::new(Dtype::F32, [256, 2048])],
+        );
+        g.outputs = vec![out[0]];
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).expect("sm_103a facts");
+        let plan = crate::rewrite_graph(&g, facts, &RewriteOptions::default());
+        assert_eq!(plan.replacements.len(), 1);
+        let rep = &plan.replacements[0];
+        assert_eq!(rep.composite_name, "rime.gemm");
+        assert_eq!(rep.operands[0].value, Some(x[0]));
+        assert_eq!(rep.operands[1].value, Some(w[0]));
+        assert!(!rep.attrs.iter().any(|(k, _)| k == "prologue_a" || k == "prologue_b"));
+        for nid in [xw_n, ww_n, xn_n, wn_n, dot_n] {
+            assert!(rep.replaced_nodes.contains(&nid));
+        }
     }
 }
