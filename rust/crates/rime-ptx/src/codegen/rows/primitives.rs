@@ -749,20 +749,32 @@ pub fn emit_nvfp4_scale_from_peak(
     p_i0: &str,
     p_i1: &str,
     p_inv: &str,
+    accurate: bool,
 ) {
-    body.push(format!("div.rn.f32 {f_enc}, 0f3f800000, {tscale_f32};"));
-    body.push(format!("mov.b32 {r_tmp}, {f_enc};"));
-    body.push(format!("setp.gt.u32 {p_i0}, {r_tmp}, 0x7f800000;"));
-    body.push(format!("setp.gt.u32 {p_i1}, {peak_u32}, 0x7f800000;"));
-    body.push(format!("or.pred {p_inv}, {p_i0}, {p_i1};"));
-    body.push(format!("setp.eq.u32 {p_i0}, {peak_u32}, 0;"));
-    body.push(format!("setp.eq.u32 {p_i1}, {r_tmp}, 0x7f800000;"));
-    body.push(format!("and.pred {p_i0}, {p_i0}, {p_i1};"));
-    body.push(format!("or.pred {p_inv}, {p_inv}, {p_i0};"));
-    body.push(format!("min.f32 {f_held}, {f_enc}, 0f7f7fffff;"));
-    body.push(format!("mul.rn.f32 {f_held6}, {f_held}, 0f3e2aaaab;")); // held * fp32(1/6)
-    body.push(format!("mov.b32 {f_tmp}, {peak_u32};"));
-    body.push(format!("mul.f32 {f_tmp}, {f_tmp}, {f_held6};"));
+    let unit_tscale = tscale_f32 == "0f3f800000";
+    if unit_tscale {
+        body.push(format!("setp.gt.u32 {p_inv}, {peak_u32}, 0x7f800000;"));
+        body.push(format!("mov.b32 {f_tmp}, {peak_u32};"));
+        body.push(format!("mul.f32 {f_tmp}, {f_tmp}, 0f3e2aaaab;")); // peak * fp32(1/6)
+    } else {
+        if accurate {
+            body.push(format!("div.rn.f32 {f_enc}, 0f3f800000, {tscale_f32};"));
+        } else {
+            body.push(format!("rcp.approx.ftz.f32 {f_enc}, {tscale_f32};"));
+        }
+        body.push(format!("mov.b32 {r_tmp}, {f_enc};"));
+        body.push(format!("setp.gt.u32 {p_i0}, {r_tmp}, 0x7f800000;"));
+        body.push(format!("setp.gt.u32 {p_i1}, {peak_u32}, 0x7f800000;"));
+        body.push(format!("or.pred {p_inv}, {p_i0}, {p_i1};"));
+        body.push(format!("setp.eq.u32 {p_i0}, {peak_u32}, 0;"));
+        body.push(format!("setp.eq.u32 {p_i1}, {r_tmp}, 0x7f800000;"));
+        body.push(format!("and.pred {p_i0}, {p_i0}, {p_i1};"));
+        body.push(format!("or.pred {p_inv}, {p_inv}, {p_i0};"));
+        body.push(format!("min.f32 {f_held}, {f_enc}, 0f7f7fffff;"));
+        body.push(format!("mul.rn.f32 {f_held6}, {f_held}, 0f3e2aaaab;")); // held * fp32(1/6)
+        body.push(format!("mov.b32 {f_tmp}, {peak_u32};"));
+        body.push(format!("mul.f32 {f_tmp}, {f_tmp}, {f_held6};"));
+    }
     body.push(format!("cvt.rn.satfinite.e4m3x2.f32 %h0, {f_tmp}, {f_tmp};"));
     body.push("mov.b16 %uh0, %h0;".into());
     body.push(format!("cvt.u32.u16 {stored_u32}, %uh0;"));
@@ -775,7 +787,18 @@ pub fn emit_nvfp4_scale_from_peak(
     body.push(format!("cvt.f32.f16 {f_dec}, %h0;"));
     body.push(format!("setp.gt.f32 {p_pos}, {f_dec}, 0f00000000;"));
     body.push(format!("selp.f32 {f_den}, {f_dec}, 0f3f800000, {p_pos};"));
-    body.push(format!("div.rn.f32 {inv_f32}, {f_held}, {f_den};"));
+    if unit_tscale {
+        if accurate {
+            body.push(format!("div.rn.f32 {inv_f32}, 0f3f800000, {f_den};"));
+        } else {
+            body.push(format!("rcp.approx.ftz.f32 {inv_f32}, {f_den};"));
+        }
+    } else if accurate {
+        body.push(format!("div.rn.f32 {inv_f32}, {f_held}, {f_den};"));
+    } else {
+        body.push(format!("rcp.approx.ftz.f32 {f_tmp}, {f_den};"));
+        body.push(format!("mul.f32 {inv_f32}, {f_held}, {f_tmp};"));
+    }
 }
 
 /// Emits one lane's accurate NVFP4 quotient (`quot_f32 = div.rn.f32(val, tscale)`) and peak entry

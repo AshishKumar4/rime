@@ -685,13 +685,29 @@ pub struct Matrix {
     /// The line of 128 bytes of the swizzle that it starts at.
     pub first_line: u32,
     pub swizzle: Swizzle,
+    /// When `true` (PTX 8.8+ `sm_103a` absolute LBO mode, descriptor bit 52 = 1), `leading` holds
+    /// the absolute SMEM base of the second 128-byte SW128 panel crossed when `start % span + k * bytes >= span`.
+    pub abs_lbo: bool,
 }
 
 /// Where element `k` of row `row` of A, or of a column of B, is. An element has so many `bytes`, and those next to each
 /// other are of one row, or of one `k` if the operand is not `by_row`.
 pub const fn operand_address(of: Matrix, bytes: u32, by_row: bool, row: u32, k: u32) -> u32 {
-    let Matrix { start, leading, stride, first_line, swizzle } = of;
+    let Matrix { start, leading, stride, first_line, swizzle, abs_lbo } = of;
     let (span, in_chunk) = (swizzle.span(), 16 / bytes);
+    if abs_lbo && by_row && span > 0 {
+        let start_in_panel = start % span;
+        let panel0 = start - start_in_panel;
+        let col_byte = start_in_panel + k * bytes;
+        let (base, in_panel) = if col_byte < span {
+            (panel0, col_byte)
+        } else {
+            (leading, col_byte - span)
+        };
+        let at = row % 8 * span + row / 8 * stride + in_panel;
+        let before = 128 * ((8 - first_line % 8) % 8);
+        return swizzle.apply(base + at + before) - before;
+    }
     let at = if by_row && span == 0 {
         row % 8 * 16 + row / 8 * stride + k % in_chunk * bytes + k / in_chunk * leading
     } else if by_row {
@@ -1085,7 +1101,7 @@ mod tests {
         assert_eq!((tmem_lane(5 << 16 | 7), tmem_column(5 << 16 | 7)), (5, 7));
         // A box of 64 rows as wide as its pattern is an operand, by its rows and by its columns.
         for (swizzle, span) in [(Swizzle::B32, 32), (Swizzle::B64, 64), (Swizzle::B128, 128)] {
-            let of = Matrix { start: 2048, leading: 64 * span, stride: 8 * span, first_line: 0, swizzle };
+            let of = Matrix { start: 2048, leading: 64 * span, stride: 8 * span, first_line: 0, swizzle, abs_lbo: false };
             for (row, k) in (0..64).flat_map(|row| (0..span / 2).map(move |k| (row, k))) {
                 let own = box_address(swizzle, 2048, row, span, 2 * k);
                 assert_eq!([operand_address(of, 2, true, row, k), operand_address(of, 2, false, k, row)], [own; 2]);
@@ -1097,7 +1113,7 @@ mod tests {
             assert_eq!(operand_address(of, 2, false, span / 2, 3), box_address(swizzle, 2048 + 64 * span, 3, span, 0));
         }
         // Without a pattern, each 16 bytes of 8 rows lie together: elements of 2 bytes, every one at its own place.
-        let of = Matrix { start: 512, leading: 128, stride: 256, first_line: 0, swizzle: Swizzle::None };
+        let of = Matrix { start: 512, leading: 128, stride: 256, first_line: 0, swizzle: Swizzle::None, abs_lbo: false };
         for by_row in [true, false] {
             let mut all: Vec<u32> = (0..256).map(|nth| operand_address(of, 2, by_row, nth / 16, nth % 16)).collect();
             assert_eq!(all[1], if by_row { 514 } else { 512 + 16 });

@@ -1003,6 +1003,7 @@ pub fn emit_block_quantize_ptx_with_options(
                 "%p_i0",
                 "%p_i1",
                 "%p_inv",
+                true,
             );
             body.push("mul.f32 %f_sc, %f_val, %f_inv; selp.f32 %f_sc, %f_sc, 0f00000000, %p_pos;".into());
         }

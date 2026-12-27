@@ -4178,5 +4178,38 @@ mod tests {
         let mut bad_pack = pro_b_req;
         bad_pack.attrs.push(("prologue_b_packing".into(), AttrValue::Str("int4:1".into())));
         assert!(matches!(plan_region(&bad_pack).unwrap(), PlanOutcome::Declined(_)));
+
+        // Concrete scratch coverage on skinny B300 dense split-K (`M=1, N=1536, K=2560` -> 6144 B
+        // FP32 scratch buffer): `red.global.add.v4.f32` must prove `end <= 6144 B` after col guard.
+        let skinny_ops = vec![
+            tensor(Dtype::Bf16, &[1, 2560], false),
+            tensor(Dtype::Bf16, &[1536, 2560], false),
+        ];
+        let skinny_req = RegionPlanRequest {
+            composite_name: COMPOSITE_STAGE4_GEMM.to_string(),
+            composite_version: 1,
+            target: b300,
+            operands: skinny_ops.clone(),
+            results: vec![tensor(Dtype::Bf16, &[1, 1536], false)],
+            attrs: vec![],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(skinny_plan) = plan_region(&skinny_req).unwrap() else {
+            panic!("expected skinny B300 dense split-K GEMM accepted");
+        };
+        let skinny_comp = compile_kernel(&CompileKernelRequest {
+            backend_config: skinny_plan.backend_config,
+            target: b300,
+            operands: skinny_ops
+                .iter()
+                .map(|t| tensor(t.dtype, &t.dims, true))
+                .collect(),
+            results: vec![tensor(Dtype::Bf16, &[1, 1536], true)],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .expect("skinny B300 dense split-K GEMM (6144 B scratch) must pass concrete scratch coverage");
+        assert_eq!(skinny_comp.launches.len(), 2);
     }
 }

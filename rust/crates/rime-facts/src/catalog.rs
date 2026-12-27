@@ -1566,7 +1566,11 @@ fn pinned_row_unit(name: &str) -> Option<UnitKind> {
         "mem.dramBytesPerSec" | "mem.dramStreamBytesPerSec" | "tma.issueBytesPerSec" => {
             Some(UnitKind::BytesPerSecond)
         }
-        "tensor.fmaPerCycle16" | "tensor.fmaPerCycleTF32" | "tensor.fmaPerCycle8" | "tensor.fmaPerCycle4"
+        "tensor.fmaPerCycle16"
+        | "tensor.fmaPerCycleTF32"
+        | "tensor.fmaPerCycle8"
+        | "tensor.fmaPerCycle4"
+        | "tensor.fmaPerCycle4K96"
         | "tensor.fmaPerCycleF64" => Some(UnitKind::FmaPerCyclePerSm),
         "mem.l2NearHitLatency" | "mem.l2FarHitLatency" | "mem.dramLatency"
         | "mem.smemLatency" | "sync.mbarrierLatency" | "sync.clusterMbarrierLatency"
@@ -2564,6 +2568,7 @@ mod tests {
         assert_eq!(arch.legality.portable_max_cluster_ctas, 8);
         assert_eq!(arch.legality.nonportable_max_cluster_ctas, 16);
         assert_eq!(arch.rates.exponentials_per_clock, Some(32.0));
+        assert_eq!(unit_for("tensor.fmaPerCycle4K96"), Some(UnitKind::FmaPerCyclePerSm));
         assert_eq!(arch.rates.tensor_rates.get("nvfp4_k96"), Some(&49152));
         let sm120 = architecture_for("sm120").unwrap();
         assert_eq!(sm120.rates.tensor_rates.get("nvfp4"), Some(&4096));
