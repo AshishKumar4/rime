@@ -54,24 +54,24 @@ private theorem usize_checked_add_of_le {a b : Usize} (h : a.val + b.val ≤ Usi
   rw [hx, u64size_tma, Nat.shiftLeft_eq]; decide
 
 @[step] private theorem tma_data_type_from_code_spec (c : U32) :
-    codegen.tma.TmaDataType.from_code c ⦃ _ => True ⦄ := by
-  unfold codegen.tma.TmaDataType.from_code; split <;> simp [WP.spec_ok]
+    rime_ptx.rime_cute.copy.TmaDataType.from_code c ⦃ _ => True ⦄ := by
+  unfold rime_ptx.rime_cute.copy.TmaDataType.from_code; split <;> simp [WP.spec_ok]
 
 @[step] private theorem tma_interleave_from_code_spec (c : U32) :
-    codegen.tma.TmaInterleave.from_code c ⦃ _ => True ⦄ := by
-  unfold codegen.tma.TmaInterleave.from_code; split <;> simp [WP.spec_ok]
+    rime_ptx.rime_cute.copy.TmaInterleave.from_code c ⦃ _ => True ⦄ := by
+  unfold rime_ptx.rime_cute.copy.TmaInterleave.from_code; split <;> simp [WP.spec_ok]
 
 @[step] private theorem tma_swizzle_from_code_spec (c : U32) :
-    codegen.tma.TmaSwizzle.from_code c ⦃ _ => True ⦄ := by
-  unfold codegen.tma.TmaSwizzle.from_code; split <;> simp [WP.spec_ok]
+    rime_ptx.rime_cute.swizzle.TmaSwizzle.from_code c ⦃ _ => True ⦄ := by
+  unfold rime_ptx.rime_cute.swizzle.TmaSwizzle.from_code; split <;> simp [WP.spec_ok]
 
 @[step] private theorem tma_l2_from_code_spec (c : U32) :
-    codegen.tma.TmaL2Promotion.from_code c ⦃ _ => True ⦄ := by
-  unfold codegen.tma.TmaL2Promotion.from_code; split <;> simp [WP.spec_ok]
+    rime_ptx.rime_cute.copy.TmaL2Promotion.from_code c ⦃ _ => True ⦄ := by
+  unfold rime_ptx.rime_cute.copy.TmaL2Promotion.from_code; split <;> simp [WP.spec_ok]
 
 @[step] private theorem tma_oob_from_code_spec (c : U32) :
-    codegen.tma.TmaOobFill.from_code c ⦃ _ => True ⦄ := by
-  unfold codegen.tma.TmaOobFill.from_code; split <;> simp [WP.spec_ok]
+    rime_ptx.rime_cute.copy.TmaOobFill.from_code c ⦃ _ => True ⦄ := by
+  unfold rime_ptx.rime_cute.copy.TmaOobFill.from_code; split <;> simp [WP.spec_ok]
 
 /-- Little-endian byte list of a `u16`, `u32`, or `u64` (exactly what `to_le_bytes` emits). -/
 def u16LeBytes (v : Std.U16) : List Std.U8 := (core.num.U16.to_le_bytes v).val
@@ -190,7 +190,7 @@ theorem from_le_bytes_u64 (v : Std.U64) :
 
 /-- Canonicality of a `TmaTiledSpec` on the wire: rank in `1..=5`, unused dim/box/element_stride
 slots equal `1`, and unused global stride slots equal `0`. -/
-def CanonicalTmaSpec (spec : codegen.tma.TmaTiledSpec) : Prop :=
+def CanonicalTmaSpec (spec : rime_ptx.rime_cute.copy.TmaTiledSpec) : Prop :=
   1 ≤ spec.rank.val ∧ spec.rank.val ≤ 5 ∧
   (∀ d, spec.rank.val ≤ d → d < 5 →
     (spec.global_dim.val[d]!).val = 1 ∧
@@ -200,35 +200,35 @@ def CanonicalTmaSpec (spec : codegen.tma.TmaTiledSpec) : Prop :=
     (spec.global_stride_bytes.val[s]!).val = 0)
 
 /-- Exact discriminant roundtrips for all 5 TMA wire enums. -/
-theorem data_type_from_code_disc (dt : codegen.tma.TmaDataType) :
-    codegen.tma.TmaDataType.from_code (UScalar.cast .U32 (read_discriminant dt)) = ok (some dt) := by
+theorem data_type_from_code_disc (dt : rime_ptx.rime_cute.copy.TmaDataType) :
+    rime_ptx.rime_cute.copy.TmaDataType.from_code (UScalar.cast .U32 (read_discriminant dt)) = ok (some dt) := by
   cases dt <;> rfl
 
-theorem interleave_from_code_disc (x : codegen.tma.TmaInterleave) :
-    codegen.tma.TmaInterleave.from_code (UScalar.cast .U32 (read_discriminant x)) = ok (some x) := by
+theorem interleave_from_code_disc (x : rime_ptx.rime_cute.copy.TmaInterleave) :
+    rime_ptx.rime_cute.copy.TmaInterleave.from_code (UScalar.cast .U32 (read_discriminant x)) = ok (some x) := by
   cases x <;> rfl
 
-theorem swizzle_from_code_disc (x : codegen.tma.TmaSwizzle) :
-    codegen.tma.TmaSwizzle.from_code (UScalar.cast .U32 (read_discriminant x)) = ok (some x) := by
+theorem swizzle_from_code_disc (x : rime_ptx.rime_cute.swizzle.TmaSwizzle) :
+    rime_ptx.rime_cute.swizzle.TmaSwizzle.from_code (UScalar.cast .U32 (read_discriminant x)) = ok (some x) := by
   cases x <;> rfl
 
-theorem l2_from_code_disc (x : codegen.tma.TmaL2Promotion) :
-    codegen.tma.TmaL2Promotion.from_code (UScalar.cast .U32 (read_discriminant x)) = ok (some x) := by
+theorem l2_from_code_disc (x : rime_ptx.rime_cute.copy.TmaL2Promotion) :
+    rime_ptx.rime_cute.copy.TmaL2Promotion.from_code (UScalar.cast .U32 (read_discriminant x)) = ok (some x) := by
   cases x <;> rfl
 
-theorem oob_from_code_disc (x : codegen.tma.TmaOobFill) :
-    codegen.tma.TmaOobFill.from_code (UScalar.cast .U32 (read_discriminant x)) = ok (some x) := by
+theorem oob_from_code_disc (x : rime_ptx.rime_cute.copy.TmaOobFill) :
+    rime_ptx.rime_cute.copy.TmaOobFill.from_code (UScalar.cast .U32 (read_discriminant x)) = ok (some x) := by
   cases x <;> rfl
 
 /-- `put_u32_le` writes `v`'s 4 little-endian bytes at `[off .. off + 4)` without touching other bytes. -/
 @[step]
 theorem put_u32_le_spec (dst : Slice Std.U8) (off : Std.Usize) (v : Std.U32)
     (h : off.val + 4 ≤ dst.length) :
-    codegen.tma.put_u32_le dst off v ⦃ dst' =>
+    rime_ptx.rime_cute.copy.put_u32_le dst off v ⦃ dst' =>
       dst'.length = dst.length ∧
       (∀ k < 4, get! dst' (off.val + k) = (u32LeBytes v)[k]!) ∧
       (∀ j < dst.length, (j < off.val ∨ off.val + 4 ≤ j) → get! dst' j = get! dst j) ⦄ := by
-  unfold codegen.tma.put_u32_le
+  unfold rime_ptx.rime_cute.copy.put_u32_le
   simp only [lift, bind_ok]
   step as ⟨b0, hb0⟩
   apply WP.spec_bind (Slice.update_spec dst off b0 (by omega))
@@ -277,11 +277,11 @@ theorem put_u32_le_spec (dst : Slice Std.U8) (off : Std.Usize) (v : Std.U32)
 @[step]
 theorem put_u64_le_spec (dst : Slice Std.U8) (off : Std.Usize) (v : Std.U64)
     (h : off.val + 8 ≤ dst.length) :
-    codegen.tma.put_u64_le dst off v ⦃ dst' =>
+    rime_ptx.rime_cute.copy.put_u64_le dst off v ⦃ dst' =>
       dst'.length = dst.length ∧
       (∀ k < 8, get! dst' (off.val + k) = (u64LeBytes v)[k]!) ∧
       (∀ j < dst.length, (j < off.val ∨ off.val + 8 ≤ j) → get! dst' j = get! dst j) ⦄ := by
-  unfold codegen.tma.put_u64_le codegen.tma.put_u64_le_loop
+  unfold rime_ptx.rime_cute.copy.put_u64_le rime_ptx.rime_cute.copy.put_u64_le_loop
   simp only [lift, bind_ok]
   set b := core.num.U64.to_le_bytes v
   apply loop.spec_decr_nat
@@ -291,7 +291,7 @@ theorem put_u64_le_spec (dst : Slice Std.U8) (off : Std.Usize) (v : Std.U64)
       (∀ j < dst.length, (j < off.val ∨ off.val + s.2.val ≤ j) → get! s.1 j = get! dst j))
   · rintro ⟨d, i⟩ ⟨hle, hlen, hwr, hkeep⟩
     dsimp only at hle hlen hwr hkeep ⊢
-    unfold codegen.tma.put_u64_le_loop.body
+    unfold rime_ptx.rime_cute.copy.put_u64_le_loop.body
     split
     · rename_i hlt
       have hilt : i.val < 8 := by scalar_tac
@@ -320,11 +320,11 @@ theorem put_u64_le_spec (dst : Slice Std.U8) (off : Std.Usize) (v : Std.U64)
 /-- `get_u32_le` reads 4 bytes at `[off .. off + 4)` without panicking and decodes `u32::from_le_bytes`. -/
 @[step]
 theorem get_u32_le_spec (src : Slice Std.U8) (off : Std.Usize) (h : off.val + 4 ≤ src.length) :
-    codegen.tma.get_u32_le src off ⦃ v =>
+    rime_ptx.rime_cute.copy.get_u32_le src off ⦃ v =>
       v = core.num.U32.from_le_bytes
         (Array.make 4#usize [get! src off.val, get! src (off.val + 1),
           get! src (off.val + 2), get! src (off.val + 3)]) ⦄ := by
-  unfold codegen.tma.get_u32_le
+  unfold rime_ptx.rime_cute.copy.get_u32_le
   step as ⟨b0, hb0⟩
   step as ⟨o1, ho1⟩
   step as ⟨b1, hb1⟩
@@ -341,13 +341,13 @@ theorem get_u32_le_spec (src : Slice Std.U8) (off : Std.Usize) (h : off.val + 4 
 /-- `get_u64_le` reads 8 bytes at `[off .. off + 8)` without panicking and decodes `u64::from_le_bytes`. -/
 @[step]
 theorem get_u64_le_spec (src : Slice Std.U8) (off : Std.Usize) (h : off.val + 8 ≤ src.length) :
-    codegen.tma.get_u64_le src off ⦃ v =>
+    rime_ptx.rime_cute.copy.get_u64_le src off ⦃ v =>
       v = core.num.U64.from_le_bytes
         (Array.make 8#usize [get! src off.val, get! src (off.val + 1),
           get! src (off.val + 2), get! src (off.val + 3),
           get! src (off.val + 4), get! src (off.val + 5),
           get! src (off.val + 6), get! src (off.val + 7)]) ⦄ := by
-  unfold codegen.tma.get_u64_le
+  unfold rime_ptx.rime_cute.copy.get_u64_le
   step as ⟨b0, hb0⟩
   step as ⟨o1, ho1⟩; step as ⟨b1, hb1⟩
   step as ⟨o2, ho2⟩; step as ⟨b2, hb2⟩
@@ -370,7 +370,7 @@ theorem get_u64_le_spec (src : Slice Std.U8) (off : Std.Usize) (h : off.val + 8 
 theorem get_u32_le_of_eq (src : Slice Std.U8) (off : Std.Usize) (v : Std.U32)
     (h : off.val + 4 ≤ src.length)
     (hbytes : ∀ k < 4, get! src (off.val + k) = (u32LeBytes v)[k]!) :
-    codegen.tma.get_u32_le src off ⦃ r => r = v ⦄ := by
+    rime_ptx.rime_cute.copy.get_u32_le src off ⦃ r => r = v ⦄ := by
   step with get_u32_le_spec src off h as ⟨r, hr⟩
   rw [hr]
   have ha : Array.make 4#usize [get! src off.val, get! src (off.val + 1),
@@ -395,7 +395,7 @@ theorem get_u32_le_of_eq (src : Slice Std.U8) (off : Std.Usize) (v : Std.U32)
 theorem get_u64_le_of_eq (src : Slice Std.U8) (off : Std.Usize) (v : Std.U64)
     (h : off.val + 8 ≤ src.length)
     (hbytes : ∀ k < 8, get! src (off.val + k) = (u64LeBytes v)[k]!) :
-    codegen.tma.get_u64_le src off ⦃ r => r = v ⦄ := by
+    rime_ptx.rime_cute.copy.get_u64_le src off ⦃ r => r = v ⦄ := by
   step with get_u64_le_spec src off h as ⟨r, hr⟩
   rw [hr]
   have ha : Array.make 8#usize [get! src off.val, get! src (off.val + 1),
@@ -428,7 +428,7 @@ theorem get_u64_le_of_eq (src : Slice Std.U8) (off : Std.Usize) (v : Std.U64)
   rw [ha, from_le_bytes_u64]
 
 /-- Expected canonical 136-byte wire representation of a `TmaTiledSpec`. -/
-def TmaWireMatches (spec : codegen.tma.TmaTiledSpec) (s : Slice Std.U8) : Prop :=
+def TmaWireMatches (spec : rime_ptx.rime_cute.copy.TmaTiledSpec) (s : Slice Std.U8) : Prop :=
   s.length = 136 ∧
   (∀ k < 4, get! s k = (u32LeBytes spec.rank)[k]!) ∧
   (∀ k < 4, get! s (4 + k) = (u32LeBytes (UScalar.cast .U32 (read_discriminant spec.data_type)))[k]!) ∧
@@ -443,8 +443,8 @@ def TmaWireMatches (spec : codegen.tma.TmaTiledSpec) (s : Slice Std.U8) : Prop :
 
 /-- `TmaTiledSpec.encode_wire` never panics and writes the exact canonical 136-byte wire frame. -/
 @[step]
-theorem tma_encode_wire_spec (spec : codegen.tma.TmaTiledSpec) :
-    codegen.tma.TmaTiledSpec.encode_wire spec ⦃ wire =>
+theorem tma_encode_wire_spec (spec : rime_ptx.rime_cute.copy.TmaTiledSpec) :
+    rime_ptx.rime_cute.copy.TmaTiledSpec.encode_wire spec ⦃ wire =>
       TmaWireMatches spec (Array.to_slice wire) ⦄ := by
   have hlen136 : ∀ a : Array Std.U8 136#usize, (Array.to_slice a).length = 136 := fun a => by
     simp [Slice.length, Std.Array.val_to_slice]
@@ -454,7 +454,7 @@ theorem tma_encode_wire_spec (spec : codegen.tma.TmaTiledSpec) :
     funext j
     have hlen' : s.val.length = n.val := by simpa [Slice.length] using hlen
     simp [get!, Std.Array.val_to_slice, Std.Array.from_slice, hlen']
-  unfold codegen.tma.TmaTiledSpec.encode_wire
+  unfold rime_ptx.rime_cute.copy.TmaTiledSpec.encode_wire
   dsimp only
   simp only [lift, bind_ok, Array.to_slice_mut]
   step as ⟨s1, hs1_len, hs1_wr, hs1_keep⟩
@@ -462,7 +462,7 @@ theorem tma_encode_wire_spec (spec : codegen.tma.TmaTiledSpec) :
   step as ⟨s3, hs3_len, hs3_wr, hs3_keep⟩
   have hs3_136 : s3.length = (136#usize).val := by rw [hs3_len]; simp [Slice.length, Std.Array.val_to_slice]
   -- loop0: global_dim[0..5] at bytes 8..48
-  unfold codegen.tma.TmaTiledSpec.encode_wire_loop0
+  unfold rime_ptx.rime_cute.copy.TmaTiledSpec.encode_wire_loop0
   apply WP.spec_bind
     (loop.spec_decr_nat
       (fun (st : Array Std.U8 136#usize × Std.Usize) => 5 - st.2.val)
@@ -481,10 +481,10 @@ theorem tma_encode_wire_spec (spec : codegen.tma.TmaTiledSpec) :
       (by
         rintro ⟨arr, i⟩ ⟨hile, h0, h4, hgd⟩
         dsimp only at hile h0 h4 hgd ⊢
-        unfold codegen.tma.TmaTiledSpec.encode_wire_loop0.body
+        unfold rime_ptx.rime_cute.copy.TmaTiledSpec.encode_wire_loop0.body
         split
         · rename_i hlt
-          have hilt : i.val < 5 := by simp [codegen.tma.TMA_MAX_RANK] at hlt; scalar_tac
+          have hilt : i.val < 5 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hlt; scalar_tac
           simp only [lift, bind_ok, Array.to_slice_mut]
           step as ⟨mul8, hmul8⟩
           step as ⟨off, hoff⟩
@@ -510,7 +510,7 @@ theorem tma_encode_wire_spec (spec : codegen.tma.TmaTiledSpec) :
               exact hs'_wr k hk
             · exact (hs'_keep (8 + j * 8 + k) (by rw [hlen136]; omega) (by omega)).trans (hgd j (by omega) k hk)
         · rename_i hge
-          have hi5 : i.val = 5 := by simp [codegen.tma.TMA_MAX_RANK] at hge; scalar_tac
+          have hi5 : i.val = 5 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hge; scalar_tac
           simp only [WP.spec_ok]; exact ⟨h0, h4, fun j hj => hgd j (by omega)⟩)
       ⟨by dsimp only; scalar_tac,
        fun k hk => by
@@ -528,7 +528,7 @@ theorem tma_encode_wire_spec (spec : codegen.tma.TmaTiledSpec) :
        fun j hj => by dsimp only at hj; scalar_tac⟩)
   rintro out3 ⟨h0_3, h4_3, hgd_3⟩
   -- loop1: global_stride_bytes[0..4] at bytes 48..80
-  unfold codegen.tma.TmaTiledSpec.encode_wire_loop1
+  unfold rime_ptx.rime_cute.copy.TmaTiledSpec.encode_wire_loop1
   apply WP.spec_bind
     (loop.spec_decr_nat
       (fun (st : Array Std.U8 136#usize × Std.Usize) => 4 - st.2.val)
@@ -551,12 +551,12 @@ theorem tma_encode_wire_spec (spec : codegen.tma.TmaTiledSpec) :
       (by
         rintro ⟨arr, s⟩ ⟨hsle, h0, h4, hgd, hgs⟩
         dsimp only at hsle h0 h4 hgd hgs ⊢
-        unfold codegen.tma.TmaTiledSpec.encode_wire_loop1.body
-        have hmr1 : (1#usize).val ≤ codegen.tma.TMA_MAX_RANK.val := by simp [codegen.tma.TMA_MAX_RANK]
+        unfold rime_ptx.rime_cute.copy.TmaTiledSpec.encode_wire_loop1.body
+        have hmr1 : (1#usize).val ≤ rime_ptx.rime_cute.copy.TMA_MAX_RANK.val := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK]
         step as ⟨four, hfour⟩
         split
         · rename_i hlt
-          have hslt : s.val < 4 := by simp [codegen.tma.TMA_MAX_RANK] at hfour; scalar_tac
+          have hslt : s.val < 4 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hfour; scalar_tac
           simp only [lift, bind_ok, Array.to_slice_mut]
           step as ⟨mul8, hmul8⟩
           step as ⟨off, hoff⟩
@@ -585,12 +585,12 @@ theorem tma_encode_wire_spec (spec : codegen.tma.TmaTiledSpec) :
               exact hs'_wr k hk
             · exact (hs'_keep (48 + j * 8 + k) (by rw [hlen136]; omega) (by omega)).trans (hgs j (by omega) k hk)
         · rename_i hge
-          have hs4 : s.val = 4 := by simp [codegen.tma.TMA_MAX_RANK] at hfour; scalar_tac
+          have hs4 : s.val = 4 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hfour; scalar_tac
           simp only [WP.spec_ok]; exact ⟨h0, h4, hgd, fun j hj => hgs j (by omega)⟩)
       ⟨by dsimp only; scalar_tac, h0_3, h4_3, hgd_3, fun j hj => by dsimp only at hj; scalar_tac⟩)
   rintro out4 ⟨h0_4, h4_4, hgd_4, hgs_4⟩
   -- loop2: box_dim[0..5] at 80..100 and element_stride[0..5] at 100..120
-  unfold codegen.tma.TmaTiledSpec.encode_wire_loop2
+  unfold rime_ptx.rime_cute.copy.TmaTiledSpec.encode_wire_loop2
   apply WP.spec_bind
     (loop.spec_decr_nat
       (fun (st : Array Std.U8 136#usize × Std.Usize) => 5 - st.2.val)
@@ -621,10 +621,10 @@ theorem tma_encode_wire_spec (spec : codegen.tma.TmaTiledSpec) :
       (by
         rintro ⟨arr, j⟩ ⟨hjle, h0, h4, hgd, hgs, hbd, hes⟩
         dsimp only at hjle h0 h4 hgd hgs hbd hes ⊢
-        unfold codegen.tma.TmaTiledSpec.encode_wire_loop2.body
+        unfold rime_ptx.rime_cute.copy.TmaTiledSpec.encode_wire_loop2.body
         split
         · rename_i hlt
-          have hjlt : j.val < 5 := by simp [codegen.tma.TMA_MAX_RANK] at hlt; scalar_tac
+          have hjlt : j.val < 5 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hlt; scalar_tac
           simp only [lift, bind_ok, Array.to_slice_mut]
           step as ⟨mul4, hmul4⟩
           step as ⟨off1, hoff1⟩
@@ -683,7 +683,7 @@ theorem tma_encode_wire_spec (spec : codegen.tma.TmaTiledSpec) :
               rw [congrFun (hfs _ sa hsa_136) (100 + i * 4 + k)] at ka
               exact ka.trans ((hsa_keep (100 + i * 4 + k) (by rw [hlen136]; omega) (by omega)).trans (hes i (by omega) k hk))
         · rename_i hge
-          have hj5 : j.val = 5 := by simp [codegen.tma.TMA_MAX_RANK] at hge; scalar_tac
+          have hj5 : j.val = 5 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hge; scalar_tac
           simp only [WP.spec_ok]
           exact ⟨h0, h4, hgd, hgs, fun i hi => hbd i (by omega), fun i hi => hes i (by omega)⟩)
       ⟨by dsimp only; scalar_tac, h0_4, h4_4, hgd_4, hgs_4,
@@ -748,24 +748,24 @@ theorem tma_encode_wire_spec (spec : codegen.tma.TmaTiledSpec) :
 frames, and every accepted `TmaTiledSpec` is canonical (`1 ≤ rank ≤ 5` and canonical unused slots). -/
 @[step]
 theorem tma_decode_wire_spec (bytes : Slice Std.U8) :
-    codegen.tma.TmaTiledSpec.decode_wire bytes ⦃ r =>
+    rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire bytes ⦃ r =>
       match r with
       | .Err .UnexpectedEof => bytes.length < 136
       | .Err .TrailingBytes => bytes.length > 136
       | .Err _ => bytes.length = 136
       | .Ok spec => bytes.length = 136 ∧ CanonicalTmaSpec spec ⦄ := by
-  unfold codegen.tma.TmaTiledSpec.decode_wire
+  unfold rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire
   dsimp only
   split
   · rename_i hlt
-    simp only [WP.spec_ok]; simp [codegen.tma.TMA_SPEC_WIRE_BYTES, Slice.len] at hlt; omega
+    simp only [WP.spec_ok]; simp [rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES, Slice.len] at hlt; omega
   · rename_i hge
     split
     · rename_i hgt
-      simp only [WP.spec_ok]; simp [codegen.tma.TMA_SPEC_WIRE_BYTES, Slice.len] at hgt; omega
+      simp only [WP.spec_ok]; simp [rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES, Slice.len] at hgt; omega
     · rename_i hle
       have hlen : bytes.length = 136 := by
-        simp [codegen.tma.TMA_SPEC_WIRE_BYTES, Slice.len] at hge hle; scalar_tac
+        simp [rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES, Slice.len] at hge hle; scalar_tac
       step as ⟨rank, _⟩
       split
       · simp only [WP.spec_ok]; exact hlen
@@ -776,7 +776,7 @@ theorem tma_decode_wire_spec (bytes : Slice Std.U8) :
         · simp only [WP.spec_ok]; exact hlen
         · rename_i hrle
           have hr_bounds : 1 ≤ rank.val ∧ rank.val ≤ 5 := by
-            simp [codegen.tma.TMA_MAX_RANK] at hrle; scalar_tac
+            simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hrle; scalar_tac
           step as ⟨dt_code, _⟩
           step as ⟨odt⟩
           cases odt with
@@ -786,7 +786,7 @@ theorem tma_decode_wire_spec (bytes : Slice Std.U8) :
           | some dt =>
             simp only [bind_ok, core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch]
             -- decode_wire_loop0
-            unfold codegen.tma.TmaTiledSpec.decode_wire_loop0
+            unfold rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire_loop0
             apply WP.spec_bind
               (loop.spec_decr_nat
                 (fun (st : Array Std.U64 5#usize × Std.Usize) => 5 - st.2.val)
@@ -794,16 +794,16 @@ theorem tma_decode_wire_spec (bytes : Slice Std.U8) :
                 (by
                   rintro ⟨gd, i⟩ hile
                   dsimp only at hile ⊢
-                  unfold codegen.tma.TmaTiledSpec.decode_wire_loop0.body
+                  unfold rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire_loop0.body
                   split
                   · rename_i hlt
-                    have hilt : i.val < 5 := by simp [codegen.tma.TMA_MAX_RANK] at hlt; scalar_tac
+                    have hilt : i.val < 5 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hlt; scalar_tac
                     step*
                   · simp only [WP.spec_ok])
                 (by scalar_tac))
             intro gd1 _
             -- decode_wire_loop1
-            unfold codegen.tma.TmaTiledSpec.decode_wire_loop1
+            unfold rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire_loop1
             apply WP.spec_bind
               (loop.spec_decr_nat
                 (fun (st : Array Std.U64 4#usize × Std.Usize) => 4 - st.2.val)
@@ -811,18 +811,18 @@ theorem tma_decode_wire_spec (bytes : Slice Std.U8) :
                 (by
                   rintro ⟨gs, s⟩ hsle
                   dsimp only at hsle ⊢
-                  unfold codegen.tma.TmaTiledSpec.decode_wire_loop1.body
-                  have hmr1 : (1#usize).val ≤ codegen.tma.TMA_MAX_RANK.val := by simp [codegen.tma.TMA_MAX_RANK]
+                  unfold rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire_loop1.body
+                  have hmr1 : (1#usize).val ≤ rime_ptx.rime_cute.copy.TMA_MAX_RANK.val := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK]
                   step as ⟨four, hfour⟩
                   split
                   · rename_i hlt
-                    have hslt : s.val < 4 := by simp [codegen.tma.TMA_MAX_RANK] at hfour; scalar_tac
+                    have hslt : s.val < 4 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hfour; scalar_tac
                     step*
                   · simp only [WP.spec_ok])
                 (by scalar_tac))
             intro gs1 _
             -- decode_wire_loop2
-            unfold codegen.tma.TmaTiledSpec.decode_wire_loop2
+            unfold rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire_loop2
             apply WP.spec_bind
               (loop.spec_decr_nat
                 (fun (st : Array Std.U32 5#usize × Array Std.U32 5#usize × Std.Usize) => 5 - st.2.2.val)
@@ -830,10 +830,10 @@ theorem tma_decode_wire_spec (bytes : Slice Std.U8) :
                 (by
                   rintro ⟨bd, es, j⟩ hjle
                   dsimp only at hjle ⊢
-                  unfold codegen.tma.TmaTiledSpec.decode_wire_loop2.body
+                  unfold rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire_loop2.body
                   split
                   · rename_i hlt
-                    have hjlt : j.val < 5 := by simp [codegen.tma.TMA_MAX_RANK] at hlt; scalar_tac
+                    have hjlt : j.val < 5 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hlt; scalar_tac
                     step*
                   · simp only [WP.spec_ok])
                 (by scalar_tac))
@@ -867,10 +867,10 @@ theorem tma_decode_wire_spec (bytes : Slice Std.U8) :
                   | some oob =>
                     simp only [bind_ok]
                     -- decode_wire_loop3: verifies unused dim/box/element_stride slots = 1
-                    unfold codegen.tma.TmaTiledSpec.decode_wire_loop3
+                    unfold rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire_loop3
                     apply WP.spec_bind
                       (loop.spec_decr_nat
-                        (fun (st : Option codegen.tma.TmaWireError × Std.Usize) => 5 - st.2.val)
+                        (fun (st : Option rime_ptx.rime_cute.copy.TmaWireError × Std.Usize) => 5 - st.2.val)
                         (fun st => rank.val ≤ st.2.val ∧ st.2.val ≤ 5 ∧
                           (∀ e, st.1 = some e → e ≠ .UnexpectedEof ∧ e ≠ .TrailingBytes) ∧
                           (st.1 = none → ∀ d, rank.val ≤ d → d < st.2.val →
@@ -882,7 +882,7 @@ theorem tma_decode_wire_spec (bytes : Slice Std.U8) :
                         (by
                           rintro ⟨err, d⟩ ⟨hge_r, hdle, herr_ne, hinv⟩
                           dsimp only at hge_r hdle herr_ne hinv ⊢
-                          unfold codegen.tma.TmaTiledSpec.decode_wire_loop3.body
+                          unfold rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire_loop3.body
                           cases err with
                           | some e =>
                             simp only [core.option.Option.is_none, Option.isNone_some, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
@@ -891,7 +891,7 @@ theorem tma_decode_wire_spec (bytes : Slice Std.U8) :
                             simp only [core.option.Option.is_none, Option.isNone_none, ↓reduceIte]
                             split
                             · rename_i hlt
-                              have hdlt : d.val < 5 := by simp [codegen.tma.TMA_MAX_RANK] at hlt; scalar_tac
+                              have hdlt : d.val < 5 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hlt; scalar_tac
                               step as ⟨vg, hvg⟩
                               split
                               · simp only [lift, bind_ok]; step as ⟨d1, hd1⟩
@@ -914,16 +914,16 @@ theorem tma_decode_wire_spec (bytes : Slice Std.U8) :
                                       rw [← eg, ← eb, ← ee]; refine ⟨by scalar_tac, by scalar_tac, by scalar_tac⟩
                                     · exact hinv rfl k hk1 (by omega)
                             · rename_i hge
-                              have hd5 : d.val = 5 := by simp [codegen.tma.TMA_MAX_RANK] at hge; scalar_tac
+                              have hd5 : d.val = 5 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hge; scalar_tac
                               simp only [WP.spec_ok]; exact ⟨herr_ne, fun _ k hk1 hk2 => hinv rfl k hk1 (by omega)⟩)
                         ⟨by dsimp only; omega, by dsimp only; omega, (fun _ h => by cases h), fun _ d h1 h2 => by dsimp only at h2; omega⟩)
                     intro err ⟨herr_ne, hloop3⟩
                     step as ⟨su, hsu⟩
                     -- decode_wire_loop4: verifies unused stride slots = 0
-                    unfold codegen.tma.TmaTiledSpec.decode_wire_loop4
+                    unfold rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire_loop4
                     apply WP.spec_bind
                       (loop.spec_decr_nat
-                        (fun (st : Option codegen.tma.TmaWireError × Std.Usize) => 4 - st.2.val)
+                        (fun (st : Option rime_ptx.rime_cute.copy.TmaWireError × Std.Usize) => 4 - st.2.val)
                         (fun st => rank.val - 1 ≤ st.2.val ∧ st.2.val ≤ 4 ∧
                           (∀ e, st.1 = some e → e ≠ .UnexpectedEof ∧ e ≠ .TrailingBytes) ∧
                           (st.1 = none → err = none ∧ ∀ s, rank.val - 1 ≤ s → s < st.2.val →
@@ -935,18 +935,18 @@ theorem tma_decode_wire_spec (bytes : Slice Std.U8) :
                         (by
                           rintro ⟨e2, s⟩ ⟨hge_s, hsle, he2_ne, hinv⟩
                           dsimp only at hge_s hsle he2_ne hinv ⊢
-                          unfold codegen.tma.TmaTiledSpec.decode_wire_loop4.body
+                          unfold rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire_loop4.body
                           cases e2 with
                           | some e =>
                             simp only [core.option.Option.is_none, Option.isNone_some, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
                             exact ⟨he2_ne, fun h => by cases h⟩
                           | none =>
                             simp only [core.option.Option.is_none, Option.isNone_none, ↓reduceIte]
-                            have hmr1 : (1#usize).val ≤ codegen.tma.TMA_MAX_RANK.val := by simp [codegen.tma.TMA_MAX_RANK]
+                            have hmr1 : (1#usize).val ≤ rime_ptx.rime_cute.copy.TMA_MAX_RANK.val := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK]
                             step as ⟨four, hfour⟩
                             split
                             · rename_i hlt
-                              have hslt : s.val < 4 := by simp [codegen.tma.TMA_MAX_RANK] at hfour; scalar_tac
+                              have hslt : s.val < 4 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hfour; scalar_tac
                               step as ⟨vs, hvs⟩
                               split
                               · step as ⟨s2, hs2⟩; simp only [lift, bind_ok]; step as ⟨s1, hs1⟩
@@ -959,7 +959,7 @@ theorem tma_decode_wire_spec (bytes : Slice Std.U8) :
                                   rw [← es]; scalar_tac
                                 · exact (hinv rfl).2 k hk1 (by omega)
                             · rename_i hge
-                              have hs4 : s.val = 4 := by simp [codegen.tma.TMA_MAX_RANK] at hfour; scalar_tac
+                              have hs4 : s.val = 4 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hfour; scalar_tac
                               simp only [WP.spec_ok]
                               exact ⟨he2_ne, fun _ => ⟨(hinv rfl).1, fun k hk1 hk2 => (hinv rfl).2 k hk1 (by omega)⟩⟩)
                         ⟨by dsimp only; omega, by dsimp only; omega, herr_ne, fun h => ⟨h, fun s h1 h2 => by dsimp only at h2; omega⟩⟩)
@@ -976,24 +976,24 @@ theorem tma_decode_wire_spec (bytes : Slice Std.U8) :
 
 /-- Exact wire roundtrip: decoding ANY 136-byte slice matching `encode_wire spec` recovers `spec`
 identically whenever `spec` is canonical (`1 ≤ spec.rank ≤ 5` and canonical unused slots). -/
-theorem tma_decode_wire_of_matches (spec : codegen.tma.TmaTiledSpec) (bytes : Slice Std.U8)
+theorem tma_decode_wire_of_matches (spec : rime_ptx.rime_cute.copy.TmaTiledSpec) (bytes : Slice Std.U8)
     (hcan : CanonicalTmaSpec spec) (hm : TmaWireMatches spec bytes) :
-    codegen.tma.TmaTiledSpec.decode_wire bytes ⦃ r => r = .Ok spec ⦄ := by
+    rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire bytes ⦃ r => r = .Ok spec ⦄ := by
   obtain ⟨hlen, hrank_b, hdt_b, hgd_b, hgs_b, hbd_b, hes_b, hil_b, hswz_b, hl2_b, hoob_b⟩ := hm
   obtain ⟨hr1, hr5, hunused_d, hunused_s⟩ := hcan
-  unfold codegen.tma.TmaTiledSpec.decode_wire
+  unfold rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire
   dsimp only
-  have hnlt : ¬ Slice.len bytes < codegen.tma.TMA_SPEC_WIRE_BYTES := by
-    simp only [Slice.len, codegen.tma.TMA_SPEC_WIRE_BYTES]; scalar_tac
-  have hngt : ¬ Slice.len bytes > codegen.tma.TMA_SPEC_WIRE_BYTES := by
-    simp only [Slice.len, codegen.tma.TMA_SPEC_WIRE_BYTES]; scalar_tac
+  have hnlt : ¬ Slice.len bytes < rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES := by
+    simp only [Slice.len, rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES]; scalar_tac
+  have hngt : ¬ Slice.len bytes > rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES := by
+    simp only [Slice.len, rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES]; scalar_tac
   simp only [hnlt, hngt, ↓reduceIte]
   step with get_u32_le_of_eq bytes 0#usize spec.rank (by scalar_tac) (by simpa using hrank_b) as ⟨r_rank, hr_rank⟩
   subst hr_rank
   have hrnz : ¬ spec.rank = 0#u32 := by intro h; rw [h] at hr1; simp at hr1
-  have hrle : ¬ UScalar.cast .Usize spec.rank > codegen.tma.TMA_MAX_RANK := by
+  have hrle : ¬ UScalar.cast .Usize spec.rank > rime_ptx.rime_cute.copy.TMA_MAX_RANK := by
     have := cast_u32_usize spec.rank
-    simp [codegen.tma.TMA_MAX_RANK]; scalar_tac
+    simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK]; scalar_tac
   simp only [hrnz, lift, bind_ok, hrle, ↓reduceIte]
   step with get_u32_le_of_eq bytes 4#usize (UScalar.cast .U32 (read_discriminant spec.data_type))
     (by scalar_tac) hdt_b as ⟨dt_c, hdt_c⟩
@@ -1001,7 +1001,7 @@ theorem tma_decode_wire_of_matches (spec : codegen.tma.TmaTiledSpec) (bytes : Sl
   rw [data_type_from_code_disc]
   simp only [bind_ok, core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch]
   -- loop0 recovers spec.global_dim
-  unfold codegen.tma.TmaTiledSpec.decode_wire_loop0
+  unfold rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire_loop0
   apply WP.spec_bind
     (loop.spec_decr_nat
       (fun (st : Array Std.U64 5#usize × Std.Usize) => 5 - st.2.val)
@@ -1010,10 +1010,10 @@ theorem tma_decode_wire_of_matches (spec : codegen.tma.TmaTiledSpec) (bytes : Sl
       (by
         rintro ⟨gd, i⟩ ⟨hile, hinv⟩
         dsimp only at hile hinv ⊢
-        unfold codegen.tma.TmaTiledSpec.decode_wire_loop0.body
+        unfold rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire_loop0.body
         split
         · rename_i hlt
-          have hilt : i.val < 5 := by simp [codegen.tma.TMA_MAX_RANK] at hlt; scalar_tac
+          have hilt : i.val < 5 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hlt; scalar_tac
           step as ⟨mul8, hmul8⟩
           step as ⟨off, hoff⟩
           step with get_u64_le_of_eq bytes off (spec.global_dim.val[i.val]!)
@@ -1026,7 +1026,7 @@ theorem tma_decode_wire_of_matches (spec : codegen.tma.TmaTiledSpec) (bytes : Sl
           · subst hji; exact hv
           · exact hinv j (by omega)
         · rename_i hge
-          have hi5 : i.val = 5 := by simp [codegen.tma.TMA_MAX_RANK] at hge; scalar_tac
+          have hi5 : i.val = 5 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hge; scalar_tac
           simp only [WP.spec_ok]
           apply Std.Array.ext
           have hl1 : gd.val.length = 5 := by rw [Std.Array.length_eq]; rfl
@@ -1039,7 +1039,7 @@ theorem tma_decode_wire_of_matches (spec : codegen.tma.TmaTiledSpec) (bytes : Sl
       ⟨by scalar_tac, fun j hj => by dsimp only at hj; scalar_tac⟩)
   intro gd1 hgd1; subst hgd1
   -- loop1 recovers spec.global_stride_bytes
-  unfold codegen.tma.TmaTiledSpec.decode_wire_loop1
+  unfold rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire_loop1
   apply WP.spec_bind
     (loop.spec_decr_nat
       (fun (st : Array Std.U64 4#usize × Std.Usize) => 4 - st.2.val)
@@ -1048,12 +1048,12 @@ theorem tma_decode_wire_of_matches (spec : codegen.tma.TmaTiledSpec) (bytes : Sl
       (by
         rintro ⟨gs, s⟩ ⟨hsle, hinv⟩
         dsimp only at hsle hinv ⊢
-        unfold codegen.tma.TmaTiledSpec.decode_wire_loop1.body
-        have hmr1 : (1#usize).val ≤ codegen.tma.TMA_MAX_RANK.val := by simp [codegen.tma.TMA_MAX_RANK]
+        unfold rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire_loop1.body
+        have hmr1 : (1#usize).val ≤ rime_ptx.rime_cute.copy.TMA_MAX_RANK.val := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK]
         step as ⟨four, hfour⟩
         split
         · rename_i hlt
-          have hslt : s.val < 4 := by simp [codegen.tma.TMA_MAX_RANK] at hfour; scalar_tac
+          have hslt : s.val < 4 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hfour; scalar_tac
           step as ⟨mul8, hmul8⟩
           step as ⟨off, hoff⟩
           step with get_u64_le_of_eq bytes off (spec.global_stride_bytes.val[s.val]!)
@@ -1066,7 +1066,7 @@ theorem tma_decode_wire_of_matches (spec : codegen.tma.TmaTiledSpec) (bytes : Sl
           · subst hjs; exact hv
           · exact hinv j (by omega)
         · rename_i hge
-          have hs4 : s.val = 4 := by simp [codegen.tma.TMA_MAX_RANK] at hfour; scalar_tac
+          have hs4 : s.val = 4 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hfour; scalar_tac
           simp only [WP.spec_ok]
           apply Std.Array.ext
           have hl1 : gs.val.length = 4 := by rw [Std.Array.length_eq]; rfl
@@ -1079,7 +1079,7 @@ theorem tma_decode_wire_of_matches (spec : codegen.tma.TmaTiledSpec) (bytes : Sl
       ⟨by scalar_tac, fun j hj => by dsimp only at hj; scalar_tac⟩)
   intro gs1 hgs1; subst hgs1
   -- loop2 recovers spec.box_dim and spec.element_stride
-  unfold codegen.tma.TmaTiledSpec.decode_wire_loop2
+  unfold rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire_loop2
   apply WP.spec_bind
     (loop.spec_decr_nat
       (fun (st : Array Std.U32 5#usize × Array Std.U32 5#usize × Std.Usize) => 5 - st.2.2.val)
@@ -1090,10 +1090,10 @@ theorem tma_decode_wire_of_matches (spec : codegen.tma.TmaTiledSpec) (bytes : Sl
       (by
         rintro ⟨bd, es, i⟩ ⟨hile, hinv1, hinv2⟩
         dsimp only at hile hinv1 hinv2 ⊢
-        unfold codegen.tma.TmaTiledSpec.decode_wire_loop2.body
+        unfold rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire_loop2.body
         split
         · rename_i hlt
-          have hilt : i.val < 5 := by simp [codegen.tma.TMA_MAX_RANK] at hlt; scalar_tac
+          have hilt : i.val < 5 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hlt; scalar_tac
           step as ⟨mul4, hmul4⟩
           step as ⟨off1, hoff1⟩
           step with get_u32_le_of_eq bytes off1 (spec.box_dim.val[i.val]!)
@@ -1114,7 +1114,7 @@ theorem tma_decode_wire_of_matches (spec : codegen.tma.TmaTiledSpec) (bytes : Sl
             · subst hji; exact hve
             · exact hinv2 j (by omega)
         · rename_i hge
-          have hi5 : i.val = 5 := by simp [codegen.tma.TMA_MAX_RANK] at hge; scalar_tac
+          have hi5 : i.val = 5 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hge; scalar_tac
           simp only [WP.spec_ok]
           constructor
           · apply Std.Array.ext
@@ -1154,20 +1154,20 @@ theorem tma_decode_wire_of_matches (spec : codegen.tma.TmaTiledSpec) (bytes : Sl
   simp only [bind_ok]
   have hrcast : (UScalar.cast .Usize spec.rank).val = spec.rank.val := cast_u32_usize spec.rank
   -- loop3 and loop4 both return `none` because `spec` is canonical
-  unfold codegen.tma.TmaTiledSpec.decode_wire_loop3
+  unfold rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire_loop3
   apply WP.spec_bind
     (loop.spec_decr_nat
-      (fun (st : Option codegen.tma.TmaWireError × Std.Usize) => 5 - st.2.val)
+      (fun (st : Option rime_ptx.rime_cute.copy.TmaWireError × Std.Usize) => 5 - st.2.val)
       (fun st => st.1 = none ∧ spec.rank.val ≤ st.2.val ∧ st.2.val ≤ 5)
       (fun err => err = none) _ _
       (by
         rintro ⟨e, d⟩ ⟨he, hdge, hdle⟩
         dsimp only at he hdge hdle ⊢; subst he
-        unfold codegen.tma.TmaTiledSpec.decode_wire_loop3.body
+        unfold rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire_loop3.body
         simp only [core.option.Option.is_none, Option.isNone_none, ↓reduceIte]
         split
         · rename_i hlt
-          have hdlt : d.val < 5 := by simp [codegen.tma.TMA_MAX_RANK] at hlt; scalar_tac
+          have hdlt : d.val < 5 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hlt; scalar_tac
           obtain ⟨hgd1, hbd1, hes1⟩ := hunused_d d.val hdge hdlt
           step as ⟨vg, hvg⟩
           have hvg1 : vg = 1#u64 := scalar_eq_of_val (by rw [hvg, getElem!_pos spec.global_dim.val d.val (by rw [Std.Array.length_eq]; scalar_tac)] at *; exact hgd1)
@@ -1184,22 +1184,22 @@ theorem tma_decode_wire_of_matches (spec : codegen.tma.TmaTiledSpec) (bytes : Sl
       ⟨rfl, by dsimp only; omega, by dsimp only; omega⟩)
   intro err herr; subst herr
   step as ⟨su, hsu⟩
-  unfold codegen.tma.TmaTiledSpec.decode_wire_loop4
+  unfold rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire_loop4
   apply WP.spec_bind
     (loop.spec_decr_nat
-      (fun (st : Option codegen.tma.TmaWireError × Std.Usize) => 4 - st.2.val)
+      (fun (st : Option rime_ptx.rime_cute.copy.TmaWireError × Std.Usize) => 4 - st.2.val)
       (fun st => st.1 = none ∧ spec.rank.val - 1 ≤ st.2.val ∧ st.2.val ≤ 4)
       (fun err1 => err1 = none) _ _
       (by
         rintro ⟨e, s⟩ ⟨he, hsge, hsle⟩
         dsimp only at he hsge hsle ⊢; subst he
-        unfold codegen.tma.TmaTiledSpec.decode_wire_loop4.body
+        unfold rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire_loop4.body
         simp only [core.option.Option.is_none, Option.isNone_none, ↓reduceIte]
-        have hmr1 : (1#usize).val ≤ codegen.tma.TMA_MAX_RANK.val := by simp [codegen.tma.TMA_MAX_RANK]
+        have hmr1 : (1#usize).val ≤ rime_ptx.rime_cute.copy.TMA_MAX_RANK.val := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK]
         step as ⟨four, hfour⟩
         split
         · rename_i hlt
-          have hslt : s.val < 4 := by simp [codegen.tma.TMA_MAX_RANK] at hfour; scalar_tac
+          have hslt : s.val < 4 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hfour; scalar_tac
           have hgs0 := hunused_s s.val hsge hslt
           step as ⟨vs, hvs⟩
           have hvs0 : vs = 0#u64 := scalar_eq_of_val (by rw [hvs, getElem!_pos spec.global_stride_bytes.val s.val (by rw [Std.Array.length_eq]; scalar_tac)] at *; exact hgs0)
@@ -1213,9 +1213,9 @@ theorem tma_decode_wire_of_matches (spec : codegen.tma.TmaTiledSpec) (bytes : Sl
 
 /-- Top-level `TmaTiledSpec` wire codec roundtrip: for EVERY canonical `TmaTiledSpec`,
 `decode_wire (encode_wire spec) = Ok spec`. -/
-theorem tma_wire_roundtrip (spec : codegen.tma.TmaTiledSpec) (hcan : CanonicalTmaSpec spec) :
-    codegen.tma.TmaTiledSpec.encode_wire spec ⦃ wire =>
-      codegen.tma.TmaTiledSpec.decode_wire (Array.to_slice wire) ⦃ r => r = .Ok spec ⦄ ⦄ := by
+theorem tma_wire_roundtrip (spec : rime_ptx.rime_cute.copy.TmaTiledSpec) (hcan : CanonicalTmaSpec spec) :
+    rime_ptx.rime_cute.copy.TmaTiledSpec.encode_wire spec ⦃ wire =>
+      rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire (Array.to_slice wire) ⦃ r => r = .Ok spec ⦄ ⦄ := by
   step with tma_encode_wire_spec spec as ⟨wire, hwire⟩
   exact tma_decode_wire_of_matches spec (Array.to_slice wire) hcan hwire
 
@@ -1391,13 +1391,13 @@ theorem encode_param_bindings_spec (bindings : Slice codegen.tma.KernelParamBind
                   dsimp only at hkle hool ⊢
                   unfold codegen.tma.encode_one_param_binding_loop0.body
                   split
-                  · have hklt : k.val < 136 := by simp [codegen.tma.TMA_SPEC_WIRE_BYTES] at *; scalar_tac
+                  · have hklt : k.val < 136 := by simp [rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES] at *; scalar_tac
                     step as ⟨x, _⟩
                     step as ⟨oo1, hoo1⟩
                     step as ⟨k1, hk1⟩
                     have hool' : oo.val.length = out.length + 2 + k.val := by simpa [alloc.vec.Vec.length] using hool
                     exact ⟨by omega, by simp [alloc.vec.Vec.length, hoo1, hool']; omega, by omega⟩
-                  · have hk136 : k.val = 136 := by simp [codegen.tma.TMA_SPEC_WIRE_BYTES] at *; scalar_tac
+                  · have hk136 : k.val = 136 := by simp [rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES] at *; scalar_tac
                     simp only [WP.spec_ok]; omega
                 · exact ⟨by scalar_tac, by dsimp only; simp [alloc.vec.Vec.length, ho2, ho1]⟩
               | TmaOutput idx spec =>
@@ -1413,13 +1413,13 @@ theorem encode_param_bindings_spec (bindings : Slice codegen.tma.KernelParamBind
                   dsimp only at hkle hool ⊢
                   unfold codegen.tma.encode_one_param_binding_loop1.body
                   split
-                  · have hklt : k.val < 136 := by simp [codegen.tma.TMA_SPEC_WIRE_BYTES] at *; scalar_tac
+                  · have hklt : k.val < 136 := by simp [rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES] at *; scalar_tac
                     step as ⟨x, _⟩
                     step as ⟨oo1, hoo1⟩
                     step as ⟨k1, hk1⟩
                     have hool' : oo.val.length = out.length + 2 + k.val := by simpa [alloc.vec.Vec.length] using hool
                     exact ⟨by omega, by simp [alloc.vec.Vec.length, hoo1, hool']; omega, by omega⟩
-                  · have hk136 : k.val = 136 := by simp [codegen.tma.TMA_SPEC_WIRE_BYTES] at *; scalar_tac
+                  · have hk136 : k.val = 136 := by simp [rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES] at *; scalar_tac
                     simp only [WP.spec_ok]; omega
                 · exact ⟨by scalar_tac, by dsimp only; simp [alloc.vec.Vec.length, ho2, ho1]⟩
             step with hone as ⟨out1, hout1⟩
@@ -1466,7 +1466,7 @@ theorem decode_one_param_binding_spec (bytes : Slice Std.U8) (pos : Std.Usize) :
         have hp_lt' : p.val < bytes.length := by simp [Slice.len] at hp_lt; omega
         step as ⟨i2, _⟩; step as ⟨i3, hi3⟩
         simp only [bindingWireLen]; omega
-    · simp only [codegen.tma.TMA_SPEC_WIRE_BYTES, lift, bind_ok]
+    · simp only [rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES, lift, bind_ok]
       step as ⟨sz, hsz⟩
       cases ho : Usize.checked_add p sz with
       | none => dsimp only; simp only [WP.spec_ok]
@@ -1489,7 +1489,7 @@ theorem decode_one_param_binding_spec (bytes : Slice Std.U8) (pos : Std.Usize) :
           | Ok spec =>
             simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
             split <;> simp only [WP.spec_ok, bindingWireLen] <;> omega
-    · simp only [codegen.tma.TMA_SPEC_WIRE_BYTES, lift, bind_ok]
+    · simp only [rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES, lift, bind_ok]
       step as ⟨sz, hsz⟩
       cases ho : Usize.checked_add p sz with
       | none => dsimp only; simp only [WP.spec_ok]
@@ -1597,7 +1597,7 @@ theorem decode_param_bindings_spec (bytes : Slice Std.U8) :
     apply WP.spec_bind
       (loop.spec_decr_nat
         (fun (st : Std.Usize × alloc.vec.Vec codegen.tma.KernelParamBinding ×
-            Option codegen.tma.TmaWireError × Std.Usize) =>
+            Option rime_ptx.rime_cute.copy.TmaWireError × Std.Usize) =>
           (UScalar.cast .Usize cnt16).val - st.2.2.2.val)
         (fun st => st.2.2.2.val ≤ (UScalar.cast .Usize cnt16).val ∧
           st.2.1.length ≤ st.2.2.2.val ∧
@@ -1904,7 +1904,7 @@ private theorem encode_one_param_binding_exact
             simp only [alloc.vec.Vec.length, hval, List.length_append, List.length_cons,
               List.length_nil, List.length_take, Std.Array.length_eq, h136]; omega
           split
-          · have hklt : k.val < 136 := by simp [codegen.tma.TMA_SPEC_WIRE_BYTES] at *; scalar_tac
+          · have hklt : k.val < 136 := by simp [rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES] at *; scalar_tac
             have hool_fit : oo.length + 1 ≤ Usize.max := by omega
             have hk_fit : k.val + 1 ≤ Usize.max := by
               have : 136 ≤ Usize.max := le_trans (by rw [U32.max_eq]; decide) u32_le_usize
@@ -1918,7 +1918,7 @@ private theorem encode_one_param_binding_exact
               have hlen : k.val < wire.val.length := by rw [Std.Array.length_eq, h136]; omega
               rw [List.take_succ_eq_append_getElem hlen]; congr 2; exact hx.symm
             rw [htk]; simp [List.append_assoc]
-          · have hk136 : k.val = 136 := by simp [codegen.tma.TMA_SPEC_WIRE_BYTES] at *; scalar_tac
+          · have hk136 : k.val = 136 := by simp [rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES] at *; scalar_tac
             simp only [WP.spec_ok]
             rw [hval, hk136, show wire.val.take 136 = wire.val by
               rw [List.take_of_length_le (by rw [Std.Array.length_eq, h136])]]
@@ -1948,7 +1948,7 @@ private theorem encode_one_param_binding_exact
             simp only [alloc.vec.Vec.length, hval, List.length_append, List.length_cons,
               List.length_nil, List.length_take, Std.Array.length_eq, h136]; omega
           split
-          · have hklt : k.val < 136 := by simp [codegen.tma.TMA_SPEC_WIRE_BYTES] at *; scalar_tac
+          · have hklt : k.val < 136 := by simp [rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES] at *; scalar_tac
             have hool_fit : oo.length + 1 ≤ Usize.max := by omega
             have hk_fit : k.val + 1 ≤ Usize.max := by
               have : 136 ≤ Usize.max := le_trans (by rw [U32.max_eq]; decide) u32_le_usize
@@ -1962,7 +1962,7 @@ private theorem encode_one_param_binding_exact
               have hlen : k.val < wire.val.length := by rw [Std.Array.length_eq, h136]; omega
               rw [List.take_succ_eq_append_getElem hlen]; congr 2; exact hx.symm
             rw [htk]; simp [List.append_assoc]
-          · have hk136 : k.val = 136 := by simp [codegen.tma.TMA_SPEC_WIRE_BYTES] at *; scalar_tac
+          · have hk136 : k.val = 136 := by simp [rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES] at *; scalar_tac
             simp only [WP.spec_ok]
             rw [hval, hk136, show wire.val.take 136 = wire.val by
               rw [List.take_of_length_le (by rw [Std.Array.length_eq, h136])]]
@@ -2061,7 +2061,7 @@ private theorem decode_one_param_binding_exact
     rw [htag2]; split <;> try (first | contradiction | (exfalso; scalar_tac))
     have hsz_fit : 1 + 136 ≤ Usize.max :=
       le_trans (by decide) (le_trans (by rw [U32.max_eq]; decide : 137 ≤ U32.max) u32_le_usize)
-    simp only [codegen.tma.TMA_SPEC_WIRE_BYTES, lift, bind_ok]
+    simp only [rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES, lift, bind_ok]
     step as ⟨sz, hsz⟩
     obtain ⟨end_u, ho, hend0⟩ := usize_checked_add_of_le (a := p) (b := sz) (by
       simp [bindingWireLen] at hpos_add; scalar_tac)
@@ -2104,7 +2104,7 @@ private theorem decode_one_param_binding_exact
     rw [htag3]; split <;> try (first | contradiction | (exfalso; scalar_tac))
     have hsz_fit : 1 + 136 ≤ Usize.max :=
       le_trans (by decide) (le_trans (by rw [U32.max_eq]; decide : 137 ≤ U32.max) u32_le_usize)
-    simp only [codegen.tma.TMA_SPEC_WIRE_BYTES, lift, bind_ok]
+    simp only [rime_ptx.rime_cute.copy.TMA_SPEC_WIRE_BYTES, lift, bind_ok]
     step as ⟨sz, hsz⟩
     obtain ⟨end_u, ho, hend0⟩ := usize_checked_add_of_le (a := p) (b := sz) (by
       simp [bindingWireLen] at hpos_add; scalar_tac)
@@ -2355,7 +2355,7 @@ theorem param_bindings_wire_roundtrip (bindings : Slice codegen.tma.KernelParamB
   apply WP.spec_bind
     (loop.spec_decr_nat
       (fun (st : Std.Usize × alloc.vec.Vec codegen.tma.KernelParamBinding ×
-          Option codegen.tma.TmaWireError × Std.Usize) =>
+          Option rime_ptx.rime_cute.copy.TmaWireError × Std.Usize) =>
         bindings.length - st.2.2.2.val)
       (fun st => st.2.2.2.val ≤ bindings.length ∧
         st.2.2.1 = none ∧
@@ -2481,7 +2481,7 @@ theorem decode_param_bindings_rejects_invalid_first_tag (bytes : Slice Std.U8)
   apply WP.spec_bind
     (loop.spec_decr_nat
       (fun (st : Std.Usize × alloc.vec.Vec codegen.tma.KernelParamBinding ×
-          Option codegen.tma.TmaWireError × Std.Usize) =>
+          Option rime_ptx.rime_cute.copy.TmaWireError × Std.Usize) =>
         (UScalar.cast .Usize cnt16).val - st.2.2.2.val)
       (fun st => st.2.2.2.val ≤ (UScalar.cast .Usize cnt16).val ∧
         ((st.2.2.2.val = 0 ∧ st.1.val = 2 ∧ st.2.2.1 = none) ∨
@@ -2507,7 +2507,7 @@ theorem decode_param_bindings_rejects_invalid_first_tag (bytes : Slice Std.U8)
       ⟨Nat.zero_le _, Or.inl ⟨rfl, rfl, rfl⟩⟩)
   rintro ⟨pos, out, err⟩ herr
   subst herr
-  show (ok (core.result.Result.Err (codegen.tma.TmaWireError.UnknownBindingTag bytes.val[2]!))) ⦃ _ ⦄
+  show (ok (core.result.Result.Err (rime_ptx.rime_cute.copy.TmaWireError.UnknownBindingTag bytes.val[2]!))) ⦃ _ ⦄
   simp only [WP.spec_ok]
 
 private theorem target_supports_tma_eq_ok (target : rime_ptx.rime_facts.TargetSm) :
@@ -2519,25 +2519,25 @@ private theorem target_supports_tma_eq_ok (target : rime_ptx.rime_facts.TargetSm
   cases target <;> simp [codegen.tma.target_is_blackwell_tma,
     rime_ptx.rime_facts.TargetSm.compute_capability, WP.spec_ok]
 
-@[step] private theorem dt_requires_blackwell_spec (dt : codegen.tma.TmaDataType) :
-    codegen.tma.TmaDataType.requires_blackwell dt ⦃ _ => True ⦄ := by
-  cases dt <;> simp [codegen.tma.TmaDataType.requires_blackwell, WP.spec_ok]
+@[step] private theorem dt_requires_blackwell_spec (dt : rime_ptx.rime_cute.copy.TmaDataType) :
+    rime_ptx.rime_cute.copy.TmaDataType.requires_blackwell dt ⦃ _ => True ⦄ := by
+  cases dt <;> simp [rime_ptx.rime_cute.copy.TmaDataType.requires_blackwell, WP.spec_ok]
 
-@[step] private theorem swz_requires_blackwell_spec (swz : codegen.tma.TmaSwizzle) :
-    codegen.tma.TmaSwizzle.requires_blackwell swz ⦃ _ => True ⦄ := by
-  cases swz <;> simp [codegen.tma.TmaSwizzle.requires_blackwell, WP.spec_ok]
+@[step] private theorem swz_requires_blackwell_spec (swz : rime_ptx.rime_cute.swizzle.TmaSwizzle) :
+    rime_ptx.rime_cute.swizzle.TmaSwizzle.requires_blackwell swz ⦃ _ => True ⦄ := by
+  cases swz <;> simp [rime_ptx.rime_cute.swizzle.TmaSwizzle.requires_blackwell, WP.spec_ok]
 
-@[step] private theorem dt_is_float_nan_spec (dt : codegen.tma.TmaDataType) :
-    codegen.tma.TmaDataType.is_float_for_nan_oob dt ⦃ _ => True ⦄ := by
-  cases dt <;> simp [codegen.tma.TmaDataType.is_float_for_nan_oob, WP.spec_ok]
+@[step] private theorem dt_is_float_nan_spec (dt : rime_ptx.rime_cute.copy.TmaDataType) :
+    rime_ptx.rime_cute.copy.TmaDataType.is_float_for_nan_oob dt ⦃ _ => True ⦄ := by
+  cases dt <;> simp [rime_ptx.rime_cute.copy.TmaDataType.is_float_for_nan_oob, WP.spec_ok]
 
 /-- Required TMA global pointer, stride, and inner-box alignment in bytes (`32` for `B32`, `16` otherwise). -/
-def reqAlignOf : codegen.tma.TmaInterleave → ℕ
+def reqAlignOf : rime_ptx.rime_cute.copy.TmaInterleave → ℕ
   | .B32 => 32
   | _ => 16
 
 /-- Byte width of one fixed-size TMA element (`none` for 16-element sub-byte packed formats). -/
-def elemBytesOf : codegen.tma.TmaDataType → Option ℕ
+def elemBytesOf : rime_ptx.rime_cute.copy.TmaDataType → Option ℕ
   | .Uint8 => some 1
   | .Uint16 | .Float16 | .BFloat16 => some 2
   | .Uint32 | .Int32 | .Float32 | .Float32Ftz | .TFloat32 | .TFloat32Ftz => some 4
@@ -2545,7 +2545,7 @@ def elemBytesOf : codegen.tma.TmaDataType → Option ℕ
   | .U4x16Align8B | .U4x16Align16B | .U6x16Align16B => none
 
 /-- Exact inner-dimension box byte width for `(dt, box0)` matching `TmaDataType::inner_box_bytes`. -/
-def innerBoxBytes (dt : codegen.tma.TmaDataType) (box0 : Std.U32) : Option ℕ :=
+def innerBoxBytes (dt : rime_ptx.rime_cute.copy.TmaDataType) (box0 : Std.U32) : Option ℕ :=
   match elemBytesOf dt with
   | some eb => some (box0.val * eb)
   | none =>
@@ -2553,34 +2553,34 @@ def innerBoxBytes (dt : codegen.tma.TmaDataType) (box0 : Std.U32) : Option ℕ :
     else some ((box0.val / 16) * (match dt with | .U4x16Align8B => 8 | _ => 16))
 
 /-- Maximum legal inner-dimension box byte width under `swz` when `interleave == None`. -/
-def maxInnerBoxBytes : codegen.tma.TmaSwizzle → Option ℕ
+def maxInnerBoxBytes : rime_ptx.rime_cute.swizzle.TmaSwizzle → Option ℕ
   | .None => none
   | .B32 => some 32
   | .B64 => some 64
   | _ => some 128
 
-@[step] private theorem il_req_align_spec (il : codegen.tma.TmaInterleave) :
-    codegen.tma.TmaInterleave.required_addr_alignment il ⦃ a => a.val = reqAlignOf il ⦄ := by
-  cases il <;> simp [codegen.tma.TmaInterleave.required_addr_alignment, reqAlignOf, WP.spec_ok]
+@[step] private theorem il_req_align_spec (il : rime_ptx.rime_cute.copy.TmaInterleave) :
+    rime_ptx.rime_cute.copy.TmaInterleave.required_addr_alignment il ⦃ a => a.val = reqAlignOf il ⦄ := by
+  cases il <;> simp [rime_ptx.rime_cute.copy.TmaInterleave.required_addr_alignment, reqAlignOf, WP.spec_ok]
 
-@[step] private theorem oob_eq_spec (a b : codegen.tma.TmaOobFill) :
-    codegen.tma.TmaOobFill.Insts.CoreCmpPartialEqTmaOobFill.eq a b ⦃ _ => True ⦄ := by
-  cases a <;> cases b <;> simp [codegen.tma.TmaOobFill.Insts.CoreCmpPartialEqTmaOobFill.eq, WP.spec_ok]
+@[step] private theorem oob_eq_spec (a b : rime_ptx.rime_cute.copy.TmaOobFill) :
+    rime_ptx.rime_cute.copy.TmaOobFill.Insts.CoreCmpPartialEqTmaOobFill.eq a b ⦃ _ => True ⦄ := by
+  cases a <;> cases b <;> simp [rime_ptx.rime_cute.copy.TmaOobFill.Insts.CoreCmpPartialEqTmaOobFill.eq, WP.spec_ok]
 
-@[step] private theorem il_eq_spec (a b : codegen.tma.TmaInterleave) :
-    codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq a b ⦃ res => res = true ↔ a = b ⦄ := by
-  cases a <;> cases b <;> simp [codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq,
-    codegen.tma.TmaInterleave.read_discriminant, WP.spec_ok]
+@[step] private theorem il_eq_spec (a b : rime_ptx.rime_cute.copy.TmaInterleave) :
+    rime_ptx.rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq a b ⦃ res => res = true ↔ a = b ⦄ := by
+  cases a <;> cases b <;> simp [rime_ptx.rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq,
+    rime_ptx.rime_cute.copy.TmaInterleave.read_discriminant, WP.spec_ok]
 
-@[step] private theorem il_ne_spec (a b : codegen.tma.TmaInterleave) :
-    core.cmp.PartialEq.ne.trait_default codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave a b ⦃ _ => True ⦄ := by
+@[step] private theorem il_ne_spec (a b : rime_ptx.rime_cute.copy.TmaInterleave) :
+    core.cmp.PartialEq.ne.trait_default rime_ptx.rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave a b ⦃ _ => True ⦄ := by
   cases a <;> cases b <;> simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
-    codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq, WP.spec_ok]
+    rime_ptx.rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq, WP.spec_ok]
 
-@[step] private theorem swz_ne_spec (a b : codegen.tma.TmaSwizzle) :
-    core.cmp.PartialEq.ne.trait_default codegen.tma.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle a b ⦃ _ => True ⦄ := by
+@[step] private theorem swz_ne_spec (a b : rime_ptx.rime_cute.swizzle.TmaSwizzle) :
+    core.cmp.PartialEq.ne.trait_default rime_ptx.rime_cute.swizzle.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle a b ⦃ _ => True ⦄ := by
   cases a <;> cases b <;> simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
-    codegen.tma.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle.eq, WP.spec_ok]
+    rime_ptx.rime_cute.swizzle.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle.eq, WP.spec_ok]
 
 private theorem u64_checked_mul_some_tma {a b r : U64} (h : U64.checked_mul a b = some r) :
     r.val = a.val * b.val := by
@@ -2588,15 +2588,15 @@ private theorem u64_checked_mul_some_tma {a b r : U64} (h : U64.checked_mul a b 
   rw [h] at hs
   exact hs.2.1
 
-@[step] private theorem inner_box_bytes_spec (dt : codegen.tma.TmaDataType) (box0 : U32) :
-    codegen.tma.TmaDataType.inner_box_bytes dt box0 ⦃ r =>
+@[step] private theorem inner_box_bytes_spec (dt : rime_ptx.rime_cute.copy.TmaDataType) (box0 : U32) :
+    rime_ptx.rime_cute.copy.TmaDataType.inner_box_bytes dt box0 ⦃ r =>
       match r with
       | .Err _ => True
       | .Ok val => innerBoxBytes dt box0 = some val.val ⦄ := by
-  unfold codegen.tma.TmaDataType.inner_box_bytes codegen.tma.TmaDataType.inner_extent_bytes
+  unfold rime_ptx.rime_cute.copy.TmaDataType.inner_box_bytes rime_ptx.rime_cute.copy.TmaDataType.inner_extent_bytes
   have hcast : (UScalar.cast .U64 box0).val = box0.val := by scalar_tac
   cases dt <;>
-    simp only [codegen.tma.TmaDataType.element_bytes, bind_ok, lift, innerBoxBytes, elemBytesOf]
+    simp only [rime_ptx.rime_cute.copy.TmaDataType.element_bytes, bind_ok, lift, innerBoxBytes, elemBytesOf]
   · cases hm : U64.checked_mul (UScalar.cast .U64 box0) 1#u64 with
     | none => simp [WP.spec_ok]
     | some b => simp only [WP.spec_ok]; rw [u64_checked_mul_some_tma hm, hcast]; simp
@@ -2691,10 +2691,10 @@ private theorem u64_checked_mul_some_tma {a b r : U64} (h : U64.checked_mul a b 
           simp only [hcond, ↓reduceIte]
           rw [u64_checked_mul_some_tma hm, hgroups, hcast]; rfl
 
-@[step] private theorem max_inner_box_bytes_spec (swz : codegen.tma.TmaSwizzle) :
-    codegen.tma.TmaSwizzle.max_inner_box_bytes swz ⦃ r =>
+@[step] private theorem max_inner_box_bytes_spec (swz : rime_ptx.rime_cute.swizzle.TmaSwizzle) :
+    rime_ptx.rime_cute.swizzle.TmaSwizzle.max_inner_box_bytes swz ⦃ r =>
       Option.map UScalar.val r = maxInnerBoxBytes swz ⦄ := by
-  cases swz <;> simp [codegen.tma.TmaSwizzle.max_inner_box_bytes, maxInnerBoxBytes, WP.spec_ok]
+  cases swz <;> simp [rime_ptx.rime_cute.swizzle.TmaSwizzle.max_inner_box_bytes, maxInnerBoxBytes, WP.spec_ok]
 
 set_option maxHeartbeats 400000 in
 /-- `validate_tma_tiled_spec` never panics on ANY `(spec, target, global_addr)`, and every
@@ -2702,7 +2702,7 @@ accepted descriptor satisfies TMA target support, non-zero aligned global addres
 unused slots, active dim/box/stride bounds with `req_align` stride alignment, and aligned
 swizzle-bounded inner box bytes. -/
 theorem validate_tma_tiled_spec_sound
-    (spec : codegen.tma.TmaTiledSpec)
+    (spec : rime_ptx.rime_cute.copy.TmaTiledSpec)
     (target : rime_ptx.rime_facts.TargetSm)
     (global_addr : Option Std.U64) :
     codegen.tma.validate_tma_tiled_spec spec target global_addr ⦃ r =>
@@ -2745,62 +2745,62 @@ theorem validate_tma_tiled_spec_sound
     cases btma
     · simp [WP.spec_ok]
     · simp only [↓reduceIte]
-      let addr_tail : Result (core.result.Result Std.U64 codegen.tma.TmaSpecError) := do
-        let req_align ← codegen.tma.TmaInterleave.required_addr_alignment spec.interleave
+      let addr_tail : Result (core.result.Result Std.U64 rime_ptx.rime_cute.copy.TmaSpecError) := do
+        let req_align ← rime_ptx.rime_cute.copy.TmaInterleave.required_addr_alignment spec.interleave
         match global_addr with
         | none => ok (core.result.Result.Ok req_align)
         | some addr =>
           if addr = 0#u64 then
-            ok (core.result.Result.Err (codegen.tma.TmaSpecError.GlobalAddressMisaligned req_align))
+            ok (core.result.Result.Err (rime_ptx.rime_cute.copy.TmaSpecError.GlobalAddressMisaligned req_align))
           else do
             let b10 ← core.num.U64.is_multiple_of addr req_align
             if b10 = true then ok (core.result.Result.Ok req_align)
-            else ok (core.result.Result.Err (codegen.tma.TmaSpecError.GlobalAddressMisaligned req_align))
-      let bw_dim_tail (b1 : Bool) : Result (core.result.Result Std.U64 codegen.tma.TmaSpecError) :=
+            else ok (core.result.Result.Err (rime_ptx.rime_cute.copy.TmaSpecError.GlobalAddressMisaligned req_align))
+      let bw_dim_tail (b1 : Bool) : Result (core.result.Result Std.U64 rime_ptx.rime_cute.copy.TmaSpecError) :=
         if b1 = true then do
           let i1 ← Array.index_usize spec.global_dim 0#usize
           if i1 = 0#u64 then
-            ok (core.result.Result.Err (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32 i1))
+            ok (core.result.Result.Err (rime_ptx.rime_cute.copy.TmaSpecError.GlobalDimOutOfRange 0#u32 i1))
           else do
             let b9 ← core.num.U64.is_multiple_of i1 16#u64
             if b9 = true then addr_tail
-            else ok (core.result.Result.Err (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32 i1))
+            else ok (core.result.Result.Err (rime_ptx.rime_cute.copy.TmaSpecError.GlobalDimOutOfRange 0#u32 i1))
         else addr_tail
-      let bw_il_tail (b1 : Bool) : Result (core.result.Result Std.U64 codegen.tma.TmaSpecError) :=
+      let bw_il_tail (b1 : Bool) : Result (core.result.Result Std.U64 rime_ptx.rime_cute.copy.TmaSpecError) :=
         if b1 = true then do
           let b8 ← core.cmp.PartialEq.ne.trait_default
-            codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-            spec.interleave codegen.tma.TmaInterleave.None
+            rime_ptx.rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
+            spec.interleave rime_ptx.rime_cute.copy.TmaInterleave.None
           if b8 = true then
-            ok (core.result.Result.Err (codegen.tma.TmaSpecError.InnerBoxBytesInvalid 0#u64))
+            ok (core.result.Result.Err (rime_ptx.rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid 0#u64))
           else bw_dim_tail b1
         else bw_dim_tail b1
-      let il_tail (b1 : Bool) : Result (core.result.Result Std.U64 codegen.tma.TmaSpecError) := do
-        let b6 ← codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
-          spec.interleave codegen.tma.TmaInterleave.B32
+      let il_tail (b1 : Bool) : Result (core.result.Result Std.U64 rime_ptx.rime_cute.copy.TmaSpecError) := do
+        let b6 ← rime_ptx.rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
+          spec.interleave rime_ptx.rime_cute.copy.TmaInterleave.B32
         if b6 = true then do
           let b7 ← core.cmp.PartialEq.ne.trait_default
-            codegen.tma.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle
-            spec.swizzle codegen.tma.TmaSwizzle.B32
+            rime_ptx.rime_cute.swizzle.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle
+            spec.swizzle rime_ptx.rime_cute.swizzle.TmaSwizzle.B32
           if b7 = true then
-            ok (core.result.Result.Err codegen.tma.TmaSpecError.InterleaveB32RequiresSwizzleB32)
+            ok (core.result.Result.Err rime_ptx.rime_cute.copy.TmaSpecError.InterleaveB32RequiresSwizzleB32)
           else bw_il_tail b1
         else bw_il_tail b1
-      let oob_tail (b1 : Bool) : Result (core.result.Result Std.U64 codegen.tma.TmaSpecError) := do
-        let b4 ← codegen.tma.TmaOobFill.Insts.CoreCmpPartialEqTmaOobFill.eq
-          spec.oob_fill codegen.tma.TmaOobFill.NanRequestZeroFma
+      let oob_tail (b1 : Bool) : Result (core.result.Result Std.U64 rime_ptx.rime_cute.copy.TmaSpecError) := do
+        let b4 ← rime_ptx.rime_cute.copy.TmaOobFill.Insts.CoreCmpPartialEqTmaOobFill.eq
+          spec.oob_fill rime_ptx.rime_cute.copy.TmaOobFill.NanRequestZeroFma
         if b4 = true then do
-          let b5 ← codegen.tma.TmaDataType.is_float_for_nan_oob spec.data_type
+          let b5 ← rime_ptx.rime_cute.copy.TmaDataType.is_float_for_nan_oob spec.data_type
           if b5 = true then il_tail b1
-          else ok (core.result.Result.Err codegen.tma.TmaSpecError.NanOobRequiresFloatType)
+          else ok (core.result.Result.Err rime_ptx.rime_cute.copy.TmaSpecError.NanOobRequiresFloatType)
         else il_tail b1
-      let rank_tail (b1 : Bool) : Result (core.result.Result Std.U64 codegen.tma.TmaSpecError) :=
+      let rank_tail (b1 : Bool) : Result (core.result.Result Std.U64 rime_ptx.rime_cute.copy.TmaSpecError) :=
         if spec.rank = 0#u32 then
-          ok (core.result.Result.Err (codegen.tma.TmaSpecError.InvalidRank spec.rank))
+          ok (core.result.Result.Err (rime_ptx.rime_cute.copy.TmaSpecError.InvalidRank spec.rank))
         else do
           let i ← lift (UScalar.cast .Usize spec.rank)
-          if i > codegen.tma.TMA_MAX_RANK then
-            ok (core.result.Result.Err (codegen.tma.TmaSpecError.InvalidRank spec.rank))
+          if i > rime_ptx.rime_cute.copy.TMA_MAX_RANK then
+            ok (core.result.Result.Err (rime_ptx.rime_cute.copy.TmaSpecError.InvalidRank spec.rank))
           else oob_tail b1
       have hrank_tail : ∀ b1, rank_tail b1 ⦃ rh =>
           match rh with
@@ -2821,7 +2821,7 @@ theorem validate_tma_tiled_spec_sound
           · simp only [WP.spec_ok]
           · rename_i hgt
             have hr1 : 1 ≤ spec.rank.val := by scalar_tac
-            have hr5 : spec.rank.val ≤ 5 := by simp [codegen.tma.TMA_MAX_RANK] at hgt; scalar_tac
+            have hr5 : spec.rank.val ≤ 5 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hgt; scalar_tac
             have haddr : addr_tail ⦃ rh =>
                 match rh with
                 | .Err _ => True
@@ -2955,7 +2955,7 @@ theorem validate_tma_tiled_spec_sound
       unfold codegen.tma.validate_tma_dims codegen.tma.validate_tma_dims_loop0
       apply WP.spec_bind
         (loop.spec_decr_nat
-          (fun (st : Option codegen.tma.TmaSpecError × Std.Usize) => spec.rank.val - st.2.val)
+          (fun (st : Option rime_ptx.rime_cute.copy.TmaSpecError × Std.Usize) => spec.rank.val - st.2.val)
           (fun st => st.2.val ≤ spec.rank.val ∧
             (st.1 = none → ∀ d < st.2.val,
               1 ≤ (spec.global_dim.val[d]!).val ∧ (spec.global_dim.val[d]!).val ≤ 2 ^ 32 ∧
@@ -2986,25 +2986,25 @@ theorem validate_tma_tiled_spec_sound
                 have herr1 :
                     (if gdim = 0#u64 then do
                       let i ← lift (UScalar.cast .U32 d)
-                      ok (some (codegen.tma.TmaSpecError.GlobalDimOutOfRange i gdim))
+                      ok (some (rime_ptx.rime_cute.copy.TmaSpecError.GlobalDimOutOfRange i gdim))
                     else do
                       let i ← codegen.tma.TMA_MAX_GLOBAL_DIM
                       if gdim > i then do
                         let i1 ← lift (UScalar.cast .U32 d)
-                        ok (some (codegen.tma.TmaSpecError.GlobalDimOutOfRange i1 gdim))
+                        ok (some (rime_ptx.rime_cute.copy.TmaSpecError.GlobalDimOutOfRange i1 gdim))
                       else if bdim = 0#u32 then do
                         let i1 ← lift (UScalar.cast .U32 d)
-                        ok (some (codegen.tma.TmaSpecError.BoxDimOutOfRange i1 bdim))
+                        ok (some (rime_ptx.rime_cute.copy.TmaSpecError.BoxDimOutOfRange i1 bdim))
                       else if bdim > codegen.tma.TMA_MAX_BOX_DIM then do
                         let i1 ← lift (UScalar.cast .U32 d)
-                        ok (some (codegen.tma.TmaSpecError.BoxDimOutOfRange i1 bdim))
+                        ok (some (rime_ptx.rime_cute.copy.TmaSpecError.BoxDimOutOfRange i1 bdim))
                       else if est = 0#u32 then do
                         let i1 ← lift (UScalar.cast .U32 d)
-                        ok (some (codegen.tma.TmaSpecError.ElementStrideOutOfRange i1 est))
+                        ok (some (rime_ptx.rime_cute.copy.TmaSpecError.ElementStrideOutOfRange i1 est))
                       else if est > codegen.tma.TMA_MAX_ELEMENT_STRIDE then do
                         let i1 ← lift (UScalar.cast .U32 d)
-                        ok (some (codegen.tma.TmaSpecError.ElementStrideOutOfRange i1 est))
-                      else ok (none : Option codegen.tma.TmaSpecError)) ⦃ err_out =>
+                        ok (some (rime_ptx.rime_cute.copy.TmaSpecError.ElementStrideOutOfRange i1 est))
+                      else ok (none : Option rime_ptx.rime_cute.copy.TmaSpecError)) ⦃ err_out =>
                     err_out = none →
                       1 ≤ gdim.val ∧ gdim.val ≤ 2 ^ 32 ∧
                       1 ≤ bdim.val ∧ bdim.val ≤ 256 ∧
@@ -3059,7 +3059,7 @@ theorem validate_tma_tiled_spec_sound
       unfold codegen.tma.validate_tma_dims_loop1
       apply WP.spec_bind
         (loop.spec_decr_nat
-          (fun (st : Option codegen.tma.TmaSpecError × Std.Usize) => 5 - st.2.val)
+          (fun (st : Option rime_ptx.rime_cute.copy.TmaSpecError × Std.Usize) => 5 - st.2.val)
           (fun st => d.val ≤ st.2.val ∧ st.2.val ≤ 5 ∧
             (st.1 = none → err = none ∧ d.val = spec.rank.val ∧
               ∀ k, d.val ≤ k → k < st.2.val →
@@ -3079,7 +3079,7 @@ theorem validate_tma_tiled_spec_sound
               simp only [core.option.Option.is_none, Option.isNone_none, ↓reduceIte]
               split
               · rename_i hlt
-                have hklt : k.val < 5 := by simp [codegen.tma.TMA_MAX_RANK] at hlt; scalar_tac
+                have hklt : k.val < 5 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hlt; scalar_tac
                 step as ⟨vg, hvg⟩
                 split
                 · simp only [lift, bind_ok]; step as ⟨k1, hk1⟩
@@ -3103,7 +3103,7 @@ theorem validate_tma_tiled_spec_sound
                         rw [← eg, ← eb, ← ee]; refine ⟨by scalar_tac, by scalar_tac, by scalar_tac⟩
                       · exact hprev m hm1 (by omega)
               · rename_i hge
-                have hk5 : k.val = 5 := by simp [codegen.tma.TMA_MAX_RANK] at hge; scalar_tac
+                have hk5 : k.val = 5 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hge; scalar_tac
                 simp only [WP.spec_ok]
                 intro _; obtain ⟨he0, hdeq, hprev⟩ := hinv rfl
                 exact ⟨he0, hdeq, fun m hm1 hm2 => hprev m hm1 (by omega)⟩)
@@ -3136,7 +3136,7 @@ theorem validate_tma_tiled_spec_sound
         unfold codegen.tma.validate_tma_strides codegen.tma.validate_tma_strides_loop0
         apply WP.spec_bind
           (loop.spec_decr_nat
-            (fun (st : Option codegen.tma.TmaSpecError × Std.Usize) => (spec.rank.val - 1) - st.2.val)
+            (fun (st : Option rime_ptx.rime_cute.copy.TmaSpecError × Std.Usize) => (spec.rank.val - 1) - st.2.val)
             (fun st => st.2.val ≤ spec.rank.val - 1 ∧
               (st.1 = none → ∀ s < st.2.val,
                 1 ≤ (spec.global_stride_bytes.val[s]!).val ∧
@@ -3166,18 +3166,18 @@ theorem validate_tma_tiled_spec_sound
                   have herr1 :
                       (if st = 0#u64 then do
                         let i1 ← lift (UScalar.cast .U32 s)
-                        ok (some (codegen.tma.TmaSpecError.GlobalStrideOutOfRange i1 st))
+                        ok (some (rime_ptx.rime_cute.copy.TmaSpecError.GlobalStrideOutOfRange i1 st))
                       else do
                         let i1 ← codegen.tma.TMA_MAX_STRIDE_BYTES
                         if st ≥ i1 then do
                           let i2 ← lift (UScalar.cast .U32 s)
-                          ok (some (codegen.tma.TmaSpecError.GlobalStrideOutOfRange i2 st))
+                          ok (some (rime_ptx.rime_cute.copy.TmaSpecError.GlobalStrideOutOfRange i2 st))
                         else do
                           let b1 ← core.num.U64.is_multiple_of st req_align
-                          if b1 = true then ok (none : Option codegen.tma.TmaSpecError)
+                          if b1 = true then ok (none : Option rime_ptx.rime_cute.copy.TmaSpecError)
                           else do
                             let i2 ← lift (UScalar.cast .U32 s)
-                            ok (some (codegen.tma.TmaSpecError.GlobalStrideUnaligned i2 st))) ⦃ err_out =>
+                            ok (some (rime_ptx.rime_cute.copy.TmaSpecError.GlobalStrideUnaligned i2 st))) ⦃ err_out =>
                       err_out = none →
                         1 ≤ st.val ∧ st.val < 2 ^ 40 ∧ st.val % reqAlignOf spec.interleave = 0 ⦄ := by
                     split
@@ -3218,7 +3218,7 @@ theorem validate_tma_tiled_spec_sound
         unfold codegen.tma.validate_tma_strides_loop1
         apply WP.spec_bind
           (loop.spec_decr_nat
-            (fun (st : Option codegen.tma.TmaSpecError × Std.Usize) => 4 - st.2.val)
+            (fun (st : Option rime_ptx.rime_cute.copy.TmaSpecError × Std.Usize) => 4 - st.2.val)
             (fun st => s.val ≤ st.2.val ∧ st.2.val ≤ 4 ∧
               (st.1 = none → err = none ∧ s.val = spec.rank.val - 1 ∧ ∀ k, s.val ≤ k → k < st.2.val →
                 (spec.global_stride_bytes.val[k]!).val = 0))
@@ -3232,11 +3232,11 @@ theorem validate_tma_tiled_spec_sound
               | some e => simp only [core.option.Option.is_none, Option.isNone_some, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; cases h
               | none =>
                 simp only [core.option.Option.is_none, Option.isNone_none, ↓reduceIte]
-                have hmr1 : (1#usize).val ≤ codegen.tma.TMA_MAX_RANK.val := by simp [codegen.tma.TMA_MAX_RANK]
+                have hmr1 : (1#usize).val ≤ rime_ptx.rime_cute.copy.TMA_MAX_RANK.val := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK]
                 step as ⟨four, hfour⟩
                 split
                 · rename_i hlt
-                  have hklt : k.val < 4 := by simp [codegen.tma.TMA_MAX_RANK] at hfour; scalar_tac
+                  have hklt : k.val < 4 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hfour; scalar_tac
                   step as ⟨vs, hvs⟩
                   split
                   · step as ⟨k2, hk2⟩; simp only [lift, bind_ok]; step as ⟨k1, hk1⟩
@@ -3251,7 +3251,7 @@ theorem validate_tma_tiled_spec_sound
                       rw [← es]; scalar_tac
                     · exact hprev m hm1 (by omega)
                 · rename_i hge
-                  have hk4 : k.val = 4 := by simp [codegen.tma.TMA_MAX_RANK] at hfour; scalar_tac
+                  have hk4 : k.val = 4 := by simp [rime_ptx.rime_cute.copy.TMA_MAX_RANK] at hfour; scalar_tac
                   simp only [WP.spec_ok]
                   intro _; obtain ⟨he0, hseq, hprev⟩ := hinv rfl
                   exact ⟨he0, hseq, fun m hm1 hm2 => hprev m hm1 (by omega)⟩)
@@ -3275,30 +3275,30 @@ theorem validate_tma_tiled_spec_sound
         have hib_tail :
             (do
               let i1 ← Array.index_usize spec.box_dim 0#usize
-              let r ← codegen.tma.TmaDataType.inner_box_bytes spec.data_type i1
+              let r ← rime_ptx.rime_cute.copy.TmaDataType.inner_box_bytes spec.data_type i1
               let cf ← core.result.Result.Insts.CoreOpsTry.branch r
               match cf with
               | core.ops.control_flow.ControlFlow.Continue val =>
                 if val = 0#u64 then
-                  ok (core.result.Result.Err (codegen.tma.TmaSpecError.InnerBoxBytesInvalid val))
+                  ok (core.result.Result.Err (rime_ptx.rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid val))
                 else do
                   let b1 ← core.num.U64.is_multiple_of val req_align
                   if b1 = true then do
-                    let b2 ← codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
-                      spec.interleave codegen.tma.TmaInterleave.None
+                    let b2 ← rime_ptx.rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
+                      spec.interleave rime_ptx.rime_cute.copy.TmaInterleave.None
                     if b2 = true then do
-                      let o ← codegen.tma.TmaSwizzle.max_inner_box_bytes spec.swizzle
+                      let o ← rime_ptx.rime_cute.swizzle.TmaSwizzle.max_inner_box_bytes spec.swizzle
                       match o with
                       | none => ok (core.result.Result.Ok ())
                       | some swizzle_max =>
                         if val > swizzle_max then
-                          ok (core.result.Result.Err (codegen.tma.TmaSpecError.InnerBoxExceedsSwizzle val swizzle_max))
+                          ok (core.result.Result.Err (rime_ptx.rime_cute.copy.TmaSpecError.InnerBoxExceedsSwizzle val swizzle_max))
                         else ok (core.result.Result.Ok ())
                     else ok (core.result.Result.Ok ())
-                  else ok (core.result.Result.Err (codegen.tma.TmaSpecError.InnerBoxBytesInvalid val))
+                  else ok (core.result.Result.Err (rime_ptx.rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid val))
               | core.ops.control_flow.ControlFlow.Break residual =>
                 core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                  Unit (core.convert.FromSame codegen.tma.TmaSpecError) residual) ⦃ r =>
+                  Unit (core.convert.FromSame rime_ptx.rime_cute.copy.TmaSpecError) residual) ⦃ r =>
             match r with
             | .Err _ => True
             | .Ok () =>

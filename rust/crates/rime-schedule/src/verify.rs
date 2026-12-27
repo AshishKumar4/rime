@@ -1727,7 +1727,7 @@ mod tests {
                     dim_names: vec!["M".into(), "K".into()],
                     major_to_minor: vec![0, 1],
                     space: MemorySpace::Gmem,
-                    swizzle: SwizzleMode::Bytes128,
+                    swizzle: SwizzleMode::B128,
                     is_output: false,
                     aliased_input: None,
                 },
@@ -1738,7 +1738,7 @@ mod tests {
                     dim_names: vec!["K".into(), "N".into()],
                     major_to_minor: vec![0, 1],
                     space: MemorySpace::Gmem,
-                    swizzle: SwizzleMode::Bytes128,
+                    swizzle: SwizzleMode::B128,
                     is_output: false,
                     aliased_input: None,
                 },
@@ -1886,17 +1886,18 @@ mod tests {
 
         // 3. Generic SMEM store followed by AsyncCopy/MMA without ProxyFence
         let mut s3 = base_gemm_schedule();
-        s3.views.push(TensorView {
+        let shared_view = TensorView {
             id: 99,
             dtype: ScalarDType::Bf16,
             shape: vec![64, 64],
             dim_names: vec!["M".into(), "K".into()],
             major_to_minor: vec![0, 1],
             space: MemorySpace::Smem,
-            swizzle: SwizzleMode::Bytes128,
+            swizzle: SwizzleMode::B128,
             is_output: false,
             aliased_input: None,
-        });
+        };
+        s3.views.push(shared_view.clone());
         s3.ops.insert(3, ScheduleOp::GenericStore { dst: 99, space: MemorySpace::Smem, role: 0 });
         assert_eq!(
             verify_schedule(&s3, b200_caps()),
@@ -2045,17 +2046,7 @@ mod tests {
 
         // 13. Loop-carried GenericStore(Smem) without ProxyFence before LoopEnd rejected
         let mut s13 = base_gemm_schedule();
-        s13.views.push(TensorView {
-            id: 99,
-            dtype: ScalarDType::Bf16,
-            shape: vec![64, 64],
-            dim_names: vec!["M".into(), "K".into()],
-            major_to_minor: vec![0, 1],
-            space: MemorySpace::Smem,
-            swizzle: SwizzleMode::Bytes128,
-            is_output: false,
-            aliased_input: None,
-        });
+        s13.views.push(shared_view);
         s13.ops.insert(3, ScheduleOp::LoopStart { trip_count_hint: 4, role: 0 });
         s13.ops.insert(11, ScheduleOp::GenericStore { dst: 99, space: MemorySpace::Smem, role: 0 });
         s13.ops.insert(12, ScheduleOp::LoopEnd { role: 0 });

@@ -220,6 +220,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rime-cute"
+version = "0.2.23-rc.7"
+
+[[package]]
 name = "rime-facts"
 version = "0.2.23-rc.7"
 dependencies = [
@@ -274,8 +278,10 @@ dependencies = [
 name = "rime-pjrt"
 version = "0.2.23-rc.7"
 dependencies = [
+ "libc",
  "rime-algebra",
  "rime-canon",
+ "rime-cute",
  "rime-facts",
  "rime-fusion",
  "rime-graph",
@@ -304,6 +310,7 @@ name = "rime-ptx"
 version = "0.2.23-rc.7"
 dependencies = [
  "blake3",
+ "rime-cute",
  "rime-facts",
  "rime-fs",
  "rime-schedule",
@@ -331,6 +338,7 @@ dependencies = [
 name = "rime-schedule"
 version = "0.2.23-rc.7"
 dependencies = [
+ "rime-cute",
  "rime-facts",
 ]
 

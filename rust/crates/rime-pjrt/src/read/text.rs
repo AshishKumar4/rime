@@ -397,6 +397,10 @@ impl<'t, 'm> Parser<'t, 'm> {
                     }
                     self.attr_id(Attr::Unit)
                 }
+            } else if matches!(pending.last(), Some(Pending::Dict(_, key, _)) if key == "sub_axis_info")
+                && self.token == Token::Mark("(")
+            {
+                self.sub_axis()?
             } else {
                 self.lone()?
             };
@@ -839,15 +843,16 @@ impl<'t, 'm> Parser<'t, 'm> {
     /// `"a"`, or the part `"a":(2)4` of it.
     fn axis(&mut self) -> Result<AttrId, Malformed> {
         let name = self.string()?;
-        let mut sub = None;
-        if self.take(":")? {
-            self.expect("(")?;
-            let pre_size = self.integer()?;
-            self.expect(")")?;
-            let size = self.integer()?;
-            sub = Some(self.attr_id(Attr::SubAxis { pre_size, size }));
-        }
+        let sub = if self.take(":")? { Some(self.sub_axis()?) } else { None };
         Ok(self.attr_id(Attr::Axis { name, sub }))
+    }
+
+    fn sub_axis(&mut self) -> Result<AttrId, Malformed> {
+        self.expect("(")?;
+        let pre_size = self.integer()?;
+        self.expect(")")?;
+        let size = self.integer()?;
+        Ok(self.attr_id(Attr::SubAxis { pre_size, size }))
     }
 
     // --- operations -----------------------------------------------------------------------------

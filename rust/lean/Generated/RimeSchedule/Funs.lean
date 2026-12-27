@@ -119,13 +119,13 @@ def ir.PrecisionMode.Insts.CoreCmpPartialEqPrecisionMode.eq
   ok (self1 = other1)
 
 /-- [rime_schedule::ir::{rime_schedule::ir::TensorView}::rank]:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 149:4-151:5
+    Source: 'crates/rime-schedule/src/ir.rs', lines 143:4-145:5
     Visibility: public -/
 def ir.TensorView.rank (self : ir.TensorView) : Result Std.Usize := do
   ok (alloc.vec.Vec.len self.shape)
 
 /-- [rime_schedule::ir::{rime_schedule::ir::TensorView}::checked_elements]: loop body 0:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 156:8-162:9
+    Source: 'crates/rime-schedule/src/ir.rs', lines 150:8-156:9
     Visibility: public -/
 @[rust_loop_body]
 def ir.TensorView.checked_elements_loop.body
@@ -153,7 +153,7 @@ def ir.TensorView.checked_elements_loop.body
   else ok (done prod)
 
 /-- [rime_schedule::ir::{rime_schedule::ir::TensorView}::checked_elements]: loop 0:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 156:8-162:9
+    Source: 'crates/rime-schedule/src/ir.rs', lines 150:8-156:9
     Visibility: public -/
 @[rust_loop]
 def ir.TensorView.checked_elements_loop
@@ -165,7 +165,7 @@ def ir.TensorView.checked_elements_loop
     (prod, i)
 
 /-- [rime_schedule::ir::{rime_schedule::ir::TensorView}::checked_elements]:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 153:4-164:5
+    Source: 'crates/rime-schedule/src/ir.rs', lines 147:4-158:5
     Visibility: public -/
 @[reducible]
 def ir.TensorView.checked_elements
@@ -173,7 +173,7 @@ def ir.TensorView.checked_elements
   ir.TensorView.checked_elements_loop self (some 1#u64) 0#usize
 
 /-- [rime_schedule::ir::{rime_schedule::ir::TensorView}::checked_bytes]:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 176:4-178:5
+    Source: 'crates/rime-schedule/src/ir.rs', lines 170:4-172:5
     Visibility: public -/
 def ir.TensorView.checked_bytes
   (self : ir.TensorView) : Result (Option Std.U64) := do
@@ -187,7 +187,7 @@ def ir.TensorView.checked_bytes
       Std.U64 residual
 
 /-- [rime_schedule::ir::{rime_schedule::ir::ScheduleOp}::role]:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 367:4-390:5
+    Source: 'crates/rime-schedule/src/ir.rs', lines 361:4-384:5
     Visibility: public -/
 def ir.ScheduleOp.role (self : ir.ScheduleOp) : Result Std.U32 := do
   match self with
@@ -213,7 +213,7 @@ def ir.ScheduleOp.role (self : ir.ScheduleOp) : Result Std.U32 := do
   | ir.ScheduleOp.LoopEnd role => ok role
 
 /-- [rime_schedule::ir::{rime_schedule::ir::KernelSchedule}::checked_total_smem_bytes]: loop body 0:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 448:8-459:9
+    Source: 'crates/rime-schedule/src/ir.rs', lines 442:8-453:9
     Visibility: public -/
 @[rust_loop_body]
 def ir.KernelSchedule.checked_total_smem_bytes_loop0.body
@@ -252,7 +252,7 @@ def ir.KernelSchedule.checked_total_smem_bytes_loop0.body
   else ok (done (self, total))
 
 /-- [rime_schedule::ir::{rime_schedule::ir::KernelSchedule}::checked_total_smem_bytes]: loop 0:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 448:8-459:9
+    Source: 'crates/rime-schedule/src/ir.rs', lines 442:8-453:9
     Visibility: public -/
 @[rust_loop]
 def ir.KernelSchedule.checked_total_smem_bytes_loop0
@@ -265,7 +265,7 @@ def ir.KernelSchedule.checked_total_smem_bytes_loop0
     (total, ri)
 
 /-- [rime_schedule::ir::{rime_schedule::ir::KernelSchedule}::checked_total_smem_bytes]: loop body 1:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 461:8-470:9
+    Source: 'crates/rime-schedule/src/ir.rs', lines 455:8-464:9
     Visibility: public -/
 @[rust_loop_body]
 def ir.KernelSchedule.checked_total_smem_bytes_loop1.body
@@ -302,7 +302,7 @@ def ir.KernelSchedule.checked_total_smem_bytes_loop1.body
   else ok (done total)
 
 /-- [rime_schedule::ir::{rime_schedule::ir::KernelSchedule}::checked_total_smem_bytes]: loop 1:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 461:8-470:9
+    Source: 'crates/rime-schedule/src/ir.rs', lines 455:8-464:9
     Visibility: public -/
 @[rust_loop]
 def ir.KernelSchedule.checked_total_smem_bytes_loop1
@@ -315,7 +315,7 @@ def ir.KernelSchedule.checked_total_smem_bytes_loop1
     (total, vi)
 
 /-- [rime_schedule::ir::{rime_schedule::ir::KernelSchedule}::checked_total_smem_bytes]:
-    Source: 'crates/rime-schedule/src/ir.rs', lines 445:4-472:5
+    Source: 'crates/rime-schedule/src/ir.rs', lines 439:4-466:5
     Visibility: public -/
 def ir.KernelSchedule.checked_total_smem_bytes
   (self : ir.KernelSchedule) : Result (Option Std.U64) := do
@@ -711,7 +711,7 @@ def plan.peak_live_register_words
     else ok (UScalar.cast .U32 peak)
 
 /-- [rime_schedule::plan::tile_stage_bytes]:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 997:0-1008:1 -/
+    Source: 'crates/rime-schedule/src/plan.rs', lines 989:0-1000:1 -/
 def plan.tile_stage_bytes
   (tm : Std.U32) (tn : Std.U32) (tk : Std.U32) (elem_bytes : Std.U64) :
   Result (Option Std.U64)
@@ -734,17 +734,17 @@ def plan.tile_stage_bytes
       | some ab => ok (U64.checked_mul ab elem_bytes)
 
 /-- [rime_schedule::plan::derive_fitting_tile]: loop body 0:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1025:4-1075:5
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1017:4-1067:5
     Visibility: public -/
 @[rust_loop_body]
 def plan.derive_fitting_tile_loop.body
   (elem_bytes : Std.U64) (min_tile : Std.U32) (tile_m : Std.U32)
   (tile_n : Std.U32) (tile_k : Std.U32) (stages : Std.U32)
   (caps : ir.TargetCapabilities) (done1 : Bool)
-  (found : Option plan.DerivedTile) :
+  (found : Option rime_cute.mma.DerivedTile) :
   Result (ControlFlow (Std.U32 × Std.U32 × Std.U32 × Std.U32 ×
-    ir.TargetCapabilities × Bool × (Option plan.DerivedTile)) (Option
-    plan.DerivedTile))
+    ir.TargetCapabilities × Bool × (Option rime_cute.mma.DerivedTile))
+    (Option rime_cute.mma.DerivedTile))
   := do
   if done1
   then ok (done found)
@@ -1340,14 +1340,14 @@ def plan.derive_fitting_tile_loop.body
     else ok (done found)
 
 /-- [rime_schedule::plan::derive_fitting_tile]: loop 0:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1025:4-1075:5
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1017:4-1067:5
     Visibility: public -/
 @[rust_loop]
 def plan.derive_fitting_tile_loop
   (tile_m : Std.U32) (tile_n : Std.U32) (tile_k : Std.U32) (stages : Std.U32)
   (elem_bytes : Std.U64) (min_tile : Std.U32) (caps : ir.TargetCapabilities)
-  (done1 : Bool) (found : Option plan.DerivedTile) :
-  Result (Option plan.DerivedTile)
+  (done1 : Bool) (found : Option rime_cute.mma.DerivedTile) :
+  Result (Option rime_cute.mma.DerivedTile)
   := do
   loop
     (fun (tile_m1, tile_n1, tile_k1, stages1, caps1, done2, found1) =>
@@ -1356,12 +1356,12 @@ def plan.derive_fitting_tile_loop
     (tile_m, tile_n, tile_k, stages, caps, done1, found)
 
 /-- [rime_schedule::plan::derive_fitting_tile]:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1010:0-1077:1
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1002:0-1069:1
     Visibility: public -/
 def plan.derive_fitting_tile
   (tile_m : Std.U32) (tile_n : Std.U32) (tile_k : Std.U32) (stages : Std.U32)
   (elem_bytes : Std.U64) (min_tile : Std.U32) (caps : ir.TargetCapabilities) :
-  Result (Option plan.DerivedTile)
+  Result (Option rime_cute.mma.DerivedTile)
   := do
   if tile_m = 0#u32
   then ok none
@@ -1385,7 +1385,7 @@ def plan.derive_fitting_tile
                 elem_bytes min_tile caps false none
 
 /-- [rime_schedule::plan::staged_address]:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1289:0-1330:1
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1281:0-1322:1
     Visibility: public -/
 def plan.staged_address
   (row : Std.U64) (column_bytes : Std.U64) (row_bytes : Std.U64)
@@ -1639,7 +1639,7 @@ def plan.staged_address
             "row_bytes must be a positive multiple of swizzle"))
 
 /-- [rime_schedule::plan::phase_passes]: loop body 1:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1342:8-1347:9 -/
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1334:8-1339:9 -/
 @[rust_loop_body]
 def plan.phase_passes_loop0_loop0.body
   (words : Array Std.U64 64#usize) (i : Std.Usize) (word : Std.U64)
@@ -1660,7 +1660,7 @@ def plan.phase_passes_loop0_loop0.body
     else ok (done again)
 
 /-- [rime_schedule::plan::phase_passes]: loop 1:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1342:8-1347:9 -/
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1334:8-1339:9 -/
 @[rust_loop]
 def plan.phase_passes_loop0_loop0
   (words : Array Std.U64 64#usize) (i : Std.Usize) (word : Std.U64)
@@ -1673,7 +1673,7 @@ def plan.phase_passes_loop0_loop0
     (again, j)
 
 /-- [rime_schedule::plan::phase_passes]: loop body 0:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1338:4-1357:5 -/
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1330:4-1349:5 -/
 @[rust_loop_body]
 def plan.phase_passes_loop0.body
   (words : Array Std.U64 64#usize) (count : Std.Usize)
@@ -1704,7 +1704,7 @@ def plan.phase_passes_loop0.body
   else ok (done passes)
 
 /-- [rime_schedule::plan::phase_passes]: loop 0:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1338:4-1357:5 -/
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1330:4-1349:5 -/
 @[rust_loop]
 def plan.phase_passes_loop0
   (words : Array Std.U64 64#usize) (count : Std.Usize)
@@ -1717,18 +1717,18 @@ def plan.phase_passes_loop0
     (of_bank, passes, i)
 
 /-- [rime_schedule::plan::phase_passes]:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1334:0-1359:1 -/
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1326:0-1351:1 -/
 def plan.phase_passes
   (words : Array Std.U64 64#usize) (count : Std.Usize) : Result Std.U32 := do
   let of_bank := Array.repeat 32#usize 0#u32
   plan.phase_passes_loop0 words count of_bank 0#u32 0#usize
 
 /-- [rime_schedule::plan::wavefronts::BANKS]
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1367:4-1367:26 -/
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1359:4-1359:26 -/
 @[global_simps, irreducible] def plan.wavefronts.BANKS : Std.U64 := 32#u64
 
 /-- [rime_schedule::plan::wavefronts]: loop body 2:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1383:12-1387:13
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1375:12-1379:13
     Visibility: public -/
 @[rust_loop_body]
 def plan.wavefronts_loop0_loop0_loop0.body
@@ -1746,7 +1746,7 @@ def plan.wavefronts_loop0_loop0_loop0.body
   else ok (done (words, count))
 
 /-- [rime_schedule::plan::wavefronts]: loop 2:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1383:12-1387:13
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1375:12-1379:13
     Visibility: public -/
 @[rust_loop]
 def plan.wavefronts_loop0_loop0_loop0
@@ -1760,7 +1760,7 @@ def plan.wavefronts_loop0_loop0_loop0
     (words, count, word)
 
 /-- [rime_schedule::plan::wavefronts]: loop body 1:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1380:8-1389:9
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1372:8-1381:9
     Visibility: public -/
 @[rust_loop_body]
 def plan.wavefronts_loop0_loop0.body
@@ -1783,7 +1783,7 @@ def plan.wavefronts_loop0_loop0.body
   else ok (done (words, count))
 
 /-- [rime_schedule::plan::wavefronts]: loop 1:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1380:8-1389:9
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1372:8-1381:9
     Visibility: public -/
 @[rust_loop]
 def plan.wavefronts_loop0_loop0
@@ -1797,7 +1797,7 @@ def plan.wavefronts_loop0_loop0
     (words, count, i)
 
 /-- [rime_schedule::plan::wavefronts]: loop body 0:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1374:4-1392:5
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1366:4-1384:5
     Visibility: public -/
 @[rust_loop_body]
 def plan.wavefronts_loop0.body
@@ -1820,7 +1820,7 @@ def plan.wavefronts_loop0.body
   else ok (done passes)
 
 /-- [rime_schedule::plan::wavefronts]: loop 0:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1374:4-1392:5
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1366:4-1384:5
     Visibility: public -/
 @[rust_loop]
 def plan.wavefronts_loop0
@@ -1834,7 +1834,7 @@ def plan.wavefronts_loop0
     (passes, start)
 
 /-- [rime_schedule::plan::wavefronts]:
-    Source: 'crates/rime-schedule/src/plan.rs', lines 1366:0-1394:1
+    Source: 'crates/rime-schedule/src/plan.rs', lines 1358:0-1386:1
     Visibility: public -/
 def plan.wavefronts
   (addresses : Slice Std.U64) (width : Std.U64) :

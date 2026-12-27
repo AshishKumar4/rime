@@ -677,7 +677,7 @@ theorem derive_fitting_tile_spec
   have hs0 : stages.val ≥ 1 := by scalar_tac
   have hmin0 : min_tile.val > 0 := by scalar_tac
   unfold plan.derive_fitting_tile_loop
-  let Good (o : Option plan.DerivedTile) : Prop :=
+  let Good (o : Option rime_schedule.rime_cute.mma.DerivedTile) : Prop :=
     match o with
     | none => True
     | some t =>
@@ -686,7 +686,7 @@ theorem derive_fitting_tile_spec
         (t.tile_m.val * t.tile_k.val + t.tile_k.val * t.tile_n.val) * elem_bytes.val * t.stages.val ∧
       t.smem_bytes.val ≤ caps.max_smem_bytes.val
   apply loop.spec_decr_nat
-    (fun s : Std.U32 × Std.U32 × Std.U32 × Std.U32 × ir.TargetCapabilities × Bool × Option plan.DerivedTile =>
+    (fun s : Std.U32 × Std.U32 × Std.U32 × Std.U32 × ir.TargetCapabilities × Bool × Option rime_schedule.rime_cute.mma.DerivedTile =>
       boolToNat s.2.2.2.2.2.1 + s.1.val + s.2.1.val + s.2.2.1.val + s.2.2.2.1.val)
     (fun s => s.1.val > 0 ∧ s.2.1.val > 0 ∧ s.2.2.1.val > 0 ∧
       s.2.2.2.2.1 = caps ∧ Good s.2.2.2.2.2.2)
@@ -701,25 +701,25 @@ theorem derive_fitting_tile_spec
       by_cases hst : st ≥ 1#u32
       · simp only [hst, ↓reduceIte]
         have hst1 : st.val ≥ 1 := by scalar_tac
-        let Post : ControlFlow (Std.U32 × Std.U32 × Std.U32 × Std.U32 × ir.TargetCapabilities × Bool × Option plan.DerivedTile) (Option plan.DerivedTile) → Prop
+        let Post : ControlFlow (Std.U32 × Std.U32 × Std.U32 × Std.U32 × ir.TargetCapabilities × Bool × Option rime_schedule.rime_cute.mma.DerivedTile) (Option rime_schedule.rime_cute.mma.DerivedTile) → Prop
           | .done y => Good y
           | .cont x' =>
             x'.1.val > 0 ∧ x'.2.1.val > 0 ∧ x'.2.2.1.val > 0 ∧
             x'.2.2.2.2.1 = c ∧ Good x'.2.2.2.2.2.2 ∧
             boolToNat x'.2.2.2.2.2.1 + x'.1.val + x'.2.1.val + x'.2.2.1.val + x'.2.2.2.1.val <
               boolToNat false + tm.val + tn.val + tk.val + st.val
-        let shrink_st_or_done : Result (ControlFlow (Std.U32 × Std.U32 × Std.U32 × Std.U32 × ir.TargetCapabilities × Bool × Option plan.DerivedTile) (Option plan.DerivedTile)) :=
+        let shrink_st_or_done : Result (ControlFlow (Std.U32 × Std.U32 × Std.U32 × Std.U32 × ir.TargetCapabilities × Bool × Option rime_schedule.rime_cute.mma.DerivedTile) (Option rime_schedule.rime_cute.mma.DerivedTile)) :=
           if st > 1#u32 then do
             let stages1 ← st - 1#u32
             ok (ControlFlow.cont (tm, tn, tk, stages1, c, false, fd))
           else ok (ControlFlow.cont (tm, tn, tk, st, c, true, fd))
-        let shrink_n : Result (ControlFlow (Std.U32 × Std.U32 × Std.U32 × Std.U32 × ir.TargetCapabilities × Bool × Option plan.DerivedTile) (Option plan.DerivedTile)) :=
+        let shrink_n : Result (ControlFlow (Std.U32 × Std.U32 × Std.U32 × Std.U32 × ir.TargetCapabilities × Bool × Option rime_schedule.rime_cute.mma.DerivedTile) (Option rime_schedule.rime_cute.mma.DerivedTile)) :=
           if tn > min_tile then do
             let half ← tn / 2#u32
             if half > min_tile then ok (ControlFlow.cont (tm, half, tk, st, c, false, fd))
             else ok (ControlFlow.cont (tm, min_tile, tk, st, c, false, fd))
           else shrink_st_or_done
-        let shrink_m_or_n : Result (ControlFlow (Std.U32 × Std.U32 × Std.U32 × Std.U32 × ir.TargetCapabilities × Bool × Option plan.DerivedTile) (Option plan.DerivedTile)) :=
+        let shrink_m_or_n : Result (ControlFlow (Std.U32 × Std.U32 × Std.U32 × Std.U32 × ir.TargetCapabilities × Bool × Option rime_schedule.rime_cute.mma.DerivedTile) (Option rime_schedule.rime_cute.mma.DerivedTile)) :=
           if tm > min_tile then
             if tm ≥ tn then do
               let half ← tm / 2#u32
@@ -727,7 +727,7 @@ theorem derive_fitting_tile_spec
               else ok (ControlFlow.cont (min_tile, tn, tk, st, c, false, fd))
             else shrink_n
           else shrink_n
-        let shrink_tile : Result (ControlFlow (Std.U32 × Std.U32 × Std.U32 × Std.U32 × ir.TargetCapabilities × Bool × Option plan.DerivedTile) (Option plan.DerivedTile)) :=
+        let shrink_tile : Result (ControlFlow (Std.U32 × Std.U32 × Std.U32 × Std.U32 × ir.TargetCapabilities × Bool × Option rime_schedule.rime_cute.mma.DerivedTile) (Option rime_schedule.rime_cute.mma.DerivedTile)) :=
           if tk > min_tile then
             if tk ≥ tm then
               if tk ≥ tn then do

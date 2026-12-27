@@ -93,14 +93,14 @@ structure Guarantee where
 
 /-- The modules Aeneas extracts, which may declare no axiom. -/
 def extracted : List Name :=
-  [`RimeFacts, `RimeCanon, `RimeAlgebra, `RimeSchedule, `RimePtx, `RimeXla, `RimeGraph,
+  [`RimeFacts, `RimeCute, `RimeCanon, `RimeAlgebra, `RimeSchedule, `RimePtx, `RimeXla, `RimeGraph,
     `Rime.Models.Std]
 
 /-- The extracted crates' handwritten external models. -/
 def externalModels : List Name :=
   [`RimeFacts.FunsExternal, `RimeFacts.TypesExternal, `RimeCanon.FunsExternal,
     `RimeCanon.TypesExternal, `RimeSchedule.FunsExternal, `RimePtx.FunsExternal,
-    `RimeXla.FunsExternal, `Rime.Models.Std]
+    `RimeXla.FunsExternal, `RimeCute.FunsExternal, `Rime.Models.Std]
 
 /-- Lean's own axioms: the only ones a guarantee may rest on. -/
 def leanAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
@@ -571,16 +571,24 @@ def guarantees : List Guarantee := [
   -- Schedules.
   -- Operation forms.
   -- Stage 4 direct PTX codegen (`rime-ptx::codegen`): bitfield encoders, legalizer, reduction, TMA & wire codecs.
-  { entry := `rime_ptx.codegen.ir.encode_smem_matrix_desc,
+  { entry := `rime_cute.swizzle.Swizzle.apply_u64,
+    proof := `Rime.Ptx.swizzle_addresses
+    domain := "every hardware matrix swizzle and 64-bit address agrees with NV TMA and is its own inverse"
+    runs := [`rime_cute.swizzle.SwizzleMode.swizzle] },
+  { entry := `rime_cute.swizzle.Swizzle.apply_u64,
+    proof := `Rime.Ptx.swizzle_banks
+    domain := "each eight-row tile of 16-byte atoms in one column reaches distinct four-byte banks"
+    runs := [`rime_cute.swizzle.SwizzleMode.swizzle] },
+  { entry := `rime_cute.swizzle.encode_smem_matrix_desc,
     proof := `Rime.Ptx.encode_smem_matrix_desc_spec
     domain := "every SMEM start, lbo, sbo, base offset and swizzle: nvgpu-lean's wgmma decoder reads each field as given" },
-  { entry := `rime_ptx.codegen.ir.encode_tcgen05_smem_desc,
+  { entry := `rime_cute.swizzle.encode_tcgen05_smem_desc,
     proof := `Rime.Ptx.encode_tcgen05_smem_desc_spec
     domain := "every SMEM start, lbo, sbo, base offset and swizzle: nvgpu-lean's tcgen05 decoder reads each field as given" },
   { entry := `rime_ptx.codegen.ir.encode_tcgen05_idesc_major,
     proof := `Rime.Ptx.encode_tcgen05_idesc_major_spec
     domain := "every MmaDType, tile_m, tile_n and major flags: disjoint 32-bit Blackwell instruction descriptor fields" },
-  { entry := `rime_ptx.codegen.ir.decode_smem_matrix_desc,
+  { entry := `rime_cute.swizzle.decode_smem_matrix_desc,
     proof := `Rime.Ptx.decode_smem_matrix_desc_spec
     domain := "every 64-bit descriptor: the start, offsets, base offset and swizzle nvgpu-lean's wgmma decoder reads" },
   { entry := `rime_ptx.codegen.ir.decode_tcgen05_idesc,
@@ -633,19 +641,19 @@ def guarantees : List Guarantee := [
     domain := "every integer width of 8, 16, 32 or 64 bits and word: NV.PTX.Sem.Int.popc of the width's bits" },
   { entry := `rime_ptx.codegen.semantics.low, proof := `Rime.Ptx.Semantics.low_refines
     domain := "every width up to 64 and word: NV.PTX.Sem.mask" },
-  { entry := `rime_ptx.codegen.ir.swizzle_lbo_sbo,
+  { entry := `rime_cute.swizzle.swizzle_lbo_sbo,
     proof := `Rime.Ptx.k_major_swizzled_descriptor_reads_tma_rows
     domain := "every swizzle and 16-byte start below 256 KiB: a K-major tcgen05 descriptor reads each element where a TMA copy of rows one span wide stored it"
-    runs := [`rime_ptx.codegen.ir.encode_tcgen05_smem_desc] },
-  { entry := `rime_ptx.codegen.ir.swizzle_mn_major_lbo_sbo,
+    runs := [`rime_cute.swizzle.encode_tcgen05_smem_desc] },
+  { entry := `rime_cute.swizzle.swizzle_mn_major_lbo_sbo,
     proof := `Rime.Ptx.mn_major_descriptor_reads_tma_atoms
     domain := "every swizzle, 16-byte start below 256 KiB and K extent whose atoms fit: an MN-major tcgen05 descriptor reads each element where the stagers and TMA copies of atoms put it"
-    runs := [`rime_ptx.codegen.ir.encode_tcgen05_smem_desc]
+    runs := [`rime_cute.swizzle.encode_tcgen05_smem_desc]
     trusts := [`core.num.U32.saturating_mul] },
   { entry := `rime_ptx.codegen.ir.core_matrix_lbo_sbo,
     proof := `Rime.Ptx.core_matrix_descriptor_reads_core_matrices
     domain := "every row width and 16-byte start below 256 KiB, K- or MN-major: an unswizzled tcgen05 descriptor reads each element where the core-matrix stagers put it"
-    runs := [`rime_ptx.codegen.ir.encode_tcgen05_smem_desc] },
+    runs := [`rime_cute.swizzle.encode_tcgen05_smem_desc] },
   { entry := `rime_ptx.codegen.ir.hopper_setmaxnreg_budgets,
     proof := `Rime.Ptx.hopper_setmaxnreg_budgets_spec
     domain := "every total_wgs and prod_wgs: 8-aligned [24,40]x[24,256] budgets fitting Hopper's 65,536-register CTA pool" },
@@ -809,16 +817,16 @@ def guarantees : List Guarantee := [
     proof := `Rime.Ptx.validate_tma_tiled_spec_sound
     domain := "every TmaTiledSpec, TargetSm and optional global address: panic-free; accepted descriptor satisfies TMA target support, non-zero req_align-aligned global address, canonical unused slots, active dim/box/stride bounds with req_align-aligned strides, and aligned swizzle-bounded inner box bytes"
     runs := [`rime_ptx.codegen.tma.target_supports_tma] },
-  { entry := `rime_ptx.codegen.tma.TmaTiledSpec.encode_wire,
+  { entry := `rime_ptx.rime_cute.copy.TmaTiledSpec.encode_wire,
     proof := `Rime.Ptx.tma_encode_wire_spec
     domain := "every TmaTiledSpec: panic-free canonical 136-byte little-endian frame" },
-  { entry := `rime_ptx.codegen.tma.TmaTiledSpec.decode_wire,
+  { entry := `rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire,
     proof := `Rime.Ptx.tma_decode_wire_spec
     domain := "every byte slice: panic-free; rejects wrong length, invalid discriminants and non-canonical unused slots" },
-  { entry := `rime_ptx.codegen.tma.TmaTiledSpec.decode_wire,
+  { entry := `rime_ptx.rime_cute.copy.TmaTiledSpec.decode_wire,
     proof := `Rime.Ptx.tma_wire_roundtrip
     domain := "every canonical TmaTiledSpec: decode_wire (encode_wire spec) = Ok spec"
-    runs := [`rime_ptx.codegen.tma.TmaTiledSpec.encode_wire] },
+    runs := [`rime_ptx.rime_cute.copy.TmaTiledSpec.encode_wire] },
   { entry := `rime_ptx.codegen.tma.encode_param_bindings,
     proof := `Rime.Ptx.encode_param_bindings_spec
     domain := "every KernelParamBinding slice fitting in usize: rejects >65535 bindings and emits exact canonical byte length" },

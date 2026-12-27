@@ -1,13 +1,12 @@
 //! Kernels for the operations Rime has them for.
 
-use std::collections::HashMap;
-use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::Arc;
 
 use rime_facts::TargetSm;
 use rime_fusion::deterministic_splits;
 use rime_ptx::codegen::abi::FormalKernelAbi;
 use rime_ptx::codegen::attention::{AttentionDirection, AttentionLayout, AttentionMask, two_passes};
+use rime_ptx::codegen::cache::Cache;
 use rime_ptx::codegen::inst::{PtxInst, PtxStmt, RedOp};
 use rime_ptx::codegen::recurrence::{DecayKind, RECURRENCE_CHUNK, RecurrenceStage};
 use rime_ptx::codegen::tma::BufferContract;
@@ -128,22 +127,8 @@ pub enum Plain {
 /// the request planned for it as XLA's wire writes it (`RegionPlanRequest::encode`): each found once, however many
 /// programs, ways of compiling one, or layers of one ask for it, and while threads compile them at once, and kept as
 /// long as the backend whose target holds it (`Target::kernels`).
-#[derive(Clone, Default)]
-pub struct Kernels(Arc<Mutex<HashMap<Vec<u8>, Finding>>>);
-
-/// What is found for one request, once, whichever compile asks first; the others wait for it.
-type Finding = Arc<OnceLock<Result<Found, Error>>>;
-
-impl fmt::Debug for Kernels {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Kernels({} found)", lock(&self.0).len())
-    }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    // Nothing here panics halfway through a change, so what a panicking thread leaves is whole.
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
+#[derive(Clone, Debug, Default)]
+pub struct Kernels(Arc<Cache<Vec<u8>, Found, Error>>);
 
 // Where the device puts a buffer, it is aligned for any scratch buffer.
 const _: () = assert!(rime_xla::wire::MAX_SCRATCH_ALIGN_BYTES as u64 <= rime_graph::ALIGN);
@@ -414,8 +399,7 @@ impl Kernel {
             has_inplace_accumulator: false,
         };
         let key = request.encode().map_err(|why| Error::invalid(format!("{}: {why}", request.composite_name)))?;
-        let finding = Arc::clone(lock(&kernels.0).entry(key).or_default());
-        finding.get_or_init(move || Self::planned(request)).clone()
+        kernels.0.get_or_build(key, move || Self::planned(request))
     }
 
     /// The kernel that `request` is planned and compiled into, or why there is none.

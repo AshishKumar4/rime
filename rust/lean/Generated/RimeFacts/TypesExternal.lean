@@ -2,6 +2,7 @@
 module
 public import Aeneas
 public import Rime.Float.Model
+public import Rime.Models.Std
 @[expose] public section
 open Aeneas Aeneas.Std Result
 
@@ -25,6 +26,3 @@ instance : core.num.niche_types.Niche core.num.niche_types.NonZeroU64Inner Std.U
 /-- `BTreeMap<K, V>`: its entries in key order. The target facts' tables are maps, which only
 `TargetSpec`'s accessors read (`FunsExternal.lean`): no extracted code inspects one. -/
 abbrev alloc.collections.btree.map.BTreeMap (K : Type) (V : Type) (_A : Type) : Type := List (K × V)
-
-/-- `MaybeUninit<T>`, which the extracted chain names but never reads: its initialized value. -/
-abbrev core.mem.maybe_uninit.MaybeUninit (T : Type) : Type := T

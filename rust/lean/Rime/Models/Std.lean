@@ -51,3 +51,19 @@ def core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residu
   match r with
   | none => ok none
   | some n => nomatch n
+
+/-- `MaybeUninit<T>`, which the extracted chain names but never reads: its initialized value. -/
+abbrev core.mem.maybe_uninit.MaybeUninit (T : Type) : Type := T
+
+/-- `Option<T>::eq`: structural equality delegating to `T`'s `PartialEq`. -/
+def core.option.Option.Insts.CoreCmpPartialEqOption.eq
+    {T : Type _} (cmpPartialEqInst : core.cmp.PartialEq T T)
+    (a b : Option T) : Result Bool :=
+  match a, b with
+  | none, none => ok true
+  | some x, some y => cmpPartialEqInst.eq x y
+  | _, _ => ok false
+
+/-- `u32::saturating_mul`: the product, clamped to `u32::MAX`. -/
+def core.num.U32.saturating_mul (x y : Std.U32) : Result Std.U32 :=
+  ok ⟨BitVec.ofNat _ (Min.min (UScalar.max .U32) (x.val * y.val))⟩

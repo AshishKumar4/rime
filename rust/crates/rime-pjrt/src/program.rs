@@ -15,7 +15,7 @@ use crate::composed::{Algorithm, Convolution, Fourier, Maker, Norm, Places, Wind
 use crate::exchange::{Exchange, Kind, together};
 use crate::flat::rename;
 use crate::number::{Class, Element, Number};
-use crate::read::{Attr, AttrId, BlockId, Malformed, Module, OpId, Type, TypeId, ValueId, module};
+use crate::read::{Attr, AttrId, BlockId, Malformed, Module, OpId, Type, TypeId, ValueId, field, module};
 use crate::sharding::{Axis, Meshes, Sharding};
 
 /// The extents of a tensor, and what it holds.
@@ -535,7 +535,7 @@ impl Builder {
     // --- the module --------------------------------------------------------------------------
 
     fn attr(&self, op: OpId, name: &str) -> Option<AttrId> {
-        self.module.ops[op].attrs.iter().find(|(known, _)| known == name).map(|(_, attr)| *attr)
+        field(&self.module.ops[op].attrs, name)
     }
 
     fn value(&self, op: OpId, name: &str) -> Result<&Attr, Error> {
@@ -703,22 +703,20 @@ impl Builder {
             all.filter(|all| all.len() == count).map_or_else(|| self.unfit(op, name), Ok)
         };
         let sharding = |attrs: &[(String, AttrId)]| -> Result<Option<Sharding>, Error> {
-            let found = attrs.iter().find(|(name, _)| name == "sdy.sharding");
-            found.map(|(_, attr)| self.meshes.sharding(&self.module, *attr)).transpose()
+            field(attrs, "sdy.sharding").map(|attr| self.meshes.sharding(&self.module, attr)).transpose()
         };
         let space = |attrs: &[(String, AttrId)]| -> Result<Space, Error> {
-            let Some((_, attr)) = attrs.iter().find(|(name, _)| name == "mhlo.memory_kind") else {
+            let Some(attr) = field(attrs, "mhlo.memory_kind") else {
                 return Ok(Space::Device);
             };
-            match &self.module.attrs[*attr] {
+            match &self.module.attrs[attr] {
                 Attr::String(name) => Space::named(name).ok_or_else(|| Error::unimplemented(format!("memory of kind {name}"))),
                 _ => invalid("a memory's kind is not a name"),
             }
         };
         let mut params = Vec::with_capacity(n_inputs);
         for attrs in attrs("arg_attrs", n_inputs)? {
-            let alias = attrs.iter().find(|(name, _)| name == "tf.aliasing_output");
-            let alias = match alias.map(|(_, attr)| &self.module.attrs[*attr]) {
+            let alias = match field(&attrs, "tf.aliasing_output").map(|attr| &self.module.attrs[attr]) {
                 None => None,
                 Some(Attr::Integer { value, .. }) if (0..n_results as i64).contains(value) => Some(*value as usize),
                 Some(_) => return invalid("an argument is to become a result that there is none of"),
@@ -813,7 +811,7 @@ impl Builder {
         let mut done = None;
         if let Op::Grouped(kind) = node.op {
             let attrs = self.composite_attrs(op).expect("a parsed ragged product");
-            let precision = attrs.iter().find(|(key, _)| key == "precision_config").map(|(_, id)| *id);
+            let precision = field(attrs, "precision_config");
             let tf32 = self.allows_tf32(precision);
             let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
             maker.grouped(kind, &node, tf32);
@@ -1447,7 +1445,7 @@ impl Builder {
     fn placement(&self, op: OpId) -> Result<Space, Error> {
         const NAME: &str = "mhlo.frontend_attributes";
         let Attr::Dict(items) = self.value(op, NAME)? else { return self.unfit(op, NAME) };
-        let placed = items.iter().find(|(name, _)| name == "_xla_buffer_placement").map(|(_, attr)| &self.module.attrs[*attr]);
+        let placed = field(items, "_xla_buffer_placement").map(|attr| &self.module.attrs[attr]);
         let Some(Attr::String(name)) = placed else { return self.unfit(op, NAME) };
         Space::named(name).ok_or_else(|| Error::unimplemented(format!("memory of kind {name}")))
     }
@@ -1471,8 +1469,8 @@ impl Builder {
             return None;
         }
         let fields = self.composite_attrs(op)?;
-        let (_, dims) = fields.iter().find(|(key, _)| key == "ragged_dot_dimension_numbers")?;
-        let Attr::Array(lists) = &self.module.attrs[*dims] else { return None };
+        let dims = field(fields, "ragged_dot_dimension_numbers")?;
+        let Attr::Array(lists) = &self.module.attrs[dims] else { return None };
         let [la, lb, lc, rc, ragged, group] = lists[..] else { return None };
         let (batch, groups) = sizes.dims.split_last().map(|(&n, batch)| (batch, n))?;
         let rows = batch.len() as i64;
@@ -1957,11 +1955,10 @@ impl Builder {
             return Ok(None);
         }
         let config = match self.attr(op, "backend_config").map(|attr| &self.module.attrs[attr]) {
-            Some(Attr::Dict(fields)) => fields.clone(),
+            Some(Attr::Dict(fields)) => fields,
             _ => return self.unfit(op, "backend_config"),
         };
-        let field = |wanted: &str| config.iter().find(|(name, _)| name == wanted).map(|(_, attr)| *attr);
-        let groups = self.groups_of(op, name, &field)?;
+        let groups = self.groups_of(op, name, &|key| field(config, key))?;
         let count = groups.first().map_or(1, |group| group.len() as u64);
         Ok((updates > 0 && updates.is_multiple_of(count)).then_some(Op::Exchange(Exchange { kind: Kind::RaggedAllToAll, groups })))
     }

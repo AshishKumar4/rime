@@ -2034,48 +2034,48 @@ theorem derive_gemm_swizzle_spec
   have hpick : ∀ (v : U32),
       (if v ≥ 128#u32 then do
         let b3 ← core.num.U32.is_multiple_of v 128#u32
-        if b3 = true then ok codegen.ir.SwizzleMode.B128
+        if b3 = true then ok rime_ptx.rime_cute.swizzle.SwizzleMode.B128
         else if v ≥ 64#u32 then do
           let b4 ← core.num.U32.is_multiple_of v 64#u32
-          if b4 = true then ok codegen.ir.SwizzleMode.B64
+          if b4 = true then ok rime_ptx.rime_cute.swizzle.SwizzleMode.B64
           else if v ≥ 32#u32 then do
             let b5 ← core.num.U32.is_multiple_of v 32#u32
-            if b5 = true then ok codegen.ir.SwizzleMode.B32 else ok codegen.ir.SwizzleMode.None
-          else ok codegen.ir.SwizzleMode.None
+            if b5 = true then ok rime_ptx.rime_cute.swizzle.SwizzleMode.B32 else ok rime_ptx.rime_cute.swizzle.SwizzleMode.None
+          else ok rime_ptx.rime_cute.swizzle.SwizzleMode.None
         else if v ≥ 32#u32 then do
           let b4 ← core.num.U32.is_multiple_of v 32#u32
-          if b4 = true then ok codegen.ir.SwizzleMode.B32 else ok codegen.ir.SwizzleMode.None
-        else ok codegen.ir.SwizzleMode.None
+          if b4 = true then ok rime_ptx.rime_cute.swizzle.SwizzleMode.B32 else ok rime_ptx.rime_cute.swizzle.SwizzleMode.None
+        else ok rime_ptx.rime_cute.swizzle.SwizzleMode.None
       else if v ≥ 64#u32 then do
         let b3 ← core.num.U32.is_multiple_of v 64#u32
-        if b3 = true then ok codegen.ir.SwizzleMode.B64
+        if b3 = true then ok rime_ptx.rime_cute.swizzle.SwizzleMode.B64
         else if v ≥ 32#u32 then do
           let b4 ← core.num.U32.is_multiple_of v 32#u32
-          if b4 = true then ok codegen.ir.SwizzleMode.B32 else ok codegen.ir.SwizzleMode.None
-        else ok codegen.ir.SwizzleMode.None
+          if b4 = true then ok rime_ptx.rime_cute.swizzle.SwizzleMode.B32 else ok rime_ptx.rime_cute.swizzle.SwizzleMode.None
+        else ok rime_ptx.rime_cute.swizzle.SwizzleMode.None
       else if v ≥ 32#u32 then do
         let b3 ← core.num.U32.is_multiple_of v 32#u32
-        if b3 = true then ok codegen.ir.SwizzleMode.B32 else ok codegen.ir.SwizzleMode.None
-      else ok codegen.ir.SwizzleMode.None) ⦃ _ => True ⦄ := by
+        if b3 = true then ok rime_ptx.rime_cute.swizzle.SwizzleMode.B32 else ok rime_ptx.rime_cute.swizzle.SwizzleMode.None
+      else ok rime_ptx.rime_cute.swizzle.SwizzleMode.None) ⦃ _ => True ⦄ := by
     intro v
     have h32 : (if v ≥ 32#u32 then do
       let b ← core.num.U32.is_multiple_of v 32#u32
-      if b = true then ok codegen.ir.SwizzleMode.B32 else ok codegen.ir.SwizzleMode.None
-      else ok codegen.ir.SwizzleMode.None) ⦃ _ => True ⦄ := by
+      if b = true then ok rime_ptx.rime_cute.swizzle.SwizzleMode.B32 else ok rime_ptx.rime_cute.swizzle.SwizzleMode.None
+      else ok rime_ptx.rime_cute.swizzle.SwizzleMode.None) ⦃ _ => True ⦄ := by
       by_cases h : v ≥ 32#u32
       · simp only [h, ↓reduceIte]; step as ⟨b, _⟩; cases b <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
       · simp only [h, ↓reduceIte, WP.spec_ok]
     have h64 : (if v ≥ 64#u32 then do
       let b ← core.num.U32.is_multiple_of v 64#u32
-      if b = true then ok codegen.ir.SwizzleMode.B64
+      if b = true then ok rime_ptx.rime_cute.swizzle.SwizzleMode.B64
       else if v ≥ 32#u32 then do
         let b4 ← core.num.U32.is_multiple_of v 32#u32
-        if b4 = true then ok codegen.ir.SwizzleMode.B32 else ok codegen.ir.SwizzleMode.None
-      else ok codegen.ir.SwizzleMode.None
+        if b4 = true then ok rime_ptx.rime_cute.swizzle.SwizzleMode.B32 else ok rime_ptx.rime_cute.swizzle.SwizzleMode.None
+      else ok rime_ptx.rime_cute.swizzle.SwizzleMode.None
       else if v ≥ 32#u32 then do
         let b3 ← core.num.U32.is_multiple_of v 32#u32
-        if b3 = true then ok codegen.ir.SwizzleMode.B32 else ok codegen.ir.SwizzleMode.None
-      else ok codegen.ir.SwizzleMode.None) ⦃ _ => True ⦄ := by
+        if b3 = true then ok rime_ptx.rime_cute.swizzle.SwizzleMode.B32 else ok rime_ptx.rime_cute.swizzle.SwizzleMode.None
+      else ok rime_ptx.rime_cute.swizzle.SwizzleMode.None) ⦃ _ => True ⦄ := by
       by_cases h : v ≥ 64#u32
       · simp only [h, ↓reduceIte]; step as ⟨b, _⟩; cases b
         · simp only [Bool.false_eq_true, ↓reduceIte]; exact h32
@@ -2109,19 +2109,19 @@ theorem derive_gemm_swizzle_spec
         exact ⟨by simp, fun hd => absurd (hfp4.mpr hd) (by decide)⟩
       · simp only [↓reduceIte, WP.spec_ok]; exact ⟨by simp, by simp⟩
 
-private def swizzleRankNat : codegen.ir.SwizzleMode → ℕ
+private def swizzleRankNat : rime_ptx.rime_cute.swizzle.SwizzleMode → ℕ
   | .None => 0
   | .B32 => 1
   | .B64 => 2
   | .B128 => 3
 
 @[step]
-private theorem swizzle_rank_spec (s : codegen.ir.SwizzleMode) :
+private theorem swizzle_rank_spec (s : rime_ptx.rime_cute.swizzle.SwizzleMode) :
     codegen.gemm.plan.swizzle_rank s ⦃ r => r.val = swizzleRankNat s ⦄ := by
   cases s <;> simp [codegen.gemm.plan.swizzle_rank, swizzleRankNat]
 
 @[step]
-private theorem min_swizzle_mode_spec (a b : codegen.ir.SwizzleMode) :
+private theorem min_swizzle_mode_spec (a b : rime_ptx.rime_cute.swizzle.SwizzleMode) :
     codegen.gemm.plan.min_swizzle_mode a b ⦃ r =>
       swizzleRankNat r ≤ swizzleRankNat a ∧ swizzleRankNat r ≤ swizzleRankNat b ⦄ := by
   unfold codegen.gemm.plan.min_swizzle_mode
@@ -2132,7 +2132,7 @@ private theorem min_swizzle_mode_spec (a b : codegen.ir.SwizzleMode) :
   · simp only [hle, ↓reduceIte, WP.spec_ok]; exact ⟨by scalar_tac, Nat.le_refl _⟩
 
 /-- `Tcgen05Rings64` half-tile divisibility invariant for `derive_tcgen05_halves_swizzle`. -/
-def HalvesSwizzleOk (dt : codegen.ir.MmaDType) (extent : ℕ) (sw : codegen.ir.SwizzleMode) : Prop :=
+def HalvesSwizzleOk (dt : codegen.ir.MmaDType) (extent : ℕ) (sw : rime_ptx.rime_cute.swizzle.SwizzleMode) : Prop :=
   let hb := gemmTileBytesNat dt (extent / 2)
   (sw = .B128 → hb ≥ 128 ∧ hb % 128 = 0) ∧
   (sw = .B64 → hb ≥ 64 ∧ hb % 64 = 0) ∧
@@ -2158,8 +2158,8 @@ theorem derive_tcgen05_halves_swizzle_spec
     have h32 :
         (if v ≥ 32#u32 then do
            let b ← core.num.U32.is_multiple_of v 32#u32
-           if b = true then ok codegen.ir.SwizzleMode.B32 else ok codegen.ir.SwizzleMode.None
-         else ok codegen.ir.SwizzleMode.None) ⦃ sw => HalvesSwizzleOk dtype extent.val sw ⦄ := by
+           if b = true then ok rime_ptx.rime_cute.swizzle.SwizzleMode.B32 else ok rime_ptx.rime_cute.swizzle.SwizzleMode.None
+         else ok rime_ptx.rime_cute.swizzle.SwizzleMode.None) ⦃ sw => HalvesSwizzleOk dtype extent.val sw ⦄ := by
       by_cases h : v ≥ 32#u32
       · simp only [h, ↓reduceIte]
         step as ⟨b, hb⟩; cases b
@@ -2173,15 +2173,15 @@ theorem derive_tcgen05_halves_swizzle_spec
     have h64 :
         (if v ≥ 64#u32 then do
            let b ← core.num.U32.is_multiple_of v 64#u32
-           if b = true then ok codegen.ir.SwizzleMode.B64
+           if b = true then ok rime_ptx.rime_cute.swizzle.SwizzleMode.B64
            else if v ≥ 32#u32 then do
              let b2 ← core.num.U32.is_multiple_of v 32#u32
-             if b2 = true then ok codegen.ir.SwizzleMode.B32 else ok codegen.ir.SwizzleMode.None
-           else ok codegen.ir.SwizzleMode.None
+             if b2 = true then ok rime_ptx.rime_cute.swizzle.SwizzleMode.B32 else ok rime_ptx.rime_cute.swizzle.SwizzleMode.None
+           else ok rime_ptx.rime_cute.swizzle.SwizzleMode.None
          else if v ≥ 32#u32 then do
            let b1 ← core.num.U32.is_multiple_of v 32#u32
-           if b1 = true then ok codegen.ir.SwizzleMode.B32 else ok codegen.ir.SwizzleMode.None
-         else ok codegen.ir.SwizzleMode.None) ⦃ sw => HalvesSwizzleOk dtype extent.val sw ⦄ := by
+           if b1 = true then ok rime_ptx.rime_cute.swizzle.SwizzleMode.B32 else ok rime_ptx.rime_cute.swizzle.SwizzleMode.None
+         else ok rime_ptx.rime_cute.swizzle.SwizzleMode.None) ⦃ sw => HalvesSwizzleOk dtype extent.val sw ⦄ := by
       by_cases h : v ≥ 64#u32
       · simp only [h, ↓reduceIte]
         step as ⟨b, hb⟩; cases b
@@ -2249,7 +2249,7 @@ theorem derive_gemm_swizzle_for_tile_spec
       intro capped ⟨_, hcap_sm⟩
       have hcap_k : swizzleRankNat capped ≤ swizzleRankNat hk := Nat.le_trans hcap_sm hsm_k
       have hcap_n : swizzleRankNat capped ≤ swizzleRankNat hn := Nat.le_trans hcap_sm hsm_n
-      have hdiv32 : ∀ (dt : codegen.ir.MmaDType) (ext : ℕ) (s : codegen.ir.SwizzleMode),
+      have hdiv32 : ∀ (dt : codegen.ir.MmaDType) (ext : ℕ) (s : rime_ptx.rime_cute.swizzle.SwizzleMode),
           HalvesSwizzleOk dt ext s → 1 ≤ swizzleRankNat s →
           gemmTileBytesNat dt (ext / 2) ≥ 32 ∧ gemmTileBytesNat dt (ext / 2) % 32 = 0 := by
         intro dt ext s hs hrk
@@ -2258,7 +2258,7 @@ theorem derive_gemm_swizzle_for_tile_spec
         | B32 => exact hs.2.2 rfl
         | B64 => have h64 := hs.2.1 rfl; exact ⟨by omega, by omega⟩
         | B128 => have h128 := hs.1 rfl; exact ⟨by omega, by omega⟩
-      have hdiv64 : ∀ (dt : codegen.ir.MmaDType) (ext : ℕ) (s : codegen.ir.SwizzleMode),
+      have hdiv64 : ∀ (dt : codegen.ir.MmaDType) (ext : ℕ) (s : rime_ptx.rime_cute.swizzle.SwizzleMode),
           HalvesSwizzleOk dt ext s → 2 ≤ swizzleRankNat s →
           gemmTileBytesNat dt (ext / 2) ≥ 64 ∧ gemmTileBytesNat dt (ext / 2) % 64 = 0 := by
         intro dt ext s hs hrk
@@ -2268,7 +2268,7 @@ theorem derive_gemm_swizzle_for_tile_spec
         | B128 =>
           have h128 := hs.1 rfl
           exact ⟨by omega, by omega⟩
-      have hdiv128 : ∀ (dt : codegen.ir.MmaDType) (ext : ℕ) (s : codegen.ir.SwizzleMode),
+      have hdiv128 : ∀ (dt : codegen.ir.MmaDType) (ext : ℕ) (s : rime_ptx.rime_cute.swizzle.SwizzleMode),
           HalvesSwizzleOk dt ext s → 3 ≤ swizzleRankNat s →
           gemmTileBytesNat dt (ext / 2) ≥ 128 ∧ gemmTileBytesNat dt (ext / 2) % 128 = 0 := by
         intro dt ext s hs hrk
@@ -2301,7 +2301,7 @@ theorem derive_gemm_swizzle_for_tile_spec
 @[step]
 theorem gemm_tma_swizzle_legal_spec
     (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
-    (tile_k : Std.U32) (swizzle : codegen.ir.SwizzleMode) :
+    (tile_k : Std.U32) (swizzle : rime_ptx.rime_cute.swizzle.SwizzleMode) :
     codegen.gemm.plan.gemm_tma_swizzle_legal family dtype tile_k swizzle ⦃ b =>
       b = true →
         (family = .HopperWgmmaTma ∨ family = .BlackwellTcgen05Tmem) →
@@ -5361,7 +5361,7 @@ theorem mn_major_reads_dtype_spec (f : codegen.legalize.NvidiaIsaFamily) (dtype 
 /-- `gemm_n_minor_swizzle` never panics, and lets a B lie N-minor only where the tensor cores read it so. -/
 @[step]
 theorem gemm_n_minor_swizzle_spec (f : codegen.legalize.NvidiaIsaFamily)
-    (dtype : codegen.ir.MmaDType) (box_n : Std.U32) (swizzle : codegen.ir.SwizzleMode) :
+    (dtype : codegen.ir.MmaDType) (box_n : Std.U32) (swizzle : rime_ptx.rime_cute.swizzle.SwizzleMode) :
     codegen.gemm.plan.gemm_n_minor_swizzle f dtype box_n swizzle ⦃ r => r.isSome = true → ReadsNMinor f dtype ⦄ := by
   unfold codegen.gemm.plan.gemm_n_minor_swizzle
   step as ⟨reads, hreads⟩
@@ -5447,7 +5447,7 @@ private theorem tgmm_operand_lies_spec (req : codegen.gemm.plan.GemmPlanRequest)
 
 /-- Any swizzle is legal where no descriptor names one. -/
 private theorem gemm_tma_swizzle_legal_of_mma_sync (f : codegen.legalize.NvidiaIsaFamily)
-    (dtype : codegen.ir.MmaDType) (tile_k : Std.U32) (swizzle : codegen.ir.SwizzleMode) (hf : ¬ TensorCores f) :
+    (dtype : codegen.ir.MmaDType) (tile_k : Std.U32) (swizzle : rime_ptx.rime_cute.swizzle.SwizzleMode) (hf : ¬ TensorCores f) :
     codegen.gemm.plan.gemm_tma_swizzle_legal f dtype tile_k swizzle = ok true := by
   unfold codegen.gemm.plan.gemm_tma_swizzle_legal
   cases f <;> simp_all [TensorCores]
@@ -5457,7 +5457,7 @@ swizzle fits or that are one piece of 16 bytes wide. Without tensor cores it loa
 @[step]
 private theorem gemm_loaded_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
     (f : codegen.legalize.NvidiaIsaFamily) (rows : codegen.gemm.plan.GemmRows)
-    (local_n tile_k : Std.U32) (swizzle : codegen.ir.SwizzleMode) :
+    (local_n tile_k : Std.U32) (swizzle : rime_ptx.rime_cute.swizzle.SwizzleMode) :
     codegen.gemm.plan.gemm_loaded_rows req f rows local_n tile_k swizzle ⦃ r =>
       (r.a_tma = true → rows.a_tma = true) ∧
       (r.a_tma = true → TensorCores f → ¬ MnTgmm req →
@@ -7468,7 +7468,7 @@ private theorem plan_weight_only_gmm_spec
               threads_per_block, stage_stride_bytes := v, smem_bytes,
               tmem_columns := 0#u32, tmem_turns := 1#u32, grid_block_n := 1#u32,
               pingpong := false, persistent := true, uses_clc := false, uses_tma := false, b_uses_tma := false,
-              splits := 1#u32, swizzle := codegen.ir.SwizzleMode.None, active_ctas := act } req facts := by
+              splits := 1#u32, swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, active_ctas := act } req facts := by
           intro act hact1
           have hnmt : ¬ MultipliesTiles req := by simp [MultipliesTiles, hgm, hwo]
           unfold GemmPlanOk; dsimp only

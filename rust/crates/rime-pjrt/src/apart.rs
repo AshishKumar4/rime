@@ -11,8 +11,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::Error;
-use crate::fuse::{counters, view_offset};
-use rime_xla::loops::Index;
+use crate::fuse::view_bytes;
+use rime_cute::FlatLayout;
 use crate::flat::{Copied, Counted, constant, constants, copy, counted, counted_on, rename};
 use crate::partition::Local;
 use crate::program::{Body, Node, Op, Program, Shape, Value};
@@ -119,13 +119,15 @@ fn viewed_slice(of: &Shape, sizes: &[u64]) -> bool {
     let Some(cut) = (0..of.dims.len()).rfind(|dim| sizes[*dim] != of.dims[*dim]) else {
         return true;
     };
-    // The innermost dimension with a variable start has the smallest stride. Every other
-    // possible displacement is a multiple of this one. Singleton counters never move.
-    let mut indices = counters(sizes.len());
-    let to = Index::ravel(&indices, sizes);
-    indices[cut] = indices[cut].clone().plus(&Index::constant(1));
-    let from = Index::ravel(&indices, &of.dims);
-    view_offset(&from, &to, sizes, of.element.bytes() as u64).is_some()
+    // A nonempty row-major slice preserves order. Its layout must cover
+    // consecutive elements, and every shift of the innermost variable
+    // counter must start on a tensor boundary. All other shifts are
+    // multiples of that stride.
+    if sizes.contains(&0) { return false; }
+    let mut slice = FlatLayout::compact_row_major(&of.dims).expect("a nonempty tensor fits in memory");
+    let stride = slice.modes[cut].stride;
+    for (mode, &size) in slice.modes.iter_mut().zip(sizes) { mode.shape = size; }
+    slice.is_contiguous().expect("a slice fits its source") && view_bytes(stride, of.element.bytes() as u64).is_some()
 }
 
 /// Writes out the loop at place `nth` of body `at`, turn by turn, if its turns take layers of one of `viewable`; and says

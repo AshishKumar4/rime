@@ -68,10 +68,18 @@ jobs:
         run: echo "lane=$((GITHUB_RUN_NUMBER % 2 + 1))" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' || !inputs.job || inputs.job == 'all' || inputs.job == 'rust'
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Check for new Rust copies
+        if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'rust' }}
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'origin/main' }}
+        run: |
+          python3 -m unittest discover -s tests -p test_rust_duplicates.py
+          python3 tools/duplicates.py --base "$BASE"
 
       - id: asked
         if: github.ref == 'refs/heads/main'

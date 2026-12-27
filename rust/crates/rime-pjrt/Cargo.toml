@@ -11,8 +11,10 @@ name = "rime_pjrt"
 doctest = false
 
 [dependencies]
+libc = "0.2"
 rime-algebra = { path = "../rime-algebra" }
 rime-canon = { path = "../rime-canon" }
+rime-cute = { path = "../rime-cute" }
 rime-facts = { path = "../rime-facts" }
 rime-fusion = { path = "../rime-fusion" }
 rime-graph = { path = "../rime-graph" }

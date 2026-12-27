@@ -637,42 +637,8 @@ pub const fn popc(width: u32, a: u64) -> u64 {
 
 // --- addresses ----------------------------------------------------------------------------------
 
-/// How a tensor map or a matrix descriptor scatters 16 bytes within a line of so many: `bytes` of `none` is zero.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Swizzle {
-    None,
-    B32,
-    B64,
-    B128,
-}
-
-impl Swizzle {
-    pub const fn span(self) -> u32 {
-        match self {
-            Self::None => 0,
-            Self::B32 => 32,
-            Self::B64 => 64,
-            Self::B128 => 128,
-        }
-    }
-
-    /// Where the byte is that would be at `at`: every 128 bytes, the next number is put over that of 16 bytes.
-    pub const fn apply(self, at: u32) -> u32 {
-        let numbers = match self {
-            Self::None => 1,
-            Self::B32 => 2,
-            Self::B64 => 4,
-            Self::B128 => 8,
-        };
-        at ^ (at / 128 % numbers * 16)
-    }
-}
-
-/// Where a tensor map puts a byte of a box that starts at `to`: number `byte` of row `row`, all of which have so many.
-pub const fn box_address(swizzle: Swizzle, to: u32, row: u32, row_bytes: u32, byte: u32) -> u32 {
-    let apart = if row_bytes > swizzle.span() { row_bytes } else { swizzle.span() };
-    swizzle.apply(to + row * apart + byte)
-}
+/// How a tensor map or a matrix descriptor scatters 16 bytes within a line of so many (owned once by `rime-cute`).
+pub use rime_cute::{SwizzleMode as Swizzle, box_address};
 
 /// Where an operand of `wgmma` or `tcgen05` is in shared memory, by its descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

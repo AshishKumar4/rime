@@ -1,3 +1,4 @@
+import RimeCute.Funs
 import RimePtx.Funs
 import Rime.Canon.Slices
 
@@ -54,28 +55,28 @@ private theorem nat_div_mod_extract {lo mid hi p q : ℕ} (hp : 0 < p)
     Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hmid]
 
 /-- Expected `SwizzleMode::desc_code` value in `0..3`. -/
-def swizzleCode : codegen.ir.SwizzleMode → ℕ
+def swizzleCode : _root_.rime_cute.swizzle.SwizzleMode → ℕ
   | .None => 0
   | .B32 => 3
   | .B64 => 2
   | .B128 => 1
 
 @[step]
-theorem desc_code_spec (s : codegen.ir.SwizzleMode) :
-    codegen.ir.SwizzleMode.desc_code s ⦃ c => c.val = swizzleCode s ∧ c.val < 4 ⦄ := by
-  cases s <;> simp [codegen.ir.SwizzleMode.desc_code, swizzleCode]
+theorem desc_code_spec (s : _root_.rime_cute.swizzle.SwizzleMode) :
+    _root_.rime_cute.swizzle.SwizzleMode.desc_code s ⦃ c => c.val = swizzleCode s ∧ c.val < 4 ⦄ := by
+  cases s <;> simp [_root_.rime_cute.swizzle.SwizzleMode.desc_code, swizzleCode]
 
-theorem swizzleCode_lt (s : codegen.ir.SwizzleMode) : swizzleCode s < 4 := by cases s <;> decide
+theorem swizzleCode_lt (s : _root_.rime_cute.swizzle.SwizzleMode) : swizzleCode s < 4 := by cases s <;> decide
 
 /-- The value `encode_smem_matrix_desc` packs, never panicking: what each field reads as is
 `Rime.Ptx.encode_smem_matrix_desc_spec`'s, by nvgpu-lean's decoder. -/
 @[step]
 theorem encode_smem_matrix_desc_val
-    (start_addr lbo sbo : Std.U32) (base_off : Std.U8) (swz : codegen.ir.SwizzleMode) :
-    codegen.ir.encode_smem_matrix_desc start_addr lbo sbo base_off swz ⦃ d =>
+    (start_addr lbo sbo : Std.U32) (base_off : Std.U8) (swz : _root_.rime_cute.swizzle.SwizzleMode) :
+    _root_.rime_cute.swizzle.encode_smem_matrix_desc start_addr lbo sbo base_off swz ⦃ d =>
       d.val = start_addr.val / 16 % 2 ^ 14 + lbo.val / 16 % 2 ^ 14 * 2 ^ 16 + sbo.val / 16 % 2 ^ 14 * 2 ^ 32 +
         base_off.val % 8 * 2 ^ 49 + swizzleCode swz * 2 ^ 62 ⦄ := by
-  unfold codegen.ir.encode_smem_matrix_desc
+  unfold _root_.rime_cute.swizzle.encode_smem_matrix_desc
   step*
   have h0 : start_enc.val = (start_addr.val / 16) % 2 ^ 14 := by
     have hc : i1.val = i.val := by rw [i1_post]; scalar_tac
@@ -134,11 +135,11 @@ theorem encode_smem_matrix_desc_val
 
 /-- The value `encode_tcgen05_smem_desc` packs: Hopper's, with version bit 46 set. -/
 theorem encode_tcgen05_smem_desc_val
-    (start_addr lbo sbo : Std.U32) (base_off : Std.U8) (swz : codegen.ir.SwizzleMode) :
-    codegen.ir.encode_tcgen05_smem_desc start_addr lbo sbo base_off swz ⦃ d =>
+    (start_addr lbo sbo : Std.U32) (base_off : Std.U8) (swz : _root_.rime_cute.swizzle.SwizzleMode) :
+    _root_.rime_cute.swizzle.encode_tcgen05_smem_desc start_addr lbo sbo base_off swz ⦃ d =>
       d.val = start_addr.val / 16 % 2 ^ 14 + lbo.val / 16 % 2 ^ 14 * 2 ^ 16 + sbo.val / 16 % 2 ^ 14 * 2 ^ 32 +
         base_off.val % 8 * 2 ^ 49 + swizzleCode swz * 2 ^ 62 + 2 ^ 46 ⦄ := by
-  unfold codegen.ir.encode_tcgen05_smem_desc
+  unfold _root_.rime_cute.swizzle.encode_tcgen05_smem_desc
   step as ⟨base, hbase⟩
   have hsw := swizzleCode_lt swz
   have hbit46 : (base.val / 2 ^ 46) % 2 = 0 := by rw [hbase]; omega

@@ -16,3 +16,4 @@
 --start-from=rime_schedule::plan::wavefronts
 --start-from=rime_schedule::plan::peak_live_register_words
 --start-from=rime_schedule::plan::live_registers_tiles
+--include=rime_cute::swizzle::_

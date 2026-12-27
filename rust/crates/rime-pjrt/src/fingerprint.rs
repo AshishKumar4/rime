@@ -28,8 +28,10 @@ pub(crate) fn fingerprint(program: &Program, options: &Options, target: &Target)
     out.write_str(env!("CARGO_PKG_VERSION"));
     out.write_u32(options.replicas);
     out.write_u32(options.partitions);
-    out.write_u64(options.devices.len() as u64);
-    options.devices.iter().for_each(|device| out.write_i64(*device));
+    let ranks = if options.devices.is_empty() { &target.devices } else { &options.devices };
+    let selected = ranks.iter().take(options.partitions as usize);
+    out.write_u64(selected.len() as u64);
+    selected.clone().for_each(|device| out.write_i64(*device));
     out.write_str(&format!("{:?} {:?}", options.inputs, options.outputs));
     out.write_bool(options.deterministic);
     out.write_bool(target.device.is_some());
@@ -44,8 +46,6 @@ pub(crate) fn fingerprint(program: &Program, options: &Options, target: &Target)
         out.write_u64(device.l2_bytes);
         out.write_u16(device.driver_ptx_major);
         out.write_u16(device.driver_ptx_minor);
-        let ranks = if options.devices.is_empty() { &target.devices } else { &options.devices };
-        let selected = ranks.iter().take(options.partitions as usize);
         for a in selected.clone() {
             for b in selected.clone() {
                 out.write_bool(target.peers.contains(&(*a, *b)));

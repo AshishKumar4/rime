@@ -982,16 +982,8 @@ pub fn plan_resources(
 }
 
 /// Derived-limit tile splitting: splits `(tile_m, tile_n, tile_k, stages)` from `TargetCapabilities`
-/// and element byte sizes until SMEM & TMEM fit cleanly — NEVER hitting a static cap or silently
-/// falling back to XLA.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DerivedTile {
-    pub tile_m: u32,
-    pub tile_n: u32,
-    pub tile_k: u32,
-    pub stages: u32,
-    pub smem_bytes: u64,
-}
+/// and element byte sizes until SMEM & TMEM fit cleanly — owned once by `rime-cute`.
+pub use rime_cute::DerivedTile;
 
 #[inline]
 const fn tile_stage_bytes(tm: u32, tn: u32, tk: u32, elem_bytes: u64) -> Option<u64> {

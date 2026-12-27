@@ -6,9 +6,9 @@
 //! a shape the target does not support.
 
 #[cfg(not(miri))]
-use std::collections::BTreeMap;
+use std::sync::LazyLock;
 #[cfg(not(miri))]
-use std::sync::{Mutex, PoisonError};
+use crate::codegen::cache::Cache;
 
 #[cfg(not(miri))]
 use crate::codegen::abi::encode_formal_abi;
@@ -54,7 +54,7 @@ type KernelOnDevice = ([u8; 32], u32, u64, Vec<u32>);
 /// What [`audit_protocol`] found in each kernel it accepted in this process ([`KernelOnDevice`]). Emission is
 /// deterministic and a compiler emits one kernel for every plan, compile and repeated layer, so each is executed once.
 #[cfg(not(miri))]
-static AUDITED: Mutex<BTreeMap<KernelOnDevice, Audited>> = Mutex::new(BTreeMap::new());
+static AUDITED: LazyLock<Cache<KernelOnDevice, Audited, String>> = LazyLock::new(Cache::default);
 
 /// Runs [`audit_protocol`] unless this exact kernel already passed it: `formal_abi` holds the digest of the
 /// printed text, which names the target.
@@ -68,13 +68,7 @@ fn audit_once(
     let digest = *blake3::hash(&encode_formal_abi(formal_abi)?).as_bytes();
     // A kernel's turns are its emitter's to state: the same text audited for more of them proves nothing for fewer.
     let kernel_on_device = (digest, facts.max_smem_bytes, turns, kernel.body.fold_blocks.clone());
-    let audited = || AUDITED.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(found) = audited().get(&kernel_on_device) {
-        return Ok(found.clone());
-    }
-    let found = audit_protocol(kernel, formal_abi, facts, turns)?;
-    audited().insert(kernel_on_device, found.clone());
-    Ok(found)
+    AUDITED.get_or_build(kernel_on_device, || audit_protocol(kernel, formal_abi, facts, turns))
 }
 
 #[cfg(miri)]

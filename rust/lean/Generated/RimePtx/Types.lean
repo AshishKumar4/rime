@@ -23,6 +23,164 @@ namespace rime_ptx
 variable [Division]
 set_option linter.concreteInstances false
 
+/-- [rime_cute::copy::TmaSpecError]
+    Source: 'crates/rime-cute/src/copy.rs', lines 160:0-160:21
+    Name pattern: [rime_cute::copy::TmaSpecError]
+    Visibility: public -/
+@[rime_discriminant isize, rust_type "rime_cute::copy::TmaSpecError"]
+inductive rime_cute.copy.TmaSpecError where
+| TargetDoesNotSupportTma : rime_cute.copy.TmaSpecError
+| DataTypeRequiresBlackwell : rime_cute.copy.TmaSpecError
+| SwizzleRequiresBlackwell : rime_cute.copy.TmaSpecError
+| InvalidRank : Std.U32 → rime_cute.copy.TmaSpecError
+| GlobalDimOutOfRange : Std.U32 → Std.U64 → rime_cute.copy.TmaSpecError
+| GlobalStrideUnaligned : Std.U32 → Std.U64 → rime_cute.copy.TmaSpecError
+| GlobalStrideOutOfRange : Std.U32 → Std.U64 → rime_cute.copy.TmaSpecError
+| BoxDimOutOfRange : Std.U32 → Std.U32 → rime_cute.copy.TmaSpecError
+| InnerBoxBytesInvalid : Std.U64 → rime_cute.copy.TmaSpecError
+| InnerBoxExceedsSwizzle : Std.U64 → Std.U64 → rime_cute.copy.TmaSpecError
+| ElementStrideOutOfRange : Std.U32 → Std.U32 → rime_cute.copy.TmaSpecError
+| NanOobRequiresFloatType : rime_cute.copy.TmaSpecError
+| InterleaveB32RequiresSwizzleB32 : rime_cute.copy.TmaSpecError
+| GlobalAddressMisaligned : Std.U64 → rime_cute.copy.TmaSpecError
+| NonCanonicalUnusedSlot : Std.U32 → rime_cute.copy.TmaSpecError
+| ArithmeticOverflow : rime_cute.copy.TmaSpecError
+
+/-- [rime_cute::copy::TmaDataType]
+    Source: 'crates/rime-cute/src/copy.rs', lines 183:0-183:20
+    Name pattern: [rime_cute::copy::TmaDataType]
+    Visibility: public -/
+@[rime_discriminant u32, rust_type "rime_cute::copy::TmaDataType"]
+inductive rime_cute.copy.TmaDataType where
+| Uint8 : rime_cute.copy.TmaDataType
+| Uint16 : rime_cute.copy.TmaDataType
+| Uint32 : rime_cute.copy.TmaDataType
+| Int32 : rime_cute.copy.TmaDataType
+| Uint64 : rime_cute.copy.TmaDataType
+| Int64 : rime_cute.copy.TmaDataType
+| Float16 : rime_cute.copy.TmaDataType
+| Float32 : rime_cute.copy.TmaDataType
+| Float64 : rime_cute.copy.TmaDataType
+| BFloat16 : rime_cute.copy.TmaDataType
+| Float32Ftz : rime_cute.copy.TmaDataType
+| TFloat32 : rime_cute.copy.TmaDataType
+| TFloat32Ftz : rime_cute.copy.TmaDataType
+| U4x16Align8B : rime_cute.copy.TmaDataType
+| U4x16Align16B : rime_cute.copy.TmaDataType
+| U6x16Align16B : rime_cute.copy.TmaDataType
+
+/-- [rime_cute::copy::TmaInterleave]
+    Source: 'crates/rime-cute/src/copy.rs', lines 333:0-333:22
+    Name pattern: [rime_cute::copy::TmaInterleave]
+    Visibility: public -/
+@[rime_discriminant u32, rust_type "rime_cute::copy::TmaInterleave"]
+inductive rime_cute.copy.TmaInterleave where
+| None : rime_cute.copy.TmaInterleave
+| B16 : rime_cute.copy.TmaInterleave
+| B32 : rime_cute.copy.TmaInterleave
+
+/-- [rime_cute::copy::TmaL2Promotion]
+    Source: 'crates/rime-cute/src/copy.rs', lines 363:0-363:23
+    Name pattern: [rime_cute::copy::TmaL2Promotion]
+    Visibility: public -/
+@[rime_discriminant u32, rust_type "rime_cute::copy::TmaL2Promotion"]
+inductive rime_cute.copy.TmaL2Promotion where
+| None : rime_cute.copy.TmaL2Promotion
+| B64 : rime_cute.copy.TmaL2Promotion
+| B128 : rime_cute.copy.TmaL2Promotion
+| B256 : rime_cute.copy.TmaL2Promotion
+
+/-- [rime_cute::copy::TmaOobFill]
+    Source: 'crates/rime-cute/src/copy.rs', lines 386:0-386:19
+    Name pattern: [rime_cute::copy::TmaOobFill]
+    Visibility: public -/
+@[rime_discriminant u32, rust_type "rime_cute::copy::TmaOobFill"]
+inductive rime_cute.copy.TmaOobFill where
+| Zero : rime_cute.copy.TmaOobFill
+| NanRequestZeroFma : rime_cute.copy.TmaOobFill
+
+/-- [rime_cute::copy::TmaWireError]
+    Source: 'crates/rime-cute/src/copy.rs', lines 407:0-407:21
+    Name pattern: [rime_cute::copy::TmaWireError]
+    Visibility: public -/
+@[rime_discriminant isize, rust_type "rime_cute::copy::TmaWireError"]
+inductive rime_cute.copy.TmaWireError where
+| UnexpectedEof : rime_cute.copy.TmaWireError
+| TrailingBytes : rime_cute.copy.TmaWireError
+| InvalidRank : Std.U32 → rime_cute.copy.TmaWireError
+| UnknownDataType : Std.U32 → rime_cute.copy.TmaWireError
+| UnknownInterleave : Std.U32 → rime_cute.copy.TmaWireError
+| UnknownSwizzle : Std.U32 → rime_cute.copy.TmaWireError
+| UnknownL2Promotion : Std.U32 → rime_cute.copy.TmaWireError
+| UnknownOobFill : Std.U32 → rime_cute.copy.TmaWireError
+| NonCanonicalUnusedSlot : Std.U32 → rime_cute.copy.TmaWireError
+| UnknownBindingTag : Std.U8 → rime_cute.copy.TmaWireError
+| TooManyBindings : Std.Usize → rime_cute.copy.TmaWireError
+
+/-- [rime_cute::swizzle::TmaSwizzle]
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 238:0-238:19
+    Name pattern: [rime_cute::swizzle::TmaSwizzle]
+    Visibility: public -/
+@[rime_discriminant u32, rust_type "rime_cute::swizzle::TmaSwizzle"]
+inductive rime_cute.swizzle.TmaSwizzle where
+| None : rime_cute.swizzle.TmaSwizzle
+| B32 : rime_cute.swizzle.TmaSwizzle
+| B64 : rime_cute.swizzle.TmaSwizzle
+| B128 : rime_cute.swizzle.TmaSwizzle
+| B128Atom32B : rime_cute.swizzle.TmaSwizzle
+| B128Atom32BFlip8B : rime_cute.swizzle.TmaSwizzle
+| B128Atom64B : rime_cute.swizzle.TmaSwizzle
+
+/-- [rime_cute::copy::TmaTiledSpec]
+    Source: 'crates/rime-cute/src/copy.rs', lines 425:0-425:23
+    Name pattern: [rime_cute::copy::TmaTiledSpec]
+    Visibility: public -/
+@[rust_type "rime_cute::copy::TmaTiledSpec"]
+structure rime_cute.copy.TmaTiledSpec where
+  rank : Std.U32
+  data_type : rime_cute.copy.TmaDataType
+  global_dim : Array Std.U64 5#usize
+  global_stride_bytes : Array Std.U64 4#usize
+  box_dim : Array Std.U32 5#usize
+  element_stride : Array Std.U32 5#usize
+  interleave : rime_cute.copy.TmaInterleave
+  swizzle : rime_cute.swizzle.TmaSwizzle
+  l2_promotion : rime_cute.copy.TmaL2Promotion
+  oob_fill : rime_cute.copy.TmaOobFill
+
+/-- [rime_cute::layout::LayoutError]
+    Source: 'crates/rime-cute/src/layout.rs', lines 14:0-14:20
+    Name pattern: [rime_cute::layout::LayoutError]
+    Visibility: public -/
+@[rime_discriminant isize, rust_type "rime_cute::layout::LayoutError"]
+inductive rime_cute.layout.LayoutError where
+| ZeroExtent : rime_cute.layout.LayoutError
+| CongruenceMismatch : rime_cute.layout.LayoutError
+| Overflow : rime_cute.layout.LayoutError
+| IndivisibleCompose : rime_cute.layout.LayoutError
+| InvalidComplement : rime_cute.layout.LayoutError
+| OutOfBounds : rime_cute.layout.LayoutError
+
+/-- [rime_cute::storage::SmemStorage]
+    Source: 'crates/rime-cute/src/storage.rs', lines 10:0-10:22
+    Name pattern: [rime_cute::storage::SmemStorage]
+    Visibility: public -/
+@[rust_type "rime_cute::storage::SmemStorage"]
+structure rime_cute.storage.SmemStorage where
+  «end» : Std.U32
+  alignment : Std.U32
+
+/-- [rime_cute::swizzle::SwizzleMode]
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 136:0-136:20
+    Name pattern: [rime_cute::swizzle::SwizzleMode]
+    Visibility: public -/
+@[rime_discriminant isize, rust_type "rime_cute::swizzle::SwizzleMode"]
+inductive rime_cute.swizzle.SwizzleMode where
+| None : rime_cute.swizzle.SwizzleMode
+| B32 : rime_cute.swizzle.SwizzleMode
+| B64 : rime_cute.swizzle.SwizzleMode
+| B128 : rime_cute.swizzle.SwizzleMode
+
 /-- [rime_facts::TargetSm]
     Source: 'crates/rime-facts/src/lib.rs', lines 25:0-25:17
     Name pattern: [rime_facts::TargetSm]
@@ -55,73 +213,21 @@ inductive rime_facts.TargetSm where
 | TpuV6e : rime_facts.TargetSm
 | Tpu7x : rime_facts.TargetSm
 
-/-- [rime_ptx::codegen::tma::TmaOobFill]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 292:0-295:1
-    Visibility: public -/
-@[rime_discriminant u32]
-inductive codegen.tma.TmaOobFill where
-| Zero : codegen.tma.TmaOobFill
-| NanRequestZeroFma : codegen.tma.TmaOobFill
-
-/-- [rime_ptx::codegen::tma::TmaSwizzle]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 219:0-227:1
-    Visibility: public -/
-@[rime_discriminant u32]
-inductive codegen.tma.TmaSwizzle where
-| None : codegen.tma.TmaSwizzle
-| B32 : codegen.tma.TmaSwizzle
-| B64 : codegen.tma.TmaSwizzle
-| B128 : codegen.tma.TmaSwizzle
-| B128Atom32B : codegen.tma.TmaSwizzle
-| B128Atom32BFlip8B : codegen.tma.TmaSwizzle
-| B128Atom64B : codegen.tma.TmaSwizzle
-
-/-- [rime_ptx::codegen::tma::TmaInterleave]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 189:0-193:1
-    Visibility: public -/
-@[rime_discriminant u32]
-inductive codegen.tma.TmaInterleave where
-| None : codegen.tma.TmaInterleave
-| B16 : codegen.tma.TmaInterleave
-| B32 : codegen.tma.TmaInterleave
-
-/-- [rime_ptx::codegen::tma::TmaDataType]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 36:0-53:1
-    Visibility: public -/
-@[rime_discriminant u32]
-inductive codegen.tma.TmaDataType where
-| Uint8 : codegen.tma.TmaDataType
-| Uint16 : codegen.tma.TmaDataType
-| Uint32 : codegen.tma.TmaDataType
-| Int32 : codegen.tma.TmaDataType
-| Uint64 : codegen.tma.TmaDataType
-| Int64 : codegen.tma.TmaDataType
-| Float16 : codegen.tma.TmaDataType
-| Float32 : codegen.tma.TmaDataType
-| Float64 : codegen.tma.TmaDataType
-| BFloat16 : codegen.tma.TmaDataType
-| Float32Ftz : codegen.tma.TmaDataType
-| TFloat32 : codegen.tma.TmaDataType
-| TFloat32Ftz : codegen.tma.TmaDataType
-| U4x16Align8B : codegen.tma.TmaDataType
-| U4x16Align16B : codegen.tma.TmaDataType
-| U6x16Align16B : codegen.tma.TmaDataType
-
 /-- [rime_ptx::codegen::abi::FormalTmaExpectation]
     Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 71:0-80:1
     Visibility: public -/
 structure codegen.abi.FormalTmaExpectation where
   param_index : Std.U8
   rank : Std.U8
-  data_type : codegen.tma.TmaDataType
+  data_type : rime_cute.copy.TmaDataType
   box_dim : Array Std.U32 5#usize
   element_stride : Array Std.U32 5#usize
-  swizzle : codegen.tma.TmaSwizzle
-  interleave : codegen.tma.TmaInterleave
-  oob_fill : codegen.tma.TmaOobFill
+  swizzle : rime_cute.swizzle.TmaSwizzle
+  interleave : rime_cute.copy.TmaInterleave
+  oob_fill : rime_cute.copy.TmaOobFill
 
 /-- [rime_ptx::codegen::tma::BufferDType]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1126:0-1142:1
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 655:0-671:1
     Visibility: public -/
 @[rime_discriminant u8]
 inductive codegen.tma.BufferDType where
@@ -156,33 +262,8 @@ inductive codegen.abi.FormalParamRole where
 | ScalarF64 : codegen.abi.FormalParamRole
 | Scratch : Std.U8 → codegen.abi.FormalParamRole
 
-/-- [rime_ptx::codegen::tma::TmaL2Promotion]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 269:0-274:1
-    Visibility: public -/
-@[rime_discriminant u32]
-inductive codegen.tma.TmaL2Promotion where
-| None : codegen.tma.TmaL2Promotion
-| B64 : codegen.tma.TmaL2Promotion
-| B128 : codegen.tma.TmaL2Promotion
-| B256 : codegen.tma.TmaL2Promotion
-
-/-- [rime_ptx::codegen::tma::TmaTiledSpec]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 312:0-323:1
-    Visibility: public -/
-structure codegen.tma.TmaTiledSpec where
-  rank : Std.U32
-  data_type : codegen.tma.TmaDataType
-  global_dim : Array Std.U64 5#usize
-  global_stride_bytes : Array Std.U64 4#usize
-  box_dim : Array Std.U32 5#usize
-  element_stride : Array Std.U32 5#usize
-  interleave : codegen.tma.TmaInterleave
-  swizzle : codegen.tma.TmaSwizzle
-  l2_promotion : codegen.tma.TmaL2Promotion
-  oob_fill : codegen.tma.TmaOobFill
-
 /-- [rime_ptx::codegen::tma::KernelParamBinding]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 898:0-908:1
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 427:0-437:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.tma.KernelParamBinding where
@@ -190,11 +271,11 @@ inductive codegen.tma.KernelParamBinding where
 | DeviceRet : Std.U8 → codegen.tma.KernelParamBinding
 | TmaInput :
   Std.U8 →
-  codegen.tma.TmaTiledSpec →
+  rime_cute.copy.TmaTiledSpec →
   codegen.tma.KernelParamBinding
 | TmaOutput :
   Std.U8 →
-  codegen.tma.TmaTiledSpec →
+  rime_cute.copy.TmaTiledSpec →
   codegen.tma.KernelParamBinding
 | ScalarU32 : Std.U32 → codegen.tma.KernelParamBinding
 | ScalarU64 : Std.U64 → codegen.tma.KernelParamBinding
@@ -363,28 +444,6 @@ inductive codegen.abi.BufferRef where
 | Arg : Std.U8 → codegen.abi.BufferRef
 | Ret : Std.U8 → codegen.abi.BufferRef
 
-/-- [rime_ptx::codegen::tma::TmaSpecError]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 327:0-344:1
-    Visibility: public -/
-@[rime_discriminant isize]
-inductive codegen.tma.TmaSpecError where
-| TargetDoesNotSupportTma : codegen.tma.TmaSpecError
-| DataTypeRequiresBlackwell : codegen.tma.TmaSpecError
-| SwizzleRequiresBlackwell : codegen.tma.TmaSpecError
-| InvalidRank : Std.U32 → codegen.tma.TmaSpecError
-| GlobalDimOutOfRange : Std.U32 → Std.U64 → codegen.tma.TmaSpecError
-| GlobalStrideUnaligned : Std.U32 → Std.U64 → codegen.tma.TmaSpecError
-| GlobalStrideOutOfRange : Std.U32 → Std.U64 → codegen.tma.TmaSpecError
-| BoxDimOutOfRange : Std.U32 → Std.U32 → codegen.tma.TmaSpecError
-| InnerBoxBytesInvalid : Std.U64 → codegen.tma.TmaSpecError
-| InnerBoxExceedsSwizzle : Std.U64 → Std.U64 → codegen.tma.TmaSpecError
-| ElementStrideOutOfRange : Std.U32 → Std.U32 → codegen.tma.TmaSpecError
-| NanOobRequiresFloatType : codegen.tma.TmaSpecError
-| InterleaveB32RequiresSwizzleB32 : codegen.tma.TmaSpecError
-| GlobalAddressMisaligned : Std.U64 → codegen.tma.TmaSpecError
-| NonCanonicalUnusedSlot : Std.U32 → codegen.tma.TmaSpecError
-| ArithmeticOverflow : codegen.tma.TmaSpecError
-
 /-- [rime_ptx::codegen::abi::AbiError]
     Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 1797:0-1826:1
     Visibility: public -/
@@ -428,7 +487,7 @@ inductive codegen.abi.AbiError where
   Std.U8 →
   codegen.tma.BufferDType →
   codegen.abi.AbiError
-| TmaIllegal : Std.U8 → codegen.tma.TmaSpecError → codegen.abi.AbiError
+| TmaIllegal : Std.U8 → rime_cute.copy.TmaSpecError → codegen.abi.AbiError
 | AliasNotAllowed : Std.U8 → Std.U8 → codegen.abi.AbiError
 | AliasMissing : Std.U8 → Std.U8 → codegen.abi.AbiError
 | BlockMismatch :
@@ -458,7 +517,7 @@ structure codegen.abi.CertifiedLaunch where
   bindings : alloc.vec.Vec codegen.tma.KernelParamBinding
 
 /-- [rime_ptx::codegen::tma::BufferContract]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1231:0-1235:1
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 760:0-764:1
     Visibility: public -/
 structure codegen.tma.BufferContract where
   dtype : codegen.tma.BufferDType
@@ -542,7 +601,7 @@ inductive codegen.attention.plan.AttentionPlanError where
   codegen.attention.plan.AttentionPlanError
 
 /-- [rime_ptx::codegen::ir::MmaDType]
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 204:0-212:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 158:0-166:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.ir.MmaDType where
@@ -605,16 +664,6 @@ inductive codegen.legalize.NvidiaIsaFamily where
 | BlackwellTcgen05Tmem : codegen.legalize.NvidiaIsaFamily
 | BlackwellConsumerMmaTma : codegen.legalize.NvidiaIsaFamily
 
-/-- [rime_ptx::codegen::ir::SwizzleMode]
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 97:0-102:1
-    Visibility: public -/
-@[rime_discriminant isize]
-inductive codegen.ir.SwizzleMode where
-| None : codegen.ir.SwizzleMode
-| B32 : codegen.ir.SwizzleMode
-| B64 : codegen.ir.SwizzleMode
-| B128 : codegen.ir.SwizzleMode
-
 /-- [rime_ptx::codegen::attention::plan::AttentionLaunchPlan]
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 171:0-193:1
     Visibility: public -/
@@ -636,7 +685,7 @@ structure codegen.attention.plan.AttentionLaunchPlan where
   tmem_columns : Std.U32
   kv_splits : Std.U32
   page_size : Std.U32
-  swizzle : codegen.ir.SwizzleMode
+  swizzle : rime_cute.swizzle.SwizzleMode
 
 /-- [rime_ptx::codegen::attention::plan::PrefillTileConfig]
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 197:0-232:1
@@ -853,7 +902,7 @@ structure codegen.gemm.plan.GemmLaunchPlan where
   uses_tma : Bool
   b_uses_tma : Bool
   splits : Std.U32
-  swizzle : codegen.ir.SwizzleMode
+  swizzle : rime_cute.swizzle.SwizzleMode
   active_ctas : Std.U32
 
 /-- [rime_ptx::codegen::gemm::plan::RawOperand]
@@ -880,18 +929,8 @@ structure codegen.gemm.plan.GemmRows where
   a_raw : codegen.gemm.plan.RawOperand
   b_raw : codegen.gemm.plan.RawOperand
 
-/-- [rime_ptx::codegen::ir::SmemMatrixDesc]
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 488:0-495:1
-    Visibility: public -/
-structure codegen.ir.SmemMatrixDesc where
-  start : Std.U32
-  lbo : Std.U32
-  sbo : Std.U32
-  base_offset : Std.U8
-  swizzle : codegen.ir.SwizzleMode
-
 /-- [rime_ptx::codegen::ir::Tcgen05Shape]
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 522:0-527:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 422:0-427:1
     Visibility: public -/
 structure codegen.ir.Tcgen05Shape where
   m : Std.U32
@@ -932,43 +971,8 @@ structure codegen.legalize.LegalizedIsaPlan where
   warp_group_threads : Std.U32
   cta_group_size : Std.U32
 
-/-- [rime_ptx::codegen::recurrence::RecurrenceStage]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 180:0-187:1
-    Visibility: public -/
-@[rime_discriminant isize]
-inductive codegen.recurrence.RecurrenceStage where
-| IntraChunkSolve : codegen.recurrence.RecurrenceStage
-| InterChunkState : codegen.recurrence.RecurrenceStage
-| ChunkOutput : codegen.recurrence.RecurrenceStage
-
-/-- [rime_ptx::codegen::recurrence::DecayKind]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 191:0-195:1
-    Visibility: public -/
-@[rime_discriminant isize]
-inductive codegen.recurrence.DecayKind where
-| None : codegen.recurrence.DecayKind
-| PerHead : codegen.recurrence.DecayKind
-| PerKeyDim : codegen.recurrence.DecayKind
-
-/-- [rime_ptx::codegen::recurrence::plan::RecurrenceKernelKind]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 24:0-36:1
-    Visibility: public -/
-@[rime_discriminant isize]
-inductive codegen.recurrence.plan.RecurrenceKernelKind where
-| ChunkIntra : codegen.recurrence.plan.RecurrenceKernelKind
-| ChunkState : codegen.recurrence.plan.RecurrenceKernelKind
-| ChunkOutput : codegen.recurrence.plan.RecurrenceKernelKind
-| RecurrentStep : codegen.recurrence.plan.RecurrenceKernelKind
-| RecurrentStepPool : codegen.recurrence.plan.RecurrenceKernelKind
-| RecurrentStepStaged : codegen.recurrence.plan.RecurrenceKernelKind
-| RecurrentBackward : codegen.recurrence.plan.RecurrenceKernelKind
-| ChunkBwdDqDh : codegen.recurrence.plan.RecurrenceKernelKind
-| ChunkBwdWyKey : codegen.recurrence.plan.RecurrenceKernelKind
-| DepthwiseConv1dFwd : codegen.recurrence.plan.RecurrenceKernelKind
-| DepthwiseConv1dBwd : codegen.recurrence.plan.RecurrenceKernelKind
-
 /-- [rime_ptx::codegen::recurrence::plan::RecurrencePlanError]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 58:0-68:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 60:0-70:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.recurrence.plan.RecurrencePlanError where
@@ -984,8 +988,43 @@ inductive codegen.recurrence.plan.RecurrencePlanError where
   codegen.legalize.IsaLegalityError →
   codegen.recurrence.plan.RecurrencePlanError
 
+/-- [rime_ptx::codegen::recurrence::RecurrenceStage]
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 190:0-197:1
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.recurrence.RecurrenceStage where
+| IntraChunkSolve : codegen.recurrence.RecurrenceStage
+| InterChunkState : codegen.recurrence.RecurrenceStage
+| ChunkOutput : codegen.recurrence.RecurrenceStage
+
+/-- [rime_ptx::codegen::recurrence::DecayKind]
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 201:0-205:1
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.recurrence.DecayKind where
+| None : codegen.recurrence.DecayKind
+| PerHead : codegen.recurrence.DecayKind
+| PerKeyDim : codegen.recurrence.DecayKind
+
+/-- [rime_ptx::codegen::recurrence::plan::RecurrenceKernelKind]
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 26:0-38:1
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive codegen.recurrence.plan.RecurrenceKernelKind where
+| ChunkIntra : codegen.recurrence.plan.RecurrenceKernelKind
+| ChunkState : codegen.recurrence.plan.RecurrenceKernelKind
+| ChunkOutput : codegen.recurrence.plan.RecurrenceKernelKind
+| RecurrentStep : codegen.recurrence.plan.RecurrenceKernelKind
+| RecurrentStepPool : codegen.recurrence.plan.RecurrenceKernelKind
+| RecurrentStepStaged : codegen.recurrence.plan.RecurrenceKernelKind
+| RecurrentBackward : codegen.recurrence.plan.RecurrenceKernelKind
+| ChunkBwdDqDh : codegen.recurrence.plan.RecurrenceKernelKind
+| ChunkBwdWyKey : codegen.recurrence.plan.RecurrenceKernelKind
+| DepthwiseConv1dFwd : codegen.recurrence.plan.RecurrenceKernelKind
+| DepthwiseConv1dBwd : codegen.recurrence.plan.RecurrenceKernelKind
+
 /-- [rime_ptx::codegen::recurrence::plan::RecurrencePlanRequest]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 72:0-92:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 74:0-94:1
     Visibility: public -/
 structure codegen.recurrence.plan.RecurrencePlanRequest where
   kind : codegen.recurrence.plan.RecurrenceKernelKind
@@ -1009,7 +1048,7 @@ structure codegen.recurrence.plan.RecurrencePlanRequest where
   requested_value_block : Std.U32
 
 /-- [rime_ptx::codegen::recurrence::plan::RecurrenceLaunchPlan]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 96:0-114:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 98:0-116:1
     Visibility: public -/
 structure codegen.recurrence.plan.RecurrenceLaunchPlan where
   family : codegen.legalize.NvidiaIsaFamily
@@ -1021,13 +1060,13 @@ structure codegen.recurrence.plan.RecurrenceLaunchPlan where
   threads_per_block : Std.U32
   smem_bytes : Std.U32
   tmem_columns : Std.U32
-  swizzle : codegen.ir.SwizzleMode
-  v_swizzle : codegen.ir.SwizzleMode
+  swizzle : rime_cute.swizzle.SwizzleMode
+  v_swizzle : rime_cute.swizzle.SwizzleMode
   k_outer_box : Std.U32
   v_outer_box : Std.U32
 
 /-- [rime_ptx::codegen::recurrence::plan::ChunkedRecurrenceConfig]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 118:0-127:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 120:0-129:1
     Visibility: public -/
 structure codegen.recurrence.plan.ChunkedRecurrenceConfig where
   family : codegen.legalize.NvidiaIsaFamily
@@ -1040,7 +1079,7 @@ structure codegen.recurrence.plan.ChunkedRecurrenceConfig where
   stages : Std.U32
 
 /-- [rime_ptx::codegen::recurrence::plan::ChunkedRecurrenceResources]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 131:0-139:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 133:0-141:1
     Visibility: public -/
 structure codegen.recurrence.plan.ChunkedRecurrenceResources where
   tile_m : Std.U32
@@ -1052,7 +1091,7 @@ structure codegen.recurrence.plan.ChunkedRecurrenceResources where
   direct_pkd_gram : Bool
 
 /-- [rime_ptx::codegen::recurrence::plan::ChunkBwdSmemLayout]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 991:0-1007:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 976:0-992:1
     Visibility: public -/
 structure codegen.recurrence.plan.ChunkBwdSmemLayout where
   total_bytes : Std.U32
@@ -1072,7 +1111,7 @@ structure codegen.recurrence.plan.ChunkBwdSmemLayout where
   sb_off : Std.U32
 
 /-- [rime_ptx::codegen::recurrence::plan::StagedStepSmemLayout]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1468:0-1479:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1285:0-1296:1
     Visibility: public -/
 structure codegen.recurrence.plan.StagedStepSmemLayout where
   q_off : Std.U32
@@ -1530,22 +1569,5 @@ inductive codegen.semantics.Comparison where
 | Le : codegen.semantics.Comparison
 | Gt : codegen.semantics.Comparison
 | Ge : codegen.semantics.Comparison
-
-/-- [rime_ptx::codegen::tma::TmaWireError]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 348:0-360:1
-    Visibility: public -/
-@[rime_discriminant isize]
-inductive codegen.tma.TmaWireError where
-| UnexpectedEof : codegen.tma.TmaWireError
-| TrailingBytes : codegen.tma.TmaWireError
-| InvalidRank : Std.U32 → codegen.tma.TmaWireError
-| UnknownDataType : Std.U32 → codegen.tma.TmaWireError
-| UnknownInterleave : Std.U32 → codegen.tma.TmaWireError
-| UnknownSwizzle : Std.U32 → codegen.tma.TmaWireError
-| UnknownL2Promotion : Std.U32 → codegen.tma.TmaWireError
-| UnknownOobFill : Std.U32 → codegen.tma.TmaWireError
-| NonCanonicalUnusedSlot : Std.U32 → codegen.tma.TmaWireError
-| UnknownBindingTag : Std.U8 → codegen.tma.TmaWireError
-| TooManyBindings : Std.Usize → codegen.tma.TmaWireError
 
 end rime_ptx

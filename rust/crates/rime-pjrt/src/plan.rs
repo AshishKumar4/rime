@@ -202,7 +202,7 @@ fn flatten(compiled: &Compiled, steps: &[Step], said: &mut Vec<Said>, loops: &mu
                 fills.extend(writes.iter().copied().map(storage));
                 "copy"
             }
-            Action::Exchange(..) | Action::Peer(..) => "exchange",
+            Action::Exchange(..) | Action::Peer(..) | Action::Land { .. } => "exchange",
             Action::Transfer { .. } => "transfer",
             Action::Barrier => {
                 data_reads.clear();
