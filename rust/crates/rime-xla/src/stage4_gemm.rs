@@ -2190,7 +2190,7 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
             plan.composite_name(),
             results_optional,
         )?;
-        return Ok(PlanResult { splits: pair.sums.launch_plan.map(|launch| launch.splits), ..finalized });
+        return Ok(finalized.with_product(&pair.sums));
     }
     let planned = match plan.plan_kernel() {
         Ok(p) => p,
@@ -2218,7 +2218,28 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         plan.composite_name(),
         results_optional,
     )?;
-    Ok(PlanResult { splits: planned.launch_plan.map(|launch| launch.splits), ..finalized })
+    Ok(finalized.with_product(&planned))
+}
+
+impl PlanResult {
+    fn with_product(mut self, kernel: &PlannedGemmKernel) -> Self {
+        self.gemm_launch = kernel.launch_plan;
+        self.splits = self.gemm_launch.map(|launch| launch.splits);
+        self
+    }
+
+    /// Quote the admitted tile with its actual operand programs on demand.
+    /// No PTX emission or second search of the tile space is needed.
+    pub fn gemm_seconds(&self) -> Result<Option<f64>, XlaError> {
+        let (Some(launch), PlanOutcome::Accepted(response)) = (&self.gemm_launch, &self.outcome) else {
+            return Ok(None);
+        };
+        let plan = Stage4GemmPlan::decode(&response.backend_config)?;
+        let (_, facts) = plan.to_spec_and_facts().map_err(|e| emission_failure(plan.composite_name(), e))?;
+        rime_ptx::codegen::cost::gemm_product_seconds(
+            &plan.req, launch, &facts, plan.b_kn, plan.hooks.hooks(), !response.scratch_buffers.is_empty(),
+        ).map_err(|e| XlaError::Wire(format!("GEMM launch price: {e:?}")))
+    }
 }
 
 /// The aliases of a product's results to its operands that `abi` states, the ABI of the launch writing its results,

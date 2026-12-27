@@ -3499,13 +3499,7 @@ fn split_sums<'a>(spec: Stage4GemmSpec, hooks: Hooks<'a>) -> Option<(Stage4GemmS
     if splits_itself || !finished || req.requested_splits == 1 {
         return None;
     }
-    let sums = GemmPlanRequest {
-        output_dtype: GemmOutputDType::F32,
-        epilogue: GemmEpilogue::Plain,
-        accumulate: false,
-        tiled_scales: false,
-        ..req
-    };
+    let sums = req.fp32_sums();
     Some((
         Stage4GemmSpec { req: sums, epilogue_scales: GemmEpilogueScales::default(), round_pre_act: false, ..spec },
         Hooks { epilogue: None, ..hooks },
@@ -3525,12 +3519,35 @@ fn plan_pair<'a>(
     let Some((sums_spec, sums_hooks)) = split_sums(spec, hooks) else {
         return Ok(None);
     };
+    // The sums often prefer a wider tile than the direct result.
+    // Compute the waves a split can save on the actual direct plan:
+    // the smaller grid of the scratch writer can invent idle SMs.
+    let direct = if spec.req.requested_splits == 0 {
+        match plan_dense(hooked_spec(spec, hooks), facts, hooks, Launch::Whole) {
+            Ok(kernel) => kernel.launch_plan,
+            Err(EmitError::Plan(_)) => None,
+            Err(err) => return Err(err),
+        }
+    } else {
+        None
+    };
+    if direct.is_some_and(|plan| !finished_splits(spec.req, plan, facts)) {
+        return Ok(None);
+    }
     let sums = plan_dense(sums_spec, facts, sums_hooks, Launch::Sums)?;
-    // Splits the request leaves to its plan pay for their finish too.
-    let finished = |plan: &GemmLaunchPlan| spec.req.requested_splits > 1 || finished_splits(sums_spec.req, *plan, facts);
-    let Some(plan) = sums.launch_plan.filter(|plan| plan.splits > 1 && finished(plan)) else {
+    let Some(plan) = sums.launch_plan.filter(|plan| plan.splits > 1) else {
         return Ok(None);
     };
+    if let Some(whole) = direct {
+        let seconds = |tile, pair| crate::codegen::cost::gemm_product_seconds(
+            &spec.req, tile, &facts, spec.b_kn, hooks, pair,
+        );
+        if let (Some(single), Some(split)) = (seconds(&whole, false)?, seconds(&plan, true)?)
+            && split >= single
+        {
+            return Ok(None);
+        }
+    }
     let req = spec.req;
     let out_cols = req.n / (1 + u32::from(req.epilogue.is_gated_packed()));
     let vec4 = finish_vectorized_v4(spec, hooks);

@@ -2027,6 +2027,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_direct_grid_can_fill_a_wave_even_when_fp32_scratch_uses_wider_tiles() {
+        let target_sm = TargetSm::Sm90a;
+        let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+        for (m, k, n) in [(128, 4096, 6144), (256, 12288, 4096)] {
+            let spec = Stage4GemmSpec {
+                target_sm, req: GemmPlanRequest { m, n, k, ..base_stage4_req() },
+                b_kn: true, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
+            };
+            let hooks = Hooks::default();
+            let direct = plan_stage4_gemm_hooked(spec, facts, hooks).unwrap().launch_plan.unwrap();
+            let tiles = m.div_ceil(direct.tile_m) * n.div_ceil(direct.tile_n);
+            assert!(tiles <= facts.multiprocessors && 2 * tiles > facts.multiprocessors);
+            assert!(plan_stage4_gemm_pair(spec, facts, hooks).unwrap().is_none());
+            let pinned = Stage4GemmSpec { req: GemmPlanRequest { requested_splits: 2, ..spec.req }, ..spec };
+            let pair = plan_stage4_gemm_pair(pinned, facts, hooks).unwrap().unwrap();
+            assert_eq!(pair.sums.launch_plan.unwrap().splits, 2);
+        }
+    }
+
     /// A bf16 product of 64 rows by 2048 columns over a depth of 4096 is 16 tiles on a B300's 148 processors: its kernel
     /// cannot add parts of the depth into a bf16 output, so the depth splits through FP32 sums a finish takes the
     /// output from, both launches planned as they are emitted; and an epilogue's program, which takes the depth whole in
