@@ -112,6 +112,11 @@ impl Writer<'_> {
             base == owner && rime_graph::overlap(at + off, span, first, length)
         };
         match &node.action {
+            Action::Launch { rets, scratch, .. } => {
+                rets.iter().any(|ret| overlaps(ret.slot, None)) || scratch.iter().any(|view| {
+                    view.writes && overlaps(view.slot, Some((view.first, view.span)))
+                })
+            }
             Action::Loop { body, .. } => body.nodes.iter().any(|node| self.writes_flag(node, flag)),
             Action::Fill { slot, span, .. } => overlaps(*slot, *span),
             Action::Barrier => false,
