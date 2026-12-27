@@ -318,7 +318,8 @@ impl Client {
         let alike = (asked.replicas, asked.partitions, &asked.inputs, &asked.outputs, asked.deterministic)
             == (own.replicas, own.partitions, &own.inputs, &own.outputs, own.deterministic);
         let fits = self.backend.target().memory.is_none_or(|most| compiled.bytes() <= most);
-        if !fits || !alike || !self.backend.target().same_routes(&compiled.steps, &devices) {
+        let target = self.backend.target();
+        if !fits || !alike || compiled.sku != target.sku() || !target.same_routes(&compiled.steps, &devices) {
             let options = Options { devices: devices.clone(), ..asked };
             let compiled = compile(Program::read(&made.code)?, &options, self.backend.target())?;
             return self.load(compiled, (made.code, given), devices);

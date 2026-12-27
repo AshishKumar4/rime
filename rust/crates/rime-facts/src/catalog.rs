@@ -965,7 +965,7 @@ impl TargetSpec {
     /// The bytes a second that each way of the link between two devices of its kind carries, as [`PEER_LINKS`] has
     /// the longest token-boundary prefix of its name (falling back to the canonical SKU device kind for aliases).
     pub fn peer_link_rate(&self) -> Option<f64> {
-        peer_link_rate_for_device(&self.device_kind)
+        peer_link_rate(&self.device_kind)
     }
 
     pub fn part(&self) -> Option<Measured> {
@@ -1428,6 +1428,25 @@ pub const PEER_LINKS: &[(&str, f64, &str)] = &[
     ("NVIDIA B300", 900e9, "NVIDIA B300 datasheet: NVLink 5, 1.8 TB/s"),
     ("NVIDIA RTX PRO 6000", 64e9, "NVIDIA RTX PRO 6000 Blackwell datasheet: PCI Express 5.0 x16"),
 ];
+
+/// Token-boundary lookup of bidirectional-per-direction peer link bandwidth (`PEER_LINKS`) for a
+/// reported GPU driver name or display kind, including form factors that share a compute SKU but
+/// use different interconnects, falling back to the canonical SKU device kind for aliases (e.g.
+/// `"NVIDIA GB200"` / `"NVIDIA GB300"`).
+pub fn peer_link_rate(device_kind: &str) -> Option<f64> {
+    let lookup = |kind: &str| {
+        PEER_LINKS
+            .iter()
+            .filter(|(prefix, ..)| device_prefix_matches(kind, prefix))
+            .max_by_key(|(prefix, ..)| prefix.len())
+            .map(|(_, rate, _)| *rate)
+    };
+    lookup(device_kind).or_else(|| {
+        crate::quote::canonical_device_kind(device_kind)
+            .filter(|&canonical| canonical != device_kind)
+            .and_then(lookup)
+    })
+}
 
 /// Strict architecture lookup by generation name.
 ///
@@ -2558,24 +2577,6 @@ pub fn target_with_deps_by_generation(generation: &str) -> Result<CatalogTarget,
 /// `"NVIDIA RTX A6000"`, `"NVIDIA GeForce RTX 4080"`, or `"NVIDIA RTX PRO 6000 Blackwell"`) using
 /// token-boundary prefix matching so `"NVIDIA A100"` never collides with `"NVIDIA A10"` and
 /// `"NVIDIA L40S"` never collides with `"NVIDIA L4"`.
-/// Token-boundary lookup of bidirectional-per-direction peer link bandwidth (`PEER_LINKS`) for a
-/// reported GPU driver name or display kind, falling back to the canonical SKU device kind for
-/// aliases (e.g. `"NVIDIA GB200"` / `"NVIDIA GB300"`).
-pub fn peer_link_rate_for_device(device_kind: &str) -> Option<f64> {
-    let lookup = |kind: &str| {
-        PEER_LINKS
-            .iter()
-            .filter(|(prefix, ..)| device_prefix_matches(kind, prefix))
-            .max_by_key(|(prefix, ..)| prefix.len())
-            .map(|(_, rate, _)| *rate)
-    };
-    lookup(device_kind).or_else(|| {
-        crate::quote::canonical_device_kind(device_kind)
-            .filter(|&canonical| canonical != device_kind)
-            .and_then(lookup)
-    })
-}
-
 pub fn resolve_generation(identifier: &str) -> Option<String> {
     let gens = generations();
     if let Some((gen_key, _)) = gens.iter().find(|(gen_key, _)| gen_key == identifier) {

@@ -4,12 +4,14 @@
 //! What this crate does not know is kept as [`Op::Unknown`] by name, and a program that has any is refused as a
 //! whole when it is compiled ([`crate::compile`]), with all of them listed.
 
+mod dot;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use rime_xla::loops::Pass;
 
 use crate::Error;
-use crate::composed::{Algorithm, Arithmetic, Convolution, Fourier, Maker, Norm, Places, Rounded, Windows};
+use crate::composed::{Algorithm, Convolution, Fourier, Maker, Norm, Places, Windows};
 use crate::exchange::{Exchange, Kind, together};
 use crate::flat::rename;
 use crate::number::{Class, Element, Number};
@@ -340,12 +342,14 @@ pub enum Compare {
     Lt,
 }
 
-/// Pairs of dimensions of the two operands. The result has the batch pairs, then what is left of each operand. Its
-/// operands are of one type, which the result's holds, and their products are summed in that.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Pairs of dimensions of the two operands. The result has the batch pairs, then what is left of each operand.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Dot {
     pub batch: Vec<(usize, usize)>,
     pub contract: Vec<(usize, usize)>,
+    /// The explicit DotAlgorithm sum type, after operand rounding.
+    /// An unspecified accumulator may be wider than the result.
+    pub accumulator: Option<Element>,
     /// Whether products of floats of 32 bits may round them to TF32 first, as a GPU does for a product that asks no
     /// more than `HIGH` precision of it (`IsTf32Allowed` in XLA's `algorithm_util.cc`; JAX's `Precision`), or whose
     /// algorithm says so.
@@ -947,36 +951,8 @@ impl Builder {
                     done = Some(maker.nodes);
                 }
             }
-            ("stablehlo.dot_general", [a, b], [result]) => {
-                let (x, y, to) = (shape(self, *a), shape(self, *b), shape(self, *result));
-                let Some(mut dot) = self.product(op, &x, &y, &to)? else {
-                    return invalid(format!("{name} does not make its result of its operands"));
-                };
-                // Operands of two types, or a result that does not hold them, are products in a type that holds both,
-                // rounded to the result's.
-                let arithmetic = match self.arithmetic(op)? {
-                    Some(arithmetic) => {
-                        dot.tf32 = arithmetic.rounded == [Rounded::Tf32; 2];
-                        Some(arithmetic)
-                    }
-                    None => [to.element, x.element, y.element, Element::F32, Element::F64]
-                        .into_iter()
-                        .find(|sum| sum.holds(x.element) && sum.holds(y.element))
-                        .map(|sum| Arithmetic { rounded: [Rounded::To(sum); 2], sum, components: [1; 2], products: 1 }),
-                };
-                let refused = |why: &str| vec![Node { op: Op::Unknown(why.into()), ..node.clone() }];
-                done = Some(match arithmetic {
-                    None => refused("stablehlo.dot_general of types that no one type holds"),
-                    // XLA's algorithms take each operand as one, its parts their own.
-                    Some(arithmetic) if arithmetic.components != [1; 2] => {
-                        refused("stablehlo.dot_general of operands of several components")
-                    }
-                    Some(arithmetic) => {
-                        let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
-                        maker.product(&dot, [*a, *b], &arithmetic, *result);
-                        maker.nodes
-                    }
-                });
+            ("stablehlo.dot_general", [_, _, ..], [result]) => {
+                done = Some(self.dot_general(op, &node.operands, *result)?);
             }
             ("stablehlo.bitcast_convert", [value], [result]) => {
                 let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
@@ -1377,7 +1353,6 @@ impl Builder {
                 (inside && into == to && into.element == from.element && are_starts(starts, into))
                     .then_some(Op::DynamicUpdateSlice)
             }
-            ("dot_general", [a, b], [to]) if number => self.dot(op, a, b, to)?,
             ("reduce", _, _) if number && ins.len() == 2 * outs.len() && !outs.is_empty() => {
                 return match self.reduce(op, ins, outs)? {
                     Some(found) => Ok(found),
@@ -1699,73 +1674,6 @@ impl Builder {
         Ok(fits.then_some(Op::Scatter(Scatter { unique, to, starts: own, by })))
     }
 
-    /// The product `op` is, of one type that its result's holds; where it says how to round its operands and sum their
-    /// products, or they are of other types, the operation [`Self::composed`] makes of it. `None` where it does not fit
-    /// its operands.
-    fn dot(&self, op: OpId, a: &Shape, b: &Shape, to: &Shape) -> Result<Option<Op>, Error> {
-        let Some(dot) = self.product(op, a, b, to)? else {
-            return Ok(None);
-        };
-        // What it says of scales or of sparsity would change its results. VHLO has a type that is none where nothing is
-        // said.
-        let says = |name: &str| {
-            self.attr(op, name).is_some_and(|attr| match &self.module.attrs[attr] {
-                Attr::Type(ty) => !matches!(self.module.types[*ty], Type::Other(_)),
-                _ => true,
-            })
-        };
-        if let Some(name) = ["block_scaling_config", "sparsity_config"].into_iter().find(|name| says(name)) {
-            return Ok(Some(Op::Unknown(format!("stablehlo.dot_general with its own {name}"))));
-        }
-        let plain = a.element == b.element && to.element.holds(a.element);
-        if self.arithmetic(op)?.is_some() || !plain {
-            return Ok(Some(Op::Unknown("stablehlo.dot_general".into())));
-        }
-        Ok(Some(Op::Dot(dot)))
-    }
-
-    /// What `op` says of how to round the operands of a product and sum their products (StableHLO's `DotAlgorithm`,
-    /// whose fields VHLO gives one by one and text as an `algorithm` of them); `None` where it says nothing.
-    fn arithmetic(&self, op: OpId) -> Result<Option<Arithmetic>, Error> {
-        let fields = match self.attr(op, "algorithm").map(|attr| &self.module.attrs[attr]) {
-            Some(Attr::Dict(fields)) => fields.clone(),
-            Some(_) => return self.unfit(op, "algorithm"),
-            None => self.module.ops[op].attrs.clone(),
-        };
-        let field = |name: &str| fields.iter().find(|(known, _)| known == name).map(|(_, attr)| &self.module.attrs[*attr]);
-        // VHLO has a type that is none where nothing is said.
-        let element = |name: &str| match field(name) {
-            Some(Attr::Type(ty)) => match &self.module.types[*ty] {
-                Type::Element(element) => Ok(Some(element.as_str())),
-                Type::Other(_) => Ok(None),
-                _ => self.unfit(op, name),
-            },
-            None => Ok(None),
-            Some(_) => self.unfit(op, name),
-        };
-        let Some(sum) = element("accumulation_type")? else {
-            return Ok(None);
-        };
-        let rounded = |name: &str| match element(name)? {
-            Some("tf32") => Ok(Rounded::Tf32),
-            Some(element) => Element::from_name(element).map_or_else(|| self.unfit(op, name), |element| Ok(Rounded::To(element))),
-            None => self.unfit(op, name),
-        };
-        let count = |name: &str| match field(name) {
-            Some(Attr::Integer { value, .. }) => u32::try_from(*value).ok().filter(|count| *count > 0).map_or_else(|| self.unfit(op, name), Ok),
-            _ => self.unfit(op, name),
-        };
-        let Some(sum) = Element::from_name(sum) else {
-            return self.unfit(op, "accumulation_type");
-        };
-        Ok(Some(Arithmetic {
-            rounded: [rounded("lhs_precision_type")?, rounded("rhs_precision_type")?],
-            sum,
-            components: [count("lhs_component_count")?, count("rhs_component_count")?],
-            products: count("num_primitive_operations")?,
-        }))
-    }
-
     /// Whether `op`, a product or a convolution, lets floats of 32 bits be rounded to TF32 for their products: where it
     /// asks no more than `HIGH` precision of either operand.
     fn lets_tf32(&self, op: OpId) -> bool {
@@ -1795,7 +1703,7 @@ impl Builder {
         let contract: Vec<_> = a_over.into_iter().zip(b_over).collect();
         let pairs = || batch.iter().chain(&contract);
         let alike = pairs().all(|(i, j)| a.dims[*i] == b.dims[*j]);
-        let dot = Dot { batch: batch.clone(), contract: contract.clone(), tf32: self.lets_tf32(op) };
+        let dot = Dot { batch: batch.clone(), contract: contract.clone(), tf32: self.lets_tf32(op), ..Dot::default() };
         let (a_free, b_free) = dot.free(a.dims.len(), b.dims.len());
         let distinct = a_free.len() + batch.len() + contract.len() == a.dims.len()
             && b_free.len() + batch.len() + contract.len() == b.dims.len();

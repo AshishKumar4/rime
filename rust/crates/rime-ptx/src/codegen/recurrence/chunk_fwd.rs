@@ -32,7 +32,7 @@ use crate::codegen::ratchet::Emitter;
 use crate::codegen::recurrence::chunk_bwd::{
     Access, Carry, Contribution, ChunkRecurrenceBwdSpec, ChunkSlots, CopyOrder, READOUT_PRED, READOUT_U32, SLICE, STAGE_F32, THREADS,
     COPY_U32, COPY_PRED, STAGE_U32, STAGE_PRED, STAGE_B32, SmemAccumMode, Staged, Tail, decay_tag,
-    emit_copy_rows, emit_stage_tile,
+    ChunkReadout, emit_copy_rows, emit_query_exponent, emit_stage_tile,
     emit_drain_tc_to_smem_f32, emit_load_global_ptr, emit_non_bw_lane_setup, emit_pack_f32_to_16, emit_pack_quad,
     MatrixResult, decay_columns, emit_rec_bwd_tc_mma_ss, emit_tile_addr, emit_tmem_eight, emit_unpack_16_to_f32,
     slice_byte_offset,
@@ -98,7 +98,7 @@ fn lower_quad(body: &mut Vec<String>, documents: bool, exponent: impl Fn(&mut Ve
 
 /// Scale the chunk's keys or values in the solve, or form the decay-weighted
 /// read tile for its transpose. Each row shares one head gate across its
-/// columns. Per-key exponents have the same contiguous layout as their keys.
+/// columns. Keywise scales retain the bank layout of the Gram's exponents.
 struct WyTile {
     matrix: bool,
     dtype: MmaDType,
@@ -128,10 +128,7 @@ impl WyTile {
             }
             DecayKind::PerKeyDim => {
                 body.push(format!("min.u32 %r_dc, %r_lc, {};", width - 4));
-                body.push(format!("mad.lo.u32 %r_idx, %r_lr, {width}, %r_dc;"));
-                body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-                body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
-                body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", gates.join(", ")));
+                emit_query_exponent(body, ChunkReadout::After, "%r_lr", Some(("%r_dc", width)), gates, "%r_saddr");
             }
             DecayKind::None => {}
         }
@@ -549,8 +546,8 @@ fn chunk_start(body: &mut Vec<String>, src: &str, stride_bytes: u64) {
 fn stage_exponents(body: &mut Vec<String>, dk: u32, hv: u32) {
     let bytes = token_stride(hv, dk) * 4;
     chunk_start(body, "%rd_g", bytes);
-    emit_copy_rows(body, "%rd_src", "%r_g_addr", CHUNK, dk * 4, dk * 4, bytes, CopyOrder::Linear,
-                   Tail::Last("%r_last"), THREADS, "GK");
+    emit_copy_rows(body, "%rd_src", "%r_g_addr", CHUNK, dk * 4, dk * 4, bytes,
+                   CopyOrder::Matrix { core: false }, Tail::Last("%r_last"), THREADS, "GK");
 }
 
 /// The entire first stage is one group, including the key exponents.
@@ -1427,7 +1424,8 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         };
         let heads = |of: u32, bytes: u32| u64::from(of) * u64::from(bytes);
         if matches!(req.decay, DecayKind::PerKeyDim) {
-            copy("%rd_g", layout.g_off, (dk * 4, dk * 4, heads(hv, dk * 4)), CopyOrder::Linear, Tail::Last("%r_last_ld"), "G");
+            copy("%rd_g", layout.g_off, (dk * 4, dk * 4, heads(hv, dk * 4)),
+                 CopyOrder::Matrix { core: false }, Tail::Last("%r_last_ld"), "G");
         }
         copy("%rd_k", layout.k_off, (dk * 2, dk_pad * 2, heads(hk, dk * 2)), matrix, Tail::Zeros("%r_valid_ld"), "K");
         if delta {
@@ -1486,8 +1484,8 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         let decay_state = |body: &mut Vec<String>| {
             if by_key {
                 body.push(format!("min.u32 %r_idx, %r_lr, {};", dk - 1));
-                body.push("mad.lo.u32 %r_saddr, %r_idx, 4, %r_g_addr;".into());
-                body.push(format!("ld.shared.f32 %f_gend, [%r_saddr+{}];", (c - 1) * dk * 4));
+                emit_query_exponent(body, ChunkReadout::After, &(c - 1).to_string(),
+                                    Some(("%r_idx", dk)), &["%f_gend"], "%r_saddr");
             } else if decays {
                 body.push(format!("ld.shared.f32 %f_gend, [%r_g_addr + {}];", (c - 1) * 4));
             }
@@ -1639,12 +1637,9 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                 let scales = if by_key {
                     let ends = &STAGE_F32[4..8];
                     let rows = &STAGE_F32[8..12];
-                    body.push("shl.b32 %r_soff, %r_lc, 2;".into());
-                    body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
-                    body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr+{}];", ends.join(", "), (c - 1) * dk * 4));
-                    body.push("shl.b32 %r_soff, %r_i, 4;".into());
-                    body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
-                    body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", rows.join(", ")));
+                    let columns = Some(("%r_lc", dk));
+                    emit_query_exponent(body, ChunkReadout::After, &(c - 1).to_string(), columns, ends, "%r_saddr");
+                    emit_query_exponent(body, ChunkReadout::After, "%r_lr", columns, rows, "%r_saddr");
                     for (end, row) in ends.iter().zip(rows) {
                         body.push(format!("sub.f32 {end}, {end}, {row};"));
                         body.push(format!("{ex2} {end}, {end};"));
@@ -1859,11 +1854,18 @@ fn plan_chunk_fwd_o_internal(
     }
     push_chunk_table(spec, &mut params, &mut arg_specs);
     params.push(pointer("p_out"));
+    let mut ret_specs = vec![output];
+    let mut shape = format!("_bv{bv}{}{}", if spec.wide { "_wide" } else { "" }, if spec.own { "_own" } else { "" });
+    if spec.score_tape {
+        params.push(pointer("p_scores"));
+        ret_specs.push(token_operand(io, hv, CHUNK));
+        shape.push_str("_scores");
+    }
     let launch = ChunkLaunch {
-        shape: format!("_bv{bv}{}{}", if spec.wide { "_wide" } else { "" }, if spec.own { "_own" } else { "" }),
+        shape,
         params,
         arg_specs,
-        ret_specs: vec![output],
+        ret_specs,
         grid_rules: [chunk_grid(spec), value_head_rows(hv), GridDimRule::Fixed(dv / bv)],
         value_block: bv,
         stages: 1,
@@ -1950,6 +1952,10 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     let out_bytes: u32 = if spec.wide { 4 } else { 2 };
     let mut columns = vec![("%rd_q", "%r_hk", dk * 2), ("%rd_k", "%r_hk", dk * 2), ("%rd_vn", "%r_h", dv * 2)];
     columns.push(("%rd_out", "%r_h", dv * out_bytes));
+    if spec.score_tape {
+        emit_load_global_ptr(&mut body, "%rd_scores", "p_scores");
+        columns.push(("%rd_scores", "%r_h", c * 2));
+    }
     if decays {
         columns.push(("%rd_g", "%r_h", if by_key { dk * 4 } else { 4 }));
     }
@@ -2014,6 +2020,29 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
             dk_pad * 2, false, false, false, "O_QK",
         );
         MatrixResult::Output.emit(&mut body, family, spec);
+    }
+    if spec.score_tape {
+        // Each score is independent of the block of values. Only block
+        // zero writes the shared result. The own-write term has its own
+        // adjoint, so save the coefficients before filling the diagonal.
+        body.push("bar.sync 0;".into());
+        if bv != dv {
+            body.push("setp.ne.u32 %p_in, %r_voff, 0;".into());
+            body.push("@%p_in bra L_SCORES_DONE;".into());
+        }
+        let stride = token_stride(hv, c) * 2;
+        chunk_start(&mut body, "%rd_scores", stride);
+        emit_each_element(&mut body, c, c / 8, THREADS, "SCORES", |body| {
+            body.push("shl.b32 %r_lcb, %r_lc, 4;".into());
+            emit_tile_addr(body, core_matrix, "%r_s_addr", "%r_lr", "%r_lcb", c * 2);
+            body.push("ld.shared.v4.b32 {%r_pk0,%r_pk1,%r_pk2,%r_pk3}, [%r_saddr];".into());
+            emit_row_address(body, "%rd_src", "%r_lr", stride, Column::Of("%r_lc"), 16);
+            body.push("setp.lt.u32 %p_rowok, %r_lr, %r_valid;".into());
+            body.push("@%p_rowok st.global.v4.b32 [%rd_ptr], {%r_pk0,%r_pk1,%r_pk2,%r_pk3};".into());
+        });
+        if bv != dv {
+            body.push("L_SCORES_DONE:".into());
+        }
     }
     // Before the update the diagonal is empty. RWKV6 fills it with
     // Q diag(own) K^T. Assign each row a whole group of adjacent quads.
@@ -2124,7 +2153,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     ];
     let u64s = [
         "%rd_q", "%rd_k", "%rd_vn", "%rd_hc", "%rd_out", "%rd_g", "%rd_smem", "%rd_row", "%rd_tmp", "%rd_off",
-        "%rd_ptr", "%rd_src", "%rd_dst", "%rd_vn_v", "%rd_out_v", "%rd_own",
+        "%rd_ptr", "%rd_src", "%rd_dst", "%rd_vn_v", "%rd_out_v", "%rd_own", "%rd_scores",
     ];
     let f32s = ["%f_tmp", "%f_old", "%f_sum", "%f_gi", "%f_dg"];
     let mut reg_decls = chunk_registers(&preds, &u32s, &u64s, &f32s);
@@ -2878,7 +2907,7 @@ mod tests {
         ParamVal, bf16_bytes, f32_bytes, read_bf16s, read_f32s, run_ptx_grid, run_ptx_grid_3d,
     };
     use crate::codegen::recurrence::chunk_bwd::{
-        ChunkReadout, emit_recurrence_chunk_bwd_dq_dh_ptx, emit_recurrence_chunk_bwd_wy_key_ptx,
+        emit_recurrence_chunk_bwd_dq_dh_ptx, emit_recurrence_chunk_bwd_wy_key_ptx,
     };
     use crate::codegen::reduction::ReductionIoDType;
 
@@ -2943,6 +2972,7 @@ mod tests {
             gated: false,
             readout: ChunkReadout::After,
             token_tape: false,
+            score_tape: false,
             wide: false,
             own: false,
             req: RecurrencePlanRequest {
@@ -4568,6 +4598,36 @@ mod tests {
                         near(&format!("{label} dH_c"), &read_f32s(&walked[5]), &want_dhc, 2e-2);
                         near(&format!("{label} dH0"), &read_f32s(&walked[6]), &want_dh0, 2e-2);
                         near(&format!("{label} dV"), &head_rows(&read_bf16s(&walked[7]), HEADS, t, dv), &want_dv, 2e-2);
+
+                        // Split the values over three stripes and use the
+                        // scores published by the first output CTA. A
+                        // partial last chunk has no rows beyond its tokens.
+                        let mut output = spec(RecurrenceKernelKind::ChunkOutput, readout);
+                        output.target_sm = sm;
+                        output.score_tape = true;
+                        output.req.requested_value_block = 16;
+                        let product = emit_recurrence_chunk_fwd_o_ptx(output).unwrap();
+                        let (mut given, mut inputs) = tabled(
+                            &["p_q", "p_k", "p_v_new", "p_h_chunks", "p_g"],
+                            vec![laid_q.clone(), laid_k.clone(), laid_v.clone(), hc_bytes.clone(), laid_g.clone()],
+                        );
+                        given.extend(["p_out", "p_scores"]);
+                        inputs.extend([vec![0; heads * t * dv * 2], vec![0xff; heads * t * c * 2]]);
+                        let mut projected = launch(&product, [chunks as u32, heads as u32, 3], &given, inputs, t);
+                        walk.score_tape = true;
+                        walk.req.requested_value_block = 16;
+                        let shared = emit_recurrence_chunk_bwd_dq_dh_ptx(walk).unwrap();
+                        let mut placed = names;
+                        placed.push("p_scores");
+                        let mut operands = walked.clone();
+                        for bytes in &mut operands[5..8] {
+                            bytes.fill(0xff);
+                        }
+                        operands.push(projected.pop().unwrap());
+                        let reused = launch(&shared, [heads as u32, 3, 1], &placed, operands, t);
+                        near(&format!("{label} shared dH_c"), &read_f32s(&reused[5]), &want_dhc, 2e-2);
+                        near(&format!("{label} shared dH0"), &read_f32s(&reused[6]), &want_dh0, 2e-2);
+                        near(&format!("{label} shared dV"), &head_rows(&read_bf16s(&reused[7]), HEADS, t, dv), &want_dv, 2e-2);
 
                         let mut keyed = spec(RecurrenceKernelKind::ChunkBwdWyKey, readout);
                         keyed.target_sm = sm;
