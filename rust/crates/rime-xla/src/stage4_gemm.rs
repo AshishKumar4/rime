@@ -2220,9 +2220,11 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
 
 impl PlanResult {
     fn with_product(mut self, kernel: &PlannedGemmKernel, plan: Stage4GemmPlan, pair: bool) -> Self {
-        self.gemm_launch = kernel.launch_plan;
-        self.splits = self.gemm_launch.map(|launch| launch.splits);
-        self.gemm_price = Some(Box::new((plan, pair)));
+        if matches!(self.outcome, PlanOutcome::Accepted(_)) {
+            self.gemm_launch = kernel.launch_plan;
+            self.splits = self.gemm_launch.map(|launch| launch.splits);
+            self.gemm_price = Some(Box::new((plan, pair)));
+        }
         self
     }
 

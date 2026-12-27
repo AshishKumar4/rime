@@ -166,6 +166,26 @@ fn tgmm_handoff(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaF
     }
 }
 
+/// Total logical output tiles (including split-K partitions, excluding cluster replicas).
+fn gemm_tiles(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> Option<u64> {
+    Some(match req.kind {
+        GemmKernelKind::Dense => u64::from(req.m.div_ceil(plan.tile_m))
+            * u64::from(req.n.div_ceil(plan.tile_n))
+            * u64::from(plan.splits.max(1)),
+        GemmKernelKind::GroupedGmm => {
+            let groups = product_groups(req);
+            u64::from(groups)
+                * u64::from(req.m.div_ceil(groups).div_ceil(plan.tile_m))
+                * u64::from(req.n.div_ceil(plan.tile_n))
+        }
+        GemmKernelKind::GroupedTgmm => u64::from(req.groups.max(1))
+            * u64::from(req.n.div_ceil(plan.tile_m))
+            * u64::from(req.k.div_ceil(plan.tile_n))
+            * u64::from(plan.splits.max(1)),
+        _ => return None,
+    })
+}
+
 /// What one program waits for in turn: each step's products, which add to the last step's, the barrier
 /// that ends the step, and its copy. Hopper warp-specialized, Blackwell 3-role `tcgen05` TMA, and
 /// `mma.sync` ring loops overlap copies across the multi-stage ring; only serial fallback loops wait
@@ -217,23 +237,8 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
             } else {
                 let out_bytes =
                     f64::from(plan.tile_m) * f64::from(out_tile_n) * f64::from(req.output_dtype.element_bytes());
-                let total_tiles = match req.kind {
-                    GemmKernelKind::Dense => u64::from(req.m.div_ceil(plan.tile_m))
-                        * u64::from(req.n.div_ceil(plan.tile_n))
-                        * u64::from(plan.splits.max(1)),
-                    GemmKernelKind::GroupedGmm => {
-                        let groups = product_groups(req);
-                        u64::from(groups)
-                            * u64::from(req.m.div_ceil(groups).div_ceil(plan.tile_m))
-                            * u64::from(req.n.div_ceil(plan.tile_n))
-                    }
-                    GemmKernelKind::GroupedTgmm => u64::from(req.groups.max(1))
-                        * u64::from(req.n.div_ceil(plan.tile_m))
-                        * u64::from(req.k.div_ceil(plan.tile_n))
-                        * u64::from(plan.splits.max(1)),
-                    _ => 1,
-                };
-                let tiles_per_cta = (total_tiles / u64::from(plan.active_ctas.max(1))).max(1) as f64;
+                let total_tiles = gemm_tiles(req, plan)?;
+                let tiles_per_cta = total_tiles.div_ceil(u64::from(plan.active_ctas.max(1))).max(1) as f64;
                 let drain = if plan.pingpong { 1.0 / tiles_per_cta } else { 1.0 };
                 (0.0, 0.0, drain, out_bytes * drain, drain)
             }
@@ -1090,28 +1095,7 @@ fn gemm_launch_geometry_with_hooks(
         };
         return Some((work, (plan.active_ctas.into(), resident.into(), threads, 0)));
     }
-    let programs = match req.kind {
-        GemmKernelKind::Dense => i64::from(req.m.div_ceil(plan.tile_m))
-            * i64::from(req.n.div_ceil(plan.tile_n))
-            * i64::from(plan.splits.max(1))
-            * i64::from(plan.cluster_ctas),
-        GemmKernelKind::GroupedGmm => {
-            let groups = product_groups(req);
-            let m_per_g = req.m.div_ceil(groups);
-            i64::from(groups)
-                * i64::from(m_per_g.div_ceil(plan.tile_m))
-                * i64::from(req.n.div_ceil(plan.tile_n))
-                * i64::from(plan.cluster_ctas)
-        }
-        GemmKernelKind::GroupedTgmm => {
-            i64::from(req.groups.max(1))
-                * i64::from(req.n.div_ceil(plan.tile_m))
-                * i64::from(req.k.div_ceil(plan.tile_n))
-                * i64::from(plan.splits.max(1))
-                * i64::from(plan.cluster_ctas)
-        }
-        _ => return None,
-    };
+    let programs = i64::try_from(gemm_tiles(req, plan)? * u64::from(plan.cluster_ctas)).ok()?;
     let by_threads = facts.resident_threads / plan.threads_per_block.max(1);
     let cta_smem = u64::from(plan.smem_bytes) + u64::from(facts.reserved_smem_per_cta);
     let by_memory = u64::from(facts.smem_per_sm)
