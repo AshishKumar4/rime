@@ -3676,7 +3676,8 @@ mod tests {
                 ("eps", AttrValue::F64(1e-6)),
             ],
         );
-        assert!(narrow_gated.entry_symbol.contains("_wpr"), "{}", narrow_gated.entry_symbol);
+        assert!(narrow_gated.entry_symbol.starts_with("rime_rows_rmsnorm_fwd_bf16_"), "{}", narrow_gated.entry_symbol);
+        assert_ne!(narrow_gated.entry_symbol, norm.entry_symbol);
         assert_eq!(narrow_gated.shared_memory_bytes, 0);
         assert!((32..=256).contains(&narrow_gated.block_dims[0]), "{:?}", narrow_gated.block_dims);
         let warps = narrow_gated.block_dims[0] / 32;
@@ -3690,7 +3691,7 @@ mod tests {
             vec![tensor(Dtype::Bf16, &[256, 2048], false)],
             vec![("layout", AttrValue::Str("packed".into())), ("backward", AttrValue::Bool(false))],
         );
-        assert!(swiglu.entry_symbol.starts_with("rime_rows_swiglu_packed_fwd_bf16"));
+        assert!(swiglu.entry_symbol.starts_with("rime_rows_swiglu_fwd_bf16_"));
         assert_eq!(
             swiglu.arg_bindings,
             vec![
@@ -3712,7 +3713,7 @@ mod tests {
             vec![tensor(Dtype::F32, &[128, 1024], false)],
             vec![("layout", AttrValue::Str("apart".into())), ("backward", AttrValue::Bool(false))],
         );
-        assert!(swiglu_mixed_fwd.entry_symbol.starts_with("rime_rows_swiglu_apart_fwd_f32_bf16"));
+        assert!(swiglu_mixed_fwd.entry_symbol.starts_with("rime_rows_swiglu_fwd_f32_bf16_"));
         assert_eq!(
             swiglu_mixed_fwd.arg_bindings,
             vec![
@@ -3737,7 +3738,7 @@ mod tests {
             ],
             vec![("layout", AttrValue::Str("apart".into())), ("backward", AttrValue::Bool(true))],
         );
-        assert!(swiglu_mixed_bwd.entry_symbol.starts_with("rime_rows_swiglu_apart_bwd_f32_bf16"));
+        assert!(swiglu_mixed_bwd.entry_symbol.starts_with("rime_rows_swiglu_bwd_f32_bf16_"));
         assert_eq!(
             swiglu_mixed_bwd.arg_bindings,
             vec![
@@ -3830,7 +3831,7 @@ mod tests {
                 ("backward", AttrValue::Bool(true)),
             ],
         );
-        assert!(sinkhorn12.entry_symbol.contains("sinkhorn_bwd_bf16_h12"));
+        assert!(sinkhorn12.entry_symbol.starts_with("rime_rows_sinkhorn_bwd_bf16_"));
 
         // 3b. Mixed-dtype memory_blend (bf16 lanes + f32 total) fwd & bwd, and gather_sum with
         //     f32 initial & output over bf16 rows.
@@ -3849,7 +3850,7 @@ mod tests {
                 ("backward", AttrValue::Bool(false)),
             ],
         );
-        assert!(mb_fwd.entry_symbol.contains("memblend_fwd_bf16_br_f32"));
+        assert!(mb_fwd.entry_symbol.starts_with("rime_rows_memblend_fwd_bf16_"));
 
         let mb_bwd = plan_and_compile(
             COMPOSITE_MHC_STREAM_MIX,
@@ -3868,7 +3869,7 @@ mod tests {
                 ("backward", AttrValue::Bool(true)),
             ],
         );
-        assert!(mb_bwd.entry_symbol.contains("memblend_bwd_bf16_br_f32"));
+        assert!(mb_bwd.entry_symbol.starts_with("rime_rows_memblend_bwd_bf16_"));
         let mb_bwd_dims = crate::plan::plan_composite_output_dims(&RegionPlanRequest {
             composite_name: COMPOSITE_MHC_STREAM_MIX.into(),
             composite_version: 1,
@@ -3912,7 +3913,7 @@ mod tests {
                 ("has_initial", AttrValue::Bool(true)),
             ],
         );
-        assert!(gs_wide.entry_symbol.contains("gather_sum_bf16_to_f32"));
+        assert!(gs_wide.entry_symbol.starts_with("rime_rows_gather_sum_bf16_"));
         let gs_wide_dims = crate::plan::plan_composite_output_dims(&RegionPlanRequest {
             composite_name: COMPOSITE_GATHER_ROW.into(),
             composite_version: 1,
@@ -3977,7 +3978,8 @@ mod tests {
                 ("weight_sum_epsilon", AttrValue::F64(1e-20)),
             ],
         );
-        assert!(ds_router.entry_symbol.contains("_sig_b_g8k4_t2"));
+        assert!(ds_router.entry_symbol.starts_with("rime_rows_router_"));
+        assert_ne!(ds_router.entry_symbol, router.entry_symbol);
         assert!(ds_router.arg_bindings.contains(&KernelArgBinding::Operand(1)));
         assert!(ds_router.arg_bindings.contains(&KernelArgBinding::ScalarU32(32)));
         assert!(ds_router.arg_bindings.contains(&KernelArgBinding::ScalarU32(256)));
@@ -4442,7 +4444,7 @@ mod tests {
                 ("uses_pdl", AttrValue::Bool(true)),
             ],
         );
-        assert!(scan.entry_symbol.starts_with("rime_rows_scan_affine_incl_fwd"));
+        assert!(scan.entry_symbol.starts_with("rime_rows_scan_affine_fwd_"));
         assert!(scan.use_pdl);
         assert_eq!(scan.grid_dims, [8, 4, 1]);
 
@@ -5028,7 +5030,7 @@ mod tests {
                 ("slices", AttrValue::I64List(vec![0, 1])),
             ],
         );
-        assert!(bq_slices.entry_symbol.contains("_sl_0_1"));
+        assert!(bq_slices.entry_symbol.starts_with("rime_rows_bquant_nvfp4_"));
         // Non-canonical empty BlockQuantize extension trailer (bit 6 set with ext_flags=0, rounded=0) rejected.
         let mut bad_bq_ext = bq_v4_bytes;
         bad_bq_ext[21] |= 1 << 6;
@@ -5802,7 +5804,7 @@ mod tests {
                 ("stat_is_inv", AttrValue::Bool(true)),
             ],
         );
-        assert!(sinv_compiled.entry_symbol.contains("_sinv"));
+        assert!(sinv_compiled.entry_symbol.starts_with("rime_rows_rmsnorm_bwd_bf16_"));
         let sinv_ln = crate::plan::plan_region(&RegionPlanRequest {
             composite_name: COMPOSITE_ROW_NORM_BWD.into(),
             composite_version: 1,
@@ -6097,7 +6099,7 @@ mod tests {
                 ("epilogue_hook", AttrValue::Str(fwd_ep)),
             ],
         );
-        assert!(mhc_fwd.entry_symbol.contains("_ow_f32_ir1_wf1"));
+        assert!(mhc_fwd.entry_symbol.starts_with("rime_rows_mhc_collapsed_fwd_bf16_"));
         let mhc_bwd = plan_and_compile(
             COMPOSITE_MHC_COLLAPSED_NORM,
             vec![
@@ -6122,7 +6124,7 @@ mod tests {
                 ("epilogue_hook", AttrValue::Str(bwd_ep)),
             ],
         );
-        assert!(mhc_bwd.entry_symbol.contains("_ow_f32_ir1_wf1"));
+        assert!(mhc_bwd.entry_symbol.starts_with("rime_rows_mhc_collapsed_bwd_bf16_"));
 
         // 2. rime.row_map general element program with Parted + Row + RowSums outputs.
         let rm_prog = {
@@ -6279,7 +6281,7 @@ mod tests {
             ],
         );
         assert_eq!(ms_tbwd.grid_dims, [4, 1, 1]);
-        assert!(ms_tbwd.entry_symbol.contains("_tbl8_dw"));
+        assert!(ms_tbwd.entry_symbol.starts_with("rime_rows_mixed_sources_bf16_"));
         // Anchored n=4 table-folded backward without known/valid/stream (`k0_v0_sh1_fast_bwd_part_tbl3`):
         // exercises coalesced multi-thread `p_dstarts` write after `L_ms_p2` (zero scalar thread-0 run).
         let ms_n4_k0 = plan_and_compile(
@@ -6313,7 +6315,8 @@ mod tests {
             ],
         );
         assert_eq!(ms_n4_k0.grid_dims, [4, 1, 1]);
-        assert!(ms_n4_k0.entry_symbol.contains("_n4_sc1_k0_v0_sh1_fast_bwd_part_tbl3_"));
+        assert!(ms_n4_k0.entry_symbol.starts_with("rime_rows_mixed_sources_bf16_"));
+        assert_ne!(ms_n4_k0.entry_symbol, ms_tbwd.entry_symbol);
         // Single-partial table-folded (`sources=1, last_partial=true, table_rows=4`): `p_state` carries `[R, D]`.
         let _ = plan_and_compile(
             COMPOSITE_MIXED_SOURCES,

@@ -2379,7 +2379,7 @@ mod tests {
                    [(256, 128), (256, 128), (512, 0)]);
         assert!(conv.has_valid && conv.has_documents);
         let pieces_compiled = compile_planned(&pieces_req, &pieces_plan);
-        assert!(pieces_compiled.entry_symbol.contains("_p256h128_p256h128_p512of32"), "{}", pieces_compiled.entry_symbol);
+        assert!(pieces_compiled.entry_symbol.starts_with("rime_rec_conv1d_fwd_bf16_"), "{}", pieces_compiled.entry_symbol);
         let mut misheaded = pieces_req.clone();
         misheaded.attrs[3] = ("piece_heads".into(), AttrValue::I64List(vec![128, 0]));
         assert!(matches!(plan_region(&misheaded), Err(XlaError::InvalidContract { .. })));
@@ -2444,8 +2444,10 @@ mod tests {
         let conv = typed.conv.as_ref().unwrap();
         assert_eq!((conv.taps_dtype, conv.bias_dtype), (ReductionIoDType::Bf16, ReductionIoDType::Bf16));
         let typed_launches = compile_planned_launches(&typed_req, &typed_plan);
-        assert!(typed_launches.iter().all(|launch| launch.entry_symbol.contains("_wbf16_bbbf16")),
-                "{:?}", typed_launches.iter().map(|launch| &launch.entry_symbol).collect::<Vec<_>>());
+        assert!(typed_launches[0].entry_symbol.starts_with("rime_rec_conv1d_bwd_bf16_"));
+        assert!(typed_launches[1].entry_symbol.starts_with("rime_rec_conv1d_bwd_sums_"));
+        assert_ne!(typed_launches[0].entry_symbol, c_bwd_launches[0].entry_symbol);
+        assert_ne!(typed_launches[1].entry_symbol, c_bwd_launches[1].entry_symbol);
         let mut mistyped = typed_req.clone();
         mistyped.results[1].dtype = Dtype::F32;
         assert!(!matches!(plan_region(&mistyped), Ok(PlanOutcome::Accepted(_))));
@@ -2624,8 +2626,8 @@ mod tests {
 
         // Each readout the queries read (`ChunkReadout`) on both backward launches, before the update and apart
         // from each group of two tokens' writes: round-tripped and compiled to its own kernel.
-        for (form, ranks, tag) in [("before", 1, "_rb"), ("apart", 2, "_ra2")] {
-            for base in [&dqdh_vb64_req, &wy_req] {
+        for (form, ranks) in [("before", 1), ("apart", 2)] {
+            for (base, base_sym) in [(&dqdh_vb64_req, &dqdh_vb64_compiled.entry_symbol), (&wy_req, &wy_compiled.entry_symbol)] {
                 let mut req = base.clone();
                 req.attrs.extend([
                     ("readout".into(), AttrValue::Str(form.into())),
@@ -2637,7 +2639,7 @@ mod tests {
                 let decoded = Stage4RecurrencePlan::decode(&plan.backend_config).unwrap();
                 assert_eq!(decoded.encode().unwrap(), plan.backend_config);
                 let symbol = compile_planned(&req, &plan).entry_symbol;
-                assert!(symbol.contains(tag), "{symbol}");
+                assert_ne!(&symbol, base_sym, "{symbol}");
             }
         }
 
@@ -2756,7 +2758,7 @@ mod tests {
         let decoded_staged = Stage4RecurrencePlan::decode(&staged_plan.backend_config).unwrap();
         assert_eq!(decoded_staged.encode().unwrap(), staged_plan.backend_config);
         let staged_compiled = compile_planned(&staged_req, &staged_plan);
-        assert!(staged_compiled.entry_symbol.contains("rime_rec_staged_bf16_stbf16"));
+        assert!(staged_compiled.entry_symbol.starts_with("rime_rec_staged_bf16_"));
         assert_eq!(staged_compiled.grid_dims, [8, 1, 1]);
 
         // The verify's form keeps the last token's state and history alone (`last_only`), and a commit's
@@ -2770,9 +2772,10 @@ mod tests {
         fold_req.results.remove(0);
         fold_req.attrs.retain(|(name, _)| name != "has_gated_rmsnorm");
         fold_req.attrs.push(("has_output".into(), AttrValue::Bool(false)));
-        for (req, suffix, outputs) in [(&verify_req, "_last_", true), (&fold_req, "_last_so_", false)] {
+        let mut prev_sym = staged_compiled.entry_symbol.clone();
+        for (req, label, outputs) in [(&verify_req, "last", true), (&fold_req, "last_so", false)] {
             let PlanOutcome::Accepted(plan) = plan_region(req).unwrap() else {
-                panic!("rime.recurrence_step_staged {suffix} must be accepted");
+                panic!("rime.recurrence_step_staged {label} must be accepted");
             };
             let decoded = Stage4RecurrencePlan::decode(&plan.backend_config).unwrap();
             let extra = decoded.staged.unwrap();
@@ -2780,14 +2783,16 @@ mod tests {
             assert_eq!(extra.has_output, outputs);
             assert_eq!(decoded.encode().unwrap(), plan.backend_config);
             let compiled = compile_planned(req, &plan);
-            assert!(compiled.entry_symbol.contains(suffix), "{}", compiled.entry_symbol);
+            assert!(compiled.entry_symbol.starts_with("rime_rec_staged_bf16_"), "{}", compiled.entry_symbol);
+            assert_ne!(compiled.entry_symbol, prev_sym);
+            prev_sym = compiled.entry_symbol.clone();
             // A caller donating its state (`inplace`) has it written over its input (`state_in`, operand 4),
             // the history apart; the same kernel, none aliased without it.
             assert!(plan.output_aliases.is_empty());
             let mut donated = req.clone();
             donated.attrs.push(("inplace".into(), AttrValue::Bool(true)));
             let PlanOutcome::Accepted(aliased) = plan_region(&donated).unwrap() else {
-                panic!("rime.recurrence_step_staged {suffix} in place must be accepted");
+                panic!("rime.recurrence_step_staged {label} in place must be accepted");
             };
             assert_eq!(aliased.output_aliases,
                        vec![OutputAlias { result_index: u32::from(outputs), operand_index: 4 }]);
@@ -2854,17 +2859,17 @@ mod tests {
             ],
             has_inplace_accumulator: false,
         };
-        for (req, tags) in [(&mamba2_req, &["_c4_vkq", "_wg", "_gl", "ws", "_gfn", "_rnd", "_of32"][..]),
-                            (&rwkv6_req, &["_before", "_own", "_last", "_of32"][..])] {
+        let mut staged_syms = std::collections::BTreeSet::new();
+        for (req, label) in [(&mamba2_req, "mamba2"), (&rwkv6_req, "rwkv6")] {
             let PlanOutcome::Accepted(plan) = plan_region(req).unwrap() else {
-                panic!("rime.recurrence_step_staged {tags:?} must be accepted");
+                panic!("rime.recurrence_step_staged {label} must be accepted");
             };
             let decoded = Stage4RecurrencePlan::decode(&plan.backend_config).unwrap();
             assert_eq!(decoded.encode().unwrap(), plan.backend_config);
             let compiled = compile_planned(req, &plan);
-            for tag in tags {
-                assert!(compiled.entry_symbol.contains(tag), "{tag} not in {}", compiled.entry_symbol);
-            }
+            assert!(compiled.entry_symbol.starts_with("rime_rec_staged_bf16_"), "{}", compiled.entry_symbol);
+            assert_ne!(compiled.entry_symbol, staged_compiled.entry_symbol);
+            assert!(staged_syms.insert(compiled.entry_symbol));
         }
         // A given decay stating a law's options at their defaults is accepted, and one stating a law's bound
         // refused, as every entry reads them (`StepGates::from_options`).
@@ -2918,7 +2923,7 @@ mod tests {
         assert!(decoded_act.has_active);
         assert_eq!(decoded_act.encode().unwrap(), act_plan.backend_config);
         let act_compiled = compile_planned(&act_step_req, &act_plan);
-        assert!(act_compiled.entry_symbol.contains("_act"));
+        assert!(act_compiled.entry_symbol.starts_with("rime_rec_step_bf16_"));
         assert_eq!(act_compiled.grid_dims, [8, 2, 1]);
 
         // Legacy ABI v3 unmasked RecurrentStep RXR4 plans end immediately after `sm_count` with
@@ -3046,6 +3051,7 @@ mod tests {
         let h = read(COMPOSITE_RECURRENCE_CHUNK_H, vec![keys(), tokens(d), tokens(d), gates(), state()],
                      vec![chunks(), tokens(d), state()], true, true);
         assert!(!matches!(plan_region(&h).unwrap(), PlanOutcome::Accepted(_)), "the states' launch reads `W` alone");
+        let mut lin_syms = Vec::new();
         for gated in [false, true] {
             let gate = if gated { vec![gates()] } else { vec![] };
             let operands = [vec![keys(), tokens(d)], gate, vec![gates(), state()]].concat();
@@ -3061,10 +3067,10 @@ mod tests {
             assert_eq!(decoded.encode().unwrap(), plan.backend_config);
             assert!(!decoded.delta_rule && decoded.gated == gated);
             let compiled = compile_planned(&linear, &plan);
-            let form = if gated { "_lin_g_c" } else { "_lin_c" };
-            assert!(compiled.entry_symbol.starts_with("rime_rec_cfwd_h_") && compiled.entry_symbol.contains(form),
-                    "{}", compiled.entry_symbol);
+            assert!(compiled.entry_symbol.starts_with("rime_rec_cfwd_h_bf16_"), "{}", compiled.entry_symbol);
+            lin_syms.push(compiled.entry_symbol);
         }
+        assert_ne!(lin_syms[0], lin_syms[1]);
         // A forked call's states' walk and its gradient's over a packed row's table of three chunks, two given
         // memories and one held, each of its two documents adding an entry write (`slots_entries`): the entries an
         // operand after the forks table, their gradients a result after the held ones'; planned, round-tripped and
@@ -3146,7 +3152,8 @@ mod tests {
         }
         // The output launch reads each readout (`ChunkReadout`), before the update and apart from each group of
         // two tokens' writes; the states' launch reads after the update alone.
-        for (form, ranks, tag) in [("before", 1, "_rb"), ("apart", 2, "_ra2")] {
+        let mut readout_syms = Vec::new();
+        for (form, ranks) in [("before", 1), ("apart", 2)] {
             let readout = [("readout".into(), AttrValue::Str(form.into())), ("ranks".into(), AttrValue::I64(ranks))];
             let mut output = request(COMPOSITE_RECURRENCE_CHUNK_O, vec![keys(), keys(), tokens(d), chunks(), gates()],
                                      vec![tokens(d)], false);
@@ -3157,12 +3164,14 @@ mod tests {
             let decoded = Stage4RecurrencePlan::decode(&plan.backend_config).unwrap();
             assert_eq!(decoded.encode().unwrap(), plan.backend_config);
             let symbol = compile_planned(&output, &plan).entry_symbol;
-            assert!(symbol.starts_with("rime_rec_cfwd_o_") && symbol.contains(tag), "{symbol}");
+            assert!(symbol.starts_with("rime_rec_cfwd_o_bf16_"), "{symbol}");
+            readout_syms.push(symbol);
             let mut states = request(COMPOSITE_RECURRENCE_CHUNK_H, vec![keys(), tokens(d), tokens(d), gates(), state()],
                                      vec![chunks(), tokens(d), state()], true);
             states.attrs.extend(readout);
             assert!(!matches!(plan_region(&states), Ok(PlanOutcome::Accepted(_))), "the states read {form}");
         }
+        assert_ne!(readout_syms[0], readout_syms[1]);
         // The output launch's output in fp32 where its caller reads it wide (`wide`): planned, round-tripped and
         // compiled to its own kernel; an output in the tokens' dtype it declines, as the states' launch declines
         // the flag.
@@ -3176,8 +3185,9 @@ mod tests {
         let decoded = Stage4RecurrencePlan::decode(&plan.backend_config).unwrap();
         assert_eq!(decoded.encode().unwrap(), plan.backend_config);
         assert!(decoded.wide);
-        let symbol = compile_planned(&output, &plan).entry_symbol;
-        assert!(symbol.starts_with("rime_rec_cfwd_o_") && symbol.contains("_wide"), "{symbol}");
+        let wide_symbol = compile_planned(&output, &plan).entry_symbol;
+        assert!(wide_symbol.starts_with("rime_rec_cfwd_o_bf16_"), "{wide_symbol}");
+        assert_ne!(wide_symbol, readout_syms[0]);
         let narrow = RegionPlanRequest { results: vec![tokens(d)], ..output };
         assert!(!matches!(plan_region(&narrow), Ok(PlanOutcome::Accepted(_))), "a wide output is fp32");
         let mut states = request(COMPOSITE_RECURRENCE_CHUNK_H, vec![keys(), tokens(d), tokens(d), gates(), state()],
@@ -3207,8 +3217,9 @@ mod tests {
         let decoded = Stage4RecurrencePlan::decode(&plan.backend_config).unwrap();
         assert_eq!(decoded.encode().unwrap(), plan.backend_config);
         assert!(decoded.own);
-        let symbol = compile_planned(&output, &plan).entry_symbol;
-        assert!(symbol.starts_with("rime_rec_cfwd_o_") && symbol.contains("_own"), "{symbol}");
+        let own_symbol = compile_planned(&output, &plan).entry_symbol;
+        assert!(own_symbol.starts_with("rime_rec_cfwd_o_bf16_"), "{own_symbol}");
+        assert_ne!(own_symbol, readout_syms[0]);
         assert!(!matches!(plan_region(&owned("after")), Ok(PlanOutcome::Accepted(_))), "after the update");
     }
 }

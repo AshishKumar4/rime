@@ -25,7 +25,7 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [rime_algebra::validate::choice::ChoiceProblem]
-    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 22:0-34:1
+    Source: 'crates/rime-algebra/src/validate/choice.rs'
     Visibility: public -/
 structure validate.choice.ChoiceProblem where
   num_classes : Std.Usize
@@ -41,21 +41,21 @@ structure validate.choice.ChoiceProblem where
   maxes : alloc.vec.Vec (alloc.vec.Vec F64)
 
 /-- [rime_algebra::validate::choice::Choice]
-    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 39:0-42:1
+    Source: 'crates/rime-algebra/src/validate/choice.rs'
     Visibility: public -/
 structure validate.choice.Choice where
   chosen : alloc.vec.Vec (Option Std.Usize)
   rank : alloc.vec.Vec Std.Usize
 
 /-- [rime_algebra::validate::choice::Price]
-    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 48:0-51:1
+    Source: 'crates/rime-algebra/src/validate/choice.rs'
     Visibility: public -/
 structure validate.choice.Price where
   sums : alloc.vec.Vec F64
   maxes : alloc.vec.Vec F64
 
 /-- [rime_algebra::validate::choice::ChoiceFault]
-    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 55:0-72:1
+    Source: 'crates/rime-algebra/src/validate/choice.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.choice.ChoiceFault where
@@ -69,14 +69,14 @@ inductive validate.choice.ChoiceFault where
 | Cut : validate.choice.ChoiceFault
 
 /-- [rime_algebra::validate::choice::ChoiceRejected]
-    Source: 'crates/rime-algebra/src/validate/choice.rs', lines 76:0-79:1
+    Source: 'crates/rime-algebra/src/validate/choice.rs'
     Visibility: public -/
 structure validate.choice.ChoiceRejected where
   «at» : Std.Usize
   fault : validate.choice.ChoiceFault
 
 /-- [rime_algebra::validate::kernel::DtypeKind]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 316:0-324:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.kernel.DtypeKind where
@@ -89,7 +89,7 @@ inductive validate.kernel.DtypeKind where
 | Opaque : validate.kernel.DtypeKind
 
 /-- [rime_algebra::validate::kernel::DtypeInfo]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 329:0-333:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs'
     Visibility: public -/
 structure validate.kernel.DtypeInfo where
   kind : validate.kernel.DtypeKind
@@ -97,14 +97,14 @@ structure validate.kernel.DtypeInfo where
   real : Std.U32
 
 /-- [rime_algebra::validate::kernel::Aval]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 337:0-340:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs'
     Visibility: public -/
 structure validate.kernel.Aval where
   dims : alloc.vec.Vec Std.Usize
   dtype : Std.U32
 
 /-- [rime_algebra::validate::kernel::BinaryPrim]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 345:0-363:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.kernel.BinaryPrim where
@@ -127,7 +127,7 @@ inductive validate.kernel.BinaryPrim where
 | Rescale : validate.kernel.BinaryPrim
 
 /-- [rime_algebra::validate::kernel::ComparePrim]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 367:0-374:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.kernel.ComparePrim where
@@ -139,7 +139,7 @@ inductive validate.kernel.ComparePrim where
 | Gt : validate.kernel.ComparePrim
 
 /-- [rime_algebra::validate::kernel::UnaryPrim]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 378:0-405:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.kernel.UnaryPrim where
@@ -171,7 +171,7 @@ inductive validate.kernel.UnaryPrim where
 | Not : validate.kernel.UnaryPrim
 
 /-- [rime_algebra::validate::kernel::ShapedPrim]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 409:0-414:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.kernel.ShapedPrim where
@@ -181,7 +181,7 @@ inductive validate.kernel.ShapedPrim where
 | Squeeze : validate.kernel.ShapedPrim
 
 /-- [rime_algebra::validate::kernel::ReducePrim]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 418:0-422:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.kernel.ReducePrim where
@@ -190,7 +190,7 @@ inductive validate.kernel.ReducePrim where
 | Min : validate.kernel.ReducePrim
 
 /-- [rime_algebra::validate::kernel::ParamPrim]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 427:0-439:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.kernel.ParamPrim where
@@ -204,7 +204,7 @@ inductive validate.kernel.ParamPrim where
 | AddAny : validate.kernel.ParamPrim
 
 /-- [rime_algebra::validate::kernel::DotContract]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 443:0-451:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs'
     Visibility: public -/
 structure validate.kernel.DotContract where
   lhs_batch : alloc.vec.Vec Std.Usize
@@ -216,7 +216,7 @@ structure validate.kernel.DotContract where
   made_dtype : Std.U32
 
 /-- [rime_algebra::validate::kernel::ParamContract]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 455:0-469:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs'
     Visibility: public -/
 structure validate.kernel.ParamContract where
   prim : validate.kernel.ParamPrim
@@ -227,14 +227,14 @@ structure validate.kernel.ParamContract where
   dot : Option validate.kernel.DotContract
 
 /-- [rime_algebra::validate::kernel::Sides]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 474:0-477:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs'
     Visibility: public -/
 structure validate.kernel.Sides where
   first : Bool
   second : Bool
 
 /-- [rime_algebra::validate::kernel::TermContract]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 488:0-500:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs'
     Visibility: public -/
 structure validate.kernel.TermContract where
   dtypes : alloc.vec.Vec validate.kernel.DtypeInfo
@@ -250,7 +250,7 @@ structure validate.kernel.TermContract where
   root_sides : Option (alloc.vec.Vec validate.kernel.Sides)
 
 /-- [rime_algebra::validate::kernel::CheckedOp]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 506:0-578:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.kernel.CheckedOp where
@@ -327,7 +327,7 @@ inductive validate.kernel.CheckedOp where
 | ChunkSubstituted : validate.kernel.CheckedOp
 
 /-- [rime_algebra::validate::kernel::CheckedDag]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 583:0-590:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs'
     Visibility: public -/
 structure validate.kernel.CheckedDag where
   ops : alloc.vec.Vec validate.kernel.CheckedOp
@@ -338,7 +338,7 @@ structure validate.kernel.CheckedDag where
   root : Std.Usize
 
 /-- [rime_algebra::validate::kernel::NodeType]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 594:0-606:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.kernel.NodeType where
@@ -355,7 +355,7 @@ inductive validate.kernel.NodeType where
 | Chunk : validate.kernel.NodeType
 
 /-- [rime_algebra::validate::kernel::Fault]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 610:0-633:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.kernel.Fault where
@@ -372,14 +372,14 @@ inductive validate.kernel.Fault where
 | Phase : validate.kernel.Fault
 
 /-- [rime_algebra::validate::kernel::Rejected]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 637:0-640:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs'
     Visibility: public -/
 structure validate.kernel.Rejected where
   node : Std.Usize
   fault : validate.kernel.Fault
 
 /-- [rime_algebra::validate::kernel::Want]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1656:0-1662:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs' -/
 @[rime_discriminant isize]
 inductive validate.kernel.Want where
 | Int : validate.kernel.Want
@@ -389,7 +389,7 @@ inductive validate.kernel.Want where
 | Chunk : validate.kernel.Want
 
 /-- [rime_algebra::validate::kernel::Language]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1733:0-1738:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.kernel.Language where
@@ -397,7 +397,7 @@ inductive validate.kernel.Language where
 | Chunk : validate.kernel.Language
 
 /-- [rime_algebra::validate::optimal::LevelSpec]
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 20:0-24:1
+    Source: 'crates/rime-algebra/src/validate/optimal.rs'
     Visibility: public -/
 structure validate.optimal.LevelSpec where
   pieces : alloc.vec.Vec Std.Usize
@@ -405,13 +405,13 @@ structure validate.optimal.LevelSpec where
   added : Option Std.Usize
 
 /-- [rime_algebra::validate::optimal::Objective]
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 28:0-30:1
+    Source: 'crates/rime-algebra/src/validate/optimal.rs'
     Visibility: public -/
 structure validate.optimal.Objective where
   levels : alloc.vec.Vec validate.optimal.LevelSpec
 
 /-- [rime_algebra::validate::optimal::Row]
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 39:0-47:1
+    Source: 'crates/rime-algebra/src/validate/optimal.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.optimal.Row where
@@ -424,7 +424,7 @@ inductive validate.optimal.Row where
 | PinPeak : Std.Usize → Std.Usize → validate.optimal.Row
 
 /-- [rime_algebra::validate::optimal::LeafBound]
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 52:0-57:1
+    Source: 'crates/rime-algebra/src/validate/optimal.rs'
     Visibility: public -/
 structure validate.optimal.LeafBound where
   scale : Std.Usize
@@ -433,7 +433,7 @@ structure validate.optimal.LeafBound where
   duals : alloc.vec.Vec (validate.optimal.Row × Std.U64)
 
 /-- [rime_algebra::validate::optimal::CertNode]
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 62:0-66:1
+    Source: 'crates/rime-algebra/src/validate/optimal.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.optimal.CertNode where
@@ -442,7 +442,7 @@ inductive validate.optimal.CertNode where
 | Bound : validate.optimal.LeafBound → validate.optimal.CertNode
 
 /-- [rime_algebra::validate::optimal::BranchCert]
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 71:0-75:1
+    Source: 'crates/rime-algebra/src/validate/optimal.rs'
     Visibility: public -/
 structure validate.optimal.BranchCert where
   levels : alloc.vec.Vec (alloc.vec.Vec validate.optimal.CertNode)
@@ -450,7 +450,7 @@ structure validate.optimal.BranchCert where
   cycle_nodes : alloc.vec.Vec Std.Usize
 
 /-- [rime_algebra::validate::optimal::OptimalFault]
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 79:0-90:1
+    Source: 'crates/rime-algebra/src/validate/optimal.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.optimal.OptimalFault where
@@ -461,7 +461,7 @@ inductive validate.optimal.OptimalFault where
 | Bound : validate.optimal.OptimalFault
 
 /-- [rime_algebra::validate::optimal::OptimalRejected]
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 94:0-98:1
+    Source: 'crates/rime-algebra/src/validate/optimal.rs'
     Visibility: public -/
 structure validate.optimal.OptimalRejected where
   level : Std.Usize
@@ -469,26 +469,26 @@ structure validate.optimal.OptimalRejected where
   fault : validate.optimal.OptimalFault
 
 /-- [rime_algebra::validate::optimal::Component]
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 204:0-207:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs' -/
 @[rime_discriminant isize]
 inductive validate.optimal.Component where
 | Piece : Std.Usize → validate.optimal.Component
 | Rest : validate.optimal.Component
 
 /-- [rime_algebra::validate::optimal::LevelAt]
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 211:0-214:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs' -/
 structure validate.optimal.LevelAt where
   pieces : alloc.vec.Vec rime_facts.exact.ExactSum
   rest : rime_facts.exact.ExactSum
 
 /-- [rime_algebra::validate::optimal::Reduced]
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 441:0-444:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs' -/
 structure validate.optimal.Reduced where
   sum : rime_facts.exact.ExactSum
   infinite : Bool
 
 /-- [rime_algebra::validate::replay::Level]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 19:0-25:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.replay.Level where
@@ -499,7 +499,7 @@ inductive validate.replay.Level where
 | ChunkAlgebraic : validate.replay.Level
 
 /-- [rime_algebra::validate::replay::Dir]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 45:0-48:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.replay.Dir where
@@ -507,7 +507,7 @@ inductive validate.replay.Dir where
 | Bwd : validate.replay.Dir
 
 /-- [rime_algebra::validate::replay::PrimId]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 53:0-68:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.replay.PrimId where
@@ -520,7 +520,7 @@ inductive validate.replay.PrimId where
 | VecGet : validate.replay.PrimId
 
 /-- [rime_algebra::validate::replay::Pat]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 72:0-75:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.replay.Pat where
@@ -528,7 +528,7 @@ inductive validate.replay.Pat where
 | Op : validate.kernel.CheckedOp → validate.replay.Pat
 
 /-- [rime_algebra::validate::replay::Guard]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 80:0-84:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.replay.Guard where
@@ -537,7 +537,7 @@ inductive validate.replay.Guard where
 | Prim : validate.replay.PrimId → validate.replay.Guard
 
 /-- [rime_algebra::validate::replay::Head]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 89:0-92:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.replay.Head where
@@ -545,7 +545,7 @@ inductive validate.replay.Head where
 | Fact : Std.U16 → validate.replay.Head
 
 /-- [rime_algebra::validate::replay::RuleTable]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 111:0-130:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs'
     Visibility: public -/
 structure validate.replay.RuleTable where
   levels : alloc.vec.Vec validate.replay.Level
@@ -568,7 +568,7 @@ structure validate.replay.RuleTable where
   str_indptr : alloc.vec.Vec Std.Usize
 
 /-- [rime_algebra::validate::replay::CertStep]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 142:0-150:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.replay.CertStep where
@@ -581,7 +581,7 @@ inductive validate.replay.CertStep where
 | FactCong : Std.Usize → validate.replay.CertStep
 
 /-- [rime_algebra::validate::replay::Seed]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 156:0-159:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.replay.Seed where
@@ -589,14 +589,14 @@ inductive validate.replay.Seed where
 | Union : validate.replay.Level → validate.replay.Seed
 
 /-- [rime_algebra::validate::replay::Claim]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 163:0-166:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs'
     Visibility: public -/
 structure validate.replay.Claim where
   source : Std.Usize
   extracted : Std.Usize
 
 /-- [rime_algebra::validate::replay::Sorting]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 171:0-174:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.replay.Sorting where
@@ -604,7 +604,7 @@ inductive validate.replay.Sorting where
 | Lang : validate.kernel.Language → validate.replay.Sorting
 
 /-- [rime_algebra::validate::replay::Statement]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 180:0-187:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs'
     Visibility: public -/
 structure validate.replay.Statement where
   terms : validate.kernel.CheckedDag
@@ -615,7 +615,7 @@ structure validate.replay.Statement where
   claims : alloc.vec.Vec validate.replay.Claim
 
 /-- [rime_algebra::validate::replay::EquationalCert]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 192:0-197:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs'
     Visibility: public -/
 structure validate.replay.EquationalCert where
   steps : alloc.vec.Vec validate.replay.CertStep
@@ -624,7 +624,7 @@ structure validate.replay.EquationalCert where
   proofs : alloc.vec.Vec Std.Usize
 
 /-- [rime_algebra::validate::replay::CertFault]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 201:0-225:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.replay.CertFault where
@@ -640,14 +640,14 @@ inductive validate.replay.CertFault where
 | Claim : validate.replay.CertFault
 
 /-- [rime_algebra::validate::replay::CertRejected]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 230:0-233:1
+    Source: 'crates/rime-algebra/src/validate/replay.rs'
     Visibility: public -/
 structure validate.replay.CertRejected where
   step : Std.Usize
   fault : validate.replay.CertFault
 
 /-- [rime_algebra::validate::replay::Concl]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 238:0-241:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs' -/
 @[rime_discriminant isize]
 inductive validate.replay.Concl where
 | Eq :
@@ -658,13 +658,13 @@ inductive validate.replay.Concl where
 | Holds : Std.U16 → Std.Usize → Std.Usize → validate.replay.Concl
 
 /-- [rime_algebra::validate::replay::Replay]
-    Source: 'crates/rime-algebra/src/validate/replay.rs', lines 245:0-248:1 -/
+    Source: 'crates/rime-algebra/src/validate/replay.rs' -/
 structure validate.replay.Replay where
   concls : alloc.vec.Vec validate.replay.Concl
   concl_args : alloc.vec.Vec Std.Usize
 
 /-- [rime_algebra::validate::search::SearchRow]
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 23:0-29:1
+    Source: 'crates/rime-algebra/src/validate/search.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.search.SearchRow where
@@ -675,7 +675,7 @@ inductive validate.search.SearchRow where
 | Cycle : Std.Usize → validate.search.SearchRow
 
 /-- [rime_algebra::validate::search::SearchNode]
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 33:0-38:1
+    Source: 'crates/rime-algebra/src/validate/search.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.search.SearchNode where
@@ -685,7 +685,7 @@ inductive validate.search.SearchNode where
 | Pruned : validate.search.SearchNode
 
 /-- [rime_algebra::validate::search::SearchTree]
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 42:0-46:1
+    Source: 'crates/rime-algebra/src/validate/search.rs'
     Visibility: public -/
 structure validate.search.SearchTree where
   nodes : alloc.vec.Vec validate.search.SearchNode
@@ -693,14 +693,14 @@ structure validate.search.SearchTree where
   cycle_nodes : alloc.vec.Vec Std.Usize
 
 /-- [rime_algebra::validate::search::SearchLeaf]
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 50:0-53:1
+    Source: 'crates/rime-algebra/src/validate/search.rs'
     Visibility: public -/
 structure validate.search.SearchLeaf where
   chosen_nodes : alloc.vec.Vec Std.Usize
   complete : Bool
 
 /-- [rime_algebra::validate::search::SearchFault]
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 57:0-70:1
+    Source: 'crates/rime-algebra/src/validate/search.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.search.SearchFault where
@@ -712,7 +712,7 @@ inductive validate.search.SearchFault where
 | PrunedDisallowed : validate.search.SearchFault
 
 /-- [rime_algebra::validate::search::SearchRejected]
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 74:0-77:1
+    Source: 'crates/rime-algebra/src/validate/search.rs'
     Visibility: public -/
 structure validate.search.SearchRejected where
   «at» : Std.Usize

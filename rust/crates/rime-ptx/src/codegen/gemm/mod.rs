@@ -2040,8 +2040,8 @@ mod tests {
             };
             let hooks = Hooks::default();
             let direct = plan_stage4_gemm_hooked(spec, facts, hooks).unwrap().launch_plan.unwrap();
-            let tiles = m.div_ceil(direct.tile_m) * n.div_ceil(direct.tile_n);
-            assert!(tiles <= facts.multiprocessors && 2 * tiles > facts.multiprocessors);
+            let ctas = m.div_ceil(direct.tile_m) * n.div_ceil(direct.tile_n) * direct.cluster_ctas.max(1);
+            assert!(ctas <= facts.multiprocessors && 2 * ctas > facts.multiprocessors);
             assert!(plan_stage4_gemm_pair(spec, facts, hooks).unwrap().is_none());
             let pinned = Stage4GemmSpec { req: GemmPlanRequest { requested_splits: 2, ..spec.req }, ..spec };
             let pair = plan_stage4_gemm_pair(pinned, facts, hooks).unwrap().unwrap();
@@ -11175,7 +11175,7 @@ mod tests {
             GroupedCall { first: true, ..GroupedCall::default() },
         )
         .unwrap();
-        assert!(banked.symbol.contains("gath_kn_bank"), "{}", banked.symbol);
+        assert!(banked.symbol.starts_with("rime_gmm_bf16_"), "{}", banked.symbol);
     }
 
     #[test]
@@ -11235,12 +11235,7 @@ mod tests {
                 facts,
             )
             .unwrap();
-            let expected_sym = if matches!(target_sm, TargetSm::Sm103a) {
-                "nvfp4_w_g3_16x64x64"
-            } else {
-                "nvfp4_w_16x64x64"
-            };
-            assert!(k.symbol.contains(expected_sym), "{}", k.symbol);
+            assert!(k.symbol.starts_with("rime_gmm_bf16_"), "{}", k.symbol);
             let res = run_ptx_grid(
                 &k.ptx_text,
                 [plan.active_ctas, 1],
@@ -11346,14 +11341,11 @@ mod tests {
             facts: NvidiaTargetFacts,
             req: GemmPlanRequest,
             round_pre_act: bool,
-            a: &[f32],
-            w_codes: Vec<u8>,
-            offsets: &[i32],
-            w_scales: Vec<u8>,
+            inputs: (&[f32], Vec<u8>, &[i32], Vec<u8>),
             gather: Option<&[i32]>,
-            bias: Option<&[f32]>,
         ) -> (GeneratedKernel, GemmLaunchPlan, Vec<Vec<u8>>) {
-            use crate::codegen::machine::launch::{ParamVal, bf16_bytes, f32_bytes, run_ptx_grid, s32_bytes};
+            use crate::codegen::machine::launch::{ParamVal, bf16_bytes, run_ptx_grid, s32_bytes};
+            let (a, w_codes, offsets, w_scales) = inputs;
             let plan = derive_gemm_plan(req, facts).unwrap();
             let kern = emit_grouped_gmm_ptx_with_facts(
                 GroupedGemmSpec {
@@ -11381,10 +11373,6 @@ mod tests {
             if let Some(g_idx) = gather {
                 params.push(("p_gather", ParamVal::Buf(bufs.len())));
                 bufs.push(s32_bytes(g_idx));
-            }
-            if let Some(b_vals) = bias {
-                params.push(("p_bias", ParamVal::Buf(bufs.len())));
-                bufs.push(f32_bytes(b_vals));
             }
             params.push(("p_out", ParamVal::Buf(bufs.len())));
             bufs.push(vec![0xAAu8; req.m as usize * out_cols * out_eb]);
@@ -11422,7 +11410,7 @@ mod tests {
             ..base_stage4_req()
         };
         let (k, plan, bufs) = run_wo_gmm(
-            TargetSm::Sm103a, facts, req, false, &a, w_codes, &offsets, w_scales.clone(), Some(&gather), None,
+            TargetSm::Sm103a, facts, req, false, (&a, w_codes, &offsets, w_scales.clone()), Some(&gather),
         );
         assert_eq!((plan.tile_m, plan.tile_n, plan.tile_k), (16, 64, 128));
         assert_eq!(plan.tmem_columns, 32);
@@ -11486,7 +11474,7 @@ mod tests {
             ..base_stage4_req()
         };
         let (_, gplan, gbufs) = run_wo_gmm(
-            TargetSm::Sm103a, facts, greq, true, &ga, gw_codes.clone(), &goff, gw_scales.clone(), None, None,
+            TargetSm::Sm103a, facts, greq, true, (&ga, gw_codes.clone(), &goff, gw_scales.clone()), None,
         );
         assert_eq!((gplan.tile_m, gplan.tile_n, gplan.tile_k), (32, 64, 128));
         assert_eq!(gplan.tmem_columns, 64);
@@ -11574,11 +11562,25 @@ mod tests {
             ..base_stage4_req()
         };
         let (mkern, mplan, mbufs) = run_wo_gmm(
-            TargetSm::Sm103a, facts, mreq, false, &ma, mw_codes.clone(), &moff, mw_scales.clone(), None, None,
+            TargetSm::Sm103a, facts, mreq, false, (&ma, mw_codes.clone(), &moff, mw_scales.clone()), None,
         );
         assert_eq!((mplan.tile_m, mplan.tile_n, mplan.tile_k), (16, 128, 128));
         assert!(super::plan::is_weight_only_tcgen05(mreq, mplan));
-        assert!(mkern.module.kernels[0].name.contains("_g1024_"));
+        assert!(mkern.symbol.starts_with("rime_gmm_bf16_"), "{}", mkern.symbol);
+        let m512 = plan_grouped_gmm_with_facts(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: GemmPlanRequest { groups: 512, ..mreq },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            facts,
+        )
+        .unwrap();
+        assert_ne!(mkern.symbol, m512.kernel_name, "tcgen05 weight_only symbol must key on req.groups");
         let mgot = read_f32s(&mbufs[4]);
         for row in [0usize, 4, 5, 11, 12, 17] {
             let eg = (0..mg).find(|&e| (row as i32) >= moff[e] && (row as i32) < moff[e + 1]).unwrap();
@@ -11628,7 +11630,7 @@ mod tests {
             .map(|i| [0x38u8, 0x3C, 0x40, 0x30][i % 4])
             .collect();
         let (skern, _, sbufs) = run_wo_gmm(
-            TargetSm::Sm120a, sm120_facts, sreq, false, &sa, sw_codes.clone(), &soff, sw_scales.clone(), None, None,
+            TargetSm::Sm120a, sm120_facts, sreq, false, (&sa, sw_codes.clone(), &soff, sw_scales.clone()), None,
         );
         assert!(skern.ptx_text.contains("cvt.rn.f16x2.e2m1x2"));
         assert!(!skern.ptx_text.contains("0f43800000"));

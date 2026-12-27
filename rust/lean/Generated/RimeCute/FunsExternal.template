@@ -25,21 +25,21 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [core::num::{u32}::saturating_mul]:
-    Source: '/rustc/library/core/src/num/uint_macros.rs', lines 2679:8-2679:60; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs', lines 1299:4-1323:5
+    Source: '/rustc/library/core/src/num/uint_macros.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs'
     Name pattern: [core::num::{u32}::saturating_mul]
     Visibility: public -/
 @[rust_fun "core::num::{u32}::saturating_mul"]
 axiom core.num.U32.saturating_mul : Std.U32 → Std.U32 → Result Std.U32
 
 /-- [core::num::{u64}::abs_diff]:
-    Source: '/rustc/library/core/src/num/uint_macros.rs', lines 3270:8-3270:56; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs', lines 1331:4-1355:5
+    Source: '/rustc/library/core/src/num/uint_macros.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs'
     Name pattern: [core::num::{u64}::abs_diff]
     Visibility: public -/
 @[rust_fun "core::num::{u64}::abs_diff"]
 axiom core.num.U64.abs_diff : Std.U64 → Std.U64 → Result Std.U64
 
 /-- [core::option::{impl core::cmp::PartialEq<core::option::Option<T>> for core::option::Option<T>}::eq]:
-    Source: '/rustc/library/core/src/option.rs', lines 2441:4-2441:38
+    Source: '/rustc/library/core/src/option.rs'
     Name pattern: [core::option::{core::cmp::PartialEq<core::option::Option<@T>, core::option::Option<@T>>}::eq]
     Visibility: public -/
 @[rust_fun

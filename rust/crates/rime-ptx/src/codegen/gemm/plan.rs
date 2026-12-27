@@ -1776,7 +1776,13 @@ pub const fn derive_gemm_tma_box_mn(plan: GemmLaunchPlan, epilogue: GemmEpilogue
 /// Rows of A and of B that lie together in a stage, whoever loads them: a CTA's part of a pair's tile, and one half
 /// of a gated B.
 pub const fn derive_gemm_box_mn(plan: GemmLaunchPlan, epilogue: GemmEpilogue) -> (u32, u32) {
-    let m_div = if plan.cluster_ctas >= 2 { plan.cluster_ctas } else { 1u32 };
+    let m_div = if plan.uses_cta_group_2 {
+        2u32
+    } else if matches!(plan.family, NvidiaIsaFamily::HopperWgmmaTma) && plan.cluster_ctas >= 2 {
+        plan.cluster_ctas
+    } else {
+        1u32
+    };
     let n_div = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
     let box_m = plan.tile_m / m_div;
     let local_n = plan.tile_n / n_div;

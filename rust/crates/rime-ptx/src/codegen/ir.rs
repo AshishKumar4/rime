@@ -13,6 +13,19 @@ use crate::codegen::inst::{Operand, PtxBody, PtxInst, PtxStmt, Space};
 use crate::codegen::pipeline::Defect;
 use crate::codegen::ratchet::Emitter;
 
+/// Derives a concise, human-readable, PTX-valid kernel entry symbol (`<prefix>_<hash12>`) from a
+/// short descriptive prefix (e.g. `rime_gemm_bf16`, `rime_rows_rmsnorm_fwd_bf16`) and the full
+/// canonical specialization key, preserving 48-bit BLAKE3 uniqueness across all kernel variants
+/// without multi-flag symbol soup.
+pub fn kernel_symbol(prefix: &str, specialization_key: &str) -> String {
+    let digest = blake3::hash(specialization_key.as_bytes());
+    let b = digest.as_bytes();
+    format!(
+        "{prefix}_{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5]
+    )
+}
+
 /// PTX scalar storage type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PtxType {
@@ -166,6 +179,18 @@ pub enum MmaDType {
 }
 
 impl MmaDType {
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::F16 => "f16",
+            Self::Tf32 => "tf32",
+            Self::F8E4M3 => "f8e4m3",
+            Self::F8E5M2 => "f8e5m2",
+            Self::NvFp4 => "nvfp4",
+            Self::MxFp4 => "mxfp4",
+        }
+    }
+
     pub const fn ptx_elem(self) -> &'static str {
         match self {
             Self::Bf16 => "bf16",
@@ -1079,5 +1104,21 @@ mod kani_proofs {
             assert_eq!((id >> 4) & 1, 1);
             assert_eq!((id >> 24) & 0x1F, tile_m >> 4);
         }
+    }
+}
+
+#[cfg(test)]
+mod kernel_symbol_tests {
+    use super::kernel_symbol;
+
+    #[test]
+    fn kernel_symbol_is_concise_ptx_valid_and_collision_free() {
+        let a = kernel_symbol("rime_gemm_bf16", "rime_gemm_s4_bf16_bf16_plain_none_clc_sm_103a");
+        let b = kernel_symbol("rime_gemm_bf16", "rime_gemm_s4_bf16_bf16_swiglu_none_clc_sm_103a");
+        assert!(a.starts_with("rime_gemm_bf16_"), "{a}");
+        assert_eq!(a.len(), "rime_gemm_bf16_".len() + 12);
+        assert!(a.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        assert_eq!(a, kernel_symbol("rime_gemm_bf16", "rime_gemm_s4_bf16_bf16_plain_none_clc_sm_103a"));
+        assert_ne!(a, b);
     }
 }

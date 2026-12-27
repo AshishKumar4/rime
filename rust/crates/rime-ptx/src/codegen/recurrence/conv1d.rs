@@ -606,6 +606,50 @@ pub fn plan_depthwise_conv1d_fwd_with_facts(
     conv1d_fwd_planned(&spec, facts).map(|(planned, _)| planned)
 }
 
+fn conv1d_symbol(
+    dir: &str,
+    spec: &DepthwiseConv1dSpec,
+    layout: &ConvLayout,
+    mut spec_key: String,
+    state_tags: (&str, &str),
+) -> String {
+    let req = spec.req;
+    for &(flag, tag) in &[
+        (layout.streamed, "_s"),
+        (req.has_bias, "_b"),
+        (req.has_silu, "_silu"),
+        (req.has_state_in, state_tags.0),
+        (req.has_state_out, state_tags.1),
+        (spec.has_valid, "_val"),
+        (spec.has_documents, "_doc"),
+        (req.accurate, "_acc"),
+        (req.uses_pdl, "_pdl"),
+    ] {
+        if flag {
+            spec_key.push_str(tag);
+        }
+    }
+    for piece in &spec.pieces {
+        spec_key.push_str(&format!("_p{}", piece.width));
+        if piece.head != 0 {
+            spec_key.push_str(&format!("h{}", piece.head));
+        }
+        if piece.out_dtype != spec.io_dtype {
+            spec_key.push_str(&format!("o{}", piece.out_dtype.tag()));
+        }
+    }
+    if spec.pieces.iter().any(|piece| piece.head != 0) && spec.norm_eps_bits != 1e-6f32.to_bits() {
+        spec_key.push_str(&format!("_e{:08x}", spec.norm_eps_bits));
+    }
+    spec_key.push_str(&spec.params_tag());
+    spec_key.push('_');
+    spec_key.push_str(&spec.target_sm.to_string());
+    crate::codegen::ir::kernel_symbol(
+        &format!("rime_rec_conv1d_{dir}_{}", spec.io_dtype.tag()),
+        &spec_key,
+    )
+}
+
 fn conv1d_fwd_planned(
     spec: &DepthwiseConv1dSpec,
     facts: NvidiaTargetFacts,
@@ -625,41 +669,12 @@ fn conv1d_fwd_planned(
         return Err(RecurrencePlanError::InvalidConvWidth);
     }
 
-    let mut kernel_name = format!(
-        "rime_rec_conv1d_fwd_{}_w{count}_t{threads}_v{vec}_n{}{}",
+    let base_key = format!(
+        "rime_rec_conv1d_fwd_{}_w{count}_t{threads}_v{vec}_n{}",
         spec.io_dtype.tag(),
         layout.tokens,
-        if layout.streamed { "_s" } else { "" }
     );
-    for (flag, tag) in [
-        (req.has_bias, "_b"),
-        (req.has_silu, "_silu"),
-        (req.has_state_in, "_sin"),
-        (req.has_state_out, "_sout"),
-        (spec.has_valid, "_val"),
-        (spec.has_documents, "_doc"),
-        (req.accurate, "_acc"),
-        (req.uses_pdl, "_pdl"),
-    ] {
-        if flag {
-            kernel_name.push_str(tag);
-        }
-    }
-    for piece in &spec.pieces {
-        kernel_name.push_str(&format!("_p{}", piece.width));
-        if piece.head != 0 {
-            kernel_name.push_str(&format!("h{}", piece.head));
-        }
-        if piece.out_dtype != spec.io_dtype {
-            kernel_name.push_str(&format!("o{}", piece.out_dtype.tag()));
-        }
-    }
-    if spec.pieces.iter().any(|piece| piece.head != 0) && spec.norm_eps_bits != 1e-6f32.to_bits() {
-        kernel_name.push_str(&format!("_e{:08x}", spec.norm_eps_bits));
-    }
-    kernel_name.push_str(&spec.params_tag());
-    kernel_name.push('_');
-    kernel_name.push_str(&spec.target_sm.to_string());
+    let kernel_name = conv1d_symbol("fwd", spec, &layout, base_key, ("_sin", "_sout"));
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let s32_mask = dtype_bit(BufferDType::S32);
@@ -1476,43 +1491,14 @@ fn conv1d_bwd_planned(
     }
 
     // Its rows and tokens are its name's: its grid and scratch are theirs.
-    let mut kernel_name = format!(
+    let base_key = format!(
         "rime_rec_conv1d_bwd_{}_w{count}_t{threads}_v{vec}_n{}_r{}_l{}",
         spec.io_dtype.tag(),
         layout.tokens,
         req.batch,
         req.seq_len
     );
-    for (flag, tag) in [
-        (layout.streamed, "_s"),
-        (req.has_bias, "_b"),
-        (req.has_silu, "_silu"),
-        (req.has_state_in, "_dsin"),
-        (req.has_state_out, "_dsout"),
-        (spec.has_valid, "_val"),
-        (spec.has_documents, "_doc"),
-        (req.accurate, "_acc"),
-        (req.uses_pdl, "_pdl"),
-    ] {
-        if flag {
-            kernel_name.push_str(tag);
-        }
-    }
-    for piece in &spec.pieces {
-        kernel_name.push_str(&format!("_p{}", piece.width));
-        if piece.head != 0 {
-            kernel_name.push_str(&format!("h{}", piece.head));
-        }
-        if piece.out_dtype != spec.io_dtype {
-            kernel_name.push_str(&format!("o{}", piece.out_dtype.tag()));
-        }
-    }
-    if spec.pieces.iter().any(|piece| piece.head != 0) && spec.norm_eps_bits != 1e-6f32.to_bits() {
-        kernel_name.push_str(&format!("_e{:08x}", spec.norm_eps_bits));
-    }
-    kernel_name.push_str(&spec.params_tag());
-    kernel_name.push('_');
-    kernel_name.push_str(&spec.target_sm.to_string());
+    let kernel_name = conv1d_symbol("bwd", spec, &layout, base_key, ("_dsin", "_dsout"));
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let s32_mask = dtype_bit(BufferDType::S32);
@@ -1924,7 +1910,7 @@ fn conv1d_bwd_sums_planned(
     let (count, channels) = (req.conv_width, req.value_dim);
     let slots = conv1d_sum_slots(req);
     let programs = req.batch.checked_mul(layout.spans).ok_or(RecurrencePlanError::InvalidDimensions)?;
-    let mut kernel_name = format!(
+    let mut spec_key = format!(
         "rime_rec_conv1d_bwd_sums_w{count}_t{}_v{}_n{programs}{}{}{}",
         layout.threads,
         layout.vec,
@@ -1933,10 +1919,11 @@ fn conv1d_bwd_sums_planned(
         spec.params_tag(),
     );
     for piece in &spec.pieces {
-        kernel_name.push_str(&format!("_p{}", piece.width));
+        spec_key.push_str(&format!("_p{}", piece.width));
     }
-    kernel_name.push('_');
-    kernel_name.push_str(&spec.target_sm.to_string());
+    spec_key.push('_');
+    spec_key.push_str(&spec.target_sm.to_string());
+    let kernel_name = crate::codegen::ir::kernel_symbol("rime_rec_conv1d_bwd_sums", &spec_key);
     let taps_mask = dtype_bit(io_to_buffer_dtype(spec.taps_dtype));
     let bias_mask = dtype_bit(io_to_buffer_dtype(spec.bias_dtype));
     let d_any = DimConstraint::AnyPos;

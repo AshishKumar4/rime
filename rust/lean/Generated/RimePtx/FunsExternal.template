@@ -25,63 +25,63 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [core::num::{i128}::div_euclid]:
-    Source: '/rustc/library/core/src/num/int_macros.rs', lines 3322:8-3322:56; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs', lines 487:4-508:5
+    Source: '/rustc/library/core/src/num/int_macros.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs'
     Name pattern: [core::num::{i128}::div_euclid]
     Visibility: public -/
 @[rust_fun "core::num::{i128}::div_euclid"]
 axiom core.num.I128.div_euclid : Std.I128 → Std.I128 → Result Std.I128
 
 /-- [core::num::{i128}::rem_euclid]:
-    Source: '/rustc/library/core/src/num/int_macros.rs', lines 3365:8-3365:56; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs', lines 487:4-508:5
+    Source: '/rustc/library/core/src/num/int_macros.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs'
     Name pattern: [core::num::{i128}::rem_euclid]
     Visibility: public -/
 @[rust_fun "core::num::{i128}::rem_euclid"]
 axiom core.num.I128.rem_euclid : Std.I128 → Std.I128 → Result Std.I128
 
 /-- [core::num::{u8}::is_ascii_alphabetic]:
-    Source: '/rustc/library/core/src/num/mod.rs', lines 832:4-832:51
+    Source: '/rustc/library/core/src/num/mod.rs'
     Name pattern: [core::num::{u8}::is_ascii_alphabetic]
     Visibility: public -/
 @[rust_fun "core::num::{u8}::is_ascii_alphabetic"]
 axiom core.num.U8.is_ascii_alphabetic : Std.U8 → Result Bool
 
 /-- [core::num::{u8}::is_ascii_alphanumeric]:
-    Source: '/rustc/library/core/src/num/mod.rs', lines 937:4-937:53
+    Source: '/rustc/library/core/src/num/mod.rs'
     Name pattern: [core::num::{u8}::is_ascii_alphanumeric]
     Visibility: public -/
 @[rust_fun "core::num::{u8}::is_ascii_alphanumeric"]
 axiom core.num.U8.is_ascii_alphanumeric : Std.U8 → Result Bool
 
 /-- [core::num::{u32}::saturating_mul]:
-    Source: '/rustc/library/core/src/num/uint_macros.rs', lines 2679:8-2679:60; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs', lines 1299:4-1323:5
+    Source: '/rustc/library/core/src/num/uint_macros.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs'
     Name pattern: [core::num::{u32}::saturating_mul]
     Visibility: public -/
 @[rust_fun "core::num::{u32}::saturating_mul"]
 axiom core.num.U32.saturating_mul : Std.U32 → Std.U32 → Result Std.U32
 
 /-- [core::num::{u64}::saturating_mul]:
-    Source: '/rustc/library/core/src/num/uint_macros.rs', lines 2679:8-2679:60; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs', lines 1331:4-1355:5
+    Source: '/rustc/library/core/src/num/uint_macros.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs'
     Name pattern: [core::num::{u64}::saturating_mul]
     Visibility: public -/
 @[rust_fun "core::num::{u64}::saturating_mul"]
 axiom core.num.U64.saturating_mul : Std.U64 → Std.U64 → Result Std.U64
 
 /-- [core::num::{u64}::isqrt]:
-    Source: '/rustc/library/core/src/num/uint_macros.rs', lines 3749:8-3749:40; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs', lines 1331:4-1355:5
+    Source: '/rustc/library/core/src/num/uint_macros.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs'
     Name pattern: [core::num::{u64}::isqrt]
     Visibility: public -/
 @[rust_fun "core::num::{u64}::isqrt"]
 axiom core.num.U64.isqrt : Std.U64 → Result Std.U64
 
 /-- [core::str::{str}::as_bytes]:
-    Source: '/rustc/library/core/src/str/mod.rs', lines 515:4-515:41
+    Source: '/rustc/library/core/src/str/mod.rs'
     Name pattern: [core::str::{str}::as_bytes]
     Visibility: public -/
 @[rust_fun "core::str::{str}::as_bytes"]
 axiom core.str.Str.as_bytes : Str → Result (Slice Std.U8)
 
 /-- [rime_facts::work::split_parts_at_most]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1756:0-1763:8
+    Source: 'crates/rime-facts/src/work.rs'
     Name pattern: [rime_facts::work::split_parts_at_most]
     Visibility: public -/
 @[rust_fun "rime_facts::work::split_parts_at_most"]
@@ -91,7 +91,7 @@ axiom rime_facts.work.split_parts_at_most
     Result Std.U32
 
 /-- [rime_facts::work::split_parts]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1781:0-1781:94
+    Source: 'crates/rime-facts/src/work.rs'
     Name pattern: [rime_facts::work::split_parts]
     Visibility: public -/
 @[rust_fun "rime_facts::work::split_parts"]

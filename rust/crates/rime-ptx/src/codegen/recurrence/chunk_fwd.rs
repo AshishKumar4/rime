@@ -405,7 +405,7 @@ fn planned_chunk_launch(
     let arch = spec.target_sm;
     let (table, readout) = (table_tag(spec), spec.readout.tag());
     let tape = if spec.token_tape { "_ht16" } else { "" };
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_rec_{}_{}_{}{}_c{CHUNK}_h{}k{}_dk{}_dv{}{shape}{table}{readout}{tape}{}{}{}_{arch}",
         stage.stem(),
         spec.io_dtype.tag(),
@@ -422,6 +422,10 @@ fn planned_chunk_launch(
         if req.has_state_in { "_h0" } else { "" },
         if req.has_state_out { "_hf" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_rec_{}_{}", stage.stem(), spec.io_dtype.tag()),
+        &spec_key,
     );
     params.extend(["p_batch", "p_seq"].map(scalar));
     let (args, rets) = (arg_specs.len() as u8, ret_specs.len() as u8);
