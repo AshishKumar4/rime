@@ -25,7 +25,7 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [rime_facts::{rime_facts::TargetSm}::min_ptx_isa]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 176:4-176:56
+    Source: 'crates/rime-facts/src/lib.rs'
     Name pattern: [rime_facts::{rime_facts::TargetSm}::min_ptx_isa]
     Visibility: public -/
 @[rust_fun "rime_facts::{rime_facts::TargetSm}::min_ptx_isa"]

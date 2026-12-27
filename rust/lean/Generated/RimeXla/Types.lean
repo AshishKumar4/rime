@@ -24,7 +24,7 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [rime_facts::TargetSm]
-    Source: 'crates/rime-facts/src/lib.rs', lines 25:0-25:17
+    Source: 'crates/rime-facts/src/lib.rs'
     Name pattern: [rime_facts::TargetSm]
     Visibility: public -/
 @[rime_discriminant u16 [75,80,86,87,89,90,901,100,1001,103,1031,110,1101,120,1201,121,1211,2002,2003,2004,2005,2006,2007,2008],
@@ -56,7 +56,7 @@ inductive rime_facts.TargetSm where
 | Tpu7x : rime_facts.TargetSm
 
 /-- [rime_xla::wire::ArchSuffix]
-    Source: 'crates/rime-xla/src/wire.rs', lines 24:0-27:1
+    Source: 'crates/rime-xla/src/wire.rs'
     Visibility: public -/
 @[rime_discriminant u8]
 inductive wire.ArchSuffix where
@@ -64,7 +64,7 @@ inductive wire.ArchSuffix where
 | Accelerated : wire.ArchSuffix
 
 /-- [rime_xla::wire::DeviceTarget]
-    Source: 'crates/rime-xla/src/wire.rs', lines 46:0-56:1
+    Source: 'crates/rime-xla/src/wire.rs'
     Visibility: public -/
 structure wire.DeviceTarget where
   sm_major : Std.U16
@@ -78,7 +78,7 @@ structure wire.DeviceTarget where
   driver_ptx_minor : Std.U16
 
 /-- [rime_xla::wire::Dtype]
-    Source: 'crates/rime-xla/src/wire.rs', lines 89:0-105:1
+    Source: 'crates/rime-xla/src/wire.rs'
     Visibility: public -/
 @[rime_discriminant u8 [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]]
 inductive wire.Dtype where
