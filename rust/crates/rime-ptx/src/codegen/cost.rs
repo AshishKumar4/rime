@@ -153,24 +153,18 @@ fn gemm_cta_k_steps(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
 /// out-of-part rows and signals the consumer. The software copiers
 /// share that barrier. Only a fully asynchronous pair of Blackwell
 /// copies can arrive directly without the intermediate handoff.
-fn tgmm_handoff(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFamily, reads: GemmReads) -> bool {
+fn blackwell_tgmm_handoff(req: &GemmPlanRequest, plan: &GemmLaunchPlan, reads: GemmReads) -> bool {
     if !req.kind.is_tgmm() { return false; }
     let TgmmLoads::MnMajor { a, b } = TgmmLoads::planned(*req, *plan, reads) else { return false };
-    match family {
-        NvidiaIsaFamily::HopperWgmmaTma => true,
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            let asynchronous = |columns| crate::codegen::gemm::grouped::mn_row_byte_align(req.dtype, columns) >= 4;
-            a.tma || b.tma || reads.a.is_some() || reads.b.is_some() || !asynchronous(req.n) || !asynchronous(req.k)
-        }
-        _ => false,
-    }
+    let asynchronous = |columns| crate::codegen::gemm::grouped::mn_row_byte_align(req.dtype, columns) >= 4;
+    a.tma || b.tma || reads.a.is_some() || reads.b.is_some() || !asynchronous(req.n) || !asynchronous(req.k)
 }
 
 /// What one program waits for in turn: each step's products, which add to the last step's, the barrier
 /// that ends the step, and its copy. Hopper warp-specialized, Blackwell 3-role `tcgen05` TMA, and
 /// `mma.sync` ring loops overlap copies across the multi-stage ring; only serial fallback loops wait
 /// on each step's copy in series.
-fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFamily, reads: GemmReads) -> Option<Chain> {
+fn gemm_chains(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFamily, reads: GemmReads) -> Option<Vec<Chain>> {
     let k_steps = gemm_cta_k_steps(req, plan);
     let steps = f64::from(k_steps);
     let columns = steps * f64::from(plan.tile_n);
@@ -209,7 +203,7 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
     } else {
         (0.0, 0.0)
     };
-    let handoff = tgmm_handoff(req, plan, family, reads);
+    let mut producers = Vec::new();
     let waited = match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => Chain {
             products: steps,
@@ -222,25 +216,50 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
             // Cooperative `128×N` issues `warpgroups` `m64nN` WGMMAs per K-step; ping-pong
             // (`plan.pingpong`) runs 1 consumer warpgroup per `64×N` tile while the peer drains.
             let wgs_per_tile = f64::from(if plan.pingpong { 1 } else { plan.warpgroups.max(1) });
-            // WsRing::settle_staged waits for a raw slot, acquires
-            // the copied bytes and releases the converted tile with
-            // a second proxy fence before WGMMA may read it.
-            let settles = stages_rows(*req, family) && !(plan.uses_tma && plan.b_uses_tma);
+            // Both WsRing::settle_staged and proxied copies acquire
+            // and release their slots. Only a raw slot needs a second
+            // transfer. TGMM's zeroing and copying warps run in parallel.
+            let placed = f64::from(req.dtype.checked_tile_bytes(plan.tile_k)?);
             let mut fenced = 0.0;
-            if settles {
-                for (tma, raw, rows) in [(plan.uses_tma, reads.a, a_rows), (plan.b_uses_tma, reads.b, plan.tile_n)] {
+            let mut settles = false;
+            if req.kind.is_tgmm() {
+                let (a_tma, b_tma) = match TgmmLoads::planned(*req, *plan, reads) {
+                    TgmmLoads::MnMajor { a, b } => (a.tma, b.tma),
+                    TgmmLoads::KMajor | TgmmLoads::Transposed => (false, false),
+                };
+                let cleared = u32::from(a_tma) * plan.tile_m + u32::from(b_tma) * plan.tile_n;
+                let copied = plan.tile_m + plan.tile_n - cleared;
+                for (rows, waits) in [(cleared, true), (copied, false)] {
+                    if rows == 0 { continue; }
+                    let bytes = steps * f64::from(rows) * placed;
+                    producers.push(Chain {
+                        barriers: if waits { steps } else { 0.0 },
+                        fences: 2.0 * steps,
+                        fence_bytes: bytes,
+                        copy_bytes: bytes,
+                        ..Chain::default()
+                    });
+                }
+            } else {
+                let gather = matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::GatheredRows);
+                for (tma, raw, rows, gathered) in [
+                    (plan.uses_tma, reads.a, a_rows, gather),
+                    (plan.b_uses_tma, reads.b, plan.tile_n, false),
+                ] {
                     if !tma {
+                        settles = true;
                         let row = raw.unwrap_or(RawOperand::Elements(req.dtype));
                         let stored = f64::from(row.row_bytes(plan.tile_k)?);
-                        let placed = f64::from(req.dtype.checked_tile_bytes(plan.tile_k)?);
                         fenced += steps * f64::from(rows) * (stored + placed);
+                    } else if gathered {
+                        fenced += steps * f64::from(rows) * placed;
                     }
                 }
             }
             Chain {
                 products: steps * wgs_per_tile,
                 columns: columns * wgs_per_tile,
-                fences: if settles { 2.0 * steps } else { 0.0 },
+                fences: if fenced > 0.0 { 2.0 * steps } else { 0.0 },
                 fence_bytes: fenced,
                 barriers: if settles { steps } else { 0.0 },
                 stores: ep_stores,
@@ -256,18 +275,31 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
     };
     // A ring has no more loads in flight than the K-walk makes (`attention_work_with_grid`),
     // and with one stage waits for each step in turn.
-    let effective_stages = plan.stages.min(k_steps);
-    Some(match NonZeroU32::new(effective_stages) {
-        Some(stages) if stages.get() > 1 => {
-            Chain { copies: steps, copy_bytes: staged, stages, ..waited }
+    if family == NvidiaIsaFamily::BlackwellTcgen05Tmem && blackwell_tgmm_handoff(req, plan, reads) {
+        producers.push(Chain { barriers: steps, copy_bytes: staged, ..Chain::default() });
+    }
+    if let Some(stages) = NonZeroU32::new(plan.stages.min(k_steps)).filter(|s| s.get() > 1) {
+        // A wait and both fences of the zeroing warp are in series.
+        // Each producer overlaps the others and the consumer.
+        for path in &mut producers {
+            path.copies = steps;
+            path.stages = stages;
         }
-        _ => Chain {
-            whole_copies: steps,
-            whole_copy_bytes: staged,
-            barriers: waited.barriers + steps + if handoff { steps } else { 0.0 },
-            ..waited
-        },
-    })
+        producers.push(Chain { copies: steps, copy_bytes: staged, stages, ..waited });
+    } else if producers.is_empty() {
+        producers.push(Chain {
+            whole_copies: steps, whole_copy_bytes: staged, barriers: waited.barriers + steps, ..waited
+        });
+    } else {
+        // A one-stage consumer cannot overlap any of the arrivals.
+        for path in &mut producers {
+            *path = Chain {
+                whole_copies: steps, whole_copy_bytes: path.copy_bytes, barriers: path.barriers + steps,
+                fences: path.fences, fence_bytes: path.fence_bytes, ..waited
+            };
+        }
+    }
+    Some(producers)
 }
 
 /// Operand read-hook programs (explicitly operand A/B staging only; epilogue hooks do not enter
@@ -1024,19 +1056,7 @@ fn gemm_work(
             _ => {}
         }
     }
-    let main_chain = gemm_chain(req, plan, family, reads)?;
-    let mut chains = vec![main_chain];
-    if main_chain.copies > 0.0 && tgmm_handoff(req, plan, family, reads) {
-        // The zeroing warp and the consumer overlap. Price their
-        // independent critical paths, never the sum of both latencies.
-        chains.push(Chain {
-            copies: main_chain.copies,
-            copy_bytes: main_chain.copy_bytes,
-            stages: main_chain.stages,
-            barriers: main_chain.copies,
-            ..Chain::default()
-        });
-    }
+    let mut chains = gemm_chains(req, plan, family, reads)?;
     if let Some(prod_chain) = staged_producer_chain(
         facts,
         programs,
@@ -2330,7 +2350,22 @@ fn attention_launch_geometry_with_grid(
     let by_memory = u64::from(facts.smem_per_sm)
         .checked_div(cta_smem)
         .map_or(u32::MAX, |v| v.min(u64::from(u32::MAX)) as u32);
-    let by_tmem = facts.max_tmem_columns.checked_div(plan.tmem_columns).unwrap_or(u32::MAX);
+    let mut tmem = plan.tmem_columns;
+    if plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+        && req.kind == AttentionScheduleKind::PrefillBackward
+        && !req.makes.adds_query_grads && req.makes.query_grads
+    {
+        let group = effective_gqa(req, grid_z);
+        let walks_keys = crate::codegen::attention::backward_walks_keys(true, req.makes);
+        let heads = if walks_keys { 1 } else { group / validated_gqa_splits(group, surface)? };
+        let visits = max_walked_tiles_for_mask(walks_keys, req.mask, plan.block_q, plan.block_kv, heads);
+        if let Some(single) = crate::codegen::attention::SingleVisit::of(
+            walks_keys, req.makes.key_grads, visits, req.dtype, plan.block_kv, plan.head_dim, plan.value_dim,
+        ) {
+            tmem = single.columns;
+        }
+    }
+    let by_tmem = facts.max_tmem_columns.checked_div(tmem).unwrap_or(u32::MAX);
     let resident = i64::from(by_threads.min(by_memory).min(by_tmem).max(1));
     Some((work, (programs, resident, plan.threads_per_block, plan.smem_bytes)))
 }
@@ -3930,6 +3965,38 @@ mod tests {
         assert_eq!(values.l2_bytes - codes.l2_bytes, as_values - as_codes);
         assert_eq!(values.device_bytes - codes.device_bytes, 1.5 * f64::from(req.n * req.k));
         assert_eq!(values.shared_bytes - codes.shared_bytes, 2.0 * (as_values - as_codes));
+    }
+
+    #[test]
+    fn hopper_proxy_handoff_distinguishes_direct_gathers_and_raw_slots() {
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm,
+            groups: 4,
+            persistent: true,
+            gather_mode: GemmGatherMode::GatheredRows,
+            ..request(512, 256, 1024)
+        };
+        let plan = derive_gemm_plan(req, facts).unwrap();
+        let chain = |req, plan| gemm_chains(&req, &plan, facts.family, GemmReads::NONE).unwrap()[0];
+        let gathered = chain(req, plan);
+        let direct = chain(GemmPlanRequest { gather_mode: GemmGatherMode::None, ..req }, plan);
+        assert_eq!(gathered.fence_bytes, f64::from(plan.tile_m * req.k * 2));
+        assert!(gathered.fences > direct.fences);
+        assert_eq!(gathered.barriers, direct.barriers);
+        let grad = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedTgmm, requested_stages: 2, requested_splits: 1,
+            requested_tile_k: 64, n: 64, k: 64, ..req
+        };
+        let plan = derive_gemm_plan(grad, facts).unwrap();
+        let paths = gemm_chains(&grad, &plan, facts.family, GemmReads::NONE).unwrap();
+        assert_eq!(paths.len(), 3);
+        assert!(paths[0].barriers > 0.0 && paths[1].barriers == 0.0 && paths[2].barriers == 0.0);
+        let mut work = Work { chains: paths, ..Work::default() };
+        let hw = target_for_sm(facts.target_sm).unwrap();
+        let duration = rime_facts::work::chained(&work, &hw);
+        for path in &mut work.chains { path.barriers = 0.0; }
+        assert!(rime_facts::work::chained(&work, &hw) < duration);
     }
 
     #[test]
@@ -5589,7 +5656,7 @@ mod tests {
             "non-TMA plan must preserve physical A tile_m rows"
         );
         let work = gemm_work(&req, &plan, &sm86, GemmReads::NONE, OperandReadHooks::NONE, false, [1, 1]).unwrap();
-        let chain = gemm_chain(&req, &plan, sm86.family, GemmReads::NONE).unwrap();
+        let chain = gemm_chains(&req, &plan, sm86.family, GemmReads::NONE).unwrap()[0];
         let tiles_m = f64::from(req.m.div_ceil(plan.tile_m));
         let tiles_n = f64::from(req.n.div_ceil(plan.tile_n));
         let steps = tiles_m * tiles_n * f64::from(req.k / plan.tile_k);
@@ -5630,7 +5697,7 @@ mod tests {
         let split_plan = derive_gemm_plan(split_req, b200).unwrap();
         assert_eq!(split_plan.splits, 4);
         assert!(split_plan.stages > 1);
-        let split_chain = gemm_chain(&split_req, &split_plan, b200.family, GemmReads::NONE).unwrap();
+        let split_chain = gemm_chains(&split_req, &split_plan, b200.family, GemmReads::NONE).unwrap()[0];
         assert_eq!(split_chain.products, 1.0);
         assert_eq!(split_chain.copies, 0.0);
         assert_eq!(split_chain.whole_copies, 1.0);
