@@ -9274,11 +9274,12 @@ mod tests {
             }
         }
 
-        // --- (b) `BackwardDq` `D=256`: `64x64 stages=2` (BF16 & FP32 `split_grads` dO) + `128x64 dq_asym` TMEM dS ---
-        for &(bq, stages, split_grads, sq, skv) in &[
-            (64u32, 2u32, false, 64usize, 192usize),
-            (64, 2, true, 64, 192),
-            (128, 1, false, 140, 192),
+        // --- (b) `BackwardDq` `D=256`: `64x64 stages=2` (BF16 & FP32 `split_grads` dO) + `128x64 dq_asym`
+        //     multi-chunk (`skv = 4224`, live tiles `0, 64, 65`, skipped tiles `1..63` poisoned with NaN) ---
+        for &(bq, stages, split_grads, sq, skv, sparse_multi) in &[
+            (64u32, 2u32, false, 64usize, 192usize, false),
+            (64, 2, true, 64, 192, false),
+            (128, 1, false, 140, 66 * 64, true),
         ] {
             let d = 256usize;
             let key_words = skv.div_ceil(32);
@@ -9286,7 +9287,7 @@ mod tests {
             let scale_log2e = (scale * log2e) as f32;
             let q = fill(sq * d, 7, 0.04);
             let k = fill(skv * d, 8, 0.04);
-            let v = fill(skv * d, 9, 0.05);
+            let mut v = fill(skv * d, 9, 0.05);
             let d_o: Vec<f32> = if split_grads {
                 (0..sq * d).map(|i| (((i * 19 + 5) % 29) as f32 - 14.0) * 0.037).collect()
             } else {
@@ -9294,23 +9295,44 @@ mod tests {
             };
             let span_start = vec![0i32; sq];
             let span_end = vec![skv as i32; sq];
-            let key_ids: Vec<i32> = (0..skv).map(|ki| if ki < 96 { 1 } else { 2 }).collect();
+            let key_ids: Vec<i32> = if sparse_multi {
+                (0..skv).map(|ki| if !(64..65 * 64).contains(&ki) { 1 } else { 2 }).collect()
+            } else {
+                (0..skv).map(|ki| if ki < 96 { 1 } else { 2 }).collect()
+            };
             let query_ids: Vec<i32> = (0..sq).map(|qi| if qi % 3 == 0 { 2 } else { 1 }).collect();
             let mut key_bits = vec![0i32; key_words * sq];
+            if sparse_multi {
+                // Poison skipped tiles `1..63` (`64..4096`) in `V` so failing to skip any tile turns `dQ` to NaN.
+                for val in &mut v[64 * d..64 * 64 * d] {
+                    *val = f32::NAN;
+                }
+            }
+            let live_keys: Vec<usize> = if sparse_multi {
+                (0..64).chain(64 * 64..66 * 64).collect()
+            } else {
+                (0..skv).collect()
+            };
             let mut lse = vec![0.0f32; sq];
             let mut lse_tail = vec![0.0f32; sq];
             let mut d_row = vec![0.0f32; sq];
             let mut ref_dq = vec![0.0f64; sq * d];
-            let mask = if bq == 128 { AttentionMask::Causal } else { AttentionMask::Full };
+            let mask = AttentionMask::Full;
             for qi in 0..sq {
-                for w in 0..key_words {
-                    key_bits[w * sq + qi] = 0xF5A3_C69Du32.rotate_left((qi + w * 3) as u32 % 17) as i32;
+                if sparse_multi {
+                    for w in [0usize, 1, 128, 129, 130, 131] {
+                        key_bits[w * sq + qi] = 0xF5A3_C69Du32.rotate_left((qi + w * 3) as u32 % 17) as i32;
+                    }
+                } else {
+                    for w in 0..key_words {
+                        key_bits[w * sq + qi] = 0xF5A3_C69Du32.rotate_left((qi + w * 3) as u32 % 17) as i32;
+                    }
                 }
-                let mut logits = vec![f64::NEG_INFINITY; skv];
+                let mut logits = vec![f64::NEG_INFINITY; live_keys.len()];
                 let mut peak = f64::NEG_INFINITY;
-                for ki in 0..skv {
+                for (li, &ki) in live_keys.iter().enumerate() {
                     let bit_on = ((key_bits[(ki / 32) * sq + qi] as u32) >> (ki % 32)) & 1 != 0;
-                    if !bit_on || key_ids[ki] != query_ids[qi] || (matches!(mask, AttentionMask::Causal) && ki > qi) {
+                    if !bit_on || key_ids[ki] != query_ids[qi] {
                         continue;
                     }
                     let mut acc = 0.0f64;
@@ -9318,7 +9340,7 @@ mod tests {
                         acc += f64::from(q[qi * d + j]) * f64::from(k[ki * d + j]);
                     }
                     let s = acc * scale;
-                    logits[ki] = s;
+                    logits[li] = s;
                     peak = peak.max(s);
                 }
                 if !peak.is_finite() {
@@ -9330,11 +9352,11 @@ mod tests {
                 lse[qi] = (lse2 - tail) as f32;
                 lse_tail[qi] = tail as f32;
                 let mut out_row = vec![0.0f64; d];
-                let mut probs = vec![0.0f64; skv];
-                for ki in 0..skv {
-                    if logits[ki].is_finite() {
-                        let p = (logits[ki] - peak).exp() / sum_e;
-                        probs[ki] = p;
+                let mut probs = vec![0.0f64; live_keys.len()];
+                for (li, &ki) in live_keys.iter().enumerate() {
+                    if logits[li].is_finite() {
+                        let p = (logits[li] - peak).exp() / sum_e;
+                        probs[li] = p;
                         for j in 0..d {
                             out_row[j] += p * f64::from(v[ki * d + j]);
                         }
@@ -9345,8 +9367,8 @@ mod tests {
                     d_val += out_row[j] * f64::from(d_o[qi * d + j]);
                 }
                 d_row[qi] = d_val as f32;
-                for ki in 0..skv {
-                    let p = probs[ki];
+                for (li, &ki) in live_keys.iter().enumerate() {
+                    let p = probs[li];
                     if p == 0.0 {
                         continue;
                     }
@@ -9426,7 +9448,7 @@ mod tests {
                     f32_bytes(&lse),
                     f32_bytes(&lse_tail),
                     f32_bytes(&d_row),
-                    vec![0xAAu8; sq * d * 4],
+                    f32_bytes(&vec![f32::NAN; sq * d]),
                     s32_bytes(&span_start),
                     s32_bytes(&span_end),
                     s32_bytes(&query_ids),

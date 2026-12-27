@@ -3331,6 +3331,114 @@ fn backward_handles_all_neg_inf_bias_and_fp16_ds_overflow() {
         }
     }
 
+    // 3b. Blackwell Layout D (`block_q = 128`) F16 `dS` scale growth via `%laneid` warp-leader publication:
+    //     ONLY warp 3 (`r in 96..127`) has large `dO = 16384`, triggering `|dS| = 131_072 > 65_504` on tile 1,
+    //     proving warp 3 publishes its max and warps 0..2 rescale accumulated tile 0 gradients identically.
+    //     Covers BOTH `128x64 D=256 stages=1` (`dq_asym`) `BackwardDq` AND `128x128 D=64 stages=2` plain `dKV`.
+    if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        for &(hd, bq, bkv, stages, is_dq_only) in &[
+            (256usize, 128u32, 64u32, 1u32, true),
+            (64usize, 128u32, 128u32, 2u32, false),
+        ] {
+            let (sq, skv, h) = (128usize, 128usize, 1usize);
+            let sc_nat = 1.0f64 / (hd as f64).sqrt();
+            let sc_s = Scalar::F32((sc_nat * std::f64::consts::LOG2_E) as f32);
+            let mut q_h = vec![0.0f32; sq * hd];
+            let mut k_h = vec![0.0f32; skv * hd];
+            let mut v_h = vec![0.0f32; skv * hd];
+            let mut do_h = vec![0.0f32; sq * hd];
+            for r in 0..sq {
+                let do_mag = if r >= 96 { 16_384.0f32 } else { 1.0f32 };
+                for c in 0..hd {
+                    q_h[r * hd + c] = if c % 2 == 0 { 0.25 } else { -0.25 };
+                    do_h[r * hd + c] = do_mag;
+                }
+            }
+            let k_mag = 1.0f32 / 512.0f32;
+            let v1_mag = if hd == 256 { 64.0f32 } else { 128.0f32 };
+            for c in 0..hd {
+                k_h[c] = k_mag;
+                k_h[hd + c] = -k_mag;
+                v_h[c] = 1.0;
+                v_h[hd + c] = -1.0;
+                k_h[64 * hd + c] = k_mag;
+                k_h[65 * hd + c] = -k_mag;
+                v_h[64 * hd + c] = v1_mag;
+                v_h[65 * hd + c] = -v1_mag;
+            }
+            let p = 1.0f64 / 128.0;
+            let mut want_dq = vec![0.0f64; sq * hd];
+            let mut want_dk = vec![0.0f64; skv * hd];
+            let mut want_dv = vec![0.0f64; skv * hd];
+            for r in 0..sq {
+                let do_mag = if r >= 96 { 16_384.0f64 } else { 1.0f64 };
+                let ds0 = p * ((hd as f64) * 1.0 * do_mag) * sc_nat;
+                let ds64 = p * ((hd as f64) * f64::from(v1_mag) * do_mag) * sc_nat;
+                let dq_val = 2.0 * (ds0 + ds64) * f64::from(k_mag);
+                for c in 0..hd {
+                    let q_val = if c % 2 == 0 { 0.25 } else { -0.25 };
+                    want_dq[r * hd + c] = dq_val;
+                    want_dk[c] += ds0 * q_val;
+                    want_dk[hd + c] -= ds0 * q_val;
+                    want_dk[64 * hd + c] += ds64 * q_val;
+                    want_dk[65 * hd + c] -= ds64 * q_val;
+                }
+            }
+            let sum_do = 96.0 * 1.0 + 32.0 * 16_384.0;
+            for ki in 0..skv {
+                for c in 0..hd {
+                    want_dv[ki * hd + c] = p * sum_do;
+                }
+            }
+            let q = upload_as(&gpu, &mut stream, &sizes(&[h, sq, hd]), &q_h, MmaDType::F16);
+            let k = upload_as(&gpu, &mut stream, &sizes(&[h, skv, hd]), &k_h, MmaDType::F16);
+            let v = upload_as(&gpu, &mut stream, &sizes(&[h, skv, hd]), &v_h, MmaDType::F16);
+            let d_out = upload_as(&gpu, &mut stream, &sizes(&[h, sq, hd]), &do_h, MmaDType::F16);
+            let lse = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[h, sq]), &vec![7.0f32; sq]).unwrap();
+            let lse_tail = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq])).unwrap();
+            let d_row = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq])).unwrap();
+            let spec = AttentionCodegenSpec {
+                symbol: format!("rime_p02_layoutd_d{hd}_bq{bq}_bkv{bkv}_st{stages}"),
+                target_sm,
+                direction: if is_dq_only { AttentionDirection::BackwardDq } else { AttentionDirection::BackwardDkvDq },
+                dtype: MmaDType::F16,
+                block_q: bq,
+                block_kv: bkv,
+                head_dim: hd as u32,
+                value_dim: hd as u32,
+                stages,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Full,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: SwizzleMode::B128,
+                surface: AttentionSurface { deterministic: is_dq_only, ..AttentionSurface::default() },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let kern = load(&gpu, &emit_attention_ptx(&spec).unwrap());
+            let dq = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq, hd])).unwrap();
+            if is_dq_only {
+                stream.run(kern.launch(&[&q, &k, &v, &d_out, &lse, &lse_tail, &d_row], &[&dq], &[sc_s]).unwrap()).unwrap();
+                let got = values(&mut stream, &dq);
+                assert!(got.iter().all(|x| x.is_finite()), "Layout D D256 dq_asym F16 dQ overflowed");
+                assert_near("Layout D D256 dq_asym F16 dQ", &got, &want_dq, 1e-2);
+            } else {
+                let dk = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, skv, hd])).unwrap();
+                let dv = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, skv, hd])).unwrap();
+                stream.run(kern.launch(&[&q, &k, &v, &d_out, &lse, &lse_tail, &d_row, &dq], &[&dq, &dk, &dv], &[sc_s]).unwrap()).unwrap();
+                for (name, buf, want) in [("dq", &dq, &want_dq), ("dk", &dk, &want_dk), ("dv", &dv, &want_dv)] {
+                    let got = values(&mut stream, buf);
+                    assert!(got.iter().all(|x| x.is_finite()), "Layout D 128x128 F16 {name} overflowed");
+                    assert_near(&format!("Layout D 128x128 F16 {name}"), &got, want, 1e-2);
+                }
+            }
+        }
+    }
+
     // 4. P1-4: Forward `spans.bits` active-tile compaction (only KV tile 1 = keys 64..128 active, tile 0 skipped).
     //    Poison skipped V rows (`ki < 64`) with NaN while keeping the oracle over `ki >= 64` finite so a full walk
     //    that fails to skip tile 0 cannot pass.
