@@ -1186,6 +1186,7 @@ pub struct PricedTarget {
     multiprocessor: Rates,
     device: Rates,
     core: Rates,
+    fused_scale: f64,
 }
 
 impl PricedTarget {
@@ -1210,16 +1211,34 @@ impl PricedTarget {
                 None => Some(whole),
             };
         }
+        let fused_scale = spec.fused_scale();
         Ok(Self {
             spec,
             multiprocessor,
             device,
             core,
+            fused_scale,
         })
     }
 
     pub fn spec(&self) -> &TargetSpec {
         &self.spec
+    }
+
+    /// Per-SKU multiplicative calibration factor for [`FusedSchedule`] (`exp(bias)` of the shipped
+    /// calibrator's `(sku, "fused")` pair cell, or `1.0` where absent), resolved once in [`Self::new`].
+    pub fn fused_scale(&self) -> f64 {
+        self.fused_scale
+    }
+
+    /// Returns a copy with an explicit finite positive `fused_scale` (for evaluating an explicit
+    /// calibrator's `(sku, "fused")` pair cell).
+    pub fn with_fused_scale(mut self, scale: f64) -> Result<Self, FactsError> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(FactsError::InvalidRate { rate: "fused_scale" });
+        }
+        self.fused_scale = scale;
+        Ok(self)
     }
 
     /// The units' rates on one multiprocessor, or on the whole device.
@@ -1987,11 +2006,12 @@ pub struct FusedSchedule<'a> {
 impl FusedSchedule<'_> {
     pub fn pieces(&self, done: &Work) -> Vec<f64> {
         let fixed = self.facts.spec().fixed_seconds().unwrap_or(0.0);
-        vec![units(done, self.facts.rates(true)).0.sum() + done.kernels * fixed]
+        let scale = self.facts.fused_scale();
+        vec![(units(done, self.facts.rates(true)).0.sum() + done.kernels * fixed) * scale]
     }
 
     pub fn spanned(&self, done: &Work) -> f64 {
-        spanned(done, step_latency(self.facts.spec(), true)).0
+        spanned(done, step_latency(self.facts.spec(), true)).0 * self.facts.fused_scale()
     }
 
     pub fn price(&self, done: &Work) -> f64 {
@@ -2548,5 +2568,91 @@ mod tests {
         let s_4w = launch_seconds(&lone_w, 132, &priced_h100, 1, 4.0, None);
         let s_8w = launch_seconds(&lone_w, 132, &priced_h100, 1, 8.0, None);
         assert!(s_4w > s_8w);
+    }
+
+    #[test]
+    fn fused_schedule_scales_pieces_and_spanned_and_isolates_fused_calibrator_rows() {
+        use crate::bounds::{FitConfig, ResidualCalibrator, ResidualObservation};
+        use crate::quote::fused_scale_for_calibrator;
+
+        let native_rows = vec![
+            ResidualObservation {
+                sku: "h100".into(),
+                family: "gemm".into(),
+                physics_seconds: 1e-4,
+                observed_seconds: 1.5e-4,
+                features: None,
+                base_is_rime: false,
+                group_id: None,
+            },
+            ResidualObservation {
+                sku: "b200".into(),
+                family: "attention".into(),
+                physics_seconds: 2e-4,
+                observed_seconds: 2.2e-4,
+                features: None,
+                base_is_rime: false,
+                group_id: None,
+            },
+        ];
+        let mut combined_rows = native_rows.clone();
+        for _ in 0..8 {
+            combined_rows.push(ResidualObservation {
+                sku: "h100".into(),
+                family: "fused".into(),
+                physics_seconds: 1e-4,
+                observed_seconds: 2.5e-4,
+                features: None,
+                base_is_rime: false,
+                group_id: None,
+            });
+        }
+        let cfg = FitConfig::default();
+        let cal_native = ResidualCalibrator::fit(&native_rows, &cfg).unwrap();
+        let cal_both = ResidualCalibrator::fit(&combined_rows, &cfg).unwrap();
+
+        // Fused rows never perturb native global, SKU, native family, native pair, or native predictions.
+        assert_eq!(cal_both.global_bias(), cal_native.global_bias());
+        assert_eq!(cal_both.global_var(), cal_native.global_var());
+        assert_eq!(cal_both.global_count(), cal_native.global_count());
+        assert_eq!(cal_both.sku_cells(), cal_native.sku_cells());
+        for (fam, cell) in cal_native.family_cells() {
+            assert_eq!(cal_both.family_cells().get(fam), Some(cell));
+        }
+        for (pair, cell) in cal_native.pair_cells() {
+            assert_eq!(cal_both.pair_cells().get(pair), Some(cell));
+        }
+        assert_eq!(
+            cal_both.predict(1e-4, Some("h100"), Some("gemm")).unwrap(),
+            cal_native.predict(1e-4, Some("h100"), Some("gemm")).unwrap()
+        );
+        assert_eq!(
+            cal_both.predict(1e-4, Some("h100"), Some("unseen")).unwrap(),
+            cal_native.predict(1e-4, Some("h100"), Some("unseen")).unwrap()
+        );
+
+        // Missing `(sku, "fused")` pair cell returns exact 1.0 with zero backoff to native SKU/global.
+        assert_eq!(fused_scale_for_calibrator(&cal_native, "h100"), 1.0);
+        assert_eq!(fused_scale_for_calibrator(&cal_both, "b200"), 1.0);
+        let h100_scale = fused_scale_for_calibrator(&cal_both, "h100");
+        assert!(h100_scale > 1.5 && h100_scale < 2.5, "unexpected h100 fused scale {h100_scale}");
+
+        // `FusedSchedule::{pieces, spanned, price}` scale linearly by `fused_scale`.
+        let h100 = target_by_generation("sm90").unwrap();
+        let base_t = PricedTarget::new(h100).unwrap();
+        assert_eq!(base_t.fused_scale(), 1.0);
+        let scaled_t = base_t.clone().with_fused_scale(h100_scale).unwrap();
+        let w = Work {
+            flops: 1e9,
+            device_bytes: 1e7,
+            kernels: 2.0,
+            span: 100.0,
+            ..Work::default()
+        };
+        let base_sched = FusedSchedule { facts: &base_t };
+        let scaled_sched = FusedSchedule { facts: &scaled_t };
+        assert!((scaled_sched.pieces(&w)[0] - base_sched.pieces(&w)[0] * h100_scale).abs() < 1e-15);
+        assert!((scaled_sched.spanned(&w) - base_sched.spanned(&w) * h100_scale).abs() < 1e-15);
+        assert!((scaled_sched.price(&w) - base_sched.price(&w) * h100_scale).abs() < 1e-15);
     }
 }

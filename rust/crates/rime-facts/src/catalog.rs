@@ -1040,6 +1040,12 @@ impl TargetSpec {
         self.part().and_then(|m| m.fixed)
     }
 
+    /// Multiplicative calibration factor (`exp(bias)`) for XLA-fused work (`FusedSchedule`) from
+    /// the shipped calibrator's `(sku, "fused")` pair cell, or `1.0` where that cell is absent.
+    pub fn fused_scale(&self) -> f64 {
+        crate::quote::fused_scale(self)
+    }
+
     pub fn launch_seconds(&self) -> Option<f64> {
         self.part().and_then(|m| m.launch)
     }
