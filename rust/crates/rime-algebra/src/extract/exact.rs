@@ -871,6 +871,7 @@ where
             }
             chosen_len -= 1;
             scratch.chosen[cls] = UNCHOSEN;
+            pop_if_exhausted(&mut frame_sp, top_idx, cls, root, scratch.frame_next_cand[top_idx], cand_len, &mut trace);
             continue;
         }
 
@@ -883,6 +884,7 @@ where
                 }
                 chosen_len -= 1;
                 scratch.chosen[cls] = UNCHOSEN;
+                pop_if_exhausted(&mut frame_sp, top_idx, cls, root, scratch.frame_next_cand[top_idx], cand_len, &mut trace);
                 continue;
             }
         }
@@ -975,10 +977,29 @@ where
             needed_len = prev_needed_len;
             chosen_len -= 1;
             scratch.chosen[cls] = UNCHOSEN;
+            pop_if_exhausted(&mut frame_sp, top_idx, cls, root, scratch.frame_next_cand[top_idx], cand_len, &mut trace);
         }
     }
 
     Some(improved)
+}
+
+#[inline]
+fn pop_if_exhausted(
+    frame_sp: &mut usize,
+    top_idx: usize,
+    cls: usize,
+    root: usize,
+    next_cand: usize,
+    cand_len: usize,
+    trace: &mut Option<&mut SearchTraceRecorder>,
+) {
+    if next_cand >= cand_len {
+        if let Some(rec) = trace.as_deref_mut() {
+            rec.finalize_frame(top_idx, cls, root);
+        }
+        *frame_sp -= 1;
+    }
 }
 
 struct DenseSearchResult {
