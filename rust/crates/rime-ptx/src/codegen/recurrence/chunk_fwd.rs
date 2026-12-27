@@ -1512,10 +1512,11 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
             // Padding publishes zero rows without replacing any live
             // state that a caller will take as this walk's final state.
             let tape = if documents {
-                for (out, value) in STAGE_F32.iter().zip(values) {
+                let copy = &STAGE_F32[QUAD.len()..QUAD.len() + n];
+                for (out, value) in copy.iter().zip(values) {
                     body.push(format!("selp.f32 {out}, 0f00000000, {value}, %p_oob;"));
                 }
-                &STAGE_F32[..n]
+                copy
             } else {
                 values
             };
@@ -3900,14 +3901,17 @@ mod tests {
         // state tape as well as the state after the six-token tail.
         let mut forward = h_spec(sm, decay, t as u32, dk as u32, dv as u32);
         forward.req.requested_value_block = bv;
+        forward.requested_chunks = 3;
+        let table: Vec<u8> = [0i32, 64, 0, 0, 64, 6, 0, 0, t as i32, 0, 0, 0]
+            .repeat(BATCH).into_iter().flat_map(i32::to_le_bytes).collect();
         let fwd = emit_recurrence_chunk_fwd_h_ptx(forward).unwrap();
         let seed = f32_bytes(&exit);
         let grid = [ROWS as u32, dv as u32 / bv, 1];
-        let args = ["p_k", "p_w", "p_u", "p_g", "p_h0", "p_h_chunks", "p_v_new", "p_h_final"];
+        let args = ["p_k", "p_w", "p_u", "p_g", "p_h0", "p_chunks", "p_h_chunks", "p_v_new", "p_h_final"];
         let inputs = vec![
             bf16_bytes(&tokens(&k, KEY_HEADS, t, dk)), bf16_bytes(&tokens(&value_rows(&k, t, dk), HEADS, t, dk)),
             bf16_bytes(&tokens(&dout, HEADS, t, dv)), f32_bytes(&vec![-1.0; ROWS * t * width]), seed.clone(),
-            vec![0xff; exit.len() * 8], vec![0xff; ROWS * t * dv * 2], vec![0xff; exit.len() * 4],
+            table, vec![0xff; exit.len() * 12], vec![0xff; ROWS * t * dv * 2], vec![0xff; exit.len() * 4],
         ];
         let read = launch(&fwd, grid, &args, inputs, t);
         let mut expected = exit.clone();
@@ -3919,9 +3923,11 @@ mod tests {
                     *x = u - *x / 2.0;
                 }
             }
+            // A padding chunk records zero but leaves the last state live.
+            tape.resize(tape.len() + head.len(), 0.0);
         }
-        assert_eq!(read_f32s(&read[5]), tape);
-        assert_eq!(read_f32s(&read[7]), expected);
+        assert_eq!(read_f32s(&read[6]), tape);
+        assert_eq!(read_f32s(&read[8]), expected);
 
         let names = ["p_q", "p_k", "p_do", "p_w", "p_g", "p_dh_final", "p_dh_chunks", "p_dh0", "p_dv_new"];
         for head in exit.chunks_mut(dk * dv) {
