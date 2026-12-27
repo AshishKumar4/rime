@@ -167,7 +167,7 @@ theorem swizzle_banks (mode : _root_.rime_cute.swizzle.SwizzleMode) (a b : Std.U
   have lo : 4 ≤ i - 3 := by omega
   have hi : i - 3 < 4 + columnBits mode := by omega
   have h := same (i - 3) (by omega) (by omega)
-  rw [physical_bit, physical_bit, if_pos ⟨lo, hi⟩, if_pos ⟨lo, hi⟩, column _ lo hi,
+  rw [physical_bit, physical_bit, ite_eq_left ⟨lo, hi⟩, ite_eq_left ⟨lo, hi⟩, column _ lo hi,
     Nat.sub_add_cancel (by omega : 3 ≤ i)] at h
   cases e : b.val.testBit (i - 3) <;> simpa [e] using h
 

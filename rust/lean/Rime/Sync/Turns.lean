@@ -15,7 +15,8 @@ is that template, and takes both to walk the same tiles in the same order, so th
 turn `t`.
 
 `turn_start`, `turn_stage`, `mask_skip` and `wait_at` apply to arbitrary turn lengths including empty
-split-K slices. For a uniform walk of `kt ≥ 1` steps per tile we also prove:
+split-K slices. `SplitWalk.wait` derives the slot and phase from the work stride, split count and K depth.
+For a uniform walk of `kt ≥ 1` steps per tile we also prove:
 - warpgroup `c`'s `n`-th step is the producer's step `gstep kt c n`, step `n % kt` of turn `c + 2 * (n / kt)`, on slot
   `gstep kt c n % S` (`turn_stage`), whose owner is `c` and whose turn's parity selects warpgroup `c`'s barriers, and
   the phase it waits for is the parity of the stage the producer's step completes on that barrier: the barrier has had
@@ -231,5 +232,135 @@ theorem turn_test_is_the_wait (kt S c n : ℕ) (hkt : 0 < kt) (hc : c < 2) (b : 
   rw [hbit] at h
   rw [(turn_waits_the_stage_it_reads kt S c n hkt hc).2.2]
   exact h
+
+/-! ## Unequal split-K turns
+
+The work of a persistent CTA advances by the grid stride. The first
+`steps % parts` splits take one additional step. An empty turn moves
+neither the producer's ring nor its consumer's phase mask. -/
+
+structure SplitWalk where
+  steps : ℕ
+  parts : ℕ
+  cta : ℕ
+  stride : ℕ
+
+namespace SplitWalk
+
+def lengthAt (w : SplitWalk) (work : ℕ) : ℕ :=
+  w.steps / w.parts + if work % w.parts < w.steps % w.parts then 1 else 0
+
+def length (w : SplitWalk) (t : ℕ) : ℕ := w.lengthAt (w.cta + t * w.stride)
+
+/-- The producer's step at the start of tile `t`. -/
+def start (w : SplitWalk) : ℕ → ℕ
+  | 0 => 0
+  | t + 1 => w.start t + w.length t
+
+/-- The amount the printed consumer skips at the beginning of a turn.
+When every work stride preserves the split, the current length suffices. -/
+def skip (w : SplitWalk) (t : ℕ) : ℕ :=
+  if t = 0 then 0 else if w.parts ∣ w.stride then w.length t
+  else w.lengthAt (w.cta + t * w.stride - w.stride)
+
+theorem skip_succ (w : SplitWalk) (t : ℕ) : w.skip (t + 1) = w.length t := by
+  simp only [skip, Nat.succ_ne_zero, ↓reduceIte, length, Nat.succ_mul, ← Nat.add_assoc, Nat.add_sub_cancel]
+  split
+  · rename_i h
+    have hmod := Nat.mod_eq_zero_of_dvd h
+    simp only [lengthAt, Nat.add_mod (w.cta + t * w.stride) w.stride w.parts,
+      hmod, Nat.add_zero, Nat.mod_mod]
+  · rfl
+
+/-- The consumer's initial slot, obtained from its last visit by
+walking its own turn then advancing over the other consumer's turn. -/
+def slot (w : SplitWalk) (S : ℕ) : ℕ → ℕ
+  | 0 => 0
+  | 1 => w.skip 1 % S
+  | t + 2 => ((advance S)^[w.length t] (w.slot S t) + w.skip (t + 2) % S) % S
+
+theorem slot_eq (w : SplitWalk) (S t : ℕ) (hs : 0 < S) (bound : S ≤ 32) :
+    w.slot S t = w.start t % S := by
+  induction t using Nat.twoStepInduction with
+  | zero => simp [slot, start]
+  | one => rw [slot, skip_succ, start, start, Nat.zero_add]
+  | more t ih _ =>
+    rw [slot, ih, turn_stage _ _ _ hs, skip_succ,
+      (turn_start _ _ _ hs bound).1, start, start]
+
+/-- Each real producer step belongs to the first turn whose end is
+strictly past it. Empty splits can share an endpoint. -/
+noncomputable def owner (w : SplitWalk) (g : ℕ) : ℕ := by
+  classical
+  exact if h : ∃ t, g < w.start (t + 1) then Nat.find h % 2 else 0
+
+theorem owner_at (w : SplitWalk) (t i : ℕ) (hi : i < w.length t) :
+    w.owner (w.start t + i) = t % 2 := by
+  classical
+  let p := fun t' => w.start t + i < w.start (t' + 1)
+  have at_t : p t := by simp [p, start, hi]
+  have exists_t : ∃ u, p u := ⟨t, at_t⟩
+  have mono : Monotone w.start := monotone_nat_of_le_succ (by intro n; rw [start]; omega)
+  have least : Nat.find exists_t = t := by
+    apply Nat.le_antisymm (Nat.find_min' exists_t at_t)
+    by_contra! h
+    have first : p (Nat.find exists_t) := Nat.find_spec exists_t
+    have early := mono (Nat.succ_le_of_lt h)
+    unfold p at first
+    omega
+  unfold owner
+  rw [dite_eq_left exists_t, least]
+
+/-- The mask a consumer carries after `n` steps of its turn. -/
+def take (S g initial : ℕ) : ℕ → ℕ
+  | 0 => initial
+  | i + 1 => take S g initial i ^^^ (1 <<< ((g + i) % S))
+
+def carried (w : SplitWalk) (S c : ℕ) : ℕ → ℕ
+  | 0 => 0
+  | t + 1 => if t % 2 = c then take S (w.start t) (w.carried S c t) (w.length t)
+             else w.carried S c t
+
+theorem taken (w : SplitWalk) (S c t n : ℕ) (ht : t % 2 = c) (hn : n ≤ w.length t) :
+    take S (w.start t) (mask w.owner S c (w.start t)) n = mask w.owner S c (w.start t + n) := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    have h := (w.owner_at t n hn).trans ht
+    rw [take, ih (by omega), ← Nat.add_assoc, mask, ite_eq_left h]
+
+theorem carried_eq (w : SplitWalk) (S c t : ℕ) :
+    w.carried S c t = mask w.owner S c (w.start t) := by
+  induction t with
+  | zero => rfl
+  | succ t ih =>
+    rw [carried, ih, start]
+    split
+    · rename_i h
+      exact w.taken S c t _ h le_rfl
+    · rename_i h
+      symm
+      apply mask_skip
+      intro i lo hi
+      have eq := w.owner_at t (i - w.start t) (by omega)
+      rw [Nat.add_sub_of_le lo] at eq
+      rw [eq]
+      exact h
+
+/-- The consumer's slot and parity wait agree with the producer's
+actual split schedule under NV's mbarrier semantics. -/
+theorem wait (w : SplitWalk) (S t i : ℕ) (hs : 0 < S) (bound : S ≤ 32)
+    (hi : i < w.length t) (b : NV.PTX.MBarrier) {r : Bool}
+    (hwait : b.waitPhase ((filled w.owner S (t % 2) (w.start t + i + 1)
+      ((w.start t + i) % S) - 1 : ℕ) : ℤ) = .ok r) :
+    b.parityDone ((take S (w.start t) (w.carried S (t % 2) t) i >>>
+      (advance S)^[i] (w.slot S t)) &&& 1) = r := by
+  rw [w.slot_eq S t hs bound, turn_stage _ _ _ hs, w.carried_eq,
+    w.taken _ _ _ _ rfl hi.le, wait_at _ _ _ _ (w.owner_at t i hi)]
+  have h := NV.PTX.MBarrier.waitPhase_parity hwait
+  have hbit : ∀ q : ℕ, ((q : ℤ) % 2).toNat = q % 2 := fun q => by omega
+  rwa [hbit] at h
+
+end SplitWalk
 
 end Rime.Sync.Turns
