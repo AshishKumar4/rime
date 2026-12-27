@@ -65,7 +65,7 @@ use crate::codegen::gemm::staging::{
 };
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, SwizzleMode, core_matrix_lbo_sbo, encode_smem_matrix_desc, hopper_setmaxnreg_budgets,
+    PtxRegDecl, PtxType, SwizzleMode, core_matrix_lbo_sbo, encode_smem_matrix_desc,
     swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
@@ -1015,7 +1015,13 @@ fn build_gmm_hopper(
     let consumer_wgs = plan.warpgroups;
     let consumer_threads = consumer_wgs * 128;
     let gmm_ep = hopper_smem_epilogue(req, plan, NvidiaIsaFamily::HopperWgmmaTma);
-    let (prod_dec_regs, cons_inc_regs) = hopper_setmaxnreg_budgets(1 + consumer_wgs, 1);
+    let prod_hooked = !staging.is_empty() && (hooks.a.is_some() || hooks.b.is_some());
+    let (prod_dec_regs, cons_inc_regs) = super::persistent::hopper_gemm_setmaxnreg_budgets(
+        consumer_wgs,
+        prod_hooked,
+        has_step_scales,
+        tile_n,
+    );
 
     let k_minor_desc = |rows: u32| {
         let (lbo, sbo) = stage_lbo_sbo(plan.swizzle, rows);
@@ -4755,6 +4761,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                 along: crate::codegen::hooks::Coordinate::Col,
                 length: per_piece as u16,
             });
+            let vec_sides = read.hooked.col_vector_sides(per_piece);
             let first_el = Element {
                 row: "%r_mc_tok",
                 col: "%r_mc_col",
@@ -4775,8 +4782,29 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                 };
                 read.hooked.element_held(body, &["%f_tg_e"], element, read.accurate, &held)
             };
+            let emit_el_pre = |body: &mut Vec<String>, idx: u32| {
+                let element = Element {
+                    row: "%r_mc_tok",
+                    col: "%r_mc_n",
+                    stored: "%r_mc_tok",
+                    group: read.group,
+                    rows: read.rows,
+                    cols: op.extent,
+                };
+                read.hooked.element_held_preloaded(
+                    body,
+                    &["%f_tg_e"],
+                    element,
+                    read.accurate,
+                    &held,
+                    &vec_sides,
+                    idx,
+                    None,
+                )
+            };
             // Vectorized 16B packed fast path for BF16/F16 stored -> BF16/F16 product:
-            // one `ld.global.v4.u32`, hoisted row sides, and packed `cvt.rn.{bf16,f16}x2.f32`.
+            // one `ld.global.v4.u32`, hoisted row sides, vectorized column sides (`%hkv*`/`%hkvp*`),
+            // and packed `cvt.rn.{bf16,f16}x2.f32`.
             // Guard both remaining columns and runtime 16B address alignment so unaligned row
             // strides or partial tail pieces fall cleanly to the scalar element loop.
             if tgmm_mn_copy_vectorizes(dtype, read.stored.raw()) {
@@ -4787,6 +4815,9 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                 body.push("setp.eq.u64 %p_mc, %rd_mc_ep, 0;".into());
                 body.push(format!("@!%p_mc bra L_MC_{tag}_TAIL;"));
                 body.push("ld.global.v4.u32 {%r_mc_w0, %r_mc_w1, %r_mc_w2, %r_mc_w3}, [%rd_mc_src];".into());
+                if !vec_sides.is_empty() {
+                    read.hooked.load_col_vector_sides(body, first_el, &vec_sides, per_piece, tag);
+                }
                 let pair_out = if made_as == Dtype::Bf16 { "bf16x2" } else { "f16x2" };
                 for w in 0..4u32 {
                     let word = format!("%r_mc_w{w}");
@@ -4798,7 +4829,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                         body.push("cvt.f32.f16 %f_tg_e, %h_mc0;".into());
                     }
                     body.push(format!("add.u32 %r_mc_n, %r_mc_col, {};", 2 * w));
-                    let made0 = emit_el(body);
+                    let made0 = emit_el_pre(body, 2 * w);
                     body.push(format!("mov.f32 %f_mc_lo, {made0};"));
                     if stored == Dtype::Bf16 {
                         body.push(format!("and.b32 %r_mc_e, {word}, 0xFFFF0000;"));
@@ -4807,7 +4838,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                         body.push("cvt.f32.f16 %f_tg_e, %h_mc1;".into());
                     }
                     body.push(format!("add.u32 %r_mc_n, %r_mc_col, {};", 2 * w + 1));
-                    let made1 = emit_el(body);
+                    let made1 = emit_el_pre(body, 2 * w + 1);
                     body.push(format!("cvt.rn.{pair_out}.f32 %b_mc_pk, {made1}, %f_mc_lo;"));
                     body.push(format!("mov.b32 {word}, %b_mc_pk;"));
                 }
@@ -5142,7 +5173,13 @@ fn build_tgmm_hopper(
     let has_step_scales = matches!(req.scale_mode, GemmScaleMode::StepScales1x128);
     let consumer_wgs = plan.warpgroups;
     let consumer_threads = consumer_wgs * 128;
-    let (prod_dec_regs, cons_inc_regs) = hopper_setmaxnreg_budgets(1 + consumer_wgs, 1);
+    let prod_hooked = hooks.a.is_some() || hooks.b.is_some();
+    let (prod_dec_regs, cons_inc_regs) = super::persistent::hopper_gemm_setmaxnreg_budgets(
+        consumer_wgs,
+        prod_hooked,
+        has_step_scales,
+        tile_n,
+    );
     let (lbo, sbo) = core_matrix_lbo_sbo(row_bytes, false);
     let desc_core = encode_smem_matrix_desc(0, lbo, sbo, 0, SwizzleMode::None);
     let wk = req.dtype.wgmma_k();

@@ -551,30 +551,34 @@ impl StagedRows<'_> {
             if !vec_sides.is_empty() {
                 read.hooked.load_col_vector_sides(body, element_first, &vec_sides, elements, tag);
             }
-            for e in 0..elements {
-                if e == 0 {
-                    body.push("mov.u32 %r_sg_kc, %r_sg_kw;".into());
-                } else {
-                    body.push(format!("add.u32 %r_sg_kc, %r_sg_kw, {e};"));
+            let per_word = elements / 4;
+            for j in 0..4u32 {
+                for slot in 0..per_word {
+                    let e = j * per_word + slot;
+                    if e == 0 {
+                        body.push("mov.u32 %r_sg_kc, %r_sg_kw;".into());
+                    } else {
+                        body.push(format!("add.u32 %r_sg_kc, %r_sg_kw, {e};"));
+                    }
+                    body.push(format!("setp.lt.u32 %p_sg_kin, %r_sg_kc, {k};"));
+                    body.push("and.pred %p_sg_kin, %p_sg_kin, %p_sg_rin;".into());
+                    body.push("min.u32 %r_sg_kc, %r_sg_kc, %r_sg_klast;".into());
+                    let lane = format!("%f_sg_e{slot}");
+                    emit_widen(body, stored, e * stored_bytes, &lane);
+                    let made = read.hooked.element_held_preloaded(
+                        body,
+                        &[lane.as_str()],
+                        element_row,
+                        read.accurate,
+                        &held,
+                        &vec_sides,
+                        e,
+                        None,
+                    );
+                    body.push(format!("selp.f32 {lane}, {made}, 0f00000000, %p_sg_kin;"));
                 }
-                body.push(format!("setp.lt.u32 %p_sg_kin, %r_sg_kc, {k};"));
-                body.push("and.pred %p_sg_kin, %p_sg_kin, %p_sg_rin;".into());
-                body.push("min.u32 %r_sg_kc, %r_sg_kc, %r_sg_klast;".into());
-                let lane = format!("%f_sg_e{e}");
-                emit_widen(body, stored, e * stored_bytes, &lane);
-                let made = read.hooked.element_held_preloaded(
-                    body,
-                    &[lane.as_str()],
-                    element_row,
-                    read.accurate,
-                    &held,
-                    &vec_sides,
-                    e,
-                    None,
-                );
-                body.push(format!("selp.f32 {lane}, {made}, 0f00000000, %p_sg_kin;"));
+                emit_narrow_word(body, placed, 0, &format!("%r_sg_o{j}"));
             }
-            emit_narrow(body, placed, elements);
             body.push(format!("mad.lo.u32 %r_sg_place, %r_sg_row, {}, {stage};", place.atom_bytes));
             if self.at > 0 {
                 body.push(format!("add.u32 %r_sg_place, %r_sg_place, {};", self.at));

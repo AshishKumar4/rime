@@ -1135,6 +1135,28 @@ fn build_stage4_blackwell_tcgen05(
     build_ws_tcgen05_dense_kernel(spec, plan, b_kn_swz, dense_split_k, false, kernel_name, params, hooks)
 }
 
+/// Hopper (`sm_90a`) warp-specialized register split `(prod_dec, cons_inc)` for GEMM/GMM/TGMM:
+/// bare TMA/copy producers use `hopper_setmaxnreg_budgets` (`(40, 232)` for 2 CWGs), while hooked
+/// producers (`emit_settle_read` / `emit_tgmm_mn_rows_copy` + vectorized side loads) keep enough
+/// registers to eliminate local-memory spilling (`0 B` frame) within the 64K CTA register file.
+pub(crate) const fn hopper_gemm_setmaxnreg_budgets(
+    consumer_wgs: u32,
+    prod_hooked: bool,
+    has_step_scales: bool,
+    tile_n: u32,
+) -> (u32, u32) {
+    if !prod_hooked {
+        return hopper_setmaxnreg_budgets(1 + consumer_wgs, 1);
+    }
+    match consumer_wgs {
+        1 => (104, 256),
+        2 if has_step_scales && tile_n >= 128 => (64, 224),
+        2 if tile_n > 192 => (88, 208),
+        2 => (104, 200),
+        _ => hopper_setmaxnreg_budgets(1 + consumer_wgs, 1),
+    }
+}
+
 /// Emits Hopper (`sm_90a`) persistent cooperative / ping-pong warp-specialized `wgmma.mma_async`
 /// GEMM with planar-snake L2 swizzle, `StepScales1x128`, fused epilogues, and arbitrary `(M, N, K)`.
 fn build_stage4_hopper_wgmma(
@@ -1226,8 +1248,10 @@ fn build_stage4_hopper_wgmma(
         stage_atom_bytes(req.dtype, b_swz, b_seg_n)
     });
     let cwg_a_stride_bytes = if plan.pingpong { 0 } else { 64 * atom_bytes };
-    let (prod_dec_regs, cons_inc_regs) = hopper_setmaxnreg_budgets(1 + consumer_wgs, 1);
     let wgmma_n = plan.tile_n;
+    let prod_hooked = !staging.is_empty() && (hooks.a.is_some() || hooks.b.is_some());
+    let (prod_dec_regs, cons_inc_regs) =
+        hopper_gemm_setmaxnreg_budgets(consumer_wgs, prod_hooked, has_step_scales, wgmma_n);
     let n_acc_regs = wgmma_n / 2;
     let n_groups = wgmma_n / 8;
 
