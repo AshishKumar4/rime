@@ -309,19 +309,29 @@ fn gemm_work(
                 let scalar_smem = 0.5 * staged;
                 (scalar_smem, transpose_int_ops, 2.0 * hooked_elems, 2.0 * hooked_elems)
             }
-            TgmmLoads::MnMajor { a, b } if hooked_elems > 0.0 => {
-                // `emit_tgmm_mn_rows_copy` runs scalar per-element global load, hook evaluation, and bit-packing
-                // into 16B `st.shared.v4.u32` on the dedicated copier warp(s) (1 warp on Blackwell, 2 on Hopper
-                // when TMA loads the other operand), keeping hardware TMA on the unhooked operand.
-                let copier_dilute = match family {
-                    NvidiaIsaFamily::BlackwellTcgen05Tmem => 4.0,
-                    NvidiaIsaFamily::HopperWgmmaTma if a.tma || b.tma => 2.0,
-                    _ => 1.0,
+            TgmmLoads::MnMajor { .. } if hooked_elems > 0.0 => {
+                // `emit_tgmm_mn_rows_copy` keeps hardware TMA on the unhooked operand and stages the hooked
+                // operand via 16B `ld.global.v4.u32` + hoisted row sides + packed `cvt.rn.*x2` when 16B-aligned
+                // BF16/F16, or scalar per-element loads + bit-packing otherwise.
+                let vec_16 = |read: Option<RawOperand>, width: u32| {
+                    matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16)
+                        && read == Some(RawOperand::Elements(req.dtype))
+                        && crate::codegen::gemm::plan::gemm_row_stride_tma_aligned(req.dtype, width)
                 };
-                let int_ops = 3.0 * copier_dilute * hooked_elems;
-                let ops = 2.0 * copier_dilute * hooked_elems;
-                let convs = 2.0 * copier_dilute * hooked_elems;
-                (0.0, int_ops, ops, convs)
+                let (mut int_ops, mut convs) = (0.0, 0.0);
+                for (read, valid, width) in [(reads.a, valid_a, req.n), (reads.b, valid_b, req.k)] {
+                    if read.is_some() {
+                        if vec_16(read, width) {
+                            int_ops += 1.0 * valid;
+                            convs += if req.dtype == MmaDType::Bf16 { 0.5 } else { 1.5 } * valid;
+                        } else {
+                            int_ops += 3.0 * valid;
+                            convs += 2.0 * valid;
+                        }
+                    }
+                }
+                let hooked_smem = 0.5 * hooked_elems * element;
+                (hooked_smem, int_ops, 2.0 * hooked_elems, convs)
             }
             _ => (0.0, 0.0, 0.0, 0.0),
         }

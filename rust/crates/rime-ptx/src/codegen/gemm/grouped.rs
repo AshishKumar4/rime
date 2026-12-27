@@ -3988,6 +3988,12 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
     let aligned = op.aligned && asynchronous && op.read.is_none();
     // Where the threads wait for their own copies, a piece whole in the operand is one 16-byte load.
     let whole_pieces = op.aligned && !asynchronous && op.read.is_none();
+    let held_mask = op.read.map(|read| {
+        read.hooked.held(crate::codegen::hooks::Run {
+            along: crate::codegen::hooks::Coordinate::Col,
+            length: per_piece as u16,
+        })
+    });
     body.push("mov.u32 %r_mc_i, %r_tid;".into());
     body.push(format!("L_MC_{tag}:"));
     body.push(format!("setp.ge.u32 %p_mc, %r_mc_i, {items};"));
@@ -4061,20 +4067,26 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
             body.push("@%p_mc ld.global.v4.u32 {%r_mc_w0, %r_mc_w1, %r_mc_w2, %r_mc_w3}, [%rd_mc_src];".into());
             body.push(format!("@%p_mc bra L_MC_{tag}_PUT;"));
         }
-        for e in 0..per_piece {
-            body.push(format!("add.u32 %r_mc_n, %r_mc_col, {e};"));
-            body.push(format!("setp.lt.u32 %p_mc, %r_mc_n, {};", op.extent));
+        if let (Some(read), Some(stored)) = (op.read, stored) {
+            let made_as = read.hooked.program.outputs().first().map_or(Dtype::F32, |output| output.dtype);
+            // Skip entire piece when out-of-bounds (`%r_mc_w0..3` already zero).
+            body.push(format!("setp.lt.u32 %p_mc, %r_mc_col, {};", op.extent));
             body.push("and.pred %p_mc, %p_mc, %p_mc_v;".into());
-            let at = e * load_bytes;
-            let shift = (e % per_word) * elem_bytes * 8;
-            if let (Some(read), Some(stored)) = (op.read, stored) {
-                body.push(format!("@!%p_mc bra L_MC_{tag}_E{e};"));
-                if at > 0 {
-                    body.push(format!("add.u64 %rd_mc_ep, %rd_mc_src, {at};"));
-                } else {
-                    body.push("mov.u64 %rd_mc_ep, %rd_mc_src;".into());
-                }
-                emit_load_in(body, "global", stored, "%rd_mc_ep", "%f_tg_e");
+            body.push(format!("@!%p_mc bra L_MC_{tag}_PUT;"));
+            let held = held_mask.as_deref().unwrap_or(&[]);
+            let has_held = held.iter().any(|&h| h);
+            if has_held {
+                let first_el = Element {
+                    row: "%r_mc_tok",
+                    col: "%r_mc_col",
+                    stored: "%r_mc_tok",
+                    group: read.group,
+                    rows: read.rows,
+                    cols: op.extent,
+                };
+                read.hooked.hold(body, &["%f_tg_e"], first_el, read.accurate, held);
+            }
+            let emit_el = |body: &mut Vec<String>| {
                 let element = Element {
                     row: "%r_mc_tok",
                     col: "%r_mc_n",
@@ -4083,8 +4095,63 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                     rows: read.rows,
                     cols: op.extent,
                 };
-                let made = read.hooked.element(body, &["%f_tg_e"], element, read.accurate);
-                let made_as = read.hooked.program.outputs().first().map_or(Dtype::F32, |output| output.dtype);
+                if has_held {
+                    read.hooked.element_held(body, &["%f_tg_e"], element, read.accurate, held)
+                } else {
+                    read.hooked.element(body, &["%f_tg_e"], element, read.accurate)
+                }
+            };
+            // Vectorized 16B packed fast path for 16B-aligned BF16/F16 stored -> BF16/F16 product:
+            // one `ld.global.v4.u32`, hoisted row sides, and packed `cvt.rn.{bf16,f16}x2.f32`.
+            if op.aligned
+                && elem_bytes == 2
+                && load_bytes == 2
+                && matches!(stored, Dtype::Bf16 | Dtype::F16)
+                && matches!(made_as, Dtype::Bf16 | Dtype::F16)
+            {
+                body.push(format!("add.u32 %r_mc_n, %r_mc_col, {per_piece};"));
+                body.push(format!("setp.le.u32 %p_mc, %r_mc_n, {};", op.extent));
+                body.push(format!("@!%p_mc bra L_MC_{tag}_TAIL;"));
+                body.push("ld.global.v4.u32 {%r_mc_w0, %r_mc_w1, %r_mc_w2, %r_mc_w3}, [%rd_mc_src];".into());
+                let pair_out = if made_as == Dtype::Bf16 { "bf16x2" } else { "f16x2" };
+                for w in 0..4u32 {
+                    let word = format!("%r_mc_w{w}");
+                    if stored == Dtype::Bf16 {
+                        body.push(format!("shl.b32 %r_mc_e, {word}, 16;"));
+                        body.push("mov.b32 %f_tg_e, %r_mc_e;".into());
+                    } else {
+                        body.push(format!("mov.b32 {{%h_mc0, %h_mc1}}, {word};"));
+                        body.push("cvt.f32.f16 %f_tg_e, %h_mc0;".into());
+                    }
+                    body.push(format!("add.u32 %r_mc_n, %r_mc_col, {};", 2 * w));
+                    let made0 = emit_el(body);
+                    body.push(format!("mov.f32 %f_mc_lo, {made0};"));
+                    if stored == Dtype::Bf16 {
+                        body.push(format!("and.b32 %r_mc_e, {word}, 0xFFFF0000;"));
+                        body.push("mov.b32 %f_tg_e, %r_mc_e;".into());
+                    } else {
+                        body.push("cvt.f32.f16 %f_tg_e, %h_mc1;".into());
+                    }
+                    body.push(format!("add.u32 %r_mc_n, %r_mc_col, {};", 2 * w + 1));
+                    let made1 = emit_el(body);
+                    body.push(format!("cvt.rn.{pair_out}.f32 {word}, {made1}, %f_mc_lo;"));
+                }
+                body.push(format!("bra L_MC_{tag}_PUT;"));
+                body.push(format!("L_MC_{tag}_TAIL:"));
+            }
+            for e in 0..per_piece {
+                body.push(format!("add.u32 %r_mc_n, %r_mc_col, {e};"));
+                body.push(format!("setp.lt.u32 %p_mc, %r_mc_n, {};", op.extent));
+                let at = e * load_bytes;
+                let shift = (e % per_word) * elem_bytes * 8;
+                body.push(format!("@!%p_mc bra L_MC_{tag}_E{e};"));
+                if at > 0 {
+                    body.push(format!("add.u64 %rd_mc_ep, %rd_mc_src, {at};"));
+                } else {
+                    body.push("mov.u64 %rd_mc_ep, %rd_mc_src;".into());
+                }
+                emit_load_in(body, "global", stored, "%rd_mc_ep", "%f_tg_e");
+                let made = emit_el(body);
                 emit_tgmm_made_element(body, made_as, &made);
                 match elem_bytes {
                     4 => body.push(format!("mov.u32 %r_mc_w{w}, %r_val;", w = e / per_word)),
@@ -4104,7 +4171,14 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                     }
                 }
                 body.push(format!("L_MC_{tag}_E{e}:"));
-            } else {
+            }
+        } else {
+            for e in 0..per_piece {
+                body.push(format!("add.u32 %r_mc_n, %r_mc_col, {e};"));
+                body.push(format!("setp.lt.u32 %p_mc, %r_mc_n, {};", op.extent));
+                body.push("and.pred %p_mc, %p_mc, %p_mc_v;".into());
+                let at = e * load_bytes;
+                let shift = (e % per_word) * elem_bytes * 8;
                 body.push("mov.u32 %r_mc_e, 0;".into());
                 if elem_bytes == 4 {
                     body.push(format!("@%p_mc ld.global.u32 %r_mc_e, [%rd_mc_src+{at}];"));
@@ -4130,10 +4204,12 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
 }
 
 /// The registers `emit_tgmm_mn_rows_copy` copies through.
-pub(crate) fn tgmm_copy_registers() -> [PtxRegDecl; 4] {
+pub(crate) fn tgmm_copy_registers() -> [PtxRegDecl; 6] {
     [
         PtxRegDecl::named(PtxType::Pred, &["%p_mc", "%p_mc_v"]),
         PtxRegDecl::named(PtxType::U16, &["%uh_mc"]),
+        PtxRegDecl::named(PtxType::B16, &["%h_mc0", "%h_mc1"]),
+        PtxRegDecl::named(PtxType::F32, &["%f_mc_lo"]),
         PtxRegDecl::named(
             PtxType::U32,
             &[

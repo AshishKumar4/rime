@@ -5105,10 +5105,10 @@ private theorem raw_is_elements_spec (raw : Option codegen.gemm.plan.RawOperand)
 private theorem tgmm_mn_reads_supported_spec (reads : codegen.gemm.plan.GemmReads) :
     codegen.gemm.plan.tgmm_mn_reads_supported reads ⦃ _ => True ⦄ := by
   unfold codegen.gemm.plan.tgmm_mn_reads_supported
-  step as ⟨a, _⟩
+  step as ⟨a⟩
   cases a
   · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-  · simp only [↓reduceIte]; step
+  · simp only [↓reduceIte]; exact raw_is_elements_spec reads.b
 
 @[step]
 private theorem stages_apart_spec (req : codegen.gemm.plan.GemmPlanRequest)
@@ -5123,8 +5123,8 @@ private theorem stages_apart_spec (req : codegen.gemm.plan.GemmPlanRequest)
     cases mn
     · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; simp at h
     · simp only [↓reduceIte]
-      step as ⟨_, _⟩
-      intro _
+      apply WP.spec_mono (tgmm_mn_reads_supported_spec reads)
+      intro _ _ _
       exact Or.inr (hmn.mp rfl)
   · simp only [↓reduceIte, WP.spec_ok]
     intro _
