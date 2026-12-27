@@ -4290,6 +4290,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 slots: ChunkSlots::NONE,
                 gated: false,
                 readout: ChunkReadout::After,
+                token_tape: false,
                 wide: false,
                 own: false,
                 req: RecurrencePlanRequest { decay, ..cbwd_base },
@@ -4315,6 +4316,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             slots: ChunkSlots::NONE,
             gated: false,
             readout: ChunkReadout::After,
+            token_tape: false,
             wide: false,
             own: false,
             req: RecurrencePlanRequest {
@@ -4345,6 +4347,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             slots: ChunkSlots::NONE,
             gated: false,
             readout: ChunkReadout::After,
+            token_tape: false,
             wide: false,
             own: false,
             req: RecurrencePlanRequest { kind, has_state_in: states, has_state_out: states, ..cbwd_base },
