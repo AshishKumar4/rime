@@ -1728,18 +1728,19 @@ mod tests {
         assert!(hc_plan.replacements[1].operands.iter().any(|s| s.composite_dims == [512, 4]));
         assert!(hc_plan.replacements[2].operands.iter().any(|s| s.composite_dims == [512, 4]));
 
-        // (iib) Training HC fan-out with backward `rime.gated_read` and weight-gradient
-        // `rime.grouped_tgmm` (operand 0 `prologue_a` + separate operand 1 `prologue_b` check):
-        // all 4 readers absorb `x * rsqrt(msq) * scale` so `row_norm_fwd` splits to `stats_only`.
+        // (iib) Training HC fan-out (real `[2048, 2048] -> [512, 8192]` width matching `hc_fwd`
+        // above) with backward `rime.gated_read` and weight-gradient `rime.grouped_tgmm`
+        // (operand 0 `prologue_a` + separate operand 1 `prologue_b` check): all 4 readers absorb
+        // `x * rsqrt(msq) * scale` so `row_norm_fwd` splits to `stats_only`.
         let mut tcg = Graph::default();
-        let (_, tc_x) = tcg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [2048, 64])]);
-        let (_, tc_w) = tcg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [4, 64])]);
-        let (_, tc_br) = tcg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 64])]);
+        let (_, tc_x) = tcg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [2048, 2048])]);
+        let (_, tc_w) = tcg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 2048])]);
+        let (_, tc_br) = tcg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 2048])]);
         let (_, tc_inj) = tcg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [2048])]);
-        let (_, tc_dw) = tcg.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 12])]);
-        let (_, tc_up) = tcg.push_node(Op::Parameter(5), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 256])]);
-        let (_, tc_dr) = tcg.push_node(Op::Parameter(6), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 64])]);
-        let (_, tc_ddown) = tcg.push_node(Op::Parameter(7), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 12])]);
+        let (_, tc_dw) = tcg.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::Bf16, [8192, 260])]);
+        let (_, tc_up) = tcg.push_node(Op::Parameter(5), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 8192])]);
+        let (_, tc_dr) = tcg.push_node(Op::Parameter(6), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 2048])]);
+        let (_, tc_ddown) = tcg.push_node(Op::Parameter(7), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 260])]);
         let (_, tc_offs) = tcg.push_node(Op::Parameter(8), vec![], vec![Shape::new(FusionDtype::S32, [2])]);
         let (_, tc_norm) = tcg.push_node(
             Op::Composite {
@@ -1756,12 +1757,12 @@ mod tests {
             },
             vec![tc_x[0], tc_w[0], tc_br[0], tc_inj[0]],
             vec![
-                Shape::new(FusionDtype::Bf16, [2048, 64]),
-                Shape::new(FusionDtype::Bf16, [2048, 64]),
+                Shape::new(FusionDtype::Bf16, [2048, 2048]),
+                Shape::new(FusionDtype::Bf16, [2048, 2048]),
                 Shape::new(FusionDtype::F32, [2048]),
             ],
         );
-        let (_, tc_flat) = tcg.push_node(Op::Bitcast, vec![tc_norm[0]], vec![Shape::new(FusionDtype::Bf16, [512, 256])]);
+        let (_, tc_flat) = tcg.push_node(Op::Bitcast, vec![tc_norm[0]], vec![Shape::new(FusionDtype::Bf16, [512, 8192])]);
         let (_, tc_down) = tcg.push_node(
             Op::Composite {
                 name: "rime.gemm".into(),
@@ -1769,7 +1770,7 @@ mod tests {
                 attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
             },
             vec![tc_flat[0], tc_dw[0]],
-            vec![Shape::new(FusionDtype::Bf16, [512, 12])],
+            vec![Shape::new(FusionDtype::Bf16, [512, 260])],
         );
         let (_, tc_read) = tcg.push_node(
             Op::Composite {
@@ -1781,7 +1782,7 @@ mod tests {
                 ],
             },
             vec![tc_up[0], tc_flat[0]],
-            vec![Shape::new(FusionDtype::Bf16, [512, 64])],
+            vec![Shape::new(FusionDtype::Bf16, [512, 2048])],
         );
         let (_, tc_read_bwd) = tcg.push_node(
             Op::Composite {
@@ -1794,8 +1795,8 @@ mod tests {
             },
             vec![tc_up[0], tc_flat[0], tc_dr[0]],
             vec![
-                Shape::new(FusionDtype::Bf16, [512, 256]),
-                Shape::new(FusionDtype::Bf16, [512, 256]),
+                Shape::new(FusionDtype::Bf16, [512, 8192]),
+                Shape::new(FusionDtype::Bf16, [512, 8192]),
             ],
         );
         let (_, tc_tgmm) = tcg.push_node(
@@ -1805,7 +1806,7 @@ mod tests {
                 attrs: vec![("output_dtype".into(), AttrVal::Str("f32".into()))],
             },
             vec![tc_flat[0], tc_ddown[0], tc_offs[0]],
-            vec![Shape::new(FusionDtype::F32, [1, 256, 12])],
+            vec![Shape::new(FusionDtype::F32, [1, 8192, 260])],
         );
         tcg.outputs = vec![tc_down[0], tc_read[0], tc_read_bwd[0], tc_read_bwd[1], tc_tgmm[0], tc_norm[1], tc_norm[2]];
         let tc_plan = assert_all_plan_and_compile(
@@ -1819,8 +1820,8 @@ mod tests {
 
         // Operand-1 (`prologue_b`) `rime.grouped_tgmm` weight-gradient reader.
         let mut tbg = Graph::default();
-        let (_, tb_x) = tbg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 256])]);
-        let (_, tb_w) = tbg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [256])]);
+        let (_, tb_x) = tbg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+        let (_, tb_w) = tbg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [1024])]);
         let (_, tb_dy) = tbg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 128])]);
         let (_, tb_offs) = tbg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::S32, [2])]);
         let (_, tb_norm) = tbg.push_node(
@@ -1834,7 +1835,7 @@ mod tests {
             },
             vec![tb_x[0], tb_w[0]],
             vec![
-                Shape::new(FusionDtype::Bf16, [512, 256]),
+                Shape::new(FusionDtype::Bf16, [512, 1024]),
                 Shape::new(FusionDtype::F32, [512]),
             ],
         );
@@ -1845,7 +1846,7 @@ mod tests {
                 attrs: vec![("output_dtype".into(), AttrVal::Str("f32".into()))],
             },
             vec![tb_dy[0], tb_norm[0], tb_offs[0]],
-            vec![Shape::new(FusionDtype::F32, [1, 128, 256])],
+            vec![Shape::new(FusionDtype::F32, [1, 128, 1024])],
         );
         tbg.outputs = vec![tb_tgmm[0], tb_norm[1]];
         let tb_plan = assert_all_plan_and_compile("tgmm_prologue_b", &tbg, &["rime.row_norm_fwd", "rime.grouped_tgmm"]);
