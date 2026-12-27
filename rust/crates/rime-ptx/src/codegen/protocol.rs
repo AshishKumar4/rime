@@ -1511,6 +1511,16 @@ impl Audit<'_> {
             }
         }
         self.run_shapes(&shapes)?;
+        let turns = &self.kernel.body.samples.turns;
+        if !turns.is_empty() && self.missed().is_some() {
+            let mut shape = vec![Extent::Whole(1); dims];
+            for &(arg, dim, elements) in turns {
+                if let Some(i) = self.free.iter().position(|d| d.at == arg_dim(arg, dim)) {
+                    shape[i] = Extent::Elements(elements);
+                }
+            }
+            self.run_shapes(&[(shape, Values::Ordinary)])?;
+        }
         if let Some(walk) = self.kernel.body.samples.walk
             && (self.missed().is_some() || !self.coverage.pipelines.turned_over())
         {

@@ -3334,6 +3334,28 @@ fn emit_code_stage_end(
     body.extend(["fence.proxy.async.shared::cta;".into(), "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_cc_pend_bar];".into()]);
 }
 
+/// Commit the current copy and consume the previous group if the
+/// window admits one. The drain consumes the final (or only) group.
+fn emit_code_pending(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    codes: &codes::CodeStage,
+    layouts: (TileLayout, TileLayout),
+    rows: u32,
+    tag: &str,
+) {
+    body.push("cp.async.commit_group;".into());
+    let walked = spec.walked_tiles();
+    if walked > 1 {
+        body.push(format!("@!%p_cc_pending bra L_{tag}_CONVERTED;"));
+        body.push("cp.async.wait_group 1;".into());
+        emit_code_stage_end(body, spec, codes, layouts, rows, walked - 1 > spec.stages, tag);
+        body.push(format!("L_{tag}_CONVERTED:"));
+    }
+    body.push("setp.eq.u32 %p_cc_pending, %r_lane, %r_lane;".into());
+    body.push("mov.u32 %r_cc_pend_area, %r_cc_area;".into());
+}
+
 /// Emits warp-wide `spans.bits` check across `q_rows` query rows from `q_base_reg` on and `[kv_reg, kv_reg + block_kv)`
 /// keys (`block_kv` a multiple of 32), setting `out_pred` to whether any bit is set (uniform across all 32 warp lanes).
 fn emit_fwd_check_kv_tile_bits(
@@ -4192,20 +4214,8 @@ fn build_blackwell_tcgen05_attn_kernel(
         body.push("bar.warp.sync 0xffffffff;".into());
         codes.emit_area(&mut body, "%r_cc_area", "%r_loads", "%r_smem32");
         codes::emit_code_gather(&mut body, spec, codes, "%r_cc_area", ("%r_k_kv_row", local_kv), ("%r_lane", 32), "LOAD");
-        body.extend(["cp.async.commit_group;".into(), "@!%p_cc_pending bra L_LOAD_CONVERTED;".into(), "cp.async.wait_group 1;".into()]);
-        emit_code_stage_end(
-            &mut body,
-            spec,
-            codes,
-            (k_layout, v_layout),
-            local_kv,
-            walked > spec.stages.saturating_add(1),
-            "LOAD",
-        );
+        emit_code_pending(&mut body, spec, codes, (k_layout, v_layout), local_kv, "LOAD");
         body.extend([
-            "L_LOAD_CONVERTED:".into(),
-            "setp.eq.u32 %p_cc_pending, %r_lane, %r_lane;".into(),
-            "mov.u32 %r_cc_pend_area, %r_cc_area;".into(),
             "mov.u32 %r_cc_pend_k, %r_load_k;".into(),
             "mov.u32 %r_cc_pend_v, %r_load_v;".into(),
             "mov.u32 %r_cc_pend_bar, %r_load_bar;".into(),
@@ -5402,20 +5412,8 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         body.push("bar.warp.sync 0xffffffff;".into());
         codes.emit_area(&mut body, "%r_cc_area", "%r_iter", "%r_smem32");
         codes::emit_code_gather(&mut body, spec, codes, "%r_cc_area", ("%r_kv", spec.block_kv), ("%r_lane", 32), "H");
-        body.extend(["cp.async.commit_group;".into(), "@!%p_cc_pending bra L_H_CONVERTED;".into(), "cp.async.wait_group 1;".into()]);
-        emit_code_stage_end(
-            &mut body,
-            spec,
-            codes,
-            (k_layout, v_layout),
-            spec.block_kv,
-            spec.walked_tiles() > spec.stages.saturating_add(1),
-            "H",
-        );
+        emit_code_pending(&mut body, spec, codes, (k_layout, v_layout), spec.block_kv, "H");
         body.extend([
-            "L_H_CONVERTED:".into(),
-            "setp.eq.u32 %p_cc_pending, %r_lane, %r_lane;".into(),
-            "mov.u32 %r_cc_pend_area, %r_cc_area;".into(),
             "mov.u32 %r_cc_pend_k, %r_k_addr;".into(),
             "mov.u32 %r_cc_pend_v, %r_v_addr;".into(),
             "mov.u32 %r_cc_pend_bar, %r_kv_bar;".into(),
@@ -7587,6 +7585,10 @@ mod tests {
                 };
                 emit_attention_ptx(&fp8_paged)
                     .unwrap_or_else(|e| panic!("fp8 paged {sm:?} sp={kv_splits} st={stages}: {e}"));
+                if page == 1 {
+                    let mask = AttentionMask::SlidingWindow { window_size: 512 };
+                    emit_attention_ptx(&AttentionCodegenSpec { mask, ..fp8_paged }).unwrap();
+                }
             }
         }
     }

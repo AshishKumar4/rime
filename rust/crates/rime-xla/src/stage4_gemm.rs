@@ -2325,15 +2325,24 @@ pub fn stage4_gemm_work(backend_config: &[u8]) -> Result<Option<GemmWork>, XlaEr
         Some(pair) => pair.sums.launch_plan,
         None => plan.plan_kernel().map_err(failed)?.launch_plan,
     };
-    let (m, n, k) = (u64::from(plan.req.m), u64::from(plan.req.n), u64::from(plan.req.k));
-    let tiles = |size: u64, tile: u32| size.div_ceil(u64::from(tile.max(1)));
-    let rereads = (2 * m * n * k).saturating_mul(u64::from(plan.req.dtype.element_bits())) / 8;
-    Ok(launch.map(|launch| GemmWork {
-        blocks: tiles(m, launch.tile_m) * tiles(n, launch.tile_n) * u64::from(launch.splits.max(1)),
-        processors: plan.sm_count,
-        rereads,
-        target_sm: plan.target_sm,
-    }))
+    Ok(launch.map(|launch| plan.dense_work(launch)))
+}
+
+impl Stage4GemmPlan {
+    /// Work of an already selected dense launch. PJRT has its tile at
+    /// admission and need not compare candidate products a second time.
+    pub fn dense_work(&self, launch: rime_ptx::codegen::gemm::GemmLaunchPlan) -> GemmWork {
+        let req = self.req;
+        let rows = u64::from(req.m.div_ceil(launch.tile_m));
+        let cols = u64::from(req.n.div_ceil(launch.tile_n));
+        let products = u128::from(req.m) * u128::from(req.n) * u128::from(req.k);
+        GemmWork {
+            blocks: rows * cols * u64::from(launch.splits),
+            processors: self.sm_count,
+            rereads: u64::try_from(products * u128::from(req.dtype.element_bits()) / 4).unwrap_or(u64::MAX),
+            target_sm: self.target_sm,
+        }
+    }
 }
 
 /// Compiles a planned Stage 4 GEMM / MoE grouped-GEMM `"__rime$kernel"` custom call after XLA

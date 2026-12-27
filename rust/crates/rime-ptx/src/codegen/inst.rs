@@ -2457,6 +2457,9 @@ pub(super) struct AuditSamples {
     pub fold_blocks: Vec<u32>,
     /// Distinct roles on the innermost grid axis beyond its first.
     pub extra_x_roles: u32,
+    /// Argument dimensions that give each persistent consumer a turn
+    /// with a nonempty reduction. The ABI fixes any packed dimensions.
+    pub turns: Vec<(u8, u8, u64)>,
     /// An extent that walks a ring past its first lap, in the units
     /// of a caller-supplied buffer dimension.
     pub walk: Option<WalkExtent>,

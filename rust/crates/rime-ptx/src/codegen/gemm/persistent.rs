@@ -3338,7 +3338,7 @@ fn emit_dense(
         .launch_plan
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
     let (b_kn_swz, kernel_name, params) = (planned.b_kn_swz, planned.kernel_name, planned.params);
-    let kernel = match planned.exec_family {
+    let mut kernel = match planned.exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             build_stage4_blackwell_tcgen05(spec, plan, b_kn_swz, kernel_name, params, hooks)
         }
@@ -3349,6 +3349,16 @@ fn emit_dense(
             build_stage4_mma_sync(spec, plan, false, kernel_name, params, hooks)
         }
     };
+    if plan.pingpong {
+        // The second consumer starts one grid width beyond the first.
+        // Grow N and K together so no empty split skips its epilogue.
+        let tiles = (u64::from(plan.active_ctas) + 1).div_ceil(plan.splits.into());
+        let width = plan.tile_n / u32::from(spec.b_parts);
+        kernel.body.samples.turns = vec![
+            (1, u8::from(spec.b_kn), tiles * u64::from(width)),
+            (0, 1, u64::from(plan.tile_k) * u64::from(plan.splits)),
+        ];
+    }
     certify_kernel(
         Emitter::PersistentGemm,
         facts,
@@ -3519,32 +3529,23 @@ fn plan_pair<'a>(
     let Some((sums_spec, sums_hooks)) = split_sums(spec, hooks) else {
         return Ok(None);
     };
-    // The sums often prefer a wider tile than the direct result.
-    // Compute the waves a split can save on the actual direct plan:
-    // the smaller grid of the scratch writer can invent idle SMs.
-    let direct = if spec.req.requested_splits == 0 {
-        match plan_dense(hooked_spec(spec, hooks), facts, hooks, Launch::Whole) {
-            Ok(kernel) => kernel.launch_plan,
-            Err(EmitError::Plan(_)) => None,
-            Err(err) => return Err(err),
-        }
-    } else {
-        None
-    };
-    if direct.is_some_and(|plan| !finished_splits(spec.req, plan, facts)) {
-        return Ok(None);
-    }
     let sums = plan_dense(sums_spec, facts, sums_hooks, Launch::Sums)?;
     let Some(plan) = sums.launch_plan.filter(|plan| plan.splits > 1) else {
         return Ok(None);
     };
-    if let Some(whole) = direct {
+    if spec.req.requested_splits == 0 {
+        // The sums and the direct result can use different tile shapes.
+        // Compare their actual launches, including materialization.
+        let direct = plan_dense(hooked_spec(spec, hooks), facts, hooks, Launch::Whole)?;
+        let whole = direct.launch_plan.ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
         let seconds = |tile, pair| crate::codegen::cost::gemm_product_seconds(
             &spec.req, tile, &facts, spec.b_kn, hooks, pair,
         );
-        if let (Some(single), Some(split)) = (seconds(&whole, false)?, seconds(&plan, true)?)
-            && split >= single
-        {
+        let faster = match (seconds(&whole, false)?, seconds(&plan, true)?) {
+            (Some(single), Some(split)) => split < single,
+            _ => finished_splits(sums_spec.req, plan, facts),
+        };
+        if !faster {
             return Ok(None);
         }
     }

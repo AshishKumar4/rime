@@ -2046,6 +2046,17 @@ mod tests {
             let pair = plan_stage4_gemm_pair(pinned, facts, hooks).unwrap().unwrap();
             assert_eq!(pair.sums.launch_plan.unwrap().splits, 2);
         }
+        // Cover a persistent split with the two consumer warpgroups
+        // alternating between tiles and bulk reductions at the output.
+        let req = GemmPlanRequest {
+            m: 128, n: 6144, k: 4096, output_dtype: GemmOutputDType::F32,
+            requested_tile_m: 64, requested_tile_n: 256, requested_tile_k: 128,
+            requested_splits: 8, ..base_stage4_req()
+        };
+        emit_stage4_gemm_ptx(Stage4GemmSpec {
+            target_sm, req, b_kn: true, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false, round_pre_act: false,
+        }).unwrap();
     }
 
     /// A bf16 product of 64 rows by 2048 columns over a depth of 4096 is 16 tiles on a B300's 148 processors: its kernel

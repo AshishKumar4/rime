@@ -2095,8 +2095,8 @@ fn derive_plan_splits_and_ctas(
     Ok((splits, active_ctas))
 }
 
-/// Whether shortening the whole product's walk frees enough waves
-/// to cover FP32 sums and their finish, in load steps. See
+/// Whether shortening the product's walk frees enough waves to cover
+/// FP32 sums and their finish where only load steps are known. See
 /// `derive_plan_splits_and_ctas` for the per-tile model.
 pub(crate) fn finished_splits(req: GemmPlanRequest, plan: GemmLaunchPlan, facts: NvidiaTargetFacts) -> bool {
     let outputs = u64::from(req.m.div_ceil(plan.tile_m)) * u64::from(req.n.div_ceil(plan.tile_n));
