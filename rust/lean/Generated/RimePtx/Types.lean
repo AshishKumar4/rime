@@ -525,7 +525,7 @@ structure codegen.tma.BufferContract where
   dims : Array Std.U64 5#usize
 
 /-- [rime_ptx::codegen::attention::AttentionMask]
-    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 94:0-98:1
+    Source: 'crates/rime-ptx/src/codegen/attention/mod.rs', lines 95:0-99:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.attention.AttentionMask where
@@ -545,7 +545,7 @@ inductive codegen.attention.plan.AttentionScheduleKind where
 | DecodeDirect : codegen.attention.plan.AttentionScheduleKind
 
 /-- [rime_ptx::codegen::legalize::IsaLegalityError]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 270:0-294:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 279:0-303:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.legalize.IsaLegalityError where
@@ -655,7 +655,7 @@ structure codegen.attention.plan.AttentionPlanRequest where
   requested_splits : Std.U32
 
 /-- [rime_ptx::codegen::legalize::NvidiaIsaFamily]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 224:0-233:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 233:0-242:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.legalize.NvidiaIsaFamily where
@@ -939,7 +939,7 @@ structure codegen.ir.Tcgen05Shape where
   b_mn_major : Bool
 
 /-- [rime_ptx::codegen::legalize::IsaRequest]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 237:0-254:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 246:0-263:1
     Visibility: public -/
 structure codegen.legalize.IsaRequest where
   target_sm : rime_facts.TargetSm
@@ -960,7 +960,7 @@ structure codegen.legalize.IsaRequest where
   uses_pdl : Bool
 
 /-- [rime_ptx::codegen::legalize::LegalizedIsaPlan]
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 258:0-266:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 267:0-275:1
     Visibility: public -/
 structure codegen.legalize.LegalizedIsaPlan where
   family : codegen.legalize.NvidiaIsaFamily
@@ -989,7 +989,7 @@ inductive codegen.recurrence.plan.RecurrencePlanError where
   codegen.recurrence.plan.RecurrencePlanError
 
 /-- [rime_ptx::codegen::recurrence::RecurrenceStage]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 191:0-198:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 211:0-218:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.recurrence.RecurrenceStage where
@@ -998,7 +998,7 @@ inductive codegen.recurrence.RecurrenceStage where
 | ChunkOutput : codegen.recurrence.RecurrenceStage
 
 /-- [rime_ptx::codegen::recurrence::DecayKind]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 202:0-206:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 222:0-226:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.recurrence.DecayKind where

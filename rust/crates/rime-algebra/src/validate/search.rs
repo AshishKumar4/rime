@@ -12,7 +12,10 @@
 
 use super::choice::ChoiceProblem;
 use super::kernel::spans_ok;
-use super::optimal::{FREE, TAKEN, UNTAKEN, all_taken, backup, class_shut, has_span, reads};
+use super::optimal::{
+    FREE, TAKEN, UNTAKEN, all_taken, backup, class_shut, cycles_valid, free_fixings, has_span,
+    reads,
+};
 use super::replay::all_below;
 
 /// A structural feasibility row every rooted feasible acyclic choice satisfies.
@@ -83,31 +86,6 @@ fn problem_laid(p: &ChoiceProblem) -> bool {
         && all_below(&p.roots, p.num_classes)
         && spans_ok(&p.cut_indptr, p.cut_nodes.len())
         && all_below(&p.cut_nodes, nodes)
-}
-
-/// Whether each certificate cycle's node reads the class of the next (the last the first's).
-fn search_cycles_ok(p: &ChoiceProblem, tree: &SearchTree) -> bool {
-    let nodes = p.node_owner.len();
-    if !(spans_ok(&tree.cycle_indptr, tree.cycle_nodes.len())
-        && all_below(&tree.cycle_nodes, nodes))
-    {
-        return false;
-    }
-    let mut ok = true;
-    let mut i = 0;
-    while ok && i + 1 < tree.cycle_indptr.len() {
-        let start = tree.cycle_indptr[i];
-        let end = tree.cycle_indptr[i + 1];
-        let mut j = start;
-        while ok && j < end {
-            let next = if j + 1 < end { j + 1 } else { start };
-            ok = reads(p, tree.cycle_nodes[j], p.node_owner[tree.cycle_nodes[next]]);
-            j += 1;
-        }
-        ok = ok && start < end;
-        i += 1;
-    }
-    ok
 }
 
 /// Whether the fixings break structural row `r` whatever the free nodes are.
@@ -215,19 +193,14 @@ pub fn check_search_cover(
             fault: SearchFault::Layout,
         });
     }
-    if !search_cycles_ok(p, tree) {
+    if !cycles_valid(p, &tree.cycle_indptr, &tree.cycle_nodes) {
         return Err(SearchRejected {
             at: 0,
             fault: SearchFault::Cycle,
         });
     }
     let nodes = p.node_owner.len();
-    let mut fix = Vec::new();
-    let mut m = 0;
-    while m < nodes {
-        fix.push(FREE);
-        m += 1;
-    }
+    let mut fix = free_fixings(nodes);
     let mut stack: Vec<usize> = Vec::new();
     let mut second: Vec<bool> = Vec::new();
     let mut depth = 0usize;

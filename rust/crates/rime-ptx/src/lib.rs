@@ -1,7 +1,6 @@
 //! Pure-Rust PTX emission, product `ptxas` assembly, and native ELF64 CUBIN / SASS inspection.
 //!
-//! Zero compile-time CUDA linkage: compiles identically on Linux x86-64/aarch64, macOS arm64,
-//! and Windows x86-64.
+//! Zero compile-time CUDA linkage: compiles identically on Linux x86-64 and aarch64.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(charon, feature(register_tool), register_tool(charon))]

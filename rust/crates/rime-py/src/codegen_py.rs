@@ -300,6 +300,8 @@ fn codegen_emit_gemm_ptx<'py>(
     deterministic=false,
     delta_form=None,
     precision="default",
+    output_only=false,
+    key_id_heads=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_attention_ptx<'py>(
@@ -369,6 +371,8 @@ fn codegen_emit_attention_ptx<'py>(
     deterministic: bool,
     delta_form: Option<&str>,
     precision: &str,
+    output_only: bool,
+    key_id_heads: Option<u32>,
 ) -> PyResult<Bound<'py, PyDict>> {
     if !cache && (page_size > 0 || head_major_pages || sources || partials) {
         return Err(val_err("page_size, head_major_pages, sources and partials describe a cache: set cache"));
@@ -399,6 +403,7 @@ fn codegen_emit_attention_ptx<'py>(
         },
         heads,
         spans: spans.map(|runs| KeySpans { runs, ids: span_ids, bits: span_bits }),
+        key_id_heads,
         sinks: match sinks {
             None => None,
             Some("head") => Some(Sinks::Head),
@@ -420,6 +425,7 @@ fn codegen_emit_attention_ptx<'py>(
         values_in_key,
         accurate,
         dq_only,
+        output_only,
         bias: match bias {
             None => None,
             Some("key") => Some(Bias::Key { rows: bias_rows, heads: bias_heads }),
@@ -2943,9 +2949,41 @@ fn codegen_plan_attention_launch<'py>(
         Some("output") => BackwardMakes { key_grads: false, query_grads: false, bias_grads: false, delta_of_output: true, adds_query_grads: false, ordered_band: false },
         Some(other) => return Err(val_err(format!("unknown attention delta_form {other:?}"))),
     };
+    let declined = |reason: String| -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("admitted", false)?;
+        d.set_item("reason", reason)?;
+        d.set_item("family", py.None())?;
+        d.set_item("block_q", 0u32)?;
+        d.set_item("block_kv", 0u32)?;
+        d.set_item("head_dim", 0u32)?;
+        d.set_item("value_dim", 0u32)?;
+        d.set_item("gqa_ratio", 0u32)?;
+        d.set_item("gqa_packed_q", false)?;
+        d.set_item("gqa_group_tile", 0u32)?;
+        d.set_item("uses_tensor_core", false)?;
+        d.set_item("stages", 0u32)?;
+        d.set_item("threads_per_block", 0u32)?;
+        d.set_item("smem_bytes", 0u32)?;
+        d.set_item("tmem_columns", 0u32)?;
+        d.set_item("kv_splits", 0u32)?;
+        d.set_item("page_size", 0u32)?;
+        d.set_item("swizzle", py.None())?;
+        Ok(d)
+    };
+    let mma_dtype = match parse_mma_dtype(dtype) {
+        Ok(dt) => dt,
+        Err(_)
+            if rime_facts::op_work::DtypeInfo::from_name(dtype).is_some()
+                || parse_xla_dtype(dtype).is_ok() =>
+        {
+            return declined(format!("unsupported MMA dtype {dtype:?}"));
+        }
+        Err(err) => return Err(err),
+    };
     let req = AttentionPlanRequest {
         kind: parse_attention_schedule_kind(kind)?,
-        dtype: parse_mma_dtype(dtype)?,
+        dtype: mma_dtype,
         batch,
         seq_q,
         seq_kv,
@@ -3037,26 +3075,7 @@ fn codegen_plan_attention_launch<'py>(
             d.set_item("page_size", plan.page_size)?;
             d.set_item("swizzle", plan.swizzle.tag())?;
         }
-        Err(EmitError::Plan(reason)) => {
-            d.set_item("admitted", false)?;
-            d.set_item("reason", format!("{reason:?}"))?;
-            d.set_item("family", py.None())?;
-            d.set_item("block_q", 0u32)?;
-            d.set_item("block_kv", 0u32)?;
-            d.set_item("head_dim", 0u32)?;
-            d.set_item("value_dim", 0u32)?;
-            d.set_item("gqa_ratio", 0u32)?;
-            d.set_item("gqa_packed_q", false)?;
-            d.set_item("gqa_group_tile", 0u32)?;
-            d.set_item("uses_tensor_core", false)?;
-            d.set_item("stages", 0u32)?;
-            d.set_item("threads_per_block", 0u32)?;
-            d.set_item("smem_bytes", 0u32)?;
-            d.set_item("tmem_columns", 0u32)?;
-            d.set_item("kv_splits", 0u32)?;
-            d.set_item("page_size", 0u32)?;
-            d.set_item("swizzle", py.None())?;
-        }
+        Err(EmitError::Plan(reason)) => return declined(format!("{reason:?}")),
         Err(err @ EmitError::Internal(_)) => return Err(emit_err("attention launch plan", err)),
     }
     Ok(d)
@@ -4975,6 +4994,11 @@ fn xla_composite_schema<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     let dtype_tags: Vec<&str> = WIRE_DTYPE_TAGS.iter().map(|&(t, _)| t).collect();
     root.set_item("dtype_tags", dtype_tags)?;
     root.set_item("io_dtype_tags", IO_DTYPE_TAGS)?;
+    root.set_item("scan_default_threads", rime_ptx::codegen::rows::DEFAULT_SCAN_THREADS)?;
+    root.set_item("scan_items_per_thread", rime_ptx::codegen::rows::SCAN_ITEMS_PER_THREAD)?;
+    root.set_item("recurrence_dim_quantum", rime_ptx::codegen::recurrence::CHUNK_DIM_QUANTUM)?;
+    root.set_item("dropout_domain", rime_ptx::codegen::attention::DROP_DOMAIN)?;
+    root.set_item("dropout_threshold_scale", rime_ptx::codegen::attention::DROP_THRESHOLD_SCALE)?;
     let composites = PyDict::new(py);
     for schema in COMPOSITE_SCHEMAS {
         let entry = PyDict::new(py);

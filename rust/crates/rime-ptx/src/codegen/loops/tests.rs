@@ -468,15 +468,16 @@ fn a_phase_reads_what_the_phases_before_it_stored() {
     let turned: Vec<f32> = (0..count as usize).map(|nth| doubled[count as usize - 1 - nth] + vals[nth]).collect();
     let both: Vec<f32> = doubled.iter().zip(&turned).map(|(a, b)| a * b).collect();
     assert_eq!((read(&memory[2]), read(&memory[3]), read(&memory[4])), (doubled, turned, both));
-    // More steps than a block has threads are no phases.
+    // More steps than a block has threads are no phases (1024 f32s = 256 16-byte vectors fit in one
+    // block of 256 threads; 1028 f32s = 257 vectors exceed one block).
     let doubling = |count: u64| Loops {
         inputs: vec![buffer(Ty::F32, count)],
         outputs: vec![buffer(Ty::F32, count)],
         parts: vec![each(&[count], vec![load(0, Index::dim(0)), Node::Binary(Binary::Add, 0, 0)])],
         in_place: Vec::new(),
     };
-    let wide = Phases { phases: vec![doubling(300), doubling(300)], bound: vec![vec![None], vec![Some((0, 0))]] };
-    assert!(emit_phases(&Phases { phases: vec![doubling(256), doubling(256)], ..wide.clone() }, TargetSm::Sm90a).is_ok());
+    let wide = Phases { phases: vec![doubling(1028), doubling(1028)], bound: vec![vec![None], vec![Some((0, 0))]] };
+    assert!(emit_phases(&Phases { phases: vec![doubling(1024), doubling(1024)], ..wide.clone() }, TargetSm::Sm90a).is_ok());
     assert!(emit_phases(&wide, TargetSm::Sm90a).is_err());
 }
 

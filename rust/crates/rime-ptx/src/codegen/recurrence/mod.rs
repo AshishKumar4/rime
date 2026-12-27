@@ -44,6 +44,7 @@ pub use chunk_bwd::{
 /// The tokens of a chunk (`heads::CHUNK`) and the words of a chunk's entry in a packed row's chunk table
 /// (`S32 [B, NC, 4]`, `heads::TABLE_WORDS`): its first token, its tokens and the 64-bit mask of the documents
 /// starting at its rows.
+pub use chunk_fwd::CHUNK_DIM_QUANTUM;
 pub use heads::{CHUNK as RECURRENCE_CHUNK, TABLE_WORDS as CHUNK_TABLE_WORDS};
 pub use conv1d::{
     ConvLayout, ConvPiece, DepthwiseConv1dSpec, derive_conv1d_layout, emit_depthwise_conv1d_bwd_ptx,

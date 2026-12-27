@@ -173,7 +173,7 @@ impl Recording<'_> {
                 let all = zero.offset_bytes == 0 && zero.size_bytes == self.bytes(tensor);
                 self.push(frame, vec![Access { tensor, kind: AccessKind::Write { reads: false, all } }]);
             }
-            let zeroed: Vec<_> = abi.zeroed_ret_indices.iter().map(|&i| rets[i as usize]).collect();
+            let zeroed: Vec<_> = launch.cleared_results().map(|i| results[i]).collect();
             for &id in &zeroed {
                 self.push(frame, vec![write(id)]);
             }

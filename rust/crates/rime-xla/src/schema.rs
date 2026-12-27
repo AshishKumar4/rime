@@ -1,4 +1,4 @@
-//! Single source of truth for all `stablehlo.composite` contracts lowered by `librime_xla.a`.
+//! Single source of truth for all `stablehlo.composite` contracts lowered by `librime_xla.so`.
 //!
 //! Every composite's canonical name, version, owning family, typed attribute schema (including
 //! static defaults and allowed enum values), and operand/result slot layout live here once,
@@ -9,7 +9,7 @@
 
 use crate::wire::Dtype;
 
-/// Canonical `stablehlo.composite` version lowered by `librime_xla.a`.
+/// Canonical `stablehlo.composite` version lowered by `librime_xla.so`.
 pub const COMPOSITE_VERSION: u32 = 1;
 
 // Stage 4 rows family.
@@ -561,6 +561,7 @@ macro_rules! attention_attrs {
 const ATTENTION_PREFILL_ATTRS: &[AttrSpec] = attention_attrs!(
     req_str("direction", &["forward", "fwd", "backward", "bwd", "delta"]),
     opt_str_none("delta_form", &["output", "products"]),
+    opt_bool("output_only", false),
     opt_u32("block_q", 0),
     opt_u32("block_kv", 0),
     opt_u32("head_dim", 0),
@@ -948,7 +949,7 @@ const SELECTIVE_SCAN_ATTRS: &[AttrSpec] = &[
 /// QSA's packing: whether it launches as its grid's dependent.
 const PACKED_BITS_ATTRS: &[AttrSpec] = &[opt_bool("uses_pdl", false)];
 
-/// Complete catalog of every `rime.*` composite lowered by `librime_xla.a`.
+/// Complete catalog of every `rime.*` composite lowered by `librime_xla.so`.
 pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
     // --- Stage 4 rows ---
     CompositeSchema {

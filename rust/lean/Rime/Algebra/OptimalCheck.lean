@@ -4673,26 +4673,48 @@ def CycleReads (p : ChoiceProblem) (xs : List Std.Usize) (start stop : ℕ) : Pr
   ∀ j, start ≤ j → j < stop →
     (p.node_owner.val[(xs[nextIn start stop j]!).val]!).val ∈ kidsOf p (xs[j]!).val
 
-/-- `cycles_ok`'s inner loop: every node of a cycle span reads the class of the next. -/
-theorem cycles_inner_spec (p : ChoiceProblem) (c : Choice) (hl : Laid p c) (cert : BranchCert)
+/-- Cycle `i` over raw `(indptr, nodes)` lists (shared by `BranchCert` and `SearchTree`). -/
+def cycleSpanOf (indptr nodes : List Std.Usize) (i : ℕ) : List ℕ :=
+  ((nodes.drop (indptr[i]!).val).take ((indptr[i + 1]!).val - (indptr[i]!).val)).map (·.val)
+
+private theorem cycleSpanOf_get (indptr nodes : List Std.Usize) (i j : ℕ)
+    (hle : (indptr[i]!).val ≤ (indptr[i + 1]!).val)
+    (htop : (indptr[i + 1]!).val ≤ nodes.length)
+    (hj : j < (indptr[i + 1]!).val - (indptr[i]!).val) :
+    (cycleSpanOf indptr nodes i)[j]! = (nodes[(indptr[i]!).val + j]!).val := by
+  unfold cycleSpanOf
+  rw [getElem!_pos _ _ (by simp only [List.length_map, List.length_take, List.length_drop]; omega),
+    getElem!_pos nodes _ (by omega)]
+  simp only [List.getElem_map, List.getElem_take, List.getElem_drop]
+
+private theorem cycleSpanOf_length (indptr nodes : List Std.Usize) (i : ℕ)
+    (htop : (indptr[i + 1]!).val ≤ nodes.length) :
+    (cycleSpanOf indptr nodes i).length = (indptr[i + 1]!).val - (indptr[i]!).val := by
+  unfold cycleSpanOf
+  simp only [List.length_map, List.length_take, List.length_drop]
+  omega
+
+/-- `cycles_valid`'s inner loop: every node of a cycle span reads the class of the next. -/
+theorem cycles_valid_inner_spec (p : ChoiceProblem) (cycle_nodes : Slice Std.Usize)
+    (hreads : ∀ n d, n.val < p.node_owner.length → reads p n d ⦃ b => b = true ↔ d.val ∈ kidsOf p n.val ⦄)
     (start stop : Std.Usize) (hss : start.val ≤ stop.val)
-    (hstop : stop.val ≤ cert.cycle_nodes.length)
-    (hnodes : ∀ m ∈ cert.cycle_nodes.val, m.val < p.node_owner.length) :
-    cycles_ok_loop0_loop0 p.num_classes p.node_owner p.child_indptr p.child_classes p.roots
-      p.cut_indptr p.cut_nodes p.sum_width p.sums p.max_width p.maxes cert.cycle_nodes true start
-      stop start ⦃ ok => ok = true → CycleReads p cert.cycle_nodes.val start.val stop.val ⦄ := by
-  have hcl : cert.cycle_nodes.length = cert.cycle_nodes.val.length := rfl
+    (hstop : stop.val ≤ cycle_nodes.length)
+    (hnodes : ∀ m ∈ cycle_nodes.val, m.val < p.node_owner.length) :
+    cycles_valid_loop0_loop0 p.num_classes p.node_owner p.child_indptr p.child_classes p.roots
+      p.cut_indptr p.cut_nodes p.sum_width p.sums p.max_width p.maxes cycle_nodes true start
+      stop start ⦃ ok => ok = true → CycleReads p cycle_nodes.val start.val stop.val ⦄ := by
+  have hcl : cycle_nodes.length = cycle_nodes.val.length := rfl
   have hol : p.node_owner.length = p.node_owner.val.length := rfl
-  unfold cycles_ok_loop0_loop0
+  unfold cycles_valid_loop0_loop0
   apply loop.spec_decr_nat
     (fun (st : Bool × Std.Usize) => stop.val - st.2.val + if st.1 then 1 else 0)
     (fun st => start.val ≤ st.2.val ∧ st.2.val ≤ stop.val ∧ (st.1 = true →
       ∀ j, start.val ≤ j → j < st.2.val →
-        (p.node_owner.val[(cert.cycle_nodes.val[nextIn start.val stop.val j]!).val]!).val ∈
-          kidsOf p (cert.cycle_nodes.val[j]!).val))
+        (p.node_owner.val[(cycle_nodes.val[nextIn start.val stop.val j]!).val]!).val ∈
+          kidsOf p (cycle_nodes.val[j]!).val))
   · rintro ⟨okb, j⟩ ⟨hsj, hjs, hall⟩
     dsimp only at hsj hjs hall ⊢
-    unfold cycles_ok_loop0_loop0.body
+    unfold cycles_valid_loop0_loop0.body
     cases okb
     · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
       intro h; exact h.elim
@@ -4711,19 +4733,19 @@ theorem cycles_inner_spec (p : ChoiceProblem) (c : Choice) (hl : Laid p c) (cert
       · rw [if_neg' (fun h => hn ((UScalar.lt_equiv _ _).mp h)), WP.spec_ok,
           if_neg' (by omega)]
     intro nx hnx
-    have hnxl : nx.val < cert.cycle_nodes.length := by
+    have hnxl : nx.val < cycle_nodes.length := by
       rw [hnx]; unfold nextIn; split_ifs <;> omega
-    step with alloc.vec.Vec.index_usize_spec as ⟨n1, hn1⟩
-    have hn1v : cert.cycle_nodes.val[j.val]! = n1 := by rw [getElem!_pos _ _ (by omega), hn1]
-    step with alloc.vec.Vec.index_usize_spec as ⟨n2, hn2⟩
-    have hn2v : cert.cycle_nodes.val[nx.val]! = n2 := by rw [getElem!_pos _ _ (by omega), hn2]
+    step with Slice.index_usize_spec as ⟨n1, hn1⟩
+    have hn1v : cycle_nodes.val[j.val]! = n1 := by rw [getElem!_pos _ _ (by omega), hn1]
+    step with Slice.index_usize_spec as ⟨n2, hn2⟩
+    have hn2v : cycle_nodes.val[nx.val]! = n2 := by rw [getElem!_pos _ _ (by omega), hn2]
     have hn1N : n1.val < p.node_owner.length :=
       hnodes n1 (by rw [← hn1v]; exact get_mem _ _ (by omega))
     have hn2N : n2.val < p.node_owner.length :=
       hnodes n2 (by rw [← hn2v]; exact get_mem _ _ (by omega))
     step with alloc.vec.Vec.index_usize_spec as ⟨o, ho⟩
     have hov : p.node_owner.val[n2.val]! = o := by rw [getElem!_pos _ _ (by omega), ho]
-    step with reads_spec p c hl n1 o hn1N as ⟨rb, hrb⟩
+    step with hreads n1 o hn1N as ⟨rb, hrb⟩
     refine ⟨by omega, by omega, fun h j0 h0 h1 => ?_, by split <;> omega⟩
     rcases Nat.lt_or_ge j0 j.val with h' | h'
     · exact hall rfl j0 h0 h'
@@ -4732,89 +4754,85 @@ theorem cycles_inner_spec (p : ChoiceProblem) (c : Choice) (hl : Laid p c) (cert
       exact hrb.mp h
   · exact ⟨le_refl _, hss, fun _ j0 h0 h1 => absurd h1 (Nat.not_lt.mpr h0)⟩
 
-
-/-- A cycle span's node `j`, as the certificate lists it. -/
-theorem cycleOf_get (cert : BranchCert) (i j : ℕ)
-    (hle : (cert.cycle_indptr.val[i]!).val ≤ (cert.cycle_indptr.val[i + 1]!).val)
-    (htop : (cert.cycle_indptr.val[i + 1]!).val ≤ cert.cycle_nodes.length)
-    (hj : j < (cert.cycle_indptr.val[i + 1]!).val - (cert.cycle_indptr.val[i]!).val) :
-    (cycleOf cert i)[j]! = (cert.cycle_nodes.val[(cert.cycle_indptr.val[i]!).val + j]!).val := by
-  have hcl : cert.cycle_nodes.length = cert.cycle_nodes.val.length := rfl
-  unfold cycleOf spanOf
-  rw [getElem!_pos _ _ (by simp only [List.length_map, List.length_take, List.length_drop]; omega),
-    getElem!_pos cert.cycle_nodes.val _ (by omega)]
-  simp only [List.getElem_map, List.getElem_take, List.getElem_drop]
-
-theorem cycleOf_length (cert : BranchCert) (i : ℕ)
-    (htop : (cert.cycle_indptr.val[i + 1]!).val ≤ cert.cycle_nodes.length) :
-    (cycleOf cert i).length =
-      (cert.cycle_indptr.val[i + 1]!).val - (cert.cycle_indptr.val[i]!).val := by
-  have hcl : cert.cycle_nodes.length = cert.cycle_nodes.val.length := rfl
-  unfold cycleOf spanOf
-  simp only [List.length_map, List.length_take, List.length_drop]
-  omega
-
-/-- `cycles_ok(p, cert)`: where it holds, the certificate's cycles are laid and each node reads
-the next's class. -/
-theorem cycles_ok_spec (p : ChoiceProblem) (c : Choice) (hl : Laid p c) (cert : BranchCert) :
-    cycles_ok p cert ⦃ b => b = true → CyclesOk p cert ⦄ := by
-  have hcl : cert.cycle_nodes.length = cert.cycle_nodes.val.length := rfl
-  have hipl : cert.cycle_indptr.length = cert.cycle_indptr.val.length := rfl
-  have hvl : (vdims cert.cycle_indptr).length = cert.cycle_indptr.length := by simp [vdims]
-  unfold cycles_ok
+/-- `cycles_valid(p, indptr, nodes)`: shared CSR cycle checker proved once for `BranchCert` and
+`SearchTree`. -/
+theorem cycles_valid_spec (p : ChoiceProblem) (cycle_indptr cycle_nodes : Slice Std.Usize)
+    (hreads : ∀ n d, n.val < p.node_owner.length → reads p n d ⦃ b => b = true ↔ d.val ∈ kidsOf p n.val ⦄) :
+    cycles_valid p cycle_indptr cycle_nodes ⦃ b => b = true →
+      SpansOk (dims cycle_indptr) cycle_nodes.length ∧
+      (∀ m ∈ cycle_nodes.val, m.val < p.node_owner.length) ∧
+      ∀ i, i + 1 < cycle_indptr.length →
+        cycleSpanOf cycle_indptr.val cycle_nodes.val i ≠ [] ∧
+        ∀ j < (cycleSpanOf cycle_indptr.val cycle_nodes.val i).length,
+          (p.node_owner.val[(cycleSpanOf cycle_indptr.val cycle_nodes.val i)[
+            (j + 1) % (cycleSpanOf cycle_indptr.val cycle_nodes.val i).length]!]!).val ∈
+            kidsOf p (cycleSpanOf cycle_indptr.val cycle_nodes.val i)[j]! ⦄ := by
+  have hcl : cycle_nodes.length = cycle_nodes.val.length := rfl
+  have hipl : cycle_indptr.length = cycle_indptr.val.length := rfl
+  have hvl : (dims cycle_indptr).length = cycle_indptr.length := dims_length cycle_indptr
+  unfold cycles_valid
   step with spans_ok_spec as ⟨bs, hbs⟩
   by_cases hbst : bs = true
   swap
   · rw [if_neg' hbst, WP.spec_ok]
     intro h; exact absurd h Bool.false_ne_true
   rw [if_pos' hbst]
-  have hsp : SpansOk (vdims cert.cycle_indptr) cert.cycle_nodes.length := spans_of_ok hbs hbst
+  have hsp : SpansOk (dims cycle_indptr) cycle_nodes.length := by
+    have := hbs.mp hbst
+    rwa [Slice.len_val] at this
   step with all_below_spec as ⟨ba, hba⟩
   by_cases hbat : ba = true
   swap
   · rw [if_neg' hbat, WP.spec_ok]
     intro h; exact absurd h Bool.false_ne_true
   rw [if_pos' hbat]
-  have hnodes : ∀ m ∈ cert.cycle_nodes.val, m.val < p.node_owner.length := fun m hm =>
-    by have := hba hbat m (by rw [slice_val_deref]; exact hm); rwa [alloc.vec.Vec.len_val] at this
-  have hip : ∀ i, i + 1 < cert.cycle_indptr.length →
-      (cert.cycle_indptr.val[i]!).val ≤ (cert.cycle_indptr.val[i + 1]!).val ∧
-        (cert.cycle_indptr.val[i + 1]!).val ≤ cert.cycle_nodes.length := by
+  have hnodes : ∀ m ∈ cycle_nodes.val, m.val < p.node_owner.length := fun m hm => by
+    have := hba hbat m hm
+    rwa [alloc.vec.Vec.len_val] at this
+  have hdg : ∀ i < cycle_indptr.length, (cycle_indptr.val[i]!).val = (dims cycle_indptr)[i]! := fun i hi => by
+    unfold dims
+    rw [getElem!_pos cycle_indptr.val i (by omega),
+      getElem!_pos (cycle_indptr.val.map _) i (by rw [List.length_map]; omega), List.getElem_map]
+  have hip : ∀ i, i + 1 < cycle_indptr.length →
+      (cycle_indptr.val[i]!).val ≤ (cycle_indptr.val[i + 1]!).val ∧
+        (cycle_indptr.val[i + 1]!).val ≤ cycle_nodes.length := by
     intro i hi
-    rw [vdims_get _ i (by omega), vdims_get _ (i + 1) hi]
+    rw [hdg i (by omega), hdg (i + 1) hi]
     exact ⟨spans_mono hsp i (by omega), spans_le_last hsp (i + 1) (by omega)⟩
-  unfold cycles_ok_loop0
+  unfold cycles_valid_loop0
   apply loop.spec_decr_nat
-    (fun (st : Bool × Std.Usize) => cert.cycle_indptr.length - st.2.val + if st.1 then 1 else 0)
-    (fun st => (st.2.val < cert.cycle_indptr.length ∨ st.2.val = 0) ∧ (st.1 = true →
-      ∀ i < st.2.val, i + 1 < cert.cycle_indptr.length → cycleOf cert i ≠ [] ∧
-        ∀ j < (cycleOf cert i).length,
-          (p.node_owner.val[(cycleOf cert i)[(j + 1) % (cycleOf cert i).length]!]!).val ∈
-            kidsOf p (cycleOf cert i)[j]!))
+    (fun (st : Bool × Std.Usize) => cycle_indptr.length - st.2.val + if st.1 then 1 else 0)
+    (fun st => (st.2.val < cycle_indptr.length ∨ st.2.val = 0) ∧ (st.1 = true →
+      ∀ i < st.2.val, i + 1 < cycle_indptr.length →
+        cycleSpanOf cycle_indptr.val cycle_nodes.val i ≠ [] ∧
+        ∀ j < (cycleSpanOf cycle_indptr.val cycle_nodes.val i).length,
+          (p.node_owner.val[(cycleSpanOf cycle_indptr.val cycle_nodes.val i)[
+            (j + 1) % (cycleSpanOf cycle_indptr.val cycle_nodes.val i).length]!]!).val ∈
+            kidsOf p (cycleSpanOf cycle_indptr.val cycle_nodes.val i)[j]!))
   · rintro ⟨okb, k⟩ ⟨hk, hall⟩
     dsimp only at hk hall ⊢
-    unfold cycles_ok_loop0.body
+    unfold cycles_valid_loop0.body
     cases okb
     · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
       intro h; exact h.elim
     simp only [↓reduceIte]
     have hkm : k.val + 1 ≤ Usize.max := by rcases hk with h | h <;> scalar_tac
     step as ⟨k1, hk1⟩
-    by_cases hkl : k1.val < cert.cycle_indptr.length
+    by_cases hkl : k1.val < cycle_indptr.length
     swap
-    · rw [if_neg' (fun h => hkl ((vlt_len_iff _ _).mp h)), WP.spec_ok]
+    · rw [if_neg' (fun h => hkl ((lt_len_iff _ _).mp h)), WP.spec_ok]
       intro _
       refine ⟨hsp, hnodes, fun i hi => hall rfl i (by omega) hi⟩
-    rw [if_pos' ((vlt_len_iff _ _).mpr hkl)]
+    rw [if_pos' ((lt_len_iff _ _).mpr hkl)]
     obtain ⟨hmono, htop⟩ := hip k.val (by omega)
-    step with alloc.vec.Vec.index_usize_spec as ⟨st, hst⟩
-    have hstv : cert.cycle_indptr.val[k.val]! = st := by rw [getElem!_pos _ _ (by omega), hst]
-    step with alloc.vec.Vec.index_usize_spec as ⟨en, hen⟩
-    have henv : cert.cycle_indptr.val[k.val + 1]! = en := by
+    step with Slice.index_usize_spec as ⟨st, hst⟩
+    have hstv : cycle_indptr.val[k.val]! = st := by rw [getElem!_pos _ _ (by omega), hst]
+    step with Slice.index_usize_spec as ⟨en, hen⟩
+    have henv : cycle_indptr.val[k.val + 1]! = en := by
       rw [← hk1, getElem!_pos _ _ (by omega), hen]
     rw [hstv, henv] at hmono
     rw [henv] at htop
-    step with cycles_inner_spec p c hl cert st en hmono htop hnodes as ⟨ok2, hok2⟩
+    step with cycles_valid_inner_spec p cycle_nodes hreads st en hmono htop hnodes as ⟨ok2, hok2⟩
     apply WP.spec_bind (Pₘ := fun (ok3 : Bool) => ok3 = true → ok2 = true ∧ st.val < en.val)
     · by_cases ho2 : ok2 = true
       · rw [if_pos' ho2, WP.spec_ok]
@@ -4828,14 +4846,18 @@ theorem cycles_ok_spec (p : ChoiceProblem) (c : Choice) (hl : Laid p c) (cert : 
     · exact hall rfl i h' hi1
     have hik : i = k.val := by omega
     obtain ⟨hr, hlt⟩ := hok3 h
-    have hreads := hok2 hr
-    have hlen : (cycleOf cert i).length = en.val - st.val := by
-      rw [cycleOf_length cert i (by rw [hik, henv]; exact htop), hik, hstv, henv]
+    have hread := hok2 hr
+    have hlen : (cycleSpanOf cycle_indptr.val cycle_nodes.val i).length = en.val - st.val := by
+      rw [cycleSpanOf_length cycle_indptr.val cycle_nodes.val i (by rw [hik, henv]; exact htop),
+        hik, hstv, henv]
     have hget : ∀ j < en.val - st.val,
-        (cycleOf cert i)[j]! = (cert.cycle_nodes.val[st.val + j]!).val := fun j hj => by
-        have := cycleOf_get cert i j (by rw [hik, hstv, henv]; exact hmono)
-          (by rw [hik, henv]; exact htop) (by rw [hik, hstv, henv]; exact hj)
-        have hsti : cert.cycle_indptr.val[i]! = st := by rw [hik, hstv]
+        (cycleSpanOf cycle_indptr.val cycle_nodes.val i)[j]! = (cycle_nodes.val[st.val + j]!).val :=
+      fun j hj => by
+        have := cycleSpanOf_get cycle_indptr.val cycle_nodes.val i j
+          (by rw [hik, hstv, henv]; exact hmono)
+          (by rw [hik, henv]; exact htop)
+          (by rw [hik, hstv, henv]; exact hj)
+        have hsti : cycle_indptr.val[i]! = st := by rw [hik, hstv]
         rwa [hsti] at this
     refine ⟨fun he => by rw [he] at hlen; simp at hlen; omega, fun j hj => ?_⟩
     rw [hlen] at hj ⊢
@@ -4845,8 +4867,30 @@ theorem cycles_ok_spec (p : ChoiceProblem) (c : Choice) (hl : Laid p c) (cert : 
       · rw [Nat.mod_eq_of_lt hj1, if_pos' (by omega)]; omega
       · rw [show j + 1 = en.val - st.val by omega, Nat.mod_self, if_neg' (by omega)]; omega
     rw [hget _ (Nat.mod_lt _ (by omega)), hget j hj, hnext]
-    exact hreads (st.val + j) (by omega) (by omega)
+    exact hread (st.val + j) (by omega) (by omega)
   · exact ⟨Or.inr rfl, fun _ i hi => absurd hi (Nat.not_lt_zero _)⟩
+
+/-- `cycles_ok(p, cert)`: where it holds, the certificate's cycles are laid and each node reads
+the next's class. -/
+theorem cycles_ok_spec (p : ChoiceProblem) (c : Choice) (hl : Laid p c) (cert : BranchCert) :
+    cycles_ok p cert ⦃ b => b = true → CyclesOk p cert ⦄ := by
+  unfold cycles_ok
+  apply WP.spec_mono (cycles_valid_spec p (alloc.vec.Vec.deref cert.cycle_indptr)
+    (alloc.vec.Vec.deref cert.cycle_nodes) (fun n d hn => reads_spec p c hl n d hn))
+  intro b hb hbt
+  obtain ⟨hsp, hnodes, hall⟩ := hb hbt
+  have hdl : (alloc.vec.Vec.deref cert.cycle_indptr).length = cert.cycle_indptr.length := by
+    show (alloc.vec.Vec.deref cert.cycle_indptr).val.length = cert.cycle_indptr.val.length
+    rw [slice_val_deref]
+  have hnl : (alloc.vec.Vec.deref cert.cycle_nodes).length = cert.cycle_nodes.length := by
+    show (alloc.vec.Vec.deref cert.cycle_nodes).val.length = cert.cycle_nodes.val.length
+    rw [slice_val_deref]
+  rw [deref_dims, hnl] at hsp
+  rw [slice_val_deref] at hnodes
+  refine ⟨hsp, hnodes, fun i hi => ?_⟩
+  have h := hall i (by rwa [hdl])
+  rw [slice_val_deref, slice_val_deref] at h
+  exact h
 
 
 /-! ## A level's tree, walked -/
@@ -4948,16 +4992,17 @@ theorem stacked_split {p : ChoiceProblem} {fix : List Std.U8} {stack stack' : Li
   · exact Or.inr ⟨d, by omega, by rw [(hkeep d hd).2]; exact hsd, hup d hd.le hag,
       by rw [(hkeep d hd).1]; exact htk⟩
 
-/-- `walk_level`'s first loop: every node free. -/
-theorem walk_fix_spec (nodes : Std.Usize) :
-    walk_level_loop0 nodes (alloc.vec.Vec.new Std.U8) 0#usize ⦃ fix =>
+/-- `free_fixings(nodes)`: every node initialized to `FREE` (shared by `walk_level` and
+`check_search_cover`). -/
+theorem free_fixings_spec (nodes : Std.Usize) :
+    free_fixings nodes ⦃ fix =>
       fix.val = List.replicate nodes.val FREE ⦄ := by
-  unfold walk_level_loop0
+  unfold free_fixings free_fixings_loop
   apply loop.spec_decr_nat (fun (st : alloc.vec.Vec Std.U8 × Std.Usize) => nodes.val - st.2.val)
     (fun st => st.2.val ≤ nodes.val ∧ st.1.val = List.replicate st.2.val FREE)
   · rintro ⟨f, m⟩ ⟨hm, hf⟩
     dsimp only at hm hf ⊢
-    unfold walk_level_loop0.body
+    unfold free_fixings_loop.body
     by_cases hmn : m.val < nodes.val
     · rw [if_pos' ((UScalar.lt_equiv _ _).mpr hmn)]
       have hpush : f.val.length < Usize.max := by rw [hf, List.length_replicate]; scalar_tac
@@ -4993,12 +5038,12 @@ theorem walk_level_spec (p : ChoiceProblem) (obj : Objective) (c : Choice) (cert
       CostsAtLeast p obj c l.val x ⦄ := by
   unfold walk_level
   step with alloc.vec.Vec.index_usize_spec as ⟨tree, _⟩
-  apply WP.spec_bind (walk_fix_spec _)
+  apply WP.spec_bind (free_fixings_spec _)
   intro fix hfix
   rw [alloc.vec.Vec.len_val] at hfix
   apply WP.spec_bind (Pₘ := fun (r : Option (Std.Usize × OptimalFault) × Bool × Std.Usize) =>
     r.1 = none → r.2.1 = true → ∀ x, Good p obj c l.val x → CostsAtLeast p obj c l.val x)
-  · unfold walk_level_loop1
+  · unfold walk_level_loop
     apply loop.spec_decr_nat
       (fun (st : alloc.vec.Vec Std.U8 × alloc.vec.Vec Std.Usize × alloc.vec.Vec Bool × Std.Usize ×
           Option (Std.Usize × OptimalFault) × Bool × Std.Usize) =>
@@ -5010,7 +5055,7 @@ theorem walk_level_spec (p : ChoiceProblem) (obj : Objective) (c : Choice) (cert
             AgreesFix p st.1.val x ∨ Pending p st.2.1.val st.2.2.1.val st.2.2.2.1.val x)))
     · rintro ⟨fx, sk, sc, d, flt, dn, k⟩ ⟨hS, hk, hcov⟩
       dsimp only at hS hk hcov ⊢
-      unfold walk_level_loop1.body
+      unfold walk_level_loop.body
       rcases flt with _ | f
       swap
       · simp only [core.option.Option.is_none, Option.isNone_some, Bool.false_eq_true, ↓reduceIte,

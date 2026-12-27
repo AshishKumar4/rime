@@ -1099,10 +1099,13 @@ def test_stage4_attention_decode_direct_ptx_codegen_and_abi() -> None:
     for bad_plan in (
         rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 30, 8, 128),
         rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 32, 4, 128, has_doc_ids=True),
+        rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 32, 4, 128, dtype="float64"),
     ):
         assert bad_plan["admitted"] is False and bad_plan["reason"]
     with pytest.raises(ValueError):
         rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 32, 4, 128, kind="bogus_kind")
+    with pytest.raises(ValueError):
+        rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 32, 4, 128, dtype="bogus_dtype")
 
     plan_mrg = rime.codegen_plan_attention_launch(
         "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, kind="decode_merge", page_size=16,
@@ -1424,7 +1427,8 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         ),
     ]
     assert "ld.global.v4.f32" in t8_kernels[0]["ptx_text"]
-    assert "tcgen05.mma" in t8_kernels[1]["ptx_text"]
+    # Each chunk's product reads the state the last one summed, which the walk keeps in registers.
+    assert "mma.sync" in t8_kernels[1]["ptx_text"] and "tcgen05.mma" not in t8_kernels[1]["ptx_text"]
     assert "tcgen05.mma" in t8_kernels[2]["ptx_text"]
     for gen in t8_kernels:
         assert (

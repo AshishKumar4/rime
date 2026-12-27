@@ -99,6 +99,11 @@ theorem target_fp8_peak_spec (t : catalog.TargetSpec) :
   simp [catalog.TargetSpec.fp8_peak, WP.spec_ok]
 
 @[step]
+theorem target_fused_scale_spec (t : catalog.TargetSpec) :
+    catalog.TargetSpec.fused_scale t ⦃ r => r = catalog.TargetSpec.fused_scale.read t ⦄ := by
+  simp [catalog.TargetSpec.fused_scale, WP.spec_ok]
+
+@[step]
 theorem target_clocks_spec (t : catalog.TargetSpec) :
     catalog.TargetSpec.clocks t ⦃ r => r = catalog.TargetSpec.clocks.read t ⦄ := by
   simp [catalog.TargetSpec.clocks, WP.spec_ok]

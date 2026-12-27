@@ -817,6 +817,17 @@ pub(crate) fn sample_variance(values: impl Iterator<Item = f64>) -> f64 {
     (ss / (vals.len() - 1) as f64).max(0.0)
 }
 
+/// Family name reserved for XLA-fused work timing rows (`FusedSchedule`). Fused rows calibrate
+/// `(sku, "fused")` pair cells independently so they never shift native global/SKU cells or
+/// native hierarchical backoff variances.
+pub const FUSED_FAMILY: &str = "fused";
+
+/// Whether `family` belongs to the native kernel-family hierarchy (not XLA-fused work).
+#[inline]
+pub fn is_native_family(family: &str) -> bool {
+    family != FUSED_FAMILY
+}
+
 fn compute_backoff_variances(
     global_bias: f64,
     sku_cells: &BTreeMap<String, ResidualCell>,
@@ -824,17 +835,28 @@ fn compute_backoff_variances(
     pair_cells: &BTreeMap<(String, String), ResidualCell>,
 ) -> BackoffVariances {
     let tau_sku_sq = sample_variance(sku_cells.values().map(|c| c.bias));
-    let tau_fam_sq = sample_variance(family_cells.values().map(|c| c.bias));
-    let tau_pair_sq = sample_variance(pair_cells.values().map(|c| c.bias));
-    let tau_pair_resid_sq = sample_variance(pair_cells.iter().filter_map(|((s, f), cell)| {
+    let tau_fam_sq = sample_variance(
+        family_cells
+            .iter()
+            .filter(|(f, _)| is_native_family(f))
+            .map(|(_, c)| c.bias),
+    );
+    let native_pairs = pair_cells
+        .iter()
+        .filter(|((_, f), _)| is_native_family(f));
+    let tau_pair_sq = sample_variance(native_pairs.clone().map(|(_, c)| c.bias));
+    let tau_pair_resid_sq = sample_variance(native_pairs.clone().filter_map(|((s, f), cell)| {
         let sc = sku_cells.get(s)?;
         let fc = family_cells.get(f)?;
         Some(cell.bias - (sc.bias + fc.bias - global_bias))
     }));
-    let mean_pair_var = if pair_cells.is_empty() {
+    let (pair_var_sum, pair_count) = native_pairs.fold((0.0, 0usize), |(acc, n), (_, c)| {
+        (acc + c.variance, n + 1)
+    });
+    let mean_pair_var = if pair_count == 0 {
         0.0
     } else {
-        pair_cells.values().map(|c| c.variance).sum::<f64>() / pair_cells.len() as f64
+        pair_var_sum / pair_count as f64
     };
     BackoffVariances {
         tau_sku_sq,
@@ -1017,6 +1039,13 @@ impl ResidualCalibrator {
     #[inline]
     pub fn pair_cells(&self) -> &BTreeMap<(String, String), ResidualCell> {
         &self.pair_cells
+    }
+
+    /// Exact `(sku, "fused")` pair cell if calibrated for `sku` (`None` when absent; never falls
+    /// back to native SKU or global bias cells).
+    #[inline]
+    pub fn fused_cell(&self, sku: &str) -> Option<&ResidualCell> {
+        self.pair_cells.get(&(sku.to_owned(), FUSED_FAMILY.to_owned()))
     }
 
     /// Immutable view of the validated, split-normalized Layer 2 GBDT ensemble.
@@ -1216,25 +1245,38 @@ impl ResidualCalibrator {
             }
         }
 
-        let mut all_r = Vec::with_capacity(observations.len());
+        let mut native_r = Vec::with_capacity(observations.len());
         let mut by_sku: BTreeMap<String, Vec<f64>> = BTreeMap::new();
         let mut by_family: BTreeMap<String, Vec<f64>> = BTreeMap::new();
         let mut by_pair: BTreeMap<(String, String), Vec<f64>> = BTreeMap::new();
+        let mut fused_all: Vec<f64> = Vec::new();
+        let mut fused_by_sku: BTreeMap<String, Vec<f64>> = BTreeMap::new();
         let mut feature_cell_counts: BTreeMap<(String, String), u64> = BTreeMap::new();
-        let mut min_r = f64::INFINITY;
-        let mut max_r = f64::NEG_INFINITY;
+        let mut obs_r = Vec::with_capacity(observations.len());
+        let mut native_min_r = f64::INFINITY;
+        let mut native_max_r = f64::NEG_INFINITY;
+        let mut fused_min_r = f64::INFINITY;
+        let mut fused_max_r = f64::NEG_INFINITY;
 
         for (idx, obs) in observations.iter().enumerate() {
             obs.validate(idx)?;
+            let r = (obs.observed_seconds / obs.physics_seconds).ln();
+            obs_r.push(r);
+            if !is_native_family(&obs.family) {
+                fused_min_r = fused_min_r.min(r);
+                fused_max_r = fused_max_r.max(r);
+                fused_all.push(r);
+                fused_by_sku.entry(obs.sku.clone()).or_default().push(r);
+                continue;
+            }
             if obs.base_is_rime && obs.features.is_some() {
                 *feature_cell_counts
                     .entry((obs.sku.clone(), obs.family.clone()))
                     .or_insert(0) += 1;
             }
-            let r = (obs.observed_seconds / obs.physics_seconds).ln();
-            min_r = min_r.min(r);
-            max_r = max_r.max(r);
-            all_r.push(r);
+            native_min_r = native_min_r.min(r);
+            native_max_r = native_max_r.max(r);
+            native_r.push(r);
             by_sku.entry(obs.sku.clone()).or_default().push(r);
             by_family.entry(obs.family.clone()).or_default().push(r);
             by_pair
@@ -1243,14 +1285,19 @@ impl ResidualCalibrator {
                 .push(r);
         }
 
-        let n = all_r.len();
-        let sum_all: f64 = all_r.iter().sum();
-        let global_bias = sum_all / (n as f64 + prior_weight).max(1.0);
-        let global_var = if n > 1 {
-            let ss: f64 = all_r.iter().map(|&r| (r - global_bias) * (r - global_bias)).sum();
-            (ss / (n - 1) as f64).max(0.0)
+        let n = native_r.len();
+        let (global_bias, global_var, min_r, max_r) = if n > 0 {
+            let sum_all: f64 = native_r.iter().sum();
+            let gb = sum_all / (n as f64 + prior_weight).max(1.0);
+            let gv = if n > 1 {
+                let ss: f64 = native_r.iter().map(|&r| (r - gb) * (r - gb)).sum();
+                (ss / (n - 1) as f64).max(0.0)
+            } else {
+                0.0
+            };
+            (gb, gv, native_min_r, native_max_r)
         } else {
-            0.0
+            (0.0, 0.0, fused_min_r, fused_max_r)
         };
         let support_lo = min_r.min(0.0);
         let support_hi = max_r.max(0.0);
@@ -1264,7 +1311,7 @@ impl ResidualCalibrator {
                 )
             })
             .collect();
-        let family_cells: BTreeMap<String, ResidualCell> = by_family
+        let mut family_cells: BTreeMap<String, ResidualCell> = by_family
             .into_iter()
             .map(|(fam, rs)| {
                 (
@@ -1273,7 +1320,7 @@ impl ResidualCalibrator {
                 )
             })
             .collect();
-        let pair_cells: BTreeMap<(String, String), ResidualCell> = by_pair
+        let mut pair_cells: BTreeMap<(String, String), ResidualCell> = by_pair
             .into_iter()
             .map(|((sku, fam), rs)| {
                 let s_cell = sku_cells[&sku];
@@ -1285,6 +1332,22 @@ impl ResidualCalibrator {
                 ((sku, fam), cell)
             })
             .collect();
+        if !fused_all.is_empty() {
+            let fused_var = sample_variance(fused_all.iter().copied());
+            let fused_fam =
+                shrunk_cell(&fused_all, 0.0, family_shrinkage, fused_var, var_prior_weight);
+            family_cells.insert(FUSED_FAMILY.into(), fused_fam);
+            for (sku, rs) in fused_by_sku {
+                let cell = shrunk_cell(
+                    &rs,
+                    fused_fam.bias,
+                    cell_shrinkage,
+                    fused_fam.variance,
+                    var_prior_weight,
+                );
+                pair_cells.insert((sku, FUSED_FAMILY.into()), cell);
+            }
+        }
 
         let has_eligible_cell = feature_cell_counts
             .values()
@@ -1296,8 +1359,9 @@ impl ResidualCalibrator {
             let mut group_ids = Vec::new();
             let mut group_map: BTreeMap<(String, String, String), usize> = BTreeMap::new();
             let mut has_any_group = false;
-            for (obs, &r) in observations.iter().zip(all_r.iter()) {
-                if obs.base_is_rime
+            for (obs, &r) in observations.iter().zip(obs_r.iter()) {
+                if is_native_family(&obs.family)
+                    && obs.base_is_rime
                     && let Some(ref feats) = obs.features
                 {
                     let cell_bias = pair_cells
