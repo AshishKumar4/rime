@@ -4471,6 +4471,35 @@ mod tests {
                        @%p3 st.global.f32 [%rd1], %f0;";
         assert!(audit_of(TargetSm::Sm90a, &params, &init_rw_abi, readback(32, 32, carried)).is_err());
 
+        // The leader keeps writing the same word. Other clusters start
+        // at a valid word but step outside the workspace later in the loop.
+        let shifted = |index: &str, different: bool| {
+            let compare = if different { "0" } else { "%r1" };
+            let code = format!("mov.u32 %r5, 0;
+                setp.ne.u32 %p1, %r1, {compare};
+                setp.ne.u32 %p2, %r0, %r0;
+                selp.u32 %r6, 0, 30, %p1;
+                L_MORE:
+                setp.ge.u32 %p3, %r5, 11;
+                @%p3 bra L_STOP;
+                {index}
+                cvt.u64.u32 %rd6, %r7;
+                add.u64 %rd6, %rd4, %rd6;
+                st.global.f32 [%rd6], %f0;
+                add.u32 %r5, %r5, 1;
+                bra L_MORE;
+                L_STOP:");
+            audit_of(TargetSm::Sm90a, &params, &init_rw_abi, readback(32, 32, &code))
+        };
+        for index in ["add.u32 %r8, %r6, %r5;
+                       shl.b32 %r7, 4, %r8;",
+                      "@%p2 mov.pred %p1, %p2;
+                       selp.u32 %r8, %r5, 0, %p1;
+                       shl.b32 %r7, %r8, 10;"] {
+            assert!(shifted(index, false).is_ok());
+            assert!(shifted(index, true).is_err());
+        }
+
         // Integer-steered operand (S32 mask) and conditional stores must NOT waive producer scratch
         // coverage: a 4096 B producer that only writes 2048 B must still fail coverage.
         let steered_params = [

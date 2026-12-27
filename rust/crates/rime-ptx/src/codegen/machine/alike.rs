@@ -210,8 +210,10 @@ fn width(op: ScalarOp, srcs: &[u32], stays: &dyn Fn(u32) -> bool) -> Option<u32>
         _ if compared(op).is_some() => Some(1),
         MovB32 | MovS32 | MovU32 | AddU32 | SubU32 | SelpB32 | SelpU32 | CvtU32U64 => Some(32),
         MovB64 | MovU64 | AddU64 | SubU64 | SelpB64 | CvtU64U32 | CvtaGlobalU64 => Some(64),
-        MulLoU32 | MadLoU32 | ShlB32 if one_moves() => Some(32),
-        MulLoU64 | MadLoU64 | MulWideU32 | ShlB64 if one_moves() => Some(64),
+        MulLoU32 | MadLoU32 if one_moves() => Some(32),
+        MulLoU64 | MadLoU64 | MulWideU32 if one_moves() => Some(64),
+        ShlB32 if stays(srcs[1]) => Some(32),
+        ShlB64 if stays(srcs[1]) => Some(64),
         _ => None,
     }
 }
@@ -559,7 +561,10 @@ impl Machine<'_> {
         }
         let made = |reg: u32| alike.made.binary_search(&reg).is_ok();
         let none = |reg: u32| apart(reg) == Some(0);
-        if !alike.steps.iter().all(|(step, guard)| Self::factors_alike(step, *guard, (&made, &none))) {
+        // A predicate that can still be live on entry must agree even
+        // when some lanes write it conditionally later in the turn.
+        let truth = |reg: u32| made(reg) && !alike.carried.contains(&reg) || none(reg);
+        if !alike.steps.iter().all(|(step, guard)| Self::factors_alike(step, *guard, (&made, &none), &truth)) {
             return None;
         }
         let mut theirs = ours.clone();
@@ -589,15 +594,18 @@ impl Machine<'_> {
     /// number, where the follower holds the leader's numbers in the registers `none` says: a truth its guard or choice
     /// reads that the loop does not make (one it makes is checked where it is made) is the leader's, and so is what
     /// multiplies or shifts a number the loop makes.
-    fn factors_alike(step: &Step, guard: Option<(u32, bool)>, (made, none): (&dyn Fn(u32) -> bool, &dyn Fn(u32) -> bool)) -> bool {
+    fn factors_alike(
+        step: &Step, guard: Option<(u32, bool)>, (made, none): (&dyn Fn(u32) -> bool, &dyn Fn(u32) -> bool),
+        truth: &dyn Fn(u32) -> bool,
+    ) -> bool {
         use ScalarOp::*;
-        let truth = |pred: u32| made(pred) || none(pred);
         let guarded = guard.is_none_or(|(pred, _)| truth(pred));
         let Step::Decides { op, srcs, .. } = step else { return guarded };
         let pair = &srcs[..srcs.len().min(2)];
         guarded
             && match op {
-                MulLoU32 | MadLoU32 | ShlB32 | MulLoU64 | MadLoU64 | MulWideU32 | ShlB64 => {
+                ShlB32 | ShlB64 => !made(srcs[0]) || none(srcs[1]),
+                MulLoU32 | MadLoU32 | MulLoU64 | MadLoU64 | MulWideU32 => {
                     !pair.iter().any(|src| made(*src)) || pair.iter().filter(|src| !made(**src)).all(|src| none(*src))
                 }
                 SelpB32 | SelpU32 | SelpB64 => srcs.get(2).is_none_or(|pred| truth(*pred)),
