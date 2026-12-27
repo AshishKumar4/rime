@@ -879,6 +879,11 @@ def guarantees : List Guarantee := [
       operations take; and leaving out any wait loses an order. How the operations are given their order \
       in the program, and what engines they queue for, is not modelled" },
   { entry := `rime_graph.check.check,
+    proof := `Rime.Graph.accepted_overlap
+    domain := "if a prefetch witness meets the program's dependencies at the earliest compute starts \
+      with free transfers, then the accepted plan preserves each such compute start with real transfer \
+      durations. Completion is covered when a compute sink depends on all the transfers" },
+  { entry := `rime_graph.check.check,
     proof := `Rime.Graph.accepted_undisturbed
     domain := "the same, of an accepted plan and any start times that respect its waits: of two workspace \
       tensors that share a byte, all uses of one are over before any of the other starts; and what is read \
@@ -902,6 +907,12 @@ def guarantees : List Guarantee := [
     proof := `Rime.Graph.accepted_arenas
     domain := "for accepted ordinary and collective plans on disjoint allocations, no two views across \
       arenas touch a common byte and the sum of the bounds is a lower bound for both plans together" },
+  { entry := `rime_graph.check.check,
+    proof := `Rime.Graph.accepted_distribution
+    domain := "for an accepted plan and a direct gather or transpose recorded as a write to the view's root, \
+      each byte of its in-bounds receive view belongs to just one equal-width sender interval in the arena, \
+      every subsequent reader waits for its exit rendezvous, and any packets covering all remote slices \
+      require at least NV's capacity floor for their distinct bytes under its receiver service model" },
   { entry := `rime_graph.check.check,
     proof := `Rime.Graph.accepted_bound
     domain := "the same, of two accepted plans of one program: neither's bound is above the other's \

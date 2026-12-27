@@ -5,9 +5,10 @@
 //! The planner decides in integers, and Lean proves it. Its default tiles and warp counts come from measured policies;
 //! a quote ranks the candidates a caller compares.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use rime_facts::catalog::target_for_sm;
 use rime_facts::gbdt::LaunchFeatureInput;
@@ -36,14 +37,17 @@ use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::gated_read::{
     GatedReadHooks, GatedReadSpec, validate_gated_read_spec,
 };
-use crate::codegen::rows::norm::{RowNormPriceOpts, row_norm_fwd_warp_per_row};
+use crate::codegen::rows::norm::{
+    RowNormPriceOpts, derive_row_norm_bwd_plan, row_norm_fwd_warp_per_row,
+};
 use crate::codegen::rows::plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GatherRowKind,
     GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesSpec, ROW_CONTROL_REGISTERS,
     ResidualMode, RouterSpec, RowCacheTier, RowChainReduce, RowChainSpec, RowNormEpilogue, RowNormKind,
     RowNormSpec, RowSpecError, SINKHORN_WORKING_MATRICES, SinkhornSpec, StreamMixKind, SwigluSpec,
     TOPK_RADIX_REGISTERS, TopKMaskSpec, derive_persistent_ctas, derive_row_launch_plan,
-    validate_block_quant_spec, validate_chunked_prefix_scan_spec, validate_gather_row_spec,
+    sinkhorn_replay_rounds, validate_block_quant_spec, validate_chunked_prefix_scan_spec,
+    validate_gather_row_spec,
     validate_mhc_collapsed_spec, validate_mhc_stream_mix_spec,
     validate_row_chain_spec, validate_row_norm_spec, validate_sinkhorn_spec,
     validate_swiglu_spec, validate_top_k_mask_spec,
@@ -390,10 +394,123 @@ struct RankedGemmTiles {
     tiles: Vec<Option<TileTriple>>,
 }
 
-fn dense_gemm_rank_cache() -> &'static Mutex<HashMap<DenseGemmCacheKey, Arc<RankedGemmTiles>>> {
-    static CACHE: OnceLock<Mutex<HashMap<DenseGemmCacheKey, Arc<RankedGemmTiles>>>> =
-        OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+const RANK_CACHE_CAPACITY: usize = 4096;
+
+struct RankCacheInner<K, V> {
+    entries: HashMap<K, (usize, Arc<V>)>,
+    slots: Vec<(K, bool)>,
+    hand: usize,
+    in_flight: HashSet<K>,
+}
+
+/// Bounded clock-eviction cache that deduplicates concurrent misses for the same key.
+struct RankCache<K, V> {
+    capacity: usize,
+    state: Mutex<RankCacheInner<K, V>>,
+    ready: Condvar,
+}
+
+impl<K: Eq + Hash + Clone, V> RankCache<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            state: Mutex::new(RankCacheInner {
+                entries: HashMap::new(),
+                slots: Vec::new(),
+                hand: 0,
+                in_flight: HashSet::new(),
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn get_or_try_insert_with<E>(
+        &self,
+        key: K,
+        compute: impl FnOnce() -> Result<V, E>,
+    ) -> Result<Arc<V>, E> {
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if let Some(&(slot_idx, ref val)) = guard.entries.get(&key) {
+                    let out = Arc::clone(val);
+                    guard.slots[slot_idx].1 = true;
+                    return Ok(out);
+                }
+                if !guard.in_flight.contains(&key) {
+                    guard.in_flight.insert(key.clone());
+                    break;
+                }
+                guard = self
+                    .ready
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+
+        struct InFlightGuard<'a, K: Eq + Hash, V> {
+            cache: &'a RankCache<K, V>,
+            key: Option<K>,
+        }
+        impl<K: Eq + Hash, V> Drop for InFlightGuard<'_, K, V> {
+            fn drop(&mut self) {
+                if let Some(k) = self.key.take() {
+                    let mut guard = self
+                        .cache
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.in_flight.remove(&k);
+                    self.cache.ready.notify_all();
+                }
+            }
+        }
+
+        let mut in_flight_guard = InFlightGuard {
+            cache: self,
+            key: Some(key.clone()),
+        };
+
+        let computed = Arc::new(compute()?);
+
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.in_flight.remove(&key);
+            in_flight_guard.key = None;
+            if let Some(&(slot_idx, _)) = guard.entries.get(&key) {
+                guard.slots[slot_idx].1 = true;
+            } else if guard.slots.len() < self.capacity {
+                let idx = guard.slots.len();
+                guard.slots.push((key.clone(), false));
+                guard.entries.insert(key, (idx, Arc::clone(&computed)));
+            } else {
+                let len = guard.slots.len();
+                let mut idx = guard.hand % len;
+                while guard.slots[idx].1 {
+                    guard.slots[idx].1 = false;
+                    idx = (idx + 1) % len;
+                }
+                let victim = std::mem::replace(&mut guard.slots[idx].0, key.clone());
+                guard.slots[idx].1 = false;
+                guard.entries.remove(&victim);
+                guard.entries.insert(key, (idx, Arc::clone(&computed)));
+                guard.hand = (idx + 1) % len;
+            }
+            self.ready.notify_all();
+        }
+        Ok(computed)
+    }
+}
+
+fn dense_gemm_rank_cache() -> &'static RankCache<DenseGemmCacheKey, RankedGemmTiles> {
+    static CACHE: OnceLock<RankCache<DenseGemmCacheKey, RankedGemmTiles>> = OnceLock::new();
+    CACHE.get_or_init(|| RankCache::new(RANK_CACHE_CAPACITY))
 }
 
 /// Rational lower bound `(bits_numerator, elems_denominator)` on one staged operand element.
@@ -581,26 +698,8 @@ pub fn cheapest_gemm_request_for_layout(
     }
 
     let cache_key: DenseGemmCacheKey = (req, *facts, b_layout, reads);
-    let cached = {
-        let guard = dense_gemm_rank_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.get(&cache_key).cloned()
-    };
-    let ranked = match cached {
-        Some(entry) => entry,
-        None => {
-            let computed = Arc::new(rank_dense_gemm_tiles(req, facts, b_layout, reads)?);
-            let mut guard = dense_gemm_rank_cache()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.len() >= 4096 {
-                guard.clear();
-            }
-            guard.insert(cache_key, Arc::clone(&computed));
-            computed
-        }
-    };
+    let ranked = dense_gemm_rank_cache()
+        .get_or_try_insert_with(cache_key, || rank_dense_gemm_tiles(req, facts, b_layout, reads))?;
 
     let mut own_admit_err: Option<GemmPlanError> = None;
     for &tile in &ranked.tiles {
@@ -784,6 +883,7 @@ fn backward_attention_work_with_grid(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
     grid_z: (u32, u32),
+    (has_spans, has_dropout): (bool, bool),
 ) -> Option<Work> {
     let makes = req.makes;
     let walks_keys = crate::codegen::attention::plan::backward_walks_keys(true, makes);
@@ -802,19 +902,32 @@ fn backward_attention_work_with_grid(
     let (head_cols, value_cols) = (f64::from(plan.head_dim), f64::from(plan.value_dim));
     let element = f64::from(req.dtype.element_bits()) / 8.0;
     let grad_elem = if req.split_grads { 4.0 } else { element };
-    let split_ctas = if !walks_keys
+    let blackwell_split = !walks_keys
         && plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
         && crate::codegen::attention::plan::splits_key_tile(
             plan.block_kv,
             plan.head_dim,
             plan.value_dim,
             makes.key_grads,
-        )
-    {
-        2.0
-    } else {
-        1.0
-    };
+        );
+    let hopper_two_walk = !walks_keys
+        && plan.family == NvidiaIsaFamily::HopperWgmmaTma
+        && crate::codegen::attention::hopper_bwd_two_walk_wide(
+            req.dtype,
+            false,
+            makes.key_grads,
+            makes.delta_of_output,
+            plan.block_q,
+            plan.block_kv,
+            plan.head_dim,
+            plan.value_dim,
+            has_spans,
+            has_dropout,
+            makes.bias_grads,
+            req.softcap,
+            req.split_grads,
+        );
+    let split_ctas = if blackwell_split || hopper_two_walk { 2.0 } else { 1.0 };
     // Contraction widths per (block_q * block_kv) tile: S (D) + dP (Dv) + dV (Dv) + dK (D) + dQ (D).
     // When Blackwell splits a key tile across 2 CTAs (dV CTA vs dK+dQ CTA), the dV CTA skips dP (`bwd.rs`),
     // so only S (`head_cols`), softmax, and staging run on both CTAs.
@@ -856,8 +969,9 @@ fn backward_attention_work_with_grid(
     let dq_l2_bytes = if walks_keys {
         dq_tensor_bytes
     } else if makes.query_grads && makes.adds_query_grads {
-        // Each walked query tile reduces `block_q * head_dim` FP32 words into `dQ` in L2 (read + write).
-        2.0 * walked * block_q * f64::from(req.head_dim) * 4.0 * kv_heads
+        // Each walked query tile issues one-way fire-and-forget L2 reductions (`red.global.add` / TMA `ReduceAdd`)
+        // of `block_q * head_dim` FP32 words from the SM to L2 (no SM readback across the crossbar).
+        walked * block_q * f64::from(req.head_dim) * 4.0 * kv_heads
     } else {
         0.0
     };
@@ -894,19 +1008,24 @@ fn backward_attention_work_with_grid(
     work.kernels = 1.0;
     let mmas_per_step = 2.0
         + if makes.key_grads { 2.0 } else { 0.0 }
-        + if makes.query_grads && (walks_keys || makes.adds_query_grads) { 1.0 } else { 0.0 };
+        + if makes.query_grads && (walks_keys || makes.adds_query_grads) { 1.0 } else { 0.0 }
+        + if hopper_two_walk { 1.0 } else { 0.0 };
+    // Hopper `two_walk_wide` runs both walks sequentially on the same CTA, doubling barriers and TMA ring copies
+    // while adding the repeated `S` contraction's `block_kv` columns to the serial chain.
+    let chain_walks = if hopper_two_walk { 2.0 } else { 1.0 };
     let waited = Chain {
         products: longest * mmas_per_step,
-        columns: longest * (2.0 * block_kv + key_widths + dq_widths),
-        barriers: longest,
+        columns: longest * ((if hopper_two_walk { 3.0 } else { 2.0 }) * block_kv + key_widths + dq_widths),
+        barriers: longest * chain_walks,
         ..Chain::default()
     };
     let ring = (tiles.iter().copied().max().unwrap_or(0) * gqa).min(u64::from(plan.stages));
+    let chain_copies = longest * chain_walks;
     work.chains = vec![match u32::try_from(ring).ok().and_then(NonZeroU32::new) {
         Some(stages) if stages.get() > 1 => {
-            Chain { copies: longest, copy_bytes: longest * stage_bytes, stages, ..waited }
+            Chain { copies: chain_copies, copy_bytes: chain_copies * stage_bytes, stages, ..waited }
         }
-        _ => Chain { whole_copies: longest, whole_copy_bytes: longest * stage_bytes, ..waited },
+        _ => Chain { whole_copies: chain_copies, whole_copy_bytes: chain_copies * stage_bytes, ..waited },
     }];
     Some(work)
 }
@@ -915,6 +1034,7 @@ fn attention_launch_geometry_with_grid(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
     grid_z: (u32, u32),
+    surface: (bool, bool),
     facts: &NvidiaTargetFacts,
 ) -> Option<(Work, (i64, i64, u32, u32))> {
     let (work, programs) = match req.kind {
@@ -939,7 +1059,7 @@ fn attention_launch_geometry_with_grid(
         AttentionScheduleKind::PrefillBackward
             if !crate::codegen::attention::plan::delta_of_output(true, req.makes) =>
         {
-            let work = backward_attention_work_with_grid(req, plan, grid_z)?;
+            let work = backward_attention_work_with_grid(req, plan, grid_z, surface)?;
             let walks_keys = crate::codegen::attention::plan::backward_walks_keys(true, req.makes);
             let programs = if walks_keys {
                 i64::from(req.seq_q.div_ceil(plan.block_q))
@@ -976,6 +1096,21 @@ fn attention_launch_geometry_with_grid(
     Some((work, (programs, resident, plan.threads_per_block, plan.smem_bytes)))
 }
 
+/// Predicted seconds of a prefill forward or backward launch of `plan` with explicit `grid_z = (q_heads, kv_heads)`
+/// and `(has_spans, has_dropout)` surface flags (matching `bwd::hopper_bwd_two_walk_wide`).
+pub fn attention_plan_seconds_with_surface(
+    req: &AttentionPlanRequest,
+    plan: &AttentionLaunchPlan,
+    grid_z: (u32, u32),
+    surface: (bool, bool),
+    facts: &NvidiaTargetFacts,
+) -> Result<Option<f64>, AttentionPlanError> {
+    let Some((work, launch)) = attention_launch_geometry_with_grid(req, plan, grid_z, surface, facts) else {
+        return Ok(None);
+    };
+    quoted(facts, "attention", work, launch).map(Some).map_err(AttentionPlanError::Legalize)
+}
+
 /// Predicted seconds of a prefill forward or backward launch of `plan` with explicit `grid_z = (q_heads, kv_heads)`.
 pub fn attention_plan_seconds_with_grid(
     req: &AttentionPlanRequest,
@@ -983,10 +1118,7 @@ pub fn attention_plan_seconds_with_grid(
     grid_z: (u32, u32),
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
-    let Some((work, launch)) = attention_launch_geometry_with_grid(req, plan, grid_z, facts) else {
-        return Ok(None);
-    };
-    quoted(facts, "attention", work, launch).map(Some).map_err(AttentionPlanError::Legalize)
+    attention_plan_seconds_with_surface(req, plan, grid_z, (false, false), facts)
 }
 
 /// Predicted seconds of a prefill forward or backward launch of `plan`, which `facts`' planner derived for `req`.
@@ -1005,22 +1137,23 @@ pub fn attention_plan_rank_key(
     plan: &AttentionLaunchPlan,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
-    attention_plan_rank_key_with_grid(req, plan, (1, 1), facts)
+    attention_plan_rank_key_with_grid(req, plan, (1, 1), (false, false), facts)
 }
 
 fn attention_plan_rank_key_with_grid(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
     grid_z: (u32, u32),
+    surface: (bool, bool),
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
-    let Some((work, launch)) = attention_launch_geometry_with_grid(req, plan, grid_z, facts) else {
+    let Some((work, launch)) = attention_launch_geometry_with_grid(req, plan, grid_z, surface, facts) else {
         return Ok(None);
     };
     ranked(facts, "attention", work, launch).map(Some).map_err(AttentionPlanError::Legalize)
 }
 
-type PrefillAttentionCacheKey = (AttentionPlanRequest, NvidiaTargetFacts, (u32, u32));
+type PrefillAttentionCacheKey = (AttentionPlanRequest, NvidiaTargetFacts, (u32, u32), (bool, bool));
 
 struct RankedAttentionTiles {
     own_err: Option<AttentionPlanError>,
@@ -1029,11 +1162,10 @@ struct RankedAttentionTiles {
     tiles: Vec<Option<TileTriple>>,
 }
 
-fn prefill_attention_rank_cache(
-) -> &'static Mutex<HashMap<PrefillAttentionCacheKey, Arc<RankedAttentionTiles>>> {
-    static CACHE: OnceLock<Mutex<HashMap<PrefillAttentionCacheKey, Arc<RankedAttentionTiles>>>> =
+fn prefill_attention_rank_cache() -> &'static RankCache<PrefillAttentionCacheKey, RankedAttentionTiles> {
+    static CACHE: OnceLock<RankCache<PrefillAttentionCacheKey, RankedAttentionTiles>> =
         OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    CACHE.get_or_init(|| RankCache::new(RANK_CACHE_CAPACITY))
 }
 
 /// Derives `req`'s launch plan and applies the same stage-cap (`stages.min(most_tiles)`) and
@@ -1097,12 +1229,13 @@ fn effective_attention_plan(
 fn rank_prefill_attention_tiles(
     req: AttentionPlanRequest,
     grid_z: (u32, u32),
+    surface: (bool, bool),
     facts: &NvidiaTargetFacts,
 ) -> Result<RankedAttentionTiles, AttentionPlanError> {
     let mut scored: Vec<(f64, Option<TileTriple>)> = Vec::new();
     let own_err = match effective_attention_plan(req, grid_z, *facts) {
         Ok(plan) => {
-            if let Some(key) = attention_plan_rank_key_with_grid(&req, &plan, grid_z, facts)? {
+            if let Some(key) = attention_plan_rank_key_with_grid(&req, &plan, grid_z, surface, facts)? {
                 scored.push((key, None));
                 None
             } else {
@@ -1130,7 +1263,7 @@ fn rank_prefill_attention_tiles(
         for block_kv in asked(req.requested_block_kv, &block_kvs) {
             let tile = AttentionPlanRequest { requested_block_q: block_q, requested_block_kv: block_kv, ..req };
             let Ok(plan) = effective_attention_plan(tile, grid_z, *facts) else { continue };
-            if let Some(key) = attention_plan_rank_key_with_grid(&tile, &plan, grid_z, facts)? {
+            if let Some(key) = attention_plan_rank_key_with_grid(&tile, &plan, grid_z, surface, facts)? {
                 scored.push((key, Some((plan.block_q, plan.block_kv, plan.stages))));
             }
         }
@@ -1141,14 +1274,12 @@ fn rank_prefill_attention_tiles(
 }
 
 /// `req` with the prefill forward or backward tile whose normalized plan has the lowest CM02 rank key among
-/// legal plans accepted by `effective_attention_plan` and `admit`. `grid_z = (q_heads, kv_heads)`
-/// scales head counts and launch programs when a caller maps heads onto grid Z (e.g. `Bshd`).
-/// What `req` states stays (with `stages` normalized to `min(stages, most_tiles)` and
-/// `values_in_key` swizzles matching `plan_attention_with_facts`), and ties keep the planner's own
-/// tile. Fatal `EmitError::Internal` defects from `admit` propagate immediately without masking.
-pub fn cheapest_attention_request_with_admit(
+/// legal plans accepted by `effective_attention_plan` and `admit`, carrying `(has_spans, has_dropout)` so
+/// Hopper `two_walk_wide` costing matches `bwd.rs`.
+pub fn cheapest_attention_request_with_surface_admit(
     req: AttentionPlanRequest,
     grid_z: (u32, u32),
+    surface: (bool, bool),
     facts: &NvidiaTargetFacts,
     mut admit: impl FnMut(&AttentionLaunchPlan) -> Result<(), EmitError<AttentionPlanError>>,
 ) -> Result<(AttentionPlanRequest, AttentionLaunchPlan), EmitError<AttentionPlanError>> {
@@ -1163,27 +1294,9 @@ pub fn cheapest_attention_request_with_admit(
         return Ok((req, plan));
     }
 
-    let cache_key: PrefillAttentionCacheKey = (req, *facts, norm_grid);
-    let cached = {
-        let guard = prefill_attention_rank_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.get(&cache_key).cloned()
-    };
-    let ranked = match cached {
-        Some(entry) => entry,
-        None => {
-            let computed = Arc::new(rank_prefill_attention_tiles(req, norm_grid, facts)?);
-            let mut guard = prefill_attention_rank_cache()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.len() >= 4096 {
-                guard.clear();
-            }
-            guard.insert(cache_key, Arc::clone(&computed));
-            computed
-        }
-    };
+    let cache_key: PrefillAttentionCacheKey = (req, *facts, norm_grid, surface);
+    let ranked = prefill_attention_rank_cache()
+        .get_or_try_insert_with(cache_key, || rank_prefill_attention_tiles(req, norm_grid, surface, facts))?;
 
     let mut own_admit_err: Option<AttentionPlanError> = None;
     for &tile in &ranked.tiles {
@@ -1211,6 +1324,18 @@ pub fn cheapest_attention_request_with_admit(
             .or(ranked.own_err)
             .unwrap_or(AttentionPlanError::TileUnsupportedOnFamily),
     ))
+}
+
+/// `req` with the prefill forward or backward tile whose normalized plan has the lowest CM02 rank key among
+/// legal plans accepted by `effective_attention_plan` and `admit`. `grid_z = (q_heads, kv_heads)`
+/// scales head counts and launch programs when a caller maps heads onto grid Z (e.g. `Bshd`).
+pub fn cheapest_attention_request_with_admit(
+    req: AttentionPlanRequest,
+    grid_z: (u32, u32),
+    facts: &NvidiaTargetFacts,
+    admit: impl FnMut(&AttentionLaunchPlan) -> Result<(), EmitError<AttentionPlanError>>,
+) -> Result<(AttentionPlanRequest, AttentionLaunchPlan), EmitError<AttentionPlanError>> {
+    cheapest_attention_request_with_surface_admit(req, grid_z, (false, false), facts, admit)
 }
 
 /// `req` with the prefill forward tile whose plan has the lowest rank key, of those the planner allows. What `req` states
@@ -1338,27 +1463,27 @@ impl RowPriceSpec {
     }
 }
 
-/// Resident CTAs per SM for a `rows` launch bounded by threads, shared memory, live registers,
-/// and the catalog SM block ceiling.
+/// Resident CTAs per SM for a `rows` launch bounded by threads, shared memory (including per-CTA
+/// hardware reservation), live registers, and the SM resident-block ceiling.
 fn rows_resident(
     facts: &NvidiaTargetFacts,
     threads: u32,
     smem_bytes: u32,
     live_regs: u32,
 ) -> Result<i64, IsaLegalityError> {
-    let target = priced_target(facts)?;
     let by_threads = i64::from(facts.resident_threads / threads.max(1));
-    let by_memory = facts.max_smem_bytes.checked_div(smem_bytes).map_or(i64::MAX, i64::from);
+    let cta_smem = u64::from(smem_bytes) + u64::from(facts.reserved_smem_per_cta);
+    let by_memory = if cta_smem > 0 {
+        (u64::from(facts.smem_per_sm) / cta_smem) as i64
+    } else {
+        i64::MAX
+    };
     let by_regs = if live_regs > 0 {
         i64::from(facts.block_registers / threads.max(1).saturating_mul(live_regs).max(1))
     } else {
         i64::MAX
     };
-    let by_blocks = target
-        .spec()
-        .architecture()
-        .multiprocessor
-        .map_or(i64::MAX, |mp| mp.resident_blocks.max(1));
+    let by_blocks = i64::from(facts.resident_blocks.max(1));
     Ok(by_threads.min(by_memory).min(by_regs).min(by_blocks).max(1))
 }
 
@@ -1493,15 +1618,11 @@ fn row_launch_work(
                 if matches!(spec.epilogue, RowNormEpilogue::RowQuantizeFp8E4M3) {
                     return Err(RowSpecError::InvalidBlockQuantConfig);
                 }
+                let bwd = derive_row_norm_bwd_plan(spec, opts, *facts)?;
+                let plan = bwd.launch;
                 let partial_rows = u32::from(spec.has_weight) + u32::from(spec.has_bias);
-                let plan = derive_row_launch_plan(
-                    ReductionIoDType::F32,
-                    spec.row_width_hint,
-                    partial_rows,
-                    is_gated,
-                    base.threads_per_block,
-                    *facts,
-                )?;
+                let wpr_fast = bwd.warp_per_row && cols == spec.row_width_hint;
+                let wpr_multi = bwd.wpr_multi_elems.is_some();
                 let programs = if partial_rows > 0 {
                     if let Some(ctas) = fixed_ctas.filter(|&c| c > 0) {
                         i64::from(ctas)
@@ -1524,11 +1645,36 @@ fn row_launch_work(
                         0.0
                     };
                 let partial_f = f64::from(partial_rows);
-                let (partial_gmem, partial_smem) = match plan.cache_tier {
-                    RowCacheTier::SmemStaged { .. } if partial_rows > 0 => {
-                        ((programs as f64) * partial_f * c * 4.0, r * partial_f * c * 8.0)
+                let io_vlen = 16 / spec.io_dtype.element_bytes();
+                let single_reg = !is_stats_only
+                    && !opts.has_epilogue_hook
+                    && !opts.has_cotangent_hook
+                    && (wpr_fast || (!wpr_multi && cols <= plan.threads_per_block * io_vlen));
+                let (partial_gmem, partial_smem) = if wpr_fast {
+                    // One-shot warp-to-CTA flush: `W` warp stores + `W - 1` loads by warp 0.
+                    let flush_smem = if plan.warps_per_block > 1 {
+                        (programs as f64) * partial_f * f64::from(2 * plan.warps_per_block - 1) * c * 4.0
+                    } else {
+                        0.0
+                    };
+                    ((programs as f64) * partial_f * c * 4.0, flush_smem)
+                } else if wpr_multi {
+                    if cols <= spec.row_width_hint {
+                        // Dynamic narrow width (`cols < hint`): per-warp SMEM zero-init + per-row RMW + warp-0 flush reads.
+                        let smem_init_and_flush =
+                            (programs as f64) * partial_f * f64::from(2 * plan.warps_per_block) * c * 4.0;
+                        ((programs as f64) * partial_f * c * 4.0, r * partial_f * c * 8.0 + smem_init_and_flush)
+                    } else {
+                        // Dynamic wide width (`cols > hint`): warp-0 GMEM zero-init + per-row GMEM RMW.
+                        (((programs as f64) * 4.0 + r * 8.0) * partial_f * c, 0.0)
                     }
-                    _ => (r * partial_f * c * 8.0, 0.0),
+                } else {
+                    match plan.cache_tier {
+                        RowCacheTier::SmemStaged { .. } if partial_rows > 0 => {
+                            ((programs as f64) * partial_f * c * 4.0, r * partial_f * c * 8.0)
+                        }
+                        _ => (r * partial_f * c * 8.0, 0.0),
+                    }
                 };
                 let writes = elems * elem
                     + if is_gated { elems * g_elem } else { 0.0 }
@@ -1536,7 +1682,7 @@ fn row_launch_work(
                     + partial_gmem;
                 let device_bytes = reads + writes;
                 let l2_bytes = device_bytes
-                    + if is_stats_only {
+                    + if is_stats_only || single_reg {
                         0.0
                     } else {
                         elems * (elem + y_elem)
@@ -1548,23 +1694,39 @@ fn row_launch_work(
                     + f64::from(u8::from(!is_stats_only && y_elem < 4.0)) * 2.0
                     + f64::from(u8::from(is_gated && g_elem < 4.0)) * 2.0
                     + f64::from(u8::from(spec.has_weight && w_elem < 4.0));
+                let (reduce_smem, shuffles, whole_reductions) = if wpr_fast || wpr_multi {
+                    let cta_flushes = if plan.warps_per_block > 1 {
+                        programs as f64
+                    } else {
+                        0.0
+                    };
+                    (0.0, r * 32.0 * 5.0 * passes, cta_flushes)
+                } else {
+                    (
+                        warp_reduce_smem(r, plan.warps_per_block, passes),
+                        warp_reduce_shuffles(r, plan.threads_per_block, passes),
+                        r * passes,
+                    )
+                };
                 let work = Work {
                     device_bytes,
                     l2_bytes,
-                    shared_bytes: warp_reduce_smem(r, plan.warps_per_block, passes) + partial_smem,
+                    shared_bytes: reduce_smem + partial_smem,
                     operations: elems * (if is_ln { 12.0 } else { 8.0 } + if is_gated { 8.0 } else { 0.0 }),
                     exponentials: if is_gated { 2.0 * elems } else { 0.0 },
                     conversions: elems * narrow_terms,
-                    shuffles: warp_reduce_shuffles(r, plan.threads_per_block, passes),
-                    whole_reductions: r * passes,
+                    shuffles,
+                    whole_reductions,
                     kernels: 1.0,
                     ..Work::default()
                 };
-                let io_vlen = 16 / spec.io_dtype.element_bytes();
-                let single_reg = !is_stats_only
-                    && !opts.has_epilogue_hook
-                    && cols <= plan.threads_per_block * io_vlen;
-                let live_regs = if single_reg { 4 * io_vlen + 32 } else { 56 };
+                let live_regs = if wpr_fast {
+                    4 * (spec.row_width_hint / 32) + if is_gated { 64 } else { 48 }
+                } else if single_reg {
+                    4 * io_vlen + 32
+                } else {
+                    56
+                };
                 Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, live_regs))
             }
         }
@@ -1728,20 +1890,20 @@ fn row_launch_work(
             let elem = f64::from(spec.io_dtype.element_bytes());
             let hh = f64::from(spec.dim) * f64::from(spec.dim);
             let mat_elems = r * hh;
-            let recompute_rounds = if !spec.backward || spec.iters <= 1 {
+            let recompute_rounds = if !spec.backward {
                 0u64
             } else {
-                let rounds = u64::from(spec.iters - 1);
-                let stride = u64::from(plan.checkpoint_every.max(1));
-                let kept = u64::from(plan.kept_checkpoints);
-                (0..rounds).map(|t| if kept == 0 { t } else { t % stride }).sum()
+                sinkhorn_replay_rounds(spec.iters, plan.kept_checkpoints, plan.checkpoint_every)
             };
             let fwd_rounds = f64::from(spec.iters) + (recompute_rounds as f64);
             let bwd_rounds = if spec.backward { f64::from(spec.iters) } else { 0.0 };
             let device_bytes = mat_elems * elem * if spec.backward { 3.0 } else { 2.0 };
             let shared_bytes = if plan.working_in_regs {
-                if spec.backward {
-                    mat_elems * 4.0 * 2.0 * f64::from(plan.kept_checkpoints)
+                // `pointwise.rs` saves `kept_checkpoints` snapshots in the forward pass and reloads
+                // one snapshot per backward round (`iters - 1`), zero when `kept == 0`.
+                if spec.backward && plan.kept_checkpoints > 0 && spec.iters > 1 {
+                    let transfers = u64::from(plan.kept_checkpoints) + u64::from(spec.iters - 1);
+                    mat_elems * 4.0 * (transfers as f64)
                 } else {
                     0.0
                 }
@@ -2257,6 +2419,31 @@ fn row_candidate_warps(
             [1u32, 2, 4, 8]
                 .into_iter()
                 .filter(|&w| w <= max_warps && (w == 1 || rows >= w))
+                .collect()
+        }
+        RowPriceSpec::RowNorm { spec: rn, backward: true, fixed_ctas, opts }
+            if cols == rn.row_width_hint
+                && derive_row_norm_bwd_plan(
+                    RowNormSpec { threads_per_block: 64, ..rn },
+                    opts,
+                    *facts,
+                )
+                .is_ok_and(|p| p.wpr_multi_elems.is_some()) =>
+        {
+            let ctas = fixed_ctas.unwrap_or(1).max(1);
+            [1u32, 2, 4, 8]
+                .into_iter()
+                .filter(|&w| {
+                    w <= max_warps
+                        && (w == 1
+                            || (u64::from(rows) >= u64::from(ctas).saturating_mul(u64::from(w))
+                                && derive_row_norm_bwd_plan(
+                                    RowNormSpec { threads_per_block: w * 32, ..rn },
+                                    opts,
+                                    *facts,
+                                )
+                                .is_ok_and(|p| p.wpr_multi_elems.is_some())))
+                })
                 .collect()
         }
         RowPriceSpec::RowNorm { spec: rn, .. } => {
@@ -3514,6 +3701,52 @@ mod tests {
         let best_sink = cheapest_row_spec(sink, 1024, 64, &tight).unwrap();
         assert!(row_plan_seconds(best_sink, 1024, 64, &tight).unwrap().is_finite());
 
+        // Shared O(1) `sinkhorn_replay_rounds` matches exact round-by-round replay sums and
+        // register-resident backward prices `kept + (iters - 1)` SMEM matrix transfers (e.g. 7 + 19 = 26).
+        for &(iters, kept, stride) in &[
+            (1u32, 0u32, 1u32),
+            (20, 0, 19),
+            (20, 1, 19),
+            (20, 7, 3),
+            (20, 10, 2),
+            (20, 19, 1),
+            (13, 3, 5),
+        ] {
+            let expected: u64 = if iters <= 1 {
+                0
+            } else {
+                let s = u64::from(stride.max(1));
+                (0..u64::from(iters - 1))
+                    .map(|t| if kept == 0 { t } else { t % s })
+                    .sum()
+            };
+            assert_eq!(sinkhorn_replay_rounds(iters, kept, stride), expected);
+        }
+        let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let sink_h4_spec = SinkhornSpec {
+            target_sm: TargetSm::Sm100a,
+            io_dtype: ReductionIoDType::F32,
+            dim: 4,
+            iters: 20,
+            backward: true,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 128,
+        };
+        let sink_h4_plan = validate_sinkhorn_spec(sink_h4_spec, b200).unwrap();
+        assert!(sink_h4_plan.working_in_regs && sink_h4_plan.kept_checkpoints == 7);
+        let (w_h4, ..) =
+            row_launch_work(RowPriceSpec::Sinkhorn(sink_h4_spec), 1024, 16, &b200).unwrap();
+        assert_eq!(w_h4.shared_bytes, 1024.0 * 16.0 * 4.0 * f64::from(7 + 19));
+        // B200 with a 64 KiB opt-in per-block cap still has 228 KiB/SM: a 56 KiB CTA fits 3 CTAs/SM.
+        let mut b200_opt64 = b200;
+        b200_opt64.max_smem_bytes = 65_536;
+        let opt64_plan = validate_sinkhorn_spec(sink_h4_spec, b200_opt64).unwrap();
+        assert!(opt64_plan.smem_bytes <= 65_536);
+        let (_, _, opt64_threads, opt64_smem, opt64_regs) =
+            row_launch_work(RowPriceSpec::Sinkhorn(sink_h4_spec), 1024, 16, &b200_opt64).unwrap();
+        assert_eq!(rows_resident(&b200_opt64, opt64_threads, opt64_smem, opt64_regs).unwrap(), 3);
+
         // Narrow head-dim gated RMSNorm (H100 [133120, 128] BF16) must use zero-SMEM multi-row
         // warp-per-row (<= 256 threads, NEVER 1024 threads with 1008 idle lanes), and narrow
         // backward must cap to 1 active warp (32 threads).
@@ -3549,15 +3782,80 @@ mod tests {
             RowPriceSpec::RowNorm {
                 spec: narrow_gated,
                 backward: true,
-                fixed_ctas: None,
+                fixed_ctas: Some(528),
                 opts: RowNormPriceOpts::default(),
             },
-            133_120,
+            32_768,
             128,
             &h100,
         )
         .unwrap();
-        assert_eq!(bwd_narrow.requested_threads(), 32);
+        let bwd_threads = bwd_narrow.requested_threads();
+        assert!(
+            (64..=256).contains(&bwd_threads),
+            "narrow 128-col gated RMSNorm bwd on 528 CTAs must pick multi-warp wpr (2..8 warps/CTA), got {bwd_threads}"
+        );
+    }
+
+    #[test]
+    fn rank_cache_evicts_incrementally_and_deduplicates_concurrent_misses() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Incremental clock eviction retains hot keys instead of flushing the entire cache.
+        let cache: RankCache<u32, u32> = RankCache::new(3);
+        let calls = AtomicUsize::new(0);
+        for k in 0..3 {
+            let v = cache
+                .get_or_try_insert_with(k, || -> Result<u32, ()> {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(k * 10)
+                })
+                .unwrap();
+            assert_eq!(*v, k * 10);
+        }
+        // Touch key 0 so it stays hot across eviction; insert key 3 to evict only one cold slot.
+        assert_eq!(*cache.get_or_try_insert_with(0, || -> Result<u32, ()> { panic!("should hit") }).unwrap(), 0);
+        assert_eq!(
+            *cache
+                .get_or_try_insert_with(3, || -> Result<u32, ()> {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(30)
+                })
+                .unwrap(),
+            30
+        );
+        assert_eq!(*cache.get_or_try_insert_with(0, || -> Result<u32, ()> { panic!("hot key 0 evicted") }).unwrap(), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        // 2. Concurrent misses for the same key run `compute` once and share the result.
+        let shared = Arc::new(RankCache::<u32, u32>::new(8));
+        let start = Arc::new(Barrier::new(4));
+        let compute_calls = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let c = Arc::clone(&shared);
+                let b = Arc::clone(&start);
+                let n = Arc::clone(&compute_calls);
+                std::thread::spawn(move || {
+                    b.wait();
+                    c.get_or_try_insert_with(7, || -> Result<u32, ()> {
+                        n.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        Ok(77)
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(*h.join().unwrap(), 77);
+        }
+        assert_eq!(compute_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Error releases `in_flight` cleanly so a subsequent caller succeeds.
+        assert!(shared.get_or_try_insert_with(9, || Err::<u32, &'static str>("transient")).is_err());
+        assert_eq!(*shared.get_or_try_insert_with(9, || Ok::<u32, ()>(99)).unwrap(), 99);
     }
 
     #[test]
@@ -3616,6 +3914,38 @@ mod tests {
         assert_eq!(h100_plan.block_q, 64);
         assert!(matches!(h100_plan.block_kv, 64 | 128));
         assert!(attention_plan_seconds(&h100_chosen, &h100_plan, &sm90).unwrap().is_some());
+
+        // Hopper wide-head (`D=Dv=256`, 64x64) two-walk pricing agrees with `bwd::hopper_bwd_two_walk_wide`:
+        // spans+dropout triggers two sequential walks (`2x S`, `2x` chain barriers/copies), strictly raising
+        // work, analytic seconds, and the CM02 quote over bare `(false, false)`.
+        let wide_h100 = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillBackward,
+            head_dim: 256,
+            value_dim: 256,
+            requested_block_q: 64,
+            requested_block_kv: 64,
+            ..base
+        };
+        let wide_plan = derive_attention_plan(wide_h100, sm90).unwrap();
+        let (w_bare, g_bare) =
+            attention_launch_geometry_with_grid(&wide_h100, &wide_plan, (1, 1), (false, false), &sm90).unwrap();
+        let (w_both, g_both) =
+            attention_launch_geometry_with_grid(&wide_h100, &wide_plan, (1, 1), (true, true), &sm90).unwrap();
+        assert!(w_both.flops > w_bare.flops && w_both.operations > w_bare.operations);
+        assert_eq!(w_both.exponentials, 2.0 * w_bare.exponentials);
+        assert!(w_both.l2_bytes > w_bare.l2_bytes);
+        assert_eq!(w_both.chains[0].barriers, 2.0 * w_bare.chains[0].barriers);
+        let target_sm90 = priced_target(&sm90).unwrap();
+        let a_bare = launch_seconds(&w_bare, g_bare.0, &target_sm90, g_bare.1, f64::from(g_bare.2) / 32.0, None);
+        let a_both = launch_seconds(&w_both, g_both.0, &target_sm90, g_both.1, f64::from(g_both.2) / 32.0, None);
+        assert!(a_both > a_bare, "Hopper two_walk_wide analytic seconds must exceed single-walk ({a_both} vs {a_bare})");
+        let t_bare = attention_plan_seconds_with_surface(&wide_h100, &wide_plan, (1, 1), (false, false), &sm90)
+            .unwrap()
+            .unwrap();
+        let t_both = attention_plan_seconds_with_surface(&wide_h100, &wide_plan, (1, 1), (true, true), &sm90)
+            .unwrap()
+            .unwrap();
+        assert!(t_both != t_bare && t_both > 0.0 && t_bare > 0.0);
 
         // Blackwell backward ranks 128x128 / 128x64 / 64x128 tiles.
         let b200_bwd = AttentionPlanRequest { kind: AttentionScheduleKind::PrefillBackward, ..base };
@@ -3695,8 +4025,8 @@ mod tests {
                     "BHSD vs BSHD plan mismatch for {:?} {mask:?} {makes:?}",
                     facts.target_sm
                 );
-                let k_bhsd = attention_plan_rank_key_with_grid(&bhsd, &p_bhsd, (1, 1), &facts).unwrap().unwrap();
-                let k_bshd = attention_plan_rank_key_with_grid(&bshd, &p_bshd, (32, 8), &facts).unwrap().unwrap();
+                let k_bhsd = attention_plan_rank_key_with_grid(&bhsd, &p_bhsd, (1, 1), (false, false), &facts).unwrap().unwrap();
+                let k_bshd = attention_plan_rank_key_with_grid(&bshd, &p_bshd, (32, 8), (false, false), &facts).unwrap().unwrap();
                 assert_eq!(
                     k_bhsd.to_bits(),
                     k_bshd.to_bits(),

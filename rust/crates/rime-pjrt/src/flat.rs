@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::Error;
-use crate::number::Number;
-use crate::program::{Binary, Body, Compare, Composite, Function, Literal, Node, Op, Program, Shape, Value};
+use crate::number::{Class, Element, Number};
+use crate::program::{Binary, Body, Compare, Composite, Function, Literal, Node, Op, Program, Shape, Unary, Value};
 
 /// `program` in that form.
 pub(crate) fn flat(program: &Program) -> Result<Program, Error> {
@@ -100,8 +100,22 @@ impl Writer<'_> {
     fn write(&mut self, these: &[Node], nodes: &mut Vec<Node>) {
         let from = self.from;
         for node in these {
-            let operands = self.named(&node.operands);
+            let mut operands = self.named(&node.operands);
+            if matches!(node.op, Op::Same) || matches!(&node.op, Op::Exchange(what) if what.identity()) {
+                self.names.extend(node.results.iter().copied().zip(operands));
+                continue;
+            }
             let op = match &node.op {
+                Op::Unary(part @ (Unary::Real | Unary::Imag))
+                    if from.values[node.operands[0]].element.class() == Class::Float =>
+                {
+                    if *part == Unary::Real {
+                        self.names.insert(node.results[0], operands[0]);
+                        continue;
+                    }
+                    operands.clear();
+                    splat(from.values[node.results[0]].element, 0)
+                }
                 Op::Call { function } => {
                     let body = &from.bodies[from.functions[*function].body];
                     self.names.extend(body.args.iter().copied().zip(operands));
@@ -110,9 +124,22 @@ impl Writer<'_> {
                     self.names.extend(node.results.iter().copied().zip(results));
                     continue;
                 }
-                Op::Same => {
-                    self.names.extend(node.results.iter().copied().zip(operands));
-                    continue;
+                Op::Gather(gather) => {
+                    let (source, target) = (&from.values[node.operands[0]], &from.values[node.results[0]]);
+                    if let Some(dims) = crate::simplify::projection(gather, source, target) {
+                        operands.truncate(1);
+                        if dims.iter().copied().eq(0..target.dims.len()) {
+                            Op::Reshape
+                        } else {
+                            if dims.len() != source.dims.len() {
+                                let shape = Shape { element: source.element, dims: dims.iter().map(|&d| target.dims[d]).collect() };
+                                let reduced = value(self.to, shape);
+                                nodes.push(Node { op: Op::Reshape, operands, results: vec![reduced], ..Node::default() });
+                                operands = vec![reduced];
+                            }
+                            Op::Broadcast { dims }
+                        }
+                    } else { node.op.clone() }
                 }
                 Op::Composite(composite) => {
                     let function = &from.functions[composite.function];
@@ -215,7 +242,9 @@ pub(crate) fn steady(turn: &Body, counter: usize) -> Vec<Value> {
     let mut steady = HashSet::from([turn.args[counter]]);
     let mut found = Vec::new();
     for node in &turn.nodes {
-        if node.operands.iter().chain(&node.captures).all(|of| !inside.contains(of) || steady.contains(of)) {
+        if !matches!(node.op, Op::Barrier | Op::After | Op::Send { .. } | Op::Recv { .. })
+            && node.operands.iter().chain(&node.captures).all(|of| !inside.contains(of) || steady.contains(of))
+        {
             steady.extend(&node.results);
             found.extend(&node.results);
         }
@@ -242,16 +271,20 @@ pub(crate) fn value(program: &mut Program, shape: Shape) -> Value {
     program.values.len() - 1
 }
 
+fn splat(element: Element, val: i64) -> Op {
+    let mut bytes = vec![0; element.bytes()];
+    Number::Int(val).write(element, &mut bytes);
+    Op::Constant(Literal { bytes, splat: true })
+}
+
 /// A scalar of the type of `like` that is `val`, and the node that makes it.
 pub(crate) fn constant(program: &mut Program, like: Value, val: i128) -> (Value, Node) {
     let element = program.values[like].element;
-    let mut bytes = vec![0; element.bytes()];
-    Number::Int(val as i64).write(element, &mut bytes);
     let at = value(program, Shape { element, dims: Vec::new() });
-    (at, Node { op: Op::Constant(Literal { bytes, splat: true }), results: vec![at], ..Node::default() })
+    (at, Node { op: splat(element, val as i64), results: vec![at], ..Node::default() })
 }
 
-/// The turns of a loop that counts up to a limit, where both ends and the step are known: `inits` is what its state
+/// The turns of a loop that counts to a limit, where both ends and the step are known: `inits` is what its state
 /// starts as, and `fixed` are the integers that are known.
 pub(crate) fn turns(
     program: &Program,
@@ -285,23 +318,39 @@ pub(crate) fn counted(
     let made = |body: &Body, value: Value| body.nodes.iter().find(|node| node.results.contains(&value)).cloned();
     let (condition, body) = (&program.bodies[condition], &program.bodies[body]);
     let test = made(condition, *condition.results.first()?)?;
-    let (Op::Compare(Compare::Lt), [counter, limit]) = (&test.op, &test.operands[..]) else {
+    let (Op::Compare(direction), [a, b]) = (&test.op, &test.operands[..]) else {
         return None;
     };
+    let (counter, limit) = if fixed.contains_key(b) { (a, b) } else { (b, a) };
     let nth = condition.args.iter().position(|arg| arg == counter)?;
+    let ascending = matches!(direction, Compare::Lt | Compare::Le) == (counter == a);
     let (first, limit) = (*fixed.get(&inits[nth])?, *fixed.get(limit)?);
     let next = made(body, body.results[nth])?;
     let step = match (&next.op, &next.operands[..]) {
         (Op::Binary(Binary::Add), [counter, step]) if *counter == body.args[nth] => *fixed.get(step)?,
         (Op::Binary(Binary::Add), [step, counter]) if *counter == body.args[nth] => *fixed.get(step)?,
+        (Op::Binary(Binary::Subtract), [counter, step]) if *counter == body.args[nth] => -*fixed.get(step)?,
         _ => return None,
     };
-    if first >= limit {
-        return Some(Counted { nth, first, step, turns: 0 });
-    }
-    // The last count is to be one that the type has, or it would start over.
-    let count = if step > 0 { (limit - first + step - 1) / step } else { return None };
-    let most = program.values[inits[nth]].element.most()?;
-    let turns = u32::try_from(count).ok().filter(|_| first + count * step <= most)?;
+    let count = match direction {
+        Compare::Eq if first != limit => 0,
+        Compare::Eq if step != 0 => 1,
+        Compare::Eq => return None,
+        Compare::Ne if first == limit => 0,
+        Compare::Ne if step != 0 && (limit - first) % step == 0 => (limit - first) / step,
+        Compare::Ne => return None,
+        Compare::Lt | Compare::Le | Compare::Gt | Compare::Ge => {
+            let inclusive = i128::from(matches!(direction, Compare::Le | Compare::Ge));
+            let distance = if ascending { limit - first } else { first - limit } + inclusive;
+            let stride = if ascending { step } else { -step };
+            if distance <= 0 { 0 } else if stride > 0 { (distance + stride - 1) / stride } else { return None }
+        }
+    };
+    let turns = u32::try_from(count).ok()?;
+    // A wrapping induction variable can cross the bound without stopping.
+    let ty = program.values[inits[nth]].element;
+    let most = ty.most()?;
+    let least = if ty.is_signed() { -most - 1 } else { 0 };
+    if !(least..=most).contains(&(first + count * step)) { return None; }
     Some(Counted { nth, first, step, turns })
 }

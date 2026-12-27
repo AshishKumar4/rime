@@ -465,7 +465,7 @@ impl Writer<'_> {
         }
         let count = what.groups.first().map_or(1, |group| group.len() as u64);
         // A device alone gets what it gives, unless a permutation says that it gets nothing.
-        if count == 1 && !matches!(what.kind, Kind::Permute(_)) {
+        if what.identity() {
             self.same.extend(results.into_iter().zip(operands.iter().copied()));
             return;
         }

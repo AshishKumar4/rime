@@ -404,13 +404,23 @@ fn copies_to_the_host_go_on_the_stream_and_wait_for_nothing() {
     let gpu = Gpu::open(0).unwrap();
     let (mut stream, handle) = driver.stream(&gpu);
     let values: Vec<f32> = (0..16).map(|nth| nth as f32).collect();
+    let staging = gpu.staging(16).unwrap();
+    driver.journal();
+    driver.seen.clear();
     let tensor = gpu.from_host(&mut stream, BufferDType::F32, &[16], &values).unwrap();
     let copy = gpu.uninitialized(&mut stream, BufferDType::F32, &[16]).unwrap();
-    let staging = gpu.staging(16).unwrap();
     driver.hold(handle);
     tensor.copy_into(&mut stream, &copy).unwrap();
+    let consumer = gpu.context().new_stream().unwrap();
+    let ready = stream.mark().unwrap();
+    // SAFETY: the consumer belongs to this context and outlives the wait.
+    unsafe { ready.wait_on(consumer.cu_stream()) }.unwrap();
+    drop(ready);
+    // SAFETY: the stream is live. Waiting must leave its producer pending.
+    assert_eq!(unsafe { sys::cuStreamQuery(consumer.cu_stream()) }, sys::cudaError_enum_CUDA_ERROR_NOT_READY);
     staging.copy_from(&mut stream, &copy, 8, 16).unwrap();
     driver.finish(handle);
+    consumer.synchronize().unwrap();
     stream.synchronize().unwrap();
     // SAFETY: the stream is past the copy.
     let bytes = unsafe { staging.bytes(16) };
@@ -419,8 +429,6 @@ fn copies_to_the_host_go_on_the_stream_and_wait_for_nothing() {
     assert!(staging.copy_from(&mut stream, &copy, 60, 8).is_err());
     // Increasing payloads that fit the same pinned allocation must not
     // accumulate a new buffer for every slightly larger set of weights.
-    driver.journal();
-    driver.seen.clear();
     let expected: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     for bytes in 33..=64 {
         let staging = gpu.transfer_staging(bytes).unwrap();
@@ -444,11 +452,14 @@ fn copies_to_the_host_go_on_the_stream_and_wait_for_nothing() {
     driver.hold(handle);
     source.write(&mut stream, &values).unwrap();
     let pulled = remote.from_peer(&mut dest, &mut stream, &source, false).unwrap();
+    // The first upload reuses the download's lease. The direct peer
+    // handoff needs no further staging, even with that lease still busy.
+    assert!(!driver.journal().iter().any(|line| line.starts_with("pin ")));
     source.write(&mut stream, &[-1.0f32; 16]).unwrap();
     driver.finish(handle);
     stream.synchronize().unwrap();
     assert_eq!(pulled.to_host::<f32>(&mut dest).unwrap(), values);
-    assert!(!driver.journal().iter().any(|line| line.starts_with("pin ")));
+    assert_eq!(driver.journal().iter().filter(|line| line.starts_with("pin ")).count(), 1);
     driver.assert_no_misuse();
 }
 
@@ -1005,23 +1016,21 @@ impl Drop for Owner {
     }
 }
 
-/// Waits for what a test expects of another thread. `what` is how it failed.
-/// Waits until a tensor of `bytes` on `stream` has the memory at `at`, which a tensor of as many let go of: of the
-/// next few tensors of that size, held together so that each has other memory than those before it, one has it. The
-/// one that has it is let go of last, for the next tensor of its size to have.
+/// Wait for retirement without recycling the same probes. If retirement
+/// happens between a batch's last allocation and its drop, a LIFO pool
+/// would otherwise put that entire batch back above the wanted address.
 fn had_again(gpu: &Gpu, stream: &mut Stream, bytes: usize, at: u64) {
-    const FEW: usize = 16;
+    let mut held = Vec::new();
     wait_until("its memory is another tensor's", || {
-        let mut held = Vec::with_capacity(FEW);
-        for _ in 0..FEW {
-            let tensor = gpu.uninitialized(stream, BufferDType::U8, &[bytes as u64]).unwrap();
-            if address(&tensor) == at {
-                drop(held);
-                return true;
-            }
+        let tensor = gpu.uninitialized(stream, BufferDType::U8, &[bytes as u64]).unwrap();
+        if address(&tensor) == at {
+            // Return the wanted address last, for the next allocation.
+            held.clear();
+            true
+        } else {
             held.push(tensor);
+            false
         }
-        false
     });
 }
 
@@ -1030,6 +1039,7 @@ fn other_than(gpu: &Gpu, stream: &mut Stream, bytes: usize, at: u64) -> bool {
     address(&gpu.uninitialized(stream, BufferDType::U8, &[bytes as u64]).unwrap()) != at
 }
 
+/// Waits for what a test expects of another thread. `what` is how it failed.
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
@@ -1413,6 +1423,20 @@ fn arguments_and_views_are_refused_where_they_cannot_be() {
     assert!(matches!(flags.ready(&[&odd]), Err(RuntimeError::Misaligned { .. })));
     stream.replay_with(&mut flags, &[&aligned], None).unwrap();
     assert_eq!(aligned.to_host::<u8>(&mut stream).unwrap(), [0; 4]);
+    let mut send = Step::new();
+    let index = send.argument(BufferDType::U8, &[4]).unwrap();
+    let result = send.workspace(BufferDType::U8, &[4]).unwrap();
+    let rows = send.tensor(&bytes);
+    let ragged = rime_runtime::Ragged {
+        operand: rows, output: index, result, row_bytes: 1, offsets: [index; 3],
+        indices: [rime_runtime::Index { bytes: 4, signed: false }; 3],
+    };
+    send.ragged_all_to_all(None, ragged).unwrap();
+    let mut send = gpu.compile(&mut stream, send).unwrap();
+    assert!(matches!(send.ready(&[&odd]), Err(RuntimeError::Misaligned { .. })));
+    send.ready(&[&aligned]).unwrap();
+    assert!(matches!(send.ready(&[&odd]), Err(RuntimeError::Misaligned { .. })));
+    send.ready(&[&aligned]).unwrap();
     let odd = step.tensor(&odd);
     assert!(matches!(
         step.view(odd, BufferDType::U32, &[1]),

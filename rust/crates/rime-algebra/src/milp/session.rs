@@ -9,8 +9,9 @@ use rime_facts::work::{Work, step_latency};
 
 use crate::engine::AlgebraError;
 use crate::extract::{
-    ExactCost, ExactExtraction, ExtractGraph, ExtractionResult, FEASIBLE_SLACK, SparseMilpBase,
-    certify_optimal_choice, cmp_sums, exactly, extract_exact_dag_monotone_slice,
+    CertOutcome, ExactCost, ExactExtraction, ExtractGraph, ExtractionResult, FEASIBLE_SLACK,
+    SparseMilpBase, certify_optimal_choice_outcome, cmp_sums, exactly,
+    extract_exact_dag_monotone_slice,
 };
 use crate::milp::{MilpOracle, MilpProblem};
 use crate::pricing::{
@@ -811,8 +812,11 @@ impl MilpSession {
             return Ok(false);
         }
         // 2. Exact `O(1)` nonnegative floor, Lean-verified LP-dual `BranchCert`, or residual B&B.
-        const CERT_NODE_BUDGET: usize = 512;
-        const VERIFY_STEP_BUDGET: usize = 4_096;
+        // Scale verification budgets with graph size rather than imposing a fixed 512-node cap,
+        // and short-circuit immediately if a strictly cheaper feasible DAG is discovered.
+        let n_nodes = self.extract_graph.nodes().len();
+        let cert_node_budget = n_nodes.saturating_mul(32).max(512);
+        let verify_step_budget = n_nodes.saturating_mul(256).max(4_096);
         // Every level's value exactly zero (`cmp_sums`: an unpayable `+inf` level is not).
         let zero = ExactSum::new();
         let all_zero = returned_cost
@@ -824,21 +828,25 @@ impl MilpSession {
             if evaluator.can_prune() && all_zero {
                 return Ok(true);
             }
-            // Prefer Lean-verified `validate::optimal::check_optimal` via LP duals (no node cap!).
+            // Prefer Lean-verified `validate::optimal::check_optimal` via LP duals.
             if oracle.is_some()
                 && evaluator.can_prune()
                 && let Some((gadget_p, gadget_obj, inc_choice)) =
                     self.build_region_cert_gadget(spec, returned_choices, returned_cost)
-                && certify_optimal_choice(
+            {
+                match certify_optimal_choice_outcome(
                     &gadget_p,
                     &gadget_obj,
                     &inc_choice,
                     oracle,
-                    CERT_NODE_BUDGET,
-                )
-                .is_some()
-            {
-                return Ok(true);
+                    cert_node_budget,
+                ) {
+                    CertOutcome::Certified(_) => return Ok(true),
+                    // A gadget `Suboptimal` outcome can arise solely because `raw_work_milp_level`
+                    // rounds alternative costs down below an exact canonical tie; fall through to
+                    // exact canonical B&B for all non-certified gadget outcomes.
+                    CertOutcome::Suboptimal | CertOutcome::Incomplete | CertOutcome::Invalid => {}
+                }
             }
             let mut chosen_nodes: Vec<usize> = returned_choices.values().copied().collect();
             chosen_nodes.sort_unstable();
@@ -853,7 +861,7 @@ impl MilpSession {
             let solved = extract_exact_dag_monotone_slice(
                 &self.extract_graph,
                 self.root_class,
-                VERIFY_STEP_BUDGET,
+                verify_step_budget,
                 can_prune,
                 seed,
                 |_chosen, nodes, len, out| evaluator.eval_into(&nodes[..len], out),
@@ -889,7 +897,7 @@ impl MilpSession {
             let solved = extract_exact_dag_monotone_slice(
                 &self.extract_graph,
                 self.root_class,
-                VERIFY_STEP_BUDGET,
+                verify_step_budget,
                 can_prune,
                 seed,
                 |chosen_by_cls, nodes, len, out| {
@@ -3175,4 +3183,145 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tied_nonzero_alternatives_certify_through_canonical_fallback_with_oracle() {
+        use crate::extract::build_milp_base;
+        use crate::milp::{LpDualProposal, MilpError, MilpOptionValue, MilpProposal, MilpSolverIdentity};
+        use rime_facts::catalog::target_by_generation;
+        use rime_facts::work::PricedTarget;
+
+        struct NoLpOracle;
+        impl MilpOracle for NoLpOracle {
+            fn identity(&self, _: &[(String, MilpOptionValue)]) -> Result<MilpSolverIdentity, MilpError> {
+                Ok(MilpSolverIdentity {
+                    solver_name: "no-lp",
+                    major: 1,
+                    minor: 0,
+                    patch: 0,
+                    options: Vec::new(),
+                    defaults: Vec::new(),
+                    feasible_slack: 0.0,
+                    checker_version: 1,
+                })
+            }
+            fn solve(&self, _: &MilpProblem, _: &[(String, MilpOptionValue)]) -> Result<MilpProposal, MilpError> {
+                Err(MilpError::SolverFailure("unused".into()))
+            }
+            fn solve_lp(
+                &self,
+                _: &MilpProblem,
+                _: &[(String, MilpOptionValue)],
+            ) -> Result<Option<LpDualProposal>, MilpError> {
+                Ok(None)
+            }
+        }
+
+        let target = PricedTarget::new(target_by_generation("sm90").unwrap()).unwrap();
+        let spec = RegionPriceSpec {
+            target,
+            schedule: PriceSchedule::Fused,
+            stable: false,
+            forbid_derivation_markers: false,
+            forms_table: rime_facts::op_work::FormsTable::None,
+            leaves: BTreeMap::from([(
+                0,
+                crate::pricing::LeafPriceInfo {
+                    shape: vec![4],
+                    dtype: "float32".into(),
+                    itemsize_override: None,
+                    outside_work: None,
+                },
+            )]),
+            params: Vec::new(),
+            literals: None,
+            expected_roots: None,
+            states: Vec::new(),
+            allowed_state_sides: None,
+            rescaled_ops: Vec::new(),
+        };
+        let work = Work {
+            operations: 1024.0,
+            device_bytes: 4096.0,
+            ..Work::default()
+        };
+        let cost = spec.work_to_cost(&work, 0.0, false);
+        let mut g = ExtractGraph::new(1, 2);
+        let n_a = g.add_node(0, "AltA", vec![], cost.clone()).unwrap();
+        let _n_b = g.add_node(0, "AltB", vec![], cost.clone()).unwrap();
+        let node_works = vec![(work.clone(), false, 0.0), (work.clone(), false, 0.0)];
+        let exact_cost = spec.sum_nodes_to_cost(&node_works, &[n_a]).unwrap();
+        let seed = ExtractionResult {
+            chosen_by_class: BTreeMap::from([(0, n_a)]),
+            chosen_nodes: vec![n_a],
+            total_cost: exact_cost.clone(),
+        };
+        let mut sess = MilpSession::new_region(
+            g.clone(),
+            node_works,
+            spec.clone(),
+            0,
+            true,
+            false,
+            seed,
+            exact_cost.clone(),
+            work,
+            Work::default(),
+            0.0,
+            build_milp_base(&g, 0),
+        )
+        .unwrap();
+
+        // Confirm the directed-downward lower-bound gadget strictly undercuts the exact tie.
+        let (gadget_p, gadget_obj, inc_choice) = sess
+            .build_region_cert_gadget(&spec, &BTreeMap::from([(0, n_a)]), &exact_cost)
+            .expect("region cert gadget must construct");
+        assert_eq!(
+            certify_optimal_choice_outcome(&gadget_p, &gadget_obj, &inc_choice, Some(&NoLpOracle), 64),
+            CertOutcome::Suboptimal,
+            "rounded lower-bound gadget must undercut a canonical tie"
+        );
+
+        let col_a = sess
+            .base
+            .candidate_node_ids
+            .iter()
+            .position(|&nid| nid == n_a)
+            .unwrap();
+        while let Some(step) = sess.next_step().unwrap() {
+            let mut sol = vec![0.0; step.width];
+            sol[col_a] = 1.0;
+            for r in 0..step.row_lower.len() {
+                let s = step.row_indptr[r] as usize;
+                let e = step.row_indptr[r + 1] as usize;
+                let mut bound_col = None;
+                let mut req = 0.0f64;
+                for k in s..e {
+                    let c = step.row_indices[k] as usize;
+                    let a = step.row_data[k];
+                    if step.integrality[c] == 0
+                        && a == 1.0
+                        && step.row_lower[r] == 0.0
+                        && step.row_upper[r].is_infinite()
+                    {
+                        bound_col = Some(c);
+                    } else if c == col_a && a < 0.0 {
+                        req += -a;
+                    }
+                }
+                if let Some(bc) = bound_col
+                    && req > sol[bc]
+                {
+                    sol[bc] = req;
+                }
+            }
+            let obj: f64 = (0..step.width).map(|j| step.cost_vec[j] * sol[j]).sum();
+            sess.submit_solution(obj, &sol, Some(obj)).unwrap();
+        }
+        // Checked finalization with an oracle must fall through to canonical B&B and certify `n_a`.
+        let outcome = sess
+            .finish_choices_with_oracle(true, true, Some(&NoLpOracle))
+            .expect("canonical tie must remain certified when oracle gadget undercuts");
+        assert!(outcome.certified_global);
+        assert_eq!(outcome.total_cost, exact_cost);
+    }
 }

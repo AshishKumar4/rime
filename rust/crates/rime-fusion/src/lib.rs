@@ -1875,6 +1875,212 @@ mod tests {
     }
 
     #[test]
+    fn batched_dot_and_global_region_ranking() {
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+
+        // 1a. FP32-output batched 3D dot (`[4, 64, 128] @ [4, 128, 128]^T`) + FP32 residual add
+        //     fuses into `rime.batched_gemm(epilogue="residual")` with exact FP32 semantics.
+        {
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 128])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 128, 128])]);
+            let (_, res) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::F32, [4, 64, 128])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims {
+                    lhs_batch: vec![0],
+                    rhs_batch: vec![0],
+                    lhs_contract: vec![2],
+                    rhs_contract: vec![2],
+                }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::F32, [4, 64, 128])],
+            );
+            let (_, added) = g.push_node(
+                Op::Binary(BinaryOp::Add),
+                vec![dot[0], res[0]],
+                vec![Shape::new(Dtype::F32, [4, 64, 128])],
+            );
+            g.outputs = vec![added[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.batched_gemm");
+            assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("residual".into())));
+            assert_eq!(rep.operands.len(), 3);
+            assert_eq!(rep.results.len(), 1);
+            assert_eq!(rep.results[0].value, Some(added[0]));
+            assert_eq!(rep.replaced_nodes.len(), 2);
+        }
+
+        // 1b. BF16 cancellation witness: `bf16(1 + 2^-9) + (-1)` equals `0`, whereas folding the
+        //     BF16 residual into `rime.batched_gemm`'s FP32 accumulator before cast gives `2^-9`.
+        //     The rewrite must preserve seed rounding by keeping the BF16 add outside (`epilogue="plain"`).
+        {
+            let round_bf16 = |x: f32| -> f32 {
+                let bits = x.to_bits();
+                let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) & 0xffff_0000;
+                f32::from_bits(rounded)
+            };
+            let acc = 1.0f32 + 2.0f32.powi(-9);
+            let res_v = -1.0f32;
+            let graph_val = round_bf16(round_bf16(acc) + res_v);
+            let fused_fp32_val = round_bf16(acc + res_v);
+            assert_eq!(graph_val, 0.0);
+            assert_eq!(fused_fp32_val, 2.0f32.powi(-9));
+
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 128])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 128, 128])]);
+            let (_, res) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [4, 64, 128])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims {
+                    lhs_batch: vec![0],
+                    rhs_batch: vec![0],
+                    lhs_contract: vec![2],
+                    rhs_contract: vec![2],
+                }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::Bf16, [4, 64, 128])],
+            );
+            let (add_id, added) = g.push_node(
+                Op::Binary(BinaryOp::Add),
+                vec![dot[0], res[0]],
+                vec![Shape::new(Dtype::Bf16, [4, 64, 128])],
+            );
+            g.outputs = vec![added[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.batched_gemm");
+            assert!(
+                rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("plain".into())),
+                "BF16 batched residual must not fold into unrounded FP32 epilogue: {:?}",
+                rep.attrs
+            );
+            assert!(!rep.replaced_nodes.contains(&add_id));
+            assert_eq!(rep.results[0].value, Some(dot[0]));
+        }
+
+        // 2. Multi-dim batched plain dot (`[2, 3, 64, 128] @ [2, 3, 96, 128]^T`) flattens batch=6 into `rime.batched_gemm`.
+        {
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [2, 3, 64, 128])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [2, 3, 96, 128])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims {
+                    lhs_batch: vec![0, 1],
+                    rhs_batch: vec![0, 1],
+                    lhs_contract: vec![3],
+                    rhs_contract: vec![3],
+                }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::Bf16, [2, 3, 64, 96])],
+            );
+            g.outputs = vec![dot[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.batched_gemm");
+            assert_eq!(rep.operands[0].composite_dims, vec![6, 64, 128]);
+            assert_eq!(rep.operands[1].composite_dims, vec![6, 96, 128]);
+            assert_eq!(rep.results[0].composite_dims, vec![6, 64, 96]);
+        }
+
+        // 3. Global variant ranking across multiple admissible variants: both `(A+B+E)` (earlier
+        //    loop variant) and `(A+E)` (later loop variant) are admissible with positive savings,
+        //    and `(A+E)` scores strictly higher because `bw = w + b_side` escapes and replaying B
+        //    forces an extra DRAM read of `b_side` without eliminating the `bw` kernel.
+        //    Collect-sort-admit must present `(A+E)` FIRST, claim `ax`, and leave `bw` unclaimed.
+        {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
+            let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [2048, 1024])]);
+            let (_, bias) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [2048])]);
+            let (_, b_side) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [2048, 1024])]);
+            let (ax_id, ax) = g.push_node(Op::Unary(UnaryOp::Neg), vec![x[0]], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
+            let (bw_id, bw) = g.push_node(Op::Binary(BinaryOp::Add), vec![w[0], b_side[0]], vec![Shape::new(Dtype::Bf16, [2048, 1024])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims {
+                    lhs_batch: vec![],
+                    rhs_batch: vec![],
+                    lhs_contract: vec![1],
+                    rhs_contract: vec![1],
+                }),
+                vec![ax[0], bw[0]],
+                vec![Shape::new(Dtype::Bf16, [1024, 2048])],
+            );
+            let (_, bcast) = g.push_node(
+                Op::Broadcast { dims: vec![1] },
+                vec![bias[0]],
+                vec![Shape::new(Dtype::Bf16, [1024, 2048])],
+            );
+            let (_, out) = g.push_node(
+                Op::Binary(BinaryOp::Add),
+                vec![dot[0], bcast[0]],
+                vec![Shape::new(Dtype::Bf16, [1024, 2048])],
+            );
+            g.outputs = vec![out[0], bw[0]];
+
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.gemm");
+            assert!(rep.attrs.iter().any(|(k, _)| k == "hook"), "epilogue must fuse");
+            assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"), "private prologue_a must fuse");
+            assert!(
+                !rep.attrs.iter().any(|(k, _)| k == "prologue_b"),
+                "global ranking must beat admissible (A+B+E) with higher-scoring (A+E): {:?}",
+                rep.attrs
+            );
+            assert!(rep.replaced_nodes.contains(&ax_id), "private A prologue node must be claimed");
+            assert!(!rep.replaced_nodes.contains(&bw_id), "escaping B node must stay unclaimed");
+
+            // Confirm the earlier `(A+B+E)` variant is genuinely admissible with strictly lower score.
+            let abe_plan = rewrite_graph_with_admission(&g, facts, &RewriteOptions::default(), |cand| {
+                cand.attrs.iter().any(|(k, _)| k == "prologue_b")
+            });
+            assert_eq!(abe_plan.replacements.len(), 1, "(A+B+E) must also be an admissible variant");
+            assert!(abe_plan.replacements[0].estimated_saved_seconds > 0.0);
+            assert!(
+                rep.estimated_saved_seconds > abe_plan.replacements[0].estimated_saved_seconds,
+                "chosen (A+E) score {} must strictly exceed admissible (A+B+E) score {}",
+                rep.estimated_saved_seconds,
+                abe_plan.replacements[0].estimated_saved_seconds
+            );
+        }
+
+        // 4. Kept-frontier prologue suffix: `h = neg(x)` escapes to graph outputs while
+        //    `y = silu(h)` is private to `dot(y, W)`. Capture stops at `h`, fusing `silu` into
+        //    `prologue_a` while keeping `neg` outside.
+        {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
+            let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [2048, 1024])]);
+            let (neg_id, h) = g.push_node(Op::Unary(UnaryOp::Neg), vec![x[0]], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
+            let (silu_id, y) = g.push_node(Op::Unary(UnaryOp::Silu), vec![h[0]], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims {
+                    lhs_batch: vec![],
+                    rhs_batch: vec![],
+                    lhs_contract: vec![1],
+                    rhs_contract: vec![1],
+                }),
+                vec![y[0], w[0]],
+                vec![Shape::new(Dtype::Bf16, [1024, 2048])],
+            );
+            g.outputs = vec![dot[0], h[0]];
+            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert_eq!(plan.replacements.len(), 1);
+            let rep = &plan.replacements[0];
+            assert_eq!(rep.composite_name, "rime.gemm");
+            assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"), "private suffix silu(h) must fuse");
+            assert!(rep.replaced_nodes.contains(&silu_id), "private silu must be claimed");
+            assert!(!rep.replaced_nodes.contains(&neg_id), "escaping neg must stay unclaimed");
+            assert_eq!(rep.operands[0].value, Some(h[0]), "prologue root must bind to kept frontier h");
+        }
+    }
+
+    #[test]
     fn fuses_f32_master_b_kn_and_grouped_gmm_prologues_and_epilogues() {
         let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
 

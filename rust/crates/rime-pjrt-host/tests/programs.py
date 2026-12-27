@@ -109,8 +109,11 @@ def factored(x, b):
 def turned(z, w):
     """Complex numbers, which a device without them computes of their parts."""
     real = jnp.real(w).astype(jnp.int32)
+    matrix = z @ z.conj().T + jnp.eye(z.shape[0], dtype=z.dtype)
+    lower = jnp.linalg.cholesky(matrix)
     return [z * w, z / w, z - w, -z, jnp.abs(z), z.real, z.imag, jnp.conj(z) + 1, jnp.exp(z), jnp.log(w), z == w, z != z,
-            z @ w.T, z.sum(0), lax.complex(z.real, w.imag), real.astype(z.dtype), jnp.where(z.real > 0, z, w)[::-1].T]
+            z @ w.T, z.sum(0), lax.complex(z.real, w.imag), real.astype(z.dtype), jnp.where(z.real > 0, z, w)[::-1].T,
+            lower, jax.scipy.linalg.cho_solve((lower, True), w), jnp.linalg.qr(z.T)]
 
 
 def widened(a, b):

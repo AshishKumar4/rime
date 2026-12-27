@@ -53,7 +53,7 @@ pub use conv1d::{
 };
 pub use plan::{
     CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, ChunkBwdSmemLayout, ChunkedRecurrenceConfig,
-    ChunkedRecurrenceResources, MAX_RECURRENCE_CHUNK,
+    ChunkedRecurrenceResources,
     RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError, RecurrencePlanRequest,
     compute_step_smem, derive_chunk_bwd_smem_layout, derive_chunked_recurrence_resources,
     derive_chunked_swizzle, derive_chunked_v_swizzle, derive_recurrence_plan, tma_outer_box_dim,
@@ -89,27 +89,90 @@ use crate::codegen::tma::{
     tma_atom_bytes, tma_atom_subtile_offset,
 };
 
-/// Select a certified physical tile. A WY key CTA can iterate over equal tensor-core
-/// stripes of one head, keeping the score gradient. The request carries the logical
-/// width for global strides. The returned `key_dim` sizes a single stripe in shared memory.
+/// A single product writes dW directly to the tokens. The physical WY tile
+/// only needs a dW accumulator where more than one product contributes.
+fn wy_tile(req: RecurrencePlanRequest, key_dim: u32, values: u32) -> RecurrencePlanRequest {
+    RecurrencePlanRequest {
+        key_dim,
+        requested_value_block: values,
+        delta_rule: req.delta_rule && values != req.value_dim,
+        ..req
+    }
+}
+
+/// Compare the serial work of one walk with the throughput bound from
+/// total work across the chip. Every CTA reloads the head's keys, even
+/// when its state occupies only a stripe of the values.
+struct StateGrid {
+    waves: u64,
+    active: u64,
+    work: u128,
+}
+
+fn state_grid(
+    facts: NvidiaTargetFacts, threads: u32, smem: u32, tmem: u32,
+    blocks: u64, dk: u32, bv: u32,
+) -> Option<StateGrid> {
+    let mut resident = (facts.resident_threads / threads).min(facts.max_smem_bytes / smem);
+    if let Some(tiles) = facts.max_tmem_columns.checked_div(tmem) {
+        resident = resident.min(tiles);
+    }
+    let sms = u64::from(facts.multiprocessors);
+    let slots = std::num::NonZeroU64::new(sms * u64::from(resident))?;
+    let waves = blocks.div_ceil(slots.get());
+    let width = u128::from(dk) + u128::from(bv);
+    let work = (u128::from(waves) * width).max((u128::from(blocks) * width).div_ceil(u128::from(sms)));
+    let active = (blocks / sms).clamp(1, u64::from(resident));
+    Some(StateGrid { waves, active, work })
+}
+
+/// Select a certified physical tile. Independent columns of a state
+/// gradient may occupy separate SMs. A WY key CTA can iterate over
+/// equal stripes of one head, keeping the score gradient. The request
+/// retains the logical width for global strides.
 pub fn select_recurrence_tile(
     req: RecurrencePlanRequest,
     facts: NvidiaTargetFacts,
 ) -> Result<RecurrenceLaunchPlan, RecurrencePlanError> {
-    match derive_recurrence_plan(req, facts) {
-        Err(RecurrencePlanError::SmemBudgetExceeded) if req.kind == RecurrenceKernelKind::ChunkBwdWyKey => {}
-        full => return full,
-    }
-    for n in (1..req.key_dim / 16).rev() {
-        let width = n * 16;
-        if req.key_dim.is_multiple_of(width) {
-            let tile = RecurrencePlanRequest { key_dim: width, ..req };
-            if let Ok(plan) = derive_recurrence_plan(tile, facts) {
+    if req.kind == RecurrenceKernelKind::ChunkBwdWyKey {
+        let stripe = |width| {
+            if req.delta_rule && req.requested_value_block == 0 && req.value_dim != 0
+                && let Ok(full) = derive_recurrence_plan(wy_tile(req, width, req.value_dim), facts)
+            {
+                return Ok(full);
+            }
+            derive_recurrence_plan(wy_tile(req, width, req.requested_value_block), facts)
+        };
+        match stripe(req.key_dim) {
+            Err(RecurrencePlanError::SmemBudgetExceeded) => {}
+            full => return full,
+        }
+        for n in (1..req.key_dim / 16).rev() {
+            let width = n * 16;
+            if req.key_dim.is_multiple_of(width) && let Ok(plan) = stripe(width) {
                 return Ok(plan);
             }
         }
+        return Err(RecurrencePlanError::SmemBudgetExceeded);
     }
-    Err(RecurrencePlanError::SmemBudgetExceeded)
+    let first = derive_recurrence_plan(req, facts)?;
+    if req.kind != RecurrenceKernelKind::ChunkBwdDqDh || req.requested_value_block != 0 {
+        return Ok(first);
+    }
+    let heads = u64::from(req.batch) * u64::from(req.num_heads);
+    let alternatives = chunk_fwd::value_blocks(req)
+        .filter(|&bv| bv != first.value_block)
+        .filter_map(|bv| {
+            derive_recurrence_plan(RecurrencePlanRequest { requested_value_block: bv, ..req }, facts).ok()
+        });
+    std::iter::once(first).chain(alternatives).filter_map(|plan| {
+        let bv = plan.value_block;
+        let blocks = heads * u64::from(req.value_dim / bv);
+        let grid = state_grid(facts, plan.threads_per_block, plan.smem_bytes, plan.tmem_columns, blocks, req.key_dim, bv)?;
+        Some((grid.work, plan))
+    }).min_by_key(|&(cost, plan)| (cost, std::cmp::Reverse(plan.value_block)))
+        .map(|(_, plan)| plan)
+        .ok_or(RecurrencePlanError::SmemBudgetExceeded)
 }
 
 /// Chunkwise recurrence stage lowered to its own specialized kernel.

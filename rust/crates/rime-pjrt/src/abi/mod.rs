@@ -38,6 +38,9 @@ use crate::{Code, Element, Error};
 
 /// What a plugin has to say about itself: how to make its backend.
 pub trait Plugin {
+    /// Whether the backend can order buffer readiness on external streams.
+    const STREAMS: bool = false;
+
     /// Opens the backend, with the options its caller gave.
     fn open(options: &[(String, Value)]) -> Result<Box<dyn Backend>, Error>;
 }
@@ -1563,6 +1566,16 @@ functions! {
         (*args).is_on_cpu = false;
     }
 
+    fn get_stream(args: PJRT_Get_Stream_For_External_Ready_Events_Args) {
+        let device: &DeviceHandle = behind((*args).device)?;
+        (*args).stream = device.client.backend().external_stream(device.id)?;
+    }
+
+    fn wait_stream(args: PJRT_Wait_Until_Buffer_Ready_On_Stream_Args) {
+        let handle: &BufferHandle = behind((*args).buffer)?;
+        handle.buffer.ready().wait_on(crate::client::ExternalStream(&(*args).stream))?;
+    }
+
     fn buffer_ready(args: PJRT_Buffer_ReadyEvent_Args) {
         (*args).event = give_event(behind::<_, BufferHandle>((*args).buffer)?.buffer.ready());
     }
@@ -1698,14 +1711,22 @@ fn assignment(devices: &[i64]) -> Vec<u8> {
 /// a tensor of which each device has all.
 fn sharding(split: &Split) -> Vec<u8> {
     let mut devices: Vec<usize> = (0..split.places.len()).collect();
-    devices.sort_by_key(|device| &split.places[*device]);
+    devices.sort_by_key(|&device| (&split.places[device], split.shares.get(device)));
     let parts: u64 = split.counts.iter().product();
-    let copies = split.places.len() as u64 / parts;
+    let shares = split.shares.iter().copied().max().map_or(1, |n| n + 1);
+    let copies = split.places.len() as u64 / (parts * shares);
+    if shares > 1 && parts == 1 && copies == 1 {
+        return vec![0x08, 6]; // OpSharding::UNREDUCED
+    }
     // Of the type `OTHER`, which the next two fields explain.
     let mut message = vec![0x08, 3];
-    packed(&mut message, 3, split.counts.iter().copied().chain((copies > 1).then_some(copies)));
+    let subgroups = [shares, copies].into_iter().filter(|&n| n > 1);
+    packed(&mut message, 3, split.counts.iter().copied().chain(subgroups));
     packed(&mut message, 4, devices.into_iter().map(|device| device as u64));
-    if copies > 1 {
+    if shares > 1 {
+        // Subgroup dimensions in OpSharding order, unreduced then replicated.
+        packed(&mut message, 8, [6].into_iter().chain((copies > 1).then_some(0)));
+    } else if copies > 1 {
         // The last dimension counts copies.
         message.extend([0x30, 1]);
     }
@@ -1806,11 +1827,21 @@ static LAYOUTS: Constant<PJRT_Layouts_Extension> = Constant(PJRT_Layouts_Extensi
     PJRT_Layouts_PJRT_Executable_GetParameterLayouts: Some(layouts_of_parameters),
 });
 
+static STREAMS: Constant<PJRT_Stream_Extension> = Constant(PJRT_Stream_Extension {
+    base: PJRT_Extension_Base {
+        struct_size: size_of::<PJRT_Stream_Extension>(),
+        type_: PJRT_Extension_Type_Stream,
+        next: (&raw const LAYOUTS).cast_mut().cast(),
+    },
+    get_stream: Some(get_stream),
+    wait_stream: Some(wait_stream),
+});
+
 /// The PJRT API for the backend that `P` opens.
 pub const fn api<P: Plugin>() -> Api {
     Api(PJRT_Api {
         struct_size: size_of::<PJRT_Api>(),
-        extension_start: (&raw const LAYOUTS).cast_mut().cast(),
+        extension_start: if P::STREAMS { (&raw const STREAMS).cast_mut().cast() } else { (&raw const LAYOUTS).cast_mut().cast() },
         pjrt_api_version: PJRT_Api_Version {
             struct_size: size_of::<PJRT_Api_Version>(),
             extension_start: null_mut(),

@@ -34,7 +34,7 @@ use crate::sharding::{Axis, Dim, Sharding, Split};
 const DOMAIN: &str = "rime.pjrt.executable";
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 6;
+const FORMAT: u32 = 9;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -384,6 +384,7 @@ variants!(Action {
     5 => Loop { until, own, steps },
     6 => Transfer { channel, to_host },
     7 => Barrier,
+    8 => Peer(exchange, shapes),
 });
 variants!(Until { 0 => Count(count), 1 => Zero(flag), 2 => Choice });
 
@@ -403,7 +404,7 @@ impl Serial for Arc<Kernel> {
 
 fields!(Kernel { name, launches, scratch, products, turns, updates });
 fields!(Launch { code, args, rets, scalars, operands, results, scratch, zeroed_scratch });
-fields!(Code { symbol, target, ptx, abi, turns });
+fields!(Code { symbol, target, ptx, abi, turns, repeatable });
 fields!(BufferContract { dtype, rank, dims });
 fields!(ScratchZeroRegion { scratch_index, offset_bytes, size_bytes });
 
@@ -463,13 +464,13 @@ variants!(Kind {
     4 => Permute(pairs),
     5 => RaggedAllToAll,
 });
-fields!(Split { counts, places });
-fields!(Sharding { devices, dims, replicated });
+fields!(Split { counts, places, shares });
+fields!(Sharding { devices, dims, replicated, unreduced });
 fields!(Dim { axes, open });
 fields!(Axis { stride, size });
 
 variants!(Schedule { 0 => Host(plan), 1 => Device { classes, placements } });
-fields!(Placement { local, exchanged });
+fields!(Placement { local, exchanged, borrowed });
 fields!(Plan { waits, offsets, bytes, bound });
 fields!(Bound { tensors, bytes });
 

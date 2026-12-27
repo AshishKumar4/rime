@@ -7,7 +7,7 @@
 //! of its state that each turn writes a row of, as a scan stacks what its turns make.
 
 use crate::Error;
-use crate::compile::{Action, Compiled, Step};
+use crate::compile::{Action, Compiled, Step, Tensor};
 use crate::number::Element;
 use crate::program::Origin;
 
@@ -40,6 +40,7 @@ pub(crate) struct Said {
 /// program's own, a library kernel's scratch among those); the first and last steps that use it; and its origin.
 #[derive(Debug)]
 pub(crate) struct Held {
+    pub(crate) storage: usize,
     pub(crate) bytes: usize,
     pub(crate) shape: Vec<u64>,
     pub(crate) dtype: String,
@@ -61,20 +62,29 @@ pub(crate) struct Looped {
 pub(crate) fn of(compiled: &Compiled) -> Plan {
     let (mut steps, mut loops, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
     flatten(compiled, &compiled.steps, &mut steps, &mut loops, &mut scratch);
+    // The lifetime of a backing allocation includes every read of its
+    // views. Record intervals in the same traversal for all tensors.
+    let mut kinds = vec![("temporary", None); compiled.tensors.len()];
+    for id in scratch { kinds[id] = ("workspace", None); }
+    for (nth, &id) in compiled.outputs.iter().enumerate() { kinds[id] = ("output", Some(nth)); }
+    for (nth, &id) in compiled.inputs.iter().enumerate() { kinds[id] = ("parameter", Some(nth)); }
+    let mut uses = vec![None; kinds.len()];
+    for (at, step) in steps.iter().enumerate() {
+        for &id in step.reads.iter().chain(&step.writes) {
+            uses[id].get_or_insert((at, at)).1 = at;
+            if let Some((root, _)) = compiled.tensors[id].within {
+                uses[root].get_or_insert((at, at)).1 = at;
+            }
+        }
+    }
     let tensors = (compiled.tensors.iter().enumerate())
         .map(|(nth, tensor)| {
-            let numbered = |tensors: &[usize]| tensors.iter().position(|tensor| *tensor == nth);
-            let (kind, number) = match (numbered(&compiled.inputs), numbered(&compiled.outputs)) {
-                (Some(number), _) => ("parameter", Some(number)),
-                (None, Some(number)) => ("output", Some(number)),
-                _ if scratch.contains(&nth) => ("workspace", None),
-                _ => ("temporary", None),
-            };
-            let at = |step: &Said| step.reads.contains(&nth) || step.writes.contains(&nth);
-            let used = steps.iter().position(at).zip(steps.iter().rposition(at));
+            let (kind, number) = kinds[nth];
+            let used = uses[nth];
+            let storage = Tensor::root(&compiled.tensors, nth);
             let (bytes, shape) = (tensor.shape.bytes(), tensor.shape.dims.clone());
             let (dtype, origin) = (xla_name(tensor.shape.element), tensor.origin.clone().unwrap_or_default());
-            Held { bytes, shape, dtype, kind, number, used, origin }
+            Held { storage, bytes, shape, dtype, kind, number, used, origin }
         })
         .collect();
     Plan { temporary_bytes: compiled.workspace, steps, tensors, loops }
@@ -92,7 +102,7 @@ fn flatten(compiled: &Compiled, steps: &[Step], said: &mut Vec<Said>, loops: &mu
             }
             Action::Define(_) => "kernel",
             Action::Copy | Action::Zero => "copy",
-            Action::Exchange(..) => "exchange",
+            Action::Exchange(..) | Action::Peer(..) => "exchange",
             Action::Transfer { .. } => "transfer",
             Action::Barrier => "barrier",
             Action::Loop { steps, .. } => {
@@ -115,14 +125,14 @@ pub(crate) fn json(plan: &Plan) -> String {
     let steps = plan.steps.iter().map(|Said { kind, reads, writes }| {
         format!("{{\"kind\": \"{kind}\", \"reads\": {reads:?}, \"writes\": {writes:?}}}")
     });
-    let tensors = plan.tensors.iter().enumerate().map(|(nth, held)| {
-        let Held { bytes, shape, dtype, kind, number, used, origin } = held;
+    let tensors = plan.tensors.iter().map(|held| {
+        let Held { storage, bytes, shape, dtype, kind, number, used, origin } = held;
         let Origin { name, source, names } = origin;
         let (first, last) = (used.map(|(first, _)| first), used.map(|(_, last)| last));
         let source = source.as_ref().map(|(file, line)| format!("{file}:{line}"));
         format!(
             "{{\"bytes\": {bytes}, \"shape\": {shape:?}, \"dtype\": \"{dtype}\", \"kind\": \"{kind}\", \"number\": {}, \
-             \"first\": {}, \"last\": {}, \"name\": {}, \"source\": {}, \"names\": [{}], \"storage\": {nth}}}",
+             \"first\": {}, \"last\": {}, \"name\": {}, \"source\": {}, \"names\": [{}], \"storage\": {storage}}}",
             or_null(*number),
             or_null(first),
             or_null(last),

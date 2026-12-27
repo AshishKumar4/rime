@@ -43,6 +43,13 @@ pub(crate) fn fingerprint(program: &Program, options: &Options, target: &Target)
         out.write_u64(device.l2_bytes);
         out.write_u16(device.driver_ptx_major);
         out.write_u16(device.driver_ptx_minor);
+        let ranks = if options.devices.is_empty() { &target.devices } else { &options.devices };
+        let selected = ranks.iter().take(options.partitions as usize);
+        for a in selected.clone() {
+            for b in selected.clone() {
+                out.write_bool(target.peers.contains(&(*a, *b)));
+            }
+        }
     }
     let main = program.main();
     out.write_u64(main.params.len() as u64);

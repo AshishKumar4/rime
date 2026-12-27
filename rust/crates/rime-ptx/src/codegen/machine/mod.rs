@@ -36,7 +36,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
 pub(crate) use affine::{
-    AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, only_reduces_into, verify_affine_scratch_coverage,
+    AffineError, AffineScope, AxisSizeBound, ScratchSizeBound, ScratchTarget, effective_dim_rule,
+    only_reduces_into, verify_affine_scratch_coverage, verify_affine_scratch_coverage_classified,
+    verify_reduction_bounds_sound,
 };
 pub(crate) use followers::{Run, Watch};
 use followers::{Followers, Reach};
@@ -47,7 +49,7 @@ use shadow::{
     Access, Event, Events, Footprint, Kind, MANY_LANES, Overlap, PAGE, Part, Proxy, Queue, Seen, Shadow, TICKET,
     WHOLE, bits, parts,
 };
-use values::{ALL_LANES, ANYTHING, LANES, NOTHING, Out, Regs, Val, eval_val, lanes};
+use values::{ALL_LANES, ANYTHING, LANES, NOTHING, Out, Payload, Regs, Val, eval_val, lanes};
 
 use crate::codegen::inst::{
     Access as Role, Addr, Axis, Elem, Guard, MemOrder, Operand, PtxInst, PtxStmt, RedOp, Reg, ScalarOp, Scope,
@@ -746,7 +748,9 @@ impl<'a> Program<'a> {
                 }
                 match op.inst {
                     PtxInst::Scalar { .. } => {}
-                    PtxInst::Shfl { .. } => meets = true,
+                    PtxInst::Shfl { ref mask, .. } if self.constants.iter().any(|(reg, value)| {
+                        *reg == reg_of(mask) && matches!(value, Constant::Bits(bits) if *bits as u32 == ALL_LANES)
+                    }) => meets = true,
                     _ => break,
                 }
                 inputs.extend(op.uses.iter().filter(|src| !outputs.contains(*src)).copied());
@@ -997,12 +1001,6 @@ impl<'a> Program<'a> {
             Some(label) => format!("`{}` after `{label}`", self.text(pc)),
             None => format!("`{}`", self.text(pc)),
         }
-    }
-
-    /// Whether an unknown value came from global memory.
-    fn is_loaded(&self, val: Val) -> bool {
-        let by = (!val.is_known() && val.by != NOTHING).then(|| &self.ops[val.by as usize - 1].inst);
-        matches!(by, Some(PtxInst::Load { space: Space::Global, .. }))
     }
 
     fn origin(&self, val: Val) -> String {
@@ -1412,6 +1410,22 @@ pub(crate) struct Launch {
     pub(crate) turns: u64,
 }
 
+/// Extracts element `elem` at `byte_offset + elem * ty.bytes()` of a little-endian scalar parameter
+/// word for `ld.param[.v2|.v4].<ty>` (PTX ISA 9.7.10.8).
+pub(crate) fn extract_param_elem(word: u64, ty: PtxType, byte_offset: i64, elem: usize) -> Option<u64> {
+    let bytes = ty.bytes();
+    if !matches!(bytes, 1 | 2 | 4 | 8) || byte_offset < 0 {
+        return None;
+    }
+    let off = u32::try_from(byte_offset).ok()?.checked_add((elem as u32).checked_mul(bytes)?)?;
+    if off.checked_add(bytes)? > 8 {
+        return None;
+    }
+    let shifted = word >> (off * 8);
+    let mask = if bytes == 8 { u64::MAX } else { (1u64 << (bytes * 8)) - 1 };
+    Some(shifted & mask)
+}
+
 impl Launch {
     /// Steps after which one warp of the launch counts as looping forever, so that a kernel that never exits is
     /// reported: as many as its program has statements, once more than the words of memory the launch holds and the
@@ -1424,11 +1438,15 @@ impl Launch {
     }
 
     /// What `ld.param` reads of parameter `index`.
-    fn param(&self, index: usize) -> Option<u64> {
+    fn param_elem(&self, index: usize, ty: PtxType, byte_offset: i64, elem: usize) -> Option<u64> {
         match self.params.get(index)?.1 {
-            ParamValue::Word(word) => Some(word),
-            ParamValue::Buffer { buffer, offset } => Some(buffer_address(buffer) + self.buffers[buffer].first + offset),
-            ParamValue::TensorMap(..) => None,
+            ParamValue::Word(word) => extract_param_elem(word, ty, byte_offset, elem),
+            ParamValue::Buffer { buffer, offset }
+                if elem == 0 && byte_offset == 0 && ty.bytes() == 8 =>
+            {
+                Some(buffer_address(buffer) + self.buffers[buffer].first + offset)
+            }
+            _ => None,
         }
     }
 
@@ -2759,7 +2777,7 @@ impl<'a> Machine<'a> {
             } else {
                 self.pc = pc as u32;
                 self.ctas[c].warps[w].jump(ALL_LANES, pc);
-                self.exec_warp(c, w, pc).map_err(|why| self.fault(c, w, ALL_LANES, pc, &why))?;
+                self.shuffle(c, w, pc, ALL_LANES).map_err(|why| self.fault(c, w, ALL_LANES, pc, &why))?;
             }
         }
         let warp = &mut self.ctas[c].warps[w];
@@ -2835,7 +2853,11 @@ impl<'a> Machine<'a> {
         self.coverage.executed[pc] = true;
         self.check_declared(op)?;
         let warp = self.warp_comp(c, w) as usize;
-        let all = if op.inst.is_collective() { ALL_LANES } else { on };
+        let all = if op.inst.is_collective() && !matches!(op.inst, PtxInst::Shfl { .. }) {
+            ALL_LANES
+        } else {
+            on
+        };
         if op.differs {
             for &reg in &op.decides {
                 self.followers.agree(warp, reg, all);
@@ -2978,7 +3000,7 @@ impl<'a> Machine<'a> {
         let program = self.program;
         let warp = self.warp_comp(c, w) as usize;
         for reg in program.ops[region].iter().flat_map(|op| &op.defs) {
-            self.ctas[c].warps[w].regs.fill(*reg, mask, Val { bits: ANYTHING, by });
+            self.ctas[c].warps[w].regs.fill(*reg, mask, Val { bits: ANYTHING, by, payload: Payload::EMPTY });
             self.followers.same(warp, *reg, mask);
         }
     }
@@ -3681,12 +3703,7 @@ impl<'a> Machine<'a> {
     /// Whether a lane stores into shared memory by the statement at `pc` in a loop what a global load brought, as it came,
     /// from rows `cp.async` can copy (`EmittedWork::staged_bytes`).
     fn stages_loaded(&self, pc: usize, vals: &[Val]) -> bool {
-        let program = self.program;
-        let loaded = |val: &Val| (val.by != 0 && val.by != NOTHING).then(|| val.by as usize - 1);
-        let from_global = |at: usize| {
-            matches!(program.ops[at].inst, PtxInst::Load { space: Space::Global, .. }) && !self.ragged_loads.contains(&at)
-        };
-        program.ops[pc].as_loaded && vals.iter().filter_map(loaded).any(from_global)
+        self.program.ops[pc].as_loaded && vals.iter().flat_map(|v| v.payload.loads()).any(|at| !self.ragged_loads.contains(&at))
     }
 
     /// The lanes of `mask` store `src`, `bytes` each, at the shared addresses `addr` names.
@@ -3735,7 +3752,7 @@ impl<'a> Machine<'a> {
                 self.check_aligned(at, total)?;
             }
             let span = self.shared_span(at, total)?;
-            if !observed && vals.iter().any(|val| self.program.is_loaded(*val)) {
+            if !observed && vals.iter().any(|val| val.payload != Payload::EMPTY) {
                 let warp = &self.ctas[c].warps[w];
                 let paired = self.program.ops[pc].packet.is_some_and(|second| {
                     let turn = self.program.ops[second].around.turn(&warp.laps);
@@ -3744,14 +3761,18 @@ impl<'a> Machine<'a> {
                     })) && lanes(mask).all(|lane| {
                         let mut halves = [false; 2];
                         for reg in src {
-                            // Val::by is the instruction number plus one.
-                            let by = warp.regs.get(reg_of(reg), lane).by as usize;
-                            if by == second {
-                                halves[0] = true;
-                            } else if by == second + 1 {
-                                halves[1] = true;
-                            } else {
+                            let payload = warp.regs.get(reg_of(reg), lane).payload;
+                            if payload == Payload::EMPTY {
                                 return false;
+                            }
+                            for from in payload.loads() {
+                                if from == second - 1 {
+                                    halves[0] = true;
+                                } else if from == second {
+                                    halves[1] = true;
+                                } else {
+                                    return false;
+                                }
                             }
                         }
                         halves == [true, true]
@@ -4641,7 +4662,9 @@ impl<'a> Machine<'a> {
                         if val.is_known() {
                             Val::known(val.bits >> (bits * i as u32) & low)
                         } else {
-                            Val::within(0, low, val.by)
+                            let bytes = bits / 8;
+                            let payload = val.payload.bytes(i as u32 * bytes, bytes);
+                            Val { payload, ..Val::within(0, low, val.by) }
                         }
                     };
                     if let Some(val) = same {
@@ -4668,7 +4691,7 @@ impl<'a> Machine<'a> {
                 }
                 self.followers.same(warp, *dst, mask);
             }
-            PtxInst::Load { space: Space::Param, dst, addr, .. } => {
+            PtxInst::Load { space: Space::Param, ty, dst, addr } => {
                 let mut left = mask;
                 while left != 0 {
                     let lane = left.trailing_zeros() as usize;
@@ -4676,11 +4699,19 @@ impl<'a> Machine<'a> {
                     let group = if same { left } else { 1 << lane };
                     let at = self.known_operand((c, w, lane), &addr.base, "a parameter address")?;
                     let index = ((at ^ PARAM_BASE) >> PARAM_SHIFT) as usize;
-                    let val = self.launch.param(index).filter(|_| addr.offset == 0);
-                    let val = val.ok_or("reads a parameter that is not a scalar")?;
-                    self.ctas[c].warps[w].regs.fill(dst[0], group, Val::known(val));
-                    if self.followers.on != 0 {
-                        self.followers.load_param(warp, dst[0], group, index);
+                    let mut vals = Vec::with_capacity(dst.len());
+                    for elem in 0..dst.len() {
+                        let val = self
+                            .launch
+                            .param_elem(index, *ty, addr.offset, elem)
+                            .ok_or("reads a parameter that is not a scalar")?;
+                        vals.push(val);
+                    }
+                    for (elem, (&d, val)) in dst.iter().zip(vals).enumerate() {
+                        self.ctas[c].warps[w].regs.fill(d, group, Val::known(val));
+                        if self.followers.on != 0 {
+                            self.followers.load_param(warp, d, group, index, *ty, addr.offset, elem);
+                        }
                     }
                     left &= !group;
                 }
@@ -4793,6 +4824,9 @@ impl<'a> Machine<'a> {
     fn exec(&mut self, c: usize, w: usize, pc: usize, mask: u32) -> Step<Next> {
         let program = self.program;
         let inst = &program.ops[pc].inst;
+        if matches!(inst, PtxInst::Shfl { .. }) {
+            return self.shuffle(c, w, pc, mask);
+        }
         if inst.is_collective() {
             let warp = &mut self.ctas[c].warps[w];
             if warp.live != ALL_LANES {
@@ -5198,6 +5232,13 @@ impl<'a> Machine<'a> {
                     return Err("exits before its bulk copies are done reading shared memory".into());
                 }
                 warp.live &= !mask;
+                // A masked shuffle waits only for named non-exited lanes.
+                // Re-evaluate its rendezvous when a peer leaves the warp.
+                for lane in lanes(warp.parked) {
+                    if warp.park[lane] == Park::Warp {
+                        warp.parked &= !(1 << lane);
+                    }
+                }
                 Ok(Next::Moved(mask))
             }
             PtxInst::Scalar { .. }
@@ -5236,6 +5277,78 @@ impl<'a> Machine<'a> {
         }
     }
 
+    /// Rendezvous each shuffle's named lanes. Different non-overlapping
+    /// groups can reach this instruction independently. The source belongs
+    /// to the receiver's group, even for a uniform input.
+    fn shuffle(&mut self, c: usize, w: usize, pc: usize, on: u32) -> Step<Next> {
+        let op = &self.program.ops[pc];
+        let PtxInst::Shfl { mode, dst, src, lane: delta, limit, mask } = &op.inst else {
+            unreachable!()
+        };
+        let shuffle = match mode {
+            ShflMode::Up => Shuffle::Up,
+            ShflMode::Down => Shuffle::Down,
+            ShflMode::Bfly => Shuffle::Butterfly,
+            ShflMode::Idx => Shuffle::Index,
+        };
+        let warp = &self.ctas[c].warps[w];
+        let here = on | (warp.parked & warp.lanes_at(pc));
+        let mut unexamined = here;
+        let mut sources = [0; LANES];
+        let mut done = 0;
+        while unexamined != 0 {
+            let leader = unexamined.trailing_zeros() as usize;
+            let group = self.known_operand((c, w, leader), mask, "a member mask")? as u32;
+            let arrived = group & here;
+            let same = warp.regs.same(reg_of(mask), arrived).is_some() || lanes(arrived).all(|lane| {
+                let named = warp.regs.get(reg_of(mask), lane);
+                named.is_known() && named.bits as u32 == group
+            });
+            if group & (1 << leader) == 0 || arrived & !unexamined != 0 || !same {
+                return Err(format!("shuffle lane {leader} names inconsistent members {group:#x}"));
+            }
+            unexamined &= !arrived;
+            if group & warp.live != arrived {
+                continue;
+            }
+            done |= arrived;
+            if arrived == ALL_LANES && warp.regs.same(*src, arrived).is_some()
+                && [delta, limit].iter().all(|x| warp.regs.same(reg_of(x), arrived).is_some_and(Val::is_known))
+            {
+                break;
+            }
+            for lane in lanes(arrived) {
+                let by = self.known_operand((c, w, lane), delta, "a shuffle lane")? as u32;
+                let clamp = self.known_operand((c, w, lane), limit, "a shuffle limit")? as u32;
+                let (from, _) = semantics::shuffle_source(shuffle, lane as u32, by, clamp);
+                if arrived & (1 << from) == 0 {
+                    return Err(format!("shuffle lane {lane} reads inactive lane {from}"));
+                }
+                sources[lane] = from as usize;
+            }
+        }
+        if done == 0 {
+            return Ok(Next::Wait(Park::Warp));
+        }
+        let warp = &mut self.ctas[c].warps[w];
+        warp.park(on & !done, Park::Warp);
+        if done == ALL_LANES && warp.regs.get(reg_of(mask), 0).bits as u32 == ALL_LANES {
+            warp.meet();
+        }
+        let regs = &mut warp.regs;
+        if let Some(value) = regs.same(*src, done) {
+            regs.fill(*dst, done, value);
+        } else {
+            for lane in lanes(done) {
+                regs.compute(lane, regs.get(*src, sources[lane]));
+            }
+            regs.put(*dst, done, Out::Row);
+        }
+        warp.define(&op.defs);
+        warp.advance(done);
+        Ok(Next::Moved(done))
+    }
+
     /// Instructions all 32 lanes execute together.
     fn exec_warp(&mut self, c: usize, w: usize, pc: usize) -> Step<Next> {
         let program = self.program;
@@ -5254,32 +5367,6 @@ impl<'a> Machine<'a> {
         }
         let results = self.results((c, w), ALL_LANES, inst)?;
         match inst {
-            PtxInst::Shfl { mode, dst, src, lane: delta, limit, mask } => {
-                self.full_mask(c, w, mask)?;
-                let shuffle = match mode {
-                    ShflMode::Up => Shuffle::Up,
-                    ShflMode::Down => Shuffle::Down,
-                    ShflMode::Bfly => Shuffle::Butterfly,
-                    ShflMode::Idx => Shuffle::Index,
-                };
-                let regs = &self.ctas[c].warps[w].regs;
-                // PTX shfl.sync computes the sending lane from the receiver's b and c.
-                // Even a uniform source doesn't establish that every control is known.
-                if let Some(value) = regs.same(*src, ALL_LANES)
-                    && [delta, limit].iter().all(|op| regs.same(reg_of(op), ALL_LANES).is_some_and(Val::is_known))
-                {
-                    self.ctas[c].warps[w].regs.fill(*dst, ALL_LANES, value);
-                } else {
-                    for lane in 0..LANES {
-                        let by = self.known_operand((c, w, lane), delta, "a shuffle lane")? as u32;
-                        let clamp = self.known_operand((c, w, lane), limit, "a shuffle limit")? as u32;
-                        let (from, _) = semantics::shuffle_source(shuffle, lane as u32, by, clamp);
-                        let regs = &mut self.ctas[c].warps[w].regs;
-                        regs.compute(lane, regs.get(*src, from as usize));
-                    }
-                    self.ctas[c].warps[w].regs.put(*dst, ALL_LANES, Out::Row);
-                }
-            }
             PtxInst::VoteBallot { dst, pred, mask } => {
                 self.full_mask(c, w, mask)?;
                 let regs = &mut self.ctas[c].warps[w].regs;
@@ -5908,8 +5995,7 @@ impl<'a> Machine<'a> {
             .uses
             .iter()
             .map(|reg| self.ctas[c].warps[w].regs.get(*reg, lane))
-            .filter(|val| program.is_loaded(*val))
-            .map(|val| val.by as usize - 1)
+            .flat_map(|val| val.payload.loads())
             .collect();
         let Some(tally) = self.tally.as_deref_mut() else { return };
         for load in read {
@@ -5985,9 +6071,10 @@ impl<'a> Machine<'a> {
                 tally.plain_load((c, w), pc, &loaded_at, total.into());
             }
         }
+        let tensor = Val { payload: Payload::loaded(pc, bytes), ..loaded(pc, bytes) };
         if !words || lanes(mask).all(|lane| at[lane].is_none()) {
             for &reg in dst {
-                self.ctas[c].warps[w].regs.fill(reg, mask, loaded(pc, bytes));
+                self.ctas[c].warps[w].regs.fill(reg, mask, tensor);
                 self.followers.same(warp, reg, mask);
             }
             return Ok(());
@@ -5996,7 +6083,7 @@ impl<'a> Machine<'a> {
         for (i, &reg) in dst.iter().enumerate() {
             for lane in lanes(mask) {
                 let word = at[lane].and_then(|at| self.launch.word(at, i, bytes));
-                regs.compute(lane, word.map_or(loaded(pc, bytes), Val::known));
+                regs.compute(lane, word.map_or(tensor, Val::known));
             }
             regs.put(reg, mask, Out::Row);
         }
@@ -6504,6 +6591,19 @@ impl<'a> Machine<'a> {
         Ok(mask)
     }
 
+    /// CTAs taking part in a `tcgen05` `cta_group::{1,2}` operation issued by CTA `c`: CTA `c` alone
+    /// for group 1, or the aligned CTA pair `(c & !1)..(c & !1) + 2` in any even-sized cluster for group 2.
+    pub(super) fn product_ctas(&self, c: usize, group: u32) -> Step<Range<usize>> {
+        match group {
+            1 => Ok(c..c + 1),
+            2 if self.ctas.len().is_multiple_of(2) => {
+                let pair = c & !1;
+                Ok(pair..pair + 2)
+            }
+            _ => Err("cta_group::2 needs an even cluster of CTAs".into()),
+        }
+    }
+
     /// `tcgen05.mma`: B out of the shared memory of every CTA in the group, A out of it too or out of their tensor
     /// memory, the product into their tensor memory.
     fn tensor_product(
@@ -6515,11 +6615,7 @@ impl<'a> Machine<'a> {
         let PtxInst::Tcgen05Mma { group, kind, dst, a, b, idesc, scales, accumulate } = inst else {
             return Err("is not a tensor product".into());
         };
-        let ctas = match group {
-            1 => c..c + 1,
-            _ if self.ctas.len() == 2 => 0..2,
-            _ => return Err("cta_group::2 needs a cluster of 2 CTAs".into()),
-        };
+        let ctas = self.product_ctas(c, *group)?;
         let regs = &self.ctas[c].warps[w].regs;
         let idesc = self.known(regs.get(*idesc, lane), "an instruction descriptor")?;
         let a = match a {
@@ -6597,11 +6693,7 @@ impl<'a> Machine<'a> {
         let by = Agent { queue: Some(queue), ..self.agent(c, w, lane, Proxy::Tensor) };
         let from = decode_smem_matrix_desc(desc).start;
         let to = self.shared_addr(place, dst)?;
-        let ctas = match group {
-            1 => c..c + 1,
-            _ if self.ctas.len() == 2 => 0..2,
-            _ => return Err("cta_group::2 needs a cluster of 2 CTAs".into()),
-        };
+        let ctas = self.product_ctas(c, group)?;
         let mut causes = Vec::new();
         for cta in ctas {
             self.shared_causes(&mut causes, cta, &[(from, 512)], false)?;
@@ -6683,14 +6775,19 @@ fn packed(parts: impl Iterator<Item = Val>, bits: u32) -> Val {
     for (i, part) in parts.enumerate() {
         out.bits |= (part.bits & ((1u64 << bits) - 1)) << (bits * i as u32);
         out.by = out.by.max(part.by);
+        let bytes = bits / 8;
+        out.payload.insert(i as u32 * bytes, part.payload, 0, bytes);
     }
-    if out.is_known() { out } else { Val { bits: ANYTHING, by: out.by } }
+    if out.is_known() { out } else { Val { bits: ANYTHING, ..out } }
 }
 
 /// Word `word` of a store of `vals`, `bytes` each, at shared byte `at`, in its place in the word.
 fn store_word(vals: &[Val], bytes: u32, at: u32, word: usize) -> Val {
     let shifted = |val: Val, by: u32| {
-        if val.is_known() { Val::known(val.bits << by & 0xffff_ffff) } else { val }
+        if val.is_known() { return Val::known(val.bits << by & 0xffff_ffff); }
+        let mut payload = Payload::EMPTY;
+        payload.insert(by / 8, val.payload, 0, 4 - by / 8);
+        Val { payload, ..val }
     };
     match bytes {
         4 => vals[word],
@@ -6700,7 +6797,10 @@ fn store_word(vals: &[Val], bytes: u32, at: u32, word: usize) -> Val {
             match (val.is_known(), word % words) {
                 (true, at @ (0 | 1)) => Val::known(val.bits >> (32 * at) & 0xffff_ffff),
                 (true, _) => Val::known(0),
-                (false, _) => Val { bits: ANYTHING, by: val.by },
+                (false, at) => {
+                    let payload = val.payload.bytes((at % 2) as u32 * 4, 4);
+                    Val { bits: ANYTHING, payload, ..val }
+                }
             }
         }
         _ => {
@@ -6722,7 +6822,7 @@ fn load_word(smem: &Shadow, at: u32, bytes: u32) -> Val {
             if low.is_known() {
                 Val::known(low.bits >> (8 * (at % 4)) & mask)
             } else {
-                Val::within(0, mask, low.by)
+                Val { payload: low.payload.bytes(at % 4, bytes), ..Val::within(0, mask, low.by) }
             }
         }
         _ => packed([low, smem.val(at as usize / 4 + 1)].into_iter(), 32),
@@ -6741,7 +6841,7 @@ fn loaded(pc: usize, bytes: u32) -> Val {
 fn merged(old: Val, new: Val, touched: u8) -> Val {
     let by = old.by.max(new.by);
     if by != 0 {
-        return Val { bits: ANYTHING, by };
+        return Val { bits: ANYTHING, by, payload: old.payload.replace(new.payload, touched) };
     }
     let mask = (0..4).filter(|b| touched >> b & 1 == 1).fold(0u64, |m, b| m | 0xff << (8 * b));
     Val::known(old.bits & !mask | new.bits & mask)

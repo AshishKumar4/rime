@@ -550,7 +550,7 @@ impl Numbers {
             PtxInst::Tcgen05Cp { group, dst, src } => {
                 let lane = mask.trailing_zeros() as usize;
                 let (from, to) = (matrix(held(lane, *src)?), machine.shared_addr((c, w, lane), dst)?);
-                let ctas = if *group == 1 { c..c + 1 } else { 0..machine.ctas.len() };
+                let ctas = machine.product_ctas(c, *group)?;
                 for c in ctas {
                     for (row, nth) in (0..32).flat_map(|row| (0..4).map(move |nth| (row, nth))) {
                         let at = semantics::operand_address(from, 1, true, row, 4 * nth);
@@ -612,7 +612,7 @@ impl Numbers {
         let idesc = held(*idesc)?;
         let bit = |at: u32| idesc >> at & 1 == 1;
         let Product { rows: m, columns: n, k, by_row } = Product::of(*kind, idesc)?;
-        let ctas = if *group == 1 { c..c + 1 } else { 0..machine.ctas.len() };
+        let ctas = machine.product_ctas(c, *group)?;
         if ctas.len() > 1 && m != 256 {
             return Err(format!("{m} rows of two CTAs are not worked out"));
         }
