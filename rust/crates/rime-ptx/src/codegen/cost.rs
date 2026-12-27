@@ -1022,9 +1022,12 @@ fn gemm_work(
     Some(Work {
         device_bytes: operands + result + aggregate_side_bytes as f64,
         l2_bytes: a_lying + b_lying + result + extra_l2_bytes,
-        // Both the copy into shared memory and the tensor core's
-        // read cross the data path. A raw slot adds a second pair.
-        shared_bytes: 2.0 * (staged + moved),
+        // `mem.l1BytesPerCycle` (128 B/clk/SM) is the unidirectional LSU SMEM port rate
+        // that the shipped GBDT and `staged` counts were calibrated against; counting
+        // both TMA write and tensor-core read (`2 * staged`) caps B300 128x256 tcgen05
+        // below tensor peak and hides hook replay deltas under a synthetic SMEM floor.
+        // A raw-slot settle (`moved`) still pays two extra LSU transfers (`ld` + `st`).
+        shared_bytes: staged + 2.0 * moved,
         integer_operations: tensor.integer_operations + producer_work.integer_operations,
         operations: tensor.operations + producer_work.operations,
         exponentials: tensor.exponentials + producer_work.exponentials,
@@ -1560,7 +1563,10 @@ fn rank_dense_gemm_tiles(
                 && (req.persistent || req.uses_clc)
                 && req.m >= 128
             {
-                vec![0, 64, 128]
+                // Persistent dense Hopper at m >= 128 compares 2-WG ping-pong 64xN (`0`)
+                // against 2-WG cooperative 128xN (`128`); 1-WG 64xN (`64`) keeps identical
+                // occupancy and tile traffic without overlapping epilogue and WGMMA.
+                vec![0, 128]
             } else {
                 vec![64, 128]
             },
