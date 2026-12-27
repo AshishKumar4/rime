@@ -13278,6 +13278,9 @@ mod tests {
                 ];
                 let rets = [BufferContract { dtype: BufferDType::F32, rank: 2, dims: [m as u64, n as u64, 1, 1, 1] }];
                 let ev = Evidence::of(&kern, &args, &rets, &[]).expect("K96 floor evidence");
+                let (priced, _) = crate::codegen::cost::gemm_launch_geometry(&req, &lp, &b300, GemmReads::NONE).unwrap();
+                assert_eq!(priced.nvfp4_k96_flops, 2.0 * ev.work.macs_4_k96 as f64);
+                assert_eq!(priced.nvfp4_flops + priced.nvfp4_k96_flops, 2.0 * expected_total_macs as f64);
                 assert_eq!(ev.work.macs_4_k96, expected_k96_macs, "K96 MAC tally for {m}x{n}x{k}");
                 assert_eq!(
                     ev.work.macs.get(&4).copied().unwrap_or(0),

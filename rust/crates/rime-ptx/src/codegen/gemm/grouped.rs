@@ -4816,9 +4816,6 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                 body.push("setp.eq.u64 %p_mc, %rd_mc_ep, 0;".into());
                 body.push(format!("@!%p_mc bra L_MC_{tag}_TAIL;"));
                 body.push("ld.global.v4.u32 {%r_mc_w0, %r_mc_w1, %r_mc_w2, %r_mc_w3}, [%rd_mc_src];".into());
-                if !vec_sides.is_empty() {
-                    read.hooked.load_col_vector_sides(body, first_el, &vec_sides, per_piece, tag);
-                }
                 let pair_out = if made_as == Dtype::Bf16 { "bf16x2" } else { "f16x2" };
                 for w in 0..4u32 {
                     let word = format!("%r_mc_w{w}");
@@ -4830,6 +4827,8 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                         body.push("cvt.f32.f16 %f_tg_e, %h_mc0;".into());
                     }
                     body.push(format!("add.u32 %r_mc_n, %r_mc_col, {};", 2 * w));
+                    let current = Element { col: "%r_mc_n", ..first_el };
+                    read.hooked.load_col_vector_sides(body, current, &vec_sides, 2 * w, tag);
                     let made0 = emit_el_pre(body, 2 * w);
                     body.push(format!("mov.f32 %f_mc_lo, {made0};"));
                     if stored == Dtype::Bf16 {

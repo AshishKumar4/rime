@@ -193,14 +193,12 @@ pub fn register(program: &Program, value: Value) -> String {
 
 /// Contiguous column-aligned `Node::Side` operands of `program` eligible for 128-bit `v4` vector loads
 /// over a run of `length` columns, returned as `(side_index, base_slot)`.
-/// BF16/F16 sides stay packed as `b32` pairs in `%hkvp` (`length / 2` regs per side), allowing up to 12
-/// 16-bit sides (or 48 total vector-side registers) without spilling.
+/// Each side keeps exactly one 16-byte instruction's result live,
+/// reusing the same four registers when its next columns are needed.
 pub fn col_vector_sides(program: &Program, length: u32) -> Vec<(u8, u32)> {
-    const REG_BUDGET: u32 = 48;
     let mut out = Vec::new();
     let mut f32_slot = 0u32;
     let mut pair_slot = 0u32;
-    let mut used_regs = 0u32;
     for (idx, laid) in program.sides().iter().enumerate() {
         let side = idx as u8;
         let used_as_side = program.nodes().iter().any(|n| matches!(*n, Node::Side(s) if s == side));
@@ -216,28 +214,19 @@ pub fn col_vector_sides(program: &Program, length: u32) -> Vec<(u8, u32)> {
         if !(length * laid.dtype.bytes()).is_multiple_of(16) {
             continue;
         }
-        let regs = match laid.dtype {
-            Dtype::Bf16 | Dtype::F16 => length / 2,
-            Dtype::F32 => length,
-            _ => continue,
-        };
-        if used_regs + regs > REG_BUDGET {
-            continue;
-        }
         let base = match laid.dtype {
             Dtype::Bf16 | Dtype::F16 => {
                 let b = pair_slot;
-                pair_slot += regs;
+                pair_slot += 4;
                 b
             }
             Dtype::F32 => {
                 let b = f32_slot;
-                f32_slot += regs;
+                f32_slot += 4;
                 b
             }
             _ => unreachable!(),
         };
-        used_regs += regs;
         out.push((side, base));
     }
     out
@@ -376,9 +365,9 @@ pub fn emit_where_preloaded(
             Node::Side(side) => {
                 if let Some(&(_, base)) = preloaded.iter().find(|&&(s, _)| s == side) {
                     match program.sides()[usize::from(side)].dtype {
-                        Dtype::F32 => body.push(format!("mov.f32 {dst}, {VECTOR_SIDE}{};", base + elem_idx)),
+                        Dtype::F32 => body.push(format!("mov.f32 {dst}, {VECTOR_SIDE}{};", base + elem_idx % 4)),
                         Dtype::Bf16 => {
-                            let word = base + elem_idx / 2;
+                            let word = base + elem_idx / 2 % 4;
                             if elem_idx.is_multiple_of(2) {
                                 body.push(format!("shl.b32 {INDEX}3, {VECTOR_PAIR}{word}, 16;"));
                             } else {
@@ -387,7 +376,7 @@ pub fn emit_where_preloaded(
                             body.push(format!("mov.b32 {dst}, {INDEX}3;"));
                         }
                         Dtype::F16 => {
-                            let word = base + elem_idx / 2;
+                            let word = base + elem_idx / 2 % 4;
                             body.push(format!("mov.b32 {{{HALF}0, {HALF}1}}, {VECTOR_PAIR}{word};"));
                             let h = if elem_idx.is_multiple_of(2) { format!("{HALF}0") } else { format!("{HALF}1") };
                             body.push(format!("cvt.f32.f16 {dst}, {h};"));

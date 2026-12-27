@@ -842,6 +842,12 @@ pub fn multiplied(field: &str, flops: f64) -> Result<Work, FactsError> {
 /// products are i128 (two i64 factors never overflow it) rounded once to f64; doubling is exact.
 pub fn nvfp4_product(rows_columns: i64, depth: i64, wide: bool) -> Work {
     let extended = if wide { (depth / 256) * 192 } else { 0 };
+    nvfp4_product_depths(rows_columns, depth, extended)
+}
+
+/// Work for a launch whose split and tail schedule determines exactly
+/// how much of its depth runs on the K96 tensor instructions.
+pub fn nvfp4_product_depths(rows_columns: i64, depth: i64, extended: i64) -> Work {
     Work {
         nvfp4_flops: 2.0 * (rows_columns as i128 * (depth - extended) as i128) as f64,
         nvfp4_k96_flops: 2.0 * (rows_columns as i128 * extended as i128) as f64,

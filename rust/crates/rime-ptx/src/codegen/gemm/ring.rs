@@ -1496,15 +1496,13 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                     body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
                     body.push(format!("@!%p_store bra L_EPSUB_{sub};"));
                     hooked.hold(body, &["%f0"], element, req.accurate, &held);
-                    if !vec_sides.is_empty() {
-                        hooked.load_col_vector_sides(body, element, &vec_sides, vlen, &format!("EP{sub}"));
-                    }
                     for e in 0..vlen {
                         let i = sub + e;
                         let reg = format!("%f{i}");
                         body.push(format!("add.u32 %r_c1, %r_gcol, {i};"));
                         body.push("setp.lt.u32 %p_col_ok, %r_c1, %r_ldo;".into());
                         body.push(format!("@!%p_col_ok bra L_EPM_{i};"));
+                        hooked.load_col_vector_sides(body, element, &vec_sides, e, &format!("EP{sub}"));
                         let kept = Some(Kept { column: i, width: chunk });
                         let out = hooked.element_held_preloaded(
                             body,
@@ -1943,6 +1941,21 @@ fn emit_ring_rejoin_dealloc(body: &mut Vec<String>, cta_group: u32, cta_mod: &st
     body.push(format!(
         "tcgen05.dealloc.{cta_mod}.sync.aligned.b32 %r_tmem_base, {tmem_columns};"
     ));
+}
+
+/// The K96 instructions issue eight times per complete group of three
+/// K stages. The emitter and the cost model share the admission rule.
+pub(crate) fn k96_triples(target: TargetSm, req: GemmPlanRequest, plan: GemmLaunchPlan, b_kn: bool) -> bool {
+    use super::plan::GemmKernelKind;
+    matches!(target, TargetSm::Sm103a)
+        && matches!(req.dtype, MmaDType::NvFp4)
+        && matches!(req.scale_mode, GemmScaleMode::BlockScaledNvFp4)
+        && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
+        && !(req.kind == GemmKernelKind::GroupedGmm && req.gather_mode == GemmGatherMode::GatheredRows && plan.uses_tma)
+        && !b_kn
+        && plan.swizzle == SwizzleMode::B128
+        && plan.tile_k == 256
+        && plan.stages >= 2
 }
 
 /// Family-specific configuration driving the ONE unified Blackwell 256-thread 3-role `RingPipeline`.
@@ -3068,17 +3081,7 @@ fn build_ws_tcgen05_kernel(
         }
     }
     body.push("mov.u32 %r_kidx, %r_kstart;".into());
-    let uses_sm103_k96 = matches!(cfg.target_sm, TargetSm::Sm103a)
-        && matches!(req.dtype, MmaDType::NvFp4)
-        && matches!(req.scale_mode, GemmScaleMode::BlockScaledNvFp4)
-        && !is_const_fp4
-        && !a_copied
-        && b_kn_atom_bytes.is_none()
-        && plan.swizzle == SwizzleMode::B128
-        && plan.tile_k == 256
-        && stages >= 2
-        && !has_step_scales;
-    if uses_sm103_k96 {
+    if k96_triples(cfg.target_sm, req, plan, b_kn_atom_bytes.is_some()) {
         emit_sm103_k96_triple_loop(
             &mut body,
             cta_group,

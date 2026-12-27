@@ -14,7 +14,7 @@ use rime_facts::catalog::target_for_sm;
 use rime_facts::gbdt::LaunchFeatureInput;
 use rime_facts::quote::{quote, rank_key, sku_of};
 use rime_facts::work::{
-    Chain, PricedTarget, Work, launch_seconds, mode_work_field, multiplied, nvfp4_product, units,
+    Chain, PricedTarget, Work, launch_seconds, mode_work_field, multiplied, nvfp4_product_depths, units,
 };
 
 use crate::codegen::attention::{
@@ -36,7 +36,7 @@ use crate::codegen::gemm::plan::{
 use crate::codegen::gemm::staging::SETTLE_THREADS;
 use crate::codegen::hooks::emit::Run;
 use crate::codegen::hooks::{Axis, Binary, Coordinate, Dtype as HookDtype, Node, Unary};
-use crate::codegen::ir::{MmaDType, SwizzleMode, hopper_setmaxnreg_budgets};
+use crate::codegen::ir::{MmaDType, SwizzleMode};
 use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::gated_read::{
@@ -148,6 +148,23 @@ fn gemm_cta_k_steps(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
     }
 }
 
+/// A TMA warp hands loaded rows to the warp that clears the
+/// out-of-part rows and signals the consumer. The software copiers
+/// share that barrier. Only a fully asynchronous pair of Blackwell
+/// copies can arrive directly without the intermediate handoff.
+fn tgmm_handoff(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFamily, reads: GemmReads) -> bool {
+    if !req.kind.is_tgmm() { return false; }
+    let TgmmLoads::MnMajor { a, b } = TgmmLoads::planned(*req, *plan, reads) else { return false };
+    match family {
+        NvidiaIsaFamily::HopperWgmmaTma => true,
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+            let asynchronous = |columns| crate::codegen::gemm::grouped::mn_row_byte_align(req.dtype, columns) >= 4;
+            a.tma || b.tma || reads.a.is_some() || reads.b.is_some() || !asynchronous(req.n) || !asynchronous(req.k)
+        }
+        _ => false,
+    }
+}
+
 /// What one program waits for in turn: each step's products, which add to the last step's, the barrier
 /// that ends the step, and its copy. Hopper warp-specialized, Blackwell 3-role `tcgen05` TMA, and
 /// `mma.sync` ring loops overlap copies across the multi-stage ring; only serial fallback loops wait
@@ -192,35 +209,11 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
     } else {
         (0.0, 0.0)
     };
-    // On `TgmmLoads::MnMajor` async-ring families (Blackwell `ring.rs:3665,3693-94`, Hopper), any
-    // non-TMA operand that cannot use `cp.async.mbarrier.arrive.noinc` (hooked or unaligned stride)
-    // signals the stage `mbarrier` from software; parallel A/B copiers share one stage barrier.
-    // `stages_rows` consumers wait on the same stage barrier as bare TMA (producer-side raw-slot
-    // handoff overlaps inside the ring and is priced on `staged_producer_chain`, not `main_chain`).
-    // `TgmmLoads::Transposed` (and SM80/SM120) runs `bar.sync` regardless of hooks.
-    let extra_barriers = if req.kind.is_tgmm()
-        && matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma)
-    {
-        match TgmmLoads::planned(*req, *plan, reads) {
-            TgmmLoads::MnMajor { a, b } => {
-                let a_sync = !a.tma
-                    && (reads.a.is_some()
-                        || crate::codegen::gemm::grouped::mn_row_byte_align(req.dtype, req.n) < 4);
-                let b_sync = !b.tma
-                    && (reads.b.is_some()
-                        || crate::codegen::gemm::grouped::mn_row_byte_align(req.dtype, req.k) < 4);
-                if a_sync || b_sync { steps } else { 0.0 }
-            }
-            TgmmLoads::KMajor | TgmmLoads::Transposed => 0.0,
-        }
-    } else {
-        0.0
-    };
+    let handoff = tgmm_handoff(req, plan, family, reads);
     let waited = match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => Chain {
             products: steps,
             columns,
-            barriers: extra_barriers,
             stores: ep_stores,
             store_bytes: ep_store_bytes,
             ..Chain::default()
@@ -232,7 +225,6 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
             Chain {
                 products: steps * wgs_per_tile,
                 columns: columns * wgs_per_tile,
-                barriers: extra_barriers,
                 stores: ep_stores,
                 store_bytes: ep_store_bytes,
                 ..Chain::default()
@@ -241,7 +233,6 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
         NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => Chain {
             mma_products: steps,
             mma_columns: columns,
-            barriers: extra_barriers,
             ..Chain::default()
         },
     };
@@ -255,7 +246,7 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
         _ => Chain {
             whole_copies: steps,
             whole_copy_bytes: staged,
-            barriers: steps + extra_barriers,
+            barriers: steps + if handoff { steps } else { 0.0 },
             ..waited
         },
     }
@@ -359,26 +350,31 @@ impl HookReadProfile {
         raw: Option<RawOperand>,
         per_piece: u32,
         tile: [u32; 2],
-        allow_hold: bool,
+        held_columns: Option<u32>,
+        vector_share: f64,
         l2_miss_frac: f64,
     ) -> Self {
         let [tile_rows, tile_cols] = tile;
-        let piece = f64::from(per_piece.max(1));
+        let piece = f64::from(per_piece);
         let rows_div = f64::from(tile_rows.max(1));
         let cols_div = f64::from(tile_cols.max(1));
         if let Some(read) = read {
-            let held = if allow_hold {
-                Hooked::of(read.program, Role::A).held(Run {
+            // The copier computes held nodes once at the beginning of
+            // every nonempty piece, before choosing between vector and
+            // scalar loads. A partial last piece pays for a whole hold.
+            let (held, per_element) = if let Some(columns) = held_columns {
+                let held = Hooked::of(read.program, Role::A).held(Run {
                     along: Coordinate::Col,
-                    length: per_piece.clamp(1, u32::from(u16::MAX)) as u16,
-                })
+                    length: per_piece as u16,
+                });
+                (held, f64::from(columns.div_ceil(per_piece)) / f64::from(columns))
             } else {
-                vec![false; read.program.nodes().len()]
+                (vec![false; read.program.nodes().len()], 1.0)
             };
+            let vectors = crate::codegen::hooks::emit::col_vector_sides(read.program, per_piece);
             let mut out = Self::default();
             for (idx, node) in read.program.nodes().iter().enumerate() {
-                let is_held = held.get(idx).copied().unwrap_or(false);
-                let w = if is_held { 1.0 / piece } else { 1.0 };
+                let w = if held[idx] { per_element } else { 1.0 };
                 match node {
                     Node::Unary(
                         Unary::Rsqrt
@@ -442,8 +438,10 @@ impl HookReadProfile {
                                 matches!(col_ax, Axis::Broadcast | Axis::Slot { .. });
                             let l1_per_elem = if is_col_coord_indep {
                                 1.0 / cols_div
+                            } else if entry.is_none() && vectors.iter().any(|&(side, _)| side == *s) {
+                                vector_share * bytes / 16.0 + (1.0 - vector_share)
                             } else {
-                                1.0 / piece
+                                1.0
                             };
                             out.l1_stall_ops = out.l1_stall_ops.max(l1_per_elem);
                             if l2_miss_frac > 0.0 {
@@ -618,17 +616,21 @@ fn gemm_work(
     let (rows, columns) =
         (tiles_m.checked_mul(i64::from(plan.tile_m))?, tiles_n.checked_mul(i64::from(plan.tile_n))?);
     let area = rows.checked_mul(columns)?;
-    let wide_nvfp4_k96 = matches!(facts.target_sm, rime_facts::TargetSm::Sm103a)
-        && matches!(req.dtype, MmaDType::NvFp4)
-        && matches!(req.scale_mode, GemmScaleMode::BlockScaledNvFp4)
-        && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
-        && plan.tile_k == 256
-        && plan.swizzle == SwizzleMode::B128
-        && plan.stages >= 2
-        && plan.uses_tma
-        && plan.b_uses_tma;
     let tensor = match req.dtype {
-        MmaDType::NvFp4 | MmaDType::MxFp4 => nvfp4_product(area, depth, wide_nvfp4_k96),
+        MmaDType::NvFp4 | MmaDType::MxFp4 => {
+            let wide = crate::codegen::gemm::ring::k96_triples(facts.target_sm, *req, *plan, b_kn);
+            let extended = if wide {
+                // Each split gets floor(steps/splits) steps, plus one
+                // for the first remainder splits. Tails cannot combine
+                // across independent accumulators.
+                let steps = depth / i64::from(plan.tile_k);
+                let splits = if req.kind.is_dense() { i64::from(plan.splits.max(1)) } else { 1 };
+                let (base, more) = (steps / splits, steps % splits);
+                let triples = (splits - more) * (base / 3) + more * ((base + 1) / 3);
+                triples * 3 * i64::from(plan.tile_k)
+            } else { 0 };
+            nvfp4_product_depths(area, depth, extended)
+        }
         dtype => products_of(dtype, 2.0 * area as f64 * depth as f64)?,
     };
     let steps = tiles_m as f64 * tiles_n as f64 * (depth / i64::from(plan.tile_k)) as f64;
@@ -643,7 +645,7 @@ fn gemm_work(
     let a_lying = lying(reads.a, a_rows)?;
     let b_lying = lying(reads.b, plan.tile_n)?;
     let staged = steps * (f64::from(a_rows) + f64::from(plan.tile_n)) * f64::from(plan.tile_k) * element;
-    let per_piece_prod = (16 / (req.dtype.element_bits() / 8).max(1)).max(1);
+    let per_piece_prod = 16 / req.dtype.checked_tile_bytes(1)?;
     let narrow_conv = if matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16) { 0.5 } else { 1.0 };
     let mut moved = 0.0;
     let mut extra_int_ops = 0.0;
@@ -711,7 +713,8 @@ fn gemm_work(
                         Some(raw_op),
                         per_piece_prod,
                         [op_rows, plan.tile_k],
-                        allow_hold,
+                        allow_hold.then_some(plan.tile_k),
+                        f64::from(u8::from(allow_hold)),
                         l2_miss_frac,
                     );
                     let (widen_int, widen_conv) = match raw_op {
@@ -766,7 +769,8 @@ fn gemm_work(
                             Some(raw_op),
                             1,
                             [plan.tile_k, op_cols],
-                            false,
+                            None,
+                            0.0,
                             l2_miss_frac,
                         );
                         extra_fp_ops += prof.fp_ops * valid;
@@ -814,14 +818,14 @@ fn gemm_work(
                         };
                         let vec_elems = valid * vec_frac;
                         let scalar_elems = valid - vec_elems;
-                        // `grouped.rs:4078-4100` hoists row-invariant held nodes (`length = per_piece`)
-                        // once per piece BEFORE branching to the vector vs scalar tail path (`:4153`).
+                        // MN-major copies skip empty pieces at the physical row boundary.
                         let prof = HookReadProfile::from_read(
                             hook_read,
                             Some(raw_op),
                             per_piece,
                             [plan.tile_k, op_cols],
-                            true,
+                            Some(width),
+                            vec_frac,
                             l2_miss_frac,
                         );
                         let (widen_int, unpack_conv) = match raw_op {
@@ -855,6 +859,17 @@ fn gemm_work(
     }
     let main_chain = gemm_chain(req, plan, family, reads);
     let mut chains = vec![main_chain];
+    if main_chain.copies > 0.0 && tgmm_handoff(req, plan, family, reads) {
+        // The zeroing warp and the consumer overlap. Price their
+        // independent critical paths, never the sum of both latencies.
+        chains.push(Chain {
+            copies: main_chain.copies,
+            copy_bytes: main_chain.copy_bytes,
+            stages: main_chain.stages,
+            barriers: main_chain.copies,
+            ..Chain::default()
+        });
+    }
     if let Some(prod_chain) = staged_producer_chain(
         facts,
         programs,
@@ -915,7 +930,10 @@ fn gemm_launch_geometry_with_hooks(
         .map_or(u32::MAX, |v| v.min(u64::from(u32::MAX)) as u32);
     let (by_regs, by_tmem) = match facts.family {
         NvidiaIsaFamily::HopperWgmmaTma => {
-            let (prod_regs, cons_regs) = hopper_setmaxnreg_budgets(1 + plan.warpgroups, 1);
+            let (prod_regs, cons_regs) = crate::codegen::gemm::persistent::hopper_gemm_setmaxnreg_budgets(
+                plan.warpgroups, reads.a.is_some() || reads.b.is_some(),
+                req.scale_mode == GemmScaleMode::StepScales1x128, plan.tile_n,
+            );
             let cta_regs = 128u32
                 .saturating_mul(prod_regs)
                 .saturating_add(plan.warpgroups.saturating_mul(128).saturating_mul(cons_regs));
@@ -935,7 +953,7 @@ fn gemm_launch_geometry_with_hooks(
     Some((work, (programs, resident, plan.threads_per_block, plan.smem_bytes)))
 }
 
-fn gemm_launch_geometry(
+pub(super) fn gemm_launch_geometry(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
     facts: &NvidiaTargetFacts,
@@ -5397,6 +5415,17 @@ mod tests {
             };
             let bare_tg = plan_grouped_tgmm_called(tgmm_spec, h100, Hooks::default()).unwrap().launch_plan.unwrap();
             let rms_tg = plan_grouped_tgmm_called(tgmm_spec, h100, rms_hooks).unwrap().launch_plan.unwrap();
+            // A row-broadcast reciprocal square root runs once per
+            // occupied 16-byte piece, including the scalar tail.
+            let hooks = OperandReadHooks::from_hooks(rms_hooks);
+            let held = |n| {
+                let req = GemmPlanRequest { n, ..tgmm_req };
+                let work = gemm_work(&req, &rms_tg, &h100, hooks.reads(), hooks, false, [1, 1]).unwrap();
+                work.exponentials / (f64::from(req.m) * f64::from(req.k.div_ceil(rms_tg.tile_n)))
+            };
+            let piece = 16 / tgmm_req.dtype.checked_tile_bytes(1).unwrap();
+            assert_eq!(held(piece), 1.0);
+            assert_eq!(held(piece + 1), held(2 * piece));
             let t_bare = gemm_plan_seconds_hooked(&tgmm_req, &bare_tg, &h100, false, OperandReadHooks::NONE).unwrap().unwrap();
             let t_rms = gemm_plan_seconds_hooked(&tgmm_req, &rms_tg, &h100, false, OperandReadHooks::from_hooks(rms_hooks)).unwrap().unwrap();
             assert!(

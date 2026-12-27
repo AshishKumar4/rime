@@ -489,7 +489,6 @@ impl StagedRows<'_> {
                 rows: read.rows,
                 cols: k,
             };
-            let element_first = Element { col: "%r_sg_kw", ..element_row };
             body.push(format!("mov.u32 %r_sg_p, {thread};"));
             body.push(format!("L_SETTLE_{tag}:"));
             body.push(format!("setp.ge.u32 %p_sg_end, %r_sg_p, {total_pieces};"));
@@ -548,9 +547,6 @@ impl StagedRows<'_> {
             body.push(format!("mad.lo.u32 %r_sg_kw, %r_sg_pcol, {elements}, %r_sg_k0;"));
             body.push("min.u32 %r_sg_kc, %r_sg_kw, %r_sg_klast;".into());
             read.hooked.hold(body, &["%f_sg_e0"], element_row, read.accurate, &held);
-            if !vec_sides.is_empty() {
-                read.hooked.load_col_vector_sides(body, element_first, &vec_sides, elements, tag);
-            }
             let per_word = elements / 4;
             for j in 0..4u32 {
                 for slot in 0..per_word {
@@ -560,6 +556,7 @@ impl StagedRows<'_> {
                     } else {
                         body.push(format!("add.u32 %r_sg_kc, %r_sg_kw, {e};"));
                     }
+                    read.hooked.load_col_vector_sides(body, element_row, &vec_sides, e, tag);
                     body.push(format!("setp.lt.u32 %p_sg_kin, %r_sg_kc, {k};"));
                     body.push("and.pred %p_sg_kin, %p_sg_kin, %p_sg_rin;".into());
                     body.push("min.u32 %r_sg_kc, %r_sg_kc, %r_sg_klast;".into());

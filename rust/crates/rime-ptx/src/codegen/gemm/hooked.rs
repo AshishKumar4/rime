@@ -617,18 +617,24 @@ impl<'a> Hooked<'a> {
         col_vector_sides(self.program, length)
     }
 
-    /// Vector-loads every side in `vec_sides` at `element` (its run's first column, unclamped) into `%hkv*`.
+    /// Load each side at the start of its next hardware vector.
+    /// `element` names the current column, before tail clamping.
     pub fn load_col_vector_sides(
         &self,
         body: &mut Vec<String>,
         element: Element<'_>,
         vec_sides: &[(u8, u32)],
-        length: u32,
+        index: u32,
         tag: &str,
     ) {
+        if vec_sides.is_empty() { return; }
         self.at_site(&[], element, false, |site| {
             for &(side, base_slot) in vec_sides {
-                emit_load_col_side_vec(body, self.program, site, side, length, base_slot, tag);
+                let length = 16 / self.program.sides()[usize::from(side)].dtype.bytes();
+                if index.is_multiple_of(length) {
+                    let tag = format!("{tag}_{index}");
+                    emit_load_col_side_vec(body, self.program, site, side, length, base_slot, &tag);
+                }
             }
         });
     }
