@@ -260,6 +260,14 @@ fn is_small_float(element: Element) -> bool {
     element.class() == Class::Float && element.width() == 8 && element.is_number()
 }
 
+/// Operand and result types after decoding byte floats on the device.
+/// Pricing before partitioning and lowering after it use the same types.
+pub(crate) fn device_dot_types(dot: &Dot, [a, b, to]: [Element; 3]) -> [Element; 3] {
+    let operand = |ty| if is_small_float(ty) { Element::Bf16 } else { ty };
+    let result = if is_small_float(to) && dot.accumulator.is_none() { Element::F32 } else { to };
+    [operand(a), operand(b), result]
+}
+
 impl Maker<'_> {
     /// Whether `node` converts to or from small floats (`is_small_float`), and is then of their bits, as
     /// `number.rs` has them. They are decoded to floats of 32 bits, which hold every one of them, and encoded from floats
@@ -267,20 +275,22 @@ impl Maker<'_> {
     /// nothing is rounded twice before it is small: integers of more than 53 bits are, once, to a float far larger than
     /// any small one.
     fn small_floats(&mut self, node: &Node) -> bool {
-        if let (Op::Dot(dot), [a, b], [result]) = (&node.op, &node.operands[..], &node.results[..])
-            && [a, b].iter().any(|&&v| is_small_float(self.values[v].element))
-        {
+        if let (Op::Dot(dot), [a, b], [result]) = (&node.op, &node.operands[..], &node.results[..]) {
+            let types = [*a, *b, *result].map(|v| self.values[v].element);
+            let device = device_dot_types(dot, types);
+            if types == device { return false; }
             // Byte floats are already rounded. BF16 holds all E4M3
             // and E5M2 values exactly, so ordinary GEMM and vector
             // reductions can consume them without another rounding.
-            let operands = [*a, *b].map(|v| {
-                if !is_small_float(self.values[v].element) { return v; }
+            let operands = [0, 1].map(|i| {
+                let v = node.operands[i];
+                if device[i] == types[i] { return v; }
                 let decoded = self.decoded(v);
-                self.convert(decoded, Element::Bf16)
+                self.convert(decoded, device[i])
             });
             let Shape { element, dims } = self.shape(*result);
-            if is_small_float(element) && dot.accumulator.is_none() {
-                let wide = self.op(node.op.clone(), &operands, Element::F32, &dims);
+            if device[2] != element {
+                let wide = self.op(node.op.clone(), &operands, device[2], &dims);
                 let value = self.encoded(wide, element);
                 self.becomes(value, *result);
             } else {

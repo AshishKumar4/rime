@@ -102,6 +102,9 @@ pub(super) struct Site {
     times: f64,
     /// What all devices together multiply and add.
     products: f64,
+    /// Row dimensions of a tensor-core candidate's result. Dimensions
+    /// before them are batch, after them columns.
+    matrix: Option<std::ops::Range<usize>>,
     /// How large each tensor is.
     bytes: Vec<f64>,
 }
@@ -918,9 +921,15 @@ impl Reader<'_> {
         let tensors = values.map(|value| layout.class(program, *value, barred, times)).collect();
         let mut rule = rule(program, node);
         rule.shares = shares(program, node, &rule.by, &self.floats);
-        let products = match &node.op {
-            Op::Dot(dot) => products(dot, &program.values[node.operands[0]], &program.values[node.results[0]]),
-            _ => 0.0,
+        let (products, matrix) = match &node.op {
+            Op::Dot(dot) => {
+                let [a, b, to] = [node.operands[0], node.operands[1], node.results[0]].map(|v| &program.values[v]);
+                let types = crate::composed::device_dot_types(dot, [a.element, b.element, to.element]);
+                let matrix = crate::kernel::tensor_arithmetic(dot, types)
+                    .then(|| dot.batch.len()..a.dims.len() - dot.contract.len());
+                (products(dot, a, to), matrix)
+            }
+            _ => (0.0, None),
         };
         let division = Division { along: vec![Vec::new(); rule.factors.len()], shares: BTreeMap::new() };
         let bytes = node.operands.iter().chain(&node.results).map(|value| program.values[*value].bytes() as f64).collect();
@@ -937,7 +946,7 @@ impl Reader<'_> {
                 }
             }
         }
-        layout.sites.push(Site { place, rule, tensors, division, barred, times, products, bytes });
+        layout.sites.push(Site { place, rule, tensors, division, barred, times, products, matrix, bytes });
     }
 }
 
@@ -986,7 +995,13 @@ impl Costs<'_> {
             bytes / part(&mut dims.iter().flatten().copied())
         }).sum();
         let products = site.products / part(&mut (0..parts.len()));
-        (bytes / self.speeds.memory).max(products / self.speeds.products)
+        let tensor = site.matrix.as_ref().is_some_and(|rows| {
+            let result = &site.rule.results[0];
+            let span = |dims: &[Vec<usize>]| dims.iter().flatten().map(|&i| sizes[i] / parts[i]).product();
+            crate::kernel::matrix_product(span(&result[rows.clone()]), span(&result[rows.end..]))
+        });
+        let rate = if tensor { self.speeds.products } else { self.speeds.cores };
+        (bytes / self.speeds.memory).max(products / rate)
     }
 
     /// The seconds it takes to have a tensor of `bytes` as `to` says of what devices have of it as `from` says.

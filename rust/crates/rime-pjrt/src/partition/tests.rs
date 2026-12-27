@@ -563,7 +563,8 @@ fn cards_of_one_architecture_split_at_their_own_rates() {
         devices: vec![0],
         ..Target::default()
     };
-    let (pcie, nvl) = (card("NVIDIA H100 PCIe"), card("NVIDIA H100 NVL"));
+    let (pcie, mut nvl) = (card("NVIDIA H100 PCIe"), card("NVIDIA H100 NVL"));
+    nvl.device.as_mut().unwrap().sm_count = 132;
     let options = Options::default();
     let price = |target: &Target| partition(&program, &options, target, false).unwrap().speeds;
     let (slow, fast) = (price(&pcie), price(&nvl));

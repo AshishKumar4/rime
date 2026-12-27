@@ -194,21 +194,20 @@ struct Wanted {
 /// floats of 16 or 32 bits; matrices of more than one row and column, as a product of a matrix and a vector reads
 /// each element once, and is as fast as it is read, folded in loops.
 pub(crate) fn on_tensor_cores(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> bool {
-    let operands = a.element == b.element
-        && match a.element {
-            Element::Bf16 | Element::F16 => true,
-            Element::F32 => dot.tf32,
-            _ => false,
-        };
     let (rows, columns) = dot.free(a.dims.len(), b.dims.len());
     let size = |shape: &Shape, dims: &[usize]| -> u64 { dims.iter().map(|dim| shape.dims[*dim]).product() };
     let matrices = matrix_product(size(a, &rows), size(b, &columns));
-    let types = operands && matches!(dot.accumulator, None | Some(Element::F32))
-        && matches!(to.element, Element::Bf16 | Element::F16 | Element::F32);
-    types && matrices && [a, b].iter().all(|shape| shape.count() > 0)
+    tensor_arithmetic(dot, [a.element, b.element, to.element])
+        && matrices && [a, b].iter().all(|shape| shape.count() > 0)
 }
 
-fn matrix_product(rows: u64, columns: u64) -> bool {
+pub(crate) fn tensor_arithmetic(dot: &Dot, [a, b, to]: [Element; 3]) -> bool {
+    a == b && (matches!(a, Element::Bf16 | Element::F16) || a == Element::F32 && dot.tf32)
+        && matches!(dot.accumulator, None | Some(Element::F32))
+        && matches!(to, Element::Bf16 | Element::F16 | Element::F32)
+}
+
+pub(crate) fn matrix_product(rows: u64, columns: u64) -> bool {
     rows > 1 && columns > 1
 }
 
