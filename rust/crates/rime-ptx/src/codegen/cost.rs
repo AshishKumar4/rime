@@ -994,7 +994,7 @@ fn gemm_work(
                 producer_work.l2_bytes = copied_op_bytes + extra_l2_bytes;
                 // Direct `ld.global` operand + hook-side loads cross the unified L1/SMEM
                 // crossbar (unlike L1-bypassing TMA), adding one L1 transfer alongside
-                // the `st.shared` write and tensor-core read already in `2 * staged`.
+                // `staged` (`staged + 2 * moved`).
                 moved = 0.5 * (copied_op_bytes + extra_l2_bytes);
             }
             _ => {}
@@ -1026,9 +1026,11 @@ fn gemm_work(
     Some(Work {
         device_bytes: operands + result + aggregate_side_bytes as f64,
         l2_bytes: a_lying + b_lying + result + extra_l2_bytes,
-        // Both the copy into shared memory and the tensor core's
-        // read cross the data path. A raw slot adds a second pair.
-        shared_bytes: 2.0 * (staged + moved),
+        // `mem.l1BytesPerCycle` (128 B/clk/SM) is the unidirectional LSU SMEM port rate
+        // that the shipped GBDT and `staged` counts were calibrated against; raw-slot
+        // settle (`moved`) pays two extra LSU transfers (`ld` + `st`), and direct
+        // `ld.global` MN-major staging adds one L1 crossbar crossing (`0.5 * load`).
+        shared_bytes: staged + 2.0 * moved,
         integer_operations: tensor.integer_operations + producer_work.integer_operations,
         operations: tensor.operations + producer_work.operations,
         exponentials: tensor.exponentials + producer_work.exponentials,
