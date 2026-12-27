@@ -1742,138 +1742,50 @@ fn build_chunk_cert_gadget_for(
 }
 
 /// Certifies that `returned_choices` is globally optimal for a `RegionPriceSpec` strictly through
-/// Lean-proved `validate::choice::check_choice` plus either `validate::optimal::check_optimal`
-/// (primary path, including zero-cost and LP-dual certificates) or
-/// `validate::search::check_search_cover` with exact per-leaf cost verification.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn certify_region_globally_optimal(
-    graph: &ExtractGraph,
-    region_works: &[(Work, bool, f64)],
-    spec: &RegionPriceSpec,
-    root_class: usize,
-    returned_choices: &BTreeMap<usize, usize>,
-    returned_cost: &ExactCost,
-    oracle: Option<&dyn MilpOracle>,
-    precomputed_trace: Option<&SearchTree>,
-    cert_node_budget: usize,
-    verify_step_budget: usize,
-) -> Result<bool, AlgebraError> {
-    let choice_problem = build_region_choice_problem(
-        graph,
-        region_works,
-        root_class,
-        spec.schedule == PriceSchedule::Carry,
-        &[],
+/// Pricing callbacks shared by [`certify_globally_optimal`] across region (`RegionPriceSpec`) and
+/// chunk (`ChunkPriceSpec`) certification paths.
+trait CertPricing {
+    type Evaluator;
+
+    fn choice_problem(&self) -> ChoiceProblem;
+    fn make_evaluator(&self) -> Self::Evaluator;
+    fn can_prune(eval: &Self::Evaluator) -> bool;
+    fn build_gadget(
+        &self,
+        returned_choices: &BTreeMap<usize, usize>,
+        returned_cost: &ExactCost,
+    ) -> Option<(ChoiceProblem, Objective, Choice)>;
+    fn val_levels(&self, returned_cost: &ExactCost) -> usize;
+    fn eval_partial(
+        &self,
+        eval: &mut Self::Evaluator,
+        chosen_by_cls: &[usize],
+        nodes: &[usize],
+        out: &mut [ExactSum],
     );
-    let Some((_, ret_choice)) = prune_and_rank_acyclic(graph, root_class, returned_choices) else {
-        return Ok(false);
-    };
-    if check_choice(&choice_problem, &ret_choice).is_err() {
-        return Ok(false);
-    }
-
-    let mut evaluator = RegionRawWorkEvaluator::new(spec, region_works);
-    let can_prune = evaluator.can_prune();
-
-    // Primary Lean path: `validate::optimal::check_optimal` (works with or without an LP oracle,
-    // including single-leaf zero-cost certificates).
-    if can_prune
-        && let Some((gadget_p, gadget_obj, inc_choice)) = build_region_cert_gadget_for(
-            graph,
-            region_works,
-            spec,
-            root_class,
-            returned_choices,
-            returned_cost,
-        )
-        && matches!(
-            certify_optimal_choice_outcome(
-                &gadget_p,
-                &gadget_obj,
-                &inc_choice,
-                oracle,
-                cert_node_budget,
-            ),
-            CertOutcome::Certified(_)
-        )
-    {
-        return Ok(true);
-    }
-
-    // Secondary Lean path (exact canonical ties / near-ties where `L_lo` undercuts `E_canon`, or
-    // non-monotone chains where `can_prune == false`): certify exhaustive cover through
-    // Lean-proved `validate::search::check_search_cover` and verify every leaf's exact cost.
-    let owned_trace: Option<SearchTree> = if precomputed_trace.is_some() {
-        None
-    } else {
-        let mut chosen_nodes: Vec<usize> = returned_choices.values().copied().collect();
-        chosen_nodes.sort_unstable();
-        chosen_nodes.dedup();
-        let seed = ExtractionResult {
-            chosen_by_class: returned_choices.clone(),
-            chosen_nodes,
-            total_cost: returned_cost.clone(),
-        };
-        let failed = PricingFailure::default();
-        let solved = extract_exact_dag_monotone_slice_with_trace(
-            graph,
-            root_class,
-            verify_step_budget,
-            can_prune,
-            seed,
-            |_chosen, nodes, len, out| evaluator.eval_into(&nodes[..len], out),
-            |_chosen, nodes| failed.cost(spec.sum_nodes_to_cost(region_works, nodes)),
-        );
-        evaluator.failure()?;
-        failed.checked()?;
-        match solved {
-            Some((ExactExtraction::Solved(ref best), Some(trace)))
-                if best.total_cost.cmp_exact(returned_cost) != Ordering::Less =>
-            {
-                Some(trace)
-            }
-            _ => return Ok(false),
-        }
-    };
-    let Some(trace) = precomputed_trace.or(owned_trace.as_ref()) else {
-        return Ok(false);
-    };
-    let Ok(leaves) = check_search_cover(&choice_problem, trace, can_prune) else {
-        return Ok(false);
-    };
-    let val_levels = spec.num_levels().max(returned_cost.levels.len());
-    let ret_vals: Vec<ExactSum> = (0..val_levels).map(|i| returned_cost.value_at(i)).collect();
-    let mut cur_vals = vec![ExactSum::new(); val_levels];
-    for leaf in &leaves {
-        if leaf.complete {
-            let leaf_cost = spec
-                .sum_nodes_to_cost(region_works, &leaf.chosen_nodes)
-                .map_err(AlgebraError::Facts)?;
-            if leaf_cost.cmp_exact(returned_cost) == Ordering::Less {
-                return Ok(false);
-            }
-        } else {
-            if !can_prune {
-                return Ok(false);
-            }
-            evaluator.eval_into(&leaf.chosen_nodes, &mut cur_vals);
-            if cmp_exact_sum_slices(&cur_vals, &ret_vals) == Ordering::Less {
-                return Ok(false);
-            }
-        }
-    }
-    evaluator.failure()?;
-    Ok(true)
+    fn eval_complete(
+        &self,
+        chosen_by_cls: &BTreeMap<usize, usize>,
+        nodes: &[usize],
+    ) -> Result<ExactCost, rime_facts::FactsError>;
+    fn failure(eval: &Self::Evaluator) -> Result<(), rime_facts::FactsError>;
 }
 
-/// Certifies that `returned_choices` is globally optimal for a `ChunkPriceSpec` strictly through
-/// Lean-proved `validate::choice::check_choice` plus either `validate::optimal::check_optimal`
-/// or `validate::search::check_search_cover` with exact per-leaf critical-path cost verification.
+/// Shared global-optimality certifier for both region and chunk DAG extraction.
+///
+/// Trust boundary:
+/// - Feasibility of `returned_choices` is verified by Lean-proved `validate::choice::check_choice`.
+/// - Primary path: Lean-proved `validate::optimal::check_optimal` (exact LP-dual / Lagrangian
+///   bounds, including zero-cost single-leaf proofs without an LP oracle).
+/// - Secondary path (exact canonical ties / near-ties where `L_lo` undercuts `E_canon`, or
+///   non-monotone chains where `can_prune == false`): Lean-proved `validate::search::check_search_cover`
+///   proves every rooted feasible acyclic choice matches a returned leaf. Complete leaves are
+///   checked by exact `ExactCost` comparison (`allow_pruned == false` rests on zero evaluator
+///   monotonicity assumptions). When `allow_pruned == true` (`can_prune == true`), pruned leaves
+///   rely on per-level subset monotonicity of `eval_partial` checked by `can_prune()`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn certify_chunk_globally_optimal(
+fn certify_globally_optimal<P: CertPricing>(
     graph: &ExtractGraph,
-    chunk_works: &[(Work, f64)],
-    cspec: &ChunkPriceSpec,
     root_class: usize,
     returned_choices: &BTreeMap<usize, usize>,
     returned_cost: &ExactCost,
@@ -1881,8 +1793,9 @@ pub(crate) fn certify_chunk_globally_optimal(
     precomputed_trace: Option<&SearchTree>,
     cert_node_budget: usize,
     verify_step_budget: usize,
+    pricing: &P,
 ) -> Result<bool, AlgebraError> {
-    let choice_problem = build_chunk_choice_problem(graph, chunk_works, root_class, &[]);
+    let choice_problem = pricing.choice_problem();
     let Some((_, ret_choice)) = prune_and_rank_acyclic(graph, root_class, returned_choices) else {
         return Ok(false);
     };
@@ -1890,18 +1803,12 @@ pub(crate) fn certify_chunk_globally_optimal(
         return Ok(false);
     }
 
-    let mut evaluator = ChunkCriticalPathEvaluator::new(graph, cspec, chunk_works);
-    let can_prune = evaluator.can_prune();
+    let mut evaluator = pricing.make_evaluator();
+    let can_prune = P::can_prune(&evaluator);
 
     if can_prune
-        && let Some((gadget_p, gadget_obj, inc_choice)) = build_chunk_cert_gadget_for(
-            graph,
-            chunk_works,
-            cspec,
-            root_class,
-            returned_choices,
-            returned_cost,
-        )
+        && let Some((gadget_p, gadget_obj, inc_choice)) =
+            pricing.build_gadget(returned_choices, returned_cost)
         && matches!(
             certify_optimal_choice_outcome(
                 &gadget_p,
@@ -1935,17 +1842,11 @@ pub(crate) fn certify_chunk_globally_optimal(
             can_prune,
             seed,
             |chosen_by_cls, nodes, len, out| {
-                evaluator.eval_into(chosen_by_cls, &nodes[..len], root_class, out)
+                pricing.eval_partial(&mut evaluator, chosen_by_cls, &nodes[..len], out)
             },
-            |chosen_by_cls, _nodes| {
-                failed.cost(
-                    cspec
-                        .price_dag_work_and_cost(graph, chunk_works, chosen_by_cls, root_class)
-                        .map(|(_, cost)| cost),
-                )
-            },
+            |chosen_by_cls, nodes| failed.cost(pricing.eval_complete(chosen_by_cls, nodes)),
         );
-        evaluator.failure()?;
+        P::failure(&evaluator)?;
         failed.checked()?;
         match solved {
             Some((ExactExtraction::Solved(ref best), Some(trace)))
@@ -1962,7 +1863,7 @@ pub(crate) fn certify_chunk_globally_optimal(
     let Ok(leaves) = check_search_cover(&choice_problem, trace, can_prune) else {
         return Ok(false);
     };
-    let val_levels = 2usize.max(returned_cost.levels.len());
+    let val_levels = pricing.val_levels(returned_cost);
     let ret_vals: Vec<ExactSum> = (0..val_levels).map(|i| returned_cost.value_at(i)).collect();
     let mut cur_vals = vec![ExactSum::new(); val_levels];
     let mut chosen_by_cls = vec![UNCHOSEN; graph.num_classes()];
@@ -1984,8 +1885,8 @@ pub(crate) fn certify_chunk_globally_optimal(
             continue;
         }
         if leaf.complete {
-            let (_, leaf_cost) = cspec
-                .price_dag_work_and_cost(graph, chunk_works, &chosen_map, root_class)
+            let leaf_cost = pricing
+                .eval_complete(&chosen_map, &leaf.chosen_nodes)
                 .map_err(AlgebraError::Facts)?;
             if leaf_cost.cmp_exact(returned_cost) == Ordering::Less {
                 return Ok(false);
@@ -1994,14 +1895,208 @@ pub(crate) fn certify_chunk_globally_optimal(
             if !can_prune {
                 return Ok(false);
             }
-            evaluator.eval_into(&chosen_by_cls, &leaf.chosen_nodes, root_class, &mut cur_vals);
+            pricing.eval_partial(&mut evaluator, &chosen_by_cls, &leaf.chosen_nodes, &mut cur_vals);
             if cmp_exact_sum_slices(&cur_vals, &ret_vals) == Ordering::Less {
                 return Ok(false);
             }
         }
     }
-    evaluator.failure()?;
+    P::failure(&evaluator)?;
     Ok(true)
+}
+
+struct RegionCertPricing<'a> {
+    graph: &'a ExtractGraph,
+    region_works: &'a [(Work, bool, f64)],
+    spec: &'a RegionPriceSpec,
+    root_class: usize,
+}
+
+impl<'a> CertPricing for RegionCertPricing<'a> {
+    type Evaluator = RegionRawWorkEvaluator<'a>;
+
+    fn choice_problem(&self) -> ChoiceProblem {
+        build_region_choice_problem(
+            self.graph,
+            self.region_works,
+            self.root_class,
+            self.spec.schedule == PriceSchedule::Carry,
+            &[],
+        )
+    }
+
+    fn make_evaluator(&self) -> Self::Evaluator {
+        RegionRawWorkEvaluator::new(self.spec, self.region_works)
+    }
+
+    fn can_prune(eval: &Self::Evaluator) -> bool {
+        eval.can_prune()
+    }
+
+    fn build_gadget(
+        &self,
+        returned_choices: &BTreeMap<usize, usize>,
+        returned_cost: &ExactCost,
+    ) -> Option<(ChoiceProblem, Objective, Choice)> {
+        build_region_cert_gadget_for(
+            self.graph,
+            self.region_works,
+            self.spec,
+            self.root_class,
+            returned_choices,
+            returned_cost,
+        )
+    }
+
+    fn val_levels(&self, returned_cost: &ExactCost) -> usize {
+        self.spec.num_levels().max(returned_cost.levels.len())
+    }
+
+    fn eval_partial(
+        &self,
+        eval: &mut Self::Evaluator,
+        _chosen_by_cls: &[usize],
+        nodes: &[usize],
+        out: &mut [ExactSum],
+    ) {
+        eval.eval_into(nodes, out);
+    }
+
+    fn eval_complete(
+        &self,
+        _chosen_by_cls: &BTreeMap<usize, usize>,
+        nodes: &[usize],
+    ) -> Result<ExactCost, rime_facts::FactsError> {
+        self.spec.sum_nodes_to_cost(self.region_works, nodes)
+    }
+
+    fn failure(eval: &Self::Evaluator) -> Result<(), rime_facts::FactsError> {
+        eval.failure()
+    }
+}
+
+struct ChunkCertPricing<'a> {
+    graph: &'a ExtractGraph,
+    chunk_works: &'a [(Work, f64)],
+    cspec: &'a ChunkPriceSpec,
+    root_class: usize,
+}
+
+impl<'a> CertPricing for ChunkCertPricing<'a> {
+    type Evaluator = ChunkCriticalPathEvaluator<'a>;
+
+    fn choice_problem(&self) -> ChoiceProblem {
+        build_chunk_choice_problem(self.graph, self.chunk_works, self.root_class, &[])
+    }
+
+    fn make_evaluator(&self) -> Self::Evaluator {
+        ChunkCriticalPathEvaluator::new(self.graph, self.cspec, self.chunk_works)
+    }
+
+    fn can_prune(eval: &Self::Evaluator) -> bool {
+        eval.can_prune()
+    }
+
+    fn build_gadget(
+        &self,
+        returned_choices: &BTreeMap<usize, usize>,
+        returned_cost: &ExactCost,
+    ) -> Option<(ChoiceProblem, Objective, Choice)> {
+        build_chunk_cert_gadget_for(
+            self.graph,
+            self.chunk_works,
+            self.cspec,
+            self.root_class,
+            returned_choices,
+            returned_cost,
+        )
+    }
+
+    fn val_levels(&self, returned_cost: &ExactCost) -> usize {
+        2usize.max(returned_cost.levels.len())
+    }
+
+    fn eval_partial(
+        &self,
+        eval: &mut Self::Evaluator,
+        chosen_by_cls: &[usize],
+        nodes: &[usize],
+        out: &mut [ExactSum],
+    ) {
+        eval.eval_into(chosen_by_cls, nodes, self.root_class, out);
+    }
+
+    fn eval_complete(
+        &self,
+        chosen_by_cls: &BTreeMap<usize, usize>,
+        _nodes: &[usize],
+    ) -> Result<ExactCost, rime_facts::FactsError> {
+        self.cspec
+            .price_dag_work_and_cost(self.graph, self.chunk_works, chosen_by_cls, self.root_class)
+            .map(|(_, cost)| cost)
+    }
+
+    fn failure(eval: &Self::Evaluator) -> Result<(), rime_facts::FactsError> {
+        eval.failure()
+    }
+}
+
+/// Certifies that `returned_choices` is globally optimal for a `RegionPriceSpec` via
+/// [`certify_globally_optimal`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn certify_region_globally_optimal(
+    graph: &ExtractGraph,
+    region_works: &[(Work, bool, f64)],
+    spec: &RegionPriceSpec,
+    root_class: usize,
+    returned_choices: &BTreeMap<usize, usize>,
+    returned_cost: &ExactCost,
+    oracle: Option<&dyn MilpOracle>,
+    precomputed_trace: Option<&SearchTree>,
+    cert_node_budget: usize,
+    verify_step_budget: usize,
+) -> Result<bool, AlgebraError> {
+    let pricing = RegionCertPricing { graph, region_works, spec, root_class };
+    certify_globally_optimal(
+        graph,
+        root_class,
+        returned_choices,
+        returned_cost,
+        oracle,
+        precomputed_trace,
+        cert_node_budget,
+        verify_step_budget,
+        &pricing,
+    )
+}
+
+/// Certifies that `returned_choices` is globally optimal for a `ChunkPriceSpec` via
+/// [`certify_globally_optimal`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn certify_chunk_globally_optimal(
+    graph: &ExtractGraph,
+    chunk_works: &[(Work, f64)],
+    cspec: &ChunkPriceSpec,
+    root_class: usize,
+    returned_choices: &BTreeMap<usize, usize>,
+    returned_cost: &ExactCost,
+    oracle: Option<&dyn MilpOracle>,
+    precomputed_trace: Option<&SearchTree>,
+    cert_node_budget: usize,
+    verify_step_budget: usize,
+) -> Result<bool, AlgebraError> {
+    let pricing = ChunkCertPricing { graph, chunk_works, cspec, root_class };
+    certify_globally_optimal(
+        graph,
+        root_class,
+        returned_choices,
+        returned_cost,
+        oracle,
+        precomputed_trace,
+        cert_node_budget,
+        verify_step_budget,
+        &pricing,
+    )
 }
 
 #[cfg(test)]

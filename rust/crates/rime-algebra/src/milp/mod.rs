@@ -13,9 +13,10 @@
 //!   [`VerdictTelemetry::refused`], solves fresh via the oracle, validates the fresh proposal, and
 //!   overwrites the stale/corrupted cache entry.
 
-pub(crate) mod session;
+mod session;
 
 pub use session::{MilpSession, ResolvedMilpChoices};
+pub(crate) use session::certify_region_globally_optimal;
 
 use std::path::{Path, PathBuf};
 

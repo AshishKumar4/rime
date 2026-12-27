@@ -34,7 +34,7 @@ use crate::extract::{
 };
 use crate::milp::{
     MilpOptionValue, MilpOracle, VerdictCache, VerdictTelemetry,
-    session::certify_region_globally_optimal,
+    certify_region_globally_optimal,
 };
 use crate::pricing::{
     ChunkCriticalPathEvaluator, ChunkPriceSpec, PriceSchedule, PricingFailure, RegionPriceSpec,
