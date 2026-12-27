@@ -210,8 +210,10 @@ fn width(op: ScalarOp, srcs: &[u32], stays: &dyn Fn(u32) -> bool) -> Option<u32>
         _ if compared(op).is_some() => Some(1),
         MovB32 | MovS32 | MovU32 | AddU32 | SubU32 | SelpB32 | SelpU32 | CvtU32U64 => Some(32),
         MovB64 | MovU64 | AddU64 | SubU64 | SelpB64 | CvtU64U32 | CvtaGlobalU64 => Some(64),
-        MulLoU32 | MadLoU32 | ShlB32 if one_moves() => Some(32),
-        MulLoU64 | MadLoU64 | MulWideU32 | ShlB64 if one_moves() => Some(64),
+        MulLoU32 | MadLoU32 if one_moves() => Some(32),
+        MulLoU64 | MadLoU64 | MulWideU32 if one_moves() => Some(64),
+        ShlB32 if stays(srcs[1]) => Some(32),
+        ShlB64 if stays(srcs[1]) => Some(64),
         _ => None,
     }
 }
@@ -324,8 +326,18 @@ fn of_loop(program: &Program<'_>, decides: &[bool], nth: usize, this: Loop) -> O
             whole.extend(op.defs.iter().copied());
         }
     }
+    // A lane not covered by a write retains its incoming value, even
+    // when the first read of that value occurs after the loop.
+    for &reg in &made {
+        if decides[reg as usize] && !whole.contains(&reg) && !carried.contains(&reg) {
+            carried.push(reg);
+        }
+    }
     let data = made.iter().copied().filter(|reg| !decides[*reg as usize]).collect();
-    let mut stays: Vec<u32> = ops.iter().flat_map(|op| op.uses.iter().copied()).filter(|reg| !is_made(*reg)).collect();
+    let mut stays: Vec<u32> = ops.iter()
+        .flat_map(|op| op.uses.iter().copied().chain(op.guard.as_ref().map(|g| g.pred)))
+        .filter(|reg| !is_made(*reg))
+        .collect();
     stays.sort_unstable();
     stays.dedup();
     Some(Alike { nth, first, last, made, carried, data, stays, steps, rows })
@@ -447,12 +459,22 @@ impl Machine<'_> {
                 let turns3 = (&first, &second, &last);
                 let reached = self.reaches_alike(alike, turns3, (launch, Some(by))).is_some_and(|theirs| theirs == reaches);
                 // As far in each register that decides as one number, which is all the follower can be.
-                let one_each = by.end.iter().flatten().all(|apart| lanes(mask).all(|lane| apart[lane] == apart[mask.trailing_zeros() as usize]));
+                let one_each = alike.made.iter().zip(&by.end).all(|(reg, shift)| {
+                    alike.data.binary_search(reg).is_ok() || shift.is_some_and(|apart| {
+                        lanes(mask).all(|lane| apart[lane] == apart[mask.trailing_zeros() as usize])
+                    })
+                });
                 one_each && reached && Self::alike_for(alike, (&first, &second), Some(by)) >= turns
             });
             match theirs {
-                Some(by) => follow.push((run, by)),
-                None => self.followers.keep(self.followers.on & !(1 << run)),
+                Some(by) if reaches.iter().all(|reach| {
+                    let mask = first.passes[reach.nth];
+                    by.at[reach.at].is_some_and(|shifts| {
+                        let used = if reach.store.is_some() { ScratchUse::Write } else { ScratchUse::Read };
+                        lanes(mask).all(|lane| self.followers.translated(run, reach.buffer, shifts[lane], used))
+                    })
+                }) => follow.push((run, by)),
+                _ => self.followers.keep(self.followers.on & !(1 << run)),
             }
         }
         // What a run of all of them would have noted: of loads, the buffers they move; of scratch they read, and of
@@ -513,7 +535,8 @@ impl Machine<'_> {
             }
             let mut runs = [0u64; u64::BITS as usize];
             for (run, by) in &follow {
-                runs[*run] = by.end[at].map_or(0, |apart| apart[mask.trailing_zeros() as usize]);
+                runs[*run] = by.end[at].as_ref().expect("a known difference for each deciding register")
+                    [mask.trailing_zeros() as usize];
             }
             self.followers.wrote_apart(comp, reg, mask, |run| runs[run]);
         }
@@ -539,15 +562,17 @@ impl Machine<'_> {
         }
         let made = |reg: u32| alike.made.binary_search(&reg).is_ok();
         let none = |reg: u32| apart(reg) == Some(0);
-        if !alike.steps.iter().all(|(step, guard)| Self::factors_alike(step, *guard, (&made, &none))) {
+        // A predicate that can still be live on entry must agree even
+        // when some lanes write it conditionally later in the turn.
+        let truth = |reg: u32| made(reg) && !alike.carried.contains(&reg) || none(reg);
+        if !alike.steps.iter().all(|(step, guard)| Self::factors_alike(step, *guard, (&made, &none), &truth)) {
             return None;
         }
         let mut theirs = ours.clone();
         for &(reg, by) in moved.iter().filter(|(_, by)| *by != 0) {
-            if let Some(row) = theirs.known_row(reg, mask) {
-                lanes(mask).for_each(|lane| theirs.compute(lane, Val::known(row[lane].wrapping_add(by))));
-                theirs.put(reg, mask, Out::Row);
-            }
+            let row = theirs.known_row(reg, mask)?;
+            lanes(mask).for_each(|lane| theirs.compute(lane, Val::known(row[lane].wrapping_add(by))));
+            theirs.put(reg, mask, Out::Row);
         }
         let from: Vec<[u64; LANES]> = alike.carried.iter().map(|reg| theirs.known_row(*reg, mask)).collect::<Option<_>>()?;
         let one = turn(&mut theirs, mask, alike, &from, true).ok()?;
@@ -570,15 +595,18 @@ impl Machine<'_> {
     /// number, where the follower holds the leader's numbers in the registers `none` says: a truth its guard or choice
     /// reads that the loop does not make (one it makes is checked where it is made) is the leader's, and so is what
     /// multiplies or shifts a number the loop makes.
-    fn factors_alike(step: &Step, guard: Option<(u32, bool)>, (made, none): (&dyn Fn(u32) -> bool, &dyn Fn(u32) -> bool)) -> bool {
+    fn factors_alike(
+        step: &Step, guard: Option<(u32, bool)>, (made, none): (&dyn Fn(u32) -> bool, &dyn Fn(u32) -> bool),
+        truth: &dyn Fn(u32) -> bool,
+    ) -> bool {
         use ScalarOp::*;
-        let truth = |pred: u32| made(pred) || none(pred);
         let guarded = guard.is_none_or(|(pred, _)| truth(pred));
         let Step::Decides { op, srcs, .. } = step else { return guarded };
         let pair = &srcs[..srcs.len().min(2)];
         guarded
             && match op {
-                MulLoU32 | MadLoU32 | ShlB32 | MulLoU64 | MadLoU64 | MulWideU32 | ShlB64 => {
+                ShlB32 | ShlB64 => !made(srcs[0]) || none(srcs[1]),
+                MulLoU32 | MadLoU32 | MulLoU64 | MadLoU64 | MulWideU32 => {
                     !pair.iter().any(|src| made(*src)) || pair.iter().filter(|src| !made(**src)).all(|src| none(*src))
                 }
                 SelpB32 | SelpU32 | SelpB64 => srcs.get(2).is_none_or(|pred| truth(*pred)),

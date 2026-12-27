@@ -14,7 +14,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::values::{ALL_LANES, LANES, Out, Regs, lanes};
-use super::{Coverage, Launch, ParamValue};
+use super::{Coverage, Launch, ParamValue, ScratchUse};
 use crate::codegen::inst::ScalarOp;
 use crate::codegen::pipeline::{LaneRuns, ScalarStore};
 
@@ -47,6 +47,7 @@ impl Run<'_> {
             && ours.cluster == theirs.cluster
             && ours.smem_bytes == theirs.smem_bytes
             && ours.vector_reductions == theirs.vector_reductions
+            && ours.track_scratch_races == theirs.track_scratch_races
             && ours.pending_tiles.is_empty()
             && theirs.pending_tiles.is_empty()
             && ours.params.len() == theirs.params.len()
@@ -58,8 +59,8 @@ impl Run<'_> {
             })
             && ours.buffers.len() == theirs.buffers.len()
             && buffers.all(|(a, b)| {
-                (a.writable, a.initialized, a.words.is_some(), a.word_bytes)
-                    == (b.writable, b.initialized, b.words.is_some(), b.word_bytes)
+                (a.writable, a.initialized, a.is_scratch, a.words.is_some(), a.word_bytes)
+                    == (b.writable, b.initialized, b.is_scratch, b.words.is_some(), b.word_bytes)
             })
     }
 }
@@ -72,6 +73,15 @@ pub(super) struct Reach {
     pub(super) low: u64,
     pub(super) high: u64,
     pub(super) buffer: usize,
+}
+
+/// A follower's first displacement per buffer. A result it only
+/// writes can later have a different one, since each store is checked
+/// and counted at its own address. Such a history cannot certify a load.
+struct Translations {
+    first: Vec<Option<u64>>,
+    varied: u64,
+    track_races: bool,
 }
 
 pub(super) struct Followers<'a> {
@@ -91,6 +101,7 @@ pub(super) struct Followers<'a> {
     new: Vec<u64>,
     /// Per follower and warp.
     stores: Vec<LaneRuns>,
+    translations: Vec<Translations>,
 }
 
 /// The followers of `on`.
@@ -127,6 +138,11 @@ impl<'a> Followers<'a> {
             by: vec![0; warps * regs * count],
             new: vec![0; count],
             stores: vec![LaneRuns::default(); warps * count],
+            translations: lead.launch.buffers.iter().map(|buffer| {
+                let track_races = buffer.is_scratch && lead.launch.track_scratch_races;
+                let tracked = buffer.writable && (!buffer.initialized || track_races);
+                Translations { first: vec![None; if tracked { count } else { 0 }], varied: 0, track_races }
+            }).collect(),
             runs,
         }
     }
@@ -394,9 +410,32 @@ impl<'a> Followers<'a> {
         Some(Linear { factors, range })
     }
 
+    /// A load of an uninitialized buffer may reuse the leader's proof
+    /// only if every earlier write used this translation. A scratch
+    /// race check also needs the translation of the entire footprint.
+    pub(super) fn translated(&mut self, run: usize, buffer: usize, by: u64, access: ScratchUse) -> bool {
+        let history = &mut self.translations[buffer];
+        if history.first.is_empty() {
+            return true;
+        }
+        let bit = 1 << run;
+        if *history.first[run].get_or_insert(by) != by {
+            history.varied |= bit;
+        }
+        history.varied & bit == 0 || (!history.track_races && access == ScratchUse::Write)
+    }
+
+    /// Each follower still on, with its displacement in `buffer`. A
+    /// buffer never touched contributes empty spans at every offset.
+    pub(super) fn offsets(&self, buffer: usize) -> impl Iterator<Item = (usize, u64)> + '_ {
+        each(self.on).map(move |run| (self.runs[run].index, self.translations[buffer].first[run].unwrap_or(0)))
+    }
+
     /// The lanes of `mask` access `bytes` each, aligned to `align`, where `reach` says the leader does, from
     /// the address in `base`. Followers whose accesses are not inside the same buffer of theirs leave.
-    pub(super) fn access(&mut self, warp: usize, base: u32, mask: u32, reach: &Reach, (align, bytes): (u32, u32)) {
+    pub(super) fn access(
+        &mut self, warp: usize, base: u32, mask: u32, reach: &Reach, (align, bytes): (u32, u32), access: ScratchUse,
+    ) {
         if self.on == 0 {
             return;
         }
@@ -406,6 +445,10 @@ impl<'a> Followers<'a> {
         }
         for run in each(self.on) {
             let by = self.difference(warp, base, run);
+            if !self.translated(run, reach.buffer, by, access) {
+                self.leave(run);
+                continue;
+            }
             if by == 0 && self.runs[run].index == self.lead.index {
                 continue;
             }

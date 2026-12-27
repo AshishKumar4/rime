@@ -1368,7 +1368,11 @@ impl<'r, 'l> Queue<'r, 'l> {
     fn worthwhile<'q>(&'q self, left: &'q Left) -> impl Iterator<Item = usize> + 'q {
         let follows = move |run: &usize| left.followed[*run] > 0;
         let alone = self.open(left).filter(move |run| !follows(run));
-        alone.chain(self.open(left).filter(move |run| follows(run) && left.doubted[*run]))
+        // A translated scratch footprint belongs to exactly one cluster.
+        // Never count a speculative rerun as a second writer of its bytes.
+        alone.chain(self.open(left).filter(move |run| {
+            follows(run) && left.doubted[*run] && !self.runs[*run].launch.track_scratch_races
+        }))
     }
 
     /// Starts a thread for each cluster worth running, as far as there are any.
@@ -1402,8 +1406,10 @@ impl<'r, 'l> Queue<'r, 'l> {
                 left.idle -= 1;
             };
             left.led[first] = true;
-            let others: Vec<usize> =
-                self.open(&left).filter(|run| *run > first).take(u64::BITS as usize).collect();
+            let others: Vec<usize> = self.open(&left)
+                .filter(|&run| run > first && (left.followed[run] == 0 || !self.runs[run].launch.track_scratch_races))
+                .take(u64::BITS as usize)
+                .collect();
             for run in &others {
                 left.followed[*run] += 1;
                 left.doubted[*run] = false;
@@ -1752,7 +1758,7 @@ impl Audit<'_> {
         let stealing: Vec<Option<Launch>> = planned
             .iter()
             .map(|Planned { launch, origins, .. }| {
-                (program.steals_tiles && !origins.is_empty()).then(|| Launch {
+                (program.steals_tiles && origins.len() > 1).then(|| Launch {
                     pending_tiles: origins.iter().skip(1).copied().take(TILES_PER_CTA as usize).collect(),
                     ..launch.clone()
                 })
@@ -4418,8 +4424,9 @@ mod tests {
             L_DONE: ret;";
         assert!(audit_of(TargetSm::Sm90a, &params, &ro_abi, ro_read_body.into()).is_ok());
 
-        // Writing scratch first and then reading back the written bytes in the same thread passes.
-        let write_then_read_body = "
+        // The output always covers every CTA's rows. Vary only the
+        // scratch offsets. At CTA zero the three programs agree.
+        let readback = |store_stride: u32, load_stride: u32, extra: &str| format!("
             ld.param.u64 %rd0, [in];
             ld.param.u64 %rd1, [scratch];
             ld.param.u64 %rd2, [out];
@@ -4427,18 +4434,93 @@ mod tests {
             setp.ge.u32 %p0, %r0, 32;
             @%p0 bra L_DONE;
             mov.u32 %r1, %ctaid.x;
-            mul.lo.u32 %r1, %r1, 32;
-            add.u32 %r1, %r1, %r0;
-            mul.wide.u32 %rd3, %r1, 16;
+            mad.lo.u32 %r2, %r1, 32, %r0;
+            mul.wide.u32 %rd3, %r2, 16;
             add.u64 %rd0, %rd0, %rd3;
-            add.u64 %rd1, %rd1, %rd3;
             add.u64 %rd2, %rd2, %rd3;
-            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
-            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
-            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd1];
-            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
-            L_DONE: ret;";
-        assert!(audit_of(TargetSm::Sm90a, &params, &uninit_rw_abi, write_then_read_body.into()).is_ok());
+            mad.lo.u32 %r3, %r1, {store_stride}, %r0;
+            mad.lo.u32 %r4, %r1, {load_stride}, %r0;
+            mul.wide.u32 %rd4, %r3, 16;
+            mul.wide.u32 %rd5, %r4, 16;
+            add.u64 %rd4, %rd1, %rd4;
+            add.u64 %rd5, %rd1, %rd5;
+            ld.global.v4.f32 {{%f0, %f1, %f2, %f3}}, [%rd0];
+            st.global.v4.f32 [%rd4], {{%f0, %f1, %f2, %f3}};
+            {extra}
+            ld.global.v4.f32 {{%f0, %f1, %f2, %f3}}, [%rd5];
+            st.global.v4.f32 [%rd2], {{%f0, %f1, %f2, %f3}};
+            L_DONE: ret;");
+        for scratch in [&uninit_rw_abi, &init_rw_abi] {
+            assert!(audit_of(TargetSm::Sm90a, &params, scratch, readback(32, 32, "")).is_ok());
+            // Only CTA zero reads its own write. Initialization cannot
+            // be borrowed from it. A zeroed buffer still races.
+            assert!(audit_of(TargetSm::Sm90a, &params, scratch, readback(32, 0, "")).is_err());
+        }
+        // Each CTA owns four words per lane. Every CTA writes the
+        // first word, but only CTA zero writes the second. A later
+        // load must not inherit that write from the leader.
+        for offset in [0, 4] {
+            let mixed = format!("st.global.f32 [%rd2], %f0;
+                min.u32 %r5, %r1, 1;
+                mul.wide.u32 %rd6, %r5, 4;
+                add.u64 %rd6, %rd2, %rd6;
+                st.global.f32 [%rd6 + 4], %f1;
+                ld.global.f32 %f2, [%rd2 + {offset}];");
+            let result = audit_of(TargetSm::Sm90a, &params, &init_rw_abi, readback(32, 32, &mixed));
+            assert_eq!(result.is_ok(), offset == 0, "{:?}", result.err());
+        }
+        // A translation by zero leaves overlapping ordinary stores.
+        assert!(audit_of(TargetSm::Sm90a, &params, &init_rw_abi, readback(0, 0, "")).is_err());
+        // A token-dependent branch can guard a second, cluster-specific
+        // write. CTA zero takes no such write, but the others overlap it.
+        let nested = "setp.ne.u32 %p1, %r1, 0;
+                      setp.gt.f32 %p2, %f0, 0f00000000;
+                      @%p2 bra L_SKIP;
+                      @%p1 st.global.f32 [%rd1], %f0;
+                      L_SKIP:";
+        assert!(audit_of(TargetSm::Sm90a, &params, &init_rw_abi, readback(32, 32, nested)).is_err());
+
+        // A predicated write in a loop can leave a cluster-dependent
+        // register intact. Its value still decides the trailing store.
+        let carried = "mov.u32 %r5, 0;
+                       setp.ne.u32 %p1, %r0, %r0;
+                       L_REPEAT:
+                       @%p1 mov.u32 %r1, 0;
+                       add.u32 %r5, %r5, 1;
+                       setp.lt.u32 %p2, %r5, 8;
+                       @%p2 bra L_REPEAT;
+                       setp.ne.u32 %p3, %r1, 0;
+                       @%p3 st.global.f32 [%rd1], %f0;";
+        assert!(audit_of(TargetSm::Sm90a, &params, &init_rw_abi, readback(32, 32, carried)).is_err());
+
+        // The leader keeps writing the same word. Other clusters start
+        // at a valid word but step outside the workspace later in the loop.
+        let shifted = |index: &str, different: bool| {
+            let compare = if different { "0" } else { "%r1" };
+            let code = format!("mov.u32 %r5, 0;
+                setp.ne.u32 %p1, %r1, {compare};
+                setp.ne.u32 %p2, %r0, %r0;
+                selp.u32 %r6, 30, 60, %p1;
+                L_MORE:
+                setp.ge.u32 %p3, %r5, 11;
+                @%p3 bra L_STOP;
+                {index}
+                cvt.u64.u32 %rd6, %r7;
+                add.u64 %rd6, %rd4, %rd6;
+                st.global.f32 [%rd6], %f0;
+                add.u32 %r5, %r5, 1;
+                bra L_MORE;
+                L_STOP:");
+            audit_of(TargetSm::Sm90a, &params, &init_rw_abi, readback(32, 32, &code))
+        };
+        for index in ["sub.u32 %r8, %r6, %r5;
+                       shl.b32 %r7, 4, %r8;",
+                      "@%p2 mov.pred %p1, %p2;
+                       selp.u32 %r8, %r5, 0, %p1;
+                       shl.b32 %r7, %r8, 10;"] {
+            assert!(shifted(index, false).is_ok());
+            assert!(shifted(index, true).is_err());
+        }
 
         // Integer-steered operand (S32 mask) and conditional stores must NOT waive producer scratch
         // coverage: a 4096 B producer that only writes 2048 B must still fail coverage.
