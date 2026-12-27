@@ -25,14 +25,14 @@ open Aeneas Aeneas.Std Result rime_ptx
 namespace Rime.Ptx
 
 /-- The swizzle nvgpu-lean names for each of Rime's. -/
-def nvSwizzle : codegen.ir.SwizzleMode → NV.Async.Swizzle
+def nvSwizzle : _root_.rime_cute.swizzle.SwizzleMode → NV.Async.Swizzle
   | .None => .none
   | .B32 => .b32
   | .B64 => .b64
   | .B128 => .b128
 
 /-- The fields a descriptor of these arguments holds: each offset in the 16-byte units it keeps, 14 bits of them. -/
-def descOf (start lbo sbo : Std.U32) (base : Std.U8) (swz : codegen.ir.SwizzleMode) : NV.Async.Wgmma.Desc :=
+def descOf (start lbo sbo : Std.U32) (base : Std.U8) (swz : _root_.rime_cute.swizzle.SwizzleMode) : NV.Async.Wgmma.Desc :=
   { start := start.val / 16 % 2 ^ 14 * 16, lbo := lbo.val / 16 % 2 ^ 14 * 16, sbo := sbo.val / 16 % 2 ^ 14 * 16,
     baseOffset := base.val % 8, swizzle := nvSwizzle swz }
 
@@ -44,7 +44,7 @@ private theorem field_ofNat (n lo w : Nat) (hn : n < 2 ^ 64) (hlo : lo < 64) :
 
 /-- How `wgmma` and `tcgen05.mma` read the fields of `d`, whose value is `F`. -/
 private theorem decode_fields (d : Std.U64) (start_addr lbo sbo : Std.U32) (base_off : Std.U8)
-    (swz : codegen.ir.SwizzleMode) (extra : Nat) (hextra : extra = 0 ∨ extra = 2 ^ 46)
+    (swz : _root_.rime_cute.swizzle.SwizzleMode) (extra : Nat) (hextra : extra = 0 ∨ extra = 2 ^ 46)
     (hd : d.val = start_addr.val / 16 % 2 ^ 14 + lbo.val / 16 % 2 ^ 14 * 2 ^ 16 + sbo.val / 16 % 2 ^ 14 * 2 ^ 32 +
       base_off.val % 8 * 2 ^ 49 + swizzleCode swz * 2 ^ 62 + extra) :
     NV.Async.Wgmma.Desc.decode (UInt64.ofNat d.val) = descOf start_addr lbo sbo base_off swz := by
@@ -64,8 +64,8 @@ private theorem decode_fields (d : Std.U64) (start_addr lbo sbo : Std.U32) (base
 
 /-- A Hopper `wgmma` reads every field of the descriptor `encode_smem_matrix_desc` packs as it was given. -/
 theorem encode_smem_matrix_desc_spec
-    (start_addr lbo sbo : Std.U32) (base_off : Std.U8) (swz : codegen.ir.SwizzleMode) :
-    codegen.ir.encode_smem_matrix_desc start_addr lbo sbo base_off swz ⦃ d =>
+    (start_addr lbo sbo : Std.U32) (base_off : Std.U8) (swz : _root_.rime_cute.swizzle.SwizzleMode) :
+    _root_.rime_cute.swizzle.encode_smem_matrix_desc start_addr lbo sbo base_off swz ⦃ d =>
       NV.Async.Wgmma.Desc.decode (UInt64.ofNat d.val) = descOf start_addr lbo sbo base_off swz ⦄ := by
   apply WP.spec_mono (encode_smem_matrix_desc_val start_addr lbo sbo base_off swz)
   intro d hd
@@ -74,8 +74,8 @@ theorem encode_smem_matrix_desc_spec
 /-- A Blackwell `tcgen05.mma` reads the descriptor `encode_tcgen05_smem_desc` packs as the same fields: its version
 bits are `0b001`, its leading offset relative, and its swizzle one of the four Rime names. -/
 theorem encode_tcgen05_smem_desc_spec
-    (start_addr lbo sbo : Std.U32) (base_off : Std.U8) (swz : codegen.ir.SwizzleMode) :
-    codegen.ir.encode_tcgen05_smem_desc start_addr lbo sbo base_off swz ⦃ d =>
+    (start_addr lbo sbo : Std.U32) (base_off : Std.U8) (swz : _root_.rime_cute.swizzle.SwizzleMode) :
+    _root_.rime_cute.swizzle.encode_tcgen05_smem_desc start_addr lbo sbo base_off swz ⦃ d =>
       NV.Async.Tcgen05.sdesc (UInt64.ofNat d.val) = .ok (descOf start_addr lbo sbo base_off swz) ⦄ := by
   apply WP.spec_mono (encode_tcgen05_smem_desc_val start_addr lbo sbo base_off swz)
   intro d hd
@@ -157,13 +157,13 @@ theorem mn_major_core_matrices (start rows : Nat) (t : NV.Async.Wgmma.InType) (m
   omega
 
 /-- `swizzle_lbo_sbo` gives a swizzled matrix by rows of K a stride offset of 8 rows of its swizzle's span. -/
-theorem swizzle_lbo_sbo_spec (swz : codegen.ir.SwizzleMode) (h : swz ≠ .None) :
-    codegen.ir.swizzle_lbo_sbo swz ⦃ p => p.1.val = 16 ∧ p.2.val = 8 * (nvSwizzle swz).span ⦄ := by
+theorem swizzle_lbo_sbo_spec (swz : _root_.rime_cute.swizzle.SwizzleMode) (h : swz ≠ .None) :
+    _root_.rime_cute.swizzle.swizzle_lbo_sbo swz ⦃ p => p.1.val = 16 ∧ p.2.val = 8 * (nvSwizzle swz).span ⦄ := by
   cases swz with
   | None => exact absurd rfl h
-  | B32 => simp only [codegen.ir.swizzle_lbo_sbo, WP.spec_ok]; decide
-  | B64 => simp only [codegen.ir.swizzle_lbo_sbo, WP.spec_ok]; decide
-  | B128 => simp only [codegen.ir.swizzle_lbo_sbo, WP.spec_ok]; decide
+  | B32 => simp only [_root_.rime_cute.swizzle.swizzle_lbo_sbo, WP.spec_ok]; decide
+  | B64 => simp only [_root_.rime_cute.swizzle.swizzle_lbo_sbo, WP.spec_ok]; decide
+  | B128 => simp only [_root_.rime_cute.swizzle.swizzle_lbo_sbo, WP.spec_ok]; decide
 
 /-- `core_matrix_lbo_sbo` steps 128 bytes from a core matrix to the next along a row, and `8 * row_bytes` to the next 8
 rows: the leading offset is the step along K, so a matrix by rows of MN takes them the other way round. -/
@@ -205,7 +205,7 @@ theorem core_matrix_descriptor_reads_core_matrices (start rb : Std.U32) (mn_majo
     (mn k : Nat) (hstart : start.val % 16 = 0 ∧ start.val < 2 ^ 18) (hrb : rb.val % 2 = 0 ∧ 8 * rb.val < 2 ^ 18) :
     (do
       let offsets ← codegen.ir.core_matrix_lbo_sbo rb mn_major
-      codegen.ir.encode_tcgen05_smem_desc start offsets.1 offsets.2 0#u8 .None) ⦃ d =>
+      _root_.rime_cute.swizzle.encode_tcgen05_smem_desc start offsets.1 offsets.2 0#u8 .None) ⦃ d =>
       ∃ desc, NV.Async.Tcgen05.sdesc (UInt64.ofNat d.val) = .ok desc ∧
         desc.addrOf t (!mn_major) mn k =
           start.val + (if mn_major then coreMatrixOffset rb.val k (mn * (t.bits / 8))
@@ -239,11 +239,11 @@ theorem core_matrix_descriptor_reads_core_matrices (start rb : Std.U32) (mn_majo
 
 /-- A swizzled matrix by rows of K, described by `swizzle_lbo_sbo` and encoded for `tcgen05.mma` from a start that keeps
 16-byte units: nvgpu-lean reads its element `(mn, k)` where a TMA copy of rows one span wide stored it. -/
-theorem k_major_swizzled_descriptor_reads_tma_rows (start : Std.U32) (swz : codegen.ir.SwizzleMode) (h : swz ≠ .None)
+theorem k_major_swizzled_descriptor_reads_tma_rows (start : Std.U32) (swz : _root_.rime_cute.swizzle.SwizzleMode) (h : swz ≠ .None)
     (t : NV.Async.Wgmma.InType) (mn k : Nat) (hstart : start.val % 16 = 0 ∧ start.val < 2 ^ 18) :
     (do
-      let offsets ← codegen.ir.swizzle_lbo_sbo swz
-      codegen.ir.encode_tcgen05_smem_desc start offsets.1 offsets.2 0#u8 swz) ⦃ d =>
+      let offsets ← _root_.rime_cute.swizzle.swizzle_lbo_sbo swz
+      _root_.rime_cute.swizzle.encode_tcgen05_smem_desc start offsets.1 offsets.2 0#u8 swz) ⦃ d =>
       ∃ desc, NV.Async.Tcgen05.sdesc (UInt64.ofNat d.val) = .ok desc ∧
         desc.addrOf t true mn k =
           (nvSwizzle swz).apply (start.val + mn * (nvSwizzle swz).span + k * (t.bits / 8)) ⦄ := by
@@ -302,7 +302,7 @@ private theorem u32_saturating_mul (x y : Std.U32) :
 
 /-- The leading and stride offsets of a matrix by rows of MN, `rows` rows of K tall: unswizzled, 128 bytes along K and
 `rows` rows of 16 bytes along MN; swizzled, `rows` rows of the span to the next atom along MN and 8 rows of it down K. -/
-def mnMajorOffsets : codegen.ir.SwizzleMode → Nat → Nat × Nat
+def mnMajorOffsets : _root_.rime_cute.swizzle.SwizzleMode → Nat → Nat × Nat
   | .None, rows => (128, rows * 16)
   | .B32, rows => (rows * 32, 256)
   | .B64, rows => (rows * 64, 512)
@@ -310,8 +310,8 @@ def mnMajorOffsets : codegen.ir.SwizzleMode → Nat → Nat × Nat
 
 /-- `swizzle_mn_major_lbo_sbo` gives a matrix by rows of MN the offsets `mnMajorOffsets` says, where they fit in the
 256 KiB its descriptors reach. -/
-theorem swizzle_mn_major_lbo_sbo_spec (swz : codegen.ir.SwizzleMode) (rows : Std.U32) (h : rows.val * 128 < 2 ^ 18) :
-    codegen.ir.swizzle_mn_major_lbo_sbo swz rows ⦃ p => (p.1.val, p.2.val) = mnMajorOffsets swz rows.val ⦄ := by
+theorem swizzle_mn_major_lbo_sbo_spec (swz : _root_.rime_cute.swizzle.SwizzleMode) (rows : Std.U32) (h : rows.val * 128 < 2 ^ 18) :
+    _root_.rime_cute.swizzle.swizzle_mn_major_lbo_sbo swz rows ⦃ p => (p.1.val, p.2.val) = mnMajorOffsets swz rows.val ⦄ := by
   have sat : ∀ c : Std.U32, c.val ≤ 128 → core.num.U32.saturating_mul rows c ⦃ r => r.val = rows.val * c.val ⦄ := by
     intro c hc
     apply WP.spec_mono (u32_saturating_mul rows c)
@@ -321,7 +321,7 @@ theorem swizzle_mn_major_lbo_sbo_spec (swz : codegen.ir.SwizzleMode) (rows : Std
     omega
   cases swz with
   | None =>
-    simp only [codegen.ir.swizzle_mn_major_lbo_sbo]
+    simp only [_root_.rime_cute.swizzle.swizzle_mn_major_lbo_sbo]
     step as ⟨i, hi⟩
     apply WP.spec_bind (sat 16#u32 (by decide))
     intro i1 hi1
@@ -329,23 +329,23 @@ theorem swizzle_mn_major_lbo_sbo_spec (swz : codegen.ir.SwizzleMode) (rows : Std
     simp only [WP.spec_ok, mnMajorOffsets, Prod.mk.injEq]
     exact ⟨by omega, by rw [hi1, h16]⟩
   | B32 =>
-    simp only [codegen.ir.swizzle_mn_major_lbo_sbo]
+    simp only [_root_.rime_cute.swizzle.swizzle_mn_major_lbo_sbo]
     apply WP.spec_bind (sat 32#u32 (by decide))
     intro i hi
-    step as ⟨i1, hi1⟩
+    step as ⟨i1, hi1  ⟩
     have hw : (32#u32 : Std.U32).val = 32 := by decide
     simp only [mnMajorOffsets, Prod.mk.injEq]
     exact ⟨by rw [hi, hw], by omega⟩
   | B64 =>
-    simp only [codegen.ir.swizzle_mn_major_lbo_sbo]
+    simp only [_root_.rime_cute.swizzle.swizzle_mn_major_lbo_sbo]
     apply WP.spec_bind (sat 64#u32 (by decide))
     intro i hi
     step as ⟨i1, hi1⟩
-    have hw : (64#u32 : Std.U32).val = 64 := by decide
+  have hw : (64#u32 : Std.U32).val = 64 := by decide
     simp only [mnMajorOffsets, Prod.mk.injEq]
     exact ⟨by rw [hi, hw], by omega⟩
   | B128 =>
-    simp only [codegen.ir.swizzle_mn_major_lbo_sbo]
+    simp only [_root_.rime_cute.swizzle.swizzle_mn_major_lbo_sbo]
     apply WP.spec_bind (sat 128#u32 (by decide))
     intro i hi
     step as ⟨i1, hi1⟩
@@ -361,14 +361,14 @@ def swizzledAtomAddr (s : NV.Async.Swizzle) (start rows bytes mn k : Nat) : Nat 
 /-- Where Rime's stagers and TMA copies put element `(mn, k)`, `bytes` bytes wide, of a matrix by rows of MN, `rows` rows
 of K tall, under `swizzle_mn_major_lbo_sbo`'s offsets: unswizzled, each 16 bytes of MN `rows` rows of 16 bytes tall in
 core matrices of 8 rows; swizzled, in atoms of the swizzle's span (`swizzledAtomAddr`). -/
-def mnMajorAtomAddr (swz : codegen.ir.SwizzleMode) (start rows bytes mn k : Nat) : Nat :=
+def mnMajorAtomAddr (swz : _root_.rime_cute.swizzle.SwizzleMode) (start rows bytes mn k : Nat) : Nat :=
   match swz with
   | .None => start + mn * bytes / 16 * (rows * 16) + k / 8 * 128 + k % 8 * 16 + mn * bytes % 16
   | .B32 | .B64 | .B128 => swizzledAtomAddr (nvSwizzle swz) start rows bytes mn k
 
 /-- A swizzled matrix by rows of MN under offsets of `rows` rows of the span along MN and 8 rows of it down K, encoded
 from a start that keeps 16-byte units: nvgpu-lean reads its element `(mn, k)` where a TMA copy of atoms stored it. -/
-private theorem mn_major_swizzled_descriptor (start rows : Std.U32) (swz : codegen.ir.SwizzleMode) (h : swz ≠ .None)
+private theorem mn_major_swizzled_descriptor (start rows : Std.U32) (swz : _root_.rime_cute.swizzle.SwizzleMode) (h : swz ≠ .None)
     (offsets : Std.U32 × Std.U32) (hlbo : offsets.1.val = rows.val * (nvSwizzle swz).span)
     (hsbo : offsets.2.val = 8 * (nvSwizzle swz).span) (t : NV.Async.Wgmma.InType) (mn k : Nat)
     (hstart : start.val % 16 = 0 ∧ start.val < 2 ^ 18) (hrows : rows.val * 128 < 2 ^ 18) :
@@ -398,12 +398,12 @@ private theorem mn_major_swizzled_descriptor (start rows : Std.U32) (swz : codeg
 /-- A matrix by rows of MN, `rows` rows of K tall, described by `swizzle_mn_major_lbo_sbo` and encoded for
 `tcgen05.mma` from a start that keeps 16-byte units: nvgpu-lean reads its element `(mn, k)` where Rime's stagers and TMA
 copies put it (`mnMajorAtomAddr`). -/
-theorem mn_major_descriptor_reads_tma_atoms (start rows : Std.U32) (swz : codegen.ir.SwizzleMode)
+theorem mn_major_descriptor_reads_tma_atoms (start rows : Std.U32) (swz : _root_.rime_cute.swizzle.SwizzleMode)
     (t : NV.Async.Wgmma.InType) (mn k : Nat) (hstart : start.val % 16 = 0 ∧ start.val < 2 ^ 18)
     (hrows : rows.val * 128 < 2 ^ 18) :
     (do
-      let offsets ← codegen.ir.swizzle_mn_major_lbo_sbo swz rows
-      codegen.ir.encode_tcgen05_smem_desc start offsets.1 offsets.2 0#u8 swz) ⦃ d =>
+      let offsets ← _root_.rime_cute.swizzle.swizzle_mn_major_lbo_sbo swz rows
+      _root_.rime_cute.swizzle.encode_tcgen05_smem_desc start offsets.1 offsets.2 0#u8 swz) ⦃ d =>
       ∃ desc, NV.Async.Tcgen05.sdesc (UInt64.ofNat d.val) = .ok desc ∧
         desc.addrOf t false mn k = mnMajorAtomAddr swz start.val rows.val (t.bits / 8) mn k ⦄ := by
   apply WP.spec_bind (swizzle_mn_major_lbo_sbo_spec swz rows hrows)
@@ -551,7 +551,7 @@ def nvOfCode : Nat → NV.Async.Swizzle
 
 /-- The audit reads a descriptor's fields as nvgpu-lean's `wgmma` decoder does. -/
 theorem decode_smem_matrix_desc_spec (d : Std.U64) :
-    codegen.ir.decode_smem_matrix_desc d ⦃ r =>
+    _root_.rime_cute.swizzle.decode_smem_matrix_desc d ⦃ r =>
       (NV.Async.Wgmma.Desc.decode (UInt64.ofNat d.val)).start = r.start.val ∧
       (NV.Async.Wgmma.Desc.decode (UInt64.ofNat d.val)).lbo = r.lbo.val ∧
       (NV.Async.Wgmma.Desc.decode (UInt64.ofNat d.val)).sbo = r.sbo.val ∧
@@ -559,32 +559,17 @@ theorem decode_smem_matrix_desc_spec (d : Std.U64) :
       (NV.Async.Wgmma.Desc.decode (UInt64.ofNat d.val)).swizzle = nvSwizzle r.swizzle ⦄ := by
   have hlt : d.val < 2 ^ 64 := by scalar_tac
   have f := fun lo w (h : lo < 64) => field_ofNat d.val lo w hlt h
-  unfold codegen.ir.decode_smem_matrix_desc
+  unfold _root_.rime_cute.swizzle.decode_smem_matrix_desc
   step as ⟨i, hi⟩
   have hi' : i.val = 2 ^ 62 := by rw [hi, u64size', Nat.shiftLeft_eq]; decide
   step as ⟨code, hcode⟩
   have hc : code.val = d.val / 2 ^ 62 := by rw [hcode, hi']
   have hc4 : code.val < 4 := by rw [hc]; omega
-  have hsw : (if code = 0#u64 then ok codegen.ir.SwizzleMode.None
-      else if code = 1#u64 then ok codegen.ir.SwizzleMode.B128
-      else if code = 2#u64 then ok codegen.ir.SwizzleMode.B64 else ok codegen.ir.SwizzleMode.B32) ⦃ sw =>
+  have hsw : _root_.rime_cute.swizzle.SwizzleMode.from_desc_code code ⦃ sw =>
       nvSwizzle sw = nvOfCode code.val ⦄ := by
-    have h10 : (1#u64 : Std.U64) ≠ 0#u64 := by decide
-    have h20 : (2#u64 : Std.U64) ≠ 0#u64 := by decide
-    have h21 : (2#u64 : Std.U64) ≠ 1#u64 := by decide
-    by_cases h0 : code = 0#u64
-    · simp only [h0, ↓reduceIte, WP.spec_ok]; decide
-    · by_cases h1 : code = 1#u64
-      · simp only [h1, h10, ↓reduceIte, WP.spec_ok]; decide
-      · by_cases h2 : code = 2#u64
-        · simp only [h2, h20, h21, ↓reduceIte, WP.spec_ok]; decide
-        · have hv0 : code.val ≠ 0 := fun h => h0 (by scalar_tac)
-          have hv1 : code.val ≠ 1 := fun h => h1 (by scalar_tac)
-          have hv2 : code.val ≠ 2 := fun h => h2 (by scalar_tac)
-          have h3 : code.val = 3 := by omega
-          simp only [h0, h1, h2, ↓reduceIte, WP.spec_ok]
-          rw [h3]
-          rfl
+    have codes : code = 0#u64 ∨ code = 1#u64 ∨ code = 2#u64 ∨ code = 3#u64 := by
+      scalar_tac
+    rcases codes with rfl | rfl | rfl | rfl <;> apply WP.spec_ok <;> rfl
   apply WP.spec_bind hsw
   intro sw hswv
   step as ⟨i1, hi1⟩

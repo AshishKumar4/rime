@@ -9,6 +9,8 @@
 --start-from=rime_cute::swizzle::SwizzleMode::swizzle
 --start-from=rime_cute::swizzle::SwizzleMode::apply
 --start-from=rime_cute::swizzle::box_address
+--start-from=rime_cute::swizzle::swizzle_lbo_sbo
+--start-from=rime_cute::swizzle::swizzle_mn_major_lbo_sbo
 --start-from=rime_cute::swizzle::encode_smem_matrix_desc
 --start-from=rime_cute::swizzle::encode_tcgen05_smem_desc
 --start-from=rime_cute::swizzle::encode_tcgen05_smem_desc_abs

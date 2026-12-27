@@ -349,6 +349,31 @@ pub const fn decode_smem_matrix_desc(desc: u64) -> SmemMatrixDesc {
     }
 }
 
+/// Derives canonical `(leading_dim_bytes, stride_dim_bytes)` for K-major WGMMA / tcgen05
+/// shared-memory descriptors per PTX ISA §9.7.14.5.11 (core matrix = 8 rows × 16 bytes).
+pub const fn swizzle_lbo_sbo(swizzle: SwizzleMode) -> (u32, u32) {
+    match swizzle {
+        SwizzleMode::None => (128, 128),
+        SwizzleMode::B32 => (16, 256),
+        SwizzleMode::B64 => (16, 512),
+        SwizzleMode::B128 => (16, 1024),
+    }
+}
+
+/// Derives canonical `(leading_dim_bytes, stride_dim_bytes)` for MN-major WGMMA / tcgen05
+/// shared-memory descriptors (e.g. row-major `V[K, N]` loaded as TMA swizzle atoms along `N`,
+/// per PTX ISA §9.7.14.5.11 Table 132): the leading offset is the step to the next atom along `N` and the stride the step
+/// to the next 8 rows of `K`. Without a swizzle they trade places, as in the examples of §9.7.17.5.1.2.1.3.
+pub const fn swizzle_mn_major_lbo_sbo(swizzle: SwizzleMode, k_rows: u32) -> (u32, u32) {
+    let atom_bytes = match swizzle {
+        SwizzleMode::None => return (8 * 16, k_rows.saturating_mul(16)),
+        SwizzleMode::B32 => 32,
+        SwizzleMode::B64 => 64,
+        SwizzleMode::B128 => 128,
+    };
+    (k_rows.saturating_mul(atom_bytes), 8 * atom_bytes)
+}
+
 /// Encodes a 64-bit Hopper `wgmma` shared-memory matrix descriptor (`bit 46 = 0`).
 #[inline]
 pub const fn encode_smem_matrix_desc(

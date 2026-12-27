@@ -5191,7 +5191,7 @@ private theorem plan_attention_prefill_spec
     have hnot_dm : req.kind ≠ .DecodeMerge := by rcases hkind with h | h <;> simp [h]
     have hnot_dd : req.kind ≠ .DecodeDirect := by rcases hkind with h | h <;> simp [h]
     have hmk : ∀ (st bq bkv : U32) (res : codegen.attention.plan.PrefillResources)
-        (swizzle : codegen.ir.SwizzleMode) (uses_tc : Bool),
+        (swizzle : rime_ptx.rime_cute.swizzle.SwizzleMode) (uses_tc : Bool),
         1 ≤ st.val → (deltaOfOutput is_bwd req.makes = true → st.val = 1) →
         uses_tc = (!deltaOfOutput is_bwd req.makes || req.accurate) →
         PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes req.split_grads req.accurate bq bkv req.head_dim req.value_dim st res →
