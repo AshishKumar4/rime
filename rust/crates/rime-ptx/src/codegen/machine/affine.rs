@@ -694,8 +694,11 @@ fn reject_reachable_scratch_accesses(
 /// buffer parameter (conservatively propagating through shared/global stores if any scratch
 /// pointer is ever stored to memory).
 /// Per-register bitmask of buffer indices (`0..64`) whose base address can statically reach each
-/// register through 64-bit pointer arithmetic, copies, selects, or memory round-trips. Returns
-/// an empty vec when `launch.buffers.len() > 64` (callers treat `0` as "may point to any buffer").
+/// register through 64-bit pointer arithmetic, copies, or selects. Any 64-bit value loaded from
+/// global/shared memory or reconstructed via `Pack` receives the absorbing top mask (`u64::MAX`),
+/// so mixing a tracked param pointer with an unknown-origin pointer conservatively attributes
+/// alignment to all buffers. Returns an empty vec when `launch.buffers.len() > 64` (callers treat
+/// `0` as "may point to any buffer").
 pub(super) fn compute_reg_buffers(program: &Program<'_>, launch: &Launch) -> Vec<u64> {
     if launch.buffers.len() > u64::BITS as usize {
         return Vec::new();
@@ -709,7 +712,6 @@ pub(super) fn compute_reg_buffers(program: &Program<'_>, launch: &Launch) -> Vec
             reg_bufs[reg as usize] |= 1u64 << *b;
         }
     }
-    let mut mem_tainted = 0u64;
     let mut grew = true;
     while grew {
         grew = false;
@@ -719,27 +721,10 @@ pub(super) fn compute_reg_buffers(program: &Program<'_>, launch: &Launch) -> Vec
                     reg_bufs[reg_of(&addr.base) as usize]
                 }
                 PtxInst::Load { space: Space::Shared | Space::Global, ty, .. }
+                | PtxInst::AtomGlobalCas { ty, .. }
                     if ty.bytes() == 8 =>
                 {
-                    mem_tainted
-                }
-                PtxInst::Store { space: Space::Shared | Space::Global, ty, src, .. }
-                    if ty.bytes() == 8 =>
-                {
-                    let added = src.iter().fold(0u64, |m, s| m | reg_bufs[reg_of(s) as usize]);
-                    if added & !mem_tainted != 0 {
-                        mem_tainted |= added;
-                        grew = true;
-                    }
-                    0
-                }
-                PtxInst::AtomGlobalCas { ty, new: src, .. } if ty.bytes() == 8 => {
-                    let added = reg_bufs[reg_of(src) as usize];
-                    if added & !mem_tainted != 0 {
-                        mem_tainted |= added;
-                        grew = true;
-                    }
-                    mem_tainted
+                    u64::MAX
                 }
                 PtxInst::Scalar { op: ScalarOp::SelpB64, .. } => {
                     op.srcs[..2].iter().fold(0u64, |m, &r| m | reg_bufs[r as usize])
@@ -748,9 +733,7 @@ pub(super) fn compute_reg_buffers(program: &Program<'_>, launch: &Launch) -> Vec
                     op.srcs.iter().fold(0u64, |m, &r| m | reg_bufs[r as usize])
                 }
                 PtxInst::Unpack { src, .. } => reg_bufs[*src as usize],
-                PtxInst::Pack { srcs, .. } => {
-                    srcs.iter().fold(0u64, |m, &r| m | reg_bufs[r as usize])
-                }
+                PtxInst::Pack { .. } => u64::MAX,
                 _ => 0,
             };
             if taint != 0 {

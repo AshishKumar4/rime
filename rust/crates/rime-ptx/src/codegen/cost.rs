@@ -1542,6 +1542,9 @@ fn gemm_tile(
     Ok((plan, swizzle))
 }
 
+type ScoredTile = (f64, KWalk, Option<TileTriple>);
+type RankedPass = (Option<GemmPlanError>, Vec<Option<TileTriple>>, bool);
+
 fn rank_dense_gemm_tiles_pass(
     req: GemmPlanRequest,
     facts: &NvidiaTargetFacts,
@@ -1550,7 +1553,7 @@ fn rank_dense_gemm_tiles_pass(
     read_hooks: OperandReadHooks<'_>,
     finish: Option<GemmPlanRequest>,
     part_rows_only: bool,
-) -> Result<(Option<GemmPlanError>, Vec<Option<TileTriple>>, bool), GemmPlanError> {
+) -> Result<RankedPass, GemmPlanError> {
     // A TMA family's stage holds whole rows of its widest swizzle (128 bytes) where K holds one: narrower rows lie in
     // a narrower swizzle, or none, which TMA fills and the tensor cores read in more and narrower pieces a step than
     // the price counts, so it prices every K tile alike and a tie kept the narrowest. A tile of part rows ranks after
@@ -1728,7 +1731,7 @@ fn rank_dense_gemm_tiles_pass(
     }
 
     let score_slice = |slice: &[(GemmLaunchPlan, Option<TileTriple>)]|
-     -> Result<Vec<(f64, KWalk, Option<TileTriple>)>, GemmPlanError> {
+     -> Result<Vec<ScoredTile>, GemmPlanError> {
         let mut local = Vec::with_capacity(slice.len());
         for &(ref plan, tile) in slice {
             let key = if tile.is_none() {
@@ -1748,7 +1751,7 @@ fn rank_dense_gemm_tiles_pass(
     };
 
     #[cfg(not(miri))]
-    let mut scored: Vec<(f64, KWalk, Option<TileTriple>)> = {
+    let mut scored: Vec<ScoredTile> = {
         use std::sync::atomic::{AtomicBool, Ordering};
         static RANK_PAR_ACTIVE: AtomicBool = AtomicBool::new(false);
         let workers = if derived.len() >= 64 {
@@ -1773,7 +1776,7 @@ fn rank_dense_gemm_tiles_pass(
             let _guard = ResetGuard(&RANK_PAR_ACTIVE);
             let chunk_size = derived.len().div_ceil(workers);
             let score_slice_ref = &score_slice;
-            let parts: Vec<Result<Vec<(f64, KWalk, Option<TileTriple>)>, GemmPlanError>> =
+            let parts: Vec<Result<Vec<ScoredTile>, GemmPlanError>> =
                 std::thread::scope(|scope| {
                     let handles: Vec<_> = derived
                         .chunks(chunk_size)
@@ -1794,7 +1797,7 @@ fn rank_dense_gemm_tiles_pass(
         }
     };
     #[cfg(miri)]
-    let mut scored: Vec<(f64, KWalk, Option<TileTriple>)> = score_slice(&derived)?;
+    let mut scored: Vec<ScoredTile> = score_slice(&derived)?;
 
     scored.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let tiles = scored.into_iter().map(|(_, _, tile)| tile).collect();
