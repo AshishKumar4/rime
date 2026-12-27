@@ -1467,6 +1467,9 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         "sm_103a", 4, 2080, 1024, kind="gemv", persistent=False, requested_splits=1,
     )
     assert product["splits"] == 1 and product["seconds"] == pinned["seconds"] > 0
+    small = rime.codegen_plan_gemm_launch("sm_103a", 4, 2080, 1024, kind="gemv", sm_count=1)
+    full = rime.codegen_plan_gemm_launch("sm_103a", 4, 2080, 1024, kind="gemv")
+    assert small["splits"] == 1 < full["splits"]
 
     # Trace-time emission-free output_dims derived directly from FormalKernelAbi::ret_specs:
     # SwiGLU scales with rows, while RMSNorm backward weight partials keep an opaque group axis

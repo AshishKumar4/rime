@@ -2223,6 +2223,8 @@ fn splits_if_allowed(allow_split_k: bool, requested_splits: u32) -> PyResult<u32
     requested_splits=0,
     input_tiled_scales=false,
     round_pre_act=false,
+    sm_count=0,
+    smem_per_block_optin=0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_plan_gemm_launch<'py>(
@@ -2253,6 +2255,8 @@ fn codegen_plan_gemm_launch<'py>(
     requested_splits: u32,
     input_tiled_scales: bool,
     round_pre_act: bool,
+    sm_count: u32,
+    smem_per_block_optin: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let b_kn = match b_layout {
         "nk" => false,
@@ -2264,7 +2268,7 @@ fn codegen_plan_gemm_launch<'py>(
         }
     };
     let sm = parse_target_sm(target_sm)?;
-    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let facts = rime_xla::device_facts(sm, smem_per_block_optin, sm_count).map_err(val_err)?;
     // The parts of a split vector product are summed by a launch of their own.
     let splits = if parse_gemm_kind(kind)?.is_gemv() {
         requested_splits

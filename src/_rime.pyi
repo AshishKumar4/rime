@@ -2811,6 +2811,8 @@ def codegen_plan_gemm_launch(
     requested_splits: int = 0,
     input_tiled_scales: bool = False,
     round_pre_act: bool = False,
+    sm_count: int = 0,
+    smem_per_block_optin: int = 0,
 ) -> dict[str, object]: ...
 def codegen_emit_stage4_gemm_ptx(
     target_sm: str,
