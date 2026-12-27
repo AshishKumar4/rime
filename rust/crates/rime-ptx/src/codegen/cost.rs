@@ -186,29 +186,17 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
     } else {
         (0.0, 0.0)
     };
-    let (extra_fences, extra_fence_bytes, extra_barriers) = if req.kind.is_tgmm() {
-        let hooked_ops = f64::from(u8::from(reads.a.is_some()) + u8::from(reads.b.is_some()));
-        if hooked_ops > 0.0 {
-            let hooked_rows = (if reads.a.is_some() { f64::from(a_rows) } else { 0.0 }
-                + if reads.b.is_some() { f64::from(plan.tile_n) } else { 0.0 })
-                / cluster;
-            let hooked_bytes =
-                steps * hooked_rows * f64::from(plan.tile_k) * f64::from(req.dtype.element_bits()) / 8.0;
-            // Each hooked TGMM operand replaces hardware TMA `expect_tx` with software staging bracketed
-            // by two `fence.proxy.async.shared::cta` and an `mbarrier.arrive` per K-step (`ring.rs:3683-3694`).
-            (2.0 * steps * hooked_ops, hooked_bytes, steps * hooked_ops)
-        } else {
-            (0.0, 0.0, 0.0)
-        }
+    // Each hooked TGMM operand replaces hardware TMA `expect_tx` with software copier staging
+    // arriving on the stage barrier each K-step (`ring.rs:3694`).
+    let extra_barriers = if req.kind.is_tgmm() {
+        steps * f64::from(u8::from(reads.a.is_some()) + u8::from(reads.b.is_some()))
     } else {
-        (0.0, 0.0, 0.0)
+        0.0
     };
     let waited = match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma => Chain {
             products: steps,
             columns,
-            fences: extra_fences,
-            fence_bytes: extra_fence_bytes,
             barriers: extra_barriers,
             stores: ep_stores,
             store_bytes: ep_store_bytes,
@@ -217,8 +205,6 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
         NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => Chain {
             mma_products: steps,
             mma_columns: columns,
-            fences: extra_fences,
-            fence_bytes: extra_fence_bytes,
             barriers: extra_barriers,
             ..Chain::default()
         },
