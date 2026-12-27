@@ -441,6 +441,28 @@ fn native_rank_values_stay_local_until_their_exchange() {
         let error = compile(wrong, &options, &Target::default()).unwrap_err();
         assert_eq!(error.code, crate::Code::InvalidArgument);
     }
+
+    // Exporting each rank's own contribution is different from
+    // projecting a replicated tensor into one nonzero summand.
+    let mut returned = maker.returns(&[bias, local, local]);
+    returned.partitions = 2;
+    returned.functions[0].results[0] = Some(Sharding {
+        dims: vec![Dim::default()], unreduced: vec![axis], ..Sharding::default()
+    });
+    for (nth, devices) in [Vec::new(), vec![1, 0]].into_iter().enumerate() {
+        returned.functions[0].results[1 + nth] = Some(Sharding {
+            devices, dims: vec![along(&[axis])], ..Sharding::default()
+        });
+    }
+    for device in [None, Some(B200)] {
+        let target = Target { devices: vec![0, 1], device, ..Target::default() };
+        let plan = compile(returned.clone(), &options, &target).unwrap();
+        assert_eq!(plan.splits.1[0].as_ref().unwrap().shares, [0, 1]);
+        let tile = |rank: u32, which: u32| (0..64u32).flat_map(|i| (rank * 1000 + which * 64 + i).to_le_bytes()).collect::<Vec<_>>();
+        let inputs = (0..2).map(|rank| vec![[tile(rank, 0), tile(rank, 1)].concat(), vec![0; 512]]).collect();
+        let expected = [0u32, 1].map(|rank| vec![rank.to_le_bytes().repeat(128), tile(rank, rank), tile(rank, 1 - rank)]);
+        assert_eq!(run(&plan, &inputs), expected);
+    }
 }
 
 /// Two nonidentical summands per tile. The result is replicated in a

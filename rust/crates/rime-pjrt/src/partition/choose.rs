@@ -125,7 +125,7 @@ impl Class {
 }
 
 impl Held {
-    fn whole(rank: usize) -> Self {
+    pub(super) fn whole(rank: usize) -> Self {
         Self { dims: vec![Vec::new(); rank], ..Self::default() }
     }
 
@@ -155,6 +155,14 @@ pub(super) struct Layout {
     pub(super) said: HashMap<Value, usize>,
     /// The class of each result of the program.
     pub(super) results: Vec<usize>,
+    /// Rank-local outputs already are distinct summands on these
+    /// axes. They are part of the return contract only, not a request
+    /// for the compiler to split one replicated value into summands.
+    pub(super) contributions: BTreeMap<usize, Vec<usize>>,
+    /// A local result cannot be sent to another device to change its
+    /// mesh order. Instead index that device's own value by the tile
+    /// the caller requests. Empty orders are already in place.
+    pub(super) local_results: BTreeMap<usize, Vec<u32>>,
     /// Where each axis comes among those of one dimension, where nothing says.
     order: Vec<usize>,
     /// User priorities of explicit dimensions, omitting priority zero.
@@ -386,14 +394,21 @@ impl Layout {
             let mut different = vec![false; self.classes.len()];
             while let Some(class) = open.pop() {
                 if !std::mem::replace(&mut different[class], true) {
+                    if self.results.contains(&class) { self.local_results.entry(class).or_default(); }
                     // A return value may expose just the caller's tile.
                     // An intermediate with a different logical value on
                     // every rank cannot be reconstructed from those tiles.
-                    if self.classes[class].fixed(axis).is_some() && !self.results.contains(&class) {
-                        return Err(Error::invalid(format!(
-                            "a rank-local value of shape {:?} cannot share a sharding across ranks {lines:?}",
-                            self.classes[class].shape.dims,
-                        )));
+                    if let Some(fixed) = self.classes[class].fixed(axis) {
+                        if !self.local_results.contains_key(&class) {
+                            return Err(Error::invalid(format!(
+                                "a rank-local value of shape {:?} cannot share a sharding across ranks {lines:?}",
+                                self.classes[class].shape.dims,
+                            )));
+                        }
+                        if fixed == At::Shares {
+                            self.classes[class].held.shares.remove(&axis);
+                            self.contributions.entry(class).or_default().push(axis);
+                        }
                     }
                     self.classes[class].barred.insert(axis);
                     open.extend_from_slice(&next[class]);

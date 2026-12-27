@@ -82,7 +82,7 @@ pub(crate) fn partition(
     };
     let speeds = Speeds::of(device, &program.links);
     let open = Open { inputs: &|nth| options.inputs.has(nth), outputs: &|nth| options.outputs.has(nth) };
-    let layout = loop {
+    let mut layout = loop {
         let mut layout = Layout::new(&program, &grid, &open)?;
         if per_rank { layout.rank_local(&program, &grid, &local_inputs)?; }
         match layout.settle(&grid, &speeds, hoist) {
@@ -93,11 +93,25 @@ pub(crate) fn partition(
     };
     let split = |class: &usize| {
         let held = &layout.classes[*class].held;
-        grid.split(&held.dims, &held.shares.keys().copied().collect::<Vec<_>>())
+        let mut shares = held.shares.keys().copied().collect::<Vec<_>>();
+        if let Some(local) = layout.contributions.get(class) {
+            shares.extend_from_slice(local);
+            shares.sort_unstable();
+        }
+        grid.split(&held.dims, &shares)
     };
     let args = program.bodies[program.main().body].args.iter().map(|arg| layout.of[arg]);
     let mut inputs: Vec<Option<Split>> = args.map(|class| split(&class)).collect();
     let mut outputs: Vec<Option<Split>> = layout.results.iter().map(split).collect();
+    moved.results.retain(|(nth, theirs)| {
+        let Some(order) = layout.local_results.get_mut(&layout.results[*nth]) else { return true };
+        if let Some(split) = &mut outputs[*nth] {
+            split.reorder(&moved.order, theirs);
+            order.resize(theirs.len(), 0);
+            for (&rank, &ours) in theirs.iter().zip(&moved.order) { order[rank as usize] = ours; }
+        }
+        false
+    });
     let hoists = layout.hoists();
     let (mut program, shared) = lower::lower(&program, &layout, &grid, per_rank)?;
     moved.place(&mut program, &mut inputs, &mut outputs);

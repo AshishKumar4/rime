@@ -111,7 +111,27 @@ impl Writer<'_> {
         let args = args.iter().map(|arg| self.define(*arg)).collect();
         self.nodes(of)?;
         let ends = ends.iter().enumerate().map(|(nth, value)| {
-            let held = self.layout.classes[results(nth)].held.clone();
+            let class = results(nth);
+            let held = self.layout.classes[class].held.clone();
+            if let Some(order) = self.layout.local_results.get(&class).filter(|order| !order.is_empty()) {
+                let whole = self.get(*value, &Held::whole(held.dims.len()))?;
+                let Shape { element, mut dims } = self.to.values[whole].clone();
+                let grid = self.grid;
+                let places = |axes: &[usize]| {
+                    let places = grid.places(axes);
+                    order.iter().map(|&r| places[r as usize]).collect::<Vec<_>>()
+                };
+                let mut inputs = vec![whole];
+                for (dim, axes) in dims.iter_mut().zip(&held.dims) {
+                    *dim /= self.grid.count(axes);
+                    let start = places(axes).into_iter().map(|p| p * *dim).collect();
+                    inputs.push(self.number(start));
+                }
+                let tile = self.op(0, Op::DynamicSlice, &inputs, (element, dims));
+                if held.shares.is_empty() { return Ok(tile); }
+                let shares = places(&held.shares.keys().copied().collect::<Vec<_>>());
+                return self.first_share(0, tile, shares);
+            }
             self.get(*value, &held)
         });
         let results = ends.collect::<Result<_, _>>()?;
@@ -168,8 +188,12 @@ impl Writer<'_> {
         if new.is_empty() {
             return Ok(value);
         }
+        self.first_share(scope, value, self.grid.places(&new))
+    }
+
+    fn first_share(&mut self, scope: usize, value: Value, places: Vec<u64>) -> Result<Value, Error> {
         let Shape { element, dims } = self.to.values[value].clone();
-        let place = self.number(self.grid.places(&new));
+        let place = self.number(places);
         let zero = self.constant(scope, Element::S64, 0);
         let is_first = self.op(scope, Op::Compare(Compare::Eq), &[place, zero], (Element::Pred, Vec::new()));
         let is_first = self.op(scope, Op::Broadcast { dims: Vec::new() }, &[is_first], (Element::Pred, dims.clone()));
