@@ -2095,9 +2095,9 @@ fn derive_plan_splits_and_ctas(
     Ok((splits, active_ctas))
 }
 
-/// Whether the splits of `plan`, the dense product `req`'s FP32 sums without an epilogue, are faster than its depth
-/// whole where a launch of their own then finishes the sums (`finished_parts`), priced as `derive_plan_splits_and_ctas`
-/// prices them.
+/// Whether shortening the product's walk frees enough waves to cover
+/// FP32 sums and their finish where only load steps are known. See
+/// `derive_plan_splits_and_ctas` for the per-tile model.
 pub(crate) fn finished_splits(req: GemmPlanRequest, plan: GemmLaunchPlan, facts: NvidiaTargetFacts) -> bool {
     let outputs = u64::from(req.m.div_ceil(plan.tile_m)) * u64::from(req.n.div_ceil(plan.tile_n));
     let steps = req.k.div_ceil(plan.tile_k);

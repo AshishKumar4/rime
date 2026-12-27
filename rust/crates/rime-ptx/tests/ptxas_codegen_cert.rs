@@ -3506,7 +3506,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             }
         }
 
-        // A 256-expert MoE's grouped products at a 35B lab model's widths (hidden 2048, expert width 512): the
+        // A 256-expert MoE's grouped products at 35B-class widths (hidden 2048, expert width 512): the
         // gate and up halves under SwiGLU with rows gathered by their routes, the down projection, and each
         // matrix's gradient, in BF16 and in MXFP8, each planned once as Rime plans it and spilling nothing.
         let moe = GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, groups: 256, m: 65_536, ..base_req };

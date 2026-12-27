@@ -24659,7 +24659,7 @@ def codegen.loops.stream_waves
   codegen.legalize.div_ceil_u64 window i7
 
 /-- [rime_ptx::codegen::recurrence::{impl core::convert::From<rime_cute::layout::LayoutError> for rime_ptx::codegen::recurrence::plan::RecurrencePlanError}::from]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 94:4-99:5
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 95:4-100:5
     Visibility: public -/
 def
   codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError.from
@@ -24681,7 +24681,7 @@ def
     ok codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions
 
 /-- Trait implementation: [rime_ptx::codegen::recurrence::{impl core::convert::From<rime_cute::layout::LayoutError> for rime_ptx::codegen::recurrence::plan::RecurrencePlanError}]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 93:0-100:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 94:0-101:1 -/
 @[reducible]
 def
   codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
@@ -24756,67 +24756,133 @@ def codegen.recurrence.plan.validate_conv1d_spec
               codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
           else ok (core.result.Result.Ok threads)
 
-/-- [rime_ptx::codegen::recurrence::plan::compute_step_smem]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 174:0-214:1
+/-- [rime_ptx::codegen::recurrence::plan::gate_columns]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 916:0-922:1 -/
+def codegen.recurrence.plan.gate_columns
+  (decay : codegen.recurrence.DecayKind) (keys : Std.U32)
+  (head_columns : Std.U32) :
+  Result Std.U32
+  := do
+  match decay with
+  | codegen.recurrence.DecayKind.None => ok 0#u32
+  | codegen.recurrence.DecayKind.PerHead => ok head_columns
+  | codegen.recurrence.DecayKind.PerKeyDim => ok keys
+
+/-- [rime_ptx::codegen::recurrence::plan::derive_step_smem_layout]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 188:0-210:1
     Visibility: public -/
-def codegen.recurrence.plan.compute_step_smem
+def codegen.recurrence.plan.derive_step_smem_layout
   (is_bwd : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
-  (key_dim : Std.U32) (value_dim : Std.U32) (max_smem_bytes : Std.U32) :
-  Result (core.result.Result Std.U32
+  (key_dim : Std.U32) (value_dim : Std.U32) :
+  Result (core.result.Result codegen.recurrence.plan.StepSmemLayout
     codegen.recurrence.plan.RecurrencePlanError)
   := do
-  let b ←
-    match decay with
-    | codegen.recurrence.DecayKind.None => ok false
-    | codegen.recurrence.DecayKind.PerHead => ok false
-    | codegen.recurrence.DecayKind.PerKeyDim => ok true
-  let k_mult ← if b
-                 then ok 12#u32
-                 else ok 8#u32
-  let v_mult ←
-    if is_bwd
-    then if delta_rule
-         then ok 12#u32
-         else ok 8#u32
-    else ok 0#u32
-  let o ← lift (U32.checked_mul key_dim k_mult)
-  match o with
-  | none =>
-    ok (core.result.Result.Err
-      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-  | some v =>
-    let o1 ← lift (U32.checked_mul value_dim v_mult)
-    match o1 with
-    | none =>
-      ok (core.result.Result.Err
-        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-    | some v1 =>
-      let o2 ← lift (U32.checked_add 128#u32 v)
-      match o2 with
-      | none =>
-        ok (core.result.Result.Err
-          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-      | some v2 =>
-        let o3 ← lift (U32.checked_add v2 v1)
-        match o3 with
-        | none =>
-          ok (core.result.Result.Err
-            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-        | some v3 =>
-          let o4 ← codegen.ir.checked_align_up v3 128#u32
-          match o4 with
-          | none =>
-            ok (core.result.Result.Err
-              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-          | some v4 =>
-            if v4 > max_smem_bytes
-            then
-              ok (core.result.Result.Err
-                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-            else ok (core.result.Result.Ok v4)
+  let errors ← if is_bwd
+                 then ok value_dim
+                 else ok 0#u32
+  let errors1 ← if delta_rule
+                  then ok errors
+                  else ok 0#u32
+  let r ← rime_cute.storage.SmemStorage.new 1#u32
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let (r1, val1) ←
+      rime_cute.storage.SmemStorage.tile val 1#u32 128#u32 1#u32
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let (r2, val2) ←
+        rime_cute.storage.SmemStorage.tile val1 1#u32 key_dim 4#u32
+      let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+      match cf2 with
+      | core.ops.control_flow.ControlFlow.Continue val3 =>
+        let (r3, val4) ←
+          rime_cute.storage.SmemStorage.tile val2 1#u32 key_dim 4#u32
+        let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+        match cf3 with
+        | core.ops.control_flow.ControlFlow.Continue val5 =>
+          let i ← codegen.recurrence.plan.gate_columns decay key_dim 0#u32
+          let (r4, val6) ←
+            rime_cute.storage.SmemStorage.tile val4 1#u32 i 4#u32
+          let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+          match cf4 with
+          | core.ops.control_flow.ControlFlow.Continue val7 =>
+            let (r5, val8) ←
+              rime_cute.storage.SmemStorage.tile val6 1#u32 errors 4#u32
+            let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
+            match cf5 with
+            | core.ops.control_flow.ControlFlow.Continue val9 =>
+              let (r6, val10) ←
+                rime_cute.storage.SmemStorage.tile val8 1#u32 errors 4#u32
+              let cf6 ← core.result.Result.Insts.CoreOpsTry.branch r6
+              match cf6 with
+              | core.ops.control_flow.ControlFlow.Continue val11 =>
+                let (r7, val12) ←
+                  rime_cute.storage.SmemStorage.tile val10 1#u32 errors1 4#u32
+                let cf7 ← core.result.Result.Insts.CoreOpsTry.branch r7
+                match cf7 with
+                | core.ops.control_flow.ControlFlow.Continue val13 =>
+                  let i1 ← rime_cute.storage.SmemStorage.bytes val12
+                  let o ← codegen.ir.checked_align_up i1 128#u32
+                  match o with
+                  | none =>
+                    ok (core.result.Result.Err
+                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                  | some bytes =>
+                    ok (core.result.Result.Ok
+                      {
+                        q_off := val3,
+                        k_off := val5,
+                        g_off := val7,
+                        do_off := val9,
+                        v_off := val11,
+                        u_off := val13,
+                        total_bytes := bytes
+                      })
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    codegen.recurrence.plan.StepSmemLayout
+                    codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                    residual
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                  codegen.recurrence.plan.StepSmemLayout
+                  codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                  residual
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                codegen.recurrence.plan.StepSmemLayout
+                codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                residual
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              codegen.recurrence.plan.StepSmemLayout
+              codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+              residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            codegen.recurrence.plan.StepSmemLayout
+            codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+            residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          codegen.recurrence.plan.StepSmemLayout
+          codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+          residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        codegen.recurrence.plan.StepSmemLayout
+        codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+        residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      codegen.recurrence.plan.StepSmemLayout
+      codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+      residual
 
 /-- [rime_ptx::codegen::recurrence::plan::tma_outer_box_dim]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 219:0-239:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 215:0-235:1
     Visibility: public -/
 def codegen.recurrence.plan.tma_outer_box_dim
   (outer_rows : Std.U32) : Result Std.U32 := do
@@ -24852,7 +24918,7 @@ def codegen.recurrence.plan.tma_outer_box_dim
                 else ok 0#u32
 
 /-- [rime_ptx::codegen::recurrence::plan::tma_row_swizzle_ok]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 245:0-273:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 241:0-269:1
     Visibility: public -/
 def codegen.recurrence.plan.tma_row_swizzle_ok
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -24896,7 +24962,7 @@ def codegen.recurrence.plan.tma_row_swizzle_ok
       else ok false
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_chunked_swizzle]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 276:0-282:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 272:0-278:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_chunked_swizzle
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -24906,7 +24972,7 @@ def codegen.recurrence.plan.derive_chunked_swizzle
   codegen.gemm.plan.derive_gemm_swizzle family dtype key_dim
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_chunked_v_swizzle]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 288:0-302:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 284:0-298:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_chunked_v_swizzle
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -24930,7 +24996,7 @@ def codegen.recurrence.plan.derive_chunked_v_swizzle
     else codegen.gemm.plan.derive_gemm_swizzle family dtype value_block
 
 /-- [rime_ptx::codegen::recurrence::plan::rows_fit]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 328:0-333:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 324:0-329:1 -/
 def codegen.recurrence.plan.rows_fit
   (stage : codegen.recurrence.RecurrenceStage) (tile_m : Std.U32)
   (unit : Std.U32) :
@@ -24943,7 +25009,7 @@ def codegen.recurrence.plan.rows_fit
   | codegen.recurrence.RecurrenceStage.ChunkOutput => ok (tile_m = 64#u32)
 
 /-- [rime_ptx::codegen::recurrence::plan::family_tiles]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 336:0-409:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 332:0-405:1 -/
 def codegen.recurrence.plan.family_tiles
   (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) (tile_m : Std.U32)
   (tile_n : Std.U32) (tile_k : Std.U32) :
@@ -25392,7 +25458,7 @@ def codegen.recurrence.plan.family_tiles
         codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::validate_chunked_recurrence_tiles]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 306:0-324:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 302:0-320:1
     Visibility: public -/
 def codegen.recurrence.plan.validate_chunked_recurrence_tiles
   (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
@@ -25469,7 +25535,7 @@ def codegen.recurrence.plan.validate_chunked_recurrence_tiles
                 tile_m tile_n tile_k
 
 /-- [rime_ptx::codegen::recurrence::plan::chunked_threads]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 414:0-430:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 410:0-426:1 -/
 def codegen.recurrence.plan.chunked_threads
   (family : codegen.legalize.NvidiaIsaFamily)
   (stage : codegen.recurrence.RecurrenceStage) (tile_m : Std.U32) :
@@ -25500,7 +25566,7 @@ def codegen.recurrence.plan.chunked_threads
     else ok (some 128#u32)
 
 /-- [rime_ptx::codegen::recurrence::plan::round_tmem_cols]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 432:0-447:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 428:0-443:1 -/
 def codegen.recurrence.plan.round_tmem_cols
   (raw : Std.U32) :
   Result (core.result.Result Std.U32
@@ -25524,252 +25590,344 @@ def codegen.recurrence.plan.round_tmem_cols
           then ok (core.result.Result.Ok 256#u32)
           else ok (core.result.Result.Ok 512#u32)
 
-/-- [rime_ptx::codegen::recurrence::plan::compute_chunked_smem]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 449:0-564:1 -/
-def codegen.recurrence.plan.compute_chunked_smem
-  (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
+/-- [rime_ptx::codegen::recurrence::plan::chunk_values_tile]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 447:0-453:1
+    Visibility: public -/
+def codegen.recurrence.plan.chunk_values_tile
+  (stage : codegen.recurrence.RecurrenceStage) (chunk_size : Std.U32)
+  (key_dim : Std.U32) (value_block : Std.U32) :
+  Result (Option (Std.U32 × Std.U32))
+  := do
+  match stage with
+  | codegen.recurrence.RecurrenceStage.IntraChunkSolve => ok none
+  | codegen.recurrence.RecurrenceStage.InterChunkState =>
+    ok (some (chunk_size, value_block))
+  | codegen.recurrence.RecurrenceStage.ChunkOutput =>
+    ok (some (key_dim, value_block))
+
+/-- [rime_ptx::codegen::recurrence::plan::operand_bytes]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 456:0-464:1 -/
+def codegen.recurrence.plan.operand_bytes
+  (dtype : codegen.ir.MmaDType) (rows : Std.U32) (columns : Std.U32) :
   Result (core.result.Result Std.U32
     codegen.recurrence.plan.RecurrencePlanError)
   := do
-  let o ← lift (U32.checked_mul cfg.chunk_size cfg.key_dim)
+  let o ← lift (U32.checked_mul rows columns)
   match o with
   | none =>
     ok (core.result.Result.Err
       codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-  | some v =>
-    let o1 ← codegen.ir.MmaDType.checked_tile_bytes cfg.dtype v
+  | some elements =>
+    let o1 ← codegen.ir.MmaDType.checked_tile_bytes dtype elements
     match o1 with
     | none =>
       ok (core.result.Result.Err
         codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-    | some v1 =>
-      let o2 ← lift (U32.checked_mul cfg.chunk_size cfg.value_block)
-      match o2 with
-      | none =>
-        ok (core.result.Result.Err
-          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-      | some v2 =>
-        let o3 ← codegen.ir.MmaDType.checked_tile_bytes cfg.dtype v2
-        match o3 with
-        | none =>
-          ok (core.result.Result.Err
-            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-        | some v3 =>
-          let o4 ← lift (U32.checked_mul cfg.key_dim cfg.value_block)
-          match o4 with
-          | none =>
-            ok (core.result.Result.Err
-              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-          | some v4 =>
-            let o5 ← codegen.ir.MmaDType.checked_tile_bytes cfg.dtype v4
-            match o5 with
-            | none =>
-              ok (core.result.Result.Err
-                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-            | some v5 =>
-              match cfg.stage with
-              | codegen.recurrence.RecurrenceStage.IntraChunkSolve =>
-                let o6 ← lift (U32.checked_mul cfg.chunk_size cfg.chunk_size)
-                match o6 with
-                | none =>
-                  ok (core.result.Result.Err
-                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                | some v6 =>
-                  let o7 ← lift (U32.checked_mul v6 4#u32)
-                  match o7 with
-                  | none =>
-                    ok (core.result.Result.Err
-                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                  | some v7 =>
-                    let o8 ← codegen.ir.checked_align_up v7 1024#u32
-                    match o8 with
-                    | none =>
-                      ok (core.result.Result.Err
-                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                    | some v8 =>
-                      let o9 ← lift (U32.checked_mul cfg.chunk_size 4#u32)
-                      match o9 with
-                      | none =>
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                      | some v9 =>
-                        let o10 ← codegen.ir.checked_align_up v9 128#u32
-                        match o10 with
-                        | none =>
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                        | some v10 =>
-                          let o11 ← lift (U32.checked_mul v10 2#u32)
-                          match o11 with
-                          | none =>
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                          | some v11 =>
-                            let o12 ← lift (U32.checked_add v8 v11)
-                            match o12 with
-                            | none =>
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                            | some v12 =>
-                              let o13 ←
-                                codegen.ir.checked_align_up v12 1024#u32
-                              match o13 with
-                              | none =>
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                              | some v13 =>
-                                let o14 ←
-                                  codegen.ir.checked_align_up v1 1024#u32
-                                match o14 with
-                                | none =>
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                | some v14 =>
-                                  let o15 ←
-                                    lift (U32.checked_mul cfg.stages 16#u32)
-                                  match o15 with
-                                  | none =>
-                                    ok (core.result.Result.Err
-                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                  | some v15 =>
-                                    let o16 ←
-                                      lift (U32.checked_add v15 128#u32)
-                                    match o16 with
-                                    | none =>
-                                      ok (core.result.Result.Err
-                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                    | some v16 =>
-                                      let o17 ←
-                                        codegen.ir.checked_align_up v16
-                                          1024#u32
-                                      match o17 with
-                                      | none =>
-                                        ok (core.result.Result.Err
-                                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                      | some v17 =>
-                                        let o18 ←
-                                          lift (U32.checked_mul v14 cfg.stages)
-                                        match o18 with
-                                        | none =>
-                                          ok (core.result.Result.Err
-                                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                        | some v18 =>
-                                          let o19 ←
-                                            lift (U32.checked_add v18 v13)
-                                          match o19 with
-                                          | none =>
-                                            ok (core.result.Result.Err
-                                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                          | some v19 =>
-                                            let o20 ←
-                                              lift (U32.checked_add v19 v17)
-                                            match o20 with
-                                            | none =>
-                                              ok (core.result.Result.Err
-                                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                            | some v20 =>
-                                              ok (core.result.Result.Ok v20)
-              | codegen.recurrence.RecurrenceStage.InterChunkState =>
-                let o6 ← lift (U32.checked_add v1 v3)
-                match o6 with
-                | none =>
-                  ok (core.result.Result.Err
-                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                | some v6 =>
-                  let o7 ← codegen.ir.checked_align_up v6 1024#u32
-                  match o7 with
-                  | none =>
-                    ok (core.result.Result.Err
-                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                  | some v7 =>
-                    let o8 ← lift (U32.checked_mul cfg.stages 16#u32)
-                    match o8 with
-                    | none =>
-                      ok (core.result.Result.Err
-                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                    | some v8 =>
-                      let o9 ← lift (U32.checked_add v8 128#u32)
-                      match o9 with
-                      | none =>
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                      | some v9 =>
-                        let o10 ← codegen.ir.checked_align_up v9 1024#u32
-                        match o10 with
-                        | none =>
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                        | some v10 =>
-                          let o11 ← lift (U32.checked_mul v7 cfg.stages)
-                          match o11 with
-                          | none =>
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                          | some v11 =>
-                            let o12 ← lift (U32.checked_add v11 0#u32)
-                            match o12 with
-                            | none =>
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                            | some v12 =>
-                              let o13 ← lift (U32.checked_add v12 v10)
-                              match o13 with
-                              | none =>
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                              | some v13 => ok (core.result.Result.Ok v13)
-              | codegen.recurrence.RecurrenceStage.ChunkOutput =>
-                let o6 ← lift (U32.checked_add v1 v5)
-                match o6 with
-                | none =>
-                  ok (core.result.Result.Err
-                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                | some v6 =>
-                  let o7 ← codegen.ir.checked_align_up v6 1024#u32
-                  match o7 with
-                  | none =>
-                    ok (core.result.Result.Err
-                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                  | some v7 =>
-                    let o8 ← lift (U32.checked_mul cfg.stages 16#u32)
-                    match o8 with
-                    | none =>
-                      ok (core.result.Result.Err
-                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                    | some v8 =>
-                      let o9 ← lift (U32.checked_add v8 128#u32)
-                      match o9 with
-                      | none =>
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                      | some v9 =>
-                        let o10 ← codegen.ir.checked_align_up v9 1024#u32
-                        match o10 with
-                        | none =>
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                        | some v10 =>
-                          let o11 ← lift (U32.checked_mul v7 cfg.stages)
-                          match o11 with
-                          | none =>
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                          | some v11 =>
-                            let o12 ← lift (U32.checked_add v11 0#u32)
-                            match o12 with
-                            | none =>
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                            | some v12 =>
-                              let o13 ← lift (U32.checked_add v12 v10)
-                              match o13 with
-                              | none =>
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                              | some v13 => ok (core.result.Result.Ok v13)
+    | some bytes => ok (core.result.Result.Ok bytes)
+
+/-- [rime_ptx::codegen::recurrence::plan::values_bytes]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 467:0-472:1 -/
+def codegen.recurrence.plan.values_bytes
+  (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
+  Result (core.result.Result Std.U32
+    codegen.recurrence.plan.RecurrencePlanError)
+  := do
+  let o ←
+    codegen.recurrence.plan.chunk_values_tile cfg.stage cfg.chunk_size
+      cfg.key_dim cfg.value_block
+  match o with
+  | none => ok (core.result.Result.Ok 0#u32)
+  | some p =>
+    let (rows, columns) := p
+    codegen.recurrence.plan.operand_bytes cfg.dtype rows columns
+
+/-- [rime_ptx::codegen::recurrence::plan::packed_after]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1264:0-1271:1 -/
+def codegen.recurrence.plan.packed_after
+  («end» : Std.U32) (alignment : Std.U32) :
+  Result (core.result.Result rime_cute.storage.SmemStorage
+    codegen.recurrence.plan.RecurrencePlanError)
+  := do
+  let o ← codegen.ir.checked_align_up «end» alignment
+  match o with
+  | none =>
+    ok (core.result.Result.Err
+      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+  | some start =>
+    let r ← rime_cute.storage.SmemStorage.new 1#u32
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (r1, val1) ←
+        rime_cute.storage.SmemStorage.tile val 1#u32 start 1#u32
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok val1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          rime_cute.storage.SmemStorage
+          codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+          residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        rime_cute.storage.SmemStorage
+        codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+        residual
+
+/-- [rime_ptx::codegen::recurrence::plan::chunk_tile_bytes]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 926:0-930:1 -/
+def codegen.recurrence.plan.chunk_tile_bytes
+  (rows : Std.U32) (columns : Std.U32) (bytes : Std.U32) :
+  Result (core.result.Result Std.U32
+    codegen.recurrence.plan.RecurrencePlanError)
+  := do
+  let r ← rime_cute.storage.SmemStorage.new 1024#u32
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let (r1, val1) ←
+      rime_cute.storage.SmemStorage.tile val rows columns bytes
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let i ← rime_cute.storage.SmemStorage.bytes val1
+      ok (core.result.Result.Ok i)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        Std.U32
+        codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+        residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      Std.U32
+      codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+      residual
+
+/-- [rime_ptx::codegen::recurrence::plan::derive_chunked_smem_layout]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 499:0-533:1
+    Visibility: public -/
+def codegen.recurrence.plan.derive_chunked_smem_layout
+  (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
+  Result (core.result.Result codegen.recurrence.plan.ChunkedSmemLayout
+    codegen.recurrence.plan.RecurrencePlanError)
+  := do
+  let r ←
+    codegen.recurrence.plan.operand_bytes cfg.dtype cfg.chunk_size cfg.key_dim
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let r1 ← codegen.recurrence.plan.values_bytes cfg
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let r2 ← rime_cute.storage.SmemStorage.new 1#u32
+      let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+      match cf2 with
+      | core.ops.control_flow.ControlFlow.Continue val2 =>
+        let (r3, val3) ←
+          rime_cute.storage.SmemStorage.tile val2 1#u32 val 1#u32
+        let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+        match cf3 with
+        | core.ops.control_flow.ControlFlow.Continue _ =>
+          let (r4, val4) ←
+            rime_cute.storage.SmemStorage.tile val3 1#u32 val1 1#u32
+          let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+          match cf4 with
+          | core.ops.control_flow.ControlFlow.Continue val5 =>
+            let stage_bytes ← rime_cute.storage.SmemStorage.bytes val4
+            let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r2
+            match cf5 with
+            | core.ops.control_flow.ControlFlow.Continue val6 =>
+              let (r5, val7) ←
+                rime_cute.storage.SmemStorage.tile val6 cfg.stages 8#u32 1#u32
+              let cf6 ← core.result.Result.Insts.CoreOpsTry.branch r5
+              match cf6 with
+              | core.ops.control_flow.ControlFlow.Continue _ =>
+                let (r6, val8) ←
+                  rime_cute.storage.SmemStorage.tile val7 cfg.stages 8#u32
+                    1#u32
+                let cf7 ← core.result.Result.Insts.CoreOpsTry.branch r6
+                match cf7 with
+                | core.ops.control_flow.ControlFlow.Continue val9 =>
+                  let i ← rime_cute.storage.SmemStorage.bytes val8
+                  let r7 ← codegen.recurrence.plan.packed_after i 64#u32
+                  let cf8 ← core.result.Result.Insts.CoreOpsTry.branch r7
+                  match cf8 with
+                  | core.ops.control_flow.ControlFlow.Continue val10 =>
+                    let (r8, val11) ←
+                      rime_cute.storage.SmemStorage.tile val10 1#u32 1#u32
+                        4#u32
+                    let cf9 ← core.result.Result.Insts.CoreOpsTry.branch r8
+                    match cf9 with
+                    | core.ops.control_flow.ControlFlow.Continue val12 =>
+                      let r9 ← rime_cute.storage.SmemStorage.new 1024#u32
+                      let cf10 ←
+                        core.result.Result.Insts.CoreOpsTry.branch r9
+                      match cf10 with
+                      | core.ops.control_flow.ControlFlow.Continue val13 =>
+                        let i1 ← rime_cute.storage.SmemStorage.bytes val11
+                        let (r10, val14) ←
+                          rime_cute.storage.SmemStorage.tile val13 1#u32 i1
+                            1#u32
+                        let cf11 ←
+                          core.result.Result.Insts.CoreOpsTry.branch r10
+                        match cf11 with
+                        | core.ops.control_flow.ControlFlow.Continue _ =>
+                          let r11 ←
+                            codegen.recurrence.plan.chunk_tile_bytes 1#u32
+                              stage_bytes 1#u32
+                          let cf12 ←
+                            core.result.Result.Insts.CoreOpsTry.branch r11
+                          match cf12 with
+                          | core.ops.control_flow.ControlFlow.Continue val15 =>
+                            let (r12, val16) ←
+                              rime_cute.storage.SmemStorage.tile val14
+                                cfg.stages val15 1#u32
+                            let cf13 ←
+                              core.result.Result.Insts.CoreOpsTry.branch r12
+                            match cf13 with
+                            | core.ops.control_flow.ControlFlow.Continue val17
+                              =>
+                              let b ←
+                                match cfg.stage with
+                                |
+                                  codegen.recurrence.RecurrenceStage.IntraChunkSolve
+                                  =>
+                                  ok true
+                                |
+                                  codegen.recurrence.RecurrenceStage.InterChunkState
+                                  =>
+                                  ok false
+                                |
+                                  codegen.recurrence.RecurrenceStage.ChunkOutput
+                                  =>
+                                  ok false
+                              let gram ←
+                                if b
+                                then ok cfg.chunk_size
+                                else ok 0#u32
+                              let (r13, tiles) ←
+                                rime_cute.storage.SmemStorage.tile val16 gram
+                                  gram 4#u32
+                              let cf14 ←
+                                core.result.Result.Insts.CoreOpsTry.branch r13
+                              match cf14 with
+                              | core.ops.control_flow.ControlFlow.Continue
+                                val18 =>
+                                let i2 ←
+                                  codegen.recurrence.plan.gate_columns
+                                    cfg.decay 0#u32 gram
+                                let (r14, tiles1) ←
+                                  rime_cute.storage.SmemStorage.tile tiles
+                                    1#u32 i2 4#u32
+                                let cf15 ←
+                                  core.result.Result.Insts.CoreOpsTry.branch
+                                    r14
+                                match cf15 with
+                                | core.ops.control_flow.ControlFlow.Continue
+                                  val19 =>
+                                  let i3 ←
+                                    rime_cute.storage.SmemStorage.bytes tiles1
+                                  ok (core.result.Result.Ok
+                                    {
+                                      keys_bytes := val,
+                                      values_bytes := val1,
+                                      release_off := val9,
+                                      tmem_slot_off := val12,
+                                      ring_off := val17,
+                                      stage_stride := val15,
+                                      stage_bytes,
+                                      values_off := val5,
+                                      tri_off := val18,
+                                      g_off := val19,
+                                      total_bytes := i3
+                                    })
+                                | core.ops.control_flow.ControlFlow.Break
+                                  residual =>
+                                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                    codegen.recurrence.plan.ChunkedSmemLayout
+                                    codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                                    residual
+                              | core.ops.control_flow.ControlFlow.Break
+                                residual =>
+                                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                  codegen.recurrence.plan.ChunkedSmemLayout
+                                  codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                                  residual
+                            | core.ops.control_flow.ControlFlow.Break residual
+                              =>
+                              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                codegen.recurrence.plan.ChunkedSmemLayout
+                                codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                                residual
+                          | core.ops.control_flow.ControlFlow.Break residual =>
+                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                              codegen.recurrence.plan.ChunkedSmemLayout
+                              (core.convert.FromSame
+                              codegen.recurrence.plan.RecurrencePlanError)
+                              residual
+                        | core.ops.control_flow.ControlFlow.Break residual =>
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                            codegen.recurrence.plan.ChunkedSmemLayout
+                            codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                            residual
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                          codegen.recurrence.plan.ChunkedSmemLayout
+                          codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                          residual
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                        codegen.recurrence.plan.ChunkedSmemLayout
+                        codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                        residual
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                      codegen.recurrence.plan.ChunkedSmemLayout
+                      (core.convert.FromSame
+                      codegen.recurrence.plan.RecurrencePlanError) residual
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    codegen.recurrence.plan.ChunkedSmemLayout
+                    codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                    residual
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                  codegen.recurrence.plan.ChunkedSmemLayout
+                  codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                  residual
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                codegen.recurrence.plan.ChunkedSmemLayout
+                codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                residual
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              codegen.recurrence.plan.ChunkedSmemLayout
+              codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+              residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            codegen.recurrence.plan.ChunkedSmemLayout
+            codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+            residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          codegen.recurrence.plan.ChunkedSmemLayout
+          codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+          residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        codegen.recurrence.plan.ChunkedSmemLayout (core.convert.FromSame
+        codegen.recurrence.plan.RecurrencePlanError) residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      codegen.recurrence.plan.ChunkedSmemLayout (core.convert.FromSame
+      codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_chunked_recurrence_resources]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 568:0-608:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 537:0-577:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_chunked_recurrence_resources
   (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
@@ -25789,7 +25947,7 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
     let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val1 =>
-      let r2 ← codegen.recurrence.plan.compute_chunked_smem cfg
+      let r2 ← codegen.recurrence.plan.derive_chunked_smem_layout cfg
       let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
       match cf2 with
       | core.ops.control_flow.ControlFlow.Continue val2 =>
@@ -25825,7 +25983,7 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
                 tile_m,
                 tile_n,
                 tile_k,
-                smem_bytes := val2,
+                smem_bytes := val2.total_bytes,
                 tmem_columns := 0#u32,
                 threads_per_block := val1,
                 direct_pkd_gram
@@ -25851,7 +26009,7 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
                         tile_m,
                         tile_n,
                         tile_k,
-                        smem_bytes := val2,
+                        smem_bytes := val2.total_bytes,
                         tmem_columns := val3,
                         threads_per_block := val1,
                         direct_pkd_gram
@@ -25872,7 +26030,7 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
                       tile_m,
                       tile_n,
                       tile_k,
-                      smem_bytes := val2,
+                      smem_bytes := val2.total_bytes,
                       tmem_columns := val3,
                       threads_per_block := val1,
                       direct_pkd_gram
@@ -25907,7 +26065,7 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
                           tile_m,
                           tile_n,
                           tile_k,
-                          smem_bytes := val2,
+                          smem_bytes := val2.total_bytes,
                           tmem_columns := val3,
                           threads_per_block := val1,
                           direct_pkd_gram
@@ -25927,7 +26085,7 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
                         tile_m,
                         tile_n,
                         tile_k,
-                        smem_bytes := val2,
+                        smem_bytes := val2.total_bytes,
                         tmem_columns := val3,
                         threads_per_block := val1,
                         direct_pkd_gram
@@ -25956,7 +26114,7 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
                         tile_m,
                         tile_n,
                         tile_k,
-                        smem_bytes := val2,
+                        smem_bytes := val2.total_bytes,
                         tmem_columns := val3,
                         threads_per_block := val1,
                         direct_pkd_gram
@@ -25977,7 +26135,7 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
                       tile_m,
                       tile_n,
                       tile_k,
-                      smem_bytes := val2,
+                      smem_bytes := val2.total_bytes,
                       tmem_columns := val3,
                       threads_per_block := val1,
                       direct_pkd_gram
@@ -25993,7 +26151,7 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
               tile_m,
               tile_n,
               tile_k,
-              smem_bytes := val2,
+              smem_bytes := val2.total_bytes,
               tmem_columns := 0#u32,
               threads_per_block := val1,
               direct_pkd_gram
@@ -26014,7 +26172,7 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
       codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::try_chunked_candidate]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 610:0-642:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 579:0-611:1 -/
 def codegen.recurrence.plan.try_chunked_candidate
   (facts : codegen.legalize.NvidiaTargetFacts)
   (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
@@ -26122,7 +26280,7 @@ def codegen.recurrence.plan.try_chunked_candidate
         residual
 
 /-- [rime_ptx::codegen::recurrence::plan::try_vb_divisor]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 644:0-659:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 613:0-628:1 -/
 def codegen.recurrence.plan.try_vb_divisor
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -26154,7 +26312,7 @@ def codegen.recurrence.plan.try_vb_divisor
       codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunked_vb]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 661:0-707:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 630:0-676:1 -/
 def codegen.recurrence.plan.pick_chunked_vb
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -26349,7 +26507,7 @@ def codegen.recurrence.plan.pick_chunked_vb
               | core.result.Result.Err _ => ok r128
 
 /-- [rime_ptx::codegen::recurrence::plan::try_chunk_size]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 711:0-720:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 680:0-689:1 -/
 def codegen.recurrence.plan.try_chunk_size
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -26374,7 +26532,7 @@ def codegen.recurrence.plan.try_chunk_size
       residual
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunked_for_stages]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 722:0-751:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 691:0-720:1 -/
 def codegen.recurrence.plan.pick_chunked_for_stages
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -26412,7 +26570,7 @@ def codegen.recurrence.plan.pick_chunked_for_stages
           | core.result.Result.Err _ => ok r64
 
 /-- [rime_ptx::codegen::recurrence::plan::check_conv1d_caps]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 753:0-773:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 722:0-742:1 -/
 def codegen.recurrence.plan.check_conv1d_caps
   (req : codegen.recurrence.plan.RecurrencePlanRequest) :
   Result (core.result.Result Unit codegen.recurrence.plan.RecurrencePlanError)
@@ -26521,7 +26679,7 @@ def codegen.recurrence.plan.check_conv1d_caps
       codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_conv1d]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 775:0-804:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 744:0-773:1 -/
 def codegen.recurrence.plan.plan_conv1d
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -26621,7 +26779,7 @@ def codegen.recurrence.plan.plan_conv1d
       codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::step_or_bwd_state_ok]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 806:0-819:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 775:0-788:1 -/
 def codegen.recurrence.plan.step_or_bwd_state_ok
   (is_bwd : Bool) (is_pool : Bool) (has_state_in : Bool) (has_state_out : Bool)
   :
@@ -26637,7 +26795,7 @@ def codegen.recurrence.plan.step_or_bwd_state_ok
     else ok true
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_step_or_bwd]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 821:0-891:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 790:0-856:1 -/
 def codegen.recurrence.plan.plan_step_or_bwd
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -26849,34 +27007,38 @@ def codegen.recurrence.plan.plan_step_or_bwd
                                     codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
                                 else
                                   let r ←
-                                    codegen.recurrence.plan.compute_step_smem
+                                    codegen.recurrence.plan.derive_step_smem_layout
                                       is_bwd req.decay req.delta_rule
                                       req.key_dim req.value_dim
-                                      facts.max_smem_bytes
                                   let cf ←
                                     core.result.Result.Insts.CoreOpsTry.branch
                                       r
                                   match cf with
                                   | core.ops.control_flow.ControlFlow.Continue
                                     val =>
-                                    ok (core.result.Result.Ok
-                                      {
-                                        family := facts.family,
-                                        chunk_size := 1#u32,
-                                        key_dim := req.key_dim,
-                                        value_block := req.value_dim,
-                                        conv_width := 0#u32,
-                                        stages := 1#u32,
-                                        threads_per_block := 128#u32,
-                                        smem_bytes := val,
-                                        tmem_columns := 0#u32,
-                                        swizzle :=
-                                          rime_cute.swizzle.SwizzleMode.None,
-                                        v_swizzle :=
-                                          rime_cute.swizzle.SwizzleMode.None,
-                                        k_outer_box := 1#u32,
-                                        v_outer_box := 1#u32
-                                      })
+                                    if val.total_bytes > facts.max_smem_bytes
+                                    then
+                                      ok (core.result.Result.Err
+                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                    else
+                                      ok (core.result.Result.Ok
+                                        {
+                                          family := facts.family,
+                                          chunk_size := 1#u32,
+                                          key_dim := req.key_dim,
+                                          value_block := req.value_dim,
+                                          conv_width := 0#u32,
+                                          stages := 1#u32,
+                                          threads_per_block := 128#u32,
+                                          smem_bytes := val.total_bytes,
+                                          tmem_columns := 0#u32,
+                                          swizzle :=
+                                            rime_cute.swizzle.SwizzleMode.None,
+                                          v_swizzle :=
+                                            rime_cute.swizzle.SwizzleMode.None,
+                                          k_outer_box := 1#u32,
+                                          v_outer_box := 1#u32
+                                        })
                                   | core.ops.control_flow.ControlFlow.Break
                                     residual =>
                                     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
@@ -26930,10 +27092,9 @@ def codegen.recurrence.plan.plan_step_or_bwd
                                       codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
                                   else
                                     let r ←
-                                      codegen.recurrence.plan.compute_step_smem
+                                      codegen.recurrence.plan.derive_step_smem_layout
                                         is_bwd req.decay req.delta_rule
                                         req.key_dim req.value_dim
-                                        facts.max_smem_bytes
                                     let cf ←
                                       core.result.Result.Insts.CoreOpsTry.branch
                                         r
@@ -26941,24 +27102,29 @@ def codegen.recurrence.plan.plan_step_or_bwd
                                     |
                                       core.ops.control_flow.ControlFlow.Continue
                                       val =>
-                                      ok (core.result.Result.Ok
-                                        {
-                                          family := facts.family,
-                                          chunk_size := 1#u32,
-                                          key_dim := req.key_dim,
-                                          value_block := req.value_dim,
-                                          conv_width := 0#u32,
-                                          stages := 1#u32,
-                                          threads_per_block := 128#u32,
-                                          smem_bytes := val,
-                                          tmem_columns := 0#u32,
-                                          swizzle :=
-                                            rime_cute.swizzle.SwizzleMode.None,
-                                          v_swizzle :=
-                                            rime_cute.swizzle.SwizzleMode.None,
-                                          k_outer_box := 1#u32,
-                                          v_outer_box := 1#u32
-                                        })
+                                      if val.total_bytes > facts.max_smem_bytes
+                                      then
+                                        ok (core.result.Result.Err
+                                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                      else
+                                        ok (core.result.Result.Ok
+                                          {
+                                            family := facts.family,
+                                            chunk_size := 1#u32,
+                                            key_dim := req.key_dim,
+                                            value_block := req.value_dim,
+                                            conv_width := 0#u32,
+                                            stages := 1#u32,
+                                            threads_per_block := 128#u32,
+                                            smem_bytes := val.total_bytes,
+                                            tmem_columns := 0#u32,
+                                            swizzle :=
+                                              rime_cute.swizzle.SwizzleMode.None,
+                                            v_swizzle :=
+                                              rime_cute.swizzle.SwizzleMode.None,
+                                            k_outer_box := 1#u32,
+                                            v_outer_box := 1#u32
+                                          })
                                     | core.ops.control_flow.ControlFlow.Break
                                       residual =>
                                       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
@@ -27118,32 +27284,37 @@ def codegen.recurrence.plan.plan_step_or_bwd
                                   codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
                               else
                                 let r ←
-                                  codegen.recurrence.plan.compute_step_smem
+                                  codegen.recurrence.plan.derive_step_smem_layout
                                     is_bwd req.decay req.delta_rule req.key_dim
-                                    req.value_dim facts.max_smem_bytes
+                                    req.value_dim
                                 let cf ←
                                   core.result.Result.Insts.CoreOpsTry.branch r
                                 match cf with
                                 | core.ops.control_flow.ControlFlow.Continue
                                   val =>
-                                  ok (core.result.Result.Ok
-                                    {
-                                      family := facts.family,
-                                      chunk_size := 1#u32,
-                                      key_dim := req.key_dim,
-                                      value_block := req.value_dim,
-                                      conv_width := 0#u32,
-                                      stages := 1#u32,
-                                      threads_per_block := 128#u32,
-                                      smem_bytes := val,
-                                      tmem_columns := 0#u32,
-                                      swizzle :=
-                                        rime_cute.swizzle.SwizzleMode.None,
-                                      v_swizzle :=
-                                        rime_cute.swizzle.SwizzleMode.None,
-                                      k_outer_box := 1#u32,
-                                      v_outer_box := 1#u32
-                                    })
+                                  if val.total_bytes > facts.max_smem_bytes
+                                  then
+                                    ok (core.result.Result.Err
+                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                  else
+                                    ok (core.result.Result.Ok
+                                      {
+                                        family := facts.family,
+                                        chunk_size := 1#u32,
+                                        key_dim := req.key_dim,
+                                        value_block := req.value_dim,
+                                        conv_width := 0#u32,
+                                        stages := 1#u32,
+                                        threads_per_block := 128#u32,
+                                        smem_bytes := val.total_bytes,
+                                        tmem_columns := 0#u32,
+                                        swizzle :=
+                                          rime_cute.swizzle.SwizzleMode.None,
+                                        v_swizzle :=
+                                          rime_cute.swizzle.SwizzleMode.None,
+                                        k_outer_box := 1#u32,
+                                        v_outer_box := 1#u32
+                                      })
                                 | core.ops.control_flow.ControlFlow.Break
                                   residual =>
                                   core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
@@ -27196,34 +27367,38 @@ def codegen.recurrence.plan.plan_step_or_bwd
                                     codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
                                 else
                                   let r ←
-                                    codegen.recurrence.plan.compute_step_smem
+                                    codegen.recurrence.plan.derive_step_smem_layout
                                       is_bwd req.decay req.delta_rule
                                       req.key_dim req.value_dim
-                                      facts.max_smem_bytes
                                   let cf ←
                                     core.result.Result.Insts.CoreOpsTry.branch
                                       r
                                   match cf with
                                   | core.ops.control_flow.ControlFlow.Continue
                                     val =>
-                                    ok (core.result.Result.Ok
-                                      {
-                                        family := facts.family,
-                                        chunk_size := 1#u32,
-                                        key_dim := req.key_dim,
-                                        value_block := req.value_dim,
-                                        conv_width := 0#u32,
-                                        stages := 1#u32,
-                                        threads_per_block := 128#u32,
-                                        smem_bytes := val,
-                                        tmem_columns := 0#u32,
-                                        swizzle :=
-                                          rime_cute.swizzle.SwizzleMode.None,
-                                        v_swizzle :=
-                                          rime_cute.swizzle.SwizzleMode.None,
-                                        k_outer_box := 1#u32,
-                                        v_outer_box := 1#u32
-                                      })
+                                    if val.total_bytes > facts.max_smem_bytes
+                                    then
+                                      ok (core.result.Result.Err
+                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                    else
+                                      ok (core.result.Result.Ok
+                                        {
+                                          family := facts.family,
+                                          chunk_size := 1#u32,
+                                          key_dim := req.key_dim,
+                                          value_block := req.value_dim,
+                                          conv_width := 0#u32,
+                                          stages := 1#u32,
+                                          threads_per_block := 128#u32,
+                                          smem_bytes := val.total_bytes,
+                                          tmem_columns := 0#u32,
+                                          swizzle :=
+                                            rime_cute.swizzle.SwizzleMode.None,
+                                          v_swizzle :=
+                                            rime_cute.swizzle.SwizzleMode.None,
+                                          k_outer_box := 1#u32,
+                                          v_outer_box := 1#u32
+                                        })
                                   | core.ops.control_flow.ControlFlow.Break
                                     residual =>
                                     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
@@ -27239,7 +27414,7 @@ def codegen.recurrence.plan.plan_step_or_bwd
       codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_chunked]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 893:0-948:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 858:0-913:1 -/
 def codegen.recurrence.plan.plan_chunked
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -27389,49 +27564,8 @@ def codegen.recurrence.plan.plan_chunked
                           | core.result.Result.Err _ =>
                             ok (core.result.Result.Err first_err)
 
-/-- [rime_ptx::codegen::recurrence::plan::gate_columns]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 951:0-957:1 -/
-def codegen.recurrence.plan.gate_columns
-  (decay : codegen.recurrence.DecayKind) (keys : Std.U32)
-  (head_columns : Std.U32) :
-  Result Std.U32
-  := do
-  match decay with
-  | codegen.recurrence.DecayKind.None => ok 0#u32
-  | codegen.recurrence.DecayKind.PerHead => ok head_columns
-  | codegen.recurrence.DecayKind.PerKeyDim => ok keys
-
-/-- [rime_ptx::codegen::recurrence::plan::chunk_tile_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 961:0-965:1 -/
-def codegen.recurrence.plan.chunk_tile_bytes
-  (rows : Std.U32) (columns : Std.U32) (bytes : Std.U32) :
-  Result (core.result.Result Std.U32
-    codegen.recurrence.plan.RecurrencePlanError)
-  := do
-  let r ← rime_cute.storage.SmemStorage.new 1024#u32
-  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-  match cf with
-  | core.ops.control_flow.ControlFlow.Continue val =>
-    let (r1, val1) ←
-      rime_cute.storage.SmemStorage.tile val rows columns bytes
-    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
-    match cf1 with
-    | core.ops.control_flow.ControlFlow.Continue _ =>
-      let i ← rime_cute.storage.SmemStorage.bytes val1
-      ok (core.result.Result.Ok i)
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-        Std.U32
-        codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
-        residual
-  | core.ops.control_flow.ControlFlow.Break residual =>
-    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-      Std.U32
-      codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
-      residual
-
 /-- [rime_ptx::codegen::recurrence::plan::prefetched_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1038:0-1040:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1003:0-1005:1 -/
 def codegen.recurrence.plan.prefetched_bytes
   (reuse : Bool) (need : Std.U32) (retired : Std.U32) : Result Std.U32 := do
   if reuse
@@ -27441,7 +27575,7 @@ def codegen.recurrence.plan.prefetched_bytes
   else ok need
 
 /-- [rime_ptx::codegen::recurrence::plan::backward_tiles]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1043:0-1103:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1008:0-1068:1 -/
 def codegen.recurrence.plan.backward_tiles
   (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
   (chunk_size : Std.U32) (key_dim : Std.U32) (value_block : Std.U32)
@@ -27766,7 +27900,7 @@ def codegen.recurrence.plan.backward_tiles
         residual
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_chunk_bwd_smem_layout]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 996:0-1005:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 961:0-970:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_chunk_bwd_smem_layout
   (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
@@ -27778,7 +27912,7 @@ def codegen.recurrence.plan.derive_chunk_bwd_smem_layout
     key_dim value_block false 0#u32
 
 /-- [rime_ptx::codegen::recurrence::plan::carry_register_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1015:0-1023:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 980:0-988:1 -/
 def codegen.recurrence.plan.carry_register_bytes
   (facts : codegen.legalize.NvidiaTargetFacts)
   (decay : codegen.recurrence.DecayKind) (bytes : Std.U32) :
@@ -27819,7 +27953,7 @@ def codegen.recurrence.plan.carry_register_bytes
   else ok 0#u32
 
 /-- [rime_ptx::codegen::recurrence::plan::resident_backward_tiles]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1027:0-1036:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 992:0-1001:1 -/
 def codegen.recurrence.plan.resident_backward_tiles
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
@@ -27844,7 +27978,7 @@ def codegen.recurrence.plan.resident_backward_tiles
       codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::chunk_bwd_smem_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1106:0-1118:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1071:0-1083:1 -/
 def codegen.recurrence.plan.chunk_bwd_smem_bytes
   (layout : codegen.recurrence.plan.ChunkBwdSmemLayout) (stages : Std.U32) :
   Result (core.result.Result Std.U32
@@ -27867,7 +28001,7 @@ def codegen.recurrence.plan.chunk_bwd_smem_bytes
       | some v1 => ok (core.result.Result.Ok v1)
 
 /-- [rime_ptx::codegen::recurrence::plan::chunk_bwd_tmem_cols]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1122:0-1139:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1087:0-1104:1 -/
 def codegen.recurrence.plan.chunk_bwd_tmem_cols
   (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind)
   (chunk_size : Std.U32) (vb : Std.U32) :
@@ -27899,7 +28033,7 @@ def codegen.recurrence.plan.chunk_bwd_tmem_cols
       ok (core.result.Result.Ok slice)
 
 /-- [rime_ptx::codegen::recurrence::plan::try_chunk_bwd_vb]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1141:40-1168:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1106:40-1133:1 -/
 def codegen.recurrence.plan.try_chunk_bwd_vb
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
@@ -27989,7 +28123,7 @@ def codegen.recurrence.plan.try_chunk_bwd_vb
           codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunk_bwd_vb]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1170:0-1192:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1135:0-1157:1 -/
 def codegen.recurrence.plan.pick_chunk_bwd_vb
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
@@ -28030,7 +28164,7 @@ def codegen.recurrence.plan.pick_chunk_bwd_vb
               chunk_size 16#u32 1#u32
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunk_bwd_stages]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1198:0-1211:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1163:0-1176:1 -/
 def codegen.recurrence.plan.pick_chunk_bwd_stages
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
@@ -28062,7 +28196,7 @@ def codegen.recurrence.plan.pick_chunk_bwd_stages
       codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_chunk_bwd]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1214:0-1279:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1179:0-1244:1 -/
 def codegen.recurrence.plan.plan_chunk_bwd
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool) :
@@ -28537,42 +28671,8 @@ def codegen.recurrence.plan.plan_chunk_bwd
     ok (core.result.Result.Err
       codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
-/-- [rime_ptx::codegen::recurrence::plan::packed_after]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1299:0-1306:1 -/
-def codegen.recurrence.plan.packed_after
-  («end» : Std.U32) (alignment : Std.U32) :
-  Result (core.result.Result rime_cute.storage.SmemStorage
-    codegen.recurrence.plan.RecurrencePlanError)
-  := do
-  let o ← codegen.ir.checked_align_up «end» alignment
-  match o with
-  | none =>
-    ok (core.result.Result.Err
-      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-  | some start =>
-    let r ← rime_cute.storage.SmemStorage.new 1#u32
-    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let (r1, val1) ←
-        rime_cute.storage.SmemStorage.tile val 1#u32 start 1#u32
-      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue _ =>
-        ok (core.result.Result.Ok val1)
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-          rime_cute.storage.SmemStorage
-          codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
-          residual
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-        rime_cute.storage.SmemStorage
-        codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
-        residual
-
 /-- [rime_ptx::codegen::recurrence::plan::staged_history_rows]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1310:0-1324:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1275:0-1289:1 -/
 def codegen.recurrence.plan.staged_history_rows
   (key_dim : Std.U32) (value_dim : Std.U32) (conv_width : Std.U32)
   (state_elem_bytes : Std.U32) (hist_elem_bytes : Std.U32) :
@@ -28656,7 +28756,7 @@ def codegen.recurrence.plan.staged_history_rows
             else ok (core.result.Result.Ok 0#u32)
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_staged_step_smem_layout]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1327:0-1368:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1292:0-1333:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_staged_step_smem_layout
   (decay : codegen.recurrence.DecayKind) (key_dim : Std.U32)
@@ -28840,7 +28940,7 @@ def codegen.recurrence.plan.derive_staged_step_smem_layout
       codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_staged_step_plan]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1372:0-1427:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1337:0-1392:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_staged_step_plan
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
@@ -29155,7 +29255,7 @@ def codegen.recurrence.plan.derive_staged_step_plan
                 codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_recurrence_plan]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1430:0-1460:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1395:0-1425:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_recurrence_plan
   (req : codegen.recurrence.plan.RecurrencePlanRequest)

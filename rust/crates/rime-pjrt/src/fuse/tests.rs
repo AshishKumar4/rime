@@ -3513,7 +3513,7 @@ fn weighted_projection(rows: u64, cols: u64, out_cols: u64, training: bool) -> P
 #[test]
 fn a_split_norm_binds_the_saved_statistic_without_a_matrix() {
     let (rows, cols) = (512, 1024);
-    let program = weighted_projection(rows, cols, 1536, false);
+    let program = weighted_projection(rows, cols, 128, false);
     let device = DeviceTarget { sm_minor: 3, sm_count: 148, ..B200 };
     let target = Target { device: Some(device), devices: vec![0], ..Target::default() };
     let compiled = compile(program, &Options::default(), &target).unwrap();
@@ -3526,9 +3526,14 @@ fn a_split_norm_binds_the_saved_statistic_without_a_matrix() {
     }
     assert!(!compiled.tensors.iter().any(|t| t.in_workspace && t.shape.dims == [rows, cols]));
 
+    // A 6-N-tile projection replays the staged norm six times to save 1 MB
+    // without removing a launch, so the cost gate keeps the materialized norm.
+    let wide = compile(weighted_projection(rows, cols, 1536, false), &Options::default(), &target).unwrap();
+    assert!(wide.tensors.iter().any(|t| t.in_workspace && t.shape.dims == [rows, cols]));
+
     // Execute both portable definitions, including the saved msq and
     // the rounding before multiplication by a nonuniform fp32 scale.
-    let original = weighted_projection(64, 128, 128, false);
+    let original = weighted_projection(128, 128, 128, false);
     let mut projected = crate::flat::flat(&original).unwrap();
     crate::fusion::recognize(&mut projected, &device, false).unwrap();
     let ops = &projected.body_of(projected.main).nodes;

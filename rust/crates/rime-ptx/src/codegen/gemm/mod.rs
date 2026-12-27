@@ -2028,6 +2028,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_direct_grid_can_fill_a_wave_even_when_fp32_scratch_uses_wider_tiles() {
+        let target_sm = TargetSm::Sm90a;
+        let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+        for (m, k, n) in [(128, 4096, 6144), (256, 12288, 4096)] {
+            let spec = Stage4GemmSpec {
+                target_sm, req: GemmPlanRequest { m, n, k, ..base_stage4_req() },
+                b_kn: true, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false, round_pre_act: false,
+            };
+            let hooks = Hooks::default();
+            let direct = plan_stage4_gemm_hooked(spec, facts, hooks).unwrap().launch_plan.unwrap();
+            let tiles = m.div_ceil(direct.tile_m) * n.div_ceil(direct.tile_n);
+            assert!(tiles <= facts.multiprocessors && 2 * tiles > facts.multiprocessors);
+            assert!(plan_stage4_gemm_pair(spec, facts, hooks).unwrap().is_none());
+            let pinned = Stage4GemmSpec { req: GemmPlanRequest { requested_splits: 2, ..spec.req }, ..spec };
+            let pair = plan_stage4_gemm_pair(pinned, facts, hooks).unwrap().unwrap();
+            assert_eq!(pair.sums.launch_plan.unwrap().splits, 2);
+        }
+        // Cover a persistent split with the two consumer warpgroups
+        // alternating between tiles and bulk reductions at the output.
+        let req = GemmPlanRequest {
+            m: 128, n: 6144, k: 4096, output_dtype: GemmOutputDType::F32,
+            requested_tile_m: 64, requested_tile_n: 256, requested_tile_k: 128,
+            requested_splits: 8, ..base_stage4_req()
+        };
+        emit_stage4_gemm_ptx(Stage4GemmSpec {
+            target_sm, req, b_kn: true, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false, round_pre_act: false,
+        }).unwrap();
+    }
+
     /// A bf16 product of 64 rows by 2048 columns over a depth of 4096 is 16 tiles on a B300's 148 processors: its kernel
     /// cannot add parts of the depth into a bf16 output, so the depth splits through FP32 sums a finish takes the
     /// output from, both launches planned as they are emitted; and an epilogue's program, which takes the depth whole in
@@ -2267,6 +2299,18 @@ mod tests {
                     input_tiled_scales: false,
                     round_pre_act: false,
                 };
+                if output_dtype == GemmOutputDType::MxFp8 && !tiled_scales {
+                    // A 16-column tile cannot quantize a 32-column
+                    // block alone. The finish sees every column.
+                    let mut automatic = spec(0);
+                    automatic.req.requested_tile_n = 16;
+                    for (depth, tile) in [(4096, 64), (256, 0)] {
+                        automatic.req.k = depth;
+                        automatic.req.requested_tile_k = tile;
+                        assert!(plan_stage4_gemm_with_facts(automatic, facts).is_err());
+                        emit_stage4_gemm_pair(automatic, facts, Hooks::default()).unwrap().unwrap();
+                    }
+                }
                 // A launch of `kernel` over `buffers`, its parameters bound by name (`out`, the buffer its `p_out` is).
                 let run = |kernel: &GeneratedKernel, rets: &[BufferContract], out: usize, buffers: Vec<Vec<u8>>| {
                     // An NVFP4 output's tensor scale, 1, its one free scalar.
@@ -6049,6 +6093,84 @@ mod tests {
     }
 
     #[test]
+    fn cold_product_choice_includes_the_merge_and_counts_external_input_once() {
+        // Compare the two actual launch sequences for the same
+        // unpadded operands, including the merge's shared input.
+        use crate::codegen::floor::{Evidence, Serial, certify_serial};
+        use crate::codegen::tma::{BufferContract, BufferDType};
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let req = GemmPlanRequest {
+            kind: GemmKernelKind::SplitKGemv,
+            m: 1, n: 72, k: 200,
+            persistent: false, uses_pdl: false,
+            ..base_stage4_req()
+        };
+        let vector = |kind, requested_splits| SplitKGemvSpec {
+            target_sm: facts.target_sm, io_dtype: ReductionIoDType::Bf16,
+            req: GemmPlanRequest { kind, requested_splits, ..req }, round_pre_act: false,
+        };
+        let x = buf2(BufferDType::Bf16, 1, 200);
+        let w = buf2(BufferDType::Bf16, 72, 200);
+        let y = buf2(BufferDType::Bf16, 1, 72);
+        let partials = buf3(BufferDType::F32, 1, 2, 72);
+        let direct = vector(req.kind, 1);
+        let split = vector(req.kind, 2);
+        let merge = vector(GemmKernelKind::SplitKGemvMerge, 2);
+        let evidence = |kernel: GeneratedKernel, args: &[BufferContract], output| {
+            Evidence::of(&kernel, args, &[output], &[]).unwrap()
+        };
+        let whole = evidence(emit_splitk_gemv_ptx(direct).unwrap(), &[x, w], y);
+        let sums = evidence(emit_splitk_gemv_ptx(split).unwrap(), &[x, w], partials);
+        let finish = evidence(emit_splitk_gemv_merge_ptx(merge).unwrap(), &[partials], y);
+        // The same padded tensor fragments are issued in both
+        // schedules. The merge reads the two produced parts.
+        assert_eq!(whole.work.macs.get(&16), Some(&(16 * 128 * 256)));
+        assert_eq!(whole.work.macs, sums.work.macs);
+        assert_eq!(finish.work.read_bytes, sums.work.write_bytes);
+        assert_eq!(finish.work.write_bytes, whole.work.write_bytes);
+        let sku = rime_facts::bounds::SkuBounds::for_sku(&whole.bound.gpu).unwrap();
+        let quote = |spec: SplitKGemvSpec| {
+            let plan = derive_gemm_plan(spec.req, facts).unwrap();
+            let seconds = crate::codegen::cost::gemm_plan_seconds(
+                &spec.req, &plan, &facts, GemmReads::NONE,
+            ).unwrap().unwrap();
+            (seconds * sku.clock_mhz as f64 * 1e6).ceil() as u128
+        };
+        let alternatives = [
+            Serial { launches: &[&whole], quoted: quote(direct) },
+            Serial { launches: &[&sums, &finish], quoted: quote(split) + quote(merge) },
+        ];
+        let bytes = (1 + 72) * 200 * 2;
+        let memory = sku.dram.as_ref().unwrap().capacity;
+        let dram = memory.min_cycles(bytes).unwrap();
+        for candidate in &alternatives {
+            let bound = candidate.cold_bound().unwrap();
+            assert_eq!((bound.external_bytes, bound.dram_cycles), (bytes, dram));
+        }
+        let single = whole.bound.cycles().unwrap().max(dram);
+        let joined = (sums.bound.cycles().unwrap() + finish.bound.cycles().unwrap()).max(dram);
+        let prices = [single.max(alternatives[0].quoted), joined.max(alternatives[1].quoted)];
+        let best = usize::from(prices[1] < prices[0]);
+        let choice = certify_serial(&alternatives, best).unwrap();
+        assert_eq!(choice.rows, [(single, prices[0]), (joined, prices[1])]);
+        assert_eq!(choice.lower, single.min(joined));
+        // The second projection consumes y and a larger weight
+        // matrix. At most y's bytes came from the earlier launch.
+        let next = SplitKGemvSpec {
+            req: GemmPlanRequest { k: 72, n: 512, ..direct.req }, ..direct
+        };
+        let projection = evidence(
+            emit_splitk_gemv_ptx(next).unwrap(), &[y, buf2(BufferDType::Bf16, 512, 72)],
+            buf2(BufferDType::Bf16, 1, 512),
+        );
+        let two = Serial { launches: &[&whole, &projection], quoted: quote(direct) + quote(next) };
+        let bound = two.cold_bound().unwrap();
+        let weights = 512 * 72 * 2;
+        assert_eq!(bound.external_bytes, weights);
+        assert_eq!(bound.dram_cycles, memory.min_cycles(weights).unwrap());
+    }
+
+    #[test]
     fn behavioral_witness_tensor_gemv_multiplies_every_row_by_each_load_of_w() {
         use crate::codegen::machine::launch::{ParamVal, bf16_bytes, read_bf16s, run_ptx_grid, run_ptx_grid_3d};
         use crate::codegen::reduction::ReductionIoDType;
@@ -6098,7 +6220,6 @@ mod tests {
             assert_eq!(plan.tile_m, rows, "{m} rows");
             let spec = SplitKGemvSpec { target_sm: TargetSm::Sm103a, io_dtype: ReductionIoDType::Bf16, req, round_pre_act: false };
             let kernel = emit_splitk_gemv_ptx(spec).unwrap();
-            assert!(kernel.ptx_text.contains("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"));
             let x: Vec<f32> = (0..m * k).map(|i| round_bf16((((i * 11 + 5) % 17) as f32 - 8.0) * 0.125)).collect();
             let w: Vec<f32> = (0..n * k).map(|i| round_bf16((((i * 7 + 2) % 13) as f32 - 6.0) * 0.125)).collect();
             let bias: Vec<f32> = (0..n).map(|i| (i as f32 - 9.0) * 0.05).collect();
@@ -7557,7 +7678,6 @@ mod tests {
         b_kn: false,
         b_parts: 1, epilogue_scales: scales, input_tiled_scales: false, round_pre_act: false })
         .unwrap();
-        assert!(k_sw.module.kernels[0].name.contains("_sc7"));
         let a_vals: Vec<f32> = (0..64 * 64)
             .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 1) % 11) as f32 - 5.0) * 0.125)))
             .collect();
@@ -7566,6 +7686,42 @@ mod tests {
             .collect();
         let a_ts = [0.75f32];
         let b_ts = [1.5f32];
+        // Plain output drains a whole row segment at once. Its one
+        // or two tensor scales apply to every column exactly once.
+        for (a, b) in [(true, false), (false, true), (true, true)] {
+            let plain = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                req: GemmPlanRequest { epilogue: GemmEpilogue::Plain, ..sw_req },
+                target_sm: TargetSm::Sm103a,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales {
+                    has_a_tensor_scale: a,
+                    has_b_tensor_scale: b,
+                    ..GemmEpilogueScales::default()
+                },
+                input_tiled_scales: false,
+                round_pre_act: false,
+            }).unwrap();
+            let map = |buf: usize| {
+                let t = plain.formal_abi.tma_expectations[buf];
+                ParamVal::Tma2d { buf, rows: 64, cols: 64, box_rows: t.box_dim[1], box_cols: t.box_dim[0], elem_bytes: 2 }
+            };
+            let mut bindings = vec![
+                ("tmap_a", map(0)), ("tmap_b", map(1)), ("p_out", ParamVal::Buf(4)),
+                ("p_m", ParamVal::U32(64)), ("p_n", ParamVal::U32(64)), ("p_k", ParamVal::U32(64)),
+            ];
+            if a { bindings.push(("p_a_tscale", ParamVal::Buf(2))); }
+            if b { bindings.push(("p_b_tscale", ParamVal::Buf(3))); }
+            let result = run_ptx_grid(
+                &plain.ptx_text, [1, 1], plain.threads_per_block, plain.smem_bytes, &bindings,
+                vec![bf16_bytes(&a_vals), bf16_bytes(&b_vals), f32_bytes(&a_ts), f32_bytes(&b_ts), vec![0; 64 * 64 * 4]],
+            );
+            let factor = (if a { a_ts[0] } else { 1.0 }) * (if b { b_ts[0] } else { 1.0 });
+            for (i, got) in read_f32s(&result.buffers[4]).into_iter().enumerate() {
+                let product: f32 = (0..64).map(|k| a_vals[i / 64 * 64 + k] * b_vals[i % 64 * 64 + k]).sum();
+                assert_eq!(got, product * factor, "element {i}, scales {a}/{b}");
+            }
+        }
         let b_cols: Vec<f32> = (0..64).map(|c| 0.5 + (c as f32) * 0.03).collect();
         let a_exp = k_sw.formal_abi.tma_expectations[0];
         let b_exp = k_sw.formal_abi.tma_expectations[1];

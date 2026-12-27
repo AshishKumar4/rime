@@ -11,6 +11,7 @@ import Rime.Algebra.Phase
 import Rime.Algebra.Replay
 import Rime.Algebra.Choice
 import Rime.Algebra.OptimalCheck
+import Rime.Algebra.Search
 import Rime.Canon.Main
 import Rime.Canon.Hex
 import Rime.Canon.Schema
@@ -485,6 +486,13 @@ def guarantees : List Guarantee := [
       choice no dearer at the earlier levels, each leaf breaking a row every such choice \
       satisfies or bounding the level below by a Lagrangian relaxation recomputed exactly"
     trusts := [`core.f64.F64.to_bits, `core.f64.F64.INFINITY, `core.f64.F64.NEG_INFINITY] },
+  -- The solver boundary's search-cover certificates: an accepted tree covers every rooted feasible choice.
+  { entry := `rime_algebra.validate.search.check_search_cover,
+    proof := `Rime.Algebra.check_search_cover_sound
+    domain := "every extraction problem, preorder split tree and allow_pruned flag: accepted only \
+      where every rooted feasible acyclic choice matches some returned leaf (taking every node in \
+      leaf.chosen_nodes, and taking exact equality whenever leaf.complete = true, with every leaf \
+      complete whenever allow_pruned = false)" },
   -- Rates and divisors: each constructor makes a valid one; each division is by one.
   { entry := `rime_facts.work.ratio.Rate.UNLIMITED, proof := `Rime.Facts.rate_unlimited_spec
     domain := "the unlimited rate, +∞, is a rate"
@@ -853,10 +861,16 @@ def guarantees : List Guarantee := [
     domain := "every ChunkedRecurrenceConfig: panic-free exact family, dtype, decay, and K-alignment legality (ChunkedFamilyTilesOk)" },
   { entry := `rime_ptx.codegen.recurrence.plan.derive_chunked_recurrence_resources,
     proof := `Rime.Ptx.derive_chunked_recurrence_resources_spec
-    domain := "every ChunkedRecurrenceConfig: panic-free exact layout SMEM lower bound, Blackwell TMEM sufficiency, a CTA of whole warps, and ChunkedFamilyTilesOk" },
+    domain := "every ChunkedRecurrenceConfig: panic-free layout SMEM bytes of at least chunkedSmemBytesMin, Blackwell TMEM sufficiency, a CTA of whole warps, and ChunkedFamilyTilesOk" },
   { entry := `rime_ptx.codegen.recurrence.plan.validate_conv1d_spec,
     proof := `Rime.Ptx.validate_conv1d_spec_sound
     domain := "every kernel_width, channels, uses_pdl and NvidiaTargetFacts: panic-free positive width (no arbitrary cutoff), positive channels, PDL and threads in {128,256}" },
+  { entry := `rime_ptx.codegen.recurrence.plan.derive_step_smem_layout,
+    proof := `Rime.Ptx.derive_step_smem_layout_spec
+    domain := "every is_bwd, decay, delta_rule, key_dim and value_dim: panic-free packed step rows after the warp-reduce scratch, total exactly stepSmemBytesMin" },
+  { entry := `rime_ptx.codegen.recurrence.plan.derive_chunked_smem_layout,
+    proof := `Rime.Ptx.derive_chunked_smem_layout_spec
+    domain := "every ChunkedRecurrenceConfig: panic-free barrier header and TMEM slot, ring stages, Gram matrix and decays in order, key and value tile bytes, total exactly chunkedSmemBytesMin" },
   { entry := `rime_ptx.codegen.recurrence.plan.derive_chunk_bwd_smem_layout,
     proof := `Rime.Ptx.derive_chunk_bwd_smem_layout_spec
     domain := "every is_wy_key, decay, delta_rule, chunk_size, key_dim and value_block: panic-free exact 1024B-aligned SMEM layout and exact prefix-sum disjoint offsets for chunked GDN/KDA/SSD backward" },

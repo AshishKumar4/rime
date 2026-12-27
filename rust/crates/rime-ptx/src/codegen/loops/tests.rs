@@ -109,7 +109,7 @@ fn a_middle_warp_fold_is_audited_without_sweeping_the_grid() {
         .expect("a synchronized kernel");
     let mut entry = kernel.module.kernels[0].clone();
     let audited = audit(&entry);
-    entry.body.fold_blocks.clear();
+    entry.body.samples.fold_blocks.clear();
     let swept = audit(&entry);
     assert!(audited.clusters < grid as usize);
     assert!((grid as usize..2 * grid as usize).contains(&swept.clusters));

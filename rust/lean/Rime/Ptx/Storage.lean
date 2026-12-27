@@ -5,7 +5,8 @@ import Rime.Cute.Storage
 # Shared `SmemStorage` lemmas for `RimePtx` planners
 
 `RimePtx` extracts `rime_ptx.rime_cute.storage.SmemStorage` as a distinct Lean type from `RimeCute`'s
-`rime_cute.storage.SmemStorage`. This module exports the general `a > 0` specs over the `RimePtx`
+`rime_cute.storage.SmemStorage`, which the bare name resolves to under `open rime_ptx`, so every statement
+here names the `RimePtx` type in full. This module exports the general `a > 0` specs over the `RimePtx`
 extraction using `Rime.Cute.alignUpNat`, so `Recurrence`, `Rows`, `Gemm`, and `Attention` planner
 proofs share one set of cursor theorems instead of duplicating private copies.
 -/

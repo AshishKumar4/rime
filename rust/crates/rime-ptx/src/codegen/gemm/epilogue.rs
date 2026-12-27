@@ -54,7 +54,7 @@ impl GemmEpilogueScales {
     }
 
     pub const fn has_input_scales(self) -> bool {
-        self.has_a_tensor_scale || self.has_b_tensor_scale || self.has_b_column_scales
+        self.has_tensor_scale() || self.has_b_column_scales
     }
 
     pub const fn any(self) -> bool {
@@ -89,22 +89,18 @@ pub fn emit_load_epilogue_scales(
     scales: GemmEpilogueScales,
     grouped: bool,
 ) {
-    if scales.has_a_tensor_scale && scales.has_b_tensor_scale {
-        body.push("ld.param.u64 %rd_ep_ptr, [p_a_tscale];".into());
-        body.push("cvta.to.global.u64 %rd_ep_ptr, %rd_ep_ptr;".into());
-        body.push("ld.global.f32 %f_ab_ts, [%rd_ep_ptr];".into());
-        body.push("ld.param.u64 %rd_ep_ptr, [p_b_tscale];".into());
-        body.push("cvta.to.global.u64 %rd_ep_ptr, %rd_ep_ptr;".into());
-        body.push("ld.global.f32 %f_ep_tmp, [%rd_ep_ptr];".into());
-        body.push("mul.f32 %f_ab_ts, %f_ab_ts, %f_ep_tmp;".into());
-    } else if scales.has_a_tensor_scale {
-        body.push("ld.param.u64 %rd_ep_ptr, [p_a_tscale];".into());
-        body.push("cvta.to.global.u64 %rd_ep_ptr, %rd_ep_ptr;".into());
-        body.push("ld.global.f32 %f_ab_ts, [%rd_ep_ptr];".into());
-    } else if scales.has_b_tensor_scale {
-        body.push("ld.param.u64 %rd_ep_ptr, [p_b_tscale];".into());
-        body.push("cvta.to.global.u64 %rd_ep_ptr, %rd_ep_ptr;".into());
-        body.push("ld.global.f32 %f_ab_ts, [%rd_ep_ptr];".into());
+    let mut loaded = false;
+    for (present, param) in [(scales.has_a_tensor_scale, "p_a_tscale"), (scales.has_b_tensor_scale, "p_b_tscale")] {
+        if present {
+            let dst = if loaded { "%f_ep_tmp" } else { "%f_ab_ts" };
+            body.push(format!("ld.param.u64 %rd_ep_ptr, [{param}];"));
+            body.push("cvta.to.global.u64 %rd_ep_ptr, %rd_ep_ptr;".into());
+            body.push(format!("ld.global.f32 {dst}, [%rd_ep_ptr];"));
+            if loaded {
+                body.push("mul.f32 %f_ab_ts, %f_ab_ts, %f_ep_tmp;".into());
+            }
+            loaded = true;
+        }
     }
     if scales.has_b_column_scales {
         let reg = if grouped { "%rd_b_col_all" } else { "%rd_b_col_s" };
