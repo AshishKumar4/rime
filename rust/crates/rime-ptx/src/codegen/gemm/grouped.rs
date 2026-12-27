@@ -3877,7 +3877,7 @@ fn build_gmm_weight_only(
             &[
                 "%p_gdone", "%p_empty", "%p_tdone", "%p_kdone", "%p_wrap", "%p_pref", "%p_v",
                 "%p_r_in", "%p_k_in", "%p_r0_ok", "%p_r1_ok", "%p_col_ok", "%p_store",
-                "%p_sig_zero", "%p_ps0", "%p_n0", "%p_n1", "%p_m0", "%p_m1", "%p_sc16",
+                "%p_sig_zero", "%p_ps0", "%p_n0", "%p_m0", "%p_m1", "%p_sc16",
             ],
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
@@ -3903,7 +3903,7 @@ fn build_gmm_weight_only(
                 "%r_glen", "%r_gtm", "%r_gtiles", "%r_ltile", "%r_mt", "%r_nt", "%r_arow", "%r_bcol",
                 "%r_kidx", "%r_sbase", "%r_boff", "%r_fbar", "%r_koff", "%r_kblk", "%r_off",
                 "%r_lr", "%r_lc", "%r_src_row", "%r_dst", "%r_remk", "%r_aaddr", "%r_baddr",
-                "%r_brow", "%r_wb", "%r_nmag", "%r_nsgn", "%r_nexp", "%r_nman", "%r_nbits", "%r_tmp",
+                "%r_brow", "%r_wb", "%r_nmag", "%r_nsgn", "%r_nbits", "%r_tmp",
                 "%r_gr0", "%r_gr1", "%r_cbase", "%r_gcol", "%r_cvt", "%r_ps0", "%r_ps1",
                 "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5", "%r_ps6",
             ],
@@ -3921,7 +3921,7 @@ fn build_gmm_weight_only(
         PtxRegDecl::named(
             PtxType::F32,
             &[
-                "%f_sc", "%f_w0", "%f_w1", "%f_wsub", "%f_ab_ts", "%f_ep_tmp", "%f_ep_tmp2",
+                "%f_sc", "%f_w0", "%f_w1", "%f_ab_ts", "%f_ep_tmp", "%f_ep_tmp2",
                 "%f_sig_tmp", "%f_one_m_sig", "%f_hk_x2", "%f_hk_t0", "%f_hk_t1", "%f_hk_sig",
             ],
         ),
