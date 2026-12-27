@@ -2880,9 +2880,9 @@ fn a_donated_stack_takes_its_layers_back_at_their_own_offsets() {
         }
     }
 
-    // Direct overlap witness: a small reader of a slice of a donated buffer followed by a small
-    // in-place update of that same donated buffer must stay separate works so donation succeeds
-    // without allocating a copy of the donated buffer.
+    // Direct overlap witness: a small reduction reading a slice of a donated buffer followed by a
+    // small in-place update of that same donated buffer must stay separate works so donation
+    // succeeds in place instead of merging overlapping inputs into one `Phases` kernel.
     let mut maker = Maker::new(20748);
     let ty = Element::S32;
     let buf = maker.param(ty, &[4, 256]);
@@ -2890,15 +2890,15 @@ fn a_donated_stack_takes_its_layers_back_at_their_own_offsets() {
     let zero = maker.splat(0, ty, &[], 0);
     let one = maker.splat(0, ty, &[], 1);
     let slice = maker.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[buf], (ty, &[1, 256]));
-    let bumped = maker.op(0, Op::Binary(Binary::Add), &[slice, one], (ty, &[1, 256]));
-    let rev = maker.op(0, Op::Reverse { dims: vec![1] }, &[bumped], (ty, &[1, 256]));
-    let updated = maker.op(0, Op::DynamicUpdateSlice, &[buf, rev, one, zero], (ty, &[4, 256]));
+    let sum = maker.reduce(0, slice, &[1], Binary::Add, 0);
+    let row = maker.op(0, Op::Broadcast { dims: vec![0] }, &[sum], (ty, &[1, 256]));
+    let updated = maker.op(0, Op::DynamicUpdateSlice, &[buf, row, one, zero], (ty, &[4, 256]));
     let prog = maker.returns(&[updated]);
     let (compiled, found, want) = both(&prog, &mut maker.random);
     assert_eq!(found, want);
     assert!(
-        compiled.workspace <= 1024,
-        "donated 4096-byte buffer must update in place without a full-buffer copy, got workspace {}",
+        compiled.workspace <= 16,
+        "donated 4096-byte buffer must update in place with only scalar reduction workspace, got {}",
         compiled.workspace
     );
     assert!(

@@ -598,16 +598,11 @@ impl Fuser<'_> {
             }
         }
         let reaches_within = |mut value: Value| {
-            let mut steps = 0;
             while let Some(&from) = updated_from.get(&is(value)) {
                 if views.within.contains_key(&from) {
                     return true;
                 }
-                if from == value || steps > updated_from.len() {
-                    break;
-                }
                 value = from;
-                steps += 1;
             }
             false
         };
