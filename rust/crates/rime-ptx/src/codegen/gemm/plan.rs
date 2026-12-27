@@ -3199,12 +3199,12 @@ pub const fn weight_only_tcgen05_stage_and_trailer(
     let Ok(mut trailer) = rime_cute::SmemStorage::new(128) else {
         return Err(GemmPlanError::SmemBudgetExceeded);
     };
-    if trailer.tile(tile_m, tile_n, 4).is_err() {
+    let Ok(_) = trailer.tile(tile_m, tile_n, 4) else {
         return Err(GemmPlanError::SmemBudgetExceeded);
-    }
-    if trailer.tile(1, 3072, 1).is_err() {
+    };
+    let Ok(_) = trailer.tile(1, 3072, 1) else {
         return Err(GemmPlanError::SmemBudgetExceeded);
-    }
+    };
     let Some(trailer_bytes) = checked_align_up(trailer.bytes(), 1024) else {
         return Err(GemmPlanError::SmemBudgetExceeded);
     };
