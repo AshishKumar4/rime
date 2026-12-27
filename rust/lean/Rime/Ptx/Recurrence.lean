@@ -76,7 +76,7 @@ def tmaOuterBoxNat (n : Nat) : Nat :=
 /-- Exact per-operand TMA row/swizzle legality matching `tma_row_swizzle_ok` and
 `tma::check_tma_swizzle_row`. -/
 def TmaRowSwizzleOk (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
-    (inner : Nat) (swz : codegen.ir.SwizzleMode) : Prop :=
+    (inner : Nat) (swz : rime_ptx.rime_cute.swizzle.SwizzleMode) : Prop :=
   let rb := tileBytesNat dtype inner
   16 ≤ rb ∧ rb % 16 = 0 ∧
   (swz = .None → (family = .BlackwellTcgen05Tmem ∨ family = .HopperWgmmaTma) → rb = 16) ∧
@@ -87,7 +87,7 @@ def TmaRowSwizzleOk (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen
 /-- Full 3D TMA descriptor legality across BOTH inner row/swizzle AND outer box (`1 <= box <= 256`,
 exact divisor of `outer`, matching `tma::validate_tma_tiled_spec` and `emit_tma_3d_atoms_offset`). -/
 def Tma3dDescOk (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
-    (outer inner outer_box : Nat) (swz : codegen.ir.SwizzleMode) : Prop :=
+    (outer inner outer_box : Nat) (swz : rime_ptx.rime_cute.swizzle.SwizzleMode) : Prop :=
   1 ≤ outer_box ∧ outer_box ≤ 256 ∧ outer % outer_box = 0 ∧
   TmaRowSwizzleOk family dtype inner swz
 
@@ -631,7 +631,7 @@ private theorem tma_outer_box_dim_spec (outer_rows : Std.U32) :
 @[step]
 private theorem tma_row_swizzle_ok_spec
     (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
-    (inner_elems : Std.U32) (swizzle : codegen.ir.SwizzleMode) :
+    (inner_elems : Std.U32) (swizzle : rime_ptx.rime_cute.swizzle.SwizzleMode) :
     codegen.recurrence.plan.tma_row_swizzle_ok family dtype inner_elems swizzle ⦃ b =>
       b = true → TmaRowSwizzleOk family dtype inner_elems.val swizzle ⦄ := by
   unfold codegen.recurrence.plan.tma_row_swizzle_ok
@@ -702,7 +702,7 @@ private theorem derive_chunked_swizzle_spec
 @[step]
 private theorem derive_chunked_v_swizzle_spec
     (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
-    (value_block : Std.U32) (k_swizzle : codegen.ir.SwizzleMode) :
+    (value_block : Std.U32) (k_swizzle : rime_ptx.rime_cute.swizzle.SwizzleMode) :
     codegen.recurrence.plan.derive_chunked_v_swizzle family dtype value_block k_swizzle ⦃ _ => True ⦄ := by
   unfold codegen.recurrence.plan.derive_chunked_v_swizzle
   cases family
@@ -1599,7 +1599,7 @@ def ChunkedCandOk (facts : codegen.legalize.NvidiaTargetFacts)
     (stage : codegen.recurrence.RecurrenceStage) (decay : codegen.recurrence.DecayKind)
     (dtype : codegen.ir.MmaDType) (c dk vb stages : Std.U32)
     (res : codegen.recurrence.plan.ChunkedRecurrenceResources)
-    (k_swz v_swz : codegen.ir.SwizzleMode) : Prop :=
+    (k_swz v_swz : rime_ptx.rime_cute.swizzle.SwizzleMode) : Prop :=
   let v_outer := match stage with | .ChunkOutput => dk.val | _ => c.val
   1 ≤ stages.val ∧ stages.val ≤ 8 ∧
   ChunkedFamilyTilesOk facts.family stage decay dtype c.val dk.val vb.val ∧
@@ -1652,7 +1652,7 @@ private theorem try_chunked_candidate_spec
           else ok (core.result.Result.Ok (val, k_swz, v_swz))
         | .Break residual =>
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-            (codegen.recurrence.plan.ChunkedRecurrenceResources × codegen.ir.SwizzleMode × codegen.ir.SwizzleMode)
+            (codegen.recurrence.plan.ChunkedRecurrenceResources × rime_ptx.rime_cute.swizzle.SwizzleMode × rime_ptx.rime_cute.swizzle.SwizzleMode)
             (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError) residual) ⦃ r =>
         match r with
         | .Err _ => True
@@ -2212,7 +2212,7 @@ private theorem plan_step_or_bwd_spec
                                   ({ family := facts.family, chunk_size := 1#u32, key_dim := req.key_dim,
                                      value_block := req.value_dim, conv_width := 0#u32, stages := 1#u32,
                                      threads_per_block := 128#u32, smem_bytes := val, tmem_columns := 0#u32,
-                                     swizzle := codegen.ir.SwizzleMode.None, v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
+                                     swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, v_swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
                               | .Break residual =>
                                 core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                                   codegen.recurrence.plan.RecurrenceLaunchPlan
@@ -2331,7 +2331,7 @@ private theorem plan_step_or_bwd_spec
                                       ({ family := facts.family, chunk_size := 1#u32, key_dim := req.key_dim,
                                          value_block := req.value_dim, conv_width := 0#u32, stages := 1#u32,
                                          threads_per_block := 128#u32, smem_bytes := val, tmem_columns := 0#u32,
-                                         swizzle := codegen.ir.SwizzleMode.None, v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
+                                         swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, v_swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
                                   | .Break residual =>
                                     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                                       codegen.recurrence.plan.RecurrenceLaunchPlan
@@ -2366,7 +2366,7 @@ private theorem plan_step_or_bwd_spec
                                       ({ family := facts.family, chunk_size := 1#u32, key_dim := req.key_dim,
                                          value_block := req.value_dim, conv_width := 0#u32, stages := 1#u32,
                                          threads_per_block := 128#u32, smem_bytes := val, tmem_columns := 0#u32,
-                                         swizzle := codegen.ir.SwizzleMode.None, v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
+                                         swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, v_swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
                                   | .Break residual =>
                                     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                                       codegen.recurrence.plan.RecurrenceLaunchPlan
@@ -2499,7 +2499,7 @@ private theorem plan_chunked_spec
                           have hle : bh.val ≤ (UScalar.cast .U64 codegen.recurrence.plan.CUDA_MAX_GRID_YZ).val := by scalar_tac
                           rw [hbh, h1, h2] at hle; omega
                         have hmk : ∀ (st c vb : U32) (res : codegen.recurrence.plan.ChunkedRecurrenceResources)
-                            (ks vs : codegen.ir.SwizzleMode),
+                            (ks vs : rime_ptx.rime_cute.swizzle.SwizzleMode),
                             req.value_dim.val % vb.val = 0 →
                             ChunkedCandOk facts stage req.decay req.dtype c req.key_dim vb st res ks vs →
                             (do
@@ -2599,16 +2599,16 @@ private theorem plan_chunked_spec
 
 /-- The step packs its words together, while each matrix of a chunk
 occupies a whole swizzle period. -/
-private def CursorLayout (s : rime_cute.storage.SmemStorage) (a : Nat) : Prop :=
+private def CursorLayout (s : rime_ptx.rime_cute.storage.SmemStorage) (a : Nat) : Prop :=
   s.alignment.val = a ∧ s.end.val % a = 0
 
-private theorem rec_cursor_extent (s : rime_cute.storage.SmemStorage) (next : U32)
+private theorem rec_cursor_extent (s : rime_ptx.rime_cute.storage.SmemStorage) (next : U32)
     (a : Nat) (hu : a = 1 ∨ a = 1024) (ha : s.alignment.val = a) :
-    rime_cute.storage.SmemStorage.extend_to s next ⦃ p =>
+    rime_ptx.rime_cute.storage.SmemStorage.extend_to s next ⦃ p =>
       match p.1 with
       | .Err _ => True
       | .Ok start => start = s.end ∧ CursorLayout p.2 a ∧ p.2.end.val = alignUp next.val a ⦄ := by
-  unfold rime_cute.storage.SmemStorage.extend_to
+  unfold rime_ptx.rime_cute.storage.SmemStorage.extend_to
   apply WP.spec_bind (U32.rem_spec next (by rw [ha]; omega))
   intro rest hr
   rw [ha] at hr
@@ -2636,14 +2636,14 @@ private theorem rec_cursor_extent (s : rime_cute.storage.SmemStorage) (next : U3
     simp only [WP.spec_ok, CursorLayout]
     exact ⟨trivial, ⟨ha, by rw [hend]; unfold alignUp; simp⟩, hend⟩
 
-private theorem rec_cursor_tile (s : rime_cute.storage.SmemStorage) (rows columns elem : U32)
+private theorem rec_cursor_tile (s : rime_ptx.rime_cute.storage.SmemStorage) (rows columns elem : U32)
     {a : Nat} (hu : a = 1 ∨ a = 1024) (hs : CursorLayout s a) :
-    rime_cute.storage.SmemStorage.tile s rows columns elem ⦃ p =>
+    rime_ptx.rime_cute.storage.SmemStorage.tile s rows columns elem ⦃ p =>
       match p.1 with
       | .Err _ => True
       | .Ok off => off.val = s.end.val ∧ CursorLayout p.2 a ∧
           p.2.end.val = s.end.val + alignUp (rows.val * columns.val * elem.val) a ⦄ := by
-  unfold rime_cute.storage.SmemStorage.tile
+  unfold rime_ptx.rime_cute.storage.SmemStorage.tile
   simp only [lift, bind_ok]
   cases hm : U32.checked_mul rows columns with | none => simp only [WP.spec_ok] | some count =>
   dsimp only
@@ -2661,13 +2661,13 @@ private theorem rec_cursor_tile (s : rime_cute.storage.SmemStorage) (rows column
     have hdiv := hs.2
     rcases hu with rfl | rfl <;> unfold alignUp <;> omega
 
-private theorem rec_cursor_overlay (left right : rime_cute.storage.SmemStorage)
+private theorem rec_cursor_overlay (left right : rime_ptx.rime_cute.storage.SmemStorage)
     (hl : CursorLayout left 1024) (hr : CursorLayout right 1024) :
-    rime_cute.storage.SmemStorage.overlay left right ⦃ p =>
+    rime_ptx.rime_cute.storage.SmemStorage.overlay left right ⦃ p =>
       match p.1 with
       | .Err _ => True
       | .Ok _ => p.2.end.val = max left.end.val right.end.val ∧ CursorLayout p.2 1024 ⦄ := by
-  unfold rime_cute.storage.SmemStorage.overlay
+  unfold rime_ptx.rime_cute.storage.SmemStorage.overlay
   by_cases fits : right.end ≤ left.end
   · have order : right.end.val ≤ left.end.val := by scalar_tac
     simp only [fits, ↓reduceIte, WP.spec_ok, max_eq_left order]
@@ -2688,9 +2688,9 @@ private theorem rec_cursor_overlay (left right : rime_cute.storage.SmemStorage)
       simp only [WP.spec_ok, max_eq_right order]
       exact ⟨ho.2.2, ho.2.1⟩
 
-private theorem rec_chunk_tile (s : rime_cute.storage.SmemStorage) (rows columns elem : U32)
+private theorem rec_chunk_tile (s : rime_ptx.rime_cute.storage.SmemStorage) (rows columns elem : U32)
     (hs : CursorLayout s 1024) :
-    rime_cute.storage.SmemStorage.tile s rows columns elem ⦃ p =>
+    rime_ptx.rime_cute.storage.SmemStorage.tile s rows columns elem ⦃ p =>
       match p.1 with
       | .Err _ => True
       | .Ok off => off.val = s.end.val ∧ CursorLayout p.2 1024 ∧
@@ -2698,9 +2698,9 @@ private theorem rec_chunk_tile (s : rime_cute.storage.SmemStorage) (rows columns
   have eq (x : Nat) : alignUp x 1024 = alignUp1024 x := by unfold alignUp alignUp1024; omega
   simpa only [eq] using rec_cursor_tile s rows columns elem (.inr rfl) hs
 
-private theorem rec_word_tile (s : rime_cute.storage.SmemStorage) (rows columns elem : U32)
+private theorem rec_word_tile (s : rime_ptx.rime_cute.storage.SmemStorage) (rows columns elem : U32)
     (hs : CursorLayout s 1) :
-    rime_cute.storage.SmemStorage.tile s rows columns elem ⦃ p =>
+    rime_ptx.rime_cute.storage.SmemStorage.tile s rows columns elem ⦃ p =>
       match p.1 with
       | .Err _ => True
       | .Ok off => off.val = s.end.val ∧ CursorLayout p.2 1 ∧
@@ -2708,7 +2708,7 @@ private theorem rec_word_tile (s : rime_cute.storage.SmemStorage) (rows columns 
   have eq (x : Nat) : alignUp x 1 = x := by simp [alignUp]
   simpa only [eq] using rec_cursor_tile s rows columns elem (.inl rfl) hs
 
-private theorem rec_layout_error {T : Type} (e : rime_cute.layout.LayoutError) :
+private theorem rec_layout_error {T : Type} (e : rime_ptx.rime_cute.layout.LayoutError) :
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual T
       codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError (.Err e) =
         ok (.Err (match e with | .Overflow => .SmemBudgetExceeded | _ => .InvalidDimensions)) := by
@@ -2730,8 +2730,8 @@ local macro "place_tile " h:term : tactic =>
     simp only [rec_try_branch_ok, bind_ok]))
 
 private theorem rec_cursor_new (a : U32) (ha : a ≠ 0#u32) :
-    rime_cute.storage.SmemStorage.new a = ok (.Ok { «end» := 0#u32, alignment := a }) := by
-  simp only [rime_cute.storage.SmemStorage.new, ha, ↓reduceIte]
+    rime_ptx.rime_cute.storage.SmemStorage.new a = ok (.Ok { «end» := 0#u32, alignment := a }) := by
+  simp only [rime_ptx.rime_cute.storage.SmemStorage.new, ha, ↓reduceIte]
 
 private theorem rec_chunk_bytes (rows cols elem : U32) :
     codegen.recurrence.plan.chunk_tile_bytes rows cols elem ⦃ r =>
@@ -2742,7 +2742,7 @@ private theorem rec_chunk_bytes (rows cols elem : U32) :
   simp only [rec_cursor_new 1024#u32 (by decide), bind_ok, rec_try_branch_ok]
   place_tile (rec_chunk_tile ⟨0#u32, 1024#u32⟩ rows cols elem ⟨rfl, rfl⟩)
   rintro _ s ⟨_, hs, he⟩
-  simp only [rime_cute.storage.SmemStorage.bytes, bind_ok, WP.spec_ok]
+  simp only [rime_ptx.rime_cute.storage.SmemStorage.bytes, bind_ok, WP.spec_ok]
   exact ⟨by simpa using he, hs.2⟩
 
 private theorem rec_pack_after (last align : U32) :
@@ -2839,7 +2839,7 @@ private theorem backward_tiles_spec
   rw [h4, hcols] at hg
   cases is_wy_key
   · rw [ite_eq_right Bool.false_ne_true]
-    simp only [rime_cute.storage.SmemStorage.bytes, bind_ok]
+    simp only [rime_ptx.rime_cute.storage.SmemStorage.bytes, bind_ok]
     apply WP.spec_bind (UScalar.sub_spec (x := g.end) (y := gate) (by omega))
     rintro gb ⟨hgb, _⟩
     have gateSize : gb.val = chunkBwdGBytes decay chunk_size.val key_dim.val := by omega
@@ -2922,7 +2922,7 @@ private theorem backward_tiles_spec
     rintro _ fKeys ⟨_, aKeys, hKeys⟩
     place_tile (rec_cursor_overlay fB fKeys ab aKeys)
     rintro _ placed ⟨total, aligned⟩
-    simp only [rime_cute.storage.SmemStorage.bytes, bind_ok, WP.spec_ok, ChunkBwdSmemLayoutOk,
+    simp only [rime_ptx.rime_cute.storage.SmemStorage.bytes, bind_ok, WP.spec_ok, ChunkBwdSmemLayoutOk,
       chunkBwdSmemBytes, Bool.true_eq_false, ↓reduceIte]
     have overlay (start x y : Nat) : max (start + alignUp1024 x) (start + alignUp1024 y) =
         start + alignUp1024 (max x y) := by rw [← overlayAligned]; omega
@@ -3306,8 +3306,8 @@ private theorem plan_chunk_bwd_core_spec
                        ok (core.result.Result.Ok
                          ({ family := facts.family, chunk_size, key_dim := req.key_dim, value_block,
                             conv_width := 0#u32, stages, threads_per_block := 128#u32,
-                            smem_bytes, tmem_columns, swizzle := codegen.ir.SwizzleMode.None,
-                            v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
+                            smem_bytes, tmem_columns, swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None,
+                            v_swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
                      else do
                        let i3 ← req.value_dim / value_block
                        if i3 > codegen.recurrence.plan.CUDA_MAX_GRID_YZ then
@@ -3316,8 +3316,8 @@ private theorem plan_chunk_bwd_core_spec
                          ok (core.result.Result.Ok
                            ({ family := facts.family, chunk_size, key_dim := req.key_dim, value_block,
                               conv_width := 0#u32, stages, threads_per_block := 128#u32,
-                              smem_bytes, tmem_columns, swizzle := codegen.ir.SwizzleMode.None,
-                              v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
+                              smem_bytes, tmem_columns, swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None,
+                              v_swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
                    | .Break residual =>
                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                        codegen.recurrence.plan.RecurrenceLaunchPlan
@@ -3337,8 +3337,8 @@ private theorem plan_chunk_bwd_core_spec
                      ok (core.result.Result.Ok
                        ({ family := facts.family, chunk_size, key_dim := req.key_dim, value_block,
                           conv_width := 0#u32, stages, threads_per_block := 128#u32,
-                          smem_bytes, tmem_columns, swizzle := codegen.ir.SwizzleMode.None,
-                          v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
+                          smem_bytes, tmem_columns, swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None,
+                          v_swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
                    else do
                      let i3 ← req.value_dim / value_block
                      if i3 > codegen.recurrence.plan.CUDA_MAX_GRID_YZ then
@@ -3347,8 +3347,8 @@ private theorem plan_chunk_bwd_core_spec
                        ok (core.result.Result.Ok
                          ({ family := facts.family, chunk_size, key_dim := req.key_dim, value_block,
                             conv_width := 0#u32, stages, threads_per_block := 128#u32,
-                            smem_bytes, tmem_columns, swizzle := codegen.ir.SwizzleMode.None,
-                            v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
+                            smem_bytes, tmem_columns, swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None,
+                            v_swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
                  | .Break residual =>
                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                      codegen.recurrence.plan.RecurrenceLaunchPlan
@@ -3416,8 +3416,8 @@ private theorem plan_chunk_bwd_core_spec
                       ok (core.result.Result.Ok
                         ({ family := facts.family, chunk_size, key_dim := req.key_dim, value_block := vb,
                            conv_width := 0#u32, stages := st, threads_per_block := 128#u32,
-                           smem_bytes := sm, tmem_columns := tm, swizzle := codegen.ir.SwizzleMode.None,
-                           v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))) ⦃ _ ⦄
+                           smem_bytes := sm, tmem_columns := tm, swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None,
+                           v_swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))) ⦃ _ ⦄
                   have hvb_pos : vb.val > 0 := by omega
                   step as ⟨i3, hi3⟩
                   by_cases hgy : i3 > codegen.recurrence.plan.CUDA_MAX_GRID_YZ
@@ -3469,8 +3469,8 @@ private theorem plan_chunk_bwd_core_spec
                     change ok (core.result.Result.Ok
                       ({ family := facts.family, chunk_size, key_dim := req.key_dim, value_block := vb,
                          conv_width := 0#u32, stages := st, threads_per_block := 128#u32,
-                         smem_bytes := sm, tmem_columns := tm, swizzle := codegen.ir.SwizzleMode.None,
-                         v_swizzle := codegen.ir.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan)) ⦃ _ ⦄
+                         smem_bytes := sm, tmem_columns := tm, swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None,
+                         v_swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan)) ⦃ _ ⦄
                     rw [WP.spec_ok]; unfold RecurrencePlanOk
                     exact ⟨rfl, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac,
                       by scalar_tac, hsm_le, htm_hw, htm512, hpdl,
@@ -3653,7 +3653,7 @@ theorem derive_staged_step_smem_layout_spec
   rintro v fV ⟨ov, av, hv⟩
   place_tile (rec_word_tile fV 1#u32 value_dim 4#u32 av)
   rintro out fO ⟨oo, _, ho⟩
-  simp only [rime_cute.storage.SmemStorage.bytes, bind_ok]
+  simp only [rime_ptx.rime_cute.storage.SmemStorage.bytes, bind_ok]
   apply WP.spec_bind (rec_pack_after fO.end 16#u32)
   intro r hh
   cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok hist =>
@@ -3757,7 +3757,7 @@ theorem derive_staged_step_plan_spec
                             (({ family := facts.family, chunk_size := 1#u32, key_dim := req.key_dim,
                                 value_block := req.value_dim, conv_width := req.conv_width, stages := 1#u32,
                                 threads_per_block := 128#u32, smem_bytes := val.total_bytes, tmem_columns := 0#u32,
-                                swizzle := codegen.ir.SwizzleMode.None, v_swizzle := codegen.ir.SwizzleMode.None,
+                                swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, v_swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None,
                                 k_outer_box := 1#u32, v_outer_box := 1#u32 } :
                               codegen.recurrence.plan.RecurrenceLaunchPlan), val))
                       | .Break residual =>
