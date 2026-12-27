@@ -267,6 +267,21 @@ impl SkuFeatureRates {
             kernel_gap_s,
         })
     }
+
+    fn cached_or_compute(facts: &NvgpuLeanFacts) -> Result<Self, BoundsError> {
+        static CACHE: std::sync::OnceLock<Vec<(&'static NvgpuLeanFacts, SkuFeatureRates)>> =
+            std::sync::OnceLock::new();
+        let table = CACHE.get_or_init(|| {
+            crate::catalog::pinned_sku_facts()
+                .iter()
+                .filter_map(|doc| Self::from_facts(doc).ok().map(|rates| (doc, rates)))
+                .collect()
+        });
+        if let Some(&(_, rates)) = table.iter().find(|(doc, _)| std::ptr::eq(*doc, facts)) {
+            return Ok(rates);
+        }
+        Self::from_facts(facts)
+    }
 }
 
 pub(crate) fn launch_features(
@@ -281,7 +296,7 @@ pub(crate) fn launch_features(
             "extract_residual_features requires at least one launch".into(),
         ));
     }
-    let rates = SkuFeatureRates::from_facts(facts)?;
+    let rates = SkuFeatureRates::cached_or_compute(facts)?;
 
     let check_nonneg = |val: f64, label: &str| -> Result<f64, BoundsError> {
         if !val.is_finite() || val < 0.0 {
@@ -1205,6 +1220,27 @@ impl GbdtEnsemble {
     }
 
     /// Validates an explicit/deserialized `GbdtEnsemble`.
+    /// Validates ensemble hyperparameters and every member tree in place without cloning.
+    pub fn validate(&self) -> Result<(), BoundsError> {
+        if self.feature_dim == 0
+            || self.feature_dim > usize::from(u16::MAX)
+            || !self.oob_var.is_finite()
+            || self.oob_var < 0.0
+            || !self.min_target.is_finite()
+            || !self.max_target.is_finite()
+            || self.min_target > self.max_target
+            || self.members.is_empty()
+        {
+            return Err(BoundsError::InvalidModel(
+                "invalid GbdtEnsemble parameters".into(),
+            ));
+        }
+        for member in &self.members {
+            member.validate(self.feature_dim)?;
+        }
+        Ok(())
+    }
+
     pub fn from_parts(
         feature_dim: usize,
         oob_var: f64,
@@ -1212,29 +1248,15 @@ impl GbdtEnsemble {
         max_target: f64,
         members: Vec<GbdtMember>,
     ) -> Result<Self, BoundsError> {
-        if feature_dim == 0
-            || feature_dim > usize::from(u16::MAX)
-            || !oob_var.is_finite()
-            || oob_var < 0.0
-            || !min_target.is_finite()
-            || !max_target.is_finite()
-            || min_target > max_target
-            || members.is_empty()
-        {
-            return Err(BoundsError::InvalidModel(
-                "invalid GbdtEnsemble parameters".into(),
-            ));
-        }
-        for member in &members {
-            member.validate(feature_dim)?;
-        }
-        Ok(Self {
+        let ensemble = Self {
             feature_dim,
             oob_var,
             min_target,
             max_target,
             members,
-        })
+        };
+        ensemble.validate()?;
+        Ok(ensemble)
     }
 
     /// Fits a deterministic bootstrap ensemble of L2-regularized histogram regression trees with
@@ -1430,29 +1452,15 @@ impl GbdtEnsemble {
 
     /// Evaluates clipped ensemble mean and predictive log-variance `(mean, epistemic_var + oob_var)`.
     pub fn predict_mean_and_var(&self, features: &[f64]) -> Result<(f64, f64), BoundsError> {
-        if features.len() != self.feature_dim || features.iter().any(|v| !v.is_finite()) {
-            return Err(BoundsError::InvalidModel(format!(
-                "expected {} finite features, got {}",
-                self.feature_dim,
-                features.len()
-            )));
-        }
-        let lo = self.min_target - 0.5;
-        let hi = self.max_target + 0.5;
-        let n = self.members.len();
-        let mut stack_preds = [0.0f64; 16];
-        let mut heap_preds;
-        let preds: &mut [f64] = if n <= stack_preds.len() {
-            &mut stack_preds[..n]
-        } else {
-            heap_preds = vec![0.0f64; n];
-            &mut heap_preds
-        };
-        for (slot, member) in preds.iter_mut().zip(&self.members) {
-            *slot = member.predict(features).clamp(lo, hi);
-        }
-        let (mean, epistemic_var) = crate::bounds::sample_mean_and_variance(preds);
-        Ok((mean, (epistemic_var + self.oob_var).max(0.0)))
+        crate::bounds::eval_ensemble_members(
+            self.feature_dim,
+            features,
+            self.oob_var,
+            self.min_target - 0.5,
+            self.max_target + 0.5,
+            self.members.len(),
+            |m| self.members[m].predict(features),
+        )
     }
 }
 
