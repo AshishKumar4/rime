@@ -84,7 +84,7 @@ pub(crate) fn partition(
     let open = Open { inputs: &|nth| options.inputs.has(nth), outputs: &|nth| options.outputs.has(nth) };
     let layout = loop {
         let mut layout = Layout::new(&program, &grid, &open)?;
-        if per_rank { layout.rank_local(&program, &grid, &local_inputs); }
+        if per_rank { layout.rank_local(&program, &grid, &local_inputs)?; }
         match layout.settle(&grid, &speeds, hoist) {
             Ok(()) => break layout,
             Err(Again::Axis(axis, size)) => grid.divide(axis, size),

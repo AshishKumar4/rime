@@ -11,7 +11,7 @@ use crate::fuse::tests::{B200, Held, Maker, run};
 use crate::number::{Element, Number};
 use crate::options::{Options, Which};
 use crate::program::{
-    Along, Binary, Compare, Composite, Dot, Function, Gather, Literal, Op, Program, Scatter, Shape, Space, Unary, Value,
+    Along, Binary, Compare, Composite, Dot, Function, Gather, Literal, Node, Op, Program, Scatter, Shape, Space, Unary, Value,
 };
 use crate::sharding::{Axis, Dim, Grid, Sharding, Split};
 
@@ -420,6 +420,26 @@ fn native_rank_values_stay_local_until_their_exchange() {
         let target = Target { devices: vec![0, 1], device, ..Target::default() };
         let error = compile(divergent.clone(), &options, &target).unwrap_err();
         assert_eq!(error.code, crate::Code::Unimplemented);
+    }
+
+    for shares in [false, true] {
+        let layout = Sharding {
+            dims: vec![if shares { Dim::default() } else { along(&[axis]) }],
+            unreduced: if shares { vec![axis] } else { vec![] },
+            ..Sharding::default()
+        };
+        let mut wrong = program.clone();
+        let body = wrong.main().body;
+        let nodes = &mut wrong.bodies[body].nodes;
+        let index = nodes.iter().position(|n| n.results == [y]).unwrap();
+        let illegal = wrong.values.len();
+        wrong.values.push(wrong.values[bias].clone());
+        nodes[index].operands[0] = illegal;
+        nodes.insert(index, Node {
+            op: Op::Constrain(layout), operands: vec![bias], results: vec![illegal], captures: vec![],
+        });
+        let error = compile(wrong, &options, &Target::default()).unwrap_err();
+        assert_eq!(error.code, crate::Code::InvalidArgument);
     }
 }
 

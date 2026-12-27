@@ -337,7 +337,9 @@ impl Layout {
     /// assemble pieces of different values. Propagate through state
     /// cycles and branch decisions, stopping where an exchange makes
     /// the result equal across an entire line of the grid.
-    pub(super) fn rank_local(&mut self, program: &Program, grid: &Grid, local_inputs: &BTreeSet<usize>) {
+    pub(super) fn rank_local(
+        &mut self, program: &Program, grid: &Grid, local_inputs: &BTreeSet<usize>,
+    ) -> Result<(), Error> {
         let main = program.body_of(program.main);
         let mut next = vec![Vec::new(); self.classes.len()];
         for flow in &self.flows { next[flow.from.0].push(flow.to.0); }
@@ -384,6 +386,15 @@ impl Layout {
             let mut different = vec![false; self.classes.len()];
             while let Some(class) = open.pop() {
                 if !std::mem::replace(&mut different[class], true) {
+                    // A return value may expose just the caller's tile.
+                    // An intermediate with a different logical value on
+                    // every rank cannot be reconstructed from those tiles.
+                    if self.classes[class].fixed(axis).is_some() && !self.results.contains(&class) {
+                        return Err(Error::invalid(format!(
+                            "a rank-local value of shape {:?} cannot share a sharding across ranks {lines:?}",
+                            self.classes[class].shape.dims,
+                        )));
+                    }
                     self.classes[class].barred.insert(axis);
                     open.extend_from_slice(&next[class]);
                 }
@@ -394,6 +405,7 @@ impl Layout {
                 }
             }
         }
+        Ok(())
     }
 
     /// Where the axes that are given can get to, by class.
