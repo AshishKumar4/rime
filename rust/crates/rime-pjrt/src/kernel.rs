@@ -13,7 +13,7 @@ use rime_ptx::codegen::recurrence::{DecayKind, RECURRENCE_CHUNK, RecurrenceStage
 use rime_ptx::codegen::tma::BufferContract;
 use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
-use rime_xla::loops::{Loops, Phases, Sort, compile_loops, compile_phases, compile_sort};
+use rime_xla::loops::{LoopTarget, Loops, Phases, Sort};
 use rime_xla::plan::{PlanOutcome, plan_region};
 use rime_xla::schema::{COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_VERSION, SUMMED_IN_PARTS};
 use rime_xla::stage4_attention::{Stage4AttentionKind as Attention, Stage4AttentionPlan, is_stage4_attention_composite};
@@ -368,11 +368,11 @@ impl Kernel {
     }
 
     /// The kernel for `plain` on `target`.
-    pub(crate) fn for_plain(plain: &Plain, target: &DeviceTarget) -> Result<Self, Error> {
+    pub(crate) fn for_plain(plain: &Plain, target: &LoopTarget) -> Result<Self, Error> {
         let (name, code, updates) = match plain {
-            Plain::Loops(loops) => ("loops", compile_loops(loops, target), loops.in_place.clone()),
-            Plain::Phases(phases) => ("loops", compile_phases(phases, target), phases.in_place()),
-            Plain::Sort(sort) => ("sort", compile_sort(sort, target), Vec::new()),
+            Plain::Loops(loops) => ("loops", target.loops(loops), loops.in_place.clone()),
+            Plain::Phases(phases) => ("loops", target.phases(phases), phases.in_place()),
+            Plain::Sort(sort) => ("sort", target.sort(sort), Vec::new()),
         };
         let code = code.map_err(|why| match why {
             XlaError::UnsupportedLoops(_) => Error::unimplemented(why.to_string()),

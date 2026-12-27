@@ -8,6 +8,7 @@ pub use rime_ptx::codegen::loops::{
 };
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
+use rime_ptx::codegen::loops::Parallelism;
 
 use crate::XlaError;
 use crate::compile::EmittedKernel;
@@ -15,22 +16,57 @@ use crate::plan::driver_ptx_supports_target;
 use crate::stage4_bridge::device_facts;
 use crate::wire::DeviceTarget;
 
+/// One device's resolved hardware and memory issue model, shared from
+/// partitioned loop fusion through emission.
+pub struct LoopTarget {
+    facts: NvidiaTargetFacts,
+    parallel: Parallelism,
+}
+
+impl LoopTarget {
+    pub fn new(device: &DeviceTarget, sku: Option<&str>) -> Result<Self, XlaError> {
+        let facts = facts(device)?;
+        let cache = (device.l2_bytes > 0).then_some(device.l2_bytes);
+        let parallel = Parallelism::for_device(&facts, sku, cache)
+            .map_err(|why| refused(LoopsError::Target(why).into()))?;
+        Ok(Self { facts, parallel })
+    }
+
+    pub fn parallelism(&self) -> Parallelism { self.parallel }
+
+    pub fn loops(&self, loops: &Loops) -> Result<EmittedKernel, XlaError> {
+        emitted(rime_ptx::codegen::loops::emit_planned(loops, self.facts, self.parallel), &loops.inputs, &loops.outputs)
+    }
+
+    pub fn phases(&self, phases: &Phases) -> Result<EmittedKernel, XlaError> {
+        let [inputs, outputs] = phases.buffers();
+        emitted(rime_ptx::codegen::loops::emit_phases_planned(phases, self.facts, self.parallel), &inputs, &outputs)
+    }
+
+    pub fn sort(&self, sort: &Sort) -> Result<EmittedKernel, XlaError> {
+        let [inputs, outputs] = sort.buffers().map_err(|why| refused(why.into()))?;
+        emitted(rime_ptx::codegen::loops::emit_sort(sort, &self.facts), &inputs, &outputs)
+    }
+
+    fn representative(device: &DeviceTarget) -> Result<Self, XlaError> {
+        Self::new(device, device.to_target_sm().and_then(rime_facts::quote::sku_of))
+    }
+}
+
 /// Compiles `loops` for `target`, whose driver assembles it. Where it is too large for one kernel, that is
 /// [`XlaError::UnsupportedLoops`].
 pub fn compile_loops(loops: &Loops, target: &DeviceTarget) -> Result<EmittedKernel, XlaError> {
-    emitted(rime_ptx::codegen::loops::emit_with_facts(loops, facts(target)?), &loops.inputs, &loops.outputs)
+    LoopTarget::representative(target)?.loops(loops)
 }
 
 /// Compiles `phases` for `target`, as [`compile_loops`] does loops.
 pub fn compile_phases(phases: &Phases, target: &DeviceTarget) -> Result<EmittedKernel, XlaError> {
-    let [inputs, outputs] = phases.buffers();
-    emitted(rime_ptx::codegen::loops::emit_phases_with_facts(phases, facts(target)?), &inputs, &outputs)
+    LoopTarget::representative(target)?.phases(phases)
 }
 
 /// Compiles `sort` for `target`, as [`compile_loops`] does loops.
 pub fn compile_sort(sort: &Sort, target: &DeviceTarget) -> Result<EmittedKernel, XlaError> {
-    let [inputs, outputs] = sort.buffers().map_err(|why| refused(why.into()))?;
-    emitted(rime_ptx::codegen::loops::emit_sort(sort, &facts(target)?), &inputs, &outputs)
+    LoopTarget::representative(target)?.sort(sort)
 }
 
 /// The passes that leave the first `wanted` elements of a line of `length` in order, or somewhat more, where those at one

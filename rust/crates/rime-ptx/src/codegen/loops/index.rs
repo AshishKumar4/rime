@@ -231,6 +231,22 @@ impl Index {
         Some(own.map_or(0, |(_, by)| *by))
     }
 
+    /// Width of the unit-stride output run after the neighbouring
+    /// dimensions of `dims` that all accesses count together coalesce.
+    /// A batch dimension separated by the reduction is not part of a row.
+    pub fn row_width(&self, dims: &[u64], accesses: &[Self]) -> Option<u64> {
+        let mut varying = (0..dims.len()).rev().filter(|&dim| dims[dim] > 1);
+        let mut inner = varying.next()?;
+        if self.factor(inner) != Some(1) { return None; }
+        let mut width = dims[inner];
+        for outer in varying {
+            if !accesses.iter().all(|at| at.is_one(outer, inner, dims[inner])) { break; }
+            width *= dims[outer];
+            inner = outer;
+        }
+        Some(width)
+    }
+
     /// Whether any atom in it is one that `is`.
     pub(super) fn depends(&self, is: &impl Fn(&Atom) -> bool) -> bool {
         self.terms.iter().any(|(atom, _)| {

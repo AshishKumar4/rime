@@ -206,6 +206,10 @@ impl Recording<'_> {
             let pairs = step.reads.iter().copied().zip(step.writes.iter().copied());
             if !joined {
                 for (from, to) in pairs { self.copy(frame, from, to); }
+            } else if matches!(what.kind, Kind::AllReduce(_)) {
+                let network = self.network();
+                let words = self.place(frame.id, size_of::<u32>() as u64 * group.len() as u64);
+                self.push(frame, placement::word_maximum(step.reads[0], step.writes[0], words, network));
             } else if step.reads.iter().any(|&id| self.bytes(id) != 0) {
                 let network = self.network();
                 let nonempty = pairs.filter(|&(from, _)| self.bytes(from) > 0);

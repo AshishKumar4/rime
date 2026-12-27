@@ -20,6 +20,28 @@ M, N, K = 128, 128, 1024
 BF16 = jnp.bfloat16
 
 
+# A preview runs its own executable on the device calling the host.
+device = jax.devices("rime_cuda")[0]
+paint = jax.jit(lambda image: image * 3 + 1)
+
+
+def preview(image):
+    uploaded = jax.device_put(np.asarray(image), device)
+    return np.asarray(paint(uploaded))
+
+
+@jax.jit
+def with_preview(image):
+    saved = image + 4
+    painted = jax.experimental.io_callback(preview, image, saved)
+    return saved + painted
+
+
+for seed in (1, 2):
+    image = np.arange(16, dtype=np.int32).reshape(4, 4) * seed
+    np.testing.assert_array_equal(np.asarray(with_preview(image)), 4 * (image + 4) + 1)
+
+
 def integers(seed, *shape):
     """Integers that BF16 holds and whose products F32 sums exactly."""
     return np.random.default_rng(seed).integers(-3, 4, shape).astype(BF16)

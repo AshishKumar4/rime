@@ -86,6 +86,17 @@ impl Slot {
         slots[root].argument.as_ref().map(|_| root)
     }
 
+    /// Identity of a logical range before workspace is placed. Two
+    /// fixed tensors may name the same physical interval.
+    pub(crate) fn range(slots: &[Self], id: usize) -> (Option<usize>, (u64, u64)) {
+        let slot = &slots[id];
+        let (root, offset) = slot.within.unwrap_or((id, 0));
+        match &slots[root].tensor {
+            Some(t) => (None, (t.storage().cu_deviceptr() + offset, slot.bytes)),
+            None => (Some(root), (offset, slot.bytes)),
+        }
+    }
+
     fn check_view(&self, offset: u64, dtype: BufferDType) -> Result<(), RuntimeError> {
         if let Some(tensor) = &self.tensor {
             crate::tensor::aligned(tensor.storage().cu_deviceptr() + offset, dtype)?;
@@ -106,6 +117,14 @@ pub(crate) struct Frame {
 }
 
 impl Frame {
+    pub(crate) fn transfers(&self) -> bool {
+        self.nodes.iter().any(|node| match &node.action {
+            Action::Transfer { .. } => true,
+            Action::Loop { body, .. } => body.transfers(),
+            _ => false,
+        })
+    }
+
     fn new() -> Self {
         static MADE: AtomicU64 = AtomicU64::new(0);
         Self {
@@ -197,6 +216,8 @@ pub(crate) struct Piece {
 pub(crate) enum Route {
     /// Each rank writes one equally sized interval of every result.
     Uniform { kind: Kind, bytes: u64 },
+    /// One 32-bit word per rank, followed by a local maximum.
+    Maximum { result: usize, signed: bool },
     /// Each rank supplies table entries for the rows it sends.
     Indexed {
         /// Its updates' offsets in it, their sizes, and their offsets in the buffers they are written into.
@@ -219,6 +240,7 @@ impl Route {
             // Byte counts, distinguished from NCCL's typed element counts
             // even when a group uses both mechanisms on the same stream.
             Self::Uniform { kind, bytes } => (kind, bytes, u32::MAX),
+            Self::Maximum { signed, .. } => (Kind::AllReduce(rime_graph::Reduction::Max), 1, u32::MAX - u32::from(signed)),
         }
     }
 }
@@ -281,6 +303,11 @@ impl Default for Step {
 }
 
 impl Step {
+    /// Whether a replay calls its host, including transfers nested in loops.
+    pub fn has_transfers(&self) -> bool {
+        self.frames.iter().any(Frame::transfers)
+    }
+
     pub fn new() -> Self {
         Self {
             slots: Vec::new(),
@@ -645,10 +672,14 @@ impl Step {
                 return Err(RuntimeError::ArgumentIn("a tensor of a collective"));
             }
             let (element, count) = elements(kind, ranks, contracts[0], contracts[1])?;
-            let in_place = from == to && matches!(kind, Kind::AllReduce(_));
+            let same = Slot::range(&self.slots, from) == Slot::range(&self.slots, to);
+            let in_place = same && matches!(kind, Kind::AllReduce(_));
             // Whether this rank uses them or not, so that all ranks refuse the same.
-            let used = |slot| (exchanged.iter()).any(|pair| pair.from == slot || pair.to == slot);
-            if used(from) || used(to) || (from == to && !in_place) {
+            let used = |slot| {
+                let span = Slot::range(&self.slots, slot);
+                exchanged.iter().any(|pair| [pair.from, pair.to].iter().any(|&prior| Slot::range(&self.slots, prior) == span))
+            };
+            if used(from) || used(to) || (same && !in_place) {
                 let what = "its tensors must all be different, but for an all-reduce's own two";
                 return Err(RuntimeError::Collective(what.into()));
             }
@@ -678,6 +709,29 @@ impl Step {
                 pairs: exchanged,
             },
         );
+        Ok(())
+    }
+
+    /// All-reduce one signed or unsigned decision word by maximum.
+    /// The same two peer rendezvous as a gather separate successive
+    /// rounds. The agreed word can control a device loop even when
+    /// capturing NCCL would put host nodes inside that loop.
+    pub fn word_maximum(&mut self, among: &Communicator, from: Value, to: Value) -> Result<(), RuntimeError> {
+        let (types, slots) = self.operands(&[from, to])?;
+        if types[0] != types[1] || types[0].checked_numel() != Some(1)
+            || !matches!(types[0].dtype, BufferDType::S32 | BufferDType::U32)
+        {
+            return Err(RuntimeError::Collective("a peer maximum requires one 32-bit integer per rank".into()));
+        }
+        self.require_alignment(slots[1], types[1].dtype)?;
+        let network = self.network();
+        let received = self.place(among.ranks().len() as u64 * size_of::<u32>() as u64);
+        let route = Route::Maximum { result: slots[1], signed: types[0].dtype == BufferDType::S32 };
+        let pieces = vec![Piece { operand: slots[0], route, received }];
+        let same = Slot::range(&self.slots, slots[0]) == Slot::range(&self.slots, slots[1]);
+        let input = if same { slots[1] } else { slots[0] };
+        let accesses = rime_graph::placement::word_maximum(input, slots[1], received, network);
+        self.push(accesses, Action::Send { among: Some(among.clone()), pieces });
         Ok(())
     }
 
@@ -715,14 +769,7 @@ impl Step {
         let pairs = pieces.iter().map(|piece| (piece.operand, piece.received));
         let mut accesses = rime_graph::placement::distribution(pairs, self.network());
         if pieces.iter().any(|piece| self.needs_staging(piece.received)) {
-            crate::graph::apart_writes(&accesses, |slot| {
-                let (root, offset) = self.slots[slot].within.unwrap_or((slot, 0));
-                let bytes = self.slots[slot].bytes;
-                match &self.slots[root].tensor {
-                    Some(tensor) => (None, (tensor.storage().cu_deviceptr() + offset, bytes)),
-                    None => (Some(root), (offset, bytes)),
-                }
-            })?;
+            crate::graph::apart_writes(&accesses, |slot| Slot::range(&self.slots, slot))?;
         }
         let mut copies = Vec::new();
         for piece in &mut pieces {
@@ -752,6 +799,19 @@ impl Step {
         } else {
             slot
         }
+    }
+
+    /// Typed consumers of byte views impose their requirement on
+    /// the root allocation, including at every later relocation.
+    fn require_alignment(&mut self, slot: usize, dtype: BufferDType) -> Result<(), RuntimeError> {
+        let (root, at) = self.slots[slot].within.unwrap_or((slot, 0));
+        self.slots[root].check_view(at, dtype)?;
+        if let Some((_, need)) = &mut self.slots[root].argument
+            && need.element_bytes() < dtype.element_bytes()
+        {
+            *need = dtype;
+        }
+        Ok(())
     }
 
     fn deliver(&mut self, from: usize, to: usize) {
@@ -806,13 +866,7 @@ impl Step {
         // consumer loads typed integers, including after a relocation.
         for (&slot, &kind) in slots[2..5].iter().zip(&kinds) {
             let dtype = [BufferDType::U8, BufferDType::U16, BufferDType::U32, BufferDType::U64][(kind & 3) as usize];
-            let (root, at) = self.slots[slot].within.unwrap_or((slot, 0));
-            self.slots[root].check_view(at, dtype)?;
-            if let Some((_, need)) = &mut self.slots[root].argument
-                && need.element_bytes() < dtype.element_bytes()
-            {
-                *need = dtype;
-            }
+            self.require_alignment(slot, dtype)?;
         }
         // The result holds the output where no rows land, and the others write theirs into it.
         let received = self.receiver(slots[5]);
