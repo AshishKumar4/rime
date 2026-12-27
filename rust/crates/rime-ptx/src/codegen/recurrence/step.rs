@@ -24,7 +24,7 @@ use crate::codegen::recurrence::gates::{
 use crate::codegen::recurrence::lanes::emit_inverse_norm;
 use crate::codegen::recurrence::plan::{
     CUDA_MAX_GRID_YZ, RecurrenceKernelKind, RecurrencePlanError, RecurrencePlanRequest, StagedStepSmemLayout,
-    derive_recurrence_plan, derive_staged_step_plan,
+    StepSmemLayout, derive_recurrence_plan, derive_staged_step_plan, derive_step_smem_layout,
 };
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::GateActivation;
@@ -622,9 +622,8 @@ fn emit_recurrence_step_core(
     let dv = req.value_dim;
     let heads = req.num_heads;
     let vec4 = dv.is_multiple_of(4);
-    let q_off: u32 = 128;
-    let k_off: u32 = q_off + dk * 4;
-    let g_off: u32 = k_off + dk * 4;
+    let StepSmemLayout { q_off, k_off, g_off, .. } =
+        derive_step_smem_layout(false, req.decay, req.delta_rule, dk, dv)?;
     let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
 
     let mut body = Vec::with_capacity(320);
@@ -1297,12 +1296,8 @@ pub fn emit_recurrence_bwd_ptx_with_facts(
     let dk = req.key_dim;
     let dv = req.value_dim;
     let heads = req.num_heads;
-    let q_off: u32 = 128; // after 128B warp-reduce scratch
-    let k_off: u32 = q_off + dk * 4;
-    let g_off: u32 = k_off + dk * 4;
-    let do_off: u32 = g_off + if matches!(req.decay, DecayKind::PerKeyDim) { dk * 4 } else { 0 };
-    let v_off: u32 = do_off + dv * 4;
-    let u_off: u32 = v_off + dv * 4;
+    let StepSmemLayout { q_off, k_off, g_off, do_off, v_off, u_off, .. } =
+        derive_step_smem_layout(true, req.decay, req.delta_rule, dk, dv)?;
     let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     let state_elems = dk * dv;
 

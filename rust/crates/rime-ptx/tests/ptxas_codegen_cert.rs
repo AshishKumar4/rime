@@ -84,34 +84,65 @@ struct Report {
     failures: Vec<String>,
 }
 
-/// Certify every kernel family against `ptxas` in parallel.
-#[test]
-fn ptxas_accepts_every_family() {
+/// Certify one kernel family against `ptxas`.
+fn accepted(certify: fn(&Path, Version) -> Report) {
     let Some(ptxas) = resolve_ptxas() else {
         return;
     };
     let version = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas").version;
     require_blackwell_targets_if_enforced(version);
-    let families: [fn(&Path, Version) -> Report; 10] = [
-        certify_reduction,
-        certify_gemm,
-        certify_specialized_gemm,
-        certify_attention,
-        certify_recurrence,
-        certify_rows,
-        certify_stage4_gemm,
-        certify_decode,
-        certify_recurrence_steps,
-        certify_loops,
-    ];
-    let reports: Vec<Report> = std::thread::scope(|scope| {
-        let ptxas = &ptxas;
-        let running = families.map(|certify| scope.spawn(move || certify(ptxas, version)));
-        running.into_iter().map(|family| family.join().expect("a family")).collect()
-    });
-    let failures: Vec<&str> =
-        reports.iter().flat_map(|report| report.failures.iter().map(String::as_str)).collect();
+    let failures = certify(&ptxas, version).failures;
     assert!(failures.is_empty(), "ptxas failures:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn ptxas_accepts_reduction() {
+    accepted(certify_reduction);
+}
+
+#[test]
+fn ptxas_accepts_gemm() {
+    accepted(certify_gemm);
+}
+
+#[test]
+fn ptxas_accepts_specialized_gemm() {
+    accepted(certify_specialized_gemm);
+}
+
+#[test]
+fn ptxas_accepts_attention() {
+    accepted(certify_attention);
+}
+
+#[test]
+fn ptxas_accepts_recurrence() {
+    accepted(certify_recurrence);
+}
+
+#[test]
+fn ptxas_accepts_rows() {
+    accepted(certify_rows);
+}
+
+#[test]
+fn ptxas_accepts_stage4_gemm() {
+    accepted(certify_stage4_gemm);
+}
+
+#[test]
+fn ptxas_accepts_decode() {
+    accepted(certify_decode);
+}
+
+#[test]
+fn ptxas_accepts_recurrence_steps() {
+    accepted(certify_recurrence_steps);
+}
+
+#[test]
+fn ptxas_accepts_loops() {
+    accepted(certify_loops);
 }
 
 fn check_clean_cubin(
@@ -3451,7 +3482,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             }
         }
 
-        // A 256-expert MoE's grouped products at a 35B lab model's widths (hidden 2048, expert width 512): the
+        // A 256-expert MoE's grouped products at 35B-class widths (hidden 2048, expert width 512): the
         // gate and up halves under SwiGLU with rows gathered by their routes, the down projection, and each
         // matrix's gradient, in BF16 and in MXFP8, each planned once as Rime plans it and spilling nothing.
         let moe = GemmPlanRequest { kind: GemmKernelKind::GroupedGmm, groups: 256, m: 65_536, ..base_req };
