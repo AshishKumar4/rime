@@ -309,48 +309,59 @@ mod tests {
         out
     }
 
+    fn tensor(dtype: Dtype, dims: &[u64], laid: bool) -> TensorDesc {
+        TensorDesc {
+            dtype,
+            dims: dims.to_vec(),
+            minor_to_major: if laid { (0..dims.len() as u32).rev().collect() } else { Vec::new() },
+        }
+    }
+
+    fn call_plan(req: &RegionPlanRequest) -> RegionPlanResponse {
+        let req_bytes = req.encode().unwrap();
+        let mut out_plan = RimeXlaBuf::empty();
+        let mut out_err = RimeXlaBuf::empty();
+        // SAFETY: Valid input slice and writable output buffers.
+        let status = unsafe {
+            rime_xla_plan_region(req_bytes.as_ptr(), req_bytes.len(), &mut out_plan, &mut out_err)
+        };
+        assert_eq!(status, RimeXlaStatus::Ok as i32);
+        assert!(take_buf_bytes(out_err).is_empty());
+        RegionPlanResponse::decode(&take_buf_bytes(out_plan)).unwrap()
+    }
+
+    fn call_compile(req: &CompileKernelRequest) -> CompileKernelResponse {
+        let creq_bytes = req.encode().unwrap();
+        let mut out_kernel = RimeXlaBuf::empty();
+        let mut cerr = RimeXlaBuf::empty();
+        // SAFETY: Valid input slice and writable output buffers.
+        let cstatus = unsafe {
+            rime_xla_compile_kernel(creq_bytes.as_ptr(), creq_bytes.len(), &mut out_kernel, &mut cerr)
+        };
+        assert_eq!(cstatus, RimeXlaStatus::Ok as i32);
+        assert!(take_buf_bytes(cerr).is_empty());
+        CompileKernelResponse::decode(&take_buf_bytes(out_kernel)).unwrap()
+    }
+
     #[test]
     fn c_api_end_to_end_plan_layout_folding_and_compile_roundtrip() {
         assert_eq!(rime_xla_abi_version(), RIME_XLA_ABI_VERSION);
 
         // 1. Plan & compile `rime.swiglu` over C ABI (exercises all unsafe FFI framing, buffer
         //    allocation/freeing, and digest deduplication cleanly under Miri).
-        let plan_req = RegionPlanRequest {
+        let plan_resp = call_plan(&RegionPlanRequest {
             composite_name: COMPOSITE_SWIGLU.into(),
             composite_version: 1,
             target: b300_target(),
-            operands: vec![TensorDesc {
-                dtype: Dtype::Bf16,
-                dims: vec![64, 256],
-                minor_to_major: Vec::new(),
-            }],
-            results: vec![TensorDesc {
-                dtype: Dtype::Bf16,
-                dims: vec![64, 128],
-                minor_to_major: Vec::new(),
-            }],
+            operands: vec![tensor(Dtype::Bf16, &[64, 256], false)],
+            results: vec![tensor(Dtype::Bf16, &[64, 128], false)],
             attrs: vec![
                 ("layout".into(), AttrValue::Str("packed".into())),
                 ("backward".into(), AttrValue::Bool(false)),
                 ("threads_per_block".into(), AttrValue::I64(128)),
             ],
             has_inplace_accumulator: false,
-        };
-        let req_bytes = plan_req.encode().unwrap();
-        let mut out_plan = RimeXlaBuf::empty();
-        let mut out_err = RimeXlaBuf::empty();
-        // SAFETY: Valid input slice and writable output buffers.
-        let status = unsafe {
-            rime_xla_plan_region(
-                req_bytes.as_ptr(),
-                req_bytes.len(),
-                &mut out_plan,
-                &mut out_err,
-            )
-        };
-        assert_eq!(status, RimeXlaStatus::Ok as i32);
-        assert!(take_buf_bytes(out_err).is_empty());
-        let plan_resp = RegionPlanResponse::decode(&take_buf_bytes(out_plan)).unwrap();
+        });
         assert_eq!(plan_resp.custom_call_target, RIME_XLA_CUSTOM_CALL_TARGET);
         assert_eq!(plan_resp.operand_layouts, vec![vec![1, 0]]);
         assert_eq!(plan_resp.result_layouts, vec![vec![1, 0]]);
@@ -359,35 +370,13 @@ mod tests {
         let compile_req = CompileKernelRequest {
             backend_config: plan_resp.backend_config.clone(),
             target: b300_target(),
-            operands: vec![TensorDesc {
-                dtype: Dtype::Bf16,
-                dims: vec![64, 256],
-                minor_to_major: vec![1, 0],
-            }],
-            results: vec![TensorDesc {
-                dtype: Dtype::Bf16,
-                dims: vec![64, 128],
-                minor_to_major: vec![1, 0],
-            }],
+            operands: vec![tensor(Dtype::Bf16, &[64, 256], true)],
+            results: vec![tensor(Dtype::Bf16, &[64, 128], true)],
             output_aliases: Vec::new(),
             ptxas_path: None,
             scratch_dir: None,
         };
-        let creq_bytes = compile_req.encode().unwrap();
-        let mut out_kernel = RimeXlaBuf::empty();
-        let mut cerr = RimeXlaBuf::empty();
-        // SAFETY: Valid input slice and writable output buffers.
-        let cstatus = unsafe {
-            rime_xla_compile_kernel(
-                creq_bytes.as_ptr(),
-                creq_bytes.len(),
-                &mut out_kernel,
-                &mut cerr,
-            )
-        };
-        assert_eq!(cstatus, RimeXlaStatus::Ok as i32);
-        assert!(take_buf_bytes(cerr).is_empty());
-        let kresp = CompileKernelResponse::decode(&take_buf_bytes(out_kernel)).unwrap();
+        let kresp = call_compile(&compile_req);
         assert_eq!(kresp.launches.len(), 1);
         let launch = &kresp.launches[0];
         assert!(launch.entry_symbol.starts_with("rime_rows_swiglu_"));
@@ -399,6 +388,7 @@ mod tests {
 
         // 2. Recompiling an algebraically identical call yields identical entry_symbol & digest
         //    (proving GpuExecutableProto::thunk_payloads deduplicates identical sites to 1 copy).
+        let creq_bytes = compile_req.encode().unwrap();
         let mut out_kernel2 = RimeXlaBuf::empty();
         // SAFETY: Valid input slice and writable output buffer.
         let cstatus2 = unsafe {
@@ -422,53 +412,18 @@ mod tests {
         use crate::wire::{KernelArgBinding, OutputAlias};
 
         // In-place Stage 4 BF16 GEMM (`C = C_in + A @ B`) over C ABI.
-        let plan_req = RegionPlanRequest {
+        let plan_resp = call_plan(&RegionPlanRequest {
             composite_name: COMPOSITE_STAGE4_GEMM.into(),
             composite_version: 1,
             target: b300_target(),
-            operands: vec![
-                TensorDesc {
-                    dtype: Dtype::Bf16,
-                    dims: vec![128, 128],
-                    minor_to_major: Vec::new(),
-                },
-                TensorDesc {
-                    dtype: Dtype::Bf16,
-                    dims: vec![128, 128],
-                    minor_to_major: Vec::new(),
-                },
-                TensorDesc {
-                    dtype: Dtype::Bf16,
-                    dims: vec![128, 128],
-                    minor_to_major: Vec::new(),
-                },
-            ],
-            results: vec![TensorDesc {
-                dtype: Dtype::Bf16,
-                dims: vec![128, 128],
-                minor_to_major: Vec::new(),
-            }],
+            operands: vec![tensor(Dtype::Bf16, &[128, 128], false); 3],
+            results: vec![tensor(Dtype::Bf16, &[128, 128], false)],
             attrs: vec![
                 ("accumulate".into(), AttrValue::Bool(true)),
                 ("b_layout".into(), AttrValue::Str("kn".into())),
             ],
             has_inplace_accumulator: true,
-        };
-        let req_bytes = plan_req.encode().unwrap();
-        let mut out_plan = RimeXlaBuf::empty();
-        let mut out_err = RimeXlaBuf::empty();
-        // SAFETY: Valid input slice and writable output buffers.
-        let status = unsafe {
-            rime_xla_plan_region(
-                req_bytes.as_ptr(),
-                req_bytes.len(),
-                &mut out_plan,
-                &mut out_err,
-            )
-        };
-        assert_eq!(status, RimeXlaStatus::Ok as i32);
-        assert!(take_buf_bytes(out_err).is_empty());
-        let plan_resp = RegionPlanResponse::decode(&take_buf_bytes(out_plan)).unwrap();
+        });
         assert_eq!(
             plan_resp.output_aliases,
             vec![OutputAlias {
@@ -477,53 +432,18 @@ mod tests {
             }]
         );
 
-        let compile_req = CompileKernelRequest {
+        let kresp = call_compile(&CompileKernelRequest {
             backend_config: plan_resp.backend_config.clone(),
             target: b300_target(),
-            operands: vec![
-                TensorDesc {
-                    dtype: Dtype::Bf16,
-                    dims: vec![128, 128],
-                    minor_to_major: vec![1, 0],
-                },
-                TensorDesc {
-                    dtype: Dtype::Bf16,
-                    dims: vec![128, 128],
-                    minor_to_major: vec![1, 0],
-                },
-                TensorDesc {
-                    dtype: Dtype::Bf16,
-                    dims: vec![128, 128],
-                    minor_to_major: vec![1, 0],
-                },
-            ],
-            results: vec![TensorDesc {
-                dtype: Dtype::Bf16,
-                dims: vec![128, 128],
-                minor_to_major: vec![1, 0],
-            }],
+            operands: vec![tensor(Dtype::Bf16, &[128, 128], true); 3],
+            results: vec![tensor(Dtype::Bf16, &[128, 128], true)],
             output_aliases: vec![OutputAlias {
                 result_index: 0,
                 operand_index: 2,
             }],
             ptxas_path: None,
             scratch_dir: None,
-        };
-        let creq_bytes = compile_req.encode().unwrap();
-        let mut out_kernel = RimeXlaBuf::empty();
-        let mut cerr = RimeXlaBuf::empty();
-        // SAFETY: Valid input slice and writable output buffers.
-        let cstatus = unsafe {
-            rime_xla_compile_kernel(
-                creq_bytes.as_ptr(),
-                creq_bytes.len(),
-                &mut out_kernel,
-                &mut cerr,
-            )
-        };
-        assert_eq!(cstatus, RimeXlaStatus::Ok as i32);
-        assert!(take_buf_bytes(cerr).is_empty());
-        let kresp = CompileKernelResponse::decode(&take_buf_bytes(out_kernel)).unwrap();
+        });
         assert_eq!(kresp.launches.len(), 1);
         let launch = &kresp.launches[0];
         assert!(launch.entry_symbol.starts_with("rime_gemm_s4_"));
