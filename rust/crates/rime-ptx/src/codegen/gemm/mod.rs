@@ -1941,7 +1941,7 @@ mod tests {
                 if hook_a { 1 } else { 0 },
                 "{target_sm:?} hook_a={hook_a}"
             );
-            let plan = super::plan::derive_gemm_plan_with_reads(req, facts, hooks.reads()).unwrap();
+            let plan = super::plan::derive_gemm_plan_for_b(req, facts, false, hooks.reads()).unwrap();
 
             let (dy, x) = (draw_bf16(m_tok * n_dim, 1), draw_bf16(m_tok * k_dim, 2));
             let inv_vals: Vec<f32> = (0..m_tok).map(|t| 0.5 + 0.01 * (t % 17) as f32).collect();

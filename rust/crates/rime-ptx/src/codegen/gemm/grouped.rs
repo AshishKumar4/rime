@@ -5450,7 +5450,7 @@ fn plan_grouped_tgmm_internal(
         };
         // MN-major rows that start whole 16-byte pieces apart, as TMA loads them and the threads copy them a piece at a
         // time, are stated so (`TgmmLoads::MnMajor`).
-        let columns = |width: u32, read: Option<&super::hooked::Read<'_>>| match (loads, req.dtype.checked_tile_bytes(1)) {
+        let columns = |width: u32, read: Option<super::hooked::Read<'_>>| match (loads, req.dtype.checked_tile_bytes(1)) {
             (TgmmLoads::MnMajor { .. }, Some(bytes))
                 if read.is_none() && gemm_row_stride_tma_aligned(req.dtype, width) =>
             {
