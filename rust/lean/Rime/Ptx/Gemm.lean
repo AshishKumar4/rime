@@ -3716,7 +3716,6 @@ private theorem hopper_select_raw_tile_spec (req : codegen.gemm.plan.GemmPlanReq
   apply WP.spec_bind (Pₘ := fun (_ : codegen.gemm.plan.GemmKernelKind × Bool) => True)
   · cases req.kind <;> simp only [WP.spec_ok]
   rintro ⟨gkk, b⟩ _
-  dsimp only
   apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
   · cases b <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
   intro eff_n _
