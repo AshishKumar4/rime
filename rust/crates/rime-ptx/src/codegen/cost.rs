@@ -959,12 +959,33 @@ fn attention_work_with_grid(
             * heads
         + if handed > 0.0 { (1.0 + handed) * walked * block_q * block_kv * element * heads } else { 0.0 };
     work.kernels = 1.0;
-    let steps = longest * consumers;
-    let waited = Chain {
-        products: 2.0 * split_mult * steps,
-        columns: steps * (block_kv + part),
-        barriers: steps,
-        ..Chain::default()
+    // Consumer warpgroups run in parallel (ping-ponging on the same SM), so each consumer's critical-path chain
+    // executes `longest` iterations. On Hopper's overlapped pipeline (`stages >= 3` or `values_ring` at `stages >= 2`),
+    // `PV_{t-1}` overlaps behind `QK_t` and softmax (leaving one serial `QK` wait per tile plus the tail `PV`),
+    // whereas unoverlapped (`stages == 1`) drains `QK` and `PV` serially on every tile.
+    let local_dv_u32 = if shares { 0 } else { value_part(false, plan.value_dim) };
+    let values_ring = crate::codegen::attention::hopper_values_ring(
+        plan.family,
+        local_dv_u32,
+        req.staged_key_bytes,
+        plan.stages,
+    );
+    let hopper_overlapped = plan.family == NvidiaIsaFamily::HopperWgmmaTma
+        && (plan.stages >= 3 || (values_ring && plan.stages >= 2));
+    let waited = if hopper_overlapped && longest >= 1.0 {
+        Chain {
+            products: split_mult * (longest + 1.0),
+            columns: longest * block_kv + part,
+            barriers: longest,
+            ..Chain::default()
+        }
+    } else {
+        Chain {
+            products: 2.0 * split_mult * longest,
+            columns: longest * (block_kv + part),
+            barriers: if plan.family == NvidiaIsaFamily::HopperWgmmaTma { 2.0 * longest } else { longest },
+            ..Chain::default()
+        }
     };
     // A ring has no more loads on their way than the walk makes, and with one stage waits for each in turn (`gemm_chain`).
     let ring = tiles.iter().copied().max().unwrap_or(0).min(u64::from(plan.stages));
@@ -1117,7 +1138,7 @@ fn backward_attention_work_with_grid(
     let mut work = products_of(req.dtype, 2.0 * split_mult * base_macs)?;
     let split_ops = if split_mult > 1.0 {
         // `mma.sync` repeats A-operand splitting per nonempty `WarpGrid` column group (`min(grid.cols, N / 8)`).
-        let grid_cols = ((plan.threads_per_block / 32) / (plan.block_q / 16).max(1)).max(1);
+        let grid_cols = crate::codegen::attention::WarpGrid::of(plan.block_q.max(16), plan.threads_per_block).cols.max(1);
         let cg = |n: u32| f64::from(grid_cols.min((n / 8).max(1)));
         let a_elems = block_q * (split_ctas * head_cols + value_cols) * cg(plan.block_kv)
             + if makes.key_grads {
@@ -4134,11 +4155,9 @@ mod tests {
             attention_launch_geometry_with_grid(&wide_h100, &wide_plan, (1, 1), both_surf, &sm90).unwrap();
         assert!(w_both.flops > w_bare.flops && w_both.operations > w_bare.operations);
         assert_eq!(w_both.exponentials, 2.0 * w_bare.exponentials);
-        // Hopper `two_walk_wide` holds K+V in SMEM across both walks and repeats only the Q+dO ring loads.
-        let kv_held_bytes = f64::from(wide_h100.seq_kv) * f64::from(wide_h100.head_dim + wide_h100.value_dim) * 2.0
-            * f64::from(wide_h100.batch * wide_h100.num_kv_heads);
-        let q_ring_bytes = w_both.l2_bytes - w_bare.l2_bytes;
-        assert!(q_ring_bytes > 0.0 && q_ring_bytes < w_bare.l2_bytes - kv_held_bytes + 1.0);
+        // Hopper `two_walk_wide` holds K+V in SMEM across both walks and repeats only the Q+dO ring loads:
+        // 528 causal tiles × 32 heads × 64 rows × (256 + 256) BF16 cols × 2 B = 1,107,296,256 B (zero extra held KV).
+        assert_eq!(w_both.l2_bytes - w_bare.l2_bytes, 1_107_296_256.0);
         assert_eq!(w_both.chains[0].barriers, 2.0 * w_bare.chains[0].barriers);
         let target_sm90 = priced_target(&sm90).unwrap();
         let a_bare = launch_seconds(&w_bare, g_bare.0, &target_sm90, g_bare.1, f64::from(g_bare.2) / 32.0, None);
@@ -4218,6 +4237,44 @@ mod tests {
             let a_hi = launch_seconds(&w_hi, g_hi.0, &target_sm80, g_hi.1, f64::from(g_hi.2) / 32.0, None);
             assert!(a_hi > a_tf, "{tag}: split_products analytic time must exceed default TF32 ({a_hi} vs {a_tf})");
         }
+
+        // Hopper `D=256` forward overlapped schedules (`64x64 st=3` and `128x64 st=2` `values_ring` ping-pong)
+        // execute consumer warpgroups in parallel and overlap `PV` behind `QK`+softmax, giving strictly shorter
+        // serial chain columns and pipelined ring copies vs unoverlapped `64x128 st=1`.
+        let h100_d256_fwd = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillForward,
+            dtype: MmaDType::Bf16,
+            mask: AttentionMask::Causal,
+            batch: 2,
+            seq_q: 1024,
+            seq_kv: 1024,
+            head_dim: 256,
+            value_dim: 256,
+            num_q_heads: 8,
+            num_kv_heads: 2,
+            ..base
+        };
+        let p_st1 = derive_attention_plan(
+            AttentionPlanRequest { requested_block_q: 64, requested_block_kv: 128, requested_stages: 1, ..h100_d256_fwd },
+            sm90,
+        )
+        .unwrap();
+        let p_st3 = derive_attention_plan(
+            AttentionPlanRequest { requested_block_q: 64, requested_block_kv: 64, requested_stages: 3, ..h100_d256_fwd },
+            sm90,
+        )
+        .unwrap();
+        let p_pp2 = derive_attention_plan(
+            AttentionPlanRequest { requested_block_q: 128, requested_block_kv: 64, requested_stages: 2, ..h100_d256_fwd },
+            sm90,
+        )
+        .unwrap();
+        let (w_st1, _) = attention_launch_geometry_with_grid(&h100_d256_fwd, &p_st1, (1, 1), bare_surf, &sm90).unwrap();
+        let (w_st3, _) = attention_launch_geometry_with_grid(&h100_d256_fwd, &p_st3, (1, 1), bare_surf, &sm90).unwrap();
+        let (w_pp2, _) = attention_launch_geometry_with_grid(&h100_d256_fwd, &p_pp2, (1, 1), bare_surf, &sm90).unwrap();
+        assert!(w_st1.chains[0].whole_copies > 0.0 && w_st3.chains[0].copies > 0.0 && w_pp2.chains[0].copies > 0.0);
+        assert!(w_st3.chains[0].columns < w_st1.chains[0].columns);
+        assert_eq!(w_pp2.chains[0].barriers, w_st3.chains[0].barriers);
 
         // Blackwell backward ranks 128x128 / 128x64 / 64x128 tiles.
         let b200_bwd = AttentionPlanRequest { kind: AttentionScheduleKind::PrefillBackward, ..base };

@@ -86,6 +86,9 @@ pub struct ChunkRecurrenceBwdSpec {
     /// reads it wider than the tokens (an epilogue's sum, the earlier shards' states a sequence split adds) and
     /// rounds it once; false, in the tokens' dtype. Every other launch reads the tokens alone.
     pub wide: bool,
+    /// Only a readout with no adjoint consumer can store entering states in
+    /// the tokens' dtype. The running state and slot transfers stay fp32.
+    pub token_tape: bool,
     /// Whether the output's launch weighs each token's own write (`F32 [Hv, Dk]` after the decays, `p_own`;
     /// RWKV6's bonus `u`): its scores' diagonal `S[i, i] = sum_d Q[i, d] own[d] K[i, d]`, undecayed, the place a
     /// readout before the update leaves empty, so `o_i = q_i^T S_{i-1} + (q_i^T diag(own) k_i) v_i`; none
@@ -269,6 +272,21 @@ impl ChunkRecurrenceBwdSpec {
     /// The keys' heads (`requested_key_heads`, else the value heads').
     pub const fn key_heads(&self) -> u32 {
         if self.requested_key_heads == 0 { self.req.num_heads } else { self.requested_key_heads }
+    }
+
+    /// Storage between the state producer and the consumer of the tape.
+    pub(super) const fn tape_dtype(&self) -> ReductionIoDType {
+        if self.token_tape { self.io_dtype } else { ReductionIoDType::F32 }
+    }
+
+    /// A stage accepts exactly the options it implements. In particular a
+    /// backward walk must never interpret a rounded state as its fp32 tape.
+    pub const fn options_taken(&self) -> bool {
+        self.reads_taken() && self.gated_taken() && self.slots_taken() && self.readout_taken()
+            && self.own_taken()
+            && (!self.wide || matches!(self.req.kind, RecurrenceKernelKind::ChunkOutput))
+            && (!self.token_tape || matches!(self.req.kind,
+                RecurrenceKernelKind::ChunkState | RecurrenceKernelKind::ChunkOutput))
     }
 
     /// Whether the launch takes the reads `spec` asks of it (`reads`): the WY launch and its backward alone
@@ -1416,7 +1434,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     if !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdDqDh) {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
-    if !spec.reads_taken() || !spec.gated_taken() || !spec.slots_taken() || !spec.readout_taken() || !spec.own_taken() {
+    if !spec.options_taken() {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {
@@ -1740,7 +1758,7 @@ pub fn emit_scaled_query_adjoint(
         body.push(format!("mov.f32 {b}, 0f00000000;"));
         if req.has_state_out {
             body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
-            emit_block_element(body, "%rd_dhf_h", dv);
+            emit_block_element(body, "%rd_dhf_h", dv, 4);
             body.push(format!("@%p_in ld.global.v2.f32 {{{a}, {b}}}, [%rd_ptr];"));
         }
     });
@@ -1859,7 +1877,7 @@ pub fn emit_scaled_query_adjoint(
             body.push("@%p_in bra L_PRESENT;".into());
             body.push("mov.f32 %f_tmp, 0f00000000;".into());
             emit_each_quad(body, dk, bv, threads, "EMPTY_CHUNK", |body| {
-                emit_block_element(body, "%rd_dhc_c", dv);
+                emit_block_element(body, "%rd_dhc_c", dv, 4);
                 body.push("st.global.v4.f32 [%rd_ptr], {%f_tmp, %f_tmp, %f_tmp, %f_tmp};".into());
             });
             body.push("bra L_CHUNK_SKIP;".into());
@@ -1895,7 +1913,7 @@ pub fn emit_scaled_query_adjoint(
 
         carry.pairs(body, "SAVE_DH", Access::Read, |body, a, b| {
             body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
-            emit_block_element(body, "%rd_dhc_c", dv);
+            emit_block_element(body, "%rd_dhc_c", dv, 4);
             body.push(format!("@%p_in st.global.v2.f32 [%rd_ptr], {{{a}, {b}}};"));
             body.push(format!("{pack_op} %r_pk0, {b}, {a};"));
             body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
@@ -2206,7 +2224,7 @@ pub fn emit_scaled_query_adjoint(
     if !forked {
         carry.pairs(&mut body, "ST_DH0", Access::Read, |body, a, b| {
             body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
-            emit_block_element(body, "%rd_dh0_h", dv);
+            emit_block_element(body, "%rd_dh0_h", dv, 4);
             body.push(format!("@%p_in st.global.v2.f32 [%rd_ptr], {{{a}, {b}}};"));
         });
     }
@@ -2341,7 +2359,7 @@ fn plan_chunk_bwd_wy_key_internal(
     if !matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdWyKey) {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
-    if !spec.reads_taken() || !spec.gated_taken() || !spec.slots_taken() || !spec.readout_taken() || !spec.own_taken() {
+    if !spec.options_taken() {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
     if spec.io_dtype.to_mma_dtype() != spec.req.dtype {

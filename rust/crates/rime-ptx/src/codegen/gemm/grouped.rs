@@ -3546,7 +3546,7 @@ pub fn plan_grouped_gmm_called(
         if call.scatter { "_sct" } else { "" }
     );
     let kernel_name = format!(
-        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
+        "rime_gmm_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
         req.dtype.ptx_elem(),
         req.output_dtype.tag(),
         req.epilogue.tag(),
@@ -3558,6 +3558,7 @@ pub fn plan_grouped_gmm_called(
         if spec.b_parts == 2 { "_p2" } else { "" },
         if spec.round_pre_act { "_rpa" } else { "" },
         sc_tag,
+        if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
         hook_tag,
         plan.tile_m,
