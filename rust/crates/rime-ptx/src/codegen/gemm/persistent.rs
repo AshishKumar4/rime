@@ -2055,9 +2055,10 @@ fn build_stage4_hopper_wgmma(
             &[
                 "%p_t0", "%p_rel", "%p_wg0", "%p_cwg1", "%p_prod", "%p_tdone", "%p_kdone", "%p_kempty", "%p_wait", "%p_held",
                 "%p_wrap", "%p_owner", "%p_m_ok", "%p_r0_ok", "%p_r1_ok", "%p_col_ok",
-                "%p_store", "%p_ps0", "%p_sig_zero", "%p_qfin", "%p_qgt8", "%p_qpos", "%p_z",
+                "%p_store", "%p_ps0", "%p_sig_zero", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos", "%p_z",
             ],
         ),
+        PtxRegDecl::named(PtxType::B8, &["%b8_qp"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::B32, &["%b_qsi", "%b_qso", "%b_qf16x2", "%b_stm0", "%b_stm1", "%b_stm2", "%b_stm3"]),
@@ -2094,7 +2095,8 @@ fn build_stage4_hopper_wgmma(
             PtxType::F32,
             &[
                 "%f_ab_ts", "%f_ep_tmp", "%f_ep_tmp2", "%f_sig_tmp", "%f_one_m_sig", "%f_rs0",
-                "%f_rs1", "%f_cs", "%f_qinv", "%f_qsc", "%f_hk_x2", "%f_hk_t0", "%f_hk_t1",
+                "%f_rs1", "%f_cs", "%f_qinv", "%f_qsc", "%f_qenc", "%f_qheld", "%f_qheld6",
+                "%f_qdec", "%f_qden", "%f_qodd", "%f_hk_x2", "%f_hk_t0", "%f_hk_t1",
                 "%f_hk_sig",
             ],
         ),
