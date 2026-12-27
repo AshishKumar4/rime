@@ -53,9 +53,10 @@ pub use conv1d::{
 };
 pub use plan::{
     CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, ChunkBwdSmemLayout, ChunkedRecurrenceConfig,
-    ChunkedRecurrenceResources,
+    ChunkedRecurrenceResources, ChunkedSmemLayout, StepSmemLayout,
     RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError, RecurrencePlanRequest,
-    compute_step_smem, derive_chunk_bwd_smem_layout, derive_chunked_recurrence_resources,
+    chunk_values_tile, derive_chunk_bwd_smem_layout, derive_chunked_recurrence_resources,
+    derive_chunked_smem_layout, derive_step_smem_layout,
     derive_chunked_swizzle, derive_chunked_v_swizzle, derive_recurrence_plan, tma_outer_box_dim,
     tma_row_swizzle_ok, validate_chunked_recurrence_tiles, validate_conv1d_spec,
 };
@@ -77,7 +78,7 @@ use crate::codegen::prefetch::{Copies, StepRing, emit_shared_ring, with_ring_reg
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, SwizzleMode, align_up, emit_smem_desc_addr,
+    PtxRegDecl, PtxType, SwizzleMode, emit_smem_desc_addr,
     emit_tcgen05_local_row_map, encode_smem_matrix_desc, encode_tcgen05_idesc_major,
     encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
@@ -293,6 +294,20 @@ impl RecurrenceCodegenSpec {
         derive_chunked_v_swizzle(family, self.dtype, self.value_block, self.swizzle)
     }
 
+    /// The tile configuration `derive_chunked_recurrence_resources` and `derive_chunked_smem_layout` plan on `family`.
+    fn config(&self, family: NvidiaIsaFamily) -> ChunkedRecurrenceConfig {
+        ChunkedRecurrenceConfig {
+            family,
+            stage: self.stage,
+            decay: self.decay,
+            dtype: self.dtype,
+            chunk_size: self.chunk_size,
+            key_dim: self.key_dim,
+            value_block: self.value_block,
+            stages: self.stages,
+        }
+    }
+
     /// Derives exact SMEM, TMEM, and thread budgets from `(target_sm, stage, chunk_size, key_dim, value_block)`
     /// via the shared Aeneas-verified `plan::derive_chunked_recurrence_resources` single source of truth.
     pub fn to_isa_request(&self) -> Result<(IsaRequest, u32, u32, u32, bool), IsaLegalityError> {
@@ -320,17 +335,7 @@ impl RecurrenceCodegenSpec {
                 self.v_swizzle(family),
             )?;
         }
-        let cfg = ChunkedRecurrenceConfig {
-            family,
-            stage: self.stage,
-            decay: self.decay,
-            dtype: self.dtype,
-            chunk_size: self.chunk_size,
-            key_dim: self.key_dim,
-            value_block: self.value_block,
-            stages: self.stages,
-        };
-        let res = derive_chunked_recurrence_resources(cfg).map_err(|err| match err {
+        let res = derive_chunked_recurrence_resources(self.config(family)).map_err(|err| match err {
             RecurrencePlanError::UnsupportedDTypeOnTarget => {
                 IsaLegalityError::UnsupportedDTypeForTarget
             }
@@ -432,19 +437,20 @@ pub fn emit_recurrence_ptx_with_facts(
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     let planned = plan_recurrence_with_facts(spec, facts)?;
+    let smem = derive_chunked_smem_layout(spec.config(planned.isa_plan.family))?;
 
     let mut kernel = match planned.isa_plan.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            build_blackwell_tcgen05_rec_kernel(spec, planned.tmem_columns, planned.threads_per_block)
+            build_blackwell_tcgen05_rec_kernel(spec, &smem, planned.tmem_columns, planned.threads_per_block)
         }
         NvidiaIsaFamily::HopperWgmmaTma => {
-            build_hopper_wgmma_rec_kernel(spec, planned.threads_per_block)
+            build_hopper_wgmma_rec_kernel(spec, &smem, planned.threads_per_block)
         }
         NvidiaIsaFamily::BlackwellConsumerMmaTma => {
-            build_mma_sync_rec_kernel(spec, planned.threads_per_block, true)
+            build_mma_sync_rec_kernel(spec, &smem, planned.threads_per_block, true)
         }
         NvidiaIsaFamily::AmpereAdaMmaSync => {
-            build_mma_sync_rec_kernel(spec, planned.threads_per_block, false)
+            build_mma_sync_rec_kernel(spec, &smem, planned.threads_per_block, false)
         }
     };
 
@@ -1239,28 +1245,15 @@ fn emit_rec_ring_advance(body: &mut Vec<String>, stages: u32, tag: &str) {
     }
 }
 
-/// Rows and columns of the second tile a chunk loads beside its `[chunk_size, key_dim]` keys, if its stage
-/// has one.
-fn chunk_values_tile(spec: &RecurrenceCodegenSpec) -> Option<(u32, u32)> {
-    match spec.stage {
-        RecurrenceStage::IntraChunkSolve => None,
-        RecurrenceStage::InterChunkState => Some((spec.chunk_size, spec.value_block)),
-        RecurrenceStage::ChunkOutput => Some((spec.key_dim, spec.value_block)),
-    }
-}
-
 /// Loads chunk number `chunk` into stage `%r_sbase` with TMA from thread 0, completing `%r_bar`.
 fn emit_chunk_tma(
     body: &mut Vec<String>,
     spec: &RecurrenceCodegenSpec,
+    smem: &ChunkedSmemLayout,
     family: NvidiaIsaFamily,
     chunk: &str,
 ) {
-    let tile_bytes = |rows: u32, cols: u32| spec.dtype.checked_tile_bytes(rows * cols).unwrap_or(0);
-    let keys = tile_bytes(spec.chunk_size, spec.key_dim);
-    let values = chunk_values_tile(spec);
-    let bytes = keys + values.map_or(0, |(rows, cols)| tile_bytes(rows, cols));
-    body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], {bytes};"));
+    body.push(format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], {};", smem.stage_bytes));
     body.push(format!("mul.lo.u32 %r_load_row, {chunk}, {};", spec.chunk_size));
     emit_tma_tile_atoms(
         body,
@@ -1273,8 +1266,9 @@ fn emit_chunk_tma(
         TileRows::Heads { row: "%r_load_row", bh: "%r_bh" },
         "%r_bar",
     );
+    let values = chunk_values_tile(spec.stage, spec.chunk_size, spec.key_dim, spec.value_block);
     if let Some((rows, cols)) = values {
-        body.push(format!("add.u32 %r_load_v, %r_sbase, {keys};"));
+        body.push(format!("add.u32 %r_load_v, %r_sbase, {};", smem.values_off));
         body.push(format!("mul.lo.u32 %r_load_row, {chunk}, {rows};"));
         emit_tma_tile_atoms(
             body,
@@ -1315,39 +1309,16 @@ fn with_chunk_ring(mut registers: Vec<PtxRegDecl>) -> Vec<PtxRegDecl> {
 /// Blackwell Datacenter (`sm_100a`/`sm_103a`) full-tile `tcgen05` + TMEM + TMA recurrence kernel.
 fn build_blackwell_tcgen05_rec_kernel(
     spec: &RecurrenceCodegenSpec,
+    smem: &ChunkedSmemLayout,
     tmem_columns: u32,
     threads_per_block: u32,
 ) -> PtxKernel {
-    let k_tile_bytes = spec
-        .dtype
-        .checked_tile_bytes(spec.chunk_size * spec.key_dim)
-        .unwrap_or(0);
     let b_rows = match spec.stage {
         RecurrenceStage::IntraChunkSolve | RecurrenceStage::InterChunkState => spec.chunk_size,
         RecurrenceStage::ChunkOutput => spec.key_dim,
     };
-    let b_cols = match spec.stage {
-        RecurrenceStage::IntraChunkSolve => spec.key_dim,
-        RecurrenceStage::InterChunkState | RecurrenceStage::ChunkOutput => spec.value_block,
-    };
-    let b_tile_bytes = spec
-        .dtype
-        .checked_tile_bytes(b_rows * b_cols)
-        .unwrap_or(0);
     let loads_b = !matches!(spec.stage, RecurrenceStage::IntraChunkSolve);
     let direct_pkd = uses_direct_pkd_intra_gram(spec);
-    let stage_bytes = if loads_b {
-        k_tile_bytes + b_tile_bytes
-    } else {
-        k_tile_bytes
-    };
-    let stage_stride = align_up(stage_bytes, 1024);
-    let header_bytes = align_up(spec.stages * 16 + 80, 1024);
-    let smem_tri_off = header_bytes + stage_stride * spec.stages;
-    let smem_g_off = smem_tri_off + align_up(spec.chunk_size * spec.chunk_size * 4, 1024);
-    let mma_bar_off = spec.stages * 8;
-    let tmem_slot_off = align_up(mma_bar_off + 16, 64);
-
     let tc_kind = spec.dtype.tcgen05_kind();
     let tc_k = spec.dtype.tcgen05_k();
     let (mma_m, mma_n, mma_k, a_mn_major, b_mn_major) = match spec.stage {
@@ -1421,17 +1392,17 @@ fn build_blackwell_tcgen05_rec_kernel(
         ]);
     } else {
         body.extend([
-            format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {mma_bar_off}], 1;"),
+            format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], 1;", smem.release_off),
             "setp.lt.u32 %p_alloc, %r_tid, 32;".into(),
             "@!%p_alloc bra L_REC_AFTER_ALLOC;".into(),
-            format!("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r_smem32 + {tmem_slot_off}], {tmem_columns};"),
+            format!("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r_smem32 + {}], {tmem_columns};", smem.tmem_slot_off),
             "tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;".into(),
             "L_REC_AFTER_ALLOC:".into(),
             "fence.proxy.async.shared::cta;".into(),
             "tcgen05.fence::before_thread_sync;".into(),
             "bar.sync 0;".into(),
             "tcgen05.fence::after_thread_sync;".into(),
-            format!("ld.shared.u32 %r_tmem, [%r_smem32 + {tmem_slot_off}];"),
+            format!("ld.shared.u32 %r_tmem, [%r_smem32 + {}];", smem.tmem_slot_off),
             "shl.b32 %r_tmem_row, %r_warp, 21;".into(),
             "add.u32 %r_tmem_row, %r_tmem_row, %r_tmem;".into(),
         ]);
@@ -1488,11 +1459,11 @@ fn build_blackwell_tcgen05_rec_kernel(
         "setp.eq.u32 %p_acc_one, %r_tid, %r_tid;".into(),
         "mov.u32 %r_mma_phase, 0;".into(),
         "mov.pred %p_t0, %p_w0;".into(),
-        format!("add.u32 %r_ring, %r_smem32, {header_bytes};"),
+        format!("add.u32 %r_ring, %r_smem32, {};", smem.ring_off),
     ]);
     let ring = StepRing {
         stages: spec.stages,
-        stage_stride,
+        stage_stride: smem.stage_stride,
         steps: "%r_chunk_cnt",
         smem: "%r_ring",
         refills: !grid_parallel,
@@ -1500,9 +1471,9 @@ fn build_blackwell_tcgen05_rec_kernel(
     let load = |body: &mut Vec<String>, chunk: &str, _: &str| {
         if grid_parallel {
             body.push(format!("add.u32 %r_load_chunk, %r_chunk_base, {chunk};"));
-            emit_chunk_tma(body, spec, NvidiaIsaFamily::BlackwellTcgen05Tmem, "%r_load_chunk");
+            emit_chunk_tma(body, spec, smem, NvidiaIsaFamily::BlackwellTcgen05Tmem, "%r_load_chunk");
         } else {
-            emit_chunk_tma(body, spec, NvidiaIsaFamily::BlackwellTcgen05Tmem, chunk);
+            emit_chunk_tma(body, spec, smem, NvidiaIsaFamily::BlackwellTcgen05Tmem, chunk);
         }
     };
     // The results of the last columns are stored once the tensor memory they came from is free.
@@ -1534,14 +1505,14 @@ fn build_blackwell_tcgen05_rec_kernel(
         }
         body.extend([
             "mov.u32 %r_k_addr, %r_sbase;".into(),
-            format!("add.u32 %r_v_addr, %r_sbase, {k_tile_bytes};"),
+            format!("add.u32 %r_v_addr, %r_sbase, {};", smem.values_off),
         ]);
         if direct_pkd {
             emit_per_key_dim_intra_gram_to_smem(
                 body,
                 spec,
                 true,
-                smem_tri_off,
+                smem.tri_off,
                 "%r_tid",
                 threads_per_block,
                 "BW",
@@ -1591,15 +1562,15 @@ fn build_blackwell_tcgen05_rec_kernel(
                 });
             }
             body.extend([
-                format!("@%p_w0 tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_smem32 + {mma_bar_off}];"),
+                format!("@%p_w0 tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_smem32 + {}];", smem.release_off),
                 "L_WAIT_MMA:".into(),
-                format!("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_arr, [%r_smem32 + {mma_bar_off}], %r_mma_phase;"),
+                format!("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_arr, [%r_smem32 + {}], %r_mma_phase;", smem.release_off),
                 "@!%p_arr bra L_WAIT_MMA;".into(),
                 "xor.b32 %r_mma_phase, %r_mma_phase, 1;".into(),
                 "tcgen05.fence::after_thread_sync;".into(),
             ]);
 
-            emit_load_chunk_per_head_g_to_smem(body, spec, smem_g_off, "%r_tid", threads_per_block, "bar.sync 0;", "BW");
+            emit_load_chunk_per_head_g_to_smem(body, spec, smem.g_off, "%r_tid", threads_per_block, "bar.sync 0;", "BW");
             // Full-tile stage post-processing over ALL `mma_m x mma_n` TMEM outputs; all 4 warps run
             // `.sync.aligned` TMEM IO warp-convergently while predicating row loads/stores on `%p_active_warp`.
             match spec.stage {
@@ -1608,13 +1579,13 @@ fn build_blackwell_tcgen05_rec_kernel(
                     emit_load_row_decay_and_beta(body, spec, "%r_local_m", "%r_local_m", "%f_decay0", "%f_beta0", false, true);
                     if matches!(spec.decay, DecayKind::PerHead) {
                         body.extend([
-                            format!("add.u32 %r_g_smem, %r_smem32, {smem_g_off};"),
+                            format!("add.u32 %r_g_smem, %r_smem32, {};", smem.g_off),
                             "shl.b32 %r_tri_idx, %r_local_m, 2;".into(),
                             "add.u32 %r_tri_ptr, %r_g_smem, %r_tri_idx;".into(),
                             "ld.shared.f32 %f_decay0, [%r_tri_ptr];".into(),
                         ]);
                     }
-                    body.push(format!("add.u32 %r_tri_base, %r_smem32, {smem_tri_off};"));
+                    body.push(format!("add.u32 %r_tri_base, %r_smem32, {};", smem.tri_off));
                     for chunk in 0..col_chunks {
                         let col_base = chunk * 8;
                         body.extend([
@@ -1730,7 +1701,7 @@ fn build_blackwell_tcgen05_rec_kernel(
             }
         }
         if matches!(spec.stage, RecurrenceStage::IntraChunkSolve) {
-            emit_intra_tri_solve_and_store(body, spec, smem_tri_off, "%r_tid", threads_per_block, "bar.sync 0;");
+            emit_intra_tri_solve_and_store(body, spec, smem.tri_off, "%r_tid", threads_per_block, "bar.sync 0;");
         }
         if !direct_pkd {
             body.push("tcgen05.fence::before_thread_sync;".into());
@@ -1892,35 +1863,17 @@ fn build_blackwell_tcgen05_rec_kernel(
 }
 
 /// Hopper (`sm_90a`) warp-specialized `setmaxnreg` + TMA ring + full-tile `wgmma` recurrence kernel.
-fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block: u32) -> PtxKernel {
-    let k_tile_bytes = spec
-        .dtype
-        .checked_tile_bytes(spec.chunk_size * spec.key_dim)
-        .unwrap_or(0);
+fn build_hopper_wgmma_rec_kernel(
+    spec: &RecurrenceCodegenSpec,
+    smem: &ChunkedSmemLayout,
+    threads_per_block: u32,
+) -> PtxKernel {
     let b_rows = match spec.stage {
         RecurrenceStage::IntraChunkSolve | RecurrenceStage::InterChunkState => spec.chunk_size,
         RecurrenceStage::ChunkOutput => spec.key_dim,
     };
-    let b_cols = match spec.stage {
-        RecurrenceStage::IntraChunkSolve => spec.key_dim,
-        RecurrenceStage::InterChunkState | RecurrenceStage::ChunkOutput => spec.value_block,
-    };
-    let b_tile_bytes = spec
-        .dtype
-        .checked_tile_bytes(b_rows * b_cols)
-        .unwrap_or(0);
     let loads_b = !matches!(spec.stage, RecurrenceStage::IntraChunkSolve);
     let direct_pkd = uses_direct_pkd_intra_gram(spec);
-    let tx_bytes = if loads_b {
-        k_tile_bytes + b_tile_bytes
-    } else {
-        k_tile_bytes
-    };
-    let stage_stride = align_up(tx_bytes, 1024);
-    let header_bytes = align_up(spec.stages * 16 + 80, 1024);
-    let empty_bar_base = spec.stages * 8;
-    let smem_tri_off = header_bytes + stage_stride * spec.stages;
-    let smem_g_off = smem_tri_off + align_up(spec.chunk_size * spec.chunk_size * 4, 1024);
     let dtype_ptx = spec.dtype.ptx_elem();
     let wk = spec.dtype.wgmma_k();
     let (mma_m, mma_n, mma_k, a_mn_major, b_mn_major) = match spec.stage {
@@ -2027,7 +1980,7 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
     }
     for s in 0..spec.stages {
         let full_off = s * 8;
-        let empty_off = empty_bar_base + s * 8;
+        let empty_off = smem.release_off + s * 8;
         body.push(format!(
             "@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {full_off}], 1;"
         ));
@@ -2061,7 +2014,7 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
     ]);
     if !grid_parallel {
         body.extend([
-            format!("add.u32 %r_empty_bar, %r_bar, {empty_bar_base};"),
+            format!("add.u32 %r_empty_bar, %r_bar, {};", smem.release_off),
             format!("setp.lt.u32 %p_prefill, %r_chunk, {};", spec.stages),
             "@%p_prefill bra L_H_PROD_ISSUE;".into(),
             "L_H_SPIN_EMPTY:".into(),
@@ -2072,10 +2025,10 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
     }
     body.extend([
         "mul.lo.u32 %r_chunk_row, %r_chunk, %r_csize;".into(),
-        format!("mad.lo.u32 %r_k_addr, %r_stage, {stage_stride}, %r_smem32;"),
-        format!("add.u32 %r_k_addr, %r_k_addr, {header_bytes};"),
-        format!("add.u32 %r_v_addr, %r_k_addr, {k_tile_bytes};"),
-        format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], {tx_bytes};"),
+        format!("mad.lo.u32 %r_k_addr, %r_stage, {}, %r_smem32;", smem.stage_stride),
+        format!("add.u32 %r_k_addr, %r_k_addr, {};", smem.ring_off),
+        format!("add.u32 %r_v_addr, %r_k_addr, {};", smem.values_off),
+        format!("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], {};", smem.stage_bytes),
     ]);
     emit_tma_tile_atoms(
         &mut body,
@@ -2152,13 +2105,13 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
         "L_H_CHUNK_LOOP:".into(),
         "setp.ge.u32 %p_done, %r_chunk, %r_chunk_end;".into(),
         "@%p_done bra L_H_CHUNK_EXIT;".into(),
-        format!("mad.lo.u32 %r_k_addr, %r_stage, {stage_stride}, %r_smem32;"),
-        format!("add.u32 %r_k_addr, %r_k_addr, {header_bytes};"),
-        format!("add.u32 %r_v_addr, %r_k_addr, {k_tile_bytes};"),
+        format!("mad.lo.u32 %r_k_addr, %r_stage, {}, %r_smem32;", smem.stage_stride),
+        format!("add.u32 %r_k_addr, %r_k_addr, {};", smem.ring_off),
+        format!("add.u32 %r_v_addr, %r_k_addr, {};", smem.values_off),
         "mad.lo.u32 %r_bar, %r_stage, 8, %r_smem32;".into(),
     ]);
     if !grid_parallel {
-        body.push(format!("add.u32 %r_empty_bar, %r_bar, {empty_bar_base};"));
+        body.push(format!("add.u32 %r_empty_bar, %r_bar, {};", smem.release_off));
     }
     body.extend([
         "L_H_WAIT:".into(),
@@ -2170,7 +2123,7 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
             &mut body,
             spec,
             true,
-            smem_tri_off,
+            smem.tri_off,
             "%r_cons_tid",
             cons_threads,
             "H",
@@ -2186,7 +2139,7 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
         emit_load_chunk_per_head_g_to_smem(
             &mut body,
             spec,
-            smem_g_off,
+            smem.g_off,
             "%r_cons_tid",
             cons_threads,
             &cons_bar,
@@ -2256,13 +2209,13 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
             body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_empty_bar];".into());
         }
         // Consumer-only full-tile Table-139 scatter (IntraChunkSolve) or state update/store (InterChunkState/ChunkOutput).
-        emit_table139_stage_scatter_or_store(&mut body, spec, smem_tri_off, smem_g_off, mma_m, mma_n, n_groups);
+        emit_table139_stage_scatter_or_store(&mut body, spec, smem.tri_off, smem.g_off, mma_m, mma_n, n_groups);
     }
     if matches!(spec.stage, RecurrenceStage::IntraChunkSolve) {
         emit_intra_tri_solve_and_store(
             &mut body,
             spec,
-            smem_tri_off,
+            smem.tri_off,
             "%r_cons_tid",
             cons_threads,
             &cons_bar,
@@ -2417,13 +2370,10 @@ fn build_hopper_wgmma_rec_kernel(spec: &RecurrenceCodegenSpec, threads_per_block
 /// Ampere/Ada (`sm_80`/`sm_86`/`sm_89`) and Consumer Blackwell (`sm_120a`) full-tile `mma.sync` recurrence.
 fn build_mma_sync_rec_kernel(
     spec: &RecurrenceCodegenSpec,
+    smem: &ChunkedSmemLayout,
     threads_per_block: u32,
     uses_tma: bool,
 ) -> PtxKernel {
-    let k_tile_bytes = spec
-        .dtype
-        .checked_tile_bytes(spec.chunk_size * spec.key_dim)
-        .unwrap_or(0);
     let b_rows = match spec.stage {
         RecurrenceStage::IntraChunkSolve | RecurrenceStage::InterChunkState => spec.chunk_size,
         RecurrenceStage::ChunkOutput => spec.key_dim,
@@ -2432,25 +2382,15 @@ fn build_mma_sync_rec_kernel(
         RecurrenceStage::IntraChunkSolve => spec.key_dim,
         RecurrenceStage::InterChunkState | RecurrenceStage::ChunkOutput => spec.value_block,
     };
-    let b_tile_bytes = spec
-        .dtype
-        .checked_tile_bytes(b_rows * b_cols)
-        .unwrap_or(0);
+    // A chunk's key tile and its value or state tile are dense: a chunk spans their stage bytes in global memory too.
+    let k_tile_bytes = smem.values_off;
+    let b_tile_bytes = smem.stage_bytes - smem.values_off;
     let k_row_bytes = spec.dtype.checked_tile_bytes(spec.key_dim).unwrap_or(0);
     let b_row_bytes = spec.dtype.checked_tile_bytes(b_cols).unwrap_or(0);
     let loads_b = !matches!(spec.stage, RecurrenceStage::IntraChunkSolve);
     // The chunk output's values are each chunk's state, rows of keys rather than of tokens.
     let values_are_states = matches!(spec.stage, RecurrenceStage::ChunkOutput);
     let direct_pkd = uses_direct_pkd_intra_gram(spec);
-    let stage_bytes = if loads_b {
-        k_tile_bytes + b_tile_bytes
-    } else {
-        k_tile_bytes
-    };
-    let stage_stride = align_up(stage_bytes, 1024);
-    let header_bytes = align_up(spec.stages * 16 + 80, 1024);
-    let smem_tri_off = header_bytes + stage_stride * spec.stages;
-    let smem_g_off = smem_tri_off + align_up(spec.chunk_size * spec.chunk_size * 4, 1024);
     let mk = spec.dtype.mma_sync_k();
     let (mma_m, mma_n, mma_k, a_mn_major, b_mn_major) = match spec.stage {
         RecurrenceStage::IntraChunkSolve => (spec.chunk_size, spec.chunk_size, spec.key_dim, false, false),
@@ -2492,7 +2432,7 @@ fn build_mma_sync_rec_kernel(
         "cvta.to.global.u64 %rd_out, %rd_out;".into(),
         "mov.u64 %rd_smem, smem_buf;".into(),
         "cvt.u32.u64 %r_smem32, %rd_smem;".into(),
-        format!("add.u32 %r_ring, %r_smem32, {header_bytes};"),
+        format!("add.u32 %r_ring, %r_smem32, {};", smem.ring_off),
     ]);
     if matches!(spec.stage, RecurrenceStage::InterChunkState) {
         for i in 0..acc_regs {
@@ -2568,7 +2508,7 @@ fn build_mma_sync_rec_kernel(
     }
     let ring = StepRing {
         stages: spec.stages,
-        stage_stride,
+        stage_stride: smem.stage_stride,
         steps: "%r_chunk_cnt",
         smem: "%r_ring",
         refills: !grid_parallel,
@@ -2586,13 +2526,13 @@ fn build_mma_sync_rec_kernel(
             chunk
         };
         if uses_tma {
-            emit_chunk_tma(body, spec, family, actual_chunk);
+            emit_chunk_tma(body, spec, smem, family, actual_chunk);
             return;
         }
         // The chunk's tokens, fewer than `C` in a tail, whose rows past them copy as zeros.
         body.push(format!("mul.lo.u32 %r_valid_ld, {actual_chunk}, {};", spec.chunk_size));
         body.push("sub.u32 %r_valid_ld, %r_seq, %r_valid_ld;".into());
-        body.push(format!("add.u32 %r_load_v, %r_sbase, {k_tile_bytes};"));
+        body.push(format!("add.u32 %r_load_v, %r_sbase, {};", smem.values_off));
         body.push(format!("mul.wide.u32 %rd_off, {actual_chunk}, {k_tile_bytes};"));
         body.push("add.u64 %rd_ck, %rd_k, %rd_off;".into());
         emit_copy_rows(
@@ -2617,14 +2557,14 @@ fn build_mma_sync_rec_kernel(
         }
         body.extend([
             "mov.u32 %r_k_addr, %r_sbase;".into(),
-            format!("add.u32 %r_v_addr, %r_sbase, {k_tile_bytes};"),
+            format!("add.u32 %r_v_addr, %r_sbase, {};", smem.values_off),
         ]);
         if direct_pkd {
             emit_per_key_dim_intra_gram_to_smem(
                 body,
                 spec,
                 uses_tma,
-                smem_tri_off,
+                smem.tri_off,
                 "%r_tid",
                 threads_per_block,
                 "MMA",
@@ -2796,11 +2736,11 @@ fn build_mma_sync_rec_kernel(
                     body.push(mma_op(&d0, &d1, &d2, &d3));
                 }
             }
-            emit_load_chunk_per_head_g_to_smem(body, spec, smem_g_off, "%r_tid", threads_per_block, "bar.sync 0;", "MMA");
-            emit_table139_stage_scatter_or_store(body, spec, smem_tri_off, smem_g_off, mma_m, mma_n, n_groups);
+            emit_load_chunk_per_head_g_to_smem(body, spec, smem.g_off, "%r_tid", threads_per_block, "bar.sync 0;", "MMA");
+            emit_table139_stage_scatter_or_store(body, spec, smem.tri_off, smem.g_off, mma_m, mma_n, n_groups);
         }
         if matches!(spec.stage, RecurrenceStage::IntraChunkSolve) {
-            emit_intra_tri_solve_and_store(body, spec, smem_tri_off, "%r_tid", threads_per_block, "bar.sync 0;");
+            emit_intra_tri_solve_and_store(body, spec, smem.tri_off, "%r_tid", threads_per_block, "bar.sync 0;");
         }
     };
     emit_shared_ring(&mut body, ring, copies, "L_MMA_CHUNK_EXIT", &load, &step, &|_| {});

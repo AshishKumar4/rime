@@ -836,9 +836,22 @@ fn stages(spec: &ChannelWalkSpec, layout: &WalkLayout, backward: bool) -> Vec<Wa
     stages
 }
 
-/// A planned walk launch: its plan, its buffers and its bindings.
+/// A walk launch's shared memory (`SMEM_SYMBOL`), one reservation its plan and its body read. A selective scan
+/// stages a turn's rows from its start (`selective::smem`); its backward walk keeps its warps' halved B and C
+/// gradients from `reduced_off` and `rates` rows of its rates' gradients beside them from `rates_off`. A grouped
+/// backward's walk stages its shares from the start and their sums from `reduced_off` (`grouped::smem`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct WalkSmem {
+    reduced_off: u32,
+    rates_off: u32,
+    rates: u32,
+    bytes: u32,
+}
+
+/// A planned walk launch: its plan, its shared memory, its buffers and its bindings.
 struct PlannedStage {
     planned: PlannedRecurrenceKernel,
+    smem: WalkSmem,
     buffers: Buffers,
     operands: Vec<u32>,
     results: Vec<u32>,
@@ -930,12 +943,10 @@ fn plan_stage(
         param_roles.push(FormalParamRole::ScalarU32);
         scalar_rules.push(ScalarParamRule::Fixed(value));
     }
-    // A selective scan's launches stage its rows and sum its partials in shared memory (`selective::smem_bytes`),
-    // and a grouped backward's walk its decays' gradients (`grouped::smem_bytes`).
-    let smem_bytes = match spec.kind {
-        WalkKind::Selective { .. } => selective::smem_bytes(spec, facts, layout, backward, stage),
-        WalkKind::Diagonal => grouped::smem_bytes(layout, stage),
-        WalkKind::Wkv4 => 0,
+    let smem = match spec.kind {
+        WalkKind::Selective { .. } => selective::smem(spec, facts, layout, backward, stage)?,
+        WalkKind::Diagonal => grouped::smem(layout, stage)?,
+        WalkKind::Wkv4 => WalkSmem::default(),
     };
     let formal_abi = FormalKernelAbi {
         param_roles,
@@ -948,15 +959,16 @@ fn plan_stage(
         required_block: [layout.threads, 1, 1],
         required_cluster: [1, 1, 1],
         grid_rules: buffers.grid.map(GridDimRule::Fixed),
-        smem_bytes,
+        smem_bytes: smem.bytes,
         subbyte_fp4: false,
         tma_expectations: Vec::new(),
         starts: Default::default(),
         ptx_blake3: [0u8; 32],
     };
-    let launch = LaneLaunch { dtype: spec.io_dtype.to_mma_dtype(), threads: layout.threads, smem_bytes, uses_pdl: spec.uses_pdl };
+    let launch =
+        LaneLaunch { dtype: spec.io_dtype.to_mma_dtype(), threads: layout.threads, smem_bytes: smem.bytes, uses_pdl: spec.uses_pdl };
     let planned = plan_lane_kernel(spec.target_sm, facts, launch, kernel_name, params, formal_abi)?;
-    Ok(PlannedStage { planned, buffers, operands, results, scratch: scratch_bindings })
+    Ok(PlannedStage { planned, smem, buffers, operands, results, scratch: scratch_bindings })
 }
 
 /// A walk's layout, scratch and each launch planned.
@@ -1009,7 +1021,7 @@ pub fn emit_channel_walk_with_facts(
     let (layout, scratch, launches) = planned_walk(&spec, facts, backward)?;
     let mut emitted = Vec::with_capacity(launches.len());
     for (stage, planned) in launches {
-        let body = WalkBody { spec: &spec, layout: &layout, buffers: &planned.buffers, backward, facts };
+        let body = WalkBody { spec: &spec, layout: &layout, smem: planned.smem, buffers: &planned.buffers, backward, facts };
         let (body, reg_decls) = body.emit(stage);
         let shared = (planned.planned.formal_abi.smem_bytes != 0).then(|| SMEM_SYMBOL.to_string());
         let kernel = finalize_planned_recurrence_kernel(
@@ -1038,8 +1050,7 @@ const LOG2_E_BITS: u32 = 0x3fb8_aa3b;
 /// Zero, fp32.
 const ZERO: &str = "0f00000000";
 
-/// A launch's shared memory, where it takes any (a selective scan's, `selective::smem_bytes`, and a grouped
-/// backward's walk's, `grouped::smem_bytes`).
+/// A launch's shared memory, where it takes any (`WalkSmem`).
 const SMEM_SYMBOL: &str = "smem_walk";
 
 /// fp32 `regs` adjacent at `%rd_ptr` loaded (zero where `pred` fails) or stored (where it holds), in the widest
@@ -1069,6 +1080,7 @@ struct WalkBody<'a> {
     facts: NvidiaTargetFacts,
     spec: &'a ChannelWalkSpec,
     layout: &'a WalkLayout,
+    smem: WalkSmem,
     buffers: &'a Buffers,
     backward: bool,
 }
