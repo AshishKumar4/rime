@@ -188,9 +188,15 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
     } else {
         (0.0, 0.0)
     };
-    // On `TgmmLoads::MnMajor` async-ring families (Blackwell `ring.rs:3665,3693-94`, Hopper), any
-    // non-TMA operand that cannot use `cp.async.mbarrier.arrive.noinc` (hooked or unaligned stride)
-    // signals the stage `mbarrier` from software; parallel A/B copiers share one stage barrier.
+    // On `TgmmLoads::MnMajor` async-ring families:
+    // - Whenever TMA loads either operand (`a.tma || b.tma`), the boundary-zeroing warp
+    //   (`ring.rs:4247-4272` `L_TZ_K`, `ring.rs:4280-4390` `L_AUX_K`, Hopper `grouped.rs:5316-5328`)
+    //   waits on `tmad_bars`, zeroes tail rows past `%r_send`, and arrives on `full_bars` via
+    //   software `mbarrier.arrive.release.cta` every K-step.
+    // - On Hopper (`grouped.rs:5340`), `Arrival::Copies` also arrives via software `mbarrier.arrive`
+    //   on every K-step.
+    // - On Blackwell with neither operand TMA (`!a.tma && !b.tma`), software arrival runs iff either
+    //   copier cannot use `cp.async.mbarrier.arrive.noinc` (hooked or `mn_row_byte_align < 4`).
     // `TgmmLoads::Transposed` (and SM80/SM120) executes the same `bar.sync` regardless of hooks.
     let extra_barriers = if req.kind.is_tgmm()
         && matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma)
@@ -203,7 +209,16 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
                 let b_sync = !b.tma
                     && (reads.b.is_some()
                         || crate::codegen::gemm::grouped::mn_row_byte_align(req.dtype, req.k) < 4);
-                if a_sync || b_sync { steps } else { 0.0 }
+                if matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+                    || a.tma
+                    || b.tma
+                    || a_sync
+                    || b_sync
+                {
+                    steps
+                } else {
+                    0.0
+                }
             }
             TgmmLoads::KMajor | TgmmLoads::Transposed => 0.0,
         }
