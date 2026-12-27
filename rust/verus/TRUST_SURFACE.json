@@ -86,25 +86,13 @@
       "required_verified": [
         "fs_abi::classify_unix_stat_mode",
         "fs_abi::compute_temp_create_mode",
-        "fs_abi::dacl_has_explicit_ace",
-        "fs_abi::dacl_policy_controls_equal",
-        "fs_abi::decide_creation_dacl_policy",
         "fs_abi::next_compare_chunk",
-        "fs_abi::pack_rename_info_buffer",
-        "fs_abi::parse_dacl_ranges",
         "fs_abi::plan_bounded_read",
-        "fs_abi::plan_creation_dacl_for_bytes",
-        "fs_abi::plan_rename_info_buffer",
-        "fs_abi::prepare_creation_dacl_bytes",
-        "fs_abi::select_creation_ace_ranges",
-        "fs_abi::serialize_self_relative_dacl_from_ranges",
         "fs_abi::validate_temp_dir_prefix",
         "fs_abi::validate_unix_component_bytes",
-        "fs_abi::validate_windows_utf16_component",
         "verify_bounded_read_and_streaming_compare_safety",
         "verify_component_and_temp_prefix_confinement",
-        "verify_unix_mode_classification_and_non_widening_temp_create",
-        "verify_windows_rename_and_byte_connected_dacl_policy"
+        "verify_unix_mode_classification_and_non_widening_temp_create"
       ]
     },
     "rust/verus/rime_remat_live.rs": {
@@ -136,10 +124,6 @@
     "rust/crates/rime-highs/src/highs_abi.rs": [
       "call_highs_pass_mip_ffi",
       "f64_to_bits_checked"
-    ],
-    "rust/crates/rime-fs/src/fs_abi.rs": [
-      "rename_info_layout",
-      "write_rename_info_raw"
     ],
     "rust/crates/rime-algebra/src/remat/live.rs": [
       "sort_events"
