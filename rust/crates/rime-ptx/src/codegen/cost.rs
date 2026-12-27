@@ -237,14 +237,49 @@ fn gemm_chains(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFa
             (0.0, 0.0, 0.0, 0.0, 0.0)
         };
     let mut producers = Vec::new();
+    let placed = f64::from(req.dtype.checked_tile_bytes(plan.tile_k)?);
+    let stage_settle = |a_rows_cta: u32, b_rows_cta: u32| -> Option<(f64, bool)> {
+        let gather = matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::GatheredRows);
+        let mut fenced = 0.0;
+        let mut settles = false;
+        for (tma, raw, rows, gathered, weight_only_b) in [
+            (plan.uses_tma, reads.a, a_rows_cta, gather, false),
+            (plan.b_uses_tma, reads.b, b_rows_cta, false, req.scale_mode.is_weight_only()),
+        ] {
+            if !tma {
+                settles = true;
+                let stored = if weight_only_b {
+                    0.0
+                } else {
+                    let row = raw.unwrap_or(RawOperand::Elements(req.dtype));
+                    f64::from(row.row_bytes(plan.tile_k)?)
+                };
+                fenced += steps * f64::from(rows) * (stored + placed);
+            } else if gathered {
+                fenced += steps * f64::from(rows) * placed;
+            }
+        }
+        Some((fenced, settles))
+    };
     let waited = match family {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => Chain {
-            products: steps,
-            columns,
-            stores: ep_stores,
-            store_bytes: ep_store_bytes,
-            ..Chain::default()
-        },
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+            let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
+            let (fenced, settles) = if req.kind.is_tgmm() {
+                (0.0, false)
+            } else {
+                stage_settle(a_rows / cta_div, plan.tile_n / cta_div)?
+            };
+            Chain {
+                products: steps,
+                columns,
+                fences: if fenced > 0.0 { 2.0 * steps } else { 0.0 },
+                fence_bytes: fenced,
+                barriers: if settles { steps } else { 0.0 },
+                stores: ep_stores,
+                store_bytes: ep_store_bytes,
+                ..Chain::default()
+            }
+        }
         NvidiaIsaFamily::HopperWgmmaTma => {
             // Cooperative `128×N` issues `warpgroups` `m64nN` WGMMAs per K-step; ping-pong
             // (`plan.pingpong`) runs 1 consumer warpgroup per `64×N` tile while the peer drains.
@@ -252,10 +287,7 @@ fn gemm_chains(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFa
             // Both WsRing::settle_staged and proxied copies acquire
             // and release their slots. Only a raw slot needs a second
             // transfer. TGMM's zeroing and copying warps run in parallel.
-            let placed = f64::from(req.dtype.checked_tile_bytes(plan.tile_k)?);
-            let mut fenced = 0.0;
-            let mut settles = false;
-            if req.kind.is_tgmm() {
+            let (fenced, settles) = if req.kind.is_tgmm() {
                 let (a_tma, b_tma) = match TgmmLoads::planned(*req, *plan, reads) {
                     TgmmLoads::MnMajor { a, b } => (a.tma, b.tma),
                     TgmmLoads::KMajor | TgmmLoads::Transposed => (false, false),
@@ -273,22 +305,10 @@ fn gemm_chains(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFa
                         ..Chain::default()
                     });
                 }
+                (0.0, false)
             } else {
-                let gather = matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::GatheredRows);
-                for (tma, raw, rows, gathered) in [
-                    (plan.uses_tma, reads.a, a_rows, gather),
-                    (plan.b_uses_tma, reads.b, plan.tile_n, false),
-                ] {
-                    if !tma {
-                        settles = true;
-                        let row = raw.unwrap_or(RawOperand::Elements(req.dtype));
-                        let stored = f64::from(row.row_bytes(plan.tile_k)?);
-                        fenced += steps * f64::from(rows) * (stored + placed);
-                    } else if gathered {
-                        fenced += steps * f64::from(rows) * placed;
-                    }
-                }
-            }
+                stage_settle(a_rows, plan.tile_n)?
+            };
             Chain {
                 products: steps * wgs_per_tile,
                 columns: columns * wgs_per_tile,
@@ -1161,7 +1181,16 @@ fn gemm_launch_geometry_with_hooks(
             let by_tmem = facts.max_tmem_columns.checked_div(plan.tmem_columns).unwrap_or(u32::MAX);
             (u32::MAX, by_tmem)
         }
-        _ => (u32::MAX, u32::MAX),
+        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
+            // 4 consumer warps (128 threads) hold `tile_m * tile_n` FP32 accumulators plus ~64
+            // fragment/loop registers per thread; warp-specialized producers add 4 warps at ~48 regs.
+            let cons_regs = (plan.tile_m.saturating_mul(plan.tile_n) / 128).saturating_add(64).min(255);
+            let prod_threads = plan.threads_per_block.saturating_sub(128);
+            let cta_regs = 128u32
+                .saturating_mul(cons_regs)
+                .saturating_add(prod_threads.saturating_mul(48));
+            (facts.block_registers.checked_div(cta_regs).unwrap_or(u32::MAX), u32::MAX)
+        }
     };
     // A persistent launch's CTAs are as many as it launches, each walking its tiles in turn: no more of them reside on a
     // multiprocessor than it gives one, though more would fit.
@@ -1206,6 +1235,19 @@ pub fn gemm_product_seconds(
     pair: bool,
 ) -> Result<Option<f64>, GemmPlanError> {
     product_price(req, plan, facts, b_kn, (hooks.reads(), hooks), pair, rime_facts::quote::quote_tiled)
+}
+
+/// Within-group candidate rank key (full L2 replay traffic plus split auxiliary launches) for
+/// comparing a direct product against its split-K sums + finish pair (`plan_pair`).
+pub fn gemm_product_rank_key(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+    b_kn: bool,
+    hooks: Hooks<'_>,
+    pair: bool,
+) -> Result<Option<f64>, GemmPlanError> {
+    product_price(req, plan, facts, b_kn, (hooks.reads(), hooks), pair, rank_key)
 }
 
 fn product_price<E>(
@@ -1291,13 +1333,17 @@ fn product_price<E>(
             chain.reduced_stores = bytes / (128.0 * if vector { 16.0 } else { 4.0 });
         }
         let target = priced_target(facts).map_err(GemmPlanError::Legalize)?;
-        let rate = target.spec().memory_rate().ok_or(GemmPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable))?;
-        let launch = target.spec().launch_seconds().unwrap_or_default();
+        let spec = target.spec();
+        let rate = spec.memory_rate().ok_or(GemmPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable))?;
+        let launch = spec.launch_seconds().unwrap_or_default();
+        let fixed = spec.fixed_seconds().unwrap_or(launch);
+        let handoff = spec.handoff_seconds().unwrap_or_default();
+        let extra_launch = fixed + launch + handoff;
         if !product.accumulate {
-            auxiliary += launch + scratch / rate;
+            auxiliary += extra_launch + scratch / rate;
         }
         if pair {
-            auxiliary += launch + (scratch + output + extra) / rate;
+            auxiliary += extra_launch + (scratch + output + extra) / rate;
         }
     }
     let seconds = score_launch(facts, "gemm", work, geometry, 0, scorer)
@@ -1613,12 +1659,13 @@ fn rank_dense_gemm_tiles(
             (ms, 8, 256, 256 * 256, dtype.wgmma_k(), 8)
         }
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
-            // `derive_mma_sync_tile` bounds `(tile_m, tile_n)` solely by area and alignment
-            // (`tile_m % 32 == 0`, `tile_n % n_align == 0`, `tile_m * tile_n <= max_area`).
+            // 4 consumer warps (128 threads) hold `tile_m * tile_n / 128` FP32 accumulators;
+            // above `128 * 128` (128 acc regs/thread) + fragment/loop state exceeds 255 regs/thread
+            // and spills to local memory on `sm_80`/`sm_86`/`sm_89`.
             let area = if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
                 64 * 64
             } else {
-                192 * 128
+                128 * 128
             };
             let n_step = if req.epilogue.is_gated_packed() { 32 } else { 16 };
             let max_m = (area / u64::from(n_step)) as u32;
@@ -5988,5 +6035,103 @@ mod tests {
             let profile = HookReadProfile::from_read(Some(read), Some(read.stored.raw()), 8, [64, 128], Some(128), 1.0, 1.0);
             assert_eq!(profile.l2_stall_ops * 128.0, sectors, "{col:?}");
         }
+    }
+
+    /// Behavioral pricing checks for B300 (`sm_103a`) staged-prologue settle chain, hardware L2 &
+    /// measured launch bounds, H100 64-row split-pair floor, and `sm_86` accumulator-register cap.
+    #[test]
+    fn blackwell_staged_settle_l2_split_pair_and_sm86_area_pricing() {
+        use crate::codegen::gemm::hooked::{Hooks, Read, Stored};
+        use crate::codegen::gemm::{Stage4GemmSpec, plan_stage4_gemm_hooked, plan_stage4_gemm_pair};
+        use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index, Unary};
+
+        // 1. B300 carries measured launch/fixed/handoff and hardware L2 bandwidth.
+        let b300_hw = target_for_sm(TargetSm::Sm103a).unwrap();
+        assert!(b300_hw.spec().launch_seconds().is_some_and(|s| s > 0.0));
+        assert!(b300_hw.spec().fixed_seconds().is_some_and(|s| s > 0.0));
+        assert!(b300_hw.spec().handoff_seconds().is_some_and(|s| s > 0.0));
+        assert!(b300_hw.spec().l2_rate().is_some_and(|r| r > 1e13));
+
+        // 2. B300 `tcgen05` charges `settle_staged` barriers & fences when a prologue disables A TMA,
+        //    so folding RMSNorm into `256×4096×6144` (qkv) or `8448×4096×24576` (prefill) costs strictly more.
+        let mut b = Builder::new(1);
+        let x = b.lane(0).unwrap();
+        let inv = b.side(HookDtype::F32, Index { group: false, row: Axis::EACH, col: Axis::Broadcast }).unwrap();
+        let w = b.side(HookDtype::Bf16, Index { group: false, row: Axis::Broadcast, col: Axis::EACH }).unwrap();
+        let eps = b.constant(1e-6).unwrap();
+        let rsqrt = b.unary(Unary::Rsqrt, b.binary(Binary::Add, inv, eps).unwrap()).unwrap();
+        let norm = b.binary(Binary::Mul, b.binary(Binary::Mul, x, rsqrt).unwrap(), w).unwrap();
+        b.output(norm, HookDtype::Bf16).unwrap();
+        let rms_prog = b.finish().unwrap();
+        let rms_hooks = Hooks { a: Some(Read { stored: Stored::Elements(MmaDType::Bf16), program: &rms_prog }), ..Hooks::default() };
+
+        let make_spec = |target_sm, m, k, n| Stage4GemmSpec {
+            target_sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::Dense,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m,
+                n,
+                k,
+                groups: 1,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: true,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 0,
+                requested_tile_n: 0,
+                requested_tile_k: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+            },
+            b_kn: true,
+            b_parts: 1,
+            epilogue_scales: crate::codegen::gemm::GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        for (m, k, n, min_delta_us) in [(256u32, 4096u32, 6144u32, 2.0f64), (8448, 4096, 24576, 15.0)] {
+            let spec = make_spec(TargetSm::Sm103a, m, k, n);
+            let req = spec.req;
+            let bare = plan_stage4_gemm_hooked(spec, b300, Hooks::default()).unwrap().launch_plan.unwrap();
+            let fused = plan_stage4_gemm_hooked(spec, b300, rms_hooks).unwrap().launch_plan.unwrap();
+            let c_bare = gemm_chains(&req, &bare, b300.family, GemmReads::NONE).unwrap()[0];
+            let c_fused = gemm_chains(&req, &fused, b300.family, rms_hooks.reads()).unwrap()[0];
+            assert!(c_fused.fences > c_bare.fences && c_fused.barriers > c_bare.barriers);
+            let s_bare = gemm_product_seconds(&req, &bare, &b300, true, Hooks::default(), false).unwrap().unwrap();
+            let s_fused = gemm_product_seconds(&req, &fused, &b300, true, rms_hooks, false).unwrap().unwrap();
+            assert!(
+                (s_fused - s_bare) * 1e6 > min_delta_us,
+                "sm103a {m}x{k}x{n}: hooked RMS delta {:.2} us <= {min_delta_us} us (bare={:.2}, fused={:.2})",
+                (s_fused - s_bare) * 1e6, s_bare * 1e6, s_fused * 1e6,
+            );
+        }
+
+        // 3. H100 64-row medium projections stay unsplit once `memset` + `finish` fixed/launch/handoff are priced.
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        for (m, k, n) in [(64u32, 9216u32, 2560u32), (64, 4096, 2560)] {
+            let spec = make_spec(TargetSm::Sm90a, m, k, n);
+            assert!(
+                plan_stage4_gemm_pair(spec, h100, Hooks::default()).unwrap().is_none(),
+                "H100 {m}x{k}x{n} kn must stay unsplit instead of paying memset+finish overhead"
+            );
+        }
+
+        // 4. `sm_86` wide vocabulary head stays within 128×128 accumulator register budget (0 B spill).
+        let a10 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
+        let head_spec = make_spec(TargetSm::Sm86, 256, 4096, 151936);
+        let head_plan = plan_stage4_gemm_hooked(head_spec, a10, Hooks::default()).unwrap().launch_plan.unwrap();
+        assert!(
+            u64::from(head_plan.tile_m) * u64::from(head_plan.tile_n) <= 128 * 128,
+            "sm_86 vocab head picked spilling tile {}x{}", head_plan.tile_m, head_plan.tile_n
+        );
     }
 }

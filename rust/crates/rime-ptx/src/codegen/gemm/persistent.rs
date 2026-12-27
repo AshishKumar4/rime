@@ -3599,8 +3599,9 @@ fn plan_pair<'a>(
     };
     if let Some(whole) = direct {
         // The sums and the direct result can use different tile shapes.
-        // Compare their actual launches, including materialization.
-        let seconds = |tile, pair| crate::codegen::cost::gemm_product_seconds(
+        // Compare their actual launches with full L2 replay traffic (not compulsory-clamped)
+        // plus materialization, matching `rank_dense_gemm_tiles`.
+        let seconds = |tile, pair| crate::codegen::cost::gemm_product_rank_key(
             &spec.req, tile, &facts, spec.b_kn, hooks, pair,
         );
         let times = (seconds(&whole, false)?, seconds(&plan, true)?);
