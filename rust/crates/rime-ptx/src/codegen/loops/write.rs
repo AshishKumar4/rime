@@ -112,7 +112,7 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism) -> Shares {
                     && is_vector(at, axis, per, &needs) && at.factor(along_fold).is_some_and(|by| by != 0)
                     && part.fold.as_ref().is_some_and(|fold| part.reached(&fold.next)[nth])
             });
-        if !stream && outer.saturating_mul(Shares::vectors(extent, width)) < device.resident {
+        if !stream && part.fold.is_some() && outer.saturating_mul(Shares::vectors(extent, width)) < device.resident {
             return None;
         }
         let whole = part.stores.iter().all(|store| {
