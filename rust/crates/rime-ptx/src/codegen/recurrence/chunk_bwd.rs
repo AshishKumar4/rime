@@ -3012,8 +3012,9 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         publish(body);
     };
     let product = |body: &mut Vec<String>, op, dst, sign, adjoint: bool, columns: u32| {
-        // While packed dH occupies registers, retire one dO tile at a time.
-        let resident = if pairs.adjoint.is_some() { columns } else { c.min(columns) };
+        // dH held in registers replaces dO a chunk at a time. The
+        // other products use both operands in place at their full widths.
+        let resident = if adjoint && pairs.adjoint.is_none() { c.min(columns) } else { columns };
         let span = product_columns(family, resident);
         for offset in (0..columns).step_by(span as usize) {
             let n = (columns - offset).min(span);
