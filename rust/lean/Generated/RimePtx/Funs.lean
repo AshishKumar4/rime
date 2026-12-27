@@ -36,7 +36,7 @@ set_option linter.concreteInstances false
 def rime_cute.copy.TMA_MAX_RANK : Std.Usize := 5#usize
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaDataType}::element_bytes]:
-    Source: 'crates/rime-cute/src/copy.rs', lines 276:4-276:51
+    Source: 'crates/rime-cute/src/copy.rs', lines 205:4-205:51
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaDataType}::element_bytes]
     Visibility: public -/
 @[rust_fun "rime_cute::copy::{rime_cute::copy::TmaDataType}::element_bytes"]
@@ -61,7 +61,7 @@ def rime_cute.copy.TmaDataType.element_bytes
   | rime_cute.copy.TmaDataType.U6x16Align16B => ok none
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaDataType}::inner_extent_bytes]:
-    Source: 'crates/rime-cute/src/copy.rs', lines 294:4-294:82
+    Source: 'crates/rime-cute/src/copy.rs', lines 223:4-223:82
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaDataType}::inner_extent_bytes]
     Visibility: public -/
 @[rust_fun
@@ -118,7 +118,7 @@ def rime_cute.copy.TmaDataType.inner_extent_bytes
     | some b => ok (core.result.Result.Ok b)
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaDataType}::inner_box_bytes]:
-    Source: 'crates/rime-cute/src/copy.rs', lines 320:4-320:83
+    Source: 'crates/rime-cute/src/copy.rs', lines 249:4-249:83
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaDataType}::inner_box_bytes]
     Visibility: public -/
 @[rust_fun "rime_cute::copy::{rime_cute::copy::TmaDataType}::inner_box_bytes"]
@@ -130,7 +130,7 @@ def rime_cute.copy.TmaDataType.inner_box_bytes
   rime_cute.copy.TmaDataType.inner_extent_bytes self i
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaDataType}::requires_blackwell]:
-    Source: 'crates/rime-cute/src/copy.rs', lines 356:4-356:49
+    Source: 'crates/rime-cute/src/copy.rs', lines 285:4-285:49
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaDataType}::requires_blackwell]
     Visibility: public -/
 @[rust_fun
@@ -156,7 +156,7 @@ def rime_cute.copy.TmaDataType.requires_blackwell
   | rime_cute.copy.TmaDataType.U6x16Align16B => ok true
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaDataType}::is_float_for_nan_oob]:
-    Source: 'crates/rime-cute/src/copy.rs', lines 364:4-364:51
+    Source: 'crates/rime-cute/src/copy.rs', lines 293:4-293:51
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaDataType}::is_float_for_nan_oob]
     Visibility: public -/
 @[rust_fun
@@ -182,7 +182,7 @@ def rime_cute.copy.TmaDataType.is_float_for_nan_oob
   | rime_cute.copy.TmaDataType.U6x16Align16B => ok false
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaDataType}::from_code]:
-    Source: 'crates/rime-cute/src/copy.rs', lines 378:4-378:53
+    Source: 'crates/rime-cute/src/copy.rs', lines 307:4-307:53
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaDataType}::from_code]
     Visibility: public -/
 @[rust_fun "rime_cute::copy::{rime_cute::copy::TmaDataType}::from_code"]
@@ -208,7 +208,7 @@ def rime_cute.copy.TmaDataType.from_code
   | _ => ok none
 
 /-- [rime_cute::copy::{impl core::cmp::PartialEq<rime_cute::copy::TmaInterleave> for rime_cute::copy::TmaInterleave}::eq]:
-    Source: 'crates/rime-cute/src/copy.rs', lines 403:29-403:38
+    Source: 'crates/rime-cute/src/copy.rs', lines 332:29-332:38
     Name pattern: [rime_cute::copy::{core::cmp::PartialEq<rime_cute::copy::TmaInterleave, rime_cute::copy::TmaInterleave>}::eq]
     Visibility: public -/
 @[rust_fun
@@ -223,7 +223,7 @@ def rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [rime_cute::copy::{impl core::cmp::PartialEq<rime_cute::copy::TmaInterleave> for rime_cute::copy::TmaInterleave}]
-    Source: 'crates/rime-cute/src/copy.rs', lines 403:29-403:38
+    Source: 'crates/rime-cute/src/copy.rs', lines 332:29-332:38
     Name pattern: [core::cmp::PartialEq<rime_cute::copy::TmaInterleave, rime_cute::copy::TmaInterleave>] -/
 @[reducible, rust_trait_impl
   "core::cmp::PartialEq<rime_cute::copy::TmaInterleave, rime_cute::copy::TmaInterleave>"]
@@ -236,7 +236,7 @@ impl_def rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave :
 }
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaInterleave}::required_addr_alignment]:
-    Source: 'crates/rime-cute/src/copy.rs', lines 413:4-413:53
+    Source: 'crates/rime-cute/src/copy.rs', lines 342:4-342:53
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaInterleave}::required_addr_alignment]
     Visibility: public -/
 @[rust_fun
@@ -249,7 +249,7 @@ def rime_cute.copy.TmaInterleave.required_addr_alignment
   | rime_cute.copy.TmaInterleave.B32 => ok 32#u64
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaInterleave}::from_code]:
-    Source: 'crates/rime-cute/src/copy.rs', lines 421:4-421:53
+    Source: 'crates/rime-cute/src/copy.rs', lines 350:4-350:53
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaInterleave}::from_code]
     Visibility: public -/
 @[rust_fun "rime_cute::copy::{rime_cute::copy::TmaInterleave}::from_code"]
@@ -262,7 +262,7 @@ def rime_cute.copy.TmaInterleave.from_code
   | _ => ok none
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaL2Promotion}::from_code]:
-    Source: 'crates/rime-cute/src/copy.rs', lines 443:4-443:53
+    Source: 'crates/rime-cute/src/copy.rs', lines 372:4-372:53
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaL2Promotion}::from_code]
     Visibility: public -/
 @[rust_fun "rime_cute::copy::{rime_cute::copy::TmaL2Promotion}::from_code"]
@@ -276,7 +276,7 @@ def rime_cute.copy.TmaL2Promotion.from_code
   | _ => ok none
 
 /-- [rime_cute::copy::{impl core::cmp::PartialEq<rime_cute::copy::TmaOobFill> for rime_cute::copy::TmaOobFill}::eq]:
-    Source: 'crates/rime-cute/src/copy.rs', lines 456:29-456:38
+    Source: 'crates/rime-cute/src/copy.rs', lines 385:29-385:38
     Name pattern: [rime_cute::copy::{core::cmp::PartialEq<rime_cute::copy::TmaOobFill, rime_cute::copy::TmaOobFill>}::eq]
     Visibility: public -/
 @[rust_fun
@@ -290,7 +290,7 @@ def rime_cute.copy.TmaOobFill.Insts.CoreCmpPartialEqTmaOobFill.eq
   ok (self1 = other1)
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaOobFill}::from_code]:
-    Source: 'crates/rime-cute/src/copy.rs', lines 464:4-464:53
+    Source: 'crates/rime-cute/src/copy.rs', lines 393:4-393:53
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaOobFill}::from_code]
     Visibility: public -/
 @[rust_fun "rime_cute::copy::{rime_cute::copy::TmaOobFill}::from_code"]
@@ -302,14 +302,14 @@ def rime_cute.copy.TmaOobFill.from_code
   | _ => ok none
 
 /-- [rime_cute::copy::TMA_SPEC_WIRE_BYTES]
-    Source: 'crates/rime-cute/src/copy.rs', lines 474:0-474:36
+    Source: 'crates/rime-cute/src/copy.rs', lines 403:0-403:36
     Name pattern: [rime_cute::copy::TMA_SPEC_WIRE_BYTES]
     Visibility: public -/
 @[global_simps, irreducible, rust_const "rime_cute::copy::TMA_SPEC_WIRE_BYTES"]
 def rime_cute.copy.TMA_SPEC_WIRE_BYTES : Std.Usize := 136#usize
 
 /-- [rime_cute::copy::put_u32_le]:
-    Source: 'crates/rime-cute/src/copy.rs', lines 509:0-509:53
+    Source: 'crates/rime-cute/src/copy.rs', lines 438:0-438:53
     Name pattern: [rime_cute::copy::put_u32_le]
     Visibility: public -/
 @[rust_fun "rime_cute::copy::put_u32_le"]
@@ -331,7 +331,7 @@ def rime_cute.copy.put_u32_le
   Slice.update dst3 i6 i5
 
 /-- [rime_cute::copy::put_u64_le]: loop body 0:
-    Source: 'crates/rime-cute/src/copy.rs', lines 520:4-523:5
+    Source: 'crates/rime-cute/src/copy.rs', lines 449:4-452:5
     Name pattern: [rime_cute::copy::put_u64_le]
     Visibility: public -/
 @[rust_loop_body, rust_fun "rime_cute::copy::put_u64_le"]
@@ -350,7 +350,7 @@ def rime_cute.copy.put_u64_le_loop.body
   else ok (done dst)
 
 /-- [rime_cute::copy::put_u64_le]: loop 0:
-    Source: 'crates/rime-cute/src/copy.rs', lines 520:4-523:5
+    Source: 'crates/rime-cute/src/copy.rs', lines 449:4-452:5
     Name pattern: [rime_cute::copy::put_u64_le]
     Visibility: public -/
 @[rust_loop, rust_fun "rime_cute::copy::put_u64_le"]
@@ -364,7 +364,7 @@ def rime_cute.copy.put_u64_le_loop
     (dst, i)
 
 /-- [rime_cute::copy::put_u64_le]:
-    Source: 'crates/rime-cute/src/copy.rs', lines 517:0-517:53
+    Source: 'crates/rime-cute/src/copy.rs', lines 446:0-446:53
     Name pattern: [rime_cute::copy::put_u64_le]
     Visibility: public -/
 @[rust_fun "rime_cute::copy::put_u64_le"]
@@ -376,7 +376,7 @@ def rime_cute.copy.put_u64_le
   rime_cute.copy.put_u64_le_loop dst off b 0#usize
 
 /-- [rime_cute::copy::get_u32_le]:
-    Source: 'crates/rime-cute/src/copy.rs', lines 526:0-526:48
+    Source: 'crates/rime-cute/src/copy.rs', lines 455:0-455:48
     Name pattern: [rime_cute::copy::get_u32_le]
     Visibility: public -/
 @[rust_fun "rime_cute::copy::get_u32_le"]
@@ -392,7 +392,7 @@ def rime_cute.copy.get_u32_le
   ok (core.num.U32.from_le_bytes (Array.make 4#usize [ i, i2, i4, i6 ]))
 
 /-- [rime_cute::copy::get_u64_le]:
-    Source: 'crates/rime-cute/src/copy.rs', lines 530:0-530:48
+    Source: 'crates/rime-cute/src/copy.rs', lines 459:0-459:48
     Name pattern: [rime_cute::copy::get_u64_le]
     Visibility: public -/
 @[rust_fun "rime_cute::copy::get_u64_le"]
@@ -417,7 +417,7 @@ def rime_cute.copy.get_u64_le
     (Array.make 8#usize [ i, i2, i4, i6, i8, i10, i12, i14 ]))
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]: loop body 0:
-    Source: 'crates/rime-cute/src/copy.rs', lines 550:8-553:9
+    Source: 'crates/rime-cute/src/copy.rs', lines 479:8-482:9
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]
     Visibility: public -/
 @[rust_loop_body, rust_fun
@@ -440,7 +440,7 @@ def rime_cute.copy.TmaTiledSpec.encode_wire_loop0.body
   else ok (done out)
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]: loop 0:
-    Source: 'crates/rime-cute/src/copy.rs', lines 550:8-553:9
+    Source: 'crates/rime-cute/src/copy.rs', lines 479:8-482:9
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]
     Visibility: public -/
 @[rust_loop, rust_fun
@@ -455,7 +455,7 @@ def rime_cute.copy.TmaTiledSpec.encode_wire_loop0
     (out, i)
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]: loop body 1:
-    Source: 'crates/rime-cute/src/copy.rs', lines 555:8-558:9
+    Source: 'crates/rime-cute/src/copy.rs', lines 484:8-487:9
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]
     Visibility: public -/
 @[rust_loop_body, rust_fun
@@ -479,7 +479,7 @@ def rime_cute.copy.TmaTiledSpec.encode_wire_loop1.body
   else ok (done out)
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]: loop 1:
-    Source: 'crates/rime-cute/src/copy.rs', lines 555:8-558:9
+    Source: 'crates/rime-cute/src/copy.rs', lines 484:8-487:9
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]
     Visibility: public -/
 @[rust_loop, rust_fun
@@ -494,7 +494,7 @@ def rime_cute.copy.TmaTiledSpec.encode_wire_loop1
     (out, s)
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]: loop body 2:
-    Source: 'crates/rime-cute/src/copy.rs', lines 560:8-564:9
+    Source: 'crates/rime-cute/src/copy.rs', lines 489:8-493:9
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]
     Visibility: public -/
 @[rust_loop_body, rust_fun
@@ -523,7 +523,7 @@ def rime_cute.copy.TmaTiledSpec.encode_wire_loop2.body
   else ok (done out)
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]: loop 2:
-    Source: 'crates/rime-cute/src/copy.rs', lines 560:8-564:9
+    Source: 'crates/rime-cute/src/copy.rs', lines 489:8-493:9
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]
     Visibility: public -/
 @[rust_loop, rust_fun
@@ -539,7 +539,7 @@ def rime_cute.copy.TmaTiledSpec.encode_wire_loop2
     (out, j)
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]:
-    Source: 'crates/rime-cute/src/copy.rs', lines 545:4-545:58
+    Source: 'crates/rime-cute/src/copy.rs', lines 474:4-474:58
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]
     Visibility: public -/
 @[rust_fun "rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire"]
@@ -584,7 +584,7 @@ def rime_cute.copy.TmaTiledSpec.encode_wire
   ok (to_slice_mut_back5 s11)
 
 /-- [rime_cute::swizzle::{rime_cute::swizzle::TmaSwizzle}::from_code]:
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 270:4-270:53
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 271:4-271:53
     Name pattern: [rime_cute::swizzle::{rime_cute::swizzle::TmaSwizzle}::from_code]
     Visibility: public -/
 @[rust_fun "rime_cute::swizzle::{rime_cute::swizzle::TmaSwizzle}::from_code"]
@@ -601,7 +601,7 @@ def rime_cute.swizzle.TmaSwizzle.from_code
   | _ => ok none
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]: loop body 0:
-    Source: 'crates/rime-cute/src/copy.rs', lines 589:8-592:9
+    Source: 'crates/rime-cute/src/copy.rs', lines 518:8-521:9
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]
     Visibility: public -/
 @[rust_loop_body, rust_fun
@@ -622,7 +622,7 @@ def rime_cute.copy.TmaTiledSpec.decode_wire_loop0.body
   else ok (done global_dim)
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]: loop 0:
-    Source: 'crates/rime-cute/src/copy.rs', lines 589:8-592:9
+    Source: 'crates/rime-cute/src/copy.rs', lines 518:8-521:9
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]
     Visibility: public -/
 @[rust_loop, rust_fun
@@ -637,7 +637,7 @@ def rime_cute.copy.TmaTiledSpec.decode_wire_loop0
     (global_dim, i)
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]: loop body 1:
-    Source: 'crates/rime-cute/src/copy.rs', lines 595:8-598:9
+    Source: 'crates/rime-cute/src/copy.rs', lines 524:8-527:9
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]
     Visibility: public -/
 @[rust_loop_body, rust_fun
@@ -660,7 +660,7 @@ def rime_cute.copy.TmaTiledSpec.decode_wire_loop1.body
   else ok (done global_stride_bytes)
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]: loop 1:
-    Source: 'crates/rime-cute/src/copy.rs', lines 595:8-598:9
+    Source: 'crates/rime-cute/src/copy.rs', lines 524:8-527:9
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]
     Visibility: public -/
 @[rust_loop, rust_fun
@@ -677,7 +677,7 @@ def rime_cute.copy.TmaTiledSpec.decode_wire_loop1
     (global_stride_bytes, s)
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]: loop body 2:
-    Source: 'crates/rime-cute/src/copy.rs', lines 602:8-606:9
+    Source: 'crates/rime-cute/src/copy.rs', lines 531:8-535:9
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]
     Visibility: public -/
 @[rust_loop_body, rust_fun
@@ -702,7 +702,7 @@ def rime_cute.copy.TmaTiledSpec.decode_wire_loop2.body
   else ok (done (box_dim, element_stride))
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]: loop 2:
-    Source: 'crates/rime-cute/src/copy.rs', lines 602:8-606:9
+    Source: 'crates/rime-cute/src/copy.rs', lines 531:8-535:9
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]
     Visibility: public -/
 @[rust_loop, rust_fun
@@ -719,7 +719,7 @@ def rime_cute.copy.TmaTiledSpec.decode_wire_loop2
     (box_dim, element_stride, j)
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]: loop body 3:
-    Source: 'crates/rime-cute/src/copy.rs', lines 623:8-628:9
+    Source: 'crates/rime-cute/src/copy.rs', lines 552:8-557:9
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]
     Visibility: public -/
 @[rust_loop_body, rust_fun
@@ -763,7 +763,7 @@ def rime_cute.copy.TmaTiledSpec.decode_wire_loop3.body
   else ok (done err)
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]: loop 3:
-    Source: 'crates/rime-cute/src/copy.rs', lines 623:8-628:9
+    Source: 'crates/rime-cute/src/copy.rs', lines 552:8-557:9
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]
     Visibility: public -/
 @[rust_loop, rust_fun
@@ -780,7 +780,7 @@ def rime_cute.copy.TmaTiledSpec.decode_wire_loop3
     (err, d)
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]: loop body 4:
-    Source: 'crates/rime-cute/src/copy.rs', lines 630:8-635:9
+    Source: 'crates/rime-cute/src/copy.rs', lines 559:8-564:9
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]
     Visibility: public -/
 @[rust_loop_body, rust_fun
@@ -812,7 +812,7 @@ def rime_cute.copy.TmaTiledSpec.decode_wire_loop4.body
   else ok (done err)
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]: loop 4:
-    Source: 'crates/rime-cute/src/copy.rs', lines 630:8-635:9
+    Source: 'crates/rime-cute/src/copy.rs', lines 559:8-564:9
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]
     Visibility: public -/
 @[rust_loop, rust_fun
@@ -828,7 +828,7 @@ def rime_cute.copy.TmaTiledSpec.decode_wire_loop4
     (err, su)
 
 /-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]:
-    Source: 'crates/rime-cute/src/copy.rs', lines 573:4-573:66
+    Source: 'crates/rime-cute/src/copy.rs', lines 502:4-502:66
     Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]
     Visibility: public -/
 @[rust_fun "rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire"]
@@ -1045,7 +1045,7 @@ def rime_cute.storage.SmemStorage.overlay
     | core.result.Result.Err error => ok (core.result.Result.Err error, self1)
 
 /-- [rime_cute::swizzle::{impl core::cmp::PartialEq<rime_cute::swizzle::TmaSwizzle> for rime_cute::swizzle::TmaSwizzle}::eq]:
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 236:29-236:38
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 237:29-237:38
     Name pattern: [rime_cute::swizzle::{core::cmp::PartialEq<rime_cute::swizzle::TmaSwizzle, rime_cute::swizzle::TmaSwizzle>}::eq]
     Visibility: public -/
 @[rust_fun
@@ -1060,7 +1060,7 @@ def rime_cute.swizzle.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [rime_cute::swizzle::{impl core::cmp::PartialEq<rime_cute::swizzle::TmaSwizzle> for rime_cute::swizzle::TmaSwizzle}]
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 236:29-236:38
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 237:29-237:38
     Name pattern: [core::cmp::PartialEq<rime_cute::swizzle::TmaSwizzle, rime_cute::swizzle::TmaSwizzle>] -/
 @[reducible, rust_trait_impl
   "core::cmp::PartialEq<rime_cute::swizzle::TmaSwizzle, rime_cute::swizzle::TmaSwizzle>"]
@@ -1073,7 +1073,7 @@ impl_def rime_cute.swizzle.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle :
 }
 
 /-- [rime_cute::swizzle::{rime_cute::swizzle::TmaSwizzle}::max_inner_box_bytes]:
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 250:4-250:57
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 251:4-251:57
     Name pattern: [rime_cute::swizzle::{rime_cute::swizzle::TmaSwizzle}::max_inner_box_bytes]
     Visibility: public -/
 @[rust_fun
@@ -1090,7 +1090,7 @@ def rime_cute.swizzle.TmaSwizzle.max_inner_box_bytes
   | rime_cute.swizzle.TmaSwizzle.B128Atom64B => ok (some 128#u64)
 
 /-- [rime_cute::swizzle::{rime_cute::swizzle::TmaSwizzle}::requires_blackwell]:
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 262:4-262:49
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 263:4-263:49
     Name pattern: [rime_cute::swizzle::{rime_cute::swizzle::TmaSwizzle}::requires_blackwell]
     Visibility: public -/
 @[rust_fun

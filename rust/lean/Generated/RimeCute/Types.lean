@@ -24,7 +24,7 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [rime_cute::copy::TmaDataType]
-    Source: 'crates/rime-cute/src/copy.rs', lines 254:0-271:1
+    Source: 'crates/rime-cute/src/copy.rs', lines 183:0-200:1
     Visibility: public -/
 @[rime_discriminant u32]
 inductive copy.TmaDataType where
@@ -46,7 +46,7 @@ inductive copy.TmaDataType where
 | U6x16Align16B : copy.TmaDataType
 
 /-- [rime_cute::copy::TmaInterleave]
-    Source: 'crates/rime-cute/src/copy.rs', lines 404:0-408:1
+    Source: 'crates/rime-cute/src/copy.rs', lines 333:0-337:1
     Visibility: public -/
 @[rime_discriminant u32]
 inductive copy.TmaInterleave where
@@ -55,7 +55,7 @@ inductive copy.TmaInterleave where
 | B32 : copy.TmaInterleave
 
 /-- [rime_cute::copy::TmaL2Promotion]
-    Source: 'crates/rime-cute/src/copy.rs', lines 434:0-439:1
+    Source: 'crates/rime-cute/src/copy.rs', lines 363:0-368:1
     Visibility: public -/
 @[rime_discriminant u32]
 inductive copy.TmaL2Promotion where
@@ -65,7 +65,7 @@ inductive copy.TmaL2Promotion where
 | B256 : copy.TmaL2Promotion
 
 /-- [rime_cute::copy::TmaOobFill]
-    Source: 'crates/rime-cute/src/copy.rs', lines 457:0-460:1
+    Source: 'crates/rime-cute/src/copy.rs', lines 386:0-389:1
     Visibility: public -/
 @[rime_discriminant u32]
 inductive copy.TmaOobFill where
@@ -73,7 +73,7 @@ inductive copy.TmaOobFill where
 | NanRequestZeroFma : copy.TmaOobFill
 
 /-- [rime_cute::copy::TmaWireError]
-    Source: 'crates/rime-cute/src/copy.rs', lines 478:0-490:1
+    Source: 'crates/rime-cute/src/copy.rs', lines 407:0-419:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive copy.TmaWireError where
@@ -103,7 +103,7 @@ inductive swizzle.TmaSwizzle where
 | B128Atom64B : swizzle.TmaSwizzle
 
 /-- [rime_cute::copy::TmaTiledSpec]
-    Source: 'crates/rime-cute/src/copy.rs', lines 496:0-507:1
+    Source: 'crates/rime-cute/src/copy.rs', lines 425:0-436:1
     Visibility: public -/
 structure copy.TmaTiledSpec where
   rank : Std.U32

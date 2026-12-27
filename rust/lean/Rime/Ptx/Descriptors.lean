@@ -49,10 +49,10 @@ private theorem tma_mask (bits : Std.U8) (x : Std.U64)
   step as ⟨mask, hm⟩
   step as ⟨shift, hs⟩
   step as ⟨line, hl⟩
+  simp only [lift, bind_ok]
   step as ⟨delta, hd⟩
   have hhigh : (line &&& mask).val = (x.val >>> 7) &&& (2 ^ bits.val - 1) := by
     rw [UScalar.val_and, hl, hs, hm, hpv]
-    rfl
   have fit : (line &&& mask).val ≤ 7 := by rw [hhigh]; exact le_trans Nat.and_le_right (by omega)
   show (x ^^^ delta).val = _
   rw [UScalar.val_xor, hd, U64.size_def, U64.numBits_def, UScalarTy.U64_numBits_eq]
@@ -392,7 +392,7 @@ theorem swizzle_mn_major_lbo_sbo_spec (swz : _root_.rime_cute.swizzle.SwizzleMod
     simp only [_root_.rime_cute.swizzle.swizzle_mn_major_lbo_sbo]
     apply WP.spec_bind (sat 32#u32 (by decide))
     intro i hi
-    step as ⟨i1, hi1  ⟩
+    step as ⟨i1, hi1⟩
     have hw : (32#u32 : Std.U32).val = 32 := by decide
     simp only [mnMajorOffsets, Prod.mk.injEq]
     exact ⟨by rw [hi, hw], by omega⟩
@@ -401,7 +401,7 @@ theorem swizzle_mn_major_lbo_sbo_spec (swz : _root_.rime_cute.swizzle.SwizzleMod
     apply WP.spec_bind (sat 64#u32 (by decide))
     intro i hi
     step as ⟨i1, hi1⟩
-  have hw : (64#u32 : Std.U32).val = 64 := by decide
+    have hw : (64#u32 : Std.U32).val = 64 := by decide
     simp only [mnMajorOffsets, Prod.mk.injEq]
     exact ⟨by rw [hi, hw], by omega⟩
   | B128 =>
@@ -629,7 +629,15 @@ theorem decode_smem_matrix_desc_spec (d : Std.U64) :
       nvSwizzle sw = nvOfCode code.val ⦄ := by
     have codes : code = 0#u64 ∨ code = 1#u64 ∨ code = 2#u64 ∨ code = 3#u64 := by
       scalar_tac
-    rcases codes with rfl | rfl | rfl | rfl <;> apply WP.spec_ok <;> rfl
+    obtain ⟨sw, dec, nv⟩ : ∃ sw, _root_.rime_cute.swizzle.SwizzleMode.from_desc_code code = ok sw ∧
+        nvSwizzle sw = nvOfCode code.val := by
+      rcases codes with rfl | rfl | rfl | rfl
+      · exact ⟨.None, rfl, rfl⟩
+      · exact ⟨.B128, rfl, rfl⟩
+      · exact ⟨.B64, rfl, rfl⟩
+      · exact ⟨.B32, rfl, rfl⟩
+    rw [dec, WP.spec_ok]
+    exact nv
   apply WP.spec_bind hsw
   intro sw hswv
   step as ⟨i1, hi1⟩

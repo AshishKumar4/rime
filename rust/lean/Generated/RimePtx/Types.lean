@@ -24,7 +24,7 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [rime_cute::copy::TmaSpecError]
-    Source: 'crates/rime-cute/src/copy.rs', lines 231:0-231:21
+    Source: 'crates/rime-cute/src/copy.rs', lines 160:0-160:21
     Name pattern: [rime_cute::copy::TmaSpecError]
     Visibility: public -/
 @[rime_discriminant isize, rust_type "rime_cute::copy::TmaSpecError"]
@@ -47,7 +47,7 @@ inductive rime_cute.copy.TmaSpecError where
 | ArithmeticOverflow : rime_cute.copy.TmaSpecError
 
 /-- [rime_cute::copy::TmaDataType]
-    Source: 'crates/rime-cute/src/copy.rs', lines 254:0-254:20
+    Source: 'crates/rime-cute/src/copy.rs', lines 183:0-183:20
     Name pattern: [rime_cute::copy::TmaDataType]
     Visibility: public -/
 @[rime_discriminant u32, rust_type "rime_cute::copy::TmaDataType"]
@@ -70,7 +70,7 @@ inductive rime_cute.copy.TmaDataType where
 | U6x16Align16B : rime_cute.copy.TmaDataType
 
 /-- [rime_cute::copy::TmaInterleave]
-    Source: 'crates/rime-cute/src/copy.rs', lines 404:0-404:22
+    Source: 'crates/rime-cute/src/copy.rs', lines 333:0-333:22
     Name pattern: [rime_cute::copy::TmaInterleave]
     Visibility: public -/
 @[rime_discriminant u32, rust_type "rime_cute::copy::TmaInterleave"]
@@ -80,7 +80,7 @@ inductive rime_cute.copy.TmaInterleave where
 | B32 : rime_cute.copy.TmaInterleave
 
 /-- [rime_cute::copy::TmaL2Promotion]
-    Source: 'crates/rime-cute/src/copy.rs', lines 434:0-434:23
+    Source: 'crates/rime-cute/src/copy.rs', lines 363:0-363:23
     Name pattern: [rime_cute::copy::TmaL2Promotion]
     Visibility: public -/
 @[rime_discriminant u32, rust_type "rime_cute::copy::TmaL2Promotion"]
@@ -91,7 +91,7 @@ inductive rime_cute.copy.TmaL2Promotion where
 | B256 : rime_cute.copy.TmaL2Promotion
 
 /-- [rime_cute::copy::TmaOobFill]
-    Source: 'crates/rime-cute/src/copy.rs', lines 457:0-457:19
+    Source: 'crates/rime-cute/src/copy.rs', lines 386:0-386:19
     Name pattern: [rime_cute::copy::TmaOobFill]
     Visibility: public -/
 @[rime_discriminant u32, rust_type "rime_cute::copy::TmaOobFill"]
@@ -100,7 +100,7 @@ inductive rime_cute.copy.TmaOobFill where
 | NanRequestZeroFma : rime_cute.copy.TmaOobFill
 
 /-- [rime_cute::copy::TmaWireError]
-    Source: 'crates/rime-cute/src/copy.rs', lines 478:0-478:21
+    Source: 'crates/rime-cute/src/copy.rs', lines 407:0-407:21
     Name pattern: [rime_cute::copy::TmaWireError]
     Visibility: public -/
 @[rime_discriminant isize, rust_type "rime_cute::copy::TmaWireError"]
@@ -118,7 +118,7 @@ inductive rime_cute.copy.TmaWireError where
 | TooManyBindings : Std.Usize → rime_cute.copy.TmaWireError
 
 /-- [rime_cute::swizzle::TmaSwizzle]
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 237:0-237:19
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 238:0-238:19
     Name pattern: [rime_cute::swizzle::TmaSwizzle]
     Visibility: public -/
 @[rime_discriminant u32, rust_type "rime_cute::swizzle::TmaSwizzle"]
@@ -132,7 +132,7 @@ inductive rime_cute.swizzle.TmaSwizzle where
 | B128Atom64B : rime_cute.swizzle.TmaSwizzle
 
 /-- [rime_cute::copy::TmaTiledSpec]
-    Source: 'crates/rime-cute/src/copy.rs', lines 496:0-496:23
+    Source: 'crates/rime-cute/src/copy.rs', lines 425:0-425:23
     Name pattern: [rime_cute::copy::TmaTiledSpec]
     Visibility: public -/
 @[rust_type "rime_cute::copy::TmaTiledSpec"]
@@ -171,7 +171,7 @@ structure rime_cute.storage.SmemStorage where
   alignment : Std.U32
 
 /-- [rime_cute::swizzle::SwizzleMode]
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 135:0-135:20
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 136:0-136:20
     Name pattern: [rime_cute::swizzle::SwizzleMode]
     Visibility: public -/
 @[rime_discriminant isize, rust_type "rime_cute::swizzle::SwizzleMode"]
