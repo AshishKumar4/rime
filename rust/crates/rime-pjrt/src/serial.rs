@@ -34,7 +34,7 @@ use crate::sharding::{Axis, Dim, Sharding, Split};
 const DOMAIN: &str = "rime.pjrt.executable";
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 9;
+const FORMAT: u32 = 10;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -466,7 +466,7 @@ variants!(Kind {
 });
 fields!(Split { counts, places, shares });
 fields!(Sharding { devices, dims, replicated, unreduced });
-fields!(Dim { axes, open });
+fields!(Dim { axes, open, priority });
 fields!(Axis { stride, size });
 
 variants!(Schedule { 0 => Host(plan), 1 => Device { classes, placements } });

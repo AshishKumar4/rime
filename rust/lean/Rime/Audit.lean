@@ -975,6 +975,12 @@ def guarantees : List Guarantee := [
       block on its own submitted event after every step: all ranks are done or a host submission or \
       device step can advance. Assumes independent launchers, returning local callbacks and collectives \
       that complete once their participants arrive" },
+  { entry := `rime_graph.ranks.agree,
+    proof := `Rime.Graph.Ranks.accepted_window_order
+    domain := "accepted schedules and any common selection of collective signatures: registering \
+      once per communicator at its first selected occurrence is ordered by a common strictly increasing \
+      numbering with matching first occurrences on every participant. Assumes agreed offsets and does \
+      not model NCCL's implementation or driver failures" },
   -- Stage 5 in-process XLA:GPU library (`rime-xla`):
   { entry := `rime_xla.wire.ArchSuffix.from_u8_opt,
     proof := `Rime.Xla.arch_suffix_from_u8_opt_spec

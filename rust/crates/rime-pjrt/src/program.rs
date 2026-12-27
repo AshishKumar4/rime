@@ -70,7 +70,7 @@ pub struct Program {
     pub origins: BTreeMap<Value, Origin>,
     /// The bytes a second that each way of the links between devices along an axis carries, where the program says it
     /// (`rime.links`, by its meshes' names of axes), as its caller measured them.
-    pub links: Vec<(Axis, f64)>,
+    pub links: Vec<(Vec<u32>, f64)>,
 }
 
 /// Where a value was made, as its program says: the name of the place (JAX's name stack), the file and line of its
@@ -508,7 +508,7 @@ impl Builder {
 
     /// The speeds of links along axes that the module `root` says: `rime.links`, a dictionary of each axis's name and
     /// the bytes a second that each way of its links carries.
-    fn links(&self, root: OpId) -> Result<Vec<(Axis, f64)>, Error> {
+    fn links(&self, root: OpId) -> Result<Vec<(Vec<u32>, f64)>, Error> {
         const NAME: &str = "rime.links";
         let Some(attr) = self.attr(root, NAME) else {
             return Ok(Vec::new());
@@ -2463,7 +2463,7 @@ mod tests {
             Program::read(module.as_bytes()).map(|program| program.links)
         };
         let links = read("data = 1.0e+09 : f64, model = 4.5e+11 : f64").expect("links");
-        assert_eq!(links, [(Axis { stride: 2, size: 2 }, 1e9), (Axis { stride: 1, size: 2 }, 4.5e11)]);
+        assert_eq!(links, [(vec![0, 0, 1, 1], 1e9), (vec![0, 1, 0, 1], 4.5e11)]);
         assert!(read("rows = 1.0e+09 : f64").is_err());
         assert!(read("data = 0.0 : f64").is_err());
     }

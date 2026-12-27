@@ -33,6 +33,7 @@ struct Meeting {
 };
 struct World {
     int joined = 0, connected = 0, left = 0;
+    std::map<uint64_t, int> registrations;
     std::map<uint64_t, Meeting> meetings;
     // All that was sent, by who sent it and to whom, and how often it was asked for.
     std::map<std::pair<int, int>, std::vector<std::pair<Call, std::vector<uint8_t>>>> sent;
@@ -44,6 +45,8 @@ struct Comm {
     CUcontext context;
     bool one_graph;      // Whether graphs need no events of it.
     uint64_t met = 0;
+    uint64_t registered = 0;
+    std::map<void*, size_t> windows{};
     int captured = 0;    // Collectives in graphs that are still there.
     bool connected = false;
     bool aborted = false;
@@ -412,12 +415,36 @@ ncclResult_t ncclCommInitRankConfig(ncclComm_t* out, int ranks, ncclUniqueId uni
     later(comm, join);
     return ncclInProgress;
 }
+ncclResult_t ncclCommWindowRegister(ncclComm_t handle, void* address, size_t bytes, ncclWindow_t* window, int flags) {
+    auto* comm = of(handle);
+    uint64_t round;
+    {
+        Guard guard(lock);
+        if (!address || !bytes || !window || comm->context != current || flags != NCCL_WIN_COLL_SYMMETRIC)
+            return ncclInvalidArgument;
+        if (!comm->windows.emplace(address, bytes).second) return ncclInvalidUsage;
+        if (depth) note("put-off");
+        round = comm->registered++;
+        ++comm->world->registrations[round];
+        *window = reinterpret_cast<ncclWindow_t>(address);
+        note("register-window ", id(comm));
+    }
+    return until([=] { return comm->world->registrations[round] == comm->ranks; });
+}
+ncclResult_t ncclCommWindowDeregister(ncclComm_t handle, ncclWindow_t window) {
+    Guard guard(lock);
+    auto* comm = of(handle);
+    if (comm->context != current || !comm->windows.erase(window)) return ncclInvalidArgument;
+    note("deregister-window ", id(comm));
+    return ncclSuccess;
+}
 ncclResult_t ncclCommDestroy(ncclComm_t handle) {
     Comm* comm = of(handle);
     {
         Guard guard(lock);
         if (comm->error != ncclSuccess) note("used-after-error");
         if (comm->captured) note("communicator-destroyed-early");
+        if (!comm->windows.empty()) note("window-leaked");
         ++comm->world->left;
     }
     ncclResult_t left = until([=] { return comm->world->left >= comm->ranks; });

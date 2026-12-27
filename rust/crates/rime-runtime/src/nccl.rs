@@ -163,6 +163,8 @@ functions! {
     comm_init = "ncclCommInitRankConfig": fn(*mut Handle, c_int, UniqueId, c_int, *mut Config);
     comm_destroy = "ncclCommDestroy": fn(Handle);
     comm_abort = "ncclCommAbort": fn(Handle);
+    window_register = "ncclCommWindowRegister": fn(Handle, *mut c_void, usize, *mut *mut c_void, c_int);
+    window_deregister = "ncclCommWindowDeregister": fn(Handle, *mut c_void);
     comm_count = "ncclCommCount": fn(Handle, *mut c_int);
     comm_rank = "ncclCommUserRank": fn(Handle, *mut c_int);
     async_error = "ncclCommGetAsyncError": fn(Handle, *mut c_int);
@@ -256,6 +258,31 @@ impl Nccl {
             })?;
         }
         self.check(call, code)
+    }
+
+    /// # Safety
+    /// The handle is exclusively held. All ranks register one live,
+    /// exportable VMM allocation each with equal collective offsets.
+    pub(crate) unsafe fn register(
+        &self, handle: Handle, address: u64, length: usize,
+    ) -> Result<*mut c_void, RuntimeError> {
+        const NCCL_WIN_COLL_SYMMETRIC: c_int = 1;
+        let mut window = null_mut();
+        // SAFETY: the caller supplies the allocation and peer contract.
+        // Registration runs outside any NCCL group on the capture thread.
+        unsafe {
+            let code = (self.window_register)(handle, address as *mut _, length, &mut window, NCCL_WIN_COLL_SYMMETRIC);
+            self.finish("ncclCommWindowRegister", handle, code)?;
+        }
+        // NCCL returns null on success when window support is disabled.
+        Ok(window)
+    }
+
+    /// # Safety
+    /// The handle is exclusively held and the window has no pending use.
+    pub(crate) unsafe fn deregister(&self, handle: Handle, window: *mut c_void) -> Result<(), RuntimeError> {
+        // SAFETY: this is the window's communicator and its only release.
+        unsafe { self.finish("ncclCommWindowDeregister", handle, (self.window_deregister)(handle, window)) }
     }
 
     /// Joins the communicator `id` as rank `own` of `ranks`, once all of them have come.
