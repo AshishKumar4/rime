@@ -585,6 +585,7 @@ impl MilpSession {
         )
     }
 
+    #[cfg(test)]
     fn build_region_cert_gadget(
         &self,
         spec: &RegionPriceSpec,
@@ -641,10 +642,14 @@ impl MilpSession {
             );
         }
         if let Some(ref cspec) = self.chunk_spec {
-            return certify_chunk_globally_optimal(
-                &self.extract_graph,
-                &self.chunk_works,
+            let p = ChunkCertPricing {
+                graph: &self.extract_graph,
+                chunk_works: &self.chunk_works,
                 cspec,
+                root_class: self.root_class,
+            };
+            return certify_globally_optimal(
+                &self.extract_graph,
                 self.root_class,
                 returned_choices,
                 returned_cost,
@@ -652,6 +657,7 @@ impl MilpSession {
                 None,
                 cert_node_budget,
                 verify_step_budget,
+                &p,
             );
         }
         Ok(false)
@@ -1635,6 +1641,13 @@ where
     Some((problem, Objective { levels }, Choice { chosen, rank }))
 }
 
+fn sorted_unique_nodes(returned_choices: &BTreeMap<usize, usize>) -> Vec<usize> {
+    let mut returned_nodes: Vec<usize> = returned_choices.values().copied().collect();
+    returned_nodes.sort_unstable();
+    returned_nodes.dedup();
+    returned_nodes
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_region_cert_gadget_for(
     graph: &ExtractGraph,
@@ -1644,11 +1657,8 @@ fn build_region_cert_gadget_for(
     returned_choices: &BTreeMap<usize, usize>,
     returned_cost: &ExactCost,
 ) -> Option<(ChoiceProblem, Objective, Choice)> {
-    let mut returned_nodes: Vec<usize> = returned_choices.values().copied().collect();
-    returned_nodes.sort_unstable();
-    returned_nodes.dedup();
     let mut inc_extras: Vec<(usize, f64)> = Vec::new();
-    for &nid in &returned_nodes {
+    for nid in sorted_unique_nodes(returned_choices) {
         let (_, reads_state, extra) = region_works.get(nid)?;
         if *extra != 0.0 {
             let lvl_idx = match spec.schedule {
@@ -1705,11 +1715,8 @@ fn build_chunk_cert_gadget_for(
     returned_choices: &BTreeMap<usize, usize>,
     returned_cost: &ExactCost,
 ) -> Option<(ChoiceProblem, Objective, Choice)> {
-    let mut returned_nodes: Vec<usize> = returned_choices.values().copied().collect();
-    returned_nodes.sort_unstable();
-    returned_nodes.dedup();
     let mut inc_extras: Vec<(usize, f64)> = Vec::new();
-    for &nid in &returned_nodes {
+    for nid in sorted_unique_nodes(returned_choices) {
         let (_, extra) = chunk_works.get(nid)?;
         if *extra != 0.0 {
             inc_extras.push((0, *extra));
@@ -2056,47 +2063,8 @@ pub(crate) fn certify_region_globally_optimal(
     cert_node_budget: usize,
     verify_step_budget: usize,
 ) -> Result<bool, AlgebraError> {
-    let pricing = RegionCertPricing { graph, region_works, spec, root_class };
-    certify_globally_optimal(
-        graph,
-        root_class,
-        returned_choices,
-        returned_cost,
-        oracle,
-        precomputed_trace,
-        cert_node_budget,
-        verify_step_budget,
-        &pricing,
-    )
-}
-
-/// Certifies that `returned_choices` is globally optimal for a `ChunkPriceSpec` via
-/// [`certify_globally_optimal`].
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn certify_chunk_globally_optimal(
-    graph: &ExtractGraph,
-    chunk_works: &[(Work, f64)],
-    cspec: &ChunkPriceSpec,
-    root_class: usize,
-    returned_choices: &BTreeMap<usize, usize>,
-    returned_cost: &ExactCost,
-    oracle: Option<&dyn MilpOracle>,
-    precomputed_trace: Option<&SearchTree>,
-    cert_node_budget: usize,
-    verify_step_budget: usize,
-) -> Result<bool, AlgebraError> {
-    let pricing = ChunkCertPricing { graph, chunk_works, cspec, root_class };
-    certify_globally_optimal(
-        graph,
-        root_class,
-        returned_choices,
-        returned_cost,
-        oracle,
-        precomputed_trace,
-        cert_node_budget,
-        verify_step_budget,
-        &pricing,
-    )
+    let p = RegionCertPricing { graph, region_works, spec, root_class };
+    certify_globally_optimal(graph, root_class, returned_choices, returned_cost, oracle, precomputed_trace, cert_node_budget, verify_step_budget, &p)
 }
 
 #[cfg(test)]
