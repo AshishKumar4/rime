@@ -1,0 +1,278 @@
+//! One compiler target across processes. Device ids are global, device
+//! ordinals belong to the owning process, and partition ids follow the
+//! executable's assignment even when it interleaves several processes.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rime_canon::framing::{DigestWriter, to_hex};
+use rime_xla::wire::DeviceTarget;
+
+use crate::compile::Target;
+use crate::exchange::{Message, Peer, Room};
+use crate::{BUILD, Error, Value};
+
+mod link;
+pub(crate) use link::{Question, Answer, Session};
+use link::Link;
+
+/// One process's description, before numbering the devices globally.
+pub(crate) struct Node {
+    pub(crate) process: i32,
+    pub(crate) partition: Option<i32>,
+    pub(crate) count: i32,
+    pub(crate) model: String,
+    pub(crate) device: Option<DeviceTarget>,
+    pub(crate) memory: Option<u64>,
+    pub(crate) links: Vec<(i64, i64)>,
+    pub(crate) build: String,
+    pub(crate) host: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Location {
+    pub process: i32,
+    pub ordinal: i32,
+    pub partition: i32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Topology {
+    pub process: i32,
+    owners: Vec<Location>,
+}
+
+impl Topology {
+    pub(crate) fn standalone(&mut self, count: usize, partition: Option<i32>) {
+        if let Some(partition) = partition {
+            self.owners = (0..count).map(|ordinal| Location { process: 0, ordinal: ordinal as i32, partition }).collect();
+        }
+    }
+
+    pub(crate) fn described(&self) -> bool { !self.owners.is_empty() }
+
+    pub fn location(&self, device: i64) -> Option<Location> {
+        let ordinal = i32::try_from(device).ok().filter(|id| *id >= 0)?;
+        if self.owners.is_empty() {
+            Some(Location { process: 0, ordinal, partition: 0 })
+        } else {
+            self.owners.get(ordinal as usize).copied()
+        }
+    }
+
+    pub fn local(&self, device: i64) -> Result<usize, Error> {
+        let at = self.location(device).ok_or_else(|| Error::not_found(format!("no device {device}")))?;
+        if at.process != self.process {
+            return Err(Error::invalid(format!("device {device} is on process {}, not {}", at.process, self.process)));
+        }
+        Ok(at.ordinal as usize)
+    }
+}
+
+/// PJRT supplies the store for the lifetime of the client. A load
+/// borrows it and an executable never retains its callbacks.
+pub trait Store {
+    fn get(&self, key: &str) -> Result<Vec<u8>, Error>;
+    fn put(&self, key: &str, value: &[u8]) -> Result<(), Error>;
+}
+
+#[derive(Default)]
+pub(crate) struct Processes {
+    pub(crate) process: i32,
+    pub(crate) count: i32,
+    pub(crate) partition: Option<i32>,
+}
+
+impl Processes {
+    pub(crate) fn parse(options: &mut Vec<(String, Value)>) -> Result<Self, Error> {
+        let mut nodes = Self { count: 1, ..Self::default() };
+        for (name, value) in options.extract_if(.., |(name, _)| {
+            matches!(name.as_str(), "node_id" | "num_nodes" | "partition_index")
+        }) {
+            let Value::Integer(value) = value else {
+                return Err(Error::invalid(format!("{name} must be an integer")));
+            };
+            let number = i32::try_from(value).ok().filter(|n| *n >= 0)
+                .ok_or_else(|| Error::invalid(format!("invalid {name}: {value}")))?;
+            match name.as_str() {
+                "node_id" => nodes.process = number,
+                "num_nodes" => nodes.count = number,
+                _ => nodes.partition = Some(number),
+            }
+        }
+        nodes.check()?;
+        Ok(nodes)
+    }
+
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        if !(0..self.count).contains(&self.process) || self.partition.is_some_and(|id| id < 0) {
+            return Err(Error::invalid(format!("invalid node {} of {} in {:?}", self.process, self.count, self.partition)));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Cluster {
+    link: Arc<Link>,
+    loads: Mutex<HashMap<String, u64>>,
+}
+
+impl Cluster {
+    /// Publish first, then read in process order. All participants see
+    /// the same peer graph and compile against the same memory budget.
+    pub(crate) fn connect(target: &mut Target, nodes: Processes, store: &dyn Store) -> Result<Self, Error> {
+        let key = |process| format!("rime/topology/{process}");
+        let count = i32::try_from(target.devices.len()).map_err(|_| Error::invalid("too many PJRT device ids"))?;
+        let local = Node {
+            process: nodes.process,
+            partition: nodes.partition,
+            count,
+            model: target.model.clone(),
+            device: target.device,
+            memory: target.memory,
+            links: target.peers.iter().copied().collect(),
+            build: BUILD.to_owned(),
+            host: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .map_err(|why| Error::unavailable(format!("cannot identify the host: {why}")))?,
+        };
+        store.put(&key(local.process), &local.encode()?)?;
+        let mut all = Vec::new();
+        let mut total = 0i32;
+        for process in 0..nodes.count {
+            let node = Node::decode(&store.get(&key(process))?)?;
+            if node.process != process || node.count <= 0 || node.build != BUILD || node.device != local.device
+                || node.model != local.model || node.partition.is_some() != local.partition.is_some()
+            {
+                return Err(Error::precondition(format!("incompatible PJRT topology on process {process}")));
+            }
+            total = total.checked_add(node.count).ok_or_else(|| Error::invalid("too many PJRT device ids"))?;
+            all.push(node);
+        }
+        // Assign consecutive ids to a fabric partition, then to a process.
+        let one_host = all.iter().all(|node| node.host == local.host);
+        if local.partition.is_none() {
+            let mut hosts = HashMap::new();
+            for node in &mut all {
+                let next = hosts.len() as i32;
+                node.partition = Some(*hosts.entry(node.host.clone()).or_insert(next));
+            }
+        }
+        all.sort_by_key(|node| node.partition);
+        target.devices = (0..i64::from(total)).collect();
+        target.peers.clear();
+        target.topology.process = nodes.process;
+        let owners = &mut target.topology.owners;
+        owners.clear();
+        for node in all {
+            let base = owners.len() as i64;
+            let valid = 0..i64::from(node.count);
+            for (a, b) in node.links {
+                if !valid.contains(&a) || !valid.contains(&b) {
+                    return Err(Error::invalid(format!("unknown local peer on process {}", node.process)));
+                }
+                target.peers.insert((base + a, base + b));
+            }
+            if let Some(bytes) = node.memory {
+                target.memory = Some(target.memory.map_or(bytes, |n| n.min(bytes)));
+            }
+            owners.extend((0..node.count).map(|ordinal| Location {
+                process: node.process, ordinal, partition: node.partition.expect("assigned above"),
+            }));
+        }
+        let link = Link::open(nodes.process, nodes.count, one_host, store)?;
+        Ok(Self { link: Arc::new(link), loads: Mutex::default() })
+    }
+}
+
+/// The immutable mapping from each local launcher to a global program
+/// rank. A new load of an identical program gets its own sequence.
+pub struct Team {
+    devices: Vec<i64>,
+    ranks: Vec<u32>,
+    across: Option<Across>,
+}
+
+struct Across {
+    link: Arc<Link>,
+    name: String,
+    next: AtomicU64,
+    process: u32,
+    participants: Vec<u32>,
+}
+
+impl Team {
+    pub(crate) fn new(
+        devices: &[i64], topology: &Topology, cluster: Option<&Cluster>, fingerprint: &str,
+    ) -> Result<Self, Error> {
+        let mut ranks = Vec::new();
+        for (rank, &id) in (0..).zip(devices) {
+            let at = topology.location(id).ok_or_else(|| Error::invalid(format!("no device {id}")))?;
+            if at.process == topology.process { ranks.push(rank); }
+        }
+        let across = cluster.filter(|_| !ranks.is_empty() && ranks.len() < devices.len()).map(|cluster| {
+            let mut key = DigestWriter::new(b"rime.distributed.load");
+            key.write_str(fingerprint);
+            for &device in devices { key.write_i64(device); }
+            let key = to_hex(&key.finalize().0);
+            let mut loads = cluster.loads.lock().unwrap_or_else(PoisonError::into_inner);
+            let serial = loads.entry(key.clone()).or_default();
+            *serial += 1;
+            let mut owners: Vec<_> = devices.iter().map(|&id| topology.location(id).expect("device checked").process).collect();
+            owners.sort_unstable();
+            owners.dedup();
+            let process = owners.partition_point(|&owner| owner < topology.process) as u32;
+            Across {
+                link: cluster.link.clone(), name: format!("{key}/{serial}"), next: AtomicU64::new(0),
+                process, participants: (0..owners.len() as u32).collect(),
+            }
+        });
+        Ok(Self { devices: devices.to_vec(), ranks, across })
+    }
+
+    pub fn ranks(&self) -> &[u32] { &self.ranks }
+
+    pub fn local_devices(&self) -> impl Iterator<Item = i64> + '_ {
+        self.ranks.iter().map(|&rank| self.devices[rank as usize])
+    }
+
+    pub fn distributed(&self) -> bool { self.across.is_some() }
+
+    /// A reentrant host callback can outlive the same call on another
+    /// process. Reuse an instance only if every owner has finished it.
+    /// The new invocation number also names any fresh graph it needs.
+    pub fn instance(&self, idle: &[u64]) -> Result<u64, Error> {
+        let Some(across) = &self.across else { return Ok(0) };
+        let turn = across.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let key = (format!("{}/pool", across.name), turn);
+        let session = Session::new(across.link.clone(), key, across.participants.len());
+        let mine = idle.iter().flat_map(|id| id.to_le_bytes()).collect();
+        let message = Message::Gather { group: across.participants.clone(), result: None, mine };
+        let all = session.gather(across.process, message);
+        session.leave(across.process, Message::Leave { failed: all.is_err() });
+        let all = all?;
+        Ok(idle.iter().copied().filter(|id| {
+            all.iter().all(|list| list.chunks_exact(8).any(|bytes| bytes == id.to_le_bytes()))
+        }).min().unwrap_or(turn))
+    }
+
+    pub fn build<T: Send, R: Send>(
+        &self, instance: u64, devices: Vec<T>, each: impl Fn(Peer<'_>, T) -> Result<R, Error> + Sync,
+    ) -> Result<Vec<R>, Error> {
+        let session = self.across.as_ref().map(|across| {
+            let id = (format!("{}/graph", across.name), instance);
+            Session::new(across.link.clone(), id, self.devices.len())
+        });
+        Room::among(&self.ranks, session, devices, each)
+    }
+
+    pub fn run<T: Send, R: Send>(
+        &self, devices: Vec<T>, each: impl Fn(Peer<'_>, T) -> Result<R, Error> + Sync,
+    ) -> Result<Vec<R>, Error> {
+        let session = self.across.as_ref().map(|across| {
+            let id = across.next.fetch_add(1, Ordering::Relaxed);
+            Session::new(across.link.clone(), (across.name.clone(), id), self.devices.len())
+        });
+        Room::among(&self.ranks, session, devices, each)
+    }
+}

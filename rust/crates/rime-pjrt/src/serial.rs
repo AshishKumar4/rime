@@ -466,6 +466,39 @@ fields!(DeviceTarget {
 });
 variants!(ArchSuffix { 0 => Base, 1 => Accelerated });
 
+use crate::cluster::{Answer, Node, Question};
+use crate::exchange::Message;
+fields!(Node { process, partition, count, model, device, memory, links, build, host });
+fields!(Question { session, count, ticket, rank, message });
+fields!(Answer { ticket, values, error });
+variants!(Message {
+    0 => Gather { group, result, mine },
+    1 => Leave { failed },
+});
+
+macro_rules! packets {
+    ($($ty:ty),*) => {$(
+        impl $ty {
+            pub(crate) fn encode(&self) -> Result<Vec<u8>, Error> {
+                let mut out = Writer::default();
+                self.put(&mut out)?;
+                Ok(out.bytes)
+            }
+
+            pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Error> {
+                let mut from = Reader { bytes, at: 0, kernels: Vec::new() };
+                let packet = from.field(stringify!($ty))?;
+                if from.at != bytes.len() {
+                    return Err(Error::invalid("trailing bytes in a process message"));
+                }
+                Ok(packet)
+            }
+        }
+    )*};
+}
+
+packets!(Node, Question, Answer);
+
 fields!(Exchange { kind, groups });
 variants!(Kind {
     0 => AllReduce(by),

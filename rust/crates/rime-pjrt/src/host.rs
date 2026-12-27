@@ -12,7 +12,8 @@ use crate::Error;
 use crate::client::{Backend, Event, Held, Loaded, Memory, Release, Run};
 use crate::compile::{Action, Compiled, Target};
 use crate::eval::{self, Bytes};
-use crate::exchange::{Peers, Room};
+use crate::cluster::Team;
+use crate::exchange::Peers;
 use crate::program::Space;
 
 /// The host, as several devices.
@@ -129,6 +130,8 @@ impl Backend for Host {
         &self.target
     }
 
+    fn target_mut(&mut self) -> &mut Target { &mut self.target }
+
     fn kind(&self, _: i64) -> &str {
         "host"
     }
@@ -139,7 +142,8 @@ impl Backend for Host {
     }
 
     /// The host's memory, whichever the device's is to be.
-    fn allocate(&self, _: i64, _: Space, bytes: usize) -> Result<Arc<dyn Memory>, Error> {
+    fn allocate(&self, device: i64, _: Space, bytes: usize) -> Result<Arc<dyn Memory>, Error> {
+        self.target.topology.local(device)?;
         // Its devices' memory is the host's.
         let held = eval::zeroed(bytes).map_err(|_| Error::exhausted(format!("no memory for {bytes} bytes of a device's")))?;
         Ok(Arc::new(HostMemory(RwLock::new(held))))
@@ -148,26 +152,28 @@ impl Backend for Host {
     /// The host's memory there, as its devices' memory is; the host has no streams to wait for.
     fn view(
         &self,
-        _: (i64, Space),
+        (device, _): (i64, Space),
         (address, bytes): (u64, usize),
         release: Release,
         _: Option<u64>,
     ) -> Result<(Arc<dyn Memory>, Event), Error> {
+        self.target.topology.local(device)?;
         let view = HostView { address, bytes, release: std::sync::Mutex::new(Some(release)) };
         Ok((Arc::new(view), Event::over(Ok(()))))
     }
 
-    fn load(&self, compiled: Arc<Compiled>, devices: &[i64]) -> Result<Arc<dyn Loaded>, Error> {
-        let mut constants = Vec::with_capacity(devices.len());
-        for (own, _) in (0..).zip(devices) {
+    fn load(&self, compiled: Arc<Compiled>, team: Team) -> Result<Arc<dyn Loaded>, Error> {
+        let mut constants = Vec::with_capacity(team.ranks().len());
+        for &own in team.ranks() {
             let content = compiled.tensors.iter().map(|tensor| tensor.content(own));
             constants.push(content.collect::<Result<_, _>>()?);
         }
-        Ok(Arc::new(HostProgram { compiled, constants }))
+        Ok(Arc::new(HostProgram { compiled, constants, team }))
     }
 }
 
 struct HostProgram {
+    team: Team,
     compiled: Arc<Compiled>,
     /// By device, what each tensor holds that is constant.
     constants: Vec<Vec<Option<Vec<u8>>>>,
@@ -183,9 +189,9 @@ enum Place<'a> {
 
 impl HostProgram {
     /// Runs it to its end on the device that `peers` says.
-    fn run_one(&self, Run { inputs, outputs, after, transfers }: Run, peers: &dyn Peers) -> Result<(), Error> {
+    fn run_one(&self, local: usize, Run { inputs, outputs, after, transfers }: Run, peers: &dyn Peers) -> Result<(), Error> {
         after.iter().try_for_each(Event::wait)?;
-        let constants = &self.constants[peers.own() as usize];
+        let constants = &self.constants[local];
         let Compiled { program, steps, schedule, tensors, .. } = &*self.compiled;
         let crate::compile::Schedule::Host(plan) = schedule else {
             return Err(Error::invalid("a device program cannot run on the host"));
@@ -256,7 +262,8 @@ impl HostProgram {
 
 impl Loaded for HostProgram {
     fn run(&self, runs: Vec<Run>) -> Result<Vec<Event>, Error> {
-        let ends = Room::run(runs, |peer, run| self.run_one(run, &peer))?;
+        let runs = runs.into_iter().enumerate().collect();
+        let ends = self.team.run(runs, |peer, (local, run)| self.run_one(local, run, &peer))?;
         Ok(ends.into_iter().map(|()| Event::over(Ok(()))).collect())
     }
 

@@ -986,13 +986,23 @@ impl Graph {
     /// the same submission boundaries everywhere, even on ranks where
     /// the local capture alone could run in a conditional graph.
     pub fn coordinate(graphs: &mut [&mut Self]) -> Result<(), RuntimeError> {
+        let ranks: Vec<_> = (0..graphs.len() as u32).collect();
+        Self::coordinate_on(graphs, &ranks)
+    }
+
+    /// The queues belong to this process. Collective ranks belong to
+    /// the global assignment, including devices on other processes.
+    pub fn coordinate_on(graphs: &mut [&mut Self], ranks: &[u32]) -> Result<(), RuntimeError> {
+        if graphs.len() != ranks.len() || !ranks.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Err(RuntimeError::Collective("graphs must follow addressable partition order".into()));
+        }
         if graphs.is_empty() { return Ok(()); }
         let mut plans = Vec::with_capacity(graphs.len());
         for graph in graphs {
             let State::Unbuilt(plan) = &mut graph.state else { return Err(RuntimeError::Unbuilt) };
             plans.push(plan.as_mut());
         }
-        coordinate(&mut plans)
+        coordinate(&mut plans, ranks)
     }
 
     pub(crate) fn compile(
@@ -1021,9 +1031,30 @@ impl Graph {
         rime_graph::agree(&schedules)?;
         graph.find_peers(stream, exchange, &schedule, &schedules)?;
         let built = graph.complete();
-        let built_too = all_well(exchange, if built.is_ok() { b"built" } else { b"" });
+        // The successful completion packet includes cuts required by
+        // the local NCCL capture. One exchange covers every process.
+        const BUILT: &[u8] = b"built";
+        let mut cuts = Vec::new();
+        let mut slots = Vec::new();
+        if built.is_ok() {
+            cuts.extend_from_slice(BUILT);
+            if let State::Unbuilt(plan) = &graph.state && plan.frame.transfers() {
+                loop_slots(&plan.frame, &mut slots);
+                cuts.extend(slots.iter().map(|&slot| u8::from(plan.control[slot] == Control::Host)));
+            }
+        }
+        let built_too = all_well(exchange, &cuts);
         built?;
-        built_too?;
+        for other in built_too? {
+            if other.len() != cuts.len() || !other.starts_with(BUILT) {
+                return Err(RuntimeError::Collective("different SPMD control regions".into()));
+            }
+            if let State::Unbuilt(plan) = &mut graph.state {
+                for (&slot, &host) in slots.iter().zip(&other[BUILT.len()..]) {
+                    if host != 0 { plan.control[slot] = Control::Host; }
+                }
+            }
+        }
         Ok(graph)
     }
 }
@@ -1128,15 +1159,16 @@ struct Prepared {
 /// Ranks have the same logical loops and transfers, but can have
 /// different tensor slots, captures, and local copies in place of a
 /// singleton collective. Number boundaries by control flow alone.
-fn coordinate(plans: &mut [&mut Prepared]) -> Result<(), RuntimeError> {
-    fn loops(frame: &Frame, into: &mut Vec<usize>) {
-        for node in &frame.nodes {
-            if let Action::Loop { condition, body, .. } = &node.action {
-                into.push(*condition);
-                loops(body, into);
-            }
+fn loop_slots(frame: &Frame, into: &mut Vec<usize>) {
+    for node in &frame.nodes {
+        if let Action::Loop { condition, body, .. } = &node.action {
+            into.push(*condition);
+            loop_slots(body, into);
         }
     }
+}
+
+fn coordinate(plans: &mut [&mut Prepared], ranks: &[u32]) -> Result<(), RuntimeError> {
     fn contacts(frame: &Frame, control: &[Control], groups: &mut Vec<Vec<usize>>) {
         for node in &frame.nodes {
             match &node.action {
@@ -1157,7 +1189,7 @@ fn coordinate(plans: &mut [&mut Prepared]) -> Result<(), RuntimeError> {
     let mismatch = || RuntimeError::Collective("different SPMD control regions".into());
     let conditions: Vec<_> = plans.iter().map(|p| {
         let mut slots = Vec::new();
-        loops(&p.frame, &mut slots);
+        loop_slots(&p.frame, &mut slots);
         slots
     }).collect();
     let mut host = vec![false; conditions[0].len()];
@@ -1191,7 +1223,11 @@ fn coordinate(plans: &mut [&mut Prepared]) -> Result<(), RuntimeError> {
             let mut next = 0;
             while next < members.len() {
                 for &peer in &peers[members[next]][piece] {
-                    if !std::mem::replace(&mut seen[peer], true) { members.push(peer); }
+                    if let Ok(local) = ranks.binary_search(&(peer as u32))
+                        && !std::mem::replace(&mut seen[local], true)
+                    {
+                        members.push(local);
+                    }
                 }
                 next += 1;
             }

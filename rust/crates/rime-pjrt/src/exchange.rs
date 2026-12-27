@@ -1,7 +1,9 @@
 //! What the devices of one program do together.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+
+use crate::cluster::Session;
 
 use crate::Error;
 use crate::number::Element;
@@ -94,33 +96,40 @@ pub trait Peers: Send + Sync {
 
 /// Where threads, each for one device of a program, give each other bytes.
 pub struct Room {
-    state: Mutex<Meetings>,
-    changed: Condvar,
+    meetings: Mutex<Meetings>,
+    session: Option<Session>,
 }
 
-struct Meetings {
-    /// By group, and by how often it met before.
-    meetings: HashMap<(Vec<u32>, usize), Meeting>,
-    /// How many devices are neither over nor at a meeting that others have still to come to.
-    busy: usize,
-    /// Why nobody is to wait any longer: a device has failed, or none that is left can go on.
+pub(crate) type Gathered = Result<Vec<Arc<Vec<u8>>>, Error>;
+type Reply = Box<dyn FnOnce(Gathered) + Send>;
+
+/// A single rank can have at most one blocking exchange in flight.
+/// Consequently the last incomplete arrival, including departures,
+/// detects cycles without a deadline. A completed group becomes busy
+/// again before any of its participants is awakened.
+pub(crate) struct Meetings {
+    waiting: HashMap<Vec<u32>, Meeting>,
+    active: usize,
+    remaining: usize,
     over: Option<Error>,
 }
 
 struct Meeting {
     result: Option<usize>,
-    /// What each has given so far, by its place in the group.
     given: Vec<Option<Arc<Vec<u8>>>>,
-    /// How many are still to take what all have given.
-    left: usize,
+    replies: Vec<Reply>,
+}
+
+pub(crate) enum Message {
+    Gather { group: Vec<u32>, result: Option<usize>, mine: Vec<u8> },
+    Leave { failed: bool },
 }
 
 /// One device in a [`Room`].
 pub struct Peer<'r> {
     room: &'r Room,
     own: u32,
-    /// How often it has met each group.
-    met: Mutex<HashMap<Vec<u32>, usize>>,
+    serial: Mutex<()>,
 }
 
 impl Room {
@@ -130,25 +139,35 @@ impl Room {
         devices: Vec<T>,
         each: impl Fn(Peer<'_>, T) -> Result<R, Error> + Sync,
     ) -> Result<Vec<R>, Error> {
-        let state = Meetings { meetings: HashMap::new(), busy: devices.len(), over: None };
-        let room = Self { state: Mutex::new(state), changed: Condvar::new() };
+        let ranks: Vec<u32> = (0..devices.len() as u32).collect();
+        Self::among(&ranks, None, devices, each)
+    }
+
+    pub(crate) fn among<T: Send, R: Send>(
+        ranks: &[u32], session: Option<Session>, devices: Vec<T>,
+        each: impl Fn(Peer<'_>, T) -> Result<R, Error> + Sync,
+    ) -> Result<Vec<R>, Error> {
+        if devices.len() != ranks.len() {
+            return Err(Error::invalid("a run must supply every addressable rank once"));
+        }
+        let room = Self { meetings: Mutex::new(Meetings::new(ranks.len())), session };
         let run = |own: u32, device: T| {
             // One that panics is not to be waited for either.
-            let mut end = Leaving(&room, true);
-            let outcome = each(Peer { room: &room, own, met: Mutex::default() }, device);
-            end.1 = outcome.is_err();
+            let mut end = Leaving(&room, own, true);
+            let outcome = each(Peer { room: &room, own, serial: Mutex::default() }, device);
+            end.2 = outcome.is_err();
             outcome
         };
         if devices.len() == 1 {
-            return devices.into_iter().map(|device| run(0, device)).collect();
+            return devices.into_iter().map(|device| run(ranks[0], device)).collect();
         }
         std::thread::scope(|scope| {
             let mut threads = Vec::with_capacity(devices.len());
-            for (own, device) in (0..).zip(devices) {
+            for (index, (&own, device)) in ranks.iter().zip(devices).enumerate() {
                 let run = &run;
                 let started = std::thread::Builder::new().spawn_scoped(scope, move || run(own, device));
                 threads.push(started.map_err(|why| {
-                    room.leave(true);
+                    for &missing in &ranks[index..] { room.leave(missing, true); }
                     Error::unavailable(format!("no thread for a device: {why}"))
                 })?);
             }
@@ -166,34 +185,81 @@ impl Room {
         })
     }
 
-    /// One device is over, before its time where it has `failed`.
-    fn leave(&self, failed: bool) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if failed {
-            state.over.get_or_insert_with(left_alone);
+    fn leave(&self, rank: u32, failed: bool) {
+        let message = Message::Leave { failed };
+        if let Some(session) = &self.session {
+            session.leave(rank, message);
+        } else {
+            let mut state = self.meetings.lock().unwrap_or_else(PoisonError::into_inner);
+            state.accept(rank, message, Box::new(|_| {}));
         }
-        state.rest();
-        self.changed.notify_all();
     }
 }
 
 impl Meetings {
-    /// One device less goes on. With the last of them nobody comes to a meeting that others wait at.
-    fn rest(&mut self) {
-        self.busy -= 1;
-        if self.busy == 0 && self.meetings.values().any(|meeting| meeting.given.contains(&None)) {
-            let why = "devices of the program wait for others that never come to the same exchange";
-            self.over.get_or_insert_with(|| Error::invalid(why));
+    pub(crate) fn new(count: usize) -> Self {
+        Self { waiting: HashMap::new(), active: count, remaining: count, over: None }
+    }
+
+    pub(crate) fn done(&self) -> bool { self.remaining == 0 }
+
+    /// Replies post to a local channel or a process's writer queue.
+    /// Never wait for a rank here, including an earlier caller.
+    pub(crate) fn accept(&mut self, rank: u32, message: Message, reply: Reply) {
+        match message {
+            Message::Leave { failed } => {
+                self.remaining -= 1;
+                self.active -= 1;
+                if failed { self.fail(left_alone()); }
+            }
+            Message::Gather { group, result, mine } => {
+                if let Some(why) = &self.over {
+                    return reply(Err(why.clone()));
+                }
+                let Some(place) = group.iter().position(|id| *id == rank) else {
+                    let why = Error::internal("a device meets a group that it is not in");
+                    self.fail(why.clone());
+                    return reply(Err(why));
+                };
+                let meeting = self.waiting.entry(group.clone()).or_insert_with(|| Meeting {
+                    result, given: vec![None; group.len()], replies: Vec::with_capacity(group.len()),
+                });
+                if meeting.result != result || meeting.given[place].is_some() {
+                    let why = Error::invalid(format!("ranks in {group:?} reached different exchanges in the same round"));
+                    self.fail(why.clone());
+                    return reply(Err(why));
+                }
+                self.active -= 1;
+                meeting.given[place] = Some(Arc::new(mine));
+                meeting.replies.push(reply);
+                if meeting.replies.len() == group.len() {
+                    self.active += group.len();
+                    let complete = self.waiting.remove(&group).expect("just filled");
+                    let all: Vec<_> = complete.given.into_iter().flatten().collect();
+                    for receive in complete.replies { receive(Ok(all.clone())); }
+                }
+            }
         }
+        if self.active == 0 && !self.waiting.is_empty() {
+            self.fail(Error::invalid("devices of the program wait for others that never come to the same exchange"));
+        }
+    }
+
+    fn fail(&mut self, why: Error) {
+        for (_, meeting) in self.waiting.drain() {
+            self.active += meeting.replies.len();
+            for receive in meeting.replies { receive(Err(why.clone())); }
+        }
+        self.over.get_or_insert(why);
     }
 }
 
-/// Tells the others in a room when a device leaves it, and whether that is before its time.
-struct Leaving<'r>(&'r Room, bool);
+/// A rank which fails or panics releases all its peers.
+struct Leaving<'r>(&'r Room, u32, bool);
 
 impl Drop for Leaving<'_> {
     fn drop(&mut self) {
-        self.0.leave(self.1);
+        self.0.leave(self.1, self.2);
     }
 }
 
@@ -208,44 +274,15 @@ impl Peers for Peer<'_> {
     }
 
     fn gather_at(&self, group: &[u32], result: Option<usize>, mine: Vec<u8>) -> Result<Vec<Arc<Vec<u8>>>, Error> {
-        let mut met = self.met.lock().unwrap_or_else(PoisonError::into_inner);
-        let times = met.entry(group.to_vec()).or_default();
-        let key = (group.to_vec(), *times);
-        *times += 1;
-        drop(met);
-        let place = group.iter().position(|device| *device == self.own);
-        let place = place.ok_or_else(|| Error::internal("a device meets a group that it is not in"))?;
-        let mut state = self.room.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let new = || Meeting { result, given: vec![None; group.len()], left: group.len() };
-        let meeting = state.meetings.entry(key.clone()).or_insert_with(new);
-        if meeting.result != result {
-            return Err(Error::invalid(format!("ranks in {group:?} reached different exchanges in the same round")));
+        let _turn = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
+        let message = Message::Gather { group: group.to_vec(), result, mine };
+        if let Some(session) = &self.room.session {
+            return session.gather(self.own, message);
         }
-        meeting.given[place] = Some(Arc::new(mine));
-        if meeting.given.contains(&None) {
-            state.rest();
-        } else {
-            // All that waited for it go on.
-            state.busy += group.len() - 1;
-        }
-        self.room.changed.notify_all();
-        loop {
-            // It is there until the last has taken all.
-            if let Some(meeting) = state.meetings.get_mut(&key)
-                && let Some(all) = meeting.given.iter().cloned().collect()
-            {
-                meeting.left -= 1;
-                if meeting.left == 0 {
-                    state.meetings.remove(&key);
-                }
-                return Ok(all);
-            }
-            if let Some(why) = state.over.clone() {
-                state.busy += 1;
-                return Err(why);
-            }
-            state = self.room.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
-        }
+        let (send, receive) = mpsc::channel();
+        let reply = Box::new(move |all| { let _ = send.send(all); });
+        self.room.meetings.lock().unwrap_or_else(PoisonError::into_inner).accept(self.own, message, reply);
+        receive.recv().map_err(|_| left_alone())?
     }
 }
 

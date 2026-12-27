@@ -32,6 +32,7 @@ use types::*;
 use rime_xla::wire::DeviceTarget;
 
 use crate::client::{Backend, Buffer, Client, Event, Executable, Held, Transfers, strided};
+use crate::cluster::{Location, Processes, Store};
 use crate::program::{Shape, Space};
 use crate::sharding::Split;
 use crate::{Code, Element, Error};
@@ -267,6 +268,7 @@ macro_rules! functions {
 
 struct ClientHandle {
     client: Arc<Client>,
+    local: std::ops::Range<usize>,
     name: String,
     version: String,
     devices: Vec<*mut PJRT_Device>,
@@ -277,8 +279,7 @@ struct ClientHandle {
 struct DeviceHandle {
     client: Arc<Client>,
     id: i64,
-    /// Its place among the client's devices.
-    nth: usize,
+    location: Location,
     kind: String,
     text: String,
     /// Its memories, one of each space (`Space::ALL`), its own first.
@@ -469,16 +470,24 @@ unsafe extern "C" fn attach(
 }
 
 impl ClientHandle {
-    fn new(client: Client) -> Self {
+    fn new(client: Client) -> Result<Self, Error> {
         let backend = client.backend();
         // A frontend keys what it keeps compiled by the version, which names the build that compiled it.
         let (name, version) = (backend.name().to_owned(), format!("{} (build {})", backend.version(), crate::BUILD));
-        let mut handle =
-            Self { name, version, devices: vec![], memories: vec![], descriptions: vec![], client: Arc::new(client) };
+        let mut handle = Self {
+            name, version, devices: vec![], memories: vec![], descriptions: vec![], client: Arc::new(client), local: 0..0,
+        };
         for (nth, id) in handle.client.devices().iter().enumerate() {
+            let topology = &handle.client.backend().target().topology;
+            let location = topology.location(*id).ok_or_else(|| Error::invalid(format!("no device {id}")))?;
+            let local = location.process == topology.process;
+            if local {
+                if handle.local.is_empty() { handle.local.start = nth; }
+                handle.local.end = nth + 1;
+            }
             let kind = handle.client.backend().kind(*id).to_owned();
             let memories: [*mut MemoryHandle; 2] = Space::ALL.map(|space| {
-                let local_device_id = nth as i32;
+                let local_device_id = if local { location.ordinal } else { -1 };
                 let base = PJRT_Memory { vtable: &raw const MEMORY_FUNCTIONS.0, local_device_id, memory_kind_id: space as i32 };
                 Box::into_raw(Box::new(MemoryHandle {
                     base,
@@ -495,11 +504,19 @@ impl ClientHandle {
             let client = Arc::clone(&handle.client);
             let target = handle.client.backend().target().device.as_ref();
             let capability = target.map_or_else(String::new, |target| format!("{}.{}", target.sm_major, target.sm_minor));
-            let attributes = attributes(target, &capability);
+            let mut attributes = attributes(target, &capability);
+            if topology.described() {
+                attributes.push(PJRT_NamedValue {
+                    struct_size: PJRT_NamedValue::SIZE, extension_start: null_mut(),
+                    name: b"slice_index".as_ptr().cast(), name_size: b"slice_index".len(),
+                    type_: PJRT_NamedValue_kInt64,
+                    value: PJRT_NamedValue_Value { int64_value: location.partition.into() }, value_size: 1,
+                });
+            }
             let device = DeviceHandle {
                 client,
                 id: *id,
-                nth,
+                location,
                 kind,
                 text,
                 memories: memories.map(<*mut MemoryHandle>::cast),
@@ -516,7 +533,7 @@ impl ClientHandle {
             // A device is its own description.
             handle.descriptions.push(device.cast());
         }
-        handle
+        Ok(handle)
     }
 
     /// The handles of `device` and of its memories.
@@ -531,9 +548,12 @@ impl ClientHandle {
     /// The handle of `executable`, one of this client's, on its devices.
     fn loaded(&self, executable: Executable) -> Result<*mut PJRT_LoadedExecutable, Error> {
         let executable = Arc::new(executable);
-        let places = executable.devices().iter().map(|device| self.place(*device));
+        let places = executable.local_devices().iter().map(|device| self.place(*device));
         let (devices, memories) = places.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
-        let numbers = (0..executable.devices().len() as c_int).map(|partition| PJRT_LogicalDeviceIds { replica: 0, partition });
+        let topology = &self.client.backend().target().topology;
+        let numbers = (0..).zip(executable.devices()).filter_map(|(partition, &id)| {
+            (topology.location(id)?.process == topology.process).then_some(PJRT_LogicalDeviceIds { replica: 0, partition })
+        });
         let numbers = numbers.collect();
         Ok(Box::into_raw(Box::new(LoadedHandle { executable, devices, memories, numbers })).cast())
     }
@@ -784,12 +804,63 @@ unsafe fn options(first: *const PJRT_NamedValue, count: usize) -> Result<Vec<(St
     values.iter().map(option).collect()
 }
 
+/// These pointers are borrowed only for the duration of Client_Create.
+struct Bootstrap {
+    get: unsafe extern "C" fn(*mut PJRT_KeyValueGetCallback_Args) -> *mut PJRT_Error,
+    get_arg: *mut c_void,
+    put: unsafe extern "C" fn(*mut PJRT_KeyValuePutCallback_Args) -> *mut PJRT_Error,
+    put_arg: *mut c_void,
+}
+
+impl Store for Bootstrap {
+    fn get(&self, key: &str) -> Result<Vec<u8>, Error> {
+        let mut args = PJRT_KeyValueGetCallback_Args {
+            struct_size: PJRT_KeyValueGetCallback_Args::SIZE, extension_start: null_mut(),
+            key: key.as_ptr().cast(), key_size: key.len(), callback_error: Some(callback_error),
+            user_arg: self.get_arg, value: null_mut(), value_size: 0, value_deleter_callback: None,
+            // The distributed service owns the job's timeout. Allow it
+            // the whole interval representable by this API.
+            timeout_in_ms: c_int::MAX,
+        };
+        // SAFETY: the callback and its data are live throughout creation.
+        taken(unsafe { (self.get)(&mut args) })?;
+        let delete = args.value_deleter_callback.ok_or_else(|| Error::invalid("a PJRT value needs its deleter"))?;
+        // SAFETY: a successful get supplies these bytes until its deleter is called.
+        let bytes = unsafe { elements(args.value.cast::<u8>(), args.value_size) }.map(<[u8]>::to_vec);
+        // SAFETY: return exactly the pointer supplied by this get, once.
+        unsafe { delete(args.value) };
+        bytes
+    }
+
+    fn put(&self, key: &str, value: &[u8]) -> Result<(), Error> {
+        let mut args = PJRT_KeyValuePutCallback_Args {
+            struct_size: PJRT_KeyValuePutCallback_Args::SIZE, extension_start: null_mut(),
+            key: key.as_ptr().cast(), key_size: key.len(), callback_error: Some(callback_error),
+            user_arg: self.put_arg, value: value.as_ptr().cast(), value_size: value.len(),
+        };
+        // SAFETY: the callback borrows both slices only for the call.
+        taken(unsafe { (self.put)(&mut args) })
+    }
+}
+
 unsafe extern "C" fn client_create<P: Plugin>(args: *mut PJRT_Client_Create_Args) -> *mut PJRT_Error {
     // SAFETY: arguments are as the module says.
     unsafe {
         call(args, |args| {
-            let backend = P::open(&options((*args).create_options, (*args).num_options)?)?;
-            (*args).client = Box::into_raw(Box::new(ClientHandle::new(Client::new(backend)))).cast();
+            let mut options = options((*args).create_options, (*args).num_options)?;
+            let nodes = Processes::parse(&mut options)?;
+            let backend = P::open(&options)?;
+            // A single-process client need not initialize the callback fields.
+            let client = if nodes.count == 1 {
+                Client::standalone(backend, nodes.partition)
+            } else {
+                let (Some(get), Some(put)) = ((*args).kv_get_callback, (*args).kv_put_callback) else {
+                    return Err(Error::invalid("multiple processes need PJRT key-value get and put callbacks"));
+                };
+                let store = Bootstrap { get, get_arg: (*args).kv_get_user_arg, put, put_arg: (*args).kv_put_user_arg };
+                Client::join(backend, nodes.process, nodes.count, nodes.partition, &store)?
+            };
+            (*args).client = Box::into_raw(Box::new(ClientHandle::new(client)?)).cast();
             Ok(())
         })
     }
@@ -822,7 +893,8 @@ functions! {
     }
 
     fn client_process_index(args: PJRT_Client_ProcessIndex_Args) {
-        (*args).process_index = 0;
+        let handle: &ClientHandle = behind((*args).client)?;
+        (*args).process_index = handle.client.backend().target().topology.process;
     }
 
     fn client_topology(args: PJRT_Client_TopologyDescription_Args) {
@@ -837,7 +909,8 @@ functions! {
 
     fn client_addressable_devices(args: PJRT_Client_AddressableDevices_Args) {
         let client: &ClientHandle = behind((*args).client)?;
-        ((*args).addressable_devices, (*args).num_addressable_devices) = (client.devices.as_ptr(), client.devices.len());
+        let local = &client.devices[client.local.clone()];
+        ((*args).addressable_devices, (*args).num_addressable_devices) = (local.as_ptr(), local.len());
     }
 
     fn client_lookup_device(args: PJRT_Client_LookupDevice_Args) {
@@ -846,14 +919,17 @@ functions! {
 
     fn client_lookup_addressable_device(args: PJRT_Client_LookupAddressableDevice_Args) {
         let client: &ClientHandle = behind((*args).client)?;
-        let device = usize::try_from((*args).local_hardware_id).ok().and_then(|nth| client.devices.get(nth));
+        let local = &client.devices[client.local.clone()];
+        let device = usize::try_from((*args).local_hardware_id).ok().and_then(|nth| local.get(nth));
         let missing = || Error::not_found(format!("there is no device in place {}", (*args).local_hardware_id));
         (*args).addressable_device = *device.ok_or_else(missing)?;
     }
 
     fn client_addressable_memories(args: PJRT_Client_AddressableMemories_Args) {
         let client: &ClientHandle = behind((*args).client)?;
-        ((*args).addressable_memories, (*args).num_addressable_memories) = (client.memories.as_ptr(), client.memories.len());
+        let count = Space::ALL.len();
+        let local = &client.memories[client.local.start * count..client.local.end * count];
+        ((*args).addressable_memories, (*args).num_addressable_memories) = (local.as_ptr(), local.len());
     }
 
     fn client_default_assignment(args: PJRT_Client_DefaultDeviceAssignment_Args) {
@@ -1019,7 +1095,7 @@ functions! {
     }
 
     fn description_process(args: PJRT_DeviceDescription_ProcessIndex_Args) {
-        (*args).process_index = 0;
+        (*args).process_index = behind::<_, DeviceHandle>((*args).device_description)?.location.process;
     }
 
     fn description_attributes(args: PJRT_DeviceDescription_Attributes_Args) {
@@ -1047,11 +1123,14 @@ functions! {
     }
 
     fn device_addressable(args: PJRT_Device_IsAddressable_Args) {
-        (*args).is_addressable = true;
+        let device: &DeviceHandle = behind((*args).device)?;
+        (*args).is_addressable = device.location.process == device.client.backend().target().topology.process;
     }
 
     fn device_local_id(args: PJRT_Device_LocalHardwareId_Args) {
-        (*args).local_hardware_id = behind::<_, DeviceHandle>((*args).device)?.nth as c_int;
+        let device: &DeviceHandle = behind((*args).device)?;
+        let local = device.location.process == device.client.backend().target().topology.process;
+        (*args).local_hardware_id = if local { device.location.ordinal } else { -1 };
     }
 
     /// What the backend says is held of the device's memory, where it can: every flag a caller of this header reads is
