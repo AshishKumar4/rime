@@ -20,7 +20,8 @@ use rime_ptx::codegen::gemm::{
     emit_syrk_ptx,
     GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
     GemmPlanRequest, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
-    emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_called, emit_grouped_tgmm_ptx, GroupedCall,
+    emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_called, emit_grouped_tgmm_ptx,
+    emit_grouped_tgmm_ptx_called, GroupedCall,
     emit_stage4_gemm_ptx_hooked, Hooks, emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx,
     emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx, emit_stage4_gemm_ptx,
 };
@@ -2873,6 +2874,66 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+
+        // Hooked MN-major TGMM (`emit_tgmm_mn_rows_copy` vectorized 16B `cvt.rn.{bf16,f16}x2.f32`
+        // + hoisted row-side prologue) certified with real `ptxas` on Hopper and Blackwell.
+        if matches!(sm, TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a) {
+            use rime_ptx::codegen::gemm::hooked::{Read, Stored};
+            use rime_ptx::codegen::hooks::{Axis as HAxis, Binary as HBinary, Builder as HBuilder, Dtype as HDtype, Index as HIndex};
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            for (tag, dt, hdt) in [
+                ("bf16", MmaDType::Bf16, HDtype::Bf16),
+                ("f16", MmaDType::F16, HDtype::F16),
+            ] {
+                let mut pb = HBuilder::new(1);
+                let l0 = pb.lane(0).unwrap();
+                let msq = pb.side(HDtype::F32, HIndex { group: false, row: HAxis::EACH, col: HAxis::Broadcast }).unwrap();
+                let sc = pb.side(HDtype::F32, HIndex { group: false, row: HAxis::Broadcast, col: HAxis::EACH }).unwrap();
+                let t = pb.binary(HBinary::Mul, l0, msq).unwrap();
+                let y = pb.binary(HBinary::Mul, t, sc).unwrap();
+                pb.output(y, hdt).unwrap();
+                let prog = pb.finish().unwrap();
+                let hooks = Hooks {
+                    epilogue: None,
+                    a: Some(Read { stored: Stored::Elements(dt), program: &prog }),
+                    b: None,
+                };
+                let hooked_tgmm = emit_grouped_tgmm_ptx_called(
+                    GroupedGemmSpec {
+                        target_sm: sm,
+                        req: GemmPlanRequest {
+                            kind: GemmKernelKind::GroupedTgmm,
+                            dtype: dt,
+                            output_dtype: GemmOutputDType::F32,
+                            epilogue: GemmEpilogue::Plain,
+                            gather_mode: GemmGatherMode::None,
+                            m: 512,
+                            n: 256,
+                            k: 256,
+                            groups: 2,
+                            ..base_req
+                        },
+                        b_kn: false,
+                        b_parts: 1,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false,
+                        round_pre_act: false,
+                    },
+                    facts,
+                    hooks,
+                )
+                .unwrap();
+                check_clean_cubin(
+                    &format!("gemm_s4_tgmm_mn_hooked_{tag}"),
+                    &hooked_tgmm,
+                    sm,
+                    &hooked_tgmm.module.kernels[0].name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
+            }
+        }
 
         let gmm_geglu = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: sm,
         req: GemmPlanRequest {
