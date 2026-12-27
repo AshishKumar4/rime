@@ -875,26 +875,28 @@ impl Placer<'_> {
             releases.install(&mut next, &mut placer.tensors, &mut placer.memory, since);
             placer.repacked(known, next)
         };
-        for proposal in 0.. {
-            if !releases.advance(bytes - budget, proposal)? { break; }
+        let mut proposals = 0;
+        while bytes > budget && releases.advance(bytes - budget, proposals)? {
+            proposals += 1;
             let next = pack(self, &releases, 0)?;
             if next.bytes < bytes {
                 bytes = next.bytes;
                 best = Some(next);
             }
-            if bytes <= budget {
-                // Earlier cuts can shrink logical liveness yet release
-                // no physical storage. Among these nested suffixes try
-                // the one with least work first. Packing need not be
-                // monotone, so a failed fit cannot eliminate another.
-                for since in (1..=proposal).rev() {
-                    let suffix = pack(self, &releases, since)?;
-                    if suffix.bytes <= budget {
-                        best = Some(suffix);
-                        break;
-                    }
-                }
+        }
+        // Earlier cuts can shorten logical lifetimes yet increase
+        // physical storage when a replay can run alongside an earlier
+        // reader. Check suffixes even when no cumulative plan fits.
+        // Each longer suffix adds work, so stop at the first fit.
+        for since in (1..proposals).rev() {
+            let suffix = pack(self, &releases, since)?;
+            if suffix.bytes <= budget {
+                best = Some(suffix);
                 break;
+            }
+            if suffix.bytes < bytes {
+                bytes = suffix.bytes;
+                best = Some(suffix);
             }
         }
         Ok(self.install(known, best, (steps, schedule)))

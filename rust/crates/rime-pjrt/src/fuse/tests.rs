@@ -3061,6 +3061,48 @@ fn a_saved_activation_is_recomputed_inside_the_memory_budget() {
     assert_eq!(run(&exact, &inputs)[0][0], inputs[0][0]);
 }
 
+/// Saving the larger activation is cheap to undo, but its first
+/// consumer can run in parallel with the replay. Both copies then
+/// coexist. Only replaying the smaller, more expensive one fits.
+#[test]
+fn replay_can_fit_when_replaying_more_does_not() {
+    let mut maker = Maker::new(17);
+    let ty = Element::Bf16;
+    let d = 128;
+    let matrix = |maker: &mut Maker, m, n| maker.param(ty, &[m, n]);
+    let product = |maker: &mut Maker, a, b, rhs| {
+        let dims = [maker.shape(a).dims[0], maker.shape(b).dims[1 - rhs]];
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, rhs)], tf32: false };
+        maker.op(0, Op::Dot(dot), &[a, b], (ty, &dims))
+    };
+    let layer = |maker: &mut Maker, a, n| {
+        let k = maker.shape(a).dims[1];
+        let w = matrix(maker, k, n);
+        product(maker, a, w, 0)
+    };
+    let x = matrix(&mut maker, 9 * d / 2, 16);
+    let cut = maker.like(x);
+    maker.node(0, Op::Barrier, &[x], vec![cut]);
+    let a = layer(&mut maker, cut, 2 * d);
+    let first = layer(&mut maker, a, 16);
+    let y = matrix(&mut maker, 2 * d, 8 * d);
+    let b = layer(&mut maker, y, d);
+    let c = layer(&mut maker, b, 2 * d);
+    let middle = layer(&mut maker, c, 2 * d);
+    let e = layer(&mut maker, middle, d);
+    let second = product(&mut maker, b, e, 1);
+    let last = product(&mut maker, a, second, 0);
+    let program = maker.returns(&[first, second, last]);
+    let on = |memory| Target { device: Some(B200), devices: vec![0], memory, ..Target::default() };
+    let options = Options { deterministic: true, ..Options::default() };
+    let full = compile(program.clone(), &options, &on(None)).unwrap();
+    // The 9-block A stays live alongside C and D, 4 blocks each.
+    let budget = full.bytes() - full.workspace + 17 * d * d * ty.bytes() as u64;
+    assert!(full.bytes() > budget);
+    let fitted = compile(program, &options, &on(Some(budget))).unwrap();
+    assert!(fitted.bytes() <= budget);
+}
+
 #[test]
 fn a_whole_slice_gather_ignores_its_indices_even_after_sharding() {
     let mut maker = Maker::new(8);
