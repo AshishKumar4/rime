@@ -562,116 +562,27 @@ pub(super) fn emit_non_bw_lane_setup(body: &mut Vec<String>) {
     body.push("mov.u32 %r_lm_atcol, %r_lm_bcol;".into());
 }
 
-/// What a tile staged into shared memory (`emit_stage_tile`) holds in global memory: the tokens' 16-bit elements,
-/// copied as they lie, or fp32 (a chunk's states) rounded once to the 16-bit `MmaDType` the tensor cores read.
-#[derive(Clone, Copy)]
-pub(super) enum Staged {
-    Narrow,
-    Wide(MmaDType),
-}
+/// The four warps of the chunk's tensor-core tile.
+pub(super) const THREADS: u32 = 128;
 
-/// The 16-byte loads each thread of a tile's staging (`emit_stage_tile`) has in flight before it stores the first, so
-/// it waits on global memory once a batch rather than once an element.
-const STAGE_LOADS: usize = 4;
-
-/// The registers a tile's staging loads into (`emit_stage_tile`), four words a load for `STAGE_LOADS` loads: fp32 for
-/// a wide tile's states, 32-bit words of 16-bit pairs for a narrow tile's tokens; the index of a thread's load and
-/// whether it reads the tile.
-pub(super) const STAGE_F32: [&str; 4 * STAGE_LOADS] = [
+/// A thread's four vectors of fp32 state. All four loads issue before
+/// the lane narrows any row for the readout's tensor cores.
+pub(super) const STAGE_F32: [&str; 16] = [
     "%f_sg0", "%f_sg1", "%f_sg2", "%f_sg3", "%f_sg4", "%f_sg5", "%f_sg6", "%f_sg7", "%f_sg8", "%f_sg9", "%f_sg10",
     "%f_sg11", "%f_sg12", "%f_sg13", "%f_sg14", "%f_sg15",
 ];
-pub(super) const STAGE_B32: [&str; 4 * STAGE_LOADS] = [
-    "%r_sg0", "%r_sg1", "%r_sg2", "%r_sg3", "%r_sg4", "%r_sg5", "%r_sg6", "%r_sg7", "%r_sg8", "%r_sg9", "%r_sg10",
-    "%r_sg11", "%r_sg12", "%r_sg13", "%r_sg14", "%r_sg15",
-];
-pub(super) const STAGE_U32: [&str; 1] = ["%r_sgv"];
-pub(super) const STAGE_PRED: [&str; 1] = ["%p_sg"];
 
-/// Stages a `[rows, cols]` tile of global memory at `gmem_base_reg`, rows `g_stride_elems` elements apart, into
-/// shared memory at `smem_dst_reg` in core-matrix or row-major layout, rows of `smem_cols` 16-bit elements: the
-/// elements `staged` names, zero past `cols` and in the rows from `valid` on (an immediate, or a register: a tail's
-/// tokens). A load moves 16 bytes (eight narrow elements, four wide), each of the CTA's `threads` issuing
-/// `STAGE_LOADS` of them before it stores the first; `cols`, `smem_cols` and `g_stride_elems` are whole loads and
-/// the base is 16-byte aligned.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn emit_stage_tile(
-    body: &mut Vec<String>,
-    staged: Staged,
-    gmem_base_reg: &str,
-    smem_dst_reg: &str,
-    (rows, valid): (u32, &str),
-    (cols, smem_cols): (u32, u32),
-    g_stride_elems: u32,
-    core_matrix: bool,
-    threads: u32,
-    tag: &str,
-) {
-    let (per, elem_bytes, words, ty) = match staged {
-        Staged::Narrow => (8, 2, &STAGE_B32, "b32"),
-        Staged::Wide(_) => (4, 4, &STAGE_F32, "f32"),
-    };
-    let (loads, smem_row_bytes) = (smem_cols / per, smem_cols * 2);
-    let total = rows * loads;
-    let batch = STAGE_LOADS as u32;
-    // `%r_sgv`, a thread's `u`-th load of the batch from `%r_i`; its row `%r_lr` and first column `%r_lc`.
-    let place = |body: &mut Vec<String>, u: u32| {
-        body.push(format!("add.u32 %r_sgv, %r_i, {};", u * threads));
-        body.push(format!("div.u32 %r_lr, %r_sgv, {loads};"));
-        body.push(format!("rem.u32 %r_lc, %r_sgv, {loads};"));
-        body.push(format!("mul.lo.u32 %r_lc, %r_lc, {per};"));
-    };
-    let held = |u: u32| -> [&str; 4] { std::array::from_fn(|w| words[u as usize * 4 + w]) };
-    body.push("mov.u32 %r_i, %r_tid;".into());
-    body.push(format!("L_ST_{tag}:"));
-    body.push(format!("setp.ge.u32 %p_done, %r_i, {total};"));
-    body.push(format!("@%p_done bra L_STE_{tag};"));
-    // The batch's loads, each zero where it reads none of the tile.
-    for u in 0..batch {
-        place(body, u);
-        for word in held(u) {
-            body.push(if ty == "f32" { format!("mov.f32 {word}, 0f00000000;") } else { format!("mov.b32 {word}, 0;") });
-        }
-        body.push(format!("setp.lt.u32 %p_sg, %r_sgv, {total};"));
-        body.push(format!("setp.lt.u32 %p_in, %r_lr, {valid};"));
-        body.push("and.pred %p_sg, %p_sg, %p_in;".into());
-        body.push(format!("setp.lt.u32 %p_in, %r_lc, {cols};"));
-        body.push("and.pred %p_sg, %p_sg, %p_in;".into());
-        body.push(format!("mad.lo.u32 %r_idx, %r_lr, {g_stride_elems}, %r_lc;"));
-        body.push(format!("mul.wide.u32 %rd_off, %r_idx, {elem_bytes};"));
-        body.push(format!("add.u64 %rd_ptr, {gmem_base_reg}, %rd_off;"));
-        let [w0, w1, w2, w3] = held(u);
-        body.push(format!("@%p_sg ld.global.v4.{ty} {{{w0}, {w1}, {w2}, {w3}}}, [%rd_ptr];"));
-    }
-    // Then their stores: a narrow load's 16 bytes as they are, a wide one's four floats as four 16-bit elements.
-    for u in 0..batch {
-        place(body, u);
-        body.push(format!("setp.lt.u32 %p_sg, %r_sgv, {total};"));
-        body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
-        emit_tile_addr(body, core_matrix, smem_dst_reg, "%r_lr", "%r_lcb", smem_row_bytes);
-        let [w0, w1, w2, w3] = held(u);
-        match staged {
-            Staged::Narrow => {
-                body.push(format!("@%p_sg st.shared.v4.b32 [%r_saddr], {{{w0}, {w1}, {w2}, {w3}}};"));
-            }
-            Staged::Wide(dtype) => {
-                emit_pack_quad(body, [w0, w1, w2, w3], dtype);
-                body.push("@%p_sg st.shared.v2.b32 [%r_saddr], {%r_pk0, %r_pk1};".into());
-            }
-        }
-    }
-    body.push(format!("add.u32 %r_i, %r_i, {};", batch * threads));
-    body.push(format!("bra L_ST_{tag};"));
-    body.push(format!("L_STE_{tag}:"));
-}
+pub(super) const COPY_U32: [&str; 3] = ["%r_cp", "%r_src_sz", "%r_lr_src"];
+pub(super) const COPY_PRED: [&str; 2] = ["%p_cp_done", "%p_cp_row"];
 
-/// What a chunk's rows past a sequence's last token hold (`%r_valid_ld` its tokens, `%r_last_ld` its last):
-/// zeros (its queries, keys and values), or its last token's row (its exponents, so no decay runs past it);
-/// `Whole` where every row is read (a chunk's states, rows of keys rather than of tokens).
+
+/// A tail's token vectors are zero past its valid rows. Its cumulative
+/// exponents repeat the last row, so no decay runs past the tail. A
+/// state has no token axis and reads the whole tile.
 #[derive(Clone, Copy)]
 pub(super) enum Tail {
-    Zeros,
-    Last,
+    Zeros(&'static str),
+    Last(&'static str),
     Whole,
 }
 
@@ -701,35 +612,31 @@ pub(super) fn emit_copy_rows(
     tag: &str,
 ) {
     let vectors = smem_row_bytes / 16;
-    body.push("mov.u32 %r_cp, %r_tid;".into());
-    body.push(format!("L_CP_{tag}:"));
-    body.push(format!("setp.ge.u32 %p_cp_done, %r_cp, {};", rows * vectors));
-    body.push(format!("@%p_cp_done bra L_CPE_{tag};"));
-    body.push(format!("div.u32 %r_lr, %r_cp, {vectors};"));
-    body.push(format!("rem.u32 %r_lcb, %r_cp, {vectors};"));
-    body.push("shl.b32 %r_lcb, %r_lcb, 4;".into());
-    body.push(format!("setp.lt.u32 %p_in, %r_lcb, {row_bytes};"));
-    // A tail's rows past its tokens: zeros, or its last token's row where they hold its value on.
-    let read_row = match tail {
-        Tail::Zeros => {
-            body.push("setp.lt.u32 %p_cp_row, %r_lr, %r_valid_ld;".into());
-            body.push("and.pred %p_in, %p_in, %p_cp_row;".into());
-            "%r_lr"
-        }
-        Tail::Last => {
-            body.push("min.u32 %r_lr_src, %r_lr, %r_last_ld;".into());
-            "%r_lr_src"
-        }
-        Tail::Whole => "%r_lr",
+    let padded = row_bytes != smem_row_bytes;
+    // A group of eight rows repeats both the descriptor layout and
+    // the bank permutation. When a pass of the CTA spans whole groups,
+    // the next pass can use the same address with a static displacement.
+    let period = match order {
+        CopyOrder::Linear => 1,
+        CopyOrder::Matrix { .. } => 8,
     };
-    body.push("selp.u32 %r_src_sz, 16, 0, %p_in;".into());
-    body.push("selp.u32 %r_idx, %r_lcb, 0, %p_in;".into());
-    // The row's place in 64 bits: rows of many heads' tokens lie further apart than a u32 reaches.
-    body.push(format!("cvt.u64.u32 %rd_off, {read_row};"));
-    body.push(format!("mul.lo.u64 %rd_off, %rd_off, {stride_bytes};"));
-    body.push(format!("add.u64 %rd_ptr, {src}, %rd_off;"));
-    body.push("cvt.u64.u32 %rd_off, %r_idx;".into());
-    body.push("add.u64 %rd_ptr, %rd_ptr, %rd_off;".into());
+    let repeats = threads.is_multiple_of(vectors * period) && (rows * vectors).is_multiple_of(threads);
+    let passes = if repeats { rows * vectors / threads } else { 1 };
+    let index = if repeats {
+        "%r_tid"
+    } else {
+        body.push("mov.u32 %r_cp, %r_tid;".into());
+        body.push(format!("L_CP_{tag}:"));
+        body.push(format!("setp.ge.u32 %p_cp_done, %r_cp, {};", rows * vectors));
+        body.push(format!("@%p_cp_done bra L_CPE_{tag};"));
+        "%r_cp"
+    };
+    body.push(format!("div.u32 %r_lr, {index}, {vectors};"));
+    body.push(format!("rem.u32 %r_lcb, {index}, {vectors};"));
+    body.push("shl.b32 %r_lcb, %r_lcb, 4;".into());
+    if padded {
+        body.push(format!("setp.lt.u32 %p_cp_row, %r_lcb, {row_bytes};"));
+    }
     match order {
         CopyOrder::Matrix { core } => emit_tile_addr(body, core, dst, "%r_lr", "%r_lcb", smem_row_bytes),
         CopyOrder::Linear => {
@@ -737,10 +644,69 @@ pub(super) fn emit_copy_rows(
             body.push(format!("add.u32 %r_saddr, {dst}, %r_saddr;"));
         }
     }
-    body.push("cp.async.cg.shared.global [%r_saddr], [%rd_ptr], 16, %r_src_sz;".into());
-    body.push(format!("add.u32 %r_cp, %r_cp, {threads};"));
-    body.push(format!("bra L_CP_{tag};"));
-    body.push(format!("L_CPE_{tag}:"));
+    body.push("cvt.u64.u32 %rd_off, %r_lcb;".into());
+    body.push(format!("add.u64 %rd_ptr, {src}, %rd_off;"));
+    for pass in 0..passes {
+        if pass != 0 {
+            body.push(format!("add.u32 %r_lr, %r_lr, {};", threads / vectors));
+        }
+        let source = match tail {
+            Tail::Last(last) => {
+                body.push(format!("min.u32 %r_lr_src, %r_lr, {last};"));
+                "%r_lr_src"
+            }
+            Tail::Zeros(_) | Tail::Whole => "%r_lr",
+        };
+        let bytes = if let Tail::Zeros(valid) = tail {
+            body.push(format!("setp.lt.u32 %p_in, %r_lr, {valid};"));
+            if padded {
+                body.push("and.pred %p_in, %p_in, %p_cp_row;".into());
+            }
+            body.push("selp.u32 %r_src_sz, 16, 0, %p_in;".into());
+            ", %r_src_sz"
+        } else if padded {
+            body.push("selp.u32 %r_src_sz, 16, 0, %p_cp_row;".into());
+            ", %r_src_sz"
+        } else {
+            ""
+        };
+        body.push(format!("cvt.u64.u32 %rd_off, {source};"));
+        body.push(format!("mul.lo.u64 %rd_off, %rd_off, {stride_bytes};"));
+        body.push("add.u64 %rd_off, %rd_ptr, %rd_off;".into());
+        body.push(format!("cp.async.cg.shared.global [%r_saddr + {}], [%rd_off], 16{bytes};", pass * threads * 16));
+    }
+    if !repeats {
+        body.push(format!("add.u32 %r_cp, %r_cp, {threads};"));
+        body.push(format!("bra L_CP_{tag};"));
+        body.push(format!("L_CPE_{tag}:"));
+    }
+}
+
+/// The current chunk's token matrices use the same layout as the state
+/// walk. Each tile commits as one group so independent copies can issue
+/// before the first wait.
+pub(super) fn copy_tokens(
+    body: &mut Vec<String>, core: bool, src: &str, dst: &str, (cols, pitch): (u32, u32), stride: u64, tag: &str,
+) {
+    emit_copy_rows(body, src, dst, CHUNK, cols * 2, pitch * 2, stride * 2, CopyOrder::Matrix { core },
+                   Tail::Zeros("%r_valid"), THREADS, tag);
+    body.push("cp.async.commit_group;".into());
+}
+
+pub(super) fn copy_exponents(body: &mut Vec<String>, src: &str, cols: u32, stride: u64, tag: &str) {
+    emit_copy_rows(body, src, "%r_g_addr", CHUNK, cols * 4, cols * 4, stride * 4, CopyOrder::Linear,
+                   Tail::Last("%r_last"), THREADS, tag);
+    body.push("cp.async.commit_group;".into());
+}
+
+/// The copy wait orders each lane's writes. Publish them to the other
+/// warps and, where needed, the tensor cores' asynchronous proxy.
+pub(super) fn publish_copies(body: &mut Vec<String>, core: bool) {
+    body.push("cp.async.wait_group 0;".into());
+    if core {
+        body.push("fence.proxy.async.shared::cta;".into());
+    }
+    body.push("bar.sync 0;".into());
 }
 
 /// Where a product accumulates: tensor memory from the column in register `column` on Blackwell DC, and the
@@ -1760,16 +1726,16 @@ pub fn emit_scaled_query_adjoint(
             );
         };
         if matches!(req.decay, DecayKind::PerKeyDim) {
-            copy("%rd_g", layout.g_off, (dk * 4, dk * 4, token_stride(hv, dk) * 4), CopyOrder::Linear, Tail::Last, "G");
+            copy("%rd_g", layout.g_off, (dk * 4, dk * 4, token_stride(hv, dk) * 4), CopyOrder::Linear, Tail::Last("%r_last_ld"), "G");
         }
         let keys = (dk * 2, dk_pad * 2, token_stride(hk, dk) * 2);
-        copy("%rd_q", layout.q_off, keys, matrix, Tail::Zeros, "Q");
-        copy("%rd_k", layout.k_off, keys, matrix, Tail::Zeros, "K");
+        copy("%rd_q", layout.q_off, keys, matrix, Tail::Zeros("%r_valid_ld"), "Q");
+        copy("%rd_k", layout.k_off, keys, matrix, Tail::Zeros("%r_valid_ld"), "K");
         if !late_do {
-            copy("%rd_do_v", layout.do_off, (bv * 2, bv * 2, token_stride(hv, dv) * 2), matrix, Tail::Zeros, "DO");
+            copy("%rd_do_v", layout.do_off, (bv * 2, bv * 2, token_stride(hv, dv) * 2), matrix, Tail::Zeros("%r_valid_ld"), "DO");
         }
         if staged_w {
-            copy("%rd_w", layout.w_off, (dk * 2, dk_pad * 2, token_stride(hv, dk) * 2), matrix, Tail::Zeros, "W");
+            copy("%rd_w", layout.w_off, (dk * 2, dk_pad * 2, token_stride(hv, dk) * 2), matrix, Tail::Zeros("%r_valid_ld"), "W");
         }
     };
     let step = |body: &mut Vec<String>| {
@@ -1925,14 +1891,8 @@ pub fn emit_scaled_query_adjoint(
             if start != 0 {
                 body.push(format!("add.u64 %rd_load_src, %rd_load_src, {};", start * 2));
             }
-            emit_stage_tile(
-                body, Staged::Narrow, "%rd_load_src", dest, (c, "%r_valid"), columns,
-                hv * width, core_matrix, threads, tag,
-            );
-            if core_matrix {
-                body.push("fence.proxy.async.shared::cta;".into());
-            }
-            body.push("bar.sync 0;".into());
+            copy_tokens(body, core_matrix, "%rd_load_src", dest, columns, token_stride(hv, width), tag);
+            publish_copies(body, core_matrix);
         };
         if late_do {
             delayed(body, "%rd_do_v", "%r_do_addr", dv, (bv, bv), 0, "DO");
@@ -2178,14 +2138,13 @@ pub fn emit_scaled_query_adjoint(
 
     let mut reg_decls = with_ring_registers(vec![
         PtxRegDecl::named(PtxType::F32, &STAGE_F32[..12]),
-        PtxRegDecl::named(PtxType::Pred, &STAGE_PRED),
-        PtxRegDecl::named(PtxType::U32, &STAGE_U32),
-        PtxRegDecl::named(PtxType::B32, &STAGE_B32),
+        PtxRegDecl::named(PtxType::Pred, &COPY_PRED),
+        PtxRegDecl::named(PtxType::U32, &COPY_U32),
         PtxRegDecl::named(
             PtxType::Pred,
             &[
                 "%p_t0", "%p_w0", "%p_oob", "%p_done", "%p_in",
-                "%p_lrow_ok", "%p_acc", "%p_wait", "%p_kdone", "%p_wrap", "%p_cp_done", "%p_cp_row", "%p_rowok",
+                "%p_lrow_ok", "%p_acc", "%p_wait", "%p_kdone", "%p_wrap", "%p_rowok",
             ],
         ),
         PtxRegDecl::named(PtxType::Pred, &SPAN_PRED),
@@ -2207,14 +2166,14 @@ pub fn emit_scaled_query_adjoint(
             PtxType::U32,
             &[
                 "%r_B", "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_b", "%r_h", "%r_hk",
-                "%r_voff", "%r_valid", "%r_last", "%r_valid_ld", "%r_last_ld", "%r_lr_src", "%r_g_word",
+                "%r_voff", "%r_valid", "%r_last", "%r_valid_ld", "%r_last_ld", "%r_g_word",
                 "%r_smem_base", "%r_g_addr", "%r_q_addr", "%r_k_addr", "%r_do_addr", "%r_s_addr",
                 "%r_dha", "%r_dhf_addr", "%r_dh16_addr", "%r_bar_mma", "%r_taddr", "%r_tmem_row",
                 "%r_tcol", "%r_lrow", "%r_par", "%r_tmp", "%r_grp", "%r_clane", "%r_c2", "%r_row0",
                 "%r_row1", "%r_lm_arow", "%r_lm_acol", "%r_lm_brow", "%r_lm_bcol", "%r_lm_atrow",
                 "%r_lm_atcol", "%r_i", "%r_d", "%r_lr", "%r_lc", "%r_lcb", "%r_dcb", "%r_dr",
                 "%r_dc", "%r_idx", "%r_soff", "%r_saddr", "%r_gptr", "%r_cvt", "%r_cidx", "%r_load",
-                "%r_load_dst", "%r_cp", "%r_src_sz", "%r_ring", "%r_kidx", "%r_stage", "%r_sbase", "%r_w_addr", "%r_cm_rg", "%r_cm_rl", "%r_cm_cg", "%r_cm_cl", "%r_cm_o", "%r_da",
+                "%r_load_dst", "%r_ring", "%r_kidx", "%r_stage", "%r_sbase", "%r_w_addr", "%r_cm_rg", "%r_cm_rl", "%r_cm_cg", "%r_cm_cl", "%r_cm_o", "%r_da",
                 "%r_db", "%r_ar", "%r_ac", "%r_br", "%r_ld",
             ],
         ),
@@ -2886,9 +2845,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("bar.sync 0;".into());
     };
     let tokens = |body: &mut Vec<String>, src, dst, label| {
-        emit_stage_tile(body, Staged::Narrow, src, dst, (c, "%r_valid"), (vq, vq), hv * dv,
-                        core_matrix, threads, label);
-        publish(body);
+        copy_tokens(body, core_matrix, src, dst, (vq, vq), token_stride(hv, dv), label);
     };
     let product = |body: &mut Vec<String>, op, dst, sign, adjoint, columns| {
         for offset in (0..columns).step_by(64) {
@@ -2921,19 +2878,28 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             }
         }
     };
-    pairs.stage(&mut body, req);
+    // Overlap the first token matrix with H and dH. The two states
+    // occupy B and the future gate tile, leaving A free throughout.
     if req.delta_rule {
         body.push("add.u64 %rd_dvn_v, %rd_dvn_c, %rd_voff_16;".into());
         tokens(&mut body, "%rd_dvn_v", "%r_sa_addr", "DVNV");
+    } else {
+        tokens(&mut body, "%rd_do_v", "%r_sa_addr", "DOV");
+    }
+    pairs.stage(&mut body, req);
+    publish_copies(&mut body, core_matrix);
+    if req.delta_rule {
         if single {
             head(&mut body, hv, "%r_h", &["dw"]);
             body.push("mov.u64 %rd_dst, %rd_dw_c;".into());
         }
         product(&mut body, "DW_INT", "%r_dw_addr", SmemAccumMode::Sub, false, dk);
+        tokens(&mut body, "%rd_do_v", "%r_sa_addr", "DOV");
+        publish_copies(&mut body, core_matrix);
     }
-    tokens(&mut body, "%rd_do_v", "%r_sa_addr", "DOV");
     product(&mut body, "DQ_INT", "%r_dq_addr", SmemAccumMode::Add, false, dk);
     tokens(&mut body, "%rd_vn_v", "%r_sb_addr", "VNV");
+    publish_copies(&mut body, core_matrix);
     if striped {
         body.push("@!%p_first_stripe bra L_DS_HELD;".into());
     }
@@ -2947,6 +2913,14 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     body.push("L_VLOOP_END:".into());
     if decays {
         pairs.finish(&mut body);
+    }
+    // Both staging areas have retired. Fetch Q and K while reading the
+    // gates and forming the pointers to the gradient rows.
+    head(&mut body, hk, "%r_hk", &["q", "k"]);
+    for (src, dst, tag) in [("%rd_q_c", "%r_sa_addr", "QC"), ("%rd_k_c", "%r_sb_addr", "KC")] {
+        copy_tokens(&mut body, core_matrix, src, dst, (dk, dk), token_stride(hk, width), tag);
+    }
+    if decays {
         // Only now can the exponents replace the last packed adjoint.
         if matches!(req.decay, DecayKind::PerHead) {
             body.push(format!("mul.lo.u64 %rd_g_c, %rd_bht, {};", token_stride(hv, 1) * 4));
@@ -2968,33 +2942,11 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             body.push(format!("mul.lo.u64 %rd_g_c, %rd_bht, {};", token_stride(hv, width) * 4));
             body.push("add.u64 %rd_dg_c, %rd_dg, %rd_g_c;".into());
             body.push("add.u64 %rd_g_c, %rd_g, %rd_g_c;".into());
-            emit_each_quad(&mut body, c, dk, threads, "GPKD", |body| {
-                body.push("min.u32 %r_lr, %r_lr, %r_last;".into());
-                emit_row_address(body, "%rd_g_c", "%r_lr", token_stride(hv, width) * 4, Column::Of("%r_lc"), 4);
-                body.push("ld.global.v4.f32 {%f_c0, %f_c1, %f_c2, %f_c3}, [%rd_ptr];".into());
-                body.push("mad.lo.u32 %r_saddr, %r_i, 16, %r_g_addr;".into());
-                body.push("st.shared.v4.f32 [%r_saddr], {%f_c0, %f_c1, %f_c2, %f_c3};".into());
-            });
+            copy_exponents(&mut body, "%rd_g_c", dk, token_stride(hv, width), "GPKD");
         }
-        body.push("bar.sync 0;".into());
     }
-
-    // Only a direct dW store needs a token pointer beside the packed adjoint.
-    head(&mut body, hk, "%r_hk", &["q", "k"]);
     head(&mut body, hv, "%r_h", if held_dw { &["dq", "dk", "dw"] } else { &["dq", "dk"] });
-    // 2. Scale inter-chunk `dQ_inter[i, d] *= exp2(gq[i, d])` (the readout's query exponent), `dK_inter[i, d] *=
-    //    exp2(g_end[d] - g[i, d])`, and stage `Q_c[C, dk]` into `stage_a` and `K_c[C, dk]` into `stage_b`: a packed
-    //    chunk's `dQ_inter` past its first document zero (the entering state its first document's) and `dK_inter`
-    //    before its last document zero (the leaving state its last's).
-    emit_stage_tile(
-        &mut body, Staged::Narrow, "%rd_q_c", "%r_sa_addr", (c, "%r_valid"), (dk, dk), hk * width, core_matrix,
-        plan.threads_per_block, "QC",
-    );
-    emit_stage_tile(
-        &mut body, Staged::Narrow, "%rd_k_c", "%r_sb_addr", (c, "%r_valid"), (dk, dk), hk * width, core_matrix,
-        plan.threads_per_block, "KC",
-    );
-    publish(&mut body);
+    publish_copies(&mut body, core_matrix);
     if decays || documents {
         scale_inter(&mut body, spec, core_matrix, dk, c, threads / 32);
         body.push("bar.sync 0;".into());
@@ -3154,7 +3106,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             PtxType::Pred,
             &[
                 "%p_t0", "%p_w0", "%p_oob", "%p_done", "%p_in", "%p_vdone",
-                "%p_ddone", "%p_end", "%p_lrow_ok", "%p_acc", "%p_wait", "%p_cp_row", "%p_first_stripe", "%p_rowok",
+                "%p_ddone", "%p_end", "%p_lrow_ok", "%p_acc", "%p_wait", "%p_first_stripe", "%p_rowok",
             ],
         ),
         PtxRegDecl::named(PtxType::Pred, &SPAN_PRED),
@@ -3163,10 +3115,9 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         PtxRegDecl::named(PtxType::U32, &READOUT_U32),
         PtxRegDecl::named(PtxType::U64, &SPAN_U64),
         PtxRegDecl::named(PtxType::F32, &SPAN_F32),
-        PtxRegDecl::named(PtxType::Pred, &STAGE_PRED),
-        PtxRegDecl::named(PtxType::U32, &STAGE_U32),
+        PtxRegDecl::named(PtxType::Pred, &COPY_PRED),
+        PtxRegDecl::named(PtxType::U32, &COPY_U32),
         PtxRegDecl::named(PtxType::F32, &STAGE_F32),
-        PtxRegDecl::named(PtxType::B32, &STAGE_B32),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(
