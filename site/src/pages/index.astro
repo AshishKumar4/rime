@@ -1,6 +1,7 @@
 ---
 import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
 import { Code } from '@astrojs/starlight/components';
+import Walks from '../components/landing/Walks.astro';
 import '../styles/landing.css';
 
 const rustSnippet = `use rime_canon::graph::{CanonArena, NodeKind};
@@ -76,7 +77,7 @@ const roadmap = [
 	hasSidebar={false}
 >
 	<div class="landing not-content">
-		<section class="band">
+		<section class="band" data-reveal>
 			<h2 class="band-title">What it does</h2>
 			<p class="band-lede">
 				Rime is an early Rust compiler for GPU tensor programs. It started as a replacement for the
@@ -96,7 +97,22 @@ const roadmap = [
 			</ul>
 		</section>
 
-		<section class="band">
+		<section class="band" data-reveal>
+			<h2 class="band-title">Two passes become one</h2>
+			<p class="band-lede">
+				A softmax reads its input twice: once for the maximum, then again for the sum it divides by.
+				Rime's rewrite rules derive the form that reads it once. It carries a running maximum, and
+				rescales the sum each time the maximum grows.
+			</p>
+			<Walks />
+			<p class="framework-note">
+				Both forms run here, on the same random input, and agree up to rounding. The rules are{' '}
+				<a href="https://github.com/AshishKumar4/rime/blob/main/rust/crates/rime-algebra/src/derive_rules.rs">online walk decoupling</a> in{' '}
+				<code>rime-algebra</code>.
+			</p>
+		</section>
+
+		<section class="band" data-reveal>
 			<h2 class="band-title">Rust and Python</h2>
 			<p class="band-lede">
 				Query target specs, price hardware work, and canonicalize graphs directly from Rust without a
@@ -104,22 +120,22 @@ const roadmap = [
 			</p>
 			<Code code={rustSnippet} lang="rust" title="examples/canonical_graph.rs" />
 			<p class="framework-note">
-				<a href="/tutorials/first-graph/">Walk through the full example</a> ·
+				<a href="/tutorials/first-graph/">Walk through the full example</a> ·{' '}
 				<a href="/reference/crates-and-targets/">Crates and Python API reference</a>
 			</p>
 		</section>
 
-		<section class="band">
+		<section class="band" data-reveal>
 			<h2 class="band-title">Build and package</h2>
 			<p class="band-lede">
-				The workspace compiles on Linux, macOS, and Windows with no build-time CUDA or
+				The workspace compiles on Linux, macOS, and Windows with no build-time CUDA or{' '}
 				<code>jaxlib</code> linkage. Core crates also carry Lean 4, Verus, Kani, and Miri checks
 				under <code>tools/</code>.
 			</p>
 			<Code code={buildSnippet} lang="bash" title="shell" />
 		</section>
 
-		<section class="band">
+		<section class="band" data-reveal>
 			<h2 class="band-title">Status and roadmap</h2>
 			<p class="band-lede">
 				APIs and wire formats still change. Here is what works on <code>main</code> today.
@@ -148,7 +164,7 @@ const roadmap = [
 			</div>
 		</section>
 
-		<section class="band">
+		<section class="band" data-reveal>
 			<h2 class="band-title">Docs and tutorials</h2>
 			<ul class="tutorial-list">
 				{
@@ -172,3 +188,17 @@ const roadmap = [
 		</footer>
 	</div>
 </StarlightPage>
+
+<script>
+	if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+		const observer = new IntersectionObserver((entries) => {
+			for (const entry of entries) {
+				if (!entry.isIntersecting) continue;
+				entry.target.classList.add('is-in');
+				observer.unobserve(entry.target);
+			}
+		}, { rootMargin: '0px 0px -12% 0px' });
+		document.documentElement.dataset.reveal = '';
+		for (const section of document.querySelectorAll<HTMLElement>('[data-reveal]')) observer.observe(section);
+	}
+</script>
