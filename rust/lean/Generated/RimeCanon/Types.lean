@@ -25,7 +25,7 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [rime_canon::cert::EdgeSortKey]
-    Source: 'crates/rime-canon/src/cert.rs', lines 71:0-88:1 -/
+    Source: 'crates/rime-canon/src/cert.rs' -/
 structure cert.EdgeSortKey where
   p0 : Std.U64
   p1 : Std.U64
@@ -45,19 +45,19 @@ structure cert.EdgeSortKey where
   child : Std.U32
 
 /-- Trait declaration: [rime_canon::cert::SortKey]
-    Source: 'crates/rime-canon/src/cert.rs', lines 214:0-216:1 -/
+    Source: 'crates/rime-canon/src/cert.rs' -/
 structure cert.SortKey (Self : Type _) where
   less : Self → Self → Std.Usize → Result (Bool × Std.Usize)
 
 /-- [rime_canon::framing::DigestWriter]
-    Source: 'crates/rime-canon/src/framing.rs', lines 4:0-7:1
+    Source: 'crates/rime-canon/src/framing.rs'
     Visibility: public -/
 structure framing.DigestWriter where
   hasher : blake3.Hasher
   bytes_written : Std.U64
 
 /-- [rime_canon::cert::GraphView]
-    Source: 'crates/rime-canon/src/cert.rs', lines 674:0-682:1
+    Source: 'crates/rime-canon/src/cert.rs'
     Visibility: public -/
 structure cert.GraphView where
   kinds : Slice Std.U8
@@ -69,7 +69,7 @@ structure cert.GraphView where
   edges : Slice Std.U32
 
 /-- [rime_canon::cert::TarjanResult]
-    Source: 'crates/rime-canon/src/cert.rs', lines 708:0-717:1
+    Source: 'crates/rime-canon/src/cert.rs'
     Visibility: public -/
 structure cert.TarjanResult where
   scc_offsets : alloc.vec.Vec Std.Usize
@@ -79,7 +79,7 @@ structure cert.TarjanResult where
   visited_edges : Std.Usize
 
 /-- [rime_canon::graph::CanonStats]
-    Source: 'crates/rime-canon/src/graph.rs', lines 164:0-172:1
+    Source: 'crates/rime-canon/src/graph.rs'
     Visibility: public -/
 structure graph.CanonStats where
   nodes_visited : Std.Usize
@@ -91,14 +91,14 @@ structure graph.CanonStats where
   unordered_cyclic_tie : Bool
 
 /-- [rime_canon::cert::BatchCanonResult]
-    Source: 'crates/rime-canon/src/cert.rs', lines 736:0-739:1
+    Source: 'crates/rime-canon/src/cert.rs'
     Visibility: public -/
 structure cert.BatchCanonResult where
   digests : alloc.vec.Vec (Array Std.U8 32#usize)
   stats : graph.CanonStats
 
 /-- [rime_canon::graph::CanonError]
-    Source: 'crates/rime-canon/src/graph.rs', lines 152:0-161:1
+    Source: 'crates/rime-canon/src/graph.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive graph.CanonError where
@@ -108,13 +108,13 @@ inductive graph.CanonError where
 | TooLarge : Str → graph.CanonError
 
 /-- [rime_canon::cert::GraphSize]
-    Source: 'crates/rime-canon/src/cert.rs', lines 826:0-829:1 -/
+    Source: 'crates/rime-canon/src/cert.rs' -/
 structure cert.GraphSize where
   edge_positions : Std.Usize
   payload_bytes : Std.U64
 
 /-- [rime_canon::graph::CanonDigest]
-    Source: 'crates/rime-canon/src/graph.rs', lines 175:0-179:1
+    Source: 'crates/rime-canon/src/graph.rs'
     Visibility: public -/
 structure graph.CanonDigest where
   version : Std.U32
@@ -122,19 +122,19 @@ structure graph.CanonDigest where
   stats : graph.CanonStats
 
 /-- [rime_canon::keys::ProgramBindingKey]
-    Source: 'crates/rime-canon/src/keys.rs', lines 53:8-53:39; this code is generated from a macro invocation at: 'crates/rime-canon/src/keys.rs', lines 82:0-85:1
+    Source: 'crates/rime-canon/src/keys.rs'; this code is generated from a macro invocation at: 'crates/rime-canon/src/keys.rs'
     Visibility: public -/
 @[reducible]
 def keys.ProgramBindingKey := Array Std.U8 32#usize
 
 /-- [rime_canon::keys::RungProgramKey]
-    Source: 'crates/rime-canon/src/keys.rs', lines 53:8-53:39; this code is generated from a macro invocation at: 'crates/rime-canon/src/keys.rs', lines 92:0-95:1
+    Source: 'crates/rime-canon/src/keys.rs'; this code is generated from a macro invocation at: 'crates/rime-canon/src/keys.rs'
     Visibility: public -/
 @[reducible]
 def keys.RungProgramKey := Array Std.U8 32#usize
 
 /-- [rime_canon::keys::ProgramBindingRecipe]
-    Source: 'crates/rime-canon/src/keys.rs', lines 210:0-218:1
+    Source: 'crates/rime-canon/src/keys.rs'
     Visibility: public -/
 structure keys.ProgramBindingRecipe where
   program_text_digest : Str
@@ -146,7 +146,7 @@ structure keys.ProgramBindingRecipe where
   hoisted_constant_digests : Slice String
 
 /-- [rime_canon::keys::RungProgramRecipe]
-    Source: 'crates/rime-canon/src/keys.rs', lines 233:0-244:1
+    Source: 'crates/rime-canon/src/keys.rs'
     Visibility: public -/
 structure keys.RungProgramRecipe where
   record_version : Std.U32
@@ -160,7 +160,7 @@ structure keys.RungProgramRecipe where
   remat_policy : Str
 
 /-- [rime_canon::keys::RungRecordRecipe]
-    Source: 'crates/rime-canon/src/keys.rs', lines 254:0-260:1
+    Source: 'crates/rime-canon/src/keys.rs'
     Visibility: public -/
 structure keys.RungRecordRecipe where
   program : keys.RungProgramKey
@@ -168,7 +168,7 @@ structure keys.RungRecordRecipe where
   xla_flags : Slice String
 
 /-- [rime_canon::keys::AheadArtifactRecipe]
-    Source: 'crates/rime-canon/src/keys.rs', lines 272:0-283:1
+    Source: 'crates/rime-canon/src/keys.rs'
     Visibility: public -/
 structure keys.AheadArtifactRecipe where
   generation : Str
@@ -181,14 +181,14 @@ structure keys.AheadArtifactRecipe where
   xla_flags : Slice String
 
 /-- [rime_canon::recipe::RecipeFault]
-    Source: 'crates/rime-canon/src/recipe.rs', lines 25:0-30:1 -/
+    Source: 'crates/rime-canon/src/recipe.rs' -/
 @[rime_discriminant isize]
 inductive recipe.RecipeFault where
 | Repeated : Str → String → recipe.RecipeFault
 | ZeroAxis : String → recipe.RecipeFault
 
 /-- [rime_canon::recipe::ArtifactFields]
-    Source: 'crates/rime-canon/src/recipe.rs', lines 33:0-43:1 -/
+    Source: 'crates/rime-canon/src/recipe.rs' -/
 structure recipe.ArtifactFields where
   semantic_key : Array Std.U8 32#usize
   target_sm : Std.U16
@@ -201,7 +201,7 @@ structure recipe.ArtifactFields where
   assembler : Array Std.U8 32#usize
 
 /-- [rime_canon::recipe::TextKey]
-    Source: 'crates/rime-canon/src/recipe.rs', lines 46:0-49:1 -/
+    Source: 'crates/rime-canon/src/recipe.rs' -/
 structure recipe.TextKey where
   text : alloc.vec.Vec Std.U8
   place : Std.Usize

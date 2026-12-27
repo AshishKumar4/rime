@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import math
-import sys
 
 import pytest
 import rime
@@ -316,7 +315,6 @@ def test_a_solve_writes_a_verdict_that_verifies_under_its_own_name(tmp_path):
     assert not rime.algebra_store_verify_verdict_bytes(name, flipped(raw, -1))
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="a link a user makes is POSIX's")
 def test_no_verdict_is_written_or_verified_through_a_link(tmp_path):
     """A store that is a link, whose `verdicts` directory is one, or whose entry is one is neither written
     nor verified through, and what the link names is left as it was."""

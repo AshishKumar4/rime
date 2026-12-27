@@ -24,7 +24,7 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [rime_cute::copy::TmaDataType]
-    Source: 'crates/rime-cute/src/copy.rs', lines 183:0-200:1
+    Source: 'crates/rime-cute/src/copy.rs'
     Visibility: public -/
 @[rime_discriminant u32]
 inductive copy.TmaDataType where
@@ -46,7 +46,7 @@ inductive copy.TmaDataType where
 | U6x16Align16B : copy.TmaDataType
 
 /-- [rime_cute::copy::TmaInterleave]
-    Source: 'crates/rime-cute/src/copy.rs', lines 333:0-337:1
+    Source: 'crates/rime-cute/src/copy.rs'
     Visibility: public -/
 @[rime_discriminant u32]
 inductive copy.TmaInterleave where
@@ -55,7 +55,7 @@ inductive copy.TmaInterleave where
 | B32 : copy.TmaInterleave
 
 /-- [rime_cute::copy::TmaL2Promotion]
-    Source: 'crates/rime-cute/src/copy.rs', lines 363:0-368:1
+    Source: 'crates/rime-cute/src/copy.rs'
     Visibility: public -/
 @[rime_discriminant u32]
 inductive copy.TmaL2Promotion where
@@ -65,7 +65,7 @@ inductive copy.TmaL2Promotion where
 | B256 : copy.TmaL2Promotion
 
 /-- [rime_cute::copy::TmaOobFill]
-    Source: 'crates/rime-cute/src/copy.rs', lines 386:0-389:1
+    Source: 'crates/rime-cute/src/copy.rs'
     Visibility: public -/
 @[rime_discriminant u32]
 inductive copy.TmaOobFill where
@@ -73,7 +73,7 @@ inductive copy.TmaOobFill where
 | NanRequestZeroFma : copy.TmaOobFill
 
 /-- [rime_cute::copy::TmaWireError]
-    Source: 'crates/rime-cute/src/copy.rs', lines 407:0-419:1
+    Source: 'crates/rime-cute/src/copy.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive copy.TmaWireError where
@@ -90,7 +90,7 @@ inductive copy.TmaWireError where
 | TooManyBindings : Std.Usize → copy.TmaWireError
 
 /-- [rime_cute::swizzle::TmaSwizzle]
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 238:0-246:1
+    Source: 'crates/rime-cute/src/swizzle.rs'
     Visibility: public -/
 @[rime_discriminant u32]
 inductive swizzle.TmaSwizzle where
@@ -103,7 +103,7 @@ inductive swizzle.TmaSwizzle where
 | B128Atom64B : swizzle.TmaSwizzle
 
 /-- [rime_cute::copy::TmaTiledSpec]
-    Source: 'crates/rime-cute/src/copy.rs', lines 425:0-436:1
+    Source: 'crates/rime-cute/src/copy.rs'
     Visibility: public -/
 structure copy.TmaTiledSpec where
   rank : Std.U32
@@ -118,7 +118,7 @@ structure copy.TmaTiledSpec where
   oob_fill : copy.TmaOobFill
 
 /-- [rime_cute::layout::LayoutError]
-    Source: 'crates/rime-cute/src/layout.rs', lines 14:0-27:1
+    Source: 'crates/rime-cute/src/layout.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive layout.LayoutError where
@@ -130,26 +130,26 @@ inductive layout.LayoutError where
 | OutOfBounds : layout.LayoutError
 
 /-- [rime_cute::layout::Mode]
-    Source: 'crates/rime-cute/src/layout.rs', lines 31:0-34:1
+    Source: 'crates/rime-cute/src/layout.rs'
     Visibility: public -/
 structure layout.Mode where
   shape : Std.U64
   stride : Std.U64
 
 /-- [rime_cute::layout::FlatLayout]
-    Source: 'crates/rime-cute/src/layout.rs', lines 59:0-61:1
+    Source: 'crates/rime-cute/src/layout.rs'
     Visibility: public -/
 structure layout.FlatLayout where
   modes : alloc.vec.Vec layout.Mode
 
 /-- [rime_cute::layout::Digits]
-    Source: 'crates/rime-cute/src/layout.rs', lines 64:0-67:1 -/
+    Source: 'crates/rime-cute/src/layout.rs' -/
 structure layout.Digits where
   used : alloc.vec.Vec Std.U64
   carry : Bool
 
 /-- [rime_cute::layout::ProjectionAxis]
-    Source: 'crates/rime-cute/src/layout.rs', lines 662:0-666:1
+    Source: 'crates/rime-cute/src/layout.rs'
     Visibility: public -/
 structure layout.ProjectionAxis where
   src_stride : Std.U64
@@ -157,21 +157,21 @@ structure layout.ProjectionAxis where
   dst_stride : Std.U64
 
 /-- [rime_cute::layout::AxisProjection]
-    Source: 'crates/rime-cute/src/layout.rs', lines 670:0-673:1
+    Source: 'crates/rime-cute/src/layout.rs'
     Visibility: public -/
 structure layout.AxisProjection where
   axes : alloc.vec.Vec layout.ProjectionAxis
   codomain_size : Std.U64
 
 /-- [rime_cute::storage::SmemStorage]
-    Source: 'crates/rime-cute/src/storage.rs', lines 10:0-13:1
+    Source: 'crates/rime-cute/src/storage.rs'
     Visibility: public -/
 structure storage.SmemStorage where
   «end» : Std.U32
   alignment : Std.U32
 
 /-- [rime_cute::subbyte::ElementBits]
-    Source: 'crates/rime-cute/src/subbyte.rs', lines 11:0-24:1
+    Source: 'crates/rime-cute/src/subbyte.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive subbyte.ElementBits where
@@ -183,7 +183,7 @@ inductive subbyte.ElementBits where
 | Bits64 : subbyte.ElementBits
 
 /-- [rime_cute::swizzle::Swizzle]
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 17:0-21:1
+    Source: 'crates/rime-cute/src/swizzle.rs'
     Visibility: public -/
 structure swizzle.Swizzle where
   bits : Std.U8
@@ -191,7 +191,7 @@ structure swizzle.Swizzle where
   shift : Std.U8
 
 /-- [rime_cute::swizzle::SwizzleMode]
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 136:0-141:1
+    Source: 'crates/rime-cute/src/swizzle.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive swizzle.SwizzleMode where
@@ -201,7 +201,7 @@ inductive swizzle.SwizzleMode where
 | B128 : swizzle.SwizzleMode
 
 /-- [rime_cute::swizzle::SmemMatrixDesc]
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 330:0-337:1
+    Source: 'crates/rime-cute/src/swizzle.rs'
     Visibility: public -/
 structure swizzle.SmemMatrixDesc where
   start : Std.U32

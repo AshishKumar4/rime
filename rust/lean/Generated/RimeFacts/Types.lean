@@ -25,7 +25,7 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- Trait declaration: [core::num::nonzero::ZeroablePrimitive]
-    Source: '/rustc/library/core/src/num/nonzero.rs', lines 34:0-34:59
+    Source: '/rustc/library/core/src/num/nonzero.rs'
     Name pattern: [core::num::nonzero::ZeroablePrimitive]
     Visibility: public -/
 @[rust_trait "core::num::nonzero::ZeroablePrimitive"
@@ -36,7 +36,7 @@ structure core.num.nonzero.ZeroablePrimitive (Self : Type _) (Self_NonZeroInner
   markerCopyInst1 : core.marker.Copy Self_NonZeroInner
 
 /-- [rime_facts::calibrator_bytes::Row]
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 18:0-24:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 structure calibrator_bytes.Row where
   sku : alloc.vec.Vec Std.U8
   family : alloc.vec.Vec Std.U8
@@ -45,7 +45,7 @@ structure calibrator_bytes.Row where
   count : Std.U64
 
 /-- [rime_facts::calibrator_bytes::Fitted]
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 28:0-39:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 structure calibrator_bytes.Fitted where
   global_bias : F64
   global_var : F64
@@ -59,7 +59,7 @@ structure calibrator_bytes.Fitted where
   feature_counts : alloc.vec.Vec calibrator_bytes.Row
 
 /-- [rime_facts::gbdt::TreeNode]
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 474:0-479:1
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 structure gbdt.TreeNode where
   feature : Std.U16
@@ -68,20 +68,20 @@ structure gbdt.TreeNode where
   value : F64
 
 /-- [rime_facts::gbdt::RegressionTree]
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 483:0-485:1
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 structure gbdt.RegressionTree where
   nodes : alloc.vec.Vec gbdt.TreeNode
 
 /-- [rime_facts::gbdt::GbdtMember]
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 588:0-591:1
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 structure gbdt.GbdtMember where
   base_score : F64
   trees : alloc.vec.Vec gbdt.RegressionTree
 
 /-- [rime_facts::gbdt::GbdtEnsemble]
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 634:0-640:1
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 structure gbdt.GbdtEnsemble where
   feature_dim : Std.Usize
@@ -91,7 +91,7 @@ structure gbdt.GbdtEnsemble where
   members : alloc.vec.Vec gbdt.GbdtMember
 
 /-- [rime_facts::catalog::RegisterRaises]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 21:0-25:1
+    Source: 'crates/rime-facts/src/catalog.rs'
     Visibility: public -/
 structure catalog.RegisterRaises where
   lowest : Std.I64
@@ -99,7 +99,7 @@ structure catalog.RegisterRaises where
   step : Std.I64
 
 /-- [rime_facts::catalog::Control]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 46:0-58:1
+    Source: 'crates/rime-facts/src/catalog.rs'
     Visibility: public -/
 structure catalog.Control where
   wait : F64
@@ -115,7 +115,7 @@ structure catalog.Control where
   trip : F64
 
 /-- [rime_facts::catalog::Multiprocessor]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 62:0-78:1
+    Source: 'crates/rime-facts/src/catalog.rs'
     Visibility: public -/
 structure catalog.Multiprocessor where
   resident_threads : Std.I64
@@ -135,7 +135,7 @@ structure catalog.Multiprocessor where
   register_raises : Option catalog.RegisterRaises
 
 /-- [rime_facts::catalog::IsaLegality]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 112:0-130:1
+    Source: 'crates/rime-facts/src/catalog.rs'
     Visibility: public -/
 structure catalog.IsaLegality where
   issuers : alloc.vec.Vec String
@@ -154,7 +154,7 @@ structure catalog.IsaLegality where
   accurate_exp : Bool
 
 /-- [rime_facts::catalog::ArchitectureRates]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 155:0-166:1
+    Source: 'crates/rime-facts/src/catalog.rs'
     Visibility: public -/
 structure catalog.ArchitectureRates where
   tensor_rates : alloc.collections.btree.map.BTreeMap String Std.I64
@@ -170,7 +170,7 @@ structure catalog.ArchitectureRates where
   l2_shares_reductions : Bool
 
 /-- [rime_facts::catalog::Architecture]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 170:0-175:1
+    Source: 'crates/rime-facts/src/catalog.rs'
     Visibility: public -/
 structure catalog.Architecture where
   legality : catalog.IsaLegality
@@ -179,7 +179,7 @@ structure catalog.Architecture where
   control : Option catalog.Control
 
 /-- [rime_facts::catalog::Measured]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 202:0-211:1
+    Source: 'crates/rime-facts/src/catalog.rs'
     Visibility: public -/
 structure catalog.Measured where
   fixed : Option F64
@@ -192,7 +192,7 @@ structure catalog.Measured where
   summed_walks : Bool
 
 /-- [rime_facts::catalog::Clocked]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 215:0-232:1
+    Source: 'crates/rime-facts/src/catalog.rs'
     Visibility: public -/
 structure catalog.Clocked where
   step : Option F64
@@ -208,7 +208,7 @@ structure catalog.Clocked where
   tmem_load : Option (F64 × F64)
 
 /-- [rime_facts::UnitKind]
-    Source: 'crates/rime-facts/src/lib.rs', lines 345:0-358:1
+    Source: 'crates/rime-facts/src/lib.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive UnitKind where
@@ -226,7 +226,7 @@ inductive UnitKind where
 | Ratio : UnitKind
 
 /-- [rime_facts::ProvenanceKind]
-    Source: 'crates/rime-facts/src/lib.rs', lines 298:0-305:1
+    Source: 'crates/rime-facts/src/lib.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive ProvenanceKind where
@@ -238,7 +238,7 @@ inductive ProvenanceKind where
 | Simulator : ProvenanceKind
 
 /-- [rime_facts::Provenance]
-    Source: 'crates/rime-facts/src/lib.rs', lines 402:0-408:1
+    Source: 'crates/rime-facts/src/lib.rs'
     Visibility: public -/
 structure Provenance where
   kind : ProvenanceKind
@@ -247,14 +247,14 @@ structure Provenance where
   source : String
 
 /-- [rime_facts::catalog::FactProvenance]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 530:0-533:1
+    Source: 'crates/rime-facts/src/catalog.rs'
     Visibility: public -/
 structure catalog.FactProvenance where
   field : String
   provenance : Provenance
 
 /-- [rime_facts::catalog::TargetSpec]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 537:0-558:1
+    Source: 'crates/rime-facts/src/catalog.rs'
     Visibility: public -/
 structure catalog.TargetSpec where
   generation : String
@@ -285,7 +285,7 @@ structure catalog.TargetSpec where
   provenance : alloc.vec.Vec catalog.FactProvenance
 
 /-- [rime_facts::exact::ExactSum]
-    Source: 'crates/rime-facts/src/exact.rs', lines 29:0-35:1
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 structure exact.ExactSum where
   limbs : Array Std.U64 34#usize
@@ -293,7 +293,7 @@ structure exact.ExactSum where
   terms : Std.U64
 
 /-- [rime_facts::gbdt::FeatureFault]
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 65:0-72:1
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive gbdt.FeatureFault where
@@ -302,7 +302,7 @@ inductive gbdt.FeatureFault where
 | Provenance : gbdt.FeatureFault
 
 /-- [rime_facts::gbdt::TreeFault]
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 489:0-499:1
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive gbdt.TreeFault where
@@ -312,7 +312,7 @@ inductive gbdt.TreeFault where
 | Child : gbdt.TreeFault
 
 /-- [rime_facts::TargetSm]
-    Source: 'crates/rime-facts/src/lib.rs', lines 25:0-50:1
+    Source: 'crates/rime-facts/src/lib.rs'
     Visibility: public -/
 @[rime_discriminant u16 [75,80,86,87,89,90,901,100,1001,103,1031,110,1101,120,1201,121,1211,2002,2003,2004,2005,2006,2007,2008]]
 inductive TargetSm where
@@ -342,7 +342,7 @@ inductive TargetSm where
 | Tpu7x : TargetSm
 
 /-- [rime_facts::FactsError]
-    Source: 'crates/rime-facts/src/lib.rs', lines 53:0-77:1
+    Source: 'crates/rime-facts/src/lib.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive FactsError where
@@ -357,7 +357,7 @@ inductive FactsError where
 | SkuMismatch : String → String → String → String → FactsError
 
 /-- [rime_facts::op_work::DtypeInfo]
-    Source: 'crates/rime-facts/src/op_work.rs', lines 61:0-85:1
+    Source: 'crates/rime-facts/src/op_work.rs'
     Visibility: public -/
 structure op_work.DtypeInfo where
   is_floating : Bool
@@ -374,19 +374,19 @@ structure op_work.DtypeInfo where
   nan_codes : Std.U64
 
 /-- [rime_facts::work::ratio::Rate]
-    Source: 'crates/rime-facts/src/work.rs', lines 22:4-22:25
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 @[reducible]
 def work.ratio.Rate := F64
 
 /-- [rime_facts::work::ratio::Divisor]
-    Source: 'crates/rime-facts/src/work.rs', lines 69:4-69:28
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 @[reducible]
 def work.ratio.Divisor := F64
 
 /-- [rime_facts::work::Chain]
-    Source: 'crates/rime-facts/src/work.rs', lines 190:0-210:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 structure work.Chain where
   span : F64
@@ -411,7 +411,7 @@ structure work.Chain where
     core.num.niche_types.NonZeroU32Inner
 
 /-- [rime_facts::work::Work]
-    Source: 'crates/rime-facts/src/work.rs', lines 555:0-585:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 structure work.Work where
   flops : F64
@@ -445,7 +445,7 @@ structure work.Work where
   chains : alloc.vec.Vec work.Chain
 
 /-- [rime_facts::work::ScalarWork]
-    Source: 'crates/rime-facts/src/work.rs', lines 512:0-537:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 structure work.ScalarWork where
   flops : F64
@@ -474,7 +474,7 @@ structure work.ScalarWork where
   control : F64
 
 /-- [rime_facts::work::Rates]
-    Source: 'crates/rime-facts/src/work.rs', lines 860:0-881:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 structure work.Rates where
   tensor : Option work.ratio.Rate
@@ -499,20 +499,20 @@ structure work.Rates where
   fused : Option work.ratio.Rate
 
 /-- [rime_facts::work::TensorRates]
-    Source: 'crates/rime-facts/src/work.rs', lines 955:0-958:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 structure work.TensorRates where
   tensor : Option work.ratio.Rate
   eight : Option work.ratio.Rate
 
 /-- [rime_facts::work::NarrowTensorRates]
-    Source: 'crates/rime-facts/src/work.rs', lines 984:0-988:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 structure work.NarrowTensorRates where
   tf32 : Option work.ratio.Rate
   nvfp4 : Option work.ratio.Rate
   nvfp4_k96 : Option work.ratio.Rate
 
 /-- [rime_facts::work::MemoryRates]
-    Source: 'crates/rime-facts/src/work.rs', lines 1003:0-1008:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 structure work.MemoryRates where
   kept : Option work.ratio.Rate
   shared : Option work.ratio.Rate
@@ -520,7 +520,7 @@ structure work.MemoryRates where
   l2 : Option work.ratio.Rate
 
 /-- [rime_facts::work::ReductionRates]
-    Source: 'crates/rime-facts/src/work.rs', lines 1053:0-1059:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 structure work.ReductionRates where
   reductions : Option work.ratio.Rate
   «partial» : work.ratio.Rate
@@ -529,7 +529,7 @@ structure work.ReductionRates where
   bulk : Option work.ratio.Rate
 
 /-- [rime_facts::work::VectorRates]
-    Source: 'crates/rime-facts/src/work.rs', lines 1087:0-1094:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 structure work.VectorRates where
   cuda : Option work.ratio.Rate
   special : Option work.ratio.Rate
@@ -539,16 +539,17 @@ structure work.VectorRates where
   fused : Option work.ratio.Rate
 
 /-- [rime_facts::work::PricedTarget]
-    Source: 'crates/rime-facts/src/work.rs', lines 1184:0-1189:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 structure work.PricedTarget where
   spec : catalog.TargetSpec
   multiprocessor : work.Rates
   device : work.Rates
   core : work.Rates
+  fused_scale : F64
 
 /-- [rime_facts::work::UnitSeconds]
-    Source: 'crates/rime-facts/src/work.rs', lines 1243:0-1253:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 structure work.UnitSeconds where
   tensor : F64

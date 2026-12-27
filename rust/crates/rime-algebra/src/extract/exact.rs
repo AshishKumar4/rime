@@ -871,6 +871,7 @@ where
             }
             chosen_len -= 1;
             scratch.chosen[cls] = UNCHOSEN;
+            pop_if_exhausted(&mut frame_sp, top_idx, cls, root, scratch.frame_next_cand[top_idx], cand_len, &mut trace);
             continue;
         }
 
@@ -883,6 +884,7 @@ where
                 }
                 chosen_len -= 1;
                 scratch.chosen[cls] = UNCHOSEN;
+                pop_if_exhausted(&mut frame_sp, top_idx, cls, root, scratch.frame_next_cand[top_idx], cand_len, &mut trace);
                 continue;
             }
         }
@@ -975,10 +977,35 @@ where
             needed_len = prev_needed_len;
             chosen_len -= 1;
             scratch.chosen[cls] = UNCHOSEN;
+            pop_if_exhausted(&mut frame_sp, top_idx, cls, root, scratch.frame_next_cand[top_idx], cand_len, &mut trace);
         }
     }
 
     Some(improved)
+}
+
+#[inline]
+fn pop_if_exhausted(
+    frame_sp: &mut usize,
+    top_idx: usize,
+    cls: usize,
+    root: usize,
+    next_cand: usize,
+    cand_len: usize,
+    trace: &mut Option<&mut SearchTraceRecorder>,
+) {
+    if next_cand >= cand_len {
+        if let Some(rec) = trace.as_deref_mut() {
+            rec.finalize_frame(top_idx, cls, root);
+        }
+        *frame_sp -= 1;
+    }
+}
+
+struct DenseSearchResult {
+    choices: Vec<usize>,
+    improved: bool,
+    trace: Option<SearchTree>,
 }
 
 /// Core iterative dense branch-and-bound solver: flattens `graph` into a contiguous CSR once,
@@ -994,7 +1021,7 @@ fn extract_exact_dag_dense_core<V, C, F>(
     record_trace: bool,
     cmp_nodes: C,
     price_vals: F,
-) -> Option<(Vec<usize>, Vec<V>, bool, Option<SearchTree>)>
+) -> Option<DenseSearchResult>
 where
     V: CostVal,
     C: Fn(usize, usize) -> Ordering,
@@ -1002,7 +1029,11 @@ where
 {
     let num_classes = graph.num_classes;
     if num_classes == 0 || root >= num_classes {
-        return Some((best_choices, best_vals, false, None));
+        return Some(DenseSearchResult {
+            choices: best_choices,
+            improved: false,
+            trace: None,
+        });
     }
 
     let num_nodes = graph.nodes.len();
@@ -1110,7 +1141,11 @@ where
         price_vals,
     )?;
     let trace = recorder.and_then(SearchTraceRecorder::into_search_tree);
-    Some((best_choices, best_vals, improved, trace))
+    Some(DenseSearchResult {
+        choices: best_choices,
+        improved,
+        trace,
+    })
 }
 
 /// Exact multi-level DAG extraction returning both the extraction outcome and (on `Solved`) the
@@ -1129,16 +1164,7 @@ where
     F: FnMut(&[usize], &[usize], usize, &mut [ExactSum]),
     G: FnOnce(&BTreeMap<usize, usize>, &[usize]) -> ExactCost,
 {
-    extract_exact_dag_monotone_slice_inner(
-        graph,
-        root,
-        step_budget,
-        can_prune,
-        greedy_seed,
-        true,
-        price_vals,
-        finalize_cost,
-    )
+    extract_exact_dag_monotone_slice_inner(graph, root, step_budget, can_prune, greedy_seed, true, price_vals, finalize_cost)
 }
 
 /// Exact multi-level DAG extraction for a concrete, verified monotone production objective
@@ -1165,17 +1191,8 @@ where
     F: FnMut(&[usize], &[usize], usize, &mut [ExactSum]),
     G: FnOnce(&BTreeMap<usize, usize>, &[usize]) -> ExactCost,
 {
-    extract_exact_dag_monotone_slice_inner(
-        graph,
-        root,
-        step_budget,
-        can_prune,
-        greedy_seed,
-        false,
-        price_vals,
-        finalize_cost,
-    )
-    .map(|(ext, _)| ext)
+    extract_exact_dag_monotone_slice_inner(graph, root, step_budget, can_prune, greedy_seed, false, price_vals, finalize_cost)
+        .map(|(ext, _)| ext)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1202,7 +1219,11 @@ where
     let seed_vals: Vec<ExactSum> =
         (0..val_levels).map(|i| greedy_seed.total_cost.value_at(i)).collect();
 
-    let Some((best_choices, _, improved, trace)) = extract_exact_dag_dense_core(
+    let Some(DenseSearchResult {
+        choices: best_choices,
+        improved,
+        trace,
+    }) = extract_exact_dag_dense_core(
         graph,
         can_prune,
         root,
@@ -1280,7 +1301,10 @@ where
     let mut best_rank = u64::MAX;
     let seed_vals = vec![best_rank];
 
-    let Some((best_choices, _, _improved, _)) = extract_exact_dag_dense_core(
+    let Some(DenseSearchResult {
+        choices: best_choices,
+        ..
+    }) = extract_exact_dag_dense_core(
         graph,
         false,
         root,
@@ -1341,7 +1365,11 @@ pub fn extract_exact_dag(
     let seed_vals: Vec<ExactSum> = (0..val_levels).map(|i| greedy.total_cost.value_at(i)).collect();
     // Every node's amounts are non-negative or `+inf` (`ExtractGraph::add_node`), so a DAG's exact
     // sums and largest peaks never fall as nodes join it: pruning on a partial DAG is sound.
-    let Some((best_choices, _, improved, _)) = extract_exact_dag_dense_core(
+    let Some(DenseSearchResult {
+        choices: best_choices,
+        improved,
+        ..
+    }) = extract_exact_dag_dense_core(
         graph,
         true,
         root,
@@ -1963,6 +1991,44 @@ mod kani_proofs {
         assert!(costs[nodes[1]] <= costs[nodes[2]]);
     }
 
+    fn run_kani_search_csr<const N: usize, const L: usize, F>(
+        csr: &DenseBnbCsr<'_>,
+        best_choices: &mut [usize; N],
+        best_vals: &mut [u64; L],
+        price_vals: F,
+    ) -> Option<bool>
+    where
+        F: FnMut(&[usize], &[usize], usize, &mut [u64]),
+    {
+        let mut chosen = [UNCHOSEN; N];
+        let mut chosen_buf = [0usize; N];
+        let mut needed_buf = [0usize; N];
+        let mut in_needed = [false; N];
+        let mut visited = [0u32; N];
+        let mut acyc_stack = [0usize; N];
+        let mut frame_cls = [0usize; N];
+        let mut frame_next_cand = [0usize; N];
+        let mut frame_active = [false; N];
+        let mut frame_prev_needed = [0usize; N];
+        let mut cur_vals = [0u64; L];
+        let mut scratch = DenseBnbScratch {
+            chosen: &mut chosen,
+            chosen_buf: &mut chosen_buf,
+            needed_buf: &mut needed_buf,
+            in_needed: &mut in_needed,
+            visited: &mut visited,
+            acyc_stack: &mut acyc_stack,
+            frame_cls: &mut frame_cls,
+            frame_next_cand: &mut frame_next_cand,
+            frame_active: &mut frame_active,
+            frame_prev_needed: &mut frame_prev_needed,
+            cur_vals: &mut cur_vals,
+            best_choices,
+            best_vals,
+        };
+        search_exact_dag_csr(csr, true, 0, 128, &mut scratch, None, price_vals)
+    }
+
     /// Shared proof body calling the single allocation-free production `search_exact_dag_csr`
     /// kernel on the 1-level 4-class shared-diamond e-graph over ALL `u16^5` costs for any given
     /// candidate ordering `(c1, c2)`, proving BOTH optimal cost AND valid rooted acyclic DAG
@@ -1991,35 +2057,9 @@ mod kani_proofs {
 
         let node_cost = [0u64, d1 as u64, u1 as u64, d2 as u64, u2 as u64, sh as u64];
         let c_dd = (d1 as u64) + (d2 as u64);
-        let mut chosen = [UNCHOSEN; 4];
-        let mut chosen_buf = [0usize; 4];
-        let mut needed_buf = [0usize; 4];
-        let mut in_needed = [false; 4];
-        let mut visited = [0u32; 4];
-        let mut acyc_stack = [0usize; 4];
-        let mut frame_cls = [0usize; 4];
-        let mut frame_next_cand = [0usize; 4];
-        let mut frame_active = [false; 4];
-        let mut frame_prev_needed = [0usize; 4];
-        let mut cur_vals = [0u64; 1];
         let mut best_choices = [0usize, 1, 3, UNCHOSEN];
         let mut best_vals = [c_dd];
-        let mut scratch = DenseBnbScratch {
-            chosen: &mut chosen,
-            chosen_buf: &mut chosen_buf,
-            needed_buf: &mut needed_buf,
-            in_needed: &mut in_needed,
-            visited: &mut visited,
-            acyc_stack: &mut acyc_stack,
-            frame_cls: &mut frame_cls,
-            frame_next_cand: &mut frame_next_cand,
-            frame_active: &mut frame_active,
-            frame_prev_needed: &mut frame_prev_needed,
-            cur_vals: &mut cur_vals,
-            best_choices: &mut best_choices,
-            best_vals: &mut best_vals,
-        };
-        search_exact_dag_csr(&csr, true, 0, 128, &mut scratch, |_chosen, nodes, len, out| {
+        run_kani_search_csr(&csr, &mut best_choices, &mut best_vals, |_chosen, nodes, len, out| {
             let mut s = 0u64;
             let mut i = 0usize;
             while i < 4 && i < len {
@@ -2153,35 +2193,9 @@ mod kani_proofs {
             [v_u2, u2_l1 as u64],
             [v_sh, sh_l1 as u64],
         ];
-        let mut chosen = [UNCHOSEN; 4];
-        let mut chosen_buf = [0usize; 4];
-        let mut needed_buf = [0usize; 4];
-        let mut in_needed = [false; 4];
-        let mut visited = [0u32; 4];
-        let mut acyc_stack = [0usize; 4];
-        let mut frame_cls = [0usize; 4];
-        let mut frame_next_cand = [0usize; 4];
-        let mut frame_active = [false; 4];
-        let mut frame_prev_needed = [0usize; 4];
-        let mut cur_vals = [0u64; 2];
         let mut best_choices = [0usize, 1, 3, UNCHOSEN];
         let mut best_vals = [v_d1 + v_d2, (d1_l1 as u64) + (d2_l1 as u64)];
-        let mut scratch = DenseBnbScratch {
-            chosen: &mut chosen,
-            chosen_buf: &mut chosen_buf,
-            needed_buf: &mut needed_buf,
-            in_needed: &mut in_needed,
-            visited: &mut visited,
-            acyc_stack: &mut acyc_stack,
-            frame_cls: &mut frame_cls,
-            frame_next_cand: &mut frame_next_cand,
-            frame_active: &mut frame_active,
-            frame_prev_needed: &mut frame_prev_needed,
-            cur_vals: &mut cur_vals,
-            best_choices: &mut best_choices,
-            best_vals: &mut best_vals,
-        };
-        search_exact_dag_csr(&csr, true, 0, 128, &mut scratch, |_chosen, nodes, len, out| {
+        run_kani_search_csr(&csr, &mut best_choices, &mut best_vals, |_chosen, nodes, len, out| {
             let mut s0 = 0u64;
             let mut s1 = 0u64;
             let mut i = 0usize;
@@ -2312,35 +2326,9 @@ mod kani_proofs {
             c2_0 as u64,
             c2_leaf as u64,
         ];
-        let mut chosen = [UNCHOSEN; 3];
-        let mut chosen_buf = [0usize; 3];
-        let mut needed_buf = [0usize; 3];
-        let mut in_needed = [false; 3];
-        let mut visited = [0u32; 3];
-        let mut acyc_stack = [0usize; 3];
-        let mut frame_cls = [0usize; 3];
-        let mut frame_next_cand = [0usize; 3];
-        let mut frame_active = [false; 3];
-        let mut frame_prev_needed = [0usize; 3];
-        let mut cur_vals = [0u64; 1];
         let mut best_choices = [0usize, UNCHOSEN, UNCHOSEN];
         let mut best_vals = [c0_leaf as u64];
-        let mut scratch = DenseBnbScratch {
-            chosen: &mut chosen,
-            chosen_buf: &mut chosen_buf,
-            needed_buf: &mut needed_buf,
-            in_needed: &mut in_needed,
-            visited: &mut visited,
-            acyc_stack: &mut acyc_stack,
-            frame_cls: &mut frame_cls,
-            frame_next_cand: &mut frame_next_cand,
-            frame_active: &mut frame_active,
-            frame_prev_needed: &mut frame_prev_needed,
-            cur_vals: &mut cur_vals,
-            best_choices: &mut best_choices,
-            best_vals: &mut best_vals,
-        };
-        search_exact_dag_csr(&csr, true, 0, 128, &mut scratch, |_chosen, nodes, len, out| {
+        run_kani_search_csr(&csr, &mut best_choices, &mut best_vals, |_chosen, nodes, len, out| {
             let mut s = 0u64;
             let mut i = 0usize;
             while i < 3 && i < len {

@@ -167,171 +167,25 @@ def SearchCyclesOk (p : ChoiceProblem) (tree : SearchTree) : Prop :=
       (p.node_owner.val[(searchCycleOf tree i)[(j + 1) % (searchCycleOf tree i).length]!]!).val ∈
         kidsOf p (searchCycleOf tree i)[j]!
 
-private theorem search_cycles_inner_spec (p : ChoiceProblem) (hl : ProblemLaid p) (tree : SearchTree)
-    (start stop : Std.Usize) (hss : start.val ≤ stop.val)
-    (hstop : stop.val ≤ tree.cycle_nodes.length)
-    (hnodes : ∀ m ∈ tree.cycle_nodes.val, m.val < p.node_owner.length) :
-    search_cycles_ok_loop0_loop0 p.num_classes p.node_owner p.child_indptr p.child_classes p.roots
-      p.cut_indptr p.cut_nodes p.sum_width p.sums p.max_width p.maxes tree.cycle_nodes true start
-      stop start ⦃ ok => ok = true → CycleReads p tree.cycle_nodes.val start.val stop.val ⦄ := by
-  have hcnl : tree.cycle_nodes.length = tree.cycle_nodes.val.length := rfl
-  have hol : p.node_owner.length = p.node_owner.val.length := rfl
-  unfold search_cycles_ok_loop0_loop0
-  apply loop.spec_decr_nat
-    (fun (st : Bool × Std.Usize) => stop.val - st.2.val + if st.1 then 1 else 0)
-    (fun st => start.val ≤ st.2.val ∧ st.2.val ≤ stop.val ∧ (st.1 = true →
-      ∀ j, start.val ≤ j → j < st.2.val →
-        (p.node_owner.val[(tree.cycle_nodes.val[nextIn start.val stop.val j]!).val]!).val ∈
-          kidsOf p (tree.cycle_nodes.val[j]!).val))
-  · rintro ⟨okb, j⟩ ⟨hsj, hjs, hall⟩
-    dsimp only at hsj hjs hall ⊢
-    unfold search_cycles_ok_loop0_loop0.body
-    cases okb
-    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-      intro h; exact h.elim
-    simp only [↓reduceIte]
-    by_cases hj : j.val < stop.val
-    swap
-    · rw [if_neg' (fun h => hj ((UScalar.lt_equiv _ _).mp h)), WP.spec_ok]
-      intro _ j0 h0 h1
-      exact hall rfl j0 h0 (by omega)
-    rw [if_pos' ((UScalar.lt_equiv _ _).mpr hj)]
-    step as ⟨j1, hj1⟩
-    apply WP.spec_bind (Pₘ := fun (nx : Std.Usize) => nx.val = nextIn start.val stop.val j.val)
-    · unfold nextIn
-      by_cases hn : j1.val < stop.val
-      · rw [if_pos' ((UScalar.lt_equiv _ _).mpr hn), WP.spec_ok, if_pos' (by omega)]; exact hj1
-      · rw [if_neg' (fun h => hn ((UScalar.lt_equiv _ _).mp h)), WP.spec_ok, if_neg' (by omega)]
-    intro nx hnx
-    have hnxl : nx.val < tree.cycle_nodes.length := by
-      rw [hnx]; unfold nextIn; split_ifs <;> omega
-    step with alloc.vec.Vec.index_usize_spec as ⟨n1, hn1⟩
-    have hn1v : tree.cycle_nodes.val[j.val]! = n1 := by rw [getElem!_pos _ _ (by omega), hn1]
-    step with alloc.vec.Vec.index_usize_spec as ⟨n2, hn2⟩
-    have hn2v : tree.cycle_nodes.val[nx.val]! = n2 := by rw [getElem!_pos _ _ (by omega), hn2]
-    have hn1N : n1.val < p.node_owner.length :=
-      hnodes n1 (by rw [← hn1v]; exact get_mem _ _ (by omega))
-    have hn2N : n2.val < p.node_owner.length :=
-      hnodes n2 (by rw [← hn2v]; exact get_mem _ _ (by omega))
-    step with alloc.vec.Vec.index_usize_spec as ⟨o, ho⟩
-    have hov : p.node_owner.val[n2.val]! = o := by rw [getElem!_pos _ _ (by omega), ho]
-    step with reads_spec_prob p hl n1 o hn1N as ⟨rb, hrb⟩
-    refine ⟨by omega, by omega, fun h j0 h0 h1 => ?_, by split <;> omega⟩
-    rcases Nat.lt_or_ge j0 j.val with h' | h'
-    · exact hall rfl j0 h0 h'
-    · have hje : j0 = j.val := by omega
-      rw [hje, ← hnx, hn2v, hov, hn1v]
-      exact hrb.mp h
-  · exact ⟨le_refl _, hss, fun _ j0 h0 h1 => absurd h1 (Nat.not_lt.mpr h0)⟩
-
-private theorem searchCycleOf_get (tree : SearchTree) (i j : ℕ)
-    (hle : (tree.cycle_indptr.val[i]!).val ≤ (tree.cycle_indptr.val[i + 1]!).val)
-    (htop : (tree.cycle_indptr.val[i + 1]!).val ≤ tree.cycle_nodes.length)
-    (hj : j < (tree.cycle_indptr.val[i + 1]!).val - (tree.cycle_indptr.val[i]!).val) :
-    (searchCycleOf tree i)[j]! = (tree.cycle_nodes.val[(tree.cycle_indptr.val[i]!).val + j]!).val := by
-  have hcnl : tree.cycle_nodes.length = tree.cycle_nodes.val.length := rfl
-  unfold searchCycleOf spanOf
-  rw [getElem!_pos _ _ (by simp only [List.length_map, List.length_take, List.length_drop]; omega),
-    getElem!_pos tree.cycle_nodes.val _ (by omega)]
-  simp only [List.getElem_map, List.getElem_take, List.getElem_drop]
-
-private theorem searchCycleOf_length (tree : SearchTree) (i : ℕ)
-    (htop : (tree.cycle_indptr.val[i + 1]!).val ≤ tree.cycle_nodes.length) :
-    (searchCycleOf tree i).length =
-      (tree.cycle_indptr.val[i + 1]!).val - (tree.cycle_indptr.val[i]!).val := by
-  have hcnl : tree.cycle_nodes.length = tree.cycle_nodes.val.length := rfl
-  unfold searchCycleOf spanOf
-  simp only [List.length_map, List.length_take, List.length_drop]
-  omega
-
 theorem search_cycles_ok_spec (p : ChoiceProblem) (hl : ProblemLaid p) (tree : SearchTree) :
-    search_cycles_ok p tree ⦃ b => b = true → SearchCyclesOk p tree ⦄ := by
-  have hcil : tree.cycle_indptr.length = tree.cycle_indptr.val.length := rfl
-  have hvdl : (vdims tree.cycle_indptr).length = tree.cycle_indptr.length := by simp [vdims]
-  unfold search_cycles_ok
-  step with spans_ok_spec as ⟨bs, hbs⟩
-  by_cases hbst : bs = true
-  swap
-  · rw [if_neg' hbst, WP.spec_ok]; intro h; exact absurd h Bool.false_ne_true
-  rw [if_pos' hbst]
-  have hsp : SpansOk (vdims tree.cycle_indptr) tree.cycle_nodes.length := spans_of_ok hbs hbst
-  step with all_below_spec as ⟨ba, hba⟩
-  by_cases hbat : ba = true
-  swap
-  · rw [if_neg' hbat, WP.spec_ok]; intro h; exact absurd h Bool.false_ne_true
-  rw [if_pos' hbat]
-  have hnodes : ∀ m ∈ tree.cycle_nodes.val, m.val < p.node_owner.length := fun m hm => by
-    have := hba hbat m (by rw [slice_val_deref]; exact hm)
-    rwa [alloc.vec.Vec.len_val] at this
-  have hip : ∀ i, i + 1 < tree.cycle_indptr.length →
-      (tree.cycle_indptr.val[i]!).val ≤ (tree.cycle_indptr.val[i + 1]!).val ∧
-        (tree.cycle_indptr.val[i + 1]!).val ≤ tree.cycle_nodes.length := by
-    intro i hi
-    rw [vdims_get _ i (by omega), vdims_get _ (i + 1) hi]
-    exact ⟨spans_mono hsp i (by omega), spans_le_last hsp (i + 1) (by omega)⟩
-  unfold search_cycles_ok_loop0
-  apply loop.spec_decr_nat
-    (fun (st : Bool × Std.Usize) => tree.cycle_indptr.length - st.2.val + if st.1 then 1 else 0)
-    (fun st => (st.2.val < tree.cycle_indptr.length ∨ st.2.val = 0) ∧ (st.1 = true →
-      ∀ i < st.2.val, i + 1 < tree.cycle_indptr.length → searchCycleOf tree i ≠ [] ∧
-        ∀ j < (searchCycleOf tree i).length,
-          (p.node_owner.val[(searchCycleOf tree i)[(j + 1) % (searchCycleOf tree i).length]!]!).val ∈
-            kidsOf p (searchCycleOf tree i)[j]!))
-  · rintro ⟨okb, k⟩ ⟨hk, hall⟩
-    dsimp only at hk hall ⊢
-    unfold search_cycles_ok_loop0.body
-    cases okb
-    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; exact h.elim
-    simp only [↓reduceIte]
-    have hkm : k.val + 1 ≤ Usize.max := by rcases hk with h | h <;> scalar_tac
-    step as ⟨k1, hk1⟩
-    by_cases hkl : k1.val < tree.cycle_indptr.length
-    swap
-    · rw [if_neg' (fun h => hkl ((vlt_len_iff _ _).mp h)), WP.spec_ok]
-      intro _
-      refine ⟨hsp, hnodes, fun i hi => hall rfl i (by omega) hi⟩
-    rw [if_pos' ((vlt_len_iff _ _).mpr hkl)]
-    obtain ⟨hmono, htop⟩ := hip k.val (by omega)
-    step with alloc.vec.Vec.index_usize_spec as ⟨st, hst⟩
-    have hstv : tree.cycle_indptr.val[k.val]! = st := by rw [getElem!_pos _ _ (by omega), hst]
-    step with alloc.vec.Vec.index_usize_spec as ⟨en, hen⟩
-    have henv : tree.cycle_indptr.val[k.val + 1]! = en := by
-      rw [← hk1, getElem!_pos _ _ (by omega), hen]
-    rw [hstv, henv] at hmono
-    rw [henv] at htop
-    step with search_cycles_inner_spec p hl tree st en hmono htop hnodes as ⟨ok2, hok2⟩
-    apply WP.spec_bind (Pₘ := fun (ok3 : Bool) => ok3 = true → ok2 = true ∧ st.val < en.val)
-    · by_cases ho2 : ok2 = true
-      · rw [if_pos' ho2, WP.spec_ok]
-        intro h; exact ⟨ho2, (UScalar.lt_equiv _ _).mp (of_decide_eq_true h)⟩
-      · rw [if_neg' ho2, WP.spec_ok]
-        intro h; exact absurd h Bool.false_ne_true
-    intro ok3 hok3
-    step as ⟨k2, hk2⟩
-    refine ⟨Or.inl (by omega), fun h i hi hi1 => ?_, by split <;> omega⟩
-    rcases Nat.lt_or_ge i k.val with h' | h'
-    · exact hall rfl i h' hi1
-    have hik : i = k.val := by omega
-    obtain ⟨hr, hlt⟩ := hok3 h
-    have hreads := hok2 hr
-    have hlen : (searchCycleOf tree i).length = en.val - st.val := by
-      rw [searchCycleOf_length tree i (by rw [hik, henv]; exact htop), hik, hstv, henv]
-    have hget : ∀ j < en.val - st.val,
-        (searchCycleOf tree i)[j]! = (tree.cycle_nodes.val[st.val + j]!).val := fun j hj => by
-      have := searchCycleOf_get tree i j (by rw [hik, hstv, henv]; exact hmono)
-        (by rw [hik, henv]; exact htop) (by rw [hik, hstv, henv]; exact hj)
-      have hsti : tree.cycle_indptr.val[i]! = st := by rw [hik, hstv]
-      rwa [hsti] at this
-    refine ⟨fun he => by rw [he] at hlen; simp at hlen; omega, fun j hj => ?_⟩
-    rw [hlen] at hj ⊢
-    have hnext : st.val + (j + 1) % (en.val - st.val) = nextIn st.val en.val (st.val + j) := by
-      unfold nextIn
-      by_cases hj1 : j + 1 < en.val - st.val
-      · rw [Nat.mod_eq_of_lt hj1, if_pos' (by omega)]; omega
-      · rw [show j + 1 = en.val - st.val by omega, Nat.mod_self, if_neg' (by omega)]; omega
-    rw [hget _ (Nat.mod_lt _ (by omega)), hget j hj, hnext]
-    exact hreads (st.val + j) (by omega) (by omega)
-  · exact ⟨Or.inr rfl, fun _ i hi => absurd hi (Nat.not_lt_zero _)⟩
+    cycles_valid p (alloc.vec.Vec.deref tree.cycle_indptr) (alloc.vec.Vec.deref tree.cycle_nodes)
+      ⦃ b => b = true → SearchCyclesOk p tree ⦄ := by
+  apply WP.spec_mono (cycles_valid_spec p (alloc.vec.Vec.deref tree.cycle_indptr)
+    (alloc.vec.Vec.deref tree.cycle_nodes) (fun n d hn => reads_spec_prob p hl n d hn))
+  intro b hb hbt
+  obtain ⟨hsp, hnodes, hall⟩ := hb hbt
+  have hdl : (alloc.vec.Vec.deref tree.cycle_indptr).length = tree.cycle_indptr.length := by
+    show (alloc.vec.Vec.deref tree.cycle_indptr).val.length = tree.cycle_indptr.val.length
+    rw [slice_val_deref]
+  have hnl : (alloc.vec.Vec.deref tree.cycle_nodes).length = tree.cycle_nodes.length := by
+    show (alloc.vec.Vec.deref tree.cycle_nodes).val.length = tree.cycle_nodes.val.length
+    rw [slice_val_deref]
+  rw [deref_dims, hnl] at hsp
+  rw [slice_val_deref] at hnodes
+  refine ⟨hsp, hnodes, fun i hi => ?_⟩
+  have h := hall i (by rwa [hdl])
+  rw [slice_val_deref, slice_val_deref] at h
+  exact h
 
 /-- `breaks_struct`: if accepted, NO feasible rooted acyclic choice `x` agrees with `fix`. -/
 theorem breaks_struct_spec (p : ChoiceProblem) (tree : SearchTree) (fix : Slice Std.U8)
@@ -917,27 +771,6 @@ def LeafCovers (p : ChoiceProblem) (leaf : SearchLeaf) (x : Choice) : Prop :=
     (leaf.complete = true →
       ∀ m < p.node_owner.length, Taken p x m ↔ ∃ u ∈ leaf.chosen_nodes.val, u.val = m)
 
-private theorem search_fix_spec (nodes : Std.Usize) :
-    check_search_cover_loop0 nodes (alloc.vec.Vec.new Std.U8) 0#usize ⦃ fix =>
-      fix.val = List.replicate nodes.val FREE ⦄ := by
-  unfold check_search_cover_loop0
-  apply loop.spec_decr_nat (fun (st : alloc.vec.Vec Std.U8 × Std.Usize) => nodes.val - st.2.val)
-    (fun st => st.2.val ≤ nodes.val ∧ st.1.val = List.replicate st.2.val FREE)
-  · rintro ⟨f, m⟩ ⟨hm, hf⟩
-    dsimp only at hm hf ⊢
-    unfold check_search_cover_loop0.body
-    by_cases hmn : m.val < nodes.val
-    · rw [if_pos' ((UScalar.lt_equiv _ _).mpr hmn)]
-      have hpush : f.val.length < Usize.max := by rw [hf, List.length_replicate]; scalar_tac
-      step with alloc.vec.Vec.push_spec as ⟨f1, hf1⟩
-      step as ⟨m1, hm1⟩
-      refine ⟨by omega, ?_, by omega⟩
-      rw [hf1, hf, hm1, List.replicate_succ']
-    · rw [if_neg' (fun h => hmn ((UScalar.lt_equiv _ _).mp h)), WP.spec_ok]
-      show f.val = List.replicate nodes.val FREE
-      rw [hf, show m.val = nodes.val by omega]
-  · exact ⟨Nat.zero_le _, by simp⟩
-
 private def searchWalkLeft (fault : Option (Std.Usize × SearchFault)) (done : Bool) : ℕ :=
   if fault.isNone && !done then 1 else 0
 
@@ -969,15 +802,15 @@ theorem check_search_cover_sound (p : ChoiceProblem) (tree : SearchTree) (allow_
   · rw [if_neg' hbct, WP.spec_ok]; trivial
   rw [if_pos' hbct]
   have hcy := hbc hbct
-  apply WP.spec_bind (search_fix_spec _)
+  apply WP.spec_bind (free_fixings_spec _)
   intro fix hfix
   rw [alloc.vec.Vec.len_val] at hfix
-  apply WP.spec_bind (Pₘ := fun (res : SearchTree × alloc.vec.Vec SearchLeaf ×
+  apply WP.spec_bind (Pₘ := fun (res : alloc.vec.Vec SearchLeaf ×
       Option (Std.Usize × SearchFault) × Bool × Std.Usize) =>
-    res.2.2.1 = none → res.2.2.2.1 = true →
-      (allow_pruned = false → ∀ leaf ∈ res.2.1.val, leaf.complete = true) ∧
-      ∀ x, Feasible p x → ∃ leaf ∈ res.2.1.val, LeafCovers p leaf x)
-  · unfold check_search_cover_loop1
+    res.2.1 = none → res.2.2.1 = true →
+      (allow_pruned = false → ∀ leaf ∈ res.1.val, leaf.complete = true) ∧
+      ∀ x, Feasible p x → ∃ leaf ∈ res.1.val, LeafCovers p leaf x)
+  · unfold check_search_cover_loop
     apply loop.spec_decr_nat
       (fun (st : alloc.vec.Vec Std.U8 × alloc.vec.Vec Std.Usize × alloc.vec.Vec Bool × Std.Usize ×
           alloc.vec.Vec SearchLeaf × Option (Std.Usize × SearchFault) × Bool × Std.Usize) =>
@@ -994,7 +827,7 @@ theorem check_search_cover_sound (p : ChoiceProblem) (tree : SearchTree) (allow_
               AgreesFix p st.1.val x ∨ Pending p st.2.1.val st.2.2.1.val st.2.2.2.1.val x)))
     · rintro ⟨fx, sk, sc, d, lvs, flt, dn, k⟩ ⟨hS, hk, hlvs, hallp, hcov⟩
       dsimp only at hS hk hlvs hallp hcov ⊢
-      unfold check_search_cover_loop1.body
+      unfold check_search_cover_loop.body
       rcases flt with _ | f
       swap
       · simp only [core.option.Option.is_none, Option.isNone_some, Bool.false_eq_true, ↓reduceIte,
@@ -1225,11 +1058,11 @@ theorem check_search_cover_sound (p : ChoiceProblem) (tree : SearchTree) (allow_
       refine ⟨hS0, Nat.zero_le _, (by simp), (fun _ lf hlf => by simp at hlf),
         fun _ => ⟨fun h => (nomatch h), fun _ x _ => ?_⟩⟩
       exact Or.inr (Or.inl ((agreesFix_iff hS0 x).mpr fun e he => absurd he (Nat.not_lt_zero _)))
-  · rintro ⟨tree1, leaves, flt, dn, k⟩ h
+  · rintro ⟨leaves, flt, dn, k⟩ h
     rcases flt with _ | ⟨at_, f⟩
     · rcases dn with _ | _
       · simp
-      · by_cases hkt : k = alloc.vec.Vec.len tree1.nodes
+      · by_cases hkt : k = alloc.vec.Vec.len tree.nodes
         · simpa [hkt] using h rfl rfl
         · simp [hkt]
     · simp

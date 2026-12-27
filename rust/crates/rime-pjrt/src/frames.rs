@@ -209,10 +209,8 @@ fn prewarm_kernels(
                         }
                     }
                 }
-                Op::Manual { body, .. } => {
-                    if seen.insert(*body) {
-                        bodies.push(*body);
-                    }
+                Op::Manual { body, .. } if seen.insert(*body) => {
+                    bodies.push(*body);
                 }
                 _ => {}
             }

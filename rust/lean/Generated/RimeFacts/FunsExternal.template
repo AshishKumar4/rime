@@ -25,14 +25,14 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [core::convert::num::{impl core::convert::From<u32> for f64}::from]:
-    Source: '/rustc/library/core/src/convert/num.rs', lines 151:12-151:42; this code is generated from a macro invocation at: '/rustc/library/core/src/convert/num.rs', lines 242:0-242:83
+    Source: '/rustc/library/core/src/convert/num.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/convert/num.rs'
     Name pattern: [core::convert::num::{core::convert::From<f64, u32>}::from]
     Visibility: public -/
 @[rust_fun "core::convert::num::{core::convert::From<f64, u32>}::from"]
 axiom F64.Insts.CoreConvertFromU32.from : Std.U32 → Result F64
 
 /-- [core::convert::num::{impl core::convert::From<core::num::nonzero::NonZero<u32, core::num::niche_types::NonZeroU32Inner>> for core::num::nonzero::NonZero<u64, core::num::niche_types::NonZeroU64Inner>}::from]:
-    Source: '/rustc/library/core/src/convert/num.rs', lines 595:12-595:51; this code is generated from a macro invocation at: '/rustc/library/core/src/convert/num.rs', lines 613:0-613:46
+    Source: '/rustc/library/core/src/convert/num.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/convert/num.rs'
     Name pattern: [core::convert::num::{core::convert::From<core::num::nonzero::NonZero<u64, core::num::niche_types::NonZeroU64Inner>, core::num::nonzero::NonZero<u32, core::num::niche_types::NonZeroU32Inner>>}::from]
     Visibility: public -/
 @[rust_fun
@@ -45,56 +45,56 @@ axiom
     core.num.niche_types.NonZeroU64Inner)
 
 /-- [core::default::{impl core::default::Default for f64}::default]:
-    Source: '/rustc/library/core/src/default.rs', lines 157:12-157:30; this code is generated from a macro invocation at: '/rustc/library/core/src/default.rs', lines 185:0-185:67
+    Source: '/rustc/library/core/src/default.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/default.rs'
     Name pattern: [core::default::{core::default::Default<f64>}::default]
     Visibility: public -/
 @[rust_fun "core::default::{core::default::Default<f64>}::default"]
 axiom F64.Insts.CoreDefaultDefault.default : Result F64
 
 /-- [core::mem::size_of]:
-    Source: '/rustc/library/core/src/mem/mod.rs', lines 375:0-375:34
+    Source: '/rustc/library/core/src/mem/mod.rs'
     Name pattern: [core::mem::size_of]
     Visibility: public -/
 @[rust_fun "core::mem::size_of"]
 axiom core.mem.size_of (T : Type _) : Result Std.Usize
 
 /-- [core::f64::{f64}::INFINITY]
-    Source: '/rustc/library/core/src/num/float_macros.rs', lines 156:4-156:28; this code is generated from a macro invocation at: '/rustc/library/core/src/num/f64.rs', lines 407:4-428:5
+    Source: '/rustc/library/core/src/num/float_macros.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/f64.rs'
     Name pattern: [core::f64::{f64}::INFINITY]
     Visibility: public -/
 @[rust_const "core::f64::{f64}::INFINITY"]
 axiom core.f64.F64.INFINITY : Result F64
 
 /-- [core::f64::{f64}::NEG_INFINITY]
-    Source: '/rustc/library/core/src/num/float_macros.rs', lines 159:4-159:32; this code is generated from a macro invocation at: '/rustc/library/core/src/num/f64.rs', lines 407:4-428:5
+    Source: '/rustc/library/core/src/num/float_macros.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/f64.rs'
     Name pattern: [core::f64::{f64}::NEG_INFINITY]
     Visibility: public -/
 @[rust_const "core::f64::{f64}::NEG_INFINITY"]
 axiom core.f64.F64.NEG_INFINITY : Result F64
 
 /-- [core::f64::{f64}::to_bits]:
-    Source: '/rustc/library/core/src/num/f64.rs', lines 1099:4-1099:37
+    Source: '/rustc/library/core/src/num/f64.rs'
     Name pattern: [core::f64::{f64}::to_bits]
     Visibility: public -/
 @[rust_fun "core::f64::{f64}::to_bits"]
 axiom core.f64.F64.to_bits : F64 → Result Std.U64
 
 /-- [core::num::{i64}::saturating_mul]:
-    Source: '/rustc/library/core/src/num/int_macros.rs', lines 2224:8-2224:60; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs', lines 462:4-481:5
+    Source: '/rustc/library/core/src/num/int_macros.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs'
     Name pattern: [core::num::{i64}::saturating_mul]
     Visibility: public -/
 @[rust_fun "core::num::{i64}::saturating_mul"]
 axiom core.num.I64.saturating_mul : Std.I64 → Std.I64 → Result Std.I64
 
 /-- [core::num::{i64}::unsigned_abs]:
-    Source: '/rustc/library/core/src/num/int_macros.rs', lines 2625:8-2625:53; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs', lines 462:4-481:5
+    Source: '/rustc/library/core/src/num/int_macros.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs'
     Name pattern: [core::num::{i64}::unsigned_abs]
     Visibility: public -/
 @[rust_fun "core::num::{i64}::unsigned_abs"]
 axiom core.num.I64.unsigned_abs : Std.I64 → Result Std.U64
 
 /-- [core::num::niche_types::{impl core::clone::Clone for core::num::niche_types::NonZeroU32Inner}::clone]:
-    Source: '/rustc/library/core/src/num/niche_types.rs', lines 18:17-18:22; this code is generated from a macro invocation at: '/rustc/library/core/src/num/niche_types.rs', lines 117:0-142:1
+    Source: '/rustc/library/core/src/num/niche_types.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/niche_types.rs'
     Name pattern: [core::num::niche_types::{core::clone::Clone<core::num::niche_types::NonZeroU32Inner>}::clone]
     Visibility: public -/
 @[rust_fun
@@ -105,7 +105,7 @@ axiom core.num.niche_types.NonZeroU32Inner.Insts.CoreCloneClone.clone
     core.num.niche_types.NonZeroU32Inner
 
 /-- [core::num::niche_types::{impl core::clone::Clone for core::num::niche_types::NonZeroU64Inner}::clone]:
-    Source: '/rustc/library/core/src/num/niche_types.rs', lines 18:17-18:22; this code is generated from a macro invocation at: '/rustc/library/core/src/num/niche_types.rs', lines 117:0-142:1
+    Source: '/rustc/library/core/src/num/niche_types.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/niche_types.rs'
     Name pattern: [core::num::niche_types::{core::clone::Clone<core::num::niche_types::NonZeroU64Inner>}::clone]
     Visibility: public -/
 @[rust_fun
@@ -116,7 +116,7 @@ axiom core.num.niche_types.NonZeroU64Inner.Insts.CoreCloneClone.clone
     core.num.niche_types.NonZeroU64Inner
 
 /-- [core::num::nonzero::{impl core::cmp::PartialOrd<core::num::nonzero::NonZero<T, Clause0_NonZeroInner>> for core::num::nonzero::NonZero<T, Clause0_NonZeroInner>}::le]:
-    Source: '/rustc/library/core/src/num/nonzero.rs', lines 234:4-234:38
+    Source: '/rustc/library/core/src/num/nonzero.rs'
     Name pattern: [core::num::nonzero::{core::cmp::PartialOrd<core::num::nonzero::NonZero<@T, @Clause0_NonZeroInner>, core::num::nonzero::NonZero<@T, @Clause0_NonZeroInner>>}::le]
     Visibility: public -/
 @[rust_fun
@@ -129,7 +129,7 @@ axiom core.num.nonzero.NonZero.Insts.CoreCmpPartialOrdNonZero.le
     T Clause0_NonZeroInner → Result Bool
 
 /-- [core::num::nonzero::{impl core::cmp::Ord for core::num::nonzero::NonZero<T, Clause0_NonZeroInner>}::min]:
-    Source: '/rustc/library/core/src/num/nonzero.rs', lines 269:4-269:37
+    Source: '/rustc/library/core/src/num/nonzero.rs'
     Name pattern: [core::num::nonzero::{core::cmp::Ord<core::num::nonzero::NonZero<@T, @Clause0_NonZeroInner>>}::min]
     Visibility: public -/
 @[rust_fun
@@ -143,7 +143,7 @@ axiom core.num.nonzero.NonZero.Insts.CoreCmpOrd.min
     Clause0_NonZeroInner)
 
 /-- [core::num::nonzero::{core::num::nonzero::NonZero<T, Clause0_NonZeroInner>}::get]:
-    Source: '/rustc/library/core/src/num/nonzero.rs', lines 614:4-614:31
+    Source: '/rustc/library/core/src/num/nonzero.rs'
     Name pattern: [core::num::nonzero::{core::num::nonzero::NonZero<@T, @Clause0_NonZeroInner>}::get]
     Visibility: public -/
 @[rust_fun
@@ -154,7 +154,7 @@ axiom core.num.nonzero.NonZero.get
   core.num.nonzero.NonZero T Clause0_NonZeroInner → Result T
 
 /-- [core::num::nonzero::{core::num::nonzero::NonZero<u64, core::num::niche_types::NonZeroU64Inner>}::saturating_mul]:
-    Source: '/rustc/library/core/src/num/nonzero.rs', lines 1318:12-1318:66; this code is generated from a macro invocation at: '/rustc/library/core/src/num/nonzero.rs', lines 2929:0-2939:1
+    Source: '/rustc/library/core/src/num/nonzero.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/nonzero.rs'
     Name pattern: [core::num::nonzero::{core::num::nonzero::NonZero<u64, core::num::niche_types::NonZeroU64Inner>}::saturating_mul]
     Visibility: public -/
 @[rust_fun
@@ -167,7 +167,7 @@ axiom core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_mul
     core.num.niche_types.NonZeroU64Inner)
 
 /-- [core::num::nonzero::{core::num::nonzero::NonZero<u64, core::num::niche_types::NonZeroU64Inner>}::MIN]
-    Source: '/rustc/library/core/src/num/nonzero.rs', lines 1884:8-1884:27; this code is generated from a macro invocation at: '/rustc/library/core/src/num/nonzero.rs', lines 2929:0-2939:1
+    Source: '/rustc/library/core/src/num/nonzero.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/nonzero.rs'
     Name pattern: [core::num::nonzero::{core::num::nonzero::NonZero<u64, core::num::niche_types::NonZeroU64Inner>}::MIN]
     Visibility: public -/
 @[rust_const
@@ -178,7 +178,7 @@ axiom core.num.nonzero.NonZeroU64NonZeroU64Inner.MIN
     core.num.niche_types.NonZeroU64Inner)
 
 /-- [core::num::nonzero::{core::num::nonzero::NonZero<u64, core::num::niche_types::NonZeroU64Inner>}::saturating_add]:
-    Source: '/rustc/library/core/src/num/nonzero.rs', lines 2024:8-2024:62; this code is generated from a macro invocation at: '/rustc/library/core/src/num/nonzero.rs', lines 2929:0-2939:1
+    Source: '/rustc/library/core/src/num/nonzero.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/nonzero.rs'
     Name pattern: [core::num::nonzero::{core::num::nonzero::NonZero<u64, core::num::niche_types::NonZeroU64Inner>}::saturating_add]
     Visibility: public -/
 @[rust_fun
@@ -190,7 +190,7 @@ axiom core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_add
     core.num.niche_types.NonZeroU64Inner)
 
 /-- [core::option::{core::option::Option<T>}::or]:
-    Source: '/rustc/library/core/src/option.rs', lines 1619:4-1621:28
+    Source: '/rustc/library/core/src/option.rs'
     Name pattern: [core::option::{core::option::Option<@T>}::or]
     Visibility: public -/
 @[rust_fun "core::option::{core::option::Option<@T>}::or"]
@@ -198,7 +198,7 @@ axiom core.option.Option.or
   {T : Type _} : Option T → Option T → Result (Option T)
 
 /-- [core::option::{impl core::ops::try_trait::Try for core::option::Option<T>}::branch]:
-    Source: '/rustc/library/core/src/option.rs', lines 2875:4-2875:64
+    Source: '/rustc/library/core/src/option.rs'
     Name pattern: [core::option::{core::ops::try_trait::Try<core::option::Option<@T>>}::branch]
     Visibility: public -/
 @[rust_fun
@@ -208,7 +208,7 @@ axiom core.option.Option.Insts.CoreOpsTry_traitTry.branch
   Option T → Result (core.ops.control_flow.ControlFlow (Option Never) T)
 
 /-- [core::option::{impl core::ops::try_trait::FromResidual<core::option::Option<!>> for core::option::Option<T>}::from_residual]:
-    Source: '/rustc/library/core/src/option.rs', lines 2889:4-2889:49
+    Source: '/rustc/library/core/src/option.rs'
     Name pattern: [core::option::{core::ops::try_trait::FromResidual<core::option::Option<@T>, core::option::Option<!>>}::from_residual]
     Visibility: public -/
 @[rust_fun
@@ -218,7 +218,7 @@ axiom
   (T : Type _) : Option Never → Result (Option T)
 
 /-- [alloc::vec::{alloc::vec::Vec<T>}::truncate]:
-    Source: '/rustc/library/alloc/src/vec/mod.rs', lines 1736:4-1736:42
+    Source: '/rustc/library/alloc/src/vec/mod.rs'
     Name pattern: [alloc::vec::{alloc::vec::Vec<@T>}::truncate]
     Visibility: public -/
 @[rust_fun "alloc::vec::{alloc::vec::Vec<@T>}::truncate"]
@@ -227,7 +227,7 @@ axiom alloc.vec.Vec.truncate
   alloc.vec.Vec T → Std.Usize → Result (alloc.vec.Vec T)
 
 /-- [alloc::vec::{impl core::default::Default for alloc::vec::Vec<T>}::default]:
-    Source: '/rustc/library/alloc/src/vec/mod.rs', lines 4616:4-4616:26
+    Source: '/rustc/library/alloc/src/vec/mod.rs'
     Name pattern: [alloc::vec::{core::default::Default<alloc::vec::Vec<@T>>}::default]
     Visibility: public -/
 @[rust_fun
@@ -236,45 +236,50 @@ axiom alloc.vec.Vec.Insts.CoreDefaultDefault.default
   (T : Type _) : Result (alloc.vec.Vec T)
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::is_tpu]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 925:4-927:5
+    Source: 'crates/rime-facts/src/catalog.rs'
     Visibility: public -/
 axiom catalog.TargetSpec.is_tpu : catalog.TargetSpec → Result Bool
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::architecture]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 929:4-931:5
+    Source: 'crates/rime-facts/src/catalog.rs'
     Visibility: public -/
 axiom catalog.TargetSpec.architecture
   : catalog.TargetSpec → Result catalog.Architecture
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::bf16_peak]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 949:4-951:5
+    Source: 'crates/rime-facts/src/catalog.rs'
     Visibility: public -/
 axiom catalog.TargetSpec.bf16_peak : catalog.TargetSpec → Result (Option F64)
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::fp8_peak]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 953:4-955:5
+    Source: 'crates/rime-facts/src/catalog.rs'
     Visibility: public -/
 axiom catalog.TargetSpec.fp8_peak : catalog.TargetSpec → Result (Option F64)
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::memory_rate]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 979:4-983:5
+    Source: 'crates/rime-facts/src/catalog.rs'
     Visibility: public -/
 axiom catalog.TargetSpec.memory_rate
   : catalog.TargetSpec → Result (Option F64)
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::loaded_clock_hz]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 985:4-987:5
+    Source: 'crates/rime-facts/src/catalog.rs'
     Visibility: public -/
 axiom catalog.TargetSpec.loaded_clock_hz
   : catalog.TargetSpec → Result (Option F64)
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::l2_rate]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 1029:4-1031:5
+    Source: 'crates/rime-facts/src/catalog.rs'
     Visibility: public -/
 axiom catalog.TargetSpec.l2_rate : catalog.TargetSpec → Result (Option F64)
 
+/-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::fused_scale]:
+    Source: 'crates/rime-facts/src/catalog.rs'
+    Visibility: public -/
+axiom catalog.TargetSpec.fused_scale : catalog.TargetSpec → Result F64
+
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::tensor_rate]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 1088:4-1098:5
+    Source: 'crates/rime-facts/src/catalog.rs'
     Visibility: public -/
 axiom catalog.TargetSpec.tensor_rate
   : catalog.TargetSpec → Str → Result (Option F64)

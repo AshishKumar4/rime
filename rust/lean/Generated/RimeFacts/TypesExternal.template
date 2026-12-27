@@ -23,7 +23,7 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [core::num::nonzero::NonZero]
-    Source: '/rustc/library/core/src/num/nonzero.rs', lines 112:0-112:40
+    Source: '/rustc/library/core/src/num/nonzero.rs'
     Name pattern: [core::num::nonzero::NonZero]
     Visibility: public -/
 @[rust_type "core::num::nonzero::NonZero"]
@@ -31,21 +31,21 @@ axiom core.num.nonzero.NonZero (T : Type _) (Clause0_NonZeroInner : Type _) :
   Type
 
 /-- [core::num::niche_types::NonZeroU64Inner]
-    Source: '/rustc/library/core/src/num/niche_types.rs', lines 21:8-21:55; this code is generated from a macro invocation at: '/rustc/library/core/src/num/niche_types.rs', lines 117:0-142:1
+    Source: '/rustc/library/core/src/num/niche_types.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/niche_types.rs'
     Name pattern: [core::num::niche_types::NonZeroU64Inner]
     Visibility: public -/
 @[rust_type "core::num::niche_types::NonZeroU64Inner"]
 axiom core.num.niche_types.NonZeroU64Inner : Type
 
 /-- [core::num::niche_types::NonZeroU32Inner]
-    Source: '/rustc/library/core/src/num/niche_types.rs', lines 21:8-21:55; this code is generated from a macro invocation at: '/rustc/library/core/src/num/niche_types.rs', lines 117:0-142:1
+    Source: '/rustc/library/core/src/num/niche_types.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/niche_types.rs'
     Name pattern: [core::num::niche_types::NonZeroU32Inner]
     Visibility: public -/
 @[rust_type "core::num::niche_types::NonZeroU32Inner"]
 axiom core.num.niche_types.NonZeroU32Inner : Type
 
 /-- [alloc::collections::btree::map::BTreeMap]
-    Source: '/rustc/library/alloc/src/collections/btree/map.rs', lines 189:0-193:1
+    Source: '/rustc/library/alloc/src/collections/btree/map.rs'
     Name pattern: [alloc::collections::btree::map::BTreeMap]
     Visibility: public -/
 @[rust_type "alloc::collections::btree::map::BTreeMap"]
