@@ -1120,6 +1120,8 @@ theorem derive_sinkhorn_plan_spec
                       have hle_v : wf.val ≤ avail_work_regs.val := by scalar_tac
                       have h48 : codegen.rows.plan.ROW_CONTROL_REGISTERS.val = 48 := by
                         simp [codegen.rows.plan.ROW_CONTROL_REGISTERS]
+                      have hsum_fit : wf.val + codegen.rows.plan.ROW_CONTROL_REGISTERS.val ≤ U32.max := by
+                        have := per_thread_regs.hBounds; omega
                       step as ⟨lr, hlr⟩
                       rw [decide_eq_true hle]; simp only [↓reduceIte]; omega
                     · rw [decide_eq_false hle]
