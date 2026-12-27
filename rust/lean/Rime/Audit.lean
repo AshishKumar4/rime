@@ -23,6 +23,7 @@ import Rime.Graph.Agree
 import Rime.Cute.Storage
 import Rime.Cute.Subbyte
 import Rime.Cute.Layout
+import Rime.Cute.Algebra
 import Rime.Ptx.Ir
 import Rime.Ptx.Storage
 import Rime.Ptx.Descriptors
@@ -595,7 +596,7 @@ def guarantees : List Guarantee := [
     domain := "every ElementBits and element count: exact bit-to-byte conservation (bytes*8 = elements*bits) when accepted, rejecting overflow and partial-byte rows" },
   { entry := `rime_cute.subbyte.block_scale_tiled_offset_128x4,
     proof := `Rime.Cute.block_scale_tiled_offset_128x4_spec
-    domain := "every (row, k_block, k_sf_tiles): exact Blackwell 128x4 512B tiled scale offset (injective and buffer-bounded by block_scale_tiled_offset_128x4_{injective,lt})" },
+    domain := "every (row, k_block, k_sf_tiles): exact Blackwell 128x4 512B tiled scale offset (some iff fits u64, injective and buffer-bounded by block_scale_tiled_offset_128x4_{injective,lt})" },
   { entry := `rime_cute.layout.Mode.new,
     proof := `Rime.Cute.mode_new_spec
     domain := "every (shape, stride): rejects zero extent, preserves positive ModeOk otherwise" },
@@ -619,10 +620,33 @@ def guarantees : List Guarantee := [
     domain := "every FlatLayout and flat index: exact colexicographical offset, strictly below cosize for all idx < size" },
   { entry := `rime_cute.layout.FlatLayout.compact_col_major,
     proof := `Rime.Cute.flat_layout_compact_col_major_spec
-    domain := "every shape slice: non-empty FlatLayoutOk preserving shapes on acceptance" },
+    domain := "every shape slice: non-empty FlatLayoutOk with exact col-major prefix-product strides, cosize = size, and identity crd2idx on [0, size)" },
   { entry := `rime_cute.layout.FlatLayout.compact_row_major,
     proof := `Rime.Cute.flat_layout_compact_row_major_spec
-    domain := "every shape slice: non-empty FlatLayoutOk preserving shapes on acceptance" },
+    domain := "every shape slice: non-empty FlatLayoutOk with exact row-major reverse-prefix-product strides and cosize = size" },
+  { entry := `rime_cute.layout.FlatLayout.contiguous_stride,
+    proof := `Rime.Cute.flat_layout_contiguous_stride_spec
+    domain := "every FlatLayout: accepted some s > 0 proves FlatLayoutOk, spanSum = s*(size-1), and exact bijection crd2idx : [0, size) <-> {0, s, ..., (size-1)*s}" },
+  { entry := `rime_cute.layout.FlatLayout.is_contiguous,
+    proof := `Rime.Cute.flat_layout_is_contiguous_spec
+    domain := "every FlatLayout: accepted true proves FlatLayoutOk, cosize = size, and crd2idx is a bijection [0, size) <-> [0, size)"
+    trusts := [`core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+      `core.option.Option.Insts.CoreCmpPartialEqOption.eq.match_1] },
+  { entry := `rime_cute.layout.FlatLayout.is_bijective,
+    proof := `Rime.Cute.flat_layout_is_bijective_spec
+    domain := "every FlatLayout: accepted true proves FlatLayoutOk, cosize = size, and crd2idx is a bijection [0, size) <-> [0, size)"
+    trusts := [`core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+      `core.option.Option.Insts.CoreCmpPartialEqOption.eq.match_1] },
+  { entry := `rime_cute.layout.FlatLayout.coalesce,
+    proof := `Rime.Cute.flat_layout_coalesce_spec
+    domain := "every FlatLayout: preserves FlatLayoutOk, exact size, exact cosize, and exact crd2idx on every idx < size"
+    trusts := [`core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+      `core.option.Option.Insts.CoreCmpPartialEqOption.eq.match_1] },
+  { entry := `rime_cute.layout.FlatLayout.complement,
+    proof := `Rime.Cute.flat_layout_complement_spec
+    domain := "every FlatLayout (len < Usize.max) and cotarget: rejects 0, produces valid non-empty complement satisfying exact disjoint-tiling spanSum(self)+spanSum(c)+1 = posModeSize(self)*size(c) >= cotarget"
+    trusts := [`core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+      `core.option.Option.Insts.CoreCmpPartialEqOption.eq.match_1] },
   { entry := `rime_cute.layout.AxisProjection.project,
     proof := `Rime.Cute.axis_projection_project_spec
     domain := "every valid AxisProjectionOk and rank: panic-free exact projected rank strictly below codomain_size" },
