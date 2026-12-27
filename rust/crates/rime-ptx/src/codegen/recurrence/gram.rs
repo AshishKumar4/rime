@@ -90,10 +90,8 @@ fn load_side(
     }
     for i in 0..SIDE {
         body.push(format!("add.u32 %r_lr, {origin}, {i};"));
-        emit_query_exponent(
-            body, exponent, &format!("{logs}{i}"), "%r_g_addr", "%r_lr", Some(("%r_d", req.key_dim)),
-            ("%r_idx", "%r_saddr"),
-        );
+        emit_query_exponent(body, exponent, "%r_lr", Some(("%r_d", req.key_dim)),
+                            &[&format!("{logs}{i}")], "%r_saddr");
     }
 }
 
@@ -114,7 +112,7 @@ fn multiply_fragments(body: &mut Vec<String>, ty: MmaDType) {
     body.push(format!("mma.sync.aligned.m16n8k{k}.row.col.f32.{dtype}.{dtype}.f32 {acc}, {{%b_piece0, %b_piece1, %b_piece2, %b_piece3}}, {{%b_piece4, %b_piece5}}, {acc};"));
 }
 
-fn pack_instruction(dtype: MmaDType) -> &'static str {
+pub(super) fn pack_instruction(dtype: MmaDType) -> &'static str {
     if dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" }
 }
 

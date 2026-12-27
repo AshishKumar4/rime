@@ -33,7 +33,7 @@ use crate::codegen::recurrence::chunk_bwd::{
     ChunkRecurrenceBwdSpec, ChunkSlots, CopyOrder, READOUT_PRED, READOUT_U32, SLICE, STAGE_B32, STAGE_F32, STAGE_PRED,
     STAGE_U32, SmemAccumMode, Staged, Tail, decay_tag, emit_copy_rows,
     emit_drain_tc_to_smem_f32, emit_load_global_ptr, emit_non_bw_lane_setup, emit_pack_f32_to_16, emit_pack_quad,
-    emit_query_exponent, emit_readout_mask, emit_rec_bwd_tc_mma_ss, emit_stage_tile, emit_tile_addr, emit_tmem_eight, emit_unpack_16_to_f32,
+    MatrixResult, decay_columns, emit_rec_bwd_tc_mma_ss, emit_stage_tile, emit_tile_addr, emit_tmem_eight, emit_unpack_16_to_f32,
     slice_byte_offset,
 };
 use crate::codegen::recurrence::heads::{
@@ -617,13 +617,11 @@ pub(super) enum ProductOutput {
     Narrow,
     Negated,
     Wide,
-    /// All rows, including a zero-padded tail, in another contraction's input layout.
-    Matrix(&'static str),
 }
 
-/// Store a finished `64 x n` product from column `col_off`, at most `width` columns.
-/// A global output at `%rd_dst` has rows `stride` apart and ends at `%r_valid`.
-/// A shared matrix retains all 64 rows for the next product.
+/// Stores a finished `64 x n` product (tensor memory's or `%f_c`'s) to the rows of `width`
+/// columns, `stride` apart, at `%rd_dst` from column `col_off`: rows past the chunk's tokens (`%r_valid`) and columns
+/// past `width` none.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_store_product(
     body: &mut Vec<String>,
@@ -637,9 +635,8 @@ pub(super) fn emit_store_product(
     output: ProductOutput,
 ) {
     let wide = output == ProductOutput::Wide;
-    let matrix = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma);
     let pair = |body: &mut Vec<String>, word: u32, first: u32| {
-        let pack = if matches!(dtype, MmaDType::F16) { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
+        let pack = gram::pack_instruction(dtype);
         body.push(format!("{pack} %r_pk{word}, %f_c{}, %f_c{first};", first + 1));
         if output == ProductOutput::Negated {
             body.push(format!("xor.b32 %r_pk{word}, %r_pk{word}, 0x80008000;"));
@@ -664,19 +661,13 @@ pub(super) fn emit_store_product(
                     pair(body, word, word * 2);
                 }
             }
-            if let ProductOutput::Matrix(base) = output {
-                body.push(format!("mov.u32 %r_lcb, {};", (col_off + col0) * 2));
-                emit_tile_addr(body, matrix, base, "%r_lrow", "%r_lcb", width * 2);
-                body.push("st.shared.v4.b32 [%r_saddr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
+            emit_row_address(body, "%rd_dst", "%r_lrow", stride * bytes, Column::At(col_off + col0), bytes as u32);
+            body.push("setp.lt.u32 %p_rowok, %r_lrow, %r_valid;".into());
+            if wide {
+                body.push("@%p_rowok st.global.v4.f32 [%rd_ptr], {%f_c0, %f_c1, %f_c2, %f_c3};".into());
+                body.push("@%p_rowok st.global.v4.f32 [%rd_ptr+16], {%f_c4, %f_c5, %f_c6, %f_c7};".into());
             } else {
-                emit_row_address(body, "%rd_dst", "%r_lrow", stride * bytes, Column::At(col_off + col0), bytes as u32);
-                body.push("setp.lt.u32 %p_rowok, %r_lrow, %r_valid;".into());
-                if wide {
-                    body.push("@%p_rowok st.global.v4.f32 [%rd_ptr], {%f_c0, %f_c1, %f_c2, %f_c3};".into());
-                    body.push("@%p_rowok st.global.v4.f32 [%rd_ptr+16], {%f_c4, %f_c5, %f_c6, %f_c7};".into());
-                } else {
-                    body.push("@%p_rowok st.global.v4.b32 [%rd_ptr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
-                }
+                body.push("@%p_rowok st.global.v4.b32 [%rd_ptr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
             }
             body.push(format!("L_SP_{tag}_{c8}:"));
         }
@@ -691,12 +682,6 @@ pub(super) fn emit_store_product(
                     pair(body, 0, f);
                 }
                 body.push(format!("add.u32 %r_dc, %r_c2, {};", col_off + g * 8));
-                if let ProductOutput::Matrix(base) = output {
-                    body.push("shl.b32 %r_lcb, %r_dc, 1;".into());
-                    emit_tile_addr(body, matrix, base, row, "%r_lcb", width * 2);
-                    body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
-                    continue;
-                }
                 emit_row_address(body, "%rd_dst", row, stride * bytes, Column::Of("%r_dc"), bytes as u32);
                 body.push(format!("setp.lt.u32 %p_rowok, {row}, %r_valid;"));
                 if wide {
@@ -1172,7 +1157,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     let dtype = req.dtype;
     let ex2 = "ex2.approx.ftz.f32";
     let decays = !matches!(req.decay, DecayKind::None);
-    let pack = if matches!(dtype, MmaDType::F16) { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
+    let pack = gram::pack_instruction(dtype);
     let slots = [
         ("%r_g_addr", layout.g_off),
         ("%r_b_addr", layout.b_off),
@@ -1890,7 +1875,6 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     let (hv, hk) = (req.num_heads, spec.key_heads());
     let dk_pad = align_up(dk, 64);
     let dtype = req.dtype;
-    let ex2 = "ex2.approx.ftz.f32";
     let decays = !matches!(req.decay, DecayKind::None);
     let by_key = matches!(req.decay, DecayKind::PerKeyDim);
 
@@ -1989,29 +1973,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     //    dtype: a head's decay (or none) a factor of the tensor cores' product, a key dimension's by the threads; a
     //    pair of two of a packed chunk's documents none (`first`, the register holding the first row of `row`'s
     //    document, `emit_document_first_row`).
-    let readout = spec.readout;
     let documents = documents_within(spec);
-    let score = |body: &mut Vec<String>, value: &str, row: &str, column: &str, first: &str| {
-        if decays {
-            emit_query_exponent(body, readout, "%f_gi", "%r_g_addr", row, None, ("%r_soff", "%r_saddr"));
-            body.push(format!("shl.b32 %r_soff, {column}, 2;"));
-            body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
-            body.push("ld.shared.f32 %f_gj, [%r_saddr];".into());
-            body.push("sub.f32 %f_dg, %f_gi, %f_gj;".into());
-            body.push(format!("{ex2} %f_dg, %f_dg;"));
-            body.push(format!("mul.f32 {value}, {value}, %f_dg;"));
-        }
-        emit_readout_mask(body, readout, "%p_in", column, row);
-        if documents {
-            body.push(format!("setp.ge.u32 %p_doc, {column}, {first};"));
-            body.push("and.pred %p_in, %p_in, %p_doc;".into());
-        }
-        body.push(format!("selp.f32 {value}, {value}, 0f00000000, %p_in;"));
-        emit_pack_f32_to_16(body, value, dtype);
-        body.push(format!("shl.b32 %r_lcb, {column}, 1;"));
-        emit_tile_addr(body, core_matrix, "%r_s_addr", row, "%r_lcb", c * 2);
-        body.push("st.shared.b16 [%r_saddr], %h0;".into());
-    };
     if by_key {
         gram::emit(&mut body, spec, dk_pad, core_matrix, THREADS, gram::Product::Readout);
     } else {
@@ -2019,91 +1981,51 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
             &mut body, family, SLICE, dtype, c, dk_pad, "%r_q_addr", 0, dk_pad * 2, false, "%r_k_addr", 0,
             dk_pad * 2, false, false, false, "O_QK",
         );
-        if is_bw {
-            if documents {
-                emit_document_first_row(&mut body, "%r_dfirst", "%r_lrow");
-            }
-            for c8 in 0..(c / 8) {
-                emit_tmem_eight(&mut body, c8 * 8);
-                if c8 + 1 == c / 8 {
-                    emit_tmem_barrier(&mut body, 1);
-                }
-                body.push(format!("@!%p_lrow_ok bra L_SB_{c8};"));
-                for j in 0..8u32 {
-                    body.push(format!("mov.u32 %r_dc, {};", c8 * 8 + j));
-                    score(&mut body, &format!("%f_c{j}"), "%r_lrow", "%r_dc", "%r_dfirst");
-                }
-                body.push(format!("L_SB_{c8}:"));
-            }
-        } else {
-            if documents {
-                emit_document_first_row(&mut body, "%r_dfirst", "%r_row0");
-                emit_document_first_row(&mut body, "%r_dfirst1", "%r_row1");
-            }
-            for g in 0..(c / 8) {
-                for (ri, row, first) in [(0u32, "%r_row0", "%r_dfirst"), (1u32, "%r_row1", "%r_dfirst1")] {
-                    for d in 0..2u32 {
-                        body.push(format!("add.u32 %r_dc, %r_c2, {};", g * 8 + d));
-                        score(&mut body, &format!("%f_c{}", g * 4 + ri * 2 + d), row, "%r_dc", first);
-                    }
-                }
-            }
-        }
+        MatrixResult::Output.emit(&mut body, family, spec);
     }
-    // 2b. Each token's own write weighed (`ChunkRecurrenceBwdSpec::own`, RWKV6's bonus): the diagonal a readout
-    //     before the update leaves empty, `S[i, i] = sum_d Q[i, d] own[d] K[i, d]` undecayed, in the tokens'
-    //     dtype as every score, once every warp has written its scores (a tail's rows zero, as its queries).
+    // Before the update the diagonal is empty. RWKV6 fills it with
+    // Q diag(own) K^T. Assign each row a whole group of adjacent quads.
     if spec.own {
+        let lanes = (1 << (dk / 4).trailing_zeros()).min(32);
         body.push("bar.sync 0;".into());
-        body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
-        body.push("@!%p_in bra L_OWN_DONE;".into());
-        body.push("mov.f32 %f_sum, 0f00000000;".into());
-        body.push("mov.u32 %r_d, 0;".into());
-        body.push("L_OWN_D:".into());
-        body.push("shl.b32 %r_dcb, %r_d, 1;".into());
-        for (base, value) in [("%r_q_addr", "%f_qv"), ("%r_k_addr", "%f_kv")] {
-            emit_tile_addr(&mut body, core_matrix, base, "%r_tid", "%r_dcb", dk_pad * 2);
-            body.push("ld.shared.b16 %h0, [%r_saddr];".into());
-            emit_unpack_16_to_f32(&mut body, value, dtype);
-        }
-        body.push("mul.wide.u32 %rd_off, %r_d, 4;".into());
-        body.push("add.u64 %rd_ptr, %rd_own, %rd_off;".into());
-        body.push("ld.global.f32 %f_own, [%rd_ptr];".into());
-        body.push("mul.f32 %f_tmp, %f_qv, %f_own;".into());
-        body.push("fma.rn.f32 %f_sum, %f_tmp, %f_kv, %f_sum;".into());
-        body.push("add.u32 %r_d, %r_d, 1;".into());
-        body.push(format!("setp.ge.u32 %p_ddone, %r_d, {dk};"));
-        body.push("@!%p_ddone bra L_OWN_D;".into());
-        emit_pack_f32_to_16(&mut body, "%f_sum", dtype);
-        body.push("shl.b32 %r_lcb, %r_tid, 1;".into());
-        emit_tile_addr(&mut body, core_matrix, "%r_s_addr", "%r_tid", "%r_lcb", c * 2);
-        body.push("st.shared.b16 [%r_saddr], %h0;".into());
-        body.push("L_OWN_DONE:".into());
+        emit_each_element(&mut body, c, lanes, THREADS, "OWN", |body| {
+            body.push("shl.b32 %r_d, %r_lc, 2;".into());
+            body.push("mov.f32 %f_sum, 0f00000000;".into());
+            body.push("L_OWN_D:".into());
+            body.push("mul.wide.u32 %rd_off, %r_d, 4;".into());
+            body.push("add.u64 %rd_ptr, %rd_own, %rd_off;".into());
+            let own = &STAGE_F32[8..12];
+            body.push(format!("ld.global.v4.f32 {{{}}}, [%rd_ptr];", own.join(", ")));
+            body.push("shl.b32 %r_dcb, %r_d, 1;".into());
+            let keys = [STAGE_F32[4], STAGE_F32[5], STAGE_F32[6], STAGE_F32[7]];
+            for (base, values) in [("%r_q_addr", QUAD), ("%r_k_addr", keys)] {
+                emit_tile_addr(body, core_matrix, base, "%r_lr", "%r_dcb", dk_pad * 2);
+                gram::load_quad(body, values, dtype);
+            }
+            for ((q, k), weight) in QUAD.into_iter().zip(keys).zip(own) {
+                body.push(format!("mul.f32 %f_tmp, {q}, {weight};"));
+                body.push(format!("fma.rn.f32 %f_sum, %f_tmp, {k}, %f_sum;"));
+            }
+            if 4 * lanes < dk {
+                body.push(format!("add.u32 %r_d, %r_d, {};", 4 * lanes));
+                body.push(format!("setp.lt.u32 %p_ddone, %r_d, {dk};"));
+                body.push("@%p_ddone bra L_OWN_D;".into());
+            }
+            super::lanes::emit_lane_sum(body, "%f_sum", "%f_tmp", lanes);
+            body.push("setp.eq.u32 %p_in, %r_lc, 0;".into());
+            emit_pack_f32_to_16(body, "%f_sum", dtype);
+            body.push("shl.b32 %r_lcb, %r_lr, 1;".into());
+            emit_tile_addr(body, core_matrix, "%r_s_addr", "%r_lr", "%r_lcb", c * 2);
+            body.push("@%p_in st.shared.b16 [%r_saddr], %h0;".into());
+        });
     }
     // 3. The queries in place to `Q[i] 2^g[i(, d)]` (the readout's exponent), which meet the entering state, once
     //    every warp has read them for the scores: a packed chunk's past its first document zero, the entering
     //    state its first document's.
     body.push("bar.sync 0;".into());
     if decays || documents {
-        emit_each_element(&mut body, c, dk, THREADS, "QD", |body| {
-            if decays {
-                let key = by_key.then_some(("%r_lc", dk));
-                emit_query_exponent(body, readout, "%f_gi", "%r_g_addr", "%r_lr", key, ("%r_idx", "%r_saddr"));
-                body.push(format!("{ex2} %f_dg, %f_gi;"));
-            } else {
-                body.push("mov.f32 %f_dg, 0f3F800000;".into());
-            }
-            if documents {
-                emit_first_document(body, "%p_doc", "%r_lr");
-                body.push("selp.f32 %f_dg, %f_dg, 0f00000000, %p_doc;".into());
-            }
-            body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
-            emit_tile_addr(body, core_matrix, "%r_q_addr", "%r_lr", "%r_lcb", dk_pad * 2);
-            body.push("ld.shared.b16 %h0, [%r_saddr];".into());
-            emit_unpack_16_to_f32(body, "%f_qv", dtype);
-            body.push("mul.f32 %f_qv, %f_qv, %f_dg;".into());
-            emit_pack_f32_to_16(body, "%f_qv", dtype);
-            body.push("st.shared.b16 [%r_saddr], %h0;".into());
+        emit_each_quad(&mut body, c, dk, THREADS, "QD", |body| {
+            decay_columns(body, spec, core_matrix, true);
         });
     }
     if core_matrix {
@@ -2170,10 +2092,12 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
         "%rd_q", "%rd_k", "%rd_vn", "%rd_hc", "%rd_out", "%rd_g", "%rd_smem", "%rd_row", "%rd_tmp", "%rd_off",
         "%rd_ptr", "%rd_src", "%rd_dst", "%rd_vn_v", "%rd_out_v", "%rd_own",
     ];
-    let f32s = ["%f_tmp", "%f_old", "%f_sum", "%f_qv", "%f_kv", "%f_gi", "%f_gj", "%f_dg", "%f_own"];
+    let f32s = ["%f_tmp", "%f_old", "%f_sum", "%f_gi", "%f_dg"];
     let mut reg_decls = chunk_registers(&preds, &u32s, &u64s, &f32s);
     if by_key {
         reg_decls.extend(gram::registers());
+    } else if spec.own {
+        reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_shfl_out", "%b_shfl_in"]));
     }
     finalize_planned_recurrence_kernel(
         Emitter::ChunkForwardOutput,
@@ -2684,7 +2608,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         &mut body, family, SLICE, dtype, c, c, "%r_d16_addr", 0, c * 2, false, "%r_t_addr", 0, c * 2, false, false,
         false, "WB_X",
     );
-    emit_store_product(&mut body, family, dtype, c, 0, c, u64::from(c), "WB_X", ProductOutput::Matrix("%r_d16_addr"));
+    MatrixResult::Inverse.emit(&mut body, family, spec);
     if core_matrix {
         body.push("fence.proxy.async.shared::cta;".into());
     }
