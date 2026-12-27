@@ -1180,7 +1180,7 @@ impl MatrixResult {
         let (dest, scale) = match self {
             Self::Output => ("%r_s_addr", 1.0),
             Self::Carry(scale) => ("%r_q_addr", scale),
-            Self::Inverse => ("%r_d16_addr", 1.0),
+            Self::Inverse => ("%r_f2_addr", 1.0),
         };
         let held = matches!(self, Self::Carry(_));
         let score = !matches!(self, Self::Inverse);

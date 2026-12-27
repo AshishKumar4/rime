@@ -2116,8 +2116,8 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
 /// (`[C, Dk_pad]`, `ChunkRecurrenceBwdSpec::reads`, else none), its keys and keys `K 2^g` (`[C, Dk_pad]`), values
 /// (`[C, Dv]`), `dW` (`[C, Dk_pad]`) and `dU` (`[C, Dv]`), its inverse `T`, `T`'s columns scaled, `dT` then `X = dT
 /// T^T`, and the scores' gradient `dS` (`[C, C]` each, the tensor cores' layout), and two `F32 [C, C]` products.
-/// The scaled keys retire after `dW (K 2^g)^T`. Their storage then holds `T` beside `dT`, `X` and `dS` in turn.
-/// The values retire after `dU V^T`. Their space holds the Gram matrix or the scaled inverse.
+/// The scaled keys retire after `dW (K 2^g)^T`. Their storage then holds `T` beside `dT` and later `dS`.
+/// The values retire after `dU V^T`. Their space holds `X`, the Gram matrix or the scaled inverse.
 /// Keywise exponents use both value tiles before the values arrive and again after the value gradient leaves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkWuBwdLayout {
@@ -2602,8 +2602,8 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         scaled_t(&mut body, false, "%r_f2_addr", "TSV");
         value_gradient(&mut body, "%r_f2_addr");
     }
-    // 4. X = dT T^T. Each warp owns exactly the rows of dT it
-    // replaces. The warpgroup and tcgen05 products wait before reuse.
+    // 4. X = dT T^T. Drain directly into the retired value tile,
+    // disjoint from the dT rows that ldmatrix reads across lanes.
     emit_rec_bwd_tc_mma_ss(
         &mut body, family, SLICE, dtype, c, c, "%r_d16_addr", 0, c * 2, false, "%r_t_addr", 0, c * 2, false, false,
         false, "WB_X",
@@ -2618,7 +2618,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     //    dimension's decay each pair's own inside the keys' sum, `F2[i, j] = sum_d K[i, d] K[j, d] 2^(g[i, d] -
     //    g[j, d])` below the diagonal (`j < i`, the exponent's difference at most zero), on the threads.
     emit_rec_bwd_tc_mma_ss(
-        &mut body, family, SLICE, dtype, c, c, "%r_t_addr", 0, c * 2, true, "%r_d16_addr", 0, c * 2, true, false,
+        &mut body, family, SLICE, dtype, c, c, "%r_t_addr", 0, c * 2, true, "%r_f2_addr", 0, c * 2, true, false,
         false, "WB_TX",
     );
     emit_drain_tc_to_smem_f32(&mut body, family, c, "%r_f1_addr", 0, 0, c, None, "WB_TX");
