@@ -60,6 +60,12 @@ pub struct FlatLayout {
     pub modes: Vec<Mode>,
 }
 
+/// The per-digit extent reached jointly by all factors of a composition.
+struct Digits {
+    used: Vec<u64>,
+    carry: bool,
+}
+
 impl FlatLayout {
     /// A layout with no active modes denotes the scalar domain.
     pub fn new(mut modes: Vec<Mode>) -> Result<Self, LayoutError> {
@@ -142,7 +148,8 @@ impl FlatLayout {
         if valid { Ok(size) } else { Err(LayoutError::Overflow) }
     }
 
-    /// Evaluate a colexicographic flat index.
+    /// Evaluate a colexicographic flat index. CuTe leaves the final
+    /// digit open so a composition can extend the outermost mode.
     pub fn crd2idx(&self, idx: u64) -> Result<u64, LayoutError> {
         self.offset(idx, None)
     }
@@ -164,13 +171,14 @@ impl FlatLayout {
             } else {
                 let coordinate = match coords {
                     Some(values) => values[i],
+                    None if i + 1 == self.modes.len() => idx,
                     None => {
                         let digit = idx % mode.shape;
                         idx /= mode.shape;
                         digit
                     }
                 };
-                if coordinate >= mode.shape {
+                if coords.is_some() && coordinate >= mode.shape {
                     error = Some(LayoutError::OutOfBounds);
                 } else {
                     match Self::add_offset(at, coordinate, mode.stride) {
@@ -193,7 +201,7 @@ impl FlatLayout {
             if m.shape == 0 {
                 return Err(LayoutError::ZeroExtent);
             }
-            coords.push(idx % m.shape);
+            coords.push(if i + 1 == self.modes.len() { idx } else { idx % m.shape });
             idx /= m.shape;
             i += 1;
         }
@@ -407,32 +415,41 @@ impl FlatLayout {
         Self { modes: comp }.coalesce()
     }
 
-    /// Consecutive steps of one RHS mode add the digits of its
-    /// stride. Split at the first carry, if it is actually reached.
-    /// The last mode is open, as in CuTe's composition rule.
+    fn digits(&self) -> Digits {
+        Digits { used: vec![0; self.modes.len()], carry: false }
+    }
+
+    /// Consecutive steps add the digits of the stride up to at
+    /// least the first carry. A coalesced radix ends where the
+    /// sampled offset first differs from the affine progression.
     fn first_run(&self, mode: Mode) -> Result<Mode, LayoutError> {
+        let stride = self.crd2idx(mode.stride)?;
         let mut shape = mode.shape;
         let mut step = mode.stride;
-        let mut stride = 0u64;
         let mut i = 0;
-        let mut overflow = false;
-        while i < self.modes.len() && step != 0 && !overflow {
-            let axis = self.modes[i];
+        while i + 1 < self.modes.len() && step != 0 {
+            let radix = self.modes[i].shape;
+            let digit = step % radix;
+            step /= radix;
+            if digit != 0 {
+                let run = 1 + (radix - 1) / digit;
+                if run < shape { shape = run; }
+            }
             i += 1;
-            let digit = if i == self.modes.len() {
-                step
-            } else {
-                let digit = step % axis.shape;
-                step /= axis.shape;
-                if digit != 0 {
-                    let run = 1 + (axis.shape - 1) / digit;
-                    if run < shape { shape = run; }
-                }
-                digit
-            };
-            match Self::add_offset(stride, digit, axis.stride) {
-                Some(sum) => stride = sum,
-                None => overflow = true,
+        }
+        let mut overflow = false;
+        // Simultaneous carries can cancel. The first *change* in the
+        // sampled step determines the run boundary, not the first wrap
+        // of an individual digit.
+        let mut linear = true;
+        while shape < mode.shape && linear && !overflow {
+            match (shape.checked_mul(mode.stride), shape.checked_mul(stride)) {
+                (Some(at), Some(expected)) => match self.crd2idx(at) {
+                    Ok(actual) if expected == actual => shape += 1,
+                    Ok(_) => linear = false,
+                    Err(_) => overflow = true,
+                },
+                _ => overflow = true,
             }
         }
         if overflow { return Err(LayoutError::Overflow); }
@@ -440,46 +457,38 @@ impl FlatLayout {
         Ok(Mode { shape, stride })
     }
 
-    /// Track each digit's maximum over all independent RHS axes. A
-    /// carry into a noncontiguous mode changes the stride of a joint
-    /// step, which an additive layout cannot represent.
-    fn occupy(&self, mode: Mode, used: &mut [u64]) -> bool {
+    /// When digit ranges do not cross a boundary the components
+    /// are additive by construction. Only overlapping ones need a
+    /// joint check of the actual offset changes.
+    fn occupy(&self, mode: Mode, digits: &mut Digits) {
         let mut step = mode.stride;
         let mut i = 0;
-        let mut fits = true;
-        while i + 1 < self.modes.len() && step != 0 && fits {
+        while i + 1 < self.modes.len() && step != 0 && !digits.carry {
             let radix = self.modes[i].shape;
             let digit = step % radix;
             step /= radix;
-            let extra = (mode.shape - 1) * digit;
-            if extra >= radix - used[i] {
-                fits = false;
-            } else {
-                used[i] += extra;
+            match Self::add_offset(digits.used[i], mode.shape - 1, digit) {
+                Some(end) if end < radix => digits.used[i] = end,
+                _ => digits.carry = true,
             }
             i += 1;
         }
-        fits
     }
 
-    fn compose_mode(&self, mut mode: Mode, used: &mut [u64], out: &mut Vec<Mode>) -> Result<(), LayoutError> {
+    fn compose_mode(&self, mut mode: Mode, digits: &mut Digits, out: &mut Vec<Mode>) -> Result<(), LayoutError> {
         if mode.shape == 0 { return Err(LayoutError::ZeroExtent); }
         let mut error = None;
         while mode.shape > 1 && error.is_none() {
             match self.first_run(mode) {
                 Err(why) => error = Some(why),
                 Ok(run) => {
-                    let taken = Mode { shape: run.shape, stride: mode.stride };
-                    if !self.occupy(taken, used) {
-                        error = Some(LayoutError::IndivisibleCompose);
-                    } else {
-                        out.push(run);
-                        mode.shape /= run.shape;
-                        if mode.shape > 1 {
-                            match mode.stride.checked_mul(run.shape) {
-                                Some(stride) => mode.stride = stride,
-                                None => error = Some(LayoutError::Overflow),
-                            }
+                    self.occupy(Mode { shape: run.shape, stride: mode.stride }, digits);
+                    out.push(run);
+                    mode.shape /= run.shape;
+                    if mode.shape > 1 {
+                        match mode.stride.checked_mul(run.shape) {
+                            Some(stride) => mode.stride = stride,
+                            None => error = Some(LayoutError::Overflow),
                         }
                     }
                 }
@@ -488,32 +497,60 @@ impl FlatLayout {
         match error { Some(why) => Err(why), None => Ok(()) }
     }
 
-    fn compose_axes(&self, rhs: &Self, used: &mut [u64]) -> Result<Self, LayoutError> {
+    fn compose_axes(&self, rhs: &Self, digits: &mut Digits) -> Result<Self, LayoutError> {
         let mut out = Vec::new();
         let mut i = 0;
         let mut error = None;
         while i < rhs.modes.len() && error.is_none() {
-            if let Err(why) = self.compose_mode(rhs.modes[i], used, &mut out) { error = Some(why); }
+            if let Err(why) = self.compose_mode(rhs.modes[i], digits, &mut out) { error = Some(why); }
             i += 1;
         }
         if let Some(why) = error { return Err(why); }
         Self { modes: out }.coalesce()
     }
 
+    fn matches_composition(&self, rhs: &Self, candidate: &Self) -> Result<(), LayoutError> {
+        let count = rhs.size()?;
+        let mut i = 0;
+        let mut error = None;
+        while i < count && error.is_none() {
+            match rhs.crd2idx(i) {
+                Err(why) => error = Some(why),
+                Ok(at) => match (self.crd2idx(at), candidate.crd2idx(i)) {
+                    (Err(why), _) | (_, Err(why)) => error = Some(why),
+                    (Ok(actual), Ok(result)) => {
+                        if actual != result { error = Some(LayoutError::IndivisibleCompose); }
+                    }
+                },
+            }
+            i += 1;
+        }
+        match error { Some(why) => Err(why), None => Ok(()) }
+    }
+
     /// CuTe composition with the first mode varying fastest.
     pub fn compose(&self, rhs: &Self) -> Result<Self, LayoutError> {
         let base = self.coalesce()?;
-        let mut used = vec![0; base.modes.len()];
-        base.compose_axes(rhs, &mut used)
+        let mut digits = base.digits();
+        let result = base.compose_axes(rhs, &mut digits)?;
+        if digits.carry { base.matches_composition(rhs, &result)?; }
+        Ok(result)
+    }
+
+    fn beside(&self, other: &Self) -> Self {
+        let mut modes = self.modes.clone();
+        modes.extend_from_slice(&other.modes);
+        Self { modes }
     }
 
     /// Compose both halves of a divide against the same digit spans.
     pub fn logical_divide(&self, tiler: &Self) -> Result<(Self, Self), LayoutError> {
         let base = self.coalesce()?;
         let comp = tiler.complement(base.size()?)?;
-        let mut used = vec![0; base.modes.len()];
-        let tile = base.compose_axes(tiler, &mut used)?;
-        let rest = base.compose_axes(&comp, &mut used)?;
+        let mut digits = base.digits();
+        let tile = base.compose_axes(tiler, &mut digits)?;
+        let rest = base.compose_axes(&comp, &mut digits)?;
+        if digits.carry { base.matches_composition(&tiler.beside(&comp), &tile.beside(&rest))?; }
         Ok((tile, rest))
     }
 
@@ -864,21 +901,24 @@ impl Layout {
 
     /// Composes `self ∘ rhs` (preserving top-level tuple structure of `rhs` when mode-wise).
     pub fn compose(&self, rhs: &Self) -> Result<Self, LayoutError> {
-        let a_flat = self.flatten()?.coalesce()?;
-        let mut used = vec![0; a_flat.modes.len()];
+        let a_flat = self.flatten()?;
         match (&rhs.shape, &rhs.stride) {
             (IntTuple::Tuple(rs), IntTuple::Tuple(rd)) => {
+                let a_flat = a_flat.coalesce()?;
+                let mut digits = a_flat.digits();
                 let mut out_s = Vec::with_capacity(rs.len());
                 let mut out_d = Vec::with_capacity(rd.len());
                 for (s, d) in rs.iter().zip(rd.iter()) {
                     let sub_rhs = Self::new(s.clone(), d.clone())?;
-                    let sub_res = Self::from_flat(&a_flat.compose_axes(&sub_rhs.flatten()?, &mut used)?)?;
+                    let sub_res = Self::from_flat(&a_flat.compose_axes(&sub_rhs.flatten()?, &mut digits)?)?;
                     out_s.push(sub_res.shape);
                     out_d.push(sub_res.stride);
                 }
-                Self::new(IntTuple::Tuple(out_s), IntTuple::Tuple(out_d))
+                let result = Self::new(IntTuple::Tuple(out_s), IntTuple::Tuple(out_d))?;
+                if digits.carry { a_flat.matches_composition(&rhs.flatten()?, &result.flatten()?)?; }
+                Ok(result)
             }
-            _ => Self::from_flat(&a_flat.compose_axes(&rhs.flatten()?, &mut used)?),
+            _ => Self::from_flat(&a_flat.compose(&rhs.flatten()?)?),
         }
     }
 
@@ -1043,6 +1083,19 @@ mod tests {
         let nested = Layout::from_flat(&base).unwrap();
         assert_eq!(base.compose(&b), Err(LayoutError::IndivisibleCompose));
         assert_eq!(nested.compose(&Layout::from_flat(&b).unwrap()), Err(LayoutError::IndivisibleCompose));
+        let interleaved = FlatLayout::new(vec![
+            Mode { shape: 2, stride: 1 }, Mode { shape: 2, stride: 3 }, Mode { shape: 2, stride: 5 },
+        ]).unwrap();
+        for modes in [
+            vec![Mode { shape: 2, stride: 1 }, Mode { shape: 2, stride: 3 }],
+            vec![Mode { shape: 3, stride: 3 }],
+        ] {
+            let sample = FlatLayout::new(modes).unwrap();
+            let output = interleaved.compose(&sample).unwrap();
+            for i in 0..sample.size().unwrap() {
+                assert_eq!(output.crd2idx(i), interleaved.crd2idx(sample.crd2idx(i).unwrap()));
+            }
+        }
         for step in 1..12 {
             let samples = FlatLayout::new(vec![Mode { shape: 2, stride: step }]).unwrap();
             let selected = base.compose(&samples).unwrap();
