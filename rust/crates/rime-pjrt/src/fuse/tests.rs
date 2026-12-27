@@ -3630,24 +3630,25 @@ fn fused_inplace_accumulate_aliases_dead_accumulator_in_compiled_pjrt_placement(
 #[test]
 fn compensated_reduce_with_optimization_barrier_preserves_error_term() {
     let mlir = r#"
-module @jit_twosum attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} {
-  func.func public @main(%arg0: tensor<2xf32>, %arg1: tensor<2xf32>, %arg2: tensor<f32>, %arg3: tensor<f32>) -> (tensor<f32>, tensor<f32>) {
-    %0:2 = stablehlo.reduce(%arg0 init: %arg2), (%arg1 init: %arg3) across dimensions = [0] : (tensor<2xf32>, tensor<2xf32>, tensor<f32>, tensor<f32>) -> (tensor<f32>, tensor<f32>)
-     reducer(%arg4: tensor<f32>, %arg6: tensor<f32>) (%arg5: tensor<f32>, %arg7: tensor<f32>)  {
-      %1:2 = stablehlo.optimization_barrier %arg4, %arg6 : tensor<f32>, tensor<f32>
-      %2 = stablehlo.add %1#0, %1#1 : tensor<f32>
-      %3 = stablehlo.subtract %2, %1#0 : tensor<f32>
-      %4 = stablehlo.subtract %2, %3 : tensor<f32>
-      %5 = stablehlo.subtract %1#0, %4 : tensor<f32>
-      %6 = stablehlo.subtract %1#1, %3 : tensor<f32>
-      %7 = stablehlo.add %5, %6 : tensor<f32>
-      %8 = stablehlo.add %arg5, %arg7 : tensor<f32>
-      %9 = stablehlo.add %8, %7 : tensor<f32>
-      stablehlo.return %2, %9 : tensor<f32>, tensor<f32>
-    }
-    return %0#0, %0#1 : tensor<f32>, tensor<f32>
-  }
-}
+"builtin.module"() <{sym_name = "jit_twosum"}> ({
+  "func.func"() <{function_type = (tensor<2xf32>, tensor<2xf32>, tensor<f32>, tensor<f32>) -> (tensor<f32>, tensor<f32>), sym_name = "main", sym_visibility = "public"}> ({
+  ^bb0(%arg0: tensor<2xf32>, %arg1: tensor<2xf32>, %arg2: tensor<f32>, %arg3: tensor<f32>):
+    %0:2 = "stablehlo.reduce"(%arg0, %arg1, %arg2, %arg3) <{dimensions = array<i64: 0>}> ({
+    ^bb0(%arg4: tensor<f32>, %arg5: tensor<f32>, %arg6: tensor<f32>, %arg7: tensor<f32>):
+      %1:2 = "stablehlo.optimization_barrier"(%arg4, %arg6) : (tensor<f32>, tensor<f32>) -> (tensor<f32>, tensor<f32>)
+      %2 = "stablehlo.add"(%1#0, %1#1) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+      %3 = "stablehlo.subtract"(%2, %1#0) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+      %4 = "stablehlo.subtract"(%2, %3) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+      %5 = "stablehlo.subtract"(%1#0, %4) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+      %6 = "stablehlo.subtract"(%1#1, %3) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+      %7 = "stablehlo.add"(%5, %6) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+      %8 = "stablehlo.add"(%arg5, %arg7) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+      %9 = "stablehlo.add"(%8, %7) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+      "stablehlo.return"(%2, %9) : (tensor<f32>, tensor<f32>) -> ()
+    }) : (tensor<2xf32>, tensor<2xf32>, tensor<f32>, tensor<f32>) -> (tensor<f32>, tensor<f32>)
+    "func.return"(%0#0, %0#1) : (tensor<f32>, tensor<f32>) -> ()
+  }) : () -> ()
+}) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()
 "#;
     let program = Program::read(mlir.as_bytes()).expect("reduce with optimization_barrier must parse");
     let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
@@ -3670,14 +3671,15 @@ module @jit_twosum attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas 
 #[test]
 fn cross_width_bitcast_convert_runs_on_gpu_and_shards_leading_axes() {
     let mlir = r#"
-module @jit_bitcast attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} {
-  func.func public @main(%x: tensor<8xf32>, %zero: tensor<8x4xui8>) -> tensor<8xf32> {
-    %bytes = stablehlo.bitcast_convert %x : (tensor<8xf32>) -> tensor<8x4xui8>
-    %mixed = stablehlo.xor %bytes, %zero : tensor<8x4xui8>
-    %back = stablehlo.bitcast_convert %mixed : (tensor<8x4xui8>) -> tensor<8xf32>
-    return %back : tensor<8xf32>
-  }
-}
+"builtin.module"() <{sym_name = "jit_bitcast"}> ({
+  "func.func"() <{function_type = (tensor<8xf32>, tensor<8x4xui8>) -> tensor<8xf32>, sym_name = "main", sym_visibility = "public"}> ({
+  ^bb0(%x: tensor<8xf32>, %zero: tensor<8x4xui8>):
+    %bytes = "stablehlo.bitcast_convert"(%x) : (tensor<8xf32>) -> tensor<8x4xui8>
+    %mixed = "stablehlo.xor"(%bytes, %zero) : (tensor<8x4xui8>, tensor<8x4xui8>) -> tensor<8x4xui8>
+    %back = "stablehlo.bitcast_convert"(%mixed) : (tensor<8x4xui8>) -> tensor<8xf32>
+    "func.return"(%back) : (tensor<8xf32>) -> ()
+  }) : () -> ()
+}) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()
 "#;
     let program = Program::read(mlir.as_bytes()).expect("cross-width bitcast_convert must parse");
     let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
@@ -3691,13 +3693,14 @@ module @jit_bitcast attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas
 
     // Multi-device sharding: split leading dim across 2 devices, keeping the trailing 4-byte axis whole.
     let sharded_mlir = r#"
-module @jit_bitcast_sharded attributes {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} {
-  sdy.mesh @mesh = <["x"=2]>
-  func.func public @main(%x: tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<8x4xui8> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}) {
-    %bytes = stablehlo.bitcast_convert %x : (tensor<8xf32>) -> tensor<8x4xui8>
-    return %bytes : tensor<8x4xui8>
-  }
-}
+"builtin.module"() <{sym_name = "jit_bitcast_sharded"}> ({
+  "sdy.mesh"() <{mesh = #sdy.mesh<["x"=2]>, sym_name = "mesh"}> {stablehlo.mesh = {axes = [{name = "x", size = 2 : i64}]}} : () -> ()
+  "func.func"() <{arg_attrs = [{sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}], function_type = (tensor<8xf32>) -> tensor<8x4xui8>, res_attrs = [{sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}], sym_name = "main", sym_visibility = "public"}> ({
+  ^bb0(%x: tensor<8xf32>):
+    %bytes = "stablehlo.bitcast_convert"(%x) : (tensor<8xf32>) -> tensor<8x4xui8>
+    "func.return"(%bytes) : (tensor<8x4xui8>) -> ()
+  }) : () -> ()
+}) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()
 "#;
     let sharded = Program::read(sharded_mlir.as_bytes()).expect("sharded cross-width bitcast must parse");
     let two_dev = Target { device: Some(B200), devices: vec![0, 1], ..Target::default() };
@@ -3712,17 +3715,18 @@ module @jit_bitcast_sharded attributes {mhlo.num_partitions = 2 : i32, mhlo.num_
 #[test]
 fn widened_bf16_dot_highest_lowers_to_tensor_core_gemm_on_offline_cuda_target() {
     let mlir = r#"
-module @jit_vocab_head attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} {
-  func.func public @main(%x: tensor<64x128xbf16>, %w: tensor<128x128xbf16>, %w2: tensor<128x128xbf16>) -> (tensor<64x128xf32>, tensor<64x128xf32>) {
-    %xf = stablehlo.convert %x : (tensor<64x128xbf16>) -> tensor<64x128xf32>
-    %wf = stablehlo.convert %w : (tensor<128x128xbf16>) -> tensor<128x128xf32>
-    %wt = stablehlo.transpose %wf, dims = [1, 0] : (tensor<128x128xf32>) -> tensor<128x128xf32>
-    %y1 = stablehlo.dot_general %xf, %wt, contracting_dims = [1] x [0], precision = [HIGHEST, HIGHEST] : (tensor<64x128xf32>, tensor<128x128xf32>) -> tensor<64x128xf32>
-    %w2f = stablehlo.convert %w2 : (tensor<128x128xbf16>) -> tensor<128x128xf32>
-    %y2 = stablehlo.dot_general %xf, %w2f, contracting_dims = [1] x [0], precision = [HIGHEST, HIGHEST] : (tensor<64x128xf32>, tensor<128x128xf32>) -> tensor<64x128xf32>
-    return %y1, %y2 : tensor<64x128xf32>, tensor<64x128xf32>
-  }
-}
+"builtin.module"() <{sym_name = "jit_vocab_head"}> ({
+  "func.func"() <{function_type = (tensor<64x128xbf16>, tensor<128x128xbf16>, tensor<128x128xbf16>) -> (tensor<64x128xf32>, tensor<64x128xf32>), sym_name = "main", sym_visibility = "public"}> ({
+  ^bb0(%x: tensor<64x128xbf16>, %w: tensor<128x128xbf16>, %w2: tensor<128x128xbf16>):
+    %xf = "stablehlo.convert"(%x) : (tensor<64x128xbf16>) -> tensor<64x128xf32>
+    %wf = "stablehlo.convert"(%w) : (tensor<128x128xbf16>) -> tensor<128x128xf32>
+    %wt = "stablehlo.transpose"(%wf) <{permutation = array<i64: 1, 0>}> : (tensor<128x128xf32>) -> tensor<128x128xf32>
+    %y1 = "stablehlo.dot_general"(%xf, %wt) <{dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>, precision_config = [#stablehlo<precision HIGHEST>, #stablehlo<precision HIGHEST>]}> : (tensor<64x128xf32>, tensor<128x128xf32>) -> tensor<64x128xf32>
+    %w2f = "stablehlo.convert"(%w2) : (tensor<128x128xbf16>) -> tensor<128x128xf32>
+    %y2 = "stablehlo.dot_general"(%xf, %w2f) <{dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>, precision_config = [#stablehlo<precision HIGHEST>, #stablehlo<precision HIGHEST>]}> : (tensor<64x128xf32>, tensor<128x128xf32>) -> tensor<64x128xf32>
+    "func.return"(%y1, %y2) : (tensor<64x128xf32>, tensor<64x128xf32>) -> ()
+  }) : () -> ()
+}) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()
 "#;
     let b300_8 = Target::cuda_offline("b300:8", &[]).expect("b300:8 offline target");
     assert_eq!(b300_8.devices.len(), 8);
@@ -3768,13 +3772,14 @@ module @jit_vocab_head attributes {mhlo.num_partitions = 1 : i32, mhlo.num_repli
 #[test]
 fn matrix_first_dot_with_output_transpose_avoids_weight_transpose_and_workspace() {
     let mlir = r#"
-module @jit_matrix_first attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} {
-  func.func public @main(%w: tensor<128x256xbf16>, %x: tensor<64x128xbf16>) -> tensor<64x256xf32> {
-    %raw = stablehlo.dot_general %w, %x, contracting_dims = [0] x [1] : (tensor<128x256xbf16>, tensor<64x128xbf16>) -> tensor<256x64xf32>
-    %out = stablehlo.transpose %raw, dims = [1, 0] : (tensor<256x64xf32>) -> tensor<64x256xf32>
-    return %out : tensor<64x256xf32>
-  }
-}
+"builtin.module"() <{sym_name = "jit_matrix_first"}> ({
+  "func.func"() <{function_type = (tensor<128x256xbf16>, tensor<64x128xbf16>) -> tensor<64x256xf32>, sym_name = "main", sym_visibility = "public"}> ({
+  ^bb0(%w: tensor<128x256xbf16>, %x: tensor<64x128xbf16>):
+    %raw = "stablehlo.dot_general"(%w, %x) <{dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [0], rhs_contracting_dimensions = [1]>, precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]}> : (tensor<128x256xbf16>, tensor<64x128xbf16>) -> tensor<256x64xf32>
+    %out = "stablehlo.transpose"(%raw) <{permutation = array<i64: 1, 0>}> : (tensor<256x64xf32>) -> tensor<64x256xf32>
+    "func.return"(%out) : (tensor<64x256xf32>) -> ()
+  }) : () -> ()
+}) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()
 "#;
     let h100 = Target::cuda_offline("h100:1", &[]).expect("h100:1");
     let program = Program::read(mlir.as_bytes()).expect("matrix-first dot parses");

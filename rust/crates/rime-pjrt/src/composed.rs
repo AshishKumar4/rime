@@ -1822,6 +1822,7 @@ pub(crate) fn narrow_exact_dots(program: &mut Program) {
                     (peel(a, &defs, &program.values), peel(b, &defs, &program.values))
                 && a_el == b_el
             {
+                let (rank_a, rank_b) = (program.values[a].dims.len(), program.values[b].dims.len());
                 let mut replay = |mut v: Value, moves: Vec<Move>| -> Value {
                     for mv in moves {
                         let (op, dims) = match mv {
@@ -1840,9 +1841,39 @@ pub(crate) fn narrow_exact_dots(program: &mut Program) {
                     }
                     v
                 };
+                let mut narrow_dot = Dot { accumulator: Some(Element::F32), ..dot.clone() };
+                // Absorb any trailing transpose on `a` or `b` directly into `dot`'s batch/contract
+                // axes when the free axes stay in ascending order, avoiding an intermediate transpose
+                // kernel (for example `dot(convert(x), transpose(convert(w), [1, 0]))`).
+                let absorb_tail = |moves: &mut Vec<Move>,
+                                   dot: &mut Dot,
+                                   is_rhs: bool,
+                                   rank_a: usize,
+                                   rank_b: usize| {
+                    while let Some(Move::Transpose(perm, _)) = moves.last() {
+                        let (a_free, b_free) = dot.free(rank_a, rank_b);
+                        let free = if is_rhs { &b_free } else { &a_free };
+                        let mapped_free: Vec<usize> = free.iter().map(|&d| perm[d]).collect();
+                        if !mapped_free.windows(2).all(|w| w[0] < w[1]) {
+                            break;
+                        }
+                        let Some(Move::Transpose(perm, _)) = moves.pop() else { unreachable!() };
+                        if is_rhs {
+                            for (_, j) in dot.batch.iter_mut().chain(&mut dot.contract) {
+                                *j = perm[*j];
+                            }
+                        } else {
+                            for (i, _) in dot.batch.iter_mut().chain(&mut dot.contract) {
+                                *i = perm[*i];
+                            }
+                        }
+                    }
+                };
+                let (mut a_moves, mut b_moves) = (a_moves, b_moves);
+                absorb_tail(&mut a_moves, &mut narrow_dot, false, rank_a, rank_b);
+                absorb_tail(&mut b_moves, &mut narrow_dot, true, rank_a, rank_b);
                 let a_narrow = replay(a_src, a_moves);
                 let b_narrow = replay(b_src, b_moves);
-                let narrow_dot = Dot { accumulator: Some(Element::F32), ..dot.clone() };
                 rewritten.push(Node {
                     op: Op::Dot(narrow_dot),
                     operands: vec![a_narrow, b_narrow],
