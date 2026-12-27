@@ -888,7 +888,13 @@ mod tests {
                 arithmetic: Some("bf16"),
             })
         );
-        if let Stage4FamilyPlan::Attention { ref mut surface, .. } = attn_plan {
+        if let Stage4FamilyPlan::Attention {
+            ref mut direction,
+            ref mut surface,
+            ..
+        } = attn_plan
+        {
+            *direction = rime_ptx::codegen::attention::AttentionDirection::BackwardDkvDq;
             surface.highest = false;
             surface.delta = true;
             surface.delta_products = false;
@@ -903,8 +909,8 @@ mod tests {
         );
 
         // 4a. Recurrence `IntraChunkSolve`: `PerKeyDim` uses direct FP32 Gram (`"f32"`), while
-        // `Scalar` uses tensor cores (`"bf16"`).
-        let rec_pkd = Stage4FamilyPlan::Recurrence {
+        // `PerHead` uses tensor cores (`"bf16"`).
+        let mut rec_plan = Stage4FamilyPlan::Recurrence {
             target_sm: TargetSm::Sm103a,
             stage: rime_ptx::codegen::recurrence::RecurrenceStage::IntraChunkSolve,
             decay: rime_ptx::codegen::recurrence::DecayKind::PerKeyDim,
@@ -918,33 +924,71 @@ mod tests {
             swizzle: rime_ptx::codegen::ir::SwizzleMode::B128,
         };
         assert_eq!(
-            describe_plan_bytes(&rec_pkd.encode()),
+            describe_plan_bytes(&rec_plan.encode()),
             Some(PlanDescription {
                 family: "recurrence",
                 arithmetic: Some("f32"),
             })
         );
-        let rec_scalar = Stage4FamilyPlan::Recurrence {
-            decay: rime_ptx::codegen::recurrence::DecayKind::Scalar,
-            ..rec_pkd
-        };
+        if let Stage4FamilyPlan::Recurrence { ref mut decay, .. } = rec_plan {
+            *decay = rime_ptx::codegen::recurrence::DecayKind::PerHead;
+        }
         assert_eq!(
-            describe_plan_bytes(&rec_scalar.encode()),
+            describe_plan_bytes(&rec_plan.encode()),
             Some(PlanDescription {
                 family: "recurrence",
                 arithmetic: Some("bf16"),
             })
         );
 
-        // 4b. Unadmitted SplitKGemv (`requested_tile_k=3`) returns `None` instead of guessing `f32`.
-        let bad_gemv = Stage4GemmPlan {
-            req: rime_ptx::codegen::gemm::GemmPlanRequest {
-                kind: GemmKernelKind::SplitKGemv,
-                requested_tile_k: 3,
-                ..Stage4GemmPlan::decode(&bf16_gemm).unwrap().req
-            },
-            ..Stage4GemmPlan::decode(&bf16_gemm).unwrap()
-        };
+        // 4b. Admitted SplitKGemv: tensor GEMV (`m=4`) -> `"bf16"`, vector GEMV (`m=1`) -> `"f32"`,
+        //     and mutating only `requested_tile_k=3` (unadmitted tile) propagates `None`.
+        let tensor_gemv = plan_for(RegionPlanRequest {
+            composite_name: crate::stage4_gemm::COMPOSITE_SPLITK_GEMV.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                bf16_desc(vec![4, 1024], vec![1, 0]),
+                bf16_desc(vec![512, 1024], vec![1, 0]),
+            ],
+            results: vec![bf16_desc(vec![4, 256], vec![1, 0])],
+            attrs: vec![
+                ("epilogue".into(), AttrValue::Str("geglu_packed".into())),
+                ("round_pre_act".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        });
+        assert_eq!(
+            describe_plan_bytes(&tensor_gemv),
+            Some(PlanDescription {
+                family: "gemm",
+                arithmetic: Some("bf16"),
+            })
+        );
+        let vec_gemv = plan_for(RegionPlanRequest {
+            composite_name: crate::stage4_gemm::COMPOSITE_SPLITK_GEMV.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                bf16_desc(vec![1, 1024], vec![1, 0]),
+                bf16_desc(vec![512, 1024], vec![1, 0]),
+            ],
+            results: vec![bf16_desc(vec![1, 256], vec![1, 0])],
+            attrs: vec![
+                ("epilogue".into(), AttrValue::Str("geglu_packed".into())),
+                ("round_pre_act".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        });
+        assert_eq!(
+            describe_plan_bytes(&vec_gemv),
+            Some(PlanDescription {
+                family: "gemm",
+                arithmetic: Some("f32"),
+            })
+        );
+        let mut bad_gemv = Stage4GemmPlan::decode(&vec_gemv).unwrap();
+        bad_gemv.req.requested_tile_k = 3;
         assert_eq!(describe_plan_bytes(&bad_gemv.encode().unwrap()), None);
 
         // 5. Stage 4 Rows -> family "rows", arithmetic None.

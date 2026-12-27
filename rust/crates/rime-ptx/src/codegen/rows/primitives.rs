@@ -540,7 +540,7 @@ pub fn emit_gate_act_f32(
 /// given precomputed `lu = 1 + u`, using Goldberg's identity: `u` (times `log2(e)` if `base2`)
 /// where `(1 + u) - 1 == 0`, else `log(1 + u) * (u / ((1 + u) - 1))`.
 ///
-/// `dst` may alias `lu` or `u`; `tmp_du` must be distinct from `u` and `lu`.
+/// `dst` may alias `lu` or `u`; `lu` and `tmp_du` must be distinct from `u` and each other.
 pub(crate) fn emit_log1p_unit_f32(
     body: &mut Vec<String>,
     u: &str,
@@ -550,19 +550,25 @@ pub(crate) fn emit_log1p_unit_f32(
     pred: &str,
     base2: bool,
 ) {
+    debug_assert_ne!(u, lu, "emit_log1p_unit_f32 requires distinct u and lu");
+    debug_assert_ne!(u, tmp_du, "emit_log1p_unit_f32 requires distinct u and tmp_du");
+    debug_assert_ne!(lu, tmp_du, "emit_log1p_unit_f32 requires distinct lu and tmp_du");
     let ln2_bits = std::f32::consts::LN_2.to_bits();
     let log2e_bits = std::f32::consts::LOG2_E.to_bits();
 
     body.push(format!("sub.f32 {tmp_du}, {lu}, 0f3f800000;"));
     body.push(format!("setp.eq.f32 {pred}, {tmp_du}, 0f00000000;"));
-    body.push(format!("lg2.approx.f32 {dst}, {lu};"));
+    body.push(format!("lg2.approx.f32 {lu}, {lu};"));
     body.push(format!("@!{pred} div.approx.f32 {tmp_du}, {u}, {tmp_du};"));
-    body.push(format!("@!{pred} mul.f32 {dst}, {dst}, {tmp_du};"));
+    body.push(format!("@!{pred} mul.f32 {lu}, {lu}, {tmp_du};"));
     if base2 {
-        body.push(format!("@{pred} mul.f32 {dst}, {u}, 0f{log2e_bits:08x};"));
+        body.push(format!("@{pred} mul.f32 {lu}, {u}, 0f{log2e_bits:08x};"));
     } else {
-        body.push(format!("@!{pred} mul.f32 {dst}, {dst}, 0f{ln2_bits:08x};"));
-        body.push(format!("@{pred} mov.f32 {dst}, {u};"));
+        body.push(format!("@!{pred} mul.f32 {lu}, {lu}, 0f{ln2_bits:08x};"));
+        body.push(format!("@{pred} mov.f32 {lu}, {u};"));
+    }
+    if dst != lu {
+        body.push(format!("mov.f32 {dst}, {lu};"));
     }
 }
 
@@ -589,9 +595,9 @@ pub(crate) fn emit_softplus_f32(
     body.push(format!("mul.f32 {tmp_u}, {tmp_u}, 0f{neg_scale_bits:08x};"));
     body.push(format!("{ex2} {tmp_u}, {tmp_u};"));
     body.push(format!("add.f32 {tmp_lu}, {tmp_u}, 0f3f800000;"));
-    emit_log1p_unit_f32(body, tmp_u, tmp_lu, tmp_u, tmp_du, pred, base2);
+    emit_log1p_unit_f32(body, tmp_u, tmp_lu, tmp_lu, tmp_du, pred, base2);
     body.push(format!("max.f32 {dst}, {src}, 0f00000000;"));
-    body.push(format!("add.f32 {dst}, {dst}, {tmp_u};"));
+    body.push(format!("add.f32 {dst}, {dst}, {tmp_lu};"));
 }
 
 /// Reduction operator + neutral identity for warp/block f32 reductions.
