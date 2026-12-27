@@ -1116,9 +1116,16 @@ fn backward_attention_work_with_grid(
     let base_macs = walked * block_q * block_kv * eff_widths * active_heads;
     let mut work = products_of(req.dtype, 2.0 * split_mult * base_macs)?;
     let split_ops = if split_mult > 1.0 {
-        let a_elems = block_q * (split_ctas * head_cols + value_cols)
-            + if makes.key_grads { 2.0 * block_kv * block_q } else { 0.0 }
-            + if dq_widths > 0.0 { block_q * block_kv } else { 0.0 };
+        // `mma.sync` repeats A-operand splitting per nonempty `WarpGrid` column group (`min(grid.cols, N / 8)`).
+        let grid_cols = ((plan.threads_per_block / 32) / (plan.block_q / 16).max(1)).max(1);
+        let cg = |n: u32| f64::from(grid_cols.min((n / 8).max(1)));
+        let a_elems = block_q * (split_ctas * head_cols + value_cols) * cg(plan.block_kv)
+            + if makes.key_grads {
+                block_kv * block_q * (cg(plan.value_dim) + cg(plan.head_dim))
+            } else {
+                0.0
+            }
+            + if dq_widths > 0.0 { block_q * block_kv * cg(plan.head_dim) } else { 0.0 };
         0.5 * base_macs + 6.0 * walked * a_elems * active_heads
     } else {
         0.0
@@ -1159,12 +1166,21 @@ fn backward_attention_work_with_grid(
     } else {
         0.0
     };
+    let held_bytes = if walks_keys {
+        q_bytes
+    } else if blackwell_split {
+        // Blackwell split (`bwd.rs:2420-25`): dV CTA loads K + V; dK+dQ CTA loads K only (2K + V).
+        f64::from(req.seq_kv) * (2.0 * head_cols + value_cols) * element * kv_heads
+    } else {
+        // Hopper `two_walk_wide` (`bwd.rs:6696,6781,6951`) holds K + V in SMEM across both walks (loaded once).
+        kv_bytes
+    };
     work.exponentials = scores * q_sfu_mult;
     work.operations = 7.0 * scores * q_sfu_mult + split_ops;
     work.conversions = 2.0 * scores * q_sfu_mult;
     work.device_bytes = kv_bytes + q_bytes + dk_dv_writes + dq_dram_bytes + 2.0 * f64::from(req.seq_q) * q_heads * 4.0;
     work.l2_bytes = split_ctas * walked * stage_bytes * active_heads
-        + if walks_keys { q_bytes } else { split_ctas * kv_bytes }
+        + held_bytes
         + dk_dv_writes
         + dq_l2_bytes;
     let p_stage_bytes = if dq_tmem_ds {
@@ -1185,7 +1201,7 @@ fn backward_attention_work_with_grid(
         _ => 1,
     });
     work.shared_bytes = split_ctas * walked * (stage_bytes + p_stage_bytes + consumers * stage_bytes) * active_heads
-        + if walks_keys { q_bytes } else { split_ctas * kv_bytes };
+        + held_bytes;
     work.kernels = 1.0;
     let mmas_per_step = 2.0
         + if makes.key_grads { if blackwell_split { 1.0 } else { 2.0 } } else { 0.0 }
@@ -4118,7 +4134,11 @@ mod tests {
             attention_launch_geometry_with_grid(&wide_h100, &wide_plan, (1, 1), both_surf, &sm90).unwrap();
         assert!(w_both.flops > w_bare.flops && w_both.operations > w_bare.operations);
         assert_eq!(w_both.exponentials, 2.0 * w_bare.exponentials);
-        assert!(w_both.l2_bytes > w_bare.l2_bytes);
+        // Hopper `two_walk_wide` holds K+V in SMEM across both walks and repeats only the Q+dO ring loads.
+        let kv_held_bytes = f64::from(wide_h100.seq_kv) * f64::from(wide_h100.head_dim + wide_h100.value_dim) * 2.0
+            * f64::from(wide_h100.batch * wide_h100.num_kv_heads);
+        let q_ring_bytes = w_both.l2_bytes - w_bare.l2_bytes;
+        assert!(q_ring_bytes > 0.0 && q_ring_bytes < w_bare.l2_bytes - kv_held_bytes + 1.0);
         assert_eq!(w_both.chains[0].barriers, 2.0 * w_bare.chains[0].barriers);
         let target_sm90 = priced_target(&sm90).unwrap();
         let a_bare = launch_seconds(&w_bare, g_bare.0, &target_sm90, g_bare.1, f64::from(g_bare.2) / 32.0, None);
