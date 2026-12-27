@@ -66,7 +66,7 @@ pub const fn row_norm_fwd_warp_per_row(spec: RowNormSpec, opts: RowNormPriceOpts
         && row_bytes <= 512
         && !opts.has_total
         && !opts.has_epilogue_hook
-        && matches!(spec.epilogue, RowNormEpilogue::Plain)
+        && matches!(spec.epilogue, RowNormEpilogue::Plain | RowNormEpilogue::StatsOnly)
 }
 
 /// Single source of truth for backward row-norm launch geometry, SMEM staging, and WPR eligibility
@@ -824,6 +824,32 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
         }
     };
 
+    let emit_fwd_stat_store = |body: &mut Vec<String>, pred_reg: &str, tid_reg: &str, skip_label: &str| {
+        if !is_stats_only {
+            body.push("mov.f32 %f_mult, %f_inv;".into());
+            if spec.inverse_rounded {
+                emit_round_to_io_f32(body, "%f_mult", out_dtype);
+            }
+        }
+        body.push(format!("setp.eq.u32 {pred_reg}, {tid_reg}, 0; @!{pred_reg} bra {skip_label};"));
+        body.push("mul.wide.u32 %rd_stat_off, %r_row, 4;".into());
+        body.push("add.u64 %rd_optr, %rd_stat0, %rd_stat_off;".into());
+        if is_ln {
+            body.push("st.global.f32 [%rd_optr], %f_mean;".into());
+            body.push("add.u64 %rd_optr, %rd_stat1, %rd_stat_off;".into());
+            body.push("st.global.f32 [%rd_optr], %f_msq;".into());
+        } else if is_stats_only && ops.emit_msq {
+            body.push("st.global.f32 [%rd_optr], %f_inv;".into());
+            body.push("add.u64 %rd_optr, %rd_stat1, %rd_stat_off;".into());
+            body.push("st.global.f32 [%rd_optr], %f_msq;".into());
+        } else if is_stats_only {
+            body.push("st.global.f32 [%rd_optr], %f_inv;".into());
+        } else {
+            body.push("st.global.f32 [%rd_optr], %f_msq;".into());
+        }
+        body.push(format!("{skip_label}:"));
+    };
+
     if warp_per_row {
         body.push("cvt.rn.f32.u32 %f_cols, %r_cols;".into());
 
@@ -838,9 +864,12 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
         if let Some(elems) = fast_elems {
             let elems_usize = elems as usize;
             let fast_cols = spec.row_width_hint;
-            let mut req_align = (elems * io_bytes).min(16).max((elems * out_bytes).min(16));
+            let mut req_align = (elems * io_bytes).min(16);
             body.push("mov.u64 %rd_or_ptrs, %rd_x_row;".into());
-            body.push("or.b64 %rd_or_ptrs, %rd_or_ptrs, %rd_y_row;".into());
+            if !is_stats_only {
+                req_align = req_align.max((elems * out_bytes).min(16));
+                body.push("or.b64 %rd_or_ptrs, %rd_or_ptrs, %rd_y_row;".into());
+            }
             if has_stream {
                 req_align = req_align.max((elems * br_bytes).min(16));
                 body.push("or.b64 %rd_or_ptrs, %rd_or_ptrs, %rd_stream_row;".into());
@@ -978,101 +1007,89 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
                 body.push("rsqrt.approx.ftz.f32 %f_inv, %f_msq;".into());
             }
         }
-        body.push("mov.f32 %f_mult, %f_inv;".into());
-        if spec.inverse_rounded {
-            emit_round_to_io_f32(&mut body, "%f_mult", out_dtype);
-        }
-        body.push("setp.eq.u32 %p_lane0, %r_lane, 0; @!%p_lane0 bra L_wafter_stat;".into());
-        body.push("mul.wide.u32 %rd_stat_off, %r_row, 4;".into());
-        body.push("add.u64 %rd_optr, %rd_stat0, %rd_stat_off;".into());
-        if is_ln {
-            body.push("st.global.f32 [%rd_optr], %f_mean;".into());
-            body.push("add.u64 %rd_optr, %rd_stat1, %rd_stat_off;".into());
-            body.push("st.global.f32 [%rd_optr], %f_msq;".into());
-        } else {
-            body.push("st.global.f32 [%rd_optr], %f_msq;".into());
-        }
-        body.push("L_wafter_stat:".into());
+        emit_fwd_stat_store(&mut body, "%p_lane0", "%r_lane", "L_wafter_stat");
 
-        // Pass 2 (fast register-resident path, reusing X_VEC_REGS[..elems] directly from registers).
-        if let Some(elems) = fast_elems {
-            let elems_usize = elems as usize;
-            body.push("@!%p_vec bra L_wp2_stream;".into());
-            if spec.has_weight {
-                emit_elems_global_load_to_f32(&mut body, &W_VEC_REGS[..elems_usize], "%rd_w_row", weight_dtype);
-                for &wr in &W_VEC_REGS[..elems_usize] {
-                    emit_weight_transform(&mut body, wr, spec, weight_dtype, out_dtype);
+        if !is_stats_only {
+            // Pass 2 (fast register-resident path, reusing X_VEC_REGS[..elems] directly from registers).
+            if let Some(elems) = fast_elems {
+                let elems_usize = elems as usize;
+                body.push("@!%p_vec bra L_wp2_stream;".into());
+                if spec.has_weight {
+                    emit_elems_global_load_to_f32(&mut body, &W_VEC_REGS[..elems_usize], "%rd_w_row", weight_dtype);
+                    for &wr in &W_VEC_REGS[..elems_usize] {
+                        emit_weight_transform(&mut body, wr, spec, weight_dtype, out_dtype);
+                    }
                 }
+                if spec.has_bias {
+                    emit_elems_global_load_to_f32(&mut body, &B_VEC_REGS[..elems_usize], "%rd_b_row", weight_dtype);
+                }
+                if is_gated && !spec.gate_form.is_gate_first() {
+                    emit_elems_global_load_to_f32(&mut body, &G_VEC_REGS[..elems_usize], "%rd_gate_row", gate_dtype);
+                }
+                for i in 0..elems_usize {
+                    emit_fwd_norm_elem(
+                        &mut body,
+                        X_VEC_REGS[i],
+                        if spec.has_weight { Some(W_VEC_REGS[i]) } else { None },
+                        if spec.has_bias { Some(B_VEC_REGS[i]) } else { None },
+                        if is_gated && !spec.gate_form.is_gate_first() { Some(G_VEC_REGS[i]) } else { None },
+                        spec,
+                        out_dtype,
+                    );
+                }
+                emit_elems_global_store_from_f32(&mut body, "%rd_y_row", &X_VEC_REGS[..elems_usize], out_dtype);
+                body.push("bra L_exit;".into());
+                body.push("L_wp2_stream:".into());
+            }
+
+            // Pass 2 (general warp-strided streaming fallback).
+            body.push("mov.u32 %r_col, %r_lane;".into());
+            body.push("L_wp2:".into());
+            body.push("setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_exit;".into());
+            emit_load_eff_scalar(&mut body, false);
+            if spec.has_weight {
+                if w_bytes == io_bytes {
+                    body.push("add.u64 %rd_ptr2, %rd_w_row, %rd_coff;".into());
+                } else {
+                    body.push(format!("mul.wide.u32 %rd_ptr2, %r_col, {w_bytes}; add.u64 %rd_ptr2, %rd_w_row, %rd_ptr2;"));
+                }
+                emit_scalar_load_to_f32(&mut body, "%f_w", "%rd_ptr2", weight_dtype);
+                emit_weight_transform(&mut body, "%f_w", spec, weight_dtype, out_dtype);
             }
             if spec.has_bias {
-                emit_elems_global_load_to_f32(&mut body, &B_VEC_REGS[..elems_usize], "%rd_b_row", weight_dtype);
+                if w_bytes == io_bytes {
+                    body.push("add.u64 %rd_ptr2, %rd_b_row, %rd_coff;".into());
+                } else {
+                    body.push(format!("mul.wide.u32 %rd_ptr2, %r_col, {w_bytes}; add.u64 %rd_ptr2, %rd_b_row, %rd_ptr2;"));
+                }
+                emit_scalar_load_to_f32(&mut body, "%f_b", "%rd_ptr2", weight_dtype);
             }
             if is_gated && !spec.gate_form.is_gate_first() {
-                emit_elems_global_load_to_f32(&mut body, &G_VEC_REGS[..elems_usize], "%rd_gate_row", gate_dtype);
+                if g_bytes == io_bytes {
+                    body.push("add.u64 %rd_ptr2, %rd_gate_row, %rd_coff;".into());
+                } else {
+                    body.push(format!("mul.wide.u32 %rd_ptr2, %r_col, {g_bytes}; add.u64 %rd_ptr2, %rd_gate_row, %rd_ptr2;"));
+                }
+                emit_scalar_load_to_f32(&mut body, "%f_gate", "%rd_ptr2", gate_dtype);
             }
-            for i in 0..elems_usize {
-                emit_fwd_norm_elem(
-                    &mut body,
-                    X_VEC_REGS[i],
-                    if spec.has_weight { Some(W_VEC_REGS[i]) } else { None },
-                    if spec.has_bias { Some(B_VEC_REGS[i]) } else { None },
-                    if is_gated && !spec.gate_form.is_gate_first() { Some(G_VEC_REGS[i]) } else { None },
-                    spec,
-                    out_dtype,
-                );
-            }
-            emit_elems_global_store_from_f32(&mut body, "%rd_y_row", &X_VEC_REGS[..elems_usize], out_dtype);
-            body.push("bra L_exit;".into());
-            body.push("L_wp2_stream:".into());
-        }
-
-        // Pass 2 (general warp-strided streaming fallback).
-        body.push("mov.u32 %r_col, %r_lane;".into());
-        body.push("L_wp2:".into());
-        body.push("setp.ge.u32 %p_done, %r_col, %r_cols; @%p_done bra L_exit;".into());
-        emit_load_eff_scalar(&mut body, false);
-        if spec.has_weight {
-            if w_bytes == io_bytes {
-                body.push("add.u64 %rd_ptr2, %rd_w_row, %rd_coff;".into());
+            emit_fwd_norm_elem(
+                &mut body,
+                "%f_val",
+                if spec.has_weight { Some("%f_w") } else { None },
+                if spec.has_bias { Some("%f_b") } else { None },
+                if is_gated && !spec.gate_form.is_gate_first() { Some("%f_gate") } else { None },
+                spec,
+                out_dtype,
+            );
+            if out_bytes == io_bytes {
+                body.push("add.u64 %rd_optr, %rd_y_row, %rd_coff;".into());
             } else {
-                body.push(format!("mul.wide.u32 %rd_ptr2, %r_col, {w_bytes}; add.u64 %rd_ptr2, %rd_w_row, %rd_ptr2;"));
+                body.push(format!("mul.wide.u32 %rd_ptr2, %r_col, {out_bytes}; add.u64 %rd_optr, %rd_y_row, %rd_ptr2;"));
             }
-            emit_scalar_load_to_f32(&mut body, "%f_w", "%rd_ptr2", weight_dtype);
-            emit_weight_transform(&mut body, "%f_w", spec, weight_dtype, out_dtype);
+            emit_scalar_store_from_f32(&mut body, "%rd_optr", "%f_val", out_dtype);
+            body.push("add.u32 %r_col, %r_col, 32;".into());
+            body.push("bra L_wp2;".into());
         }
-        if spec.has_bias {
-            if w_bytes == io_bytes {
-                body.push("add.u64 %rd_ptr2, %rd_b_row, %rd_coff;".into());
-            } else {
-                body.push(format!("mul.wide.u32 %rd_ptr2, %r_col, {w_bytes}; add.u64 %rd_ptr2, %rd_b_row, %rd_ptr2;"));
-            }
-            emit_scalar_load_to_f32(&mut body, "%f_b", "%rd_ptr2", weight_dtype);
-        }
-        if is_gated && !spec.gate_form.is_gate_first() {
-            if g_bytes == io_bytes {
-                body.push("add.u64 %rd_ptr2, %rd_gate_row, %rd_coff;".into());
-            } else {
-                body.push(format!("mul.wide.u32 %rd_ptr2, %r_col, {g_bytes}; add.u64 %rd_ptr2, %rd_gate_row, %rd_ptr2;"));
-            }
-            emit_scalar_load_to_f32(&mut body, "%f_gate", "%rd_ptr2", gate_dtype);
-        }
-        emit_fwd_norm_elem(
-            &mut body,
-            "%f_val",
-            if spec.has_weight { Some("%f_w") } else { None },
-            if spec.has_bias { Some("%f_b") } else { None },
-            if is_gated && !spec.gate_form.is_gate_first() { Some("%f_gate") } else { None },
-            spec,
-            out_dtype,
-        );
-        if out_bytes == io_bytes {
-            body.push("add.u64 %rd_optr, %rd_y_row, %rd_coff;".into());
-        } else {
-            body.push(format!("mul.wide.u32 %rd_ptr2, %r_col, {out_bytes}; add.u64 %rd_optr, %rd_y_row, %rd_ptr2;"));
-        }
-        emit_scalar_store_from_f32(&mut body, "%rd_optr", "%f_val", out_dtype);
-        body.push("add.u32 %r_col, %r_col, 32;".into());
-        body.push("bra L_wp2;".into());
 
         body.push("L_exit:".into());
         if spec.uses_pdl {
@@ -1280,31 +1297,8 @@ pub fn emit_row_norm_fwd_ptx_with_operands(
             }
         }
     }
-    if !is_stats_only {
-        body.push("mov.f32 %f_mult, %f_inv;".into());
-        if spec.inverse_rounded {
-            emit_round_to_io_f32(&mut body, "%f_mult", out_dtype);
-        }
-    }
-
     // Thread 0 stores saved statistics for backward.
-    body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_after_stat;".into());
-    body.push("mul.wide.u32 %rd_stat_off, %r_row, 4;".into());
-    body.push("add.u64 %rd_optr, %rd_stat0, %rd_stat_off;".into());
-    if is_ln {
-        body.push("st.global.f32 [%rd_optr], %f_mean;".into());
-        body.push("add.u64 %rd_optr, %rd_stat1, %rd_stat_off;".into());
-        body.push("st.global.f32 [%rd_optr], %f_msq;".into());
-    } else if is_stats_only && ops.emit_msq {
-        body.push("st.global.f32 [%rd_optr], %f_inv;".into());
-        body.push("add.u64 %rd_optr, %rd_stat1, %rd_stat_off;".into());
-        body.push("st.global.f32 [%rd_optr], %f_msq;".into());
-    } else if is_stats_only {
-        body.push("st.global.f32 [%rd_optr], %f_inv;".into());
-    } else {
-        body.push("st.global.f32 [%rd_optr], %f_msq;".into());
-    }
-    body.push("L_after_stat:".into());
+    emit_fwd_stat_store(&mut body, "%p_t0", "%r_tid", "L_after_stat");
 
     // Optional FP8 dynamic absmax scale pass (reads SMEM when staged).
     let emit_scalar_norm_val = |body: &mut Vec<String>, tag: &str| {

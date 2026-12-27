@@ -14,13 +14,21 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use rime_ptx::codegen::cost::{RowPriceSpec, row_plan_seconds};
-use rime_ptx::codegen::gemm::hooked::Stored;
-use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index, Unary};
+use rime_ptx::codegen::cost::{RowPriceSpec, cheapest_row_spec, gemm_plan_seconds, row_plan_seconds};
+use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
+use rime_ptx::codegen::gemm::grouped::{
+    GroupedGemmSpec, plan_grouped_tgmm_called, plan_grouped_tgmm_pair,
+};
+use rime_ptx::codegen::gemm::hooked::{Hooks, Read, Stored};
+use rime_ptx::codegen::gemm::plan::{
+    GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
+};
+use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index, Program as HookProgram, Unary};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::rows::{
-    GateActivation, GateForm, GatedReadHooks, GatedReadSpec, ResidualMode, RowNormEpilogue,
-    RowNormKind, RowNormPriceOpts, RowNormSpec, plan_gated_read_with_facts,
+    CollapsedHookOut, GateActivation, GateForm, GatedReadHooks, GatedReadSpec, ResidualMode,
+    RowNormEpilogue, RowNormKind, RowNormPriceOpts, RowNormSpec, plan_gated_read_with_facts,
+    row_norm_fwd_warp_per_row,
 };
 
 use crate::RewriteOptions;
@@ -59,13 +67,45 @@ struct SplittableRowNorm {
     row_width_hint: u32,
 }
 
+struct GroupedTgmmConsumer {
+    /// `true` when the normalized activation is operand 0 (`A`, `prologue_a`); `false` for operand 1 (`B`, `prologue_b`).
+    is_a: bool,
+    attrs: Vec<(String, AttrVal)>,
+    epilogue_hook: Option<HookProgram>,
+    epilogue: GemmEpilogue,
+    output_dtype: GemmOutputDType,
+    scale_mode: GemmScaleMode,
+    gather_mode: GemmGatherMode,
+    epilogue_scales: GemmEpilogueScales,
+    accumulate: bool,
+    tiled_scales: bool,
+    persistent: bool,
+    uses_pdl: bool,
+    uses_clc: bool,
+    accurate: bool,
+    requested_tile_m: u32,
+    requested_tile_n: u32,
+    requested_tile_k: u32,
+    requested_stages: u32,
+    requested_splits: u32,
+    m: u32,
+    n: u32,
+    k: u32,
+    groups: u32,
+    cons_rows: u64,
+    cons_cols: u64,
+}
+
 enum ConsumerKind {
     Matmul(DenseMatmul),
+    GroupedTgmm(GroupedTgmmConsumer),
     GatedRead {
-        up_val: ValueId,
-        out_val: ValueId,
+        attrs: Vec<(String, AttrVal)>,
         ways: u32,
+        backward: bool,
         run_cols: u32,
+        has_other: bool,
+        cotangent: Option<(HookProgram, Vec<CollapsedHookOut>)>,
         accurate: bool,
         uses_pdl: bool,
         threads_per_block: u32,
@@ -439,8 +479,11 @@ fn try_split_row_norm(
                 }
                 ConsumerKind::Matmul(mm)
             }
+            Op::Composite { name, version: 1, attrs } if name == "rime.grouped_tgmm" => {
+                ConsumerKind::GroupedTgmm(match_grouped_tgmm(graph, uid, attrs, consumed_val)?)
+            }
             Op::Composite { name, version: 1, attrs } if name == "rime.gated_read" => {
-                match_forward_gated_read(graph, uid, attrs, consumed_val)?
+                match_gated_read(graph, uid, attrs, consumed_val)?
             }
             _ => return None,
         };
@@ -466,7 +509,8 @@ fn try_split_row_norm(
     // 3. Price the full split group ONCE:
     //    `net_saved_s = norm_saved_s - sum_i(consumer_delta_s_i)`.
     let bw = crate::dram_bytes_per_sec(target);
-    let norm_saved_s = estimate_row_norm_split_saved_seconds(graph, norm, target, options)?;
+    let (norm_saved_s, stats_threads_per_block) =
+        estimate_row_norm_split_saved_seconds(graph, norm, target, options)?;
     let mut dependents: Vec<Replacement> = Vec::with_capacity(consumers.len());
     let mut total_consumer_delta_s = 0.0f64;
 
@@ -514,11 +558,182 @@ fn try_split_row_norm(
                 )?;
                 (cand.replacement, cand.cost_delta_seconds)
             }
+            ConsumerKind::GroupedTgmm(tgmm) => {
+                let source_mma = source_dtype.to_stored_mma_dtype()?;
+                let out_mma = out_dtype.to_mma_dtype()?;
+                let hook = build_norm_prologue_hook(
+                    norm,
+                    tgmm.cons_rows,
+                    tgmm.cons_cols,
+                    out_dtype,
+                    out_hdt,
+                    weight_dtype,
+                    weight_hdt,
+                )?;
+                let fused_accurate = options.accurate || norm.accurate || tgmm.accurate;
+                // Pin deterministic split count identically for bare and fused plans (matching
+                // `product_fusion.rs` and PJRT) so neither side prices a fictitious split pair.
+                let requested_splits = if options.deterministic {
+                    crate::deterministic_splits(tgmm.requested_splits)?
+                } else {
+                    tgmm.requested_splits
+                };
+                let bare_req = GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedTgmm,
+                    dtype: out_mma,
+                    output_dtype: tgmm.output_dtype,
+                    epilogue: tgmm.epilogue,
+                    scale_mode: tgmm.scale_mode,
+                    gather_mode: tgmm.gather_mode,
+                    m: tgmm.m,
+                    n: tgmm.n,
+                    k: tgmm.k,
+                    groups: tgmm.groups,
+                    accumulate: tgmm.accumulate,
+                    tiled_scales: tgmm.tiled_scales,
+                    persistent: tgmm.persistent,
+                    uses_pdl: tgmm.uses_pdl,
+                    uses_clc: tgmm.uses_clc,
+                    accurate: options.accurate || tgmm.accurate,
+                    requested_tile_m: tgmm.requested_tile_m,
+                    requested_tile_n: tgmm.requested_tile_n,
+                    requested_tile_k: tgmm.requested_tile_k,
+                    requested_stages: tgmm.requested_stages,
+                    requested_splits,
+                };
+                let fused_req = GemmPlanRequest {
+                    accurate: fused_accurate,
+                    ..bare_req
+                };
+                let make_spec = |req: GemmPlanRequest| GroupedGemmSpec {
+                    target_sm: target.target_sm,
+                    req,
+                    b_kn: false,
+                    b_parts: 1,
+                    epilogue_scales: tgmm.epilogue_scales,
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                };
+                let plan_tgmm_seconds = |req: GemmPlanRequest, hooks: Hooks<'_>| -> Option<Option<f64>> {
+                    let spec = make_spec(req);
+                    match plan_grouped_tgmm_pair(spec, target, hooks) {
+                        Ok(Some(pair)) => {
+                            let lp = pair.sums.launch_plan.as_ref()?;
+                            let sums_req = GemmPlanRequest {
+                                output_dtype: GemmOutputDType::F32,
+                                accumulate: false,
+                                ..req
+                            };
+                            let out_bytes = u64::from(req.groups)
+                                .checked_mul(u64::from(req.n))?
+                                .checked_mul(u64::from(req.k))?
+                                .checked_mul(u64::from(req.output_dtype.element_bytes()))?;
+                            let finish_s = ((pair.scratch_bytes + out_bytes) as f64) / bw;
+                            let sums_s =
+                                gemm_plan_seconds(&sums_req, lp, &target, hooks.reads()).ok()?;
+                            Some(sums_s.map(|s| s + finish_s))
+                        }
+                        Ok(None) => {
+                            let planned = plan_grouped_tgmm_called(spec, target, hooks).ok()?;
+                            let lp = planned.launch_plan.as_ref()?;
+                            let secs = gemm_plan_seconds(&req, lp, &target, hooks.reads()).ok()?;
+                            Some(secs)
+                        }
+                        Err(_) => None,
+                    }
+                };
+                let read = Read { stored: Stored::Elements(source_mma), program: &hook.program };
+                let hooks_fused = Hooks {
+                    epilogue: tgmm.epilogue_hook.as_ref(),
+                    a: tgmm.is_a.then_some(read),
+                    b: (!tgmm.is_a).then_some(read),
+                };
+                let hooks_bare = Hooks {
+                    epilogue: tgmm.epilogue_hook.as_ref(),
+                    a: None,
+                    b: None,
+                };
+                let fused_secs = plan_tgmm_seconds(fused_req, hooks_fused)?;
+                let bare_secs = plan_tgmm_seconds(bare_req, hooks_bare)?;
+                let node = graph.node(consumer.node_id);
+                let replace_idx = usize::from(!tgmm.is_a);
+                let mut operands: Vec<SlotShape> = node
+                    .operands
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &val)| {
+                        if i == replace_idx {
+                            SlotShape::bound(
+                                source_val,
+                                source_dtype,
+                                vec![tgmm.cons_rows, tgmm.cons_cols],
+                            )
+                        } else {
+                            let sh = graph.value_shape(val);
+                            SlotShape::bound(val, sh.dtype, sh.dims.clone())
+                        }
+                    })
+                    .collect();
+                operands.extend(hook.sides.iter().cloned());
+                let results: Vec<SlotShape> = node
+                    .results
+                    .iter()
+                    .map(|&val| {
+                        let sh = graph.value_shape(val);
+                        SlotShape::bound(val, sh.dtype, sh.dims.clone())
+                    })
+                    .collect();
+                let mut attrs: Vec<(String, AttrVal)> = tgmm
+                    .attrs
+                    .iter()
+                    .filter(|(k, _)| k != "accurate" && k != "requested_splits")
+                    .cloned()
+                    .collect();
+                attrs.push(("accurate".to_owned(), AttrVal::Bool(fused_accurate)));
+                if fused_req.requested_splits > 0 {
+                    attrs.push((
+                        "requested_splits".to_owned(),
+                        AttrVal::I64(i64::from(fused_req.requested_splits)),
+                    ));
+                }
+                attrs.push((
+                    if tgmm.is_a { "prologue_a" } else { "prologue_b" }.to_owned(),
+                    AttrVal::Str(hook.program.canonical()),
+                ));
+                let rep = Replacement {
+                    anchor: consumer.node_id,
+                    replaced_nodes: vec![consumer.node_id],
+                    composite_name: "rime.grouped_tgmm".to_owned(),
+                    attrs,
+                    operands,
+                    results,
+                    estimated_saved_seconds: 0.0,
+                    model_flops: 0.0,
+                    hardware_flops: 0.0,
+                };
+                if !admit_single(&rep) {
+                    return None;
+                }
+                let side_bytes: u64 = hook
+                    .sides
+                    .iter()
+                    .filter_map(|s| s.value)
+                    .map(|v| graph.value_shape(v).byte_size().unwrap_or(0))
+                    .sum();
+                let tgmm_delta_s = match (fused_secs, bare_secs) {
+                    (Some(fused_s), Some(bare_s)) => (fused_s - bare_s) + (side_bytes as f64) / bw,
+                    _ if options.use_cost_gate => return None,
+                    _ => (side_bytes as f64) / bw,
+                };
+                (rep, tgmm_delta_s)
+            }
             ConsumerKind::GatedRead {
-                up_val,
-                out_val,
+                attrs: orig_attrs,
                 ways,
+                backward,
                 run_cols,
+                has_other,
+                cotangent,
                 accurate,
                 uses_pdl,
                 threads_per_block,
@@ -526,6 +741,10 @@ fn try_split_row_norm(
                 rows,
                 cols,
             } => {
+                // Backward `GatedReadSpec` ties `other` and `d_streams` storage dtype to `streams` (`arg 1`).
+                if *backward && source_dtype != out_dtype {
+                    return None;
+                }
                 let wcols = cols.checked_mul(u64::from(*ways))?;
                 let hook = build_norm_prologue_hook(
                     norm,
@@ -536,9 +755,15 @@ fn try_split_row_norm(
                     weight_dtype,
                     weight_hdt,
                 )?;
+                let node = graph.node(consumer.node_id);
                 let io_dt = source_dtype.to_row_io_dtype()?;
-                let up_dt = graph.value_shape(*up_val).dtype.to_row_io_dtype()?;
-                let out_io = graph.value_shape(*out_val).dtype.to_row_io_dtype()?;
+                let up_dt = graph.value_shape(node.operands[0]).dtype.to_row_io_dtype()?;
+                let out_io = if *backward {
+                    graph.value_shape(node.operands[2]).dtype.to_row_io_dtype()?
+                } else {
+                    graph.value_shape(node.results[0]).dtype.to_row_io_dtype()?
+                };
+                let fused_accurate = options.accurate || norm.accurate || *accurate;
                 let spec = GatedReadSpec {
                     target_sm: target.target_sm,
                     io_dtype: io_dt,
@@ -546,9 +771,9 @@ fn try_split_row_norm(
                     out_dtype: out_io,
                     ways: *ways,
                     run_cols: *run_cols,
-                    backward: false,
-                    has_other: false,
-                    accurate: options.accurate || norm.accurate || *accurate,
+                    backward: *backward,
+                    has_other: *has_other,
+                    accurate: fused_accurate,
                     uses_pdl: *uses_pdl,
                     threads_per_block: *threads_per_block,
                     row_width_hint: if *row_width_hint > 0 {
@@ -561,7 +786,7 @@ fn try_split_row_norm(
                     spec,
                     GatedReadHooks {
                         streams_prologue: Some(&hook.program),
-                        cotangent: None,
+                        cotangent: cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
                     },
                     target,
                 )
@@ -572,40 +797,35 @@ fn try_split_row_norm(
                     .filter_map(|s| s.value)
                     .map(|v| graph.value_shape(v).byte_size().unwrap_or(0))
                     .sum();
-                let mut operands = vec![
-                    SlotShape::bound(*up_val, graph.value_shape(*up_val).dtype, vec![*rows, wcols]),
-                    SlotShape::bound(source_val, source_dtype, vec![*rows, wcols]),
-                ];
+                let mut operands: Vec<SlotShape> = node
+                    .operands
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &val)| {
+                        if i == 1 {
+                            SlotShape::bound(source_val, source_dtype, vec![*rows, wcols])
+                        } else {
+                            let sh = graph.value_shape(val);
+                            SlotShape::bound(val, sh.dtype, sh.dims.clone())
+                        }
+                    })
+                    .collect();
                 operands.extend(hook.sides.iter().cloned());
-                let results = vec![SlotShape::bound(
-                    *out_val,
-                    graph.value_shape(*out_val).dtype,
-                    vec![*rows, *cols],
-                )];
-                let mut attrs = vec![
-                    ("ways".to_owned(), AttrVal::I64(i64::from(*ways))),
-                    ("backward".to_owned(), AttrVal::Bool(false)),
-                    ("streams_prologue".to_owned(), AttrVal::Str(hook.program.canonical())),
-                    ("accurate".to_owned(), AttrVal::Bool(spec.accurate)),
-                ];
-                if *run_cols > 0 {
-                    attrs.push(("run_cols".to_owned(), AttrVal::I64(i64::from(*run_cols))));
-                }
-                if *uses_pdl {
-                    attrs.push(("uses_pdl".to_owned(), AttrVal::Bool(true)));
-                }
-                if *threads_per_block > 0 {
-                    attrs.push((
-                        "threads_per_block".to_owned(),
-                        AttrVal::I64(i64::from(*threads_per_block)),
-                    ));
-                }
-                if *row_width_hint > 0 {
-                    attrs.push((
-                        "row_width_hint".to_owned(),
-                        AttrVal::I64(i64::from(*row_width_hint)),
-                    ));
-                }
+                let results: Vec<SlotShape> = node
+                    .results
+                    .iter()
+                    .map(|&val| {
+                        let sh = graph.value_shape(val);
+                        SlotShape::bound(val, sh.dtype, sh.dims.clone())
+                    })
+                    .collect();
+                let mut attrs: Vec<(String, AttrVal)> = orig_attrs
+                    .iter()
+                    .filter(|(k, _)| k != "accurate")
+                    .cloned()
+                    .collect();
+                attrs.push(("accurate".to_owned(), AttrVal::Bool(fused_accurate)));
+                attrs.push(("streams_prologue".to_owned(), AttrVal::Str(hook.program.canonical())));
                 let rep = Replacement {
                     anchor: consumer.node_id,
                     replaced_nodes: vec![consumer.node_id],
@@ -702,10 +922,10 @@ fn try_split_row_norm(
     if norm.uses_pdl {
         norm_attrs.push(("uses_pdl".to_owned(), AttrVal::Bool(true)));
     }
-    if norm.threads_per_block > 0 {
+    if stats_threads_per_block > 0 {
         norm_attrs.push((
             "threads_per_block".to_owned(),
-            AttrVal::I64(i64::from(norm.threads_per_block)),
+            AttrVal::I64(i64::from(stats_threads_per_block)),
         ));
     }
     if norm.row_width_hint > 0 {
@@ -734,19 +954,223 @@ fn try_split_row_norm(
     Some((dependents, norm_rep, view_nodes))
 }
 
-fn match_forward_gated_read(
+fn match_grouped_tgmm(
+    graph: &Graph,
+    node_id: NodeId,
+    attrs: &[(String, AttrVal)],
+    consumed_val: ValueId,
+) -> Option<GroupedTgmmConsumer> {
+    let node = graph.node(node_id);
+    if node.operands.len() < 3 || node.results.is_empty() {
+        return None;
+    }
+    let is_a = if node.operands[0] == consumed_val {
+        true
+    } else if node.operands[1] == consumed_val {
+        false
+    } else {
+        return None;
+    };
+    let mut epilogue_hook: Option<HookProgram> = None;
+    let mut epilogue = GemmEpilogue::Plain;
+    let mut explicit_output_dtype: Option<GemmOutputDType> = None;
+    let mut scale_mode = GemmScaleMode::None;
+    let mut gather_mode = GemmGatherMode::None;
+    let mut epilogue_scales = GemmEpilogueScales::default();
+    let mut accumulate = false;
+    let mut tiled_scales = false;
+    let mut persistent = true;
+    let mut uses_pdl = false;
+    let mut uses_clc = false;
+    let mut accurate = false;
+    let mut requested_tile_m = 0u32;
+    let mut requested_tile_n = 0u32;
+    let mut requested_tile_k = 0u32;
+    let mut requested_stages = 0u32;
+    let mut requested_splits = 0u32;
+
+    let req_u32 = |v: &AttrVal| -> Option<u32> {
+        let AttrVal::I64(x) = v else { return None };
+        u32::try_from(*x).ok()
+    };
+    for (k, v) in attrs {
+        match k.as_str() {
+            "prologue_a" | "prologue_b" | "prologue_a_packing" | "prologue_b_packing"
+            | "input_dtype" => return None,
+            "hook" => {
+                let AttrVal::Str(s) = v else { return None };
+                epilogue_hook = Some(HookProgram::parse(s).ok()?);
+            }
+            "epilogue" => {
+                let AttrVal::Str(s) = v else { return None };
+                epilogue = GemmEpilogue::from_str_name(s).ok()?;
+            }
+            "output_dtype" => {
+                let AttrVal::Str(s) = v else { return None };
+                explicit_output_dtype = Some(GemmOutputDType::from_str_name(s).ok()?);
+            }
+            "scale_mode" => {
+                let AttrVal::Str(s) = v else { return None };
+                scale_mode = GemmScaleMode::from_str_name(s).ok()?;
+            }
+            "gather_mode" => {
+                let AttrVal::Str(s) = v else { return None };
+                gather_mode = GemmGatherMode::from_str_name(s).ok()?;
+            }
+            "has_a_tensor_scale" => {
+                let AttrVal::Bool(b) = v else { return None };
+                epilogue_scales.has_a_tensor_scale = *b;
+            }
+            "has_b_tensor_scale" => {
+                let AttrVal::Bool(b) = v else { return None };
+                epilogue_scales.has_b_tensor_scale = *b;
+            }
+            "has_b_column_scales" => {
+                let AttrVal::Bool(b) = v else { return None };
+                epilogue_scales.has_b_column_scales = *b;
+            }
+            "has_out_tensor_scale_buf" => {
+                if *v != AttrVal::Bool(false) {
+                    return None;
+                }
+            }
+            "accumulate" => {
+                let AttrVal::Bool(b) = v else { return None };
+                accumulate = *b;
+            }
+            "tiled_scales" => {
+                let AttrVal::Bool(b) = v else { return None };
+                tiled_scales = *b;
+            }
+            "persistent" => {
+                let AttrVal::Bool(b) = v else { return None };
+                persistent = *b;
+            }
+            "uses_pdl" => {
+                let AttrVal::Bool(b) = v else { return None };
+                uses_pdl = *b;
+            }
+            "uses_clc" => {
+                let AttrVal::Bool(b) = v else { return None };
+                uses_clc = *b;
+            }
+            "accurate" => {
+                let AttrVal::Bool(b) = v else { return None };
+                accurate = *b;
+            }
+            "requested_tile_m" => requested_tile_m = req_u32(v)?,
+            "requested_tile_n" => requested_tile_n = req_u32(v)?,
+            "requested_tile_k" => requested_tile_k = req_u32(v)?,
+            "requested_stages" => requested_stages = req_u32(v)?,
+            "requested_splits" => requested_splits = req_u32(v)?,
+            "b_layout" => {
+                if *v != AttrVal::Str("nk".to_owned()) {
+                    return None;
+                }
+            }
+            "b_parts" => {
+                if *v != AttrVal::I64(1) {
+                    return None;
+                }
+            }
+            "first" | "scatter" | "round_pre_act" => {
+                if *v != AttrVal::Bool(false) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if matches!(
+        scale_mode,
+        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+    ) {
+        return None;
+    }
+    let a_sh = graph.value_shape(node.operands[0]);
+    let b_sh = graph.value_shape(node.operands[1]);
+    let off_sh = graph.value_shape(node.operands[2]);
+    if a_sh.rank() != 2 || b_sh.rank() != 2 || off_sh.rank() != 1 || off_sh.dims[0] < 2 {
+        return None;
+    }
+    let m_raw = if matches!(
+        gather_mode,
+        GemmGatherMode::GatheredRows | GemmGatherMode::GatheredBoth
+    ) {
+        let tbl = graph.value_shape(*node.operands.get(3)?);
+        if tbl.rank() != 1 {
+            return None;
+        }
+        tbl.dims[0]
+    } else {
+        a_sh.dims[0]
+    };
+    let m = u32::try_from(m_raw).ok().filter(|&x| x > 0)?;
+    let n = u32::try_from(a_sh.dims[1]).ok().filter(|&x| x > 0)?;
+    let k = u32::try_from(b_sh.dims[1]).ok().filter(|&x| x > 0)?;
+    let groups = u32::try_from(off_sh.dims[0] - 1).ok().filter(|&x| x > 0)?;
+    let output_dtype = match explicit_output_dtype {
+        Some(dt) => dt,
+        None => match graph.value_shape(node.results[0]).dtype {
+            Dtype::Bf16 => GemmOutputDType::Bf16,
+            Dtype::F16 => GemmOutputDType::F16,
+            Dtype::F32 => GemmOutputDType::F32,
+            _ => return None,
+        },
+    };
+    if tiled_scales && !output_dtype.is_block_quant() {
+        return None;
+    }
+    let (cons_rows, cons_cols) = if is_a {
+        (a_sh.dims[0], a_sh.dims[1])
+    } else {
+        (b_sh.dims[0], b_sh.dims[1])
+    };
+    Some(GroupedTgmmConsumer {
+        is_a,
+        attrs: attrs.to_vec(),
+        epilogue_hook,
+        epilogue,
+        output_dtype,
+        scale_mode,
+        gather_mode,
+        epilogue_scales,
+        accumulate,
+        tiled_scales,
+        persistent,
+        uses_pdl,
+        uses_clc,
+        accurate,
+        requested_tile_m,
+        requested_tile_n,
+        requested_tile_k,
+        requested_stages,
+        requested_splits,
+        m,
+        n,
+        k,
+        groups,
+        cons_rows,
+        cons_cols,
+    })
+}
+
+fn match_gated_read(
     graph: &Graph,
     node_id: NodeId,
     attrs: &[(String, AttrVal)],
     consumed_val: ValueId,
 ) -> Option<ConsumerKind> {
     let node = graph.node(node_id);
-    if node.operands.len() != 2 || node.results.len() != 1 || node.operands[1] != consumed_val {
+    if node.operands.len() < 2 || node.results.is_empty() || node.operands[1] != consumed_val {
         return None;
     }
     let mut ways = 0u32;
     let mut backward = false;
     let mut run_cols = 0u32;
+    let mut has_other = false;
+    let mut hook_text: Option<&str> = None;
+    let mut hook_outs_text: Option<&str> = None;
     let mut accurate = false;
     let mut uses_pdl = false;
     let mut threads_per_block = 0u32;
@@ -766,9 +1190,8 @@ fn match_forward_gated_read(
                 run_cols = u32::try_from(*x).ok()?;
             }
             "has_other" => {
-                if *v != AttrVal::Bool(false) {
-                    return None;
-                }
+                let AttrVal::Bool(b) = v else { return None };
+                has_other = *b;
             }
             "accurate" => {
                 let AttrVal::Bool(b) = v else { return None };
@@ -786,22 +1209,47 @@ fn match_forward_gated_read(
                 let AttrVal::I64(x) = v else { return None };
                 row_width_hint = u32::try_from(*x).ok()?;
             }
-            "streams_prologue" | "hook" | "hook_outs" => return None,
+            "hook" => {
+                let AttrVal::Str(s) = v else { return None };
+                hook_text = Some(s.as_str());
+            }
+            "hook_outs" => {
+                let AttrVal::Str(s) = v else { return None };
+                hook_outs_text = Some(s.as_str());
+            }
+            "streams_prologue" => return None,
             _ => return None,
         }
     }
-    if backward || ways == 0 {
+    if ways == 0 {
         return None;
     }
-    let up_val = node.operands[0];
-    let out_val = node.results[0];
-    let up_shape = graph.value_shape(up_val);
-    let out_shape = graph.value_shape(out_val);
-    if up_shape.rank() < 2 || out_shape.rank() < 2 {
+    let cotangent = match (hook_text, hook_outs_text) {
+        (None, None) => None,
+        (Some(text), Some(outs_str)) if backward => {
+            let prog = HookProgram::parse(text).ok()?;
+            let outs = CollapsedHookOut::parse_list(outs_str, &prog, ways).ok()?;
+            Some((prog, outs))
+        }
+        _ => return None,
+    };
+    if !backward && (has_other || node.operands.len() != 2 || node.results.len() != 1) {
         return None;
     }
-    let cols = *out_shape.dims.last()?;
-    let rows = out_shape.dims[..out_shape.rank() - 1]
+    if backward && node.operands.len() < 3 + usize::from(has_other) {
+        return None;
+    }
+    let up_shape = graph.value_shape(node.operands[0]);
+    let ref_shape = if backward {
+        graph.value_shape(node.operands[2])
+    } else {
+        graph.value_shape(node.results[0])
+    };
+    if up_shape.rank() < 2 || ref_shape.rank() < 2 {
+        return None;
+    }
+    let cols = *ref_shape.dims.last()?;
+    let rows = ref_shape.dims[..ref_shape.rank() - 1]
         .iter()
         .try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
     let wcols = cols.checked_mul(u64::from(ways))?;
@@ -809,10 +1257,12 @@ fn match_forward_gated_read(
         return None;
     }
     Some(ConsumerKind::GatedRead {
-        up_val,
-        out_val,
+        attrs: attrs.to_vec(),
         ways,
+        backward,
         run_cols,
+        has_other,
+        cotangent,
         accurate,
         uses_pdl,
         threads_per_block,
@@ -934,13 +1384,15 @@ fn build_norm_prologue_hook(
 }
 
 /// Quotes the unclamped CM02 time delta of replacing `rime.row_norm_fwd(Plain)` with
-/// `StatsOnly` + `emit_msq = true` (subtracting the extra `[rows]` FP32 `msq` write).
+/// `StatsOnly` + `emit_msq = true` (subtracting the extra `[rows]` FP32 `msq` write) and
+/// returns the `threads_per_block` to emit on the `StatsOnly` producer so its CTA-per-row
+/// reduction tree stays bit-identical to `Plain`.
 fn estimate_row_norm_split_saved_seconds(
     graph: &Graph,
     norm: &SplittableRowNorm,
     target: NvidiaTargetFacts,
     options: &RewriteOptions,
-) -> Option<f64> {
+) -> Option<(f64, u32)> {
     let bw = crate::dram_bytes_per_sec(target);
     let rows = u32::try_from(norm.norm_rows).ok()?;
     let cols = u32::try_from(norm.norm_cols).ok()?;
@@ -974,16 +1426,6 @@ fn estimate_row_norm_split_saved_seconds(
         threads_per_block: norm.threads_per_block,
         row_width_hint: hint,
     };
-    let stats_spec = RowNormSpec {
-        epilogue: RowNormEpilogue::StatsOnly,
-        has_weight: false,
-        weight_offset: false,
-        after_cast: false,
-        inverse_rounded: false,
-        weight_first: false,
-        weight_period: 1,
-        ..plain_spec
-    };
     let out_dt = graph.value_shape(norm.val_y).dtype.to_row_io_dtype().filter(|&d| d != io_dtype);
     let w_dt = norm
         .weight_val
@@ -1003,20 +1445,52 @@ fn estimate_row_norm_split_saved_seconds(
         branch_dtype: br_dt,
         ..Default::default()
     };
-    let plain_s = row_plan_seconds(
-        RowPriceSpec::RowNorm { spec: plain_spec, backward: false, fixed_ctas: None, opts: plain_opts },
-        rows,
-        cols,
-        &target,
-    )
-    .ok()?;
-    let stats_s = row_plan_seconds(
-        RowPriceSpec::RowNorm { spec: stats_spec, backward: false, fixed_ctas: None, opts: stats_opts },
-        rows,
-        cols,
-        &target,
-    )
-    .ok()?;
+    // On warp-per-row (`row_bytes <= 512`), every warp independently reduces one 32-lane row, so
+    // `StatsOnly` can pick its own optimal warps-per-CTA without changing any row's reduction
+    // order. On CTA-per-row, pin `StatsOnly` to `Plain`'s chosen thread count so `vstride_bytes`
+    // and warp reduction tree produce bit-exact `msq`.
+    let plain_price = RowPriceSpec::RowNorm {
+        spec: plain_spec,
+        backward: false,
+        fixed_ctas: None,
+        opts: plain_opts,
+    };
+    let plain_chosen = if norm.threads_per_block > 0 {
+        plain_price
+    } else {
+        cheapest_row_spec(plain_price, rows, cols, &target).ok()?
+    };
+    let stats_threads_per_block = if norm.threads_per_block > 0 {
+        norm.threads_per_block
+    } else if row_norm_fwd_warp_per_row(plain_spec, plain_opts) {
+        0
+    } else {
+        plain_chosen.requested_threads()
+    };
+    let stats_spec = RowNormSpec {
+        epilogue: RowNormEpilogue::StatsOnly,
+        has_weight: false,
+        weight_offset: false,
+        after_cast: false,
+        inverse_rounded: false,
+        weight_first: false,
+        weight_period: 1,
+        threads_per_block: stats_threads_per_block,
+        ..plain_spec
+    };
+    let stats_price = RowPriceSpec::RowNorm {
+        spec: stats_spec,
+        backward: false,
+        fixed_ctas: None,
+        opts: stats_opts,
+    };
+    let stats_chosen = if stats_threads_per_block > 0 {
+        stats_price
+    } else {
+        cheapest_row_spec(stats_price, rows, cols, &target).ok()?
+    };
+    let plain_s = row_plan_seconds(plain_chosen, rows, cols, &target).ok()?;
+    let stats_s = row_plan_seconds(stats_chosen, rows, cols, &target).ok()?;
     let extra_msq_write_s = (norm.norm_rows as f64 * 4.0) / bw;
-    Some(plain_s - stats_s - extra_msq_write_s)
+    Some((plain_s - stats_s - extra_msq_write_s, stats_threads_per_block))
 }
