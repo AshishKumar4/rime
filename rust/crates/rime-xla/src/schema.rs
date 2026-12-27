@@ -571,6 +571,7 @@ const ATTENTION_PREFILL_ATTRS: &[AttrSpec] = attention_attrs!(
     opt_bool("uses_cta_group_2", false),
     opt_u32("gqa_ratio", 0),
     opt_str_none("swizzle", SWIZZLE_NAMES),
+    opt_str_none("output_dtype", &["f32", "bf16", "f16"]),
 );
 
 /// The attributes of a decode on the prefill forward (`stage4_families::decode_on_forward`) or the vector kernels: the
