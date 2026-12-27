@@ -3528,7 +3528,7 @@ fn a_split_norm_binds_the_saved_statistic_without_a_matrix() {
 
     // Execute both portable definitions, including the saved msq and
     // the rounding before multiplication by a nonuniform fp32 scale.
-    let original = weighted_projection(64, 128, 128, false);
+    let original = weighted_projection(128, 128, 128, false);
     let mut projected = crate::flat::flat(&original).unwrap();
     crate::fusion::recognize(&mut projected, &device, false).unwrap();
     let ops = &projected.body_of(projected.main).nodes;

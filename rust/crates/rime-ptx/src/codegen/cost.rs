@@ -170,7 +170,7 @@ fn tgmm_handoff(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaF
 /// that ends the step, and its copy. Hopper warp-specialized, Blackwell 3-role `tcgen05` TMA, and
 /// `mma.sync` ring loops overlap copies across the multi-stage ring; only serial fallback loops wait
 /// on each step's copy in series.
-fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFamily, reads: GemmReads) -> Chain {
+fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFamily, reads: GemmReads) -> Option<Chain> {
     let k_steps = gemm_cta_k_steps(req, plan);
     let steps = f64::from(k_steps);
     let columns = steps * f64::from(plan.tile_n);
@@ -222,9 +222,27 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
             // Cooperative `128×N` issues `warpgroups` `m64nN` WGMMAs per K-step; ping-pong
             // (`plan.pingpong`) runs 1 consumer warpgroup per `64×N` tile while the peer drains.
             let wgs_per_tile = f64::from(if plan.pingpong { 1 } else { plan.warpgroups.max(1) });
+            // WsRing::settle_staged waits for a raw slot, acquires
+            // the copied bytes and releases the converted tile with
+            // a second proxy fence before WGMMA may read it.
+            let settles = stages_rows(*req, family) && !(plan.uses_tma && plan.b_uses_tma);
+            let mut fenced = 0.0;
+            if settles {
+                for (tma, raw, rows) in [(plan.uses_tma, reads.a, a_rows), (plan.b_uses_tma, reads.b, plan.tile_n)] {
+                    if !tma {
+                        let row = raw.unwrap_or(RawOperand::Elements(req.dtype));
+                        let stored = f64::from(row.row_bytes(plan.tile_k)?);
+                        let placed = f64::from(req.dtype.checked_tile_bytes(plan.tile_k)?);
+                        fenced += steps * f64::from(rows) * (stored + placed);
+                    }
+                }
+            }
             Chain {
                 products: steps * wgs_per_tile,
                 columns: columns * wgs_per_tile,
+                fences: if settles { 2.0 * steps } else { 0.0 },
+                fence_bytes: fenced,
+                barriers: if settles { steps } else { 0.0 },
                 stores: ep_stores,
                 store_bytes: ep_store_bytes,
                 ..Chain::default()
@@ -239,17 +257,17 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
     // A ring has no more loads in flight than the K-walk makes (`attention_work_with_grid`),
     // and with one stage waits for each step in turn.
     let effective_stages = plan.stages.min(k_steps);
-    match NonZeroU32::new(effective_stages) {
+    Some(match NonZeroU32::new(effective_stages) {
         Some(stages) if stages.get() > 1 => {
             Chain { copies: steps, copy_bytes: staged, stages, ..waited }
         }
         _ => Chain {
             whole_copies: steps,
             whole_copy_bytes: staged,
-            barriers: steps + if handoff { steps } else { 0.0 },
+            barriers: waited.barriers + steps + if handoff { steps } else { 0.0 },
             ..waited
         },
-    }
+    })
 }
 
 /// Operand read-hook programs (explicitly operand A/B staging only; epilogue hooks do not enter
@@ -978,7 +996,7 @@ fn gemm_work(
             _ => {}
         }
     }
-    let main_chain = gemm_chain(req, plan, family, reads);
+    let main_chain = gemm_chain(req, plan, family, reads)?;
     let mut chains = vec![main_chain];
     if main_chain.copies > 0.0 && tgmm_handoff(req, plan, family, reads) {
         // The zeroing warp and the consumer overlap. Price their
@@ -5538,7 +5556,7 @@ mod tests {
             "non-TMA plan must preserve physical A tile_m rows"
         );
         let work = gemm_work(&req, &plan, &sm86, GemmReads::NONE, OperandReadHooks::NONE, false, [1, 1]).unwrap();
-        let chain = gemm_chain(&req, &plan, sm86.family, GemmReads::NONE);
+        let chain = gemm_chain(&req, &plan, sm86.family, GemmReads::NONE).unwrap();
         let tiles_m = f64::from(req.m.div_ceil(plan.tile_m));
         let tiles_n = f64::from(req.n.div_ceil(plan.tile_n));
         let steps = tiles_m * tiles_n * f64::from(req.k / plan.tile_k);
@@ -5579,7 +5597,7 @@ mod tests {
         let split_plan = derive_gemm_plan(split_req, b200).unwrap();
         assert_eq!(split_plan.splits, 4);
         assert!(split_plan.stages > 1);
-        let split_chain = gemm_chain(&split_req, &split_plan, b200.family, GemmReads::NONE);
+        let split_chain = gemm_chain(&split_req, &split_plan, b200.family, GemmReads::NONE).unwrap();
         assert_eq!(split_chain.products, 1.0);
         assert_eq!(split_chain.copies, 0.0);
         assert_eq!(split_chain.whole_copies, 1.0);
