@@ -335,13 +335,9 @@ pub fn next_tmem_pow2(cols: u32) -> Result<u32, GemmPlanError> {
     }
 }
 
-/// Derives Blackwell `tcgen05` double-buffered TMEM turns `(turns, alloc_tmem_columns)` with
-/// explicit `scale_cols` reserved once beside the accumulator turns (`turns * tile_n + scale_cols <= alloc`).
-pub fn derive_blackwell_tmem_turns_with_scales(
-    tile_n: u32,
-    scale_cols: u32,
-    max_tmem_cols: u32,
-) -> Result<(u32, u32), GemmPlanError> {
+/// Single-turn Blackwell TMEM column count for `tile_n` accumulator columns plus `scale_cols`
+/// shared scale-factor columns (`next_tmem_pow2(tile_n + scale_cols)`, always `>= 32`).
+pub fn single_turn_tmem_cols(tile_n: u32, scale_cols: u32) -> Result<u32, GemmPlanError> {
     if tile_n == 0 || tile_n > 256 || !tile_n.is_multiple_of(8) {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
@@ -349,7 +345,18 @@ pub fn derive_blackwell_tmem_turns_with_scales(
         Some(v) => v,
         None => return Err(GemmPlanError::TmemBudgetExceeded),
     };
-    let single = next_tmem_pow2(raw)?;
+    next_tmem_pow2(raw)
+}
+
+/// Derives Blackwell `tcgen05` double-buffered TMEM turns `(turns, alloc_tmem_columns)` with
+/// explicit `scale_cols` reserved once beside the accumulator turns (`turns * tile_n + scale_cols <= alloc`).
+#[allow(clippy::question_mark)]
+pub fn derive_blackwell_tmem_turns_with_scales(
+    tile_n: u32,
+    scale_cols: u32,
+    max_tmem_cols: u32,
+) -> Result<(u32, u32), GemmPlanError> {
+    let single = single_turn_tmem_cols(tile_n, scale_cols)?;
     if single > max_tmem_cols {
         return Err(GemmPlanError::TmemBudgetExceeded);
     }
@@ -2522,16 +2529,6 @@ fn gemm_threads(
     Ok(threads)
 }
 
-/// Single-turn Blackwell TMEM column count derived from a `(turns, columns)` allocation while
-/// preserving the hardware 32-column minimum (`tcgen05.alloc` requires `>= 32` columns).
-pub const fn single_turn_tmem_cols(turns: u32, columns: u32) -> u32 {
-    if columns > 32 && turns > 0 {
-        columns / turns
-    } else {
-        columns
-    }
-}
-
 /// Accumulators a block takes turns with, and the TMEM columns of all of them with their scales.
 #[allow(clippy::question_mark)]
 fn gemm_tmem(
@@ -2546,13 +2543,15 @@ fn gemm_tmem(
         return Ok((1, 0));
     }
     let scale_columns = block_scale_tmem_cols(req, tile_n, tile_k);
-    let (turns, columns) =
-        derive_blackwell_tmem_turns_with_scales(tile_n, scale_columns, facts.max_tmem_columns)?;
     // A block that runs at most one tile, all steps of it scaled alike, has nothing to take turns with.
     if takes_turns {
-        Ok((turns, columns))
+        derive_blackwell_tmem_turns_with_scales(tile_n, scale_columns, facts.max_tmem_columns)
     } else {
-        Ok((1, single_turn_tmem_cols(turns, columns)))
+        let single = single_turn_tmem_cols(tile_n, scale_columns)?;
+        if single > facts.max_tmem_columns {
+            return Err(GemmPlanError::TmemBudgetExceeded);
+        }
+        Ok((1, single))
     }
 }
 

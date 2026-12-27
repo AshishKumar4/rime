@@ -1669,7 +1669,7 @@ pub fn plan_linear_ce_fwd_with_facts(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    let plan = one_tile(derive_gemm_plan(spec.req, facts)?);
+    let plan = one_tile(spec.req, derive_gemm_plan(spec.req, facts)?);
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let exec_family = plan.exec_family();

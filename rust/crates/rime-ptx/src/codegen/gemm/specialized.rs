@@ -977,7 +977,7 @@ pub fn plan_syrk_with_facts(
         requested_stages: 0,
         requested_splits: 0,
     };
-    let mut plan = one_tile(derive_gemm_plan(req, facts)?);
+    let mut plan = one_tile(req, derive_gemm_plan(req, facts)?);
     // SYRK uses scalar global stores rather than Hopper's dense TMA output staging buffer.
     plan.smem_bytes = plan.stage_stride_bytes * plan.stages + gemm_stage_trailer_bytes(plan.stages);
     plan.threads_per_block = specialized_threads_per_block(&plan);
@@ -2032,7 +2032,7 @@ pub fn plan_batched_gemm_with_facts(
         requested_stages: 0,
         requested_splits: 0,
     };
-    let mut plan = one_tile(derive_gemm_plan(req, facts)?);
+    let mut plan = one_tile(req, derive_gemm_plan(req, facts)?);
     // Batched GEMM uses scalar global stores rather than Hopper's dense TMA output staging buffer.
     plan.smem_bytes = plan.stage_stride_bytes * plan.stages + gemm_stage_trailer_bytes(plan.stages);
     plan.threads_per_block = specialized_threads_per_block(&plan);

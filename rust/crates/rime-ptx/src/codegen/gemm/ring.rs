@@ -1085,28 +1085,31 @@ fn emit_blackwell_smem_coalesced_stores(
             body.push("shl.b32 %r_tcol, %r_lr, 5;".into());
             body.push("add.u32 %r_tcol, %r_tcol, %r_tmp;".into());
             body.push("add.u32 %r_tcol, %r_tcol, %r_sbase;".into());
+            let ptr_reg = if dense_split_k { "%rd_red_ptr" } else { "%rd_ep_ptr" };
             body.push(format!("mul.wide.u32 %rd_ep_off, %r_c1, {ldo_reg};"));
-            body.push("cvt.u64.u32 %rd_ep_ptr, %r_dst;".into());
-            body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+            body.push(format!("cvt.u64.u32 {ptr_reg}, %r_dst;"));
+            body.push(format!("add.u64 %rd_ep_off, %rd_ep_off, {ptr_reg};"));
             if elem_bytes == 4 {
                 body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
             } else {
                 body.push("shl.b64 %rd_ep_off, %rd_ep_off, 1;".into());
             }
-            body.push(format!("add.u64 %rd_ep_ptr, {out_ptr}, %rd_ep_off;"));
+            body.push(format!("add.u64 {ptr_reg}, {out_ptr}, %rd_ep_off;"));
             body.push("shl.b32 %r_tmp, %r_off, 4;".into());
             body.push("cvt.u64.u32 %rd_ep_off, %r_tmp;".into());
-            body.push("add.u64 %rd_ep_ptr, %rd_ep_ptr, %rd_ep_off;".into());
+            body.push(format!("add.u64 {ptr_reg}, {ptr_reg}, %rd_ep_off;"));
             if dense_split_k {
-                body.push("cvt.u32.u64 %r_tmp, %rd_ep_ptr;".into());
+                body.push(format!("cvt.u32.u64 %r_tmp, {ptr_reg};"));
                 body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
                 body.push("setp.eq.u32 %p_col_ok, %r_tmp, 0;".into());
                 body.push(format!("@!%p_col_ok bra L_BWS_SK_{tag}_{sub}_{g};"));
                 body.push("ld.shared.v4.f32 {%f_qenc, %f_qheld, %f_qheld6, %f_qsc}, [%r_tcol];".into());
-                body.push("red.global.add.v4.f32 [%rd_ep_ptr], {%f_qenc, %f_qheld, %f_qheld6, %f_qsc};".into());
+                body.push(format!(
+                    "red.global.add.v4.f32 [{ptr_reg}], {{%f_qenc, %f_qheld, %f_qheld6, %f_qsc}};"
+                ));
             } else {
                 body.push("ld.shared.v4.b32 {%r_pk0, %r_pk1, %r_pk2, %r_pk3}, [%r_tcol];".into());
-                body.push("st.global.v4.b32 [%rd_ep_ptr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
+                body.push(format!("st.global.v4.b32 [{ptr_reg}], {{%r_pk0, %r_pk1, %r_pk2, %r_pk3}};"));
             }
             body.push(format!("L_BWS_SK_{tag}_{sub}_{g}:"));
         }
