@@ -900,9 +900,9 @@ fn emit_hopper_smem_coalesced_subtile_stores(
         body.push(format!("cvt.u32.u64 {al_reg}, {ptr_reg};"));
         body.push(format!("and.b32 {al_reg}, {al_reg}, 15;"));
         body.push(format!("setp.eq.u32 %p_ev_vec, {al_reg}, 0;"));
-        body.push(format!("add.u32 %r_gcol, %r_ep_col, {elems_per_chunk};"));
-        body.push(format!("setp.le.u32 %p_v, %r_gcol, {ldo_reg};"));
-        body.push("and.pred %p_ev_vec, %p_ev_vec, %p_v;".into());
+        body.push(format!("sub.u32 %r_gcol, {ldo_reg}, %r_ep_col;"));
+        body.push(format!("setp.ge.u32 %p_v, %r_gcol, {elems_per_chunk};"));
+        body.push(format!("@!%p_v bra L_{tag}SC_{subtile}_{iter};"));
         body.push(format!("@!%p_ev_vec bra L_{tag}SC_{subtile}_{iter};"));
         if reduce_f32 {
             body.push("ld.shared.v4.f32 {%f_ep0, %f_ep1, %f_ep2, %f_ep3}, [%r_stm_a];".into());
@@ -6183,20 +6183,30 @@ fn plan_grouped_tgmm_internal(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    let (plan, _) = derive_gemm_plan_for_layout(spec.req, facts, (false, 1), hooks.reads())?;
-    let req = spec.req;
+    let admit_tgmm = |plan: &GemmLaunchPlan, _: Option<SwizzleMode>| -> Result<(), GemmPlanError> {
+        let loads = TgmmLoads::planned(spec.req, *plan, hooks.reads());
+        // Block-scaled codes lie transposed (`[N, M]`, `[K, M]`), their rows the products' columns: no table gathers them.
+        if is_block_scaled_in
+            && (!matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                || loads != TgmmLoads::KMajor
+                || tgmm_gathers(spec.req.gather_mode) != [false, false])
+        {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
+        legalize_gemm_isa_request(spec.target_sm, spec.req, *plan, plan.family, facts)?;
+        Ok(())
+    };
+    let (req, plan, _) = crate::codegen::cost::cheapest_gemm_request_for_layout(
+        spec.req,
+        &facts,
+        (false, 1),
+        hooks.reads(),
+        admit_tgmm,
+    )?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let gathers = tgmm_gathers(req.gather_mode);
     let splits = plan.splits.max(1);
     let loads = TgmmLoads::planned(req, plan, hooks.reads());
-    // Block-scaled codes lie transposed (`[N, M]`, `[K, M]`), their rows the products' columns: no table gathers them.
-    if is_block_scaled_in
-        && (!matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-            || loads != TgmmLoads::KMajor
-            || gathers != [false, false])
-    {
-        return Err(GemmPlanError::TileUnsupportedOnFamily.into());
-    }
 
     let isa_plan =
         legalize_gemm_isa_request(spec.target_sm, req, plan, plan.family, facts)?;

@@ -199,10 +199,10 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
             TgmmLoads::MnMajor { a, b } => {
                 let a_sync = !a.tma
                     && (reads.a.is_some()
-                        || !crate::codegen::gemm::plan::gemm_row_stride_tma_aligned(req.dtype, req.n));
+                        || crate::codegen::gemm::grouped::mn_row_byte_align(req.dtype, req.n) < 4);
                 let b_sync = !b.tma
                     && (reads.b.is_some()
-                        || !crate::codegen::gemm::plan::gemm_row_stride_tma_aligned(req.dtype, req.k));
+                        || crate::codegen::gemm::grouped::mn_row_byte_align(req.dtype, req.k) < 4);
                 if a_sync || b_sync { steps } else { 0.0 }
             }
             TgmmLoads::KMajor | TgmmLoads::Transposed => 0.0,
