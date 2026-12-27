@@ -851,12 +851,40 @@ impl Placer<'_> {
     /// that takes less memory where nothing does; and their plan.
     fn held(
         &mut self,
-        mut steps: Vec<Step>,
+        steps: Vec<Step>,
         most: Option<u64>,
     ) -> Result<(Vec<Step>, Schedule), Error> {
         let speeds = Speeds::of(self.device, &self.program.links);
+        let (mut steps, mut schedule) = self.prefetched(steps, most, &speeds)?;
+        let Some(budget) = most else { return Ok((steps, schedule)) };
+        let mut bytes = footprint(&self.tensors, &self.memory, schedule.workspace()?);
+        // The live profile proposes cuts. Only a strict reduction in the
+        // checked physical allocations, including loop frames on every
+        // rank and communication storage, can replace the incumbent.
+        while bytes > budget {
+            let start = self.tensors.len();
+            let mut next = steps.clone();
+            if !ahead::release(&mut next, &mut self.tensors, &mut self.memory, &speeds, bytes - budget)? { break; }
+            let plan = self.plan(&next)?;
+            let required = footprint(&self.tensors, &self.memory, plan.workspace()?);
+            if required >= bytes {
+                self.tensors.truncate(start);
+                self.memory.truncate(start);
+                break;
+            }
+            (steps, schedule, bytes) = (next, plan, required);
+        }
+        Ok((steps, schedule))
+    }
+
+    fn prefetched(
+        &mut self,
+        mut steps: Vec<Step>,
+        most: Option<u64>,
+        speeds: &Speeds,
+    ) -> Result<(Vec<Step>, Schedule), Error> {
         let first = steps.clone();
-        ahead::share(&mut steps, None, &mut self.tensors, &mut self.memory, &speeds);
+        ahead::share(&mut steps, None, &mut self.tensors, &mut self.memory, speeds);
         let schedule = self.plan(&steps)?;
         let workspace = schedule.workspace()?;
         let Some(most) = most.filter(|most| footprint(&self.tensors, &self.memory, workspace) > *most) else {
@@ -864,7 +892,7 @@ impl Placer<'_> {
         };
         // Made again, what would be held the longest first, as little as fits: the least that does is the most of `cuts`
         // whose plan fits, where it takes the more memory the less is made again.
-        let made = ahead::made(&first, &self.tensors, &self.memory, &speeds);
+        let made = ahead::made(&first, &self.tensors, &self.memory, speeds);
         let cuts = ahead::cuts(&made);
         let known = self.tensors.len();
         let remade = |placer: &mut Self, least: f64| -> Result<Option<Remade>, Error> {
@@ -874,7 +902,7 @@ impl Placer<'_> {
             if !ahead::remake(&mut again, &mut placer.tensors, &mut placer.memory, &made, least) {
                 return Ok(None);
             }
-            ahead::share(&mut again, None, &mut placer.tensors, &mut placer.memory, &speeds);
+            ahead::share(&mut again, None, &mut placer.tensors, &mut placer.memory, speeds);
             let schedule = placer.plan(&again)?;
             let workspace = schedule.workspace()?;
             let bytes = footprint(&placer.tensors, &placer.memory, workspace);

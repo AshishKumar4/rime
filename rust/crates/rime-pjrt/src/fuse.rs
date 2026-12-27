@@ -1231,6 +1231,17 @@ impl Pass<'_, '_> {
     }
 
     fn node(&mut self, node: &Node) {
+        // A two-lane view of complex storage has twice the element
+        // count. Bind it at its original address before index fusion.
+        if let (Op::Reshape, [source], [result]) = (&node.op, &node.operands[..], &node.results[..])
+            && (self.shape(*source).element == Element::C128 || self.shape(*result).element == Element::C128
+                || self.shape(*source).element != self.shape(*result).element)
+        {
+            self.fuser.views.same.insert(*result, *source);
+            self.needed.insert(*source);
+            self.read_elsewhere.insert(*source);
+            return;
+        }
         if !self.fuser.fits(node) {
             self.fuser.refused.insert(crate::frames::name_of(self.fuser.program, node));
             return;

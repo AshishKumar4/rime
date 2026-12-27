@@ -36,6 +36,13 @@ pub enum Kind {
 }
 
 impl Exchange {
+    /// No bytes move and no result changes hands in a one-rank group.
+    /// A permutation may still fill zeros, and a scatter can reorder rows.
+    pub(crate) fn identity(&self) -> bool {
+        !matches!(self.kind, Kind::Permute(_) | Kind::RaggedAllToAll)
+            && self.groups.iter().all(|group| group.len() == 1)
+    }
+
     /// The group that `device` is in.
     pub fn group(&self, device: u32) -> &[u32] {
         self.groups.iter().find(|group| group.contains(&device)).map_or(&[], |group| group)
@@ -244,6 +251,7 @@ pub(crate) const fn reduced_as(element: Element, by: Binary) -> Option<(Element,
                 _ => None,
             };
         }
+        Element::C64 | Element::C128 if matches!(by, Binary::Add) => element,
         Element::U8
         | Element::S32
         | Element::U32

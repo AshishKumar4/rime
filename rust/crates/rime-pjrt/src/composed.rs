@@ -649,11 +649,7 @@ impl Maker<'_> {
             let tail = self.slice(found, rank - 1, (1, n - half + 1));
             let Shape { dims, .. } = self.shape(tail);
             let tail = self.op(Op::Reverse { dims: vec![rank - 1] }, &[tail], complex, &dims);
-            let part = complex.part();
-            let real = self.op(Op::Unary(Unary::Real), &[tail], part, &dims);
-            let imaginary = self.op(Op::Unary(Unary::Imag), &[tail], part, &dims);
-            let imaginary = self.unary(Unary::Negate, imaginary);
-            let conjugate = self.op(Op::Binary(Binary::Complex), &[real, imaginary], complex, &dims);
+            let conjugate = self.conjugate(tail);
             found = self.concatenate(&[found, conjugate], rank - 1);
         }
         found = self.transform(found, last, inverse);
@@ -775,15 +771,48 @@ impl Maker<'_> {
 // --- complex numbers on devices ---------------------------------------------------------------------
 
 impl Maker<'_> {
-    /// The real and the imaginary parts of complex numbers of 64 bits, which lie in that order.
+    /// Conjugation is the identity on real tensors.
+    pub(crate) fn conjugate(&mut self, value: Value) -> Value {
+        let Shape { element, dims } = self.shape(value);
+        if element.class() != Class::Complex { return value; }
+        let [real, imaginary] = [Unary::Real, Unary::Imag].map(|op| {
+            self.op(Op::Unary(op), &[value], element.part(), &dims)
+        });
+        let imaginary = self.unary(Unary::Negate, imaginary);
+        self.op(Op::Binary(Binary::Complex), &[real, imaginary], element, &dims)
+    }
+
+    /// The storage of a complex tensor, as adjacent real and imaginary components.
+    fn components(&mut self, value: Value) -> Value {
+        let Shape { element, mut dims } = self.shape(value);
+        dims.push(2);
+        self.op(Op::Reshape, &[value], element.part(), &dims)
+    }
+
     fn parts(&mut self, value: Value) -> [Value; 2] {
+        if self.values[value].element == Element::C128 {
+            let dims = self.shape(value).dims;
+            let pair = self.components(value);
+            return [0, 1].map(|i| {
+                let part = self.slice(pair, dims.len(), (i, i + 1));
+                self.reshape(part, &dims)
+            });
+        }
         let bits = self.bits(value, Element::U64);
         let [low, high] = self.halves(bits);
         [self.bits(low, Element::F32), self.bits(high, Element::F32)]
     }
 
-    /// Complex numbers of 64 bits of their parts.
+    /// Keep the single-word representation for C64. C128 is two F64
+    /// lanes, which a loop can move without a 128-bit arithmetic type.
     fn of_parts(&mut self, [real, imaginary]: [Value; 2]) -> Value {
+        if self.values[real].element == Element::F64 {
+            let dims = self.shape(real).dims;
+            let column = [&dims[..], &[1]].concat();
+            let columns = [real, imaginary].map(|component| self.reshape(component, &column));
+            let pair = self.concatenate(&columns, dims.len());
+            return self.op(Op::Reshape, &[pair], Element::C128, &dims);
+        }
         let halves = [self.bits(real, Element::U32), self.bits(imaginary, Element::U32)];
         let bits = self.whole(halves);
         self.bits(bits, Element::C64)
@@ -805,7 +834,7 @@ impl Maker<'_> {
         let found = self.binary(Binary::Multiply, most, root);
         // Of nothing it is nothing, and not nothing over nothing.
         let dims = self.values[most].dims.clone();
-        let zero = self.all(Element::F32, &dims, 0);
+        let zero = self.all(self.values[most].element, &dims, 0);
         let is_zero = self.compare(Compare::Eq, most, zero);
         self.select(is_zero, zero, found)
     }
@@ -820,15 +849,42 @@ impl Maker<'_> {
         self.bodies.len() - 1
     }
 
-    /// Whether `node`, which has complex numbers of 64 bits among what it reads or makes, is computed of their parts,
-    /// as a device that has no complex numbers does; then it is. What only moves them moves them as integers of 64 bits.
+    /// Compute complex operations in the real type of their components.
     fn complex(&mut self, node: &Node) -> bool {
-        let is_complex = |maker: &Self, value: &Value| maker.values[*value].element == Element::C64;
+        let is_complex = |maker: &Self, value: &Value| maker.values[*value].element.class() == Class::Complex;
         if !node.operands.iter().chain(&node.results).any(|value| is_complex(self, value)) {
             return false;
         }
-        let result = node.results[0];
+        // Componentwise sums have the same rank order as their real
+        // lanes. The extra minor dimension leaves all mesh axes intact.
+        if let Op::Exchange(what) = &node.op {
+            use crate::exchange::Kind;
+            let componentwise = matches!(what.kind, Kind::AllReduce(Binary::Add)
+                | Kind::ReduceScatter { by: Binary::Add, .. } | Kind::AllGather { .. }
+                | Kind::AllToAll { .. } | Kind::Permute(_));
+            if !componentwise { return false; }
+            let mut exchange = node.clone();
+            let mut made = Vec::new();
+            for (input, output) in exchange.operands.iter_mut().zip(&mut exchange.results) {
+                if !is_complex(self, input) { continue; }
+                *input = self.components(*input);
+                let Shape { element, mut dims } = self.shape(*output);
+                dims.push(2);
+                let pair = self.value(element.part(), &dims);
+                made.push((pair, *output));
+                *output = pair;
+            }
+            self.nodes.push(exchange);
+            for (pair, result) in made { self.becomes(pair, result); }
+            return true;
+        }
+        let [result] = node.results[..] else { return false };
+        let component = self.values[result].element.part();
         let made = match (&node.op, &node.operands[..]) {
+            (Op::Place(space), [value]) if self.values[*value].element == Element::C128 => {
+                let pair = self.components(*value);
+                self.like(Op::Place(*space), &[pair])
+            }
             (Op::Binary(op @ (Binary::Add | Binary::Subtract | Binary::Multiply | Binary::Divide)), [a, b]) => {
                 let ([a, c], [b, d]) = (self.parts(*a), self.parts(*b));
                 let parts = match op {
@@ -874,14 +930,17 @@ impl Maker<'_> {
                 self.of_parts([log, angle])
             }
             (Op::Convert, [value]) if is_complex(self, value) => {
-                let real = self.parts(*value)[0];
-                let element = self.values[result].element;
-                self.convert(real, element)
+                let [real, imag] = self.parts(*value);
+                let real = self.convert(real, component);
+                if is_complex(self, &result) {
+                    let imag = self.convert(imag, component);
+                    self.of_parts([real, imag])
+                } else { real }
             }
             (Op::Convert, [value]) => {
-                let real = self.convert(*value, Element::F32);
+                let real = self.convert(*value, component);
                 let dims = self.values[real].dims.clone();
-                let zero = self.all(Element::F32, &dims, 0);
+                let zero = self.all(component, &dims, 0);
                 self.of_parts([real, zero])
             }
             (Op::Compare(op @ (Compare::Eq | Compare::Ne)), [a, b]) => {
@@ -893,8 +952,22 @@ impl Maker<'_> {
                 let ([a, c], [b, d]) = (self.parts(*a), self.parts(*b));
                 let dims = self.values[result].dims.clone();
                 let [ab, cd, ad, cb] = [(a, b), (c, d), (a, d), (c, b)]
-                    .map(|(x, y)| self.op(Op::Dot(dot.clone()), &[x, y], Element::F32, &dims));
+                    .map(|(x, y)| self.op(Op::Dot(dot.clone()), &[x, y], component, &dims));
                 let parts = [self.binary(Binary::Subtract, ab, cd), self.binary(Binary::Add, ad, cb)];
+                self.of_parts(parts)
+            }
+            (op, operands) if self.values[result].element == Element::C128
+                && !matches!(op, Op::Reshape) && (op.is_move()
+                || matches!(op, Op::Select | Op::Concatenate { .. } | Op::DynamicUpdateSlice | Op::Gather(_) | Op::Pad { .. })) =>
+            {
+                let dims = self.shape(result).dims;
+                let pairs: Vec<_> = operands.iter().map(|&v| {
+                    if is_complex(self, &v) { self.parts(v) } else { [v, v] }
+                }).collect();
+                let parts = [0, 1].map(|part| {
+                    let args: Vec<_> = pairs.iter().map(|pair| pair[part]).collect();
+                    self.op(op.clone(), &args, component, &dims)
+                });
                 self.of_parts(parts)
             }
             _ => return false,
@@ -903,20 +976,21 @@ impl Maker<'_> {
         true
     }
 
-    /// Whether `node` sums complex numbers of 64 bits, and is then the sums of their parts. These come before all else
+    /// Whether `node` sums complex numbers, and is then the sums of their parts. These come before all else
     /// that is of their parts, while what a sum adds with is still one addition of them.
     fn complex_sums(&mut self, node: &Node) -> bool {
         let (Op::Reduce { dims, body }, [value, start], [result]) = (&node.op, &node.operands[..], &node.results[..]) else {
             return false;
         };
-        if self.values[*value].element != Element::C64 || !self.is_add(*body) {
+        if self.values[*value].element.class() != Class::Complex || !self.is_add(*body) {
             return false;
         }
         let (parts, starts) = (self.parts(*value), self.parts(*start));
         let shape = self.values[*result].dims.clone();
+        let component = self.values[*result].element.part();
         let sums = [0, 1].map(|nth| {
-            let adds = self.combiner(Element::F32, Binary::Add);
-            self.op(Op::Reduce { dims: dims.clone(), body: adds }, &[parts[nth], starts[nth]], Element::F32, &shape)
+            let adds = self.combiner(component, Binary::Add);
+            self.op(Op::Reduce { dims: dims.clone(), body: adds }, &[parts[nth], starts[nth]], component, &shape)
         });
         let found = self.of_parts(sums);
         self.becomes(found, *result);
@@ -1001,7 +1075,7 @@ impl Maker<'_> {
         self.op(Op::Dot(Dot { batch: pairs, contract: vec![(batch + 1, along)], tf32: false }), &[a, b], element, &dims)
     }
 
-    /// Has `result` be the factor `L` of each matrix `A` of `a` with `L Lᵀ = A`, which is zero above its diagonal, or
+    /// Has `result` be the factor `L` of each matrix `A` of `a` with `L Lᴴ = A`, which is zero above its diagonal, or
     /// that one turned over where it is to be the `upper` one: column by column, each of what `A` has there less the
     /// products of the rows of the columns before, over the root of its diagonal. Only the triangle of `A` that the
     /// factor is of is read. Where `A` is not positive definite it has numbers that are no numbers.
@@ -1012,33 +1086,42 @@ impl Maker<'_> {
         if upper {
             order.swap(rank - 2, rank - 1);
         }
-        // The upper triangle of `A` is the lower one of its transpose.
+        // Form the lower-triangle problem from the adjoint for an upper factor.
         let a = self.transpose(a, order.clone());
+        let a = if upper { self.conjugate(a) } else { a };
         let n = dims[rank - 1];
         let zeros = self.all(element, &dims, 0);
         let rows = self.iota(Element::S32, &dims[..rank - 1], rank - 2);
         let factor = self.counted(n, &[zeros], |maker, j, state| {
             let low = state[0];
             let row = maker.line(low, rank - 2, j);
+            let row = maker.conjugate(row);
             let column = maker.line(a, rank - 1, j);
             let sums = maker.products(low, row);
             let left = maker.binary(Binary::Subtract, column, sums);
             let on = maker.line(left, rank - 2, j);
-            let root = maker.like(Op::Unary(Unary::Sqrt), &[on]);
+            let on = maker.convert(on, element.part());
+            let root = maker.unary(Unary::Sqrt, on);
+            let root = maker.convert(root, element);
             let dims = maker.shape(left).dims;
             let root = maker.op(Op::Broadcast { dims: (0..dims.len() - 1).collect() }, &[root], element, &dims);
             let column = maker.binary(Binary::Divide, left, root);
             let from = maker.spread(j, &maker.shape(rows).dims);
+            let column = if element.class() == Class::Complex {
+                let diagonal = maker.compare(Compare::Eq, rows, from);
+                maker.select(diagonal, root, column)
+            } else { column };
             let below = maker.compare(Compare::Ge, rows, from);
             let none = maker.all(element, &maker.shape(column).dims, 0);
             let column = maker.select(below, column, none);
             vec![maker.put_line(low, rank - 1, j, column)]
         });
         let factor = self.transpose(factor[0], order);
+        let factor = if upper { self.conjugate(factor) } else { factor };
         self.becomes(factor, result);
     }
 
-    /// Has `result` be `x` with `op(a) x = b`, or `x op(a) = b` where not `left`: `op(a)` is `a` or its transpose, of
+    /// Has `result` be `x` with `op(a) x = b`, or `x op(a) = b` where not `left`: `op(a)` is `a`, its transpose or adjoint, of
     /// which only the `lower` triangle counts, or the upper one, and the diagonal too, unless it is all ones (`unit`). Row
     /// by row, from the first or the last: each of `b` less what the rows found so far make with it, over the diagonal.
     pub(crate) fn triangular_solve(&mut self, [a, b]: [Value; 2], (left, lower, unit, turned): (bool, bool, bool, bool), result: Value) {

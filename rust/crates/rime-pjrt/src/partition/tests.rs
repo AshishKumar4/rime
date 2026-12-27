@@ -32,7 +32,7 @@ const AXES: [&[Axis]; 8] = [
 const ORDER: [u32; 8] = [3, 1, 2, 0, 7, 4, 5, 6];
 
 fn over(dims: Vec<Dim>) -> Sharding {
-    Sharding { devices: ORDER.to_vec(), dims, replicated: Vec::new() }
+    Sharding { devices: ORDER.to_vec(), dims, ..Sharding::default() }
 }
 
 /// The devices of [`ORDER`] in the order of a mesh whose last axis is that one's first.
@@ -282,6 +282,35 @@ fn meshes_may_have_the_devices_in_another_order() {
     assert!(matches!(compiled(swapped, Axis { stride: 4, size: 2 })[..], [Kind::Permute(_)]));
 }
 
+/// Two nonidentical summands per tile. The result is replicated in a
+/// different mesh order, while the second output retains the summands.
+#[test]
+fn unreduced_inputs_keep_their_summands_until_consumed() {
+    let text = r#""builtin.module"() ({
+       "sdy.mesh"() <{mesh = #sdy.mesh<["tile"=2, "part"=2], device_ids=[2,0,3,1]>, sym_name = "a"}> : () -> ()
+       "sdy.mesh"() <{mesh = #sdy.mesh<["tile"=2, "part"=2]>, sym_name = "b"}> : () -> ()
+       "func.func"() <{sym_name = "main", function_type = (tensor<4xi32>) -> (tensor<4xi32>, tensor<4xi32>),
+         arg_attrs = [{sdy.sharding = #sdy.sharding<@a, [{"tile"}], unreduced={"part"}>}],
+         res_attrs = [{sdy.sharding = #sdy.sharding<@b, [{"tile"}], replicated={"part"}>},
+                      {sdy.sharding = #sdy.sharding<@a, [{"tile"}], unreduced={"part"}>}]}> ({
+        ^bb0(%x: tensor<4xi32>):
+         %y = "stablehlo.add"(%x, %x) : (tensor<4xi32>, tensor<4xi32>) -> tensor<4xi32>
+         "func.return"(%y, %x) : (tensor<4xi32>, tensor<4xi32>) -> ()
+       }) : () -> ()
+    }) {mhlo.num_partitions = 4 : i32} : () -> ()"#;
+    let program = Program::read(text.as_bytes()).unwrap();
+    let options = Options { partitions: 4, ..Options::default() };
+    let pair = |n: i32| [n, n * 10].into_iter().flat_map(i32::to_le_bytes).collect::<Vec<_>>();
+    let inputs = (1..=4).map(|rank| vec![pair(rank)]).collect();
+    for device in [None, Some(B200)] {
+        let target = Target { devices: (0..4).collect(), device, ..Target::default() };
+        let plan = compile(program.clone(), &options, &target).unwrap();
+        let expected: Held = (0..4).map(|rank| vec![pair(if rank < 2 { 8 } else { 12 }), pair(rank + 1)]).collect();
+        assert_eq!(run(&plan, &inputs), expected);
+        assert_eq!(plan.splits.1[1].as_ref().unwrap().shares, [1, 1, 0, 0]);
+    }
+}
+
 /// An exchange along axes goes as fast as the slowest link along them that the program says, and along those it says
 /// nothing of, as rime-facts has the devices' links.
 #[test]
@@ -309,7 +338,7 @@ fn a_mesh_in_the_devices_own_order_meets_another() {
         let y = maker.op(0, Op::Binary(Binary::Add), &[x, x], (Element::S32, &[4]));
         let mut program = maker.returns(&[y]);
         program.partitions = 2;
-        let halves = |devices: Vec<u32>| Sharding { devices, dims: vec![along(&[Axis { stride: 1, size: 2 }])], replicated: Vec::new() };
+        let halves = |devices: Vec<u32>| Sharding { devices, dims: vec![along(&[Axis { stride: 1, size: 2 }])], ..Sharding::default() };
         program.functions[0].params[0].sharding = Some(halves(from.clone()));
         program.functions[0].results[0] = Some(halves(to.clone()));
         let options = Options { partitions: 2, ..anywhere() };
@@ -343,7 +372,7 @@ fn devices_by_themselves_over_a_mesh_in_another_order_play_its_devices() {
         let next = Exchange { kind: Kind::Permute(sent), groups: vec![ORDER.to_vec()] };
         let next = maker.op(manual, Op::Exchange(next), &[both], (Element::S32, &[2]));
         maker.program.bodies[manual].results = vec![next];
-        let theirs = || vec![Sharding { devices: ORDER.to_vec(), dims: vec![along(&[all])], replicated: Vec::new() }];
+        let theirs = || vec![Sharding { devices: ORDER.to_vec(), dims: vec![along(&[all])], ..Sharding::default() }];
         let op = Op::Manual { body: manual, inputs: theirs(), outputs: theirs(), manual: vec![all] };
         let found = if defined {
             let inner = maker.body(&[x]);
@@ -359,7 +388,7 @@ fn devices_by_themselves_over_a_mesh_in_another_order_play_its_devices() {
         };
         let mut program = maker.returns(&[found]);
         program.partitions = 8;
-        let ours = || Some(Sharding { devices: Vec::new(), dims: vec![along(&[all])], replicated: Vec::new() });
+        let ours = || Some(Sharding { devices: Vec::new(), dims: vec![along(&[all])], ..Sharding::default() });
         program.functions[0].params[0].sharding = ours();
         program.functions[0].results[0] = ours();
         program
@@ -416,7 +445,7 @@ fn a_ragged_all_to_all_lands_each_devices_rows_where_they_say() {
     let split = |rank: usize| Sharding {
         devices: Vec::new(),
         dims: (0..rank).map(|dim| along(if dim == 0 { &rows_split } else { &[] })).collect(),
-        replicated: Vec::new(),
+        ..Sharding::default()
     };
     let op = Op::Manual {
         body: manual,
@@ -729,15 +758,20 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
 /// layers does where they are split as FSDP splits them, and where they and the rows of the batch are `kept` so in the
 /// loop, says so. A layer keeps
 /// what it makes between -1 and 1, so that every sum of its products is exact, however it is added up.
-fn scanned(maker: &mut Maker, layers: u64, [batch, width]: [u64; 2], kept: bool) -> Program {
+fn scanned(maker: &mut Maker, layers: u64, [batch, width]: [u64; 2], kept: bool, reverse: bool) -> Program {
     use Element::{F32, S32};
     let x = maker.param(F32, &[batch, width]);
     let weights = maker.param(F32, &[layers, width, width]);
-    let state = [maker.splat(0, S32, &[], 0), x];
+    let (first, last, direction, by) = if reverse {
+        (layers as i64 - 1, 0, Compare::Ge, Binary::Subtract)
+    } else {
+        (0, layers as i64, Compare::Lt, Binary::Add)
+    };
+    let state = [maker.splat(0, S32, &[], first), x];
     let (condition, turn) = (maker.body(&state), maker.body(&state));
     let counter = maker.program.bodies[condition].args[0];
-    let limit = maker.splat(condition, S32, &[], layers as i64);
-    let more = maker.op(condition, Op::Compare(Compare::Lt), &[counter, limit], (Element::Pred, &[]));
+    let limit = maker.splat(condition, S32, &[], last);
+    let more = maker.op(condition, Op::Compare(direction), &[counter, limit], (Element::Pred, &[]));
     maker.program.bodies[condition].results = vec![more];
     let [counter, x] = maker.program.bodies[turn].args[..] else { unreachable!("it has two") };
     let zero = maker.splat(turn, S32, &[], 0);
@@ -751,7 +785,7 @@ fn scanned(maker: &mut Maker, layers: u64, [batch, width]: [u64; 2], kept: bool)
     let rows = over(vec![along(&[DATA]), along(&[])]);
     let y = if kept { maker.op(turn, Op::Constrain(rows), &[y], (F32, &[batch, width])) } else { y };
     let one = maker.splat(turn, S32, &[], 1);
-    let next = maker.op(turn, Op::Binary(Binary::Add), &[counter, one], (S32, &[]));
+    let next = maker.op(turn, Op::Binary(by), &[counter, one], (S32, &[]));
     maker.program.bodies[turn].results = vec![next, y];
     let results: Vec<Value> = state.iter().map(|value| maker.like(*value)).collect();
     maker.node(0, Op::While { condition, body: turn }, &state, results.clone());
@@ -782,9 +816,9 @@ fn gathers(steps: &[Step]) -> (u32, u32) {
 /// the loop stays as it was.
 #[test]
 fn a_loop_of_layers_gathers_the_next_layer_behind_its_work() {
-    for layers in 2..=5 {
+    for (layers, reverse) in (2..=5).flat_map(|n| [(n, false), (n, true)]) {
         let mut maker = Maker::new(layers);
-        let program = scanned(&mut maker, layers, [64, 8], true);
+        let program = scanned(&mut maker, layers, [64, 8], true, reverse);
         // So small a turn hides no exchange: its loop gathers ahead where nothing is gathered before it.
         let ahead: Compiler = |program, options, target| {
             let mut local = partition(&program, options, target.device.as_ref(), false)?;
@@ -795,10 +829,17 @@ fn a_loop_of_layers_gathers_the_next_layer_behind_its_work() {
         };
         check_by(&program, &anywhere(), &mut maker, &format!("{layers} layers"), (|_| None, ahead));
     }
-    let on = |memory| Target { device: Some(B200), devices: (0..8).collect(), memory, ..Target::default() };
     let shape = [1 << 16, 4096];
-    for layers in [6, 7] {
-        let compiled = compile(scanned(&mut Maker::new(1), layers, shape, false), &anywhere(), &on(None)).expect("a program");
+    for (layers, reverse) in [(6, false), (7, false), (6, true), (7, true)] {
+        let on = |memory| {
+            let mut target = Target { device: Some(B200), devices: (0..8).collect(), memory, ..Target::default() };
+            if reverse {
+                target.peers = (0..8).flat_map(|a| (0..8).map(move |b| (a, b))).collect();
+            }
+            target
+        };
+        let program = scanned(&mut Maker::new(1), layers, shape, false, reverse);
+        let compiled = compile(program.clone(), &anywhere(), &on(None)).expect("a program");
         assert_eq!(gathers(&compiled.steps), (layers as u32, 1), "{layers}: {:#?}", compiled.steps);
         let turn = compiled.steps.iter().find_map(|step| match &step.action {
             Action::Loop { steps, .. } => Some(steps),
@@ -809,7 +850,7 @@ fn a_loop_of_layers_gathers_the_next_layer_behind_its_work() {
         assert!(waits < 0.5 * one, "{layers}: {waits} s of waiting in a turn, where an exchange takes {one}");
         // One layer's weights less than the loop that gathers ahead has: it gathers in each turn, after nothing.
         let tight = compiled.bytes() - 1;
-        let kept = compile(scanned(&mut Maker::new(1), layers, shape, false), &anywhere(), &on(Some(tight))).expect("a program");
+        let kept = compile(program, &anywhere(), &on(Some(tight))).expect("a program");
         assert_eq!(gathers(&kept.steps), (layers as u32, 0), "{layers} in {tight} bytes");
     }
 }

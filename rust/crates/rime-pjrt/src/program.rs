@@ -953,20 +953,21 @@ impl Builder {
                 let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
                 done = maker.cut(*value, bits, *result).then_some(maker.nodes);
             }
-            // Of floats that this crate calculates with; complex numbers are refused by name until they are on CUDA too.
+            // Factorizations use the real component type on the diagonal.
             ("stablehlo.cholesky" | "stablehlo.triangular_solve", operands, [result])
                 if matches!((name.as_str(), operands.len()), ("stablehlo.cholesky", 1) | ("stablehlo.triangular_solve", 2))
                     && operands.iter().all(|of| {
                         let element = shape(self, *of).element;
-                        element.class() == Class::Float && element.is_number()
+                        matches!(element.class(), Class::Float | Class::Complex) && element.is_number()
                     }) =>
             {
                 let truth = |name: &str| matches!(self.attr(op, name).map(|attr| &self.module.attrs[attr]), Some(Attr::Bool(true)));
                 let (lower, left, unit) = (truth("lower"), truth("left_side"), truth("unit_diagonal"));
-                let turned = match (name.as_str(), self.attr(op, "transpose_a").map(|attr| &self.module.attrs[attr])) {
-                    ("stablehlo.cholesky", _) => false,
-                    (_, Some(Attr::Case(how))) if how == "NO_TRANSPOSE" => false,
-                    (_, Some(Attr::Case(how))) if matches!(how.as_str(), "TRANSPOSE" | "ADJOINT") => true,
+                let (turned, conjugate) = match (name.as_str(), self.attr(op, "transpose_a").map(|attr| &self.module.attrs[attr])) {
+                    ("stablehlo.cholesky", _) => (false, false),
+                    (_, Some(Attr::Case(how))) if how == "NO_TRANSPOSE" => (false, false),
+                    (_, Some(Attr::Case(how))) if how == "TRANSPOSE" => (true, false),
+                    (_, Some(Attr::Case(how))) if how == "ADJOINT" => (true, true),
                     _ => return self.unfit(op, "transpose_a"),
                 };
                 // Square matrices of one type and of the same leading dimensions, of as many rows as `b` has where they meet it.
@@ -987,7 +988,10 @@ impl Builder {
                 let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
                 match operands {
                     [a] => maker.cholesky(*a, !lower, *result),
-                    [a, b] => maker.triangular_solve([*a, *b], (left, lower, unit, turned), *result),
+                    [a, b] => {
+                        let a = if conjugate { maker.conjugate(*a) } else { *a };
+                        maker.triangular_solve([a, *b], (left, lower, unit, turned), *result);
+                    }
                     _ => return invalid(format!("{name} of {} operands", operands.len())),
                 }
                 done = Some(maker.nodes);
@@ -2584,13 +2588,43 @@ mod tests {
         assert!(found.as_chunks::<2>().0.iter().all(|half| u16::from_le_bytes(*half) == 0xb800), "{:?}", &found[..8]);
     }
 
+    /// For Hermitian A = UᴴU, solving UᴴX = A must give U, including
+    /// its imaginary sign. A plain transpose gives a different result.
+    #[test]
+    fn a_complex_factor_and_its_adjoint_solve_agree() {
+        use crate::compile::{Target, compile};
+        use crate::fuse::tests::{B200, run};
+        use crate::options::Options;
+        for element in [Element::C64, Element::C128] {
+            let t = format!("tensor<2x2x{element}>");
+            let body = format!(
+                "%u = \"stablehlo.cholesky\"(%a) <{{lower = false}}> : ({t}) -> {t}
+                 %r = \"stablehlo.triangular_solve\"(%u, %a) <{{left_side = true, lower = false,
+                   transpose_a = #stablehlo<transpose ADJOINT>, unit_diagonal = false}}> : ({t}, {t}) -> {t}"
+            );
+            let program = with(&t, &body).unwrap();
+            let bytes = |values: [(f64, f64); 4]| {
+                let mut out = vec![0; 4 * element.bytes()];
+                for ((x, y), part) in values.into_iter().zip(out.chunks_mut(element.bytes())) {
+                    Number::Complex(x, y).write(element, part);
+                }
+                out
+            };
+            let input = bytes([(4., 0.), (2., 2.), (2., -2.), (6., 0.)]);
+            let want = bytes([(2., 0.), (1., 1.), (0., 0.), (2., 0.)]);
+            for device in [None, Some(B200)] {
+                let target = Target { device, devices: vec![0], ..Target::default() };
+                let compiled = compile(program.clone(), &Options::default(), &target).unwrap();
+                let found = run(&compiled, &vec![vec![input.clone()]]).remove(0).remove(0);
+                for (x, y) in found.chunks(element.bytes()).zip(want.chunks(element.bytes())) {
+                    assert_eq!(Number::read(element, x), Number::read(element, y));
+                }
+            }
+        }
+    }
+
     #[test]
     fn what_has_no_meaning_is_named() {
-        let program = with(
-            "tensor<4x4xcomplex<f32>>",
-            "%r = \"stablehlo.cholesky\"(%a) : (tensor<4x4xcomplex<f32>>) -> tensor<4x4xcomplex<f32>>",
-        );
-        assert_eq!(program.expect("a module").unknown(), ["stablehlo.cholesky"]);
         assert!(with("tensor<?xf32>", "%r = \"stablehlo.negate\"(%a) : (tensor<?xf32>) -> tensor<?xf32>").is_err());
         // Floats that nothing is calculated with have an order all the same.
         for (order, unknown) in [("TOTALORDER", &[][..]), ("FLOAT", &["stablehlo.compare"][..])] {

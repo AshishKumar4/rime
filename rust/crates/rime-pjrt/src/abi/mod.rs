@@ -1711,14 +1711,22 @@ fn assignment(devices: &[i64]) -> Vec<u8> {
 /// a tensor of which each device has all.
 fn sharding(split: &Split) -> Vec<u8> {
     let mut devices: Vec<usize> = (0..split.places.len()).collect();
-    devices.sort_by_key(|device| &split.places[*device]);
+    devices.sort_by_key(|&device| (&split.places[device], split.shares.get(device)));
     let parts: u64 = split.counts.iter().product();
-    let copies = split.places.len() as u64 / parts;
+    let shares = split.shares.iter().copied().max().map_or(1, |n| n + 1);
+    let copies = split.places.len() as u64 / (parts * shares);
+    if shares > 1 && parts == 1 && copies == 1 {
+        return vec![0x08, 6]; // OpSharding::UNREDUCED
+    }
     // Of the type `OTHER`, which the next two fields explain.
     let mut message = vec![0x08, 3];
-    packed(&mut message, 3, split.counts.iter().copied().chain((copies > 1).then_some(copies)));
+    let subgroups = [shares, copies].into_iter().filter(|&n| n > 1);
+    packed(&mut message, 3, split.counts.iter().copied().chain(subgroups));
     packed(&mut message, 4, devices.into_iter().map(|device| device as u64));
-    if copies > 1 {
+    if shares > 1 {
+        // Subgroup dimensions in OpSharding order, unreduced then replicated.
+        packed(&mut message, 8, [6].into_iter().chain((copies > 1).then_some(0)));
+    } else if copies > 1 {
         // The last dimension counts copies.
         message.extend([0x30, 1]);
     }

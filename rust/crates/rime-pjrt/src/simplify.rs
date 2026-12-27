@@ -18,6 +18,16 @@ use crate::program::{Literal, Node, Op, Program, Shape, Value};
 /// make. A constant is what it holds, which is not written out as text.
 type Key = (String, Option<Literal>, Vec<Value>, Vec<Value>, Vec<Shape>);
 
+/// A gather of whole slices only replicates and reorders dimensions.
+/// Index clamping leaves just zero on each indexed axis. Batched axes
+/// keep their output coordinates, and a collapsed axis has extent one.
+pub(crate) fn projection(gather: &crate::program::Gather, from: &Shape, to: &Shape) -> Option<Vec<usize>> {
+    let full = gather.from.iter().zip(&from.dims).all(|(part, &extent)| {
+        (part.start.is_none() || part.size == extent) && part.at.map_or(1, |dim| to.dims[dim]) == extent
+    });
+    full.then(|| gather.from.iter().filter_map(|part| part.at).collect())
+}
+
 /// Folds and joins what `program`, which is as `flat` has it, computes.
 pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
     let mut same: HashMap<Value, Value> = HashMap::new();
@@ -171,6 +181,10 @@ const fn is_each(op: &Op) -> bool {
 /// The constants that `node` makes, where constants alone make it, the reference computes it, and what they hold is no
 /// more than its operands hold: as many bytes, or one element where it makes one value everywhere.
 fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Result<Option<Vec<Literal>>, Error> {
+    if matches!(node.op, Op::Reshape) && program.values[node.operands[0]].element != program.values[node.results[0]].element {
+        // A repeated complex element need not have two identical lanes.
+        return Ok(None);
+    }
     let computes = !matches!(
         node.op,
         Op::Constant(_)
