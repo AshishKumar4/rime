@@ -1,4 +1,5 @@
 import Rime.Ptx.Ir
+import Rime.Schedule.Plan
 import NV.Async.Tcgen05
 
 /-!
@@ -30,6 +31,66 @@ def nvSwizzle : _root_.rime_cute.swizzle.SwizzleMode → NV.Async.Swizzle
   | .B32 => .b32
   | .B64 => .b64
   | .B128 => .b128
+
+private theorem tma_mask (bits : Std.U8) (x : Std.U64)
+    (width : bits = 1#u8 ∨ bits = 2#u8 ∨ bits = 3#u8) :
+    _root_.rime_cute.swizzle.Swizzle.apply_u64 ⟨bits, 4#u8, 3#u8⟩ x ⦃ y =>
+      y.val = x.val ^^^ (((x.val >>> 7) &&& (2 ^ bits.val - 1)) <<< 4) ⦄ := by
+  have nz : bits ≠ 0#u8 := by rcases width with rfl | rfl | rfl <;> decide
+  unfold _root_.rime_cute.swizzle.Swizzle.apply_u64
+  simp only [nz, ↓reduceIte]
+  have small : bits.val ≤ 3 := by rcases width with rfl | rfl | rfl <;> decide
+  have power : 1 ≤ 2 ^ bits.val ∧ 2 ^ bits.val ≤ (8 : Nat) := by
+    rcases width with rfl | rfl | rfl <;> decide
+  step as ⟨p, hp⟩
+  have hpv : p.val = 2 ^ bits.val := by
+    rw [hp, U64.size_def, U64.numBits_def, UScalarTy.U64_numBits_eq, Nat.shiftLeft_eq]
+    rcases width with rfl | rfl | rfl <;> decide
+  step as ⟨mask, hm⟩
+  step as ⟨shift, hs⟩
+  step as ⟨line, hl⟩
+  step as ⟨high, hh⟩
+  step as ⟨delta, hd⟩
+  have hhigh : high.val = (x.val >>> 7) &&& (2 ^ bits.val - 1) := by
+    rw [hh, UScalar.val_and, hl, hs, hm, hpv]
+    rfl
+  have fit : high.val ≤ 7 := by rw [hhigh]; exact le_trans Nat.and_le_right (by omega)
+  show (x ^^^ delta).val = _
+  rw [UScalar.val_xor, hd, U64.size_def, U64.numBits_def, UScalarTy.U64_numBits_eq]
+  have bounded : high.val <<< 4 < 2 ^ 64 := by rw [Nat.shiftLeft_eq]; omega
+  rw [Nat.mod_eq_of_lt bounded, hhigh]
+
+/-- The four hardware mode addresses agree with the TMA store and
+applying the same mode to the physical address recovers every byte. -/
+theorem swizzle_addresses (mode : _root_.rime_cute.swizzle.SwizzleMode) (x : Std.U64) :
+    (do let sw ← _root_.rime_cute.swizzle.SwizzleMode.swizzle mode
+        _root_.rime_cute.swizzle.Swizzle.apply_u64 sw x) ⦃ y =>
+      y.val = (nvSwizzle mode).apply x.val ∧ (nvSwizzle mode).apply y.val = x.val ⦄ := by
+  have same : (do let sw ← _root_.rime_cute.swizzle.SwizzleMode.swizzle mode
+                  _root_.rime_cute.swizzle.Swizzle.apply_u64 sw x) ⦃ y =>
+      y.val = (nvSwizzle mode).apply x.val ⦄ := by
+    cases mode
+    · simp [_root_.rime_cute.swizzle.SwizzleMode.swizzle, _root_.rime_cute.swizzle.Swizzle.NONE,
+        _root_.rime_cute.swizzle.Swizzle.apply_u64, nvSwizzle, NV.Async.Swizzle.apply]
+    · simp only [_root_.rime_cute.swizzle.SwizzleMode.swizzle, _root_.rime_cute.swizzle.Swizzle.B32, bind_ok]
+      exact tma_mask 1#u8 x (Or.inl rfl)
+    · simp only [_root_.rime_cute.swizzle.SwizzleMode.swizzle, _root_.rime_cute.swizzle.Swizzle.B64, bind_ok]
+      exact tma_mask 2#u8 x (Or.inr (Or.inl rfl))
+    · simp only [_root_.rime_cute.swizzle.SwizzleMode.swizzle, _root_.rime_cute.swizzle.Swizzle.B128, bind_ok]
+      exact tma_mask 3#u8 x (Or.inr (Or.inr rfl))
+  apply WP.spec_mono same
+  intro y hy
+  refine ⟨hy, ?_⟩
+  rw [hy]
+  have inv := Rime.Schedule.tmaSwizzleXor_involutive x.val
+  cases mode
+  · rfl
+  · simpa [nvSwizzle, NV.Async.Swizzle.apply, Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow,
+      Rime.Schedule.tmaSwizzleXor] using inv 1 (by decide)
+  · simpa [nvSwizzle, NV.Async.Swizzle.apply, Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow,
+      Rime.Schedule.tmaSwizzleXor] using inv 3 (by decide)
+  · simpa [nvSwizzle, NV.Async.Swizzle.apply, Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow,
+      Rime.Schedule.tmaSwizzleXor] using inv 7 (by decide)
 
 /-- The fields a descriptor of these arguments holds: each offset in the 16-byte units it keeps, 14 bits of them. -/
 def descOf (start lbo sbo : Std.U32) (base : Std.U8) (swz : _root_.rime_cute.swizzle.SwizzleMode) : NV.Async.Wgmma.Desc :=
