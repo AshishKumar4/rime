@@ -6487,8 +6487,7 @@ mod tests {
                     ("p_cols", ParamVal::U32(cols as u32)),
                 ],
                 vec![f32_bytes(&logits), keep.clone(), vec![0xAAu8; rows * cols]],
-            )
-            .expect("radix top_k_mask behavioral PTX run must succeed");
+            );
             let got = &res.buffers[2];
             for r in 0..rows {
                 let mut eligible: Vec<(f32, usize)> = (0..cols)
