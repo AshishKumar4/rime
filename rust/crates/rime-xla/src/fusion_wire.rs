@@ -1419,15 +1419,28 @@ mod tests {
         // dense bf16, f32-master B, grouped experts, in-graph training (`stat_is_inv=true`),
         // escaped-`msq` training (`emit_msq=true`), and HC `residual="injected"` fan-out into
         // both `down+inject` `rime.gemm` and `rime.gated_read(streams_prologue=...)`.
-        let assert_all_plan_and_compile = |graph: &Graph, want_names: &[&str]| -> RewritePlan {
+        let assert_all_plan_and_compile = |label: &str, graph: &Graph, want_names: &[&str]| -> RewritePlan {
             let plan = rewrite_graph_admitted(graph, target, &RewriteOptions::default())
                 .expect("rms split rewrite");
             for &name in want_names {
-                assert!(
-                    plan.replacements.iter().any(|r| r.composite_name == name),
-                    "expected replacement {name}, got {:?}",
-                    plan.replacements.iter().map(|r| &r.composite_name).collect::<Vec<_>>()
-                );
+                if !plan.replacements.iter().any(|r| r.composite_name == name) {
+                    let nogate = rewrite_graph_admitted(
+                        graph,
+                        target,
+                        &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() },
+                    )
+                    .expect("nogate rms split rewrite");
+                    let saved = nogate
+                        .replacements
+                        .iter()
+                        .find(|r| r.composite_name == "rime.row_norm_fwd")
+                        .map(|r| r.estimated_saved_seconds);
+                    panic!(
+                        "[{label}] expected replacement {name}, got {:?} (use_cost_gate=false -> {:?}, net_saved_s={saved:?})",
+                        plan.replacements.iter().map(|r| &r.composite_name).collect::<Vec<_>>(),
+                        nogate.replacements.iter().map(|r| &r.composite_name).collect::<Vec<_>>(),
+                    );
+                }
             }
             for rep in &plan.replacements {
                 let plan_resp = plan_replacement(target, rep).expect("rms split replacement must plan");
@@ -1502,7 +1515,7 @@ mod tests {
                         vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
                     );
                     g.outputs = vec![out[0]];
-                    let p = assert_all_plan_and_compile(&g, &["rime.row_norm_fwd", "rime.gemm"]);
+                    let p = assert_all_plan_and_compile(kind, &g, &["rime.row_norm_fwd", "rime.gemm"]);
                     assert!(p.replacements[0].attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())));
                     assert!(p.replacements[0].attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true)));
                     assert_eq!(p.replacements[0].results.len(), 2);
@@ -1541,7 +1554,7 @@ mod tests {
                         vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
                     );
                     cg.outputs = vec![cout[0]];
-                    let cp = assert_all_plan_and_compile(&cg, &["rime.row_norm_fwd", "rime.gemm"]);
+                    let cp = assert_all_plan_and_compile("dense_ckpt", &cg, &["rime.row_norm_fwd", "rime.gemm"]);
                     assert_eq!(cp.replacements[0].replaced_nodes, vec![cnorm_id]);
                     assert_eq!(cp.replacements[1].operands.len(), 4);
 
@@ -1569,7 +1582,7 @@ mod tests {
                         vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
                     );
                     g.outputs = vec![out[0]];
-                    let p = assert_all_plan_and_compile(&g, &["rime.row_norm_fwd", "rime.gemm"]);
+                    let p = assert_all_plan_and_compile(kind, &g, &["rime.row_norm_fwd", "rime.gemm"]);
                     assert!(p.replacements[1].attrs.iter().any(|(k, _)| k == "prologue_a"));
                     assert!(p.replacements[1].attrs.iter().any(|(k, _)| k == "prologue_b"));
                 }
@@ -1586,7 +1599,7 @@ mod tests {
                         vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
                     );
                     g.outputs = vec![out[0]];
-                    let p = assert_all_plan_and_compile(&g, &["rime.row_norm_fwd", "rime.grouped_gmm"]);
+                    let p = assert_all_plan_and_compile("experts", &g, &["rime.row_norm_fwd", "rime.grouped_gmm"]);
                     assert_eq!(p.replacements[1].operands.len(), 5);
                 }
                 "train" => {
@@ -1621,6 +1634,7 @@ mod tests {
                     );
                     g.outputs = vec![out[0], bwd[0], bwd[1]];
                     let p = assert_all_plan_and_compile(
+                        "train",
                         &g,
                         &["rime.row_norm_fwd", "rime.gemm"],
                     );
@@ -1641,7 +1655,7 @@ mod tests {
                         vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
                     );
                     g.outputs = vec![out[0], msq_val];
-                    let p = assert_all_plan_and_compile(&g, &["rime.row_norm_fwd", "rime.gemm"]);
+                    let p = assert_all_plan_and_compile(kind, &g, &["rime.row_norm_fwd", "rime.gemm"]);
                     assert!(p.replacements[0].attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true)));
                     assert_eq!(p.replacements[0].results.len(), 2);
                 }
@@ -1703,6 +1717,7 @@ mod tests {
         );
         hcg.outputs = vec![hc_down[0], hc_read[0], hc_norm[1]];
         let hc_plan = assert_all_plan_and_compile(
+            "hc_fwd",
             &hcg,
             &["rime.row_norm_fwd", "rime.gemm", "rime.gated_read"],
         );
@@ -1712,6 +1727,375 @@ mod tests {
         assert!(hc_plan.replacements[2].attrs.iter().any(|(k, _)| k == "streams_prologue"));
         assert!(hc_plan.replacements[1].operands.iter().any(|s| s.composite_dims == [512, 4]));
         assert!(hc_plan.replacements[2].operands.iter().any(|s| s.composite_dims == [512, 4]));
+
+        // (iib) Training HC fan-out (real `[2048, 2048] -> [512, 8192]` width matching `hc_fwd`
+        // above) with backward `rime.gated_read` and weight-gradient `rime.grouped_tgmm`
+        // (operand 0 `prologue_a` + separate operand 1 `prologue_b` check): all 4 readers absorb
+        // `x * rsqrt(msq) * scale` so `row_norm_fwd` splits to `stats_only`.
+        let mut tcg = Graph::default();
+        let (_, tc_x) = tcg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [2048, 2048])]);
+        let (_, tc_w) = tcg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 2048])]);
+        let (_, tc_br) = tcg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 2048])]);
+        let (_, tc_inj) = tcg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [2048])]);
+        let (_, tc_dw) = tcg.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::Bf16, [8192, 260])]);
+        let (_, tc_up) = tcg.push_node(Op::Parameter(5), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 8192])]);
+        let (_, tc_dr) = tcg.push_node(Op::Parameter(6), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 2048])]);
+        let (_, tc_ddown) = tcg.push_node(Op::Parameter(7), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 260])]);
+        let (_, tc_offs) = tcg.push_node(Op::Parameter(8), vec![], vec![Shape::new(FusionDtype::S32, [2])]);
+        let (_, tc_norm) = tcg.push_node(
+            Op::Composite {
+                name: "rime.row_norm_fwd".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                    ("residual".into(), AttrVal::Str("injected".into())),
+                    ("weight_offset".into(), AttrVal::Bool(true)),
+                    ("weight_period".into(), AttrVal::I64(4)),
+                    ("inject_group_size".into(), AttrVal::I64(4)),
+                    ("eps".into(), AttrVal::F64(1e-6)),
+                ],
+            },
+            vec![tc_x[0], tc_w[0], tc_br[0], tc_inj[0]],
+            vec![
+                Shape::new(FusionDtype::Bf16, [2048, 2048]),
+                Shape::new(FusionDtype::Bf16, [2048, 2048]),
+                Shape::new(FusionDtype::F32, [2048]),
+            ],
+        );
+        let (_, tc_flat) = tcg.push_node(Op::Bitcast, vec![tc_norm[0]], vec![Shape::new(FusionDtype::Bf16, [512, 8192])]);
+        let (_, tc_down) = tcg.push_node(
+            Op::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
+            },
+            vec![tc_flat[0], tc_dw[0]],
+            vec![Shape::new(FusionDtype::Bf16, [512, 260])],
+        );
+        let (_, tc_read) = tcg.push_node(
+            Op::Composite {
+                name: "rime.gated_read".into(),
+                version: 1,
+                attrs: vec![
+                    ("ways".into(), AttrVal::I64(4)),
+                    ("backward".into(), AttrVal::Bool(false)),
+                ],
+            },
+            vec![tc_up[0], tc_flat[0]],
+            vec![Shape::new(FusionDtype::Bf16, [512, 2048])],
+        );
+        let (_, tc_read_bwd) = tcg.push_node(
+            Op::Composite {
+                name: "rime.gated_read".into(),
+                version: 1,
+                attrs: vec![
+                    ("ways".into(), AttrVal::I64(4)),
+                    ("backward".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![tc_up[0], tc_flat[0], tc_dr[0]],
+            vec![
+                Shape::new(FusionDtype::Bf16, [512, 8192]),
+                Shape::new(FusionDtype::Bf16, [512, 8192]),
+            ],
+        );
+        let (_, tc_tgmm) = tcg.push_node(
+            Op::Composite {
+                name: "rime.grouped_tgmm".into(),
+                version: 1,
+                attrs: vec![("output_dtype".into(), AttrVal::Str("f32".into()))],
+            },
+            vec![tc_flat[0], tc_ddown[0], tc_offs[0]],
+            vec![Shape::new(FusionDtype::F32, [1, 8192, 260])],
+        );
+        tcg.outputs = vec![tc_down[0], tc_read[0], tc_read_bwd[0], tc_read_bwd[1], tc_tgmm[0], tc_norm[1], tc_norm[2]];
+        let tc_plan = assert_all_plan_and_compile(
+            "hc_train_tgmm",
+            &tcg,
+            &["rime.row_norm_fwd", "rime.gemm", "rime.gated_read", "rime.gated_read", "rime.grouped_tgmm"],
+        );
+        assert_eq!(tc_plan.replacements.len(), 5);
+        assert!(tc_plan.replacements[3].attrs.iter().any(|(k, _)| k == "streams_prologue"));
+        assert!(tc_plan.replacements[4].attrs.iter().any(|(k, _)| k == "prologue_a"));
+
+        // Operand-1 (`prologue_b`) `rime.grouped_tgmm` weight-gradient reader.
+        let mut tbg = Graph::default();
+        let (_, tb_x) = tbg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+        let (_, tb_w) = tbg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [1024])]);
+        let (_, tb_dy) = tbg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 128])]);
+        let (_, tb_offs) = tbg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::S32, [2])]);
+        let (_, tb_norm) = tbg.push_node(
+            Op::Composite {
+                name: "rime.row_norm_fwd".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                    ("eps".into(), AttrVal::F64(1e-6)),
+                ],
+            },
+            vec![tb_x[0], tb_w[0]],
+            vec![
+                Shape::new(FusionDtype::Bf16, [512, 1024]),
+                Shape::new(FusionDtype::F32, [512]),
+            ],
+        );
+        let (_, tb_tgmm) = tbg.push_node(
+            Op::Composite {
+                name: "rime.grouped_tgmm".into(),
+                version: 1,
+                attrs: vec![("output_dtype".into(), AttrVal::Str("f32".into()))],
+            },
+            vec![tb_dy[0], tb_norm[0], tb_offs[0]],
+            vec![Shape::new(FusionDtype::F32, [1, 128, 1024])],
+        );
+        tbg.outputs = vec![tb_tgmm[0], tb_norm[1]];
+        let tb_plan = assert_all_plan_and_compile("tgmm_prologue_b", &tbg, &["rime.row_norm_fwd", "rime.grouped_tgmm"]);
+        assert!(tb_plan.replacements[1].attrs.iter().any(|(k, _)| k == "prologue_b"));
+
+        // Dense forward + weight-gradient `rime.grouped_tgmm` training fan-out (`[512, 1024] ->
+        // [512, 1536]`, matching `test_ranged_streams.py` `[weights]`): both `rime.gemm` and
+        // `rime.grouped_tgmm` absorb `x * rsqrt(msq) * scale` so `row_norm_fwd` splits cleanly.
+        let mut wg = Graph::default();
+        let (_, wx) = wg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+        let (_, wsc) = wg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [1024])]);
+        let (_, ww) = wg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1536])]);
+        let (_, wdy) = wg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1536])]);
+        let (_, woffs) = wg.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::S32, [2])]);
+        let (_, wnorm) = wg.push_node(
+            Op::Composite {
+                name: "rime.row_norm_fwd".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                    ("after_cast".into(), AttrVal::Bool(true)),
+                    ("eps".into(), AttrVal::F64(1e-6)),
+                ],
+            },
+            vec![wx[0], wsc[0]],
+            vec![Shape::new(FusionDtype::Bf16, [512, 1024]), Shape::new(FusionDtype::F32, [512])],
+        );
+        let (_, wfwd) = wg.push_node(
+            Op::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
+            },
+            vec![wnorm[0], ww[0]],
+            vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
+        );
+        let (_, wtgmm) = wg.push_node(
+            Op::Composite {
+                name: "rime.grouped_tgmm".into(),
+                version: 1,
+                attrs: vec![("output_dtype".into(), AttrVal::Str("f32".into()))],
+            },
+            vec![wnorm[0], wdy[0], woffs[0]],
+            vec![Shape::new(FusionDtype::F32, [1, 1024, 1536])],
+        );
+        wg.outputs = vec![wfwd[0], wtgmm[0], wnorm[1]];
+        let w_plan = assert_all_plan_and_compile(
+            "weights_gemm_tgmm",
+            &wg,
+            &["rime.row_norm_fwd", "rime.gemm", "rime.grouped_tgmm"],
+        );
+        assert_eq!(w_plan.replacements.len(), 3);
+        assert!(w_plan.replacements[2].attrs.iter().any(|(k, _)| k == "prologue_a"));
+
+        // TGMM prologue planning & pricing check: threading `hooks.reads()` disables TMA on both
+        // operands for single and split-pair sums, and quotes strictly higher latency as tile
+        // replay grows; deterministic split pinning applies equally to bare and fused plans.
+        {
+            use rime_ptx::codegen::cost::gemm_plan_seconds;
+            use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
+            use rime_ptx::codegen::gemm::grouped::{
+                GroupedGemmSpec, plan_grouped_tgmm_called, plan_grouped_tgmm_pair,
+            };
+            use rime_ptx::codegen::gemm::hooked::{Hooks, Read, Stored};
+            use rime_ptx::codegen::gemm::plan::{
+                GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest,
+                GemmReads, GemmScaleMode,
+            };
+            use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index};
+            use rime_ptx::codegen::ir::MmaDType;
+            use rime_ptx::codegen::legalize::NvidiaTargetFacts;
+            use rime_facts::TargetSm;
+
+            let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+            let pro = {
+                let mut pb = Builder::new(1);
+                let l0 = pb.lane(0).unwrap();
+                let s0 = pb
+                    .side(HookDtype::F32, Index { group: false, row: Axis::EACH, col: Axis::Broadcast })
+                    .unwrap();
+                let y = pb.binary(Binary::Mul, l0, s0).unwrap();
+                pb.output(y, HookDtype::Bf16).unwrap();
+                pb.finish().unwrap()
+            };
+            let ep = {
+                let mut eb = Builder::new(1);
+                let l0 = eb.lane(0).unwrap();
+                let half = eb.constant(0.5).unwrap();
+                let y = eb.binary(Binary::Mul, l0, half).unwrap();
+                eb.output(y, HookDtype::Bf16).unwrap();
+                eb.finish().unwrap()
+            };
+            let read_a = Read { stored: Stored::Elements(MmaDType::Bf16), program: &pro };
+            let make_req = |k: u32, gather_mode: GemmGatherMode| GemmPlanRequest {
+                kind: GemmKernelKind::GroupedTgmm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode,
+                m: 4096,
+                n: 128,
+                k,
+                groups: 4,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: true,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 0,
+                requested_tile_n: 0,
+                requested_tile_k: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+            };
+            let make_spec = |req: GemmPlanRequest| GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            // Size above B300's 321 FLOPs/B ridge point and wave width (`M=16384, N=4096`, `K=512` vs `K=1024`)
+            // so quotes are compute/schedule-bound rather than DRAM-tail-bound and replay grows across waves.
+            let req_small = GemmPlanRequest { m: 16384, n: 4096, ..make_req(512, GemmGatherMode::None) };
+            let req_wide = GemmPlanRequest { m: 16384, n: 4096, ..make_req(1024, GemmGatherMode::None) };
+            let hooks_a = Hooks { epilogue: None, a: Some(read_a), b: None };
+            let bare_s_p = plan_grouped_tgmm_called(make_spec(req_small), facts, Hooks::default()).unwrap();
+            let hook_s_p = plan_grouped_tgmm_called(make_spec(req_small), facts, hooks_a).unwrap();
+            let bare_w_p = plan_grouped_tgmm_called(make_spec(req_wide), facts, Hooks::default()).unwrap();
+            let hook_w_p = plan_grouped_tgmm_called(make_spec(req_wide), facts, hooks_a).unwrap();
+            // Hooked A stages MN-major (`uses_tma == false`) while unhooked B retains hardware TMA (`b_uses_tma == true`).
+            assert!(!hook_s_p.launch_plan.unwrap().uses_tma && hook_s_p.launch_plan.unwrap().b_uses_tma);
+            assert!(bare_s_p.launch_plan.unwrap().uses_tma && bare_s_p.launch_plan.unwrap().b_uses_tma);
+            let d_small = gemm_plan_seconds(&req_small, &hook_s_p.launch_plan.unwrap(), &facts, hooks_a.reads()).unwrap().unwrap()
+                - gemm_plan_seconds(&req_small, &bare_s_p.launch_plan.unwrap(), &facts, GemmReads::NONE).unwrap().unwrap();
+            let d_wide = gemm_plan_seconds(&req_wide, &hook_w_p.launch_plan.unwrap(), &facts, hooks_a.reads()).unwrap().unwrap()
+                - gemm_plan_seconds(&req_wide, &bare_w_p.launch_plan.unwrap(), &facts, GemmReads::NONE).unwrap().unwrap();
+            assert!(d_small > 0.0, "hooked TGMM MN-major hook quote must exceed bare TMA: {d_small}");
+            assert!(d_wide > d_small, "hooked TGMM replay penalty must grow with tiles_n: {d_wide} vs {d_small}");
+
+            // Hooked B element count (`valid_b`) scales with `ceil(N / tile_m)`, not `G * ceil(N / tile_m)`:
+            // each token belongs to one group, so at fixed `M, N=128, K=128` increasing `G` from 1 to 64
+            // must not inflate the B-hooked quote delta by 64x.
+            let hooks_b = Hooks { epilogue: None, a: None, b: Some(read_a) };
+            let req_g1 = GemmPlanRequest { groups: 1, ..req_small };
+            let req_g64 = GemmPlanRequest { groups: 64, ..req_small };
+            let bare_g1 = plan_grouped_tgmm_called(make_spec(req_g1), facts, Hooks::default()).unwrap();
+            let hook_g1 = plan_grouped_tgmm_called(make_spec(req_g1), facts, hooks_b).unwrap();
+            let bare_g64 = plan_grouped_tgmm_called(make_spec(req_g64), facts, Hooks::default()).unwrap();
+            let hook_g64 = plan_grouped_tgmm_called(make_spec(req_g64), facts, hooks_b).unwrap();
+            assert!(hook_g1.launch_plan.unwrap().uses_tma && !hook_g1.launch_plan.unwrap().b_uses_tma);
+            assert!(hook_g64.launch_plan.unwrap().uses_tma && !hook_g64.launch_plan.unwrap().b_uses_tma);
+            let db_g1 = gemm_plan_seconds(&req_g1, &hook_g1.launch_plan.unwrap(), &facts, hooks_b.reads()).unwrap().unwrap()
+                - gemm_plan_seconds(&req_g1, &bare_g1.launch_plan.unwrap(), &facts, GemmReads::NONE).unwrap().unwrap();
+            let db_g64 = gemm_plan_seconds(&req_g64, &hook_g64.launch_plan.unwrap(), &facts, hooks_b.reads()).unwrap().unwrap()
+                - gemm_plan_seconds(&req_g64, &bare_g64.launch_plan.unwrap(), &facts, GemmReads::NONE).unwrap().unwrap();
+            assert!(db_g1 > 0.0 && db_g64 > 0.0 && db_g64 <= db_g1 * 2.0,
+                "B-hooked quote delta must not multiply by G=64: g1={db_g1} g64={db_g64}");
+
+            // Split-K pair sums with gathered B (`GatheredSteps`) also keep `uses_tma == false && b_uses_tma == false`.
+            let req_pair = make_req(128, GemmGatherMode::GatheredSteps);
+            let pair = plan_grouped_tgmm_pair(
+                make_spec(req_pair),
+                facts,
+                Hooks { epilogue: Some(&ep), a: Some(read_a), b: None },
+            )
+            .unwrap()
+            .expect("GatheredSteps M=4096 N=K=128 G=4 epilogue auto-splits into pair");
+            assert!(!pair.sums.launch_plan.unwrap().uses_tma && !pair.sums.launch_plan.unwrap().b_uses_tma);
+
+            // Deterministic split pinning must pin BOTH bare and fused (no fictitious bare pair):
+            // an omitted `requested_splits` under `deterministic=true` must produce the exact same
+            // decision and saved-seconds estimate as an explicit `requested_splits=1`.
+            let make_det_graph = |explicit_split_1: bool| {
+                let mut dg = Graph::default();
+                let (_, dx) = dg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [4096, 128])]);
+                let (_, dw) = dg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [128])]);
+                let (_, db) = dg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [4096, 128])]);
+                let (_, doffs) = dg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::S32, [5])]);
+                let (_, dgath) = dg.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::S32, [4096])]);
+                let (_, dnorm) = dg.push_node(
+                    Op::Composite {
+                        name: "rime.row_norm_fwd".into(),
+                        version: 1,
+                        attrs: vec![
+                            ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                            ("eps".into(), AttrVal::F64(1e-6)),
+                        ],
+                    },
+                    vec![dx[0], dw[0]],
+                    vec![Shape::new(FusionDtype::Bf16, [4096, 128]), Shape::new(FusionDtype::F32, [4096])],
+                );
+                let mut tattrs = vec![
+                    ("gather_mode".into(), AttrVal::Str("gathered_steps".into())),
+                    ("hook".into(), AttrVal::Str(ep.canonical())),
+                ];
+                if explicit_split_1 {
+                    tattrs.push(("requested_splits".into(), AttrVal::I64(1)));
+                }
+                let (_, dtgmm) = dg.push_node(
+                    Op::Composite { name: "rime.grouped_tgmm".into(), version: 1, attrs: tattrs },
+                    vec![dnorm[0], db[0], doffs[0], dgath[0]],
+                    vec![Shape::new(FusionDtype::Bf16, [4, 128, 128])],
+                );
+                dg.outputs = vec![dtgmm[0], dnorm[1]];
+                dg
+            };
+            let det_opts = RewriteOptions {
+                deterministic: true,
+                use_cost_gate: false,
+                ..RewriteOptions::default()
+            };
+            let det_auto = rewrite_graph_admitted(&make_det_graph(false), target, &det_opts).unwrap();
+            let det_explicit = rewrite_graph_admitted(&make_det_graph(true), target, &det_opts).unwrap();
+            assert_eq!(det_auto.replacements.len(), 2);
+            assert_eq!(det_explicit.replacements.len(), 2);
+            let auto_saved = det_auto
+                .replacements
+                .iter()
+                .find(|r| r.composite_name == "rime.row_norm_fwd")
+                .unwrap()
+                .estimated_saved_seconds;
+            let explicit_saved = det_explicit
+                .replacements
+                .iter()
+                .find(|r| r.composite_name == "rime.row_norm_fwd")
+                .unwrap()
+                .estimated_saved_seconds;
+            assert!(
+                (auto_saved - explicit_saved).abs() < 1e-12,
+                "deterministic TGMM bare vs fused must both pin splits=1: auto={auto_saved} vs explicit={explicit_saved}",
+            );
+            let det_tgmm = det_auto
+                .replacements
+                .iter()
+                .find(|r| r.composite_name == "rime.grouped_tgmm")
+                .unwrap();
+            assert!(
+                det_tgmm
+                    .attrs
+                    .iter()
+                    .any(|(k, v)| k == "requested_splits" && *v == AttrVal::I64(1)),
+                "deterministic TGMM split replacement must pin requested_splits=1"
+            );
+        }
 
         // (iii) Precision preservation: `accurate=true` RMSNorm must propagate `accurate=true` to
         // consumers rematerializing `rsqrt(msq)`.
@@ -1748,7 +2132,7 @@ mod tests {
             vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
         );
         ag.outputs = vec![aout[0]];
-        let aplan = assert_all_plan_and_compile(&ag, &["rime.row_norm_fwd", "rime.gemm"]);
+        let aplan = assert_all_plan_and_compile("accurate", &ag, &["rime.row_norm_fwd", "rime.gemm"]);
         assert!(
             aplan.replacements[1]
                 .attrs

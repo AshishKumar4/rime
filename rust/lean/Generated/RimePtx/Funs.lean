@@ -19448,7 +19448,7 @@ def codegen.gemm.plan.plan_weight_only_gmm
       codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::read_rows]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3160:0-3172:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3181:0-3193:1 -/
 def codegen.gemm.plan.read_rows
   (rows : codegen.gemm.plan.GemmRows) (reads : codegen.gemm.plan.GemmReads)
   (apart : Bool) :
@@ -19482,6 +19482,43 @@ def codegen.gemm.plan.read_rows
   let ro1 ← lift (core.option.Option.unwrap_or reads.b rows1.b_raw)
   ok { rows1 with a_tma := b2, b_tma := b3, a_raw := ro, b_raw := ro1 }
 
+/-- [rime_ptx::codegen::gemm::plan::raw_is_elements]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3158:0-3163:1 -/
+def codegen.gemm.plan.raw_is_elements
+  (raw : Option codegen.gemm.plan.RawOperand) : Result Bool := do
+  match raw with
+  | none => ok true
+  | some ro =>
+    match ro with
+    | codegen.gemm.plan.RawOperand.Elements _ => ok true
+    | codegen.gemm.plan.RawOperand.Packed _ _ => ok false
+
+/-- [rime_ptx::codegen::gemm::plan::tgmm_mn_reads_supported]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3166:0-3168:1 -/
+def codegen.gemm.plan.tgmm_mn_reads_supported
+  (reads : codegen.gemm.plan.GemmReads) : Result Bool := do
+  let b ← codegen.gemm.plan.raw_is_elements reads.a
+  if b
+  then codegen.gemm.plan.raw_is_elements reads.b
+  else ok false
+
+/-- [rime_ptx::codegen::gemm::plan::stages_apart]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3172:0-3174:1 -/
+def codegen.gemm.plan.stages_apart
+  (req : codegen.gemm.plan.GemmPlanRequest)
+  (family : codegen.legalize.NvidiaIsaFamily)
+  (reads : codegen.gemm.plan.GemmReads) :
+  Result Bool
+  := do
+  let b ← codegen.gemm.plan.stages_rows req family
+  if b
+  then ok true
+  else
+    let b1 ← codegen.gemm.plan.tgmm_mn_rows req
+    if b1
+    then codegen.gemm.plan.tgmm_mn_reads_supported reads
+    else ok false
+
 /-- [rime_ptx::codegen::gemm::plan::gemm_a_rows_tma_aligned]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3098:0-3106:1 -/
 def codegen.gemm.plan.gemm_a_rows_tma_aligned
@@ -19501,7 +19538,7 @@ def codegen.gemm.plan.gemm_a_rows_tma_aligned
   else codegen.gemm.plan.gemm_row_stride_tma_aligned req.dtype req.k
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_plan_for_b]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3110:0-3153:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3110:0-3154:1
     Visibility: public -/
 def codegen.gemm.plan.derive_gemm_plan_for_b
   (req : codegen.gemm.plan.GemmPlanRequest)
@@ -19575,7 +19612,7 @@ def codegen.gemm.plan.derive_gemm_plan_for_b
                       req.k
                   else ok false
                 else ok b_tma
-            let b3 ← codegen.gemm.plan.stages_rows req facts.family
+            let apart ← codegen.gemm.plan.stages_apart req facts.family reads
             let gr ←
               codegen.gemm.plan.read_rows
                 {
@@ -19584,7 +19621,7 @@ def codegen.gemm.plan.derive_gemm_plan_for_b
                   b_n_minor := b_n_minor1,
                   a_raw := (codegen.gemm.plan.RawOperand.Elements req.dtype),
                   b_raw := (codegen.gemm.plan.RawOperand.Elements req.dtype)
-                } reads b3
+                } reads apart
             codegen.gemm.plan.plan_gemm_rows req facts gr
       else
         ok (core.result.Result.Err
