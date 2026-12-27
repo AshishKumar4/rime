@@ -466,10 +466,10 @@ fields!(DeviceTarget {
 });
 variants!(ArchSuffix { 0 => Base, 1 => Accelerated });
 
-use crate::cluster::{Answer, Node, Question};
+use crate::cluster::{Answer, Node as Process, Question};
 use crate::exchange::Message;
-fields!(Node { process, partition, count, model, device, memory, links, build, host });
-fields!(Question { session, count, ticket, rank, message });
+fields!(Process { process, partition, count, model, device, memory, links, build, host, namespace, addresses });
+fields!(Question { session, owners, ticket, rank, message });
 fields!(Answer { ticket, values, error });
 variants!(Message {
     0 => Gather { group, result, mine },
@@ -497,7 +497,7 @@ macro_rules! packets {
     )*};
 }
 
-packets!(Node, Question, Answer);
+packets!(Process, Question, Answer);
 
 fields!(Exchange { kind, groups });
 variants!(Kind {

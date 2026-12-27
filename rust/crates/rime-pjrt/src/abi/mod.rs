@@ -812,6 +812,43 @@ struct Bootstrap {
     put_arg: *mut c_void,
 }
 
+/// Active IP addresses that other network namespaces can reach. A
+/// hostname can resolve only to a loopback alias inside a container.
+pub(crate) fn interfaces() -> Result<Vec<String>, Error> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let mut head = null_mut();
+    // SAFETY: getifaddrs initializes a list that lives until freeifaddrs.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return Err(Error::unavailable(std::io::Error::last_os_error().to_string()));
+    }
+    let mut found = Vec::new();
+    let mut next = head;
+    // SAFETY: each entry and its optional address belong to this list.
+    // The family tag determines the concrete sockaddr representation.
+    unsafe {
+        while let Some(entry) = next.as_ref() {
+            next = entry.ifa_next;
+            if entry.ifa_flags & libc::IFF_UP as u32 == 0 || entry.ifa_addr.is_null() { continue; }
+            let ip = match i32::from((*entry.ifa_addr).sa_family) {
+                libc::AF_INET => {
+                    let addr = (*entry.ifa_addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr;
+                    IpAddr::V4(Ipv4Addr::from(addr.to_ne_bytes()))
+                }
+                libc::AF_INET6 => {
+                    let addr = (*entry.ifa_addr.cast::<libc::sockaddr_in6>()).sin6_addr;
+                    let ip = Ipv6Addr::from(addr.s6_addr);
+                    if ip.is_unicast_link_local() { continue; }
+                    IpAddr::V6(ip)
+                }
+                _ => continue,
+            };
+            if !ip.is_loopback() && !ip.is_unspecified() { found.push(ip.to_string()); }
+        }
+        libc::freeifaddrs(head);
+    }
+    Ok(found)
+}
+
 impl Store for Bootstrap {
     fn get(&self, key: &str) -> Result<Vec<u8>, Error> {
         let mut args = PJRT_KeyValueGetCallback_Args {
@@ -1324,6 +1361,7 @@ functions! {
                 field(options, offset_of!(PJRT_ExecuteOptions, $name), |options| &options.$name)
             };
         }
+        let invocation = loaded.executable.begin(option!(launch_id).unwrap_or_default());
         let count = loaded.devices.len();
         let (sends, recvs) = (option!(num_send_ops).unwrap_or(0), option!(num_recv_ops).unwrap_or(0));
         let mut transfers: Vec<Arc<dyn Transfers>> = Vec::new();
@@ -1358,7 +1396,8 @@ functions! {
             lists.iter().try_for_each(|list| present(*list))?;
         }
         let places = loaded.devices.iter().copied().zip(loaded.memories.iter().copied());
-        for (nth, ((results, done), place)) in loaded.executable.execute(&buffers, keep, &transfers)?.into_iter().zip(places).enumerate() {
+        let outputs = loaded.executable.execute_with(invocation, &buffers, keep, &transfers)?;
+        for (nth, ((results, done), place)) in outputs.into_iter().zip(places).enumerate() {
             for (result, buffer) in results.into_iter().enumerate() {
                 lists[nth].add(result).write(BufferHandle::give(buffer, place));
             }

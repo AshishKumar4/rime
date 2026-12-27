@@ -59,14 +59,13 @@ pub struct Target {
 }
 
 impl Target {
-    /// Addresses in a different process cannot occur in a device's
-    /// mapped receive table, even on a shared physical host.
-    fn across(&self, devices: &[i64], exchange: &Exchange) -> bool {
-        let process = |rank: u32| {
-            let id = *devices.get(rank as usize)?;
-            Some(self.topology.location(id)?.process)
-        };
-        exchange.groups.iter().any(|group| group.windows(2).any(|pair| process(pair[0]) != process(pair[1])))
+    /// All ranks in a direct group must be able to address each
+    /// other, including when every device belongs to one process.
+    fn connected(&self, devices: &[i64], what: &Exchange) -> bool {
+        what.groups.iter().all(|group| group.iter().all(|&src| group.iter().all(|&dst| {
+            src == dst || devices.get(src as usize).zip(devices.get(dst as usize))
+                .is_some_and(|(&a, &b)| self.peers.contains(&(a, b)))
+        })))
     }
 
     /// The catalog part used for pricing. An offline compile that names
@@ -88,11 +87,7 @@ impl Target {
         let words = matches!(shapes, [s] if s.count() == 1 && matches!(s.element, Element::S32 | Element::U32));
         let supported = matches!(what.kind, Kind::AllGather { .. } | Kind::AllToAll { .. })
             || words && what.kind == Kind::AllReduce(Binary::Maximum);
-        self.device.is_some() && supported
-            && what.groups.iter().all(|group| group.iter().all(|&src| group.iter().all(|&dst| {
-                src == dst || devices.get(src as usize).zip(devices.get(dst as usize))
-                    .is_some_and(|(&a, &b)| self.peers.contains(&(a, b)))
-            })))
+        self.device.is_some() && supported && self.connected(devices, what)
     }
 
     /// Loading the same code onto a different topology can change which
@@ -100,7 +95,7 @@ impl Target {
     pub(crate) fn same_routes(&self, steps: &[Step], devices: &[i64]) -> bool {
         steps.iter().all(|step| match &step.action {
             Action::Peer(what, shapes) => self.direct(devices, what, shapes),
-            Action::Exchange(what, _) if what.kind == Kind::RaggedAllToAll => !self.across(devices, what),
+            Action::Exchange(what, _) if what.kind == Kind::RaggedAllToAll => self.connected(devices, what),
             Action::Exchange(what, shapes) => !self.direct(devices, what, shapes),
             Action::Loop { steps, .. } => self.same_routes(steps, devices),
             _ => true,
@@ -829,7 +824,7 @@ impl Placer<'_> {
                 let shapes: Vec<_> = reads.iter().map(|value| self.program.values[*value].clone()).collect();
                 if self.target.direct(&self.target.devices, &what, &shapes) {
                     Action::Peer(what, shapes)
-                } else if what.kind == Kind::RaggedAllToAll && self.target.across(&self.target.devices, &what) {
+                } else if what.kind == Kind::RaggedAllToAll && !self.target.connected(&self.target.devices, &what) {
                     self.remote_rows(steps, what, &shapes, &from, to[0])?;
                     assembly.finish(&writes, &to, steps.len() - 1);
                     if self.program.origins.contains_key(&writes[0]) {

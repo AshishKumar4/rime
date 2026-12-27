@@ -1,0 +1,80 @@
+use std::sync::{Barrier, Condvar, Mutex};
+use std::thread;
+
+use super::*;
+use crate::exchange::Peers;
+
+#[derive(Default)]
+struct Bootstrap(Mutex<HashMap<String, Vec<u8>>>, Condvar);
+
+impl Store for Bootstrap {
+    fn put(&self, key: &str, value: &[u8]) -> Result<(), Error> {
+        self.0.lock().unwrap().insert(key.to_owned(), value.to_vec());
+        self.1.notify_all();
+        Ok(())
+    }
+
+    fn get(&self, key: &str) -> Result<Vec<u8>, Error> {
+        let known = self.1.wait_while(self.0.lock().unwrap(), |keys| !keys.contains_key(key)).unwrap();
+        Ok(known[key].clone())
+    }
+}
+
+#[test]
+fn distributed_owners_match_turns_and_release_failed_ranks() {
+    let teams = {
+        let store = Bootstrap::default();
+        thread::scope(|scope| {
+            let connect = &store;
+            let workers = [0, 1, 2].map(|process| scope.spawn(move || {
+                let mut target = Target { devices: vec![0], ..Target::default() };
+                let nodes = Processes { process, count: 3, partition: None };
+                let cluster = Cluster::connect(&mut target, nodes, connect).unwrap();
+                Team::new(&[1, 0], &target.topology, Some(&cluster), "program").unwrap()
+            }));
+            workers.map(|worker| worker.join().unwrap())
+        })
+    };
+    let [zero, one, outside] = teams;
+    drop(outside);
+    // The first process fails a local check before rank admission. The
+    // second must not consume a contribution from a later execution.
+    drop(zero.begin(7));
+    assert!(one.begin(7).admit(false).is_err());
+    let gate = Barrier::new(2);
+    let run = |team: Team| {
+        let rank = team.ranks()[0];
+        assert!(team.begin(10 + rank as i32).admit(false).is_err());
+        let mut call = team.begin(12);
+        let idle = if rank == 0 { vec![1, 3] } else { vec![3, 2] };
+        assert_eq!(call.instance(&idle).unwrap(), 3);
+        let transfers = call.transfers(&team).unwrap();
+        gate.wait();
+        if rank == 0 { transfers.fail(); } else { assert!(transfers.ready(0, &[0, 1], 1).is_err()); }
+        drop(transfers);
+        let result = team.run(team.begin(20), vec![rank], |peer, id| {
+            let all = peer.gather(&[1, 0], vec![id as u8])?;
+            Ok(all.iter().map(|bytes| bytes[0]).collect::<Vec<_>>())
+        }).unwrap();
+        assert_eq!(result, [vec![1, 0]]);
+        // Both components can be ready at once. Their enqueue order
+        // must agree across processes, regardless of worker wake order.
+        let order = Mutex::new(Vec::new());
+        let turns = [team.begin(21), team.begin(22)];
+        thread::scope(|scope| {
+            for (id, mut turn) in turns.into_iter().enumerate() {
+                let order = &order;
+                scope.spawn(move || {
+                    let _permit = turn.admit(true).unwrap();
+                    order.lock().unwrap().push(id);
+                });
+            }
+        });
+        order.into_inner().unwrap()
+    };
+    thread::scope(|scope| {
+        let first = scope.spawn(|| run(zero));
+        let second = run(one);
+        assert_eq!(first.join().unwrap(), second);
+    });
+}

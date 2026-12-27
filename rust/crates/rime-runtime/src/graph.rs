@@ -386,6 +386,7 @@ pub(crate) struct Executable {
     launchable: sys::CUgraphExec,
     /// Participating ranks in this uninterrupted piece of a host replay.
     participants: Option<Arc<[usize]>>,
+    boundary: usize,
     /// The kernels its nodes launch.
     functions: Vec<Arc<EntryPoint>>,
 }
@@ -408,6 +409,7 @@ impl Executable {
             graph,
             launchable: null_mut(),
             participants: None,
+            boundary: 0,
             functions: Vec::new(),
         })
     }
@@ -538,8 +540,11 @@ pub struct Rendezvous {
     queues: Vec<Arc<Mutex<Stream>>>,
     abort: Box<dyn Fn() + Send + Sync>,
     arrivals: Mutex<Arrivals>,
+    distributed: Option<Box<Admit>>,
     changed: Condvar,
 }
+
+type Admit = dyn Fn(usize, &[usize], usize) -> Result<Box<dyn Send>, RuntimeError> + Send + Sync;
 
 type Arrivals = Option<Vec<Option<(Arc<Run>, usize)>>>;
 
@@ -548,7 +553,14 @@ impl Rendezvous {
         order: Arc<Mutex<()>>, queues: Vec<Arc<Mutex<Stream>>>, abort: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         let arrivals = Mutex::new(Some(vec![None; queues.len()]));
-        Self { order, queues, abort: Box::new(abort), arrivals, changed: Condvar::new() }
+        Self { order, queues, abort: Box::new(abort), arrivals, changed: Condvar::new(), distributed: None }
+    }
+
+    /// The returned grant keeps this queue's place in the global
+    /// submission order until the driver has accepted the launch.
+    pub fn distributed(mut self, admit: impl Fn(usize, &[usize], usize) -> Result<Box<dyn Send>, RuntimeError> + Send + Sync + 'static) -> Self {
+        self.distributed = Some(Box::new(admit));
+        self
     }
 
     /// Release all arrivals when any participant fails to submit.
@@ -557,7 +569,21 @@ impl Rendezvous {
         self.changed.notify_all();
     }
 
+    fn enqueue(&self, rank: usize, run: &Run, nth: usize) -> Result<(), DriverError> {
+        let exec = &run.executables[nth];
+        exec.context.bind_to_thread()?;
+        let queue = self.queues[rank].lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: each caller retains its run, leases and graph lock until
+        // this component has submitted its work.
+        unsafe { sys::cuGraphLaunch(exec.launchable, queue.raw().cu_stream()) }.result()
+    }
+
     fn submit(&self, rank: usize, run: &Arc<Run>, nth: usize, group: &Arc<[usize]>) -> Result<(), RuntimeError> {
+        if let Some(admit) = &self.distributed {
+            let _grant = admit(rank, group, run.executables[nth].boundary)?;
+            let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+            return self.enqueue(rank, run, nth).map_err(RuntimeError::from);
+        }
         let stopped = || RuntimeError::Peer { rank };
         let mut pending = self.arrivals.lock().unwrap_or_else(PoisonError::into_inner);
         let arrivals = pending.as_mut().ok_or_else(stopped)?;
@@ -572,14 +598,7 @@ impl Rendezvous {
             let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
             for &r in group.iter() {
                 let (run, graph) = arrivals[r].as_ref().expect("all ranks present");
-                let exec = &run.executables[*graph];
-                let submitted = exec.context.bind_to_thread().and_then(|()| {
-                    let queue = self.queues[r].lock().unwrap_or_else(PoisonError::into_inner);
-                    // SAFETY: each arrival retains its run, leases and graph
-                    // lock until the group has been submitted on its queues.
-                    unsafe { sys::cuGraphLaunch(exec.launchable, queue.raw().cu_stream()) }.result()
-                });
-                if let Err(why) = submitted {
+                if let Err(why) = self.enqueue(r, run, *graph) {
                     // A prior rank may be waiting in this collective.
                     // Cancel before touching any of its queues again.
                     (self.abort)();
@@ -986,23 +1005,49 @@ impl Graph {
     /// the same submission boundaries everywhere, even on ranks where
     /// the local capture alone could run in a conditional graph.
     pub fn coordinate(graphs: &mut [&mut Self]) -> Result<(), RuntimeError> {
-        let ranks: Vec<_> = (0..graphs.len() as u32).collect();
-        Self::coordinate_on(graphs, &ranks)
-    }
-
-    /// The queues belong to this process. Collective ranks belong to
-    /// the global assignment, including devices on other processes.
-    pub fn coordinate_on(graphs: &mut [&mut Self], ranks: &[u32]) -> Result<(), RuntimeError> {
-        if graphs.len() != ranks.len() || !ranks.windows(2).all(|pair| pair[0] < pair[1]) {
-            return Err(RuntimeError::Collective("graphs must follow addressable partition order".into()));
-        }
         if graphs.is_empty() { return Ok(()); }
         let mut plans = Vec::with_capacity(graphs.len());
         for graph in graphs {
             let State::Unbuilt(plan) = &mut graph.state else { return Err(RuntimeError::Unbuilt) };
             plans.push(plan.as_mut());
         }
-        coordinate(&mut plans, ranks)
+        coordinate(&mut plans)
+    }
+
+    /// Compute the same control components on all processes. Membership
+    /// is global, including indirect paths through another process.
+    pub fn coordinate_distributed(
+        &mut self, rank: usize, mut exchange: impl FnMut(&[u8]) -> std::io::Result<Vec<Vec<u8>>>,
+    ) -> Result<(), RuntimeError> {
+        let State::Unbuilt(plan) = &mut self.state else { return Err(RuntimeError::Unbuilt) };
+        let mine = contacts(plan);
+        let mut message = Vec::new();
+        for group in &mine {
+            for value in std::iter::once(group.len()).chain(group.iter().copied()) {
+                message.extend_from_slice(&(value as u64).to_le_bytes());
+            }
+        }
+        let all = all_well(&mut exchange, &message)?;
+        let count = all.len();
+        let mut peers = Vec::with_capacity(count);
+        for (source, bytes) in all.iter().enumerate() {
+            let bad = || RuntimeError::Peer { rank: source };
+            let (words, tail) = bytes.as_chunks::<8>();
+            if !tail.is_empty() { return Err(bad()); }
+            let mut words = words.iter().map(|word| u64::from_le_bytes(*word) as usize);
+            let mut groups = Vec::new();
+            while let Some(n) = words.next() {
+                if n > words.len() { return Err(bad()); }
+                let group: Vec<_> = words.by_ref().take(n).collect();
+                if group.iter().any(|&id| id >= count) { return Err(bad()); }
+                groups.push(group);
+            }
+            peers.push(groups);
+        }
+        let mut components = components(&peers)?;
+        if rank >= count { return Err(RuntimeError::Peer { rank }); }
+        plan.groups = components.swap_remove(rank);
+        Ok(())
     }
 
     pub(crate) fn compile(
@@ -1168,15 +1213,15 @@ fn loop_slots(frame: &Frame, into: &mut Vec<usize>) {
     }
 }
 
-fn coordinate(plans: &mut [&mut Prepared], ranks: &[u32]) -> Result<(), RuntimeError> {
-    fn contacts(frame: &Frame, control: &[Control], groups: &mut Vec<Vec<usize>>) {
+fn contacts(plan: &Prepared) -> Vec<Vec<usize>> {
+    fn visit(frame: &Frame, control: &[Control], groups: &mut Vec<Vec<usize>>) {
         for node in &frame.nodes {
             match &node.action {
                 Action::Transfer { .. } => groups.push(Vec::new()),
                 Action::Loop { condition, body, .. } => {
                     let cut = control[*condition] == Control::Host;
                     if cut { groups.push(Vec::new()); }
-                    contacts(body, control, groups);
+                    visit(body, control, groups);
                     if cut { groups.push(Vec::new()); }
                 }
                 Action::Collective { among, .. } | Action::Send { among: Some(among), .. } => {
@@ -1186,6 +1231,12 @@ fn coordinate(plans: &mut [&mut Prepared], ranks: &[u32]) -> Result<(), RuntimeE
             }
         }
     }
+    let mut groups = vec![Vec::new()];
+    visit(&plan.frame, &plan.control, &mut groups);
+    groups
+}
+
+fn coordinate(plans: &mut [&mut Prepared]) -> Result<(), RuntimeError> {
     let mismatch = || RuntimeError::Collective("different SPMD control regions".into());
     let conditions: Vec<_> = plans.iter().map(|p| {
         let mut slots = Vec::new();
@@ -1204,13 +1255,20 @@ fn coordinate(plans: &mut [&mut Prepared], ranks: &[u32]) -> Result<(), RuntimeE
         for (&cut, slot) in host.iter().zip(slots) {
             if cut { plan.control[slot] = Control::Host; }
         }
-        let mut local = vec![Vec::new()];
-        contacts(&plan.frame, &plan.control, &mut local);
-        plan.groups = vec![None; local.len()];
-        peers.push(local);
+        peers.push(contacts(plan));
     }
-    let count = plans[0].groups.len();
-    if plans.iter().any(|p| p.groups.len() != count) { return Err(mismatch()); }
+    for (plan, groups) in plans.iter_mut().zip(components(&peers)?) { plan.groups = groups; }
+    Ok(())
+}
+
+type Boundaries = Vec<Option<Arc<[usize]>>>;
+
+fn components(peers: &[Vec<Vec<usize>>]) -> Result<Vec<Boundaries>, RuntimeError> {
+    let count = peers[0].len();
+    if peers.iter().any(|plan| plan.len() != count) {
+        return Err(RuntimeError::Collective("different SPMD control regions".into()));
+    }
+    let mut plans = vec![vec![None; count]; peers.len()];
     // Every connected component at a boundary can submit independently.
     // The schedule's agreement check proves its participants take the
     // same number of turns through the surrounding communication loops.
@@ -1223,19 +1281,15 @@ fn coordinate(plans: &mut [&mut Prepared], ranks: &[u32]) -> Result<(), RuntimeE
             let mut next = 0;
             while next < members.len() {
                 for &peer in &peers[members[next]][piece] {
-                    if let Ok(local) = ranks.binary_search(&(peer as u32))
-                        && !std::mem::replace(&mut seen[local], true)
-                    {
-                        members.push(local);
-                    }
+                    if !std::mem::replace(&mut seen[peer], true) { members.push(peer); }
                 }
                 next += 1;
             }
             let members: Arc<[usize]> = members.into();
-            for &peer in members.iter() { plans[peer].groups[piece] = Some(members.clone()); }
+            for &peer in members.iter() { plans[peer][piece] = Some(members.clone()); }
         }
     }
-    Ok(())
+    Ok(plans)
 }
 
 impl Prepared {
@@ -1289,7 +1343,7 @@ impl Prepared {
             staging_bytes: 0,
             stop: cancel.as_ref().map_or(0, Cancellation::address),
             control,
-            groups: groups.into_iter(),
+            groups: groups.into_iter().enumerate(),
             first: Some(first),
             executables: Vec::new(),
             current: 0,
@@ -1450,7 +1504,7 @@ struct Builder<'a> {
     staging_bytes: usize,
     stop: u64,
     control: Vec<Control>,
-    groups: std::vec::IntoIter<Option<Arc<[usize]>>>,
+    groups: std::iter::Enumerate<std::vec::IntoIter<Option<Arc<[usize]>>>>,
     /// The graph made first, until a piece takes it; the graphs of the run, and the one it is adding to.
     first: Option<Executable>,
     executables: Vec<Executable>,
@@ -1527,10 +1581,11 @@ impl Builder<'_> {
         (frame, plan): (&Frame, &StepPlan),
         range: Range<usize>,
     ) -> Result<(), RuntimeError> {
-        let participants = self.groups.next().flatten();
+        let (boundary, participants) = self.groups.next().unwrap_or_default();
         if !range.is_empty() {
             pieces.push(self.graph_of(frame, plan, range)?);
             self.executables[self.current].participants = participants;
+            self.executables[self.current].boundary = boundary;
         }
         Ok(())
     }

@@ -12,7 +12,7 @@ use crate::Error;
 use crate::client::{Backend, Event, Held, Loaded, Memory, Release, Run};
 use crate::compile::{Action, Compiled, Target};
 use crate::eval::{self, Bytes};
-use crate::cluster::Team;
+use crate::cluster::{Invocation, Team};
 use crate::exchange::Peers;
 use crate::program::Space;
 
@@ -261,9 +261,9 @@ impl HostProgram {
 }
 
 impl Loaded for HostProgram {
-    fn run(&self, runs: Vec<Run>) -> Result<Vec<Event>, Error> {
+    fn run(&self, runs: Vec<Run>, invocation: Invocation) -> Result<Vec<Event>, Error> {
         let runs = runs.into_iter().enumerate().collect();
-        let ends = self.team.run(runs, |peer, (local, run)| self.run_one(local, run, &peer))?;
+        let ends = self.team.run(invocation, runs, |peer, (local, run)| self.run_one(local, run, &peer))?;
         Ok(ends.into_iter().map(|()| Event::over(Ok(()))).collect())
     }
 

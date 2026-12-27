@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 
 use crate::compile::{Compiled, Target, compile, fit};
-use crate::cluster::{Cluster, Processes, Store, Team};
+use crate::cluster::{Cluster, Invocation, Processes, Store, Team};
 use crate::options::Options;
 use crate::program::{Program, Shape, Space};
 use crate::{Element, Error, serial};
@@ -155,7 +155,7 @@ pub trait Loaded: Send + Sync {
     ///
     /// Of programs that use the same memory, each finds it as those started before it leave it, and changes it only when
     /// they are done with it, whether or not they are over when this returns.
-    fn run(&self, runs: Vec<Run>) -> Result<Vec<Event>, Error>;
+    fn run(&self, runs: Vec<Run>, invocation: Invocation) -> Result<Vec<Event>, Error>;
 
     /// Bytes of machine code it is.
     fn code_bytes(&self) -> usize;
@@ -345,6 +345,14 @@ impl Client {
             return self.load(compiled, (made.code, given), devices);
         }
         fit(&compiled.program, &asked)?;
+        let mut compiled = compiled;
+        if self.cluster.is_some() {
+            // The binary may have come from another device order, or
+            // even a topology with other links that it never used.
+            let options = Options { devices: devices.clone(), ..asked };
+            let digest = crate::fingerprint::fingerprint(&Program::read(&made.code)?, &options, target);
+            compiled.fingerprint = rime_canon::framing::to_hex(&digest);
+        }
         self.load(compiled, (made.code, given), devices)
     }
 
@@ -368,9 +376,9 @@ impl Client {
         let compiled = Arc::new(compiled);
         let team = Team::new(&devices, &self.backend.target().topology, self.cluster.as_ref(), &compiled.fingerprint)?;
         let local = team.local_devices().collect();
-        let loaded = self.backend.load(Arc::clone(&compiled), team)?;
+        let loaded = self.backend.load(Arc::clone(&compiled), team.clone())?;
         let backend = Arc::clone(&self.backend);
-        Ok(Executable { backend, compiled, devices, local, code, options, loaded: Mutex::new(Some(loaded)) })
+        Ok(Executable { backend, compiled, devices, local, team, code, options, loaded: Mutex::new(Some(loaded)) })
     }
 
     /// A tensor in `device`'s memory `space` with these elements, in row-major order.
@@ -537,6 +545,7 @@ impl Buffer {
 /// A program compiled for some devices.
 pub struct Executable {
     backend: Arc<dyn Backend>,
+    team: Team,
     compiled: Arc<Compiled>,
     devices: Vec<i64>,
     /// Addressable devices, in the same order as the global assignment.
@@ -601,6 +610,14 @@ impl Executable {
         args: &[&Buffer],
         keep: &[i64],
         transfers: &[Arc<dyn Transfers>],
+    ) -> Result<Vec<(Vec<Buffer>, Event)>, Error> {
+        self.execute_with(self.begin(0), args, keep, transfers)
+    }
+
+    pub(crate) fn begin(&self, launch_id: i32) -> Invocation { self.team.begin(launch_id) }
+
+    pub(crate) fn execute_with(
+        &self, invocation: Invocation, args: &[&Buffer], keep: &[i64], transfers: &[Arc<dyn Transfers>],
     ) -> Result<Vec<(Vec<Buffer>, Event)>, Error> {
         let loaded = lock(&self.loaded).clone();
         let loaded = loaded.ok_or_else(|| Error::precondition("the program was deleted"))?;
@@ -706,7 +723,7 @@ impl Executable {
         // Whatever comes of the run, there is no telling what they hold after it.
         taking.iter_mut().for_each(|memory| drop(memory.take()));
         drop(taking);
-        let ends = loaded.run(runs)?;
+        let ends = loaded.run(runs, invocation)?;
         drop((reading, leases));
         let results = outputs.into_iter().zip(ends).zip(&self.local).map(|((outputs, end), device)| {
             let results = outputs.into_iter().zip(shapes).zip(spaces);

@@ -13,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use rime_pjrt::client::{Delivery, Event, ExternalStream, Held, Loaded, Memory, Producer, Release, Run, Then, Transfers, through_host};
 use rime_pjrt::compile::{Action, Compiled, Step as Operation, Target, Tensor as Shaped, Until};
-use rime_pjrt::cluster::Team;
+use rime_pjrt::cluster::{Invocation, Team, Transfers as GlobalTransfers};
 use rime_pjrt::exchange::{Exchange, Kind, Peer, Peers};
 use rime_pjrt::kernel::{Kernel, Launch};
 use rime_pjrt::program::{Binary, Shape, Space};
@@ -512,11 +512,11 @@ struct Interactive {
 }
 
 impl Loaded for Interactive {
-    fn run(&self, runs: Vec<Run>) -> Result<Vec<Event>, Error> {
+    fn run(&self, runs: Vec<Run>, mut invocation: Invocation) -> Result<Vec<Event>, Error> {
         let (instance, available) = if self.team.distributed() {
             let mut candidates = std::mem::take(&mut *lock(&self.idle));
             let ids: Vec<_> = candidates.iter().map(|(id, _)| *id).collect();
-            let instance = self.team.instance(&ids)?;
+            let instance = invocation.instance(&ids)?;
             let chosen = ids.iter().position(|&id| id == instance).map(|i| candidates.swap_remove(i).1);
             lock(&self.idle).extend(candidates);
             (instance, chosen)
@@ -527,7 +527,7 @@ impl Loaded for Interactive {
             Some(program) => program,
             None => CudaProgram::load(&self.compiled, self.devices.clone(), self.order.clone(), &self.team, instance)?,
         };
-        let result = program.run(runs);
+        let result = program.submit(runs, invocation.transfers(&self.team));
         if result.is_ok() {
             lock(&self.idle).push((instance, program));
         }
@@ -1107,6 +1107,7 @@ struct Batch {
     ready: Mutex<(usize, Option<Error>)>,
     changed: Condvar,
     ranks: Option<Rendezvous>,
+    global: Option<Arc<GlobalTransfers>>,
 }
 
 impl Batch {
@@ -1135,6 +1136,7 @@ impl Batch {
         let started = ready.0 == 0;
         drop(ready);
         self.changed.notify_all();
+        if let Some(global) = &self.global { global.fail(); }
         if started {
             abort(&self.parts);
             if let Some(ranks) = &self.ranks { ranks.stop(); }
@@ -1176,18 +1178,30 @@ impl Launcher {
 
 impl CudaProgram {
     fn load(compiled: &Compiled, devices: Vec<Arc<Device>>, order: Arc<Order>, team: &Team, instance: u64) -> Result<Self, Error> {
-        let parts = team.build(instance, devices, |peer, device| Part::load(compiled, device, &peer))?;
-        Self::new(parts, order, team.ranks())
+        let parts = team.build(instance, devices, |peer, device| {
+            let mut part = Part::load(compiled, device, &peer)?;
+            if part.hosted && team.distributed() && let Some(graph) = &mut part.graph {
+                let all: Vec<_> = (0..compiled.program.partitions).collect();
+                let exchange = |mine: &[u8]| {
+                    let data = peer.gather(&all, mine.to_vec()).map_err(std::io::Error::other)?;
+                    Ok(data.into_iter().map(Arc::unwrap_or_clone).collect())
+                };
+                graph.get_mut().unwrap_or_else(PoisonError::into_inner)
+                    .coordinate_distributed(peer.own() as usize, exchange).map_err(failed)?;
+            }
+            Ok(part)
+        })?;
+        Self::new(parts, order, team.distributed())
     }
 
-    fn new(mut parts: Vec<Part>, order: Arc<Order>, ranks: &[u32]) -> Result<Self, Error> {
+    fn new(mut parts: Vec<Part>, order: Arc<Order>, distributed: bool) -> Result<Self, Error> {
         let hosted = parts.iter().any(|p| p.hosted);
-        if hosted && parts.len() > 1 {
+        if hosted && !distributed && parts.len() > 1 {
             let mut graphs: Vec<_> = parts.iter_mut().filter_map(|p| p.graph.as_mut())
                 .map(|g| g.get_mut().unwrap_or_else(PoisonError::into_inner)).collect();
-            Graph::coordinate_on(&mut graphs, ranks).map_err(failed)?;
+            Graph::coordinate(&mut graphs).map_err(failed)?;
         }
-        let concurrent = parts.len() > 1 && parts.iter().filter_map(|part| part.graph.as_ref())
+        let concurrent = hosted && distributed || parts.len() > 1 && parts.iter().filter_map(|part| part.graph.as_ref())
             .any(|graph| lock(graph).waits_for_host());
         let workers = if concurrent {
             // A nested mesh must never wait for its own caller's workers.
@@ -1202,14 +1216,25 @@ impl CudaProgram {
         Ok(Self { parts: parts.into(), order, workers, hosted })
     }
 
-    fn together(&self, workers: &[Launcher], runs: Vec<Run>) -> Result<Vec<Event>, Error> {
+    fn together(
+        &self, workers: &[Launcher], runs: Vec<Run>, global: Option<Arc<GlobalTransfers>>,
+    ) -> Result<Vec<Event>, Error> {
         let batch = Arc::new(Batch {
             parts: Arc::clone(&self.parts),
             ready: Mutex::new((runs.len(), None)),
-            ranks: self.hosted.then(|| Rendezvous::new(
-                self.order.primary.clone(), self.parts.iter().map(|p| p.device.work.clone()).collect(),
-                { let parts = self.parts.clone(); move || abort(&parts) },
-            )),
+            ranks: self.hosted.then(|| {
+                let local = Rendezvous::new(
+                    self.order.primary.clone(), self.parts.iter().map(|p| p.device.work.clone()).collect(),
+                    { let parts = self.parts.clone(); move || abort(&parts) },
+                );
+                let Some(remote) = global.clone() else { return local };
+                local.distributed(move |rank, group, piece| {
+                    let grant = remote.ready(rank, group, piece)
+                        .map_err(|why| RuntimeError::Exchange(std::io::Error::other(why)))?;
+                    Ok(Box::new(grant))
+                })
+            }),
+            global,
             changed: Condvar::new(),
         });
         let mut sent = 0;
@@ -1237,21 +1262,21 @@ impl CudaProgram {
     }
 }
 
-impl Loaded for CudaProgram {
-    fn run(&self, runs: Vec<Run>) -> Result<Vec<Event>, Error> {
+impl CudaProgram {
+    fn submit(&self, runs: Vec<Run>, global: Option<Arc<GlobalTransfers>>) -> Result<Vec<Event>, Error> {
         if runs.len() != self.parts.len() {
             return Err(Error::invalid("a run must supply every rank once"));
         }
         // Only peers need a preflight before any stream starts. A single replay binds once under
         // its stream lock, so another caller cannot move its arguments between binding and launch.
-        if let ([part], [run]) = (&self.parts[..], &runs[..]) {
+        if global.is_none() && let ([part], [run]) = (&self.parts[..], &runs[..]) {
             return Ok(vec![part.start(&part.arguments(run)?, run, None)?]);
         }
         // Transfer programs take the same order at the communicating
         // pieces alone. No callback needs to wait for its caller.
         let _order = (!self.hosted).then(|| lock(&self.order.primary));
         if let Some(workers) = &self.workers {
-            return self.together(&lock(workers), runs);
+            return self.together(&lock(workers), runs, global);
         }
         // A device that starts waits for those that do not, so none does before all can.
         let ready = self.parts.iter().zip(&runs).map(|(part, run)| Ok((part, part.ready(run)?, run)));
@@ -1262,6 +1287,22 @@ impl Loaded for CudaProgram {
             abort(&self.parts);
             drain(&self.parts, why)
         })
+    }
+
+}
+
+impl Loaded for CudaProgram {
+    fn run(&self, runs: Vec<Run>, mut invocation: Invocation) -> Result<Vec<Event>, Error> {
+        // No stream, argument or communicator lock spans a remote wait.
+        // The grant lasts only through submission, including one local
+        // device participating in a larger clique.
+        if invocation.distributed() {
+            for (part, run) in self.parts.iter().zip(&runs) { part.ready(run)?; }
+        }
+        let _grant = invocation.admit(true)?;
+        let result = self.submit(runs, None);
+        if result.is_err() && _grant.is_some() { abort(&self.parts); }
+        result
     }
 
     fn code_bytes(&self) -> usize {
@@ -1323,14 +1364,14 @@ mod tests {
                 Ok((part, total))
             }).unwrap();
             let (parts, totals): (Vec<_>, Vec<_>) = built.into_iter().unzip();
-            let program = CudaProgram::new(parts, Arc::clone(&cuda.order), &[0, 1]).unwrap();
+            let program = CudaProgram::new(parts, Arc::clone(&cuda.order), false).unwrap();
             let runs = || (0..2).map(|_| Run {
                 inputs: vec![], outputs: vec![], after: vec![], transfers: None,
             }).collect::<Vec<_>>();
             let mut invalid = runs();
             let why = Error::invalid("input failed");
             invalid[1].after.push(Event::over(Err(why.clone())));
-            assert_eq!(program.run(invalid).err(), Some(why));
+            assert_eq!(program.run(invalid, Invocation::default()).err(), Some(why));
             for part in &*program.parts {
                 part.joined[0].status().unwrap();
             }
@@ -1339,18 +1380,18 @@ mod tests {
                 let mut first = runs();
                 for run in &mut first { run.transfers = Some(Arc::new(Recorder { sent: Mutex::default() })); }
                 first.iter_mut().for_each(|run| run.after.push(pending.clone()));
-                let earlier = program.run(first).unwrap();
+                let earlier = program.run(first, Invocation::default()).unwrap();
                 let mut given = runs();
                 let failed = Arc::new(FailSend::default());
                 given[0].transfers = Some(Arc::new(Recorder { sent: Mutex::default() }));
                 given[1].transfers = Some(failed.clone());
-                assert_eq!(program.run(given).err().unwrap().code, rime_pjrt::Code::InvalidArgument);
+                assert_eq!(program.run(given, Invocation::default()).err().unwrap().code, rime_pjrt::Code::InvalidArgument);
                 pending.set(Ok(()));
                 for event in earlier {
                     assert!(event.wait().is_err());
                 }
                 assert_eq!(*lock(&failed.channel), Some(7));
-                assert!(program.run(runs()).is_err());
+                assert!(program.run(runs(), Invocation::default()).is_err());
                 for part in &*program.parts {
                     assert!(part.joined[0].status().is_err());
                 }
@@ -1362,7 +1403,7 @@ mod tests {
                             run.transfers = Some(Arc::new(Preview { cuda: cuda.clone(), rank: rank as i64 }));
                         }
                     }
-                    for end in program.run(given).unwrap() {
+                    for end in program.run(given, Invocation::default()).unwrap() {
                         end.wait().unwrap();
                     }
                 }

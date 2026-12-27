@@ -245,7 +245,7 @@ impl Meetings {
         }
     }
 
-    fn fail(&mut self, why: Error) {
+    pub(crate) fn fail(&mut self, why: Error) {
         for (_, meeting) in self.waiting.drain() {
             self.active += meeting.replies.len();
             for receive in meeting.replies { receive(Err(why.clone())); }

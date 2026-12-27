@@ -4,10 +4,10 @@
 //! Each process has one ordered connection, independent of how many
 //! executables or local ranks are making progress.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::Builder;
 
 use super::Store;
@@ -18,7 +18,7 @@ type Id = (String, u64);
 
 pub(crate) struct Question {
     pub(crate) session: Id,
-    pub(crate) count: usize,
+    pub(crate) owners: Vec<i32>,
     pub(crate) ticket: u64,
     pub(crate) rank: u32,
     pub(crate) message: Message,
@@ -57,21 +57,26 @@ fn write(mut socket: &TcpStream, bytes: &[u8]) -> Result<(), Error> {
 /// The hub never waits for a caller to take an answer. A stalled
 /// connection must not block a meeting on another connection.
 struct Hub {
-    rooms: HashMap<Id, Meetings>,
-    sockets: Vec<Arc<TcpStream>>,
-    closed: bool,
+    rooms: HashMap<Id, (Vec<i32>, Meetings)>,
+    left: HashSet<i32>,
 }
 
 impl Hub {
-    fn stop(&mut self) {
-        self.closed = true;
-        for socket in self.sockets.drain(..) { let _ = socket.shutdown(Shutdown::Both); }
-        self.rooms.clear();
+    fn disconnect(&mut self, process: i32) {
+        self.left.insert(process);
+        self.rooms.retain(|_, (owners, state)| {
+            if !owners.contains(&process) { return true; }
+            state.fail(closed());
+            false
+        });
     }
 
-    fn serve(hub: &Mutex<Self>, socket: &TcpStream, answers: mpsc::Sender<Answer>) -> Result<(), Error> {
+    fn serve(hub: &Mutex<Self>, process: i32, socket: &TcpStream, answers: mpsc::Sender<Answer>) -> Result<(), Error> {
         loop {
             let q = Question::decode(&receive(socket)?)?;
+            if q.owners.get(q.rank as usize) != Some(&process) {
+                return Err(Error::invalid("a process sent a message for another's rank"));
+            }
             let send = answers.clone();
             let ticket = q.ticket;
             let reply = move |outcome: Gathered| {
@@ -82,72 +87,109 @@ impl Hub {
                 let _ = send.send(Answer { ticket, values, error });
             };
             let mut hub = lock(hub);
-            if hub.closed { return Err(closed()); }
-            let room = hub.rooms.entry(q.session.clone()).or_insert_with(|| Meetings::new(q.count));
+            if q.owners.iter().any(|id| hub.left.contains(id)) {
+                if !matches!(q.message, Message::Leave { .. }) { reply(Err(closed())); }
+                continue;
+            }
+            let (_, room) = hub.rooms.entry(q.session.clone()).or_insert_with(|| {
+                let room = Meetings::new(q.owners.len());
+                (q.owners, room)
+            });
             room.accept(q.rank, q.message, Box::new(reply));
             if room.done() { hub.rooms.remove(&q.session); }
         }
     }
 
     fn accept(listener: TcpListener, count: i32, cookie: [u8; 32]) -> Result<(), Error> {
-        let hub = Arc::new(Mutex::new(Self { rooms: HashMap::new(), sockets: vec![], closed: false }));
-        let connect = || {
-            for _ in 0..count {
-                let (mut stream, _) = listener.accept().map_err(io)?;
-                let mut job = [0; 32];
-                stream.read_exact(&mut job).map_err(io)?;
-                if job != cookie { return Err(Error::invalid("a process joined another distributed job")); }
-                stream.set_nodelay(true).map_err(io)?;
-                let stream = Arc::new(stream);
-                let mut state = lock(&hub);
-                if state.closed { return Err(closed()); }
-                state.sockets.push(stream.clone());
-                drop(state);
-                let (send, answers) = mpsc::channel::<Answer>();
-                let (reader, peer) = (hub.clone(), stream.clone());
-                Builder::new().name("rime-meet".into()).spawn(move || {
-                    if Self::serve(&reader, &peer, send).is_err() { lock(&reader).stop(); }
-                }).map_err(io)?;
-                let writer = hub.clone();
-                Builder::new().name("rime-reply".into()).spawn(move || {
-                    for answer in answers {
-                        if answer.encode().and_then(|bytes| write(&stream, &bytes)).is_err() {
-                            lock(&writer).stop();
-                            break;
-                        }
-                    }
-                }).map_err(io)?;
+        let hub = Arc::new(Mutex::new(Self { rooms: HashMap::new(), left: HashSet::new() }));
+        let mut joined = HashSet::new();
+        for _ in 0..count {
+            let (mut stream, _) = listener.accept().map_err(io)?;
+            let mut job = [0; 32];
+            stream.read_exact(&mut job).map_err(io)?;
+            let mut id = [0; 4];
+            stream.read_exact(&mut id).map_err(io)?;
+            let process = i32::from_le_bytes(id);
+            if job != cookie || !(0..count).contains(&process) || !joined.insert(process) {
+                return Err(Error::invalid("invalid distributed participant"));
             }
-            Ok(())
-        };
-        let result = connect();
-        if result.is_err() { lock(&hub).stop(); }
-        result
+            stream.set_nodelay(true).map_err(io)?;
+            let (send, answers) = mpsc::channel::<Answer>();
+            let (reader, peer) = (hub.clone(), stream.try_clone().map_err(io)?);
+            Builder::new().name("rime-meet".into()).spawn(move || {
+                if Self::serve(&reader, process, &peer, send).is_err() {
+                    lock(&reader).disconnect(process);
+                }
+            }).map_err(io)?;
+            Builder::new().name("rime-reply".into()).spawn(move || {
+                for answer in answers {
+                    if answer.encode().and_then(|bytes| write(&stream, &bytes)).is_err() {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        break;
+                    }
+                }
+            }).map_err(io)?;
+        }
+        Ok(())
     }
 }
+
+/// The hub issues every ready group's replies while holding its meeting
+/// lock. Each process consumes its subsequence in that order. Releasing
+/// a grant acknowledges *enqueue*, never device completion.
+pub struct Permit {
+    queue: Arc<(Mutex<u64>, Condvar)>,
+    issue: u64,
+}
+
+impl Permit {
+    fn wait(&self) {
+        let (head, changed) = &*self.queue;
+        drop(changed.wait_while(lock(head), |turn| *turn != self.issue).unwrap_or_else(PoisonError::into_inner));
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let (head, changed) = &*self.queue;
+        *lock(head) += 1;
+        changed.notify_all();
+    }
+}
+
+type Response = (Gathered, Option<Permit>);
 
 #[derive(Default)]
 struct Calls {
     next: u64,
-    waiting: HashMap<u64, mpsc::Sender<Gathered>>,
+    issued: u64,
+    queue: Arc<(Mutex<u64>, Condvar)>,
+    waiting: HashMap<u64, (bool, mpsc::Sender<Response>)>,
     error: Option<Error>,
 }
 
 impl Calls {
     fn stop(&mut self, why: Error) {
-        for (_, send) in self.waiting.drain() { let _ = send.send(Err(why.clone())); }
+        for (_, (_, send)) in self.waiting.drain() { let _ = send.send((Err(why.clone()), None)); }
         self.error = Some(why);
     }
 
     fn deliver(state: &Mutex<Self>, stream: &TcpStream) -> Result<(), Error> {
         loop {
             let Answer { ticket, values, error } = Answer::decode(&receive(stream)?)?;
-            let send = lock(state).waiting.remove(&ticket).ok_or_else(|| Error::invalid("unsolicited PJRT answer"))?;
+            let mut calls = lock(state);
+            let (ordered, send) = calls.waiting.remove(&ticket).ok_or_else(|| Error::invalid("unsolicited PJRT answer"))?;
+            let permit = (ordered && error.is_none()).then(|| {
+                let issue = calls.issued;
+                calls.issued += 1;
+                Permit { issue, queue: calls.queue.clone() }
+            });
+            drop(calls);
             let value = match error {
                 Some(why) => Err(Error::invalid(why)),
                 None => Ok(values.into_iter().map(Arc::new).collect()),
             };
-            let _ = send.send(value);
+            let _ = send.send((value, permit));
         }
     }
 }
@@ -158,13 +200,10 @@ pub(super) struct Link {
 }
 
 impl Link {
-    pub(super) fn open(process: i32, count: i32, one_host: bool, store: &dyn Store) -> Result<Self, Error> {
+    pub(super) fn open(process: i32, count: i32, ip: std::net::IpAddr, store: &dyn Store) -> Result<Self, Error> {
         const ENDPOINT: &str = "rime/meetings";
         let (addr, cookie) = if process == 0 {
-            let host = if one_host { "127.0.0.1".to_owned() } else {
-                std::fs::read_to_string("/proc/sys/kernel/hostname").map_err(io)?
-            };
-            let listener = TcpListener::bind((host.trim(), 0)).map_err(io)?;
+            let listener = TcpListener::bind((ip, 0)).map_err(io)?;
             let addr = listener.local_addr().map_err(io)?;
             let mut cookie = [0; 32];
             std::fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut cookie)).map_err(io)?;
@@ -183,6 +222,7 @@ impl Link {
         let mut stream = TcpStream::connect(addr).map_err(io)?;
         stream.set_nodelay(true).map_err(io)?;
         stream.write_all(&cookie).map_err(io)?;
+        stream.write_all(&process.to_le_bytes()).map_err(io)?;
         let calls = Arc::new(Mutex::new(Calls::default()));
         let state = calls.clone();
         let reader = stream.try_clone().map_err(io)?;
@@ -212,30 +252,43 @@ impl Drop for Link {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Session {
     link: Arc<Link>,
     id: Id,
-    count: usize,
+    owners: Vec<i32>,
 }
 
 impl Session {
-    pub(super) fn new(link: Arc<Link>, id: Id, count: usize) -> Self { Self { link, id, count } }
+    pub(super) fn new(link: Arc<Link>, id: Id, owners: Vec<i32>) -> Self { Self { link, id, owners } }
+
+    fn post(&self, rank: u32, message: Message, ticket: u64) -> Result<(), Error> {
+        self.link.post(Question { session: self.id.clone(), owners: self.owners.clone(), ticket, rank, message })
+    }
 
     pub(crate) fn leave(&self, rank: u32, message: Message) {
-        let _ = self.link.post(Question { session: self.id.clone(), count: self.count, ticket: 0, rank, message });
+        let _ = self.post(rank, message, 0);
     }
 
     pub(crate) fn gather(&self, rank: u32, message: Message) -> Gathered {
+        self.submit(rank, message, false).map(|(all, _)| all)
+    }
+
+    pub(super) fn submit(
+        &self, rank: u32, message: Message, ordered: bool,
+    ) -> Result<(Vec<Arc<Vec<u8>>>, Option<Permit>), Error> {
         let (send, receive) = mpsc::channel();
         let ticket = {
             let mut state = lock(&self.link.calls);
             if let Some(why) = &state.error { return Err(why.clone()); }
             let ticket = state.next;
             state.next += 1;
-            state.waiting.insert(ticket, send);
+            state.waiting.insert(ticket, (ordered, send));
             ticket
         };
-        self.link.post(Question { session: self.id.clone(), count: self.count, ticket, rank, message })?;
-        receive.recv().map_err(|_| closed())?
+        self.post(rank, message, ticket)?;
+        let (all, permit) = receive.recv().map_err(|_| closed())?;
+        if let Some(grant) = &permit { grant.wait(); }
+        Ok((all?, permit))
     }
 }

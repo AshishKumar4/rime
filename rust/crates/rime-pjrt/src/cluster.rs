@@ -14,8 +14,11 @@ use crate::exchange::{Message, Peer, Room};
 use crate::{BUILD, Error, Value};
 
 mod link;
+#[cfg(test)]
+mod tests;
 pub(crate) use link::{Question, Answer, Session};
 use link::Link;
+pub use link::Permit;
 
 /// One process's description, before numbering the devices globally.
 pub(crate) struct Node {
@@ -28,6 +31,8 @@ pub(crate) struct Node {
     pub(crate) links: Vec<(i64, i64)>,
     pub(crate) build: String,
     pub(crate) host: String,
+    pub(crate) namespace: u64,
+    pub(crate) addresses: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -123,6 +128,7 @@ impl Cluster {
     /// the same peer graph and compile against the same memory budget.
     pub(crate) fn connect(target: &mut Target, nodes: Processes, store: &dyn Store) -> Result<Self, Error> {
         let key = |process| format!("rime/topology/{process}");
+        use std::os::unix::fs::MetadataExt;
         let count = i32::try_from(target.devices.len()).map_err(|_| Error::invalid("too many PJRT device ids"))?;
         let local = Node {
             process: nodes.process,
@@ -135,6 +141,9 @@ impl Cluster {
             build: BUILD.to_owned(),
             host: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
                 .map_err(|why| Error::unavailable(format!("cannot identify the host: {why}")))?,
+            namespace: std::fs::metadata("/proc/self/ns/net")
+                .map_err(|why| Error::unavailable(format!("cannot identify the network namespace: {why}")))?.ino(),
+            addresses: crate::abi::interfaces()?,
         };
         store.put(&key(local.process), &local.encode()?)?;
         let mut all = Vec::new();
@@ -150,7 +159,12 @@ impl Cluster {
             all.push(node);
         }
         // Assign consecutive ids to a fabric partition, then to a process.
-        let one_host = all.iter().all(|node| node.host == local.host);
+        let one_host = all.iter().all(|node| node.host == local.host && node.namespace == local.namespace);
+        let address = if one_host {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        } else {
+            coordinator(&all)?
+        };
         if local.partition.is_none() {
             let mut hosts = HashMap::new();
             for node in &mut all {
@@ -180,17 +194,42 @@ impl Cluster {
                 process: node.process, ordinal, partition: node.partition.expect("assigned above"),
             }));
         }
-        let link = Link::open(nodes.process, nodes.count, one_host, store)?;
+        let link = Link::open(nodes.process, nodes.count, address, store)?;
         Ok(Self { link: Arc::new(link), loads: Mutex::default() })
     }
 }
 
+/// Prefer the interface with the longest shared network prefix across
+/// all participants. Addresses on container-only bridges are often
+/// identical on every machine and cannot identify the coordinator.
+fn coordinator(nodes: &[Node]) -> Result<std::net::IpAddr, Error> {
+    use std::net::IpAddr;
+    let mut interfaces = nodes[0].addresses.iter().filter_map(|address| {
+        let ip: IpAddr = address.parse().ok()?;
+        let common = |other: &String| match (ip, other.parse::<IpAddr>().ok()?) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => Some((a.to_bits() ^ b.to_bits()).leading_zeros()),
+            (IpAddr::V6(a), IpAddr::V6(b)) => Some((a.to_bits() ^ b.to_bits()).leading_zeros()),
+            _ => None,
+        };
+        let mut score = u32::MAX;
+        for node in &nodes[1..] {
+            if node.host == nodes[0].host && node.namespace == nodes[0].namespace { continue; }
+            if node.addresses.contains(address) { return None; }
+            score = score.min(node.addresses.iter().filter_map(common).max()?);
+        }
+        Some((score, ip))
+    });
+    interfaces.by_ref().max().map(|(_, ip)| ip)
+        .ok_or_else(|| Error::unavailable("no shared IP family for distributed PJRT"))
+}
+
 /// The immutable mapping from each local launcher to a global program
 /// rank. A new load of an identical program gets its own sequence.
+#[derive(Clone)]
 pub struct Team {
     devices: Vec<i64>,
     ranks: Vec<u32>,
-    across: Option<Across>,
+    across: Option<Arc<Across>>,
 }
 
 struct Across {
@@ -198,7 +237,8 @@ struct Across {
     name: String,
     next: AtomicU64,
     process: u32,
-    participants: Vec<u32>,
+    participants: Vec<i32>,
+    owners: Vec<i32>,
 }
 
 impl Team {
@@ -219,13 +259,14 @@ impl Team {
             let serial = loads.entry(key.clone()).or_default();
             *serial += 1;
             let mut owners: Vec<_> = devices.iter().map(|&id| topology.location(id).expect("device checked").process).collect();
+            let placement = owners.clone();
             owners.sort_unstable();
             owners.dedup();
             let process = owners.partition_point(|&owner| owner < topology.process) as u32;
-            Across {
+            Arc::new(Across {
                 link: cluster.link.clone(), name: format!("{key}/{serial}"), next: AtomicU64::new(0),
-                process, participants: (0..owners.len() as u32).collect(),
-            }
+                process, participants: owners, owners: placement,
+            })
         });
         Ok(Self { devices: devices.to_vec(), ranks, across })
     }
@@ -238,22 +279,12 @@ impl Team {
 
     pub fn distributed(&self) -> bool { self.across.is_some() }
 
-    /// A reentrant host callback can outlive the same call on another
-    /// process. Reuse an instance only if every owner has finished it.
-    /// The new invocation number also names any fresh graph it needs.
-    pub fn instance(&self, idle: &[u64]) -> Result<u64, Error> {
-        let Some(across) = &self.across else { return Ok(0) };
+    pub(crate) fn begin(&self, launch: i32) -> Invocation {
+        let Some(across) = &self.across else { return Invocation::default() };
         let turn = across.next.fetch_add(1, Ordering::Relaxed) + 1;
-        let key = (format!("{}/pool", across.name), turn);
-        let session = Session::new(across.link.clone(), key, across.participants.len());
-        let mine = idle.iter().flat_map(|id| id.to_le_bytes()).collect();
-        let message = Message::Gather { group: across.participants.clone(), result: None, mine };
-        let all = session.gather(across.process, message);
-        session.leave(across.process, Message::Leave { failed: all.is_err() });
-        let all = all?;
-        Ok(idle.iter().copied().filter(|id| {
-            all.iter().all(|list| list.chunks_exact(8).any(|bytes| bytes == id.to_le_bytes()))
-        }).min().unwrap_or(turn))
+        let id = (format!("{}/entry", across.name), turn);
+        let entry = Session::new(across.link.clone(), id, across.participants.clone());
+        Invocation { turn, launch, entry: Some((across.clone(), entry)) }
     }
 
     pub fn build<T: Send, R: Send>(
@@ -261,18 +292,99 @@ impl Team {
     ) -> Result<Vec<R>, Error> {
         let session = self.across.as_ref().map(|across| {
             let id = (format!("{}/graph", across.name), instance);
-            Session::new(across.link.clone(), id, self.devices.len())
+            Session::new(across.link.clone(), id, across.owners.clone())
         });
         Room::among(&self.ranks, session, devices, each)
     }
 
-    pub fn run<T: Send, R: Send>(
-        &self, devices: Vec<T>, each: impl Fn(Peer<'_>, T) -> Result<R, Error> + Sync,
+    fn session(&self, turn: u64) -> Option<Session> {
+        self.across.as_ref().map(|across| {
+            Session::new(across.link.clone(), (across.name.clone(), turn), across.owners.clone())
+        })
+    }
+
+    pub(crate) fn run<T: Send, R: Send>(
+        &self, mut invocation: Invocation, devices: Vec<T>, each: impl Fn(Peer<'_>, T) -> Result<R, Error> + Sync,
     ) -> Result<Vec<R>, Error> {
-        let session = self.across.as_ref().map(|across| {
-            let id = across.next.fetch_add(1, Ordering::Relaxed);
-            Session::new(across.link.clone(), (across.name.clone(), id), self.devices.len())
-        });
-        Room::among(&self.ranks, session, devices, each)
+        invocation.admit(false)?;
+        Room::among(&self.ranks, self.session(invocation.turn), devices, each)
+    }
+}
+
+/// Every invocation reserves its sequence at entry, before validating
+/// arguments. Failing any local check retires the same turn everywhere.
+#[derive(Default)]
+pub struct Invocation {
+    turn: u64,
+    launch: i32,
+    entry: Option<(Arc<Across>, Session)>,
+}
+
+impl Drop for Invocation {
+    fn drop(&mut self) {
+        if let Some((across, entry)) = self.entry.take() {
+            entry.leave(across.process, Message::Leave { failed: true });
+        }
+    }
+}
+
+impl Invocation {
+    pub fn distributed(&self) -> bool { self.entry.is_some() }
+
+    fn agree(&mut self, mine: Vec<u8>, ordered: bool) -> Result<(Vec<Arc<Vec<u8>>>, Option<Permit>), Error> {
+        let Some((across, entry)) = self.entry.take() else { return Ok((Vec::new(), None)) };
+        let group = (0..across.participants.len() as u32).collect();
+        let message = Message::Gather { group, result: Some(self.launch as usize), mine };
+        let answer = entry.submit(across.process, message, ordered);
+        entry.leave(across.process, Message::Leave { failed: answer.is_err() });
+        answer
+    }
+
+    pub fn admit(&mut self, ordered: bool) -> Result<Option<Permit>, Error> {
+        self.agree(Vec::new(), ordered).map(|(_, grant)| grant)
+    }
+
+    /// The coordinator picks a graph that every participant has
+    /// released, or names a fresh one after this invocation.
+    pub fn instance(&mut self, idle: &[u64]) -> Result<u64, Error> {
+        let mine = idle.iter().flat_map(|id| id.to_le_bytes()).collect();
+        let (all, _) = self.agree(mine, false)?;
+        Ok(idle.iter().copied().filter(|id| {
+            all.iter().all(|list| list.chunks_exact(8).any(|bytes| bytes == id.to_le_bytes()))
+        }).min().unwrap_or(self.turn))
+    }
+
+    pub fn transfers(&self, team: &Team) -> Option<Arc<Transfers>> {
+        let session = team.session(self.turn)?;
+        Some(Arc::new(Transfers { session, ranks: team.ranks.clone(), failed: false.into() }))
+    }
+}
+
+pub struct Transfers {
+    session: Session,
+    ranks: Vec<u32>,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+impl Transfers {
+    pub fn ready(&self, local: usize, group: &[usize], piece: usize) -> Result<Permit, Error> {
+        let group = group.iter().map(|&rank| rank as u32).collect();
+        let message = Message::Gather { group, result: Some(piece), mine: vec![] };
+        let (_, permit) = self.session.submit(self.ranks[local], message, true)?;
+        permit.ok_or_else(|| Error::internal("no grant for a distributed submission"))
+    }
+
+    pub fn fail(&self) {
+        if !self.failed.swap(true, Ordering::AcqRel) {
+            for &rank in &self.ranks { self.session.leave(rank, Message::Leave { failed: true }); }
+        }
+    }
+}
+
+impl Drop for Transfers {
+    fn drop(&mut self) {
+        if !self.failed.load(Ordering::Acquire) {
+            for &rank in &self.ranks { self.session.leave(rank, Message::Leave { failed: false }); }
+        }
     }
 }
