@@ -933,19 +933,8 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurfac
         query_scales: flags & 64 != 0,
         key_scales: flags & 128 != 0,
         rounds,
-        delta: false,
-        delta_products: false,
         output_only: start & 0x40 != 0,
-        gate: None,
-        query_prologue: None,
-        rope_pullback: None,
-        deterministic: false,
-        highest: false,
-        split_grads: false,
-        separate_dq: false,
-        batch_on_x: false,
-        gqa_splits: 0,
-        narrow_output: false,
+        ..AttentionSurface::default()
     }, extended))
 }
 

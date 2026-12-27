@@ -2989,6 +2989,62 @@ fn attention_bwd_wide_split_grads_with_skipped_bit_tiles_keeps_passes_apart() {
 #[test]
 fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
     let (gpu, mut stream, target_sm) = device();
+    let decode_req = |dtype: MmaDType,
+                      [batch, seq_q, seq_kv, num_q_heads, num_kv_heads, head_dim, page_size]: [usize; 7],
+                      softcap: bool,
+                      has_sinks: bool| AttentionPlanRequest {
+        kind: AttentionScheduleKind::DecodeDirect,
+        dtype,
+        batch: batch as u32,
+        seq_q: seq_q as u32,
+        seq_kv: seq_kv as u32,
+        num_q_heads: num_q_heads as u32,
+        num_kv_heads: num_kv_heads as u32,
+        head_dim: head_dim as u32,
+        value_dim: head_dim as u32,
+        page_size: page_size as u32,
+        mask: AttentionMask::Full,
+        softcap,
+        has_sinks,
+        has_doc_ids: false,
+        accurate: false,
+        uses_pdl: false,
+        requested_block_q: 0,
+        requested_block_kv: 0,
+        requested_stages: 0,
+        requested_splits: 1,
+        keeps_probabilities: false,
+        staged_key_bytes: 0,
+        values_in_key: false,
+        makes: GRADIENTS_MADE,
+        split_grads: false,
+    };
+    let make_fwd = |symbol: &str,
+                    [block_q, block_kv, d, stages, gqa_ratio, packed_heads]: [u32; 6],
+                    mask: AttentionMask,
+                    swizzle: SwizzleMode,
+                    surface: AttentionSurface| AttentionCodegenSpec {
+        symbol: symbol.into(),
+        target_sm,
+        direction: AttentionDirection::Forward,
+        dtype: MmaDType::Bf16,
+        block_q,
+        block_kv,
+        head_dim: d,
+        value_dim: d,
+        stages,
+        cluster_ctas: 1,
+        allow_nonportable_cluster: false,
+        uses_cta_group_2: false,
+        uses_pdl: false,
+        mask,
+        softcap: false,
+        gqa_ratio,
+        swizzle,
+        surface,
+        kv_splits: 1,
+        packed_heads,
+    };
     let (b, sq, hq, hkv, pg, pool, max_pg) = (2usize, 1usize, 4usize, 2usize, 16usize, 4usize, 2usize);
     let page_table_host: [i32; 4] = [2, 0, 0, 3];
     let kv_lens_host: [i32; 2] = [21, 32];
@@ -3013,33 +3069,7 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
         let spec = FlashDecodeSpec {
             target_sm,
             io_dtype,
-            req: AttentionPlanRequest {
-                kind: AttentionScheduleKind::DecodeDirect,
-                dtype: mma_dtype,
-                batch: b as u32,
-                seq_q: sq as u32,
-                seq_kv: (max_pg * pg) as u32,
-                num_q_heads: hq as u32,
-                num_kv_heads: hkv as u32,
-                head_dim: d as u32,
-                value_dim: d as u32,
-                page_size: pg as u32,
-                mask: AttentionMask::Full,
-                softcap: cap_opt.is_some(),
-                has_sinks,
-                has_doc_ids: false,
-                accurate: false,
-                uses_pdl: false,
-                requested_block_q: 0,
-                requested_block_kv: 0,
-                requested_stages: 0,
-                requested_splits: 1,
-                keeps_probabilities: false,
-                staged_key_bytes: 0,
-                values_in_key: false,
-                makes: GRADIENTS_MADE,
-                split_grads: false,
-            },
+            req: decode_req(mma_dtype, [b, sq, max_pg * pg, hq, hkv, d, pg], cap_opt.is_some(), has_sinks),
             kv_head_major_pages: true,
             has_spans,
         };
@@ -3137,53 +3167,14 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
             send_h[3 * sq + t] = 64 + t as i32 + 1;
         }
         let pt_h: Vec<i32> = (0..b * max_pg).map(|i| (i % pool) as i32).collect();
-        let req = AttentionPlanRequest {
-            kind: AttentionScheduleKind::DecodeDirect,
-            dtype: MmaDType::Bf16,
-            batch: b as u32,
-            seq_q: sq as u32,
-            seq_kv: (max_pg * pg) as u32,
-            num_q_heads: hq as u32,
-            num_kv_heads: hkv as u32,
-            head_dim: d as u32,
-            value_dim: d as u32,
-            page_size: pg as u32,
-            mask: AttentionMask::Full,
-            softcap: false,
-            has_sinks: false,
-            has_doc_ids: false,
-            accurate: false,
-            uses_pdl: false,
-            requested_block_q: 0,
-            requested_block_kv: 0,
-            requested_stages: 0,
-            requested_splits: 1,
-            keeps_probabilities: false,
-            staged_key_bytes: 0,
-            values_in_key: false,
-            makes: GRADIENTS_MADE,
-            split_grads: false,
-        };
+        let req = decode_req(MmaDType::Bf16, [b, sq, max_pg * pg, hq, hkv, d, pg], false, false);
         let plan = derive_attention_plan(req, facts).unwrap();
-        let spec = AttentionCodegenSpec {
-            symbol: "rime_test_wave4_mixed_empty_warp_skip".into(),
-            target_sm,
-            direction: AttentionDirection::Forward,
-            dtype: MmaDType::Bf16,
-            block_q: plan.block_q,
-            block_kv: plan.block_kv,
-            head_dim: d as u32,
-            value_dim: d as u32,
-            stages: plan.stages,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_cta_group_2: false,
-            uses_pdl: false,
-            mask: AttentionMask::Full,
-            softcap: false,
-            gqa_ratio: (hq / hkv) as u32,
-            swizzle: plan.swizzle,
-            surface: AttentionSurface {
+        let spec = make_fwd(
+            "rime_test_wave4_mixed_empty_warp_skip",
+            [plan.block_q, plan.block_kv, d as u32, plan.stages, (hq / hkv) as u32, plan.gqa_group_tile],
+            AttentionMask::Full,
+            plan.swizzle,
+            AttentionSurface {
                 layout: AttentionLayout::Bshd,
                 heads: hq as u32,
                 spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
@@ -3195,9 +3186,7 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
                 }),
                 ..AttentionSurface::default()
             },
-            kv_splits: 1,
-            packed_heads: plan.gqa_group_tile,
-        };
+        );
         let emitted = emit_attention_ptx(&spec).unwrap();
         let kernel = load(&gpu, &emitted);
         let q = upload(&gpu, &mut stream, &sizes(&[b, sq, hq, d]), &q_h);
@@ -3271,33 +3260,18 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
         let q_h: Vec<f32> = (0..b * s * hq * d).map(|i| (((i * 17 + 5) % 13) as f32 - 6.0) * 0.08).collect();
         let k_h: Vec<f32> = (0..b * s * hkv * d).map(|i| (((i * 29 + 3) % 11) as f32 - 5.0) * 0.08).collect();
         let v_h: Vec<f32> = (0..b * s * hkv * d).map(|i| (((i * 13 + 7) % 17) as f32 - 8.0) * 0.08).collect();
-        let spec = AttentionCodegenSpec {
-            symbol: "rime_test_narrow_prefill_fwd".into(),
-            target_sm,
-            direction: AttentionDirection::Forward,
-            dtype: MmaDType::Bf16,
-            block_q: 64,
-            block_kv: 64,
-            head_dim: d as u32,
-            value_dim: d as u32,
-            stages: 2,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_cta_group_2: false,
-            uses_pdl: false,
-            mask: AttentionMask::Causal,
-            softcap: false,
-            gqa_ratio: (hq / hkv) as u32,
-            swizzle: if target_sm == TargetSm::Sm80 { SwizzleMode::None } else { SwizzleMode::B128 },
-            surface: AttentionSurface {
+        let spec = make_fwd(
+            "rime_test_narrow_prefill_fwd",
+            [64, 64, d as u32, 2, (hq / hkv) as u32, 1],
+            AttentionMask::Causal,
+            if target_sm == TargetSm::Sm80 { SwizzleMode::None } else { SwizzleMode::B128 },
+            AttentionSurface {
                 layout: AttentionLayout::Bshd,
                 heads: hq as u32,
                 narrow_output: true,
                 ..AttentionSurface::default()
             },
-            kv_splits: 1,
-            packed_heads: 1,
-        };
+        );
         let emitted = emit_attention_ptx(&spec).unwrap();
         let kernel = load(&gpu, &emitted);
         let q = upload(&gpu, &mut stream, &sizes(&[b, s, hq, d]), &q_h);

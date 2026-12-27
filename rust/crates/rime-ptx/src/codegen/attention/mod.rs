@@ -6159,6 +6159,25 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         body.push("wgmma.commit_group.sync.aligned;".into());
     };
     let fwd_cached_kids = cache_fwd_key_ids.then_some("%r_kids_stage");
+    let emit_softmax_with_skip = |body: &mut Vec<String>| {
+        if !cache_fwd_key_ids {
+            free_keys(body);
+        }
+        if skip_dead_warps {
+            body.push("@!%p_warp_active bra L_H_SKIP_SM;".into());
+        }
+        emit_two_row_softmax_cached(body, spec, s_groups, fwd_cached_kids, |b| {
+            if cache_fwd_key_ids && !skip_dead_warps {
+                free_keys(b);
+            }
+        });
+        if skip_dead_warps {
+            body.push("L_H_SKIP_SM:".into());
+            if cache_fwd_key_ids {
+                free_keys(body);
+            }
+        }
+    };
     if overlapped {
         // The values of the tile before multiply behind these scores; the softmax needs only the scores.
         body.push("@%p_first_kv bra L_H_SCORES_ONLY;".into());
@@ -6175,23 +6194,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         if pingpong {
             body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_pp_sig];".into());
         }
-        if !cache_fwd_key_ids {
-            free_keys(&mut body);
-        }
-        if skip_dead_warps {
-            body.push("@!%p_warp_active bra L_H_SKIP_SM;".into());
-        }
-        emit_two_row_softmax_cached(&mut body, spec, s_groups, fwd_cached_kids, |b| {
-            if cache_fwd_key_ids && !skip_dead_warps {
-                free_keys(b);
-            }
-        });
-        if skip_dead_warps {
-            body.push("L_H_SKIP_SM:".into());
-            if cache_fwd_key_ids {
-                free_keys(&mut body);
-            }
-        }
+        emit_softmax_with_skip(&mut body);
         // The output and `P` are free, and the stage before with them, once its values are multiplied.
         // Emit `wait_group 0` unconditionally before `@%p_first_kv` so ptxas sees no path reading `%f_o*` with `PV` in flight (C7514).
         body.extend([
@@ -6216,22 +6219,8 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         }
     } else {
         body.push("wgmma.wait_group.sync.aligned 0;".into());
-        if !cache_fwd_key_ids {
-            free_keys(&mut body);
-        }
+        emit_softmax_with_skip(&mut body);
         if skip_dead_warps {
-            body.push("@!%p_warp_active bra L_H_SKIP_SM;".into());
-        }
-        emit_two_row_softmax_cached(&mut body, spec, s_groups, fwd_cached_kids, |b| {
-            if cache_fwd_key_ids && !skip_dead_warps {
-                free_keys(b);
-            }
-        });
-        if skip_dead_warps {
-            body.push("L_H_SKIP_SM:".into());
-            if cache_fwd_key_ids {
-                free_keys(&mut body);
-            }
             body.push("@!%p_warp_active bra L_H_SKIP_PACK;".into());
         }
         emit_two_row_rescale_and_pack_p(&mut body, spec, o_groups, pv_steps);
@@ -11639,14 +11628,14 @@ mod tests {
         assert_eq!((p_h100_32.block_q, p_h100_32.block_kv, p_h100_32.stages), (128, 64, 2));
         assert!(p_h100_32.smem_bytes <= h100_f.max_smem_bytes / 2, "H100 Sq=32 page64 decode must fit 2 CTAs/SM");
 
-        // Emit & protocol-audit narrow prefill forward, serving mixed spans, and vectorized Blackwell Bias::Band.
-        for sm in [TargetSm::Sm90a, TargetSm::Sm100a] {
-            let narrow = AttentionCodegenSpec {
-                symbol: format!("rime_test_narrow_fwd_{sm:?}"),
-                target_sm: sm,
+        // Emit & protocol-audit narrow prefill forward, narrow-O delta, serving mixed spans, and vectorized Blackwell Bias::Band.
+        let bshd_fwd = |symbol: String, target_sm: TargetSm, block_q: u32, mask: AttentionMask, surface: AttentionSurface| {
+            AttentionCodegenSpec {
+                symbol,
+                target_sm,
                 direction: AttentionDirection::Forward,
                 dtype: MmaDType::Bf16,
-                block_q: 64,
+                block_q,
                 block_kv: 64,
                 head_dim: 128,
                 value_dim: 128,
@@ -11655,19 +11644,28 @@ mod tests {
                 allow_nonportable_cluster: false,
                 uses_cta_group_2: false,
                 uses_pdl: false,
-                mask: AttentionMask::Causal,
+                mask,
                 softcap: false,
                 gqa_ratio: 4,
                 swizzle: SwizzleMode::B128,
-                surface: AttentionSurface {
+                surface,
+                kv_splits: 1,
+                packed_heads: 1,
+            }
+        };
+        for sm in [TargetSm::Sm90a, TargetSm::Sm100a] {
+            let narrow = bshd_fwd(
+                format!("rime_test_narrow_fwd_{sm:?}"),
+                sm,
+                64,
+                AttentionMask::Causal,
+                AttentionSurface {
                     layout: AttentionLayout::Bshd,
                     heads: 32,
                     narrow_output: true,
                     ..AttentionSurface::default()
                 },
-                kv_splits: 1,
-                packed_heads: 1,
-            };
+            );
             let emitted = emit_attention_ptx(&narrow).unwrap_or_else(|e| panic!("narrow {sm:?}: {e}"));
             assert_eq!(emitted.formal_abi.ret_specs[0].dtype_mask, 1u16 << (crate::codegen::tma::BufferDType::Bf16 as u16));
 
@@ -11717,33 +11715,18 @@ mod tests {
             };
             emit_attention_ptx(&mixed).unwrap_or_else(|e| panic!("mixed {sm:?}: {e}"));
         }
-        let bw_band = AttentionCodegenSpec {
-            symbol: "rime_test_bw_vec_band".into(),
-            target_sm: TargetSm::Sm100a,
-            direction: AttentionDirection::Forward,
-            dtype: MmaDType::Bf16,
-            block_q: 128,
-            block_kv: 64,
-            head_dim: 128,
-            value_dim: 128,
-            stages: 2,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_cta_group_2: false,
-            uses_pdl: false,
-            mask: AttentionMask::Full,
-            softcap: false,
-            gqa_ratio: 4,
-            swizzle: SwizzleMode::B128,
-            surface: AttentionSurface {
+        let bw_band = bshd_fwd(
+            "rime_test_bw_vec_band".into(),
+            TargetSm::Sm100a,
+            128,
+            AttentionMask::Full,
+            AttentionSurface {
                 layout: AttentionLayout::Bshd,
                 heads: 8,
                 bias: Some(Bias::Band { width: 128, rows: true, heads: true, queries: true, origin_rows: true }),
                 ..AttentionSurface::default()
             },
-            kv_splits: 1,
-            packed_heads: 1,
-        };
+        );
         emit_attention_ptx(&bw_band).expect("Blackwell vectorized Bias::Band forward must certify");
     }
 }
