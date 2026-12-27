@@ -31,7 +31,7 @@ use crate::codegen::prefetch::{
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
     GeneratedKernel, MmaDType, PtxParam, PtxRegDecl, PtxType, SwizzleMode, align_up, core_matrix_lbo_sbo,
-    emit_tcgen05_local_row_map, encode_smem_matrix_desc, encode_tcgen05_idesc_major, encode_tcgen05_smem_desc,
+    emit_smem_desc_addr, emit_tcgen05_local_row_map, encode_smem_matrix_desc, encode_tcgen05_idesc_major, encode_tcgen05_smem_desc,
 };
 use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::recurrence::{
@@ -49,7 +49,7 @@ use crate::codegen::recurrence::heads::{
 };
 use crate::codegen::recurrence::plan::{
     ChunkBwdSmemLayout, RecurrenceKernelKind, RecurrencePlanError,
-    RecurrencePlanRequest, resident_backward_tiles,
+    RecurrencePlanRequest, resident_backward_tiles, round_tmem_cols,
 };
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::primitives::io_to_buffer_dtype;
@@ -823,19 +823,29 @@ pub(super) fn emit_copy_rows(
 }
 
 
-/// Where a product accumulates: tensor memory from the column in register `column` on Blackwell DC, and the
-/// registers numbered from `registers` elsewhere.
+/// The score and slice can be live together in different accumulator
+/// fragments. A carried value starts from a prior state, rather than an
+/// outstanding tensor-core operation.
 #[derive(Clone, Copy)]
-pub(super) struct Accumulators {
-    column: &'static str,
-    registers: &'static str,
-    first: u32,
+pub(super) enum Accumulators {
+    Slice,
+    Gram,
+    Carry(u32),
 }
 
-/// Those of a slice, which all products but one reuse.
-pub(super) const SLICE: Accumulators = Accumulators { column: "%r_tmem", registers: "%f_c", first: 0 };
-/// Those `S` waits in while slices are multiplied.
-const GRAM: Accumulators = Accumulators { column: "%r_tmem_gram", registers: "%f_s", first: 0 };
+impl Accumulators {
+    fn registers(self) -> &'static str {
+        match self {
+            Self::Slice => "%f_c",
+            Self::Gram => "%f_s",
+            Self::Carry(_) => "%f_carry",
+        }
+    }
+}
+
+pub(super) use Accumulators::Slice as SLICE;
+use Accumulators::Gram as GRAM;
+
 /// The column of `GRAM`: a slice has at most as many.
 const GRAM_COLUMN: u32 = 64;
 
@@ -846,7 +856,8 @@ const GRAM_COLUMN: u32 = 64;
 /// - SM120 / Ampere / Ada (`sm_80`..`sm_89`, `sm_120a`): `ldmatrix` + `mma.sync.m16n8k16`
 ///
 /// Supports sub-tile row/column byte offsets (`a_slice_off`, `b_slice_off`) cleanly.
-/// Where the next contraction accumulates onto this one (`continues`), Blackwell issues both before it waits.
+/// `follows` and `continues` link successive products on one accumulator.
+/// No scalar operation reads or writes the fragment until the chain retires.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_rec_bwd_tc_mma_ss(
     body: &mut Vec<String>,
@@ -863,44 +874,52 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
     b_slice_off: u32,
     b_row_bytes: u32,
     b_mn: bool,
-    accumulate: bool,
+    follows: bool,
     continues: bool,
     tag: &str,
 ) {
     let k_steps = k_dim / 16;
-    let Accumulators { column, registers, first } = into;
-    let register = |index| format!("{registers}{}", first + index);
+    let first = if let Accumulators::Carry(offset) = into { offset } else { 0 };
+    let accumulate = follows || matches!(into, Accumulators::Carry(_));
+    let register = |index| format!("{}{}", into.registers(), first + index);
+    // Aligned core matrices have a linear K stride in 16-byte sectors.
+    // The whole operand lies in the CTA's shared memory, so advancing
+    // its address never carries into the descriptor's layout fields.
+    let descriptors = |body: &mut Vec<String>, step: u32| {
+        for (base, offset, pitch, mn, addr, desc) in [
+            (a_base_reg, a_slice_off, a_row_bytes, a_mn, "%r_da", "%rd_da"),
+            (b_base_reg, b_slice_off, b_row_bytes, b_mn, "%r_db", "%rd_db"),
+        ] {
+            if step == 0 {
+                let (lbo, sbo) = core_matrix_lbo_sbo(pitch, mn);
+                let encode = if family == NvidiaIsaFamily::BlackwellTcgen05Tmem {
+                    encode_tcgen05_smem_desc
+                } else {
+                    encode_smem_matrix_desc
+                };
+                let layout = encode(0, lbo, sbo, 0, SwizzleMode::None);
+                body.push(format!("add.u32 {addr}, {base}, {offset};"));
+                emit_smem_desc_addr(body, desc, &layout.to_string(), addr, desc);
+            } else {
+                let stride = if mn { pitch } else { 16 };
+                body.push(format!("add.u64 {desc}, {desc}, {stride};"));
+            }
+        }
+    };
     match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             let tc_kind = dtype.tcgen05_kind();
             let idesc = encode_tcgen05_idesc_major(dtype, 64, n, a_mn, b_mn);
-            let [a_desc_hi, b_desc_hi] = [(a_row_bytes, a_mn), (b_row_bytes, b_mn)].map(|(row_bytes, mn_major)| {
-                let (lbo, sbo) = core_matrix_lbo_sbo(row_bytes, mn_major);
-                encode_tcgen05_smem_desc(0, lbo, sbo, 0, SwizzleMode::None)
-            });
-            let a_step = if a_mn { 16 * a_row_bytes } else { 256 };
-            let b_step = if b_mn { 16 * b_row_bytes } else { 256 };
+            let column = if matches!(into, GRAM) { "%r_tmem_gram" } else { "%r_tmem" };
 
             body.push(format!("@!%p_t0 bra L_BW_W_{tag};"));
             body.push("tcgen05.fence::after_thread_sync;".into());
             body.push(format!("mov.b32 %r_idesc, {idesc};"));
             for ks in 0..k_steps {
-                let a_off = a_slice_off + ks * a_step;
-                let b_off = b_slice_off + ks * b_step;
-                body.push(format!("add.u32 %r_da, {a_base_reg}, {a_off};"));
-                body.push("shr.u32 %r_da, %r_da, 4;".into());
-                body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
-                body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-                body.push(format!("or.b64 %rd_da, %rd_da, {a_desc_hi};"));
-                body.push(format!("add.u32 %r_db, {b_base_reg}, {b_off};"));
-                body.push("shr.u32 %r_db, %r_db, 4;".into());
-                body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
-                body.push("cvt.u64.u32 %rd_db, %r_db;".into());
-                body.push(format!("or.b64 %rd_db, %rd_db, {b_desc_hi};"));
-                if accumulate || ks > 0 {
-                    body.push("setp.eq.u32 %p_acc, %r_tid, %r_tid;".into());
-                } else {
-                    body.push("setp.ne.u32 %p_acc, %r_tid, %r_tid;".into());
+                descriptors(body, ks);
+                if ks == 0 || (ks == 1 && !accumulate) {
+                    let compare = if accumulate || ks > 0 { "eq" } else { "ne" };
+                    body.push(format!("setp.{compare}.u32 %p_acc, %r_tid, %r_tid;"));
                 }
                 body.push(format!(
                     "tcgen05.mma.cta_group::1.{tc_kind} [{column}], %rd_da, %rd_db, %r_idesc, %p_acc;"
@@ -929,12 +948,6 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
         }
         NvidiaIsaFamily::HopperWgmmaTma => {
             let dtype_ptx = dtype.ptx_elem();
-            let [a_desc_hi, b_desc_hi] = [(a_row_bytes, a_mn), (b_row_bytes, b_mn)].map(|(row_bytes, mn_major)| {
-                let (lbo, sbo) = core_matrix_lbo_sbo(row_bytes, mn_major);
-                encode_smem_matrix_desc(0, lbo, sbo, 0, SwizzleMode::None)
-            });
-            let a_step = if a_mn { 16 * a_row_bytes } else { 256 };
-            let b_step = if b_mn { 16 * b_row_bytes } else { 256 };
             let ta = u32::from(a_mn);
             let tb = u32::from(b_mn);
             let n_regs = (n / 8) * 4;
@@ -942,27 +955,20 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
                 .map(register)
                 .collect::<Vec<_>>()
                 .join(", ");
-            body.push("wgmma.fence.sync.aligned;".into());
+            if !follows {
+                body.push("wgmma.fence.sync.aligned;".into());
+            }
             for ks in 0..k_steps {
-                let a_off = a_slice_off + ks * a_step;
-                let b_off = b_slice_off + ks * b_step;
-                body.push(format!("add.u32 %r_da, {a_base_reg}, {a_off};"));
-                body.push("shr.u32 %r_da, %r_da, 4;".into());
-                body.push("and.b32 %r_da, %r_da, 0x3FFF;".into());
-                body.push("cvt.u64.u32 %rd_da, %r_da;".into());
-                body.push(format!("or.b64 %rd_da, %rd_da, {a_desc_hi};"));
-                body.push(format!("add.u32 %r_db, {b_base_reg}, {b_off};"));
-                body.push("shr.u32 %r_db, %r_db, 4;".into());
-                body.push("and.b32 %r_db, %r_db, 0x3FFF;".into());
-                body.push("cvt.u64.u32 %rd_db, %r_db;".into());
-                body.push(format!("or.b64 %rd_db, %rd_db, {b_desc_hi};"));
+                descriptors(body, ks);
                 let scale_d = u8::from(accumulate || ks > 0);
                 body.push(format!(
                     "wgmma.mma_async.sync.aligned.m64n{n}k16.f32.{dtype_ptx}.{dtype_ptx} {{{acc_tuple}}}, %rd_da, %rd_db, {scale_d}, 1, 1, {ta}, {tb};"
                 ));
             }
             body.push("wgmma.commit_group.sync.aligned;".into());
-            body.push("wgmma.wait_group.sync.aligned 0;".into());
+            if !continues {
+                body.push("wgmma.wait_group.sync.aligned 0;".into());
+            }
         }
         NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
             let dtype_ptx = dtype.ptx_elem();
@@ -1156,13 +1162,13 @@ impl Carry {
             let tag = format!("{name}_{row}_{col}");
             let tile = slice_byte_offset(col, self.values * 2, true, matrix);
             let into = if self.direct() {
-                Accumulators { registers: "%f_carry", first: self.offset(row, col), ..SLICE }
+                Accumulators::Carry(self.offset(row, col))
             } else {
                 SLICE
             };
             emit_rec_bwd_tc_mma_ss(
                 body, self.family, into, spec.req.dtype, n, CHUNK, base, offset, pitch, true,
-                right, tile, self.values * 2, true, self.direct(), false, &tag,
+                right, tile, self.values * 2, true, false, false, &tag,
             );
             if !self.direct() {
                 self.drain(body, n, (row, col), mode, &tag);
@@ -1336,7 +1342,7 @@ impl MatrixResult {
         }
 
         let matrix = family == NvidiaIsaFamily::HopperWgmmaTma;
-        let src = if held { GRAM.registers } else { SLICE.registers };
+        let src = if held { GRAM } else { SLICE }.registers();
         for (ri, row) in ["%r_row0", "%r_row1"].into_iter().enumerate() {
             if score {
                 score_row(body, spec, row);
@@ -1485,6 +1491,10 @@ fn plan_chunk_bwd_dq_dh_internal(
     let bv = plan.value_block;
     let threads = plan.threads_per_block; // 128
     plan.stages = spec.stages(plan.stages);
+    if spec.score_tape && plan.tmem_columns != 0 {
+        // Only one product slice is live. The readout already formed QK.
+        plan.tmem_columns = round_tmem_cols(bv.min(c))?;
+    }
     let layout = resident_backward_tiles(req, facts, false, c, bv)?;
     if plan.stages == 1 {
         plan.smem_bytes = layout.total_bytes;
@@ -1772,7 +1782,9 @@ pub fn emit_scaled_query_adjoint(
         body.push("bar.sync 0;".into());
         body.push("tcgen05.fence::after_thread_sync;".into());
         body.push("ld.shared.u32 %r_tmem, [%r_taddr];".into());
-        body.push(format!("add.u32 %r_tmem_gram, %r_tmem, {GRAM_COLUMN};"));
+        if !spec.score_tape && !by_threads {
+            body.push(format!("add.u32 %r_tmem_gram, %r_tmem, {GRAM_COLUMN};"));
+        }
         body.push("shl.b32 %r_tmem_row, %r_warp, 21;".into());
         body.push("add.u32 %r_tmem_row, %r_tmem_row, %r_tmem;".into());
         emit_tcgen05_local_row_map(
@@ -1974,7 +1986,7 @@ pub fn emit_scaled_query_adjoint(
             // column without modifying `Q_c` or `K_c`, so Blackwell overlaps both before waiting.
             emit_rec_bwd_tc_mma_ss(
                 body, family, GRAM, req.dtype, c, dk_pad, "%r_q_addr", 0, dk_pad * 2, false,
-                "%r_k_addr", 0, dk_pad * 2, false, false, !scaled, "S_QK",
+                "%r_k_addr", 0, dk_pad * 2, false, false, is_bw && !scaled, "S_QK",
             );
         }
         if !spec.score_tape && !by_threads && !is_bw {
@@ -2294,7 +2306,7 @@ pub fn emit_scaled_query_adjoint(
     ];
     f32_names.extend(f_acc_names);
     f32_names.extend(carry.names());
-    f32_names.extend((0..32).map(|i| format!("{}{i}", GRAM.registers)));
+    f32_names.extend((0..32).map(|i| format!("{}{i}", GRAM.registers())));
 
     let mut reg_decls = with_ring_registers(vec![
         PtxRegDecl::named(PtxType::F32, &STAGE_F32[..12]),
