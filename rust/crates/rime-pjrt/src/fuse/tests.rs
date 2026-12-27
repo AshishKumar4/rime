@@ -4104,54 +4104,15 @@ fn chlo_square_lowers_to_multiply_and_runs_on_gpu() {
 /// offline-compiled artifacts deserialize cleanly onto real hardware.
 #[test]
 fn offline_cuda_targets_match_driver_reported_h100_b200_b300_devices() {
-    use rime_xla::wire::ArchSuffix;
     let mlir = include_str!("../../tests/fixtures/add_one.generic.mlir").as_bytes();
     // Driver-reported `CU_DEVICE_ATTRIBUTE_*` hardware specs for NVIDIA H100 SXM (sm_90a),
     // B200 SXM (sm_100a), and B300 SXM (sm_103a) matching `rime_facts::catalog` entries.
-    for (sku, live) in [
-        (
-            "h100:1",
-            DeviceTarget {
-                sm_major: 9,
-                sm_minor: 0,
-                arch_suffix: ArchSuffix::Accelerated,
-                sm_count: 132,
-                clock_mhz: 1980,
-                smem_per_block_optin: 232_448,
-                l2_bytes: 52_428_800,
-                driver_ptx_major: 9,
-                driver_ptx_minor: 0,
-            },
-        ),
-        (
-            "b200:1",
-            DeviceTarget {
-                sm_major: 10,
-                sm_minor: 0,
-                arch_suffix: ArchSuffix::Accelerated,
-                sm_count: 148,
-                clock_mhz: 1965,
-                smem_per_block_optin: 232_448,
-                l2_bytes: 132_644_864,
-                driver_ptx_major: 9,
-                driver_ptx_minor: 0,
-            },
-        ),
-        (
-            "b300:1",
-            DeviceTarget {
-                sm_major: 10,
-                sm_minor: 3,
-                arch_suffix: ArchSuffix::Accelerated,
-                sm_count: 148,
-                clock_mhz: 2032,
-                smem_per_block_optin: 232_448,
-                l2_bytes: 132_120_576,
-                driver_ptx_major: 9,
-                driver_ptx_minor: 0,
-            },
-        ),
+    for (sku, sm_major, sm_minor, sm_count, clock_mhz, l2_bytes) in [
+        ("h100:1", 9, 0, 132, 1980, 52_428_800),
+        ("b200:1", 10, 0, 148, 1965, 132_644_864),
+        ("b300:1", 10, 3, 148, 2032, 132_120_576),
     ] {
+        let live = DeviceTarget { sm_major, sm_minor, sm_count, clock_mhz, l2_bytes, ..B200 };
         let offline = Target::cuda_offline(sku, &[]).expect("offline target");
         let exec = crate::client::Executable::compile_offline(&offline, mlir, &[]).expect("offline compile");
         let bytes = exec.serialize().expect("serialize");
