@@ -743,14 +743,15 @@ pub const fn hopper_rows_hold_values(block_q: u32, block_kv: u32, value_dim: u32
     block_q <= 64 || value_part(false, value_dim) <= 128 || block_kv <= 64
 }
 
-/// The rows of a forward tile that decodes `seq_q` queries of each of a group's `gqa_ratio` heads on `family`: one
-/// warpgroup's, Blackwell's product of 128 and 64 elsewhere, or two warpgroups of Hopper where the packed queries need
-/// them.
+/// The rows of a forward tile that decodes `seq_q` queries of each of a group's `gqa_ratio` heads on `family`:
+/// 64 rows when the packed queries fit one 64-row tile (halving Blackwell `tcgen05` M-tile Q SMEM, softmax work,
+/// and TMEM pressure for higher occupancy), else 128 on Blackwell and on Hopper where registers hold the values.
 const fn decode_rows(family: NvidiaIsaFamily, gqa_ratio: u32, seq_q: u32, value_dim: u32) -> u32 {
-    if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    let packed_queries = (gqa_ratio as u64).saturating_mul(seq_q as u64);
+    if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) && packed_queries > 64
         || matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
             && hopper_rows_hold_values(128, 128, value_dim)
-            && gqa_ratio as u64 * seq_q as u64 > 64
+            && packed_queries > 64
     {
         128
     } else {
@@ -786,23 +787,55 @@ pub const fn decode_pages_line_up(page_size: u32, block_kv: u32) -> bool {
         || block_kv.is_multiple_of(page_size) && page_size.is_multiple_of(8)
 }
 
+/// Picks a decode tile via `pick_prefill`, preferring 2 stages when 3+ stages would drop SM occupancy
+/// from 2 CTAs/SM to 1 CTA/SM (`smem_bytes > max_smem_bytes / 2` while `stages = 2` fits `<= max_smem_bytes / 2`).
+fn pick_decode_tile_occupancy(
+    tile_req: AttentionPlanRequest,
+    facts: NvidiaTargetFacts,
+) -> Result<(u32, u32, u32, PrefillResources), AttentionPlanError> {
+    let tile = pick_prefill(tile_req, facts, false)?;
+    let (stages, block_q, block_kv, res) = tile;
+    let half_smem = facts.max_smem_bytes / 2;
+    if tile_req.requested_stages == 0 && stages > 2 && res.smem_bytes > half_smem {
+        let two = AttentionPlanRequest {
+            requested_block_q: block_q,
+            requested_block_kv: block_kv,
+            requested_stages: 2,
+            ..tile_req
+        };
+        if let Ok(alt) = pick_prefill(two, facts, false)
+            && alt.3.smem_bytes <= half_smem
+        {
+            return Ok(alt);
+        }
+    }
+    Ok(tile)
+}
+
 /// The tile of a decode on the forward (`plan_decode_forward`), `tile_req` asking for its rows: the one asked
-/// for; else, over pages of 8 keys or more, the largest that the pages line up with that the planner takes; else the
-/// planner's own, whose keys gather a row at a time.
+/// for; else, over pages of 8 keys or more, starting at `64` (exact 1 page/tile for 64-token pages with 2 CTAs/SM
+/// residency and zero 2nd-page tail over-read; `128` when `page_size >= 128`) down to `16`; else the planner's own,
+/// whose keys gather a row at a time.
 fn pick_decode_key_tile(
     tile_req: AttentionPlanRequest,
     page_size: u32,
     facts: NvidiaTargetFacts,
 ) -> Result<(u32, u32, u32, PrefillResources), AttentionPlanError> {
     if tile_req.requested_block_kv > 0 {
-        return pick_prefill(tile_req, facts, false);
+        return pick_decode_tile_occupancy(tile_req, facts);
     }
-    // From 128 keys down to 16, until one is found.
     let mut found = Err(AttentionPlanError::InvalidPageAlignment);
-    let mut block_kv = if page_size >= 8 && page_size.is_multiple_of(8) { 128 } else { 0 };
+    let mut block_kv = if page_size >= 8 && page_size.is_multiple_of(8) {
+        if page_size >= 128 { 128 } else { 64 }
+    } else {
+        0
+    };
     while block_kv >= 16 {
         if decode_pages_line_up(page_size, block_kv) {
-            found = pick_prefill(AttentionPlanRequest { requested_block_kv: block_kv, ..tile_req }, facts, false);
+            found = pick_decode_tile_occupancy(
+                AttentionPlanRequest { requested_block_kv: block_kv, ..tile_req },
+                facts,
+            );
         }
         block_kv = match found {
             Ok(_) => 0,
@@ -811,7 +844,7 @@ fn pick_decode_key_tile(
     }
     match found {
         Ok(tile) => Ok(tile),
-        Err(_) => pick_prefill(tile_req, facts, false),
+        Err(_) => pick_decode_tile_occupancy(tile_req, facts),
     }
 }
 

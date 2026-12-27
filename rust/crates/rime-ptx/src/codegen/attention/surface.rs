@@ -343,6 +343,9 @@ pub struct AttentionSurface {
     /// CTAs (`0` or `1` = unsplit; `> 1` must divide `gqa_ratio`), each CTA writing its partial `dK`/`dV` once at
     /// epilogue via atomic adds into pre-zeroed `dK`/`dV` outputs (`zeroed_ret_indices`).
     pub gqa_splits: u32,
+    /// Forward (`Bf16`/`F16`, non-partial): write `O` directly in the queries' 16-bit dtype instead of FP32,
+    /// eliminating trailing host/XLA `convert(O_f32 -> bf16/f16)` kernels in fused prefill attention.
+    pub narrow_output: bool,
 }
 
 impl Default for AttentionSurface {
@@ -377,6 +380,7 @@ impl Default for AttentionSurface {
             separate_dq: false,
             batch_on_x: false,
             gqa_splits: 0,
+            narrow_output: false,
         }
     }
 }
@@ -720,6 +724,11 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
         f32s.push("%f_bias".into());
         b32s.extend(["%r_bias_c", "%r_bias_q"].map(String::from));
         preds.push("%p_bias".into());
+        if matches!(bias, Bias::Band { .. }) {
+            f32s.extend(["%f_bv0", "%f_bv1", "%f_bv2", "%f_bv3"].map(String::from));
+            b32s.push("%r_b_al".into());
+            preds.extend(["%p_b_v4", "%p_b_skip"].map(String::from));
+        }
         for slot in slots {
             match bias {
                 Bias::Key { .. } => {}
@@ -2169,6 +2178,74 @@ pub(super) fn emit_key_bias_ahead(body: &mut Vec<String>, spec: &AttentionCodege
         body.push(format!("add.f32 %f_bias, %f_bias, %f_bias_row{slot};"));
     }
     body.push(format!("fma.rn.f32 {s}, %f_bias, {LOG2E}, {s};"));
+}
+
+/// Adds a whole KV tile of `Bias::Band` (`block_kv` columns from `kv0` on, `block_kv` a multiple of 4)
+/// times `log2(e)` into `%f_s0..%f_s{block_kv-1}` for row slot `slot`:
+/// - skips the entire tile when out of band or out of `seq_q` (exact mod-2^32 interval test);
+/// - issues `block_kv / 4` vectorized 16-byte `ld.global.v4.f32` loads when the entire tile lies inside
+///   `[0, width)` at a 16-byte-aligned row address (the common case for aligned `band_origins`);
+/// - falls back to exact column-wise `emit_bias` on boundary or unaligned tiles.
+pub(super) fn emit_band_bias_tile(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    slot: &str,
+    kv0: &str,
+    block_kv: u32,
+) {
+    let Some(Bias::Band { width, .. }) = spec.surface.bias else {
+        return;
+    };
+    let row = format!("%rd_bias_row{slot}");
+    let orig = format!("%r_bias_o{slot}");
+    let q_pred = format!("%p_bias_q{slot}");
+    body.push(format!("sub.u32 %r_bias_c, {kv0}, {orig};"));
+    if let Some(hi_no_wrap) = u32::MAX.checked_sub(block_kv - 1) {
+        if width <= hi_no_wrap {
+            body.extend([
+                format!("setp.ge.u32 %p_b_skip, %r_bias_c, {width};"),
+                format!("setp.le.u32 %p_bias, %r_bias_c, {hi_no_wrap};"),
+                "and.pred %p_b_skip, %p_b_skip, %p_bias;".into(),
+                format!("@!{q_pred} bra L_BAND_DONE_{slot};"),
+                format!("@%p_b_skip bra L_BAND_DONE_{slot};"),
+            ]);
+        } else {
+            body.push(format!("@!{q_pred} bra L_BAND_DONE_{slot};"));
+        }
+    }
+    if let Some(max_c0) = width.checked_sub(block_kv) {
+        body.extend([
+            format!("setp.le.u32 %p_bias, %r_bias_c, {max_c0};"),
+            "mul.wide.u32 %rd_sf, %r_bias_c, 4;".into(),
+            format!("add.u64 %rd_sf_ptr, {row}, %rd_sf;"),
+            "cvt.u32.u64 %r_b_al, %rd_sf_ptr;".into(),
+            "and.b32 %r_b_al, %r_b_al, 15;".into(),
+            "setp.eq.u32 %p_b_v4, %r_b_al, 0;".into(),
+            "and.pred %p_b_v4, %p_b_v4, %p_bias;".into(),
+            format!("@!%p_b_v4 bra L_BAND_SCALAR_{slot};"),
+        ]);
+        for q in 0..(block_kv / 4) {
+            let off = q * 16;
+            let c0 = q * 4;
+            if off == 0 {
+                body.push("ld.global.v4.f32 {%f_bv0, %f_bv1, %f_bv2, %f_bv3}, [%rd_sf_ptr];".into());
+            } else {
+                body.push(format!("ld.global.v4.f32 {{%f_bv0, %f_bv1, %f_bv2, %f_bv3}}, [%rd_sf_ptr + {off}];"));
+            }
+            for k in 0..4 {
+                body.push(format!("fma.rn.f32 %f_s{}, %f_bv{k}, {LOG2E}, %f_s{};", c0 + k, c0 + k));
+            }
+        }
+        body.extend([
+            format!("bra L_BAND_DONE_{slot};"),
+            format!("L_BAND_SCALAR_{slot}:"),
+        ]);
+    }
+    for col in 0..block_kv {
+        body.push(format!("add.u32 %r_kv_tok, {kv0}, {col};"));
+        emit_bias(body, spec, slot, "%r_kv_tok", &format!("%f_s{col}"));
+    }
+    body.push(format!("L_BAND_DONE_{slot}:"));
 }
 
 /// Adds the bias of row slot `slot` and key `kv_tok`, times `log2(e)`, into score `s` (weighed by powers of 2, past the

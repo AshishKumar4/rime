@@ -76,31 +76,49 @@ fn priced_target(facts: &NvidiaTargetFacts) -> Result<PricedTarget, IsaLegalityE
     PricedTarget::new(spec).map_err(unavailable)
 }
 
-fn score_launch<F, E>(
+type LaunchGeometry = (i64, i64, u32, u32);
+
+fn score_launches<F, E>(
     facts: &NvidiaTargetFacts,
     family: &str,
-    work: Work,
-    (programs, resident, threads, shared): (i64, i64, u32, u32),
-    live_regs: u32,
+    entries: &[(Work, LaunchGeometry, u32)],
     scorer: F,
 ) -> Result<f64, IsaLegalityError>
 where
     F: FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
 {
     let target = priced_target(facts)?;
-    let warps = f64::from(threads) / 32.0;
-    let analytic = launch_seconds(&work, programs, &target, resident, warps, None);
     let sku = sku_of(facts.target_sm).ok_or(IsaLegalityError::CatalogFactUnavailable)?;
-    let (programs, resident) = (programs.unsigned_abs(), resident.unsigned_abs());
-    let launch = LaunchFeatureInput {
-        work,
-        programs,
-        resident,
-        warps,
-        live_regs: f64::from(live_regs),
-        shared_bytes_cta: shared.into(),
-    };
-    scorer(sku, family, &[launch], analytic).map_err(|_| IsaLegalityError::CatalogFactUnavailable)
+    let mut analytic = 0.0;
+    let mut launches = Vec::with_capacity(entries.len());
+    for (work, (programs, resident, threads, shared), live_regs) in entries {
+        let warps = f64::from(*threads) / 32.0;
+        analytic += launch_seconds(work, *programs, &target, *resident, warps, None);
+        let (programs, resident) = (programs.unsigned_abs(), resident.unsigned_abs());
+        launches.push(LaunchFeatureInput {
+            work: work.clone(),
+            programs,
+            resident,
+            warps,
+            live_regs: f64::from(*live_regs),
+            shared_bytes_cta: (*shared).into(),
+        });
+    }
+    scorer(sku, family, &launches, analytic).map_err(|_| IsaLegalityError::CatalogFactUnavailable)
+}
+
+fn score_launch<F, E>(
+    facts: &NvidiaTargetFacts,
+    family: &str,
+    work: Work,
+    geometry: (i64, i64, u32, u32),
+    live_regs: u32,
+    scorer: F,
+) -> Result<f64, IsaLegalityError>
+where
+    F: FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
+{
+    score_launches(facts, family, &[(work, geometry, live_regs)], scorer)
 }
 
 /// What one launch of `work` over `programs` CTAs of `threads` threads and `shared` bytes each, `resident` to a
@@ -2373,6 +2391,56 @@ fn attention_launch_geometry_with_grid(
     Some((work, (programs, resident, plan.threads_per_block, plan.smem_bytes)))
 }
 
+fn score_attention_with_grid<F, E>(
+    req: &AttentionPlanRequest,
+    plan: &AttentionLaunchPlan,
+    grid_z: (u32, u32),
+    surface: AttentionCostSurface,
+    facts: &NvidiaTargetFacts,
+    scorer: F,
+) -> Result<Option<f64>, AttentionPlanError>
+where
+    F: FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
+{
+    let Some((mut work, launch)) = attention_launch_geometry_with_grid(req, plan, grid_z, surface, facts) else {
+        return Ok(None);
+    };
+    // When `gqa_splits > 1`, `zeroed_ret_indices` executes a real pre-zero launch for `dK`/`dV` before
+    // the backward kernel; price it as a 2-launch sequence `[zero_dkv, bwd]` so both the second launch
+    // latency and its DRAM zero-fill wave are charged accurately.
+    let zero_dkv_bytes = if matches!(req.kind, AttentionScheduleKind::PrefillBackward)
+        && !crate::codegen::attention::plan::delta_of_output(true, req.makes)
+        && !crate::codegen::attention::plan::backward_walks_keys(true, req.makes)
+        && req.makes.key_grads
+        && validated_gqa_splits(effective_gqa(req, grid_z), surface).is_some_and(|s| s > 1)
+    {
+        let kv_heads = f64::from(req.batch) * f64::from(req.num_kv_heads) * f64::from(grid_z.1.max(1));
+        f64::from(req.seq_kv) * f64::from(req.head_dim + req.value_dim) * 4.0 * kv_heads
+    } else {
+        0.0
+    };
+    let scored = if zero_dkv_bytes > 0.0 {
+        work.device_bytes = (work.device_bytes - zero_dkv_bytes).max(0.0);
+        work.kernels = 1.0;
+        let zero_work = Work {
+            device_bytes: zero_dkv_bytes,
+            l2_bytes: zero_dkv_bytes,
+            kernels: 1.0,
+            ..Work::default()
+        };
+        let zero_programs = (zero_dkv_bytes / 4096.0).ceil().max(1.0) as i64;
+        score_launches(
+            facts,
+            "attention",
+            &[(zero_work, (zero_programs, 4, 256, 0), 0), (work, launch, 0)],
+            scorer,
+        )
+    } else {
+        score_launch(facts, "attention", work, launch, 0, scorer)
+    };
+    scored.map(Some).map_err(AttentionPlanError::Legalize)
+}
+
 /// Predicted seconds of a prefill forward or backward launch of `plan` with explicit `grid_z = (q_heads, kv_heads)`
 /// and `surface` flags (`has_spans`, `has_dropout`, `split_products`).
 pub fn attention_plan_seconds_with_surface(
@@ -2382,10 +2450,7 @@ pub fn attention_plan_seconds_with_surface(
     surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
-    let Some((work, launch)) = attention_launch_geometry_with_grid(req, plan, grid_z, surface, facts) else {
-        return Ok(None);
-    };
-    quoted(facts, "attention", work, launch).map(Some).map_err(AttentionPlanError::Legalize)
+    score_attention_with_grid(req, plan, grid_z, surface, facts, quote)
 }
 
 /// Predicted seconds of a prefill forward or backward launch of `plan` with explicit `grid_z = (q_heads, kv_heads)`.
@@ -2424,10 +2489,7 @@ fn attention_plan_rank_key_with_grid(
     surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
-    let Some((work, launch)) = attention_launch_geometry_with_grid(req, plan, grid_z, surface, facts) else {
-        return Ok(None);
-    };
-    ranked(facts, "attention", work, launch).map(Some).map_err(AttentionPlanError::Legalize)
+    score_attention_with_grid(req, plan, grid_z, surface, facts, rank_key)
 }
 
 type PrefillAttentionCacheKey = (AttentionPlanRequest, NvidiaTargetFacts, (u32, u32), AttentionCostSurface);
