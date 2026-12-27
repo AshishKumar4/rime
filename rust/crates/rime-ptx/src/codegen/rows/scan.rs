@@ -832,6 +832,14 @@ fn emit_top_k_mask_radix_ptx(
             body.push("ld.global.u32 %r_k4, [%rd_ptr]; setp.eq.u32 %p_kzero, %r_k4, 0;".into());
             body.push("@%p_kzero bra L_P4V_SCAN;".into());
         }
+        let emit_classify = |body: &mut Vec<String>, val_reg: &str, q: u32| {
+            emit_f32_order_key_u32(body, "%r_key", val_reg);
+            body.push("setp.gt.u32 %p_above, %r_key, %r_prefix;".into());
+            body.push("setp.eq.u32 %p_tie, %r_key, %r_prefix;".into());
+            body.push(format!("@%p_above or.b32 %r_amask, %r_amask, {};", 1u32 << q));
+            body.push(format!("@%p_tie or.b32 %r_tmask, %r_tmask, {};", 1u32 << q));
+            body.push("@%p_tie add.u32 %r_tcnt, %r_tcnt, 1;".into());
+        };
         body.push(format!("mul.wide.u32 %rd_off, %r_c, {}; add.u64 %rd_ptr, %rd_in_row, %rd_off;", eb * 4));
         emit_load4_f32(&mut body, "%rd_ptr");
         for q in 0..4u32 {
@@ -840,12 +848,7 @@ fn emit_top_k_mask_radix_ptx(
                 body.push(format!("and.b32 %r_kv, %r_k4, 0x{mask:08x}; setp.eq.u32 %p_kzero, %r_kv, 0;"));
                 body.push(format!("@%p_kzero bra L_P4VQ_{q};"));
             }
-            emit_f32_order_key_u32(&mut body, "%r_key", &format!("%f_v{q}"));
-            body.push("setp.gt.u32 %p_above, %r_key, %r_prefix;".into());
-            body.push("setp.eq.u32 %p_tie, %r_key, %r_prefix;".into());
-            body.push(format!("@%p_above or.b32 %r_amask, %r_amask, {};", 1u32 << q));
-            body.push(format!("@%p_tie or.b32 %r_tmask, %r_tmask, {};", 1u32 << q));
-            body.push("@%p_tie add.u32 %r_tcnt, %r_tcnt, 1;".into());
+            emit_classify(&mut body, &format!("%f_v{q}"), q);
             body.push(format!("L_P4VQ_{q}:"));
         }
         body.push("bra L_P4V_SCAN;".into());
@@ -861,12 +864,7 @@ fn emit_top_k_mask_radix_ptx(
             }
             body.push(format!("mul.wide.u32 %rd_off, %r_tmp, {eb}; add.u64 %rd_ptr, %rd_in_row, %rd_off;"));
             emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
-            emit_f32_order_key_u32(&mut body, "%r_key", "%f_v");
-            body.push("setp.gt.u32 %p_above, %r_key, %r_prefix;".into());
-            body.push("setp.eq.u32 %p_tie, %r_key, %r_prefix;".into());
-            body.push(format!("@%p_above or.b32 %r_amask, %r_amask, {};", 1u32 << q));
-            body.push(format!("@%p_tie or.b32 %r_tmask, %r_tmask, {};", 1u32 << q));
-            body.push("@%p_tie add.u32 %r_tcnt, %r_tcnt, 1;".into());
+            emit_classify(&mut body, "%f_v", q);
             body.push(format!("L_P4VS_{q}:"));
         }
         body.push("L_P4V_SCAN:".into());
@@ -930,7 +928,6 @@ fn emit_top_k_mask_radix_ptx(
         body.push("L_P4V_NEXT:".into());
         body.push("add.u32 %r_run_ties, %r_run_ties, %r_cties;".into());
         body.push("xor.b32 %r_flip, %r_flip, 1;".into());
-        body.push(format!("sub.u32 %r_tmp, %r_quads, %r_cbase; setp.le.u32 %p_done, %r_tmp, {threads}; @%p_done bra L_exit;"));
         body.push(format!("add.u32 %r_cbase, %r_cbase, {threads}; bra L_P4V;"));
     } else {
         body.push("L_P4:".into());
