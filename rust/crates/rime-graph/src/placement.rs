@@ -133,6 +133,34 @@ pub fn update(tensor: usize) -> Access {
     Access { tensor, kind: AccessKind::Write { reads: true, all: true } }
 }
 
+/// A counted scan can assemble an output in its turns and in a peeled
+/// suffix. Each launch remains an in-place kernel, but no prior contents
+/// enter the computation. Only the last writer finishes the entire slot.
+#[derive(Clone, Default)]
+pub struct Assembly(std::collections::HashMap<usize, usize>);
+
+impl Assembly {
+    /// Record the loop and how many subsequent in-place writes complete
+    /// each of its stacks. The compiler proves coverage before any read.
+    pub fn begin(&mut self, stacks: &[(usize, usize)]) {
+        self.0.extend(stacks.iter().copied());
+    }
+
+    /// Summarize accesses after each contributing write. All writers
+    /// still conflict, so they are ordered even before coverage is full.
+    pub fn apply(&mut self, accesses: &mut [Access]) {
+        if self.0.is_empty() { return; }
+        for access in accesses {
+            if !access.writes() { continue; }
+            if let Some(left) = self.0.get_mut(&access.tensor) {
+                let all = *left == 0;
+                access.kind = AccessKind::Write { reads: false, all };
+                if all { self.0.remove(&access.tensor); } else { *left -= 1; }
+            }
+        }
+    }
+}
+
 /// Every participant contributes one disjoint slice of each destination.
 /// One exit rendezvous completes every write before a local reader.
 pub fn distribution(pairs: impl IntoIterator<Item = (usize, usize)>, network: usize) -> Vec<Access> {

@@ -231,7 +231,8 @@ fn rename(step: &mut Step, names: &mut HashMap<usize, usize>, tensors: &mut Vec<
         }
     };
     step.reads.iter_mut().chain(&mut step.writes).for_each(&mut is);
-    if let Action::Loop { until, steps, .. } = &mut step.action {
+    if let Action::Loop { until, steps, stacks, .. } = &mut step.action {
+        for (tensor, _) in stacks { is(tensor); }
         if let Until::Zero(flag) = until {
             is(flag);
         }

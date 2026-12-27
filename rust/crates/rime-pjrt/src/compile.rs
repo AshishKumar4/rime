@@ -180,7 +180,9 @@ pub enum Action {
     Peer(Exchange, Vec<Shape>),
     /// Steps taken in order, again and again. It reads and writes what they do, but for tensors of its `own`, which hold
     /// nothing from one turn to the next.
-    Loop { until: Until, own: Vec<usize>, steps: Vec<Step> },
+    /// For each stack assembled from scratch, its tensor and the number
+    /// of later in-place launches that finish its peeled suffix.
+    Loop { until: Until, own: Vec<usize>, steps: Vec<Step>, stacks: Vec<(usize, usize)> },
     /// Sends the first tensor it reads to the host on `channel`, or receives from there the first it writes where it is
     /// not `to_host`, with whatever the host does with that ([`client::Transfers`](crate::client::Transfers)). Of the
     /// others, tokens, of no bytes, what it reads orders it after what wrote them, and what it writes, what reads them
@@ -343,7 +345,7 @@ pub(crate) fn finish(
         }
         views = fuser.views;
     }
-    place(local, main, views, (hosted, stacks.results), target, fingerprint)
+    place(local, main, views, (hosted, stacks), target, fingerprint)
 }
 
 /// Gives every value that is used a tensor, and says what each step does with them.
@@ -362,6 +364,7 @@ struct Placer<'p> {
     /// Values in the host's memory (`spaces`), and the tensors that the caller gives.
     hosted: HashSet<Value>,
     given: BTreeSet<usize>,
+    fresh: HashMap<Value, Value>,
 }
 
 /// Where a frame's result goes.
@@ -663,9 +666,11 @@ impl Placer<'_> {
             }
         }
         let mut steps = Vec::with_capacity(frame.work.len());
+        let mut assembly = stacks::Assembly::default();
         for work in frame.work {
-            self.work(work, &mut steps)?;
+            self.work(work, &mut steps, &mut assembly)?;
         }
+        assembly.elide(&mut steps);
         // Those that are what the frame started from may be gone once others are in place.
         let mut late = Vec::new();
         for (value, goal) in results.iter().zip(goals) {
@@ -685,7 +690,7 @@ impl Placer<'_> {
         Ok(steps)
     }
 
-    fn work(&mut self, work: Work, steps: &mut Vec<Step>) -> Result<(), Error> {
+    fn work(&mut self, work: Work, steps: &mut Vec<Step>, assembly: &mut stacks::Assembly) -> Result<(), Error> {
         let updates = work.updates();
         let Work { reads, writes, doing } = work;
         if matches!(&doing, Doing::Node(Node { op: Op::Constant(_) | Op::PartitionId, .. })) {
@@ -736,7 +741,10 @@ impl Placer<'_> {
                     Action::Exchange(what, shapes)
                 }
             }
-            Doing::Loop { turns, body, .. } => {
+            Doing::Loop { turns, body } => {
+                if matches!(turns, Turns::Count(_)) {
+                    assembly.begin(&self.fresh, &writes, &to, steps.len());
+                }
                 return self.turns(turns, body, &to, steps);
             }
             Doing::Transfer { channel, to_host } => Action::Transfer { channel, to_host },
@@ -757,9 +765,10 @@ impl Placer<'_> {
                     arms.push(self.turn(first, Until::Zero(flag), turn));
                     to.push(flag);
                 }
-                Action::Loop { until: Until::Choice, own: Vec::new(), steps: arms }
+                Action::Loop { until: Until::Choice, own: Vec::new(), steps: arms, stacks: Vec::new() }
             }
         };
+        assembly.finish(&writes, &to, steps.len());
         steps.push(Step { action, reads: from, writes: to });
         Ok(())
     }
@@ -810,7 +819,7 @@ impl Placer<'_> {
         {
             reads.push(flag);
         }
-        Step { action: Action::Loop { until, own, steps: turn }, reads, writes }
+        Step { action: Action::Loop { until, own, steps: turn, stacks: Vec::new() }, reads, writes }
     }
 
     /// The kernel for `plain`, made once.
@@ -1019,7 +1028,7 @@ fn place(
     local: Local,
     mut main: Frame,
     views: Views,
-    (hosted, stacked): (HashSet<Value>, HashSet<Value>),
+    (hosted, stacks): (HashSet<Value>, stacks::Stacks),
     target: &Target,
     fingerprint: String,
 ) -> Result<Compiled, Error> {
@@ -1035,6 +1044,7 @@ fn place(
         kernels: HashMap::new(),
         inside: BTreeSet::new(),
         hosted,
+        fresh: stacks.fresh,
         given: BTreeSet::new(),
     };
     for (param, own) in main.args.iter().zip(&program.main().params) {
@@ -1092,7 +1102,7 @@ fn place(
     };
     let workspace = schedule.workspace()?;
     let external = footprint(&placer.tensors, &placer.memory, 0);
-    let stacked = stacked.iter().filter_map(|value| placer.of.get(&placer.views.is(*value)).copied()).collect();
+    let stacked = stacks.results.iter().filter_map(|value| placer.of.get(&placer.views.is(*value)).copied()).collect();
     let tensors = placer.tensors;
     let splits = (input_splits, output_splits);
     Ok(Compiled {

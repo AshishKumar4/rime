@@ -240,7 +240,7 @@ fn steps(
                     launch(each, &at(reads, &each.operands), &at(results, &each.results), &own, memory);
                 }
             }
-            Action::Loop { until, own, steps: turn } => {
+            Action::Loop { until, own, steps: turn, .. } => {
                 let mut taken = 0;
                 loop {
                     let goes_on = match until {

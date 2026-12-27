@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::{Action, Step};
 use crate::flat::{constants, counted};
 use crate::program::{Binary, Body, Compare, Node, Op, Program, Value};
 
@@ -12,8 +13,8 @@ use crate::program::{Binary, Body, Compare, Node, Op, Program, Value};
 pub(super) struct Stacks {
     /// Stack results for the memory report.
     pub(super) results: HashSet<Value>,
-    /// Loop results that need no seed, and the first stores into them.
-    pub(super) fresh: HashSet<Value>,
+    /// Loop results that need no seed and the stores completing their coverage.
+    pub(super) fresh: HashMap<Value, Value>,
 }
 
 /// Endpoints of a scalar affine in the turn number. Only exact arithmetic
@@ -165,7 +166,7 @@ pub(super) fn analyze(program: &Program) -> Stacks {
                 let mut writes = Vec::new();
                 while let Some(Use::One(next)) = inside.get(&current) {
                     let Some((at, rows, out)) = store(program, next, current, &known) else { break };
-                    writes.push((at, rows, out));
+                    writes.push((at, rows));
                     current = out;
                 }
                 if writes.is_empty() || current != turn.results[slot] { continue; }
@@ -177,10 +178,10 @@ pub(super) fn analyze(program: &Program) -> Stacks {
                 // Each pair of turns covers one continuous interval. Its
                 // translation by a turn must touch or overlap it. This
                 // works in either direction and permits repeated stores.
-                let (first_store, _, first_result) = writes[0];
+                let first_store = writes[0].0;
                 let shift = first_store.1 - first_store.0;
                 if writes.iter().any(|(at, ..)| at.1 - at.0 != shift) { continue; }
-                let first = writes.iter().map(|(at, rows, _)| (at.0, at.0 + rows)).collect();
+                let first = writes.iter().map(|(at, rows)| (at.0, at.0 + rows)).collect();
                 let Some((lo, hi)) = interval(first) else { continue };
                 if shift.abs() > (hi - lo) * steps { continue; }
                 let mut spans = vec![(lo + shift.min(0), hi + shift.max(0))];
@@ -193,10 +194,71 @@ pub(super) fn analyze(program: &Program) -> Stacks {
                 }
                 let rows = i128::from(program.values[arg].dims[0]);
                 if interval(spans) == Some((0, rows)) {
-                    stacks.fresh.extend([result, first_result]);
+                    stacks.fresh.insert(result, tail);
                 }
             }
         }
     }
     stacks
+}
+
+/// Resolve the SSA coverage certificate after placement. One peeled
+/// launch can combine several row stores. A copy to a different slot
+/// breaks the chain and needs an initialized source.
+#[derive(Default)]
+pub(super) struct Assembly {
+    pending: HashMap<Value, (usize, usize)>,
+    complete: Vec<(usize, usize, usize)>,
+}
+
+impl Assembly {
+    pub(super) fn begin(
+        &mut self, fresh: &HashMap<Value, Value>, writes: &[Value], tensors: &[usize], step: usize,
+    ) {
+        for (value, &tensor) in writes.iter().zip(tensors) {
+            if let Some(&end) = fresh.get(value) {
+                if end == *value {
+                    self.complete.push((step, tensor, step));
+                } else {
+                    self.pending.insert(end, (step, tensor));
+                }
+            }
+        }
+    }
+
+    pub(super) fn finish(&mut self, writes: &[Value], tensors: &[usize], step: usize) {
+        if self.pending.is_empty() { return; }
+        for (value, &tensor) in writes.iter().zip(tensors) {
+            if let Some((start, slot)) = self.pending.remove(value) && tensor == slot {
+                self.complete.push((start, tensor, step));
+            }
+        }
+    }
+
+    pub(super) fn elide(self, steps: &mut Vec<Step>) {
+        if self.complete.is_empty() { return; }
+        let mut remove = HashSet::new();
+        for (start, tensor, last) in self.complete {
+            let touches = |s: &Step| s.reads.contains(&tensor) || s.writes.contains(&tensor);
+            let Some(seed) = steps[..start].iter().rposition(touches) else { continue };
+            if !matches!(steps[seed].action, Action::Zero) || steps[seed].writes != [tensor] { continue; }
+            let mut suffix = 0;
+            let in_place = steps[start + 1..=last].iter().filter(|s| touches(s)).all(|s| {
+                suffix += 1;
+                matches!(&s.action, Action::Launch(k) if k.launches.len() == 1)
+                    && s.writes.contains(&tensor) && s.reads.contains(&tensor)
+            });
+            if !in_place { continue; }
+            let Step { action: Action::Loop { stacks, .. }, reads, .. } = &mut steps[start] else { unreachable!() };
+            stacks.push((tensor, suffix));
+            reads.retain(|&v| v != tensor);
+            remove.insert(seed);
+        }
+        let mut index = 0;
+        steps.retain(|_| {
+            let keep = !remove.contains(&index);
+            index += 1;
+            keep
+        });
+    }
 }

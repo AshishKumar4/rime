@@ -54,9 +54,7 @@ pub(crate) enum Doing {
     Agreed { what: Exchange, shared: bool },
     /// Turns that each make of the state, which is what it writes, the next. It reads what the state starts as, then
     /// what its frames use of the values around them.
-    /// `seeded` names the state positions with initial contents. Once
-    /// writes covering a stack are proved, it requires no incoming data.
-    Loop { turns: Turns, body: Frame, seeded: Vec<usize> },
+    Loop { turns: Turns, body: Frame },
     /// The frame of each flag that is not zero, which are among what it reads, as is what the frames use of the values
     /// around them. Each has the results, then what its flag is to be after it.
     Choose { flags: Vec<Value>, frames: Vec<Frame> },
@@ -81,7 +79,7 @@ impl Work {
     fn transfers(&self, program: &Program) -> bool {
         match &self.doing {
             Doing::Transfer { .. } => true,
-            Doing::Loop { turns, body, .. } => body.transfers(program)
+            Doing::Loop { turns, body } => body.transfers(program)
                 || matches!(turns, Turns::While(condition) if condition.transfers(program)),
             Doing::Choose { frames, .. } => frames.iter().any(|frame| frame.transfers(program)),
             Doing::Node(node) => transfers_in(program, &node.op.bodies()),
@@ -100,7 +98,7 @@ impl Work {
             Doing::Kernel(kernel) => kernel.updates.clone(),
             Doing::Loops(loops) => loops.in_place.clone(),
             Doing::Phases(phases) => phases.in_place(),
-            Doing::Loop { seeded, .. } => seeded.iter().copied().zip(0..).collect(),
+            Doing::Loop { .. } => (0..self.writes.len()).map(|nth| (nth, nth)).collect(),
             Doing::Node(_)
             | Doing::Sort(_)
             | Doing::Exchange(_)
@@ -173,7 +171,7 @@ fn unknown_in_frame(program: &Program, frame: &Frame, found: &mut BTreeSet<Strin
     for work in &frame.work {
         match &work.doing {
             Doing::Node(node) => unknown_in_node(program, node, found),
-            Doing::Loop { turns, body, .. } => {
+            Doing::Loop { turns, body } => {
                 if let Turns::While(condition) = turns {
                     unknown_in_frame(program, condition, found);
                 }
@@ -315,8 +313,7 @@ impl Writer<'_> {
                     };
                     let body = self.frame(body)?;
                     let reads = [node.operands, captured].concat();
-                    let seeded = (0..node.results.len()).collect();
-                    work.push(Work { reads, writes: node.results, doing: Doing::Loop { turns, body, seeded } });
+                    work.push(Work { reads, writes: node.results, doing: Doing::Loop { turns, body } });
                 }
                 Op::Case { bodies } if self.device.is_some() => {
                     let among: Vec<Vec<Vec<u32>>> = bodies.iter().map(|body| self.partners(&[*body])).collect();

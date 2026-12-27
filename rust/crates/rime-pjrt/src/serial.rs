@@ -381,7 +381,7 @@ variants!(Action {
     2 => Copy,
     3 => Zero,
     4 => Exchange(exchange, shapes),
-    5 => Loop { until, own, steps },
+    5 => Loop { until, own, steps, stacks },
     6 => Transfer { channel, to_host },
     7 => Barrier,
     8 => Peer(exchange, shapes),

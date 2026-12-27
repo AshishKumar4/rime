@@ -52,8 +52,8 @@ pub(crate) struct Fuser<'p> {
     pub(crate) refused: BTreeSet<String>,
     /// Values in the host's memory (`spaces`).
     pub(crate) hosted: &'p HashSet<Value>,
-    /// The first writes into stacks whose contents are entirely replaced.
-    pub(crate) fresh: &'p HashSet<Value>,
+    /// Scan results whose stores replace every row before the first read.
+    pub(crate) fresh: &'p HashMap<Value, Value>,
 }
 
 /// An element of a value, by its index.
@@ -721,7 +721,17 @@ impl Fuser<'_> {
         for value in frame.work.iter().flat_map(|work| &work.reads).chain(&frame.results) {
             if let Some(count) = zeros.get_mut(value) { *count += 1; }
         }
-        zeros.retain(|_, count| *count > 1);
+        // Keep a removable fill separate even for a single stack. A
+        // partial store always retains its in-place kernel contract.
+        let mut separate = HashSet::new();
+        for work in &frame.work {
+            if matches!(work.doing, Doing::Loop { .. }) {
+                for (&input, result) in work.reads.iter().zip(&work.writes) {
+                    if self.fresh.contains_key(result) { separate.insert(input); }
+                }
+            }
+        }
+        zeros.retain(|value, count| *count > 1 || separate.contains(value));
         if zeros.is_empty() { return; }
         let mut work = Vec::with_capacity(frame.work.len());
         for mut next in frame.work.drain(..) {
@@ -741,27 +751,16 @@ impl Fuser<'_> {
 
     /// Makes loops of what is left of `frame`'s operations, and of the frames in it.
     pub(crate) fn frame(&mut self, mut frame: Frame) -> Frame {
-        for work in &mut frame.work {
-            if let Doing::Loop { seeded, .. } = &mut work.doing {
-                let mut i = 0;
-                work.reads.retain(|_| {
-                    let keep = i >= work.writes.len() || !self.fresh.contains(&work.writes[i]);
-                    i += 1;
-                    keep
-                });
-                seeded.retain(|&i| !self.fresh.contains(&work.writes[i]));
-            }
-        }
         self.initial_zeros(&mut frame);
         let Frame { args, work, results } = frame;
         let work = work.into_iter().map(|mut work| {
             work.doing = match work.doing {
-                Doing::Loop { turns, body, seeded } => {
+                Doing::Loop { turns, body } => {
                     let turns = match turns {
                         Turns::While(condition) => Turns::While(self.frame(condition)),
                         count @ Turns::Count(_) => count,
                     };
-                    Doing::Loop { turns, body: self.frame(body), seeded }
+                    Doing::Loop { turns, body: self.frame(body) }
                 }
                 Doing::Choose { flags, frames } => {
                     Doing::Choose { flags, frames: frames.into_iter().map(|frame| self.frame(frame)).collect() }
@@ -1556,12 +1555,10 @@ impl Pass<'_, '_> {
     /// Has `part`, which asks for `asks`, update `into` where it is to `node`'s result.
     fn updated(&mut self, part: Open, asks: Vec<At>, into: Value, node: &Node) {
         let group = self.group(vec![part], &node.results);
-        if !self.fuser.fresh.contains(&node.results[0]) {
-            self.groups[group].updates = Some(into);
-            self.groups[group].asks.insert(into);
-            self.needed.insert(into);
-            self.read_elsewhere.insert(into);
-        }
+        self.groups[group].updates = Some(into);
+        self.groups[group].asks.insert(into);
+        self.needed.insert(into);
+        self.read_elsewhere.insert(into);
         asks.into_iter().for_each(|ask| self.ask((group, 0), ask));
     }
 

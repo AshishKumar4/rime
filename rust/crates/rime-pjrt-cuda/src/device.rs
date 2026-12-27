@@ -771,8 +771,9 @@ impl Writer<'_> {
                     let pairs: Vec<(Element, [(usize, Value); 2])> = pairs.collect();
                     self.exchange(step, what, &pairs)?;
                 }
-                Action::Loop { until, own, steps } => {
+                Action::Loop { until, own, steps, stacks } => {
                     let flag = if let Until::Zero(flag) = until { values[*flag] } else { None };
+                    let stacks: Vec<_> = stacks.iter().filter_map(|&(id, n)| Some((values[id]?, n))).collect();
                     let turn = |step: &mut Step| {
                         for tensor in own.iter().filter(|tensor| self.bytes(**tensor) > 0) {
                             values[*tensor] = Some(step.workspace(BufferDType::U8, &[self.bytes(*tensor)])?);
@@ -787,6 +788,13 @@ impl Writer<'_> {
                             // its own flag before returning.
                             #[allow(unsafe_code)]
                             unsafe { step.alternatives(turn)?; }
+                        }
+                        (Until::Count(count), _) if !stacks.is_empty() => {
+                            // SAFETY: compile::stacks proves full row coverage
+                            // before the first observer and traces the in-place
+                            // stores through placement, including the suffix.
+                            #[allow(unsafe_code)]
+                            unsafe { step.repeat_assembling(*count, &stacks, turn)?; }
                         }
                         (Until::Count(count), _) => step.repeat(*count, turn)?,
                         (Until::Zero(_), Some(flag)) => {
