@@ -851,23 +851,7 @@ fn gemm_work(
                         RawOperand::Elements(MmaDType::Tf32) => (0.0, 0.0),
                         _ => (0.0, 1.0),
                     };
-                    // emit_settle_read walks one 16-byte piece per lane.
-                    // Each element advances and clips K, checks row and
-                    // column bounds and zeroes padding. Per piece: row and
-                    // column, offset and raw-slot address, row bounds, K
-                    // base, then destination addressing and swizzle.
-                    let address_ops = if allow_hold && matches!(raw_op, RawOperand::Elements(_)) {
-                        let pieces = staged_elems / f64::from(per_piece_prod);
-                        let piece_addresses = 2 + 6 + 3 + 2 + 5;
-                        producer_work.control += 4.0 * pieces;
-                        // The raw alignment note precedes the dependent
-                        // shared load, before any side can be consumed.
-                        l1_stall_ops += pieces;
-                        5.0 * staged_elems + f64::from(piece_addresses) * pieces
-                    } else {
-                        0.0
-                    };
-                    let int_e = (widen_int + prof.int_ops) * staged_elems + address_ops;
+                    let int_e = (widen_int + prof.int_ops) * staged_elems;
                     let fp_e = prof.fp_ops * staged_elems;
                     let sp_e = prof.special_ops * staged_elems;
                     let cv_e = (widen_conv + narrow_conv + prof.convs) * staged_elems;
@@ -1023,7 +1007,6 @@ fn gemm_work(
         // Both the copy into shared memory and the tensor core's
         // read cross the data path. A raw slot adds a second pair.
         shared_bytes: 2.0 * (staged + moved),
-        control: tensor.control + producer_work.control,
         integer_operations: tensor.integer_operations + producer_work.integer_operations,
         operations: tensor.operations + producer_work.operations,
         exponentials: tensor.exponentials + producer_work.exponentials,
@@ -1465,11 +1448,6 @@ fn gemm_tile(
     scratch: bool,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
     let (mut plan, swizzle) = derive_gemm_plan_for_layout(req, facts, b_layout, reads)?;
-    if scratch && plan.splits == 1 {
-        // A one-part candidate belongs to the direct search. It cannot
-        // stand in for a legal split on a different K tile.
-        return Err(GemmPlanError::TileUnsupportedOnFamily);
-    }
     if req.kind.is_dense() {
         let family = plan.exec_family();
         match family {

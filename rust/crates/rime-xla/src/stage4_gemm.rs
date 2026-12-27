@@ -23,6 +23,7 @@ use rime_ptx::codegen::hooks::{Dtype as HookDtype, Program};
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
+use rime_ptx::codegen::tma::KernelParamBinding;
 
 use crate::plan::{PlanOutcome, PlanResult};
 use crate::compile::CompiledKernel;
@@ -2165,7 +2166,7 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
             Ok(aliases) => aliases,
             Err(declined) => return Ok(PlanResult::declined(declined)),
         };
-        let (scratch, launches) = pair_launches(&pair, pair.finish.formal_abi.ret_specs.len(), plan.req.uses_pdl);
+        let (scratch, launches) = pair_launches(&pair, pair.finish.formal_abi.ret_specs.len(), &plan);
         let plans: Vec<Stage4LaunchPlan<'_>> = [&pair.sums, &pair.finish]
             .into_iter()
             .zip(&launches)
@@ -2175,7 +2176,7 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
                 operand_indices: &launch.operands,
                 result_indices: &launch.results,
                 scratch_bindings: &[(0, 0)],
-                free_scalars: &[],
+                free_scalars: launch.scale.as_slice(),
                 zeroed_scratch_regions: &launch.zeroed,
             })
             .collect();
@@ -2201,10 +2202,6 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         Ok(aliases) => aliases,
         Err(declined) => return Ok(PlanResult::declined(declined)),
     };
-    let f32_slice: &[u32] = match plan.out_tensor_scale_bits {
-        Some(ref bits) => std::slice::from_ref(bits),
-        None => &[],
-    };
     let backend_config = plan.encode()?;
     let finalized = finalize_stage4_plan_abi(
         req,
@@ -2212,7 +2209,7 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         &planned.formal_abi,
         planned.isa_plan.ptx_version,
         output_aliases,
-        f32_slice,
+        plan.out_tensor_scale_bits.as_slice(),
         backend_config,
         b"rime.xla.plan.stage4_gemm.v1",
         plan.composite_name(),
@@ -2278,21 +2275,26 @@ struct PairLaunch {
     operands: Vec<u32>,
     results: Vec<u32>,
     zeroed: Vec<ScratchZeroRegion>,
+    scale: Option<KernelParamBinding>,
     pdl: bool,
 }
 
 /// A split pair's scratch buffer, its FP32 sums, and its launches in order: the sums, into the buffer zeroed first and
 /// waiting as the product's own kernel would (`uses_pdl`), then their finish, after the sums whole, writing every one
 /// of the `results`.
-fn pair_launches<K>(pair: &SplitPair<K>, results: usize, uses_pdl: bool) -> (Vec<ScratchBufferSpec>, [PairLaunch; 2]) {
+fn pair_launches<K>(pair: &SplitPair<K>, results: usize, plan: &Stage4GemmPlan) -> (Vec<ScratchBufferSpec>, [PairLaunch; 2]) {
     let sums = ScratchBufferSpec { size_bytes: pair.scratch_bytes, align_bytes: 16 };
     let zeroed = ScratchZeroRegion { scratch_index: 0, offset_bytes: 0, size_bytes: pair.scratch_bytes };
     let launches = [
-        PairLaunch { operands: pair.sums_operands.clone(), results: Vec::new(), zeroed: vec![zeroed], pdl: uses_pdl },
+        PairLaunch {
+            operands: pair.sums_operands.clone(), results: Vec::new(), zeroed: vec![zeroed],
+            scale: None, pdl: plan.req.uses_pdl,
+        },
         PairLaunch {
             operands: pair.finish_operands.clone(),
             results: (0..results as u32).collect(),
             zeroed: Vec::new(),
+            scale: plan.out_tensor_scale_bits.map(KernelParamBinding::ScalarF32Bits),
             pdl: false,
         },
     ];
@@ -2353,7 +2355,7 @@ pub fn compile_stage4_gemm_kernel(
     let plan = Stage4GemmPlan::decode(&req.backend_config)?;
     let target_sm = check_compile_target(req, plan.target_sm, plan.composite_name())?;
     if let Some(pair) = plan.emit_pair().map_err(|err| emission_failure(plan.composite_name(), err))? {
-        let (scratch, launches) = pair_launches(&pair, pair.finish.formal_abi.ret_specs.len(), plan.req.uses_pdl);
+        let (scratch, launches) = pair_launches(&pair, pair.finish.formal_abi.ret_specs.len(), &plan);
         let inputs = [pair.sums, pair.finish]
             .into_iter()
             .zip(launches)
@@ -2362,7 +2364,7 @@ pub fn compile_stage4_gemm_kernel(
                 operand_indices: launch.operands,
                 result_indices: launch.results,
                 scratch_bindings: vec![(0, 0)],
-                free_scalars: Vec::new(),
+                free_scalars: launch.scale.into_iter().collect(),
                 zeroed_scratch_regions: launch.zeroed,
                 use_pdl: launch.pdl,
             })
@@ -2372,15 +2374,11 @@ pub fn compile_stage4_gemm_kernel(
     let emitted = plan
         .emit_kernel()
         .map_err(|err| emission_failure(plan.composite_name(), err))?;
-    let f32_slice: &[u32] = match plan.out_tensor_scale_bits {
-        Some(ref bits) => std::slice::from_ref(bits),
-        None => &[],
-    };
     finalize_stage4_compile(
         req,
         target_sm,
         emitted,
-        f32_slice,
+        plan.out_tensor_scale_bits.as_slice(),
         plan.req.uses_pdl,
         plan.composite_name(),
     )
@@ -2829,29 +2827,32 @@ mod tests {
         assert!(fp8_step.entry_symbol.contains("f8e4m3"));
 
         // 5. B300 post-GEMM NVFP4 quantizing epilogue (2 results + explicit f32 `out_tensor_scale`).
-        let (_, nvfp4) = plan_and_compile(
-            COMPOSITE_STAGE4_GEMM,
-            b300,
-            vec![
-                tensor(Dtype::Bf16, &[256, 256], false),
-                tensor(Dtype::Bf16, &[256, 256], false),
-            ],
-            vec![
-                tensor(Dtype::U8, &[256, 128], false),
-                tensor(Dtype::U8, &[256, 16], false),
-            ],
-            vec![
-                ("output_dtype".into(), AttrValue::Str("nvfp4".into())),
-                ("out_tensor_scale".into(), AttrValue::F64(1.5)),
-            ],
-            false,
-        );
-        assert!(nvfp4.arg_bindings.contains(&KernelArgBinding::Result(1)));
-        assert!(
-            nvfp4
-                .arg_bindings
-                .contains(&KernelArgBinding::ScalarF32Bits(1.5f32.to_bits()))
-        );
+        for splits in [1, 2] {
+            let (_, launches) = plan_and_compile_launches(
+                COMPOSITE_STAGE4_GEMM,
+                b300,
+                vec![
+                    tensor(Dtype::Bf16, &[256, 256], false),
+                    tensor(Dtype::Bf16, &[256, 256], false),
+                ],
+                vec![
+                    tensor(Dtype::U8, &[256, 128], false),
+                    tensor(Dtype::U8, &[256, 16], false),
+                ],
+                vec![
+                    ("output_dtype".into(), AttrValue::Str("nvfp4".into())),
+                    ("out_tensor_scale".into(), AttrValue::F64(1.5)),
+                    ("requested_splits".into(), AttrValue::I64(splits)),
+                ],
+                false,
+            );
+            assert_eq!(launches.len(), splits as usize);
+            let (quantize, sums) = launches.split_last().unwrap();
+            let scale = KernelArgBinding::ScalarF32Bits(1.5f32.to_bits());
+            assert!(sums.iter().all(|s| !s.arg_bindings.contains(&scale)));
+            assert!(quantize.arg_bindings.contains(&KernelArgBinding::Result(1)));
+            assert!(quantize.arg_bindings.contains(&scale));
+        }
 
         // 6. Missing or non-positive `out_tensor_scale` on NVFP4 is rejected cleanly.
         let bad_scale = RegionPlanRequest {
@@ -3806,7 +3807,7 @@ mod tests {
 
         // Traced device-buffer epilogue scales (`has_a_tensor_scale`, `has_b_tensor_scale`,
         // `has_b_column_scales`, `has_out_tensor_scale_buf`) on NVFP4-output `rime.gemm` + `rime.grouped_gmm`.
-        let (sc_plan, sc_comp) = plan_and_compile(
+        let (sc_plan, sc_launches) = plan_and_compile_launches(
             COMPOSITE_STAGE4_GEMM,
             b300,
             vec![
@@ -3831,7 +3832,13 @@ mod tests {
             ],
             false,
         );
-        assert!(sc_comp.entry_symbol.contains("_scf"));
+        let (store, sums) = sc_launches.split_last().unwrap();
+        for i in 2..6 {
+            let scale = KernelArgBinding::Operand(i);
+            assert!(store.arg_bindings.contains(&scale));
+            assert!(sums.iter().all(|s| !s.arg_bindings.contains(&scale)));
+        }
+        assert!(store.arg_bindings.contains(&KernelArgBinding::Result(1)));
         let dec_sc = Stage4GemmPlan::decode(&sc_plan.backend_config).unwrap();
         assert_eq!(dec_sc.epilogue_scales.to_mask(), 0x0F);
         assert!(dec_sc.out_tensor_scale_bits.is_none());

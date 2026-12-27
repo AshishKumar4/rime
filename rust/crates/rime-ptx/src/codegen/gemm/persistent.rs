@@ -3220,10 +3220,16 @@ fn plan_dense(
     spec: Stage4GemmSpec,
     facts: NvidiaTargetFacts,
     hooks: Hooks<'_>,
-    finish: Option<GemmPlanRequest>,
+    finish: Option<(GemmPlanRequest, bool)>,
 ) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
     let launch = if finish.is_some() { Launch::Sums } else { Launch::Whole };
     let admit_plan = |plan: &GemmLaunchPlan, swz: Option<SwizzleMode>| -> Result<(), GemmPlanError> {
+        // An unsplit tile may stand for the direct implementation
+        // only if one was admitted. Otherwise keep searching for an
+        // FP32 tile with a real split and a separate finish.
+        if matches!(finish, Some((_, false))) && plan.splits == 1 {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
         let ef = plan.exec_family();
         hooks.sums_on(ef, plan.tile_n, spec.req)?;
         if matches!(
@@ -3244,7 +3250,7 @@ fn plan_dense(
         (spec.b_kn, spec.b_parts),
         hooks.reads(),
         crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
-        finish,
+        finish.map(|(req, _)| req),
         admit_plan,
     )?;
     let exec_family = plan.exec_family();
@@ -3520,37 +3526,35 @@ fn plan_pair<'a>(
         return Ok(None);
     };
     let automatic = spec.req.requested_splits == 0;
-    let sums = match plan_dense(sums_spec, facts, sums_hooks, Some(spec.req)) {
+    let direct = if automatic {
+        // A pinned tile can fit only FP32 accumulation, for instance
+        // when its width is smaller than a quantization block.
+        match plan_dense(hooked_spec(spec, hooks), facts, hooks, None) {
+            Ok(kernel) => kernel.launch_plan,
+            Err(EmitError::Plan(_)) => None,
+            Err(defect) => return Err(defect),
+        }
+    } else {
+        None
+    };
+    let sums = match plan_dense(sums_spec, facts, sums_hooks, Some((spec.req, direct.is_some()))) {
         Err(EmitError::Plan(_)) if automatic => return Ok(None),
         other => other?,
     };
     let Some(plan) = sums.launch_plan.filter(|plan| plan.splits > 1) else {
         return Ok(None);
     };
-    if automatic {
+    if let Some(whole) = direct {
         // The sums and the direct result can use different tile shapes.
         // Compare their actual launches, including materialization.
-        // A pinned tile can fit only the FP32 accumulation, e.g. a
-        // quantization block wider than the requested output tile.
-        let whole = match plan_dense(hooked_spec(spec, hooks), facts, hooks, None) {
-            Ok(kernel) => kernel.launch_plan,
-            Err(EmitError::Plan(_)) => None,
-            Err(defect) => return Err(defect),
-        };
         let seconds = |tile, pair| crate::codegen::cost::gemm_product_seconds(
             &spec.req, tile, &facts, spec.b_kn, hooks, pair,
         );
-        if let Some(whole) = whole {
-            let times = (seconds(&whole, false)?, seconds(&plan, true)?);
-            // A tile that saves only its last partial wave must still
-            // pay the wave of reads in its finish. A split can win
-            // only if it shortens its own walk including those reads
-            // and beats the best direct launch in elapsed time.
-            if !finished_splits(sums_spec.req, plan, facts)
-                || matches!(times, (Some(single), Some(split)) if split >= single)
-            {
-                return Ok(None);
-            }
+        let times = (seconds(&whole, false)?, seconds(&plan, true)?);
+        if !finished_splits(sums_spec.req, plan, facts)
+            || matches!(times, (Some(single), Some(split)) if split >= single)
+        {
+            return Ok(None);
         }
     }
     let req = spec.req;
