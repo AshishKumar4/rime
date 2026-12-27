@@ -98,9 +98,9 @@ pub struct OptimalRejected {
 }
 
 /// A node's fixing in a leaf's region.
-const FREE: u8 = 0;
-const UNTAKEN: u8 = 1;
-const TAKEN: u8 = 2;
+pub(super) const FREE: u8 = 0;
+pub(super) const UNTAKEN: u8 = 1;
+pub(super) const TAKEN: u8 = 2;
 
 /// Whether every level's pieces, peak and added sum index the problem's values.
 fn objective_laid(p: &ChoiceProblem, obj: &Objective) -> bool {
@@ -148,7 +148,7 @@ fn cycles_ok(p: &ChoiceProblem, cert: &BranchCert) -> bool {
 }
 
 /// Whether node `n` reads class `d`.
-fn reads(p: &ChoiceProblem, n: usize, d: usize) -> bool {
+pub(super) fn reads(p: &ChoiceProblem, n: usize, d: usize) -> bool {
     let mut j = p.child_indptr[n];
     while j < p.child_indptr[n + 1] && p.child_classes[j] != d {
         j += 1;
@@ -157,7 +157,7 @@ fn reads(p: &ChoiceProblem, n: usize, d: usize) -> bool {
 }
 
 /// Whether every node of class `k` is fixed untaken.
-fn class_shut(p: &ChoiceProblem, fix: &[u8], k: usize) -> bool {
+pub(super) fn class_shut(p: &ChoiceProblem, fix: &[u8], k: usize) -> bool {
     let mut n = 0;
     while n < fix.len() && (p.node_owner[n] != k || fix[n] == UNTAKEN) {
         n += 1;
@@ -166,12 +166,12 @@ fn class_shut(p: &ChoiceProblem, fix: &[u8], k: usize) -> bool {
 }
 
 /// Whether span `q` of `indptr` exists (`indptr[q]..indptr[q + 1]`).
-fn has_span(indptr: &[usize], q: usize) -> bool {
+pub(super) fn has_span(indptr: &[usize], q: usize) -> bool {
     q < indptr.len() && q + 1 < indptr.len()
 }
 
 /// Whether every node of `nodes` is fixed taken.
-fn all_taken(fix: &[u8], nodes: &[usize]) -> bool {
+pub(super) fn all_taken(fix: &[u8], nodes: &[usize]) -> bool {
     let mut j = 0;
     while j < nodes.len() && fix[nodes[j]] == TAKEN {
         j += 1;
@@ -829,7 +829,7 @@ fn walk_level(
 
 /// After a closed leaf, backs up to the nearest split still in its untaken branch and takes it;
 /// whether there was one (else the tree is closed).
-fn backup(fix: &mut [u8], stack: &[usize], second: &mut [bool], depth: &mut usize) -> bool {
+pub(super) fn backup(fix: &mut [u8], stack: &[usize], second: &mut [bool], depth: &mut usize) -> bool {
     let mut resumed = false;
     while !resumed && *depth > 0 {
         let d = *depth - 1;

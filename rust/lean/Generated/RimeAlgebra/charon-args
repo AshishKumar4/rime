@@ -13,3 +13,4 @@
 --start-from=rime_algebra::validate::replay::check_cert
 --start-from=rime_algebra::validate::choice::check_choice
 --start-from=rime_algebra::validate::optimal::check_optimal
+--start-from=rime_algebra::validate::search::check_search_cover
