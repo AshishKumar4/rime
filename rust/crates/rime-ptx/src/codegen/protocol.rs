@@ -1368,7 +1368,11 @@ impl<'r, 'l> Queue<'r, 'l> {
     fn worthwhile<'q>(&'q self, left: &'q Left) -> impl Iterator<Item = usize> + 'q {
         let follows = move |run: &usize| left.followed[*run] > 0;
         let alone = self.open(left).filter(move |run| !follows(run));
-        alone.chain(self.open(left).filter(move |run| follows(run) && left.doubted[*run]))
+        // A translated scratch footprint belongs to exactly one cluster.
+        // Never count a speculative rerun as a second writer of its bytes.
+        alone.chain(self.open(left).filter(move |run| {
+            follows(run) && left.doubted[*run] && !self.runs[*run].launch.track_scratch_races
+        }))
     }
 
     /// Starts a thread for each cluster worth running, as far as there are any.
@@ -1402,8 +1406,10 @@ impl<'r, 'l> Queue<'r, 'l> {
                 left.idle -= 1;
             };
             left.led[first] = true;
-            let others: Vec<usize> =
-                self.open(&left).filter(|run| *run > first).take(u64::BITS as usize).collect();
+            let others: Vec<usize> = self.open(&left)
+                .filter(|&run| run > first && (left.followed[run] == 0 || !self.runs[run].launch.track_scratch_races))
+                .take(u64::BITS as usize)
+                .collect();
             for run in &others {
                 left.followed[*run] += 1;
                 left.doubted[*run] = false;
@@ -4409,8 +4415,9 @@ mod tests {
             L_DONE: ret;";
         assert!(audit_of(TargetSm::Sm90a, &params, &ro_abi, ro_read_body.into()).is_ok());
 
-        // Writing scratch first and then reading back the written bytes in the same thread passes.
-        let write_then_read_body = "
+        // The output always covers every CTA's rows. Vary only the
+        // scratch offsets. At CTA zero the three programs agree.
+        let readback = |store_stride: u32, load_stride: u32| format!("
             ld.param.u64 %rd0, [in];
             ld.param.u64 %rd1, [scratch];
             ld.param.u64 %rd2, [out];
@@ -4418,18 +4425,29 @@ mod tests {
             setp.ge.u32 %p0, %r0, 32;
             @%p0 bra L_DONE;
             mov.u32 %r1, %ctaid.x;
-            mul.lo.u32 %r1, %r1, 32;
-            add.u32 %r1, %r1, %r0;
-            mul.wide.u32 %rd3, %r1, 16;
+            mad.lo.u32 %r2, %r1, 32, %r0;
+            mul.wide.u32 %rd3, %r2, 16;
             add.u64 %rd0, %rd0, %rd3;
-            add.u64 %rd1, %rd1, %rd3;
             add.u64 %rd2, %rd2, %rd3;
-            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];
-            st.global.v4.f32 [%rd1], {%f0, %f1, %f2, %f3};
-            ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd1];
-            st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};
-            L_DONE: ret;";
-        assert!(audit_of(TargetSm::Sm90a, &params, &uninit_rw_abi, write_then_read_body.into()).is_ok());
+            mad.lo.u32 %r3, %r1, {store_stride}, %r0;
+            mad.lo.u32 %r4, %r1, {load_stride}, %r0;
+            mul.wide.u32 %rd4, %r3, 16;
+            mul.wide.u32 %rd5, %r4, 16;
+            add.u64 %rd4, %rd1, %rd4;
+            add.u64 %rd5, %rd1, %rd5;
+            ld.global.v4.f32 {{%f0, %f1, %f2, %f3}}, [%rd0];
+            st.global.v4.f32 [%rd4], {{%f0, %f1, %f2, %f3}};
+            ld.global.v4.f32 {{%f0, %f1, %f2, %f3}}, [%rd5];
+            st.global.v4.f32 [%rd2], {{%f0, %f1, %f2, %f3}};
+            L_DONE: ret;");
+        for scratch in [&uninit_rw_abi, &init_rw_abi] {
+            assert!(audit_of(TargetSm::Sm90a, &params, scratch, readback(32, 32)).is_ok());
+            // Only CTA zero reads its own write. Initialization cannot
+            // be borrowed from it. A zeroed buffer still races.
+            assert!(audit_of(TargetSm::Sm90a, &params, scratch, readback(32, 0)).is_err());
+        }
+        // A translation by zero leaves overlapping ordinary stores.
+        assert!(audit_of(TargetSm::Sm90a, &params, &init_rw_abi, readback(0, 0)).is_err());
 
         // Integer-steered operand (S32 mask) and conditional stores must NOT waive producer scratch
         // coverage: a 4096 B producer that only writes 2048 B must still fail coverage.

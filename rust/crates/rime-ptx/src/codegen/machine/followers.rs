@@ -47,6 +47,7 @@ impl Run<'_> {
             && ours.cluster == theirs.cluster
             && ours.smem_bytes == theirs.smem_bytes
             && ours.vector_reductions == theirs.vector_reductions
+            && ours.track_scratch_races == theirs.track_scratch_races
             && ours.pending_tiles.is_empty()
             && theirs.pending_tiles.is_empty()
             && ours.params.len() == theirs.params.len()
@@ -58,8 +59,8 @@ impl Run<'_> {
             })
             && ours.buffers.len() == theirs.buffers.len()
             && buffers.all(|(a, b)| {
-                (a.writable, a.initialized, a.words.is_some(), a.word_bytes)
-                    == (b.writable, b.initialized, b.words.is_some(), b.word_bytes)
+                (a.writable, a.initialized, a.is_scratch, a.words.is_some(), a.word_bytes)
+                    == (b.writable, b.initialized, b.is_scratch, b.words.is_some(), b.word_bytes)
             })
     }
 }
@@ -91,6 +92,9 @@ pub(super) struct Followers<'a> {
     new: Vec<u64>,
     /// Per follower and warp.
     stores: Vec<LaneRuns>,
+    /// For each buffer whose history matters, the offset from the leader
+    /// to each follower. All translated reads and writes preserve order.
+    translations: Vec<Vec<Option<u64>>>,
 }
 
 /// The followers of `on`.
@@ -127,6 +131,13 @@ impl<'a> Followers<'a> {
             by: vec![0; warps * regs * count],
             new: vec![0; count],
             stores: vec![LaneRuns::default(); warps * count],
+            translations: lead.launch.buffers.iter().map(|buffer| {
+                if buffer.writable && (!buffer.initialized || buffer.is_scratch && lead.launch.track_scratch_races) {
+                    vec![None; count]
+                } else {
+                    Vec::new()
+                }
+            }).collect(),
             runs,
         }
     }
@@ -394,6 +405,20 @@ impl<'a> Followers<'a> {
         Some(Linear { factors, range })
     }
 
+    /// For an uninitialized buffer, an earlier store covers exactly the
+    /// same bytes of a later load iff this offset is fixed. For scratch
+    /// this also determines each cluster's exact access spans at exit.
+    pub(super) fn translated(&mut self, run: usize, buffer: usize, by: u64) -> bool {
+        let shifts = &mut self.translations[buffer];
+        shifts.is_empty() || *shifts[run].get_or_insert(by) == by
+    }
+
+    /// Each follower still on, with its displacement in `buffer`. A
+    /// buffer never touched contributes empty spans at every offset.
+    pub(super) fn offsets(&self, buffer: usize) -> impl Iterator<Item = (usize, u64)> + '_ {
+        each(self.on).map(move |run| (self.runs[run].index, self.translations[buffer][run].unwrap_or(0)))
+    }
+
     /// The lanes of `mask` access `bytes` each, aligned to `align`, where `reach` says the leader does, from
     /// the address in `base`. Followers whose accesses are not inside the same buffer of theirs leave.
     pub(super) fn access(&mut self, warp: usize, base: u32, mask: u32, reach: &Reach, (align, bytes): (u32, u32)) {
@@ -406,6 +431,10 @@ impl<'a> Followers<'a> {
         }
         for run in each(self.on) {
             let by = self.difference(warp, base, run);
+            if !self.translated(run, reach.buffer, by) {
+                self.leave(run);
+                continue;
+            }
             if by == 0 && self.runs[run].index == self.lead.index {
                 continue;
             }

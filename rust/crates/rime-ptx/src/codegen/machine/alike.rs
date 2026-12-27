@@ -451,8 +451,13 @@ impl Machine<'_> {
                 one_each && reached && Self::alike_for(alike, (&first, &second), Some(by)) >= turns
             });
             match theirs {
-                Some(by) => follow.push((run, by)),
-                None => self.followers.keep(self.followers.on & !(1 << run)),
+                Some(by) if reaches.iter().all(|reach| {
+                    let mask = first.passes[reach.nth];
+                    by.at[reach.at].is_some_and(|shifts| {
+                        lanes(mask).all(|lane| self.followers.translated(run, reach.buffer, shifts[lane]))
+                    })
+                }) => follow.push((run, by)),
+                _ => self.followers.keep(self.followers.on & !(1 << run)),
             }
         }
         // What a run of all of them would have noted: of loads, the buffers they move; of scratch they read, and of
