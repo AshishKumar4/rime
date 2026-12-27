@@ -469,20 +469,20 @@ structure validate.optimal.OptimalRejected where
   fault : validate.optimal.OptimalFault
 
 /-- [rime_algebra::validate::optimal::Component]
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 185:0-188:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 204:0-207:1 -/
 @[rime_discriminant isize]
 inductive validate.optimal.Component where
 | Piece : Std.Usize → validate.optimal.Component
 | Rest : validate.optimal.Component
 
 /-- [rime_algebra::validate::optimal::LevelAt]
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 192:0-195:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 211:0-214:1 -/
 structure validate.optimal.LevelAt where
   pieces : alloc.vec.Vec rime_facts.exact.ExactSum
   rest : rime_facts.exact.ExactSum
 
 /-- [rime_algebra::validate::optimal::Reduced]
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 422:0-425:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 441:0-444:1 -/
 structure validate.optimal.Reduced where
   sum : rime_facts.exact.ExactSum
   infinite : Bool
@@ -664,7 +664,7 @@ structure validate.replay.Replay where
   concl_args : alloc.vec.Vec Std.Usize
 
 /-- [rime_algebra::validate::search::SearchRow]
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 20:0-26:1
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 23:0-29:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.search.SearchRow where
@@ -675,7 +675,7 @@ inductive validate.search.SearchRow where
 | Cycle : Std.Usize → validate.search.SearchRow
 
 /-- [rime_algebra::validate::search::SearchNode]
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 30:0-35:1
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 33:0-38:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.search.SearchNode where
@@ -685,7 +685,7 @@ inductive validate.search.SearchNode where
 | Pruned : validate.search.SearchNode
 
 /-- [rime_algebra::validate::search::SearchTree]
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 39:0-43:1
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 42:0-46:1
     Visibility: public -/
 structure validate.search.SearchTree where
   nodes : alloc.vec.Vec validate.search.SearchNode
@@ -693,14 +693,14 @@ structure validate.search.SearchTree where
   cycle_nodes : alloc.vec.Vec Std.Usize
 
 /-- [rime_algebra::validate::search::SearchLeaf]
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 47:0-50:1
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 50:0-53:1
     Visibility: public -/
 structure validate.search.SearchLeaf where
   chosen_nodes : alloc.vec.Vec Std.Usize
   complete : Bool
 
 /-- [rime_algebra::validate::search::SearchFault]
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 54:0-67:1
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 57:0-70:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive validate.search.SearchFault where
@@ -712,7 +712,7 @@ inductive validate.search.SearchFault where
 | PrunedDisallowed : validate.search.SearchFault
 
 /-- [rime_algebra::validate::search::SearchRejected]
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 71:0-74:1
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 74:0-77:1
     Visibility: public -/
 structure validate.search.SearchRejected where
   «at» : Std.Usize
