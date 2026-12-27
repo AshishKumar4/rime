@@ -4661,7 +4661,7 @@ private theorem gemv_registers_spec (rows block_k : Std.U32) (scale : codegen.ge
   unfold codegen.gemm.plan.gemv_registers
   by_cases h1 : rows = 1#u32
   · rw [ite_eq_left h1]
-    cases scale <;> step* <;> omega
+    cases scale <;> step*
   · rw [ite_eq_right h1]
     step as ⟨runs, hruns⟩
     step as ⟨fragments, hfr⟩
