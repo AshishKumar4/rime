@@ -1084,7 +1084,8 @@ fn backward_tiles(
         let ds_off = tiles.tile(chunk_size, chunk_size, 4)?;
         let dq_off = tiles.tile(chunk_size, key_dim, 4)?;
         let dk_off = tiles.tile(chunk_size, key_dim, 4)?;
-        let dw_off = tiles.tile(chunk_size, if delta_rule { key_dim } else { 0 }, 4)?;
+        let dw_cols = if delta_rule { key_dim } else { 0 };
+        let dw_off = tiles.tile(chunk_size, dw_cols, 4)?;
         let a_cols = if value_block > key_dim { value_block } else { key_dim };
         let sa_off = tiles.tile(chunk_size, a_cols, 2)?;
         // Stage B holds the state or token values first, then the key rows.
@@ -1304,6 +1305,24 @@ fn packed_after(end: u32, alignment: u32) -> Result<SmemStorage, RecurrencePlanE
     Ok(group)
 }
 
+/// Validate the staged step's storage and count the rows of history
+/// retained after consuming its current token.
+fn staged_history_rows(
+    key_dim: u32,
+    value_dim: u32,
+    conv_width: u32,
+    state_elem_bytes: u32,
+    hist_elem_bytes: u32,
+) -> Result<u32, RecurrencePlanError> {
+    if key_dim == 0 || value_dim == 0 || (state_elem_bytes != 2 && state_elem_bytes != 4) {
+        return Err(RecurrencePlanError::InvalidDimensions);
+    }
+    if conv_width == 1 || (conv_width >= 2 && hist_elem_bytes != 2 && hist_elem_bytes != 4) {
+        return Err(RecurrencePlanError::InvalidConvWidth);
+    }
+    Ok(if conv_width >= 2 { conv_width - 1 } else { 0 })
+}
+
 /// Derives the exact SMEM byte layout for `RecurrentStepStaged`.
 pub fn derive_staged_step_smem_layout(
     decay: DecayKind,
@@ -1313,12 +1332,7 @@ pub fn derive_staged_step_smem_layout(
     state_elem_bytes: u32,
     hist_elem_bytes: u32,
 ) -> Result<StagedStepSmemLayout, RecurrencePlanError> {
-    if key_dim == 0 || value_dim == 0 || (state_elem_bytes != 2 && state_elem_bytes != 4) {
-        return Err(RecurrencePlanError::InvalidDimensions);
-    }
-    if conv_width == 1 || (conv_width >= 2 && hist_elem_bytes != 2 && hist_elem_bytes != 4) {
-        return Err(RecurrencePlanError::InvalidConvWidth);
-    }
+    let hist_len = staged_history_rows(key_dim, value_dim, conv_width, state_elem_bytes, hist_elem_bytes)?;
     let mut words = SmemStorage::new(1)?;
     words.tile(1, 128, 1)?;
     let q_off = words.tile(1, key_dim, 4)?;
@@ -1329,7 +1343,6 @@ pub fn derive_staged_step_smem_layout(
 
     // The three convolution histories are packed together. Align the
     // start of the group and the following state for vector transfers.
-    let hist_len = if conv_width >= 2 { conv_width - 1 } else { 0 };
     let mut history = packed_after(words.bytes(), 16)?;
     let held_v_off = history.tile(hist_len, value_dim, hist_elem_bytes)?;
     let held_q_off = history.tile(hist_len, key_dim, hist_elem_bytes)?;

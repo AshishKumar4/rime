@@ -98,7 +98,7 @@ def stepSmemBytesMin (is_bwd : Bool) (decay : codegen.recurrence.DecayKind) (del
   let v_mult := if is_bwd = true then (if delta_rule = true then 12 else 8) else 0
   alignUp128 (128 + dk * k_mult + dv * v_mult)
 
-/-- Exact decay-table SMEM bytes matching `compute_chunk_bwd_g_bytes`. -/
+/-- Bytes of the tiled decay table selected by `gate_columns`. -/
 def chunkBwdGBytes (decay : codegen.recurrence.DecayKind) (c dk : Nat) : Nat :=
   match decay with
   | .None => 0
@@ -845,10 +845,6 @@ private theorem family_tiles_spec (cfg : codegen.recurrence.plan.ChunkedRecurren
       match r with
       | .Err _ => True
       | .Ok t => t = (tm, tn, tk) ∧ FamilyTileOk cfg.family cfg.stage cfg.dtype tm.val tn.val tk.val ⦄ := by
-  have spec_bind_prod2 : ∀ {α β γ : Type} {x : Result (α × β)} {f : α → β → Result γ}
-      {P : α × β → Prop} {Q : γ → Prop},
-      x ⦃ P ⦄ → (∀ a b, P (a, b) → f a b ⦃ Q ⦄) → (do let (a, b) ← x; f a b) ⦃ Q ⦄ :=
-    fun hx hf => WP.spec_bind hx (fun ⟨a, b⟩ h => hf a b h)
   have hdt_bf16 :
       (match cfg.dtype with
        | .Bf16 => ok (codegen.ir.MmaDType.Bf16, true)
@@ -864,7 +860,7 @@ private theorem family_tiles_spec (cfg : codegen.recurrence.plan.ChunkedRecurren
   cases hfam : cfg.family
   -- `mma.sync`: bf16 or f16, key rows in warps' m16 products for a chunk's state, `tn ≤ 128`.
   case AmpereAdaMmaSync | BlackwellConsumerMmaTma =>
-    apply spec_bind_prod2 hdt_bf16
+    apply rec_spec_bind_prod2 hdt_bf16
     rintro md b ⟨hmd, hb⟩
     dsimp only at hmd hb
     cases b
@@ -943,14 +939,14 @@ private theorem family_tiles_spec (cfg : codegen.recurrence.plan.ChunkedRecurren
             exact ⟨rfl, htn1, htn8, htk_pos, (fun h => by cases h),
               (fun _ => ⟨fun h => hdt (by rw [hst]; exact h), hbr rfl, htn_max, htk_mod⟩),
               (fun _ h => absurd rfl h)⟩
-    apply spec_bind_prod2 hst_b
+    apply rec_spec_bind_prod2 hst_b
     rintro rs b ⟨hrs, hb⟩
     dsimp only at hrs hb
     subst hrs
     cases b
     · -- Every other stage: bf16 or f16.
       rw [ite_eq_right Bool.false_ne_true]
-      apply spec_bind_prod2 hdt_bf16
+      apply rec_spec_bind_prod2 hdt_bf16
       rintro md b1 ⟨hmd, hb1⟩
       dsimp only at hmd hb1
       cases b1
@@ -992,7 +988,7 @@ private theorem family_tiles_spec (cfg : codegen.recurrence.plan.ChunkedRecurren
            | .MxFp4 => ok (codegen.ir.MmaDType.MxFp4, false)) ⦃ p =>
             p.1 = cfg.dtype ⦄ := by
         cases cfg.dtype <;> simp
-      apply spec_bind_prod2 hdt_tf32
+      apply rec_spec_bind_prod2 hdt_tf32
       rintro md b1 hmd
       dsimp only at hmd
       subst hmd
@@ -1035,10 +1031,6 @@ theorem validate_chunked_recurrence_tiles_spec
         t.1.val = (match cfg.stage with | .IntraChunkSolve => cfg.chunk_size.val | .InterChunkState => cfg.key_dim.val | .ChunkOutput => cfg.chunk_size.val) ∧
         t.2.1.val = (match cfg.stage with | .IntraChunkSolve => cfg.chunk_size.val | .InterChunkState => cfg.value_block.val | .ChunkOutput => cfg.value_block.val) ∧
         t.2.2.val = (match cfg.stage with | .IntraChunkSolve => cfg.key_dim.val | .InterChunkState => cfg.chunk_size.val | .ChunkOutput => cfg.key_dim.val) ⦄ := by
-  have spec_bind_prod2 : ∀ {α β γ : Type} {x : Result (α × β)} {f : α → β → Result γ}
-      {P : α × β → Prop} {Q : γ → Prop},
-      x ⦃ P ⦄ → (∀ a b, P (a, b) → f a b ⦃ Q ⦄) → (do let (a, b) ← x; f a b) ⦃ Q ⦄ :=
-    fun hx hf => WP.spec_bind hx (fun ⟨a, b⟩ h => hf a b h)
   have spec_bind_prod4 : ∀ {α β γ δ ε : Type} {x : Result (α × β × γ × δ)}
       {f : α → β → γ → δ → Result ε} {P : α × β × γ × δ → Prop} {Q : ε → Prop},
       x ⦃ P ⦄ → (∀ a b c d, P (a, b, c, d) → f a b c d ⦃ Q ⦄) →
@@ -1120,7 +1112,7 @@ theorem validate_chunked_recurrence_tiles_spec
                    | .PerKeyDim => ok (codegen.recurrence.DecayKind.PerKeyDim, true)) ⦃ p =>
                     p.1 = cfg.decay ∧ (p.2 = true ↔ cfg.decay = .PerKeyDim) ⦄ := by
                 cases cfg.decay <;> simp
-              apply spec_bind_prod2 hdec
+              apply rec_spec_bind_prod2 hdec
               rintro dk b1 ⟨hdk, hb1⟩
               dsimp only at hdk hb1
               subst hdk
@@ -2605,54 +2597,187 @@ private theorem plan_chunked_spec
             · simp only [↓reduceIte, WP.spec_ok]
           · simp only [↓reduceIte, WP.spec_ok]
 
-@[step]
-private theorem compute_chunk_bwd_g_bytes_spec
-    (decay : codegen.recurrence.DecayKind) (chunk_size key_dim : Std.U32) :
-    codegen.recurrence.plan.compute_chunk_bwd_g_bytes decay chunk_size key_dim ⦃ r =>
+/-- The step packs its words together, while each matrix of a chunk
+occupies a whole swizzle period. -/
+private def CursorLayout (s : rime_cute.storage.SmemStorage) (a : Nat) : Prop :=
+  s.alignment.val = a ∧ s.end.val % a = 0
+
+private theorem rec_cursor_extent (s : rime_cute.storage.SmemStorage) (next : U32)
+    (a : Nat) (hu : a = 1 ∨ a = 1024) (ha : s.alignment.val = a) :
+    rime_cute.storage.SmemStorage.extend_to s next ⦃ p =>
+      match p.1 with
+      | .Err _ => True
+      | .Ok start => start = s.end ∧ CursorLayout p.2 a ∧ p.2.end.val = alignUp next.val a ⦄ := by
+  unfold rime_cute.storage.SmemStorage.extend_to
+  apply WP.spec_bind (U32.rem_spec next (by rw [ha]; omega))
+  intro rest hr
+  rw [ha] at hr
+  have hp : (if rest = 0#u32 then ok (0#u32 : U32) else s.alignment - rest) ⦃ pad =>
+      next.val + pad.val = alignUp next.val a ⦄ := by
+    have hlt : rest.val < a := by rw [hr]; exact Nat.mod_lt _ (by omega)
+    by_cases hz : rest = 0#u32
+    · have hzero : rest.val = 0 := by rw [hz]; rfl
+      rw [ite_eq_left hz, WP.spec_ok]
+      change next.val + 0 = _
+      rcases hu with rfl | rfl <;> unfold alignUp <;> omega
+    · have hpos : 0 < rest.val := by scalar_tac
+      rw [ite_eq_right hz]
+      apply WP.spec_mono (UScalar.sub_spec (x := s.alignment) (y := rest) (by omega))
+      rintro p ⟨h, _⟩
+      rcases hu with rfl | rfl <;> unfold alignUp <;> omega
+  apply WP.spec_bind hp
+  intro pad hpad
+  simp only [lift, bind_ok]
+  cases he : U32.checked_add next pad with
+  | none => simp only [WP.spec_ok]
+  | some stop =>
+    have hend := rec_u32_checked_add_some he
+    rw [hpad] at hend
+    simp only [WP.spec_ok, CursorLayout]
+    exact ⟨trivial, ⟨ha, by rw [hend]; unfold alignUp; simp⟩, hend⟩
+
+private theorem rec_cursor_tile (s : rime_cute.storage.SmemStorage) (rows columns elem : U32)
+    {a : Nat} (hu : a = 1 ∨ a = 1024) (hs : CursorLayout s a) :
+    rime_cute.storage.SmemStorage.tile s rows columns elem ⦃ p =>
+      match p.1 with
+      | .Err _ => True
+      | .Ok off => off.val = s.end.val ∧ CursorLayout p.2 a ∧
+          p.2.end.val = s.end.val + alignUp (rows.val * columns.val * elem.val) a ⦄ := by
+  unfold rime_cute.storage.SmemStorage.tile
+  simp only [lift, bind_ok]
+  cases hm : U32.checked_mul rows columns with | none => simp only [WP.spec_ok] | some count =>
+  dsimp only
+  cases hb : U32.checked_mul count elem with | none => simp only [WP.spec_ok] | some bytes =>
+  dsimp only
+  cases he : U32.checked_add s.end bytes with | none => simp only [WP.spec_ok] | some next =>
+  apply WP.spec_mono (rec_cursor_extent s next a hu hs.1)
+  intro ⟨r, out⟩ h
+  cases r with
+  | Err _ => trivial
+  | Ok at_ =>
+    dsimp only at h ⊢
+    refine ⟨by rw [h.1], h.2.1, ?_⟩
+    rw [h.2.2, rec_u32_checked_add_some he, rec_u32_checked_mul_some hb, rec_u32_checked_mul_some hm]
+    have hdiv := hs.2
+    rcases hu with rfl | rfl <;> unfold alignUp <;> omega
+
+private theorem rec_cursor_overlay (left right : rime_cute.storage.SmemStorage)
+    (hl : CursorLayout left 1024) (hr : CursorLayout right 1024) :
+    rime_cute.storage.SmemStorage.overlay left right ⦃ p =>
+      match p.1 with
+      | .Err _ => True
+      | .Ok _ => p.2.end.val = max left.end.val right.end.val ∧ CursorLayout p.2 1024 ⦄ := by
+  unfold rime_cute.storage.SmemStorage.overlay
+  by_cases fits : right.end ≤ left.end
+  · have order : right.end.val ≤ left.end.val := by scalar_tac
+    simp only [fits, ↓reduceIte, WP.spec_ok, max_eq_left order]
+    exact ⟨trivial, hl⟩
+  · have order : left.end.val ≤ right.end.val := by scalar_tac
+    rw [ite_eq_right fits]
+    apply rec_spec_bind_prod2 (rec_cursor_extent left right.end 1024 (.inr rfl) hl.1)
+    intro r out ho
+    cases r with
+    | Err _ => simp only [WP.spec_ok]
+    | Ok offset =>
+      dsimp only at ho
+      have end_eq : alignUp right.end.val 1024 = right.end.val := by
+        have := hr.2
+        unfold alignUp
+        omega
+      rw [end_eq] at ho
+      simp only [WP.spec_ok, max_eq_right order]
+      exact ⟨ho.2.2, ho.2.1⟩
+
+private theorem rec_chunk_tile (s : rime_cute.storage.SmemStorage) (rows columns elem : U32)
+    (hs : CursorLayout s 1024) :
+    rime_cute.storage.SmemStorage.tile s rows columns elem ⦃ p =>
+      match p.1 with
+      | .Err _ => True
+      | .Ok off => off.val = s.end.val ∧ CursorLayout p.2 1024 ∧
+          p.2.end.val = s.end.val + alignUp1024 (rows.val * columns.val * elem.val) ⦄ := by
+  have eq (x : Nat) : alignUp x 1024 = alignUp1024 x := by unfold alignUp alignUp1024; omega
+  simpa only [eq] using rec_cursor_tile s rows columns elem (.inr rfl) hs
+
+private theorem rec_word_tile (s : rime_cute.storage.SmemStorage) (rows columns elem : U32)
+    (hs : CursorLayout s 1) :
+    rime_cute.storage.SmemStorage.tile s rows columns elem ⦃ p =>
+      match p.1 with
+      | .Err _ => True
+      | .Ok off => off.val = s.end.val ∧ CursorLayout p.2 1 ∧
+          p.2.end.val = s.end.val + rows.val * columns.val * elem.val ⦄ := by
+  have eq (x : Nat) : alignUp x 1 = x := by simp [alignUp]
+  simpa only [eq] using rec_cursor_tile s rows columns elem (.inl rfl) hs
+
+private theorem rec_layout_error {T : Type} (e : rime_cute.layout.LayoutError) :
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual T
+      codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError (.Err e) =
+        ok (.Err (match e with | .Overflow => .SmemBudgetExceeded | _ => .InvalidDimensions)) := by
+  cases e <;> simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual,
+    codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError.from]
+
+/-- A successful reservation continues with the returned offset and
+updated storage. The plan translates an allocation error immediately. -/
+local macro "place_tile " h:term : tactic =>
+  `(tactic| (
+    apply rec_spec_bind_prod2 $h
+    intro result
+    cases result
+    case Err =>
+      intro _ _
+      simp only [rec_try_branch_err, bind_ok, rec_layout_error, WP.spec_ok]
+    rename_i off
+    revert off
+    simp only [rec_try_branch_ok, bind_ok]))
+
+private theorem rec_cursor_new (a : U32) (ha : a ≠ 0#u32) :
+    rime_cute.storage.SmemStorage.new a = ok (.Ok { «end» := 0#u32, alignment := a }) := by
+  simp only [rime_cute.storage.SmemStorage.new, ha, ↓reduceIte]
+
+private theorem rec_chunk_bytes (rows cols elem : U32) :
+    codegen.recurrence.plan.chunk_tile_bytes rows cols elem ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok g => g.val = chunkBwdGBytes decay chunk_size.val key_dim.val ∧ g.val % 1024 = 0 ⦄ := by
-  unfold codegen.recurrence.plan.compute_chunk_bwd_g_bytes
-  cases decay with
-  | None => simp only [WP.spec_ok, chunkBwdGBytes]; decide
-  | PerHead =>
-    simp only [lift, bind_ok]
-    cases hm : U32.checked_mul chunk_size 4#u32 with
-    | none => simp only [WP.spec_ok]
-    | some v =>
-      have hv := rec_u32_checked_mul_some hm
-      have h4 : (4#u32 : U32).val = 4 := by decide
-      rw [h4] at hv; dsimp only
-      apply WP.spec_bind (checked_align_up_spec v 1024#u32)
-      intro o ho
-      cases o with
-      | none => simp only [WP.spec_ok]
-      | some v1 =>
-        simp only [WP.spec_ok, chunkBwdGBytes]
-        have heq := rec_alignUp1024_eq_of_bounds ho.2.2.1 ho.2.2.2.1 ho.2.2.2.2
-        rw [hv] at heq
-        exact ⟨heq, ho.2.2.2.2⟩
-  | PerKeyDim =>
-    simp only [lift, bind_ok]
-    cases hm1 : U32.checked_mul chunk_size key_dim with
-    | none => simp only [WP.spec_ok]
-    | some v =>
-      have hv := rec_u32_checked_mul_some hm1; dsimp only
-      cases hm2 : U32.checked_mul v 4#u32 with
-      | none => simp only [WP.spec_ok]
-      | some v1 =>
-        have hv1 := rec_u32_checked_mul_some hm2
-        have h4 : (4#u32 : U32).val = 4 := by decide
-        rw [h4] at hv1; dsimp only
-        apply WP.spec_bind (checked_align_up_spec v1 1024#u32)
-        intro o ho
-        cases o with
-        | none => simp only [WP.spec_ok]
-        | some v2 =>
-          simp only [WP.spec_ok, chunkBwdGBytes]
-          have heq := rec_alignUp1024_eq_of_bounds ho.2.2.1 ho.2.2.2.1 ho.2.2.2.2
-          rw [hv1, hv] at heq
-          exact ⟨heq, ho.2.2.2.2⟩
+      | .Ok b => b.val = alignUp1024 (rows.val * cols.val * elem.val) ∧ b.val % 1024 = 0 ⦄ := by
+  unfold codegen.recurrence.plan.chunk_tile_bytes
+  simp only [rec_cursor_new 1024#u32 (by decide), bind_ok, rec_try_branch_ok]
+  place_tile (rec_chunk_tile ⟨0#u32, 1024#u32⟩ rows cols elem ⟨rfl, rfl⟩)
+  rintro _ s ⟨_, hs, he⟩
+  simp only [rime_cute.storage.SmemStorage.bytes, bind_ok, WP.spec_ok]
+  exact ⟨by simpa using he, hs.2⟩
+
+private theorem rec_pack_after (last align : U32) :
+    codegen.recurrence.plan.packed_after last align ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok s => CursorLayout s 1 ∧ last.val ≤ s.end.val ∧ s.end.val % align.val = 0 ⦄ := by
+  unfold codegen.recurrence.plan.packed_after
+  apply WP.spec_bind (checked_align_up_spec last align)
+  intro o h
+  cases o with | none => simp only [WP.spec_ok] | some start =>
+  simp only [rec_cursor_new 1#u32 (by decide), bind_ok, rec_try_branch_ok]
+  place_tile (rec_word_tile ⟨0#u32, 1#u32⟩ 1#u32 start 1#u32 ⟨rfl, rfl⟩)
+  rintro _ s ⟨_, hs, he⟩
+  have heq : s.end.val = start.val := by simpa using he
+  simp only [WP.spec_ok, heq]
+  exact ⟨hs, h.2.2.1, h.2.2.2.2⟩
+
+private theorem rec_max_spec (x y : U32) :
+    (if x > y then ok x else ok y) ⦃ v => v.val = max x.val y.val ⦄ := by
+  by_cases h : x > y
+  · simp [h, WP.spec_ok, max_eq_left (show y.val ≤ x.val by scalar_tac)]
+  · simp [h, WP.spec_ok, max_eq_right (show x.val ≤ y.val by scalar_tac)]
+
+private theorem rec_aligned (n : Nat) : alignUp1024 n % 1024 = 0 := by simp [alignUp1024]
+
+private theorem rec_unpadded (n : Nat) (h : n % 1024 = 0) : alignUp1024 n = n := by
+  unfold alignUp1024
+  omega
+
+private theorem overlayAligned (left right : Nat) :
+    max (alignUp1024 left) (alignUp1024 right) = alignUp1024 (max left right) := by
+  rcases le_total left right with h | h
+  · rw [max_eq_right h, max_eq_right (show alignUp1024 left ≤ alignUp1024 right by unfold alignUp1024; omega)]
+  · rw [max_eq_left h, max_eq_left (show alignUp1024 right ≤ alignUp1024 left by unfold alignUp1024; omega)]
 
 private theorem prefetched_bytes_spec (reuse : Bool) (need retired : Std.U32)
     (aligned : need.val % 1024 = 0) :
@@ -2667,6 +2792,23 @@ private theorem prefetched_bytes_spec (reuse : Bool) (need retired : Std.U32)
     · have hf : ¬ need.val ≤ retired.val := by scalar_tac
       simp [fits, hf, WP.spec_ok, aligned]
 
+private theorem rec_chunk_columns (decay : codegen.recurrence.DecayKind) (c dk : U32) :
+    codegen.recurrence.plan.gate_columns decay dk 1#u32 ⦃ w =>
+      alignUp1024 (c.val * w.val * 4) = chunkBwdGBytes decay c.val dk.val ⦄ := by
+  cases decay <;> simp [codegen.recurrence.plan.gate_columns, WP.spec_ok, chunkBwdGBytes, alignUp1024]
+
+/-- The W matrix and the Gram matrix never need separate storage at the same time. -/
+private theorem rec_gram_columns (decay : codegen.recurrence.DecayKind) (c w : U32)
+    (hw : w.val % 1024 = 0) :
+    (match decay with
+    | .None => ok (w, 0#u32)
+    | .PerHead => ok (w, 0#u32)
+    | .PerKeyDim => ok (0#u32, c)) ⦃ p =>
+      p.1.val = chunkBwdW decay w.val ∧ p.1.val % 1024 = 0 ∧
+      alignUp1024 (c.val * p.2.val * 2) = chunkBwdGramBytes decay c.val ⦄ := by
+  cases decay <;> simp [WP.spec_ok, chunkBwdW, chunkBwdGramBytes, hw, alignUp1024]
+
+set_option maxHeartbeats 1000000 in
 /-- Every resident stage count has an exact footprint with disjoint simultaneously live tiles. -/
 @[step]
 private theorem backward_tiles_spec
@@ -2678,214 +2820,116 @@ private theorem backward_tiles_spec
       | .Ok lay =>
         ChunkBwdSmemLayoutOk lay is_wy_key decay delta_rule reuse registers.val chunk_size.val key_dim.val value_block.val ⦄ := by
   unfold codegen.recurrence.plan.backward_tiles
-  have h1024 : (1024#u32 : U32).val = 1024 := by decide
-  have h2v : (2#u32 : U32).val = 2 := by decide
-  have h4v : (4#u32 : U32).val = 4 := by decide
   apply WP.spec_bind (checked_align_up_spec key_dim 64#u32)
-  intro o ho0
-  cases o with
-  | none => simp only [WP.spec_ok]
-  | some v =>
-    have hdkp : v.val = alignUp key_dim.val 64 :=
-      rec_alignUp64_eq_of_bounds ho0.2.2.1 ho0.2.2.2.1 ho0.2.2.2.2
-    step as ⟨rg, hrg⟩
-    cases rg with
-    | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
-    | Ok val =>
-      simp only [rec_try_branch_ok, bind_ok, lift]
-      obtain ⟨hval_eq, hval_mod⟩ := hrg
-      cases ha1 : U32.checked_add 1024#u32 val with
-      | none => simp only [WP.spec_ok]
-      | some v1 =>
-        have hv1 := rec_u32_checked_add_some ha1; rw [h1024] at hv1; dsimp only
-        cases is_wy_key
-        · rw [ite_eq_right Bool.false_ne_true]
-          cases hm1 : U32.checked_mul chunk_size v with | none => simp only [WP.spec_ok] | some v2 =>
-          have hv2 := rec_u32_checked_mul_some hm1; dsimp only
-          cases hm2 : U32.checked_mul v2 2#u32 with | none => simp only [WP.spec_ok] | some b =>
-          have hb := rec_u32_checked_mul_some hm2; rw [h2v] at hb; dsimp only
-          apply WP.spec_bind (checked_align_up_spec b 1024#u32); intro o4 ho4
-          cases o4 with | none => simp only [WP.spec_ok] | some v3 =>
-          have hv3_eq := rec_alignUp1024_eq_of_bounds ho4.2.2.1 ho4.2.2.2.1 ho4.2.2.2.2
-          have hv3_m := ho4.2.2.2.2; dsimp only
-          cases hm3 : U32.checked_mul chunk_size value_block with | none => simp only [WP.spec_ok] | some v4 =>
-          have hv4 := rec_u32_checked_mul_some hm3; dsimp only
-          cases hm4 : U32.checked_mul v4 2#u32 with | none => simp only [WP.spec_ok] | some b1 =>
-          have hb1 := rec_u32_checked_mul_some hm4; rw [h2v] at hb1; dsimp only
-          apply WP.spec_bind (checked_align_up_spec b1 1024#u32); intro o7 ho7
-          cases o7 with | none => simp only [WP.spec_ok] | some v5 =>
-          have hv5_eq := rec_alignUp1024_eq_of_bounds ho7.2.2.1 ho7.2.2.2.1 ho7.2.2.2.2
-          have hv5_m := ho7.2.2.2.2; dsimp only
-          cases hm5 : U32.checked_mul chunk_size chunk_size with | none => simp only [WP.spec_ok] | some v6 =>
-          have hv6 := rec_u32_checked_mul_some hm5; dsimp only
-          cases hm6 : U32.checked_mul v6 2#u32 with | none => simp only [WP.spec_ok] | some b2 =>
-          have hb2 := rec_u32_checked_mul_some hm6; rw [h2v] at hb2; dsimp only
-          apply WP.spec_bind (checked_align_up_spec b2 1024#u32); intro o10 ho10
-          cases o10 with | none => simp only [WP.spec_ok] | some v7 =>
-          have hv7_eq := rec_alignUp1024_eq_of_bounds ho10.2.2.1 ho10.2.2.2.1 ho10.2.2.2.2
-          have hv7_m := ho10.2.2.2.2; dsimp only
-          cases hm7 : U32.checked_mul v value_block with | none => simp only [WP.spec_ok] | some v8 =>
-          have hv8 := rec_u32_checked_mul_some hm7; dsimp only
-          cases hm8 : U32.checked_mul v8 4#u32 with | none => simp only [WP.spec_ok] | some v9 =>
-          have hv9 := rec_u32_checked_mul_some hm8; rw [h4v] at hv9; dsimp only
-          apply WP.spec_bind (checked_align_up_spec v9 1024#u32); intro o13 ho13
-          cases o13 with | none => simp only [WP.spec_ok] | some v10 =>
-          have hv10_eq := rec_alignUp1024_eq_of_bounds ho13.2.2.1 ho13.2.2.2.1 ho13.2.2.2.2
-          have hv10_m := ho13.2.2.2.2; dsimp only
-          cases hm9 : U32.checked_mul v8 2#u32 with | none => simp only [WP.spec_ok] | some v11 =>
-          have hv11 := rec_u32_checked_mul_some hm9; rw [h2v] at hv11; dsimp only
-          apply WP.spec_bind (checked_align_up_spec v11 1024#u32); intro o15 ho15
-          cases o15 with | none => simp only [WP.spec_ok] | some v12 =>
-          have hv12_eq := rec_alignUp1024_eq_of_bounds ho15.2.2.1 ho15.2.2.2.1 ho15.2.2.2.2
-          have hv12_m := ho15.2.2.2.2; dsimp only
-          cases ha16 : U32.checked_add v1 v3 with | none => simp only [WP.spec_ok] | some v13 =>
-          have hv13 := rec_u32_checked_add_some ha16; dsimp only
-          cases ha17 : U32.checked_add v13 v3 with | none => simp only [WP.spec_ok] | some v14 =>
-          have hv14 := rec_u32_checked_add_some ha17; dsimp only
-          apply WP.spec_bind (prefetched_bytes_spec reuse v5 val (by rw [h1024] at hv5_m; exact hv5_m))
-          rintro do_input ⟨hdo, hdo_mod⟩
-          cases ha18 : U32.checked_add v14 do_input with | none => simp only [WP.spec_ok] | some v15 =>
-          have hv15 := rec_u32_checked_add_some ha18; dsimp only
-          have hdw : (if delta_rule = true then ok v3 else ok 0#u32) ⦃ d =>
-              d.val = (if delta_rule = true then v3.val else 0) ∧ d.val % 1024 = 0 ⦄ := by
-            cases delta_rule
-            · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact ⟨rfl, by decide⟩
-            · simp only [↓reduceIte, WP.spec_ok]; exact ⟨trivial, by rw [h1024] at hv3_m; exact hv3_m⟩
-          apply WP.spec_bind hdw; intro separate ⟨hw_eq, hw_m⟩
-          have hplace : (match decay with
-                | codegen.recurrence.DecayKind.None => ok separate
-                | codegen.recurrence.DecayKind.PerHead => ok separate
-                | codegen.recurrence.DecayKind.PerKeyDim => ok 0#u32) ⦃ w =>
-              w.val = chunkBwdW decay separate.val ∧ w.val % 1024 = 0 ⦄ := by
-            cases decay
-            · rw [WP.spec_ok]; exact ⟨rfl, hw_m⟩
-            · rw [WP.spec_ok]; exact ⟨rfl, hw_m⟩
-            · rw [WP.spec_ok]; exact ⟨rfl, rfl⟩
-          apply WP.spec_bind hplace; rintro w_b ⟨hwidth, halign⟩
-          apply WP.spec_bind (prefetched_bytes_spec reuse w_b v12 halign)
-          rintro w_input ⟨hwin, hwin_mod⟩
-          cases ha19 : U32.checked_add v15 w_input with | none => simp only [WP.spec_ok] | some v16 =>
-          have hv16 := rec_u32_checked_add_some ha19; dsimp only
-          rw [hb2, hv6] at hv7_eq; rw [h1024] at hv7_m
-          have hsb : (match decay with
-                | codegen.recurrence.DecayKind.None => ok 0#u32
-                | codegen.recurrence.DecayKind.PerHead => ok 0#u32
-                | codegen.recurrence.DecayKind.PerKeyDim => ok v7) ⦃ s =>
-              s.val = chunkBwdGramBytes decay chunk_size.val ∧ s.val % 1024 = 0 ⦄ := by
-            cases decay
-            · rw [WP.spec_ok]; exact ⟨rfl, by decide⟩
-            · rw [WP.spec_ok]; exact ⟨rfl, by decide⟩
-            · rw [WP.spec_ok]; exact ⟨hv7_eq, hv7_m⟩
-          apply WP.spec_bind hsb; intro s_b ⟨hsb_eq, hsb_m⟩
-          cases ha20 : U32.checked_add v16 s_b with | none => simp only [WP.spec_ok] | some v17 =>
-          have hv17 := rec_u32_checked_add_some ha20; dsimp only
-          apply WP.spec_bind (prefetched_bytes_spec true v10 registers (by rw [h1024] at hv10_m; exact hv10_m))
-          rintro storage ⟨hstorage, hstorage_mod⟩
-          cases ha21 : U32.checked_add v17 storage with | none => simp only [WP.spec_ok] | some v18 =>
-          have hv18 := rec_u32_checked_add_some ha21; dsimp only
-          cases ha22 : U32.checked_add v18 v12 with | none => simp only [WP.spec_ok] | some v19 =>
-          have hv19 := rec_u32_checked_add_some ha22
-          simp only [WP.spec_ok, ChunkBwdSmemLayoutOk, chunkBwdSmemBytes, chunkBwdStageBytes, ↓reduceIte]
-          rw [h1024] at hv3_m hv5_m hv10_m hv12_m
-          rw [hval_eq] at hv1; rw [hb, hv2, hdkp] at hv3_eq; rw [hb1, hv4] at hv5_eq
-          rw [hv9, hv8, hdkp] at hv10_eq; rw [hv11, hv8, hdkp] at hv12_eq
-          rw [hv3_eq] at hw_eq
-          rw [hv5_eq, hval_eq] at hdo
-          rw [hwidth, hw_eq, hv12_eq] at hwin
-          rw [hv10_eq] at hstorage
-          exact ⟨by omega, by omega, h1024,
-            (fun _ => ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩),
-            (fun h => by cases h)⟩
-        · rw [ite_eq_left rfl]
-          cases hm1 : U32.checked_mul chunk_size chunk_size with | none => simp only [WP.spec_ok] | some v2 =>
-          have hv2 := rec_u32_checked_mul_some hm1; dsimp only
-          cases hm2 : U32.checked_mul v2 4#u32 with | none => simp only [WP.spec_ok] | some b =>
-          have hb := rec_u32_checked_mul_some hm2; rw [h4v] at hb; dsimp only
-          apply WP.spec_bind (checked_align_up_spec b 1024#u32); intro o4 ho4
-          cases o4 with | none => simp only [WP.spec_ok] | some v3 =>
-          have hv3_eq := rec_alignUp1024_eq_of_bounds ho4.2.2.1 ho4.2.2.2.1 ho4.2.2.2.2
-          have hv3_m := ho4.2.2.2.2; rw [h1024] at hv3_m; dsimp only
-          cases hm3 : U32.checked_mul chunk_size key_dim with | none => simp only [WP.spec_ok] | some v4 =>
-          have hv4 := rec_u32_checked_mul_some hm3; dsimp only
-          cases hm4 : U32.checked_mul v4 4#u32 with | none => simp only [WP.spec_ok] | some b1 =>
-          have hb1 := rec_u32_checked_mul_some hm4; rw [h4v] at hb1; dsimp only
-          apply WP.spec_bind (checked_align_up_spec b1 1024#u32); intro o7 ho7
-          cases o7 with | none => simp only [WP.spec_ok] | some v5 =>
-          have hv5_eq := rec_alignUp1024_eq_of_bounds ho7.2.2.1 ho7.2.2.2.1 ho7.2.2.2.2
-          have hv5_m := ho7.2.2.2.2; rw [h1024] at hv5_m; dsimp only
-          have hdw : (if delta_rule = true then ok v5 else ok 0#u32) ⦃ d =>
-              d.val = (if delta_rule = true then v5.val else 0) ∧ d.val % 1024 = 0 ⦄ := by
-            cases delta_rule
-            · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact ⟨rfl, by decide⟩
-            · simp only [↓reduceIte, WP.spec_ok]; exact ⟨trivial, hv5_m⟩
-          apply WP.spec_bind hdw; intro dw_b ⟨hdw_eq, hdw_m⟩
-          have hsac : (if value_block > key_dim then ok value_block else ok key_dim) ⦃ c =>
-              c.val = max value_block.val key_dim.val ⦄ := by
-            by_cases hc : value_block > key_dim
-            · simp only [hc, ↓reduceIte, WP.spec_ok]
-              have : key_dim.val < value_block.val := by scalar_tac
-              omega
-            · simp only [hc, ↓reduceIte, WP.spec_ok]
-              have : value_block.val ≤ key_dim.val := by scalar_tac
-              omega
-          apply WP.spec_bind hsac; intro stage_a_cols hsac_eq
-          cases hm5 : U32.checked_mul chunk_size stage_a_cols with | none => simp only [WP.spec_ok] | some v6 =>
-          have hv6 := rec_u32_checked_mul_some hm5; dsimp only
-          cases hm6 : U32.checked_mul v6 2#u32 with | none => simp only [WP.spec_ok] | some b2 =>
-          have hb2 := rec_u32_checked_mul_some hm6; rw [h2v] at hb2; dsimp only
-          apply WP.spec_bind (checked_align_up_spec b2 1024#u32); intro o10 ho10
-          cases o10 with | none => simp only [WP.spec_ok] | some v7 =>
-          have hv7_eq := rec_alignUp1024_eq_of_bounds ho10.2.2.1 ho10.2.2.2.1 ho10.2.2.2.2
-          have hv7_m := ho10.2.2.2.2; rw [h1024] at hv7_m; dsimp only
-          have hsbr : (if chunk_size > key_dim then ok chunk_size else ok key_dim) ⦃ r =>
-              r.val = max chunk_size.val key_dim.val ⦄ := by
-            by_cases hc : chunk_size > key_dim
-            · simp only [hc, ↓reduceIte, WP.spec_ok]
-              have : key_dim.val < chunk_size.val := by scalar_tac
-              omega
-            · simp only [hc, ↓reduceIte, WP.spec_ok]
-              have : chunk_size.val ≤ key_dim.val := by scalar_tac
-              omega
-          apply WP.spec_bind hsbr; intro stage_b_rows hsbr_eq
-          cases hm7 : U32.checked_mul stage_b_rows value_block with | none => simp only [WP.spec_ok] | some v8 =>
-          have hv8 := rec_u32_checked_mul_some hm7; dsimp only
-          cases hm8 : U32.checked_mul v8 2#u32 with | none => simp only [WP.spec_ok] | some b3 =>
-          have hb3 := rec_u32_checked_mul_some hm8; rw [h2v] at hb3; dsimp only
-          cases hm10 : U32.checked_mul v4 2#u32 with | none => simp only [WP.spec_ok] | some b4 =>
-          have hb4 := rec_u32_checked_mul_some hm10; rw [h2v] at hb4; dsimp only
-          have hsbraw : (if b3 > b4 then ok b3 else ok b4) ⦃ r => r.val = max b3.val b4.val ⦄ := by
-            by_cases hc : b3 > b4
-            · simp only [hc, ↓reduceIte, WP.spec_ok]
-              have : b4.val < b3.val := by scalar_tac
-              omega
-            · simp only [hc, ↓reduceIte, WP.spec_ok]
-              have : b3.val ≤ b4.val := by scalar_tac
-              omega
-          apply WP.spec_bind hsbraw; intro stage_b_raw hsbraw_eq
-          apply WP.spec_bind (checked_align_up_spec stage_b_raw 1024#u32); intro o15 ho15
-          cases o15 with | none => simp only [WP.spec_ok] | some v10 =>
-          have hv10_eq := rec_alignUp1024_eq_of_bounds ho15.2.2.1 ho15.2.2.2.1 ho15.2.2.2.2
-          have hv10_m := ho15.2.2.2.2; rw [h1024] at hv10_m; dsimp only
-          cases ha16 : U32.checked_add v1 v3 with | none => simp only [WP.spec_ok] | some v11 =>
-          have hv11 := rec_u32_checked_add_some ha16; dsimp only
-          cases ha17 : U32.checked_add v11 v5 with | none => simp only [WP.spec_ok] | some v12 =>
-          have hv12 := rec_u32_checked_add_some ha17; dsimp only
-          cases ha18 : U32.checked_add v12 v5 with | none => simp only [WP.spec_ok] | some v13 =>
-          have hv13 := rec_u32_checked_add_some ha18; dsimp only
-          cases ha19 : U32.checked_add v13 dw_b with | none => simp only [WP.spec_ok] | some v14 =>
-          have hv14 := rec_u32_checked_add_some ha19; dsimp only
-          cases ha20 : U32.checked_add v14 v7 with | none => simp only [WP.spec_ok] | some v15 =>
-          have hv15 := rec_u32_checked_add_some ha20; dsimp only
-          cases ha21 : U32.checked_add v15 v10 with | none => simp only [WP.spec_ok] | some v16 =>
-          have hv16 := rec_u32_checked_add_some ha21
-          simp only [WP.spec_ok, ChunkBwdSmemLayoutOk, chunkBwdSmemBytes, Bool.true_eq_false, ↓reduceIte]
-          rw [hval_eq] at hv1; rw [hb, hv2] at hv3_eq; rw [hb1, hv4] at hv5_eq
-          rw [hv5_eq] at hdw_eq
-          rw [hb2, hv6, hsac_eq] at hv7_eq
-          rw [hsbraw_eq, hb3, hv8, hsbr_eq, hb4, hv4] at hv10_eq
-          exact ⟨by omega, by omega, h1024,
-            (fun h => by cases h),
-            (fun _ => ⟨rfl, rfl, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩)⟩
+  intro o h
+  cases o with | none => simp only [WP.spec_ok] | some dk =>
+  have hdk : dk.val = alignUp key_dim.val 64 :=
+    rec_alignUp64_eq_of_bounds h.2.2.1 h.2.2.2.1 h.2.2.2.2
+  simp only [rec_cursor_new 1024#u32 (by decide), rec_try_branch_ok, bind_ok]
+  place_tile (rec_chunk_tile ⟨0#u32, 1024#u32⟩ 1#u32 1024#u32 1#u32 ⟨rfl, rfl⟩)
+  rintro _ hdr ⟨_, ahdr, hhdr⟩
+  have header : hdr.end.val = 1024 := hhdr
+  apply WP.spec_bind (rec_chunk_columns decay chunk_size key_dim)
+  intro cols hcols
+  place_tile (rec_chunk_tile hdr chunk_size cols 4#u32 ahdr)
+  rintro gate g ⟨og, ag, hg⟩
+  have h2 : (2#u32 : U32).val = 2 := rfl
+  have h4 : (4#u32 : U32).val = 4 := rfl
+  have h1 : (1#u32 : U32).val = 1 := rfl
+  rw [h4, hcols] at hg
+  cases is_wy_key
+  · rw [ite_eq_right Bool.false_ne_true]
+    simp only [rime_cute.storage.SmemStorage.bytes, bind_ok]
+    apply WP.spec_bind (UScalar.sub_spec (x := g.end) (y := gate) (by omega))
+    rintro gb ⟨hgb, _⟩
+    have gateSize : gb.val = chunkBwdGBytes decay chunk_size.val key_dim.val := by omega
+    place_tile (rec_chunk_tile g chunk_size dk 2#u32 ag)
+    rintro q fQ ⟨oq, aq, hq⟩
+    place_tile (rec_chunk_tile fQ chunk_size dk 2#u32 aq)
+    rintro k fK ⟨okey, ak, hk⟩
+    apply WP.spec_bind (UScalar.sub_spec (x := k) (y := q) (by omega))
+    rintro qk ⟨hqk, _⟩
+    have qkSize : qk.val = alignUp1024 (chunk_size.val * dk.val * 2) := by rw [h2] at hq; omega
+    apply WP.spec_bind (rec_chunk_bytes dk value_block 2#u32)
+    intro r hd
+    cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok d =>
+    simp only [rec_try_branch_ok, bind_ok]
+    apply WP.spec_bind (rec_chunk_bytes chunk_size value_block 2#u32)
+    intro r ho
+    cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok output =>
+    simp only [rec_try_branch_ok, bind_ok]
+    apply WP.spec_bind (prefetched_bytes_spec reuse output gb ho.2)
+    rintro readO ⟨hro, aro⟩
+    place_tile (rec_chunk_tile fK 1#u32 readO 1#u32 ak)
+    rintro dout fO ⟨oo, ao, hout⟩
+    have separate : (if delta_rule then ok qk else ok 0#u32) ⦃ w =>
+        w.val = (if delta_rule then qk.val else 0) ∧ w.val % 1024 = 0 ⦄ := by
+      cases delta_rule <;> simp [WP.spec_ok, qkSize, rec_aligned]
+    apply WP.spec_bind separate
+    rintro sep ⟨hsep, asep⟩
+    apply rec_spec_bind_prod2 (rec_gram_columns decay chunk_size sep asep)
+    rintro w gram ⟨hw, aw, hgram⟩
+    apply WP.spec_bind (prefetched_bytes_spec reuse w d aw)
+    rintro readW ⟨hrw, arw⟩
+    place_tile (rec_chunk_tile fO 1#u32 readW 1#u32 ao)
+    rintro woff fW ⟨ow, aW, hW⟩
+    place_tile (rec_chunk_tile fW chunk_size gram 2#u32 aW)
+    rintro soff fS ⟨os, aS, hS⟩
+    apply WP.spec_bind (rec_chunk_bytes dk value_block 4#u32)
+    intro r hc
+    cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok carry =>
+    simp only [rec_try_branch_ok, bind_ok]
+    apply WP.spec_bind (prefetched_bytes_spec true carry registers hc.2)
+    rintro readC ⟨hrc, arc⟩
+    place_tile (rec_chunk_tile fS 1#u32 readC 1#u32 aS)
+    rintro dh fC ⟨oc, ac, hC⟩
+    place_tile (rec_chunk_tile fC 1#u32 d 1#u32 ac)
+    rintro dh16 fD ⟨od, ad, hD⟩
+    simp only [h1, one_mul, mul_one, rec_unpadded _ aro, rec_unpadded _ arw, rec_unpadded _ arc,
+      rec_unpadded _ hd.2] at hout hW hC hD
+    rw [h2, hgram] at hS
+    simp only [WP.spec_ok, ChunkBwdSmemLayoutOk,
+      chunkBwdSmemBytes, chunkBwdStageBytes, ↓reduceIte, Bool.false_eq_true]
+    have smod := aW.2
+    have dmod := ad.2
+    simp only [hro, hrw, hrc, hw, hsep, qkSize, gateSize, ho.1, hd.1, hc.1, h2, h4, hdk] at hout hW hC hD hq hk
+    exact ⟨by omega, dmod, by omega, fun _ => ⟨by omega, by omega, by omega, by omega, by omega,
+      by omega, by omega, by omega, by omega⟩, fun h => by cases h⟩
+  · rw [ite_eq_left rfl]
+    place_tile (rec_chunk_tile g chunk_size chunk_size 4#u32 ag)
+    rintro ds fS ⟨os, aS, hs⟩
+    place_tile (rec_chunk_tile fS chunk_size key_dim 4#u32 aS)
+    rintro dq fQ ⟨oq, aq, hq⟩
+    place_tile (rec_chunk_tile fQ chunk_size key_dim 4#u32 aq)
+    rintro dkOff fK ⟨okey, ak, hk⟩
+    have dwWidth : (if delta_rule then ok key_dim else ok 0#u32) ⦃ w =>
+        alignUp1024 (chunk_size.val * w.val * 4) =
+          if delta_rule then alignUp1024 (chunk_size.val * key_dim.val * 4) else 0 ⦄ := by
+      cases delta_rule <;> simp [WP.spec_ok, alignUp1024]
+    apply WP.spec_bind dwWidth
+    intro colsW hcolsW
+    place_tile (rec_chunk_tile fK chunk_size colsW 4#u32 ak)
+    rintro dw fW ⟨ow, aw, hw⟩
+    apply WP.spec_bind (rec_max_spec value_block key_dim)
+    intro aCols ha
+    place_tile (rec_chunk_tile fW chunk_size aCols 2#u32 aw)
+    rintro sa fA ⟨oa, aa, hA⟩
+    apply WP.spec_bind (rec_max_spec chunk_size key_dim)
+    intro bRows hb
+    place_tile (rec_chunk_tile fA bRows value_block 2#u32 aa)
+    rintro sb fB ⟨ob, ab, hB⟩
+    place_tile (rec_chunk_tile fA chunk_size key_dim 2#u32 aa)
+    rintro _ fKeys ⟨_, aKeys, hKeys⟩
+    place_tile (rec_cursor_overlay fB fKeys ab aKeys)
+    rintro _ placed ⟨total, aligned⟩
+    simp only [rime_cute.storage.SmemStorage.bytes, bind_ok, WP.spec_ok, ChunkBwdSmemLayoutOk,
+      chunkBwdSmemBytes, Bool.true_eq_false, ↓reduceIte]
+    have overlay (start x y : Nat) : max (start + alignUp1024 x) (start + alignUp1024 y) =
+        start + alignUp1024 (max x y) := by rw [← overlayAligned]; omega
+    rw [hB, hKeys, overlay] at total
+    simp only [h2, h4, ha, hb, hcolsW] at hs hq hk hw hA total
+    exact ⟨by omega, aligned.2, by omega, False.elim,
+      fun _ => ⟨rfl, rfl, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩⟩
 
 /-- The public layout reserves the input tiles before their reuse is considered. -/
 @[step]
@@ -3536,9 +3580,50 @@ def StagedStepSmemLayoutOk (l : codegen.recurrence.plan.StagedStepSmemLayout)
   l.total_bytes.val % 1024 = 0 ∧
   conv_width ≠ 1
 
-set_option maxHeartbeats 800000 in
-/-- `derive_staged_step_smem_layout` never panics and certifies exact disjoint vector/history/state
-offsets, 16-byte vector/state alignment, and 1024-byte total SMEM alignment for `RecurrentStepStaged`. -/
+private theorem rec_history_rows (k v cw se he : U32) :
+    codegen.recurrence.plan.staged_history_rows k v cw se he ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok rows => rows.val = histLen cw.val ∧ cw.val ≠ 1 ⦄ := by
+  unfold codegen.recurrence.plan.staged_history_rows
+  have rows (keep : cw.val ≠ 1) :
+      (if cw ≥ 2#u32 then do
+        let n ← cw - 1#u32
+        ok (core.result.Result.Ok n)
+      else ok (core.result.Result.Ok 0#u32) :
+        Result (core.result.Result U32 codegen.recurrence.plan.RecurrencePlanError)) ⦃ r =>
+          match r with
+          | .Err _ => True
+          | .Ok n => n.val = histLen cw.val ∧ cw.val ≠ 1 ⦄ := by
+    by_cases h : cw ≥ 2#u32
+    · rw [ite_eq_left h]
+      refine WP.spec_bind (UScalar.sub_spec (x := cw) (y := 1#u32) (by scalar_tac)) ?_
+      rintro n ⟨hn, _⟩
+      refine (WP.spec_ok _).mpr ⟨?_, keep⟩
+      unfold histLen
+      rw [ite_eq_left (show cw.val ≥ 2 by scalar_tac)]
+      exact hn
+    · rw [ite_eq_right h]
+      refine (WP.spec_ok _).mpr ⟨?_, keep⟩
+      unfold histLen
+      rw [ite_eq_right (show ¬ cw.val ≥ 2 by scalar_tac)]
+      rfl
+  refine rec_spec_ite (fun _ => (WP.spec_ok _).mpr trivial) fun _ => ?_
+  refine rec_spec_ite (fun _ => (WP.spec_ok _).mpr trivial) fun _ => ?_
+  refine rec_spec_ite (fun _ => rec_spec_ite (fun _ => (WP.spec_ok _).mpr trivial) fun _ => ?_) fun _ => ?_
+  all_goals
+    refine rec_spec_ite (fun _ => (WP.spec_ok _).mpr trivial) fun h1 => ?_
+    have valid := rows (fun h => h1 (by scalar_tac))
+    exact rec_spec_ite (fun _ => rec_spec_ite
+      (fun _ => rec_spec_ite (fun _ => (WP.spec_ok _).mpr trivial) fun _ => valid) fun _ => valid)
+      fun _ => valid
+
+private theorem rec_gain_columns (decay : codegen.recurrence.DecayKind) (key : U32) :
+    codegen.recurrence.plan.gate_columns decay key 0#u32 ⦃ w => w.val * 4 = gainBytes decay key.val ⦄ := by
+  cases decay <;> simp [codegen.recurrence.plan.gate_columns, WP.spec_ok, gainBytes]
+
+/-- The vectors and histories are disjoint, both history and state start on
+16-byte boundaries and the final extent is a whole swizzle period. -/
 @[step]
 theorem derive_staged_step_smem_layout_spec
     (decay : codegen.recurrence.DecayKind)
@@ -3549,271 +3634,54 @@ theorem derive_staged_step_smem_layout_spec
       | .Err _ => True
       | .Ok l => StagedStepSmemLayoutOk l decay key_dim.val value_dim.val conv_width.val state_elem_bytes.val hist_elem_bytes.val ⦄ := by
   unfold codegen.recurrence.plan.derive_staged_step_smem_layout
-  have hbody : conv_width.val ≠ 1 →
-      (do
-        let o ← lift (U32.checked_mul key_dim 4#u32)
-        match o with
-        | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-        | some v =>
-          let o1 ← lift (U32.checked_mul value_dim 4#u32)
-          match o1 with
-          | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-          | some v1 =>
-            let o2 ← lift (U32.checked_add 128#u32 v)
-            match o2 with
-            | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-            | some v2 =>
-              let o3 ← lift (U32.checked_add v2 v)
-              match o3 with
-              | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-              | some v3 =>
-                let b ← match decay with | .None => ok false | .PerHead => ok false | .PerKeyDim => ok true
-                let g_bytes ← if b = true then ok v else ok 0#u32
-                let o4 ← lift (U32.checked_add v3 g_bytes)
-                match o4 with
-                | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                | some v4 =>
-                  let o5 ← lift (U32.checked_add v4 v1)
-                  match o5 with
-                  | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                  | some v5 =>
-                    let o6 ← lift (U32.checked_add v5 v1)
-                    match o6 with
-                    | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                    | some v6 =>
-                      let o7 ← codegen.ir.checked_align_up v6 16#u32
-                      match o7 with
-                      | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                      | some v7 =>
-                        let hist_len ← if conv_width ≥ 2#u32 then conv_width - 1#u32 else ok 0#u32
-                        let o8 ← lift (U32.checked_mul hist_len value_dim)
-                        match o8 with
-                        | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                        | some v8 =>
-                          let o9 ← lift (U32.checked_mul v8 hist_elem_bytes)
-                          match o9 with
-                          | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                          | some b1 =>
-                            let o10 ← lift (U32.checked_mul hist_len key_dim)
-                            match o10 with
-                            | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                            | some v9 =>
-                              let o11 ← lift (U32.checked_mul v9 hist_elem_bytes)
-                              match o11 with
-                              | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                              | some b2 =>
-                                let o12 ← lift (U32.checked_add v7 b1)
-                                match o12 with
-                                | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                | some v10 =>
-                                  let o13 ← lift (U32.checked_add v10 b2)
-                                  match o13 with
-                                  | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                  | some v11 =>
-                                    let o14 ← lift (U32.checked_add v11 b2)
-                                    match o14 with
-                                    | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                    | some v12 =>
-                                      let o15 ← codegen.ir.checked_align_up v12 16#u32
-                                      match o15 with
-                                      | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                      | some v13 =>
-                                        let o16 ← lift (U32.checked_mul key_dim value_dim)
-                                        match o16 with
-                                        | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                        | some v14 =>
-                                          let o17 ← lift (U32.checked_mul v14 state_elem_bytes)
-                                          match o17 with
-                                          | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                          | some b3 =>
-                                            let o18 ← lift (U32.checked_add v13 b3)
-                                            match o18 with
-                                            | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                            | some v15 =>
-                                              let o19 ← codegen.ir.checked_align_up v15 1024#u32
-                                              match o19 with
-                                              | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                              | some v16 =>
-                                                ok (core.result.Result.Ok
-                                                  ({ q_off := 128#u32, k_off := v2, g_off := v3, v_off := v4,
-                                                     out_off := v5, held_v_off := v7, held_q_off := v10,
-                                                     held_k_off := v11, state_off := v13, total_bytes := v16 } :
-                                                    codegen.recurrence.plan.StagedStepSmemLayout))) ⦃ r =>
-        match r with
-        | .Err _ => True
-        | .Ok l => StagedStepSmemLayoutOk l decay key_dim.val value_dim.val conv_width.val state_elem_bytes.val hist_elem_bytes.val ⦄ := by
-    intro hcw1
-    rw [show lift (U32.checked_mul key_dim 4#u32) = ok (U32.checked_mul key_dim 4#u32) from rfl, bind_ok]
-    cases hm0 : U32.checked_mul key_dim 4#u32 with
-    | none => simp only [WP.spec_ok]
-    | some v =>
-      dsimp only
-      have hv : v.val = key_dim.val * 4 := by simpa using rec_u32_checked_mul_some hm0
-      rw [show lift (U32.checked_mul value_dim 4#u32) = ok (U32.checked_mul value_dim 4#u32) from rfl, bind_ok]
-      cases hm1 : U32.checked_mul value_dim 4#u32 with
-      | none => simp only [WP.spec_ok]
-      | some v1 =>
-        dsimp only
-        have hv1 : v1.val = value_dim.val * 4 := by simpa using rec_u32_checked_mul_some hm1
-        rw [show lift (U32.checked_add 128#u32 v) = ok (U32.checked_add 128#u32 v) from rfl, bind_ok]
-        cases ha2 : U32.checked_add 128#u32 v with
-        | none => simp only [WP.spec_ok]
-        | some v2 =>
-          dsimp only
-          have hv2 : v2.val = 128 + v.val := by simpa using rec_u32_checked_add_some ha2
-          rw [show lift (U32.checked_add v2 v) = ok (U32.checked_add v2 v) from rfl, bind_ok]
-          cases ha3 : U32.checked_add v2 v with
-          | none => simp only [WP.spec_ok]
-          | some v3 =>
-            dsimp only
-            have hv3 : v3.val = v2.val + v.val := rec_u32_checked_add_some ha3
-            apply WP.spec_bind (Pₘ := fun (b : Bool) => b = true ↔ decay = .PerKeyDim)
-            · cases decay <;> simp
-            intro b hb
-            apply WP.spec_bind (Pₘ := fun (g : Std.U32) => g.val = gainBytes decay key_dim.val)
-            · cases b
-              · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-                cases decay with
-                | None | PerHead => rfl
-                | PerKeyDim => exact absurd (hb.mpr rfl) Bool.false_ne_true
-              · simp only [↓reduceIte, WP.spec_ok]
-                rw [hb.mp rfl]
-                exact hv
-            intro g_bytes hgb_eq
-            rw [show lift (U32.checked_add v3 g_bytes) = ok (U32.checked_add v3 g_bytes) from rfl, bind_ok]
-            cases ha4 : U32.checked_add v3 g_bytes with
-            | none => simp only [WP.spec_ok]
-            | some v4 =>
-              dsimp only
-              have hv4 : v4.val = v3.val + g_bytes.val := rec_u32_checked_add_some ha4
-              rw [show lift (U32.checked_add v4 v1) = ok (U32.checked_add v4 v1) from rfl, bind_ok]
-              cases ha5 : U32.checked_add v4 v1 with
-              | none => simp only [WP.spec_ok]
-              | some v5 =>
-                dsimp only
-                have hv5 : v5.val = v4.val + v1.val := rec_u32_checked_add_some ha5
-                rw [show lift (U32.checked_add v5 v1) = ok (U32.checked_add v5 v1) from rfl, bind_ok]
-                cases ha6 : U32.checked_add v5 v1 with
-                | none => simp only [WP.spec_ok]
-                | some v6 =>
-                  dsimp only
-                  have hv6 : v6.val = v5.val + v1.val := rec_u32_checked_add_some ha6
-                  apply WP.spec_bind (checked_align_up_spec v6 16#u32)
-                  intro o7 ho7
-                  cases o7 with
-                  | none => simp only [WP.spec_ok]
-                  | some v7 =>
-                    have hv7_ge : v6.val ≤ v7.val := ho7.2.2.1
-                    have hv7_mod : v7.val % 16 = 0 := ho7.2.2.2.2
-                    have hhl : (if conv_width ≥ 2#u32 then conv_width - 1#u32 else ok 0#u32) ⦃ hl =>
-                        hl.val = histLen conv_width.val ⦄ := by
-                      by_cases h2 : conv_width ≥ 2#u32
-                      · simp only [h2, ↓reduceIte]
-                        step as ⟨hl, hhl_eq⟩
-                        have hc2 : conv_width.val ≥ 2 := by scalar_tac
-                        dsimp only [histLen]
-                        rw [ite_eq_left hc2]
-                        scalar_tac
-                      · simp only [h2, ↓reduceIte, WP.spec_ok]
-                        have hc2 : ¬ conv_width.val ≥ 2 := by scalar_tac
-                        dsimp only [histLen]
-                        rw [ite_eq_right hc2]
-                        rfl
-                    apply WP.spec_bind hhl
-                    intro hist_len hhl_val
-                    rw [show lift (U32.checked_mul hist_len value_dim) = ok (U32.checked_mul hist_len value_dim) from rfl, bind_ok]
-                    cases hm8 : U32.checked_mul hist_len value_dim with
-                    | none => simp only [WP.spec_ok]
-                    | some v8 =>
-                      dsimp only
-                      have hv8 : v8.val = hist_len.val * value_dim.val := rec_u32_checked_mul_some hm8
-                      rw [show lift (U32.checked_mul v8 hist_elem_bytes) = ok (U32.checked_mul v8 hist_elem_bytes) from rfl, bind_ok]
-                      cases hm9 : U32.checked_mul v8 hist_elem_bytes with
-                      | none => simp only [WP.spec_ok]
-                      | some b1 =>
-                        dsimp only
-                        have hb1 : b1.val = v8.val * hist_elem_bytes.val := rec_u32_checked_mul_some hm9
-                        rw [show lift (U32.checked_mul hist_len key_dim) = ok (U32.checked_mul hist_len key_dim) from rfl, bind_ok]
-                        cases hm10 : U32.checked_mul hist_len key_dim with
-                        | none => simp only [WP.spec_ok]
-                        | some v9 =>
-                          dsimp only
-                          have hv9 : v9.val = hist_len.val * key_dim.val := rec_u32_checked_mul_some hm10
-                          rw [show lift (U32.checked_mul v9 hist_elem_bytes) = ok (U32.checked_mul v9 hist_elem_bytes) from rfl, bind_ok]
-                          cases hm11 : U32.checked_mul v9 hist_elem_bytes with
-                          | none => simp only [WP.spec_ok]
-                          | some b2 =>
-                            dsimp only
-                            have hb2 : b2.val = v9.val * hist_elem_bytes.val := rec_u32_checked_mul_some hm11
-                            rw [show lift (U32.checked_add v7 b1) = ok (U32.checked_add v7 b1) from rfl, bind_ok]
-                            cases ha12 : U32.checked_add v7 b1 with
-                            | none => simp only [WP.spec_ok]
-                            | some v10 =>
-                              dsimp only
-                              have hv10 : v10.val = v7.val + b1.val := rec_u32_checked_add_some ha12
-                              rw [show lift (U32.checked_add v10 b2) = ok (U32.checked_add v10 b2) from rfl, bind_ok]
-                              cases ha13 : U32.checked_add v10 b2 with
-                              | none => simp only [WP.spec_ok]
-                              | some v11 =>
-                                dsimp only
-                                have hv11 : v11.val = v10.val + b2.val := rec_u32_checked_add_some ha13
-                                rw [show lift (U32.checked_add v11 b2) = ok (U32.checked_add v11 b2) from rfl, bind_ok]
-                                cases ha14 : U32.checked_add v11 b2 with
-                                | none => simp only [WP.spec_ok]
-                                | some v12 =>
-                                  dsimp only
-                                  have hv12 : v12.val = v11.val + b2.val := rec_u32_checked_add_some ha14
-                                  apply WP.spec_bind (checked_align_up_spec v12 16#u32)
-                                  intro o15 ho15
-                                  cases o15 with
-                                  | none => simp only [WP.spec_ok]
-                                  | some v13 =>
-                                    have hv13_ge : v12.val ≤ v13.val := ho15.2.2.1
-                                    have hv13_mod : v13.val % 16 = 0 := ho15.2.2.2.2
-                                    dsimp only
-                                    rw [show lift (U32.checked_mul key_dim value_dim) = ok (U32.checked_mul key_dim value_dim) from rfl, bind_ok]
-                                    cases hm16 : U32.checked_mul key_dim value_dim with
-                                    | none => simp only [WP.spec_ok]
-                                    | some v14 =>
-                                      dsimp only
-                                      have hv14 : v14.val = key_dim.val * value_dim.val := rec_u32_checked_mul_some hm16
-                                      rw [show lift (U32.checked_mul v14 state_elem_bytes) = ok (U32.checked_mul v14 state_elem_bytes) from rfl, bind_ok]
-                                      cases hm17 : U32.checked_mul v14 state_elem_bytes with
-                                      | none => simp only [WP.spec_ok]
-                                      | some b3 =>
-                                        dsimp only
-                                        have hb3 : b3.val = v14.val * state_elem_bytes.val := rec_u32_checked_mul_some hm17
-                                        rw [show lift (U32.checked_add v13 b3) = ok (U32.checked_add v13 b3) from rfl, bind_ok]
-                                        cases ha18 : U32.checked_add v13 b3 with
-                                        | none => simp only [WP.spec_ok]
-                                        | some v15 =>
-                                          dsimp only
-                                          have hv15 : v15.val = v13.val + b3.val := rec_u32_checked_add_some ha18
-                                          apply WP.spec_bind (checked_align_up_spec v15 1024#u32)
-                                          intro o19 ho19
-                                          cases o19 with
-                                          | none => simp only [WP.spec_ok]
-                                          | some v16 =>
-                                            have hv16_ge : v15.val ≤ v16.val := ho19.2.2.1
-                                            have hv16_mod : v16.val % 1024 = 0 := ho19.2.2.2.2
-                                            refine (WP.spec_ok _).mpr ?_
-                                            dsimp only [StagedStepSmemLayoutOk]
-                                            have h128 : (128#u32 : Std.U32).val = 128 := rfl
-                                            have hb1_eq : b1.val = histLen conv_width.val * value_dim.val * hist_elem_bytes.val := by
-                                              rw [hb1, hv8, hhl_val]
-                                            have hb2_eq : b2.val = histLen conv_width.val * key_dim.val * hist_elem_bytes.val := by
-                                              rw [hb2, hv9, hhl_val]
-                                            exact ⟨by decide, by omega, by omega, by omega, by omega,
-                                              by omega, hv7_mod, by omega, by omega, by omega, hv13_mod,
-                                              by rw [hv14] at hb3; omega, hv16_mod, hcw1⟩
-  refine rec_spec_ite (fun _ => (WP.spec_ok _).mpr trivial) fun _ => ?_
-  refine rec_spec_ite (fun _ => (WP.spec_ok _).mpr trivial) fun _ => ?_
-  refine rec_spec_ite (fun _ => rec_spec_ite (fun _ => (WP.spec_ok _).mpr trivial) fun _ => ?_) fun _ => ?_
-  all_goals
-    refine rec_spec_ite (fun _ => (WP.spec_ok _).mpr trivial) fun hcw1 => ?_
-    have h := hbody (fun h => hcw1 (by scalar_tac))
-    exact rec_spec_ite (fun _ => rec_spec_ite
-      (fun _ => rec_spec_ite (fun _ => (WP.spec_ok _).mpr trivial) fun _ => h) fun _ => h) fun _ => h
+  apply WP.spec_bind (rec_history_rows key_dim value_dim conv_width state_elem_bytes hist_elem_bytes)
+  intro r h
+  cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok rows =>
+  simp only [rec_cursor_new 1#u32 (by decide), rec_try_branch_ok, bind_ok]
+  place_tile (rec_word_tile ⟨0#u32, 1#u32⟩ 1#u32 128#u32 1#u32 ⟨rfl, rfl⟩)
+  rintro _ hdr ⟨_, ahdr, hhdr⟩
+  have header : hdr.end.val = 128 := hhdr
+  place_tile (rec_word_tile hdr 1#u32 key_dim 4#u32 ahdr)
+  rintro q fQ ⟨oq, aq, hq⟩
+  place_tile (rec_word_tile fQ 1#u32 key_dim 4#u32 aq)
+  rintro k fK ⟨okey, ak, hk⟩
+  apply WP.spec_bind (rec_gain_columns decay key_dim)
+  intro cols hcols
+  place_tile (rec_word_tile fK 1#u32 cols 4#u32 ak)
+  rintro g fG ⟨og, ag, hg⟩
+  place_tile (rec_word_tile fG 1#u32 value_dim 4#u32 ag)
+  rintro v fV ⟨ov, av, hv⟩
+  place_tile (rec_word_tile fV 1#u32 value_dim 4#u32 av)
+  rintro out fO ⟨oo, _, ho⟩
+  simp only [rime_cute.storage.SmemStorage.bytes, bind_ok]
+  apply WP.spec_bind (rec_pack_after fO.end 16#u32)
+  intro r hh
+  cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok hist =>
+  simp only [rec_try_branch_ok, bind_ok]
+  place_tile (rec_word_tile hist rows value_dim hist_elem_bytes hh.1)
+  rintro heldV fHV ⟨ohv, ahv, hhv⟩
+  place_tile (rec_word_tile fHV rows key_dim hist_elem_bytes ahv)
+  rintro heldQ fHQ ⟨ohq, ahq, hhq⟩
+  place_tile (rec_word_tile fHQ rows key_dim hist_elem_bytes ahq)
+  rintro heldK fHK ⟨ohk, _, hhk⟩
+  apply WP.spec_bind (rec_pack_after fHK.end 16#u32)
+  intro r hs
+  cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok state =>
+  simp only [rec_try_branch_ok, bind_ok]
+  place_tile (rec_word_tile state key_dim value_dim state_elem_bytes hs.1)
+  rintro stateOff fState ⟨os, _, hstate⟩
+  apply WP.spec_bind (checked_align_up_spec fState.end 1024#u32)
+  intro o htotal
+  cases o with | none => simp only [WP.spec_ok] | some total =>
+  simp only [WP.spec_ok, StagedStepSmemLayoutOk]
+  simp only [show (1#u32 : U32).val = 1 from rfl, show (4#u32 : U32).val = 4 from rfl,
+    one_mul, hcols] at hq hk hg hv ho
+  rw [h.1] at hhv hhq hhk
+  have hh0 : fO.end.val ≤ hist.end.val := hh.2.1
+  have hs0 : fHK.end.val ≤ state.end.val := hs.2.1
+  have ht0 : fState.end.val ≤ total.val := htotal.2.2.1
+  exact ⟨by omega, by omega, by omega, by omega, by omega, by omega, by rw [ohv]; exact hh.2.2,
+    by omega, by omega, by omega, by rw [os]; exact hs.2.2, by omega, htotal.2.2.2.2, h.2⟩
 
 set_option maxHeartbeats 400000 in
 /-- `derive_staged_step_plan` never panics and certifies SMEM budget, disjoint layout, PDL,
