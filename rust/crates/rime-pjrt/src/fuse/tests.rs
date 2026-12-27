@@ -187,7 +187,7 @@ fn steps(
     transfers: Option<&dyn Transfers>,
 ) -> Result<(), Error> {
     let program = &compiled.program;
-    for Step { action, reads, writes } in steps_ {
+    for Step { action, reads, writes, .. } in steps_ {
         viewed(compiled, reads, memory);
         let ins: Vec<Vec<u8>> = reads.iter().map(|tensor| memory[*tensor].clone()).collect();
         match action {
@@ -1430,12 +1430,14 @@ fn what_a_program_offloads_is_in_the_hosts_memory() {
     let (kept, on_device, _) = both(&program, &mut Random(5));
     near(&found, &on_device, &kept);
     assert!(offloaded.bytes() < kept.bytes(), "{} {}", offloaded.bytes(), kept.bytes());
-    for (compiled, device_stacks) in [(&offloaded, 1), (&kept, 2)] {
+    // Writing out a scan can turn the stores into a chain of updates.
+    // Its pinned backing still stays outside the device arena.
+    for (compiled, on_host) in [(&offloaded, 1), (&kept, 0)] {
         let plan = crate::plan::of(compiled);
-        let scan = plan.loops.iter().find(|l| l.stacked.len() == 2).expect("two stacks");
-        let roots = scan.stacked.iter().map(|&i| &plan.tensors[i]);
-        assert_eq!(roots.clone().filter(|t| t.in_workspace).count(), device_stacks);
-        for t in roots { assert_eq!(t.in_workspace, t.memory_space == Space::Device); }
+        let roots = plan.tensors.iter().enumerate().filter(|(i,t)| t.storage == *i && t.used.is_some() && t.shape == [4, 8, 16]);
+        assert_eq!(roots.clone().filter(|(_, t)| t.memory_space == Space::PinnedHost).count(), on_host);
+        assert!(roots.clone().any(|(_, t)| t.in_workspace));
+        for (_, t) in roots { assert_eq!(t.in_workspace, t.memory_space == Space::Device); }
     }
 }
 
@@ -1656,10 +1658,17 @@ fn a_plan_says_where_each_tensor_was_made_and_which_a_scan_stacks() {
     assert!(plan.steps[looped.start].data_reads.is_empty());
     assert!(plan.steps[looped.end + 1..].iter().any(|step| step.data_reads.contains(&stack)));
     assert!(plan.tensors[stack].in_workspace && !out.in_workspace);
+    let [span] = &looped.stack_lifetimes[..] else { panic!("one stack version") };
+    assert_eq!(span.first, looped.start);
+    assert!(span.last > looped.end);
     for (nth, held) in plan.tensors.iter().enumerate() {
         let Some((first, last)) = held.used else { continue };
         let uses = |step: &crate::plan::Said| step.reads.contains(&nth) || step.writes.contains(&nth);
-        assert!(uses(&plan.steps[first]) && uses(&plan.steps[last]) && first <= last, "{nth}: {held:?}");
+        let touched = |i| uses(&plan.steps[i]) || plan.loops.iter().any(|l| {
+            (i == l.start || i == l.end) && (uses(&plan.steps[l.start]) || uses(&plan.steps[l.end]))
+        });
+        assert!(touched(first) && touched(last) && first <= last, "{nth}: {held:?}");
+        assert!(plan.steps.iter().enumerate().all(|(i, step)| !uses(step) || (first..=last).contains(&i)));
     }
     let bytes = crate::serial::write(&compiled, (&[], &[]), &[0], Some(&B200)).expect("its bytes");
     assert_eq!(crate::plan::plan(&bytes).expect("a plan"), crate::plan::json(&plan));

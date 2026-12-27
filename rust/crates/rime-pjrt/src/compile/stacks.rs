@@ -12,7 +12,7 @@ use crate::program::{Binary, Body, Compare, Node, Op, Program, Value};
 #[derive(Default)]
 pub(super) struct Stacks {
     /// Stack results for the memory report.
-    pub(super) results: HashSet<Value>,
+    pub(super) results: HashMap<Value, Value>,
     /// Loop results that need no seed and the stores completing their coverage.
     pub(super) fresh: HashMap<Value, Value>,
 }
@@ -169,6 +169,7 @@ pub(super) fn analyze(program: &Program) -> Stacks {
         }
         for (node, turn, steps) in scans {
             let inside = consumers(turn);
+            let made: HashMap<_, _> = turn.nodes.iter().flat_map(|op| op.results.iter().map(move |&v| (v, op))).collect();
             for (slot, &arg) in turn.args.iter().enumerate() {
                 let mut current = arg;
                 let mut writes = Vec::new();
@@ -179,7 +180,19 @@ pub(super) fn analyze(program: &Program) -> Stacks {
                 }
                 if writes.is_empty() || current != turn.results[slot] { continue; }
                 let result = node.results[slot];
-                stacks.results.insert(result);
+                // Name a stack by the saved activation, through the
+                // broadcast or host placement used to store its row.
+                let mut source = made[&current].operands[1];
+                while let Some(op) = made.get(&source) {
+                    if program.origins.get(&source).is_some_and(|o| !o.names.is_empty())
+                        || !matches!(op.op, Op::Reshape | Op::Broadcast { .. } | Op::Place(_) | Op::Convert)
+                    {
+                        break;
+                    }
+                    source = op.operands[0];
+                }
+                let origin = [source, current, result].into_iter().find(|v| program.origins.contains_key(v));
+                stacks.results.insert(result, origin.unwrap_or(result));
                 if !matches!(inside.get(&current), Some(Use::Returned(i)) if *i == slot) {
                     continue;
                 }

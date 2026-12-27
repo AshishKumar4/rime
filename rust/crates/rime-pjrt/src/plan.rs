@@ -6,10 +6,12 @@
 //! gave the place, the file and line of the source, and the names `checkpoint_name` gave it. Each loop says the tensors
 //! of its state that each turn writes a row of, as a scan stacks what its turns make.
 
+use std::collections::HashMap;
+
 use crate::Error;
 use crate::compile::{Action, Compiled, Step, Tensor};
 use crate::number::Element;
-use crate::program::{Origin, Space};
+use crate::program::{Origin, Space, Value};
 
 /// The JSON of what the executable serialized as `bytes` holds of memory.
 pub fn plan(bytes: &[u8]) -> Result<String, Error> {
@@ -38,6 +40,8 @@ pub(crate) struct Said {
     /// and the destination pointer of an in-place fill.
     pub(crate) data_reads: Vec<usize>,
     pub(crate) fills: Vec<usize>,
+    definitions: Vec<(usize, Value)>,
+    write_names: Vec<Option<String>>,
 }
 
 /// A tensor: its bytes, shape and XLA's name of its type; whose it is (a parameter's or output's, by number, or the
@@ -54,6 +58,16 @@ pub(crate) struct Held {
     pub(crate) number: Option<usize>,
     pub(crate) used: Option<(usize, usize)>,
     pub(crate) origin: Origin,
+    pub(crate) lifetimes: Vec<Lifetime>,
+}
+
+/// One logical occupant of a storage root, inclusive at both ends.
+#[derive(Clone, Debug)]
+pub(crate) struct Lifetime {
+    pub(crate) storage: usize,
+    pub(crate) first: usize,
+    pub(crate) last: usize,
+    pub(crate) origin: Origin,
 }
 
 /// A loop: the steps that start and end it, and the tensors of its state that each turn writes a row of.
@@ -62,6 +76,7 @@ pub(crate) struct Looped {
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) stacked: Vec<usize>,
+    pub(crate) stack_lifetimes: Vec<Lifetime>,
 }
 
 /// The plan of `compiled`.
@@ -83,19 +98,68 @@ pub(crate) fn of(compiled: &Compiled) -> Plan {
             }
         }
     }
+    let mut lifetimes = occupants(compiled, &steps, &loops);
+    for scan in &mut loops {
+        for &root in &scan.stacked {
+            let here = lifetimes[root].iter().find(|v| v.first <= scan.start && scan.end <= v.last);
+            scan.stack_lifetimes.push(here.expect("the owning loop spans all of its stack writes").clone());
+        }
+    }
     let tensors = (compiled.tensors.iter().enumerate())
         .map(|(nth, tensor)| {
             let (kind, number) = kinds[nth];
-            let used = uses[nth];
+            let lifetimes = std::mem::take(&mut lifetimes[nth]);
+            let used = lifetimes.first().zip(lifetimes.last()).map(|(a, b)| (a.first, b.last)).or(uses[nth]);
             let storage = Tensor::root(&compiled.tensors, nth);
             let (bytes, shape) = (tensor.shape.bytes(), tensor.shape.dims.clone());
             let (dtype, origin) = (xla_name(tensor.shape.element), tensor.origin.clone().unwrap_or_default());
             let root = &compiled.tensors[storage];
             let (memory_space, in_workspace) = (root.space, root.in_workspace);
-            Held { storage, memory_space, in_workspace, bytes, shape, dtype, kind, number, used, origin }
+            Held { storage, memory_space, in_workspace, bytes, shape, dtype, kind, number, used, origin, lifetimes }
         })
         .collect();
     Plan { temporary_bytes: compiled.workspace, steps, tensors, loops }
+}
+
+/// Account for all external roots of a loop over its entire duration.
+/// Its internal slots live only in their turn. A fresh whole write can
+/// start a new lifetime after sharing or replay renames an allocation.
+fn occupants(compiled: &Compiled, steps: &[Said], loops: &[Looped]) -> Vec<Vec<Lifetime>> {
+    let mut lives = vec![Vec::<Lifetime>::new(); compiled.tensors.len()];
+    let entered: HashMap<_, _> = loops.iter().map(|l| (l.start, l)).collect();
+    let storage = |id| Tensor::root(&compiled.tensors, id);
+    for (at, step) in steps.iter().enumerate() {
+        let outer = entered.get(&at);
+        let last = outer.map_or(at, |l| l.end);
+        let producer = &steps[last];
+        let mut roots = HashMap::<usize, (bool, Option<usize>)>::new();
+        for &id in &step.reads { roots.entry(storage(id)).or_default().0 = true; }
+        for (i, &id) in producer.writes.iter().enumerate() {
+            let root = storage(id);
+            let (read, write) = roots.entry(root).or_default();
+            if id != root { *read = true; }
+            *write = Some(i);
+        }
+        for (root, (read, output)) in roots {
+            let versions = &mut lives[root];
+            // The parent summary already covered this access, including
+            // the structural marker at the end of the loop.
+            if versions.last().is_some_and(|v| v.last >= at) { continue; }
+            let stack = outer.is_some_and(|l| l.stacked.contains(&root));
+            let origin = output.and_then(|i| producer.definitions.iter().find(|(pos, _)| *pos == i))
+                .and_then(|(_, source)| compiled.program.origins.get(source));
+            let tensor = &compiled.tensors[root];
+            if versions.is_empty() || tensor.in_workspace && !read {
+                let initial = versions.is_empty().then_some(tensor.origin.as_ref()).flatten();
+                let origin = origin.or(initial).cloned().unwrap_or_default();
+                versions.push(Lifetime { storage: root, first: at, last, origin });
+            } else if let Some(current) = versions.last_mut() {
+                current.last = last;
+                if stack && let Some(origin) = origin { current.origin = origin.clone(); }
+            }
+        }
+    }
+    lives
 }
 
 /// Adds `steps` to `said` in the order they run, a loop's turn between its start and its end: each loop to `loops`, and
@@ -104,6 +168,12 @@ fn flatten(compiled: &Compiled, steps: &[Step], said: &mut Vec<Said>, loops: &mu
     let storage = |id| Tensor::root(&compiled.tensors, id);
     for step in steps {
         let (reads, writes) = (step.reads.clone(), step.writes.clone());
+        let mut write_names = vec![None; writes.len()];
+        for &(index, source) in &step.definitions {
+            if let Some(dest) = write_names.get_mut(index) {
+                *dest = compiled.program.origins.get(&source).and_then(|o| o.name.clone());
+            }
+        }
         let mut fills = Vec::new();
         let mut data_reads = reads.clone();
         let kind = match &step.action {
@@ -138,48 +208,63 @@ fn flatten(compiled: &Compiled, steps: &[Step], said: &mut Vec<Said>, loops: &mu
                 said.push(Said { kind: "loop_start", reads, ..Said::default() });
                 flatten(compiled, steps, said, loops, scratch);
                 let stacked = stacks.iter().map(|&(id, _)| storage(id)).collect();
-                loops.push(Looped { start, end: said.len(), stacked });
-                said.push(Said { kind: "loop_end", writes, ..Said::default() });
+                loops.push(Looped { start, end: said.len(), stacked, stack_lifetimes: Vec::new() });
+                said.push(Said { kind: "loop_end", writes, write_names, definitions: step.definitions.clone(), ..Said::default() });
                 continue;
             }
         };
-        said.push(Said { kind, reads, writes, data_reads, fills });
+        let data = |&id: &usize| compiled.tensors[id].shape.bytes() != 0;
+        data_reads.retain(data);
+        fills.retain(data);
+        said.push(Said { kind, reads, writes, write_names, data_reads, fills, definitions: step.definitions.clone() });
     }
 }
 
 /// `plan` as JSON, its steps and tensors by their numbers.
 pub(crate) fn json(plan: &Plan) -> String {
     let list = |items: Vec<String>| items.join(", ");
-    let steps = plan.steps.iter().map(|Said { kind, reads, writes, data_reads, fills }| {
+    let steps = plan.steps.iter().map(|Said { kind, reads, writes, data_reads, fills, write_names, .. }| {
+        let name = write_names.iter().flatten().next().map_or_else(|| "null".to_owned(), |name| quoted(name));
+        let names = list(write_names.iter().map(|n| n.as_deref().map_or_else(|| "null".to_owned(), quoted)).collect());
         format!("{{\"kind\": \"{kind}\", \"reads\": {reads:?}, \"writes\": {writes:?}, \
-                   \"data_reads\": {data_reads:?}, \"fills\": {fills:?}}}")
+                   \"data_reads\": {data_reads:?}, \"fills\": {fills:?}, \"name\": {name}, \"write_names\": [{names}]}}")
     });
+    let lifetimes = |all: &[Lifetime]| list(all.iter().map(|v| {
+        let Lifetime { storage, first, last, origin } = v;
+        format!("{{\"storage\": {storage}, \"first\": {first}, \"last\": {last}, {}}}", provenance(origin))
+    }).collect());
     let tensors = plan.tensors.iter().map(|held| {
-        let Held { storage, memory_space, in_workspace, bytes, shape, dtype, kind, number, used, origin } = held;
+        let Held { storage, memory_space, in_workspace, bytes, shape, dtype, kind, number, used, origin, lifetimes: spans } = held;
         let memory_space = memory_space.name();
-        let Origin { name, source, names } = origin;
         let (first, last) = (used.map(|(first, _)| first), used.map(|(_, last)| last));
-        let source = source.as_ref().map(|(file, line)| format!("{file}:{line}"));
         format!(
             "{{\"bytes\": {bytes}, \"shape\": {shape:?}, \"dtype\": \"{dtype}\", \"kind\": \"{kind}\", \"number\": {}, \
-             \"first\": {}, \"last\": {}, \"name\": {}, \"source\": {}, \"names\": [{}], \"storage\": {storage}, \
-             \"memory_space\": \"{memory_space}\", \"in_workspace\": {in_workspace}}}",
-            or_null(*number),
-            or_null(first),
-            or_null(last),
-            name.as_deref().map_or_else(|| "null".to_owned(), quoted),
-            source.as_deref().map_or_else(|| "null".to_owned(), quoted),
-            list(names.iter().map(|name| quoted(name)).collect()),
+             \"first\": {}, \"last\": {}, {}, \"storage\": {storage}, \"memory_space\": \"{memory_space}\", \
+             \"in_workspace\": {in_workspace}, \"lifetimes\": [{}]}}",
+            or_null(*number), or_null(first), or_null(last), provenance(origin), lifetimes(spans),
         )
     });
-    let loops = (plan.loops.iter())
-        .map(|Looped { start, end, stacked }| format!("{{\"start\": {start}, \"end\": {end}, \"stacked\": {stacked:?}}}"));
+    let loops = plan.loops.iter().map(|Looped { start, end, stacked, stack_lifetimes }| {
+        format!("{{\"start\": {start}, \"end\": {end}, \"stacked\": {stacked:?}, \"stack_lifetimes\": [{}]}}",
+            lifetimes(stack_lifetimes))
+    });
     format!(
         "{{\"format\": 1, \"temporary_bytes\": {}, \"steps\": [{}], \"tensors\": [{}], \"loops\": [{}]}}",
         plan.temporary_bytes,
         list(steps.collect()),
         list(tensors.collect()),
         list(loops.collect()),
+    )
+}
+
+fn provenance(origin: &Origin) -> String {
+    let Origin { name, source, names } = origin;
+    let source = source.as_ref().map(|(file, line)| format!("{file}:{line}"));
+    format!(
+        "\"name\": {}, \"source\": {}, \"names\": [{}]",
+        name.as_deref().map_or_else(|| "null".to_owned(), quoted),
+        source.as_deref().map_or_else(|| "null".to_owned(), quoted),
+        names.iter().map(|name| quoted(name)).collect::<Vec<_>>().join(", "),
     )
 }
 
