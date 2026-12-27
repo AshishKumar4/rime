@@ -27,9 +27,16 @@ pub struct NvidiaTargetFacts {
     /// (`family_runs_on`), as attention multiplies TF32 with `mma.sync` (`attention::products_facts`).
     pub family: NvidiaIsaFamily,
     pub max_smem_bytes: u32,
+    /// Total per-SM shared memory capacity in bytes (used with `reserved_smem_per_cta` for
+    /// multi-CTA SM occupancy limits, e.g. 228 KiB on H100/B200/B300, 100 KiB on A10/L4/RTX Pro).
+    pub smem_per_sm: u32,
+    /// Per-CTA driver-reserved shared memory bytes subtracted from `smem_per_sm / ctas_per_sm`.
+    pub reserved_smem_per_cta: u32,
     pub max_tmem_columns: u32,
     pub max_threads_per_block: u32,
     pub resident_threads: u32,
+    /// Architectural CTA slot limit per SM (e.g. 32 on A100/H100/B200/B300, 24 on L4/RTX Pro, 16 on A10).
+    pub resident_blocks: u32,
     /// Architectural per-thread register ceiling (`255` on every CUDA target).
     pub thread_registers: u32,
     /// Registers one CTA may hold in total.
@@ -148,13 +155,27 @@ impl NvidiaTargetFacts {
             .ok_or(IsaLegalityError::CatalogFactUnavailable)?
             .get();
         let is_blackwell_dc = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+        let max_smem_bytes = catalog_u32(spec.shared_budget())?;
+        let reserved_smem_per_cta = catalog_u32(mp.reserved_shared)?;
+        let smem_per_sm = match sku_of(sm)
+            .and_then(pinned_facts_for)
+            .and_then(|f| f.smem_per_sm)
+        {
+            Some(v) => catalog_u32(v)?,
+            None => max_smem_bytes
+                .checked_add(reserved_smem_per_cta)
+                .ok_or(IsaLegalityError::CatalogFactUnavailable)?,
+        };
         Ok(Self {
             target_sm: sm,
             family,
-            max_smem_bytes: catalog_u32(spec.shared_budget())?,
+            max_smem_bytes,
+            smem_per_sm,
+            reserved_smem_per_cta,
             max_tmem_columns: catalog_u32(arch.legality.tmem_columns.unwrap_or(0))?,
             max_threads_per_block: catalog_u32(mp.block_threads)?,
             resident_threads: catalog_u32(mp.resident_threads)?,
+            resident_blocks: catalog_u32(mp.resident_blocks)?,
             thread_registers: catalog_u32(mp.thread_registers)?,
             block_registers: catalog_u32(mp.block_registers)?,
             multiprocessors,
@@ -760,17 +781,26 @@ pub(crate) fn kani_any_nvidia_target_and_facts() -> (TargetSm, MmaDType, crate::
     );
     let is_blackwell_dc = matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a);
     let family = isa_family_for(target_sm).unwrap();
+    let max_smem_bytes = match target_sm {
+        TargetSm::Sm80 => 163 * 1024,
+        TargetSm::Sm86 | TargetSm::Sm89 | TargetSm::Sm120a | TargetSm::Sm121a => 99 * 1024,
+        _ => 227 * 1024,
+    };
+    let reserved_smem_per_cta = 1024;
     let facts = NvidiaTargetFacts {
         target_sm,
         family,
-        max_smem_bytes: match target_sm {
-            TargetSm::Sm80 => 163 * 1024,
-            TargetSm::Sm86 | TargetSm::Sm89 | TargetSm::Sm120a | TargetSm::Sm121a => 99 * 1024,
-            _ => 227 * 1024,
-        },
+        max_smem_bytes,
+        smem_per_sm: max_smem_bytes + reserved_smem_per_cta,
+        reserved_smem_per_cta,
         max_tmem_columns: if is_blackwell_dc { 512 } else { 0 },
         max_threads_per_block: 1024,
         resident_threads: 2048,
+        resident_blocks: match target_sm {
+            TargetSm::Sm86 => 16,
+            TargetSm::Sm89 | TargetSm::Sm120a | TargetSm::Sm121a => 24,
+            _ => 32,
+        },
         thread_registers: 255,
         block_registers: 65536,
         multiprocessors: 148,
@@ -845,9 +875,12 @@ mod kani_proofs {
                 _ => NvidiaIsaFamily::BlackwellConsumerMmaTma,
             },
             max_smem_bytes: kani::any(),
+            smem_per_sm: kani::any(),
+            reserved_smem_per_cta: kani::any(),
             max_tmem_columns: kani::any(),
             max_threads_per_block: kani::any(),
             resident_threads: kani::any(),
+            resident_blocks: kani::any(),
             thread_registers: kani::any(),
             block_registers: kani::any(),
             multiprocessors: kani::any(),

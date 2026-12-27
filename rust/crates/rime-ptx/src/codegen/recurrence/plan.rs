@@ -14,8 +14,6 @@ use crate::codegen::legalize::{
 };
 use crate::codegen::recurrence::{DecayKind, RecurrenceStage};
 
-/// Maximum recurrence chunk size (`C <= 128`).
-pub const MAX_RECURRENCE_CHUNK: u32 = 128;
 /// Maximum CUDA grid extent along `x` (`2^31 - 1`).
 pub const CUDA_MAX_GRID_X: u32 = 2_147_483_647;
 /// Maximum CUDA grid extent along `y` or `z` (`2^16 - 1`).
