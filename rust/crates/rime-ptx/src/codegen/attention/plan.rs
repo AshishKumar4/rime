@@ -2559,6 +2559,7 @@ fn plan_attention_prefill(
     check_prefill_caps(req, is_bwd)?;
     let (stages, block_q, block_kv, res) = pick_prefill(req, facts, is_bwd)?;
     let swizzle = derive_gemm_swizzle(facts.family, req.dtype, req.head_dim);
+    let uses_tensor_core = !delta_of_output(is_bwd, req.makes) || req.accurate;
     Ok(AttentionLaunchPlan {
         family: facts.family,
         block_q,
@@ -2568,7 +2569,7 @@ fn plan_attention_prefill(
         gqa_ratio,
         gqa_packed_q: false,
         gqa_group_tile: 1,
-        uses_tensor_core: true,
+        uses_tensor_core,
         stages,
         cluster_ctas: 1,
         uses_cta_group_2: false,
