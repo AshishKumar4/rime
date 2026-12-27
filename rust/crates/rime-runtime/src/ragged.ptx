@@ -305,6 +305,52 @@ NEXT:
     setp.eq.u32 %p, %cancel, 0;
     @%p ret;
 SKIP:
+    // A skipped sender may publish its exit only after every peer
+    // can see its own stop word. Otherwise a receiver could observe
+    // all exits and still consume an undelivered decision word.
+    ld.acquire.sys.global.u32 %cancel, [%stop];
+    setp.lt.u32 %p, %cancel, 2;
+    @%p bra SKIP;
     st.global.u32 [%count+8], %cancel;
+    ret;
+}
+
+// One integer per rank is gathered in rank order. Xoring the sign
+// bit maps signed order to unsigned order. Cancellation can skip a send:
+// never inspect a partially delivered inbox in that case.
+.visible .entry rime_word_maximum(
+    .param .u64 destination,
+    .param .u64 inbox,
+    .param .u32 ranks,
+    .param .u32 flip,
+    .param .u64 stop
+)
+{
+    .reg .pred %p;
+    .reg .b32 %value, %word, %remaining, %flip;
+    .reg .b64 %at, %out;
+
+    ld.param.u64 %out, [destination];
+    cvta.to.global.u64 %out, %out;
+    mov.u32 %value, 0;
+    ld.param.u64 %at, [stop];
+    ld.acquire.sys.global.u32 %word, [%at];
+    setp.ne.u32 %p, %word, 0;
+    @%p bra FINISH;
+    ld.param.u64 %at, [inbox];
+    cvta.to.global.u64 %at, %at;
+    ld.param.u32 %remaining, [ranks];
+    ld.param.u32 %flip, [flip];
+REDUCE:
+    ld.global.u32 %word, [%at];
+    xor.b32 %word, %word, %flip;
+    max.u32 %value, %value, %word;
+    add.u64 %at, %at, 4;
+    sub.u32 %remaining, %remaining, 1;
+    setp.ne.u32 %p, %remaining, 0;
+    @%p bra REDUCE;
+    xor.b32 %value, %value, %flip;
+FINISH:
+    st.global.u32 [%out], %value;
     ret;
 }

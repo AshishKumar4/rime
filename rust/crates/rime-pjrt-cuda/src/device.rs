@@ -1,8 +1,8 @@
 //! CUDA devices as what a PJRT client runs programs on.
 //!
-//! All programs of a device go on one stream, in the order they are started, so each finds what earlier ones wrote
-//! without waiting for it here. So does what the host writes. A thread of the device's own waits for each to end and
-//! says so ([`Ends`]). Memory is read on a second stream, which waits for nothing but what it reads.
+//! Work is ordered on each device's primary stream. Programs release the queue around
+//! callbacks, which can run other programs on the same devices. A thread of the device's
+//! own waits for each to end and says so ([`Ends`]).
 
 use std::any::Any;
 use std::cell::Cell;
@@ -19,7 +19,7 @@ use rime_pjrt::program::{Binary, Shape, Space};
 use rime_pjrt::{Backend, Element, Error};
 use rime_runtime::cuda_core::{Context, DeviceAllocation, DriverError, RawDeviceBuffer, sys};
 use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, Host, RuntimeError, Scalar, Step, Stream, Tensor};
-use rime_runtime::{Cancellation, Collective, Communicator, CommunicatorId, Index, Kernel as LoadedKernel, Ragged, Reduction, Value};
+use rime_runtime::{Cancellation, Collective, Communicator, CommunicatorId, Index, Kernel as LoadedKernel, Ragged, Reduction, Rendezvous, Value};
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
 /// The PTX that every driver takes which `rime-runtime` runs on, those of CUDA 13.
@@ -44,9 +44,15 @@ fn failed(why: RuntimeError) -> Error {
 pub(crate) struct Cuda {
     target: Target,
     devices: Vec<Arc<Device>>,
-    /// Held while a program is started on several devices. They wait for each other, so all have to start their programs
-    /// in one order.
-    order: Arc<Mutex<Vec<Launcher>>>,
+    order: Arc<Order>,
+}
+
+#[derive(Default)]
+struct Order {
+    /// Collectives must start on every rank in one order.
+    ranks: Arc<Mutex<Vec<Launcher>>>,
+    /// A cross-device copy links queues only between complete batches.
+    primary: Arc<Mutex<()>>,
 }
 
 struct Device {
@@ -341,6 +347,10 @@ impl Backend for Cuda {
             return Ok((self.allocate(device, space, 0)?, after.clone()));
         };
         if !Arc::ptr_eq(&from.device, target) {
+            // A cross-stream wait between two ranks of one collective
+            // could put its missing participant behind the wait. Order
+            // both endpoints with whole multi-rank submissions first.
+            let _order = lock(&self.order.primary);
             // Acquire streams in device order even on simultaneous opposite copies.
             let (mut source, mut dest) = if from.device.gpu.context().cu_device() < target.gpu.context().cu_device() {
                 (lock(&from.device.work), lock(&target.work))
@@ -366,8 +376,16 @@ impl Backend for Cuda {
 
     fn load(&self, compiled: Arc<Compiled>, devices: &[i64]) -> Result<Arc<dyn Loaded>, Error> {
         let devices = devices.iter().map(|device| self.device(*device).cloned()).collect::<Result<_, _>>()?;
-        let parts = Room::run(devices, |peer, device| Part::load(&compiled, device, &peer))?;
-        Ok(Arc::new(CudaProgram::new(parts, Arc::clone(&self.order))?))
+        let program = CudaProgram::load(&compiled, devices, self.order.clone())?;
+        if program.hosted {
+            let code_bytes = program.code_bytes();
+            let devices = program.parts.iter().map(|part| part.device.clone()).collect();
+            Ok(Arc::new(Interactive {
+                compiled, devices, order: self.order.clone(), code_bytes, idle: Mutex::new(vec![program]),
+            }))
+        } else {
+            Ok(Arc::new(program))
+        }
     }
 }
 
@@ -478,15 +496,45 @@ impl Memory for CudaMemory {
     }
 }
 
+/// Each active invocation owns the mutable graph, staging buffer,
+/// workspace and rank workers it can reenter. Reuse an idle invocation
+/// without holding the pool lock while compiling, replaying or calling out.
+struct Interactive {
+    compiled: Arc<Compiled>,
+    devices: Vec<Arc<Device>>,
+    order: Arc<Order>,
+    code_bytes: usize,
+    idle: Mutex<Vec<CudaProgram>>,
+}
+
+impl Loaded for Interactive {
+    fn run(&self, runs: Vec<Run>) -> Result<Vec<Event>, Error> {
+        let available = lock(&self.idle).pop();
+        let program = match available {
+            Some(program) => program,
+            None => CudaProgram::load(&self.compiled, self.devices.clone(), self.order.clone())?,
+        };
+        let result = program.run(runs);
+        if result.is_ok() {
+            lock(&self.idle).push(program);
+        }
+        result
+    }
+
+    fn code_bytes(&self) -> usize { self.code_bytes }
+}
+
 struct CudaProgram {
     parts: Arc<[Part]>,
-    order: Arc<Mutex<Vec<Launcher>>>,
-    concurrent: bool,
+    order: Arc<Order>,
+    workers: Option<Arc<Mutex<Vec<Launcher>>>>,
+    hosted: bool,
 }
 
 /// What one device does of a program, as one CUDA graph whose arguments and results are named each time it runs.
 struct Part {
     device: Arc<Device>,
+    hosted: bool,
     /// `None` where there is nothing to do.
     graph: Option<Mutex<Graph>>,
     /// Available without locking the graph being submitted.
@@ -496,15 +544,6 @@ struct Part {
     /// For each argument of the graph, the argument or result of the program that it is.
     given: Vec<Given>,
     code_bytes: usize,
-}
-
-/// Whether `steps` send to the host or receive from there, in loops too.
-fn transfers_in(steps: &[Operation]) -> bool {
-    steps.iter().any(|step| match &step.action {
-        Action::Transfer { .. } => true,
-        Action::Loop { steps, .. } => transfers_in(steps),
-        _ => false,
-    })
 }
 
 /// A run's transfers, as the runtime calls its host.
@@ -599,7 +638,7 @@ impl Part {
             let all = peer.gather(&all, mine.to_vec()).map_err(std::io::Error::other)?;
             Ok(all.iter().map(|given| given.to_vec()).collect())
         };
-        let transfers = transfers_in(&compiled.steps);
+        let transfers = step.has_transfers();
         let writes = compiled.steps.iter().any(|step| step.writes.iter().any(|tensor| bytes(*tensor) > 0));
         let graph = if writes || transfers {
             Some(Mutex::new(device.gpu.compile_among(&mut stream, step, exchange).map_err(failed)?))
@@ -609,7 +648,7 @@ impl Part {
         // Its constants and workspace are then there for the other stream.
         stream.synchronize().map_err(failed)?;
         let cancel = graph.as_ref().and_then(|graph| lock(graph).cancellation());
-        Ok(Self { device, graph, cancel, joined: joined.into_values().collect(), given, code_bytes })
+        Ok(Self { device, hosted: transfers, graph, cancel, joined: joined.into_values().collect(), given, code_bytes })
     }
 }
 
@@ -747,17 +786,21 @@ impl Writer<'_> {
                 }
                 Action::Zero => writes.iter().try_for_each(|to| step.zero(*to))?,
                 Action::Launch(kernel) => self.launch(step, kernel, operation, values)?,
-                Action::Peer(what, _) => {
-                    let kind = match what.kind {
-                        Kind::AllGather { .. } => Collective::AllGather,
-                        Kind::AllToAll { .. } => Collective::AllToAll,
-                        _ => return Err(RuntimeError::Collective("a direct distribution must gather or transpose".into())),
+                Action::Peer(what, shapes) => {
+                    let Some(among) = self.joined.get(what.group(self.own)) else {
+                        for (from, to) in reads.into_iter().zip(writes) { step.copy(from, to)?; }
+                        continue;
                     };
-                    let pairs = reads.into_iter().zip(writes);
-                    if let Some(among) = self.joined.get(what.group(self.own)) {
-                        step.distribute(among, kind, pairs)?;
-                    } else {
-                        for (from, to) in pairs { step.copy(from, to)?; }
+                    match what.kind {
+                        Kind::AllGather { .. } => step.distribute(among, Collective::AllGather, reads.into_iter().zip(writes))?,
+                        Kind::AllToAll { .. } => step.distribute(among, Collective::AllToAll, reads.into_iter().zip(writes))?,
+                        Kind::AllReduce(Binary::Maximum) => {
+                            let ty = dtype(shapes[0].element)?;
+                            let from = step.view(reads[0], ty, &[1])?;
+                            let to = step.view(writes[0], ty, &[1])?;
+                            step.word_maximum(among, from, to)?;
+                        }
+                        _ => return Err(RuntimeError::Collective(format!("no direct route for {:?}", what.kind))),
                     }
                 }
                 Action::Exchange(what, shapes) if what.kind == Kind::RaggedAllToAll => {
@@ -1004,15 +1047,26 @@ impl Part {
     }
 
     /// Mark completion on the same stream before releasing its submission lock.
-    fn start(&self, arguments: &[&Tensor], run: &Run) -> Result<Event, Error> {
-        let mut stream = lock(&self.device.work);
+    fn start(&self, arguments: &[&Tensor], run: &Run, ranks: Option<(&Rendezvous, usize)>) -> Result<Event, Error> {
         if let Some(graph) = &self.graph {
             let through = run.transfers.as_deref().map(|transfers| Through { transfers, failure: Cell::default() });
             let host = through.as_ref().map(|through| through as &dyn Host);
-            stream.replay_with(&mut lock(graph), arguments, host)
-                .map_err(|why| through.and_then(|host| host.failure.take()).unwrap_or_else(|| failed(why)))?;
+            let mut graph = lock(graph);
+            let error = |why| through.as_ref().and_then(|host| host.failure.take()).unwrap_or_else(|| failed(why));
+            let mut stream = if self.hosted {
+                #[allow(unsafe_code)]
+                // SAFETY: the invocation has its own graph and workspace.
+                // PJRT leases or takes ownership of every input
+                // before launch. Only this invocation has the outputs.
+                unsafe { Stream::replay_hosted(&self.device.work, &mut graph, arguments, host, ranks) }.map_err(error)?
+            } else {
+                let mut stream = lock(&self.device.work);
+                stream.replay_with(&mut graph, arguments, host).map_err(error)?;
+                stream
+            };
+            return self.device.end_of(&mut stream, &run.after, self.cancel.clone());
         }
-        self.device.end_of(&mut stream, &run.after, self.cancel.clone())
+        self.device.end_of(&mut lock(&self.device.work), &run.after, self.cancel.clone())
     }
 }
 
@@ -1039,6 +1093,7 @@ struct Batch {
     parts: Arc<[Part]>,
     ready: Mutex<(usize, Option<Error>)>,
     changed: Condvar,
+    ranks: Option<Rendezvous>,
 }
 
 impl Batch {
@@ -1053,11 +1108,9 @@ impl Batch {
             ready = self.changed.wait_while(ready, |(left, why)| *left > 0 && why.is_none())
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        if let Some(why) = &ready.1 {
-            return Err(why.clone());
-        }
+        if let Some(why) = &ready.1 { return Err(why.clone()); }
         drop(ready);
-        part.start(&arguments, run)
+        part.start(&arguments, run, self.ranks.as_ref().map(|ranks| (ranks, rank)))
     }
 
     fn fail(&self, why: Error) {
@@ -1071,12 +1124,13 @@ impl Batch {
         self.changed.notify_all();
         if started {
             abort(&self.parts);
+            if let Some(ranks) = &self.ranks { ranks.stop(); }
         }
     }
 }
 
-/// One worker per rank for the whole client, shared by all hosted programs.
-/// The client's submission lock pairs each request with its reply. A worker
+/// Each active team has one worker per rank. The team lock pairs
+/// each request with its reply. A worker
 /// never holds that lock or needs another worker to report a failed start.
 struct Launcher {
     send: Sender<(Arc<Batch>, Run)>,
@@ -1108,22 +1162,41 @@ impl Launcher {
 }
 
 impl CudaProgram {
-    fn new(parts: Vec<Part>, order: Arc<Mutex<Vec<Launcher>>>) -> Result<Self, Error> {
+    fn load(compiled: &Compiled, devices: Vec<Arc<Device>>, order: Arc<Order>) -> Result<Self, Error> {
+        let parts = Room::run(devices, |peer, device| Part::load(compiled, device, &peer))?;
+        Self::new(parts, order)
+    }
+
+    fn new(mut parts: Vec<Part>, order: Arc<Order>) -> Result<Self, Error> {
+        let hosted = parts.iter().any(|p| p.hosted);
+        if hosted && parts.len() > 1 {
+            let mut graphs: Vec<_> = parts.iter_mut().filter_map(|p| p.graph.as_mut())
+                .map(|g| g.get_mut().unwrap_or_else(PoisonError::into_inner)).collect();
+            Graph::coordinate(&mut graphs).map_err(failed)?;
+        }
         let concurrent = parts.len() > 1 && parts.iter().filter_map(|part| part.graph.as_ref())
             .any(|graph| lock(graph).waits_for_host());
-        if concurrent {
-            let mut workers = lock(&order);
+        let workers = if concurrent {
+            // A nested mesh must never wait for its own caller's workers.
+            let team = if hosted { Arc::default() } else { order.ranks.clone() };
+            let mut workers = lock(&team);
             for rank in workers.len()..parts.len() {
                 workers.push(Launcher::new(rank)?);
             }
-        }
-        Ok(Self { parts: parts.into(), order, concurrent })
+            drop(workers);
+            Some(team)
+        } else { None };
+        Ok(Self { parts: parts.into(), order, workers, hosted })
     }
 
     fn together(&self, workers: &[Launcher], runs: Vec<Run>) -> Result<Vec<Event>, Error> {
         let batch = Arc::new(Batch {
             parts: Arc::clone(&self.parts),
             ready: Mutex::new((runs.len(), None)),
+            ranks: self.hosted.then(|| Rendezvous::new(
+                self.order.primary.clone(), self.parts.iter().map(|p| p.device.work.clone()).collect(),
+                { let parts = self.parts.clone(); move || abort(&parts) },
+            )),
             changed: Condvar::new(),
         });
         let mut sent = 0;
@@ -1159,16 +1232,18 @@ impl Loaded for CudaProgram {
         // Only peers need a preflight before any stream starts. A single replay binds once under
         // its stream lock, so another caller cannot move its arguments between binding and launch.
         if let ([part], [run]) = (&self.parts[..], &runs[..]) {
-            return Ok(vec![part.start(&part.arguments(run)?, run)?]);
+            return Ok(vec![part.start(&part.arguments(run)?, run, None)?]);
         }
-        let workers = lock(&self.order);
-        if self.concurrent {
-            return self.together(&workers, runs);
+        // Transfer programs take the same order at the communicating
+        // pieces alone. No callback needs to wait for its caller.
+        let _order = (!self.hosted).then(|| lock(&self.order.primary));
+        if let Some(workers) = &self.workers {
+            return self.together(&lock(workers), runs);
         }
         // A device that starts waits for those that do not, so none does before all can.
         let ready = self.parts.iter().zip(&runs).map(|(part, run)| Ok((part, part.ready(run)?, run)));
         let ready = ready.collect::<Result<Vec<_>, Error>>()?;
-        let started = ready.into_iter().map(|(part, arguments, run)| part.start(&arguments, run))
+        let started = ready.into_iter().map(|(part, arguments, run)| part.start(&arguments, run, None))
             .collect::<Result<_, _>>();
         started.map_err(|why| {
             abort(&self.parts);
@@ -1195,8 +1270,8 @@ mod tests {
     #[test]
     #[ignore = "uses two devices and the stand-in NCCL's host capture"]
     fn host_controlled_collective_ranks_start_together() {
-        let cuda = Cuda::open().unwrap();
-        for fail in [false, true, false] {
+        let cuda = Arc::new(Cuda::open().unwrap());
+        for (fail, preview) in [(false, false), (true, false), (false, true)] {
             let id = CommunicatorId::new().unwrap();
             let devices = cuda.devices[..2].to_vec();
             let built = Room::run(devices, |peer, device| {
@@ -1212,7 +1287,7 @@ mod tests {
                 let max = Collective::AllReduce(Reduction::Max);
                 step.collective(&world, max, &[(more, flag)]).map_err(failed)?;
                 step.repeat_while(flag, |step| {
-                    if fail && own == 1 {
+                    if preview || fail {
                         // Rank zero may already be waiting for the next
                         // collective when this callback fails.
                         step.transfer(7, None, true)?;
@@ -1228,7 +1303,8 @@ mod tests {
                 let graph = gpu.compile_among(&mut stream, step, exchange).map_err(failed)?;
                 stream.synchronize().map_err(failed)?;
                 let part = Part {
-                    device, cancel: graph.cancellation(), graph: Some(Mutex::new(graph)), joined: vec![world],
+                    device, hosted: preview || fail,
+                    cancel: graph.cancellation(), graph: Some(Mutex::new(graph)), joined: vec![world],
                     given: Vec::new(), code_bytes: 0,
                 };
                 Ok((part, total))
@@ -1248,11 +1324,12 @@ mod tests {
             if fail {
                 let pending = Event::default();
                 let mut first = runs();
-                first[1].transfers = Some(Arc::new(Recorder { sent: Mutex::default() }));
+                for run in &mut first { run.transfers = Some(Arc::new(Recorder { sent: Mutex::default() })); }
                 first.iter_mut().for_each(|run| run.after.push(pending.clone()));
                 let earlier = program.run(first).unwrap();
                 let mut given = runs();
                 let failed = Arc::new(FailSend::default());
+                given[0].transfers = Some(Arc::new(Recorder { sent: Mutex::default() }));
                 given[1].transfers = Some(failed.clone());
                 assert_eq!(program.run(given).err().unwrap().code, rime_pjrt::Code::InvalidArgument);
                 pending.set(Ok(()));
@@ -1266,7 +1343,13 @@ mod tests {
                 }
             } else {
                 for _ in 0..2 {
-                    for end in program.run(runs()).unwrap() {
+                    let mut given = runs();
+                    if preview {
+                        for (rank, run) in given.iter_mut().enumerate() {
+                            run.transfers = Some(Arc::new(Preview { cuda: cuda.clone(), rank: rank as i64 }));
+                        }
+                    }
+                    for end in program.run(given).unwrap() {
                         end.wait().unwrap();
                     }
                 }
@@ -1281,6 +1364,33 @@ mod tests {
     #[derive(Default)]
     struct FailSend {
         channel: Mutex<Option<i64>>,
+    }
+
+    /// A callback may upload to the calling rank and synchronously use
+    /// the result on another GPU, over a link or through staging.
+    struct Preview {
+        cuda: Arc<Cuda>,
+        rank: i64,
+    }
+
+    impl Transfers for Preview {
+        fn send(&self, channel: i64, _: &[u8]) -> Result<(), Error> {
+            let memory = self.cuda.allocate(self.rank, Space::Device, 4)?;
+            let bytes = [self.rank as u8, channel as u8, 1, 2];
+            let ready = memory.write(&bytes)?;
+            for target in [1 - self.rank, 2] {
+                let (on_peer, copied) = self.cuda.duplicate(&memory, (target, Space::Device), &ready)?;
+                copied.wait()?;
+                let mut got = [0; 4];
+                on_peer.read(0, &mut got)?;
+                assert_eq!(got, bytes);
+            }
+            Ok(())
+        }
+
+        fn receive(&self, _: i64, _: &mut [u8]) -> Result<(), Error> {
+            unreachable!()
+        }
     }
 
     impl Transfers for FailSend {
@@ -1426,6 +1536,20 @@ mod tests {
                 let run = &run;
                 scope.spawn(move || (0..5).for_each(|turn| run(program, 100 * nth + turn)));
             }
+            // Interleave peer and staged copies with the all-reduces.
+            scope.spawn(|| {
+                for turn in 0..10 {
+                    let bytes = [turn; 8];
+                    let shape = Shape { element: Element::S32, dims: vec![2] };
+                    let source = client.buffer(0, Space::Device, shape, &bytes).unwrap();
+                    for device in [1, 2] {
+                        let copy = source.copy_to(device, Space::Device).unwrap();
+                        let mut got = [0; 8];
+                        copy.read(0, &mut got).unwrap();
+                        assert_eq!(got, bytes);
+                    }
+                }
+            });
         });
     }
 
@@ -1975,6 +2099,83 @@ mod tests {
         results[0].read(0, &mut got).expect("its bytes");
         assert_eq!(got, [20, 21, 22, 23]);
         assert_eq!(*lock(&host.sent), [(1, vec![1, 2, 3, 4])]);
+    }
+
+    /// Rank zero can reach an outer sum before rank one requests a
+    /// preview that runs this same executable across both GPUs.
+    #[test]
+    #[ignore = "uses two devices and the stand-in NCCL"]
+    fn a_mesh_callback_reenters_its_own_executable() {
+        let module = r#""builtin.module"() ({
+          "sdy.mesh"() <{mesh = #sdy.mesh<["d"=2]>, sym_name = "mesh"}> : () -> ()
+          "func.func"() <{sym_name = "main", function_type = (tensor<2xi32>) -> tensor<1xi32>}> ({
+            ^bb0(%x: tensor<2xi32>):
+            %r = "sdy.manual_computation"(%x) <{
+              in_shardings = #sdy.sharding_per_value<[<@mesh, [{"d"}]>]>, manual_axes = #sdy<manual_axes{"d"}>,
+              out_shardings = #sdy.sharding_per_value<[<@mesh, [{}]>]>}> ({
+              ^bb0(%a: tensor<1xi32>):
+              %t = "stablehlo.create_token"() : () -> !stablehlo.token
+              %u = "stablehlo.send"(%a, %t) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 2>,
+                is_host_transfer = true}> : (tensor<1xi32>, !stablehlo.token) -> !stablehlo.token
+              %y:2 = "stablehlo.recv"(%u) <{channel_handle = #stablehlo.channel_handle<handle = 2, type = 3>,
+                is_host_transfer = true}> : (!stablehlo.token) -> (tensor<1xi32>, !stablehlo.token)
+              %sum = "stablehlo.all_reduce"(%y#0) <{channel_handle = #stablehlo.channel_handle<handle = 3, type = 1>,
+                use_global_device_ids, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>}> ({
+                ^bb0(%p: tensor<i32>, %q: tensor<i32>):
+                %s = "stablehlo.add"(%p, %q) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+                "stablehlo.return"(%s) : (tensor<i32>) -> ()
+              }) : (tensor<1xi32>) -> tensor<1xi32>
+              "sdy.return"(%sum) : (tensor<1xi32>) -> ()
+            }) : (tensor<2xi32>) -> tensor<1xi32>
+            "func.return"(%r) : (tensor<1xi32>) -> ()
+          }) : () -> ()
+        }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+        struct Nested {
+            client: Arc<Client>,
+            program: Arc<rime_pjrt::client::Executable>,
+            word: Mutex<i32>,
+        }
+
+        impl Nested {
+            fn sum(&self, inputs: [i32; 2]) -> Result<i32, Error> {
+                let shape = Shape { element: Element::S32, dims: vec![1] };
+                let first = self.client.buffer(0, Space::Device, shape.clone(), &inputs[0].to_le_bytes())?;
+                let last = self.client.buffer(1, Space::Device, shape, &inputs[1].to_le_bytes())?;
+                let callbacks: [Arc<dyn Transfers>; 2] = [(); 2].map(|()| Arc::new(Self {
+                    client: self.client.clone(), program: self.program.clone(), word: Mutex::default(),
+                }) as Arc<dyn Transfers>);
+                let outputs = self.program.execute(&[&first, &last], &[], &callbacks)?;
+                let mut total = None;
+                for (result, end) in outputs {
+                    end.wait()?;
+                    let mut bytes = [0; 4];
+                    result[0].read(0, &mut bytes)?;
+                    let value = i32::from_le_bytes(bytes);
+                    assert_eq!(*total.get_or_insert(value), value);
+                }
+                Ok(total.unwrap())
+            }
+        }
+
+        impl Transfers for Nested {
+            fn send(&self, _: i64, bytes: &[u8]) -> Result<(), Error> {
+                let value = i32::from_le_bytes(bytes.try_into().unwrap());
+                *lock(&self.word) = if value < 0 { self.sum([-value, 3])? } else { value };
+                Ok(())
+            }
+
+            fn receive(&self, _: i64, into: &mut [u8]) -> Result<(), Error> {
+                into.copy_from_slice(&lock(&self.word).to_le_bytes());
+                Ok(())
+            }
+        }
+
+        let client = Arc::new(Client::new(Box::new(Cuda::open().unwrap())));
+        let options = [0x1a, 7, 0x28, 2, 0x60, 1, 0x90, 1, 1];
+        let program = Arc::new(client.compile(module.as_bytes(), &options).unwrap());
+        let preview = Nested { client, program, word: Mutex::default() };
+        assert_eq!(preview.sum([5, -7]).unwrap(), 15);
+        assert_eq!(preview.sum([-2, 8]).unwrap(), 13);
     }
 
     /// Whoever is called when one program ends may wait for the next.
