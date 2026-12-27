@@ -321,6 +321,7 @@ pub struct NvgpuLeanFacts {
     pub tensor_fma_per_cycle_tf32: Option<i64>,
     pub tensor_fma_per_cycle_8: Option<i64>,
     pub tensor_fma_per_cycle_4: Option<i64>,
+    pub tensor_fma_per_cycle_4_k96: Option<i64>,
     pub tensor_fma_per_cycle_f64: Option<i64>,
     pub tma_issue_bytes_per_sec: Option<f64>,
     pub max_cluster_ctas: Option<i64>,
@@ -344,14 +345,15 @@ impl NvgpuLeanFacts {
     /// Dense multiply-adds per SM per clock, by the instruction used.
     /// The exported FP4 fact is for `tcgen05` with K64. SM120 uses the
     /// consumer `mma.sync` path with twice the FP8 operations per issue.
-    /// B300 K96 issues three halves the K64 work per instruction.
+    /// B300 K96 reads the published `tensor.fmaPerCycle4K96` fact directly.
     pub(crate) fn packed_rates(&self) -> (Option<i64>, Option<i64>) {
         let arch = self.target_isa.as_deref().and_then(crate::catalog::capability);
         let ordinary = match arch {
             Some((12, 0 | 1)) => self.tensor_fma_per_cycle_8.map(|v| v * 2),
             _ => self.tensor_fma_per_cycle_4,
-        }.filter(|&v| v > 0);
-        let deep = ordinary.filter(|_| arch == Some((10, 3))).map(|v| v * 3 / 2);
+        }
+        .filter(|&v| v > 0);
+        let deep = self.tensor_fma_per_cycle_4_k96.filter(|&v| v > 0);
         (ordinary, deep)
     }
 
@@ -535,6 +537,7 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
     let mut tensor_fma_per_cycle_tf32: Option<i64> = None;
     let mut tensor_fma_per_cycle_8: Option<i64> = None;
     let mut tensor_fma_per_cycle_4: Option<i64> = None;
+    let mut tensor_fma_per_cycle_4_k96: Option<i64> = None;
     let mut tensor_fma_per_cycle_f64: Option<i64> = None;
     let mut tma_issue_bytes_per_sec: Option<f64> = None;
     let mut max_cluster_ctas: Option<i64> = None;
@@ -627,6 +630,7 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
                 "tensor.fmaPerCycleTF32" => tensor_fma_per_cycle_tf32 = number.map(|v| v as i64),
                 "tensor.fmaPerCycle8" => tensor_fma_per_cycle_8 = number.map(|v| v as i64),
                 "tensor.fmaPerCycle4" => tensor_fma_per_cycle_4 = number.map(|v| v as i64),
+                "tensor.fmaPerCycle4K96" => tensor_fma_per_cycle_4_k96 = number.map(|v| v as i64),
                 "tensor.fmaPerCycleF64" => tensor_fma_per_cycle_f64 = number.map(|v| v as i64),
                 "tma.issueBytesPerSec" => tma_issue_bytes_per_sec = number,
                 "maxClusterCtas" => max_cluster_ctas = number.map(|v| v as i64),
@@ -695,6 +699,7 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
         tensor_fma_per_cycle_tf32,
         tensor_fma_per_cycle_8,
         tensor_fma_per_cycle_4,
+        tensor_fma_per_cycle_4_k96,
         tensor_fma_per_cycle_f64,
         tma_issue_bytes_per_sec,
         max_cluster_ctas,

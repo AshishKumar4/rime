@@ -5057,8 +5057,8 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Next::Advance)
             }
-            PtxInst::CpAsync { dst, src, src_bytes } => {
-                self.copy_async((c, w), pc, mask, (dst, src, src_bytes.as_ref()))?;
+            PtxInst::CpAsync { dst, src, bytes, src_bytes } => {
+                self.copy_async((c, w), pc, mask, (dst, src, *bytes, src_bytes.as_ref()))?;
                 Ok(Next::Advance)
             }
             PtxInst::CpAsyncCommit => {
@@ -6284,31 +6284,31 @@ impl<'a> Machine<'a> {
 
     // --- asynchronous engines -----------------------------------------------------------------
 
-    /// `cp.async` of 16 bytes by each lane of `mask`.
+    /// `cp.async` of `cp_bytes` (4, 8, or 16) bytes by each lane of `mask`.
     fn copy_async(
         &mut self,
         (c, w): (usize, usize),
         pc: usize,
         mask: u32,
-        (dst, src, src_bytes): (&Addr<u32>, &Addr<u32>, Option<&Operand<u32>>),
+        (dst, src, cp_bytes, src_bytes): (&Addr<u32>, &Addr<u32>, u32, Option<&Operand<u32>>),
     ) -> Step<()> {
         let warp = self.warp_comp(c, w) as usize;
         let size = match src_bytes {
             Some(size) => self.ctas[c].warps[w].regs.same(reg_of(size), mask),
-            None => Some(Val::known(16)),
+            None => Some(Val::known(u64::from(cp_bytes))),
         };
-        let size = size.filter(|size| size.is_known() && size.bits > 0).map(|size| (16, size.bits as u32));
+        let size = size.filter(|size| size.is_known() && size.bits > 0).map(|size| (cp_bytes, size.bits as u32));
         let reach = size
             .and_then(|size| self.reach((c, w), mask, src, size))
             .filter(|reach| self.unzeroed[reach.buffer].is_none());
         if let Some(tally) = self.tally.as_deref_mut() {
-            tally.shared(16 * u64::from(mask.count_ones()));
+            tally.shared(u64::from(cp_bytes) * u64::from(mask.count_ones()));
         }
         if let (Some(reach), Some(size)) = (&reach, size) {
             if let Some(tally) = self.tally.as_deref_mut() {
                 tally.requests(mask, &reach.at, size.1.into(), Global::Copy);
             }
-            self.note_move(reach.buffer, 16);
+            self.note_move(reach.buffer, cp_bytes);
             if self.launch.buffers[reach.buffer].is_scratch {
                 self.note_scratch_reach(reach.buffer, mask, &reach.at, size.1, ScratchUse::Read);
             }
@@ -6322,30 +6322,30 @@ impl<'a> Machine<'a> {
             let place = (c, w, lane);
             if reach.is_none() {
                 let from = self.global_addr(place, src);
-                let bytes = src_bytes.map_or(Val::known(16), |bytes| self.operand(place, bytes));
+                let bytes = src_bytes.map_or(Val::known(u64::from(cp_bytes)), |bytes| self.operand(place, bytes));
                 if bytes.is_known() && bytes.bits > 0 {
-                    self.check_global_access(src_base_reg, from, 16, bytes.bits as u32, false, false)?;
+                    self.check_global_access(src_base_reg, from, cp_bytes, bytes.bits as u32, false, false)?;
                     if let Some(tally) = self.tally.as_deref_mut().filter(|_| from.is_known()) {
                         tally.global(from.bits, bytes.bits, Global::Copy);
                     }
                 } else if !bytes.is_known() {
                     if self.may_scratch.get(src_base_reg as usize) == Some(&true) {
-                        self.check_global_access(src_base_reg, from, 16, 16, false, false)?;
+                        self.check_global_access(src_base_reg, from, cp_bytes, cp_bytes, false, false)?;
                     } else {
-                        self.check_global_aligned(from, 16)?;
+                        self.check_global_aligned(from, cp_bytes)?;
                     }
                 }
             }
             let at = self.shared_addr(place, dst)?;
-            self.check_aligned(at, 16)?;
-            spans.push((at, 16));
+            self.check_aligned(at, cp_bytes)?;
+            spans.push((at, cp_bytes));
         }
         // The lanes wait together, so each may wait for what any of them needs.
         let needed = self.load_needs((c, w), &spans, 1 << c)?;
         if let Some(batch) = &mut self.ctas[c].warps[w].copy_batch {
             join(&mut batch.needed, &needed);
         }
-        self.ctas[c].warps[w].copy_bytes += 16 * mask.count_ones();
+        self.ctas[c].warps[w].copy_bytes += cp_bytes * mask.count_ones();
         let mut left = mask;
         while left != 0 {
             // Lanes whose open groups are one, or that have none yet, copy under one ticket.
@@ -6362,7 +6362,7 @@ impl<'a> Machine<'a> {
                 self.note_copy((c, w), pc, (spans[0].0, ticket), needed.clone());
             }
             let access = self.ticket_access(ticket, Proxy::Generic);
-            let footprint = self.shared_places((c, w), dst, group).and_then(|at| self.footprint(group, &at, 16));
+            let footprint = self.shared_places((c, w), dst, group).and_then(|at| self.footprint(group, &at, cp_bytes));
             if let Some(footprint) = footprint.filter(|footprint| self.may_write((c, w), footprint)) {
                 for part in &footprint.parts {
                     self.ctas[c].smem.overwrite(part, Val::unknown(pc), access.class);
@@ -6371,7 +6371,7 @@ impl<'a> Machine<'a> {
                 for lane in lanes(group) {
                     let at = self.shared_addr((c, w, lane), dst)?;
                     let by = self.agent(c, w, lane, Proxy::Generic);
-                    self.shared_write(c, by, (at, 16), access.by_lane(lane), None, Val::unknown(pc))?;
+                    self.shared_write(c, by, (at, cp_bytes), access.by_lane(lane), None, Val::unknown(pc))?;
                 }
             }
             left &= !group;
@@ -6627,9 +6627,7 @@ impl<'a> Machine<'a> {
             Tcgen05A::Tmem(at) => Err(at),
         };
         let b = self.known(regs.get(*b, lane), "a matrix descriptor")?;
-        let Product { rows: m, columns: n, k, by_row } = Product::of(*kind, idesc)?;
-        // Every product consumes 32 bytes of K; a pair of CTAs supplies half of M and N each.
-        let bits = 256 / k;
+        let Product { rows: m, columns: n, k, bits, by_row } = Product::of(*kind, idesc)?;
         let (access, queue) = self.product_access(c, w);
         let by = Agent { queue: Some(queue), ..self.agent(c, w, lane, Proxy::Tensor) };
         let mut spans = match a {
@@ -6663,9 +6661,16 @@ impl<'a> Machine<'a> {
             if let Some(at) = scales {
                 let [a, b] = [self.shared_addr(place, &at[0])?, self.shared_addr(place, &at[1])?];
                 // The columns of the rows of A and of the columns of B that the product reads their scales from.
-                let last = [semantics::row_scale(a, m / group - 1), semantics::column_scale(b, 0, n - 1)];
-                for (at, (_, last)) in [a, b].into_iter().zip(last) {
-                    let cells = self.cells(cta, at, last + 1 - semantics::tmem_column(at), None)?;
+                // K=96 reads 6 scale bytes spanning two consecutive scale quartets (`+4` cols for A,
+                // `+4 * ceil(N/128)` cols for B).
+                let extra_a = if k == 96 { 4 } else { 0 };
+                let extra_b = if k == 96 { 4 * n.div_ceil(128) } else { 0 };
+                let last = [
+                    (semantics::row_scale(a, m / group - 1).1 + extra_a),
+                    (semantics::column_scale(b, 0, n - 1).1 + extra_b),
+                ];
+                for (at, last_col) in [a, b].into_iter().zip(last) {
+                    let cells = self.cells(cta, at, last_col + 1 - semantics::tmem_column(at), None)?;
                     self.tmem_causes(&mut causes, cta, &cells, false, queue);
                     self.tmem_operand(cta, by, &cells, access)?;
                 }
@@ -6745,6 +6750,9 @@ impl<'a> Machine<'a> {
                 let pipelines = &mut self.coverage.pipelines;
                 pipelines.note_break(OverlapRule::NeededWaits, products.pc, because);
             }
+            // Record the full genuine dependency closure of all products in this committed batch
+            // (later ops in a multi-stage batch such as SM103a K=96 may wait on subsequent stages).
+            self.issued.insert((comp, warp.commits), (products.pc, needed));
         }
         raise(&mut shows.sync, comp, self.ctas[c].warps[w].commits);
         for cta in (0..self.ctas.len()).filter(|cta| peers >> cta & 1 == 1) {
@@ -6881,6 +6889,7 @@ struct Product {
     rows: u32,
     columns: u32,
     k: u32,
+    bits: u32,
     /// Whether elements of A and of B that lie next to each other are of one row, and not of one `k`.
     by_row: [bool; 2],
 }
@@ -6889,18 +6898,19 @@ impl Product {
     /// As nvgpu-lean's `IDesc.decode` and `IDesc.decodeScaled` read it ([`decode_tcgen05_idesc`]), where it has rows and
     /// columns at all.
     fn of(kind: Tcgen05Kind, idesc: u64) -> Step<Self> {
-        let (k, scaled) = match kind {
-            Tcgen05Kind::Tf32 => (8, false),
-            Tcgen05Kind::F16 => (16, false),
-            Tcgen05Kind::F8f6f4 => (32, false),
-            Tcgen05Kind::Mxf8f6f4 => (32, true),
-            Tcgen05Kind::Mxf4 | Tcgen05Kind::Mxf4Nvf4 => (64, true),
+        let (k, bits, scaled) = match kind {
+            Tcgen05Kind::Tf32 => (8, 32, false),
+            Tcgen05Kind::F16 => (16, 16, false),
+            Tcgen05Kind::F8f6f4 => (32, 8, false),
+            Tcgen05Kind::Mxf8f6f4 => (32, 8, true),
+            Tcgen05Kind::Mxf4 | Tcgen05Kind::Mxf4Nvf4 => (64, 4, true),
+            Tcgen05Kind::Mxf4Nvf4Block16 => (if (idesc >> 31) & 1 != 0 { 96 } else { 64 }, 4, true),
         };
         let shape = decode_tcgen05_idesc(idesc as u32, scaled);
         if shape.m == 0 || shape.n == 0 {
             return Err(format!("an instruction descriptor of {} rows and {} columns", shape.m, shape.n));
         }
-        Ok(Self { rows: shape.m, columns: shape.n, k, by_row: [!shape.a_mn_major, !shape.b_mn_major] })
+        Ok(Self { rows: shape.m, columns: shape.n, k, bits, by_row: [!shape.a_mn_major, !shape.b_mn_major] })
     }
 }
 
@@ -6913,13 +6923,40 @@ fn matrix(desc: u64) -> Matrix {
         SwizzleMode::B64 => Swizzle::B64,
         SwizzleMode::B128 => Swizzle::B128,
     };
-    Matrix { start: of.start, leading: of.lbo, stride: of.sbo, first_line: of.base_offset.into(), swizzle }
+    Matrix {
+        start: of.start,
+        leading: of.lbo,
+        stride: of.sbo,
+        first_line: of.base_offset.into(),
+        swizzle,
+        abs_lbo: (desc >> 52) & 1 != 0,
+    }
 }
 
 /// The shared-memory `(start, bytes)` spans that the `rows` rows of an operand cover, `k` elements of `bits` bits each.
 /// Swizzling permutes bytes only inside 8 rows of one atom, so each span is a whole number of those.
 fn matrix_spans(of: Matrix, (rows, k): (u32, u32), bits: u32, by_row: bool) -> Vec<(u32, u32)> {
     let width = of.swizzle.span().max(16);
+    if of.abs_lbo && by_row {
+        let start_in_panel = of.start % width;
+        let panel0 = of.start - start_in_panel;
+        let line_bytes = k * bits / 8;
+        let mut spans = Vec::new();
+        let mut push_panel = |base: u32| {
+            for block in 0..rows.div_ceil(8) {
+                let at = base + block * of.stride;
+                match spans.last_mut() {
+                    Some((from, bytes)) if *from + *bytes == at => *bytes += 8 * width,
+                    _ => spans.push((at, 8 * width)),
+                }
+            }
+        };
+        push_panel(panel0);
+        if start_in_panel + line_bytes > width {
+            push_panel(of.leading);
+        }
+        return spans;
+    }
     // From an atom of a row to the next, and from 8 rows to the next: the leading offset is the step along K without a
     // swizzle, and along the rows with one.
     let is_plain = of.swizzle == Swizzle::None;

@@ -800,6 +800,9 @@ fn build_spec_mma_sync(
                     body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_atom_off};"));
                 }
                 body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_fa0,%r_fa1,%r_fa2,%r_fa3}, [%r_aaddr];".into());
+                if cfg.dtype == MmaDType::Tf32 {
+                    crate::codegen::attention::emit_tf32_nearest(body, &["%r_fa0", "%r_fa1", "%r_fa2", "%r_fa3"]);
+                }
                 for p in 0..p_cnt {
                     let p_off = a_bytes + (p as u32) * b_bytes + b_atom_base;
                     let acc_base = (p as u32) * acc_per_p;
@@ -814,6 +817,9 @@ fn build_spec_mma_sync(
                         body.push("add.u32 %r_baddr, %r_baddr, %r_sbase;".into());
                         body.push(format!("add.u32 %r_baddr, %r_baddr, {p_off};"));
                         body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
+                        if cfg.dtype == MmaDType::Tf32 {
+                            crate::codegen::attention::emit_tf32_nearest(body, &["%r_fb0", "%r_fb1"]);
+                        }
                         let fb = acc_base + (mi * n_atoms + ni) * 4;
                         let d_reg = format!("{{%f{fb},%f{},%f{},%f{}}}", fb + 1, fb + 2, fb + 3);
                         body.push(cfg.dtype.mma_sync_instruction(
@@ -844,7 +850,7 @@ fn build_spec_mma_sync(
 
     let mut preds: Vec<String> = [
         "%p_t0", "%p_kdone", "%p_wait", "%p_wrap", "%p_v", "%p_r_in", "%p_k_in",
-        "%p_r0_ok", "%p_r1_ok", "%p_col_ok", "%p_store",
+        "%p_r0_ok", "%p_r1_ok", "%p_col_ok", "%p_store", "%p_tf_nan",
     ].into_iter().map(String::from).collect();
     push_unique(&mut preds, extra.preds);
     let mut b32s: Vec<String> = [
@@ -971,7 +977,7 @@ pub fn plan_syrk_with_facts(
         requested_stages: 0,
         requested_splits: 0,
     };
-    let mut plan = one_tile(derive_gemm_plan(req, facts)?);
+    let mut plan = one_tile(req, derive_gemm_plan(req, facts)?);
     // SYRK uses scalar global stores rather than Hopper's dense TMA output staging buffer.
     plan.smem_bytes = plan.stage_stride_bytes * plan.stages + gemm_stage_trailer_bytes(plan.stages);
     plan.threads_per_block = specialized_threads_per_block(&plan);
@@ -2026,7 +2032,7 @@ pub fn plan_batched_gemm_with_facts(
         requested_stages: 0,
         requested_splits: 0,
     };
-    let mut plan = one_tile(derive_gemm_plan(req, facts)?);
+    let mut plan = one_tile(req, derive_gemm_plan(req, facts)?);
     // Batched GEMM uses scalar global stores rather than Hopper's dense TMA output staging buffer.
     plan.smem_bytes = plan.stage_stride_bytes * plan.stages + gemm_stage_trailer_bytes(plan.stages);
     plan.threads_per_block = specialized_threads_per_block(&plan);

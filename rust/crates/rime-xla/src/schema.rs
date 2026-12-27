@@ -624,6 +624,7 @@ macro_rules! gemm_attrs {
             opt_str("epilogue", "plain", GEMM_EPILOGUES),
             opt_str("gather_mode", "none", GEMM_GATHER_MODES),
             opt_bool_inferred("accumulate"),
+            opt_bool("inplace", false),
             opt_bool("tiled_scales", false),
             opt_bool("persistent", true),
             opt_bool("uses_clc", false),

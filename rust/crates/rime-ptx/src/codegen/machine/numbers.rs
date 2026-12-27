@@ -430,10 +430,11 @@ impl Numbers {
                 })?;
                 results.registers.push((w, *dst, mask, vals));
             }
-            PtxInst::CpAsync { dst, src, src_bytes } => {
+            PtxInst::CpAsync { dst, src, bytes: cp_bytes, src_bytes } => {
+                let cp = *cp_bytes as usize;
                 for lane in lanes(mask) {
-                    let bytes = src_bytes.as_ref().map_or(Ok(16), |bytes| known(lane, bytes))? as usize;
-                    let mut moved = vec![0; 16];
+                    let bytes = src_bytes.as_ref().map_or(Ok(cp as u64), |bytes| known(lane, bytes))? as usize;
+                    let mut moved = vec![0; cp];
                     if bytes > 0
                         && let Some(from) = self.global(machine, (c, w, lane), src, bytes)?
                     {
@@ -611,7 +612,7 @@ impl Numbers {
         let held = |reg: u32| machine.known(machine.ctas[c].warps[w].regs.get(reg, lane), "a descriptor");
         let idesc = held(*idesc)?;
         let bit = |at: u32| idesc >> at & 1 == 1;
-        let Product { rows: m, columns: n, k, by_row } = Product::of(*kind, idesc)?;
+        let Product { rows: m, columns: n, k, by_row, .. } = Product::of(*kind, idesc)?;
         let ctas = machine.product_ctas(c, *group)?;
         if ctas.len() > 1 && m != 256 {
             return Err(format!("{m} rows of two CTAs are not worked out"));
@@ -625,7 +626,11 @@ impl Numbers {
             (Tcgen05Kind::F16 | Tcgen05Kind::Tf32, 2) => Ok(Elem::Tf32),
             (Tcgen05Kind::F8f6f4 | Tcgen05Kind::Mxf8f6f4, 0) => Ok(Elem::E4m3),
             (Tcgen05Kind::F8f6f4 | Tcgen05Kind::Mxf8f6f4, 1) => Ok(Elem::E5m2),
-            (Tcgen05Kind::Mxf4 | Tcgen05Kind::Mxf4Nvf4, code) if code & 3 == 1 => Ok(Elem::E2m1),
+            (Tcgen05Kind::Mxf4 | Tcgen05Kind::Mxf4Nvf4 | Tcgen05Kind::Mxf4Nvf4Block16, code)
+                if code & 3 == 1 =>
+            {
+                Ok(Elem::E2m1)
+            }
             (_, code) => Err(format!("type {code} of {kind:?} is not worked out")),
         };
         let (a_elem, b_elem) = (elem(idesc >> 7)?, elem(idesc >> 10)?);
@@ -656,10 +661,17 @@ impl Numbers {
             }
         }
         // The scales of each block of a row of A, and of each column of B as the lanes of a warp have it.
-        let mut scale_of = |c: usize, at: (u32, u32), first: u64| -> Step<Vec<f32>> {
+        // For K=96 (`blocks = 6`), block indices span two consecutive quartets separated by `stride_cols`
+        // (`4` for A, `4 * ceil(N/128)` for B).
+        let mut scale_of = |c: usize, at: (u32, u32), first: u64, stride_cols: u32| -> Step<Vec<f32>> {
             let (is_power, blocks) = if bit(23) { (true, k / 32) } else { (false, k / 16) };
-            let word = *self.cell(c, at)?;
-            Ok((0..blocks).map(|block| scale(is_power, word >> (8 * (first as u32 + block)))).collect())
+            (0..blocks)
+                .map(|block| {
+                    let idx = first as u32 + block;
+                    let word = *self.cell(c, (at.0, at.1 + (idx / 4) * stride_cols))?;
+                    Ok(scale(is_power, word >> (8 * (idx % 4))))
+                })
+                .collect()
         };
         let scaled = |vals: &[f32], scales: &[f32]| -> Vec<f32> {
             let block = vals.len() / scales.len();
@@ -668,15 +680,16 @@ impl Numbers {
         let mut warps = vec![columns; if scales.is_some() { m as usize / 32 } else { 1 }];
         if let Some(at) = scales {
             let [a, b] = [machine.shared_addr(place, &at[0])?, machine.shared_addr(place, &at[1])?];
+            let sfb_stride_cols = 4 * n.div_ceil(128);
             for (row, vals) in (0..m).zip(&mut rows) {
                 let (c, ..) = row_at(0, row);
-                *vals = scaled(vals, &scale_of(c, semantics::row_scale(a, row % share), idesc >> 29 & 3)?);
+                *vals = scaled(vals, &scale_of(c, semantics::row_scale(a, row % share), idesc >> 29 & 3, 4)?);
             }
             for (quarter, columns) in (0..).zip(&mut warps) {
                 let (c, ..) = row_at(0, 32 * quarter);
                 for (column, vals) in (0..n).zip(columns) {
                     let at = semantics::column_scale(b, 32 * quarter % share, column);
-                    *vals = scaled(vals, &scale_of(c, at, idesc >> 4 & 3)?);
+                    *vals = scaled(vals, &scale_of(c, at, idesc >> 4 & 3, sfb_stride_cols)?);
                 }
             }
         }
