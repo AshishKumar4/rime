@@ -35,7 +35,7 @@ use crate::codegen::recurrence::chunk_bwd::{
     ChunkReadout, emit_copy_rows, emit_query_exponent, emit_stage_tile,
     emit_drain_tc_to_smem_f32, emit_load_global_ptr, emit_non_bw_lane_setup, emit_pack_f32_to_16, emit_pack_quad,
     MatrixResult, decay_columns, emit_rec_bwd_tc_mma_ss, emit_tile_addr, emit_tmem_eight, emit_unpack_16_to_f32,
-    slice_byte_offset,
+    product_columns, slice_byte_offset,
 };
 use crate::codegen::recurrence::heads::{
     CHUNK, Column, SPAN_F32, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand,
@@ -234,7 +234,7 @@ fn plan_chunk_fwd_wu_internal(
         value_block: dv,
         stages: 1,
         smem_bytes: layout.total_bytes,
-        tile_n: SLICE_COLUMNS,
+        tile_n: product_columns(facts.family, align_up(dk, CHUNK).max(dv)),
     };
     Ok((planned_chunk_launch(spec, facts, ChunkStage::Wu, launch)?, layout))
 }
@@ -596,10 +596,10 @@ impl Carry {
 }
 
 /// A chunk launch's registers: its predicates, `u32`s, `u64`s and `f32` scalars, beside every launch's 16-bit
-/// halves, packed `b32` operands, descriptors and the products' 32 fp32 accumulators (`%f_c`).
-fn chunk_registers(preds: &[&str], u32s: &[&str], u64s: &[&str], f32s: &[&str]) -> Vec<PtxRegDecl> {
+/// halves, packed `b32` operands, descriptors and the products' fp32 accumulators (`%f_c`).
+fn chunk_registers(preds: &[&str], u32s: &[&str], u64s: &[&str], f32s: &[&str], columns: u32) -> Vec<PtxRegDecl> {
     let mut f32_names: Vec<String> = f32s.iter().map(|name| (*name).to_string()).collect();
-    f32_names.extend((0..32).map(|i| format!("%f_c{i}")));
+    f32_names.extend((0..columns.max(CHUNK) / 2).map(|i| format!("%f_c{i}")));
     vec![
         PtxRegDecl::named(PtxType::Pred, preds),
         PtxRegDecl::named(PtxType::Pred, &COPY_PRED),
@@ -912,7 +912,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     }
     body.push("bar.sync 0;".into());
 
-    // 5. `W = T (beta K 2^g)` and `U = T (beta V)` in slices of at most 64 columns, each stored as it finishes.
+    // 5. `W = T (beta K 2^g)` and `U = T (beta V)` stored as each product finishes.
     for (dst, src, base, width, padded, tag) in [
         ("%rd_w", "%rd_wc", rows_addr, dk, dk_pad, "W"),
         ("%rd_u", "%rd_uc", "%r_v_addr", dv, dv, "U"),
@@ -921,7 +921,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
         body.push(format!("add.u64 %rd_dst, {src}, {dst};"));
         let mut off = 0;
         while off < padded {
-            let n = (padded - off).min(64);
+            let n = product_columns(family, padded - off);
             let slice = slice_byte_offset(off, padded * 2, true, core_matrix);
             let at = format!("{tag}{off}");
             emit_rec_bwd_tc_mma_ss(
@@ -957,7 +957,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
         "%rd_off", "%rd_ptr", "%rd_src", "%rd_dst", "%rd_wc", "%rd_uc",
     ];
     let f32s = ["%f_tmp", "%f_old", "%f_sum", "%f_qv", "%f_kv", "%f_gi", "%f_gj", "%f_dg"];
-    let mut reg_decls = chunk_registers(&preds, &u32s, &u64s, &f32s);
+    let mut reg_decls = chunk_registers(&preds, &u32s, &u64s, &f32s, product_columns(family, dk_pad.max(dv)));
     if by_key {
         reg_decls.extend(gram::registers());
     }
@@ -1753,7 +1753,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         "%rd_dst", "%rd_hc_c",
     ];
     let f32s = ["%f_tmp", "%f_old", "%f_gi", "%f_gend", "%f_dg"];
-    let mut reg_decls = with_ring_registers(chunk_registers(&preds, &u32s, &u64s, &f32s));
+    let mut reg_decls = with_ring_registers(chunk_registers(&preds, &u32s, &u64s, &f32s, SLICE_COLUMNS));
     if carry.registers {
         reg_decls.push(PtxRegDecl::Named { ty: PtxType::F32, names: carry.names().collect() });
     }
@@ -1871,7 +1871,7 @@ fn plan_chunk_fwd_o_internal(
         stages: 1,
         smem_bytes: layout.total_bytes,
         // A per-key score is computed on the threads. Otherwise the score product spans the whole chunk.
-        tile_n: if req.decay == DecayKind::PerKeyDim { bv.min(SLICE_COLUMNS) } else { CHUNK },
+        tile_n: product_columns(facts.family, if req.decay == DecayKind::PerKeyDim { bv } else { bv.max(CHUNK) }),
     };
     Ok((planned_chunk_launch(spec, facts, ChunkStage::O, launch)?, layout))
 }
@@ -2119,7 +2119,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     body.push("add.u64 %rd_dst, %rd_dst, %rd_out_v;".into());
     let mut off = 0;
     while off < bv {
-        let n = (bv - off).min(64);
+        let n = product_columns(family, bv - off);
         let values = slice_byte_offset(off, bv * 2, true, core_matrix);
         let at = format!("O{off}");
         emit_rec_bwd_tc_mma_ss(
@@ -2156,7 +2156,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
         "%rd_ptr", "%rd_src", "%rd_dst", "%rd_vn_v", "%rd_out_v", "%rd_own", "%rd_scores",
     ];
     let f32s = ["%f_tmp", "%f_old", "%f_sum", "%f_gi", "%f_dg"];
-    let mut reg_decls = chunk_registers(&preds, &u32s, &u64s, &f32s);
+    let mut reg_decls = chunk_registers(&preds, &u32s, &u64s, &f32s, product_columns(family, bv));
     if by_key {
         reg_decls.extend(gram::registers());
     } else if spec.own {
@@ -2248,6 +2248,13 @@ pub fn derive_chunk_wu_bwd_layout(
     })
 }
 
+/// A keywise pullback drains its partial product through the retired
+/// chunk matrix. The other key gradients go straight to their tokens.
+fn wy_gradient_columns(req: RecurrencePlanRequest) -> u32 {
+    let keys = if req.decay == DecayKind::PerKeyDim { CHUNK } else { align_up(req.key_dim, CHUNK) };
+    keys.max(req.value_dim)
+}
+
 /// Plans a chunk's WY backward of `spec` (`ChunkStage::WuBwd`) against `facts`.
 fn plan_chunk_wu_bwd_internal(
     spec: ChunkRecurrenceBwdSpec,
@@ -2293,7 +2300,7 @@ fn plan_chunk_wu_bwd_internal(
         value_block: dv,
         stages: 1,
         smem_bytes: layout.total_bytes,
-        tile_n: 64,
+        tile_n: product_columns(facts.family, wy_gradient_columns(req)),
     };
     Ok((planned_chunk_launch(spec, facts, ChunkStage::WuBwd, launch)?, layout))
 }
@@ -2656,7 +2663,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         body.push("add.u64 %rd_dst, %rd_dst, %rd_dv;".into());
         let mut off = 0;
         while off < dv {
-            let n = (dv - off).min(64);
+            let n = product_columns(family, dv - off);
             let values = slice_byte_offset(off, dv * 2, true, core_matrix);
             let at = format!("DV{off}");
             emit_rec_bwd_tc_mma_ss(
@@ -2791,7 +2798,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     }
     let mut off = 0;
     while off < dk_pad {
-        let n = (dk_pad - off).min(64);
+        let n = if by_key { (dk_pad - off).min(c) } else { product_columns(family, dk_pad - off) };
         let keys = slice_byte_offset(off, dk_pad * 2, true, core_matrix);
         let at = format!("DK{off}");
         if by_key {
@@ -2881,7 +2888,8 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         "%rd_rdst", "%rd_kdst",
     ];
     let f32s = ["%f_tmp", "%f_old", "%f_sum", "%f_qv", "%f_kv", "%f_gi", "%f_gj", "%f_dg", "%f_s"];
-    let mut reg_decls = chunk_registers(&preds, &u32s, &u64s, &f32s);
+    let columns = product_columns(family, wy_gradient_columns(req));
+    let mut reg_decls = chunk_registers(&preds, &u32s, &u64s, &f32s, columns);
     if by_key {
         reg_decls.extend(gram::registers());
     } else {

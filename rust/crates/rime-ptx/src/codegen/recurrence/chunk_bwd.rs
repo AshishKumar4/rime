@@ -849,8 +849,15 @@ use Accumulators::Gram as GRAM;
 /// The column of `GRAM`: a slice has at most as many.
 const GRAM_COLUMN: u32 = 64;
 
+/// An independent warpgroup product spans the operand's columns in
+/// one instruction. A warp slice and a tensor-memory slice reuse a
+/// chunk's worth of accumulators at a time.
+pub(super) fn product_columns(family: NvidiaIsaFamily, width: u32) -> u32 {
+    if family == NvidiaIsaFamily::HopperWgmmaTma { width } else { width.min(CHUNK) }
+}
+
 /// Unified SS-mode tensor-core contraction `C[64, n] = (+=) A[64, k_dim] × B[n, k_dim]^T`
-/// with `n <= 64`, `n % 8 == 0`, `k_dim % 16 == 0` across ALL 4 NVIDIA families:
+/// with `n % 8 == 0`, `k_dim % 16 == 0` across all four NVIDIA families:
 /// - Blackwell DC (`sm_100a`/`sm_103a`): `tcgen05.mma.cta_group::1`
 /// - Hopper (`sm_90a`): `wgmma.mma_async.sync.aligned.m64n{n}k16`
 /// - SM120 / Ampere / Ada (`sm_80`..`sm_89`, `sm_120a`): `ldmatrix` + `mma.sync.m16n8k16`
@@ -2527,7 +2534,7 @@ fn plan_chunk_bwd_wy_key_internal(
         target_sm: spec.target_sm,
         mma_dtype: req.dtype,
         tile_m: 64,
-        tile_n: c,
+        tile_n: product_columns(plan.family, c.max(stripe)),
         tile_k: 16,
         stages: 1,
         smem_bytes,
@@ -3024,9 +3031,12 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
                         core_matrix, threads, label);
         publish(body);
     };
-    let product = |body: &mut Vec<String>, op, dst, sign, adjoint, columns| {
-        for offset in (0..columns).step_by(64) {
-            let n = (columns - offset).min(64);
+    let product = |body: &mut Vec<String>, op, dst, sign, adjoint, columns: u32| {
+        // An adjoint replacing dO has only the chunk's rows available.
+        let resident = if adjoint && !pairs.uses_gate_tile { c.min(columns) } else { columns };
+        let span = product_columns(family, resident);
+        for offset in (0..columns).step_by(span as usize) {
+            let n = (columns - offset).min(span);
             let tag = format!("{op}_{offset}");
             let slice = slice_byte_offset(offset, vq * 2, false, core_matrix);
             let (a, b, start) = if adjoint && pairs.uses_gate_tile {
@@ -3184,7 +3194,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         let mut d_o = 0u32;
         let mut d_i = 0u32;
         while d_o < dk {
-            let nt = (dk - d_o).min(64);
+            let nt = product_columns(family, dk - d_o);
             let kq_sl = slice_byte_offset(d_o, dk * 2, true, core_matrix);
             emit_rec_bwd_tc_mma_ss(
                 &mut body, family, SLICE, req.dtype, nt, c, "%r_ds_addr", 0, c * 2, false, "%r_sb_addr",
@@ -3260,7 +3270,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     }
     body.push("ret;".into());
 
-    let f_acc_names: Vec<String> = (0..32).map(|i| format!("%f_c{i}")).collect();
+    let accumulators = product_columns(family, c.max(dk)) / 2;
     let mut f32_names = vec![
         "%f_tmp".into(),
         "%f_old".into(),
@@ -3273,7 +3283,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         "%f_dg".into(),
         "%f_head_sum".into(),
     ];
-    f32_names.extend(f_acc_names);
+    f32_names.extend((0..accumulators).map(|i| format!("%f_c{i}")));
 
     let mut reg_decls = vec![
         PtxRegDecl::bank(PtxType::F32, "%f_state", pairs.groups()),
