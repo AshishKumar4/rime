@@ -2550,15 +2550,20 @@ struct StatePairs {
     rows: u32,
     core: bool,
     adjoint: Option<(&'static str, u32)>,
+    registers: u32,
 }
 
 impl StatePairs {
-    fn new(keys: u32, values: u32, threads: u32, core: bool, adjoint: Option<(&'static str, u32)>) -> Self {
+    fn new(
+        keys: u32, values: u32, threads: u32, core: bool, adjoint: Option<(&'static str, u32)>,
+        facts: NvidiaTargetFacts,
+    ) -> Self {
         // A group fills one 128-byte line or the largest power-of-two
         // part of one that divides every row. Each lane issues both
         // halves of its 32 bytes together, then stores one packed vector.
         let lanes = (1 << (values / 8).trailing_zeros()).min(128 / 32);
-        Self { keys, values, lanes, rows: threads / lanes, core, adjoint }
+        let registers = facts.thread_registers.min(facts.block_registers / threads);
+        Self { keys, values, lanes, rows: threads / lanes, core, adjoint, registers }
     }
 
     fn groups(&self) -> u32 {
@@ -2600,16 +2605,35 @@ impl StatePairs {
             } else {
                 ""
             };
-            for col in (0..self.values).step_by((self.lanes * 8) as usize) {
-                let word = if first + dr < self.shared() {
-                    0
-                } else {
-                    let held = (first + dr - self.shared()) / self.rows;
-                    (held * self.values + col) / (2 * self.lanes)
-                };
-                body.push(format!("add.u32 %r_lc, %r_vi, {col};"));
+            let step = self.lanes * 8;
+            let shared = first + dr < self.shared();
+            // A stored prefix need not compete with the register-held
+            // suffix for a lane's registers. Stream it when the two fp32
+            // operands would not fit in flight together. Keep the suffix
+            // unrolled so each packet has its own packed registers.
+            let streamed = shared && self.shared() < self.keys
+                && self.groups() * self.values * 2 / self.lanes > self.registers;
+            if streamed {
+                body.push("mov.u32 %r_lc, %r_vi;".into());
+                body.push(format!("L_STATE_PAIR_{group}:"));
+                body.push(".pragma \"nounroll\";".into());
                 body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
-                visit(body, group, word, pred);
+                visit(body, group, 0, pred);
+                body.push(format!("add.u32 %r_lc, %r_lc, {step};"));
+                body.push(format!("setp.lt.u32 %p_rowok, %r_lc, {};", self.values));
+                body.push(format!("@%p_rowok bra L_STATE_PAIR_{group};"));
+            } else {
+                for col in (0..self.values).step_by(step as usize) {
+                    let word = if shared {
+                        0
+                    } else {
+                        let held = (first + dr - self.shared()) / self.rows;
+                        (held * self.values + col) / (2 * self.lanes)
+                    };
+                    body.push(format!("add.u32 %r_lc, %r_vi, {col};"));
+                    body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
+                    visit(body, group, word, pred);
+                }
             }
         }
     }
@@ -2944,7 +2968,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     } else {
         None
     };
-    let pairs = StatePairs::new(dk, vq, threads, core_matrix, adjoint_tile);
+    let pairs = StatePairs::new(dk, vq, threads, core_matrix, adjoint_tile, facts);
     // Derive each token stream's base from the stripe when the stream
     // becomes live. The decay and its gradient need no loop-carried
     // 64-bit pointers across the state products.
