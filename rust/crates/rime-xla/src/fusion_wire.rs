@@ -1835,6 +1835,180 @@ mod tests {
         let tb_plan = assert_all_plan_and_compile(&tbg, &["rime.row_norm_fwd", "rime.grouped_tgmm"]);
         assert!(tb_plan.replacements[1].attrs.iter().any(|(k, _)| k == "prologue_b"));
 
+        // TGMM prologue planning & pricing check: threading `hooks.reads()` disables TMA on both
+        // operands for single and split-pair sums, and quotes strictly higher latency as tile
+        // replay grows; deterministic split pinning applies equally to bare and fused plans.
+        {
+            use rime_ptx::codegen::cost::gemm_plan_seconds;
+            use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
+            use rime_ptx::codegen::gemm::grouped::{
+                GroupedGemmSpec, plan_grouped_tgmm_called, plan_grouped_tgmm_pair,
+            };
+            use rime_ptx::codegen::gemm::hooked::{Hooks, Read, Stored};
+            use rime_ptx::codegen::gemm::plan::{
+                GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest,
+                GemmReads, GemmScaleMode,
+            };
+            use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index};
+            use rime_ptx::codegen::ir::MmaDType;
+            use rime_ptx::codegen::legalize::NvidiaTargetFacts;
+            use rime_ptx::TargetSm;
+
+            let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+            let pro = {
+                let mut pb = Builder::new(1);
+                let l0 = pb.lane(0).unwrap();
+                let s0 = pb
+                    .side(HookDtype::F32, Index { group: false, row: Axis::EACH, col: Axis::Broadcast })
+                    .unwrap();
+                let y = pb.binary(Binary::Mul, l0, s0).unwrap();
+                pb.output(y, HookDtype::Bf16).unwrap();
+                pb.finish().unwrap()
+            };
+            let ep = {
+                let mut eb = Builder::new(1);
+                let l0 = eb.lane(0).unwrap();
+                let half = eb.constant(0.5).unwrap();
+                let y = eb.binary(Binary::Mul, l0, half).unwrap();
+                eb.output(y, HookDtype::Bf16).unwrap();
+                eb.finish().unwrap()
+            };
+            let read_a = Read { stored: Stored::Elements(MmaDType::Bf16), program: &pro };
+            let make_req = |k: u32, gather_mode: GemmGatherMode| GemmPlanRequest {
+                kind: GemmKernelKind::GroupedTgmm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode,
+                m: 4096,
+                n: 128,
+                k,
+                groups: 4,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: true,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 0,
+                requested_tile_n: 0,
+                requested_tile_k: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+            };
+            let make_spec = |req: GemmPlanRequest| GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let req_small = make_req(128, GemmGatherMode::None);
+            let req_wide = make_req(1024, GemmGatherMode::None);
+            let hooks_a = Hooks { epilogue: None, a: Some(read_a), b: None };
+            let bare_s_p = plan_grouped_tgmm_called(make_spec(req_small), facts, Hooks::default()).unwrap();
+            let hook_s_p = plan_grouped_tgmm_called(make_spec(req_small), facts, hooks_a).unwrap();
+            let bare_w_p = plan_grouped_tgmm_called(make_spec(req_wide), facts, Hooks::default()).unwrap();
+            let hook_w_p = plan_grouped_tgmm_called(make_spec(req_wide), facts, hooks_a).unwrap();
+            assert!(!hook_s_p.launch_plan.unwrap().uses_tma && !hook_s_p.launch_plan.unwrap().b_uses_tma);
+            assert!(bare_s_p.launch_plan.unwrap().uses_tma && bare_s_p.launch_plan.unwrap().b_uses_tma);
+            let d_small = gemm_plan_seconds(&req_small, &hook_s_p.launch_plan.unwrap(), &facts, hooks_a.reads()).unwrap().unwrap()
+                - gemm_plan_seconds(&req_small, &bare_s_p.launch_plan.unwrap(), &facts, GemmReads::NONE).unwrap().unwrap();
+            let d_wide = gemm_plan_seconds(&req_wide, &hook_w_p.launch_plan.unwrap(), &facts, hooks_a.reads()).unwrap().unwrap()
+                - gemm_plan_seconds(&req_wide, &bare_w_p.launch_plan.unwrap(), &facts, GemmReads::NONE).unwrap().unwrap();
+            assert!(d_small > 0.0, "hooked TGMM transpose/hook quote must exceed bare TMA: {d_small}");
+            assert!(d_wide > d_small, "hooked TGMM replay penalty must grow with tiles_n: {d_wide} vs {d_small}");
+
+            // Split-K pair sums also inherit `uses_tma == false && b_uses_tma == false` on `hooks.a`.
+            let req_pair = make_req(128, GemmGatherMode::GatheredSteps);
+            let pair = plan_grouped_tgmm_pair(
+                make_spec(req_pair),
+                facts,
+                Hooks { epilogue: Some(&ep), a: Some(read_a), b: None },
+            )
+            .unwrap()
+            .expect("GatheredSteps M=4096 N=K=128 G=4 epilogue auto-splits into pair");
+            assert!(!pair.sums.launch_plan.unwrap().uses_tma && !pair.sums.launch_plan.unwrap().b_uses_tma);
+
+            // Deterministic split pinning must pin BOTH bare and fused (no fictitious bare pair):
+            // an omitted `requested_splits` under `deterministic=true` must produce the exact same
+            // decision and saved-seconds estimate as an explicit `requested_splits=1`.
+            let make_det_graph = |explicit_split_1: bool| {
+                let mut dg = Graph::default();
+                let (_, dx) = dg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [4096, 128])]);
+                let (_, dw) = dg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [128])]);
+                let (_, db) = dg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [4096, 128])]);
+                let (_, doffs) = dg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::S32, [5])]);
+                let (_, dgath) = dg.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::S32, [4096])]);
+                let (_, dnorm) = dg.push_node(
+                    Op::Composite {
+                        name: "rime.row_norm_fwd".into(),
+                        version: 1,
+                        attrs: vec![
+                            ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                            ("eps".into(), AttrVal::F64(1e-6)),
+                        ],
+                    },
+                    vec![dx[0], dw[0]],
+                    vec![Shape::new(FusionDtype::Bf16, [4096, 128]), Shape::new(FusionDtype::F32, [4096])],
+                );
+                let mut tattrs = vec![
+                    ("gather_mode".into(), AttrVal::Str("gathered_steps".into())),
+                    ("hook".into(), AttrVal::Str(ep.canonical())),
+                ];
+                if explicit_split_1 {
+                    tattrs.push(("requested_splits".into(), AttrVal::I64(1)));
+                }
+                let (_, dtgmm) = dg.push_node(
+                    Op::Composite { name: "rime.grouped_tgmm".into(), version: 1, attrs: tattrs },
+                    vec![dnorm[0], db[0], doffs[0], dgath[0]],
+                    vec![Shape::new(FusionDtype::Bf16, [4, 128, 128])],
+                );
+                dg.outputs = vec![dtgmm[0], dnorm[1]];
+                dg
+            };
+            let det_opts = RewriteOptions {
+                deterministic: true,
+                use_cost_gate: false,
+                ..RewriteOptions::default()
+            };
+            let det_auto = rewrite_graph_admitted(&make_det_graph(false), target, &det_opts).unwrap();
+            let det_explicit = rewrite_graph_admitted(&make_det_graph(true), target, &det_opts).unwrap();
+            assert_eq!(det_auto.replacements.len(), 2);
+            assert_eq!(det_explicit.replacements.len(), 2);
+            let auto_saved = det_auto
+                .replacements
+                .iter()
+                .find(|r| r.composite_name == "rime.row_norm_fwd")
+                .unwrap()
+                .estimated_saved_seconds;
+            let explicit_saved = det_explicit
+                .replacements
+                .iter()
+                .find(|r| r.composite_name == "rime.row_norm_fwd")
+                .unwrap()
+                .estimated_saved_seconds;
+            assert!(
+                (auto_saved - explicit_saved).abs() < 1e-12,
+                "deterministic TGMM bare vs fused must both pin splits=1: auto={auto_saved} vs explicit={explicit_saved}",
+            );
+            let det_tgmm = det_auto
+                .replacements
+                .iter()
+                .find(|r| r.composite_name == "rime.grouped_tgmm")
+                .unwrap();
+            assert!(
+                det_tgmm
+                    .attrs
+                    .iter()
+                    .any(|(k, v)| k == "requested_splits" && *v == AttrVal::I64(1)),
+                "deterministic TGMM split replacement must pin requested_splits=1"
+            );
+        }
+
         // (iii) Precision preservation: `accurate=true` RMSNorm must propagate `accurate=true` to
         // consumers rematerializing `rsqrt(msq)`.
         let mut ag = Graph::default();

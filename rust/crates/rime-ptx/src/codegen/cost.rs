@@ -26,6 +26,7 @@ use crate::codegen::attention::plan::{
 };
 use crate::codegen::certify::EmitError;
 use crate::codegen::gemm::epilogue::derive_gemm_plan_for_layout;
+use crate::codegen::gemm::grouped::TgmmLoads;
 use crate::codegen::gemm::plan::{
     GemmKernelKind, GemmLaunchPlan, GemmPlanError, GemmPlanRequest, GemmReads, GemmScaleMode,
     RawOperand, gemm_stage_trailer_bytes, hopper_epilogue_tma_box, stages_rows,
@@ -282,16 +283,36 @@ fn gemm_work(
     let staged = steps * (f64::from(a_rows) + f64::from(plan.tile_n)) * f64::from(plan.tile_k) * element;
     // Rows threads stage where tensor cores read them as TMA's would lie (`stages_rows`: an operand TMA does not
     // load, `gemm::staging`) pass through shared memory twice more as they lie: copied into a raw slot, then read
-    // from it into the stage.
-    let moved = if stages_rows(*req, family) {
-        f64::from(u8::from(!plan.uses_tma)) * a_lying + f64::from(u8::from(!plan.b_uses_tma)) * b_lying
+    // from it into the stage. For `GroupedTgmm`, `TgmmLoads::Transposed` drops TMA on both operands and stages every
+    // element through scalar transpose loops (`emit_tgmm_transpose_stage`), replaying address/transpose and any hook
+    // work on every output tile.
+    let (moved, tgmm_ops, tgmm_convs) = if stages_rows(*req, family) {
+        let m = f64::from(u8::from(!plan.uses_tma)) * a_lying + f64::from(u8::from(!plan.b_uses_tma)) * b_lying;
+        (m, 0.0, 0.0)
+    } else if req.kind.is_tgmm() && matches!(TgmmLoads::planned(*req, *plan, reads), TgmmLoads::Transposed) {
+        let a_elems = steps * f64::from(a_rows) * f64::from(plan.tile_k);
+        let b_elems = steps * f64::from(plan.tile_n) * f64::from(plan.tile_k);
+        let core_matrix = matches!(
+            family,
+            NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
+        );
+        let transpose_ops = if core_matrix { 10.0 } else { 4.0 } * (a_elems + b_elems);
+        let hooked_elems = f64::from(u8::from(reads.a.is_some())) * a_elems
+            + f64::from(u8::from(reads.b.is_some())) * b_elems;
+        let hook_ops = 4.0 * hooked_elems;
+        let hook_convs = 2.0 * hooked_elems;
+        // Scalar per-element shared stores (`st.shared.u16`/`u8`/`u32`) serialize across bank width vs TMA.
+        let scalar_smem = 0.5 * (a_lying + b_lying);
+        (scalar_smem, transpose_ops + hook_ops, hook_convs)
     } else {
-        0.0
+        (0.0, 0.0, 0.0)
     };
     Some(Work {
         device_bytes: operands + result,
         l2_bytes: a_lying + b_lying + result,
         shared_bytes: staged + 2.0 * moved,
+        operations: tensor.operations + tgmm_ops,
+        conversions: tensor.conversions + tgmm_convs,
         kernels: 1.0,
         chains: vec![gemm_chain(req, plan, family)],
         ..tensor

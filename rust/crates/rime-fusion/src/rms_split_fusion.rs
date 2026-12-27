@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use rime_ptx::codegen::cost::{RowPriceSpec, gemm_plan_seconds, row_plan_seconds};
+use rime_ptx::codegen::cost::{RowPriceSpec, cheapest_row_spec, gemm_plan_seconds, row_plan_seconds};
 use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
 use rime_ptx::codegen::gemm::grouped::{
     GroupedGemmSpec, plan_grouped_tgmm_called, plan_grouped_tgmm_pair,
@@ -28,6 +28,7 @@ use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::rows::{
     CollapsedHookOut, GateActivation, GateForm, GatedReadHooks, GatedReadSpec, ResidualMode,
     RowNormEpilogue, RowNormKind, RowNormPriceOpts, RowNormSpec, plan_gated_read_with_facts,
+    row_norm_fwd_warp_per_row,
 };
 
 use crate::RewriteOptions;
@@ -508,7 +509,8 @@ fn try_split_row_norm(
     // 3. Price the full split group ONCE:
     //    `net_saved_s = norm_saved_s - sum_i(consumer_delta_s_i)`.
     let bw = crate::dram_bytes_per_sec(target);
-    let norm_saved_s = estimate_row_norm_split_saved_seconds(graph, norm, target, options)?;
+    let (norm_saved_s, stats_threads_per_block) =
+        estimate_row_norm_split_saved_seconds(graph, norm, target, options)?;
     let mut dependents: Vec<Replacement> = Vec::with_capacity(consumers.len());
     let mut total_consumer_delta_s = 0.0f64;
 
@@ -569,6 +571,13 @@ fn try_split_row_norm(
                     weight_hdt,
                 )?;
                 let fused_accurate = options.accurate || norm.accurate || tgmm.accurate;
+                // Pin deterministic split count identically for bare and fused plans (matching
+                // `product_fusion.rs` and PJRT) so neither side prices a fictitious split pair.
+                let requested_splits = if options.deterministic {
+                    crate::deterministic_splits(tgmm.requested_splits)?
+                } else {
+                    tgmm.requested_splits
+                };
                 let bare_req = GemmPlanRequest {
                     kind: GemmKernelKind::GroupedTgmm,
                     dtype: out_mma,
@@ -590,15 +599,10 @@ fn try_split_row_norm(
                     requested_tile_n: tgmm.requested_tile_n,
                     requested_tile_k: tgmm.requested_tile_k,
                     requested_stages: tgmm.requested_stages,
-                    requested_splits: tgmm.requested_splits,
+                    requested_splits,
                 };
                 let fused_req = GemmPlanRequest {
                     accurate: fused_accurate,
-                    requested_splits: if options.deterministic {
-                        crate::deterministic_splits(bare_req.requested_splits)?
-                    } else {
-                        bare_req.requested_splits
-                    },
                     ..bare_req
                 };
                 let make_spec = |req: GemmPlanRequest| GroupedGemmSpec {
@@ -918,10 +922,10 @@ fn try_split_row_norm(
     if norm.uses_pdl {
         norm_attrs.push(("uses_pdl".to_owned(), AttrVal::Bool(true)));
     }
-    if norm.threads_per_block > 0 {
+    if stats_threads_per_block > 0 {
         norm_attrs.push((
             "threads_per_block".to_owned(),
-            AttrVal::I64(i64::from(norm.threads_per_block)),
+            AttrVal::I64(i64::from(stats_threads_per_block)),
         ));
     }
     if norm.row_width_hint > 0 {
@@ -1380,13 +1384,15 @@ fn build_norm_prologue_hook(
 }
 
 /// Quotes the unclamped CM02 time delta of replacing `rime.row_norm_fwd(Plain)` with
-/// `StatsOnly` + `emit_msq = true` (subtracting the extra `[rows]` FP32 `msq` write).
+/// `StatsOnly` + `emit_msq = true` (subtracting the extra `[rows]` FP32 `msq` write) and
+/// returns the `threads_per_block` to emit on the `StatsOnly` producer so its CTA-per-row
+/// reduction tree stays bit-identical to `Plain`.
 fn estimate_row_norm_split_saved_seconds(
     graph: &Graph,
     norm: &SplittableRowNorm,
     target: NvidiaTargetFacts,
     options: &RewriteOptions,
-) -> Option<f64> {
+) -> Option<(f64, u32)> {
     let bw = crate::dram_bytes_per_sec(target);
     let rows = u32::try_from(norm.norm_rows).ok()?;
     let cols = u32::try_from(norm.norm_cols).ok()?;
@@ -1420,16 +1426,6 @@ fn estimate_row_norm_split_saved_seconds(
         threads_per_block: norm.threads_per_block,
         row_width_hint: hint,
     };
-    let stats_spec = RowNormSpec {
-        epilogue: RowNormEpilogue::StatsOnly,
-        has_weight: false,
-        weight_offset: false,
-        after_cast: false,
-        inverse_rounded: false,
-        weight_first: false,
-        weight_period: 1,
-        ..plain_spec
-    };
     let out_dt = graph.value_shape(norm.val_y).dtype.to_row_io_dtype().filter(|&d| d != io_dtype);
     let w_dt = norm
         .weight_val
@@ -1449,13 +1445,37 @@ fn estimate_row_norm_split_saved_seconds(
         branch_dtype: br_dt,
         ..Default::default()
     };
-    let plain_s = row_plan_seconds(
-        RowPriceSpec::RowNorm { spec: plain_spec, backward: false, fixed_ctas: None, opts: plain_opts },
-        rows,
-        cols,
-        &target,
-    )
-    .ok()?;
+    // On warp-per-row (`row_bytes <= 512`), every warp independently reduces one 32-lane row, so
+    // `StatsOnly` can pick its own optimal warps-per-CTA without changing any row's reduction
+    // order. On CTA-per-row, pin `StatsOnly` to `Plain`'s chosen thread count so `vstride_bytes`
+    // and warp reduction tree produce bit-exact `msq`.
+    let plain_price = RowPriceSpec::RowNorm {
+        spec: plain_spec,
+        backward: false,
+        fixed_ctas: None,
+        opts: plain_opts,
+    };
+    let stats_threads_per_block = if norm.threads_per_block > 0 {
+        norm.threads_per_block
+    } else if row_norm_fwd_warp_per_row(plain_spec, plain_opts) {
+        0
+    } else {
+        cheapest_row_spec(plain_price, rows, cols, &target)
+            .ok()?
+            .requested_threads()
+    };
+    let stats_spec = RowNormSpec {
+        epilogue: RowNormEpilogue::StatsOnly,
+        has_weight: false,
+        weight_offset: false,
+        after_cast: false,
+        inverse_rounded: false,
+        weight_first: false,
+        weight_period: 1,
+        threads_per_block: stats_threads_per_block,
+        ..plain_spec
+    };
+    let plain_s = row_plan_seconds(plain_price, rows, cols, &target).ok()?;
     let stats_s = row_plan_seconds(
         RowPriceSpec::RowNorm { spec: stats_spec, backward: false, fixed_ctas: None, opts: stats_opts },
         rows,
@@ -1464,5 +1484,5 @@ fn estimate_row_norm_split_saved_seconds(
     )
     .ok()?;
     let extra_msq_write_s = (norm.norm_rows as f64 * 4.0) / bw;
-    Some(plain_s - stats_s - extra_msq_write_s)
+    Some((plain_s - stats_s - extra_msq_write_s, stats_threads_per_block))
 }

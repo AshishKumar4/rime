@@ -4018,28 +4018,101 @@ mod tests {
                 got_msq[r]
             );
         }
+        // Exact producer `msq` parity witness: aligned BF16 width 64 (`row_bytes <= 512`,
+        // `warp_per_row`), `accurate=true`, `x[0]=1`, `x[2]=x[3]=2^-12`, rest zero, `eps=1e-6`.
+        // `Plain` and `StatsOnly(emit_msq=true)` must share the warp reduction order and emit
+        // bit-identical `msq` (a serial 8-element CTA sum would lose `2^-23` and differ by `2^-29`).
+        let mut cancel_row = vec![0.0f32; cols];
+        cancel_row[0] = 1.0;
+        cancel_row[2] = f32::from_bits(0x3980_0000); // 2^-12 (exact in BF16)
+        cancel_row[3] = f32::from_bits(0x3980_0000);
+        let plain_w64_spec = RowNormSpec {
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: true,
+            accurate: true,
+            threads_per_block: 128,
+            ..base
+        };
+        let stats_w64_spec = RowNormSpec {
+            epilogue: RowNormEpilogue::StatsOnly,
+            has_weight: false,
+            accurate: true,
+            threads_per_block: 128,
+            ..base
+        };
+        let plain_w64 = emit_row_norm_fwd_ptx_with_operands(
+            plain_w64_spec,
+            RowNormOperands::default(),
+            facts,
+        )
+        .unwrap();
+        let stats_w64 = emit_row_norm_fwd_ptx_with_operands(stats_w64_spec, msq_ops, facts).unwrap();
+        assert_eq!(plain_w64.smem_bytes, 0);
+        assert_eq!(stats_w64.smem_bytes, 0);
+        let plain_w64_res = run_ptx_grid(
+            &plain_w64.ptx_text,
+            [1, 1],
+            plain_w64.threads_per_block,
+            plain_w64.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_y", ParamVal::Buf(1)),
+                ("p_stat0", ParamVal::Buf(2)),
+                ("p_w", ParamVal::Buf(3)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+                ("p_eps", ParamVal::U32(eps.to_bits())),
+            ],
+            vec![bf16_bytes(&cancel_row), vec![0u8; cols * 2], vec![0u8; 4], bf16_bytes(&w)],
+        );
+        let stats_w64_res = run_ptx_grid(
+            &stats_w64.ptx_text,
+            [1, 1],
+            stats_w64.threads_per_block,
+            stats_w64.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_stat0", ParamVal::Buf(1)),
+                ("p_stat1", ParamVal::Buf(2)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+                ("p_eps", ParamVal::U32(eps.to_bits())),
+            ],
+            vec![bf16_bytes(&cancel_row), vec![0u8; 4], vec![0u8; 4]],
+        );
+        let plain_cancel_msq = read_f32s(&plain_w64_res.buffers[2])[0];
+        let stats_cancel_msq = read_f32s(&stats_w64_res.buffers[2])[0];
+        assert_eq!(
+            stats_cancel_msq.to_bits(),
+            plain_cancel_msq.to_bits(),
+            "StatsOnly(emit_msq=true) must match Plain msq bit-for-bit on width-64 cancellation: got {stats_cancel_msq:#?} ({:#010x}) vs plain {plain_cancel_msq:#?} ({:#010x})",
+            stats_cancel_msq.to_bits(),
+            plain_cancel_msq.to_bits(),
+        );
         assert!(emit_row_norm_fwd_ptx_with_operands(full_spec, msq_ops, facts).is_err());
         assert!(emit_row_norm_bwd_ptx_with_operands(base, msq_ops, facts).is_err());
 
-        // 7. Forward `gated_read` with `streams_prologue` must round the prologue output to its
-        //    declared BF16 dtype before multiplying by `logistic(up)`, matching materialized
+        // 7. Forward and backward `gated_read` with `streams_prologue` fed by the actual
+        //    `StatsOnly(emit_msq=true)` producer (`rsqrt(msq)`) must round the prologue output to
+        //    its declared BF16 dtype before multiplying by `logistic(up)`, matching materialized
         //    `row_norm_fwd(Plain)` -> `gated_read` bit-for-bit at a BF16 rounding boundary
-        //    (`x = [1, 1, 3, 5]`, unit weight, `inv = 1/3`, `up = 0` -> `0.1669921875`, not
+        //    (`x = [1, 1, 3, 5]`, unit weight, `msq = 9`, `up = 0` -> `0.1669921875`, not
         //    unrounded `0.16666667`) across both contiguous (`run_cols=0`) and interleaved
         //    (`run_cols=2`) read layouts.
-        use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index};
+        use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index, Unary};
         let gr_rows = 1usize;
         let gr_ways = 4usize;
         let gr_cols = 4usize;
         let gr_wcols = gr_ways * gr_cols;
         let mut hb = Builder::new(1);
         let lane0 = hb.lane(0).unwrap();
-        let inv_side = hb
+        let msq_side = hb
             .side(
                 HookDtype::F32,
                 Index { group: false, row: Axis::EACH, col: Axis::Block(gr_cols as u16) },
             )
             .unwrap();
+        let inv_val = hb.unary(Unary::Rsqrt, msq_side).unwrap();
         let sc_side = hb
             .side(
                 HookDtype::Bf16,
@@ -4049,7 +4122,7 @@ mod tests {
         let one = hb.constant(1.0).unwrap();
         let sc_add = hb.binary(Binary::Add, sc_side, one).unwrap();
         let sc_p1 = hb.round(HookDtype::Bf16, sc_add).unwrap();
-        let x_inv = hb.binary(Binary::Mul, lane0, inv_side).unwrap();
+        let x_inv = hb.binary(Binary::Mul, lane0, inv_val).unwrap();
         let normed = hb.binary(Binary::Mul, x_inv, sc_p1).unwrap();
         hb.output(normed, HookDtype::Bf16).unwrap();
         let gr_prog = hb.finish().unwrap();
@@ -4106,10 +4179,34 @@ mod tests {
             ],
         );
         let mat_y_bytes = mat_norm_res.buffers[1].clone();
-        let gr_inv_bytes: Vec<u8> = vec![1.0f32 / 3.0; gr_ways]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
+        let split_norm_spec = RowNormSpec {
+            epilogue: RowNormEpilogue::StatsOnly,
+            has_weight: false,
+            weight_offset: false,
+            weight_period: 1,
+            ..mat_norm_spec
+        };
+        let split_norm = emit_row_norm_fwd_ptx_with_operands(split_norm_spec, msq_ops, facts).unwrap();
+        let split_norm_res = run_ptx_grid(
+            &split_norm.ptx_text,
+            [gr_ways as u32, 1],
+            split_norm.threads_per_block,
+            split_norm.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_stat0", ParamVal::Buf(1)),
+                ("p_stat1", ParamVal::Buf(2)),
+                ("p_rows", ParamVal::U32(gr_ways as u32)),
+                ("p_cols", ParamVal::U32(gr_cols as u32)),
+                ("p_eps", ParamVal::U32(0.0f32.to_bits())),
+            ],
+            vec![bf16_bytes(&gr_x), vec![0u8; gr_ways * 4], vec![0u8; gr_ways * 4]],
+        );
+        assert_eq!(
+            split_norm_res.buffers[2], mat_norm_res.buffers[2],
+            "StatsOnly(emit_msq=true) producer msq must match Plain row_norm_fwd bit-for-bit"
+        );
+        let gr_inv_bytes = split_norm_res.buffers[2].clone();
 
         for &(run_cols, up_dt, out_dt) in &[
             (0u32, ReductionIoDType::F32, ReductionIoDType::F32),

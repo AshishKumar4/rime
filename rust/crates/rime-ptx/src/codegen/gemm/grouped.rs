@@ -5261,7 +5261,7 @@ fn plan_grouped_tgmm_internal(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    let (plan, _) = derive_gemm_plan_for_layout(spec.req, facts, (false, 1), GemmReads::NONE)?;
+    let (plan, _) = derive_gemm_plan_for_layout(spec.req, facts, (false, 1), hooks.reads())?;
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let gathers = tgmm_gathers(req.gather_mode);
