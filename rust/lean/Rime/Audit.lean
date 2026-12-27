@@ -571,6 +571,10 @@ def guarantees : List Guarantee := [
   -- Schedules.
   -- Operation forms.
   -- Stage 4 direct PTX codegen (`rime-ptx::codegen`): bitfield encoders, legalizer, reduction, TMA & wire codecs.
+  { entry := `rime_cute.swizzle.Swizzle.apply_u64,
+    proof := `Rime.Ptx.swizzle_addresses
+    domain := "every hardware matrix swizzle and 64-bit address agrees with NV TMA and is its own inverse"
+    runs := [`rime_cute.swizzle.SwizzleMode.swizzle] },
   { entry := `rime_cute.swizzle.encode_smem_matrix_desc,
     proof := `Rime.Ptx.encode_smem_matrix_desc_spec
     domain := "every SMEM start, lbo, sbo, base offset and swizzle: nvgpu-lean's wgmma decoder reads each field as given" },
