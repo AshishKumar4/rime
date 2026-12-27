@@ -557,7 +557,13 @@ fn stage_exponents(body: &mut Vec<String>, dk: u32, hv: u32) {
 fn publish_copies(body: &mut Vec<String>, core: bool) {
     body.push("cp.async.commit_group;".into());
     body.push("cp.async.wait_group 0;".into());
-    if core {
+    publish_tiles(body, core);
+}
+
+/// Order shared stores before the next consumer. A matrix read by the
+/// asynchronous proxy needs its fence before the block rendezvous.
+fn publish_tiles(body: &mut Vec<String>, asynchronous: bool) {
+    if asynchronous {
         body.push("fence.proxy.async.shared::cta;".into());
     }
     body.push("bar.sync 0;".into());
@@ -998,10 +1004,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
             body.push("st.shared.v2.b32 [%r_aptr], {%r_pk0, %r_pk1};".into());
         });
     }
-    if core_matrix {
-        body.push("fence.proxy.async.shared::cta;".into());
-    }
-    body.push("bar.sync 0;".into());
+    publish_tiles(&mut body, core_matrix);
 
     // 5. `W = T (beta K 2^g)` and `U = T (beta V)` stored as each product finishes.
     for (dst, src, base, width, padded, tag) in [
@@ -1562,10 +1565,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         let documents = documents_within(spec);
         let by_key = matches!(req.decay, DecayKind::PerKeyDim);
         carry.publish(body, spec, ex2);
-        if core_matrix && delta {
-            body.push("fence.proxy.async.shared::cta;".into());
-        }
-        body.push("bar.sync 0;".into());
+        publish_tiles(body, core_matrix && delta);
         if spec.requested_chunks > 0 {
             body.push("@%p_oob bra L_CHUNK_SKIP;".into());
         }
@@ -1693,10 +1693,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                 body.push("st.shared.v2.b32 [%r_saddr], {%r_pk0, %r_pk1};".into());
             });
         }
-        if core_matrix {
-            body.push("fence.proxy.async.shared::cta;".into());
-        }
-        body.push("bar.sync 0;".into());
+        publish_tiles(body, core_matrix);
 
         // 4. The state and its adjoint have the same fragment layout.
         for row in (0..dk_pad).step_by(CHUNK as usize) {
@@ -2091,10 +2088,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
             decay_columns(body, spec, core_matrix, true);
         });
     }
-    if core_matrix {
-        body.push("fence.proxy.async.shared::cta;".into());
-    }
-    body.push("bar.sync 0;".into());
+    publish_tiles(&mut body, core_matrix);
 
     // Reuse the retired keys and exponents for V_new and the entering state.
     replace_tokens(&mut body, core_matrix, "%rd_vn_v", "%r_vn_addr", bv, token_stride(hv, dv), "VN");
@@ -2111,10 +2105,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
         &mut body, storage, "%rd_src", "%r_h16_addr", (dk_pad, &dk.to_string()), (bv, bv),
         u64::from(dv), core_matrix, THREADS, "H",
     );
-    if core_matrix {
-        body.push("fence.proxy.async.shared::cta;".into());
-    }
-    body.push("bar.sync 0;".into());
+    publish_tiles(&mut body, core_matrix);
 
     // 4. `O = (Q 2^g) H_c + S V_new` a slice of values at a time, both products accumulating together.
     body.push(format!("mul.lo.u64 %rd_dst, %rd_row, {};", token_stride(hv, dv) * u64::from(out_bytes)));
@@ -2184,6 +2175,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
 /// The scaled keys retire after `dW (K 2^g)^T`. Their storage then holds `T` beside `dT` and later `dS`.
 /// The values retire after `dU V^T`. Their space holds `X`, the Gram matrix or the scaled inverse.
 /// Keywise exponents use both value tiles before the values arrive and again after the value gradient leaves.
+/// Without those exponents, a separate read operand lets K defer its load until dU has retired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkWuBwdLayout {
     pub vecs_off: u32,
@@ -2213,8 +2205,11 @@ pub fn derive_chunk_wu_bwd_layout(
 ) -> Result<ChunkWuBwdLayout, RecurrencePlanError> {
     let (mut tiles, dk) = chunk_storage(key_dim)?;
     let vecs_off = tiles.tile(CHUNK, 4, 4)?;
+    let by_key = matches!(decay, DecayKind::PerKeyDim);
     let r_off = if reads { tiles.tile(CHUNK, dk, 2)? } else { 0 };
-    let k_off = tiles.tile(CHUNK, dk, 2)?;
+    // Only the erase vector is needed before dV. For keywise decay the
+    // later value space belongs to exponents, so reserve K from the start.
+    let early_k = if reads && !by_key { None } else { Some(tiles.tile(CHUNK, dk, 2)?) };
 
     // The scaled keys retire before the two inverse-sized matrices.
     let mut inverse = tiles;
@@ -2232,11 +2227,19 @@ pub fn derive_chunk_wu_bwd_layout(
     let v_off = tiles.tile(CHUNK, value_dim, 2)?;
     let f2_off = gram.tile(CHUNK, CHUNK, 4)?;
     tiles.overlay(gram)?;
+    let mut keys = tiles;
     let du_off = tiles.tile(CHUNK, value_dim, 2)?;
-    let by_key = matches!(decay, DecayKind::PerKeyDim);
+    let k_off = match early_k {
+        Some(k) => k,
+        None => {
+            let k = keys.tile(CHUNK, dk, 2)?;
+            tiles.overlay(keys)?;
+            k
+        }
+    };
     let gk_off = if by_key { gates.tile(CHUNK, key_dim, 4)? } else { 0 };
     tiles.overlay(gates)?;
-    let ts_off = if by_key { t_off } else { f2_off };
+    let ts_off = if decay == DecayKind::PerHead { f2_off } else { t_off };
     let f1_off = tiles.tile(CHUNK, CHUNK, 4)?;
     let total_bytes = tiles.bytes();
     Ok(ChunkWuBwdLayout {
@@ -2431,7 +2434,13 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     // The value operands and the keywise gates share storage. Headwise
     // gates leave it free to begin loading both value operands immediately.
     let values = [("%rd_v", "%r_v_addr", "V"), ("%rd_du", "%r_du_addr", "DU")];
-    stage_tokens(&mut body, core_matrix, "%rd_k", "%r_k_addr", (dk, dk_pad), token_stride(hk, dk), "K");
+    let keys = |body: &mut Vec<String>| {
+        stage_tokens(body, core_matrix, "%rd_k", "%r_k_addr", (dk, dk_pad), token_stride(hk, dk), "K");
+    };
+    let keys_after_du = layout.k_off == layout.du_off;
+    if !keys_after_du {
+        keys(&mut body);
+    }
     if spec.reads {
         stage_tokens(&mut body, core_matrix, "%rd_r", "%r_r_addr", (dk, dk_pad), token_stride(hk, dk), "R");
     }
@@ -2495,10 +2504,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             replace_tokens(&mut body, core_matrix, src, dst, dv, token_stride(hv, dv), tag);
         }
     }
-    if core_matrix {
-        body.push("fence.proxy.async.shared::cta;".into());
-    }
-    body.push("bar.sync 0;".into());
+    publish_tiles(&mut body, core_matrix);
 
     // One warp owns 16 columns. Each lane folds eight rows of four
     // adjacent columns, then exchanges sums with the other seven owners.
@@ -2618,10 +2624,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         stage_inverse(&mut body);
     }
     fold(&mut body, Columns::Write);
-    if core_matrix {
-        body.push("fence.proxy.async.shared::cta;".into());
-    }
-    body.push("bar.sync 0;".into());
+    publish_tiles(&mut body, core_matrix);
     // `T`'s columns scaled by `beta_c 2^g_c` (`decayed`) or `beta_c`, in the tokens' dtype.
     let scaled_t = |body: &mut Vec<String>, decayed: bool, dst: &str, tag: &str| {
         // Each lane reads the same four columns on every iteration.
@@ -2648,10 +2651,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             }
             store_quad(body, core_matrix, dst, c * 2, dtype);
         });
-        if core_matrix {
-            body.push("fence.proxy.async.shared::cta;".into());
-        }
-        body.push("bar.sync 0;".into());
+        publish_tiles(body, core_matrix);
     };
     // The value adjoint uses the same scaled inverse as the key adjoint unless a head
     // decay enters the latter. With keywise decay, finish dV before storing exponents again.
@@ -2672,10 +2672,6 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             off += n;
         }
     };
-    if by_key {
-        scaled_t(&mut body, false, "%r_f2_addr", "TSV");
-        value_gradient(&mut body, "%r_f2_addr");
-    }
     // 4. X = dT T^T. Drain directly into the retired value tile,
     // disjoint from the dT rows that ldmatrix reads across lanes.
     emit_rec_bwd_tc_mma_ss(
@@ -2683,10 +2679,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         false, "WB_X",
     );
     MatrixResult::Inverse.emit(&mut body, family, spec);
-    if core_matrix {
-        body.push("fence.proxy.async.shared::cta;".into());
-    }
-    body.push("bar.sync 0;".into());
+    publish_tiles(&mut body, core_matrix);
 
     // 5. `F1 = T^T X` (`dM` its negated strict lower part) and `F2 = K K^T`, the keys' Gram matrix: a key
     //    dimension's decay each pair's own inside the keys' sum, `F2[i, j] = sum_d K[i, d] K[j, d] 2^(g[i, d] -
@@ -2697,6 +2690,16 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     );
     emit_drain_tc_to_smem_f32(&mut body, family, c, "%r_f1_addr", 0, 0, c, None, "WB_TX");
     body.push("bar.sync 0;".into());
+
+    // T has retired. Scale it in place for both gradients unless the
+    // key gradient has its own head decay. In that case keep T and use
+    // the vacated X tile until the Gram product needs it.
+    scaled_t(&mut body, false, "%r_ts_addr", "TSV");
+    value_gradient(&mut body, "%r_ts_addr");
+    if keys_after_du {
+        keys(&mut body);
+        publish_copies(&mut body, core_matrix);
+    }
     if by_key {
         // dV has retired. Replace both value tiles with the cumulative exponents.
         let stride = token_stride(hv, dk);
@@ -2772,16 +2775,18 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         }
         body.push("L_ROW_DONE:".into());
     });
-    body.push("bar.sync 0;".into());
+    // Head decay publishes dS with its scaled inverse. Keywise decay
+    // reads dS on the lanes. Without decay, dS goes straight to MMA.
+    publish_tiles(&mut body, core_matrix && req.decay == DecayKind::None);
     // 7. Subtract later tokens' contribution to the exponent gradient.
     if by_head {
         fold(&mut body, Columns::Later);
+        scaled_t(&mut body, true, "%r_ts_addr", "TSK");
     }
 
     // 8. `dK = (T diag(beta 2^g))^T dW + dS K + dS^T K` a slice of keys at a time, the three products together; a key
     //    dimension's decay `(T diag(beta))^T dW` on the tensor cores and the rest on the threads
     //    (`gram::pull`), with the exponents' gradient.
-    scaled_t(&mut body, by_head, "%r_ts_addr", "TSK");
     body.push(format!("mul.lo.u64 %rd_dst, %rd_row, {};", token_stride(hv, dk) * 2));
     body.push("add.u64 %rd_dst, %rd_dst, %rd_dk;".into());
     if by_key {
@@ -2838,15 +2843,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         off += n;
     }
 
-    // Keywise dV was stored before reusing its shared memory for the exponent tile.
-    if !by_key {
-        if by_head {
-            scaled_t(&mut body, false, "%r_ts_addr", "TSV");
-        }
-        value_gradient(&mut body, "%r_ts_addr");
-    }
-
-    // 10. The write gates' and exponents' gradients of the chunk's tokens.
+    // 9. The write gates' and exponents' gradients of the chunk's tokens.
     body.push("setp.lt.u32 %p_rowok, %r_tid, %r_valid;".into());
     body.push("@!%p_rowok bra L_VOUT_DONE;".into());
     body.push("cvt.u64.u32 %rd_tmp, %r_tid;".into());
@@ -4049,11 +4046,19 @@ mod tests {
             let mut spec = wu_spec(TargetSm::Sm86, decay, t as u32, d as u32, d as u32);
             // All six training launches must fit together at this shape.
             let stage = |kind| ChunkRecurrenceBwdSpec { req: RecurrencePlanRequest { kind, ..spec.req }, ..spec };
-            emit_recurrence_chunk_fwd_wu_ptx(stage(ChunkIntra)).unwrap();
+            let wy = stage(ChunkIntra);
+            emit_recurrence_chunk_fwd_wu_ptx(wy).unwrap();
+            emit_recurrence_chunk_wu_bwd_ptx(wy).unwrap();
+            if decay == DecayKind::PerHead {
+                // At 128 columns the independent erase reads fill the
+                // A10 tile. K has to wait for dU before it can arrive.
+                let untied = ChunkRecurrenceBwdSpec { reads: true, ..wy };
+                emit_recurrence_chunk_fwd_wu_ptx(untied).unwrap();
+                emit_recurrence_chunk_wu_bwd_ptx(untied).unwrap();
+            }
             emit_recurrence_chunk_fwd_h_ptx(stage(ChunkState)).unwrap();
             let output = stage(ChunkOutput);
             emit_recurrence_chunk_bwd_dq_dh_ptx(stage(ChunkBwdDqDh)).unwrap();
-            emit_recurrence_chunk_wu_bwd_ptx(stage(ChunkIntra)).unwrap();
             spec.req.kind = ChunkBwdWyKey;
             let gates = |width| if decay == DecayKind::PerHead { 1 } else { width };
             if decay == DecayKind::PerKeyDim {
