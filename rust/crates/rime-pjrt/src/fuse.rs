@@ -590,6 +590,7 @@ impl Fuser<'_> {
             })
             .collect();
         let args: HashSet<Value> = args.iter().map(|value| is(*value)).collect();
+        let within_bases: HashSet<Value> = views.within.values().map(|(of, _)| is(*of)).collect();
         let mut chained: Vec<Work> = Vec::with_capacity(work.len());
         // Whether `next` reads, under another name, the bytes of what `before` stores: a phase is bound to what it reads
         // by its name, and a kernel that read what it stores, as what it was given, would read it before it is there.
@@ -631,10 +632,29 @@ impl Fuser<'_> {
                 let fits = before.reads.len() + given.len() + before.writes.len() + next.writes.len() <= MOST_BUFFERS;
                 let updates = next.updates().into_iter().all(|(_, input)| {
                     let value = next.reads[input];
-                    given.contains(&input) || (over(value) && next.reads.iter().filter(|read| **read == value).count() == 1)
+                    if given.contains(&input) {
+                        !before.reads.iter().any(|read| views.overlaps(self.program, *read, value))
+                    } else {
+                        over(value) && next.reads.iter().filter(|read| **read == value).count() == 1
+                    }
                 });
-                let own = !renamed(before, &next);
-                if !(waits && fits && updates && own && matches!(next.doing, Doing::Loops(_))) {
+                let keeps_before = !before.updates().iter().any(|(_, input)| {
+                    let value = before.reads[*input];
+                    given.iter().any(|&at| views.overlaps(self.program, next.reads[at], value))
+                });
+                let own = !renamed(before, &next) && keeps_before;
+                let Doing::Loops(loops) = &next.doing else {
+                    return None;
+                };
+                // Keep whole-slice assemblies of viewed stacks standalone so `Placer::update_parts`
+                // can route layer updates directly into the donated stack and omit the copy.
+                let elidable_assembly = !within_bases.is_empty()
+                    && (0..next.writes.len()).any(|out| {
+                        let prior = loops.in_place.iter().find_map(|&(o, i)| (o == out).then_some(i));
+                        assembled(loops, out, prior).is_some()
+                            && prior.is_none_or(|p| within_bases.contains(&is(next.reads[p])))
+                    });
+                if !(waits && fits && updates && own && !elidable_assembly) {
                     return None;
                 }
                 Some((phase(before)?, phase(&next)?))

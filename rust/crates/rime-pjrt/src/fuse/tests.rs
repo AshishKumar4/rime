@@ -2028,22 +2028,29 @@ fn streaming_columns_keep_a_full_window_in_flight() {
     }
 }
 
-/// A grid of full vectors can occupy a smaller part of the same architecture while leaving SMs idle
-/// on the larger one. The emitted launch must agree with the thread count used by fusion on each.
+/// A folding grid of full vectors can occupy a smaller part of the same architecture while leaving
+/// SMs idle on the larger one, whereas a non-folding loop always vectorizes regardless of processor
+/// count. The emitted launch must agree with the thread count used by fusion on each.
 #[test]
 fn column_vectors_use_the_devices_own_processor_count() {
     let count = 1 << 20;
-    let buffer = Buffer { ty: Ty::F32, count };
-    let part = Part {
+    let out = Buffer { ty: Ty::F32, count };
+    let input = Buffer { ty: Ty::F32, count: 2 * count };
+    let folding = Part {
         dims: vec![count],
-        nodes: vec![loops::Node::Load { input: 0, at: Index::dim(0) }, loops::Node::Unary(loops::Unary::Abs, 0)],
-        fold: None,
+        nodes: vec![
+            loops::Node::Const(Ty::F32, 0),
+            loops::Node::Held(0),
+            loops::Node::Load { input: 0, at: Index::ravel(&[Index::dim(1), Index::dim(0)], &[2, count]) },
+            loops::Node::Binary(loops::Binary::Add, 1, 2),
+        ],
+        fold: Some(loops::Fold::alone(vec![2], vec![0], vec![3])),
         stores: vec![Store::new(0, Index::dim(0), 1)],
     };
-    let op = Loops { inputs: vec![buffer], outputs: vec![buffer], parts: vec![part], in_place: Vec::new() };
-    let grid_threads = |sm_count| {
+    let fold_op = Loops { inputs: vec![input], outputs: vec![out], parts: vec![folding], in_place: Vec::new() };
+    let grid_threads = |op: &Loops, sm_count| {
         let target = DeviceTarget { sm_major: 9, sm_count, ..B200 };
-        let launch = loops::compile_loops(&op, &target).unwrap();
+        let launch = loops::compile_loops(op, &target).unwrap();
         let abi = &launch.kernel.formal_abi;
         let device = launch.kernel.module.target_sm;
         let run = abi.eval_launch(device, &launch.args, &launch.rets, &[], None).unwrap();
@@ -2052,7 +2059,21 @@ fn column_vectors_use_the_devices_own_processor_count() {
         assert_eq!(threads, op.steps(parallel).unwrap());
         threads
     };
-    assert!(grid_threads(114) < grid_threads(132));
+    assert!(grid_threads(&fold_op, 114) < grid_threads(&fold_op, 132));
+
+    // A non-folding loop below `device.resident` (such as a 256-row decode layout loop of
+    // 1,572,864 bf16 elements on a 132-SM H100) still walks in 16-byte vectors.
+    let layout_count = 1_572_864;
+    let layout_buf = Buffer { ty: Ty::Bf16, count: layout_count };
+    let plain = Part {
+        dims: vec![layout_count],
+        nodes: vec![loops::Node::Load { input: 0, at: Index::dim(0) }, loops::Node::Unary(loops::Unary::Abs, 0)],
+        fold: None,
+        stores: vec![Store::new(0, Index::dim(0), 1)],
+    };
+    let plain_op = Loops { inputs: vec![layout_buf], outputs: vec![layout_buf], parts: vec![plain], in_place: Vec::new() };
+    assert_eq!(grid_threads(&plain_op, 114), layout_count / 8);
+    assert_eq!(grid_threads(&plain_op, 132), layout_count / 8);
 }
 
 /// A product whose kernel's blocks leave most of a device's processors idle, as a router's of a few rows into a few
