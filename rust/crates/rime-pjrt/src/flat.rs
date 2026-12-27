@@ -3,7 +3,7 @@
 //! Calls are written out, each time with values of its own. What a loop hands from turn to turn as it was is no state
 //! of it but a value from around it. Composites keep their definitions, each its own.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use crate::Error;
 use crate::number::{Class, Element, Number};
@@ -12,17 +12,7 @@ use crate::program::{Binary, Body, Compare, Composite, Function, Literal, Node, 
 /// `program` in that form.
 pub(crate) fn flat(program: &Program) -> Result<Program, Error> {
     let main = program.main();
-    let mut to = Program {
-        name: program.name.clone(),
-        values: Vec::new(),
-        functions: Vec::new(),
-        main: 0,
-        bodies: Vec::new(),
-        replicas: program.replicas,
-        partitions: program.partitions,
-        origins: BTreeMap::new(),
-        links: program.links.clone(),
-    };
+    let mut to = program.empty_like();
     let mut writer = Writer { from: program, to: &mut to, names: HashMap::new(), within: false, bodies: Vec::new() };
     // The function comes first, and its body once it is written.
     writer.to.functions.push(Function { body: 0, ..main.clone() });

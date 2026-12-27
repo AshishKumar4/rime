@@ -4071,3 +4071,52 @@ fn lossless_cast_roundtrip_on_gemm_operands_keeps_hardware_tma() {
     assert_ne!(got[2], std::f32::consts::PI, "lossy f32->bf16->f32 must still round pi");
     assert_ne!(&out[0][1][0..2], &input_b[0..2], "lossy bf16->f16->bf16 must still overflow 1e10");
 }
+
+/// Raw JAX StableHLO exports before CHLO legalization carry `chlo.square`; lowering it to
+/// `Op::Binary(Binary::Multiply)` lets offline `steps` and `PJRT_Compile` run them directly,
+/// including inside scalar reduction bodies.
+#[test]
+fn chlo_square_lowers_to_multiply_and_runs_on_gpu() {
+    let mlir = r#"
+"builtin.module"() <{sym_name = "jit_chlo_square"}> ({
+  "func.func"() <{function_type = (tensor<8xf32>) -> (tensor<8xf32>, tensor<f32>), sym_name = "main", sym_visibility = "public"}> ({
+  ^bb0(%x: tensor<8xf32>):
+    %sq = "chlo.square"(%x) : (tensor<8xf32>) -> tensor<8xf32>
+    %z = "stablehlo.constant"() <{value = dense<0.000000e+00> : tensor<f32>}> : () -> tensor<f32>
+    %sum = "stablehlo.reduce"(%sq, %z) <{dimensions = array<i64: 0>}> ({
+    ^bb0(%acc: tensor<f32>, %val: tensor<f32>):
+      %next = "stablehlo.add"(%acc, %val) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+      "stablehlo.return"(%next) : (tensor<f32>) -> ()
+    }) : (tensor<8xf32>, tensor<f32>) -> tensor<f32>
+    "func.return"(%sq, %sum) : (tensor<8xf32>, tensor<f32>) -> ()
+  }) : () -> ()
+}) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()
+"#;
+    let prog = Program::read(mlir.as_bytes()).expect("chlo.square must parse");
+    assert!(prog.unknown().is_empty());
+    let mut rng = Maker::new(207320).random;
+    let (_, found, want) = both_on(&prog, &mut rng, B200);
+    assert_eq!(found, want);
+}
+
+/// Offline CUDA topologies for H100, B200, and B300 must match live driver-reported
+/// `(sm_major, sm_minor, arch_suffix, sm_count, smem_per_block_optin, l2_bytes)` to the byte so
+/// offline-compiled artifacts deserialize cleanly onto real hardware.
+#[test]
+fn offline_cuda_targets_match_driver_reported_h100_b200_b300_devices() {
+    let mlir = include_str!("../../tests/fixtures/add_one.generic.mlir").as_bytes();
+    // Driver-reported `CU_DEVICE_ATTRIBUTE_*` hardware specs for NVIDIA H100 SXM (sm_90a),
+    // B200 SXM (sm_100a), and B300 SXM (sm_103a) matching `rime_facts::catalog` entries.
+    for (sku, sm_major, sm_minor, sm_count, clock_mhz, l2_bytes) in [
+        ("h100:1", 9, 0, 132, 1980, 52_428_800),
+        ("b200:1", 10, 0, 148, 1965, 132_644_864),
+        ("b300:1", 10, 3, 148, 2032, 132_120_576),
+    ] {
+        let live = DeviceTarget { sm_major, sm_minor, sm_count, clock_mhz, l2_bytes, ..B200 };
+        let offline = Target::cuda_offline(sku, &[]).expect("offline target");
+        let exec = crate::client::Executable::compile_offline(&offline, mlir, &[]).expect("offline compile");
+        let bytes = exec.serialize().expect("serialize");
+        crate::serial::read(&bytes, Some(&live))
+            .unwrap_or_else(|e| panic!("{sku} offline target {:?} failed live load: {e}", offline.device));
+    }
+}

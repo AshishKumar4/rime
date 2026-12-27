@@ -3604,9 +3604,11 @@ fn plan_pair<'a>(
             &spec.req, tile, &facts, spec.b_kn, hooks, pair,
         );
         let times = (seconds(&whole, false)?, seconds(&plan, true)?);
-        if !finished_splits(sums_spec.req, plan, facts)
-            || matches!(times, (Some(single), Some(split)) if split >= single)
-        {
+        let reject = match times {
+            (Some(single), Some(split)) => split >= single,
+            _ => !finished_splits(sums_spec.req, plan, facts),
+        };
+        if reject {
             return Ok(None);
         }
     }

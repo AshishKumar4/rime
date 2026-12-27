@@ -10,9 +10,10 @@ use std::path::Path;
 
 use rime_canon::framing::DigestWriter;
 use rime_facts::TargetSm;
+use rime_ptx::codegen::floor::{Choice, Evidence, Serial, certify_serial};
 use rime_ptx::codegen::gemm::GemmKernelKind;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
-use rime_ptx::codegen::tma::BufferContract;
+use rime_ptx::codegen::tma::{BufferContract, KernelParamBinding};
 use rime_ptx::ptxas::assemble_ptx;
 
 use crate::stage4_attention::{Stage4AttentionKind, Stage4AttentionPlan};
@@ -64,6 +65,73 @@ pub struct EmittedKernel {
 /// Compiles a planned `"__rime$kernel"` call after XLA `LayoutAssignment`.
 pub fn compile_kernel(req: &CompileKernelRequest) -> Result<CompileKernelResponse, XlaError> {
     compile_kernel_with_abi(req).map(|compiled| compiled.response)
+}
+
+/// Certifies the chosen multi-launch compiled pipeline among semantically equivalent
+/// alternatives (for example, direct vs split-K sums+finish, or unfused `[norm, gemm]`
+/// vs fused `[split_norm, hooked_gemm]`), lowering each emitted launch to its `nvgpu-lean`
+/// hardware floor (`Evidence::of`) and verifying `Rime.Flight.checked_rewrite_pipeline_gap`
+/// via [`certify_serial`].
+///
+/// The caller is responsible for establishing semantic equivalence across all supplied
+/// pipelines (`hequiv` in `Rime.Flight.checked_rewrite_pipeline_gap`); this function certifies
+/// that the selected pipeline's quoted price is minimal among the candidates and bounded below
+/// by the emitted hardware floors.
+pub fn certify_compiled_pipelines(
+    pipelines: &[(&[&CompiledKernel], f64)],
+    selected: usize,
+) -> Result<Choice, XlaError> {
+    if pipelines.is_empty() {
+        return Err(XlaError::Verification(
+            "certify_compiled_pipelines requires at least one pipeline".into(),
+        ));
+    }
+    let mut all_evidences: Vec<(Vec<Evidence>, f64)> = Vec::with_capacity(pipelines.len());
+    for &(compiled_seq, quoted_seconds) in pipelines {
+        if !quoted_seconds.is_finite() || quoted_seconds < 0.0 {
+            return Err(XlaError::Verification(format!(
+                "invalid quoted_seconds {quoted_seconds}"
+            )));
+        }
+        let mut seq_ev = Vec::new();
+        for compiled in compiled_seq {
+            for emitted in &compiled.emitted {
+                let scalars: Vec<KernelParamBinding> = emitted
+                    .scalars
+                    .iter()
+                    .copied()
+                    .map(KernelParamBinding::ScalarF32Bits)
+                    .collect();
+                let ev = Evidence::of(&emitted.kernel, &emitted.args, &emitted.rets, &scalars)
+                    .map_err(|why| {
+                        XlaError::Verification(format!("emitted floor evidence failed: {why}"))
+                    })?;
+                seq_ev.push(ev);
+            }
+        }
+        if seq_ev.is_empty() {
+            return Err(XlaError::Verification(
+                "each certified pipeline must contain at least one launch".into(),
+            ));
+        }
+        all_evidences.push((seq_ev, quoted_seconds));
+    }
+    let sku_name = all_evidences[0].0[0].bound.gpu.as_str();
+    let sku = rime_facts::bounds::SkuBounds::for_sku(sku_name)
+        .map_err(|e| XlaError::Verification(format!("SKU bounds for {sku_name}: {e:?}")))?;
+    let refs: Vec<(Vec<&Evidence>, u128)> = all_evidences
+        .iter()
+        .map(|(evs, secs)| {
+            let quoted_cycles = (secs * (sku.clock_mhz as f64) * 1e6).ceil() as u128;
+            (evs.iter().collect(), quoted_cycles)
+        })
+        .collect();
+    let serials: Vec<Serial<'_>> = refs
+        .iter()
+        .map(|(launches, quoted)| Serial { launches: launches.as_slice(), quoted: *quoted })
+        .collect();
+    certify_serial(&serials, selected)
+        .map_err(|why| XlaError::Verification(format!("pipeline optimality certification failed: {why}")))
 }
 
 /// The selected family plan and its temporary buffers. A single source
@@ -1032,5 +1100,245 @@ mod tests {
             describe_custom_call_attributes(&format!("{{x = {{a = 1, b = [2, 3]}}, plan_b64 = \"{b64}\"}}")),
             expected
         );
+    }
+
+    #[test]
+    fn certify_compiled_pipelines_certifies_split_k_and_equivalent_rewrite_pipelines() {
+        use crate::plan::{PlanOutcome, plan_region_with_output_dims};
+        use crate::schema::{COMPOSITE_ROW_NORM_FWD, COMPOSITE_STAGE4_GEMM};
+        use crate::wire::{ArchSuffix, AttrValue, DeviceTarget, Dtype, RegionPlanRequest, TensorDesc};
+
+        let b300 = DeviceTarget {
+            sm_major: 10,
+            sm_minor: 3,
+            arch_suffix: ArchSuffix::Accelerated,
+            sm_count: 148,
+            clock_mhz: 2100,
+            smem_per_block_optin: 232_448,
+            l2_bytes: 132_644_864,
+            driver_ptx_major: 9,
+            driver_ptx_minor: 0,
+        };
+        let desc = |dtype, dims: Vec<u64>| {
+            let rank = dims.len();
+            TensorDesc { dtype, dims, minor_to_major: (0..rank as u32).rev().collect() }
+        };
+        let plan_and_emit = |name: &str, operands: Vec<TensorDesc>, results: Vec<TensorDesc>, attrs: Vec<(String, AttrValue)>| {
+            let req = RegionPlanRequest {
+                composite_name: name.into(),
+                composite_version: 1,
+                target: b300,
+                operands: operands.clone(),
+                results: results.clone(),
+                attrs,
+                has_inplace_accumulator: false,
+            };
+            let detailed = plan_region_with_output_dims(&req).expect("plan_region_with_output_dims");
+            let secs = detailed.gemm_seconds().expect("gemm_seconds");
+            let PlanOutcome::Accepted(plan) = detailed.outcome else {
+                panic!("{name} must plan on B300");
+            };
+            let backend_config = plan.backend_config.clone();
+            let compiled = compile_kernel_with_abi(&CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: b300,
+                operands,
+                results,
+                output_aliases: plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("compile_kernel_with_abi");
+            (compiled, secs, backend_config)
+        };
+
+        // 1. Direct single-launch vs two-launch split-K pair (`[direct]` vs `[sums, finish]`).
+        let a = desc(Dtype::Bf16, vec![64, 512]);
+        let b = desc(Dtype::Bf16, vec![128, 512]);
+        let y = desc(Dtype::Bf16, vec![64, 128]);
+        let (direct_k, direct_s, _) = plan_and_emit(
+            COMPOSITE_STAGE4_GEMM,
+            vec![a.clone(), b.clone()],
+            vec![y.clone()],
+            vec![
+                ("output_dtype".into(), AttrValue::Str("bf16".into())),
+                ("requested_splits".into(), AttrValue::I64(1)),
+            ],
+        );
+        let (split_k, split_s, _) = plan_and_emit(
+            COMPOSITE_STAGE4_GEMM,
+            vec![a.clone(), b.clone()],
+            vec![y.clone()],
+            vec![
+                ("output_dtype".into(), AttrValue::Str("bf16".into())),
+                ("requested_splits".into(), AttrValue::I64(2)),
+            ],
+        );
+        assert_eq!(direct_k.emitted.len(), 1);
+        assert_eq!(split_k.emitted.len(), 2);
+        let (ds, ss) = (direct_s.unwrap(), split_s.unwrap());
+        let direct_seq = [&direct_k];
+        let split_seq = [&split_k];
+        let alts: [(&[&CompiledKernel], f64); 2] = [(&direct_seq, ds), (&split_seq, ss)];
+        let best = usize::from(ss < ds);
+        let choice = certify_compiled_pipelines(&alts, best).expect("best split/direct must certify");
+        assert_eq!(choice.selected, best);
+        assert!(choice.lower > 0 && choice.price >= choice.lower);
+        assert!(certify_compiled_pipelines(&alts, 1 - best).is_err());
+
+        // 2. Real semantically equivalent rewrite pipeline produced by `rewrite_graph_admitted`:
+        //    unfused `[row_norm_fwd(x, sc) -> (y, msq), bare_gemm(y, w)]` vs
+        //    fused `[stats_only_row_norm_fwd(x) -> (y_unused, msq), hooked_rms_gemm(x, w, msq, sc)]`,
+        //    both priced in the same currency (rows model seconds + GEMM `gemm_seconds`).
+        use crate::stage4_rows::Stage4RowsPlan;
+        use rime_fusion::RewriteOptions;
+        use rime_fusion::ir::{AttrVal, Dtype as FusionDtype, Graph, Op as FusionOp, Shape as FusionShape};
+        use rime_ptx::codegen::cost::{RowPriceSpec, row_plan_seconds};
+        use rime_ptx::codegen::rows::RowNormPriceOpts;
+        let (rows, cols, out_n) = (512u32, 1024u32, 128u32);
+        let facts = crate::device_facts(TargetSm::Sm103a, b300.smem_per_block_optin, b300.sm_count).unwrap();
+        let row_norm_s = |backend_config: &[u8]| match Stage4RowsPlan::decode(backend_config).unwrap().0 {
+            Stage4RowsPlan::RowNorm {
+                spec,
+                backward,
+                out_dtype,
+                weight_dtype,
+                gate_dtype,
+                branch_dtype,
+                ..
+            } => row_plan_seconds(
+                RowPriceSpec::RowNorm {
+                    spec,
+                    backward,
+                    fixed_ctas: None,
+                    opts: RowNormPriceOpts {
+                        out_dtype,
+                        weight_dtype,
+                        gate_dtype,
+                        branch_dtype,
+                        ..Default::default()
+                    },
+                },
+                rows,
+                cols,
+                &facts,
+            )
+            .unwrap(),
+            other => panic!("expected RowNorm plan, got {other:?}"),
+        };
+
+        let x_d = desc(Dtype::Bf16, vec![rows.into(), cols.into()]);
+        let sc_d = desc(Dtype::F32, vec![cols.into()]);
+        let msq_d = desc(Dtype::F32, vec![rows.into()]);
+        let w_d = desc(Dtype::Bf16, vec![cols.into(), out_n.into()]);
+        let out_d = desc(Dtype::Bf16, vec![rows.into(), out_n.into()]);
+        let (unfused_norm_k, _, unfused_norm_cfg) = plan_and_emit(
+            COMPOSITE_ROW_NORM_FWD,
+            vec![x_d.clone(), sc_d.clone()],
+            vec![x_d.clone(), msq_d.clone()],
+            vec![
+                ("kind".into(), AttrValue::Str("rmsnorm".into())),
+                ("after_cast".into(), AttrValue::Bool(true)),
+                ("eps".into(), AttrValue::F64(1e-6)),
+            ],
+        );
+        let (bare_gemm_k, bare_gemm_s, _) = plan_and_emit(
+            COMPOSITE_STAGE4_GEMM,
+            vec![x_d.clone(), w_d.clone()],
+            vec![out_d.clone()],
+            vec![("b_layout".into(), AttrValue::Str("kn".into()))],
+        );
+
+        let mut g = Graph::default();
+        let (_, gx) = g.push_node(FusionOp::Parameter(0), vec![], vec![FusionShape::new(FusionDtype::Bf16, [512, 1024])]);
+        let (_, gsc) = g.push_node(FusionOp::Parameter(1), vec![], vec![FusionShape::new(FusionDtype::F32, [1024])]);
+        let (_, gw) = g.push_node(FusionOp::Parameter(2), vec![], vec![FusionShape::new(FusionDtype::Bf16, [1024, 128])]);
+        let (_, gnorm) = g.push_node(
+            FusionOp::Composite {
+                name: COMPOSITE_ROW_NORM_FWD.into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                    ("after_cast".into(), AttrVal::Bool(true)),
+                    ("eps".into(), AttrVal::F64(1e-6)),
+                ],
+            },
+            vec![gx[0], gsc[0]],
+            vec![
+                FusionShape::new(FusionDtype::Bf16, [512, 1024]),
+                FusionShape::new(FusionDtype::F32, [512]),
+            ],
+        );
+        let (_, gmm) = g.push_node(
+            FusionOp::Composite {
+                name: COMPOSITE_STAGE4_GEMM.into(),
+                version: 1,
+                attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
+            },
+            vec![gnorm[0], gw[0]],
+            vec![FusionShape::new(FusionDtype::Bf16, [512, 128])],
+        );
+        g.outputs = vec![gmm[0]];
+        let rw = crate::fusion_wire::rewrite_graph_admitted(&g, b300, &RewriteOptions::default())
+            .expect("rms split rewrite must succeed");
+        assert_eq!(rw.replacements.len(), 2);
+        let rep_to_wire = |rep: &rime_fusion::ir::Replacement| {
+            let to_desc = |s: &rime_fusion::ir::SlotShape| {
+                let dt = match s.dtype {
+                    FusionDtype::Bf16 => Dtype::Bf16,
+                    FusionDtype::F32 => Dtype::F32,
+                    other => panic!("unexpected dtype {other:?}"),
+                };
+                desc(dt, s.composite_dims.clone())
+            };
+            let attrs = rep
+                .attrs
+                .iter()
+                .map(|(k, v)| {
+                    let wv = match v {
+                        AttrVal::Bool(b) => AttrValue::Bool(*b),
+                        AttrVal::I64(i) => AttrValue::I64(*i),
+                        AttrVal::F64(f) => AttrValue::F64(*f),
+                        AttrVal::Str(s) => AttrValue::Str(s.clone()),
+                        AttrVal::I64List(xs) => AttrValue::I64List(xs.clone()),
+                    };
+                    (k.clone(), wv)
+                })
+                .collect();
+            (
+                rep.operands.iter().map(to_desc).collect::<Vec<_>>(),
+                rep.results.iter().map(to_desc).collect::<Vec<_>>(),
+                attrs,
+            )
+        };
+        let split_norm_rep = rw
+            .replacements
+            .iter()
+            .find(|r| r.composite_name == COMPOSITE_ROW_NORM_FWD)
+            .expect("split norm replacement");
+        let hooked_gemm_rep = rw
+            .replacements
+            .iter()
+            .find(|r| r.composite_name == COMPOSITE_STAGE4_GEMM)
+            .expect("hooked gemm replacement");
+        let (sn_ops, sn_rets, sn_attrs) = rep_to_wire(split_norm_rep);
+        let (hg_ops, hg_rets, hg_attrs) = rep_to_wire(hooked_gemm_rep);
+        let (split_norm_k, _, split_norm_cfg) = plan_and_emit(COMPOSITE_ROW_NORM_FWD, sn_ops, sn_rets, sn_attrs);
+        let (hooked_gemm_k, hooked_gemm_s, _) = plan_and_emit(COMPOSITE_STAGE4_GEMM, hg_ops, hg_rets, hg_attrs);
+
+        let plain_norm_s = row_norm_s(&unfused_norm_cfg);
+        let stats_norm_s = row_norm_s(&split_norm_cfg);
+
+        let unfused_seq = [&unfused_norm_k, &bare_gemm_k];
+        let fused_seq = [&split_norm_k, &hooked_gemm_k];
+        let unfused_s = plain_norm_s + bare_gemm_s.unwrap();
+        let fused_s = stats_norm_s + hooked_gemm_s.unwrap();
+        let best_rw = usize::from(fused_s < unfused_s);
+        let rewrite_alts: [(&[&CompiledKernel], f64); 2] = [(&unfused_seq, unfused_s), (&fused_seq, fused_s)];
+        let rw_choice = certify_compiled_pipelines(&rewrite_alts, best_rw)
+            .expect("cheaper semantically equivalent rewrite pipeline must certify");
+        assert_eq!(rw_choice.selected, best_rw);
+        assert!(rw_choice.lower > 0 && rw_choice.price >= rw_choice.lower);
+        assert!(certify_compiled_pipelines(&rewrite_alts, 1 - best_rw).is_err());
     }
 }

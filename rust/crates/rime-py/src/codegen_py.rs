@@ -36,9 +36,7 @@ use rime_ptx::codegen::attention::{
     plan_attention_with_facts,
 };
 use rime_ptx::codegen::certify::EmitError;
-use rime_ptx::codegen::cost::{
-    cheapest_attention_request_with_admit, gemm_plan_seconds_hooked, OperandReadHooks,
-};
+use rime_ptx::codegen::cost::{cheapest_attention_request_with_admit, gemm_product_seconds};
 use rime_ptx::codegen::gemm::{
     GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
     GemmPlanRequest, GemmReads, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
@@ -2378,7 +2376,14 @@ fn codegen_plan_gemm_launch<'py>(
     let (tma_box_m, tma_box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
     d.set_item("tma_box_m", tma_box_m)?;
     d.set_item("tma_box_n", tma_box_n)?;
-    let seconds = gemm_plan_seconds_hooked(&req, &plan, &facts, b_kn, OperandReadHooks::NONE)
+    let seconds = gemm_product_seconds(
+        &req,
+        &plan,
+        &facts,
+        b_kn,
+        rime_ptx::codegen::gemm::Hooks::default(),
+        false,
+    )
         .map_err(|err| val_err(format!("gemm launch price: {err:?}")))?;
     d.set_item("seconds", seconds)?;
     Ok(d)

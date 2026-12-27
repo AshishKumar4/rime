@@ -3116,6 +3116,230 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
         assert_near(&format!("{what} out"), &values(&mut stream, &out), &want_out, out_tol);
         assert_near(&format!("{what} lse"), &values(&mut stream, &lse), &want_lse, lse_tol);
     }
+
+    // Mixed paged forward (`RXF4`) exercising zero-TMA empty-CTA fast exit (`kv_lens=0` AND empty spans),
+    // warp-active softmax skip (`1` active token in `32`-token lane with non-zero padded `Q`), and full active lane,
+    // with NaN-prefilled `O`/`LSE` so any missed store surfaces immediately on all 3 GPUs.
+    {
+        use rime_ptx::codegen::attention::{GRADIENTS_MADE, KeyCache, Pages};
+        let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+        let (b, sq, hq, hkv, d, pg, max_pg, pool) = (4usize, 32usize, 8usize, 2usize, 128usize, 64usize, 4usize, 16usize);
+        let q_h: Vec<f32> = (0..b * sq * hq * d).map(|i| (((i * 31 + 7) % 19) as f32 - 9.0) * 0.05).collect();
+        let k_h: Vec<f32> = (0..hkv * pool * pg * d).map(|i| (((i * 23 + 3) % 17) as f32 - 8.0) * 0.05).collect();
+        let v_h: Vec<f32> = (0..hkv * pool * pg * d).map(|i| (((i * 19 + 5) % 15) as f32 - 7.0) * 0.05).collect();
+        // Slot 0: kv_lens=0 (Jump 1); Slot 1: kv_lens=96, all spans empty (Jump 2);
+        // Slot 2: kv_lens=96, only t=0 active (warps 1..7 skipped); Slot 3: kv_lens=96, all 32 tokens active.
+        let lens_h = vec![0i32, 96, 96, 96];
+        let sstart_h = vec![0i32; b * sq];
+        let mut send_h = vec![0i32; b * sq];
+        send_h[2 * sq] = 96;
+        for t in 0..sq {
+            send_h[3 * sq + t] = 64 + t as i32 + 1;
+        }
+        let pt_h: Vec<i32> = (0..b * max_pg).map(|i| (i % pool) as i32).collect();
+        let req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::DecodeDirect,
+            dtype: MmaDType::Bf16,
+            batch: b as u32,
+            seq_q: sq as u32,
+            seq_kv: (max_pg * pg) as u32,
+            num_q_heads: hq as u32,
+            num_kv_heads: hkv as u32,
+            head_dim: d as u32,
+            value_dim: d as u32,
+            page_size: pg as u32,
+            mask: AttentionMask::Full,
+            softcap: false,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits: 1,
+            keeps_probabilities: false,
+            staged_key_bytes: 0,
+            values_in_key: false,
+            makes: GRADIENTS_MADE,
+            split_grads: false,
+        };
+        let plan = derive_attention_plan(req, facts).unwrap();
+        let spec = AttentionCodegenSpec {
+            symbol: "rime_test_wave4_mixed_empty_warp_skip".into(),
+            target_sm,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q: plan.block_q,
+            block_kv: plan.block_kv,
+            head_dim: d as u32,
+            value_dim: d as u32,
+            stages: plan.stages,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: (hq / hkv) as u32,
+            swizzle: plan.swizzle,
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: hq as u32,
+                spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
+                cache: Some(KeyCache {
+                    pages: Some(Pages { size: pg as u32, head_major: true }),
+                    sources: false,
+                    partials: false,
+                    codes: None,
+                }),
+                ..AttentionSurface::default()
+            },
+            kv_splits: 1,
+            packed_heads: plan.gqa_group_tile,
+        };
+        let emitted = emit_attention_ptx(&spec).unwrap();
+        let kernel = load(&gpu, &emitted);
+        let q = upload(&gpu, &mut stream, &sizes(&[b, sq, hq, d]), &q_h);
+        let k = upload(&gpu, &mut stream, &sizes(&[hkv, pool, pg, d]), &k_h);
+        let v = upload(&gpu, &mut stream, &sizes(&[hkv, pool, pg, d]), &v_h);
+        let sstart = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &sstart_h).unwrap();
+        let send = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &send_h).unwrap();
+        let lens = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b]), &lens_h).unwrap();
+        let pt = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, max_pg]), &pt_h).unwrap();
+        let nan_out = upload(&gpu, &mut stream, &sizes(&[b, sq, hq, d]), &vec![f32::NAN; b * sq * hq * d]);
+        let nan_lse = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[b, hq, sq]), &vec![f32::NAN; b * hq * sq]).unwrap();
+        let scale_nat = scale_of(d);
+        let scale = Scalar::F32((scale_nat * std::f64::consts::LOG2_E) as f32);
+        stream.run(kernel.launch(&[&q, &k, &v, &sstart, &send, &lens, &pt], &[&nan_out, &nan_lse], &[scale]).unwrap()).unwrap();
+
+        let got_o = values(&mut stream, &nan_out);
+        let got_lse = values(&mut stream, &nan_lse);
+        let gqa = hq / hkv;
+        let mut want_o = vec![0.0f64; b * sq * hq * d];
+        for bi in 0..b {
+            for t in 0..sq {
+                let khi = (lens_h[bi].min(send_h[bi * sq + t])).max(0) as usize;
+                for h in 0..hq {
+                    let lse_idx = (bi * hq + h) * sq + t;
+                    if khi == 0 {
+                        assert!(
+                            got_lse[lse_idx].is_infinite() && got_lse[lse_idx].is_sign_negative(),
+                            "empty slot b={bi} t={t} h={h} lse must be -inf, got {}",
+                            got_lse[lse_idx]
+                        );
+                        continue;
+                    }
+                    let kh = h / gqa;
+                    let mut logits = Vec::with_capacity(khi);
+                    let mut m = f64::NEG_INFINITY;
+                    for ki in 0..khi {
+                        let phys = pt_h[bi * max_pg + ki / pg] as usize;
+                        let poff = ki % pg;
+                        let mut dot = 0.0f64;
+                        for c in 0..d {
+                            dot += bf16(f64::from(q_h[((bi * sq + t) * hq + h) * d + c]))
+                                * bf16(f64::from(k_h[((kh * pool + phys) * pg + poff) * d + c]));
+                        }
+                        let s = dot * scale_nat;
+                        m = m.max(s);
+                        logits.push((phys, poff, s));
+                    }
+                    let mut denom = 0.0f64;
+                    let mut acc = vec![0.0f64; d];
+                    for &(phys, poff, s) in &logits {
+                        let w = (s - m).exp();
+                        denom += w;
+                        for c in 0..d {
+                            acc[c] += w * bf16(f64::from(v_h[((kh * pool + phys) * pg + poff) * d + c]));
+                        }
+                    }
+                    let want_l = (m + denom.ln()) * std::f64::consts::LOG2_E;
+                    assert!((f64::from(got_lse[lse_idx]) - want_l).abs() <= 5e-2, "b={bi} t={t} h={h} lse got={} want={want_l}", got_lse[lse_idx]);
+                    for c in 0..d {
+                        want_o[((bi * sq + t) * hq + h) * d + c] = acc[c] / denom;
+                    }
+                }
+            }
+        }
+        assert_near("wave4 mixed empty+warp_skip out", &got_o, &want_o, 2e-2);
+    }
+
+    // Prefill `narrow_output = true` (direct BF16 output from forward registers without FP32 cast).
+    {
+        let (b, s, hq, hkv, d) = (1usize, 64usize, 4usize, 2usize, 64usize);
+        let q_h: Vec<f32> = (0..b * s * hq * d).map(|i| (((i * 17 + 5) % 13) as f32 - 6.0) * 0.08).collect();
+        let k_h: Vec<f32> = (0..b * s * hkv * d).map(|i| (((i * 29 + 3) % 11) as f32 - 5.0) * 0.08).collect();
+        let v_h: Vec<f32> = (0..b * s * hkv * d).map(|i| (((i * 13 + 7) % 17) as f32 - 8.0) * 0.08).collect();
+        let spec = AttentionCodegenSpec {
+            symbol: "rime_test_narrow_prefill_fwd".into(),
+            target_sm,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: d as u32,
+            value_dim: d as u32,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: (hq / hkv) as u32,
+            swizzle: if target_sm == TargetSm::Sm80 { SwizzleMode::None } else { SwizzleMode::B128 },
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: hq as u32,
+                narrow_output: true,
+                ..AttentionSurface::default()
+            },
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let emitted = emit_attention_ptx(&spec).unwrap();
+        let kernel = load(&gpu, &emitted);
+        let q = upload(&gpu, &mut stream, &sizes(&[b, s, hq, d]), &q_h);
+        let k = upload(&gpu, &mut stream, &sizes(&[b, s, hkv, d]), &k_h);
+        let v = upload(&gpu, &mut stream, &sizes(&[b, s, hkv, d]), &v_h);
+        let out = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[b, s, hq, d])).unwrap();
+        let lse = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[b, hq, s])).unwrap();
+        let tail = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[b, hq, s])).unwrap();
+        let scale_nat = scale_of(d);
+        let scale = Scalar::F32((scale_nat * std::f64::consts::LOG2_E) as f32);
+        stream.run(kernel.launch(&[&q, &k, &v], &[&out, &lse, &tail], &[scale]).unwrap()).unwrap();
+        let mut want_o = vec![0.0f64; b * s * hq * d];
+        for t in 0..s {
+            for h in 0..hq {
+                let kh = h / (hq / hkv);
+                let mut logits = Vec::with_capacity(t + 1);
+                let mut m = f64::NEG_INFINITY;
+                for ki in 0..=t {
+                    let mut dot = 0.0f64;
+                    for c in 0..d {
+                        dot += bf16(f64::from(q_h[(t * hq + h) * d + c])) * bf16(f64::from(k_h[(ki * hkv + kh) * d + c]));
+                    }
+                    let sc = dot * scale_nat;
+                    m = m.max(sc);
+                    logits.push((ki, sc));
+                }
+                let mut denom = 0.0f64;
+                let mut acc = vec![0.0f64; d];
+                for &(ki, sc) in &logits {
+                    let w = (sc - m).exp();
+                    denom += w;
+                    for c in 0..d {
+                        acc[c] += w * bf16(f64::from(v_h[(ki * hkv + kh) * d + c]));
+                    }
+                }
+                for c in 0..d {
+                    want_o[(t * hq + h) * d + c] = bf16(acc[c] / denom);
+                }
+            }
+        }
+        assert_near("narrow_output BF16 prefill out", &values(&mut stream, &out), &want_o, 2e-2);
+    }
 }
 
 /// P0-1 + P0-2 behavioral witnesses across Ampere, Hopper, and Blackwell (both one-pass and two-pass):
