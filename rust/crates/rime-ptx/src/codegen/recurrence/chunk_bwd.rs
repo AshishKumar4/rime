@@ -2549,24 +2549,41 @@ struct StatePairs {
     lanes: u32,
     rows: u32,
     core: bool,
-    adjoint: Option<&'static str>,
+    adjoint: Option<(&'static str, u32)>,
+    registers: u32,
 }
 
 impl StatePairs {
-    fn new(keys: u32, values: u32, threads: u32, core: bool, adjoint: Option<&'static str>) -> Self {
+    fn new(
+        keys: u32, values: u32, threads: u32, core: bool, adjoint: Option<(&'static str, u32)>,
+        facts: NvidiaTargetFacts,
+    ) -> Self {
         // A group fills one 128-byte line or the largest power-of-two
         // part of one that divides every row. Each lane issues both
         // halves of its 32 bytes together, then stores one packed vector.
         let lanes = (1 << (values / 8).trailing_zeros()).min(128 / 32);
-        Self { keys, values, lanes, rows: threads / lanes, core, adjoint }
+        let registers = facts.thread_registers.min(facts.block_registers / threads);
+        Self { keys, values, lanes, rows: threads / lanes, core, adjoint, registers }
     }
 
     fn groups(&self) -> u32 {
         self.keys.div_ceil(self.rows)
     }
 
+    /// The first keys can already occupy shared memory. Only the
+    /// remaining groups need to survive in registers beyond their store.
+    fn shared(&self) -> u32 {
+        self.adjoint.map_or(0, |(_, keys)| keys)
+    }
+
+    fn tile(&self, first: u32) -> Option<&'static str> {
+        self.adjoint.filter(|&(_, keys)| first < keys).map(|(tile, _)| tile)
+    }
+
     fn words(&self) -> u32 {
-        if self.adjoint.is_some() { 4 } else { self.groups() * self.values / (2 * self.lanes) }
+        let groups = (self.keys - self.shared()).div_ceil(self.rows);
+        // A single vector suffices when every group stores immediately.
+        (groups * self.values / (2 * self.lanes)).max(4)
     }
 
     fn start(&self, body: &mut Vec<String>) {
@@ -2588,11 +2605,35 @@ impl StatePairs {
             } else {
                 ""
             };
-            for col in (0..self.values).step_by((self.lanes * 8) as usize) {
-                let word = (group * self.values + col) / (2 * self.lanes);
-                body.push(format!("add.u32 %r_lc, %r_vi, {col};"));
+            let step = self.lanes * 8;
+            let shared = first + dr < self.shared();
+            // A stored prefix need not compete with the register-held
+            // suffix for a lane's registers. Stream it when the two fp32
+            // operands would not fit in flight together. Keep the suffix
+            // unrolled so each packet has its own packed registers.
+            let streamed = shared && self.shared() < self.keys
+                && self.groups() * self.values * 2 / self.lanes > self.registers;
+            if streamed {
+                body.push("mov.u32 %r_lc, %r_vi;".into());
+                body.push(format!("L_STATE_PAIR_{group}:"));
+                body.push(".pragma \"nounroll\";".into());
                 body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
-                visit(body, group, word, pred);
+                visit(body, group, 0, pred);
+                body.push(format!("add.u32 %r_lc, %r_lc, {step};"));
+                body.push(format!("setp.lt.u32 %p_rowok, %r_lc, {};", self.values));
+                body.push(format!("@%p_rowok bra L_STATE_PAIR_{group};"));
+            } else {
+                for col in (0..self.values).step_by(step as usize) {
+                    let word = if shared {
+                        0
+                    } else {
+                        let held = (first + dr - self.shared()) / self.rows;
+                        (held * self.values + col) / (2 * self.lanes)
+                    };
+                    body.push(format!("add.u32 %r_lc, %r_vi, {col};"));
+                    body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
+                    visit(body, group, word, pred);
+                }
             }
         }
     }
@@ -2616,14 +2657,13 @@ impl StatePairs {
                     body.push(format!("{pred}fma.rn.f32 %f_state{group}, %f_sg{i}, %f_sg{}, %f_state{group};", i + 8));
                 }
             }
-            let word = if self.adjoint.is_some() { 0 } else { word };
             for pair in 0..4 {
                 let lo = 8 + pair * 2;
                 body.push(format!("{pred}{pack} %b_adj{}, %f_sg{}, %f_sg{lo};", word + pair, lo + 1));
                 body.push(format!("{pred}{pack} %r_pk{pair}, %f_sg{}, %f_sg{};", lo - 7, lo - 8));
             }
             body.push(format!("{pred}st.shared.v4.b32 [%r_saddr], {{%r_pk0, %r_pk1, %r_pk2, %r_pk3}};"));
-            if let Some(tile) = self.adjoint {
+            if let Some(tile) = self.tile(group * self.rows) {
                 self.store(body, tile, word, pred);
             }
         });
@@ -2811,14 +2851,8 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     }
     emit_load_global_ptr(&mut body, "%rd_vn", "p_v_new");
     emit_load_global_ptr(&mut body, "%rd_do", "p_do");
-    emit_load_global_ptr(&mut body, "%rd_hc", "p_h_chunks");
-    emit_load_global_ptr(&mut body, "%rd_dhc", "p_dh_chunks");
     if req.delta_rule {
         emit_load_global_ptr(&mut body, "%rd_dvn", "p_dv_new");
-    }
-    if !matches!(req.decay, DecayKind::None) {
-        emit_load_global_ptr(&mut body, "%rd_g", "p_g");
-        emit_load_global_ptr(&mut body, "%rd_dg", "p_dg");
     }
     emit_batch_rows(&mut body, hv);
     body.push("ld.param.u32 %r_T, [p_seq];".into());
@@ -2837,18 +2871,13 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     body.push("@%p_oob bra L_EXIT;".into());
     body.push("setp.ge.u32 %p_oob, %r_bh, %r_BH;".into());
     body.push("@%p_oob bra L_EXIT;".into());
-    // Advance the value and decay streams to this CTA's head.
+    // The value streams belong to the CTA's head across all key stripes.
     let mut columns = vec![
         ("%rd_vn", "%r_h", dv * 2),
         ("%rd_do", "%r_h", dv * 2),
     ];
     if req.delta_rule {
         columns.push(("%rd_dvn", "%r_h", dv * 2));
-    }
-    match req.decay {
-        DecayKind::None => {}
-        DecayKind::PerHead => columns.extend([("%rd_g", "%r_h", 4), ("%rd_dg", "%r_h", 4)]),
-        DecayKind::PerKeyDim => columns.extend([("%rd_g", "%r_h", width * 4), ("%rd_dg", "%r_h", width * 4)]),
     }
     emit_heads(&mut body, spec, &columns);
     // The chunk's tokens (`%r_valid`, fewer than `C` in a tail; a table's chunk of none exits before its tensor
@@ -2912,11 +2941,6 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     body.push("cvt.u64.u32 %rd_tmp, %r_cidx;".into());
     body.push("add.u64 %rd_bhc, %rd_bhc, %rd_tmp;".into());
     body.push(format!("mul.lo.u64 %rd_h_off, %rd_bhc, {};", width * dv * 4));
-    body.push("add.u64 %rd_dhc_c, %rd_dhc, %rd_h_off;".into());
-    // The chunked forward (`ChunkFwdH`) holds each chunk's entering state at its own index,
-    // `p_h_chunks[bh, c] = H_c` (chunk 0's the call's initial state, zero or not): the same row as the
-    // adjoints' `p_dh_chunks[bh, c]`.
-    body.push("add.u64 %rd_hc_c, %rd_hc, %rd_h_off;".into());
 
     // Each stripe consumes the same score gradient. The first forms and packs it; the others
     // restart just the key-indexed accumulators and advance their global pointers by one stripe.
@@ -2929,34 +2953,37 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("setp.eq.u32 %p_first_stripe, %r_stripe, 0;".into());
     }
     let threads = plan.threads_per_block;
-    // With a single value block there is no running dK sum. A product
-    // retiring all keys together can consume dH out of dK's shared
-    // tile before writing any part of dK there.
+    // Before the exponents arrive their tile can hold dH. Otherwise,
+    // without a running dK sum, dK's first product can consume dH from
+    // the space it will write. Later products must keep their keys
+    // elsewhere, since the first store can overwrite any row of dK.
     let single = vq == dv;
-    let adjoint_bytes = dk * vq * 2;
-    let in_exponents = adjoint_bytes <= ds_off - g_off;
-    let in_output = !in_exponents && single && product_columns(family, dk) == dk && adjoint_bytes <= dw_off - dk_off;
+    let first_keys = product_columns(family, dk);
+    let in_exponents = dk * vq * 2 <= ds_off - g_off;
+    let in_output = !in_exponents && single && first_keys * vq * 2 <= dw_off - dk_off;
     let adjoint_tile = if in_exponents {
-        Some("%r_g_addr")
+        Some(("%r_g_addr", dk))
     } else if in_output {
-        Some("%r_dk_addr")
+        Some(("%r_dk_addr", first_keys))
     } else {
         None
     };
-    let pairs = StatePairs::new(dk, vq, threads, core_matrix, adjoint_tile);
-    // The source pair belongs to the key head, the gradients to the value head.
-    let head = |body: &mut Vec<String>, heads, index, names: &[&str]| {
-        body.push(format!("mul.lo.u64 %rd_qk_off, %rd_bht, {};", token_stride(heads, width) * 2));
-        body.push(format!("mul.wide.u32 %rd_tmp, {index}, {};", width * 2));
-        body.push("add.u64 %rd_qk_off, %rd_qk_off, %rd_tmp;".into());
-        if striped {
-            body.push("mul.wide.u32 %rd_tmp, %r_stripe, 2;".into());
-            body.push("add.u64 %rd_qk_off, %rd_qk_off, %rd_tmp;".into());
+    let pairs = StatePairs::new(dk, vq, threads, core_matrix, adjoint_tile, facts);
+    // Derive each token stream's base from the stripe when the stream
+    // becomes live. The decay and its gradient need no loop-carried
+    // 64-bit pointers across the state products.
+    let head = |body: &mut Vec<String>, heads, index, cols: u32, bytes: u32, names: &[&str]| {
+        body.push(format!("mul.lo.u64 %rd_col_off, %rd_bht, {};", token_stride(heads, cols) * u64::from(bytes)));
+        body.push(format!("mul.wide.u32 %rd_tmp, {index}, {};", cols * bytes));
+        body.push("add.u64 %rd_col_off, %rd_col_off, %rd_tmp;".into());
+        if striped && cols == width {
+            body.push(format!("mul.wide.u32 %rd_tmp, %r_stripe, {bytes};"));
+            body.push("add.u64 %rd_col_off, %rd_col_off, %rd_tmp;".into());
         }
         for name in names {
             let ptr = format!("%rd_{name}_c");
             emit_load_global_ptr(body, &ptr, &format!("p_{name}"));
-            body.push(format!("add.u64 {ptr}, {ptr}, %rd_qk_off;"));
+            body.push(format!("add.u64 {ptr}, {ptr}, %rd_col_off;"));
         }
     };
     let held_dw = req.delta_rule && !single;
@@ -2995,8 +3022,17 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     body.push("mul.wide.u32 %rd_voff_f32, %r_voff, 4;".into());
     body.push("add.u64 %rd_do_v, %rd_do_c, %rd_voff_16;".into());
     body.push("add.u64 %rd_vn_v, %rd_vn_c, %rd_voff_16;".into());
-    body.push("add.u64 %rd_hc_v, %rd_hc_c, %rd_voff_f32;".into());
-    body.push("add.u64 %rd_dhc_v, %rd_dhc_c, %rd_voff_f32;".into());
+    // H and its adjoint use the same [head, chunk, key, value] index.
+    // Only the byte offset, shared by both, spans the key walk.
+    if striped {
+        body.push(format!("mul.wide.u32 %rd_tmp, %r_stripe, {};", dv * 4));
+        body.push("add.u64 %rd_voff_f32, %rd_voff_f32, %rd_tmp;".into());
+    }
+    body.push("add.u64 %rd_voff_f32, %rd_voff_f32, %rd_h_off;".into());
+    for (ptr, source) in [("%rd_hc_v", "p_h_chunks"), ("%rd_dhc_v", "p_dh_chunks")] {
+        emit_load_global_ptr(&mut body, ptr, source);
+        body.push(format!("add.u64 {ptr}, {ptr}, %rd_voff_f32;"));
+    }
 
     // Operands turn over one at a time: dV and H, dO and H, dO and V,
     // V and dH. Keep V in place for the last two contractions.
@@ -3014,7 +3050,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     let product = |body: &mut Vec<String>, op, dst, sign, adjoint: bool, columns: u32| {
         // dH held in registers replaces dO a chunk at a time. The
         // other products use both operands in place at their full widths.
-        let resident = if adjoint && pairs.adjoint.is_none() { c.min(columns) } else { columns };
+        let resident = if adjoint && pairs.shared() < columns { c.min(columns) } else { columns };
         let span = product_columns(family, resident);
         for offset in (0..columns).step_by(span as usize) {
             let n = (columns - offset).min(span);
@@ -3022,7 +3058,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             let slice = slice_byte_offset(offset, vq * 2, false, core_matrix);
             let (a, b, start) = if !adjoint {
                 ("%r_sa_addr", "%r_sb_addr", slice)
-            } else if let Some(tile) = pairs.adjoint {
+            } else if let Some(tile) = pairs.tile(offset) {
                 ("%r_sb_addr", tile, slice)
             } else {
                 // Stage A has at least one chunk's worth of rows. Reuse it
@@ -3033,7 +3069,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             };
             emit_rec_bwd_tc_mma_ss(body, family, SLICE, req.dtype, n, vq, a, 0, vq * 2, false,
                                    b, start, vq * 2, false, false, false, &tag);
-            if adjoint && in_output && !is_bw {
+            if adjoint && in_output && offset == 0 && !is_bw {
                 body.push("bar.sync 0;".into());
             }
             if single && matches!(sign, SmemAccumMode::Sub) {
@@ -3054,7 +3090,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("add.u64 %rd_dvn_v, %rd_dvn_c, %rd_voff_16;".into());
         tokens(&mut body, "%rd_dvn_v", "%r_sa_addr", "DVNV");
         if single {
-            head(&mut body, hv, "%r_h", &["dw"]);
+            head(&mut body, hv, "%r_h", width, 2, &["dw"]);
             body.push("mov.u64 %rd_dst, %rd_dw_c;".into());
         }
         product(&mut body, "DW_INT", "%r_dw_addr", SmemAccumMode::Sub, false, dk);
@@ -3076,10 +3112,9 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     if decays {
         pairs.finish(&mut body);
         // Only now can the exponents replace the last packed adjoint.
-        if matches!(req.decay, DecayKind::PerHead) {
-            body.push(format!("mul.lo.u64 %rd_g_c, %rd_bht, {};", token_stride(hv, 1) * 4));
-            body.push("add.u64 %rd_dg_c, %rd_dg, %rd_g_c;".into());
-            body.push("add.u64 %rd_g_c, %rd_g, %rd_g_c;".into());
+        let per_head = req.decay == DecayKind::PerHead;
+        head(&mut body, hv, "%r_h", if per_head { 1 } else { width }, 4, &["g", "dg"]);
+        if per_head {
             body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
             body.push("@!%p_in bra L_G_DONE;".into());
             // A tail's tokens past its last hold the last one's exponent: no decay past it.
@@ -3093,9 +3128,6 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
             body.push("L_G_DONE:".into());
         } else {
-            body.push(format!("mul.lo.u64 %rd_g_c, %rd_bht, {};", token_stride(hv, width) * 4));
-            body.push("add.u64 %rd_dg_c, %rd_dg, %rd_g_c;".into());
-            body.push("add.u64 %rd_g_c, %rd_g, %rd_g_c;".into());
             emit_stage_tile(&mut body, Staged::Exponents, "%rd_g_c", "%r_g_addr", (c, "%r_last"), (dk, dk),
                             token_stride(hv, width), false, threads, "GPKD");
         }
@@ -3103,8 +3135,8 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     }
 
     // Only a direct dW store needs a token pointer beside the packed adjoint.
-    head(&mut body, hk, "%r_hk", &["q", "k"]);
-    head(&mut body, hv, "%r_h", if held_dw { &["dq", "dk", "dw"] } else { &["dq", "dk"] });
+    head(&mut body, hk, "%r_hk", width, 2, &["q", "k"]);
+    head(&mut body, hv, "%r_h", width, 2, if held_dw { &["dq", "dk", "dw"] } else { &["dq", "dk"] });
     // 2. Scale inter-chunk `dQ_inter[i, d] *= exp2(gq[i, d])` (the readout's query exponent), `dK_inter[i, d] *=
     //    exp2(g_end[d] - g[i, d])`, and stage `Q_c[C, dk]` into `stage_a` and `K_c[C, dk]` into `stage_b`: a packed
     //    chunk's `dQ_inter` past its first document zero (the entering state its first document's) and `dK_inter`
@@ -3224,14 +3256,6 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
 
     if striped {
         body.push("bar.sync 0;".into());
-        for ptr in ["%rd_hc_c", "%rd_dhc_c"] {
-            body.push(format!("add.u64 {ptr}, {ptr}, {};", dk * dv * 4));
-        }
-        if matches!(req.decay, DecayKind::PerKeyDim) {
-            for ptr in ["%rd_g", "%rd_dg"] {
-                body.push(format!("add.u64 {ptr}, {ptr}, {};", dk * 4));
-            }
-        }
         body.push(format!("add.u32 %r_stripe, %r_stripe, {dk};"));
         body.push(format!("setp.lt.u32 %p_done, %r_stripe, {width};"));
         body.push("@%p_done bra L_KEY_STRIPE;".into());
@@ -3320,11 +3344,10 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         PtxRegDecl::named(
             PtxType::U64,
             &[
-                "%rd_vn", "%rd_do", "%rd_hc", "%rd_dhc", "%rd_dvn",
-                "%rd_g", "%rd_dg", "%rd_smem", "%rd_bht", "%rd_tmp",
-                "%rd_dst", "%rd_qk_off", "%rd_q_c", "%rd_k_c", "%rd_dq_c", "%rd_dk_c", "%rd_dw_c",
+                "%rd_vn", "%rd_do", "%rd_dvn", "%rd_smem", "%rd_bht", "%rd_tmp",
+                "%rd_dst", "%rd_col_off", "%rd_q_c", "%rd_k_c", "%rd_dq_c", "%rd_dk_c", "%rd_dw_c",
                 "%rd_v_off", "%rd_vn_c", "%rd_do_c", "%rd_dvn_c", "%rd_bhc", "%rd_h_off",
-                "%rd_hc_c", "%rd_dhc_c", "%rd_g_c", "%rd_dg_c", "%rd_voff_16", "%rd_voff_f32",
+                "%rd_g_c", "%rd_dg_c", "%rd_voff_16", "%rd_voff_f32",
                 "%rd_do_v", "%rd_vn_v", "%rd_hc_v", "%rd_dhc_v", "%rd_dvn_v", "%rd_off",
                 "%rd_off4", "%rd_ptr",
             ],

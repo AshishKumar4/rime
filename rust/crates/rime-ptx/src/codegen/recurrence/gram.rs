@@ -655,45 +655,69 @@ pub(super) fn pull(
     body.push(format!("sub.u32 %r_lc, %r_d, {offset};"));
     body.push(format!("mad.lo.u32 %r_i, %r_lr, {stripe}, %r_lc;"));
     body.push("shr.u32 %r_i, %r_i, 2;".into());
-    // Within this diagonal block only, accumulate the original token pairs.
+    // Scan the diagonal block once. All lanes traverse their document
+    // in token order. Earlier partners contribute to the row gradient,
+    // later ones to the column gradient, with the same triangular score.
+    // An inclusive read also consumes its own token on both sides. It
+    // is the first column term, and the loop takes it last for the row.
+    if readout == ChunkReadout::After {
+        block.score(body, "%r_lr", "%r_lr", "%f_tmp", false);
+        tile(body, left, "%r_lr", KEY);
+        for (sum, k) in COLUMN.into_iter().zip(KEY) {
+            // Round the score product before the sum, as in the
+            // off-diagonal update where the FMA applies the decay.
+            body.push(format!("mul.rn.f32 {k}, %f_tmp, {k};"));
+            body.push(format!("add.f32 {sum}, {sum}, {k};"));
+        }
+    }
     let end = emit_key_range(body, documents_within(spec), "%r_lr");
     body.push("max.u32 %r_j, %r_j, %r_tile_y;".into());
     body.push("add.u32 %r_idx, %r_tile_y, 16;".into());
     body.push(format!("min.u32 %r_dend, %r_idx, {end};"));
-    for column in [false, true] {
-        let (i, j, sums, side) = if column {
-            body.push("mov.u32 %r_j, %r_lr;".into());
-            ("%r_j", "%r_lr", COLUMN, "COL")
-        } else {
-            ("%r_lr", "%r_j", ROW, "ROW")
-        };
-        let label = format!("L_{tag}_{side}");
-        body.push(format!("{label}:"));
-        if column {
-            body.push("setp.ge.u32 %p_ddone, %r_j, %r_dend;".into());
-            body.push(format!("@%p_ddone bra {label}_END;"));
-        }
-        if !column || readout != ChunkReadout::After {
-            emit_readout_mask(body, readout, "%p_in", j, i);
-            let skip = if column { "ADVANCE" } else { "END" };
-            body.push(format!("@!%p_in bra {label}_{skip};"));
-        }
-        block.score(body, i, j, "%f_tmp", false);
-        let at = if before && column { ChunkReadout::Before } else { ChunkReadout::After };
-        exponents(body, "%r_j", width, OTHER, at);
-        tile(body, if column { left } else { right }, "%r_j", KEY);
-        let (hi, lo) = if column { (OTHER, G) } else { (if before { GQ } else { G }, OTHER) };
-        for ((sum, k), (a, b)) in sums.into_iter().zip(KEY).zip(hi.into_iter().zip(lo)) {
-            body.push(format!("sub.f32 %f_dg, {a}, {b};"));
-            body.push(format!("{pow} %f_dg, %f_dg;"));
-            body.push(format!("mul.f32 {k}, %f_tmp, {k};"));
-            body.push(format!("fma.rn.f32 {sum}, {k}, %f_dg, {sum};"));
-        }
-        body.push(format!("{label}_ADVANCE:"));
-        body.push("add.u32 %r_j, %r_j, 1;".into());
-        body.push(format!("bra {label};"));
-        body.push(format!("{label}_END:"));
+    body.push(format!("L_{tag}_PAIR:"));
+    body.push("setp.le.u32 %p_pair0, %r_j, %r_lr;".into());
+    body.push("max.u32 %r_anchor, %r_lr, %r_j;".into());
+    body.push("min.u32 %r_quad_x, %r_lr, %r_j;".into());
+    if readout != ChunkReadout::After {
+        emit_readout_mask(body, readout, "%p_in", "%r_quad_x", "%r_anchor");
+        body.push(format!("@!%p_in bra L_{tag}_ADVANCE;"));
     }
+    block.score(body, "%r_anchor", "%r_quad_x", "%f_tmp", false);
+    if before {
+        // A later query reads through the preceding write. The strict
+        // triangle above implies its index is positive.
+        body.push("mov.u32 %r_dc, %r_j;".into());
+        body.push("@!%p_pair0 sub.u32 %r_dc, %r_j, 1;".into());
+    }
+    exponents(body, if before { "%r_dc" } else { "%r_j" }, width, OTHER, ChunkReadout::After);
+    let source = if left == right {
+        left
+    } else {
+        body.push(format!("selp.u32 %r_dc, {right}, {left}, %p_pair0;"));
+        "%r_dc"
+    };
+    tile(body, source, "%r_j", KEY);
+    for d in 0..KEY.len() {
+        let (k, other, row, col) = (KEY[d], OTHER[d], ROW[d], COLUMN[d]);
+        let own = if before {
+            body.push(format!("selp.f32 %f_dg, {}, {}, %p_pair0;", GQ[d], G[d]));
+            "%f_dg"
+        } else {
+            G[d]
+        };
+        body.push(format!("sub.f32 %f_dg, {own}, {other};"));
+        body.push("@!%p_pair0 neg.f32 %f_dg, %f_dg;".into());
+        body.push(format!("{pow} %f_dg, %f_dg;"));
+        body.push(format!("mul.f32 {k}, %f_tmp, {k};"));
+        body.push(format!("@%p_pair0 fma.rn.f32 {row}, {k}, %f_dg, {row};"));
+        body.push(format!("@!%p_pair0 fma.rn.f32 {col}, {k}, %f_dg, {col};"));
+    }
+    if readout != ChunkReadout::After {
+        body.push(format!("L_{tag}_ADVANCE:"));
+    }
+    body.push("add.u32 %r_j, %r_j, 1;".into());
+    body.push("setp.lt.u32 %p_ddone, %r_j, %r_dend;".into());
+    body.push(format!("@%p_ddone bra L_{tag}_PAIR;"));
     body.push("shl.b32 %r_soff, %r_i, 4;".into());
     match gradient {
         Gradient::Readout { .. } => {
