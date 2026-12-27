@@ -5,6 +5,7 @@ pub mod abi;
 mod audit_dump;
 pub mod attention;
 pub mod block_scales;
+pub mod cache;
 pub mod certify;
 pub mod cost;
 pub mod floor;
