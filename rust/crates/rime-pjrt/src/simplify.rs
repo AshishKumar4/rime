@@ -22,8 +22,14 @@ type Key = (String, Option<Literal>, Vec<Value>, Vec<Value>, Vec<Shape>);
 /// Index clamping leaves just zero on each indexed axis. Batched axes
 /// keep their output coordinates, and a collapsed axis has extent one.
 pub(crate) fn projection(gather: &crate::program::Gather, from: &Shape, to: &Shape) -> Option<Vec<usize>> {
+    // A pair of source axes indexed by one result coordinate extracts
+    // a diagonal. A broadcast would map both axes to one mesh factor.
+    let mut used = vec![false; to.dims.len()];
     let full = gather.from.iter().zip(&from.dims).all(|(part, &extent)| {
-        (part.start.is_none() || part.size == extent) && part.at.map_or(1, |dim| to.dims[dim]) == extent
+        (part.start.is_none() || part.size == extent) && match part.at {
+            Some(dim) => to.dims[dim] == extent && !std::mem::replace(&mut used[dim], true),
+            None => extent == 1,
+        }
     });
     full.then(|| gather.from.iter().filter_map(|part| part.at).collect())
 }
