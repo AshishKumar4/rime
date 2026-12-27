@@ -12314,7 +12314,7 @@ mod tests {
 mod kani_proofs {
     use super::*;
     use crate::codegen::legalize::{
-        kani_any_nvidia_target_and_facts, legalize_nvidia_request_with_facts,
+        NvidiaIsaFamily, kani_any_nvidia_target_and_facts, legalize_nvidia_request_with_facts,
     };
 
     #[kani::proof]
