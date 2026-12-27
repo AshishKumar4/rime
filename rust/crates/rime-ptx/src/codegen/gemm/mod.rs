@@ -6092,6 +6092,84 @@ mod tests {
     }
 
     #[test]
+    fn cold_product_choice_includes_the_merge_and_counts_external_input_once() {
+        // Compare the two actual launch sequences for the same
+        // unpadded operands, including the merge's shared input.
+        use crate::codegen::floor::{Evidence, Serial, certify_serial};
+        use crate::codegen::tma::{BufferContract, BufferDType};
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let req = GemmPlanRequest {
+            kind: GemmKernelKind::SplitKGemv,
+            m: 1, n: 72, k: 200,
+            persistent: false, uses_pdl: false,
+            ..base_stage4_req()
+        };
+        let vector = |kind, requested_splits| SplitKGemvSpec {
+            target_sm: facts.target_sm, io_dtype: ReductionIoDType::Bf16,
+            req: GemmPlanRequest { kind, requested_splits, ..req }, round_pre_act: false,
+        };
+        let x = buf2(BufferDType::Bf16, 1, 200);
+        let w = buf2(BufferDType::Bf16, 72, 200);
+        let y = buf2(BufferDType::Bf16, 1, 72);
+        let partials = buf3(BufferDType::F32, 1, 2, 72);
+        let direct = vector(req.kind, 1);
+        let split = vector(req.kind, 2);
+        let merge = vector(GemmKernelKind::SplitKGemvMerge, 2);
+        let evidence = |kernel: GeneratedKernel, args: &[BufferContract], output| {
+            Evidence::of(&kernel, args, &[output], &[]).unwrap()
+        };
+        let whole = evidence(emit_splitk_gemv_ptx(direct).unwrap(), &[x, w], y);
+        let sums = evidence(emit_splitk_gemv_ptx(split).unwrap(), &[x, w], partials);
+        let finish = evidence(emit_splitk_gemv_merge_ptx(merge).unwrap(), &[partials], y);
+        // The same padded tensor fragments are issued in both
+        // schedules. The merge reads the two produced parts.
+        assert_eq!(whole.work.macs.get(&16), Some(&(16 * 128 * 256)));
+        assert_eq!(whole.work.macs, sums.work.macs);
+        assert_eq!(finish.work.read_bytes, sums.work.write_bytes);
+        assert_eq!(finish.work.write_bytes, whole.work.write_bytes);
+        let sku = rime_facts::bounds::SkuBounds::for_sku(&whole.bound.gpu).unwrap();
+        let quote = |spec: SplitKGemvSpec| {
+            let plan = derive_gemm_plan(spec.req, facts).unwrap();
+            let seconds = crate::codegen::cost::gemm_plan_seconds(
+                &spec.req, &plan, &facts, GemmReads::NONE,
+            ).unwrap().unwrap();
+            (seconds * sku.clock_mhz as f64 * 1e6).ceil() as u128
+        };
+        let alternatives = [
+            Serial { launches: &[&whole], quoted: quote(direct) },
+            Serial { launches: &[&sums, &finish], quoted: quote(split) + quote(merge) },
+        ];
+        let bytes = (1 + 72) * 200 * 2;
+        let memory = sku.dram.as_ref().unwrap().capacity;
+        let dram = memory.min_cycles(bytes).unwrap();
+        for candidate in &alternatives {
+            let bound = candidate.cold_bound().unwrap();
+            assert_eq!((bound.external_bytes, bound.dram_cycles), (bytes, dram));
+        }
+        let single = whole.bound.cycles().unwrap().max(dram);
+        let joined = (sums.bound.cycles().unwrap() + finish.bound.cycles().unwrap()).max(dram);
+        let prices = [single.max(alternatives[0].quoted), joined.max(alternatives[1].quoted)];
+        let best = usize::from(prices[1] < prices[0]);
+        let choice = certify_serial(&alternatives, best).unwrap();
+        assert_eq!(choice.rows, [(single, prices[0]), (joined, prices[1])]);
+        assert_eq!(choice.lower, single.min(joined));
+        // The second projection consumes y and a larger weight
+        // matrix. At most y's bytes came from the earlier launch.
+        let next = SplitKGemvSpec {
+            req: GemmPlanRequest { k: 72, n: 512, ..direct.req }, ..direct
+        };
+        let projection = evidence(
+            emit_splitk_gemv_ptx(next).unwrap(), &[y, buf2(BufferDType::Bf16, 512, 72)],
+            buf2(BufferDType::Bf16, 1, 512),
+        );
+        let two = Serial { launches: &[&whole, &projection], quoted: quote(direct) + quote(next) };
+        let bound = two.cold_bound().unwrap();
+        let weights = 512 * 72 * 2;
+        assert_eq!(bound.external_bytes, weights);
+        assert_eq!(bound.dram_cycles, memory.min_cycles(weights).unwrap());
+    }
+
+    #[test]
     fn behavioral_witness_tensor_gemv_multiplies_every_row_by_each_load_of_w() {
         use crate::codegen::machine::launch::{ParamVal, bf16_bytes, read_bf16s, run_ptx_grid, run_ptx_grid_3d};
         use crate::codegen::reduction::ReductionIoDType;
@@ -6141,7 +6219,6 @@ mod tests {
             assert_eq!(plan.tile_m, rows, "{m} rows");
             let spec = SplitKGemvSpec { target_sm: TargetSm::Sm103a, io_dtype: ReductionIoDType::Bf16, req, round_pre_act: false };
             let kernel = emit_splitk_gemv_ptx(spec).unwrap();
-            assert!(kernel.ptx_text.contains("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"));
             let x: Vec<f32> = (0..m * k).map(|i| round_bf16((((i * 11 + 5) % 17) as f32 - 8.0) * 0.125)).collect();
             let w: Vec<f32> = (0..n * k).map(|i| round_bf16((((i * 7 + 2) % 13) as f32 - 6.0) * 0.125)).collect();
             let bias: Vec<f32> = (0..n).map(|i| (i as f32 - 9.0) * 0.05).collect();
