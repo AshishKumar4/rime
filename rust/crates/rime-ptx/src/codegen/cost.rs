@@ -1270,7 +1270,9 @@ fn product_price(
             auxiliary += launch + (scratch + output + extra) / rate;
         }
     }
-    Ok(Some(quoted(facts, "gemm", work, geometry).map_err(GemmPlanError::Legalize)? + auxiliary))
+    let seconds = score_launch(facts, "gemm", work, geometry, 0, rime_facts::quote::quote_tiled)
+        .map_err(GemmPlanError::Legalize)?;
+    Ok(Some(seconds + auxiliary))
 }
 
 /// Within-group candidate rank key (lower is better) for a dense launch of `plan`, using exact
