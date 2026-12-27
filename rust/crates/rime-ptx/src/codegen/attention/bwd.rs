@@ -55,11 +55,62 @@ pub fn caller_two_passes(surface: &AttentionSurface) -> bool {
         && (surface.deterministic || surface.rope_pullback.is_some_and(|back| back.query))
 }
 
-/// Whether `spec.surface.gqa_splits` is valid for `spec`: `0`/`1` (unsplit) is always valid; `> 1` splits
-/// `gqa_ratio` query heads across CTAs on non-deterministic, bias-grad-free, query-walking key-grad calls
-/// (writing partial `dK`/`dV` once at epilogue via atomic adds into pre-zeroed `dK`/`dV` outputs) whenever
-/// key RoPE pullback (if enabled) runs in registers or SMEM before the atomic add rather than post-store.
-pub(super) fn supports_gqa_splits(spec: &AttentionCodegenSpec) -> bool {
+/// Shared column-group grid and `dK`/`dQ` column partition (`(grid, wg_kv, d_parts)`) used by both
+/// `single_pass_query_rope_supported` / `supports_gqa_splits` admission and Hopper/`mma.sync` backward codegen.
+fn bwd_d_parts(
+    spec: &AttentionCodegenSpec,
+    family: NvidiaIsaFamily,
+    threads_per_block: u32,
+) -> (WarpGrid, u32, Vec<(u32, u32)>) {
+    let (head_cols, value_cols) = (spec.head_cols(), spec.value_cols());
+    match family {
+        NvidiaIsaFamily::HopperWgmmaTma => {
+            let wide = wide_heads(spec.dtype, head_cols, value_cols);
+            let keys_walk = spec.walks_keys();
+            let kv_split = !keys_walk && !wide && spec.block_kv == 128;
+            let consumer_threads = 128 * hopper_bwd_consumers(keys_walk, wide, spec.block_kv);
+            let wg_kv = if kv_split { 64 } else { spec.block_kv };
+            let wg_grid = if kv_split {
+                WarpGrid { rows: 4, cols: 1 }
+            } else {
+                WarpGrid::of(spec.block_q, consumer_threads)
+            };
+            let d_swizzle = effective_local_swizzle(spec.dtype, head_cols, spec.swizzle);
+            let d_atom = tma_atom_bytes(spec.dtype, d_swizzle, head_cols)
+                / spec.dtype.checked_tile_bytes(1).unwrap_or(2);
+            (wg_grid, wg_kv, wg_grid.parts(head_cols, d_atom))
+        }
+        _ => {
+            let grid = WarpGrid::of(spec.block_q, threads_per_block);
+            (grid, spec.block_kv, grid.parts(head_cols, 8))
+        }
+    }
+}
+
+/// Whether Hopper `two_walk_wide` stages `dK` in SMEM (`[held_off .. dq_buf_off)`) for in-SMEM inverse RoPE
+/// before writing out (shared between `supports_gqa_splits` and `build_hopper_wgmma_attn_bwd_kernel`).
+fn hopper_bwd_staged_dk_rope(spec: &AttentionCodegenSpec, two_walk_wide: bool) -> bool {
+    let keys_walk = spec.walks_keys();
+    if keys_walk || !two_walk_wide || !spec.surface.rope_pullback.is_some_and(|b| b.key) {
+        return false;
+    }
+    let ((ring_a, ring_b), (held_a, held_b)) = ring_slots(spec);
+    let p_bytes = products_tile_bytes(spec);
+    let band_bytes = band_scratch_bytes(spec.surface.orders_band_grads(), false, spec.block_q, spec.block_kv).unwrap_or(0);
+    let avail = held_a + held_b + spec.stages * (ring_a + ring_b) + if spec.surface.delta { 0 } else { 2 * p_bytes } + band_bytes;
+    spec.block_kv * query_grads_pitch(spec.head_cols()) <= avail
+}
+
+/// Whether `spec.surface.gqa_splits` is valid for `spec` on `family` (`threads_per_block`): `0`/`1` (unsplit)
+/// is always valid; `> 1` splits `gqa_ratio` query heads across CTAs on non-deterministic, bias-grad-free,
+/// query-walking key-grad calls (writing partial `dK`/`dV` once at epilogue via atomic adds into pre-zeroed
+/// `dK`/`dV` outputs) whenever key RoPE pullback (if enabled) runs in registers or SMEM before the atomic add
+/// rather than post-store (which would race across split CTAs with only CTA-scoped sync).
+pub(super) fn supports_gqa_splits(
+    spec: &AttentionCodegenSpec,
+    family: NvidiaIsaFamily,
+    threads_per_block: u32,
+) -> bool {
     let splits = spec.surface.gqa_splits;
     if splits <= 1 {
         return true;
@@ -74,50 +125,29 @@ pub(super) fn supports_gqa_splits(spec: &AttentionCodegenSpec) -> bool {
     {
         return false;
     }
-    if let Some(back) = spec.surface.rope_pullback.filter(|b| b.key) {
-        let Ok((family, _)) = spec.tile_family() else {
+    if let Some(back) = spec.surface.rope_pullback.filter(|b| b.key)
+        && !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+    {
+        let (_, _, d_parts) = bwd_d_parts(spec, family, threads_per_block);
+        let two_walk = matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+            && hopper_bwd_two_walk_wide(
+                spec.dtype,
+                false,
+                true,
+                false,
+                spec.block_q,
+                spec.block_kv,
+                spec.head_cols(),
+                spec.value_cols(),
+                spec.surface.spans.is_some(),
+                spec.surface.dropout.is_some(),
+                false,
+                spec.softcap,
+                spec.surface.split_grads,
+            );
+        let staged = two_walk && hopper_bwd_staged_dk_rope(spec, true);
+        if !staged && !rope_fits_in_regs(spec, back.rope, &d_parts) {
             return false;
-        };
-        if !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
-            let wide = wide_heads(spec.dtype, spec.head_cols(), spec.value_cols());
-            let threads = match family {
-                NvidiaIsaFamily::HopperWgmmaTma => 128 * hopper_bwd_consumers(false, wide, spec.block_kv),
-                _ => {
-                    if wide {
-                        256
-                    } else {
-                        128
-                    }
-                }
-            };
-            let grid = if matches!(family, NvidiaIsaFamily::HopperWgmmaTma) && !wide && spec.block_kv == 128 {
-                WarpGrid { rows: 4, cols: 1 }
-            } else {
-                WarpGrid::of(spec.block_q, threads)
-            };
-            let d_swizzle = effective_local_swizzle(spec.dtype, spec.head_cols(), spec.swizzle);
-            let atom = tma_atom_bytes(spec.dtype, d_swizzle, spec.head_cols())
-                / spec.dtype.checked_tile_bytes(1).unwrap_or(2);
-            let d_parts = grid.parts(spec.head_cols(), atom);
-            let two_walk = matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
-                && hopper_bwd_two_walk_wide(
-                    spec.dtype,
-                    false,
-                    true,
-                    false,
-                    spec.block_q,
-                    spec.block_kv,
-                    spec.head_cols(),
-                    spec.value_cols(),
-                    spec.surface.spans.is_some(),
-                    spec.surface.dropout.is_some(),
-                    false,
-                    spec.softcap,
-                    spec.surface.split_grads,
-                );
-            if !two_walk && !rope_fits_in_regs(spec, back.rope, &d_parts) {
-                return false;
-            }
         }
     }
     true
@@ -206,16 +236,8 @@ pub(super) fn single_pass_query_rope_supported(
             if reduces_dq(spec) {
                 return true;
             }
-            let (head_cols, value_cols) = (spec.head_cols(), spec.value_cols());
-            let wide = wide_heads(spec.dtype, head_cols, value_cols);
-            let consumer_wgs = hopper_bwd_consumers(false, wide, spec.block_kv);
-            let kv_split = !wide && spec.block_kv == 128;
-            let wg_kv = if kv_split { 64 } else { spec.block_kv };
-            let wg_grid = if kv_split { WarpGrid { rows: 4, cols: 1 } } else { WarpGrid::of(spec.block_q, 128 * consumer_wgs) };
-            let d_swizzle = effective_local_swizzle(spec.dtype, head_cols, spec.swizzle);
-            let d_atom = tma_atom_bytes(spec.dtype, d_swizzle, head_cols) / spec.dtype.checked_tile_bytes(1).unwrap_or(2);
+            let (wg_grid, wg_kv, d_parts) = bwd_d_parts(spec, family, threads_per_block);
             let s_parts = wg_grid.parts(wg_kv, 8);
-            let d_parts = wg_grid.parts(head_cols, d_atom);
             let dq_cap = (4 * (s_parts[0].1 / 2)).max(16);
             let mut chunks: Vec<(u32, u32)> = Vec::new();
             for &(first, len) in &d_parts {
@@ -229,8 +251,7 @@ pub(super) fn single_pass_query_rope_supported(
             rope_fits_in_regs(spec, rope, &chunks)
         }
         NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
-            let grid = WarpGrid::of(spec.block_q, threads_per_block);
-            let d_parts = grid.parts(spec.head_cols(), 8);
+            let (_, _, d_parts) = bwd_d_parts(spec, family, threads_per_block);
             rope_fits_in_regs(spec, rope, &d_parts)
         }
     }
@@ -6178,6 +6199,10 @@ fn emit_two_row_dk_write_bar(
     }
     let label = format!("{tag}_DK");
     let atomic_dkv = spec.bwd_gqa_splits() > 1;
+    debug_assert!(
+        key_rope.is_none() || in_reg_rope.is_some() || !atomic_dkv,
+        "gqa_splits > 1 requires in-register key RoPE pullback to avoid inter-CTA post-store races"
+    );
     grid.emit_parts(body, dk, &label, |body, first, len| {
         if let Some(rope) = in_reg_rope {
             emit_two_row_fused_rope_write(
@@ -6697,13 +6722,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
     let kv_tx_bytes = raw_k_tile + raw_v_tile;
     let ord_grid = WarpGrid::of(spec.block_q, consumer_threads);
     // In `kv_split`, each consumer WG operates independently on its 64 keys (`cols = 1`); in `col_split`, 2 WGs split
-    // head columns (`cols = 2`).
-    let wg_grid = if kv_split { WarpGrid { rows: 4, cols: 1 } } else { ord_grid };
+    // head columns (`cols = 2`), sharing `bwd_d_parts` with admission checks.
+    let (wg_grid, _, d_parts) = bwd_d_parts(spec, NvidiaIsaFamily::HopperWgmmaTma, threads);
     let atom = |swizzle: SwizzleMode, width: u32| {
         tma_atom_bytes(spec.dtype, swizzle, width) / spec.dtype.checked_tile_bytes(1).unwrap_or(2)
     };
     let s_parts = wg_grid.parts(wg_kv, 8);
-    let d_parts = wg_grid.parts(head_cols, atom(d_swizzle, head_cols));
     let v_parts = wg_grid.parts(value_cols, atom(v_swizzle, value_cols));
     let (s_regs, d_regs, dv_regs) = (s_parts[0].1 / 2, d_parts[0].1 / 2, v_parts[0].1 / 2);
     let makes_keys = spec.makes_key_grads();
@@ -8108,10 +8132,14 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             emit_f16_ds_scale_bank(&mut body, "%f_dk", d_regs, "%f_ds_scale", "HP_OUT_DK");
         }
     }
-    let staged_dk_rope = !keys_walk
-        && two_walk_wide
-        && spec.surface.rope_pullback.is_some_and(|b| b.key)
-        && spec.block_kv * query_grads_pitch(head_cols) <= dq_buf_off - held_off;
+    let staged_dk_rope = hopper_bwd_staged_dk_rope(spec, two_walk_wide);
+    debug_assert_eq!(
+        staged_dk_rope,
+        !keys_walk
+            && two_walk_wide
+            && spec.surface.rope_pullback.is_some_and(|b| b.key)
+            && spec.block_kv * query_grads_pitch(head_cols) <= dq_buf_off - held_off
+    );
     if keys_walk {
         emit_query_grads_out_bar(&mut body, spec, wg_grid, &d_parts, ("%r_ds_addr", held_off), consumer_threads, &consumer_bar);
     } else if staged_dk_rope {
@@ -9095,8 +9123,8 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
 
     let kv_tx_bytes = raw_k_tile + raw_v_tile;
     // Each column group's part of the keys (the scores and `dP`), of the keys' gradient and `dQ`, and of the values'.
-    let grid = WarpGrid::of(spec.block_q, threads_per_block);
-    let (s_parts, d_parts, v_parts) = (grid.parts(spec.block_kv, 8), grid.parts(head_cols, 8), grid.parts(value_cols, 8));
+    let (grid, _, d_parts) = bwd_d_parts(spec, NvidiaIsaFamily::AmpereAdaMmaSync, threads_per_block);
+    let (s_parts, v_parts) = (grid.parts(spec.block_kv, 8), grid.parts(value_cols, 8));
     let (s_regs, d_regs, dv_regs) = (s_parts[0].1 / 2, d_parts[0].1 / 2, v_parts[0].1 / 2);
 
     let mut body: Vec<String> = Vec::with_capacity(256);
@@ -9671,8 +9699,7 @@ pub(super) fn products_tile_bytes(spec: &AttentionCodegenSpec) -> u32 {
 /// `rime.attention_delta`: zero SMEM, zero TMEM, 512 threads (16 warps × 1 row/warp strided by 16 over `block_q`),
 /// 100%-coalesced 16-byte FP32 vectorized loads/stores across all 32 lanes, hoisted `D_init` load overlapping with
 /// vector loads and warp reduction, and exact rounded 16-bit `dO_eff` matching `ptr_do_eff` when gated.
-fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<PtxParam>) -> PtxKernel {
-    let threads = 512u32;
+fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<PtxParam>, threads: u32) -> PtxKernel {
     let warps = threads / 32;
     let (bq, dv) = (spec.block_q, spec.value_dim);
     let grad = grad_tile(spec).0;
@@ -10031,13 +10058,13 @@ pub(super) fn build_attention_delta_kernel(
     family: NvidiaIsaFamily,
     params: Vec<PtxParam>,
     tmem: u32,
+    threads: u32,
 ) -> PtxKernel {
     if !spec.surface.accurate {
-        return build_attention_delta_vector_kernel(spec, params);
+        return build_attention_delta_vector_kernel(spec, params, threads);
     }
     // A tile's diagonal lies in the rows of `O` of its own queries: its products are no wider than its queries.
     let spec = &AttentionCodegenSpec { block_kv: spec.block_kv.min(spec.block_q), ..spec.clone() };
-    let threads = 128u32;
     // The tiles span the value head's columns (`value_cols`), zeros past a narrower head.
     let (bq, bkv, dv, cols) = (spec.block_q, spec.block_kv, spec.value_dim, spec.value_cols());
     let v_swz = effective_local_swizzle(spec.dtype, cols, spec.swizzle);

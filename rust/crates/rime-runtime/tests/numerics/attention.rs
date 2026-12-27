@@ -3784,14 +3784,17 @@ fn backward_handles_all_neg_inf_bias_and_fp16_ds_overflow() {
             }
             out
         };
-        for (tag, hd, split_grads, with_spans, gqa_splits, layout, hq, hkv, rope) in [
-            ("half4", 64usize, false, false, 0u32, AttentionLayout::Bshd, 4usize, 2usize, Rope { rotary_dim: 8, interleaved: false, trailing: false, rows: false }),
-            ("interleaved32", 64usize, false, false, 0, AttentionLayout::Bshd, 4, 2, Rope { rotary_dim: 32, interleaved: true, trailing: true, rows: true }),
-            ("d256_qwen35", 256usize, true, true, 0, AttentionLayout::Bshd, 4, 2, Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: true }),
-            ("d256_qwen35_gqa_split4_bshd", 256usize, false, true, 4, AttentionLayout::Bshd, 8, 2, Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: true }),
-            ("d64_gqa_split4_bhsd", 64usize, false, false, 4, AttentionLayout::Bhsd, 8, 2, Rope { rotary_dim: 32, interleaved: true, trailing: false, rows: false }),
+        for (tag, hd, split_grads, with_spans, gqa_splits, layout, sq, skv, hq, hkv, rope) in [
+            ("half4", 64usize, false, false, 0u32, AttentionLayout::Bshd, 64usize, 64usize, 4usize, 2usize, Rope { rotary_dim: 8, interleaved: false, trailing: false, rows: false }),
+            ("interleaved32", 64usize, false, false, 0, AttentionLayout::Bshd, 64, 64, 4, 2, Rope { rotary_dim: 32, interleaved: true, trailing: true, rows: true }),
+            ("d256_qwen35", 256usize, true, true, 0, AttentionLayout::Bshd, 64, 64, 4, 2, Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: true }),
+            ("d256_qwen35_gqa_split4_bshd", 256usize, false, true, 4, AttentionLayout::Bshd, 64, 64, 8, 2, Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: true }),
+            ("d64_gqa_split4_bhsd", 64usize, false, false, 4, AttentionLayout::Bhsd, 64, 64, 8, 2, Rope { rotary_dim: 32, interleaved: true, trailing: false, rows: false }),
+            // Proper divisor (`gqa_ratio = 4, gqa_splits = 2 -> group = 2`) over 2 Q tiles (`sq = 128`) exercising
+            // multi-tile stepped `(qt, g)` origins on Hopper/Blackwell/`mma.sync`.
+            ("d64_gqa_split2_multi_q_bshd", 64usize, false, true, 2, AttentionLayout::Bshd, 128, 128, 8, 2, Rope { rotary_dim: 32, interleaved: false, trailing: false, rows: true }),
         ] {
-            let (b, sq, skv) = (2usize, 64usize, 64usize);
+            let b = 2usize;
             let call = Call { layout, batch: b, heads: hq, kv_heads: hkv, queries: sq, keys: skv, width: hd, value_width: hd };
             let q_h = filled(b * sq * hq * hd, 83);
             let k_h = filled(b * skv * hkv * hd, 89);

@@ -378,9 +378,24 @@ pub struct Buffer {
     /// `None` once it was deleted, or a program took it over, neither of which happens while someone reads this.
     memory: RwLock<Option<Arc<dyn Memory>>>,
     ready: Event,
-    /// Its memory, once for each reference to it that something outside holds: it lives as long as they do, whatever
-    /// becomes of the buffer, and no program takes it over meanwhile.
-    external: Mutex<Vec<Arc<dyn Memory>>>,
+    holds: Mutex<Holds>,
+}
+
+#[derive(Default)]
+struct Holds {
+    /// Outside references survive deletion and preclude donation.
+    external: Vec<Arc<dyn Memory>>,
+    /// Callback-capable submissions retain their own memory references.
+    /// Donating the handle meanwhile must preserve those readers' bytes.
+    readers: usize,
+}
+
+struct Reading<'a>(&'a Mutex<Holds>);
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        lock(self.0).readers -= 1;
+    }
 }
 
 fn deleted() -> Error {
@@ -395,8 +410,8 @@ impl Buffer {
         memory: Arc<dyn Memory>,
         ready: Event,
     ) -> Self {
-        let (memory, external) = (RwLock::new(Some(memory)), Mutex::new(Vec::new()));
-        Self { backend: Arc::clone(backend), shape, device, space, memory, ready, external }
+        let memory = RwLock::new(Some(memory));
+        Self { backend: Arc::clone(backend), shape, device, space, memory, ready, holds: Mutex::default() }
     }
 
     fn holding(backend: &Arc<dyn Backend>, (device, space): (i64, Space), shape: Shape, bytes: &[u8]) -> Result<Self, Error> {
@@ -442,22 +457,17 @@ impl Buffer {
     pub fn hold(&self) -> Result<(), Error> {
         let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
         let memory = Arc::clone(memory.as_ref().ok_or_else(deleted)?);
-        lock(&self.external).push(memory);
+        lock(&self.holds).external.push(memory);
         Ok(())
     }
 
     /// Something outside lets go of a reference it held ([`Self::hold`]).
     pub fn let_go(&self) -> Result<(), Error> {
-        let held = lock(&self.external).pop();
+        let held = lock(&self.holds).external.pop();
         held.map(drop).ok_or_else(|| Error::precondition("nothing outside holds a reference to the buffer"))
     }
 
-    /// Whether something outside holds a reference to its memory.
-    fn is_held(&self) -> bool {
-        !lock(&self.external).is_empty()
-    }
-
-    /// Lets go of its elements, once nothing reads them.
+    /// Releases the handle. Active submissions retain their own memory.
     pub fn delete(&self) {
         self.memory.write().unwrap_or_else(PoisonError::into_inner).take();
     }
@@ -598,13 +608,15 @@ impl Executable {
         // A result takes over an argument's memory, or that of a copy where the caller keeps the argument.
         let is_taken = |nth: usize| aliases[of(nth).0].is_some() && !keep.contains(&(of(nth).0 as i64));
         let taken: Vec<bool> = (0..args.len()).map(is_taken).collect();
-        let kept: Vec<usize> = (0..args.len()).filter(|nth| aliases[of(*nth).0].is_some() && !taken[*nth]).collect();
-        // All are held until the program was started, so that no two programs take one over, and none does while
-        // another reads it. Everyone takes hold in the same order, so nobody waits for someone who waits for them.
+        let mut kept: Vec<usize> = (0..args.len()).filter(|nth| aliases[of(*nth).0].is_some() && !taken[*nth]).collect();
+        // Take the handles in address order. A callback can delete or
+        // donate the same handle, so keep the bytes without holding a
+        // handle lock across user code.
         let place = |nth: usize| std::ptr::from_ref(args[nth]).addr();
         let mut order: Vec<usize> = (0..args.len()).collect();
         order.sort_by_key(|nth| place(*nth));
         let (mut reading, mut taking) = (Vec::new(), Vec::new());
+        let mut leases = Vec::new();
         let mut held: HashMap<usize, Arc<dyn Memory>> = HashMap::new();
         for same in order.chunk_by(|a, b| place(*a) == place(*b)) {
             let nth = same[0];
@@ -614,17 +626,25 @@ impl Executable {
                     return Err(Error::invalid(format!("argument {own} is taken over by a result and given twice")));
                 }
                 let memory = args[*nth].memory.write().unwrap_or_else(PoisonError::into_inner);
-                if args[*nth].is_held() {
+                let holds = lock(&args[*nth].holds);
+                if !holds.external.is_empty() {
                     let own = of(*nth).0;
                     return Err(Error::invalid(format!("argument {own} is taken over by a result while something outside holds its memory")));
                 }
+                if holds.readers != 0 { kept.push(*nth); }
                 let of = memory.clone();
                 taking.push(memory);
                 of
             } else {
                 let memory = args[nth].memory.read().unwrap_or_else(PoisonError::into_inner);
                 let of = memory.clone();
-                reading.push(memory);
+                if transfers.is_empty() {
+                    reading.push(memory);
+                } else {
+                    let holds = &args[nth].holds;
+                    lock(holds).readers += 1;
+                    leases.push(Reading(holds));
+                }
                 of
             };
             held.insert(place(nth), memory.ok_or_else(deleted)?);
@@ -655,8 +675,9 @@ impl Executable {
         let outputs: Vec<Vec<Arc<dyn Memory>>> = runs.iter().map(|run| run.outputs.clone()).collect();
         // Whatever comes of the run, there is no telling what they hold after it.
         taking.iter_mut().for_each(|memory| drop(memory.take()));
+        drop(taking);
         let ends = loaded.run(runs)?;
-        drop((reading, taking));
+        drop((reading, leases));
         let results = outputs.into_iter().zip(ends).zip(&self.devices).map(|((outputs, end), device)| {
             let results = outputs.into_iter().zip(shapes).zip(spaces);
             let results = results.map(|((memory, shape), space)| {
@@ -997,13 +1018,21 @@ mod tests {
     }
 
     /// What a test's host was sent, by channel, and gives back on each channel it is asked for.
-    #[derive(Default)]
     struct Recorder {
         sent: Mutex<Vec<(i64, Vec<f32>)>>,
+        input: Arc<Buffer>,
+        donate: Option<Executable>,
     }
 
     impl Transfers for Recorder {
         fn send(&self, channel: i64, bytes: &[u8]) -> Result<(), Error> {
+            // The input is used again after the callback by the add.
+            if let Some(program) = &self.donate {
+                let answer = run(program, &[&self.input], &[])?;
+                assert_eq!(numbers(&answer[0]), [-1.0, -2.0, -3.0, -4.0]);
+            } else {
+                self.input.delete();
+            }
             let values = bytes.as_chunks::<4>().0.iter().map(|word| f32::from_le_bytes(*word));
             lock(&self.sent).push((channel, values.collect()));
             Ok(())
@@ -1024,7 +1053,7 @@ mod tests {
     #[test]
     fn a_program_sends_to_the_host_and_receives_from_it_in_order() {
         let client = client();
-        let (row, token) = ("tensor<2xf32>", "!stablehlo.token");
+        let (row, token) = ("tensor<4xf32>", "!stablehlo.token");
         let handle = |id: u32, kind: u32| format!("channel_handle = #stablehlo.channel_handle<handle = {id}, type = {kind}>");
         let module = format!(
             "\"builtin.module\"() ({{
@@ -1041,14 +1070,21 @@ mod tests {
             handle(2, 3),
         );
         let program = client.compile(module.as_bytes(), &[]).expect("a program");
-        let host = Arc::new(Recorder::default());
-        let given = floats(&client, &[2], &[1.0, 2.0]);
-        let transfers: [Arc<dyn Transfers>; 1] = [host.clone()];
-        let (results, end) = program.execute(&[&given], &[], &transfers).expect("a run").remove(0);
-        end.wait().expect("results");
-        assert_eq!(numbers(&results[0]), [21.0, 23.0]);
-        assert_eq!(*lock(&host.sent), [(1, vec![1.0, 2.0])]);
-        assert!(run(&program, &[&given], &[]).is_err());
+        let input = || Arc::new(floats(&client, &[4], &[1.0, 2.0, 3.0, 4.0]));
+        assert!(run(&program, &[&input()], &[]).is_err());
+        let negate = |a: &str, b: &str| format!("{b} = \"stablehlo.negate\"({a}) : ({row}) -> {row}\n");
+        let body = negate("%a", "%b") + &negate("%b", "%c") + &negate("%c", "%d");
+        let nested = client.compile(taking_over(&body, "%d", 1).as_bytes(), &[]).unwrap();
+        for donate in [None, Some(nested)] {
+            let given = input();
+            let host = Arc::new(Recorder { sent: Mutex::default(), input: given.clone(), donate });
+            let transfers: [Arc<dyn Transfers>; 1] = [host.clone()];
+            let (results, end) = program.execute(&[&given], &[], &transfers).expect("a run").remove(0);
+            end.wait().expect("results");
+            assert_eq!(numbers(&results[0]), [21.0, 23.0, 25.0, 27.0]);
+            assert_eq!(*lock(&host.sent), [(1, vec![1.0, 2.0, 3.0, 4.0])]);
+            assert!(given.is_deleted());
+        }
     }
 
     #[test]

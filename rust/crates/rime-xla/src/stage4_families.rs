@@ -1942,20 +1942,8 @@ fn build_family_plan(
                                 }
                             }
                         }
-                        let mut best: Option<(f64, u32, AttentionPlanRequest, AttentionLaunchPlan)> = None;
-                        let mut first_err: Option<EmitError<AttentionPlanError>> = None;
-                        for s in split_cands {
-                            let cand_surface = AttentionSurface {
-                                gqa_splits: if s > 1 { s } else { 0 },
-                                ..pass_surface
-                            };
-                            let cost_surface = AttentionCostSurface {
-                                has_spans: cand_surface.spans.is_some(),
-                                has_dropout: cand_surface.dropout.is_some(),
-                                split_products: cand_surface.highest && dtype == MmaDType::Tf32,
-                                gqa_splits: s,
-                            };
-                            match cheapest_attention_request_with_surface_admit(pass_req, grid_z, cost_surface, &facts, |plan| {
+                        let admit_for = |cand_surface: AttentionSurface| {
+                            move |plan: &AttentionLaunchPlan| {
                                 let spec = AttentionCodegenSpec {
                                     symbol: "rime_attn_admit".into(),
                                     target_sm,
@@ -1979,12 +1967,66 @@ fn build_family_plan(
                                     packed_heads: 1,
                                 };
                                 plan_attention_with_facts(&spec, facts).map(|_| ())
-                            }) {
+                            }
+                        };
+                        if split_cands.len() == 1 {
+                            let cost_surface = AttentionCostSurface {
+                                has_spans: pass_surface.spans.is_some(),
+                                has_dropout: pass_surface.dropout.is_some(),
+                                split_products: pass_surface.highest && dtype == MmaDType::Tf32,
+                                gqa_splits: 1,
+                            };
+                            return cheapest_attention_request_with_surface_admit(
+                                pass_req,
+                                grid_z,
+                                cost_surface,
+                                &facts,
+                                admit_for(pass_surface),
+                            )
+                            .map(|(req_ok, plan_ok)| (0u32, req_ok, plan_ok));
+                        }
+                        let mut best: Option<(f64, u32, AttentionPlanRequest, AttentionLaunchPlan)> = None;
+                        let mut first_err: Option<EmitError<AttentionPlanError>> = None;
+                        for s in split_cands {
+                            let cand_surface = AttentionSurface {
+                                gqa_splits: if s > 1 { s } else { 0 },
+                                ..pass_surface
+                            };
+                            let cost_surface = AttentionCostSurface {
+                                has_spans: cand_surface.spans.is_some(),
+                                has_dropout: cand_surface.dropout.is_some(),
+                                split_products: cand_surface.highest && dtype == MmaDType::Tf32,
+                                gqa_splits: s,
+                            };
+                            match cheapest_attention_request_with_surface_admit(
+                                pass_req,
+                                grid_z,
+                                cost_surface,
+                                &facts,
+                                admit_for(cand_surface),
+                            ) {
                                 Ok((req_ok, plan_ok)) => {
-                                    let secs = attention_plan_seconds_with_surface(&req_ok, &plan_ok, grid_z, cost_surface, &facts)
-                                        .ok()
-                                        .flatten()
-                                        .unwrap_or(f64::INFINITY);
+                                    let secs = match attention_plan_seconds_with_surface(
+                                        &req_ok,
+                                        &plan_ok,
+                                        grid_z,
+                                        cost_surface,
+                                        &facts,
+                                    ) {
+                                        Ok(Some(secs)) => secs,
+                                        Ok(None) => {
+                                            if first_err.is_none() {
+                                                first_err = Some(EmitError::Plan(AttentionPlanError::TileUnsupportedOnFamily));
+                                            }
+                                            continue;
+                                        }
+                                        Err(err) => {
+                                            if first_err.is_none() {
+                                                first_err = Some(EmitError::Plan(err));
+                                            }
+                                            continue;
+                                        }
+                                    };
                                     if best.as_ref().is_none_or(|&(best_s, _, _, _)| secs < best_s) {
                                         best = Some((secs, if s > 1 { s } else { 0 }, req_ok, plan_ok));
                                     }
@@ -2123,33 +2165,46 @@ fn build_family_plan(
                                     split_products: surface.highest && dtype == MmaDType::Tf32,
                                     gqa_splits: 1,
                                 };
-                                let t_one = attention_plan_seconds_with_surface(
-                                    &req_one,
-                                    &plan_one,
-                                    grid_z,
-                                    AttentionCostSurface { gqa_splits: one_splits.max(1), ..base_surface },
-                                    &facts,
-                                )
-                                .ok()
-                                .flatten();
-                                let t_dq = attention_plan_seconds_with_surface(&req_dq, &plan_dq, grid_z, base_surface, &facts)
-                                    .ok()
-                                    .flatten();
-                                let t_dkv = match &dkv_opt {
-                                    Some((dkv_splits, req_dkv, plan_dkv)) => attention_plan_seconds_with_surface(
-                                        req_dkv,
-                                        plan_dkv,
+                                let quote_secs = |r: &AttentionPlanRequest, p: &AttentionLaunchPlan, splits: u32| {
+                                    attention_plan_seconds_with_surface(
+                                        r,
+                                        p,
                                         grid_z,
-                                        AttentionCostSurface { gqa_splits: (*dkv_splits).max(1), ..base_surface },
+                                        AttentionCostSurface { gqa_splits: splits.max(1), ..base_surface },
                                         &facts,
                                     )
-                                    .ok()
-                                    .flatten(),
-                                    None => Some(0.0),
                                 };
-                                if let (Some(t_one), Some(t_dq), Some(t_dkv)) = (t_one, t_dq, t_dkv)
-                                    && t_dq + t_dkv < t_one
-                                {
+                                let t_one = match quote_secs(&req_one, &plan_one, one_splits) {
+                                    Ok(Some(secs)) => secs,
+                                    Ok(None) => {
+                                        return Ok(Err("Stage 4 prefill attention planner declined: unpriced one-pass backward".into()));
+                                    }
+                                    Err(err) => {
+                                        return Ok(Err(format!("Stage 4 prefill attention planner declined: {err:?}")));
+                                    }
+                                };
+                                let t_dq = match quote_secs(&req_dq, &plan_dq, 1) {
+                                    Ok(Some(secs)) => secs,
+                                    Ok(None) => {
+                                        return Ok(Err("Stage 4 prefill attention planner declined: unpriced dQ pass".into()));
+                                    }
+                                    Err(err) => {
+                                        return Ok(Err(format!("Stage 4 prefill attention planner declined: {err:?}")));
+                                    }
+                                };
+                                let t_dkv = match &dkv_opt {
+                                    Some((dkv_splits, req_dkv, plan_dkv)) => match quote_secs(req_dkv, plan_dkv, *dkv_splits) {
+                                        Ok(Some(secs)) => secs,
+                                        Ok(None) => {
+                                            return Ok(Err("Stage 4 prefill attention planner declined: unpriced dKV pass".into()));
+                                        }
+                                        Err(err) => {
+                                            return Ok(Err(format!("Stage 4 prefill attention planner declined: {err:?}")));
+                                        }
+                                    },
+                                    None => 0.0,
+                                };
+                                if t_dq + t_dkv < t_one {
                                     surface = surface_two;
                                     if let Some((dkv_splits, _, plan_dkv)) = dkv_opt {
                                         surface.gqa_splits = dkv_splits;
