@@ -2035,15 +2035,25 @@ mod tests {
             assert!(rep.replaced_nodes.contains(&ax_id), "private A prologue node must be claimed");
             assert!(!rep.replaced_nodes.contains(&bw_id), "escaping B node must stay unclaimed");
 
-            // Confirm the earlier `(A+B+E)` variant is genuinely admissible with strictly lower score.
-            let abe_plan = rewrite_graph_with_admission(&g, facts, &RewriteOptions::default(), |cand| {
+            // Confirm `(A+B+E)` (replaying escaping `bw = w + b_side` without TMA) is rejected by
+            // the cost gate and remains structurally admissible with strictly lower score when ungated.
+            let abe_gated = rewrite_graph_with_admission(&g, facts, &RewriteOptions::default(), |cand| {
                 cand.attrs.iter().any(|(k, _)| k == "prologue_b")
             });
-            assert_eq!(abe_plan.replacements.len(), 1, "(A+B+E) must also be an admissible variant");
-            assert!(abe_plan.replacements[0].estimated_saved_seconds > 0.0);
+            assert!(
+                abe_gated.replacements.is_empty(),
+                "escaping B prologue dropping TMA for zero DRAM savings must be rejected by cost gate"
+            );
+            let abe_plan = rewrite_graph_with_admission(
+                &g,
+                facts,
+                &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() },
+                |cand| cand.attrs.iter().any(|(k, _)| k == "prologue_b"),
+            );
+            assert_eq!(abe_plan.replacements.len(), 1, "(A+B+E) must also be structurally admissible");
             assert!(
                 rep.estimated_saved_seconds > abe_plan.replacements[0].estimated_saved_seconds,
-                "chosen (A+E) score {} must strictly exceed admissible (A+B+E) score {}",
+                "chosen (A+E) score {} must strictly exceed (A+B+E) score {}",
                 rep.estimated_saved_seconds,
                 abe_plan.replacements[0].estimated_saved_seconds
             );

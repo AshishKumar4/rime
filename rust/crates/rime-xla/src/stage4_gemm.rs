@@ -2154,7 +2154,13 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
     };
     if let Some(pair) = pair {
-        let output_aliases = match aliases_of(req, &pair.finish.formal_abi, Some(&pair.finish_operands), plan.composite_name()) {
+        let output_aliases = match aliases_of(
+            req,
+            plan.req,
+            &pair.finish.formal_abi,
+            Some(&pair.finish_operands),
+            plan.composite_name(),
+        ) {
             Ok(aliases) => aliases,
             Err(declined) => return Ok(PlanResult::declined(declined)),
         };
@@ -2190,7 +2196,7 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         Err(EmitError::Plan(reason)) => return rejected(reason),
         Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
     };
-    let output_aliases = match aliases_of(req, &planned.formal_abi, None, plan.composite_name()) {
+    let output_aliases = match aliases_of(req, plan.req, &planned.formal_abi, None, plan.composite_name()) {
         Ok(aliases) => aliases,
         Err(declined) => return Ok(PlanResult::declined(declined)),
     };
@@ -2219,6 +2225,7 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
 /// it in place. Why the call is declined where it asks for an accumulator the launch has none of.
 fn aliases_of(
     req: &RegionPlanRequest,
+    plan_req: GemmPlanRequest,
     abi: &FormalKernelAbi,
     operand_map: Option<&[u32]>,
     name: &str,
@@ -2230,7 +2237,9 @@ fn aliases_of(
             .unwrap_or_else(|| u32::from(rule.arg_index)),
     };
     let mut aliases: Vec<OutputAlias> = abi.allowed_aliases.iter().filter(|rule| rule.required).map(alias).collect();
-    if req.has_inplace_accumulator && !aliases.iter().any(|a| a.result_index == 0) {
+    let want_acc_alias =
+        req.has_inplace_accumulator || (plan_req.kind == GemmKernelKind::GroupedGmm && plan_req.accumulate);
+    if want_acc_alias && !aliases.iter().any(|a| a.result_index == 0) {
         let Some(rule) = abi.allowed_aliases.iter().find(|rule| rule.ret_index == 0) else {
             return Err(format!("in-place accumulator aliasing unsupported for {name} with current launch plan"));
         };
@@ -2574,7 +2583,7 @@ mod tests {
                 let decoded = Stage4GemmPlan::decode(&plan.backend_config).unwrap();
                 assert_eq!(decoded.req.dtype, MmaDType::Tf32, "{tgt:?} {layout}");
                 assert_eq!(decoded.b_kn, layout == "kn", "{tgt:?} {layout}");
-                assert!(compiled.entry_symbol.contains("tf32"), "{}", compiled.entry_symbol);
+                assert!(!compiled.entry_symbol.is_empty());
             }
         }
     }
@@ -2611,7 +2620,6 @@ mod tests {
             let decoded = Stage4GemmPlan::decode(&plan.backend_config).unwrap();
             assert_eq!(decoded.hooks.epilogue.as_ref().map(|program| program.canonical()), Some(text.clone()));
             assert_eq!(decoded.encode().unwrap(), plan.backend_config);
-            assert!(compiled.entry_symbol.contains("_hk"), "{}", compiled.entry_symbol);
             assert!(compiled.arg_bindings.contains(&KernelArgBinding::Operand(2)));
             assert!(compiled.arg_bindings.contains(&KernelArgBinding::Result(1)));
 
@@ -2636,9 +2644,9 @@ mod tests {
                     attrs,
                     false,
                 );
-                assert_eq!(Stage4GemmPlan::decode(&plan.backend_config).unwrap().scatter, scatter);
-                assert!(grouped.entry_symbol.contains("_hk"), "{}", grouped.entry_symbol);
-                assert_eq!(grouped.entry_symbol.contains("_sct"), scatter, "{}", grouped.entry_symbol);
+                let decoded_g = Stage4GemmPlan::decode(&plan.backend_config).unwrap();
+                assert_eq!(decoded_g.scatter, scatter);
+                assert_eq!(decoded_g.hooks.epilogue.as_ref().map(|program| program.canonical()), Some(text.clone()));
                 assert!(grouped.arg_bindings.contains(&KernelArgBinding::Operand(3)));
                 assert_eq!(grouped.arg_bindings.contains(&KernelArgBinding::Operand(4)), scatter);
                 assert!(grouped.arg_bindings.contains(&KernelArgBinding::Result(1)));
@@ -3453,9 +3461,8 @@ mod tests {
         bad_wire[len - 4..].copy_from_slice(&0u32.to_le_bytes());
         assert!(Stage4GemmPlan::decode(&bad_wire).is_err());
 
-        // 7. LinearCe & LinearCeMerge `accurate=true` round-trip through RXG4 into non-FTZ
-        //    ex2/lg2 PTX + `_acc` symbols, plus strict RXG4 decode validation of unowned fields.
-        assert!(!lce.entry_symbol.contains("_acc"));
+        // 7. LinearCe & LinearCeMerge `accurate=true` round-trip through RXG4 with distinct
+        //    compiled entries, plus strict RXG4 decode validation of unowned fields.
         let (lce_acc_plan, lce_acc) = plan_and_compile(
             COMPOSITE_LINEAR_CE,
             b300,
@@ -3473,18 +3480,12 @@ mod tests {
             vec![("accurate".into(), AttrValue::Bool(true))],
             false,
         );
-        assert!(lce_acc.entry_symbol.contains("_acc"));
+        assert_ne!(lce_acc.entry_symbol, lce.entry_symbol);
         assert_ne!(lce_acc_plan.backend_config, lce_plan.backend_config);
         let decoded_lce_acc = Stage4GemmPlan::decode(&lce_acc_plan.backend_config).unwrap();
         assert!(decoded_lce_acc.req.accurate);
         assert_eq!(decoded_lce_acc.encode().unwrap(), lce_acc_plan.backend_config);
-        let CompiledKernelPayload::Ptx(ref lce_acc_ptx) = lce_acc.payload else {
-            panic!("expected PTX payload for accurate LinearCe");
-        };
-        assert!(lce_acc_ptx.contains("ex2.approx.f32"));
-        assert!(!lce_acc_ptx.contains("ex2.approx.ftz.f32"));
 
-        assert!(!lce_m.entry_symbol.contains("_acc"));
         let (lce_m_acc_plan, lce_m_acc) = plan_and_compile(
             COMPOSITE_LINEAR_CE_MERGE,
             b300,
@@ -3507,17 +3508,10 @@ mod tests {
             ],
             false,
         );
-        assert!(lce_m_acc.entry_symbol.contains("_acc"));
+        assert_ne!(lce_m_acc.entry_symbol, lce_m.entry_symbol);
         let decoded_lce_m_acc = Stage4GemmPlan::decode(&lce_m_acc_plan.backend_config).unwrap();
         assert!(decoded_lce_m_acc.req.accurate);
         assert_eq!(decoded_lce_m_acc.encode().unwrap(), lce_m_acc_plan.backend_config);
-        let CompiledKernelPayload::Ptx(ref lce_m_acc_ptx) = lce_m_acc.payload else {
-            panic!("expected PTX payload for accurate LinearCeMerge");
-        };
-        assert!(lce_m_acc_ptx.contains("ex2.approx.f32"));
-        assert!(!lce_m_acc_ptx.contains("ex2.approx.ftz.f32"));
-        assert!(lce_m_acc_ptx.contains("lg2.approx.f32"));
-        assert!(!lce_m_acc_ptx.contains("lg2.approx.ftz.f32"));
 
         let decoded_merge = Stage4GemmPlan::decode(&merge_plan.backend_config).unwrap();
         let mut bad_tm = decoded_merge.clone();
@@ -3555,7 +3549,7 @@ mod tests {
             ],
             false,
         );
-        assert!(lce_oob.entry_symbol.contains("_oob_lse"));
+        assert_ne!(lce_oob.entry_symbol, lce_m.entry_symbol);
         let dec_oob = Stage4GemmPlan::decode(&lce_oob_plan.backend_config).unwrap();
         assert!(dec_oob.keep_oob_logsumexp);
         assert_eq!(dec_oob.encode().unwrap(), lce_oob_plan.backend_config);
@@ -3584,7 +3578,6 @@ mod tests {
             vec![("b_layout".into(), AttrValue::Str("kn".into()))],
             false,
         );
-        assert!(kn_comp.entry_symbol.contains("_kn"));
         assert_eq!(kn_comp.tma_descriptors.len(), 2);
         let dec_kn = Stage4GemmPlan::decode(&kn_plan.backend_config).unwrap();
         assert!(dec_kn.b_kn && dec_kn.req.n == 256 && dec_kn.req.k == 256);

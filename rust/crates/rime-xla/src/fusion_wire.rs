@@ -99,6 +99,9 @@ pub fn plan_replacement(target: DeviceTarget, rep: &Replacement) -> Option<Regio
         .iter()
         .map(|(k, v)| (k.clone(), fusion_attr_to_wire(v)))
         .collect();
+    let has_inplace_accumulator = rep.attrs.iter().any(|(k, v)| {
+        matches!((k.as_str(), v), ("accumulate" | "inplace", AttrVal::Bool(true)))
+    });
     let plan_req = RegionPlanRequest {
         target,
         composite_name: rep.composite_name.clone(),
@@ -106,7 +109,7 @@ pub fn plan_replacement(target: DeviceTarget, rep: &Replacement) -> Option<Regio
         operands,
         results,
         attrs,
-        has_inplace_accumulator: false,
+        has_inplace_accumulator,
     };
     match plan_region(&plan_req) {
         Ok(PlanOutcome::Accepted(plan)) => Some(plan),
@@ -730,7 +733,7 @@ mod tests {
     use super::*;
     #[cfg(not(miri))]
     use crate::compile::compile_kernel;
-    use crate::wire::ArchSuffix;
+    use crate::wire::{ArchSuffix, OutputAlias};
     #[cfg(not(miri))]
     use crate::wire::CompileKernelRequest;
 
@@ -953,6 +956,9 @@ mod tests {
                 .collect();
             let attrs = rep.attrs.iter().map(|(k, v)| (k.clone(), fusion_attr_to_wire(v))).collect();
 
+            let has_inplace_accumulator = rep.attrs.iter().any(|(k, v)| {
+                matches!((k.as_str(), v), ("accumulate" | "inplace", AttrVal::Bool(true)))
+            });
             let plan_req = RegionPlanRequest {
                 target,
                 composite_name: rep.composite_name.clone(),
@@ -960,7 +966,7 @@ mod tests {
                 operands: operands.clone(),
                 results: results.clone(),
                 attrs,
-                has_inplace_accumulator: false,
+                has_inplace_accumulator,
             };
             let PlanOutcome::Accepted(plan_resp) = plan_region(&plan_req).expect("plan_region ok") else {
                 panic!("expected plan_region to admit {}", rep.composite_name);
@@ -2235,5 +2241,173 @@ mod tests {
         )
         .unwrap();
         assert_eq!(lplan_ungated.replacements.len(), 5);
+
+        // (vi) Row 20591: wide Hopper 32768x2560x4096 RMSNorm (`weight_offset=true`,
+        // `after_cast=false`, `x` bf16, `scale` f32) feeding forward `rime.gemm` + backward
+        // `rime.grouped_tgmm` MUST be rejected by the cost gate on H100 (`sm_90a`) so wide
+        // training layers stay on bare hardware TMA + standalone RMSNorm.
+        let h100_target = DeviceTarget {
+            sm_major: 9,
+            sm_minor: 0,
+            arch_suffix: ArchSuffix::Accelerated,
+            sm_count: 132,
+            clock_mhz: 1980,
+            smem_per_block_optin: 227 * 1024,
+            l2_bytes: 50 * 1024 * 1024,
+            driver_ptx_major: 8,
+            driver_ptx_minor: 5,
+        };
+        let mut hg = Graph::default();
+        let (_, hx) = hg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [32768, 2560])]);
+        let (_, hsc) = hg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [2560])]);
+        let (_, hw) = hg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [2560, 4096])]);
+        let (_, hdy) = hg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [32768, 4096])]);
+        let (_, hoff) = hg.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::S32, [2])]);
+        let (_, hnorm) = hg.push_node(
+            Op::Composite {
+                name: "rime.row_norm_fwd".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                    ("weight_offset".into(), AttrVal::Bool(true)),
+                    ("after_cast".into(), AttrVal::Bool(false)),
+                    ("eps".into(), AttrVal::F64(1e-6)),
+                ],
+            },
+            vec![hx[0], hsc[0]],
+            vec![
+                Shape::new(FusionDtype::Bf16, [32768, 2560]),
+                Shape::new(FusionDtype::F32, [32768]),
+            ],
+        );
+        let (_, hfwd) = hg.push_node(
+            Op::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
+            },
+            vec![hnorm[0], hw[0]],
+            vec![Shape::new(FusionDtype::Bf16, [32768, 4096])],
+        );
+        let (_, hdw) = hg.push_node(
+            Op::Composite {
+                name: "rime.grouped_tgmm".into(),
+                version: 1,
+                attrs: vec![],
+            },
+            vec![hnorm[0], hdy[0], hoff[0]],
+            vec![Shape::new(FusionDtype::Bf16, [1, 2560, 4096])],
+        );
+        hg.outputs = vec![hfwd[0], hdw[0], hnorm[1]];
+        let hplan = rewrite_graph_admitted(&hg, h100_target, &RewriteOptions::default()).unwrap();
+        assert!(
+            hplan.replacements.is_empty(),
+            "wide Hopper 32768x2560x4096 RMS split must be declined by cost gate, got {:?}",
+            hplan.replacements
+        );
+    }
+
+    /// Row 20596: MoE `dX_gate + dX_up` (`rime.grouped_gmm` f32 + dead `dX_gate` f32) lowers to
+    /// native in-place `accumulate=true` with `output_aliases = [0 -> 3]` (saving a full `[M, N]`
+    /// buffer allocation), while a live/escaping `dX_gate` stays on an out-of-place epilogue hook.
+    #[test]
+    fn moe_dx_gate_plus_up_uses_inplace_accumulate_and_aliases_dead_buffer() {
+        let target = sm103_target();
+        let build_moe_add = |escape_gate: bool| {
+            let mut g = Graph::default();
+            let (_, dh_up) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [4096, 1024])]);
+            let (_, w_up) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 2048, 1024])]);
+            let (_, offsets) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::S32, [5])]);
+            let (_, dx_gate) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [4096, 2048])]);
+            let (_, dx_up) = g.push_node(
+                Op::Composite {
+                    name: "rime.grouped_gmm".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("output_dtype".into(), AttrVal::Str("f32".into())),
+                        ("b_layout".into(), AttrVal::Str("nk".into())),
+                    ],
+                },
+                vec![dh_up[0], w_up[0], offsets[0]],
+                vec![Shape::new(FusionDtype::F32, [4096, 2048])],
+            );
+            let (_, dx_sum) = g.push_node(
+                Op::Binary(BinaryOp::Add),
+                vec![dx_gate[0], dx_up[0]],
+                vec![Shape::new(FusionDtype::F32, [4096, 2048])],
+            );
+            g.outputs = if escape_gate { vec![dx_sum[0], dx_gate[0]] } else { vec![dx_sum[0]] };
+            g
+        };
+
+        // Dead `dX_gate`: native in-place `accumulate=true` + output alias `0 -> 3`, no `hook`.
+        let g_dead = build_moe_add(false);
+        let plan_dead = rewrite_graph_admitted(&g_dead, target, &RewriteOptions::default()).unwrap();
+        assert_eq!(plan_dead.replacements.len(), 1);
+        let rep = &plan_dead.replacements[0];
+        assert_eq!(rep.composite_name, "rime.grouped_gmm");
+        assert!(
+            rep.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)),
+            "expected accumulate=true, got {:?}",
+            rep.attrs
+        );
+        assert!(
+            !rep.attrs.iter().any(|(k, _)| k == "hook"),
+            "in-place accumulate must not emit an epilogue hook: {:?}",
+            rep.attrs
+        );
+        // Verify `plan_region` emits `output_aliases = [ret 0 -> op 3]` even when
+        // `has_inplace_accumulator = false` (post51 compatibility) and when `true` (post52).
+        for has_inplace in [false, true] {
+            let plan_req = RegionPlanRequest {
+                target,
+                composite_name: rep.composite_name.clone(),
+                composite_version: 1,
+                operands: rep
+                    .operands
+                    .iter()
+                    .map(|s| TensorDesc {
+                        dtype: fusion_dtype_to_wire(s.dtype).expect("wire dtype"),
+                        dims: s.composite_dims.clone(),
+                        minor_to_major: row_major_layout(s.composite_dims.len()),
+                    })
+                    .collect(),
+                results: rep
+                    .results
+                    .iter()
+                    .map(|s| TensorDesc {
+                        dtype: fusion_dtype_to_wire(s.dtype).expect("wire dtype"),
+                        dims: s.composite_dims.clone(),
+                        minor_to_major: row_major_layout(s.composite_dims.len()),
+                    })
+                    .collect(),
+                attrs: rep.attrs.iter().map(|(k, v)| (k.clone(), fusion_attr_to_wire(v))).collect(),
+                has_inplace_accumulator: has_inplace,
+            };
+            let PlanOutcome::Accepted(resp) = plan_region(&plan_req).unwrap() else {
+                panic!("expected accumulate=true grouped_gmm accepted (has_inplace={has_inplace})");
+            };
+            assert_eq!(
+                resp.output_aliases,
+                vec![OutputAlias { result_index: 0, operand_index: 3 }],
+                "has_inplace={has_inplace}: must alias output 0 onto dX_gate operand 3"
+            );
+        }
+
+        // Escaping `dX_gate`: must stay out-of-place (`hook`), NOT `accumulate=true`.
+        let g_live = build_moe_add(true);
+        let plan_live = rewrite_graph_admitted(&g_live, target, &RewriteOptions::default()).unwrap();
+        assert_eq!(plan_live.replacements.len(), 1);
+        let rep_live = &plan_live.replacements[0];
+        assert!(
+            !rep_live.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)),
+            "live escaping dX_gate must not alias in-place: {:?}",
+            rep_live.attrs
+        );
+        assert!(
+            rep_live.attrs.iter().any(|(k, _)| k == "hook"),
+            "live escaping dX_gate should still fuse via epilogue hook: {:?}",
+            rep_live.attrs
+        );
     }
 }

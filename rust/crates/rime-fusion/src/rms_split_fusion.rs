@@ -14,7 +14,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use rime_ptx::codegen::cost::{RowPriceSpec, cheapest_row_spec, gemm_plan_seconds, row_plan_seconds};
+use rime_ptx::codegen::cost::{
+    RowPriceSpec, cheapest_row_spec, gemm_plan_seconds_hooked, row_plan_seconds,
+};
 use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
 use rime_ptx::codegen::gemm::grouped::{
     GroupedGemmSpec, plan_grouped_tgmm_called, plan_grouped_tgmm_pair,
@@ -630,13 +632,13 @@ fn try_split_row_norm(
                                 .checked_mul(u64::from(req.output_dtype.element_bytes()))?;
                             let finish_s = ((pair.scratch_bytes + out_bytes) as f64) / bw;
                             let sums_s =
-                                gemm_plan_seconds(&sums_req, lp, &target, hooks.reads()).ok()?;
+                                gemm_plan_seconds_hooked(&sums_req, lp, &target, hooks).ok()?;
                             Some(sums_s.map(|s| s + finish_s))
                         }
                         Ok(None) => {
                             let planned = plan_grouped_tgmm_called(spec, target, hooks).ok()?;
                             let lp = planned.launch_plan.as_ref()?;
-                            let secs = gemm_plan_seconds(&req, lp, &target, hooks.reads()).ok()?;
+                            let secs = gemm_plan_seconds_hooked(&req, lp, &target, hooks).ok()?;
                             Some(secs)
                         }
                         Err(_) => None,
