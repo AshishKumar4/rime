@@ -208,18 +208,23 @@ impl GemmCodegenSpec {
             check_tma_swizzle_row(self.target_sm, self.dtype, self.tile_k, self.swizzle)?;
         }
         let tmem_columns = if is_blackwell_dc {
-            // Single-turn TMEM allocation: reserves 4 A-scale cols + `ceil(tile_n/32)` rounded to
-            // 4-col `x4` chunks (`8` for `<=128`, `12` for `129..=256`), preserving 32-col minimum.
-            let scale_cols = if self.dtype.is_block_scaled_fp4() {
-                if self.tile_n > 128 { 12 } else { 8 }
-            } else {
-                0
-            };
-            let need = self.tile_n.saturating_add(scale_cols);
-            plan::next_tmem_pow2(need).map_err(|_| IsaLegalityError::TmemExceedsBudget {
-                need,
-                max: 512,
-            })?
+            // Single source of truth shared with Stage 4 persistent GEMM (`derive_blackwell_tmem_turns`):
+            // reserves 4 A-scale cols + `ceil(tile_n/32)` rounded to 4-col `x4` chunks (`8` for `<=128`,
+            // `12` for `129..=256`, covering `tile_n = 192 / 248 / 256` without overflowing 256 cols).
+            let (turns, alloc_cols) =
+                derive_blackwell_tmem_turns(self.tile_n, self.dtype.is_block_scaled_fp4(), 512)
+                    .map_err(|e| match e {
+                        GemmPlanError::TmemBudgetExceeded => IsaLegalityError::TmemExceedsBudget {
+                            need: self.tile_n.saturating_add(12),
+                            max: 512,
+                        },
+                        _ => IsaLegalityError::TileAlignmentInvalid {
+                            tile_m: self.tile_m,
+                            tile_n: self.tile_n,
+                            tile_k: self.tile_k,
+                        },
+                    })?;
+            plan::single_turn_tmem_cols(turns, alloc_cols)
         } else {
             0
         };
@@ -13059,7 +13064,7 @@ mod tests {
 mod kani_proofs {
     use super::*;
     use crate::codegen::legalize::{
-        kani_any_nvidia_target_and_facts, legalize_nvidia_request_with_facts,
+        NvidiaIsaFamily, kani_any_nvidia_target_and_facts, legalize_nvidia_request_with_facts,
     };
 
     #[kani::proof]

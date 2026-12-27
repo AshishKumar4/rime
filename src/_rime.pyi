@@ -2499,6 +2499,8 @@ def codegen_emit_reduction_ptx(
     row_width_hint: int = 4096,
 ) -> GeneratedKernelDict: ...
 class RowLaunchPlanDict(TypedDict):
+    admitted: bool
+    reason: str | None
     threads_per_block: int
     warps_per_block: int
     vec_elems: int
@@ -2506,7 +2508,7 @@ class RowLaunchPlanDict(TypedDict):
     stage_smem_bytes: int
     total_smem_bytes: int
     min_cta_per_sm: int
-    cache_tier: str
+    cache_tier: str | None
     persistent_ctas: int | None
 
 def codegen_plan_row_launch(
@@ -3182,6 +3184,10 @@ def codegen_emit_recurrence_chunk_bwd_ptx(
     requested_value_block: int = 0,
     key_heads: int | None = None,
     chunks: int = 0,
+    slots_given: int = 0,
+    slots_held: int = 0,
+    slots_entries: int = 0,
+    slots_turns: int = 0,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_chunk_fwd_ptx(
     target_sm: str,
@@ -3206,6 +3212,7 @@ def codegen_emit_recurrence_chunk_fwd_ptx(
     slots_given: int = 0,
     slots_held: int = 0,
     slots_entries: int = 0,
+    slots_turns: int = 0,
     independent: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_row_chain_ptx(

@@ -5486,6 +5486,7 @@ private theorem single_turn_tmem_cols_spec (turns columns : Std.U32)
     exact ⟨hle, hge⟩
   · simp only [hc, ↓reduceIte, WP.spec_ok]
     exact ⟨le_refl _, h32⟩
+
 /-- One or two accumulators within what the device has, and on Blackwell never none: its kernels stay on its tensor
 cores, whoever loads the operands. When `takes_turns = false`, it allocates a single TMEM turn. -/
 @[step]

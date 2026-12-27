@@ -5203,10 +5203,8 @@ pub(crate) fn verify_reduction_bounds_sound(
                     is_block_head[pc + 1] = true;
                 }
             }
-            PtxInst::Ret => {
-                if pc + 1 < n_ops {
-                    is_block_head[pc + 1] = true;
-                }
+            PtxInst::Ret if pc + 1 < n_ops => {
+                is_block_head[pc + 1] = true;
             }
             _ => {}
         }

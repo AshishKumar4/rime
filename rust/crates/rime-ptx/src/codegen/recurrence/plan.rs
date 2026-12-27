@@ -1026,11 +1026,17 @@ pub fn derive_chunk_bwd_smem_layout(
 /// (ptxas, 128 × 128 packed bf16), rounded to the warp's 256-register quantum.
 /// A tcgen05 tile has 64 row owners. A warpgroup tile has 128 participant lanes.
 /// A slot transfer can overlap a second fragment of the same size with the
-/// carry, so charge two fp32 registers per owned element.
-fn carry_register_bytes(facts: NvidiaTargetFacts, layout: ChunkBwdSmemLayout) -> u32 {
+/// carry, so charge two fp32 registers per owned element. The warp-issued
+/// head-decayed Gram product loads four A and two B registers alongside
+/// the carried state, one more warp allocation quantum.
+fn carry_register_bytes(facts: NvidiaTargetFacts, decay: DecayKind, layout: ChunkBwdSmemLayout) -> u32 {
     let bytes = layout.dh_16_off - layout.dh_f32_off;
     let owners = if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) { 64 } else { 128 };
-    let registers = 120 + bytes / (2 * owners);
+    let fixed = match (facts.family, decay) {
+        (NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma, DecayKind::PerHead) => 128,
+        _ => 120,
+    };
+    let registers = fixed + bytes / (2 * owners);
     if registers <= facts.thread_registers && registers <= facts.block_registers / 128 { bytes } else { 0 }
 }
 
@@ -1040,11 +1046,11 @@ pub(super) fn resident_backward_tiles(
     req: RecurrencePlanRequest, facts: NvidiaTargetFacts, is_wy_key: bool, chunk: u32, vb: u32,
 ) -> Result<ChunkBwdSmemLayout, RecurrencePlanError> {
     let full = derive_chunk_bwd_smem_layout(is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb)?;
-    if full.total_bytes > facts.max_smem_bytes {
-        let registers = carry_register_bytes(facts, full);
-        return backward_tiles(is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, true, registers);
-    }
-    Ok(full)
+    // A fragment fitting the register file can remain in its tensor-core
+    // lanes even when all operands are resident. Input reuse is independent.
+    let registers = carry_register_bytes(facts, req.decay, full);
+    let reuse = full.total_bytes > facts.max_smem_bytes;
+    backward_tiles(is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, reuse, registers)
 }
 
 fn prefetched_bytes(reuse: bool, need: u32, retired: u32) -> u32 {
@@ -1156,7 +1162,7 @@ fn backward_tiles(
             Some(v) => v,
             None => return Err(RecurrencePlanError::SmemBudgetExceeded),
         };
-        let carry_bytes = prefetched_bytes(reuse, dh4_b, register_bytes);
+        let carry_bytes = prefetched_bytes(true, dh4_b, register_bytes);
         let s7 = match s6.checked_add(carry_bytes) {
             Some(v) => v,
             None => return Err(RecurrencePlanError::SmemBudgetExceeded),

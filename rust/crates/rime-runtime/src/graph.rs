@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::ops::Range;
 use std::ptr::null_mut;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use cuda_core::{Context, DriverError, Event, IntoResult, RawDeviceBuffer, sys};
 use rime_graph::placement::Placement;
@@ -16,7 +17,7 @@ use crate::kernel::Buffer;
 use crate::nccl::Part;
 use crate::owned::Owned;
 use crate::schedule::schedule;
-use crate::step::{Action, Frame, Node, Operand, Pair, ScratchView, Slot, Until};
+use crate::step::{Action, Frame, Node, Operand, Pair, Route, ScratchView, Slot, Until};
 use crate::work::{EntryPoint, Param, Work, add_node, copy_node, fill_node, set_node, zeroed_node};
 use crate::workspace::OnePiece;
 use crate::{Communicator, Gpu, Kernel, RuntimeError, Staging, Step, Stream, Tensor};
@@ -33,8 +34,7 @@ pub struct Graph {
     waits_for_host: bool,
     cancel: Option<Cancellation>,
     /// A submission that can still address a peer keeps that peer's allocations.
-    pub(crate) peers: Option<Arc<[RawDeviceBuffer]>>,
-    peer_writes: bool,
+    pub(crate) peers: Option<Arc<[RemoteBuffers]>>,
     /// Where all of it is. Of arguments, where they were the last time.
     layout: Layout,
     arguments: Vec<Argument>,
@@ -71,6 +71,7 @@ unsafe impl Sync for State {}
 struct Argument {
     slot: usize,
     contract: BufferContract,
+    alignment: BufferDType,
     /// Whether the step writes it.
     written: bool,
     /// Views rooted here, including views of views. Step::within already composed their offsets.
@@ -127,18 +128,7 @@ impl Layout {
 
     /// Checks that what an operation writes is apart from what else it uses.
     fn check_apart(&self, accesses: &[Access]) -> Result<(), RuntimeError> {
-        for (i, second) in accesses.iter().enumerate() {
-            for first in &accesses[..i] {
-                if first.writes() || second.writes() {
-                    let range = |access: &Access| {
-                        let slot = access.tensor;
-                        (self.addresses[slot], self.slots[slot].bytes)
-                    };
-                    apart(range(first), range(second))?;
-                }
-            }
-        }
-        Ok(())
+        apart_writes(accesses, |slot| ((), (self.addresses[slot], self.slots[slot].bytes)))
     }
 
     fn uses_arguments(&self, node: &Node) -> bool {
@@ -164,6 +154,23 @@ impl Layout {
             _ => return None,
         })
     }
+}
+
+/// Compare concrete addresses or intervals in the same symbolic allocation.
+pub(crate) fn apart_writes<T: Eq>(
+    accesses: &[Access],
+    range: impl Fn(usize) -> (T, (u64, u64)),
+) -> Result<(), RuntimeError> {
+    for (i, second) in accesses.iter().enumerate() {
+        let (base, span) = range(second.tensor);
+        for first in &accesses[..i] {
+            if first.writes() || second.writes() {
+                let (other, before) = range(first.tensor);
+                if base == other { apart(before, span)?; }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Checks that two ranges of memory, one of which is written, share none of it.
@@ -231,6 +238,7 @@ impl Bindings {
             }
             let at = storage.cu_deviceptr();
             if at != layout.addresses[arg.slot] {
+                crate::tensor::aligned(at, arg.alignment)?;
                 let ranges = &self.fixed[usize::from(!arg.written)];
                 if let Some(range) = ranges.get(ranges.partition_point(|range| range.end <= at)) {
                     apart((at, layout.slots[arg.slot].bytes), (range.start, range.end - range.start))?;
@@ -303,11 +311,14 @@ impl StepPlan {
         frame: &Frame,
         collective: &[bool],
         placements: &mut Option<std::vec::IntoIter<Placement>>,
-    ) -> Result<Self, RuntimeError> {
+    ) -> Result<(Self, u64), RuntimeError> {
         let mut loops = Vec::new();
+        let mut children = Vec::new();
         for (op, node) in frame.nodes.iter().enumerate() {
             if let Action::Loop { body, .. } = &node.action {
-                loops.push((op, Self::make(slots, body, collective, placements)?));
+                let (child, before) = Self::make(slots, body, collective, placements)?;
+                loops.push((op, child));
+                if placements.is_none() { children.push(before); }
             }
         }
         let ops = frame.nodes.iter().map(|node| crate::step::of_whole(&node.accesses, slots)).collect();
@@ -323,21 +334,25 @@ impl StepPlan {
             (place, collective[id])
         };
         let turns = loops.iter().map(|(op, child)| (*op, &child.plan, &child.collective_plan));
-        let (used, program, apart) = Placement::split(ops, memory, turns);
-        let placement = match placements {
-            Some(plans) => plans.next().ok_or(Violation::Shape)?,
-            None => Placement::make(&program, &apart)?,
+        let (used, mut program, mut apart) = Placement::split(ops, memory, turns);
+        let (placement, before) = match placements {
+            Some(plans) => {
+                let plan = plans.next().ok_or(Violation::Shape)?;
+                let bytes = plan.local.bytes;
+                (plan, bytes)
+            }
+            None => Placement::make(&program, &apart, &children)?,
         };
-        placement.check(&program, &apart)?;
-        let Placement { local: plan, exchanged: collective_plan } = placement;
-        Ok(Self {
+        placement.check(&mut program, &mut apart)?;
+        let Placement { local: plan, exchanged: collective_plan, .. } = placement;
+        Ok((Self {
             program,
             plan,
             collective: apart,
             collective_plan,
             loops,
             slots: used,
-        })
+        }, before))
     }
 
     /// Fills in the address of all workspace: the step's from `base`, and the buffers of its collectives from
@@ -612,18 +627,6 @@ impl Bridge {
 }
 
 impl Graph {
-    /// Bind the lifetimes of graphs that send directly into peers' memory.
-    /// A stream retiring late after a failed rank may still write another
-    /// rank's table or received tensor. Keep the allocations themselves,
-    /// without retaining the peer streams or the graphs that own them.
-    pub fn retain_peers(graphs: &mut [&mut Self]) {
-        let shared: Arc<[RawDeviceBuffer]> = graphs.iter().filter(|graph| graph.peer_writes)
-            .flat_map(|graph| graph.buffers.iter().map(|(storage, _)| storage.clone())).collect();
-        for graph in graphs.iter_mut().filter(|graph| graph.peer_writes) {
-            graph.peers = Some(Arc::clone(&shared));
-        }
-    }
-
     /// A handle an independent launcher can use even during a blocked replay.
     pub fn cancellation(&self) -> Option<Cancellation> {
         self.cancel.clone()
@@ -736,7 +739,7 @@ impl Graph {
         }
         let mut collective = vec![false; slots.len()];
         collective_slots(&slots, &frame, &mut collective);
-        let plan = StepPlan::make(&slots, &frame, &collective, &mut placements)?;
+        let (plan, _) = StepPlan::make(&slots, &frame, &collective, &mut placements)?;
         if placements.is_some_and(|mut plans| plans.next().is_some()) {
             return Err(Violation::Shape.into());
         }
@@ -765,9 +768,11 @@ impl Graph {
         }
         let mut arguments: Vec<_> = (slots.iter().enumerate())
             .filter_map(|(slot, of)| {
+                let (contract, alignment) = of.argument?;
                 Some(Argument {
                     slot,
-                    contract: of.argument?,
+                    contract,
+                    alignment,
                     written: written[slot],
                     views: Vec::new(),
                 })
@@ -780,17 +785,19 @@ impl Graph {
             let bytes = size(&plan.plan)?;
             let workspace = match &shared {
                 Some(shared) => RawDeviceBuffer::foreign(Arc::new(shared.lease(bytes)?), bytes),
-                None => gpu.zeros(stream, BufferDType::U8, &[plan.plan.bytes])?.storage().clone(),
+                None => gpu.uninitialized(stream, BufferDType::U8, &[plan.plan.bytes])?.storage().clone(),
             };
             bases.0 = workspace.cu_deviceptr();
             buffers.push((workspace, true));
         }
+        let mut registered = None;
         if plan.collective_plan.bytes > 0 {
             let bytes = size(&plan.collective_plan)?;
             let piece = match &shared {
                 Some(shared) => shared.collective(bytes)?,
                 None => Arc::new(OnePiece::new(context, bytes)?),
             };
+            registered = Some(Arc::clone(&piece));
             let piece = RawDeviceBuffer::foreign(piece, bytes);
             bases.1 = piece.cu_deviceptr();
             buffers.push((piece, true));
@@ -810,38 +817,18 @@ impl Graph {
             true => None,
             false => Some(ConditionKernels::load(context)?),
         };
-        let mut found = Vec::new();
-        ragged(&frame, &mut found);
-        let peer_writes = found.iter().any(|(_, among, _)| among.is_some());
-        let ragged = match found.is_empty() {
-            true => None,
-            false => {
-                let module = context.load_module_from_ptx_src(include_str!("ragged.ptx"))?;
-                let module = Owned::new(context.clone(), module);
-                let function = |name| -> Result<_, DriverError> {
-                    Ok(Arc::new(EntryPoint::new(context.clone(), module.load_function(name)?)))
-                };
-                let kernels = RaggedKernels { send: function("rime_ragged")?, barrier: function("rime_ragged_barrier")? };
-                let mut tables = Vec::with_capacity(found.len());
-                for (received, among, _) in found {
-                    let words = among.as_ref().map_or(1, |among| table_words(among.ranks().len() as u64));
-                    let table = gpu.zeros(stream, BufferDType::U64, &[words])?;
-                    // This rank's own is the whole table of one alone. The others' are given in `compile`.
-                    if among.is_none() {
-                        table.write(stream, &[addresses[received]])?;
-                    }
-                    buffers.push((table.storage().clone(), false));
-                    tables.push(table);
-                }
-                Some((kernels, tables))
-            }
-        };
+        let sends = PeerTables::prepare(gpu, stream, &frame, &addresses)?;
+        let peer_writes = sends.as_ref().is_some_and(PeerTables::shared);
+        if let Some(tables) = &sends {
+            buffers.push((tables.memory.storage().clone(), peer_writes));
+        }
         let layout = Layout { slots, addresses };
         let mut prepared = Prepared {
             frame,
+            registered,
             works: Vec::new(),
             conditions,
-            ragged,
+            sends,
             capture: None,
             captured: Vec::new(),
             control: vec![Control::Device; layout.slots.len()],
@@ -853,15 +840,16 @@ impl Graph {
             let mut found = Vec::new();
             collectives(&layout, &prepared.frame, &mut found);
             for collective in &found {
-                collective.among.status()?;
+                collective.among.capture_status()?;
             }
-            prepared.capture = Some(Capture::ready(gpu, found)?);
+            if !found.is_empty() {
+                prepared.capture = Some(Capture::ready(gpu, found)?);
+            }
         }
         let graph = Self {
             gpu: gpu.clone(),
             state: State::Unbuilt(Box::new(prepared)),
             waits_for_host: false,
-            peer_writes,
             peers: None,
             cancel: collective.then(|| gpu.staging(size_of::<u32>()).map(|word| Cancellation(Arc::new(word)))).transpose()?,
             layout,
@@ -921,6 +909,7 @@ impl Graph {
 /// A flag uses the conditional handle made for its own graph, including each copy of a written turn.
 enum Patch {
     Plain(Box<Action>),
+    Send { work: Work, slots: Vec<usize> },
     Test { function: Arc<EntryPoint>, handle: sys::CUgraphConditionalHandle, flag: usize },
 }
 
@@ -939,6 +928,13 @@ fn rebind<'a>(
     let mut works = Vec::new();
     for (_, _, patch) in uses.clone() {
         let work = match patch {
+            Patch::Send { work, slots } => {
+                let mut work = work.clone();
+                for (&slot, param) in slots.iter().zip(&mut work.params) {
+                    *param = Param::U64(layout.addresses[slot]);
+                }
+                work
+            }
             Patch::Test { function, handle, flag } =>
                 test_flag(function, *handle, layout.flag(*flag)?, run.cancel.as_ref().map_or(0, Cancellation::address)),
             Patch::Plain(action) => match action.as_ref() {
@@ -987,12 +983,12 @@ fn all_well(exchange: Exchange, mine: &[u8]) -> Result<Vec<Vec<u8>>, RuntimeErro
 /// The operations of a step, its kernels' parameters and an empty graph.
 struct Prepared {
     frame: Frame,
+    registered: Option<Arc<OnePiece>>,
     /// Its launches, in the order [`bind`](Self::bind) comes to them, but for those whose arguments are not known.
     works: Vec<Option<Work>>,
     /// Where its loops need them.
     conditions: Option<ConditionKernels>,
-    /// Where it has ragged all-to-alls, their kernels, and the table of each, in the order [`ragged`] has them.
-    ragged: Option<(RaggedKernels, Vec<Tensor>)>,
+    sends: Option<PeerTables>,
     /// Where it has collectives, until they are captured.
     capture: Option<Capture>,
     /// Its collectives, once they are.
@@ -1029,17 +1025,16 @@ impl Prepared {
             frame,
             works,
             conditions,
-            ragged,
+            sends,
             captured,
             control,
             first,
             ..
         } = self;
-        let (ragged_kernels, tables) = match ragged {
-            Some((kernels, tables)) => (Some(kernels), tables),
+        let (peer_kernels, tables) = match sends {
+            Some(sends) => (Some(sends.kernels), sends.tables.into_iter().map(|table| table.address).collect()),
             None => (None, Vec::new()),
         };
-        let tables: Vec<u64> = tables.iter().map(|table| table.storage().cu_deviceptr()).collect();
         let mut builder = Builder {
             gpu,
             layout,
@@ -1047,7 +1042,7 @@ impl Prepared {
             captured,
             conditions: vec![0; layout.slots.len()],
             condition_kernels: conditions,
-            ragged_kernels,
+            peer_kernels,
             tables,
             at: Cursor::default(),
             writing_out: false,
@@ -1101,7 +1096,7 @@ fn bind_all(
                 let bound = known.then(|| layout.bind(kernel, certified, args, rets, scratch));
                 works.push(bound.transpose()?);
             }
-            Action::Copy { .. } | Action::Collective { .. } | Action::Ragged { .. } if known => {
+            Action::Copy { .. } | Action::Collective { .. } | Action::Send { .. } if known => {
                 layout.check_apart(&node.accesses)?
             }
             Action::Test { flag, .. } if known => {
@@ -1164,7 +1159,7 @@ fn of_device(frame: &Frame, gpu: &Gpu) -> bool {
         Action::Launch { kernel, .. } => kernel.context() == gpu.context(),
         // Not only of its context, but one that shares what keeps its collectives in order.
         Action::Collective { among, .. } => Arc::ptr_eq(among.network(), gpu.network()),
-        Action::Ragged { among, .. } => {
+        Action::Send { among, .. } => {
             among.as_ref().is_none_or(|among| Arc::ptr_eq(among.network(), gpu.network()))
         }
         Action::Loop { body, .. } => of_device(body, gpu),
@@ -1203,7 +1198,7 @@ struct Builder<'a> {
     /// CUDA's handle for each slot that is a loop's condition.
     conditions: Vec<sys::CUgraphConditionalHandle>,
     condition_kernels: Option<ConditionKernels>,
-    ragged_kernels: Option<RaggedKernels>,
+    peer_kernels: Option<PeerKernels>,
     /// The address of the table of each ragged all-to-all, in the order the builder comes to them.
     tables: Vec<u64>,
     /// The next of `works`, `captured` and `tables`, which a loop written out comes to again each turn.
@@ -1227,12 +1222,18 @@ impl Builder<'_> {
     /// Register each node against the argument whose relocation changes it, including through nested views.
     fn remember(&mut self, node: &Node, added: sys::CUgraphNode, patch: Patch) {
         let nth = self.uses.len();
-        for access in &node.accesses {
-            let Some(root) = Slot::argument_root(&self.layout.slots, access.tensor) else { continue };
+        let mut record = |slot| {
+            let Some(root) = Slot::argument_root(&self.layout.slots, slot) else { return };
             let users = &mut self.users[root];
             if users.last() != Some(&nth) {
                 users.push(nth);
             }
+        };
+        match &patch {
+            // A grouped send has several independent kernels. Relocating
+            // one operand changes only that piece's kernel parameters.
+            Patch::Send { slots, .. } => slots.iter().copied().for_each(record),
+            _ => node.accesses.iter().for_each(|access| record(access.tensor)),
         }
         self.uses.push((self.current, added, patch));
     }
@@ -1381,62 +1382,35 @@ impl Builder<'_> {
                     }
                     added
                 }
-                Action::Ragged {
-                    operand,
-                    offsets,
-                    kinds,
-                    updates,
-                    per_peer,
-                    row_bytes,
-                    rows,
-                    ref among,
-                    ..
-                } => {
-                    let at = |slot: usize| Param::U64(self.layout.addresses[slot]);
+                Action::Send { ref pieces, ref among } => {
                     let table = self.tables[self.at.table];
-                    self.at.table += 1;
-                    let kernels = (self.ragged_kernels.clone()).expect("a step with ragged all-to-alls has its kernels");
-                    let params = vec![
-                        at(operand),
-                        at(offsets[0]),
-                        at(offsets[1]),
-                        at(offsets[2]),
-                        Param::U64(table),
-                        Param::U64(among.as_ref().map_or(0, |group| {
-                            table + (table_words(group.ranks().len() as u64) - 1) * size_of::<u64>() as u64
-                        })),
-                        Param::U32(kinds),
-                        Param::U32(per_peer),
-                        Param::U64(row_bytes),
-                        Param::U64(rows[0]),
-                        Param::U64(rows[1]),
-                    ];
-                    // A block of threads for each update.
-                    let work = Work {
-                        function: kernels.send,
-                        grid: [updates, 1, 1],
-                        block: [RAGGED_THREADS, 1, 1],
-                        cluster: [1; 3],
-                        smem_bytes: 0,
-                        params,
+                    let kernels = self.peer_kernels.clone().expect("a step with peer writes has its kernels");
+                    let ranks = among.as_ref().map_or(1, |group| group.ranks().len() as u32);
+                    let own = among.as_ref().map_or(0, |group| group.own() as u32);
+                    let skip = among.as_ref().map_or(0, |_| table + (table_words(ranks.into()) - 1) * 8);
+                    let stop = self.stop;
+                    let barrier = || {
+                        let params = vec![Param::U64(table), Param::U32(ranks), Param::U32(own), Param::U64(stop)];
+                        one_thread(kernels.barrier.clone(), params)
                     };
-                    match among {
-                        // Of one rank alone, nothing waits for the others.
-                        None => self.launch(graph, &waits, work)?,
-                        // The others' results are free before any is written, and all are written before any is read.
-                        Some(among) => {
-                            let ranks = u32::try_from(among.ranks().len()).expect("a group's ranks are counted in a u32");
-                            let own = u32::try_from(among.own()).expect("as are its places");
-                            let stop = self.stop;
-                            let barrier = || {
-                                let params = vec![Param::U64(table), Param::U32(ranks), Param::U32(own), Param::U64(stop)];
-                                one_thread(kernels.barrier.clone(), params)
-                            };
-                            let ready = self.launch(graph, &waits, barrier())?;
-                            let sent = self.launch(graph, &[ready], work)?;
-                            self.launch(graph, &[sent], barrier())?
-                        }
+                    let first;
+                    let waits = if among.is_some() {
+                        first = [self.launch(graph, &waits, barrier())?];
+                        &first[..]
+                    } else { &waits[..] };
+                    let mut sent = Vec::with_capacity(pieces.len());
+                    for piece in pieces {
+                        let table = self.tables[self.at.table];
+                        self.at.table += 1;
+                        let (work, slots) = kernels.send(self.layout, piece.operand, piece.route, table, skip, [own, ranks]);
+                        let moves = given && slots.iter().any(|&slot| Slot::argument_root(&self.layout.slots, slot).is_some());
+                        let patch = moves.then(|| Patch::Send { work: work.clone(), slots });
+                        let added = self.launch(graph, waits, work)?;
+                        if let Some(patch) = patch { self.remember(node, added, patch); }
+                        sent.push(added);
                     }
+                    // A local indexed transfer has exactly one piece.
+                    if among.is_some() { self.launch(graph, &sent, barrier())? } else { sent[0] }
                 }
                 Action::Loop {
                     condition,
@@ -1646,9 +1620,47 @@ fn controls(frame: &Frame, captured: &mut std::slice::Iter<'_, Captured>, loops:
 
 /// The kernels of `ragged.ptx`: one that sends a rank's rows, and one its group's devices wait for each other at.
 #[derive(Clone)]
-struct RaggedKernels {
+struct PeerKernels {
     send: Arc<EntryPoint>,
     barrier: Arc<EntryPoint>,
+}
+
+impl PeerKernels {
+    /// One block per indexed update. A uniform transfer stripes each
+    /// peer's interval over all the blocks along X, one vector per lane.
+    fn send(
+        &self,
+        layout: &Layout,
+        operand: usize,
+        route: Route,
+        table: u64,
+        skip: u64,
+        [own, ranks]: [u32; 2],
+    ) -> (Work, Vec<usize>) {
+        let mut slots = vec![operand];
+        let (kinds, per_peer, row_bytes, rows, grid) = match route {
+            Route::Indexed { offsets, kinds, updates, per_peer, row_bytes, rows } => {
+                slots.extend(offsets);
+                (kinds, per_peer, row_bytes, rows, [updates, 1, 1])
+            }
+            Route::Uniform { kind, bytes } => {
+                let blocks = bytes.div_ceil(16 * u64::from(RAGGED_THREADS));
+                let blocks = blocks.min(i32::MAX as u64) as u32;
+                let source = if kind == rime_graph::Kind::AllGather { 1 } else { u64::from(ranks) };
+                (0, 0, bytes, [source, u64::from(ranks)], [blocks, ranks, 1])
+            }
+        };
+        let mut params: Vec<_> = slots.iter().map(|&slot| Param::U64(layout.addresses[slot])).collect();
+        params.resize(4, Param::U64(0));
+        params.extend([
+            Param::U64(table), Param::U64(skip), Param::U32(kinds), Param::U32(per_peer),
+            Param::U64(row_bytes), Param::U64(rows[0]), Param::U64(rows[1]), Param::U32(own),
+        ]);
+        let work = Work {
+            function: self.send.clone(), grid, block: [RAGGED_THREADS, 1, 1], cluster: [1; 3], smem_bytes: 0, params,
+        };
+        (work, slots)
+    }
 }
 
 /// The words of the table of a ragged all-to-all among `ranks` ranks: the address of each rank's received buffer and
@@ -1658,17 +1670,81 @@ const fn table_words(ranks: u64) -> u64 {
     3 * ranks + 2
 }
 
-/// The received buffer of each ragged all-to-all of `frame` and its loops, with the ranks it is among and the bytes of
-/// its rows and its updates, in the order the graph is built.
-fn ragged(frame: &Frame, found: &mut Vec<(usize, Option<Communicator>, (u64, u32))>) {
-    for node in &frame.nodes {
-        match &node.action {
-            Action::Ragged { received, among, row_bytes, updates, .. } => {
-                found.push((*received, among.clone(), (*row_bytes, *updates)));
+/// One pinned upload initializes every rendezvous on a device. A table
+/// contains private progress counters, even if its output aliases the
+/// workspace of a previous send.
+struct PeerTables {
+    kernels: PeerKernels,
+    tables: Vec<Table>,
+    memory: Tensor,
+}
+
+struct Table {
+    received: usize,
+    group: Option<Communicator>,
+    /// Only the first table of a group holds its barrier counters.
+    leader: bool,
+    occurrence: usize,
+    moved: (u64, u32),
+    first: usize,
+    address: u64,
+}
+
+impl PeerTables {
+    fn shared(&self) -> bool {
+        self.tables.iter().any(|table| table.group.is_some())
+    }
+
+    fn prepare(gpu: &Gpu, stream: &mut Stream, frame: &Frame, addresses: &[u64]) -> Result<Option<Self>, RuntimeError> {
+        fn collect(frame: &Frame, tables: &mut Vec<Table>, words: &mut usize) {
+            for node in &frame.nodes {
+                match &node.action {
+                    Action::Send { pieces, among } => {
+                        for (index, piece) in pieces.iter().enumerate() {
+                            let (_, bytes, updates) = piece.route.description();
+                            let leader = index == 0;
+                            tables.push(Table {
+                                received: piece.received, group: among.clone(), leader, occurrence: 0,
+                                moved: (bytes, updates), first: *words, address: 0,
+                            });
+                            *words += match among {
+                                Some(group) if leader => table_words(group.ranks().len() as u64) as usize,
+                                Some(group) => group.ranks().len(),
+                                None => 1,
+                            };
+                        }
+                    }
+                    Action::Loop { body, .. } => collect(body, tables, words),
+                    _ => {}
+                }
             }
-            Action::Loop { body, .. } => ragged(body, found),
-            _ => {}
         }
+
+        let (mut tables, mut words) = (Vec::new(), 0);
+        collect(frame, &mut tables, &mut words);
+        if tables.is_empty() { return Ok(None); }
+        let context = gpu.context();
+        let module = Owned::new(context.clone(), context.load_module_from_ptx_src(include_str!("ragged.ptx"))?);
+        let function = |name| -> Result<_, DriverError> {
+            Ok(Arc::new(EntryPoint::new(context.clone(), module.load_function(name)?)))
+        };
+        let kernels = PeerKernels { send: function("rime_ragged")?, barrier: function("rime_ragged_barrier")? };
+        let memory = gpu.uninitialized(stream, BufferDType::U64, &[words as u64])?;
+        let mut sequence = HashMap::new();
+        for table in &mut tables {
+            table.address = memory.storage().cu_deviceptr() + (table.first * size_of::<u64>()) as u64;
+            if let Some(group) = &table.group {
+                let next = sequence.entry(group.group().name).or_insert(0);
+                table.occurrence = *next;
+                *next += 1;
+            }
+        }
+        let sends = Self { kernels, tables, memory };
+        if !sends.shared() {
+            let local: Vec<_> = sends.tables.iter().map(|t| addresses[t.received]).collect();
+            sends.memory.write(stream, &local)?;
+        }
+        Ok(Some(sends))
     }
 }
 
@@ -1686,163 +1762,145 @@ fn process() -> [u8; 16] {
 }
 
 impl Graph {
-    /// Gives each ragged all-to-all among ranks the received buffer of each rank of its group, and has this rank's
-    /// memory reachable from the devices that write there. Every rank calls `exchange` here, those too that have none,
-    /// before any makes its collectives: first to give where each of its own is, by its communicator and how many of
-    /// its own came before it among those of that communicator, with what it moves; then, where any rank has one,
-    /// whether all could reach the others and write their tables. A rank of another process than its peers, a device
-    /// that cannot reach another's memory, or one that moves other sizes than its peers is refused on every rank.
-    fn find_peers(&self, stream: &mut Stream, exchange: Exchange) -> Result<(), RuntimeError> {
-        let mut found = Vec::new();
-        let tables = match &self.state {
-            State::Unbuilt(prepared) => {
-                ragged(&prepared.frame, &mut found);
-                prepared.ragged.as_ref().map(|(_, tables)| tables)
+    /// Exchange receive addresses once per load. No peer may begin a
+    /// replay until every rank has initialized its counters and mappings.
+    fn find_peers(&mut self, stream: &mut Stream, exchange: Exchange) -> Result<(), RuntimeError> {
+        let State::Unbuilt(prepared) = &self.state else { unreachable!("before graph construction") };
+        let shared = prepared.sends.as_ref().filter(|tables| tables.shared());
+        let publication = shared.map(|tables| {
+            let mut sends = HashMap::new();
+            for table in &tables.tables {
+                let Some(group) = &table.group else { continue };
+                let name = group.group().name;
+                let counts = table.leader.then(|| table.address + 2 * size_of::<u64>() as u64 * group.ranks().len() as u64);
+                sends.insert((name, table.occurrence), Destination {
+                    sender: group.own(), at: self.layout.addresses[table.received], counts,
+                    bytes: self.layout.slots[table.received].bytes, moved: table.moved,
+                });
             }
-            State::Built { .. } | State::Lost => None,
-        };
-        let mut mine = Shared {
-            process: process(),
-            device: self.gpu.context().cu_device(),
-            own: Vec::new(),
-        };
-        // By the table of each, those among others.
-        let mut among = Vec::new();
-        for (nth, (received, of, moved)) in found.into_iter().enumerate() {
-            let Some(of) = of else { continue };
-            let name = of.group().name;
-            let before = mine.own.iter().filter(|own| own.name == name).count() as u32;
-            let at = self.layout.addresses[received];
-            let table = tables.expect("a step with ragged all-to-alls has their tables")[nth].storage().cu_deviceptr();
-            // Its counts of the others, after the addresses of theirs and of their counts.
-            let counts = table + 2 * size_of::<u64>() as u64 * of.ranks().len() as u64;
-            mine.own.push(Own { name, before, at, counts, bytes: self.layout.slots[received].bytes, moved });
-            among.push((nth, of));
-        }
-        let given = mine.to_bytes();
-        let theirs: Vec<Shared> = (all_well(exchange, &given)?.iter().enumerate())
-            .map(|(rank, bytes)| Shared::from_bytes(bytes).ok_or(RuntimeError::Peer { rank }))
-            .collect::<Result<_, _>>()?;
-        if theirs.iter().all(|shared| shared.own.is_empty()) {
-            return Ok(());
-        }
-        let placed = |stream: &mut Stream| -> Result<(), RuntimeError> {
-            let mut reached = Vec::new();
-            for ((nth, of), own) in among.iter().zip(&mine.own) {
-                let ranks = of.ranks().len();
-                let (mut table, mut counts) = (Vec::with_capacity(table_words(ranks as u64) as usize), Vec::new());
-                for &rank in of.ranks() {
-                    let theirs = &theirs[rank];
-                    let peer = theirs.own.iter().find(|peer| peer.name == own.name && peer.before == own.before);
-                    let what = match peer {
-                        _ if theirs.process != mine.process => "is of another process: ranks of several need NCCL's \
-                            symmetric memory",
-                        None => "has no ragged all-to-all there",
-                        Some(peer) if (peer.bytes, peer.moved) != (own.bytes, own.moved) => "moves other sizes there",
-                        Some(peer) => {
-                            table.push(peer.at);
-                            counts.push(peer.counts);
-                            reached.push(theirs.device);
+            let buffers = self.buffers.iter().filter(|(_, written)| *written)
+                .map(|(storage, _)| storage.clone()).collect();
+            Publication::new(Shared { device: self.gpu.context().cu_device(), sends, buffers })
+        });
+        let given = publication.as_ref().map_or(&[0][..], |p| &p.0[..]);
+        let ids = all_well(exchange, given)?;
+        if ids.iter().all(|id| id == &[0]) { return Ok(()); }
+
+        let mut place = || -> Result<Option<Arc<[RemoteBuffers]>>, RuntimeError> {
+            let Some(tables) = shared else { return Ok(None) };
+            let mut peers = HashMap::new();
+            let mut entries = vec![0u64; tables.memory.storage().len_bytes() / size_of::<u64>()];
+            let mut reached = std::collections::BTreeSet::new();
+            for table in &tables.tables {
+                let Some(group) = &table.group else {
+                    entries[table.first] = self.layout.addresses[table.received];
+                    continue;
+                };
+                let name = group.group().name;
+                let next = table.occurrence;
+                let slot = &self.layout.slots[table.received];
+                let root = Slot::root(&self.layout.slots, table.received);
+                let pool = self.layout.slots[root].tensor.as_ref().and_then(|tensor| tensor.pool.as_ref());
+                for (index, &rank) in group.ranks().iter().enumerate() {
+                    if let std::collections::hash_map::Entry::Vacant(entry) = peers.entry(rank) {
+                        let id = ids.get(rank).ok_or(RuntimeError::Peer { rank })?;
+                        entry.insert(Publication::get(id, rank)?);
+                    }
+                    let peer = &peers[&rank];
+                    let problem = match peer.sends.get(&(name, next)) {
+                        None => "has no matching send",
+                        Some(dst) if dst.sender != index => "claimed another rank's slot",
+                        Some(dst) if (dst.bytes, dst.moved) != (slot.bytes, table.moved) => "moves other sizes",
+                        Some(dst) => {
+                            entries[table.first + index] = dst.at;
+                            if let Some(counts) = dst.counts {
+                                entries[table.first + group.ranks().len() + index] = counts;
+                            }
+                            if let Some(pool) = pool {
+                                reach(&self.gpu, pool, peer.device)?;
+                            }
+                            reached.insert(peer.device);
                             continue;
                         }
                     };
-                    let what = format!("rank {rank} of ragged all-to-all {} among {:?} {what}", own.before, of.ranks());
+                    let what = format!("rank {rank} of send {next} among {:?} {problem}", group.ranks());
                     return Err(RuntimeError::Collective(what));
                 }
-                // Its own counts start at none, as all the others' do, before any of them runs.
-                table.extend(counts);
-                table.resize(table_words(ranks as u64) as usize, 0);
-                let tables = tables.expect("a step with ragged all-to-alls has their tables");
-                tables[*nth].write(stream, &table)?;
             }
-            reached.sort_unstable();
-            reached.dedup();
-            reach(&self.gpu, &reached)?;
-            // Where its workspace is shared, the others write into that too.
+            let reached: Vec<_> = reached.into_iter().collect();
+            for &device in &reached { reach(&self.gpu, &self.gpu.pool, device)?; }
             if let Some(shared) = self.gpu.shared_workspace() {
                 shared.reach(&reached)?;
             }
-            // Its counts are none before any other is told it may go on, and so writes there.
-            stream.synchronize()
+            if let Some(registered) = &prepared.registered {
+                registered.reach(&reached)?;
+            }
+            tables.memory.write(stream, &entries)?;
+            // Its counts are zero before any other device can write them.
+            stream.synchronize()?;
+            Ok(Some(peers.into_values().map(|peer| peer.buffers.clone()).collect()))
         };
-        // All go on, or none, before any makes its collectives, in which the others would wait for it.
-        let placed = placed(stream);
+        // Keep the publication live until all ranks have taken ownership.
+        let placed = place();
         let all = all_well(exchange, if placed.is_ok() { b"placed" } else { b"" });
-        placed?;
+        self.peers = placed?;
         all.map(drop)
     }
 }
 
-/// A ragged all-to-all of this rank's among others, as it tells them of it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Own {
-    /// Its communicator's name, which all its ranks know it by, and how many of this rank's among it came before.
-    name: u64,
-    before: u32,
-    /// Where its received buffer is, where its counts of the others are, and how many bytes the buffer has.
+struct Destination {
+    /// Index used by the sender both for its slice and its barrier signal.
+    sender: usize,
     at: u64,
-    counts: u64,
+    counts: Option<u64>,
     bytes: u64,
-    /// Its rows' bytes and its updates.
     moved: (u64, u32),
 }
 
-/// What a rank tells all the others of its ragged all-to-alls: its process, its device and each of them.
+type RemoteBuffers = Arc<[RawDeviceBuffer]>;
+
 struct Shared {
-    process: [u8; 16],
     device: sys::CUdevice,
-    own: Vec<Own>,
+    sends: HashMap<(u64, usize), Destination>,
+    buffers: RemoteBuffers,
 }
 
-impl Shared {
-    fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = self.process.to_vec();
-        bytes.extend(self.device.to_le_bytes());
-        for own in &self.own {
-            bytes.extend(own.name.to_le_bytes());
-            bytes.extend(own.before.to_le_bytes());
-            bytes.extend(own.at.to_le_bytes());
-            bytes.extend(own.counts.to_le_bytes());
-            bytes.extend(own.bytes.to_le_bytes());
-            bytes.extend(own.moved.0.to_le_bytes());
-            bytes.extend(own.moved.1.to_le_bytes());
-        }
-        bytes
+/// Peer writes are process-local. Publish a handle only during compilation,
+/// never raw addresses in the caller's exchange. Every participating graph
+/// and each in-flight replay retains the allocations its sends can reach,
+/// without retaining other graphs or streams.
+struct Publication([u8; 24]);
+
+static PUBLISHED: LazyLock<Mutex<HashMap<[u8; 24], Arc<Shared>>>> = LazyLock::new(Mutex::default);
+
+impl Publication {
+    fn new(shared: Shared) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut id = [0; 24];
+        id[..16].copy_from_slice(&process());
+        id[16..].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        PUBLISHED.lock().unwrap_or_else(PoisonError::into_inner).insert(id, Arc::new(shared));
+        Self(id)
     }
 
-    fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let (process, rest) = bytes.split_first_chunk::<16>()?;
-        let (device, rest) = rest.split_first_chunk::<4>()?;
-        let (entries, left) = rest.as_chunks::<48>();
-        if !left.is_empty() {
-            return None;
-        }
-        let word = |entry: &[u8; 48], at: usize| u64::from_le_bytes(entry[at..at + 8].try_into().expect("eight bytes"));
-        let half = |entry: &[u8; 48], at: usize| u32::from_le_bytes(entry[at..at + 4].try_into().expect("four bytes"));
-        let own = entries.iter().map(|entry| Own {
-            name: word(entry, 0),
-            before: half(entry, 8),
-            at: word(entry, 12),
-            counts: word(entry, 20),
-            bytes: word(entry, 28),
-            moved: (word(entry, 36), half(entry, 44)),
-        });
-        Some(Self { process: *process, device: i32::from_le_bytes(*device), own: own.collect() })
+    fn get(id: &[u8], rank: usize) -> Result<Arc<Shared>, RuntimeError> {
+        PUBLISHED.lock().unwrap_or_else(PoisonError::into_inner).get(id).cloned()
+            .ok_or_else(|| RuntimeError::Collective(format!("rank {rank} has no peer buffers in this process")))
     }
 }
 
-/// Has the memory of `gpu`'s pool reachable from each of `devices`, which `gpu`'s own device must reach in turn.
-fn reach(gpu: &Gpu, devices: &[sys::CUdevice]) -> Result<(), RuntimeError> {
+impl Drop for Publication {
+    fn drop(&mut self) {
+        let removed = PUBLISHED.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.0);
+        drop(removed);
+    }
+}
+
+/// Grant the sender access to the actual receiving pool.
+fn reach(gpu: &Gpu, pool: &crate::gpu::Pool, device: sys::CUdevice) -> Result<(), RuntimeError> {
     let own = gpu.context().cu_device();
-    gpu.context().bind_to_thread()?;
-    for &device in devices.iter().filter(|device| **device != own) {
-        if !gpu.expose_to(device)? {
-            let what = format!(
-                "a ragged all-to-all writes into the memory of the other ranks' devices, and device {device} cannot reach \
-                 device {own}'s: devices that are not peers need NCCL's symmetric memory"
-            );
-            return Err(RuntimeError::Collective(what));
-        }
+    if device != own && !gpu.expose_to(pool, device)? {
+        return Err(RuntimeError::Collective(format!("device {device} cannot address device {own}'s memory")));
     }
     Ok(())
 }

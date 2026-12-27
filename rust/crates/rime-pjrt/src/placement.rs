@@ -54,7 +54,7 @@ pub(super) fn device(steps: &[Step], tensors: &[Tensor], memory: &[Memory], rank
         for step in steps {
             match &step.action {
                 Action::Loop { steps, .. } => groups(steps, roles),
-                Action::Exchange(what, _) => {
+                Action::Exchange(what, _) | Action::Peer(what, _) => {
                     for group in &what.groups {
                         let from = what.givers(group);
                         for (nth, &rank) in group.iter().enumerate() {
@@ -86,7 +86,7 @@ pub(super) fn device(steps: &[Step], tensors: &[Tensor], memory: &[Memory], rank
         let mut frame = Frame::default();
         recording.add(&mut frame, steps)?;
         recording.close(frame)?;
-        placements.push(recording.plans);
+        placements.push(recording.plans.into_iter().map(|(plan, _)| plan).collect());
     }
     Ok(Schedule::Device { classes, placements })
 }
@@ -98,7 +98,7 @@ struct Recording<'a> {
     owners: Vec<usize>,
     exchanged: HashSet<usize>,
     network: Option<usize>,
-    plans: Vec<Placement>,
+    plans: Vec<(Placement, u64)>,
     frames: usize,
 }
 
@@ -144,16 +144,17 @@ impl Recording<'_> {
     }
 
     fn close(&mut self, frame: Frame) -> Result<usize, Error> {
-        let turns = frame.turns.iter().map(|&(op, i)| (op, &self.plans[i].local, &self.plans[i].exchanged));
+        let turns = frame.turns.iter().map(|&(op, i)| (op, &self.plans[i].0.local, &self.plans[i].0.exchanged));
+        let children: Vec<_> = frame.turns.iter().map(|&(_, i)| self.plans[i].1).collect();
         let memory = |id| {
             let own = if self.owners[id] == frame.id { self.memory[id] } else { Memory::Elsewhere };
             (own, self.exchanged.contains(&id))
         };
-        let (_, local, exchanged) = Placement::split(frame.ops, memory, turns);
-        let plan = Placement::make(&local, &exchanged).map_err(unplanned)?;
-        plan.check(&local, &exchanged).map_err(|why| Error::internal(why.to_string()))?;
+        let (_, mut local, mut exchanged) = Placement::split(frame.ops, memory, turns);
+        let (plan, before) = Placement::make(&local, &exchanged, &children).map_err(unplanned)?;
+        plan.check(&mut local, &mut exchanged).map_err(|why| Error::internal(why.to_string()))?;
         let nth = self.plans.len();
-        self.plans.push(plan);
+        self.plans.push((plan, before));
         Ok(nth)
     }
 
@@ -198,6 +199,17 @@ impl Recording<'_> {
     fn exchange(&mut self, frame: &mut Frame, step: &Step, what: &Exchange) {
         let group = what.group(self.rank);
         let joined = group.len() > 1;
+        if matches!(step.action, Action::Peer(..)) {
+            let pairs = step.reads.iter().copied().zip(step.writes.iter().copied());
+            if !joined {
+                for (from, to) in pairs { self.copy(frame, from, to); }
+            } else if step.reads.iter().any(|&id| self.bytes(id) != 0) {
+                let network = self.network();
+                let nonempty = pairs.filter(|&(from, _)| self.bytes(from) > 0);
+                self.push(frame, placement::distribution(nonempty, network));
+            }
+            return;
+        }
         if what.kind == Kind::RaggedAllToAll {
             let [rows, output, start, size, land, _] = step.reads[..] else { unreachable!() };
             let result = step.writes[0];
@@ -276,7 +288,7 @@ impl Recording<'_> {
         for step in steps {
             match &step.action {
                 Action::Launch(kernel) => self.launch(frame, step, kernel)?,
-                Action::Exchange(what, _) => self.exchange(frame, step, what),
+                Action::Exchange(what, _) | Action::Peer(what, _) => self.exchange(frame, step, what),
                 Action::Copy => {
                     for (&a, &b) in step.reads.iter().zip(&step.writes) { self.copy(frame, a, b); }
                 }

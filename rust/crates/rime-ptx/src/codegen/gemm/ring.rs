@@ -3472,6 +3472,7 @@ fn build_ws_tcgen05_kernel(
 }
 
 /// Mode A (`WarpSpecializedTcgen05`) entry for dense Stage 4 Blackwell `tcgen05` GEMM.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_ws_tcgen05_dense_kernel(
     spec: Stage4GemmSpec,
     plan: GemmLaunchPlan,

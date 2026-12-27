@@ -89,27 +89,90 @@ use crate::codegen::tma::{
     tma_atom_bytes, tma_atom_subtile_offset,
 };
 
-/// Select a certified physical tile. A WY key CTA can iterate over equal tensor-core
-/// stripes of one head, keeping the score gradient. The request carries the logical
-/// width for global strides. The returned `key_dim` sizes a single stripe in shared memory.
+/// A single product writes dW directly to the tokens. The physical WY tile
+/// only needs a dW accumulator where more than one product contributes.
+fn wy_tile(req: RecurrencePlanRequest, key_dim: u32, values: u32) -> RecurrencePlanRequest {
+    RecurrencePlanRequest {
+        key_dim,
+        requested_value_block: values,
+        delta_rule: req.delta_rule && values != req.value_dim,
+        ..req
+    }
+}
+
+/// Compare the serial work of one walk with the throughput bound from
+/// total work across the chip. Every CTA reloads the head's keys, even
+/// when its state occupies only a stripe of the values.
+struct StateGrid {
+    waves: u64,
+    active: u64,
+    work: u128,
+}
+
+fn state_grid(
+    facts: NvidiaTargetFacts, threads: u32, smem: u32, tmem: u32,
+    blocks: u64, dk: u32, bv: u32,
+) -> Option<StateGrid> {
+    let mut resident = (facts.resident_threads / threads).min(facts.max_smem_bytes / smem);
+    if let Some(tiles) = facts.max_tmem_columns.checked_div(tmem) {
+        resident = resident.min(tiles);
+    }
+    let sms = u64::from(facts.multiprocessors);
+    let slots = std::num::NonZeroU64::new(sms * u64::from(resident))?;
+    let waves = blocks.div_ceil(slots.get());
+    let width = u128::from(dk) + u128::from(bv);
+    let work = (u128::from(waves) * width).max((u128::from(blocks) * width).div_ceil(u128::from(sms)));
+    let active = (blocks / sms).clamp(1, u64::from(resident));
+    Some(StateGrid { waves, active, work })
+}
+
+/// Select a certified physical tile. Independent columns of a state
+/// gradient may occupy separate SMs. A WY key CTA can iterate over
+/// equal stripes of one head, keeping the score gradient. The request
+/// retains the logical width for global strides.
 pub fn select_recurrence_tile(
     req: RecurrencePlanRequest,
     facts: NvidiaTargetFacts,
 ) -> Result<RecurrenceLaunchPlan, RecurrencePlanError> {
-    match derive_recurrence_plan(req, facts) {
-        Err(RecurrencePlanError::SmemBudgetExceeded) if req.kind == RecurrenceKernelKind::ChunkBwdWyKey => {}
-        full => return full,
-    }
-    for n in (1..req.key_dim / 16).rev() {
-        let width = n * 16;
-        if req.key_dim.is_multiple_of(width) {
-            let tile = RecurrencePlanRequest { key_dim: width, ..req };
-            if let Ok(plan) = derive_recurrence_plan(tile, facts) {
+    if req.kind == RecurrenceKernelKind::ChunkBwdWyKey {
+        let stripe = |width| {
+            if req.delta_rule && req.requested_value_block == 0 && req.value_dim != 0
+                && let Ok(full) = derive_recurrence_plan(wy_tile(req, width, req.value_dim), facts)
+            {
+                return Ok(full);
+            }
+            derive_recurrence_plan(wy_tile(req, width, req.requested_value_block), facts)
+        };
+        match stripe(req.key_dim) {
+            Err(RecurrencePlanError::SmemBudgetExceeded) => {}
+            full => return full,
+        }
+        for n in (1..req.key_dim / 16).rev() {
+            let width = n * 16;
+            if req.key_dim.is_multiple_of(width) && let Ok(plan) = stripe(width) {
                 return Ok(plan);
             }
         }
+        return Err(RecurrencePlanError::SmemBudgetExceeded);
     }
-    Err(RecurrencePlanError::SmemBudgetExceeded)
+    let first = derive_recurrence_plan(req, facts)?;
+    if req.kind != RecurrenceKernelKind::ChunkBwdDqDh || req.requested_value_block != 0 {
+        return Ok(first);
+    }
+    let heads = u64::from(req.batch) * u64::from(req.num_heads);
+    let alternatives = chunk_fwd::value_blocks(req)
+        .filter(|&bv| bv != first.value_block)
+        .filter_map(|bv| {
+            derive_recurrence_plan(RecurrencePlanRequest { requested_value_block: bv, ..req }, facts).ok()
+        });
+    std::iter::once(first).chain(alternatives).filter_map(|plan| {
+        let bv = plan.value_block;
+        let blocks = heads * u64::from(req.value_dim / bv);
+        let grid = state_grid(facts, plan.threads_per_block, plan.smem_bytes, plan.tmem_columns, blocks, req.key_dim, bv)?;
+        Some((grid.work, plan))
+    }).min_by_key(|&(cost, plan)| (cost, std::cmp::Reverse(plan.value_block)))
+        .map(|(_, plan)| plan)
+        .ok_or(RecurrencePlanError::SmemBudgetExceeded)
 }
 
 /// Chunkwise recurrence stage lowered to its own specialized kernel.
@@ -4393,6 +4456,7 @@ mod tests {
             let nc = if table_chunks == 0 { spans.len() } else { table_chunks };
             let forked = !forks.is_empty();
             let documents = if entries { forks.len() } else { 0 };
+            let frames = super::heads::SlotFrames::new(nc * hv_n, if entries { dk_c } else { 0 });
             // The forks table, `[1, NC, 2]` words: each chunk's slot entered and held slot left, then none; with
             // entries a third, the document whose entry write the chunk adds (each forked chunk a document's).
             let fork_bytes: Vec<u8> = (0..table_chunks)
@@ -4459,6 +4523,7 @@ mod tests {
                                 _ => stored[load - 1 - given].clone(),
                             };
                             if entries {
+                                frames.apply(ch * hv_n + h, &mut h_cur, dv_c, false);
                                 let at = entry_at(ch, h);
                                 h_cur.iter_mut().zip(&entry_writes[at..]).for_each(|(x, &e)| *x += f64::from(e));
                             }
@@ -4603,12 +4668,13 @@ mod tests {
                     match forks.get(ch) {
                         // A forked document's slot takes the gradient of the state it entered.
                         Some(&(load, _)) if load >= 0 => {
+                            if entries {
+                                ref_dentries[entry_at(ch, h)..][..dk_c * dv_c].copy_from_slice(&dh_exit);
+                                frames.apply(ch * hv_n + h, &mut dh_exit, dv_c, true);
+                            }
                             if load > 0 {
                                 let at = slot_at(load as usize - 1, h);
                                 ref_dslots[at..at + dk_c * dv_c].iter_mut().zip(&dh_exit).for_each(|(s, x)| *s += x);
-                            }
-                            if entries {
-                                ref_dentries[entry_at(ch, h)..][..dk_c * dv_c].copy_from_slice(&dh_exit);
                             }
                             dh_exit = vec![0.0; dk_c * dv_c];
                         }
@@ -4659,7 +4725,8 @@ mod tests {
                     requested_key_heads: hk_n as u32,
                     requested_chunks: table_chunks as u32,
                     reads: false,
-                    slots: ChunkSlots { entries: documents as u32, ..ChunkSlots::of(given as u32, held as u32) },
+                    slots: ChunkSlots { entries: documents as u32, turns: frames.pairs as u32,
+                                        ..ChunkSlots::of(given as u32, held as u32) },
                     gated: false,
                     readout: ChunkReadout::After,
                     wide: false,
@@ -4702,6 +4769,8 @@ mod tests {
                 if entries {
                     params.push(("p_dentries", ParamVal::Buf(12)));
                     buffers.push(f32_bytes(&vec![7.0; documents * hv_n * dk_c * dv_c]));
+                    params.push(("p_turns", ParamVal::Buf(13)));
+                    buffers.push(f32_bytes(&frames.data));
                 }
                 let r1 = run_ptx_grid(
                     &k1.ptx_text,

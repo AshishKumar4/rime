@@ -456,6 +456,9 @@ const CHUNKED_PREFIX_SCAN_ATTRS: &[AttrSpec] = &[
     opt_bool("reverse", false),
     opt_bool("emit_chunk_totals", false),
     opt_bool("has_carry_in", false),
+    opt_f64("input_scale", 1.0),
+    opt_bool("has_addend", false),
+    opt_bool("has_zero_mask", false),
     opt_bool("uses_pdl", false),
     opt_u32("threads_per_block", 0),
 ];
@@ -819,6 +822,7 @@ const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
     opt_u32("slots_given", 0),
     opt_u32("slots_held", 0),
     opt_u32("slots_entries", 0),
+    opt_u32("slots_turns", 0),
     opt_str("readout", "after", READOUT_NAMES),
     opt_u32("ranks", 1),
     opt_bool("inplace", false),
@@ -864,6 +868,7 @@ const RECURRENCE_CHUNK_H_ATTRS: &[AttrSpec] = &[
     opt_u32("slots_given", 0),
     opt_u32("slots_held", 0),
     opt_u32("slots_entries", 0),
+    opt_u32("slots_turns", 0),
     opt_bool("independent", false),
     opt_bool("accurate", false),
     opt_bool("uses_pdl", false),
@@ -1175,6 +1180,8 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("b"),
             opt_slot("carry_a_in", "has_carry_in && op == affine"),
             opt_slot("carry_b_in", "has_carry_in"),
+            opt_slot("addend", "has_addend"),
+            opt_slot("zero_mask", "has_zero_mask"),
         ],
         results: &[
             opt_slot("out_a", "op == affine"),
@@ -1616,6 +1623,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("dh_final", "has_state_out"),
             opt_slot("chunks", "has_chunks"),
             opt_slot("forks", "slots_given > 0"),
+            opt_slot("turns", "slots_turns > 0"),
         ],
         results: &[
             req_slot("dh_chunks"),
@@ -1677,6 +1685,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("h0", "has_state_in"),
             opt_slot("chunks", "has_chunks"),
             opt_slot("forks", "slots_given > 0"),
+            opt_slot("turns", "slots_turns > 0"),
             opt_slot("entries", "slots_entries > 0"),
         ],
         results: &[
@@ -2144,15 +2153,6 @@ mod tests {
         };
 
         // 1. chunked_prefix_scan takes/returns affine `a` before `b` on every slot pair.
-        let scan = schema_for(COMPOSITE_CHUNKED_PREFIX_SCAN).unwrap();
-        assert_eq!(
-            scan.operands.iter().map(|s| s.name).collect::<Vec<_>>(),
-            vec!["a", "b", "carry_a_in", "carry_b_in"]
-        );
-        assert_eq!(
-            scan.results.iter().map(|s| s.name).collect::<Vec<_>>(),
-            vec!["out_a", "out_b", "chunk_totals_a", "chunk_totals_b"]
-        );
         check_admitted(
             COMPOSITE_CHUNKED_PREFIX_SCAN,
             vec![

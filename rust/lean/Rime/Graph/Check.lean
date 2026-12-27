@@ -1,5 +1,6 @@
 import Rime.Canon.Valid
 import Rime.Graph.Waits
+import NV.Bounds.Rate
 
 /-!
 # `rime_graph::check` accepts exactly the valid plans
@@ -1393,5 +1394,79 @@ theorem accepted_views (p : Program) (plan : Plan) (hf : Fits p) :
   apply (hr.mp hok).undisturbed hs ne ha hb
   simp only [Share] at overlap ⊢
   omega
+
+/-- Repeated packets cannot cover more distinct bytes than they carry. -/
+private theorem covered_le (packets : List (ℕ × ℕ)) :
+    (cover packets).card ≤ (packets.map Prod.snd).sum := by
+  induction packets with
+  | nil => simp [cover]
+  | cons a rest ih =>
+    rw [List.map_cons, List.sum_cons]
+    change (bytesOf a ∪ cover rest).card ≤ a.2 + (rest.map Prod.snd).sum
+    apply (Finset.card_union_le _ _).trans
+    exact Nat.add_le_add (by simp [bytesOf]) ih
+
+/-- The payload bytes which must arrive across the receiver's links in
+a gather or transpose. The local slice consumes no link bandwidth. -/
+def remote (ranks width owner : ℕ) : Finset ℕ :=
+  Finset.range (ranks * width) \ bytesOf (owner * width, width)
+
+theorem remote_size {ranks width owner : ℕ} (inside : owner < ranks) :
+    (remote ranks width owner).card = (ranks - 1) * width := by
+  have sub : bytesOf (owner * width, width) ⊆ Finset.range (ranks * width) := by
+    intro k hk
+    simp only [bytesOf, Finset.mem_Ico] at hk
+    have bound := Nat.mul_le_mul_right width (Nat.succ_le_of_lt inside)
+    rw [Nat.succ_mul] at bound
+    exact Finset.mem_range.mpr (hk.2.trans_le bound)
+  rw [remote, Finset.card_sdiff_of_subset sub, Finset.card_range, Nat.sub_mul]
+  simp [bytesOf]
+
+/-- One direct gather or all-to-all into a checked workspace view.
+Sender `i` writes the whole interval starting at `i * width` on every
+receiver. Every destination byte is in that receiver's arena and belongs
+to exactly one sender. The receiving node includes both rendezvous, so
+all its stores are over before a subsequent local reader may start.
+For an uncompressed transfer, any packetization delivering the remote
+bytes through a receiver port has at least the indicated cycle cost.
+The port rate and service history are the premises of NV's rate model. -/
+theorem accepted_distribution (p : Program) (plan : Plan) (hf : Fits p) :
+    check.check p plan ⦃ r => r = .Ok () →
+      ∀ t s, Respects t (Waits plan) s → ∀ i j, i < j →
+      ∀ x ∈ touches p i, ∀ y ∈ touches p j,
+      writes x = true → reads y = true → x.tensor = y.tensor →
+      ∀ n l base off ranks width : ℕ, Held p x.tensor.val n l →
+      off + ranks * width ≤ n → 0 < width →
+      s i + t.done i ≤ s j ∧
+      (∀ k, k < ranks * width →
+        base + offset plan x.tensor.val + off + k < base + plan.bytes.val ∧
+        ∃! sender : ℕ, sender < ranks ∧ sender * width ≤ k ∧ k < sender * width + width) ∧
+      ∀ owner, owner < ranks → ∀ packets, remote ranks width owner ⊆ cover packets →
+        ∀ (c : NV.Bounds.Capacity) (T : ℕ) (u : NV.Bounds.Use c T),
+        0 < c.instances * c.rate.units → (packets.map Prod.snd).sum ≤ u.units →
+        c.minCycles ((ranks - 1) * width) ≤ T ⦄ := by
+  refine WP.spec_mono (check_spec p plan hf) ?_
+  intro r hr hok t s hs i j before x hx y hy hw _ eq n l base off ranks width held inside pos
+  have valid := hr.mp hok
+  have need : Needs p i j :=
+    ⟨before, touches_lt hy, x, hx, y, hy, .inl hw, .inl (by rw [eq])⟩
+  refine ⟨(((valid.order i j).mp (.single need)).over hs), ?_, ?_⟩
+  swap
+  · intro owner belongs packets covers c T u rate serviced
+    apply u.time_ge rate
+    rw [← remote_size belongs]
+    exact (Finset.card_le_card covers).trans ((covered_le packets).trans serviced)
+  intro k hk
+  constructor
+  · have := (valid.placed _ _ _ held).2
+    omega
+  · have decomp := Nat.div_add_mod' k width
+    have rest := Nat.mod_lt k pos
+    refine ⟨k / width, ⟨(Nat.div_lt_iff_lt_mul pos).mpr hk, by omega, by omega⟩, ?_⟩
+    rintro a ⟨_, lo, hi⟩
+    apply Nat.le_antisymm
+    · by_contra! h
+      exact (Nat.not_lt_of_ge lo) ((Nat.div_lt_iff_lt_mul pos).mp h)
+    · exact Nat.le_of_lt_succ ((Nat.div_lt_iff_lt_mul pos).mpr (by rw [Nat.succ_mul]; exact hi))
 
 end Rime.Graph

@@ -474,16 +474,21 @@ def test_stage4_packed_fp4_tma_and_all_families_ptx_generation() -> None:
 def test_stage4_rows_family_direct_ptx_codegen_and_abi() -> None:
     # Hardware-derived warp sizing (`ROW_SHARE = 40`): 2 warps at 2560, 8 warps at 4096.
     p2560 = rime.codegen_plan_row_launch("sm_100a", "bf16", width_hint=2560, rows=12288)
+    assert p2560["admitted"] is True and p2560["reason"] is None
     assert p2560["warps_per_block"] == 2 and p2560["vec_elems"] == 8
     assert p2560["cache_tier"] == "smem_staged" and p2560["persistent_ctas"] is not None
     p4096 = rime.codegen_plan_row_launch("sm_100a", "bf16", width_hint=4096)
-    assert p4096["warps_per_block"] == 8
+    assert p4096["admitted"] is True and p4096["warps_per_block"] == 8
     # Active target facts override canonical SM facts without changing target_sm.
     p_h100_sxm = rime.codegen_plan_row_launch("sm_90a", "bf16", width_hint=512, rows=1024)
     p_h100_pcie = rime.codegen_plan_row_launch("sm_90a", "bf16", width_hint=512, rows=1024, sm_count=114)
     assert p_h100_sxm["persistent_ctas"] == 528 and p_h100_pcie["persistent_ctas"] == 456
     p_tight_smem = rime.codegen_plan_row_launch("sm_100a", "bf16", width_hint=2560, smem_per_block_optin=4096)
-    assert p_tight_smem["cache_tier"] == "streaming"
+    assert p_tight_smem["admitted"] is True and p_tight_smem["cache_tier"] == "streaming"
+    # Unsupported CUDA targets (e.g. sm_110a) return a typed decline instead of raising ValueError.
+    p_sm110 = rime.codegen_plan_row_launch("sm_110a", "bf16", width_hint=1024, rows=512)
+    assert p_sm110["admitted"] is False and p_sm110["persistent_ctas"] is None
+    assert isinstance(p_sm110["reason"], str) and p_sm110["reason"]
 
     # Router ABI rejects E < K and accepts E >= K; Gather routes=64 composes with K=64 router
     # and binds source_rows (`p_src_rows`) directly to `rows.shape[0]`.
@@ -1320,14 +1325,22 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
     )
     assert pool_plan["chunk_size"] == 1 and pool_plan["value_block"] == 128
 
-    # Two chunks of a per-head decay fit in shared memory, and one of the exponents per key.
+    # Two chunks of a per-head decay fit in shared memory at vb=128, and one of the exponents per key;
+    # automatic planning picks a value-block divisor balancing grid utilization across SMs.
     for decay, stages in (("per_head", 2), ("per_key_dim", 1)):
-        bwd_dqdh_plan = rime.codegen_plan_recurrence_launch(
-            "sm_103a", 2, 256, 8, 128, 128, kind="chunk_bwd_dq_dh", decay=decay, delta_rule=True, uses_pdl=True
+        pinned = rime.codegen_plan_recurrence_launch(
+            "sm_103a", 2, 256, 8, 128, 128, kind="chunk_bwd_dq_dh", decay=decay, delta_rule=True,
+            uses_pdl=True, requested_value_block=128,
         )
-        assert bwd_dqdh_plan["chunk_size"] == 64 and bwd_dqdh_plan["value_block"] == 128
-        assert bwd_dqdh_plan["tmem_columns"] >= 64
-        assert bwd_dqdh_plan["stages"] == stages
+        assert pinned["chunk_size"] == 64 and pinned["value_block"] == 128
+        assert pinned["tmem_columns"] >= 64
+        assert pinned["stages"] == stages
+        auto = rime.codegen_plan_recurrence_launch(
+            "sm_103a", 2, 256, 8, 128, 128, kind="chunk_bwd_dq_dh", decay=decay, delta_rule=True,
+            uses_pdl=True,
+        )
+        assert auto["chunk_size"] == 64 and 128 % auto["value_block"] == 0
+        assert auto["tmem_columns"] >= min(64, auto["value_block"])
 
     bwd_wy_plan = rime.codegen_plan_recurrence_launch(
         "sm_103a", 2, 256, 8, 128, 128, kind="chunk_bwd_wy_key", decay="per_head", delta_rule=True, uses_pdl=True
