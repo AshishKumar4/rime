@@ -2081,7 +2081,7 @@ mod tests {
         let mut ag = Graph::default();
         let (_, ax) = ag.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
         let (_, asc) = ag.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
-        let (_, aw) = ag.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1536])]);
+        let (_, aw) = ag.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, split_n])]);
         let (_, anorm) = ag.push_node(
             Op::Composite {
                 name: "rime.row_norm_fwd".into(),
@@ -2108,7 +2108,7 @@ mod tests {
                 ],
             },
             vec![anorm[0], aw[0]],
-            vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
+            vec![Shape::new(FusionDtype::Bf16, [512, split_n])],
         );
         ag.outputs = vec![aout[0]];
         let aplan = assert_all_plan_and_compile("accurate", &ag, &["rime.row_norm_fwd", "rime.gemm"]);
@@ -2126,7 +2126,7 @@ mod tests {
         let mut bg = Graph::default();
         let (_, bx) = bg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
         let (_, bsc) = bg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
-        let (_, bw) = bg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F16, [1024, 1536])]);
+        let (_, bw) = bg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F16, [1024, split_n])]);
         let (_, bnorm) = bg.push_node(
             Op::Composite {
                 name: "rime.row_norm_fwd".into(),
@@ -2150,7 +2150,7 @@ mod tests {
                 attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
             },
             vec![bcast[0], bw[0]],
-            vec![Shape::new(FusionDtype::F16, [512, 1536])],
+            vec![Shape::new(FusionDtype::F16, [512, split_n])],
         );
         bg.outputs = vec![bout[0]];
         let bplan = rewrite_graph_admitted(&bg, target, &RewriteOptions::default()).unwrap();
