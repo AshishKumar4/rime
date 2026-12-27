@@ -2233,7 +2233,7 @@ fn build_family_plan(
                                 }
                                 // A delta of the output runs a kernel of its own (`output_delta_resources`).
                                 let resources = if is_bwd && surface.delta && !surface.delta_products {
-                                    output_delta_resources(facts.family, dtype, bq, bkv, tile_value, surface.split_grads)
+                                    output_delta_resources(facts.family, dtype, bq, bkv, tile_value, surface.split_grads, surface.accurate)
                                 } else {
                                     derive_prefill_resources(PrefillTileConfig {
                                         family: facts.family,
