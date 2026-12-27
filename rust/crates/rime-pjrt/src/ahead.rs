@@ -67,19 +67,18 @@ pub(crate) fn share(
         let users = uses.read(tensor).iter().chain(uses.wrote(tensor));
         users.fold((0.0f64, 0), |(end, last), &i| (end.max(times.ends[i]), last.max(places[i])))
     };
-    // A fill initializes the entire buffer, even where a later loop
-    // mutates it. It can take an older buffer just as a prefetch can.
+    // A whole workspace buffer needs one place from its first write
+    // through its final access. A later update does not prevent sharing
+    // before or after that interval.
     let initializes = |tensor: usize, by: usize| {
-        let writes = uses.wrote(tensor);
-        is_own(&tensor) && writes.first() == Some(&by)
-            && (writes.len() == 1 || matches!(steps[by].action, Action::Zero))
+        is_own(&tensor) && uses.wrote(tensor).first() == Some(&by)
             && uses.read(tensor).iter().all(|&nth| places[nth] > places[by])
     };
     // The tensors so far, by their bytes, with when they are free.
     let mut held: HashMap<usize, Vec<(usize, End)>> = HashMap::new();
     let mut names: HashMap<usize, usize> = HashMap::new();
     for nth in order.iter().copied() {
-        let may_wait = times.early[nth] || matches!(steps[nth].action, Action::Zero);
+        let may_wait = times.early[nth] || matches!(steps[nth].action, Action::Zero | Action::Copy);
         for tensor in steps[nth].writes.iter().filter(|tensor| tensors[**tensor].shape.bytes() > 0 && initializes(**tensor, nth)) {
             let all = held.entry(tensors[*tensor].shape.bytes()).or_default();
             // The one that has been free for the shortest time, so that others stay free for what starts sooner.
