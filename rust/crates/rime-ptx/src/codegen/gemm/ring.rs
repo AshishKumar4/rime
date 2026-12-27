@@ -3289,14 +3289,22 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     // The operands of MN-major rows TMA does not load, each one an aux warp's to copy, every lane of it arriving on a
     // stage's full barrier; any other aux warp arrives once.
     let copied: Vec<(MnCopy<'_>, char)> = match mn_major {
-        Some((a, b)) => tgmm_mn_copies(req, (a, b), (local_m, local_n), a_bytes, gathers, ("%r_my_nbase", "%r_my_kbase"))
-            .into_iter()
-            .filter_map(|(rows, copy, tag)| (!rows.tma).then_some((copy, tag)))
-            .collect(),
+        Some((a, b)) => tgmm_mn_copies(
+            req,
+            (a, b),
+            (local_m, local_n),
+            a_bytes,
+            gathers,
+            tgmm_reads(hooks, gathers, req.accurate),
+            ("%r_my_nbase", "%r_my_kbase"),
+        )
+        .into_iter()
+        .filter_map(|(rows, copy, tag)| (!rows.tma).then_some((copy, tag)))
+        .collect(),
         None => Vec::new(),
     };
     let full_arrivals = 2 + 31 * copied.len() as u32;
-    let copies_land_async = copied.iter().any(|(copy, _)| copy.aligned);
+    let copies_land_async = copied.iter().any(|(copy, _)| copy.aligned && copy.read.is_none());
     let mn_atoms = mn_major.map(|(a, b)| {
         (stage_atom_bytes(req.dtype, a.swizzle, local_m), stage_atom_bytes(req.dtype, b.swizzle, local_n))
     });
@@ -3654,7 +3662,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             body.push(format!("bra L_{tag}_TILE;"));
         };
         let emit_copier = |body: &mut Vec<String>, copy: MnCopy<'_>, tag: &str| {
-            let aligned = copy.aligned;
+            let aligned = copy.aligned && copy.read.is_none();
             body.push("mov.u32 %r_stage, 0;".into());
             body.push("mov.u32 %r_par, 0;".into());
             emit_tgmm_init(body);

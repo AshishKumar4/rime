@@ -3149,7 +3149,10 @@ pub fn derive_gemm_plan_for_b(
         a_raw: RawOperand::Elements(req.dtype),
         b_raw: RawOperand::Elements(req.dtype),
     };
-    plan_gemm_rows(req, facts, read_rows(rows, reads, stages_rows(req, facts.family)))
+    let apart = stages_rows(req, facts.family)
+        || (tgmm_mn_rows(req)
+            && [reads.a, reads.b].into_iter().flatten().all(|raw| matches!(raw, RawOperand::Elements(_))));
+    plan_gemm_rows(req, facts, read_rows(rows, reads, apart))
 }
 
 /// `rows` where `reads` names operands read through programs: each lies in its raw slot as its own type and is

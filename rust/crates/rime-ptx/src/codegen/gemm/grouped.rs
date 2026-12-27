@@ -3652,6 +3652,7 @@ pub(crate) fn tgmm_mn_copies<'a>(
     columns: (u32, u32),
     a_bytes: u32,
     [gather_a, gather_b]: [bool; 2],
+    (read_a, read_b): (Option<StagedRead<'a>>, Option<StagedRead<'a>>),
     first: (&'a str, &'a str),
 ) -> [(MnRows, MnCopy<'a>, char); 2] {
     [
@@ -3659,6 +3660,7 @@ pub(crate) fn tgmm_mn_copies<'a>(
             src: "%rd_dy",
             extent: "%r_N",
             gathered: gather_a.then_some(("%rd_gath_a", "%r_M_a")),
+            read: read_a,
             first: first.0,
             columns: columns.0,
             swizzle: a.swizzle,
@@ -3669,6 +3671,7 @@ pub(crate) fn tgmm_mn_copies<'a>(
             src: "%rd_x",
             extent: "%r_K",
             gathered: gather_b.then_some(("%rd_gath", "%r_M_src")),
+            read: read_b,
             first: first.1,
             columns: columns.1,
             swizzle: b.swizzle,
@@ -3915,8 +3918,12 @@ impl TgmmLoads {
             gemm_n_minor_swizzle(plan.family, req.dtype, columns, SwizzleMode::B128)
                 .filter(|&swizzle| gemm_tma_swizzle_legal(plan.family, req.dtype, columns, swizzle))
         };
+        let reads_ok = [reads.a, reads.b]
+            .into_iter()
+            .flatten()
+            .all(|raw| matches!(raw, RawOperand::Elements(_)));
         match (atoms(plan.tile_m / cta_group), atoms(plan.tile_n / cta_group)) {
-            (Some(a), Some(b)) if reads == GemmReads::NONE => Self::MnMajor {
+            (Some(a), Some(b)) if reads_ok => Self::MnMajor {
                 a: MnRows { swizzle: a, tma: plan.uses_tma },
                 b: MnRows { swizzle: b, tma: plan.b_uses_tma },
             },
@@ -3942,6 +3949,8 @@ pub(crate) struct MnCopy<'a> {
     pub(crate) extent: &'a str,
     /// Its table and the rows it names, where a table gathers its rows (`tgmm_gathers`).
     pub(crate) gathered: Option<(&'a str, &'a str)>,
+    /// The operand's elementwise prologue program, where read through one (`tgmm_reads`).
+    pub(crate) read: Option<StagedRead<'a>>,
     /// The tile's first column of it (a register), the columns its stage holds, and its atoms' swizzle.
     pub(crate) first: &'a str,
     pub(crate) columns: u32,
@@ -3970,13 +3979,18 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
     tag: &str,
 ) {
     let elem_bytes = dtype.checked_tile_bytes(1).unwrap_or(1);
+    let stored = op.read.and_then(|read| match read.stored {
+        Stored::Elements(dt) => element_type(dt),
+        Stored::Packed(_) => None,
+    });
+    let load_bytes = stored.map_or(elem_bytes, |dt| dt.bytes());
     let per_piece = 16 / elem_bytes;
     let pieces = op.columns / per_piece;
     let items = tile_k * pieces;
     let atom = stage_atom_bytes(dtype, op.swizzle, op.columns);
-    let aligned = op.aligned && asynchronous;
+    let aligned = op.aligned && asynchronous && op.read.is_none();
     // Where the threads wait for their own copies, a piece whole in the operand is one 16-byte load.
-    let whole_pieces = op.aligned && !asynchronous;
+    let whole_pieces = op.aligned && !asynchronous && op.read.is_none();
     body.push("mov.u32 %r_mc_i, %r_tid;".into());
     body.push(format!("L_MC_{tag}:"));
     body.push(format!("setp.ge.u32 %p_mc, %r_mc_i, {items};"));
@@ -4031,8 +4045,8 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
     }
     body.push("cvt.u64.u32 %rd_mc_src, %r_mc_col;".into());
     body.push("add.u64 %rd_mc_off, %rd_mc_off, %rd_mc_src;".into());
-    if elem_bytes > 1 {
-        body.push(format!("mul.lo.u64 %rd_mc_off, %rd_mc_off, {elem_bytes};"));
+    if load_bytes > 1 {
+        body.push(format!("mul.lo.u64 %rd_mc_off, %rd_mc_off, {load_bytes};"));
     }
     body.push(format!("add.u64 %rd_mc_src, {}, %rd_mc_off;", op.src));
     if aligned {
@@ -4054,20 +4068,61 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
             body.push(format!("add.u32 %r_mc_n, %r_mc_col, {e};"));
             body.push(format!("setp.lt.u32 %p_mc, %r_mc_n, {};", op.extent));
             body.push("and.pred %p_mc, %p_mc, %p_mc_v;".into());
-            body.push("mov.u32 %r_mc_e, 0;".into());
-            let at = e * elem_bytes;
-            if elem_bytes == 2 {
-                body.push("mov.u16 %uh_mc, 0;".into());
-                body.push(format!("@%p_mc ld.global.u16 %uh_mc, [%rd_mc_src+{at}];"));
-                body.push("cvt.u32.u16 %r_mc_e, %uh_mc;".into());
-            } else {
-                body.push(format!("@%p_mc ld.global.u8 %r_mc_e, [%rd_mc_src+{at}];"));
-            }
+            let at = e * load_bytes;
             let shift = (e % per_word) * elem_bytes * 8;
-            if shift > 0 {
-                body.push(format!("shl.b32 %r_mc_e, %r_mc_e, {shift};"));
+            if let (Some(read), Some(stored)) = (op.read, stored) {
+                body.push(format!("@!%p_mc bra L_MC_{tag}_E{e};"));
+                if at > 0 {
+                    body.push(format!("add.u64 %rd_mc_ep, %rd_mc_src, {at};"));
+                } else {
+                    body.push("mov.u64 %rd_mc_ep, %rd_mc_src;".into());
+                }
+                emit_load_in(body, "global", stored, "%rd_mc_ep", "%f_tg_e");
+                let element = Element {
+                    row: "%r_mc_tok",
+                    col: "%r_mc_n",
+                    stored: "%r_mc_tok",
+                    group: read.group,
+                    rows: read.rows,
+                    cols: op.extent,
+                };
+                let made = read.hooked.element(body, &["%f_tg_e"], element, read.accurate);
+                let made_as = read.hooked.program.outputs().first().map_or(Dtype::F32, |output| output.dtype);
+                emit_tgmm_made_element(body, made_as, &made);
+                match elem_bytes {
+                    4 => body.push(format!("mov.u32 %r_mc_w{w}, %r_val;", w = e / per_word)),
+                    2 => {
+                        body.push("cvt.u32.u16 %r_mc_e, %uh0;".into());
+                        if shift > 0 {
+                            body.push(format!("shl.b32 %r_mc_e, %r_mc_e, {shift};"));
+                        }
+                        body.push(format!("or.b32 %r_mc_w{w}, %r_mc_w{w}, %r_mc_e;", w = e / per_word));
+                    }
+                    _ => {
+                        body.push("mov.u32 %r_mc_e, %r_val;".into());
+                        if shift > 0 {
+                            body.push(format!("shl.b32 %r_mc_e, %r_mc_e, {shift};"));
+                        }
+                        body.push(format!("or.b32 %r_mc_w{w}, %r_mc_w{w}, %r_mc_e;", w = e / per_word));
+                    }
+                }
+                body.push(format!("L_MC_{tag}_E{e}:"));
+            } else {
+                body.push("mov.u32 %r_mc_e, 0;".into());
+                if elem_bytes == 4 {
+                    body.push(format!("@%p_mc ld.global.u32 %r_mc_e, [%rd_mc_src+{at}];"));
+                } else if elem_bytes == 2 {
+                    body.push("mov.u16 %uh_mc, 0;".into());
+                    body.push(format!("@%p_mc ld.global.u16 %uh_mc, [%rd_mc_src+{at}];"));
+                    body.push("cvt.u32.u16 %r_mc_e, %uh_mc;".into());
+                } else {
+                    body.push(format!("@%p_mc ld.global.u8 %r_mc_e, [%rd_mc_src+{at}];"));
+                }
+                if shift > 0 {
+                    body.push(format!("shl.b32 %r_mc_e, %r_mc_e, {shift};"));
+                }
+                body.push(format!("or.b32 %r_mc_w{w}, %r_mc_w{w}, %r_mc_e;", w = e / per_word));
             }
-            body.push(format!("or.b32 %r_mc_w{w}, %r_mc_w{w}, %r_mc_e;", w = e / per_word));
         }
         body.push(format!("L_MC_{tag}_PUT:"));
         body.push("st.shared.v4.u32 [%r_mc_dst], {%r_mc_w0, %r_mc_w1, %r_mc_w2, %r_mc_w3};".into());
@@ -4089,7 +4144,7 @@ pub(crate) fn tgmm_copy_registers() -> [PtxRegDecl; 4] {
                 "%r_mc_e", "%r_mc_w0", "%r_mc_w1", "%r_mc_w2", "%r_mc_w3",
             ],
         ),
-        PtxRegDecl::named(PtxType::U64, &["%rd_mc_off", "%rd_mc_src"]),
+        PtxRegDecl::named(PtxType::U64, &["%rd_mc_off", "%rd_mc_src", "%rd_mc_ep"]),
     ]
 }
 
@@ -4346,10 +4401,18 @@ fn build_tgmm_hopper(
     let tma = tx_bytes > 0;
     // The operands the producer's threads copy: MN-major ones TMA does not load, or both through the transpose.
     let copied: Vec<(MnCopy<'_>, char)> = match mn_major {
-        Some((a, b)) => tgmm_mn_copies(req, (a, b), (tile_m, tile_n), a_bytes, gathers, ("%r_nbase", "%r_kbase"))
-            .into_iter()
-            .filter_map(|(rows, copy, tag)| (!rows.tma).then_some((copy, tag)))
-            .collect(),
+        Some((a, b)) => tgmm_mn_copies(
+            req,
+            (a, b),
+            (tile_m, tile_n),
+            a_bytes,
+            gathers,
+            tgmm_reads(hooks, gathers, req.accurate),
+            ("%r_nbase", "%r_kbase"),
+        )
+        .into_iter()
+        .filter_map(|(rows, copy, tag)| (!rows.tma).then_some((copy, tag)))
+        .collect(),
         None => Vec::new(),
     };
     let copies = !copied.is_empty() || mn_major.is_none();
@@ -5387,8 +5450,10 @@ fn plan_grouped_tgmm_internal(
         };
         // MN-major rows that start whole 16-byte pieces apart, as TMA loads them and the threads copy them a piece at a
         // time, are stated so (`TgmmLoads::MnMajor`).
-        let columns = |width: u32| match (loads, req.dtype.checked_tile_bytes(1)) {
-            (TgmmLoads::MnMajor { .. }, Some(bytes)) if gemm_row_stride_tma_aligned(req.dtype, width) => {
+        let columns = |width: u32, read: Option<&crate::codegen::hooked::Read<'_>>| match (loads, req.dtype.checked_tile_bytes(1)) {
+            (TgmmLoads::MnMajor { .. }, Some(bytes))
+                if read.is_none() && gemm_row_stride_tma_aligned(req.dtype, width) =>
+            {
                 DimConstraint::LogicalMultipleOf(16 / bytes)
             }
             _ => d_any,
@@ -5397,8 +5462,8 @@ fn plan_grouped_tgmm_internal(
         let [a_mask, b_mask] = [hooks.a, hooks.b].map(|read| read.map_or(in_mask, |read| read.stored.buffer_mask()));
         let b_same = (hooks.a.is_none() && hooks.b.is_none()).then_some(0);
         vec![
-            FormalBufferSpec { dtype_mask: a_mask, rank: Some(2), dims: [d_any, columns(req.n), d_any, d_any, d_any], same_dtype_as_arg: None },
-            FormalBufferSpec { dtype_mask: b_mask, rank: Some(2), dims: [x_rows_dim, columns(req.k), d_any, d_any, d_any], same_dtype_as_arg: b_same },
+            FormalBufferSpec { dtype_mask: a_mask, rank: Some(2), dims: [d_any, columns(req.n, hooks.a), d_any, d_any, d_any], same_dtype_as_arg: None },
+            FormalBufferSpec { dtype_mask: b_mask, rank: Some(2), dims: [x_rows_dim, columns(req.k, hooks.b), d_any, d_any, d_any], same_dtype_as_arg: b_same },
             FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [offsets_dim, d_any, d_any, d_any, d_any], same_dtype_as_arg: None },
         ]
     };
