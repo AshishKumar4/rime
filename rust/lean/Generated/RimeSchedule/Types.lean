@@ -24,7 +24,7 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [rime_cute::mma::DerivedTile]
-    Source: 'crates/rime-cute/src/mma.rs', lines 223:0-223:22
+    Source: 'crates/rime-cute/src/mma.rs'
     Name pattern: [rime_cute::mma::DerivedTile]
     Visibility: public -/
 @[rust_type "rime_cute::mma::DerivedTile"]
@@ -36,7 +36,7 @@ structure rime_cute.mma.DerivedTile where
   smem_bytes : Std.U64
 
 /-- [rime_cute::swizzle::SwizzleMode]
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 136:0-136:20
+    Source: 'crates/rime-cute/src/swizzle.rs'
     Name pattern: [rime_cute::swizzle::SwizzleMode]
     Visibility: public -/
 @[rime_discriminant isize, rust_type "rime_cute::swizzle::SwizzleMode"]
@@ -47,7 +47,7 @@ inductive rime_cute.swizzle.SwizzleMode where
 | B128 : rime_cute.swizzle.SwizzleMode
 
 /-- [rime_schedule::ir::MemorySpace]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 20:0-26:1
+    Source: 'crates/rime-schedule/src/ir.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive ir.MemorySpace where
@@ -58,7 +58,7 @@ inductive ir.MemorySpace where
 | Reg : ir.MemorySpace
 
 /-- [rime_schedule::ir::ScalarDType]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 30:0-41:1
+    Source: 'crates/rime-schedule/src/ir.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive ir.ScalarDType where
@@ -74,7 +74,7 @@ inductive ir.ScalarDType where
 | Bool : ir.ScalarDType
 
 /-- [rime_schedule::ir::Scope]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 68:0-74:1
+    Source: 'crates/rime-schedule/src/ir.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive ir.Scope where
@@ -85,7 +85,7 @@ inductive ir.Scope where
 | Device : ir.Scope
 
 /-- [rime_schedule::ir::KernelFamily]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 78:0-83:1
+    Source: 'crates/rime-schedule/src/ir.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive ir.KernelFamily where
@@ -95,7 +95,7 @@ inductive ir.KernelFamily where
 | Reduction : ir.KernelFamily
 
 /-- [rime_schedule::ir::LaunchVariant]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 87:0-93:1
+    Source: 'crates/rime-schedule/src/ir.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive ir.LaunchVariant where
@@ -106,7 +106,7 @@ inductive ir.LaunchVariant where
 | Hooked : ir.LaunchVariant
 
 /-- [rime_schedule::ir::PrecisionMode]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 97:0-100:1
+    Source: 'crates/rime-schedule/src/ir.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive ir.PrecisionMode where
@@ -114,7 +114,7 @@ inductive ir.PrecisionMode where
 | Accurate : ir.PrecisionMode
 
 /-- [rime_schedule::ir::RoleKind]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 104:0-110:1
+    Source: 'crates/rime-schedule/src/ir.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive ir.RoleKind where
@@ -125,7 +125,7 @@ inductive ir.RoleKind where
 | Collective : ir.RoleKind
 
 /-- [rime_schedule::ir::RoleSpec]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 114:0-120:1
+    Source: 'crates/rime-schedule/src/ir.rs'
     Visibility: public -/
 structure ir.RoleSpec where
   id : Std.U32
@@ -134,7 +134,7 @@ structure ir.RoleSpec where
   reg_target : Option Std.U32
 
 /-- [rime_schedule::ir::TensorView]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 128:0-140:1
+    Source: 'crates/rime-schedule/src/ir.rs'
     Visibility: public -/
 structure ir.TensorView where
   id : Std.U32
@@ -148,7 +148,7 @@ structure ir.TensorView where
   aliased_input : Option Std.U32
 
 /-- [rime_schedule::ir::RingSpec]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 188:0-197:1
+    Source: 'crates/rime-schedule/src/ir.rs'
     Visibility: public -/
 structure ir.RingSpec where
   id : Std.U32
@@ -161,7 +161,7 @@ structure ir.RingSpec where
   consumer_role : Std.U32
 
 /-- [rime_schedule::ir::BarrierSpec]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 201:0-206:1
+    Source: 'crates/rime-schedule/src/ir.rs'
     Visibility: public -/
 structure ir.BarrierSpec where
   id : Std.U32
@@ -170,7 +170,7 @@ structure ir.BarrierSpec where
   track_tx_bytes : Bool
 
 /-- [rime_schedule::ir::GradientBarrierKind]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 210:0-214:1
+    Source: 'crates/rime-schedule/src/ir.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive ir.GradientBarrierKind where
@@ -179,7 +179,7 @@ inductive ir.GradientBarrierKind where
 | CotangentArrived : ir.GradientBarrierKind
 
 /-- [rime_schedule::ir::ScheduleOp]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 218:0-356:1
+    Source: 'crates/rime-schedule/src/ir.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive ir.ScheduleOp where
@@ -251,7 +251,7 @@ inductive ir.ScheduleOp where
 | LoopEnd : Std.U32 → ir.ScheduleOp
 
 /-- [rime_schedule::ir::KernelSchedule]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 396:0-412:1
+    Source: 'crates/rime-schedule/src/ir.rs'
     Visibility: public -/
 structure ir.KernelSchedule where
   «name» : String
@@ -270,7 +270,7 @@ structure ir.KernelSchedule where
   requires_gradient_barrier : Bool
 
 /-- [rime_schedule::ir::TargetCapabilities]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 476:0-486:1
+    Source: 'crates/rime-schedule/src/ir.rs'
     Visibility: public -/
 structure ir.TargetCapabilities where
   max_smem_bytes : Std.U64
@@ -284,7 +284,7 @@ structure ir.TargetCapabilities where
   supports_cta_group_2 : Bool
 
 /-- [rime_schedule::protocol::RingLtsConfig]
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 36:0-57:1
+    Source: 'crates/rime-schedule/src/protocol.rs'
     Visibility: public -/
 structure protocol.RingLtsConfig where
   stages : Std.U32
@@ -299,7 +299,7 @@ structure protocol.RingLtsConfig where
   tmem_columns : Std.U32
 
 /-- [rime_schedule::protocol::ProtocolError]
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 61:0-96:1
+    Source: 'crates/rime-schedule/src/protocol.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive protocol.ProtocolError where
@@ -339,7 +339,7 @@ inductive protocol.ProtocolError where
 | NotTerminalAtEnd : protocol.ProtocolError
 
 /-- [rime_schedule::protocol::SlotLtsState]
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 147:0-168:1
+    Source: 'crates/rime-schedule/src/protocol.rs'
     Visibility: public -/
 structure protocol.SlotLtsState where
   full_epoch : Std.U64
@@ -354,7 +354,7 @@ structure protocol.SlotLtsState where
   has_written : Bool
 
 /-- [rime_schedule::protocol::ConsumerLtsState]
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 190:0-195:1
+    Source: 'crates/rime-schedule/src/protocol.rs'
     Visibility: public -/
 structure protocol.ConsumerLtsState where
   acq_tile : Std.U64
@@ -363,7 +363,7 @@ structure protocol.ConsumerLtsState where
   warp_converged : Bool
 
 /-- [rime_schedule::protocol::TmemLtsState]
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 211:0-217:1
+    Source: 'crates/rime-schedule/src/protocol.rs'
     Visibility: public -/
 structure protocol.TmemLtsState where
   allocated : Bool
@@ -373,7 +373,7 @@ structure protocol.TmemLtsState where
   columns : Std.U32
 
 /-- [rime_schedule::protocol::RingLtsState]
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 234:0-242:1
+    Source: 'crates/rime-schedule/src/protocol.rs'
     Visibility: public -/
 structure protocol.RingLtsState where
   cfg : protocol.RingLtsConfig
@@ -385,7 +385,7 @@ structure protocol.RingLtsState where
   tmem : protocol.TmemLtsState
 
 /-- [rime_schedule::protocol::ProtocolAction]
-    Source: 'crates/rime-schedule/src/protocol.rs', lines 246:0-271:1
+    Source: 'crates/rime-schedule/src/protocol.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive protocol.ProtocolAction where
@@ -403,7 +403,7 @@ inductive protocol.ProtocolAction where
 | TmemDealloc : Std.U32 → protocol.ProtocolAction
 
 /-- [rime_schedule::verify::VerifyFailure]
-    Source: 'crates/rime-schedule/src/verify.rs', lines 26:0-74:1
+    Source: 'crates/rime-schedule/src/verify.rs'
     Visibility: public -/
 @[rime_discriminant isize]
 inductive verify.VerifyFailure where
@@ -456,7 +456,7 @@ inductive verify.VerifyFailure where
 | AccurateHasFastFlushApprox : verify.VerifyFailure
 
 /-- [rime_schedule::verify::ActiveTmem]
-    Source: 'crates/rime-schedule/src/verify.rs', lines 200:0-207:1 -/
+    Source: 'crates/rime-schedule/src/verify.rs' -/
 structure verify.ActiveTmem where
   alloc_id : Std.U32
   columns : Std.U32
@@ -466,7 +466,7 @@ structure verify.ActiveTmem where
   active : Bool
 
 /-- [rime_schedule::verify::RingState]
-    Source: 'crates/rime-schedule/src/verify.rs', lines 211:0-241:1 -/
+    Source: 'crates/rime-schedule/src/verify.rs' -/
 structure verify.RingState where
   stages : Std.U32
   slot_owner : alloc.vec.Vec Std.U8
@@ -484,7 +484,7 @@ structure verify.RingState where
   cons_phase : alloc.vec.Vec Std.U8
 
 /-- [rime_schedule::verify::VerifyWalkState]
-    Source: 'crates/rime-schedule/src/verify.rs', lines 244:0-262:1 -/
+    Source: 'crates/rime-schedule/src/verify.rs' -/
 structure verify.VerifyWalkState where
   barrier_inited : alloc.vec.Vec Bool
   barrier_arrivals : alloc.vec.Vec Std.U32
@@ -505,7 +505,7 @@ structure verify.VerifyWalkState where
   remat_barriers_seen : Std.Usize
 
 /-- [rime_schedule::verify::VerifiedReport]
-    Source: 'crates/rime-schedule/src/verify.rs', lines 266:0-272:1
+    Source: 'crates/rime-schedule/src/verify.rs'
     Visibility: public -/
 structure verify.VerifiedReport where
   smem_bytes : Std.U64
