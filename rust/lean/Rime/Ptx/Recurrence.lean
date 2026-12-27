@@ -2906,50 +2906,37 @@ private theorem carry_register_bytes_spec (facts : codegen.legalize.NvidiaTarget
       r.val = carryRegisterBytes facts decay (lay.dh_16_off.val - lay.dh_f32_off.val) ⦄ := by
   unfold codegen.recurrence.plan.carry_register_bytes carryRegisterBytes
   step as ⟨b, hb⟩
-  have kind : (match facts.family with
-      | .AmpereAdaMmaSync => ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, false)
-      | .HopperWgmmaTma => ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma, false)
-      | .BlackwellTcgen05Tmem => ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem, true)
-      | .BlackwellConsumerMmaTma => ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma, false))
-      ⦃ p => p.1 = facts.family ∧ p.2 = (match facts.family with
-        | .BlackwellTcgen05Tmem => true | _ => false) ⦄ := by
-    cases facts.family <;> simp [WP.spec_ok]
-  apply WP.spec_bind kind
-  rintro ⟨fam, tmem⟩ ⟨hfam, htmem⟩
-  have owners : (if tmem then ok 64#u32 else ok 128#u32)
-      ⦃ n => n = (if tmem then 64#u32 else 128#u32) ⦄ := by
-    cases tmem <;> simp [WP.spec_ok]
-  apply WP.spec_bind owners
-  rintro n rfl
-  have reserve : (match decay with
-      | .None => ok 120#u32
-      | .PerHead => match fam with
-        | .AmpereAdaMmaSync => ok 128#u32
-        | .HopperWgmmaTma => ok 120#u32
-        | .BlackwellTcgen05Tmem => ok 120#u32
-        | .BlackwellConsumerMmaTma => ok 128#u32
-      | .PerKeyDim => ok 120#u32)
-      ⦃ n => n = (match fam, decay with
-        | .AmpereAdaMmaSync, .PerHead | .BlackwellConsumerMmaTma, .PerHead => 128#u32
-        | _, _ => 120#u32) ⦄ := by
-    cases fam <;> cases decay <;> simp [WP.spec_ok]
-  apply WP.spec_bind reserve
-  rintro fixed rfl
-  change fam = facts.family at hfam
-  change tmem = (match facts.family with | .BlackwellTcgen05Tmem => true | _ => false) at htmem
-  subst fam tmem
-  cases facts.family <;> cases decay <;> simp only [↓reduceIte, Bool.false_eq_true, Nat.reduceMul]
-  all_goals
-    step as ⟨i, hi⟩
-    step as ⟨j, hj⟩
-    rw [hi, hb] at hj
-    step as ⟨regs, hr⟩
-    rw [hj] at hr
-    split
-    · step
-      split <;> simp only [WP.spec_ok] <;> split <;> scalar_tac
-    · simp only [WP.spec_ok]
-      split <;> scalar_tac
+  have arithmetic (owners fixed : Std.U32)
+      (ho : owners.val = 64 ∨ owners.val = 128) (hf : fixed.val ≤ 128) :
+      (do
+        let i ← 2#u32 * owners
+        let j ← b / i
+        let registers ← fixed + j
+        if registers ≤ facts.thread_registers then
+          let limit ← facts.block_registers / 128#u32
+          if registers ≤ limit then ok b else ok 0#u32
+        else ok 0#u32) ⦃ r =>
+          let count := fixed.val + b.val / (2 * owners.val)
+          r.val = if count ≤ facts.thread_registers.val ∧ count ≤ facts.block_registers.val / 128
+            then b.val else 0 ⦄ := by
+    rcases ho with ho | ho
+    all_goals
+      step as ⟨i, hi⟩
+      rw [ho] at hi
+      step as ⟨j, hj⟩
+      rw [hi] at hj
+      step as ⟨regs, hr⟩
+      rw [hj] at hr
+      split
+      · step
+        split <;> simp only [WP.spec_ok, ho] <;> split <;> scalar_tac
+      · simp only [WP.spec_ok, ho]
+        split <;> scalar_tac
+  rw [← hb]
+  have tensor := arithmetic 64#u32 120#u32 (by decide) (by decide)
+  have warp := arithmetic 128#u32 128#u32 (by decide) (by decide)
+  have group := arithmetic 128#u32 120#u32 (by decide) (by decide)
+  cases facts.family <;> cases decay <;> first | exact tensor | exact warp | exact group
 
 @[step]
 private theorem resident_backward_tiles_spec
