@@ -768,7 +768,7 @@ private theorem sinkhorn_work_spec
     have hit_gt1 : 1 < iters.val := by scalar_tac
     step as ⟨i, hi⟩
     have hi_pos : 1 ≤ i.val := by omega
-    step as ⟨⟨kept, stride⟩, _⟩
+    step as ⟨kept, stride, _⟩
     step as ⟨replay⟩
     simp only [lift, bind_ok]
     step as ⟨i2⟩
@@ -778,7 +778,7 @@ private theorem sinkhorn_work_spec
 @[step]
 private theorem sinkhorn_ckpt_budget_loop_spec
     (iters base_smem per_ckpt_smem : Std.U32)
-    (ts : rime_facts.TargetSm) (nif : codegen.legalize.NvidiaIsaFamily)
+    (ts : rime_ptx.rime_facts.TargetSm) (nif : codegen.legalize.NvidiaIsaFamily)
     (i i1 i2 i3 i4 i5 max_ctas i6 i7 i8 i9 i10 : Std.U32)
     (b b1 b2 b3 b4 b5 b6 : Bool)
     (o : Option codegen.legalize.RingTiming) (max_ctas1 : Std.U32)
@@ -824,7 +824,7 @@ private theorem sinkhorn_ckpt_budget_loop_spec
             · simp only [hcmp, ↓reduceIte, WP.spec_ok]; exact hba'
           apply WP.spec_bind hpick
           rintro ⟨bc1, bw1, ba1⟩ hba1
-          simp only at hba1
+          dsimp only at hba1 ⊢
           by_cases heq : c' = max_ctas1
           · simp only [heq, ↓reduceIte, WP.spec_ok]; exact hba1
           · simp only [heq, ↓reduceIte]
@@ -836,6 +836,7 @@ private theorem sinkhorn_ckpt_budget_loop_spec
               have h1 : (1#u32 : Std.U32).val = 1 := rfl
               omega
             step as ⟨c1, hc1⟩
+            simp only [WP.spec_ok]
             exact ⟨⟨hba1, by omega, by omega⟩, by omega⟩
     · simp only [hc, ↓reduceIte, WP.spec_ok]; exact hba'
   · exact ⟨hba_le, hc_lo, hc_hi⟩
