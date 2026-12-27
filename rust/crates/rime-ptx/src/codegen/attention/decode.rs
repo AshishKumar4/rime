@@ -688,6 +688,12 @@ fn emit_row_address(body: &mut Vec<String>, dst: &str, base: &str, row_bytes: u6
 
 /// Vectorized `LDG.E.128` KV-once GQA-packed FlashDecoding kernel (`g_blk = plan.gqa_group_tile`
 /// query heads staged once into SMEM, streaming each K/V token ONCE per `g_blk` heads).
+///
+/// When `K` and `V` are 16-byte aligned and each key needs at most 32 lanes (`D <= 256` in 16-bit,
+/// `D <= 128` in FP32) with `g_blk * vec_elems <= 64`, keys are striped across `subwarps = threads / sub_lanes`
+/// independent subwarps (P1-7): all 128 lanes stay active, dot products reduce via in-warp
+/// `shfl.sync.bfly.b32` with ZERO CTA barriers inside the KV loop, `O` accumulates in registers, and
+/// subwarps merge once after `L_KV_DONE` through the existing SMEM budget.
 fn build_vec_gqa_decode_kernel(
     spec: FlashDecodeSpec,
     plan: AttentionLaunchPlan,
@@ -711,6 +717,17 @@ fn build_vec_gqa_decode_kernel(
     let vec_k = (dqk * elem_bytes).is_multiple_of(16);
     let vec_v = (dv * elem_bytes).is_multiple_of(16);
     let vec_elems = 16 / elem_bytes; // 8 for BF16/F16, 4 for F32
+    let n_vec_k = dqk / vec_elems;
+    let n_vec_v = dv / vec_elems;
+    let min_sub_lanes = (threads / 16).max(1);
+    let sub_lanes = n_vec_k.max(n_vec_v).max(min_sub_lanes).next_power_of_two();
+    let striped = vec_k
+        && vec_v
+        && sub_lanes <= 32
+        && threads.is_multiple_of(sub_lanes)
+        && threads / sub_lanes >= 2
+        && g_blk * vec_elems <= 64;
+    let subwarps = if striped { threads / sub_lanes } else { 1 };
     let q_smem_off: u32 = 128;
     let q_head_stride_bytes: u32 = dqk * 4;
     let o_smem_off: u32 = q_smem_off + g_blk * q_head_stride_bytes;
@@ -726,6 +743,23 @@ fn build_vec_gqa_decode_kernel(
     body.push("cvt.u32.u64 %r_smem_base, %rd_smem;".into());
     body.push(format!("add.u32 %r_q_base, %r_smem_base, {q_smem_off};"));
     body.push(format!("add.u32 %r_o_base, %r_smem_base, {o_smem_off};"));
+    if striped {
+        let sub_shift = sub_lanes.trailing_zeros();
+        let sub_mask = sub_lanes - 1;
+        body.extend([
+            format!("shr.u32 %r_sub, %r_tid, {sub_shift};"),
+            format!("and.b32 %r_slane, %r_tid, {sub_mask};"),
+            format!("setp.lt.u32 %p_kok, %r_slane, {n_vec_k};"),
+            format!("setp.lt.u32 %p_vok, %r_slane, {n_vec_v};"),
+            "setp.eq.u32 %p_sl0, %r_slane, 0;".into(),
+            // Round loop end up to a multiple of `subwarps` so all 32 lanes of every warp stay converged
+            // across `shfl.sync.bfly.b32` even when tail subwarps have `%r_k >= %r_kend`.
+            "sub.u32 %r_tmp, %r_kend, %r_kstart;".into(),
+            format!("add.u32 %r_tmp, %r_tmp, {};", subwarps - 1),
+            format!("div.u32 %r_tmp, %r_tmp, {subwarps};"),
+            format!("mad.lo.u32 %r_kloop_end, %r_tmp, {subwarps}, %r_kstart;"),
+        ]);
+    }
 
     // Outer loop over GQA head groups of size `g_blk` (1 iteration when `gqa <= g_blk`).
     body.push("mov.u32 %r_gbase, 0;".into());
@@ -782,22 +816,33 @@ fn build_vec_gqa_decode_kernel(
             body.push(format!("bra L_LQ_{g};"));
             body.push(format!("L_LQE_{g}:"));
         }
-        body.push("mov.u32 %r_d, %r_tid;".into());
-        body.push(format!("L_ZO_{g}:"));
-        body.push(format!("setp.ge.u32 %p_ddone, %r_d, {dv};"));
-        body.push(format!("@%p_ddone bra L_ZOE_{g};"));
-        body.push("shl.b32 %r_soff, %r_d, 2;".into());
-        body.push(format!("add.u32 %r_saddr, %r_o_base, {o_goff};"));
-        body.push("add.u32 %r_saddr, %r_saddr, %r_soff;".into());
-        body.push("st.shared.f32 [%r_saddr], 0f00000000;".into());
-        body.push(format!("add.u32 %r_d, %r_d, {threads};"));
-        body.push(format!("bra L_ZO_{g};"));
-        body.push(format!("L_ZOE_{g}:"));
+        if striped {
+            for u in 0..vec_elems {
+                body.push(format!("mov.f32 %f_ro{}, 0f00000000;", g * vec_elems + u));
+            }
+        } else {
+            body.push("mov.u32 %r_d, %r_tid;".into());
+            body.push(format!("L_ZO_{g}:"));
+            body.push(format!("setp.ge.u32 %p_ddone, %r_d, {dv};"));
+            body.push(format!("@%p_ddone bra L_ZOE_{g};"));
+            body.push("shl.b32 %r_soff, %r_d, 2;".into());
+            body.push(format!("add.u32 %r_saddr, %r_o_base, {o_goff};"));
+            body.push("add.u32 %r_saddr, %r_saddr, %r_soff;".into());
+            body.push("st.shared.f32 [%r_saddr], 0f00000000;".into());
+            body.push(format!("add.u32 %r_d, %r_d, {threads};"));
+            body.push(format!("bra L_ZO_{g};"));
+            body.push(format!("L_ZOE_{g}:"));
+        }
 
         body.push(format!("mov.f32 %f_m{g}, 0fff800000;"));
         body.push(format!("mov.f32 %f_l{g}, 0f00000000;"));
         if req.has_sinks {
             body.push("setp.eq.u32 %p_sp0, %r_sp, 0;".into());
+            if striped {
+                // Only subwarp 0 counts the sink so it enters the final subwarp combine exactly once.
+                body.push("setp.eq.u32 %p_tmp, %r_sub, 0;".into());
+                body.push("and.pred %p_sp0, %p_sp0, %p_tmp;".into());
+            }
             body.push(format!("@!%p_sp0 bra L_ASINK_{g};"));
             body.push("mul.wide.u32 %rd_off, %r_hq, 4;".into());
             body.push("add.u64 %rd_ptr, %rd_sinks, %rd_off;".into());
@@ -810,6 +855,207 @@ fn build_vec_gqa_decode_kernel(
     }
     body.push("bar.sync 0;".into());
 
+    if striped {
+        // 2. Subwarp key-striped KV loop: `subwarps` keys in flight simultaneously, ZERO CTA barriers inside loop!
+        body.extend([
+            "add.u32 %r_k, %r_kstart, %r_sub;".into(),
+            "L_KV_LOOP:".into(),
+            "setp.ge.u32 %p_kdone, %r_k, %r_kloop_end;".into(),
+            "@%p_kdone bra L_KV_DONE;".into(),
+            "setp.lt.u32 %p_kval, %r_k, %r_kend;".into(),
+        ]);
+        if is_paged {
+            let pg = plan.page_size;
+            body.extend([
+                format!("div.u32 %r_pidx, %r_k, {pg};"),
+                format!("rem.u32 %r_poff, %r_k, {pg};"),
+                "setp.lt.u32 %p_tmp, %r_pidx, %r_max_pg;".into(),
+                "and.pred %p_kval, %p_kval, %p_tmp;".into(),
+                "mov.u32 %r_phys_pg, 0;".into(),
+            ]);
+            emit_row(&mut body, "%r_b", &[("%r_max_pg", "%r_pidx")]);
+            emit_row_address(&mut body, "%rd_ptr", "%rd_pt", 4);
+            body.extend([
+                "@%p_kval ld.global.u32 %r_phys_pg, [%rd_ptr];".into(),
+                "setp.lt.u32 %p_tmp, %r_phys_pg, 0x80000000;".into(),
+                "and.pred %p_kval, %p_kval, %p_tmp;".into(),
+                "setp.lt.u32 %p_tmp, %r_phys_pg, %r_num_pg;".into(),
+                "and.pred %p_kval, %p_kval, %p_tmp;".into(),
+            ]);
+            let page = pg.to_string();
+            if spec.kv_head_major_pages {
+                emit_row(&mut body, "%r_hkv", &[("%r_num_pg", "%r_phys_pg"), (&page, "%r_poff")]);
+            } else {
+                emit_row(&mut body, "%r_phys_pg", &[(&page, "%r_poff"), (&h_kv.to_string(), "%r_hkv")]);
+            }
+        } else {
+            emit_row(&mut body, "%r_b", &[("%r_kv_str", "%r_k"), (&h_kv.to_string(), "%r_hkv")]);
+        }
+        emit_row_address(&mut body, "%rd_krow", "%rd_k", u64::from(dqk * elem_bytes));
+        emit_row_address(&mut body, "%rd_vrow", "%rd_v", u64::from(dv * elem_bytes));
+
+        // 2a. Load K[k] ONCE via LDG.E.128 across `n_vec_k` active lanes and dot against all `g_blk` Q heads.
+        body.extend([
+            "and.pred %p_tmp, %p_kval, %p_kok;".into(),
+            "mov.b32 %r_v0, 0;".into(),
+            "mov.b32 %r_v1, 0;".into(),
+            "mov.b32 %r_v2, 0;".into(),
+            "mov.b32 %r_v3, 0;".into(),
+            "shl.b32 %r_soff, %r_slane, 4;".into(),
+            "cvt.u64.u32 %rd_off, %r_soff;".into(),
+            "add.u64 %rd_ptr, %rd_krow, %rd_off;".into(),
+            "@%p_tmp ld.global.v4.b32 {%r_v0, %r_v1, %r_v2, %r_v3}, [%rd_ptr];".into(),
+        ]);
+        emit_unpack_ldg128_to_f32(&mut body, spec.io_dtype);
+        body.push(format!("mul.lo.u32 %r_soff, %r_slane, {};", vec_elems * 4));
+        for g in 0..g_blk {
+            let q_goff = g * q_head_stride_bytes;
+            body.push(format!("mov.f32 %f_dot{g}, 0f00000000;"));
+            body.push(format!("setp.lt.u32 %p_gok, {g}, %r_gcur;"));
+            body.push("and.pred %p_tmp, %p_kval, %p_kok;".into());
+            body.push("and.pred %p_tmp, %p_tmp, %p_gok;".into());
+            body.push(format!("@!%p_tmp bra L_DK_SKIP_{g};"));
+            body.push(format!("add.u32 %r_saddr, %r_q_base, {q_goff};"));
+            body.push("add.u32 %r_saddr, %r_saddr, %r_soff;".into());
+            for u in 0..vec_elems {
+                let uoff = u * 4;
+                body.push(format!("ld.shared.f32 %f_qv, [%r_saddr + {uoff}];"));
+                body.push(format!("fma.rn.f32 %f_dot{g}, %f_qv, %f_u{u}, %f_dot{g};"));
+            }
+            body.push(format!("L_DK_SKIP_{g}:"));
+        }
+
+        // 2b. In-warp subwarp butterfly reduction + online softmax `(alpha_g, p_g)` — ZERO CTA barriers!
+        for g in 0..g_blk {
+            body.push(format!("mov.f32 %f_score, %f_dot{g};"));
+            let mut stride = sub_lanes / 2;
+            while stride >= 1 {
+                body.extend([
+                    "mov.b32 %b_shfl_in, %f_score;".into(),
+                    format!("shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {stride}, 31, 0xffffffff;"),
+                    "mov.b32 %f_shfl, %b_shfl_out;".into(),
+                    "add.f32 %f_score, %f_score, %f_shfl;".into(),
+                ]);
+                stride /= 2;
+            }
+            if req.softcap {
+                emit_softcap_tanh_f32(&mut body, "%f_score", None, req.accurate);
+            } else {
+                body.push("mul.f32 %f_score, %f_score, %f_scale;".into());
+            }
+            body.extend([
+                format!("max.f32 %f_mnew, %f_m{g}, %f_score;"),
+                format!("sub.f32 %f_tmp, %f_m{g}, %f_mnew;"),
+                format!("{ex2} %f_al{g}, %f_tmp;"),
+                "sub.f32 %f_tmp, %f_score, %f_mnew;".into(),
+                format!("{ex2} %f_p{g}, %f_tmp;"),
+                format!("selp.f32 %f_al{g}, %f_al{g}, 0f3f800000, %p_kval;"),
+                format!("selp.f32 %f_p{g}, %f_p{g}, 0f00000000, %p_kval;"),
+                format!("fma.rn.f32 %f_l{g}, %f_l{g}, %f_al{g}, %f_p{g};"),
+                format!("selp.f32 %f_m{g}, %f_mnew, %f_m{g}, %p_kval;"),
+            ]);
+        }
+
+        // 2c. Load V[k] ONCE via LDG.E.128 and update register-resident `%f_ro` directly (ZERO SMEM O traffic!).
+        body.extend([
+            "and.pred %p_tmp, %p_kval, %p_vok;".into(),
+            "mov.b32 %r_v0, 0;".into(),
+            "mov.b32 %r_v1, 0;".into(),
+            "mov.b32 %r_v2, 0;".into(),
+            "mov.b32 %r_v3, 0;".into(),
+            "shl.b32 %r_soff, %r_slane, 4;".into(),
+            "cvt.u64.u32 %rd_off, %r_soff;".into(),
+            "add.u64 %rd_ptr, %rd_vrow, %rd_off;".into(),
+            "@%p_tmp ld.global.v4.b32 {%r_v0, %r_v1, %r_v2, %r_v3}, [%rd_ptr];".into(),
+        ]);
+        emit_unpack_ldg128_to_f32(&mut body, spec.io_dtype);
+        for g in 0..g_blk {
+            for u in 0..vec_elems {
+                let ro = format!("%f_ro{}", g * vec_elems + u);
+                body.push(format!("mul.f32 {ro}, {ro}, %f_al{g};"));
+                body.push(format!("fma.rn.f32 {ro}, %f_p{g}, %f_u{u}, {ro};"));
+            }
+        }
+        body.extend([
+            format!("add.u32 %r_k, %r_k, {subwarps};"),
+            "bra L_KV_LOOP;".into(),
+            "L_KV_DONE:".into(),
+        ]);
+
+        // 2d. Merge the `subwarps` partial `(m_g, l_g, %f_ro)` accumulators once per head via the existing SMEM budget.
+        for g in 0..g_blk {
+            let o_goff = g * o_head_stride_bytes;
+            body.extend([
+                format!("setp.lt.u32 %p_gok, {g}, %r_gcur;"),
+                format!("@!%p_gok bra L_MRG_SKIP_{g};"),
+                "shl.b32 %r_soff, %r_sub, 3;".into(),
+                "add.u32 %r_saddr, %r_smem_base, %r_soff;".into(),
+                format!("@%p_sl0 st.shared.f32 [%r_saddr], %f_m{g};"),
+                format!("@%p_sl0 st.shared.f32 [%r_saddr + 4], %f_l{g};"),
+                "bar.sync 0;".into(),
+                "mov.f32 %f_mnew, 0fff800000;".into(),
+            ]);
+            for s in 0..subwarps {
+                body.extend([
+                    format!("ld.shared.f32 %f_tmp, [%r_smem_base + {}];", s * 8),
+                    "max.f32 %f_mnew, %f_mnew, %f_tmp;".into(),
+                ]);
+            }
+            body.push("mov.f32 %f_den, 0f00000000;".into());
+            for s in 0..subwarps {
+                body.extend([
+                    format!("ld.shared.f32 %f_tmp, [%r_smem_base + {}];", s * 8),
+                    format!("ld.shared.f32 %f_ov, [%r_smem_base + {}];", s * 8 + 4),
+                    "setp.gt.f32 %p_pos, %f_ov, 0f00000000;".into(),
+                    "sub.f32 %f_tmp, %f_tmp, %f_mnew;".into(),
+                    "selp.f32 %f_tmp, %f_tmp, 0fff800000, %p_pos;".into(),
+                    format!("{ex2} %f_tmp, %f_tmp;"),
+                    "selp.f32 %f_tmp, %f_tmp, 0f00000000, %p_pos;".into(),
+                    "fma.rn.f32 %f_den, %f_ov, %f_tmp, %f_den;".into(),
+                ]);
+            }
+            body.extend([
+                format!("setp.gt.f32 %p_pos, %f_l{g}, 0f00000000;"),
+                format!("sub.f32 %f_tmp, %f_m{g}, %f_mnew;"),
+                "selp.f32 %f_tmp, %f_tmp, 0fff800000, %p_pos;".into(),
+                format!("{ex2} %f_tmp, %f_tmp;"),
+                "selp.f32 %f_tmp, %f_tmp, 0f00000000, %p_pos;".into(),
+                format!("mov.f32 %f_m{g}, %f_mnew;"),
+                format!("mov.f32 %f_l{g}, %f_den;"),
+            ]);
+            for u in 0..vec_elems {
+                let ro = format!("%f_ro{}", g * vec_elems + u);
+                body.push(format!("mul.f32 {ro}, {ro}, %f_tmp;"));
+            }
+            body.extend([
+                format!("mul.lo.u32 %r_soff, %r_slane, {};", vec_elems * 4),
+                format!("add.u32 %r_saddr, %r_o_base, {o_goff};"),
+                "add.u32 %r_saddr, %r_saddr, %r_soff;".into(),
+            ]);
+            for s in 0..subwarps {
+                body.extend([
+                    format!("setp.eq.u32 %p_tmp, %r_sub, {s};"),
+                    "and.pred %p_tmp, %p_tmp, %p_vok;".into(),
+                    format!("@!%p_tmp bra L_MRGO_{g}_{s};"),
+                ]);
+                for u in 0..vec_elems {
+                    let uoff = u * 4;
+                    let ro = format!("%f_ro{}", g * vec_elems + u);
+                    if s == 0 {
+                        body.push(format!("st.shared.f32 [%r_saddr + {uoff}], {ro};"));
+                    } else {
+                        body.extend([
+                            format!("ld.shared.f32 %f_ov, [%r_saddr + {uoff}];"),
+                            format!("add.f32 %f_ov, %f_ov, {ro};"),
+                            format!("st.shared.f32 [%r_saddr + {uoff}], %f_ov;"),
+                        ]);
+                    }
+                }
+                body.extend([format!("L_MRGO_{g}_{s}:"), "bar.sync 0;".into()]);
+            }
+            body.push(format!("L_MRG_SKIP_{g}:"));
+        }
+    } else {
     // 2. SINGLE KV loop over `[kstart, kend)` reading K and V ONCE for all `g_cur` query heads!
     body.push("mov.u32 %r_k, %r_kstart;".into());
     body.push("L_KV_LOOP:".into());
@@ -985,6 +1231,7 @@ fn build_vec_gqa_decode_kernel(
 
     // 3. Normalize & store each of the `g_cur` heads (FP32 partial OR fused direct narrow out).
     body.push("L_KV_DONE:".into());
+    }
     for g in 0..g_blk {
         let o_goff = g * o_head_stride_bytes;
         body.push(format!("setp.lt.u32 %p_gok, {g}, %r_gcur;"));
@@ -1063,12 +1310,13 @@ fn build_vec_gqa_decode_kernel(
     }
     body.push("ret;".into());
 
-    let reg_decls = vec![
+    let mut reg_decls = vec![
         PtxRegDecl::named(
             PtxType::Pred,
             &[
                 "%p_oob", "%p_tmp", "%p_gdone", "%p_gok", "%p_ddone", "%p_sp0", "%p_kdone",
-                "%p_pos", "%p_t0", "%p_lane0", "%p_w0", "%p_inw",
+                "%p_pos", "%p_t0", "%p_lane0", "%p_w0", "%p_inw", "%p_kok", "%p_vok", "%p_sl0",
+                "%p_kval",
             ],
         ),
         PtxRegDecl::named(PtxType::B16, &["%h0"]),
@@ -1085,7 +1333,7 @@ fn build_vec_gqa_decode_kernel(
                 "%r_q_base", "%r_o_base", "%r_kv_len", "%r_klo", "%r_khi", "%r_tmp", "%r_qpos",
                 "%r_span", "%r_sp_sz", "%r_kstart", "%r_kend", "%r_gbase", "%r_gcur", "%r_gi",
                 "%r_hq", "%r_d", "%r_soff", "%r_saddr", "%r_k", "%r_pidx", "%r_poff",
-                "%r_phys_pg", "%r_bh", "%r_cvt", "%r_u0",
+                "%r_phys_pg", "%r_bh", "%r_cvt", "%r_u0", "%r_sub", "%r_slane", "%r_kloop_end",
             ],
         ),
         PtxRegDecl::named(
@@ -1111,6 +1359,9 @@ fn build_vec_gqa_decode_kernel(
             ],
         ),
     ];
+    if striped {
+        reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_ro", g_blk * vec_elems));
+    }
 
     PtxKernel {
         name: kernel_name,

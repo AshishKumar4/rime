@@ -1274,50 +1274,136 @@ ptxas: &Path, version: Version) -> Report {
             let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
             check_clean_cubin(label, &generated, TargetSm::Sm90a, &spec.symbol, ptxas, &scratch, &mut report);
         }
-        // Gated packed wide-head (D=256) two-pass backward (`split_grads` FP32 dO + packed `spans`/`ids` + rotary
-        // pullback on both query and key): certifies in-place halves conversion fits SMEM on Hopper and Blackwell at 0 B spill.
+        // Gated packed wide-head (D=256) backward (both BF16 `dO` at 2 stages and FP32 `split_grads` `dO` at
+        // 1 stage, with packed `spans`/`ids` + rotary pullback on both query and key): certifies single-pass
+        // (P1-8) and deterministic two-pass fit SMEM on Hopper and Blackwell at 0 B spill under `(40, 232)`.
         for (sm_tag, sm) in [("sm90a", TargetSm::Sm90a), ("sm100a", TargetSm::Sm100a)] {
             if !ptxas_supports_target(version, sm) {
                 continue;
             }
-            for (dir_tag, direction) in [("dkv", AttentionDirection::BackwardDkvDq), ("dq", AttentionDirection::BackwardDq)] {
-                let label = format!("attn_bwd_d256_split_grads_rope_{dir_tag}_{sm_tag}");
-                let spec = AttentionCodegenSpec {
-                    symbol: format!("rime_{label}"),
-                    target_sm: sm,
-                    direction,
-                    dtype: MmaDType::Bf16,
-                    block_q: 64,
-                    block_kv: 64,
-                    head_dim: 256,
-                    value_dim: 256,
-                    stages: 1,
-                    cluster_ctas: 1,
-                    allow_nonportable_cluster: false,
-                    uses_cta_group_2: false,
-                    uses_pdl: false,
-                    mask: AttentionMask::Full,
-                    softcap: false,
-                    gqa_ratio: 4,
-                    swizzle: SwizzleMode::B128,
-                    surface: AttentionSurface {
-                        layout: AttentionLayout::Bshd,
-                        heads: 16,
-                        spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
-                        rope_pullback: Some(RopePullback {
-                            rope: Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: true },
-                            query: true,
-                            key: true,
-                        }),
-                        split_grads: true,
-                        ..AttentionSurface::default()
-                    },
-                    kv_splits: 1,
-                    packed_heads: 1,
-                };
-                let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
-                check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            for (grad_tag, split_grads, stages) in [("split_grads", true, 1u32), ("bf16", false, 2u32)] {
+                for (mode_tag, direction, deterministic) in [
+                    ("1pass", AttentionDirection::BackwardDkvDq, false),
+                    ("dkv", AttentionDirection::BackwardDkvDq, true),
+                    ("dq", AttentionDirection::BackwardDq, true),
+                ] {
+                    if !split_grads && direction == AttentionDirection::BackwardDq && sm == TargetSm::Sm100a {
+                        continue;
+                    }
+                    let label = format!("attn_bwd_d256_{grad_tag}_rope_{mode_tag}_{sm_tag}");
+                    let spec = AttentionCodegenSpec {
+                        symbol: format!("rime_{label}"),
+                        target_sm: sm,
+                        direction,
+                        dtype: MmaDType::Bf16,
+                        block_q: 64,
+                        block_kv: 64,
+                        head_dim: 256,
+                        value_dim: 256,
+                        stages,
+                        cluster_ctas: 1,
+                        allow_nonportable_cluster: false,
+                        uses_cta_group_2: false,
+                        uses_pdl: false,
+                        mask: AttentionMask::Full,
+                        softcap: false,
+                        gqa_ratio: 4,
+                        swizzle: SwizzleMode::B128,
+                        surface: AttentionSurface {
+                            layout: AttentionLayout::Bshd,
+                            heads: 16,
+                            spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
+                            rope_pullback: Some(RopePullback {
+                                rope: Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: true },
+                                query: true,
+                                key: true,
+                            }),
+                            deterministic,
+                            split_grads,
+                            ..AttentionSurface::default()
+                        },
+                        kv_splits: 1,
+                        packed_heads: 1,
+                    };
+                    let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+                    check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+                }
             }
+        }
+        // P1-5 + P1-6: Partial head-pack decode (`Qwen 28/4`, GQA=7 packed into 64/128 rows -> 63/126 valid rows,
+        // swapped grid with batch on grid.x) compiles at 0 B spill across Ampere, Hopper, Blackwell, and SM120.
+        for (sm_tag, sm, block_q, swizzle) in [
+            ("sm80", TargetSm::Sm80, 64, SwizzleMode::None),
+            ("sm90a", TargetSm::Sm90a, 64, SwizzleMode::B128),
+            ("sm100a", TargetSm::Sm100a, 128, SwizzleMode::B128),
+            ("sm120a", TargetSm::Sm120a, 64, SwizzleMode::B128),
+        ] {
+            if !ptxas_supports_target(version, sm) {
+                continue;
+            }
+            let label = format!("attn_decode_gqa7_packed_{sm_tag}");
+            let spec = AttentionCodegenSpec {
+                symbol: format!("rime_{label}"),
+                target_sm: sm,
+                direction: AttentionDirection::Forward,
+                dtype: MmaDType::Bf16,
+                block_q,
+                block_kv: 64,
+                head_dim: 128,
+                value_dim: 128,
+                stages: 2,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Full,
+                softcap: false,
+                gqa_ratio: 7,
+                swizzle,
+                surface: AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 28,
+                    cache: Some(KeyCache { pages: None, sources: false, partials: false, codes: None }),
+                    ..AttentionSurface::default()
+                },
+                kv_splits: 1,
+                packed_heads: 7,
+            };
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+            check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+        }
+        // P1-4: SM120a TMA forward with `spans.bits` continuous cross-chunk compaction compiles at 0 B spill.
+        if ptxas_supports_target(version, TargetSm::Sm120a) {
+            let label = "attn_fwd_sm120a_spans_bits";
+            let spec = AttentionCodegenSpec {
+                symbol: format!("rime_{label}"),
+                target_sm: TargetSm::Sm120a,
+                direction: AttentionDirection::Forward,
+                dtype: MmaDType::Bf16,
+                block_q: 64,
+                block_kv: 64,
+                head_dim: 128,
+                value_dim: 128,
+                stages: 2,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Full,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: SwizzleMode::B128,
+                surface: AttentionSurface {
+                    layout: AttentionLayout::Bhsd,
+                    heads: 4,
+                    spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
+                    ..AttentionSurface::default()
+                },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+            check_clean_cubin(label, &generated, TargetSm::Sm120a, &spec.symbol, ptxas, &scratch, &mut report);
         }
     }
     // Tiles of 128 queries and 128 keys on Blackwell, whose maps of rows make no lane: the gradients of a key's own bias and
