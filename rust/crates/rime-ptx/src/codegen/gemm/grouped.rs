@@ -4102,13 +4102,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
             // one `ld.global.v4.u32`, hoisted row sides, and packed `cvt.rn.{bf16,f16}x2.f32`.
             // Guard both remaining columns and runtime 16B address alignment so unaligned row
             // strides or partial tail pieces fall cleanly to the scalar element loop.
-            let stored_raw = match read.stored {
-                Stored::Elements(dt) => super::plan::RawOperand::Elements(dt),
-                Stored::Packed(p) => super::plan::RawOperand::Packed { group: p.group, words: p.words },
-            };
-            if tgmm_mn_copy_vectorizes(dtype, stored_raw)
-                && matches!(made_as, Dtype::Bf16 | Dtype::F16)
-            {
+            if tgmm_mn_copy_vectorizes(dtype, read.stored.raw()) {
                 body.push(format!("add.u32 %r_mc_n, %r_mc_col, {per_piece};"));
                 body.push(format!("setp.le.u32 %p_mc, %r_mc_n, {};", op.extent));
                 body.push(format!("@!%p_mc bra L_MC_{tag}_TAIL;"));
