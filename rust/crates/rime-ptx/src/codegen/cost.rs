@@ -294,14 +294,28 @@ fn resolved_side_axes(side: &crate::codegen::hooks::Side, entry: Option<u16>) ->
 fn axis_touched_extent(axis: Axis, total: u32) -> u64 {
     match axis {
         Axis::Broadcast | Axis::Slot { .. } => 1,
-        Axis::Slots(count) => u64::from(count.max(1)),
+        Axis::Slots(count) => u64::from(count),
         Axis::Block(span) | Axis::Member { span, .. } => {
-            u64::from(total.div_ceil(u32::from(span).max(1)))
+            u64::from(total.div_ceil(u32::from(span)))
         }
-        Axis::Periodic(per) => u64::from(u32::from(per).min(total).max(1)),
-        Axis::Part { .. } => u64::from(total.max(1)),
-        Axis::Parts(count) => u64::from(total.max(1)).saturating_mul(u64::from(count.max(1))),
+        Axis::Periodic(per) => u64::from(u32::from(per).min(total)),
+        Axis::Part { .. } => u64::from(total),
+        Axis::Parts(count) => u64::from(total) * u64::from(count),
     }
+}
+
+/// Number of sectors holding the distinct entries of one aligned
+/// column tile. Member entries stride by the width of their record.
+fn column_sectors(axis: Axis, columns: u32, bytes: u32) -> u64 {
+    let distinct = axis_touched_extent(axis, columns);
+    if distinct <= 1 { return distinct; }
+    let (first, stride) = match axis {
+        Axis::Member { at, count, .. } => (u64::from(at), u64::from(count)),
+        _ => (0, 1),
+    };
+    let sector = |element| element * u64::from(bytes) / crate::codegen::machine::SECTOR_BYTES;
+    let last = first + (distinct - 1) * stride;
+    distinct.min(sector(last) - sector(first) + 1)
 }
 
 /// Total distinct side-operand bytes touched by `read` across `[total_rows, total_cols]` and `groups`.
@@ -355,8 +369,7 @@ impl HookReadProfile {
         l2_miss_frac: f64,
     ) -> Self {
         let [tile_rows, tile_cols] = tile;
-        let rows_div = f64::from(tile_rows.max(1));
-        let cols_div = f64::from(tile_cols.max(1));
+        let columns = held_columns.map_or(tile_cols, |n| tile_cols.min(n));
         if let Some(read) = read {
             // The copier computes held nodes once at the beginning of
             // every nonempty piece, before choosing between vector and
@@ -421,20 +434,9 @@ impl HookReadProfile {
                             let (row_ax, col_ax) = resolved_side_axes(side, entry);
                             let bytes = f64::from(side.dtype.bytes());
                             // Distinct L2 bytes fetched per CTA tile along each axis.
-                            let axis_l2_scale = |axis: Axis, tile_extent: f64| match axis {
-                                Axis::Broadcast | Axis::Slot { .. } => 1.0 / tile_extent,
-                                Axis::Slots(count) => (f64::from(count) / tile_extent).min(1.0),
-                                Axis::Block(span) | Axis::Member { span, .. } => {
-                                    1.0 / f64::from(span).min(tile_extent).max(1.0)
-                                }
-                                Axis::Periodic(per) => (f64::from(per) / tile_extent).min(1.0),
-                                Axis::Part { .. } | Axis::Parts(_) => 1.0,
-                            };
-                            let l2_scale = axis_l2_scale(row_ax, rows_div)
-                                * axis_l2_scale(col_ax, cols_div);
+                            let axis_l2_scale = |axis, extent| axis_touched_extent(axis, extent) as f64 / f64::from(extent);
+                            let l2_scale = axis_l2_scale(row_ax, tile_rows) * axis_l2_scale(col_ax, columns);
                             out.side_bytes += bytes * l2_scale;
-                            let is_col_coord_indep =
-                                matches!(col_ax, Axis::Broadcast | Axis::Slot { .. });
                             let l1_per_elem = if held[idx] {
                                 per_element
                             } else if entry.is_none() && vectors.iter().any(|&(side, _)| side == *s) {
@@ -447,13 +449,9 @@ impl HookReadProfile {
                                 // Plain global loads fetch individual sectors. In
                                 // particular, a warp loading four F32 columns per
                                 // lane can touch four sectors of the same line.
-                                let sector = crate::codegen::machine::SECTOR_BYTES as f64;
-                                let l2_per_elem = if is_col_coord_indep {
-                                    1.0 / held_columns.map_or(cols_div, |n| cols_div.min(f64::from(n)))
-                                } else {
-                                    (bytes / sector).min(l1_per_elem)
-                                };
-                                out.l2_stall_ops += l2_miss_frac * l2_per_elem;
+                                let sectors = column_sectors(col_ax, columns, side.dtype.bytes());
+                                let l2_per_elem = sectors as f64 / f64::from(columns);
+                                out.l2_stall_ops += l2_miss_frac * l2_per_elem.min(l1_per_elem);
                             }
                         }
                     }
@@ -5450,5 +5448,24 @@ mod tests {
         let read_slot = Read { stored: Stored::Elements(MmaDType::Bf16), program: &slot_hook };
         assert_eq!(read_side_footprint_bytes(read_slot, [32768, 2560], 1), 4);
         assert_eq!(read_side_footprint_bytes(read_rms, [32768, 2560], 1), 32768 * 4 + 2560 * 4);
+
+        // Split RMS statistics and repeated weights touch only the
+        // sectors containing their distinct words in an aligned tile.
+        for (col, sectors) in [
+            (Axis::Block(128), 1.0),
+            (Axis::Periodic(16), 2.0),
+            (Axis::Member { span: 16, at: 1, count: 4 }, 4.0),
+            (Axis::EACH, 16.0),
+        ] {
+            let mut builder = Builder::new(1);
+            let x = builder.lane(0).unwrap();
+            let weight = builder.side(HookDtype::F32, Index { group: false, row: Axis::EACH, col }).unwrap();
+            let value = builder.binary(Binary::Mul, x, weight).unwrap();
+            builder.output(value, HookDtype::Bf16).unwrap();
+            let program = builder.finish().unwrap();
+            let read = Read { stored: Stored::Elements(MmaDType::Bf16), program: &program };
+            let profile = HookReadProfile::from_read(Some(read), Some(read.stored.raw()), 8, [64, 128], Some(128), 1.0, 1.0);
+            assert_eq!(profile.l2_stall_ops * 128.0, sectors, "{col:?}");
+        }
     }
 }
