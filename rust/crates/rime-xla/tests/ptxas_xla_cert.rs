@@ -1,4 +1,4 @@
-//! End-to-end `librime_xla.a` C ABI (`rime_xla_plan_region` -> `rime_xla_compile_kernel`)
+//! End-to-end `librime_xla.so` C ABI (`rime_xla_plan_region` -> `rime_xla_compile_kernel`)
 //! certification with live CUDA `ptxas` across ALL 25 Stage 4/5 composites.
 //!
 //! Verifies every composite produces an executable ELF64 CUBIN (`\x7fELF`) with `registers > 0`,
@@ -80,10 +80,10 @@ fn take_buf(buf: RimeXlaBuf) -> Vec<u8> {
     let out = if buf.ptr.is_null() || buf.len == 0 {
         Vec::new()
     } else {
-        // SAFETY: `buf` is an owned buffer returned by `librime_xla.a`.
+        // SAFETY: `buf` is an owned buffer returned by `librime_xla.so`.
         unsafe { slice::from_raw_parts(buf.ptr, buf.len) }.to_vec()
     };
-    // SAFETY: Releasing the exact untouched buffer returned by `librime_xla.a`.
+    // SAFETY: Releasing the exact untouched buffer returned by `librime_xla.so`.
     unsafe { rime_xla_free_buf(buf) };
     out
 }
