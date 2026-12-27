@@ -312,12 +312,12 @@ fn gemm_work(
             TgmmLoads::MnMajor { a, b } if hooked_elems > 0.0 => {
                 // `emit_tgmm_mn_rows_copy` keeps hardware TMA on the unhooked operand and stages the hooked
                 // operand on dedicated copier warp(s) (1 warp on Blackwell, 2 on Hopper when TMA loads the
-                // other operand), which occupy `1 / copier_dilute` of the SM's 4 sub-partitions. When
-                // 16B-aligned BF16/F16, it runs `ld.global.v4.u32` + hoisted row sides + packed
-                // `cvt.rn.*x2`; otherwise scalar per-element loads and bit-packing.
+                // other operand). `rime-facts` `latency_bound` already applies the 8-warp CTA issue-interval
+                // penalty (~2.3x on Blackwell), so `copier_dilute` captures the remaining single-warp
+                // sub-partition dilution (`2.0` on Blackwell, `1.5` on Hopper with TMA) without double-counting.
                 let copier_dilute = match family {
-                    NvidiaIsaFamily::BlackwellTcgen05Tmem => 4.0,
-                    NvidiaIsaFamily::HopperWgmmaTma if a.tma || b.tma => 2.0,
+                    NvidiaIsaFamily::BlackwellTcgen05Tmem => 2.0,
+                    NvidiaIsaFamily::HopperWgmmaTma if a.tma || b.tma => 1.5,
                     _ => 1.0,
                 };
                 let vec_16 = |read: Option<RawOperand>, width: u32| {
