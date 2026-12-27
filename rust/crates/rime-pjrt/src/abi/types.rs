@@ -1720,6 +1720,32 @@ impl Args for PJRT_Client_CreateViewOfDeviceBuffer_Args {
 }
 
 #[repr(C)]
+pub(crate) struct PJRT_TopologyDescription_Create_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) topology_name: *const c_char,
+    pub(crate) topology_name_size: usize,
+    pub(crate) create_options: *const PJRT_NamedValue,
+    pub(crate) num_options: usize,
+    pub(crate) topology: *mut PJRT_TopologyDescription,
+}
+
+impl Args for PJRT_TopologyDescription_Create_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, topology) + size_of::<*mut PJRT_TopologyDescription>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_TopologyDescription_Destroy_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) topology: *mut PJRT_TopologyDescription,
+}
+
+impl Args for PJRT_TopologyDescription_Destroy_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, topology) + size_of::<*mut PJRT_TopologyDescription>();
+}
+
+#[repr(C)]
 pub(crate) struct PJRT_TopologyDescription_PlatformVersion_Args {
     pub(crate) struct_size: usize,
     pub(crate) extension_start: *mut PJRT_Extension_Base,
@@ -1756,6 +1782,63 @@ pub(crate) struct PJRT_TopologyDescription_GetDeviceDescriptions_Args {
 
 impl Args for PJRT_TopologyDescription_GetDeviceDescriptions_Args {
     const SIZE: usize = std::mem::offset_of!(Self, num_descriptions) + size_of::<usize>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_TopologyDescription_Serialize_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) topology: *mut PJRT_TopologyDescription,
+    pub(crate) serialized_bytes: *const c_char,
+    pub(crate) serialized_bytes_size: usize,
+    pub(crate) serialized_topology: *mut PJRT_SerializedTopology,
+    pub(crate) serialized_topology_deleter: Option<unsafe extern "C" fn(*mut PJRT_SerializedTopology)>,
+}
+
+impl Args for PJRT_TopologyDescription_Serialize_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, serialized_topology_deleter)
+        + size_of::<Option<unsafe extern "C" fn(*mut PJRT_SerializedTopology)>>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_TopologyDescription_Deserialize_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) serialized_topology: *const c_char,
+    pub(crate) serialized_topology_size: usize,
+    pub(crate) topology: *mut PJRT_TopologyDescription,
+}
+
+impl Args for PJRT_TopologyDescription_Deserialize_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, topology) + size_of::<*mut PJRT_TopologyDescription>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_TopologyDescription_Fingerprint_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) topology: *const PJRT_TopologyDescription,
+    pub(crate) fingerprint: u64,
+}
+
+impl Args for PJRT_TopologyDescription_Fingerprint_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, fingerprint) + size_of::<u64>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Compile_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) topology: *const PJRT_TopologyDescription,
+    pub(crate) program: *const PJRT_Program,
+    pub(crate) compile_options: *const c_char,
+    pub(crate) compile_options_size: usize,
+    pub(crate) client: *mut PJRT_Client,
+    pub(crate) executable: *mut PJRT_Executable,
+}
+
+impl Args for PJRT_Compile_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, executable) + size_of::<*mut PJRT_Executable>();
 }
 
 #[repr(C)]
@@ -1866,14 +1949,14 @@ pub(crate) struct PJRT_Api {
         Option<unsafe extern "C" fn(*mut PJRT_CopyToDeviceStream_GranuleSize_Args) -> *mut PJRT_Error>,
     pub(crate) CopyToDeviceStream_CurrentBytes:
         Option<unsafe extern "C" fn(*mut PJRT_CopyToDeviceStream_CurrentBytes_Args) -> *mut PJRT_Error>,
-    pub(crate) TopologyDescription_Create: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) TopologyDescription_Destroy: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
+    pub(crate) TopologyDescription_Create: Option<unsafe extern "C" fn(*mut PJRT_TopologyDescription_Create_Args) -> *mut PJRT_Error>,
+    pub(crate) TopologyDescription_Destroy: Option<unsafe extern "C" fn(*mut PJRT_TopologyDescription_Destroy_Args) -> *mut PJRT_Error>,
     pub(crate) TopologyDescription_PlatformName: Option<unsafe extern "C" fn(*mut PJRT_TopologyDescription_PlatformName_Args) -> *mut PJRT_Error>,
     pub(crate) TopologyDescription_PlatformVersion: Option<unsafe extern "C" fn(*mut PJRT_TopologyDescription_PlatformVersion_Args) -> *mut PJRT_Error>,
     pub(crate) TopologyDescription_GetDeviceDescriptions: Option<unsafe extern "C" fn(*mut PJRT_TopologyDescription_GetDeviceDescriptions_Args) -> *mut PJRT_Error>,
-    pub(crate) TopologyDescription_Serialize: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
+    pub(crate) TopologyDescription_Serialize: Option<unsafe extern "C" fn(*mut PJRT_TopologyDescription_Serialize_Args) -> *mut PJRT_Error>,
     pub(crate) TopologyDescription_Attributes: Option<unsafe extern "C" fn(*mut PJRT_TopologyDescription_Attributes_Args) -> *mut PJRT_Error>,
-    pub(crate) Compile: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
+    pub(crate) Compile: Option<unsafe extern "C" fn(*mut PJRT_Compile_Args) -> *mut PJRT_Error>,
     pub(crate) Executable_OutputElementTypes: Option<unsafe extern "C" fn(*mut PJRT_Executable_OutputElementTypes_Args) -> *mut PJRT_Error>,
     pub(crate) Executable_OutputDimensions: Option<unsafe extern "C" fn(*mut PJRT_Executable_OutputDimensions_Args) -> *mut PJRT_Error>,
     pub(crate) Buffer_CopyToMemory: Option<unsafe extern "C" fn(*mut PJRT_Buffer_CopyToMemory_Args) -> *mut PJRT_Error>,
@@ -1899,7 +1982,7 @@ pub(crate) struct PJRT_Api {
     pub(crate) Client_DmaUnmap: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
     pub(crate) Client_CreateUninitializedBuffer: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
     pub(crate) Client_UpdateGlobalProcessInfo: Option<unsafe extern "C" fn(*mut PJRT_Client_UpdateGlobalProcessInfo_Args) -> *mut PJRT_Error>,
-    pub(crate) TopologyDescription_Deserialize: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
+    pub(crate) TopologyDescription_Deserialize: Option<unsafe extern "C" fn(*mut PJRT_TopologyDescription_Deserialize_Args) -> *mut PJRT_Error>,
     pub(crate) Client_CreateAliasBuffer: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
     pub(crate) Client_FulfillAliasBuffer: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
     pub(crate) LoadedExecutable_GetDeviceAssignment: Option<unsafe extern "C" fn(*mut PJRT_LoadedExecutable_GetDeviceAssignment_Args) -> *mut PJRT_Error>,
@@ -1918,7 +2001,7 @@ pub(crate) struct PJRT_Api {
     pub(crate) LoadedExecutable_AddressableDeviceLogicalIds: Option<unsafe extern "C" fn(*mut PJRT_LoadedExecutable_AddressableDeviceLogicalIds_Args) -> *mut PJRT_Error>,
     pub(crate) Buffer_Bitcast: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
     pub(crate) Error_ForEachPayload: Option<unsafe extern "C" fn(*mut PJRT_Error_ForEachPayload_Args) -> *mut PJRT_Error>,
-    pub(crate) TopologyDescription_Fingerprint: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
+    pub(crate) TopologyDescription_Fingerprint: Option<unsafe extern "C" fn(*mut PJRT_TopologyDescription_Fingerprint_Args) -> *mut PJRT_Error>,
     pub(crate) Executable_ParameterMemoryKinds: Option<unsafe extern "C" fn(*mut PJRT_Executable_ParameterMemoryKinds_Args) -> *mut PJRT_Error>,
     pub(crate) Device_ClearMemoryStats: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
     pub(crate) TopologyDescription_MakeCanonicalShapeForMemorySpace: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
@@ -2191,6 +2274,12 @@ pub(crate) struct PJRT_SerializedExecutable {
 
 /// Only ever behind a pointer.
 #[repr(C)]
+pub(crate) struct PJRT_SerializedTopology {
+    _opaque: [u8; 0],
+}
+
+/// Only ever behind a pointer.
+#[repr(C)]
 pub(crate) struct PJRT_TopologyDescription {
     _opaque: [u8; 0],
 }
@@ -2411,6 +2500,10 @@ pub(crate) fn layout() -> Vec<(&'static str, usize)> {
             struct_size extension_start client device_buffer_ptr dims num_dims element_type layout device
             on_delete_callback on_delete_callback_arg stream buffer memory is_mutable
         }
+        PJRT_TopologyDescription_Create_Args {
+            struct_size extension_start topology_name topology_name_size create_options num_options topology
+        }
+        PJRT_TopologyDescription_Destroy_Args { struct_size extension_start topology }
         PJRT_TopologyDescription_PlatformVersion_Args {
             struct_size extension_start topology platform_version platform_version_size
         }
@@ -2419,6 +2512,17 @@ pub(crate) fn layout() -> Vec<(&'static str, usize)> {
         }
         PJRT_TopologyDescription_GetDeviceDescriptions_Args {
             struct_size extension_start topology descriptions num_descriptions
+        }
+        PJRT_TopologyDescription_Serialize_Args {
+            struct_size extension_start topology serialized_bytes serialized_bytes_size serialized_topology
+            serialized_topology_deleter
+        }
+        PJRT_TopologyDescription_Deserialize_Args {
+            struct_size extension_start serialized_topology serialized_topology_size topology
+        }
+        PJRT_TopologyDescription_Fingerprint_Args { struct_size extension_start topology fingerprint }
+        PJRT_Compile_Args {
+            struct_size extension_start topology program compile_options compile_options_size client executable
         }
         PJRT_TopologyDescription_Attributes_Args { struct_size extension_start topology attributes num_attributes }
         PJRT_Api {

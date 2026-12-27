@@ -25,7 +25,10 @@ use rime_runtime::{Cancellation, Collective, Communicator, CommunicatorId, Index
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
 /// The PTX that every driver takes which `rime-runtime` runs on, those of CUDA 13.
-const DRIVER_PTX: (u16, u16) = (9, 0);
+pub(crate) const PLATFORM_NAME: &str = "rime_cuda";
+pub(crate) const PLATFORM_VERSION: &str = concat!("rime ", env!("CARGO_PKG_VERSION"), " on CUDA");
+
+const DRIVER_PTX: (u16, u16) = rime_pjrt::DEFAULT_DRIVER_PTX;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // Nothing here panics halfway through a change, so what a panicking thread leaves is whole.
@@ -264,11 +267,11 @@ impl Cuda {
 
 impl Backend for Cuda {
     fn name(&self) -> &str {
-        "rime_cuda"
+        PLATFORM_NAME
     }
 
     fn version(&self) -> &str {
-        concat!("rime ", env!("CARGO_PKG_VERSION"), " on CUDA")
+        PLATFORM_VERSION
     }
 
     fn target(&self) -> &Target {

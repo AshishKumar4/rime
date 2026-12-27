@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rime_xla::loops::{Loops, Phases, Sort};
 
@@ -140,6 +141,9 @@ pub(crate) fn frames(
     let (main, fixed) = (program.main().body, constants(program));
     let refused = &mut *refused;
     let (device, kernels) = (target.device.as_ref(), &target.kernels);
+    if let Some(device) = device {
+        prewarm_kernels(program, main, (device, deterministic), kernels);
+    }
     let mut writer = Writer {
         program: &mut *program,
         sent_at_start: local.speeds.sent_at_start(),
@@ -156,6 +160,86 @@ pub(crate) fn frames(
     let frame = writer.frame(main)?;
     crate::alike::check(program, &frame, inputs, local_inputs, refused);
     Ok(frame)
+}
+
+/// Pre-warms `kernels` across all reachable composite and product nodes in parallel so `Writer::frame`
+/// hits the thread-safe cache in O(1) while preserving deterministic ordering and error reporting.
+fn prewarm_kernels(
+    program: &Program,
+    main: usize,
+    (device, deterministic): (&rime_xla::wire::DeviceTarget, bool),
+    kernels: &Kernels,
+) {
+    let mut bodies = vec![main];
+    let mut seen = HashSet::from([main]);
+    let mut nodes: Vec<&Node> = Vec::new();
+    let mut next = 0;
+    while next < bodies.len() {
+        let body = bodies[next];
+        next += 1;
+        for node in &program.bodies[body].nodes {
+            match &node.op {
+                Op::Dot(_) | Op::Grouped(_) => nodes.push(node),
+                Op::Composite(Composite { name, function, .. }) => {
+                    nodes.push(node);
+                    if !name.starts_with("rime.") {
+                        let inner = program.functions[*function].body;
+                        if seen.insert(inner) {
+                            bodies.push(inner);
+                        }
+                    }
+                }
+                Op::Call { function } => {
+                    let inner = program.functions[*function].body;
+                    if seen.insert(inner) {
+                        bodies.push(inner);
+                    }
+                }
+                Op::While { condition, body } => {
+                    for inner in [*condition, *body] {
+                        if seen.insert(inner) {
+                            bodies.push(inner);
+                        }
+                    }
+                }
+                Op::Case { bodies: arms } => {
+                    for &inner in arms {
+                        if seen.insert(inner) {
+                            bodies.push(inner);
+                        }
+                    }
+                }
+                Op::Manual { body, .. } => {
+                    if seen.insert(*body) {
+                        bodies.push(*body);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(nodes.len());
+    if workers <= 1 {
+        return;
+    }
+    let cursor = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let (nodes, cursor) = (&nodes, &cursor);
+            scope.spawn(move || {
+                loop {
+                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some(&node) = nodes.get(idx) else {
+                        break;
+                    };
+                    let _ = Kernel::for_node(program, node, (device, deterministic), kernels);
+                }
+            });
+        }
+    });
 }
 
 /// The operations of `program` that nothing here computes and that a run of `frame` does: its own, those of the bodies
