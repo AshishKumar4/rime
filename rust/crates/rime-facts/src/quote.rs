@@ -10,7 +10,10 @@ use std::sync::OnceLock;
 
 use crate::bounds::{BoundsError, ResidualCalibrator};
 use crate::TargetSm;
-use crate::catalog::{TargetSpec, catalog_skus, default_sku, device_prefix_matches, pinned_facts_for};
+use crate::catalog::{
+    DEVICE_KIND_SKU_ALIASES, TargetSpec, default_sku, device_prefix_matches, pinned_facts_for,
+    skus,
+};
 use crate::gbdt::{LaunchFeatureInput, extract_residual_features};
 
 /// The calibration Rime ships.
@@ -43,30 +46,30 @@ struct SkuEntry {
 fn sku_entries() -> &'static [SkuEntry] {
     static ENTRIES: OnceLock<Vec<SkuEntry>> = OnceLock::new();
     ENTRIES.get_or_init(|| {
-        let mut out: Vec<SkuEntry> = catalog_skus()
-            .into_iter()
-            .map(|((sku, _isa), spec)| SkuEntry {
-                prefix: spec.device_kind.clone(),
-                sku,
-                generation: spec.generation,
-                canonical_device_kind: spec.device_kind,
-                aliases: spec.aliases,
+        let mut out: Vec<SkuEntry> = skus()
+            .iter()
+            .map(|((sku, _isa), target)| SkuEntry {
+                prefix: target.spec.device_kind.clone(),
+                sku: sku.clone(),
+                generation: target.spec.generation.clone(),
+                canonical_device_kind: target.spec.device_kind.clone(),
+                aliases: target.spec.aliases.clone(),
             })
             .collect();
-        out.push(SkuEntry {
-            prefix: "NVIDIA GB200".into(),
-            sku: "b200".into(),
-            generation: "sm100".into(),
-            canonical_device_kind: "NVIDIA B200".into(),
-            aliases: Vec::new(),
-        });
-        out.push(SkuEntry {
-            prefix: "NVIDIA GB300".into(),
-            sku: "b300".into(),
-            generation: "sm103".into(),
-            canonical_device_kind: "NVIDIA B300".into(),
-            aliases: Vec::new(),
-        });
+        for &(prefix, sku) in DEVICE_KIND_SKU_ALIASES {
+            let base = out
+                .iter()
+                .find(|e| e.sku == sku)
+                .unwrap_or_else(|| panic!("DEVICE_KIND_SKU_ALIASES entry ({prefix:?}, {sku:?}) missing catalog SKU"));
+            let entry = SkuEntry {
+                prefix: prefix.into(),
+                sku: base.sku.clone(),
+                generation: base.generation.clone(),
+                canonical_device_kind: base.canonical_device_kind.clone(),
+                aliases: Vec::new(),
+            };
+            out.push(entry);
+        }
         out
     })
 }
@@ -151,6 +154,7 @@ mod tests {
     /// device kind the catalog lists no SKU of its generation's.
     #[test]
     fn a_target_names_its_devices_sku() {
+        use crate::catalog::{catalog_skus, peer_link_rate};
         let gh200 = catalog_skus()
             .into_iter()
             .find_map(|((sku, _isa), spec)| (sku == "gh200").then_some(spec))
@@ -203,6 +207,7 @@ mod tests {
         assert_eq!(gb300.host_link_rate(), Some(450e9));
         assert_eq!(gb300.nvfp4_peak(), Some(13.5e15));
         assert_eq!(gb300.peer_link_rate(), Some(900e9));
+        assert_eq!(peer_link_rate("NVIDIA GB300 SXM"), Some(900e9));
 
         // Token-boundary protection on TargetSpec::part_key and peer_link_rate too.
         let a10 = catalog_skus()
