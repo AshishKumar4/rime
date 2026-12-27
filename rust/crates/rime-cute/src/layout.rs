@@ -574,30 +574,29 @@ impl FlatLayout {
     /// `end` modes exactly `distance`? Bound the last coordinate
     /// difference by the span of all remaining modes. Both signs of
     /// that difference are possible. No coordinate array is needed.
-    fn reaches(modes: &[Mode], end: usize, span: u64, distance: u64, range: Option<(u64, u64)>) -> bool {
+    fn reaches(modes: &[Mode], end: usize, span: u64, distance: u64) -> bool {
         if distance == 0 { return true; }
         if end == 0 || distance > span { return false; }
         let next = end - 1;
         let mode = modes[next];
         if next == 0 { return distance.is_multiple_of(mode.stride); }
         let rest = span - (mode.shape - 1) * mode.stride;
-        let (low, high) = match range {
-            Some(bounds) => bounds,
-            None => (
-                distance.saturating_sub(rest).div_ceil(mode.stride),
-                (distance.saturating_add(rest) / mode.stride).min(mode.shape - 1),
-            ),
-        };
+        let low = distance.saturating_sub(rest).div_ceil(mode.stride);
+        let high = (distance.saturating_add(rest) / mode.stride).min(mode.shape - 1);
+        Self::reaches_range(modes, next, rest, distance, low, high)
+    }
+
+    fn reaches_range(modes: &[Mode], next: usize, rest: u64, distance: u64, low: u64, high: u64) -> bool {
         if low > high { return false; }
-        if low != high {
+        if low < high {
             let middle = low + (high - low) / 2;
-            return Self::reaches(modes, end, span, distance, Some((low, middle)))
-                || Self::reaches(modes, end, span, distance, Some((middle + 1, high)));
+            return Self::reaches_range(modes, next, rest, distance, low, middle)
+                || Self::reaches_range(modes, next, rest, distance, middle + 1, high);
         }
-        let offset = low * mode.stride;
-        Self::reaches(modes, next, rest, distance.abs_diff(offset), None)
+        let offset = low * modes[next].stride;
+        Self::reaches(modes, next, rest, distance.abs_diff(offset))
             || (offset > 0 && offset <= rest && distance <= rest - offset
-                && Self::reaches(modes, next, rest, distance + offset, None))
+                && Self::reaches(modes, next, rest, distance + offset))
     }
 
     /// Two coordinates collide exactly when their last differing mode
@@ -637,7 +636,7 @@ impl FlatLayout {
         let mut delta = 1;
         let mut found = false;
         while delta <= last && !found {
-            found = Self::reaches(modes, at, span, delta * mode.stride, None);
+            found = Self::reaches(modes, at, span, delta * mode.stride);
             delta += 1;
         }
         found

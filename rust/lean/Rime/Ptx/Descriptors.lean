@@ -49,15 +49,14 @@ private theorem tma_mask (bits : Std.U8) (x : Std.U64)
   step as ⟨mask, hm⟩
   step as ⟨shift, hs⟩
   step as ⟨line, hl⟩
-  step as ⟨high, hh⟩
   step as ⟨delta, hd⟩
-  have hhigh : high.val = (x.val >>> 7) &&& (2 ^ bits.val - 1) := by
-    rw [hh, UScalar.val_and, hl, hs, hm, hpv]
+  have hhigh : (line &&& mask).val = (x.val >>> 7) &&& (2 ^ bits.val - 1) := by
+    rw [UScalar.val_and, hl, hs, hm, hpv]
     rfl
-  have fit : high.val ≤ 7 := by rw [hhigh]; exact le_trans Nat.and_le_right (by omega)
+  have fit : (line &&& mask).val ≤ 7 := by rw [hhigh]; exact le_trans Nat.and_le_right (by omega)
   show (x ^^^ delta).val = _
   rw [UScalar.val_xor, hd, U64.size_def, U64.numBits_def, UScalarTy.U64_numBits_eq]
-  have bounded : high.val <<< 4 < 2 ^ 64 := by rw [Nat.shiftLeft_eq]; omega
+  have bounded : (line &&& mask).val <<< 4 < 2 ^ 64 := by rw [Nat.shiftLeft_eq]; omega
   rw [Nat.mod_eq_of_lt bounded, hhigh]
 
 /-- The four hardware mode addresses agree with the TMA store and
