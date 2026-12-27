@@ -200,9 +200,6 @@ impl Meshes {
     /// The groups of devices that differ only along some axes of a mesh, those along the last of the axes next to each
     /// other: what StableHLO's `replica_group_mesh_axes` with these fields stands for.
     pub(crate) fn groups(&self, module: &Module, fields: &[(String, AttrId)]) -> Result<Vec<Vec<u32>>, Error> {
-        let field = |fields: &[(String, AttrId)], wanted: &str| {
-            fields.iter().find(|(name, _)| name == wanted).map(|(_, attr)| *attr)
-        };
         let (Some(of), Some(axes)) = (field(fields, "mesh"), field(fields, "axes")) else {
             return unfit("group of devices");
         };
@@ -210,28 +207,7 @@ impl Meshes {
         let Attr::Array(axes) = &module.attrs[axes] else {
             return unfit("group of devices");
         };
-        let axis = |axis: &AttrId| {
-            let Attr::Dict(fields) = &module.attrs[*axis] else {
-                return unfit("mesh axis");
-            };
-            let Some(Attr::String(name)) = field(fields, "name").map(|name| &module.attrs[name]) else {
-                return unfit("mesh axis");
-            };
-            let part = field(fields, "sub_axis_info").map(|part| &module.attrs[part]);
-            let part = match part {
-                None | Some(Attr::Unit) => None,
-                Some(Attr::Dict(part)) => {
-                    let number = |name: &str| match field(part, name).map(|attr| &module.attrs[attr]) {
-                        Some(Attr::Integer { value, .. }) => Some(*value),
-                        _ => None,
-                    };
-                    Some(number("pre_size").zip(number("size")).map_or_else(|| unfit("mesh axis"), Ok)?)
-                }
-                Some(_) => return unfit("mesh axis"),
-            };
-            mesh.axis(name, part)
-        };
-        let along: Vec<Axis> = axes.iter().map(axis).collect::<Result<_, _>>()?;
+        let along = mesh.axes(module, axes)?;
         // Refine the mesh along the sub-axis boundaries before projecting.
         let Some(mut grid) = Grid::new(self.devices, std::iter::empty(), along.iter().copied()) else {
             return unfit("mesh group");
@@ -281,6 +257,10 @@ pub(crate) fn moved(axes: &[Axis], (from, to): (&[u32], &[u32]), devices: u32) -
 
 pub(crate) fn device(order: &[u32], number: u64) -> u32 {
     order.get(number as usize).copied().unwrap_or(number as u32)
+}
+
+fn field(fields: &[(String, AttrId)], wanted: &str) -> Option<AttrId> {
+    fields.iter().find(|(name, _)| name == wanted).map(|(_, attr)| *attr)
 }
 
 impl Mesh {
@@ -333,14 +313,32 @@ impl Mesh {
     fn axes(&self, module: &Module, attrs: &[AttrId]) -> Result<Vec<Axis>, Error> {
         let mut axes = Vec::with_capacity(attrs.len());
         for attr in attrs {
-            let axis = match &module.attrs[*attr] {
-                Attr::Axis { name, sub: None } | Attr::String(name) => self.axis(name, None)?,
-                Attr::Axis { name, sub: Some(sub) } => match module.attrs[*sub] {
-                    Attr::SubAxis { pre_size, size } => self.axis(name, Some((pre_size, size)))?,
-                    _ => return unfit("mesh axis"),
-                },
+            // Shardy stores the reference directly. A StableHLO
+            // replica group wraps the same sub-axis in an AxisRef.
+            let (name, sub) = match &module.attrs[*attr] {
+                Attr::String(name) => (name, None),
+                Attr::Axis { name, sub } => (name, *sub),
+                Attr::Dict(fields) => {
+                    let Some(Attr::String(name)) = field(fields, "name").map(|id| &module.attrs[id]) else {
+                        return unfit("mesh axis");
+                    };
+                    (name, field(fields, "sub_axis_info"))
+                }
                 _ => return unfit("mesh axis"),
             };
+            let part = match sub.map(|id| &module.attrs[id]) {
+                None | Some(Attr::Unit) => None,
+                Some(Attr::SubAxis { pre_size, size }) => Some((*pre_size, *size)),
+                Some(Attr::Dict(fields)) => {
+                    let number = |key| match field(fields, key).map(|id| &module.attrs[id]) {
+                        Some(Attr::Integer { value, .. }) => Ok(*value),
+                        _ => unfit("mesh sub-axis"),
+                    };
+                    Some((number("pre_size")?, number("size")?))
+                }
+                _ => return unfit("mesh sub-axis"),
+            };
+            let axis = self.axis(name, part)?;
             axes.extend(Some(axis).filter(|axis| axis.size > 1));
         }
         Ok(axes)
