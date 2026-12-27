@@ -1937,7 +1937,7 @@ mod tests {
             let kern = emit_grouped_tgmm_ptx_called(spec, facts, hooks).unwrap();
             assert_eq!(kern.formal_abi.tma_expectations.len(), 1, "{target_sm:?} hook_a={hook_a}");
             assert_eq!(
-                kern.formal_abi.tma_expectations[0].arg_index,
+                kern.formal_abi.tma_expectations[0].param_index,
                 if hook_a { 1 } else { 0 },
                 "{target_sm:?} hook_a={hook_a}"
             );
