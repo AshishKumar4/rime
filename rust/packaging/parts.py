@@ -7,7 +7,7 @@ crates behind them as `Cargo.lock` pins them; `rust-toolchain.toml`; and the wor
 Where a name's file cannot be told, every `rime-py` file is its. `librime_xla.so`, where a wheel has it, has the digest
 of its crate's by the same rules.
 
-The workspace's own version is left out of the manifests, locks and MODULE.bazel that state it, so that a release's
+The workspace's own version is left out of the manifests and locks that state it, so that a release's
 bump alone moves no digest, but for a crate that reads its version (`CARGO_PKG_VERSION`) and the names of a `rime-py` file that does. A constant that `rime-py`'s
 build script makes of the sources (`cargo:rustc-env`), as `RIME_SOURCE_DIGEST`, rests on all of them as they are.
 """
@@ -85,11 +85,11 @@ class _Sources:
         self.built = set(re.findall(r"cargo:rustc-env=(\w+)=", build.read_text(encoding="utf-8"))) if build.exists() else set()
 
     def _text(self, path: Path) -> bytes:
-        """A file's bytes, but where a release's bump writes the workspace's version, in a manifest's, a lock's
-        workspace crates' or MODULE.bazel's version field, a placeholder."""
+        """A file's bytes, but where a release's bump writes the workspace's version, in a manifest's or a lock's
+        workspace crates' version field, a placeholder."""
         data = path.read_bytes()
         quoted = re.escape(self.version)
-        if path.name in ("Cargo.toml", "MODULE.bazel"):
+        if path.name == "Cargo.toml":
             data = re.sub(rf'(\bversion\s*=\s*)"{quoted}"'.encode(), rb'\1"@version@"', data)
         elif path.name == "Cargo.lock":
             members = "|".join(re.escape(member) for member in sorted(self.members))
