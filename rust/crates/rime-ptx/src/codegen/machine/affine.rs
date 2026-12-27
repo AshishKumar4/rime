@@ -693,6 +693,80 @@ fn reject_reachable_scratch_accesses(
 /// Computes static provenance: which registers may ever hold a pointer derived from any scratch
 /// buffer parameter (conservatively propagating through shared/global stores if any scratch
 /// pointer is ever stored to memory).
+/// Per-register bitmask of buffer indices (`0..64`) whose base address can statically reach each
+/// register through 64-bit pointer arithmetic, copies, selects, or memory round-trips. Returns
+/// an empty vec when `launch.buffers.len() > 64` (callers treat `0` as "may point to any buffer").
+pub(super) fn compute_reg_buffers(program: &Program<'_>, launch: &Launch) -> Vec<u64> {
+    if launch.buffers.len() > u64::BITS as usize {
+        return Vec::new();
+    }
+    let mut reg_bufs = vec![0u64; program.n_regs];
+    for &(reg, ref constant) in &program.constants {
+        if let Constant::Symbol(name) = constant
+            && let Some((_, ParamValue::Buffer { buffer: b, .. })) =
+                launch.params.iter().find(|(p, _)| p == name)
+        {
+            reg_bufs[reg as usize] |= 1u64 << *b;
+        }
+    }
+    let mut mem_tainted = 0u64;
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for op in &program.ops {
+            let taint = match &op.inst {
+                PtxInst::Load { space: Space::Param, addr, .. } => {
+                    reg_bufs[reg_of(&addr.base) as usize]
+                }
+                PtxInst::Load { space: Space::Shared | Space::Global, ty, .. }
+                    if ty.bytes() == 8 =>
+                {
+                    mem_tainted
+                }
+                PtxInst::Store { space: Space::Shared | Space::Global, ty, src, .. }
+                    if ty.bytes() == 8 =>
+                {
+                    let added = src.iter().fold(0u64, |m, s| m | reg_bufs[reg_of(s) as usize]);
+                    if added & !mem_tainted != 0 {
+                        mem_tainted |= added;
+                        grew = true;
+                    }
+                    0
+                }
+                PtxInst::AtomGlobalCas { ty, new: src, .. } if ty.bytes() == 8 => {
+                    let added = reg_bufs[reg_of(src) as usize];
+                    if added & !mem_tainted != 0 {
+                        mem_tainted |= added;
+                        grew = true;
+                    }
+                    mem_tainted
+                }
+                PtxInst::Scalar { op: ScalarOp::SelpB64, .. } => {
+                    op.srcs[..2].iter().fold(0u64, |m, &r| m | reg_bufs[r as usize])
+                }
+                PtxInst::Scalar { op: sop, .. } if sop.result_bits() == 64 => {
+                    op.srcs.iter().fold(0u64, |m, &r| m | reg_bufs[r as usize])
+                }
+                PtxInst::Unpack { src, .. } => reg_bufs[*src as usize],
+                PtxInst::Pack { srcs, .. } => {
+                    srcs.iter().fold(0u64, |m, &r| m | reg_bufs[r as usize])
+                }
+                _ => 0,
+            };
+            if taint != 0 {
+                for &def in &op.defs {
+                    let slot = &mut reg_bufs[def as usize];
+                    if taint & !*slot != 0 {
+                        *slot |= taint;
+                        grew = true;
+                    }
+                }
+            }
+        }
+    }
+    reg_bufs
+}
+
 pub(super) fn compute_may_point_to_scratch(
     program: &Program<'_>,
     launch: &Launch,

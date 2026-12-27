@@ -164,12 +164,12 @@ mod tests {
 
     #[test]
     fn get_or_try_build_shares_success_and_does_not_cache_non_clone_errors() {
+        #[derive(Debug)]
         struct NonCloneErr(&'static str);
         let cache: Cache<u32, Arc<u32>, ()> = Cache::default();
         let err = cache
             .get_or_try_build(1, || Err(NonCloneErr("transient")))
-            .err()
-            .expect("first call fails");
+            .expect_err("first call fails");
         assert_eq!(err.0, "transient");
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let a = cache
@@ -177,14 +177,12 @@ mod tests {
                 calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Ok(Arc::new(42))
             })
-            .ok()
             .expect("second call succeeds");
         let b = cache
             .get_or_try_build(1, || -> Result<Arc<u32>, NonCloneErr> {
                 calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Ok(Arc::new(99))
             })
-            .ok()
             .expect("third call hits cache");
         assert!(Arc::ptr_eq(&a, &b));
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);

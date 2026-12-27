@@ -293,8 +293,13 @@ mod tests {
         })
         .expect("rmsnorm reduction");
 
+        let b300_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).expect("sm_103a facts");
         for kernel in [&gemm, &red] {
             let static_s = static_buffer_starts(&kernel.module.kernels[0], &kernel.formal_abi).expect("static starts");
+            let audited_s = audit_protocol(&kernel.module.kernels[0], &kernel.formal_abi, b300_facts, kernel.turns)
+                .expect("audit_protocol")
+                .starts;
+            assert_eq!(static_s, audited_s);
             assert_eq!(static_s, kernel.formal_abi.starts);
             kernel.formal_abi.validate_self().expect("static starts valid in ABI");
         }

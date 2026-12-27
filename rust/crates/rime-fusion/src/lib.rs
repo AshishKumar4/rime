@@ -2410,7 +2410,7 @@ mod tests {
         let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::F32, [4])]);
         let (n1, v1) = g.push_node(Op::Unary(UnaryOp::Neg), vec![x[0]], vec![Shape::new(Dtype::F32, [4])]);
         let (n2, v2) = g.push_node(Op::Unary(UnaryOp::Exp), vec![x[0]], vec![Shape::new(Dtype::F32, [4])]);
-        let (n3, v3) = g.push_node(Op::Unary(UnaryOp::Silu), vec![v1[0]], vec![Shape::new(Dtype::F32, [4])]);
+        let (_n3, v3) = g.push_node(Op::Unary(UnaryOp::Silu), vec![v1[0]], vec![Shape::new(Dtype::F32, [4])]);
         let (n4, v4) = g.push_node(Op::Binary(BinaryOp::Add), vec![v2[0], v3[0]], vec![Shape::new(Dtype::F32, [4])]);
         g.outputs = vec![v4[0]];
         let index = GraphIndex::build(&g);

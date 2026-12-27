@@ -922,10 +922,17 @@ impl<'a> Program<'a> {
                 symbols[*reg as usize] = nths.fold(0, |bits, (nth, _)| bits | (1 << nth));
             }
         }
-        // What goes some way from an address: a sum or difference with it, a copy, and a product added to it.
+        // What goes some way from an address: a sum or difference with it, a copy, a select between addresses, and a
+        // product added to it.
         let goes_on = |op: &Op| {
-            use ScalarOp::{AddU64, CvtaGlobalU64, MadLoU64, MovU64, SubU64};
-            matches!(op.inst, PtxInst::Scalar { op: AddU64 | SubU64 | MovU64 | CvtaGlobalU64 | MadLoU64, .. })
+            use ScalarOp::{AddU64, CvtaGlobalU64, MadLoU64, MovB64, MovU64, SelpB64, SubU64};
+            matches!(
+                op.inst,
+                PtxInst::Scalar {
+                    op: AddU64 | SubU64 | MovU64 | MovB64 | CvtaGlobalU64 | MadLoU64 | SelpB64,
+                    ..
+                }
+            )
         };
         let named = |op: &Op| match &op.inst {
             PtxInst::Load { space: Space::Param, addr, .. } => symbols[reg_of(&addr.base) as usize],
@@ -951,7 +958,12 @@ impl<'a> Program<'a> {
         while let Some(pc) = next.pop() {
             let op = &self.ops[pc];
             let mut held = begins[pc].clone();
-            let carried = named(op) | if goes_on(op) { of(&held, &op.srcs) } else { 0 };
+            let carried = named(op)
+                | match &op.inst {
+                    PtxInst::Scalar { op: ScalarOp::SelpB64, .. } => of(&held, &op.srcs[..2]),
+                    _ if goes_on(op) => of(&held, &op.srcs),
+                    _ => 0,
+                };
             for def in op.defs.iter().map(|def| place[*def as usize]).filter(|at| *at != usize::MAX) {
                 // A guarded statement may leave what was there.
                 held[def] = carried | if op.guard.is_some() { held[def] } else { 0 };
@@ -975,6 +987,7 @@ impl<'a> Program<'a> {
         for ((op, held), _) in self.ops.iter().zip(&begins).zip(&reached).filter(|(_, reached)| **reached) {
             looks |= match &op.inst {
                 PtxInst::Scalar { op: ScalarOp::MadLoU64, .. } => of(held, &op.srcs[..2]),
+                PtxInst::Scalar { op: ScalarOp::SelpB64, .. } => of(held, &op.srcs[2..]),
                 _ if goes_on(op) => 0,
                 _ => of(held, &op.srcs) | of(held, &op.decides),
             };
@@ -2439,6 +2452,10 @@ pub(crate) struct Machine<'a> {
     scratch_adds: Vec<Option<Spans>>,
     /// Registers that may statically carry a pointer derived from any scratch buffer parameter.
     may_scratch: Vec<bool>,
+    /// Per register, bitmask of buffer indices (`0..64`) whose base address may flow into it
+    /// (empty when `launch.buffers.len() > 64`), used to scope alignment requirements for
+    /// data-dependent global addresses instead of over-tainting unrelated buffers.
+    reg_buffers: Vec<u64>,
     /// The statement being executed.
     pc: u32,
     /// Tensor data, where a run is for its numbers too.
@@ -2526,6 +2543,7 @@ impl<'a> Machine<'a> {
         } else {
             affine::compute_may_point_to_scratch(program, launch, &scratch_set)
         };
+        let reg_buffers = affine::compute_reg_buffers(program, launch);
         // What it holds is of another leader, with other followers.
         coverage.moved.fill(None);
         let mut machine = Machine {
@@ -2554,6 +2572,7 @@ impl<'a> Machine<'a> {
             scratch_reads,
             scratch_adds,
             may_scratch,
+            reg_buffers,
             pc: 0,
             numbers,
             tally,
@@ -5869,12 +5888,17 @@ impl<'a> Machine<'a> {
     }
 
     /// Checks that a lane that moves `bytes` at once does so at a multiple of them, or in a buffer that does not start at
-    /// one. An address that is not known is taken to be where any of the buffers starts.
-    fn check_global_aligned(&mut self, at: Val, bytes: u32) -> Step<()> {
+    /// one. An address that is not known is attributed to the buffers `base_reg` may statically point to (or all buffers
+    /// if its static provenance is empty).
+    fn check_global_aligned(&mut self, base_reg: u32, at: Val, bytes: u32) -> Step<()> {
         let launch = self.launch;
         let fits = |buffer: &Buffer| buffer.first.is_multiple_of(bytes.into());
         if !at.is_known() {
+            let mask = self.reg_buffers.get(base_reg as usize).copied().unwrap_or(0);
             for (i, buffer) in launch.buffers.iter().enumerate() {
+                if mask != 0 && (i >= u64::BITS as usize || (mask >> i) & 1 == 0) {
+                    continue;
+                }
                 self.note_move(i, bytes);
                 if !fits(buffer) || !self.followers.runs().all(|run| fits(&run.launch.buffers[i])) {
                     self.coverage.note_need(i, bytes);
@@ -5960,7 +5984,7 @@ impl<'a> Machine<'a> {
             ));
         }
         if align > 0 {
-            self.check_global_aligned(at, align)?;
+            self.check_global_aligned(base_reg, at, align)?;
         }
         let place = self.global_place(at, bytes)?;
         if let Some((buffer, offset)) = place {
@@ -6190,7 +6214,7 @@ impl<'a> Machine<'a> {
                 tally.global(at.bits, total.into(), how);
             }
             if adds {
-                self.check_global_aligned(at, total)?;
+                self.check_global_aligned(base_reg, at, total)?;
                 for (i, value) in src.iter().enumerate() {
                     self.check_written(self.operand(place, value))?;
                     let elem = Val { bits: at.bits.wrapping_add(u64::from(bytes) * i as u64), ..at };
@@ -6372,7 +6396,7 @@ impl<'a> Machine<'a> {
                     if self.may_scratch.get(src_base_reg as usize) == Some(&true) {
                         self.check_global_access(src_base_reg, from, cp_bytes, cp_bytes, false, false)?;
                     } else {
-                        self.check_global_aligned(from, cp_bytes)?;
+                        self.check_global_aligned(src_base_reg, from, cp_bytes)?;
                     }
                 }
             }
