@@ -1758,10 +1758,16 @@ impl Audit<'_> {
         audit_dump::runs(&runs)?;
         let failed = Queue::run(program, &runs, before, coverage);
         // Launches are judged in their order, whichever ended first.
-        let mut proven_abi_wide_red: BTreeMap<
-            ([bool; 3], [u64; 3], [u32; 3], [u32; 3], [u32; 3], Vec<(u8, u64, u64)>, Vec<(usize, usize, bool, bool, bool)>),
-            Vec<(usize, u32)>,
-        > = BTreeMap::new();
+        type AbiWideRedKey = (
+            [bool; 3],
+            [u64; 3],
+            [u32; 3],
+            [u32; 3],
+            [u32; 3],
+            Vec<(u8, u64, u64)>,
+            Vec<(usize, usize, bool, bool, bool)>,
+        );
+        let mut proven_abi_wide_red: BTreeMap<AbiWideRedKey, Vec<(usize, u32)>> = BTreeMap::new();
         for (index, plan) in planned.iter().enumerate() {
             let describe = |why: String| format!("{}: {why}", plan.about);
             if let Some((_, why)) = failed.as_ref().filter(|(run, _)| runs[*run].index == index) {
@@ -3043,8 +3049,7 @@ mod tests {
                         matches!(i, PtxInst::MbarTryWait { scope: crate::codegen::inst::Scope::Cta, .. })
                     })
                     .into_iter()
-                    .filter(|&i| i < first_mma)
-                    .next_back()
+                    .rfind(|&i| i < first_mma)
                     .expect("expected local CTA full-stage wait before first tcgen05.mma");
                     let peer_full = all(s, |i| {
                         matches!(i, PtxInst::MbarTryWait { scope: crate::codegen::inst::Scope::Cluster, .. })
