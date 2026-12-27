@@ -519,8 +519,8 @@ impl AttentionCodegenSpec {
         matches!(self.direction, AttentionDirection::Forward) && self.surface.batch_on_x
     }
 
-    /// Whether the forward's output takes the queries' type: a cache's whole call, as decoding takes it,
-    /// or a prefill forward whose caller requested narrow output (`AttentionSurface::narrow_output`).
+    /// Whether the output (or output-form delta's `O` input) takes the queries' type: a cache's whole call,
+    /// as decoding takes it, or a prefill forward / output-form delta with `AttentionSurface::narrow_output`.
     pub(super) fn narrow_output(&self) -> bool {
         self.surface.narrow_output || self.surface.cache.is_some_and(|cache| !cache.partials)
     }
@@ -814,7 +814,9 @@ pub fn plan_attention_with_facts(
                 || !forward)
         || surface.cache.is_some() && (!forward || spec.uses_cta_group_2 || spec.cluster_ctas > 1)
         || surface.batch_on_x && (!forward || surface.cache.is_none())
-        || surface.narrow_output && (!forward || spec.writes_partials() || !matches!(spec.dtype, MmaDType::Bf16 | MmaDType::F16))
+        || surface.narrow_output
+            && (!(forward && !spec.writes_partials() || surface.delta && !surface.delta_products)
+                || !matches!(spec.dtype, MmaDType::Bf16 | MmaDType::F16))
         || spec.kv_splits == 0
         || spec.kv_splits > 1 && !spec.writes_partials()
         || spec.writes_partials() && (surface.fill || surface.starts_with_state())
@@ -1269,7 +1271,8 @@ fn build_attention_formal_abi(
         // `D`; an output-form delta call passes `O` there, and a products-form one nothing. A delta call passes the other
         // terms where `dQ`'s zeros lie, into which `D` adds up.
         if !spec.delta_walks() {
-            args.push(if surface.delta { out_rows(f32_mask, spec.value_dim) } else { stats });
+            let o_mask = if surface.narrow_output { in_mask } else { f32_mask };
+            args.push(if surface.delta { out_rows(o_mask, spec.value_dim) } else { stats });
         }
         // `dQ` (a delta call's `D`), added up into an operand of zeros by a walk of the queries of one pass; a walk of the
         // keys writes every element of it, which no other CTA adds into, and a walk of the queries of two passes leaves it
@@ -3385,6 +3388,7 @@ fn can_fast_empty_fwd(spec: &AttentionCodegenSpec, pair: bool) -> bool {
         spec.dtype.checked_tile_bytes(1).unwrap_or(2)
     };
     !pair
+        && spec.cluster_ctas == 1
         && !spec.uses_pdl
         && spec.value_parts() == 1
         && !spec.surface.fill
@@ -11688,6 +11692,31 @@ mod tests {
             };
             let emitted = emit_attention_ptx(&narrow).unwrap_or_else(|e| panic!("narrow {sm:?}: {e}"));
             assert_eq!(emitted.formal_abi.ret_specs[0].dtype_mask, 1u16 << (crate::codegen::tma::BufferDType::Bf16 as u16));
+
+            for accurate in [false, true] {
+                let narrow_delta = AttentionCodegenSpec {
+                    symbol: format!("rime_test_narrow_delta_{sm:?}_{accurate}"),
+                    direction: AttentionDirection::BackwardDkvDq,
+                    stages: 1,
+                    surface: AttentionSurface {
+                        layout: AttentionLayout::Bshd,
+                        heads: 32,
+                        delta: true,
+                        dq_only: true,
+                        accurate,
+                        narrow_output: true,
+                        ..AttentionSurface::default()
+                    },
+                    ..narrow.clone()
+                };
+                let emitted_d = emit_attention_ptx(&narrow_delta)
+                    .unwrap_or_else(|e| panic!("narrow delta {sm:?} accurate={accurate}: {e}"));
+                // Operands: Q(0), K(1), V(2), dO(3), LSE(4), tail(5), O(6), D_init(7).
+                assert_eq!(
+                    emitted_d.formal_abi.arg_specs[6].dtype_mask,
+                    1u16 << (crate::codegen::tma::BufferDType::Bf16 as u16)
+                );
+            }
 
             let mixed = AttentionCodegenSpec {
                 symbol: format!("rime_test_serving_mixed_{sm:?}"),

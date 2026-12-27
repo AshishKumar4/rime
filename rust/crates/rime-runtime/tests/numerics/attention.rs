@@ -3339,6 +3339,51 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
             }
         }
         assert_near("narrow_output BF16 prefill out", &values(&mut stream, &out), &want_o, 2e-2);
+
+        // Output-form delta consuming BF16 `out` directly (both fast vector and accurate tensor-core paths).
+        let do_h: Vec<f32> = (0..b * s * hq * d).map(|i| (((i * 23 + 11) % 15) as f32 - 7.0) * 0.06).collect();
+        let d_init_h: Vec<f32> = (0..b * hq * s).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect();
+        let d_out = upload(&gpu, &mut stream, &sizes(&[b, s, hq, d]), &do_h);
+        let mut want_d = vec![0.0f64; b * hq * s];
+        let got_o = values(&mut stream, &out);
+        for t in 0..s {
+            for h in 0..hq {
+                let mut sum = f64::from(d_init_h[h * s + t]);
+                for c in 0..d {
+                    sum += bf16(f64::from(do_h[(t * hq + h) * d + c])) * got_o[(t * hq + h) * d + c];
+                }
+                want_d[h * s + t] = sum;
+            }
+        }
+        for accurate in [false, true] {
+            let delta_spec = AttentionCodegenSpec {
+                symbol: format!("rime_test_narrow_delta_{accurate}"),
+                direction: AttentionDirection::BackwardDkvDq,
+                stages: 1,
+                surface: AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: hq as u32,
+                    delta: true,
+                    dq_only: true,
+                    accurate,
+                    narrow_output: true,
+                    ..AttentionSurface::default()
+                },
+                ..spec.clone()
+            };
+            let delta_emitted = emit_attention_ptx(&delta_spec).unwrap();
+            let delta_kernel = load(&gpu, &delta_emitted);
+            let d_buf = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[b, hq, s]), &d_init_h).unwrap();
+            stream
+                .run(delta_kernel.launch(&[&q, &k, &v, &d_out, &lse, &tail, &out, &d_buf], &[&d_buf], &[scale]).unwrap())
+                .unwrap();
+            assert_near(
+                &format!("narrow_output BF16 delta accurate={accurate}"),
+                &values(&mut stream, &d_buf),
+                &want_d,
+                1e-2,
+            );
+        }
     }
 }
 

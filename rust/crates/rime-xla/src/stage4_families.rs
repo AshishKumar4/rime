@@ -1431,8 +1431,12 @@ impl Stage4FamilyPlan {
                 out.push(TAG_ATTENTION);
                 out.push(match direction {
                     AttentionDirection::Forward => if surface.narrow_output { 5 } else { 0 },
-                    // A delta call's form after the backward's: 2 of `O`, 3 of the walk's products.
-                    AttentionDirection::BackwardDkvDq => 1 + u8::from(surface.delta) + u8::from(surface.delta_products),
+                    // A delta call's form after the backward's: 2 of f32 `O`, 3 of the walk's products, 6 of narrow `O`.
+                    AttentionDirection::BackwardDkvDq => if surface.delta && !surface.delta_products && surface.narrow_output {
+                        6
+                    } else {
+                        1 + u8::from(surface.delta) + u8::from(surface.delta_products)
+                    },
                     AttentionDirection::BackwardDq => 4,
                 });
                 out.push(dtype.wire_tag());
@@ -1543,12 +1547,13 @@ impl Stage4FamilyPlan {
                     3 => (AttentionDirection::BackwardDkvDq, true, true, false),
                     4 => (AttentionDirection::BackwardDq, false, false, false),
                     5 => (AttentionDirection::Forward, false, false, true),
+                    6 => (AttentionDirection::BackwardDkvDq, true, false, true),
                     v => return Err(XlaError::Wire(format!("unknown AttentionDirection {v}"))),
                 };
                 let dtype: MmaDType = cur.read_wire()?;
                 if narrow_output && !matches!(dtype, MmaDType::Bf16 | MmaDType::F16) {
                     return Err(XlaError::Wire(
-                        "Attention narrow_output is only valid for BF16/F16 forward plans".into(),
+                        "Attention narrow_output is only valid for BF16/F16 forward or output-delta plans".into(),
                     ));
                 }
                 let mask_tag = cur.read_u8()?;
@@ -1607,7 +1612,7 @@ impl Stage4FamilyPlan {
                 }
                 if narrow_output && surface.cache.is_some() {
                     return Err(XlaError::Wire(
-                        "Attention narrow_output is only valid on non-cache prefill forward plans".into(),
+                        "Attention narrow_output is only valid on non-cache prefill forward or output-delta plans".into(),
                     ));
                 }
                 surface.narrow_output = narrow_output;
@@ -1873,7 +1878,12 @@ fn build_family_plan(
             let split_grads = direction == AttentionDirection::BackwardDkvDq
                 && passes_take(dtype)
                 && req.operands.get(grads_at).is_some_and(|t| t.dtype == Dtype::F32);
-            let surface = AttentionSurface { heads, key_id_heads, bias, gate, query_prologue, rope_pullback, split_grads, ..surface };
+            let narrow_output = narrow_output
+                || (delta
+                    && !delta_products
+                    && matches!(q_wire_dtype, Some(Dtype::Bf16 | Dtype::F16))
+                    && req.operands.get(grads_at + 3).is_some_and(|t| Some(t.dtype) == q_wire_dtype));
+            let surface = AttentionSurface { heads, key_id_heads, bias, gate, query_prologue, rope_pullback, split_grads, narrow_output, ..surface };
             // A fill walks every key, whatever the static mask hides.
             let walk_mask = if surface.fill { AttentionMask::Full } else { mask };
             let fill_bits = fill.map(f32::to_bits);
@@ -2023,6 +2033,7 @@ fn build_family_plan(
                                 has_dropout: pass_surface.dropout.is_some(),
                                 split_products: pass_surface.highest && dtype == MmaDType::Tf32,
                                 gqa_splits: 1,
+                                narrow_output: pass_surface.narrow_output || pass_surface.cache.is_some_and(|c| !c.partials),
                             };
                             return cheapest_attention_request_with_surface_admit(
                                 pass_req,
@@ -2045,6 +2056,7 @@ fn build_family_plan(
                                 has_dropout: cand_surface.dropout.is_some(),
                                 split_products: cand_surface.highest && dtype == MmaDType::Tf32,
                                 gqa_splits: s,
+                                narrow_output: cand_surface.narrow_output || cand_surface.cache.is_some_and(|c| !c.partials),
                             };
                             match cheapest_attention_request_with_surface_admit(
                                 pass_req,
@@ -2212,6 +2224,7 @@ fn build_family_plan(
                                     has_dropout: surface.dropout.is_some(),
                                     split_products: surface.highest && dtype == MmaDType::Tf32,
                                     gqa_splits: 1,
+                                    narrow_output: surface.narrow_output || surface.cache.is_some_and(|c| !c.partials),
                                 };
                                 let quote_secs = |label: &str, r: &AttentionPlanRequest, p: &AttentionLaunchPlan, splits: u32| -> Result<f64, String> {
                                     match attention_plan_seconds_with_surface(
@@ -6241,5 +6254,65 @@ mod tests {
         })
         .expect("narrow BF16 prefill forward must compile cleanly");
         assert_eq!(compiled_narrow.launches.len(), 1);
+
+        // Output-form `rime.attention(direction="delta")` auto-detects narrow BF16 `O`, round-trips wire tag 6,
+        // and compiles cleanly for both default vector delta and accurate tensor-core delta.
+        for accurate in [false, true] {
+            let delta_req = RegionPlanRequest {
+                composite_name: COMPOSITE_ATTENTION.into(),
+                composite_version: 1,
+                target: b200,
+                operands: vec![
+                    tensor(Dtype::Bf16, &[2, 256, 8, 128], false),
+                    tensor(Dtype::Bf16, &[2, 256, 2, 128], false),
+                    tensor(Dtype::Bf16, &[2, 256, 2, 128], false),
+                    tensor(Dtype::Bf16, &[2, 256, 8, 128], false),
+                    tensor(Dtype::F32, &[2, 8, 256], false),
+                    tensor(Dtype::F32, &[2, 8, 256], false),
+                    tensor(Dtype::Bf16, &[2, 256, 8, 128], false),
+                    tensor(Dtype::F32, &[2, 8, 256], false),
+                ],
+                results: vec![tensor(Dtype::F32, &[2, 8, 256], false)],
+                attrs: vec![
+                    ("direction".into(), AttrValue::Str("delta".into())),
+                    ("layout".into(), AttrValue::Str("bshd".into())),
+                    ("heads".into(), AttrValue::I64(8)),
+                    ("mask".into(), AttrValue::Str("causal".into())),
+                    ("scale".into(), AttrValue::F64(1.0 / 128.0_f64.sqrt())),
+                    ("accurate".into(), AttrValue::Bool(accurate)),
+                ],
+                has_inplace_accumulator: false,
+            };
+            let delta_plan = match plan_region(&delta_req).expect("narrow delta plan") {
+                PlanOutcome::Accepted(p) => p,
+                PlanOutcome::Declined(reason) => panic!("narrow BF16 delta accurate={accurate} declined: {reason}"),
+            };
+            let Stage4FamilyPlan::Attention { surface: delta_surf, .. } =
+                Stage4FamilyPlan::decode(&delta_plan.backend_config).unwrap()
+            else {
+                panic!("expected Attention plan");
+            };
+            assert!(delta_surf.delta && !delta_surf.delta_products && delta_surf.narrow_output);
+            let compiled_delta = compile_kernel(&CompileKernelRequest {
+                backend_config: delta_plan.backend_config,
+                target: b200,
+                operands: vec![
+                    tensor(Dtype::Bf16, &[2, 256, 8, 128], true),
+                    tensor(Dtype::Bf16, &[2, 256, 2, 128], true),
+                    tensor(Dtype::Bf16, &[2, 256, 2, 128], true),
+                    tensor(Dtype::Bf16, &[2, 256, 8, 128], true),
+                    tensor(Dtype::F32, &[2, 8, 256], true),
+                    tensor(Dtype::F32, &[2, 8, 256], true),
+                    tensor(Dtype::Bf16, &[2, 256, 8, 128], true),
+                    tensor(Dtype::F32, &[2, 8, 256], true),
+                ],
+                results: vec![tensor(Dtype::F32, &[2, 8, 256], true)],
+                output_aliases: delta_plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("narrow BF16 delta must compile cleanly");
+            assert_eq!(compiled_delta.launches.len(), 1);
+        }
     }
 }

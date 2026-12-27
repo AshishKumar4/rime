@@ -9846,8 +9846,10 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
     let (bq, dv) = (spec.block_q, spec.value_dim);
     let grad = grad_tile(spec).0;
     let do_wide = grad == MmaDType::Tf32;
+    let o_wide = !spec.narrow_output();
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
     let do_elem = if do_wide { 4 } else { elem };
+    let o_elem = if o_wide { 4 } else { elem };
     // Cap at 4 elements (16-byte FP32 `v4.f32` vector) so all 32 warp lanes access contiguous
     // 512-byte (16-sector) chunks with zero stride gaps on FP32 `O`, `dO`, and `dO_eff`.
     let vec_w = if dv.is_multiple_of(4) && dv >= 128 {
@@ -9968,7 +9970,7 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
         "@%p_w0_q ld.global.f32 %f_dinit, [%rd_dq_ptr];".into(),
     ]);
     surface::emit_row_address(&mut body, spec, Side::Query, "%rd_do_row", "%rd_do_base", ("%r_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), do_elem * dv);
-    surface::emit_row_address(&mut body, spec, Side::Query, "%rd_o_row", "%rd_o_base", ("%r_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), 4 * dv);
+    surface::emit_row_address(&mut body, spec, Side::Query, "%rd_o_row", "%rd_o_base", ("%r_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), o_elem * dv);
     if let Some(gate) = gate {
         let g_width = if gate.per_head { 1 } else { dv };
         surface::emit_row_address(&mut body, spec, Side::Query, "%rd_gate_row", "%rd_g_base", ("%r_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head"), elem * g_width);
@@ -10023,10 +10025,19 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
             }
         }
         body.extend([
-            "mul.wide.u32 %rd_off, %r_col, 4;".into(),
+            format!("mul.wide.u32 %rd_off, %r_col, {o_elem};"),
             "add.u64 %rd_ptr, %rd_o_row, %rd_off;".into(),
         ]);
-        emit_load_f32_vec(&mut body, pred, "%rd_ptr", "%f_x", vec_w);
+        if o_wide {
+            emit_load_f32_vec(&mut body, pred, "%rd_ptr", "%f_x", vec_w);
+        } else {
+            emit_load_16_vec(&mut body, pred, "%rd_ptr", "%r_v", vec_w);
+            if vec_w == 1 {
+                emit_unpack_16_scalar(&mut body, spec.dtype, "%h_lo", "%f_x0");
+            } else {
+                emit_unpack_16(&mut body, spec.dtype, vec_w / 2, "%r_v", "%f_x");
+            }
+        }
 
         if let Some(gate) = gate {
             let scale = format!("0f{:08X}", gate.scale);
@@ -10272,7 +10283,7 @@ pub(super) fn build_attention_delta_kernel(
         // a time, zeros past the queries.
         for (what, rows, param, addr, first, wide, (words, swizzle)) in [
             ("DO", bq, "ptr_do", "%r_do_addr", 0, grad == MmaDType::Tf32, if tiled { (spec.dtype, v_swz) } else { (grad, grad_swz) }),
-            ("O", bkv, "ptr_d_row", "%r_o_addr", j * bkv, true, (spec.dtype, v_swz)),
+            ("O", bkv, "ptr_d_row", "%r_o_addr", j * bkv, !spec.narrow_output(), (spec.dtype, v_swz)),
         ] {
             if what == "DO" && j > 0 {
                 continue;
