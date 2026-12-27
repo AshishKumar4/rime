@@ -344,6 +344,12 @@ impl FlatLayout {
     /// Coalesces adjacent contiguous modes and drops trivial size-1 modes while preserving
     /// `crd2idx(i)` pointwise for every `i in 0..size()`.
     pub fn coalesce(&self) -> Result<Self, LayoutError> {
+        self.coalesced(false)
+    }
+
+    /// A singleton in the open position still determines the
+    /// distance between repetitions of the entire layout.
+    fn coalesced(&self, open: bool) -> Result<Self, LayoutError> {
         let mut out: Vec<Mode> = Vec::with_capacity(self.modes.len());
         let mut i = 0;
         let mut error = None;
@@ -351,7 +357,7 @@ impl FlatLayout {
             let m = self.modes[i];
             if m.shape == 0 {
                 error = Some(LayoutError::ZeroExtent);
-            } else if m.shape > 1 {
+            } else if m.shape > 1 || (open && i + 1 == self.modes.len()) {
                 let end = out.len();
                 if end > 0 && out[end - 1].shape.checked_mul(out[end - 1].stride) == Some(m.stride) {
                     match out[end - 1].shape.checked_mul(m.shape) {
@@ -432,7 +438,7 @@ impl FlatLayout {
             let digit = step % radix;
             step /= radix;
             if digit != 0 {
-                let run = 1 + (radix - 1) / digit;
+                let run = radix.div_ceil(digit);
                 if run < shape { shape = run; }
             }
             i += 1;
@@ -530,7 +536,7 @@ impl FlatLayout {
 
     /// CuTe composition with the first mode varying fastest.
     pub fn compose(&self, rhs: &Self) -> Result<Self, LayoutError> {
-        let base = self.coalesce()?;
+        let base = self.coalesced(true)?;
         let mut digits = base.digits();
         let result = base.compose_axes(rhs, &mut digits)?;
         if digits.carry { base.matches_composition(rhs, &result)?; }
@@ -545,7 +551,7 @@ impl FlatLayout {
 
     /// Compose both halves of a divide against the same digit spans.
     pub fn logical_divide(&self, tiler: &Self) -> Result<(Self, Self), LayoutError> {
-        let base = self.coalesce()?;
+        let base = self.coalesced(true)?;
         let comp = tiler.complement(base.size()?)?;
         let mut digits = base.digits();
         let tile = base.compose_axes(tiler, &mut digits)?;
@@ -904,7 +910,7 @@ impl Layout {
         let a_flat = self.flatten()?;
         match (&rhs.shape, &rhs.stride) {
             (IntTuple::Tuple(rs), IntTuple::Tuple(rd)) => {
-                let a_flat = a_flat.coalesce()?;
+                let a_flat = a_flat.coalesced(true)?;
                 let mut digits = a_flat.digits();
                 let mut out_s = Vec::with_capacity(rs.len());
                 let mut out_d = Vec::with_capacity(rd.len());
@@ -1095,6 +1101,15 @@ mod tests {
             for i in 0..sample.size().unwrap() {
                 assert_eq!(output.crd2idx(i), interleaved.crd2idx(sample.crd2idx(i).unwrap()));
             }
+        }
+        let padded = FlatLayout::new(vec![Mode { shape: 6, stride: 1 }, Mode { shape: 1, stride: 8 }]).unwrap();
+        let outer = FlatLayout::new(vec![Mode { shape: 2, stride: 6 }]).unwrap();
+        assert_eq!(padded.compose(&outer).unwrap().crd2idx(1), padded.crd2idx(6));
+        let block = FlatLayout::compact_col_major(&[4]).unwrap();
+        let (tile, rest) = padded.logical_divide(&block).unwrap();
+        for i in 0..8 {
+            let joint = tile.crd2idx(i % 4).unwrap() + rest.crd2idx(i / 4).unwrap();
+            assert_eq!(joint, padded.crd2idx(i).unwrap());
         }
         for step in 1..12 {
             let samples = FlatLayout::new(vec![Mode { shape: 2, stride: step }]).unwrap();
