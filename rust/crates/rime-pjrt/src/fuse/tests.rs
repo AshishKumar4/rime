@@ -3475,6 +3475,19 @@ fn a_split_norm_binds_the_saved_statistic_without_a_matrix() {
         assert!(product.reads.contains(t));
     }
     assert!(!compiled.tensors.iter().any(|t| t.in_workspace && t.shape.dims == [rows, cols]));
+
+    // Execute both portable definitions, including the saved msq and
+    // the rounding before multiplication by a nonuniform fp32 scale.
+    let original = weighted_projection(64, 128, 128, false);
+    let mut projected = crate::flat::flat(&original).unwrap();
+    crate::fusion::recognize(&mut projected, &device, false).unwrap();
+    let ops = &projected.body_of(projected.main).nodes;
+    assert!(ops.iter().any(|node| node.operands.len() == 4 && matches!(&node.op, Op::Composite(c) if c.name == "rime.gemm")));
+    let host = |program| compile(program, &Options::default(), &Target::default()).unwrap();
+    let (before, after) = (host(original), host(projected.checked().unwrap()));
+    let mut random = Maker::new(19634).random;
+    let inputs = vec![before.inputs.iter().map(|&i| random.tensor(&before.tensors[i].shape)).collect()];
+    assert_eq!(run(&after, &inputs), run(&before, &inputs));
 }
 
 #[test]

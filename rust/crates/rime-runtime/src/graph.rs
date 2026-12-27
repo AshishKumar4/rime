@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::ptr::null_mut;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use cuda_core::{Context, DeviceAllocation, DriverError, Event, IntoResult, RawDeviceBuffer, sys};
@@ -384,6 +384,8 @@ pub(crate) struct Executable {
     graph: sys::CUgraph,
     /// Null until the graph is complete.
     launchable: sys::CUgraphExec,
+    /// Participating ranks in this uninterrupted piece of a host replay.
+    participants: Vec<usize>,
     /// The kernels its nodes launch.
     functions: Vec<Arc<EntryPoint>>,
 }
@@ -405,6 +407,7 @@ impl Executable {
             context: context.clone(),
             graph,
             launchable: null_mut(),
+            participants: Vec::new(),
             functions: Vec::new(),
         })
     }
@@ -468,6 +471,8 @@ pub trait Host {
 /// A replay's host, and where the step's slots are for it.
 #[derive(Clone, Copy)]
 pub(crate) struct Hosted<'h> {
+    pub(crate) queue: Option<&'h Mutex<Stream>>,
+    pub(crate) ranks: Option<(&'h Rendezvous, usize)>,
     pub(crate) context: &'h Context,
     pub(crate) host: Option<&'h dyn Host>,
     pub(crate) addresses: &'h [sys::CUdeviceptr],
@@ -521,25 +526,95 @@ impl Cancellation {
     }
 }
 
+/// Rendezvous of the ranks executing one transfer program. Each
+/// synchronous callback may start another such program, with its own
+/// rendezvous. The shared order is held only while enqueueing a complete
+/// group of launches, never while waiting for a rank or for the host.
+pub struct Rendezvous {
+    order: Arc<Mutex<()>>,
+    queues: Vec<Arc<Mutex<Stream>>>,
+    arrivals: Mutex<Arrivals>,
+    changed: Condvar,
+}
+
+type Arrivals = Option<Vec<Option<(Arc<Run>, usize)>>>;
+
+impl Rendezvous {
+    pub fn new(order: Arc<Mutex<()>>, queues: Vec<Arc<Mutex<Stream>>>) -> Self {
+        let arrivals = Mutex::new(Some(vec![None; queues.len()]));
+        Self { order, queues, arrivals, changed: Condvar::new() }
+    }
+
+    /// Release all arrivals when any participant fails to submit.
+    pub fn stop(&self) {
+        *self.arrivals.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.changed.notify_all();
+    }
+
+    fn submit(&self, rank: usize, run: &Arc<Run>, nth: usize) -> Result<(), RuntimeError> {
+        let group = &run.executables[nth].participants;
+        let stopped = || RuntimeError::Peer { rank };
+        let mut pending = self.arrivals.lock().unwrap_or_else(PoisonError::into_inner);
+        let arrivals = pending.as_mut().ok_or_else(stopped)?;
+        arrivals[rank] = Some((run.clone(), nth));
+        if group.iter().all(|&r| arrivals[r].is_some()) {
+            let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+            for &r in group {
+                let (run, graph) = arrivals[r].as_ref().expect("all ranks present");
+                let queue = self.queues[r].lock().unwrap_or_else(PoisonError::into_inner);
+                let exec = &run.executables[*graph];
+                exec.context.bind_to_thread()?;
+                // SAFETY: each arrival retains its run, leases and graph
+                // lock until the group has been submitted on its queues.
+                unsafe { sys::cuGraphLaunch(exec.launchable, queue.raw().cu_stream()) }.result()?;
+            }
+            for &r in group { arrivals[r] = None; }
+            self.changed.notify_all();
+        } else {
+            let waiting = |arrivals: &mut Arrivals| {
+                arrivals.as_ref().is_some_and(|a| a[rank].is_some())
+            };
+            pending = self.changed.wait_while(pending, waiting).unwrap_or_else(PoisonError::into_inner);
+            if pending.is_none() { return Err(stopped()); }
+        }
+        Ok(())
+    }
+}
+
+impl Hosted<'_> {
+    fn lock(&self) -> Option<std::sync::MutexGuard<'_, Stream>> {
+        self.queue.map(|queue| queue.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
 impl Run {
     /// Puts it on `stream`, waiting there for the word that says whether a loop goes on, and for what is before each
     /// transfer, which `hosted` takes or gives.
     ///
     /// # Safety
     /// `stream` must be of its context, which must be current, and nothing else may launch its graphs meanwhile.
-    pub(crate) unsafe fn launch(&self, stream: sys::CUstream, hosted: Hosted<'_>) -> Result<(), RuntimeError> {
+    pub(crate) unsafe fn launch(self: &Arc<Self>, stream: sys::CUstream, hosted: Hosted<'_>) -> Result<(), RuntimeError> {
         // SAFETY: the caller's promise.
         unsafe { self.run(&self.pieces, stream, hosted) }
     }
 
     /// # Safety
     /// As for [`launch`](Self::launch).
-    unsafe fn run(&self, pieces: &[Piece], stream: sys::CUstream, hosted: Hosted<'_>) -> Result<(), RuntimeError> {
+    unsafe fn run(self: &Arc<Self>, pieces: &[Piece], stream: sys::CUstream, hosted: Hosted<'_>) -> Result<(), RuntimeError> {
         for piece in pieces {
             Cancellation::check(self.cancel.as_ref())?;
             match piece {
-                // SAFETY: the caller's promise, and the graph is complete.
-                Piece::Graph(nth) => unsafe { sys::cuGraphLaunch(self.executables[*nth].launchable, stream) }.result()?,
+                Piece::Graph(nth) => {
+                    let exec = &self.executables[*nth];
+                    if let Some((ranks, rank)) = hosted.ranks && !exec.participants.is_empty() {
+                        ranks.submit(rank, self, *nth)?;
+                        hosted.context.bind_to_thread()?;
+                    } else {
+                        let _queue = hosted.lock();
+                        // SAFETY: the caller's promise, and the graph is complete.
+                        unsafe { sys::cuGraphLaunch(exec.launchable, stream) }.result()?;
+                    }
+                }
                 Piece::Loop { until: Turned::Turns(turns), body } => {
                     for _ in 0..*turns {
                         // SAFETY: as above.
@@ -552,6 +627,7 @@ impl Run {
                         // SAFETY: the flag is a word. The event precedes the host read, and the stream
                         // holds a write lease on staging even if the event reports a failure.
                         let more = unsafe {
+                            let _queue = hosted.lock();
                             bridge.arrive(stream, Some(hosted.addresses[*flag]), size_of::<u32>())?;
                             Cancellation::check(self.cancel.as_ref())?;
                             bridge.staging.host().cast::<u32>().read_unaligned()
@@ -572,6 +648,7 @@ impl Run {
                     // SAFETY: the largest transfer fits. No other launch can touch the pinned buffer:
                     // other streams cannot obtain its lease and this stream is past its last access.
                     let on_host = unsafe {
+                        let _queue = hosted.lock();
                         bridge.arrive(stream, source, bytes)?;
                         Cancellation::check(self.cancel.as_ref())?;
                         std::slice::from_raw_parts_mut(bridge.staging.host().cast::<u8>(), bytes)
@@ -586,6 +663,7 @@ impl Run {
                     hosted.context.bind_to_thread()?;
                     result.map_err(failed)?;
                     if !to_host && let Some(address) = address {
+                        let _queue = hosted.lock();
                         // SAFETY: the submission keeps both buffers. Stream order carries this
                         // dependency to the consumer without a second wait on the host.
                         unsafe { sys::cuMemcpyHtoDAsync_v2(address, on_host.as_ptr().cast(), bytes, stream) }.result()?;
@@ -837,6 +915,7 @@ impl Graph {
             registrations: Vec::new(),
             windows: Vec::new(),
             control: vec![Control::Device; layout.slots.len()],
+            groups: Vec::new(),
             first: Executable::new(context)?,
         };
         prepared.bind(&layout, false)?;
@@ -873,11 +952,27 @@ impl Graph {
     fn complete(&mut self) -> Result<(), RuntimeError> {
         if let State::Unbuilt(prepared) = &mut self.state {
             self.waits_for_host = prepared.capture_all()? == Control::Host;
+            // SPMD callers coordinate host boundaries before binding.
+            if prepared.frame.transfers() { return Ok(()); }
         }
         match self.arguments.is_empty() {
             true => self.build(),
             false => Ok(()),
         }
+    }
+
+    /// Align the pieces between transfers of one SPMD program. NCCL can
+    /// capture a host node on just one participant. Such a loop needs
+    /// the same submission boundaries everywhere, even on ranks where
+    /// the local capture alone could run in a conditional graph.
+    pub fn coordinate(graphs: &mut [&mut Self]) -> Result<(), RuntimeError> {
+        if graphs.is_empty() { return Ok(()); }
+        let mut plans = Vec::with_capacity(graphs.len());
+        for graph in graphs {
+            let State::Unbuilt(plan) = &mut graph.state else { return Err(RuntimeError::Unbuilt) };
+            plans.push(plan.as_mut());
+        }
+        coordinate(&mut plans)
     }
 
     pub(crate) fn compile(
@@ -1004,9 +1099,83 @@ struct Prepared {
     windows: Vec<Window>,
     /// Whether each slot is the condition of a loop the host turns: see [`controls`].
     control: Vec<Control>,
+    groups: Vec<Vec<usize>>,
     /// The graph of its run's first piece, made before any rank waits for another, as one that cannot be made fails by
     /// itself. Of a run with loops the host turns, the others are made as it is built.
     first: Executable,
+}
+
+/// Ranks have the same logical loops and transfers, but can have
+/// different tensor slots, captures, and local copies in place of a
+/// singleton collective. Number boundaries by control flow alone.
+fn coordinate(plans: &mut [&mut Prepared]) -> Result<(), RuntimeError> {
+    fn loops(frame: &Frame, into: &mut Vec<usize>) {
+        for node in &frame.nodes {
+            if let Action::Loop { condition, body, .. } = &node.action {
+                into.push(*condition);
+                loops(body, into);
+            }
+        }
+    }
+    fn contacts(frame: &Frame, control: &[Control], groups: &mut Vec<Vec<usize>>) {
+        for node in &frame.nodes {
+            match &node.action {
+                Action::Transfer { .. } => groups.push(Vec::new()),
+                Action::Loop { condition, body, .. } => {
+                    let cut = control[*condition] == Control::Host;
+                    if cut { groups.push(Vec::new()); }
+                    contacts(body, control, groups);
+                    if cut { groups.push(Vec::new()); }
+                }
+                Action::Collective { among, .. } | Action::Send { among: Some(among), .. } => {
+                    groups.last_mut().expect("initial group").extend_from_slice(among.ranks());
+                }
+                _ => {}
+            }
+        }
+    }
+    let mismatch = || RuntimeError::Collective("different SPMD control regions".into());
+    let conditions: Vec<_> = plans.iter().map(|p| {
+        let mut slots = Vec::new();
+        loops(&p.frame, &mut slots);
+        slots
+    }).collect();
+    let mut host = vec![false; conditions[0].len()];
+    for (plan, slots) in plans.iter().zip(&conditions) {
+        if host.len() != slots.len() { return Err(mismatch()); }
+        for (cut, &slot) in host.iter_mut().zip(slots) {
+            *cut |= plan.control[slot] == Control::Host;
+        }
+    }
+    for (plan, slots) in plans.iter_mut().zip(conditions) {
+        for (&cut, slot) in host.iter().zip(slots) {
+            if cut { plan.control[slot] = Control::Host; }
+        }
+        plan.groups = vec![Vec::new()];
+        contacts(&plan.frame, &plan.control, &mut plan.groups);
+    }
+    let count = plans[0].groups.len();
+    if plans.iter().any(|p| p.groups.len() != count) { return Err(mismatch()); }
+    // Every connected component at a boundary can submit independently.
+    // The schedule's agreement check proves its participants take the
+    // same number of turns through the surrounding communication loops.
+    for piece in 0..count {
+        let mut seen = vec![false; plans.len()];
+        for rank in 0..plans.len() {
+            if seen[rank] || plans[rank].groups[piece].is_empty() { continue; }
+            let mut members = vec![rank];
+            seen[rank] = true;
+            let mut next = 0;
+            while next < members.len() {
+                for &peer in &plans[members[next]].groups[piece] {
+                    if !std::mem::replace(&mut seen[peer], true) { members.push(peer); }
+                }
+                next += 1;
+            }
+            for &peer in &members { plans[peer].groups[piece].clone_from(&members); }
+        }
+    }
+    Ok(())
 }
 
 impl Prepared {
@@ -1038,6 +1207,7 @@ impl Prepared {
             captured,
             windows,
             control,
+            groups,
             first,
             ..
         } = self;
@@ -1059,6 +1229,7 @@ impl Prepared {
             staging_bytes: 0,
             stop: cancel.as_ref().map_or(0, Cancellation::address),
             control,
+            groups: groups.into_iter(),
             first: Some(first),
             executables: Vec::new(),
             current: 0,
@@ -1219,6 +1390,7 @@ struct Builder<'a> {
     staging_bytes: usize,
     stop: u64,
     control: Vec<Control>,
+    groups: std::vec::IntoIter<Vec<usize>>,
     /// The graph made first, until a piece takes it; the graphs of the run, and the one it is adding to.
     first: Option<Executable>,
     executables: Vec<Executable>,
@@ -1284,9 +1456,7 @@ impl Builder<'_> {
             pieces.push(piece);
             start = nth + 1;
         }
-        if start < frame.nodes.len() {
-            pieces.push(self.graph_of(frame, plan, start..frame.nodes.len())?);
-        }
+        self.graph_before(&mut pieces, (frame, plan), start..frame.nodes.len())?;
         Ok(pieces)
     }
 
@@ -1297,8 +1467,10 @@ impl Builder<'_> {
         (frame, plan): (&Frame, &StepPlan),
         range: Range<usize>,
     ) -> Result<(), RuntimeError> {
+        let participants = self.groups.next().unwrap_or_default();
         if !range.is_empty() {
             pieces.push(self.graph_of(frame, plan, range)?);
+            self.executables[self.current].participants = participants;
         }
         Ok(())
     }

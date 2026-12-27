@@ -1,12 +1,12 @@
 use std::collections::VecDeque;
-use std::mem::{ManuallyDrop, take};
+use std::mem::take;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use cuda_core::{Context, DriverError, Event, IntoResult, RawDeviceBuffer, memset_d8_async, sys};
 
 use crate::error::INVALID_CONTEXT;
 use crate::gpu::Transfers;
-use crate::graph::{Host, Hosted};
+use crate::graph::{Host, Hosted, Rendezvous};
 use crate::owned::Owned;
 use crate::retire::{RawStream, Retired, Retirement};
 use crate::{Graph, Launch, RuntimeError, Tensor};
@@ -26,9 +26,14 @@ pub struct Stream {
 }
 
 pub(crate) struct Submission {
-    pub(crate) finished: Event,
+    pub(crate) finished: Option<Event>,
     /// Leases on its buffers, and whatever else its work reads.
     _held: Box<dyn Send>,
+}
+
+struct Reserved {
+    finished: Event,
+    resources: Box<dyn Send>,
 }
 
 impl Stream {
@@ -112,7 +117,7 @@ impl Stream {
             (executable.clone(), turn, graph.peers.clone()),
             |raw| {
                 raw.context().bind_to_thread()?;
-                let hosted = Hosted { context: graph.context(), host, addresses: graph.addresses() };
+                let hosted = Hosted { queue: None, ranks: None, context: graph.context(), host, addresses: graph.addresses() };
                 // SAFETY: the submission holds the graphs and their buffers, and the context is current. CUDA wants
                 // one thread at a time on a graph, which `&mut` gives.
                 unsafe { executable.launch(raw.cu_stream(), hosted) }
@@ -120,61 +125,48 @@ impl Stream {
         )
     }
 
-    /// Run a graph with synchronous transfers on an independent stream,
-    /// ordered after prior device work and before consumers of the result.
-    /// The caller's queue is free while the host services the transfers.
-    /// `submitted` meets the other ranks before rejoining that queue.
+    /// Order graph work on the primary queue but release it between
+    /// submissions. A callback may use this device or the whole mesh.
     ///
     /// # Safety
-    /// `self` is the private stream of this graph. The caller owns all
-    /// writable bindings and excludes writes to the read-only bindings
-    /// until this method returns. Rank submissions on `queue` remain
-    /// ordered as a group. No other stream may use the graph meanwhile.
+    /// The caller holds exclusive access to the graph, its workspace and
+    /// every writable binding, and prevents writes to the read-only inputs
+    /// through the last submission. All ranks of a communicating program
+    /// use the same rendezvous and the queues it names.
     pub unsafe fn replay_hosted<'q>(
-        &mut self,
         queue: &'q Mutex<Self>,
         graph: &mut Graph,
         arguments: &[&Tensor],
         host: Option<&dyn Host>,
-        submitted: impl FnOnce(),
+        ranks: Option<(&Rendezvous, usize)>,
     ) -> Result<MutexGuard<'q, Self>, RuntimeError> {
         graph.check_communicators()?;
         let executable = graph.give(arguments)?;
-        let mut work = queue.lock().unwrap_or_else(PoisonError::into_inner);
-        let turn = graph.network.as_ref().map(|n| n.take(work.raw.cu_stream())).transpose()?;
-        // The two event edges make the submission part of the original
-        // stream's access order. Register leases there, not on a second
-        // stream that cuda-core would see as an independent writer.
-        let leases = graph.buffers(arguments, &executable)
-            .map(|(buffer, write)| buffer.acquire(&work.raw, write, false))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.after(&work.mark()?)?;
+        let lock = || queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut work = lock();
+        let stream = work.raw.cu_stream();
+        let turn = graph.network.as_ref().map(|n| n.take(stream)).transpose()?;
+        let buffers = graph.buffers(arguments, &executable);
+        let kept = (executable.clone(), turn, graph.peers.clone());
+        let held = work.reserve(graph.context(), buffers, kept)?;
         drop(work);
-        let held = (leases, executable.clone(), turn, graph.peers.clone());
-        let launched = self.submit(graph.context(), [], held, |raw| {
-            raw.context().bind_to_thread()?;
-            let hosted = Hosted { context: graph.context(), host, addresses: graph.addresses() };
-            // SAFETY: this stream is exclusive and retains every graph
-            // resource, also on an error after partial submission.
-            unsafe { executable.launch(raw.cu_stream(), hosted) }
-        });
+        let hosted = Hosted { queue: Some(queue), ranks, context: graph.context(), host, addresses: graph.addresses() };
+        let launched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            graph.context().bind_to_thread()?;
+            // SAFETY: the queue outlives this call and the reservation
+            // holds the graph and every binding. Only this invocation
+            // can access its private buffers between submissions.
+            unsafe { executable.launch(stream, hosted) }
+        }));
+        let mut work = lock();
+        work.running.push_back(Submission { finished: None, _held: held.resources });
+        let recorded = graph.context().bind_to_thread().and_then(|()| work.record(held.finished));
         match launched {
-            // A peer may still need to submit work on our device.
-            Ok(()) => submitted(),
-            Err(error) if self.running.is_empty() => {
-                // No completion event was recorded. Nothing may outlive
-                // this call on the detached stream in that case.
-                self.synchronize()?;
-                return Err(error);
-            }
-            Err(_) => {}
+            Ok(result) => result?,
+            Err(panic) => std::panic::resume_unwind(panic),
         }
-        // Join even on partial failure. Retire leases with the primary
-        // queue, before the caller can report the output event ready.
-        let mut work = queue.lock().unwrap_or_else(PoisonError::into_inner);
-        work.join_transfer(self, Ok(()))?;
-        work.running.append(&mut self.running);
-        launched.map(|()| work)
+        recorded?;
+        Ok(work)
     }
 
     /// A mark behind everything put on the stream so far, for another thread to wait at while this stream takes
@@ -206,7 +198,7 @@ impl Stream {
             let copy = peer.running.back().expect("a submitted transfer has its completion event");
             self.raw.context().bind_to_thread()?;
             // SAFETY: both the event and stream live through this call.
-            unsafe { sys::cuStreamWaitEvent(self.raw.cu_stream(), copy.finished.cu_event(), 0) }.result()?;
+            unsafe { sys::cuStreamWaitEvent(self.raw.cu_stream(), copy.finished.as_ref().expect("a successful copy has an event").cu_event(), 0) }.result()?;
             Ok(())
         });
         if joined.is_err() {
@@ -235,11 +227,11 @@ impl Stream {
 
     /// Lets go of the buffers of what is finished, for other streams to use, without waiting for the rest.
     pub fn release_finished(&mut self) -> Result<(), RuntimeError> {
-        while let Some(submission) = self.running.front() {
-            if !submission.finished.query()? {
-                break;
-            }
-            self.running.pop_front();
+        while let Some((at, event)) = self.running.iter().enumerate()
+            .find_map(|(at, submission)| Some((at, submission.finished.as_ref()?)))
+        {
+            if !event.query()? { break; }
+            for _ in 0..=at { self.running.pop_front(); }
         }
         Ok(())
     }
@@ -272,35 +264,40 @@ impl Stream {
     where
         RuntimeError: From<E>,
     {
+        let held = self.reserve(context, buffers, kept)?;
+        // Keep ownership even if the driver cannot record the end. A
+        // later event, a drain, or stream retirement can still release it.
+        self.running.push_back(Submission { finished: None, _held: held.resources });
+        let enqueued = enqueue(&self.raw);
+        let recorded = self.record(held.finished);
+        enqueued?;
+        Ok(recorded?)
+    }
+
+    fn reserve<'a>(
+        &mut self,
+        context: &Arc<Context>,
+        buffers: impl IntoIterator<Item = (&'a RawDeviceBuffer, bool)>,
+        kept: impl Send + 'static,
+    ) -> Result<Reserved, RuntimeError> {
         if context != self.raw.context() {
             return Err(INVALID_CONTEXT.into());
         }
-        // An error here is an earlier failure, reported before any new work goes on.
         self.release_finished()?;
-        // Without an event the work could never be let go of, so there is one before there is work.
         let finished = context.new_event_with_flags(None)?;
         let buffers = buffers.into_iter();
         let mut leases = Vec::with_capacity(buffers.size_hint().0);
         for (storage, written) in buffers {
             leases.push(storage.acquire(&self.raw, written, false)?);
         }
-        // Leaked where nothing will show that the work is done: a panic, or an event that fails.
-        let held = ManuallyDrop::new((leases, kept));
-        // This may have put work on the stream even where it failed, so it is held either way.
-        let enqueued = enqueue(&self.raw);
-        // SAFETY: the event and the stream are live, and their context is current: making the event made it so.
-        let recorded = unsafe { sys::cuEventRecord(finished.cu_event(), self.raw.cu_stream()) };
-        match recorded.result() {
-            Ok(()) => self.running.push_back(Submission {
-                finished,
-                _held: Box::new(ManuallyDrop::into_inner(held)),
-            }),
-            Err(error) => {
-                enqueued?;
-                return Err(error.into());
-            }
-        }
-        Ok(enqueued?)
+        Ok(Reserved { finished, resources: Box::new((leases, kept)) })
+    }
+
+    fn record(&mut self, finished: Event) -> Result<(), DriverError> {
+        // SAFETY: the event and the stream are live in the current context.
+        unsafe { sys::cuEventRecord(finished.cu_event(), self.raw.cu_stream()) }.result()?;
+        self.running.back_mut().expect("just submitted").finished = Some(finished);
+        Ok(())
     }
 }
 
