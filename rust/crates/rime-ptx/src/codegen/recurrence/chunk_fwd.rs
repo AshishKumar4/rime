@@ -404,7 +404,7 @@ fn planned_chunk_launch(
     };
     let arch = spec.target_sm;
     let (table, readout) = (table_tag(spec), spec.readout.tag());
-    let tape = if spec.token_tape { "_ht16" } else { "" };
+    let tape = spec.tape_tag();
     let spec_key = format!(
         "rime_rec_{}_{}_{}{}_c{CHUNK}_h{}k{}_dk{}_dv{}{shape}{table}{readout}{tape}{}{}{}_{arch}",
         stage.stem(),
