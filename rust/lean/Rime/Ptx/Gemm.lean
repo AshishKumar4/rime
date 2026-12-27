@@ -7135,11 +7135,12 @@ private theorem weight_only_uses_tcgen05_spec
     codegen.gemm.plan.weight_only_uses_tcgen05 family tile_n ⦃ b =>
       b = true ↔ (family = .BlackwellTcgen05Tmem ∧ 64 ≤ tile_n.val) ⦄ := by
   unfold codegen.gemm.plan.weight_only_uses_tcgen05
-  cases family <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok, decide_eq_true_eq]
-  · exact ⟨fun h => by cases h, fun h => by cases h.1⟩
-  · exact ⟨fun h => by cases h, fun h => by cases h.1⟩
-  · exact ⟨fun h => ⟨rfl, by scalar_tac⟩, fun h => by scalar_tac⟩
-  · exact ⟨fun h => by cases h, fun h => by cases h.1⟩
+  cases family
+  · simp [WP.spec_ok]
+  · simp [WP.spec_ok]
+  · simp [WP.spec_ok]
+    exact ⟨fun h => by scalar_tac, fun h => by scalar_tac⟩
+  · simp [WP.spec_ok]
 
 private theorem gemm_spec_bind_prod2 {α β γ : Type} {x : Result (α × β)} {f : α → β → Result γ}
     {P : α × β → Prop} {Q : γ → Prop}
@@ -7186,9 +7187,11 @@ private theorem weight_only_tcgen05_stage_and_trailer_spec
       | none => simp only [WP.spec_ok]
       | some stage_stride =>
         obtain ⟨_, _, hss_ge, _, hss_mod⟩ := ho
-        have hpos_prod : 1 ≤ tile_n.val * tile_k.val * 2 := by
-          have := Nat.mul_pos htn htk; omega
-        have hal1 : tile_n.val * tile_k.val * 2 ≤ Rime.Cute.alignUpNat (tile_n.val * tile_k.val * 2) 128 :=
+        have h2 : (2#u32 : U32).val = 2 := rfl
+        have hpos_prod : 1 ≤ tile_n.val * tile_k.val * (2#u32 : U32).val := by
+          have := Nat.mul_pos htn htk; rw [h2]; omega
+        have hal1 : tile_n.val * tile_k.val * (2#u32 : U32).val ≤
+            Rime.Cute.alignUpNat (tile_n.val * tile_k.val * (2#u32 : U32).val) 128 :=
           Rime.Cute.alignUpNat_ge _ 128
         have hss_pos : stage_stride.val > 0 := by rw [hi] at hss_ge; omega
         apply gemm_spec_bind_prod2 (ptx_smem_storage_tile_spec stage0 tile_m tile_n 4#u32 hsok)
