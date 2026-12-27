@@ -13,7 +13,7 @@
 //!   [`VerdictTelemetry::refused`], solves fresh via the oracle, validates the fresh proposal, and
 //!   overwrites the stale/corrupted cache entry.
 
-mod session;
+pub(crate) mod session;
 
 pub use session::{MilpSession, ResolvedMilpChoices};
 
