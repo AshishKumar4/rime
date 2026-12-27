@@ -156,9 +156,9 @@ jobs:
               echo "runtime"
             fi
           done | sort -u | tr '\n' ' ')
-          # credit NAME CELL...: what NAME checks has passed when each of its cells, in order, has.
+          # credit NAME CELL...: what NAME checks has passed when each of its cells has.
           credit() {
-            unmet=$(LC_ALL=C comm -23 <(printf '%s\n' "${@:2}") <(tr ' ' '\n' <<< "$jobs" | LC_ALL=C sort))
+            unmet=$(LC_ALL=C comm -23 <(printf '%s\n' "${@:2}" | LC_ALL=C sort) <(tr ' ' '\n' <<< "$jobs" | LC_ALL=C sort))
             if [ -z "$unmet" ]; then jobs="$jobs $1"; fi
           }
           credit tests packages-x86_64 rust-{1..5} rust-clippy
