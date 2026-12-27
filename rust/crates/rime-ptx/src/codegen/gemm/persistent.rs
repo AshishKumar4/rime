@@ -25,7 +25,7 @@ use crate::codegen::gemm::epilogue::{
     emit_quadlane_block_quantize_store, emit_stage_kn_b_tile_to_smem, emit_warp_block_quantize_store,
     NMinorB, StageLayout, emit_mma_sync_row_swizzle, emit_stage_rowmajor_tile_to_smem,
     emit_step_scale_column, emit_step_scale_row, mma_sync_row_swizzle,
-    emit_tma_kn_b_atoms_masked, format_hopper_wgmma_ss_inst_major, legalize_gemm_aux_request, legalize_gemm_isa_request,
+    emit_tma_kn_b_atoms, format_hopper_wgmma_ss_inst_major, legalize_gemm_aux_request, legalize_gemm_isa_request,
     step_scale_registers, step_scale_row, validate_gemm_round_pre_act,
 };
 use crate::codegen::gemm::plan::{
@@ -520,6 +520,56 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
     let a_atom_bytes = rows_a * atom_bytes;
     let b_atom_bytes = rows_b * atom_bytes;
     body.push(format!("add.u32 {b_base_reg}, {a_base_reg}, {a_bytes};"));
+    let dst_at = |base: &str, off: u32| {
+        if off == 0 { format!("[{base}]") } else { format!("[{base} + {off}]") }
+    };
+    let emit_a_atom = |body: &mut Vec<String>, atom: u32| {
+        let a_dst = dst_at(a_base_reg, atom * a_atom_bytes);
+        body.push(format!(
+            "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {a_dst}, [%rd_tmap_a, {{{k_reg}, {m_reg}}}], [{bar_reg}];"
+        ));
+    };
+    let emit_b_atom = |body: &mut Vec<String>, k_cur: &str, atom: u32, mcast: Option<&str>| {
+        let (scope, tail) = match mcast {
+            Some(mask) => (
+                "shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster",
+                format!(", {mask}"),
+            ),
+            None => ("shared::cta.global.tile.mbarrier::complete_tx::bytes", String::new()),
+        };
+        let b_off = atom * b_atom_bytes;
+        let segs: &[(u32, &str, &str)] = match swiglu_b_segments {
+            2 => &[(0, n_reg, "%rd_tmap_b"), ((rows_b / 2) * atom_bytes, "%r_bcol_u", up_map)],
+            4 => &[
+                (0, n_reg, "%rd_tmap_b"),
+                ((rows_b / 4) * atom_bytes, "%r_bcol_u", up_map),
+                ((rows_b / 2) * atom_bytes, "%r_bcol_g1", "%rd_tmap_b"),
+                ((rows_b / 4) * 3 * atom_bytes, "%r_bcol_u1", up_map),
+            ],
+            _ => &[(0, n_reg, "%rd_tmap_b")],
+        };
+        for &(seg_off, row_r, map) in segs {
+            let dst = dst_at(b_base_reg, b_off + seg_off);
+            body.push(format!(
+                "cp.async.bulk.tensor.2d.{scope} {dst}, [{map}, {{{k_cur}, {row_r}}}], [{bar_reg}]{tail};"
+            ));
+        }
+    };
+    let emit_b_setup = |body: &mut Vec<String>, k_cur: &str, mcast: Option<&str>| {
+        if let Some(b_swz) = b_kn_swz {
+            emit_tma_kn_b_atoms(
+                body, dtype, b_swz, tile_k, rows_b, "%rd_tmap_b", b_base_reg, n_reg, k_cur,
+                None, (up_map, up_rows), bar_reg, swiglu_b_segments == 2, mcast,
+            );
+        } else if swiglu_b_segments == 2 {
+            body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_rows};"));
+        } else if swiglu_b_segments == 4 {
+            let q = rows_b / 4;
+            body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_rows};"));
+            body.push(format!("add.u32 %r_bcol_g1, {n_reg}, {q};"));
+            body.push(format!("add.u32 %r_bcol_u1, %r_bcol_g1, {up_rows};"));
+        }
+    };
     if let Some(mask) = b_mcast_mask.filter(|_| load_b) {
         let b_k_reg = if load_a && num_atoms > 1 {
             body.push(format!("mov.u32 %r_kcoord_b, {k_reg};"));
@@ -532,158 +582,34 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
                 if atom > 0 {
                     body.push(format!("add.u32 {k_reg}, {k_reg}, {atom_elems};"));
                 }
-                let a_off = atom * a_atom_bytes;
-                let a_dst = if a_off == 0 {
-                    format!("[{a_base_reg}]")
-                } else {
-                    format!("[{a_base_reg} + {a_off}]")
-                };
-                body.push(format!(
-                    "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {a_dst}, [%rd_tmap_a, {{{k_reg}, {m_reg}}}], [{bar_reg}];"
-                ));
+                emit_a_atom(body, atom);
             }
         }
         body.push("@!%p_leader bra L_MCAST_B_DONE;".into());
-        if let Some(b_swz) = b_kn_swz {
-            emit_tma_kn_b_atoms_masked(
-                body,
-                dtype,
-                b_swz,
-                tile_k,
-                rows_b,
-                "%rd_tmap_b",
-                b_base_reg,
-                n_reg,
-                b_k_reg,
-                None,
-                (up_map, up_rows),
-                bar_reg,
-                swiglu_b_segments == 2,
-                Some(mask),
-            );
-        } else {
-            if swiglu_b_segments == 2 {
-                body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_rows};"));
-            }
+        emit_b_setup(body, b_k_reg, Some(mask));
+        if b_kn_swz.is_none() {
             for atom in 0..num_atoms {
                 if atom > 0 {
                     body.push(format!("add.u32 {b_k_reg}, {b_k_reg}, {atom_elems};"));
                 }
-                let b_off = atom * b_atom_bytes;
-                if swiglu_b_segments == 2 {
-                    let seg_bytes = (rows_b / 2) * atom_bytes;
-                    let dst0 = if b_off == 0 {
-                        format!("[{b_base_reg}]")
-                    } else {
-                        format!("[{b_base_reg} + {b_off}]")
-                    };
-                    let dst1 = format!("[{b_base_reg} + {}]", b_off + seg_bytes);
-                    body.push(format!(
-                        "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster {dst0}, [%rd_tmap_b, {{{b_k_reg}, {n_reg}}}], [{bar_reg}], {mask};"
-                    ));
-                    body.push(format!(
-                        "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster {dst1}, [{up_map}, {{{b_k_reg}, %r_bcol_u}}], [{bar_reg}], {mask};"
-                    ));
-                } else {
-                    let b_dst = if b_off == 0 {
-                        format!("[{b_base_reg}]")
-                    } else {
-                        format!("[{b_base_reg} + {b_off}]")
-                    };
-                    body.push(format!(
-                        "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster {b_dst}, [%rd_tmap_b, {{{b_k_reg}, {n_reg}}}], [{bar_reg}], {mask};"
-                    ));
-                }
+                emit_b_atom(body, b_k_reg, atom, Some(mask));
             }
         }
         body.push("L_MCAST_B_DONE:".into());
         return;
     }
-    if let Some(b_swz) = b_kn_swz.filter(|_| load_b) {
-        emit_tma_kn_b_atoms_masked(
-            body,
-            dtype,
-            b_swz,
-            tile_k,
-            rows_b,
-            "%rd_tmap_b",
-            b_base_reg,
-            n_reg,
-            k_reg,
-            None,
-            (up_map, up_rows),
-            bar_reg,
-            swiglu_b_segments == 2,
-            None,
-        );
-    } else if swiglu_b_segments == 2 {
-        body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_rows};"));
-    } else if swiglu_b_segments == 4 {
-        let q = rows_b / 4;
-        body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_rows};"));
-        body.push(format!("add.u32 %r_bcol_g1, {n_reg}, {q};"));
-        body.push(format!("add.u32 %r_bcol_u1, %r_bcol_g1, {up_rows};"));
+    if load_b {
+        emit_b_setup(body, k_reg, None);
     }
     for atom in 0..num_atoms {
         if atom > 0 {
             body.push(format!("add.u32 {k_reg}, {k_reg}, {atom_elems};"));
         }
-        let a_off = atom * a_atom_bytes;
-        let b_off = atom * b_atom_bytes;
-        let a_dst = if a_off == 0 {
-            format!("[{a_base_reg}]")
-        } else {
-            format!("[{a_base_reg} + {a_off}]")
-        };
         if load_a {
-            body.push(format!(
-                "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {a_dst}, [%rd_tmap_a, {{{k_reg}, {m_reg}}}], [{bar_reg}];"
-            ));
+            emit_a_atom(body, atom);
         }
-        if b_kn_swz.is_some() || !load_b {
-            continue;
-        }
-        if swiglu_b_segments == 2 {
-            let seg_bytes = (rows_b / 2) * atom_bytes;
-            let dst0 = if b_off == 0 {
-                format!("[{b_base_reg}]")
-            } else {
-                format!("[{b_base_reg} + {b_off}]")
-            };
-            let dst1 = format!("[{b_base_reg} + {}]", b_off + seg_bytes);
-            body.push(format!(
-                "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst0}, [%rd_tmap_b, {{{k_reg}, {n_reg}}}], [{bar_reg}];"
-            ));
-            body.push(format!(
-                "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst1}, [{up_map}, {{{k_reg}, %r_bcol_u}}], [{bar_reg}];"
-            ));
-        } else if swiglu_b_segments == 4 {
-            let q_bytes = (rows_b / 4) * atom_bytes;
-            for (sidx, row_r, map) in [
-                (0u32, n_reg, "%rd_tmap_b"),
-                (1, "%r_bcol_u", up_map),
-                (2, "%r_bcol_g1", "%rd_tmap_b"),
-                (3, "%r_bcol_u1", up_map),
-            ] {
-                let off = b_off + sidx * q_bytes;
-                let dst = if off == 0 {
-                    format!("[{b_base_reg}]")
-                } else {
-                    format!("[{b_base_reg} + {off}]")
-                };
-                body.push(format!(
-                    "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {dst}, [{map}, {{{k_reg}, {row_r}}}], [{bar_reg}];"
-                ));
-            }
-        } else {
-            let b_dst = if b_off == 0 {
-                format!("[{b_base_reg}]")
-            } else {
-                format!("[{b_base_reg} + {b_off}]")
-            };
-            body.push(format!(
-                "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {b_dst}, [%rd_tmap_b, {{{k_reg}, {n_reg}}}], [{bar_reg}];"
-            ));
+        if load_b && b_kn_swz.is_none() {
+            emit_b_atom(body, k_reg, atom, None);
         }
     }
 }
@@ -1497,12 +1423,7 @@ fn build_stage4_hopper_wgmma(
             super::ring::split_steps(body, "%r_sp", "%r_kt");
         }
     };
-    let walk = |body: &mut Vec<String>,
-                p: &str,
-                start: &dyn Fn(&mut Vec<String>),
-                steps: &mut dyn FnMut(&mut Vec<String>)| {
-        start(body);
-        body.push("mov.u32 %r_piter, 0;".into());
+    let init_tile_idx = |body: &mut Vec<String>| {
         if plan.persistent {
             if dense_split_k {
                 body.push(format!("mov.u32 %r_work_idx, {linear_idx};"));
@@ -1515,6 +1436,14 @@ fn build_stage4_hopper_wgmma(
                 body.push("mov.u32 %r_sp, %ctaid.z;".into());
             }
         }
+    };
+    let walk = |body: &mut Vec<String>,
+                p: &str,
+                start: &dyn Fn(&mut Vec<String>),
+                steps: &mut dyn FnMut(&mut Vec<String>)| {
+        start(body);
+        body.push("mov.u32 %r_piter, 0;".into());
+        init_tile_idx(body);
         body.push(format!("L_{p}_TILE:"));
         if dense_split_k && plan.persistent {
             body.push("setp.ge.u32 %p_tdone, %r_work_idx, %r_total_work;".into());
@@ -1669,18 +1598,7 @@ fn build_stage4_hopper_wgmma(
         }
     } else {
         WsRing::start(&mut body);
-        if plan.persistent {
-            if dense_split_k {
-                body.push(format!("mov.u32 %r_work_idx, {linear_idx};"));
-            } else {
-                body.push(format!("mov.u32 %r_tile_idx, {linear_idx};"));
-            }
-        } else {
-            body.push("mad.lo.u32 %r_tile_idx, %r_cy, %r_tn, %r_cx;".into());
-            if dense_split_k {
-                body.push("mov.u32 %r_sp, %ctaid.z;".into());
-            }
-        }
+        init_tile_idx(&mut body);
     }
     body.push("L_CONS_TILE:".into());
     if dense_split_k && plan.persistent {
@@ -1738,26 +1656,29 @@ fn build_stage4_hopper_wgmma(
             ));
         }
     };
+    let emit_wgmma_rows = |body: &mut Vec<String>, quad_reg: &str| {
+        body.push("shr.u32 %r_w4, %r_twg, 5;".into());
+        body.push("and.b32 %r_ln, %r_twg, 31;".into());
+        body.push("shr.u32 %r_grp, %r_ln, 2;".into());
+        body.push(format!("and.b32 {quad_reg}, %r_ln, 3;"));
+        body.push(format!("shl.b32 %r_pr, {quad_reg}, 1;"));
+        body.push("shl.b32 %r_w4, %r_w4, 4;".into());
+        body.push("add.u32 %r_gr0, %r_w4, %r_grp;".into());
+        if !plan.pingpong {
+            body.push("mad.lo.u32 %r_gr0, %r_cwg, 64, %r_gr0;".into());
+        }
+        body.push(format!("mad.lo.u32 %r_gr0, %r_mt, {}, %r_gr0;", plan.tile_m));
+        if mcast {
+            body.push(format!("mad.lo.u32 %r_gr0, %r_rank, {local_m}, %r_gr0;"));
+        }
+        body.push("add.u32 %r_gr1, %r_gr0, 8;".into());
+    };
     // Blockwise FP8: the step's products scaled into the accumulators, which then start the next step's products at
     // zero (the tile's first step's are zeroed before its walk).
     let promote = |body: &mut Vec<String>, _kidx: &str| {
         if has_step_scales {
             // Compute thread's two rows (`r_gr0`, `r_gr1`) and base col (`r_gc0`) for step-scale promotion.
-            body.push("shr.u32 %r_w4, %r_twg, 5;".into());
-            body.push("and.b32 %r_ln, %r_twg, 31;".into());
-            body.push("shr.u32 %r_grp, %r_ln, 2;".into());
-            body.push("and.b32 %r_pr, %r_ln, 3;".into());
-            body.push("shl.b32 %r_pr, %r_pr, 1;".into());
-            body.push("shl.b32 %r_w4, %r_w4, 4;".into());
-            body.push("add.u32 %r_gr0, %r_w4, %r_grp;".into());
-            if !plan.pingpong {
-                body.push("mad.lo.u32 %r_gr0, %r_cwg, 64, %r_gr0;".into());
-            }
-            body.push(format!("mad.lo.u32 %r_gr0, %r_mt, {}, %r_gr0;", plan.tile_m));
-            if mcast {
-                body.push(format!("mad.lo.u32 %r_gr0, %r_rank, {local_m}, %r_gr0;"));
-            }
-            body.push("add.u32 %r_gr1, %r_gr0, 8;".into());
+            emit_wgmma_rows(body, "%r_pr");
             body.push(format!("mad.lo.u32 %r_gc0, %r_nt, {out_tile_n}, %r_pr;"));
             // Load row0/row1 scales.
             for (rreg, sreg, lbl) in [("%r_gr0", "%f_rs0", "L_HR0"), ("%r_gr1", "%f_rs1", "L_HR1")] {
@@ -1854,21 +1775,7 @@ fn build_stage4_hopper_wgmma(
         }
     }
     // WGMMA Table 139 coordinates + fused epilogue with arbitrary `(M, N)` bounds predicates.
-    body.push("shr.u32 %r_w4, %r_twg, 5;".into());
-    body.push("and.b32 %r_ln, %r_twg, 31;".into());
-    body.push("shr.u32 %r_grp, %r_ln, 2;".into());
-    body.push("and.b32 %r_lquad, %r_ln, 3;".into());
-    body.push("shl.b32 %r_pr, %r_lquad, 1;".into());
-    body.push("shl.b32 %r_w4, %r_w4, 4;".into());
-    body.push("add.u32 %r_gr0, %r_w4, %r_grp;".into());
-    if !plan.pingpong {
-        body.push("mad.lo.u32 %r_gr0, %r_cwg, 64, %r_gr0;".into());
-    }
-    body.push(format!("mad.lo.u32 %r_gr0, %r_mt, {}, %r_gr0;", plan.tile_m));
-    if mcast {
-        body.push(format!("mad.lo.u32 %r_gr0, %r_rank, {local_m}, %r_gr0;"));
-    }
-    body.push("add.u32 %r_gr1, %r_gr0, 8;".into());
+    emit_wgmma_rows(&mut body, "%r_lquad");
     body.push(format!("mul.lo.u32 %r_gc_tile, %r_nt, {out_tile_n};"));
     body.push("add.u32 %r_gc0, %r_gc_tile, %r_pr;".into());
     body.push("setp.lt.u32 %p_r0_ok, %r_gr0, %r_M;".into());

@@ -4046,18 +4046,16 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 assert_eq!(k.formal_abi.required_cluster, [2, 1, 1], "{tag}");
                 check_clean_cubin(tag, &k, sm, &k.module.kernels[0].name, ptxas, &scratch, &mut report);
             }
-            let rms_a = {
-                let mut b = hk::Builder::new(1);
-                let x = b.lane(0).unwrap();
-                let inv = b.side(hk::Dtype::F32, hk::Index::ROW).unwrap();
-                let w = b.side(hk::Dtype::F32, hk::Index::COL).unwrap();
-                let one = b.constant(1.0).unwrap();
-                let wp1 = b.binary(hk::Binary::Add, w, one).unwrap();
-                let xn = b.binary(hk::Binary::Mul, x, inv).unwrap();
-                let y = b.binary(hk::Binary::Mul, xn, wp1).unwrap();
-                b.output(y, hk::Dtype::Bf16).unwrap();
-                b.finish().unwrap()
-            };
+            let mut rms_b = hk::Builder::new(1);
+            let rms_y = rms_b
+                .binary(
+                    hk::Binary::Mul,
+                    rms_b.binary(hk::Binary::Mul, rms_b.lane(0).unwrap(), rms_b.side(hk::Dtype::F32, hk::Index::ROW).unwrap()).unwrap(),
+                    rms_b.binary(hk::Binary::Add, rms_b.side(hk::Dtype::F32, hk::Index::COL).unwrap(), rms_b.constant(1.0).unwrap()).unwrap(),
+                )
+                .unwrap();
+            rms_b.output(rms_y, hk::Dtype::Bf16).unwrap();
+            let rms_a = rms_b.finish().unwrap();
             let k_hk = emit_stage4_gemm_ptx_hooked(
                 Stage4GemmSpec {
                     target_sm: sm,

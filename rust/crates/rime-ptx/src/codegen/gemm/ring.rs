@@ -4184,7 +4184,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 if rows.tma {
                     emit_tma_kn_b_atoms(
                         &mut body, req.dtype, rows.swizzle, tile_k, columns, map, base, first, "%r_t", None,
-                        (map, first), "%r_bar", false,
+                        (map, first), "%r_bar", false, None,
                     );
                 }
             }

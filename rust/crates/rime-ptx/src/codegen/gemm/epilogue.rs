@@ -873,28 +873,6 @@ pub fn emit_tma_kn_b_atoms(
     (up_map, up_cols): (&str, &str),
     bar_reg: &str,
     is_gated: bool,
-) {
-    emit_tma_kn_b_atoms_masked(
-        body, dtype, b_swz, tile_k, rows_b, tmap_reg, b_base_reg, n_reg, k_reg, g_reg,
-        (up_map, up_cols), bar_reg, is_gated, None,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_tma_kn_b_atoms_masked(
-    body: &mut Vec<String>,
-    dtype: MmaDType,
-    b_swz: SwizzleMode,
-    tile_k: u32,
-    rows_b: u32,
-    tmap_reg: &str,
-    b_base_reg: &str,
-    n_reg: &str,
-    k_reg: &str,
-    g_reg: Option<&str>,
-    (up_map, up_cols): (&str, &str),
-    bar_reg: &str,
-    is_gated: bool,
     mcast_mask: Option<&str>,
 ) {
     let elem_bytes = match dtype {
