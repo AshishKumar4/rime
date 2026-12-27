@@ -242,6 +242,8 @@ extraction() {
     echo "aeneas_lean.sh: $2 changed while it was extracted: run this again" >&2
     return 1
   fi
+  # A definition's comment names its source file, not its lines there, which any edit above it moves.
+  sed -E -i "/^ *Source: '/s/', lines [0-9]+:[0-9]+-[0-9]+:[0-9]+/'/g" "$from"/*.lean
   (cd "$from" && sha256sum ./*.lean > SHA256SUMS)
   # Kept whole under its name at once; another run's stays where it is whole too.
   making=$(mktemp -d "$extracted/.making.XXXXXX")

@@ -29,7 +29,7 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- Trait implementation: [core::num::niche_types::{impl core::clone::Clone for core::num::niche_types::NonZeroU32Inner}]
-    Source: '/rustc/library/core/src/num/niche_types.rs', lines 18:17-18:22; this code is generated from a macro invocation at: '/rustc/library/core/src/num/niche_types.rs', lines 117:0-142:1
+    Source: '/rustc/library/core/src/num/niche_types.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/niche_types.rs'
     Name pattern: [core::clone::Clone<core::num::niche_types::NonZeroU32Inner>] -/
 @[reducible, rust_trait_impl
   "core::clone::Clone<core::num::niche_types::NonZeroU32Inner>"]
@@ -39,7 +39,7 @@ def core.num.niche_types.NonZeroU32Inner.Insts.CoreCloneClone :
 }
 
 /-- Trait implementation: [core::num::niche_types::{impl core::clone::Clone for core::num::niche_types::NonZeroU64Inner}]
-    Source: '/rustc/library/core/src/num/niche_types.rs', lines 18:17-18:22; this code is generated from a macro invocation at: '/rustc/library/core/src/num/niche_types.rs', lines 117:0-142:1
+    Source: '/rustc/library/core/src/num/niche_types.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/niche_types.rs'
     Name pattern: [core::clone::Clone<core::num::niche_types::NonZeroU64Inner>] -/
 @[reducible, rust_trait_impl
   "core::clone::Clone<core::num::niche_types::NonZeroU64Inner>"]
@@ -49,7 +49,7 @@ def core.num.niche_types.NonZeroU64Inner.Insts.CoreCloneClone :
 }
 
 /-- Trait implementation: [core::num::niche_types::{impl core::marker::Copy for core::num::niche_types::NonZeroU32Inner}]
-    Source: '/rustc/library/core/src/num/niche_types.rs', lines 18:24-18:28; this code is generated from a macro invocation at: '/rustc/library/core/src/num/niche_types.rs', lines 117:0-142:1
+    Source: '/rustc/library/core/src/num/niche_types.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/niche_types.rs'
     Name pattern: [core::marker::Copy<core::num::niche_types::NonZeroU32Inner>] -/
 @[reducible, rust_trait_impl
   "core::marker::Copy<core::num::niche_types::NonZeroU32Inner>"]
@@ -59,7 +59,7 @@ def core.num.niche_types.NonZeroU32Inner.Insts.CoreMarkerCopy :
 }
 
 /-- Trait implementation: [core::num::niche_types::{impl core::marker::Copy for core::num::niche_types::NonZeroU64Inner}]
-    Source: '/rustc/library/core/src/num/niche_types.rs', lines 18:24-18:28; this code is generated from a macro invocation at: '/rustc/library/core/src/num/niche_types.rs', lines 117:0-142:1
+    Source: '/rustc/library/core/src/num/niche_types.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/niche_types.rs'
     Name pattern: [core::marker::Copy<core::num::niche_types::NonZeroU64Inner>] -/
 @[reducible, rust_trait_impl
   "core::marker::Copy<core::num::niche_types::NonZeroU64Inner>"]
@@ -69,7 +69,7 @@ def core.num.niche_types.NonZeroU64Inner.Insts.CoreMarkerCopy :
 }
 
 /-- Trait implementation: [core::num::nonzero::{impl core::num::nonzero::ZeroablePrimitive<core::num::niche_types::NonZeroU32Inner> for u32}]
-    Source: '/rustc/library/core/src/num/nonzero.rs', lines 47:12-47:56; this code is generated from a macro invocation at: '/rustc/library/core/src/num/nonzero.rs', lines 54:0-68:1
+    Source: '/rustc/library/core/src/num/nonzero.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/nonzero.rs'
     Name pattern: [core::num::nonzero::ZeroablePrimitive<u32, core::num::niche_types::NonZeroU32Inner>] -/
 @[reducible, rust_trait_impl
   "core::num::nonzero::ZeroablePrimitive<u32, core::num::niche_types::NonZeroU32Inner>"]
@@ -81,7 +81,7 @@ def U32.Insts.CoreNumNonzeroZeroablePrimitiveNonZeroU32Inner :
 }
 
 /-- Trait implementation: [core::num::nonzero::{impl core::num::nonzero::ZeroablePrimitive<core::num::niche_types::NonZeroU64Inner> for u64}]
-    Source: '/rustc/library/core/src/num/nonzero.rs', lines 47:12-47:56; this code is generated from a macro invocation at: '/rustc/library/core/src/num/nonzero.rs', lines 54:0-68:1
+    Source: '/rustc/library/core/src/num/nonzero.rs'; this code is generated from a macro invocation at: '/rustc/library/core/src/num/nonzero.rs'
     Name pattern: [core::num::nonzero::ZeroablePrimitive<u64, core::num::niche_types::NonZeroU64Inner>] -/
 @[reducible, rust_trait_impl
   "core::num::nonzero::ZeroablePrimitive<u64, core::num::niche_types::NonZeroU64Inner>"]
@@ -93,12 +93,12 @@ def U64.Insts.CoreNumNonzeroZeroablePrimitiveNonZeroU64Inner :
 }
 
 /-- [rime_facts::calibrator_bytes::FORMAT]
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 13:0-13:42 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 @[global_simps, irreducible]
 def calibrator_bytes.FORMAT : Std.U64 := 3561328484874545522#u64
 
 /-- [rime_facts::calibrator_bytes::put_u16]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 41:0-43:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.put_u16
   (out : alloc.vec.Vec Std.U8) (value : Std.U16) :
   Result (alloc.vec.Vec Std.U8)
@@ -108,7 +108,7 @@ def calibrator_bytes.put_u16
   alloc.vec.Vec.extend_from_slice core.clone.CloneU8 out s
 
 /-- [rime_facts::calibrator_bytes::put_u64]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 45:0-47:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.put_u64
   (out : alloc.vec.Vec Std.U8) (value : Std.U64) :
   Result (alloc.vec.Vec Std.U8)
@@ -118,7 +118,7 @@ def calibrator_bytes.put_u64
   alloc.vec.Vec.extend_from_slice core.clone.CloneU8 out s
 
 /-- [rime_facts::calibrator_bytes::put_f64]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 49:0-51:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.put_f64
   (out : alloc.vec.Vec Std.U8) (value : F64) :
   Result (alloc.vec.Vec Std.U8)
@@ -127,7 +127,7 @@ def calibrator_bytes.put_f64
   calibrator_bytes.put_u64 out i
 
 /-- [rime_facts::calibrator_bytes::put_text]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 53:0-56:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.put_text
   (out : alloc.vec.Vec Std.U8) (text : Slice Std.U8) :
   Result (alloc.vec.Vec Std.U8)
@@ -138,7 +138,7 @@ def calibrator_bytes.put_text
   alloc.vec.Vec.extend_from_slice core.clone.CloneU8 out1 text
 
 /-- [rime_facts::calibrator_bytes::put_row]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 58:0-64:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.put_row
   (out : alloc.vec.Vec Std.U8) (row : calibrator_bytes.Row) :
   Result (alloc.vec.Vec Std.U8)
@@ -152,7 +152,7 @@ def calibrator_bytes.put_row
   calibrator_bytes.put_u64 out4 row.count
 
 /-- [rime_facts::calibrator_bytes::put_rows]: loop body 0:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 69:4-72:5 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 @[rust_loop_body]
 def calibrator_bytes.put_rows_loop.body
   (rows : Slice calibrator_bytes.Row) (out : alloc.vec.Vec Std.U8)
@@ -170,7 +170,7 @@ def calibrator_bytes.put_rows_loop.body
   else ok (done out)
 
 /-- [rime_facts::calibrator_bytes::put_rows]: loop 0:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 69:4-72:5 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 @[rust_loop]
 def calibrator_bytes.put_rows_loop
   (out : alloc.vec.Vec Std.U8) (rows : Slice calibrator_bytes.Row)
@@ -182,7 +182,7 @@ def calibrator_bytes.put_rows_loop
     (out, i)
 
 /-- [rime_facts::calibrator_bytes::put_rows]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 66:0-73:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.put_rows
   (out : alloc.vec.Vec Std.U8) (rows : Slice calibrator_bytes.Row) :
   Result (alloc.vec.Vec Std.U8)
@@ -193,7 +193,7 @@ def calibrator_bytes.put_rows
   calibrator_bytes.put_rows_loop out1 rows 0#usize
 
 /-- [rime_facts::calibrator_bytes::put_node]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 75:0-80:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.put_node
   (out : alloc.vec.Vec Std.U8) (node : gbdt.TreeNode) :
   Result (alloc.vec.Vec Std.U8)
@@ -204,7 +204,7 @@ def calibrator_bytes.put_node
   calibrator_bytes.put_f64 out3 node.value
 
 /-- [rime_facts::calibrator_bytes::put_tree]: loop body 0:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 85:4-88:5 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 @[rust_loop_body]
 def calibrator_bytes.put_tree_loop.body
   (v : alloc.vec.Vec gbdt.TreeNode) (out : alloc.vec.Vec Std.U8)
@@ -224,7 +224,7 @@ def calibrator_bytes.put_tree_loop.body
   else ok (done out)
 
 /-- [rime_facts::calibrator_bytes::put_tree]: loop 0:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 85:4-88:5 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 @[rust_loop]
 def calibrator_bytes.put_tree_loop
   (out : alloc.vec.Vec Std.U8) (v : alloc.vec.Vec gbdt.TreeNode)
@@ -236,7 +236,7 @@ def calibrator_bytes.put_tree_loop
     (out, i)
 
 /-- [rime_facts::calibrator_bytes::put_tree]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 82:0-89:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.put_tree
   (out : alloc.vec.Vec Std.U8) (tree : gbdt.RegressionTree) :
   Result (alloc.vec.Vec Std.U8)
@@ -247,7 +247,7 @@ def calibrator_bytes.put_tree
   calibrator_bytes.put_tree_loop out1 tree.nodes 0#usize
 
 /-- [rime_facts::calibrator_bytes::put_member]: loop body 0:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 95:4-98:5 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 @[rust_loop_body]
 def calibrator_bytes.put_member_loop.body
   (v : alloc.vec.Vec gbdt.RegressionTree) (out : alloc.vec.Vec Std.U8)
@@ -267,7 +267,7 @@ def calibrator_bytes.put_member_loop.body
   else ok (done out)
 
 /-- [rime_facts::calibrator_bytes::put_member]: loop 0:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 95:4-98:5 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 @[rust_loop]
 def calibrator_bytes.put_member_loop
   (out : alloc.vec.Vec Std.U8) (v : alloc.vec.Vec gbdt.RegressionTree)
@@ -279,7 +279,7 @@ def calibrator_bytes.put_member_loop
     (out, i)
 
 /-- [rime_facts::calibrator_bytes::put_member]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 91:0-99:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.put_member
   (out : alloc.vec.Vec Std.U8) (member : gbdt.GbdtMember) :
   Result (alloc.vec.Vec Std.U8)
@@ -291,7 +291,7 @@ def calibrator_bytes.put_member
   calibrator_bytes.put_member_loop out2 member.trees 0#usize
 
 /-- [rime_facts::calibrator_bytes::put_ensemble]: loop body 0:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 108:4-111:5 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 @[rust_loop_body]
 def calibrator_bytes.put_ensemble_loop.body
   (v : alloc.vec.Vec gbdt.GbdtMember) (out : alloc.vec.Vec Std.U8)
@@ -311,7 +311,7 @@ def calibrator_bytes.put_ensemble_loop.body
   else ok (done out)
 
 /-- [rime_facts::calibrator_bytes::put_ensemble]: loop 0:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 108:4-111:5 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 @[rust_loop]
 def calibrator_bytes.put_ensemble_loop
   (out : alloc.vec.Vec Std.U8) (v : alloc.vec.Vec gbdt.GbdtMember)
@@ -323,7 +323,7 @@ def calibrator_bytes.put_ensemble_loop
     (out, i)
 
 /-- [rime_facts::calibrator_bytes::put_ensemble]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 101:0-112:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.put_ensemble
   (out : alloc.vec.Vec Std.U8) (ensemble : gbdt.GbdtEnsemble) :
   Result (alloc.vec.Vec Std.U8)
@@ -339,7 +339,7 @@ def calibrator_bytes.put_ensemble
   calibrator_bytes.put_ensemble_loop out5 ensemble.members 0#usize
 
 /-- [rime_facts::calibrator_bytes::encode]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 115:0-136:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.encode
   (fitted : calibrator_bytes.Fitted) (ensemble : Option gbdt.GbdtEnsemble) :
   Result (alloc.vec.Vec Std.U8)
@@ -367,7 +367,7 @@ def calibrator_bytes.encode
     calibrator_bytes.put_ensemble out11 ensemble1
 
 /-- [rime_facts::calibrator_bytes::read_u16]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 141:0-146:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.read_u16
   (bytes : Slice Std.U8) («at» : Std.Usize) :
   Result (Option (Std.U16 × Std.Usize))
@@ -386,7 +386,7 @@ def calibrator_bytes.read_u16
     ok (some (i5, i6))
 
 /-- [rime_facts::calibrator_bytes::read_u64]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 148:0-163:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.read_u64
   (bytes : Slice Std.U8) («at» : Std.Usize) :
   Result (Option (Std.U64 × Std.Usize))
@@ -418,7 +418,7 @@ def calibrator_bytes.read_u64
     ok (some (value, i17))
 
 /-- [rime_facts::calibrator_bytes::read_f64]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 165:0-168:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.read_f64
   (bytes : Slice Std.U8) («at» : Std.Usize) :
   Result (Option (F64 × Std.Usize))
@@ -435,7 +435,7 @@ def calibrator_bytes.read_f64
       (F64 × Std.Usize) residual
 
 /-- [rime_facts::calibrator_bytes::read_text]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 170:0-177:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.read_text
   (bytes : Slice Std.U8) («at» : Std.Usize) :
   Result (Option ((alloc.vec.Vec Std.U8) × Std.Usize))
@@ -464,7 +464,7 @@ def calibrator_bytes.read_text
       ((alloc.vec.Vec Std.U8) × Std.Usize) residual
 
 /-- [rime_facts::calibrator_bytes::read_row]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 179:0-195:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.read_row
   (bytes : Slice Std.U8) («at» : Std.Usize) :
   Result (Option (calibrator_bytes.Row × Std.Usize))
@@ -512,7 +512,7 @@ def calibrator_bytes.read_row
       (calibrator_bytes.Row × Std.Usize) residual
 
 /-- [rime_facts::calibrator_bytes::read_rows]: loop body 0:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 201:4-212:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 @[rust_loop_body]
 def calibrator_bytes.read_rows_loop.body
   (bytes : Slice Std.U8) (len : Std.U64) («at» : Std.Usize)
@@ -533,7 +533,7 @@ def calibrator_bytes.read_rows_loop.body
   else ok (done (some (rows, «at»)))
 
 /-- [rime_facts::calibrator_bytes::read_rows]: loop 0:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 201:4-212:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 @[rust_loop]
 def calibrator_bytes.read_rows_loop
   (bytes : Slice Std.U8) (len : Std.U64) («at» : Std.Usize)
@@ -546,7 +546,7 @@ def calibrator_bytes.read_rows_loop
     («at», rows, i)
 
 /-- [rime_facts::calibrator_bytes::read_rows]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 197:0-212:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.read_rows
   (bytes : Slice Std.U8) («at» : Std.Usize) :
   Result (Option ((alloc.vec.Vec calibrator_bytes.Row) × Std.Usize))
@@ -563,7 +563,7 @@ def calibrator_bytes.read_rows
       ((alloc.vec.Vec calibrator_bytes.Row) × Std.Usize) residual
 
 /-- [rime_facts::calibrator_bytes::read_node]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 214:0-228:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.read_node
   (bytes : Slice Std.U8) («at» : Std.Usize) :
   Result (Option (gbdt.TreeNode × Std.Usize))
@@ -603,7 +603,7 @@ def calibrator_bytes.read_node
       (gbdt.TreeNode × Std.Usize) residual
 
 /-- [rime_facts::calibrator_bytes::read_tree]: loop body 0:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 234:4-245:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 @[rust_loop_body]
 def calibrator_bytes.read_tree_loop.body
   (bytes : Slice Std.U8) (len : Std.U64) («at» : Std.Usize)
@@ -624,7 +624,7 @@ def calibrator_bytes.read_tree_loop.body
   else ok (done (some ({ nodes }, «at»)))
 
 /-- [rime_facts::calibrator_bytes::read_tree]: loop 0:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 234:4-245:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 @[rust_loop]
 def calibrator_bytes.read_tree_loop
   (bytes : Slice Std.U8) (len : Std.U64) («at» : Std.Usize)
@@ -637,7 +637,7 @@ def calibrator_bytes.read_tree_loop
     («at», nodes, i)
 
 /-- [rime_facts::calibrator_bytes::read_tree]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 230:0-245:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.read_tree
   (bytes : Slice Std.U8) («at» : Std.Usize) :
   Result (Option (gbdt.RegressionTree × Std.Usize))
@@ -654,7 +654,7 @@ def calibrator_bytes.read_tree
       (gbdt.RegressionTree × Std.Usize) residual
 
 /-- [rime_facts::calibrator_bytes::read_member]: loop body 0:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 252:4-263:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 @[rust_loop_body]
 def calibrator_bytes.read_member_loop.body
   (bytes : Slice Std.U8) (base_score : F64) (len : Std.U64)
@@ -676,7 +676,7 @@ def calibrator_bytes.read_member_loop.body
   else ok (done (some ({ base_score, trees }, «at»)))
 
 /-- [rime_facts::calibrator_bytes::read_member]: loop 0:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 252:4-263:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 @[rust_loop]
 def calibrator_bytes.read_member_loop
   (bytes : Slice Std.U8) (base_score : F64) (len : Std.U64)
@@ -690,7 +690,7 @@ def calibrator_bytes.read_member_loop
     («at», trees, i)
 
 /-- [rime_facts::calibrator_bytes::read_member]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 247:0-263:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.read_member
   (bytes : Slice Std.U8) («at» : Std.Usize) :
   Result (Option (gbdt.GbdtMember × Std.Usize))
@@ -715,7 +715,7 @@ def calibrator_bytes.read_member
       (gbdt.GbdtMember × Std.Usize) residual
 
 /-- [rime_facts::calibrator_bytes::read_ensemble]: loop body 0:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 276:4-296:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 @[rust_loop_body]
 def calibrator_bytes.read_ensemble_loop.body
   (bytes : Slice Std.U8) (feature_dim : Std.U64) (oob_var : F64)
@@ -741,7 +741,7 @@ def calibrator_bytes.read_ensemble_loop.body
       «at»)))
 
 /-- [rime_facts::calibrator_bytes::read_ensemble]: loop 0:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 276:4-296:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 @[rust_loop]
 def calibrator_bytes.read_ensemble_loop
   (bytes : Slice Std.U8) (feature_dim : Std.U64) (oob_var : F64)
@@ -755,7 +755,7 @@ def calibrator_bytes.read_ensemble_loop
     («at», members, i)
 
 /-- [rime_facts::calibrator_bytes::read_ensemble]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 265:0-296:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.read_ensemble
   (bytes : Slice Std.U8) («at» : Std.Usize) :
   Result (Option (gbdt.GbdtEnsemble × Std.Usize))
@@ -809,7 +809,7 @@ def calibrator_bytes.read_ensemble
       (gbdt.GbdtEnsemble × Std.Usize) residual
 
 /-- [rime_facts::calibrator_bytes::read_fitted]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 298:0-324:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.read_fitted
   (bytes : Slice Std.U8) («at» : Std.Usize) :
   Result (Option (calibrator_bytes.Fitted × Std.Usize))
@@ -913,7 +913,7 @@ def calibrator_bytes.read_fitted
       (calibrator_bytes.Fitted × Std.Usize) residual
 
 /-- [rime_facts::calibrator_bytes::read_optional_ensemble]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 326:0-334:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.read_optional_ensemble
   (bytes : Slice Std.U8) («at» : Std.Usize) :
   Result (Option ((Option gbdt.GbdtEnsemble) × Std.Usize))
@@ -940,7 +940,7 @@ def calibrator_bytes.read_optional_ensemble
       ((Option gbdt.GbdtEnsemble) × Std.Usize) residual
 
 /-- [rime_facts::calibrator_bytes::decode]:
-    Source: 'crates/rime-facts/src/calibrator_bytes.rs', lines 337:0-349:1 -/
+    Source: 'crates/rime-facts/src/calibrator_bytes.rs' -/
 def calibrator_bytes.decode
   (bytes : Slice Std.U8) :
   Result (Option (calibrator_bytes.Fitted × (Option gbdt.GbdtEnsemble)))
@@ -978,7 +978,7 @@ def calibrator_bytes.decode
       (calibrator_bytes.Fitted × (Option gbdt.GbdtEnsemble)) residual
 
 /-- [rime_facts::catalog::{rime_facts::catalog::RegisterRaises}::below]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 28:4-35:5
+    Source: 'crates/rime-facts/src/catalog.rs'
     Visibility: public -/
 def catalog.RegisterRaises.below
   (self : catalog.RegisterRaises) (registers : Std.I64) : Result Std.I64 := do
@@ -990,30 +990,30 @@ def catalog.RegisterRaises.below
   i * self.step
 
 /-- [rime_facts::catalog::SETMAXNREG]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 38:0-42:2
+    Source: 'crates/rime-facts/src/catalog.rs'
     Visibility: public -/
 @[global_simps, irreducible]
 def catalog.SETMAXNREG : catalog.RegisterRaises :=
   { lowest := 24#i64, highest := 256#i64, step := 8#i64 }
 
 /-- [rime_facts::exact::SUM_LIMBS]
-    Source: 'crates/rime-facts/src/exact.rs', lines 12:0-12:32
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 @[global_simps, irreducible] def exact.SUM_LIMBS : Std.Usize := 34#usize
 
 /-- [rime_facts::exact::INFINITY_BITS]
-    Source: 'crates/rime-facts/src/exact.rs', lines 15:0-15:49 -/
+    Source: 'crates/rime-facts/src/exact.rs' -/
 @[global_simps, irreducible]
 def exact.INFINITY_BITS : Std.U64 := 9218868437227405312#u64
 
 /-- [rime_facts::exact::QUIET_NAN_BITS]
-    Source: 'crates/rime-facts/src/exact.rs', lines 18:0-18:54
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 @[global_simps, irreducible]
 def exact.QUIET_NAN_BITS : Std.U64 := 9221120237041090560#u64
 
 /-- [rime_facts::exact::{impl core::default::Default for rime_facts::exact::ExactSum}::default]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 38:4-44:5
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 def exact.ExactSum.Insts.CoreDefaultDefault.default
   : Result exact.ExactSum := do
@@ -1021,20 +1021,20 @@ def exact.ExactSum.Insts.CoreDefaultDefault.default
   ok { limbs := a, non_finite := (F64.ofBits 0#64), terms := 0#u64 }
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::new]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 48:4-50:5
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 def exact.ExactSum.new : Result exact.ExactSum := do
   exact.ExactSum.Insts.CoreDefaultDefault.default
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::reset]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 53:4-57:5
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 def exact.ExactSum.reset (self : exact.ExactSum) : Result exact.ExactSum := do
   let a := Array.repeat 34#usize 0#u64
   ok { limbs := a, non_finite := (F64.ofBits 0#64), terms := 0#u64 }
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::subtract_at]: loop body 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 211:8-216:9 -/
+    Source: 'crates/rime-facts/src/exact.rs' -/
 @[rust_loop_body]
 def exact.ExactSum.subtract_at_loop.body
   (a : Array Std.U64 34#usize) (borrow : Std.U64) (i : Std.Usize) :
@@ -1055,7 +1055,7 @@ def exact.ExactSum.subtract_at_loop.body
   else ok (done a)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::subtract_at]: loop 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 211:8-216:9 -/
+    Source: 'crates/rime-facts/src/exact.rs' -/
 @[rust_loop]
 def exact.ExactSum.subtract_at_loop
   (a : Array Std.U64 34#usize) (borrow : Std.U64) (i : Std.Usize) :
@@ -1067,7 +1067,7 @@ def exact.ExactSum.subtract_at_loop
     (a, borrow, i)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::subtract_at]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 201:4-217:5 -/
+    Source: 'crates/rime-facts/src/exact.rs' -/
 def exact.ExactSum.subtract_at
   (self : exact.ExactSum) (limb : Std.Usize) (low : Std.U64) (high : Std.U64) :
   Result exact.ExactSum
@@ -1089,7 +1089,7 @@ def exact.ExactSum.subtract_at
   ok { self with limbs := a3 }
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::add_at]: loop body 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 191:8-196:9 -/
+    Source: 'crates/rime-facts/src/exact.rs' -/
 @[rust_loop_body]
 def exact.ExactSum.add_at_loop.body
   (a : Array Std.U64 34#usize) (carry : Std.U64) (i : Std.Usize) :
@@ -1110,7 +1110,7 @@ def exact.ExactSum.add_at_loop.body
   else ok (done a)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::add_at]: loop 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 191:8-196:9 -/
+    Source: 'crates/rime-facts/src/exact.rs' -/
 @[rust_loop]
 def exact.ExactSum.add_at_loop
   (a : Array Std.U64 34#usize) (carry : Std.U64) (i : Std.Usize) :
@@ -1121,7 +1121,7 @@ def exact.ExactSum.add_at_loop
     (a, carry, i)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::add_at]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 180:4-197:5 -/
+    Source: 'crates/rime-facts/src/exact.rs' -/
 def exact.ExactSum.add_at
   (self : exact.ExactSum) (limb : Std.Usize) (low : Std.U64) (high : Std.U64) :
   Result exact.ExactSum
@@ -1143,7 +1143,7 @@ def exact.ExactSum.add_at
   ok { self with limbs := a3 }
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::add_scaled]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 68:4-113:5
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 def exact.ExactSum.add_scaled
   (self : exact.ExactSum) (x : F64) (t : Std.Usize) :
@@ -1208,14 +1208,14 @@ def exact.ExactSum.add_scaled
   else ok { self with non_finite := (IEEEFloat.add self.non_finite x) }
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::add]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 61:4-63:5
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 def exact.ExactSum.add
   (self : exact.ExactSum) (x : F64) : Result exact.ExactSum := do
   exact.ExactSum.add_scaled self x 0#usize
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::add_times]: loop body 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 118:8-123:9
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 @[rust_loop_body]
 def exact.ExactSum.add_times_loop.body
@@ -1238,7 +1238,7 @@ def exact.ExactSum.add_times_loop.body
   else ok (done self)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::add_times]: loop 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 118:8-123:9
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 @[rust_loop]
 def exact.ExactSum.add_times_loop
@@ -1251,7 +1251,7 @@ def exact.ExactSum.add_times_loop
     (self, t)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::add_times]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 116:4-124:5
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 @[reducible]
 def exact.ExactSum.add_times
@@ -1261,7 +1261,7 @@ def exact.ExactSum.add_times
   exact.ExactSum.add_times_loop self n x scale 0#usize
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::merge]: loop body 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 130:8-137:9
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 @[rust_loop_body]
 def exact.ExactSum.merge_loop.body
@@ -1285,7 +1285,7 @@ def exact.ExactSum.merge_loop.body
   else ok (done (self, other))
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::merge]: loop 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 130:8-137:9
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 @[rust_loop]
 def exact.ExactSum.merge_loop
@@ -1299,7 +1299,7 @@ def exact.ExactSum.merge_loop
     (self, carry, i)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::merge]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 127:4-140:5
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 def exact.ExactSum.merge
   (self : exact.ExactSum) (other : exact.ExactSum) :
@@ -1316,7 +1316,7 @@ def exact.ExactSum.merge
     }
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::is_finite]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 144:4-146:5
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 def exact.ExactSum.is_finite (self : exact.ExactSum) : Result Bool := do
   if self.non_finite == (F64.ofBits 0#64)
@@ -1324,7 +1324,7 @@ def exact.ExactSum.is_finite (self : exact.ExactSum) : Result Bool := do
   else ok false
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::at_least]: loop body 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 153:8-160:9
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 @[rust_loop_body]
 def exact.ExactSum.at_least_loop.body
@@ -1346,7 +1346,7 @@ def exact.ExactSum.at_least_loop.body
   else ok (done top)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::at_least]: loop 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 153:8-160:9
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 @[rust_loop]
 def exact.ExactSum.at_least_loop
@@ -1360,7 +1360,7 @@ def exact.ExactSum.at_least_loop
     (borrow, top, i)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::at_least]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 149:4-162:5
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 def exact.ExactSum.at_least
   (self : exact.ExactSum) (other : exact.ExactSum) : Result Bool := do
@@ -1369,7 +1369,7 @@ def exact.ExactSum.at_least
   ok (i = 0#u64)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::is_zero]: loop body 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 167:8-169:9
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 @[rust_loop_body]
 def exact.ExactSum.is_zero_loop.body
@@ -1386,7 +1386,7 @@ def exact.ExactSum.is_zero_loop.body
   else ok (done i)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::is_zero]: loop 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 167:8-169:9
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 @[rust_loop]
 def exact.ExactSum.is_zero_loop
@@ -1396,14 +1396,14 @@ def exact.ExactSum.is_zero_loop
     i
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::is_zero]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 165:4-171:5
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 def exact.ExactSum.is_zero (self : exact.ExactSum) : Result Bool := do
   let i ← exact.ExactSum.is_zero_loop self 0#usize
   ok (i = exact.SUM_LIMBS)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::is_negative]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 174:4-176:5
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 def exact.ExactSum.is_negative (self : exact.ExactSum) : Result Bool := do
   let i ← exact.SUM_LIMBS - 1#usize
@@ -1412,7 +1412,7 @@ def exact.ExactSum.is_negative (self : exact.ExactSum) : Result Bool := do
   ok (i2 = 1#u64)
 
 /-- [rime_facts::exact::any_below]: loop body 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 301:4-303:5 -/
+    Source: 'crates/rime-facts/src/exact.rs' -/
 @[rust_loop_body]
 def exact.any_below_loop.body
   (limbs : Array Std.U64 34#usize) (limb : Std.Usize) (i : Std.Usize) :
@@ -1428,7 +1428,7 @@ def exact.any_below_loop.body
   else ok (done i)
 
 /-- [rime_facts::exact::any_below]: loop 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 301:4-303:5 -/
+    Source: 'crates/rime-facts/src/exact.rs' -/
 @[rust_loop]
 def exact.any_below_loop
   (limbs : Array Std.U64 34#usize) (limb : Std.Usize) (i : Std.Usize) :
@@ -1439,7 +1439,7 @@ def exact.any_below_loop
     i
 
 /-- [rime_facts::exact::any_below]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 298:0-305:1 -/
+    Source: 'crates/rime-facts/src/exact.rs' -/
 def exact.any_below
   (limbs : Array Std.U64 34#usize) («at» : Std.Usize) : Result Bool := do
   let limb ← «at» / 64#usize
@@ -1454,7 +1454,7 @@ def exact.any_below
     ok (¬ b)
 
 /-- [rime_facts::exact::bit_at]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 293:0-295:1 -/
+    Source: 'crates/rime-facts/src/exact.rs' -/
 def exact.bit_at
   (limbs : Array Std.U64 34#usize) («at» : Std.Usize) : Result Bool := do
   let i ← «at» / 64#usize
@@ -1465,7 +1465,7 @@ def exact.bit_at
   ok (i4 = 1#u64)
 
 /-- [rime_facts::exact::bits_from]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 281:0-290:1 -/
+    Source: 'crates/rime-facts/src/exact.rs' -/
 def exact.bits_from
   (limbs : Array Std.U64 34#usize) («from» : Std.Usize) :
   Result Std.U64
@@ -1487,7 +1487,7 @@ def exact.bits_from
       low + i4
 
 /-- [rime_facts::exact::negate]: loop body 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 269:4-276:5 -/
+    Source: 'crates/rime-facts/src/exact.rs' -/
 @[rust_loop_body]
 def exact.negate_loop.body
   (limbs : Array Std.U64 34#usize) (carry : Std.U64) (i : Std.Usize) :
@@ -1509,7 +1509,7 @@ def exact.negate_loop.body
   else ok (done limbs)
 
 /-- [rime_facts::exact::negate]: loop 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 269:4-276:5 -/
+    Source: 'crates/rime-facts/src/exact.rs' -/
 @[rust_loop]
 def exact.negate_loop
   (limbs : Array Std.U64 34#usize) (carry : Std.U64) (i : Std.Usize) :
@@ -1520,14 +1520,14 @@ def exact.negate_loop
     (limbs, carry, i)
 
 /-- [rime_facts::exact::negate]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 266:0-277:1 -/
+    Source: 'crates/rime-facts/src/exact.rs' -/
 @[reducible]
 def exact.negate
   (limbs : Array Std.U64 34#usize) : Result (Array Std.U64 34#usize) := do
   exact.negate_loop limbs 1#u64 0#usize
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::finish]: loop body 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 235:8-237:9
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 @[rust_loop_body]
 def exact.ExactSum.finish_loop.body
@@ -1544,7 +1544,7 @@ def exact.ExactSum.finish_loop.body
   else ok (done top)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::finish]: loop 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 235:8-237:9
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 @[rust_loop]
 def exact.ExactSum.finish_loop
@@ -1556,7 +1556,7 @@ def exact.ExactSum.finish_loop
     top
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::finish]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 222:4-262:5
+    Source: 'crates/rime-facts/src/exact.rs'
     Visibility: public -/
 def exact.ExactSum.finish (self : exact.ExactSum) : Result F64 := do
   let b ← lift (core.f64.is_finite self.non_finite)
@@ -1620,19 +1620,19 @@ def exact.ExactSum.finish (self : exact.ExactSum) : Result F64 := do
     else ok self.non_finite
 
 /-- [rime_facts::gbdt::RESIDUAL_FEATURE_COUNT]
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 27:0-27:45
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 @[global_simps, irreducible]
 def gbdt.RESIDUAL_FEATURE_COUNT : Std.Usize := 23#usize
 
 /-- [rime_facts::gbdt::RIME_PRICED_FEATURE_IDX]
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 31:0-31:46
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 @[global_simps, irreducible]
 def gbdt.RIME_PRICED_FEATURE_IDX : Std.Usize := 21#usize
 
 /-- [rime_facts::gbdt::rime_priced]: loop body 0:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 81:4-95:1
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 @[rust_loop_body]
 def gbdt.rime_priced_loop.body
@@ -1658,7 +1658,7 @@ def gbdt.rime_priced_loop.body
       else ok (done (core.result.Result.Err gbdt.FeatureFault.Provenance))
 
 /-- [rime_facts::gbdt::rime_priced]: loop 0:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 81:4-95:1
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 @[rust_loop]
 def gbdt.rime_priced_loop
@@ -1670,7 +1670,7 @@ def gbdt.rime_priced_loop
     i
 
 /-- [rime_facts::gbdt::rime_priced]:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 76:0-95:1
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 def gbdt.rime_priced
   (features : Slice F64) :
@@ -1682,7 +1682,7 @@ def gbdt.rime_priced
   else gbdt.rime_priced_loop features 0#usize
 
 /-- [rime_facts::gbdt::node_fault]:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 502:0-519:1 -/
+    Source: 'crates/rime-facts/src/gbdt.rs' -/
 def gbdt.node_fault
   (node : gbdt.TreeNode) (idx : Std.Usize) (n : Std.Usize)
   (feature_dim : Std.Usize) :
@@ -1717,7 +1717,7 @@ def gbdt.node_fault
   else ok (some gbdt.TreeFault.NonFinite)
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::RegressionTree}::fault]: loop body 0:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 532:8-537:9
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 @[rust_loop_body]
 def gbdt.RegressionTree.fault_loop.body
@@ -1743,7 +1743,7 @@ def gbdt.RegressionTree.fault_loop.body
   else ok (done found)
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::RegressionTree}::fault]: loop 0:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 532:8-537:9
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 @[rust_loop]
 def gbdt.RegressionTree.fault_loop
@@ -1757,7 +1757,7 @@ def gbdt.RegressionTree.fault_loop
     (found, idx)
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::RegressionTree}::fault]:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 525:4-539:5
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 def gbdt.RegressionTree.fault
   (self : gbdt.RegressionTree) (feature_dim : Std.Usize) :
@@ -1769,7 +1769,7 @@ def gbdt.RegressionTree.fault
   else gbdt.RegressionTree.fault_loop self.nodes feature_dim n none 0#usize
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::RegressionTree}::has_split]:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 560:4-566:5
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 def gbdt.RegressionTree.has_split
   (self : gbdt.RegressionTree) : Result Bool := do
@@ -1783,7 +1783,7 @@ def gbdt.RegressionTree.has_split
     ok (tn.left != 0#u16)
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::RegressionTree}::predict]: loop body 0:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 574:8-581:9
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 @[rust_loop_body]
 def gbdt.RegressionTree.predict_loop.body
@@ -1805,7 +1805,7 @@ def gbdt.RegressionTree.predict_loop.body
   else ok (done (self.nodes, idx))
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::RegressionTree}::predict]: loop 0:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 574:8-581:9
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 @[rust_loop]
 def gbdt.RegressionTree.predict_loop
@@ -1817,7 +1817,7 @@ def gbdt.RegressionTree.predict_loop
     idx
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::RegressionTree}::predict]:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 572:4-583:5
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 def gbdt.RegressionTree.predict
   (self : gbdt.RegressionTree) (features : Slice F64) : Result F64 := do
@@ -1828,7 +1828,7 @@ def gbdt.RegressionTree.predict
   ok tn.value
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::GbdtMember}::has_learned_split]: loop body 0:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 609:8-616:5
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 @[rust_loop_body]
 def gbdt.GbdtMember.has_learned_split_loop.body
@@ -1849,7 +1849,7 @@ def gbdt.GbdtMember.has_learned_split_loop.body
   else ok (done false)
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::GbdtMember}::has_learned_split]: loop 0:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 609:8-616:5
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 @[rust_loop]
 def gbdt.GbdtMember.has_learned_split_loop
@@ -1859,7 +1859,7 @@ def gbdt.GbdtMember.has_learned_split_loop
     i
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::GbdtMember}::has_learned_split]:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 607:4-616:5
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 @[reducible]
 def gbdt.GbdtMember.has_learned_split
@@ -1867,7 +1867,7 @@ def gbdt.GbdtMember.has_learned_split
   gbdt.GbdtMember.has_learned_split_loop self 0#usize
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::GbdtMember}::predict]: loop body 0:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 623:8-626:9
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 @[rust_loop_body]
 def gbdt.GbdtMember.predict_loop.body
@@ -1887,7 +1887,7 @@ def gbdt.GbdtMember.predict_loop.body
   else ok (done out)
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::GbdtMember}::predict]: loop 0:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 623:8-626:9
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 @[rust_loop]
 def gbdt.GbdtMember.predict_loop
@@ -1900,7 +1900,7 @@ def gbdt.GbdtMember.predict_loop
     (out, i)
 
 /-- [rime_facts::gbdt::{rime_facts::gbdt::GbdtMember}::predict]:
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 620:4-628:5
+    Source: 'crates/rime-facts/src/gbdt.rs'
     Visibility: public -/
 @[reducible]
 def gbdt.GbdtMember.predict
@@ -1908,7 +1908,7 @@ def gbdt.GbdtMember.predict
   gbdt.GbdtMember.predict_loop self.trees features self.base_score 0#usize
 
 /-- [rime_facts::{rime_facts::TargetSm}::from_u16]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 111:4-139:5
+    Source: 'crates/rime-facts/src/lib.rs'
     Visibility: public -/
 def TargetSm.from_u16 (code : Std.U16) : Result (Option TargetSm) := do
   match code with
@@ -1939,14 +1939,14 @@ def TargetSm.from_u16 (code : Std.U16) : Result (Option TargetSm) := do
   | _ => ok none
 
 /-- [rime_facts::{rime_facts::TargetSm}::as_u16]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 141:4-143:5
+    Source: 'crates/rime-facts/src/lib.rs'
     Visibility: public -/
 def TargetSm.as_u16 (self : TargetSm) : Result Std.U16 := do
   let self1 := read_discriminant self
   ok (UScalar.cast .U16 self1)
 
 /-- [rime_facts::{rime_facts::TargetSm}::min_ptx_isa]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 176:4-189:5
+    Source: 'crates/rime-facts/src/lib.rs'
     Visibility: public -/
 def TargetSm.min_ptx_isa
   (self : TargetSm) : Result (Option (Std.U32 × Std.U32)) := do
@@ -1977,7 +1977,7 @@ def TargetSm.min_ptx_isa
   | TargetSm.Tpu7x => ok none
 
 /-- [rime_facts::{rime_facts::TargetSm}::compute_capability]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 192:4-207:5
+    Source: 'crates/rime-facts/src/lib.rs'
     Visibility: public -/
 def TargetSm.compute_capability
   (self : TargetSm) : Result (Option (Std.U32 × Std.U32)) := do
@@ -2008,7 +2008,7 @@ def TargetSm.compute_capability
   | TargetSm.Tpu7x => ok none
 
 /-- [rime_facts::{rime_facts::TargetSm}::elf_sm_number]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 210:4-215:5
+    Source: 'crates/rime-facts/src/lib.rs'
     Visibility: public -/
 def TargetSm.elf_sm_number (self : TargetSm) : Result (Option Std.U32) := do
   let o ← TargetSm.compute_capability self
@@ -2021,7 +2021,7 @@ def TargetSm.elf_sm_number (self : TargetSm) : Result (Option Std.U32) := do
     ok (some i1)
 
 /-- [rime_facts::op_work::{impl core::cmp::PartialEq<rime_facts::op_work::DtypeInfo> for rime_facts::op_work::DtypeInfo}::eq]:
-    Source: 'crates/rime-facts/src/op_work.rs', lines 60:29-60:38
+    Source: 'crates/rime-facts/src/op_work.rs'
     Visibility: public -/
 def op_work.DtypeInfo.Insts.CoreCmpPartialEqDtypeInfo.eq
   (self : op_work.DtypeInfo) (other : op_work.DtypeInfo) : Result Bool := do
@@ -2060,7 +2060,7 @@ def op_work.DtypeInfo.Insts.CoreCmpPartialEqDtypeInfo.eq
   else ok false
 
 /-- Trait implementation: [rime_facts::op_work::{impl core::cmp::PartialEq<rime_facts::op_work::DtypeInfo> for rime_facts::op_work::DtypeInfo}]
-    Source: 'crates/rime-facts/src/op_work.rs', lines 60:29-60:38 -/
+    Source: 'crates/rime-facts/src/op_work.rs' -/
 @[reducible]
 def op_work.DtypeInfo.Insts.CoreCmpPartialEqDtypeInfo : core.cmp.PartialEq
   op_work.DtypeInfo op_work.DtypeInfo := {
@@ -2068,7 +2068,7 @@ def op_work.DtypeInfo.Insts.CoreCmpPartialEqDtypeInfo : core.cmp.PartialEq
 }
 
 /-- [rime_facts::op_work::{rime_facts::op_work::DtypeInfo}::F32]
-    Source: 'crates/rime-facts/src/op_work.rs', lines 135:4-148:6
+    Source: 'crates/rime-facts/src/op_work.rs'
     Visibility: public -/
 @[global_simps, irreducible]
 def op_work.DtypeInfo.Float32 : op_work.DtypeInfo :=
@@ -2088,7 +2088,7 @@ def op_work.DtypeInfo.Float32 : op_work.DtypeInfo :=
   }
 
 /-- [rime_facts::op_work::{rime_facts::op_work::DtypeInfo}::F64]
-    Source: 'crates/rime-facts/src/op_work.rs', lines 152:4-165:6
+    Source: 'crates/rime-facts/src/op_work.rs'
     Visibility: public -/
 @[global_simps, irreducible]
 def op_work.DtypeInfo.Float64 : op_work.DtypeInfo :=
@@ -2108,7 +2108,7 @@ def op_work.DtypeInfo.Float64 : op_work.DtypeInfo :=
   }
 
 /-- [rime_facts::op_work::{rime_facts::op_work::DtypeInfo}::is_complex]:
-    Source: 'crates/rime-facts/src/op_work.rs', lines 437:4-439:5
+    Source: 'crates/rime-facts/src/op_work.rs'
     Visibility: public -/
 def op_work.DtypeInfo.is_complex (self : op_work.DtypeInfo) : Result Bool := do
   if self.is_floating
@@ -2124,7 +2124,7 @@ def op_work.DtypeInfo.is_complex (self : op_work.DtypeInfo) : Result Bool := do
            else ok false
 
 /-- [rime_facts::op_work::{rime_facts::op_work::DtypeInfo}::finfo_max]:
-    Source: 'crates/rime-facts/src/op_work.rs', lines 468:4-488:5
+    Source: 'crates/rime-facts/src/op_work.rs'
     Visibility: public -/
 def op_work.DtypeInfo.finfo_max
   (self : op_work.DtypeInfo) : Result (Option F64) := do
@@ -2199,7 +2199,7 @@ def op_work.DtypeInfo.finfo_max
   else ok none
 
 /-- [rime_facts::op_work::{rime_facts::op_work::DtypeInfo}::finfo_min]:
-    Source: 'crates/rime-facts/src/op_work.rs', lines 491:4-503:5
+    Source: 'crates/rime-facts/src/op_work.rs'
     Visibility: public -/
 def op_work.DtypeInfo.finfo_min
   (self : op_work.DtypeInfo) : Result (Option F64) := do
@@ -2221,7 +2221,7 @@ def op_work.DtypeInfo.finfo_min
       else ok (some (F64.ofBits 0#64))
 
 /-- [rime_facts::op_work::{rime_facts::op_work::DtypeInfo}::complex_component]:
-    Source: 'crates/rime-facts/src/op_work.rs', lines 506:4-517:5
+    Source: 'crates/rime-facts/src/op_work.rs'
     Visibility: public -/
 def op_work.DtypeInfo.complex_component
   (self : op_work.DtypeInfo) : Result (Option op_work.DtypeInfo) := do
@@ -2237,7 +2237,7 @@ def op_work.DtypeInfo.complex_component
   else ok none
 
 /-- [rime_facts::op_work::{rime_facts::op_work::DtypeInfo}::holds_specials_of]:
-    Source: 'crates/rime-facts/src/op_work.rs', lines 556:4-560:5 -/
+    Source: 'crates/rime-facts/src/op_work.rs' -/
 def op_work.DtypeInfo.holds_specials_of
   (self : op_work.DtypeInfo) (source : op_work.DtypeInfo) : Result Bool := do
   if self.negative_zero
@@ -2272,7 +2272,7 @@ def op_work.DtypeInfo.holds_specials_of
           else ok (source.nan_codes = 0#u64)
 
 /-- [rime_facts::op_work::{rime_facts::op_work::DtypeInfo}::lossless_float_in]:
-    Source: 'crates/rime-facts/src/op_work.rs', lines 527:4-553:5
+    Source: 'crates/rime-facts/src/op_work.rs'
     Visibility: public -/
 def op_work.DtypeInfo.lossless_float_in
   (self : op_work.DtypeInfo) (target : op_work.DtypeInfo) : Result Bool := do
@@ -2368,7 +2368,7 @@ def op_work.DtypeInfo.lossless_float_in
   else ok false
 
 /-- [rime_facts::op_work::{rime_facts::op_work::DtypeInfo}::round_trips_in]:
-    Source: 'crates/rime-facts/src/op_work.rs', lines 566:4-568:5
+    Source: 'crates/rime-facts/src/op_work.rs'
     Visibility: public -/
 def op_work.DtypeInfo.round_trips_in
   (self : op_work.DtypeInfo) (target : op_work.DtypeInfo) : Result Bool := do
@@ -2377,7 +2377,7 @@ def op_work.DtypeInfo.round_trips_in
   else ok false
 
 /-- [rime_facts::op_work::{rime_facts::op_work::DtypeInfo}::lossless_in]:
-    Source: 'crates/rime-facts/src/op_work.rs', lines 575:4-587:5
+    Source: 'crates/rime-facts/src/op_work.rs'
     Visibility: public -/
 def op_work.DtypeInfo.lossless_in
   (self : op_work.DtypeInfo) (target : op_work.DtypeInfo) : Result Bool := do
@@ -2398,7 +2398,7 @@ def op_work.DtypeInfo.lossless_in
 partial_fixpoint
 
 /-- [rime_facts::work::ratio::{rime_facts::work::ratio::Rate}::UNLIMITED]
-    Source: 'crates/rime-facts/src/work.rs', lines 26:8-26:56
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 @[global_simps, irreducible]
 def work.ratio.Rate.UNLIMITED : Result work.ratio.Rate := do
@@ -2406,7 +2406,7 @@ def work.ratio.Rate.UNLIMITED : Result work.ratio.Rate := do
   ok fl
 
 /-- [rime_facts::work::ratio::{rime_facts::work::ratio::Rate}::new]:
-    Source: 'crates/rime-facts/src/work.rs', lines 29:8-31:9
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.ratio.Rate.new (value : F64) : Result (Option work.ratio.Rate) := do
   if value > (F64.ofBits 0#64)
@@ -2414,20 +2414,20 @@ def work.ratio.Rate.new (value : F64) : Result (Option work.ratio.Rate) := do
   else ok none
 
 /-- [rime_facts::work::ratio::{rime_facts::work::ratio::Rate}::get]:
-    Source: 'crates/rime-facts/src/work.rs', lines 33:8-35:9
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.ratio.Rate.get (self : work.ratio.Rate) : Result F64 := do
   ok self
 
 /-- [rime_facts::work::ratio::{rime_facts::work::ratio::Rate}::per]:
-    Source: 'crates/rime-facts/src/work.rs', lines 38:8-40:9
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.ratio.Rate.per
   (self : work.ratio.Rate) (amount : F64) : Result F64 := do
   Division.quot amount self
 
 /-- [rime_facts::work::ratio::{rime_facts::work::ratio::Rate}::times]:
-    Source: 'crates/rime-facts/src/work.rs', lines 45:8-54:9
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.ratio.Rate.times
   (self : work.ratio.Rate) (each : work.ratio.Rate) :
@@ -2450,7 +2450,7 @@ def work.ratio.Rate.times
   else ok none
 
 /-- [rime_facts::work::ratio::{rime_facts::work::ratio::Rate}::count]:
-    Source: 'crates/rime-facts/src/work.rs', lines 57:8-59:9
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.ratio.Rate.count
   (count : core.num.nonzero.NonZero Std.U32
@@ -2464,14 +2464,14 @@ def work.ratio.Rate.count
   ok fl
 
 /-- [rime_facts::work::ratio::{rime_facts::work::ratio::Divisor}::quotient]:
-    Source: 'crates/rime-facts/src/work.rs', lines 102:8-104:9
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.ratio.Divisor.quotient
   (self : work.ratio.Divisor) (numerator : F64) : Result F64 := do
   Division.quot numerator self
 
 /-- [rime_facts::work::ratio::{rime_facts::work::ratio::Divisor}::count]:
-    Source: 'crates/rime-facts/src/work.rs', lines 88:8-90:9
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.ratio.Divisor.count
   (count : core.num.nonzero.NonZero Std.U64
@@ -2485,7 +2485,7 @@ def work.ratio.Divisor.count
   ok fl
 
 /-- [rime_facts::work::ratio::{rime_facts::work::ratio::Rate}::shared]:
-    Source: 'crates/rime-facts/src/work.rs', lines 62:8-64:9
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.ratio.Rate.shared
   (self : work.ratio.Rate)
@@ -2501,14 +2501,14 @@ def work.ratio.Rate.shared
   work.ratio.Rate.new fl
 
 /-- [rime_facts::work::ratio::{impl core::convert::From<rime_facts::work::ratio::Rate> for rime_facts::work::ratio::Divisor}::from]:
-    Source: 'crates/rime-facts/src/work.rs', lines 72:8-74:9
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.ratio.Divisor.Insts.CoreConvertFromRate.from
   (rate : work.ratio.Rate) : Result work.ratio.Divisor := do
   ok rate
 
 /-- [rime_facts::work::ratio::{rime_facts::work::ratio::Divisor}::new]:
-    Source: 'crates/rime-facts/src/work.rs', lines 79:8-85:9
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.ratio.Divisor.new
   (value : F64) : Result (Option work.ratio.Divisor) := do
@@ -2517,7 +2517,7 @@ def work.ratio.Divisor.new
   else ok none
 
 /-- [rime_facts::work::ratio::{rime_facts::work::ratio::Divisor}::stages]:
-    Source: 'crates/rime-facts/src/work.rs', lines 93:8-95:9
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.ratio.Divisor.stages
   (stages : core.num.nonzero.NonZero Std.U32
@@ -2531,13 +2531,13 @@ def work.ratio.Divisor.stages
   ok fl
 
 /-- [rime_facts::work::ratio::{rime_facts::work::ratio::Divisor}::get]:
-    Source: 'crates/rime-facts/src/work.rs', lines 97:8-99:9
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.ratio.Divisor.get (self : work.ratio.Divisor) : Result F64 := do
   ok self
 
 /-- [rime_facts::work::{impl rime_facts::work::Settled for f64}::larger]:
-    Source: 'crates/rime-facts/src/work.rs', lines 171:4-177:5 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def F64.Insts.Rime_factsWorkSettled.larger
   (self : F64) (other : F64) : Result F64 := do
   if self < other
@@ -2548,21 +2548,21 @@ def F64.Insts.Rime_factsWorkSettled.larger
        else ok self
 
 /-- [rime_facts::work::{impl core::clone::Clone for rime_facts::work::Chain}::clone]:
-    Source: 'crates/rime-facts/src/work.rs', lines 189:16-189:21
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.Chain.Insts.CoreCloneClone.clone
   (self : work.Chain) : Result work.Chain := do
   ok self
 
 /-- Trait implementation: [rime_facts::work::{impl core::clone::Clone for rime_facts::work::Chain}]
-    Source: 'crates/rime-facts/src/work.rs', lines 189:16-189:21 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 @[reducible]
 def work.Chain.Insts.CoreCloneClone : core.clone.Clone work.Chain := {
   clone := work.Chain.Insts.CoreCloneClone.clone
 }
 
 /-- [rime_facts::work::{rime_facts::work::Chain}::copied]:
-    Source: 'crates/rime-facts/src/work.rs', lines 248:4-250:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.Chain.copied (self : work.Chain) : Result Bool := do
   if self.copies != (F64.ofBits 0#64)
@@ -2570,7 +2570,7 @@ def work.Chain.copied (self : work.Chain) : Result Bool := do
   else ok (self.copy_bytes != (F64.ofBits 0#64))
 
 /-- [rime_facts::work::{rime_facts::work::Chain}::then]:
-    Source: 'crates/rime-facts/src/work.rs', lines 252:4-281:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.Chain.then
   (self : work.Chain) (other : work.Chain) : Result work.Chain := do
@@ -2622,7 +2622,7 @@ def work.Chain.then
     }
 
 /-- [rime_facts::work::{rime_facts::work::Chain}::times]:
-    Source: 'crates/rime-facts/src/work.rs', lines 294:4-316:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.Chain.times
   (self : work.Chain) (count : F64) : Result work.Chain := do
@@ -2651,7 +2651,7 @@ def work.Chain.times
     }
 
 /-- [rime_facts::work::{rime_facts::work::Chain}::outlasts]:
-    Source: 'crates/rime-facts/src/work.rs', lines 318:4-338:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.Chain.outlasts
   (self : work.Chain) (other : work.Chain) : Result Bool := do
@@ -2722,7 +2722,7 @@ def work.Chain.outlasts
   else ok false
 
 /-- [rime_facts::work::outlasted]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 345:4-348:5 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 @[rust_loop_body]
 def work.outlasted_loop.body
   (kept : Slice work.Chain) (chain : work.Chain) (found : Bool) (i : Std.Usize)
@@ -2742,7 +2742,7 @@ def work.outlasted_loop.body
     else ok (done found)
 
 /-- [rime_facts::work::outlasted]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 345:4-348:5 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 @[rust_loop]
 def work.outlasted_loop
   (kept : Slice work.Chain) (chain : work.Chain) (found : Bool) (i : Std.Usize)
@@ -2754,14 +2754,14 @@ def work.outlasted_loop
     (found, i)
 
 /-- [rime_facts::work::outlasted]:
-    Source: 'crates/rime-facts/src/work.rs', lines 342:0-350:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 @[reducible]
 def work.outlasted
   (kept : Slice work.Chain) (chain : work.Chain) : Result Bool := do
   work.outlasted_loop kept chain false 0#usize
 
 /-- [rime_facts::work::without_outlasted]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 373:4-380:5 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 @[rust_loop_body]
 def work.without_outlasted_loop.body
   (chain : work.Chain) (kept : alloc.vec.Vec work.Chain) (held : Std.Usize)
@@ -2792,7 +2792,7 @@ def work.without_outlasted_loop.body
   else ok (done (kept, held))
 
 /-- [rime_facts::work::without_outlasted]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 373:4-380:5 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 @[rust_loop]
 def work.without_outlasted_loop
   (kept : alloc.vec.Vec work.Chain) (chain : work.Chain) (held : Std.Usize)
@@ -2805,7 +2805,7 @@ def work.without_outlasted_loop
     (kept, held, i)
 
 /-- [rime_facts::work::without_outlasted]:
-    Source: 'crates/rime-facts/src/work.rs', lines 370:0-383:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.without_outlasted
   (kept : alloc.vec.Vec work.Chain) (chain : work.Chain) :
   Result (alloc.vec.Vec work.Chain)
@@ -2814,7 +2814,7 @@ def work.without_outlasted
   alloc.vec.Vec.truncate alloc.alloc.Global kept1 held
 
 /-- [rime_facts::work::kept_chains]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 357:4-364:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 @[rust_loop_body]
 def work.kept_chains_loop.body
@@ -2841,7 +2841,7 @@ def work.kept_chains_loop.body
   else ok (done kept)
 
 /-- [rime_facts::work::kept_chains]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 357:4-364:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 @[rust_loop]
 def work.kept_chains_loop
@@ -2854,7 +2854,7 @@ def work.kept_chains_loop
     (kept, c)
 
 /-- [rime_facts::work::kept_chains]:
-    Source: 'crates/rime-facts/src/work.rs', lines 354:0-366:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.kept_chains
   (chains : Slice work.Chain) : Result (alloc.vec.Vec work.Chain) := do
@@ -2863,7 +2863,7 @@ def work.kept_chains
   work.kept_chains_loop chains kept 0#usize
 
 /-- [rime_facts::work::chain_room]:
-    Source: 'crates/rime-facts/src/work.rs', lines 388:0-396:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.chain_room
   (count : Option Std.Usize) :
@@ -2885,7 +2885,7 @@ def work.chain_room
       else ok (core.result.Result.Err FactsError.UnrepresentableChains)
 
 /-- [rime_facts::work::parallel_chains]:
-    Source: 'crates/rime-facts/src/work.rs', lines 399:0-410:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.parallel_chains
   (left : Slice work.Chain) (right : Slice work.Chain) :
@@ -2925,7 +2925,7 @@ def work.parallel_chains
           residual
 
 /-- [rime_facts::work::followed_chains]: loop body 1:
-    Source: 'crates/rime-facts/src/work.rs', lines 425:8-428:9
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 @[rust_loop_body]
 def work.followed_chains_loop0_loop0.body
@@ -2946,7 +2946,7 @@ def work.followed_chains_loop0_loop0.body
   else ok (done product)
 
 /-- [rime_facts::work::followed_chains]: loop 1:
-    Source: 'crates/rime-facts/src/work.rs', lines 425:8-428:9
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 @[rust_loop]
 def work.followed_chains_loop0_loop0
@@ -2960,7 +2960,7 @@ def work.followed_chains_loop0_loop0
     (product, j)
 
 /-- [rime_facts::work::followed_chains]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 423:4-430:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 @[rust_loop_body]
 def work.followed_chains_loop0.body
@@ -2979,7 +2979,7 @@ def work.followed_chains_loop0.body
   else ok (done product)
 
 /-- [rime_facts::work::followed_chains]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 423:4-430:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 @[rust_loop]
 def work.followed_chains_loop0
@@ -2993,7 +2993,7 @@ def work.followed_chains_loop0
     (product, i)
 
 /-- [rime_facts::work::followed_chains]:
-    Source: 'crates/rime-facts/src/work.rs', lines 414:0-432:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.followed_chains
   (first : Slice work.Chain) («then» : Slice work.Chain) :
@@ -3028,7 +3028,7 @@ def work.followed_chains
           residual
 
 /-- [rime_facts::work::read_at]:
-    Source: 'crates/rime-facts/src/work.rs', lines 435:0-437:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.read_at (reads : Slice F64) (i : Std.Usize) : Result F64 := do
   let i1 := Slice.len reads
   if i < i1
@@ -3036,7 +3036,7 @@ def work.read_at (reads : Slice F64) (i : Std.Usize) : Result F64 := do
   else ok (F64.ofBits 0#64)
 
 /-- [rime_facts::work::by_buffer_add]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 449:4-452:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 @[rust_loop_body]
 def work.by_buffer_add_loop.body
@@ -3054,7 +3054,7 @@ def work.by_buffer_add_loop.body
   else ok (done out)
 
 /-- [rime_facts::work::by_buffer_add]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 449:4-452:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 @[rust_loop]
 def work.by_buffer_add_loop
@@ -3067,7 +3067,7 @@ def work.by_buffer_add_loop
     (out, i)
 
 /-- [rime_facts::work::by_buffer_add]:
-    Source: 'crates/rime-facts/src/work.rs', lines 439:0-454:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.by_buffer_add
   (left : Slice F64) (right : Slice F64) : Result (alloc.vec.Vec F64) := do
@@ -3086,14 +3086,14 @@ def work.by_buffer_add
       work.by_buffer_add_loop left right len out 0#usize
 
 /-- [rime_facts::work::exceeding]:
-    Source: 'crates/rime-facts/src/work.rs', lines 485:0-487:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.exceeding (best : F64) (read : F64) : Result F64 := do
   if read > best
   then ok read
   else ok best
 
 /-- [rime_facts::work::read_maximum]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 477:4-480:5 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 @[rust_loop_body]
 def work.read_maximum_loop.body
   (works : Slice work.Work) (i : Std.Usize) (best : F64) (w : Std.Usize) :
@@ -3111,7 +3111,7 @@ def work.read_maximum_loop.body
   else ok (done best)
 
 /-- [rime_facts::work::read_maximum]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 477:4-480:5 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 @[rust_loop]
 def work.read_maximum_loop
   (works : Slice work.Work) (i : Std.Usize) (best : F64) (w : Std.Usize) :
@@ -3122,7 +3122,7 @@ def work.read_maximum_loop
     (best, w)
 
 /-- [rime_facts::work::read_maximum]:
-    Source: 'crates/rime-facts/src/work.rs', lines 474:0-482:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.read_maximum
   (works : Slice work.Work) (i : Std.Usize) : Result F64 := do
   let w ← Slice.index_usize works 0#usize
@@ -3131,7 +3131,7 @@ def work.read_maximum
   work.read_maximum_loop works i best 1#usize
 
 /-- [rime_facts::work::read_maxima]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 460:4-463:5 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 @[rust_loop_body]
 def work.read_maxima_loop0.body
   (works : Slice work.Work) (len : Std.Usize) (w : Std.Usize) :
@@ -3148,7 +3148,7 @@ def work.read_maxima_loop0.body
   else ok (done len)
 
 /-- [rime_facts::work::read_maxima]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 460:4-463:5 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 @[rust_loop]
 def work.read_maxima_loop0
   (works : Slice work.Work) (len : Std.Usize) (w : Std.Usize) :
@@ -3159,7 +3159,7 @@ def work.read_maxima_loop0
     (len, w)
 
 /-- [rime_facts::work::read_maxima]: loop body 1:
-    Source: 'crates/rime-facts/src/work.rs', lines 466:4-469:5 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 @[rust_loop_body]
 def work.read_maxima_loop1.body
   (works : Slice work.Work) (len : Std.Usize) (out : alloc.vec.Vec F64)
@@ -3175,7 +3175,7 @@ def work.read_maxima_loop1.body
   else ok (done out)
 
 /-- [rime_facts::work::read_maxima]: loop 1:
-    Source: 'crates/rime-facts/src/work.rs', lines 466:4-469:5 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 @[rust_loop]
 def work.read_maxima_loop1
   (works : Slice work.Work) (len : Std.Usize) (out : alloc.vec.Vec F64)
@@ -3187,7 +3187,7 @@ def work.read_maxima_loop1
     (out, i)
 
 /-- [rime_facts::work::read_maxima]:
-    Source: 'crates/rime-facts/src/work.rs', lines 457:0-471:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.read_maxima
   (works : Slice work.Work) : Result (alloc.vec.Vec F64) := do
   let len ← work.read_maxima_loop0 works 0#usize 0#usize
@@ -3195,7 +3195,7 @@ def work.read_maxima
   work.read_maxima_loop1 works len out 0#usize
 
 /-- [rime_facts::work::repeated_reads]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 492:4-495:5 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 @[rust_loop_body]
 def work.repeated_reads_loop.body
   (reads : Slice F64) (count : F64) (out : alloc.vec.Vec F64) (i : Std.Usize) :
@@ -3211,7 +3211,7 @@ def work.repeated_reads_loop.body
   else ok (done out)
 
 /-- [rime_facts::work::repeated_reads]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 492:4-495:5 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 @[rust_loop]
 def work.repeated_reads_loop
   (reads : Slice F64) (count : F64) (out : alloc.vec.Vec F64) (i : Std.Usize) :
@@ -3222,7 +3222,7 @@ def work.repeated_reads_loop
     (out, i)
 
 /-- [rime_facts::work::repeated_reads]:
-    Source: 'crates/rime-facts/src/work.rs', lines 489:0-497:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.repeated_reads
   (reads : Slice F64) (count : F64) : Result (alloc.vec.Vec F64) := do
   let i := Slice.len reads
@@ -3230,7 +3230,7 @@ def work.repeated_reads
   work.repeated_reads_loop reads count out 0#usize
 
 /-- [rime_facts::work::repeated_chains]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 502:4-505:5 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 @[rust_loop_body]
 def work.repeated_chains_loop.body
   (chains : Slice work.Chain) (count : F64) (out : alloc.vec.Vec work.Chain)
@@ -3249,7 +3249,7 @@ def work.repeated_chains_loop.body
   else ok (done out)
 
 /-- [rime_facts::work::repeated_chains]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 502:4-505:5 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 @[rust_loop]
 def work.repeated_chains_loop
   (chains : Slice work.Chain) (count : F64) (out : alloc.vec.Vec work.Chain)
@@ -3261,7 +3261,7 @@ def work.repeated_chains_loop
     (out, i)
 
 /-- [rime_facts::work::repeated_chains]:
-    Source: 'crates/rime-facts/src/work.rs', lines 499:0-507:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.repeated_chains
   (chains : Slice work.Chain) (count : F64) :
   Result (alloc.vec.Vec work.Chain)
@@ -3271,7 +3271,7 @@ def work.repeated_chains
   work.repeated_chains_loop chains count out 0#usize
 
 /-- [rime_facts::work::{rime_facts::work::ScalarWork}::issued]:
-    Source: 'crates/rime-facts/src/work.rs', lines 541:4-550:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.ScalarWork.issued (self : work.ScalarWork) : Result F64 := do
   ok (IEEEFloat.sub (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add
@@ -3280,7 +3280,7 @@ def work.ScalarWork.issued (self : work.ScalarWork) : Result F64 := do
     self.shuffles) self.control) self.issue_excess)
 
 /-- [rime_facts::work::{impl core::clone::Clone for rime_facts::work::Work}::clone]:
-    Source: 'crates/rime-facts/src/work.rs', lines 554:16-554:21
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.Work.Insts.CoreCloneClone.clone
   (self : work.Work) : Result work.Work := do
@@ -3349,7 +3349,7 @@ def work.Work.Insts.CoreCloneClone.clone
     }
 
 /-- [rime_facts::work::{impl core::default::Default for rime_facts::work::Work}::default]:
-    Source: 'crates/rime-facts/src/work.rs', lines 554:34-554:41
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.Work.Insts.CoreDefaultDefault.default : Result work.Work := do
   let fl ← F64.Insts.CoreDefaultDefault.default
@@ -3389,7 +3389,7 @@ def work.Work.Insts.CoreDefaultDefault.default : Result work.Work := do
     }
 
 /-- [rime_facts::work::{rime_facts::work::Work}::joined]:
-    Source: 'crates/rime-facts/src/work.rs', lines 588:4-620:5 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.Work.joined
   (self : work.Work) (other : work.Work) (chains : alloc.vec.Vec work.Chain) :
   Result work.Work
@@ -3443,7 +3443,7 @@ def work.Work.joined
     }
 
 /-- [rime_facts::work::{rime_facts::work::Work}::add_parallel]:
-    Source: 'crates/rime-facts/src/work.rs', lines 622:4-624:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.Work.add_parallel
   (self : work.Work) (other : work.Work) :
@@ -3462,7 +3462,7 @@ def work.Work.add_parallel
       work.Work (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::{rime_facts::work::Work}::then]:
-    Source: 'crates/rime-facts/src/work.rs', lines 626:4-628:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.Work.then
   (self : work.Work) (other : work.Work) :
@@ -3481,7 +3481,7 @@ def work.Work.then
       work.Work (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::{rime_facts::work::Work}::repeated]:
-    Source: 'crates/rime-facts/src/work.rs', lines 630:4-662:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.Work.repeated
   (self : work.Work) (count : F64) : Result work.Work := do
@@ -3525,7 +3525,7 @@ def work.Work.repeated
     }
 
 /-- [rime_facts::work::{rime_facts::work::Work}::scalars]:
-    Source: 'crates/rime-facts/src/work.rs', lines 665:4-692:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.Work.scalars (self : work.Work) : Result work.ScalarWork := do
   ok
@@ -3557,14 +3557,14 @@ def work.Work.scalars (self : work.Work) : Result work.ScalarWork := do
     }
 
 /-- [rime_facts::work::{rime_facts::work::Work}::issued]:
-    Source: 'crates/rime-facts/src/work.rs', lines 694:4-696:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.Work.issued (self : work.Work) : Result F64 := do
   let sw ← work.Work.scalars self
   work.ScalarWork.issued sw
 
 /-- [rime_facts::work::{rime_facts::work::Work}::widened]:
-    Source: 'crates/rime-facts/src/work.rs', lines 735:4-766:5 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.Work.widened
   (self : work.Work) (other : work.Work) :
   Result (core.result.Result work.Work FactsError)
@@ -3673,7 +3673,7 @@ def work.Work.widened
       work.Work (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::{rime_facts::work::Work}::scaled_per_program]:
-    Source: 'crates/rime-facts/src/work.rs', lines 769:4-802:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.Work.scaled_per_program
   (self : work.Work)
@@ -3741,7 +3741,7 @@ def work.Work.scaled_per_program
     }
 
 /-- [rime_facts::work::most_works]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 818:4-828:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 @[rust_loop_body]
 def work.most_works_loop.body
@@ -3777,7 +3777,7 @@ def work.most_works_loop.body
       { acc with device_reads := v, issue_excess := fl1 }))
 
 /-- [rime_facts::work::most_works]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 818:4-828:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 @[rust_loop]
 def work.most_works_loop
@@ -3791,7 +3791,7 @@ def work.most_works_loop
     (acc, max_issued, next)
 
 /-- [rime_facts::work::most_works]:
-    Source: 'crates/rime-facts/src/work.rs', lines 805:0-828:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.most_works
   (works : Slice work.Work) :
@@ -3818,7 +3818,7 @@ def work.most_works
       } max_issued 1#usize
 
 /-- [rime_facts::work::stated]:
-    Source: 'crates/rime-facts/src/work.rs', lines 884:0-892:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.stated
   (rate : Str) (value : Option F64) :
   Result (core.result.Result (Option work.ratio.Rate) FactsError)
@@ -3832,7 +3832,7 @@ def work.stated
     | some _ => ok (core.result.Result.Ok o)
 
 /-- [rime_facts::work::per_second]:
-    Source: 'crates/rime-facts/src/work.rs', lines 897:0-909:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.per_second
   (rate : Str) (per_clock : Option F64) (each : Option work.ratio.Rate) :
   Result (core.result.Result (Option work.ratio.Rate) FactsError)
@@ -3857,7 +3857,7 @@ def work.per_second
       (Option work.ratio.Rate) (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::residual]:
-    Source: 'crates/rime-facts/src/work.rs', lines 914:0-936:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.residual
   (rate : Str) (slower : Option work.ratio.Rate)
   (fast : Option work.ratio.Rate) :
@@ -3900,7 +3900,7 @@ def work.residual
                   rate))
 
 /-- [rime_facts::work::clocks_each]:
-    Source: 'crates/rime-facts/src/work.rs', lines 940:0-952:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.clocks_each
   (target : catalog.TargetSpec) (device : Bool) :
   Result (core.result.Result (Option work.ratio.Rate) FactsError)
@@ -3931,7 +3931,7 @@ def work.clocks_each
       (Option work.ratio.Rate) (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::tensor_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 962:0-981:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.tensor_rates
   (target : catalog.TargetSpec) (device : Bool) (each : Option work.ratio.Rate)
   :
@@ -3980,7 +3980,7 @@ def work.tensor_rates
       work.TensorRates (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::narrow_tensor_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 990:0-999:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.narrow_tensor_rates
   (target : catalog.TargetSpec) (each : Option work.ratio.Rate) :
   Result (core.result.Result work.NarrowTensorRates FactsError)
@@ -4013,7 +4013,7 @@ def work.narrow_tensor_rates
       work.NarrowTensorRates (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::memory_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1010:0-1049:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.memory_rates
   (target : catalog.TargetSpec) (device : Bool) (each : Option work.ratio.Rate)
   :
@@ -4103,7 +4103,7 @@ def work.memory_rates
       work.MemoryRates (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::per_second_of]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1166:0-1178:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.per_second_of
   (rate : Str) (per_clock : Option work.ratio.Rate)
   (each : Option work.ratio.Rate) :
@@ -4122,7 +4122,7 @@ def work.per_second_of
       | some _ => ok (core.result.Result.Ok o)
 
 /-- [rime_facts::work::reduction_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1061:0-1083:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.reduction_rates
   (target : catalog.TargetSpec) (each : Option work.ratio.Rate) :
   Result (core.result.Result work.ReductionRates FactsError)
@@ -4235,7 +4235,7 @@ def work.reduction_rates
       work.ReductionRates (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::vector_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1096:0-1129:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.vector_rates
   (target : catalog.TargetSpec) (device : Bool) (each : Option work.ratio.Rate)
   :
@@ -4406,7 +4406,7 @@ def work.vector_rates
           work.VectorRates (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::derived_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1134:0-1163:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.derived_rates
   (target : catalog.TargetSpec) (device : Bool) :
   Result (core.result.Result work.Rates FactsError)
@@ -4478,7 +4478,7 @@ def work.derived_rates
       work.Rates (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::{rime_facts::work::PricedTarget}::new]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1194:4-1219:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.PricedTarget.new
   (spec : catalog.TargetSpec) :
@@ -4534,14 +4534,14 @@ def work.PricedTarget.new
       work.PricedTarget (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::{rime_facts::work::PricedTarget}::spec]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1221:4-1223:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.PricedTarget.impl.spec
   (self : work.PricedTarget) : Result catalog.TargetSpec := do
   ok self.spec
 
 /-- [rime_facts::work::{rime_facts::work::PricedTarget}::rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1226:4-1232:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.PricedTarget.rates
   (self : work.PricedTarget) (device : Bool) : Result work.Rates := do
@@ -4550,14 +4550,14 @@ def work.PricedTarget.rates
   else ok self.multiprocessor
 
 /-- [rime_facts::work::{rime_facts::work::PricedTarget}::core_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1236:4-1238:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.PricedTarget.core_rates
   (self : work.PricedTarget) : Result work.Rates := do
   ok self.core
 
 /-- [rime_facts::work::unit_items]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1301:0-1331:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.unit_items
   (work1 : work.ScalarWork) (quad_reductions : F64) (unpriced_operations : F64)
@@ -4584,7 +4584,7 @@ def work.unit_items
       ])
 
 /-- [rime_facts::work::priced]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1337:4-1345:5 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 @[rust_loop_body]
 def work.priced_loop.body
   (items : Array (F64 × (Option work.ratio.Rate)) 22#usize)
@@ -4611,7 +4611,7 @@ def work.priced_loop.body
   else ok (done sum)
 
 /-- [rime_facts::work::priced]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1337:4-1345:5 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 @[rust_loop]
 def work.priced_loop
   (items : Array (F64 × (Option work.ratio.Rate)) 22#usize)
@@ -4623,7 +4623,7 @@ def work.priced_loop
     (sum, i)
 
 /-- [rime_facts::work::priced]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1334:0-1347:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 @[reducible]
 def work.priced
   (items : Array (F64 × (Option work.ratio.Rate)) 22#usize)
@@ -4633,7 +4633,7 @@ def work.priced
   work.priced_loop items «to» (F64.ofBits 0#64) «from»
 
 /-- [rime_facts::work::seconds_of]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1350:0-1398:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.seconds_of
   (items : Array (F64 × (Option work.ratio.Rate)) 22#usize) :
   Result work.UnitSeconds
@@ -4661,7 +4661,7 @@ def work.seconds_of
     }
 
 /-- [rime_facts::work::units]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1416:4-1423:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 @[rust_loop_body]
 def work.units_loop.body
@@ -4688,7 +4688,7 @@ def work.units_loop.body
   else ok (done unpriced)
 
 /-- [rime_facts::work::units]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1416:4-1423:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 @[rust_loop]
 def work.units_loop
@@ -4701,7 +4701,7 @@ def work.units_loop
     (unpriced, i)
 
 /-- [rime_facts::work::units]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1407:0-1425:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.units
   (work1 : work.Work) («at» : work.Rates) :
@@ -4718,7 +4718,7 @@ def work.units
   ok (us, unpriced1)
 
 /-- [rime_facts::work::at_least_one]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1634:0-1640:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.at_least_one
   (count : Std.I64) :
   Result (core.num.nonzero.NonZero Std.U64
@@ -4734,7 +4734,7 @@ def work.at_least_one
   core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_add nz i
 
 /-- [rime_facts::work::wave]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1644:0-1650:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.wave
   (multiprocessors : Option (core.num.nonzero.NonZero Std.U32
@@ -4752,7 +4752,7 @@ def work.wave
     core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_mul held nz
 
 /-- [rime_facts::work::spread]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1654:0-1658:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.spread
   (programs : Std.I64)
@@ -4775,14 +4775,14 @@ def work.spread
   ok (IScalar.cast .I64 whole1)
 
 /-- [rime_facts::work::DIGIT]
-    Source: 'crates/rime-facts/src/work.rs', lines 1661:0-1661:41 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 @[global_simps, irreducible]
 def work.DIGIT : Result Std.U128 := do
   let i ← lift (UScalar.cast .U128 core.num.U64.MAX)
   i + 1#u128
 
 /-- [rime_facts::work::wide_product]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1665:0-1668:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.wide_product
   (a : Std.U128) (b : Std.U64) : Result (Std.U128 × Std.U64) := do
   let i ← work.DIGIT
@@ -4799,7 +4799,7 @@ def work.wide_product
   ok (i7, i9)
 
 /-- [rime_facts::work::ceil_quotient]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1671:0-1673:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.ceil_quotient (x : Std.U128) (d : Std.U128) : Result Std.U128 := do
   let i ← x / d
   let b ← core.num.U128.is_multiple_of x d
@@ -4807,7 +4807,7 @@ def work.ceil_quotient (x : Std.U128) (d : Std.U128) : Result Std.U128 := do
   i + i1
 
 /-- [rime_facts::work::cheaper]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1676:0-1678:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.cheaper
   (a : (Std.U128 × Std.U64)) (b : (Std.U128 × Std.U64)) : Result Bool := do
   let (i, i1) := a
@@ -4819,7 +4819,7 @@ def work.cheaper
        else ok false
 
 /-- [rime_facts::work::spans_price]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1684:0-1697:1 -/
+    Source: 'crates/rime-facts/src/work.rs' -/
 def work.spans_price
   (blocks : Std.U64) (each : Std.U64) (joined : Std.U64) (programs : Std.U64)
   (wave_size : core.num.nonzero.NonZero Std.U64
@@ -4855,7 +4855,7 @@ def work.spans_price
   work.wide_product waves i8
 
 /-- [rime_facts::work::waved_spans_bounded]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1712:4-1719:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 @[rust_loop_body]
 def work.waved_spans_bounded_loop.body
@@ -4886,7 +4886,7 @@ def work.waved_spans_bounded_loop.body
   else ok (done best_count)
 
 /-- [rime_facts::work::waved_spans_bounded]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1712:4-1719:5
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 @[rust_loop]
 def work.waved_spans_bounded_loop
@@ -4907,7 +4907,7 @@ def work.waved_spans_bounded_loop
     (count, best_count, best_price)
 
 /-- [rime_facts::work::waved_spans_bounded]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1700:0-1721:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.waved_spans_bounded
   (blocks : Std.U64) (each : Std.U64) (joined : Std.U64) (programs : Std.U64)
@@ -4925,7 +4925,7 @@ def work.waved_spans_bounded
     count count best_price
 
 /-- [rime_facts::work::waved_spans]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1724:0-1733:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.waved_spans
   (blocks : Std.U64) (each : Std.U64) (joined : Std.U64) (programs : Std.U64)
@@ -4937,7 +4937,7 @@ def work.waved_spans
   work.waved_spans_bounded blocks each joined programs wave_size fewest blocks
 
 /-- [rime_facts::work::split_parts_at_most]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1737:0-1756:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.split_parts_at_most
   (outputs : Std.U64) (steps : Std.U32) (output_steps : Std.U32)
@@ -4975,7 +4975,7 @@ def work.split_parts_at_most
       else ok 1#u32
 
 /-- [rime_facts::work::split_parts]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1762:0-1764:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.split_parts
   (outputs : Std.U64) (steps : Std.U32) (output_steps : Std.U32)
@@ -4985,7 +4985,7 @@ def work.split_parts
   work.split_parts_at_most outputs steps output_steps joined wave steps
 
 /-- [rime_facts::work::busiest_programs]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1791:0-1799:1
+    Source: 'crates/rime-facts/src/work.rs'
     Visibility: public -/
 def work.busiest_programs
   (programs : Std.I64)

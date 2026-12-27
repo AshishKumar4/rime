@@ -25,28 +25,28 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [core::mem::size_of]:
-    Source: '/rustc/library/core/src/mem/mod.rs', lines 375:0-375:34
+    Source: '/rustc/library/core/src/mem/mod.rs'
     Name pattern: [core::mem::size_of]
     Visibility: public -/
 @[rust_fun "core::mem::size_of"]
 axiom core.mem.size_of (T : Type _) : Result Std.Usize
 
 /-- [core::str::{str}::as_bytes]:
-    Source: '/rustc/library/core/src/str/mod.rs', lines 515:4-515:41
+    Source: '/rustc/library/core/src/str/mod.rs'
     Name pattern: [core::str::{str}::as_bytes]
     Visibility: public -/
 @[rust_fun "core::str::{str}::as_bytes"]
 axiom core.str.Str.as_bytes : Str → Result (Slice Std.U8)
 
 /-- [alloc::string::{alloc::string::String}::as_bytes]:
-    Source: '/rustc/library/alloc/src/string.rs', lines 1489:4-1489:41
+    Source: '/rustc/library/alloc/src/string.rs'
     Name pattern: [alloc::string::{alloc::string::String}::as_bytes]
     Visibility: public -/
 @[rust_fun "alloc::string::{alloc::string::String}::as_bytes"]
 axiom alloc.string.String.as_bytes : String → Result (Slice Std.U8)
 
 /-- [alloc::vec::{alloc::vec::Vec<T>}::truncate]:
-    Source: '/rustc/library/alloc/src/vec/mod.rs', lines 1736:4-1736:42
+    Source: '/rustc/library/alloc/src/vec/mod.rs'
     Name pattern: [alloc::vec::{alloc::vec::Vec<@T>}::truncate]
     Visibility: public -/
 @[rust_fun "alloc::vec::{alloc::vec::Vec<@T>}::truncate"]
@@ -55,21 +55,21 @@ axiom alloc.vec.Vec.truncate
   alloc.vec.Vec T → Std.Usize → Result (alloc.vec.Vec T)
 
 /-- [blake3::{blake3::Hash}::as_bytes]:
-    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/blake3-1.8.9/src/lib.rs', lines 249:4-249:50
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/blake3-1.8.9/src/lib.rs'
     Name pattern: [blake3::{blake3::Hash}::as_bytes]
     Visibility: public -/
 @[rust_fun "blake3::{blake3::Hash}::as_bytes"]
 axiom blake3.Hash.as_bytes : blake3.Hash → Result (Array Std.U8 32#usize)
 
 /-- [blake3::{blake3::Hasher}::new]:
-    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/blake3-1.8.9/src/lib.rs', lines 1136:4-1136:24
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/blake3-1.8.9/src/lib.rs'
     Name pattern: [blake3::{blake3::Hasher}::new]
     Visibility: public -/
 @[rust_fun "blake3::{blake3::Hasher}::new"]
 axiom blake3.Hasher.new : Result blake3.Hasher
 
 /-- [blake3::{blake3::Hasher}::update]:
-    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/blake3-1.8.9/src/lib.rs', lines 1251:4-1251:55
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/blake3-1.8.9/src/lib.rs'
     Name pattern: [blake3::{blake3::Hasher}::update]
     Visibility: public -/
 @[rust_fun "blake3::{blake3::Hasher}::update"]
@@ -79,7 +79,7 @@ axiom blake3.Hasher.update
     → blake3.Hasher))
 
 /-- [blake3::{blake3::Hasher}::finalize]:
-    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/blake3-1.8.9/src/lib.rs', lines 1445:4-1445:34
+    Source: '/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/blake3-1.8.9/src/lib.rs'
     Name pattern: [blake3::{blake3::Hasher}::finalize]
     Visibility: public -/
 @[rust_fun "blake3::{blake3::Hasher}::finalize"]
