@@ -4101,16 +4101,20 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                     read.hooked.element(body, &["%f_tg_e"], element, read.accurate)
                 }
             };
-            // Vectorized 16B packed fast path for 16B-aligned BF16/F16 stored -> BF16/F16 product:
+            // Vectorized 16B packed fast path for BF16/F16 stored -> BF16/F16 product:
             // one `ld.global.v4.u32`, hoisted row sides, and packed `cvt.rn.{bf16,f16}x2.f32`.
-            if op.aligned
-                && elem_bytes == 2
+            // Guard both remaining columns and runtime 16B address alignment so unaligned row
+            // strides or partial tail pieces fall cleanly to the scalar element loop.
+            if elem_bytes == 2
                 && load_bytes == 2
                 && matches!(stored, Dtype::Bf16 | Dtype::F16)
                 && matches!(made_as, Dtype::Bf16 | Dtype::F16)
             {
                 body.push(format!("add.u32 %r_mc_n, %r_mc_col, {per_piece};"));
                 body.push(format!("setp.le.u32 %p_mc, %r_mc_n, {};", op.extent));
+                body.push(format!("@!%p_mc bra L_MC_{tag}_TAIL;"));
+                body.push("and.b64 %rd_mc_ep, %rd_mc_src, 15;".into());
+                body.push("setp.eq.u64 %p_mc, %rd_mc_ep, 0;".into());
                 body.push(format!("@!%p_mc bra L_MC_{tag}_TAIL;"));
                 body.push("ld.global.v4.u32 {%r_mc_w0, %r_mc_w1, %r_mc_w2, %r_mc_w3}, [%rd_mc_src];".into());
                 let pair_out = if made_as == Dtype::Bf16 { "bf16x2" } else { "f16x2" };
