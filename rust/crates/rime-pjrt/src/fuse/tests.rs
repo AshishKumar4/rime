@@ -2028,22 +2028,29 @@ fn streaming_columns_keep_a_full_window_in_flight() {
     }
 }
 
-/// A grid of full vectors can occupy a smaller part of the same architecture while leaving SMs idle
-/// on the larger one. The emitted launch must agree with the thread count used by fusion on each.
+/// A folding grid of full vectors can occupy a smaller part of the same architecture while leaving
+/// SMs idle on the larger one, whereas a non-folding loop always vectorizes regardless of processor
+/// count. The emitted launch must agree with the thread count used by fusion on each.
 #[test]
 fn column_vectors_use_the_devices_own_processor_count() {
     let count = 1 << 20;
-    let buffer = Buffer { ty: Ty::F32, count };
-    let part = Part {
+    let out = Buffer { ty: Ty::F32, count };
+    let input = Buffer { ty: Ty::F32, count: 2 * count };
+    let folding = Part {
         dims: vec![count],
-        nodes: vec![loops::Node::Load { input: 0, at: Index::dim(0) }, loops::Node::Unary(loops::Unary::Abs, 0)],
-        fold: None,
+        nodes: vec![
+            loops::Node::Const(Ty::F32, 0),
+            loops::Node::Held(0),
+            loops::Node::Load { input: 0, at: Index::ravel(&[Index::dim(1), Index::dim(0)], &[2, count]) },
+            loops::Node::Binary(loops::Binary::Add, 1, 2),
+        ],
+        fold: Some(loops::Fold::alone(vec![2], vec![0], vec![3])),
         stores: vec![Store::new(0, Index::dim(0), 1)],
     };
-    let op = Loops { inputs: vec![buffer], outputs: vec![buffer], parts: vec![part], in_place: Vec::new() };
-    let grid_threads = |sm_count| {
+    let fold_op = Loops { inputs: vec![input], outputs: vec![out], parts: vec![folding], in_place: Vec::new() };
+    let grid_threads = |op: &Loops, sm_count| {
         let target = DeviceTarget { sm_major: 9, sm_count, ..B200 };
-        let launch = loops::compile_loops(&op, &target).unwrap();
+        let launch = loops::compile_loops(op, &target).unwrap();
         let abi = &launch.kernel.formal_abi;
         let device = launch.kernel.module.target_sm;
         let run = abi.eval_launch(device, &launch.args, &launch.rets, &[], None).unwrap();
@@ -2052,7 +2059,21 @@ fn column_vectors_use_the_devices_own_processor_count() {
         assert_eq!(threads, op.steps(parallel).unwrap());
         threads
     };
-    assert!(grid_threads(114) < grid_threads(132));
+    assert!(grid_threads(&fold_op, 114) < grid_threads(&fold_op, 132));
+
+    // A non-folding loop below `device.resident` (such as a 256-row decode layout loop of
+    // 1,572,864 bf16 elements on a 132-SM H100) still walks in 16-byte vectors.
+    let layout_count = 1_572_864;
+    let layout_buf = Buffer { ty: Ty::Bf16, count: layout_count };
+    let plain = Part {
+        dims: vec![layout_count],
+        nodes: vec![loops::Node::Load { input: 0, at: Index::dim(0) }, loops::Node::Unary(loops::Unary::Abs, 0)],
+        fold: None,
+        stores: vec![Store::new(0, Index::dim(0), 1)],
+    };
+    let plain_op = Loops { inputs: vec![layout_buf], outputs: vec![layout_buf], parts: vec![plain], in_place: Vec::new() };
+    assert_eq!(grid_threads(&plain_op, 114), layout_count / 8);
+    assert_eq!(grid_threads(&plain_op, 132), layout_count / 8);
 }
 
 /// A product whose kernel's blocks leave most of a device's processors idle, as a router's of a few rows into a few
@@ -2461,12 +2482,12 @@ fn a_long_product_sums_its_depth_in_one_part_where_runs_are_to_agree() {
         let options = Options { deterministic, ..Options::default() };
         let compiled = compile(program.clone(), &options, &on).expect("a program");
         let launched = compiled.steps.iter().filter_map(|step| match &step.action {
-            Action::Launch(kernel) => Some(kernel.launches.iter().map(|launch| launch.code.ptx.as_str())),
+            Action::Launch(kernel) => Some(kernel.launches.iter()),
             _ => None,
         });
-        let codes: Vec<&str> = launched.flatten().collect();
+        let codes: Vec<_> = launched.flatten().collect();
         assert!(!codes.is_empty(), "deterministic {deterministic}: the product is launched");
-        codes.iter().any(|ptx| ptx.contains("red.global.add"))
+        codes.iter().any(|launch| !launch.code.repeatable)
     };
     assert!(adds(false));
     assert!(!adds(true));
@@ -2858,6 +2879,32 @@ fn a_donated_stack_takes_its_layers_back_at_their_own_offsets() {
             assert_eq!(layers, 4);
         }
     }
+
+    // Direct overlap witness: a small reduction reading a slice of a donated buffer followed by a
+    // small in-place update of that same donated buffer must stay separate works so donation
+    // succeeds in place instead of merging overlapping inputs into one `Phases` kernel.
+    let mut maker = Maker::new(20748);
+    let ty = Element::S32;
+    let buf = maker.param(ty, &[4, 256]);
+    maker.program.functions[0].params[0].alias = Some(0);
+    let zero = maker.splat(0, ty, &[], 0);
+    let one = maker.splat(0, ty, &[], 1);
+    let slice = maker.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[buf], (ty, &[1, 256]));
+    let sum = maker.reduce(0, slice, &[1], Binary::Add, 0);
+    let row = maker.op(0, Op::Broadcast { dims: vec![0] }, &[sum], (ty, &[1, 256]));
+    let updated = maker.op(0, Op::DynamicUpdateSlice, &[buf, row, one, zero], (ty, &[4, 256]));
+    let prog = maker.returns(&[updated]);
+    let (compiled, found, want) = both(&prog, &mut maker.random);
+    assert_eq!(found, want);
+    assert!(
+        compiled.workspace <= rime_graph::ALIGN,
+        "donated 4096-byte buffer must update in place with only scalar reduction workspace, got {}",
+        compiled.workspace
+    );
+    assert!(
+        compiled.steps.iter().any(|step| step.writes.contains(&compiled.inputs[0])),
+        "donated input must be updated in place"
+    );
 }
 
 /// A loop can replace a layer with a fresh value or by copying a different carry into it.
@@ -3367,8 +3414,62 @@ fn a_pinned_argument_is_staged_before_the_barrier() {
     assert_eq!(exchanged.reads, exchanged.writes);
 }
 
-fn weighted_projection(rows: u64, cols: u64, out_cols: u64, training: bool) -> Program {
+#[test]
+fn repeated_split_products_reuse_dead_accumulators_while_the_next_product_runs() {
+    use crate::program::Setting;
+
+    let target = Target { device: Some(DeviceTarget { sm_count: 148, ..B200 }), devices: vec![0], ..Target::default() };
+    let mut maker = Maker::new(84);
+    let mut x = maker.param(Element::Bf16, &[128, 1024]);
+    let w = maker.param(Element::Bf16, &[1024, 1024]);
+    let mut product = projection(&mut maker, x, w, 128, 1024);
+    product.attrs.push(("requested_splits".into(), Setting::Integer(2)));
+    for _ in 0..8 {
+        x = maker.op(0, Op::Composite(product.clone()), &[x, w], (Element::Bf16, &[128, 1024]));
+    }
+    let compiled = compile(maker.returns(&[x]), &Options::default(), &target).unwrap();
+    let mut clears = Vec::new();
+    for step in &compiled.steps {
+        if let Action::Launch(kernel) = &step.action {
+            for (i, &id) in step.writes.iter().enumerate() {
+                let bytes = compiled.tensors[id].shape.bytes();
+                if kernel.cleared_bytes(i, step.writes.len(), bytes) > 0 { clears.push((id, bytes)); }
+            }
+        }
+    }
+    assert_eq!(clears.len(), 8);
+    // A clear cannot get ahead of the preceding layer if it would
+    // overwrite that layer's own accumulation.
+    assert!(clears.windows(2).all(|pair| pair[0].0 != pair[1].0));
+    assert!(compiled.workspace < clears.iter().map(|&(_, size)| size as u64).sum());
+}
+
+fn projection(maker: &mut Maker, y: Value, w: Value, rows: u64, out_cols: u64) -> crate::program::Composite {
     use crate::program::{Composite, Dot, Setting};
+    let gemm_body = maker.body(&[y, w]);
+    let [ga, gb] = maker.program.bodies[gemm_body].args[..] else { unreachable!() };
+    let dot_op = Op::Dot(Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() });
+    let gout32 = maker.op(gemm_body, dot_op, &[ga, gb], (Element::F32, &[rows, out_cols]));
+    let gout = maker.op(gemm_body, Op::Convert, &[gout32], (Element::Bf16, &[rows, out_cols]));
+    maker.program.bodies[gemm_body].results = vec![gout];
+    let gemm_fn = maker.program.functions.len();
+    maker.program.functions.push(Function {
+        name: "rime.gemm".into(),
+        body: gemm_body,
+        params: vec![Param::default(); 2],
+        results: vec![None],
+        spaces: vec![Space::Device],
+    });
+    Composite {
+        name: "rime.gemm".into(),
+        version: 1,
+        attrs: vec![("b_layout".into(), Setting::Text("kn".into()))],
+        function: gemm_fn,
+    }
+}
+
+fn weighted_projection(rows: u64, cols: u64, out_cols: u64, training: bool) -> Program {
+    use crate::program::{Composite, Setting};
 
     let mut maker = Maker::new(19634);
     let x = maker.param(Element::Bf16, &[rows, cols]);
@@ -3432,28 +3533,8 @@ fn weighted_projection(rows: u64, cols: u64, out_cols: u64, training: bool) -> P
     let view = maker.op(0, Op::Reshape, &[y], (Element::Bf16, &[2, rows / 2, cols]));
     let named = maker.op(0, Op::Convert, &[view], (Element::Bf16, &[2, rows / 2, cols]));
     let y = maker.op(0, Op::Reshape, &[named], (Element::Bf16, &[rows, cols]));
-    let gemm_body = maker.body(&[y, w]);
-    let [ga, gb] = maker.program.bodies[gemm_body].args[..] else { unreachable!() };
-    let dot_op = Op::Dot(Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() });
-    let gout32 = maker.op(gemm_body, dot_op, &[ga, gb], (Element::F32, &[rows, out_cols]));
-    let gout = maker.op(gemm_body, Op::Convert, &[gout32], (Element::Bf16, &[rows, out_cols]));
-    maker.program.bodies[gemm_body].results = vec![gout];
-    let gemm_fn = maker.program.functions.len();
-    maker.program.functions.push(Function {
-        name: "rime.gemm".into(),
-        body: gemm_body,
-        params: vec![Param::default(); 2],
-        results: vec![None],
-        spaces: vec![Space::Device],
-    });
-    let gemm_out = maker.value(Element::Bf16, &[rows, out_cols]);
-    let gemm_attrs = vec![("b_layout".into(), Setting::Text("kn".into()))];
-    maker.node(
-        0,
-        Op::Composite(Composite { name: "rime.gemm".into(), version: 1, attrs: gemm_attrs, function: gemm_fn }),
-        &[y, w],
-        vec![gemm_out],
-    );
+    let product = projection(&mut maker, y, w, rows, out_cols);
+    let gemm_out = maker.op(0, Op::Composite(product), &[y, w], (Element::Bf16, &[rows, out_cols]));
 
     if !training {
         return maker.returns(&[gemm_out, msq]);

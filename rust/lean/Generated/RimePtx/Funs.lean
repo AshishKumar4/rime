@@ -6413,7 +6413,7 @@ def codegen.attention.plan.takes_split_grads
   else ok true
 
 /-- [rime_ptx::codegen::legalize::dtype_supported_on]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 341:0-369:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 350:0-378:1
     Visibility: public -/
 def codegen.legalize.dtype_supported_on
   (sm : rime_facts.TargetSm) (dtype : codegen.ir.MmaDType) : Result Bool := do
@@ -22985,7 +22985,7 @@ def codegen.ir.is_valid_ptx_symbol («name» : Str) : Result Bool := do
         else codegen.ir.is_valid_ptx_symbol_loop3 bytes 1#usize true
 
 /-- [rime_ptx::codegen::legalize::family_runs_on]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 298:0-305:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 307:0-314:1
     Visibility: public -/
 def codegen.legalize.family_runs_on
   (family : codegen.legalize.NvidiaIsaFamily)
@@ -23016,7 +23016,7 @@ def codegen.legalize.family_runs_on
     ok (¬ b)
 
 /-- [rime_ptx::codegen::legalize::family_on]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 308:0-310:1 -/
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 317:0-319:1 -/
 def codegen.legalize.family_on
   (family : codegen.legalize.NvidiaIsaFamily)
   (native : codegen.legalize.NvidiaIsaFamily) :
@@ -23031,7 +23031,7 @@ def codegen.legalize.family_on
       codegen.legalize.IsaLegalityError.FamilyUnsupportedOnTarget)
 
 /-- [rime_ptx::codegen::legalize::isa_family_for]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 314:0-338:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 323:0-347:1
     Visibility: public -/
 def codegen.legalize.isa_family_for
   (sm : rime_facts.TargetSm) :
@@ -23104,7 +23104,7 @@ def codegen.legalize.isa_family_for
     ok (core.result.Result.Err codegen.legalize.IsaLegalityError.NotCudaTarget)
 
 /-- [rime_ptx::codegen::legalize::threads_invalid]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 371:0-381:1 -/
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 380:0-390:1 -/
 def codegen.legalize.threads_invalid
   (req : codegen.legalize.IsaRequest)
   (family : codegen.legalize.NvidiaIsaFamily) (max_threads : Std.U32) :
@@ -23135,7 +23135,7 @@ def codegen.legalize.threads_invalid
       else ok true
 
 /-- [rime_ptx::codegen::legalize::tmem_required_missing]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 383:0-387:1 -/
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 392:0-396:1 -/
 def codegen.legalize.tmem_required_missing
   (req : codegen.legalize.IsaRequest)
   (family : codegen.legalize.NvidiaIsaFamily) :
@@ -23155,7 +23155,7 @@ def codegen.legalize.tmem_required_missing
   else ok false
 
 /-- [rime_ptx::codegen::legalize::tmem_alignment_invalid]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 389:0-391:1 -/
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 398:0-400:1 -/
 def codegen.legalize.tmem_alignment_invalid
   (cols : Std.U32) : Result Bool := do
   if cols > 0#u32
@@ -23168,7 +23168,7 @@ def codegen.legalize.tmem_alignment_invalid
   else ok false
 
 /-- [rime_ptx::codegen::legalize::supports_tma_for]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 393:0-395:1 -/
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 402:0-404:1 -/
 def codegen.legalize.supports_tma_for
   (family : codegen.legalize.NvidiaIsaFamily)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -23186,7 +23186,7 @@ def codegen.legalize.supports_tma_for
   else ok false
 
 /-- [rime_ptx::codegen::legalize::mma_tiles_invalid]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 397:0-421:1 -/
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 406:0-430:1 -/
 def codegen.legalize.mma_tiles_invalid
   (req : codegen.legalize.IsaRequest)
   (family : codegen.legalize.NvidiaIsaFamily) (align_m : Std.U32)
@@ -23230,7 +23230,7 @@ def codegen.legalize.mma_tiles_invalid
         else ok true
 
 /-- [rime_ptx::codegen::legalize::legalize_threads_and_mem]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 423:0-462:1 -/
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 432:0-471:1 -/
 def codegen.legalize.legalize_threads_and_mem
   (req : codegen.legalize.IsaRequest)
   (family : codegen.legalize.NvidiaIsaFamily)
@@ -23384,7 +23384,7 @@ def codegen.legalize.legalize_threads_and_mem
                   ok (core.result.Result.Ok (facts.max_smem_bytes, max_tmem))
 
 /-- [rime_ptx::codegen::legalize::legalize_features_and_cluster]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 464:0-509:1 -/
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 473:0-518:1 -/
 def codegen.legalize.legalize_features_and_cluster
   (req : codegen.legalize.IsaRequest)
   (family : codegen.legalize.NvidiaIsaFamily)
@@ -24455,7 +24455,7 @@ def codegen.legalize.legalize_features_and_cluster
                   else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::legalize::legalize_mma_tiles]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 511:0-547:1 -/
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 520:0-556:1 -/
 def codegen.legalize.legalize_mma_tiles
   (req : codegen.legalize.IsaRequest)
   (family : codegen.legalize.NvidiaIsaFamily) :
@@ -24513,7 +24513,7 @@ def codegen.legalize.legalize_mma_tiles
   else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::legalize::legalize_nvidia_request_with_facts]:
-    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 551:0-591:1
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs', lines 560:0-600:1
     Visibility: public -/
 def codegen.legalize.legalize_nvidia_request_with_facts
   (req : codegen.legalize.IsaRequest)
@@ -24659,7 +24659,7 @@ def codegen.loops.stream_waves
   codegen.legalize.div_ceil_u64 window i7
 
 /-- [rime_ptx::codegen::recurrence::{impl core::convert::From<rime_cute::layout::LayoutError> for rime_ptx::codegen::recurrence::plan::RecurrencePlanError}::from]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 95:4-100:5
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 96:4-101:5
     Visibility: public -/
 def
   codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError.from
@@ -24681,7 +24681,7 @@ def
     ok codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions
 
 /-- Trait implementation: [rime_ptx::codegen::recurrence::{impl core::convert::From<rime_cute::layout::LayoutError> for rime_ptx::codegen::recurrence::plan::RecurrencePlanError}]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 94:0-101:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 95:0-102:1 -/
 @[reducible]
 def
   codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
@@ -33346,8 +33346,14 @@ def codegen.rows.plan.validate_top_k_mask_spec
       codegen.rows.plan.validate_topk_radix_plan spec.top_k spec.uses_pdl
         spec.threads_per_block facts
 
+/-- [rime_ptx::codegen::rows::plan::DEFAULT_SCAN_THREADS]
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1639:0-1639:42
+    Visibility: public -/
+@[global_simps, irreducible]
+def codegen.rows.plan.DEFAULT_SCAN_THREADS : Std.U32 := 256#u32
+
 /-- [rime_ptx::codegen::rows::plan::validate_chunked_prefix_scan_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1639:0-1679:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1642:0-1682:1
     Visibility: public -/
 def codegen.rows.plan.validate_chunked_prefix_scan_spec
   (spec : codegen.rows.plan.ChunkedPrefixScanSpec)
@@ -33361,7 +33367,7 @@ def codegen.rows.plan.validate_chunked_prefix_scan_spec
     then
       let requested ←
         if spec.threads_per_block = 0#u32
-        then ok 256#u32
+        then ok codegen.rows.plan.DEFAULT_SCAN_THREADS
         else ok spec.threads_per_block
       let r ←
         codegen.rows.plan.derive_row_launch_plan
@@ -33414,7 +33420,7 @@ def codegen.rows.plan.validate_chunked_prefix_scan_spec
   else
     let requested ←
       if spec.threads_per_block = 0#u32
-      then ok 256#u32
+      then ok codegen.rows.plan.DEFAULT_SCAN_THREADS
       else ok spec.threads_per_block
     let r ←
       codegen.rows.plan.derive_row_launch_plan
