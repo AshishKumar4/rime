@@ -86,6 +86,17 @@ impl Slot {
         slots[root].argument.as_ref().map(|_| root)
     }
 
+    /// Identity of a logical range before workspace is placed. Two
+    /// fixed tensors may name the same physical interval.
+    pub(crate) fn range(slots: &[Self], id: usize) -> (Option<usize>, (u64, u64)) {
+        let slot = &slots[id];
+        let (root, offset) = slot.within.unwrap_or((id, 0));
+        match &slots[root].tensor {
+            Some(t) => (None, (t.storage().cu_deviceptr() + offset, slot.bytes)),
+            None => (Some(root), (offset, slot.bytes)),
+        }
+    }
+
     fn check_view(&self, offset: u64, dtype: BufferDType) -> Result<(), RuntimeError> {
         if let Some(tensor) = &self.tensor {
             crate::tensor::aligned(tensor.storage().cu_deviceptr() + offset, dtype)?;
@@ -695,6 +706,7 @@ impl Step {
         {
             return Err(RuntimeError::Collective("a peer maximum requires one 32-bit integer per rank".into()));
         }
+        self.require_alignment(slots[1], types[1].dtype)?;
         let network = self.network();
         let received = self.place(among.ranks().len() as u64 * size_of::<u32>() as u64);
         let route = Route::Maximum { result: slots[1], signed: types[0].dtype == BufferDType::S32 };
@@ -738,14 +750,7 @@ impl Step {
         let pairs = pieces.iter().map(|piece| (piece.operand, piece.received));
         let mut accesses = rime_graph::placement::distribution(pairs, self.network());
         if pieces.iter().any(|piece| self.needs_staging(piece.received)) {
-            crate::graph::apart_writes(&accesses, |slot| {
-                let (root, offset) = self.slots[slot].within.unwrap_or((slot, 0));
-                let bytes = self.slots[slot].bytes;
-                match &self.slots[root].tensor {
-                    Some(tensor) => (None, (tensor.storage().cu_deviceptr() + offset, bytes)),
-                    None => (Some(root), (offset, bytes)),
-                }
-            })?;
+            crate::graph::apart_writes(&accesses, |slot| Slot::range(&self.slots, slot))?;
         }
         let mut copies = Vec::new();
         for piece in &mut pieces {
@@ -775,6 +780,19 @@ impl Step {
         } else {
             slot
         }
+    }
+
+    /// Typed consumers of byte views impose their requirement on
+    /// the root allocation, including at every later relocation.
+    fn require_alignment(&mut self, slot: usize, dtype: BufferDType) -> Result<(), RuntimeError> {
+        let (root, at) = self.slots[slot].within.unwrap_or((slot, 0));
+        self.slots[root].check_view(at, dtype)?;
+        if let Some((_, need)) = &mut self.slots[root].argument
+            && need.element_bytes() < dtype.element_bytes()
+        {
+            *need = dtype;
+        }
+        Ok(())
     }
 
     fn deliver(&mut self, from: usize, to: usize) {
@@ -829,13 +847,7 @@ impl Step {
         // consumer loads typed integers, including after a relocation.
         for (&slot, &kind) in slots[2..5].iter().zip(&kinds) {
             let dtype = [BufferDType::U8, BufferDType::U16, BufferDType::U32, BufferDType::U64][(kind & 3) as usize];
-            let (root, at) = self.slots[slot].within.unwrap_or((slot, 0));
-            self.slots[root].check_view(at, dtype)?;
-            if let Some((_, need)) = &mut self.slots[root].argument
-                && need.element_bytes() < dtype.element_bytes()
-            {
-                *need = dtype;
-            }
+            self.require_alignment(slot, dtype)?;
         }
         // The result holds the output where no rows land, and the others write theirs into it.
         let received = self.receiver(slots[5]);

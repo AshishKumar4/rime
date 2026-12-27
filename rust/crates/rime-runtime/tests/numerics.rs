@@ -163,25 +163,77 @@ fn peer_decisions_keep_dynamic_loops_in_the_graph() {
         let group = rank.world();
         let first = rank.words(&[rank.number as u32]);
         let value = rank.words(&[if rank.number == 0 { (-5i32) as u32 } else { 7 }]);
-        let result = rank.words(&[0]);
+        let result = rank.gpu.zeros(&mut rank.stream, BufferDType::U8, &[4]).unwrap();
+        let backing = rank.words(&[0, 0]);
+        let sub = backing.storage().slice_bytes(1, 4).unwrap();
+        // SAFETY: an initialized byte range held by the test.
+        let odd = unsafe { Tensor::from_storage(BufferDType::U8, &[4], sub) }.unwrap();
         let mut step = Step::new();
-        let [initial, mine, out] = [&first, &value, &result].map(|v| step.tensor(v));
-        let flag = step.workspace(BufferDType::U32, &[1]).unwrap();
+        let [initial, mine] = [&first, &value].map(|v| step.tensor(v));
+        let out = step.argument(BufferDType::U8, &[4]).unwrap();
+        let flags = step.workspace(BufferDType::U8, &[rime_graph::ALIGN + 4]).unwrap();
+        step.zero(flags).unwrap();
+        let view = |step: &mut Step| step.within(flags, rime_graph::ALIGN, BufferDType::U32, &[1]).unwrap();
+        let (flag, test, next) = (view(&mut step), view(&mut step), view(&mut step));
         let mine = step.view(mine, BufferDType::S32, &[1]).unwrap();
         let out = step.view(out, BufferDType::S32, &[1]).unwrap();
         step.zero(out).unwrap();
         step.word_maximum(&group, initial, flag).unwrap();
-        step.repeat_while(flag, |step| {
+        step.repeat_while(test, |step| {
             step.word_maximum(&group, mine, out)?;
-            step.zero(flag)?;
-            step.word_maximum(&group, flag, flag)
+            step.zero(next)?;
+            step.word_maximum(&group, next, next)
         }).unwrap();
         let mut graph = rank.compile(step).unwrap();
         assert!(!graph.waits_for_host());
-        for _ in 0..3 { rank.replay(&mut graph); }
-        rank.read(&result)
+        for _ in 0..3 {
+            assert!(matches!(graph.ready(&[&odd]), Err(RuntimeError::Misaligned { .. })));
+            rank.stream.replay_with(&mut graph, &[&result], None).unwrap();
+            rank.stream.synchronize().unwrap();
+        }
+        let word = result.to_host::<u8>(&mut rank.stream).unwrap();
+        u32::from_le_bytes(word.try_into().unwrap())
     });
-    assert_eq!(found, [vec![7], vec![7]]);
+    assert_eq!(found, [7, 7]);
+}
+
+/// Rank zero reaches the entry barrier alone. Stop publication pauses
+/// between ranks until rank one has submitted its graph, exercising an
+/// in-flight peer operation during the first cancellation phase.
+#[test]
+fn a_stopped_maximum_cannot_consume_a_missing_peers_word() {
+    use std::sync::{Barrier, OnceLock};
+    let stops = [OnceLock::new(), OnceLock::new()];
+    let gate = Barrier::new(2);
+    let outputs = on_ranks(2, |mut rank| {
+        let world = rank.world();
+        let input = rank.words(&[7]);
+        let output = rank.words(&[11]);
+        let mut step = Step::new();
+        let (from, to) = (step.tensor(&input), step.tensor(&output));
+        step.word_maximum(&world, from, to).unwrap();
+        let mut graph = rank.compile(step).unwrap();
+        stops[rank.number].set(graph.cancellation().unwrap()).ok().unwrap();
+        rank.meet();
+        if rank.number == 0 {
+            rank.stream.replay(&mut graph).unwrap();
+            let ordered = stops.iter().enumerate().map(|(i, cell)| {
+                if i == 1 && !cell.get().unwrap().stopped() {
+                    gate.wait();
+                    gate.wait();
+                }
+                cell.get().unwrap()
+            });
+            rime_runtime::Cancellation::stop_all(ordered);
+        } else {
+            gate.wait();
+            rank.stream.replay(&mut graph).unwrap();
+            gate.wait();
+        }
+        rank.stream.synchronize().unwrap();
+        rank.read(&output)
+    });
+    assert_eq!(outputs, [vec![0], vec![0]]);
 }
 
 /// All-reduces in a loop of a fixed number of turns, as a model's layers run them, on as many devices as there are,

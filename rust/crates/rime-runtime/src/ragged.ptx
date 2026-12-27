@@ -305,6 +305,12 @@ NEXT:
     setp.eq.u32 %p, %cancel, 0;
     @%p ret;
 SKIP:
+    // A skipped sender may publish its exit only after every peer
+    // can see its own stop word. Otherwise a receiver could observe
+    // all exits and still consume an undelivered decision word.
+    ld.acquire.sys.global.u32 %cancel, [%stop];
+    setp.lt.u32 %p, %cancel, 2;
+    @%p bra SKIP;
     st.global.u32 [%count+8], %cancel;
     ret;
 }

@@ -2,7 +2,7 @@ use rime_graph::{Collective, Event, Kind, Schedule, Turns, last_writer};
 
 use crate::graph::StepPlan;
 use crate::step::{Action, Frame, Route, Slot, Until};
-use crate::{RuntimeError, Tensor};
+use crate::RuntimeError;
 
 /// The collectives of a step in the order its plan keeps them in, and the loops they are in, for the ranks to
 /// compare. `network` is what every collective writes, and so every loop that has one.
@@ -114,15 +114,13 @@ impl Writer<'_> {
         before: usize,
         flag: usize,
     ) -> Result<usize, RuntimeError> {
-        let place = |tensor: &Tensor| {
-            (
-                tensor.storage().cu_deviceptr(),
-                tensor.storage().len_bytes(),
-            )
-        };
-        let place = |slot: usize| self.slots[slot].tensor.as_ref().map(place);
-        let is_flag = |slot| slot == flag || (place(slot).is_some() && place(slot) == place(flag));
-        let tensor = plan.slots.iter().position(|&slot| slot == flag);
+        // Placement orders roots. Agreement is about an exact word:
+        // independently constructed views can denote the same word,
+        // but another offset in the same allocation never suffices.
+        let word = Slot::range(self.slots, flag);
+        let is_flag = |slot| Slot::range(self.slots, slot) == word;
+        let root = Slot::root(self.slots, flag);
+        let tensor = plan.slots.iter().position(|&slot| slot == root);
         let op = tensor.and_then(|tensor| last_writer(&plan.program, before, tensor));
         let event = op.and_then(|op| match &frame.nodes[op].action {
             Action::Collective {
