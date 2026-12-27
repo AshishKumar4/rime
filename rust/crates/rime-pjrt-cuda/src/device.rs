@@ -514,7 +514,9 @@ impl Loaded for Interactive {
             None => CudaProgram::load(&self.compiled, &self.devices, self.order.clone())?,
         };
         let result = program.run(runs);
-        lock(&self.idle).push(program);
+        if result.is_ok() {
+            lock(&self.idle).push(program);
+        }
         result
     }
 
@@ -1053,7 +1055,7 @@ impl Part {
             let mut stream = if self.hosted {
                 #[allow(unsafe_code)]
                 // SAFETY: the invocation has its own graph and workspace.
-                // PJRT holds read locks or takes ownership of every input
+                // PJRT leases or takes ownership of every input
                 // before launch. Only this invocation has the outputs.
                 unsafe { Stream::replay_hosted(&self.device.work, &mut graph, arguments, host, ranks) }.map_err(error)?
             } else {
@@ -1192,6 +1194,7 @@ impl CudaProgram {
             ready: Mutex::new((runs.len(), None)),
             ranks: self.hosted.then(|| Rendezvous::new(
                 self.order.primary.clone(), self.parts.iter().map(|p| p.device.work.clone()).collect(),
+                { let parts = self.parts.clone(); move || abort(&parts) },
             )),
             changed: Condvar::new(),
         });
