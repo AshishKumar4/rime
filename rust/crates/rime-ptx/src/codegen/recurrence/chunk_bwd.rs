@@ -283,6 +283,11 @@ impl ChunkRecurrenceBwdSpec {
         if self.token_tape { self.io_dtype } else { ReductionIoDType::F32 }
     }
 
+    /// Head-wide gates retain a second bf16 term in the state adjoint.
+    pub const fn split_head_gate(&self) -> bool {
+        matches!(self.req.dtype, MmaDType::Bf16) && matches!(self.req.decay, DecayKind::PerHead)
+    }
+
     /// A stage accepts exactly the options it implements. In particular a
     /// backward walk must never interpret a rounded state as its fp32 tape.
     pub const fn options_taken(&self) -> bool {
@@ -1631,7 +1636,7 @@ pub fn emit_scaled_query_adjoint(
     facts: NvidiaTargetFacts,
     query_scale: f32,
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
-    let split_query = spec.req.dtype == MmaDType::Bf16 && spec.req.decay == DecayKind::PerHead;
+    let split_query = spec.split_head_gate();
     if !split_query && query_scale != 1.0 {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily.into());
     }

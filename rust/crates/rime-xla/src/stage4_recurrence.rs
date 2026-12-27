@@ -389,7 +389,7 @@ impl Stage4RecurrencePlan {
         self.kind.composite_name()
     }
 
-    fn chunk_spec(&self) -> ChunkRecurrenceBwdSpec {
+    pub fn chunk_spec(&self) -> ChunkRecurrenceBwdSpec {
         ChunkRecurrenceBwdSpec {
             target_sm: self.target_sm,
             io_dtype: self.io_dtype,
@@ -415,8 +415,7 @@ impl Stage4RecurrencePlan {
             return Err("query scale must be finite".into());
         }
         if self.query_scale_bits != 1.0f32.to_bits()
-            && (self.kind != Stage4RecurrenceKind::ChunkBwdDqDh
-                || self.io_dtype != ReductionIoDType::Bf16 || self.decay != DecayKind::PerHead)
+            && (self.kind != Stage4RecurrenceKind::ChunkBwdDqDh || !self.chunk_spec().split_head_gate())
         {
             return Err("only the per-head bf16 state adjoint reads an unscaled query".into());
         }

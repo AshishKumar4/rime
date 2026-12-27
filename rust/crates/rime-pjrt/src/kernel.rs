@@ -24,8 +24,8 @@ use rime_xla::stage4_gemm_ext::{
 };
 use rime_xla::stage4_recurrence::{Stage4RecurrenceKind as Recurrence, Stage4RecurrencePlan, is_stage4_recurrence_composite};
 use rime_xla::wire::{
-    AttrValue, CompileKernelRequest, DeviceTarget, Dtype, RegionPlanRequest, RegionPlanResponse, ScratchZeroRegion,
-    TensorDesc,
+    AttrValue, CompileKernelRequest, DeviceTarget, Dtype, KernelLaunchSpec, RegionPlanRequest, RegionPlanResponse,
+    ScratchZeroRegion, TensorDesc,
 };
 
 use crate::Error;
@@ -421,8 +421,6 @@ impl Kernel {
             return Ok(Found::Loops);
         }
         let RegionPlanRequest { operands, results, target, .. } = request;
-        let (products, turns) = work_of(&name, &plan.backend_config, &operands)
-            .map_err(|why| Error::internal(format!("{name}: {why}")))?;
         let updates = plan.output_aliases.iter();
         let updates = updates.map(|alias| (alias.result_index as usize, alias.operand_index as usize)).collect();
         let request = CompileKernelRequest {
@@ -436,6 +434,8 @@ impl Kernel {
             scratch_dir: None,
         };
         let compiled = compile_kernel_with_abi(&request).map_err(|why| Error::internal(format!("{name}: {why}")))?;
+        let (products, turns) = work_of(&name, &request.backend_config, &request.operands, &compiled.response.launches)
+            .map_err(|why| Error::internal(format!("{name}: {why}")))?;
         let scratch = compiled.response.scratch_buffers.iter().map(|buffer| buffer.size_bytes).collect();
         let launches = compiled.emitted.into_iter().map(Launch::try_from).collect::<Result<_, _>>()?;
         Ok(Found::Kernel(Arc::new(Self { name, launches, scratch, products, turns, updates })))
@@ -444,7 +444,9 @@ impl Kernel {
 
 /// Logical multiply-adds on tensor cores and on CUDA cores. These are for
 /// the overlap schedule. A tile's padding is not part of a logical product.
-fn work_of(name: &str, config: &[u8], operands: &[TensorDesc]) -> Result<(f64, f64), XlaError> {
+fn work_of(
+    name: &str, config: &[u8], operands: &[TensorDesc], launches: &[KernelLaunchSpec],
+) -> Result<(f64, f64), XlaError> {
     use rime_xla::schema::{COMPOSITE_LINEAR_CE_MERGE, COMPOSITE_SPLITK_GEMV_MERGE};
     let (config, _) = rime_xla::compile::plan_config(config)?;
     if config.starts_with(MAGIC_STAGE4_FAMILIES_PLAN) {
@@ -494,6 +496,12 @@ fn work_of(name: &str, config: &[u8], operands: &[TensorDesc]) -> Result<(f64, f
             let state = k * v;
             let rows = b * h * if p.chunks == 0 { t } else { c * f64::from(p.chunks) };
             let delta = f64::from(u8::from(p.delta_rule));
+            // A CTA owns a stripe of values. Only QK repeats with each
+            // stripe, and a reverse walk reading the saved scores skips it.
+            let grams = |axis: usize| {
+                let stripes: f64 = launches.iter().map(|launch| f64::from(launch.grid_dims[axis])).sum();
+                stripes * c * k
+            };
             let work = match p.kind {
                 Recurrence::DepthwiseConv1dFwd | Recurrence::DepthwiseConv1dBwd => {
                     let passes = if p.kind == Recurrence::DepthwiseConv1dFwd { 1.0 } else { 2.0 };
@@ -507,8 +515,12 @@ fn work_of(name: &str, config: &[u8], operands: &[TensorDesc]) -> Result<(f64, f
                 Recurrence::ChunkFwdWu => c * (2.0 * k + v + c),
                 Recurrence::ChunkWuBwd => 2.0 * c * (2.0 * k + v + c),
                 Recurrence::ChunkFwdH => (1.0 + delta) * state,
-                Recurrence::ChunkFwdO => state + c * (k + v),
-                Recurrence::ChunkBwdDqDh => (2.0 + delta) * state + c * (k + v),
+                Recurrence::ChunkFwdO => state + c * v + grams(2),
+                Recurrence::ChunkBwdDqDh => {
+                    let low = f64::from(u8::from(p.chunk_spec().split_head_gate()));
+                    let scores = if p.score_tape { 0.0 } else { grams(1) };
+                    (2.0 + delta + low) * state + c * v + scores
+                }
                 Recurrence::ChunkBwdWyKey => (2.0 + delta) * state + c * (2.0 * k + v),
             };
             rows * work
@@ -630,8 +642,29 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
     };
     let work = |req: &RegionPlanRequest| {
         let PlanOutcome::Accepted(plan) = plan_region(req).unwrap() else { panic!("no plan for {}", req.composite_name) };
-        work_of(&req.composite_name, &plan.backend_config, &req.operands).unwrap()
+        work_of(&req.composite_name, &plan.backend_config, &req.operands, &[]).unwrap()
     };
+    // Four stripes read one tape, or each forms its own QK product.
+    // The per-head case also multiplies the low part of the gated factor.
+    let mut walk = request.clone();
+    walk.composite_name = rime_xla::schema::COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH.into();
+    walk.attrs.extend([
+        ("delta_rule".into(), AttrValue::Bool(true)),
+        ("requested_value_block".into(), AttrValue::I64(32)),
+    ]);
+    walk.operands = vec![tokens(128), tokens(128), tokens(128), tokens(128), gates()];
+    walk.results = vec![
+        tensor(Dtype::F32, &[2, 2, 2, 128, 128]), tensor(Dtype::F32, &[2, 2, 128, 128]), tokens(128),
+    ];
+    let launched = |req: &RegionPlanRequest| {
+        let Found::Kernel(kernel) = Kernel::planned(req.clone()).unwrap() else { panic!("missing walk") };
+        kernel.products
+    };
+    let state_and_values = 400.0 * (4.0 * 128.0 * 128.0 + 64.0 * 128.0);
+    assert_eq!(launched(&walk), state_and_values + 400.0 * 4.0 * 64.0 * 128.0);
+    walk.attrs.push(("score_tape".into(), AttrValue::Bool(true)));
+    walk.operands.push(tokens(64));
+    assert_eq!(launched(&walk), state_and_values);
     let implicit = work(&request);
     request.attrs.push(("requested_chunk_size".into(), AttrValue::I64(RECURRENCE_CHUNK.into())));
     assert_eq!(implicit, work(&request));
