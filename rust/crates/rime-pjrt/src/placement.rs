@@ -327,7 +327,7 @@ impl Recording<'_> {
                 }
                 Action::Loop { until: Until::Count(0), .. } => {}
                 Action::Loop { until, own, steps, stacks } => {
-                    frame.assembly.begin(stacks.iter().filter_map(|&(id, n)| Some((id, n?))));
+                    frame.assembly.begin(stacks.iter().filter_map(|s| Some((s.tensor, s.suffix?))));
                     self.turn(frame, own, steps, *until)?;
                 }
                 Action::Define(_) => unreachable!("all device operations have been lowered"),

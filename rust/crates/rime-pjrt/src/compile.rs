@@ -197,10 +197,8 @@ pub enum Action {
         until: Until,
         own: Vec<usize>,
         steps: Vec<Step>,
-        /// State slots this loop stacks, in state order. For stacks
-        /// assembled from scratch the count is the number of later
-        /// in-place launches that finish the peeled suffix.
-        stacks: Vec<(usize, Option<usize>)>,
+        /// State slots this loop stacks, in state order.
+        stacks: Vec<Stack>,
     },
     /// Sends the first tensor it reads to the host on `channel`, or receives from there the first it writes where it is
     /// not `to_host`, with whatever the host does with that ([`client::Transfers`](crate::client::Transfers)). Of the
@@ -209,6 +207,15 @@ pub enum Action {
     Transfer { channel: i64, to_host: bool },
     /// The same storage after a cut in the optimization schedule.
     Barrier,
+}
+
+#[derive(Clone, Debug)]
+pub struct Stack {
+    pub tensor: usize,
+    /// Whether the writer is independent of the previous occupant.
+    pub complete: bool,
+    /// For a removed seed, how many in-place launches finish coverage.
+    pub suffix: Option<usize>,
 }
 
 /// How long a loop goes on.
@@ -769,10 +776,8 @@ impl Placer<'_> {
                 let Some(Step { action: Action::Loop { stacks, .. }, writes: slots, definitions, .. }) = steps.last_mut()
                 else { unreachable!() };
                 for (&value, tensor) in writes.iter().zip(to) {
-                    let source = if let Some(&row) = self.stacks.results.get(&value)
-                        && self.tensors[tensor].shape.bytes() != 0
-                    {
-                        stacks.push((tensor, None));
+                    let source = if let Some(&row) = self.stacks.results.get(&value) {
+                        stacks.push(Stack { tensor, complete: false, suffix: None });
                         row
                     } else { value };
                     if self.program.origins.contains_key(&source)

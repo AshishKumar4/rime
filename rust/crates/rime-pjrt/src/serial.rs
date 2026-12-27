@@ -20,7 +20,7 @@ use rime_xla::loops::Pass;
 use rime_xla::wire::{ArchSuffix, DeviceTarget, ScratchZeroRegion};
 
 use crate::{BUILD, Error};
-use crate::compile::{Action, Compiled, Constant, Schedule, Step, Tensor, Until};
+use crate::compile::{Action, Compiled, Constant, Schedule, Stack, Step, Tensor, Until};
 use crate::exchange::{Exchange, Kind};
 use crate::kernel::{Code, Kernel, Launch};
 use crate::number::Element;
@@ -34,7 +34,7 @@ use crate::sharding::{Axis, Dim, Sharding, Split};
 const DOMAIN: &str = "rime.pjrt.executable";
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 13;
+const FORMAT: u32 = 14;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -375,6 +375,7 @@ fields!(Tensor { shape, constant, space, in_workspace, origin, within });
 fields!(Origin { name, source, names });
 variants!(Constant { 0 => Literal(literal), 1 => Device });
 fields!(Step { action, reads, writes, definitions });
+fields!(Stack { tensor, complete, suffix });
 variants!(Action {
     0 => Define(node),
     1 => Launch(kernel),

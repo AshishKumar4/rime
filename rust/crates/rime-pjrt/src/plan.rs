@@ -68,6 +68,7 @@ pub(crate) struct Lifetime {
     pub(crate) first: usize,
     pub(crate) last: usize,
     pub(crate) origin: Origin,
+    pub(crate) complete: bool,
 }
 
 /// A loop: the steps that start and end it, and the tensors of its state that each turn writes a row of.
@@ -76,6 +77,7 @@ pub(crate) struct Looped {
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) stacked: Vec<usize>,
+    complete: Vec<bool>,
     pub(crate) stack_lifetimes: Vec<Lifetime>,
 }
 
@@ -100,9 +102,11 @@ pub(crate) fn of(compiled: &Compiled) -> Plan {
     }
     let mut lifetimes = occupants(compiled, &steps, &loops);
     for scan in &mut loops {
-        for &root in &scan.stacked {
+        for (&root, &complete) in scan.stacked.iter().zip(&scan.complete) {
             let here = lifetimes[root].iter().find(|v| v.first <= scan.start && scan.end <= v.last);
-            scan.stack_lifetimes.push(here.expect("the owning loop spans all of its stack writes").clone());
+            let mut lifetime = here.expect("the owning loop spans all of its stack writes").clone();
+            lifetime.complete = complete;
+            scan.stack_lifetimes.push(lifetime);
         }
     }
     let tensors = (compiled.tensors.iter().enumerate())
@@ -145,17 +149,17 @@ fn occupants(compiled: &Compiled, steps: &[Said], loops: &[Looped]) -> Vec<Vec<L
             // The parent summary already covered this access, including
             // the structural marker at the end of the loop.
             if versions.last().is_some_and(|v| v.last >= at) { continue; }
-            let stack = outer.is_some_and(|l| l.stacked.contains(&root));
+            let stack = outer.and_then(|l| l.stacked.iter().position(|&s| s == root).map(|i| l.complete[i]));
             let origin = output.and_then(|i| producer.definitions.iter().find(|(pos, _)| *pos == i))
                 .and_then(|(_, source)| compiled.program.origins.get(source));
             let tensor = &compiled.tensors[root];
-            if versions.is_empty() || tensor.in_workspace && !read {
+            if versions.is_empty() || tensor.in_workspace && (!read || stack == Some(true)) {
                 let initial = versions.is_empty().then_some(tensor.origin.as_ref()).flatten();
                 let origin = origin.or(initial).cloned().unwrap_or_default();
-                versions.push(Lifetime { storage: root, first: at, last, origin });
+                versions.push(Lifetime { storage: root, first: at, last, origin, complete: stack == Some(true) });
             } else if let Some(current) = versions.last_mut() {
                 current.last = last;
-                if stack && let Some(origin) = origin { current.origin = origin.clone(); }
+                if stack == Some(false) { current.complete = false; }
             }
         }
     }
@@ -207,8 +211,8 @@ fn flatten(compiled: &Compiled, steps: &[Step], said: &mut Vec<Said>, loops: &mu
                 let start = said.len();
                 said.push(Said { kind: "loop_start", reads, ..Said::default() });
                 flatten(compiled, steps, said, loops, scratch);
-                let stacked = stacks.iter().map(|&(id, _)| storage(id)).collect();
-                loops.push(Looped { start, end: said.len(), stacked, stack_lifetimes: Vec::new() });
+                let (stacked, complete) = stacks.iter().map(|s| (storage(s.tensor), s.complete)).unzip();
+                loops.push(Looped { start, end: said.len(), stacked, complete, stack_lifetimes: Vec::new() });
                 said.push(Said { kind: "loop_end", writes, write_names, definitions: step.definitions.clone(), ..Said::default() });
                 continue;
             }
@@ -230,8 +234,8 @@ pub(crate) fn json(plan: &Plan) -> String {
                    \"data_reads\": {data_reads:?}, \"fills\": {fills:?}, \"name\": {name}, \"write_names\": [{names}]}}")
     });
     let lifetimes = |all: &[Lifetime]| list(all.iter().map(|v| {
-        let Lifetime { storage, first, last, origin } = v;
-        format!("{{\"storage\": {storage}, \"first\": {first}, \"last\": {last}, {}}}", provenance(origin))
+        let Lifetime { storage, first, last, origin, complete } = v;
+        format!("{{\"storage\": {storage}, \"first\": {first}, \"last\": {last}, \"complete\": {complete}, {}}}", provenance(origin))
     }).collect());
     let tensors = plan.tensors.iter().map(|held| {
         let Held { storage, memory_space, in_workspace, bytes, shape, dtype, kind, number, used, origin, lifetimes: spans } = held;
@@ -244,7 +248,7 @@ pub(crate) fn json(plan: &Plan) -> String {
             or_null(*number), or_null(first), or_null(last), provenance(origin), lifetimes(spans),
         )
     });
-    let loops = plan.loops.iter().map(|Looped { start, end, stacked, stack_lifetimes }| {
+    let loops = plan.loops.iter().map(|Looped { start, end, stacked, stack_lifetimes, .. }| {
         format!("{{\"start\": {start}, \"end\": {end}, \"stacked\": {stacked:?}, \"stack_lifetimes\": [{}]}}",
             lifetimes(stack_lifetimes))
     });

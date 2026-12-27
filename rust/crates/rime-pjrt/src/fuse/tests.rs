@@ -337,6 +337,12 @@ fn rematerialization_never_consumes_the_next_message() {
     }
     let target = Target { device: Some(B200), devices: vec![0], memory: Some(0), ..Target::default() };
     let compiled = crate::compile::least(maker.returns(&[x]), &Options::default(), &target).unwrap();
+    let plan = crate::plan::of(&compiled);
+    for step in &plan.steps {
+        for &id in step.data_reads.iter().chain(&step.fills) {
+            assert!(compiled.tensors[id].shape.bytes() > 0);
+        }
+    }
     let inbox = Inbox(Mutex::new(Vec::new()));
     let values: Vec<u8> = (0..128 * 8).flat_map(|i| (i as f32).to_le_bytes()).collect();
     let given = vec![vec![values]];
@@ -2186,6 +2192,58 @@ fn a_softmax_is_two_launches() {
     let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
     assert_eq!(compiled.steps.iter().filter(launched).count(), 2);
     near(&found, &want, &compiled);
+}
+
+/// Two scans use the same allocation. A full second write starts a new
+/// activation. A shorter scan retains the first scan's final row.
+#[test]
+fn a_stack_changes_owner_only_after_a_complete_overwrite() {
+    use crate::program::Origin;
+    for (last, width) in [(4, 64), (3, 64), (4, 0)] {
+        let mut maker = Maker::new(19);
+        let stack = (Element::S32, &[4, width][..]);
+        let zero = maker.splat(0, Element::S32, &[], 0);
+        let mut bank = maker.splat(0, stack.0, stack.1, 0);
+        let mut sums = Vec::new();
+        for (name, n) in [("first", 4), ("second", last)] {
+            let state = [zero, bank];
+            let (condition, turn) = (maker.body(&state), maker.body(&state));
+            let at = maker.program.bodies[condition].args[0];
+            let bound = maker.splat(condition, Element::S32, &[], n);
+            let more = maker.op(condition, Op::Compare(Compare::Lt), &[at, bound], (Element::Pred, &[]));
+            maker.program.bodies[condition].results = vec![more];
+            let [at, into] = maker.program.bodies[turn].args[..] else { unreachable!() };
+            let one = maker.splat(turn, Element::S32, &[], 1);
+            let next = maker.op(turn, Op::Binary(Binary::Add), &[at, one], (Element::S32, &[]));
+            let row = maker.op(turn, Op::Broadcast { dims: vec![] }, &[next], (Element::S32, &[1, width]));
+            maker.program.origins.insert(row, Origin { names: vec![name.into()], ..Origin::default() });
+            let filled = maker.op(turn, Op::DynamicUpdateSlice, &[into, row, at, zero], stack);
+            maker.program.bodies[turn].results = vec![next, filled];
+            bank = maker.like(bank);
+            let final_count = maker.like(zero);
+            maker.node(0, Op::While { condition, body: turn }, &state, vec![final_count, bank]);
+            sums.push(maker.reduce(0, bank, &[0], Binary::Add, 0));
+        }
+        let program = maker.returns(&sums);
+        let (compiled, got, want) = both(&program, &mut maker.random);
+        assert_eq!(got, want);
+        let plan = crate::plan::of(&compiled);
+        let lifetimes: Vec<_> = plan.loops.iter().flat_map(|l| &l.stack_lifetimes).collect();
+        if width == 0 {
+            assert!(lifetimes.is_empty());
+            continue;
+        }
+        let [a, b] = lifetimes[..] else { panic!("{lifetimes:?}") };
+        assert_eq!(a.storage, b.storage);
+        assert_eq!(a.origin.names, ["first"]);
+        assert_eq!(b.complete, last == 4);
+        if b.complete {
+            assert!(a.last < b.first);
+            assert_eq!(b.origin.names, ["second"]);
+        } else {
+            assert_eq!((a.first, a.last), (b.first, b.last));
+        }
+    }
 }
 
 /// The stack will be covered eventually, but each intermediate sum
