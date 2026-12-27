@@ -28,10 +28,14 @@ use crate::egraph::session::{
 };
 use crate::engine::{AlgebraError, MilpSession, Saturation, SaturationReport};
 use crate::extract::{
-    ExactCost, ExactExtraction, extract_exact_dag_monotone_slice, extract_greedy_dag,
-    extract_greedy_dag_with, extract_greedy_dag_with_choices, extract_multiple_with,
+    ExactCost, ExactExtraction, extract_exact_dag_monotone_slice,
+    extract_exact_dag_monotone_slice_with_trace, extract_greedy_dag, extract_greedy_dag_with,
+    extract_greedy_dag_with_choices, extract_multiple_with,
 };
-use crate::milp::{MilpOptionValue, MilpOracle, VerdictCache, VerdictTelemetry};
+use crate::milp::{
+    MilpOptionValue, MilpOracle, VerdictCache, VerdictTelemetry,
+    certify_region_globally_optimal,
+};
 use crate::pricing::{
     ChunkCriticalPathEvaluator, ChunkPriceSpec, PriceSchedule, PricingFailure, RegionPriceSpec,
     RegionRawWorkEvaluator, reported_extra, sum_chosen_work,
@@ -427,7 +431,7 @@ pub fn native_extract_from_egraph(
     if exact || checked {
         let mut evaluator = RegionRawWorkEvaluator::new(price_spec, &bundle.node_works);
         let bnb_failed = PricingFailure::default();
-        let exact_out = extract_exact_dag_monotone_slice(
+        let (exact_out, exact_trace) = extract_exact_dag_monotone_slice_with_trace(
             &bundle.graph,
             root_cls,
             exact_step_budget,
@@ -435,12 +439,13 @@ pub fn native_extract_from_egraph(
             greedy.clone(),
             |_chosen, nodes, len, out| evaluator.eval_into(&nodes[..len], out),
             |_chosen, nodes| bnb_failed.cost(price_spec.sum_nodes_to_cost(&bundle.node_works, nodes)),
-        );
+        )
+        .ok_or_else(|| {
+            AlgebraError::ExtractionFailed("native exact B&B extraction found no acyclic DAG".into())
+        })?;
         evaluator.failure()?;
         bnb_failed.checked()?;
-        match exact_out.ok_or_else(|| {
-            AlgebraError::ExtractionFailed("native exact B&B extraction found no acyclic DAG".into())
-        })? {
+        match exact_out {
             ExactExtraction::Solved(opt) => {
                 let (w, sw, me, se) = sum_chosen_work(
                     &bundle.graph,
@@ -456,19 +461,34 @@ pub fn native_extract_from_egraph(
                         exact: opt_cost.levels[0].valued(),
                     });
                 }
-                // The search seeded, pruned and selected by these levels' exact values (the
-                // evaluator writes `opt_cost.value_at`), so no DAG is cheaper than its solution:
-                // that solution is certified, and the greedy one where it is no dearer.
                 solver_within_tol = true;
-                certified_global =
-                    exact || greedy_cost.cmp_exact(&opt_cost) != std::cmp::Ordering::Greater;
                 if exact {
                     final_choices = opt.chosen_by_class;
-                    final_cost = opt_cost;
+                    final_cost = opt_cost.clone();
                     final_work = w;
                     final_seq_work = sw;
                     final_extra = reported_extra(&me, &se);
                 }
+                let n_nodes = bundle.graph.nodes().len();
+                let cert_node_budget = n_nodes.saturating_mul(32).max(512);
+                certified_global = if !exact
+                    && greedy_cost.cmp_exact(&opt_cost) == std::cmp::Ordering::Greater
+                {
+                    false
+                } else {
+                    certify_region_globally_optimal(
+                        &bundle.graph,
+                        &bundle.node_works,
+                        price_spec,
+                        root_cls,
+                        &final_choices,
+                        &final_cost,
+                        oracle_cfg.oracle.map(|o| o as &dyn MilpOracle),
+                        exact_trace.as_ref(),
+                        cert_node_budget,
+                        exact_step_budget,
+                    )?
+                };
             }
             ExactExtraction::NeedsExternalMilp {
                 greedy_fallback,
