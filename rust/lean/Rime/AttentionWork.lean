@@ -212,7 +212,7 @@ theorem short_component {lo hi : ℕ} (visible : Finset ℕ)
       ext k
       rw [Finset.mem_singleton]
       exact ⟨unique k, fun h => h.symm ▸ present⟩
-    rw [if_pos present, eq]
+    rw [ite_eq_left present, eq]
     simp only [component, Finset.sum_singleton]
     exact (div_eq_iff (Real.exp_ne_zero _)).mpr (mul_comm _ _)
   · have eq : visible = ∅ := by

@@ -398,14 +398,10 @@ impl AttentionCodegenSpec {
         matches!(self.direction, AttentionDirection::BackwardDkvDq) && !self.surface.dq_only
     }
 
-    /// In a single visit dK is first written after all the threads
-    /// have moved dS into shared memory. Its columns are free to hold
-    /// the scores and dP. dV can still start before dP finishes.
-    pub(super) fn scores_in_dk(&self) -> bool {
-        self.makes_key_grads() && !bwd::walk_adds_dq(self)
-            && self.block_kv <= self.head_cols()
-            && !splits_key_tile(self.block_kv, self.head_cols(), self.value_cols(), true)
-            && self.most_tiles() == 1
+    fn single_visit(&self) -> Option<SingleVisit> {
+        if !self.backward() || self.surface.delta || bwd::walk_adds_dq(self) { return None; }
+        SingleVisit::of(self.walks_keys(), self.makes_key_grads(), self.most_tiles(), self.dtype,
+            self.block_kv, self.head_cols(), self.value_cols())
     }
 
     /// Number of CTAs splitting `gqa_ratio` query heads per key tile on a query-walking backward (`1` = unsplit).
@@ -637,8 +633,8 @@ impl AttentionCodegenSpec {
             ordered_band: is_bwd && !self.walks_keys() && self.surface.orders_band_grads(),
         })
         .map_err(|err| self.plan_error(err))?;
-        if is_blackwell_dc && self.scores_in_dk() {
-            res.tmem_columns = (self.head_cols() + self.value_cols()).next_power_of_two().max(32);
+        if is_blackwell_dc && let Some(single) = self.single_visit() {
+            res.tmem_columns = single.columns;
         }
         let uses_tma = target_supports_tma(self.target_sm);
         if uses_tma {
@@ -740,6 +736,35 @@ pub struct PlannedAttentionKernel {
     pub uses_tma: bool,
     pub normalized_spec: AttentionCodegenSpec,
     samples: crate::codegen::inst::AuditSamples,
+}
+
+/// Tensor memory when there is no live accumulator coming from an
+/// earlier tile. In the dQ pass S and dP occupy the beginning of
+/// memory. The packed dS replaces S in order as each chunk is read,
+/// then dQ starts past dS. The other pass moves dS to shared memory
+/// before dK reuses S and dP. On an unsplit CTA dV can already be
+/// running, so these columns must fit before it.
+pub(crate) struct SingleVisit {
+    pub columns: u32,
+    dq: u32,
+}
+
+impl SingleVisit {
+    pub(crate) fn of(
+        walks_keys: bool, key_grads: bool, visits: u32, dtype: MmaDType, kv: u32, d: u32, v: u32,
+    ) -> Option<Self> {
+        if visits != 1 { return None; }
+        let (dq, live) = if walks_keys {
+            let packed = plan::dq_packs_ds_in_tmem(NvidiaIsaFamily::BlackwellTcgen05Tmem, dtype, kv, d);
+            let start = if packed { kv * dtype.element_bits() / 32 } else { 0 };
+            (start, (2 * kv).max(start + d))
+        } else if key_grads && kv <= d {
+            (0, if splits_key_tile(kv, d, v, true) { d.max(v) } else { d + v })
+        } else {
+            return None;
+        };
+        Some(Self { columns: live.next_power_of_two().max(32), dq })
+    }
 }
 
 /// Validates, legalizes, and derives the formal kernel ABI for a Stage 4 prefill attention kernel
@@ -7662,16 +7687,17 @@ mod tests {
         let v = fill(hkv * skv * d, 11, 15, 0.09);
         let d_o = fill(hq * sq * d, 13, 9, 0.11);
         let span_start = vec![19i32; sq];
-        let mut span_end = vec![skv as i32; sq];
+        let span_end = vec![skv as i32; sq];
         // The first query sees precisely key 19. Include a singleton
         // away from column zero in the combined and query-only walks.
-        span_end[0] = 20;
         let mut key_bits = vec![0i32; key_words * sq];
         let mut visible = vec![false; sq * skv];
         for qi in 0..sq {
             for ki in 0..skv {
                 let on = if qi == 0 {
                     ki == 19
+                } else if qi == 1 {
+                    ki == 19 || ki == 149
                 } else if qi < 64 {
                     ((19..63).contains(&ki) && (qi + ki) % 3 == 0)
                         || ((147..190).contains(&ki) && (qi * 3 + ki) % 4 == 0)

@@ -2436,7 +2436,6 @@ def codegen_emit_attention_ptx(
     values_in_key: bool = False,
     accurate: bool = False,
     dq_only: bool = False,
-    output_only: bool = False,
     bias: str | None = None,
     bias_rows: bool = True,
     bias_heads: bool = True,
@@ -2474,6 +2473,7 @@ def codegen_emit_attention_ptx(
     deterministic: bool = False,
     delta_form: Literal["output", "products"] | None = None,
     precision: Literal["default", "highest"] = "default",
+    output_only: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_ptx(
     symbol: str,

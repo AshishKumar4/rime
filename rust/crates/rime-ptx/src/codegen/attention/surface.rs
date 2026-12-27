@@ -602,6 +602,9 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
     if spec.surface.output_only {
         preds.extend(slots.iter().map(|s| format!("%p_single{s}")));
         u32s.extend(["%r_support_begin", "%r_support_end", "%r_support_q"].map(String::from));
+        if spec.surface.spans.is_some_and(|s| s.runs > 1 || s.bits || s.ids) {
+            u32s.extend(["%r_support_seen", "%r_support_at", "%r_support_limit"].map(String::from));
+        }
     }
     if let Some(spans) = spec.surface.spans {
         b32s.extend(

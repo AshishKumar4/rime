@@ -263,7 +263,6 @@ fn codegen_emit_gemm_ptx<'py>(
     values_in_key=false,
     accurate=false,
     dq_only=false,
-    output_only=false,
     bias=None,
     bias_rows=true,
     bias_heads=true,
@@ -301,6 +300,7 @@ fn codegen_emit_gemm_ptx<'py>(
     deterministic=false,
     delta_form=None,
     precision="default",
+    output_only=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_attention_ptx<'py>(
@@ -333,7 +333,6 @@ fn codegen_emit_attention_ptx<'py>(
     values_in_key: bool,
     accurate: bool,
     dq_only: bool,
-    output_only: bool,
     bias: Option<&str>,
     bias_rows: bool,
     bias_heads: bool,
@@ -371,6 +370,7 @@ fn codegen_emit_attention_ptx<'py>(
     deterministic: bool,
     delta_form: Option<&str>,
     precision: &str,
+    output_only: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     if !cache && (page_size > 0 || head_major_pages || sources || partials) {
         return Err(val_err("page_size, head_major_pages, sources and partials describe a cache: set cache"));
