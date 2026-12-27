@@ -807,19 +807,24 @@ fn emit_top_k_mask_radix_ptx(
     // Pass 4: Contiguous CTA chunks + exact lowest-index tie cutoff.
     body.push("mov.u32 %r_run_ties, 0; mov.u32 %r_cbase, 0;".into());
     if spec.mask_output {
-        // Vectorized 4-element `u32` mask write + ping-pong warp prefix inside unused `reduce_scratch`
-        // (`[0 .. 2*warps*4)` <= `align_up(warps*8, 128)`), keeping `state_base` completely disjoint for all `warps <= 32`.
+        // Unified 4-element Pass 4 for `mask_output`: fast 4B `ld`/`st` on aligned full quads
+        // (`%p_fast`), per-lane scalar fallback inside the same loop for unaligned rows or trailing
+        // 1..3 tail elements, and one shared `shfl.sync.up` + ping-pong SMEM CTA prefix scan.
         let half_bytes = warps * 4;
+        body.push("shr.u32 %r_quads, %r_cols, 2; and.b32 %r_tmp, %r_cols, 3;".into());
+        body.push("setp.ne.u32 %p_done, %r_tmp, 0; selp.u32 %r_tmp, 1, 0, %p_done;".into());
+        body.push("add.u32 %r_quads, %r_quads, %r_tmp;".into());
         body.push("cvt.u32.u64 %r_tmp, %rd_out_row; and.b32 %r_tmp, %r_tmp, 3;".into());
         body.push("setp.eq.u32 %p_done, %r_tmp, 0; and.pred %p_p4vec, %p_vec4, %p_done;".into());
-        body.push("setp.eq.u32 %p_done, %r_vcols, %r_cols; and.pred %p_p4vec, %p_p4vec, %p_done;".into());
-        body.push("@!%p_p4vec bra L_P4;".into());
         body.push("mov.u32 %r_flip, 0;".into());
         body.push("L_P4V:".into());
-        body.push("setp.ge.u32 %p_done, %r_cbase, %r_vquads; @%p_done bra L_exit;".into());
-        body.push("add.u32 %r_c, %r_cbase, %r_tid; setp.lt.u32 %p_in, %r_c, %r_vquads;".into());
+        body.push("setp.ge.u32 %p_done, %r_cbase, %r_quads; @%p_done bra L_exit;".into());
+        body.push("sub.u32 %r_tmp, %r_quads, %r_cbase; setp.lt.u32 %p_in, %r_tid, %r_tmp;".into());
+        body.push("add.u32 %r_c, %r_cbase, %r_tid;".into());
+        body.push("setp.lt.u32 %p_fast, %r_c, %r_vquads; and.pred %p_fast, %p_fast, %p_p4vec;".into());
         body.push("mov.u32 %r_tcnt, 0; mov.u32 %r_amask, 0; mov.u32 %r_tmask, 0;".into());
         body.push("@!%p_in bra L_P4V_SCAN;".into());
+        body.push("@!%p_fast bra L_P4V_SCALAR;".into());
         if spec.has_keep {
             // Skip both `keep` and `logits` HBM loads past the last active quad found in Pass 0.
             body.push("setp.ge.u32 %p_kzero, %r_c, %r_act_quads; @%p_kzero bra L_P4V_SCAN;".into());
@@ -842,6 +847,27 @@ fn emit_top_k_mask_radix_ptx(
             body.push(format!("@%p_tie or.b32 %r_tmask, %r_tmask, {};", 1u32 << q));
             body.push("@%p_tie add.u32 %r_tcnt, %r_tcnt, 1;".into());
             body.push(format!("L_P4VQ_{q}:"));
+        }
+        body.push("bra L_P4V_SCAN;".into());
+        body.push("L_P4V_SCALAR:".into());
+        body.push("shl.b32 %r_b, %r_c, 2; sub.u32 %r_j, %r_cols, %r_b;".into());
+        for q in 0..4u32 {
+            body.push(format!("setp.le.u32 %p_done, %r_j, {q}; @%p_done bra L_P4V_SCAN;"));
+            body.push(format!("add.u32 %r_tmp, %r_b, {q};"));
+            if spec.has_keep {
+                body.push("cvt.u64.u32 %rd_koff, %r_tmp; add.u64 %rd_ptr, %rd_keep_row, %rd_koff;".into());
+                body.push("ld.global.u8 %r_kv, [%rd_ptr]; setp.eq.u32 %p_kzero, %r_kv, 0;".into());
+                body.push(format!("@%p_kzero bra L_P4VS_{q};"));
+            }
+            body.push(format!("mul.wide.u32 %rd_off, %r_tmp, {eb}; add.u64 %rd_ptr, %rd_in_row, %rd_off;"));
+            emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
+            emit_f32_order_key_u32(&mut body, "%r_key", "%f_v");
+            body.push("setp.gt.u32 %p_above, %r_key, %r_prefix;".into());
+            body.push("setp.eq.u32 %p_tie, %r_key, %r_prefix;".into());
+            body.push(format!("@%p_above or.b32 %r_amask, %r_amask, {};", 1u32 << q));
+            body.push(format!("@%p_tie or.b32 %r_tmask, %r_tmask, {};", 1u32 << q));
+            body.push("@%p_tie add.u32 %r_tcnt, %r_tcnt, 1;".into());
+            body.push(format!("L_P4VS_{q}:"));
         }
         body.push("L_P4V_SCAN:".into());
         body.push("mov.u32 %r_incl, %r_tcnt;".into());
@@ -886,74 +912,83 @@ fn emit_top_k_mask_radix_ptx(
             body.push(format!("@%p_sel or.b32 %r_mbyte, %r_mbyte, 0x{:08x};", 1u32 << (q * 8)));
             body.push("@%p_tie add.u32 %r_trank, %r_trank, 1;".into());
         }
+        body.push("@!%p_fast bra L_P4V_STSCALAR;".into());
         body.push("mul.wide.u32 %rd_koff, %r_c, 4; add.u64 %rd_ptr, %rd_out_row, %rd_koff;".into());
-        body.push("st.global.u32 [%rd_ptr], %r_mbyte;".into());
+        body.push("st.global.u32 [%rd_ptr], %r_mbyte; bra L_P4V_NEXT;".into());
+        body.push("L_P4V_STSCALAR:".into());
+        body.push("shl.b32 %r_b, %r_c, 2; sub.u32 %r_j, %r_cols, %r_b;".into());
+        for q in 0..4u32 {
+            body.push(format!("setp.le.u32 %p_done, %r_j, {q}; @%p_done bra L_P4V_NEXT;"));
+            if q == 0 {
+                body.push("and.b32 %r_kv, %r_mbyte, 0xff;".into());
+            } else {
+                body.push(format!("shr.u32 %r_kv, %r_mbyte, {}; and.b32 %r_kv, %r_kv, 0xff;", q * 8));
+            }
+            body.push(format!("add.u32 %r_tmp, %r_b, {q}; cvt.u64.u32 %rd_koff, %r_tmp; add.u64 %rd_ptr, %rd_out_row, %rd_koff;"));
+            body.push("st.global.u8 [%rd_ptr], %r_kv;".into());
+        }
         body.push("L_P4V_NEXT:".into());
         body.push("add.u32 %r_run_ties, %r_run_ties, %r_cties;".into());
         body.push("xor.b32 %r_flip, %r_flip, 1;".into());
+        body.push(format!("sub.u32 %r_tmp, %r_quads, %r_cbase; setp.le.u32 %p_done, %r_tmp, {threads}; @%p_done bra L_exit;"));
         body.push(format!("add.u32 %r_cbase, %r_cbase, {threads}; bra L_P4V;"));
-    }
-    body.push("L_P4:".into());
-    body.push("setp.ge.u32 %p_done, %r_cbase, %r_cols; @%p_done bra L_exit;".into());
-    body.push("sub.u32 %r_tmp, %r_cols, %r_cbase; setp.lt.u32 %p_in, %r_tid, %r_tmp;".into());
-    body.push("add.u32 %r_c, %r_cbase, %r_tid;".into());
-    body.push("setp.ne.u32 %p_keep, %r_tid, %r_tid;".into()); // false
-    body.push("setp.ne.u32 %p_above, %r_tid, %r_tid;".into()); // false
-    body.push("setp.ne.u32 %p_tie, %r_tid, %r_tid;".into()); // false
-    body.push("@!%p_in bra L_P4_BALLOT;".into());
-    body.push(format!("mul.wide.u32 %rd_off, %r_c, {eb}; add.u64 %rd_ptr, %rd_in_row, %rd_off;"));
-    emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
-    if spec.has_keep {
-        body.push("cvt.u64.u32 %rd_koff, %r_c; add.u64 %rd_ptr, %rd_keep_row, %rd_koff;".into());
-        body.push("ld.global.u8 %r_kv, [%rd_ptr]; setp.ne.u32 %p_keep, %r_kv, 0;".into());
-        body.push("@!%p_keep bra L_P4_BALLOT;".into());
     } else {
-        body.push("setp.eq.u32 %p_keep, %r_tid, %r_tid;".into()); // true
-    }
-    emit_f32_order_key_u32(&mut body, "%r_key", "%f_v");
-    body.push("setp.gt.u32 %p_above, %r_key, %r_prefix;".into());
-    body.push("setp.eq.u32 %p_tie, %r_key, %r_prefix;".into());
+        body.push("L_P4:".into());
+        body.push("setp.ge.u32 %p_done, %r_cbase, %r_cols; @%p_done bra L_exit;".into());
+        body.push("sub.u32 %r_tmp, %r_cols, %r_cbase; setp.lt.u32 %p_in, %r_tid, %r_tmp;".into());
+        body.push("add.u32 %r_c, %r_cbase, %r_tid;".into());
+        body.push("setp.ne.u32 %p_keep, %r_tid, %r_tid;".into()); // false
+        body.push("setp.ne.u32 %p_above, %r_tid, %r_tid;".into()); // false
+        body.push("setp.ne.u32 %p_tie, %r_tid, %r_tid;".into()); // false
+        body.push("@!%p_in bra L_P4_BALLOT;".into());
+        body.push(format!("mul.wide.u32 %rd_off, %r_c, {eb}; add.u64 %rd_ptr, %rd_in_row, %rd_off;"));
+        emit_scalar_load_to_f32(&mut body, "%f_v", "%rd_ptr", spec.io_dtype);
+        if spec.has_keep {
+            body.push("cvt.u64.u32 %rd_koff, %r_c; add.u64 %rd_ptr, %rd_keep_row, %rd_koff;".into());
+            body.push("ld.global.u8 %r_kv, [%rd_ptr]; setp.ne.u32 %p_keep, %r_kv, 0;".into());
+            body.push("@!%p_keep bra L_P4_BALLOT;".into());
+        } else {
+            body.push("setp.eq.u32 %p_keep, %r_tid, %r_tid;".into()); // true
+        }
+        emit_f32_order_key_u32(&mut body, "%r_key", "%f_v");
+        body.push("setp.gt.u32 %p_above, %r_key, %r_prefix;".into());
+        body.push("setp.eq.u32 %p_tie, %r_key, %r_prefix;".into());
 
-    body.push("L_P4_BALLOT:".into());
-    body.push("vote.sync.ballot.b32 %r_bmask, %p_tie, 0xffffffff;".into());
-    body.push("popc.b32 %r_wcnt, %r_bmask;".into());
-    body.push("shl.b32 %r_lmask, 1, %r_lane; sub.u32 %r_lmask, %r_lmask, 1;".into());
-    body.push("and.b32 %r_lmask, %r_bmask, %r_lmask; popc.b32 %r_lrank, %r_lmask;".into());
-    body.push("@!%p_lane0 bra L_P4_WSTORE;".into());
-    body.push("shl.b32 %r_soff, %r_warp, 2; add.u32 %r_saddr, %r_warp_base, %r_soff;".into());
-    body.push("st.shared.u32 [%r_saddr], %r_wcnt;".into());
-    body.push("L_P4_WSTORE: bar.sync 0;".into());
-    body.push("@!%p_t0 bra L_P4_WSCAN;".into());
-    body.push("mov.u32 %r_acc, 0;".into());
-    for w in 0..warps {
-        let woff = w * 4;
-        body.push(format!("ld.shared.u32 %r_hv, [%r_warp_base + {woff}];"));
-        body.push(format!("st.shared.u32 [%r_warp_base + {woff}], %r_acc;"));
-        body.push("add.u32 %r_acc, %r_acc, %r_hv;".into());
-    }
-    body.push("st.shared.u32 [%r_state_base + 8], %r_acc;".into());
-    body.push("L_P4_WSCAN: bar.sync 0;".into());
-    body.push("shl.b32 %r_soff, %r_warp, 2; add.u32 %r_saddr, %r_warp_base, %r_soff;".into());
-    body.push("ld.shared.u32 %r_wpre, [%r_saddr]; ld.shared.u32 %r_cties, [%r_state_base + 8];".into());
+        body.push("L_P4_BALLOT:".into());
+        body.push("vote.sync.ballot.b32 %r_bmask, %p_tie, 0xffffffff;".into());
+        body.push("popc.b32 %r_wcnt, %r_bmask;".into());
+        body.push("shl.b32 %r_lmask, 1, %r_lane; sub.u32 %r_lmask, %r_lmask, 1;".into());
+        body.push("and.b32 %r_lmask, %r_bmask, %r_lmask; popc.b32 %r_lrank, %r_lmask;".into());
+        body.push("@!%p_lane0 bra L_P4_WSTORE;".into());
+        body.push("shl.b32 %r_soff, %r_warp, 2; add.u32 %r_saddr, %r_warp_base, %r_soff;".into());
+        body.push("st.shared.u32 [%r_saddr], %r_wcnt;".into());
+        body.push("L_P4_WSTORE: bar.sync 0;".into());
+        body.push("@!%p_t0 bra L_P4_WSCAN;".into());
+        body.push("mov.u32 %r_acc, 0;".into());
+        for w in 0..warps {
+            let woff = w * 4;
+            body.push(format!("ld.shared.u32 %r_hv, [%r_warp_base + {woff}];"));
+            body.push(format!("st.shared.u32 [%r_warp_base + {woff}], %r_acc;"));
+            body.push("add.u32 %r_acc, %r_acc, %r_hv;".into());
+        }
+        body.push("st.shared.u32 [%r_state_base + 8], %r_acc;".into());
+        body.push("L_P4_WSCAN: bar.sync 0;".into());
+        body.push("shl.b32 %r_soff, %r_warp, 2; add.u32 %r_saddr, %r_warp_base, %r_soff;".into());
+        body.push("ld.shared.u32 %r_wpre, [%r_saddr]; ld.shared.u32 %r_cties, [%r_state_base + 8];".into());
 
-    body.push("add.u32 %r_trank, %r_run_ties, %r_wpre; add.u32 %r_trank, %r_trank, %r_lrank;".into());
-    body.push("setp.lt.u32 %p_tok, %r_trank, %r_rem_k;".into());
-    body.push("and.pred %p_twin, %p_tie, %p_tok; or.pred %p_sel, %p_above, %p_twin; and.pred %p_sel, %p_sel, %p_keep;".into());
-    body.push("@!%p_in bra L_P4_NEXT;".into());
-    if spec.mask_output {
-        body.push("selp.u32 %r_mbyte, 1, 0, %p_sel;".into());
-        body.push("cvt.u64.u32 %rd_koff, %r_c; add.u64 %rd_ptr, %rd_out_row, %rd_koff;".into());
-        body.push("st.global.u8 [%rd_ptr], %r_mbyte;".into());
-    } else {
+        body.push("add.u32 %r_trank, %r_run_ties, %r_wpre; add.u32 %r_trank, %r_trank, %r_lrank;".into());
+        body.push("setp.lt.u32 %p_tok, %r_trank, %r_rem_k;".into());
+        body.push("and.pred %p_twin, %p_tie, %p_tok; or.pred %p_sel, %p_above, %p_twin; and.pred %p_sel, %p_sel, %p_keep;".into());
+        body.push("@!%p_in bra L_P4_NEXT;".into());
         body.push("selp.f32 %f_out, %f_v, 0fff800000, %p_sel;".into());
         body.push("add.u64 %rd_ptr, %rd_out_row, %rd_off;".into());
         emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_out", spec.io_dtype);
+        body.push("L_P4_NEXT:".into());
+        body.push("add.u32 %r_run_ties, %r_run_ties, %r_cties;".into());
+        body.push(format!("sub.u32 %r_tmp, %r_cols, %r_cbase; setp.le.u32 %p_done, %r_tmp, {threads}; @%p_done bra L_exit;"));
+        body.push(format!("add.u32 %r_cbase, %r_cbase, {threads};"));
+        body.push("bar.sync 0; bra L_P4;".into());
     }
-    body.push("L_P4_NEXT:".into());
-    body.push("add.u32 %r_run_ties, %r_run_ties, %r_cties;".into());
-    body.push(format!("sub.u32 %r_tmp, %r_cols, %r_cbase; setp.le.u32 %p_done, %r_tmp, {threads}; @%p_done bra L_exit;"));
-    body.push(format!("add.u32 %r_cbase, %r_cbase, {threads};"));
-    body.push("bar.sync 0; bra L_P4;".into());
 
     body.push("L_exit:".into());
     if spec.uses_pdl {
@@ -969,7 +1004,7 @@ fn emit_top_k_mask_radix_ptx(
                 "%p_oob", "%p_w0", "%p_lane0", "%p_lane31", "%p_t0", "%p_done", "%p_keep",
                 "%p_match", "%p_up", "%p_lo", "%p_hi", "%p_win", "%p_hit", "%p_in", "%p_above",
                 "%p_tie", "%p_tok", "%p_twin", "%p_sel", "%p_ok_nan", "%p_ok_sign", "%p_vec4",
-                "%p_p4vec", "%p_kzero", "%p_pzero", "%p_exact",
+                "%p_p4vec", "%p_fast", "%p_kzero", "%p_pzero", "%p_exact",
             ],
         ),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
@@ -978,7 +1013,7 @@ fn emit_top_k_mask_radix_ptx(
         PtxRegDecl::named(
             PtxType::U32,
             &[
-                "%r_rows", "%r_cols", "%r_vcols", "%r_vquads", "%r_row", "%r_tid", "%r_lane", "%r_warp",
+                "%r_rows", "%r_cols", "%r_vcols", "%r_vquads", "%r_quads", "%r_row", "%r_tid", "%r_lane", "%r_warp",
                 "%r_smem_base", "%r_hist_base", "%r_warp_base", "%r_state_base", "%r_prefix",
                 "%r_rem_k", "%r_i", "%r_c", "%r_soff", "%r_saddr", "%r_kv", "%r_k4", "%r_zcnt",
                 "%r_key", "%r_tmp", "%r_bin", "%r_seg_hi", "%r_cnt", "%r_j", "%r_b", "%r_hv",

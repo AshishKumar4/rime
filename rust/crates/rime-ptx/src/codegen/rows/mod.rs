@@ -6415,4 +6415,97 @@ mod tests {
             super::norm::derive_row_norm_bwd_plan(spec_unw, RowNormPriceOpts::default(), sm90).unwrap();
         assert!(unw_plan.warp_per_row && unw_plan.wpr_multi_elems.is_none());
     }
+
+    #[test]
+    fn radix_topk_mask_output_unifies_pass4_across_aligned_and_tail_widths() {
+        use crate::codegen::machine::launch::{ParamVal, f32_bytes, run_ptx_grid};
+
+        // 1. Large K=8192 `mask_output=true` with `has_keep=true` must emit and pass full
+        //    protocol audit across Hopper/Blackwell (no unreachable duplicate scalar ballot loop).
+        for sm in [TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a] {
+            let kern = emit_top_k_mask_ptx(TopKMaskSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::F32,
+                top_k: 8192,
+                emit_indices: false,
+                emit_values: false,
+                has_keep: true,
+                mask_output: true,
+                uses_pdl: false,
+                threads_per_block: 0,
+            })
+            .expect("radix top_k_mask k=8192 mask_output must pass audit");
+            assert!(kern.threads_per_block >= 32);
+        }
+
+        // 2. Behavioral PTX evaluation for BOTH aligned multiple-of-4 (`cols=64, k=32`) and
+        //    non-multiple-of-4 (`cols=73, k=17`) with ties, `has_keep=true`, and `mask_output=true`.
+        for (cols, top_k) in [(64usize, 32usize), (73usize, 17usize)] {
+            let rows = 2usize;
+            let kern = emit_top_k_mask_ptx(TopKMaskSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::F32,
+                top_k: top_k as u32,
+                emit_indices: false,
+                emit_values: false,
+                has_keep: true,
+                mask_output: true,
+                uses_pdl: false,
+                threads_per_block: 64,
+            })
+            .expect("radix top_k_mask behavioral witness must emit");
+            let mut logits = vec![0.0f32; rows * cols];
+            let mut keep = vec![1u8; rows * cols];
+            for r in 0..rows {
+                for c in 0..cols {
+                    // Dense ties at cutoff (5.0 / 2.0 / 0.0) plus trailing kept/masked elements in the tail.
+                    logits[r * cols + c] = match (c + r * 5) % 7 {
+                        0 => 5.0,
+                        1 => 2.0,
+                        2 => -1.5,
+                        3 => 2.0,
+                        4 => 0.0,
+                        5 => 5.0,
+                        _ => 1.0,
+                    };
+                    keep[r * cols + c] = if (c + r) % 9 == 0 { 0 } else { 1 };
+                }
+                // Force the trailing tail element (index `cols - 1`) to tie at cutoff or strictly win.
+                logits[r * cols + cols - 1] = 5.0;
+                keep[r * cols + cols - 1] = 1;
+            }
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [rows as u32, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &[
+                    ("p_logits", ParamVal::Buf(0)),
+                    ("p_keep", ParamVal::Buf(1)),
+                    ("p_masked", ParamVal::Buf(2)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ],
+                vec![f32_bytes(&logits), keep.clone(), vec![0xAAu8; rows * cols]],
+            )
+            .expect("radix top_k_mask behavioral PTX run must succeed");
+            let got = &res.buffers[2];
+            for r in 0..rows {
+                let mut eligible: Vec<(f32, usize)> = (0..cols)
+                    .filter(|&c| keep[r * cols + c] != 0)
+                    .map(|c| (logits[r * cols + c], c))
+                    .collect();
+                eligible.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let mut exp = vec![0u8; cols];
+                for &(_, c) in eligible.iter().take(top_k) {
+                    exp[c] = 1;
+                }
+                assert_eq!(
+                    &got[r * cols..(r + 1) * cols],
+                    &exp[..],
+                    "radix top_k_mask mismatch for cols={cols} k={top_k} row={r}"
+                );
+            }
+        }
+    }
 }

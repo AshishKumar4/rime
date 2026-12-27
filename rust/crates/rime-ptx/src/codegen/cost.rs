@@ -1473,11 +1473,9 @@ fn rows_resident(
 ) -> Result<i64, IsaLegalityError> {
     let by_threads = i64::from(facts.resident_threads / threads.max(1));
     let cta_smem = u64::from(smem_bytes) + u64::from(facts.reserved_smem_per_cta);
-    let by_memory = if cta_smem > 0 {
-        (u64::from(facts.smem_per_sm) / cta_smem) as i64
-    } else {
-        i64::MAX
-    };
+    let by_memory = u64::from(facts.smem_per_sm)
+        .checked_div(cta_smem)
+        .map_or(i64::MAX, |v| v as i64);
     let by_regs = if live_regs > 0 {
         i64::from(facts.block_registers / threads.max(1).saturating_mul(live_regs).max(1))
     } else {
