@@ -13951,22 +13951,23 @@ mod tests {
                     uses_pdl: false,
                     requested_tile_m: req_tm,
                     requested_tile_n: 128,
+                    requested_tile_k: 64,
                     requested_splits: 2,
                     ..base_stage4_req()
                 };
-                let kern = emit_stage4_gemm_ptx_with_facts(
-                    Stage4GemmSpec {
-                        target_sm: TargetSm::Sm90a,
-                        req,
-                        b_kn: false,
-                        b_parts: 1,
-                        epilogue_scales: GemmEpilogueScales::default(),
-                        input_tiled_scales: false,
-                        round_pre_act: false,
-                    },
-                    sm90,
-                )
-                .unwrap();
+                let spec = Stage4GemmSpec {
+                    target_sm: TargetSm::Sm90a,
+                    req,
+                    b_kn: false,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                };
+                let plan = plan_stage4_gemm_with_facts(spec, sm90).unwrap().launch_plan.unwrap();
+                assert_eq!(plan.pingpong, req_tm == 0, "{plan:?}");
+                assert_eq!(req.k.div_ceil(plan.tile_k) % plan.splits, 1);
+                let kern = emit_stage4_gemm_ptx_with_facts(spec, sm90).unwrap();
                 assert_eq!(kern.formal_abi.zeroed_ret_indices, vec![0]);
                 let tma_a = kern.formal_abi.tma_expectations[0];
                 let tma_b = kern.formal_abi.tma_expectations[1];

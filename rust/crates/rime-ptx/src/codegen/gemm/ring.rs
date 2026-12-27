@@ -231,7 +231,8 @@ pub(crate) struct WsRing<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Turns<'a> {
     pub counter: &'a str,
-    pub previous: &'a str,
+    /// Split count and CTA work stride when successive turns can have different lengths.
+    pub splits: Option<(u32, u32)>,
     pub full: [&'a str; 2],
 }
 
@@ -251,6 +252,13 @@ pub(crate) struct RawSlots<'a> {
 pub(crate) enum Fetched<L> {
     Alone,
     BesideTma { bytes: u32, load: L },
+}
+
+/// Steps of one K split. The first K % splits partitions take one extra.
+pub(crate) fn split_steps(body: &mut Vec<String>, index: &str, dst: &str) {
+    body.push(format!("setp.lt.u32 %p_kempty, {index}, %r_krem;"));
+    body.push(format!("selp.u32 {dst}, 1, 0, %p_kempty;"));
+    body.push(format!("add.u32 {dst}, {dst}, %r_kper;"));
 }
 
 impl Turns<'_> {
@@ -324,7 +332,17 @@ impl WsRing<'_> {
         if let Some(turns) = &self.turns {
             turns.select(body, self.full);
             body.push(format!("setp.ne.u32 %p_wrap, {}, 0;", turns.counter));
-            body.push(format!("rem.u32 %r_tkt, {}, {};", turns.previous, self.stages));
+            let steps = if let Some((splits, stride)) = turns.splits {
+                // Turn zero ignores the predecessor. Every subsequent turn
+                // follows the split one work stride behind this one.
+                body.push(format!("sub.u32 %r_tkt, %r_work_idx, {stride};"));
+                body.push(format!("rem.u32 %r_tkt, %r_tkt, {splits};"));
+                split_steps(body, "%r_tkt", "%r_tkt");
+                "%r_tkt"
+            } else {
+                "%r_kt"
+            };
+            body.push(format!("rem.u32 %r_tkt, {steps}, {};", self.stages));
             body.push("@%p_wrap add.u32 %r_stage, %r_stage, %r_tkt;".into());
             body.push(format!("rem.u32 %r_stage, %r_stage, {};", self.stages));
         }
@@ -609,7 +627,7 @@ impl WsRing<'_> {
                 .turns
                 .map(|turns| Box::new(OwnedTurns {
                     counter: turns.counter.into(),
-                    previous: turns.previous.into(),
+                    splits: turns.splits,
                     full: turns.full.map(Into::into),
                 })),
             role,

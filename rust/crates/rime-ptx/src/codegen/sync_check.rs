@@ -67,7 +67,7 @@ pub(crate) struct WsSide {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OwnedTurns {
     pub counter: String,
-    pub previous: String,
+    pub splits: Option<(u32, u32)>,
     pub full: [String; 2],
 }
 
@@ -119,10 +119,10 @@ pub(crate) enum Ring {
 
 /// The registers a ring's template owns: its counters and phase bits, its step, its slots' bases and barriers, its
 /// turn's owner, and the predicates of its branches. Nothing a caller's stage does may write one.
-const RING_REGISTERS: [&str; 25] = [
+const RING_REGISTERS: [&str; 26] = [
     "%r_stage", "%r_pstage", "%r_par", "%r_epar", "%r_fpar_mask", "%r_bit", "%r_tkt", "%r_kidx", "%r_pk", "%r_boff",
     "%r_hoff", "%r_fbar", "%r_pbar", "%r_sbase", "%r_psbase", "%r_owner", "%r_twg",
-    "%p_kdone", "%p_wait", "%p_wrap", "%p_pref", "%p_owner", "%p_held", "%p_t0", "%p_rel",
+    "%p_kdone", "%p_kempty", "%p_wait", "%p_wrap", "%p_pref", "%p_owner", "%p_held", "%p_t0", "%p_rel",
 ];
 
 /// A ring's counters: the slot each side is at and its phase, or each slot's (a consumer taking turns).
@@ -420,9 +420,21 @@ fn ws_side(side: &WsSide) -> Template {
         WsRole::Consumer(consumed) => {
             if let Some(turns) = turns {
                 lines.extend(turn_select(turns, full));
+                lines.push(format!("setp.ne.u32 %p_wrap, {}, 0;", turns.counter));
+                let steps = if let Some((count, stride)) = turns.splits {
+                    lines.extend([
+                        format!("sub.u32 %r_tkt, %r_work_idx, {stride};"),
+                        format!("rem.u32 %r_tkt, %r_tkt, {count};"),
+                        "setp.lt.u32 %p_kempty, %r_tkt, %r_krem;".into(),
+                        "selp.u32 %r_tkt, 1, 0, %p_kempty;".into(),
+                        "add.u32 %r_tkt, %r_tkt, %r_kper;".into(),
+                    ]);
+                    "%r_tkt"
+                } else {
+                    "%r_kt"
+                };
                 lines.extend([
-                    format!("setp.ne.u32 %p_wrap, {}, 0;", turns.counter),
-                    format!("rem.u32 %r_tkt, {}, {stages};", turns.previous),
+                    format!("rem.u32 %r_tkt, {steps}, {stages};"),
                     "@%p_wrap add.u32 %r_stage, %r_stage, %r_tkt;".into(),
                     format!("rem.u32 %r_stage, %r_stage, {stages};"),
                 ]);
@@ -605,9 +617,12 @@ fn ws_side(side: &WsSide) -> Template {
         }
     };
     let mut inputs = vec!["%r_kt".into(), "%r_smem".into(), full.clone(), empty.clone()];
-    inputs.extend(turns.iter().flat_map(|turns| [
-        turns.counter.clone(), turns.previous.clone(), turns.full[0].clone(), turns.full[1].clone(),
-    ]));
+    if let Some(turns) = turns {
+        inputs.extend([turns.counter.clone(), turns.full[0].clone(), turns.full[1].clone()]);
+        if turns.splits.is_some() {
+            inputs.extend(["%r_work_idx".into(), "%r_kper".into(), "%r_krem".into()]);
+        }
+    }
     match role {
         WsRole::Fetch { rows, free, .. } => inputs.extend([rows.clone(), free.clone()]),
         WsRole::Settle { rows, moved, .. } => inputs.extend(std::iter::once(rows.clone()).chain(moved.clone())),
@@ -1084,7 +1099,7 @@ mod tests {
             body.push(product.clone());
         };
         let consumer = if turns {
-            ring.taking_turns(Turns { counter: "%r_citer", previous: "%r_kt", full: bars }).consume_wgmma(&mut body, false, None, multiply)
+            ring.taking_turns(Turns { counter: "%r_citer", splits: None, full: bars }).consume_wgmma(&mut body, false, None, multiply)
         } else {
             ring.consume_wgmma(&mut body, false, None, multiply)
         };
@@ -1096,7 +1111,7 @@ mod tests {
         ]);
         WsRing::start(&mut body);
         body.extend(["mov.u32 %r_piter, 0;".to_owned(), "L_P_TILE:".to_owned()]);
-        let side = if turns { ring.taking_turns(Turns { counter: "%r_piter", previous: "%r_kt", full: bars }) } else { ring };
+        let side = if turns { ring.taking_turns(Turns { counter: "%r_piter", splits: None, full: bars }) } else { ring };
         let producer = side.produce(&mut body, ("P", "L_PK", "L_P_NEXT"), Arrival::Transactions(4096), |body, _, _, _| {
             body.push(TMA_LOAD.to_owned());
         });
@@ -1113,7 +1128,7 @@ mod tests {
     /// Two consumer warpgroups taking a Hopper ring's tiles in turns beside its TMA producer, each turn's slots on its
     /// warpgroup's own full barriers: the consumers' phases started before their tiles, the producer's counters before
     /// its, each side's turn counted by its tile loop.
-    fn turns(stages: u32) -> (Vec<PtxStmt>, Vec<Ring>) {
+    fn turns(stages: u32, splits: Option<(u32, u32)>) -> (Vec<PtxStmt>, Vec<Ring>) {
         let ring = WsRing::acquiring(stages, 8192, "%r_fb_sel", "%r_ebars");
         let bars = ["%r_bars", "%r_bars1"];
         let product = hopper_product();
@@ -1125,7 +1140,7 @@ mod tests {
         ];
         Turns::start(&mut body);
         body.extend(["mov.u32 %r_citer, %r_cwg;".to_owned(), "L_C_TILE:".to_owned()]);
-        let consumer = ring.taking_turns(Turns { counter: "%r_citer", previous: "%r_kt", full: bars }).consume_wgmma_read(
+        let consumer = ring.taking_turns(Turns { counter: "%r_citer", splits, full: bars }).consume_wgmma_read(
             &mut body,
             false,
             |body, _kidx, sbase| {
@@ -1143,7 +1158,7 @@ mod tests {
         ]);
         WsRing::start(&mut body);
         body.extend(["mov.u32 %r_piter, 0;".to_owned(), "L_P_TILE:".to_owned()]);
-        let producer = ring.taking_turns(Turns { counter: "%r_piter", previous: "%r_kt", full: bars }).produce(
+        let producer = ring.taking_turns(Turns { counter: "%r_piter", splits, full: bars }).produce(
             &mut body,
             ("P", "L_PK", "L_P_NEXT"),
             Arrival::Transactions(4096),
@@ -1229,7 +1244,7 @@ mod tests {
             check_rings(&stmts, &rings).unwrap_or_else(|why| panic!("Hopper, copied {copied}: {why}"));
         }
         for stages in [1, 2, 3, 7, TURN_SLOTS] {
-            let (stmts, rings) = turns(stages);
+            let (stmts, rings) = turns(stages, None);
             check_rings(&stmts, &rings).unwrap_or_else(|why| panic!("turns of {stages} slots: {why}"));
         }
         for beside in [false, true] {
@@ -1282,7 +1297,7 @@ mod tests {
     /// for every turn, and a consumer of more slots than its mask has bits.
     #[test]
     fn a_side_taking_turns_off_its_template_is_refused() {
-        let (plain, rings) = turns(3);
+        let (plain, rings) = turns(3, None);
         let start = "mov.u32 %r_fpar_mask, 0;";
         let restarted = edited(&without_nth(&plain, start, 0), "L_C_TILE:", &[start], true);
         let cases: [(&str, Vec<PtxStmt>); 9] = [
@@ -1305,7 +1320,11 @@ mod tests {
         for (what, stmts) in &cases {
             refused(stmts, &rings, what);
         }
-        let (wide, wide_rings) = turns(TURN_SLOTS + 1);
+        let (uneven, split_rings) = turns(3, Some((8, 132)));
+        check_rings(&uneven, &split_rings).unwrap();
+        let wrong = edited(&uneven, "rem.u32 %r_tkt, %r_tkt, 3;", &["rem.u32 %r_tkt, %r_kt, 3;"], false);
+        refused(&wrong, &split_rings, "skip uses the current split length");
+        let (wide, wide_rings) = turns(TURN_SLOTS + 1, None);
         refused(&wide, &wide_rings, "a consumer of more slots than its mask has bits");
     }
 

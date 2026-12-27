@@ -1881,11 +1881,11 @@ pub const fn gemv_tile_n(rows: u32, paired: bool) -> u32 {
 pub const fn gemv_registers(rows: u32, block_k: u32, scale: GemmScaleMode) -> u32 {
     if rows == 1 {
         // Four matrix rows (two gates plus two ups when paired). Quantized loads keep
-        // a vector of codes, two addresses, scale, block sum and final sum per row,
+        // four words of codes or decoded pairs, two addresses, scale, block sum and final sum per row,
         // with four words of X unpacked into eight FP32 values across the rows.
         match scale {
-            GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::WeightOnlyMxFp8 => 4 * (4 + 4 + 3) + 4 + 8 + 40,
-            GemmScaleMode::BlockScaledNvFp4 | GemmScaleMode::WeightOnlyNvFp4 => 4 * (2 + 4 + 3) + 4 + 8 + 40,
+            GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::WeightOnlyMxFp8
+            | GemmScaleMode::BlockScaledNvFp4 | GemmScaleMode::WeightOnlyNvFp4 => 4 * (4 + 4 + 3) + 4 + 8 + 40,
             GemmScaleMode::None | GemmScaleMode::StepScales1x128 => 4 * (4 + 2 + 1) + 4 + 40,
         }
     } else {

@@ -1379,24 +1379,19 @@ fn build_stage4_hopper_wgmma(
     // A CTA revisits the same split when its work stride is divisible by the split count.
     let varying = dense_split_k && plan.pingpong && !plan.active_ctas.is_multiple_of(splits);
     let side = |counter| {
-        let previous = if varying { "%r_prev_kt" } else { "%r_kt" };
-        if plan.pingpong { ring.taking_turns(Turns { counter, previous, full: ["%r_full_bars", "%r_full_bars1"] }) } else { ring }
+        let splits = varying.then_some((splits, plan.active_ctas));
+        if plan.pingpong { ring.taking_turns(Turns { counter, splits, full: ["%r_full_bars", "%r_full_bars1"] }) } else { ring }
     };
     let producer_ring = side("%r_piter");
     let staged = !staging.is_empty();
     let mut rings: Vec<Ring> = Vec::new();
     // Goes through every tile of this CTA, `steps` printing each tile's walk of its K steps, which leaves to
     // `L_{p}_NEXT_TILE`, after `start` set the walk's counters. `p` keeps the labels apart.
-    let split_steps = |body: &mut Vec<String>, index: &str, dst: &str| {
-        body.push(format!("setp.lt.u32 %p_kempty, {index}, %r_krem;"));
-        body.push(format!("selp.u32 {dst}, 1, 0, %p_kempty;"));
-        body.push(format!("add.u32 {dst}, {dst}, %r_kper;"));
-    };
     let emit_split_k_range = |body: &mut Vec<String>| {
         if dense_split_k {
             body.push("min.u32 %r_kend, %r_sp, %r_krem;".into());
             body.push("mad.lo.u32 %r_kstart, %r_sp, %r_kper, %r_kend;".into());
-            split_steps(body, "%r_sp", "%r_kt");
+            super::ring::split_steps(body, "%r_sp", "%r_kt");
         }
     };
     let walk = |body: &mut Vec<String>,
@@ -1584,13 +1579,6 @@ fn build_stage4_hopper_wgmma(
         body.push("@%p_tdone bra L_CONS_DONE;".into());
     }
     emit_split_k_range(&mut body);
-    if varying {
-        // The preceding turn was one grid stride behind this consumer.
-        // Turn zero starts at slot zero and ignores the preceding length.
-        body.push(format!("sub.u32 %r_prev_kt, %r_work_idx, {};", plan.active_ctas));
-        body.push(format!("rem.u32 %r_prev_kt, %r_prev_kt, {splits};"));
-        split_steps(&mut body, "%r_prev_kt", "%r_prev_kt");
-    }
     emit_planar_snake_coords(&mut body, "%r_tile_idx", "%r_tm", "%r_tn", plan.grid_block_n, "%r_mt", "%r_nt");
     for fi in 0..n_acc_regs {
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
@@ -2101,7 +2089,7 @@ fn build_stage4_hopper_wgmma(
             PtxType::U32,
             &[
                 "%r_M", "%r_N", "%r_K", "%r_ldo", "%r_tm", "%r_tn", "%r_kt", "%r_kt_total", "%r_total_tiles",
-                "%r_total_work", "%r_work_idx", "%r_prev_kt", "%r_sp", "%r_kper", "%r_krem", "%r_kstart", "%r_kend", "%r_kabs",
+                "%r_total_work", "%r_work_idx", "%r_sp", "%r_kper", "%r_krem", "%r_kstart", "%r_kend", "%r_kabs",
                 "%r_tid", "%r_wg", "%r_cwg", "%r_cwg_a", "%r_cx", "%r_cy", "%r_smem",
                 "%r_full_bars", "%r_empty_bars", "%r_full_bars1", "%r_fb_sel", "%r_stage",
                 "%r_par", "%r_epar", "%r_pbar", "%r_psbase", "%r_fpar_mask", "%r_bit", "%r_tkt",
