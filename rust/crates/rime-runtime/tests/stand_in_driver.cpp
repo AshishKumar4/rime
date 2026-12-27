@@ -520,6 +520,7 @@ CUresult CUDAAPI cuDeviceGetAttribute(int* value, CUdevice_attribute attribute, 
         case CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: *value = 232448; return CUDA_SUCCESS;
         case CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE: *value = 132644864; return CUDA_SUCCESS;
         case CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED: *value = 1; return CUDA_SUCCESS;
+        case CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED: *value = 1; return CUDA_SUCCESS;
         default: return CUDA_ERROR_INVALID_VALUE;
     }
 }
@@ -544,9 +545,12 @@ CUresult CUDAAPI cuMemAddressReserve(CUdeviceptr* base, size_t bytes, size_t, CU
 CUresult CUDAAPI cuMemAddressFree(CUdeviceptr base, size_t bytes) {
     return munmap(reinterpret_cast<void*>(base), bytes) == 0 ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
 }
-CUresult CUDAAPI cuMemCreate(CUmemGenericAllocationHandle* handle, size_t bytes, const CUmemAllocationProp*,
+CUresult CUDAAPI cuMemCreate(CUmemGenericAllocationHandle* handle, size_t bytes, const CUmemAllocationProp* prop,
                              unsigned long long) {
     if (!current) return CUDA_ERROR_INVALID_CONTEXT;
+    // Device capability doesn't grant this process access to IMEX.
+    if (prop->requestedHandleTypes & CU_MEM_HANDLE_TYPE_FABRIC) return CUDA_ERROR_NOT_PERMITTED;
+    if (prop->requestedHandleTypes && !prop->allocFlags.gpuDirectRDMACapable) return CUDA_ERROR_INVALID_VALUE;
     *handle = reinterpret_cast<uintptr_t>(new size_t(bytes));
     return CUDA_SUCCESS;
 }

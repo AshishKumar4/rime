@@ -847,8 +847,8 @@ impl Graph {
                 collective.among.capture_status()?;
             }
             if !found.is_empty() {
-                prepared.registrations = Registration::groups(&found, prepared.registered.as_deref());
-                prepared.capture = Some(Capture::ready(gpu, found, prepared.registered.clone())?);
+                prepared.registrations = Registration::groups(&found, prepared.registered.as_ref())?;
+                prepared.capture = Some(Capture::ready(gpu, found)?);
             }
         }
         let graph = Self {
@@ -1773,36 +1773,41 @@ fn process() -> [u8; 16] {
 /// NCCL_WIN_COLL_SYMMETRIC promise applies to the whole window, not
 /// just its first collective. External tensors have no such promise.
 struct Registration {
-    among: Communicator,
-    offsets: Option<Vec<u8>>,
+    window: Window,
+    offsets: Vec<u8>,
 }
 
 impl Registration {
-    fn groups(calls: &[Uncaptured], memory: Option<&OnePiece>) -> Vec<Self> {
-        let Some(memory) = memory else { return Vec::new() };
-        let mut groups = Vec::<Self>::new();
+    fn groups(calls: &[Uncaptured], memory: Option<&Arc<OnePiece>>) -> Result<Vec<Self>, RuntimeError> {
+        let Some(memory) = memory else { return Ok(Vec::new()) };
+        let mut groups = Vec::<(&Communicator, Option<Vec<u8>>)>::new();
         for call in calls {
             let group = call.among.group();
-            let known = groups.iter().position(|r| r.among.group() == group);
+            let known = groups.iter().position(|(among, _)| among.group() == group);
             let nth = known.unwrap_or_else(|| {
-                groups.push(Self { among: call.among.clone(), offsets: Some(Vec::new()) });
+                // NCCL 2.29 maps remote segments using the local size.
+                groups.push((&call.among, Some((memory.mapped() as u64).to_le_bytes().to_vec())));
                 groups.len() - 1
             });
-            let registration = &mut groups[nth];
             for part in &call.parts {
-                let Some(offsets) = &mut registration.offsets else { break };
+                let Some(offsets) = &mut groups[nth].1 else { break };
                 let offset = |address: u64| address.checked_sub(memory.device_ptr())
                     .filter(|&at| at < memory.len_bytes() as u64);
                 let Some((from, to)) = offset(part.from).zip(offset(part.to)) else {
-                    registration.offsets = None;
+                    groups[nth].1 = None;
                     break;
                 };
                 offsets.extend(from.to_le_bytes());
                 offsets.extend(to.to_le_bytes());
             }
         }
-        groups.retain(|r| r.offsets.is_some());
-        groups
+        let mut registrations = Vec::new();
+        for (among, offsets) in groups {
+            if let Some(offsets) = offsets && let Some(window) = among.reserve(memory)? {
+                registrations.push(Self { window, offsets });
+            }
+        }
+        Ok(registrations)
     }
 
     /// Encode one length per group in the already agreed schedule.
@@ -1810,8 +1815,8 @@ impl Registration {
     fn offer(groups: &[Self], schedule: &Schedule, publication: Option<&Publication>) -> Vec<u8> {
         let mut bytes = Vec::new();
         for group in &schedule.groups {
-            let offsets = groups.iter().find(|r| r.among.group() == group)
-                .and_then(|r| r.offsets.as_deref()).unwrap_or_default();
+            let offsets = groups.iter().find(|r| r.window.among.group() == group)
+                .map(|r| r.offsets.as_slice()).unwrap_or_default();
             bytes.extend((offsets.len() as u64).to_le_bytes());
             bytes.extend(offsets);
         }
@@ -1880,8 +1885,8 @@ impl Graph {
         // ranks which do not belong to any of the symmetric groups.
         let windows = schedules.iter().flat_map(|s| &s.groups).any(symmetric);
         let registration = if let Some(capture) = &prepared.capture {
-            let groups = prepared.registrations.iter()
-                .filter(|r| symmetric(r.among.group())).map(|r| r.among.clone()).collect();
+            let groups = prepared.registrations.drain(..).map(|r| r.window)
+                .filter(|w| symmetric(w.among.group())).collect();
             capture.register(groups)
         } else { Ok(Vec::new()) };
         if !windows && ids.iter().all(|id| *id == [0]) {

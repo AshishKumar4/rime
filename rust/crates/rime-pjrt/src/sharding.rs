@@ -150,11 +150,20 @@ impl Meshes {
     }
 
     /// The axis named `name` in the meshes that the program names, which all have it alike.
-    pub(crate) fn axis_named(&self, name: &str) -> Result<Axis, Error> {
-        let named = self.named.values().flat_map(|mesh| &mesh.axes).filter(|(own, _)| own == name);
-        let axes: BTreeSet<Axis> = named.map(|(_, axis)| *axis).collect();
+    pub(crate) fn axis_named(&self, name: &str) -> Result<Vec<u32>, Error> {
+        let mut axes = BTreeSet::new();
+        for mesh in self.named.values() {
+            if let Some((_, axis)) = mesh.axes.iter().find(|(own, _)| own == name) {
+                let mesh = self.fitting(mesh.clone())?;
+                let mut at = vec![0; self.devices as usize];
+                for i in 0..mesh.count {
+                    at[device(&mesh.devices, i) as usize] = axis.place(i) as u32;
+                }
+                axes.insert(at);
+            }
+        }
         match axes.into_iter().collect::<Vec<Axis>>()[..] {
-            [axis] => Ok(axis),
+            [axis] => Ok(axis.clone()),
             [] => Err(Error::invalid(format!("no mesh of the program has an axis named {name}"))),
             _ => Err(Error::invalid(format!("the program's meshes have axes named {name} that are not alike"))),
         }

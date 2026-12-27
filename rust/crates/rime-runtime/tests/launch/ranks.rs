@@ -64,9 +64,9 @@ fn ranks_reduce_other_arguments_each_time() {
     assert_sound(&mut driver);
 }
 
-/// Two live graphs share physical workspace. Each registers one
-/// symmetric allocation per rank across all its captures. A third
-/// graph uses unequal offsets, and must leave them unregistered.
+/// A graph using unequal offsets must not register. The next graph
+/// registers once per rank. Retaining it on only one rank must not
+/// send just its peer into the collective registration call.
 #[test]
 fn symmetric_windows_follow_collective_offsets_across_graphs() {
     let mut driver = Driver::take();
@@ -74,7 +74,7 @@ fn symmetric_windows_follow_collective_offsets_across_graphs() {
         rank.gpu.share_workspace().unwrap();
         let world = rank.world();
         let mut graphs = Vec::new();
-        for offset in [0, 1, rank.number] {
+        for offset in [rank.number, 1, 0] {
             let mut step = Step::new();
             let given = step.argument(BufferDType::U32, &[2]).unwrap();
             let got = step.argument(BufferDType::U32, &[2]).unwrap();
@@ -95,11 +95,23 @@ fn symmetric_windows_follow_collective_offsets_across_graphs() {
             assert_eq!(rank.read(&got), [2 * turn, 1]);
         }
         rank.stream.release_finished().unwrap();
+        if rank.number == 1 { graphs.clear(); }
+        rank.meet();
+        let mut step = Step::new();
+        let kept = rank.words(&[1]);
+        let output = step.tensor(&kept);
+        let buffer = step.workspace(BufferDType::U32, &[1]).unwrap();
+        step.copy(output, buffer).unwrap();
+        step.collective(&world, SUM, &[(buffer, buffer)]).unwrap();
+        step.copy(buffer, output).unwrap();
+        let mut last = rank.compile(step).unwrap();
+        rank.replay(&mut last);
+        assert_eq!(rank.read(&kept), [2]);
     });
     let journal = driver.journal();
     let windows = |prefix: &str| journal.iter().filter(|line| line.starts_with(prefix)).count();
-    assert_eq!(windows("register-window "), 4);
-    assert_eq!(windows("deregister-window "), 4);
+    assert_eq!(windows("register-window "), 2);
+    assert_eq!(windows("deregister-window "), 2);
     assert_sound(&mut driver);
 }
 

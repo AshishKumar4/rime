@@ -66,6 +66,12 @@ pub(crate) fn partition(
         take_apart(&mut program, &places);
     }
     let per_rank = rank_operations(&program, program.main().body);
+    let mut local_inputs = BTreeSet::new();
+    if per_rank {
+        for (i, p) in program.main().params.iter().enumerate() {
+            if p.sharding.is_none() { local_inputs.insert(i); }
+        }
+    }
     let mut moved = one_order(&mut program);
     let mut grid = match grid(&program) {
         Some(grid) => grid,
@@ -78,6 +84,7 @@ pub(crate) fn partition(
     let open = Open { inputs: &|nth| options.inputs.has(nth), outputs: &|nth| options.outputs.has(nth) };
     let layout = loop {
         let mut layout = Layout::new(&program, &grid, &open)?;
+        if per_rank { layout.rank_local(&program, &grid, &local_inputs); }
         match layout.settle(&grid, &speeds, hoist) {
             Ok(()) => break layout,
             Err(Again::Axis(axis, size)) => grid.divide(axis, size),
@@ -92,12 +99,6 @@ pub(crate) fn partition(
     let mut inputs: Vec<Option<Split>> = args.map(|class| split(&class)).collect();
     let mut outputs: Vec<Option<Split>> = layout.results.iter().map(split).collect();
     let hoists = layout.hoists();
-    let mut local_inputs = BTreeSet::new();
-    if per_rank {
-        for (i, p) in program.main().params.iter().enumerate() {
-            if p.sharding.is_none() { local_inputs.insert(i); }
-        }
-    }
     let (mut program, shared) = lower::lower(&program, &layout, &grid, per_rank)?;
     moved.place(&mut program, &mut inputs, &mut outputs);
     Ok(Local { program, inputs, outputs, shared, local_inputs, hoists })

@@ -390,10 +390,10 @@ fn seconds(step: &Step, tensors: &[Tensor], speeds: &Speeds) -> f64 {
             let ranks = what.groups.iter().map(Vec::len).max().unwrap_or(1);
             if ranks == 1 { return all / speeds.memory; }
             let payload = written * Speeds::remote(ranks as f64);
-            speeds.start + (payload / speeds.slowest()).max(all / speeds.memory)
+            speeds.start + (payload / speeds.link_rate(&what.groups)).max(all / speeds.memory)
         }
         Action::Exchange(what, _) if what.groups.iter().any(|group| group.len() > 1) => {
-            speeds.start + read.max(written) / speeds.slowest()
+            speeds.start + read.max(written) / speeds.link_rate(&what.groups)
         }
         Action::Loop { until: Until::Choice, steps, .. } => {
             steps.iter().map(|arm| match &arm.action {

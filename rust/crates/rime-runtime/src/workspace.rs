@@ -271,20 +271,36 @@ impl Backing {
         let mut prop = on_device(device);
         // NCCL user-buffer registration requires an exportable physical
         // allocation and recommended granularity for both size and base.
-        prop.requestedHandleTypes = sys::CUmemAllocationHandleType_enum_CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+        let fd = sys::CUmemAllocationHandleType_enum_CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
         let fabric = sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED;
-        let mut supported = 0;
-        // SAFETY: the context names a live device and the output is one integer.
-        unsafe { sys::cuDeviceGetAttribute(&mut supported, fabric, device) }.result()?;
-        if supported != 0 {
-            prop.requestedHandleTypes |= sys::CUmemAllocationHandleType_enum_CU_MEM_HANDLE_TYPE_FABRIC;
+        let rdma = sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED;
+        let supports = |feature| {
+            let mut flag = 0;
+            // SAFETY: the context names a live device and the output is one integer.
+            unsafe { sys::cuDeviceGetAttribute(&mut flag, feature, device) }.result()?;
+            Ok::<_, DriverError>(flag != 0)
+        };
+        prop.allocFlags.gpuDirectRDMACapable = u8::from(supports(rdma)?);
+        let mut allocate = |handles| {
+            prop.requestedHandleTypes = handles;
+            let alignment = recommended(&prop)?;
+            let mapped = bytes.next_multiple_of(alignment);
+            let mut handle = 0;
+            // SAFETY: the driver writes one handle to the new allocation.
+            unsafe { sys::cuMemCreate(&mut handle, mapped, &prop, 0) }.result()?;
+            Ok(Arc::new(Self { context: context.clone(), handle, alignment, mapped }))
+        };
+        // Like ncclMemAlloc, negotiate the process's IMEX entitlement
+        // separately from device capability. A POSIX-only allocation is
+        // still exportable. Never turn an allocation error into a retry.
+        if supports(fabric)? {
+            let both = fd | sys::CUmemAllocationHandleType_enum_CU_MEM_HANDLE_TYPE_FABRIC;
+            match allocate(both) {
+                Err(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_PERMITTED | sys::cudaError_enum_CUDA_ERROR_NOT_SUPPORTED)) => {}
+                result => return result,
+            }
         }
-        let alignment = recommended(&prop)?;
-        let mapped = bytes.next_multiple_of(alignment);
-        let mut handle = 0;
-        // SAFETY: the driver writes one handle to the new allocation.
-        unsafe { sys::cuMemCreate(&mut handle, mapped, &prop, 0) }.result()?;
-        Ok(Arc::new(Self { context: context.clone(), handle, alignment, mapped }))
+        allocate(fd)
     }
 }
 
@@ -303,6 +319,10 @@ pub(crate) struct OnePiece {
 
 impl OnePiece {
     pub(crate) fn mapped(&self) -> usize { self.backing.mapped }
+
+    /// NCCL 2.29 keys its symmetric-memory cache by physical handle,
+    /// even if a different virtual range names that allocation.
+    pub(crate) fn physical(&self) -> sys::CUmemGenericAllocationHandle { self.backing.handle }
 
     /// A registered receive can also serve as a direct destination.
     pub(crate) fn reach(&self, devices: &[sys::CUdevice]) -> Result<(), DriverError> {

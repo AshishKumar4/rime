@@ -366,6 +366,63 @@ fn native_rank_operations_use_their_local_inputs() {
     }
 }
 
+#[test]
+fn native_rank_values_stay_local_until_their_exchange() {
+    let mut maker = Maker::new(1);
+    let shape = (Element::U32, &[128][..]);
+    let [local, tiled] = [(); 2].map(|_| maker.param(shape.0, shape.1));
+    let id = maker.op(0, Op::PartitionId, &[], (Element::U32, &[]));
+    let bias = maker.op(0, Op::Broadcast { dims: vec![] }, &[id], shape);
+    let add = |m: &mut Maker, a, b| m.op(0, Op::Binary(Binary::Add), &[a, b], shape);
+    let groups = vec![vec![0, 1]];
+    let sum = |m: &mut Maker, x| {
+        let what = Exchange { kind: Kind::AllReduce(Binary::Add), groups: groups.clone() };
+        m.op(0, Op::Exchange(what), &[x], shape)
+    };
+    let x = add(&mut maker, local, tiled);
+    let y = add(&mut maker, bias, tiled);
+    let results = [x, y].map(|v| sum(&mut maker, v));
+    let mut program = maker.returns(&results);
+    program.partitions = 2;
+    let axis = Axis { stride: 1, size: 2 };
+    program.functions[0].params[1].sharding = Some(Sharding {
+        dims: vec![along(&[axis])], ..Sharding::default()
+    });
+    let inputs = (0..2u32).map(|rank| vec![
+        (0..128).flat_map(|i| (rank * 1000 + i).to_le_bytes()).collect(),
+        (rank * 64..rank * 64 + 64).flat_map(u32::to_le_bytes).collect(),
+    ]).collect();
+    let expected: Held = vec![vec![
+        (0..128u32).flat_map(|i| (1000 + i * 4).to_le_bytes()).collect(),
+        (0..128u32).flat_map(|i| (1 + i * 2).to_le_bytes()).collect(),
+    ]; 2];
+    let options = Options { partitions: 2, ..Options::default() };
+    for device in [None, Some(B200)] {
+        let target = Target { devices: vec![0, 1], device, ..Target::default() };
+        let plan = compile(program.clone(), &options, &target).unwrap();
+        assert_eq!(run(&plan, &inputs), expected);
+    }
+
+    // Different branches must not combine unrelated reductions simply
+    // because a rank is at the same ordinal within its communicator.
+    let index = maker.op(0, Op::Convert, &[id], (Element::S32, &[]));
+    let arms = [local, bias].map(|v| {
+        let arm = maker.body(&[]);
+        let what = Exchange { kind: Kind::AllReduce(Binary::Add), groups: groups.clone() };
+        let result = maker.op(arm, Op::Exchange(what), &[v], shape);
+        maker.program.bodies[arm].results = vec![result];
+        arm
+    });
+    let result = maker.op(0, Op::Case { bodies: arms.to_vec() }, &[index], shape);
+    let mut divergent = maker.returns(&[result]);
+    divergent.partitions = 2;
+    for device in [None, Some(B200)] {
+        let target = Target { devices: vec![0, 1], device, ..Target::default() };
+        let error = compile(divergent.clone(), &options, &target).unwrap_err();
+        assert_eq!(error.code, crate::Code::Unimplemented);
+    }
+}
+
 /// Two nonidentical summands per tile. The result is replicated in a
 /// different mesh order, while the second output retains the summands.
 #[test]
@@ -429,15 +486,20 @@ fn sorted_eigenvectors_keep_their_global_rows() {
 fn an_exchange_goes_over_the_slowest_link_along_its_axes() {
     let (rows, columns) = (Axis { stride: 2, size: 2 }, Axis { stride: 1, size: 2 });
     let grid = Grid::new(4, std::iter::empty(), [rows, columns]).expect("a grid");
-    let speeds = Speeds::of(Some(&B200), &[(rows, 1e9)]);
+    let speeds = Speeds::of(Some(&B200), &[(vec![0, 0, 1, 1], 1e9)]);
     let along = |axis: Axis| grid.along(axis).collect::<Vec<usize>>();
-    assert_eq!(speeds.link_along(&grid, &along(rows)), 1e9);
-    assert_eq!(speeds.link_along(&grid, &along(columns)), 900e9);
-    assert_eq!(speeds.link_along(&grid, &[along(rows), along(columns)].concat()), 1e9);
+    assert_eq!(speeds.link_rate(&grid.groups(&along(rows))), 1e9);
+    assert_eq!(speeds.link_rate(&grid.groups(&along(columns))), 900e9);
+    assert_eq!(speeds.link_rate(&grid.groups(&[along(rows), along(columns)].concat())), 1e9);
     assert_eq!(speeds.slowest(), 1e9);
     // What the caller measured is what the links are, faster than rime-facts has them or not.
-    assert_eq!(Speeds::of(Some(&B200), &[(rows, 2e12)]).slowest(), 2e12);
+    assert_eq!(Speeds::of(Some(&B200), &[(vec![0, 0, 1, 1], 2e12)]).slowest(), 2e12);
     assert_eq!(Speeds::of(Some(&B200), &[]).slowest(), 900e9);
+    // Changing from a physical 2x3 grid to a 3x2 computation still
+    // crosses the boundary between ranks two and three.
+    let grid = Grid::new(6, std::iter::empty(), [Axis { stride: 1, size: 2 }]).unwrap();
+    let speeds = Speeds::of(Some(&B200), &[(vec![0, 0, 0, 1, 1, 1], 1e9)]);
+    assert_eq!(speeds.link_rate(&grid.groups(&[1])), 1e9);
 }
 
 /// So it is where one of the meshes has the devices in their own order, which it names by none of them: of two devices,

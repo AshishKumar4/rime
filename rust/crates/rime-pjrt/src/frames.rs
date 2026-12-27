@@ -150,9 +150,26 @@ pub(crate) fn frames(
         same: HashMap::new(),
         fixed,
         shared,
+        control: device.is_some(),
     };
+    if device.is_none() && writer.program.partitions > 1 && writer.program.bodies.iter().flat_map(|b| &b.nodes).any(|n| {
+        matches!(n.op, Op::While { condition, .. } if !shared.contains(&condition))
+            || matches!(&n.op, Op::Case { bodies } if bodies.first().is_some_and(|id| !shared.contains(id)))
+    }) {
+        // The host interprets whole regions. Check the very same
+        // collective conditions as device execution before handing
+        // them to the interpreter, which cannot recover from a rank
+        // blocked on an unmatched exchange.
+        writer.control = true;
+        let known = writer.program.values.len();
+        let checked = writer.frame(main)?;
+        crate::alike::check(writer.program, &checked, inputs, local_inputs, writer.refused);
+        writer.program.values.truncate(known);
+        writer.same.clear();
+        writer.control = false;
+    }
     let frame = writer.frame(main)?;
-    crate::alike::check(program, &frame, inputs, local_inputs, refused);
+    if writer.control { crate::alike::check(program, &frame, inputs, local_inputs, refused); }
     Ok(frame)
 }
 
@@ -218,6 +235,8 @@ struct Writer<'p> {
     fixed: HashMap<Value, i128>,
     /// Loops and branches whose condition the program says is the same on all devices.
     shared: &'p BTreeSet<usize>,
+    /// Expand control flow and exchanges into their rank protocol.
+    control: bool,
 }
 
 impl Writer<'_> {
@@ -278,10 +297,10 @@ impl Writer<'_> {
                     self.same.extend(same);
                     left.extend(nodes.into_iter().rev());
                 }
-                Op::Exchange(what) if self.device.is_some() => {
+                Op::Exchange(what) if self.control => {
                     self.exchange(&what, &node.operands, node.results, &mut work);
                 }
-                Op::While { condition, body } if self.device.is_some() => {
+                Op::While { condition, body } if self.control => {
                     let count = turns(self.program, (condition, body), &node.operands, &self.fixed);
                     if count == Some(0) {
                         self.same.extend(node.results.into_iter().zip(node.operands));
@@ -312,7 +331,7 @@ impl Writer<'_> {
                     let reads = [node.operands, captured].concat();
                     work.push(Work { reads, writes: node.results, doing: Doing::Loop { turns, body } });
                 }
-                Op::Case { bodies } if self.device.is_some() => {
+                Op::Case { bodies } if self.control => {
                     let among: Vec<Vec<Vec<u32>>> = bodies.iter().map(|body| self.partners(&[*body])).collect();
                     let shared = bodies.first().is_some_and(|body| self.shared.contains(body));
                     // A shared decision must be agreed as a single index.
