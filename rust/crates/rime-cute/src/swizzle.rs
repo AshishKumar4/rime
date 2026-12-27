@@ -15,9 +15,9 @@ use crate::layout::{Layout, LayoutError};
 /// (`apply(apply(x)) == x`) and therefore a bijection on every aligned address range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Swizzle {
-    pub bits: u8,
-    pub base: u8,
-    pub shift: u8,
+    bits: u8,
+    base: u8,
+    shift: u8,
 }
 
 impl Swizzle {
@@ -60,8 +60,9 @@ impl Swizzle {
     #[inline]
     pub const fn new(bits: u8, base: u8, shift: u8) -> Option<Self> {
         let sum = (base as u16) + (shift as u16) + (bits as u16);
-        let span_shift = (base as u16) + (bits as u16);
-        if bits <= 16 && base < 64 && shift >= bits && sum <= 64 && span_shift < 64 {
+        // Two disjoint bit ranges must fit in the address. This also
+        // bounds the mask width and every nonempty shift below 64.
+        if base < 64 && shift >= bits && sum <= 64 {
             Some(Self { bits, base, shift })
         } else {
             None
@@ -458,6 +459,8 @@ mod tests {
         let addr = (3u64 << 36) | (1u64 << 32) | 0x1234;
         assert_eq!(wide.apply_u64(wide.apply_u64(addr)), addr);
         assert_eq!(wide.apply(0x1234), 0x1234);
+        let halves = Swizzle::new(32, 0, 32).unwrap();
+        assert_eq!(halves.apply_u64(addr), addr ^ (addr >> 32));
         assert_eq!(Swizzle::new(1, 63, 1), None);
         assert_eq!(Swizzle::new(2, 62, 1), None);
     }

@@ -93,14 +93,14 @@ structure Guarantee where
 
 /-- The modules Aeneas extracts, which may declare no axiom. -/
 def extracted : List Name :=
-  [`RimeFacts, `RimeCanon, `RimeAlgebra, `RimeSchedule, `RimePtx, `RimeXla, `RimeGraph,
+  [`RimeFacts, `RimeCute, `RimeCanon, `RimeAlgebra, `RimeSchedule, `RimePtx, `RimeXla, `RimeGraph,
     `Rime.Models.Std]
 
 /-- The extracted crates' handwritten external models. -/
 def externalModels : List Name :=
   [`RimeFacts.FunsExternal, `RimeFacts.TypesExternal, `RimeCanon.FunsExternal,
     `RimeCanon.TypesExternal, `RimeSchedule.FunsExternal, `RimePtx.FunsExternal,
-    `RimeXla.FunsExternal, `Rime.Models.Std]
+    `RimeXla.FunsExternal, `RimeCute.FunsExternal, `RimeCute.TypesExternal, `Rime.Models.Std]
 
 /-- Lean's own axioms: the only ones a guarantee may rest on. -/
 def leanAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]

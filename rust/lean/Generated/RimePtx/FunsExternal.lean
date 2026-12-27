@@ -34,10 +34,6 @@ def core.num.U8.is_ascii_alphabetic (b : Std.U8) : Result Bool :=
 def core.num.U8.is_ascii_alphanumeric (b : Std.U8) : Result Bool :=
   ok (decide ((48 ≤ b.val ∧ b.val ≤ 57) ∨ (65 ≤ b.val ∧ b.val ≤ 90) ∨ (97 ≤ b.val ∧ b.val ≤ 122)))
 
-/-- `u32::saturating_mul`: the product, clamped to `u32::MAX`. -/
-def core.num.U32.saturating_mul (x y : Std.U32) : Result Std.U32 :=
-  ok ⟨BitVec.ofNat _ (Min.min (UScalar.max .U32) (x.val * y.val))⟩
-
 /-- `u64::isqrt`: the integer square root. -/
 def core.num.U64.isqrt (x : Std.U64) : Result Std.U64 :=
   ok ⟨BitVec.ofNat _ (Nat.sqrt x.val)⟩

@@ -26,15 +26,6 @@ def core.num.U64.saturating_mul (x y : Std.U64) : Result Std.U64 :=
 def core.num.U128.saturating_mul (x y : Std.U128) : Result Std.U128 :=
   ok ⟨BitVec.ofNat _ (Min.min (UScalar.max .U128) (x.val * y.val))⟩
 
-/-- `Option<T>::eq`: structural equality delegating to `T`'s `PartialEq`. -/
-def core.option.Option.Insts.CoreCmpPartialEqOption.eq
-    {T : Type _} (cmpPartialEqInst : core.cmp.PartialEq T T)
-    (a b : Option T) : Result Bool :=
-  match a, b with
-  | none, none => ok true
-  | some x, some y => cmpPartialEqInst.eq x y
-  | _, _ => ok false
-
 /-- `String::is_empty`: true iff the string has zero bytes. -/
 def alloc.string.String.is_empty (s : String) : Result Bool :=
   ok s.isEmpty
