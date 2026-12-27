@@ -1622,7 +1622,16 @@ impl Audit<'_> {
                         && root_of(self.abi, other).is_some_and(|(root, _)| root == at)
                 })
         };
-        let int_args = self.abi.arg_specs.iter().filter(|s| dtype_of(self.abi, s).is_some_and(is_integer)).count();
+        let int_args: Vec<&FormalBufferSpec> = self
+            .abi
+            .arg_specs
+            .iter()
+            .filter(|s| dtype_of(self.abi, s).is_some_and(is_integer))
+            .collect();
+        let single_offset_arg = int_args.len() == 1
+            && int_args[0].dims[..rank_of(int_args[0])]
+                .iter()
+                .any(|rule| matches!(rule, DimConstraint::AddArgDim { .. }));
         let has_grid_window = self
             .free
             .iter()
@@ -1633,10 +1642,10 @@ impl Audit<'_> {
             .iter()
             .enumerate()
             .any(|(j, dim)| j != i && !dim.in_grid && dim.tile.is_none() && is_bitmask_companion(dim.at));
-        // A single integer operand (e.g. group offsets) under `Values::Uniform` has no `Raised` pair
-        // and sets every offset equal (zero rows per group); without a grid window or companion
-        // bitmask axis, growing a looped output dimension only sweeps empty groups.
-        if int_args == 1 && !has_grid_window && !has_int_companion {
+        // A single `AddArgDim` offsets operand (`offsets[G + 1]`) under `Values::Uniform` has no
+        // `Raised` pair and sets every offset equal (zero rows per group); non-offset single
+        // integer operands such as `kv_lens[B]` still need `Integers::LARGEST` to reach ring refills.
+        if single_offset_arg && !has_grid_window && !has_int_companion {
             return Ok(());
         }
         for extent in [Extent::Tiles(tiles), Extent::Whole(tiles)] {

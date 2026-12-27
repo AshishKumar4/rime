@@ -20,8 +20,39 @@ const FREE: u8 = 0;
 const UNTAKEN: u8 = 1;
 const TAKEN: u8 = 2;
 
-/// Maximum cutting-plane cycle-separation rounds per LP tree node.
-const MAX_LP_CYCLE_ROUNDS: usize = 8;
+/// Outcome of attempting to emit a Lean-verified [`BranchCert`] optimality proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CertOutcome {
+    /// Emitted a `check_optimal`-verified certificate proving `c` is globally optimal.
+    Certified(BranchCert),
+    /// Found a feasible rooted acyclic choice strictly cheaper than `c`.
+    Suboptimal,
+    /// Proof could not be completed (node budget exhausted or an earlier added-only pin is not
+    /// expressible in the certificate row language; incumbent is not proven suboptimal).
+    Incomplete,
+    /// Inputs (`c`, `obj`, or certificate validation) were invalid.
+    Invalid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubtreeStatus {
+    Closed,
+    Suboptimal,
+    Incomplete,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DfsFrame {
+    Enter,
+    TakeBranch {
+        branch_node: usize,
+    },
+    UndoTaken {
+        branch_node: usize,
+        owner: usize,
+        prev_needed_len: usize,
+    },
+}
 
 /// Target exact values for one level of the incumbent choice `c`.
 #[derive(Debug, Clone)]
@@ -29,7 +60,6 @@ struct LevelTarget {
     pieces: Vec<ExactSum>,
     rest: ExactSum,
     infinite: bool,
-    zero: bool,
     /// Single-rounded magnitude used only to scale continuous LP rows to O(1); never used for
     /// exact bound comparisons.
     scale_hint: f64,
@@ -97,7 +127,6 @@ fn compute_level_target(
         rest.add_scaled(largest_chosen(p, c, pk), scale);
     }
     let infinite = !rest.is_finite() || pieces.iter().any(|s| !s.is_finite());
-    let zero = !infinite && rest.is_zero() && pieces.iter().all(ExactSum::is_zero);
     let mut top = rest;
     for s in &pieces {
         if !infinite && s.at_least(&top) {
@@ -109,7 +138,6 @@ fn compute_level_target(
         pieces,
         rest,
         infinite,
-        zero,
         scale_hint,
     }
 }
@@ -1219,7 +1247,8 @@ impl<'a> CertBuilder<'a> {
             return LpOutcome::Fallback;
         };
         let nodes = self.p.node_owner.len();
-        for _round in 0..MAX_LP_CYCLE_ROUNDS {
+        let max_cycle_rounds = self.p.num_classes.saturating_mul(2).max(8);
+        for _round in 0..max_cycle_rounds {
             let (lp, row_kinds, u_l) = self.build_level_lp(l, fix);
             let Ok(Some(prop)) = oracle.solve_lp(&lp, &[]) else {
                 return LpOutcome::Fallback;
@@ -1267,6 +1296,97 @@ impl<'a> CertBuilder<'a> {
         LpOutcome::Fallback
     }
 
+    /// Evaluates the root-reachable feasible DAG induced by `chosen_by_class` in exact arithmetic
+    /// and returns `true` iff it is lexicographically strictly cheaper than `self.c` across levels
+    /// `0..=l`. Prevents false `Suboptimal` when an earlier added-only pin (`pieces = []`,
+    /// `peak = None`) has no `Row::PinPiece` / `Row::PinPeak` witness in the proof language.
+    fn witness_is_strictly_cheaper(&self, l: usize, chosen_by_class: &[usize]) -> bool {
+        let mut seen = vec![false; self.p.num_classes];
+        let mut work = Vec::with_capacity(self.p.roots.len());
+        let mut witness_nodes = Vec::new();
+        for &r_cls in &self.p.roots {
+            if !seen[r_cls] {
+                seen[r_cls] = true;
+                work.push(r_cls);
+            }
+        }
+        while let Some(cls) = work.pop() {
+            let nid = chosen_by_class[cls];
+            if nid == UNCHOSEN {
+                return false;
+            }
+            if !self.p.sums[nid].iter().all(|&v| v >= 0.0)
+                || !self.p.maxes[nid].iter().all(|&v| v >= 0.0)
+            {
+                return false;
+            }
+            witness_nodes.push(nid);
+            let start = self.p.child_indptr[nid];
+            let end = self.p.child_indptr[nid + 1];
+            for &ch in &self.p.child_classes[start..end] {
+                if !seen[ch] {
+                    seen[ch] = true;
+                    work.push(ch);
+                }
+            }
+        }
+
+        for j in 0..=l {
+            let lv = &self.obj.levels[j];
+            let mut added = ExactSum::new();
+            if let Some(a) = lv.added {
+                for &m in &witness_nodes {
+                    added.add(self.p.sums[m][a]);
+                }
+            }
+            let mut w_inf = !added.is_finite();
+            let mut w_top = added;
+            if let Some(pk) = lv.peak {
+                let mut best_pk = 0.0_f64;
+                for &m in &witness_nodes {
+                    let v = self.p.maxes[m][pk];
+                    if v > best_pk {
+                        best_pk = v;
+                    }
+                }
+                w_top.add(best_pk);
+                if !w_top.is_finite() {
+                    w_inf = true;
+                }
+            }
+            for &col in &lv.pieces {
+                let mut s = added;
+                for &m in &witness_nodes {
+                    s.add(self.p.sums[m][col]);
+                }
+                if !s.is_finite() {
+                    w_inf = true;
+                    break;
+                }
+                if !w_inf && s.at_least(&w_top) {
+                    w_top = s;
+                }
+            }
+            let pin = &self.pins[j];
+            if pin.infinite {
+                if !w_inf {
+                    return true;
+                }
+                continue;
+            }
+            if w_inf {
+                return false;
+            }
+            if exceeds_all(&w_top, pin) {
+                return false;
+            }
+            if !at_least_all(&w_top, pin) {
+                return true;
+            }
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_subtree(
         &mut self,
@@ -1277,119 +1397,144 @@ impl<'a> CertBuilder<'a> {
         needed: &mut Vec<(usize, Option<usize>)>,
         in_needed: &mut [bool],
         out: &mut Vec<CertNode>,
-    ) -> bool {
-        if self.nodes_emitted >= self.node_budget {
-            return false;
-        }
-        // 1. Fixed-node pin excess or fixed-node lower bound.
-        if let Some(leaf) = self.try_fixed_leaf(l, taken_nodes) {
-            out.push(leaf);
-            self.nodes_emitted += 1;
-            return true;
-        }
-        // 2. Check whether any undecided needed class is already shut (`Root` / `Closure`).
-        let mut pick_cls = UNCHOSEN;
-        let mut pick_free = usize::MAX;
-        for &(cls, parent) in needed.iter() {
-            if chosen_by_class[cls] != UNCHOSEN {
-                continue;
-            }
-            let free_cnt = self.class_nodes[cls]
-                .iter()
-                .filter(|&&m| fix[m] == FREE)
-                .count();
-            if free_cnt == 0 {
-                let row = match parent {
-                    Some(p_nid) => Row::Closure(p_nid, cls),
-                    None => Row::Root(self.root_index[cls].expect("root class indexed")),
-                };
-                out.push(CertNode::Infeasible(row));
-                self.nodes_emitted += 1;
-                return true;
-            }
-            if free_cnt < pick_free {
-                pick_free = free_cnt;
-                pick_cls = cls;
-            }
-        }
-        // 3. Optional LP dual leaf / fractional split.
-        let branch_node = match self.try_lp_leaf(l, fix) {
-            LpOutcome::Closed(bound) => {
-                out.push(CertNode::Bound(bound));
-                self.nodes_emitted += 1;
-                return true;
-            }
-            LpOutcome::BranchOn(m) => m,
-            LpOutcome::Fallback => {
-                if pick_cls == UNCHOSEN {
-                    // Complete feasible DAG that was neither pin-exceeded nor >= V_l(c): incumbent
-                    // is strictly dearer than this DAG, so no optimality certificate exists.
-                    return false;
+    ) -> SubtreeStatus {
+        let mut stack = vec![DfsFrame::Enter];
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                DfsFrame::Enter => {
+                    if self.nodes_emitted >= self.node_budget {
+                        return SubtreeStatus::Incomplete;
+                    }
+                    // 1. Fixed-node pin excess or fixed-node lower bound.
+                    if let Some(leaf) = self.try_fixed_leaf(l, taken_nodes) {
+                        out.push(leaf);
+                        self.nodes_emitted += 1;
+                        continue;
+                    }
+                    // 2. Check whether any undecided needed class is already shut (`Root` / `Closure`).
+                    let mut pick_cls = UNCHOSEN;
+                    let mut pick_free = usize::MAX;
+                    let mut shut_row = None;
+                    for &(cls, parent) in needed.iter() {
+                        if chosen_by_class[cls] != UNCHOSEN {
+                            continue;
+                        }
+                        let free_cnt = self.class_nodes[cls]
+                            .iter()
+                            .filter(|&&m| fix[m] == FREE)
+                            .count();
+                        if free_cnt == 0 {
+                            shut_row = Some(match parent {
+                                Some(p_nid) => Row::Closure(p_nid, cls),
+                                None => Row::Root(self.root_index[cls].expect("root class indexed")),
+                            });
+                            break;
+                        }
+                        if free_cnt < pick_free {
+                            pick_free = free_cnt;
+                            pick_cls = cls;
+                        }
+                    }
+                    if let Some(row) = shut_row {
+                        out.push(CertNode::Infeasible(row));
+                        self.nodes_emitted += 1;
+                        continue;
+                    }
+                    // 3. Optional LP dual leaf / fractional split.
+                    let branch_node = match self.try_lp_leaf(l, fix) {
+                        LpOutcome::Closed(bound) => {
+                            out.push(CertNode::Bound(bound));
+                            self.nodes_emitted += 1;
+                            continue;
+                        }
+                        LpOutcome::BranchOn(m) => m,
+                        LpOutcome::Fallback => {
+                            if pick_cls == UNCHOSEN {
+                                return if self.witness_is_strictly_cheaper(l, chosen_by_class) {
+                                    SubtreeStatus::Suboptimal
+                                } else {
+                                    SubtreeStatus::Incomplete
+                                };
+                            }
+                            self.class_nodes[pick_cls]
+                                .iter()
+                                .copied()
+                                .find(|&m| fix[m] == FREE)
+                                .expect("non-empty free set checked above")
+                        }
+                    };
+
+                    out.push(CertNode::Split(branch_node));
+                    self.nodes_emitted += 1;
+                    // Untaken branch (`x_m = 0`) runs first; `TakeBranch` resumes on close.
+                    fix[branch_node] = UNTAKEN;
+                    stack.push(DfsFrame::TakeBranch { branch_node });
+                    stack.push(DfsFrame::Enter);
                 }
-                self.class_nodes[pick_cls]
-                    .iter()
-                    .copied()
-                    .find(|&m| fix[m] == FREE)
-                    .expect("non-empty free set checked above")
+                DfsFrame::TakeBranch { branch_node } => {
+                    fix[branch_node] = TAKEN;
+                    if self.nodes_emitted >= self.node_budget {
+                        return SubtreeStatus::Incomplete;
+                    }
+                    let owner = self.p.node_owner[branch_node];
+                    if chosen_by_class[owner] != UNCHOSEN {
+                        out.push(CertNode::Infeasible(Row::AtMostOne(owner)));
+                        self.nodes_emitted += 1;
+                        fix[branch_node] = FREE;
+                        continue;
+                    }
+                    if let Some(q) = self.find_broken_cut(fix, branch_node) {
+                        out.push(CertNode::Infeasible(Row::Cut(q)));
+                        self.nodes_emitted += 1;
+                        fix[branch_node] = FREE;
+                        continue;
+                    }
+                    if let Some(cyc) = self.find_closed_cycle(chosen_by_class, branch_node) {
+                        let cid = self.register_cycle(cyc);
+                        out.push(CertNode::Infeasible(Row::Cycle(cid)));
+                        self.nodes_emitted += 1;
+                        fix[branch_node] = FREE;
+                        continue;
+                    }
+
+                    chosen_by_class[owner] = branch_node;
+                    taken_nodes.push(branch_node);
+                    let prev_needed_len = needed.len();
+                    let child_start = self.p.child_indptr[branch_node];
+                    let child_end = self.p.child_indptr[branch_node + 1];
+                    for &ch in &self.p.child_classes[child_start..child_end] {
+                        if !in_needed[ch] {
+                            in_needed[ch] = true;
+                            needed.push((ch, Some(branch_node)));
+                        }
+                    }
+                    stack.push(DfsFrame::UndoTaken {
+                        branch_node,
+                        owner,
+                        prev_needed_len,
+                    });
+                    stack.push(DfsFrame::Enter);
+                }
+                DfsFrame::UndoTaken {
+                    branch_node,
+                    owner,
+                    prev_needed_len,
+                } => {
+                    while needed.len() > prev_needed_len {
+                        let (ch, _) = needed.pop().unwrap();
+                        in_needed[ch] = false;
+                    }
+                    taken_nodes.pop();
+                    chosen_by_class[owner] = UNCHOSEN;
+                    fix[branch_node] = FREE;
+                }
             }
-        };
-
-        let owner = self.p.node_owner[branch_node];
-        out.push(CertNode::Split(branch_node));
-        self.nodes_emitted += 1;
-
-        // Untaken branch (`x_m = 0`).
-        fix[branch_node] = UNTAKEN;
-        if !self.emit_subtree(l, fix, chosen_by_class, taken_nodes, needed, in_needed, out) {
-            fix[branch_node] = FREE;
-            return false;
         }
-
-        // Taken branch (`x_m = 1`).
-        fix[branch_node] = TAKEN;
-        if chosen_by_class[owner] != UNCHOSEN {
-            out.push(CertNode::Infeasible(Row::AtMostOne(owner)));
-            self.nodes_emitted += 1;
-            fix[branch_node] = FREE;
-            return true;
-        }
-        if let Some(q) = self.find_broken_cut(fix, branch_node) {
-            out.push(CertNode::Infeasible(Row::Cut(q)));
-            self.nodes_emitted += 1;
-            fix[branch_node] = FREE;
-            return true;
-        }
-        if let Some(cyc) = self.find_closed_cycle(chosen_by_class, branch_node) {
-            let cid = self.register_cycle(cyc);
-            out.push(CertNode::Infeasible(Row::Cycle(cid)));
-            self.nodes_emitted += 1;
-            fix[branch_node] = FREE;
-            return true;
-        }
-
-        chosen_by_class[owner] = branch_node;
-        taken_nodes.push(branch_node);
-        let prev_needed_len = needed.len();
-        let child_start = self.p.child_indptr[branch_node];
-        let child_end = self.p.child_indptr[branch_node + 1];
-        for &ch in &self.p.child_classes[child_start..child_end] {
-            if !in_needed[ch] {
-                in_needed[ch] = true;
-                needed.push((ch, Some(branch_node)));
-            }
-        }
-        let ok = self.emit_subtree(l, fix, chosen_by_class, taken_nodes, needed, in_needed, out);
-        while needed.len() > prev_needed_len {
-            let (ch, _) = needed.pop().unwrap();
-            in_needed[ch] = false;
-        }
-        taken_nodes.pop();
-        chosen_by_class[owner] = UNCHOSEN;
-        fix[branch_node] = FREE;
-        ok
+        SubtreeStatus::Closed
     }
 
-    fn build(mut self) -> Option<BranchCert> {
+    fn build_outcome(mut self) -> CertOutcome {
         let mut levels = Vec::with_capacity(self.obj.levels.len());
         let num_nodes = self.p.node_owner.len();
         let mut fix = vec![FREE; num_nodes];
@@ -1399,15 +1544,6 @@ impl<'a> CertBuilder<'a> {
         let mut in_needed = vec![false; self.p.num_classes];
 
         for l in 0..self.obj.levels.len() {
-            if self.pins[l].zero {
-                levels.push(vec![CertNode::Bound(LeafBound {
-                    scale: 0,
-                    pieces: vec![0; self.obj.levels[l].pieces.len()],
-                    peaks: Vec::new(),
-                    duals: Vec::new(),
-                })]);
-                continue;
-            }
             needed.clear();
             in_needed.fill(false);
             for &r_cls in &self.p.roots {
@@ -1417,7 +1553,7 @@ impl<'a> CertBuilder<'a> {
                 }
             }
             let mut tree = Vec::new();
-            if !self.emit_subtree(
+            match self.emit_subtree(
                 l,
                 &mut fix,
                 &mut chosen_by_class,
@@ -1426,9 +1562,10 @@ impl<'a> CertBuilder<'a> {
                 &mut in_needed,
                 &mut tree,
             ) {
-                return None;
+                SubtreeStatus::Closed => levels.push(tree),
+                SubtreeStatus::Suboptimal => return CertOutcome::Suboptimal,
+                SubtreeStatus::Incomplete => return CertOutcome::Incomplete,
             }
-            levels.push(tree);
         }
 
         let mut cycle_indptr = Vec::with_capacity(self.cycles.len() + 1);
@@ -1443,8 +1580,11 @@ impl<'a> CertBuilder<'a> {
             cycle_indptr,
             cycle_nodes,
         };
-        check_optimal(self.p, self.obj, self.c, &cert).ok()?;
-        Some(cert)
+        if check_optimal(self.p, self.obj, self.c, &cert).is_ok() {
+            CertOutcome::Certified(cert)
+        } else {
+            CertOutcome::Invalid
+        }
     }
 }
 
@@ -1457,11 +1597,22 @@ fn objective_indices_valid(p: &ChoiceProblem, obj: &Objective) -> bool {
 }
 
 /// Emits and Lean-verifies (`validate::optimal::check_optimal`) a [`BranchCert`] proving that no
-/// rooted feasible choice of `(p, obj)` prices strictly below `c`.
-///
-/// Uses pure-Rust branch-and-bound when `oracle` is `None`, and LP-dual Lagrangian bounds with
-/// cycle separation when `oracle` provides [`MilpOracle::solve_lp`]. Returns `None` if `c` is
-/// infeasible, `obj` has out-of-range columns, `c` is suboptimal, or search exceeds `node_budget`.
+/// rooted feasible choice of `(p, obj)` prices strictly below `c`, preserving the distinction
+/// between a proven suboptimal incumbent and an incomplete search hitting `node_budget`.
+pub fn certify_optimal_choice_outcome(
+    p: &ChoiceProblem,
+    obj: &Objective,
+    c: &Choice,
+    oracle: Option<&dyn MilpOracle>,
+    node_budget: usize,
+) -> CertOutcome {
+    if check_choice(p, c).is_err() || !objective_indices_valid(p, obj) {
+        return CertOutcome::Invalid;
+    }
+    CertBuilder::new(p, obj, c, oracle, node_budget).build_outcome()
+}
+
+/// Convenience wrapper returning `Some(cert)` on [`CertOutcome::Certified`], else `None`.
 pub fn certify_optimal_choice(
     p: &ChoiceProblem,
     obj: &Objective,
@@ -1469,11 +1620,10 @@ pub fn certify_optimal_choice(
     oracle: Option<&dyn MilpOracle>,
     node_budget: usize,
 ) -> Option<BranchCert> {
-    check_choice(p, c).ok()?;
-    if !objective_indices_valid(p, obj) {
-        return None;
+    match certify_optimal_choice_outcome(p, obj, c, oracle, node_budget) {
+        CertOutcome::Certified(cert) => Some(cert),
+        CertOutcome::Suboptimal | CertOutcome::Incomplete | CertOutcome::Invalid => None,
     }
-    CertBuilder::new(p, obj, c, oracle, node_budget).build()
 }
 
 /// Convenience entry point certifying a chosen DAG directly on an [`ExtractGraph`] under its
@@ -1865,5 +2015,181 @@ mod tests {
         )
         .expect("short LP reply must fall back cleanly without panicking");
         assert!(check_optimal(&problem, &objective, &choice, &cert).is_ok());
+
+        // Outcome API distinguishes incomplete proof (`Incomplete`), proven `Suboptimal`,
+        // `Invalid`, and `Certified`.
+        assert_eq!(
+            certify_optimal_choice_outcome(&problem, &bad_piece, &choice, None, 64),
+            CertOutcome::Invalid
+        );
+        assert_eq!(
+            certify_optimal_choice_outcome(&problem, &objective, &choice, None, 1),
+            CertOutcome::Incomplete
+        );
+        let (_, worse_choice) =
+            prune_and_rank_acyclic(&g, 0, &BTreeMap::from([(0, _alt)])).unwrap();
+        assert_eq!(
+            certify_optimal_choice_outcome(&problem, &objective, &worse_choice, None, 64),
+            CertOutcome::Suboptimal
+        );
+        assert!(matches!(
+            certify_optimal_choice_outcome(&problem, &objective, &choice, None, 64),
+            CertOutcome::Certified(_)
+        ));
+    }
+
+    #[test]
+    fn added_only_lex_pin_and_direct_taken_leaf_budget_and_deep_chain_dfs() {
+        // 1. Earlier added-only pin (`pieces = []`, `peak = None`): `A = (1, 2)` is lex-optimal
+        //    against `B = (2, 1)`. Since the proof row language has no `PinAdded` row, level 1
+        //    cannot close `B`, and exact lex comparison must return `Incomplete` (not `Suboptimal`),
+        //    while truly suboptimal `B` still returns `Suboptimal`.
+        let p_lex = ChoiceProblem {
+            num_classes: 1,
+            node_owner: vec![0, 0],
+            child_indptr: vec![0, 0, 0],
+            child_classes: vec![],
+            roots: vec![0],
+            cut_indptr: vec![0],
+            cut_nodes: vec![],
+            sum_width: 2,
+            sums: vec![vec![1.0, 2.0], vec![2.0, 1.0]],
+            max_width: 0,
+            maxes: vec![vec![], vec![]],
+        };
+        let obj_lex = Objective {
+            levels: vec![
+                LevelSpec {
+                    pieces: vec![],
+                    peak: None,
+                    added: Some(0),
+                },
+                LevelSpec {
+                    pieces: vec![],
+                    peak: None,
+                    added: Some(1),
+                },
+            ],
+        };
+        let choice_a = Choice {
+            chosen: vec![Some(0)],
+            rank: vec![0],
+        };
+        let choice_b = Choice {
+            chosen: vec![Some(1)],
+            rank: vec![0],
+        };
+        assert_eq!(
+            certify_optimal_choice_outcome(&p_lex, &obj_lex, &choice_a, None, 64),
+            CertOutcome::Incomplete
+        );
+        assert_eq!(
+            certify_optimal_choice_outcome(&p_lex, &obj_lex, &choice_b, None, 64),
+            CertOutcome::Suboptimal
+        );
+
+        // 2. Direct taken leaves (`Cut`) are charged against `node_budget`: the exact cert needs
+        //    7 nodes (`Split(n0), Split(n1), Root, Bound, Split(n2), Closure, Cut`), so budgets
+        //    `0..7` must return `Incomplete` and budget `7` must emit the verified 7-node cert.
+        let p_cut = ChoiceProblem {
+            num_classes: 2,
+            node_owner: vec![0, 0, 1],
+            child_indptr: vec![0, 1, 1, 1],
+            child_classes: vec![1],
+            roots: vec![0],
+            cut_indptr: vec![0, 2],
+            cut_nodes: vec![0, 2],
+            sum_width: 1,
+            sums: vec![vec![1.0], vec![2.0], vec![0.0]],
+            max_width: 0,
+            maxes: vec![vec![], vec![], vec![]],
+        };
+        let obj_cut = Objective {
+            levels: vec![LevelSpec {
+                pieces: vec![0],
+                peak: None,
+                added: None,
+            }],
+        };
+        let choice_cut = Choice {
+            chosen: vec![Some(1), None],
+            rank: vec![0, 0],
+        };
+        for budget in 0..7 {
+            assert_eq!(
+                certify_optimal_choice_outcome(&p_cut, &obj_cut, &choice_cut, None, budget),
+                CertOutcome::Incomplete,
+                "budget={budget} must stop before exceeding node_budget on direct Cut leaf"
+            );
+        }
+        let cert_cut = match certify_optimal_choice_outcome(&p_cut, &obj_cut, &choice_cut, None, 7) {
+            CertOutcome::Certified(c) => c,
+            other => panic!("budget=7 must certify exact 7-node tree, got {other:?}"),
+        };
+        assert_eq!(cert_cut.levels[0].len(), 7);
+        assert!(check_optimal(&p_cut, &obj_cut, &choice_cut, &cert_cut).is_ok());
+
+        // 3. Deep 800-class chain certifies iteratively via heap DFS without stack recursion.
+        let depth = 800usize;
+        let mut g_deep = ExtractGraph::new(depth, 1);
+        for cls in 0..depth - 1 {
+            g_deep
+                .add_node(
+                    cls,
+                    format!("link_{cls}"),
+                    vec![cls + 1],
+                    MultiLevelCost {
+                        levels: vec![Level::new(vec![0.0], 0.0, 0.0)],
+                    },
+                )
+                .unwrap();
+        }
+        let leaf_best = g_deep
+            .add_node(
+                depth - 1,
+                "leaf_best",
+                vec![],
+                MultiLevelCost {
+                    levels: vec![Level::new(vec![1.0], 0.0, 0.0)],
+                },
+            )
+            .unwrap();
+        let _leaf_alt = g_deep
+            .add_node(
+                depth - 1,
+                "leaf_alt",
+                vec![],
+                MultiLevelCost {
+                    levels: vec![Level::new(vec![2.0], 0.0, 0.0)],
+                },
+            )
+            .unwrap();
+        let mut chosen_map = BTreeMap::new();
+        for cls in 0..depth - 1 {
+            chosen_map.insert(cls, cls);
+        }
+        chosen_map.insert(depth - 1, leaf_best);
+        let cert_deep = certify_extract_graph_choice(&g_deep, 0, &[], &chosen_map, None, 4096)
+            .expect("800-class deep chain must certify iteratively");
+        assert!(cert_deep.levels[0].len() > depth * 2);
+
+        // 4. Zero-cost pin level still charges its Bound leaf against `node_budget`.
+        let mut p_zero = p_lex.clone();
+        p_zero.sums = vec![vec![0.0, 0.0], vec![0.0, 0.0]];
+        let obj_zero = Objective {
+            levels: vec![LevelSpec {
+                pieces: vec![0],
+                peak: None,
+                added: None,
+            }],
+        };
+        assert_eq!(
+            certify_optimal_choice_outcome(&p_zero, &obj_zero, &choice_a, None, 0),
+            CertOutcome::Incomplete
+        );
+        assert!(matches!(
+            certify_optimal_choice_outcome(&p_zero, &obj_zero, &choice_a, None, 1),
+            CertOutcome::Certified(_)
+        ));
     }
 }

@@ -48,14 +48,27 @@ pub struct PackedBitsSpec {
     pub uses_pdl: bool,
 }
 
+/// Staged entry span (`e_max - e_min < 256`) and bank-conflict-free row stride (`260 = 256 + 4 B`).
+const CHOSEN_SPAN: u32 = 256;
+const CHOSEN_STRIDE: u32 = 260;
+
 impl PackedBitsSpec {
     fn keys(self) -> u32 {
         self.words * 32
     }
 
-    /// The keys' entries, then (with documents) their ids, then four bounds of ids a warp.
+    fn bounds_off(self) -> u32 {
+        if self.documents { 2 * BLOCK_KEYS * 4 } else { BLOCK_KEYS * 4 }
+    }
+
+    fn chosen_off(self) -> u32 {
+        let header = self.bounds_off() + (THREADS / 32) * 32;
+        header.next_multiple_of(128)
+    }
+
+    /// The keys' entries, optional ids, warp bounds, and padded `[64, 260]` staged `chosen` tile.
     fn smem_bytes(self) -> u32 {
-        if self.documents { 2 * BLOCK_KEYS * 4 + THREADS / 32 * 16 } else { BLOCK_KEYS * 4 }
+        self.chosen_off() + BITS_QUERIES * CHOSEN_STRIDE
     }
 }
 
@@ -273,6 +286,7 @@ pub fn emit_packed_bits_ptx_with_facts(
         format!("mul.lo.u64 %rd_krow, %rd_krow, {};", u64::from(keys) * 4),
     ]);
     // The CTA's keys' entries (and ids) into shared memory, `THREADS` apart: past the last key, an entry of none's.
+    // Track CTA-wide valid `[e_lo, e_hi]` so contiguous entry spans (`<= 256`) stage `chosen` coalesced in SMEM.
     for nth in 0..BLOCK_KEYS / THREADS {
         let local = nth * THREADS;
         body.extend([
@@ -287,6 +301,13 @@ pub fn emit_packed_bits_ptx_with_facts(
             "shl.b32 %r_ka, %r_k, 2;".into(),
             "add.u32 %r_ka, %r_ka, %r_sm;".into(),
             "st.shared.u32 [%r_ka], %r_e;".into(),
+            "setp.ge.s32 %p_live, %r_e, 0;".into(),
+            format!("setp.lt.s32 %p_t, %r_e, {entries};"),
+            "and.pred %p_live, %p_live, %p_t;".into(),
+            "selp.b32 %r_t, %r_e, 0x7FFFFFFF, %p_live;".into(),
+            if nth == 0 { "mov.u32 %r_elo, %r_t;".into() } else { "min.s32 %r_elo, %r_elo, %r_t;".into() },
+            "selp.b32 %r_t, %r_e, 0x80000000, %p_live;".into(),
+            if nth == 0 { "mov.u32 %r_ehi, %r_t;".into() } else { "max.s32 %r_ehi, %r_ehi, %r_t;".into() },
         ]);
         if spec.documents {
             body.extend([
@@ -312,8 +333,9 @@ pub fn emit_packed_bits_ptx_with_facts(
             "@%p_held ld.global.v2.u32 {%r_rs, %r_re}, [%rd_ptr];".into(),
         ]);
     }
+    let bounds = spec.bounds_off();
+    let ebounds = bounds + (THREADS / 32) * 16;
     if spec.documents {
-        let bounds = BLOCK_KEYS * 8;
         body.extend([
             "mov.u32 %r_qid, 0;".into(),
             "mul.lo.u64 %rd_t, %rd_rq, 4;".into(),
@@ -323,9 +345,11 @@ pub fn emit_packed_bits_ptx_with_facts(
             "selp.b32 %r_qlo, %r_qid, 0x7FFFFFFF, %p_live;".into(),
             "selp.b32 %r_qhi, %r_qid, 0x80000000, %p_live;".into(),
         ]);
-        // The warp's bounds, then the CTA's, from each warp's in shared memory.
         for delta in [16, 8, 4, 2, 1] {
-            for (reg, op) in [("%r_qlo", "min"), ("%r_qhi", "max"), ("%r_klo", "min"), ("%r_khi", "max")] {
+            for (reg, op) in [
+                ("%r_qlo", "min"), ("%r_qhi", "max"), ("%r_klo", "min"), ("%r_khi", "max"),
+                ("%r_elo", "min"), ("%r_ehi", "max"),
+            ] {
                 body.extend([
                     format!("shfl.sync.bfly.b32 %r_t, {reg}, {delta}, 31, 0xffffffff;"),
                     format!("{op}.s32 {reg}, {reg}, %r_t;"),
@@ -336,9 +360,12 @@ pub fn emit_packed_bits_ptx_with_facts(
             "and.b32 %r_t, %r_tid, 31;".into(),
             "setp.eq.u32 %p_lead, %r_t, 0;".into(),
             "shr.u32 %r_t, %r_tid, 5;".into(),
-            "shl.b32 %r_t, %r_t, 4;".into(),
-            "add.u32 %r_t, %r_t, %r_sm;".into(),
-            format!("@%p_lead st.shared.v4.u32 [%r_t+{bounds}], {{%r_qlo, %r_qhi, %r_klo, %r_khi}};"),
+            "shl.b32 %r_b0, %r_t, 4;".into(),
+            "add.u32 %r_b0, %r_b0, %r_sm;".into(),
+            format!("@%p_lead st.shared.v4.u32 [%r_b0+{bounds}], {{%r_qlo, %r_qhi, %r_klo, %r_khi}};"),
+            "shl.b32 %r_b0, %r_t, 3;".into(),
+            "add.u32 %r_b0, %r_b0, %r_sm;".into(),
+            format!("@%p_lead st.shared.v2.u32 [%r_b0+{ebounds}], {{%r_elo, %r_ehi}};"),
             "bar.sync 0;".into(),
         ]);
         for warp in 0..THREADS / 32 {
@@ -347,6 +374,12 @@ pub fn emit_packed_bits_ptx_with_facts(
                 body.extend(["mov.u32 %r_qlo, %r_b0;", "mov.u32 %r_qhi, %r_b1;", "mov.u32 %r_klo, %r_b2;", "mov.u32 %r_khi, %r_b3;"].map(String::from));
             } else {
                 body.extend(["min.s32 %r_qlo, %r_qlo, %r_b0;", "max.s32 %r_qhi, %r_qhi, %r_b1;", "min.s32 %r_klo, %r_klo, %r_b2;", "max.s32 %r_khi, %r_khi, %r_b3;"].map(String::from));
+            }
+            body.push(format!("ld.shared.v2.u32 {{%r_b0, %r_b1}}, [%r_sm+{}];", ebounds + warp * 8));
+            if warp == 0 {
+                body.extend(["mov.u32 %r_elo, %r_b0;", "mov.u32 %r_ehi, %r_b1;"].map(String::from));
+            } else {
+                body.extend(["min.s32 %r_elo, %r_elo, %r_b0;", "max.s32 %r_ehi, %r_ehi, %r_b1;"].map(String::from));
             }
         }
         // Some live query, some live key, and their bounds meet.
@@ -361,8 +394,71 @@ pub fn emit_packed_bits_ptx_with_facts(
             "@!%p_meet bra L_ZERO;".into(),
         ]);
     } else {
-        body.push("bar.sync 0;".into());
+        for delta in [16, 8, 4, 2, 1] {
+            for (reg, op) in [("%r_elo", "min"), ("%r_ehi", "max")] {
+                body.extend([
+                    format!("shfl.sync.bfly.b32 %r_t, {reg}, {delta}, 31, 0xffffffff;"),
+                    format!("{op}.s32 {reg}, {reg}, %r_t;"),
+                ]);
+            }
+        }
+        body.extend([
+            "and.b32 %r_t, %r_tid, 31;".into(),
+            "setp.eq.u32 %p_lead, %r_t, 0;".into(),
+            "shr.u32 %r_t, %r_tid, 5;".into(),
+            "shl.b32 %r_b0, %r_t, 3;".into(),
+            "add.u32 %r_b0, %r_b0, %r_sm;".into(),
+            format!("@%p_lead st.shared.v2.u32 [%r_b0+{ebounds}], {{%r_elo, %r_ehi}};"),
+            "bar.sync 0;".into(),
+        ]);
+        for warp in 0..THREADS / 32 {
+            body.push(format!("ld.shared.v2.u32 {{%r_b0, %r_b1}}, [%r_sm+{}];", ebounds + warp * 8));
+            if warp == 0 {
+                body.extend(["mov.u32 %r_elo, %r_b0;", "mov.u32 %r_ehi, %r_b1;"].map(String::from));
+            } else {
+                body.extend(["min.s32 %r_elo, %r_elo, %r_b0;", "max.s32 %r_ehi, %r_ehi, %r_b1;"].map(String::from));
+            }
+        }
     }
+    // Stage `chosen[q_tile..+64, e_lo..=e_hi]` coalesced into padded SMEM when valid entries span `<= 256` bytes.
+    let chosen_off = spec.chosen_off();
+    body.extend([
+        format!("add.u32 %r_cs, %r_sm, {chosen_off};"),
+        "setp.le.s32 %p_span, %r_elo, %r_ehi;".into(),
+        "sub.u32 %r_espan, %r_ehi, %r_elo;".into(),
+        format!("setp.lt.u32 %p_t, %r_espan, {CHOSEN_SPAN};"),
+        "and.pred %p_span, %p_span, %p_t;".into(),
+        "add.u32 %r_espan, %r_espan, 1;".into(),
+        "@!%p_span bra L_NO_STAGE;".into(),
+        // Each of the 4 warps cooperatively loads 16 query rows, 32 contiguous entry bytes per warp step.
+        "shr.u32 %r_sq, %r_tid, 5;".into(),
+        "and.b32 %r_slane, %r_tid, 31;".into(),
+        format!("mul.lo.u32 %r_qbase, %r_tile, {BITS_QUERIES};"),
+        format!("mul.wide.u32 %rd_rowq, %r_row, {queries};"),
+        "L_STG_Q:".into(),
+        format!("setp.ge.u32 %p_t, %r_sq, {BITS_QUERIES}; @%p_t bra L_STG_DONE;"),
+        "add.u32 %r_gq, %r_qbase, %r_sq;".into(),
+        format!("setp.ge.u32 %p_t, %r_gq, {queries}; @%p_t bra L_STG_DONE;"),
+        "cvt.u64.u32 %rd_t, %r_gq; add.u64 %rd_t, %rd_rowq, %rd_t;".into(),
+        format!("mul.lo.u64 %rd_t, %rd_t, {entries}; add.u64 %rd_qsel, %rd_chosen, %rd_t;"),
+        "cvt.u64.u32 %rd_t, %r_elo; add.u64 %rd_qsel, %rd_qsel, %rd_t;".into(),
+        format!("mad.lo.u32 %r_qs, %r_sq, {CHOSEN_STRIDE}, %r_cs;"),
+        "mov.u32 %r_se, %r_slane;".into(),
+        "L_STG_E:".into(),
+        "setp.ge.u32 %p_t, %r_se, %r_espan; @%p_t bra L_STG_QN;".into(),
+        "cvt.u64.u32 %rd_t, %r_se; add.u64 %rd_ptr, %rd_qsel, %rd_t;".into(),
+        "ld.global.u8 %r_c, [%rd_ptr];".into(),
+        "add.u32 %r_ca, %r_qs, %r_se;".into(),
+        "st.shared.u8 [%r_ca], %r_c;".into(),
+        "add.u32 %r_se, %r_se, 32; bra L_STG_E;".into(),
+        "L_STG_QN:".into(),
+        format!("add.u32 %r_sq, %r_sq, {}; bra L_STG_Q;", THREADS / 32),
+        "L_STG_DONE:".into(),
+        "bar.sync 0;".into(),
+        "L_NO_STAGE:".into(),
+        format!("mad.lo.u32 %r_qsm, %r_ql, {CHOSEN_STRIDE}, %r_cs;"),
+        "mov.u32 %r_pe, 0xFFFFFFFF; mov.u32 %r_pc, 0;".into(),
+    ]);
     for nth in 0..THREAD_WORDS {
         let label = format!("L_BIT{nth}");
         body.extend([
@@ -390,9 +486,21 @@ pub fn emit_packed_bits_ptx_with_facts(
         }
         body.extend([
             "mov.u32 %r_c, 0;".into(),
+            format!("@!%p_named bra {label}_DONE;"),
+            format!("@!%p_span bra {label}_GLB;"),
+            "sub.u32 %r_t, %r_e, %r_elo;".into(),
+            "add.u32 %r_ca, %r_qsm, %r_t;".into(),
+            "ld.shared.u8 %r_c, [%r_ca];".into(),
+            format!("bra {label}_DONE;"),
+            format!("{label}_GLB:"),
+            "setp.eq.u32 %p_t, %r_e, %r_pe;".into(),
+            "mov.u32 %r_c, %r_pc;".into(),
+            format!("@%p_t bra {label}_DONE;"),
             "cvt.u64.u32 %rd_t, %r_e;".into(),
             "add.u64 %rd_ptr, %rd_sel, %rd_t;".into(),
-            "@%p_named ld.global.u8 %r_c, [%rd_ptr];".into(),
+            "ld.global.u8 %r_c, [%rd_ptr];".into(),
+            "mov.u32 %r_pe, %r_e; mov.u32 %r_pc, %r_c;".into(),
+            format!("{label}_DONE:"),
             "setp.ne.u32 %p_seen, %r_c, 0;".into(),
         ]);
         if spec.own {
@@ -427,12 +535,14 @@ pub fn emit_packed_bits_ptx_with_facts(
     }
     body.push("ret;".into());
     let reg_decls = packing_registers((
-        &["%p_k", "%p_live", "%p_lead", "%p_meet", "%p_named", "%p_same", "%p_seen", "%p_run"],
+        &["%p_k", "%p_live", "%p_lead", "%p_meet", "%p_named", "%p_same", "%p_seen", "%p_run", "%p_span"],
         &[
-            "%r_k", "%r_kg", "%r_e", "%r_ka", "%r_kid", "%r_klo", "%r_khi", "%r_qid", "%r_qlo", "%r_qhi", "%r_t", "%r_b0",
-            "%r_b1", "%r_b2", "%r_b3", "%r_rs", "%r_re", "%r_acc", "%r_bit", "%r_kl", "%r_c", "%r_sm",
+            "%r_k", "%r_kg", "%r_e", "%r_ka", "%r_kid", "%r_klo", "%r_khi", "%r_qid", "%r_qlo", "%r_qhi",
+            "%r_elo", "%r_ehi", "%r_espan", "%r_cs", "%r_sq", "%r_slane", "%r_qbase", "%r_gq", "%r_qs",
+            "%r_se", "%r_ca", "%r_qsm", "%r_pe", "%r_pc", "%r_t", "%r_b0", "%r_b1", "%r_b2", "%r_b3",
+            "%r_rs", "%r_re", "%r_acc", "%r_bit", "%r_kl", "%r_c", "%r_sm",
         ],
-        &["%rd_chosen", "%rd_entry", "%rd_own", "%rd_qid", "%rd_kid", "%rd_sel", "%rd_krow", "%rd_smem"],
+        &["%rd_chosen", "%rd_entry", "%rd_own", "%rd_qid", "%rd_kid", "%rd_sel", "%rd_krow", "%rd_smem", "%rd_rowq", "%rd_qsel"],
     ));
     let kernel = PtxKernel {
         name: planned.kernel_name.clone(),

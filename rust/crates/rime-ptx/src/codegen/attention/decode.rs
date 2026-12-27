@@ -514,6 +514,7 @@ fn emit_decode_common_prologue(
     req: AttentionPlanRequest,
     plan: AttentionLaunchPlan,
     has_spans: bool,
+    exact_softcap: bool,
 ) {
     let is_paged = plan.page_size > 0;
     let h_kv = req.num_kv_heads;
@@ -568,7 +569,7 @@ fn emit_decode_common_prologue(
     body.push("setp.ge.u32 %p_oob, %r_qi, %r_Sq;".into());
     body.push("@%p_oob bra L_EXIT;".into());
     if req.softcap {
-        emit_softcap_prologue_f32(body, "%f_scale", "%f_cap", req.accurate);
+        emit_softcap_prologue_f32(body, "%f_scale", "%f_cap", exact_softcap);
     }
 
     // Clamp `kv_len = kv_lens[b]` to what the cache can hold: no negative S32, and at most `kv_stride`
@@ -713,6 +714,7 @@ fn build_vec_gqa_decode_kernel(
     let gqa = plan.gqa_ratio;
     let g_blk = plan.gqa_group_tile; // 1..=16
     let splits = plan.kv_splits;
+    let exact_softcap = req.accurate || spec.io_dtype == ReductionIoDType::F32;
     let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     let vec_k = (dqk * elem_bytes).is_multiple_of(16);
     let vec_v = (dv * elem_bytes).is_multiple_of(16);
@@ -737,7 +739,7 @@ fn build_vec_gqa_decode_kernel(
     body.push(
         "// Stage 4 KV-once LDG.E.128 GQA-packed FlashDecoding (contiguous & paged KV)".into(),
     );
-    emit_decode_common_prologue(&mut body, req, plan, spec.has_spans);
+    emit_decode_common_prologue(&mut body, req, plan, spec.has_spans, exact_softcap);
 
     body.push("mov.u64 %rd_smem, smem_dec;".into());
     body.push("cvt.u32.u64 %r_smem_base, %rd_smem;".into());
@@ -939,7 +941,7 @@ fn build_vec_gqa_decode_kernel(
                 stride /= 2;
             }
             if req.softcap {
-                emit_softcap_tanh_f32(&mut body, "%f_score", None, req.accurate);
+                emit_softcap_tanh_f32(&mut body, "%f_score", None, exact_softcap);
             } else {
                 body.push("mul.f32 %f_score, %f_score, %f_scale;".into());
             }
@@ -1155,7 +1157,7 @@ fn build_vec_gqa_decode_kernel(
             &format!("dec_d{g}"),
         );
         if req.softcap {
-            emit_softcap_tanh_f32(&mut body, "%f_score", None, req.accurate);
+            emit_softcap_tanh_f32(&mut body, "%f_score", None, exact_softcap);
         } else {
             body.push("mul.f32 %f_score, %f_score, %f_scale;".into());
         }
