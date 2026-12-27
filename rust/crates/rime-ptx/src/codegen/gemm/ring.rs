@@ -829,12 +829,15 @@ pub(crate) fn emit_coalesced_row_stores(
         body.push(format!("@!%p_row_ok bra L_V4D_{tag};"));
         body.push(format!("setp.lt.u32 %p_col_ok, {col_base_reg}, {ldo_reg};"));
         body.push(format!("@!%p_col_ok bra L_V4D_{tag};"));
+        emit_ptr_and_align(body, &format!("L_V4U_{tag}"));
         body.push(format!("sub.u32 %r_tmp, {ldo_reg}, {col_base_reg};"));
         body.push(format!("setp.ge.u32 %p_col_ok, %r_tmp, {n};"));
         body.push(format!("@!%p_col_ok bra L_V4P_{tag};"));
-        // Compute `ptr_reg` AFTER refining `col_base_reg <= ldo - n` so the affine scratch-coverage
-        // verifier proves every `v4` reduction/store stays strictly within `[0, M * ldo * elem_bytes)`.
-        emit_ptr_and_align(body, &format!("L_V4U_{tag}"));
+        // Recompute `ptr_reg` AFTER refining `col_base_reg <= ldo - n` for split-K reductions so the
+        // affine concrete scratch-coverage verifier proves every `v4` reduction within `[0, M*ldo*4)`.
+        if dense_split_k {
+            emit_ptr_and_align(body, &format!("L_V4U_{tag}"));
+        }
         for v in 0..n_vec {
             emit_vec_group(body, v);
         }
@@ -847,7 +850,11 @@ pub(crate) fn emit_coalesced_row_stores(
             let end_col = (v + 1) * elems_per_vec;
             body.push(format!("setp.ge.u32 %p_col_ok, %r_tmp, {end_col};"));
             body.push(format!("@!%p_col_ok bra L_V4PT_{tag}_{v};"));
-            emit_ptr_and_align(body, &format!("L_V4PT_{tag}_{v}"));
+            // Alignment already verified before `L_V4P`; never branch into the scalar tail `L_V4PT`
+            // on a path where `end_col` elements fit (keeps `coalesced-stores` certified).
+            if dense_split_k {
+                emit_ptr_and_align(body, &format!("L_V4D_{tag}"));
+            }
             emit_vec_group(body, v);
             body.push(format!("bra L_V4PN_{tag}_{v};"));
             body.push(format!("L_V4PT_{tag}_{v}:"));
