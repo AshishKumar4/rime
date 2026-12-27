@@ -5524,11 +5524,14 @@ mod tests {
                 // `has_live` zeros source inputs BEFORE running the prologue (matching Dew
                 // `composites/rows.py:831-850`), so `x + 1` on past-`live` row 1 quantizes `1.0`
                 // and writes `1.0` to `kept`.
-                let mut add1_b = HookBuilder::new(1, &[Axis::Rows, Axis::Cols]);
-                let x_in = add1_b.lane(0);
-                let one = add1_b.const_f32(1.0);
-                let sum = add1_b.binary(HookBinary::Add, x_in, one);
-                let add1_pro = add1_b.finish(&[(sum, HookDtype::F32)]).unwrap();
+                let add1_pro = {
+                    let mut b = Builder::new(1);
+                    let x_in = b.lane(0).unwrap();
+                    let one = b.constant(1.0).unwrap();
+                    let sum = b.binary(Binary::Add, x_in, one).unwrap();
+                    b.output(sum, HookDtype::F32).unwrap();
+                    b.finish().unwrap()
+                };
                 let k_live_pro = emit_block_quantize_ptx_with_options(
                     BlockQuantizeSpec {
                         format: BlockQuantFormat::NvFp4,
