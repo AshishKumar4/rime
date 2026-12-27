@@ -100,7 +100,7 @@ def extracted : List Name :=
 def externalModels : List Name :=
   [`RimeFacts.FunsExternal, `RimeFacts.TypesExternal, `RimeCanon.FunsExternal,
     `RimeCanon.TypesExternal, `RimeSchedule.FunsExternal, `RimePtx.FunsExternal,
-    `RimeXla.FunsExternal, `RimeCute.FunsExternal, `RimeCute.TypesExternal, `Rime.Models.Std]
+    `RimeXla.FunsExternal, `RimeCute.FunsExternal, `Rime.Models.Std]
 
 /-- Lean's own axioms: the only ones a guarantee may rest on. -/
 def leanAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
@@ -574,6 +574,10 @@ def guarantees : List Guarantee := [
   { entry := `rime_cute.swizzle.Swizzle.apply_u64,
     proof := `Rime.Ptx.swizzle_addresses
     domain := "every hardware matrix swizzle and 64-bit address agrees with NV TMA and is its own inverse"
+    runs := [`rime_cute.swizzle.SwizzleMode.swizzle] },
+  { entry := `rime_cute.swizzle.Swizzle.apply_u64,
+    proof := `Rime.Ptx.swizzle_banks
+    domain := "each eight-row tile of 16-byte atoms in one column reaches distinct four-byte banks"
     runs := [`rime_cute.swizzle.SwizzleMode.swizzle] },
   { entry := `rime_cute.swizzle.encode_smem_matrix_desc,
     proof := `Rime.Ptx.encode_smem_matrix_desc_spec

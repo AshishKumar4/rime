@@ -91,6 +91,87 @@ theorem swizzle_addresses (mode : _root_.rime_cute.swizzle.SwizzleMode) (x : Std
   · simpa [nvSwizzle, NV.Async.Swizzle.apply, Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow,
       Rime.Schedule.tmaSwizzleXor] using inv 7 (by decide)
 
+/-- Column bits selecting a 16-byte atom within one matrix row. -/
+def columnBits : _root_.rime_cute.swizzle.SwizzleMode → ℕ
+  | .None => 0
+  | .B32 => 1
+  | .B64 => 2
+  | .B128 => 3
+
+private theorem field_bit {x y lo width i : ℕ}
+    (h : x / 2 ^ lo % 2 ^ width = y / 2 ^ lo % 2 ^ width)
+    (low : lo ≤ i) (high : i < lo + width) : x.testBit i = y.testBit i := by
+  rw [← Nat.and_two_pow_sub_one_eq_mod, ← Nat.and_two_pow_sub_one_eq_mod] at h
+  have bit := congrArg (fun z : ℕ => z.testBit (i - lo)) h
+  have keep : i - lo < width := by omega
+  simpa only [Nat.testBit_and, Nat.testBit_two_pow_sub_one, keep, decide_true, Bool.and_true,
+    Nat.testBit_div_two_pow, Nat.sub_add_cancel low] using bit
+
+private theorem physical_bit (mode : _root_.rime_cute.swizzle.SwizzleMode) (x i : ℕ) :
+    ((nvSwizzle mode).apply x).testBit i =
+      if 4 ≤ i ∧ i < 4 + columnBits mode then Bool.xor (x.testBit i) (x.testBit (i + 3)) else x.testBit i := by
+  have addr : (nvSwizzle mode).apply x =
+      x ^^^ (((x / 2 ^ 7) &&& (2 ^ columnBits mode - 1)) <<< 4) := by
+    cases mode <;> simp [nvSwizzle, NV.Async.Swizzle.apply, columnBits, Nat.shiftRight_eq_div_pow]
+  rw [addr, Nat.testBit_xor, Nat.testBit_shiftLeft, Nat.testBit_and,
+    Nat.testBit_two_pow_sub_one, Nat.testBit_div_two_pow]
+  by_cases low : 4 ≤ i
+  · have hi : i - 4 + 7 = i + 3 := by omega
+    have active : i - 4 < columnBits mode ↔ i < 4 + columnBits mode := by omega
+    by_cases high : i < 4 + columnBits mode <;> simp [low, hi, active, high]
+  · simp [low]
+
+/-- A warp phase transfers eight 16-byte atoms from the same column
+in an aligned eight-row tile. Each of their 32 words reaches a different
+four-byte bank. Bits 2 through 6 select the bank in NV's memory model.
+The two low bits here only require matching byte positions within words. -/
+theorem swizzle_banks (mode : _root_.rime_cute.swizzle.SwizzleMode) (a b : Std.U64)
+    (tile : a.val / 2 ^ (7 + columnBits mode) = b.val / 2 ^ (7 + columnBits mode))
+    (col : a.val / 16 % 2 ^ columnBits mode = b.val / 16 % 2 ^ columnBits mode)
+    (byte : a.val % 4 = b.val % 4) :
+    (do let sw ← _root_.rime_cute.swizzle.SwizzleMode.swizzle mode
+        let x ← _root_.rime_cute.swizzle.Swizzle.apply_u64 sw a
+        let y ← _root_.rime_cute.swizzle.Swizzle.apply_u64 sw b
+        ok (x, y)) ⦃ p => p.1.val / 4 % 32 = p.2.val / 4 % 32 → a = b ⦄ := by
+  have x := swizzle_addresses mode a
+  have y := swizzle_addresses mode b
+  cases hs : _root_.rime_cute.swizzle.SwizzleMode.swizzle mode with
+  | ok sw =>
+    simp only [hs, bind_ok] at x y ⊢
+    apply WP.spec_bind x
+    intro left hl
+    apply WP.spec_bind y
+    intro right hr
+    simp only [WP.spec_ok, hl.1, hr.1]
+    intro bank
+    have width : columnBits mode ≤ 3 := by cases mode <;> decide
+    have same (i : ℕ) (low : 2 ≤ i) (high : i < 7) :=
+      field_bit (lo := 2) (width := 5) (i := i) bank low high
+    have column (i : ℕ) (low : 4 ≤ i) (high : i < 4 + columnBits mode) :=
+      field_bit (lo := 4) (width := columnBits mode) (i := i) col low high
+    apply UScalar.eq_of_val_eq
+    apply Nat.eq_of_testBit_eq
+    intro i
+    by_cases small : i < 2
+    · apply field_bit (lo := 0) (width := 2) _ (by omega) small
+      simpa using byte
+    by_cases line : i < 7
+    · have h := same i (by omega) line
+      rw [physical_bit, physical_bit] at h
+      by_cases within : 4 ≤ i ∧ i < 4 + columnBits mode
+      · exact column i within.1 within.2
+      · simpa only [within, ↓reduceIte] using h
+    by_cases outer : 7 + columnBits mode ≤ i
+    · have h := congrArg (fun z : ℕ => z.testBit (i - (7 + columnBits mode))) tile
+      simpa only [Nat.testBit_div_two_pow, Nat.sub_add_cancel outer] using h
+    have lo : 4 ≤ i - 3 := by omega
+    have hi : i - 3 < 4 + columnBits mode := by omega
+    have h := same (i - 3) (by omega) (by omega)
+    rw [physical_bit, physical_bit, if_pos ⟨lo, hi⟩, if_pos ⟨lo, hi⟩, column _ lo hi,
+      Nat.sub_add_cancel (by omega : 3 ≤ i)] at h
+    cases e : b.val.testBit (i - 3) <;> simpa [e] using h
+  | _ => cases mode <;> simp [_root_.rime_cute.swizzle.SwizzleMode.swizzle] at hs
+
 /-- The fields a descriptor of these arguments holds: each offset in the 16-byte units it keeps, 14 bits of them. -/
 def descOf (start lbo sbo : Std.U32) (base : Std.U8) (swz : _root_.rime_cute.swizzle.SwizzleMode) : NV.Async.Wgmma.Desc :=
   { start := start.val / 16 % 2 ^ 14 * 16, lbo := lbo.val / 16 % 2 ^ 14 * 16, sbo := sbo.val / 16 % 2 ^ 14 * 16,
@@ -634,7 +715,19 @@ theorem decode_smem_matrix_desc_spec (d : Std.U64) :
       rw [UScalar.val_and]
       exact (Nat.and_two_pow_sub_one_eq_mod code.val 2).trans (Nat.mod_eq_of_lt hc4)
     simp only [_root_.rime_cute.swizzle.SwizzleMode.from_desc_code, lift, bind_ok, mask]
-    rcases codes with rfl | rfl | rfl | rfl <;> simp only [WP.spec_ok] <;> rfl
+    rcases codes with rfl | rfl | rfl | rfl
+    · change (ok _root_.rime_cute.swizzle.SwizzleMode.None) ⦃ sw => nvSwizzle sw = nvOfCode 0 ⦄
+      rw [WP.spec_ok]
+      rfl
+    · change (ok _root_.rime_cute.swizzle.SwizzleMode.B128) ⦃ sw => nvSwizzle sw = nvOfCode 1 ⦄
+      rw [WP.spec_ok]
+      rfl
+    · change (ok _root_.rime_cute.swizzle.SwizzleMode.B64) ⦃ sw => nvSwizzle sw = nvOfCode 2 ⦄
+      rw [WP.spec_ok]
+      rfl
+    · change (ok _root_.rime_cute.swizzle.SwizzleMode.B32) ⦃ sw => nvSwizzle sw = nvOfCode 3 ⦄
+      rw [WP.spec_ok]
+      rfl
   apply WP.spec_bind hsw
   intro sw hswv
   step as ⟨i1, hi1⟩
