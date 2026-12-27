@@ -4,12 +4,9 @@
 
 use super::{Attr, AttrId, Builder, Class, Element, Error, Maker, Node, Op, OpId, Shape, Type, Value, invalid};
 use crate::composed::dot::{Arithmetic, Block, Operand, Rounded, Scaling, Sparse};
+use crate::read::field;
 
 type Fields<'a> = &'a [(String, AttrId)];
-
-fn field(fields: Fields<'_>, name: &str) -> Option<AttrId> {
-    fields.iter().find(|(key, _)| key == name).map(|(_, value)| *value)
-}
 
 /// A reference in either configuration consumes exactly one additional
 /// operand position. Two positions can name the same SSA value.

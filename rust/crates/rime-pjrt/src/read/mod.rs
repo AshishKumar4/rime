@@ -45,6 +45,11 @@ pub(crate) type ValueId = usize;
 pub(crate) type OpId = usize;
 pub(crate) type BlockId = usize;
 
+/// Named attributes on an operation, a dictionary or a tensor.
+pub(crate) fn field(fields: &[(String, AttrId)], name: &str) -> Option<AttrId> {
+    fields.iter().find(|(key, _)| key == name).map(|(_, id)| *id)
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Module {
     pub(crate) types: Vec<Type>,

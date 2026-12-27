@@ -11,7 +11,7 @@ use rime_cute::{AxisProjection, FlatLayout, Mode};
 
 use crate::Error;
 use crate::program::Shape;
-use crate::read::{Attr, AttrId, Module};
+use crate::read::{Attr, AttrId, Module, field};
 
 /// The meshes a program names, and how many devices run it.
 #[derive(Clone, Debug, Default)]
@@ -257,10 +257,6 @@ pub(crate) fn moved(axes: &[Axis], (from, to): (&[u32], &[u32]), devices: u32) -
 
 pub(crate) fn device(order: &[u32], number: u64) -> u32 {
     order.get(number as usize).copied().unwrap_or(number as u32)
-}
-
-fn field(fields: &[(String, AttrId)], wanted: &str) -> Option<AttrId> {
-    fields.iter().find(|(name, _)| name == wanted).map(|(_, attr)| *attr)
 }
 
 impl Mesh {

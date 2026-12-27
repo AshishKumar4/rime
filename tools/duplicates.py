@@ -20,10 +20,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import re
 import subprocess
-import io
-import tarfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -331,13 +330,25 @@ def _collect_git_rs_files(root: Path, ref: str, rel_paths: list[str]) -> dict[st
         ["git", "-C", str(root), "merge-base", ref, "HEAD"],
         text=True,
     ).strip()
-    tree = subprocess.check_output(["git", "-C", str(root), "archive", merge_base, "--", *rel_paths])
-    with tarfile.open(fileobj=io.BytesIO(tree)) as archive:
-        return {
-            entry.name: archive.extractfile(entry).read().decode("utf-8")
-            for entry in archive
-            if entry.isfile() and entry.name.endswith(".rs") and "target" not in Path(entry.name).parts
-        }
+    # ls-tree permits paths introduced after the merge base. Read
+    # all matched blobs in one process, including paths with spaces.
+    tree = subprocess.check_output([
+        "git", "-C", str(root), "ls-tree", "-rz", "--format=%(objectname) %(path)", merge_base, "--", *rel_paths,
+    ])
+    entries = [line.split(b" ", 1) for line in tree.split(b"\0") if line.endswith(b".rs")]
+    data = io.BytesIO(subprocess.check_output(
+        ["git", "-C", str(root), "cat-file", "--batch"],
+        input=b"".join(oid + b"\n" for oid, _ in entries),
+    ))
+    files = {}
+    for _, path in entries:
+        size = int(data.readline().split()[2])
+        content = data.read(size)
+        data.read(1)  # newline separating blobs
+        name = path.decode("utf-8")
+        if "target" not in Path(name).parts:
+            files[name] = content.decode("utf-8")
+    return files
 
 
 def main(argv: list[str] | None = None) -> int:

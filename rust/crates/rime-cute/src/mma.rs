@@ -118,12 +118,11 @@ impl MmaAtom {
         }
     }
 
-    /// TMEM accumulator columns required per CTA for one FP32 accumulator tile of this atom
-    /// (`0` for register-accumulated `mma.sync` and `wgmma`; `n` for 1-CTA `tcgen05`, `n` for
-    /// 2-CTA `tcgen05` where M is split across the two peer CTAs).
-    #[inline]
+    /// Per-CTA footprint of one D tile. A two-CTA M128
+    /// instruction places the second N half in lanes 64..128.
     pub const fn tmem_accum_columns(self) -> u32 {
         match self.kind {
+            MmaAtomKind::Tcgen05 { cta_group: 2, .. } if self.m == 128 => self.n / 2,
             MmaAtomKind::Tcgen05 { .. } => self.n,
             MmaAtomKind::MmaSync | MmaAtomKind::Wgmma => 0,
         }
@@ -190,15 +189,25 @@ impl TiledMma {
         g.checked_mul(self.atom.threads())
     }
 
-    /// Total TMEM columns required per CTA across `accum_buffers` double-buffered accumulators.
+    /// Per-CTA TMEM columns for simultaneous FP32 accumulators.
+    /// M64 destinations can pair at lane bases 0 and 16. All other
+    /// destinations occupy the full lane set. Parallel K groups
+    /// hold distinct partial sums, serial K steps update the same D.
     pub const fn tmem_columns(self, accum_buffers: u32) -> Option<u32> {
-        let Some(one_tile) = self.atom.tmem_accum_columns().checked_mul(self.val_reps[1]) else {
+        let mut columns = self.atom.tmem_accum_columns();
+        if columns == 0 { return Some(0); }
+        let Some(rows) = self.atom_grid[0].checked_mul(self.val_reps[0]) else {
             return None;
         };
-        let Some(one_tile) = one_tile.checked_mul(self.atom_grid[1]) else {
-            return None;
-        };
-        one_tile.checked_mul(accum_buffers)
+        let bands = if self.atom.m == 64 { rows.div_ceil(2) } else { rows };
+        let factors = [bands, self.atom_grid[1], self.val_reps[1], self.atom_grid[2], accum_buffers];
+        let mut i = 0;
+        while i < factors.len() {
+            let Some(product) = columns.checked_mul(factors[i]) else { return None; };
+            columns = product;
+            i += 1;
+        }
+        Some(columns)
     }
 
     /// Canonical row-major `(tile_m, tile_n)` accumulator output [`Layout`].
@@ -247,5 +256,13 @@ mod tests {
         assert_eq!(blackwell.atom.cta_group(), 2);
         assert_eq!(blackwell.tmem_columns(2), Some(512));
         assert_eq!(blackwell.accum_layout().unwrap().size().unwrap(), 256 * 256);
+
+        // Four FP32 panels: two row replicas, each with two partial
+        // sums. Repeating the instruction eight times does not add D.
+        for (m, group, bands) in [(128, 1, 2), (64, 1, 1), (128, 2, 1), (256, 2, 2)] {
+            let atom = MmaAtom::tcgen05(MmaOperandType::Bf16, group, m, 64, 16, false);
+            let tile = TiledMma::new(atom, [1, 1, 2], [2, 1, 8]).unwrap();
+            assert_eq!(tile.tmem_columns(1), Some(2 * bands * 64));
+        }
     }
 }
