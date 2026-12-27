@@ -2906,37 +2906,19 @@ private theorem carry_register_bytes_spec (facts : codegen.legalize.NvidiaTarget
       r.val = carryRegisterBytes facts decay (lay.dh_16_off.val - lay.dh_f32_off.val) ⦄ := by
   unfold codegen.recurrence.plan.carry_register_bytes carryRegisterBytes
   step as ⟨b, hb⟩
-  have arithmetic (owners fixed : Std.U32)
-      (ho : owners.val = 64 ∨ owners.val = 128) (hf : fixed.val ≤ 128) :
-      (do
-        let i ← 2#u32 * owners
-        let j ← b / i
-        let registers ← fixed + j
-        if registers ≤ facts.thread_registers then
-          let limit ← facts.block_registers / 128#u32
-          if registers ≤ limit then ok b else ok 0#u32
-        else ok 0#u32) ⦃ r =>
-          let count := fixed.val + b.val / (2 * owners.val)
-          r.val = if count ≤ facts.thread_registers.val ∧ count ≤ facts.block_registers.val / 128
-            then b.val else 0 ⦄ := by
-    rcases ho with ho | ho
-    all_goals
-      step as ⟨i, hi⟩
-      rw [ho] at hi
-      step as ⟨j, hj⟩
-      rw [hi] at hj
-      step as ⟨regs, hr⟩
-      rw [hj] at hr
-      split
-      · step
-        split <;> simp only [WP.spec_ok, ho] <;> split <;> scalar_tac
-      · simp only [WP.spec_ok, ho]
-        split <;> scalar_tac
-  rw [← hb]
-  have tensor := arithmetic 64#u32 120#u32 (by decide) (by decide)
-  have warp := arithmetic 128#u32 128#u32 (by decide) (by decide)
-  have group := arithmetic 128#u32 120#u32 (by decide) (by decide)
-  cases facts.family <;> cases decay <;> first | exact tensor | exact warp | exact group
+  cases facts.family <;> cases decay <;>
+    simp only [bind_ok, Std.uncurry_apply_pair, ↓reduceIte, reduceCtorEq, Nat.reduceMul]
+  all_goals
+    step as ⟨i, hi⟩
+    step as ⟨j, hj⟩
+    rw [hi, hb] at hj
+    step as ⟨regs, hr⟩
+    rw [hj] at hr
+    split
+    · step
+      split <;> simp only [WP.spec_ok] <;> split <;> scalar_tac
+    · simp only [WP.spec_ok]
+      split <;> scalar_tac
 
 @[step]
 private theorem resident_backward_tiles_spec
