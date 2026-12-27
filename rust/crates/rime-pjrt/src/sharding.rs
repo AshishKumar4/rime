@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rime_algebra::sharding::DeviceMesh;
+use rime_cute::{AxisProjection, FlatLayout, Mode};
 
 use crate::Error;
 use crate::program::Shape;
@@ -231,7 +232,15 @@ impl Meshes {
             mesh.axis(name, part)
         };
         let along: Vec<Axis> = axes.iter().map(axis).collect::<Result<_, _>>()?;
-        Ok(groups(&along, &mesh.devices, self.devices))
+        // Refine the mesh along the sub-axis boundaries before projecting.
+        let Some(mut grid) = Grid::new(self.devices, std::iter::empty(), along.iter().copied()) else {
+            return unfit("mesh group");
+        };
+        grid.order = mesh.devices;
+        let selected: Vec<_> = along.iter().flat_map(|&axis| grid.along(axis)).collect();
+        let mut seen = BTreeSet::new();
+        if !selected.iter().all(|&axis| seen.insert(axis)) { return unfit("repeated group axis"); }
+        Ok(grid.groups(&selected))
     }
 }
 
@@ -270,19 +279,6 @@ pub(crate) fn moved(axes: &[Axis], (from, to): (&[u32], &[u32]), devices: u32) -
     Some(found)
 }
 
-/// The groups of `devices` devices that differ only along `axes`, those along the last of them next to each other.
-/// `order` has the device of each number, if that is not the number itself.
-pub(crate) fn groups(axes: &[Axis], order: &[u32], devices: u32) -> Vec<Vec<u32>> {
-    // By the first number of each group, then by where along the axes.
-    let mut groups: BTreeMap<u64, BTreeMap<Vec<u64>, u32>> = BTreeMap::new();
-    for number in 0..u64::from(devices) {
-        let inside: Vec<u64> = axes.iter().map(|axis| axis.place(number)).collect();
-        let first = axes.iter().zip(&inside).fold(number, |first, (axis, place)| first - place * axis.stride);
-        groups.entry(first).or_default().insert(inside, device(order, number));
-    }
-    groups.into_values().map(|group| group.into_values().collect()).collect()
-}
-
 pub(crate) fn device(order: &[u32], number: u64) -> u32 {
     order.get(number as usize).copied().unwrap_or(number as u32)
 }
@@ -292,33 +288,30 @@ impl Mesh {
         let Attr::Mesh { axes, device_ids } = &module.attrs[attr] else {
             return unfit("mesh");
         };
-        let mut named = Vec::with_capacity(axes.len());
-        let mut stride = 1u64;
-        for axis in axes.iter().rev() {
-            let Attr::MeshAxis { name, size } = &module.attrs[*axis] else {
-                return unfit("mesh axis");
-            };
-            let size = u64::try_from(*size).ok().filter(|size| *size > 0);
-            let next = size.and_then(|size| stride.checked_mul(size)).filter(|count| *count <= u32::MAX.into());
-            let (Some(size), Some(next)) = (size, next) else {
-                return unfit("mesh axis");
-            };
-            named.push((name.clone(), Axis { stride, size }));
-            stride = next;
+        let mut labels = Vec::with_capacity(axes.len());
+        let mut sizes = Vec::with_capacity(axes.len());
+        for &axis in axes {
+            let Attr::MeshAxis { name, size } = &module.attrs[axis] else { return unfit("mesh axis") };
+            labels.push(name.clone());
+            sizes.push(u64::try_from(*size).map_err(|_| Error::invalid("negative mesh axis"))?);
         }
-        named.reverse();
+        let Ok(layout) = FlatLayout::compact_row_major(&sizes) else { return unfit("mesh axis") };
+        let count = layout.size().expect("compact layout has a representable size");
+        if count > u64::from(u32::MAX) { return unfit("mesh size"); }
+        let named: Vec<_> = labels.into_iter().zip(layout.modes)
+            .map(|(name, mode)| (name, Axis { stride: mode.stride, size: mode.shape })).collect();
         let names: BTreeSet<&str> = named.iter().map(|(name, _)| name.as_str()).collect();
         let devices: Option<Vec<u32>> = device_ids.iter().map(|device| u32::try_from(*device).ok()).collect();
         // Each once, where they are listed.
         let devices = devices.filter(|devices| {
             let listed: BTreeSet<u32> = devices.iter().copied().collect();
-            devices.is_empty() || named.is_empty() || devices.len() as u64 == stride && (0..devices.len() as u32).eq(listed)
+            devices.is_empty() || named.is_empty() || devices.len() as u64 == count && (0..devices.len() as u32).eq(listed)
         });
         let Some(devices) = devices.filter(|_| names.len() == named.len()) else {
             return unfit("mesh");
         };
         let is_plain = devices.iter().copied().eq(0..devices.len() as u32);
-        Ok(Self { axes: named, devices: if is_plain && stride > 1 { Vec::new() } else { devices }, count: stride })
+        Ok(Self { axes: named, devices: if is_plain && count > 1 { Vec::new() } else { devices }, count })
     }
 
     /// The axis named `name`, or the part of it that is of the second size of `part`, behind parts of the first.
@@ -449,8 +442,9 @@ impl Basis {
 /// The devices of a program as places along axes so fine that all its shardings are made of whole ones.
 #[derive(Clone, Debug)]
 pub(crate) struct Grid {
-    /// Those with the largest strides first.
-    pub(crate) axes: Vec<Axis>,
+    /// Mesh modes in descending stride order. Each sub-axis is
+    /// represented by its own contiguous block of modes.
+    pub(crate) layout: FlatLayout,
     /// The device of each number, if that is not the number itself.
     order: Vec<u32>,
     pub(crate) devices: u32,
@@ -475,44 +469,62 @@ impl Grid {
         if ends.windows(2).any(|pair| !pair[1].is_multiple_of(pair[0])) {
             return None;
         }
-        let mut axes: Vec<Axis> =
-            ends.windows(2).map(|pair| Axis { stride: pair[0], size: pair[1] / pair[0] }).collect();
-        axes.reverse();
-        Some(Self { axes, order: order.to_vec(), devices })
+        let modes = ends.windows(2).rev().map(|pair| Mode {
+            shape: pair[1] / pair[0], stride: pair[0],
+        }).collect();
+        // The checked nonempty intervals partition 1..devices. The
+        // one-device mesh has no axes (the empty product has size 1).
+        let layout = FlatLayout { modes };
+        Some(Self { layout, order: order.to_vec(), devices })
+    }
+
+    /// A Shardy axis at a boundary of the refined layout.
+    pub(crate) fn axis(&self, nth: usize) -> Axis {
+        let mode = self.layout.modes[nth];
+        Axis { size: mode.shape, stride: mode.stride }
     }
 
     /// Has the axis `nth` as two, the first of which is of `size`.
     pub(crate) fn divide(&mut self, nth: usize, size: u64) {
-        let Axis { stride, size: whole } = self.axes[nth];
-        let after = Axis { stride, size: whole / size };
-        self.axes.splice(nth..=nth, [Axis { stride: after.end(), size }, after]);
+        let Mode { stride, shape } = self.layout.modes[nth];
+        let after = Mode { stride, shape: shape / size };
+        self.layout.modes.splice(nth..=nth, [Mode { shape: size, stride: stride * after.shape }, after]);
     }
 
     /// The numbers here of the axes that `axis` is made of.
     pub(crate) fn along(&self, axis: Axis) -> impl Iterator<Item = usize> {
-        (0..self.axes.len()).filter(move |nth| self.axes[*nth].is_in(axis))
+        (0..self.layout.modes.len()).filter(move |&nth| self.axis(nth).is_in(axis))
     }
 
     /// How many devices lie along the axes `some` together.
     pub(crate) fn count(&self, some: &[usize]) -> u64 {
-        some.iter().map(|axis| self.axes[*axis].size).product()
+        some.iter().map(|&axis| self.layout.modes[axis].shape).product()
+    }
+
+    fn projection(&self, axes: &[usize]) -> AxisProjection {
+        self.layout.row_major_projection(axes).expect("distinct axes of a checked mesh")
     }
 
     /// Where each device is along the axes `some`, taken as one of which the last changes fastest.
     pub(crate) fn places(&self, some: &[usize]) -> Vec<u64> {
+        let projection = self.projection(some);
         let mut places = vec![0; self.devices as usize];
         for number in 0..u64::from(self.devices) {
-            let place = some.iter().map(|axis| self.axes[*axis]);
-            let place = place.fold(0, |place, axis| place * axis.size + axis.place(number));
-            places[device(&self.order, number) as usize] = place;
+            places[device(&self.order, number) as usize] = projection.project(number);
         }
         places
     }
 
     /// The groups of devices that differ only along the axes `some`, in the order that [`Self::places`] has them.
     pub(crate) fn groups(&self, some: &[usize]) -> Vec<Vec<u32>> {
-        let axes: Vec<Axis> = some.iter().map(|axis| self.axes[*axis]).collect();
-        groups(&axes, &self.order, self.devices)
+        let other: Vec<_> = (0..self.layout.modes.len()).filter(|axis| !some.contains(axis)).collect();
+        let group = self.projection(&other);
+        let place = self.projection(some);
+        let mut groups = vec![vec![0; place.size() as usize]; group.size() as usize];
+        for number in 0..u64::from(self.devices) {
+            groups[group.project(number) as usize][place.project(number) as usize] = device(&self.order, number);
+        }
+        groups
     }
 
     /// Which part each device has of a tensor whose dimensions are split over the axes `dims`, or `None` where each has
@@ -529,7 +541,7 @@ impl Grid {
 
     /// The same for the planner of exchanges, which knows axes by names: [`name`] has them.
     pub(crate) fn mesh(&self) -> Result<DeviceMesh, Error> {
-        let axes = self.axes.iter().enumerate().map(|(nth, axis)| (name(nth), axis.size as u32));
+        let axes = self.layout.modes.iter().enumerate().map(|(nth, mode)| (name(nth), mode.shape as u32));
         DeviceMesh::new(axes.collect()).map_err(|why| Error::internal(why.to_string()))
     }
 }

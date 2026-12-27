@@ -319,6 +319,29 @@ fn crossing_mesh_boundaries_preserve_the_callers_tiles() {
     }
 }
 
+/// Collective positions and the tensor shards returned to the caller
+/// must agree after a mesh dimension splits. The varying axes here
+/// are nonadjacent and named in reverse physical stride order.
+#[test]
+fn exchanging_subaxes_keeps_rank_and_shard_order() {
+    let order = vec![5, 1, 2, 10, 6, 9, 3, 7, 11, 4, 0, 8];
+    let sharding = Sharding { devices: order.clone(), ..Sharding::default() };
+    let mut grid = Grid::new(12, [&sharding], [Axis { size: 6, stride: 2 }]).unwrap();
+    grid.divide(0, 2);
+    let split = grid.split(&[vec![2, 0]], &[1]).unwrap();
+    let groups = grid.groups(&[2, 0]);
+    assert_eq!(groups.len(), 3);
+    for (middle, members) in groups.iter().enumerate() {
+        assert_eq!(members.len(), 4);
+        for (tile, &device) in members.iter().enumerate() {
+            let coordinate = (tile % 2 * 3 + middle) * 2 + tile / 2;
+            assert_eq!(device, order[coordinate]);
+            assert_eq!(split.places[device as usize], [tile as u64]);
+            assert_eq!(split.shares[device as usize], middle as u64);
+        }
+    }
+}
+
 /// Only one of two orthogonal axes fits the two rows. The first
 /// priority places the result, the other input is exchanged.
 #[test]

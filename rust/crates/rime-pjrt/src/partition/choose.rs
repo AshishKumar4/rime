@@ -408,7 +408,7 @@ impl Layout {
             .filter(|&(_, class)| groups[class].iter().any(|&group| group != 0))
             .map(|(nth, class)| (class, nth)).collect();
         self.local_results.extend(outputs.iter().map(|(&class, &nth)| (class, moved.result_order(nth, false))));
-        for axis in 0..grid.axes.len() {
+        for axis in 0..grid.layout.modes.len() {
             let lines = grid.groups(&[axis]);
             let mut varies = vec![false; self.classes.len()];
             for (class, group) in groups.iter().enumerate() {
@@ -485,7 +485,7 @@ impl Layout {
                 let other = if flow.from.0 == class { flow.to.0 } else { flow.from.0 };
                 open.push((other, at, axis));
             }
-            let size = grid.axes[axis].size;
+            let size = grid.layout.modes[axis].shape;
             for nth in &near[class].0 {
                 let site = &self.sites[*nth];
                 if site.barred.contains(&axis) {
@@ -536,7 +536,7 @@ impl Layout {
         if let Some(fixed) = of.fixed(axis) { return fixed == at; }
         if of.barred.contains(&axis) { return false; }
         match at {
-            At::Dim(dim) => of.open[dim] && of.shape.dims[dim].is_multiple_of(grid.axes[axis].size),
+            At::Dim(dim) => of.open[dim] && of.shape.dims[dim].is_multiple_of(grid.layout.modes[axis].shape),
             At::Shares => of.may_share,
         }
     }
@@ -555,7 +555,7 @@ impl Layout {
         // What a turn of each loop does besides what it computes of its count alone, which is what hides the exchanges of
         // that: all devices' work, split evenly, the same however it ends up split, so that there is one sum to make least.
         let mut hidden: HashMap<usize, f64> = HashMap::new();
-        let links = (0..grid.axes.len()).map(|axis| {
+        let links = (0..grid.layout.modes.len()).map(|axis| {
             if speeds.links.is_empty() { speeds.link } else { speeds.link_rate(&grid.groups(&[axis])) }
         }).collect();
         let whole = Costs { grid, speeds, links, hoist, hidden: HashMap::new() };
@@ -815,7 +815,7 @@ fn order(program: &Program, grid: &Grid) -> Vec<usize> {
         }
     }
     main.results.iter().flatten().for_each(&mut add);
-    let mut places = vec![usize::MAX; grid.axes.len()];
+    let mut places = vec![usize::MAX; grid.layout.modes.len()];
     order.iter().enumerate().for_each(|(place, axis)| places[*axis] = place);
     let known = order.len();
     places.iter_mut().enumerate().filter(|(_, place)| **place == usize::MAX).for_each(|(axis, place)| *place = known + axis);
@@ -876,7 +876,7 @@ impl Reader<'_> {
                     let from = layout.class(program, node.operands[0], barred, times);
                     let to = layout.class(program, node.results[0], barred, times);
                     // Along what a device does by itself there is nothing to say.
-                    let own: Vec<Axis> = barred.iter().map(|axis| self.grid.axes[*axis]).collect();
+                    let own: Vec<Axis> = barred.iter().map(|axis| self.grid.axis(*axis)).collect();
                     layout.give(to, sharding, self.grid, &own)?;
                     layout.flow(from, to);
                 }
@@ -938,7 +938,7 @@ impl Reader<'_> {
         if let Op::Exchange(what) = &node.op {
             // A collective combines complete local shards. Only axes
             // constant throughout each group may shard it further.
-            for axis in 0..self.grid.axes.len() {
+            for axis in 0..self.grid.layout.modes.len() {
                 if barred.contains(&axis) { continue; }
                 let places = self.grid.places(&[axis]);
                 if what.groups.iter().any(|group| group.windows(2).any(|pair| places[pair[0] as usize] != places[pair[1] as usize])) {

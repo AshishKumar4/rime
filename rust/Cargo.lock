@@ -280,6 +280,7 @@ version = "0.2.23-rc.6"
 dependencies = [
  "rime-algebra",
  "rime-canon",
+ "rime-cute",
  "rime-facts",
  "rime-fusion",
  "rime-graph",

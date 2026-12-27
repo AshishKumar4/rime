@@ -333,7 +333,7 @@ const fn is_root(op: &Op) -> bool {
 }
 
 /// Each dimension's own counter.
-pub(crate) fn counters(rank: usize) -> Vec<Index> {
+fn counters(rank: usize) -> Vec<Index> {
     (0..rank).map(Index::dim).collect()
 }
 
@@ -1106,8 +1106,13 @@ impl Views {
 }
 
 /// A view preserves the distance between any two elements and starts on a tensor boundary.
-pub(crate) fn view_offset(from: &Index, to: &Index, dims: &[u64], bytes: u64) -> Option<u64> {
-    let elements = from.over(dims).offset_from(&to.over(dims))?;
+fn view_offset(from: &Index, to: &Index, dims: &[u64], bytes: u64) -> Option<u64> {
+    view_bytes(from.over(dims).offset_from(&to.over(dims))?, bytes)
+}
+
+/// Byte alignment is identical for a materialized slice and a proposed
+/// layer view whose index will be resolved when its loop is written out.
+pub(crate) fn view_bytes(elements: u64, bytes: u64) -> Option<u64> {
     elements.checked_mul(bytes).filter(|at| at.is_multiple_of(rime_graph::ALIGN))
 }
 

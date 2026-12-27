@@ -2863,13 +2863,20 @@ fn a_donated_stack_can_carry_layers_through_a_loop() {
 /// where no tensor may, which no view could read. All compute what the loop does.
 #[test]
 fn a_scan_whose_products_take_layers_of_an_argument_is_written_out() {
-    for stack in ["argument", "named otherwise", "computed", "of small layers"] {
+    for stack in ["argument", "named otherwise", "computed", "of small layers", "interleaved"] {
         // A layer of 4x4 integers is 64 bytes.
-        let n = if stack == "of small layers" { 4 } else { 16 };
+        let n = match stack {
+            "of small layers" => 4,
+            // A row starts on a tensor boundary but the next row
+            // belongs to a different layer.
+            "interleaved" => rime_graph::ALIGN / 4,
+            _ => 16,
+        };
         let mut maker = Maker::new(9);
         let x = maker.param(Element::S32, &[4, n]);
         let layers = match stack {
             "argument" | "of small layers" => maker.param(Element::S32, &[3, n, n]),
+            "interleaved" => maker.param(Element::S32, &[n, 3, n]),
             "named otherwise" => {
                 let layers = maker.param(Element::S32, &[1, 3, n, n]);
                 maker.op(0, Op::Reshape, &[layers], (Element::S32, &[3, n, n]))
@@ -2888,7 +2895,11 @@ fn a_scan_whose_products_take_layers_of_an_argument_is_written_out() {
         maker.program.bodies[condition].results = vec![pred];
         let [counter, rows] = maker.program.bodies[turn].args[..] else { unreachable!("it has two") };
         let start = maker.splat(turn, Element::S32, &[], 0);
-        let layer = maker.op(turn, Op::DynamicSlice, &[layers, counter, start, start], (Element::S32, &[1, n, n]));
+        let layer = if stack == "interleaved" {
+            maker.op(turn, Op::DynamicSlice, &[layers, start, counter, start], (Element::S32, &[n, 1, n]))
+        } else {
+            maker.op(turn, Op::DynamicSlice, &[layers, counter, start, start], (Element::S32, &[1, n, n]))
+        };
         let layer = maker.op(turn, Op::Reshape, &[layer], (Element::S32, &[n, n]));
         let layer = if stack == "named otherwise" {
             let layer = maker.op(turn, Op::Broadcast { dims: vec![1, 2] }, &[layer], (Element::S32, &[1, n, n]));
@@ -2907,7 +2918,7 @@ fn a_scan_whose_products_take_layers_of_an_argument_is_written_out() {
         let (compiled, found, want) = both(&program, &mut maker.random);
         assert_eq!(found, want, "{stack}");
         let loops = count(&compiled.steps, &|step| matches!(step.action, Action::Loop { .. }));
-        assert_eq!(loops, usize::from(stack == "computed" || stack == "of small layers"), "{stack}");
+        assert_eq!(loops, usize::from(matches!(stack, "computed" | "of small layers" | "interleaved")), "{stack}");
     }
 }
 
