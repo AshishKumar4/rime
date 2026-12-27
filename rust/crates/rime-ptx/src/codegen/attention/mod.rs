@@ -533,7 +533,7 @@ impl AttentionCodegenSpec {
             self.walk_mask(),
             self.tile_tokens(),
             self.block_kv,
-            self.gqa_ratio,
+            self.bwd_gqa_group(),
         )
     }
 
@@ -851,9 +851,6 @@ pub fn plan_attention_with_facts(
         packed_heads: packed,
         ..spec.clone()
     };
-    if !bwd::supports_gqa_splits(&normalized_spec) {
-        return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
-    }
     if normalized_spec.backward() && normalized_spec.cluster_ctas > 1 {
         return Err(AttentionPlanError::Legalize(
             IsaLegalityError::ClusterExceedsHardwareLimit {
@@ -918,7 +915,7 @@ pub fn plan_attention_with_facts(
             formal_abi,
             smem_bytes: delta_smem,
             tmem_columns: delta_tmem,
-            threads_per_block: 128,
+            threads_per_block: delta_threads,
             uses_tma: false,
             normalized_spec,
         });
@@ -926,6 +923,9 @@ pub fn plan_attention_with_facts(
     let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
         normalized_spec.to_isa_request().map_err(AttentionPlanError::Legalize)?;
     let plan = legalize_nvidia_request_with_facts(req, facts).map_err(AttentionPlanError::Legalize)?;
+    if !bwd::supports_gqa_splits(&normalized_spec, plan.family, threads_per_block) {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
+    }
     if !forward
         && bwd::walk_adds_dq(&normalized_spec)
         && !bwd::single_pass_query_rope_supported(&normalized_spec, plan.family, threads_per_block)
@@ -1038,7 +1038,13 @@ fn emit_attention_delta_ptx(
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     let spec = &planned.normalized_spec;
     let (family, _) = spec.tile_family().map_err(AttentionPlanError::Legalize)?;
-    let kernel = bwd::build_attention_delta_kernel(spec, family, attention_params(spec, false), planned.tmem_columns);
+    let kernel = bwd::build_attention_delta_kernel(
+        spec,
+        family,
+        attention_params(spec, false),
+        planned.tmem_columns,
+        planned.threads_per_block,
+    );
     certify_kernel(
         Emitter::AttentionBackward,
         facts,
@@ -10777,6 +10783,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Regression witness: `mma.sync` (`sm_80` 32x32, `D=Dv=64`, 2 column groups of 32 cols with granule 8)
+    /// cannot apply non-interleaved `rotary_dim=64` key RoPE in registers because pairs cross the 32-col
+    /// partition boundary; `supports_gqa_splits` must reject `gqa_splits > 1` (preventing an inter-CTA race
+    /// during post-store global RoPE pullback), while `gqa_splits = 1` remains accepted.
+    #[test]
+    fn gqa_splits_rejects_cross_part_mma_sync_key_rope() {
+        let sm80 = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
+        for swizzle in [SwizzleMode::None, SwizzleMode::B128] {
+            let base = AttentionCodegenSpec {
+                symbol: "rime_test_sm80_cross_part_rope".into(),
+                target_sm: TargetSm::Sm80,
+                direction: AttentionDirection::BackwardDkvDq,
+                dtype: MmaDType::Bf16,
+                block_q: 32,
+                block_kv: 32,
+                head_dim: 64,
+                value_dim: 64,
+                stages: 2,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                gqa_ratio: 4,
+                swizzle,
+                surface: AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    rope_pullback: Some(RopePullback {
+                        rope: Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: false },
+                        query: false,
+                        key: true,
+                    }),
+                    gqa_splits: 2,
+                    ..AttentionSurface::default()
+                },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            assert!(
+                matches!(plan_attention_with_facts(&base, sm80), Err(EmitError::Plan(AttentionPlanError::TileUnsupportedOnFamily))),
+                "sm_80 cross-part key RoPE with gqa_splits=2 (swizzle={swizzle:?}) must be rejected"
+            );
+            let unsplit = AttentionCodegenSpec {
+                surface: AttentionSurface { gqa_splits: 0, ..base.surface },
+                ..base
+            };
+            assert!(
+                plan_attention_with_facts(&unsplit, sm80).is_ok(),
+                "sm_80 cross-part key RoPE unsplit (swizzle={swizzle:?}) must remain accepted"
+            );
+        }
+        // Sliding-window `window=1` with `gqa_ratio=4, gqa_splits=4` walks only 1 tile per CTA (not 4),
+        // so `most_tiles()` and `plan_attention_with_facts` must cap stages to 1.
+        let win1_split = AttentionCodegenSpec {
+            symbol: "rime_test_win1_gqa_split4".into(),
+            target_sm: TargetSm::Sm90a,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: 64,
+            value_dim: 64,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::SlidingWindow { window_size: 1 },
+            softcap: false,
+            gqa_ratio: 4,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: 8, gqa_splits: 4, ..AttentionSurface::default() },
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        assert_eq!(win1_split.most_tiles(), 1);
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let planned = plan_attention_with_facts(&win1_split, h100).unwrap();
+        assert_eq!(planned.normalized_spec.stages, 1);
     }
 }
 

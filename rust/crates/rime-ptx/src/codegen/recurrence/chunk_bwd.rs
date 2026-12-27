@@ -849,8 +849,15 @@ use Accumulators::Gram as GRAM;
 /// The column of `GRAM`: a slice has at most as many.
 const GRAM_COLUMN: u32 = 64;
 
+/// An independent warpgroup product spans the operand's columns in
+/// one instruction. A warp slice and a tensor-memory slice reuse a
+/// chunk's worth of accumulators at a time.
+pub(super) fn product_columns(family: NvidiaIsaFamily, width: u32) -> u32 {
+    if family == NvidiaIsaFamily::HopperWgmmaTma { width } else { width.min(CHUNK) }
+}
+
 /// Unified SS-mode tensor-core contraction `C[64, n] = (+=) A[64, k_dim] × B[n, k_dim]^T`
-/// with `n <= 64`, `n % 8 == 0`, `k_dim % 16 == 0` across ALL 4 NVIDIA families:
+/// with `n % 8 == 0`, `k_dim % 16 == 0` across all four NVIDIA families:
 /// - Blackwell DC (`sm_100a`/`sm_103a`): `tcgen05.mma.cta_group::1`
 /// - Hopper (`sm_90a`): `wgmma.mma_async.sync.aligned.m64n{n}k16`
 /// - SM120 / Ampere / Ada (`sm_80`..`sm_89`, `sm_120a`): `ldmatrix` + `mma.sync.m16n8k16`
@@ -1081,7 +1088,7 @@ impl Carry {
     }
 
     /// Visit each adjacent pair once with its coordinates in %r_lr and %r_lc.
-    pub(super) fn pairs(&self, body: &mut Vec<String>, tag: &str, access: Access, visit: impl Fn(&mut Vec<String>, &str, &str)) {
+    fn pairs(&self, body: &mut Vec<String>, tag: &str, access: Access, visit: impl Fn(&mut Vec<String>, &str, &str)) {
         if !self.registers {
             emit_each_element(body, self.padded, self.values / 2, 128, tag, |body| {
                 body.push("shl.b32 %r_lc, %r_lc, 1;".into());
@@ -1096,6 +1103,14 @@ impl Carry {
             });
             return;
         }
+        self.fragments(body, tag, |body, a, b, _| visit(body, a, b));
+    }
+
+    /// Pairs in the same key row share a decay exponent. Mark the
+    /// first pair of the row so it can load that exponent once.
+    pub(super) fn fragments(
+        &self, body: &mut Vec<String>, tag: &str, visit: impl Fn(&mut Vec<String>, &str, &str, bool),
+    ) {
         let rows: &[&str] = if self.tmem() { &["%r_lrow"] } else { &["%r_row0", "%r_row1"] };
         if self.tmem() {
             body.push(format!("@!%p_lrow_ok bra L_ROW_END_{tag};"));
@@ -1111,7 +1126,7 @@ impl Carry {
                         body.push(format!("add.u32 %r_lc, %r_c2, {col};"));
                     }
                     let reg = self.offset(d, col) + 2 * r as u32;
-                    visit(body, &format!("%f_carry{reg}"), &format!("%f_carry{}", reg + 1));
+                    visit(body, &format!("%f_carry{reg}"), &format!("%f_carry{}", reg + 1), col == 0);
                 }
             }
         }
@@ -1674,8 +1689,8 @@ pub fn emit_scaled_query_adjoint(
     let staged_w = layout.w_off != layout.s_off;
     let decays = !matches!(req.decay, DecayKind::None);
     let documents = documents_within(spec);
-    // Whether steps 3-4 scale `K_c`, `Q_c` and the carried adjoint in place: under a decay, or where a packed
-    // chunk's documents cut them (`documents`).
+    // The walk scales the adjoint as it saves it and the chunk's
+    // query and key after forming the local scores.
     let scaled = decays || documents;
     // The operands of a chunk lie together from `g_off` to `s_off`. The first stage is followed by the buffers of
     // the chunk being worked on, and the second comes after those.
@@ -1807,13 +1822,14 @@ pub fn emit_scaled_query_adjoint(
     }
     let threads = plan.threads_per_block;
     let carry = Carry { family, padded: dk_pad, values: bv, registers: dh_f32_off == dh_16_off };
-    carry.pairs(&mut body, "INIT_DH", Access::Write, |body, a, b| {
-        body.push(format!("mov.f32 {a}, 0f00000000;"));
-        body.push(format!("mov.f32 {b}, 0f00000000;"));
+    carry.state(&mut body, "INIT_DH", Access::Write, |body, values, _| {
+        for value in values {
+            body.push(format!("mov.f32 {value}, 0f00000000;"));
+        }
         if req.has_state_out {
             body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
             emit_block_element(body, "%rd_dhf_h", dv, 4);
-            body.push(format!("@%p_in ld.global.v2.f32 {{{a}, {b}}}, [%rd_ptr];"));
+            body.push(format!("@%p_in ld.global.v{}.f32 {{{}}}, [%rd_ptr];", values.len(), values.join(", ")));
         }
     });
     body.push("bar.sync 0;".into());
@@ -1966,15 +1982,7 @@ pub fn emit_scaled_query_adjoint(
             body.push("L_HELD_TAKEN:".into());
         }
 
-        carry.pairs(body, "SAVE_DH", Access::Read, |body, a, b| {
-            body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
-            emit_block_element(body, "%rd_dhc_c", dv, 4);
-            body.push(format!("@%p_in st.global.v2.f32 [%rd_ptr], {{{a}, {b}}};"));
-            body.push(format!("{pack_op} %r_pk0, {b}, {a};"));
-            body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
-            emit_tile_addr(body, core_matrix, "%r_dh16_addr", "%r_lr", "%r_lcb", bv * 2);
-            body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
-        });
+        carry.publish(body, spec, ex2);
 
         // 2. Compute the readout's decayed `S[C, C]` (BF16/F16 core-matrix or row-major): its mask and its queries'
         //    exponents the readout's (`ChunkReadout`).
@@ -2001,39 +2009,9 @@ pub fn emit_scaled_query_adjoint(
             body.push("bar.sync 0;".into());
         }
 
-        // 3. The entering adjoint reaches only the chunk's first document.
-        // Apply a head-wide decay once per lane, or use the key row's decay.
+        // The tape already consumed the terminal decay. The readout
+        // used Q and K unscaled, so only now can they change in place.
         if scaled {
-            let carry_scale = |body: &mut Vec<String>| {
-                match req.decay {
-                    DecayKind::PerHead => body.push(format!("ld.shared.f32 %f_gend, [%r_g_addr + {}];", (c - 1) * 4)),
-                    DecayKind::PerKeyDim => {
-                        body.push(format!("min.u32 %r_idx, %r_lr, {};", dk - 1));
-                        emit_query_exponent(body, ChunkReadout::After, &(c - 1).to_string(),
-                                            Some(("%r_idx", dk)), &["%f_gend"], "%r_gptr");
-                    }
-                    DecayKind::None => {}
-                }
-                if decays {
-                    body.push(format!("{ex2} %f_dg, %f_gend;"));
-                } else {
-                    body.push("mov.f32 %f_dg, 0f3F800000;".into());
-                }
-                if documents {
-                    emit_one_document_throughout(body, "%p_doc");
-                    body.push("selp.f32 %f_dg, %f_dg, 0f00000000, %p_doc;".into());
-                }
-            };
-            if !by_threads {
-                carry_scale(body);
-            }
-            carry.pairs(body, "DHDEC", Access::Update, |body, a, b| {
-                if by_threads {
-                    carry_scale(body);
-                }
-                body.push(format!("mul.f32 {a}, {a}, %f_dg;"));
-                body.push(format!("mul.f32 {b}, {b}, %f_dg;"));
-            });
 
             emit_each_quad(body, c, dk, threads, "QKDEC", |body| {
                 decay_columns(body, spec, core_matrix, false);
@@ -2276,11 +2254,7 @@ pub fn emit_scaled_query_adjoint(
 
     // Store final `dH_0[bh, :, v_off..]` to `p_dh0` (a forked call's slots took their gradients as they went).
     if !forked {
-        carry.pairs(&mut body, "ST_DH0", Access::Read, |body, a, b| {
-            body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
-            emit_block_element(body, "%rd_dh0_h", dv, 4);
-            body.push(format!("@%p_in st.global.v2.f32 [%rd_ptr], {{{a}, {b}}};"));
-        });
+        carry.store_state(&mut body, (dk, dv), "%rd_dh0_h", "ST_DH0");
     }
 
     body.push("L_EXIT:".into());
@@ -2527,7 +2501,7 @@ fn plan_chunk_bwd_wy_key_internal(
         target_sm: spec.target_sm,
         mma_dtype: req.dtype,
         tile_m: 64,
-        tile_n: c,
+        tile_n: product_columns(plan.family, c.max(stripe)),
         tile_k: 16,
         stages: 1,
         smem_bytes,
@@ -2567,24 +2541,24 @@ pub fn plan_recurrence_chunk_bwd_wy_key_with_facts(
 /// The entering state and leaving adjoint are read together, in coalesced
 /// quads. The product for the decay gradient sees both in fp32. Only the
 /// two operands for tensor cores are rounded. H goes to shared memory and
-/// dH uses the future exponent tile when it fits, otherwise its issuing
-/// lanes hold the packed values until they can replace dO.
+/// dH borrows an idle shared tile, or remains packed in its issuing
+/// lanes until it can replace dO.
 struct StatePairs {
     keys: u32,
     values: u32,
     lanes: u32,
     rows: u32,
     core: bool,
-    uses_gate_tile: bool,
+    adjoint: Option<&'static str>,
 }
 
 impl StatePairs {
-    fn new(keys: u32, values: u32, threads: u32, core: bool, gate_bytes: u32) -> Self {
+    fn new(keys: u32, values: u32, threads: u32, core: bool, adjoint: Option<&'static str>) -> Self {
         // A group fills one 128-byte line or the largest power-of-two
         // part of one that divides every row. Each lane issues both
         // halves of its 32 bytes together, then stores one packed vector.
         let lanes = (1 << (values / 8).trailing_zeros()).min(128 / 32);
-        Self { keys, values, lanes, rows: threads / lanes, core, uses_gate_tile: keys * values * 2 <= gate_bytes }
+        Self { keys, values, lanes, rows: threads / lanes, core, adjoint }
     }
 
     fn groups(&self) -> u32 {
@@ -2592,7 +2566,7 @@ impl StatePairs {
     }
 
     fn words(&self) -> u32 {
-        if self.uses_gate_tile { 4 } else { self.groups() * self.values / (2 * self.lanes) }
+        if self.adjoint.is_some() { 4 } else { self.groups() * self.values / (2 * self.lanes) }
     }
 
     fn start(&self, body: &mut Vec<String>) {
@@ -2642,15 +2616,15 @@ impl StatePairs {
                     body.push(format!("{pred}fma.rn.f32 %f_state{group}, %f_sg{i}, %f_sg{}, %f_state{group};", i + 8));
                 }
             }
-            let word = if self.uses_gate_tile { 0 } else { word };
+            let word = if self.adjoint.is_some() { 0 } else { word };
             for pair in 0..4 {
                 let lo = 8 + pair * 2;
                 body.push(format!("{pred}{pack} %b_adj{}, %f_sg{}, %f_sg{lo};", word + pair, lo + 1));
                 body.push(format!("{pred}{pack} %r_pk{pair}, %f_sg{}, %f_sg{};", lo - 7, lo - 8));
             }
             body.push(format!("{pred}st.shared.v4.b32 [%r_saddr], {{%r_pk0, %r_pk1, %r_pk2, %r_pk3}};"));
-            if self.uses_gate_tile {
-                self.store(body, "%r_g_addr", word, pred);
+            if let Some(tile) = self.adjoint {
+                self.store(body, tile, word, pred);
             }
         });
     }
@@ -2955,7 +2929,21 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("setp.eq.u32 %p_first_stripe, %r_stripe, 0;".into());
     }
     let threads = plan.threads_per_block;
-    let pairs = StatePairs::new(dk, vq, threads, core_matrix, ds_off - g_off);
+    // With a single value block there is no running dK sum. A product
+    // retiring all keys together can consume dH out of dK's shared
+    // tile before writing any part of dK there.
+    let single = vq == dv;
+    let adjoint_bytes = dk * vq * 2;
+    let in_exponents = adjoint_bytes <= ds_off - g_off;
+    let in_output = !in_exponents && single && product_columns(family, dk) == dk && adjoint_bytes <= dw_off - dk_off;
+    let adjoint_tile = if in_exponents {
+        Some("%r_g_addr")
+    } else if in_output {
+        Some("%r_dk_addr")
+    } else {
+        None
+    };
+    let pairs = StatePairs::new(dk, vq, threads, core_matrix, adjoint_tile);
     // The source pair belongs to the key head, the gradients to the value head.
     let head = |body: &mut Vec<String>, heads, index, names: &[&str]| {
         body.push(format!("mul.lo.u64 %rd_qk_off, %rd_bht, {};", token_stride(heads, width) * 2));
@@ -2971,7 +2959,6 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             body.push(format!("add.u64 {ptr}, {ptr}, %rd_qk_off;"));
         }
     };
-    let single = vq == dv;
     let held_dw = req.delta_rule && !single;
     if !single {
         let zero_quads = (sa_off - ds_off) / 16;
@@ -3024,24 +3011,31 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
                         core_matrix, threads, label);
         publish(body);
     };
-    let product = |body: &mut Vec<String>, op, dst, sign, adjoint, columns| {
-        for offset in (0..columns).step_by(64) {
-            let n = (columns - offset).min(64);
+    let product = |body: &mut Vec<String>, op, dst, sign, adjoint: bool, columns: u32| {
+        // dH held in registers replaces dO a chunk at a time. The
+        // other products use both operands in place at their full widths.
+        let resident = if adjoint && pairs.adjoint.is_none() { c.min(columns) } else { columns };
+        let span = product_columns(family, resident);
+        for offset in (0..columns).step_by(span as usize) {
+            let n = (columns - offset).min(span);
             let tag = format!("{op}_{offset}");
             let slice = slice_byte_offset(offset, vq * 2, false, core_matrix);
-            let (a, b, start) = if adjoint && pairs.uses_gate_tile {
-                ("%r_sb_addr", "%r_g_addr", slice)
-            } else if adjoint {
+            let (a, b, start) = if !adjoint {
+                ("%r_sa_addr", "%r_sb_addr", slice)
+            } else if let Some(tile) = pairs.adjoint {
+                ("%r_sb_addr", tile, slice)
+            } else {
                 // Stage A has at least one chunk's worth of rows. Reuse it
                 // for successive 64-key tiles of dH, irrespective of Dk.
                 pairs.packets(body, offset, n, |body, _, word, pred| pairs.store(body, "%r_sa_addr", word, pred));
                 publish(body);
                 ("%r_sb_addr", "%r_sa_addr", 0)
-            } else {
-                ("%r_sa_addr", "%r_sb_addr", slice)
             };
             emit_rec_bwd_tc_mma_ss(body, family, SLICE, req.dtype, n, vq, a, 0, vq * 2, false,
                                    b, start, vq * 2, false, false, false, &tag);
+            if adjoint && in_output && !is_bw {
+                body.push("bar.sync 0;".into());
+            }
             if single && matches!(sign, SmemAccumMode::Sub) {
                 use super::chunk_fwd::{ProductOutput, emit_store_product};
                 emit_store_product(body, family, req.dtype, n, offset, dk, token_stride(hv, width), &tag,
@@ -3184,7 +3178,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         let mut d_o = 0u32;
         let mut d_i = 0u32;
         while d_o < dk {
-            let nt = (dk - d_o).min(64);
+            let nt = product_columns(family, dk - d_o);
             let kq_sl = slice_byte_offset(d_o, dk * 2, true, core_matrix);
             emit_rec_bwd_tc_mma_ss(
                 &mut body, family, SLICE, req.dtype, nt, c, "%r_ds_addr", 0, c * 2, false, "%r_sb_addr",
@@ -3260,7 +3254,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     }
     body.push("ret;".into());
 
-    let f_acc_names: Vec<String> = (0..32).map(|i| format!("%f_c{i}")).collect();
+    let accumulators = product_columns(family, c.max(dk)) / 2;
     let mut f32_names = vec![
         "%f_tmp".into(),
         "%f_old".into(),
@@ -3273,7 +3267,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         "%f_dg".into(),
         "%f_head_sum".into(),
     ];
-    f32_names.extend(f_acc_names);
+    f32_names.extend((0..accumulators).map(|i| format!("%f_c{i}")));
 
     let mut reg_decls = vec![
         PtxRegDecl::bank(PtxType::F32, "%f_state", pairs.groups()),

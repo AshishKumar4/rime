@@ -440,8 +440,6 @@ fn codegen_emit_attention_ptx<'py>(
         query_scales,
         key_scales,
         rounds: rounds.map(Rounds::of),
-        delta: false,
-        delta_products: false,
         gate: match gate {
             None => None,
             Some(act) => Some(Gate {
@@ -457,8 +455,6 @@ fn codegen_emit_attention_ptx<'py>(
                 keeps_ungated,
             }),
         },
-        query_prologue: None,
-        rope_pullback: None,
         deterministic,
         // fp32 operands multiply as TF32, or as three products of their TF32 parts at the highest precision.
         highest: match precision {
@@ -466,9 +462,7 @@ fn codegen_emit_attention_ptx<'py>(
             "highest" => true,
             other => return Err(val_err(format!("unknown attention precision {other:?}"))),
         },
-        split_grads: false,
-        separate_dq: false,
-        batch_on_x: false,
+        ..AttentionSurface::default()
     };
     // A forward's query prologue (its norm and rotation of the queries); a backward's pullback of the rotations.
     let rotation = match rope {
