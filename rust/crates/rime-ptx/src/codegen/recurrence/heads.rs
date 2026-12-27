@@ -7,6 +7,7 @@ use crate::codegen::abi::{DimConstraint, FormalBufferSpec, GridDimRule, dtype_bi
 use crate::codegen::ir::{PtxParam, PtxParamKind, PtxType};
 use crate::codegen::recurrence::DecayKind;
 use crate::codegen::recurrence::chunk_bwd::{ChunkRecurrenceBwdSpec, ChunkSlots};
+use crate::codegen::rows::primitives::io_to_buffer_dtype;
 use crate::codegen::tma::BufferDType;
 
 /// The scalar reference for the forward and adjoint slot tests. Each
@@ -232,7 +233,7 @@ pub(super) fn emit_entry_block(
 pub(super) fn emit_entry_element(body: &mut Vec<String>, (key_dim, value_dim): (u32, u32)) {
     body.push(format!("setp.lt.u32 %p_entered, %r_lr, {key_dim};"));
     body.push("and.pred %p_entered, %p_entered, %p_entry;".into());
-    emit_block_element(body, "%rd_entry", value_dim);
+    emit_block_element(body, "%rd_entry", value_dim, 4);
 }
 
 /// `dst`, the byte offset of the CTA's block of `slot` (a register) of a `[B, rows, Hv, Dk, Dv]` table of states
@@ -255,11 +256,10 @@ fn emit_block_address(
     body.push(format!("add.u64 {dst}, {dst}, {voff_bytes};"));
 }
 
-/// `%rd_ptr`, element `(%r_lr, %r_lc)` of the block at `block` (`emit_block_address`'s), its rows `value_dim` floats
-/// apart.
-pub(super) fn emit_block_element(body: &mut Vec<String>, block: &str, value_dim: u32) {
+/// The address of (%r_lr, %r_lc) in a state block or a chunk's tape.
+pub(super) fn emit_block_element(body: &mut Vec<String>, block: &str, value_dim: u32, bytes: u32) {
     body.push(format!("mad.lo.u32 %r_idx, %r_lr, {value_dim}, %r_lc;"));
-    body.push("mul.wide.u32 %rd_off, %r_idx, 4;".into());
+    body.push(format!("mul.wide.u32 %rd_off, %r_idx, {bytes};"));
     body.push(format!("add.u64 %rd_ptr, {block}, %rd_off;"));
 }
 
@@ -304,7 +304,7 @@ pub(super) fn emit_each_quad(
 /// `%rd_ptr`, element `(%r_lr, %r_lc)` of the slot block at `%rd_slot` (`emit_slot_block`), its rows `value_dim`
 /// floats apart.
 pub(super) fn emit_slot_element(body: &mut Vec<String>, value_dim: u32) {
-    emit_block_element(body, "%rd_slot", value_dim);
+    emit_block_element(body, "%rd_slot", value_dim, 4);
 }
 
 /// `%rd_slot`, the address of the CTA's block of table slot `slot` (a register, one-based, past zero; `ChunkSlots`)
@@ -602,11 +602,12 @@ pub(super) fn head_state(heads: u32, key_dim: u32, value_dim: u32) -> FormalBuff
     }
 }
 
-/// Each chunk's state, `F32 [B, Hv, NC, Dk, Dv]` (`chunk_dim`'s chunks), a value head's chunks in turn.
+/// Chunk states [B, Hv, NC, Dk, Dv]. Only the forward readout can
+/// consume the already rounded product operand instead of an fp32 tape.
 pub(super) fn chunk_states(spec: ChunkRecurrenceBwdSpec, value_dim: u32) -> FormalBufferSpec {
     let fixed = |extent: u32| DimConstraint::Fixed(extent.into());
     FormalBufferSpec {
-        dtype_mask: dtype_bit(BufferDType::F32),
+        dtype_mask: dtype_bit(io_to_buffer_dtype(spec.tape_dtype())),
         rank: Some(5),
         dims: [EQ_B, fixed(spec.req.num_heads), chunk_dim(spec), fixed(spec.req.key_dim), fixed(value_dim)],
         same_dtype_as_arg: None,
