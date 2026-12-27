@@ -292,7 +292,7 @@ fn gemm_work(
         (m, 0.0, 0.0, 0.0)
     } else if req.kind.is_tgmm() {
         let valid_a = f64::from(req.m) * f64::from(req.n) * (tiles_n as f64);
-        let valid_b = f64::from(req.m) * f64::from(req.k) * (tiles_m as f64);
+        let valid_b = f64::from(req.m) * f64::from(req.k) * (tiles(req.n, plan.tile_m) as f64);
         let hooked_elems = f64::from(u8::from(reads.a.is_some())) * valid_a
             + f64::from(u8::from(reads.b.is_some())) * valid_b;
         match TgmmLoads::planned(*req, *plan, reads) {
@@ -301,15 +301,27 @@ fn gemm_work(
                     family,
                     NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
                 );
-                let transpose_int_ops = if core_matrix { 6.0 } else { 3.0 } * (valid_a + valid_b);
+                // `emit_tgmm_transpose_stage` computes transpose indices and writes zero/value SMEM on every
+                // padded slot (`staged / element`), while hooks execute only on in-bounds elements.
+                let staged_elems = staged / element;
+                let transpose_int_ops = if core_matrix { 6.0 } else { 3.0 } * staged_elems;
                 // Scalar per-element shared stores (`st.shared.u16`/`u8`/`u32`) serialize across bank width vs TMA.
-                let scalar_smem = 0.5 * (valid_a + valid_b) * element;
+                let scalar_smem = 0.5 * staged;
                 (scalar_smem, transpose_int_ops, 2.0 * hooked_elems, 2.0 * hooked_elems)
             }
-            TgmmLoads::MnMajor { .. } if hooked_elems > 0.0 => {
-                // Vectorized 16B MN-major staging (`emit_tgmm_mn_rows_copy`) runs the hook on the hooked
-                // operand only while keeping hardware TMA on the unhooked operand.
-                (0.0, 0.0, 2.0 * hooked_elems, 2.0 * hooked_elems)
+            TgmmLoads::MnMajor { a, b } if hooked_elems > 0.0 => {
+                // `emit_tgmm_mn_rows_copy` runs scalar per-element global load, hook evaluation, and bit-packing
+                // into 16B `st.shared.v4.u32` on the dedicated copier warp(s) (1 warp on Blackwell, 2 on Hopper
+                // when TMA loads the other operand), keeping hardware TMA on the unhooked operand.
+                let copier_dilute = match family {
+                    NvidiaIsaFamily::BlackwellTcgen05Tmem => 4.0,
+                    NvidiaIsaFamily::HopperWgmmaTma if a.tma || b.tma => 2.0,
+                    _ => 1.0,
+                };
+                let int_ops = 3.0 * copier_dilute * hooked_elems;
+                let ops = 2.0 * copier_dilute * hooked_elems;
+                let convs = 2.0 * copier_dilute * hooked_elems;
+                (0.0, int_ops, ops, convs)
             }
             _ => (0.0, 0.0, 0.0, 0.0),
         }

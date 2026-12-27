@@ -3918,10 +3918,7 @@ impl TgmmLoads {
             gemm_n_minor_swizzle(plan.family, req.dtype, columns, SwizzleMode::B128)
                 .filter(|&swizzle| gemm_tma_swizzle_legal(plan.family, req.dtype, columns, swizzle))
         };
-        let reads_ok = [reads.a, reads.b]
-            .into_iter()
-            .flatten()
-            .all(|raw| matches!(raw, super::plan::RawOperand::Elements(_)));
+        let reads_ok = super::plan::tgmm_mn_reads_supported(reads);
         match (atoms(plan.tile_m / cta_group), atoms(plan.tile_n / cta_group)) {
             (Some(a), Some(b)) if reads_ok => Self::MnMajor {
                 a: MnRows { swizzle: a, tma: plan.uses_tma },

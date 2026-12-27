@@ -4117,8 +4117,17 @@ mod tests {
         let PlanOutcome::Accepted(pro_a_plan) = plan_region(&pro_a_req).unwrap() else {
             panic!("expected grouped_tgmm with prologue_a + split-K epilogue hook accepted");
         };
-        let pro_a_dec = Stage4GemmPlan::decode(&pro_a_plan.backend_config).unwrap();
+        let pro_a_env = crate::stage4_bridge::decode_scratch_envelope(&pro_a_plan.backend_config)
+            .unwrap()
+            .expect("split-K hooked TGMM must wrap its plan in a scratch envelope");
+        let pro_a_dec = Stage4GemmPlan::decode(pro_a_env.inner_config).unwrap();
         assert!(pro_a_dec.hooks.a.is_some() && pro_a_dec.hooks.epilogue.is_some());
+        let pro_a_reencoded = crate::stage4_bridge::encode_scratch_envelope(
+            &pro_a_env.scratch_buffers,
+            &pro_a_dec.encode().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pro_a_reencoded, pro_a_plan.backend_config);
         let pro_a_comp = compile_kernel(&CompileKernelRequest {
             backend_config: pro_a_plan.backend_config,
             target: b300,

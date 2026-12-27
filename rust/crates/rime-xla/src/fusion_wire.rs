@@ -1989,6 +1989,25 @@ mod tests {
             assert!(d_small > 0.0, "hooked TGMM MN-major hook quote must exceed bare TMA: {d_small}");
             assert!(d_wide > d_small, "hooked TGMM replay penalty must grow with tiles_n: {d_wide} vs {d_small}");
 
+            // Hooked B element count (`valid_b`) scales with `ceil(N / tile_m)`, not `G * ceil(N / tile_m)`:
+            // each token belongs to one group, so at fixed `M, N=128, K=128` increasing `G` from 1 to 64
+            // must not inflate the B-hooked quote delta by 64x.
+            let hooks_b = Hooks { epilogue: None, a: None, b: Some(read_a) };
+            let req_g1 = GemmPlanRequest { groups: 1, ..req_small };
+            let req_g64 = GemmPlanRequest { groups: 64, ..req_small };
+            let bare_g1 = plan_grouped_tgmm_called(make_spec(req_g1), facts, Hooks::default()).unwrap();
+            let hook_g1 = plan_grouped_tgmm_called(make_spec(req_g1), facts, hooks_b).unwrap();
+            let bare_g64 = plan_grouped_tgmm_called(make_spec(req_g64), facts, Hooks::default()).unwrap();
+            let hook_g64 = plan_grouped_tgmm_called(make_spec(req_g64), facts, hooks_b).unwrap();
+            assert!(hook_g1.launch_plan.unwrap().uses_tma && !hook_g1.launch_plan.unwrap().b_uses_tma);
+            assert!(hook_g64.launch_plan.unwrap().uses_tma && !hook_g64.launch_plan.unwrap().b_uses_tma);
+            let db_g1 = gemm_plan_seconds(&req_g1, &hook_g1.launch_plan.unwrap(), &facts, hooks_b.reads()).unwrap().unwrap()
+                - gemm_plan_seconds(&req_g1, &bare_g1.launch_plan.unwrap(), &facts, GemmReads::NONE).unwrap().unwrap();
+            let db_g64 = gemm_plan_seconds(&req_g64, &hook_g64.launch_plan.unwrap(), &facts, hooks_b.reads()).unwrap().unwrap()
+                - gemm_plan_seconds(&req_g64, &bare_g64.launch_plan.unwrap(), &facts, GemmReads::NONE).unwrap().unwrap();
+            assert!(db_g1 > 0.0 && db_g64 > 0.0 && db_g64 <= db_g1 * 2.0,
+                "B-hooked quote delta must not multiply by G=64: g1={db_g1} g64={db_g64}");
+
             // Split-K pair sums with gathered B (`GatheredSteps`) also keep `uses_tma == false && b_uses_tma == false`.
             let req_pair = make_req(128, GemmGatherMode::GatheredSteps);
             let pair = plan_grouped_tgmm_pair(

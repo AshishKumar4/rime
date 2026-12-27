@@ -3149,10 +3149,28 @@ pub fn derive_gemm_plan_for_b(
         a_raw: RawOperand::Elements(req.dtype),
         b_raw: RawOperand::Elements(req.dtype),
     };
-    let apart = stages_rows(req, facts.family)
-        || (tgmm_mn_rows(req)
-            && [reads.a, reads.b].into_iter().flatten().all(|raw| matches!(raw, RawOperand::Elements(_))));
+    let apart = stages_apart(req, facts.family, reads);
     plan_gemm_rows(req, facts, read_rows(rows, reads, apart))
+}
+
+/// Whether an optional operand read is element-typed (no sub-byte packed words), which `emit_tgmm_mn_rows_copy`
+/// stages MN-major.
+pub(crate) const fn raw_is_elements(raw: Option<RawOperand>) -> bool {
+    match raw {
+        None | Some(RawOperand::Elements(_)) => true,
+        Some(RawOperand::Packed(_)) => false,
+    }
+}
+
+/// Whether `reads` contains only element-typed operand hooks supported by MN-major `grouped_tgmm` staging.
+pub(crate) const fn tgmm_mn_reads_supported(reads: GemmReads) -> bool {
+    raw_is_elements(reads.a) && raw_is_elements(reads.b)
+}
+
+/// Whether an operand read through a program stages apart from the other operand (`read_rows`'s `apart`):
+/// tensor-core row staging (`stages_rows`) or MN-major `grouped_tgmm` with element-typed reads.
+fn stages_apart(req: GemmPlanRequest, family: NvidiaIsaFamily, reads: GemmReads) -> bool {
+    stages_rows(req, family) || (tgmm_mn_rows(req) && tgmm_mn_reads_supported(reads))
 }
 
 /// `rows` where `reads` names operands read through programs: each lies in its raw slot as its own type and is
