@@ -253,6 +253,7 @@ fn parse_attention_surface(
         separate_dq: false,
         batch_on_x: false,
         gqa_splits: 0,
+        narrow_output: false,
     };
     Ok(Ok(ParsedSurface { surface, bias, fill }))
 }
@@ -944,6 +945,7 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurfac
         separate_dq: false,
         batch_on_x: false,
         gqa_splits: 0,
+        narrow_output: false,
     }, extended))
 }
 
@@ -1428,7 +1430,7 @@ impl Stage4FamilyPlan {
             } => {
                 out.push(TAG_ATTENTION);
                 out.push(match direction {
-                    AttentionDirection::Forward => 0,
+                    AttentionDirection::Forward => if surface.narrow_output { 5 } else { 0 },
                     // A delta call's form after the backward's: 2 of `O`, 3 of the walk's products.
                     AttentionDirection::BackwardDkvDq => 1 + u8::from(surface.delta) + u8::from(surface.delta_products),
                     AttentionDirection::BackwardDq => 4,
@@ -1534,15 +1536,21 @@ impl Stage4FamilyPlan {
                 }
             }
             TAG_ATTENTION => {
-                let (direction, delta, delta_products) = match cur.read_u8()? {
-                    0 => (AttentionDirection::Forward, false, false),
-                    1 => (AttentionDirection::BackwardDkvDq, false, false),
-                    2 => (AttentionDirection::BackwardDkvDq, true, false),
-                    3 => (AttentionDirection::BackwardDkvDq, true, true),
-                    4 => (AttentionDirection::BackwardDq, false, false),
+                let (direction, delta, delta_products, narrow_output) = match cur.read_u8()? {
+                    0 => (AttentionDirection::Forward, false, false, false),
+                    1 => (AttentionDirection::BackwardDkvDq, false, false, false),
+                    2 => (AttentionDirection::BackwardDkvDq, true, false, false),
+                    3 => (AttentionDirection::BackwardDkvDq, true, true, false),
+                    4 => (AttentionDirection::BackwardDq, false, false, false),
+                    5 => (AttentionDirection::Forward, false, false, true),
                     v => return Err(XlaError::Wire(format!("unknown AttentionDirection {v}"))),
                 };
                 let dtype: MmaDType = cur.read_wire()?;
+                if narrow_output && !matches!(dtype, MmaDType::Bf16 | MmaDType::F16) {
+                    return Err(XlaError::Wire(
+                        "Attention narrow_output is only valid for BF16/F16 forward plans".into(),
+                    ));
+                }
                 let mask_tag = cur.read_u8()?;
                 let swizzle: SwizzleMode = cur.read_wire()?;
                 let flags = cur.read_flags_u8(8, "Attention")?;
@@ -1597,6 +1605,12 @@ impl Stage4FamilyPlan {
                         "Attention batch_on_x requires a cache decode surface".into(),
                     ));
                 }
+                if narrow_output && surface.cache.is_some() {
+                    return Err(XlaError::Wire(
+                        "Attention narrow_output is only valid on non-cache prefill forward plans".into(),
+                    ));
+                }
+                surface.narrow_output = narrow_output;
                 surface.separate_dq = separate_dq;
                 surface.batch_on_x = batch_on_x;
                 let dq_tile = if has_dq_tile {
@@ -1804,9 +1818,37 @@ fn build_family_plan(
             };
             let req_value_dim = attrs.take_u32("value_dim", 0)?;
             let output_only = attrs.take_bool("output_only", false)?;
+            let req_output_dtype = attrs.take_str("output_dtype")?;
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
+            let q_wire_dtype = req.operands.first().map(|t| t.dtype);
+            let narrow_output = match (direction, req_output_dtype) {
+                (AttentionDirection::Forward, Some("f32")) => false,
+                (AttentionDirection::Forward, Some("bf16")) => {
+                    if q_wire_dtype != Some(Dtype::Bf16) {
+                        return Ok(Err("rime.attention output_dtype=\"bf16\" requires BF16 queries".into()));
+                    }
+                    true
+                }
+                (AttentionDirection::Forward, Some("f16")) => {
+                    if q_wire_dtype != Some(Dtype::F16) {
+                        return Ok(Err("rime.attention output_dtype=\"f16\" requires F16 queries".into()));
+                    }
+                    true
+                }
+                (AttentionDirection::Forward, Some(other)) => {
+                    return Ok(Err(format!("unsupported rime.attention output_dtype {other:?}: \"f32\", \"bf16\" or \"f16\"")));
+                }
+                (_, Some(_)) => {
+                    return Ok(Err("rime.attention output_dtype is only valid for forward".into()));
+                }
+                (AttentionDirection::Forward, None) => {
+                    matches!(q_wire_dtype, Some(Dtype::Bf16 | Dtype::F16))
+                        && req.results.first().is_some_and(|r| Some(r.dtype) == q_wire_dtype)
+                }
+                (_, None) => false,
+            };
             if direction != AttentionDirection::Forward && cluster_ctas > 1 {
                 return Ok(Err(
                     "Attention backward does not support cluster_ctas > 1".into(),
@@ -1819,7 +1861,7 @@ fn build_family_plan(
                 (Some(false), true) => return Ok(Err("a dropout's D takes its draws, which only the walk's products see: delta_form products".into())),
                 (Some(products), _) => products,
             };
-            let surface = AttentionSurface { delta, delta_products, output_only, dq_only: surface.dq_only || delta, ..surface };
+            let surface = AttentionSurface { delta, delta_products, output_only, dq_only: surface.dq_only || delta, narrow_output, ..surface };
             let shape = match attention_shape(&req.operands, &surface, bias_form, direction, req_value_dim) {
                 Ok(shape) => shape,
                 Err(reason) => return Ok(Err(reason)),
@@ -2171,42 +2213,31 @@ fn build_family_plan(
                                     split_products: surface.highest && dtype == MmaDType::Tf32,
                                     gqa_splits: 1,
                                 };
-                                let quote_secs = |r: &AttentionPlanRequest, p: &AttentionLaunchPlan, splits: u32| {
-                                    attention_plan_seconds_with_surface(
+                                let quote_secs = |label: &str, r: &AttentionPlanRequest, p: &AttentionLaunchPlan, splits: u32| -> Result<f64, String> {
+                                    match attention_plan_seconds_with_surface(
                                         r,
                                         p,
                                         grid_z,
                                         AttentionCostSurface { gqa_splits: splits.max(1), ..base_surface },
                                         &facts,
-                                    )
-                                };
-                                let t_one = match quote_secs(&req_one, &plan_one, one_splits) {
-                                    Ok(Some(secs)) => secs,
-                                    Ok(None) => {
-                                        return Ok(Err("Stage 4 prefill attention planner declined: unpriced one-pass backward".into()));
-                                    }
-                                    Err(err) => {
-                                        return Ok(Err(format!("Stage 4 prefill attention planner declined: {err:?}")));
+                                    ) {
+                                        Ok(Some(secs)) => Ok(secs),
+                                        Ok(None) => Err(format!("Stage 4 prefill attention planner declined: unpriced {label}")),
+                                        Err(err) => Err(format!("Stage 4 prefill attention planner declined: {err:?}")),
                                     }
                                 };
-                                let t_dq = match quote_secs(&req_dq, &plan_dq, 1) {
-                                    Ok(Some(secs)) => secs,
-                                    Ok(None) => {
-                                        return Ok(Err("Stage 4 prefill attention planner declined: unpriced dQ pass".into()));
-                                    }
-                                    Err(err) => {
-                                        return Ok(Err(format!("Stage 4 prefill attention planner declined: {err:?}")));
-                                    }
+                                let t_one = match quote_secs("one-pass backward", &req_one, &plan_one, one_splits) {
+                                    Ok(secs) => secs,
+                                    Err(reason) => return Ok(Err(reason)),
+                                };
+                                let t_dq = match quote_secs("dQ pass", &req_dq, &plan_dq, 1) {
+                                    Ok(secs) => secs,
+                                    Err(reason) => return Ok(Err(reason)),
                                 };
                                 let t_dkv = match &dkv_opt {
-                                    Some((dkv_splits, req_dkv, plan_dkv)) => match quote_secs(req_dkv, plan_dkv, *dkv_splits) {
-                                        Ok(Some(secs)) => secs,
-                                        Ok(None) => {
-                                            return Ok(Err("Stage 4 prefill attention planner declined: unpriced dKV pass".into()));
-                                        }
-                                        Err(err) => {
-                                            return Ok(Err(format!("Stage 4 prefill attention planner declined: {err:?}")));
-                                        }
+                                    Some((dkv_splits, req_dkv, plan_dkv)) => match quote_secs("dKV pass", req_dkv, plan_dkv, *dkv_splits) {
+                                        Ok(secs) => secs,
+                                        Err(reason) => return Ok(Err(reason)),
                                     },
                                     None => 0.0,
                                 };
@@ -6154,5 +6185,61 @@ mod tests {
                 dkv_launch.zeroed_output_indices
             );
         }
+
+        // Prefill `rime.attention(direction="forward")` infers `narrow_output = true` from BF16 result[0]
+        // (and accepts explicit `output_dtype="bf16"`), round-tripping wire tag 5 and emitting BF16 `O`.
+        let narrow_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION.into(),
+            composite_version: 1,
+            target: b200,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 256, 8, 128], false),
+                tensor(Dtype::Bf16, &[2, 256, 2, 128], false),
+                tensor(Dtype::Bf16, &[2, 256, 2, 128], false),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[2, 256, 8, 128], false),
+                tensor(Dtype::F32, &[2, 8, 256], false),
+                tensor(Dtype::F32, &[2, 8, 256], false),
+            ],
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("forward".into())),
+                ("layout".into(), AttrValue::Str("bshd".into())),
+                ("heads".into(), AttrValue::I64(8)),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(1.0 / 128.0_f64.sqrt())),
+                ("output_dtype".into(), AttrValue::Str("bf16".into())),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let narrow_plan = match plan_region(&narrow_req).expect("narrow fwd plan") {
+            PlanOutcome::Accepted(p) => p,
+            PlanOutcome::Declined(reason) => panic!("narrow BF16 prefill forward declined: {reason}"),
+        };
+        let Stage4FamilyPlan::Attention { surface: narrow_surf, .. } =
+            Stage4FamilyPlan::decode(&narrow_plan.backend_config).unwrap()
+        else {
+            panic!("expected Attention plan");
+        };
+        assert!(narrow_surf.narrow_output, "BF16 result[0] must set surface.narrow_output=true");
+        let compiled_narrow = compile_kernel(&CompileKernelRequest {
+            backend_config: narrow_plan.backend_config,
+            target: b200,
+            operands: vec![
+                tensor(Dtype::Bf16, &[2, 256, 8, 128], true),
+                tensor(Dtype::Bf16, &[2, 256, 2, 128], true),
+                tensor(Dtype::Bf16, &[2, 256, 2, 128], true),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[2, 256, 8, 128], true),
+                tensor(Dtype::F32, &[2, 8, 256], true),
+                tensor(Dtype::F32, &[2, 8, 256], true),
+            ],
+            output_aliases: narrow_plan.output_aliases,
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .expect("narrow BF16 prefill forward must compile cleanly");
+        assert_eq!(compiled_narrow.launches.len(), 1);
     }
 }

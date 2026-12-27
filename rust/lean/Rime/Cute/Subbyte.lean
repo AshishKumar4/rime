@@ -162,11 +162,18 @@ theorem block_scale_tiled_offset_128x4_lt {row kb m_tiles k_sf_tiles : ℕ}
   have hin : ((row % 128) % 32) * 16 + ((row % 128) / 32) * 4 + (kb % 4) < 512 := by omega
   nlinarith
 
-/-- `block_scale_tiled_offset_128x4` computes `blockScaleOffsetNat` exactly without panicking. -/
+private theorem u64_checked_add_none_sub {a b : U64} (h : U64.checked_add a b = none) :
+    U64.max < a.val + b.val := by
+  have hs := U64.checked_add_bv_spec a b
+  rw [h] at hs
+  omega
+
+/-- `block_scale_tiled_offset_128x4` computes `blockScaleOffsetNat` exactly without panicking,
+returning `none` iff the true byte offset exceeds `u64::MAX`. -/
 theorem block_scale_tiled_offset_128x4_spec (row k_block k_sf_tiles : U64) :
     subbyte.block_scale_tiled_offset_128x4 row k_block k_sf_tiles ⦃ r =>
       match r with
-      | none => True
+      | none => U64.max < blockScaleOffsetNat row.val k_block.val k_sf_tiles.val
       | some off => off.val = blockScaleOffsetNat row.val k_block.val k_sf_tiles.val ⦄ := by
   unfold subbyte.block_scale_tiled_offset_128x4
   apply WP.spec_bind (U64.div_spec row (by decide : (128#u64).val ≠ 0))
@@ -181,28 +188,64 @@ theorem block_scale_tiled_offset_128x4_spec (row k_block k_sf_tiles : U64) :
   intro k_tile hk_tile
   apply WP.spec_bind (U64.rem_spec k_block (by decide : (4#u64).val ≠ 0))
   intro k_in_tile hk_in
+  have h128 : (128#u64).val = 128 := rfl
+  have h32 : (32#u64).val = 32 := rfl
+  have h4 : (4#u64).val = 4 := rfl
+  have h16 : (16#u64).val = 16 := rfl
+  have h512 : (512#u64).val = 512 := rfl
+  have hm_tile' : m_tile.val = row.val / 128 := by rw [hm_tile, h128]
+  have hm_in' : m_in_tile.val = row.val % 128 := by rw [hm_in, h128]
+  have hlane' : lane.val = row.val % 128 % 32 := by rw [hlane, hm_in', h32]
+  have hrep' : rep.val = row.val % 128 / 32 := by rw [hrep, hm_in', h32]
+  have hk_tile' : k_tile.val = k_block.val / 4 := by rw [hk_tile, h4]
+  have hk_in' : k_in_tile.val = k_block.val % 4 := by rw [hk_in, h4]
+  have hlane_lt : lane.val < 32 := by rw [hlane']; omega
+  have hrep_lt : rep.val < 4 := by rw [hrep']; omega
+  have hkin_lt : k_in_tile.val < 4 := by rw [hk_in']; omega
   simp only [lift, bind_ok]
   cases h0 : U64.checked_mul m_tile k_sf_tiles with
-  | none => simp only [WP.spec_ok]
+  | none =>
+    rw [WP.spec_ok]
+    have hgt := u64_checked_mul_none_sub h0
+    rw [hm_tile'] at hgt
+    unfold blockScaleOffsetNat
+    set prod := (row.val / 128) * k_sf_tiles.val
+    omega
   | some tile_idx =>
     dsimp only
+    have hti0 := u64_checked_mul_some_sub h0
     cases h1 : U64.checked_add tile_idx k_tile with
-    | none => simp only [WP.spec_ok]
+    | none =>
+      rw [WP.spec_ok]
+      have hgt := u64_checked_add_none_sub h1
+      rw [hti0, hm_tile', hk_tile'] at hgt
+      unfold blockScaleOffsetNat
+      set prod := (row.val / 128) * k_sf_tiles.val
+      omega
     | some tile_idx1 =>
       dsimp only
+      have hti1 := u64_checked_add_some_sub h1
       cases h2 : U64.checked_mul tile_idx1 512#u64 with
-      | none => simp only [WP.spec_ok]
+      | none =>
+        rw [WP.spec_ok]
+        have hgt := u64_checked_mul_none_sub h2
+        rw [hti1, hti0, hm_tile', hk_tile', h512] at hgt
+        unfold blockScaleOffsetNat
+        exact Nat.lt_of_lt_of_le hgt
+          (Nat.le_trans (Nat.le_add_right _ _)
+            (Nat.le_trans (Nat.le_add_right _ _) (Nat.le_add_right _ _)))
       | some tile_base =>
         dsimp only
+        have htb := u64_checked_mul_some_sub h2
         cases h3 : U64.checked_mul lane 16#u64 with
-        | none => simp only [WP.spec_ok]
+        | none =>
+          exfalso
+          have hgt := u64_checked_mul_none_sub h3
+          rw [h16, U64.max_eq] at hgt
+          omega
         | some in_tile =>
           dsimp only
-          have h128 : (128#u64).val = 128 := rfl
-          have h32 : (32#u64).val = 32 := rfl
-          have h4 : (4#u64).val = 4 := rfl
-          have hrep_lt : rep.val < 4 := by rw [hrep, hm_in, h128, h32]; omega
-          have hkin_lt : k_in_tile.val < 4 := by rw [hk_in, h4]; omega
+          have hin0 := u64_checked_mul_some_sub h3
           have h4_fit : rep.val * (4#u64).val ≤ U64.max := by
             rw [h4, U64.max_eq]; omega
           step as ⟨r4, hr4⟩
@@ -210,27 +253,28 @@ theorem block_scale_tiled_offset_128x4_spec (row k_block k_sf_tiles : U64) :
             rw [hr4, U64.max_eq]; omega
           step as ⟨r4k, hr4k⟩
           cases h4c : U64.checked_add in_tile r4k with
-          | none => simp only [WP.spec_ok]
+          | none =>
+            exfalso
+            have hgt := u64_checked_add_none_sub h4c
+            rw [hin0, h16, hr4k, hr4, U64.max_eq] at hgt
+            omega
           | some in_tile1 =>
             dsimp only
-            simp only [WP.spec_ok]
+            have hin1 := u64_checked_add_some_sub h4c
+            rw [WP.spec_ok]
             cases h5 : U64.checked_add tile_base in_tile1 with
-            | none => trivial
+            | none =>
+              have hgt := u64_checked_add_none_sub h5
+              unfold blockScaleOffsetNat
+              rw [htb, h512, hti1, hti0, hm_tile', hk_tile', hin1, hin0, h16, hr4k, hr4,
+                hlane', hrep', hk_in'] at hgt
+              simpa [Nat.add_assoc] using hgt
             | some off =>
               dsimp only
               have hoff := u64_checked_add_some_sub h5
-              have hin1 := u64_checked_add_some_sub h4c
-              have hin0 := u64_checked_mul_some_sub h3
-              have htb := u64_checked_mul_some_sub h2
-              have hti1 := u64_checked_add_some_sub h1
-              have hti0 := u64_checked_mul_some_sub h0
               unfold blockScaleOffsetNat
-              rw [hoff, htb, hti1, hti0, hin1, hin0, hr4k, hr4,
-                hm_tile, hlane, hrep, hm_in, hk_tile, hk_in]
-              change ((row.val / 128) * k_sf_tiles.val + k_block.val / 4) * 512 +
-                (row.val % 128 % 32 * 16 + (row.val % 128 / 32 * 4 + k_block.val % 4)) =
-                ((row.val / 128) * k_sf_tiles.val + k_block.val / 4) * 512 +
-                row.val % 128 % 32 * 16 + row.val % 128 / 32 * 4 + k_block.val % 4
-              omega
+              rw [hoff, htb, h512, hti1, hti0, hm_tile', hk_tile', hin1, hin0, h16, hr4k, hr4,
+                hlane', hrep', hk_in']
+              simp [Nat.add_assoc]
 
 end Rime.Cute

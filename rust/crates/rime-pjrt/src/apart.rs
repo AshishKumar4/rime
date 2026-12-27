@@ -22,7 +22,7 @@ use crate::program::{Body, Node, Op, Program, Shape, Value};
 pub(crate) fn write_out(local: &mut Local, viewable: &HashSet<Value>) -> Result<(), Error> {
     let viewable = &named(&local.program, viewable);
     let mut tried = BTreeSet::new();
-    while let Some((at, nth)) = untried(&local.program, &tried) {
+    while let Some((at, nth)) = local.program.untried_loop(&tried) {
         let Op::While { body, .. } = local.program.bodies[at].nodes[nth].op else {
             return Err(Error::internal("an untried loop is no loop"));
         };
@@ -32,29 +32,6 @@ pub(crate) fn write_out(local: &mut Local, viewable: &HashSet<Value>) -> Result<
         }
     }
     Ok(())
-}
-
-/// The body and the place in it of a loop of `program` that is run and whose turn is not among `tried`.
-fn untried(program: &Program, tried: &BTreeSet<usize>) -> Option<(usize, usize)> {
-    let mut open = vec![program.main().body];
-    let mut seen = HashSet::new();
-    while let Some(body) = open.pop() {
-        if !seen.insert(body) {
-            continue;
-        }
-        for (nth, node) in program.bodies[body].nodes.iter().enumerate() {
-            if let Op::While { body: turn, .. } = node.op
-                && !tried.contains(&turn)
-            {
-                return Some((body, nth));
-            }
-            open.extend(node.op.bodies());
-            if let Op::Composite(composite) = &node.op {
-                open.push(program.functions[composite.function].body);
-            }
-        }
-    }
-    None
 }
 
 /// The operand of `node` whose bytes its result is, as they are, where it only names them otherwise: a reshape, a bitcast,
