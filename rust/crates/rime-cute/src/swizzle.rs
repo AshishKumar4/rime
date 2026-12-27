@@ -59,7 +59,9 @@ impl Swizzle {
 
     #[inline]
     pub const fn new(bits: u8, base: u8, shift: u8) -> Option<Self> {
-        if bits <= 16 && base <= 32 && shift >= bits && (base as u16) + (shift as u16) + (bits as u16) <= 64 {
+        let sum = (base as u16) + (shift as u16) + (bits as u16);
+        let span_shift = (base as u16) + (bits as u16);
+        if bits <= 16 && base < 64 && shift >= bits && sum <= 64 && span_shift < 64 {
             Some(Self { bits, base, shift })
         } else {
             None
@@ -68,29 +70,25 @@ impl Swizzle {
 
     /// Atom width in bytes (`1 << base`).
     #[inline]
-    pub const fn atom_bytes(self) -> u32 {
-        1u32 << self.base
+    pub const fn atom_bytes(self) -> u64 {
+        1u64 << self.base
     }
 
     /// Swizzle span width in bytes (`0` when `bits == 0`, else `1 << (base + bits)`).
     #[inline]
-    pub const fn span_bytes(self) -> u32 {
+    pub const fn span_bytes(self) -> u64 {
         if self.bits == 0 {
             0
         } else {
-            1u32 << (self.base + self.bits)
+            1u64 << (self.base + self.bits)
         }
     }
 
-    /// Applies the swizzle permutation to a 32-bit byte offset.
+    /// Applies the swizzle permutation to a 32-bit byte offset (total across the full `u64`
+    /// swizzle parameter domain without shift overflow).
     #[inline]
     pub const fn apply(self, offset: u32) -> u32 {
-        if self.bits == 0 {
-            return offset;
-        }
-        let mask = (1u32 << self.bits) - 1;
-        let hi = (offset >> (self.base + self.shift)) & mask;
-        offset ^ (hi << self.base)
+        self.apply_u64(offset as u64) as u32
     }
 
     /// Applies the swizzle permutation to a 64-bit byte offset.
@@ -416,6 +414,15 @@ mod tests {
                 assert_eq!(s.apply(s.apply(addr)), addr);
             }
         }
+        // High-bit u64 swizzle parameters (base >= 32, base + shift >= 32) never overflow shifts.
+        let wide = Swizzle::new(2, 32, 4).expect("valid u64-domain swizzle");
+        assert_eq!(wide.atom_bytes(), 1u64 << 32);
+        assert_eq!(wide.span_bytes(), 1u64 << 34);
+        let addr = (3u64 << 36) | (1u64 << 32) | 0x1234;
+        assert_eq!(wide.apply_u64(wide.apply_u64(addr)), addr);
+        assert_eq!(wide.apply(0x1234), 0x1234);
+        assert_eq!(Swizzle::new(1, 63, 1), None);
+        assert_eq!(Swizzle::new(2, 62, 1), None);
     }
 
     #[test]

@@ -401,6 +401,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rime-cute"
+version = "0.2.23-rc.6"
+
+[[package]]
 name = "rime-facts"
 version = "0.2.23-rc.6"
 dependencies = [
@@ -437,6 +441,7 @@ name = "rime-ptx"
 version = "0.2.23-rc.6"
 dependencies = [
  "blake3",
+ "rime-cute",
  "rime-facts",
  "rime-fs",
  "rime-schedule",
@@ -460,6 +465,7 @@ dependencies = [
 name = "rime-schedule"
 version = "0.2.23-rc.6"
 dependencies = [
+ "rime-cute",
  "rime-facts",
 ]
 
