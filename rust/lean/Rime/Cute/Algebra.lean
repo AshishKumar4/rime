@@ -151,15 +151,15 @@ private theorem crd2idxMod_append (ms : List layout.Mode) (m : layout.Mode) (idx
       crd2idxMod ms idx + ((idx / modeListSize ms) % m.shape.val) * m.stride.val := by
   unfold crd2idxMod
   rw [List.length_append, List.length_singleton]
-  unfold crd2idxModPrefix
   have htake : (ms ++ [m]).take ms.length = ms := List.take_left
   have hpre : crd2idxModPrefix (ms ++ [m]) idx ms.length = crd2idxModPrefix ms idx ms.length := by
     have := crd2idxModPrefix_take (ms ++ [m]) idx ms.length ms.length le_rfl
-    rwa [htake] at this
+    rw [htake] at this
+    exact this.symm
   have hget : (ms ++ [m])[ms.length]! = m := by
     rw [getElem!_pos (ms ++ [m]) ms.length (by simp)]
     simp
-  rw [hpre, htake, hget]
+  simp only [crd2idxModPrefix, hpre, htake, hget]
 
 private theorem crd2idxMod_cons (m : layout.Mode) (ms : List layout.Mode) (idx : ℕ) :
     crd2idxMod (m :: ms) idx =
@@ -201,7 +201,9 @@ private theorem crd2idxMod_eq_crd2idx (ms : List layout.Mode) (idx : ℕ)
     have hk : k < ms.length := by omega
     have htake : ms.take (k + 1) = ms := List.take_of_length_le (by omega)
     have hsz : modeListSize ms = modeListSize (ms.take k) * (ms[k]!).shape.val := by
-      rw [← htake, modeListSize_take_succ ms hk]
+      calc modeListSize ms
+        _ = modeListSize (ms.take (k + 1)) := by rw [htake]
+        _ = modeListSize (ms.take k) * (ms[k]!).shape.val := modeListSize_take_succ ms hk
     have hpos_pre : 0 < modeListSize (ms.take k) :=
       modeListSize_take_pos ms k (fun j hj _ => hok j (by omega))
     have hrem : idx / modeListSize (ms.take k) < (ms[k]!).shape.val :=
@@ -236,10 +238,10 @@ private theorem modeEquiv_trans {l₁ l₂ l₃ : List layout.Mode}
   refine ⟨fun i => σ2 (σ1 i), fun k => τ1 (τ2 k), fun i hi => ?_, fun k hk => ?_⟩
   · obtain ⟨h1, ht1, hc1⟩ := hσ1 i hi
     obtain ⟨h2, ht2, hc2⟩ := hσ2 (σ1 i) h1
-    exact ⟨h2, by rw [ht2, ht1], hc2.trans hc1⟩
+    exact ⟨h2, by dsimp only; rw [ht2, ht1], hc2.trans hc1⟩
   · obtain ⟨h2, hs2⟩ := hτ2 k hk
     obtain ⟨h1, hs1⟩ := hτ1 (τ2 k) h2
-    exact ⟨h1, by rw [hs1, hs2]⟩
+    exact ⟨h1, by dsimp only; rw [hs1, hs2]⟩
 
 private theorem modeEquiv_cons (m : layout.Mode) (hm : ModeOk m)
     {l₁ l₂ : List layout.Mode} (h : ModeEquiv l₁ l₂) :
@@ -266,8 +268,10 @@ private theorem modeEquiv_cons (m : layout.Mode) (hm : ModeOk m)
       rw [Nat.mul_succ] at hle
       dsimp only [v]; omega
     refine ⟨hv_lt, ?_, ?_⟩
-    · rw [hv_mod, hv_div, hτσ, Nat.add_comm, Nat.div_add_mod]
-    · rw [crd2idxMod_cons, crd2idxMod_cons, hv_mod, hv_div, hcrd]
+    · dsimp only
+      rw [hv_mod, hv_div, hτσ, Nat.add_comm, Nat.div_add_mod]
+    · dsimp only
+      rw [crd2idxMod_cons, crd2idxMod_cons, hv_mod, hv_div, hcrd]
   · rw [modeListSize_cons] at hj ⊢
     have hq : j / m.shape.val < modeListSize l₂ := Nat.div_lt_of_lt_mul hj
     have hr : j % m.shape.val < m.shape.val := Nat.mod_lt j hmpos
@@ -285,6 +289,7 @@ private theorem modeEquiv_cons (m : layout.Mode) (hm : ModeOk m)
       rw [Nat.mul_succ] at hle
       dsimp only [v]; omega
     refine ⟨hv_lt, ?_⟩
+    dsimp only
     rw [hv_mod, hv_div, hστ, Nat.add_comm, Nat.div_add_mod]
 
 private theorem modeEquiv_swap (x y : layout.Mode) (l : List layout.Mode)
@@ -361,7 +366,7 @@ private theorem modeEquiv_append_unit (l : List layout.Mode) (m : layout.Mode) (
   · rw [modeListSize_append, hm, Nat.mul_one] at hi
     refine ⟨hi, rfl, ?_⟩
     rw [crd2idxMod_append, hm]
-    simp
+    simp [Nat.mod_one]
   · rw [modeListSize_append, hm, Nat.mul_one]
     exact ⟨hj, rfl⟩
 
@@ -369,13 +374,13 @@ private theorem modeEquiv_append_right {l₁ l₂ : List layout.Mode} (h : ModeE
     (m : layout.Mode) (hm : ModeOk m) (hok1 : ∀ x ∈ l₁, ModeOk x) (hok2 : ∀ x ∈ l₂, ModeOk x) :
     ModeEquiv (l₁ ++ [m]) (l₂ ++ [m]) := by
   have h1 : ModeEquiv (l₁ ++ [m]) (m :: l₁) :=
-    modeEquiv_of_perm (List.perm_append_singleton m l₁).symm (fun x hx => by
+    modeEquiv_of_perm (List.perm_append_singleton m l₁) (fun x hx => by
       rw [List.mem_append, List.mem_singleton] at hx
       rcases hx with hx' | rfl
       · exact hok1 x hx'
       · exact hm)
   have h2 : ModeEquiv (m :: l₂) (l₂ ++ [m]) :=
-    modeEquiv_of_perm (List.perm_append_singleton m l₂) (fun x hx => by
+    modeEquiv_of_perm (List.perm_append_singleton m l₂).symm (fun x hx => by
       rcases List.mem_cons.mp hx with rfl | hx'
       · exact hm
       · exact hok2 x hx')
@@ -415,27 +420,43 @@ list permutation. -/
 private theorem list_set_swap_perm {α : Type} [Inhabited α] (l : List α) (i : ℕ) (x : α)
     (hi : i + 1 < l.length) :
     ((l.set (i + 1) l[i]!).set i x).Perm (l.set (i + 1) x) := by
-  have htake : l = l.take i ++ [l[i]!, l[i + 1]!] ++ l.drop (i + 2) := by
-    have h1 : l.take (i + 1) = l.take i ++ [l[i]!] := by
-      rw [List.take_succ_eq_append_getElem (by omega), getElem!_pos l i (by omega)]
-    have h2 : l.take (i + 2) = l.take (i + 1) ++ [l[i + 1]!] := by
-      rw [List.take_succ_eq_append_getElem hi, getElem!_pos l (i + 1) hi]
-    have h3 : l.take (i + 2) ++ l.drop (i + 2) = l := List.take_append_drop (i + 2) l
-    rw [← h3, h2, h1]
-    simp [List.append_assoc]
   have hlen_t : (l.take i).length = i := List.length_take_of_le (by omega)
   have hL : (l.set (i + 1) l[i]!).set i x = l.take i ++ [x, l[i]!] ++ l.drop (i + 2) := by
-    conv_lhs => rw [htake]
-    simp only [List.append_assoc, List.cons_append, List.nil_append]
-    rw [List.set_append_right (by omega), hlen_t, show i + 1 - i = 1 by omega]
-    simp only [List.set_cons_succ, List.set_cons_zero]
-    rw [List.set_append_right (by omega), hlen_t, Nat.sub_self]
-    simp [List.set_cons_zero]
+    apply List.ext_getElem
+    · simp [List.length_take, List.length_drop]; omega
+    · intro j hj1 hj2
+      simp only [List.getElem_set, List.append_assoc, List.cons_append, List.nil_append]
+      rcases Nat.lt_trichotomy j i with hjlt | rfl | hjgt
+      · rw [if_neg' (by omega), if_neg' (by omega), List.getElem_append_left (by omega),
+          List.getElem_take]
+      · rw [if_pos' rfl, List.getElem_append_right (le_of_eq hlen_t)]
+        simp only [hlen_t, Nat.sub_self, List.getElem_cons_zero]
+      · by_cases hj1eq : j = i + 1
+        · subst hj1eq
+          rw [if_neg' (by omega), if_pos' rfl, List.getElem_append_right (by omega)]
+          simp only [hlen_t, Nat.add_sub_cancel_left, List.getElem_cons_succ, List.getElem_cons_zero]
+        · rw [if_neg' (by omega), if_neg' (by omega), List.getElem_append_right (by omega)]
+          have hge2 : j - i = (j - (i + 2)) + 2 := by omega
+          simp only [hlen_t, hge2, List.getElem_cons_succ, List.getElem_drop]
+          congr 1; omega
   have hR : l.set (i + 1) x = l.take i ++ [l[i]!, x] ++ l.drop (i + 2) := by
-    conv_lhs => rw [htake]
-    simp only [List.append_assoc, List.cons_append, List.nil_append]
-    rw [List.set_append_right (by omega), hlen_t, show i + 1 - i = 1 by omega]
-    simp only [List.set_cons_succ, List.set_cons_zero]
+    apply List.ext_getElem
+    · simp [List.length_take, List.length_drop]; omega
+    · intro j hj1 hj2
+      simp only [List.getElem_set, List.append_assoc, List.cons_append, List.nil_append]
+      rcases Nat.lt_trichotomy j i with hjlt | rfl | hjgt
+      · rw [if_neg' (by omega), List.getElem_append_left (by omega), List.getElem_take]
+      · rw [if_neg' (by omega), List.getElem_append_right (le_of_eq hlen_t)]
+        simp only [hlen_t, Nat.sub_self, List.getElem_cons_zero]
+        rw [getElem!_pos l j (by omega)]
+      · by_cases hj1eq : j = i + 1
+        · subst hj1eq
+          rw [if_pos' rfl, List.getElem_append_right (by omega)]
+          simp only [hlen_t, Nat.add_sub_cancel_left, List.getElem_cons_succ, List.getElem_cons_zero]
+        · rw [if_neg' (by omega), List.getElem_append_right (by omega)]
+          have hge2 : j - i = (j - (i + 2)) + 2 := by omega
+          simp only [hlen_t, hge2, List.getElem_cons_succ, List.getElem_drop]
+          congr 1; omega
   rw [hL, hR]
   have hswap : ([x, l[i]!] : List α).Perm [l[i]!, x] := List.Perm.swap l[i]! x []
   exact (List.Perm.append_left (l.take i) hswap).append_right (l.drop (i + 2))
@@ -463,7 +484,7 @@ private theorem insert_mode_spec (active : alloc.vec.Vec layout.Mode) (mode : la
       by_cases hpos : at_ > 0#usize
       swap
       · simp only [hpos, ↓reduceIte, WP.spec_ok]
-        exact ⟨rfl, hat, hperm⟩
+        exact ⟨trivial, hat, hperm⟩
       have hat_pos : 0 < at_.val := by scalar_tac
       simp only [hpos, ↓reduceIte]
       step as ⟨i, hi⟩
@@ -471,12 +492,11 @@ private theorem insert_mode_spec (active : alloc.vec.Vec layout.Mode) (mode : la
       by_cases hgt : m.stride > mode.stride
       swap
       · simp only [hgt, ↓reduceIte, WP.spec_ok]
-        exact ⟨rfl, hat, hperm⟩
+        exact ⟨trivial, hat, hperm⟩
       simp only [hgt, ↓reduceIte]
       step with alloc.vec.Vec.index_usize_spec as ⟨m1, hm1⟩
       have hm1v : a.val[i.val]! = m1 := by rw [getElem!_pos a.val i.val (by omega), hm1]
       step with alloc.vec.Vec.index_mut_usize_spec as ⟨_, back, _, hback⟩
-      rw [WP.spec_ok]
       have hset : (back m1).val = a.val.set at_.val a.val[i.val]! := by
         rw [hback, alloc.vec.Vec.set_val_eq, hm1v]
       refine ⟨by rw [hset, List.length_set]; omega, ?_, by omega⟩
@@ -484,15 +504,24 @@ private theorem insert_mode_spec (active : alloc.vec.Vec layout.Mode) (mode : la
       have hat_eq : at_.val = i.val + 1 := by omega
       rw [hat_eq] at hperm ⊢
       exact (list_set_swap_perm a.val i.val mode (by omega)).trans hperm
-    · refine ⟨by rw [hlen1, alloc.vec.Vec.len_val]; omega, ?_⟩
-      rw [hactive1, alloc.vec.Vec.len_val, List.set_append_right (by omega), Nat.sub_self]
-      simp only [List.set_cons_zero]
+    · have hact_l : active.length = active.val.length := rfl
+      refine ⟨by rw [hlen1, alloc.vec.Vec.len_val]; omega, ?_⟩
+      have hset_end : (active.val ++ [mode]).set active.val.length mode = active.val ++ [mode] := by
+        apply List.ext_getElem
+        · simp
+        · intro j hj1 hj2
+          rw [List.getElem_set]
+          by_cases hjeq : active.val.length = j
+          · rw [if_pos' hjeq, List.getElem_append_right (by omega)]
+            simp [hjeq]
+          · rw [if_neg' hjeq]
+      rw [hactive1, alloc.vec.Vec.len_val, hact_l, hset_end]
       exact List.perm_append_singleton mode active.val
   · rintro ⟨a2, m2, at2⟩ ⟨hm2, hat2, hperm2⟩
     dsimp only at hm2 hat2 hperm2 ⊢
     subst hm2
     step with alloc.vec.Vec.index_mut_usize_spec as ⟨_, back, _, hback⟩
-    rw [WP.spec_ok, hback, alloc.vec.Vec.set_val_eq]
+    rw [hback, alloc.vec.Vec.set_val_eq]
     exact hperm2
 
 private theorem ordered_modes_spec (self : layout.FlatLayout) :
@@ -535,6 +564,7 @@ private theorem ordered_modes_spec (self : layout.FlatLayout) :
       swap
       · rw [if_neg' (fun h => hlt ((vlt_len_iff _ _).mp h)), WP.spec_ok]
         intro hieq
+        dsimp only at hieq ⊢
         have htake : self.modes.val.take i.val = self.modes.val := List.take_of_length_le (by omega)
         refine ⟨fun m hm => ?_, by omega, hgt1, by rwa [htake] at hsz, by rwa [htake] at hsp,
           by rwa [htake] at hpos_sz, by rwa [htake] at heqv⟩
@@ -585,7 +615,7 @@ private theorem ordered_modes_spec (self : layout.FlatLayout) :
               posModeSize_take_succ self.modes.val (by omega), hmv, Nat.mul_comm]
           · rw [htake_s]
             have h1 := modeEquiv_append_right heqv m hmpos htake_ok hact_ok
-            have h2 := modeEquiv_of_perm ((List.perm_append_singleton m act.val).symm.trans hperm.symm)
+            have h2 := modeEquiv_of_perm ((List.perm_append_singleton m act.val).trans hperm.symm)
               (fun x hx => by
                 rw [List.mem_append, List.mem_singleton] at hx
                 rcases hx with hx' | rfl
@@ -609,8 +639,13 @@ private theorem ordered_modes_spec (self : layout.FlatLayout) :
         rcases Nat.lt_or_ge j i.val with h | h
         · exact hok j h
         · rw [show j = i.val by omega, hmv]; exact hmpos
-    · exact ⟨Nat.zero_le _, by simp, fun j hj => absurd hj (Nat.not_lt_zero _),
-        fun _ h => nomatch h, rfl, rfl, rfl, modeEquiv_refl []⟩
+    · have hempty :
+          (alloc.vec.Vec.with_capacity layout.Mode (alloc.vec.Vec.len self.modes)).val = [] := by
+        simp [alloc.vec.Vec.with_capacity]
+      refine ⟨Nat.zero_le _, by simp [hempty], fun j hj => absurd hj (Nat.not_lt_zero _),
+        fun _ h => by simp [hempty] at h,
+        by simp [hempty, modeListSize], by simp [hempty, modeListSpanSum],
+        by simp [hempty, posModeSize], by simp [hempty]; exact modeEquiv_refl []⟩
   · rintro ⟨act, i1⟩ h
     by_cases heq : i1 = alloc.vec.Vec.len self.modes
     · have hieq : i1.val = self.modes.length := by
@@ -642,12 +677,11 @@ theorem flat_layout_contiguous_stride_spec (self : layout.FlatLayout) :
   cases r with
   | Err e =>
     simp [core.result.Result.Insts.CoreOpsTry.branch,
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual,
-      core.convert.FromSame, WP.spec_ok]
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
   | Ok act =>
     obtain ⟨hok, _, hgt1, hsz, hsp, _, heqv⟩ := hr
     have hself_j : ∀ j < self.modes.val.length, ModeOk (self.modes.val[j]!) := fun j hj =>
-      hok _ (by rw [getElem!_pos _ _ hj]; exact List.getElem_mem hj)
+      hok _ (by rw [getElem!_pos self.modes.val j hj]; exact List.getElem_mem hj)
     have hact_ok : ∀ m ∈ act.val, ModeOk m := fun m hm => by
       have := hgt1 m hm; unfold ModeOk; omega
     simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
@@ -697,6 +731,8 @@ theorem flat_layout_contiguous_stride_spec (self : layout.FlatLayout) :
             swap
             · rw [if_neg' (fun h => hlt ((vlt_len_iff _ _).mp h)), WP.spec_ok]
               intro hovf hkeq
+              dsimp only at hovf hkeq
+              have hact_len : act.val.length = act.length := rfl
               have htake : act.val.take k.val = act.val := List.take_of_length_le (by omega)
               obtain ⟨_, hspan_all, hstr_all⟩ := hinv hovf
               refine ⟨by rwa [htake] at hspan_all, fun j hj => hstr_all j (by omega)⟩
@@ -722,12 +758,12 @@ theorem flat_layout_contiguous_stride_spec (self : layout.FlatLayout) :
               step as ⟨k1, hk1⟩
               obtain ⟨hexp, hspan_k, hstr_k⟩ := hinv rfl
               have hmk_pos : 1 < mk.shape.val :=
-                hgt1 mk (by rw [← hmkv, getElem!_pos _ _ (by omega)]; exact List.getElem_mem (by omega))
+                hgt1 mk (by rw [← hmkv, getElem!_pos act.val k.val (by omega)]; exact List.getElem_mem (by omega))
               have hsz_pos : 0 < modeListSize (act.val.take k.val) :=
                 modeListSize_take_pos act.val k.val (fun j hj hjl => by
-                  have h1 := hgt1 (act.val[j]!) (by rw [getElem!_pos _ _ hjl]; exact List.getElem_mem hjl)
+                  have h1 := hgt1 (act.val[j]!) (by rw [getElem!_pos act.val j hjl]; exact List.getElem_mem hjl)
                   unfold ModeOk; omega)
-              refine ⟨by omega, fun _ => ⟨?_, ?_, fun j hj => ?_⟩, by simp; omega⟩
+              refine ⟨by omega, fun _ => ⟨?_, ?_, fun j hj => ?_⟩, ?_⟩
               · rw [hk1, modeListSize_take_succ act.val (by omega), hmkv, u64_checked_mul_some hmul,
                   hexp, Nat.mul_assoc]
               · rw [hk1, modeListSpanSum_take_succ act.val (by omega),
@@ -748,19 +784,28 @@ theorem flat_layout_contiguous_stride_spec (self : layout.FlatLayout) :
               · rcases Nat.lt_or_ge j k.val with h | h
                 · exact hstr_k j h
                 · rw [show j = k.val by omega, hmkv, hmatch, hexp]
+              · simp only [Bool.false_eq_true, ↓reduceIte]
+                omega
           · exact ⟨Nat.zero_le _, fun _ => ⟨by simp [modeListSize], by simp [modeListSpanSum, modeListSize],
               fun j hj => absurd hj (Nat.not_lt_zero _)⟩⟩
         · rintro ⟨k, ovf⟩ h
-          rcases ovf with _ | _
-          · by_cases hkeq : k = alloc.vec.Vec.len act
+          dsimp only at h
+          change (if ovf = true then ok (core.result.Result.Err layout.LayoutError.Overflow)
+            else if k = alloc.vec.Vec.len act then ok (core.result.Result.Ok (some m0.stride))
+            else ok (core.result.Result.Ok none)) ⦃ _ ⦄
+          by_cases hovf : ovf = true
+          · rw [if_pos' hovf, WP.spec_ok]; trivial
+          · rw [if_neg' hovf]
+            have hovf_f : ovf = false := Bool.eq_false_iff.mpr hovf
+            by_cases hkeq : k = alloc.vec.Vec.len act
             · have hk' : k.val = act.length := by
                 have := congrArg UScalar.val hkeq
                 rwa [alloc.vec.Vec.len_val] at this
-              obtain ⟨hspan_all, hstr_all⟩ := h rfl hk'
+              obtain ⟨hspan_all, hstr_all⟩ := h hovf_f hk'
               rw [hsp, hsz] at hspan_all
               have hact_lin := contiguous_crd2idxMod act.val m0.stride.val hact_ok hstr_all
               obtain ⟨σ, τ, hσ, hτ⟩ := heqv
-              simp only [hkeq, ↓reduceIte, WP.spec_ok]
+              rw [if_pos' hkeq, WP.spec_ok]
               refine ⟨hok, hs0, hspan_all, fun i j hi hj hcrd => ?_, fun idx hidx => ?_⟩
               · rw [← crd2idxMod_eq_crd2idx self.modes.val i hself_j hi,
                   ← crd2idxMod_eq_crd2idx self.modes.val j hself_j hj] at hcrd
@@ -776,8 +821,13 @@ theorem flat_layout_contiguous_stride_spec (self : layout.FlatLayout) :
                 have hc := (hσ (τ idx) hτlt).2.2
                 rw [hστ] at hc
                 rw [← hc, hact_lin idx hidx']
-            · simpa [hkeq] using hok
-          · simp
+            · rw [if_neg' hkeq, WP.spec_ok]; exact hok
+
+private theorem opt_u64_eq_spec (a b : Option U64) :
+    core.option.Option.Insts.CoreCmpPartialEqOption.eq core.cmp.PartialEqU64 a b ⦃ r =>
+      r = true ↔ a = b ⦄ := by
+  cases a <;> cases b <;>
+    simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq, WP.spec_ok]
 
 /-- `is_contiguous` returning `Ok true` guarantees `FlatLayoutOk`, `cosize = size`, and that
 `crd2idx` is a bijection `[0, size) ↔ [0, size)`. -/
@@ -799,24 +849,27 @@ theorem flat_layout_is_contiguous_spec (self : layout.FlatLayout) :
   cases r with
   | Err e =>
     simp [core.result.Result.Insts.CoreOpsTry.branch,
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual,
-      core.convert.FromSame, WP.spec_ok]
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
   | Ok opt =>
     simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
+    step with opt_u64_eq_spec opt (some 1#u64) as ⟨eq1, heq1⟩
     cases opt with
     | none =>
-      simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq, WP.spec_ok, hr]
+      have hf : eq1 = false := by
+        cases h : eq1
+        · rfl
+        · exact nomatch (heq1.mp h)
+      rw [hf]; exact hr
     | some s =>
       obtain ⟨hok, _, hsp, hinj, hsurj⟩ := hr
-      simp only [core.option.Option.Insts.CoreCmpPartialEqOption.eq, core.cmp.PartialEqU64,
-        UScalar.beq, bind_ok, WP.spec_ok]
-      by_cases hs1 : s = 1#u64
-      · have h1 : s.val = 1 := by rw [hs1]; rfl
+      cases h : eq1
+      · exact hok
+      · have hs1 : s = 1#u64 := Option.some.inj (heq1.mp h)
+        have h1 : s.val = 1 := by rw [hs1]; rfl
         have hpos : 0 < modeListSize self.modes.val := by
           have := modeListSize_take_pos self.modes.val self.modes.val.length
-            (fun j hj hjl => hok _ (by rw [getElem!_pos _ _ hjl]; exact List.getElem_mem hjl))
+            (fun j hj hjl => hok _ (by rw [getElem!_pos self.modes.val j hjl]; exact List.getElem_mem hjl))
           rwa [List.take_length] at this
-        simp only [hs1, beq_self_eq_true]
         refine ⟨hok, ?_, hinj, fun y hy => ?_⟩
         · unfold modeListCosize
           rw [hsp, h1, Nat.one_mul]
@@ -824,8 +877,6 @@ theorem flat_layout_is_contiguous_spec (self : layout.FlatLayout) :
         · obtain ⟨i, hi, heq⟩ := hsurj y hy
           rw [h1, Nat.one_mul] at heq
           exact ⟨i, hi, heq⟩
-      · have hne : (s == 1#u64) = false := beq_false_of_ne hs1
-        simpa [hne] using hok
 
 /-- `is_bijective` returning `Ok true` guarantees `FlatLayoutOk`, `cosize = size`, and that
 `crd2idx` is a bijection `[0, size) ↔ [0, size)`. -/
@@ -945,8 +996,8 @@ theorem flat_layout_coalesce_spec (self : layout.FlatLayout) :
           · rw [hi1, htake_s, modeListSize_append, hm1, Nat.mul_one, hsz]
           · rw [hi1, htake_s, modeListSpanSum_append, hm1]
             simpa using hsp
-          · rw [hi1, htake_s, crd2idxMod_append, hm1]
-            simpa using hcrd idx
+          · rw [hi1, htake_s, crd2idxMod_append, hm1, Nat.mod_one, Nat.zero_mul, Nat.add_zero]
+            exact hcrd idx
         simp only [hmgt1, ite_true]
         have hpush_ok : ∀ (out1 : alloc.vec.Vec layout.Mode),
             out1.val = out.val ++ [m] →
@@ -966,10 +1017,9 @@ theorem flat_layout_coalesce_spec (self : layout.FlatLayout) :
           · rw [hout1, htake_s, crd2idxMod_append, crd2idxMod_append, hcrd idx, hsz]
         by_cases hnonemp : alloc.vec.Vec.len out > 0#usize
         swap
-        · simp only [hnonemp, ite_false]
+        · rw [if_neg' hnonemp]
           have hroom : out.val.length < Usize.max := by scalar_tac
           step with alloc.vec.Vec.push_spec as ⟨out1, hout1⟩
-          simp only [bind_ok]
           step as ⟨i1, hi1⟩
           obtain ⟨hl1, ho1, hs1, hsp1, hc1⟩ := hpush_ok out1 hout1
           refine ⟨by omega, by omega, fun _ => ⟨fun j hj => ?_, ho1, by rw [hi1]; exact hs1,
@@ -980,27 +1030,23 @@ theorem flat_layout_coalesce_spec (self : layout.FlatLayout) :
         have hout_pos : 0 < out.val.length := by
           have := (UScalar.lt_equiv _ _).mp hnonemp
           rwa [alloc.vec.Vec.len_val] at this
-        simp only [hnonemp, ite_true]
+        rw [if_pos' hnonemp]
         step as ⟨last_i, hlast_i⟩
         have hlast_eq : last_i.val = out.val.length - 1 := by
-          rw [hlast_i, alloc.vec.Vec.len_val]; rfl
+          rw [hlast_i, alloc.vec.Vec.len_val]
         step with alloc.vec.Vec.index_usize_spec as ⟨m1, hm1⟩
         step with alloc.vec.Vec.index_usize_spec as ⟨m2, hm2⟩
-        have hm12 : m1 = m2 := by rw [hm1, hm2]
+        have hm12 : m1 = m2 := hm1.trans hm2.symm
         subst hm12
         simp only [lift, bind_ok]
-        have hsplit_out : out.val = out.val.take last_i.val ++ [m1] := by
-          have h1 : out.val.take (last_i.val + 1) = out.val := List.take_of_length_le (by omega)
-          rw [← h1, List.take_succ_eq_append_getElem (by omega), hm1]
         have hm1_ok : ModeOk m1 :=
           hout_ok m1 (by rw [hm1]; exact List.getElem_mem (by omega))
-        cases hmul_st : U64.checked_mul m1.shape m1.stride with
-        | none =>
-          simp only [core.option.Option.Insts.CoreCmpPartialEqOption.eq, bind_ok,
-            Bool.false_eq_true, ite_false]
+        step with opt_u64_eq_spec (U64.checked_mul m1.shape m1.stride) (some m.stride) as ⟨eqb, heqb⟩
+        by_cases heqt : eqb = true
+        swap
+        · rw [if_neg' heqt]
           have hroom : out.val.length < Usize.max := by scalar_tac
           step with alloc.vec.Vec.push_spec as ⟨out1, hout1⟩
-          simp only [bind_ok]
           step as ⟨i1, hi1⟩
           obtain ⟨hl1, ho1, hs1, hsp1, hc1⟩ := hpush_ok out1 hout1
           refine ⟨by omega, by omega, fun _ => ⟨fun j hj => ?_, ho1, by rw [hi1]; exact hs1,
@@ -1008,100 +1054,100 @@ theorem flat_layout_coalesce_spec (self : layout.FlatLayout) :
           rcases Nat.lt_or_ge j i.val with h | h
           · exact hok j h
           · rw [show j = i.val by omega, hmv]; exact hmpos
-        | some prod_st =>
-          have hprod_st := u64_checked_mul_some hmul_st
-          simp only [core.option.Option.Insts.CoreCmpPartialEqOption.eq, core.cmp.PartialEqU64,
-            UScalar.beq, bind_ok]
-          by_cases hst_eq : prod_st = m.stride
-          swap
-          · have hne : (prod_st == m.stride) = false := beq_false_of_ne hst_eq
-            simp only [hne, Bool.false_eq_true, ite_false]
-            have hroom : out.val.length < Usize.max := by scalar_tac
-            step with alloc.vec.Vec.push_spec as ⟨out1, hout1⟩
-            simp only [bind_ok]
-            step as ⟨i1, hi1⟩
-            obtain ⟨hl1, ho1, hs1, hsp1, hc1⟩ := hpush_ok out1 hout1
-            refine ⟨by omega, by omega, fun _ => ⟨fun j hj => ?_, ho1, by rw [hi1]; exact hs1,
-              by rw [hi1]; exact hsp1, fun idx => by rw [hi1]; exact hc1 idx⟩, by simp; omega⟩
-            rcases Nat.lt_or_ge j i.val with h | h
+        rw [if_pos' heqt]
+        have hm_stride_eq : m.stride.val = m1.shape.val * m1.stride.val :=
+          u64_checked_mul_some (heqb.mp heqt)
+        step with alloc.vec.Vec.index_usize_spec as ⟨m3, hm3⟩
+        have hm13 : m3 = m1 := hm3.trans hm1.symm
+        rw [hm13]
+        cases hmul_sh : U64.checked_mul m1.shape m.shape with
+        | none =>
+          dsimp only
+          step as ⟨i1, hi1⟩
+          refine ⟨by omega, by omega, fun h => (nomatch h), by simp; omega⟩
+        | some new_sh =>
+          dsimp only
+          have hnew_sh := u64_checked_mul_some hmul_sh
+          step with alloc.vec.Vec.index_mut_usize_spec as ⟨old, hm4, hback⟩
+          obtain ⟨m4, back⟩ := old
+          dsimp only at hm4 hback
+          have hm14 : m4 = m1 := hm4.trans hm1.symm
+          rw [hm14]
+          step as ⟨i1, hi1⟩
+          have hsplit_out : out.val = out.val.take last_i.val ++ [m1] := by
+            have h1 : out.val.take (last_i.val + 1) = out.val := List.take_of_length_le (by omega)
+            exact h1.symm.trans (by rw [List.take_succ_eq_append_getElem (by omega), hm1])
+          set merged : layout.Mode := { shape := new_sh, stride := m1.stride }
+          have hout2 : (back merged).val = out.val.take last_i.val ++ [merged] := by
+            rw [hback, alloc.vec.Vec.set_val_eq]
+            apply List.ext_getElem
+            · simp [List.length_take]; omega
+            · intro j hj1 hj2
+              rw [List.getElem_set]
+              have hlen_take : (out.val.take last_i.val).length = last_i.val :=
+                List.length_take_of_le (by omega)
+              by_cases hjeq : last_i.val = j
+              · rw [if_pos' hjeq, List.getElem_append_right (by omega)]
+                simp [hjeq]
+              · rw [if_neg' hjeq]
+                have hjlt : j < (out.val.take last_i.val).length := by
+                  rw [List.length_set] at hj1; omega
+                rw [List.getElem_append_left hjlt, List.getElem_take]
+          have hmerged_ok : ModeOk merged := by
+            unfold ModeOk; change 0 < new_sh.val; rw [hnew_sh]; exact Nat.mul_pos hm1_ok hmpos
+          refine ⟨by omega, by rw [hout2, List.length_append, List.length_take]; simp; omega,
+            fun _ => ⟨fun j hj => ?_, fun x hx => ?_, ?_, ?_, fun idx => ?_⟩, by simp; omega⟩
+          · rcases Nat.lt_or_ge j i.val with h | h
             · exact hok j h
             · rw [show j = i.val by omega, hmv]; exact hmpos
-          have hm_stride_eq : m.stride.val = m1.shape.val * m1.stride.val := by
-            rw [← hst_eq, hprod_st]
-          simp only [hst_eq, beq_self_eq_true, ite_true]
-          step with alloc.vec.Vec.index_usize_spec as ⟨m3, hm3⟩
-          have hm13 : m3 = m1 := by rw [hm3, hm1]
-          subst hm13
-          simp only [lift, bind_ok]
-          cases hmul_sh : U64.checked_mul m1.shape m.shape with
-          | none =>
-            simp only [bind_ok]
-            step as ⟨i1, hi1⟩
-            refine ⟨by omega, by omega, fun h => (nomatch h), by simp; omega⟩
-          | some new_sh =>
-            have hnew_sh := u64_checked_mul_some hmul_sh
-            step with alloc.vec.Vec.index_mut_usize_spec as ⟨m4, back, hm4, hback⟩
-            have hm14 : m4 = m1 := by rw [hm4, hm1]
-            subst hm14
-            simp only [bind_ok]
-            step as ⟨i1, hi1⟩
-            set merged : layout.Mode := { shape := new_sh, stride := m1.stride }
-            have hout2 : (back merged).val = out.val.take last_i.val ++ [merged] := by
-              rw [hback, alloc.vec.Vec.set_val_eq]
-              conv_lhs => rw [hsplit_out]
-              rw [List.set_append_right (by rw [List.length_take]; omega),
-                List.length_take_of_le (by omega), Nat.sub_self]
-              simp
-            have hmerged_ok : ModeOk merged := by
-              unfold ModeOk; change 0 < new_sh.val; rw [hnew_sh]; exact Nat.mul_pos hm1_ok hmpos
-            refine ⟨by omega, by rw [hout2, List.length_append, List.length_take]; simp; omega,
-              fun _ => ⟨fun j hj => ?_, fun x hx => ?_, ?_, ?_, fun idx => ?_⟩, by simp; omega⟩
-            · rcases Nat.lt_or_ge j i.val with h | h
-              · exact hok j h
-              · rw [show j = i.val by omega, hmv]; exact hmpos
-            · rw [hout2, List.mem_append, List.mem_singleton] at hx
-              rcases hx with hx' | rfl
-              · exact hout_ok x (List.mem_of_mem_take hx')
-              · exact hmerged_ok
-            · rw [hi1, htake_s, modeListSize_append, ← hsz, hout2, modeListSize_append]
-              conv_rhs => rw [hsplit_out]
-              rw [modeListSize_append]
-              change modeListSize (out.val.take last_i.val) * new_sh.val = _
-              rw [hnew_sh, Nat.mul_assoc]
-            · rw [hi1, htake_s, modeListSpanSum_append, ← hsp, hout2, modeListSpanSum_append]
-              conv_rhs => rw [hsplit_out]
-              rw [modeListSpanSum_append]
-              change modeListSpanSum (out.val.take last_i.val) + (new_sh.val - 1) * m1.stride.val = _
-              rw [hnew_sh, hm_stride_eq]
-              have h1 : m1.shape.val = (m1.shape.val - 1) + 1 := by omega
-              have h2 : m.shape.val = (m.shape.val - 1) + 1 := by omega
-              have h3 : m1.shape.val * m.shape.val - 1 =
-                  (m1.shape.val - 1) + (m.shape.val - 1) * m1.shape.val := by
-                have hmul1 : m1.shape.val * m.shape.val =
-                    (m1.shape.val - 1) + (m.shape.val - 1) * m1.shape.val + 1 := by
-                  calc m1.shape.val * m.shape.val
-                    _ = m1.shape.val * ((m.shape.val - 1) + 1) := by rw [← h2]
-                    _ = m1.shape.val + (m.shape.val - 1) * m1.shape.val := by ring
-                    _ = (m1.shape.val - 1) + (m.shape.val - 1) * m1.shape.val + 1 := by omega
-                omega
-              rw [h3]
-              ring
-            · rw [hi1, htake_s, crd2idxMod_append, ← hcrd idx, ← hsz, hout2, crd2idxMod_append]
-              conv_rhs => rw [hsplit_out]
-              rw [crd2idxMod_append, modeListSize_append]
-              change crd2idxMod (out.val.take last_i.val) idx +
-                ((idx / modeListSize (out.val.take last_i.val)) % new_sh.val) * m1.stride.val = _
-              rw [hnew_sh, hm_stride_eq, Nat.div_div_eq_div_mul,
-                div_mod_mul_identity (idx / modeListSize (out.val.take last_i.val))
-                  m1.shape.val m.shape.val hm1_ok hmpos]
-              ring
-    · exact ⟨Nat.zero_le _, by simp, fun _ => ⟨fun j hj => absurd hj (Nat.not_lt_zero _),
-        fun _ h => nomatch h, rfl, rfl, fun _ => rfl⟩⟩
+          · rw [hout2, List.mem_append, List.mem_singleton] at hx
+            rcases hx with hx' | rfl
+            · exact hout_ok x (List.mem_of_mem_take hx')
+            · exact hmerged_ok
+          · rw [hi1, htake_s, modeListSize_append, ← hsz, hout2, modeListSize_append]
+            conv_rhs => rw [hsplit_out]
+            rw [modeListSize_append]
+            change modeListSize (out.val.take last_i.val) * new_sh.val = _
+            rw [hnew_sh, Nat.mul_assoc]
+          · rw [hi1, htake_s, modeListSpanSum_append, ← hsp, hout2, modeListSpanSum_append]
+            conv_rhs => rw [hsplit_out]
+            rw [modeListSpanSum_append]
+            change modeListSpanSum (out.val.take last_i.val) + (new_sh.val - 1) * m1.stride.val = _
+            rw [hnew_sh, hm_stride_eq]
+            have h1 : m1.shape.val = (m1.shape.val - 1) + 1 := by unfold ModeOk at hm1_ok; omega
+            have h2 : m.shape.val = (m.shape.val - 1) + 1 := by omega
+            have h3 : m1.shape.val * m.shape.val - 1 =
+                (m1.shape.val - 1) + (m.shape.val - 1) * m1.shape.val := by
+              have hmul1 : m1.shape.val * m.shape.val =
+                  (m1.shape.val - 1) + (m.shape.val - 1) * m1.shape.val + 1 := by
+                calc m1.shape.val * m.shape.val
+                  _ = m1.shape.val * ((m.shape.val - 1) + 1) := by rw [← h2]
+                  _ = m1.shape.val + (m.shape.val - 1) * m1.shape.val := by ring
+                  _ = (m1.shape.val - 1) + (m.shape.val - 1) * m1.shape.val + 1 := by omega
+              omega
+            rw [h3]
+            ring
+          · rw [hi1, htake_s, crd2idxMod_append, ← hcrd idx, ← hsz, hout2, crd2idxMod_append]
+            conv_rhs => rw [hsplit_out]
+            rw [crd2idxMod_append, modeListSize_append]
+            change crd2idxMod (out.val.take last_i.val) idx +
+              ((idx / modeListSize (out.val.take last_i.val)) % new_sh.val) * m1.stride.val = _
+            rw [hnew_sh, hm_stride_eq, ← Nat.div_div_eq_div_mul,
+              div_mod_mul_identity (idx / modeListSize (out.val.take last_i.val))
+                m1.shape.val m.shape.val hm1_ok hmpos]
+            ring
+    · exact ⟨Nat.zero_le _, by simp [alloc.vec.Vec.with_capacity], fun _ =>
+        ⟨fun j hj => absurd hj (Nat.not_lt_zero _),
+          fun _ h => by simp [alloc.vec.Vec.with_capacity] at h,
+          by simp [alloc.vec.Vec.with_capacity, modeListSize],
+          by simp [alloc.vec.Vec.with_capacity, modeListSpanSum],
+          fun _ => by simp [alloc.vec.Vec.with_capacity, crd2idxMod]⟩⟩
   · rintro ⟨out1, err⟩ h
     rcases err with _ | _
     · obtain ⟨hok, hout_ok, hsz, hsp, hcrd⟩ := h rfl
+      dsimp only at hok hout_ok hsz hsp hcrd
       have hself_j : ∀ j < self.modes.val.length, ModeOk (self.modes.val[j]!) := fun j hj =>
-        hok _ (by rw [getElem!_pos _ _ hj]; exact List.getElem_mem hj)
+        hok _ (by rw [getElem!_pos self.modes.val j hj]; exact List.getElem_mem hj)
       step with alloc.vec.Vec.is_empty.spec as ⟨emp, hemp⟩
       by_cases he : emp = true
       · have hnil : out1.val = [] := by simpa [he] using hemp
@@ -1110,7 +1156,6 @@ theorem flat_layout_coalesce_spec (self : layout.FlatLayout) :
         step with alloc.vec.Vec.push_spec as ⟨out2, hout2⟩
         have hout2v : out2.val = [{ shape := 1#u64, stride := 0#u64 }] := by
           rw [hout2, hnil]; rfl
-        rw [WP.spec_ok]
         have hok2 : FlatLayoutOk { modes := out2 } := by
           intro m hm; rw [hout2v, List.mem_singleton] at hm; subst hm; unfold ModeOk; decide
         have hsz2 : modeListSize out2.val = modeListSize self.modes.val := by
@@ -1128,7 +1173,7 @@ theorem flat_layout_coalesce_spec (self : layout.FlatLayout) :
       · have hpos : 0 < out1.val.length := List.length_pos_of_ne_nil (fun h0 => he (by simpa [h0] using hemp))
         simp only [he, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
         have hout_j : ∀ j < out1.val.length, ModeOk (out1.val[j]!) := fun j hj =>
-          hout_ok _ (by rw [getElem!_pos _ _ hj]; exact List.getElem_mem hj)
+          hout_ok _ (by rw [getElem!_pos out1.val j hj]; exact List.getElem_mem hj)
         refine ⟨hok, hout_ok, hpos, hsz, by unfold modeListCosize; rw [hsp], fun idx hidx => ?_⟩
         rw [← crd2idxMod_eq_crd2idx out1.val idx hout_j (by rwa [hsz]),
           ← crd2idxMod_eq_crd2idx self.modes.val idx hself_j hidx, hcrd idx]
@@ -1159,8 +1204,7 @@ theorem flat_layout_complement_spec (self : layout.FlatLayout) (cotarget : U64)
   cases r with
   | Err e =>
     simp [core.result.Result.Insts.CoreOpsTry.branch,
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual,
-      core.convert.FromSame, WP.spec_ok]
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
   | Ok act =>
     obtain ⟨hok, hact_le, hgt1, _, hsp, hpos_sz, _⟩ := hr
     have hact_room : act.length < Usize.max := by show act.val.length < Usize.max; omega
@@ -1176,7 +1220,7 @@ theorem flat_layout_complement_spec (self : layout.FlatLayout) (cotarget : U64)
     · unfold layout.FlatLayout.complement_loop
       apply loop.spec_decr_nat
         (fun (st : alloc.vec.Vec layout.Mode × U64 × Std.Usize × Option layout.LayoutError) =>
-          act.length - st.2.2.1.val + if st.2.2.2.isNone then 1 else 0)
+          act.length - st.2.2.1.val)
         (fun st => st.2.2.1.val ≤ act.length ∧ st.1.val.length ≤ st.2.2.1.val ∧
           (st.2.2.2 = none →
             0 < st.2.1.val ∧
@@ -1189,7 +1233,9 @@ theorem flat_layout_complement_spec (self : layout.FlatLayout) (cotarget : U64)
         by_cases hlt : k.val < act.length
         swap
         · rw [if_neg' (fun h => hlt ((vlt_len_iff _ _).mp h)), WP.spec_ok]
+          dsimp only
           intro herr
+          have hactl : act.length = act.val.length := rfl
           have htake : act.val.take k.val = act.val := List.take_of_length_le (by omega)
           obtain ⟨hcur, hcok, hprod, hsum⟩ := hinv herr
           exact ⟨by omega, hcur, hcok, by rwa [htake] at hprod, by rwa [htake] at hsum⟩
@@ -1206,100 +1252,114 @@ theorem flat_layout_complement_spec (self : layout.FlatLayout) (cotarget : U64)
           have hmv : act.val[k.val]! = m := by rw [getElem!_pos _ _ (by omega), hm]
           have hmgt1 : 1 < m.shape.val :=
             hgt1 m (by rw [← hmv, getElem!_pos _ _ (by omega)]; exact List.getElem_mem (by omega))
-          by_cases hmst : m.stride > 0#u64
-          swap
-          · have hmst0 : m.stride.val = 0 := by scalar_tac
-            simp only [hmst, ↓reduceIte, bind_ok]
+          apply WP.spec_bind (Pₘ := fun (st : alloc.vec.Vec layout.Mode × U64 × Option layout.LayoutError) =>
+            st.1.val.length ≤ k.val + 1 ∧
+            (st.2.2 = none →
+              0 < st.2.1.val ∧
+              (∀ x ∈ st.1.val, ModeOk x) ∧
+              posModeSize (act.val.take (k.val + 1)) * modeListSize st.1.val = st.2.1.val ∧
+              modeListSpanSum (act.val.take (k.val + 1)) + modeListSpanSum st.1.val + 1 = st.2.1.val))
+          · by_cases hmst : m.stride > 0#u64
+            swap
+            · have hmst0 : m.stride.val = 0 := by scalar_tac
+              simp only [hmst, ↓reduceIte, WP.spec_ok]
+              refine ⟨by omega, fun _ => ⟨hcur, hcok, ?_, ?_⟩⟩
+              · rw [posModeSize_take_succ act.val (by omega), hmv, hmst0]
+                simpa using hprod
+              · rw [modeListSpanSum_take_succ act.val (by omega), hmv, hmst0]
+                simpa using hsum
+            have hmst_pos : 0 < m.stride.val := by scalar_tac
+            simp only [hmst, ↓reduceIte]
+            apply WP.spec_bind (core.num.U64.is_multiple_of.spec m.stride cur)
+            intro bmul hbmul
+            by_cases hbm : bmul = true
+            swap
+            · rw [if_neg' hbm, WP.spec_ok]
+              dsimp only
+              exact ⟨by omega, fun h => (nomatch h)⟩
+            have hmod0 : m.stride.val % cur.val = 0 := by
+              have := (hbmul.mp hbm); omega
+            rw [if_pos' hbm]
+            have hcur_ne : cur.val ≠ 0 := by omega
+            step as ⟨gap, hgap⟩
+            have hgap_mul : cur.val * gap.val = m.stride.val := by
+              rw [hgap]
+              have h := Nat.div_add_mod m.stride.val cur.val
+              omega
+            have hgap_pos : 0 < gap.val := by
+              by_contra h0
+              have hg0 : gap.val = 0 := by omega
+              rw [hg0, Nat.mul_zero] at hgap_mul
+              omega
+            apply WP.spec_bind (Pₘ := fun (comp2 : alloc.vec.Vec layout.Mode) =>
+              comp2.val.length ≤ k.val + 1 ∧
+              (∀ x ∈ comp2.val, ModeOk x) ∧
+              posModeSize (act.val.take k.val) * modeListSize comp2.val = m.stride.val ∧
+              modeListSpanSum (act.val.take k.val) + modeListSpanSum comp2.val + 1 = m.stride.val)
+            · by_cases hgap1 : gap > 1#u64
+              · simp only [hgap1, ↓reduceIte]
+                have hpush_room : comp.val.length < Usize.max := by omega
+                step with alloc.vec.Vec.push_spec as ⟨comp2, hcomp2⟩
+                refine ⟨by rw [hcomp2, List.length_append]; simp; omega, fun x hx => ?_, ?_, ?_⟩
+                · rw [hcomp2, List.mem_append, List.mem_singleton] at hx
+                  rcases hx with hx' | rfl
+                  · exact hcok x hx'
+                  · exact hgap_pos
+                · rw [hcomp2, modeListSize_append, ← Nat.mul_assoc, hprod, hgap_mul]
+                · rw [hcomp2, modeListSpanSum_append]
+                  change modeListSpanSum (act.val.take k.val) +
+                    (modeListSpanSum comp.val + (gap.val - 1) * cur.val) + 1 = m.stride.val
+                  have hg1 : gap.val = (gap.val - 1) + 1 := by omega
+                  have : (gap.val - 1) * cur.val + cur.val = cur.val * gap.val := by
+                    calc (gap.val - 1) * cur.val + cur.val
+                      _ = cur.val * ((gap.val - 1) + 1) := by ring
+                      _ = cur.val * gap.val := by rw [← hg1]
+                  omega
+              · have hgap_eq1 : gap.val = 1 := by scalar_tac
+                have hst_eq : m.stride.val = cur.val := by rw [← hgap_mul, hgap_eq1, Nat.mul_one]
+                simp only [hgap1, ↓reduceIte, WP.spec_ok]
+                exact ⟨by omega, hcok, by rwa [hst_eq], by rwa [hst_eq]⟩
+            · rintro comp2 ⟨hclen2, hcok2, hprod2, hsum2⟩
+              simp only [lift, bind_ok]
+              cases hmul : U64.checked_mul m.stride m.shape with
+              | none =>
+                simp only [bind_ok]
+                change ok (comp2, cur, some layout.LayoutError.Overflow) ⦃ _ ⦄
+                rw [WP.spec_ok]
+                dsimp only
+                exact ⟨by omega, fun h => (nomatch h)⟩
+              | some next =>
+                have hnext := u64_checked_mul_some hmul
+                simp only [bind_ok]
+                change ok (comp2, next, none) ⦃ _ ⦄
+                rw [WP.spec_ok]
+                dsimp only
+                refine ⟨by omega, fun _ => ⟨?_, hcok2, ?_, ?_⟩⟩
+                · rw [hnext]; exact Nat.mul_pos hmst_pos (by omega)
+                · rw [posModeSize_take_succ act.val (by omega), hmv, if_pos' hmst_pos]
+                  calc posModeSize (act.val.take k.val) * m.shape.val * modeListSize comp2.val
+                    _ = (posModeSize (act.val.take k.val) * modeListSize comp2.val) * m.shape.val := by ring
+                    _ = m.stride.val * m.shape.val := by rw [hprod2]
+                    _ = next.val := hnext.symm
+                · rw [modeListSpanSum_take_succ act.val (by omega), hmv, hnext]
+                  have hms1 : m.shape.val = (m.shape.val - 1) + 1 := by omega
+                  have : (m.shape.val - 1) * m.stride.val + m.stride.val = m.stride.val * m.shape.val := by
+                    calc (m.shape.val - 1) * m.stride.val + m.stride.val
+                      _ = m.stride.val * ((m.shape.val - 1) + 1) := by ring
+                      _ = m.stride.val * m.shape.val := by rw [← hms1]
+                  omega
+          · rintro ⟨comp1, cur1, err1⟩ ⟨hlen1, hinv1⟩
+            dsimp only at hlen1 hinv1
             step as ⟨k1, hk1⟩
-            refine ⟨by omega, by omega, fun _ => ⟨hcur, hcok, ?_, ?_⟩, by simp; omega⟩
-            · rw [hk1, posModeSize_take_succ act.val (by omega), hmv, hmst0]
-              simpa using hprod
-            · rw [hk1, modeListSpanSum_take_succ act.val (by omega), hmv, hmst0]
-              simpa using hsum
-          have hmst_pos : 0 < m.stride.val := by scalar_tac
-          simp only [hmst, ↓reduceIte]
-          apply WP.spec_bind (core.num.U64.is_multiple_of.spec m.stride cur)
-          intro bmul hbmul
-          by_cases hbm : bmul = true
-          swap
-          · simp only [hbm, ↓reduceIte, bind_ok]
-            step as ⟨k1, hk1⟩
-            refine ⟨by omega, by omega, fun h => (nomatch h), by simp; omega⟩
-          have hmod0 : m.stride.val % cur.val = 0 := by
-            have := (hbmul.mp hbm); omega
-          simp only [hbm, ↓reduceIte]
-          have hcur_ne : cur.val ≠ 0 := by omega
-          step as ⟨gap, hgap⟩
-          have hgap_mul : cur.val * gap.val = m.stride.val := by
-            rw [hgap]
-            have h := Nat.div_add_mod m.stride.val cur.val
-            omega
-          have hgap_pos : 0 < gap.val := by
-            by_contra h0
-            have hg0 : gap.val = 0 := by omega
-            rw [hg0, Nat.mul_zero] at hgap_mul
-            omega
-          apply WP.spec_bind (Pₘ := fun (comp2 : alloc.vec.Vec layout.Mode) =>
-            comp2.val.length ≤ k.val + 1 ∧
-            (∀ x ∈ comp2.val, ModeOk x) ∧
-            posModeSize (act.val.take k.val) * modeListSize comp2.val = m.stride.val ∧
-            modeListSpanSum (act.val.take k.val) + modeListSpanSum comp2.val + 1 = m.stride.val)
-          · by_cases hgap1 : gap > 1#u64
-            · simp only [hgap1, ↓reduceIte]
-              have hpush_room : comp.val.length < Usize.max := by omega
-              step with alloc.vec.Vec.push_spec as ⟨comp2, hcomp2⟩
-              rw [WP.spec_ok]
-              refine ⟨by rw [hcomp2, List.length_append]; simp; omega, fun x hx => ?_, ?_, ?_⟩
-              · rw [hcomp2, List.mem_append, List.mem_singleton] at hx
-                rcases hx with hx' | rfl
-                · exact hcok x hx'
-                · exact hgap_pos
-              · rw [hcomp2, modeListSize_append, ← Nat.mul_assoc, hprod, hgap_mul]
-              · rw [hcomp2, modeListSpanSum_append]
-                change modeListSpanSum (act.val.take k.val) +
-                  (modeListSpanSum comp.val + (gap.val - 1) * cur.val) + 1 = m.stride.val
-                have hg1 : gap.val = (gap.val - 1) + 1 := by omega
-                have : (gap.val - 1) * cur.val + cur.val = cur.val * gap.val := by
-                  calc (gap.val - 1) * cur.val + cur.val
-                    _ = cur.val * ((gap.val - 1) + 1) := by ring
-                    _ = cur.val * gap.val := by rw [← hg1]
-                omega
-            · have hgap_eq1 : gap.val = 1 := by scalar_tac
-              have hst_eq : m.stride.val = cur.val := by rw [← hgap_mul, hgap_eq1, Nat.mul_one]
-              simp only [hgap1, ↓reduceIte, WP.spec_ok]
-              exact ⟨by omega, hcok, by rwa [hst_eq], by rwa [hst_eq]⟩
-          · rintro comp2 ⟨hclen2, hcok2, hprod2, hsum2⟩
-            simp only [lift, bind_ok]
-            cases hmul : U64.checked_mul m.stride m.shape with
-            | none =>
-              simp only [bind_ok]
-              step as ⟨k1, hk1⟩
-              refine ⟨by omega, by omega, fun h => (nomatch h), by simp; omega⟩
-            | some next =>
-              have hnext := u64_checked_mul_some hmul
-              simp only [bind_ok]
-              step as ⟨k1, hk1⟩
-              refine ⟨by omega, by omega, fun _ => ⟨?_, hcok2, ?_, ?_⟩, by simp; omega⟩
-              · rw [hnext]; exact Nat.mul_pos hmst_pos (by omega)
-              · rw [hk1, posModeSize_take_succ act.val (by omega), hmv, if_pos hmst_pos]
-                calc posModeSize (act.val.take k.val) * m.shape.val * modeListSize comp2.val
-                  _ = (posModeSize (act.val.take k.val) * modeListSize comp2.val) * m.shape.val := by ring
-                  _ = m.stride.val * m.shape.val := by rw [hprod2]
-                  _ = next.val := hnext.symm
-              · rw [hk1, modeListSpanSum_take_succ act.val (by omega), hmv, hnext]
-                have hms1 : m.shape.val = (m.shape.val - 1) + 1 := by omega
-                have : (m.shape.val - 1) * m.stride.val + m.stride.val = m.stride.val * m.shape.val := by
-                  calc (m.shape.val - 1) * m.stride.val + m.stride.val
-                    _ = m.stride.val * ((m.shape.val - 1) + 1) := by ring
-                    _ = m.stride.val * m.shape.val := by rw [← hms1]
-                omega
+            exact ⟨by omega, by omega, by simpa [hk1] using hinv1, by omega⟩
       · exact ⟨Nat.zero_le _, by simp [alloc.vec.Vec.with_capacity], fun _ =>
-          ⟨by decide, fun _ h => by simp [alloc.vec.Vec.with_capacity] at h,
+          ⟨by simp, fun _ h => by simp [alloc.vec.Vec.with_capacity] at h,
             by simp [posModeSize, modeListSize, alloc.vec.Vec.with_capacity],
             by simp [modeListSpanSum, alloc.vec.Vec.with_capacity]⟩⟩
     · rintro ⟨comp1, cur, err⟩ hloop
       rcases err with _ | _
       · obtain ⟨hc1_le, hcur_pos, hc1_ok, hprod1, hsum1⟩ := hloop rfl
+        dsimp only at hc1_le hcur_pos hc1_ok hprod1 hsum1
         apply WP.spec_bind (Pₘ := fun (comp2 : alloc.vec.Vec layout.Mode) =>
           (∀ m ∈ comp2.val, ModeOk m) ∧
           modeListSpanSum self.modes.val + modeListSpanSum comp2.val + 1 =
@@ -1327,7 +1387,6 @@ theorem flat_layout_complement_spec (self : layout.FlatLayout) (cotarget : U64)
             simp only [htail_gt1, ↓reduceIte]
             have hpush_room : comp1.val.length < Usize.max := by omega
             step with alloc.vec.Vec.push_spec as ⟨comp2, hcomp2⟩
-            rw [WP.spec_ok]
             refine ⟨fun x hx => ?_, ?_, ?_⟩
             · rw [hcomp2, List.mem_append, List.mem_singleton] at hx
               rcases hx with hx' | rfl
@@ -1361,7 +1420,6 @@ theorem flat_layout_complement_spec (self : layout.FlatLayout) (cotarget : U64)
               simp only [he, ↓reduceIte]
               have hroom3 : comp2.val.length < Usize.max := by rw [hnil]; scalar_tac
               step with alloc.vec.Vec.push_spec as ⟨comp3, hcomp3⟩
-              rw [WP.spec_ok]
               have hc3v : comp3.val = [{ shape := 1#u64, stride := 0#u64 }] := by rw [hcomp3, hnil]; rfl
               have hsz3 : modeListSize comp3.val = modeListSize comp2.val := by rw [hc3v, hnil]; rfl
               have hsp3 : modeListSpanSum comp3.val = modeListSpanSum comp2.val := by rw [hc3v, hnil]; rfl
@@ -1376,6 +1434,7 @@ theorem flat_layout_complement_spec (self : layout.FlatLayout) (cotarget : U64)
             | Err _ => trivial
             | Ok c =>
               obtain ⟨_, hc_ok, hc_pos, hc_sz, hc_cos, _⟩ := hr
+              dsimp only at hc_sz hc_cos
               have hc_sp : modeListSpanSum c.modes.val = modeListSpanSum comp3.val := by
                 unfold modeListCosize at hc_cos; omega
               refine ⟨hct_pos, hok, hc_ok, hc_pos, ?_, ?_⟩
