@@ -186,10 +186,11 @@ impl Device {
         let (after, stream) = (after.to_vec(), Arc::clone(&self.work));
         self.ends.track(Event::from_producer(marker.clone()), move || {
             let ended = marker.0.wait().and_then(|()| lock(&stream).release_finished()).map_err(failed);
+            let stopped = cancel.as_ref().is_some_and(Cancellation::stopped);
             drop(watch);
             // All of them are over by now.
             after.iter().try_for_each(Event::wait).and(ended)?;
-            if cancel.as_ref().is_some_and(Cancellation::stopped) {
+            if stopped {
                 return Err(rime_pjrt::exchange::left_alone());
             }
             Ok(())
@@ -1323,9 +1324,6 @@ impl CudaProgram {
         }
         Ok(events)
     }
-}
-
-impl CudaProgram {
     fn submit(&self, runs: Vec<Run>, global: Option<Arc<GlobalTransfers>>) -> Result<Vec<Event>, Error> {
         if runs.len() != self.parts.len() {
             return Err(Error::invalid("a run must supply every rank once"));
@@ -2100,8 +2098,8 @@ mod tests {
                    channel_handle = #stablehlo.channel_handle<handle = {channel}, type = 2>, is_host_transfer = true
                  }}> : ({ty}, !stablehlo.token) -> !stablehlo.token"
             );
-            let interrupted = module(&send("%rp", part, 3), &send("%z", out, 4));
-            let interrupted = client.compile(interrupted.as_bytes(), &options).unwrap();
+            let with_transfers = module(&send("%rp", part, 3), &send("%z", out, 4));
+            let interrupted = client.compile(with_transfers.as_bytes(), &options).unwrap();
             let given: Vec<_> = given.iter().collect();
             let fail = Arc::new(FailSend::default());
             let mut hosts: Vec<Arc<dyn Transfers>> = (0..4).map(|_| {
@@ -2142,8 +2140,17 @@ mod tests {
                 } else {
                     client.compile(module("", "").as_bytes(), &options).unwrap()
                 };
-                let given = arguments(&client, program.local_devices());
-                check(&program, &given.iter().collect::<Vec<_>>());
+                let inputs = arguments(&client, program.local_devices());
+                let given = inputs.iter().collect::<Vec<_>>();
+                let interrupted = client.compile(with_transfers.as_bytes(), &options).unwrap();
+                let callbacks = program.local_devices().iter().map(|&device| -> Arc<dyn Transfers> {
+                    if device == 1 { Arc::new(FailSend::default()) }
+                    else { Arc::new(Recorder { sent: Mutex::new(Vec::new()) }) }
+                }).collect::<Vec<_>>();
+                // One owner fails its transfer before the NCCL graph.
+                // The other cannot enter the collective or wait forever.
+                assert!(interrupted.execute(&given, &[], &callbacks).is_err());
+                check(&program, &given);
             });
         }
     }

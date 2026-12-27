@@ -477,6 +477,7 @@ variants!(Message {
     1 => Leave { failed },
     2 => Cancel,
     3 => Lost(process),
+    4 => Goodbye,
 });
 
 macro_rules! packets {

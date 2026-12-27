@@ -449,7 +449,9 @@ impl Args for PJRT_Client_ProcessIndex_Args {
     const SIZE: usize = std::mem::offset_of!(Self, process_index) + size_of::<c_int>();
 }
 
+pub(crate) const PJRT_ProcessState_kDisconnected: c_int = 2;
 pub(crate) const PJRT_ProcessState_kConnected: c_int = 3;
+pub(crate) const PJRT_ProcessState_kError: c_int = 4;
 
 #[repr(C)]
 pub(crate) struct PJRT_ProcessInfo {

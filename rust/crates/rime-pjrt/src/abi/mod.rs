@@ -941,8 +941,12 @@ functions! {
         let infos = elements((*args).process_infos, (*args).num_process_infos)?;
         for info in infos {
             whole(info)?;
-            let connected = info.state == PJRT_ProcessState_kConnected;
-            handle.client.update_process(info.task_id, connected.then_some(info.incarnation_id));
+            match info.state {
+                PJRT_ProcessState_kConnected => handle.client.update_process(info.task_id, Some(info.incarnation_id)),
+                PJRT_ProcessState_kDisconnected | PJRT_ProcessState_kError => handle.client.update_process(info.task_id, None),
+                // An uninitialized task has yet to report an incarnation.
+                _ => {}
+            }
         }
     }
 

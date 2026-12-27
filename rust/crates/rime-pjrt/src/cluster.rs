@@ -134,7 +134,7 @@ impl Cluster {
             None => known.remove(&process),
         };
         drop(known);
-        if previous.is_some() && previous != current { self.link.lost(process); }
+        if current.is_none() || previous.is_some() && previous != current { self.link.lost(process); }
     }
 
     /// Publish first, then read in process order. All participants see

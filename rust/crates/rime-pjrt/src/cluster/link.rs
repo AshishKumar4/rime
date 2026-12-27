@@ -64,11 +64,13 @@ struct Hub {
 }
 
 impl Hub {
-    fn disconnect(&mut self, process: i32) {
+    fn disconnect(&mut self, process: i32, failed: bool) {
         if !self.left.insert(process) { return; }
         self.clients.remove(&process);
-        for peer in self.clients.values() {
-            let _ = peer.send(Answer { ticket: 0, values: vec![], error: None, lost: Some(process) });
+        if failed {
+            for peer in self.clients.values() {
+                let _ = peer.send(Answer { ticket: 0, values: vec![], error: None, lost: Some(process) });
+            }
         }
         self.rooms.retain(|_, (owners, state)| {
             if !owners.contains(&process) { return true; }
@@ -94,8 +96,12 @@ impl Hub {
             };
             let mut hub = lock(hub);
             if let Message::Lost(id) = q.message {
-                hub.disconnect(id);
+                hub.disconnect(id, true);
                 continue;
+            }
+            if matches!(q.message, Message::Goodbye) {
+                hub.disconnect(process, false);
+                return Ok(());
             }
             if q.owners.iter().any(|id| hub.left.contains(id)) {
                 if matches!(q.message, Message::Gather { .. }) { reply(Err(closed())); }
@@ -129,7 +135,7 @@ impl Hub {
             let (reader, peer) = (hub.clone(), stream.try_clone().map_err(io)?);
             Builder::new().name("rime-meet".into()).spawn(move || {
                 if Self::serve(&reader, process, &peer, send).is_err() {
-                    lock(&reader).disconnect(process);
+                    lock(&reader).disconnect(process, true);
                 }
             }).map_err(io)?;
             Builder::new().name("rime-reply".into()).spawn(move || {
@@ -172,6 +178,8 @@ type Response = (Gathered, Option<Permit>);
 pub(super) type Submission = Result<(Vec<Arc<Vec<u8>>>, Option<Permit>), Error>;
 
 struct Subscription {
+    // An enqueued GPU call can outlive its frontend executable.
+    _link: Arc<Link>,
     processes: Vec<i32>,
     stop: Box<dyn Fn() + Send + Sync>,
 }
@@ -245,8 +253,8 @@ impl Link {
         });
     }
 
-    pub(super) fn watch(&self, processes: Vec<i32>, stop: impl Fn() + Send + Sync + 'static) -> Arc<dyn Send + Sync> {
-        let program = Arc::new(Subscription { processes, stop: Box::new(stop) });
+    pub(super) fn watch(self: &Arc<Self>, processes: Vec<i32>, stop: impl Fn() + Send + Sync + 'static) -> Arc<dyn Send + Sync> {
+        let program = Arc::new(Subscription { _link: self.clone(), processes, stop: Box::new(stop) });
         let mut calls = lock(&self.calls);
         calls.watching.retain(|weak| weak.strong_count() != 0);
         if calls.error.is_some() || program.processes.iter().any(|id| calls.lost.contains(id)) {
@@ -313,8 +321,14 @@ impl Link {
 
 impl Drop for Link {
     fn drop(&mut self) {
+        // A clean shutdown follows the last marker. It retires future
+        // meetings without aborting peers still collecting their events.
+        let bye = Question {
+            session: (String::new(), 0), owners: vec![self.process], ticket: 0, rank: 0, message: Message::Goodbye,
+        };
         let stream = self.stream.get_mut().unwrap_or_else(PoisonError::into_inner);
-        let _ = stream.shutdown(Shutdown::Both);
+        let _ = bye.encode().and_then(|bytes| write(stream, &bytes));
+        let _ = stream.shutdown(Shutdown::Write);
     }
 }
 

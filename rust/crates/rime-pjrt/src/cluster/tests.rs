@@ -37,6 +37,8 @@ fn distributed_owners_match_turns_and_release_failed_ranks() {
         })
     };
     let [(zero, root), (one, peer), outside] = teams;
+    let (left, lost) = std::sync::mpsc::channel();
+    let _outstanding = root.link.watch(vec![2], move || left.send(()).unwrap());
     drop(outside);
     // The first process fails a local check before rank admission. The
     // second must not consume a contribution from a later execution.
@@ -78,6 +80,11 @@ fn distributed_owners_match_turns_and_release_failed_ranks() {
         let second = run(&one);
         assert_eq!(first.join().unwrap(), second);
     });
+    // A graceful peer departure did not poison earlier completions.
+    // A first terminal task report does stop a still-live subscription.
+    assert!(lost.try_recv().is_err());
+    root.update(2, None);
+    lost.recv().unwrap();
     // Re-announcing a live process keeps its clique. A new incarnation
     // of that process cannot satisfy the previous clique's waits.
     let (send, stopped) = std::sync::mpsc::channel();
