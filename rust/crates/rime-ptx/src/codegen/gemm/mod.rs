@@ -1875,7 +1875,7 @@ mod tests {
 
     #[test]
     fn a_hooked_tgmm_stages_mn_major_and_keeps_tma_on_unhooked_operand_behavioral_ptx_eval() {
-        use crate::codegen::gemm::grouped::emit_grouped_tgmm_called;
+        use crate::codegen::gemm::grouped::emit_grouped_tgmm_ptx_called;
         use crate::codegen::gemm::hooked::{Hooks, Read, Stored};
         use crate::codegen::hooks::{Axis, Binary, Builder, Dtype, Index};
         use crate::codegen::machine::launch::{
@@ -1934,7 +1934,7 @@ mod tests {
             } else {
                 Hooks { b: Some(read), ..Hooks::default() }
             };
-            let kern = emit_grouped_tgmm_called(spec, facts, hooks).unwrap();
+            let kern = emit_grouped_tgmm_ptx_called(spec, facts, hooks).unwrap();
             assert_eq!(kern.formal_abi.tma_expectations.len(), 1, "{target_sm:?} hook_a={hook_a}");
             assert_eq!(
                 kern.formal_abi.tma_expectations[0].arg_index,
