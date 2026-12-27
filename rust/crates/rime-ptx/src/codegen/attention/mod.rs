@@ -9320,7 +9320,7 @@ mod tests {
             uses_pdl: false,
             ..dec_req
         };
-        // Keys asked for 16 at a time route alike, the vector kernels taking them as asked (Astra on 4cbc2006).
+        // Keys asked for 16 at a time route alike, the vector kernels taking them as asked.
         for (sm, on_forward) in [(TargetSm::Sm86, false), (TargetSm::Sm90a, true)] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             for requested_block_kv in [0, 16] {

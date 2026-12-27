@@ -1168,7 +1168,7 @@ mod tests {
             assert_eq!(compiled.launches.len(), 1);
         }
 
-        // Astra 18Z P0: an unrelated rank-17 tensor/broadcast/slice in the same computation must
+        // An unrelated rank-17 tensor/broadcast/slice in the same computation must
         // decode over RXGW without hitting a static rank-16 cap and still rewrite the GEMM.
         let mut hg = Graph::default();
         let rank17_dims = vec![1u64; 17];
