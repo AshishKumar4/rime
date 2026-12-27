@@ -2,8 +2,7 @@
 //! register/SMEM-checkpointed Sinkhorn, and LoopRes+ MixedSources depth-read PTX emitters.
 
 use crate::codegen::abi::{
-    DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
-    ScalarParamRule, dtype_bit,
+    DimConstraint, FormalBufferSpec, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
 use crate::codegen::hooks::Extent;
@@ -31,7 +30,8 @@ use crate::codegen::rows::primitives::{
     emit_v2_global_store_from_f32, emit_v4_global_load_to_f32, emit_v4_global_store_from_f32,
     emit_v4_smem_load_to_f32, emit_v4_smem_store_from_f32, emit_vec_global_load_matching,
     emit_vec_global_store_matching, finalize_planned_row_kernel,
-    finalize_planned_row_kernel_turning, io_to_buffer_dtype, plan_row_kernel, results_per_store,
+    finalize_planned_row_kernel_turning, io_to_buffer_dtype, plain_row_abi, plan_row_kernel,
+    results_per_store, row_legalize_dtype,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -224,30 +224,16 @@ fn plan_swiglu_inner(
         ),
     };
 
-    let formal_abi = FormalKernelAbi {
+    let formal_abi = plain_row_abi(
         param_roles,
         scalar_rules,
         arg_specs,
         ret_specs,
-        scratch_specs: Vec::new(),
-        allowed_aliases: Vec::new(),
-        zeroed_ret_indices: Vec::new(),
-        required_block: [plan.threads_per_block, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-        smem_bytes: 0,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
-    };
-    let legalize_dtype = if matches!(spec.io_dtype, ReductionIoDType::Bf16)
-        || matches!(spec.up_dtype, ReductionIoDType::Bf16)
-    {
-        ReductionIoDType::Bf16
-    } else {
-        spec.io_dtype
-    };
+        plan.threads_per_block,
+        [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+        0,
+    );
+    let legalize_dtype = row_legalize_dtype(spec.io_dtype, &[spec.up_dtype]);
     let planned = plan_row_kernel(
         spec.target_sm,
         legalize_dtype,
@@ -917,31 +903,19 @@ fn plan_mhc_collapsed_norm_inner(
         Some(ret_idx) => GridDimRule::EqRetDim { ret: ret_idx, dim: 0 },
         None => GridDimRule::EqArgDim { arg: rows_ext.arg, dim: rows_ext.dim },
     };
-    let formal_abi = FormalKernelAbi {
+    let formal_abi = plain_row_abi(
         param_roles,
         scalar_rules,
         arg_specs,
         ret_specs,
-        scratch_specs: Vec::new(),
-        allowed_aliases: Vec::new(),
-        zeroed_ret_indices: Vec::new(),
-        required_block: [plan.threads_per_block, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [grid0, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-        smem_bytes: final_smem,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
-    };
-    let legalize_dtype = if matches!(spec.io_dtype, ReductionIoDType::Bf16)
-        || matches!(out_dtype, ReductionIoDType::Bf16)
-        || (spec.has_weight && matches!(weight_dtype, ReductionIoDType::Bf16))
-    {
-        ReductionIoDType::Bf16
-    } else {
-        spec.io_dtype
-    };
+        plan.threads_per_block,
+        [grid0, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+        final_smem,
+    );
+    let legalize_dtype = row_legalize_dtype(
+        spec.io_dtype,
+        &[out_dtype, if spec.has_weight { weight_dtype } else { spec.io_dtype }],
+    );
     let planned = plan_row_kernel(
         spec.target_sm,
         legalize_dtype,
@@ -1597,6 +1571,87 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
             emit_round_to_io_f32(&mut body, "%f_mult", out_dtype);
         }
 
+        // Shared vectorized load of one tile (collapse S streams into `x_vec`, round, load `dy`,
+        // optional `w` + offset, optional hook column) used by both Pass 1 and Pass 2.
+        #[derive(Clone, Copy)]
+        enum MhcBwdStreamDst<'a> {
+            Scratch(&'a [&'a str]),
+            KeepPerStream,
+        }
+        let emit_vec_bwd_tile_load = |body: &mut Vec<String>, stream_dst: MhcBwdStreamDst<'_>| {
+            body.push("cvt.u64.u32 %rd_coff, %r_soff;".into());
+            for &xr in &x_vec[..vlen_bwd] {
+                body.push(format!("mov.f32 {xr}, 0f00000000;"));
+            }
+            for s in 0..s_cnt {
+                body.push(format!(
+                    "add.u32 %r_saddr, %r_pre_base, {}; ld.shared.f32 %f_ps, [%r_saddr];",
+                    s * 4
+                ));
+                if s == 0 {
+                    body.push("mov.u64 %rd_ptr, %rd_st_row;".into());
+                } else {
+                    body.push(format!(
+                        "mul.lo.u64 %rd_s_off, %rd_d_bytes, {s}; add.u64 %rd_ptr, %rd_st_row, %rd_s_off;"
+                    ));
+                }
+                let owned_names: Vec<String>;
+                let owned_refs: Vec<&str>;
+                let dst_regs: &[&str] = match stream_dst {
+                    MhcBwdStreamDst::Scratch(regs) => regs,
+                    MhcBwdStreamDst::KeepPerStream => {
+                        owned_names = (0..vlen_bwd).map(|i| format!("%f_sv{s}_{i}")).collect();
+                        owned_refs = owned_names.iter().map(String::as_str).collect();
+                        &owned_refs
+                    }
+                };
+                emit_vec_global_load_matching(
+                    body,
+                    dst_regs,
+                    "%rd_ptr",
+                    "%rd_coff",
+                    "%rd_ptr2",
+                    spec.io_dtype,
+                    spec.io_dtype,
+                );
+                for i in 0..vlen_bwd {
+                    body.push(format!("fma.rn.f32 {}, %f_ps, {}, {};", x_vec[i], dst_regs[i], x_vec[i]));
+                }
+            }
+            for &xr in &x_vec[..vlen_bwd] {
+                emit_round_to_io_f32(body, xr, spec.io_dtype);
+            }
+            emit_vec_global_load_matching(
+                body,
+                &dy_vec[..vlen_bwd],
+                "%rd_dy_row",
+                "%rd_coff",
+                "%rd_ptr2",
+                spec.io_dtype,
+                out_dtype,
+            );
+            if spec.has_weight {
+                emit_vec_global_load_matching(
+                    body,
+                    &w_vec[..vlen_bwd],
+                    "%rd_w",
+                    "%rd_coff",
+                    "%rd_ptr2",
+                    spec.io_dtype,
+                    weight_dtype,
+                );
+                if spec.weight_offset {
+                    for &wr in &w_vec[..vlen_bwd] {
+                        body.push(format!("add.f32 {wr}, {wr}, 0f3f800000;"));
+                        emit_round_to_io_f32(body, wr, weight_dtype);
+                    }
+                }
+            }
+            if hooks.epilogue.is_some() {
+                body.push(format!("shr.u32 %r_hcol, %r_soff, {col_shift};"));
+            }
+        };
+
         // Pass 1: collapse & reduce sum(dy * w * read * inv) (or rounded dy * w * read for inverse_rounded).
         body.push("mov.f32 %f_acc0, 0f00000000;".into());
         if vec_bwd_fast {
@@ -1623,62 +1678,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
 
             body.push(format!("shl.b32 %r_soff, %r_tid, {vbwd_shift};"));
             body.push("L_cb_p1_vec: setp.ge.u32 %p_done, %r_soff, %r_vbytes; @%p_done bra L_cb_p1_ve;".into());
-            body.push("cvt.u64.u32 %rd_coff, %r_soff;".into());
-            for &xr in &x_vec[..vlen_bwd] {
-                body.push(format!("mov.f32 {xr}, 0f00000000;"));
-            }
-            for s in 0..s_cnt {
-                body.push(format!("add.u32 %r_saddr, %r_pre_base, {}; ld.shared.f32 %f_ps, [%r_saddr];", s * 4));
-                if s == 0 {
-                    body.push("mov.u64 %rd_ptr, %rd_st_row;".into());
-                } else {
-                    body.push(format!("mul.lo.u64 %rd_s_off, %rd_d_bytes, {s}; add.u64 %rd_ptr, %rd_st_row, %rd_s_off;"));
-                }
-                emit_vec_global_load_matching(
-                    &mut body,
-                    &t_vec[..vlen_bwd],
-                    "%rd_ptr",
-                    "%rd_coff",
-                    "%rd_ptr2",
-                    spec.io_dtype,
-                    spec.io_dtype,
-                );
-                for i in 0..vlen_bwd {
-                    body.push(format!("fma.rn.f32 {}, %f_ps, {}, {};", x_vec[i], t_vec[i], x_vec[i]));
-                }
-            }
-            for &xr in &x_vec[..vlen_bwd] {
-                emit_round_to_io_f32(&mut body, xr, spec.io_dtype);
-            }
-            emit_vec_global_load_matching(
-                &mut body,
-                &dy_vec[..vlen_bwd],
-                "%rd_dy_row",
-                "%rd_coff",
-                "%rd_ptr2",
-                spec.io_dtype,
-                out_dtype,
-            );
-            if spec.has_weight {
-                emit_vec_global_load_matching(
-                    &mut body,
-                    &w_vec[..vlen_bwd],
-                    "%rd_w",
-                    "%rd_coff",
-                    "%rd_ptr2",
-                    spec.io_dtype,
-                    weight_dtype,
-                );
-                if spec.weight_offset {
-                    for &wr in &w_vec[..vlen_bwd] {
-                        body.push(format!("add.f32 {wr}, {wr}, 0f3f800000;"));
-                        emit_round_to_io_f32(&mut body, wr, weight_dtype);
-                    }
-                }
-            }
-            if hooks.epilogue.is_some() {
-                body.push(format!("shr.u32 %r_hcol, %r_soff, {col_shift};"));
-            }
+            emit_vec_bwd_tile_load(&mut body, MhcBwdStreamDst::Scratch(&t_vec[..vlen_bwd]));
             for i in 0..vlen_bwd {
                 let xr = x_vec[i];
                 let dyr = dy_vec[i];
@@ -1912,64 +1912,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
             }
             body.push(format!("shl.b32 %r_soff, %r_tid, {vbwd_shift};"));
             body.push("L_cb_p2_vec: setp.ge.u32 %p_done, %r_soff, %r_vbytes; @%p_done bra L_cb_p2_ve;".into());
-            body.push("cvt.u64.u32 %rd_coff, %r_soff;".into());
-            for &xr in &x_vec[..vlen_bwd] {
-                body.push(format!("mov.f32 {xr}, 0f00000000;"));
-            }
-            for s in 0..s_cnt {
-                let sv_names: Vec<String> = (0..vlen_bwd).map(|i| format!("%f_sv{s}_{i}")).collect();
-                let sv_refs: Vec<&str> = sv_names.iter().map(String::as_str).collect();
-                body.push(format!("add.u32 %r_saddr, %r_pre_base, {}; ld.shared.f32 %f_ps, [%r_saddr];", s * 4));
-                if s == 0 {
-                    body.push("mov.u64 %rd_ptr, %rd_st_row;".into());
-                } else {
-                    body.push(format!("mul.lo.u64 %rd_s_off, %rd_d_bytes, {s}; add.u64 %rd_ptr, %rd_st_row, %rd_s_off;"));
-                }
-                emit_vec_global_load_matching(
-                    &mut body,
-                    &sv_refs,
-                    "%rd_ptr",
-                    "%rd_coff",
-                    "%rd_ptr2",
-                    spec.io_dtype,
-                    spec.io_dtype,
-                );
-                for i in 0..vlen_bwd {
-                    body.push(format!("fma.rn.f32 {}, %f_ps, {}, {};", x_vec[i], sv_refs[i], x_vec[i]));
-                }
-            }
-            for &xr in &x_vec[..vlen_bwd] {
-                emit_round_to_io_f32(&mut body, xr, spec.io_dtype);
-            }
-            emit_vec_global_load_matching(
-                &mut body,
-                &dy_vec[..vlen_bwd],
-                "%rd_dy_row",
-                "%rd_coff",
-                "%rd_ptr2",
-                spec.io_dtype,
-                out_dtype,
-            );
-            if spec.has_weight {
-                emit_vec_global_load_matching(
-                    &mut body,
-                    &w_vec[..vlen_bwd],
-                    "%rd_w",
-                    "%rd_coff",
-                    "%rd_ptr2",
-                    spec.io_dtype,
-                    weight_dtype,
-                );
-                if spec.weight_offset {
-                    for &wr in &w_vec[..vlen_bwd] {
-                        body.push(format!("add.f32 {wr}, {wr}, 0f3f800000;"));
-                        emit_round_to_io_f32(&mut body, wr, weight_dtype);
-                    }
-                }
-            }
-            if hooks.epilogue.is_some() {
-                body.push(format!("shr.u32 %r_hcol, %r_soff, {col_shift};"));
-            }
+            emit_vec_bwd_tile_load(&mut body, MhcBwdStreamDst::KeepPerStream);
             for i in 0..vlen_bwd {
                 let xr = x_vec[i];
                 let dyr = dy_vec[i];
@@ -2402,30 +2345,16 @@ fn plan_mhc_stream_mix_inner(
         )
     };
 
-    let formal_abi = FormalKernelAbi {
+    let formal_abi = plain_row_abi(
         param_roles,
         scalar_rules,
         arg_specs,
         ret_specs,
-        scratch_specs: Vec::new(),
-        allowed_aliases: Vec::new(),
-        zeroed_ret_indices: Vec::new(),
-        required_block: [plan.threads_per_block, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+        plan.threads_per_block,
+        [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
         smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
-    };
-    let legalize_dtype = if matches!(spec.io_dtype, ReductionIoDType::Bf16)
-        || matches!(spec.branch_dtype, ReductionIoDType::Bf16)
-    {
-        ReductionIoDType::Bf16
-    } else {
-        spec.io_dtype
-    };
+    );
+    let legalize_dtype = row_legalize_dtype(spec.io_dtype, &[spec.branch_dtype]);
     let planned = plan_row_kernel(
         spec.target_sm,
         legalize_dtype,
@@ -2875,27 +2804,19 @@ fn plan_sinkhorn_inner(
         )
     };
 
-    let formal_abi = FormalKernelAbi {
+    let formal_abi = plain_row_abi(
         param_roles,
         scalar_rules,
         arg_specs,
         ret_specs,
-        scratch_specs: Vec::new(),
-        allowed_aliases: Vec::new(),
-        zeroed_ret_indices: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
+        threads,
+        [
             GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: threads, mul: 1 },
             GridDimRule::Fixed(1),
             GridDimRule::Fixed(1),
         ],
         smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
-    };
+    );
     let planned = plan_row_kernel(
         spec.target_sm,
         spec.io_dtype,
@@ -4117,23 +4038,15 @@ fn plan_mixed_sources_inner(
         GridDimRule::EqArgDim { arg: row_dim_arg, dim: 0 }
     };
 
-    let formal_abi = FormalKernelAbi {
+    let formal_abi = plain_row_abi(
         param_roles,
         scalar_rules,
         arg_specs,
         ret_specs,
-        scratch_specs: Vec::new(),
-        allowed_aliases: Vec::new(),
-        zeroed_ret_indices: Vec::new(),
-        required_block: [plan.threads_per_block, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [grid_x, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-        smem_bytes: plan.total_smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
-    };
+        plan.threads_per_block,
+        [grid_x, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+        plan.total_smem_bytes,
+    );
     let planned = plan_row_kernel(
         spec.target_sm,
         spec.io_dtype,

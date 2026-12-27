@@ -190,22 +190,6 @@ fn attr_bool(attrs: &[(String, AttrVal)], key: &str) -> Option<bool> {
     }
 }
 
-#[cfg(test)]
-fn attr_i64(attrs: &[(String, AttrVal)], key: &str) -> Option<i64> {
-    match find_attr(attrs, key)? {
-        AttrVal::I64(i) => Some(*i),
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-fn attr_f64(attrs: &[(String, AttrVal)], key: &str) -> Option<f64> {
-    attrs.iter().find_map(|(k, v)| match (k.as_str(), v) {
-        (k0, AttrVal::F64(f)) if k0 == key => Some(*f),
-        _ => None,
-    })
-}
-
 fn set_attr(attrs: &mut Vec<(String, AttrVal)>, key: &str, val: AttrVal) {
     if let Some((_, slot)) = attrs.iter_mut().find(|(k, _)| k == key) {
         *slot = val;
@@ -2377,6 +2361,20 @@ mod tests {
 
     fn b300_facts() -> NvidiaTargetFacts {
         NvidiaTargetFacts::for_sm(TargetSm::Sm103a).expect("sm_103a facts")
+    }
+
+    fn attr_i64(attrs: &[(String, AttrVal)], key: &str) -> Option<i64> {
+        match find_attr(attrs, key)? {
+            AttrVal::I64(i) => Some(*i),
+            _ => None,
+        }
+    }
+
+    fn attr_f64(attrs: &[(String, AttrVal)], key: &str) -> Option<f64> {
+        attrs.iter().find_map(|(k, v)| match (k.as_str(), v) {
+            (k0, AttrVal::F64(f)) if k0 == key => Some(*f),
+            _ => None,
+        })
     }
 
     fn bshd_to_bhsd_3d(g: &mut Graph, x: ValueId, dt: Dtype, b: u64, s: u64, h: u64, d: u64) -> ValueId {

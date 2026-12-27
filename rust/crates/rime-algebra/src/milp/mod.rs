@@ -16,7 +16,7 @@
 mod session;
 
 pub use session::{MilpSession, ResolvedMilpChoices};
-pub(crate) use session::certify_region_globally_optimal;
+pub(crate) use session::{RegionCertPricing, certify_globally_optimal};
 
 use std::path::{Path, PathBuf};
 

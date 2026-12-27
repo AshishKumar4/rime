@@ -10,8 +10,8 @@
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
-    AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
-    ScalarParamRule, dtype_bit,
+    AliasRule, DimConstraint, FormalBufferSpec, FormalParamRole, GridDimRule, ScalarParamRule,
+    dtype_bit,
 };
 use crate::codegen::certify::EmitError;
 use crate::codegen::hooks::{Axis, Dtype, Extent, Kind, Program};
@@ -27,7 +27,7 @@ use crate::codegen::rows::plan::{
     ROW_CONTROL_REGISTERS, RowLaunchPlan, RowSpecError, derive_row_launch_plan,
 };
 use crate::codegen::rows::primitives::{
-    PlannedRowKernel, ReduceOp, emit_block_reduce_f32, finalize_planned_row_kernel,
+    PlannedRowKernel, ReduceOp, emit_block_reduce_f32, finalize_planned_row_kernel, plain_row_abi,
     plan_row_kernel,
 };
 
@@ -390,23 +390,16 @@ fn plan_row_map_inner(
     } else {
         0
     };
-    let formal_abi = FormalKernelAbi {
+    let mut formal_abi = plain_row_abi(
         param_roles,
         scalar_rules,
         arg_specs,
         ret_specs,
-        scratch_specs: Vec::new(),
-        allowed_aliases,
-        zeroed_ret_indices: Vec::new(),
-        required_block: [plan.threads_per_block, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [grid0, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
+        plan.threads_per_block,
+        [grid0, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
         smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
-    };
+    );
+    formal_abi.allowed_aliases = allowed_aliases;
     let planned = plan_row_kernel(
         spec.target_sm,
         row_map_legalize_dtype(program),

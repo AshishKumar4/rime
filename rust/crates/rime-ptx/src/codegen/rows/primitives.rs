@@ -6,7 +6,9 @@
 
 use rime_facts::TargetSm;
 
-use crate::codegen::abi::FormalKernelAbi;
+use crate::codegen::abi::{
+    FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule, ScalarParamRule,
+};
 use crate::codegen::certify::{EmitError, certify_kernel_turning};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{GeneratedKernel, KernelDirectives, PtxKernel, PtxParam, PtxRegDecl};
@@ -1099,6 +1101,52 @@ pub fn emit_warp_argmax_key_idx_val(
         deltas,
         broadcast_lane0,
     );
+}
+
+/// Selects the ISA legalization dtype for a multi-buffer `rows` kernel: promotes to `Bf16`
+/// whenever any participating buffer dtype is `Bf16` so target BF16 legality is checked.
+pub fn row_legalize_dtype(
+    primary: ReductionIoDType,
+    others: &[ReductionIoDType],
+) -> ReductionIoDType {
+    if matches!(primary, ReductionIoDType::Bf16)
+        || others.iter().any(|d| matches!(d, ReductionIoDType::Bf16))
+    {
+        ReductionIoDType::Bf16
+    } else {
+        primary
+    }
+}
+
+/// Builds the standard non-TMA, single-CTA-cluster [`FormalKernelAbi`] shared across Stage 4
+/// `rows` kernels (zero scratch buffers, no aliases or pre-zeroed returns unless the caller sets
+/// them).
+pub fn plain_row_abi(
+    param_roles: Vec<FormalParamRole>,
+    scalar_rules: Vec<ScalarParamRule>,
+    arg_specs: Vec<FormalBufferSpec>,
+    ret_specs: Vec<FormalBufferSpec>,
+    threads_per_block: u32,
+    grid_rules: [GridDimRule; 3],
+    smem_bytes: u32,
+) -> FormalKernelAbi {
+    FormalKernelAbi {
+        param_roles,
+        scalar_rules,
+        arg_specs,
+        ret_specs,
+        scratch_specs: Vec::new(),
+        allowed_aliases: Vec::new(),
+        zeroed_ret_indices: Vec::new(),
+        required_block: [threads_per_block, 1, 1],
+        required_cluster: [1, 1, 1],
+        grid_rules,
+        smem_bytes,
+        subbyte_fp4: false,
+        tma_expectations: Vec::new(),
+        starts: Default::default(),
+        ptx_blake3: [0u8; 32],
+    }
 }
 
 /// Emission-free ISA plan, launch shape, PTX parameter signature, and formal launch ABI shared

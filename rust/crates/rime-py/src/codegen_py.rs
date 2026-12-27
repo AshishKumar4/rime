@@ -4676,22 +4676,27 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
     kernel_to_py(py, &generated)
 }
 
+fn parse_unary_row_chain_op(name: &str) -> Option<RowChainOp> {
+    match name {
+        "silu" => Some(RowChainOp::Silu),
+        "sigmoid" => Some(RowChainOp::Sigmoid),
+        "gelu" => Some(RowChainOp::Gelu),
+        "tanh" => Some(RowChainOp::Tanh),
+        "relu_sq" => Some(RowChainOp::ReluSq),
+        "neg" => Some(RowChainOp::Neg),
+        "abs" => Some(RowChainOp::Abs),
+        "exp2" => Some(RowChainOp::Exp2),
+        "cast_round_io" => Some(RowChainOp::CastRoundIo),
+        "pre_sub_red" => Some(RowChainOp::PreSubRed),
+        "pre_div_red" => Some(RowChainOp::PreDivRed),
+        _ => None,
+    }
+}
+
 fn parse_row_chain_op(item: &Bound<'_, PyAny>) -> PyResult<RowChainOp> {
     if let Ok(s) = item.extract::<String>() {
-        return match s.as_str() {
-            "silu" => Ok(RowChainOp::Silu),
-            "sigmoid" => Ok(RowChainOp::Sigmoid),
-            "gelu" => Ok(RowChainOp::Gelu),
-            "tanh" => Ok(RowChainOp::Tanh),
-            "relu_sq" => Ok(RowChainOp::ReluSq),
-            "neg" => Ok(RowChainOp::Neg),
-            "abs" => Ok(RowChainOp::Abs),
-            "exp2" => Ok(RowChainOp::Exp2),
-            "cast_round_io" => Ok(RowChainOp::CastRoundIo),
-            "pre_sub_red" => Ok(RowChainOp::PreSubRed),
-            "pre_div_red" => Ok(RowChainOp::PreDivRed),
-            other => Err(val_err(format!("unknown RowChainOp {other:?}"))),
-        };
+        return parse_unary_row_chain_op(s.as_str())
+            .ok_or_else(|| val_err(format!("unknown RowChainOp {s:?}")));
     }
     let mapping = item
         .downcast::<PyMapping>()
@@ -4700,6 +4705,9 @@ fn parse_row_chain_op(item: &Bound<'_, PyAny>) -> PyResult<RowChainOp> {
         .get_item("op")
         .map_err(|_| val_err("RowChainOp mapping missing 'op'"))?
         .extract()?;
+    if let Some(op) = parse_unary_row_chain_op(op_name.as_str()) {
+        return Ok(op);
+    }
     match op_name.as_str() {
         "add_side" => Ok(RowChainOp::AddSide(
             mapping.get_item("index").map_err(|_| val_err("missing 'index'"))?.extract()?,
@@ -4738,17 +4746,6 @@ fn parse_row_chain_op(item: &Bound<'_, PyAny>) -> PyResult<RowChainOp> {
         "tee_aux_out" => Ok(RowChainOp::TeeAuxOut(
             mapping.get_item("index").map_err(|_| val_err("missing 'index'"))?.extract()?,
         )),
-        "silu" => Ok(RowChainOp::Silu),
-        "sigmoid" => Ok(RowChainOp::Sigmoid),
-        "gelu" => Ok(RowChainOp::Gelu),
-        "tanh" => Ok(RowChainOp::Tanh),
-        "relu_sq" => Ok(RowChainOp::ReluSq),
-        "neg" => Ok(RowChainOp::Neg),
-        "abs" => Ok(RowChainOp::Abs),
-        "exp2" => Ok(RowChainOp::Exp2),
-        "cast_round_io" => Ok(RowChainOp::CastRoundIo),
-        "pre_sub_red" => Ok(RowChainOp::PreSubRed),
-        "pre_div_red" => Ok(RowChainOp::PreDivRed),
         other => Err(val_err(format!("unknown RowChainOp {other:?}"))),
     }
 }
