@@ -718,6 +718,7 @@ pub struct PlannedAttentionKernel {
     pub threads_per_block: u32,
     pub uses_tma: bool,
     pub normalized_spec: AttentionCodegenSpec,
+    walk: Option<crate::codegen::inst::WalkExtent>,
 }
 
 /// Validates, legalizes, and derives the formal kernel ABI for a Stage 4 prefill attention kernel
@@ -897,7 +898,7 @@ pub fn plan_attention_with_facts(
         };
         let delta_plan = legalize_nvidia_request_with_facts(delta_req, facts)
             .map_err(AttentionPlanError::Legalize)?;
-        let mut formal_abi =
+        let (mut formal_abi, walk) =
             build_attention_formal_abi(&normalized_spec, &delta_plan, delta_smem, delta_threads, false)
                 .map_err(EmitError::<AttentionPlanError>::Internal)?;
         let heads = if normalized_spec.surface.layout == AttentionLayout::Bshd {
@@ -918,6 +919,7 @@ pub fn plan_attention_with_facts(
             threads_per_block: delta_threads,
             uses_tma: false,
             normalized_spec,
+            walk,
         });
     }
     let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
@@ -960,7 +962,7 @@ pub fn plan_attention_with_facts(
                 .map_err(AttentionPlanError::Legalize)?;
         }
     }
-    let formal_abi = build_attention_formal_abi(
+    let (formal_abi, walk) = build_attention_formal_abi(
         &normalized_spec,
         &plan,
         smem_bytes,
@@ -976,6 +978,7 @@ pub fn plan_attention_with_facts(
         threads_per_block,
         uses_tma,
         normalized_spec,
+        walk,
     })
 }
 
@@ -993,7 +996,7 @@ pub fn emit_attention_ptx_with_facts(
     let plan = planned.isa_plan;
     let tmem_columns = planned.tmem_columns;
     let threads_per_block = planned.threads_per_block;
-    let kernel = match (spec.direction, plan.family) {
+    let mut kernel = match (spec.direction, plan.family) {
         (AttentionDirection::Forward, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
             build_blackwell_tcgen05_attn_kernel(spec, &plan, tmem_columns, threads_per_block)
         }
@@ -1025,6 +1028,7 @@ pub fn emit_attention_ptx_with_facts(
     };
 
     let emitter = if spec.backward() { Emitter::AttentionBackward } else { Emitter::AttentionForward };
+    kernel.body.samples.walk = planned.walk;
     certify_kernel(emitter, facts, plan, tmem_columns, kernel, planned.formal_abi)
 }
 
@@ -1061,7 +1065,7 @@ fn build_attention_formal_abi(
     smem_bytes: u32,
     threads_per_block: u32,
     uses_tma: bool,
-) -> Result<crate::codegen::abi::FormalKernelAbi, String> {
+) -> Result<(crate::codegen::abi::FormalKernelAbi, Option<crate::codegen::inst::WalkExtent>), String> {
     use crate::codegen::abi::{
         AliasRule, DimConstraint as Dim, FormalBufferSpec, FormalKernelAbi, FormalParamRole as Role, GridDimRule,
         ScalarParamRule, derive_expected_head_tma_spec, derive_expected_tma_spec, dtype_bit, mma_dtype_mask,
@@ -1596,7 +1600,17 @@ fn build_attention_formal_abi(
         zeroed_ret_indices.push(dk_ret + 1);
     }
 
-    Ok(FormalKernelAbi {
+    // The ABI counts pages while the ring advances by KV tiles per
+    // split. Its refill requires one more tile than the resident stages.
+    let walk = surface.cache.map(|cache| {
+        let keys = u64::from(spec.stages + 1) * u64::from(spec.block_kv) * u64::from(spec.kv_splits.max(1));
+        let (arg, elements) = match cache.pages {
+            Some(pages) => (table, keys.div_ceil(u64::from(pages.size))),
+            None => (k, keys),
+        };
+        crate::codegen::inst::WalkExtent { arg, dim: 1, elements }
+    });
+    Ok((FormalKernelAbi {
         param_roles: roles,
         scalar_rules,
         tma_expectations,
@@ -1612,7 +1626,7 @@ fn build_attention_formal_abi(
         subbyte_fp4: spec.dtype.is_block_scaled_fp4(),
         starts: Default::default(),
         ptx_blake3: [0u8; 32],
-    })
+    }, walk))
 }
 
 /// The scratch a backward gathers its bias's gradient in (`AttentionSurface::gathers_bias_grads`): `f32`, a row of the
@@ -7479,6 +7493,15 @@ mod tests {
                     packed_heads: 1,
                 };
                 let emitted = emit_attention_ptx(&spec).unwrap();
+                if sm == TargetSm::Sm103a && dir == AttentionDirection::BackwardDkvDq {
+                    // With one query head per split the second key-gradient
+                    // role needs a second causal query tile to reach its wait.
+                    let mut split = spec.clone();
+                    split.mask = AttentionMask::Causal;
+                    split.surface.gqa_splits = split.gqa_ratio;
+                    split.surface.spans = Some(KeySpans { runs: 1, ids: false, bits: true });
+                    emit_attention_ptx(&split).unwrap();
+                }
                 // Verify ABI accepts BOTH W = ceil(Skv/32) = 8 and W = ceil(Skv/32) + 1 = 9 at Skv = 256.
                 if matches!(dir, AttentionDirection::Forward) {
                     for words in [8u64, 9u64] {

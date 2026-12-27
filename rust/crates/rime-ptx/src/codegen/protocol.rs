@@ -179,6 +179,8 @@ enum Extent {
     Whole(u64),
     /// This many clusters of tiles and one whose last tile is partial.
     Tiles(u64),
+    /// A case supplied by the emitter, in the dimension's own units.
+    Elements(u64),
 }
 
 impl FreeDim {
@@ -194,6 +196,7 @@ impl FreeDim {
             Extent::Least => (clusters(1) - 1) * tile + 1,
             Extent::Whole(n) => clusters(n) * tile,
             Extent::Tiles(n) => (clusters(n + 1) - 1) * tile + 1,
+            Extent::Elements(n) => n,
         };
         elems.max(self.least).next_multiple_of(self.step)
     }
@@ -1496,6 +1499,17 @@ impl Audit<'_> {
             }
         }
         self.run_shapes(&shapes)?;
+        if let Some(walk) = self.kernel.body.samples.walk
+            && (self.missed().is_some() || !self.coverage.pipelines.turned_over())
+        {
+            let at = arg_dim(walk.arg, walk.dim);
+            let Some(i) = self.free.iter().position(|d| d.at == at) else {
+                return Err(format!("walk extent does not name a free dimension: {walk:?}"));
+            };
+            let mut long = vec![Extent::Whole(1); dims];
+            long[i] = Extent::Elements(walk.elements);
+            self.run_shapes(&[(long, Values::Uniform)])?;
+        }
         // A grid the ABI fixes shares out any number of tiles, one CTA taking every `ctas`-th.
         let fixed = |rule: &GridDimRule| match rule {
             GridDimRule::Fixed(ctas) => u64::from(*ctas),
@@ -2038,6 +2052,18 @@ impl Audit<'_> {
         })
     }
 
+    /// A logical tile may have several CTA roles. Sample all of them at
+    /// both ends: for a causal walk the first tile can take many steps
+    /// while its last takes just one. Each cluster covers `stride` CTAs.
+    fn samples(&self, axis: usize, stride: u32, count: u32, per_axis: u32) -> (u32, u32) {
+        let mul = match self.abi.grid_rules[axis] {
+            GridDimRule::CeilDivArgDim { mul, .. } | GridDimRule::CeilDivArgDimClamped { mul, .. } => mul,
+            _ => 1,
+        };
+        let roles = mul / gcd(mul.into(), stride.into()) as u32;
+        ((per_axis - 1).max(roles).min(count), count.saturating_sub(roles))
+    }
+
     /// Launch `index` of those audited, with buffers that start `firsts` bytes past a multiple of 16.
     fn moved(&self, index: usize, firsts: &[u32]) -> Planned {
         let mut plan = self.audited[index].clone();
@@ -2052,8 +2078,9 @@ impl Audit<'_> {
         let sampled = |origin: &[u32; 3]| {
             (0..3).all(|axis| {
                 let (nth, count) = (origin[axis] / cluster[axis], grid[axis] / cluster[axis]);
-                nth + 1 < CLUSTERS_PER_AXIS || nth + 1 == count
-                    || (axis == 0 && self.kernel.body.fold_blocks.binary_search(&origin[0]).is_ok())
+                let (first, last) = self.samples(axis, cluster[axis], count, CLUSTERS_PER_AXIS);
+                nth < first || nth >= last
+                    || (axis == 0 && self.kernel.body.samples.fold_blocks.binary_search(&origin[0]).is_ok())
             })
         };
         let apart = self.abi.scratch_specs.is_empty() || plan.launch.track_scratch_races;
@@ -2257,12 +2284,12 @@ impl Audit<'_> {
             let count = grid[axis] / stride;
             match clusters {
                 Clusters::Sampled(per_axis) if !run_all_clusters && count > per_axis => {
-                    let mut starts: Vec<_> = (0..per_axis - 1).map(|i| i * stride).collect();
+                    let (first, last) = self.samples(axis, stride, count, per_axis);
+                    let mut starts: Vec<_> = (0..first).chain(last.max(first)..count).map(|i| i * stride).collect();
                     if axis == 0 {
-                        let blocks = self.kernel.body.fold_blocks.iter().copied().take_while(|&block| block < grid[0]);
+                        let blocks = self.kernel.body.samples.fold_blocks.iter().copied().take_while(|&block| block < grid[0]);
                         starts.extend(blocks.map(|block| block / stride * stride));
                     }
-                    starts.push((count - 1) * stride);
                     starts.sort_unstable();
                     starts.dedup();
                     starts
@@ -2531,25 +2558,28 @@ mod tests {
         ("the consumer does not wait for its data", |s| drop_poll(s, <[usize]>::last)),
     ];
 
-    /// A deterministic backward, whose CTAs take turns at each query tile's `dQ` (`Program::find_turns`).
-    /// A server's decode split three and eight ways over 16-key pages, each query within its own span (a server's
-    /// admitting step): the walks the audit runs reach past what its operands' extents count, a row of the table's
-    /// pages of keys, so that each split's walk takes its stages again on Blackwell's ring and Hopper's alike.
+    /// The ring must turn over both for contiguous pages and for sparse
+    /// gathers, where one entry in the page table names just one key.
     #[test]
     fn a_split_decode_within_spans_walks_its_ring_round() {
         use crate::codegen::attention::{AttentionLayout, KeyCache, KeySpans, Pages, derive_attention_plan};
-        for (target_sm, splits) in [(TargetSm::Sm100a, 3), (TargetSm::Sm100a, 8), (TargetSm::Sm90a, 8)] {
+        for (target_sm, splits, page_size) in [
+            (TargetSm::Sm100a, 3, 16), (TargetSm::Sm100a, 8, 16),
+            (TargetSm::Sm90a, 8, 16), (TargetSm::Sm103a, 22, 1),
+        ] {
+            let indexed = page_size == 1;
+            let width = if indexed { 256 } else { 128 };
             let req = AttentionPlanRequest {
                 kind: AttentionScheduleKind::DecodeSplitKv,
                 dtype: MmaDType::Bf16,
                 batch: 5,
-                seq_q: 128,
-                seq_kv: 1024,
-                num_q_heads: 16,
-                num_kv_heads: 4,
-                head_dim: 128,
-                value_dim: 128,
-                page_size: 16,
+                seq_q: if indexed { 1 } else { 128 },
+                seq_kv: if indexed { 2051 } else { 1024 },
+                num_q_heads: if indexed { 24 } else { 16 },
+                num_kv_heads: if indexed { 2 } else { 4 },
+                head_dim: width,
+                value_dim: width,
+                page_size,
                 mask: AttentionMask::Full,
                 softcap: false,
                 has_sinks: false,
@@ -2569,9 +2599,9 @@ mod tests {
             let plan = derive_attention_plan(req, facts(target_sm)).unwrap();
             let surface = AttentionSurface {
                 layout: AttentionLayout::Bshd,
-                heads: 16,
-                spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
-                cache: Some(KeyCache { pages: Some(Pages { size: 16, head_major: true }), sources: false, partials: true, codes: None }),
+                heads: req.num_q_heads,
+                spans: (!indexed).then_some(KeySpans { runs: 1, ids: false, bits: false }),
+                cache: Some(KeyCache { pages: Some(Pages { size: page_size, head_major: true }), sources: false, partials: true, codes: None }),
                 ..AttentionSurface::default()
             };
             let spec = AttentionCodegenSpec::decoding("split_decode".into(), target_sm, &req, &plan, surface);

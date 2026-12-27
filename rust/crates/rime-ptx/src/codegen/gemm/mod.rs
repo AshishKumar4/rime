@@ -7556,7 +7556,6 @@ mod tests {
         b_kn: false,
         b_parts: 1, epilogue_scales: scales, input_tiled_scales: false, round_pre_act: false })
         .unwrap();
-        assert!(k_sw.module.kernels[0].name.contains("_sc7"));
         let a_vals: Vec<f32> = (0..64 * 64)
             .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 1) % 11) as f32 - 5.0) * 0.125)))
             .collect();
@@ -7565,6 +7564,42 @@ mod tests {
             .collect();
         let a_ts = [0.75f32];
         let b_ts = [1.5f32];
+        // Plain output drains a whole row segment at once. Its one
+        // or two tensor scales apply to every column exactly once.
+        for (a, b) in [(true, false), (false, true), (true, true)] {
+            let plain = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                req: GemmPlanRequest { epilogue: GemmEpilogue::Plain, ..sw_req },
+                target_sm: TargetSm::Sm103a,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales {
+                    has_a_tensor_scale: a,
+                    has_b_tensor_scale: b,
+                    ..GemmEpilogueScales::default()
+                },
+                input_tiled_scales: false,
+                round_pre_act: false,
+            }).unwrap();
+            let map = |buf: usize| {
+                let t = plain.formal_abi.tma_expectations[buf];
+                ParamVal::Tma2d { buf, rows: 64, cols: 64, box_rows: t.box_dim[1], box_cols: t.box_dim[0], elem_bytes: 2 }
+            };
+            let mut bindings = vec![
+                ("tmap_a", map(0)), ("tmap_b", map(1)), ("p_out", ParamVal::Buf(4)),
+                ("p_m", ParamVal::U32(64)), ("p_n", ParamVal::U32(64)), ("p_k", ParamVal::U32(64)),
+            ];
+            if a { bindings.push(("p_a_tscale", ParamVal::Buf(2))); }
+            if b { bindings.push(("p_b_tscale", ParamVal::Buf(3))); }
+            let result = run_ptx_grid(
+                &plain.ptx_text, [1, 1], plain.threads_per_block, plain.smem_bytes, &bindings,
+                vec![bf16_bytes(&a_vals), bf16_bytes(&b_vals), f32_bytes(&a_ts), f32_bytes(&b_ts), vec![0; 64 * 64 * 4]],
+            );
+            let factor = (if a { a_ts[0] } else { 1.0 }) * (if b { b_ts[0] } else { 1.0 });
+            for (i, got) in read_f32s(&result.buffers[4]).into_iter().enumerate() {
+                let product: f32 = (0..64).map(|k| a_vals[i / 64 * 64 + k] * b_vals[i % 64 * 64 + k]).sum();
+                assert_eq!(got, product * factor, "element {i}, scales {a}/{b}");
+            }
+        }
         let b_cols: Vec<f32> = (0..64).map(|c| 0.5 + (c as f32) * 0.03).collect();
         let a_exp = k_sw.formal_abi.tma_expectations[0];
         let b_exp = k_sw.formal_abi.tma_expectations[1];

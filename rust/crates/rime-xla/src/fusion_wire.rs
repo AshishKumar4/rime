@@ -2393,6 +2393,35 @@ mod tests {
 
         // Dead `dX_gate`: native in-place `accumulate=true` + output alias `0 -> 3`, no `hook`.
         let g_dead = build_moe_add(false);
+        // The routed pullback can already have encoded the addition
+        // inside the second product. Pass it across the rewrite wire
+        // with its first product as the actual accumulator operand.
+        let mut bound = g_dead.clone();
+        let first = bound.nodes[4].clone();
+        let mut next = first.op.clone();
+        let Op::Composite { attrs, .. } = &mut next else { unreachable!() };
+        attrs.extend([
+            ("hook".into(), AttrVal::Str("h1 l1;s f32 * *;lane 0;side 0;add 0 1;o 2 f32".into())),
+            ("accumulate".into(), AttrVal::Bool(false)),
+        ]);
+        let sum = bound.nodes.last_mut().unwrap();
+        sum.op = next;
+        sum.operands = first.operands;
+        sum.operands.push(first.results[0]);
+        let check = |graph: Graph| {
+            let request = GraphRewriteRequest { target, graph, options: RewriteOptions::default() };
+            let received = GraphRewriteRequest::decode(&request.encode().unwrap()).unwrap();
+            rewrite_computation(&received).unwrap().plan.replacements
+        };
+        let replacements = check(bound.clone());
+        let [addition] = &replacements[..] else { panic!("{replacements:?}") };
+        let admitted = plan_replacement(target, addition).unwrap();
+        let [alias] = &admitted.output_aliases[..] else { panic!("no accumulator") };
+        assert_eq!(addition.operands[alias.operand_index as usize].value, Some(first.results[0]));
+        assert_eq!(addition.results[alias.result_index as usize].value, Some(bound.outputs[0]));
+        bound.outputs.push(first.results[0]);
+        assert!(check(bound).is_empty());
+
         let plan_dead = rewrite_graph_admitted(&g_dead, target, &RewriteOptions::default()).unwrap();
         assert_eq!(plan_dead.replacements.len(), 1);
         let rep = &plan_dead.replacements[0];

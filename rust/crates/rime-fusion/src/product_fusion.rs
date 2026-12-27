@@ -38,7 +38,6 @@ use crate::ir::{
 };
 use crate::{RewriteOptions, deterministic_splits};
 
-/// Maximum prologue or epilogue nodes absorbed into one GEMM hook.
 /// Schedule and execution controls carried identically through `plan_stage4_gemm_hooked`,
 /// CM02 costing, and emitted `rime.gemm` composite attributes (matching `stage4_gemm.rs` defaults).
 #[derive(Debug, Clone, Copy)]
@@ -132,6 +131,13 @@ pub fn fuse_products(
                 }
                 out.push(rep);
             }
+            continue;
+        }
+        if let Some(rep) = reuse_add_operand(graph, index, node, options)
+            && admit(&rep)
+        {
+            claimed.insert(node.id);
+            out.push(rep);
             continue;
         }
         let (mut mm, require_hook) = match &node.op {
@@ -1137,8 +1143,7 @@ fn try_fuse_matmul_inner(
             attrs.push(("requested_splits".to_owned(), AttrVal::I64(i64::from(mm.controls.requested_splits))));
         }
         if use_inplace_acc {
-            attrs.push(("accumulate".to_owned(), AttrVal::Bool(true)));
-            attrs.push(("inplace".to_owned(), AttrVal::Bool(true)));
+            accumulate_in_place(&mut attrs);
         } else if let Some(e) = ce {
             attrs.push(("hook".to_owned(), AttrVal::Str(e.hook.program.canonical())));
         }
@@ -1377,13 +1382,20 @@ fn match_inplace_accumulate(
     if index.escapes(acc_val, region_set) {
         return None;
     }
-    let prog = &ce.hook.program;
-    if prog.outputs().len() != 1 || prog.sides().len() != 1 {
+    if !element_add(&ce.hook.program, out_dtype) {
         return None;
     }
-    let out = prog.outputs()[0];
-    if out.summed.is_some() || prog.sides()[0].index != HookIndex::ELEMENT {
-        return None;
+    Some(acc_slot.clone())
+}
+
+/// Both a captured Add and a product supplied with its own epilogue
+/// must read the same single element and round only after adding it.
+fn element_add(prog: &HookProgram, dtype: Dtype) -> bool {
+    let ([out], [side]) = (prog.outputs(), prog.sides()) else { return false };
+    if prog.lanes() != 1 || out.summed.is_some() || side.index != HookIndex::ELEMENT
+        || side.dtype != out.dtype || Some(out.dtype) != dtype.to_hook_dtype()
+    {
+        return false;
     }
     let nodes = prog.nodes();
     let mut root = out.value;
@@ -1393,17 +1405,90 @@ fn match_inplace_accumulate(
         root = inner;
     }
     let HookNode::Binary(HookBinary::Add, lhs, rhs) = nodes[root.index()] else {
-        return None;
+        return false;
     };
-    // Require a bare `Lane(0)` (never strip `Round(Lane(0))` inserted for BF16/F16 dots: native
-    // `accumulate=true` adds in FP32 before rounding and would break pre-add cancellation).
-    let is_dot_lane = |v: rime_ptx::codegen::hooks::Value| matches!(nodes[v.index()], HookNode::Lane(0));
-    let is_acc_side = |v: rime_ptx::codegen::hooks::Value| matches!(nodes[v.index()], HookNode::Side(0));
-    if (is_dot_lane(lhs) && is_acc_side(rhs)) || (is_acc_side(lhs) && is_dot_lane(rhs)) {
-        Some(acc_slot.clone())
-    } else {
-        None
+    matches!((nodes[lhs.index()], nodes[rhs.index()]),
+        (HookNode::Lane(0), HookNode::Side(0)) | (HookNode::Side(0), HookNode::Lane(0)))
+}
+
+fn accumulate_in_place(attrs: &mut Vec<(String, AttrVal)>) {
+    attrs.push(("accumulate".to_owned(), AttrVal::Bool(true)));
+    attrs.push(("inplace".to_owned(), AttrVal::Bool(true)));
+}
+
+/// A frontend can already have folded the Add into a product hook.
+/// Its one side occupies the native accumulator's place, before the
+/// operand programs' sides and any bank selector. A scatter reads
+/// hooks by source row but updates accumulators by destination row.
+fn reuse_add_operand(
+    graph: &Graph,
+    index: &GraphIndex,
+    node: &crate::ir::Node,
+    options: &RewriteOptions,
+) -> Option<Replacement> {
+    let Op::Composite { name, version: 1, attrs } = &node.op else { return None };
+    let [result] = node.results[..] else { return None };
+    if !matches!(name.as_str(), "rime.gemm" | "rime.grouped_gmm") {
+        return None;
     }
+    let shape = graph.value_shape(result);
+    let text = attrs.iter().find_map(|(key, value)| match (key.as_str(), value) {
+        ("hook", AttrVal::Str(text)) => Some(text),
+        _ => None,
+    })?;
+    let program = HookProgram::parse(text).ok()?;
+    if !element_add(&program, shape.dtype) { return None; }
+
+    let mut kept = Vec::with_capacity(attrs.len() + 2);
+    let mut trailing = 0;
+    for (key, value) in attrs {
+        match (key.as_str(), value) {
+            ("hook", _) | ("accumulate", AttrVal::Bool(false)) => continue,
+            ("accumulate" | "inplace", _) | ("scatter", AttrVal::Bool(true)) => return None,
+            ("epilogue", AttrVal::Str(kind)) if !matches!(kind.as_str(), "none" | "plain") => return None,
+            ("first", AttrVal::Bool(true)) => trailing += 1,
+            ("prologue_a" | "prologue_b", AttrVal::Str(text)) => {
+                trailing += HookProgram::parse(text).ok()?.sides().len();
+            }
+            ("requested_splits", AttrVal::I64(0 | 1)) if name == "rime.gemm" => continue,
+            ("requested_splits", _) => return None,
+            ("accurate", _) if options.accurate => continue,
+            _ => {}
+        }
+        kept.push((key.clone(), value.clone()));
+    }
+    let side_at = node.operands.len().checked_sub(1 + trailing)?;
+    let acc = node.operands[side_at];
+    if graph.value_shape(acc) != shape || index.is_graph_output(acc)
+        || index.users_of(acc) != [node.id]
+        || node.operands.iter().filter(|&&v| v == acc).count() != 1
+    {
+        return None;
+    }
+    // Hooked dense products always accumulate the entire K range
+    // before applying the element program. Preserve that order.
+    if name == "rime.gemm" {
+        kept.push(("requested_splits".to_owned(), AttrVal::I64(1)));
+    }
+    if options.accurate {
+        kept.push(("accurate".to_owned(), AttrVal::Bool(true)));
+    }
+    accumulate_in_place(&mut kept);
+    let bind = |&v| {
+        let shape = graph.value_shape(v);
+        SlotShape::bound(v, shape.dtype, shape.dims.clone())
+    };
+    Some(Replacement {
+        anchor: node.id,
+        replaced_nodes: vec![node.id],
+        composite_name: name.clone(),
+        attrs: kept,
+        operands: node.operands.iter().map(bind).collect(),
+        results: vec![bind(&result)],
+        estimated_saved_seconds: 0.0,
+        model_flops: 0.0,
+        hardware_flops: 0.0,
+    })
 }
 
 fn is_fusible_prologue_op(op: &Op) -> bool {

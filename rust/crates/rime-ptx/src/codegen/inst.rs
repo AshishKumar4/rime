@@ -2445,16 +2445,32 @@ pub fn parse_ptx_body<T: AsRef<str>>(items: &[T]) -> Result<Vec<PtxStmt>, String
 pub struct PtxBody {
     statements: Result<Vec<PtxStmt>, String>,
     rings: Vec<crate::codegen::sync_check::Ring>,
-    /// Blocks containing the boundaries of a cooperative fold in a
-    /// multi-part launch. Extra audit probes, never a substitute for a
-    /// launch the ABI or the scratch checker requires.
-    pub(super) fold_blocks: Vec<u32>,
+    pub(super) samples: AuditSamples,
+}
+
+/// Launch cases supplied by an emitter in addition to the ABI sweeps.
+/// Keep them with the audited body so cached certificates also agree on
+/// which parts of the launch space they exercised.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub(super) struct AuditSamples {
+    /// Blocks containing the boundaries of a cooperative fold.
+    pub fold_blocks: Vec<u32>,
+    /// An extent that walks a ring past its first lap, in the units
+    /// of a caller-supplied buffer dimension.
+    pub walk: Option<WalkExtent>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct WalkExtent {
+    pub arg: u8,
+    pub dim: u8,
+    pub elements: u64,
 }
 
 impl PtxBody {
     /// A body refused for `defect`, which travels with the kernel as a parse defect does.
     pub(crate) fn refused(defect: String) -> Self {
-        Self { statements: Err(defect), rings: Vec::new(), fold_blocks: Vec::new() }
+        Self { statements: Err(defect), rings: Vec::new(), samples: AuditSamples::default() }
     }
 
     /// This body, holding the `rings` it was checked against.
@@ -2477,12 +2493,12 @@ impl PtxBody {
 
 impl From<Vec<String>> for PtxBody {
     fn from(text: Vec<String>) -> Self {
-        Self { statements: parse_ptx_body(&text), rings: Vec::new(), fold_blocks: Vec::new() }
+        Self { statements: parse_ptx_body(&text), rings: Vec::new(), samples: AuditSamples::default() }
     }
 }
 
 impl From<Vec<PtxStmt>> for PtxBody {
     fn from(stmts: Vec<PtxStmt>) -> Self {
-        Self { statements: Ok(stmts), rings: Vec::new(), fold_blocks: Vec::new() }
+        Self { statements: Ok(stmts), rings: Vec::new(), samples: AuditSamples::default() }
     }
 }
