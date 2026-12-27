@@ -1,5 +1,6 @@
 // A C++ program of rime_xla.h and rime_xla_wire.hpp alone, as XLA:GPU is one: it loads librime_xla.so, named by its
 // argument, and plans, compiles and rewrites through it.
+#undef NDEBUG  // Each check is an assert that makes its own call.
 #include <cassert>
 #include <dlfcn.h>
 #include <iostream>
