@@ -699,7 +699,8 @@ pub(crate) fn build_tcgen05_weight_only(
     let elems_per_sub = atom_elems / 4; // 16 for B128, 8 for B64
     let chunks_per_sub = elems_per_sub / 8; // 2 for B128, 1 for B64
     let row_passes = tile_n / 16; // 4 for tile_n=64, 8 for tile_n=128
-    let half_passes = row_passes / 2;
+    let halves = if is_gated { 2u32 } else { 1u32 };
+    let passes_per_half = row_passes / halves;
 
     body.push("mov.u32 %r_kidx, 0;".into());
     body.push("L_W_K:".into());
@@ -732,15 +733,21 @@ pub(crate) fn build_tcgen05_weight_only(
         }
         body.push(format!("shr.u32 %r_kblk, %r_kcol, {block_shift};"));
 
-        for pass in 0..row_passes {
-            let lrow_base = pass * 16;
-            if lrow_base == 0 {
+        for half in 0..halves {
+            let base_lrow = half * (tile_n / 2);
+            let lbl = format!("L_W_P_{atom}_{half}");
+            let end_lbl = format!("L_W_PE_{atom}_{half}");
+            if base_lrow == 0 {
                 body.push("mov.u32 %r_lr, %r_wr0;".into());
             } else {
-                body.push(format!("add.u32 %r_lr, %r_wr0, {lrow_base};"));
+                body.push(format!("add.u32 %r_lr, %r_wr0, {base_lrow};"));
             }
+            body.push("mov.u32 %r_pass, 0;".into());
+            body.push(format!("{lbl}:"));
+            body.push(format!("setp.ge.u32 %p_v, %r_pass, {passes_per_half};"));
+            body.push(format!("@%p_v bra {end_lbl};"));
             if is_gated {
-                if pass < half_passes {
+                if half == 0 {
                     // Gate half: global row = bcol + lrow (< ldo).
                     body.push("add.u32 %r_wrow, %r_bcol, %r_lr;".into());
                     body.push("setp.lt.u32 %p_r_in, %r_wrow, %r_ldo;".into());
@@ -862,6 +869,10 @@ pub(crate) fn build_tcgen05_weight_only(
                     body.push("st.shared.v4.b32 [%r_dst], {%b_out0, %b_out1, %b_out2, %b_out3};".into());
                 }
             }
+            body.push("add.u32 %r_lr, %r_lr, 16;".into());
+            body.push("add.u32 %r_pass, %r_pass, 1;".into());
+            body.push(format!("bra {lbl};"));
+            body.push(format!("{end_lbl}:"));
         }
     }
 
@@ -1284,7 +1295,7 @@ pub(crate) fn build_tcgen05_weight_only(
                 "%r_epar", "%r_turn", "%r_tpar", "%r_tcnt", "%r_di", "%r_kidx", "%r_boff",
                 "%r_bar", "%r_sbase", "%r_xbase", "%r_kbase", "%r_kcol", "%r_kbyte", "%r_kblk",
                 "%r_x_chk", "%r_x_r0", "%r_x_c16", "%r_wtid", "%r_wwarp", "%r_wlane", "%r_wsub",
-                "%r_wr0", "%r_lr", "%r_src_row", "%r_wrow", "%r_wb", "%r_da", "%r_db",
+                "%r_wr0", "%r_lr", "%r_pass", "%r_src_row", "%r_wrow", "%r_wb", "%r_da", "%r_db",
                 "%r_lrow", "%r_grow", "%r_gcol", "%r_ep_c", "%r_ep_m0", "%r_dst", "%r_cvt",
                 "%r_tmp", "%r_ps0", "%r_ps1", "%r_ps2", "%r_ps3", "%r_ps4", "%r_ps5", "%r_ps6",
                 "%r_nbits",

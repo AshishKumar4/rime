@@ -7182,6 +7182,7 @@ private theorem weight_only_tcgen05_stage_and_trailer_spec
           have hal1 : tile_n.val * tile_k.val * 2 ≤ Rime.Cute.alignUpNat (tile_n.val * tile_k.val * 2) 128 :=
             Rime.Cute.alignUpNat_ge _ 128
           have hss_pos : stage_stride.val > 0 := by rw [hi] at hss_ge; omega
+          dsimp only
           apply WP.spec_bind (ptx_smem_storage_tile_spec stage tile_m tile_n 4#u32 hsok)
           rintro ⟨r3, trailer1⟩ hr3
           cases r3 with
@@ -7224,7 +7225,7 @@ private theorem weight_only_tile_k_ok_spec (tile_k : Std.U32) (tcgen05 : Bool) :
       cases tcgen05
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; cases h
       · simp only [↓reduceIte, WP.spec_ok, decide_eq_true_eq]
-        intro h128; exact Or.inr (Or.inr ⟨rfl, by rw [h128]; rfl⟩)
+        intro h128; exact Or.inr (Or.inr ⟨trivial, by rw [h128]; rfl⟩)
 
 /-- A weight-only grouped GEMM's tile: `16|32|64` rows, `32|64|128` columns, `32|64` (or `128` on `tcgen05`) steps. -/
 @[step]
@@ -7783,7 +7784,7 @@ private theorem plan_weight_only_gmm_spec
                   have hmul : 1 ≤ sms.val * ctas_per_sm.val := Nat.mul_pos hsms1 hctas1
                   rw [hwant_ctas, U32.max_eq]; omega
                 have htr_le : gemmStageTrailerNat stages.val ≤ trailer_bytes.val := by
-                  unfold gemmStageTrailerNat; split_ifs <;> omega
+                  unfold gemmStageTrailerNat; split_ifs; omega
                 have hmk_ok : ∀ (act : U32), 1 ≤ act.val →
                     GemmPlanOk {
                       family := facts.family, tile_m, tile_n, tile_k, stages,
