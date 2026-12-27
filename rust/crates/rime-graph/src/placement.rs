@@ -146,12 +146,23 @@ impl Assembly {
         self.0.extend(stacks.iter().copied());
     }
 
+    /// A replay barrier can wait on the writer of a partial stack.
+    /// It neither inspects bytes nor advances coverage. Use an exclusive
+    /// fence on that slot, so earlier and later writers remain ordered.
+    pub fn dependency(&self, slot: usize, root: usize) -> Access {
+        if self.0.contains_key(&root) {
+            Access { tensor: root, kind: AccessKind::Write { reads: false, all: false } }
+        } else {
+            read(slot)
+        }
+    }
+
     /// Summarize accesses after each contributing write. All writers
     /// still conflict, so they are ordered even before coverage is full.
     pub fn apply(&mut self, accesses: &mut [Access]) {
         if self.0.is_empty() { return; }
         for access in accesses {
-            if !access.writes() { continue; }
+            if !access.writes_all() { continue; }
             if let Some(left) = self.0.get_mut(&access.tensor) {
                 let all = *left == 0;
                 access.kind = AccessKind::Write { reads: false, all };

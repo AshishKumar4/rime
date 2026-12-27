@@ -3096,6 +3096,54 @@ fn a_saved_activation_is_recomputed_inside_the_memory_budget() {
     assert_eq!(run(&exact, &inputs)[0][0], inputs[0][0]);
 }
 
+/// Replay a product for the peeled final layer. The earlier layers
+/// complete before replay, but the barrier observes no stack data.
+#[test]
+fn replay_can_wait_for_a_partially_assembled_stack() {
+    let mut maker = Maker::new(109);
+    let (d, wide) = (32, 128);
+    let matrix = (Element::F32, &[d, d][..]);
+    let large = (Element::F32, &[d, wide][..]);
+    let stack = (Element::F32, &[4, d, d][..]);
+    let (x, w) = (maker.param(Element::F32, matrix.1), maker.param(Element::F32, matrix.1));
+    let expand = maker.param(Element::F32, &[d, wide]);
+    let advance = maker.param(Element::F32, &[wide, wide]);
+    let dot = Op::Dot(Dot { contract: vec![(1, 0)], tf32: true, ..Dot::default() });
+    let saved = maker.op(0, dot.clone(), &[x, w], matrix);
+    let wide_rows = maker.op(0, dot.clone(), &[saved, expand], large);
+    let zero = maker.splat(0, Element::S32, &[], 0);
+    let blank = maker.splat(0, stack.0, stack.1, 0);
+    let state = [zero, wide_rows, blank];
+    let (condition, turn) = (maker.body(&state), maker.body(&state));
+    let at = maker.program.bodies[condition].args[0];
+    let last = maker.splat(0, Element::S32, &[], 3);
+    let go = maker.op(condition, Op::Compare(Compare::Lt), &[at, last], (Element::Pred, &[]));
+    maker.program.bodies[condition].results = vec![go];
+    let [i, rows, into] = maker.program.bodies[turn].args[..] else { unreachable!() };
+    let next = maker.op(turn, dot, &[rows, advance], large);
+    let small = maker.op(turn, Op::Slice { start: vec![0; 2], stride: vec![1; 2] }, &[next], matrix);
+    let part = (Element::F32, &[1, d, d][..]);
+    let row = maker.op(turn, Op::Reshape, &[small], part);
+    let stacked = maker.op(turn, Op::DynamicUpdateSlice, &[into, row, i, zero, zero], stack);
+    let one = maker.splat(turn, Element::S32, &[], 1);
+    let j = maker.op(turn, Op::Binary(Binary::Add), &[i, one], (Element::S32, &[]));
+    maker.program.bodies[turn].results = vec![j, next, stacked];
+    let results: Vec<_> = state.iter().map(|v| maker.like(*v)).collect();
+    maker.node(0, Op::While { condition, body: turn }, &state, results.clone());
+    let tail = maker.op(0, Op::Reshape, &[saved], part);
+    let complete = maker.op(0, Op::DynamicUpdateSlice, &[results[2], tail, last, zero, zero], stack);
+    let sum = maker.reduce(0, complete, &[0], Binary::Add, 0);
+    let program = maker.returns(&[sum]);
+    let on = |memory| Target { device: Some(B200), devices: vec![0], memory, ..Target::default() };
+    let options = Options { deterministic: true, ..Options::default() };
+    let full = compile(program.clone(), &options, &on(None)).unwrap();
+    let budget = full.bytes() - 1;
+    let fitted = compile(program, &options, &on(Some(budget))).unwrap();
+    let inputs = vec![full.inputs.iter().map(|&id| maker.random.tensor(&full.tensors[id].shape)).collect()];
+    assert!(fitted.bytes() <= budget);
+    assert_eq!(run(&fitted, &inputs), run(&full, &inputs));
+}
+
 /// Saving the larger activation is cheap to undo, but its first
 /// consumer can run in parallel with the replay. Both copies then
 /// coexist. Only replaying the smaller, more expensive one fits.

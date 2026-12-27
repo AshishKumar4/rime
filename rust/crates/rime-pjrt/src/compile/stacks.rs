@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{Action, Step};
-use crate::flat::{constants, counted};
+use crate::flat::{constants, counted, induction};
 use crate::program::{Binary, Body, Compare, Node, Op, Program, Value};
 
 #[derive(Default)]
@@ -65,9 +65,7 @@ fn propagate(program: &Program, node: &Node, known: &Lines) -> Option<(Value, Li
         (Op::Convert | Op::Reshape, [a]) => get(a)?,
         _ => return None,
     };
-    let most = shape.element.most()?;
-    let least = if shape.element.is_signed() { -most - 1 } else { 0 };
-    (line.low() >= least && line.high() <= most).then_some((out, line))
+    (shape.element.represents(line.0) && shape.element.represents(line.1)).then_some((out, line))
 }
 
 /// A single update can extend a chain. Inside the loop, its last
@@ -140,7 +138,17 @@ pub(super) fn analyze(program: &Program) -> Stacks {
             let turn = &program.bodies[body];
             let steps = i128::from(count.turns) - 1;
             if steps < 0 { continue; }
-            known.insert(turn.args[count.nth], Line(count.first, count.first + steps * count.step));
+            // A fori_loop can carry an explicit index alongside the
+            // scan counter. Check each progression through its last store.
+            for (i, &arg) in turn.args.iter().enumerate() {
+                let shape = &program.values[arg];
+                if !shape.dims.is_empty() || !shape.element.is_integer() { continue; }
+                let Some(first) = known.get(&node.operands[i]).and_then(|v| v.fixed()) else { continue };
+                let Some(delta) = induction(turn, i, &fixed) else { continue };
+                if shape.element.represents(first + (steps + 1) * delta) {
+                    known.insert(arg, Line(first, first + steps * delta));
+                }
+            }
             for op in &turn.nodes {
                 if let Some((v, line)) = propagate(program, op, &known) { known.insert(v, line); }
             }

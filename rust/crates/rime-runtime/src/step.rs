@@ -503,7 +503,9 @@ impl Step {
     pub fn barrier(&mut self, values: &[Value]) -> Result<(), RuntimeError> {
         let (_, slots) = self.operands(values)?;
         let token = self.place(0);
-        let accesses = slots.iter().copied().map(read).chain([write(token)]).collect();
+        let frame = self.frames.last().expect("a step has a frame");
+        let waits = slots.iter().map(|&id| frame.assembly.dependency(id, Slot::root(&self.slots, id)));
+        let accesses = waits.chain([write(token)]).collect();
         self.push(accesses, Action::Barrier);
         for slot in slots {
             let root = Slot::root(&self.slots, slot);
