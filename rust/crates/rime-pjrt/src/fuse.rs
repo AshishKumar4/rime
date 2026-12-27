@@ -590,6 +590,43 @@ impl Fuser<'_> {
             })
             .collect();
         let args: HashSet<Value> = args.iter().map(|value| is(*value)).collect();
+        let within_bases: HashSet<Value> = views.within.values().map(|(of, _)| is(*of)).collect();
+        let mut updated_from: HashMap<Value, Value> = HashMap::new();
+        for item in &work {
+            for (out, input) in item.updates() {
+                updated_from.insert(is(item.writes[out]), is(item.reads[input]));
+            }
+        }
+        let reaches_within = |mut value: Value| {
+            while let Some(&from) = updated_from.get(&is(value)) {
+                if views.within.contains_key(&from) {
+                    return true;
+                }
+                value = from;
+            }
+            false
+        };
+        // Keep whole-slice assemblies of viewed stacks standalone (whether `before` or `next`) so
+        // `Placer::update_parts` can route layer updates directly into the donated stack and omit
+        // the copy, while leaving unrelated small concats free to chain into phases.
+        let elidable_assembly = |item: &Work| -> bool {
+            if within_bases.is_empty() {
+                return false;
+            }
+            let Doing::Loops(loops) = &item.doing else {
+                return false;
+            };
+            (0..item.writes.len()).any(|out| {
+                let prior = loops.in_place.iter().find_map(|&(o, i)| (o == out).then_some(i));
+                let Some(parts) = assembled(loops, out, prior) else {
+                    return false;
+                };
+                match prior {
+                    Some(p) => within_bases.contains(&is(item.reads[p])),
+                    None => parts.iter().all(|&(input, _)| reaches_within(item.reads[input])),
+                }
+            })
+        };
         let mut chained: Vec<Work> = Vec::with_capacity(work.len());
         // Whether `next` reads, under another name, the bytes of what `before` stores: a phase is bound to what it reads
         // by its name, and a kernel that read what it stores, as what it was given, would read it before it is there.
@@ -631,10 +668,25 @@ impl Fuser<'_> {
                 let fits = before.reads.len() + given.len() + before.writes.len() + next.writes.len() <= MOST_BUFFERS;
                 let updates = next.updates().into_iter().all(|(_, input)| {
                     let value = next.reads[input];
-                    given.contains(&input) || (over(value) && next.reads.iter().filter(|read| **read == value).count() == 1)
+                    if given.contains(&input) {
+                        !before.reads.iter().any(|read| views.overlaps(self.program, *read, value))
+                    } else {
+                        over(value) && next.reads.iter().filter(|read| **read == value).count() == 1
+                    }
                 });
-                let own = !renamed(before, &next);
-                if !(waits && fits && updates && own && matches!(next.doing, Doing::Loops(_))) {
+                let keeps_before = !before.updates().iter().any(|(_, input)| {
+                    let value = before.reads[*input];
+                    given.iter().any(|&at| views.overlaps(self.program, next.reads[at], value))
+                });
+                let own = !renamed(before, &next) && keeps_before;
+                if !(waits
+                    && fits
+                    && updates
+                    && own
+                    && matches!(next.doing, Doing::Loops(_))
+                    && !elidable_assembly(before)
+                    && !elidable_assembly(&next))
+                {
                     return None;
                 }
                 Some((phase(before)?, phase(&next)?))
@@ -682,6 +734,7 @@ impl Fuser<'_> {
                 | Op::Gather(_)
                 | Op::Scatter(Scatter { by: None, .. })
                 | Op::Merge { .. }
+                | Op::Barrier
         )
             || is_free(&node.op) && !matches!(node.op, Op::Convert | Op::Iota { .. });
         let known = if moves { stored } else { ty };
@@ -886,6 +939,12 @@ impl Fuser<'_> {
     /// Has `part` compute `nodes`, all of them on scalars.
     fn scalars(&self, part: &mut Open, nodes: &[Node]) {
         for node in nodes {
+            if matches!(node.op, Op::Barrier) {
+                for (&operand, &result) in node.operands.iter().zip(&node.results) {
+                    part.known.insert((result, Vec::new()), Made::Same((operand, Vec::new())));
+                }
+                continue;
+            }
             let (operands, result) = (self.shapes(&node.operands), self.shape(node.results[0]));
             part.compute(node, Vec::new(), &operands, result);
         }
@@ -1297,11 +1356,15 @@ impl Pass<'_, '_> {
     }
 
     fn node(&mut self, node: &Node) {
-        // A two-lane view of complex storage has twice the element
-        // count. Bind it at its original address before index fusion.
-        if let (Op::Reshape, [source], [result]) = (&node.op, &node.operands[..], &node.results[..])
-            && (self.shape(*source).element == Element::C128 || self.shape(*result).element == Element::C128
-                || self.shape(*source).element != self.shape(*result).element)
+        // A view whose element width or lane count differs from its source shares the
+        // exact same byte buffer; bind it at its original address before index fusion.
+        if let (Op::Reshape | Op::Bitcast | Op::BitcastBytes, [source], [result]) =
+            (&node.op, &node.operands[..], &node.results[..])
+            && (matches!(node.op, Op::BitcastBytes)
+                || self.shape(*source).element == Element::C128
+                || self.shape(*result).element == Element::C128
+                || (matches!(node.op, Op::Reshape)
+                    && self.shape(*source).element != self.shape(*result).element))
         {
             self.fuser.views.same.insert(*result, *source);
             self.needed.insert(*source);

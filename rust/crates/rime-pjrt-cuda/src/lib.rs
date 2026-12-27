@@ -11,7 +11,7 @@
 
 mod device;
 
-use rime_pjrt::{Api, Backend, Error, Plugin, Value};
+use rime_pjrt::{Api, Backend, Error, Plugin, Target, TopologyInfo, Value};
 
 use device::Cuda;
 
@@ -25,6 +25,14 @@ impl Plugin for CudaPlugin {
             return Err(Error::invalid(format!("the CUDA plugin has no option {name} of {value:?}")));
         }
         Ok(Box::new(Cuda::open()?))
+    }
+
+    fn topology(name: &str, options: &[(String, Value)]) -> Result<TopologyInfo, Error> {
+        Ok(TopologyInfo {
+            name: device::PLATFORM_NAME.into(),
+            version: device::PLATFORM_VERSION.into(),
+            target: Target::cuda_offline(name, options)?,
+        })
     }
 }
 

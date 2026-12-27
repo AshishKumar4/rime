@@ -984,6 +984,7 @@ class StatedWalk(Generic[_Entry]):
         *,
         unordered: bool = False,
         jax_values: bool = False,
+        own: bool = True,
         sized: bool = True,
         placed: bool = True,
         here: bool = False,
@@ -2779,6 +2780,11 @@ class XlaCompositeSchemaDict(TypedDict):
     custom_call_target: str
     dtype_tags: list[str]
     io_dtype_tags: list[str]
+    scan_default_threads: int
+    scan_items_per_thread: int
+    recurrence_dim_quantum: int
+    dropout_domain: int
+    dropout_threshold_scale: float
     composites: dict[str, XlaCompositeEntrySchemaDict]
 
 def xla_composite_schema() -> XlaCompositeSchemaDict: ...
