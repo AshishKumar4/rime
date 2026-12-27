@@ -123,7 +123,6 @@ pub fn read_u32s(bytes: &[u8]) -> Vec<u32> {
 
 pub struct EvalResult {
     pub buffers: Vec<Vec<u8>>,
-    pub label_hits: BTreeMap<String, usize>,
     /// For each barrier, by its byte of shared memory, the threads that ever polled it, in order.
     pub mbar_wait_tids: BTreeMap<u32, Vec<usize>>,
 }
@@ -260,7 +259,6 @@ pub fn try_run_ptx_stmts(
     let run = numbers::run(body, shared, shape, &arguments, buffers)?;
     Ok(EvalResult {
         buffers: run.buffers,
-        label_hits: run.label_hits,
         mbar_wait_tids: run.waiters.into_iter().map(|(at, threads)| (at, threads.into_iter().collect())).collect(),
     })
 }

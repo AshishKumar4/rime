@@ -638,13 +638,12 @@ pub const fn sinkhorn_replay_rounds(iters: u32, kept: u32, stride: u32) -> u64 {
 const fn sinkhorn_checkpoint_schedule(rounds: u32, avail: u32, per_ckpt_smem: u32) -> (u32, u32) {
     let max_kept = avail / per_ckpt_smem;
     let used_kept = if max_kept < rounds { max_kept } else { rounds };
-    if used_kept == 0 {
-        (0u32, rounds)
-    } else {
-        let stride = (rounds - 1) / used_kept + 1;
-        let actual_kept = (rounds - 1) / stride + 1;
-        (actual_kept, stride)
-    }
+    let Some(q) = (rounds - 1).checked_div(used_kept) else {
+        return (0u32, rounds);
+    };
+    let stride = q + 1;
+    let actual_kept = (rounds - 1) / stride + 1;
+    (actual_kept, stride)
 }
 
 /// Usable dynamic SMEM per CTA when `c` CTAs reside on one SM, accounting for per-CTA reserved
