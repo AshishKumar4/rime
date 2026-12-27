@@ -810,26 +810,31 @@ pub(crate) fn emit_coalesced_row_stores(
             body.push(format!("{s_tag}:"));
         };
 
+        let emit_ptr_and_align = |body: &mut Vec<String>, fail_label: &str| {
+            body.push(format!("mul.wide.u32 %rd_ep_off, {row_reg}, {ldo_reg};"));
+            body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col_base_reg};"));
+            body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+            if elem_bytes == 4 {
+                body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+            } else if elem_bytes == 2 {
+                body.push("shl.b64 %rd_ep_off, %rd_ep_off, 1;".into());
+            }
+            body.push(format!("add.u64 {ptr_reg}, {out_ptr}, %rd_ep_off;"));
+            body.push(format!("cvt.u32.u64 {al_reg}, {ptr_reg};"));
+            body.push(format!("and.b32 {al_reg}, {al_reg}, {};", vec_bytes - 1));
+            body.push(format!("setp.eq.u32 %p_store, {al_reg}, 0;"));
+            body.push(format!("@!%p_store bra {fail_label};"));
+        };
+
         body.push(format!("@!%p_row_ok bra L_V4D_{tag};"));
         body.push(format!("setp.lt.u32 %p_col_ok, {col_base_reg}, {ldo_reg};"));
         body.push(format!("@!%p_col_ok bra L_V4D_{tag};"));
-        body.push(format!("mul.wide.u32 %rd_ep_off, {row_reg}, {ldo_reg};"));
-        body.push(format!("cvt.u64.u32 %rd_ep_ptr, {col_base_reg};"));
-        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-        if elem_bytes == 4 {
-            body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
-        } else if elem_bytes == 2 {
-            body.push("shl.b64 %rd_ep_off, %rd_ep_off, 1;".into());
-        }
-        body.push(format!("add.u64 {ptr_reg}, {out_ptr}, %rd_ep_off;"));
-        body.push(format!("cvt.u32.u64 {al_reg}, {ptr_reg};"));
-        body.push(format!("and.b32 {al_reg}, {al_reg}, {};", vec_bytes - 1));
-        body.push(format!("setp.eq.u32 %p_store, {al_reg}, 0;"));
-        body.push(format!("@!%p_store bra L_V4U_{tag};"));
-
         body.push(format!("sub.u32 %r_tmp, {ldo_reg}, {col_base_reg};"));
         body.push(format!("setp.ge.u32 %p_col_ok, %r_tmp, {n};"));
         body.push(format!("@!%p_col_ok bra L_V4P_{tag};"));
+        // Compute `ptr_reg` AFTER refining `col_base_reg <= ldo - n` so the affine scratch-coverage
+        // verifier proves every `v4` reduction/store stays strictly within `[0, M * ldo * elem_bytes)`.
+        emit_ptr_and_align(body, &format!("L_V4U_{tag}"));
         for v in 0..n_vec {
             emit_vec_group(body, v);
         }
@@ -842,6 +847,7 @@ pub(crate) fn emit_coalesced_row_stores(
             let end_col = (v + 1) * elems_per_vec;
             body.push(format!("setp.ge.u32 %p_col_ok, %r_tmp, {end_col};"));
             body.push(format!("@!%p_col_ok bra L_V4PT_{tag}_{v};"));
+            emit_ptr_and_align(body, &format!("L_V4PT_{tag}_{v}"));
             emit_vec_group(body, v);
             body.push(format!("bra L_V4PN_{tag}_{v};"));
             body.push(format!("L_V4PT_{tag}_{v}:"));

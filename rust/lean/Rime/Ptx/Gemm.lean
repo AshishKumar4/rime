@@ -3389,28 +3389,11 @@ private theorem blackwell_select_raw_tile_spec
       · simp only [↓reduceIte]; step
     apply WP.spec_bind hlie
     intro rows_lie _
-    have hrl_tn :
-        (if eff_n ≥ 256#u32 then do
-           let i ← core.num.U32.div_ceil eff_n 256#u32
-           let pad256 ← core.num.U32.saturating_mul i 256#u32
-           let i1 ← core.num.U32.div_ceil eff_n 64#u32
-           let pad64 ← core.num.U32.saturating_mul i1 64#u32
-           let i2 ← core.num.U32.saturating_mul pad64 5#u32
-           let i3 ← core.num.U32.saturating_mul pad256 4#u32
-           if i2 ≤ i3 then ok 64#u32 else ok 256#u32
-         else if eff_n ≥ 128#u32 then ok 128#u32 else ok 64#u32) ⦃ _ => True ⦄ := by
-      by_cases h256 : eff_n ≥ 256#u32
+    refine WP.spec_bind (Pₘ := fun _ => True) ?_ (fun eff_tn _ => ?_)
+    · by_cases h256 : eff_n ≥ 256#u32
       · simp only [h256, ↓reduceIte]
-        step as ⟨i, _⟩
-        step as ⟨pad256, _⟩
-        step as ⟨i1, _⟩
-        step as ⟨pad64, _⟩
-        step as ⟨i2, _⟩
-        step as ⟨i3, _⟩
-        split_ifs <;> simp only [WP.spec_ok]
+        step*
       · simp only [h256, ↓reduceIte]; split_ifs <;> simp only [WP.spec_ok]
-    apply WP.spec_bind hrl_tn
-    intro eff_tn _
     have hb3_gmm :
         (match gkk with
          | .Dense => ok false | .GroupedGmm => ok true | .GroupedTgmm => ok false

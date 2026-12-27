@@ -1393,13 +1393,21 @@ fn blackwell_select_raw_tile(
     let grp_plain = is_grouped_unscaled_plain(req, min_1cta_tn);
     // A kernel gradient whose unscaled rows lie MN-major in its stages (`tgmm_mn_rows`, of a type the tensor cores read
     // so), by TMA or copied, whatever table gathers them, multiplies one CTA's tiles of 128 by up to 256 columns, which
-    // outrun a pair's 256 by 128; when `eff_n` slightly exceeds 256 (e.g. 260), a 64-column B128 tile avoids doubling
-    // computed columns to 512 and increases pipeline depth and SM wave coverage.
+    // outrun a pair's 256 by 128; when `eff_n` slightly exceeds 256 (e.g. 260) and 256-wide tiles leave most SMs
+    // idle, a 64-column B128 tile avoids doubling computed columns to 512 and increases pipeline depth and SM wave
+    // coverage without multiplying A-replay once 256-wide tiles already saturate the device.
     let rows_lie = matches!(req.scale_mode, GemmScaleMode::None) && blackwell_tgmm_rows_mn(req);
     let rows_lie_tn = if eff_n >= 256 {
         let pad256 = eff_n.div_ceil(256).saturating_mul(256);
         let pad64 = eff_n.div_ceil(64).saturating_mul(64);
-        if pad64.saturating_mul(5) <= pad256.saturating_mul(4) { 64 } else { 256 }
+        let tiles256 = eff_m.div_ceil(128).saturating_mul(eff_n.div_ceil(256));
+        if pad64.saturating_mul(5) <= pad256.saturating_mul(4)
+            && tiles256.saturating_mul(2) < facts.multiprocessors
+        {
+            64
+        } else {
+            256
+        }
     } else if eff_n >= 128 {
         128
     } else {
