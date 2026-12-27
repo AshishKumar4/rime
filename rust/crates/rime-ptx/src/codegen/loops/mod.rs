@@ -1110,8 +1110,8 @@ fn certified(
     let mut body = PtxBody::from(written.body);
     // The grid fits u32 and the parts occur in thread order. Several
     // short folds can therefore share a single probe.
-    body.fold_blocks = written.fold_edges.into_iter().map(|thread| (thread / threads) as u32).collect();
-    body.fold_blocks.dedup();
+    body.samples.fold_blocks = written.fold_edges.into_iter().map(|thread| (thread / threads) as u32).collect();
+    body.samples.fold_blocks.dedup();
     let pointer = |name: String| PtxParam { name, kind: PtxParamKind::Scalar(PtxType::U64) };
     let kernel = PtxKernel {
         name: format!("rime_{kind}_{}", &digest[..16]),
