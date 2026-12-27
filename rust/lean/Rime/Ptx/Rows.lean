@@ -1121,7 +1121,8 @@ theorem derive_sinkhorn_plan_spec
                       have h48 : codegen.rows.plan.ROW_CONTROL_REGISTERS.val = 48 := by
                         simp [codegen.rows.plan.ROW_CONTROL_REGISTERS]
                       have hsum_fit : wf.val + codegen.rows.plan.ROW_CONTROL_REGISTERS.val ≤ U32.max := by
-                        have := per_thread_regs.hBounds; omega
+                        have hpt_max : per_thread_regs.val ≤ U32.max := by scalar_tac
+                        omega
                       step as ⟨lr, hlr⟩
                       simp only [decide_true, ↓reduceIte]; omega
                     · simp only [hle, ↓reduceIte, WP.spec_ok, decide_false, Bool.false_eq_true,
