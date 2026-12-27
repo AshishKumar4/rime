@@ -111,6 +111,25 @@ fn wy_tile(req: RecurrencePlanRequest, key_dim: u32, values: u32) -> RecurrenceP
     }
 }
 
+/// The facts a sequential state walk (`ChunkState`'s and `ChunkBwdDqDh`'s) plans its products on. Each chunk's first
+/// product reads the state the chunk before accumulated (`W H`; `K dH`) as its `B` operand, which `tcgen05.mma`
+/// takes from shared memory alone while it accumulates in tensor memory (PTX ISA, `tcgen05.mma`): on a `tcgen05`
+/// part every chunk carries the state from tensor memory through registers into shared memory before its first
+/// product, on the walk's serial path. Warp tensor cores (`mma.sync`, its tiles still loaded by TMA: the consumer
+/// family's, which every Blackwell part runs, `family_runs_on`) multiply the state where they accumulate it, in
+/// registers: a B300's walks of 32768 tokens took a third and nearly half less. The transposed walk, its state
+/// `tcgen05`'s `A` operand read from tensor memory, would keep it there; the planner prices neither yet, as the
+/// catalog pins no B200 or B300 product, MMA or tensor-memory clocks (row 20742), which the walk's family takes
+/// once it has them (row 20743).
+pub(super) fn walk_facts(facts: NvidiaTargetFacts) -> Result<NvidiaTargetFacts, RecurrencePlanError> {
+    match facts.family {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+            facts.running(NvidiaIsaFamily::BlackwellConsumerMmaTma).map_err(RecurrencePlanError::Legalize)
+        }
+        _ => Ok(facts),
+    }
+}
+
 /// Compare the serial work of one walk with the throughput bound from
 /// total work across the chip. Every CTA reloads the head's keys, even
 /// when its state occupies only a stripe of the values.
