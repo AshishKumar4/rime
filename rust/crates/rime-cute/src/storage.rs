@@ -27,7 +27,9 @@ impl SmemStorage {
     }
 
     const fn extend_to(&mut self, end: u32) -> Result<u32, LayoutError> {
-        let Some(next) = end.checked_next_multiple_of(self.alignment) else {
+        let rest = end % self.alignment;
+        let padding = if rest == 0 { 0 } else { self.alignment - rest };
+        let Some(next) = end.checked_add(padding) else {
             return Err(LayoutError::Overflow);
         };
         let start = self.end;
