@@ -841,9 +841,9 @@ private theorem sinkhorn_ckpt_budget_loop_spec
               step as ⟨c1, hc1⟩
               exact ⟨hba1, by omega, by omega, by omega⟩
           by_cases hcmp : i11 ≤ i12
-          · simp only [hcmp, ↓reduceIte, bind_ok]
+          · simp only [hcmp, ↓reduceIte, bind_ok]; dsimp
             exact hstep (UScalar.cast .U64 c') work avail havail_le
-          · simp only [hcmp, ↓reduceIte, bind_ok]
+          · simp only [hcmp, ↓reduceIte, bind_ok]; dsimp
             exact hstep bc bw ba hba'
     · simp only [hc, ↓reduceIte, WP.spec_ok]; exact hba'
   · exact ⟨hba_le, hc_lo, hc_hi⟩
