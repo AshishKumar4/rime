@@ -857,7 +857,7 @@ structure codegen.gemm.plan.GemmLaunchPlan where
   active_ctas : Std.U32
 
 /-- [rime_ptx::codegen::gemm::plan::RawOperand]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2178:0-2181:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2186:0-2189:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive codegen.gemm.plan.RawOperand where
@@ -865,14 +865,14 @@ inductive codegen.gemm.plan.RawOperand where
 | Packed : Std.U32 → Std.U32 → codegen.gemm.plan.RawOperand
 
 /-- [rime_ptx::codegen::gemm::plan::GemmReads]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2268:0-2271:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2276:0-2279:1
     Visibility: public -/
 structure codegen.gemm.plan.GemmReads where
   a : Option codegen.gemm.plan.RawOperand
   b : Option codegen.gemm.plan.RawOperand
 
 /-- [rime_ptx::codegen::gemm::plan::GemmRows]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2281:0-2287:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2289:0-2295:1 -/
 structure codegen.gemm.plan.GemmRows where
   a_tma : Bool
   b_tma : Bool

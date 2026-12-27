@@ -3389,11 +3389,31 @@ private theorem blackwell_select_raw_tile_spec
       · simp only [↓reduceIte]; step
     apply WP.spec_bind hlie
     intro rows_lie _
-    refine WP.spec_bind (Pₘ := fun _ => True) ?_ (fun eff_tn _ => ?_)
+    refine WP.spec_bind (Pₘ := fun p => p.1 = facts) ?_ (fun p hp => ?_)
     · by_cases h256 : eff_n ≥ 256#u32
       · simp only [h256, ↓reduceIte]
-        step*
-      · simp only [h256, ↓reduceIte]; split_ifs <;> simp only [WP.spec_ok]
+        step as ⟨i, _⟩
+        step as ⟨pad256, _⟩
+        step as ⟨i1, _⟩
+        step as ⟨pad64, _⟩
+        step as ⟨i2, _⟩
+        step as ⟨tiles256, _⟩
+        step as ⟨i3, _⟩
+        step as ⟨i4, _⟩
+        by_cases hle : i3 ≤ i4
+        · simp only [hle, ↓reduceIte]
+          step as ⟨i5, _⟩
+          by_cases hlt : i5 < facts.multiprocessors
+          · simp only [hlt, ↓reduceIte, bind_ok, WP.spec_ok]
+          · simp only [hlt, ↓reduceIte, bind_ok, WP.spec_ok]
+        · simp only [hle, ↓reduceIte, WP.spec_ok]
+      · simp only [h256, ↓reduceIte]
+        by_cases h128 : eff_n ≥ 128#u32
+        · simp only [h128, ↓reduceIte, bind_ok, WP.spec_ok]
+        · simp only [h128, ↓reduceIte, bind_ok, WP.spec_ok]
+    obtain ⟨facts0, eff_tn⟩ := p
+    dsimp only at hp
+    subst facts0
     have hb3_gmm :
         (match gkk with
          | .Dense => ok false | .GroupedGmm => ok true | .GroupedTgmm => ok false
