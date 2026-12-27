@@ -11,7 +11,7 @@
 mod stacks;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rime_canon::framing::to_hex;
@@ -631,8 +631,6 @@ struct Placer<'p> {
     tensors: Vec<Tensor>,
     memory: Vec<Memory>,
     of: HashMap<Value, usize>,
-    /// Kernels by what they compute.
-    kernels: HashMap<Plain, Arc<Kernel>>,
     /// Tensors that loops have for the time of a turn.
     inside: BTreeSet<usize>,
     /// Values in the host's memory (`spaces`), and the tensors that the caller gives.
@@ -1170,6 +1168,10 @@ impl Placer<'_> {
         let Some(device) = self.device else {
             return Ok(bound);
         };
+        let Some(device_target) = self.target.device else {
+            return Ok(bound);
+        };
+        let sku = self.target.sku();
         let mut loop_indices = Vec::new();
         let mut loop_refs = Vec::new();
         let mut phase_indices = Vec::new();
@@ -1199,7 +1201,7 @@ impl Placer<'_> {
         }
 
         let mut seen = HashSet::new();
-        let mut missing = Vec::new();
+        let mut unique = Vec::new();
         for (idx, item) in work.iter().enumerate() {
             let plain = if let Some((plain, _)) = &bound[idx] {
                 plain.clone()
@@ -1211,54 +1213,42 @@ impl Placer<'_> {
                     _ => continue,
                 }
             };
-            if !self.kernels.contains_key(&plain) && seen.insert(plain.clone()) {
-                missing.push(plain);
+            if seen.insert(plain.clone()) {
+                unique.push(plain);
             }
         }
         let workers = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1)
-            .min(missing.len());
+            .min(unique.len());
         if workers <= 1 {
             return Ok(bound);
         }
-        type KernelSlot = Mutex<Option<Result<Arc<Kernel>, Error>>>;
-        let slots: Vec<KernelSlot> = (0..missing.len()).map(|_| Mutex::new(None)).collect();
         let cursor = AtomicUsize::new(0);
+        let cache = &self.target.kernels;
         std::thread::scope(|scope| {
             for _ in 0..workers {
-                let (missing, slots, cursor) = (&missing, &slots, &cursor);
+                let (unique, cursor, sku) = (&unique, &cursor, &sku);
                 scope.spawn(move || {
                     loop {
                         let idx = cursor.fetch_add(1, Ordering::Relaxed);
-                        let Some(plain) = missing.get(idx) else {
+                        let Some(plain) = unique.get(idx) else {
                             break;
                         };
-                        let compiled = Kernel::for_plain(plain, device).map(Arc::new);
-                        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(compiled);
+                        let _ = cache.plain(plain.clone(), device_target, sku.clone(), device);
                     }
                 });
             }
         });
-        for (plain, slot) in missing.into_iter().zip(slots) {
-            let kernel = slot
-                .into_inner()
-                .unwrap_or_else(|e| e.into_inner())
-                .ok_or_else(|| Error::internal("missing parallel loop compilation result"))??;
-            self.kernels.insert(plain, kernel);
-        }
         Ok(bound)
     }
 
-    /// The kernel for `plain`, made once.
+    /// The kernel for `plain`, cached across compiles on `self.target.kernels`.
     fn kernel(&mut self, plain: Plain) -> Result<Arc<Kernel>, Error> {
-        if let Some(kernel) = self.kernels.get(&plain) {
-            return Ok(Arc::clone(kernel));
-        }
-        let device = self.device.ok_or_else(|| Error::internal("loops are for a device that runs kernels"))?;
-        let kernel = Arc::new(Kernel::for_plain(&plain, device)?);
-        self.kernels.insert(plain, Arc::clone(&kernel));
-        Ok(kernel)
+        let (Some(device), Some(device_target)) = (self.device, self.target.device) else {
+            return Err(Error::internal("loops are for a device that runs kernels"));
+        };
+        self.target.kernels.plain(plain, device_target, self.target.sku(), device)
     }
 
     /// What `step` does with each tensor, for the graph.
@@ -1487,7 +1477,6 @@ fn place(
         tensors: Vec::new(),
         memory: Vec::new(),
         of: HashMap::new(),
-        kernels: HashMap::new(),
         inside: BTreeSet::new(),
         hosted,
         stacks,

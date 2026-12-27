@@ -190,12 +190,29 @@ pub enum Plain {
     Sort(Sort),
 }
 
-/// What a backend found for each composite of Rime's that its compiles asked a kernel for ([`Kernel::for_node`]), by
-/// the request planned for it as XLA's wire writes it (`RegionPlanRequest::encode`): each found once, however many
-/// programs, ways of compiling one, or layers of one ask for it, and while threads compile them at once, and kept as
-/// long as the backend whose target holds it (`Target::kernels`).
+/// What a backend compiled and cached across programs on one `Target`: both composite kernels
+/// ([`Kernel::for_node`], keyed by wire-encoded `RegionPlanRequest`) and plain loop/phase/sort
+/// kernels ([`Kernels::plain`], keyed by `(DeviceTarget, sku, Plain)`), compiled once per key
+/// across concurrent threads for the lifetime of the backend.
 #[derive(Clone, Debug, Default)]
-pub struct Kernels(Arc<Cache<Vec<u8>, Found, Error>>);
+pub struct Kernels {
+    nodes: Arc<Cache<Vec<u8>, Found, Error>>,
+    plains: Arc<Cache<(DeviceTarget, Option<String>, Plain), Arc<Kernel>, Error>>,
+}
+
+impl Kernels {
+    /// Returns the compiled kernel for `plain` on `(device, sku)`, compiling once per distinct key.
+    pub(crate) fn plain(
+        &self,
+        plain: Plain,
+        device: DeviceTarget,
+        sku: Option<String>,
+        target: &LoopTarget,
+    ) -> Result<Arc<Kernel>, Error> {
+        let key = (device, sku, plain.clone());
+        self.plains.get_or_build(key, move || Kernel::for_plain(&plain, target).map(Arc::new))
+    }
+}
 
 // Where the device puts a buffer, it is aligned for any scratch buffer.
 const _: () = assert!(rime_xla::wire::MAX_SCRATCH_ALIGN_BYTES as u64 <= rime_graph::ALIGN);
@@ -480,7 +497,7 @@ impl Kernel {
             has_inplace_accumulator: false,
         };
         let key = request.encode().map_err(|why| Error::invalid(format!("{}: {why}", request.composite_name)))?;
-        kernels.0.get_or_build(key, move || Self::planned(request))
+        kernels.nodes.get_or_build(key, move || Self::planned(request))
     }
 
     /// The kernel that `request` is planned and compiled into, or why there is none.

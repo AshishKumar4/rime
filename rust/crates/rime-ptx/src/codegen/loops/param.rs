@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use super::index::{Atom, common};
 use super::write::VECTOR;
-use super::{Buffer, Fold, Index, Loops, MOST_BUFFERS, Node, Part, Phases, Store, Ty, check};
+use super::{Buffer, Fold, Loops, MOST_BUFFERS, Node, Part, Phases, Store, Ty, check};
 
 /// Structural key matching two `Loops` whose only differences are `Node::Const` payloads
 /// and top-level affine offsets (`Index::constant`) on loads, counts, and in-place stores.

@@ -372,7 +372,7 @@ impl Part {
                 let mut next = node.clone();
                 let id = |i: usize| ids[i];
                 match &mut next {
-                    Node::Const(..) | Node::Held(_) | Node::Beside(_) => {}
+                    Node::Const(..) | Node::Param(_) | Node::Held(_) | Node::Beside(_) => {}
                     Node::Count(at) | Node::Load { at, .. } => *at = at.with_starts(&id),
                     Node::Start { of: a, .. } | Node::Unary(_, a) | Node::Convert(_, a) | Node::Bitcast(_, a) => *a = id(*a),
                     Node::Binary(_, a, b) | Node::Compare(_, a, b) => (*a, *b) = (id(*a), id(*b)),
