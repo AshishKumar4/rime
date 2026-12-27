@@ -3383,7 +3383,6 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             emit_f16_ds_reduce_and_grow(
                 &mut body,
                 "%r_warp",
-                "%r_lane",
                 threads_per_block / 32,
                 "%r_ds_w",
                 |b, _| b.push("bar.sync 0;".into()),
@@ -3439,7 +3438,6 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 emit_f16_ds_reduce_and_grow(
                     &mut body,
                     "%r_warp",
-                    "%r_lane",
                     threads_per_block / 32,
                     "%r_ds_w",
                     |b, _| b.push("bar.sync 0;".into()),
@@ -3514,7 +3512,6 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         emit_f16_ds_reduce_and_grow(
             &mut body,
             "%r_warp",
-            "%r_lane",
             threads_per_block / 32,
             "%r_ds_w",
             |b, _| b.push("bar.sync 0;".into()),
@@ -4322,7 +4319,6 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
             emit_f16_ds_reduce_and_grow(
                 body,
                 "%r_warp",
-                "%r_lane",
                 threads / 32,
                 "%r_ds_w",
                 |b, _| b.push("bar.sync 0;".into()),
@@ -5270,7 +5266,6 @@ fn emit_f16_ds_scale_regs(
 fn emit_f16_ds_reduce_and_grow(
     body: &mut Vec<String>,
     warp_local_reg: &str,
-    lane_reg: &str,
     warps: u32,
     slots_base_reg: &str,
     emit_bar: impl Fn(&mut Vec<String>, &str),
@@ -5286,7 +5281,8 @@ fn emit_f16_ds_reduce_and_grow(
         ]);
     }
     body.extend([
-        format!("setp.eq.u32 %p_ds_s, {lane_reg}, 0;"),
+        "mov.u32 %r_ds_bits, %laneid;".into(),
+        "setp.eq.u32 %p_ds_s, %r_ds_bits, 0;".into(),
         format!("shl.b32 %r_ds_at, {warp_local_reg}, 2;"),
         format!("add.u32 %r_ds_at, %r_ds_at, {slots_base_reg};"),
         "@%p_ds_s st.shared.f32 [%r_ds_at], %f_ds_max;".into(),
@@ -7523,7 +7519,6 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             emit_f16_ds_reduce_and_grow(
                 body,
                 "%r_ds_k",
-                "%r_lane",
                 4,
                 "%r_ds_w",
                 |b, t| emit_wg_bar(b, t),
@@ -7535,7 +7530,6 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             emit_f16_ds_reduce_and_grow(
                 body,
                 "%r_warp",
-                "%r_lane",
                 consumer_threads / 32,
                 "%r_ds_w",
                 |b, _| b.push(consumer_bar.clone()),
@@ -9097,7 +9091,6 @@ pub(super) fn build_mma_sync_attn_bwd_kernel(
                 emit_f16_ds_reduce_and_grow(
                     b,
                     "%r_warp",
-                    "%r_lane",
                     threads_per_block / 32,
                     "%r_ds_w",
                     |b, _| b.push("bar.sync 0;".into()),
