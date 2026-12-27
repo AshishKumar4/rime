@@ -2811,14 +2811,8 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     }
     emit_load_global_ptr(&mut body, "%rd_vn", "p_v_new");
     emit_load_global_ptr(&mut body, "%rd_do", "p_do");
-    emit_load_global_ptr(&mut body, "%rd_hc", "p_h_chunks");
-    emit_load_global_ptr(&mut body, "%rd_dhc", "p_dh_chunks");
     if req.delta_rule {
         emit_load_global_ptr(&mut body, "%rd_dvn", "p_dv_new");
-    }
-    if !matches!(req.decay, DecayKind::None) {
-        emit_load_global_ptr(&mut body, "%rd_g", "p_g");
-        emit_load_global_ptr(&mut body, "%rd_dg", "p_dg");
     }
     emit_batch_rows(&mut body, hv);
     body.push("ld.param.u32 %r_T, [p_seq];".into());
@@ -2837,18 +2831,13 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     body.push("@%p_oob bra L_EXIT;".into());
     body.push("setp.ge.u32 %p_oob, %r_bh, %r_BH;".into());
     body.push("@%p_oob bra L_EXIT;".into());
-    // Advance the value and decay streams to this CTA's head.
+    // The value streams belong to the CTA's head across all key stripes.
     let mut columns = vec![
         ("%rd_vn", "%r_h", dv * 2),
         ("%rd_do", "%r_h", dv * 2),
     ];
     if req.delta_rule {
         columns.push(("%rd_dvn", "%r_h", dv * 2));
-    }
-    match req.decay {
-        DecayKind::None => {}
-        DecayKind::PerHead => columns.extend([("%rd_g", "%r_h", 4), ("%rd_dg", "%r_h", 4)]),
-        DecayKind::PerKeyDim => columns.extend([("%rd_g", "%r_h", width * 4), ("%rd_dg", "%r_h", width * 4)]),
     }
     emit_heads(&mut body, spec, &columns);
     // The chunk's tokens (`%r_valid`, fewer than `C` in a tail; a table's chunk of none exits before its tensor
@@ -2912,11 +2901,6 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     body.push("cvt.u64.u32 %rd_tmp, %r_cidx;".into());
     body.push("add.u64 %rd_bhc, %rd_bhc, %rd_tmp;".into());
     body.push(format!("mul.lo.u64 %rd_h_off, %rd_bhc, {};", width * dv * 4));
-    body.push("add.u64 %rd_dhc_c, %rd_dhc, %rd_h_off;".into());
-    // The chunked forward (`ChunkFwdH`) holds each chunk's entering state at its own index,
-    // `p_h_chunks[bh, c] = H_c` (chunk 0's the call's initial state, zero or not): the same row as the
-    // adjoints' `p_dh_chunks[bh, c]`.
-    body.push("add.u64 %rd_hc_c, %rd_hc, %rd_h_off;".into());
 
     // Each stripe consumes the same score gradient. The first forms and packs it; the others
     // restart just the key-indexed accumulators and advance their global pointers by one stripe.
@@ -2944,19 +2928,21 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         None
     };
     let pairs = StatePairs::new(dk, vq, threads, core_matrix, adjoint_tile);
-    // The source pair belongs to the key head, the gradients to the value head.
-    let head = |body: &mut Vec<String>, heads, index, names: &[&str]| {
-        body.push(format!("mul.lo.u64 %rd_qk_off, %rd_bht, {};", token_stride(heads, width) * 2));
-        body.push(format!("mul.wide.u32 %rd_tmp, {index}, {};", width * 2));
-        body.push("add.u64 %rd_qk_off, %rd_qk_off, %rd_tmp;".into());
-        if striped {
-            body.push("mul.wide.u32 %rd_tmp, %r_stripe, 2;".into());
-            body.push("add.u64 %rd_qk_off, %rd_qk_off, %rd_tmp;".into());
+    // Derive each token stream's base from the stripe when the stream
+    // becomes live. The decay and its gradient need no loop-carried
+    // 64-bit pointers across the state products.
+    let head = |body: &mut Vec<String>, heads, index, cols: u32, bytes: u32, names: &[&str]| {
+        body.push(format!("mul.lo.u64 %rd_col_off, %rd_bht, {};", token_stride(heads, cols) * u64::from(bytes)));
+        body.push(format!("mul.wide.u32 %rd_tmp, {index}, {};", cols * bytes));
+        body.push("add.u64 %rd_col_off, %rd_col_off, %rd_tmp;".into());
+        if striped && cols == width {
+            body.push(format!("mul.wide.u32 %rd_tmp, %r_stripe, {bytes};"));
+            body.push("add.u64 %rd_col_off, %rd_col_off, %rd_tmp;".into());
         }
         for name in names {
             let ptr = format!("%rd_{name}_c");
             emit_load_global_ptr(body, &ptr, &format!("p_{name}"));
-            body.push(format!("add.u64 {ptr}, {ptr}, %rd_qk_off;"));
+            body.push(format!("add.u64 {ptr}, {ptr}, %rd_col_off;"));
         }
     };
     let held_dw = req.delta_rule && !single;
@@ -2995,8 +2981,17 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     body.push("mul.wide.u32 %rd_voff_f32, %r_voff, 4;".into());
     body.push("add.u64 %rd_do_v, %rd_do_c, %rd_voff_16;".into());
     body.push("add.u64 %rd_vn_v, %rd_vn_c, %rd_voff_16;".into());
-    body.push("add.u64 %rd_hc_v, %rd_hc_c, %rd_voff_f32;".into());
-    body.push("add.u64 %rd_dhc_v, %rd_dhc_c, %rd_voff_f32;".into());
+    // H and its adjoint use the same [head, chunk, key, value] index.
+    // Only the byte offset, shared by both, spans the key walk.
+    if striped {
+        body.push(format!("mul.wide.u32 %rd_tmp, %r_stripe, {};", dv * 4));
+        body.push("add.u64 %rd_voff_f32, %rd_voff_f32, %rd_tmp;".into());
+    }
+    body.push("add.u64 %rd_voff_f32, %rd_voff_f32, %rd_h_off;".into());
+    for (ptr, source) in [("%rd_hc_v", "p_h_chunks"), ("%rd_dhc_v", "p_dh_chunks")] {
+        emit_load_global_ptr(&mut body, ptr, source);
+        body.push(format!("add.u64 {ptr}, {ptr}, %rd_voff_f32;"));
+    }
 
     // Operands turn over one at a time: dV and H, dO and H, dO and V,
     // V and dH. Keep V in place for the last two contractions.
@@ -3054,7 +3049,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("add.u64 %rd_dvn_v, %rd_dvn_c, %rd_voff_16;".into());
         tokens(&mut body, "%rd_dvn_v", "%r_sa_addr", "DVNV");
         if single {
-            head(&mut body, hv, "%r_h", &["dw"]);
+            head(&mut body, hv, "%r_h", width, 2, &["dw"]);
             body.push("mov.u64 %rd_dst, %rd_dw_c;".into());
         }
         product(&mut body, "DW_INT", "%r_dw_addr", SmemAccumMode::Sub, false, dk);
@@ -3076,10 +3071,9 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     if decays {
         pairs.finish(&mut body);
         // Only now can the exponents replace the last packed adjoint.
-        if matches!(req.decay, DecayKind::PerHead) {
-            body.push(format!("mul.lo.u64 %rd_g_c, %rd_bht, {};", token_stride(hv, 1) * 4));
-            body.push("add.u64 %rd_dg_c, %rd_dg, %rd_g_c;".into());
-            body.push("add.u64 %rd_g_c, %rd_g, %rd_g_c;".into());
+        let per_head = req.decay == DecayKind::PerHead;
+        head(&mut body, hv, "%r_h", if per_head { 1 } else { width }, 4, &["g", "dg"]);
+        if per_head {
             body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
             body.push("@!%p_in bra L_G_DONE;".into());
             // A tail's tokens past its last hold the last one's exponent: no decay past it.
@@ -3093,9 +3087,6 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
             body.push("L_G_DONE:".into());
         } else {
-            body.push(format!("mul.lo.u64 %rd_g_c, %rd_bht, {};", token_stride(hv, width) * 4));
-            body.push("add.u64 %rd_dg_c, %rd_dg, %rd_g_c;".into());
-            body.push("add.u64 %rd_g_c, %rd_g, %rd_g_c;".into());
             emit_stage_tile(&mut body, Staged::Exponents, "%rd_g_c", "%r_g_addr", (c, "%r_last"), (dk, dk),
                             token_stride(hv, width), false, threads, "GPKD");
         }
@@ -3103,8 +3094,8 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     }
 
     // Only a direct dW store needs a token pointer beside the packed adjoint.
-    head(&mut body, hk, "%r_hk", &["q", "k"]);
-    head(&mut body, hv, "%r_h", if held_dw { &["dq", "dk", "dw"] } else { &["dq", "dk"] });
+    head(&mut body, hk, "%r_hk", width, 2, &["q", "k"]);
+    head(&mut body, hv, "%r_h", width, 2, if held_dw { &["dq", "dk", "dw"] } else { &["dq", "dk"] });
     // 2. Scale inter-chunk `dQ_inter[i, d] *= exp2(gq[i, d])` (the readout's query exponent), `dK_inter[i, d] *=
     //    exp2(g_end[d] - g[i, d])`, and stage `Q_c[C, dk]` into `stage_a` and `K_c[C, dk]` into `stage_b`: a packed
     //    chunk's `dQ_inter` past its first document zero (the entering state its first document's) and `dK_inter`
@@ -3224,14 +3215,6 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
 
     if striped {
         body.push("bar.sync 0;".into());
-        for ptr in ["%rd_hc_c", "%rd_dhc_c"] {
-            body.push(format!("add.u64 {ptr}, {ptr}, {};", dk * dv * 4));
-        }
-        if matches!(req.decay, DecayKind::PerKeyDim) {
-            for ptr in ["%rd_g", "%rd_dg"] {
-                body.push(format!("add.u64 {ptr}, {ptr}, {};", dk * 4));
-            }
-        }
         body.push(format!("add.u32 %r_stripe, %r_stripe, {dk};"));
         body.push(format!("setp.lt.u32 %p_done, %r_stripe, {width};"));
         body.push("@%p_done bra L_KEY_STRIPE;".into());
@@ -3320,11 +3303,10 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         PtxRegDecl::named(
             PtxType::U64,
             &[
-                "%rd_vn", "%rd_do", "%rd_hc", "%rd_dhc", "%rd_dvn",
-                "%rd_g", "%rd_dg", "%rd_smem", "%rd_bht", "%rd_tmp",
-                "%rd_dst", "%rd_qk_off", "%rd_q_c", "%rd_k_c", "%rd_dq_c", "%rd_dk_c", "%rd_dw_c",
+                "%rd_vn", "%rd_do", "%rd_dvn", "%rd_smem", "%rd_bht", "%rd_tmp",
+                "%rd_dst", "%rd_col_off", "%rd_q_c", "%rd_k_c", "%rd_dq_c", "%rd_dk_c", "%rd_dw_c",
                 "%rd_v_off", "%rd_vn_c", "%rd_do_c", "%rd_dvn_c", "%rd_bhc", "%rd_h_off",
-                "%rd_hc_c", "%rd_dhc_c", "%rd_g_c", "%rd_dg_c", "%rd_voff_16", "%rd_voff_f32",
+                "%rd_g_c", "%rd_dg_c", "%rd_voff_16", "%rd_voff_f32",
                 "%rd_do_v", "%rd_vn_v", "%rd_hc_v", "%rd_dhc_v", "%rd_dvn_v", "%rd_off",
                 "%rd_off4", "%rd_ptr",
             ],
