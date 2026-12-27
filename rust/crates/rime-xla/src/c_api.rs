@@ -1,4 +1,4 @@
-//! Narrow, panic-free `extern "C"` ABI exported by `librime_xla.a`.
+//! Narrow, panic-free `extern "C"` ABI exported by `librime_xla.so`.
 //!
 //! Matches `include/rime_xla.h` verbatim. Every symbol routes through the Verus-verified
 //! [`crate::c_api_abi`] boundary, which catches panics before unwinding across FFI, zeroes
@@ -253,7 +253,7 @@ pub unsafe extern "C" fn rime_xla_rewrite_computation(
 ///
 /// # Safety
 /// `buf` must either be empty (`ptr == null` or `cap == 0`) or be the exact untouched
-/// [`RimeXlaBuf`] previously returned by `librime_xla.a` and not yet freed.
+/// [`RimeXlaBuf`] previously returned by `librime_xla.so` and not yet freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rime_xla_free_buf(buf: RimeXlaBuf) {
     // SAFETY: Caller meets the buffer ownership contract documented above.
