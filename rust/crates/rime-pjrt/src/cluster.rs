@@ -55,6 +55,14 @@ impl Topology {
         }
     }
 
+    pub(crate) fn with_owners(process: i32, owners: Vec<Location>) -> Self {
+        Self { process, owners }
+    }
+
+    pub(crate) fn owners(&self) -> &[Location] {
+        &self.owners
+    }
+
     pub(crate) fn described(&self) -> bool { !self.owners.is_empty() }
 
     pub fn location(&self, device: i64) -> Option<Location> {

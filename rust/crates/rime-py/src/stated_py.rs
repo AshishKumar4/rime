@@ -95,6 +95,7 @@ impl StatedNode {
 struct WalkFlags {
     unordered: bool,
     jax_values: bool,
+    own: bool,
     sized: bool,
     placed: bool,
     here: bool,
@@ -122,6 +123,7 @@ impl StatedWalk {
         *,
         unordered = false,
         jax_values = false,
+        own = true,
         sized = true,
         placed = true,
         here = false,
@@ -136,6 +138,7 @@ impl StatedWalk {
         refused: Py<PyType>,
         unordered: bool,
         jax_values: bool,
+        own: bool,
         sized: bool,
         placed: bool,
         here: bool,
@@ -149,7 +152,7 @@ impl StatedWalk {
             refused,
             stated_functions,
             unstated,
-            flags: WalkFlags { unordered, jax_values, sized, placed, here },
+            flags: WalkFlags { unordered, jax_values, own, sized, placed, here },
         }
     }
 
@@ -383,6 +386,7 @@ struct Numpy<'py> {
 /// JAX's types and helpers, loaded strictly when `jax_values=True` and `jax` is already imported.
 struct Jax<'py> {
     array_cls: Bound<'py, PyAny>,
+    typeof_fn: Bound<'py, PyAny>,
     device_cls: Bound<'py, PyAny>,
     shaped_array_cls: Bound<'py, PyAny>,
     tracer_cls: Bound<'py, PyAny>,
@@ -436,6 +440,7 @@ impl<'py> Jax<'py> {
         let function_type = py.import("types")?.getattr("FunctionType")?;
         Ok(Some(Self {
             array_cls: jax.getattr("Array")?,
+            typeof_fn: jax.getattr("typeof")?,
             device_cls: jax.getattr("Device")?,
             shaped_array_cls: jax_core.getattr("ShapedArray")?,
             tracer_cls: jax_src_core.getattr("Tracer")?,
@@ -613,7 +618,7 @@ impl<'py> Walk<'py> {
                 opaques: Vec::new(),
                 opaque_slots: HashMap::new(),
             },
-            WalkFlags { unordered: true, jax_values: true, sized, placed, here: false },
+            WalkFlags { unordered: true, jax_values: true, own: true, sized, placed, here: false },
             stated_functions,
             unstated,
             HashMap::new(),
@@ -1373,6 +1378,44 @@ impl<'py> Walk<'py> {
             return self.refuse_or_opaque(value, msg).map(Some);
         }
         if value.is_instance(&jax.array_cls)? {
+            if matches!(self.mode, KeyMode::Ask { .. }) {
+                if !self.flags.own {
+                    let msg = format!(
+                        "{}: an array on a device, which naming it would read whole",
+                        at.text()?
+                    );
+                    return self.refuse_or_opaque(value, msg).map(Some);
+                }
+                if !value.getattr("is_fully_addressable")?.is_truthy()? {
+                    let msg = format!(
+                        "{}: an array of JAX's this process holds only part of",
+                        at.text()?
+                    );
+                    return self.refuse_or_opaque(value, msg).map(Some);
+                }
+                let weak = jax
+                    .typeof_fn
+                    .call1((value,))?
+                    .getattr("weak_type")?
+                    .is_truthy()?;
+                let bits_leaf = self.jax_array_leaf(value, at)?;
+                let payload = [u8::from(weak), u8::from(self.flags.placed)];
+                let node = self.alloc(NodeKind::JaxArray, &payload)?;
+                let mut children = vec![Child {
+                    item: Item::Ready(bits_leaf),
+                    at: at.clone(),
+                    entry: entry.clone(),
+                }];
+                if self.flags.placed {
+                    children.push(Child {
+                        item: Item::Value(value.getattr("sharding")?),
+                        at: At::below(at, Step::Field(PyString::new(self.py, "sharding"))),
+                        entry: entry.clone(),
+                    });
+                }
+                self.push(node, children, use_known);
+                return Ok(Some(node));
+            }
             return self.jax_array_leaf(value, at).map(Some);
         }
         let mut is_typed_lit = false;

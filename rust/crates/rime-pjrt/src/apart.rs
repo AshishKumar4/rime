@@ -62,7 +62,7 @@ fn untried(program: &Program, tried: &BTreeSet<usize>) -> Option<(usize, usize)>
 pub(crate) fn renamed(node: &Node, values: &[Shape]) -> Option<Value> {
     let count = |value: Value| values[value].dims.iter().product::<u64>();
     match &node.op {
-        Op::Reshape | Op::Bitcast => Some(node.operands[0]),
+        Op::Reshape | Op::Bitcast | Op::BitcastBytes => Some(node.operands[0]),
         Op::Broadcast { dims } if dims.is_sorted() && count(node.operands[0]) == count(node.results[0]) => Some(node.operands[0]),
         _ => None,
     }

@@ -984,6 +984,7 @@ class StatedWalk(Generic[_Entry]):
         *,
         unordered: bool = False,
         jax_values: bool = False,
+        own: bool = True,
         sized: bool = True,
         placed: bool = True,
         here: bool = False,
