@@ -10,14 +10,24 @@ use std::path::Path;
 
 use rime_canon::framing::DigestWriter;
 use rime_facts::TargetSm;
-use rime_ptx::codegen::ir::GeneratedKernel;
+use rime_ptx::codegen::gemm::{GemmKernelKind, derive_gemm_plan};
+use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::tma::BufferContract;
 use rime_ptx::ptxas::assemble_ptx;
 
-use crate::stage4_families::{MAGIC_STAGE4_FAMILIES_PLAN, compile_stage4_family_kernel};
-use crate::stage4_gemm::{MAGIC_STAGE4_GEMM_PLAN, compile_stage4_gemm_kernel};
-use crate::stage4_gemm_ext::{MAGIC_STAGE4_GEMM_EXT_PLAN, compile_stage4_gemm_ext_kernel};
-use crate::stage4_rows::{MAGIC_STAGE4_ROWS_PLAN, compile_rows_kernel};
+use crate::stage4_attention::Stage4AttentionPlan;
+use crate::stage4_bits::BitsPlan;
+use crate::stage4_families::{
+    MAGIC_STAGE4_FAMILIES_PLAN, Stage4FamilyPlan, compile_stage4_family_kernel,
+};
+use crate::stage4_gemm::{MAGIC_STAGE4_GEMM_PLAN, Stage4GemmPlan, compile_stage4_gemm_kernel};
+use crate::stage4_gemm_ext::{
+    MAGIC_STAGE4_GEMM_EXT_PLAN, Stage4GemmExtKind, Stage4GemmExtPlan,
+    compile_stage4_gemm_ext_kernel,
+};
+use crate::stage4_recurrence::Stage4RecurrencePlan;
+use crate::stage4_rows::{MAGIC_STAGE4_ROWS_PLAN, Stage4RowsPlan, compile_rows_kernel};
+use crate::stage4_walk::WalkPlan;
 use crate::wire::{
     CompileKernelRequest, CompileKernelResponse, CompiledKernelPayload, KernelArgBinding,
     KernelLaunchSpec, KernelMetrics, ScratchBufferSpec, ScratchZeroRegion,
@@ -63,6 +73,253 @@ pub fn plan_config(config: &[u8]) -> Result<(&[u8], Vec<ScratchBufferSpec>), Xla
         Some(plan) => (plan.inner_config, plan.scratch_buffers),
         None => (config, Vec::new()),
     })
+}
+
+/// Typed family and effective issue arithmetic decoded from a planned `"__rime$kernel"`
+/// `backend_config` wire payload (Row 20615 attribution).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanDescription {
+    /// One of `"gemm"`, `"attention"`, `"recurrence"`, `"rows"`, `"reduce"`.
+    pub family: &'static str,
+    /// Effective issue arithmetic for GEMM-family kernels: `"bf16"`, `"fp16"`, `"tf32"`, `"fp8"`,
+    /// `"nvfp4"`, or `"f32"` (for vector Split-K GEMV); `None` for non-GEMM families.
+    pub arithmetic: Option<&'static str>,
+}
+
+const fn mma_dtype_arithmetic(dtype: MmaDType) -> &'static str {
+    match dtype {
+        MmaDType::Bf16 => "bf16",
+        MmaDType::F16 => "fp16",
+        MmaDType::Tf32 => "tf32",
+        MmaDType::F8E4M3 | MmaDType::F8E5M2 => "fp8",
+        MmaDType::NvFp4 | MmaDType::MxFp4 => "nvfp4",
+    }
+}
+
+fn describe_gemm_plan(plan: &Stage4GemmPlan) -> PlanDescription {
+    match plan.req.kind {
+        GemmKernelKind::SplitKGemvMerge | GemmKernelKind::LinearCeMerge => PlanDescription {
+            family: "reduce",
+            arithmetic: None,
+        },
+        GemmKernelKind::SplitKGemv => {
+            // Match `emit_splitk_gemv_ptx_hooked`: `tile_m > 1` executes tensor cores at
+            // `req.dtype`, while `tile_m == 1` executes FP32 vector FMA after unpacking operands.
+            let tensor_gemv = crate::device_facts(plan.target_sm, plan.max_smem_bytes, plan.sm_count)
+                .ok()
+                .and_then(|facts| {
+                    let req = if plan.hooks.b.is_some() && plan.req.requested_tile_m == 0 {
+                        rime_ptx::codegen::gemm::GemmPlanRequest {
+                            requested_tile_m: 1,
+                            ..plan.req
+                        }
+                    } else {
+                        plan.req
+                    };
+                    derive_gemm_plan(req, facts).ok()
+                })
+                .is_some_and(|p| p.tile_m > 1);
+            let arithmetic = if tensor_gemv {
+                mma_dtype_arithmetic(plan.req.dtype)
+            } else {
+                "f32"
+            };
+            PlanDescription {
+                family: "gemm",
+                arithmetic: Some(arithmetic),
+            }
+        }
+        GemmKernelKind::Dense
+        | GemmKernelKind::GroupedGmm
+        | GemmKernelKind::GroupedTgmm
+        | GemmKernelKind::LinearCe => PlanDescription {
+            family: "gemm",
+            // `WeightOnlyMxFp8` and `WeightOnlyNvFp4` carry their decompressed MMA issue type
+            // (`Bf16`/`F16`) in `plan.req.dtype`, so `mma_dtype_arithmetic` reports the effective
+            // tensor-core issue precision directly.
+            arithmetic: Some(mma_dtype_arithmetic(plan.req.dtype)),
+        },
+    }
+}
+
+/// Decodes a binary `RegionPlanResponse::backend_config` (with or without an `RXSE` scratch
+/// envelope) into its typed family and effective issue arithmetic. Returns `None` for any unknown
+/// magic or malformed payload.
+pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
+    let (inner, _) = plan_config(backend_config).ok()?;
+    if inner.starts_with(MAGIC_STAGE4_GEMM_PLAN) {
+        let plan = Stage4GemmPlan::decode(inner).ok()?;
+        Some(describe_gemm_plan(&plan))
+    } else if inner.starts_with(MAGIC_STAGE4_GEMM_EXT_PLAN) {
+        let plan = Stage4GemmExtPlan::decode(inner).ok()?;
+        let dtype = match plan.kind {
+            Stage4GemmExtKind::Syrk { dtype, .. }
+            | Stage4GemmExtKind::ChainedGemm { dtype, .. }
+            | Stage4GemmExtKind::BatchedGemm { dtype, .. } => dtype,
+        };
+        Some(PlanDescription {
+            family: "gemm",
+            arithmetic: Some(mma_dtype_arithmetic(dtype)),
+        })
+    } else if inner.starts_with(MAGIC_STAGE4_ROWS_PLAN) {
+        Stage4RowsPlan::decode(inner).ok()?;
+        Some(PlanDescription {
+            family: "rows",
+            arithmetic: None,
+        })
+    } else if inner.starts_with(MAGIC_STAGE4_FAMILIES_PLAN) {
+        let family = match Stage4FamilyPlan::decode(inner).ok()? {
+            Stage4FamilyPlan::Reduction { .. } => "rows",
+            Stage4FamilyPlan::Attention { .. } => "attention",
+            Stage4FamilyPlan::Recurrence { .. } => "recurrence",
+        };
+        Some(PlanDescription {
+            family,
+            arithmetic: None,
+        })
+    } else if inner.starts_with(crate::stage4_attention::MAGIC_STAGE4_ATTENTION_PLAN) {
+        Stage4AttentionPlan::decode(inner).ok()?;
+        Some(PlanDescription {
+            family: "attention",
+            arithmetic: None,
+        })
+    } else if inner.starts_with(crate::stage4_bits::MAGIC_STAGE4_BITS_PLAN) {
+        BitsPlan::decode(inner).ok()?;
+        Some(PlanDescription {
+            family: "attention",
+            arithmetic: None,
+        })
+    } else if inner.starts_with(crate::stage4_recurrence::MAGIC_STAGE4_RECURRENCE_PLAN) {
+        Stage4RecurrencePlan::decode(inner).ok()?;
+        Some(PlanDescription {
+            family: "recurrence",
+            arithmetic: None,
+        })
+    } else if inner.starts_with(crate::stage4_walk::MAGIC_STAGE4_WALK_PLAN) {
+        WalkPlan::decode(inner).ok()?;
+        Some(PlanDescription {
+            family: "recurrence",
+            arithmetic: None,
+        })
+    } else {
+        None
+    }
+}
+
+fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let is_last = (idx + 1) * 4 == bytes.len();
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        match (chunk[2], chunk[3]) {
+            (b'=', b'=') if is_last => {
+                if (b & 0x0f) != 0 {
+                    return None;
+                }
+                out.push((a << 2) | (b >> 4));
+            }
+            (c_byte, b'=') if is_last => {
+                let c = val(c_byte)?;
+                if (c & 0x03) != 0 {
+                    return None;
+                }
+                out.push((a << 2) | (b >> 4));
+                out.push((b << 4) | (c >> 2));
+            }
+            (c_byte, d_byte) => {
+                let c = val(c_byte)?;
+                let d = val(d_byte)?;
+                out.push((a << 2) | (b >> 4));
+                out.push((b << 4) | (c >> 2));
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Decodes a base64-encoded `"__rime$kernel"` `plan_b64` payload into its typed family and
+/// effective issue arithmetic. Returns `None` for any unknown or malformed input.
+pub fn describe_plan_b64(plan_b64: &str) -> Option<PlanDescription> {
+    let raw = decode_base64_standard(plan_b64.trim())?;
+    describe_plan_bytes(&raw)
+}
+
+/// Extracts and decodes the `plan_b64` field from an XLA `custom_call_backend_config.attributes`
+/// MLIR dictionary string (e.g. `"{plan_b64 = \"...\"}"`). Returns `None` when absent, unknown,
+/// or malformed.
+pub fn describe_custom_call_attributes(attrs: &str) -> Option<PlanDescription> {
+    let inner = attrs.trim().strip_prefix('{')?.strip_suffix('}')?;
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key_start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+        {
+            i += 1;
+        }
+        let key = &inner[key_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            return None;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let val_start = i;
+            let mut escaped = false;
+            while i < bytes.len() {
+                if escaped {
+                    escaped = false;
+                } else if bytes[i] == b'\\' {
+                    escaped = true;
+                } else if bytes[i] == b'"' {
+                    break;
+                }
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return None;
+            }
+            let val = &inner[val_start..i];
+            i += 1;
+            if key == "plan_b64" {
+                return describe_plan_b64(val);
+            }
+        } else {
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+        }
+    }
+    None
 }
 
 /// Compiles as [`compile_kernel`] does, for whoever launches the kernel by its own ABI.
@@ -343,5 +600,170 @@ mod tests {
             compile_kernel(&creq),
             Err(XlaError::Verification(_))
         ));
+    }
+
+    fn b64_encode(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = chunk.get(1).copied().unwrap_or(0);
+            let b2 = chunk.get(2).copied().unwrap_or(0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn describes_native_plans_and_rejects_malformed_payloads() {
+        let b300 = sm_target(10, 3, 8, 8);
+        let plan_for = |req: RegionPlanRequest| -> Vec<u8> {
+            match plan_region(&req).unwrap() {
+                PlanOutcome::Accepted(plan) => plan.backend_config,
+                PlanOutcome::Declined(why) => {
+                    panic!("expected accepted plan for {}, declined: {why}", req.composite_name)
+                }
+            }
+        };
+
+        // 1. BF16 GEMM -> family "gemm", arithmetic "bf16" (via both plan_b64 and attributes dict).
+        let bf16_gemm = plan_for(RegionPlanRequest {
+            composite_name: crate::stage4_gemm::COMPOSITE_STAGE4_GEMM.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                bf16_desc(vec![256, 256], vec![1, 0]),
+                bf16_desc(vec![256, 256], vec![1, 0]),
+            ],
+            results: vec![bf16_desc(vec![256, 256], vec![1, 0])],
+            attrs: vec![("output_dtype".into(), AttrValue::Str("bf16".into()))],
+            has_inplace_accumulator: false,
+        });
+        let b64 = b64_encode(&bf16_gemm);
+        let expected = Some(PlanDescription {
+            family: "gemm",
+            arithmetic: Some("bf16"),
+        });
+        assert_eq!(describe_plan_b64(&b64), expected);
+        assert_eq!(
+            describe_custom_call_attributes(&format!("{{other = 1, plan_b64 = \"{b64}\"}}")),
+            expected
+        );
+
+        // 2. FP8 GEMM -> family "gemm", arithmetic "fp8".
+        let fp8_desc = |dims: Vec<u64>| TensorDesc {
+            dtype: Dtype::F8E4M3Fn,
+            dims,
+            minor_to_major: vec![1, 0],
+        };
+        let fp8_gemm = plan_for(RegionPlanRequest {
+            composite_name: crate::stage4_gemm::COMPOSITE_STAGE4_GEMM.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![fp8_desc(vec![256, 256]), fp8_desc(vec![256, 256])],
+            results: vec![bf16_desc(vec![256, 256], vec![1, 0])],
+            attrs: vec![("output_dtype".into(), AttrValue::Str("bf16".into()))],
+            has_inplace_accumulator: false,
+        });
+        assert_eq!(
+            describe_plan_bytes(&fp8_gemm),
+            Some(PlanDescription {
+                family: "gemm",
+                arithmetic: Some("fp8"),
+            })
+        );
+
+        // 3. NVFP4 block-scaled GEMM -> family "gemm", arithmetic "nvfp4".
+        let nvfp4_gemm = plan_for(RegionPlanRequest {
+            composite_name: crate::stage4_gemm::COMPOSITE_STAGE4_GEMM.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                TensorDesc { dtype: Dtype::U8, dims: vec![256, 128], minor_to_major: vec![1, 0] },
+                TensorDesc { dtype: Dtype::U8, dims: vec![256, 128], minor_to_major: vec![1, 0] },
+                TensorDesc { dtype: Dtype::F8E4M3Fn, dims: vec![256, 16], minor_to_major: vec![1, 0] },
+                TensorDesc { dtype: Dtype::F8E4M3Fn, dims: vec![256, 16], minor_to_major: vec![1, 0] },
+            ],
+            results: vec![bf16_desc(vec![256, 256], vec![1, 0])],
+            attrs: vec![
+                ("output_dtype".into(), AttrValue::Str("bf16".into())),
+                ("scale_mode".into(), AttrValue::Str("nvfp4".into())),
+            ],
+            has_inplace_accumulator: false,
+        });
+        assert_eq!(
+            describe_plan_bytes(&nvfp4_gemm),
+            Some(PlanDescription {
+                family: "gemm",
+                arithmetic: Some("nvfp4"),
+            })
+        );
+
+        // 3b. Weight-only NVFP4 grouped GEMM (`nvfp4_w`) decompresses into BF16 MMA -> arithmetic "bf16".
+        let nvfp4_w_gmm = plan_for(RegionPlanRequest {
+            composite_name: crate::stage4_gemm::COMPOSITE_GROUPED_GMM.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                bf16_desc(vec![32, 256], vec![1, 0]),
+                TensorDesc { dtype: Dtype::U8, dims: vec![8, 256, 128], minor_to_major: vec![2, 1, 0] },
+                TensorDesc { dtype: Dtype::S32, dims: vec![9], minor_to_major: vec![0] },
+                TensorDesc { dtype: Dtype::F8E4M3Fn, dims: vec![8, 256, 16], minor_to_major: vec![2, 1, 0] },
+                TensorDesc { dtype: Dtype::S32, dims: vec![32], minor_to_major: vec![0] },
+            ],
+            results: vec![TensorDesc { dtype: Dtype::F32, dims: vec![32, 256], minor_to_major: vec![1, 0] }],
+            attrs: vec![
+                ("scale_mode".into(), AttrValue::Str("nvfp4_w".into())),
+                ("gather_mode".into(), AttrValue::Str("gathered_rows".into())),
+                ("output_dtype".into(), AttrValue::Str("f32".into())),
+            ],
+            has_inplace_accumulator: false,
+        });
+        assert_eq!(
+            describe_plan_bytes(&nvfp4_w_gmm),
+            Some(PlanDescription {
+                family: "gemm",
+                arithmetic: Some("bf16"),
+            })
+        );
+
+        // 4. Stage 4 Rows -> family "rows", arithmetic None.
+        let swiglu = plan_for(RegionPlanRequest {
+            composite_name: COMPOSITE_SWIGLU.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![bf16_desc(vec![64, 256], vec![1, 0])],
+            results: vec![bf16_desc(vec![64, 128], vec![1, 0])],
+            attrs: vec![
+                ("layout".into(), AttrValue::Str("packed".into())),
+                ("backward".into(), AttrValue::Bool(false)),
+            ],
+            has_inplace_accumulator: false,
+        });
+        assert_eq!(
+            describe_plan_bytes(&swiglu),
+            Some(PlanDescription {
+                family: "rows",
+                arithmetic: None,
+            })
+        );
+
+        // 5. Unknown / malformed / missing attributes -> None (never panics or errors).
+        assert_eq!(describe_plan_bytes(b"NOPE1234"), None);
+        assert_eq!(describe_plan_b64("not-valid-base64!!!"), None);
+        assert_eq!(describe_plan_b64(&b64_encode(b"RXG4short")), None);
+        assert_eq!(describe_custom_call_attributes("{other = \"foo\"}"), None);
+        assert_eq!(describe_custom_call_attributes("malformed"), None);
     }
 }

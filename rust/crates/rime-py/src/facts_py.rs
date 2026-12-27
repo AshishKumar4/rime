@@ -2592,6 +2592,14 @@ fn facts_sku_of(identifier: &str, generation: Option<&str>, pinned_only: bool) -
     rime_facts::quote::sku_of_device(identifier, generation, pinned_only)
 }
 
+/// Canonical catalog generation (`"sm80"`, `"sm86"`, `"sm89"`, `"sm90"`, `"sm100"`, `"sm103"`,
+/// `"sm120"`, ...) for a generation name, SKU/alias, or non-SKU display name, using token-boundary
+/// prefix matching.
+#[pyfunction]
+fn facts_resolve_generation(identifier: &str) -> Option<String> {
+    rime_facts::catalog::resolve_generation(identifier)
+}
+
 /// Whether `sku` has pinned `nvgpu-lean` hardware facts.
 #[pyfunction]
 fn facts_has_pinned_facts(sku: &str) -> bool {
@@ -4104,6 +4112,7 @@ pub fn register_facts(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(facts_catalog_skus, m)?)?;
     m.add_function(wrap_pyfunction!(facts_target_by_sku, m)?)?;
     m.add_function(wrap_pyfunction!(facts_sku_of, m)?)?;
+    m.add_function(wrap_pyfunction!(facts_resolve_generation, m)?)?;
     m.add_function(wrap_pyfunction!(facts_has_pinned_facts, m)?)?;
     m.add_function(wrap_pyfunction!(facts_sku_bounds_summary, m)?)?;
     m.add_function(wrap_pyfunction!(facts_sku_roofline_bound, m)?)?;

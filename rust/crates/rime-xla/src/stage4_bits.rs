@@ -42,7 +42,7 @@ enum Packing {
 
 /// A planned packing, as its `backend_config` carries it from plan to compile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BitsPlan {
+pub(crate) struct BitsPlan {
     packing: Packing,
     max_smem_bytes: u32,
     sm_count: u32,
@@ -87,7 +87,7 @@ impl BitsPlan {
         out
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
         let mut cur = PlanCursor::new(bytes, MAGIC_STAGE4_BITS_PLAN, "Stage4BitsPlan")?;
         let sm_code = cur.read_u16()?;
         let target_sm =

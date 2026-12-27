@@ -247,7 +247,7 @@ pub(super) const fn eval_scalar(op: ScalarOp, s: [u64; 3]) -> Option<u64> {
         ScalarOp::FmaF64 => sem::fma(F64, Nearest, a, b, c),
         ScalarOp::DivF32 => sem::div(F32, Nearest, x, y),
         ScalarOp::DivF64 => sem::div(F64, Nearest, a, b),
-        ScalarOp::SqrtF32 => sem::sqrt(F32, Nearest, x),
+        ScalarOp::SqrtApproxF32 | ScalarOp::SqrtF32 => sem::sqrt(F32, Nearest, x),
         ScalarOp::SqrtF64 => sem::sqrt(F64, Nearest, a),
         ScalarOp::MaxF32 => sem::min_max(F32, true, false, x, y),
         ScalarOp::MinF32 => sem::min_max(F32, false, false, x, y),
@@ -490,6 +490,7 @@ pub(super) fn eval_val(op: ScalarOp, s: [Val; 3], arity: usize, pc: usize) -> Va
         | ScalarOp::RcpF32
         | ScalarOp::RcpFtzF32
         | ScalarOp::RsqrtFtzF32
+        | ScalarOp::SqrtApproxF32
         | ScalarOp::SqrtF32 => Val::unknown(pc),
         _ => Val { bits: ANYTHING, by, payload },
     }
@@ -501,7 +502,7 @@ const fn bounds_unknowns(op: ScalarOp) -> bool {
     use ScalarOp::*;
     matches!(
         op,
-        Ex2F32 | Ex2FtzF32 | Lg2F32 | Lg2FtzF32 | TanhF32 | RcpF32 | RcpFtzF32 | RsqrtFtzF32 | SqrtF32
+        Ex2F32 | Ex2FtzF32 | Lg2F32 | Lg2FtzF32 | TanhF32 | RcpF32 | RcpFtzF32 | RsqrtFtzF32 | SqrtApproxF32 | SqrtF32
             | AndB32 | AndPred | OrPred | OrB32 | XorB32 | AddU32 | SubU32 | MulLoU32 | MulLoU64 | MulWideU32
             | MadLoU32 | ShlB32 | ShrU32 | DivU32 | RemU32 | MinU32 | MaxU32 | MinS32 | MaxS32 | PopcB32
             | MovB32 | MovF32 | MovS32 | MovU32 | CvtS32U32 | CvtU32S32 | CvtU32U64 | CvtU64U32 | MovB16

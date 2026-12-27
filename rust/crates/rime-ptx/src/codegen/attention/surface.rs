@@ -2691,9 +2691,6 @@ pub(super) fn carried_alpha(spec: &AttentionCodegenSpec, slot: &str) -> Option<S
     (spec.surface.sinks.is_some() && spec.surface.starts_with_values()).then(|| format!("%f_sf_al{slot}"))
 }
 
-/// `ln 2` and `1 / ln 2` as `f32` bits.
-const LN2: &str = "0f3F317218";
-
 /// The gate's registers `emit_gate_act` takes, with those its callers add.
 pub(super) const GATE_ACT_F32S: [&str; 8] = ["%f_gx", "%f_ga", "%f_gd", "%f_gs", "%f_gn", "%f_gt0", "%f_gt1", "%f_gt2"];
 pub(super) const GATE_ACT_PREDS: [&str; 2] = ["%p_gz", "%p_gneg"];
@@ -2742,18 +2739,9 @@ pub(super) fn emit_gate_act(body: &mut Vec<String>, act: GateAct, slope: bool) {
                 sigmoids(body);
                 body.push("mov.f32 %f_gd, %f_gs;".into());
             }
-            body.extend([
-                "sub.f32 %f_gt2, %f_gt1, 0f3F800000;".into(),
-                "setp.eq.f32 %p_gz, %f_gt2, 0f00000000;".into(),
-                "lg2.approx.ftz.f32 %f_gt1, %f_gt1;".into(),
-                "div.approx.f32 %f_gt2, %f_gt0, %f_gt2;".into(),
-                "mul.f32 %f_gt1, %f_gt1, %f_gt2;".into(),
-                // Where `1 + u` rounds to 1, `log2(1 + u) = u log2 e`.
-                format!("@%p_gz mul.f32 %f_gt1, %f_gt0, {LOG2E};"),
-            ]);
-            if !base2 {
-                body.push(format!("mul.f32 %f_gt1, %f_gt1, {LN2};"));
-            }
+            crate::codegen::rows::primitives::emit_log1p_unit_f32(
+                body, "%f_gt0", "%f_gt1", "%f_gt1", "%f_gt2", "%p_gz", base2,
+            );
             body.extend(["max.f32 %f_ga, %f_gx, 0f00000000;".into(), "add.f32 %f_ga, %f_ga, %f_gt1;".into()]);
         }
     }

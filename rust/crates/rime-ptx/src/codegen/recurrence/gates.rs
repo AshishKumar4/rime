@@ -162,23 +162,13 @@ pub(crate) fn emit_sigmoid(body: &mut Vec<String>, value: &str, ex2: &str) {
     body.push(format!("rcp.approx.f32 {value}, %f_gl;"));
 }
 
-/// `dst = softplus(src)`, `max(src, 0) + log1p(y)`, `y = exp(-|src|)` in (0, 1]: `log1p(y)` is `y` where `1 + y`
-/// rounds to one, else `log(1 + y) y / ((1 + y) - 1)`, the rounding of `1 + y` cancelled (Goldberg), so a step
-/// `exp(src)` far below one (Mamba-2's `dt` at `src = -17`) is held to its precision, never zero. Through
-/// `%f_gl`, `%f_lu`, `%f_du` and `%p_gl` (`GATE_LAW_F32`); `dst` another register than `src`.
+/// `dst = softplus(src)`, `max(src, 0) + log1p(exp(-|src|))`, delegating to the shared
+/// cancellation-safe lowering (`rows::primitives::emit_softplus_f32`). Through `%f_gl`, `%f_lu`,
+/// `%f_du` and `%p_gl` (`GATE_LAW_F32`); `dst` another register than `src`.
 pub(crate) fn emit_softplus(body: &mut Vec<String>, src: &str, dst: &str, ex2: &str) {
-    body.push(format!("abs.f32 %f_gl, {src};"));
-    body.push(format!("mul.f32 %f_gl, %f_gl, 0f{:08x};", (-std::f32::consts::LOG2_E).to_bits()));
-    body.push(format!("{ex2} %f_gl, %f_gl;"));
-    body.push("add.f32 %f_lu, %f_gl, 0f3f800000;".into());
-    body.push("sub.f32 %f_du, %f_lu, 0f3f800000;".into());
-    body.push("lg2.approx.f32 %f_lu, %f_lu;".into());
-    body.push(format!("mul.f32 %f_lu, %f_lu, 0f{LN_2_BITS:08x};"));
-    body.push("setp.eq.f32 %p_gl, %f_du, 0f00000000;".into());
-    body.push("@!%p_gl div.approx.f32 %f_du, %f_gl, %f_du;".into());
-    body.push("@!%p_gl mul.f32 %f_gl, %f_lu, %f_du;".into());
-    body.push(format!("max.f32 {dst}, {src}, 0f00000000;"));
-    body.push(format!("add.f32 {dst}, {dst}, %f_gl;"));
+    crate::codegen::rows::primitives::emit_softplus_f32(
+        body, src, dst, "%f_gl", "%f_lu", "%f_du", "%p_gl", ex2, false,
+    );
 }
 
 /// The f32 registers the gate law's emission takes (`emit_log2_decay`, `emit_gate_law`, `emit_sigmoid`), which a

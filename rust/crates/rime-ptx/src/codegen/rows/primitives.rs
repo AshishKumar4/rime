@@ -536,6 +536,80 @@ pub fn emit_gate_act_f32(
     }
 }
 
+/// Cancellation-safe `dst = log1p(u)` (or `log2(1 + u)` when `base2` is true) for `u in [0, 1]`.
+///
+/// For `u <= 2^-6` (`0.015625`), uses a 4-term Horner series for `ln(1 + u)` (max relative error
+/// `< 0.2 ULP`, strictly monotone, avoiding both `1 + u` rounding and `lg2.approx` step noise near
+/// `1.0`). For `u > 2^-6`, uses Goldberg's compensated `log(1 + u) * u / ((1 + u) - 1)`.
+/// `dst` may alias `tmp_lu` or `u`; `tmp_lu` and `tmp_du` must be distinct from `u` and each other.
+pub(crate) fn emit_log1p_unit_f32(
+    body: &mut Vec<String>,
+    u: &str,
+    dst: &str,
+    tmp_lu: &str,
+    tmp_du: &str,
+    pred: &str,
+    base2: bool,
+) {
+    let small_u_bits = (0.015625f32).to_bits(); // 2^-6
+    let neg_quarter_bits = (-0.25f32).to_bits();
+    let one_third_bits = (1.0f32 / 3.0f32).to_bits();
+    let neg_half_bits = (-0.5f32).to_bits();
+    let ln2_bits = std::f32::consts::LN_2.to_bits();
+    let log2e_bits = std::f32::consts::LOG2_E.to_bits();
+
+    body.push(format!("setp.le.f32 {pred}, {u}, 0f{small_u_bits:08x};"));
+    // Large-u branch (`u > 2^-6`, so `du = (1 + u) - 1 >= 2^-6 > 0`): Goldberg-compensated log1p.
+    body.push(format!("add.f32 {tmp_lu}, {u}, 0f3f800000;"));
+    body.push(format!("sub.f32 {tmp_du}, {tmp_lu}, 0f3f800000;"));
+    body.push(format!("lg2.approx.f32 {tmp_lu}, {tmp_lu};"));
+    body.push(format!("@!{pred} div.approx.f32 {tmp_du}, {u}, {tmp_du};"));
+    body.push(format!("@!{pred} mul.f32 {tmp_lu}, {tmp_lu}, {tmp_du};"));
+    if !base2 {
+        body.push(format!("@!{pred} mul.f32 {tmp_lu}, {tmp_lu}, 0f{ln2_bits:08x};"));
+    }
+    // Small-u branch (`u <= 2^-6`): `u * (1 + u * (-1/2 + u * (1/3 - u/4)))`.
+    body.push(format!(
+        "fma.rn.f32 {tmp_du}, {u}, 0f{neg_quarter_bits:08x}, 0f{one_third_bits:08x};"
+    ));
+    body.push(format!(
+        "fma.rn.f32 {tmp_du}, {u}, {tmp_du}, 0f{neg_half_bits:08x};"
+    ));
+    body.push(format!("fma.rn.f32 {tmp_du}, {u}, {tmp_du}, 0f3f800000;"));
+    body.push(format!("mul.f32 {tmp_du}, {u}, {tmp_du};"));
+    if base2 {
+        body.push(format!("mul.f32 {tmp_du}, {tmp_du}, 0f{log2e_bits:08x};"));
+    }
+    body.push(format!("selp.f32 {dst}, {tmp_du}, {tmp_lu}, {pred};"));
+}
+
+/// Shared cancellation-safe `dst = max(src, 0) + log1p(exp(-|src|))` (or base-2 when `base2`).
+///
+/// `dst` may alias `src`; `tmp_u`, `tmp_lu`, `tmp_du` must be distinct from `src` and each other.
+pub(crate) fn emit_softplus_f32(
+    body: &mut Vec<String>,
+    src: &str,
+    dst: &str,
+    tmp_u: &str,
+    tmp_lu: &str,
+    tmp_du: &str,
+    pred: &str,
+    ex2: &str,
+    base2: bool,
+) {
+    let neg_scale_bits = if base2 {
+        (-1.0f32).to_bits()
+    } else {
+        (-std::f32::consts::LOG2_E).to_bits()
+    };
+    body.push(format!("abs.f32 {tmp_u}, {src};"));
+    body.push(format!("mul.f32 {tmp_u}, {tmp_u}, 0f{neg_scale_bits:08x};"));
+    body.push(format!("{ex2} {tmp_u}, {tmp_u};"));
+    emit_log1p_unit_f32(body, tmp_u, tmp_u, tmp_lu, tmp_du, pred, base2);
+    body.push(format!("max.f32 {dst}, {src}, 0f00000000;"));
+    body.push(format!("add.f32 {dst}, {dst}, {tmp_u};"));
+}
+
 /// Reduction operator + neutral identity for warp/block f32 reductions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReduceOp {

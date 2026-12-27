@@ -74,14 +74,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          release=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?head_sha=$GITHUB_SHA&event=push" \
-            --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion == "success") | .html_url][0] // ""')
-          if [ -n "$release" ]; then
-            # release.yml invokes ci.yml via workflow_call, which never runs runtime.yml.
-            echo "jobs=tests packages verus miri kani lean" >> "$GITHUB_OUTPUT"
-            echo "checked whole by its completed release: $release"
-            exit
-          fi
           shas="$GITHUB_SHA"
           # For a clean 2-parent merge commit where one parent is the previous main tip (github.event.before) and
           # the other is the landed branch tip with zero file overlap and no extra merge-commit edits, inherit jobs
@@ -118,23 +110,31 @@ jobs:
               fi
             fi
           fi
+          # Derive reusable evidence strictly from completed successful job identities across ci.yml and
+          # release.yml (never crediting a `packages_only` RC release with skipped tests/Verus/Miri/Kani/Lean).
           jobs=$(for sha in $shas; do
             if [ "$sha" = "$GITHUB_SHA" ]; then
               ev_filter='(.event == "workflow_dispatch" or .event == "push")'
+              workflows="ci.yml release.yml"
             else
               ev_filter='(.event == "workflow_dispatch")'
+              workflows="ci.yml"
             fi
-            runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$sha" \
-              --jq ".workflow_runs[] | select(.id != $GITHUB_RUN_ID and $ev_filter) | .id")
-            for run in $runs; do
-              gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" --jq '.jobs[]
-                | select(.conclusion == "success") | {
-                    "Build, test & package (linux-x86_64, tests)": "tests",
-                    "Build, test & package (linux-x86_64, packages)": "packages",
-                    "Verus SMT verification": "verus", "Miri UB checks": "miri",
-                    "Kani harnesses": "kani", "Aeneas Lean 4 proofs & audit": "lean"}[.name],
-                  (.steps[]? | select(.conclusion == "success" and (.name | startswith("Run Miri on "))) | "miri")
-                | select(.)'
+            for wf in $workflows; do
+              runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/$wf/runs?head_sha=$sha" \
+                --jq ".workflow_runs[] | select(.id != $GITHUB_RUN_ID and $ev_filter) | .id")
+              for run in $runs; do
+                gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" --jq '.jobs[]
+                  | select(.conclusion == "success")
+                  | ((.name | sub("^.* / "; "")) as $n | {
+                      "Build, test & package (linux-x86_64, tests)": "tests",
+                      "Build, test & package (linux-x86_64, packages)": "packages-x86_64",
+                      "Build, test & package (linux-aarch64, packages)": "packages-aarch64",
+                      "Verus SMT verification": "verus", "Miri UB checks": "miri",
+                      "Kani harnesses": "kani", "Aeneas Lean 4 proofs & audit": "lean"}[$n]),
+                    (.steps[]? | select(.conclusion == "success" and (.name | startswith("Run Miri on "))) | "miri")
+                  | select(.)'
+              done
             done
             rt_ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/runtime.yml/runs?head_sha=$sha" \
               --jq '[.workflow_runs[] | select(.conclusion == "success")][0].id // empty')
@@ -145,27 +145,29 @@ jobs:
           echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
           echo "passed already: ${jobs:-nothing}"
 
-  # Branch runs and pushes to main build and test Linux x86-64 fast checks only.
-  # Linux x86-64 and aarch64 release wheels run only when called by release.yml (inputs.upload_artifacts).
+  # Branch runs build and test Linux x86-64 fast checks. Pushes to main additionally build the Linux
+  # aarch64 package (ltofalse) so main publishes warm, mutually visible x86-64 and aarch64 caches that
+  # every subsequent RC tag restores cleanly. Release uploads run only when called by release.yml.
   rust-and-packaging:
     name: Build, test & package (${{ matrix.name }}, ${{ matrix.part }})
     needs: passed
-    if: ${{ !cancelled() && needs.passed.result != 'failure' && !(contains(needs.passed.outputs.jobs, 'tests') && inputs.job != 'packages' && !inputs.upload_artifacts) && !(contains(needs.passed.outputs.jobs, 'tests') && contains(needs.passed.outputs.jobs, 'packages')) && (!inputs.job || inputs.job == 'all' || inputs.job == 'rust' || inputs.job == 'packages') }}
+    if: ${{ !cancelled() && needs.passed.result != 'failure' && (inputs.upload_artifacts || (inputs.job == 'packages' && !contains(needs.passed.outputs.jobs, 'packages-x86_64')) || ((!inputs.job || inputs.job == 'all' || inputs.job == 'rust') && (!contains(needs.passed.outputs.jobs, 'tests') || (github.ref == 'refs/heads/main' && !contains(needs.passed.outputs.jobs, 'packages-aarch64'))))) }}
     concurrency:
       group: ${{ matrix.name }}-${{ matrix.part }}-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
-      # Tests and RC wheel builds skip cross-crate thin LTO and parallelize codegen units so warm
-      # Linux x86_64/aarch64 wheels compile in ~2-3 minutes; final non-RC releases keep thin LTO.
-      CARGO_PROFILE_RELEASE_LTO: ${{ (matrix.part == 'tests' || inputs.packages_only) && 'false' || 'thin' }}
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ (matrix.part == 'tests' || inputs.packages_only) && '16' || '4' }}
+      # Non-upload builds (branch/main tests + main aarch64 cache warmer) and RC packages_only wheels
+      # skip cross-crate thin LTO and parallelize codegen units so warm Linux x86_64/aarch64 wheels
+      # share the exact same cache key and compile in ~2-3 minutes; final non-RC releases keep thin LTO.
+      CARGO_PROFILE_RELEASE_LTO: ${{ (matrix.part == 'tests' || inputs.packages_only || !inputs.upload_artifacts) && 'false' || 'thin' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ (matrix.part == 'tests' || inputs.packages_only || !inputs.upload_artifacts) && '16' || '4' }}
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
-        include: ${{ fromJSON(inputs.job == 'packages' && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"}]' || (inputs.upload_artifacts && inputs.packages_only) && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || inputs.upload_artifacts && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"tests"},{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"tests"}]') }}
+        include: ${{ fromJSON(inputs.job == 'packages' && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"}]' || (inputs.upload_artifacts && inputs.packages_only) && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || inputs.upload_artifacts && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"tests"},{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || (github.ref == 'refs/heads/main' && !contains(needs.passed.outputs.jobs, 'tests') && !contains(needs.passed.outputs.jobs, 'packages-aarch64')) && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"tests"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || (github.ref == 'refs/heads/main' && contains(needs.passed.outputs.jobs, 'tests') && !contains(needs.passed.outputs.jobs, 'packages-aarch64')) && '[{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"tests"}]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -189,12 +191,11 @@ jobs:
             ~/.cache/zig
             ~/.cache/cargo-zigbuild
             ~/.cache/uv
-          key: rime-${{ matrix.name }}-${{ matrix.part }}-lto${{ env.CARGO_PROFILE_RELEASE_LTO }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-${{ github.sha }}
+          key: rime-${{ matrix.name }}-lto${{ env.CARGO_PROFILE_RELEASE_LTO }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-${{ github.sha }}
           restore-keys: |
-            rime-${{ matrix.name }}-${{ matrix.part }}-lto${{ env.CARGO_PROFILE_RELEASE_LTO }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-
-            rime-${{ matrix.name }}-${{ matrix.part }}-lto${{ env.CARGO_PROFILE_RELEASE_LTO }}-
-            rime-${{ matrix.name }}-${{ matrix.part }}-
-            rime-${{ matrix.name }}-deps-
+            rime-${{ matrix.name }}-lto${{ env.CARGO_PROFILE_RELEASE_LTO }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-
+            rime-${{ matrix.name }}-lto${{ env.CARGO_PROFILE_RELEASE_LTO }}-
+            rime-${{ matrix.name }}-
 
       - name: Set up Python 3.12 packaging environment
         shell: bash
