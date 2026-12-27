@@ -355,7 +355,6 @@ impl HookReadProfile {
         l2_miss_frac: f64,
     ) -> Self {
         let [tile_rows, tile_cols] = tile;
-        let piece = f64::from(per_piece);
         let rows_div = f64::from(tile_rows.max(1));
         let cols_div = f64::from(tile_cols.max(1));
         if let Some(read) = read {
@@ -436,8 +435,8 @@ impl HookReadProfile {
                             out.side_bytes += bytes * l2_scale;
                             let is_col_coord_indep =
                                 matches!(col_ax, Axis::Broadcast | Axis::Slot { .. });
-                            let l1_per_elem = if is_col_coord_indep {
-                                1.0 / cols_div
+                            let l1_per_elem = if held[idx] {
+                                per_element
                             } else if entry.is_none() && vectors.iter().any(|&(side, _)| side == *s) {
                                 vector_share * bytes / 16.0 + (1.0 - vector_share)
                             } else {
@@ -445,11 +444,14 @@ impl HookReadProfile {
                             };
                             out.l1_stall_ops = out.l1_stall_ops.max(l1_per_elem);
                             if l2_miss_frac > 0.0 {
-                                let l2_line_elems = (128.0 / bytes).max(piece);
+                                // Plain global loads fetch individual sectors. In
+                                // particular, a warp loading four F32 columns per
+                                // lane can touch four sectors of the same line.
+                                let sector = crate::codegen::machine::SECTOR_BYTES as f64;
                                 let l2_per_elem = if is_col_coord_indep {
-                                    1.0 / cols_div
+                                    1.0 / held_columns.map_or(cols_div, |n| cols_div.min(f64::from(n)))
                                 } else {
-                                    1.0 / l2_line_elems
+                                    (bytes / sector).min(l1_per_elem)
                                 };
                                 out.l2_stall_ops += l2_miss_frac * l2_per_elem;
                             }
@@ -714,7 +716,7 @@ fn gemm_work(
                         per_piece_prod,
                         [op_rows, plan.tile_k],
                         allow_hold.then_some(plan.tile_k),
-                        f64::from(u8::from(allow_hold)),
+                        f64::from(u8::from(allow_hold && matches!(raw_op, RawOperand::Elements(_)))),
                         l2_miss_frac,
                     );
                     let (widen_int, widen_conv) = match raw_op {
