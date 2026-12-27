@@ -921,6 +921,11 @@ def guarantees : List Guarantee := [
       operations take; and leaving out any wait loses an order. How the operations are given their order \
       in the program, and what engines they queue for, is not modelled" },
   { entry := `rime_graph.check.check,
+    proof := `Rime.Graph.accepted_cycle_bound
+    domain := "given per-operation and whole-program demands with NV.Bounds port and issue histories, \
+      the larger of the aggregate service floor and the dependency-path floor bounds all legal \
+      completion times, and a feasible execution attaining that bound is optimal for the same program" },
+  { entry := `rime_graph.check.check,
     proof := `Rime.Graph.accepted_overlap
     domain := "if a prefetch witness meets the program's dependencies at the earliest compute starts \
       with free transfers, then the accepted plan preserves each such compute start with real transfer \
