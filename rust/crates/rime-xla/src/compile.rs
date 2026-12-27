@@ -854,7 +854,7 @@ mod tests {
                 TensorDesc { dtype: Dtype::Bf16, dims: vec![4, 256, 64], minor_to_major: vec![2, 1, 0] },
             ],
             results: vec![
-                TensorDesc { dtype: Dtype::Bf16, dims: vec![4, 256, 64], minor_to_major: vec![2, 1, 0] },
+                TensorDesc { dtype: Dtype::F32, dims: vec![4, 256, 64], minor_to_major: vec![2, 1, 0] },
                 TensorDesc { dtype: Dtype::F32, dims: vec![4, 256], minor_to_major: vec![1, 0] },
                 TensorDesc { dtype: Dtype::F32, dims: vec![4, 256], minor_to_major: vec![1, 0] },
             ],
