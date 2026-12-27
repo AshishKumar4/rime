@@ -7141,6 +7141,12 @@ private theorem weight_only_uses_tcgen05_spec
   · exact ⟨fun h => ⟨rfl, by scalar_tac⟩, fun h => by scalar_tac⟩
   · exact ⟨fun h => by cases h, fun h => by cases h.1⟩
 
+private theorem gemm_spec_bind_prod2 {α β γ : Type} {x : Result (α × β)} {f : α → β → Result γ}
+    {P : α × β → Prop} {Q : γ → Prop}
+    (hx : x ⦃ P ⦄) (hf : ∀ a b, P (a, b) → f a b ⦃ Q ⦄) :
+    (do let (a, b) ← x; f a b) ⦃ Q ⦄ :=
+  WP.spec_bind hx (fun ⟨a, b⟩ h => hf a b h)
+
 /-- Blackwell `tcgen05` weight-only `SmemStorage` stage stride and trailer sizing. -/
 @[step]
 private theorem weight_only_tcgen05_stage_and_trailer_spec
@@ -7151,64 +7157,68 @@ private theorem weight_only_tcgen05_stage_and_trailer_spec
       | .Ok t =>
         t.2.2.1.val > 0 ∧ t.2.2.1.val % 1024 = 0 ∧ 3072 ≤ t.2.2.2.1.val ⦄ := by
   unfold codegen.gemm.plan.weight_only_tcgen05_stage_and_trailer
-  apply WP.spec_bind (ptx_smem_storage_new_spec 128#u32)
-  intro r hr
-  cases r with
+  have hnew : rime_cute.storage.SmemStorage.new 128#u32 =
+      ok (.Ok { «end» := 0#u32, alignment := 128#u32 }) := by
+    simp [rime_cute.storage.SmemStorage.new]
+  rw [hnew]
+  simp only [bind_ok]
+  let stage0 : rime_cute.storage.SmemStorage := { «end» := 0#u32, alignment := 128#u32 }
+  have hsok : PtxSmemStorageOk stage0 128 := ⟨rfl, by decide, by decide⟩
+  apply gemm_spec_bind_prod2 (ptx_smem_storage_tile_spec stage0 tile_n tile_k 2#u32 hsok)
+  intro r1 stage1 hr1
+  dsimp only at hr1
+  cases r1 with
   | Err _ => simp only [WP.spec_ok]
-  | Ok stage =>
-    obtain ⟨_, _, hsok⟩ := hr
-    apply WP.spec_bind (ptx_smem_storage_tile_spec stage tile_n tile_k 2#u32 hsok)
-    rintro ⟨r1, stage1⟩ hr1
-    cases r1 with
+  | Ok w_off =>
+    obtain ⟨_, hs1ok, hs1end, _⟩ := hr1
+    apply gemm_spec_bind_prod2 (ptx_smem_storage_tile_spec stage1 tile_m tile_k 2#u32 hs1ok)
+    intro r2 stage2 hr2
+    dsimp only at hr2
+    cases r2 with
     | Err _ => simp only [WP.spec_ok]
-    | Ok w_off =>
-      obtain ⟨_, hs1ok, hs1end, _⟩ := hr1
-      apply WP.spec_bind (ptx_smem_storage_tile_spec stage1 tile_m tile_k 2#u32 hs1ok)
-      rintro ⟨r2, stage2⟩ hr2
-      cases r2 with
-      | Err _ => simp only [WP.spec_ok]
-      | Ok x_off =>
-        obtain ⟨_, _, hs2end, _⟩ := hr2
-        apply WP.spec_bind (ptx_smem_storage_bytes_spec stage2)
-        intro i hi
-        apply WP.spec_bind (checked_align_up_spec i 1024#u32)
-        intro o ho
-        cases o with
-        | none => simp only [WP.spec_ok]
-        | some stage_stride =>
-          obtain ⟨_, _, hss_ge, _, hss_mod⟩ := ho
-          have hpos_prod : 1 ≤ tile_n.val * tile_k.val * 2 := by
-            have := Nat.mul_pos htn htk; omega
-          have hal1 : tile_n.val * tile_k.val * 2 ≤ Rime.Cute.alignUpNat (tile_n.val * tile_k.val * 2) 128 :=
-            Rime.Cute.alignUpNat_ge _ 128
-          have hss_pos : stage_stride.val > 0 := by rw [hi] at hss_ge; omega
-          dsimp only
-          apply WP.spec_bind (ptx_smem_storage_tile_spec stage tile_m tile_n 4#u32 hsok)
-          rintro ⟨r3, trailer1⟩ hr3
-          cases r3 with
+    | Ok x_off =>
+      obtain ⟨_, _, hs2end, _⟩ := hr2
+      apply WP.spec_bind (ptx_smem_storage_bytes_spec stage2)
+      intro i hi
+      apply WP.spec_bind (checked_align_up_spec i 1024#u32)
+      intro o ho
+      cases o with
+      | none => simp only [WP.spec_ok]
+      | some stage_stride =>
+        obtain ⟨_, _, hss_ge, _, hss_mod⟩ := ho
+        have hpos_prod : 1 ≤ tile_n.val * tile_k.val * 2 := by
+          have := Nat.mul_pos htn htk; omega
+        have hal1 : tile_n.val * tile_k.val * 2 ≤ Rime.Cute.alignUpNat (tile_n.val * tile_k.val * 2) 128 :=
+          Rime.Cute.alignUpNat_ge _ 128
+        have hss_pos : stage_stride.val > 0 := by rw [hi] at hss_ge; omega
+        apply gemm_spec_bind_prod2 (ptx_smem_storage_tile_spec stage0 tile_m tile_n 4#u32 hsok)
+        intro r3 trailer1 hr3
+        dsimp only at hr3
+        cases r3 with
+        | Err _ => simp only [WP.spec_ok]
+        | Ok _ =>
+          obtain ⟨_, ht1ok, _, _⟩ := hr3
+          apply gemm_spec_bind_prod2 (ptx_smem_storage_tile_spec trailer1 1#u32 3072#u32 1#u32 ht1ok)
+          intro r4 trailer2 hr4
+          dsimp only at hr4
+          cases r4 with
           | Err _ => simp only [WP.spec_ok]
           | Ok _ =>
-            obtain ⟨_, ht1ok, _, _⟩ := hr3
-            apply WP.spec_bind (ptx_smem_storage_tile_spec trailer1 1#u32 3072#u32 1#u32 ht1ok)
-            rintro ⟨r4, trailer2⟩ hr4
-            cases r4 with
-            | Err _ => simp only [WP.spec_ok]
-            | Ok _ =>
-              obtain ⟨_, _, ht2end, _⟩ := hr4
-              apply WP.spec_bind (ptx_smem_storage_bytes_spec trailer2)
-              intro i1 hi1
-              apply WP.spec_bind (checked_align_up_spec i1 1024#u32)
-              intro o1 ho1
-              cases o1 with
-              | none => simp only [WP.spec_ok]
-              | some trailer_bytes =>
-                obtain ⟨_, _, htb_ge, _, _⟩ := ho1
-                have hal2 : 3072 ≤ Rime.Cute.alignUpNat ((1#u32 : U32).val * (3072#u32 : U32).val * (1#u32 : U32).val) 128 := by
-                  have h := Rime.Cute.alignUpNat_ge ((1#u32 : U32).val * (3072#u32 : U32).val * (1#u32 : U32).val) 128
-                  simpa using h
-                have htb_3072 : 3072 ≤ trailer_bytes.val := by rw [hi1] at htb_ge; omega
-                by_cases hk64 : tile_k ≥ 64#u32 <;> simp only [hk64, ↓reduceIte, WP.spec_ok] <;>
-                  exact ⟨hss_pos, hss_mod, htb_3072⟩
+            obtain ⟨_, _, ht2end, _⟩ := hr4
+            apply WP.spec_bind (ptx_smem_storage_bytes_spec trailer2)
+            intro i1 hi1
+            apply WP.spec_bind (checked_align_up_spec i1 1024#u32)
+            intro o1 ho1
+            cases o1 with
+            | none => simp only [WP.spec_ok]
+            | some trailer_bytes =>
+              obtain ⟨_, _, htb_ge, _, _⟩ := ho1
+              have hal2 : 3072 ≤ Rime.Cute.alignUpNat ((1#u32 : U32).val * (3072#u32 : U32).val * (1#u32 : U32).val) 128 := by
+                have h := Rime.Cute.alignUpNat_ge ((1#u32 : U32).val * (3072#u32 : U32).val * (1#u32 : U32).val) 128
+                simpa using h
+              have htb_3072 : 3072 ≤ trailer_bytes.val := by rw [hi1] at htb_ge; omega
+              by_cases hk64 : tile_k ≥ 64#u32 <;> simp only [hk64, ↓reduceIte, WP.spec_ok] <;>
+                exact ⟨hss_pos, hss_mod, htb_3072⟩
 
 /-- Valid weight-only `tile_k` predicate: `32`, `64`, or (`tcgen05` only) `128`. -/
 @[step]
