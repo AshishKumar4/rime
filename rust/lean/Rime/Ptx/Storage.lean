@@ -19,19 +19,19 @@ namespace Rime.Ptx
 def PtxSmemStorageOk (s : rime_ptx.rime_cute.storage.SmemStorage) (a : ℕ) : Prop :=
   s.alignment.val = a ∧ 0 < a ∧ s.end.val % a = 0
 
-private theorem ptx_u32_checked_add_some {a b r : U32} (h : U32.checked_add a b = some r) :
+theorem ptx_u32_checked_add_some {a b r : U32} (h : U32.checked_add a b = some r) :
     r.val = a.val + b.val := by
   have hs := U32.checked_add_bv_spec a b
   rw [h] at hs
   exact hs.2.1
 
-private theorem ptx_u32_checked_add_none {a b : U32} (h : U32.checked_add a b = none) :
+theorem ptx_u32_checked_add_none {a b : U32} (h : U32.checked_add a b = none) :
     U32.max < a.val + b.val := by
   have hs := U32.checked_add_bv_spec a b
   rw [h] at hs
   omega
 
-private theorem ptx_u32_checked_mul_some {a b r : U32} (h : U32.checked_mul a b = some r) :
+theorem ptx_u32_checked_mul_some {a b r : U32} (h : U32.checked_mul a b = some r) :
     r.val = a.val * b.val := by
   have hs := U32.checked_mul_bv_spec a b
   rw [h] at hs
