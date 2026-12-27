@@ -162,6 +162,15 @@ pub struct Step {
     pub action: Action,
     pub reads: Vec<usize>,
     pub writes: Vec<usize>,
+    /// Logical definitions by write position. Physical slots can be
+    /// renamed and reused after this step without losing provenance.
+    pub(crate) definitions: Vec<(usize, Value)>,
+}
+
+impl Step {
+    fn copy(from: usize, to: usize) -> Self {
+        Self { action: Action::Copy, reads: vec![from], writes: vec![to], definitions: Vec::new() }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -691,10 +700,10 @@ impl Placer<'_> {
             }
             if goals.iter().any(|other| other.old == Some(self.views.viewed(*value).0)) {
                 let between = self.fresh(*value);
-                steps.push(Step { action: Action::Copy, reads: vec![from], writes: vec![between] });
-                late.push(Step { action: Action::Copy, reads: vec![between], writes: vec![goal.tensor] });
+                steps.push(Step::copy(from, between));
+                late.push(Step::copy(between, goal.tensor));
             } else {
-                late.push(Step { action: Action::Copy, reads: vec![from], writes: vec![goal.tensor] });
+                late.push(Step::copy(from, goal.tensor));
             }
         }
         steps.append(&mut late);
@@ -712,7 +721,7 @@ impl Placer<'_> {
         // Where a result is wanted that updates something else, that is there first.
         for (write, read) in updates {
             if from[read] != to[write] {
-                steps.push(Step { action: Action::Copy, reads: vec![from[read]], writes: vec![to[write]] });
+                steps.push(Step::copy(from[read], to[write]));
                 from[read] = to[write];
             }
         }
@@ -744,7 +753,7 @@ impl Placer<'_> {
                             if self.is_given(from[nth]) || from[..nth].contains(&from[nth]) {
                                 let shape = self.tensors[from[nth]].shape.clone();
                                 let own = self.workspace(&shape);
-                                steps.push(Step { action: Action::Copy, reads: vec![from[nth]], writes: vec![own] });
+                                steps.push(Step::copy(from[nth], own));
                                 from[nth] = own;
                             }
                         }
@@ -757,9 +766,20 @@ impl Placer<'_> {
                     assembly.begin(&self.stacks.fresh, &writes, &to, steps.len());
                 }
                 self.turns(turns, body, &to, steps)?;
-                let Some(Step { action: Action::Loop { stacks, .. }, .. }) = steps.last_mut() else { unreachable!() };
-                for (value, tensor) in writes.iter().zip(to) {
-                    if self.stacks.results.contains(value) { stacks.push((tensor, None)); }
+                let Some(Step { action: Action::Loop { stacks, .. }, writes: slots, definitions, .. }) = steps.last_mut()
+                else { unreachable!() };
+                for (&value, tensor) in writes.iter().zip(to) {
+                    let source = if let Some(&row) = self.stacks.results.get(&value)
+                        && self.tensors[tensor].shape.bytes() != 0
+                    {
+                        stacks.push((tensor, None));
+                        row
+                    } else { value };
+                    if self.program.origins.contains_key(&source)
+                        && let Some(position) = slots.iter().position(|&id| id == tensor)
+                    {
+                        definitions.push((position, source));
+                    }
                 }
                 return Ok(());
             }
@@ -785,7 +805,8 @@ impl Placer<'_> {
             }
         };
         assembly.finish(&writes, &to, steps.len());
-        steps.push(Step { action, reads: from, writes: to });
+        let definitions = writes.into_iter().enumerate().filter(|(_, v)| self.program.origins.contains_key(v)).collect();
+        steps.push(Step { action, reads: from, writes: to, definitions });
         Ok(())
     }
 
@@ -835,7 +856,7 @@ impl Placer<'_> {
         {
             reads.push(flag);
         }
-        Step { action: Action::Loop { until, own, steps: turn, stacks: Vec::new() }, reads, writes }
+        Step { action: Action::Loop { until, own, steps: turn, stacks: Vec::new() }, reads, writes, definitions: Vec::new() }
     }
 
     /// The kernel for `plain`, made once.

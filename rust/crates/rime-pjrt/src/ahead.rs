@@ -459,7 +459,7 @@ fn disjoint_exchanges_overlap_and_a_shared_rank_orders_them() {
         let groups = crate::exchange::together(4, joined.iter().map(|pair| &pair[..]));
         Step {
             action: Action::Exchange(Exchange { kind: Kind::Permute(pairs), groups }, vec![shape.clone()]),
-            reads: vec![i], writes: vec![i + 1],
+            reads: vec![i], writes: vec![i + 1], definitions: Vec::new(),
         }
     };
     let steps = [
