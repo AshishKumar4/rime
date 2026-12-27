@@ -13,7 +13,7 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use rime_ptx::codegen::cost::gemm_plan_seconds;
+use rime_ptx::codegen::cost::{OperandReadHooks, gemm_plan_seconds, gemm_plan_seconds_hooked};
 use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
 use rime_ptx::codegen::gemm::grouped::{GroupedCall, GroupedGemmSpec, plan_grouped_gmm_called};
 use rime_ptx::codegen::gemm::hooked::{Hooks, Read, Stored};
@@ -24,7 +24,9 @@ use rime_ptx::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmReads, GemmScaleMode,
 };
 use rime_ptx::codegen::gemm::specialized::{BatchedGemmSpec, plan_batched_gemm_with_facts};
-use rime_ptx::codegen::hooks::{Node as HookNode, Program as HookProgram};
+use rime_ptx::codegen::hooks::{
+    Binary as HookBinary, Index as HookIndex, Node as HookNode, Program as HookProgram,
+};
 use rime_ptx::codegen::ir::MmaDType;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 
@@ -416,7 +418,7 @@ pub(crate) fn match_plain_gemm_composite(
                     return None;
                 }
             }
-            "accumulate" | "first" | "scatter" | "has_a_tensor_scale" | "has_b_tensor_scale"
+            "accumulate" | "inplace" | "first" | "scatter" | "has_a_tensor_scale" | "has_b_tensor_scale"
             | "has_b_column_scales" | "has_out_tensor_scale_buf" | "tiled_scales"
             | "round_pre_act" => {
                 if *v != AttrVal::Bool(false) {
@@ -689,7 +691,33 @@ fn try_fuse_matmul_inner(
             continue;
         };
 
-        let req = GemmPlanRequest {
+        // Detect pure dead-accumulator residual add (`out = dot(A, B) + acc_in`, e.g. MoE
+        // `dX_gate + dX_up`) and lower it through native in-place `accumulate: true` +
+        // `output_aliases` instead of an out-of-place epilogue hook, saving a full `[M, N]`
+        // buffer allocation (2-4 GiB on 40L MoE).
+        let mut acc_region: HashSet<NodeId> = HashSet::new();
+        acc_region.insert(dot_id);
+        if let Some(e) = ce {
+            acc_region.extend(&e.nodes);
+        }
+        let acc_blocked: [Option<ValueId>; 3] = [
+            Some(ca.map_or(mm.a_val, |a| a.root_val)),
+            Some(cb.map_or(mm.b_val, |b| b.root_val)),
+            mm.grouped.map(|(off, _)| off),
+        ];
+        let inplace_acc_slot = ce.and_then(|e| {
+            match_inplace_accumulate(
+                graph,
+                index,
+                mm,
+                e,
+                &acc_region,
+                &acc_blocked,
+                [ca, cb],
+            )
+        });
+
+        let base_req = GemmPlanRequest {
             kind: if mm.grouped.is_some() { GemmKernelKind::GroupedGmm } else { GemmKernelKind::Dense },
             dtype: mm.mma_dtype,
             output_dtype,
@@ -713,24 +741,8 @@ fn try_fuse_matmul_inner(
             requested_splits: if mm.grouped.is_some() { 0 } else { mm.controls.requested_splits },
         };
 
-        let hooks = Hooks {
-            epilogue: ce.map(|e| &e.hook.program),
-            a: ca.map(|a| Read { stored: a.root_stored, program: &a.hook.program }),
-            b: cb.map(|b| Read { stored: b.root_stored, program: &b.hook.program }),
-        };
-
-        if hooks.lies(mm.b_kn).is_err() {
-            continue;
-        }
-        let dense_spec = Stage4GemmSpec {
-            target_sm: target.target_sm,
-            req,
-            b_kn: mm.b_kn,
-            b_parts: 1,
-            epilogue_scales: GemmEpilogueScales::default(),
-            input_tiled_scales: false,
-            round_pre_act: false,
-        };
+        let read_a = ca.map(|a| Read { stored: a.root_stored, program: &a.hook.program });
+        let read_b = cb.map(|b| Read { stored: b.root_stored, program: &b.hook.program });
         let plan_dense_actual = |spec: Stage4GemmSpec, h: Hooks<'_>| match plan_stage4_gemm_pair(spec, target, h) {
             Ok(Some(pair)) => {
                 let sums_req = GemmPlanRequest {
@@ -745,29 +757,57 @@ fn try_fuse_matmul_inner(
             Ok(None) => plan_stage4_gemm_hooked(spec, target, h).map(|p| (p, spec.req, false)),
             Err(e) => Err(e),
         };
-        let (fused_planned, fused_price_req, fused_is_split) = if mm.grouped.is_some() {
-            let gspec = GroupedGemmSpec {
-                target_sm: target.target_sm,
-                req,
-                b_kn: mm.b_kn,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                round_pre_act: false,
-            };
-            match plan_grouped_gmm_called(
-                gspec,
-                target,
-                GroupedCall { hooks, first: false, scatter: false },
-            ) {
-                Ok(p) => (p, req, false),
-                Err(_) => continue,
+        let try_plan = |plan_req: GemmPlanRequest, plan_hooks: Hooks<'_>| {
+            if plan_hooks.lies(mm.b_kn).is_err() {
+                return None;
             }
-        } else {
-            match plan_dense_actual(dense_spec, hooks) {
-                Ok(v) => v,
-                Err(_) => continue,
+            if mm.grouped.is_some() {
+                let gspec = GroupedGemmSpec {
+                    target_sm: target.target_sm,
+                    req: plan_req,
+                    b_kn: mm.b_kn,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                };
+                plan_grouped_gmm_called(
+                    gspec,
+                    target,
+                    GroupedCall { hooks: plan_hooks, first: false, scatter: false },
+                )
+                .ok()
+                .map(|p| (p, plan_req, false))
+            } else {
+                let dense_spec = Stage4GemmSpec {
+                    target_sm: target.target_sm,
+                    req: plan_req,
+                    b_kn: mm.b_kn,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                };
+                plan_dense_actual(dense_spec, plan_hooks).ok()
             }
+        };
+
+        let acc_attempt = inplace_acc_slot.as_ref().and_then(|_| {
+            let acc_req = GemmPlanRequest { accumulate: true, ..base_req };
+            let acc_hooks = Hooks { epilogue: None, a: read_a, b: read_b };
+            try_plan(acc_req, acc_hooks).map(|planned| (acc_req, acc_hooks, planned, true))
+        });
+        let Some((req, hooks, (fused_planned, fused_price_req, fused_is_split), use_inplace_acc)) =
+            acc_attempt.or_else(|| {
+                let hook_hooks = Hooks {
+                    epilogue: ce.map(|e| &e.hook.program),
+                    a: read_a,
+                    b: read_b,
+                };
+                try_plan(base_req, hook_hooks).map(|planned| (base_req, hook_hooks, planned, false))
+            })
+        else {
+            continue;
         };
 
         // Exact operand order:
@@ -801,7 +841,9 @@ fn try_fuse_matmul_inner(
                 vec![u64::from(g) + 1],
             ));
         }
-        if let Some(e) = ce {
+        if let Some(acc_slot) = inplace_acc_slot.as_ref().filter(|_| use_inplace_acc) {
+            operands.push(acc_slot.clone());
+        } else if let Some(e) = ce {
             operands.extend(e.hook.sides.iter().cloned());
         }
         if let Some(a) = ca {
@@ -1002,28 +1044,8 @@ fn try_fuse_matmul_inner(
 
             let bare_out_dt = wire_to_gemm_out_dtype(graph.value_shape(mm.out_val).dtype)
                 .unwrap_or(GemmOutputDType::Bf16);
-            let bare_req = GemmPlanRequest { output_dtype: bare_out_dt, ..req };
-            let bare_planned_res = if mm.grouped.is_some() {
-                let bare_gspec = GroupedGemmSpec {
-                    target_sm: target.target_sm,
-                    req: bare_req,
-                    b_kn: mm.b_kn,
-                    b_parts: 1,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false,
-                    round_pre_act: false,
-                };
-                plan_grouped_gmm_called(
-                    bare_gspec,
-                    target,
-                    GroupedCall { hooks: Hooks::default(), first: false, scatter: false },
-                )
-                .ok()
-                .map(|p| (p, bare_req, false))
-            } else {
-                let bare_spec = Stage4GemmSpec { req: bare_req, ..dense_spec };
-                plan_dense_actual(bare_spec, Hooks::default()).ok()
-            };
+            let bare_req = GemmPlanRequest { output_dtype: bare_out_dt, ..base_req };
+            let bare_planned_res = try_plan(bare_req, Hooks::default());
             let quoted = bare_planned_res.and_then(|(bare_planned, bare_price_req, bare_is_split)| {
                 let fused_lp = fused_planned.launch_plan.as_ref()?;
                 let bare_lp = bare_planned.launch_plan.as_ref()?;
@@ -1049,7 +1071,14 @@ fn try_fuse_matmul_inner(
                             / bw_bytes_per_s;
                     (fused_price_req, if fused_is_split { finish_s } else { -finish_s })
                 };
-                let fused_s = gemm_plan_seconds(&q_fused_req, fused_lp, &target, hooks.reads()).ok()??
+                let fused_s = gemm_plan_seconds_hooked(
+                    &q_fused_req,
+                    fused_lp,
+                    &target,
+                    mm.b_kn,
+                    OperandReadHooks::from_hooks(hooks),
+                )
+                .ok()??
                     + finish_delta;
                 let bare_s = gemm_plan_seconds(&bare_price_req, bare_lp, &target, GemmReads::NONE).ok()??;
                 Some((fused_s - bare_s) - unfused_extra_s)
@@ -1107,7 +1136,10 @@ fn try_fuse_matmul_inner(
         if mm.grouped.is_none() && mm.controls.requested_splits > 0 {
             attrs.push(("requested_splits".to_owned(), AttrVal::I64(i64::from(mm.controls.requested_splits))));
         }
-        if let Some(e) = ce {
+        if use_inplace_acc {
+            attrs.push(("accumulate".to_owned(), AttrVal::Bool(true)));
+            attrs.push(("inplace".to_owned(), AttrVal::Bool(true)));
+        } else if let Some(e) = ce {
             attrs.push(("hook".to_owned(), AttrVal::Str(e.hook.program.canonical())));
         }
         if let Some(a) = ca {
@@ -1307,6 +1339,71 @@ fn capture_epilogue(
         true,
     )?;
     Some(EpilogueCapture { hook, nodes: region.nodes })
+}
+
+/// Returns the `[M, N]` accumulator operand when `ce` is a pure dead-buffer residual add
+/// `out = dot(A, B) + acc_in` eligible for native in-place `accumulate: true` + `output_aliases`.
+fn match_inplace_accumulate(
+    graph: &Graph,
+    index: &GraphIndex,
+    mm: &DenseMatmul,
+    ce: &EpilogueCapture,
+    region_set: &HashSet<NodeId>,
+    blocked_inputs: &[Option<ValueId>],
+    prologues: [Option<&PrologueCapture>; 2],
+) -> Option<SlotShape> {
+    if ce.hook.outputs.len() != 1 || ce.hook.sides.len() != 1 {
+        return None;
+    }
+    let primary_out_val = ce.hook.outputs[0].value?;
+    let acc_slot = &ce.hook.sides[0];
+    let acc_val = acc_slot.value?;
+    if acc_slot.composite_dims.as_slice() != [mm.m, mm.n] {
+        return None;
+    }
+    let out_dtype = graph.value_shape(primary_out_val).dtype;
+    if graph.value_shape(mm.out_val).dtype != out_dtype || graph.value_shape(acc_val).dtype != out_dtype {
+        return None;
+    }
+    if blocked_inputs.iter().flatten().any(|&v| v == acc_val)
+        || prologues
+            .into_iter()
+            .flatten()
+            .any(|p| p.hook.sides.iter().filter_map(|s| s.value).any(|v| v == acc_val))
+    {
+        return None;
+    }
+    // Only alias when `acc_val` has no users outside the replaced region (zero XLA copy needed).
+    if index.escapes(acc_val, region_set) {
+        return None;
+    }
+    let prog = &ce.hook.program;
+    if prog.outputs().len() != 1 || prog.sides().len() != 1 {
+        return None;
+    }
+    let out = prog.outputs()[0];
+    if out.summed.is_some() || prog.sides()[0].index != HookIndex::ELEMENT {
+        return None;
+    }
+    let nodes = prog.nodes();
+    let mut root = out.value;
+    if let HookNode::Round(dt, inner) = nodes[root.index()]
+        && dt == out.dtype
+    {
+        root = inner;
+    }
+    let HookNode::Binary(HookBinary::Add, lhs, rhs) = nodes[root.index()] else {
+        return None;
+    };
+    // Require a bare `Lane(0)` (never strip `Round(Lane(0))` inserted for BF16/F16 dots: native
+    // `accumulate=true` adds in FP32 before rounding and would break pre-add cancellation).
+    let is_dot_lane = |v: rime_ptx::codegen::hooks::Value| matches!(nodes[v.index()], HookNode::Lane(0));
+    let is_acc_side = |v: rime_ptx::codegen::hooks::Value| matches!(nodes[v.index()], HookNode::Side(0));
+    if (is_dot_lane(lhs) && is_acc_side(rhs)) || (is_acc_side(lhs) && is_dot_lane(rhs)) {
+        Some(acc_slot.clone())
+    } else {
+        None
+    }
 }
 
 fn is_fusible_prologue_op(op: &Op) -> bool {
