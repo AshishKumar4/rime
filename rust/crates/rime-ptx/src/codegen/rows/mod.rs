@@ -5434,8 +5434,8 @@ mod tests {
                 // Block 0: ceiling trigger just above `6 * e4m3(0x38 = 1.0) = 6.0` scaled by `acc_tscale`
                 acc_x[0] = f32::from_bits((6.0f32 * acc_tscale).to_bits() + 4);
                 acc_x[1] = -0.0f32;
-                for j in 2..16 {
-                    acc_x[j] = ((j as f32) - 7.5) * 1.13;
+                for (j, slot) in acc_x.iter_mut().enumerate().take(16).skip(2) {
+                    *slot = ((j as f32) - 7.5) * 1.13;
                 }
                 // Block 1: subnormal words 1..=3 under tscale=1.0 stay zero; here quotient is tiny.
                 acc_x[16] = f32::from_bits(3) * acc_tscale;
@@ -5489,7 +5489,7 @@ mod tests {
                         }
                         let sdec = e4m3fn_to_f32(rounded);
                         term_scales[term] = rounded;
-                        for p in 0..8 {
+                        for (p, code_slot) in term_codes[term].iter_mut().enumerate() {
                             let mut lane_q = [0.0f32; 2];
                             let mut lane_c = [0u8; 2];
                             for k in 0..2 {
@@ -5505,12 +5505,11 @@ mod tests {
                                 lane_c[k] = c;
                                 lane_q[k] = q;
                             }
-                            term_codes[term][p] = lane_c[0] | (lane_c[1] << 4);
+                            *code_slot = lane_c[0] | (lane_c[1] << 4);
                             if term == 0 {
-                                for k in 0..2 {
-                                    let idx = 2 * p + k;
-                                    let ev = lane_q[k] * sdec;
-                                    cur[idx] = (cur[idx] - ev * acc_ts_hi) - ev * acc_ts_lo;
+                                for (&lq, dst) in lane_q.iter().zip(&mut cur[2 * p..2 * p + 2]) {
+                                    let ev = lq * sdec;
+                                    *dst = (*dst - ev * acc_ts_hi) - ev * acc_ts_lo;
                                 }
                             }
                         }
@@ -5575,8 +5574,10 @@ mod tests {
                     ],
                 );
                 let kept_out: Vec<f32> = live_res.buffers[4]
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| f32::from_le_bytes(c))
                     .collect();
                 assert!(kept_out[..16].iter().all(|&v| v == 3.0), "row 0 kept={:?}", &kept_out[..16]);
                 assert!(kept_out[16..].iter().all(|&v| v == 1.0), "row 1 kept={:?}", &kept_out[16..]);
