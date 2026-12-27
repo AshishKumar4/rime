@@ -4,17 +4,6 @@
 use crate::layout::{Layout, LayoutError};
 use crate::subbyte::ElementBits;
 
-/// Target GPU tensor-core architecture family.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MmaArch {
-    /// Ampere / Ada / Blackwell consumer warp-level `mma.sync`.
-    MmaSync,
-    /// Hopper SM90a warpgroup-level `wgmma.mma_async`.
-    HopperWgmma,
-    /// Blackwell SM100a / SM103a `tcgen05.mma` with TMEM accumulators.
-    BlackwellTcgen05,
-}
-
 /// Logical operand precision carried by an [`MmaAtom`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MmaOperandType {
@@ -57,7 +46,6 @@ pub enum MmaAtomKind {
 /// Single hardware MMA instruction atom `(M, N, K)` and its architectural resource footprint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MmaAtom {
-    pub arch: MmaArch,
     pub kind: MmaAtomKind,
     pub operand_type: MmaOperandType,
     pub m: u32,
@@ -66,58 +54,21 @@ pub struct MmaAtom {
 }
 
 impl MmaAtom {
-    /// Ampere/Ada/Blackwell-consumer `mma.sync.aligned.m16n8k16` (BF16/F16 -> F32).
-    pub const fn mma_sync_m16n8k16(operand_type: MmaOperandType) -> Self {
+    /// A warp consumes 256 input bits along K per row of the
+    /// m16n8 family, from k8 TF32 to k64 packed FP4.
+    pub const fn mma_sync(operand_type: MmaOperandType) -> Self {
         Self {
-            arch: MmaArch::MmaSync,
             kind: MmaAtomKind::MmaSync,
             operand_type,
             m: 16,
             n: 8,
-            k: 16,
-        }
-    }
-
-    /// Ampere+ `mma.sync.aligned.m16n8k8` (TF32 -> F32).
-    pub const fn mma_sync_m16n8k8_tf32() -> Self {
-        Self {
-            arch: MmaArch::MmaSync,
-            kind: MmaAtomKind::MmaSync,
-            operand_type: MmaOperandType::Tf32,
-            m: 16,
-            n: 8,
-            k: 8,
-        }
-    }
-
-    /// Ada/Blackwell-consumer `mma.sync.aligned.m16n8k32` (FP8 -> F32).
-    pub const fn mma_sync_m16n8k32_fp8() -> Self {
-        Self {
-            arch: MmaArch::MmaSync,
-            kind: MmaAtomKind::MmaSync,
-            operand_type: MmaOperandType::Fp8,
-            m: 16,
-            n: 8,
-            k: 32,
-        }
-    }
-
-    /// Blackwell-consumer `mma.sync.aligned.m16n8k64` (NVFP4 -> F32).
-    pub const fn mma_sync_m16n8k64_nvfp4() -> Self {
-        Self {
-            arch: MmaArch::MmaSync,
-            kind: MmaAtomKind::MmaSync,
-            operand_type: MmaOperandType::NvFp4,
-            m: 16,
-            n: 8,
-            k: 64,
+            k: 256 / operand_type.elem_bits().bits(),
         }
     }
 
     /// Hopper `wgmma.mma_async.sync.aligned.m64n{n}k{k}` (`n in {8,16,...,256}`, `k=16` for 16b, `32` for 8b).
     pub const fn wgmma(operand_type: MmaOperandType, n: u32, k: u32) -> Self {
         Self {
-            arch: MmaArch::HopperWgmma,
             kind: MmaAtomKind::Wgmma,
             operand_type,
             m: 64,
@@ -136,7 +87,6 @@ impl MmaAtom {
         block_scaled: bool,
     ) -> Self {
         Self {
-            arch: MmaArch::BlackwellTcgen05,
             kind: MmaAtomKind::Tcgen05 {
                 cta_group,
                 block_scaled,
@@ -163,7 +113,7 @@ impl MmaAtom {
     #[inline]
     pub const fn cta_group(self) -> u32 {
         match self.kind {
-            MmaAtomKind::Tcgen05 { cta_group: 2, .. } => 2,
+            MmaAtomKind::Tcgen05 { cta_group, .. } => cta_group as u32,
             _ => 1,
         }
     }
@@ -214,25 +164,19 @@ impl TiledMma {
 
     /// Total CTA tile dimensions `(tile_m, tile_n, tile_k)`.
     pub const fn tile_mnk(self) -> Option<[u32; 3]> {
-        let Some(tm) = self.atom.m.checked_mul(self.atom_grid[0]) else {
-            return None;
-        };
-        let Some(tm) = tm.checked_mul(self.val_reps[0]) else {
-            return None;
-        };
-        let Some(tn) = self.atom.n.checked_mul(self.atom_grid[1]) else {
-            return None;
-        };
-        let Some(tn) = tn.checked_mul(self.val_reps[1]) else {
-            return None;
-        };
-        let Some(tk) = self.atom.k.checked_mul(self.atom_grid[2]) else {
-            return None;
-        };
-        let Some(tk) = tk.checked_mul(self.val_reps[2]) else {
-            return None;
-        };
-        Some([tm, tn, tk])
+        let mut tile = [self.atom.m, self.atom.n, self.atom.k];
+        let mut i = 0;
+        while i < tile.len() {
+            let Some(threads) = tile[i].checked_mul(self.atom_grid[i]) else {
+                return None;
+            };
+            let Some(size) = threads.checked_mul(self.val_reps[i]) else {
+                return None;
+            };
+            tile[i] = size;
+            i += 1;
+        }
+        Some(tile)
     }
 
     /// Total consumer threads executing this `TiledMma`.

@@ -31,9 +31,9 @@ pub enum CopyScope {
     AsyncLeader,
 }
 
-/// Concrete hardware copy instruction family represented by a [`CopyAtom`].
+/// Hardware copy instruction and its operands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CopyAtomKind {
+pub enum CopyAtom {
     /// Hopper/Blackwell `cp.async.bulk.tensor` global -> shared (`1D..5D`).
     TmaLoad { rank: u8, multicast: bool },
     /// Hopper/Blackwell `cp.async.bulk.tensor` shared -> global (`1D..5D`).
@@ -54,113 +54,46 @@ pub enum CopyAtomKind {
     Tcgen05St { cols_per_warp: u16 },
 }
 
-/// Hardware copy instruction atom carrying source/destination spaces, scope, and bytes per issue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CopyAtom {
-    pub kind: CopyAtomKind,
-    pub src: CopySpace,
-    pub dst: CopySpace,
-    pub scope: CopyScope,
-    /// Bytes moved per executing thread (or per matrix for warp-collective `ldmatrix`/`stmatrix`).
-    pub bytes_per_thread: u32,
-}
-
 impl CopyAtom {
-    pub const fn tma_load(rank: u8, multicast: bool) -> Self {
-        Self {
-            kind: CopyAtomKind::TmaLoad { rank, multicast },
-            src: CopySpace::Global,
-            dst: CopySpace::Shared,
-            scope: CopyScope::AsyncLeader,
-            bytes_per_thread: 0,
+    /// Hardware source and destination, in transfer order.
+    pub const fn spaces(self) -> (CopySpace, CopySpace) {
+        use CopySpace::*;
+        match self {
+            Self::TmaLoad { .. } | Self::CpAsync { .. } => (Global, Shared),
+            Self::TmaStore { .. } => (Shared, Global),
+            Self::LdMatrix { .. } => (Shared, Register),
+            Self::StMatrix { .. } => (Register, Shared),
+            Self::LdgVec { .. } => (Global, Register),
+            Self::StgVec { .. } => (Register, Global),
+            Self::Tcgen05Ld { .. } => (TensorMemory, Register),
+            Self::Tcgen05St { .. } => (Register, TensorMemory),
         }
     }
 
-    pub const fn tma_store(rank: u8) -> Self {
-        Self {
-            kind: CopyAtomKind::TmaStore { rank },
-            src: CopySpace::Shared,
-            dst: CopySpace::Global,
-            scope: CopyScope::AsyncLeader,
-            bytes_per_thread: 0,
+    pub const fn scope(self) -> CopyScope {
+        match self {
+            Self::TmaLoad { .. } | Self::TmaStore { .. } => CopyScope::AsyncLeader,
+            Self::CpAsync { .. } | Self::LdgVec { .. } | Self::StgVec { .. } => CopyScope::Thread,
+            Self::LdMatrix { .. } | Self::StMatrix { .. }
+            | Self::Tcgen05Ld { .. } | Self::Tcgen05St { .. } => CopyScope::Warp,
         }
     }
 
-    pub const fn cp_async_16b(cache_global: bool) -> Self {
-        Self {
-            kind: CopyAtomKind::CpAsync {
-                bytes: 16,
-                cache_global,
-            },
-            src: CopySpace::Global,
-            dst: CopySpace::Shared,
-            scope: CopyScope::Thread,
-            bytes_per_thread: 16,
-        }
-    }
-
-    pub const fn ldmatrix(matrices: u8, transpose: bool) -> Self {
-        Self {
-            kind: CopyAtomKind::LdMatrix {
-                matrices,
-                transpose,
-            },
-            src: CopySpace::Shared,
-            dst: CopySpace::Register,
-            scope: CopyScope::Warp,
-            // One 8x8 b16 matrix = 128 B across 32 threads = 4 B/thread.
-            bytes_per_thread: (matrices as u32) * 4,
-        }
-    }
-
-    pub const fn stmatrix(matrices: u8, transpose: bool) -> Self {
-        Self {
-            kind: CopyAtomKind::StMatrix {
-                matrices,
-                transpose,
-            },
-            src: CopySpace::Register,
-            dst: CopySpace::Shared,
-            scope: CopyScope::Warp,
-            bytes_per_thread: (matrices as u32) * 4,
-        }
-    }
-
-    pub const fn ldg_128b() -> Self {
-        Self {
-            kind: CopyAtomKind::LdgVec { bytes: 16 },
-            src: CopySpace::Global,
-            dst: CopySpace::Register,
-            scope: CopyScope::Thread,
-            bytes_per_thread: 16,
-        }
-    }
-
-    pub const fn stg_128b() -> Self {
-        Self {
-            kind: CopyAtomKind::StgVec { bytes: 16 },
-            src: CopySpace::Register,
-            dst: CopySpace::Global,
-            scope: CopyScope::Thread,
-            bytes_per_thread: 16,
-        }
-    }
-
-    pub const fn tcgen05_ld(cols_per_warp: u16) -> Self {
-        Self {
-            kind: CopyAtomKind::Tcgen05Ld { cols_per_warp },
-            src: CopySpace::TensorMemory,
-            dst: CopySpace::Register,
-            scope: CopyScope::Warp,
-            // 32x32b loads `cols_per_warp` f32 values per lane (4 B each).
-            bytes_per_thread: (cols_per_warp as u32) * 4,
+    /// One TMA issue moves a tensor box whose size comes from its descriptor.
+    pub const fn bytes_per_thread(self) -> Option<u32> {
+        match self {
+            Self::TmaLoad { .. } | Self::TmaStore { .. } => None,
+            Self::CpAsync { bytes, .. } | Self::LdgVec { bytes } | Self::StgVec { bytes } => Some(bytes as u32),
+            Self::LdMatrix { matrices, .. } | Self::StMatrix { matrices, .. } =>
+                Some(matrices as u32 * (8 * 8 * 2) / self.atom_threads()),
+            Self::Tcgen05Ld { cols_per_warp } | Self::Tcgen05St { cols_per_warp } =>
+                Some(cols_per_warp as u32 * 4),
         }
     }
 
     /// Number of threads participating in one atom issue.
-    #[inline]
     pub const fn atom_threads(self) -> u32 {
-        match self.scope {
+        match self.scope() {
             CopyScope::Thread | CopyScope::AsyncLeader => 1,
             CopyScope::Warp => 32,
         }
@@ -218,11 +151,7 @@ impl TiledCopy {
 
     /// Verifies that the thread-value mapping covers the tile without thread-value collisions.
     pub fn is_collision_free(&self) -> Result<bool, LayoutError> {
-        let combined = Layout::new(
-            crate::layout::IntTuple::pair(self.thr_layout.shape.clone(), self.val_layout.shape.clone()),
-            crate::layout::IntTuple::pair(self.thr_layout.stride.clone(), self.val_layout.stride.clone()),
-        )?;
-        combined.flatten()?.is_injective()
+        self.thr_layout.flatten()?.beside(&self.val_layout.flatten()?).is_injective()
     }
 }
 
@@ -673,7 +602,7 @@ mod tests {
             IntTuple::pair(IntTuple::Leaf(1), IntTuple::Leaf(512)),
         )
         .unwrap();
-        let tc = TiledCopy::new(CopyAtom::cp_async_16b(true), thr, val).unwrap();
+        let tc = TiledCopy::new(CopyAtom::CpAsync { bytes: 16, cache_global: true }, thr, val).unwrap();
         assert_eq!(tc.num_threads().unwrap(), 64);
         assert_eq!(tc.vals_per_thread().unwrap(), 128);
         assert_eq!(tc.tile_elements().unwrap(), 128 * 64);

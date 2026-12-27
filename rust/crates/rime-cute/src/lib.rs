@@ -15,12 +15,12 @@ pub mod subbyte;
 pub mod swizzle;
 
 pub use copy::{
-    CopyAtom, CopyAtomKind, CopyScope, CopySpace, TiledCopy, TmaDataType, TmaInterleave,
+    CopyAtom, CopyScope, CopySpace, TiledCopy, TmaDataType, TmaInterleave,
     TmaL2Promotion, TmaOobFill, TmaSpecError, TmaTiledSpec, TmaWireError, TMA_MAX_RANK,
     TMA_SPEC_WIRE_BYTES,
 };
 pub use layout::{AxisProjection, FlatLayout, IntTuple, Layout, LayoutError, Mode, ProjectionAxis};
-pub use mma::{DerivedTile, MmaAtom, MmaArch, MmaAtomKind, MmaOperandType, TiledMma};
+pub use mma::{DerivedTile, MmaAtom, MmaAtomKind, MmaOperandType, TiledMma};
 pub use storage::SmemStorage;
 pub use subbyte::{
     BlockScaleKind, ElementBits, PackedLayout, block_scale_tiled_offset_128x4,

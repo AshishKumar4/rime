@@ -543,7 +543,7 @@ impl FlatLayout {
         Ok(result)
     }
 
-    fn beside(&self, other: &Self) -> Self {
+    pub(crate) fn beside(&self, other: &Self) -> Self {
         let mut modes = self.modes.clone();
         modes.extend_from_slice(&other.modes);
         Self { modes }

@@ -68,10 +68,18 @@ jobs:
         run: echo "lane=$((GITHUB_RUN_NUMBER % 2 + 1))" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' || !inputs.job || inputs.job == 'all' || inputs.job == 'rust'
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Check for new Rust copies
+        if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'rust' }}
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'origin/main' }}
+        run: |
+          python3 -m unittest discover -s tests -p test_rust_duplicates.py
+          python3 tools/duplicates.py --base "$BASE"
 
       - id: asked
         if: github.ref == 'refs/heads/main'
@@ -184,7 +192,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        include: ${{ fromJSON(inputs.job == 'packages' && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"}]' || (inputs.upload_artifacts && inputs.packages_only) && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || inputs.upload_artifacts && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"tests"},{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || (github.ref == 'refs/heads/main' && !contains(needs.passed.outputs.jobs, 'tests') && !contains(needs.passed.outputs.main_cached, 'aarch64')) && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"tests"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || (github.ref == 'refs/heads/main' && !contains(needs.passed.outputs.jobs, 'tests') && contains(needs.passed.outputs.main_cached, 'aarch64')) && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"tests"}]' || (github.ref == 'refs/heads/main' && contains(needs.passed.outputs.jobs, 'tests') && !contains(needs.passed.outputs.main_cached, 'x86_64') && !contains(needs.passed.outputs.main_cached, 'aarch64')) && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || (github.ref == 'refs/heads/main' && contains(needs.passed.outputs.jobs, 'tests') && !contains(needs.passed.outputs.main_cached, 'x86_64')) && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"}]' || (github.ref == 'refs/heads/main' && contains(needs.passed.outputs.jobs, 'tests') && !contains(needs.passed.outputs.main_cached, 'aarch64')) && '[{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"tests"}]') }}
+        include: ${{ fromJSON(inputs.job == 'packages' && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"}]' || (inputs.upload_artifacts && inputs.packages_only) && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || inputs.upload_artifacts && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"tests"},{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || (github.ref == 'refs/heads/main' && !contains(needs.passed.outputs.jobs, 'tests') && !contains(needs.passed.outputs.main_cached, 'aar…
     steps:
       - uses: actions/checkout@v4
         with:

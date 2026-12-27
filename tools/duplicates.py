@@ -1,7 +1,7 @@
 """Rust duplicate-code gate for `AshishKumar4/rime`: catches both text copies and renamed-identifier
 structural copies across workspace `.rs` files with zero external dependencies.
 
-Two readings (matching Dew's `tools/duplicates.py` spirit):
+Two readings (applied independently):
 - Text: strips comments, `use` imports, attributes, and brace-only lines, then finds any identical
   run of `>= TEXT_LINES` lines appearing in multiple places.
 - Structure: tokenizes Rust functions (`fn name(...) { ... }`), renames non-keyword identifiers in
@@ -22,8 +22,9 @@ import argparse
 import hashlib
 import re
 import subprocess
-import sys
-from collections import defaultdict
+import io
+import tarfile
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -221,8 +222,8 @@ def _extract_functions(tokens: list[Token]) -> list[tuple[str, int, int, list[To
                     paren_depth = max(0, paren_depth - 1)
                 elif t == "<" and paren_depth == 0:
                     angle_depth += 1
-                elif t == ">" and paren_depth == 0:
-                    angle_depth = max(0, angle_depth - 1)
+                elif t in (">", ">>") and paren_depth == 0:
+                    angle_depth = max(0, angle_depth - len(t))
                 elif t == ";" and paren_depth == 0 and angle_depth == 0:
                     j += 1
                     break
@@ -247,13 +248,10 @@ def _extract_functions(tokens: list[Token]) -> list[tuple[str, int, int, list[To
     return out
 
 
-def scan_files(
-    files: dict[str, str],
-    reading: str = "all",
-) -> dict[tuple[str, str], list[Occurrence]]:
-    """Returns `(reading_kind, digest) -> [Occurrence, ...]` for every duplicated group (`len >= 2`)."""
-    groups: dict[tuple[str, str], list[Occurrence]] = defaultdict(list)
+Key = tuple[str, str]
 
+
+def _index(files: dict[str, str], reading: str, groups: dict[Key, list[Occurrence]]) -> None:
     if reading in ("all", "text"):
         for path, src in sorted(files.items()):
             lines = _text_lines(src)
@@ -294,7 +292,25 @@ def scan_files(
                             )
                         )
 
-    return {key: occs for key, occs in groups.items() if len(occs) >= 2}
+
+def scan_files(
+    files: dict[str, str], reading: str = "all", *, base: dict[str, str] | None = None
+) -> dict[Key, list[Occurrence]]:
+    """Return repeated blocks whose number of occurrences increased.
+
+    Index unchanged files once. Their singleton blocks matter too. A
+    changed file can introduce the second copy of any of them.
+    """
+    old = base or {}
+    same = {p: src for p, src in files.items() if old.get(p) == src}
+    groups: dict[Key, list[Occurrence]] = defaultdict(list)
+    _index(same, reading, groups)
+    counts = Counter({k: len(v) for k, v in groups.items()})
+    removed: dict[Key, list[Occurrence]] = defaultdict(list)
+    _index({p: src for p, src in old.items() if p not in same}, reading, removed)
+    counts.update({k: len(v) for k, v in removed.items()})
+    _index({p: src for p, src in files.items() if p not in same}, reading, groups)
+    return {k: v for k, v in groups.items() if len(v) > 1 and len(v) > counts[k]}
 
 
 def _collect_rs_files(paths: list[Path], root: Path) -> dict[str, str]:
@@ -315,20 +331,13 @@ def _collect_git_rs_files(root: Path, ref: str, rel_paths: list[str]) -> dict[st
         ["git", "-C", str(root), "merge-base", ref, "HEAD"],
         text=True,
     ).strip()
-    listed = subprocess.check_output(
-        ["git", "-C", str(root), "ls-tree", "-r", "--name-only", merge_base, "--", *rel_paths],
-        text=True,
-    ).splitlines()
-    found: dict[str, str] = {}
-    for rel in listed:
-        if not rel.endswith(".rs"):
-            continue
-        content = subprocess.check_output(
-            ["git", "-C", str(root), "show", f"{merge_base}:{rel}"],
-            text=True,
-        )
-        found[rel] = content
-    return found
+    tree = subprocess.check_output(["git", "-C", str(root), "archive", merge_base, "--", *rel_paths])
+    with tarfile.open(fileobj=io.BytesIO(tree)) as archive:
+        return {
+            entry.name: archive.extractfile(entry).read().decode("utf-8")
+            for entry in archive
+            if entry.isfile() and entry.name.endswith(".rs") and "target" not in Path(entry.name).parts
+        }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -340,33 +349,14 @@ def main(argv: list[str] | None = None) -> int:
 
     root = Path(__file__).resolve().parent.parent
     current_files = _collect_rs_files([Path(p) for p in args.paths], root)
-    current = scan_files(current_files, reading=args.reading)
-
-    baseline_counts: dict[tuple[str, str], int] = {}
-    if args.base:
-        base_files = _collect_git_rs_files(root, args.base, args.paths)
-        baseline = scan_files(base_files, reading=args.reading)
-        baseline_counts = {k: len(v) for k, v in baseline.items()}
-
-    regressions: list[tuple[tuple[str, str], list[Occurrence], int]] = []
-    for key, occs in sorted(current.items()):
-        prev = baseline_counts.get(key, 0)
-        if len(occs) > prev:
-            regressions.append((key, occs, prev))
-
-    if not regressions:
-        print(
-            f"duplicates: OK ({len(current_files)} .rs files, {len(current)} existing groups, 0 regressions)"
-        )
-        return 0
-
-    for (kind, digest), occs, prev in regressions[:30]:
-        print(f"[{kind}:{digest[:10]}] {len(occs)} copies (baseline {prev}):")
-        for occ in occs[:6]:
+    base = _collect_git_rs_files(root, args.base, args.paths) if args.base else None
+    regressions = scan_files(current_files, reading=args.reading, base=base)
+    for (kind, digest), occurrences in sorted(regressions.items()):
+        print(f"[{kind}:{digest[:10]}] {len(occurrences)} copies:")
+        for occ in occurrences:
             print(f"  - {occ.path}:{occ.line}-{occ.end_line} ({occ.label})")
-    if len(regressions) > 30:
-        print(f"... and {len(regressions) - 30} more duplicate groups")
-    return 1
+    print(f"duplicates: {len(current_files)} Rust files, {len(regressions)} new groups")
+    return int(bool(regressions))
 
 
 if __name__ == "__main__":
