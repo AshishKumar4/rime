@@ -693,7 +693,7 @@ document ids, and a grid whose batch rows and heads of all splits are within CUD
 def DecodeForwardOk (p : codegen.attention.plan.AttentionLaunchPlan)
     (req : codegen.attention.plan.AttentionPlanRequest)
     (facts : codegen.legalize.NvidiaTargetFacts) : Prop :=
-  req.has_doc_ids = false ∧ 1 ≤ p.gqa_group_tile.val ∧ req.batch.val ≤ 65535 ∧
+  req.has_doc_ids = false ∧ 1 ≤ p.gqa_group_tile.val ∧ req.batch.val ≤ 2147483647 ∧
   (∃ res : codegen.attention.plan.PrefillResources,
     PrefillCandOk facts false req.dtype .Full req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes req.split_grads p.block_q p.block_kv req.head_dim req.value_dim
       p.stages res ∧
@@ -4190,20 +4190,34 @@ private theorem decode_pages_line_up_spec (page_size block_kv : Std.U32) :
 @[step]
 private theorem decode_packed_heads_spec (gqa_ratio rows : Std.U32) (hrows : 1 ≤ rows.val) :
     codegen.attention.plan.decode_packed_heads gqa_ratio rows ⦃ p => 1 ≤ p.val ∧ p.val ≤ rows.val ⦄ := by
-  unfold codegen.attention.plan.decode_packed_heads codegen.attention.plan.decode_packed_heads_loop
-  apply loop.spec_decr_nat (fun (p : Std.U32) => p.val) (fun p => 1 ≤ p.val ∧ p.val ≤ rows.val)
-  · intro p ⟨h1, hle⟩
-    unfold codegen.attention.plan.decode_packed_heads_loop.body
+  unfold codegen.attention.plan.decode_packed_heads
+  have hinit : (if gqa_ratio < rows then ok gqa_ratio else ok rows) ⦃ s => s.val ≤ rows.val ⦄ := by
     split
-    · rename_i hgt
-      have hgt' : 1 < p.val := by scalar_tac
-      step as ⟨b, _⟩
+    · exact (WP.spec_ok _).mpr (by scalar_tac)
+    · exact (WP.spec_ok _).mpr (le_refl _)
+  apply WP.spec_bind hinit
+  intro start hstart
+  apply WP.spec_bind (Pₘ := fun p => p.val ≤ rows.val)
+  · unfold codegen.attention.plan.decode_packed_heads_loop
+    apply loop.spec_decr_nat (fun (p : Std.U32) => p.val) (fun p => p.val ≤ rows.val)
+    · intro p hle
+      unfold codegen.attention.plan.decode_packed_heads_loop.body
       split
-      · exact (WP.spec_ok _).mpr ⟨h1, hle⟩
-      · step as ⟨p1, hp1⟩
-        exact ⟨by omega, by omega, by omega⟩
-    · exact (WP.spec_ok _).mpr ⟨h1, hle⟩
-  · exact ⟨hrows, le_refl _⟩
+      · rename_i hgt
+        have hgt' : 1 < p.val := by scalar_tac
+        step as ⟨b, _⟩
+        split
+        · exact (WP.spec_ok _).mpr hle
+        · step as ⟨p1, hp1⟩
+          exact ⟨by omega, by omega⟩
+      · exact (WP.spec_ok _).mpr hle
+    · exact hstart
+  · intro p hp
+    split
+    · exact (WP.spec_ok _).mpr ⟨by decide, by scalar_tac⟩
+    · rename_i hne
+      have hp1 : 1 ≤ p.val := by scalar_tac
+      exact (WP.spec_ok _).mpr ⟨hp1, hp⟩
 
 /-- A decode's tile of keys (`pick_decode_key_tile`) is a forward tile of the request's (`pick_prefill`), at least one
 stage deep. -/
@@ -4454,6 +4468,10 @@ private theorem plan_decode_forward_spec
   have hnot_pf : req.kind ≠ .PrefillForward := by rcases hkind with h | h <;> simp [h]
   have hnot_pb : req.kind ≠ .PrefillBackward := by rcases hkind with h | h <;> simp [h]
   have hnot_dm : req.kind ≠ .DecodeMerge := by rcases hkind with h | h <;> simp [h]
+  have hx : codegen.attention.plan.CUDA_MAX_GRID_X.val = 2147483647 := by
+    simp [codegen.attention.plan.CUDA_MAX_GRID_X]
+  have hyz_top : codegen.attention.plan.CUDA_MAX_GRID_YZ.val = 65535 := by
+    simp [codegen.attention.plan.CUDA_MAX_GRID_YZ]
   have hk :
       (match req.kind with
        | .PrefillForward => ok (codegen.attention.plan.AttentionScheduleKind.PrefillForward, false)
@@ -4505,18 +4523,13 @@ private theorem plan_decode_forward_spec
         have hq := (htiles.2.2.2.2.2.2.2.2.2.2 (by rw [hfam_c]; intro h; cases h)).1; omega
     have hbkv_pos : block_kv.val > 0 := by have := htiles.1; omega
     simp only [lift, bind_ok]
-    have hmul_fit : (UScalar.cast .U64 req.seq_q).val * (UScalar.cast .U64 packed).val ≤ U64.max := by
-      have h1 : (UScalar.cast .U64 req.seq_q).val ≤ U32.max := by scalar_tac
-      have h2 : (UScalar.cast .U64 packed).val ≤ U32.max := by scalar_tac
-      rw [U32.max_eq, U64.max_eq] at *
-      have := Nat.mul_le_mul h1 h2; omega
-    step as ⟨i3, hi3⟩
-    have hi3_pos : 1 ≤ i3.val := by
-      have h1 : 1 ≤ (UScalar.cast .U64 req.seq_q).val := by scalar_tac
-      have h2 : 1 ≤ (UScalar.cast .U64 packed).val := by scalar_tac
-      rw [hi3]; exact Nat.one_le_iff_ne_zero.mpr (Nat.mul_ne_zero (by omega) (by omega))
+    step as ⟨tile_tokens, htok⟩
+    split
+    · exact (WP.spec_ok _).mpr trivial
+    rename_i htok_nz
+    have htok_pos : (UScalar.cast .U64 tile_tokens).val ≠ 0 := by scalar_tac
+    have hseq_pos : 1 ≤ (UScalar.cast .U64 req.seq_q).val := by scalar_tac
     step as ⟨i4, hi4⟩
-    have hi5_pos : (UScalar.cast .U64 block_q).val ≠ 0 := by scalar_tac
     step as ⟨i6, hi6⟩
     have hi6_le : i6.val ≤ i4.val := by rw [hi6]; exact Nat.div_le_self _ _
     step as ⟨q_tiles, _⟩
@@ -4525,7 +4538,7 @@ private theorem plan_decode_forward_spec
       · step as ⟨g, _⟩
       · exact (WP.spec_ok _).mpr trivial
     intro groups _
-    step as ⟨grid_x, _⟩
+    step as ⟨grid_y, _⟩
     apply WP.spec_bind (Pₘ := fun (h : Std.U32) =>
       h.val = (if 1 < packed.val then req.num_kv_heads.val else req.num_q_heads.val))
     · split
@@ -4537,16 +4550,31 @@ private theorem plan_decode_forward_spec
         simp only [WP.spec_ok, this, ↓reduceIte]
     intro heads hheads
     have hheads_pos : 1 ≤ heads.val := by rw [hheads]; split <;> omega
+    apply WP.spec_bind (Pₘ := fun (b : Bool) => b = true → req.batch.val ≤ 2147483647)
+    · split
+      · refine (WP.spec_ok _).mpr (fun hb => ?_)
+        have : req.batch.val ≤ codegen.attention.plan.CUDA_MAX_GRID_YZ.val := by scalar_tac
+        omega
+      · exact (WP.spec_ok _).mpr (fun h => by cases h)
+    intro fits_natural hnat
+    apply WP.spec_bind (Pₘ := fun (b : Bool) => b = true → req.batch.val ≤ 2147483647)
+    · split
+      · refine (WP.spec_ok _).mpr (fun _ => ?_)
+        have : req.batch.val ≤ codegen.attention.plan.CUDA_MAX_GRID_X.val := by scalar_tac
+        omega
+      · exact (WP.spec_ok _).mpr (fun h => by cases h)
+    intro fits_swapped hsw
+    apply WP.spec_bind (Pₘ := fun (b : Bool) => b = true → req.batch.val ≤ 2147483647)
+    · split
+      · rename_i hn
+        exact (WP.spec_ok _).mpr (fun _ => hnat hn)
+      · exact (WP.spec_ok _).mpr hsw
+    intro fits_grid hgrid
     split
+    swap
     · exact (WP.spec_ok _).mpr trivial
-    split
-    · exact (WP.spec_ok _).mpr trivial
-    rename_i hbatch
-    have hbatch_le : req.batch.val ≤ 65535 := by
-      have hyz : codegen.attention.plan.CUDA_MAX_GRID_YZ.val = 65535 := by
-        simp [codegen.attention.plan.CUDA_MAX_GRID_YZ]
-      have : req.batch.val ≤ codegen.attention.plan.CUDA_MAX_GRID_YZ.val := by scalar_tac
-      omega
+    rename_i hfits
+    have hbatch_le : req.batch.val ≤ 2147483647 := hgrid hfits
     split
     · exact (WP.spec_ok _).mpr trivial
     -- Each part of the value head (`value_parts`) is a CTA of its own beside the heads of every split.

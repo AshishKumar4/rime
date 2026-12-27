@@ -1450,8 +1450,32 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         body.push(format!("mul.lo.u64 %rd_hc_c, %rd_hc_c, {};", dk * dv * 4));
         body.push("add.u64 %rd_hc_c, %rd_hc_c, %rd_hc;".into());
         body.push("add.u64 %rd_hc_c, %rd_hc_c, %rd_voff4;".into());
-        // Four values a thread at a time (`emit_each_quad`): one 16-byte load of the state, one store of it and one
-        // 8-byte store of its 16-bit copy.
+        // Store the entering state and its narrow product operand, then
+        // decay that same fragment in place. Empty chunks write zeros only
+        // to the tape and leave the live state intact.
+        let documents = documents_within(spec);
+        let by_key = matches!(req.decay, DecayKind::PerKeyDim);
+        let decay_state = |body: &mut Vec<String>| {
+            if by_key {
+                body.push(format!("min.u32 %r_idx, %r_lr, {};", dk - 1));
+                body.push("mad.lo.u32 %r_saddr, %r_idx, 4, %r_g_addr;".into());
+                body.push(format!("ld.shared.f32 %f_gend, [%r_saddr+{}];", (c - 1) * dk * 4));
+            } else if decays {
+                body.push(format!("ld.shared.f32 %f_gend, [%r_g_addr + {}];", (c - 1) * 4));
+            }
+            if decays {
+                body.push(format!("{ex2} %f_dg, %f_gend;"));
+            } else {
+                body.push("mov.f32 %f_dg, 0f3F800000;".into());
+            }
+            if documents {
+                emit_one_document_throughout(body, "%p_doc");
+                body.push("@!%p_doc mov.f32 %f_dg, 0f00000000;".into());
+            }
+        };
+        if (decays || documents) && !by_key {
+            decay_state(body);
+        }
         emit_each_quad(body, dk_pad, bv, THREADS, "HS", |body| {
             let quad = QUAD.join(", ");
             body.push("shl.b32 %r_soff, %r_i, 4;".into());
@@ -1471,6 +1495,17 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                 body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
                 emit_tile_addr(body, core_matrix, "%r_h16_addr", "%r_lr", "%r_lcb", bv * 2);
                 body.push("st.shared.v2.b32 [%r_saddr], {%r_pk0, %r_pk1};".into());
+            }
+            if decays || documents {
+                if by_key {
+                    decay_state(body);
+                }
+                for value in QUAD {
+                    body.push(format!("mul.f32 {value}, {value}, %f_dg;"));
+                }
+                body.push("mad.lo.u32 %r_saddr, %r_i, 16, %r_hf_addr;".into());
+                let store = if documents { "@!%p_oob " } else { "" };
+                body.push(format!("{store}st.shared.v4.f32 [%r_saddr], {{{quad}}};"));
             }
         });
         if core_matrix && delta {
@@ -1547,45 +1582,11 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
             }
         }
 
-        // 3. The state decayed over the chunk, `H *= 2^g_last`, and its keys in place to `K[i] 2^(g_last - g_i)`, the
-        //    linear rule's times its write gate `beta_i` (`gated`) in fp32 before they round once. A packed chunk's
-        //    leaving state is its last document's: the state it entered none of it where a document starts past its
-        //    first row, and the keys before its last document zero.
-        let documents = documents_within(spec);
+        // 3. Scale the last document's keys by the decay since their
+        // write and the linear rule's optional gate, rounded once.
         if decays || gated || documents {
-            let by_key = matches!(req.decay, DecayKind::PerKeyDim);
-            let last = |body: &mut Vec<String>, column: &str| {
-                if by_key {
-                    body.push(format!("mad.lo.u32 %r_idx, {}, {dk}, {column};", c - 1));
-                    body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-                    body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
-                    body.push("ld.shared.f32 %f_gend, [%r_saddr];".into());
-                } else {
-                    body.push(format!("ld.shared.f32 %f_gend, [%r_g_addr + {}];", (c - 1) * 4));
-                }
-            };
-            if decays || documents {
-                // A row's decay is its key's, alike over its values: four of them a thread at a time.
-                emit_each_quad(body, dk, bv, THREADS, "HD", |body| {
-                    let quad = QUAD.join(", ");
-                    if decays {
-                        last(body, "%r_lr");
-                        body.push(format!("{ex2} %f_dg, %f_gend;"));
-                    } else {
-                        body.push("mov.f32 %f_dg, 0f3F800000;".into());
-                    }
-                    if documents {
-                        emit_one_document_throughout(body, "%p_doc");
-                        body.push("selp.f32 %f_dg, %f_dg, 0f00000000, %p_doc;".into());
-                    }
-                    body.push("shl.b32 %r_soff, %r_i, 4;".into());
-                    body.push("add.u32 %r_saddr, %r_hf_addr, %r_soff;".into());
-                    body.push(format!("ld.shared.v4.f32 {{{quad}}}, [%r_saddr];"));
-                    for value in QUAD {
-                        body.push(format!("mul.f32 {value}, {value}, %f_dg;"));
-                    }
-                    body.push(format!("st.shared.v4.f32 [%r_saddr], {{{quad}}};"));
-                });
+            if decays && !by_key {
+                body.push(format!("ld.shared.f32 %f_gend, [%r_g_addr + {}];", (c - 1) * 4));
             }
             emit_each_quad(body, c, dk, THREADS, "KD", |body| {
                 // A head's keys share one scale. Per-key decay uses aligned quads of both
@@ -1606,9 +1607,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                     ends
                 } else {
                     if decays {
-                        last(body, "%r_lc");
-                        body.push("shl.b32 %r_soff, %r_lr, 2;".into());
-                        body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
+                        body.push("mad.lo.u32 %r_saddr, %r_lr, 4, %r_g_addr;".into());
                         body.push("ld.shared.f32 %f_gi, [%r_saddr];".into());
                         body.push("sub.f32 %f_dg, %f_gend, %f_gi;".into());
                         body.push(format!("{ex2} %f_dg, %f_dg;"));
@@ -3348,7 +3347,9 @@ mod tests {
         let current = crate::codegen::recurrence::derive_chunk_bwd_smem_layout(
             false, spec.req.decay, true, CHUNK, spec.req.key_dim, spec.req.requested_value_block,
         ).unwrap();
-        assert_eq!(reverse.smem_bytes, current.total_bytes);
+        // The reverse walk keeps the fp32 state in the registers
+        // of its products. Only its narrow tensor operand uses shared memory.
+        assert_eq!(reverse.smem_bytes, current.total_bytes - (current.dh_16_off - current.dh_f32_off));
     }
 
     /// The delta rule's state launch on every family against float64 over the WY launch's own `W` and `U`: two heads
@@ -3961,8 +3962,8 @@ mod tests {
             (0..n).map(|i| (((i * seed + 11) % 127) as f32 - 63.0) / 512.0).collect()
         };
         let narrow = |n, seed| bf16_bytes(&draw(n, seed));
-        let state = |seed| f32_bytes(&draw(ROWS * chunks * d * d, seed));
-        let key = |seed| narrow(BATCH * KEY_HEADS * t * d, seed);
+        let state = |width, seed| f32_bytes(&draw(ROWS * chunks * width * d, seed));
+        let key = |width, seed| narrow(BATCH * KEY_HEADS * t * width, seed);
         let value = |seed| narrow(tokens * d, seed);
         let names = ["p_q", "p_k", "p_v_new", "p_do", "p_h_chunks", "p_dh_chunks", "p_dv_new", "p_g",
                      "p_dq", "p_dk", "p_dw", "p_dg"];
@@ -3976,14 +3977,17 @@ mod tests {
             emit_recurrence_chunk_bwd_dq_dh_ptx(stage(ChunkBwdDqDh)).unwrap();
             emit_recurrence_chunk_wu_bwd_ptx(stage(ChunkIntra)).unwrap();
             spec.req.kind = ChunkBwdWyKey;
-            let gates = if decay == DecayKind::PerHead { 1 } else { d };
-            if gates == d {
+            let gates = |width| if decay == DecayKind::PerHead { 1 } else { width };
+            if decay == DecayKind::PerKeyDim {
                 spec.req.requested_value_block = 64;
             }
-            let g = (0..tokens * gates).map(|i| {
-                let row = i / gates / HEADS % t % CHUNK as usize;
-                -(((row + 1) * (1 + i % gates % 7)) as f32) / 128.0
-            }).collect::<Vec<_>>();
+            let exponents = |width| {
+                let n = gates(width);
+                f32_bytes(&(0..tokens * n).map(|i| {
+                    let row = i / n / HEADS % t % CHUNK as usize;
+                    -(((row + 1) * (1 + i % n % 7)) as f32) / 128.0
+                }).collect::<Vec<_>>())
+            };
             // A single score tile serves both value slices on the A10. Compare with issuing a
             // separate block per slice to exercise the offsets after reusing K and the exponents.
             let read = |block: u32| {
@@ -3991,27 +3995,34 @@ mod tests {
                 case.req.requested_value_block = block;
                 let kernel = emit_recurrence_chunk_fwd_o_ptx(case).unwrap();
                 let args = ["p_q", "p_k", "p_v_new", "p_h_chunks", "p_g", "p_out"];
-                let data = vec![key(11), key(13), value(17), state(23), f32_bytes(&g), vec![0xff; tokens * d * 2]];
+                let data = vec![key(d, 11), key(d, 13), value(17), state(d, 23), exponents(d), vec![0xff; tokens * d * 2]];
                 let grid = [chunks as u32, ROWS as u32, d as u32 / block];
                 read_bf16s(&launch(&kernel, grid, &args, data, t)[5])
             };
             assert_eq!(read(d as u32), read(CHUNK));
-            let run = |sm| {
-                let case = ChunkRecurrenceBwdSpec { target_sm: sm, ..spec };
-                let kernel = emit_recurrence_chunk_bwd_wy_key_ptx(case).unwrap();
-                let values = vec![
-                    key(11), key(13), value(17), value(19), state(23), state(29), value(31), f32_bytes(&g),
-                    vec![0xff; tokens * d * 2], vec![0xff; tokens * d * 2], vec![0xff; tokens * d * 2],
-                    vec![0xff; tokens * gates * 4],
-                ];
-                launch(&kernel, [chunks as u32, ROWS as u32, 1], &names, values, t).split_off(8)
-            };
-            let striped = run(TargetSm::Sm86);
-            let whole = run(TargetSm::Sm90a);
-            for ((actual, expected), name) in striped.iter().zip(&whole).zip(&names[8..]) {
-                let read = if *name == "p_dg" { read_f32s } else { read_bf16s };
-                let first = read(actual).into_iter().zip(read(expected)).position(|(a, b)| !a.is_finite() || a != b);
-                assert_eq!(first, None, "{decay:?} {name} first different or unwritten element");
+            // Include a last partial warp of keys beyond the first 128.
+            // Its per-key sums and its contribution to the head sum use
+            // the same grouping on both architectures.
+            for width in [d, d + 16] {
+                spec.req.key_dim = width as u32;
+                let run = |sm| {
+                    let case = ChunkRecurrenceBwdSpec { target_sm: sm, ..spec };
+                    let kernel = emit_recurrence_chunk_bwd_wy_key_ptx(case).unwrap();
+                    let values = vec![
+                        key(width, 11), key(width, 13), value(17), value(19),
+                        state(width, 23), state(width, 29), value(31), exponents(width),
+                        vec![0xff; tokens * width * 2], vec![0xff; tokens * width * 2], vec![0xff; tokens * width * 2],
+                        vec![0xff; tokens * gates(width) * 4],
+                    ];
+                    launch(&kernel, [chunks as u32, ROWS as u32, 1], &names, values, t).split_off(8)
+                };
+                let striped = run(TargetSm::Sm86);
+                let whole = run(TargetSm::Sm90a);
+                for ((actual, expected), name) in striped.iter().zip(&whole).zip(&names[8..]) {
+                    let read = if *name == "p_dg" { read_f32s } else { read_bf16s };
+                    let first = read(actual).into_iter().zip(read(expected)).position(|(a, b)| !a.is_finite() || a != b);
+                    assert_eq!(first, None, "{decay:?} {width} {name} first different or unwritten element");
+                }
             }
         }
     }
