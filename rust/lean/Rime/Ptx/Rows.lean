@@ -815,32 +815,37 @@ private theorem sinkhorn_ckpt_budget_loop_spec
           simp only [lift, bind_ok]
           step as ⟨i11⟩
           step as ⟨i12⟩
-          have hpick :
-              (if i11 ≤ i12 then ok (UScalar.cast .U64 c', work, avail)
-               else ok (bc, bw, ba)) ⦃ st => st.2.2.val ≤ i.val - base_smem.val ⦄ := by
-            by_cases hcmp : i11 ≤ i12
-            · simp only [hcmp, ↓reduceIte, WP.spec_ok]; exact havail_le
-            · simp only [hcmp, ↓reduceIte, WP.spec_ok]; exact hba'
-          apply WP.spec_bind hpick
-          rintro ⟨bc1, bw1, ba1⟩ hba1
-          simp only at hba1
-          by_cases heq : c' = max_ctas1
-          · simp only [heq, ↓reduceIte]
-            dsimp only
-            simp only [WP.spec_ok]
-            exact hba1
-          · simp only [heq, ↓reduceIte]
-            dsimp only
-            have hlt_max : c'.val < max_ctas1.val := by
-              have hne : c'.val ≠ max_ctas1.val := by intro h; apply heq; exact UScalar.eq_of_val_eq h
-              omega
-            have hmax_u32 : max_ctas1.val ≤ U32.max := by scalar_tac
-            have hc1_fit : c'.val + (1#u32 : Std.U32).val ≤ U32.max := by
-              have h1 : (1#u32 : Std.U32).val = 1 := rfl
-              omega
-            step as ⟨c1, hc1⟩
-            simp only [WP.spec_ok]
-            exact ⟨⟨hba1, by omega, by omega⟩, by omega⟩
+          have hstep :
+              ∀ (bc1 bw1 : Std.U64) (ba1 : Std.U32),
+                ba1.val ≤ i.val - base_smem.val →
+                (if c' = max_ctas1 then ok (ControlFlow.done ba1)
+                 else do
+                   let c1 ← c' + 1#u32
+                   ok (ControlFlow.cont (bc1, bw1, ba1, c1))) ⦃ r =>
+                  match r with
+                  | ControlFlow.done y => y.val ≤ i.val - base_smem.val
+                  | ControlFlow.cont x' =>
+                    (x'.2.2.1.val ≤ i.val - base_smem.val ∧ 2 ≤ x'.2.2.2.val ∧ x'.2.2.2.val ≤ max_ctas1.val) ∧
+                      max_ctas1.val - x'.2.2.2.val < max_ctas1.val - c'.val ⦄ := by
+            intro bc1 bw1 ba1 hba1
+            by_cases heq : c' = max_ctas1
+            · simp only [heq, ↓reduceIte, WP.spec_ok]; exact hba1
+            · simp only [heq, ↓reduceIte]
+              have hlt_max : c'.val < max_ctas1.val := by
+                have hne : c'.val ≠ max_ctas1.val := by intro h; apply heq; exact UScalar.eq_of_val_eq h
+                omega
+              have hmax_u32 : max_ctas1.val ≤ U32.max := by scalar_tac
+              have hc1_fit : c'.val + (1#u32 : Std.U32).val ≤ U32.max := by
+                have h1 : (1#u32 : Std.U32).val = 1 := rfl
+                omega
+              step as ⟨c1, hc1⟩
+              simp only [WP.spec_ok]
+              exact ⟨⟨hba1, by omega, by omega⟩, by omega⟩
+          by_cases hcmp : i11 ≤ i12
+          · simp only [hcmp, ↓reduceIte, bind_ok]
+            exact hstep (UScalar.cast .U64 c') work avail havail_le
+          · simp only [hcmp, ↓reduceIte, bind_ok]
+            exact hstep bc bw ba hba'
     · simp only [hc, ↓reduceIte, WP.spec_ok]; exact hba'
   · exact ⟨hba_le, hc_lo, hc_hi⟩
 
