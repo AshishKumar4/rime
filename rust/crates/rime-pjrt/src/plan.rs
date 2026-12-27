@@ -13,9 +13,10 @@ use crate::compile::{Action, Compiled, Step, Tensor};
 use crate::number::Element;
 use crate::program::{Origin, Space, Value};
 
-/// The JSON of what the executable serialized as `bytes` holds of memory.
+/// Memory plan for PJRT bytes or the IFRT serialization returned by
+/// `client.serialize_executable` on a loaded JAX executable.
 pub fn plan(bytes: &[u8]) -> Result<String, Error> {
-    let (compiled, _, _) = crate::serial::whole(bytes)?;
+    let compiled = crate::serial::for_plan(bytes)?;
     Ok(json(&of(&compiled)))
 }
 
