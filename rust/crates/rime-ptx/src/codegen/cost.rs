@@ -349,13 +349,13 @@ fn gemm_work(
                             && tgmm_mn_copy_vectorizes(req.dtype, raw)
                             && width > 0
                         {
-                            let elem_b = u32::from(stored_dt.element_bits()) / 8;
+                            let elem_b = stored_dt.element_bits() / 8;
                             let per_piece = 16 / elem_b;
                             let row_bytes = width.saturating_mul(elem_b);
                             // With a 16B-aligned base pointer, every `period = 16 / gcd(row_bytes, 16)`-th
                             // row starts on a 16B boundary: exact `ceil(M / period) / M` for sequential rows,
                             // and the asymptotic period average `1 / period` estimate for gathered rows.
-                            let align_gcd = 16u32.min(row_bytes & row_bytes.wrapping_neg()).max(1);
+                            let align_gcd = row_bytes.isolate_lowest_one().clamp(1, 16);
                             let period = 16 / align_gcd;
                             let row_frac = if matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::None)
                                 && req.m > 0
