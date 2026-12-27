@@ -3508,6 +3508,7 @@ private theorem blackwell_select_raw_tile_spec
           · simp only [h128, ↓reduceIte]; exact hdef_tn
     apply WP.spec_bind hetn
     intro eff_tn1 _
+    clear def_tn
     have hact_g : (if req.m < req.groups then ok req.m else ok req.groups) ⦃ _ => True ⦄ := by
       split_ifs <;> simp only [WP.spec_ok]
     apply WP.spec_bind hact_g
@@ -3545,17 +3546,17 @@ private theorem blackwell_select_raw_tile_spec
           · simp only [hg1, ↓reduceIte]
             by_cases hn128 : eff_n ≥ 128#u32
             · simp only [hn128, ↓reduceIte]
-              simp only [lift, bind_ok]
+              try simp only [lift, bind_ok]
               step as ⟨i1, _⟩
-              simp only [lift, bind_ok]
+              try simp only [lift, bind_ok]
               step as ⟨i3, _⟩
-              simp only [lift, bind_ok, WP.spec_ok]
+              try simp only [lift, bind_ok, WP.spec_ok]
             · simp only [hn128, ↓reduceIte, WP.spec_ok]
           · simp only [hg1, ↓reduceIte, WP.spec_ok]
     apply WP.spec_bind hsparse
     rintro ⟨facts2, sparse_gmm_n128⟩ hf2
     dsimp only at hf2
-    subst hf2
+    subst facts2
     -- A kernel gradient whose rows lie takes one CTA's tile, its CTA group 1.
     cases rows_lie
     swap
