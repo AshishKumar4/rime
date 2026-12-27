@@ -4452,7 +4452,7 @@ mod tests {
     fn behavioral_witness_planar_snake_and_shared_nvfp4_zero_scale_parity() {
         use crate::codegen::gemm::epilogue::{
             emit_epilogue_elem_f32, emit_planar_snake_coords, emit_quadlane_block_quantize_store,
-            emit_thread_block_quantize_store,
+            emit_thread_block_quantize_store, emit_warp_block_quantize_store,
         };
         use crate::codegen::reduction::ReductionIoDType;
         use crate::codegen::rows::plan::{BlockQuantFormat, BlockQuantizeSpec};
@@ -4617,6 +4617,7 @@ mod tests {
             &regs16,
             GemmOutputDType::NvFp4,
             false,
+            false,
             "%rd_out",
             "%rd_os",
             Some("%f_ts"),
@@ -4654,7 +4655,7 @@ mod tests {
                         PtxType::U32,
                         &[
                             "%r_tid", "%r_row", "%r_col0", "%r_ld", "%r_c1", "%r_cvt", "%r_qpeak",
-                            "%r_qabs", "%r_qtmp", "%r_qst", "%r_qblk", "%r_qnblks",
+                            "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qblk", "%r_qnblks",
                         ],
                     ),
                     PtxRegDecl::named(
@@ -4713,6 +4714,7 @@ mod tests {
             &qregs,
             GemmOutputDType::NvFp4,
             false,
+            false,
             "%rd_out",
             "%rd_os",
             Some("%f_ts"),
@@ -4752,7 +4754,7 @@ mod tests {
                         PtxType::U32,
                         &[
                             "%r_tid", "%r_quad", "%r_pr", "%r_row", "%r_col0", "%r_ld", "%r_cvt",
-                            "%r_qpeak", "%r_qabs", "%r_qtmp", "%r_qst", "%r_qblk", "%r_qnblks",
+                            "%r_qpeak", "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qblk", "%r_qnblks",
                         ],
                     ),
                     PtxRegDecl::named(PtxType::U64, &["%rd_in", "%rd_out", "%rd_os", "%rd_ep_off", "%rd_ep_ptr"]),
@@ -4782,6 +4784,219 @@ mod tests {
         );
         assert_eq!(qres_zero.buffers[2], rows_res.buffers[2]);
         assert_eq!(qres_zero.buffers[1], rows_res.buffers[1], "quadlane quantizer must pack 0x00 (not 0x88) on -1/1024");
+
+        // Accurate vs fast NVFP4 parity across all three GEMM epilogue layouts (thread, quadlane,
+        // warp) on exact BF16 peak `6.125` at `tscale = 1.0`: fast rounds to `0x38` (1.0), while
+        // accurate takes the least E4M3 ceiling `0x39` (1.125) matching `rows` & `bits.nvfp4_blocks`.
+        let mut peak6125 = vec![0.0f32; 16];
+        peak6125[0] = 6.125;
+        peak6125[1] = -3.0;
+        let run_thread_case = |accurate: bool| -> (Vec<u8>, Vec<u8>) {
+            let mut b = vec![
+                "ld.param.u64 %rd_in, [p_in]; cvta.to.global.u64 %rd_in, %rd_in;".into(),
+                "ld.param.u64 %rd_out, [p_out]; cvta.to.global.u64 %rd_out, %rd_out;".into(),
+                "ld.param.u64 %rd_os, [p_os]; cvta.to.global.u64 %rd_os, %rd_os;".into(),
+                "ld.param.f32 %f_ts, [p_ts]; mov.u32 %r_tid, %tid.x; setp.ne.u32 %p_skip, %r_tid, 0; @%p_skip bra L_DONE;".into(),
+                "mov.u32 %r_row, 0; mov.u32 %r_col0, 0; mov.u32 %r_ld, 16;".into(),
+            ];
+            for c in 0..16u32 {
+                b.push(format!("ld.global.f32 %f{c}, [%rd_in + {}];", c * 4));
+            }
+            emit_thread_block_quantize_store(
+                &mut b, &regs16, GemmOutputDType::NvFp4, false, accurate,
+                "%rd_out", "%rd_os", Some("%f_ts"), "%r_row", "%r_col0", "%r_ld",
+            );
+            b.push("L_DONE: ret;".into());
+            let k = PtxModule {
+                ptx_version: (8, 7),
+                target_sm: TargetSm::Sm100a,
+                kernels: vec![PtxKernel {
+                    name: if accurate { "w_t_acc" } else { "w_t_fast" }.into(),
+                    params: vec![
+                        PtxParam { name: "p_in".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                        PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                        PtxParam { name: "p_os".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                        PtxParam { name: "p_ts".into(), kind: PtxParamKind::Scalar(PtxType::F32) },
+                    ],
+                    directives: KernelDirectives { reqntid: Some([32, 1, 1]), maxntid: None, minnctapersm: None, reqnctapercluster: None },
+                    extern_shared_sym: None,
+                    reg_decls: vec![
+                        PtxRegDecl::named(PtxType::Pred, &["%p_skip", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos"]),
+                        PtxRegDecl::named(PtxType::U16, &["%uh0"]),
+                        PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
+                        PtxRegDecl::named(PtxType::B8, &["%b8_qp"]),
+                        PtxRegDecl::named(PtxType::B32, &["%b_qf16x2", "%b_qpair"]),
+                        PtxRegDecl::named(PtxType::U32, &["%r_tid", "%r_row", "%r_col0", "%r_ld", "%r_cvt", "%r_qpeak", "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qblk", "%r_qnblks"]),
+                        PtxRegDecl::named(PtxType::U64, &["%rd_in", "%rd_out", "%rd_os", "%rd_ep_off", "%rd_ep_ptr"]),
+                        PtxRegDecl::bank(PtxType::F32, "%f", 16),
+                        PtxRegDecl::named(PtxType::F32, &["%f_ts", "%f_qenc", "%f_qheld", "%f_qheld6", "%f_qsc", "%f_qdec", "%f_qden", "%f_qinv", "%f_qodd"]),
+                    ],
+                    body: b.into(),
+                }],
+            }.emit_text().unwrap();
+            let r = run_ptx_grid(
+                &k, [1, 1], 32, 0,
+                &[("p_in", ParamVal::Buf(0)), ("p_out", ParamVal::Buf(1)), ("p_os", ParamVal::Buf(2)), ("p_ts", ParamVal::F32(1.0))],
+                vec![f32_bytes(&peak6125), vec![0; 8], vec![0; 1]],
+            );
+            (r.buffers[1].clone(), r.buffers[2].clone())
+        };
+        let run_quad_case = |accurate: bool| -> (Vec<u8>, Vec<u8>) {
+            let mut b = vec![
+                "ld.param.u64 %rd_in, [p_in]; cvta.to.global.u64 %rd_in, %rd_in;".into(),
+                "ld.param.u64 %rd_out, [p_out]; cvta.to.global.u64 %rd_out, %rd_out;".into(),
+                "ld.param.u64 %rd_os, [p_os]; cvta.to.global.u64 %rd_os, %rd_os;".into(),
+                "ld.param.f32 %f_ts, [p_ts]; mov.u32 %r_tid, %tid.x; and.b32 %r_quad, %r_tid, 3; shl.b32 %r_pr, %r_quad, 1;".into(),
+                "shr.u32 %r_row, %r_tid, 2; setp.eq.u32 %p_rok, %r_row, 0; mov.u32 %r_col0, 0; mov.u32 %r_ld, 16;".into(),
+                "mov.f32 %f0, 0f00000000; mov.f32 %f1, 0f00000000; mov.f32 %f2, 0f00000000; mov.f32 %f3, 0f00000000;".into(),
+                "@!%p_rok bra L_QLD_DONE; mul.wide.u32 %rd_ep_off, %r_pr, 4; add.u64 %rd_ep_ptr, %rd_in, %rd_ep_off;".into(),
+                "ld.global.f32 %f0, [%rd_ep_ptr]; ld.global.f32 %f1, [%rd_ep_ptr + 4]; ld.global.f32 %f2, [%rd_ep_ptr + 32]; ld.global.f32 %f3, [%rd_ep_ptr + 36]; L_QLD_DONE:".into(),
+            ];
+            emit_quadlane_block_quantize_store(
+                &mut b, &qregs, GemmOutputDType::NvFp4, false, accurate,
+                "%rd_out", "%rd_os", Some("%f_ts"), "%r_row", "%p_rok", "%r_col0", "%r_pr", "%r_ld", "qa",
+            );
+            b.push("ret;".into());
+            let k = PtxModule {
+                ptx_version: (8, 7),
+                target_sm: TargetSm::Sm120a,
+                kernels: vec![PtxKernel {
+                    name: if accurate { "w_q_acc" } else { "w_q_fast" }.into(),
+                    params: vec![
+                        PtxParam { name: "p_in".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                        PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                        PtxParam { name: "p_os".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                        PtxParam { name: "p_ts".into(), kind: PtxParamKind::Scalar(PtxType::F32) },
+                    ],
+                    directives: KernelDirectives { reqntid: Some([32, 1, 1]), maxntid: None, minnctapersm: None, reqnctapercluster: None },
+                    extern_shared_sym: None,
+                    reg_decls: vec![
+                        PtxRegDecl::named(PtxType::Pred, &["%p_rok", "%p_col_ok", "%p_store", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos"]),
+                        PtxRegDecl::named(PtxType::U16, &["%uh0"]),
+                        PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
+                        PtxRegDecl::named(PtxType::B8, &["%b8_qp"]),
+                        PtxRegDecl::named(PtxType::B32, &["%b_qsi", "%b_qso", "%b_qf16x2", "%b_qpair"]),
+                        PtxRegDecl::named(PtxType::U32, &["%r_tid", "%r_quad", "%r_pr", "%r_row", "%r_col0", "%r_ld", "%r_cvt", "%r_qpeak", "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qblk", "%r_qnblks"]),
+                        PtxRegDecl::named(PtxType::U64, &["%rd_in", "%rd_out", "%rd_os", "%rd_ep_off", "%rd_ep_ptr"]),
+                        PtxRegDecl::bank(PtxType::F32, "%f", 4),
+                        PtxRegDecl::named(PtxType::F32, &["%f_ts", "%f_qenc", "%f_qheld", "%f_qheld6", "%f_qsc", "%f_qdec", "%f_qden", "%f_qinv", "%f_qodd"]),
+                    ],
+                    body: b.into(),
+                }],
+            }.emit_text().unwrap();
+            let r = run_ptx_grid(
+                &k, [1, 1], 32, 0,
+                &[("p_in", ParamVal::Buf(0)), ("p_out", ParamVal::Buf(1)), ("p_os", ParamVal::Buf(2)), ("p_ts", ParamVal::F32(1.0))],
+                vec![f32_bytes(&peak6125), vec![0; 8], vec![0; 1]],
+            );
+            (r.buffers[1].clone(), r.buffers[2].clone())
+        };
+        let run_warp_case = |accurate: bool| -> (Vec<u8>, Vec<u8>) {
+            let mut b = vec![
+                "ld.param.u64 %rd_in, [p_in]; cvta.to.global.u64 %rd_in, %rd_in;".into(),
+                "ld.param.u64 %rd_out, [p_out]; cvta.to.global.u64 %rd_out, %rd_out;".into(),
+                "ld.param.u64 %rd_os, [p_os]; cvta.to.global.u64 %rd_os, %rd_os;".into(),
+                "ld.param.f32 %f_ts, [p_ts]; mov.u32 %r_col, %tid.x; mov.u32 %r_row, 0; mov.u32 %r_ld, 16;".into(),
+                "setp.lt.u32 %p_in, %r_col, 16; mov.f32 %f_qv, 0f00000000; @!%p_in bra L_WLD;".into(),
+                "mul.wide.u32 %rd_ep_off, %r_col, 4; add.u64 %rd_ep_ptr, %rd_in, %rd_ep_off; ld.global.f32 %f_qv, [%rd_ep_ptr]; L_WLD:".into(),
+            ];
+            emit_warp_block_quantize_store(
+                &mut b, "%f_qv", GemmOutputDType::NvFp4, false, accurate,
+                ("%rd_out", "%rd_os"), Some("%f_ts"), ("%r_row", "%r_col", "%r_ld"), "%p_in",
+            );
+            b.push("ret;".into());
+            let k = PtxModule {
+                ptx_version: (8, 7),
+                target_sm: TargetSm::Sm100a,
+                kernels: vec![PtxKernel {
+                    name: if accurate { "w_w_acc" } else { "w_w_fast" }.into(),
+                    params: vec![
+                        PtxParam { name: "p_in".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                        PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                        PtxParam { name: "p_os".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                        PtxParam { name: "p_ts".into(), kind: PtxParamKind::Scalar(PtxType::F32) },
+                    ],
+                    directives: KernelDirectives { reqntid: Some([32, 1, 1]), maxntid: None, minnctapersm: None, reqnctapercluster: None },
+                    extern_shared_sym: None,
+                    reg_decls: vec![
+                        PtxRegDecl::named(PtxType::Pred, &["%p_in", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos"]),
+                        PtxRegDecl::named(PtxType::U16, &["%uh0"]),
+                        PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
+                        PtxRegDecl::named(PtxType::B8, &["%b8_qp"]),
+                        PtxRegDecl::named(PtxType::B32, &["%b_qf16x2", "%b_qpair"]),
+                        PtxRegDecl::named(PtxType::U32, &["%r_row", "%r_col", "%r_ld", "%r_cvt", "%r_qpeak", "%r_qabs", "%r_qbi", "%r_qtmp", "%r_qst", "%r_qblk", "%r_qnblks"]),
+                        PtxRegDecl::named(PtxType::U64, &["%rd_in", "%rd_out", "%rd_os", "%rd_ep_off", "%rd_ep_ptr"]),
+                        PtxRegDecl::named(PtxType::F32, &["%f_ts", "%f_qv", "%f_qenc", "%f_qheld", "%f_qheld6", "%f_qsc", "%f_qdec", "%f_qden", "%f_qinv", "%f_qodd"]),
+                    ],
+                    body: b.into(),
+                }],
+            }.emit_text().unwrap();
+            let r = run_ptx_grid(
+                &k, [1, 1], 32, 0,
+                &[("p_in", ParamVal::Buf(0)), ("p_out", ParamVal::Buf(1)), ("p_os", ParamVal::Buf(2)), ("p_ts", ParamVal::F32(1.0))],
+                vec![f32_bytes(&peak6125), vec![0; 8], vec![0; 1]],
+            );
+            (r.buffers[1].clone(), r.buffers[2].clone())
+        };
+        let (tf_c, tf_s) = run_thread_case(false);
+        let (ta_c, ta_s) = run_thread_case(true);
+        let (qf_c, qf_s) = run_quad_case(false);
+        let (qa_c, qa_s) = run_quad_case(true);
+        let (wf_c, wf_s) = run_warp_case(false);
+        let (wa_c, wa_s) = run_warp_case(true);
+        assert_eq!(tf_s, vec![0x38]);
+        assert_eq!(qf_s, tf_s);
+        assert_eq!(wf_s, tf_s);
+        assert_eq!(qf_c, tf_c);
+        assert_eq!(wf_c, tf_c);
+        assert_eq!(ta_s, vec![0x39]);
+        assert_eq!(qa_s, ta_s);
+        assert_eq!(wa_s, ta_s);
+        assert_eq!(qa_c, ta_c);
+        assert_eq!(wa_c, ta_c);
+        // Dense Blackwell NVFP4 GEMM symbol names must distinguish fast vs accurate.
+        let dense_nv_req = GemmPlanRequest {
+            kind: GemmKernelKind::Dense,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::NvFp4,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::None,
+            gather_mode: GemmGatherMode::None,
+            m: 256,
+            n: 256,
+            k: 256,
+            groups: 1,
+            accumulate: false,
+            tiled_scales: true,
+            persistent: true,
+            uses_pdl: false,
+            uses_clc: false,
+            accurate: false,
+            requested_tile_m: 0,
+            requested_tile_n: 0,
+            requested_tile_k: 0,
+            requested_stages: 0,
+            requested_splits: 0,
+        };
+        let dense_fast = emit_stage4_gemm_ptx(Stage4GemmSpec {
+            target_sm: TargetSm::Sm100a,
+            req: dense_nv_req,
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        }).unwrap();
+        let dense_acc = emit_stage4_gemm_ptx(Stage4GemmSpec {
+            target_sm: TargetSm::Sm100a,
+            req: GemmPlanRequest { accurate: true, ..dense_nv_req },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        }).unwrap();
+        assert_ne!(dense_fast.module.kernels[0].name, dense_acc.module.kernels[0].name);
 
         // Also confirm `held * fp32(1/6)` rounding on `[1.875, 1.125, 0..]` at `tscale=0.2` -> scale `0x3d`, codes 7/5.
         let mut inp = vec![0.0f32; 16];

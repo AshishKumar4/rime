@@ -2416,6 +2416,28 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
 
+            let nvfp4_acc = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                dtype: MmaDType::Bf16,
+                scale_mode: GemmScaleMode::None,
+                output_dtype: GemmOutputDType::NvFp4,
+                epilogue: GemmEpilogue::Plain,
+                tiled_scales: true,
+                accurate: true,
+                ..base_req
+            },
+            b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_blackwell_nvfp4_tiled_acc",
+                &nvfp4_acc,
+                sm,
+                &nvfp4_acc.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+
             let step128 = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
             req: GemmPlanRequest {
                 dtype: MmaDType::F8E4M3,

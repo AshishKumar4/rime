@@ -5408,20 +5408,26 @@ mod tests {
                 // Bit-exact accurate NVFP4 (`bits.nvfp4_blocks` + Dekker `bits.nvfp4_slices`):
                 // exercises least-E4M3 ceiling on `nextafter(6 * e4m3, inf)`, subnormal words 1..4,
                 // signed zeros, and multi-term residual `[0, 1, 0]` with `accurate = true`.
+                let acc_spec = BlockQuantizeSpec {
+                    format: BlockQuantFormat::NvFp4,
+                    io_dtype: ReductionIoDType::F32,
+                    accurate: true,
+                    dynamic_tensor_scale: true,
+                    ..base_bq
+                };
                 let k_sl_acc = emit_block_quantize_ptx_with_options(
-                    BlockQuantizeSpec {
-                        format: BlockQuantFormat::NvFp4,
-                        io_dtype: ReductionIoDType::F32,
-                        accurate: true,
-                        dynamic_tensor_scale: true,
-                        ..base_bq
-                    },
+                    acc_spec,
                     BlockQuantizeOptions { slices: &[0, 1, 0], ..Default::default() },
                     f,
                 )
                 .unwrap();
-                assert!(k_sl_acc.module.kernels[0].name.contains("_acc"));
-                assert_ne!(k_sl_acc.module.kernels[0].name, k_sl.module.kernels[0].name);
+                let k_sl_fast_same = emit_block_quantize_ptx_with_options(
+                    BlockQuantizeSpec { accurate: false, ..acc_spec },
+                    BlockQuantizeOptions { slices: &[0, 1, 0], ..Default::default() },
+                    f,
+                )
+                .unwrap();
+                assert_ne!(k_sl_acc.module.kernels[0].name, k_sl_fast_same.module.kernels[0].name);
                 audit_kernel_ir(&k_sl_acc.module.kernels[0]).unwrap();
                 let acc_tscale = 3.0f32;
                 let mut acc_x = vec![0.0f32; 64]; // 4 blocks of 16
@@ -5515,6 +5521,64 @@ mod tests {
                         assert_eq!(&res_acc.buffers[2][blk_out * 8..blk_out * 8 + 8], &term_codes[t_idx], "acc codes b={b} copy={copy}");
                     }
                 }
+                // `has_live` zeros source inputs BEFORE running the prologue (matching Dew
+                // `composites/rows.py:831-850`), so `x + 1` on past-`live` row 1 quantizes `1.0`
+                // and writes `1.0` to `kept`.
+                let mut add1_b = HookBuilder::new(1, &[Axis::Rows, Axis::Cols]);
+                let x_in = add1_b.lane(0);
+                let one = add1_b.const_f32(1.0);
+                let sum = add1_b.binary(HookBinary::Add, x_in, one);
+                let add1_pro = add1_b.finish(&[(sum, HookDtype::F32)]).unwrap();
+                let k_live_pro = emit_block_quantize_ptx_with_options(
+                    BlockQuantizeSpec {
+                        format: BlockQuantFormat::NvFp4,
+                        io_dtype: ReductionIoDType::F32,
+                        has_live: true,
+                        accurate: false,
+                        ..base_bq
+                    },
+                    BlockQuantizeOptions {
+                        prologue: Some(&add1_pro),
+                        input_parts: 1,
+                        kept_dtype: Some(ReductionIoDType::F32),
+                        ..Default::default()
+                    },
+                    f,
+                )
+                .unwrap();
+                audit_kernel_ir(&k_live_pro.module.kernels[0]).unwrap();
+                let live_in: Vec<f32> = (0..32).map(|i| if i < 16 { 2.0 } else { 99.0 }).collect();
+                let live_res = run_ptx_grid(
+                    &k_live_pro.ptx_text,
+                    [2, 1],
+                    k_live_pro.threads_per_block,
+                    k_live_pro.smem_bytes,
+                    &[
+                        ("p_x", ParamVal::Buf(0)),
+                        ("p_live", ParamVal::Buf(1)),
+                        ("p_codes", ParamVal::Buf(2)),
+                        ("p_scales", ParamVal::Buf(3)),
+                        ("p_kept", ParamVal::Buf(4)),
+                        ("p_rows", ParamVal::U32(2)),
+                        ("p_cols", ParamVal::U32(16)),
+                        ("p_tensor_scale", ParamVal::F32(1.0)),
+                    ],
+                    vec![
+                        live_in.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                        1i32.to_le_bytes().to_vec(),
+                        vec![0u8; 16],
+                        vec![0u8; 2],
+                        vec![0u8; 32 * 4],
+                    ],
+                );
+                let kept_out: Vec<f32> = live_res.buffers[4]
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                assert!(kept_out[..16].iter().all(|&v| v == 3.0), "row 0 kept={:?}", &kept_out[..16]);
+                assert!(kept_out[16..].iter().all(|&v| v == 1.0), "row 1 kept={:?}", &kept_out[16..]);
+                assert_ne!(live_res.buffers[3][1], 0, "row 1 scale must be nonzero for x+1=1.0");
+                assert!(live_res.buffers[2][8..16].iter().all(|&b| b != 0), "row 1 codes must encode 1.0");
             }
         }
 

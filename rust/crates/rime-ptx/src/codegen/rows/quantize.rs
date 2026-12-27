@@ -853,14 +853,18 @@ pub fn emit_block_quantize_ptx_with_options(
         ("%r_across", "%r_along")
     };
     body.push("mov.f32 %f_val, 0f00000000;".into());
-    if spec.has_live {
-        body.push(format!("setp.lt.u32 %p_live, {row_coord}, %r_live;"));
-        body.push("and.pred %p_ld, %p_in, %p_live; @!%p_ld bra L_after_load;".into());
-    } else {
-        body.push("@!%p_in bra L_after_load;".into());
-    }
-
     if let Some(prog) = opts.prologue {
+        // Past-`live` rows zero the source inputs before running the prologue (matching Dew
+        // `composites/rows.py:831-850`), so `prologue(0)` still produces codes and `kept`.
+        body.push("@!%p_in bra L_after_load;".into());
+        let lane_regs = ["%f_pl0", "%f_pl1", "%f_pl2", "%f_pl3"];
+        for &lreg in lane_regs.iter().take(parts as usize) {
+            body.push(format!("mov.f32 {lreg}, 0f00000000;"));
+        }
+        if spec.has_live {
+            body.push(format!("setp.lt.u32 %p_live, {row_coord}, %r_live;"));
+            body.push("@!%p_live bra L_after_pro_load;".into());
+        }
         if parts == 1 {
             body.push(format!("mul.wide.u32 %rd_el, {row_coord}, %r_cols;"));
         } else {
@@ -869,7 +873,6 @@ pub fn emit_block_quantize_ptx_with_options(
         }
         body.push(format!("cvt.u64.u32 %rd_tmp, {col_coord}; add.u64 %rd_el, %rd_el, %rd_tmp;"));
         body.push(format!("mul.lo.u64 %rd_off, %rd_el, {elem_bytes}; add.u64 %rd_ptr, %rd_x, %rd_off;"));
-        let lane_regs = ["%f_pl0", "%f_pl1", "%f_pl2", "%f_pl3"];
         let part_stride_emitted = parts > 1;
         if part_stride_emitted {
             body.push(format!("mul.wide.u32 %rd_pstep, %r_cols, {elem_bytes};"));
@@ -882,6 +885,9 @@ pub fn emit_block_quantize_ptx_with_options(
             if let Some(rt) = spec.rounded_to {
                 emit_round_to_io_f32(&mut body, lreg, rt);
             }
+        }
+        if spec.has_live {
+            body.push("L_after_pro_load:".into());
         }
         let outs = emit_program_at(
             &mut body,
@@ -897,37 +903,45 @@ pub fn emit_block_quantize_ptx_with_options(
         if let Some(out_reg) = outs.first() {
             crate::codegen::hooks::emit::emit_round(&mut body, prog.outputs()[0].dtype, out_reg, "%f_val");
         }
-    } else if spec.transpose {
-        body.push("mul.wide.u32 %rd_el, %r_along, %r_cols;".into());
-        body.push("cvt.u64.u32 %rd_tmp, %r_across; add.u64 %rd_el, %rd_el, %rd_tmp;".into());
-        body.push(format!("mul.lo.u64 %rd_off, %rd_el, {elem_bytes}; add.u64 %rd_ptr, %rd_x, %rd_off;"));
-        emit_scalar_load_to_f32(&mut body, "%f_val", "%rd_ptr", spec.io_dtype);
-        if let Some(rt) = spec.rounded_to {
-            emit_round_to_io_f32(&mut body, "%f_val", rt);
-        }
-    } else if spec.fused_gated_swiglu {
-        body.push("shl.b32 %r_stride2, %r_cols, 1;".into());
-        body.push("mul.wide.u32 %rd_el, %r_across, %r_stride2;".into());
-        body.push("cvt.u64.u32 %rd_tmp, %r_along; add.u64 %rd_el, %rd_el, %rd_tmp;".into());
-        body.push(format!("mul.lo.u64 %rd_off, %rd_el, {elem_bytes}; add.u64 %rd_ptr, %rd_x, %rd_off;"));
-        emit_scalar_load_to_f32(&mut body, "%f_g", "%rd_ptr", spec.io_dtype);
-        body.push(format!("mul.wide.u32 %rd_tmp, %r_cols, {elem_bytes}; add.u64 %rd_ptr, %rd_ptr, %rd_tmp;"));
-        emit_scalar_load_to_f32(&mut body, "%f_u", "%rd_ptr", spec.io_dtype);
-        if let Some(rt) = spec.rounded_to {
-            emit_round_to_io_f32(&mut body, "%f_g", rt);
-            emit_round_to_io_f32(&mut body, "%f_u", rt);
-        }
-        emit_gate_act_f32(&mut body, "%f_g", "%f_act", None, GateActivation::Silu, spec.accurate);
-        emit_round_to_io_f32(&mut body, "%f_act", spec.io_dtype);
-        body.push("mul.f32 %f_val, %f_act, %f_u;".into());
-        emit_round_to_io_f32(&mut body, "%f_val", spec.io_dtype);
     } else {
-        body.push("mul.wide.u32 %rd_el, %r_across, %r_cols;".into());
-        body.push("cvt.u64.u32 %rd_tmp, %r_along; add.u64 %rd_el, %rd_el, %rd_tmp;".into());
-        body.push(format!("mul.lo.u64 %rd_off, %rd_el, {elem_bytes}; add.u64 %rd_ptr, %rd_x, %rd_off;"));
-        emit_scalar_load_to_f32(&mut body, "%f_val", "%rd_ptr", spec.io_dtype);
-        if let Some(rt) = spec.rounded_to {
-            emit_round_to_io_f32(&mut body, "%f_val", rt);
+        if spec.has_live {
+            body.push(format!("setp.lt.u32 %p_live, {row_coord}, %r_live;"));
+            body.push("and.pred %p_ld, %p_in, %p_live; @!%p_ld bra L_after_load;".into());
+        } else {
+            body.push("@!%p_in bra L_after_load;".into());
+        }
+        if spec.transpose {
+            body.push("mul.wide.u32 %rd_el, %r_along, %r_cols;".into());
+            body.push("cvt.u64.u32 %rd_tmp, %r_across; add.u64 %rd_el, %rd_el, %rd_tmp;".into());
+            body.push(format!("mul.lo.u64 %rd_off, %rd_el, {elem_bytes}; add.u64 %rd_ptr, %rd_x, %rd_off;"));
+            emit_scalar_load_to_f32(&mut body, "%f_val", "%rd_ptr", spec.io_dtype);
+            if let Some(rt) = spec.rounded_to {
+                emit_round_to_io_f32(&mut body, "%f_val", rt);
+            }
+        } else if spec.fused_gated_swiglu {
+            body.push("shl.b32 %r_stride2, %r_cols, 1;".into());
+            body.push("mul.wide.u32 %rd_el, %r_across, %r_stride2;".into());
+            body.push("cvt.u64.u32 %rd_tmp, %r_along; add.u64 %rd_el, %rd_el, %rd_tmp;".into());
+            body.push(format!("mul.lo.u64 %rd_off, %rd_el, {elem_bytes}; add.u64 %rd_ptr, %rd_x, %rd_off;"));
+            emit_scalar_load_to_f32(&mut body, "%f_g", "%rd_ptr", spec.io_dtype);
+            body.push(format!("mul.wide.u32 %rd_tmp, %r_cols, {elem_bytes}; add.u64 %rd_ptr, %rd_ptr, %rd_tmp;"));
+            emit_scalar_load_to_f32(&mut body, "%f_u", "%rd_ptr", spec.io_dtype);
+            if let Some(rt) = spec.rounded_to {
+                emit_round_to_io_f32(&mut body, "%f_g", rt);
+                emit_round_to_io_f32(&mut body, "%f_u", rt);
+            }
+            emit_gate_act_f32(&mut body, "%f_g", "%f_act", None, GateActivation::Silu, spec.accurate);
+            emit_round_to_io_f32(&mut body, "%f_act", spec.io_dtype);
+            body.push("mul.f32 %f_val, %f_act, %f_u;".into());
+            emit_round_to_io_f32(&mut body, "%f_val", spec.io_dtype);
+        } else {
+            body.push("mul.wide.u32 %rd_el, %r_across, %r_cols;".into());
+            body.push("cvt.u64.u32 %rd_tmp, %r_along; add.u64 %rd_el, %rd_el, %rd_tmp;".into());
+            body.push(format!("mul.lo.u64 %rd_off, %rd_el, {elem_bytes}; add.u64 %rd_ptr, %rd_x, %rd_off;"));
+            emit_scalar_load_to_f32(&mut body, "%f_val", "%rd_ptr", spec.io_dtype);
+            if let Some(rt) = spec.rounded_to {
+                emit_round_to_io_f32(&mut body, "%f_val", rt);
+            }
         }
     }
     body.push("L_after_load:".into());

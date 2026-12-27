@@ -1658,6 +1658,7 @@ fn build_stage4_hopper_wgmma(
                 &r0_regs,
                 GemmOutputDType::MxFp8,
                 req.tiled_scales,
+                req.accurate,
                 "%rd_out",
                 "%rd_os",
                 None,
@@ -1673,6 +1674,7 @@ fn build_stage4_hopper_wgmma(
                 &r1_regs,
                 GemmOutputDType::MxFp8,
                 req.tiled_scales,
+                req.accurate,
                 "%rd_out",
                 "%rd_os",
                 None,
@@ -2605,6 +2607,7 @@ fn build_stage4_mma_sync(
                     &r0_regs,
                     req.output_dtype,
                     req.tiled_scales,
+                    req.accurate,
                     "%rd_out",
                     "%rd_os",
                     out_tscale,
@@ -2620,6 +2623,7 @@ fn build_stage4_mma_sync(
                     &r1_regs,
                     req.output_dtype,
                     req.tiled_scales,
+                    req.accurate,
                     "%rd_out",
                     "%rd_os",
                     out_tscale,
@@ -2948,7 +2952,7 @@ fn plan_dense(
     };
     let hook_tag = hooks.tag();
     let kernel_name = format!(
-        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}{}{}_{}",
+        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}_{}",
         spec.req.dtype.ptx_elem(),
         spec.req.output_dtype.tag(),
         spec.req.epilogue.tag(),
@@ -2968,6 +2972,7 @@ fn plan_dense(
         if spec.input_tiled_scales { "_its" } else { "" },
         if spec.round_pre_act { "_rpa" } else { "" },
         sc_tag,
+        if spec.req.accurate { "_acc" } else { "" },
         if spec.req.uses_pdl { "_pdl" } else { "" },
         hook_tag,
         arch,
@@ -3418,6 +3423,7 @@ fn build_dense_finish(
             "%f_qv",
             req.output_dtype,
             req.tiled_scales,
+            req.accurate,
             ("%rd_out", "%rd_os"),
             out_tscale,
             ("%r_row", "%r_col", "%r_ldo"),
@@ -3443,8 +3449,8 @@ fn build_dense_finish(
         PtxRegDecl::named(
             PtxType::U32,
             &[
-                "%r_M", "%r_N", "%r_ldo", "%r_row", "%r_col", "%r_wcol", "%r_cvt", "%r_qpeak", "%r_qbi", "%r_qtmp",
-                "%r_qst", "%r_qib", "%r_qblk", "%r_qnblks", "%r_st0", "%r_st1",
+                "%r_M", "%r_N", "%r_ldo", "%r_row", "%r_col", "%r_wcol", "%r_cvt", "%r_qpeak", "%r_qabs",
+                "%r_qbi", "%r_qtmp", "%r_qst", "%r_qib", "%r_qblk", "%r_qnblks", "%r_st0", "%r_st1",
             ],
         ),
         PtxRegDecl::named(
