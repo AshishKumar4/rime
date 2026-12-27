@@ -29,7 +29,7 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [rime_xla::plan::driver_ptx_supports_target]:
-    Source: 'crates/rime-xla/src/plan.rs', lines 147:0-163:1
+    Source: 'crates/rime-xla/src/plan.rs'
     Visibility: public -/
 def plan.driver_ptx_supports_target
   (target : rime_facts.TargetSm) (driver_ptx_major : Std.U16)
@@ -68,7 +68,7 @@ def plan.driver_ptx_supports_target
            else ok false
 
 /-- [rime_xla::wire::{rime_xla::wire::ArchSuffix}::from_u8_opt]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 30:4-36:5
+    Source: 'crates/rime-xla/src/wire.rs'
     Visibility: public -/
 def wire.ArchSuffix.from_u8_opt
   (tag : Std.U8) : Result (Option wire.ArchSuffix) := do
@@ -78,7 +78,7 @@ def wire.ArchSuffix.from_u8_opt
   | _ => ok none
 
 /-- [rime_xla::wire::{rime_xla::wire::DeviceTarget}::to_target_sm]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 62:4-83:5
+    Source: 'crates/rime-xla/src/wire.rs'
     Visibility: public -/
 def wire.DeviceTarget.to_target_sm
   (self : wire.DeviceTarget) : Result (Option rime_facts.TargetSm) := do
@@ -148,7 +148,7 @@ def wire.DeviceTarget.to_target_sm
   | _ => ok none
 
 /-- [rime_xla::wire::{rime_xla::wire::Dtype}::from_u8_opt]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 108:4-127:5
+    Source: 'crates/rime-xla/src/wire.rs'
     Visibility: public -/
 def wire.Dtype.from_u8_opt (tag : Std.U8) : Result (Option wire.Dtype) := do
   match tag with
@@ -170,7 +170,7 @@ def wire.Dtype.from_u8_opt (tag : Std.U8) : Result (Option wire.Dtype) := do
   | _ => ok none
 
 /-- [rime_xla::wire::{rime_xla::wire::Dtype}::byte_width]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 133:4-146:5
+    Source: 'crates/rime-xla/src/wire.rs'
     Visibility: public -/
 def wire.Dtype.byte_width (self : wire.Dtype) : Result Std.Usize := do
   match self with
@@ -191,7 +191,7 @@ def wire.Dtype.byte_width (self : wire.Dtype) : Result Std.Usize := do
   | wire.Dtype.F4E2M1Fn => ok 1#usize
 
 /-- [rime_xla::wire::slice_contains_prefix]: loop body 0:
-    Source: 'crates/rime-xla/src/wire.rs', lines 194:4-201:1 -/
+    Source: 'crates/rime-xla/src/wire.rs' -/
 @[rust_loop_body]
 def wire.slice_contains_prefix_loop.body
   (minor_to_major : Slice Std.U32) («end» : Std.Usize) (axis : Std.U32)
@@ -208,7 +208,7 @@ def wire.slice_contains_prefix_loop.body
   else ok (done false)
 
 /-- [rime_xla::wire::slice_contains_prefix]: loop 0:
-    Source: 'crates/rime-xla/src/wire.rs', lines 194:4-201:1 -/
+    Source: 'crates/rime-xla/src/wire.rs' -/
 @[rust_loop]
 def wire.slice_contains_prefix_loop
   (minor_to_major : Slice Std.U32) («end» : Std.Usize) (axis : Std.U32)
@@ -221,7 +221,7 @@ def wire.slice_contains_prefix_loop
     j
 
 /-- [rime_xla::wire::slice_contains_prefix]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 192:0-201:1 -/
+    Source: 'crates/rime-xla/src/wire.rs' -/
 @[reducible]
 def wire.slice_contains_prefix
   (minor_to_major : Slice Std.U32) («end» : Std.Usize) (axis : Std.U32) :
@@ -230,7 +230,7 @@ def wire.slice_contains_prefix
   wire.slice_contains_prefix_loop minor_to_major «end» axis 0#usize
 
 /-- [rime_xla::wire::is_valid_minor_to_major]: loop body 0:
-    Source: 'crates/rime-xla/src/wire.rs', lines 209:4-218:1
+    Source: 'crates/rime-xla/src/wire.rs'
     Visibility: public -/
 @[rust_loop_body]
 def wire.is_valid_minor_to_major_loop.body
@@ -253,7 +253,7 @@ def wire.is_valid_minor_to_major_loop.body
   else ok (done true)
 
 /-- [rime_xla::wire::is_valid_minor_to_major]: loop 0:
-    Source: 'crates/rime-xla/src/wire.rs', lines 209:4-218:1
+    Source: 'crates/rime-xla/src/wire.rs'
     Visibility: public -/
 @[rust_loop]
 def wire.is_valid_minor_to_major_loop
@@ -265,7 +265,7 @@ def wire.is_valid_minor_to_major_loop
     i
 
 /-- [rime_xla::wire::is_valid_minor_to_major]:
-    Source: 'crates/rime-xla/src/wire.rs', lines 204:0-218:1
+    Source: 'crates/rime-xla/src/wire.rs'
     Visibility: public -/
 def wire.is_valid_minor_to_major
   (rank : Std.Usize) (minor_to_major : Slice Std.U32) : Result Bool := do

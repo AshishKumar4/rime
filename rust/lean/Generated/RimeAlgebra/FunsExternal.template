@@ -25,14 +25,14 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::new]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 48:4-48:24
+    Source: 'crates/rime-facts/src/exact.rs'
     Name pattern: [rime_facts::exact::{rime_facts::exact::ExactSum}::new]
     Visibility: public -/
 @[rust_fun "rime_facts::exact::{rime_facts::exact::ExactSum}::new"]
 axiom rime_facts.exact.ExactSum.new : Result rime_facts.exact.ExactSum
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::add]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 61:4-61:33
+    Source: 'crates/rime-facts/src/exact.rs'
     Name pattern: [rime_facts::exact::{rime_facts::exact::ExactSum}::add]
     Visibility: public -/
 @[rust_fun "rime_facts::exact::{rime_facts::exact::ExactSum}::add"]
@@ -40,7 +40,7 @@ axiom rime_facts.exact.ExactSum.add
   : rime_facts.exact.ExactSum → F64 → Result rime_facts.exact.ExactSum
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::add_scaled]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 68:4-68:50
+    Source: 'crates/rime-facts/src/exact.rs'
     Name pattern: [rime_facts::exact::{rime_facts::exact::ExactSum}::add_scaled]
     Visibility: public -/
 @[rust_fun "rime_facts::exact::{rime_facts::exact::ExactSum}::add_scaled"]
@@ -50,7 +50,7 @@ axiom rime_facts.exact.ExactSum.add_scaled
     rime_facts.exact.ExactSum
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::add_times]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 116:4-116:61
+    Source: 'crates/rime-facts/src/exact.rs'
     Name pattern: [rime_facts::exact::{rime_facts::exact::ExactSum}::add_times]
     Visibility: public -/
 @[rust_fun "rime_facts::exact::{rime_facts::exact::ExactSum}::add_times"]
@@ -60,7 +60,7 @@ axiom rime_facts.exact.ExactSum.add_times
     rime_facts.exact.ExactSum
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::merge]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 127:4-127:45
+    Source: 'crates/rime-facts/src/exact.rs'
     Name pattern: [rime_facts::exact::{rime_facts::exact::ExactSum}::merge]
     Visibility: public -/
 @[rust_fun "rime_facts::exact::{rime_facts::exact::ExactSum}::merge"]
@@ -70,7 +70,7 @@ axiom rime_facts.exact.ExactSum.merge
     rime_facts.exact.ExactSum
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::is_finite]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 144:4-144:35
+    Source: 'crates/rime-facts/src/exact.rs'
     Name pattern: [rime_facts::exact::{rime_facts::exact::ExactSum}::is_finite]
     Visibility: public -/
 @[rust_fun "rime_facts::exact::{rime_facts::exact::ExactSum}::is_finite"]
@@ -78,7 +78,7 @@ axiom rime_facts.exact.ExactSum.is_finite
   : rime_facts.exact.ExactSum → Result Bool
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::at_least]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 149:4-149:52
+    Source: 'crates/rime-facts/src/exact.rs'
     Name pattern: [rime_facts::exact::{rime_facts::exact::ExactSum}::at_least]
     Visibility: public -/
 @[rust_fun "rime_facts::exact::{rime_facts::exact::ExactSum}::at_least"]
@@ -86,7 +86,7 @@ axiom rime_facts.exact.ExactSum.at_least
   : rime_facts.exact.ExactSum → rime_facts.exact.ExactSum → Result Bool
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::is_zero]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 165:4-165:33
+    Source: 'crates/rime-facts/src/exact.rs'
     Name pattern: [rime_facts::exact::{rime_facts::exact::ExactSum}::is_zero]
     Visibility: public -/
 @[rust_fun "rime_facts::exact::{rime_facts::exact::ExactSum}::is_zero"]
@@ -94,7 +94,7 @@ axiom rime_facts.exact.ExactSum.is_zero
   : rime_facts.exact.ExactSum → Result Bool
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::is_negative]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 174:4-174:37
+    Source: 'crates/rime-facts/src/exact.rs'
     Name pattern: [rime_facts::exact::{rime_facts::exact::ExactSum}::is_negative]
     Visibility: public -/
 @[rust_fun "rime_facts::exact::{rime_facts::exact::ExactSum}::is_negative"]
@@ -102,7 +102,7 @@ axiom rime_facts.exact.ExactSum.is_negative
   : rime_facts.exact.ExactSum → Result Bool
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::finish]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 222:4-222:31
+    Source: 'crates/rime-facts/src/exact.rs'
     Name pattern: [rime_facts::exact::{rime_facts::exact::ExactSum}::finish]
     Visibility: public -/
 @[rust_fun "rime_facts::exact::{rime_facts::exact::ExactSum}::finish"]

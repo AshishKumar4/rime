@@ -23,7 +23,7 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [rime_facts::exact::ExactSum]
-    Source: 'crates/rime-facts/src/exact.rs', lines 29:0-29:19
+    Source: 'crates/rime-facts/src/exact.rs'
     Name pattern: [rime_facts::exact::ExactSum]
     Visibility: public -/
 @[rust_type "rime_facts::exact::ExactSum"]
