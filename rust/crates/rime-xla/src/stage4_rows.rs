@@ -493,6 +493,7 @@ impl Stage4RowsPlan {
                     branch_dtype,
                     has_total,
                     epilogue_hook,
+                    cotangent,
                     ..
                 } if spec.threads_per_block == 0 => {
                     let fixed_ctas = if *backward && (spec.has_weight || spec.has_bias) {
@@ -515,6 +516,7 @@ impl Stage4RowsPlan {
                                 branch_dtype: *branch_dtype,
                                 has_total: *has_total,
                                 has_epilogue_hook: epilogue_hook.is_some(),
+                                has_cotangent_hook: cotangent.is_some(),
                             },
                         },
                         dim_u32(op0, 0)?,
@@ -6622,6 +6624,36 @@ mod tests {
         assert!(matches!(plan_region(&bad_fused_bq).unwrap(), PlanOutcome::Declined(_)));
         assert!(matches!(
             plan_region(&fused_bq_req).unwrap(),
+            PlanOutcome::Accepted(_)
+        ));
+
+        // 5. row_norm_bwd preserves dynamic-width admission when `row_width_hint` differs from
+        //    actual `cols` (e.g. C=96 with hint=128 and pinned threads=128), and still admits when
+        //    a cotangent hook disables WPR on C=128.
+        let bwd_dyn = RegionPlanRequest {
+            composite_name: COMPOSITE_ROW_NORM_BWD.into(),
+            composite_version: 1,
+            target,
+            operands: vec![
+                tensor(Dtype::Bf16, &[32, 96], false),
+                tensor(Dtype::Bf16, &[32, 96], false),
+                tensor(Dtype::F32, &[32], false),
+                tensor(Dtype::F32, &[96], false),
+            ],
+            results: vec![
+                tensor(Dtype::Bf16, &[32, 96], false),
+                tensor(Dtype::F32, &[16, 96], false),
+            ],
+            attrs: vec![
+                ("kind".into(), AttrValue::Str("rmsnorm".into())),
+                ("has_weight".into(), AttrValue::Bool(true)),
+                ("row_width_hint".into(), AttrValue::I64(128)),
+                ("threads_per_block".into(), AttrValue::I64(128)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        assert!(matches!(
+            plan_region(&bwd_dyn).unwrap(),
             PlanOutcome::Accepted(_)
         ));
     }

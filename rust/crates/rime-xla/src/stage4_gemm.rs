@@ -11,12 +11,12 @@ use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::gemm::{
     GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
     GemmPlanRequest, GemmScaleMode, GroupedCall, GroupedGemmSpec, LinearCeSpec, PlannedGemmKernel,
-    SplitKGemvSpec, SplitPair, Stage4GemmSpec, emit_grouped_gmm_ptx_called, emit_grouped_tgmm_ptx_called,
-    emit_linear_ce_fwd_ptx_with_facts, emit_linear_ce_merge_ptx_with_facts,
+    SplitKGemvSpec, SplitPair, Stage4GemmSpec, emit_grouped_gmm_ptx_called, emit_grouped_tgmm_pair,
+    emit_grouped_tgmm_ptx_called, emit_linear_ce_fwd_ptx_with_facts, emit_linear_ce_merge_ptx_with_facts,
     emit_splitk_gemv_merge_ptx_with_facts, emit_splitk_gemv_ptx_hooked, emit_stage4_gemm_pair,
-    emit_stage4_gemm_ptx_hooked, plan_grouped_gmm_called, plan_grouped_tgmm_called, plan_linear_ce_fwd_with_facts,
-    plan_linear_ce_merge_with_facts, plan_splitk_gemv_hooked, plan_splitk_gemv_merge_with_facts,
-    plan_stage4_gemm_hooked, plan_stage4_gemm_pair, validate_gemm_round_pre_act,
+    emit_stage4_gemm_ptx_hooked, plan_grouped_gmm_called, plan_grouped_tgmm_called, plan_grouped_tgmm_pair,
+    plan_linear_ce_fwd_with_facts, plan_linear_ce_merge_with_facts, plan_splitk_gemv_hooked,
+    plan_splitk_gemv_merge_with_facts, plan_stage4_gemm_hooked, plan_stage4_gemm_pair, validate_gemm_round_pre_act,
 };
 use rime_ptx::codegen::gemm::{Hooks, Packing, Plane, Read, Stored};
 use rime_ptx::codegen::hooks::{Dtype as HookDtype, Program};
@@ -718,10 +718,14 @@ impl Stage4GemmPlan {
         res.map_err(emit_reason)
     }
 
-    /// A dense product's split pair (`plan_stage4_gemm_pair`): none for another kind, or a product planned whole.
+    /// A dense or hooked TGMM split pair (`plan_stage4_gemm_pair` / `plan_grouped_tgmm_pair`): none for another kind,
+    /// or a product planned whole.
     fn plan_pair(&self) -> Result<Option<SplitPair<PlannedGemmKernel>>, EmitError<String>> {
         match self.to_spec_and_facts()? {
             (Stage4GemmKernelSpec::Dense(s, hooks), facts) => plan_stage4_gemm_pair(s, facts, hooks).map_err(emit_reason),
+            (Stage4GemmKernelSpec::GroupedTgmm(s, hooks), facts) => {
+                plan_grouped_tgmm_pair(s, facts, hooks).map_err(emit_reason)
+            }
             _ => Ok(None),
         }
     }
@@ -730,6 +734,9 @@ impl Stage4GemmPlan {
     fn emit_pair(&self) -> Result<Option<SplitPair<GeneratedKernel>>, EmitError<String>> {
         match self.to_spec_and_facts()? {
             (Stage4GemmKernelSpec::Dense(s, hooks), facts) => emit_stage4_gemm_pair(s, facts, hooks).map_err(emit_reason),
+            (Stage4GemmKernelSpec::GroupedTgmm(s, hooks), facts) => {
+                emit_grouped_tgmm_pair(s, facts, hooks).map_err(emit_reason)
+            }
             _ => Ok(None),
         }
     }
@@ -2157,7 +2164,7 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
     };
     if let Some(pair) = pair {
-        let output_aliases = match aliases_of(req, &pair.finish.formal_abi, plan.composite_name()) {
+        let output_aliases = match aliases_of(req, &pair.finish.formal_abi, Some(&pair.finish_operands), plan.composite_name()) {
             Ok(aliases) => aliases,
             Err(declined) => return Ok(PlanResult::declined(declined)),
         };
@@ -2175,7 +2182,7 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
                 zeroed_scratch_regions: &launch.zeroed,
             })
             .collect();
-        return finalize_stage4_plan_launches(
+        let finalized = finalize_stage4_plan_launches(
             req,
             target_sm,
             output_aliases,
@@ -2185,14 +2192,15 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
             b"rime.xla.plan.stage4_gemm.v1",
             plan.composite_name(),
             results_optional,
-        );
+        )?;
+        return Ok(PlanResult { splits: pair.sums.launch_plan.map(|launch| launch.splits), ..finalized });
     }
     let planned = match plan.plan_kernel() {
         Ok(p) => p,
         Err(EmitError::Plan(reason)) => return rejected(reason),
         Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
     };
-    let output_aliases = match aliases_of(req, &planned.formal_abi, plan.composite_name()) {
+    let output_aliases = match aliases_of(req, &planned.formal_abi, None, plan.composite_name()) {
         Ok(aliases) => aliases,
         Err(declined) => return Ok(PlanResult::declined(declined)),
     };
@@ -2219,10 +2227,17 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
 /// The aliases of a product's results to its operands that `abi` states, the ABI of the launch writing its results,
 /// whose arguments are the product's first operands: each it requires, and the accumulator's where the call updates
 /// it in place. Why the call is declined where it asks for an accumulator the launch has none of.
-fn aliases_of(req: &RegionPlanRequest, abi: &FormalKernelAbi, name: &str) -> Result<Vec<OutputAlias>, String> {
+fn aliases_of(
+    req: &RegionPlanRequest,
+    abi: &FormalKernelAbi,
+    operand_map: Option<&[u32]>,
+    name: &str,
+) -> Result<Vec<OutputAlias>, String> {
     let alias = |rule: &AliasRule| OutputAlias {
         result_index: u32::from(rule.ret_index),
-        operand_index: u32::from(rule.arg_index),
+        operand_index: operand_map
+            .and_then(|map| map.get(usize::from(rule.arg_index)).copied())
+            .unwrap_or_else(|| u32::from(rule.arg_index)),
     };
     let mut aliases: Vec<OutputAlias> = abi.allowed_aliases.iter().filter(|rule| rule.required).map(alias).collect();
     if req.has_inplace_accumulator && !aliases.iter().any(|a| a.result_index == 0) {
@@ -3966,5 +3981,109 @@ mod tests {
             vec![("prologue_b".into(), AttrValue::Str(e8_prog))],
             false,
         );
+    }
+
+    #[test]
+    fn hooked_tgmm_honors_requested_splits_via_split_finish_pair() {
+        let h100 = target(9, 0, true, 232_448, 132, 6);
+        let b300 = target(10, 3, true, 228 * 1024, 160, 8);
+
+        // Simple 1-lane epilogue hook scaling each element by 0.5 into bf16.
+        let mut hb = rime_ptx::codegen::hooks::Builder::new(1);
+        let lane0 = hb.lane(0).unwrap();
+        let half = hb.constant(0.5).unwrap();
+        let scaled = hb.binary(rime_ptx::codegen::hooks::Binary::Mul, lane0, half).unwrap();
+        hb.output(scaled, HookDtype::Bf16).unwrap();
+        let hook_prog = hb.finish().unwrap();
+        let hook_text = hook_prog.canonical();
+
+        // 1. Single-launch `plan_grouped_tgmm_called` MUST explicitly reject `requested_splits > 1`
+        //    with a hook rather than silently overriding `requested_splits` to 1.
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let tgmm_spec = GroupedGemmSpec {
+            target_sm: TargetSm::Sm90a,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedTgmm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::Bf16,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m: 4096,
+                n: 256,
+                k: 256,
+                groups: 4,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: true,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 0,
+                requested_tile_n: 0,
+                requested_tile_k: 0,
+                requested_stages: 0,
+                requested_splits: 4,
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let hooks = Hooks { epilogue: Some(&hook_prog), a: None, b: None };
+        assert!(
+            plan_grouped_tgmm_called(tgmm_spec, facts, hooks).is_err(),
+            "single-launch hooked TGMM must reject explicit requested_splits=4"
+        );
+        let pair = emit_grouped_tgmm_pair(tgmm_spec, facts, hooks)
+            .unwrap()
+            .expect("hooked TGMM with requested_splits=4 must emit split pair");
+        assert_eq!(pair.scratch_bytes, 4 * 256 * 256 * 4);
+        assert_eq!(pair.sums.formal_abi.scratch_specs.len(), 1);
+        assert_eq!(pair.finish.formal_abi.scratch_specs.len(), 1);
+
+        // 2. End-to-end Stage 4 XLA plan + compile on H100 and B300 produces a 2-launch split pair
+        //    with `splits == 4` and a zeroed FP32 scratch buffer.
+        for dev in [h100, b300] {
+            let req = RegionPlanRequest {
+                composite_name: COMPOSITE_GROUPED_TGMM.to_string(),
+                composite_version: 1,
+                target: dev,
+                operands: vec![
+                    tensor(Dtype::Bf16, &[4096, 256], false),
+                    tensor(Dtype::Bf16, &[4096, 256], false),
+                    tensor(Dtype::S32, &[5], false),
+                ],
+                results: vec![tensor(Dtype::Bf16, &[4, 256, 256], false)],
+                attrs: vec![
+                    ("hook".into(), AttrValue::Str(hook_text.clone())),
+                    ("requested_splits".into(), AttrValue::I64(4)),
+                ],
+                has_inplace_accumulator: false,
+            };
+            let direct = plan_stage4_gemm_composite_detailed(&req, false).unwrap();
+            assert_eq!(direct.splits, Some(4), "plan must report requested split count 4");
+            let PlanOutcome::Accepted(plan_res) = plan_region(&req).unwrap() else {
+                panic!("expected hooked TGMM with requested_splits=4 accepted on {dev:?}: {:?}", direct.outcome);
+            };
+            assert_eq!(plan_res.scratch_buffers.len(), 1);
+            assert_eq!(plan_res.scratch_buffers[0].size_bytes, 4 * 256 * 256 * 4);
+            let comp = compile_kernel(&CompileKernelRequest {
+                backend_config: plan_res.backend_config,
+                target: dev,
+                operands: vec![
+                    tensor(Dtype::Bf16, &[4096, 256], true),
+                    tensor(Dtype::Bf16, &[4096, 256], true),
+                    tensor(Dtype::S32, &[5], true),
+                ],
+                results: vec![tensor(Dtype::Bf16, &[4, 256, 256], true)],
+                output_aliases: Vec::new(),
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("hooked TGMM split pair must compile");
+            assert_eq!(comp.launches.len(), 2, "must emit sums + finish launches");
+        }
     }
 }

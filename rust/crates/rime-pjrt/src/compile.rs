@@ -21,7 +21,7 @@ use crate::Error;
 use crate::ahead;
 use crate::composed::for_kernels;
 use crate::eval::literal;
-use crate::exchange::Exchange;
+use crate::exchange::{Exchange, Kind};
 use crate::fingerprint::fingerprint;
 pub use crate::frames::Constant;
 use crate::frames::{Doing, Frame, Turns, Work, frames};
@@ -41,10 +41,36 @@ pub struct Target {
     pub device: Option<DeviceTarget>,
     /// Devices that programs can run on.
     pub devices: Vec<i64>,
+    /// Directed physical device pairs that can address one another.
+    /// Absent links use the transport's registered buffers.
+    pub peers: BTreeSet<(i64, i64)>,
     /// Bytes of memory that a program can have on each, with its arguments and results. `None` where nobody has to care.
     pub memory: Option<u64>,
     /// What its compiles found of Rime's kernels, which the next compile for it takes again; not what it is.
     pub kernels: Kernels,
+}
+
+impl Target {
+    /// All ranks of a group must be able to write each other's devices.
+    /// Singleton groups only move their own data.
+    fn direct(&self, devices: &[i64], what: &Exchange) -> bool {
+        self.device.is_some() && matches!(what.kind, Kind::AllGather { .. } | Kind::AllToAll { .. })
+            && what.groups.iter().all(|group| group.iter().all(|&src| group.iter().all(|&dst| {
+                src == dst || devices.get(src as usize).zip(devices.get(dst as usize))
+                    .is_some_and(|(&a, &b)| self.peers.contains(&(a, b)))
+            })))
+    }
+
+    /// Loading the same code onto a different topology can change which
+    /// tensors need registered storage. Replan when a used route changes.
+    pub(crate) fn same_routes(&self, steps: &[Step], devices: &[i64]) -> bool {
+        steps.iter().all(|step| match &step.action {
+            Action::Peer(what, _) => self.direct(devices, what),
+            Action::Exchange(what, _) => !self.direct(devices, what),
+            Action::Loop { steps, .. } => self.same_routes(steps, devices),
+            _ => true,
+        })
+    }
 }
 
 /// A program ready to run.
@@ -130,6 +156,9 @@ pub enum Action {
     /// the one it writes. Beside it, the shape of each tensor it reads as the program has it: a tensor may be in the
     /// memory of another, of which it has the bytes and not the type or the dimensions.
     Exchange(Exchange, Vec<Shape>),
+    /// A gather or transpose directly from the current binding into a
+    /// disjoint slice of each peer's receiving workspace.
+    Peer(Exchange, Vec<Shape>),
     /// Steps taken in order, again and again. It reads and writes what they do, but for tensors of its `own`, which hold
     /// nothing from one turn to the next.
     Loop { until: Until, own: Vec<usize>, steps: Vec<Step> },
@@ -207,6 +236,8 @@ fn each_way(
     take: &mut dyn FnMut(Compiled) -> Option<Compiled>,
 ) -> Result<Option<Compiled>, Error> {
     let fingerprint = to_hex(&fingerprint(program, options, target));
+    let ordered = (!options.devices.is_empty()).then(|| Target { devices: options.devices.clone(), ..target.clone() });
+    let target = ordered.as_ref().unwrap_or(target);
     for hoist in [true, false] {
         let local = partition(program, options, target.device.as_ref(), hoist)?;
         let hoists = local.hoists;
@@ -298,6 +329,7 @@ pub(crate) fn finish(
 struct Placer<'p> {
     program: &'p Program,
     device: Option<&'p DeviceTarget>,
+    target: &'p Target,
     views: Views,
     tensors: Vec<Tensor>,
     memory: Vec<Memory>,
@@ -373,9 +405,6 @@ impl Placer<'_> {
         let shape = self.program.values[value].clone();
         let tensor = self.add(&shape, None, Memory::Elsewhere, self.tensors[of].space);
         self.tensors[tensor].within = Some((of, from));
-        if self.is_given(of) {
-            self.given.insert(tensor);
-        }
         tensor
     }
 
@@ -383,9 +412,9 @@ impl Placer<'_> {
         values.iter().map(|value| self.tensor(*value)).collect()
     }
 
-    /// Whether the caller gives `tensor`, each time another. No exchange can use one: NCCL is told where tensors are once.
+    /// Whether the caller gives this storage, including the base of a view.
     fn is_given(&self, tensor: usize) -> bool {
-        self.given.contains(&tensor)
+        self.given.contains(&Tensor::root(&self.tensors, tensor))
     }
 
     /// Has `value` computed in `tensor`, where `old` is until then, if that is right: `frame` computes it, and by then
@@ -562,13 +591,51 @@ impl Placer<'_> {
         }
     }
 
+    /// A private intermediate with a single consumer can die at the
+    /// consumer's stores without introducing an order between readers.
+    /// Count every read of a view and every value that escapes the frame.
+    fn single_use(&self, frame: &Frame) -> HashSet<Value> {
+        let mut uses = HashMap::new();
+        for work in &frame.work {
+            for &value in &work.writes {
+                uses.insert(value, 0usize);
+            }
+        }
+        for &value in frame.work.iter().flat_map(|work| &work.reads).chain(&frame.results) {
+            if let Some(count) = uses.get_mut(&self.views.viewed(value).0) {
+                *count += 1;
+            }
+        }
+        uses.into_iter().filter_map(|(value, count)| (count == 1).then_some(value)).collect()
+    }
+
+    /// Use the same per-element alias proof as a donated result. Only a
+    /// whole intermediate still awaiting placement can take the new slot.
+    fn reuse(&self, work: &mut Work, result: Value, single: &HashSet<Value>) {
+        if !matches!(work.doing, Doing::Loops(_) | Doing::Phases(_)) {
+            return;
+        }
+        let bytes = self.program.values[result].bytes();
+        for index in 0..work.reads.len() {
+            let old = self.views.is(work.reads[index]);
+            if single.contains(&old) && !self.of.contains_key(&old)
+                && self.program.values[old].bytes() == bytes && self.space(old) == self.space(result)
+                && self.updates(work, result, old)
+            {
+                return;
+            }
+        }
+    }
+
     /// The steps that `frame` is once those of its results that can be computed in `goals` are settled there.
     fn steps(&mut self, mut frame: Frame, goals: &[Goal]) -> Result<Vec<Step>, Error> {
         self.update_parts(&mut frame);
+        let single = self.single_use(&frame);
         let results: Vec<Value> = frame.results.iter().map(|value| self.views.is(*value)).collect();
         for nth in (0..frame.work.len()).rev() {
             for value in frame.work[nth].writes.clone() {
                 if !self.of.contains_key(&value) {
+                    self.reuse(&mut frame.work[nth], value, &single);
                     let tensor = self.fresh(value);
                     self.settle(&mut frame, value, Goal { tensor, old: None });
                 }
@@ -631,16 +698,22 @@ impl Placer<'_> {
             Doing::Sort(sort) => Action::Launch(self.kernel(Plain::Sort(*sort))?),
             Doing::Exchange(what) | Doing::Agreed { what, .. } => {
                 let shapes = reads.iter().map(|value| self.program.values[*value].clone()).collect();
-                // It takes no tensor twice, and none that the caller gives.
-                for nth in 0..from.len() {
-                    if self.is_given(from[nth]) || from[..nth].contains(&from[nth]) {
-                        let shape = self.tensors[from[nth]].shape.clone();
-                        let own = self.workspace(&shape);
-                        steps.push(Step { action: Action::Copy, reads: vec![from[nth]], writes: vec![own] });
-                        from[nth] = own;
+                if self.target.direct(&self.target.devices, &what) {
+                    Action::Peer(what, shapes)
+                } else {
+                    if what.kind != Kind::RaggedAllToAll {
+                        // NCCL captures addresses, including those of views.
+                        for nth in 0..from.len() {
+                            if self.is_given(from[nth]) || from[..nth].contains(&from[nth]) {
+                                let shape = self.tensors[from[nth]].shape.clone();
+                                let own = self.workspace(&shape);
+                                steps.push(Step { action: Action::Copy, reads: vec![from[nth]], writes: vec![own] });
+                                from[nth] = own;
+                            }
+                        }
                     }
+                    Action::Exchange(what, shapes)
                 }
-                Action::Exchange(what, shapes)
             }
             Doing::Loop { turns, body } => {
                 return self.turns(turns, body, &to, steps);
@@ -895,6 +968,7 @@ fn place(
     let mut placer = Placer {
         program: &program,
         device: target.device.as_ref(),
+        target,
         views,
         tensors: Vec::new(),
         memory: Vec::new(),
@@ -983,10 +1057,10 @@ fn place(
 mod tests {
     use rime_graph::{Access, AccessKind, Memory, Program};
 
-    /// Scratch that an exchange's buffers would share memory with, held before them and after, is priced beside them
-    /// where they are in memory of their own: as large as one of it, beside theirs, as large as both.
+    /// Scratch live on either side of a registered exchange can occupy
+    /// the registered ranges when their lifetimes permit it.
     #[test]
-    fn the_buffers_of_an_exchange_are_priced_apart_from_scratch_they_would_share() {
+    fn the_buffers_of_an_exchange_lend_their_free_intervals_to_scratch() {
         let kib = Memory::Workspace { bytes: 1024, least: 1024 };
         let write = |tensor| Access { tensor, kind: AccessKind::Write { reads: false, all: true } };
         let read = |tensor| Access { tensor, kind: AccessKind::Read };
@@ -1003,9 +1077,44 @@ mod tests {
         assert_eq!(plan.bytes, 2048);
         let separate = [false, true, true, false];
         let memory = |id: usize| (graph.tensors[id], separate[id]);
-        let (_, local, exchanged) = rime_graph::placement::Placement::split(graph.ops, memory, []);
-        let packed = rime_graph::placement::Placement::make(&local, &exchanged).unwrap();
-        packed.check(&local, &exchanged).unwrap();
-        assert_eq!(packed.bytes().unwrap(), 3072);
+        let (_, mut local, mut exchanged) = rime_graph::placement::Placement::split(graph.ops, memory, []);
+        let (packed, _) = rime_graph::placement::Placement::make(&local, &exchanged, &[]).unwrap();
+        let mut invalid = packed.clone();
+        invalid.borrowed.push(1);
+        assert!(invalid.check(&mut local.clone(), &mut exchanged.clone()).is_err());
+        packed.check(&mut local, &mut exchanged).unwrap();
+        assert_eq!(packed.bytes().unwrap(), plan.bound.bytes);
+        assert_eq!(packed.local.waits, plan.waits);
+    }
+
+    #[test]
+    fn a_smaller_turn_preserves_the_original_parent_packing() {
+        use rime_graph::placement::{Placement, read, write};
+        let slot = |n| {
+            let bytes = n * rime_graph::ALIGN;
+            Memory::Workspace { bytes, least: bytes }
+        };
+        let child = vec![vec![write(0), write(1)], vec![read(0), write(2)]];
+        let memory = |id| (slot(if id == 0 { 4 } else { 2 }), id == 2);
+        let (_, mut local, mut net) = Placement::split(child, memory, []);
+        let (turn, before) = Placement::make(&local, &net, &[]).unwrap();
+        turn.check(&mut local, &mut net).unwrap();
+        assert!(turn.local.bytes < before);
+        // Three five-block buffers. The first and the turn may overlap.
+        // The second waits for both, and the last waits only for the first.
+        // The turn used to be largest, so shrinking it changes the order.
+        let ops = vec![
+            vec![write(0), write(3)],
+            vec![write(4)],
+            vec![read(3), read(4), write(1)],
+            vec![read(3), write(2)],
+        ];
+        let memory = |id| (if id < 3 { slot(5) } else { Memory::Elsewhere }, false);
+        let (_, mut local, mut net) = Placement::split(ops, memory, [(1, &turn.local, &turn.exchanged)]);
+        let (parent, _) = Placement::make(&local, &net, &[before]).unwrap();
+        parent.check(&mut local, &mut net).unwrap();
+        // The turn and the second buffer can share the first six blocks.
+        // The first and last buffers can share the other five.
+        assert!(parent.local.bytes <= 11 * rime_graph::ALIGN);
     }
 }

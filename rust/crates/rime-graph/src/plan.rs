@@ -244,7 +244,16 @@ fn pack(
     mut tensors: Vec<(usize, u64)>,
     after: &[Vec<u64>],
 ) -> Result<(Vec<u64>, u64), PlanError> {
-    let mut together: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let together = simultaneous(count, &tensors, after);
+    // Neither order is always better: the largest first, or as they come into use.
+    let in_order = place(count, &tensors, &together)?;
+    tensors.sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
+    let largest_first = place(count, &tensors, &together)?;
+    Ok(if in_order.1 < largest_first.1 { in_order } else { largest_first })
+}
+
+fn simultaneous(count: usize, tensors: &[(usize, u64)], after: &[Vec<u64>]) -> Vec<Vec<usize>> {
+    let mut together = vec![Vec::new(); count];
     for (i, &(a, _)) in tensors.iter().enumerate() {
         // A later birth cannot precede an earlier one. Only enumerate
         // simultaneous lifetimes, not every ordered pair in a long scan.
@@ -256,15 +265,7 @@ fn pack(
             next = j + 1;
         }
     }
-    // Neither order is always better: the largest first, or as they come into use.
-    let in_order = place(count, &tensors, &together)?;
-    tensors.sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
-    let largest_first = place(count, &tensors, &together)?;
-    Ok(if in_order.1 < largest_first.1 {
-        in_order
-    } else {
-        largest_first
-    })
+    together
 }
 
 /// Places `tensors` one after another, each in the tightest gap left between those already placed that
@@ -278,26 +279,70 @@ fn place(
     let mut sizes: Vec<Option<u64>> = vec![None; count];
     let mut total = 0u64;
     for &(tensor, bytes) in tensors {
-        let mut taken: Vec<(u64, u64)> = together[tensor]
-            .iter()
-            .filter_map(|&other| sizes[other].map(|size| (offsets[other], offsets[other] + size)))
-            .collect();
-        taken.sort_unstable();
-        let mut free = 0u64;
-        let mut best: Option<(u64, u64)> = None;
-        for (start, end) in taken {
-            if start > free
-                && start - free >= bytes
-                && best.is_none_or(|(gap, _)| start - free < gap)
-            {
-                best = Some((start - free, free));
-            }
-            free = free.max(end);
-        }
-        let offset = best.map_or(free, |(_, offset)| offset);
+        let offset = gap(bytes, &together[tensor], &sizes, &offsets);
         total = total.max(offset.checked_add(bytes).ok_or(PlanError::TooLarge)?);
         offsets[tensor] = offset;
         sizes[tensor] = Some(bytes);
     }
     Ok((offsets, total))
+}
+
+fn gap(bytes: u64, together: &[usize], sizes: &[Option<u64>], offsets: &[u64]) -> u64 {
+    let mut taken: Vec<_> = together.iter()
+        .filter_map(|&other| sizes[other].map(|size| (offsets[other], offsets[other] + size)))
+        .collect();
+    taken.sort_unstable();
+    let mut free = 0;
+    let mut best = None;
+    for (start, end) in taken {
+        if start > free && start - free >= bytes && best.is_none_or(|(gap, _)| start - free < gap) {
+            best = Some((start - free, free));
+        }
+        free = free.max(end);
+    }
+    best.map_or(free, |(_, offset)| offset)
+}
+
+/// Registered NCCL storage has fixed offsets. Ordinary tensors whose
+/// lifetimes miss those intervals can use the holes at no additional
+/// registration cost. A child arena reserves a region on both sides
+/// and its local half must keep its own base.
+pub(super) fn lend(local: &Program, network: &Program, fixed: &mut Plan) -> Result<Vec<usize>, PlanError> {
+    if fixed.bytes == 0 { return Ok(Vec::new()); }
+    let mut sizes = vec![None; local.tensors.len()];
+    let users = users(local)?;
+    let mut tensors = Vec::new();
+    let mut movable = Vec::new();
+    for (id, (&ordinary, &registered)) in local.tensors.iter().zip(&network.tensors).enumerate() {
+        if users[id].is_empty() { continue; }
+        let size = match (ordinary, registered) {
+            (_, Memory::Workspace { bytes, .. }) if bytes > 0 => {
+                let size = aligned(bytes).ok_or(PlanError::TooLarge)?;
+                sizes[id] = Some(size);
+                size
+            }
+            (Memory::Workspace { bytes, .. }, Memory::Elsewhere) if bytes > 0 && bytes <= fixed.bytes => {
+                let size = aligned(bytes).ok_or(PlanError::TooLarge)?;
+                movable.push((id, size));
+                size
+            }
+            _ => continue,
+        };
+        tensors.push((id, size));
+    }
+    if movable.is_empty() { return Ok(Vec::new()); }
+    tensors.sort_by_key(|&(id, _)| users[id][0]);
+    let after = lifetimes(&fixed.waits, &users, &tensors);
+    let together = simultaneous(sizes.len(), &tensors, &after);
+    movable.sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
+    let mut moved = Vec::new();
+    for (id, bytes) in movable {
+        let at = gap(bytes, &together[id], &sizes, &fixed.offsets);
+        if at <= fixed.bytes - bytes {
+            fixed.offsets[id] = at;
+            sizes[id] = Some(bytes);
+            moved.push(id);
+        }
+    }
+    Ok(moved)
 }

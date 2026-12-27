@@ -468,6 +468,7 @@ fn codegen_emit_attention_ptx<'py>(
         },
         split_grads: false,
         separate_dq: false,
+        batch_on_x: false,
     };
     // A forward's query prologue (its norm and rotation of the queries); a backward's pullback of the rotations.
     let rotation = match rope {
@@ -1229,31 +1230,53 @@ fn codegen_plan_row_launch<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let sm = parse_target_sm(target_sm)?;
     let dt = parse_io_dtype(io_dtype)?;
-    let mut facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let declined = |reason: String| -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("admitted", false)?;
+        d.set_item("reason", reason)?;
+        d.set_item("threads_per_block", 0u32)?;
+        d.set_item("warps_per_block", 0u32)?;
+        d.set_item("vec_elems", 0u32)?;
+        d.set_item("reduce_scratch_bytes", 0u32)?;
+        d.set_item("stage_smem_bytes", 0u32)?;
+        d.set_item("total_smem_bytes", 0u32)?;
+        d.set_item("min_cta_per_sm", 0u32)?;
+        d.set_item("cache_tier", py.None())?;
+        d.set_item("persistent_ctas", py.None())?;
+        Ok(d)
+    };
+    let mut facts = match NvidiaTargetFacts::for_sm(sm) {
+        Ok(facts) => facts,
+        Err(e) => return declined(format!("target {target_sm} unavailable: {e:?}")),
+    };
     if sm_count > 0 {
         facts.multiprocessors = sm_count;
     }
     if smem_per_block_optin > 0 {
         facts.max_smem_bytes = smem_per_block_optin;
     }
-    let plan = derive_row_launch_plan(
+    let plan = match derive_row_launch_plan(
         dt,
         width_hint,
         staged_rows_count,
         gated,
         threads_per_block,
         facts,
-    )
-    .map_err(|e| val_err(format!("row plan rejected: {e:?}")))?;
+    ) {
+        Ok(plan) => plan,
+        Err(e) => return declined(format!("row plan rejected: {e:?}")),
+    };
     let persistent_ctas = if rows > 0 {
-        Some(
-            derive_persistent_ctas(rows, plan.warps_per_block, weight_period, facts)
-                .map_err(|e| val_err(format!("persistent CTA sizing rejected: {e:?}")))?,
-        )
+        match derive_persistent_ctas(rows, plan.warps_per_block, weight_period, facts) {
+            Ok(ctas) => Some(ctas),
+            Err(e) => return declined(format!("persistent CTA sizing rejected: {e:?}")),
+        }
     } else {
         None
     };
     let d = PyDict::new(py);
+    d.set_item("admitted", true)?;
+    d.set_item("reason", py.None())?;
     d.set_item("threads_per_block", plan.threads_per_block)?;
     d.set_item("warps_per_block", plan.warps_per_block)?;
     d.set_item("vec_elems", plan.vec_elems)?;

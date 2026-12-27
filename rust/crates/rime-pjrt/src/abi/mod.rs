@@ -38,6 +38,9 @@ use crate::{Code, Element, Error};
 
 /// What a plugin has to say about itself: how to make its backend.
 pub trait Plugin {
+    /// Whether the backend can order buffer readiness on external streams.
+    const STREAMS: bool = false;
+
     /// Opens the backend, with the options its caller gave.
     fn open(options: &[(String, Value)]) -> Result<Box<dyn Backend>, Error>;
 }
@@ -1563,6 +1566,16 @@ functions! {
         (*args).is_on_cpu = false;
     }
 
+    fn get_stream(args: PJRT_Get_Stream_For_External_Ready_Events_Args) {
+        let device: &DeviceHandle = behind((*args).device)?;
+        (*args).stream = device.client.backend().external_stream(device.id)?;
+    }
+
+    fn wait_stream(args: PJRT_Wait_Until_Buffer_Ready_On_Stream_Args) {
+        let handle: &BufferHandle = behind((*args).buffer)?;
+        handle.buffer.ready().wait_on(crate::client::ExternalStream(&(*args).stream))?;
+    }
+
     fn buffer_ready(args: PJRT_Buffer_ReadyEvent_Args) {
         (*args).event = give_event(behind::<_, BufferHandle>((*args).buffer)?.buffer.ready());
     }
@@ -1806,11 +1819,21 @@ static LAYOUTS: Constant<PJRT_Layouts_Extension> = Constant(PJRT_Layouts_Extensi
     PJRT_Layouts_PJRT_Executable_GetParameterLayouts: Some(layouts_of_parameters),
 });
 
+static STREAMS: Constant<PJRT_Stream_Extension> = Constant(PJRT_Stream_Extension {
+    base: PJRT_Extension_Base {
+        struct_size: size_of::<PJRT_Stream_Extension>(),
+        type_: PJRT_Extension_Type_Stream,
+        next: (&raw const LAYOUTS).cast_mut().cast(),
+    },
+    get_stream: Some(get_stream),
+    wait_stream: Some(wait_stream),
+});
+
 /// The PJRT API for the backend that `P` opens.
 pub const fn api<P: Plugin>() -> Api {
     Api(PJRT_Api {
         struct_size: size_of::<PJRT_Api>(),
-        extension_start: (&raw const LAYOUTS).cast_mut().cast(),
+        extension_start: if P::STREAMS { (&raw const STREAMS).cast_mut().cast() } else { (&raw const LAYOUTS).cast_mut().cast() },
         pjrt_api_version: PJRT_Api_Version {
             struct_size: size_of::<PJRT_Api_Version>(),
             extension_start: null_mut(),
