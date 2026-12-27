@@ -77,17 +77,22 @@ fn single_unclaimed_composite<'a>(
     (name == expected_name).then_some((uid, attrs.as_slice()))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn make_replacement(
-    anchor: NodeId, replaced_nodes: Vec<NodeId>, composite_name: &str,
-    attrs: Vec<(String, AttrVal)>, operands: Vec<SlotShape>, results: Vec<SlotShape>,
-    estimated_saved_seconds: f64,
-) -> Replacement {
-    Replacement {
-        anchor, replaced_nodes, composite_name: composite_name.to_owned(),
-        attrs, operands, results, estimated_saved_seconds,
-        model_flops: 0.0, hardware_flops: 0.0,
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkDir {
+    Forward,
+    Backward,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BqUpstream {
+    Swiglu,
+    Prologue,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecurrenceCastTarget {
+    StagedStep,
+    ChunkO,
 }
 
 /// Runs GEMM/Dot boundary fusions that should claim `Op::Dot` / `rime.gemm` / `rime.grouped_gmm`
@@ -133,10 +138,10 @@ pub fn fuse_composite_boundaries(
             }
             "rime.recurrence_step_staged" => {
                 try_fuse_recurrence_step_staged_gated_norm(graph, index, target, claimed, node.id, attrs)
-                    .or_else(|| try_fuse_recurrence_trailing_cast(graph, index, target, claimed, node.id, attrs, true))
+                    .or_else(|| try_fuse_recurrence_trailing_cast(graph, index, target, claimed, node.id, attrs, RecurrenceCastTarget::StagedStep))
             }
             "rime.recurrence_chunk_o" => {
-                try_fuse_recurrence_trailing_cast(graph, index, target, claimed, node.id, attrs, false)
+                try_fuse_recurrence_trailing_cast(graph, index, target, claimed, node.id, attrs, RecurrenceCastTarget::ChunkO)
             }
             "rime.gemm" | "rime.grouped_gmm" => {
                 try_fuse_gemm_weight_transpose(graph, index, target, claimed, node.id, name.as_str(), attrs)
@@ -150,6 +155,21 @@ pub fn fuse_composite_boundaries(
         record_admitted(rep, admit, claimed, &mut out);
     }
     out
+}
+
+/// Parses row-kernel control attrs shared by `rime.swiglu` and `rime.row_norm_fwd`.
+/// Returns `Ok(true)` if consumed, `Ok(false)` if unrecognized, or `Err(())` on wrong value type.
+fn parse_common_row_attr(k: &str, v: &AttrVal, accurate: &mut bool) -> Result<bool, ()> {
+    match k {
+        "accurate" => {
+            let AttrVal::Bool(b) = v else { return Err(()) };
+            *accurate = *b;
+            Ok(true)
+        }
+        "uses_pdl" => matches!(v, AttrVal::Bool(_)).then_some(true).ok_or(()),
+        "threads_per_block" | "row_width_hint" => matches!(v, AttrVal::I64(_)).then_some(true).ok_or(()),
+        _ => Ok(false),
+    }
 }
 
 fn find_attr<'a>(attrs: &'a [(String, AttrVal)], key: &str) -> Option<&'a AttrVal> {
@@ -214,17 +234,11 @@ fn parse_packed_fwd_swiglu_attrs(attrs: &[(String, AttrVal)]) -> Option<bool> {
                 let AttrVal::Bool(b) = v else { return None };
                 backward = *b;
             }
-            "accurate" => {
-                let AttrVal::Bool(b) = v else { return None };
-                accurate = *b;
+            other => {
+                if !parse_common_row_attr(other, v, &mut accurate).ok()? {
+                    return None;
+                }
             }
-            "uses_pdl" => {
-                let AttrVal::Bool(_) = v else { return None };
-            }
-            "threads_per_block" | "row_width_hint" => {
-                let AttrVal::I64(_) = v else { return None };
-            }
-            _ => return None,
         }
     }
     if !layout_packed || backward {
@@ -311,10 +325,11 @@ fn parse_post_gemm_bq_attrs(attrs: &[(String, AttrVal)]) -> Option<PostGemmBqAtt
 }
 
 /// Shared strict allow-list parser for `rime.block_quantize` absorbing either packed `rime.swiglu`
-/// (`for_swiglu = true`: requires MXFP8 + `transpose=false`) or an elementwise prologue
-/// (`for_swiglu = false`: allows any format/transpose, requires `batched=false` and `has_live=false`).
+/// (`BqUpstream::Swiglu`: requires MXFP8 + `transpose=false`) or an elementwise prologue
+/// (`BqUpstream::Prologue`: allows any format/transpose, requires `batched=false` and `has_live=false`).
 /// Both decline `rounded_to` because the fused kernels round pre-op inputs rather than post-op output.
-fn parse_bq_upstream_attrs(attrs: &[(String, AttrVal)], for_swiglu: bool) -> Option<bool> {
+fn parse_bq_upstream_attrs(attrs: &[(String, AttrVal)], upstream: BqUpstream) -> Option<bool> {
+    let for_swiglu = upstream == BqUpstream::Swiglu;
     let mut format_mxfp8 = false;
     let mut accurate = false;
     for (k, v) in attrs {
@@ -378,14 +393,6 @@ fn parse_bq_upstream_attrs(attrs: &[(String, AttrVal)], for_swiglu: bool) -> Opt
     Some(accurate)
 }
 
-fn parse_swiglu_into_bq_attrs(attrs: &[(String, AttrVal)]) -> Option<bool> {
-    parse_bq_upstream_attrs(attrs, true)
-}
-
-fn parse_bq_prologue_attrs(attrs: &[(String, AttrVal)]) -> Option<()> {
-    parse_bq_upstream_attrs(attrs, false).map(|_| ())
-}
-
 /// Strict allow-list parser for `rime.gemm` / `rime.grouped_gmm` eligible to flip `b_layout`
 /// (`schema.rs`: default `"nk"` -> `false`). Declines any B-axis-dependent or unknown attribute.
 fn parse_gemm_transpose_attrs(attrs: &[(String, AttrVal)], grouped: bool) -> Option<bool> {
@@ -443,6 +450,7 @@ struct GatedRmsNormAttrs {
     norm_rounded: bool,
     gate_activation: &'static str,
     eps: f64,
+    accurate: bool,
 }
 
 /// Strict allow-list parser for `rime.row_norm_fwd(kind="rmsnorm", ...)` (`ROW_NORM_ATTRS`).
@@ -456,6 +464,7 @@ fn parse_rmsnorm_fwd_attrs(
     let mut gate_form: Option<(bool, bool)> = None;
     let mut gate_activation: &'static str = "silu";
     let mut eps = 1e-6;
+    let mut accurate = false;
     for (k, v) in attrs {
         match k.as_str() {
             "kind" => {
@@ -517,21 +526,18 @@ fn parse_rmsnorm_fwd_attrs(
                 }
                 eps = *f;
             }
-            "accurate" | "uses_pdl" => {
-                let AttrVal::Bool(_) = v else { return None };
+            other => {
+                if !parse_common_row_attr(other, v, &mut accurate).ok()? {
+                    return None;
+                }
             }
-            "threads_per_block" | "row_width_hint" => {
-                let AttrVal::I64(_) = v else { return None };
-            }
-            // Decline `hook` and any unknown attribute.
-            _ => return None,
         }
     }
     if !kind_ok {
         return None;
     }
     let (gate_first, norm_rounded) = if want_gate { gate_form? } else { (false, false) };
-    Some(GatedRmsNormAttrs { gate_first, norm_rounded, gate_activation, eps })
+    Some(GatedRmsNormAttrs { gate_first, norm_rounded, gate_activation, eps, accurate })
 }
 
 /// Strict allow-list check for `rime.attention` attributes eligible for BSHD layout rewriting
@@ -620,8 +626,9 @@ fn walk_view_chain(
     index: &GraphIndex,
     claimed: &HashSet<NodeId>,
     mut val: ValueId,
-    forward: bool,
+    dir: WalkDir,
 ) -> (ValueId, Vec<NodeId>) {
+    let forward = dir == WalkDir::Forward;
     let mut views = Vec::new();
     let mut seen: HashSet<ValueId> = HashSet::new();
     while seen.insert(val) {
@@ -656,24 +663,6 @@ fn walk_view_chain(
         val = next_val;
     }
     (val, views)
-}
-
-fn single_forward_view_chain(
-    graph: &Graph,
-    index: &GraphIndex,
-    claimed: &HashSet<NodeId>,
-    val: ValueId,
-) -> (ValueId, Vec<NodeId>) {
-    walk_view_chain(graph, index, claimed, val, true)
-}
-
-fn backward_view_chain(
-    graph: &Graph,
-    index: &GraphIndex,
-    claimed: &HashSet<NodeId>,
-    val: ValueId,
-) -> (ValueId, Vec<NodeId>) {
-    walk_view_chain(graph, index, claimed, val, false)
 }
 
 fn match_plain_product(graph: &Graph, node_id: NodeId) -> Option<DenseMatmul> {
@@ -717,7 +706,7 @@ fn match_post_gemm_block_quantize(
     if is_grouped {
         return None;
     }
-    let (fed, views) = single_forward_view_chain(graph, index, claimed, val);
+    let (fed, views) = walk_view_chain(graph, index, claimed, val, WalkDir::Forward);
     let (bq_id, attrs) = single_unclaimed_composite(graph, index, claimed, fed, "rime.block_quantize")?;
     let node = graph.node(bq_id);
     if node.operands.first() != Some(&fed) || node.results.len() != 2 {
@@ -782,7 +771,7 @@ fn try_fuse_gemm_swiglu_and_quant(
     if options.deterministic && mm_adj.grouped.is_none() {
         mm_adj.controls.requested_splits = deterministic_splits(mm_adj.controls.requested_splits)?;
     }
-    let (after_dot, dot_views) = single_forward_view_chain(graph, index, claimed, mm_adj.out_val);
+    let (after_dot, dot_views) = walk_view_chain(graph, index, claimed, mm_adj.out_val, WalkDir::Forward);
     if index.is_graph_output(after_dot) {
         return None;
     }
@@ -932,8 +921,18 @@ fn try_fuse_gemm_swiglu_and_quant(
     attrs.extend(extra_quant_attrs);
 
     let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, saved_launches);
-    let name = if mm_adj.grouped.is_some() { "rime.grouped_gmm" } else { "rime.gemm" };
-    Some(make_replacement(anchor_id, replaced_nodes, name, attrs, operands, results, saved_seconds))
+    let composite_name = if mm_adj.grouped.is_some() { "rime.grouped_gmm" } else { "rime.gemm" }.to_owned();
+    Some(Replacement {
+        anchor: anchor_id,
+        replaced_nodes,
+        composite_name,
+        attrs,
+        operands,
+        results,
+        estimated_saved_seconds: saved_seconds,
+        model_flops: 0.0,
+        hardware_flops: 0.0,
+    })
 }
 
 fn gemm_b_dims(grouped: Option<u32>, b_kn: bool, k: u64, n: u64) -> Vec<u64> {
@@ -1303,7 +1302,13 @@ fn match_sigmoid_val(
     } else {
         return None;
     };
-    let (x, mut nodes) = crate::recognize::match_one_plus_exp(graph, index, claimed, denom, true)?;
+    let (x, mut nodes) = crate::recognize::match_one_plus_exp(
+        graph,
+        index,
+        claimed,
+        denom,
+        crate::recognize::ExpSign::Negated,
+    )?;
     nodes.push(nid);
     Some((x, nodes))
 }
@@ -1318,8 +1323,13 @@ fn match_softplus_val(
     if claimed.contains(&log_id) || !matches!(graph.node(log_id).op, Op::Unary(UnaryOp::Log)) {
         return None;
     }
-    let (x, mut nodes) =
-        crate::recognize::match_one_plus_exp(graph, index, claimed, graph.node(log_id).operands[0], false)?;
+    let (x, mut nodes) = crate::recognize::match_one_plus_exp(
+        graph,
+        index,
+        claimed,
+        graph.node(log_id).operands[0],
+        crate::recognize::ExpSign::Positive,
+    )?;
     nodes.push(log_id);
     Some((x, nodes))
 }
@@ -1611,7 +1621,10 @@ fn try_fuse_attention_boundary(
         return None;
     }
     let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, saved_launches);
-    Some(make_replacement(anchor_id, replaced_nodes, "rime.attention", attrs, operands, results, saved_seconds))
+    Some(Replacement {
+        anchor: anchor_id, replaced_nodes, composite_name: "rime.attention".to_owned(), attrs,
+        operands, results, estimated_saved_seconds: saved_seconds, model_flops: 0.0, hardware_flops: 0.0,
+    })
 }
 
 /// Absorbs BSHD<->BHSD input/output transpose chains on `rime.attention(direction="backward")`
@@ -1748,7 +1761,10 @@ fn try_fuse_attention_backward_bshd(
     set_attr(&mut attrs, "layout", AttrVal::Str("bshd".to_owned()));
     set_attr(&mut attrs, "heads", AttrVal::I64(hq as i64));
     let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, saved_launches);
-    Some(make_replacement(anchor_id, replaced_nodes, "rime.attention", attrs, operands, results, saved_seconds))
+    Some(Replacement {
+        anchor: anchor_id, replaced_nodes, composite_name: "rime.attention".to_owned(), attrs,
+        operands, results, estimated_saved_seconds: saved_seconds, model_flops: 0.0, hardware_flops: 0.0,
+    })
 }
 
 fn absorb_private_bshd_chains<'a>(
@@ -1791,7 +1807,7 @@ fn match_attention_query_norm(
     existing_replaced: &[NodeId],
 ) -> Option<MatchedQueryNorm> {
     let head_dim = *q_dims.last()?;
-    let (norm_y, view_nodes) = backward_view_chain(graph, index, claimed, q_val);
+    let (norm_y, view_nodes) = walk_view_chain(graph, index, claimed, q_val, WalkDir::Backward);
     let (norm_id, _) = index.producer_of(norm_y)?;
     if claimed.contains(&norm_id) || existing_replaced.contains(&norm_id) {
         return None;
@@ -1808,6 +1824,10 @@ fn match_attention_query_norm(
         return None;
     }
     let parsed = parse_rmsnorm_fwd_attrs(attrs, false)?;
+    // `rime.attention(query_norm=true)` always uses `rsqrt.approx.f32`, so decline `accurate=true`.
+    if parsed.accurate {
+        return None;
+    }
     let raw_q = norm.operands[0];
     let weight = norm.operands[1];
     let raw_sh = graph.value_shape(raw_q);
@@ -1879,13 +1899,16 @@ fn try_fuse_recurrence_step_staged_gated_norm(
         return None;
     }
     let dv = out_sh.dims[3];
-    let (fed, views) = single_forward_view_chain(graph, index, claimed, out_val);
+    let (fed, views) = walk_view_chain(graph, index, claimed, out_val, WalkDir::Forward);
     let (norm_id, norm_attrs) = single_unclaimed_composite(graph, index, claimed, fed, "rime.row_norm_fwd")?;
     let norm = graph.node(norm_id);
     if norm.operands.len() != 3 || norm.operands[0] != fed || norm.results.is_empty() {
         return None;
     }
     let parsed_norm = parse_rmsnorm_fwd_attrs(norm_attrs, true)?;
+    if parsed_norm.accurate != attr_bool(orig_attrs, "accurate").unwrap_or(false) {
+        return None;
+    }
     let weight_val = norm.operands[1];
     let gate_val = norm.operands[2];
     let w_sh = graph.value_shape(weight_val);
@@ -1952,8 +1975,8 @@ fn try_fuse_recurrence_step_staged_gated_norm(
 }
 
 /// Absorbs a trailing narrowing `Convert(f32 -> bf16/f16)` on `rime.recurrence_step_staged`
-/// (`is_staged = true`, deriving `out_dtype` from `results[0].dtype`) or `rime.recurrence_chunk_o`
-/// (`is_staged = false`, flipping `wide=false` when matching `io_dtype`).
+/// (deriving `out_dtype` from `results[0].dtype`) or `rime.recurrence_chunk_o` (flipping
+/// `wide=false` when matching `io_dtype`).
 #[allow(clippy::too_many_arguments)]
 fn try_fuse_recurrence_trailing_cast(
     graph: &Graph,
@@ -1962,26 +1985,29 @@ fn try_fuse_recurrence_trailing_cast(
     claimed: &HashSet<NodeId>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
-    is_staged: bool,
+    cast_target: RecurrenceCastTarget,
 ) -> Option<Replacement> {
     let node = graph.node(anchor_id);
     if node.results.is_empty() {
         return None;
     }
-    let expected_narrow = if is_staged {
-        if !attr_bool(orig_attrs, "has_output").unwrap_or(true) {
-            return None;
+    let expected_narrow = match cast_target {
+        RecurrenceCastTarget::StagedStep => {
+            if !attr_bool(orig_attrs, "has_output").unwrap_or(true) {
+                return None;
+            }
+            None
         }
-        None
-    } else {
-        if !attr_bool(orig_attrs, "wide").unwrap_or(false) || node.operands.is_empty() {
-            return None;
+        RecurrenceCastTarget::ChunkO => {
+            if !attr_bool(orig_attrs, "wide").unwrap_or(false) || node.operands.is_empty() {
+                return None;
+            }
+            let io_dt = graph.value_shape(node.operands[0]).dtype;
+            if !matches!(io_dt, Dtype::Bf16 | Dtype::F16) {
+                return None;
+            }
+            Some(io_dt)
         }
-        let io_dt = graph.value_shape(node.operands[0]).dtype;
-        if !matches!(io_dt, Dtype::Bf16 | Dtype::F16) {
-            return None;
-        }
-        Some(io_dt)
     };
     let out_val = node.results[0];
     let out_sh = graph.value_shape(out_val);
@@ -2006,11 +2032,12 @@ fn try_fuse_recurrence_trailing_cast(
     let mut results = bound_slots(graph, &node.results);
     results[0] = SlotShape::bound(cast_out, cast_sh.dtype, cast_sh.dims.clone());
     let mut attrs = orig_attrs.to_vec();
-    let composite_name = if is_staged {
-        "rime.recurrence_step_staged"
-    } else {
-        set_attr(&mut attrs, "wide", AttrVal::Bool(false));
-        "rime.recurrence_chunk_o"
+    let composite_name = match cast_target {
+        RecurrenceCastTarget::StagedStep => "rime.recurrence_step_staged",
+        RecurrenceCastTarget::ChunkO => {
+            set_attr(&mut attrs, "wide", AttrVal::Bool(false));
+            "rime.recurrence_chunk_o"
+        }
     };
     let saved_bytes = out_sh.byte_size().unwrap_or(0).saturating_mul(2);
     let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, 1);
@@ -2106,13 +2133,13 @@ fn try_fuse_swiglu_into_block_quantize(
     bq_id: NodeId,
     bq_attrs: &[(String, AttrVal)],
 ) -> Option<Replacement> {
-    let bq_accurate = parse_swiglu_into_bq_attrs(bq_attrs)?;
+    let bq_accurate = parse_bq_upstream_attrs(bq_attrs, BqUpstream::Swiglu)?;
     let bq_node = graph.node(bq_id);
     if bq_node.operands.is_empty() || bq_node.results.len() != 2 {
         return None;
     }
     let x_in = bq_node.operands[0];
-    let (sw_val, view_nodes) = backward_view_chain(graph, index, claimed, x_in);
+    let (sw_val, view_nodes) = walk_view_chain(graph, index, claimed, x_in, WalkDir::Backward);
     let (sw_id, _) = index.producer_of(sw_val)?;
     if claimed.contains(&sw_id) {
         return None;
@@ -2179,7 +2206,10 @@ fn try_fuse_swiglu_into_block_quantize(
     // otherwise we save both the write and the read + 1 launch.
     let saved_bytes = if sw_escapes { act_bytes } else { act_bytes.saturating_mul(2) };
     let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, 1);
-    Some(make_replacement(bq_id, replaced_nodes, "rime.block_quantize", attrs, operands, results, saved_seconds))
+    Some(Replacement {
+        anchor: bq_id, replaced_nodes, composite_name: "rime.block_quantize".to_owned(), attrs,
+        operands, results, estimated_saved_seconds: saved_seconds, model_flops: 0.0, hardware_flops: 0.0,
+    })
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -2195,7 +2225,7 @@ fn try_fuse_block_quantize_prologue(
     bq_id: NodeId,
     bq_attrs: &[(String, AttrVal)],
 ) -> Option<Replacement> {
-    parse_bq_prologue_attrs(bq_attrs)?;
+    parse_bq_upstream_attrs(bq_attrs, BqUpstream::Prologue)?;
     let bq_node = graph.node(bq_id);
     if bq_node.operands.is_empty() {
         return None;
@@ -2276,7 +2306,10 @@ fn try_fuse_block_quantize_prologue(
     replaced_nodes.push(bq_id);
     let inter_bytes = x_sh.byte_size().unwrap_or(0);
     let saved_seconds = saved_kernel_dram_seconds(target, inter_bytes.saturating_mul(2), 1);
-    Some(make_replacement(bq_id, replaced_nodes, "rime.block_quantize", attrs, operands, results, saved_seconds))
+    Some(Replacement {
+        anchor: bq_id, replaced_nodes, composite_name: "rime.block_quantize".to_owned(), attrs,
+        operands, results, estimated_saved_seconds: saved_seconds, model_flops: 0.0, hardware_flops: 0.0,
+    })
 }
 
 #[cfg(test)]
@@ -2872,25 +2905,73 @@ mod tests {
             assert!(rewrite_graph(&g, b300_facts(), &RewriteOptions::default()).replacements.is_empty());
         }
         {
-            let mut g = Graph::default();
-            let x = g.add_param(0, Shape::new(Dtype::F32, [128, 256]));
-            let three = g.add_node(Op::Constant(ScalarConst::from_f32(3.0)), vec![], vec![Shape::new(Dtype::F32, [])])[0];
-            let tb = g.add_node(Op::Broadcast { dims: vec![] }, vec![three], vec![Shape::new(Dtype::F32, [128, 256])])[0];
-            let scaled = g.add_node(Op::Binary(BinaryOp::Mul), vec![x, tb], vec![Shape::new(Dtype::F32, [128, 256])])[0];
-            let bq = g.add_node(
-                Op::Composite {
-                    name: "rime.block_quantize".into(),
-                    version: 1,
-                    attrs: vec![
-                        ("format".into(), AttrVal::Str("mxfp8".into())),
-                        ("rounded_to".into(), AttrVal::Str("bf16".into())),
+            let build_prologue = |with_rounded_to: bool| {
+                let mut g = Graph::default();
+                let x = g.add_param(0, Shape::new(Dtype::F32, [128, 256]));
+                let three = g.add_node(Op::Constant(ScalarConst::from_f32(3.0)), vec![], vec![Shape::new(Dtype::F32, [])])[0];
+                let tb = g.add_node(Op::Broadcast { dims: vec![] }, vec![three], vec![Shape::new(Dtype::F32, [128, 256])])[0];
+                let scaled = g.add_node(Op::Binary(BinaryOp::Mul), vec![x, tb], vec![Shape::new(Dtype::F32, [128, 256])])[0];
+                let mut attrs = vec![("format".into(), AttrVal::Str("mxfp8".into()))];
+                if with_rounded_to {
+                    attrs.push(("rounded_to".into(), AttrVal::Str("bf16".into())));
+                }
+                let bq = g.add_node(
+                    Op::Composite { name: "rime.block_quantize".into(), version: 1, attrs },
+                    vec![scaled],
+                    vec![Shape::new(Dtype::F8E4M3Fn, [128, 256]), Shape::new(Dtype::F8E8M0Fnu, [128, 8])],
+                );
+                g.outputs = bq;
+                g
+            };
+            // Positive control: identical F32 graph without `rounded_to` fuses the prologue.
+            let fused = rewrite_graph(&build_prologue(false), b300_facts(), &RewriteOptions::default());
+            assert_eq!(fused.replacements.len(), 1);
+            assert!(attr_str(&fused.replacements[0].attrs, "prologue").is_some());
+            // Negative: adding `rounded_to` declines because fused prologue rounds pre-op input.
+            assert!(rewrite_graph(&build_prologue(true), b300_facts(), &RewriteOptions::default()).replacements.is_empty());
+        }
+        // 4. `accurate=true` RMSNorm declines absorption into approximate-rsqrt `query_norm`,
+        //    while the identical `accurate=false` control fuses.
+        {
+            let build_qn = |accurate: bool| {
+                let mut g = Graph::default();
+                let q = g.add_param(0, Shape::new(Dtype::Bf16, [16, 128, 64]));
+                let w = g.add_param(1, Shape::new(Dtype::F32, [64]));
+                let k = g.add_param(2, Shape::new(Dtype::Bf16, [16, 128, 64]));
+                let v = g.add_param(3, Shape::new(Dtype::Bf16, [16, 128, 64]));
+                let qn = g.add_node(
+                    Op::Composite {
+                        name: "rime.row_norm_fwd".into(),
+                        version: 1,
+                        attrs: vec![
+                            ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                            ("has_weight".into(), AttrVal::Bool(true)),
+                            ("accurate".into(), AttrVal::Bool(accurate)),
+                        ],
+                    },
+                    vec![q, w],
+                    vec![Shape::new(Dtype::Bf16, [16, 128, 64])],
+                )[0];
+                let attn = g.add_node(
+                    Op::Composite {
+                        name: "rime.attention".into(),
+                        version: 1,
+                        attrs: vec![("direction".into(), AttrVal::Str("forward".into()))],
+                    },
+                    vec![qn, k, v],
+                    vec![
+                        Shape::new(Dtype::F32, [16, 128, 64]),
+                        Shape::new(Dtype::F32, [16, 128]),
+                        Shape::new(Dtype::F32, [16, 128]),
                     ],
-                },
-                vec![scaled],
-                vec![Shape::new(Dtype::F8E4M3Fn, [128, 256]), Shape::new(Dtype::F8E8M0Fnu, [128, 8])],
-            );
-            g.outputs = bq;
-            assert!(rewrite_graph(&g, b300_facts(), &RewriteOptions::default()).replacements.is_empty());
+                );
+                g.outputs = attn;
+                g
+            };
+            let ok = rewrite_graph(&build_qn(false), b300_facts(), &RewriteOptions::default());
+            assert_eq!(ok.replacements.len(), 1);
+            assert_eq!(attr_bool(&ok.replacements[0].attrs, "query_norm"), Some(true));
+            assert!(rewrite_graph(&build_qn(true), b300_facts(), &RewriteOptions::default()).replacements.is_empty());
         }
     }
 }
