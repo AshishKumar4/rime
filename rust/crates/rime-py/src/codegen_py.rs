@@ -37,7 +37,7 @@ use rime_ptx::codegen::attention::{
 };
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::cost::{
-    cheapest_attention_request_with_admit, gemm_plan_seconds,
+    cheapest_attention_request_with_admit, gemm_plan_seconds_hooked, OperandReadHooks,
 };
 use rime_ptx::codegen::gemm::{
     GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
@@ -2223,6 +2223,8 @@ fn splits_if_allowed(allow_split_k: bool, requested_splits: u32) -> PyResult<u32
     requested_splits=0,
     input_tiled_scales=false,
     round_pre_act=false,
+    sm_count=0,
+    smem_per_block_optin=0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_plan_gemm_launch<'py>(
@@ -2253,6 +2255,8 @@ fn codegen_plan_gemm_launch<'py>(
     requested_splits: u32,
     input_tiled_scales: bool,
     round_pre_act: bool,
+    sm_count: u32,
+    smem_per_block_optin: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let b_kn = match b_layout {
         "nk" => false,
@@ -2264,7 +2268,7 @@ fn codegen_plan_gemm_launch<'py>(
         }
     };
     let sm = parse_target_sm(target_sm)?;
-    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let facts = rime_xla::device_facts(sm, smem_per_block_optin, sm_count).map_err(val_err)?;
     // The parts of a split vector product are summed by a launch of their own.
     let splits = if parse_gemm_kind(kind)?.is_gemv() {
         requested_splits
@@ -2368,7 +2372,7 @@ fn codegen_plan_gemm_launch<'py>(
     let (tma_box_m, tma_box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
     d.set_item("tma_box_m", tma_box_m)?;
     d.set_item("tma_box_n", tma_box_n)?;
-    let seconds = gemm_plan_seconds(&req, &plan, &facts, GemmReads::NONE)
+    let seconds = gemm_plan_seconds_hooked(&req, &plan, &facts, b_kn, OperandReadHooks::NONE)
         .map_err(|err| val_err(format!("gemm launch price: {err:?}")))?;
     d.set_item("seconds", seconds)?;
     Ok(d)
@@ -5272,40 +5276,39 @@ fn codegen_plan_xla_composite<'py>(
         driver_ptx_minor,
     )?;
     let out = PyDict::new(py);
-    match plan_region_with_output_dims(&req) {
-        Ok(res) => match res.outcome {
-            PlanOutcome::Accepted(resp) => {
-                out.set_item("admitted", true)?;
-                out.set_item("reason", py.None())?;
-                out.set_item("plan_digest", to_hex(&resp.plan_digest))?;
-                out.set_item("custom_call_target", resp.custom_call_target)?;
-                out.set_item("operand_layouts", resp.operand_layouts)?;
-                out.set_item("result_layouts", resp.result_layouts)?;
-                let aliases: Vec<(u32, u32)> = resp
-                    .output_aliases
-                    .iter()
-                    .map(|a| (a.result_index, a.operand_index))
-                    .collect();
-                out.set_item("output_aliases", aliases)?;
-                match res.output_dims {
-                    Some(dims) => out.set_item("output_dims", output_dims_to_py(py, &dims)?)?,
-                    None => out.set_item("output_dims", py.None())?,
-                }
-                out.set_item("splits", res.splits)?;
+    let res = plan_region_with_output_dims(&req).map_err(map_xla_plan_error)?;
+    out.set_item("seconds", res.gemm_seconds().map_err(map_xla_plan_error)?)?;
+    match res.outcome {
+        PlanOutcome::Accepted(resp) => {
+            out.set_item("admitted", true)?;
+            out.set_item("reason", py.None())?;
+            out.set_item("plan_digest", to_hex(&resp.plan_digest))?;
+            out.set_item("custom_call_target", resp.custom_call_target)?;
+            out.set_item("operand_layouts", resp.operand_layouts)?;
+            out.set_item("result_layouts", resp.result_layouts)?;
+            let aliases: Vec<(u32, u32)> = resp
+                .output_aliases
+                .iter()
+                .map(|a| (a.result_index, a.operand_index))
+                .collect();
+            out.set_item("output_aliases", aliases)?;
+            match res.output_dims {
+                Some(dims) => out.set_item("output_dims", output_dims_to_py(py, &dims)?)?,
+                None => out.set_item("output_dims", py.None())?,
             }
-            PlanOutcome::Declined(reason) => {
-                out.set_item("admitted", false)?;
-                out.set_item("reason", reason)?;
-                out.set_item("plan_digest", py.None())?;
-                out.set_item("custom_call_target", py.None())?;
-                out.set_item("operand_layouts", Vec::<Vec<u32>>::new())?;
-                out.set_item("result_layouts", Vec::<Vec<u32>>::new())?;
-                out.set_item("output_aliases", Vec::<(u32, u32)>::new())?;
-                out.set_item("output_dims", py.None())?;
-                out.set_item("splits", py.None())?;
-            }
-        },
-        Err(err) => return Err(map_xla_plan_error(err)),
+            out.set_item("splits", res.splits)?;
+        }
+        PlanOutcome::Declined(reason) => {
+            out.set_item("admitted", false)?;
+            out.set_item("reason", reason)?;
+            out.set_item("plan_digest", py.None())?;
+            out.set_item("custom_call_target", py.None())?;
+            out.set_item("operand_layouts", Vec::<Vec<u32>>::new())?;
+            out.set_item("result_layouts", Vec::<Vec<u32>>::new())?;
+            out.set_item("output_aliases", Vec::<(u32, u32)>::new())?;
+            out.set_item("output_dims", py.None())?;
+            out.set_item("splits", py.None())?;
+        }
     }
     Ok(out)
 }

@@ -82,6 +82,8 @@ pub struct PlanResult {
     /// them (`GemmLaunchPlan::splits`): a kernel gradient's of several adds them in FP32 alone, so its caller asks
     /// for FP32 sums and rounds them once after. `None` where no GEMM is planned.
     pub splits: Option<u32>,
+    /// The admitted product tile, or its sums' tile for a split pair.
+    pub gemm_launch: Option<rime_ptx::codegen::gemm::GemmLaunchPlan>,
 }
 
 impl PlanResult {
@@ -90,6 +92,7 @@ impl PlanResult {
             outcome: PlanOutcome::Declined(reason),
             output_dims: None,
             splits: None,
+            gemm_launch: None,
         }
     }
 }

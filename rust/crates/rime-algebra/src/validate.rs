@@ -8,6 +8,7 @@
 
 pub mod choice;
 pub mod optimal;
+pub mod search;
 pub mod kernel;
 pub mod replay;
 
