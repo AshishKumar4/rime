@@ -1878,11 +1878,16 @@ pub const fn gemv_tile_n(rows: u32, paired: bool) -> u32 {
 /// Registers a vector product's thread holds: its step's loads (the matrix's 16-byte words for each of its columns, and
 /// on the tensor cores the rows' fragments), its sums, its rows' 64-bit addresses, and 40 for bounds, steps and the
 /// epilogue.
-pub const fn gemv_registers(rows: u32, block_k: u32, paired: bool) -> u32 {
+pub const fn gemv_registers(rows: u32, block_k: u32, scale: GemmScaleMode) -> u32 {
     if rows == 1 {
-        // Four columns (each a gate and an up of a pair): a word of X and of W each, a sum and an address each.
-        let columns = if paired { 8 } else { 4 };
-        columns * 4 + 4 + columns + 2 * columns + 40
+        // Four matrix rows (two gates plus two ups when paired). Quantized loads keep
+        // four words of codes or decoded pairs, two addresses, scale, block sum and final sum per row,
+        // with four words of X unpacked into eight FP32 values across the rows.
+        match scale {
+            GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::WeightOnlyMxFp8
+            | GemmScaleMode::BlockScaledNvFp4 | GemmScaleMode::WeightOnlyNvFp4 => 4 * (4 + 4 + 3) + 4 + 8 + 40,
+            GemmScaleMode::None | GemmScaleMode::StepScales1x128 => 4 * (4 + 2 + 1) + 4 + 40,
+        }
     } else {
         // Four fragments of W a warp, 8 words each a 64-element run and an address each; two rows of each m16
         // fragment's X, 8 words each a run and an address each; four sums of each fragment of each m16 fragment.
@@ -1935,7 +1940,7 @@ fn plan_splitk_gemv(
     let k_steps = (req.k - 1) / block_k + 1;
     let tiles = (row_tiles as u64) * (n_tiles as u64);
     // As many blocks run at once as the multiprocessors hold. What one writes for the merge is less than a step loads.
-    let resident = gemv_resident(facts, GEMV_THREADS, gemv_registers(rows, block_k, paired));
+    let resident = gemv_resident(facts, GEMV_THREADS, gemv_registers(rows, block_k, req.scale_mode));
     let splits = if req.requested_splits > 0 {
         req.requested_splits
     } else {

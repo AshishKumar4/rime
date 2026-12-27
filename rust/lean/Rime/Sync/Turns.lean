@@ -4,21 +4,22 @@ import Rime.Sync.Rings
 # Consumers taking a ring's tiles in turns wait for the stages they read
 
 Hopper's ping-pong GEMM (`gemm/persistent.rs`) has two consumer warpgroups take a ring's tiles in turns: the producer
-walks every tile's `kt` steps as one ring (`Rings.walk`: its step `g` on slot `g % S`), and its tile `p` is warpgroup
+walks all the tiles' steps as one ring (`Rings.walk`: its step `g` on slot `g % S`), and its tile `p` is warpgroup
 `p % 2`'s turn, whose slots fill on that warpgroup's own full barriers (`ring.rs`'s `Turns::select`: `and owner, p, 1;
 setp.eq; selp`). Both warpgroups free slots on the shared empty barriers. A consumer counts its turns `t = c, c + 2, …`
-(`%r_citer`), starts each at the slot of its first step, `kt * t % S`, as `(t % S) * (kt % S) % S` in 32 bits
-(`turn_start`: `rem; rem; mul.lo; rem`, none of which wraps), steps its slot as a ring's
+(`%r_citer`), carries the slot where its last turn ended and advances past the intervening turn's steps
+(`turn_start` uses `rem`, a predicated `add` and `rem`), steps its slot as a ring's
 (`add 1; setp.eq S; @wrap mov 0`), and keeps each slot's phase as its own bit of `%r_fpar_mask`: it waits at
 `(mask >> stage) & 1` and flips that bit (`xor mask, 1 << stage`) as it leaves the slot. `sync_check` checks each side
 is that template, and takes both to walk the same tiles in the same order, so the producer's tile `t` is a consumer's
 turn `t`.
 
-Proved here, for every `kt ≥ 1` steps a tile and `S` slots:
+`turn_start`, `turn_stage`, `mask_skip` and `wait_at` apply to arbitrary turn lengths including empty
+split-K slices. For a uniform walk of `kt ≥ 1` steps per tile we also prove:
 - warpgroup `c`'s `n`-th step is the producer's step `gstep kt c n`, step `n % kt` of turn `c + 2 * (n / kt)`, on slot
   `gstep kt c n % S` (`turn_stage`), whose owner is `c` and whose turn's parity selects warpgroup `c`'s barriers, and
   the phase it waits for is the parity of the stage the producer's step completes on that barrier: the barrier has had
-  `filled kt S c (g + 1) (g % S)` stages completed by then, the wait's phase the last of them
+  `filled (owner kt) S c (g + 1) (g % S)` stages completed by then, the wait's phase the last of them
   (`turn_waits_the_stage_it_reads`);
 - the producer's step `j` of its tile `p` fills turn `p`'s barriers, those of its owner `p % 2`
   (`producer_fills_its_turns_barriers`);
@@ -37,13 +38,13 @@ namespace Rime.Sync.Turns
 def owner (kt g : ℕ) : ℕ := g / kt % 2
 
 /-- How many of the producer's first `g` steps completed warpgroup `c`'s full barrier of slot `s`. -/
-def filled (kt S c g s : ℕ) : ℕ := ∑ i ∈ Finset.range g, if owner kt i = c ∧ i % S = s then 1 else 0
+def filled (which : ℕ → ℕ) (S c g s : ℕ) : ℕ := ∑ i ∈ Finset.range g, if which i = c ∧ i % S = s then 1 else 0
 
 /-- Warpgroup `c`'s phase mask once it has taken its steps among the producer's first `g`: bit `i % S` flipped after
 each step `i` it takes. -/
-def mask (kt S c : ℕ) : ℕ → ℕ
+def mask (which : ℕ → ℕ) (S c : ℕ) : ℕ → ℕ
   | 0 => 0
-  | g + 1 => if owner kt g = c then mask kt S c g ^^^ (1 <<< (g % S)) else mask kt S c g
+  | g + 1 => if which g = c then mask which S c g ^^^ (1 <<< (g % S)) else mask which S c g
 
 /-- Warpgroup `c`'s `n`-th step: step `n % kt` of its turn `c + 2 * (n / kt)`, the producer's step this is. -/
 def gstep (kt c n : ℕ) : ℕ := kt * (c + 2 * (n / kt)) + n % kt
@@ -56,8 +57,8 @@ def cmask (kt S c : ℕ) : ℕ → ℕ
 /-- One step of a turn's slot counter: `add.u32 s, s, 1; setp.eq.u32 w, s, S; @w mov.u32 s, 0`. -/
 def advance (S s : ℕ) : ℕ := if s + 1 = S then 0 else s + 1
 
-theorem filled_succ (kt S c g s : ℕ) :
-    filled kt S c (g + 1) s = filled kt S c g s + if owner kt g = c ∧ g % S = s then 1 else 0 :=
+theorem filled_succ (which : ℕ → ℕ) (S c g s : ℕ) :
+    filled which S c (g + 1) s = filled which S c g s + if which g = c ∧ g % S = s then 1 else 0 :=
   Finset.sum_range_succ _ _
 
 theorem owner_of (kt t j : ℕ) (hkt : 0 < kt) (hj : j < kt) : owner kt (kt * t + j) = t % 2 := by
@@ -65,37 +66,37 @@ theorem owner_of (kt t j : ℕ) (hkt : 0 < kt) (hj : j < kt) : owner kt (kt * t 
   rw [Nat.mul_add_div hkt, Nat.div_eq_of_lt hj, Nat.add_zero]
 
 /-- The mask's bit `s` is the parity of the stages warpgroup `c`'s barrier of slot `s` has had completed. -/
-theorem testBit_mask (kt S c g s : ℕ) :
-    (mask kt S c g).testBit s = decide (filled kt S c g s % 2 = 1) := by
+theorem testBit_mask (which : ℕ → ℕ) (S c g s : ℕ) :
+    (mask which S c g).testBit s = decide (filled which S c g s % 2 = 1) := by
   induction g with
   | zero => simp [mask, filled]
   | succ g ih =>
     rw [filled_succ]
-    by_cases ho : owner kt g = c
-    · have hm : mask kt S c (g + 1) = mask kt S c g ^^^ (1 <<< (g % S)) := by simp [mask, ho]
+    by_cases ho : which g = c
+    · have hm : mask which S c (g + 1) = mask which S c g ^^^ (1 <<< (g % S)) := by simp [mask, ho]
       rw [hm, Nat.testBit_xor, Nat.one_shiftLeft, Nat.testBit_two_pow, ih]
       by_cases hs : g % S = s
-      · have key : (filled kt S c g s + 1) % 2 = 1 ↔ ¬ filled kt S c g s % 2 = 1 := by omega
+      · have key : (filled which S c g s + 1) % 2 = 1 ↔ ¬ filled which S c g s % 2 = 1 := by omega
         simp [ho, hs, key]
       · simp [ho, hs]
-    · have hm : mask kt S c (g + 1) = mask kt S c g := by simp [mask, ho]
+    · have hm : mask which S c (g + 1) = mask which S c g := by simp [mask, ho]
       rw [hm, ih]
       simp [ho]
 
 /-- Steps owned by others leave the mask as it was. -/
-theorem mask_skip (kt S c a d : ℕ) (h : ∀ i, a ≤ i → i < a + d → owner kt i ≠ c) :
-    mask kt S c (a + d) = mask kt S c a := by
+theorem mask_skip (which : ℕ → ℕ) (S c a d : ℕ) (h : ∀ i, a ≤ i → i < a + d → which i ≠ c) :
+    mask which S c (a + d) = mask which S c a := by
   induction d with
   | zero => rfl
   | succ d ih =>
-    have ho : owner kt (a + d) ≠ c := h (a + d) (by omega) (by omega)
-    show mask kt S c (a + d + 1) = _
+    have ho : which (a + d) ≠ c := h (a + d) (by omega) (by omega)
+    show mask which S c (a + d + 1) = _
     simp only [mask, ho, ↓reduceIte]
     exact ih (fun i h1 h2 => h i h1 (by omega))
 
 /-- A consumer's own mask, flipped at each of its steps, is the mask of the producer's steps it has taken. -/
 theorem cmask_eq (kt S c n : ℕ) (hkt : 0 < kt) (hc : c < 2) :
-    cmask kt S c n = mask kt S c (gstep kt c n) := by
+    cmask kt S c n = mask (owner kt) S c (gstep kt c n) := by
   induction n with
   | zero =>
     have hg : gstep kt c 0 = 0 + kt * c := by simp [gstep]
@@ -116,7 +117,7 @@ theorem cmask_eq (kt S c n : ℕ) (hkt : 0 < kt) (hc : c < 2) :
       unfold gstep
       rw [owner_of kt _ _ hkt hj]
       omega
-    have hstep : mask kt S c (gstep kt c n + 1) = mask kt S c (gstep kt c n) ^^^ (1 <<< (gstep kt c n % S)) := by
+    have hstep : mask (owner kt) S c (gstep kt c n + 1) = mask (owner kt) S c (gstep kt c n) ^^^ (1 <<< (gstep kt c n % S)) := by
       simp [mask, hown]
     by_cases hb : n % kt + 1 < kt
     · have hsplit : n + 1 = kt * (n / kt) + (n % kt + 1) := by omega
@@ -155,16 +156,23 @@ theorem shiftRight_and_one (m s : ℕ) : (m >>> s) &&& 1 = if m.testBit s then 1
   rw [Nat.and_one_is_mod, Nat.shiftRight_eq_div_pow, Nat.testBit_eq_decide_div_mod_eq]
   rcases Nat.mod_two_eq_zero_or_one (m / 2 ^ s) with h | h <;> simp [h]
 
-/-- **A turn starts at the slot of its first step**: the template's `(t % S) * (kt % S) % S`, every value of which a
-32-bit register holds where `S ≤ 32`, is `kt * t % S` (the product `kt * t` itself does not fit 32 bits on a long
-launch). -/
-theorem turn_start (S kt t : ℕ) (hS0 : 0 < S) (hS : S ≤ 32) :
-    t % S * (kt % S) % S = kt * t % S ∧ t % S * (kt % S) < 2 ^ 32 := by
-  refine ⟨by rw [Nat.mul_comm kt t, Nat.mul_mod t kt S], ?_⟩
-  have h1 := Nat.mod_lt t hS0
-  have h2 := Nat.mod_lt kt hS0
-  have : t % S * (kt % S) ≤ 32 * 32 := Nat.mul_le_mul (by omega) (by omega)
-  omega
+/-- The previous visit ended after `done` producer steps. Skip exactly
+the intervening turn, whose length may differ from the current one.
+The first turn has `done = skipped = 0`. -/
+theorem turn_start (S done skipped : ℕ) (hS0 : 0 < S) (hS : S ≤ 32) :
+    (done % S + skipped % S) % S = (done + skipped) % S ∧ done % S + skipped % S < 2 ^ 32 := by
+  have h1 := Nat.mod_lt done hS0
+  have h2 := Nat.mod_lt skipped hS0
+  exact ⟨(Nat.add_mod done skipped S).symm, by omega⟩
+
+/-- The phase read at the slot of any owned step is the parity of
+that step's completion, independently of the assignment of steps. -/
+theorem wait_at (which : ℕ → ℕ) (S c g : ℕ) (hown : which g = c) :
+    (mask which S c g >>> (g % S)) &&& 1 =
+      (filled which S c (g + 1) (g % S) - 1) % 2 := by
+  rw [shiftRight_and_one, testBit_mask, filled_succ]
+  simp only [hown, and_self, ↓reduceIte, Nat.add_sub_cancel]
+  rcases Nat.mod_two_eq_zero_or_one (filled which S c g (g % S)) with h | h <;> simp [h]
 
 /-- A turn's slot counter, started at the slot of the turn's first step `a` and stepped `j` times, is at slot
 `(a + j) % S`. -/
@@ -187,19 +195,18 @@ theorem turn_stage (S a j : ℕ) (hS : 0 < S) : (advance S)^[j] (a % S) = (a + j
 /-- **Warpgroup `c`'s `n`-th step waits for the stage it reads**: the producer's step `g = gstep kt c n` it takes is
 its own (`owner kt g = c`), its turn's parity selects its barriers, and the phase it reads from its mask at slot
 `g % S` is the parity of the stage the producer's step `g` completes on that barrier, the
-`filled kt S c (g + 1) (g % S)`-th. -/
+`filled (owner kt) S c (g + 1) (g % S)`-th. -/
 theorem turn_waits_the_stage_it_reads (kt S c n : ℕ) (hkt : 0 < kt) (hc : c < 2) :
     owner kt (gstep kt c n) = c ∧ (c + 2 * (n / kt)) % 2 = c ∧
     (cmask kt S c n >>> (gstep kt c n % S)) &&& 1 =
-      (filled kt S c (gstep kt c n + 1) (gstep kt c n % S) - 1) % 2 := by
+      (filled (owner kt) S c (gstep kt c n + 1) (gstep kt c n % S) - 1) % 2 := by
   have hown : owner kt (gstep kt c n) = c := by
     unfold gstep
     rw [owner_of kt _ _ hkt (Nat.mod_lt _ hkt)]
     omega
   refine ⟨hown, by omega, ?_⟩
-  rw [cmask_eq kt S c n hkt hc, shiftRight_and_one, testBit_mask, filled_succ]
-  simp only [hown, and_self, ↓reduceIte, Nat.add_sub_cancel]
-  rcases Nat.mod_two_eq_zero_or_one (filled kt S c (gstep kt c n) (gstep kt c n % S)) with h | h <;> simp [h]
+  rw [cmask_eq kt S c n hkt hc]
+  exact wait_at _ _ _ _ hown
 
 /-- **The producer fills its turn's barriers**: its step `j` of its tile `p` is turn `p`'s, owned by the warpgroup
 whose barriers the parity of `p` selects. -/
@@ -217,7 +224,7 @@ theorem fills_a_lap_apart (S g₁ g₂ : ℕ) (hlt : g₁ < g₂) (hs : g₁ % S
 consumer's `n`-th turn makes with the bit its mask holds returns what a valid wait for the phase of the stage the producer's
 step completes on that barrier returns (`turn_waits_the_stage_it_reads`): true once it has. -/
 theorem turn_test_is_the_wait (kt S c n : ℕ) (hkt : 0 < kt) (hc : c < 2) (b : NV.PTX.MBarrier) {r : Bool}
-    (hwait : b.waitPhase ((filled kt S c (gstep kt c n + 1) (gstep kt c n % S) - 1 : ℕ) : ℤ) = .ok r) :
+    (hwait : b.waitPhase ((filled (owner kt) S c (gstep kt c n + 1) (gstep kt c n % S) - 1 : ℕ) : ℤ) = .ok r) :
     b.parityDone ((cmask kt S c n >>> (gstep kt c n % S)) &&& 1) = r := by
   have h := NV.PTX.MBarrier.waitPhase_parity hwait
   have hbit : ∀ q : ℕ, ((q : ℤ) % 2).toNat = q % 2 := fun q => by omega

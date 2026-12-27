@@ -106,29 +106,27 @@ fn emit_v4_dot_acc(body: &mut Vec<String>, io_dtype: ReductionIoDType, w: &[Stri
     }
 }
 
-/// Decodes one unsigned/signed E4M3FN byte in `byte_u32` (`0..=255`) into exact FP32 `dst_f32`
-/// without branches or memory tables (portable across `sm_80`..`sm_120a`), mapping `0x7F`/`0xFF`
-/// to canonical quiet NaN (`0x7FC0_0000`) to match hardware `cvt.rn.f16x2.e4m3x2`.
-pub(crate) fn emit_e4m3_byte_to_f32(body: &mut Vec<String>, byte_u32: &str, dst_f32: &str) {
-    body.push(format!("and.b32 %r_nsgn, {byte_u32}, 0x80;"));
-    body.push("shl.b32 %r_nsgn, %r_nsgn, 24;".into());
-    body.push(format!("shr.u32 %r_nexp, {byte_u32}, 3;"));
-    body.push("and.b32 %r_nexp, %r_nexp, 15;".into());
-    body.push(format!("and.b32 %r_nman, {byte_u32}, 7;"));
-    body.push("add.u32 %r_tmp, %r_nexp, 120;".into());
-    body.push("shl.b32 %r_tmp, %r_tmp, 23;".into());
-    body.push("shl.b32 %r_nbits, %r_nman, 20;".into());
-    body.push("or.b32 %r_nbits, %r_nbits, %r_tmp;".into());
-    body.push("cvt.rn.f32.u32 %f_wsub, %r_nman;".into());
-    body.push("mul.f32 %f_wsub, %f_wsub, 0f3B000000;".into());
-    body.push("mov.b32 %r_tmp, %f_wsub;".into());
-    body.push("setp.eq.u32 %p_n0, %r_nexp, 0;".into());
-    body.push("selp.u32 %r_nbits, %r_tmp, %r_nbits, %p_n0;".into());
+/// Align the encoded fraction with FP32's. This preserves both normal
+/// and subnormal significands. An exact power of two then restores the
+/// exponent bias. The multiply must preserve subnormals and signed zero.
+fn expand_code(body: &mut Vec<String>, code: &str, out: &str, bits: u32, fraction: u32) {
+    let sign = 1u32 << (bits - 1);
+    let bias = (sign >> (fraction + 1)) - 1;
+    let factor = (127 + 127 - bias) << 23;
+    body.push(format!("and.b32 %r_nmag, {code}, {};", sign - 1));
+    body.push(format!("and.b32 %r_nsgn, {code}, {sign};"));
+    body.push(format!("shl.b32 %r_nsgn, %r_nsgn, {};", 32 - bits));
+    body.push(format!("shl.b32 %r_nbits, %r_nmag, {};", 23 - fraction));
     body.push("or.b32 %r_nbits, %r_nbits, %r_nsgn;".into());
-    body.push(format!("and.b32 %r_tmp, {byte_u32}, 0x7f;"));
-    body.push("setp.eq.u32 %p_n0, %r_tmp, 0x7f;".into());
-    body.push("selp.u32 %r_nbits, 0x7fc00000, %r_nbits, %p_n0;".into());
-    body.push(format!("mov.b32 {dst_f32}, %r_nbits;"));
+    body.push(format!("mov.b32 {out}, %r_nbits;"));
+    body.push(format!("mul.rn.f32 {out}, {out}, 0f{factor:08X};"));
+}
+
+/// E4M3FN reserves its largest magnitude for NaN of either sign.
+pub(crate) fn emit_e4m3_byte_to_f32(body: &mut Vec<String>, byte_u32: &str, dst_f32: &str) {
+    expand_code(body, byte_u32, dst_f32, 8, 3);
+    body.push("setp.eq.u32 %p_n0, %r_nmag, 127;".into());
+    body.push(format!("selp.f32 {dst_f32}, 0f7FC00000, {dst_f32}, %p_n0;"));
 }
 
 /// Decodes one OCP MXFP8 UE8M0 scale byte in `byte_u32` (`0..=255`) into exact FP32 `dst_f32`,
@@ -145,21 +143,7 @@ pub(crate) fn emit_ue8m0_byte_to_f32(body: &mut Vec<String>, byte_u32: &str, dst
 /// Decodes one 4-bit E2M1 nibble in `nib_u32` (`0..=15`) into exact FP32 `dst_f32` without
 /// branches or lookup tables (`{±0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6}`).
 pub(crate) fn emit_e2m1_nib_to_f32(body: &mut Vec<String>, nib_u32: &str, dst_f32: &str) {
-    body.push(format!("and.b32 %r_nmag, {nib_u32}, 7;"));
-    body.push(format!("and.b32 %r_nsgn, {nib_u32}, 8;"));
-    body.push("shl.b32 %r_nsgn, %r_nsgn, 28;".into());
-    body.push("shr.u32 %r_nexp, %r_nmag, 1;".into());
-    body.push("add.u32 %r_nexp, %r_nexp, 126;".into());
-    body.push("shl.b32 %r_nexp, %r_nexp, 23;".into());
-    body.push("and.b32 %r_nman, %r_nmag, 1;".into());
-    body.push("shl.b32 %r_nman, %r_nman, 22;".into());
-    body.push("or.b32 %r_nbits, %r_nexp, %r_nman;".into());
-    body.push("setp.eq.u32 %p_n0, %r_nmag, 0;".into());
-    body.push("selp.u32 %r_nbits, 0, %r_nbits, %p_n0;".into());
-    body.push("setp.eq.u32 %p_n1, %r_nmag, 1;".into());
-    body.push("selp.u32 %r_nbits, 0x3F000000, %r_nbits, %p_n1;".into());
-    body.push("or.b32 %r_nbits, %r_nbits, %r_nsgn;".into());
-    body.push(format!("mov.b32 {dst_f32}, %r_nbits;"));
+    expand_code(body, nib_u32, dst_f32, 4, 1);
 }
 
 /// Loads 8 contiguous activation elements (`BF16`/`F16`/`F32`) from `x_ptr_reg` into `%f_x0..%f_x7`.
@@ -1146,7 +1130,6 @@ pub fn emit_splitk_gemv_ptx_hooked(
         "%p_sig_zero".into(),
         "%p_sub_done".into(),
         "%p_n0".into(),
-        "%p_n1".into(),
         "%p_low".into(),
     ];
     let mut u64_names: Vec<String> = vec![
@@ -1182,7 +1165,6 @@ pub fn emit_splitk_gemv_ptx_hooked(
         "%f_x7".into(),
         "%f_w0".into(),
         "%f_w1".into(),
-        "%f_wsub".into(),
         "%f_wsc".into(),
         "%f_wtscale".into(),
         "%f_tmp".into(),
@@ -1228,7 +1210,7 @@ pub fn emit_splitk_gemv_ptx_hooked(
                 "%r_nt", "%r_sp", "%r_kl", "%r_nl", "%r_low", "%r_cbase", "%r_col", "%r_exp", "%r_exp_safe",
                 "%r_slots", "%r_src_row", "%r_ksteps", "%r_ks", "%r_ke", "%r_k_vec_end",
                 "%r_kbytes", "%r_wkbytes", "%r_wsfbytes", "%r_k", "%r_kb", "%r_kb_end", "%r_sub",
-                "%r_w4", "%r_sb", "%r_nmag", "%r_nsgn", "%r_nexp", "%r_nman", "%r_nbits", "%r_tmp",
+                "%r_w4", "%r_sb", "%r_nmag", "%r_nsgn", "%r_nbits", "%r_tmp",
                 "%r_cvt",
             ],
         ),
@@ -1247,7 +1229,7 @@ pub fn emit_splitk_gemv_ptx_hooked(
         ]);
     }
 
-    let resident = gemv_resident(facts, threads, gemv_registers(1, block_k, paired));
+    let resident = gemv_resident(facts, threads, gemv_registers(1, block_k, req.scale_mode));
     let kernel = PtxKernel {
         name: planned.kernel_name,
         params: planned.params,
@@ -1523,7 +1505,7 @@ fn emit_tensor_gemv(
             ],
         ),
     ];
-    let resident = gemv_resident(facts, plan.threads_per_block, gemv_registers(rows, plan.tile_k, paired));
+    let resident = gemv_resident(facts, plan.threads_per_block, gemv_registers(rows, plan.tile_k, req.scale_mode));
     let kernel = PtxKernel {
         name: planned.kernel_name,
         params: planned.params,

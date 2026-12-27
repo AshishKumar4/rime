@@ -1376,8 +1376,11 @@ fn build_stage4_hopper_wgmma(
     let full = if plan.pingpong { "%r_fb_sel" } else { "%r_full_bars" };
     let ring = WsRing::acquiring(stages, stage_stride, full, "%r_empty_bars");
     // A side's view of the ring, its turn counted in `counter` where it takes turns.
+    // A CTA revisits the same split when its work stride is divisible by the split count.
+    let varying = dense_split_k && plan.pingpong && !plan.active_ctas.is_multiple_of(splits);
     let side = |counter| {
-        if plan.pingpong { ring.taking_turns(Turns { counter, full: ["%r_full_bars", "%r_full_bars1"] }) } else { ring }
+        let splits = varying.then_some((splits, plan.active_ctas));
+        if plan.pingpong { ring.taking_turns(Turns { counter, splits, full: ["%r_full_bars", "%r_full_bars1"] }) } else { ring }
     };
     let producer_ring = side("%r_piter");
     let staged = !staging.is_empty();
@@ -1388,11 +1391,7 @@ fn build_stage4_hopper_wgmma(
         if dense_split_k {
             body.push("min.u32 %r_kend, %r_sp, %r_krem;".into());
             body.push("mad.lo.u32 %r_kstart, %r_sp, %r_kper, %r_kend;".into());
-            body.push("setp.lt.u32 %p_kempty, %r_sp, %r_krem;".into());
-            body.push("selp.u32 %r_kend, 1, 0, %p_kempty;".into());
-            body.push("add.u32 %r_kend, %r_kend, %r_kper;".into());
-            body.push("add.u32 %r_kend, %r_kend, %r_kstart;".into());
-            body.push("sub.u32 %r_kt, %r_kend, %r_kstart;".into());
+            super::ring::split_steps(body, "%r_sp", "%r_kt");
         }
     };
     let walk = |body: &mut Vec<String>,

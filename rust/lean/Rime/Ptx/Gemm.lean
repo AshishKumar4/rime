@@ -4655,24 +4655,13 @@ private theorem gemv_tile_n_spec (rows : Std.U32) (paired : Bool) :
 
 /-- A vector product's registers a thread, at least one, never overflowing for its rows and depth. -/
 @[step]
-private theorem gemv_registers_spec (rows block_k : Std.U32) (paired : Bool)
+private theorem gemv_registers_spec (rows block_k : Std.U32) (scale : codegen.gemm.plan.GemmScaleMode)
     (hrows : rows.val ≤ 32) (hbk : block_k.val ≤ 256) :
-    codegen.gemm.plan.gemv_registers rows block_k paired ⦃ r => 1 ≤ r.val ⦄ := by
+    codegen.gemm.plan.gemv_registers rows block_k scale ⦃ r => 1 ≤ r.val ⦄ := by
   unfold codegen.gemm.plan.gemv_registers
   by_cases h1 : rows = 1#u32
   · rw [ite_eq_left h1]
-    apply WP.spec_bind (Pₘ := fun (c : Std.U32) => c.val ≤ 8)
-    · cases paired
-      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; decide
-      · simp only [↓reduceIte, WP.spec_ok]; decide
-    intro columns hc
-    step as ⟨i, hi⟩
-    step as ⟨i1, hi1⟩
-    step as ⟨i2, hi2⟩
-    step as ⟨i3, hi3⟩
-    step as ⟨i4, hi4⟩
-    step as ⟨r, hr⟩
-    omega
+    cases scale <;> step* <;> omega
   · rw [ite_eq_right h1]
     step as ⟨runs, hruns⟩
     step as ⟨fragments, hfr⟩
@@ -4814,7 +4803,7 @@ private theorem plan_splitk_gemv_spec
   have htiles1 : 1 ≤ tiles.val := by
     rw [htiles, U32.cast_U64_val_eq, U32.cast_U64_val_eq]
     exact Nat.mul_pos (by omega) (by omega)
-  step with gemv_registers_spec rows block_k paired (by omega) hbk256 as ⟨regs, hregs⟩
+  step with gemv_registers_spec rows block_k req.scale_mode (by omega) hbk256 as ⟨regs, hregs⟩
   step with gemv_resident_spec facts codegen.gemm.plan.GEMV_THREADS regs
     (by unfold codegen.gemm.plan.GEMV_THREADS; decide) (by omega) as ⟨resident, _⟩
   apply WP.spec_bind (Pₘ := fun (s : Std.U32) =>

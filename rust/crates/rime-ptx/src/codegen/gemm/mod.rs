@@ -13925,7 +13925,10 @@ mod tests {
         //    ping-pong (`requested_tile_m = 0`) and cooperative (`requested_tile_m = 128`) schedules,
         //    plus Hopper `emit_stage4_gemm_pair` (`Launch::Sums` + `Launch::Finish`).
         {
-            let (m_dim, n_dim, k_dim) = (128usize, 128usize, 256usize);
+            // The only CTA revisits both splits. Five K tiles give the two
+            // turns different lengths and the next row tile wraps the ring.
+            sm90.multiprocessors = 1;
+            let (m_dim, n_dim, k_dim) = (128usize, 128usize, 320usize);
             let a: Vec<f32> = (0..m_dim * k_dim)
                 .map(|i| (((i * 7 + 1) % 9) as f32 - 4.0) * 0.25)
                 .collect();
@@ -13948,24 +13951,24 @@ mod tests {
                     uses_pdl: false,
                     requested_tile_m: req_tm,
                     requested_tile_n: 128,
+                    requested_tile_k: 64,
                     requested_splits: 2,
                     ..base_stage4_req()
                 };
-                let kern = emit_stage4_gemm_ptx_with_facts(
-                    Stage4GemmSpec {
-                        target_sm: TargetSm::Sm90a,
-                        req,
-                        b_kn: false,
-                        b_parts: 1,
-                        epilogue_scales: GemmEpilogueScales::default(),
-                        input_tiled_scales: false,
-                        round_pre_act: false,
-                    },
-                    sm90,
-                )
-                .unwrap();
+                let spec = Stage4GemmSpec {
+                    target_sm: TargetSm::Sm90a,
+                    req,
+                    b_kn: false,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                };
+                let plan = plan_stage4_gemm_with_facts(spec, sm90).unwrap().launch_plan.unwrap();
+                assert_eq!(plan.pingpong, req_tm == 0, "{plan:?}");
+                assert_eq!(req.k.div_ceil(plan.tile_k) % plan.splits, 1);
+                let kern = emit_stage4_gemm_ptx_with_facts(spec, sm90).unwrap();
                 assert_eq!(kern.formal_abi.zeroed_ret_indices, vec![0]);
-                assert!(kern.ptx_text.contains("cp.reduce.async.bulk.tensor.2d.global.shared::cta.add.tile.bulk_group"));
                 let tma_a = kern.formal_abi.tma_expectations[0];
                 let tma_b = kern.formal_abi.tma_expectations[1];
                 let tma_o = kern.formal_abi.tma_expectations[2];
