@@ -591,6 +591,47 @@ impl Fuser<'_> {
             .collect();
         let args: HashSet<Value> = args.iter().map(|value| is(*value)).collect();
         let within_bases: HashSet<Value> = views.within.values().map(|(of, _)| is(*of)).collect();
+        let mut updated_from: HashMap<Value, Value> = HashMap::new();
+        for item in &work {
+            for (out, input) in item.updates() {
+                updated_from.insert(is(item.writes[out]), is(item.reads[input]));
+            }
+        }
+        let reaches_within = |mut value: Value| {
+            let mut steps = 0;
+            while let Some(&from) = updated_from.get(&is(value)) {
+                if views.within.contains_key(&from) {
+                    return true;
+                }
+                if from == value || steps > updated_from.len() {
+                    break;
+                }
+                value = from;
+                steps += 1;
+            }
+            false
+        };
+        // Keep whole-slice assemblies of viewed stacks standalone (whether `before` or `next`) so
+        // `Placer::update_parts` can route layer updates directly into the donated stack and omit
+        // the copy, while leaving unrelated small concats free to chain into phases.
+        let elidable_assembly = |item: &Work| -> bool {
+            if within_bases.is_empty() {
+                return false;
+            }
+            let Doing::Loops(loops) = &item.doing else {
+                return false;
+            };
+            (0..item.writes.len()).any(|out| {
+                let prior = loops.in_place.iter().find_map(|&(o, i)| (o == out).then_some(i));
+                let Some(parts) = assembled(loops, out, prior) else {
+                    return false;
+                };
+                match prior {
+                    Some(p) => within_bases.contains(&is(item.reads[p])),
+                    None => parts.iter().all(|&(input, _)| reaches_within(item.reads[input])),
+                }
+            })
+        };
         let mut chained: Vec<Work> = Vec::with_capacity(work.len());
         // Whether `next` reads, under another name, the bytes of what `before` stores: a phase is bound to what it reads
         // by its name, and a kernel that read what it stores, as what it was given, would read it before it is there.
@@ -643,18 +684,14 @@ impl Fuser<'_> {
                     given.iter().any(|&at| views.overlaps(self.program, next.reads[at], value))
                 });
                 let own = !renamed(before, &next) && keeps_before;
-                let Doing::Loops(loops) = &next.doing else {
-                    return None;
-                };
-                // Keep whole-slice assemblies of viewed stacks standalone so `Placer::update_parts`
-                // can route layer updates directly into the donated stack and omit the copy.
-                let elidable_assembly = !within_bases.is_empty()
-                    && (0..next.writes.len()).any(|out| {
-                        let prior = loops.in_place.iter().find_map(|&(o, i)| (o == out).then_some(i));
-                        assembled(loops, out, prior).is_some()
-                            && prior.is_none_or(|p| within_bases.contains(&is(next.reads[p])))
-                    });
-                if !(waits && fits && updates && own && !elidable_assembly) {
+                if !(waits
+                    && fits
+                    && updates
+                    && own
+                    && matches!(next.doing, Doing::Loops(_))
+                    && !elidable_assembly(before)
+                    && !elidable_assembly(&next))
+                {
                     return None;
                 }
                 Some((phase(before)?, phase(&next)?))
