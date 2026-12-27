@@ -5,7 +5,7 @@ import Rime.Cute.Storage
 # Shared `SmemStorage` lemmas for `RimePtx` planners
 
 `RimePtx` extracts `rime_ptx.rime_cute.storage.SmemStorage` as a distinct Lean type from `RimeCute`'s
-`rime_cute.storage.SmemStorage`. This module exports the general `a > 0` specs over the `RimePtx`
+`rime_ptx.rime_cute.storage.SmemStorage`. This module exports the general `a > 0` specs over the `RimePtx`
 extraction using `Rime.Cute.alignUpNat`, so `Recurrence`, `Rows`, `Gemm`, and `Attention` planner
 proofs share one set of cursor theorems instead of duplicating private copies.
 -/
@@ -15,7 +15,7 @@ open Aeneas Aeneas.Std Result rime_ptx Rime.Cute
 namespace Rime.Ptx
 
 /-- Invariant of a valid `RimePtx`-extracted `SmemStorage` cursor with positive alignment `a`. -/
-def PtxSmemStorageOk (s : rime_cute.storage.SmemStorage) (a : ℕ) : Prop :=
+def PtxSmemStorageOk (s : rime_ptx.rime_cute.storage.SmemStorage) (a : ℕ) : Prop :=
   s.alignment.val = a ∧ 0 < a ∧ s.end.val % a = 0
 
 private theorem ptx_u32_checked_add_some {a b r : U32} (h : U32.checked_add a b = some r) :
@@ -38,11 +38,11 @@ private theorem ptx_u32_checked_mul_some {a b r : U32} (h : U32.checked_mul a b 
 
 @[step]
 theorem ptx_smem_storage_new_spec (alignment : U32) :
-    rime_cute.storage.SmemStorage.new alignment ⦃ r =>
+    rime_ptx.rime_cute.storage.SmemStorage.new alignment ⦃ r =>
       match r with
       | .Err e => alignment.val = 0 ∧ e = .ZeroExtent
       | .Ok s => 0 < alignment.val ∧ s.end.val = 0 ∧ PtxSmemStorageOk s alignment.val ⦄ := by
-  unfold rime_cute.storage.SmemStorage.new
+  unfold rime_ptx.rime_cute.storage.SmemStorage.new
   by_cases hz : alignment = 0#u32
   · simp [hz, WP.spec_ok]
   · have hpos : 0 < alignment.val := by scalar_tac
@@ -51,20 +51,20 @@ theorem ptx_smem_storage_new_spec (alignment : U32) :
     exact ⟨hpos, rfl, rfl, hpos, Nat.zero_mod _⟩
 
 @[step]
-theorem ptx_smem_storage_bytes_spec (s : rime_cute.storage.SmemStorage) :
-    rime_cute.storage.SmemStorage.bytes s ⦃ b => b = s.end ⦄ := by
-  simp [rime_cute.storage.SmemStorage.bytes, WP.spec_ok]
+theorem ptx_smem_storage_bytes_spec (s : rime_ptx.rime_cute.storage.SmemStorage) :
+    rime_ptx.rime_cute.storage.SmemStorage.bytes s ⦃ b => b = s.end ⦄ := by
+  simp [rime_ptx.rime_cute.storage.SmemStorage.bytes, WP.spec_ok]
 
-theorem ptx_smem_storage_extend_to_spec (s : rime_cute.storage.SmemStorage) (next : U32) {a : ℕ}
+theorem ptx_smem_storage_extend_to_spec (s : rime_ptx.rime_cute.storage.SmemStorage) (next : U32) {a : ℕ}
     (hs : PtxSmemStorageOk s a) :
-    rime_cute.storage.SmemStorage.extend_to s next ⦃ p =>
+    rime_ptx.rime_cute.storage.SmemStorage.extend_to s next ⦃ p =>
       match p.1 with
       | .Err e => e = .Overflow ∧ p.2 = s ∧ U32.max < alignUpNat next.val a
       | .Ok start =>
           start = s.end ∧ PtxSmemStorageOk p.2 a ∧ p.2.end.val = alignUpNat next.val a ∧
             next.val ≤ p.2.end.val ⦄ := by
   obtain ⟨ha, hpos, _⟩ := hs
-  unfold rime_cute.storage.SmemStorage.extend_to
+  unfold rime_ptx.rime_cute.storage.SmemStorage.extend_to
   apply WP.spec_bind (U32.rem_spec next (by rw [ha]; omega))
   intro rest hr
   rw [ha] at hr
@@ -101,16 +101,16 @@ theorem ptx_smem_storage_extend_to_spec (s : rime_cute.storage.SmemStorage) (nex
       by rw [hend]; exact alignUpNat_ge next.val a⟩
 
 @[step]
-theorem ptx_smem_storage_tile_spec (s : rime_cute.storage.SmemStorage) (rows columns elem : U32)
+theorem ptx_smem_storage_tile_spec (s : rime_ptx.rime_cute.storage.SmemStorage) (rows columns elem : U32)
     {a : ℕ} (hs : PtxSmemStorageOk s a) :
-    rime_cute.storage.SmemStorage.tile s rows columns elem ⦃ p =>
+    rime_ptx.rime_cute.storage.SmemStorage.tile s rows columns elem ⦃ p =>
       match p.1 with
       | .Err e => e = .Overflow ∧ p.2 = s
       | .Ok off =>
           off = s.end ∧ PtxSmemStorageOk p.2 a ∧
             p.2.end.val = s.end.val + alignUpNat (rows.val * columns.val * elem.val) a ∧
             off.val + rows.val * columns.val * elem.val ≤ p.2.end.val ⦄ := by
-  unfold rime_cute.storage.SmemStorage.tile
+  unfold rime_ptx.rime_cute.storage.SmemStorage.tile
   simp only [lift, bind_ok]
   cases hm : U32.checked_mul rows columns with
   | none => rw [WP.spec_ok]; exact ⟨rfl, rfl⟩
@@ -139,15 +139,15 @@ theorem ptx_smem_storage_tile_spec (s : rime_cute.storage.SmemStorage) (rows col
           exact h.2.2.2
 
 @[step]
-theorem ptx_smem_storage_overlay_spec (s other : rime_cute.storage.SmemStorage) {a : ℕ}
+theorem ptx_smem_storage_overlay_spec (s other : rime_ptx.rime_cute.storage.SmemStorage) {a : ℕ}
     (hs : PtxSmemStorageOk s a) :
-    rime_cute.storage.SmemStorage.overlay s other ⦃ p =>
+    rime_ptx.rime_cute.storage.SmemStorage.overlay s other ⦃ p =>
       match p.1 with
       | .Err e => e = .Overflow ∧ p.2 = s
       | .Ok () =>
           PtxSmemStorageOk p.2 a ∧ s.end.val ≤ p.2.end.val ∧ other.end.val ≤ p.2.end.val ∧
             p.2.end.val = max s.end.val (alignUpNat other.end.val a) ⦄ := by
-  unfold rime_cute.storage.SmemStorage.overlay
+  unfold rime_ptx.rime_cute.storage.SmemStorage.overlay
   by_cases hle : other.end ≤ s.end
   · have hle' : other.end.val ≤ s.end.val := by scalar_tac
     have hal : alignUpNat other.end.val a ≤ s.end.val := alignUpNat_le hs.2.1 hle' hs.2.2
