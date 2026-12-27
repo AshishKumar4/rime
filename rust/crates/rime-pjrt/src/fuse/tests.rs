@@ -1678,6 +1678,15 @@ fn a_plan_says_where_each_tensor_was_made_and_which_a_scan_stacks() {
     }
     let bytes = crate::serial::write(&compiled, (&[], &[]), &[0], Some(&B200)).expect("its bytes");
     assert_eq!(crate::plan::plan(&bytes).expect("a plan"), crate::plan::json(&plan));
+    // IFRT's delimited metadata includes a computation name (field 7).
+    // The payload starts exactly after it, even when its length needs
+    // more than one byte and the embedded name contains zeroes.
+    let mut wrapped = vec![0x85, 1, 8, 1, 58, 0x80, 1];
+    wrapped.extend([0; 128]);
+    wrapped.extend_from_slice(&bytes);
+    assert_eq!(crate::plan::plan(&wrapped).unwrap(), crate::plan::json(&plan));
+    wrapped[0] -= 1;
+    assert!(crate::plan::plan(&wrapped).is_err());
 }
 
 /// Updates in place of tensors that neither of them reads are one kernel: a program that writes a row of two pools it
