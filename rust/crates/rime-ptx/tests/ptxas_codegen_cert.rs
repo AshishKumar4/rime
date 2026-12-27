@@ -49,15 +49,15 @@ use rime_ptx::codegen::reduction::{
     ReductionEpilogue, ReductionIoDType, ReductionKind, ReductionSpec, emit_reduction_kernel,
 };
 use rime_ptx::codegen::rows::{
-    BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GateActivation, GateForm,
-    GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind,
-    MixedSourcesSpec, PrefixScanOp, ResidualMode, RouterSpec, RowChainOp, RowChainReduce,
-    RowChainSpec, RowNormEpilogue, RowNormKind, RowNormSpec, SinkhornSpec, StreamMixKind,
-    SwigluLayout, SwigluSpec, TopKMaskSpec, emit_block_quantize_ptx,
-    emit_chunked_prefix_scan_ptx, emit_gather_row_ptx, emit_mhc_collapsed_norm_ptx,
-    emit_mhc_stream_mix_ptx, emit_mixed_sources_ptx, emit_router_ptx, emit_row_chain_ptx,
-    emit_row_norm_bwd_ptx, emit_row_norm_fwd_ptx, emit_sinkhorn_ptx, emit_swiglu_ptx,
-    emit_top_k_mask_ptx,
+    BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, ChunkedPrefixScanSpec,
+    GateActivation, GateForm, GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec,
+    MixedSourcesKind, MixedSourcesSpec, PrefixScanOp, ResidualMode, RouterSpec, RowChainOp,
+    RowChainReduce, RowChainSpec, RowNormEpilogue, RowNormKind, RowNormSpec, SinkhornSpec,
+    StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec, emit_block_quantize_ptx,
+    emit_block_quantize_ptx_with_options, emit_chunked_prefix_scan_ptx, emit_gather_row_ptx,
+    emit_mhc_collapsed_norm_ptx, emit_mhc_stream_mix_ptx, emit_mixed_sources_ptx, emit_router_ptx,
+    emit_row_chain_ptx, emit_row_norm_bwd_ptx, emit_row_norm_fwd_ptx, emit_sinkhorn_ptx,
+    emit_swiglu_ptx, emit_top_k_mask_ptx,
 };
 use rime_ptx::ptxas::{
     assemble_ptx, fingerprint_ptxas, ptxas_scratch_dir, ptxas_supports_target,
@@ -2344,6 +2344,43 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                 &scratch,
                 &mut report,
             );
+            for (label, accurate, transpose) in [
+                ("rows_nvfp4_slices_tiled_fast", false, false),
+                ("rows_nvfp4_slices_tiled_acc", true, true),
+            ] {
+                let fp4_sl = emit_block_quantize_ptx_with_options(
+                    BlockQuantizeSpec {
+                        target_sm: sm,
+                        io_dtype: ReductionIoDType::F32,
+                        format: BlockQuantFormat::NvFp4,
+                        transpose,
+                        tiled_scales: true,
+                        dual_orientation: false,
+                        tiled_scales_col: false,
+                        batched: false,
+                        has_live: true,
+                        rounded_to: None,
+                        dynamic_tensor_scale: true,
+                        fused_gated_swiglu: false,
+                        keep_activation: false,
+                        accurate,
+                        uses_pdl: pdl,
+                        threads_per_block: 128,
+                    },
+                    BlockQuantizeOptions { slices: &[0, 1, 0], ..Default::default() },
+                    NvidiaTargetFacts::for_sm(sm).unwrap(),
+                )
+                .unwrap();
+                check_clean_cubin(
+                    label,
+                    &fp4_sl,
+                    sm,
+                    &fp4_sl.module.kernels[0].name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
+            }
         }
     }
     report
@@ -2458,6 +2495,28 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &nvfp4,
                 sm,
                 &nvfp4.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+
+            let nvfp4_acc = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                dtype: MmaDType::Bf16,
+                scale_mode: GemmScaleMode::None,
+                output_dtype: GemmOutputDType::NvFp4,
+                epilogue: GemmEpilogue::Plain,
+                tiled_scales: true,
+                accurate: true,
+                ..base_req
+            },
+            b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_blackwell_nvfp4_tiled_acc",
+                &nvfp4_acc,
+                sm,
+                &nvfp4_acc.module.kernels[0].name,
                 ptxas,
                 &scratch,
                 &mut report,
