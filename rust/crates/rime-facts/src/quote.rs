@@ -12,7 +12,7 @@ use crate::bounds::{BoundsError, ResidualCalibrator};
 use crate::TargetSm;
 use crate::catalog::{
     DEVICE_KIND_SKU_ALIASES, TargetSpec, default_sku, device_prefix_matches, pinned_facts_for,
-    sku_specs,
+    skus,
 };
 use crate::gbdt::{LaunchFeatureInput, extract_residual_features};
 
@@ -46,7 +46,7 @@ struct SkuEntry {
 fn sku_entries() -> &'static [SkuEntry] {
     static ENTRIES: OnceLock<Vec<SkuEntry>> = OnceLock::new();
     ENTRIES.get_or_init(|| {
-        let mut out: Vec<SkuEntry> = sku_specs()
+        let mut out: Vec<SkuEntry> = skus()
             .iter()
             .map(|((sku, _isa), target)| SkuEntry {
                 prefix: target.spec.device_kind.clone(),
@@ -57,16 +57,18 @@ fn sku_entries() -> &'static [SkuEntry] {
             })
             .collect();
         for &(prefix, sku) in DEVICE_KIND_SKU_ALIASES {
-            if let Some(base) = out.iter().find(|e| e.sku == sku) {
-                let entry = SkuEntry {
-                    prefix: prefix.into(),
-                    sku: base.sku.clone(),
-                    generation: base.generation.clone(),
-                    canonical_device_kind: base.canonical_device_kind.clone(),
-                    aliases: Vec::new(),
-                };
-                out.push(entry);
-            }
+            let base = out
+                .iter()
+                .find(|e| e.sku == sku)
+                .unwrap_or_else(|| panic!("DEVICE_KIND_SKU_ALIASES entry ({prefix:?}, {sku:?}) missing catalog SKU"));
+            let entry = SkuEntry {
+                prefix: prefix.into(),
+                sku: base.sku.clone(),
+                generation: base.generation.clone(),
+                canonical_device_kind: base.canonical_device_kind.clone(),
+                aliases: Vec::new(),
+            };
+            out.push(entry);
         }
         out
     })
@@ -152,7 +154,7 @@ mod tests {
     /// device kind the catalog lists no SKU of its generation's.
     #[test]
     fn a_target_names_its_devices_sku() {
-        use crate::catalog::{PEER_LINKS, catalog_skus, peer_link_rate};
+        use crate::catalog::{catalog_skus, peer_link_rate};
         let gh200 = catalog_skus()
             .into_iter()
             .find_map(|((sku, _isa), spec)| (sku == "gh200").then_some(spec))
@@ -206,7 +208,6 @@ mod tests {
         assert_eq!(gb300.nvfp4_peak(), Some(13.5e15));
         assert_eq!(gb300.peer_link_rate(), Some(900e9));
         assert_eq!(peer_link_rate("NVIDIA GB300 SXM"), Some(900e9));
-        assert!(PEER_LINKS.iter().any(|&(p, r, _)| p == "NVIDIA GB300" && r == 900e9));
 
         // Token-boundary protection on TargetSpec::part_key and peer_link_rate too.
         let a10 = catalog_skus()

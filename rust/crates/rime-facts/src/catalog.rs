@@ -2075,7 +2075,7 @@ pub fn catalog_skus_with_deps() -> BTreeMap<(String, String), CatalogTarget> {
 }
 
 /// The catalog by `(sku_id, isa)`, built once from the pinned facts: every lookup of a compile reads it.
-fn skus() -> &'static BTreeMap<(String, String), CatalogTarget> {
+pub(crate) fn skus() -> &'static BTreeMap<(String, String), CatalogTarget> {
     static SKUS: OnceLock<BTreeMap<(String, String), CatalogTarget>> = OnceLock::new();
     SKUS.get_or_init(built_skus)
 }
@@ -2289,11 +2289,6 @@ fn built_skus() -> BTreeMap<(String, String), CatalogTarget> {
         );
     }
     map
-}
-
-/// Borrowed view of the target-qualified catalog keyed by `(sku_id, isa)`.
-pub(crate) fn sku_specs() -> &'static BTreeMap<(String, String), CatalogTarget> {
-    skus()
 }
 
 /// Single target-qualified catalog keyed by `(sku_id, isa)`.

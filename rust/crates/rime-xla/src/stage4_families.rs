@@ -1068,14 +1068,8 @@ impl Stage4FamilyPlan {
         format!("{prefix}_{}", &hex[..16])
     }
 
-    fn to_spec_and_facts(
-        &self,
-        encoded_plan: &[u8],
-        device: &DeviceTarget,
-    ) -> Result<(Stage4FamilySpec, NvidiaTargetFacts), EmitError<String>> {
-        let facts = device_facts(self.target_sm(), device.smem_per_block_optin, device.sm_count)
-            .map_err(EmitError::Plan)?;
-        let spec = match *self {
+    fn spec(&self, encoded_plan: &[u8]) -> Stage4FamilySpec {
+        match *self {
             Self::Reduction {
                 target_sm,
                 kind,
@@ -1102,12 +1096,49 @@ impl Stage4FamilyPlan {
                 threads_per_block,
                 row_width_hint,
             }),
-            Self::Attention { .. } => {
-                let spec = self.attention_spec(encoded_plan).ok_or_else(|| {
-                    EmitError::Internal("Stage4FamilyPlan::Attention spec missing".into())
-                })?;
-                Stage4FamilySpec::Attention(Box::new(spec))
-            }
+            Self::Attention {
+                target_sm,
+                direction,
+                dtype,
+                block_q,
+                block_kv,
+                head_dim,
+                value_dim,
+                surface,
+                stages,
+                cluster_ctas,
+                allow_nonportable_cluster,
+                uses_cta_group_2,
+                uses_pdl,
+                mask,
+                softcap,
+                gqa_ratio,
+                swizzle,
+                kv_splits,
+                packed_heads,
+                ..
+            } => Stage4FamilySpec::Attention(Box::new(AttentionCodegenSpec {
+                symbol: self.canonical_symbol(encoded_plan),
+                target_sm,
+                direction,
+                dtype,
+                block_q,
+                block_kv,
+                head_dim,
+                value_dim,
+                stages,
+                cluster_ctas,
+                allow_nonportable_cluster,
+                uses_cta_group_2,
+                uses_pdl,
+                mask,
+                softcap,
+                gqa_ratio,
+                swizzle,
+                surface,
+                kv_splits,
+                packed_heads,
+            })),
             Self::Recurrence {
                 target_sm,
                 stage,
@@ -1134,8 +1165,7 @@ impl Stage4FamilyPlan {
                 uses_pdl,
                 swizzle,
             }),
-        };
-        Ok((spec, facts))
+        }
     }
 
     fn plan_abi(
@@ -1143,8 +1173,9 @@ impl Stage4FamilyPlan {
         encoded_plan: &[u8],
         device: &DeviceTarget,
     ) -> Result<(FormalKernelAbi, (u32, u32)), EmitError<String>> {
-        let (spec, facts) = self.to_spec_and_facts(encoded_plan, device)?;
-        match spec {
+        let facts = device_facts(self.target_sm(), device.smem_per_block_optin, device.sm_count)
+            .map_err(EmitError::Plan)?;
+        match self.spec(encoded_plan) {
             Stage4FamilySpec::Reduction(s) => {
                 let planned = plan_reduction_kernel_with_facts(s, facts)
                     .map_err(|reason| EmitError::Plan(format!("{reason:?}")))?;
@@ -1166,8 +1197,9 @@ impl Stage4FamilyPlan {
         encoded_plan: &[u8],
         device: &DeviceTarget,
     ) -> Result<GeneratedKernel, EmitError<String>> {
-        let (spec, facts) = self.to_spec_and_facts(encoded_plan, device)?;
-        match spec {
+        let facts = device_facts(self.target_sm(), device.smem_per_block_optin, device.sm_count)
+            .map_err(EmitError::Plan)?;
+        match self.spec(encoded_plan) {
             Stage4FamilySpec::Reduction(s) => {
                 emit_reduction_kernel_with_facts(s, facts).map_err(emit_reason)
             }
@@ -1181,53 +1213,10 @@ impl Stage4FamilyPlan {
     }
 
     fn attention_spec(&self, encoded_plan: &[u8]) -> Option<AttentionCodegenSpec> {
-        let Self::Attention {
-            target_sm,
-            direction,
-            dtype,
-            block_q,
-            block_kv,
-            head_dim,
-            value_dim,
-            surface,
-            stages,
-            cluster_ctas,
-            allow_nonportable_cluster,
-            uses_cta_group_2,
-            uses_pdl,
-            mask,
-            softcap,
-            gqa_ratio,
-            swizzle,
-            kv_splits,
-            packed_heads,
-            ..
-        } = *self
-        else {
-            return None;
-        };
-        Some(AttentionCodegenSpec {
-            symbol: self.canonical_symbol(encoded_plan),
-            target_sm,
-            direction,
-            dtype,
-            block_q,
-            block_kv,
-            head_dim,
-            value_dim,
-            stages,
-            cluster_ctas,
-            allow_nonportable_cluster,
-            uses_cta_group_2,
-            uses_pdl,
-            mask,
-            softcap,
-            gqa_ratio,
-            swizzle,
-            surface,
-            kv_splits,
-            packed_heads,
-        })
+        match self.spec(encoded_plan) {
+            Stage4FamilySpec::Attention(spec) => Some(*spec),
+            _ => None,
+        }
     }
 
     /// Whether the plan is a backward of two passes (`two_passes`), whose kernels `attention_passes` makes.
