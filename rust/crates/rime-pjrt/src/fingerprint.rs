@@ -169,6 +169,7 @@ impl Writer<'_> {
             Op::Fma => self.out.write_str("fma"),
             Op::Convert => self.out.write_str("convert"),
             Op::Bitcast => self.out.write_str("bitcast"),
+            Op::BitcastBytes => self.out.write_str("bitcast_bytes"),
             Op::Reshape => self.out.write_str("reshape"),
             Op::DynamicSlice => self.out.write_str("dynamic slice"),
             Op::DynamicUpdateSlice => self.out.write_str("dynamic update slice"),

@@ -962,7 +962,7 @@ fn match_silu_operand(
         Op::Binary(BinaryOp::Div) => {
             // `x / (1 + exp(-x))`
             let x = node.operands[0];
-            if let Some((denom_in, mut d_nodes)) = match_one_plus_exp_neg(graph, index, claimed, node.operands[1])
+            if let Some((denom_in, mut d_nodes)) = match_one_plus_exp(graph, index, claimed, node.operands[1], ExpSign::Negated)
                 && denom_in == x
             {
                 d_nodes.push(nid);
@@ -988,7 +988,7 @@ fn match_sigmoid(
     match &node.op {
         Op::Unary(UnaryOp::Sigmoid) => Some((node.operands[0], vec![nid])),
         Op::Unary(UnaryOp::Recip) => {
-            let (x, mut ns) = match_one_plus_exp_neg(graph, index, claimed, node.operands[0])?;
+            let (x, mut ns) = match_one_plus_exp(graph, index, claimed, node.operands[0], ExpSign::Negated)?;
             ns.push(nid);
             Some((x, ns))
         }
@@ -997,7 +997,7 @@ fn match_sigmoid(
             if (one - 1.0).abs() > 1e-6 {
                 return None;
             }
-            let (x, mut ns) = match_one_plus_exp_neg(graph, index, claimed, node.operands[1])?;
+            let (x, mut ns) = match_one_plus_exp(graph, index, claimed, node.operands[1], ExpSign::Negated)?;
             ns.push(nid);
             Some((x, ns))
         }
@@ -1005,11 +1005,18 @@ fn match_sigmoid(
     }
 }
 
-fn match_one_plus_exp_neg(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExpSign {
+    Positive,
+    Negated,
+}
+
+pub(crate) fn match_one_plus_exp(
     graph: &Graph,
     index: &GraphIndex,
     claimed: &HashSet<NodeId>,
     v: ValueId,
+    sign: ExpSign,
 ) -> Option<(ValueId, Vec<NodeId>)> {
     let (add_id, _) = index.producer_of(v)?;
     if claimed.contains(&add_id) {
@@ -1030,8 +1037,11 @@ fn match_one_plus_exp_neg(
     if claimed.contains(&exp_id) || !matches!(graph.node(exp_id).op, Op::Unary(UnaryOp::Exp)) {
         return None;
     }
-    let neg_val = graph.node(exp_id).operands[0];
-    let (neg_id, _) = index.producer_of(neg_val)?;
+    let exp_in = graph.node(exp_id).operands[0];
+    if sign == ExpSign::Positive {
+        return Some((exp_in, vec![exp_id, add_id]));
+    }
+    let (neg_id, _) = index.producer_of(exp_in)?;
     if claimed.contains(&neg_id) || !matches!(graph.node(neg_id).op, Op::Unary(UnaryOp::Neg)) {
         return None;
     }

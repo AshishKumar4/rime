@@ -3064,8 +3064,9 @@ fn build_gmm_weight_only(
     let req = spec.req;
     let is_nvfp4 = matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4);
     let supports_fp8 = facts.supports_fp8;
-    // BF16 activations take each pair of weights made in BF16 at once (`fma.rn.bf16x2`, every family's): a code times
-    // its scale is exact in BF16, as in FP32.
+    // BF16 activations decode two E2M1 weights per single `fma.rn.bf16x2` using raised `scale * 2^118`:
+    // max `448 * 2^118 < 2^127` fits BF16 without overflow, `(e2m1 * 2^-126) * (scale * 2^118) =
+    // e2m1 * scale * 2^-8` is exact in BF16, and the epilogue restores `* 2^8` once per accumulator.
     let use_bf16x2_fma = is_nvfp4 && matches!(req.dtype, MmaDType::Bf16);
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let is_gated = req.epilogue.is_gated_packed();
@@ -3086,7 +3087,7 @@ fn build_gmm_weight_only(
     let (code_bits, block) = weight_only_codes(req.scale_mode);
     let k_grps = tile_k / block; // 1, 2, or 4
     let pack_scales_u32 = is_nvfp4 && k_grps == 4;
-    let hoist_nvfp4_scales = pack_scales_u32 && use_bf16x2_fma && supports_fp8 && n_atoms <= 2;
+    let hoist_nvfp4_scales = pack_scales_u32 && use_bf16x2_fma && supports_fp8 && n_atoms <= 4;
     let hoist_mxfp8_scales = !is_nvfp4 && k_grps == 2;
     let kg_shift = k_grps.trailing_zeros();
     let kg_mask = k_grps - 1;
@@ -3108,6 +3109,8 @@ fn build_gmm_weight_only(
     let default_scale_byte: u32 = if is_nvfp4 { 0 } else { 127 };
     let stage_stride = plan.stage_stride_bytes;
     let stages = plan.stages;
+    let gather_smem_off = stages * stage_stride;
+    debug_assert!(!has_gather || gather_smem_off + tile_m * 4 <= plan.smem_bytes);
     let reuse_scales_4 = async_scales && (2..=4).contains(&stages);
     let dt_tag = req.dtype.ptx_elem(); // "bf16" or "f16"
     let pack_op = if matches!(req.dtype, MmaDType::Bf16) {
@@ -3210,23 +3213,21 @@ fn build_gmm_weight_only(
     body.push(format!("and.b32 %r_l1, %r_l0, {a_swz_mask};"));
     body.push("shl.b32 %r_l1, %r_l1, 4;".into());
     if async_scales {
-        // 16B (NVFP4) or 8B (MXFP8) async scale staging is legal whenever `k_blks` and `sfb_all`
-        // are aligned to `async_scale_bytes` (`K % 256 == 0`).
-        let sc_mask = async_scale_bytes - 1;
-        body.push(format!("and.b32 %r_tmp, %r_kblks, {sc_mask};"));
+        // 8B `cp.async.ca` async scale staging is legal whenever `k_blks` and `sfb_all` are 8-byte
+        // aligned (`K % 128 == 0` for NVFP4; `K % 256 == 0` for MXFP8).
+        body.push("and.b32 %r_tmp, %r_kblks, 7;".into());
         body.push("setp.eq.u32 %p_sc16, %r_tmp, 0;".into());
         body.push("cvt.u32.u64 %r_tmp, %rd_sfb_all;".into());
-        body.push(format!("and.b32 %r_tmp, %r_tmp, {sc_mask};"));
+        body.push("and.b32 %r_tmp, %r_tmp, 7;".into());
         body.push("setp.eq.u32 %p_v, %r_tmp, 0;".into());
         body.push("and.pred %p_sc16, %p_sc16, %p_v;".into());
     }
     if use_bf16x2_fma {
-        // An E2M1 code's exponent and mantissa bits set under a BF16's exponent's lowest two bits read as that code times
-        // 2^-126 (its exponent bias 1, BF16's 127): times 2^126 (`%b_pk`), plus -0 (`%b_pz`), it is the code.
-        body.push("mov.b32 %b_pk, 0x7E807E80;".into());
+        // `-0.0` in both BF16 halves preserves signed zero on `fma.rn.bf16x2`.
         body.push("mov.b32 %b_pz, 0x80008000;".into());
     }
 
+    let tile_m_shift = tile_m.trailing_zeros();
     body.push("mov.u32 %r_g, 0;".into());
     body.push("mov.u32 %r_gtile_base, 0;".into());
     body.push("mov.u32 %r_my_tile, %r_cx;".into());
@@ -3251,9 +3252,12 @@ fn build_gmm_weight_only(
     body.push("@%p_empty bra L_GRP_NEXT;".into());
     body.push("sub.u32 %r_glen, %r_gend, %r_gstart;".into());
     body.push(format!("add.u32 %r_gtm, %r_glen, {};", tile_m - 1));
-    body.push(format!("div.u32 %r_gtm, %r_gtm, {tile_m};"));
+    body.push(format!("shr.u32 %r_gtm, %r_gtm, {tile_m_shift};"));
     body.push("mul.lo.u32 %r_gtiles, %r_gtm, %r_tn;".into());
     body.push("add.u32 %r_gtile_end, %r_gtile_base, %r_gtiles;".into());
+    // Skip 64-bit group base pointer math whenever this CTA owns no tiles in expert `%r_g`.
+    body.push("setp.ge.u32 %p_tdone, %r_my_tile, %r_gtile_end;".into());
+    body.push("@%p_tdone bra L_GRP_ADV;".into());
     emit_bank_group(&mut body, first);
     body.push(format!("cvt.u64.u32 %rd_ep_off, {gw};"));
     body.push("mul.lo.u64 %rd_ep_off, %rd_ep_off, %rd_w_stride;".into());
@@ -3299,6 +3303,30 @@ fn build_gmm_weight_only(
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
     }
 
+    if has_gather {
+        // Cache all `tile_m` resolved gather row indices once per tile in the SMEM trailer
+        // (`gather_smem_off`, `<= 256 B <= 1024 B` trailer) so every K-step reads SMEM.
+        body.push("bar.sync 0;".into());
+        body.push(format!("setp.lt.u32 %p_v, %r_tid, {tile_m};"));
+        body.push("@!%p_v bra L_GATH_CACHE_DONE;".into());
+        body.push("add.u32 %r_lr, %r_arow, %r_tid;".into());
+        body.push("setp.lt.u32 %p_r_in, %r_lr, %r_gend;".into());
+        body.push("mov.u32 %r_src_row, 0xFFFFFFFF;".into());
+        body.push("mul.wide.u32 %rd_ep_off, %r_lr, 4;".into());
+        body.push("add.u64 %rd_ep_ptr, %rd_gath, %rd_ep_off;".into());
+        body.push("@%p_r_in ld.global.u32 %r_src_row, [%rd_ep_ptr];".into());
+        body.push("setp.lt.u32 %p_k_in, %r_src_row, 0x80000000;".into());
+        body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
+        body.push("setp.lt.u32 %p_k_in, %r_src_row, %r_M_src;".into());
+        body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
+        body.push("selp.u32 %r_src_row, %r_src_row, 0xFFFFFFFF, %p_r_in;".into());
+        body.push("shl.b32 %r_dst, %r_tid, 2;".into());
+        body.push("add.u32 %r_dst, %r_dst, %r_smem;".into());
+        body.push(format!("st.shared.u32 [%r_dst + {gather_smem_off}], %r_src_row;"));
+        body.push("L_GATH_CACHE_DONE:".into());
+        body.push("bar.sync 0;".into());
+    }
+
     rings.push(Ring::Pipelined(emit_pipelined_mma_sync_k_loop(
         &mut body,
         stages,
@@ -3309,12 +3337,7 @@ fn build_gmm_weight_only(
             // 1. Stage `A[16, tile_k]` (`Bf16`/`F16`) via 16B `cp.async.cg`.
             body.push(format!("mul.lo.u32 %r_koff, {pk}, {a_row_bytes};"));
             let a_src = if has_gather {
-                TileRowSource::Gathered {
-                    base_row: "%r_arow",
-                    row_lim: "%r_gend",
-                    gather_ptr: "%rd_gath",
-                    m_src: "%r_M_src",
-                }
+                TileRowSource::GatheredCached { smem_base: "%r_smem", smem_off: gather_smem_off }
             } else {
                 TileRowSource::Direct { base_row: "%r_arow", row_lim: "%r_gend" }
             };
@@ -3389,13 +3412,13 @@ fn build_gmm_weight_only(
                     &format!("WMW_{itag}"),
                 );
             }
-            // 3. Stage `W_scales`: 16B `cp.async.cg` (NVFP4) or 8B `cp.async.ca` (MXFP8) when aligned (`%p_sc16`),
-            //    else byte-wise fallback. When `reuse_scales_4`, stage 0 & stage 1 scale slots act as a 2-slot
-            //    double buffer indexed by `(pk >> 2) & 1`, issuing the async scale load once every 4 K-steps.
+            // 3. Stage `W_scales`: 8B `cp.async.ca` when 8B-aligned (`%p_sc16`: every 2 K-steps for NVFP4,
+            //    every 4 K-steps for MXFP8), else byte-wise fallback.
             if async_scales {
                 body.push(format!("@!%p_sc16 bra L_WMS_SLOW_{itag};"));
                 if reuse_scales_4 {
-                    body.push(format!("and.b32 %r_tmp, {pk}, 3;"));
+                    let skip_mask = if is_nvfp4 { 1 } else { 3 };
+                    body.push(format!("and.b32 %r_tmp, {pk}, {skip_mask};"));
                     body.push("setp.ne.u32 %p_v, %r_tmp, 0;".into());
                     body.push(format!("@%p_v bra L_WMS_DONE_{itag};"));
                 }
@@ -3405,11 +3428,12 @@ fn build_gmm_weight_only(
                     body.push(format!("@!%p_v bra L_WMS_DONE_{itag};"));
                 }
                 body.push("mov.u32 %r_lr, %r_tid;".into());
-                body.push(format!("and.b32 %r_kblk, {pk}, 0xfffffffc;"));
+                let align_mask = if is_nvfp4 { "0xfffffffe" } else { "0xfffffffc" };
+                body.push(format!("and.b32 %r_kblk, {pk}, {align_mask};"));
                 body.push(format!("shl.b32 %r_kblk, %r_kblk, {kg_shift};"));
                 body.push("setp.lt.u32 %p_k_in, %r_kblk, %r_kblks;".into());
                 emit_resolve_tile_row(body, b_src, "%r_lr", None);
-                body.push(format!("selp.u32 %r_remk, {async_scale_bytes}, 0, %p_r_in;"));
+                body.push("selp.u32 %r_remk, 8, 0, %p_r_in;".into());
                 body.push("selp.u32 %r_kblk, %r_kblk, 0, %p_r_in;".into());
                 body.push("mul.wide.u32 %rd_ep_off, %r_lr, %r_kblks;".into());
                 body.push("cvt.u64.u32 %rd_ep_ptr, %r_kblk;".into());
@@ -3421,17 +3445,23 @@ fn build_gmm_weight_only(
                     body.push(format!("mad.lo.u32 %r_dst, %r_tmp, {stage_stride}, %r_smem;"));
                     body.push(format!("shl.b32 %r_tmp, %r_tid, {async_scale_shift};"));
                     body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
+                    if is_nvfp4 {
+                        body.push(format!("and.b32 %r_tmp, {pk}, 2;"));
+                        body.push(format!("shl.b32 %r_tmp, %r_tmp, {kg_shift};"));
+                        body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
+                    }
                     body.push(format!("add.u32 %r_dst, %r_dst, {};", a_bytes + w_codes_bytes));
                 } else {
                     body.push(format!("shl.b32 %r_dst, %r_tid, {async_scale_shift};"));
+                    if is_nvfp4 {
+                        body.push(format!("and.b32 %r_tmp, {pk}, 2;"));
+                        body.push(format!("shl.b32 %r_tmp, %r_tmp, {kg_shift};"));
+                        body.push("add.u32 %r_dst, %r_dst, %r_tmp;".into());
+                    }
                     body.push(format!("add.u32 %r_dst, %r_dst, {};", a_bytes + w_codes_bytes));
                     body.push(format!("add.u32 %r_dst, %r_dst, {psbase};"));
                 }
-                if async_scale_bytes == 16 {
-                    body.push("cp.async.cg.shared.global [%r_dst], [%rd_ep_ptr], 16, %r_remk;".into());
-                } else {
-                    body.push(format!("cp.async.ca.shared.global [%r_dst], [%rd_ep_ptr], {async_scale_bytes}, %r_remk;"));
-                }
+                body.push("cp.async.ca.shared.global [%r_dst], [%rd_ep_ptr], 8, %r_remk;".into());
                 body.push(format!("bra L_WMS_DONE_{itag};"));
                 body.push(format!("L_WMS_SLOW_{itag}:"));
             }
@@ -3541,20 +3571,25 @@ fn build_gmm_weight_only(
                     }
                     body.push(format!("ld.shared.u32 %r_ws_pack{ni}, [%r_baddr];"));
                     if hoist_nvfp4_scales {
-                        // Decode all 4 E4M3 scales for this `(ni)` row using 2 packed `cvt.rn.f16x2.e4m3x2` ops.
+                        // Decode all 4 E4M3 scales for this `(ni)` row using 2 packed `cvt.rn.f16x2.e4m3x2` ops,
+                        // raised by `2^118` (`0f7A800000`) so each nibble pair decodes in one `fma.rn.bf16x2`.
                         let ps_base = ni * 4;
                         body.push(format!("mov.b32 {{%h0, %h1}}, %r_ws_pack{ni};"));
                         body.push("cvt.rn.f16x2.e4m3x2 %b_qf16x2, %h0;".into());
                         body.push("mov.b32 {%h0, %h2}, %b_qf16x2;".into());
                         body.push("cvt.f32.f16 %f_sc, %h0;".into());
+                        body.push("mul.f32 %f_sc, %f_sc, 0f7A800000;".into());
                         body.push(format!("cvt.rn.bf16x2.f32 %b_ps_h{ps_base}, %f_sc, %f_sc;"));
                         body.push("cvt.f32.f16 %f_sc, %h2;".into());
+                        body.push("mul.f32 %f_sc, %f_sc, 0f7A800000;".into());
                         body.push(format!("cvt.rn.bf16x2.f32 %b_ps_h{}, %f_sc, %f_sc;", ps_base + 1));
                         body.push("cvt.rn.f16x2.e4m3x2 %b_qf16x2, %h1;".into());
                         body.push("mov.b32 {%h0, %h2}, %b_qf16x2;".into());
                         body.push("cvt.f32.f16 %f_sc, %h0;".into());
+                        body.push("mul.f32 %f_sc, %f_sc, 0f7A800000;".into());
                         body.push(format!("cvt.rn.bf16x2.f32 %b_ps_h{}, %f_sc, %f_sc;", ps_base + 2));
                         body.push("cvt.f32.f16 %f_sc, %h2;".into());
+                        body.push("mul.f32 %f_sc, %f_sc, 0f7A800000;".into());
                         body.push(format!("cvt.rn.bf16x2.f32 %b_ps_h{}, %f_sc, %f_sc;", ps_base + 3));
                     }
                     body.push(format!("mul.lo.u32 %r_wbaddr{ni}, %r_brow, {w_smem_row_bytes};"));
@@ -3665,6 +3700,7 @@ fn build_gmm_weight_only(
                                 emit_e4m3_byte_to_f32(body, "%r_wb", "%f_sc");
                             }
                             if use_bf16x2_fma {
+                                body.push("mul.f32 %f_sc, %f_sc, 0f7A800000;".into());
                                 body.push("cvt.rn.bf16x2.f32 %b_ps, %f_sc, %f_sc;".into());
                             }
                             "%b_ps".to_string()
@@ -3686,16 +3722,15 @@ fn build_gmm_weight_only(
                                 body.push(format!("ld.shared.u8 %r_wb, [{wb_base} + {byte_off}];"));
                             }
                             if use_bf16x2_fma {
+                                body.push("and.b32 %b_pa, %r_wb, 15;".into());
                                 body.push("shl.b32 %b_pb, %r_wb, 12;".into());
                                 body.push("and.b32 %b_pb, %b_pb, 0x000F0000;".into());
-                                body.push("and.b32 %b_pa, %r_wb, 15;".into());
                                 body.push("or.b32 %b_pa, %b_pa, %b_pb;".into());
-                                body.push("and.b32 %b_pb, %b_pa, 0x00080008;".into());
-                                body.push("shl.b32 %b_pb, %b_pb, 12;".into());
-                                body.push("and.b32 %b_pa, %b_pa, 0x00070007;".into());
+                                body.push("shl.b32 %b_pb, %b_pa, 12;".into());
+                                body.push("and.b32 %b_pb, %b_pb, 0x80008000;".into());
                                 body.push("shl.b32 %b_pa, %b_pa, 6;".into());
+                                body.push("and.b32 %b_pa, %b_pa, 0x01C001C0;".into());
                                 body.push("or.b32 %b_pa, %b_pa, %b_pb;".into());
-                                body.push("fma.rn.bf16x2 %b_pa, %b_pa, %b_pk, %b_pz;".into());
                                 body.push(format!("fma.rn.bf16x2 {fb_reg}, %b_pa, {ps_reg}, %b_pz;"));
                             } else {
                                 body.push("and.b32 %r_tmp, %r_wb, 15;".into());
@@ -3809,6 +3844,10 @@ fn build_gmm_weight_only(
                 body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
                 body.push(format!("and.pred %p_store, {r_ok}, %p_col_ok;"));
                 body.push(format!("@!%p_store bra L_WME_G_{mi}_{sub};"));
+                if use_bf16x2_fma {
+                    body.push(format!("mul.f32 {gr}, {gr}, 0f43800000;"));
+                    body.push(format!("mul.f32 {ur}, {ur}, 0f43800000;"));
+                }
                 emit_apply_gated_input_scales_f32(
                     &mut body, &gr, &ur, "%r_gcol", "%r_ldo", spec.epilogue_scales, b_col_ptr,
                 );
@@ -3831,6 +3870,9 @@ fn build_gmm_weight_only(
                     body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
                     body.push(format!("and.pred %p_store, {r_ok}, %p_col_ok;"));
                     body.push(format!("@!%p_store bra L_WME_{mi}_{ni}_{sub};"));
+                    if use_bf16x2_fma {
+                        body.push(format!("mul.f32 {reg}, {reg}, 0f43800000;"));
+                    }
                     emit_apply_epilogue_input_scales_f32(
                         &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
                     );
@@ -3887,7 +3929,7 @@ fn build_gmm_weight_only(
             PtxType::B32,
             &[
                 "%r_fb0", "%r_fb1", "%b_qf16x2",
-                "%b_pa", "%b_pb", "%b_ps", "%b_pk", "%b_pz",
+                "%b_pa", "%b_pb", "%b_ps", "%b_pz",
             ],
         ),
         PtxRegDecl::bank(PtxType::U32, "%r_ws_pack", n_atoms),
@@ -4012,7 +4054,7 @@ pub fn plan_grouped_gmm_called(
     let req = spec.req;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
-    let exec_family = if is_weight_only {
+    let exec_family = if is_weight_only && plan.tmem_columns == 0 {
         NvidiaIsaFamily::AmpereAdaMmaSync
     } else {
         plan.exec_family()
@@ -4110,7 +4152,11 @@ pub fn emit_grouped_gmm_ptx_called(
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
     let (b_kn_swz, kernel_name, params) = (planned.b_kn_swz, planned.kernel_name, planned.params);
     let kernel = if spec.req.scale_mode.is_weight_only() {
-        build_gmm_weight_only(spec, plan, facts, kernel_name, params, call)
+        if plan.tmem_columns > 0 {
+            super::weight_only::build_tcgen05_weight_only(spec, plan, facts, kernel_name, params, call)
+        } else {
+            build_gmm_weight_only(spec, plan, facts, kernel_name, params, call)
+        }
     } else {
         match planned.exec_family {
             NvidiaIsaFamily::BlackwellTcgen05Tmem => {

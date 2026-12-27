@@ -362,17 +362,7 @@ impl Client {
 
     /// The devices that a program for `count` runs on: those `asked` for, or the first `count`.
     fn devices_for(&self, count: u32, asked: &[i64]) -> Result<Vec<i64>, Error> {
-        let count = count as usize;
-        let devices = if asked.is_empty() { self.devices().get(..count) } else { Some(asked) };
-        let devices = devices.ok_or_else(|| {
-            Error::precondition(format!("a program for {count} devices, of which there are {}", self.devices().len()))
-        })?;
-        if devices.len() != count || (1..count).any(|nth| devices[..nth].contains(&devices[nth]))
-            || devices.iter().any(|device| !self.devices().contains(device))
-        {
-            return Err(Error::invalid(format!("the devices {devices:?} for a program for {count}")));
-        }
-        Ok(devices.to_vec())
+        devices_for_list(self.devices(), count, asked)
     }
 
     /// `compiled`, made of `code` under `options`, ready to run on `devices`.
@@ -383,7 +373,18 @@ impl Client {
         let local = team.local_devices().collect();
         let loaded = self.backend.load(Arc::clone(&compiled), team.clone())?;
         let backend = Arc::clone(&self.backend);
-        Ok(Executable { backend, compiled, devices, local, team, code, options, loaded: Mutex::new(Some(loaded)) })
+        let target_device = backend.target().device;
+        Ok(Executable {
+            backend: Some(backend),
+            target_device,
+            compiled,
+            devices,
+            local,
+            team,
+            code,
+            options,
+            loaded: Mutex::new(Some(loaded)),
+        })
     }
 
     /// A tensor in `device`'s memory `space` with these elements, in row-major order.
@@ -547,9 +548,26 @@ impl Buffer {
     }
 }
 
-/// A program compiled for some devices.
+/// The devices in `available` that a program for `count` runs on: those `asked` for, or the first `count`.
+fn devices_for_list(available: &[i64], count: u32, asked: &[i64]) -> Result<Vec<i64>, Error> {
+    let count = count as usize;
+    let devices = if asked.is_empty() { available.get(..count) } else { Some(asked) };
+    let devices = devices.ok_or_else(|| {
+        Error::precondition(format!("a program for {count} devices, of which there are {}", available.len()))
+    })?;
+    if devices.len() != count
+        || (1..count).any(|nth| devices[..nth].contains(&devices[nth]))
+        || devices.iter().any(|device| !available.contains(device))
+    {
+        return Err(Error::invalid(format!("the devices {devices:?} for a program for {count}")));
+    }
+    Ok(devices.to_vec())
+}
+
+/// A program compiled for some devices (loaded on a client, or compiled offline for AOT serialization).
 pub struct Executable {
-    backend: Arc<dyn Backend>,
+    backend: Option<Arc<dyn Backend>>,
+    target_device: Option<rime_xla::wire::DeviceTarget>,
     team: Team,
     compiled: Arc<Compiled>,
     devices: Vec<i64>,
@@ -558,11 +576,32 @@ pub struct Executable {
     /// What it was compiled from, and under which options.
     code: Vec<u8>,
     options: Vec<u8>,
-    /// `None` once it was deleted.
+    /// `None` once deleted, or for an offline AOT executable not bound to a live client.
     loaded: Mutex<Option<Arc<dyn Loaded>>>,
 }
 
 impl Executable {
+    /// Compiles a module offline against `target` without a live backend or GPU, suitable for
+    /// `PJRT_Compile`, memory/cost inspection, and `PJRT_Executable_Serialize`.
+    pub fn compile_offline(target: &Target, code: &[u8], options: &[u8]) -> Result<Self, Error> {
+        let read = Options::read(options)?;
+        let compiled = Arc::new(compile(Program::read(code)?, &read, target)?);
+        let devices = devices_for_list(&target.devices, read.partitions, &read.devices)?;
+        let team = Team::new(&devices, &target.topology, None, &compiled.fingerprint)?;
+        let local = team.local_devices().collect();
+        Ok(Self {
+            backend: None,
+            target_device: target.device,
+            team,
+            compiled,
+            devices,
+            local,
+            code: code.to_vec(),
+            options: options.to_vec(),
+            loaded: Mutex::new(None),
+        })
+    }
+
     pub fn compiled(&self) -> &Compiled {
         &self.compiled
     }
@@ -582,7 +621,7 @@ impl Executable {
 
     /// Bytes that [`Client::deserialize`] makes it of again, in another process of this build of the plugin.
     pub fn serialize(&self) -> Result<Vec<u8>, Error> {
-        serial::write(&self.compiled, (&self.code, &self.options), &self.devices, self.backend.target().device.as_ref())
+        serial::write(&self.compiled, (&self.code, &self.options), &self.devices, self.target_device.as_ref())
     }
 
     pub fn delete(&self) {
@@ -594,7 +633,18 @@ impl Executable {
     }
 
     pub fn code_bytes(&self) -> usize {
-        lock(&self.loaded).as_ref().map_or(0, |loaded| loaded.code_bytes())
+        if let Some(loaded) = lock(&self.loaded).as_ref() {
+            return loaded.code_bytes();
+        }
+        // Offline executable: report distinct emitted PTX bytes across all launches.
+        let mut seen = std::collections::HashSet::new();
+        let mut bytes = 0usize;
+        serial::each_kernel(&self.compiled.steps, &mut |kernel| {
+            if seen.insert(Arc::as_ptr(kernel)) {
+                bytes += kernel.launches.iter().map(|launch| launch.code.ptx.len()).sum::<usize>();
+            }
+        });
+        bytes
     }
 
     /// The shapes of its results, as each device has them.
@@ -624,6 +674,10 @@ impl Executable {
     pub(crate) fn execute_with(
         &self, invocation: Invocation, args: &[&Buffer], keep: &[i64], transfers: &[Arc<dyn Transfers>],
     ) -> Result<Vec<(Vec<Buffer>, Event)>, Error> {
+        let backend = self
+            .backend
+            .as_ref()
+            .ok_or_else(|| Error::precondition("an offline executable must be loaded before execution"))?;
         let loaded = lock(&self.loaded).clone();
         let loaded = loaded.ok_or_else(|| Error::precondition("the program was deleted"))?;
         let Compiled { tensors, inputs, aliases, results: shapes, .. } = &*self.compiled;
@@ -642,7 +696,7 @@ impl Executable {
         for (nth, arg) in args.iter().enumerate() {
             let (own, device) = of(nth);
             let wanted = &tensors[inputs[own]].shape;
-            if !same(&arg.backend, &self.backend) {
+            if !same(&arg.backend, backend) {
                 return Err(Error::invalid(format!("argument {own} is of another client than the program")));
             }
             if arg.space != taken_in[own] {
@@ -705,7 +759,7 @@ impl Executable {
         let mut ready: Vec<Event> = args.iter().map(|arg| arg.ready.clone()).collect();
         // The backend orders a kept argument's private copy after its producer.
         for nth in kept {
-            (memory[nth], ready[nth]) = self.backend.duplicate(&memory[nth], (of(nth).1, args[nth].space), &ready[nth])?;
+            (memory[nth], ready[nth]) = backend.duplicate(&memory[nth], (of(nth).1, args[nth].space), &ready[nth])?;
         }
         let spaces = &self.compiled.program.main().spaces;
         let mut runs = Vec::with_capacity(self.local.len());
@@ -718,7 +772,7 @@ impl Executable {
             }
             let mut outputs = Vec::with_capacity(over.len());
             for ((over, shape), space) in over.into_iter().zip(shapes).zip(spaces) {
-                outputs.push(over.map_or_else(|| self.backend.allocate(*device, *space, shape.bytes()), Ok)?);
+                outputs.push(over.map_or_else(|| backend.allocate(*device, *space, shape.bytes()), Ok)?);
             }
             let after = ready[own].iter().filter(|event| event.outcome().is_none_or(|over| over.is_err()));
             let transfers = transfers.get(nth).cloned();
@@ -733,7 +787,7 @@ impl Executable {
         let results = outputs.into_iter().zip(ends).zip(&self.local).map(|((outputs, end), device)| {
             let results = outputs.into_iter().zip(shapes).zip(spaces);
             let results = results.map(|((memory, shape), space)| {
-                Buffer::new(&self.backend, shape.clone(), (*device, *space), memory, end.clone())
+                Buffer::new(backend, shape.clone(), (*device, *space), memory, end.clone())
             });
             (results.collect(), end.clone())
         });

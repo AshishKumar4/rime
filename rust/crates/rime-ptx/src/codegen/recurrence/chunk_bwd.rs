@@ -24,9 +24,8 @@ use crate::codegen::abi::{
     AliasRule, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
-use crate::codegen::gemm::epilogue::emit_tmem_barrier;
 use crate::codegen::prefetch::{
-    Copies, StepRing, emit_shared_ring, insert_tmem_free, with_ring_registers,
+    Copies, StepRing, emit_shared_ring, with_ring_registers,
 };
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
@@ -49,7 +48,7 @@ use crate::codegen::recurrence::heads::{
 };
 use crate::codegen::recurrence::plan::{
     ChunkBwdSmemLayout, RecurrenceKernelKind, RecurrencePlanError,
-    RecurrencePlanRequest, resident_backward_tiles, round_tmem_cols,
+    RecurrencePlanRequest, resident_backward_tiles,
 };
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::primitives::io_to_buffer_dtype;
@@ -846,9 +845,6 @@ impl Accumulators {
 pub(super) use Accumulators::Slice as SLICE;
 use Accumulators::Gram as GRAM;
 
-/// The column of `GRAM`: a slice has at most as many.
-const GRAM_COLUMN: u32 = 64;
-
 /// An independent warpgroup product spans the operand's columns in
 /// one instruction. A warp slice and a tensor-memory slice reuse a
 /// chunk's worth of accumulators at a time.
@@ -1071,15 +1067,10 @@ pub(super) enum Contribution {
 }
 
 impl Carry {
-    fn tmem(&self) -> bool {
-        self.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
-    }
-
-    /// Per thread, a 64-row stripe is a register per two columns on the
-    /// warpgroup layout (two rows of two values per eight columns), or
-    /// a whole row in the tcgen05 row layout.
+    /// Per thread, a 64-row stripe is a register per two columns on the warp tensor cores' layout (two rows of two
+    /// values per eight columns).
     fn offset(&self, row: u32, col: u32) -> u32 {
-        (row / 64 * self.values + col) / if self.tmem() { 1 } else { 2 }
+        (row / 64 * self.values + col) / 2
     }
 
     pub(super) fn names(&self) -> impl Iterator<Item = String> {
@@ -1103,47 +1094,33 @@ impl Carry {
             });
             return;
         }
-        self.fragments(body, tag, |body, a, b, _| visit(body, a, b));
+        self.fragments(body, |body, a, b, _| visit(body, a, b));
     }
 
     /// Pairs in the same key row share a decay exponent. Mark the
     /// first pair of the row so it can load that exponent once.
     pub(super) fn fragments(
-        &self, body: &mut Vec<String>, tag: &str, visit: impl Fn(&mut Vec<String>, &str, &str, bool),
+        &self, body: &mut Vec<String>, visit: impl Fn(&mut Vec<String>, &str, &str, bool),
     ) {
-        let rows: &[&str] = if self.tmem() { &["%r_lrow"] } else { &["%r_row0", "%r_row1"] };
-        if self.tmem() {
-            body.push(format!("@!%p_lrow_ok bra L_ROW_END_{tag};"));
-        }
-        let stride = if self.tmem() { 2 } else { 8 };
         for d in (0..self.padded).step_by(64) {
-            for (r, row) in rows.iter().enumerate() {
+            for (r, row) in ["%r_row0", "%r_row1"].into_iter().enumerate() {
                 body.push(format!("add.u32 %r_lr, {row}, {d};"));
-                for col in (0..self.values).step_by(stride) {
-                    if self.tmem() {
-                        body.push(format!("mov.u32 %r_lc, {col};"));
-                    } else {
-                        body.push(format!("add.u32 %r_lc, %r_c2, {col};"));
-                    }
+                for col in (0..self.values).step_by(8) {
+                    body.push(format!("add.u32 %r_lc, %r_c2, {col};"));
                     let reg = self.offset(d, col) + 2 * r as u32;
                     visit(body, &format!("%f_carry{reg}"), &format!("%f_carry{}", reg + 1), col == 0);
                 }
             }
         }
-        if self.tmem() {
-            body.push(format!("L_ROW_END_{tag}:"));
-        }
     }
 
-    /// The other key of the same pair at the same two value columns.
-    /// Adjacent rows map to adjacent lanes on tcgen05 and to neighbouring
-    /// groups of four lanes in the register fragments of mma and wgmma.
+    /// The other key of the same pair at the same two value columns: adjacent rows map to neighbouring groups of
+    /// four lanes in the register fragments of mma and wgmma.
     fn partner(&self, body: &mut Vec<String>, values: [&str; 2], peer: &[&str]) {
         if self.registers {
-            let (stride, mask) = if self.tmem() { (1, "0x0000ffff") } else { (4, "0xffffffff") };
             for (source, dest) in values.into_iter().zip(peer) {
                 body.push(format!("mov.b32 %r_pk0, {source};"));
-                body.push(format!("shfl.sync.bfly.b32 %r_pk1, %r_pk0, {stride}, 31, {mask};"));
+                body.push("shfl.sync.bfly.b32 %r_pk1, %r_pk0, 4, 31, 0xffffffff;".into());
                 body.push(format!("mov.b32 {dest}, %r_pk1;"));
             }
         } else {
@@ -1155,7 +1132,7 @@ impl Carry {
     }
 
     fn direct(&self) -> bool {
-        self.registers && !self.tmem()
+        self.registers
     }
 
     /// Add a write to the forward state or a read to its adjoint.
@@ -1171,7 +1148,7 @@ impl Carry {
             Contribution::QueryLow => ("QDO_LO", "%r_do_addr", SmemAccumMode::Add),
             Contribution::Erase => ("WDV", "%r_do_addr", SmemAccumMode::Sub),
         };
-        let matrix = matches!(self.family, NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem);
+        let matrix = self.family == NvidiaIsaFamily::HopperWgmmaTma;
         for col in (0..self.values).step_by(64) {
             let n = (self.values - col).min(64);
             let tag = format!("{name}_{row}_{col}");
@@ -1192,24 +1169,10 @@ impl Carry {
         }
     }
 
+    /// A slice's product, accumulated apart (`direct` none: a carry in shared memory), into the carry.
     fn drain(&self, body: &mut Vec<String>, n: u32, at: (u32, u32), mode: SmemAccumMode, tag: &str) {
         let (row, col) = at;
-        if !self.registers {
-            emit_drain_tc_to_smem_f32(body, self.family, n, "%r_carry_addr", row, col, self.values, Some(mode), tag);
-            return;
-        }
-        let op = match mode { SmemAccumMode::Add => "add", SmemAccumMode::Sub => "sub" };
-        let base = self.offset(row, col);
-        let count = self.offset(0, n);
-        for i in 0..count {
-            if i % 8 == 0 {
-                emit_tmem_eight(body, i);
-            }
-            let product = i % 8;
-            let carry = base + i;
-            body.push(format!("{op}.f32 %f_carry{carry}, %f_carry{carry}, %f_c{product};"));
-        }
-        body.push("tcgen05.fence::before_thread_sync;".into());
+        emit_drain_tc_to_smem_f32(body, self.family, n, "%r_carry_addr", row, col, self.values, Some(mode), tag);
     }
 }
 
@@ -1220,7 +1183,7 @@ impl Carry {
 fn emit_gated_adjoint(
     body: &mut Vec<String>, carry: &Carry, spec: ChunkRecurrenceBwdSpec, scale: f32, ex2: &str,
 ) {
-    let matrix = matches!(carry.family, NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem);
+    let matrix = carry.family == NvidiaIsaFamily::HopperWgmmaTma;
     let documents = documents_within(spec);
     // The same register footprint as the residual of one 64-key tile
     // fits a residual and the original matrix for two or more value stripes.
@@ -1327,9 +1290,8 @@ impl MatrixResult {
             if score {
                 score_row(body, spec, "%r_lrow");
             }
-            let first = if held { GRAM_COLUMN } else { 0 };
             for col in (0..CHUNK).step_by(8) {
-                emit_tmem_eight(body, first + col);
+                emit_tmem_eight(body, col);
                 body.push(format!("@!%p_lrow_ok bra L_MATRIX_{col};"));
                 if score {
                     for off in [0, 4] {
@@ -1483,6 +1445,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<(PlannedRecurrenceKernel, ChunkBwdSmemLayout), RecurrencePlanError> {
+    let facts = super::walk_facts(facts)?;
     if facts.target_sm != spec.target_sm {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
@@ -1506,10 +1469,6 @@ fn plan_chunk_bwd_dq_dh_internal(
     let bv = plan.value_block;
     let threads = plan.threads_per_block; // 128
     plan.stages = spec.stages(plan.stages);
-    if spec.score_tape && plan.tmem_columns != 0 {
-        // Only one product slice is live. The readout already formed QK.
-        plan.tmem_columns = round_tmem_cols(bv.min(c))?;
-    }
     let layout = resident_backward_tiles(req, facts, false, c, bv)?;
     if plan.stages == 1 {
         plan.smem_bytes = layout.total_bytes;
@@ -1676,9 +1635,8 @@ pub fn emit_scaled_query_adjoint(
     let req = spec.req;
     let (hv, hk) = (req.num_heads, spec.key_heads());
     let family = plan.family;
-    let is_bw = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
     let is_hopper = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
-    let core_matrix = is_bw || is_hopper;
+    let core_matrix = is_hopper;
     let c = plan.chunk_size; // 64
     let dk = req.key_dim;
     let dk_pad = align_up(dk, 64);
@@ -1784,36 +1742,7 @@ pub fn emit_scaled_query_adjoint(
     body.push(format!("add.u32 %r_carry_addr, %r_smem_base, {dh_f32_off};"));
     body.push(format!("add.u32 %r_dh16_addr, %r_smem_base, {dh_16_off};"));
 
-    if is_bw {
-        body.push("add.u32 %r_bar_mma, %r_smem_base, 0;".into());
-        body.push("add.u32 %r_taddr, %r_smem_base, 64;".into());
-        body.push("@!%p_w0 bra L_BW_ALLOC_DONE;".into());
-        body.push(format!(
-            "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r_taddr], {};",
-            plan.tmem_columns
-        ));
-        body.push("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;".into());
-        body.push("L_BW_ALLOC_DONE:".into());
-        body.push("@!%p_t0 bra L_BW_MB_DONE;".into());
-        body.push("mbarrier.init.shared::cta.b64 [%r_bar_mma], 1;".into());
-        body.push("L_BW_MB_DONE:".into());
-        body.push("fence.proxy.async.shared::cta;".into());
-        body.push("bar.sync 0;".into());
-        body.push("tcgen05.fence::after_thread_sync;".into());
-        body.push("ld.shared.u32 %r_tmem, [%r_taddr];".into());
-        if !spec.score_tape && !by_threads {
-            body.push(format!("add.u32 %r_tmem_gram, %r_tmem, {GRAM_COLUMN};"));
-        }
-        body.push("shl.b32 %r_tmem_row, %r_warp, 21;".into());
-        body.push("add.u32 %r_tmem_row, %r_tmem_row, %r_tmem;".into());
-        emit_tcgen05_local_row_map(
-            &mut body, 64, "%r_tid", "%r_warp", "%r_lrow", "%p_lrow_ok", "%r_tmp",
-        );
-        body.push("selp.u32 %r_lrow, %r_lrow, 0, %p_lrow_ok;".into());
-        body.push("mov.u32 %r_turn, 0;".into());
-    } else {
-        emit_non_bw_lane_setup(&mut body);
-    }
+    emit_non_bw_lane_setup(&mut body);
 
     // Initialize `smem_dh_f32[dk_pad, bv]` from `p_dh_final[bh, :, v_off..]` or `0.0`.
     body.push(format!("mul.wide.u32 %rd_dh_bh, %r_bh, {};", dk * dv * 4));
@@ -1994,29 +1923,26 @@ pub fn emit_scaled_query_adjoint(
             gram::emit(body, spec, dk_pad, core_matrix, threads, gram::Product::Readout);
         } else if !spec.score_tape {
             // Tensor-core `S = Q_c @ K_c^T` (`[64, dk_pad] @ [64, dk_pad]^T`).
-            // Without decay or documents, steps 3-4 are skipped and `QDO_0_0` runs next on a disjoint TMEM
-            // column without modifying `Q_c` or `K_c`, so Blackwell overlaps both before waiting.
+            // Without decay or documents, steps 3-4 are skipped and `QDO_0_0` runs next without modifying `Q_c`
+            // or `K_c`.
             emit_rec_bwd_tc_mma_ss(
                 body, family, GRAM, req.dtype, c, dk_pad, "%r_q_addr", 0, dk_pad * 2, false,
-                "%r_k_addr", 0, dk_pad * 2, false, false, is_bw && !scaled, "S_QK",
+                "%r_k_addr", 0, dk_pad * 2, false, false, false, "S_QK",
             );
         }
-        if !spec.score_tape && !by_threads && !is_bw {
+        if !spec.score_tape && !by_threads {
             // Keep the pairs in registers while dH still reads Q.
             scores.emit(body, family, spec);
         }
-        if spec.score_tape || by_threads || !is_bw {
-            // From here `dH` accumulates and decays scale `K_c` and `Q_c` in place. A `tcgen05` product ends so.
-            if core_matrix {
-                body.push("fence.proxy.async.shared::cta;".into());
-            }
-            body.push("bar.sync 0;".into());
+        // From here `dH` accumulates and decays scale `K_c` and `Q_c` in place.
+        if core_matrix {
+            body.push("fence.proxy.async.shared::cta;".into());
         }
+        body.push("bar.sync 0;".into());
 
         // The tape already consumed the terminal decay. The readout
         // used Q and K unscaled, so only now can they change in place.
         if scaled {
-
             emit_each_quad(body, c, dk, threads, "QKDEC", |body| {
                 decay_columns(body, spec, core_matrix, false);
                 if !split_query {
@@ -2065,17 +1991,13 @@ pub fn emit_scaled_query_adjoint(
         if spec.score_tape {
             delayed(body, "%rd_scores", gram, c, (c, c), 0, "SCORES");
         } else if !by_threads {
-            if is_bw {
-                scores.emit(body, family, spec);
-            } else {
-                for g in 0..c / 8 {
-                    body.push(format!("add.u32 %r_dc, %r_c2, {};", g * 8));
-                    body.push("shl.b32 %r_lcb, %r_dc, 1;".into());
-                    for (ri, row) in ["%r_row0", "%r_row1"].into_iter().enumerate() {
-                        let pair = 2 * g + ri as u32;
-                        emit_tile_addr(body, core_matrix, "%r_q_addr", row, "%r_lcb", c * 2);
-                        body.push(format!("st.shared.b32 [%r_saddr], %b_gram{pair};"));
-                    }
+            for g in 0..c / 8 {
+                body.push(format!("add.u32 %r_dc, %r_c2, {};", g * 8));
+                body.push("shl.b32 %r_lcb, %r_dc, 1;".into());
+                for (ri, row) in ["%r_row0", "%r_row1"].into_iter().enumerate() {
+                    let pair = 2 * g + ri as u32;
+                    emit_tile_addr(body, core_matrix, "%r_q_addr", row, "%r_lcb", c * 2);
+                    body.push(format!("st.shared.b32 [%r_saddr], %b_gram{pair};"));
                 }
             }
             if core_matrix {
@@ -2103,55 +2025,28 @@ pub fn emit_scaled_query_adjoint(
                 body, family, SLICE, req.dtype, nt, dk_pad, "%r_k_addr", 0, dk_pad * 2, false,
                 "%r_dh16_addr", dh_sl, bv * 2, true, true, false, &format!("DV_INTER_{bv_idx}"),
             );
-            if req.delta_rule && !is_bw {
+            if req.delta_rule {
                 // Every warp has read this slice of `dO_c` before it is replaced.
                 body.push("bar.sync 0;".into());
             }
             // Store finalized FP32 `dV_new[64, nt]` to `p_dv_new[bh, c*C.., v_off + bv_off..]`.
-            if is_bw {
-                for c8 in 0..(nt / 8) {
-                    let col0 = c8 * 8;
-                    emit_tmem_eight(body, col0);
-                    if c8 + 1 == nt / 8 {
-                        // The next product may overwrite these columns while the last of them are stored.
-                        emit_tmem_barrier(body, 1);
-                    }
-                    body.push(format!("@!%p_lrow_ok bra L_BDV_{bv_idx}_{c8};"));
-                    for pair in 0..4u32 {
-                        let (hi, lo) = (pair * 2 + 1, pair * 2);
-                        body.push(format!("{pack_op} %r_pk{pair}, %f_c{hi}, %f_c{lo};"));
-                    }
-                    emit_row_address(
-                        body, "%rd_dvn_c", "%r_lrow", token_stride(hv, dv) * 2, Column::At(bv_off + col0), 2,
-                    );
-                    body.push("setp.lt.u32 %p_rowok, %r_lrow, %r_valid;".into());
-                    body.push("@%p_rowok st.global.v4.b32 [%rd_ptr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
+            for g in 0..(nt / 8) {
+                let r0 = g * 4;
+                for (ri, row_r) in [(0u32, "%r_row0"), (1u32, "%r_row1")] {
+                    let f = r0 + ri * 2;
+                    body.push(format!("{pack_op} %r_pk0, %f_c{}, %f_c{f};", f + 1));
+                    body.push(format!("add.u32 %r_dc, %r_c2, {};", bv_off + g * 8));
+                    emit_row_address(body, "%rd_dvn_c", row_r, token_stride(hv, dv) * 2, Column::Of("%r_dc"), 2);
+                    body.push(format!("setp.lt.u32 %p_rowok, {row_r}, %r_valid;"));
+                    body.push("@%p_rowok st.global.b32 [%rd_ptr], %r_pk0;".into());
                     if req.delta_rule {
-                        body.push(format!("mov.u32 %r_lcb, {};", (bv_off + col0) * 2));
-                        emit_core_matrix_addr(body, "%r_saddr", "%r_do_addr", "%r_lrow", "%r_lcb", bv * 2);
-                        body.push("st.shared.v4.b32 [%r_saddr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
-                    }
-                    body.push(format!("L_BDV_{bv_idx}_{c8}:"));
-                }
-            } else {
-                for g in 0..(nt / 8) {
-                    let r0 = g * 4;
-                    for (ri, row_r) in [(0u32, "%r_row0"), (1u32, "%r_row1")] {
-                        let f = r0 + ri * 2;
-                        body.push(format!("{pack_op} %r_pk0, %f_c{}, %f_c{f};", f + 1));
-                        body.push(format!("add.u32 %r_dc, %r_c2, {};", bv_off + g * 8));
-                        emit_row_address(body, "%rd_dvn_c", row_r, token_stride(hv, dv) * 2, Column::Of("%r_dc"), 2);
-                        body.push(format!("setp.lt.u32 %p_rowok, {row_r}, %r_valid;"));
-                        body.push("@%p_rowok st.global.b32 [%rd_ptr], %r_pk0;".into());
-                        if req.delta_rule {
-                            body.push("shl.b32 %r_lcb, %r_dc, 1;".into());
-                            emit_tile_addr(body, core_matrix, "%r_do_addr", row_r, "%r_lcb", bv * 2);
-                            if carry.direct() {
-                                // Only the matrix operand is negative. The gradient returned above is unchanged.
-                                body.push("xor.b32 %r_pk0, %r_pk0, 0x80008000;".into());
-                            }
-                            body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
+                        body.push("shl.b32 %r_lcb, %r_dc, 1;".into());
+                        emit_tile_addr(body, core_matrix, "%r_do_addr", row_r, "%r_lcb", bv * 2);
+                        if carry.direct() {
+                            // Only the matrix operand is negative. The gradient returned above is unchanged.
+                            body.push("xor.b32 %r_pk0, %r_pk0, 0x80008000;".into());
                         }
+                        body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
                     }
                 }
             }
@@ -2251,10 +2146,6 @@ pub fn emit_scaled_query_adjoint(
     let copies = Copies::CpAsync { tensor_cores: core_matrix };
     emit_shared_ring(&mut body, ring, copies, "L_CHUNK_END", &load, &step, &|_| {});
     body.push("L_CHUNK_END:".into());
-    if is_bw {
-        let end = body.len();
-        insert_tmem_free(&mut body, end, ("%r_tmem", plan.tmem_columns), 1, "%p_w0");
-    }
 
     // Store final `dH_0[bh, :, v_off..]` to `p_dh0` (a forked call's slots took their gradients as they went).
     if !forked {
@@ -2311,7 +2202,7 @@ pub fn emit_scaled_query_adjoint(
         PtxRegDecl::named(
             PtxType::B32,
             &[
-                "%r_idesc", "%r_tmem", "%r_tmem_gram", "%r_a0", "%r_a1", "%r_a2", "%r_a3", "%r_b0", "%r_b1",
+                "%r_idesc", "%r_a0", "%r_a1", "%r_a2", "%r_a3", "%r_b0", "%r_b1",
                 "%r_pk0", "%r_pk1", "%r_pk2", "%r_pk3",
             ],
         ),
@@ -2321,7 +2212,7 @@ pub fn emit_scaled_query_adjoint(
                 "%r_B", "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_b", "%r_h", "%r_hk",
                 "%r_voff", "%r_valid", "%r_last", "%r_valid_ld", "%r_last_ld", "%r_g_word",
                 "%r_smem_base", "%r_g_addr", "%r_q_addr", "%r_k_addr", "%r_do_addr", "%r_s_addr",
-                "%r_dha", "%r_carry_addr", "%r_dh16_addr", "%r_bar_mma", "%r_taddr", "%r_tmem_row",
+                "%r_dha", "%r_carry_addr", "%r_dh16_addr",
                 "%r_tcol", "%r_lrow", "%r_par", "%r_tmp", "%r_grp", "%r_clane", "%r_c2", "%r_row0",
                 "%r_row1", "%r_lm_arow", "%r_lm_acol", "%r_lm_brow", "%r_lm_bcol", "%r_lm_atrow",
                 "%r_lm_atcol", "%r_i", "%r_d", "%r_lr", "%r_lc", "%r_lcb", "%r_dcb", "%r_dr",
@@ -2345,7 +2236,7 @@ pub fn emit_scaled_query_adjoint(
     ]);
     if by_threads {
         reg_decls.extend(gram::registers());
-    } else if !is_bw {
+    } else {
         reg_decls.push(PtxRegDecl::bank(PtxType::B32, "%b_gram", c / 4));
     }
     if split_query {

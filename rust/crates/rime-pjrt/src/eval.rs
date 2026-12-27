@@ -384,7 +384,7 @@ pub(crate) fn compute(
                 element.copy_from_slice(&from[i * size..][..size]);
             }
         }
-        Op::Bitcast | Op::Reshape => out.copy_from_slice(ins[0]),
+        Op::Bitcast | Op::BitcastBytes | Op::Reshape => out.copy_from_slice(ins[0]),
         Op::Dot(dot) => dots(dot, of, ins, to, &mut out),
         Op::Grouped(kind) => grouped(*kind, of, ins, to, &mut out)?,
         Op::Concatenate { dim } => {

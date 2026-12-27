@@ -3623,3 +3623,297 @@ fn fused_inplace_accumulate_aliases_dead_accumulator_in_compiled_pjrt_placement(
         &step.action, Action::Launch(kernel) if kernel.name == "rime.gemm" && !kernel.updates.is_empty()
     )));
 }
+
+/// Compensated TwoSum `stablehlo.reduce` with `stablehlo.optimization_barrier` compiles to GPU
+/// loops without folding `(a + b) - a` away, preserving the rounding error term on both host and
+/// emulated GPU execution.
+#[test]
+fn compensated_reduce_with_optimization_barrier_preserves_error_term() {
+    let mlir = r#"
+"builtin.module"() <{sym_name = "jit_twosum"}> ({
+  "func.func"() <{function_type = (tensor<2xf32>, tensor<2xf32>, tensor<f32>, tensor<f32>) -> (tensor<f32>, tensor<f32>), sym_name = "main", sym_visibility = "public"}> ({
+  ^bb0(%arg0: tensor<2xf32>, %arg1: tensor<2xf32>, %arg2: tensor<f32>, %arg3: tensor<f32>):
+    %0:2 = "stablehlo.reduce"(%arg0, %arg1, %arg2, %arg3) <{dimensions = array<i64: 0>}> ({
+    ^bb0(%arg4: tensor<f32>, %arg5: tensor<f32>, %arg6: tensor<f32>, %arg7: tensor<f32>):
+      %1:2 = "stablehlo.optimization_barrier"(%arg4, %arg6) : (tensor<f32>, tensor<f32>) -> (tensor<f32>, tensor<f32>)
+      %2 = "stablehlo.add"(%1#0, %1#1) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+      %3 = "stablehlo.subtract"(%2, %1#0) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+      %4 = "stablehlo.subtract"(%2, %3) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+      %5 = "stablehlo.subtract"(%1#0, %4) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+      %6 = "stablehlo.subtract"(%1#1, %3) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+      %7 = "stablehlo.add"(%5, %6) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+      %8 = "stablehlo.add"(%arg5, %arg7) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+      %9 = "stablehlo.add"(%8, %7) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+      "stablehlo.return"(%2, %9) : (tensor<f32>, tensor<f32>) -> ()
+    }) : (tensor<2xf32>, tensor<2xf32>, tensor<f32>, tensor<f32>) -> (tensor<f32>, tensor<f32>)
+    "func.return"(%0#0, %0#1) : (tensor<f32>, tensor<f32>) -> ()
+  }) : () -> ()
+}) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()
+"#;
+    let program = Program::read(mlir.as_bytes()).expect("reduce with optimization_barrier must parse");
+    let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let compiled = compile(program.clone(), &Options::default(), &target).expect("GPU loops compile");
+    let host = compile(program, &Options::default(), &Target::default()).expect("host compile");
+    let f32s = |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    // 2^24 + 0.25 rounds to 2^24 in fp32; TwoSum must recover exact error 0.25.
+    let inputs = vec![vec![f32s(&[16_777_216.0, 0.25]), f32s(&[0.0, 0.0]), f32s(&[0.0]), f32s(&[0.0])]];
+    let gpu_out = run(&compiled, &inputs);
+    let host_out = run(&host, &inputs);
+    assert_eq!(gpu_out, host_out);
+    let sum = f32::from_le_bytes(gpu_out[0][0].as_slice().try_into().unwrap());
+    let err = f32::from_le_bytes(gpu_out[0][1].as_slice().try_into().unwrap());
+    assert_eq!(sum, 16_777_216.0);
+    assert_eq!(err, 0.25, "TwoSum error must not fold away");
+}
+
+/// Cross-width `stablehlo.bitcast_convert` (`f32 <-> ui8[.., 4]`) aliases bytes without copying
+/// on a single GPU and shards only leading dimensions across multiple devices.
+#[test]
+fn cross_width_bitcast_convert_runs_on_gpu_and_shards_leading_axes() {
+    let mlir = r#"
+"builtin.module"() <{sym_name = "jit_bitcast"}> ({
+  "func.func"() <{function_type = (tensor<8xf32>, tensor<8x4xui8>) -> tensor<8xf32>, sym_name = "main", sym_visibility = "public"}> ({
+  ^bb0(%x: tensor<8xf32>, %zero: tensor<8x4xui8>):
+    %bytes = "stablehlo.bitcast_convert"(%x) : (tensor<8xf32>) -> tensor<8x4xui8>
+    %mixed = "stablehlo.xor"(%bytes, %zero) : (tensor<8x4xui8>, tensor<8x4xui8>) -> tensor<8x4xui8>
+    %back = "stablehlo.bitcast_convert"(%mixed) : (tensor<8x4xui8>) -> tensor<8xf32>
+    "func.return"(%back) : (tensor<8xf32>) -> ()
+  }) : () -> ()
+}) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()
+"#;
+    let program = Program::read(mlir.as_bytes()).expect("cross-width bitcast_convert must parse");
+    let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let compiled = compile(program.clone(), &Options::default(), &target).expect("GPU compile");
+    let host = compile(program, &Options::default(), &Target::default()).expect("host compile");
+    let vals: Vec<f32> = vec![0.0, -1.5, 3.25, 1e-6, 42.0, f32::from_bits(0x3f80_0001), -0.0, 12345.5];
+    let x_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let inputs = vec![vec![x_bytes.clone(), vec![0u8; 32]]];
+    assert_eq!(run(&compiled, &inputs), run(&host, &inputs));
+    assert_eq!(run(&compiled, &inputs)[0][0], x_bytes);
+
+    // Multi-device sharding: split leading dim across 2 devices, keeping the trailing 4-byte axis whole.
+    let sharded_mlir = r#"
+"builtin.module"() <{sym_name = "jit_bitcast_sharded"}> ({
+  "sdy.mesh"() <{mesh = #sdy.mesh<["x"=2]>, sym_name = "mesh"}> {stablehlo.mesh = {axes = [{name = "x", size = 2 : i64}]}} : () -> ()
+  "func.func"() <{arg_attrs = [{sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}], function_type = (tensor<8xf32>) -> tensor<8x4xui8>, res_attrs = [{sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}], sym_name = "main", sym_visibility = "public"}> ({
+  ^bb0(%x: tensor<8xf32>):
+    %bytes = "stablehlo.bitcast_convert"(%x) : (tensor<8xf32>) -> tensor<8x4xui8>
+    "func.return"(%bytes) : (tensor<8x4xui8>) -> ()
+  }) : () -> ()
+}) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()
+"#;
+    let sharded = Program::read(sharded_mlir.as_bytes()).expect("sharded cross-width bitcast must parse");
+    let two_dev = Target { device: Some(B200), devices: vec![0, 1], ..Target::default() };
+    let opts = Options { partitions: 2, ..Options::default() };
+    let compiled = compile(sharded, &opts, &two_dev).expect("2-device cross-width bitcast compile");
+    assert_eq!(compiled.results, [Shape { element: Element::U8, dims: vec![4, 4] }]);
+
+    // Feeding a cross-width bitcast directly into a recognized `rime-fusion` prologue (`scale * x`
+    // before a dot) must not treat `Op::BitcastBytes` as a 1:1 elementwise op in `rime-fusion`.
+    let fused_mlir = r#"
+"builtin.module"() <{sym_name = "jit_bitcast_fusion"}> ({
+  "func.func"() <{function_type = (tensor<64x128xbf16>, tensor<128xf32>, tensor<128x4xui8>, tensor<128x128xbf16>) -> tensor<64x128xf32>, sym_name = "main", sym_visibility = "public"}> ({
+  ^bb0(%x: tensor<64x128xbf16>, %sc_in: tensor<128xf32>, %zero: tensor<128x4xui8>, %w: tensor<128x128xbf16>):
+    %sc_bytes = "stablehlo.bitcast_convert"(%sc_in) : (tensor<128xf32>) -> tensor<128x4xui8>
+    %sc_same = "stablehlo.xor"(%sc_bytes, %zero) : (tensor<128x4xui8>, tensor<128x4xui8>) -> tensor<128x4xui8>
+    %sc = "stablehlo.bitcast_convert"(%sc_same) : (tensor<128x4xui8>) -> tensor<128xf32>
+    %sc_b = "stablehlo.broadcast_in_dim"(%sc) <{broadcast_dimensions = array<i64: 1>}> : (tensor<128xf32>) -> tensor<64x128xf32>
+    %xf = "stablehlo.convert"(%x) : (tensor<64x128xbf16>) -> tensor<64x128xf32>
+    %scaled = "stablehlo.multiply"(%xf, %sc_b) : (tensor<64x128xf32>, tensor<64x128xf32>) -> tensor<64x128xf32>
+    %scaled_bf16 = "stablehlo.convert"(%scaled) : (tensor<64x128xf32>) -> tensor<64x128xbf16>
+    %out = "stablehlo.dot_general"(%scaled_bf16, %w) <{dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>, precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]}> : (tensor<64x128xbf16>, tensor<128x128xbf16>) -> tensor<64x128xf32>
+    "func.return"(%out) : (tensor<64x128xf32>) -> ()
+  }) : () -> ()
+}) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()
+"#;
+    let fused_prog = Program::read(fused_mlir.as_bytes()).expect("bitcast-into-fusion parses");
+    let h100_1sm = Target::cuda_offline("h100:1", &[("sm_count".into(), crate::Value::Integer(1))]).unwrap();
+    let fused_gpu = compile(fused_prog.clone(), &Options::default(), &h100_1sm).expect("bitcast-fusion GPU compile");
+    let fused_host = compile(fused_prog, &Options::default(), &Target::default()).expect("bitcast-fusion host compile");
+    let mut fused_rng = Maker::new(207322).random;
+    let sc_bytes: Vec<u8> = (0..128).flat_map(|i| (0.5f32 + (i as f32) * 0.01).to_le_bytes()).collect();
+    let fused_in = vec![vec![
+        fused_rng.tensor(&Shape { element: Element::Bf16, dims: vec![64, 128] }),
+        sc_bytes,
+        vec![0u8; 128 * 4],
+        fused_rng.tensor(&Shape { element: Element::Bf16, dims: vec![128, 128] }),
+    ]];
+    let got_f = run(&fused_gpu, &fused_in);
+    let want_f = run(&fused_host, &fused_in);
+    let got_v: Vec<f32> = got_f[0][0].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    let want_v: Vec<f32> = want_f[0][0].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    for (i, (g, e)) in got_v.into_iter().zip(want_v).enumerate() {
+        assert!(g.is_finite() && e.is_finite(), "non-finite at {i}: got {g} want {e}");
+        assert!((g - e).abs() <= 1e-2 * e.abs().max(1.0), "bitcast-fusion[{i}]: got {g} want {e}");
+    }
+}
+
+/// Widened `dot(convert_f32(bf16), convert_f32(bf16)) -> f32` with `HIGHEST` precision lowers to
+/// tensor-core `rime.gemm` instead of scalar `loops`, matching FP32 truth (also exercising
+/// offline CUDA topology creation and parallel compilation).
+#[test]
+fn widened_bf16_dot_highest_lowers_to_tensor_core_gemm_on_offline_cuda_target() {
+    let make_mlir = |m: usize, k: usize, n: usize| {
+        format!(
+            r#"
+"builtin.module"() <{{sym_name = "jit_vocab_head"}}> ({{
+  "func.func"() <{{function_type = (tensor<{m}x{k}xbf16>, tensor<{n}x{k}xbf16>, tensor<{k}x{n}xbf16>) -> (tensor<{m}x{n}xf32>, tensor<{m}x{n}xf32>), sym_name = "main", sym_visibility = "public"}}> ({{
+  ^bb0(%x: tensor<{m}x{k}xbf16>, %w: tensor<{n}x{k}xbf16>, %w2: tensor<{k}x{n}xbf16>):
+    %xf = "stablehlo.convert"(%x) : (tensor<{m}x{k}xbf16>) -> tensor<{m}x{k}xf32>
+    %wf = "stablehlo.convert"(%w) : (tensor<{n}x{k}xbf16>) -> tensor<{n}x{k}xf32>
+    %wt = "stablehlo.transpose"(%wf) <{{permutation = array<i64: 1, 0>}}> : (tensor<{n}x{k}xf32>) -> tensor<{k}x{n}xf32>
+    %y1 = "stablehlo.dot_general"(%xf, %wt) <{{dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>, precision_config = [#stablehlo<precision HIGHEST>, #stablehlo<precision HIGHEST>]}}> : (tensor<{m}x{k}xf32>, tensor<{k}x{n}xf32>) -> tensor<{m}x{n}xf32>
+    %w2f = "stablehlo.convert"(%w2) : (tensor<{k}x{n}xbf16>) -> tensor<{k}x{n}xf32>
+    %y2 = "stablehlo.dot_general"(%xf, %w2f) <{{dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>, precision_config = [#stablehlo<precision HIGHEST>, #stablehlo<precision HIGHEST>]}}> : (tensor<{m}x{k}xf32>, tensor<{k}x{n}xf32>) -> tensor<{m}x{n}xf32>
+    "func.return"(%y1, %y2) : (tensor<{m}x{n}xf32>, tensor<{m}x{n}xf32>) -> ()
+  }}) : () -> ()
+}}) {{mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()
+"#
+        )
+    };
+    let b300_8 = Target::cuda_offline("b300:8", &[]).expect("b300:8 offline target");
+    assert_eq!(b300_8.devices.len(), 8);
+    assert_eq!(b300_8.device.unwrap().sm_major, 10);
+    assert_eq!(b300_8.device.unwrap().sm_minor, 3);
+    let h100 = Target::cuda_offline("h100:1", &[]).expect("h100:1 offline target");
+    assert_eq!(h100.device.unwrap().sm_major, 9);
+    // Use a full-sized vocab-head-like projection on 132-SM H100 (above `folded()`'s L2 threshold)
+    // to prove widened HIGHEST bf16 dots route to `rime.gemm` rather than scalar `loops`.
+    let wide_mlir = make_mlir(256, 4096, 2048);
+    let wide_program = Program::read(wide_mlir.as_bytes()).expect("wide widened dot must parse");
+    let wide_compiled = compile(wide_program, &Options::default(), &h100).expect("offline H100 compile");
+    let gemms = wide_compiled
+        .steps
+        .iter()
+        .filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.gemm"))
+        .count();
+    let loops = wide_compiled
+        .steps
+        .iter()
+        .filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"))
+        .count();
+    assert_eq!(gemms, 2, "both widened bf16 dots must lower to rime.gemm");
+    assert_eq!(loops, 0, "widened bf16 dots must not fall back to scalar loops");
+
+    // Verify numerical parity against host FP32 reference on 1-SM H100 (so 64x128x128 also hits
+    // `rime.gemm` and executes fast under `ptx_eval`) plus offline Executable serialization.
+    let h100_1sm = Target::cuda_offline("h100:1", &[("sm_count".into(), crate::Value::Integer(1))])
+        .expect("1-SM h100 target");
+    let small_mlir = make_mlir(64, 128, 128);
+    let program = Program::read(small_mlir.as_bytes()).expect("widened dot must parse");
+    let mut random = Maker::new(20736).random;
+    let (small_compiled, found, want) = both_on(&program, &mut random, h100_1sm.device.unwrap());
+    assert_eq!(
+        small_compiled
+            .steps
+            .iter()
+            .filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.gemm"))
+            .count(),
+        2
+    );
+    for out_idx in 0..2 {
+        let got: Vec<f32> = found[0][out_idx].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        let exp: Vec<f32> = want[0][out_idx].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        for (i, (g, e)) in got.into_iter().zip(exp).enumerate() {
+            assert!((g - e).abs() <= 1e-2 * e.abs().max(1.0), "out[{out_idx}][{i}]: got {g} want {e}");
+        }
+    }
+    let offline = crate::client::Executable::compile_offline(&h100, wide_mlir.as_bytes(), &[]).expect("offline executable");
+    assert!(offline.code_bytes() > 0);
+    let serialized = offline.serialize().expect("offline executable serializes");
+    assert!(!serialized.is_empty());
+
+    // Offline-compiled artifact must load onto a live device target with non-zero clock and a
+    // newer driver PTX ISA, while refusing an older driver PTX ISA or mismatched SM count.
+    let live_h100 = DeviceTarget {
+        clock_mhz: 1980,
+        driver_ptx_major: 9,
+        driver_ptx_minor: 1,
+        ..h100.device.unwrap()
+    };
+    assert!(crate::serial::read(&serialized, Some(&live_h100)).is_ok());
+    let older_driver = DeviceTarget {
+        driver_ptx_major: 8,
+        driver_ptx_minor: 6,
+        ..live_h100
+    };
+    assert!(crate::serial::read(&serialized, Some(&older_driver)).is_err());
+    let wrong_sms = DeviceTarget { sm_count: 114, ..live_h100 };
+    assert!(crate::serial::read(&serialized, Some(&wrong_sms)).is_err());
+    // Explicit `driver_ptx` option in offline topology controls the artifact's required ISA.
+    let h100_91 = Target::cuda_offline("h100:1", &[("driver_ptx".into(), crate::Value::Text("9.1".into()))])
+        .expect("explicit driver_ptx=9.1");
+    assert_eq!((h100_91.device.unwrap().driver_ptx_major, h100_91.device.unwrap().driver_ptx_minor), (9, 1));
+    let off_91 = crate::client::Executable::compile_offline(&h100_91, wide_mlir.as_bytes(), &[]).unwrap();
+    let bytes_91 = off_91.serialize().unwrap();
+    assert!(crate::serial::read(&bytes_91, Some(&h100.device.unwrap())).is_err());
+    assert!(crate::serial::read(&bytes_91, Some(&live_h100)).is_ok());
+}
+
+/// Matrix-first `dot_general(w [K, N], x [M, K])` followed by `transpose([1, 0])` (as
+/// `jnp.einsum("dv,bd->bv", w, x)` lowers) swaps operands and cancels the output transpose,
+/// compiling to a single `rime.gemm` with zero transpose launches or extra workspace.
+#[test]
+fn matrix_first_dot_with_output_transpose_avoids_weight_transpose_and_workspace() {
+    let make_mlir = |m: usize, k: usize, n: usize| {
+        format!(
+            r#"
+"builtin.module"() <{{sym_name = "jit_matrix_first"}}> ({{
+  "func.func"() <{{function_type = (tensor<{k}x{n}xbf16>, tensor<{m}x{k}xbf16>) -> tensor<{m}x{n}xf32>, sym_name = "main", sym_visibility = "public"}}> ({{
+  ^bb0(%w: tensor<{k}x{n}xbf16>, %x: tensor<{m}x{k}xbf16>):
+    %raw = "stablehlo.dot_general"(%w, %x) <{{dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [0], rhs_contracting_dimensions = [1]>, precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]}}> : (tensor<{k}x{n}xbf16>, tensor<{m}x{k}xbf16>) -> tensor<{n}x{m}xf32>
+    %out = "stablehlo.transpose"(%raw) <{{permutation = array<i64: 1, 0>}}> : (tensor<{n}x{m}xf32>) -> tensor<{m}x{n}xf32>
+    "func.return"(%out) : (tensor<{m}x{n}xf32>) -> ()
+  }}) : () -> ()
+}}) {{mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()
+"#
+        )
+    };
+    let h100 = Target::cuda_offline("h100:1", &[]).expect("h100:1");
+    let wide_program = Program::read(make_mlir(256, 4096, 4096).as_bytes()).expect("matrix-first dot parses");
+    let compiled = compile(wide_program, &Options::default(), &h100).expect("H100 compile");
+    let gemms = compiled
+        .steps
+        .iter()
+        .filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.gemm"))
+        .count();
+    let loops = compiled
+        .steps
+        .iter()
+        .filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"))
+        .count();
+    assert_eq!(gemms, 1, "matrix-first einsum must compile to one rime.gemm");
+    assert_eq!(loops, 0, "matrix-first einsum must not emit weight or output transpose loops");
+    assert_eq!(compiled.workspace, 0, "no weight-transpose workspace should be allocated");
+
+    let h100_1sm = Target::cuda_offline("h100:1", &[("sm_count".into(), crate::Value::Integer(1))])
+        .expect("1-SM h100 target");
+    let small_program = Program::read(make_mlir(64, 128, 256).as_bytes()).expect("small matrix-first dot parses");
+    let mut random = Maker::new(20749).random;
+    let (_, found, want) = both_on(&small_program, &mut random, h100_1sm.device.unwrap());
+    let got: Vec<f32> = found[0][0].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    let exp: Vec<f32> = want[0][0].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    for (i, (g, e)) in got.into_iter().zip(exp).enumerate() {
+        assert!((g - e).abs() <= 1e-2 * e.abs().max(1.0), "out[{i}]: got {g} want {e}");
+    }
+
+    // Without a cancelling consumer transpose, a training-shaped product whose f32 output is far
+    // larger than its bf16 weight (`out = 33.5 MB >> w = 512 KB`) must transpose the smaller
+    // weight rather than allocating and transposing the larger output.
+    let no_tx_mlir = r#"
+"builtin.module"() <{sym_name = "jit_matrix_first_large_out"}> ({
+  "func.func"() <{function_type = (tensor<128x2048xbf16>, tensor<4096x128xbf16>) -> tensor<2048x4096xf32>, sym_name = "main", sym_visibility = "public"}> ({
+  ^bb0(%w: tensor<128x2048xbf16>, %x: tensor<4096x128xbf16>):
+    %raw = "stablehlo.dot_general"(%w, %x) <{dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [0], rhs_contracting_dimensions = [1]>, precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]}> : (tensor<128x2048xbf16>, tensor<4096x128xbf16>) -> tensor<2048x4096xf32>
+    "func.return"(%raw) : (tensor<2048x4096xf32>) -> ()
+  }) : () -> ()
+}) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()
+"#;
+    let no_tx_prog = Program::read(no_tx_mlir.as_bytes()).expect("large-out dot parses");
+    let no_tx_compiled = compile(no_tx_prog, &Options::default(), &h100).expect("large-out H100 compile");
+    assert!(
+        no_tx_compiled.workspace <= 1024 * 1024,
+        "expected weight transpose (<=1 MB workspace), not 33 MB output transpose: got {} B",
+        no_tx_compiled.workspace
+    );
+}
