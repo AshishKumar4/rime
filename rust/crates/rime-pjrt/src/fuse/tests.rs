@@ -4033,6 +4033,8 @@ fn chlo_square_lowers_to_multiply_and_runs_on_gpu() {
 fn offline_cuda_targets_match_driver_reported_h100_b200_b300_devices() {
     use rime_xla::wire::ArchSuffix;
     let mlir = include_str!("../../tests/fixtures/add_one.generic.mlir").as_bytes();
+    // Driver-reported `CU_DEVICE_ATTRIBUTE_*` hardware specs for NVIDIA H100 SXM (sm_90a),
+    // B200 SXM (sm_100a), and B300 SXM (sm_103a) matching `rime_facts::catalog` entries.
     for (sku, live) in [
         (
             "h100:1",

@@ -9,7 +9,7 @@
 //! one or two turns that are left gather no more than they use, so each layer is gathered once. This is what XLA's
 //! collective pipeliner and its unrolling of loops for two buffers do together.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use crate::Error;
 use crate::flat::{Copied, Counted, constant, constants, copy, counted, counted_on, rename, value};
