@@ -11,6 +11,7 @@
 --start-from=rime_cute::swizzle::box_address
 --start-from=rime_cute::swizzle::encode_smem_matrix_desc
 --start-from=rime_cute::swizzle::encode_tcgen05_smem_desc
+--start-from=rime_cute::swizzle::encode_tcgen05_smem_desc_abs
 --start-from=rime_cute::swizzle::decode_smem_matrix_desc
 --start-from=rime_cute::layout::Mode::new
 --start-from=rime_cute::layout::Mode::span
