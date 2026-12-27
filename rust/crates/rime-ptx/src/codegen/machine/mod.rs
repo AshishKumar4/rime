@@ -2943,10 +2943,8 @@ impl<'a> Machine<'a> {
                 }
                 let inner = &program.ops[at];
                 let (yes, no, unk) = if let Some(guard) = &inner.guard {
-                    let (holds, unknown) = self.ctas[c].warps[w].regs.holds(guard.pred, cur);
-                    let yes = if guard.negated { cur & !holds & !unknown } else { holds };
-                    let no = if guard.negated { holds } else { cur & !holds & !unknown };
-                    (yes, no, unknown)
+                    let (yes, unknown) = self.passes((c, w), inner, guard, cur);
+                    (yes, cur & !(yes | unknown), unknown)
                 } else {
                     (cur, 0, 0)
                 };

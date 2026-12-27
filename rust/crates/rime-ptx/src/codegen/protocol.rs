@@ -1749,7 +1749,7 @@ impl Audit<'_> {
         let stealing: Vec<Option<Launch>> = planned
             .iter()
             .map(|Planned { launch, origins, .. }| {
-                (program.steals_tiles && !origins.is_empty()).then(|| Launch {
+                (program.steals_tiles && origins.len() > 1).then(|| Launch {
                     pending_tiles: origins.iter().skip(1).copied().take(TILES_PER_CTA as usize).collect(),
                     ..launch.clone()
                 })
