@@ -474,7 +474,7 @@ structure work.ScalarWork where
   control : F64
 
 /-- [rime_facts::work::Rates]
-    Source: 'crates/rime-facts/src/work.rs', lines 854:0-875:1
+    Source: 'crates/rime-facts/src/work.rs', lines 860:0-881:1
     Visibility: public -/
 structure work.Rates where
   tensor : Option work.ratio.Rate
@@ -499,20 +499,20 @@ structure work.Rates where
   fused : Option work.ratio.Rate
 
 /-- [rime_facts::work::TensorRates]
-    Source: 'crates/rime-facts/src/work.rs', lines 949:0-952:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 955:0-958:1 -/
 structure work.TensorRates where
   tensor : Option work.ratio.Rate
   eight : Option work.ratio.Rate
 
 /-- [rime_facts::work::NarrowTensorRates]
-    Source: 'crates/rime-facts/src/work.rs', lines 978:0-982:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 984:0-988:1 -/
 structure work.NarrowTensorRates where
   tf32 : Option work.ratio.Rate
   nvfp4 : Option work.ratio.Rate
   nvfp4_k96 : Option work.ratio.Rate
 
 /-- [rime_facts::work::MemoryRates]
-    Source: 'crates/rime-facts/src/work.rs', lines 997:0-1002:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1003:0-1008:1 -/
 structure work.MemoryRates where
   kept : Option work.ratio.Rate
   shared : Option work.ratio.Rate
@@ -520,7 +520,7 @@ structure work.MemoryRates where
   l2 : Option work.ratio.Rate
 
 /-- [rime_facts::work::ReductionRates]
-    Source: 'crates/rime-facts/src/work.rs', lines 1047:0-1053:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1053:0-1059:1 -/
 structure work.ReductionRates where
   reductions : Option work.ratio.Rate
   «partial» : work.ratio.Rate
@@ -529,7 +529,7 @@ structure work.ReductionRates where
   bulk : Option work.ratio.Rate
 
 /-- [rime_facts::work::VectorRates]
-    Source: 'crates/rime-facts/src/work.rs', lines 1081:0-1088:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1087:0-1094:1 -/
 structure work.VectorRates where
   cuda : Option work.ratio.Rate
   special : Option work.ratio.Rate
@@ -539,7 +539,7 @@ structure work.VectorRates where
   fused : Option work.ratio.Rate
 
 /-- [rime_facts::work::PricedTarget]
-    Source: 'crates/rime-facts/src/work.rs', lines 1178:0-1183:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1184:0-1189:1
     Visibility: public -/
 structure work.PricedTarget where
   spec : catalog.TargetSpec
@@ -548,7 +548,7 @@ structure work.PricedTarget where
   core : work.Rates
 
 /-- [rime_facts::work::UnitSeconds]
-    Source: 'crates/rime-facts/src/work.rs', lines 1237:0-1247:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1243:0-1253:1
     Visibility: public -/
 structure work.UnitSeconds where
   tensor : F64
