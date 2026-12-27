@@ -297,6 +297,10 @@ pub struct AttentionSurface {
     /// of their mass beside a sink, where `O`'s rounding would stand in `dP - D`. A carried state's part of `D`
     /// (`⟨dO, acc⟩ e^(m - ln 2 LSE)`) comes in with the other terms the call adds into.
     pub delta_products: bool,
+    /// The backward differentiates only the output of a complete
+    /// softmax over these keys. No earlier state, sink, gradient of
+    /// the log normalizer or filled logit contributes.
+    pub output_only: bool,
     /// Forward (or a split call's merge): the output's gate.
     pub gate: Option<Gate>,
     /// Forward: what it does to its queries before their products.
@@ -351,6 +355,7 @@ impl Default for AttentionSurface {
             rounds: None,
             delta: false,
             delta_products: false,
+            output_only: false,
             gate: None,
             query_prologue: None,
             rope_pullback: None,
@@ -594,6 +599,10 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
     let mut b64s: Vec<String> = Vec::new();
     let mut preds: Vec<String> = Vec::new();
     let mut f32s: Vec<String> = Vec::new();
+    if spec.surface.output_only {
+        preds.extend(slots.iter().map(|s| format!("%p_single{s}")));
+        u32s.extend(["%r_support_begin", "%r_support_end", "%r_support_q"].map(String::from));
+    }
     if let Some(spans) = spec.surface.spans {
         b32s.extend(
             [

@@ -157,7 +157,7 @@ fn tgmm_handoff(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaF
     if !req.kind.is_tgmm() { return false; }
     let TgmmLoads::MnMajor { a, b } = TgmmLoads::planned(*req, *plan, reads) else { return false };
     match family {
-        NvidiaIsaFamily::HopperWgmmaTma => true,
+        NvidiaIsaFamily::HopperWgmmaTma => a.tma || b.tma,
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             let asynchronous = |columns| crate::codegen::gemm::grouped::mn_row_byte_align(req.dtype, columns) >= 4;
             a.tma || b.tma || reads.a.is_some() || reads.b.is_some() || !asynchronous(req.n) || !asynchronous(req.k)
@@ -222,25 +222,40 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
             // Cooperative `128×N` issues `warpgroups` `m64nN` WGMMAs per K-step; ping-pong
             // (`plan.pingpong`) runs 1 consumer warpgroup per `64×N` tile while the peer drains.
             let wgs_per_tile = f64::from(if plan.pingpong { 1 } else { plan.warpgroups.max(1) });
-            // WsRing::settle_staged waits for a raw slot, acquires
-            // the copied bytes and releases the converted tile with
-            // a second proxy fence before WGMMA may read it.
-            let settles = stages_rows(*req, family) && !(plan.uses_tma && plan.b_uses_tma);
+            // Both WsRing::settle_staged and proxied copies acquire
+            // and release their slots. Only a raw slot needs a second
+            // transfer. TGMM's zeroing and copying warps run in parallel.
+            let placed = f64::from(req.dtype.checked_tile_bytes(plan.tile_k)?);
             let mut fenced = 0.0;
-            if settles {
-                for (tma, raw, rows) in [(plan.uses_tma, reads.a, a_rows), (plan.b_uses_tma, reads.b, plan.tile_n)] {
+            let mut settles = false;
+            if req.kind.is_tgmm() {
+                let (a_tma, b_tma) = match TgmmLoads::planned(*req, *plan, reads) {
+                    TgmmLoads::MnMajor { a, b } => (a.tma, b.tma),
+                    TgmmLoads::KMajor | TgmmLoads::Transposed => (false, false),
+                };
+                let cleared = u32::from(a_tma) * plan.tile_m + u32::from(b_tma) * plan.tile_n;
+                let copied = plan.tile_m + plan.tile_n - cleared;
+                fenced = steps * f64::from(cleared.max(copied)) * placed;
+            } else {
+                let gather = matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::GatheredRows);
+                for (tma, raw, rows, gathered) in [
+                    (plan.uses_tma, reads.a, a_rows, gather),
+                    (plan.b_uses_tma, reads.b, plan.tile_n, false),
+                ] {
                     if !tma {
+                        settles = true;
                         let row = raw.unwrap_or(RawOperand::Elements(req.dtype));
                         let stored = f64::from(row.row_bytes(plan.tile_k)?);
-                        let placed = f64::from(req.dtype.checked_tile_bytes(plan.tile_k)?);
                         fenced += steps * f64::from(rows) * (stored + placed);
+                    } else if gathered {
+                        fenced += steps * f64::from(rows) * placed;
                     }
                 }
             }
             Chain {
                 products: steps * wgs_per_tile,
                 columns: columns * wgs_per_tile,
-                fences: if settles { 2.0 * steps } else { 0.0 },
+                fences: if fenced > 0.0 { 2.0 * steps } else { 0.0 },
                 fence_bytes: fenced,
                 barriers: if settles { steps } else { 0.0 },
                 stores: ep_stores,
@@ -3897,6 +3912,28 @@ mod tests {
         assert_eq!(values.l2_bytes - codes.l2_bytes, as_values - as_codes);
         assert_eq!(values.device_bytes - codes.device_bytes, 1.5 * f64::from(req.n * req.k));
         assert_eq!(values.shared_bytes - codes.shared_bytes, 2.0 * (as_values - as_codes));
+    }
+
+    #[test]
+    fn hopper_proxy_handoff_distinguishes_direct_gathers_and_raw_slots() {
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm,
+            groups: 4,
+            persistent: true,
+            gather_mode: GemmGatherMode::GatheredRows,
+            ..request(512, 256, 1024)
+        };
+        let plan = derive_gemm_plan(req, facts).unwrap();
+        let chain = |req, plan| gemm_chain(&req, &plan, facts.family, GemmReads::NONE).unwrap();
+        let gathered = chain(req, plan);
+        let direct = chain(GemmPlanRequest { gather_mode: GemmGatherMode::None, ..req }, plan);
+        assert_eq!(gathered.fence_bytes, f64::from(plan.tile_m * req.k * 2));
+        assert!(gathered.fences > direct.fences);
+        assert_eq!(gathered.barriers, direct.barriers);
+        let grad = GemmPlanRequest { kind: GemmKernelKind::GroupedTgmm, ..req };
+        let transpose = chain(grad, derive_gemm_plan(grad, facts).unwrap());
+        assert!(transpose.fences > 0.0 && transpose.fence_bytes > 0.0);
     }
 
     #[test]

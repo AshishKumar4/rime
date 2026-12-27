@@ -78,18 +78,29 @@ pub(crate) fn share(
     let mut held: HashMap<usize, Vec<(usize, End)>> = HashMap::new();
     let mut names: HashMap<usize, usize> = HashMap::new();
     for nth in order.iter().copied() {
-        let may_wait = times.early[nth] || matches!(steps[nth].action, Action::Zero | Action::Copy);
-        for tensor in steps[nth].writes.iter().filter(|tensor| tensors[**tensor].shape.bytes() > 0 && initializes(**tensor, nth)) {
-            let all = held.entry(tensors[*tensor].shape.bytes()).or_default();
+        let step = &steps[nth];
+        for (index, &tensor) in step.writes.iter().enumerate() {
+            let bytes = tensors[tensor].shape.bytes();
+            if bytes == 0 || !initializes(tensor, nth) { continue; }
+            // A split product needs its inputs at launch, but its
+            // independent clear can start as soon as the destination
+            // is free. Leave it time to finish beside earlier work.
+            let cleared = match &step.action {
+                Action::Launch(kernel) => kernel.cleared_bytes(index, step.writes.len(), bytes),
+                _ => 0,
+            };
+            let may_wait = cleared > 0 || times.early[nth] || matches!(step.action, Action::Zero | Action::Copy);
+            let available = times.begins[nth] - cleared as f64 / speeds.memory;
+            let all = held.entry(bytes).or_default();
             // The one that has been free for the shortest time, so that others stay free for what starts sooner.
-            let is_free = |over: f64, last: usize| may_wait && over <= times.begins[nth] && last < places[nth];
+            let is_free = |over: f64, last: usize| may_wait && over <= available && last < places[nth];
             let free = all.iter_mut().filter(|(_, (over, last))| is_free(*over, *last));
             match free.max_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b)) {
                 Some((known, until)) => {
-                    names.insert(*tensor, *known);
-                    *until = over(*tensor);
+                    names.insert(tensor, *known);
+                    *until = over(tensor);
                 }
-                None => all.push((*tensor, over(*tensor))),
+                None => all.push((tensor, over(tensor))),
             }
         }
     }

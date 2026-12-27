@@ -240,6 +240,7 @@ fn parse_attention_surface(
         rounds: attrs.take_opt_f64("rounds")?.map(Rounds::of),
         delta: false,
         delta_products: false,
+        output_only: false,
         gate,
         query_prologue,
         rope_pullback,
@@ -629,7 +630,7 @@ fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface, extend
         (Some(Sinks::Head), Some(Carried { values })) => 5 + u8::from(values),
         (Some(Sinks::Query), Some(Carried { values })) => 7 + u8::from(values),
     };
-    out.push(start | (u8::from(extended) << 7));
+    out.push(start | (u8::from(surface.output_only) << 6) | (u8::from(extended) << 7));
     out.push(
         u8::from(surface.values_in_key)
             | (u8::from(surface.accurate) << 1)
@@ -844,7 +845,7 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurfac
     };
     let start = cur.read_u8()?;
     let extended = start & 0x80 != 0;
-    let (sinks, carried) = match start & 0x7f {
+    let (sinks, carried) = match start & 0x3f {
         0 => (None, None),
         1 => (Some(Sinks::Head), None),
         2 => (Some(Sinks::Query), None),
@@ -907,6 +908,7 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurfac
         rounds,
         delta: false,
         delta_products: false,
+        output_only: start & 0x40 != 0,
         gate: None,
         query_prologue: None,
         rope_pullback: None,
@@ -1798,6 +1800,10 @@ fn build_family_plan(
                 Err(reason) => return Ok(Err(reason)),
             };
             let req_value_dim = attrs.take_u32("value_dim", 0)?;
+            let output_only = attrs.take_bool("output_only", false)?;
+            if output_only && (direction == AttentionDirection::Forward || delta || surface.fill) {
+                return Ok(Err("output_only requires a backward over unfilled logits".into()));
+            }
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
@@ -1813,7 +1819,7 @@ fn build_family_plan(
                 (Some(false), true) => return Ok(Err("a dropout's D takes its draws, which only the walk's products see: delta_form products".into())),
                 (Some(products), _) => products,
             };
-            let surface = AttentionSurface { delta, delta_products, dq_only: surface.dq_only || delta, ..surface };
+            let surface = AttentionSurface { delta, delta_products, output_only, dq_only: surface.dq_only || delta, ..surface };
             let shape = match attention_shape(&req.operands, &surface, bias_form, direction, req_value_dim) {
                 Ok(shape) => shape,
                 Err(reason) => return Ok(Err(reason)),
@@ -4925,6 +4931,7 @@ mod tests {
                     ("key_rope".into(), AttrValue::Bool(true)),
                     ("layout".into(), AttrValue::Str("bshd".into())),
                     ("mask".into(), AttrValue::Str("full".into())),
+                    ("output_only".into(), AttrValue::Bool(true)),
                     ("query_rope".into(), AttrValue::Bool(true)),
                     ("rope".into(), AttrValue::Str("half".into())),
                     ("rope_span".into(), AttrValue::Str("leading".into())),

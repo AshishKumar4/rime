@@ -2436,6 +2436,7 @@ def codegen_emit_attention_ptx(
     values_in_key: bool = False,
     accurate: bool = False,
     dq_only: bool = False,
+    output_only: bool = False,
     bias: str | None = None,
     bias_rows: bool = True,
     bias_heads: bool = True,

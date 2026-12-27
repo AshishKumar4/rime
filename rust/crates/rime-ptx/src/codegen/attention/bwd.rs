@@ -340,6 +340,73 @@ pub(super) fn dq_tile(spec: &AttentionCodegenSpec) -> (SwizzleMode, u32) {
     (swizzle, 4 * spec.block_q * spec.head_cols())
 }
 
+/// An output-only softmax on at most one visible key is constant.
+/// Test the support of the whole row, never the part in this CTA or
+/// a probability rounded to one. IDs and bits can only remove keys
+/// from the intervals. The backward can also accept a caller-supplied
+/// delta with earlier mass or a log-normalizer cotangent, in which
+/// case the producer must leave output_only unset.
+fn emit_gradient_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, query: &str, tag: &str) {
+    surface::emit_span_row(body, spec, slot, query, tag);
+    if !spec.surface.output_only { return; }
+    if spec.mask == (AttentionMask::SlidingWindow { window_size: 1 }) { return; }
+    if spec.surface.spans.is_none() && !matches!(spec.mask, AttentionMask::SlidingWindow { .. }) {
+        match spec.mask {
+            AttentionMask::Full => body.push(format!("setp.le.u32 %p_single{slot}, %r_seq_kv, 1;")),
+            _ => {
+                body.push(format!("setp.eq.u32 %p_single{slot}, {query}, 0;"));
+                body.push("setp.le.u32 %p_m2, %r_seq_kv, 1;".into());
+                body.push(format!("or.pred %p_single{slot}, %p_single{slot}, %p_m2;"));
+            }
+        }
+        return;
+    }
+    if let Some(spans) = spec.surface.spans {
+        body.push(format!("mov.u32 %r_support_begin, %r_sf_lo{slot}_0;"));
+        body.push(format!("mov.u32 %r_support_end, %r_sf_hi{slot}_0;"));
+        for run in 1..spans.runs {
+            body.push(format!("min.u32 %r_support_begin, %r_support_begin, %r_sf_lo{slot}_{run};"));
+            body.push(format!("max.u32 %r_support_end, %r_support_end, %r_sf_hi{slot}_{run};"));
+        }
+        body.push("min.u32 %r_support_end, %r_support_end, %r_seq_kv;".into());
+    } else {
+        body.push("mov.u32 %r_support_begin, 0;".into());
+        body.push("mov.u32 %r_support_end, %r_seq_kv;".into());
+    }
+    if spec.mask != AttentionMask::Full {
+        body.push(format!("add.u32 %r_support_q, {query}, 1;"));
+        body.push("min.u32 %r_support_end, %r_support_end, %r_support_q;".into());
+        if let AttentionMask::SlidingWindow { window_size } = spec.mask {
+            body.push(format!("max.u32 %r_support_q, %r_support_q, {window_size};"));
+            body.push(format!("sub.u32 %r_support_q, %r_support_q, {window_size};"));
+            body.push("max.u32 %r_support_begin, %r_support_begin, %r_support_q;".into());
+        }
+    }
+    body.push("add.u32 %r_support_begin, %r_support_begin, 1;".into());
+    body.push(format!("setp.le.u32 %p_single{slot}, %r_support_end, %r_support_begin;"));
+}
+
+/// Center the probability cotangent before multiplying by P. Without
+/// spans or a window only the first column can contribute to a
+/// singleton. P itself remains live for dV.
+fn emit_centered(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    slot: &str,
+    column: u32,
+    (out, dp, delta): (&str, &str, &str),
+) {
+    if spec.surface.output_only && spec.mask == (AttentionMask::SlidingWindow { window_size: 1 }) {
+        body.push(format!("mov.f32 {out}, 0f00000000;"));
+    } else {
+        body.push(format!("sub.f32 {out}, {dp}, {delta};"));
+        let any_column = spec.surface.spans.is_some() || matches!(spec.mask, AttentionMask::SlidingWindow { .. });
+        if spec.surface.output_only && (column == 0 || any_column) {
+            body.push(format!("selp.f32 {out}, 0f00000000, {out}, %p_single{slot};"));
+        }
+    }
+}
+
 /// Emits `%rd_drow_base`, the rows of `D` the backward reads (`ptr_d_row`); a delta over the walk reads none.
 fn emit_d_rows_base(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     if !spec.delta_walks() {
@@ -2357,11 +2424,13 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         (0, 0)
     } else if split {
         (0, head_cols.max(value_cols))
+    } else if spec.scores_in_dk() {
+        (head_cols, 0)
     } else {
         (head_cols, head_cols + value_cols)
     };
-    let separate_dp =
-        spec.surface.delta || (!halves && scratch_tmem_off + 2 * spec.block_kv <= tmem_columns);
+    let scratch_end = if spec.scores_in_dk() { dv_tmem_off } else { tmem_columns };
+    let separate_dp = spec.surface.delta || (!halves && scratch_tmem_off + 2 * spec.block_kv <= scratch_end);
     let dp_tmem_off = if separate_dp { spec.block_kv } else { 0 };
 
     let mut body: Vec<String> = Vec::with_capacity(256);
@@ -2762,7 +2831,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
         emit_d_row_load(&mut body, spec, "%f_drow");
         surface::emit_lse_tail_load(&mut body, spec, "0");
         body.push("L_S128_DK_SKIP_LSE:".into());
-        surface::emit_span_row(&mut body, spec, "0", "%r_q_tok", "S128_DK");
+        emit_gradient_row(&mut body, spec, "0", "%r_q_tok", "S128_DK");
         surface::emit_row_terms(&mut body, spec, "0");
         surface::emit_span_bits(&mut body, spec, "0", "%r_kv_base", None);
         emit_build_tile_vis_mask(&mut body, spec, "S128_DK");
@@ -2810,7 +2879,8 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                         surface::emit_drop(&mut body, spec, "0", "%r_kv_tok");
                         body.push(format!("mul.rn.f32 %f_dp{c}, %f_dp{c}, %f_drop;"));
                     }
-                    body.push(format!("sub.f32 %f_dp{c}, %f_dp{c}, %f_drow;"));
+                    let dp = format!("%f_dp{c}");
+                    emit_centered(&mut body, spec, "0", col, (&dp, &dp, "%f_drow"));
                     if bias_grads {
                         body.extend([
                             "selp.f32 %f_tmp, %f_p0, 0f00000000, %p_mask;".into(),
@@ -3201,7 +3271,7 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     body.extend([
         "L_SKIP_LSE_DROW:".into(),
     ]);
-    surface::emit_span_row(&mut body, spec, "0", "%r_q_tok", "BWD");
+    emit_gradient_row(&mut body, spec, "0", "%r_q_tok", "BWD");
     surface::emit_row_terms(&mut body, spec, "0");
     surface::emit_span_bits(&mut body, spec, "0", "%r_kv_base", None);
     emit_build_tile_vis_mask(&mut body, spec, "BWD");
@@ -3459,9 +3529,10 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 }
                 emit_tmem_ld_batch(&mut body, "%r_tmem_scr_row", dp_tmem_off + col_base, step_cols, "%f_s");
                 for c in 0..step_cols {
+                    let dp = format!("%f_s{c}");
+                    emit_centered(&mut body, spec, "0", col_base + c, (&dp, &dp, "%f_drow"));
                     body.extend([
                         format!("setp.eq.f32 %p_m2, %f_p{c}, 0f00000000;"),
-                        format!("sub.f32 %f_s{c}, %f_s{c}, %f_drow;"),
                         format!("mul.f32 %f_s{c}, %f_s{c}, %f_p{c};"),
                         format!("mul.f32 %f_s{c}, %f_s{c}, %f_scale_ln;"),
                         format!("selp.f32 %f_s{c}, 0f00000000, %f_s{c}, %p_m2;"),
@@ -3511,9 +3582,10 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 body.push("mov.f32 %f_ds_max, 0f00000000;".into());
             }
             for c in 0..step_cols {
+                let dp = format!("%f_s{c}");
+                emit_centered(&mut body, spec, "0", col_base + c, (&dp, &dp, "%f_drow"));
                 body.extend([
                     format!("setp.eq.f32 %p_m2, %f_p{c}, 0f00000000;"),
-                    format!("sub.f32 %f_s{c}, %f_s{c}, %f_drow;"),
                     format!("mul.f32 %f_s{c}, %f_s{c}, %f_p{c};"),
                     format!("mul.f32 %f_s{c}, %f_s{c}, %f_scale_ln;"),
                     format!("selp.f32 %f_s{c}, 0f00000000, %f_s{c}, %p_m2;"),
@@ -3591,8 +3663,9 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                     surface::emit_drop(&mut body, spec, "0", "%r_kv_tok");
                     body.push(format!("mul.rn.f32 %f_s{c}, %f_s{c}, %f_drop;"));
                 }
+                let dp = format!("%f_s{c}");
+                emit_centered(&mut body, spec, "0", col_base + c, (&dp, &dp, "%f_drow"));
                 body.extend([
-                    format!("sub.f32 %f_s{c}, %f_s{c}, %f_drow;"),
                     format!("mul.f32 %f_s{c}, %f_p{c}, %f_s{c};"),
                     format!("selp.f32 %f_s{c}, 0f00000000, %f_s{c}, %p_m2;"),
                     format!("abs.f32 %f_ds_tmp, %f_s{c};"),
@@ -3670,7 +3743,8 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
                 body.push(format!("fma.rn.f32 %f_dsum0, %f_p{c}, %f_s{c}, %f_dsum0;"));
                 continue;
             }
-            body.push(format!("sub.f32 %f_s{c}, %f_s{c}, %f_drow;"));
+            let dp = format!("%f_s{c}");
+            emit_centered(&mut body, spec, "0", col_base + c, (&dp, &dp, "%f_drow"));
             if bias_grads {
                 // A hidden key's probability is none here; a row the CTA lacks takes no gradient.
                 let g = format!("%f_pu{c}");
@@ -4248,7 +4322,7 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
     emit_d_row_load(&mut body, spec, "%f_drow");
     surface::emit_lse_tail_load(&mut body, spec, "0");
     body.push("L_DQ_ROW_LOADED:".into());
-    surface::emit_span_row(&mut body, spec, "0", "%r_q_tok", "DQ");
+    emit_gradient_row(&mut body, spec, "0", "%r_q_tok", "DQ");
     surface::emit_row_terms(&mut body, spec, "0");
     if rows {
         body.push("mov.f32 %f_grow0, 0f00000000;".into());
@@ -4389,7 +4463,8 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
                 surface::emit_drop(body, spec, "0", "%r_kv_tok");
                 body.push(format!("mul.rn.f32 {dp}, {dp}, %f_drop;"));
             }
-            body.extend([format!("sub.f32 {dp}, {dp}, %f_drow;"), format!("mul.f32 {dp}, %f_p0, {dp};")]);
+            emit_centered(body, spec, "0", col, (&dp, &dp, "%f_drow"));
+            body.push(format!("mul.f32 {dp}, %f_p0, {dp};"));
             if accumulate_rows && rows {
                 body.extend([format!("selp.f32 %f_g, {dp}, 0f00000000, %p_mask;"), "add.f32 %f_grow0, %f_grow0, %f_g;".into()]);
             }
@@ -4588,7 +4663,10 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
         ]);
         emit_mbarrier_wait_phase(&mut body, dq_bar, "%r_dq_par", true, "DQA_DQ_PREV");
         body.push("tcgen05.fence::after_thread_sync;".into());
-        load_k(&mut body, "REFILL");
+        // Both K slots were primed before the first score.
+        if spec.most_tiles() > 2 {
+            load_k(&mut body, "REFILL");
+        }
         body.push("L_DQA_FIRST:".into());
         emit_tile_origin(&mut body, spec, "%r_kidx", ("%r_kv_base", "%r_load_bh", "%r_load_head"), active);
         surface::emit_span_bits(&mut body, spec, "0", "%r_kv_base", None);
@@ -4665,17 +4743,17 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
         "L_DQ_LOOP:".into(),
         "setp.ge.u32 %p_q_end, %r_kidx, %r_tiles;".into(),
         "@%p_q_end bra L_DQ_DRAIN;".into(),
-        "setp.eq.u32 %p_q_end, %r_kidx, 0;".into(),
-        "@%p_q_end bra L_DQ_FIRST;".into(),
     ]);
-    landed(&mut body, "DQ_BEFORE");
-    if spec.most_tiles() > spec.stages {
-        load_tile(&mut body, "L_DQ_REFILLED");
+    if spec.most_tiles() > 1 {
+        body.push("setp.eq.u32 %p_q_end, %r_kidx, 0;".into());
+        body.push("@%p_q_end bra L_DQ_FIRST;".into());
+        landed(&mut body, "DQ_BEFORE");
+        if spec.most_tiles() > spec.stages {
+            load_tile(&mut body, "L_DQ_REFILLED");
+        }
+        body.push("L_DQ_FIRST:".into());
     }
-    body.extend([
-        "L_DQ_FIRST:".into(),
-        format!("mad.lo.u32 %r_k_addr, %r_stage, {stride}, %r_q_slots;"),
-    ]);
+    body.push(format!("mad.lo.u32 %r_k_addr, %r_stage, {stride}, %r_q_slots;"));
     emit_tile_origin(&mut body, spec, "%r_kidx", ("%r_kv_base", "%r_load_bh", "%r_load_head"), active);
     surface::emit_span_bits(&mut body, spec, "0", "%r_kv_base", None);
     emit_cache_tile_key_ids(&mut body, spec, "DQ");
@@ -4730,7 +4808,9 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
         "@%p_wrap xor.b32 %r_par, %r_par, 1;".into(),
         "add.u32 %r_kidx, %r_kidx, 1;".into(),
     ]);
-    score_tile(&mut body, "NEXT");
+    if spec.most_tiles() > 1 {
+        score_tile(&mut body, "NEXT");
+    }
     body.extend(["bra L_DQ_LOOP;".into(), "L_DQ_DRAIN:".into(), "setp.eq.u32 %p_q_end, %r_kidx, 0;".into(), "@%p_q_end bra L_DQ_DRAINED;".into()]);
     landed(&mut body, "DQ_LAST");
     body.push("L_DQ_DRAINED:".into());
@@ -4971,7 +5051,7 @@ fn emit_two_row_bwd_p_and_ds_stage_bar(
         format!("mov.u32 %r_kv_w, {kv_base_reg};")
     });
     for (slot, q_tok) in [("0", "%r_q_tok"), ("1", "%r_q_tok1")] {
-        surface::emit_span_row(body, spec, slot, q_tok, &format!("BWD{slot}{}", pass.tag()));
+        emit_gradient_row(body, spec, slot, q_tok, &format!("BWD{slot}{}", pass.tag()));
         surface::emit_row_terms(body, spec, slot);
         surface::emit_span_bits(body, spec, slot, "%r_kv_w", Some("%r_kv_col"));
     }
@@ -5067,7 +5147,7 @@ fn emit_two_row_bwd_p_and_ds_stage_bar(
                     body.push(format!("fma.rn.f32 %f_dsum{slot}, %f_p_val, %f_dp{idx}, %f_dsum{slot};"));
                     continue;
                 }
-                body.push(format!("sub.f32 %f_ds_val, %f_dp{idx}, {drow_reg};"));
+                emit_centered(body, spec, slot, col_off, ("%f_ds_val", &format!("%f_dp{idx}"), drow_reg));
                 body.push("mul.f32 %f_ds_val, %f_p_val, %f_ds_val;".into());
                 if spec.surface.bias_grads {
                     // A hidden key's logit takes no gradient.
@@ -6541,7 +6621,7 @@ fn emit_hopper_bwd_phase1_p(
         format!("mov.u32 %r_kv_w, {kv_base_reg};")
     });
     for (slot, q_tok) in [("0", "%r_q_tok"), ("1", "%r_q_tok1")] {
-        surface::emit_span_row(body, spec, slot, q_tok, &format!("HP1_{slot}"));
+        emit_gradient_row(body, spec, slot, q_tok, &format!("HP1_{slot}"));
         surface::emit_row_terms(body, spec, slot);
         surface::emit_span_bits(body, spec, slot, "%r_kv_w", Some("%r_kv_col"));
     }
@@ -6606,13 +6686,14 @@ fn emit_hopper_bwd_phase2_ds(
     let s_groups = part / 8;
     for g in 0..s_groups {
         let r0 = g * 4;
-        for (idx, drow_reg) in [
-            (r0, "%f_drow0"),
-            (r0 + 1, "%f_drow0"),
-            (r0 + 2, "%f_drow1"),
-            (r0 + 3, "%f_drow1"),
+        for (idx, slot, drow_reg) in [
+            (r0, "0", "%f_drow0"),
+            (r0 + 1, "0", "%f_drow0"),
+            (r0 + 2, "1", "%f_drow1"),
+            (r0 + 3, "1", "%f_drow1"),
         ] {
-            body.push(format!("sub.f32 %f_dp{idx}, %f_dp{idx}, {drow_reg};"));
+            let dp = format!("%f_dp{idx}");
+            emit_centered(body, spec, slot, g * 8 + idx % 2, (&dp, &dp, drow_reg));
             body.push(format!("mul.f32 %f_dp{idx}, %f_s{idx}, %f_dp{idx};"));
         }
     }

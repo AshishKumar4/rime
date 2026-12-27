@@ -398,6 +398,16 @@ impl AttentionCodegenSpec {
         matches!(self.direction, AttentionDirection::BackwardDkvDq) && !self.surface.dq_only
     }
 
+    /// In a single visit dK is first written after all the threads
+    /// have moved dS into shared memory. Its columns are free to hold
+    /// the scores and dP. dV can still start before dP finishes.
+    pub(super) fn scores_in_dk(&self) -> bool {
+        self.makes_key_grads() && !bwd::walk_adds_dq(self)
+            && self.block_kv <= self.head_cols()
+            && !splits_key_tile(self.block_kv, self.head_cols(), self.value_cols(), true)
+            && self.most_tiles() == 1
+    }
+
     /// Number of CTAs splitting `gqa_ratio` query heads per key tile on a query-walking backward (`1` = unsplit).
     pub(super) const fn bwd_gqa_splits(&self) -> u32 {
         if self.makes_key_grads() && !self.surface.delta && self.surface.gqa_splits > 1 {
@@ -605,7 +615,7 @@ impl AttentionCodegenSpec {
         let is_bwd = self.backward();
         let local_q = self.block_q / cta_div;
         let local_dv = self.pv_cols(cta_div) / cta_div;
-        let res = derive_prefill_resources(PrefillTileConfig {
+        let mut res = derive_prefill_resources(PrefillTileConfig {
             family,
             is_bwd,
             dtype: self.dtype,
@@ -627,6 +637,9 @@ impl AttentionCodegenSpec {
             ordered_band: is_bwd && !self.walks_keys() && self.surface.orders_band_grads(),
         })
         .map_err(|err| self.plan_error(err))?;
+        if is_blackwell_dc && self.scores_in_dk() {
+            res.tmem_columns = (self.head_cols() + self.value_cols()).next_power_of_two().max(32);
+        }
         let uses_tma = target_supports_tma(self.target_sm);
         if uses_tma {
             check_tma_swizzle_row(self.target_sm, self.dtype, self.head_cols(), self.swizzle)?;
@@ -763,6 +776,7 @@ pub fn plan_attention_with_facts(
     let packed = spec.packed_heads.max(1);
     let gqa_packs = spec.gqa_ratio.is_multiple_of(packed) && spec.block_q >= packed;
     if surface.spans.is_some_and(|spans| spans.runs == 0)
+        || surface.output_only && (forward || surface.delta || surface.fill)
         || packed > 1
             && (!gqa_packs
                 || surface.layout != AttentionLayout::Bshd
@@ -1556,6 +1570,25 @@ fn build_attention_formal_abi(
     }
 
     let mut samples = crate::codegen::inst::AuditSamples::default();
+    // A window turns over a ring when both lengths reach the same
+    // block at the right alignment. Growing one axis at a time misses
+    // that block when Bq is not a multiple of Bkv. Ask for the first
+    // such last block, across one period of relative tile positions.
+    if let AttentionMask::SlidingWindow { window_size } = spec.walk_mask()
+        && surface.cache.is_none() && spec.walks_keys()
+    {
+        let (block, tile) = (u64::from(spec.tile_tokens()), u64::from(spec.block_kv));
+        let turns = u64::from(spec.most_tiles().min(spec.stages + 1));
+        let first = (turns - 1) * tile / block;
+        for place in first..first + tile {
+            let begin = (place * block + 1).saturating_sub(u64::from(window_size));
+            let end = (place + 1) * block;
+            if end.div_ceil(tile) - begin / tile >= turns {
+                samples.turns = vec![(q, 1, end), (k, 1, end)];
+                break;
+            }
+        }
+    }
     let (grid_rules, required_cluster) = if forward {
         // Packed, a tile of queries for each group of a key head's query heads; each part of the keys its own CTAs.
         // Cache decodes place batch rows on `grid.x` (up to `CUDA_MAX_GRID_X`) and query tiles on `grid.y`.
@@ -7629,12 +7662,17 @@ mod tests {
         let v = fill(hkv * skv * d, 11, 15, 0.09);
         let d_o = fill(hq * sq * d, 13, 9, 0.11);
         let span_start = vec![19i32; sq];
-        let span_end = vec![skv as i32; sq];
+        let mut span_end = vec![skv as i32; sq];
+        // The first query sees precisely key 19. Include a singleton
+        // away from column zero in the combined and query-only walks.
+        span_end[0] = 20;
         let mut key_bits = vec![0i32; key_words * sq];
         let mut visible = vec![false; sq * skv];
         for qi in 0..sq {
             for ki in 0..skv {
-                let on = if qi < 64 {
+                let on = if qi == 0 {
+                    ki == 19
+                } else if qi < 64 {
                     ((19..63).contains(&ki) && (qi + ki) % 3 == 0)
                         || ((147..190).contains(&ki) && (qi * 3 + ki) % 4 == 0)
                 } else if qi < 128 {
@@ -7847,7 +7885,9 @@ mod tests {
                     for j in 0..d {
                         sum += got_o[(h * sq + qi) * d + j] * d_o[(h * sq + qi) * d + j];
                     }
-                    d_row[h * sq + qi] = sum;
+                    // A vector and a matrix dot can differ by one
+                    // rounding step even for a unit probability.
+                    d_row[h * sq + qi] = if qi == 0 { sum.next_up() } else { sum };
                 }
             }
             let bwd_spec = AttentionCodegenSpec {
@@ -7868,7 +7908,7 @@ mod tests {
                 softcap: false,
                 gqa_ratio: gqa as u32,
                 swizzle: SwizzleMode::B128,
-                surface,
+                surface: AttentionSurface { output_only: true, ..surface },
                 kv_splits: 1,
                 packed_heads: 1,
             };
@@ -8055,6 +8095,12 @@ mod tests {
                 ],
             );
             let walked_dq = read_f32s(&dq_res.buffers[7]);
+            for h in 0..hq {
+                let row = h * sq * d;
+                for gradient in [&got_dq, &walked_dq] {
+                    assert!(gradient[row..row + d].iter().all(|&x| x == 0.0), "{sm:?} head {h}");
+                }
+            }
             for (i, want) in ref_dq.iter().enumerate() {
                 let got = f64::from(walked_dq[i]);
                 assert!((got - want).abs() < 3e-2 * want.abs().max(1.0), "queries' pass {sm:?} dQ[{i}] got={got} ref={want}");
@@ -8520,6 +8566,19 @@ mod tests {
                         packed_heads: 1,
                     };
                     emitted(kind.tag(), emit_attention_ptx(&spec));
+                    if window_size == 1 && sm == TargetSm::Sm100a && direction == AttentionDirection::BackwardDkvDq {
+                        for (head_dim, block_q, block_kv) in [(64, 64, 64), (128, 128, 64), (256, 128, 64)] {
+                            let mut pass = AttentionCodegenSpec {
+                                head_dim, value_dim: head_dim, block_q, block_kv, stages: 1,
+                                surface: AttentionSurface { deterministic: true, output_only: true, ..spec.surface },
+                                ..spec.clone()
+                            };
+                            for pass_kind in [AttentionDirection::BackwardDq, AttentionDirection::BackwardDkvDq] {
+                                pass.direction = pass_kind;
+                                emitted(kind.tag(), emit_attention_ptx(&pass));
+                            }
+                        }
+                    }
                 }
                 // Tiles that a window leaves fewer tiles of keys than their stages, their scores ahead or two.
                 let tiles: &[[u32; 3]] = match sm {

@@ -2461,12 +2461,12 @@ fn a_long_product_sums_its_depth_in_one_part_where_runs_are_to_agree() {
         let options = Options { deterministic, ..Options::default() };
         let compiled = compile(program.clone(), &options, &on).expect("a program");
         let launched = compiled.steps.iter().filter_map(|step| match &step.action {
-            Action::Launch(kernel) => Some(kernel.launches.iter().map(|launch| launch.code.ptx.as_str())),
+            Action::Launch(kernel) => Some(kernel.launches.iter()),
             _ => None,
         });
-        let codes: Vec<&str> = launched.flatten().collect();
+        let codes: Vec<_> = launched.flatten().collect();
         assert!(!codes.is_empty(), "deterministic {deterministic}: the product is launched");
-        codes.iter().any(|ptx| ptx.contains("red.global.add"))
+        codes.iter().any(|launch| !launch.code.repeatable)
     };
     assert!(adds(false));
     assert!(!adds(true));
@@ -3367,8 +3367,62 @@ fn a_pinned_argument_is_staged_before_the_barrier() {
     assert_eq!(exchanged.reads, exchanged.writes);
 }
 
-fn weighted_projection(rows: u64, cols: u64, out_cols: u64, training: bool) -> Program {
+#[test]
+fn repeated_split_products_reuse_dead_accumulators_while_the_next_product_runs() {
+    use crate::program::Setting;
+
+    let target = Target { device: Some(DeviceTarget { sm_count: 148, ..B200 }), devices: vec![0], ..Target::default() };
+    let mut maker = Maker::new(84);
+    let mut x = maker.param(Element::Bf16, &[128, 1024]);
+    let w = maker.param(Element::Bf16, &[1024, 1024]);
+    let mut product = projection(&mut maker, x, w, 128, 1024);
+    product.attrs.push(("requested_splits".into(), Setting::Integer(2)));
+    for _ in 0..8 {
+        x = maker.op(0, Op::Composite(product.clone()), &[x, w], (Element::Bf16, &[128, 1024]));
+    }
+    let compiled = compile(maker.returns(&[x]), &Options::default(), &target).unwrap();
+    let mut clears = Vec::new();
+    for step in &compiled.steps {
+        if let Action::Launch(kernel) = &step.action {
+            for (i, &id) in step.writes.iter().enumerate() {
+                let bytes = compiled.tensors[id].shape.bytes();
+                if kernel.cleared_bytes(i, step.writes.len(), bytes) > 0 { clears.push((id, bytes)); }
+            }
+        }
+    }
+    assert_eq!(clears.len(), 8);
+    // A clear cannot get ahead of the preceding layer if it would
+    // overwrite that layer's own accumulation.
+    assert!(clears.windows(2).all(|pair| pair[0].0 != pair[1].0));
+    assert!(compiled.workspace < clears.iter().map(|&(_, size)| size as u64).sum());
+}
+
+fn projection(maker: &mut Maker, y: Value, w: Value, rows: u64, out_cols: u64) -> crate::program::Composite {
     use crate::program::{Composite, Dot, Setting};
+    let gemm_body = maker.body(&[y, w]);
+    let [ga, gb] = maker.program.bodies[gemm_body].args[..] else { unreachable!() };
+    let dot_op = Op::Dot(Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() });
+    let gout32 = maker.op(gemm_body, dot_op, &[ga, gb], (Element::F32, &[rows, out_cols]));
+    let gout = maker.op(gemm_body, Op::Convert, &[gout32], (Element::Bf16, &[rows, out_cols]));
+    maker.program.bodies[gemm_body].results = vec![gout];
+    let gemm_fn = maker.program.functions.len();
+    maker.program.functions.push(Function {
+        name: "rime.gemm".into(),
+        body: gemm_body,
+        params: vec![Param::default(); 2],
+        results: vec![None],
+        spaces: vec![Space::Device],
+    });
+    Composite {
+        name: "rime.gemm".into(),
+        version: 1,
+        attrs: vec![("b_layout".into(), Setting::Text("kn".into()))],
+        function: gemm_fn,
+    }
+}
+
+fn weighted_projection(rows: u64, cols: u64, out_cols: u64, training: bool) -> Program {
+    use crate::program::{Composite, Setting};
 
     let mut maker = Maker::new(19634);
     let x = maker.param(Element::Bf16, &[rows, cols]);
@@ -3432,28 +3486,8 @@ fn weighted_projection(rows: u64, cols: u64, out_cols: u64, training: bool) -> P
     let view = maker.op(0, Op::Reshape, &[y], (Element::Bf16, &[2, rows / 2, cols]));
     let named = maker.op(0, Op::Convert, &[view], (Element::Bf16, &[2, rows / 2, cols]));
     let y = maker.op(0, Op::Reshape, &[named], (Element::Bf16, &[rows, cols]));
-    let gemm_body = maker.body(&[y, w]);
-    let [ga, gb] = maker.program.bodies[gemm_body].args[..] else { unreachable!() };
-    let dot_op = Op::Dot(Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() });
-    let gout32 = maker.op(gemm_body, dot_op, &[ga, gb], (Element::F32, &[rows, out_cols]));
-    let gout = maker.op(gemm_body, Op::Convert, &[gout32], (Element::Bf16, &[rows, out_cols]));
-    maker.program.bodies[gemm_body].results = vec![gout];
-    let gemm_fn = maker.program.functions.len();
-    maker.program.functions.push(Function {
-        name: "rime.gemm".into(),
-        body: gemm_body,
-        params: vec![Param::default(); 2],
-        results: vec![None],
-        spaces: vec![Space::Device],
-    });
-    let gemm_out = maker.value(Element::Bf16, &[rows, out_cols]);
-    let gemm_attrs = vec![("b_layout".into(), Setting::Text("kn".into()))];
-    maker.node(
-        0,
-        Op::Composite(Composite { name: "rime.gemm".into(), version: 1, attrs: gemm_attrs, function: gemm_fn }),
-        &[y, w],
-        vec![gemm_out],
-    );
+    let product = projection(&mut maker, y, w, rows, out_cols);
+    let gemm_out = maker.op(0, Op::Composite(product), &[y, w], (Element::Bf16, &[rows, out_cols]));
 
     if !training {
         return maker.returns(&[gemm_out, msq]);

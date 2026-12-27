@@ -263,6 +263,7 @@ fn codegen_emit_gemm_ptx<'py>(
     values_in_key=false,
     accurate=false,
     dq_only=false,
+    output_only=false,
     bias=None,
     bias_rows=true,
     bias_heads=true,
@@ -332,6 +333,7 @@ fn codegen_emit_attention_ptx<'py>(
     values_in_key: bool,
     accurate: bool,
     dq_only: bool,
+    output_only: bool,
     bias: Option<&str>,
     bias_rows: bool,
     bias_heads: bool,
@@ -420,6 +422,7 @@ fn codegen_emit_attention_ptx<'py>(
         values_in_key,
         accurate,
         dq_only,
+        output_only,
         bias: match bias {
             None => None,
             Some("key") => Some(Bias::Key { rows: bias_rows, heads: bias_heads }),
