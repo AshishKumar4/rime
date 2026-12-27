@@ -146,7 +146,7 @@ fn gemm_cta_k_steps(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
 /// that ends the step, and its copy. Hopper warp-specialized, Blackwell 3-role `tcgen05` TMA, and
 /// `mma.sync` ring loops overlap copies across the multi-stage ring; only serial fallback loops wait
 /// on each step's copy in series.
-fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFamily) -> Chain {
+fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFamily, reads: GemmReads) -> Chain {
     let k_steps = gemm_cta_k_steps(req, plan);
     let steps = f64::from(k_steps);
     let columns = steps * f64::from(plan.tile_n);
@@ -186,17 +186,42 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
     } else {
         (0.0, 0.0)
     };
+    let (extra_fences, extra_fence_bytes, extra_barriers) = if req.kind.is_tgmm() {
+        let hooked_ops = f64::from(u8::from(reads.a.is_some()) + u8::from(reads.b.is_some()));
+        if hooked_ops > 0.0 {
+            let hooked_rows = (if reads.a.is_some() { f64::from(a_rows) } else { 0.0 }
+                + if reads.b.is_some() { f64::from(plan.tile_n) } else { 0.0 })
+                / cluster;
+            let hooked_bytes =
+                steps * hooked_rows * f64::from(plan.tile_k) * f64::from(req.dtype.element_bits()) / 8.0;
+            // Each hooked TGMM operand replaces hardware TMA `expect_tx` with software staging bracketed
+            // by two `fence.proxy.async.shared::cta` and an `mbarrier.arrive` per K-step (`ring.rs:3683-3694`).
+            (2.0 * steps * hooked_ops, hooked_bytes, steps * hooked_ops)
+        } else {
+            (0.0, 0.0, 0.0)
+        }
+    } else {
+        (0.0, 0.0, 0.0)
+    };
     let waited = match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma => Chain {
             products: steps,
             columns,
+            fences: extra_fences,
+            fence_bytes: extra_fence_bytes,
+            barriers: extra_barriers,
             stores: ep_stores,
             store_bytes: ep_store_bytes,
             ..Chain::default()
         },
-        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
-            Chain { mma_products: steps, mma_columns: columns, ..Chain::default() }
-        }
+        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => Chain {
+            mma_products: steps,
+            mma_columns: columns,
+            fences: extra_fences,
+            fence_bytes: extra_fence_bytes,
+            barriers: extra_barriers,
+            ..Chain::default()
+        },
     };
     // A ring has no more loads in flight than the K-walk makes (`attention_work_with_grid`),
     // and with one stage waits for each step in turn.
@@ -208,7 +233,7 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
         _ => Chain {
             whole_copies: steps,
             whole_copy_bytes: staged,
-            barriers: steps,
+            barriers: steps + extra_barriers,
             ..waited
         },
     }
@@ -355,7 +380,7 @@ fn gemm_work(
         operations: tensor.operations + tgmm_ops,
         conversions: tensor.conversions + tgmm_convs,
         kernels: 1.0,
-        chains: vec![gemm_chain(req, plan, family)],
+        chains: vec![gemm_chain(req, plan, family, reads)],
         ..tensor
     })
 }
