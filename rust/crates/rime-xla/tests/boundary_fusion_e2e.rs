@@ -140,7 +140,7 @@ fn boundary_fusion_admits_and_compiles_across_attention_gemm_swiglu_quant_and_re
             &mut g,
             Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
             vec![a, wt],
-            vec![Shape::new(FusionDtype::Bf16, [256, 1024])],
+            vec![Shape::new(FusionDtype::F32, [256, 1024])],
         )[0];
         let sw = add_node(
             &mut g,
@@ -150,7 +150,7 @@ fn boundary_fusion_admits_and_compiles_across_attention_gemm_swiglu_quant_and_re
                 attrs: vec![("layout".into(), AttrVal::Str("packed".into()))],
             },
             vec![dot],
-            vec![Shape::new(FusionDtype::Bf16, [256, 512])],
+            vec![Shape::new(FusionDtype::F32, [256, 512])],
         )[0];
         let bq = add_node(
             &mut g,
@@ -412,6 +412,30 @@ fn boundary_fusion_admits_and_compiles_across_attention_gemm_swiglu_quant_and_re
         assert_eq!(plan.replacements.len(), 1);
         assert_eq!(plan.replacements[0].composite_name, "rime.recurrence_step_staged");
         assert!(plan.replacements[0].attrs.iter().any(|(k, v)| k == "has_gated_rmsnorm" && *v == AttrVal::Bool(true)));
+        compile_admitted_replacement(target, &plan.replacements[0]);
+    }
+
+    // 8. Square `rime.gemm` with default `b_layout` absent ("nk") + private weight transpose -> `b_layout="kn"`.
+    {
+        let mut g = Graph::default();
+        let a = add_param(&mut g, 0, Shape::new(FusionDtype::Bf16, [256, 256]));
+        let w = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [256, 256]));
+        let wt = add_node(&mut g, Op::Transpose { perm: vec![1, 0] }, vec![w], vec![Shape::new(FusionDtype::Bf16, [256, 256])])[0];
+        let gemm = add_node(
+            &mut g,
+            Op::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![("epilogue".into(), AttrVal::Str("silu".into()))],
+            },
+            vec![a, wt],
+            vec![Shape::new(FusionDtype::Bf16, [256, 256])],
+        )[0];
+        g.outputs = vec![gemm];
+
+        let plan = rewrite_graph_admitted(&g, target, &opts).expect("admit square gemm default nk transpose");
+        assert_eq!(plan.replacements.len(), 1);
+        assert!(plan.replacements[0].attrs.iter().any(|(k, v)| k == "b_layout" && *v == AttrVal::Str("kn".into())));
         compile_admitted_replacement(target, &plan.replacements[0]);
     }
 }

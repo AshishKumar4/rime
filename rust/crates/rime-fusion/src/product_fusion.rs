@@ -383,6 +383,18 @@ fn try_fuse_batched_matmul(
     candidates.into_iter().map(|(_, _, _, rep)| rep).find(|rep| admit(rep))
 }
 
+/// Schema default for `b_layout` on `rime.gemm` / `rime.grouped_gmm` (`schema.rs`: `"nk"` -> `false`).
+pub(crate) const DEFAULT_B_LAYOUT_KN: bool = false;
+
+/// Parses a `b_layout` attribute string (`"kn"` -> `true`, `"nk"` -> `false`).
+pub(crate) fn parse_b_layout_str(s: &str) -> Option<bool> {
+    match s {
+        "kn" => Some(true),
+        "nk" => Some(false),
+        _ => None,
+    }
+}
+
 /// Extracts dense or grouped matmul geometry from an unhooked, plain `rime.gemm` or
 /// `rime.grouped_gmm` composite so surrounding prologues/epilogues fuse through one pipeline.
 pub(crate) fn match_plain_gemm_composite(
@@ -396,7 +408,7 @@ pub(crate) fn match_plain_gemm_composite(
     if node.operands.len() != expected_ops || node.results.len() != 1 {
         return None;
     }
-    let mut b_kn = false; // `rime.gemm` / `rime.grouped_gmm` schema default `b_layout = "nk"`.
+    let mut b_kn = DEFAULT_B_LAYOUT_KN;
     let mut controls = GemmControls::default();
     let req_u32 = |v: &AttrVal| -> Option<u32> {
         let AttrVal::I64(x) = v else { return None };
@@ -427,11 +439,7 @@ pub(crate) fn match_plain_gemm_composite(
             "requested_splits" if !grouped => controls.requested_splits = req_u32(v)?,
             "b_layout" => {
                 let AttrVal::Str(s) = v else { return None };
-                b_kn = match s.as_str() {
-                    "kn" => true,
-                    "nk" => false,
-                    _ => return None,
-                };
+                b_kn = parse_b_layout_str(s)?;
             }
             "output_dtype" => {
                 let AttrVal::Str(_) = v else { return None };

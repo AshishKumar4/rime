@@ -203,6 +203,8 @@ where
         for rep in row_hook_fusion::fuse_row_hooks(graph, &index, target, options, &safe_admit, &mut claimed) {
             replacements.push(rep);
         }
+    }
+    if options.fuse_products || options.fuse_row_hooks {
         for rep in boundary_fusion::fuse_composite_boundaries(
             graph,
             &index,
