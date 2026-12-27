@@ -1427,7 +1427,8 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         ),
     ]
     assert "ld.global.v4.f32" in t8_kernels[0]["ptx_text"]
-    assert "tcgen05.mma" in t8_kernels[1]["ptx_text"]
+    # Each chunk's product reads the state the last one summed, which the walk keeps in registers.
+    assert "mma.sync" in t8_kernels[1]["ptx_text"] and "tcgen05.mma" not in t8_kernels[1]["ptx_text"]
     assert "tcgen05.mma" in t8_kernels[2]["ptx_text"]
     for gen in t8_kernels:
         assert (
