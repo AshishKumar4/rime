@@ -602,8 +602,8 @@ pub(super) fn head_state(heads: u32, key_dim: u32, value_dim: u32) -> FormalBuff
     }
 }
 
-/// Chunk states [B, Hv, NC, Dk, Dv]. Only the forward readout can
-/// consume the already rounded product operand instead of an fp32 tape.
+/// Chunk states or their adjoints `[B, Hv, NC, Dk, Dv]`, a tape of the tokens' dtype where the launch stores or
+/// reads one (`ChunkRecurrenceBwdSpec::token_tape`), else of fp32.
 pub(super) fn chunk_states(spec: ChunkRecurrenceBwdSpec, value_dim: u32) -> FormalBufferSpec {
     let fixed = |extent: u32| DimConstraint::Fixed(extent.into());
     FormalBufferSpec {
