@@ -162,9 +162,10 @@ impl Meshes {
                 axes.insert(at);
             }
         }
-        match axes.into_iter().collect::<Vec<Axis>>()[..] {
-            [axis] => Ok(axis.clone()),
-            [] => Err(Error::invalid(format!("no mesh of the program has an axis named {name}"))),
+        let mut axes = axes.into_iter();
+        match (axes.next(), axes.next()) {
+            (Some(axis), None) => Ok(axis),
+            (None, _) => Err(Error::invalid(format!("no mesh of the program has an axis named {name}"))),
             _ => Err(Error::invalid(format!("the program's meshes have axes named {name} that are not alike"))),
         }
     }

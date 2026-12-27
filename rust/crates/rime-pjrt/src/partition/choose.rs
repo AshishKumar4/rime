@@ -361,7 +361,7 @@ impl Layout {
             let (reads, writes) = site.tensors.split_at(node.operands.len());
             match &node.op {
                 Op::PartitionId | Op::Recv { .. } => local.extend_from_slice(writes),
-                Op::Exchange(what) => exchanges.push((what, writes)),
+                Op::Exchange(what) => exchanges.push((what, writes.to_vec())),
                 _ => {
                     for &class in reads { next[class].extend_from_slice(writes); }
                 }
@@ -370,7 +370,7 @@ impl Layout {
         for axis in 0..grid.axes.len() {
             let lines = grid.groups(&[axis]);
             let mut open = local.clone();
-            for &(what, writes) in &exchanges {
+            for (what, writes) in &exchanges {
                 let same = matches!(what.kind, crate::exchange::Kind::AllReduce(_) | crate::exchange::Kind::AllGather { .. })
                     && lines.iter().all(|line| {
                         let group = what.group(line[0]);
