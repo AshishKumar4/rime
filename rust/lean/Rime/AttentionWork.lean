@@ -190,7 +190,7 @@ theorem causal_le (heads seq bq bkv : ℕ) :
 /-- The output component differentiated by an output-only attention
 backward. `gain` includes any fixed dropout draw and its rescaling.
 Only the visible keys contribute to the denominator. -/
-def component (visible : Finset ℕ) (score gain value : ℕ → ℝ) : ℝ :=
+noncomputable def component (visible : Finset ℕ) (score gain value : ℕ → ℝ) : ℝ :=
   (∑ k ∈ visible, Real.exp (score k) * (gain k * value k)) /
     ∑ k ∈ visible, Real.exp (score k)
 
@@ -203,7 +203,7 @@ theorem short_component {lo hi : ℕ} (visible : Finset ℕ)
     (score gain value : ℕ → ℝ) :
     component visible score gain value =
       (if lo ∈ visible then gain lo else 0) * value lo := by
-  have only : ∀ k ∈ visible, k = lo := by
+  have unique : ∀ k ∈ visible, k = lo := by
     intro k hk
     obtain ⟨h₁, h₂⟩ := covers k hk
     omega
@@ -211,14 +211,14 @@ theorem short_component {lo hi : ℕ} (visible : Finset ℕ)
   · have eq : visible = {lo} := by
       ext k
       rw [Finset.mem_singleton]
-      exact ⟨only k, fun h => h.symm ▸ present⟩
+      exact ⟨unique k, fun h => h.symm ▸ present⟩
     rw [if_pos present, eq]
     simp only [component, Finset.sum_singleton]
     exact (div_eq_iff (Real.exp_ne_zero _)).mpr (mul_comm _ _)
   · have eq : visible = ∅ := by
       apply Finset.eq_empty_iff_forall_notMem.mpr
       intro k hk
-      exact present ((only k hk) ▸ hk)
+      exact present ((unique k hk) ▸ hk)
     simp [component, eq]
 
 /-- Every directional derivative of a short row is the value path
