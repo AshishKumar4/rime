@@ -1979,16 +1979,17 @@ mod tests {
             let hook_s_p = plan_grouped_tgmm_called(make_spec(req_small), facts, hooks_a).unwrap();
             let bare_w_p = plan_grouped_tgmm_called(make_spec(req_wide), facts, Hooks::default()).unwrap();
             let hook_w_p = plan_grouped_tgmm_called(make_spec(req_wide), facts, hooks_a).unwrap();
-            assert!(!hook_s_p.launch_plan.unwrap().uses_tma && !hook_s_p.launch_plan.unwrap().b_uses_tma);
+            // Hooked A stages MN-major (`uses_tma == false`) while unhooked B retains hardware TMA (`b_uses_tma == true`).
+            assert!(!hook_s_p.launch_plan.unwrap().uses_tma && hook_s_p.launch_plan.unwrap().b_uses_tma);
             assert!(bare_s_p.launch_plan.unwrap().uses_tma && bare_s_p.launch_plan.unwrap().b_uses_tma);
             let d_small = gemm_plan_seconds(&req_small, &hook_s_p.launch_plan.unwrap(), &facts, hooks_a.reads()).unwrap().unwrap()
                 - gemm_plan_seconds(&req_small, &bare_s_p.launch_plan.unwrap(), &facts, GemmReads::NONE).unwrap().unwrap();
             let d_wide = gemm_plan_seconds(&req_wide, &hook_w_p.launch_plan.unwrap(), &facts, hooks_a.reads()).unwrap().unwrap()
                 - gemm_plan_seconds(&req_wide, &bare_w_p.launch_plan.unwrap(), &facts, GemmReads::NONE).unwrap().unwrap();
-            assert!(d_small > 0.0, "hooked TGMM transpose/hook quote must exceed bare TMA: {d_small}");
+            assert!(d_small > 0.0, "hooked TGMM MN-major hook quote must exceed bare TMA: {d_small}");
             assert!(d_wide > d_small, "hooked TGMM replay penalty must grow with tiles_n: {d_wide} vs {d_small}");
 
-            // Split-K pair sums also inherit `uses_tma == false && b_uses_tma == false` on `hooks.a`.
+            // Split-K pair sums with gathered B (`GatheredSteps`) also keep `uses_tma == false && b_uses_tma == false`.
             let req_pair = make_req(128, GemmGatherMode::GatheredSteps);
             let pair = plan_grouped_tgmm_pair(
                 make_spec(req_pair),

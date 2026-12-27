@@ -1947,7 +1947,7 @@ mod tests {
             let inv_vals: Vec<f32> = (0..m_tok).map(|t| 0.5 + 0.01 * (t % 17) as f32).collect();
             let hooked_cols = if hook_a { n_dim } else { k_dim };
             let w_vals: Vec<f32> = (0..hooked_cols).map(|c| 0.75 + 0.02 * (c % 11) as f32).collect();
-            let side_pfx = if hook_a { "p_ha_s" } else { "p_hb_s" };
+            let side_pfx = if hook_a { "p_hook_a" } else { "p_hook_b" };
             let res = run_ptx_grid(
                 &kern.ptx_text,
                 [plan.active_ctas, 1],
