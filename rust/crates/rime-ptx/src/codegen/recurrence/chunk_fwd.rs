@@ -210,6 +210,8 @@ fn plan_chunk_fwd_wu_internal(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<(PlannedRecurrenceKernel, ChunkFwdWuLayout), RecurrencePlanError> {
+    // Experiment (row 20729): its products on warp tensor cores, as the walks' (`walk_facts`).
+    let facts = super::walk_facts(facts)?;
     check_chunk_request(spec, facts, ChunkStage::Wu)?;
     let req = spec.req;
     let layout = derive_chunk_fwd_wu_layout(req.decay, req.key_dim, req.value_dim, spec.reads)?;
@@ -1791,6 +1793,8 @@ fn plan_chunk_fwd_o_internal(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<(PlannedRecurrenceKernel, ChunkFwdOLayout), RecurrencePlanError> {
+    // Experiment (row 20729): its products on warp tensor cores, as the walks' (`walk_facts`).
+    let facts = super::walk_facts(facts)?;
     check_chunk_request(spec, facts, ChunkStage::O)?;
     let req = spec.req;
     let (bv, layout) = value_blocks(req)
@@ -2233,6 +2237,8 @@ fn plan_chunk_wu_bwd_internal(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<(PlannedRecurrenceKernel, ChunkWuBwdLayout), RecurrencePlanError> {
+    // Experiment (row 20729): its products on warp tensor cores, as the walks' (`walk_facts`).
+    let facts = super::walk_facts(facts)?;
     check_chunk_request(spec, facts, ChunkStage::WuBwd)?;
     let req = spec.req;
     let layout = derive_chunk_wu_bwd_layout(req.decay, req.key_dim, req.value_dim, spec.reads)?;
