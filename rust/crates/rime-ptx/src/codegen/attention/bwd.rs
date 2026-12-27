@@ -386,7 +386,7 @@ fn emit_sparse_support(body: &mut Vec<String>, spec: &AttentionCodegenSpec, span
         }
         if spans.ids {
             body.push("sub.u32 %r_sf_kt, %r_support_at, 1;".into());
-            surface::emit_key_id(body, spec, "%r_sf_kt");
+            surface::emit_key_id(body, spec, slot, "%r_sf_kt");
             body.push(format!("setp.ne.u32 %p_sf, %r_sf_id{slot}, %r_sf_kid;"));
             body.push(format!("@%p_sf bra {find};"));
         }
@@ -2214,7 +2214,7 @@ fn emit_bwd_key_id(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv_tok: 
             format!("ld.shared.u32 %r_sf_kid, [%r_sf_kid + {off}];"),
         ]);
     } else {
-        surface::emit_key_id(body, spec, kv_tok);
+        surface::emit_key_id(body, spec, "0", kv_tok);
     }
 }
 
@@ -2274,6 +2274,9 @@ fn emit_cache_tile_key_ids(body: &mut Vec<String>, spec: &AttentionCodegenSpec, 
 fn emit_build_tile_vis_mask(body: &mut Vec<String>, spec: &AttentionCodegenSpec, tag: &str) {
     if !bwd_uses_fast_vis(spec) {
         return;
+    }
+    if spec.varying_key_ids() {
+        emit_cache_tile_key_ids(body, spec, tag);
     }
     body.extend([
         "mov.u32 %r_vm_lo, 0;".into(),
@@ -2387,7 +2390,7 @@ fn emit_bwd_col_vis(body: &mut Vec<String>, spec: &AttentionCodegenSpec, col: u3
         "%p_mask"
     } else {
         emit_score_mask_pred(body, spec, ("%r_q_tok", "%r_q_tok"), "%r_kv_tok");
-        surface::emit_key_id(body, spec, "%r_kv_tok");
+        surface::emit_key_id(body, spec, "0", "%r_kv_tok");
         surface::emit_span_pred(body, spec, ("0", false), "%r_kv_tok", (col / 32, col % 32));
         surface::emit_hide_backward(body, spec, score_reg, ("%r_q_tok", "%r_kv_tok"))
     }
@@ -2659,7 +2662,9 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     let needs_kv_tok = !fast_vis || spec.surface.bias.is_some() || dropout;
     emit_tile_count(&mut body, spec, threads_per_block, slots_off);
     // Cache the stationary KV tile's 64 `key_ids` ONCE for all query tiles (overlaps K/V TMA).
-    emit_cache_tile_key_ids(&mut body, spec, "DKV");
+    if !spec.varying_key_ids() {
+        emit_cache_tile_key_ids(&mut body, spec, "DKV");
+    }
     // Thread 0 loads and thread 32 multiplies, so that neither waits for what only the other needs: a tile's
     // scores multiply while the tile before it still accumulates `dV` and `dK`, which hold its stage.
     let load_tile = |body: &mut Vec<String>, done: &str| {
@@ -6793,6 +6798,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
     // the role split (zero extra SMEM, zero extra barriers, eliminates per-column global loads and
     // frees `%rd_sf_kids`/`%r_sf_kv_last` across consumer WGs).
     let cache_key_ids = !keys_walk
+        && !spec.varying_key_ids()
         && spec.surface.spans.is_some_and(|s| s.ids)
         && spec.block_kv <= 128
         && hdr_end <= HOPPER_KEY_IDS_OFF;

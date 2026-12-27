@@ -260,6 +260,9 @@ pub struct AttentionSurface {
     /// Query heads of a batch row: `B = BH / heads` indexes the operands that each batch row has.
     pub heads: u32,
     pub spans: Option<KeySpans>,
+    /// The explicit head axis of [batch, 1 or Hq, keys] IDs.
+    /// Absent for the shared rank-two table.
+    pub key_id_heads: Option<u32>,
     /// Forward only: each query's sink.
     pub sinks: Option<Sinks>,
     /// Forward only: the state each query starts from.
@@ -340,6 +343,7 @@ impl Default for AttentionSurface {
             layout: AttentionLayout::Bhsd,
             heads: 1,
             spans: None,
+            key_id_heads: None,
             sinks: None,
             carried: None,
             cache: None,
@@ -483,6 +487,14 @@ impl AttentionCodegenSpec {
         if self.surface.fill { super::AttentionMask::Full } else { self.mask }
     }
 
+    /// A packed forward reads several query heads in one tile. A
+    /// backward can traverse several query heads for one KV head.
+    /// In either case their ID tables need not agree.
+    pub(super) fn varying_key_ids(&self) -> bool {
+        self.surface.key_id_heads.is_some_and(|n| n > 1)
+            && (self.packed_heads > 1 || !self.walks_keys() && self.bwd_gqa_group() > 1)
+    }
+
     /// Whether a tile that each row sees whole can skip the mask: ids and bits cut any tile.
     pub(super) fn tiles_may_be_whole(&self) -> bool {
         self.surface.spans.is_none_or(|spans| !spans.ids && !spans.bits)
@@ -622,6 +634,9 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
             b32s.extend((0..spans.runs).flat_map(|r| [format!("%r_sf_lo{slot}_{r}"), format!("%r_sf_hi{slot}_{r}")]));
             if spans.ids {
                 b32s.push(format!("%r_sf_id{slot}"));
+                if spec.varying_key_ids() && spec.packed_heads > 1 {
+                    u64s.push(format!("%rd_sf_kids{slot}"));
+                }
                 b32s.extend((0..spec.bit_words()).map(|j| format!("%r_sf_im{slot}_{j}")));
             }
             if spans.bits {
@@ -1460,13 +1475,28 @@ pub(super) fn emit_key_ids_pointer(body: &mut Vec<String>, spec: &AttentionCodeg
     if !spec.surface.spans.is_some_and(|spans| spans.ids) {
         return;
     }
+    if !spec.varying_key_ids() {
+        let row = if spec.surface.key_id_heads.unwrap_or(1) == 1 {
+            "%r_batch"
+        } else if spec.walks_keys() {
+            "%r_bid_bh"
+        } else if spec.bwd_gqa_splits() > 1 {
+            "%r_bid_dkv"
+        } else {
+            "%r_bid_kv"
+        };
+        emit_id_plane(body, "%rd_sf_kids", row);
+    }
+    body.push("sub.u32 %r_sf_kv_last, %r_seq_kv, 1;".into());
+}
+
+fn emit_id_plane(body: &mut Vec<String>, dest: &str, row: &str) {
     body.extend([
-        "ld.param.u64 %rd_sf_kids, [ptr_key_ids];".into(),
-        "cvta.to.global.u64 %rd_sf_kids, %rd_sf_kids;".into(),
-        "mul.wide.u32 %rd_sf, %r_batch, %r_seq_kv;".into(),
+        format!("ld.param.u64 {dest}, [ptr_key_ids];"),
+        format!("cvta.to.global.u64 {dest}, {dest};"),
+        format!("mul.wide.u32 %rd_sf, {row}, %r_seq_kv;"),
         "shl.b64 %rd_sf, %rd_sf, 2;".into(),
-        "add.u64 %rd_sf_kids, %rd_sf_kids, %rd_sf;".into(),
-        "sub.u32 %r_sf_kv_last, %r_seq_kv, 1;".into(),
+        format!("add.u64 {dest}, {dest}, %rd_sf;"),
     ]);
 }
 
@@ -1481,6 +1511,13 @@ pub(super) fn emit_span_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
     }
     // A row past the queries reads the first row's bits, which its empty runs leave unread.
     if spans.ids {
+        if spec.varying_key_ids() {
+            if spec.packed_heads > 1 {
+                emit_id_plane(body, &format!("%rd_sf_kids{slot}"), &query_row(spec, slot).bh);
+            } else if slot == "0" {
+                emit_id_plane(body, "%rd_sf_kids", "%r_bid_bh");
+            }
+        }
         body.push(format!("mov.u32 %r_sf_id{slot}, 0;"));
     }
     if spans.bits {
@@ -2221,14 +2258,15 @@ pub(super) fn emit_hide_backward(
 }
 
 /// Emits `dst`, the id of key `kv_tok` (the last key's past the keys, which no query sees anyway).
-pub(super) fn emit_key_id(body: &mut Vec<String>, spec: &AttentionCodegenSpec, kv_tok: &str) {
+pub(super) fn emit_key_id(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: &str, kv_tok: &str) {
     if !spec.surface.spans.is_some_and(|spans| spans.ids) {
         return;
     }
+    let plane = if spec.varying_key_ids() && spec.packed_heads > 1 { slot } else { "" };
     body.extend([
         format!("min.u32 %r_sf_kid, {kv_tok}, %r_sf_kv_last;"),
         "mul.wide.u32 %rd_sf, %r_sf_kid, 4;".into(),
-        "add.u64 %rd_sf_ptr, %rd_sf_kids, %rd_sf;".into(),
+        format!("add.u64 %rd_sf_ptr, %rd_sf_kids{plane}, %rd_sf;"),
         "ld.global.u32 %r_sf_kid, [%rd_sf_ptr];".into(),
     ]);
 }
@@ -2243,7 +2281,7 @@ pub(super) fn emit_id_bits(body: &mut Vec<String>, spec: &AttentionCodegenSpec, 
         body.push(format!("mov.u32 %r_sf_im{slot}_{word}, 0;"));
         for bit in 0..32.min(spec.block_kv - 32 * word) {
             body.push(format!("add.u32 %r_sf_kt, {kv0}, {};", 32 * word + bit));
-            emit_key_id(body, spec, "%r_sf_kt");
+            emit_key_id(body, spec, slot, "%r_sf_kt");
             body.extend([
                 format!("setp.eq.u32 %p_sf, %r_sf_id{slot}, %r_sf_kid;"),
                 format!("selp.b32 %r_sf_t, {}, 0, %p_sf;", 1u32 << bit),
@@ -2411,7 +2449,7 @@ pub(super) fn emit_key_range(body: &mut Vec<String>, spec: &AttentionCodegenSpec
         "min.u32 %r_kv_end, %r_kv_end, %r_sf_hi;".into(),
         "max.u32 %r_kv_end, %r_kv_end, %r_kv;".into(),
     ]);
-    if spans.ids {
+    if spans.ids && !spec.varying_key_ids() {
         // CTA-level disjoint-doc interval skip: compute signed [q_min, q_max] across this CTA's queries, then scan
         // k_doc_ids strictly inside the already-narrowed [%r_kv, %r_kv_end) interval.
         body.extend([
@@ -2505,7 +2543,8 @@ pub(super) fn emit_query_range(body: &mut Vec<String>, spec: &AttentionCodegenSp
         "setp.ge.u32 %p_sf, %r_q, %r_q_end;".into(),
         "@%p_sf bra L_SF_QUERIES_SKIP;".into(),
     ]);
-    if spans.ids {
+    let shared_ids = spans.ids && !spec.varying_key_ids();
+    if shared_ids {
         // Compute CTA-wide signed [k_min, k_max] over this CTA's block_kv keys before scanning queries.
         body.extend(["mov.u32 %r_sf_lo, 2147483647;".into(), "mov.u32 %r_sf_hi, 2147483648;".into()]);
         for pass in 0..spec.block_kv.div_ceil(threads) {
@@ -2553,7 +2592,7 @@ pub(super) fn emit_query_range(body: &mut Vec<String>, spec: &AttentionCodegenSp
             format!("add.u32 %r_sf_l, %r_sf_q, {};", j * threads),
             format!("setp.lt.u32 %p_sf{j}, %r_sf_l, %r_q_end;"),
         ]);
-        if spans.ids {
+        if shared_ids {
             body.extend([
                 "mul.wide.u32 %rd_sf, %r_sf_l, 4;".into(),
                 "add.u64 %rd_sf_ptr, %rd_sf_qids, %rd_sf;".into(),

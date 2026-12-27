@@ -130,6 +130,7 @@ struct AttentionShape {
     value_dim: u32,
     /// Query heads of a batch row.
     heads: u32,
+    key_id_heads: Option<u32>,
     /// The bias, with the batch rows, heads and queries its operands have.
     bias: Option<Bias>,
     /// The gate, the query prologue and the pullback of rotations, with what their operands give them.
@@ -225,6 +226,7 @@ fn parse_attention_surface(
         layout,
         heads,
         spans: spans.then_some(KeySpans { runs, ids, bits }),
+        key_id_heads: None,
         sinks,
         carried,
         cache: None,
@@ -328,6 +330,18 @@ fn parse_attention_edges(
     Ok(Ok((gate, None, rope.filter(|_| query_rope || key_rope).map(|rope| RopePullback { rope, query: query_rope, key: key_rope }))))
 }
 
+/// The spans' fourth operand can state the ID of each key for each
+/// query head. A length-one head axis broadcasts like a shared row.
+fn key_id_heads(spans: Option<KeySpans>, operands: &[TensorDesc], end: usize, heads: u32) -> Result<Option<u32>, String> {
+    let Some(spans) = spans.filter(|s| s.ids) else { return Ok(None) };
+    match operands.get(end - 1 - usize::from(spans.bits)).map(|t| t.dims.as_slice()) {
+        Some([_, _]) => Ok(None),
+        Some([_, 1, _]) => Ok(Some(1)),
+        Some([_, h, _]) if *h == u64::from(heads) => Ok(Some(heads)),
+        _ => Err(format!("key IDs need [B,K] or [B,1 or {heads},K] for {heads} query heads")),
+    }
+}
+
 /// The shape of a `rime.attention` call from its operands, laid out as `surface` states, with the bias of form `bias`.
 fn attention_shape(
     operands: &[TensorDesc],
@@ -394,7 +408,8 @@ fn attention_shape(
     };
     let query_prologue = surface.query_prologue.map(|prologue| QueryPrologue { rope: prologue.rope.map(shaped), ..prologue });
     let rope_pullback = surface.rope_pullback.map(|back| RopePullback { rope: shaped(back.rope), ..back });
-    Ok(AttentionShape { bh_q, bh_kv, seq_q: q[1], seq_kv: k[1], head_dim, value_dim, heads, bias, gate, query_prologue, rope_pullback })
+    let key_id_heads = key_id_heads(surface.spans, operands, bias_at, heads)?;
+    Ok(AttentionShape { bh_q, bh_kv, seq_q: q[1], seq_kv: k[1], head_dim, value_dim, heads, key_id_heads, bias, gate, query_prologue, rope_pullback })
 }
 
 /// Where a `rime.attention` call of `surface` in `direction` with a bias of `terms` operands of terms (and a `band`'s
@@ -414,7 +429,7 @@ fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (te
         count += 3 + usize::from(!(surface.delta && surface.delta_products)) + usize::from(!caller_two_passes(surface));
         count += 2 * usize::from(surface.deterministic && surface.delta);
     }
-    // A cache's lengths, before the spans, and its table or sources after them.
+    // A cache's lengths, table or sources and scales follow the spans.
     if let Some(cache) = surface.cache {
         count += 1 + usize::from(cache.pages.is_some() || cache.sources) + 2 * usize::from(cache.codes.is_some());
     }
@@ -617,7 +632,8 @@ fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface, extend
     match surface.spans {
         None => out.push(0),
         Some(spans) => {
-            out.push(1 | (u8::from(spans.ids) << 1) | (u8::from(spans.bits) << 2));
+            let axis = match surface.key_id_heads { None => 0, Some(1) => 1, Some(_) => 2 };
+            out.push(1 | (u8::from(spans.ids) << 1) | (u8::from(spans.bits) << 2) | (axis << 3));
             out.extend_from_slice(&spans.runs.to_le_bytes());
         }
     }
@@ -838,9 +854,18 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurfac
         v => return Err(wire("layout", v)),
     };
     let heads = cur.read_u32()?;
-    let spans = match cur.read_u8()? {
-        0 => None,
-        v if v & 1 == 1 && v >> 3 == 0 => Some(KeySpans { runs: cur.read_u32()?, ids: v & 2 != 0, bits: v & 4 != 0 }),
+    let (spans, key_id_heads) = match cur.read_u8()? {
+        0 => (None, None),
+        v if v & 1 == 1 => {
+            let ids = v & 2 != 0;
+            let axis = match v >> 3 {
+                0 => None,
+                1 if ids => Some(1),
+                2 if ids => Some(heads),
+                _ => return Err(wire("key ID axis", v)),
+            };
+            (Some(KeySpans { runs: cur.read_u32()?, ids, bits: v & 4 != 0 }), axis)
+        }
         v => return Err(wire("spans", v)),
     };
     let start = cur.read_u8()?;
@@ -893,6 +918,7 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurfac
         layout,
         heads,
         spans,
+        key_id_heads,
         sinks,
         carried,
         cache: None,
@@ -1824,14 +1850,14 @@ fn build_family_plan(
                 Ok(shape) => shape,
                 Err(reason) => return Ok(Err(reason)),
             };
-            let AttentionShape { bh_q, bh_kv, seq_q, seq_kv, head_dim: q_head_dim, value_dim, heads, bias, gate, query_prologue, rope_pullback } = shape;
+            let AttentionShape { bh_q, bh_kv, seq_q, seq_kv, head_dim: q_head_dim, value_dim, heads, key_id_heads, bias, gate, query_prologue, rope_pullback } = shape;
             // A backward's output gradient in fp32 beside 16-bit operands (`AttentionSurface::split_grads`): its operand
             // after the queries, keys, values and gate (`operand_layout`).
             let grads_at = 2 + usize::from(!surface.values_in_key) + usize::from(gate.is_some());
             let split_grads = direction == AttentionDirection::BackwardDkvDq
                 && passes_take(dtype)
                 && req.operands.get(grads_at).is_some_and(|t| t.dtype == Dtype::F32);
-            let surface = AttentionSurface { heads, bias, gate, query_prologue, rope_pullback, split_grads, ..surface };
+            let surface = AttentionSurface { heads, key_id_heads, bias, gate, query_prologue, rope_pullback, split_grads, ..surface };
             // A fill walks every key, whatever the static mask hides.
             let walk_mask = if surface.fill { AttentionMask::Full } else { mask };
             let fill_bits = fill.map(f32::to_bits);
@@ -2975,9 +3001,14 @@ fn decode_forward_call(
         }),
         ..prologue
     });
+    let key_id_heads = match key_id_heads(surface.spans, &req.operands, after_values + spans_count, heads) {
+        Ok(axis) => axis,
+        Err(reason) => return Ok(Err(reason)),
+    };
     let surface = AttentionSurface {
         layout: AttentionLayout::Bshd,
         heads,
+        key_id_heads,
         cache: Some(cache),
         gate,
         query_prologue,
@@ -5048,6 +5079,40 @@ mod tests {
             })
             .expect("d256 det compile");
             assert_eq!(det_compiled.launches.len(), 2, "deterministic RoPE backward emits dQ + dKV launches");
+
+            // Per-head `[B, Hq, K]` and broadcast `[B, 1, K]` key_ids roundtrip through XLA plan/compile,
+            // while mismatched head counts `[B, 3, K]` decline cleanly.
+            for (head_axis, want_ok) in [(16u64, true), (1u64, true), (3u64, false)] {
+                let mut kh_ops = make_short_ops(false);
+                kh_ops[10] = tensor(Dtype::S32, &[8, head_axis, 512], false);
+                let mut kh_req = short_req.clone();
+                kh_req.operands = kh_ops;
+                match plan_region(&kh_req).expect("key_id_heads plan") {
+                    PlanOutcome::Accepted(kh_plan) if want_ok => {
+                        let Stage4FamilyPlan::Attention { surface: kh_surf, .. } =
+                            Stage4FamilyPlan::decode(&kh_plan.backend_config).unwrap()
+                        else {
+                            panic!("expected Attention plan");
+                        };
+                        assert_eq!(kh_surf.key_id_heads, Some(head_axis as u32));
+                        let mut kh_laid = make_short_ops(true);
+                        kh_laid[10] = tensor(Dtype::S32, &[8, head_axis, 512], true);
+                        let kh_compiled = compile_kernel(&CompileKernelRequest {
+                            backend_config: kh_plan.backend_config,
+                            target,
+                            operands: kh_laid,
+                            results: make_short_rets(true),
+                            output_aliases: kh_plan.output_aliases,
+                            ptxas_path: None,
+                            scratch_dir: None,
+                        })
+                        .expect("key_id_heads compile");
+                        assert!(!kh_compiled.launches.is_empty());
+                    }
+                    PlanOutcome::Declined(_) if !want_ok => {}
+                    other => panic!("key_id_heads={head_axis} want_ok={want_ok}: unexpected {other:?}"),
+                }
+            }
         }
     }
 
