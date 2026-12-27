@@ -3989,7 +3989,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
     // Where the threads wait for their own copies, a piece whole in the operand is one 16-byte load.
     let whole_pieces = op.aligned && !asynchronous && op.read.is_none();
     let held_mask = op.read.map(|read| {
-        read.hooked.held(crate::codegen::hooks::Run {
+        read.hooked.held(crate::codegen::hooks::emit::Run {
             along: crate::codegen::hooks::Coordinate::Col,
             length: per_piece as u16,
         })
