@@ -2288,6 +2288,8 @@ fn plan_chunk_bwd_wy_key_internal(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<(PlannedRecurrenceKernel, ChunkBwdSmemLayout), RecurrencePlanError> {
+    // Experiment (row 20729): its products on warp tensor cores, as the walks' (`walk_facts`).
+    let facts = super::walk_facts(facts)?;
     if facts.target_sm != spec.target_sm {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
