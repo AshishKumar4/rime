@@ -398,6 +398,21 @@ impl AttentionCodegenSpec {
         matches!(self.direction, AttentionDirection::BackwardDkvDq) && !self.surface.dq_only
     }
 
+    /// Number of CTAs splitting `gqa_ratio` query heads per key tile on a query-walking backward (`1` = unsplit).
+    pub(super) const fn bwd_gqa_splits(&self) -> u32 {
+        if self.makes_key_grads() && !self.surface.delta && self.surface.gqa_splits > 1 {
+            self.surface.gqa_splits
+        } else {
+            1
+        }
+    }
+
+    /// Query heads walked sequentially by each CTA on a query-walking backward (`gqa_ratio / bwd_gqa_splits()`).
+    pub(super) const fn bwd_gqa_group(&self) -> u32 {
+        let splits = self.bwd_gqa_splits();
+        if splits > 1 { self.gqa_ratio / splits } else { self.gqa_ratio }
+    }
+
     /// Whether each tile of keys of a Blackwell backward takes two CTAs (`backward_columns`): one accumulates `dV`, the
     /// other `dK` and `dQ`. A backward of the queries alone holds neither.
     pub(super) fn splits_key_gradients(&self) -> bool {
@@ -836,6 +851,9 @@ pub fn plan_attention_with_facts(
         packed_heads: packed,
         ..spec.clone()
     };
+    if !bwd::supports_gqa_splits(&normalized_spec) {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
+    }
     if normalized_spec.backward() && normalized_spec.cluster_ctas > 1 {
         return Err(AttentionPlanError::Legalize(
             IsaLegalityError::ClusterExceedsHardwareLimit {
@@ -860,7 +878,8 @@ pub fn plan_attention_with_facts(
             normalized_spec.surface.split_grads,
             normalized_spec.surface.accurate,
         )?;
-        let (delta_smem, delta_tmem) = (resources.smem_bytes, resources.tmem_columns);
+        let (delta_smem, delta_tmem, delta_threads) =
+            (resources.smem_bytes, resources.tmem_columns, resources.threads_per_block);
         let delta_req = IsaRequest {
             target_sm: normalized_spec.target_sm,
             mma_dtype: normalized_spec.dtype,
@@ -870,7 +889,7 @@ pub fn plan_attention_with_facts(
             stages: 1,
             smem_bytes: delta_smem,
             tmem_columns: delta_tmem,
-            threads_per_block: 128,
+            threads_per_block: delta_threads,
             cluster_ctas: 1,
             allow_nonportable_cluster: false,
             uses_tma: false,
@@ -882,7 +901,7 @@ pub fn plan_attention_with_facts(
         let delta_plan = legalize_nvidia_request_with_facts(delta_req, facts)
             .map_err(AttentionPlanError::Legalize)?;
         let mut formal_abi =
-            build_attention_formal_abi(&normalized_spec, &delta_plan, delta_smem, 128, false)
+            build_attention_formal_abi(&normalized_spec, &delta_plan, delta_smem, delta_threads, false)
                 .map_err(EmitError::<AttentionPlanError>::Internal)?;
         let heads = if normalized_spec.surface.layout == AttentionLayout::Bshd {
             normalized_spec.surface.heads
@@ -1546,15 +1565,30 @@ fn build_attention_formal_abi(
         } else {
             1
         };
+        let gqa_splits = spec.bwd_gqa_splits();
         (
             [
                 GridDimRule::CeilDivArgDim { arg: k, dim: 1, div: spec.block_kv, mul: ctas },
-                GridDimRule::EqArgDim { arg: k, dim: 0 },
-                GridDimRule::Fixed(if tokens { kv_heads } else { 1 }),
+                if tokens || gqa_splits == 1 {
+                    GridDimRule::EqArgDim { arg: k, dim: 0 }
+                } else {
+                    GridDimRule::CeilDivArgDim { arg: k, dim: 0, div: 1, mul: gqa_splits }
+                },
+                GridDimRule::Fixed(if tokens { kv_heads * gqa_splits } else { 1 }),
             ],
             [1, 1, 1],
         )
     };
+
+    let mut zeroed_ret_indices = Vec::new();
+    if !forward && bwd::walk_adds_dq(spec) && !surface.delta && bwd::caller_two_passes(&surface) {
+        zeroed_ret_indices.push(0);
+    }
+    if !forward && spec.bwd_gqa_splits() > 1 {
+        let dk_ret = u8::from(bwd::writes_dq(spec));
+        zeroed_ret_indices.push(dk_ret);
+        zeroed_ret_indices.push(dk_ret + 1);
+    }
 
     Ok(FormalKernelAbi {
         param_roles: roles,
@@ -1564,11 +1598,7 @@ fn build_attention_formal_abi(
         ret_specs: rets,
         scratch_specs,
         allowed_aliases: aliases,
-        zeroed_ret_indices: if !forward && bwd::walk_adds_dq(spec) && !surface.delta && bwd::caller_two_passes(&surface) {
-            vec![0]
-        } else {
-            Vec::new()
-        },
+        zeroed_ret_indices,
         required_block: [threads_per_block, 1, 1],
         required_cluster,
         grid_rules,
@@ -10659,7 +10689,9 @@ mod tests {
         }
         let k = vec![0.0f32; skv * hd];
         let v = vec![64.0f32; skv * vd];
-        let mut d_o = vec![1.0f32; sq * vd];
+        // Baseline `dO = 128` keeps tile 0 below growth (`dS = 512 <= 32768`) while giving tile 0
+        // a 2.96% share of `sum_do` (above the 1% tolerance if tile-0 rescaling were lost).
+        let mut d_o = vec![128.0f32; sq * vd];
         for qi in 112..128 {
             for c in 0..vd {
                 d_o[qi * vd + c] = 16384.0;
@@ -10725,7 +10757,7 @@ mod tests {
         let got_dk = read_f32s(&res.buffers[7]);
         let got_dv = read_f32s(&res.buffers[8]);
         let p = 1.0f64 / (skv as f64);
-        let sum_do = 112.0f64 * 1.0 + 16.0f64 * 16384.0;
+        let sum_do = 112.0f64 * 128.0 + 16.0f64 * 16384.0;
         let sum_ds = p * (vd as f64) * 64.0 * scale * sum_do;
         for ki in 0..skv {
             for c in 0..hd {
