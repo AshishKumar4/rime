@@ -1121,7 +1121,7 @@ theorem derive_sinkhorn_plan_spec
                       have h48 : codegen.rows.plan.ROW_CONTROL_REGISTERS.val = 48 := by
                         simp [codegen.rows.plan.ROW_CONTROL_REGISTERS]
                       step as ⟨lr, hlr⟩
-                      simp only [decide_true, ↓reduceIte]; omega
+                      simp only [hle, decide_true, ↓reduceIte]; omega
                     · simp only [hle, ↓reduceIte, WP.spec_ok, decide_false, Bool.false_eq_true,
                         codegen.rows.plan.ROW_CONTROL_REGISTERS]
                       rfl
@@ -1234,7 +1234,6 @@ theorem derive_sinkhorn_plan_spec
                                       step as ⟨avail_ckpt_smem, havail⟩
                                       step as ⟨sched, hkept_bound, hce_pos, hcov⟩
                                       rcases sched with ⟨kept_checkpoints, checkpoint_every⟩
-                                      dsimp only at hkept_bound hce_pos hcov ⊢
                                       have hkept_max : kept_checkpoints.val * (threads.val * hh.val * 4) ≤
                                           facts.max_smem_bytes.val - base_smem.val := by
                                         rw [hpc] at hkept_bound; omega
