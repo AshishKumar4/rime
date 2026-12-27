@@ -418,11 +418,12 @@ fn emit_gradient_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slot: 
     if spec.surface.spans.is_none() && !matches!(spec.mask, AttentionMask::SlidingWindow { .. }) {
         match spec.mask {
             AttentionMask::Full => body.push(format!("setp.le.u32 %p_single{slot}, %r_seq_kv, 1;")),
-            _ => {
+            AttentionMask::Causal => {
                 body.push(format!("setp.eq.u32 %p_single{slot}, {query}, 0;"));
                 body.push("setp.le.u32 %p_m2, %r_seq_kv, 1;".into());
                 body.push(format!("or.pred %p_single{slot}, %p_single{slot}, %p_m2;"));
             }
+            AttentionMask::SlidingWindow { .. } => unreachable!("handled below"),
         }
         return;
     }

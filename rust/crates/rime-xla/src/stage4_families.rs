@@ -1827,9 +1827,6 @@ fn build_family_plan(
             };
             let req_value_dim = attrs.take_u32("value_dim", 0)?;
             let output_only = attrs.take_bool("output_only", false)?;
-            if output_only && (direction == AttentionDirection::Forward || delta || surface.fill) {
-                return Ok(Err("output_only requires a backward over unfilled logits".into()));
-            }
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
