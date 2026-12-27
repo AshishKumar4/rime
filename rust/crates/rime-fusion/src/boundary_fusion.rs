@@ -35,33 +35,76 @@ use crate::product_fusion::{
 };
 use crate::{RewriteOptions, deterministic_splits, dram_bytes_per_sec, kernel_launch_seconds};
 
+fn record_admitted(
+    rep: Option<Replacement>,
+    admit: &dyn Fn(&Replacement) -> bool,
+    claimed: &mut HashSet<NodeId>,
+    out: &mut Vec<Replacement>,
+) {
+    let Some(rep) = rep else { return };
+    if admit(&rep) {
+        claimed.extend(rep.replaced_nodes.iter().copied());
+        out.push(rep);
+    }
+}
+
+fn bound_slot(graph: &Graph, v: ValueId) -> SlotShape {
+    let sh = graph.value_shape(v);
+    SlotShape::bound(v, sh.dtype, sh.dims.clone())
+}
+
+fn bound_slots(graph: &Graph, vals: &[ValueId]) -> Vec<SlotShape> {
+    vals.iter().map(|&v| bound_slot(graph, v)).collect()
+}
+
+fn single_unclaimed_composite<'a>(
+    graph: &'a Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    fed: ValueId,
+    expected_name: &str,
+) -> Option<(NodeId, &'a [(String, AttrVal)])> {
+    if index.is_graph_output(fed) {
+        return None;
+    }
+    let &[uid] = index.users_of(fed) else { return None };
+    if claimed.contains(&uid) {
+        return None;
+    }
+    let Op::Composite { name, version: 1, attrs } = &graph.node(uid).op else {
+        return None;
+    };
+    (name == expected_name).then_some((uid, attrs.as_slice()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_replacement(
+    anchor: NodeId, replaced_nodes: Vec<NodeId>, composite_name: &str,
+    attrs: Vec<(String, AttrVal)>, operands: Vec<SlotShape>, results: Vec<SlotShape>,
+    estimated_saved_seconds: f64,
+) -> Replacement {
+    Replacement {
+        anchor, replaced_nodes, composite_name: composite_name.to_owned(),
+        attrs, operands, results, estimated_saved_seconds,
+        model_flops: 0.0, hardware_flops: 0.0,
+    }
+}
+
 /// Runs GEMM/Dot boundary fusions that should claim `Op::Dot` / `rime.gemm` / `rime.grouped_gmm`
 /// before generic elementwise `product_fusion`:
 /// - `Op::Dot` / `rime.gemm` / `rime.grouped_gmm` + packed `rime.swiglu` (+ optional `rime.block_quantize`),
 /// - `Op::Dot` / `rime.gemm` / `rime.grouped_gmm` + `rime.block_quantize` (`mxfp8` / `nvfp4`).
 pub fn fuse_product_boundaries(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    options: &RewriteOptions,
-    admit: &dyn Fn(&Replacement) -> bool,
-    claimed: &mut HashSet<NodeId>,
+    graph: &Graph, index: &GraphIndex, target: NvidiaTargetFacts, options: &RewriteOptions,
+    admit: &dyn Fn(&Replacement) -> bool, claimed: &mut HashSet<NodeId>,
 ) -> Vec<Replacement> {
     let mut out = Vec::new();
     for node in &graph.nodes {
-        if claimed.contains(&node.id) {
-            continue;
-        }
-        let Some(mm) = match_plain_product(graph, node.id) else {
-            continue;
-        };
-        if let Some(rep) = try_fuse_gemm_swiglu_and_quant(graph, index, target, options, claimed, node.id, &mm)
-            && admit(&rep)
+        if !claimed.contains(&node.id)
+            && let Some(mm) = match_plain_product(graph, node.id)
         {
-            for &nid in &rep.replaced_nodes {
-                claimed.insert(nid);
-            }
-            out.push(rep);
+            let rep = try_fuse_gemm_swiglu_and_quant(graph, index, target, options, claimed, node.id, &mm);
+            record_admitted(rep, admit, claimed, &mut out);
         }
     }
     out
@@ -74,92 +117,64 @@ pub fn fuse_product_boundaries(
 /// 4. Packed `rime.swiglu` -> `rime.block_quantize(fused_gated_swiglu=true)`,
 /// 5. Private elementwise prologue -> `rime.block_quantize(prologue=...)`.
 pub fn fuse_composite_boundaries(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    options: &RewriteOptions,
-    admit: &dyn Fn(&Replacement) -> bool,
-    claimed: &mut HashSet<NodeId>,
+    graph: &Graph, index: &GraphIndex, target: NvidiaTargetFacts,
+    admit: &dyn Fn(&Replacement) -> bool, claimed: &mut HashSet<NodeId>,
 ) -> Vec<Replacement> {
     let mut out = Vec::new();
     for node in &graph.nodes {
         if claimed.contains(&node.id) {
             continue;
         }
-        let Op::Composite { name, version: 1, attrs } = &node.op else {
-            continue;
-        };
+        let Op::Composite { name, version: 1, attrs } = &node.op else { continue };
         let rep = match name.as_str() {
-            "rime.attention" => {
-                try_fuse_attention_boundary(graph, index, target, options, claimed, node.id, attrs)
-            }
+            "rime.attention" => try_fuse_attention_boundary(graph, index, target, claimed, node.id, attrs),
             "rime.attention_decode_merge" => {
-                try_fuse_decode_merge_gate(graph, index, target, options, claimed, node.id, attrs)
+                try_fuse_decode_merge_gate(graph, index, target, claimed, node.id, attrs)
             }
             "rime.recurrence_step_staged" => {
-                try_fuse_recurrence_step_staged_gated_norm(graph, index, target, options, claimed, node.id, attrs)
-                    .or_else(|| {
-                        try_fuse_recurrence_step_staged_cast(
-                            graph, index, target, options, claimed, node.id, attrs,
-                        )
-                    })
+                try_fuse_recurrence_step_staged_gated_norm(graph, index, target, claimed, node.id, attrs)
+                    .or_else(|| try_fuse_recurrence_trailing_cast(graph, index, target, claimed, node.id, attrs, true))
             }
             "rime.recurrence_chunk_o" => {
-                try_fuse_recurrence_chunk_o_narrow(graph, index, target, options, claimed, node.id, attrs)
+                try_fuse_recurrence_trailing_cast(graph, index, target, claimed, node.id, attrs, false)
             }
-            "rime.gemm" | "rime.grouped_gmm" => try_fuse_gemm_weight_transpose(
-                graph,
-                index,
-                target,
-                options,
-                claimed,
-                node.id,
-                name.as_str(),
-                attrs,
-            ),
+            "rime.gemm" | "rime.grouped_gmm" => {
+                try_fuse_gemm_weight_transpose(graph, index, target, claimed, node.id, name.as_str(), attrs)
+            }
             "rime.block_quantize" => {
-                try_fuse_swiglu_into_block_quantize(graph, index, target, options, claimed, node.id, attrs)
-                    .or_else(|| {
-                        try_fuse_block_quantize_prologue(
-                            graph, index, target, options, claimed, node.id, attrs,
-                        )
-                    })
+                try_fuse_swiglu_into_block_quantize(graph, index, target, claimed, node.id, attrs)
+                    .or_else(|| try_fuse_block_quantize_prologue(graph, index, target, claimed, node.id, attrs))
             }
             _ => None,
         };
-        let Some(rep) = rep else {
-            continue;
-        };
-        if !admit(&rep) {
-            continue;
-        }
-        for &nid in &rep.replaced_nodes {
-            claimed.insert(nid);
-        }
-        out.push(rep);
+        record_admitted(rep, admit, claimed, &mut out);
     }
     out
 }
 
+fn find_attr<'a>(attrs: &'a [(String, AttrVal)], key: &str) -> Option<&'a AttrVal> {
+    attrs.iter().find_map(|(k, v)| (k == key).then_some(v))
+}
+
 fn attr_str<'a>(attrs: &'a [(String, AttrVal)], key: &str) -> Option<&'a str> {
-    attrs.iter().find_map(|(k, v)| match (k.as_str(), v) {
-        (k0, AttrVal::Str(s)) if k0 == key => Some(s.as_str()),
+    match find_attr(attrs, key)? {
+        AttrVal::Str(s) => Some(s.as_str()),
         _ => None,
-    })
+    }
 }
 
 fn attr_bool(attrs: &[(String, AttrVal)], key: &str) -> Option<bool> {
-    attrs.iter().find_map(|(k, v)| match (k.as_str(), v) {
-        (k0, AttrVal::Bool(b)) if k0 == key => Some(*b),
+    match find_attr(attrs, key)? {
+        AttrVal::Bool(b) => Some(*b),
         _ => None,
-    })
+    }
 }
 
 fn attr_i64(attrs: &[(String, AttrVal)], key: &str) -> Option<i64> {
-    attrs.iter().find_map(|(k, v)| match (k.as_str(), v) {
-        (k0, AttrVal::I64(i)) if k0 == key => Some(*i),
+    match find_attr(attrs, key)? {
+        AttrVal::I64(i) => Some(*i),
         _ => None,
-    })
+    }
 }
 
 fn attr_f64(attrs: &[(String, AttrVal)], key: &str) -> Option<f64> {
@@ -295,17 +310,39 @@ fn parse_post_gemm_bq_attrs(attrs: &[(String, AttrVal)]) -> Option<PostGemmBqAtt
     })
 }
 
-/// Strict allow-list parser for `rime.block_quantize` eligible to absorb packed `rime.swiglu`.
-fn parse_swiglu_into_bq_attrs(attrs: &[(String, AttrVal)]) -> Option<bool> {
+/// Shared strict allow-list parser for `rime.block_quantize` absorbing either packed `rime.swiglu`
+/// (`for_swiglu = true`: requires MXFP8 + `transpose=false`) or an elementwise prologue
+/// (`for_swiglu = false`: allows any format/transpose, requires `batched=false` and `has_live=false`).
+/// Both decline `rounded_to` because the fused kernels round pre-op inputs rather than post-op output.
+fn parse_bq_upstream_attrs(attrs: &[(String, AttrVal)], for_swiglu: bool) -> Option<bool> {
+    let mut format_mxfp8 = false;
     let mut accurate = false;
     for (k, v) in attrs {
         match k.as_str() {
-            "format" | "rounded_to" => {
+            "format" => {
+                let AttrVal::Str(s) = v else { return None };
+                if for_swiglu && s != "mxfp8" {
+                    return None;
+                }
+                format_mxfp8 = s == "mxfp8";
+            }
+            "decoded_dtype" | "kept_dtype" if !for_swiglu => {
                 let AttrVal::Str(_) = v else { return None };
             }
-            "transpose" | "tiled_scales" | "tiled_scales_col" | "batched" | "has_live"
-            | "dynamic_tensor_scale" | "uses_pdl" => {
+            "tiled_scales" | "tiled_scales_col" | "dynamic_tensor_scale" | "uses_pdl" => {
                 let AttrVal::Bool(_) = v else { return None };
+            }
+            "batched" | "has_live" => {
+                let AttrVal::Bool(b) = v else { return None };
+                if !for_swiglu && *b {
+                    return None;
+                }
+            }
+            "transpose" => {
+                let AttrVal::Bool(b) = v else { return None };
+                if for_swiglu && *b {
+                    return None;
+                }
             }
             "accurate" => {
                 let AttrVal::Bool(b) = v else { return None };
@@ -335,46 +372,18 @@ fn parse_swiglu_into_bq_attrs(attrs: &[(String, AttrVal)]) -> Option<bool> {
             _ => return None,
         }
     }
+    if for_swiglu && !format_mxfp8 {
+        return None;
+    }
     Some(accurate)
 }
 
-/// Strict allow-list parser for `rime.block_quantize` eligible to absorb an elementwise prologue.
+fn parse_swiglu_into_bq_attrs(attrs: &[(String, AttrVal)]) -> Option<bool> {
+    parse_bq_upstream_attrs(attrs, true)
+}
+
 fn parse_bq_prologue_attrs(attrs: &[(String, AttrVal)]) -> Option<()> {
-    for (k, v) in attrs {
-        match k.as_str() {
-            "format" | "rounded_to" | "decoded_dtype" | "kept_dtype" => {
-                let AttrVal::Str(_) = v else { return None };
-            }
-            "transpose" | "tiled_scales" | "tiled_scales_col" | "dynamic_tensor_scale"
-            | "accurate" | "uses_pdl" => {
-                let AttrVal::Bool(_) = v else { return None };
-            }
-            "tensor_scale" => {
-                let AttrVal::F64(_) = v else { return None };
-            }
-            "scale_group_blocks" | "threads_per_block" => {
-                let AttrVal::I64(_) = v else { return None };
-            }
-            "fused_gated_swiglu" | "dual_orientation" | "batched" | "has_live"
-            | "keep_activation" => {
-                if *v != AttrVal::Bool(false) {
-                    return None;
-                }
-            }
-            "input_parts" => {
-                if *v != AttrVal::I64(1) {
-                    return None;
-                }
-            }
-            "slices" => {
-                if !is_empty_slices(v) {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-    }
-    Some(())
+    parse_bq_upstream_attrs(attrs, false).map(|_| ())
 }
 
 /// Strict allow-list parser for `rime.gemm` / `rime.grouped_gmm` eligible to flip `b_layout`
@@ -604,71 +613,67 @@ fn saved_kernel_dram_seconds(target: NvidiaTargetFacts, saved_bytes: u64, saved_
     (saved_bytes as f64) / bw + f64::from(saved_launches) * launch
 }
 
-/// Unwraps a chain of dtype-preserving `Reshape` / `Bitcast` nodes leading from `val` to a single
-/// downstream consumer, returning `(final_val, view_nodes)` where every intermediate value has
-/// exactly one user and does not escape the graph.
-fn single_forward_view_chain(
+/// Unwraps a chain of dtype-preserving `Reshape` / `Bitcast` nodes either forward (single-user,
+/// non-escaping) or backward through producers, returning `(terminal_val, view_nodes)`.
+fn walk_view_chain(
     graph: &Graph,
     index: &GraphIndex,
     claimed: &HashSet<NodeId>,
     mut val: ValueId,
+    forward: bool,
 ) -> (ValueId, Vec<NodeId>) {
     let mut views = Vec::new();
     let mut seen: HashSet<ValueId> = HashSet::new();
     while seen.insert(val) {
-        if index.is_graph_output(val) {
+        let next_nid = if forward {
+            if index.is_graph_output(val) {
+                break;
+            }
+            let &[u] = index.users_of(val) else { break };
+            u
+        } else {
+            let Some((pid, _)) = index.producer_of(val) else { break };
+            pid
+        };
+        if claimed.contains(&next_nid) {
             break;
         }
-        let users = index.users_of(val);
-        if users.len() != 1 {
+        let node = graph.node(next_nid);
+        if !matches!(node.op, Op::Reshape | Op::Bitcast) {
             break;
         }
-        let u = users[0];
-        if claimed.contains(&u) {
+        let next_val = if forward {
+            let &[r] = node.results.as_slice() else { break };
+            r
+        } else {
+            let &[o] = node.operands.as_slice() else { break };
+            o
+        };
+        if graph.value_shape(next_val).dtype != graph.value_shape(val).dtype {
             break;
         }
-        let node = graph.node(u);
-        if !matches!(node.op, Op::Reshape | Op::Bitcast) || node.results.len() != 1 {
-            break;
-        }
-        let next = node.results[0];
-        if graph.value_shape(next).dtype != graph.value_shape(val).dtype {
-            break;
-        }
-        views.push(u);
-        val = next;
+        views.push(next_nid);
+        val = next_val;
     }
     (val, views)
 }
 
-/// Unwraps backward through dtype-preserving `Reshape` / `Bitcast` nodes, collecting view nodes.
+fn single_forward_view_chain(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    val: ValueId,
+) -> (ValueId, Vec<NodeId>) {
+    walk_view_chain(graph, index, claimed, val, true)
+}
+
 fn backward_view_chain(
     graph: &Graph,
     index: &GraphIndex,
     claimed: &HashSet<NodeId>,
-    mut val: ValueId,
+    val: ValueId,
 ) -> (ValueId, Vec<NodeId>) {
-    let mut views = Vec::new();
-    let mut seen: HashSet<ValueId> = HashSet::new();
-    while seen.insert(val) {
-        let Some((pid, _)) = index.producer_of(val) else {
-            break;
-        };
-        if claimed.contains(&pid) {
-            break;
-        }
-        let node = graph.node(pid);
-        if !matches!(node.op, Op::Reshape | Op::Bitcast) || node.operands.len() != 1 {
-            break;
-        }
-        let src = node.operands[0];
-        if graph.value_shape(src).dtype != graph.value_shape(val).dtype {
-            break;
-        }
-        views.push(pid);
-        val = src;
-    }
-    (val, views)
+    walk_view_chain(graph, index, claimed, val, false)
 }
 
 fn match_plain_product(graph: &Graph, node_id: NodeId) -> Option<DenseMatmul> {
@@ -708,27 +713,14 @@ fn match_post_gemm_block_quantize(
     expected_cols: u64,
     is_grouped: bool,
 ) -> Option<(MatchedBlockQuant, Vec<NodeId>)> {
-    let (fed, views) = single_forward_view_chain(graph, index, claimed, val);
-    if index.is_graph_output(fed) {
-        return None;
-    }
-    let users = index.users_of(fed);
-    if users.len() != 1 {
-        return None;
-    }
-    let bq_id = users[0];
-    if claimed.contains(&bq_id) {
-        return None;
-    }
-    let node = graph.node(bq_id);
-    let Op::Composite { name, version: 1, attrs } = &node.op else {
-        return None;
-    };
-    if name != "rime.block_quantize" || node.operands.first() != Some(&fed) || node.results.len() != 2 {
-        return None;
-    }
     // Grouped GEMM does not support block-quantized epilogue outputs (`stage4_gemm.rs:444`).
     if is_grouped {
+        return None;
+    }
+    let (fed, views) = single_forward_view_chain(graph, index, claimed, val);
+    let (bq_id, attrs) = single_unclaimed_composite(graph, index, claimed, fed, "rime.block_quantize")?;
+    let node = graph.node(bq_id);
+    if node.operands.first() != Some(&fed) || node.results.len() != 2 {
         return None;
     }
     let parsed = parse_post_gemm_bq_attrs(attrs)?;
@@ -940,40 +932,15 @@ fn try_fuse_gemm_swiglu_and_quant(
     attrs.extend(extra_quant_attrs);
 
     let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, saved_launches);
-
-    Some(Replacement {
-        anchor: anchor_id,
-        replaced_nodes,
-        composite_name: if mm_adj.grouped.is_some() {
-            "rime.grouped_gmm".to_owned()
-        } else {
-            "rime.gemm".to_owned()
-        },
-        attrs,
-        operands,
-        results,
-        estimated_saved_seconds: saved_seconds,
-        model_flops: 0.0,
-        hardware_flops: 0.0,
-    })
+    let name = if mm_adj.grouped.is_some() { "rime.grouped_gmm" } else { "rime.gemm" };
+    Some(make_replacement(anchor_id, replaced_nodes, name, attrs, operands, results, saved_seconds))
 }
 
 fn gemm_b_dims(grouped: Option<u32>, b_kn: bool, k: u64, n: u64) -> Vec<u64> {
+    let (d0, d1) = if b_kn { (k, n) } else { (n, k) };
     match grouped {
-        Some(g) => {
-            if b_kn {
-                vec![u64::from(g), k, n]
-            } else {
-                vec![u64::from(g), n, k]
-            }
-        }
-        None => {
-            if b_kn {
-                vec![k, n]
-            } else {
-                vec![n, k]
-            }
-        }
+        Some(g) => vec![u64::from(g), d0, d1],
+        None => vec![d0, d1],
     }
 }
 
@@ -1011,7 +978,6 @@ fn try_fuse_gemm_weight_transpose(
     graph: &Graph,
     index: &GraphIndex,
     target: NvidiaTargetFacts,
-    _options: &RewriteOptions,
     claimed: &HashSet<NodeId>,
     anchor_id: NodeId,
     composite_name: &str,
@@ -1337,28 +1303,9 @@ fn match_sigmoid_val(
     } else {
         return None;
     };
-    let (add_id, _) = index.producer_of(denom)?;
-    if claimed.contains(&add_id) || !matches!(graph.node(add_id).op, Op::Binary(BinaryOp::Add)) {
-        return None;
-    }
-    let an = graph.node(add_id);
-    let exp_v = if index.scalar_const(graph, an.operands[0]).and_then(|c| c.as_f64()) == Some(1.0) {
-        an.operands[1]
-    } else if index.scalar_const(graph, an.operands[1]).and_then(|c| c.as_f64()) == Some(1.0) {
-        an.operands[0]
-    } else {
-        return None;
-    };
-    let (exp_id, _) = index.producer_of(exp_v)?;
-    if claimed.contains(&exp_id) || !matches!(graph.node(exp_id).op, Op::Unary(UnaryOp::Exp)) {
-        return None;
-    }
-    let neg_v = graph.node(exp_id).operands[0];
-    let (neg_id, _) = index.producer_of(neg_v)?;
-    if claimed.contains(&neg_id) || !matches!(graph.node(neg_id).op, Op::Unary(UnaryOp::Neg)) {
-        return None;
-    }
-    Some((graph.node(neg_id).operands[0], vec![neg_id, exp_id, add_id, nid]))
+    let (x, mut nodes) = crate::recognize::match_one_plus_exp(graph, index, claimed, denom, true)?;
+    nodes.push(nid);
+    Some((x, nodes))
 }
 
 fn match_softplus_val(
@@ -1371,24 +1318,10 @@ fn match_softplus_val(
     if claimed.contains(&log_id) || !matches!(graph.node(log_id).op, Op::Unary(UnaryOp::Log)) {
         return None;
     }
-    let add_v = graph.node(log_id).operands[0];
-    let (add_id, _) = index.producer_of(add_v)?;
-    if claimed.contains(&add_id) || !matches!(graph.node(add_id).op, Op::Binary(BinaryOp::Add)) {
-        return None;
-    }
-    let an = graph.node(add_id);
-    let exp_v = if index.scalar_const(graph, an.operands[0]).and_then(|c| c.as_f64()) == Some(1.0) {
-        an.operands[1]
-    } else if index.scalar_const(graph, an.operands[1]).and_then(|c| c.as_f64()) == Some(1.0) {
-        an.operands[0]
-    } else {
-        return None;
-    };
-    let (exp_id, _) = index.producer_of(exp_v)?;
-    if claimed.contains(&exp_id) || !matches!(graph.node(exp_id).op, Op::Unary(UnaryOp::Exp)) {
-        return None;
-    }
-    Some((graph.node(exp_id).operands[0], vec![exp_id, add_id, log_id]))
+    let (x, mut nodes) =
+        crate::recognize::match_one_plus_exp(graph, index, claimed, graph.node(log_id).operands[0], false)?;
+    nodes.push(log_id);
+    Some((x, nodes))
 }
 
 fn match_attention_output_gate(
@@ -1491,7 +1424,6 @@ fn try_fuse_attention_boundary(
     graph: &Graph,
     index: &GraphIndex,
     target: NvidiaTargetFacts,
-    options: &RewriteOptions,
     claimed: &HashSet<NodeId>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
@@ -1499,7 +1431,7 @@ fn try_fuse_attention_boundary(
     let direction = attr_str(orig_attrs, "direction").unwrap_or("forward");
     if matches!(direction, "backward" | "bwd") {
         return try_fuse_attention_backward_bshd(
-            graph, index, target, options, claimed, anchor_id, orig_attrs,
+            graph, index, target, claimed, anchor_id, orig_attrs,
         );
     }
     if !matches!(direction, "forward" | "fwd") {
@@ -1516,22 +1448,8 @@ fn try_fuse_attention_boundary(
         return None;
     }
 
-    let mut operands: Vec<SlotShape> = node
-        .operands
-        .iter()
-        .map(|&v| {
-            let sh = graph.value_shape(v);
-            SlotShape::bound(v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
-    let mut results: Vec<SlotShape> = node
-        .results
-        .iter()
-        .map(|&v| {
-            let sh = graph.value_shape(v);
-            SlotShape::bound(v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
+    let mut operands = bound_slots(graph, &node.operands);
+    let mut results = bound_slots(graph, &node.results);
     let mut attrs = orig_attrs.to_vec();
     let mut replaced_nodes = vec![anchor_id];
     let mut saved_bytes = 0u64;
@@ -1606,18 +1524,14 @@ fn try_fuse_attention_boundary(
                 saved_launches += 1;
 
                 // Absorb each input transpose chain only if its intermediate values don't escape.
-                for ch in [Some(&q_ch), Some(&k_ch), v_tr.as_ref(), gate_tr.as_ref()]
-                    .into_iter()
-                    .flatten()
-                {
-                    let mut cand_set: HashSet<NodeId> = replaced_nodes.iter().copied().collect();
-                    cand_set.extend(&ch.nodes);
-                    if ch.nodes.iter().all(|&nid| !index.escapes(graph.node(nid).results[0], &cand_set)) {
-                        replaced_nodes.extend(&ch.nodes);
-                        saved_bytes = saved_bytes.saturating_add(ch.bytes.saturating_mul(2));
-                        saved_launches += 1;
-                    }
-                }
+                absorb_private_bshd_chains(
+                    graph,
+                    index,
+                    &mut replaced_nodes,
+                    &mut saved_bytes,
+                    &mut saved_launches,
+                    [Some(&q_ch), Some(&k_ch), v_tr.as_ref(), gate_tr.as_ref()],
+                );
                 set_attr(&mut attrs, "layout", AttrVal::Str("bshd".to_owned()));
                 set_attr(&mut attrs, "heads", AttrVal::I64(hq as i64));
                 changed = true;
@@ -1697,17 +1611,7 @@ fn try_fuse_attention_boundary(
         return None;
     }
     let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, saved_launches);
-    Some(Replacement {
-        anchor: anchor_id,
-        replaced_nodes,
-        composite_name: "rime.attention".to_owned(),
-        attrs,
-        operands,
-        results,
-        estimated_saved_seconds: saved_seconds,
-        model_flops: 0.0,
-        hardware_flops: 0.0,
-    })
+    Some(make_replacement(anchor_id, replaced_nodes, "rime.attention", attrs, operands, results, saved_seconds))
 }
 
 /// Absorbs BSHD<->BHSD input/output transpose chains on `rime.attention(direction="backward")`
@@ -1718,7 +1622,6 @@ fn try_fuse_attention_backward_bshd(
     graph: &Graph,
     index: &GraphIndex,
     target: NvidiaTargetFacts,
-    _options: &RewriteOptions,
     claimed: &HashSet<NodeId>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
@@ -1774,14 +1677,7 @@ fn try_fuse_attention_backward_bshd(
         Some((dk_out, dv_out))
     };
 
-    let mut operands: Vec<SlotShape> = node
-        .operands
-        .iter()
-        .map(|&v| {
-            let sh = graph.value_shape(v);
-            SlotShape::bound(v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
+    let mut operands = bound_slots(graph, &node.operands);
     operands[0] = SlotShape::bound(q_ch.bshd_val, graph.value_shape(q_ch.bshd_val).dtype, q_ch.dims.to_vec());
     operands[1] = SlotShape::bound(k_ch.bshd_val, graph.value_shape(k_ch.bshd_val).dtype, k_ch.dims.to_vec());
     if let Some(ref v) = v_ch {
@@ -1816,14 +1712,7 @@ fn try_fuse_attention_backward_bshd(
         }
     }
 
-    let mut results: Vec<SlotShape> = node
-        .results
-        .iter()
-        .map(|&v| {
-            let sh = graph.value_shape(v);
-            SlotShape::bound(v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
+    let mut results = bound_slots(graph, &node.results);
     results[0] = SlotShape::bound(dq_out.bshd_val, graph.value_shape(dq_out.bshd_val).dtype, dq_out.dims.to_vec());
 
     let mut replaced_nodes = vec![anchor_id];
@@ -1840,40 +1729,45 @@ fn try_fuse_attention_backward_bshd(
             .saturating_add(dv_out.bytes.saturating_mul(2));
         saved_launches += 2;
     }
-    for ch in [
-        Some(&q_ch),
-        Some(&k_ch),
-        v_ch.as_ref(),
-        Some(&do_ch),
-        extra_dq_init_ch.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let mut cand_set: HashSet<NodeId> = replaced_nodes.iter().copied().collect();
-        cand_set.extend(&ch.nodes);
-        if ch.nodes.iter().all(|&nid| !index.escapes(graph.node(nid).results[0], &cand_set)) {
-            replaced_nodes.extend(&ch.nodes);
-            saved_bytes = saved_bytes.saturating_add(ch.bytes.saturating_mul(2));
-            saved_launches += 1;
-        }
-    }
+    absorb_private_bshd_chains(
+        graph,
+        index,
+        &mut replaced_nodes,
+        &mut saved_bytes,
+        &mut saved_launches,
+        [
+            Some(&q_ch),
+            Some(&k_ch),
+            v_ch.as_ref(),
+            Some(&do_ch),
+            extra_dq_init_ch.as_ref(),
+        ],
+    );
 
     let mut attrs = orig_attrs.to_vec();
     set_attr(&mut attrs, "layout", AttrVal::Str("bshd".to_owned()));
     set_attr(&mut attrs, "heads", AttrVal::I64(hq as i64));
     let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, saved_launches);
-    Some(Replacement {
-        anchor: anchor_id,
-        replaced_nodes,
-        composite_name: "rime.attention".to_owned(),
-        attrs,
-        operands,
-        results,
-        estimated_saved_seconds: saved_seconds,
-        model_flops: 0.0,
-        hardware_flops: 0.0,
-    })
+    Some(make_replacement(anchor_id, replaced_nodes, "rime.attention", attrs, operands, results, saved_seconds))
+}
+
+fn absorb_private_bshd_chains<'a>(
+    graph: &Graph,
+    index: &GraphIndex,
+    replaced_nodes: &mut Vec<NodeId>,
+    saved_bytes: &mut u64,
+    saved_launches: &mut u32,
+    chains: impl IntoIterator<Item = Option<&'a BshdInputChain>>,
+) {
+    for ch in chains.into_iter().flatten() {
+        let mut cand_set: HashSet<NodeId> = replaced_nodes.iter().copied().collect();
+        cand_set.extend(&ch.nodes);
+        if ch.nodes.iter().all(|&nid| !index.escapes(graph.node(nid).results[0], &cand_set)) {
+            replaced_nodes.extend(&ch.nodes);
+            *saved_bytes = saved_bytes.saturating_add(ch.bytes.saturating_mul(2));
+            *saved_launches += 1;
+        }
+    }
 }
 
 struct MatchedQueryNorm {
@@ -1966,7 +1860,6 @@ fn try_fuse_recurrence_step_staged_gated_norm(
     graph: &Graph,
     index: &GraphIndex,
     target: NvidiaTargetFacts,
-    _options: &RewriteOptions,
     claimed: &HashSet<NodeId>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
@@ -1987,26 +1880,9 @@ fn try_fuse_recurrence_step_staged_gated_norm(
     }
     let dv = out_sh.dims[3];
     let (fed, views) = single_forward_view_chain(graph, index, claimed, out_val);
-    if index.is_graph_output(fed) {
-        return None;
-    }
-    let users = index.users_of(fed);
-    if users.len() != 1 {
-        return None;
-    }
-    let norm_id = users[0];
-    if claimed.contains(&norm_id) {
-        return None;
-    }
+    let (norm_id, norm_attrs) = single_unclaimed_composite(graph, index, claimed, fed, "rime.row_norm_fwd")?;
     let norm = graph.node(norm_id);
-    let Op::Composite { name, version: 1, attrs: norm_attrs } = &norm.op else {
-        return None;
-    };
-    if name != "rime.row_norm_fwd"
-        || norm.operands.len() != 3
-        || norm.operands[0] != fed
-        || norm.results.is_empty()
-    {
+    if norm.operands.len() != 3 || norm.operands[0] != fed || norm.results.is_empty() {
         return None;
     }
     let parsed_norm = parse_rmsnorm_fwd_attrs(norm_attrs, true)?;
@@ -2033,25 +1909,11 @@ fn try_fuse_recurrence_step_staged_gated_norm(
         return None;
     }
 
-    let mut operands: Vec<SlotShape> = node
-        .operands
-        .iter()
-        .map(|&v| {
-            let sh = graph.value_shape(v);
-            SlotShape::bound(v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
+    let mut operands = bound_slots(graph, &node.operands);
     operands.push(SlotShape::bound(gate_val, z_sh.dtype, out_sh.dims.clone()));
     operands.push(SlotShape::bound(weight_val, w_sh.dtype, w_sh.dims.clone()));
 
-    let mut results: Vec<SlotShape> = node
-        .results
-        .iter()
-        .map(|&v| {
-            let sh = graph.value_shape(v);
-            SlotShape::bound(v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
+    let mut results = bound_slots(graph, &node.results);
     results[0] = SlotShape::bound(norm_y, y_sh.dtype, out_sh.dims.clone());
 
     let mut attrs = orig_attrs.to_vec();
@@ -2089,144 +1951,73 @@ fn try_fuse_recurrence_step_staged_gated_norm(
     })
 }
 
-/// Absorbs a trailing `Convert(out -> bf16/f16/f32)` into `rime.recurrence_step_staged`'s native
-/// `out_dtype` store when the unconverted output does not escape.
+/// Absorbs a trailing narrowing `Convert(f32 -> bf16/f16)` on `rime.recurrence_step_staged`
+/// (`is_staged = true`, deriving `out_dtype` from `results[0].dtype`) or `rime.recurrence_chunk_o`
+/// (`is_staged = false`, flipping `wide=false` when matching `io_dtype`).
 #[allow(clippy::too_many_arguments)]
-fn try_fuse_recurrence_step_staged_cast(
+fn try_fuse_recurrence_trailing_cast(
     graph: &Graph,
     index: &GraphIndex,
     target: NvidiaTargetFacts,
-    _options: &RewriteOptions,
     claimed: &HashSet<NodeId>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
+    is_staged: bool,
 ) -> Option<Replacement> {
-    if !attr_bool(orig_attrs, "has_output").unwrap_or(true) {
-        return None;
-    }
     let node = graph.node(anchor_id);
     if node.results.is_empty() {
         return None;
     }
+    let expected_narrow = if is_staged {
+        if !attr_bool(orig_attrs, "has_output").unwrap_or(true) {
+            return None;
+        }
+        None
+    } else {
+        if !attr_bool(orig_attrs, "wide").unwrap_or(false) || node.operands.is_empty() {
+            return None;
+        }
+        let io_dt = graph.value_shape(node.operands[0]).dtype;
+        if !matches!(io_dt, Dtype::Bf16 | Dtype::F16) {
+            return None;
+        }
+        Some(io_dt)
+    };
     let out_val = node.results[0];
     let out_sh = graph.value_shape(out_val);
-    // Only fuse narrowing/same-precision casts from F32 (never erase BF16/F16 rounding before widening).
+    // Only fuse narrowing casts from F32 (never erase BF16/F16 rounding before widening).
     if out_sh.dtype != Dtype::F32 || index.is_graph_output(out_val) {
         return None;
     }
-    let users = index.users_of(out_val);
-    if users.len() != 1 {
-        return None;
-    }
-    let cast_id = users[0];
+    let &[cast_id] = index.users_of(out_val) else { return None };
     if claimed.contains(&cast_id) || !matches!(graph.node(cast_id).op, Op::Convert) {
         return None;
     }
     let cast_out = graph.node(cast_id).results[0];
     let cast_sh = graph.value_shape(cast_out);
-    if !matches!(cast_sh.dtype, Dtype::Bf16 | Dtype::F16) || cast_sh.dims != out_sh.dims {
+    let dtype_ok = match expected_narrow {
+        Some(io_dt) => cast_sh.dtype == io_dt,
+        None => matches!(cast_sh.dtype, Dtype::Bf16 | Dtype::F16),
+    };
+    if !dtype_ok || cast_sh.dims != out_sh.dims {
         return None;
     }
-    let operands: Vec<SlotShape> = node
-        .operands
-        .iter()
-        .map(|&v| {
-            let sh = graph.value_shape(v);
-            SlotShape::bound(v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
-    let mut results: Vec<SlotShape> = node
-        .results
-        .iter()
-        .map(|&v| {
-            let sh = graph.value_shape(v);
-            SlotShape::bound(v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
-    // `rime.recurrence_step_staged` derives `out_dtype` directly from `results[0].dtype`.
-    results[0] = SlotShape::bound(cast_out, cast_sh.dtype, cast_sh.dims.clone());
-    let attrs = orig_attrs.to_vec();
-    let saved_bytes = out_sh.byte_size().unwrap_or(0).saturating_mul(2);
-    let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, 1);
-    Some(Replacement {
-        anchor: anchor_id,
-        replaced_nodes: vec![anchor_id, cast_id],
-        composite_name: "rime.recurrence_step_staged".to_owned(),
-        attrs,
-        operands,
-        results,
-        estimated_saved_seconds: saved_seconds,
-        model_flops: 0.0,
-        hardware_flops: 0.0,
-    })
-}
-
-/// Absorbs a trailing `Convert(f32 -> io_dtype)` on `rime.recurrence_chunk_o(wide=true)` by
-/// flipping `wide=false` so the kernel stores directly in `io_dtype`.
-#[allow(clippy::too_many_arguments)]
-fn try_fuse_recurrence_chunk_o_narrow(
-    graph: &Graph,
-    index: &GraphIndex,
-    target: NvidiaTargetFacts,
-    _options: &RewriteOptions,
-    claimed: &HashSet<NodeId>,
-    anchor_id: NodeId,
-    orig_attrs: &[(String, AttrVal)],
-) -> Option<Replacement> {
-    if !attr_bool(orig_attrs, "wide").unwrap_or(false) {
-        return None;
-    }
-    let node = graph.node(anchor_id);
-    if node.operands.is_empty() || node.results.is_empty() {
-        return None;
-    }
-    let io_dt = graph.value_shape(node.operands[0]).dtype;
-    if !matches!(io_dt, Dtype::Bf16 | Dtype::F16) {
-        return None;
-    }
-    let out_val = node.results[0];
-    let out_sh = graph.value_shape(out_val);
-    if out_sh.dtype != Dtype::F32 || index.is_graph_output(out_val) {
-        return None;
-    }
-    let users = index.users_of(out_val);
-    if users.len() != 1 {
-        return None;
-    }
-    let cast_id = users[0];
-    if claimed.contains(&cast_id) || !matches!(graph.node(cast_id).op, Op::Convert) {
-        return None;
-    }
-    let cast_out = graph.node(cast_id).results[0];
-    let cast_sh = graph.value_shape(cast_out);
-    if cast_sh.dtype != io_dt || cast_sh.dims != out_sh.dims {
-        return None;
-    }
-    let operands: Vec<SlotShape> = node
-        .operands
-        .iter()
-        .map(|&v| {
-            let sh = graph.value_shape(v);
-            SlotShape::bound(v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
-    let mut results: Vec<SlotShape> = node
-        .results
-        .iter()
-        .map(|&v| {
-            let sh = graph.value_shape(v);
-            SlotShape::bound(v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
+    let operands = bound_slots(graph, &node.operands);
+    let mut results = bound_slots(graph, &node.results);
     results[0] = SlotShape::bound(cast_out, cast_sh.dtype, cast_sh.dims.clone());
     let mut attrs = orig_attrs.to_vec();
-    set_attr(&mut attrs, "wide", AttrVal::Bool(false));
+    let composite_name = if is_staged {
+        "rime.recurrence_step_staged"
+    } else {
+        set_attr(&mut attrs, "wide", AttrVal::Bool(false));
+        "rime.recurrence_chunk_o"
+    };
     let saved_bytes = out_sh.byte_size().unwrap_or(0).saturating_mul(2);
     let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, 1);
     Some(Replacement {
         anchor: anchor_id,
         replaced_nodes: vec![anchor_id, cast_id],
-        composite_name: "rime.recurrence_chunk_o".to_owned(),
+        composite_name: composite_name.to_owned(),
         attrs,
         operands,
         results,
@@ -2241,7 +2032,6 @@ fn try_fuse_decode_merge_gate(
     graph: &Graph,
     index: &GraphIndex,
     target: NvidiaTargetFacts,
-    _options: &RewriteOptions,
     claimed: &HashSet<NodeId>,
     anchor_id: NodeId,
     orig_attrs: &[(String, AttrVal)],
@@ -2312,7 +2102,6 @@ fn try_fuse_swiglu_into_block_quantize(
     graph: &Graph,
     index: &GraphIndex,
     target: NvidiaTargetFacts,
-    _options: &RewriteOptions,
     claimed: &HashSet<NodeId>,
     bq_id: NodeId,
     bq_attrs: &[(String, AttrVal)],
@@ -2376,20 +2165,12 @@ fn try_fuse_swiglu_into_block_quantize(
         })
         .collect();
 
-    let mut results: Vec<SlotShape> = bq_node
-        .results
-        .iter()
-        .map(|&v| {
-            let sh = graph.value_shape(v);
-            SlotShape::bound(v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
+    let mut results = bound_slots(graph, &bq_node.results);
     let mut attrs = bq_attrs.to_vec();
     set_attr(&mut attrs, "fused_gated_swiglu", AttrVal::Bool(true));
     set_attr(&mut attrs, "input_parts", AttrVal::I64(2));
     if sw_escapes {
-        let sw_sh = graph.value_shape(sw_val);
-        results.push(SlotShape::bound(sw_val, sw_sh.dtype, sw_sh.dims.clone()));
+        results.push(bound_slot(graph, sw_val));
         set_attr(&mut attrs, "keep_activation", AttrVal::Bool(true));
     }
 
@@ -2398,17 +2179,7 @@ fn try_fuse_swiglu_into_block_quantize(
     // otherwise we save both the write and the read + 1 launch.
     let saved_bytes = if sw_escapes { act_bytes } else { act_bytes.saturating_mul(2) };
     let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, 1);
-    Some(Replacement {
-        anchor: bq_id,
-        replaced_nodes,
-        composite_name: "rime.block_quantize".to_owned(),
-        attrs,
-        operands,
-        results,
-        estimated_saved_seconds: saved_seconds,
-        model_flops: 0.0,
-        hardware_flops: 0.0,
-    })
+    Some(make_replacement(bq_id, replaced_nodes, "rime.block_quantize", attrs, operands, results, saved_seconds))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -2420,7 +2191,6 @@ fn try_fuse_block_quantize_prologue(
     graph: &Graph,
     index: &GraphIndex,
     target: NvidiaTargetFacts,
-    _options: &RewriteOptions,
     claimed: &HashSet<NodeId>,
     bq_id: NodeId,
     bq_attrs: &[(String, AttrVal)],
@@ -2496,24 +2266,9 @@ fn try_fuse_block_quantize_prologue(
     if root_sh.dtype.to_row_io_dtype().is_none() || root_sh.dims != x_sh.dims {
         return None;
     }
-    let operands: Vec<SlotShape> = bq_node
-        .operands
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| {
-            let bound = if i == 0 { root_val } else { v };
-            let sh = graph.value_shape(bound);
-            SlotShape::bound(bound, sh.dtype, sh.dims.clone())
-        })
-        .collect();
-    let results: Vec<SlotShape> = bq_node
-        .results
-        .iter()
-        .map(|&v| {
-            let sh = graph.value_shape(v);
-            SlotShape::bound(v, sh.dtype, sh.dims.clone())
-        })
-        .collect();
+    let mut operands = bound_slots(graph, &bq_node.operands);
+    operands[0] = bound_slot(graph, root_val);
+    let results = bound_slots(graph, &bq_node.results);
     let mut attrs = bq_attrs.to_vec();
     set_attr(&mut attrs, "prologue", AttrVal::Str(compiled.program.canonical()));
 
@@ -2521,17 +2276,7 @@ fn try_fuse_block_quantize_prologue(
     replaced_nodes.push(bq_id);
     let inter_bytes = x_sh.byte_size().unwrap_or(0);
     let saved_seconds = saved_kernel_dram_seconds(target, inter_bytes.saturating_mul(2), 1);
-    Some(Replacement {
-        anchor: bq_id,
-        replaced_nodes,
-        composite_name: "rime.block_quantize".to_owned(),
-        attrs,
-        operands,
-        results,
-        estimated_saved_seconds: saved_seconds,
-        model_flops: 0.0,
-        hardware_flops: 0.0,
-    })
+    Some(make_replacement(bq_id, replaced_nodes, "rime.block_quantize", attrs, operands, results, saved_seconds))
 }
 
 #[cfg(test)]
@@ -2560,31 +2305,76 @@ mod tests {
         NvidiaTargetFacts::for_sm(TargetSm::Sm103a).expect("sm_103a facts")
     }
 
-    #[test]
-    fn fuses_attention_bshd_transposes_and_sigmoid_output_gate() {
-        let mut g = Graph::default();
+    fn bshd_to_bhsd_3d(g: &mut Graph, x: ValueId, dt: Dtype, b: u64, s: u64, h: u64, d: u64) -> ValueId {
+        let t = g.add_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![x], vec![Shape::new(dt, [b, h, s, d])])[0];
+        g.add_node(Op::Reshape, vec![t], vec![Shape::new(dt, [b * h, s, d])])[0]
+    }
+
+    fn bhsd_3d_to_bshd(g: &mut Graph, x: ValueId, dt: Dtype, b: u64, s: u64, h: u64, d: u64) -> ValueId {
+        let r = g.add_node(Op::Reshape, vec![x], vec![Shape::new(dt, [b, h, s, d])])[0];
+        g.add_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![r], vec![Shape::new(dt, [b, s, h, d])])[0]
+    }
+
+    fn add_packed_swiglu_mxfp8(
+        g: &mut Graph,
+        x: ValueId,
+        rows: u64,
+        half_cols: u64,
+        bq_attrs: Vec<(String, AttrVal)>,
+    ) -> (ValueId, Vec<ValueId>) {
+        let sw = g.add_node(
+            Op::Composite {
+                name: "rime.swiglu".into(),
+                version: 1,
+                attrs: vec![("layout".into(), AttrVal::Str("packed".into()))],
+            },
+            vec![x],
+            vec![Shape::new(Dtype::Bf16, [rows, half_cols])],
+        )[0];
+        let bq = g.add_node(
+            Op::Composite { name: "rime.block_quantize".into(), version: 1, attrs: bq_attrs },
+            vec![sw],
+            vec![Shape::new(Dtype::F8E4M3Fn, [rows, half_cols]), Shape::new(Dtype::F8E8M0Fnu, [rows, half_cols / 32])],
+        );
+        (sw, bq)
+    }
+
+    fn add_attn(
+        g: &mut Graph,
+        dir: &str,
+        extra: &[(&str, AttrVal)],
+        ops: Vec<ValueId>,
+        res: Vec<Shape>,
+    ) -> Vec<ValueId> {
+        let mut attrs = vec![
+            ("direction".into(), AttrVal::Str(dir.into())),
+            ("mask".into(), AttrVal::Str("causal".into())),
+            ("scale".into(), AttrVal::F64(0.125)),
+        ];
+        attrs.extend(extra.iter().map(|(k, v)| ((*k).into(), v.clone())));
+        g.add_node(Op::Composite { name: "rime.attention".into(), version: 1, attrs }, ops, res)
+    }
+
+    fn add_bshd_qkvg(g: &mut Graph) -> ([ValueId; 4], [ValueId; 3]) {
         let q = g.add_param(0, Shape::new(Dtype::Bf16, [2, 128, 8, 64]));
         let k = g.add_param(1, Shape::new(Dtype::Bf16, [2, 128, 2, 64]));
         let v = g.add_param(2, Shape::new(Dtype::Bf16, [2, 128, 2, 64]));
         let gate = g.add_param(3, Shape::new(Dtype::Bf16, [2, 128, 8, 64]));
+        let qr = bshd_to_bhsd_3d(g, q, Dtype::Bf16, 2, 128, 8, 64);
+        let kr = bshd_to_bhsd_3d(g, k, Dtype::Bf16, 2, 128, 2, 64);
+        let vr = bshd_to_bhsd_3d(g, v, Dtype::Bf16, 2, 128, 2, 64);
+        ([q, k, v, gate], [qr, kr, vr])
+    }
 
-        let qt = g.add_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![q], vec![Shape::new(Dtype::Bf16, [2, 8, 128, 64])])[0];
-        let qr = g.add_node(Op::Reshape, vec![qt], vec![Shape::new(Dtype::Bf16, [16, 128, 64])])[0];
-        let kt = g.add_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![k], vec![Shape::new(Dtype::Bf16, [2, 2, 128, 64])])[0];
-        let kr = g.add_node(Op::Reshape, vec![kt], vec![Shape::new(Dtype::Bf16, [4, 128, 64])])[0];
-        let vt = g.add_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![v], vec![Shape::new(Dtype::Bf16, [2, 2, 128, 64])])[0];
-        let vr = g.add_node(Op::Reshape, vec![vt], vec![Shape::new(Dtype::Bf16, [4, 128, 64])])[0];
+    #[test]
+    fn fuses_attention_bshd_transposes_and_sigmoid_output_gate() {
+        let mut g = Graph::default();
+        let ([q, k, v, gate], [qr, kr, vr]) = add_bshd_qkvg(&mut g);
 
-        let attn_res = g.add_node(
-            Op::Composite {
-                name: "rime.attention".into(),
-                version: 1,
-                attrs: vec![
-                    ("direction".into(), AttrVal::Str("forward".into())),
-                    ("mask".into(), AttrVal::Str("causal".into())),
-                    ("scale".into(), AttrVal::F64(0.125)),
-                ],
-            },
+        let attn_res = add_attn(
+            &mut g,
+            "forward",
+            &[],
             vec![qr, kr, vr],
             vec![
                 Shape::new(Dtype::F32, [16, 128, 64]),
@@ -2592,8 +2382,7 @@ mod tests {
                 Shape::new(Dtype::F32, [16, 128]),
             ],
         );
-        let o_resh = g.add_node(Op::Reshape, vec![attn_res[0]], vec![Shape::new(Dtype::F32, [2, 8, 128, 64])])[0];
-        let o_bshd = g.add_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![o_resh], vec![Shape::new(Dtype::F32, [2, 128, 8, 64])])[0];
+        let o_bshd = bhsd_3d_to_bshd(&mut g, attn_res[0], Dtype::F32, 2, 128, 8, 64);
         let g_f32 = g.add_node(Op::Convert, vec![gate], vec![Shape::new(Dtype::F32, [2, 128, 8, 64])])[0];
         let g_sig = g.add_node(Op::Unary(UnaryOp::Sigmoid), vec![g_f32], vec![Shape::new(Dtype::F32, [2, 128, 8, 64])])[0];
         let gated = g.add_node(Op::Binary(BinaryOp::Mul), vec![o_bshd, g_sig], vec![Shape::new(Dtype::F32, [2, 128, 8, 64])])[0];
@@ -2666,24 +2455,7 @@ mod tests {
     fn fuses_swiglu_into_block_quantize_with_escaping_activation() {
         let mut g = Graph::default();
         let x = g.add_param(0, Shape::new(Dtype::Bf16, [128, 512]));
-        let sw = g.add_node(
-            Op::Composite {
-                name: "rime.swiglu".into(),
-                version: 1,
-                attrs: vec![("layout".into(), AttrVal::Str("packed".into()))],
-            },
-            vec![x],
-            vec![Shape::new(Dtype::Bf16, [128, 256])],
-        )[0];
-        let bq = g.add_node(
-            Op::Composite {
-                name: "rime.block_quantize".into(),
-                version: 1,
-                attrs: vec![("format".into(), AttrVal::Str("mxfp8".into()))],
-            },
-            vec![sw],
-            vec![Shape::new(Dtype::F8E4M3Fn, [128, 256]), Shape::new(Dtype::F8E8M0Fnu, [128, 8])],
-        );
+        let (sw, bq) = add_packed_swiglu_mxfp8(&mut g, x, 128, 256, vec![("format".into(), AttrVal::Str("mxfp8".into()))]);
         // `sw` also escapes as a graph output (saved activation for backward).
         g.outputs = vec![bq[0], bq[1], sw];
 
@@ -2742,25 +2514,15 @@ mod tests {
         let z0 = g.add_node(Op::Constant(ScalarConst::from_f32(0.0)), vec![], vec![Shape::new(Dtype::F32, [])])[0];
         let dq_zeros = g.add_node(Op::Broadcast { dims: vec![] }, vec![z0], vec![Shape::new(Dtype::F32, [16, 128, 64])])[0];
 
-        let qt = g.add_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![q], vec![Shape::new(Dtype::Bf16, [2, 8, 128, 64])])[0];
-        let qr = g.add_node(Op::Reshape, vec![qt], vec![Shape::new(Dtype::Bf16, [16, 128, 64])])[0];
-        let kt = g.add_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![k], vec![Shape::new(Dtype::Bf16, [2, 2, 128, 64])])[0];
-        let kr = g.add_node(Op::Reshape, vec![kt], vec![Shape::new(Dtype::Bf16, [4, 128, 64])])[0];
-        let vt = g.add_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![v], vec![Shape::new(Dtype::Bf16, [2, 2, 128, 64])])[0];
-        let vr = g.add_node(Op::Reshape, vec![vt], vec![Shape::new(Dtype::Bf16, [4, 128, 64])])[0];
-        let dot = g.add_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![d_o], vec![Shape::new(Dtype::Bf16, [2, 8, 128, 64])])[0];
-        let dor = g.add_node(Op::Reshape, vec![dot], vec![Shape::new(Dtype::Bf16, [16, 128, 64])])[0];
+        let qr = bshd_to_bhsd_3d(&mut g, q, Dtype::Bf16, 2, 128, 8, 64);
+        let kr = bshd_to_bhsd_3d(&mut g, k, Dtype::Bf16, 2, 128, 2, 64);
+        let vr = bshd_to_bhsd_3d(&mut g, v, Dtype::Bf16, 2, 128, 2, 64);
+        let dor = bshd_to_bhsd_3d(&mut g, d_o, Dtype::Bf16, 2, 128, 8, 64);
 
-        let bwd = g.add_node(
-            Op::Composite {
-                name: "rime.attention".into(),
-                version: 1,
-                attrs: vec![
-                    ("direction".into(), AttrVal::Str("backward".into())),
-                    ("mask".into(), AttrVal::Str("causal".into())),
-                    ("scale".into(), AttrVal::F64(0.125)),
-                ],
-            },
+        let bwd = add_attn(
+            &mut g,
+            "backward",
+            &[],
             vec![qr, kr, vr, dor, lse, lse_tail, d_vec, dq_zeros],
             vec![
                 Shape::new(Dtype::F32, [16, 128, 64]),
@@ -2768,12 +2530,9 @@ mod tests {
                 Shape::new(Dtype::F32, [4, 128, 64]),
             ],
         );
-        let dq_r = g.add_node(Op::Reshape, vec![bwd[0]], vec![Shape::new(Dtype::F32, [2, 8, 128, 64])])[0];
-        let dq_bshd = g.add_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![dq_r], vec![Shape::new(Dtype::F32, [2, 128, 8, 64])])[0];
-        let dk_r = g.add_node(Op::Reshape, vec![bwd[1]], vec![Shape::new(Dtype::F32, [2, 2, 128, 64])])[0];
-        let dk_bshd = g.add_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![dk_r], vec![Shape::new(Dtype::F32, [2, 128, 2, 64])])[0];
-        let dv_r = g.add_node(Op::Reshape, vec![bwd[2]], vec![Shape::new(Dtype::F32, [2, 2, 128, 64])])[0];
-        let dv_bshd = g.add_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![dv_r], vec![Shape::new(Dtype::F32, [2, 128, 2, 64])])[0];
+        let dq_bshd = bhsd_3d_to_bshd(&mut g, bwd[0], Dtype::F32, 2, 128, 8, 64);
+        let dk_bshd = bhsd_3d_to_bshd(&mut g, bwd[1], Dtype::F32, 2, 128, 2, 64);
+        let dv_bshd = bhsd_3d_to_bshd(&mut g, bwd[2], Dtype::F32, 2, 128, 2, 64);
         g.outputs = vec![dq_bshd, dk_bshd, dv_bshd];
 
         let plan = rewrite_graph(&g, b300_facts(), &RewriteOptions::default());
@@ -2882,18 +2641,8 @@ mod tests {
             ("initial", AttrVal::Str("carried_values".into())),
         ] {
             let mut g = Graph::default();
-            let q = g.add_param(0, Shape::new(Dtype::Bf16, [2, 128, 8, 64]));
-            let k = g.add_param(1, Shape::new(Dtype::Bf16, [2, 128, 2, 64]));
-            let v = g.add_param(2, Shape::new(Dtype::Bf16, [2, 128, 2, 64]));
-            let gate = g.add_param(3, Shape::new(Dtype::Bf16, [2, 128, 8, 64]));
-            let qt = g.add_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![q], vec![Shape::new(Dtype::Bf16, [2, 8, 128, 64])])[0];
-            let qr = g.add_node(Op::Reshape, vec![qt], vec![Shape::new(Dtype::Bf16, [16, 128, 64])])[0];
-            let kt = g.add_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![k], vec![Shape::new(Dtype::Bf16, [2, 2, 128, 64])])[0];
-            let kr = g.add_node(Op::Reshape, vec![kt], vec![Shape::new(Dtype::Bf16, [4, 128, 64])])[0];
-            let vt = g.add_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![v], vec![Shape::new(Dtype::Bf16, [2, 2, 128, 64])])[0];
-            let vr = g.add_node(Op::Reshape, vec![vt], vec![Shape::new(Dtype::Bf16, [4, 128, 64])])[0];
-            let gt = g.add_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![gate], vec![Shape::new(Dtype::Bf16, [2, 8, 128, 64])])[0];
-            let gr = g.add_node(Op::Reshape, vec![gt], vec![Shape::new(Dtype::Bf16, [16, 128, 64])])[0];
+            let ([_, _, _, gate], [qr, kr, vr]) = add_bshd_qkvg(&mut g);
+            let gr = bshd_to_bhsd_3d(&mut g, gate, Dtype::Bf16, 2, 128, 8, 64);
             let mut results = vec![
                 Shape::new(Dtype::F32, [16, 128, 64]),
                 Shape::new(Dtype::F32, [16, 128]),
@@ -2902,23 +2651,14 @@ mod tests {
             if extra_attr.0 == "keeps_ungated" {
                 results.push(Shape::new(Dtype::F32, [16, 128, 64]));
             }
-            let attn = g.add_node(
-                Op::Composite {
-                    name: "rime.attention".into(),
-                    version: 1,
-                    attrs: vec![
-                        ("direction".into(), AttrVal::Str("forward".into())),
-                        ("mask".into(), AttrVal::Str("causal".into())),
-                        ("scale".into(), AttrVal::F64(0.125)),
-                        ("gate".into(), AttrVal::Str("sigmoid".into())),
-                        (extra_attr.0.into(), extra_attr.1),
-                    ],
-                },
+            let attn = add_attn(
+                &mut g,
+                "forward",
+                &[("gate", AttrVal::Str("sigmoid".into())), (extra_attr.0, extra_attr.1)],
                 vec![qr, kr, vr, gr],
                 results,
             );
-            let o_r = g.add_node(Op::Reshape, vec![attn[0]], vec![Shape::new(Dtype::F32, [2, 8, 128, 64])])[0];
-            let o_b = g.add_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![o_r], vec![Shape::new(Dtype::F32, [2, 128, 8, 64])])[0];
+            let o_b = bhsd_3d_to_bshd(&mut g, attn[0], Dtype::F32, 2, 128, 8, 64);
             let mut outs = vec![o_b, attn[1], attn[2]];
             if attn.len() == 4 {
                 outs.push(attn[3]);
@@ -3110,6 +2850,47 @@ mod tests {
             let plan = rewrite_graph(&g, b300_facts(), &RewriteOptions::default());
             assert_eq!(plan.replacements.len(), 1);
             assert_eq!(attr_str(&plan.replacements[0].attrs, "gate"), Some("sigmoid"));
+        }
+
+        // 3. `rounded_to`, `transpose=true`, and non-MXFP8 format decline SwiGLU/prologue folding
+        //    into `block_quantize` so pre-op vs post-op rounding and kernel constraints hold.
+        for bad_attrs in [
+            vec![("format", AttrVal::Str("mxfp8".into())), ("rounded_to", AttrVal::Str("bf16".into()))],
+            vec![("format", AttrVal::Str("mxfp8".into())), ("transpose", AttrVal::Bool(true))],
+            vec![("format", AttrVal::Str("nvfp4".into())), ("tensor_scale", AttrVal::F64(0.5))],
+        ] {
+            let mut g = Graph::default();
+            let x = g.add_param(0, Shape::new(Dtype::Bf16, [128, 512]));
+            let (_, bq) = add_packed_swiglu_mxfp8(
+                &mut g,
+                x,
+                128,
+                256,
+                bad_attrs.iter().map(|(k, v)| ((*k).into(), v.clone())).collect(),
+            );
+            g.outputs = bq;
+            assert!(rewrite_graph(&g, b300_facts(), &RewriteOptions::default()).replacements.is_empty());
+        }
+        {
+            let mut g = Graph::default();
+            let x = g.add_param(0, Shape::new(Dtype::F32, [128, 256]));
+            let three = g.add_node(Op::Constant(ScalarConst::from_f32(3.0)), vec![], vec![Shape::new(Dtype::F32, [])])[0];
+            let tb = g.add_node(Op::Broadcast { dims: vec![] }, vec![three], vec![Shape::new(Dtype::F32, [128, 256])])[0];
+            let scaled = g.add_node(Op::Binary(BinaryOp::Mul), vec![x, tb], vec![Shape::new(Dtype::F32, [128, 256])])[0];
+            let bq = g.add_node(
+                Op::Composite {
+                    name: "rime.block_quantize".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("format".into(), AttrVal::Str("mxfp8".into())),
+                        ("rounded_to".into(), AttrVal::Str("bf16".into())),
+                    ],
+                },
+                vec![scaled],
+                vec![Shape::new(Dtype::F8E4M3Fn, [128, 256]), Shape::new(Dtype::F8E8M0Fnu, [128, 8])],
+            );
+            g.outputs = bq;
+            assert!(rewrite_graph(&g, b300_facts(), &RewriteOptions::default()).replacements.is_empty());
         }
     }
 }

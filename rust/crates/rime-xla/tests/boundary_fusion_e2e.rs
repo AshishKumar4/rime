@@ -11,18 +11,31 @@ use rime_xla::compile::compile_kernel;
 use rime_xla::fusion_wire::{plan_replacement, rewrite_graph_admitted};
 use rime_xla::wire::{ArchSuffix, CompileKernelRequest, DeviceTarget, Dtype as WireDtype, TensorDesc};
 
-fn b300_target() -> DeviceTarget {
-    DeviceTarget {
-        sm_major: 10,
-        sm_minor: 3,
-        arch_suffix: ArchSuffix::Accelerated,
-        sm_count: 148,
-        clock_mhz: 2032,
-        smem_per_block_optin: 232_448,
-        l2_bytes: 132_120_576,
-        driver_ptx_major: 9,
-        driver_ptx_minor: 0,
-    }
+fn to_bhsd_3d(g: &mut Graph, x: ValueId, dt: FusionDtype, b: u64, s: u64, h: u64, d: u64) -> ValueId {
+    let t = add_node(g, Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![x], vec![Shape::new(dt, [b, h, s, d])])[0];
+    add_node(g, Op::Reshape, vec![t], vec![Shape::new(dt, [b * h, s, d])])[0]
+}
+
+fn to_bshd_4d(g: &mut Graph, x: ValueId, dt: FusionDtype, b: u64, s: u64, h: u64, d: u64) -> ValueId {
+    let r = add_node(g, Op::Reshape, vec![x], vec![Shape::new(dt, [b, h, s, d])])[0];
+    add_node(g, Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![r], vec![Shape::new(dt, [b, s, h, d])])[0]
+}
+
+fn add_causal_attn(g: &mut Graph, dir: &str, ops: Vec<ValueId>, res: Vec<Shape>) -> Vec<ValueId> {
+    add_node(
+        g,
+        Op::Composite {
+            name: "rime.attention".into(),
+            version: 1,
+            attrs: vec![
+                ("direction".into(), AttrVal::Str(dir.into())),
+                ("mask".into(), AttrVal::Str("causal".into())),
+                ("scale".into(), AttrVal::F64(0.125)),
+            ],
+        },
+        ops,
+        res,
+    )
 }
 
 fn add_param(g: &mut Graph, idx: u32, shape: Shape) -> ValueId {
@@ -84,7 +97,11 @@ fn compile_admitted_replacement(target: DeviceTarget, rep: &rime_fusion::ir::Rep
 
 #[test]
 fn boundary_fusion_admits_and_compiles_across_attention_gemm_swiglu_quant_and_recurrence() {
-    let target = b300_target();
+    let target = DeviceTarget {
+        sm_major: 10, sm_minor: 3, arch_suffix: ArchSuffix::Accelerated,
+        sm_count: 148, clock_mhz: 2032, smem_per_block_optin: 232_448,
+        l2_bytes: 132_120_576, driver_ptx_major: 9, driver_ptx_minor: 0,
+    };
     let opts = RewriteOptions::default();
 
     // 1. Forward Attention BSHD transpose + sigmoid output gate.
@@ -94,23 +111,12 @@ fn boundary_fusion_admits_and_compiles_across_attention_gemm_swiglu_quant_and_re
         let k = add_param(&mut g, 1, Shape::new(FusionDtype::Bf16, [2, 128, 2, 64]));
         let v = add_param(&mut g, 2, Shape::new(FusionDtype::Bf16, [2, 128, 2, 64]));
         let gate = add_param(&mut g, 3, Shape::new(FusionDtype::Bf16, [2, 128, 8, 64]));
-        let qt = add_node(&mut g, Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![q], vec![Shape::new(FusionDtype::Bf16, [2, 8, 128, 64])])[0];
-        let qr = add_node(&mut g, Op::Reshape, vec![qt], vec![Shape::new(FusionDtype::Bf16, [16, 128, 64])])[0];
-        let kt = add_node(&mut g, Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![k], vec![Shape::new(FusionDtype::Bf16, [2, 2, 128, 64])])[0];
-        let kr = add_node(&mut g, Op::Reshape, vec![kt], vec![Shape::new(FusionDtype::Bf16, [4, 128, 64])])[0];
-        let vt = add_node(&mut g, Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![v], vec![Shape::new(FusionDtype::Bf16, [2, 2, 128, 64])])[0];
-        let vr = add_node(&mut g, Op::Reshape, vec![vt], vec![Shape::new(FusionDtype::Bf16, [4, 128, 64])])[0];
-        let attn = add_node(
+        let qr = to_bhsd_3d(&mut g, q, FusionDtype::Bf16, 2, 128, 8, 64);
+        let kr = to_bhsd_3d(&mut g, k, FusionDtype::Bf16, 2, 128, 2, 64);
+        let vr = to_bhsd_3d(&mut g, v, FusionDtype::Bf16, 2, 128, 2, 64);
+        let attn = add_causal_attn(
             &mut g,
-            Op::Composite {
-                name: "rime.attention".into(),
-                version: 1,
-                attrs: vec![
-                    ("direction".into(), AttrVal::Str("forward".into())),
-                    ("mask".into(), AttrVal::Str("causal".into())),
-                    ("scale".into(), AttrVal::F64(0.125)),
-                ],
-            },
+            "forward",
             vec![qr, kr, vr],
             vec![
                 Shape::new(FusionDtype::F32, [16, 128, 64]),
@@ -118,8 +124,7 @@ fn boundary_fusion_admits_and_compiles_across_attention_gemm_swiglu_quant_and_re
                 Shape::new(FusionDtype::F32, [16, 128]),
             ],
         );
-        let or = add_node(&mut g, Op::Reshape, vec![attn[0]], vec![Shape::new(FusionDtype::F32, [2, 8, 128, 64])])[0];
-        let ob = add_node(&mut g, Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![or], vec![Shape::new(FusionDtype::F32, [2, 128, 8, 64])])[0];
+        let ob = to_bshd_4d(&mut g, attn[0], FusionDtype::F32, 2, 128, 8, 64);
         let gf = add_node(&mut g, Op::Convert, vec![gate], vec![Shape::new(FusionDtype::F32, [2, 128, 8, 64])])[0];
         let gs = add_node(&mut g, Op::Unary(UnaryOp::Sigmoid), vec![gf], vec![Shape::new(FusionDtype::F32, [2, 128, 8, 64])])[0];
         let gated = add_node(&mut g, Op::Binary(BinaryOp::Mul), vec![ob, gs], vec![Shape::new(FusionDtype::F32, [2, 128, 8, 64])])[0];
@@ -155,19 +160,11 @@ fn boundary_fusion_admits_and_compiles_across_attention_gemm_swiglu_quant_and_re
         let bq = add_node(
             &mut g,
             Op::Composite {
-                name: "rime.block_quantize".into(),
-                version: 1,
-                attrs: vec![
-                    ("format".into(), AttrVal::Str("nvfp4".into())),
-                    ("tensor_scale".into(), AttrVal::F64(0.5)),
-                    ("tiled_scales".into(), AttrVal::Bool(true)),
-                ],
+                name: "rime.block_quantize".into(), version: 1,
+                attrs: vec![("format".into(), AttrVal::Str("nvfp4".into())), ("tensor_scale".into(), AttrVal::F64(0.5)), ("tiled_scales".into(), AttrVal::Bool(true))],
             },
             vec![sw],
-            vec![
-                Shape::new(FusionDtype::U8, [256, 256]),
-                Shape::new(FusionDtype::F8E4M3Fn, [2, 8, 32, 16]),
-            ],
+            vec![Shape::new(FusionDtype::U8, [256, 256]), Shape::new(FusionDtype::F8E4M3Fn, [2, 8, 32, 16])],
         );
         g.outputs = bq;
 
@@ -267,17 +264,9 @@ fn boundary_fusion_admits_and_compiles_across_attention_gemm_swiglu_quant_and_re
             ],
         );
         let q_3d = add_node(&mut g, Op::Reshape, vec![q_norm[0]], vec![Shape::new(FusionDtype::Bf16, [16, 128, 64])])[0];
-        let attn = add_node(
+        let attn = add_causal_attn(
             &mut g,
-            Op::Composite {
-                name: "rime.attention".into(),
-                version: 1,
-                attrs: vec![
-                    ("direction".into(), AttrVal::Str("forward".into())),
-                    ("mask".into(), AttrVal::Str("causal".into())),
-                    ("scale".into(), AttrVal::F64(0.125)),
-                ],
-            },
+            "forward",
             vec![q_3d, k, v],
             vec![
                 Shape::new(FusionDtype::F32, [16, 128, 64]),
@@ -306,26 +295,14 @@ fn boundary_fusion_admits_and_compiles_across_attention_gemm_swiglu_quant_and_re
         let z0 = add_node(&mut g, Op::Constant(ScalarConst::from_f32(0.0)), vec![], vec![Shape::new(FusionDtype::F32, [])])[0];
         let dq_zeros = add_node(&mut g, Op::Broadcast { dims: vec![] }, vec![z0], vec![Shape::new(FusionDtype::F32, [16, 128, 64])])[0];
 
-        let qt = add_node(&mut g, Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![q], vec![Shape::new(FusionDtype::Bf16, [2, 8, 128, 64])])[0];
-        let qr = add_node(&mut g, Op::Reshape, vec![qt], vec![Shape::new(FusionDtype::Bf16, [16, 128, 64])])[0];
-        let kt = add_node(&mut g, Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![k], vec![Shape::new(FusionDtype::Bf16, [2, 2, 128, 64])])[0];
-        let kr = add_node(&mut g, Op::Reshape, vec![kt], vec![Shape::new(FusionDtype::Bf16, [4, 128, 64])])[0];
-        let vt = add_node(&mut g, Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![v], vec![Shape::new(FusionDtype::Bf16, [2, 2, 128, 64])])[0];
-        let vr = add_node(&mut g, Op::Reshape, vec![vt], vec![Shape::new(FusionDtype::Bf16, [4, 128, 64])])[0];
-        let dot = add_node(&mut g, Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![d_o], vec![Shape::new(FusionDtype::Bf16, [2, 8, 128, 64])])[0];
-        let dor = add_node(&mut g, Op::Reshape, vec![dot], vec![Shape::new(FusionDtype::Bf16, [16, 128, 64])])[0];
+        let qr = to_bhsd_3d(&mut g, q, FusionDtype::Bf16, 2, 128, 8, 64);
+        let kr = to_bhsd_3d(&mut g, k, FusionDtype::Bf16, 2, 128, 2, 64);
+        let vr = to_bhsd_3d(&mut g, v, FusionDtype::Bf16, 2, 128, 2, 64);
+        let dor = to_bhsd_3d(&mut g, d_o, FusionDtype::Bf16, 2, 128, 8, 64);
 
-        let bwd = add_node(
+        let bwd = add_causal_attn(
             &mut g,
-            Op::Composite {
-                name: "rime.attention".into(),
-                version: 1,
-                attrs: vec![
-                    ("direction".into(), AttrVal::Str("backward".into())),
-                    ("mask".into(), AttrVal::Str("causal".into())),
-                    ("scale".into(), AttrVal::F64(0.125)),
-                ],
-            },
+            "backward",
             vec![qr, kr, vr, dor, lse, lse_tail, d_vec, dq_zeros],
             vec![
                 Shape::new(FusionDtype::F32, [16, 128, 64]),
@@ -333,12 +310,9 @@ fn boundary_fusion_admits_and_compiles_across_attention_gemm_swiglu_quant_and_re
                 Shape::new(FusionDtype::F32, [4, 128, 64]),
             ],
         );
-        let dq_r = add_node(&mut g, Op::Reshape, vec![bwd[0]], vec![Shape::new(FusionDtype::F32, [2, 8, 128, 64])])[0];
-        let dq_bshd = add_node(&mut g, Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![dq_r], vec![Shape::new(FusionDtype::F32, [2, 128, 8, 64])])[0];
-        let dk_r = add_node(&mut g, Op::Reshape, vec![bwd[1]], vec![Shape::new(FusionDtype::F32, [2, 2, 128, 64])])[0];
-        let dk_bshd = add_node(&mut g, Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![dk_r], vec![Shape::new(FusionDtype::F32, [2, 128, 2, 64])])[0];
-        let dv_r = add_node(&mut g, Op::Reshape, vec![bwd[2]], vec![Shape::new(FusionDtype::F32, [2, 2, 128, 64])])[0];
-        let dv_bshd = add_node(&mut g, Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![dv_r], vec![Shape::new(FusionDtype::F32, [2, 128, 2, 64])])[0];
+        let dq_bshd = to_bshd_4d(&mut g, bwd[0], FusionDtype::F32, 2, 128, 8, 64);
+        let dk_bshd = to_bshd_4d(&mut g, bwd[1], FusionDtype::F32, 2, 128, 2, 64);
+        let dv_bshd = to_bshd_4d(&mut g, bwd[2], FusionDtype::F32, 2, 128, 2, 64);
         g.outputs = vec![dq_bshd, dk_bshd, dv_bshd];
 
         let plan = rewrite_graph_admitted(&g, target, &opts).expect("admit bwd attn bshd");

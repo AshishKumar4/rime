@@ -209,7 +209,6 @@ where
             graph,
             &index,
             target,
-            options,
             &safe_admit,
             &mut claimed,
         ) {

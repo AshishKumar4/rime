@@ -1005,11 +1005,12 @@ fn match_sigmoid(
     }
 }
 
-fn match_one_plus_exp_neg(
+pub(crate) fn match_one_plus_exp(
     graph: &Graph,
     index: &GraphIndex,
     claimed: &HashSet<NodeId>,
     v: ValueId,
+    negated: bool,
 ) -> Option<(ValueId, Vec<NodeId>)> {
     let (add_id, _) = index.producer_of(v)?;
     if claimed.contains(&add_id) {
@@ -1030,12 +1031,24 @@ fn match_one_plus_exp_neg(
     if claimed.contains(&exp_id) || !matches!(graph.node(exp_id).op, Op::Unary(UnaryOp::Exp)) {
         return None;
     }
-    let neg_val = graph.node(exp_id).operands[0];
-    let (neg_id, _) = index.producer_of(neg_val)?;
+    let exp_in = graph.node(exp_id).operands[0];
+    if !negated {
+        return Some((exp_in, vec![exp_id, add_id]));
+    }
+    let (neg_id, _) = index.producer_of(exp_in)?;
     if claimed.contains(&neg_id) || !matches!(graph.node(neg_id).op, Op::Unary(UnaryOp::Neg)) {
         return None;
     }
     Some((graph.node(neg_id).operands[0], vec![neg_id, exp_id, add_id]))
+}
+
+fn match_one_plus_exp_neg(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    v: ValueId,
+) -> Option<(ValueId, Vec<NodeId>)> {
+    match_one_plus_exp(graph, index, claimed, v, true)
 }
 
 fn unwrap_f32_upcast(
