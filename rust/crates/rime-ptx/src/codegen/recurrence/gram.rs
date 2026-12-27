@@ -397,6 +397,28 @@ struct GradientTile<'a> {
 }
 
 impl GradientTile<'_> {
+    fn solve_address(&self, body: &mut Vec<String>, i: &str, j: &str) {
+        body.push(format!("shl.b32 %r_lcb, {j}, 1;"));
+        emit_tile_addr(body, self.core, "%r_s16_addr", i, "%r_lcb", CHUNK * 2);
+    }
+
+    /// The solve already masked and rounded dS when it stored the Gram.
+    /// Keep the packed word for consecutive columns. For its transpose
+    /// the two halves come from adjacent rows of the physical tile.
+    fn solve_pair(&self, body: &mut Vec<String>, column: bool, slot: u32) {
+        if column {
+            for element in 0..2 {
+                body.push(format!("add.u32 %r_lc, %r_quad_x, {element};"));
+                self.solve_address(body, "%r_lc", "%r_lr");
+                body.push(format!("ld.shared.b16 %h{element}, [%r_saddr];"));
+            }
+            body.push(format!("mov.b32 %b_piece{slot}, {{%h0, %h1}};"));
+        } else {
+            self.solve_address(body, "%r_lr", "%r_quad_x");
+            body.push(format!("ld.shared.b32 %b_piece{slot}, [%r_saddr];"));
+        }
+    }
+
     fn score(&self, body: &mut Vec<String>, i: &str, j: &str, dst: &str, pair: bool) {
         match self.gradient {
             Gradient::Readout { .. } => {
@@ -409,18 +431,9 @@ impl GradientTile<'_> {
                 }
             }
             Gradient::Solve { .. } => {
-                body.push(format!("shl.b32 %r_lcb, {j}, 1;"));
-                emit_tile_addr(body, self.core, "%r_s16_addr", i, "%r_lcb", CHUNK * 2);
-                if pair {
-                    body.push("ld.shared.b32 %r_pk0, [%r_saddr];".into());
-                    body.push("mov.b32 {%h0, %h1}, %r_pk0;".into());
-                    emit_unpack_16_to_f32(body, dst, self.spec.req.dtype);
-                    body.push("mov.b16 %h0, %h1;".into());
-                    emit_unpack_16_to_f32(body, "%f_left1", self.spec.req.dtype);
-                } else {
-                    body.push("ld.shared.b16 %h0, [%r_saddr];".into());
-                    emit_unpack_16_to_f32(body, dst, self.spec.req.dtype);
-                }
+                self.solve_address(body, i, j);
+                body.push("ld.shared.b16 %h0, [%r_saddr];".into());
+                emit_unpack_16_to_f32(body, dst, self.spec.req.dtype);
             }
         }
     }
@@ -516,8 +529,12 @@ impl GradientTile<'_> {
                     if line != 0 {
                         body.push("add.u32 %r_lr, %r_lr, 8;".into());
                     }
-                    let mask = docs && matches!(self.gradient, Gradient::Readout { .. });
-                    if mask && !column {
+                    let slot = 2 * half + line;
+                    if matches!(self.gradient, Gradient::Solve { .. }) {
+                        self.solve_pair(body, column, slot);
+                        continue;
+                    }
+                    if docs && !column {
                         emit_document_first_row(body, "%r_dfirst", i);
                     }
                     for element in 0..elements {
@@ -526,7 +543,7 @@ impl GradientTile<'_> {
                         if column || element == 0 {
                             self.score(body, i, j, &dst, !column && elements == 2);
                         }
-                        if mask {
+                        if docs {
                             if column {
                                 emit_document_first_row(body, "%r_dfirst", i);
                             }
@@ -534,7 +551,7 @@ impl GradientTile<'_> {
                             body.push(format!("selp.f32 {dst}, {dst}, 0f00000000, %p_doc;"));
                         }
                     }
-                    fill(body, 2 * half + line, "%f_left");
+                    fill(body, slot, "%f_left");
                 }
             }
             multiply_fragments(body, ty);
