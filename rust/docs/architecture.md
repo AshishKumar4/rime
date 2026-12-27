@@ -14,7 +14,7 @@ The workspace (`rust/Cargo.toml`) separates pure compiler logic from narrow syst
 | `rime-schedule` | `#![forbid(unsafe_code)]` | Lean 4 (`Rime.Schedule`) | Backend-agnostic schedule IR with its verifier, and the ring protocol as a proved transition system |
 | `rime-graph` | `#![forbid(unsafe_code)]` | Every plan checked before use, by a check proved in Lean 4; every order of small random programs run against it; the rank check proved in Lean 4 to accept only ranks that never get stuck, and run against ranks that take their real turns | Orders a step's operations with the fewest waits they need, packs its workspace beside a bound no packing goes below, and decides whether the collectives of all ranks fit together |
 | `rime-ptx` | `#![forbid(unsafe_code)]` | Lean 4 (planners and encoders), protocol audit by execution, `ptxas`/`nvdisasm` | Typed PTX IR and emission, one launch ABI, isolated `ptxas` assembly, ELF64 CUBIN/SASS inspection |
-| `rime-xla` | Safe core + audited `c_api_abi` | Lean 4 (`Rime.Xla`), Verus (38 proofs), Miri | Static `librime_xla.a` library and C99/C++17 binary wire codec (`RXPL`/`RXPR`/`RXCK`/`RXKR`) for XLA:GPU integration |
+| `rime-xla` | Safe core + audited `c_api_abi` | Lean 4 (`Rime.Xla`), Verus (38 proofs), Miri | `librime_xla.so` and C99/C++17 binary wire codec (`RXPL`/`RXPR`/`RXCK`/`RXKR`) for XLA:GPU integration |
 | `rime-ffi` | Audited FFI boundary | Verus (106 proofs), Miri, Spock | XLA FFI v0.5 handlers, `.rimekb` kernel bundle codec, verified `ImageRegistry`, zero compile-time CUDA linkage |
 | `rime-highs` | Audited FFI boundary | Verus (66 proofs), C++17 `static_assert` | Static MIT HiGHS C-API solver wrapper; every solver output is untrusted and validated by `rime-algebra` |
 | `rime-fs` | Audited OS boundary | Verus (112 proofs), Miri, Spock | Root-anchored, handle-relative no-follow I/O, bounded reads, atomic rename publication, Windows DACL policy preservation |
@@ -74,14 +74,11 @@ One more is run by hand, and no workflow enforces it: Spock state-machine models
 
 ## Standalone Packaging Artifacts
 
-Rime ships two independent, reproducible artifacts from `rust/packaging/`:
-
-1. **Python wheel (`rime-<version>-cp312-abi3-<platform>.whl`).** Built by `python3 rust/packaging/release.py wheel`. Packages package-private `rime/_rime.abi3.so` (zero top-level filename collision with `dewml`), `rime/_rime.pyi`, the standalone `rime` package wrapper (zero Dew imports), Apache-2.0 and HiGHS MIT license notices with Metadata 2.4 `License-File` entries, verified binary ABI/GLIBC/architecture checks, PEP 427 `RECORD` SHA-256 hashes, and PEP 658 `.metadata` sidecars for `pypi.dewml.dev`.
-2. **Bzlmod static archive (`rime_xla-<version>-<triple>.tar.gz`).** Built by `python3 rust/packaging/release.py xla-archive` using templates in `rust/crates/rime-xla/bzlmod/`. Packages `MODULE.bazel`, `BUILD.bazel`, `lib/librime_xla.a`, `include/rime_xla.h`, `include/rime_xla_wire.hpp`, and Apache-2.0 `LICENSE`, verifying target architecture and exported C ABI symbols before atomic publication of the archive, SHA-256, and Bazel SRI integrity sidecars.
+Rime ships one reproducible artifact, for Linux x86-64 and aarch64, from `rust/packaging/`: the Python wheel (`rime-<version>-cp312-abi3-<platform>.whl`), built by `python3 rust/packaging/release.py wheel`. Packages package-private `rime/_rime.abi3.so` (zero top-level filename collision with `dewml`), `rime/librime_xla.so`, `rime/_rime.pyi`, the standalone `rime` package wrapper (zero Dew imports), Apache-2.0 and HiGHS MIT license notices with Metadata 2.4 `License-File` entries, verified binary ABI/GLIBC/architecture checks, PEP 427 `RECORD` SHA-256 hashes, and PEP 658 `.metadata` sidecars for `pypi.dewml.dev`.
 
 ## Stage 5: In-Process XLA:GPU Integration
 
-In Stage 5, `librime_xla.a` links directly into XLA:GPU through two narrow seams:
+In Stage 5, XLA:GPU loads `librime_xla.so` and calls it through two narrow seams:
 
 1. **HLO composite lowering (`RimeCompositeRewriter`).** Frontends emit `stablehlo.composite` ops named `"rime.<family>"` whose decomposition is the portable reference lowering. Single-device and explicitly local multi-GPU SPMD composites survive pre-SPMD inlining. After SPMD partitioning, `RimeCompositeRewriter` sends each composite (and legal surrounding epilogues) to `rime_xla_plan_region`. Accepted regions become layout-constrained `"__rime$kernel"` custom calls with explicit `output_to_operand_aliasing`. Declined regions stay intact for the immediately following `CallInliner`.
 2. **Native thunk folding (`EmitRimeNativeCustomCall`).** After `LayoutAssignment` and `BufferAssignment`, the `"__rime$kernel"` handler verifies exact slice equality for aliases, rejects partial overlaps, calls `rime_xla_compile_kernel`, and emits a native `xla::gpu::CustomKernelThunk`. Identical kernel payloads deduplicate automatically in `GpuExecutableProto::thunk_payloads`.

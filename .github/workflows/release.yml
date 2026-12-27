@@ -54,8 +54,6 @@ jobs:
 
           raw = mod.workspace_version(Path(".").resolve())
           wheel_ver = mod.normalize_wheel_version(raw)
-          bzlmod_ver = mod.validate_bzlmod_version(raw)
-          assert bzlmod_ver == raw
 
           if os.environ.get("REF_TYPE") == "tag":
               tag = os.environ.get("REF_NAME", "")

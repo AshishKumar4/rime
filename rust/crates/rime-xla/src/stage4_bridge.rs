@@ -1,5 +1,5 @@
 //! Shared Stage 4 `FormalKernelAbi` launch certification, TMA descriptor derivation, layout
-//! validation, attention scalar/mask codecs, and plan/compile finalization for `librime_xla.a`
+//! validation, attention scalar/mask codecs, and plan/compile finalization for `librime_xla.so`
 //! (`#![forbid(unsafe_code)]`).
 //!
 //! Single source of truth shared by `stage4_rows`, `stage4_families`, `stage4_gemm`, and

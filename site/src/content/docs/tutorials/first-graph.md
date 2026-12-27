@@ -13,7 +13,7 @@ cd rime
 cargo test --manifest-path rust/Cargo.toml --workspace --release
 ```
 
-The workspace pins its Rust toolchain in `rust-toolchain.toml` and builds identically on Linux x86-64/aarch64, macOS arm64, and Windows x86-64.
+The workspace pins its Rust toolchain in `rust-toolchain.toml` and builds identically on Linux x86-64 and aarch64.
 
 ## 2. Canonicalize a graph and derive keys in Rust
 
