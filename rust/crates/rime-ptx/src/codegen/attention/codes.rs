@@ -4,7 +4,9 @@
 //! softmax and everything past them read the tiles as ever.
 
 use super::surface::{self, CodeKind, CodeScales, Codes};
-use super::{AttentionCodegenSpec, AttentionLayout, TileLayout};
+use rime_cute::ComposedLayout;
+
+use super::{AttentionCodegenSpec, AttentionLayout, cute_row_layout, emit_composed_place};
 use crate::codegen::ir::{MmaDType, PtxRegDecl, PtxType};
 use crate::codegen::legalize::dtype_supported_on;
 use rime_facts::TargetSm;
@@ -105,10 +107,10 @@ pub(super) fn emit_code_gather(
 ) {
     let (hd, dv) = (spec.head_dim, spec.value_dim);
     body.push(format!("add.u32 %r_cc_stage, {base}, {};", stage.keys));
-    super::emit_key_gather(body, spec, ("%r_cc_stage", "%rd_k".into(), hd), TileLayout::rows(hd), (kv, rows), (lane, lanes), &format!("{tag}_CK"));
+    super::emit_key_gather(body, spec, ("%r_cc_stage", "%rd_k".into(), hd), &cute_row_layout(hd, rows), (kv, rows), (lane, lanes), &format!("{tag}_CK"));
     if let Some(values) = stage.values {
         body.push(format!("add.u32 %r_cc_stage, {base}, {values};"));
-        super::emit_key_gather(body, spec, ("%r_cc_stage", "%rd_v".into(), dv), TileLayout::rows(dv), (kv, rows), (lane, lanes), &format!("{tag}_CV"));
+        super::emit_key_gather(body, spec, ("%r_cc_stage", "%rd_v".into(), dv), &cute_row_layout(dv, rows), (kv, rows), (lane, lanes), &format!("{tag}_CV"));
     }
     // The scales of each row: a key's and a value's, each head-major whatever the codes' layout.
     for (param, at, bytes, what) in
@@ -204,8 +206,8 @@ pub(super) fn emit_code_convert(
     spec: &AttentionCodegenSpec,
     stage: &CodeStage,
     base: &str,
-    (keys, key_layout): (&str, TileLayout),
-    (values, value_layout): (&str, TileLayout),
+    (keys, key_layout): (&str, &ComposedLayout),
+    (values, value_layout): (&str, &ComposedLayout),
     rows: u32,
     (lane, lanes): (&str, u32),
     tag: &str,
@@ -284,7 +286,7 @@ pub(super) fn emit_code_convert(
         // The 32 bytes they take in the tile, where a gather of the queries' type would have put them.
         for half in 0..2u32 {
             body.extend(["shl.b32 %r_cc_tmp, %r_cc_col, 5;".into(), format!("add.u32 %r_cc_tmp, %r_cc_tmp, {};", half * 16)]);
-            layout.emit_place(body, ("%r_cc_dst", dst), ("%r_cc_row", "%r_cc_tmp", "%r_cc_x"));
+            emit_composed_place(body, layout, ("%r_cc_dst", dst), ("%r_cc_row", "%r_cc_tmp", "%r_cc_x"));
             let w = half * 4;
             body.push(format!("st.shared.v4.b32 [%r_cc_dst], {{%r_co{w}, %r_co{}, %r_co{}, %r_co{}}};", w + 1, w + 2, w + 3));
         }

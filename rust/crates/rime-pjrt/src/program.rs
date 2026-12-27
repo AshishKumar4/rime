@@ -404,6 +404,44 @@ impl Program {
         &self.bodies[self.functions[function].body]
     }
 
+    /// An empty program carrying this program's name, replica/partition counts, and link table.
+    pub(crate) fn empty_like(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            values: Vec::new(),
+            functions: Vec::new(),
+            main: 0,
+            bodies: Vec::new(),
+            replicas: self.replicas,
+            partitions: self.partitions,
+            origins: BTreeMap::new(),
+            links: self.links.clone(),
+        }
+    }
+
+    /// The body and node index of a reachable `Op::While` loop whose turn body is not in `tried`.
+    pub(crate) fn untried_loop(&self, tried: &BTreeSet<usize>) -> Option<(usize, usize)> {
+        let mut open = vec![self.main().body];
+        let mut seen = HashSet::new();
+        while let Some(body) = open.pop() {
+            if !seen.insert(body) {
+                continue;
+            }
+            for (nth, node) in self.bodies[body].nodes.iter().enumerate() {
+                if let Op::While { body: turn, .. } = node.op
+                    && !tried.contains(&turn)
+                {
+                    return Some((body, nth));
+                }
+                open.extend(node.op.bodies());
+                if let Op::Composite(composite) = &node.op {
+                    open.push(self.functions[composite.function].body);
+                }
+            }
+        }
+        None
+    }
+
     /// The names of the operations that have no meaning here, each once.
     pub fn unknown(&self) -> Vec<&str> {
         let nodes = self.bodies.iter().flat_map(|body| &body.nodes);
@@ -785,7 +823,11 @@ impl Builder {
         let found = self.op(op, &name, &ins, &outs)?;
         // A shape query folds before partitioning: it measures the logical tensor, not a
         // device's shard. Keeping a data edge here would keep that entire tensor alive.
-        let operands = if matches!(found, Op::Constant(_)) { Vec::new() } else { operands };
+        let operands = match &found {
+            Op::Constant(_) => Vec::new(),
+            Op::Binary(Binary::Multiply) if name == "chlo.square" => vec![operands[0], operands[0]],
+            _ => operands,
+        };
         let origin = self.origin(op);
         if origin != Origin::default() {
             self.origins.extend(results.iter().map(|value| (*value, origin.clone())));
@@ -1153,7 +1195,7 @@ impl Builder {
 
     /// [`Self::other_than_each`], within the calls of `calls`: one of those again is a call of itself, which is no element's.
     fn other_than_each_within(&self, op: OpId, calls: &mut Vec<OpId>) -> Option<&str> {
-        const EACH: [&str; 9] = [
+        const EACH: [&str; 10] = [
             "constant",
             "compare",
             "select",
@@ -1161,6 +1203,7 @@ impl Builder {
             "convert",
             "bitcast_convert",
             "optimization_barrier",
+            "chlo.square",
             "return",
             "func.return",
         ];
@@ -1193,6 +1236,16 @@ impl Builder {
         let Some(short) = name.strip_prefix("stablehlo.") else {
             return match name {
                 "func.call" => Ok(Op::Call { function: self.function_of(op, "callee")? }),
+                "chlo.square" => match (ins, outs) {
+                    ([one], [out]) if one == out => {
+                        if one.element.is_number() {
+                            Ok(Op::Binary(Binary::Multiply))
+                        } else {
+                            Ok(Op::Unknown(format!("{name} of {}", one.element)))
+                        }
+                    }
+                    _ => misshapen(),
+                },
                 "builtin.unrealized_conversion_cast" => if ins == outs { Ok(Op::Same) } else { misshapen() },
                 "sdy.sharding_constraint" => {
                     let sharding = self.attr(op, "sharding").map(|attr| self.meshes.sharding(&self.module, attr));

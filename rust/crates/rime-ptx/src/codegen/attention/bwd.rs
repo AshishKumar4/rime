@@ -20,13 +20,16 @@
 //!
 //! Pure safe Rust (`#![forbid(unsafe_code)]`), zero stubs, zero forward-code fallback.
 
+use rime_cute::{ComposedLayout, SmemStorage};
+
 use crate::codegen::attention::surface::{self, AttentionSurface, Side};
 use crate::codegen::attention::plan::{
     band_scratch_bytes, dq_asym_staged, dq_packs_ds_in_tmem, hopper_bwd_consumers, hopper_dq_buf_bytes,
     split_bf16_128_bwd, wide_heads,
 };
 use crate::codegen::attention::{
-    AttentionCodegenSpec, AttentionMask, TileLayout, attention_params, effective_local_swizzle,
+    AttentionCodegenSpec, AttentionMask, attention_params, composed_atom_bytes,
+    composed_row_bytes, cute_tile_layout, effective_local_swizzle, emit_composed_place,
     emit_score_mask_pred, emit_split_products, emit_tf32_nearest, emit_tf32_round_tile, emit_tf32_split, grad_tile, halves_tiled,
     lanes_of_four, rounds_tiles, splits_products, tf32_registers,
 };
@@ -87,43 +90,76 @@ fn bwd_d_parts(
     }
 }
 
-/// Whether Hopper `two_walk_wide` stages `dK` in SMEM (`[held_off .. dq_buf_off)`) for in-SMEM inverse RoPE
-/// before writing out (shared between `supports_gqa_splits` and `build_hopper_wgmma_attn_bwd_kernel`).
-fn hopper_bwd_staged_dk_rope(spec: &AttentionCodegenSpec, two_walk_wide: bool) -> bool {
+/// Derives Hopper backward SMEM region offsets via `rime_cute::SmemStorage` (single source of truth
+/// shared by `hopper_bwd_staged_dk_rope` admission and `build_hopper_wgmma_attn_bwd_kernel` codegen).
+#[allow(clippy::type_complexity)]
+fn hopper_bwd_smem_regions(spec: &AttentionCodegenSpec, threads: u32) -> (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, ((u32, u32), (u32, u32))) {
     let keys_walk = spec.walks_keys();
-    if keys_walk || !two_walk_wide || !spec.surface.rope_pullback.is_some_and(|b| b.key) {
-        return false;
-    }
+    let slots_off = 64u32 + 16 * spec.stages;
+    let skip_bits = bwd_skips_bits(spec);
+    let stage_meta_off = align_up(slots_off + 8 * (threads / 32), 8);
+    let hdr_end = stage_meta_off + if skip_bits { 8 * spec.stages } else { 0 };
     let ((ring_a, ring_b), (held_a, held_b)) = ring_slots(spec);
     let p_bytes = products_tile_bytes(spec);
-    let band_bytes = band_scratch_bytes(spec.surface.orders_band_grads(), false, spec.block_q, spec.block_kv).unwrap_or(0);
-    let avail = held_a + held_b + spec.stages * (ring_a + ring_b) + if spec.surface.delta { 0 } else { 2 * p_bytes } + band_bytes;
-    spec.block_kv * query_grads_pitch(spec.head_cols()) <= avail
+    let band_bytes = band_scratch_bytes(spec.surface.orders_band_grads(), keys_walk, spec.block_q, spec.block_kv).unwrap_or(0);
+    let mut smem = SmemStorage::new(1024).expect("1024-byte alignment");
+    let _ = smem.tile(1, hdr_end, 1).expect("hopper bwd header fits u32");
+    let held_off = smem.tile(1, held_a + held_b, 1).expect("hopper bwd held fits u32");
+    let q_off = smem.tile(spec.stages, ring_a + ring_b, 1).expect("hopper bwd ring fits u32");
+    let p_off = smem.bytes();
+    let ds_off = if spec.surface.delta {
+        p_off
+    } else if keys_walk {
+        let _ = smem.tile(1, p_bytes, 1).expect("hopper bwd dS fits u32");
+        p_off
+    } else {
+        let _ = smem.tile(1, p_bytes, 1).expect("hopper bwd P fits u32");
+        smem.tile(1, p_bytes, 1).expect("hopper bwd dS fits u32")
+    };
+    let band_off = smem.tile(1, band_bytes, 1).expect("hopper bwd band fits u32");
+    let band_orig_off = band_off + 4 * spec.block_q * spec.block_kv;
+    let dq_buf_off = smem.bytes();
+    (slots_off, stage_meta_off, hdr_end, held_off, q_off, p_off, ds_off, band_off, band_orig_off, dq_buf_off, ((ring_a, ring_b), (held_a, held_b)))
 }
 
-/// Whether `spec.surface.gqa_splits` is valid for `spec` on `family` (`threads_per_block`): `0`/`1` (unsplit)
-/// is always valid; `> 1` splits `gqa_ratio` query heads across CTAs on non-deterministic, bias-grad-free,
-/// query-walking key-grad calls (writing partial `dK`/`dV` once at epilogue via atomic adds into pre-zeroed
-/// `dK`/`dV` outputs) whenever key RoPE pullback (if enabled) runs in registers or SMEM before the atomic add
-/// rather than post-store (which would race across split CTAs with only CTA-scoped sync).
-pub(super) fn supports_gqa_splits(
-    spec: &AttentionCodegenSpec,
-    family: NvidiaIsaFamily,
-    threads_per_block: u32,
-) -> bool {
+/// Whether Hopper `two_walk_wide` stages `dK` in SMEM (`[held_off .. dq_buf_off)`) for in-SMEM inverse RoPE
+/// before writing out (shared between `supports_gqa_splits_geometry` and `build_hopper_wgmma_attn_bwd_kernel`).
+fn hopper_bwd_staged_dk_rope(spec: &AttentionCodegenSpec, two_walk_wide: bool, threads: u32) -> bool {
+    if spec.walks_keys() || !two_walk_wide || !spec.surface.rope_pullback.is_some_and(|b| b.key) {
+        return false;
+    }
+    let (_, _, _, held_off, _, _, _, _, _, dq_buf_off, _) = hopper_bwd_smem_regions(spec, threads);
+    spec.block_kv * query_grads_pitch(spec.head_cols()) <= dq_buf_off - held_off
+}
+
+/// Surface-level eligibility for `spec.surface.gqa_splits`, checked before output-delta early return and
+/// legalization so unsupported surfaces (including output-delta calls) never silently ignore `gqa_splits > 1`.
+pub(super) fn supports_gqa_splits_surface(spec: &AttentionCodegenSpec) -> bool {
     let splits = spec.surface.gqa_splits;
     if splits <= 1 {
         return true;
     }
-    if !spec.backward()
-        || spec.walks_keys()
-        || !spec.makes_key_grads()
-        || spec.surface.delta
-        || spec.surface.deterministic
-        || spec.surface.bias_grads
-        || !spec.gqa_ratio.is_multiple_of(splits)
-    {
+    spec.backward()
+        && !spec.walks_keys()
+        && spec.makes_key_grads()
+        && !spec.surface.delta
+        && !spec.surface.deterministic
+        && !spec.surface.bias_grads
+        && spec.gqa_ratio.is_multiple_of(splits)
+}
+
+/// Geometry-dependent `gqa_splits > 1` admission (key RoPE pullback must run in registers or staged SMEM
+/// before atomic `dK` reduction rather than post-store global rotation, which would race across split CTAs).
+pub(super) fn supports_gqa_splits_geometry(
+    spec: &AttentionCodegenSpec,
+    family: NvidiaIsaFamily,
+    threads_per_block: u32,
+) -> bool {
+    if !supports_gqa_splits_surface(spec) {
         return false;
+    }
+    if spec.surface.gqa_splits <= 1 {
+        return true;
     }
     if let Some(back) = spec.surface.rope_pullback.filter(|b| b.key)
         && !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
@@ -145,7 +181,7 @@ pub(super) fn supports_gqa_splits(
                 spec.softcap,
                 spec.surface.split_grads,
             );
-        let staged = two_walk && hopper_bwd_staged_dk_rope(spec, true);
+        let staged = two_walk && hopper_bwd_staged_dk_rope(spec, true, threads_per_block);
         if !staged && !rope_fits_in_regs(spec, back.rope, &d_parts) {
             return false;
         }
@@ -4986,9 +5022,9 @@ fn emit_two_row_fragment_store_smem(
         body.push(format!("mad.lo.u32 %r_col_b, %r_wcol, {}, %r_col_b;", part * elem));
     }
     // A column group's offset is a thread's, past the atoms a static column splits: where the tile's rows take several,
-    // each column's atom comes of the column at run time (`TileLayout::emit_place`), as the products' loads take it.
+    // each column's atom comes of the column at run time (`emit_composed_place`), as the products' loads take it.
     let split_atoms = grid.cols > 1 && uses_tma && atom_bytes < row_bytes;
-    let layout = super::TileLayout { row_bytes, swizzle, atom_bytes, pitch: rows, atoms: true };
+    let layout = cute_tile_layout(row_bytes, swizzle, atom_bytes, rows, true);
     for g in 0..s_groups {
         let byte_col = g * 8 * elem;
         let r0 = g * 4;
@@ -5001,7 +5037,7 @@ fn emit_two_row_fragment_store_smem(
             }
             if split_atoms {
                 body.push(format!("add.u32 %r_fs_col, %r_col_b, {byte_col};"));
-                layout.emit_place(body, ("%r_p_off", dst_base_reg), (row_reg, "%r_fs_col", "%r_fs_atom"));
+                emit_composed_place(body, &layout, ("%r_p_off", dst_base_reg), (row_reg, "%r_fs_col", "%r_fs_atom"));
             } else {
                 emit_smem_ld_addr(
                     body,
@@ -6319,10 +6355,6 @@ fn emit_two_row_dk_write_bar(
     }
     let label = format!("{tag}_DK");
     let atomic_dkv = spec.bwd_gqa_splits() > 1;
-    debug_assert!(
-        key_rope.is_none() || in_reg_rope.is_some() || !atomic_dkv,
-        "gqa_splits > 1 requires in-register key RoPE pullback to avoid inter-CTA post-store races"
-    );
     grid.emit_parts(body, dk, &label, |body, first, len| {
         if let Some(rope) = in_reg_rope {
             emit_two_row_fused_rope_write(
@@ -6779,7 +6811,6 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
     let raw_v_tile = spec.dtype.checked_tile_bytes(spec.block_kv * value_cols).unwrap_or(0);
     let raw_k_half = spec.dtype.checked_tile_bytes(wg_kv * head_cols).unwrap_or(0);
     let raw_v_half = spec.dtype.checked_tile_bytes(wg_kv * value_cols).unwrap_or(0);
-    let p_bytes = products_tile_bytes(spec);
     let p_half = align_up(spec.dtype.checked_tile_bytes(spec.block_q * wg_kv).unwrap_or(0), 1024);
     let p_swizzle = effective_local_swizzle(spec.dtype, wg_kv, spec.swizzle);
     let d_swizzle = effective_local_swizzle(spec.dtype, head_cols, spec.swizzle);
@@ -6789,12 +6820,20 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
     let ticket_off = 24u32;
     let full_bars_off = 64u32;
     let empty_bars_off = full_bars_off + 8 * spec.stages;
-    let slots_off = empty_bars_off + 8 * spec.stages;
     let skip_bits = bwd_skips_bits(spec);
-    let slots_end = slots_off + 8 * (threads / 32);
-    let stage_meta_off = align_up(slots_end, 8);
-    let hdr_end = stage_meta_off + if skip_bits { 8 * spec.stages } else { 0 };
-    let held_off = align_up(hdr_end, 1024);
+    let (
+        slots_off,
+        stage_meta_off,
+        hdr_end,
+        held_off,
+        q_off,
+        p_off,
+        ds_off,
+        band_off,
+        band_orig_off,
+        dq_buf_off,
+        ((ring_a, ring_b), (held_a, _)),
+    ) = hopper_bwd_smem_regions(spec, threads);
     // Cache stationary KV tile's `key_ids` once inside the spare `[512..1024)` header bytes before
     // the role split (zero extra SMEM, zero extra barriers, eliminates per-column global loads and
     // frees `%rd_sf_kids`/`%r_sf_kv_last` across consumer WGs).
@@ -6805,18 +6844,10 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         && hdr_end <= HOPPER_KEY_IDS_OFF;
     let cached_key_ids_off = cache_key_ids.then_some(HOPPER_KEY_IDS_OFF);
 
-    let ((ring_a, ring_b), (held_a, held_b)) = ring_slots(spec);
     let stage_stride = ring_a + ring_b;
     let (held_first, held_second) = if keys_walk { ("%r_q_addr", "%r_do_addr") } else { ("%r_k_addr", "%r_v_addr") };
-    let q_off = held_off + held_a + held_b;
-    let p_off = q_off + spec.stages * stage_stride;
-    let ds_off = if keys_walk { p_off } else { p_off + p_bytes };
     let split = spec.surface.split_grads;
     let half_tile = align_up(spec.dtype.checked_tile_bytes(spec.block_q * value_cols).unwrap_or(0), 1024);
-    let band_off = p_off + if spec.surface.delta { 0 } else if keys_walk { p_bytes } else { 2 * p_bytes };
-    let band_orig_off = band_off + 4 * spec.block_q * spec.block_kv;
-    let band_bytes = band_scratch_bytes(spec.surface.orders_band_grads(), keys_walk, spec.block_q, spec.block_kv).unwrap_or(0);
-    let dq_buf_off = band_off + band_bytes;
     let grad_addr = "%r_do_addr";
     // `dQ`'s tile of fp32 words, where the walk adds each tile's part by TMA (`reduces_dq`): uses a dedicated SMEM
     // buffer (`dedicated_dq`) when allocated by `hopper_dq_buf_bytes` so `dQ` staging and TMA bulk reduction overlap
@@ -8254,14 +8285,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             emit_f16_ds_scale_bank(&mut body, "%f_dk", d_regs, "%f_ds_scale", "HP_OUT_DK");
         }
     }
-    let staged_dk_rope = hopper_bwd_staged_dk_rope(spec, two_walk_wide);
-    debug_assert_eq!(
-        staged_dk_rope,
-        !keys_walk
-            && two_walk_wide
-            && spec.surface.rope_pullback.is_some_and(|b| b.key)
-            && spec.block_kv * query_grads_pitch(head_cols) <= dq_buf_off - held_off
-    );
+    let staged_dk_rope = hopper_bwd_staged_dk_rope(spec, two_walk_wide, threads);
     if keys_walk {
         emit_query_grads_out_bar(&mut body, spec, wg_grid, &d_parts, ("%r_ds_addr", held_off), consumer_threads, &consumer_bar);
     } else if staged_dk_rope {
@@ -8642,8 +8666,8 @@ fn emit_mma_sync_gemm(
     // `(t + 4, g)`, `g` a lane's group of four and `t` its place in it.
     let tf32 = dtype == MmaDType::Tf32;
     let (elem, mk_bytes) = (dtype.checked_tile_bytes(1).unwrap_or(2), dtype.checked_tile_bytes(mk).unwrap_or(32));
-    let a_layout = TileLayout { row_bytes: a_row_bytes, swizzle: a_swizzle, atom_bytes: a_atom_bytes, pitch: a_tile_rows, atoms: uses_tma };
-    let b_layout = TileLayout { row_bytes: b_row_bytes, swizzle: b_swizzle, atom_bytes: b_atom_bytes, pitch: b_tile_rows, atoms: uses_tma };
+    let a_layout = cute_tile_layout(a_row_bytes, a_swizzle, a_atom_bytes, a_tile_rows, uses_tma);
+    let b_layout = cute_tile_layout(b_row_bytes, b_swizzle, b_atom_bytes, b_tile_rows, uses_tma);
     for ks in 0..k_steps {
         let k_elem_off = ks * mk;
         let k_byte_off = ks * mk_bytes;
@@ -8672,7 +8696,7 @@ fn emit_mma_sync_gemm(
                     format!("add.u32 %r_col_ld, %r_col_ld, {dm};"),
                     format!("mul.lo.u32 %r_col_ld, %r_col_ld, {elem};"),
                 ]);
-                a_layout.emit_place(body, ("%r_ld_a", a_base_reg), ("%r_row_ld", "%r_col_ld", "%r_atom"));
+                emit_composed_place(body, &a_layout, ("%r_ld_a", a_base_reg), ("%r_row_ld", "%r_col_ld", "%r_atom"));
                 body.push(format!("ld.shared.b32 {reg}, [%r_ld_a];"));
             }
         } else if a_mn_major {
@@ -8682,8 +8706,8 @@ fn emit_mma_sync_gemm(
             body.push(format!("add.u32 %r_row_ld, %r_lm_b_row, {k_elem_off};"));
             body.push("shl.b32 %r_col_ld, %r_wrow, 5;".into()); // warp row * 16 elems * 2B
             body.push("add.u32 %r_col_ld, %r_col_ld, %r_lm_col8_b;".into());
-            // The column's atom comes of it at run time (`TileLayout::emit_place`), where TMA lands the tile's rows in atoms.
-            a_layout.emit_place(body, ("%r_ld_a", a_base_reg), ("%r_row_ld", "%r_col_ld", "%r_atom"));
+            // The column's atom comes of it at run time (`emit_composed_place`), where TMA lands the tile's rows in atoms.
+            emit_composed_place(body, &a_layout, ("%r_ld_a", a_base_reg), ("%r_row_ld", "%r_col_ld", "%r_atom"));
         } else {
             // K-major A[m_rows, k_dim]
             emit_smem_ld_addr(
@@ -8735,7 +8759,7 @@ fn emit_mma_sync_gemm(
                         format!("add.u32 %r_col_ld, %r_group, {n_elem_off};"),
                         format!("mul.lo.u32 %r_col_ld, %r_col_ld, {elem};"),
                     ]);
-                    b_layout.emit_place(body, ("%r_ld_b", b_base_reg), ("%r_row_ld", "%r_col_ld", "%r_atom"));
+                    emit_composed_place(body, &b_layout, ("%r_ld_b", b_base_reg), ("%r_row_ld", "%r_col_ld", "%r_atom"));
                     body.push(format!("ld.shared.b32 {reg}, [%r_ld_b];"));
                 }
             } else if b_mn_major {
@@ -8826,7 +8850,7 @@ enum Halved {
 fn emit_halved_pair(
     body: &mut Vec<String>,
     dtype: MmaDType,
-    (layout, base, dst): (&TileLayout, &str, &str),
+    (layout, base, dst): (&ComposedLayout, &str, &str),
     (m, k, k_rows): (&str, &str, bool),
     (hi, lo): (&str, &str),
 ) {
@@ -8834,13 +8858,13 @@ fn emit_halved_pair(
         // The pair lies in rows `k` and `k + 1` of column `m`.
         body.push(format!("shl.b32 {m}, {m}, 2;"));
         body.push(format!("mov.u32 %r_gk, {m};"));
-        layout.emit_place(body, (dst, base), (k, m, "%r_atom"));
+        emit_composed_place(body, layout, (dst, base), (k, m, "%r_atom"));
         body.extend([format!("ld.shared.f32 %f_gx0, [{dst}];"), format!("add.u32 {k}, {k}, 1;")]);
-        layout.emit_place(body, (dst, base), (k, "%r_gk", "%r_atom"));
+        emit_composed_place(body, layout, (dst, base), (k, "%r_gk", "%r_atom"));
         body.push(format!("ld.shared.f32 %f_gx1, [{dst}];"));
     } else {
         body.push(format!("shl.b32 {k}, {k}, 2;"));
-        layout.emit_place(body, (dst, base), (m, k, "%r_atom"));
+        emit_composed_place(body, layout, (dst, base), (m, k, "%r_atom"));
         body.push(format!("ld.shared.v2.f32 {{%f_gx0, %f_gx1}}, [{dst}];"));
     }
     emit_halves(body, dtype, ("%f_gx0", "%f_gx1"), (hi, lo));
@@ -8928,12 +8952,14 @@ fn emit_halves_tiles_bar(
     let (rows, cols) = (spec.block_q, spec.value_cols());
     let (grad, grad_swz) = grad_tile(spec);
     let v_swz = effective_local_swizzle(spec.dtype, cols, spec.swizzle);
-    let tile = |dtype: MmaDType, swizzle: SwizzleMode| TileLayout {
-        row_bytes: dtype.checked_tile_bytes(cols).unwrap_or(0),
-        swizzle,
-        atom_bytes: tma_atom_bytes(dtype, swizzle, cols),
-        pitch: rows,
-        atoms: true,
+    let tile = |dtype: MmaDType, swizzle: SwizzleMode| {
+        cute_tile_layout(
+            dtype.checked_tile_bytes(cols).unwrap_or(0),
+            swizzle,
+            tma_atom_bytes(dtype, swizzle, cols),
+            rows,
+            true,
+        )
     };
     let (words, halves) = (tile(grad, grad_swz), tile(spec.dtype, v_swz));
     let (per_atom, passes) = halves_register_passes(spec, threads);
@@ -8945,18 +8971,12 @@ fn emit_halves_tiles_bar(
         // `[2k, 2k+2) * atom_tile_bytes`. Converting one atom at a time holds `1/n` the live registers (16 vs 64
         // regs on Hopper D=256), writing `[hi_k, lo_k]` into `[2k, 2k+1]`, followed by minimal in-place block swaps
         // to produce `[hi_0..hi_{n-1}, lo_0..lo_{n-1}]` at `(hi, lo)`.
-        let v_atom_bytes = halves.atom_bytes;
-        let num_v_atoms = halves.row_bytes / v_atom_bytes;
+        let v_atom_bytes = composed_atom_bytes(&halves);
+        let num_v_atoms = composed_row_bytes(&halves) / v_atom_bytes;
         let v_atom_cols = cols / num_v_atoms;
         let atom_tile_bytes = rows * v_atom_bytes;
         let atom_chunks = rows * v_atom_cols / 8;
-        let single_atom = TileLayout {
-            row_bytes: v_atom_bytes,
-            swizzle: v_swz,
-            atom_bytes: v_atom_bytes,
-            pitch: rows,
-            atoms: true,
-        };
+        let single_atom = cute_tile_layout(v_atom_bytes, v_swz, v_atom_bytes, rows, true);
         for k in 0..num_v_atoms {
             let col8_base = k * (v_atom_cols / 8);
             for pass in 0..passes {
@@ -8970,7 +8990,7 @@ fn emit_halves_tiles_bar(
                 ]);
                 for half in 0..2u32 {
                     body.push(format!("mad.lo.u32 %r_hf_col, %r_hf_c, 32, {};", 16 * half));
-                    words.emit_place(body, ("%r_hf_addr", src), ("%r_hf_r", "%r_hf_col", "%r_hf_atom"));
+                    emit_composed_place(body, &words, ("%r_hf_addr", src), ("%r_hf_r", "%r_hf_col", "%r_hf_atom"));
                     body.push(format!(
                         "ld.shared.v4.f32 {{%f_hf{}, %f_hf{}, %f_hf{}, %f_hf{}}}, [%r_hf_addr];",
                         4 * half,
@@ -9003,7 +9023,7 @@ fn emit_halves_tiles_bar(
                     format!("rem.u32 %r_hf_c, %r_hf_c, {};", v_atom_cols / 8),
                     "shl.b32 %r_hf_col, %r_hf_c, 4;".into(),
                 ]);
-                single_atom.emit_place(body, ("%r_hf_addr", src), ("%r_hf_r", "%r_hf_col", "%r_hf_atom"));
+                emit_composed_place(body, &single_atom, ("%r_hf_addr", src), ("%r_hf_r", "%r_hf_col", "%r_hf_atom"));
                 body.extend([
                     format!(
                         "st.shared.v4.b32 [%r_hf_addr + {hi_off}], {{%r_hf_hi{}, %r_hf_hi{}, %r_hf_hi{}, %r_hf_hi{}}};",
@@ -9072,7 +9092,7 @@ fn emit_halves_tiles_bar(
         ]);
         for half in 0..2u32 {
             body.push(format!("mad.lo.u32 %r_hf_col, %r_hf_c, 32, {};", 16 * half));
-            words.emit_place(body, ("%r_hf_addr", src), ("%r_hf_r", "%r_hf_col", "%r_hf_atom"));
+            emit_composed_place(body, &words, ("%r_hf_addr", src), ("%r_hf_r", "%r_hf_col", "%r_hf_atom"));
             body.push(format!(
                 "ld.shared.v4.f32 {{%f_hf{}, %f_hf{}, %f_hf{}, %f_hf{}}}, [%r_hf_addr];",
                 4 * half,
@@ -9106,7 +9126,7 @@ fn emit_halves_tiles_bar(
         ]);
         for (at, regs) in [(hi, "%r_hf_hi"), (lo, "%r_hf_lo")] {
             body.push("shl.b32 %r_hf_col, %r_hf_c, 4;".into());
-            halves.emit_place(body, ("%r_hf_addr", at), ("%r_hf_r", "%r_hf_col", "%r_hf_atom"));
+            emit_composed_place(body, &halves, ("%r_hf_addr", at), ("%r_hf_r", "%r_hf_col", "%r_hf_atom"));
             body.push(format!(
                 "st.shared.v4.b32 [%r_hf_addr], {{{regs}{}, {regs}{}, {regs}{}, {regs}{}}};",
                 base,

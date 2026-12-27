@@ -5,7 +5,7 @@
 //! the least, as [`plan_reshard`] finds and checks them. A tensor that is needed in some way more than once is exchanged
 //! once, as far out as it is known.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use rime_algebra::sharding::{CollectiveOp, ShardingSpec, plan_reshard};
 
@@ -25,17 +25,7 @@ use crate::sharding::{Grid, name};
 /// program says so and not each device: by the first body of the loop or branch.
 pub(super) fn lower(program: &Program, layout: &Layout, grid: &Grid, per_rank: bool) -> Result<(Program, BTreeSet<usize>), Error> {
     let main = program.main();
-    let to = Program {
-        name: program.name.clone(),
-        values: Vec::new(),
-        functions: Vec::new(),
-        main: 0,
-        bodies: Vec::new(),
-        replicas: program.replicas,
-        partitions: program.partitions,
-        origins: BTreeMap::new(),
-        links: program.links.clone(),
-    };
+    let to = program.empty_like();
     let mut writer =
         Writer { from: program, layout, grid, to, scopes: Vec::new(), numbers: HashMap::new(), per_rank, shared: BTreeSet::new() };
     let results = vec![None; main.results.len()];

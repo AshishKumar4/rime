@@ -1138,6 +1138,7 @@ mod tests {
             let PlanOutcome::Accepted(plan) = detailed.outcome else {
                 panic!("{name} must plan on B300");
             };
+            let backend_config = plan.backend_config.clone();
             let compiled = compile_kernel_with_abi(&CompileKernelRequest {
                 backend_config: plan.backend_config,
                 target: b300,
@@ -1148,14 +1149,14 @@ mod tests {
                 scratch_dir: None,
             })
             .expect("compile_kernel_with_abi");
-            (compiled, secs)
+            (compiled, secs, backend_config)
         };
 
         // 1. Direct single-launch vs two-launch split-K pair (`[direct]` vs `[sums, finish]`).
         let a = desc(Dtype::Bf16, vec![64, 512]);
         let b = desc(Dtype::Bf16, vec![128, 512]);
         let y = desc(Dtype::Bf16, vec![64, 128]);
-        let (direct_k, direct_s) = plan_and_emit(
+        let (direct_k, direct_s, _) = plan_and_emit(
             COMPOSITE_STAGE4_GEMM,
             vec![a.clone(), b.clone()],
             vec![y.clone()],
@@ -1164,7 +1165,7 @@ mod tests {
                 ("requested_splits".into(), AttrValue::I64(1)),
             ],
         );
-        let (split_k, split_s) = plan_and_emit(
+        let (split_k, split_s, _) = plan_and_emit(
             COMPOSITE_STAGE4_GEMM,
             vec![a.clone(), b.clone()],
             vec![y.clone()],
@@ -1189,20 +1190,49 @@ mod tests {
         //    unfused `[row_norm_fwd(x, sc) -> (y, msq), bare_gemm(y, w)]` vs
         //    fused `[stats_only_row_norm_fwd(x) -> (y_unused, msq), hooked_rms_gemm(x, w, msq, sc)]`,
         //    both priced in the same currency (rows model seconds + GEMM `gemm_seconds`).
+        use crate::stage4_rows::Stage4RowsPlan;
         use rime_fusion::RewriteOptions;
         use rime_fusion::ir::{AttrVal, Dtype as FusionDtype, Graph, Op as FusionOp, Shape as FusionShape};
-        use rime_ptx::codegen::cost::{RowPriceSpec, cheapest_row_spec, row_plan_seconds};
-        use rime_ptx::codegen::reduction::ReductionIoDType;
-        use rime_ptx::codegen::rows::{GateActivation, GateForm, ResidualMode, RowNormEpilogue, RowNormKind, RowNormPriceOpts, RowNormSpec};
+        use rime_ptx::codegen::cost::{RowPriceSpec, row_plan_seconds};
+        use rime_ptx::codegen::rows::RowNormPriceOpts;
         let (rows, cols, out_n) = (512u32, 1024u32, 128u32);
         let facts = crate::device_facts(TargetSm::Sm103a, b300.smem_per_block_optin, b300.sm_count).unwrap();
+        let row_norm_s = |backend_config: &[u8]| match Stage4RowsPlan::decode(backend_config).unwrap().0 {
+            Stage4RowsPlan::RowNorm {
+                spec,
+                backward,
+                out_dtype,
+                weight_dtype,
+                gate_dtype,
+                branch_dtype,
+                ..
+            } => row_plan_seconds(
+                RowPriceSpec::RowNorm {
+                    spec,
+                    backward,
+                    fixed_ctas: None,
+                    opts: RowNormPriceOpts {
+                        out_dtype,
+                        weight_dtype,
+                        gate_dtype,
+                        branch_dtype,
+                        ..Default::default()
+                    },
+                },
+                rows,
+                cols,
+                &facts,
+            )
+            .unwrap(),
+            other => panic!("expected RowNorm plan, got {other:?}"),
+        };
 
         let x_d = desc(Dtype::Bf16, vec![rows.into(), cols.into()]);
         let sc_d = desc(Dtype::F32, vec![cols.into()]);
         let msq_d = desc(Dtype::F32, vec![rows.into()]);
         let w_d = desc(Dtype::Bf16, vec![cols.into(), out_n.into()]);
         let out_d = desc(Dtype::Bf16, vec![rows.into(), out_n.into()]);
-        let (unfused_norm_k, _) = plan_and_emit(
+        let (unfused_norm_k, _, unfused_norm_cfg) = plan_and_emit(
             COMPOSITE_ROW_NORM_FWD,
             vec![x_d.clone(), sc_d.clone()],
             vec![x_d.clone(), msq_d.clone()],
@@ -1212,7 +1242,7 @@ mod tests {
                 ("eps".into(), AttrValue::F64(1e-6)),
             ],
         );
-        let (bare_gemm_k, bare_gemm_s) = plan_and_emit(
+        let (bare_gemm_k, bare_gemm_s, _) = plan_and_emit(
             COMPOSITE_STAGE4_GEMM,
             vec![x_d.clone(), w_d.clone()],
             vec![out_d.clone()],
@@ -1293,59 +1323,11 @@ mod tests {
             .expect("hooked gemm replacement");
         let (sn_ops, sn_rets, sn_attrs) = rep_to_wire(split_norm_rep);
         let (hg_ops, hg_rets, hg_attrs) = rep_to_wire(hooked_gemm_rep);
-        let (split_norm_k, _) = plan_and_emit(COMPOSITE_ROW_NORM_FWD, sn_ops, sn_rets, sn_attrs);
-        let (hooked_gemm_k, hooked_gemm_s) = plan_and_emit(COMPOSITE_STAGE4_GEMM, hg_ops, hg_rets, hg_attrs);
+        let (split_norm_k, _, split_norm_cfg) = plan_and_emit(COMPOSITE_ROW_NORM_FWD, sn_ops, sn_rets, sn_attrs);
+        let (hooked_gemm_k, hooked_gemm_s, _) = plan_and_emit(COMPOSITE_STAGE4_GEMM, hg_ops, hg_rets, hg_attrs);
 
-        let base_norm_spec = RowNormSpec {
-            target_sm: TargetSm::Sm103a,
-            kind: RowNormKind::RmsNorm,
-            io_dtype: ReductionIoDType::Bf16,
-            residual: ResidualMode::None,
-            gate_form: GateForm::None,
-            gate_activation: GateActivation::Silu,
-            epilogue: RowNormEpilogue::Plain,
-            has_weight: true,
-            has_bias: false,
-            weight_offset: false,
-            after_cast: true,
-            inverse_rounded: false,
-            weight_first: false,
-            weight_period: 1,
-            inject_group_size: 0,
-            has_stream_cotangent: false,
-            accurate: false,
-            uses_pdl: false,
-            threads_per_block: 0,
-            row_width_hint: cols,
-        };
-        let plain_opts = RowNormPriceOpts { weight_dtype: Some(ReductionIoDType::F32), ..Default::default() };
-        let plain_norm_chosen = cheapest_row_spec(
-            RowPriceSpec::RowNorm { spec: base_norm_spec, backward: false, fixed_ctas: None, opts: plain_opts },
-            rows,
-            cols,
-            &facts,
-        )
-        .unwrap();
-        let plain_norm_s = row_plan_seconds(plain_norm_chosen, rows, cols, &facts).unwrap();
-        let stats_norm_spec = RowNormSpec {
-            epilogue: RowNormEpilogue::StatsOnly,
-            has_weight: false,
-            after_cast: false,
-            threads_per_block: plain_norm_chosen.requested_threads(),
-            ..base_norm_spec
-        };
-        let stats_norm_s = row_plan_seconds(
-            RowPriceSpec::RowNorm {
-                spec: stats_norm_spec,
-                backward: false,
-                fixed_ctas: None,
-                opts: RowNormPriceOpts::default(),
-            },
-            rows,
-            cols,
-            &facts,
-        )
-        .unwrap();
+        let plain_norm_s = row_norm_s(&unfused_norm_cfg);
+        let stats_norm_s = row_norm_s(&split_norm_cfg);
 
         let unfused_seq = [&unfused_norm_k, &bare_gemm_k];
         let fused_seq = [&split_norm_k, &hooked_gemm_k];

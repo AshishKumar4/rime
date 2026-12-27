@@ -61,6 +61,7 @@ fn wire_dt(dt: FusionDtype) -> WireDtype {
 
 fn compile_admitted_replacement(target: DeviceTarget, rep: &rime_fusion::ir::Replacement) {
     let plan = plan_replacement(target, rep)
+        .unwrap_or_else(|e| panic!("plan_replacement failed for {} {:?}: {e}", rep.composite_name, rep.attrs))
         .unwrap_or_else(|| panic!("expected plan_region to admit {} {:?}", rep.composite_name, rep.attrs));
     let operands = rep
         .operands
