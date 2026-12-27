@@ -144,8 +144,9 @@ jobs:
                       "Build, test & package (linux-x86_64, packages)": "packages-x86_64",
                       "Build, test & package (linux-aarch64, packages)": "packages-aarch64",
                       "Verus SMT verification": "verus", "Miri UB checks": "miri",
-                      "Kani harnesses": "kani", "Aeneas Lean 4 proofs & audit": "lean"}[$n]),
-                    (.steps[]? | select(.conclusion == "success" and (.name | startswith("Run Miri on "))) | "miri")
+                      "Kani harnesses (rime-algebra)": "algebra-proofs",
+                      "Kani harnesses (the other crates)": "crate-proofs",
+                      "Aeneas Lean 4 proofs & audit": "lean"}[$n])
                   | select(.)'
               done
             done
@@ -155,9 +156,13 @@ jobs:
               echo "runtime"
             fi
           done | sort -u | tr '\n' ' ')
-          # The Rust checks and the wheel's have passed when each of their cells has.
-          unmet=$(LC_ALL=C comm -23 <(printf '%s\n' packages-x86_64 rust-{1..5} rust-clippy) <(tr ' ' '\n' <<< "$jobs" | LC_ALL=C sort))
-          [ -n "$unmet" ] || jobs="$jobs tests"
+          # credit NAME CELL...: what NAME checks has passed when each of its cells, in order, has.
+          credit() {
+            unmet=$(LC_ALL=C comm -23 <(printf '%s\n' "${@:2}") <(tr ' ' '\n' <<< "$jobs" | LC_ALL=C sort))
+            if [ -z "$unmet" ]; then jobs="$jobs $1"; fi
+          }
+          credit tests packages-x86_64 rust-{1..5} rust-clippy
+          credit kani algebra-proofs crate-proofs
           echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
           echo "passed already: ${jobs:-nothing}"
 
@@ -449,11 +454,10 @@ jobs:
       - name: Run trust-surface audit and Verus harnesses
         run: sh tools/verus.sh
 
-  # A branch's run has Miri in its Kani job, which pays for setting up once.
   miri:
     name: Miri UB checks
     needs: passed
-    if: ${{ !cancelled() && !inputs.packages_only && needs.passed.result != 'failure' && !contains(needs.passed.outputs.jobs, 'miri') && (!inputs.job || inputs.job == 'all' || inputs.job == 'miri') && ((github.ref == 'refs/heads/main' || inputs.upload_artifacts) || inputs.job == 'miri') }}
+    if: ${{ !cancelled() && !inputs.packages_only && needs.passed.result != 'failure' && !contains(needs.passed.outputs.jobs, 'miri') && (!inputs.job || inputs.job == 'all' || inputs.job == 'miri') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -478,14 +482,20 @@ jobs:
       - name: Run Miri on rime-ffi, rime-xla, rime-fs, and rime-pjrt's C API
         run: sh tools/miri_checks.sh
 
-  # Every crate's harnesses in one job, which sets Kani up once; a branch's run has Miri in it too.
+  # rime-algebra's harnesses take 22 of all crates' 30 minutes, and run beside the others'.
   kani:
-    name: Kani harnesses
+    name: Kani harnesses (${{ matrix.part }})
     needs: passed
     if: ${{ !cancelled() && !inputs.packages_only && needs.passed.result != 'failure' && !contains(needs.passed.outputs.jobs, 'kani') && (!inputs.job || inputs.job == 'all' || inputs.job == 'kani') }}
     concurrency:
-      group: kani-${{ needs.passed.outputs.lane || github.run_id }}
+      group: kani-${{ matrix.part }}-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {part: rime-algebra, crates: rime-algebra}
+          - {part: the other crates, crates: rime-facts rime-canon rime-schedule rime-ptx rime-fusion rime-xla rime-ffi}
     runs-on: ubuntu-latest
     # Every harness, two at a time, each at its limit below.
     timeout-minutes: 180
@@ -494,8 +504,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # Miri's marker, sysroot and toolchain are kept together with Kani's, so that none is restored without the others.
-      - name: Cache Kani, Miri and Cargo registry
+      - name: Cache Kani and Cargo registry
         uses: actions/cache@v4
         with:
           path: |
@@ -504,11 +513,9 @@ jobs:
             ~/.cache/dew/rust/cargo/bin
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
-            ~/.cache/dew/rust/.miri-*
-            ~/.cache/miri
-          key: rime-kani-miri-${{ hashFiles('tools/kani.sh', 'tools/miri.sh', 'tools/rust_toolchain.sh', 'rust/Cargo.lock') }}
+          key: rime-kani-${{ hashFiles('tools/kani.sh', 'tools/rust_toolchain.sh', 'rust/Cargo.lock') }}
           restore-keys: |
-            rime-kani-miri-
+            rime-kani-
 
       # A crate whose harnesses passed is kept by what they check: the crate's own build (tools/rust_inputs.py's
       # `crate-digest`), its features and Kani's version (tools/kani.sh). A run checks again only the crates that moved.
@@ -516,17 +523,20 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/dew/kani-passed
-          key: rime-kani-passed-${{ github.run_id }}
+          key: rime-kani-passed-${{ matrix.part }}-${{ github.run_id }}
           restore-keys: |
+            rime-kani-passed-${{ matrix.part }}-
             rime-kani-passed-
 
       - name: Run every harness of every crate that moved
         # Two at a time, for a checker can take half the runner's memory; one past ten minutes fails by name.
+        env:
+          CRATES: ${{ matrix.crates }}
         run: |
           set -euo pipefail
           passed=~/.cache/dew/kani-passed
           mkdir -p "$passed"
-          for crate in rime-facts rime-canon rime-algebra rime-schedule rime-ptx rime-fusion rime-xla rime-ffi; do
+          for crate in $CRATES; do
             features=""
             # Its store harnesses hash with BLAKE3, whose CPU detection is assembly Kani cannot read.
             [ "$crate" = rime-algebra ] && features="--features kani-pure"
@@ -546,11 +556,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/dew/kani-passed
-          key: rime-kani-passed-${{ github.run_id }}
-
-      - name: Run Miri on rime-ffi, rime-xla, rime-fs, and rime-pjrt's C API
-        if: ${{ !(github.ref == 'refs/heads/main' || inputs.upload_artifacts) && (!inputs.job || inputs.job == 'all') }}
-        run: sh tools/miri_checks.sh
+          key: rime-kani-passed-${{ matrix.part }}-${{ github.run_id }}
 
   lean:
     name: Aeneas Lean 4 proofs & audit
