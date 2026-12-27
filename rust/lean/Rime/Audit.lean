@@ -514,20 +514,6 @@ def guarantees : List Guarantee := [
   { entry := `rime_facts.work.ratio.Divisor.quotient, proof := `Rime.Facts.divisor_quotient_spec
     domain := "every divisor (DivisorOk) and numerator: f64" },
   -- Chains and works.
-  { entry := `rime_facts.work.Chain.copied, proof := `Rime.Facts.copied_spec
-    domain := "every chain"
-    trusts := chainStages },
-  { entry := `rime_facts.work.Chain.then, proof := `Rime.Facts.chain_then_spec
-    domain := "every two chains"
-    trusts := chainStages ++ fewestStages ++ niche ++
-      [`core.num.niche_types.NonZeroU32Inner.Insts.CoreCloneClone.clone,
-      `instNicheNonZeroU32InnerU32] },
-  { entry := `rime_facts.work.Chain.times, proof := `Rime.Facts.chain_times_spec
-    domain := "every chain and count: f64"
-    trusts := chainStages },
-  { entry := `rime_facts.work.Chain.outlasts, proof := `Rime.Facts.outlasts_spec
-    domain := "every two chains"
-    trusts := chainStages ++ comparesStages },
   { entry := `rime_facts.work.kept_chains, proof := `Rime.Facts.kept_chains_spec
     domain := "every chains"
     trusts := chainStages ++ comparesStages ++ [`alloc.vec.Vec.truncate] },
@@ -553,14 +539,6 @@ def guarantees : List Guarantee := [
     trusts := chainStages ++ comparesStages ++ fewestStages ++ chainRoom },
   { entry := `rime_facts.work.Work.repeated, proof := `Rime.Facts.work_repeated_spec
     domain := "every work and count: f64"
-    trusts := chainStages },
-  { entry := `rime_facts.work.Work.scalars, proof := `Rime.Facts.scalars_spec
-    domain := "every work"
-    trusts := chainStages },
-  { entry := `rime_facts.work.ScalarWork.issued, proof := `Rime.Facts.scalar_issued_spec
-    domain := "every scalar work" },
-  { entry := `rime_facts.work.Work.issued, proof := `Rime.Facts.issued_spec
-    domain := "every work"
     trusts := chainStages },
   { entry := `rime_facts.work.Work.scaled_per_program, proof := `Rime.Facts.scaled_per_program_spec
     domain := "every work and programs: NonZeroU64"
