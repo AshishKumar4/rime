@@ -117,6 +117,14 @@ pub(crate) struct Frame {
 }
 
 impl Frame {
+    pub(crate) fn transfers(&self) -> bool {
+        self.nodes.iter().any(|node| match &node.action {
+            Action::Transfer { .. } => true,
+            Action::Loop { body, .. } => body.transfers(),
+            _ => false,
+        })
+    }
+
     fn new() -> Self {
         static MADE: AtomicU64 = AtomicU64::new(0);
         Self {
@@ -295,6 +303,11 @@ impl Default for Step {
 }
 
 impl Step {
+    /// Whether a replay calls its host, including transfers nested in loops.
+    pub fn has_transfers(&self) -> bool {
+        self.frames.iter().any(Frame::transfers)
+    }
+
     pub fn new() -> Self {
         Self {
             slots: Vec::new(),

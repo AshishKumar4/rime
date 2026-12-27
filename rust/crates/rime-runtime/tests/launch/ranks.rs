@@ -116,6 +116,44 @@ fn symmetric_windows_follow_collective_offsets_across_graphs() {
 }
 
 #[test]
+fn collective_reservations_follow_all_live_graphs() {
+    let mut driver = Driver::take();
+    on_ranks(2, |mut rank| {
+        rank.gpu.share_workspace().unwrap();
+        let world = rank.world();
+        let gpu = rank.gpu.clone();
+        let mapped = || gpu.workspace_bytes().unwrap();
+        let mut bucket = |words| {
+            let mut step = Step::new();
+            let buffer = step.workspace(BufferDType::U32, &[words]).unwrap();
+            step.zero(buffer).unwrap();
+            step.collective(&world, SUM, &[(buffer, buffer)]).unwrap();
+            rank.compile(step).unwrap()
+        };
+        let small = bucket(1);
+        let page = mapped();
+        assert!(page > 0);
+        let large = bucket(page / 4 + 1);
+        assert_eq!(mapped(), 3 * page);
+        let alias = bucket(1);
+        drop(large);
+        assert_eq!(mapped(), page);
+        drop(small);
+        assert_eq!(mapped(), page);
+        drop(alias);
+        assert_eq!(mapped(), 0);
+        let large = bucket(page / 4 + 1);
+        let alias = bucket(1);
+        assert_eq!(mapped(), 2 * page);
+        drop(alias);
+        assert_eq!(mapped(), 2 * page);
+        drop(large);
+        assert_eq!(mapped(), 0);
+    });
+    assert_sound(&mut driver);
+}
+
+#[test]
 fn collectives_leave_each_rank_what_it_should_have() {
     let mut driver = Driver::take();
     // NCCL can be set to return at once and go on by itself, as it is here for some.

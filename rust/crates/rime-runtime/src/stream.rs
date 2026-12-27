@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::mem::{ManuallyDrop, take};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use cuda_core::{Context, DriverError, Event, IntoResult, RawDeviceBuffer, memset_d8_async, sys};
 
@@ -112,12 +112,69 @@ impl Stream {
             (executable.clone(), turn, graph.peers.clone()),
             |raw| {
                 raw.context().bind_to_thread()?;
-                let hosted = Hosted { host, addresses: graph.addresses() };
+                let hosted = Hosted { context: graph.context(), host, addresses: graph.addresses() };
                 // SAFETY: the submission holds the graphs and their buffers, and the context is current. CUDA wants
                 // one thread at a time on a graph, which `&mut` gives.
                 unsafe { executable.launch(raw.cu_stream(), hosted) }
             },
         )
+    }
+
+    /// Run a graph with synchronous transfers on an independent stream,
+    /// ordered after prior device work and before consumers of the result.
+    /// The caller's queue is free while the host services the transfers.
+    /// `submitted` meets the other ranks before rejoining that queue.
+    ///
+    /// # Safety
+    /// `self` is the private stream of this graph. The caller owns all
+    /// writable bindings and excludes writes to the read-only bindings
+    /// until this method returns. Rank submissions on `queue` remain
+    /// ordered as a group. No other stream may use the graph meanwhile.
+    pub unsafe fn replay_hosted<'q>(
+        &mut self,
+        queue: &'q Mutex<Self>,
+        graph: &mut Graph,
+        arguments: &[&Tensor],
+        host: Option<&dyn Host>,
+        submitted: impl FnOnce(),
+    ) -> Result<MutexGuard<'q, Self>, RuntimeError> {
+        graph.check_communicators()?;
+        let executable = graph.give(arguments)?;
+        let mut work = queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let turn = graph.network.as_ref().map(|n| n.take(work.raw.cu_stream())).transpose()?;
+        // The two event edges make the submission part of the original
+        // stream's access order. Register leases there, not on a second
+        // stream that cuda-core would see as an independent writer.
+        let leases = graph.buffers(arguments, &executable)
+            .map(|(buffer, write)| buffer.acquire(&work.raw, write, false))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.after(&work.mark()?)?;
+        drop(work);
+        let held = (leases, executable.clone(), turn, graph.peers.clone());
+        let launched = self.submit(graph.context(), [], held, |raw| {
+            raw.context().bind_to_thread()?;
+            let hosted = Hosted { context: graph.context(), host, addresses: graph.addresses() };
+            // SAFETY: this stream is exclusive and retains every graph
+            // resource, also on an error after partial submission.
+            unsafe { executable.launch(raw.cu_stream(), hosted) }
+        });
+        match launched {
+            // A peer may still need to submit work on our device.
+            Ok(()) => submitted(),
+            Err(error) if self.running.is_empty() => {
+                // No completion event was recorded. Nothing may outlive
+                // this call on the detached stream in that case.
+                self.synchronize()?;
+                return Err(error);
+            }
+            Err(_) => {}
+        }
+        // Join even on partial failure. Retire leases with the primary
+        // queue, before the caller can report the output event ready.
+        let mut work = queue.lock().unwrap_or_else(PoisonError::into_inner);
+        work.join_transfer(self, Ok(()))?;
+        work.running.append(&mut self.running);
+        launched.map(|()| work)
     }
 
     /// A mark behind everything put on the stream so far, for another thread to wait at while this stream takes

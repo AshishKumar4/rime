@@ -468,6 +468,7 @@ pub trait Host {
 /// A replay's host, and where the step's slots are for it.
 #[derive(Clone, Copy)]
 pub(crate) struct Hosted<'h> {
+    pub(crate) context: &'h Context,
     pub(crate) host: Option<&'h dyn Host>,
     pub(crate) addresses: &'h [sys::CUdeviceptr],
 }
@@ -575,16 +576,19 @@ impl Run {
                         Cancellation::check(self.cancel.as_ref())?;
                         std::slice::from_raw_parts_mut(bridge.staging.host().cast::<u8>(), bytes)
                     };
-                    if to_host {
-                        host.send(channel, on_host).map_err(failed)?;
+                    let result = if to_host {
+                        host.send(channel, on_host)
                     } else {
                         on_host.fill(0);
-                        host.receive(channel, on_host).map_err(failed)?;
-                        if let Some(address) = address {
-                            // SAFETY: the submission keeps both buffers. Stream order carries this
-                            // dependency to the consumer without a second wait on the host.
-                            unsafe { sys::cuMemcpyHtoDAsync_v2(address, on_host.as_ptr().cast(), bytes, stream) }.result()?;
-                        }
+                        host.receive(channel, on_host)
+                    };
+                    // Host code may have submitted work in a different CUDA context.
+                    hosted.context.bind_to_thread()?;
+                    result.map_err(failed)?;
+                    if !to_host && let Some(address) = address {
+                        // SAFETY: the submission keeps both buffers. Stream order carries this
+                        // dependency to the consumer without a second wait on the host.
+                        unsafe { sys::cuMemcpyHtoDAsync_v2(address, on_host.as_ptr().cast(), bytes, stream) }.result()?;
                     }
                 }
             }
@@ -775,10 +779,14 @@ impl Graph {
             .collect();
         let size = |plan: &Plan| usize::try_from(plan.bytes).map_err(|_| PlanError::TooLarge);
         let shared = gpu.shared_workspace();
+        // A transfer can synchronously enter another executable while
+        // its caller's intermediates are live. Such a graph owns its
+        // buffers independently of the ordinary serial workspace.
+        let private = frame.transfers();
         let mut bases = (0, 0);
         if plan.plan.bytes > 0 {
             let bytes = size(&plan.plan)?;
-            let workspace = match &shared {
+            let workspace = match shared.as_ref().filter(|_| !private) {
                 Some(shared) => RawDeviceBuffer::foreign(Arc::new(shared.lease(bytes)?), bytes),
                 None => gpu.uninitialized(stream, BufferDType::U8, &[plan.plan.bytes])?.storage().clone(),
             };
@@ -789,7 +797,7 @@ impl Graph {
         if plan.collective_plan.bytes > 0 {
             let bytes = size(&plan.collective_plan)?;
             let piece = match &shared {
-                Some(shared) => shared.collective(bytes)?,
+                Some(shared) => shared.collective(bytes, private)?,
                 None => Arc::new(OnePiece::new(context, bytes)?),
             };
             registered = Some(Arc::clone(&piece));
