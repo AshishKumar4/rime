@@ -2906,7 +2906,20 @@ private theorem carry_register_bytes_spec (facts : codegen.legalize.NvidiaTarget
       r.val = carryRegisterBytes facts decay (lay.dh_16_off.val - lay.dh_f32_off.val) ⦄ := by
   unfold codegen.recurrence.plan.carry_register_bytes carryRegisterBytes
   step as ⟨b, hb⟩
-  cases facts.family <;> cases decay <;> simp only [bind_ok, ↓reduceIte, reduceCtorEq, Nat.reduceMul]
+  have kind : (match facts.family with
+      | .AmpereAdaMmaSync => ok (codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync, false)
+      | .HopperWgmmaTma => ok (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma, false)
+      | .BlackwellTcgen05Tmem => ok (codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem, true)
+      | .BlackwellConsumerMmaTma => ok (codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma, false))
+      ⦃ p => p.1 = facts.family ∧ p.2 = (match facts.family with
+        | .BlackwellTcgen05Tmem => true | _ => false) ⦄ := by
+    cases facts.family <;> simp [WP.spec_ok]
+  apply WP.spec_bind kind
+  rintro ⟨fam, tmem⟩ ⟨hfam, htmem⟩
+  change fam = facts.family at hfam
+  change tmem = (match facts.family with | .BlackwellTcgen05Tmem => true | _ => false) at htmem
+  subst fam tmem
+  cases facts.family <;> cases decay <;> simp only [bind_ok, ↓reduceIte, Bool.false_eq_true, Nat.reduceMul]
   all_goals
     step as ⟨i, hi⟩
     step as ⟨j, hj⟩
