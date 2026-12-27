@@ -3,7 +3,7 @@
 //! one reflector below the diagonal, with a separate scalar tau. The
 //! two consumers apply the same rank-one update in opposite orders.
 
-use super::{Binary, Class, Compare, Element, Maker, Op, Shape, Unary, Value};
+use super::{Binary, Class, Compare, Maker, Op, Shape, Unary, Value};
 
 impl Maker<'_> {
     /// Replace the first j entries of the column by zeros, and entry j
