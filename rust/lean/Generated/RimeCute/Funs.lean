@@ -343,7 +343,7 @@ def copy.TmaTiledSpec.encode_wire
   ok (to_slice_mut_back5 s11)
 
 /-- [rime_cute::swizzle::{rime_cute::swizzle::TmaSwizzle}::from_code]:
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 270:4-281:5
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 271:4-282:5
     Visibility: public -/
 def swizzle.TmaSwizzle.from_code
   (code : Std.U32) : Result (Option swizzle.TmaSwizzle) := do
@@ -697,13 +697,6 @@ def layout.Mode.Insts.CoreCloneClone : core.clone.Clone layout.Mode := {
   clone := layout.Mode.Insts.CoreCloneClone.clone
 }
 
-/-- Trait implementation: [rime_cute::layout::{impl core::marker::Copy for rime_cute::layout::Mode}]
-    Source: 'crates/rime-cute/src/layout.rs', lines 30:23-30:27 -/
-@[reducible]
-def layout.Mode.Insts.CoreMarkerCopy : core.marker.Copy layout.Mode := {
-  cloneInst := layout.Mode.Insts.CoreCloneClone
-}
-
 /-- [rime_cute::layout::{rime_cute::layout::Mode}::new]:
     Source: 'crates/rime-cute/src/layout.rs', lines 38:4-44:5
     Visibility: public -/
@@ -734,7 +727,7 @@ def layout.FlatLayout.Insts.CoreCloneClone.clone
   ok { modes := v }
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::new]: loop body 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 67:8-67:64
+    Source: 'crates/rime-cute/src/layout.rs', lines 73:8-73:64
     Visibility: public -/
 @[rust_loop_body]
 def layout.FlatLayout.new_loop.body
@@ -754,7 +747,7 @@ def layout.FlatLayout.new_loop.body
   else ok (done i)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::new]: loop 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 67:8-67:64
+    Source: 'crates/rime-cute/src/layout.rs', lines 73:8-73:64
     Visibility: public -/
 @[rust_loop]
 def layout.FlatLayout.new_loop
@@ -764,7 +757,7 @@ def layout.FlatLayout.new_loop
     i
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::new]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 65:4-71:5
+    Source: 'crates/rime-cute/src/layout.rs', lines 71:4-77:5
     Visibility: public -/
 def layout.FlatLayout.new
   (modes : alloc.vec.Vec layout.Mode) :
@@ -785,7 +778,7 @@ def layout.FlatLayout.new
     else ok (core.result.Result.Ok { modes })
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::compact]: loop body 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 89:8-99:9 -/
+    Source: 'crates/rime-cute/src/layout.rs', lines 95:8-105:9 -/
 @[rust_loop_body]
 def layout.FlatLayout.compact_loop.body
   (shapes : Slice Std.U64) (row_major : Bool)
@@ -832,7 +825,7 @@ def layout.FlatLayout.compact_loop.body
   else ok (done (modes, error))
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::compact]: loop 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 89:8-99:9 -/
+    Source: 'crates/rime-cute/src/layout.rs', lines 95:8-105:9 -/
 @[rust_loop]
 def layout.FlatLayout.compact_loop
   (shapes : Slice Std.U64) (row_major : Bool)
@@ -846,7 +839,7 @@ def layout.FlatLayout.compact_loop
     (modes, i, stride, error)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::compact]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 83:4-101:5 -/
+    Source: 'crates/rime-cute/src/layout.rs', lines 89:4-107:5 -/
 def layout.FlatLayout.compact
   (shapes : Slice Std.U64) (row_major : Bool) :
   Result (core.result.Result layout.FlatLayout layout.LayoutError)
@@ -866,7 +859,7 @@ def layout.FlatLayout.compact
     | some why => ok (core.result.Result.Err why)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::compact_col_major]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 74:4-76:5
+    Source: 'crates/rime-cute/src/layout.rs', lines 80:4-82:5
     Visibility: public -/
 def layout.FlatLayout.compact_col_major
   (shapes : Slice Std.U64) :
@@ -875,7 +868,7 @@ def layout.FlatLayout.compact_col_major
   layout.FlatLayout.compact shapes false
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::compact_row_major]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 79:4-81:5
+    Source: 'crates/rime-cute/src/layout.rs', lines 85:4-87:5
     Visibility: public -/
 def layout.FlatLayout.compact_row_major
   (shapes : Slice Std.U64) :
@@ -884,7 +877,7 @@ def layout.FlatLayout.compact_row_major
   layout.FlatLayout.compact shapes true
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::size]: loop body 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 108:8-114:9
+    Source: 'crates/rime-cute/src/layout.rs', lines 114:8-120:9
     Visibility: public -/
 @[rust_loop_body]
 def layout.FlatLayout.size_loop.body
@@ -910,7 +903,7 @@ def layout.FlatLayout.size_loop.body
   else ok (done (size, valid))
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::size]: loop 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 108:8-114:9
+    Source: 'crates/rime-cute/src/layout.rs', lines 114:8-120:9
     Visibility: public -/
 @[rust_loop]
 def layout.FlatLayout.size_loop
@@ -923,7 +916,7 @@ def layout.FlatLayout.size_loop
     (i, size, valid)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::size]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 104:4-116:5
+    Source: 'crates/rime-cute/src/layout.rs', lines 110:4-122:5
     Visibility: public -/
 def layout.FlatLayout.size
   (self : layout.FlatLayout) :
@@ -935,7 +928,7 @@ def layout.FlatLayout.size
   else ok (core.result.Result.Err layout.LayoutError.Overflow)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::add_offset]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 118:4-123:5 -/
+    Source: 'crates/rime-cute/src/layout.rs', lines 124:4-129:5 -/
 def layout.FlatLayout.add_offset
   («at» : Std.U64) (coordinate : Std.U64) (stride : Std.U64) :
   Result (Option Std.U64)
@@ -946,7 +939,7 @@ def layout.FlatLayout.add_offset
   | some delta => ok (U64.checked_add «at» delta)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::cosize]: loop body 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 130:8-141:9
+    Source: 'crates/rime-cute/src/layout.rs', lines 136:8-147:9
     Visibility: public -/
 @[rust_loop_body]
 def layout.FlatLayout.cosize_loop.body
@@ -976,7 +969,7 @@ def layout.FlatLayout.cosize_loop.body
   else ok (done (size, valid))
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::cosize]: loop 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 130:8-141:9
+    Source: 'crates/rime-cute/src/layout.rs', lines 136:8-147:9
     Visibility: public -/
 @[rust_loop]
 def layout.FlatLayout.cosize_loop
@@ -989,7 +982,7 @@ def layout.FlatLayout.cosize_loop
     (i, size, valid)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::cosize]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 126:4-143:5
+    Source: 'crates/rime-cute/src/layout.rs', lines 132:4-149:5
     Visibility: public -/
 def layout.FlatLayout.cosize
   (self : layout.FlatLayout) :
@@ -1001,7 +994,7 @@ def layout.FlatLayout.cosize
   else ok (core.result.Result.Err layout.LayoutError.Overflow)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::offset]: loop body 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 160:8-183:9 -/
+    Source: 'crates/rime-cute/src/layout.rs', lines 167:8-191:9 -/
 @[rust_loop_body]
 def layout.FlatLayout.offset_loop.body
   (self : layout.FlatLayout) (idx : Std.U64) (coords : Option (Slice Std.U64))
@@ -1028,16 +1021,31 @@ def layout.FlatLayout.offset_loop.body
             match coords with
             | none =>
               do
-              let digit ← idx % mode.shape
-              let idx3 ← idx / mode.shape
-              ok (idx3, digit)
+              let i2 ← i + 1#usize
+              let i3 := alloc.vec.Vec.len self.modes
+              if i2 = i3
+              then ok (idx, idx)
+              else
+                let digit ← idx % mode.shape
+                let idx3 ← idx / mode.shape
+                ok (idx3, digit)
             | some values =>
               do
               let coordinate1 ← Slice.index_usize values i
               ok (idx, coordinate1)
+          let b1 := core.option.Option.is_some coords
           let (i2, o) ←
-            if coordinate >= mode.shape
-            then ok («at», some layout.LayoutError.OutOfBounds)
+            if b1
+            then
+              if coordinate >= mode.shape
+              then ok («at», some layout.LayoutError.OutOfBounds)
+              else
+                do
+                let o1 ←
+                  layout.FlatLayout.add_offset «at» coordinate mode.stride
+                match o1 with
+                | none => ok («at», some layout.LayoutError.Overflow)
+                | some next => ok (next, error)
             else
               do
               let o1 ←
@@ -1052,7 +1060,7 @@ def layout.FlatLayout.offset_loop.body
   else ok (done («at», error))
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::offset]: loop 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 160:8-183:9 -/
+    Source: 'crates/rime-cute/src/layout.rs', lines 167:8-191:9 -/
 @[rust_loop]
 def layout.FlatLayout.offset_loop
   (self : layout.FlatLayout) (idx : Std.U64) (coords : Option (Slice Std.U64))
@@ -1065,7 +1073,7 @@ def layout.FlatLayout.offset_loop
     (idx, coords, «at», i, error)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::offset]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 156:4-185:5 -/
+    Source: 'crates/rime-cute/src/layout.rs', lines 163:4-193:5 -/
 def layout.FlatLayout.offset
   (self : layout.FlatLayout) (idx : Std.U64) (coords : Option (Slice Std.U64))
   :
@@ -1078,7 +1086,7 @@ def layout.FlatLayout.offset
   | some why => ok (core.result.Result.Err why)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::crd2idx]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 146:4-148:5
+    Source: 'crates/rime-cute/src/layout.rs', lines 153:4-155:5
     Visibility: public -/
 def layout.FlatLayout.crd2idx
   (self : layout.FlatLayout) (idx : Std.U64) :
@@ -1087,7 +1095,7 @@ def layout.FlatLayout.crd2idx
   layout.FlatLayout.offset self idx none
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::eval_coords]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 151:4-154:5
+    Source: 'crates/rime-cute/src/layout.rs', lines 158:4-161:5
     Visibility: public -/
 def layout.FlatLayout.eval_coords
   (self : layout.FlatLayout) (coords : Slice Std.U64) :
@@ -1100,7 +1108,7 @@ def layout.FlatLayout.eval_coords
   else layout.FlatLayout.offset self 0#u64 (some coords)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::insert_mode]: loop body 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 302:8-305:9 -/
+    Source: 'crates/rime-cute/src/layout.rs', lines 310:8-313:9 -/
 @[rust_loop_body]
 def layout.FlatLayout.insert_mode_loop.body
   (mode : layout.Mode) (active : alloc.vec.Vec layout.Mode)
@@ -1128,7 +1136,7 @@ def layout.FlatLayout.insert_mode_loop.body
   else ok (done (active, mode, «at»))
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::insert_mode]: loop 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 302:8-305:9 -/
+    Source: 'crates/rime-cute/src/layout.rs', lines 310:8-313:9 -/
 @[rust_loop]
 def layout.FlatLayout.insert_mode_loop
   (active : alloc.vec.Vec layout.Mode) (mode : layout.Mode)
@@ -1141,7 +1149,7 @@ def layout.FlatLayout.insert_mode_loop
     (active, «at»)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::insert_mode]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 299:4-307:5 -/
+    Source: 'crates/rime-cute/src/layout.rs', lines 307:4-315:5 -/
 def layout.FlatLayout.insert_mode
   (active : alloc.vec.Vec layout.Mode) (mode : layout.Mode) :
   Result (alloc.vec.Vec layout.Mode)
@@ -1156,7 +1164,7 @@ def layout.FlatLayout.insert_mode
   ok (index_mut_back mode1)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::ordered_modes]: loop body 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 291:8-295:9 -/
+    Source: 'crates/rime-cute/src/layout.rs', lines 299:8-303:9 -/
 @[rust_loop_body]
 def layout.FlatLayout.ordered_modes_loop.body
   (v : alloc.vec.Vec layout.Mode) (active : alloc.vec.Vec layout.Mode)
@@ -1182,7 +1190,7 @@ def layout.FlatLayout.ordered_modes_loop.body
   else ok (done (active, i))
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::ordered_modes]: loop 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 291:8-295:9 -/
+    Source: 'crates/rime-cute/src/layout.rs', lines 299:8-303:9 -/
 @[rust_loop]
 def layout.FlatLayout.ordered_modes_loop
   (v : alloc.vec.Vec layout.Mode) (active : alloc.vec.Vec layout.Mode)
@@ -1195,7 +1203,7 @@ def layout.FlatLayout.ordered_modes_loop
     (active, i)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::ordered_modes]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 288:4-297:5 -/
+    Source: 'crates/rime-cute/src/layout.rs', lines 296:4-305:5 -/
 def layout.FlatLayout.ordered_modes
   (self : layout.FlatLayout) :
   Result (core.result.Result (alloc.vec.Vec layout.Mode) layout.LayoutError)
@@ -1210,7 +1218,7 @@ def layout.FlatLayout.ordered_modes
   else ok (core.result.Result.Err layout.LayoutError.ZeroExtent)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::contiguous_stride]: loop body 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 320:8-326:9
+    Source: 'crates/rime-cute/src/layout.rs', lines 328:8-334:9
     Visibility: public -/
 @[rust_loop_body]
 def layout.FlatLayout.contiguous_stride_loop.body
@@ -1240,7 +1248,7 @@ def layout.FlatLayout.contiguous_stride_loop.body
   else ok (done (k, overflow))
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::contiguous_stride]: loop 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 320:8-326:9
+    Source: 'crates/rime-cute/src/layout.rs', lines 328:8-334:9
     Visibility: public -/
 @[rust_loop]
 def layout.FlatLayout.contiguous_stride_loop
@@ -1255,7 +1263,7 @@ def layout.FlatLayout.contiguous_stride_loop
     (expected, k, overflow)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::contiguous_stride]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 312:4-329:5
+    Source: 'crates/rime-cute/src/layout.rs', lines 320:4-337:5
     Visibility: public -/
 def layout.FlatLayout.contiguous_stride
   (self : layout.FlatLayout) :
@@ -1289,7 +1297,7 @@ def layout.FlatLayout.contiguous_stride
       (Option Std.U64) (core.convert.FromSame layout.LayoutError) residual
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::is_contiguous]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 332:4-334:5
+    Source: 'crates/rime-cute/src/layout.rs', lines 340:4-342:5
     Visibility: public -/
 def layout.FlatLayout.is_contiguous
   (self : layout.FlatLayout) :
@@ -1307,13 +1315,13 @@ def layout.FlatLayout.is_contiguous
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       Bool (core.convert.FromSame layout.LayoutError) residual
 
-/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::coalesce]: loop body 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 342:8-358:9
-    Visibility: public -/
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::coalesced]: loop body 0:
+    Source: 'crates/rime-cute/src/layout.rs', lines 356:8-372:9 -/
 @[rust_loop_body]
-def layout.FlatLayout.coalesce_loop.body
-  (v : alloc.vec.Vec layout.Mode) (out : alloc.vec.Vec layout.Mode)
-  (i : Std.Usize) (error : Option layout.LayoutError) :
+def layout.FlatLayout.coalesced_loop.body
+  (v : alloc.vec.Vec layout.Mode) («open» : Bool)
+  (out : alloc.vec.Vec layout.Mode) (i : Std.Usize)
+  (error : Option layout.LayoutError) :
   Result (ControlFlow ((alloc.vec.Vec layout.Mode) × Std.Usize × (Option
     layout.LayoutError)) ((alloc.vec.Vec layout.Mode) × (Option
     layout.LayoutError)))
@@ -1368,37 +1376,79 @@ def layout.FlatLayout.coalesce_loop.body
             else do
                  let out2 ← alloc.vec.Vec.push out m
                  ok (out2, error)
-          else ok (out, error)
+          else
+            if «open»
+            then
+              do
+              let i2 ← i + 1#usize
+              let i3 := alloc.vec.Vec.len v
+              if i2 = i3
+              then
+                let «end» := alloc.vec.Vec.len out
+                if «end» > 0#usize
+                then
+                  let i4 ← «end» - 1#usize
+                  let m1 ←
+                    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+                      layout.Mode) out i4
+                  let m2 ←
+                    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+                      layout.Mode) out i4
+                  let o ← lift (U64.checked_mul m1.shape m2.stride)
+                  let b1 ←
+                    core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                      core.cmp.PartialEqU64 o (some m.stride)
+                  if b1
+                  then
+                    let m3 ←
+                      alloc.vec.Vec.index
+                        (core.slice.index.SliceIndexUsizeSlice layout.Mode) out
+                        i4
+                    let o1 ← lift (U64.checked_mul m3.shape m.shape)
+                    match o1 with
+                    | none => ok (out, some layout.LayoutError.Overflow)
+                    | some size =>
+                      let (m4, index_mut_back) ←
+                        alloc.vec.Vec.index_mut
+                          (core.slice.index.SliceIndexUsizeSlice layout.Mode)
+                          out i4
+                      let out2 := index_mut_back { m4 with shape := size }
+                      ok (out2, error)
+                  else let out2 ← alloc.vec.Vec.push out m
+                       ok (out2, error)
+                else let out2 ← alloc.vec.Vec.push out m
+                     ok (out2, error)
+              else ok (out, error)
+            else ok (out, error)
       let i2 ← i + 1#usize
       ok (cont (out1, i2, error1))
     else ok (done (out, error))
   else ok (done (out, error))
 
-/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::coalesce]: loop 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 342:8-358:9
-    Visibility: public -/
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::coalesced]: loop 0:
+    Source: 'crates/rime-cute/src/layout.rs', lines 356:8-372:9 -/
 @[rust_loop]
-def layout.FlatLayout.coalesce_loop
-  (v : alloc.vec.Vec layout.Mode) (out : alloc.vec.Vec layout.Mode)
-  (i : Std.Usize) (error : Option layout.LayoutError) :
+def layout.FlatLayout.coalesced_loop
+  (v : alloc.vec.Vec layout.Mode) («open» : Bool)
+  (out : alloc.vec.Vec layout.Mode) (i : Std.Usize)
+  (error : Option layout.LayoutError) :
   Result ((alloc.vec.Vec layout.Mode) × (Option layout.LayoutError))
   := do
   loop
-    (fun (out1, i1, error1) => layout.FlatLayout.coalesce_loop.body v out1 i1
-      error1)
+    (fun (out1, i1, error1) => layout.FlatLayout.coalesced_loop.body v «open»
+      out1 i1 error1)
     (out, i, error)
 
-/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::coalesce]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 338:4-364:5
-    Visibility: public -/
-def layout.FlatLayout.coalesce
-  (self : layout.FlatLayout) :
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::coalesced]:
+    Source: 'crates/rime-cute/src/layout.rs', lines 352:4-378:5 -/
+def layout.FlatLayout.coalesced
+  (self : layout.FlatLayout) («open» : Bool) :
   Result (core.result.Result layout.FlatLayout layout.LayoutError)
   := do
   let i := alloc.vec.Vec.len self.modes
   let out := alloc.vec.Vec.with_capacity layout.Mode i
   let (out1, error) ←
-    layout.FlatLayout.coalesce_loop self.modes out 0#usize none
+    layout.FlatLayout.coalesced_loop self.modes «open» out 0#usize none
   match error with
   | none =>
     let b ← alloc.vec.Vec.is_empty out1
@@ -1411,8 +1461,17 @@ def layout.FlatLayout.coalesce
     else ok (core.result.Result.Ok { modes := out1 })
   | some why => ok (core.result.Result.Err why)
 
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::coalesce]:
+    Source: 'crates/rime-cute/src/layout.rs', lines 346:4-348:5
+    Visibility: public -/
+def layout.FlatLayout.coalesce
+  (self : layout.FlatLayout) :
+  Result (core.result.Result layout.FlatLayout layout.LayoutError)
+  := do
+  layout.FlatLayout.coalesced self false
+
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::complement]: loop body 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 378:8-393:9
+    Source: 'crates/rime-cute/src/layout.rs', lines 392:8-407:9
     Visibility: public -/
 @[rust_loop_body]
 def layout.FlatLayout.complement_loop.body
@@ -1462,7 +1521,7 @@ def layout.FlatLayout.complement_loop.body
   else ok (done (comp, current_stride, error))
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::complement]: loop 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 378:8-393:9
+    Source: 'crates/rime-cute/src/layout.rs', lines 392:8-407:9
     Visibility: public -/
 @[rust_loop]
 def layout.FlatLayout.complement_loop
@@ -1479,7 +1538,7 @@ def layout.FlatLayout.complement_loop
     (comp, current_stride, k, error)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::complement]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 369:4-408:5
+    Source: 'crates/rime-cute/src/layout.rs', lines 383:4-422:5
     Visibility: public -/
 def layout.FlatLayout.complement
   (self : layout.FlatLayout) (cotarget : Std.U64) :
@@ -1523,177 +1582,278 @@ def layout.FlatLayout.complement
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
         layout.FlatLayout (core.convert.FromSame layout.LayoutError) residual
 
-/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::compose_mode]: loop body 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 426:8-453:9 -/
-@[rust_loop_body]
-def layout.FlatLayout.compose_mode_loop.body
-  (self : layout.FlatLayout) (out : alloc.vec.Vec layout.Mode)
-  (rem_shape : Std.U64) (rem_stride : Std.U64) (i : Std.Usize)
-  (error : Option layout.LayoutError) :
-  Result (ControlFlow ((alloc.vec.Vec layout.Mode) × Std.U64 × Std.U64 ×
-    Std.Usize × (Option layout.LayoutError)) ((alloc.vec.Vec layout.Mode) ×
-    (alloc.vec.Vec layout.Mode) × Std.U64 × Std.U64 × (Option
-    layout.LayoutError)))
-  := do
-  let i1 := alloc.vec.Vec.len self.modes
-  if i < i1
-  then
-    if rem_shape > 1#u64
-    then
-      let b := core.option.Option.is_none error
-      if b
-      then
-        let a ←
-          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-            layout.Mode) self.modes i
-        let (out1, rem_shape1, rem_stride1, error1) ←
-          if rem_stride >= a.shape
-          then
-            do
-            let b1 ← core.num.U64.is_multiple_of rem_stride a.shape
-            let (i2, o) ←
-              if b1
-              then
-                do
-                let rem_stride2 ← rem_stride / a.shape
-                ok (rem_stride2, error)
-              else ok (rem_stride, some layout.LayoutError.IndivisibleCompose)
-            ok (out, rem_shape, i2, o)
-          else
-            do
-            let b1 ← core.num.U64.is_multiple_of a.shape rem_stride
-            if b1
-            then
-              let available ← a.shape / rem_stride
-              let shape ←
-                if rem_shape < available
-                then ok rem_shape
-                else ok available
-              let b2 ← core.num.U64.is_multiple_of rem_shape shape
-              if b2
-              then
-                let o ← lift (U64.checked_mul a.stride rem_stride)
-                match o with
-                | none =>
-                  ok (out, rem_shape, rem_stride, some
-                    layout.LayoutError.Overflow)
-                | some stride =>
-                  let out2 ←
-                    alloc.vec.Vec.push out ({ shape, stride } : layout.Mode)
-                  let rem_shape2 ← rem_shape / shape
-                  ok (out2, rem_shape2, 1#u64, error)
-              else
-                ok (out, rem_shape, rem_stride, some
-                  layout.LayoutError.IndivisibleCompose)
-            else
-              ok (out, rem_shape, rem_stride, some
-                layout.LayoutError.IndivisibleCompose)
-        let i2 ← i + 1#usize
-        ok (cont (out1, rem_shape1, rem_stride1, i2, error1))
-      else ok (done (self.modes, out, rem_shape, rem_stride, error))
-    else ok (done (self.modes, out, rem_shape, rem_stride, error))
-  else ok (done (self.modes, out, rem_shape, rem_stride, error))
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::digits]:
+    Source: 'crates/rime-cute/src/layout.rs', lines 424:4-426:5 -/
+def layout.FlatLayout.digits
+  (self : layout.FlatLayout) : Result layout.Digits := do
+  let i := alloc.vec.Vec.len self.modes
+  let v ← alloc.vec.from_elem_global core.clone.CloneU64 0#u64 i
+  ok { used := v, carry := false }
 
-/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::compose_mode]: loop 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 426:8-453:9 -/
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::first_run]: loop body 0:
+    Source: 'crates/rime-cute/src/layout.rs', lines 436:8-445:9 -/
+@[rust_loop_body]
+def layout.FlatLayout.first_run_loop0.body
+  (self : layout.FlatLayout) (shape : Std.U64) (step : Std.U64) (i : Std.Usize)
+  :
+  Result (ControlFlow (Std.U64 × Std.U64 × Std.Usize) ((alloc.vec.Vec
+    layout.Mode) × Std.U64))
+  := do
+  let i1 ← i + 1#usize
+  let i2 := alloc.vec.Vec.len self.modes
+  if i1 < i2
+  then
+    if step != 0#u64
+    then
+      let m ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice layout.Mode)
+          self.modes i
+      let digit ← step % m.shape
+      let step1 ← step / m.shape
+      let shape1 ←
+        if digit != 0#u64
+        then
+          do
+          let run ← core.num.U64.div_ceil m.shape digit
+          if run < shape
+          then ok run
+          else ok shape
+        else ok shape
+      ok (cont (shape1, step1, i1))
+    else ok (done (self.modes, shape))
+  else ok (done (self.modes, shape))
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::first_run]: loop 0:
+    Source: 'crates/rime-cute/src/layout.rs', lines 436:8-445:9 -/
 @[rust_loop]
-def layout.FlatLayout.compose_mode_loop
-  (self : layout.FlatLayout) (out : alloc.vec.Vec layout.Mode)
-  (rem_shape : Std.U64) (rem_stride : Std.U64) (i : Std.Usize)
-  (error : Option layout.LayoutError) :
-  Result ((alloc.vec.Vec layout.Mode) × (alloc.vec.Vec layout.Mode) × Std.U64
-    × Std.U64 × (Option layout.LayoutError))
+def layout.FlatLayout.first_run_loop0
+  (self : layout.FlatLayout) (shape : Std.U64) (step : Std.U64) (i : Std.Usize)
+  :
+  Result ((alloc.vec.Vec layout.Mode) × Std.U64)
   := do
   loop
-    (fun (out1, rem_shape1, rem_stride1, i1, error1) =>
-      layout.FlatLayout.compose_mode_loop.body self out1 rem_shape1 rem_stride1
-      i1 error1)
-    (out, rem_shape, rem_stride, i, error)
+    (fun (shape1, step1, i1) => layout.FlatLayout.first_run_loop0.body self
+      shape1 step1 i1)
+    (shape, step, i)
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::first_run]: loop body 1:
+    Source: 'crates/rime-cute/src/layout.rs', lines 451:8-460:9 -/
+@[rust_loop_body]
+def layout.FlatLayout.first_run_loop1.body
+  (v : alloc.vec.Vec layout.Mode) (i : Std.U64) (i1 : Std.U64)
+  (stride : Std.U64) (shape : Std.U64) (overflow : Bool) (linear : Bool) :
+  Result (ControlFlow (Std.U64 × Bool × Bool) (Std.U64 × Bool))
+  := do
+  if shape < i
+  then
+    if linear
+    then
+      if overflow
+      then ok (done (shape, overflow))
+      else
+        let o ← lift (U64.checked_mul shape i1)
+        let o1 ← lift (U64.checked_mul shape stride)
+        match o with
+        | none => ok (cont (shape, true, linear))
+        | some «at» =>
+          match o1 with
+          | none => ok (cont (shape, true, linear))
+          | some expected =>
+            let r ← layout.FlatLayout.crd2idx { modes := v } «at»
+            match r with
+            | core.result.Result.Ok actual =>
+              if expected = actual
+              then
+                let shape1 ← shape + 1#u64
+                ok (cont (shape1, overflow, linear))
+              else ok (cont (shape, overflow, false))
+            | core.result.Result.Err _ => ok (cont (shape, true, linear))
+    else ok (done (shape, overflow))
+  else ok (done (shape, overflow))
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::first_run]: loop 1:
+    Source: 'crates/rime-cute/src/layout.rs', lines 451:8-460:9 -/
+@[rust_loop]
+def layout.FlatLayout.first_run_loop1
+  (v : alloc.vec.Vec layout.Mode) (i : Std.U64) (i1 : Std.U64)
+  (stride : Std.U64) (shape : Std.U64) (overflow : Bool) (linear : Bool) :
+  Result (Std.U64 × Bool)
+  := do
+  loop
+    (fun (shape1, overflow1, linear1) => layout.FlatLayout.first_run_loop1.body
+      v i i1 stride shape1 overflow1 linear1)
+    (shape, overflow, linear)
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::first_run]:
+    Source: 'crates/rime-cute/src/layout.rs', lines 431:4-464:5 -/
+def layout.FlatLayout.first_run
+  (self : layout.FlatLayout) (mode : layout.Mode) :
+  Result (core.result.Result layout.Mode layout.LayoutError)
+  := do
+  let r ← layout.FlatLayout.crd2idx self mode.stride
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let (v, shape) ←
+      layout.FlatLayout.first_run_loop0 self mode.shape mode.stride 0#usize
+    let (shape1, overflow) ←
+      layout.FlatLayout.first_run_loop1 v mode.shape mode.stride val shape
+        false true
+    if overflow
+    then ok (core.result.Result.Err layout.LayoutError.Overflow)
+    else
+      let b ← core.num.U64.is_multiple_of mode.shape shape1
+      if b
+      then ok (core.result.Result.Ok { shape := shape1, stride := val })
+      else ok (core.result.Result.Err layout.LayoutError.IndivisibleCompose)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      layout.Mode (core.convert.FromSame layout.LayoutError) residual
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::occupy]: loop body 0:
+    Source: 'crates/rime-cute/src/layout.rs', lines 472:8-481:9 -/
+@[rust_loop_body]
+def layout.FlatLayout.occupy_loop.body
+  (self : layout.FlatLayout) (i : Std.U64) (digits : layout.Digits)
+  (step : Std.U64) (i1 : Std.Usize) :
+  Result (ControlFlow (layout.Digits × Std.U64 × Std.Usize) layout.Digits)
+  := do
+  let i2 ← i1 + 1#usize
+  let i3 := alloc.vec.Vec.len self.modes
+  if i2 < i3
+  then
+    if step != 0#u64
+    then
+      if digits.carry
+      then ok (done digits)
+      else
+        let m ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            layout.Mode) self.modes i1
+        let digit ← step % m.shape
+        let step1 ← step / m.shape
+        let i4 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64)
+            digits.used i1
+        let i5 ← i - 1#u64
+        let o ← layout.FlatLayout.add_offset i4 i5 digit
+        let (v, b) ←
+          match o with
+          | none => ok (digits.used, true)
+          | some «end» =>
+            if «end» < m.shape
+            then
+              do
+              let (_, index_mut_back) ←
+                alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+                  Std.U64) digits.used i1
+              let v1 := index_mut_back «end»
+              ok (v1, digits.carry)
+            else ok (digits.used, true)
+        ok (cont ({ used := v, carry := b }, step1, i2))
+    else ok (done digits)
+  else ok (done digits)
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::occupy]: loop 0:
+    Source: 'crates/rime-cute/src/layout.rs', lines 472:8-481:9 -/
+@[rust_loop]
+def layout.FlatLayout.occupy_loop
+  (self : layout.FlatLayout) (i : Std.U64) (digits : layout.Digits)
+  (step : Std.U64) (i1 : Std.Usize) :
+  Result layout.Digits
+  := do
+  loop
+    (fun (digits1, step1, i2) => layout.FlatLayout.occupy_loop.body self i
+      digits1 step1 i2)
+    (digits, step, i1)
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::occupy]:
+    Source: 'crates/rime-cute/src/layout.rs', lines 469:4-482:5 -/
+@[reducible]
+def layout.FlatLayout.occupy
+  (self : layout.FlatLayout) (mode : layout.Mode) (digits : layout.Digits) :
+  Result layout.Digits
+  := do
+  layout.FlatLayout.occupy_loop self mode.shape digits mode.stride 0#usize
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::compose_mode]: loop body 0:
+    Source: 'crates/rime-cute/src/layout.rs', lines 487:8-502:9 -/
+@[rust_loop_body]
+def layout.FlatLayout.compose_mode_loop.body
+  (self : layout.FlatLayout) (i : Std.U64) (i1 : Std.U64)
+  (digits : layout.Digits) (out : alloc.vec.Vec layout.Mode)
+  (error : Option layout.LayoutError) :
+  Result (ControlFlow (Std.U64 × Std.U64 × layout.Digits × (alloc.vec.Vec
+    layout.Mode) × (Option layout.LayoutError)) (layout.Digits ×
+    (alloc.vec.Vec layout.Mode) × (Option layout.LayoutError)))
+  := do
+  if i > 1#u64
+  then
+    let b := core.option.Option.is_none error
+    if b
+    then
+      let r ← layout.FlatLayout.first_run self { shape := i, stride := i1 }
+      match r with
+      | core.result.Result.Ok run =>
+        let digits1 ←
+          layout.FlatLayout.occupy self { run with stride := i1 } digits
+        let out1 ← alloc.vec.Vec.push out run
+        let i2 ← i / run.shape
+        if i2 > 1#u64
+        then
+          let o ← lift (U64.checked_mul i1 run.shape)
+          match o with
+          | none =>
+            ok (cont (i2, i1, digits1, out1, some layout.LayoutError.Overflow))
+          | some stride => ok (cont (i2, stride, digits1, out1, error))
+        else ok (cont (i2, i1, digits1, out1, error))
+      | core.result.Result.Err why => ok (cont (i, i1, digits, out, some why))
+    else ok (done (digits, out, error))
+  else ok (done (digits, out, error))
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::compose_mode]: loop 0:
+    Source: 'crates/rime-cute/src/layout.rs', lines 487:8-502:9 -/
+@[rust_loop]
+def layout.FlatLayout.compose_mode_loop
+  (self : layout.FlatLayout) (i : Std.U64) (i1 : Std.U64)
+  (digits : layout.Digits) (out : alloc.vec.Vec layout.Mode)
+  (error : Option layout.LayoutError) :
+  Result (layout.Digits × (alloc.vec.Vec layout.Mode) × (Option
+    layout.LayoutError))
+  := do
+  loop
+    (fun (i2, i3, digits1, out1, error1) =>
+      layout.FlatLayout.compose_mode_loop.body self i2 i3 digits1 out1 error1)
+    (i, i1, digits, out, error)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::compose_mode]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 411:4-475:5 -/
+    Source: 'crates/rime-cute/src/layout.rs', lines 484:4-504:5 -/
 def layout.FlatLayout.compose_mode
-  (self : layout.FlatLayout) (b_shape : Std.U64) (b_stride : Std.U64) :
-  Result (core.result.Result (alloc.vec.Vec layout.Mode) layout.LayoutError)
+  (self : layout.FlatLayout) (mode : layout.Mode) (digits : layout.Digits)
+  (out : alloc.vec.Vec layout.Mode) :
+  Result ((core.result.Result Unit layout.LayoutError) × layout.Digits ×
+    (alloc.vec.Vec layout.Mode))
   := do
-  if b_shape = 0#u64
-  then ok (core.result.Result.Err layout.LayoutError.ZeroExtent)
+  if mode.shape = 0#u64
+  then ok (core.result.Result.Err layout.LayoutError.ZeroExtent, digits, out)
   else
-    if b_shape = 1#u64
-    then
-      let y ←
-        lift (Std.Array.to_slice
-          (Array.make 1#usize [ { shape := b_shape, stride := 0#u64 } ] : Array
-          layout.Mode 1#usize))
-      let ret := alloc.slice.Slice.into_vec y
-      ok (core.result.Result.Ok ret)
-    else
-      if b_stride = 0#u64
-      then
-        let y ←
-          lift (Std.Array.to_slice
-            (Array.make 1#usize [ { shape := b_shape, stride := 0#u64 } ] :
-            Array layout.Mode 1#usize))
-        let ret := alloc.slice.Slice.into_vec y
-        ok (core.result.Result.Ok ret)
-      else
-        let (v, out, rem_shape, rem_stride, error) ←
-          layout.FlatLayout.compose_mode_loop self (alloc.vec.Vec.new
-            layout.Mode) b_shape b_stride 0#usize none
-        match error with
-        | none =>
-          if rem_shape > 1#u64
-          then
-            let s := alloc.vec.Vec.deref v
-            let o ← core.slice.Slice.last s
-            let o1 ←
-              core.option.OptionShared0T.copied
-                layout.Mode.Insts.CoreMarkerCopy o
-            let last ←
-              lift (core.option.Option.unwrap_or o1
-                ({ shape := 1#u64, stride := 0#u64 } : layout.Mode))
-            let o2 ← lift (U64.checked_mul last.stride rem_stride)
-            let r ← core.option.Option.ok_or o2 layout.LayoutError.Overflow
-            let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-            match cf with
-            | core.ops.control_flow.ControlFlow.Continue val =>
-              let out1 ←
-                alloc.vec.Vec.push out ({ shape := rem_shape, stride := val } :
-                  layout.Mode)
-              let b ← alloc.vec.Vec.is_empty out1
-              if b
-              then
-                let out2 ←
-                  alloc.vec.Vec.push out1 ({ shape := 1#u64, stride := 0#u64 }
-                    : layout.Mode)
-                ok (core.result.Result.Ok out2)
-              else ok (core.result.Result.Ok out1)
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                (alloc.vec.Vec layout.Mode) (core.convert.FromSame
-                layout.LayoutError) residual
-          else
-            let b ← alloc.vec.Vec.is_empty out
-            if b
-            then
-              let out1 ←
-                alloc.vec.Vec.push out ({ shape := 1#u64, stride := 0#u64 } :
-                  layout.Mode)
-              ok (core.result.Result.Ok out1)
-            else ok (core.result.Result.Ok out)
-        | some why => ok (core.result.Result.Err why)
+    let (digits1, out1, error) ←
+      layout.FlatLayout.compose_mode_loop self mode.shape mode.stride digits
+        out none
+    match error with
+    | none => ok (core.result.Result.Ok (), digits1, out1)
+    | some why => ok (core.result.Result.Err why, digits1, out1)
 
-/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::compose]: loop body 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 483:8-490:9
-    Visibility: public -/
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::compose_axes]: loop body 0:
+    Source: 'crates/rime-cute/src/layout.rs', lines 510:8-513:9 -/
 @[rust_loop_body]
-def layout.FlatLayout.compose_loop.body
-  (rhs : layout.FlatLayout) (coal_a : layout.FlatLayout)
+def layout.FlatLayout.compose_axes_loop.body
+  (self : layout.FlatLayout) (rhs : layout.FlatLayout) (digits : layout.Digits)
   (out : alloc.vec.Vec layout.Mode) (i : Std.Usize)
   (error : Option layout.LayoutError) :
-  Result (ControlFlow ((alloc.vec.Vec layout.Mode) × Std.Usize × (Option
-    layout.LayoutError)) ((alloc.vec.Vec layout.Mode) × (Option
-    layout.LayoutError)))
+  Result (ControlFlow (layout.Digits × (alloc.vec.Vec layout.Mode) ×
+    Std.Usize × (Option layout.LayoutError)) (layout.Digits × (alloc.vec.Vec
+    layout.Mode) × (Option layout.LayoutError)))
   := do
   let i1 := alloc.vec.Vec.len rhs.modes
   if i < i1
@@ -1704,91 +1864,216 @@ def layout.FlatLayout.compose_loop.body
       let m ←
         alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice layout.Mode)
           rhs.modes i
-      let r ← layout.FlatLayout.compose_mode coal_a m.shape m.stride
-      let (out1, error1) ←
+      let (r, digits1, out1) ←
+        layout.FlatLayout.compose_mode self m digits out
+      let error1 ←
         match r with
-        | core.result.Result.Ok piece =>
-          do
-          let s := alloc.vec.Vec.deref piece
-          let out2 ←
-            alloc.vec.Vec.extend_from_slice layout.Mode.Insts.CoreCloneClone
-              out s
-          ok (out2, error)
-        | core.result.Result.Err why => ok (out, some why)
+        | core.result.Result.Ok _ => ok error
+        | core.result.Result.Err why => ok (some why)
       let i2 ← i + 1#usize
-      ok (cont (out1, i2, error1))
-    else ok (done (out, error))
-  else ok (done (out, error))
+      ok (cont (digits1, out1, i2, error1))
+    else ok (done (digits, out, error))
+  else ok (done (digits, out, error))
 
-/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::compose]: loop 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 483:8-490:9
-    Visibility: public -/
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::compose_axes]: loop 0:
+    Source: 'crates/rime-cute/src/layout.rs', lines 510:8-513:9 -/
 @[rust_loop]
-def layout.FlatLayout.compose_loop
-  (rhs : layout.FlatLayout) (coal_a : layout.FlatLayout)
+def layout.FlatLayout.compose_axes_loop
+  (self : layout.FlatLayout) (rhs : layout.FlatLayout) (digits : layout.Digits)
   (out : alloc.vec.Vec layout.Mode) (i : Std.Usize)
   (error : Option layout.LayoutError) :
-  Result ((alloc.vec.Vec layout.Mode) × (Option layout.LayoutError))
+  Result (layout.Digits × (alloc.vec.Vec layout.Mode) × (Option
+    layout.LayoutError))
   := do
   loop
-    (fun (out1, i1, error1) => layout.FlatLayout.compose_loop.body rhs coal_a
-      out1 i1 error1)
-    (out, i, error)
+    (fun (digits1, out1, i1, error1) =>
+      layout.FlatLayout.compose_axes_loop.body self rhs digits1 out1 i1 error1)
+    (digits, out, i, error)
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::compose_axes]:
+    Source: 'crates/rime-cute/src/layout.rs', lines 506:4-516:5 -/
+def layout.FlatLayout.compose_axes
+  (self : layout.FlatLayout) (rhs : layout.FlatLayout) (digits : layout.Digits)
+  :
+  Result ((core.result.Result layout.FlatLayout layout.LayoutError) ×
+    layout.Digits)
+  := do
+  let (digits1, out, error) ←
+    layout.FlatLayout.compose_axes_loop self rhs digits (alloc.vec.Vec.new
+      layout.Mode) 0#usize none
+  match error with
+  | none =>
+    let r ← layout.FlatLayout.coalesce { modes := out }
+    ok (r, digits1)
+  | some why => ok (core.result.Result.Err why, digits1)
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::matches_composition]: loop body 0:
+    Source: 'crates/rime-cute/src/layout.rs', lines 522:8-533:9 -/
+@[rust_loop_body]
+def layout.FlatLayout.matches_composition_loop.body
+  (self : layout.FlatLayout) (rhs : layout.FlatLayout)
+  (candidate : layout.FlatLayout) (count : Std.U64) (i : Std.U64)
+  (error : Option layout.LayoutError) :
+  Result (ControlFlow (Std.U64 × (Option layout.LayoutError)) (Option
+    layout.LayoutError))
+  := do
+  if i < count
+  then
+    let b := core.option.Option.is_none error
+    if b
+    then
+      let r ← layout.FlatLayout.crd2idx rhs i
+      let error1 ←
+        match r with
+        | core.result.Result.Ok «at» =>
+          do
+          let r1 ← layout.FlatLayout.crd2idx self «at»
+          let r2 ← layout.FlatLayout.crd2idx candidate i
+          match r1 with
+          | core.result.Result.Ok actual =>
+            match r2 with
+            | core.result.Result.Ok result =>
+              if actual != result
+              then ok (some layout.LayoutError.IndivisibleCompose)
+              else ok error
+            | core.result.Result.Err why => ok (some why)
+          | core.result.Result.Err why => ok (some why)
+        | core.result.Result.Err why => ok (some why)
+      let i1 ← i + 1#u64
+      ok (cont (i1, error1))
+    else ok (done error)
+  else ok (done error)
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::matches_composition]: loop 0:
+    Source: 'crates/rime-cute/src/layout.rs', lines 522:8-533:9 -/
+@[rust_loop]
+def layout.FlatLayout.matches_composition_loop
+  (self : layout.FlatLayout) (rhs : layout.FlatLayout)
+  (candidate : layout.FlatLayout) (count : Std.U64) (i : Std.U64)
+  (error : Option layout.LayoutError) :
+  Result (Option layout.LayoutError)
+  := do
+  loop
+    (fun (i1, error1) => layout.FlatLayout.matches_composition_loop.body self
+      rhs candidate count i1 error1)
+    (i, error)
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::matches_composition]:
+    Source: 'crates/rime-cute/src/layout.rs', lines 518:4-535:5 -/
+def layout.FlatLayout.matches_composition
+  (self : layout.FlatLayout) (rhs : layout.FlatLayout)
+  (candidate : layout.FlatLayout) :
+  Result (core.result.Result Unit layout.LayoutError)
+  := do
+  let r ← layout.FlatLayout.size rhs
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let error ←
+      layout.FlatLayout.matches_composition_loop self rhs candidate val 0#u64
+        none
+    match error with
+    | none => ok (core.result.Result.Ok ())
+    | some why => ok (core.result.Result.Err why)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      Unit (core.convert.FromSame layout.LayoutError) residual
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::compose]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 478:4-493:5
+    Source: 'crates/rime-cute/src/layout.rs', lines 538:4-544:5
     Visibility: public -/
 def layout.FlatLayout.compose
   (self : layout.FlatLayout) (rhs : layout.FlatLayout) :
   Result (core.result.Result layout.FlatLayout layout.LayoutError)
   := do
-  let r ← layout.FlatLayout.coalesce self
+  let r ← layout.FlatLayout.coalesced self true
   let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
-    let (out, error) ←
-      layout.FlatLayout.compose_loop rhs val (alloc.vec.Vec.new layout.Mode)
-        0#usize none
-    match error with
-    | none =>
-      let r1 ← layout.FlatLayout.new out
-      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val1 =>
-        layout.FlatLayout.coalesce val1
-      | core.ops.control_flow.ControlFlow.Break residual =>
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-          layout.FlatLayout (core.convert.FromSame layout.LayoutError) residual
-    | some why => ok (core.result.Result.Err why)
+    let digits ← layout.FlatLayout.digits val
+    let (r1, digits1) ← layout.FlatLayout.compose_axes val rhs digits
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      if digits1.carry
+      then
+        let r2 ← layout.FlatLayout.matches_composition val rhs val1
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue _ =>
+          ok (core.result.Result.Ok val1)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            layout.FlatLayout (core.convert.FromSame layout.LayoutError)
+            residual
+      else ok (core.result.Result.Ok val1)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        layout.FlatLayout (core.convert.FromSame layout.LayoutError) residual
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       layout.FlatLayout (core.convert.FromSame layout.LayoutError) residual
 
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::beside]:
+    Source: 'crates/rime-cute/src/layout.rs', lines 546:4-550:5 -/
+def layout.FlatLayout.beside
+  (self : layout.FlatLayout) (other : layout.FlatLayout) :
+  Result layout.FlatLayout
+  := do
+  let modes ←
+    alloc.vec.CloneVec.clone layout.Mode.Insts.CoreCloneClone self.modes
+  let s := alloc.vec.Vec.deref other.modes
+  let modes1 ←
+    alloc.vec.Vec.extend_from_slice layout.Mode.Insts.CoreCloneClone modes s
+  ok { modes := modes1 }
+
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::logical_divide]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 496:4-502:5
+    Source: 'crates/rime-cute/src/layout.rs', lines 553:4-561:5
     Visibility: public -/
 def layout.FlatLayout.logical_divide
   (self : layout.FlatLayout) (tiler : layout.FlatLayout) :
   Result (core.result.Result (layout.FlatLayout × layout.FlatLayout)
     layout.LayoutError)
   := do
-  let r ← layout.FlatLayout.size self
+  let r ← layout.FlatLayout.coalesced self true
   let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
-    let r1 ← layout.FlatLayout.complement tiler val
+    let r1 ← layout.FlatLayout.size val
     let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val1 =>
-      let r2 ← layout.FlatLayout.compose self tiler
+      let r2 ← layout.FlatLayout.complement tiler val1
       let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
       match cf2 with
       | core.ops.control_flow.ControlFlow.Continue val2 =>
-        let r3 ← layout.FlatLayout.compose self val1
+        let digits ← layout.FlatLayout.digits val
+        let (r3, digits1) ← layout.FlatLayout.compose_axes val tiler digits
         let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
         match cf3 with
         | core.ops.control_flow.ControlFlow.Continue val3 =>
-          ok (core.result.Result.Ok (val2, val3))
+          let (r4, digits2) ← layout.FlatLayout.compose_axes val val2 digits1
+          let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+          match cf4 with
+          | core.ops.control_flow.ControlFlow.Continue val4 =>
+            if digits2.carry
+            then
+              let fl ← layout.FlatLayout.beside tiler val2
+              let fl1 ← layout.FlatLayout.beside val3 val4
+              let r5 ← layout.FlatLayout.matches_composition val fl fl1
+              let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
+              match cf5 with
+              | core.ops.control_flow.ControlFlow.Continue _ =>
+                ok (core.result.Result.Ok (val3, val4))
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                  (layout.FlatLayout × layout.FlatLayout)
+                  (core.convert.FromSame layout.LayoutError) residual
+            else ok (core.result.Result.Ok (val3, val4))
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              (layout.FlatLayout × layout.FlatLayout) (core.convert.FromSame
+              layout.LayoutError) residual
         | core.ops.control_flow.ControlFlow.Break residual =>
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
             (layout.FlatLayout × layout.FlatLayout) (core.convert.FromSame
@@ -1807,7 +2092,7 @@ def layout.FlatLayout.logical_divide
       layout.LayoutError) residual
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::logical_product]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 505:4-512:5
+    Source: 'crates/rime-cute/src/layout.rs', lines 564:4-571:5
     Visibility: public -/
 def layout.FlatLayout.logical_product
   (self : layout.FlatLayout) (tiler : layout.FlatLayout) :
@@ -1860,62 +2145,8 @@ def layout.FlatLayout.logical_product
 
 mutual
 
-/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::reaches]: loop 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 529:8-535:9 -/
-@[rust_loop]
-def layout.FlatLayout.reaches_loop
-  (modes : Slice layout.Mode) (distance : Std.U64) (next : Std.Usize)
-  (i : Std.U64) (rest : Std.U64) (high : Std.U64) (delta : Std.U64)
-  (found : Bool) :
-  Result Bool
-  := do
-  loop
-    (fun (delta1, found1) => layout.FlatLayout.reaches_loop.body modes distance
-      next i rest high delta1 found1)
-    (delta, found)
-partial_fixpoint
-
-/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::reaches]: loop body 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 529:8-535:9 -/
-@[rust_loop_body]
-def layout.FlatLayout.reaches_loop.body
-  (modes : Slice layout.Mode) (distance : Std.U64) (next : Std.Usize)
-  (i : Std.U64) (rest : Std.U64) (high : Std.U64) (delta : Std.U64)
-  (found : Bool) :
-  Result (ControlFlow (Std.U64 × Bool) Bool)
-  := do
-  if delta <= high
-  then
-    if found
-    then ok (done found)
-    else
-      let offset ← delta * i
-      let i1 ← core.num.U64.abs_diff distance offset
-      let b ← layout.FlatLayout.reaches modes next rest i1
-      let found1 ←
-        if b
-        then ok true
-        else
-          if offset > 0#u64
-          then
-            if offset <= rest
-            then
-              do
-              let i2 ← rest - offset
-              if distance <= i2
-              then
-                let i3 ← distance + offset
-                layout.FlatLayout.reaches modes next rest i3
-              else ok false
-            else ok false
-          else ok false
-      let delta1 ← delta + 1#u64
-      ok (cont (delta1, found1))
-  else ok (done found)
-partial_fixpoint
-
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::reaches]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 518:4-537:5 -/
+    Source: 'crates/rime-cute/src/layout.rs', lines 577:4-587:5 -/
 def layout.FlatLayout.reaches
   (modes : Slice layout.Mode) («end» : Std.Usize) (span : Std.U64)
   (distance : Std.U64) :
@@ -1943,14 +2174,57 @@ def layout.FlatLayout.reaches
           let i3 ← lift (core.num.U64.saturating_add distance rest)
           let i4 ← i3 / mode.stride
           let high ← lift (core.cmp.impls.OrdU64.min i4 i)
-          layout.FlatLayout.reaches_loop modes distance next mode.stride rest
-            high low false
+          layout.FlatLayout.reaches_range modes next rest distance low high
+partial_fixpoint
+
+/-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::reaches_range]:
+    Source: 'crates/rime-cute/src/layout.rs', lines 589:4-600:5 -/
+def layout.FlatLayout.reaches_range
+  (modes : Slice layout.Mode) (next : Std.Usize) (rest : Std.U64)
+  (distance : Std.U64) (low : Std.U64) (high : Std.U64) :
+  Result Bool
+  := do
+  if low > high
+  then ok false
+  else
+    if low < high
+    then
+      let i ← high - low
+      let i1 ← i / 2#u64
+      let middle ← low + i1
+      let b ←
+        layout.FlatLayout.reaches_range modes next rest distance low middle
+      if b
+      then ok true
+      else
+        let i2 ← middle + 1#u64
+        layout.FlatLayout.reaches_range modes next rest distance i2 high
+    else
+      let m ← Slice.index_usize modes next
+      let offset ← low * m.stride
+      let i ← core.num.U64.abs_diff distance offset
+      let b ← layout.FlatLayout.reaches modes next rest i
+      if b
+      then ok true
+      else
+        if offset > 0#u64
+        then
+          if offset <= rest
+          then
+            let i1 ← rest - offset
+            if distance <= i1
+            then
+              let i2 ← distance + offset
+              layout.FlatLayout.reaches modes next rest i2
+            else ok false
+          else ok false
+        else ok false
 partial_fixpoint
 
 end
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::gcd]: loop body 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 583:8-587:9 -/
+    Source: 'crates/rime-cute/src/layout.rs', lines 646:8-650:9 -/
 @[rust_loop_body]
 def layout.FlatLayout.gcd_loop.body
   (a : Std.U64) (b : Std.U64) :
@@ -1962,7 +2236,7 @@ def layout.FlatLayout.gcd_loop.body
   else ok (done a)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::gcd]: loop 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 583:8-587:9 -/
+    Source: 'crates/rime-cute/src/layout.rs', lines 646:8-650:9 -/
 @[rust_loop]
 def layout.FlatLayout.gcd_loop
   (a : Std.U64) (b : Std.U64) : Result Std.U64 := do
@@ -1971,13 +2245,13 @@ def layout.FlatLayout.gcd_loop
     (a, b)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::gcd]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 582:4-589:5 -/
+    Source: 'crates/rime-cute/src/layout.rs', lines 645:4-652:5 -/
 @[reducible]
 def layout.FlatLayout.gcd (a : Std.U64) (b : Std.U64) : Result Std.U64 := do
   layout.FlatLayout.gcd_loop a b
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::overlaps]: loop body 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 575:8-578:9 -/
+    Source: 'crates/rime-cute/src/layout.rs', lines 638:8-641:9 -/
 @[rust_loop_body]
 def layout.FlatLayout.overlaps_loop.body
   (modes : Slice layout.Mode) («at» : Std.Usize) (span : Std.U64)
@@ -1996,7 +2270,7 @@ def layout.FlatLayout.overlaps_loop.body
   else ok (done found)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::overlaps]: loop 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 575:8-578:9 -/
+    Source: 'crates/rime-cute/src/layout.rs', lines 638:8-641:9 -/
 @[rust_loop]
 def layout.FlatLayout.overlaps_loop
   (modes : Slice layout.Mode) («at» : Std.Usize) (span : Std.U64)
@@ -2009,7 +2283,7 @@ def layout.FlatLayout.overlaps_loop
     (delta, found)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::overlaps]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 563:4-580:5 -/
+    Source: 'crates/rime-cute/src/layout.rs', lines 626:4-643:5 -/
 def layout.FlatLayout.overlaps
   (modes : Slice layout.Mode) («at» : Std.Usize) (span : Std.U64) :
   Result Bool
@@ -2029,7 +2303,7 @@ def layout.FlatLayout.overlaps
       false
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::is_injective]: loop body 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 548:8-559:9
+    Source: 'crates/rime-cute/src/layout.rs', lines 611:8-622:9
     Visibility: public -/
 @[rust_loop_body]
 def layout.FlatLayout.is_injective_loop.body
@@ -2082,7 +2356,7 @@ def layout.FlatLayout.is_injective_loop.body
   else ok (done (injective, overflow))
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::is_injective]: loop 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 548:8-559:9
+    Source: 'crates/rime-cute/src/layout.rs', lines 611:8-622:9
     Visibility: public -/
 @[rust_loop]
 def layout.FlatLayout.is_injective_loop
@@ -2097,7 +2371,7 @@ def layout.FlatLayout.is_injective_loop
     (span, i, injective, overflow)
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::is_injective]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 542:4-561:5
+    Source: 'crates/rime-cute/src/layout.rs', lines 605:4-624:5
     Visibility: public -/
 def layout.FlatLayout.is_injective
   (self : layout.FlatLayout) :
@@ -2117,7 +2391,7 @@ def layout.FlatLayout.is_injective
       Bool (core.convert.FromSame layout.LayoutError) residual
 
 /-- [rime_cute::layout::{rime_cute::layout::FlatLayout}::is_bijective]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 592:4-594:5
+    Source: 'crates/rime-cute/src/layout.rs', lines 655:4-657:5
     Visibility: public -/
 def layout.FlatLayout.is_bijective
   (self : layout.FlatLayout) :
@@ -2126,7 +2400,7 @@ def layout.FlatLayout.is_bijective
   layout.FlatLayout.is_contiguous self
 
 /-- [rime_cute::layout::{rime_cute::layout::AxisProjection}::project]: loop body 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 618:8-623:9
+    Source: 'crates/rime-cute/src/layout.rs', lines 681:8-686:9
     Visibility: public -/
 @[rust_loop_body]
 def layout.AxisProjection.project_loop.body
@@ -2149,7 +2423,7 @@ def layout.AxisProjection.project_loop.body
   else ok (done out)
 
 /-- [rime_cute::layout::{rime_cute::layout::AxisProjection}::project]: loop 0:
-    Source: 'crates/rime-cute/src/layout.rs', lines 618:8-623:9
+    Source: 'crates/rime-cute/src/layout.rs', lines 681:8-686:9
     Visibility: public -/
 @[rust_loop]
 def layout.AxisProjection.project_loop
@@ -2163,7 +2437,7 @@ def layout.AxisProjection.project_loop
     (out, i)
 
 /-- [rime_cute::layout::{rime_cute::layout::AxisProjection}::project]:
-    Source: 'crates/rime-cute/src/layout.rs', lines 615:4-625:5
+    Source: 'crates/rime-cute/src/layout.rs', lines 678:4-688:5
     Visibility: public -/
 @[reducible]
 def layout.AxisProjection.project
@@ -2339,7 +2613,7 @@ def swizzle.Swizzle.B128 : swizzle.Swizzle :=
   { bits := 3#u8, base := 4#u8, shift := 3#u8 }
 
 /-- [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::new]:
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 61:4-69:5
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 61:4-70:5
     Visibility: public -/
 def swizzle.Swizzle.new
   (bits : Std.U8) (base : Std.U8) (shift : Std.U8) :
@@ -2350,33 +2624,23 @@ def swizzle.Swizzle.new
   let i2 ← i + i1
   let i3 ← lift (UScalar.cast .U16 bits)
   let sum ← i2 + i3
-  let i4 ← lift (UScalar.cast .U16 base)
-  let i5 ← lift (UScalar.cast .U16 bits)
-  let span_shift ← i4 + i5
-  if bits <= 16#u8
+  if base < 64#u8
   then
-    if base < 64#u8
-    then
-      if shift >= bits
-      then
-        if sum <= 64#u16
-        then
-          if span_shift < 64#u16
-          then ok (some { bits, base, shift })
-          else ok none
-        else ok none
-      else ok none
+    if shift >= bits
+    then if sum <= 64#u16
+         then ok (some { bits, base, shift })
+         else ok none
     else ok none
   else ok none
 
 /-- [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::atom_bytes]:
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 73:4-75:5
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 74:4-76:5
     Visibility: public -/
 def swizzle.Swizzle.atom_bytes (self : swizzle.Swizzle) : Result Std.U64 := do
   1#u64 <<< self.base
 
 /-- [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::span_bytes]:
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 79:4-85:5
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 80:4-86:5
     Visibility: public -/
 def swizzle.Swizzle.span_bytes (self : swizzle.Swizzle) : Result Std.U64 := do
   if self.bits = 0#u8
@@ -2385,7 +2649,7 @@ def swizzle.Swizzle.span_bytes (self : swizzle.Swizzle) : Result Std.U64 := do
        1#u64 <<< i
 
 /-- [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::apply_u64]:
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 96:4-103:5
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 97:4-104:5
     Visibility: public -/
 def swizzle.Swizzle.apply_u64
   (self : swizzle.Swizzle) (offset : Std.U64) : Result Std.U64 := do
@@ -2401,7 +2665,7 @@ def swizzle.Swizzle.apply_u64
     ok (offset ^^^ i3)
 
 /-- [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::apply]:
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 90:4-92:5
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 91:4-93:5
     Visibility: public -/
 def swizzle.Swizzle.apply
   (self : swizzle.Swizzle) (offset : Std.U32) : Result Std.U32 := do
@@ -2410,7 +2674,7 @@ def swizzle.Swizzle.apply
   ok (UScalar.cast .U32 i1)
 
 /-- [rime_cute::swizzle::{rime_cute::swizzle::SwizzleMode}::bytes]:
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 156:4-163:5
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 157:4-164:5
     Visibility: public -/
 def swizzle.SwizzleMode.bytes
   (self : swizzle.SwizzleMode) : Result Std.U32 := do
@@ -2421,7 +2685,7 @@ def swizzle.SwizzleMode.bytes
   | swizzle.SwizzleMode.B128 => ok 128#u32
 
 /-- [rime_cute::swizzle::{rime_cute::swizzle::SwizzleMode}::swizzle]:
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 184:4-191:5
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 185:4-192:5
     Visibility: public -/
 def swizzle.SwizzleMode.swizzle
   (self : swizzle.SwizzleMode) : Result swizzle.Swizzle := do
@@ -2432,7 +2696,7 @@ def swizzle.SwizzleMode.swizzle
   | swizzle.SwizzleMode.B128 => ok swizzle.Swizzle.B128
 
 /-- [rime_cute::swizzle::{rime_cute::swizzle::SwizzleMode}::apply]:
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 195:4-197:5
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 196:4-198:5
     Visibility: public -/
 def swizzle.SwizzleMode.apply
   (self : swizzle.SwizzleMode) («at» : Std.U32) : Result Std.U32 := do
@@ -2440,7 +2704,7 @@ def swizzle.SwizzleMode.apply
   swizzle.Swizzle.apply s «at»
 
 /-- [rime_cute::swizzle::{rime_cute::swizzle::SwizzleMode}::desc_code]:
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 202:4-209:5
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 203:4-210:5
     Visibility: public -/
 def swizzle.SwizzleMode.desc_code
   (self : swizzle.SwizzleMode) : Result Std.U64 := do
@@ -2451,7 +2715,7 @@ def swizzle.SwizzleMode.desc_code
   | swizzle.SwizzleMode.B128 => ok 1#u64
 
 /-- [rime_cute::swizzle::{rime_cute::swizzle::SwizzleMode}::from_desc_code]:
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 213:4-220:5
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 214:4-221:5
     Visibility: public -/
 def swizzle.SwizzleMode.from_desc_code
   (code : Std.U64) : Result swizzle.SwizzleMode := do
@@ -2463,7 +2727,7 @@ def swizzle.SwizzleMode.from_desc_code
   | _ => ok swizzle.SwizzleMode.B32
 
 /-- [rime_cute::swizzle::box_address]:
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 314:0-324:1
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 315:0-325:1
     Visibility: public -/
 def swizzle.box_address
   (swizzle1 : swizzle.SwizzleMode) («to» : Std.U32) (row : Std.U32)
@@ -2480,7 +2744,7 @@ def swizzle.box_address
   swizzle.SwizzleMode.apply swizzle1 i2
 
 /-- [rime_cute::swizzle::decode_smem_matrix_desc]:
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 340:0-350:1
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 341:0-351:1
     Visibility: public -/
 def swizzle.decode_smem_matrix_desc
   (desc : Std.U64) : Result swizzle.SmemMatrixDesc := do
@@ -2515,7 +2779,7 @@ def swizzle.decode_smem_matrix_desc
     }
 
 /-- [rime_cute::swizzle::swizzle_lbo_sbo]:
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 354:0-361:1
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 355:0-362:1
     Visibility: public -/
 def swizzle.swizzle_lbo_sbo
   (swizzle1 : swizzle.SwizzleMode) : Result (Std.U32 × Std.U32) := do
@@ -2526,7 +2790,7 @@ def swizzle.swizzle_lbo_sbo
   | swizzle.SwizzleMode.B128 => ok (16#u32, 1024#u32)
 
 /-- [rime_cute::swizzle::swizzle_mn_major_lbo_sbo]:
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 367:0-375:1
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 368:0-376:1
     Visibility: public -/
 def swizzle.swizzle_mn_major_lbo_sbo
   (swizzle1 : swizzle.SwizzleMode) (k_rows : Std.U32) :
@@ -2551,7 +2815,7 @@ def swizzle.swizzle_mn_major_lbo_sbo
     ok (i, i1)
 
 /-- [rime_cute::swizzle::encode_smem_matrix_desc]:
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 379:0-392:1
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 380:0-393:1
     Visibility: public -/
 def swizzle.encode_smem_matrix_desc
   (start_addr_bytes : Std.U32) (leading_dim_bytes : Std.U32)
@@ -2582,7 +2846,7 @@ def swizzle.encode_smem_matrix_desc
   ok (i13 ||| i14)
 
 /-- [rime_cute::swizzle::encode_tcgen05_smem_desc]:
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 396:0-410:1
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 397:0-411:1
     Visibility: public -/
 def swizzle.encode_tcgen05_smem_desc
   (start_addr_bytes : Std.U32) (leading_dim_bytes : Std.U32)
@@ -2597,7 +2861,7 @@ def swizzle.encode_tcgen05_smem_desc
   ok (i ||| i1)
 
 /-- [rime_cute::swizzle::encode_tcgen05_smem_desc_abs]:
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 414:0-422:1
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 415:0-423:1
     Visibility: public -/
 def swizzle.encode_tcgen05_smem_desc_abs
   (start_addr_bytes : Std.U32) (second_buf_bytes : Std.U32)

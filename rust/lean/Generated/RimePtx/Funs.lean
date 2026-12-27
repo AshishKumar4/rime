@@ -28,6 +28,1084 @@ namespace rime_ptx
 variable [Division]
 set_option linter.concreteInstances false
 
+/-- [rime_cute::copy::TMA_MAX_RANK]
+    Source: 'crates/rime-cute/src/copy.rs', lines 12:0-12:29
+    Name pattern: [rime_cute::copy::TMA_MAX_RANK]
+    Visibility: public -/
+@[global_simps, irreducible, rust_const "rime_cute::copy::TMA_MAX_RANK"]
+def rime_cute.copy.TMA_MAX_RANK : Std.Usize := 5#usize
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaDataType}::element_bytes]:
+    Source: 'crates/rime-cute/src/copy.rs', lines 276:4-276:51
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaDataType}::element_bytes]
+    Visibility: public -/
+@[rust_fun "rime_cute::copy::{rime_cute::copy::TmaDataType}::element_bytes"]
+def rime_cute.copy.TmaDataType.element_bytes
+  (self : rime_cute.copy.TmaDataType) : Result (Option Std.U64) := do
+  match self with
+  | rime_cute.copy.TmaDataType.Uint8 => ok (some 1#u64)
+  | rime_cute.copy.TmaDataType.Uint16 => ok (some 2#u64)
+  | rime_cute.copy.TmaDataType.Uint32 => ok (some 4#u64)
+  | rime_cute.copy.TmaDataType.Int32 => ok (some 4#u64)
+  | rime_cute.copy.TmaDataType.Uint64 => ok (some 8#u64)
+  | rime_cute.copy.TmaDataType.Int64 => ok (some 8#u64)
+  | rime_cute.copy.TmaDataType.Float16 => ok (some 2#u64)
+  | rime_cute.copy.TmaDataType.Float32 => ok (some 4#u64)
+  | rime_cute.copy.TmaDataType.Float64 => ok (some 8#u64)
+  | rime_cute.copy.TmaDataType.BFloat16 => ok (some 2#u64)
+  | rime_cute.copy.TmaDataType.Float32Ftz => ok (some 4#u64)
+  | rime_cute.copy.TmaDataType.TFloat32 => ok (some 4#u64)
+  | rime_cute.copy.TmaDataType.TFloat32Ftz => ok (some 4#u64)
+  | rime_cute.copy.TmaDataType.U4x16Align8B => ok none
+  | rime_cute.copy.TmaDataType.U4x16Align16B => ok none
+  | rime_cute.copy.TmaDataType.U6x16Align16B => ok none
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaDataType}::inner_extent_bytes]:
+    Source: 'crates/rime-cute/src/copy.rs', lines 294:4-294:82
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaDataType}::inner_extent_bytes]
+    Visibility: public -/
+@[rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaDataType}::inner_extent_bytes"]
+def rime_cute.copy.TmaDataType.inner_extent_bytes
+  (self : rime_cute.copy.TmaDataType) (elems : Std.U64) :
+  Result (core.result.Result Std.U64 rime_cute.copy.TmaSpecError)
+  := do
+  let o ← rime_cute.copy.TmaDataType.element_bytes self
+  match o with
+  | none =>
+    if elems = 0#u64
+    then
+      ok (core.result.Result.Err
+        (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid 0#u64))
+    else
+      let b ← core.num.U64.is_multiple_of elems 16#u64
+      if b
+      then
+        let groups ← elems / 16#u64
+        let group_bytes ←
+          match self with
+          | rime_cute.copy.TmaDataType.Uint8 => ok 0#u64
+          | rime_cute.copy.TmaDataType.Uint16 => ok 0#u64
+          | rime_cute.copy.TmaDataType.Uint32 => ok 0#u64
+          | rime_cute.copy.TmaDataType.Int32 => ok 0#u64
+          | rime_cute.copy.TmaDataType.Uint64 => ok 0#u64
+          | rime_cute.copy.TmaDataType.Int64 => ok 0#u64
+          | rime_cute.copy.TmaDataType.Float16 => ok 0#u64
+          | rime_cute.copy.TmaDataType.Float32 => ok 0#u64
+          | rime_cute.copy.TmaDataType.Float64 => ok 0#u64
+          | rime_cute.copy.TmaDataType.BFloat16 => ok 0#u64
+          | rime_cute.copy.TmaDataType.Float32Ftz => ok 0#u64
+          | rime_cute.copy.TmaDataType.TFloat32 => ok 0#u64
+          | rime_cute.copy.TmaDataType.TFloat32Ftz => ok 0#u64
+          | rime_cute.copy.TmaDataType.U4x16Align8B => ok 8#u64
+          | rime_cute.copy.TmaDataType.U4x16Align16B => ok 16#u64
+          | rime_cute.copy.TmaDataType.U6x16Align16B => ok 16#u64
+        let o1 ← lift (U64.checked_mul groups group_bytes)
+        match o1 with
+        | none =>
+          ok (core.result.Result.Err
+            rime_cute.copy.TmaSpecError.ArithmeticOverflow)
+        | some b1 => ok (core.result.Result.Ok b1)
+      else
+        ok (core.result.Result.Err
+          (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid 0#u64))
+  | some elem_bytes =>
+    let o1 ← lift (U64.checked_mul elems elem_bytes)
+    match o1 with
+    | none =>
+      ok (core.result.Result.Err
+        rime_cute.copy.TmaSpecError.ArithmeticOverflow)
+    | some b => ok (core.result.Result.Ok b)
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaDataType}::inner_box_bytes]:
+    Source: 'crates/rime-cute/src/copy.rs', lines 320:4-320:83
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaDataType}::inner_box_bytes]
+    Visibility: public -/
+@[rust_fun "rime_cute::copy::{rime_cute::copy::TmaDataType}::inner_box_bytes"]
+def rime_cute.copy.TmaDataType.inner_box_bytes
+  (self : rime_cute.copy.TmaDataType) (box_dim_0 : Std.U32) :
+  Result (core.result.Result Std.U64 rime_cute.copy.TmaSpecError)
+  := do
+  let i ← lift (UScalar.cast .U64 box_dim_0)
+  rime_cute.copy.TmaDataType.inner_extent_bytes self i
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaDataType}::requires_blackwell]:
+    Source: 'crates/rime-cute/src/copy.rs', lines 356:4-356:49
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaDataType}::requires_blackwell]
+    Visibility: public -/
+@[rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaDataType}::requires_blackwell"]
+def rime_cute.copy.TmaDataType.requires_blackwell
+  (self : rime_cute.copy.TmaDataType) : Result Bool := do
+  match self with
+  | rime_cute.copy.TmaDataType.Uint8 => ok false
+  | rime_cute.copy.TmaDataType.Uint16 => ok false
+  | rime_cute.copy.TmaDataType.Uint32 => ok false
+  | rime_cute.copy.TmaDataType.Int32 => ok false
+  | rime_cute.copy.TmaDataType.Uint64 => ok false
+  | rime_cute.copy.TmaDataType.Int64 => ok false
+  | rime_cute.copy.TmaDataType.Float16 => ok false
+  | rime_cute.copy.TmaDataType.Float32 => ok false
+  | rime_cute.copy.TmaDataType.Float64 => ok false
+  | rime_cute.copy.TmaDataType.BFloat16 => ok false
+  | rime_cute.copy.TmaDataType.Float32Ftz => ok false
+  | rime_cute.copy.TmaDataType.TFloat32 => ok false
+  | rime_cute.copy.TmaDataType.TFloat32Ftz => ok false
+  | rime_cute.copy.TmaDataType.U4x16Align8B => ok true
+  | rime_cute.copy.TmaDataType.U4x16Align16B => ok true
+  | rime_cute.copy.TmaDataType.U6x16Align16B => ok true
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaDataType}::is_float_for_nan_oob]:
+    Source: 'crates/rime-cute/src/copy.rs', lines 364:4-364:51
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaDataType}::is_float_for_nan_oob]
+    Visibility: public -/
+@[rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaDataType}::is_float_for_nan_oob"]
+def rime_cute.copy.TmaDataType.is_float_for_nan_oob
+  (self : rime_cute.copy.TmaDataType) : Result Bool := do
+  match self with
+  | rime_cute.copy.TmaDataType.Uint8 => ok false
+  | rime_cute.copy.TmaDataType.Uint16 => ok false
+  | rime_cute.copy.TmaDataType.Uint32 => ok false
+  | rime_cute.copy.TmaDataType.Int32 => ok false
+  | rime_cute.copy.TmaDataType.Uint64 => ok false
+  | rime_cute.copy.TmaDataType.Int64 => ok false
+  | rime_cute.copy.TmaDataType.Float16 => ok true
+  | rime_cute.copy.TmaDataType.Float32 => ok true
+  | rime_cute.copy.TmaDataType.Float64 => ok true
+  | rime_cute.copy.TmaDataType.BFloat16 => ok true
+  | rime_cute.copy.TmaDataType.Float32Ftz => ok true
+  | rime_cute.copy.TmaDataType.TFloat32 => ok true
+  | rime_cute.copy.TmaDataType.TFloat32Ftz => ok true
+  | rime_cute.copy.TmaDataType.U4x16Align8B => ok false
+  | rime_cute.copy.TmaDataType.U4x16Align16B => ok false
+  | rime_cute.copy.TmaDataType.U6x16Align16B => ok false
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaDataType}::from_code]:
+    Source: 'crates/rime-cute/src/copy.rs', lines 378:4-378:53
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaDataType}::from_code]
+    Visibility: public -/
+@[rust_fun "rime_cute::copy::{rime_cute::copy::TmaDataType}::from_code"]
+def rime_cute.copy.TmaDataType.from_code
+  (code : Std.U32) : Result (Option rime_cute.copy.TmaDataType) := do
+  match code with
+  | 0#uscalar => ok (some rime_cute.copy.TmaDataType.Uint8)
+  | 1#uscalar => ok (some rime_cute.copy.TmaDataType.Uint16)
+  | 2#uscalar => ok (some rime_cute.copy.TmaDataType.Uint32)
+  | 3#uscalar => ok (some rime_cute.copy.TmaDataType.Int32)
+  | 4#uscalar => ok (some rime_cute.copy.TmaDataType.Uint64)
+  | 5#uscalar => ok (some rime_cute.copy.TmaDataType.Int64)
+  | 6#uscalar => ok (some rime_cute.copy.TmaDataType.Float16)
+  | 7#uscalar => ok (some rime_cute.copy.TmaDataType.Float32)
+  | 8#uscalar => ok (some rime_cute.copy.TmaDataType.Float64)
+  | 9#uscalar => ok (some rime_cute.copy.TmaDataType.BFloat16)
+  | 10#uscalar => ok (some rime_cute.copy.TmaDataType.Float32Ftz)
+  | 11#uscalar => ok (some rime_cute.copy.TmaDataType.TFloat32)
+  | 12#uscalar => ok (some rime_cute.copy.TmaDataType.TFloat32Ftz)
+  | 13#uscalar => ok (some rime_cute.copy.TmaDataType.U4x16Align8B)
+  | 14#uscalar => ok (some rime_cute.copy.TmaDataType.U4x16Align16B)
+  | 15#uscalar => ok (some rime_cute.copy.TmaDataType.U6x16Align16B)
+  | _ => ok none
+
+/-- [rime_cute::copy::{impl core::cmp::PartialEq<rime_cute::copy::TmaInterleave> for rime_cute::copy::TmaInterleave}::eq]:
+    Source: 'crates/rime-cute/src/copy.rs', lines 403:29-403:38
+    Name pattern: [rime_cute::copy::{core::cmp::PartialEq<rime_cute::copy::TmaInterleave, rime_cute::copy::TmaInterleave>}::eq]
+    Visibility: public -/
+@[rust_fun
+  "rime_cute::copy::{core::cmp::PartialEq<rime_cute::copy::TmaInterleave, rime_cute::copy::TmaInterleave>}::eq"]
+def rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
+  (self : rime_cute.copy.TmaInterleave) (other : rime_cute.copy.TmaInterleave)
+  :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [rime_cute::copy::{impl core::cmp::PartialEq<rime_cute::copy::TmaInterleave> for rime_cute::copy::TmaInterleave}]
+    Source: 'crates/rime-cute/src/copy.rs', lines 403:29-403:38
+    Name pattern: [core::cmp::PartialEq<rime_cute::copy::TmaInterleave, rime_cute::copy::TmaInterleave>] -/
+@[reducible, rust_trait_impl
+  "core::cmp::PartialEq<rime_cute::copy::TmaInterleave, rime_cute::copy::TmaInterleave>"]
+impl_def rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave :
+  core.cmp.PartialEq rime_cute.copy.TmaInterleave rime_cute.copy.TmaInterleave
+  := {
+  eq := rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
+  ne := core.cmp.PartialEq.ne.trait_default
+    rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
+}
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaInterleave}::required_addr_alignment]:
+    Source: 'crates/rime-cute/src/copy.rs', lines 413:4-413:53
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaInterleave}::required_addr_alignment]
+    Visibility: public -/
+@[rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaInterleave}::required_addr_alignment"]
+def rime_cute.copy.TmaInterleave.required_addr_alignment
+  (self : rime_cute.copy.TmaInterleave) : Result Std.U64 := do
+  match self with
+  | rime_cute.copy.TmaInterleave.None => ok 16#u64
+  | rime_cute.copy.TmaInterleave.B16 => ok 16#u64
+  | rime_cute.copy.TmaInterleave.B32 => ok 32#u64
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaInterleave}::from_code]:
+    Source: 'crates/rime-cute/src/copy.rs', lines 421:4-421:53
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaInterleave}::from_code]
+    Visibility: public -/
+@[rust_fun "rime_cute::copy::{rime_cute::copy::TmaInterleave}::from_code"]
+def rime_cute.copy.TmaInterleave.from_code
+  (code : Std.U32) : Result (Option rime_cute.copy.TmaInterleave) := do
+  match code with
+  | 0#uscalar => ok (some rime_cute.copy.TmaInterleave.None)
+  | 1#uscalar => ok (some rime_cute.copy.TmaInterleave.B16)
+  | 2#uscalar => ok (some rime_cute.copy.TmaInterleave.B32)
+  | _ => ok none
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaL2Promotion}::from_code]:
+    Source: 'crates/rime-cute/src/copy.rs', lines 443:4-443:53
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaL2Promotion}::from_code]
+    Visibility: public -/
+@[rust_fun "rime_cute::copy::{rime_cute::copy::TmaL2Promotion}::from_code"]
+def rime_cute.copy.TmaL2Promotion.from_code
+  (code : Std.U32) : Result (Option rime_cute.copy.TmaL2Promotion) := do
+  match code with
+  | 0#uscalar => ok (some rime_cute.copy.TmaL2Promotion.None)
+  | 1#uscalar => ok (some rime_cute.copy.TmaL2Promotion.B64)
+  | 2#uscalar => ok (some rime_cute.copy.TmaL2Promotion.B128)
+  | 3#uscalar => ok (some rime_cute.copy.TmaL2Promotion.B256)
+  | _ => ok none
+
+/-- [rime_cute::copy::{impl core::cmp::PartialEq<rime_cute::copy::TmaOobFill> for rime_cute::copy::TmaOobFill}::eq]:
+    Source: 'crates/rime-cute/src/copy.rs', lines 456:29-456:38
+    Name pattern: [rime_cute::copy::{core::cmp::PartialEq<rime_cute::copy::TmaOobFill, rime_cute::copy::TmaOobFill>}::eq]
+    Visibility: public -/
+@[rust_fun
+  "rime_cute::copy::{core::cmp::PartialEq<rime_cute::copy::TmaOobFill, rime_cute::copy::TmaOobFill>}::eq"]
+def rime_cute.copy.TmaOobFill.Insts.CoreCmpPartialEqTmaOobFill.eq
+  (self : rime_cute.copy.TmaOobFill) (other : rime_cute.copy.TmaOobFill) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaOobFill}::from_code]:
+    Source: 'crates/rime-cute/src/copy.rs', lines 464:4-464:53
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaOobFill}::from_code]
+    Visibility: public -/
+@[rust_fun "rime_cute::copy::{rime_cute::copy::TmaOobFill}::from_code"]
+def rime_cute.copy.TmaOobFill.from_code
+  (code : Std.U32) : Result (Option rime_cute.copy.TmaOobFill) := do
+  match code with
+  | 0#uscalar => ok (some rime_cute.copy.TmaOobFill.Zero)
+  | 1#uscalar => ok (some rime_cute.copy.TmaOobFill.NanRequestZeroFma)
+  | _ => ok none
+
+/-- [rime_cute::copy::TMA_SPEC_WIRE_BYTES]
+    Source: 'crates/rime-cute/src/copy.rs', lines 474:0-474:36
+    Name pattern: [rime_cute::copy::TMA_SPEC_WIRE_BYTES]
+    Visibility: public -/
+@[global_simps, irreducible, rust_const "rime_cute::copy::TMA_SPEC_WIRE_BYTES"]
+def rime_cute.copy.TMA_SPEC_WIRE_BYTES : Std.Usize := 136#usize
+
+/-- [rime_cute::copy::put_u32_le]:
+    Source: 'crates/rime-cute/src/copy.rs', lines 509:0-509:53
+    Name pattern: [rime_cute::copy::put_u32_le]
+    Visibility: public -/
+@[rust_fun "rime_cute::copy::put_u32_le"]
+def rime_cute.copy.put_u32_le
+  (dst : Slice Std.U8) (off : Std.Usize) (v : Std.U32) :
+  Result (Slice Std.U8)
+  := do
+  let b ← lift (core.num.U32.to_le_bytes v)
+  let i ← Array.index_usize b 0#usize
+  let dst1 ← Slice.update dst off i
+  let i1 ← Array.index_usize b 1#usize
+  let i2 ← off + 1#usize
+  let dst2 ← Slice.update dst1 i2 i1
+  let i3 ← Array.index_usize b 2#usize
+  let i4 ← off + 2#usize
+  let dst3 ← Slice.update dst2 i4 i3
+  let i5 ← Array.index_usize b 3#usize
+  let i6 ← off + 3#usize
+  Slice.update dst3 i6 i5
+
+/-- [rime_cute::copy::put_u64_le]: loop body 0:
+    Source: 'crates/rime-cute/src/copy.rs', lines 520:4-523:5
+    Name pattern: [rime_cute::copy::put_u64_le]
+    Visibility: public -/
+@[rust_loop_body, rust_fun "rime_cute::copy::put_u64_le"]
+def rime_cute.copy.put_u64_le_loop.body
+  (off : Std.Usize) (b : Array Std.U8 8#usize) (dst : Slice Std.U8)
+  (i : Std.Usize) :
+  Result (ControlFlow ((Slice Std.U8) × Std.Usize) (Slice Std.U8))
+  := do
+  if i < 8#usize
+  then
+    let i1 ← Array.index_usize b i
+    let i2 ← off + i
+    let s ← Slice.update dst i2 i1
+    let i3 ← i + 1#usize
+    ok (cont (s, i3))
+  else ok (done dst)
+
+/-- [rime_cute::copy::put_u64_le]: loop 0:
+    Source: 'crates/rime-cute/src/copy.rs', lines 520:4-523:5
+    Name pattern: [rime_cute::copy::put_u64_le]
+    Visibility: public -/
+@[rust_loop, rust_fun "rime_cute::copy::put_u64_le"]
+def rime_cute.copy.put_u64_le_loop
+  (dst : Slice Std.U8) (off : Std.Usize) (b : Array Std.U8 8#usize)
+  (i : Std.Usize) :
+  Result (Slice Std.U8)
+  := do
+  loop
+    (fun (dst1, i1) => rime_cute.copy.put_u64_le_loop.body off b dst1 i1)
+    (dst, i)
+
+/-- [rime_cute::copy::put_u64_le]:
+    Source: 'crates/rime-cute/src/copy.rs', lines 517:0-517:53
+    Name pattern: [rime_cute::copy::put_u64_le]
+    Visibility: public -/
+@[rust_fun "rime_cute::copy::put_u64_le"]
+def rime_cute.copy.put_u64_le
+  (dst : Slice Std.U8) (off : Std.Usize) (v : Std.U64) :
+  Result (Slice Std.U8)
+  := do
+  let b ← lift (core.num.U64.to_le_bytes v)
+  rime_cute.copy.put_u64_le_loop dst off b 0#usize
+
+/-- [rime_cute::copy::get_u32_le]:
+    Source: 'crates/rime-cute/src/copy.rs', lines 526:0-526:48
+    Name pattern: [rime_cute::copy::get_u32_le]
+    Visibility: public -/
+@[rust_fun "rime_cute::copy::get_u32_le"]
+def rime_cute.copy.get_u32_le
+  (src : Slice Std.U8) (off : Std.Usize) : Result Std.U32 := do
+  let i ← Slice.index_usize src off
+  let i1 ← off + 1#usize
+  let i2 ← Slice.index_usize src i1
+  let i3 ← off + 2#usize
+  let i4 ← Slice.index_usize src i3
+  let i5 ← off + 3#usize
+  let i6 ← Slice.index_usize src i5
+  ok (core.num.U32.from_le_bytes (Array.make 4#usize [ i, i2, i4, i6 ]))
+
+/-- [rime_cute::copy::get_u64_le]:
+    Source: 'crates/rime-cute/src/copy.rs', lines 530:0-530:48
+    Name pattern: [rime_cute::copy::get_u64_le]
+    Visibility: public -/
+@[rust_fun "rime_cute::copy::get_u64_le"]
+def rime_cute.copy.get_u64_le
+  (src : Slice Std.U8) (off : Std.Usize) : Result Std.U64 := do
+  let i ← Slice.index_usize src off
+  let i1 ← off + 1#usize
+  let i2 ← Slice.index_usize src i1
+  let i3 ← off + 2#usize
+  let i4 ← Slice.index_usize src i3
+  let i5 ← off + 3#usize
+  let i6 ← Slice.index_usize src i5
+  let i7 ← off + 4#usize
+  let i8 ← Slice.index_usize src i7
+  let i9 ← off + 5#usize
+  let i10 ← Slice.index_usize src i9
+  let i11 ← off + 6#usize
+  let i12 ← Slice.index_usize src i11
+  let i13 ← off + 7#usize
+  let i14 ← Slice.index_usize src i13
+  ok (core.num.U64.from_le_bytes
+    (Array.make 8#usize [ i, i2, i4, i6, i8, i10, i12, i14 ]))
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]: loop body 0:
+    Source: 'crates/rime-cute/src/copy.rs', lines 550:8-553:9
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]
+    Visibility: public -/
+@[rust_loop_body, rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire"]
+def rime_cute.copy.TmaTiledSpec.encode_wire_loop0.body
+  (a : Array Std.U64 5#usize) (out : Array Std.U8 136#usize) (i : Std.Usize) :
+  Result (ControlFlow ((Array Std.U8 136#usize) × Std.Usize) (Array Std.U8
+    136#usize))
+  := do
+  if i < rime_cute.copy.TMA_MAX_RANK
+  then
+    let (s, to_slice_mut_back) ← lift (Array.to_slice_mut out)
+    let i1 ← i * 8#usize
+    let i2 ← 8#usize + i1
+    let i3 ← Array.index_usize a i
+    let s1 ← rime_cute.copy.put_u64_le s i2 i3
+    let i4 ← i + 1#usize
+    let out1 := to_slice_mut_back s1
+    ok (cont (out1, i4))
+  else ok (done out)
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]: loop 0:
+    Source: 'crates/rime-cute/src/copy.rs', lines 550:8-553:9
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]
+    Visibility: public -/
+@[rust_loop, rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire"]
+def rime_cute.copy.TmaTiledSpec.encode_wire_loop0
+  (a : Array Std.U64 5#usize) (out : Array Std.U8 136#usize) (i : Std.Usize) :
+  Result (Array Std.U8 136#usize)
+  := do
+  loop
+    (fun (out1, i1) => rime_cute.copy.TmaTiledSpec.encode_wire_loop0.body a
+      out1 i1)
+    (out, i)
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]: loop body 1:
+    Source: 'crates/rime-cute/src/copy.rs', lines 555:8-558:9
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]
+    Visibility: public -/
+@[rust_loop_body, rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire"]
+def rime_cute.copy.TmaTiledSpec.encode_wire_loop1.body
+  (a : Array Std.U64 4#usize) (out : Array Std.U8 136#usize) (s : Std.Usize) :
+  Result (ControlFlow ((Array Std.U8 136#usize) × Std.Usize) (Array Std.U8
+    136#usize))
+  := do
+  let i ← rime_cute.copy.TMA_MAX_RANK - 1#usize
+  if s < i
+  then
+    let (s1, to_slice_mut_back) ← lift (Array.to_slice_mut out)
+    let i1 ← s * 8#usize
+    let i2 ← 48#usize + i1
+    let i3 ← Array.index_usize a s
+    let s2 ← rime_cute.copy.put_u64_le s1 i2 i3
+    let s3 ← s + 1#usize
+    let out1 := to_slice_mut_back s2
+    ok (cont (out1, s3))
+  else ok (done out)
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]: loop 1:
+    Source: 'crates/rime-cute/src/copy.rs', lines 555:8-558:9
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]
+    Visibility: public -/
+@[rust_loop, rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire"]
+def rime_cute.copy.TmaTiledSpec.encode_wire_loop1
+  (a : Array Std.U64 4#usize) (out : Array Std.U8 136#usize) (s : Std.Usize) :
+  Result (Array Std.U8 136#usize)
+  := do
+  loop
+    (fun (out1, s1) => rime_cute.copy.TmaTiledSpec.encode_wire_loop1.body a
+      out1 s1)
+    (out, s)
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]: loop body 2:
+    Source: 'crates/rime-cute/src/copy.rs', lines 560:8-564:9
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]
+    Visibility: public -/
+@[rust_loop_body, rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire"]
+def rime_cute.copy.TmaTiledSpec.encode_wire_loop2.body
+  (a : Array Std.U32 5#usize) (a1 : Array Std.U32 5#usize)
+  (out : Array Std.U8 136#usize) (j : Std.Usize) :
+  Result (ControlFlow ((Array Std.U8 136#usize) × Std.Usize) (Array Std.U8
+    136#usize))
+  := do
+  if j < rime_cute.copy.TMA_MAX_RANK
+  then
+    let (s, to_slice_mut_back) ← lift (Array.to_slice_mut out)
+    let i ← j * 4#usize
+    let i1 ← 80#usize + i
+    let i2 ← Array.index_usize a j
+    let s1 ← rime_cute.copy.put_u32_le s i1 i2
+    let out1 := to_slice_mut_back s1
+    let (s2, to_slice_mut_back1) ← lift (Array.to_slice_mut out1)
+    let i3 ← 100#usize + i
+    let i4 ← Array.index_usize a1 j
+    let s3 ← rime_cute.copy.put_u32_le s2 i3 i4
+    let j1 ← j + 1#usize
+    let out2 := to_slice_mut_back1 s3
+    ok (cont (out2, j1))
+  else ok (done out)
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]: loop 2:
+    Source: 'crates/rime-cute/src/copy.rs', lines 560:8-564:9
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]
+    Visibility: public -/
+@[rust_loop, rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire"]
+def rime_cute.copy.TmaTiledSpec.encode_wire_loop2
+  (a : Array Std.U32 5#usize) (a1 : Array Std.U32 5#usize)
+  (out : Array Std.U8 136#usize) (j : Std.Usize) :
+  Result (Array Std.U8 136#usize)
+  := do
+  loop
+    (fun (out1, j1) => rime_cute.copy.TmaTiledSpec.encode_wire_loop2.body a a1
+      out1 j1)
+    (out, j)
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]:
+    Source: 'crates/rime-cute/src/copy.rs', lines 545:4-545:58
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire]
+    Visibility: public -/
+@[rust_fun "rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::encode_wire"]
+def rime_cute.copy.TmaTiledSpec.encode_wire
+  (self : rime_cute.copy.TmaTiledSpec) : Result (Array Std.U8 136#usize) := do
+  let out := Array.repeat 136#usize 0#u8
+  let (s, to_slice_mut_back) ← lift (Array.to_slice_mut out)
+  let s1 ← rime_cute.copy.put_u32_le s 0#usize self.rank
+  let out1 := to_slice_mut_back s1
+  let (s2, to_slice_mut_back1) ← lift (Array.to_slice_mut out1)
+  let i := read_discriminant self.data_type
+  let i1 ← lift (UScalar.cast .U32 i)
+  let s3 ← rime_cute.copy.put_u32_le s2 4#usize i1
+  let out2 := to_slice_mut_back1 s3
+  let out3 ←
+    rime_cute.copy.TmaTiledSpec.encode_wire_loop0 self.global_dim out2 0#usize
+  let out4 ←
+    rime_cute.copy.TmaTiledSpec.encode_wire_loop1 self.global_stride_bytes out3
+      0#usize
+  let out5 ←
+    rime_cute.copy.TmaTiledSpec.encode_wire_loop2 self.box_dim
+      self.element_stride out4 0#usize
+  let (s4, to_slice_mut_back2) ← lift (Array.to_slice_mut out5)
+  let i2 := read_discriminant self.interleave
+  let i3 ← lift (UScalar.cast .U32 i2)
+  let s5 ← rime_cute.copy.put_u32_le s4 120#usize i3
+  let out6 := to_slice_mut_back2 s5
+  let (s6, to_slice_mut_back3) ← lift (Array.to_slice_mut out6)
+  let i4 := read_discriminant self.swizzle
+  let i5 ← lift (UScalar.cast .U32 i4)
+  let s7 ← rime_cute.copy.put_u32_le s6 124#usize i5
+  let out7 := to_slice_mut_back3 s7
+  let (s8, to_slice_mut_back4) ← lift (Array.to_slice_mut out7)
+  let i6 := read_discriminant self.l2_promotion
+  let i7 ← lift (UScalar.cast .U32 i6)
+  let s9 ← rime_cute.copy.put_u32_le s8 128#usize i7
+  let out8 := to_slice_mut_back4 s9
+  let (s10, to_slice_mut_back5) ← lift (Array.to_slice_mut out8)
+  let i8 := read_discriminant self.oob_fill
+  let i9 ← lift (UScalar.cast .U32 i8)
+  let s11 ← rime_cute.copy.put_u32_le s10 132#usize i9
+  ok (to_slice_mut_back5 s11)
+
+/-- [rime_cute::swizzle::{rime_cute::swizzle::TmaSwizzle}::from_code]:
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 270:4-270:53
+    Name pattern: [rime_cute::swizzle::{rime_cute::swizzle::TmaSwizzle}::from_code]
+    Visibility: public -/
+@[rust_fun "rime_cute::swizzle::{rime_cute::swizzle::TmaSwizzle}::from_code"]
+def rime_cute.swizzle.TmaSwizzle.from_code
+  (code : Std.U32) : Result (Option rime_cute.swizzle.TmaSwizzle) := do
+  match code with
+  | 0#uscalar => ok (some rime_cute.swizzle.TmaSwizzle.None)
+  | 1#uscalar => ok (some rime_cute.swizzle.TmaSwizzle.B32)
+  | 2#uscalar => ok (some rime_cute.swizzle.TmaSwizzle.B64)
+  | 3#uscalar => ok (some rime_cute.swizzle.TmaSwizzle.B128)
+  | 4#uscalar => ok (some rime_cute.swizzle.TmaSwizzle.B128Atom32B)
+  | 5#uscalar => ok (some rime_cute.swizzle.TmaSwizzle.B128Atom32BFlip8B)
+  | 6#uscalar => ok (some rime_cute.swizzle.TmaSwizzle.B128Atom64B)
+  | _ => ok none
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]: loop body 0:
+    Source: 'crates/rime-cute/src/copy.rs', lines 589:8-592:9
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]
+    Visibility: public -/
+@[rust_loop_body, rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire"]
+def rime_cute.copy.TmaTiledSpec.decode_wire_loop0.body
+  (bytes : Slice Std.U8) (global_dim : Array Std.U64 5#usize) (i : Std.Usize) :
+  Result (ControlFlow ((Array Std.U64 5#usize) × Std.Usize) (Array Std.U64
+    5#usize))
+  := do
+  if i < rime_cute.copy.TMA_MAX_RANK
+  then
+    let i1 ← i * 8#usize
+    let i2 ← 8#usize + i1
+    let i3 ← rime_cute.copy.get_u64_le bytes i2
+    let a ← Array.update global_dim i i3
+    let i4 ← i + 1#usize
+    ok (cont (a, i4))
+  else ok (done global_dim)
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]: loop 0:
+    Source: 'crates/rime-cute/src/copy.rs', lines 589:8-592:9
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]
+    Visibility: public -/
+@[rust_loop, rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire"]
+def rime_cute.copy.TmaTiledSpec.decode_wire_loop0
+  (bytes : Slice Std.U8) (global_dim : Array Std.U64 5#usize) (i : Std.Usize) :
+  Result (Array Std.U64 5#usize)
+  := do
+  loop
+    (fun (global_dim1, i1) =>
+      rime_cute.copy.TmaTiledSpec.decode_wire_loop0.body bytes global_dim1 i1)
+    (global_dim, i)
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]: loop body 1:
+    Source: 'crates/rime-cute/src/copy.rs', lines 595:8-598:9
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]
+    Visibility: public -/
+@[rust_loop_body, rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire"]
+def rime_cute.copy.TmaTiledSpec.decode_wire_loop1.body
+  (bytes : Slice Std.U8) (global_stride_bytes : Array Std.U64 4#usize)
+  (s : Std.Usize) :
+  Result (ControlFlow ((Array Std.U64 4#usize) × Std.Usize) (Array Std.U64
+    4#usize))
+  := do
+  let i ← rime_cute.copy.TMA_MAX_RANK - 1#usize
+  if s < i
+  then
+    let i1 ← s * 8#usize
+    let i2 ← 48#usize + i1
+    let i3 ← rime_cute.copy.get_u64_le bytes i2
+    let a ← Array.update global_stride_bytes s i3
+    let s1 ← s + 1#usize
+    ok (cont (a, s1))
+  else ok (done global_stride_bytes)
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]: loop 1:
+    Source: 'crates/rime-cute/src/copy.rs', lines 595:8-598:9
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]
+    Visibility: public -/
+@[rust_loop, rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire"]
+def rime_cute.copy.TmaTiledSpec.decode_wire_loop1
+  (bytes : Slice Std.U8) (global_stride_bytes : Array Std.U64 4#usize)
+  (s : Std.Usize) :
+  Result (Array Std.U64 4#usize)
+  := do
+  loop
+    (fun (global_stride_bytes1, s1) =>
+      rime_cute.copy.TmaTiledSpec.decode_wire_loop1.body bytes
+      global_stride_bytes1 s1)
+    (global_stride_bytes, s)
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]: loop body 2:
+    Source: 'crates/rime-cute/src/copy.rs', lines 602:8-606:9
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]
+    Visibility: public -/
+@[rust_loop_body, rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire"]
+def rime_cute.copy.TmaTiledSpec.decode_wire_loop2.body
+  (bytes : Slice Std.U8) (box_dim : Array Std.U32 5#usize)
+  (element_stride : Array Std.U32 5#usize) (j : Std.Usize) :
+  Result (ControlFlow ((Array Std.U32 5#usize) × (Array Std.U32 5#usize) ×
+    Std.Usize) ((Array Std.U32 5#usize) × (Array Std.U32 5#usize)))
+  := do
+  if j < rime_cute.copy.TMA_MAX_RANK
+  then
+    let i ← j * 4#usize
+    let i1 ← 80#usize + i
+    let i2 ← rime_cute.copy.get_u32_le bytes i1
+    let a ← Array.update box_dim j i2
+    let i3 ← 100#usize + i
+    let i4 ← rime_cute.copy.get_u32_le bytes i3
+    let a1 ← Array.update element_stride j i4
+    let j1 ← j + 1#usize
+    ok (cont (a, a1, j1))
+  else ok (done (box_dim, element_stride))
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]: loop 2:
+    Source: 'crates/rime-cute/src/copy.rs', lines 602:8-606:9
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]
+    Visibility: public -/
+@[rust_loop, rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire"]
+def rime_cute.copy.TmaTiledSpec.decode_wire_loop2
+  (bytes : Slice Std.U8) (box_dim : Array Std.U32 5#usize)
+  (element_stride : Array Std.U32 5#usize) (j : Std.Usize) :
+  Result ((Array Std.U32 5#usize) × (Array Std.U32 5#usize))
+  := do
+  loop
+    (fun (box_dim1, element_stride1, j1) =>
+      rime_cute.copy.TmaTiledSpec.decode_wire_loop2.body bytes box_dim1
+      element_stride1 j1)
+    (box_dim, element_stride, j)
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]: loop body 3:
+    Source: 'crates/rime-cute/src/copy.rs', lines 623:8-628:9
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]
+    Visibility: public -/
+@[rust_loop_body, rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire"]
+def rime_cute.copy.TmaTiledSpec.decode_wire_loop3.body
+  (global_dim : Array Std.U64 5#usize) (box_dim : Array Std.U32 5#usize)
+  (element_stride : Array Std.U32 5#usize)
+  (err : Option rime_cute.copy.TmaWireError) (d : Std.Usize) :
+  Result (ControlFlow ((Option rime_cute.copy.TmaWireError) × Std.Usize)
+    (Option rime_cute.copy.TmaWireError))
+  := do
+  let b := core.option.Option.is_none err
+  if b
+  then
+    if d < rime_cute.copy.TMA_MAX_RANK
+    then
+      let i ← Array.index_usize global_dim d
+      let err1 ←
+        if i != 1#u64
+        then
+          do
+          let i1 ← lift (UScalar.cast .U32 d)
+          ok (some (rime_cute.copy.TmaWireError.NonCanonicalUnusedSlot i1))
+        else
+          do
+          let i1 ← Array.index_usize box_dim d
+          if i1 != 1#u32
+          then
+            let i2 ← lift (UScalar.cast .U32 d)
+            ok (some (rime_cute.copy.TmaWireError.NonCanonicalUnusedSlot i2))
+          else
+            let i2 ← Array.index_usize element_stride d
+            if i2 != 1#u32
+            then
+              let i3 ← lift (UScalar.cast .U32 d)
+              ok (some (rime_cute.copy.TmaWireError.NonCanonicalUnusedSlot i3))
+            else ok err
+      let d1 ← d + 1#usize
+      ok (cont (err1, d1))
+    else ok (done err)
+  else ok (done err)
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]: loop 3:
+    Source: 'crates/rime-cute/src/copy.rs', lines 623:8-628:9
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]
+    Visibility: public -/
+@[rust_loop, rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire"]
+def rime_cute.copy.TmaTiledSpec.decode_wire_loop3
+  (global_dim : Array Std.U64 5#usize) (box_dim : Array Std.U32 5#usize)
+  (element_stride : Array Std.U32 5#usize)
+  (err : Option rime_cute.copy.TmaWireError) (d : Std.Usize) :
+  Result (Option rime_cute.copy.TmaWireError)
+  := do
+  loop
+    (fun (err1, d1) => rime_cute.copy.TmaTiledSpec.decode_wire_loop3.body
+      global_dim box_dim element_stride err1 d1)
+    (err, d)
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]: loop body 4:
+    Source: 'crates/rime-cute/src/copy.rs', lines 630:8-635:9
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]
+    Visibility: public -/
+@[rust_loop_body, rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire"]
+def rime_cute.copy.TmaTiledSpec.decode_wire_loop4.body
+  (global_stride_bytes : Array Std.U64 4#usize)
+  (err : Option rime_cute.copy.TmaWireError) (su : Std.Usize) :
+  Result (ControlFlow ((Option rime_cute.copy.TmaWireError) × Std.Usize)
+    (Option rime_cute.copy.TmaWireError))
+  := do
+  let b := core.option.Option.is_none err
+  if b
+  then
+    let i ← rime_cute.copy.TMA_MAX_RANK - 1#usize
+    if su < i
+    then
+      let i1 ← Array.index_usize global_stride_bytes su
+      let err1 ←
+        if i1 != 0#u64
+        then
+          do
+          let i2 ← su + 1#usize
+          let i3 ← lift (UScalar.cast .U32 i2)
+          ok (some (rime_cute.copy.TmaWireError.NonCanonicalUnusedSlot i3))
+        else ok err
+      let su1 ← su + 1#usize
+      ok (cont (err1, su1))
+    else ok (done err)
+  else ok (done err)
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]: loop 4:
+    Source: 'crates/rime-cute/src/copy.rs', lines 630:8-635:9
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]
+    Visibility: public -/
+@[rust_loop, rust_fun
+  "rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire"]
+def rime_cute.copy.TmaTiledSpec.decode_wire_loop4
+  (global_stride_bytes : Array Std.U64 4#usize)
+  (err : Option rime_cute.copy.TmaWireError) (su : Std.Usize) :
+  Result (Option rime_cute.copy.TmaWireError)
+  := do
+  loop
+    (fun (err1, su1) => rime_cute.copy.TmaTiledSpec.decode_wire_loop4.body
+      global_stride_bytes err1 su1)
+    (err, su)
+
+/-- [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]:
+    Source: 'crates/rime-cute/src/copy.rs', lines 573:4-573:66
+    Name pattern: [rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire]
+    Visibility: public -/
+@[rust_fun "rime_cute::copy::{rime_cute::copy::TmaTiledSpec}::decode_wire"]
+def rime_cute.copy.TmaTiledSpec.decode_wire
+  (bytes : Slice Std.U8) :
+  Result (core.result.Result rime_cute.copy.TmaTiledSpec
+    rime_cute.copy.TmaWireError)
+  := do
+  let i := Slice.len bytes
+  if i < rime_cute.copy.TMA_SPEC_WIRE_BYTES
+  then ok (core.result.Result.Err rime_cute.copy.TmaWireError.UnexpectedEof)
+  else
+    let i1 := Slice.len bytes
+    if i1 > rime_cute.copy.TMA_SPEC_WIRE_BYTES
+    then ok (core.result.Result.Err rime_cute.copy.TmaWireError.TrailingBytes)
+    else
+      let rank ← rime_cute.copy.get_u32_le bytes 0#usize
+      if rank = 0#u32
+      then
+        ok (core.result.Result.Err (rime_cute.copy.TmaWireError.InvalidRank
+          rank))
+      else
+        let i2 ← lift (UScalar.cast .Usize rank)
+        if i2 > rime_cute.copy.TMA_MAX_RANK
+        then
+          ok (core.result.Result.Err (rime_cute.copy.TmaWireError.InvalidRank
+            rank))
+        else
+          let dt_code ← rime_cute.copy.get_u32_le bytes 4#usize
+          let o ← rime_cute.copy.TmaDataType.from_code dt_code
+          let r ←
+            core.option.Option.ok_or o
+              (rime_cute.copy.TmaWireError.UnknownDataType dt_code)
+          let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+          match cf with
+          | core.ops.control_flow.ControlFlow.Continue val =>
+            let global_dim := Array.repeat 5#usize 1#u64
+            let global_dim1 ←
+              rime_cute.copy.TmaTiledSpec.decode_wire_loop0 bytes global_dim
+                0#usize
+            let global_stride_bytes := Array.repeat 4#usize 0#u64
+            let global_stride_bytes1 ←
+              rime_cute.copy.TmaTiledSpec.decode_wire_loop1 bytes
+                global_stride_bytes 0#usize
+            let box_dim := Array.repeat 5#usize 1#u32
+            let element_stride := Array.repeat 5#usize 1#u32
+            let (box_dim1, element_stride1) ←
+              rime_cute.copy.TmaTiledSpec.decode_wire_loop2 bytes box_dim
+                element_stride 0#usize
+            let interleave_code ← rime_cute.copy.get_u32_le bytes 120#usize
+            let o1 ← rime_cute.copy.TmaInterleave.from_code interleave_code
+            let r1 ←
+              core.option.Option.ok_or o1
+                (rime_cute.copy.TmaWireError.UnknownInterleave interleave_code)
+            let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+            match cf1 with
+            | core.ops.control_flow.ControlFlow.Continue val1 =>
+              let swizzle_code ← rime_cute.copy.get_u32_le bytes 124#usize
+              let o2 ← rime_cute.swizzle.TmaSwizzle.from_code swizzle_code
+              let r2 ←
+                core.option.Option.ok_or o2
+                  (rime_cute.copy.TmaWireError.UnknownSwizzle swizzle_code)
+              let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+              match cf2 with
+              | core.ops.control_flow.ControlFlow.Continue val2 =>
+                let l2_code ← rime_cute.copy.get_u32_le bytes 128#usize
+                let o3 ← rime_cute.copy.TmaL2Promotion.from_code l2_code
+                let r3 ←
+                  core.option.Option.ok_or o3
+                    (rime_cute.copy.TmaWireError.UnknownL2Promotion l2_code)
+                let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+                match cf3 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  let oob_code ← rime_cute.copy.get_u32_le bytes 132#usize
+                  let o4 ← rime_cute.copy.TmaOobFill.from_code oob_code
+                  let r4 ←
+                    core.option.Option.ok_or o4
+                      (rime_cute.copy.TmaWireError.UnknownOobFill oob_code)
+                  let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+                  match cf4 with
+                  | core.ops.control_flow.ControlFlow.Continue val4 =>
+                    let rank_usize ← lift (UScalar.cast .Usize rank)
+                    let err ←
+                      rime_cute.copy.TmaTiledSpec.decode_wire_loop3 global_dim1
+                        box_dim1 element_stride1 none rank_usize
+                    let su ← rank_usize - 1#usize
+                    let err1 ←
+                      rime_cute.copy.TmaTiledSpec.decode_wire_loop4
+                        global_stride_bytes1 err su
+                    match err1 with
+                    | none =>
+                      ok (core.result.Result.Ok
+                        {
+                          rank,
+                          data_type := val,
+                          global_dim := global_dim1,
+                          global_stride_bytes := global_stride_bytes1,
+                          box_dim := box_dim1,
+                          element_stride := element_stride1,
+                          interleave := val1,
+                          swizzle := val2,
+                          l2_promotion := val3,
+                          oob_fill := val4
+                        })
+                    | some e => ok (core.result.Result.Err e)
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                      rime_cute.copy.TmaTiledSpec (core.convert.FromSame
+                      rime_cute.copy.TmaWireError) residual
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    rime_cute.copy.TmaTiledSpec (core.convert.FromSame
+                    rime_cute.copy.TmaWireError) residual
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                  rime_cute.copy.TmaTiledSpec (core.convert.FromSame
+                  rime_cute.copy.TmaWireError) residual
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                rime_cute.copy.TmaTiledSpec (core.convert.FromSame
+                rime_cute.copy.TmaWireError) residual
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              rime_cute.copy.TmaTiledSpec (core.convert.FromSame
+              rime_cute.copy.TmaWireError) residual
+
+/-- [rime_cute::storage::{rime_cute::storage::SmemStorage}::new]:
+    Source: 'crates/rime-cute/src/storage.rs', lines 17:4-17:65
+    Name pattern: [rime_cute::storage::{rime_cute::storage::SmemStorage}::new]
+    Visibility: public -/
+@[rust_fun "rime_cute::storage::{rime_cute::storage::SmemStorage}::new"]
+def rime_cute.storage.SmemStorage.new
+  (alignment : Std.U32) :
+  Result (core.result.Result rime_cute.storage.SmemStorage
+    rime_cute.layout.LayoutError)
+  := do
+  if alignment = 0#u32
+  then ok (core.result.Result.Err rime_cute.layout.LayoutError.ZeroExtent)
+  else ok (core.result.Result.Ok { «end» := 0#u32, alignment })
+
+/-- [rime_cute::storage::{rime_cute::storage::SmemStorage}::bytes]:
+    Source: 'crates/rime-cute/src/storage.rs', lines 25:4-25:35
+    Name pattern: [rime_cute::storage::{rime_cute::storage::SmemStorage}::bytes]
+    Visibility: public -/
+@[rust_fun "rime_cute::storage::{rime_cute::storage::SmemStorage}::bytes"]
+def rime_cute.storage.SmemStorage.bytes
+  (self : rime_cute.storage.SmemStorage) : Result Std.U32 := do
+  ok self.end
+
+/-- [rime_cute::storage::{rime_cute::storage::SmemStorage}::extend_to]:
+    Source: 'crates/rime-cute/src/storage.rs', lines 29:4-29:71
+    Name pattern: [rime_cute::storage::{rime_cute::storage::SmemStorage}::extend_to] -/
+@[rust_fun "rime_cute::storage::{rime_cute::storage::SmemStorage}::extend_to"]
+def rime_cute.storage.SmemStorage.extend_to
+  (self : rime_cute.storage.SmemStorage) («end» : Std.U32) :
+  Result ((core.result.Result Std.U32 rime_cute.layout.LayoutError) ×
+    rime_cute.storage.SmemStorage)
+  := do
+  let rest ← «end» % self.alignment
+  let padding ← if rest = 0#u32
+                  then ok 0#u32
+                  else self.alignment - rest
+  let o ← lift (U32.checked_add «end» padding)
+  match o with
+  | none =>
+    ok (core.result.Result.Err rime_cute.layout.LayoutError.Overflow, self)
+  | some next =>
+    ok (core.result.Result.Ok self.end, { self with «end» := next })
+
+/-- [rime_cute::storage::{rime_cute::storage::SmemStorage}::tile]:
+    Source: 'crates/rime-cute/src/storage.rs', lines 43:4-43:105
+    Name pattern: [rime_cute::storage::{rime_cute::storage::SmemStorage}::tile]
+    Visibility: public -/
+@[rust_fun "rime_cute::storage::{rime_cute::storage::SmemStorage}::tile"]
+def rime_cute.storage.SmemStorage.tile
+  (self : rime_cute.storage.SmemStorage) (rows : Std.U32) (columns : Std.U32)
+  (element_bytes : Std.U32) :
+  Result ((core.result.Result Std.U32 rime_cute.layout.LayoutError) ×
+    rime_cute.storage.SmemStorage)
+  := do
+  let o ← lift (U32.checked_mul rows columns)
+  match o with
+  | none =>
+    ok (core.result.Result.Err rime_cute.layout.LayoutError.Overflow, self)
+  | some elements =>
+    let o1 ← lift (U32.checked_mul elements element_bytes)
+    match o1 with
+    | none =>
+      ok (core.result.Result.Err rime_cute.layout.LayoutError.Overflow, self)
+    | some bytes =>
+      let o2 ← lift (U32.checked_add self.end bytes)
+      match o2 with
+      | none =>
+        ok (core.result.Result.Err rime_cute.layout.LayoutError.Overflow, self)
+      | some «end» => rime_cute.storage.SmemStorage.extend_to self «end»
+
+/-- [rime_cute::storage::{rime_cute::storage::SmemStorage}::overlay]:
+    Source: 'crates/rime-cute/src/storage.rs', lines 58:4-58:75
+    Name pattern: [rime_cute::storage::{rime_cute::storage::SmemStorage}::overlay]
+    Visibility: public -/
+@[rust_fun "rime_cute::storage::{rime_cute::storage::SmemStorage}::overlay"]
+def rime_cute.storage.SmemStorage.overlay
+  (self : rime_cute.storage.SmemStorage)
+  (other : rime_cute.storage.SmemStorage) :
+  Result ((core.result.Result Unit rime_cute.layout.LayoutError) ×
+    rime_cute.storage.SmemStorage)
+  := do
+  if other.end <= self.end
+  then ok (core.result.Result.Ok (), self)
+  else
+    let (r, self1) ← rime_cute.storage.SmemStorage.extend_to self other.end
+    match r with
+    | core.result.Result.Ok _ => ok (core.result.Result.Ok (), self1)
+    | core.result.Result.Err error => ok (core.result.Result.Err error, self1)
+
+/-- [rime_cute::swizzle::{impl core::cmp::PartialEq<rime_cute::swizzle::TmaSwizzle> for rime_cute::swizzle::TmaSwizzle}::eq]:
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 236:29-236:38
+    Name pattern: [rime_cute::swizzle::{core::cmp::PartialEq<rime_cute::swizzle::TmaSwizzle, rime_cute::swizzle::TmaSwizzle>}::eq]
+    Visibility: public -/
+@[rust_fun
+  "rime_cute::swizzle::{core::cmp::PartialEq<rime_cute::swizzle::TmaSwizzle, rime_cute::swizzle::TmaSwizzle>}::eq"]
+def rime_cute.swizzle.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle.eq
+  (self : rime_cute.swizzle.TmaSwizzle) (other : rime_cute.swizzle.TmaSwizzle)
+  :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [rime_cute::swizzle::{impl core::cmp::PartialEq<rime_cute::swizzle::TmaSwizzle> for rime_cute::swizzle::TmaSwizzle}]
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 236:29-236:38
+    Name pattern: [core::cmp::PartialEq<rime_cute::swizzle::TmaSwizzle, rime_cute::swizzle::TmaSwizzle>] -/
+@[reducible, rust_trait_impl
+  "core::cmp::PartialEq<rime_cute::swizzle::TmaSwizzle, rime_cute::swizzle::TmaSwizzle>"]
+impl_def rime_cute.swizzle.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle :
+  core.cmp.PartialEq rime_cute.swizzle.TmaSwizzle rime_cute.swizzle.TmaSwizzle
+  := {
+  eq := rime_cute.swizzle.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle.eq
+  ne := core.cmp.PartialEq.ne.trait_default
+    rime_cute.swizzle.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle
+}
+
+/-- [rime_cute::swizzle::{rime_cute::swizzle::TmaSwizzle}::max_inner_box_bytes]:
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 250:4-250:57
+    Name pattern: [rime_cute::swizzle::{rime_cute::swizzle::TmaSwizzle}::max_inner_box_bytes]
+    Visibility: public -/
+@[rust_fun
+  "rime_cute::swizzle::{rime_cute::swizzle::TmaSwizzle}::max_inner_box_bytes"]
+def rime_cute.swizzle.TmaSwizzle.max_inner_box_bytes
+  (self : rime_cute.swizzle.TmaSwizzle) : Result (Option Std.U64) := do
+  match self with
+  | rime_cute.swizzle.TmaSwizzle.None => ok none
+  | rime_cute.swizzle.TmaSwizzle.B32 => ok (some 32#u64)
+  | rime_cute.swizzle.TmaSwizzle.B64 => ok (some 64#u64)
+  | rime_cute.swizzle.TmaSwizzle.B128 => ok (some 128#u64)
+  | rime_cute.swizzle.TmaSwizzle.B128Atom32B => ok (some 128#u64)
+  | rime_cute.swizzle.TmaSwizzle.B128Atom32BFlip8B => ok (some 128#u64)
+  | rime_cute.swizzle.TmaSwizzle.B128Atom64B => ok (some 128#u64)
+
+/-- [rime_cute::swizzle::{rime_cute::swizzle::TmaSwizzle}::requires_blackwell]:
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 262:4-262:49
+    Name pattern: [rime_cute::swizzle::{rime_cute::swizzle::TmaSwizzle}::requires_blackwell]
+    Visibility: public -/
+@[rust_fun
+  "rime_cute::swizzle::{rime_cute::swizzle::TmaSwizzle}::requires_blackwell"]
+def rime_cute.swizzle.TmaSwizzle.requires_blackwell
+  (self : rime_cute.swizzle.TmaSwizzle) : Result Bool := do
+  match self with
+  | rime_cute.swizzle.TmaSwizzle.None => ok false
+  | rime_cute.swizzle.TmaSwizzle.B32 => ok false
+  | rime_cute.swizzle.TmaSwizzle.B64 => ok false
+  | rime_cute.swizzle.TmaSwizzle.B128 => ok false
+  | rime_cute.swizzle.TmaSwizzle.B128Atom32B => ok true
+  | rime_cute.swizzle.TmaSwizzle.B128Atom32BFlip8B => ok true
+  | rime_cute.swizzle.TmaSwizzle.B128Atom64B => ok true
+
 /-- [rime_facts::{rime_facts::TargetSm}::min_ptx_isa]:
     Source: 'crates/rime-facts/src/lib.rs', lines 176:4-176:56
     Name pattern: [rime_facts::{rime_facts::TargetSm}::min_ptx_isa]
@@ -1060,290 +2138,290 @@ def codegen.abi.tensor_map_extents
   else ok none
 
 /-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::BufferDType}::logical_elems_per_storage]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1186:4-1205:5
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 715:4-734:5
     Visibility: public -/
 def codegen.tma.BufferDType.logical_elems_per_storage
-  (self : codegen.tma.BufferDType) (tma : codegen.tma.TmaDataType) :
+  (self : codegen.tma.BufferDType) (tma : rime_cute.copy.TmaDataType) :
   Result (Option Std.U64)
   := do
   match self with
   | codegen.tma.BufferDType.Bf16 =>
     match tma with
-    | codegen.tma.TmaDataType.Uint8 => ok none
-    | codegen.tma.TmaDataType.Uint16 => ok none
-    | codegen.tma.TmaDataType.Uint32 => ok none
-    | codegen.tma.TmaDataType.Int32 => ok none
-    | codegen.tma.TmaDataType.Uint64 => ok none
-    | codegen.tma.TmaDataType.Int64 => ok none
-    | codegen.tma.TmaDataType.Float16 => ok none
-    | codegen.tma.TmaDataType.Float32 => ok none
-    | codegen.tma.TmaDataType.Float64 => ok none
-    | codegen.tma.TmaDataType.BFloat16 => ok (some 1#u64)
-    | codegen.tma.TmaDataType.Float32Ftz => ok none
-    | codegen.tma.TmaDataType.TFloat32 => ok none
-    | codegen.tma.TmaDataType.TFloat32Ftz => ok none
-    | codegen.tma.TmaDataType.U4x16Align8B => ok none
-    | codegen.tma.TmaDataType.U4x16Align16B => ok none
-    | codegen.tma.TmaDataType.U6x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.Uint8 => ok none
+    | rime_cute.copy.TmaDataType.Uint16 => ok none
+    | rime_cute.copy.TmaDataType.Uint32 => ok none
+    | rime_cute.copy.TmaDataType.Int32 => ok none
+    | rime_cute.copy.TmaDataType.Uint64 => ok none
+    | rime_cute.copy.TmaDataType.Int64 => ok none
+    | rime_cute.copy.TmaDataType.Float16 => ok none
+    | rime_cute.copy.TmaDataType.Float32 => ok none
+    | rime_cute.copy.TmaDataType.Float64 => ok none
+    | rime_cute.copy.TmaDataType.BFloat16 => ok (some 1#u64)
+    | rime_cute.copy.TmaDataType.Float32Ftz => ok none
+    | rime_cute.copy.TmaDataType.TFloat32 => ok none
+    | rime_cute.copy.TmaDataType.TFloat32Ftz => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align8B => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.U6x16Align16B => ok none
   | codegen.tma.BufferDType.F16 =>
     match tma with
-    | codegen.tma.TmaDataType.Uint8 => ok none
-    | codegen.tma.TmaDataType.Uint16 => ok none
-    | codegen.tma.TmaDataType.Uint32 => ok none
-    | codegen.tma.TmaDataType.Int32 => ok none
-    | codegen.tma.TmaDataType.Uint64 => ok none
-    | codegen.tma.TmaDataType.Int64 => ok none
-    | codegen.tma.TmaDataType.Float16 => ok (some 1#u64)
-    | codegen.tma.TmaDataType.Float32 => ok none
-    | codegen.tma.TmaDataType.Float64 => ok none
-    | codegen.tma.TmaDataType.BFloat16 => ok none
-    | codegen.tma.TmaDataType.Float32Ftz => ok none
-    | codegen.tma.TmaDataType.TFloat32 => ok none
-    | codegen.tma.TmaDataType.TFloat32Ftz => ok none
-    | codegen.tma.TmaDataType.U4x16Align8B => ok none
-    | codegen.tma.TmaDataType.U4x16Align16B => ok none
-    | codegen.tma.TmaDataType.U6x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.Uint8 => ok none
+    | rime_cute.copy.TmaDataType.Uint16 => ok none
+    | rime_cute.copy.TmaDataType.Uint32 => ok none
+    | rime_cute.copy.TmaDataType.Int32 => ok none
+    | rime_cute.copy.TmaDataType.Uint64 => ok none
+    | rime_cute.copy.TmaDataType.Int64 => ok none
+    | rime_cute.copy.TmaDataType.Float16 => ok (some 1#u64)
+    | rime_cute.copy.TmaDataType.Float32 => ok none
+    | rime_cute.copy.TmaDataType.Float64 => ok none
+    | rime_cute.copy.TmaDataType.BFloat16 => ok none
+    | rime_cute.copy.TmaDataType.Float32Ftz => ok none
+    | rime_cute.copy.TmaDataType.TFloat32 => ok none
+    | rime_cute.copy.TmaDataType.TFloat32Ftz => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align8B => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.U6x16Align16B => ok none
   | codegen.tma.BufferDType.F32 =>
     match tma with
-    | codegen.tma.TmaDataType.Uint8 => ok none
-    | codegen.tma.TmaDataType.Uint16 => ok none
-    | codegen.tma.TmaDataType.Uint32 => ok none
-    | codegen.tma.TmaDataType.Int32 => ok none
-    | codegen.tma.TmaDataType.Uint64 => ok none
-    | codegen.tma.TmaDataType.Int64 => ok none
-    | codegen.tma.TmaDataType.Float16 => ok none
-    | codegen.tma.TmaDataType.Float32 => ok (some 1#u64)
-    | codegen.tma.TmaDataType.Float64 => ok none
-    | codegen.tma.TmaDataType.BFloat16 => ok none
-    | codegen.tma.TmaDataType.Float32Ftz => ok none
-    | codegen.tma.TmaDataType.TFloat32 => ok (some 1#u64)
-    | codegen.tma.TmaDataType.TFloat32Ftz => ok none
-    | codegen.tma.TmaDataType.U4x16Align8B => ok none
-    | codegen.tma.TmaDataType.U4x16Align16B => ok none
-    | codegen.tma.TmaDataType.U6x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.Uint8 => ok none
+    | rime_cute.copy.TmaDataType.Uint16 => ok none
+    | rime_cute.copy.TmaDataType.Uint32 => ok none
+    | rime_cute.copy.TmaDataType.Int32 => ok none
+    | rime_cute.copy.TmaDataType.Uint64 => ok none
+    | rime_cute.copy.TmaDataType.Int64 => ok none
+    | rime_cute.copy.TmaDataType.Float16 => ok none
+    | rime_cute.copy.TmaDataType.Float32 => ok (some 1#u64)
+    | rime_cute.copy.TmaDataType.Float64 => ok none
+    | rime_cute.copy.TmaDataType.BFloat16 => ok none
+    | rime_cute.copy.TmaDataType.Float32Ftz => ok none
+    | rime_cute.copy.TmaDataType.TFloat32 => ok (some 1#u64)
+    | rime_cute.copy.TmaDataType.TFloat32Ftz => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align8B => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.U6x16Align16B => ok none
   | codegen.tma.BufferDType.F64 =>
     match tma with
-    | codegen.tma.TmaDataType.Uint8 => ok none
-    | codegen.tma.TmaDataType.Uint16 => ok none
-    | codegen.tma.TmaDataType.Uint32 => ok none
-    | codegen.tma.TmaDataType.Int32 => ok none
-    | codegen.tma.TmaDataType.Uint64 => ok none
-    | codegen.tma.TmaDataType.Int64 => ok none
-    | codegen.tma.TmaDataType.Float16 => ok none
-    | codegen.tma.TmaDataType.Float32 => ok none
-    | codegen.tma.TmaDataType.Float64 => ok (some 1#u64)
-    | codegen.tma.TmaDataType.BFloat16 => ok none
-    | codegen.tma.TmaDataType.Float32Ftz => ok none
-    | codegen.tma.TmaDataType.TFloat32 => ok none
-    | codegen.tma.TmaDataType.TFloat32Ftz => ok none
-    | codegen.tma.TmaDataType.U4x16Align8B => ok none
-    | codegen.tma.TmaDataType.U4x16Align16B => ok none
-    | codegen.tma.TmaDataType.U6x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.Uint8 => ok none
+    | rime_cute.copy.TmaDataType.Uint16 => ok none
+    | rime_cute.copy.TmaDataType.Uint32 => ok none
+    | rime_cute.copy.TmaDataType.Int32 => ok none
+    | rime_cute.copy.TmaDataType.Uint64 => ok none
+    | rime_cute.copy.TmaDataType.Int64 => ok none
+    | rime_cute.copy.TmaDataType.Float16 => ok none
+    | rime_cute.copy.TmaDataType.Float32 => ok none
+    | rime_cute.copy.TmaDataType.Float64 => ok (some 1#u64)
+    | rime_cute.copy.TmaDataType.BFloat16 => ok none
+    | rime_cute.copy.TmaDataType.Float32Ftz => ok none
+    | rime_cute.copy.TmaDataType.TFloat32 => ok none
+    | rime_cute.copy.TmaDataType.TFloat32Ftz => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align8B => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.U6x16Align16B => ok none
   | codegen.tma.BufferDType.F8E4M3Fn =>
     match tma with
-    | codegen.tma.TmaDataType.Uint8 => ok (some 1#u64)
-    | codegen.tma.TmaDataType.Uint16 => ok none
-    | codegen.tma.TmaDataType.Uint32 => ok none
-    | codegen.tma.TmaDataType.Int32 => ok none
-    | codegen.tma.TmaDataType.Uint64 => ok none
-    | codegen.tma.TmaDataType.Int64 => ok none
-    | codegen.tma.TmaDataType.Float16 => ok none
-    | codegen.tma.TmaDataType.Float32 => ok none
-    | codegen.tma.TmaDataType.Float64 => ok none
-    | codegen.tma.TmaDataType.BFloat16 => ok none
-    | codegen.tma.TmaDataType.Float32Ftz => ok none
-    | codegen.tma.TmaDataType.TFloat32 => ok none
-    | codegen.tma.TmaDataType.TFloat32Ftz => ok none
-    | codegen.tma.TmaDataType.U4x16Align8B => ok none
-    | codegen.tma.TmaDataType.U4x16Align16B => ok none
-    | codegen.tma.TmaDataType.U6x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.Uint8 => ok (some 1#u64)
+    | rime_cute.copy.TmaDataType.Uint16 => ok none
+    | rime_cute.copy.TmaDataType.Uint32 => ok none
+    | rime_cute.copy.TmaDataType.Int32 => ok none
+    | rime_cute.copy.TmaDataType.Uint64 => ok none
+    | rime_cute.copy.TmaDataType.Int64 => ok none
+    | rime_cute.copy.TmaDataType.Float16 => ok none
+    | rime_cute.copy.TmaDataType.Float32 => ok none
+    | rime_cute.copy.TmaDataType.Float64 => ok none
+    | rime_cute.copy.TmaDataType.BFloat16 => ok none
+    | rime_cute.copy.TmaDataType.Float32Ftz => ok none
+    | rime_cute.copy.TmaDataType.TFloat32 => ok none
+    | rime_cute.copy.TmaDataType.TFloat32Ftz => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align8B => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.U6x16Align16B => ok none
   | codegen.tma.BufferDType.F8E5M2 =>
     match tma with
-    | codegen.tma.TmaDataType.Uint8 => ok (some 1#u64)
-    | codegen.tma.TmaDataType.Uint16 => ok none
-    | codegen.tma.TmaDataType.Uint32 => ok none
-    | codegen.tma.TmaDataType.Int32 => ok none
-    | codegen.tma.TmaDataType.Uint64 => ok none
-    | codegen.tma.TmaDataType.Int64 => ok none
-    | codegen.tma.TmaDataType.Float16 => ok none
-    | codegen.tma.TmaDataType.Float32 => ok none
-    | codegen.tma.TmaDataType.Float64 => ok none
-    | codegen.tma.TmaDataType.BFloat16 => ok none
-    | codegen.tma.TmaDataType.Float32Ftz => ok none
-    | codegen.tma.TmaDataType.TFloat32 => ok none
-    | codegen.tma.TmaDataType.TFloat32Ftz => ok none
-    | codegen.tma.TmaDataType.U4x16Align8B => ok none
-    | codegen.tma.TmaDataType.U4x16Align16B => ok none
-    | codegen.tma.TmaDataType.U6x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.Uint8 => ok (some 1#u64)
+    | rime_cute.copy.TmaDataType.Uint16 => ok none
+    | rime_cute.copy.TmaDataType.Uint32 => ok none
+    | rime_cute.copy.TmaDataType.Int32 => ok none
+    | rime_cute.copy.TmaDataType.Uint64 => ok none
+    | rime_cute.copy.TmaDataType.Int64 => ok none
+    | rime_cute.copy.TmaDataType.Float16 => ok none
+    | rime_cute.copy.TmaDataType.Float32 => ok none
+    | rime_cute.copy.TmaDataType.Float64 => ok none
+    | rime_cute.copy.TmaDataType.BFloat16 => ok none
+    | rime_cute.copy.TmaDataType.Float32Ftz => ok none
+    | rime_cute.copy.TmaDataType.TFloat32 => ok none
+    | rime_cute.copy.TmaDataType.TFloat32Ftz => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align8B => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.U6x16Align16B => ok none
   | codegen.tma.BufferDType.U8 =>
     match tma with
-    | codegen.tma.TmaDataType.Uint8 => ok (some 1#u64)
-    | codegen.tma.TmaDataType.Uint16 => ok none
-    | codegen.tma.TmaDataType.Uint32 => ok none
-    | codegen.tma.TmaDataType.Int32 => ok none
-    | codegen.tma.TmaDataType.Uint64 => ok none
-    | codegen.tma.TmaDataType.Int64 => ok none
-    | codegen.tma.TmaDataType.Float16 => ok none
-    | codegen.tma.TmaDataType.Float32 => ok none
-    | codegen.tma.TmaDataType.Float64 => ok none
-    | codegen.tma.TmaDataType.BFloat16 => ok none
-    | codegen.tma.TmaDataType.Float32Ftz => ok none
-    | codegen.tma.TmaDataType.TFloat32 => ok none
-    | codegen.tma.TmaDataType.TFloat32Ftz => ok none
-    | codegen.tma.TmaDataType.U4x16Align8B => ok (some 2#u64)
-    | codegen.tma.TmaDataType.U4x16Align16B => ok (some 2#u64)
-    | codegen.tma.TmaDataType.U6x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.Uint8 => ok (some 1#u64)
+    | rime_cute.copy.TmaDataType.Uint16 => ok none
+    | rime_cute.copy.TmaDataType.Uint32 => ok none
+    | rime_cute.copy.TmaDataType.Int32 => ok none
+    | rime_cute.copy.TmaDataType.Uint64 => ok none
+    | rime_cute.copy.TmaDataType.Int64 => ok none
+    | rime_cute.copy.TmaDataType.Float16 => ok none
+    | rime_cute.copy.TmaDataType.Float32 => ok none
+    | rime_cute.copy.TmaDataType.Float64 => ok none
+    | rime_cute.copy.TmaDataType.BFloat16 => ok none
+    | rime_cute.copy.TmaDataType.Float32Ftz => ok none
+    | rime_cute.copy.TmaDataType.TFloat32 => ok none
+    | rime_cute.copy.TmaDataType.TFloat32Ftz => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align8B => ok (some 2#u64)
+    | rime_cute.copy.TmaDataType.U4x16Align16B => ok (some 2#u64)
+    | rime_cute.copy.TmaDataType.U6x16Align16B => ok none
   | codegen.tma.BufferDType.U16 =>
     match tma with
-    | codegen.tma.TmaDataType.Uint8 => ok none
-    | codegen.tma.TmaDataType.Uint16 => ok (some 1#u64)
-    | codegen.tma.TmaDataType.Uint32 => ok none
-    | codegen.tma.TmaDataType.Int32 => ok none
-    | codegen.tma.TmaDataType.Uint64 => ok none
-    | codegen.tma.TmaDataType.Int64 => ok none
-    | codegen.tma.TmaDataType.Float16 => ok none
-    | codegen.tma.TmaDataType.Float32 => ok none
-    | codegen.tma.TmaDataType.Float64 => ok none
-    | codegen.tma.TmaDataType.BFloat16 => ok none
-    | codegen.tma.TmaDataType.Float32Ftz => ok none
-    | codegen.tma.TmaDataType.TFloat32 => ok none
-    | codegen.tma.TmaDataType.TFloat32Ftz => ok none
-    | codegen.tma.TmaDataType.U4x16Align8B => ok none
-    | codegen.tma.TmaDataType.U4x16Align16B => ok none
-    | codegen.tma.TmaDataType.U6x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.Uint8 => ok none
+    | rime_cute.copy.TmaDataType.Uint16 => ok (some 1#u64)
+    | rime_cute.copy.TmaDataType.Uint32 => ok none
+    | rime_cute.copy.TmaDataType.Int32 => ok none
+    | rime_cute.copy.TmaDataType.Uint64 => ok none
+    | rime_cute.copy.TmaDataType.Int64 => ok none
+    | rime_cute.copy.TmaDataType.Float16 => ok none
+    | rime_cute.copy.TmaDataType.Float32 => ok none
+    | rime_cute.copy.TmaDataType.Float64 => ok none
+    | rime_cute.copy.TmaDataType.BFloat16 => ok none
+    | rime_cute.copy.TmaDataType.Float32Ftz => ok none
+    | rime_cute.copy.TmaDataType.TFloat32 => ok none
+    | rime_cute.copy.TmaDataType.TFloat32Ftz => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align8B => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.U6x16Align16B => ok none
   | codegen.tma.BufferDType.S32 =>
     match tma with
-    | codegen.tma.TmaDataType.Uint8 => ok none
-    | codegen.tma.TmaDataType.Uint16 => ok none
-    | codegen.tma.TmaDataType.Uint32 => ok none
-    | codegen.tma.TmaDataType.Int32 => ok (some 1#u64)
-    | codegen.tma.TmaDataType.Uint64 => ok none
-    | codegen.tma.TmaDataType.Int64 => ok none
-    | codegen.tma.TmaDataType.Float16 => ok none
-    | codegen.tma.TmaDataType.Float32 => ok none
-    | codegen.tma.TmaDataType.Float64 => ok none
-    | codegen.tma.TmaDataType.BFloat16 => ok none
-    | codegen.tma.TmaDataType.Float32Ftz => ok none
-    | codegen.tma.TmaDataType.TFloat32 => ok none
-    | codegen.tma.TmaDataType.TFloat32Ftz => ok none
-    | codegen.tma.TmaDataType.U4x16Align8B => ok none
-    | codegen.tma.TmaDataType.U4x16Align16B => ok none
-    | codegen.tma.TmaDataType.U6x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.Uint8 => ok none
+    | rime_cute.copy.TmaDataType.Uint16 => ok none
+    | rime_cute.copy.TmaDataType.Uint32 => ok none
+    | rime_cute.copy.TmaDataType.Int32 => ok (some 1#u64)
+    | rime_cute.copy.TmaDataType.Uint64 => ok none
+    | rime_cute.copy.TmaDataType.Int64 => ok none
+    | rime_cute.copy.TmaDataType.Float16 => ok none
+    | rime_cute.copy.TmaDataType.Float32 => ok none
+    | rime_cute.copy.TmaDataType.Float64 => ok none
+    | rime_cute.copy.TmaDataType.BFloat16 => ok none
+    | rime_cute.copy.TmaDataType.Float32Ftz => ok none
+    | rime_cute.copy.TmaDataType.TFloat32 => ok none
+    | rime_cute.copy.TmaDataType.TFloat32Ftz => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align8B => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.U6x16Align16B => ok none
   | codegen.tma.BufferDType.U32 =>
     match tma with
-    | codegen.tma.TmaDataType.Uint8 => ok none
-    | codegen.tma.TmaDataType.Uint16 => ok none
-    | codegen.tma.TmaDataType.Uint32 => ok (some 1#u64)
-    | codegen.tma.TmaDataType.Int32 => ok none
-    | codegen.tma.TmaDataType.Uint64 => ok none
-    | codegen.tma.TmaDataType.Int64 => ok none
-    | codegen.tma.TmaDataType.Float16 => ok none
-    | codegen.tma.TmaDataType.Float32 => ok none
-    | codegen.tma.TmaDataType.Float64 => ok none
-    | codegen.tma.TmaDataType.BFloat16 => ok none
-    | codegen.tma.TmaDataType.Float32Ftz => ok none
-    | codegen.tma.TmaDataType.TFloat32 => ok none
-    | codegen.tma.TmaDataType.TFloat32Ftz => ok none
-    | codegen.tma.TmaDataType.U4x16Align8B => ok none
-    | codegen.tma.TmaDataType.U4x16Align16B => ok none
-    | codegen.tma.TmaDataType.U6x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.Uint8 => ok none
+    | rime_cute.copy.TmaDataType.Uint16 => ok none
+    | rime_cute.copy.TmaDataType.Uint32 => ok (some 1#u64)
+    | rime_cute.copy.TmaDataType.Int32 => ok none
+    | rime_cute.copy.TmaDataType.Uint64 => ok none
+    | rime_cute.copy.TmaDataType.Int64 => ok none
+    | rime_cute.copy.TmaDataType.Float16 => ok none
+    | rime_cute.copy.TmaDataType.Float32 => ok none
+    | rime_cute.copy.TmaDataType.Float64 => ok none
+    | rime_cute.copy.TmaDataType.BFloat16 => ok none
+    | rime_cute.copy.TmaDataType.Float32Ftz => ok none
+    | rime_cute.copy.TmaDataType.TFloat32 => ok none
+    | rime_cute.copy.TmaDataType.TFloat32Ftz => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align8B => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.U6x16Align16B => ok none
   | codegen.tma.BufferDType.S64 =>
     match tma with
-    | codegen.tma.TmaDataType.Uint8 => ok none
-    | codegen.tma.TmaDataType.Uint16 => ok none
-    | codegen.tma.TmaDataType.Uint32 => ok none
-    | codegen.tma.TmaDataType.Int32 => ok none
-    | codegen.tma.TmaDataType.Uint64 => ok none
-    | codegen.tma.TmaDataType.Int64 => ok (some 1#u64)
-    | codegen.tma.TmaDataType.Float16 => ok none
-    | codegen.tma.TmaDataType.Float32 => ok none
-    | codegen.tma.TmaDataType.Float64 => ok none
-    | codegen.tma.TmaDataType.BFloat16 => ok none
-    | codegen.tma.TmaDataType.Float32Ftz => ok none
-    | codegen.tma.TmaDataType.TFloat32 => ok none
-    | codegen.tma.TmaDataType.TFloat32Ftz => ok none
-    | codegen.tma.TmaDataType.U4x16Align8B => ok none
-    | codegen.tma.TmaDataType.U4x16Align16B => ok none
-    | codegen.tma.TmaDataType.U6x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.Uint8 => ok none
+    | rime_cute.copy.TmaDataType.Uint16 => ok none
+    | rime_cute.copy.TmaDataType.Uint32 => ok none
+    | rime_cute.copy.TmaDataType.Int32 => ok none
+    | rime_cute.copy.TmaDataType.Uint64 => ok none
+    | rime_cute.copy.TmaDataType.Int64 => ok (some 1#u64)
+    | rime_cute.copy.TmaDataType.Float16 => ok none
+    | rime_cute.copy.TmaDataType.Float32 => ok none
+    | rime_cute.copy.TmaDataType.Float64 => ok none
+    | rime_cute.copy.TmaDataType.BFloat16 => ok none
+    | rime_cute.copy.TmaDataType.Float32Ftz => ok none
+    | rime_cute.copy.TmaDataType.TFloat32 => ok none
+    | rime_cute.copy.TmaDataType.TFloat32Ftz => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align8B => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.U6x16Align16B => ok none
   | codegen.tma.BufferDType.U64 =>
     match tma with
-    | codegen.tma.TmaDataType.Uint8 => ok none
-    | codegen.tma.TmaDataType.Uint16 => ok none
-    | codegen.tma.TmaDataType.Uint32 => ok none
-    | codegen.tma.TmaDataType.Int32 => ok none
-    | codegen.tma.TmaDataType.Uint64 => ok (some 1#u64)
-    | codegen.tma.TmaDataType.Int64 => ok none
-    | codegen.tma.TmaDataType.Float16 => ok none
-    | codegen.tma.TmaDataType.Float32 => ok none
-    | codegen.tma.TmaDataType.Float64 => ok none
-    | codegen.tma.TmaDataType.BFloat16 => ok none
-    | codegen.tma.TmaDataType.Float32Ftz => ok none
-    | codegen.tma.TmaDataType.TFloat32 => ok none
-    | codegen.tma.TmaDataType.TFloat32Ftz => ok none
-    | codegen.tma.TmaDataType.U4x16Align8B => ok none
-    | codegen.tma.TmaDataType.U4x16Align16B => ok none
-    | codegen.tma.TmaDataType.U6x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.Uint8 => ok none
+    | rime_cute.copy.TmaDataType.Uint16 => ok none
+    | rime_cute.copy.TmaDataType.Uint32 => ok none
+    | rime_cute.copy.TmaDataType.Int32 => ok none
+    | rime_cute.copy.TmaDataType.Uint64 => ok (some 1#u64)
+    | rime_cute.copy.TmaDataType.Int64 => ok none
+    | rime_cute.copy.TmaDataType.Float16 => ok none
+    | rime_cute.copy.TmaDataType.Float32 => ok none
+    | rime_cute.copy.TmaDataType.Float64 => ok none
+    | rime_cute.copy.TmaDataType.BFloat16 => ok none
+    | rime_cute.copy.TmaDataType.Float32Ftz => ok none
+    | rime_cute.copy.TmaDataType.TFloat32 => ok none
+    | rime_cute.copy.TmaDataType.TFloat32Ftz => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align8B => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.U6x16Align16B => ok none
   | codegen.tma.BufferDType.F4E2M1Fn =>
     match tma with
-    | codegen.tma.TmaDataType.Uint8 => ok none
-    | codegen.tma.TmaDataType.Uint16 => ok none
-    | codegen.tma.TmaDataType.Uint32 => ok none
-    | codegen.tma.TmaDataType.Int32 => ok none
-    | codegen.tma.TmaDataType.Uint64 => ok none
-    | codegen.tma.TmaDataType.Int64 => ok none
-    | codegen.tma.TmaDataType.Float16 => ok none
-    | codegen.tma.TmaDataType.Float32 => ok none
-    | codegen.tma.TmaDataType.Float64 => ok none
-    | codegen.tma.TmaDataType.BFloat16 => ok none
-    | codegen.tma.TmaDataType.Float32Ftz => ok none
-    | codegen.tma.TmaDataType.TFloat32 => ok none
-    | codegen.tma.TmaDataType.TFloat32Ftz => ok none
-    | codegen.tma.TmaDataType.U4x16Align8B => ok (some 1#u64)
-    | codegen.tma.TmaDataType.U4x16Align16B => ok (some 1#u64)
-    | codegen.tma.TmaDataType.U6x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.Uint8 => ok none
+    | rime_cute.copy.TmaDataType.Uint16 => ok none
+    | rime_cute.copy.TmaDataType.Uint32 => ok none
+    | rime_cute.copy.TmaDataType.Int32 => ok none
+    | rime_cute.copy.TmaDataType.Uint64 => ok none
+    | rime_cute.copy.TmaDataType.Int64 => ok none
+    | rime_cute.copy.TmaDataType.Float16 => ok none
+    | rime_cute.copy.TmaDataType.Float32 => ok none
+    | rime_cute.copy.TmaDataType.Float64 => ok none
+    | rime_cute.copy.TmaDataType.BFloat16 => ok none
+    | rime_cute.copy.TmaDataType.Float32Ftz => ok none
+    | rime_cute.copy.TmaDataType.TFloat32 => ok none
+    | rime_cute.copy.TmaDataType.TFloat32Ftz => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align8B => ok (some 1#u64)
+    | rime_cute.copy.TmaDataType.U4x16Align16B => ok (some 1#u64)
+    | rime_cute.copy.TmaDataType.U6x16Align16B => ok none
   | codegen.tma.BufferDType.S8 =>
     match tma with
-    | codegen.tma.TmaDataType.Uint8 => ok (some 1#u64)
-    | codegen.tma.TmaDataType.Uint16 => ok none
-    | codegen.tma.TmaDataType.Uint32 => ok none
-    | codegen.tma.TmaDataType.Int32 => ok none
-    | codegen.tma.TmaDataType.Uint64 => ok none
-    | codegen.tma.TmaDataType.Int64 => ok none
-    | codegen.tma.TmaDataType.Float16 => ok none
-    | codegen.tma.TmaDataType.Float32 => ok none
-    | codegen.tma.TmaDataType.Float64 => ok none
-    | codegen.tma.TmaDataType.BFloat16 => ok none
-    | codegen.tma.TmaDataType.Float32Ftz => ok none
-    | codegen.tma.TmaDataType.TFloat32 => ok none
-    | codegen.tma.TmaDataType.TFloat32Ftz => ok none
-    | codegen.tma.TmaDataType.U4x16Align8B => ok none
-    | codegen.tma.TmaDataType.U4x16Align16B => ok none
-    | codegen.tma.TmaDataType.U6x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.Uint8 => ok (some 1#u64)
+    | rime_cute.copy.TmaDataType.Uint16 => ok none
+    | rime_cute.copy.TmaDataType.Uint32 => ok none
+    | rime_cute.copy.TmaDataType.Int32 => ok none
+    | rime_cute.copy.TmaDataType.Uint64 => ok none
+    | rime_cute.copy.TmaDataType.Int64 => ok none
+    | rime_cute.copy.TmaDataType.Float16 => ok none
+    | rime_cute.copy.TmaDataType.Float32 => ok none
+    | rime_cute.copy.TmaDataType.Float64 => ok none
+    | rime_cute.copy.TmaDataType.BFloat16 => ok none
+    | rime_cute.copy.TmaDataType.Float32Ftz => ok none
+    | rime_cute.copy.TmaDataType.TFloat32 => ok none
+    | rime_cute.copy.TmaDataType.TFloat32Ftz => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align8B => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.U6x16Align16B => ok none
   | codegen.tma.BufferDType.F8E8M0Fnu =>
     match tma with
-    | codegen.tma.TmaDataType.Uint8 => ok (some 1#u64)
-    | codegen.tma.TmaDataType.Uint16 => ok none
-    | codegen.tma.TmaDataType.Uint32 => ok none
-    | codegen.tma.TmaDataType.Int32 => ok none
-    | codegen.tma.TmaDataType.Uint64 => ok none
-    | codegen.tma.TmaDataType.Int64 => ok none
-    | codegen.tma.TmaDataType.Float16 => ok none
-    | codegen.tma.TmaDataType.Float32 => ok none
-    | codegen.tma.TmaDataType.Float64 => ok none
-    | codegen.tma.TmaDataType.BFloat16 => ok none
-    | codegen.tma.TmaDataType.Float32Ftz => ok none
-    | codegen.tma.TmaDataType.TFloat32 => ok none
-    | codegen.tma.TmaDataType.TFloat32Ftz => ok none
-    | codegen.tma.TmaDataType.U4x16Align8B => ok none
-    | codegen.tma.TmaDataType.U4x16Align16B => ok none
-    | codegen.tma.TmaDataType.U6x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.Uint8 => ok (some 1#u64)
+    | rime_cute.copy.TmaDataType.Uint16 => ok none
+    | rime_cute.copy.TmaDataType.Uint32 => ok none
+    | rime_cute.copy.TmaDataType.Int32 => ok none
+    | rime_cute.copy.TmaDataType.Uint64 => ok none
+    | rime_cute.copy.TmaDataType.Int64 => ok none
+    | rime_cute.copy.TmaDataType.Float16 => ok none
+    | rime_cute.copy.TmaDataType.Float32 => ok none
+    | rime_cute.copy.TmaDataType.Float64 => ok none
+    | rime_cute.copy.TmaDataType.BFloat16 => ok none
+    | rime_cute.copy.TmaDataType.Float32Ftz => ok none
+    | rime_cute.copy.TmaDataType.TFloat32 => ok none
+    | rime_cute.copy.TmaDataType.TFloat32Ftz => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align8B => ok none
+    | rime_cute.copy.TmaDataType.U4x16Align16B => ok none
+    | rime_cute.copy.TmaDataType.U6x16Align16B => ok none
 
 /-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::BufferDType}::tma_inner_extent]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1211:4-1223:5
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 740:4-752:5
     Visibility: public -/
 def codegen.tma.BufferDType.tma_inner_extent
   (self : codegen.tma.BufferDType) (storage_inner : Std.U64)
-  (tma : codegen.tma.TmaDataType) :
+  (tma : rime_cute.copy.TmaDataType) :
   Result (Option Std.U64)
   := do
   let b ←
@@ -1362,22 +2440,22 @@ def codegen.tma.BufferDType.tma_inner_extent
     | codegen.tma.BufferDType.U64 => ok false
     | codegen.tma.BufferDType.F4E2M1Fn =>
       match tma with
-      | codegen.tma.TmaDataType.Uint8 => ok true
-      | codegen.tma.TmaDataType.Uint16 => ok false
-      | codegen.tma.TmaDataType.Uint32 => ok false
-      | codegen.tma.TmaDataType.Int32 => ok false
-      | codegen.tma.TmaDataType.Uint64 => ok false
-      | codegen.tma.TmaDataType.Int64 => ok false
-      | codegen.tma.TmaDataType.Float16 => ok false
-      | codegen.tma.TmaDataType.Float32 => ok false
-      | codegen.tma.TmaDataType.Float64 => ok false
-      | codegen.tma.TmaDataType.BFloat16 => ok false
-      | codegen.tma.TmaDataType.Float32Ftz => ok false
-      | codegen.tma.TmaDataType.TFloat32 => ok false
-      | codegen.tma.TmaDataType.TFloat32Ftz => ok false
-      | codegen.tma.TmaDataType.U4x16Align8B => ok false
-      | codegen.tma.TmaDataType.U4x16Align16B => ok false
-      | codegen.tma.TmaDataType.U6x16Align16B => ok false
+      | rime_cute.copy.TmaDataType.Uint8 => ok true
+      | rime_cute.copy.TmaDataType.Uint16 => ok false
+      | rime_cute.copy.TmaDataType.Uint32 => ok false
+      | rime_cute.copy.TmaDataType.Int32 => ok false
+      | rime_cute.copy.TmaDataType.Uint64 => ok false
+      | rime_cute.copy.TmaDataType.Int64 => ok false
+      | rime_cute.copy.TmaDataType.Float16 => ok false
+      | rime_cute.copy.TmaDataType.Float32 => ok false
+      | rime_cute.copy.TmaDataType.Float64 => ok false
+      | rime_cute.copy.TmaDataType.BFloat16 => ok false
+      | rime_cute.copy.TmaDataType.Float32Ftz => ok false
+      | rime_cute.copy.TmaDataType.TFloat32 => ok false
+      | rime_cute.copy.TmaDataType.TFloat32Ftz => ok false
+      | rime_cute.copy.TmaDataType.U4x16Align8B => ok false
+      | rime_cute.copy.TmaDataType.U4x16Align16B => ok false
+      | rime_cute.copy.TmaDataType.U6x16Align16B => ok false
     | codegen.tma.BufferDType.S8 => ok false
     | codegen.tma.BufferDType.F8E8M0Fnu => ok false
   if b
@@ -1393,237 +2471,112 @@ def codegen.tma.BufferDType.tma_inner_extent
     | none => ok none
     | some pack => ok (U64.checked_mul storage_inner pack)
 
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaSwizzle}::max_inner_box_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 232:4-241:5
-    Visibility: public -/
-def codegen.tma.TmaSwizzle.max_inner_box_bytes
-  (self : codegen.tma.TmaSwizzle) : Result (Option Std.U64) := do
-  match self with
-  | codegen.tma.TmaSwizzle.None => ok none
-  | codegen.tma.TmaSwizzle.B32 => ok (some 32#u64)
-  | codegen.tma.TmaSwizzle.B64 => ok (some 64#u64)
-  | codegen.tma.TmaSwizzle.B128 => ok (some 128#u64)
-  | codegen.tma.TmaSwizzle.B128Atom32B => ok (some 128#u64)
-  | codegen.tma.TmaSwizzle.B128Atom32BFlip8B => ok (some 128#u64)
-  | codegen.tma.TmaSwizzle.B128Atom64B => ok (some 128#u64)
-
-/-- [rime_ptx::codegen::tma::{impl core::cmp::PartialEq<rime_ptx::codegen::tma::TmaInterleave> for rime_ptx::codegen::tma::TmaInterleave}::eq]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 188:29-188:38
-    Visibility: public -/
-def codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
-  (self : codegen.tma.TmaInterleave) (other : codegen.tma.TmaInterleave) :
-  Result Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
-/-- Trait implementation: [rime_ptx::codegen::tma::{impl core::cmp::PartialEq<rime_ptx::codegen::tma::TmaInterleave> for rime_ptx::codegen::tma::TmaInterleave}]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 188:29-188:38 -/
-@[reducible]
-impl_def codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave :
-  core.cmp.PartialEq codegen.tma.TmaInterleave codegen.tma.TmaInterleave := {
-  eq := codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
-  ne := core.cmp.PartialEq.ne.trait_default
-    codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-}
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaDataType}::element_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 58:4-71:5
-    Visibility: public -/
-def codegen.tma.TmaDataType.element_bytes
-  (self : codegen.tma.TmaDataType) : Result (Option Std.U64) := do
-  match self with
-  | codegen.tma.TmaDataType.Uint8 => ok (some 1#u64)
-  | codegen.tma.TmaDataType.Uint16 => ok (some 2#u64)
-  | codegen.tma.TmaDataType.Uint32 => ok (some 4#u64)
-  | codegen.tma.TmaDataType.Int32 => ok (some 4#u64)
-  | codegen.tma.TmaDataType.Uint64 => ok (some 8#u64)
-  | codegen.tma.TmaDataType.Int64 => ok (some 8#u64)
-  | codegen.tma.TmaDataType.Float16 => ok (some 2#u64)
-  | codegen.tma.TmaDataType.Float32 => ok (some 4#u64)
-  | codegen.tma.TmaDataType.Float64 => ok (some 8#u64)
-  | codegen.tma.TmaDataType.BFloat16 => ok (some 2#u64)
-  | codegen.tma.TmaDataType.Float32Ftz => ok (some 4#u64)
-  | codegen.tma.TmaDataType.TFloat32 => ok (some 4#u64)
-  | codegen.tma.TmaDataType.TFloat32Ftz => ok (some 4#u64)
-  | codegen.tma.TmaDataType.U4x16Align8B => ok none
-  | codegen.tma.TmaDataType.U4x16Align16B => ok none
-  | codegen.tma.TmaDataType.U6x16Align16B => ok none
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaDataType}::inner_extent_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 76:4-99:5
-    Visibility: public -/
-def codegen.tma.TmaDataType.inner_extent_bytes
-  (self : codegen.tma.TmaDataType) (elems : Std.U64) :
-  Result (core.result.Result Std.U64 codegen.tma.TmaSpecError)
-  := do
-  let o ← codegen.tma.TmaDataType.element_bytes self
-  match o with
-  | none =>
-    if elems = 0#u64
-    then
-      ok (core.result.Result.Err (codegen.tma.TmaSpecError.InnerBoxBytesInvalid
-        0#u64))
-    else
-      let b ← core.num.U64.is_multiple_of elems 16#u64
-      if b
-      then
-        let groups ← elems / 16#u64
-        let group_bytes ←
-          match self with
-          | codegen.tma.TmaDataType.Uint8 => ok 0#u64
-          | codegen.tma.TmaDataType.Uint16 => ok 0#u64
-          | codegen.tma.TmaDataType.Uint32 => ok 0#u64
-          | codegen.tma.TmaDataType.Int32 => ok 0#u64
-          | codegen.tma.TmaDataType.Uint64 => ok 0#u64
-          | codegen.tma.TmaDataType.Int64 => ok 0#u64
-          | codegen.tma.TmaDataType.Float16 => ok 0#u64
-          | codegen.tma.TmaDataType.Float32 => ok 0#u64
-          | codegen.tma.TmaDataType.Float64 => ok 0#u64
-          | codegen.tma.TmaDataType.BFloat16 => ok 0#u64
-          | codegen.tma.TmaDataType.Float32Ftz => ok 0#u64
-          | codegen.tma.TmaDataType.TFloat32 => ok 0#u64
-          | codegen.tma.TmaDataType.TFloat32Ftz => ok 0#u64
-          | codegen.tma.TmaDataType.U4x16Align8B => ok 8#u64
-          | codegen.tma.TmaDataType.U4x16Align16B => ok 16#u64
-          | codegen.tma.TmaDataType.U6x16Align16B => ok 16#u64
-        let o1 ← lift (U64.checked_mul groups group_bytes)
-        match o1 with
-        | none =>
-          ok (core.result.Result.Err
-            codegen.tma.TmaSpecError.ArithmeticOverflow)
-        | some b1 => ok (core.result.Result.Ok b1)
-      else
-        ok (core.result.Result.Err
-          (codegen.tma.TmaSpecError.InnerBoxBytesInvalid 0#u64))
-  | some elem_bytes =>
-    let o1 ← lift (U64.checked_mul elems elem_bytes)
-    match o1 with
-    | none =>
-      ok (core.result.Result.Err codegen.tma.TmaSpecError.ArithmeticOverflow)
-    | some b => ok (core.result.Result.Ok b)
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaDataType}::inner_box_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 103:4-105:5
-    Visibility: public -/
-def codegen.tma.TmaDataType.inner_box_bytes
-  (self : codegen.tma.TmaDataType) (box_dim_0 : Std.U32) :
-  Result (core.result.Result Std.U64 codegen.tma.TmaSpecError)
-  := do
-  let i ← lift (UScalar.cast .U64 box_dim_0)
-  codegen.tma.TmaDataType.inner_extent_bytes self i
-
 /-- [rime_ptx::codegen::tma::validate_tma_inner_box]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 490:0-513:1 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 164:0-187:1 -/
 def codegen.tma.validate_tma_inner_box
-  (spec : codegen.tma.TmaTiledSpec) (req_align : Std.U64) :
-  Result (core.result.Result Unit codegen.tma.TmaSpecError)
+  (spec : rime_cute.copy.TmaTiledSpec) (req_align : Std.U64) :
+  Result (core.result.Result Unit rime_cute.copy.TmaSpecError)
   := do
   let b ←
     core.cmp.PartialEq.ne.trait_default
-      codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-      spec.interleave codegen.tma.TmaInterleave.None
+      rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
+      spec.interleave rime_cute.copy.TmaInterleave.None
   if b
   then
     let i ← Array.index_usize spec.element_stride 0#usize
     if i != 1#u32
     then
       ok (core.result.Result.Err
-        (codegen.tma.TmaSpecError.ElementStrideOutOfRange 0#u32 i))
+        (rime_cute.copy.TmaSpecError.ElementStrideOutOfRange 0#u32 i))
     else
       let i1 ← Array.index_usize spec.box_dim 0#usize
-      let r ← codegen.tma.TmaDataType.inner_box_bytes spec.data_type i1
+      let r ← rime_cute.copy.TmaDataType.inner_box_bytes spec.data_type i1
       let cf ← core.result.Result.Insts.CoreOpsTry.branch r
       match cf with
       | core.ops.control_flow.ControlFlow.Continue val =>
         if val = 0#u64
         then
           ok (core.result.Result.Err
-            (codegen.tma.TmaSpecError.InnerBoxBytesInvalid val))
+            (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid val))
         else
           let b1 ← core.num.U64.is_multiple_of val req_align
           if b1
           then
             let b2 ←
-              codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
-                spec.interleave codegen.tma.TmaInterleave.None
+              rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
+                spec.interleave rime_cute.copy.TmaInterleave.None
             if b2
             then
-              let o ← codegen.tma.TmaSwizzle.max_inner_box_bytes spec.swizzle
+              let o ←
+                rime_cute.swizzle.TmaSwizzle.max_inner_box_bytes spec.swizzle
               match o with
               | none => ok (core.result.Result.Ok ())
               | some swizzle_max =>
                 if val > swizzle_max
                 then
                   ok (core.result.Result.Err
-                    (codegen.tma.TmaSpecError.InnerBoxExceedsSwizzle val
+                    (rime_cute.copy.TmaSpecError.InnerBoxExceedsSwizzle val
                     swizzle_max))
                 else ok (core.result.Result.Ok ())
             else ok (core.result.Result.Ok ())
           else
             ok (core.result.Result.Err
-              (codegen.tma.TmaSpecError.InnerBoxBytesInvalid val))
+              (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid val))
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-          Unit (core.convert.FromSame codegen.tma.TmaSpecError) residual
+          Unit (core.convert.FromSame rime_cute.copy.TmaSpecError) residual
   else
     let i ← Array.index_usize spec.box_dim 0#usize
-    let r ← codegen.tma.TmaDataType.inner_box_bytes spec.data_type i
+    let r ← rime_cute.copy.TmaDataType.inner_box_bytes spec.data_type i
     let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
       if val = 0#u64
       then
         ok (core.result.Result.Err
-          (codegen.tma.TmaSpecError.InnerBoxBytesInvalid val))
+          (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid val))
       else
         let b1 ← core.num.U64.is_multiple_of val req_align
         if b1
         then
           let b2 ←
-            codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
-              spec.interleave codegen.tma.TmaInterleave.None
+            rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
+              spec.interleave rime_cute.copy.TmaInterleave.None
           if b2
           then
-            let o ← codegen.tma.TmaSwizzle.max_inner_box_bytes spec.swizzle
+            let o ←
+              rime_cute.swizzle.TmaSwizzle.max_inner_box_bytes spec.swizzle
             match o with
             | none => ok (core.result.Result.Ok ())
             | some swizzle_max =>
               if val > swizzle_max
               then
                 ok (core.result.Result.Err
-                  (codegen.tma.TmaSpecError.InnerBoxExceedsSwizzle val
+                  (rime_cute.copy.TmaSpecError.InnerBoxExceedsSwizzle val
                   swizzle_max))
               else ok (core.result.Result.Ok ())
           else ok (core.result.Result.Ok ())
         else
           ok (core.result.Result.Err
-            (codegen.tma.TmaSpecError.InnerBoxBytesInvalid val))
+            (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid val))
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-        Unit (core.convert.FromSame codegen.tma.TmaSpecError) residual
+        Unit (core.convert.FromSame rime_cute.copy.TmaSpecError) residual
 
 /-- [rime_ptx::codegen::tma::TMA_MAX_STRIDE_BYTES]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 26:0-26:49
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 32:0-32:49
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.tma.TMA_MAX_STRIDE_BYTES : Result Std.U64 := 1#u64 <<< 40#i32
 
-/-- [rime_ptx::codegen::tma::TMA_MAX_RANK]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 17:0-17:34
-    Visibility: public -/
-@[global_simps, irreducible]
-def codegen.tma.TMA_MAX_RANK : Std.Usize := 5#usize
-
 /-- [rime_ptx::codegen::tma::validate_tma_strides]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 461:4-475:5 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 135:4-149:5 -/
 @[rust_loop_body]
 def codegen.tma.validate_tma_strides_loop0.body
-  (spec : codegen.tma.TmaTiledSpec) (rank : Std.Usize) (req_align : Std.U64)
-  (err : Option codegen.tma.TmaSpecError) (s : Std.Usize) :
-  Result (ControlFlow ((Option codegen.tma.TmaSpecError) × Std.Usize)
-    (codegen.tma.TmaTiledSpec × (Option codegen.tma.TmaSpecError) ×
+  (spec : rime_cute.copy.TmaTiledSpec) (rank : Std.Usize) (req_align : Std.U64)
+  (err : Option rime_cute.copy.TmaSpecError) (s : Std.Usize) :
+  Result (ControlFlow ((Option rime_cute.copy.TmaSpecError) × Std.Usize)
+    (rime_cute.copy.TmaTiledSpec × (Option rime_cute.copy.TmaSpecError) ×
     Std.Usize))
   := do
   let b := core.option.Option.is_none err
@@ -1638,14 +2591,15 @@ def codegen.tma.validate_tma_strides_loop0.body
         then
           do
           let i1 ← lift (UScalar.cast .U32 s)
-          ok (some (codegen.tma.TmaSpecError.GlobalStrideOutOfRange i1 stride))
+          ok (some (rime_cute.copy.TmaSpecError.GlobalStrideOutOfRange i1
+            stride))
         else
           do
           let i1 ← codegen.tma.TMA_MAX_STRIDE_BYTES
           if stride >= i1
           then
             let i2 ← lift (UScalar.cast .U32 s)
-            ok (some (codegen.tma.TmaSpecError.GlobalStrideOutOfRange i2
+            ok (some (rime_cute.copy.TmaSpecError.GlobalStrideOutOfRange i2
               stride))
           else
             let b1 ← core.num.U64.is_multiple_of stride req_align
@@ -1653,20 +2607,20 @@ def codegen.tma.validate_tma_strides_loop0.body
             then ok err
             else
               let i2 ← lift (UScalar.cast .U32 s)
-              ok (some (codegen.tma.TmaSpecError.GlobalStrideUnaligned i2
+              ok (some (rime_cute.copy.TmaSpecError.GlobalStrideUnaligned i2
                 stride))
       ok (cont (err1, i))
     else ok (done (spec, err, s))
   else ok (done (spec, err, s))
 
 /-- [rime_ptx::codegen::tma::validate_tma_strides]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 461:4-475:5 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 135:4-149:5 -/
 @[rust_loop]
 def codegen.tma.validate_tma_strides_loop0
-  (spec : codegen.tma.TmaTiledSpec) (rank : Std.Usize) (req_align : Std.U64)
-  (err : Option codegen.tma.TmaSpecError) (s : Std.Usize) :
-  Result (codegen.tma.TmaTiledSpec × (Option codegen.tma.TmaSpecError) ×
-    Std.Usize)
+  (spec : rime_cute.copy.TmaTiledSpec) (rank : Std.Usize) (req_align : Std.U64)
+  (err : Option rime_cute.copy.TmaSpecError) (s : Std.Usize) :
+  Result (rime_cute.copy.TmaTiledSpec × (Option rime_cute.copy.TmaSpecError)
+    × Std.Usize)
   := do
   loop
     (fun (err1, s1) => codegen.tma.validate_tma_strides_loop0.body spec rank
@@ -1674,18 +2628,18 @@ def codegen.tma.validate_tma_strides_loop0
     (err, s)
 
 /-- [rime_ptx::codegen::tma::validate_tma_strides]: loop body 1:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 476:4-483:5 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 150:4-157:5 -/
 @[rust_loop_body]
 def codegen.tma.validate_tma_strides_loop1.body
-  (spec : codegen.tma.TmaTiledSpec) (err : Option codegen.tma.TmaSpecError)
-  (s : Std.Usize) :
-  Result (ControlFlow ((Option codegen.tma.TmaSpecError) × Std.Usize) (Option
-    codegen.tma.TmaSpecError))
+  (spec : rime_cute.copy.TmaTiledSpec)
+  (err : Option rime_cute.copy.TmaSpecError) (s : Std.Usize) :
+  Result (ControlFlow ((Option rime_cute.copy.TmaSpecError) × Std.Usize)
+    (Option rime_cute.copy.TmaSpecError))
   := do
   let b := core.option.Option.is_none err
   if b
   then
-    let i ← codegen.tma.TMA_MAX_RANK - 1#usize
+    let i ← rime_cute.copy.TMA_MAX_RANK - 1#usize
     if s < i
     then
       let i1 ← Array.index_usize spec.global_stride_bytes s
@@ -1695,7 +2649,7 @@ def codegen.tma.validate_tma_strides_loop1.body
           do
           let i2 ← s + 1#usize
           let i3 ← lift (UScalar.cast .U32 i2)
-          ok (some (codegen.tma.TmaSpecError.NonCanonicalUnusedSlot i3))
+          ok (some (rime_cute.copy.TmaSpecError.NonCanonicalUnusedSlot i3))
         else ok err
       let s1 ← s + 1#usize
       ok (cont (err1, s1))
@@ -1703,12 +2657,12 @@ def codegen.tma.validate_tma_strides_loop1.body
   else ok (done err)
 
 /-- [rime_ptx::codegen::tma::validate_tma_strides]: loop 1:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 476:4-483:5 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 150:4-157:5 -/
 @[rust_loop]
 def codegen.tma.validate_tma_strides_loop1
-  (spec : codegen.tma.TmaTiledSpec) (err : Option codegen.tma.TmaSpecError)
-  (s : Std.Usize) :
-  Result (Option codegen.tma.TmaSpecError)
+  (spec : rime_cute.copy.TmaTiledSpec)
+  (err : Option rime_cute.copy.TmaSpecError) (s : Std.Usize) :
+  Result (Option rime_cute.copy.TmaSpecError)
   := do
   loop
     (fun (err1, s1) => codegen.tma.validate_tma_strides_loop1.body spec err1
@@ -1716,10 +2670,11 @@ def codegen.tma.validate_tma_strides_loop1
     (err, s)
 
 /-- [rime_ptx::codegen::tma::validate_tma_strides]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 454:0-488:1 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 128:0-162:1 -/
 def codegen.tma.validate_tma_strides
-  (spec : codegen.tma.TmaTiledSpec) (rank : Std.Usize) (req_align : Std.U64) :
-  Result (core.result.Result Unit codegen.tma.TmaSpecError)
+  (spec : rime_cute.copy.TmaTiledSpec) (rank : Std.Usize) (req_align : Std.U64)
+  :
+  Result (core.result.Result Unit rime_cute.copy.TmaSpecError)
   := do
   let (spec1, err, s) ←
     codegen.tma.validate_tma_strides_loop0 spec rank req_align none 0#usize
@@ -1729,31 +2684,31 @@ def codegen.tma.validate_tma_strides
   | some e => ok (core.result.Result.Err e)
 
 /-- [rime_ptx::codegen::tma::TMA_MAX_GLOBAL_DIM]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 28:0-28:47
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 34:0-34:47
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.tma.TMA_MAX_GLOBAL_DIM : Result Std.U64 := 1#u64 <<< 32#i32
 
 /-- [rime_ptx::codegen::tma::TMA_MAX_ELEMENT_STRIDE]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 24:0-24:42
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 30:0-30:42
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.tma.TMA_MAX_ELEMENT_STRIDE : Std.U32 := 8#u32
 
 /-- [rime_ptx::codegen::tma::TMA_MAX_BOX_DIM]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 22:0-22:37
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 28:0-28:37
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.tma.TMA_MAX_BOX_DIM : Std.U32 := 256#u32
 
 /-- [rime_ptx::codegen::tma::validate_tma_dims]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 420:4-441:5 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 94:4-115:5 -/
 @[rust_loop_body]
 def codegen.tma.validate_tma_dims_loop0.body
-  (spec : codegen.tma.TmaTiledSpec) (rank : Std.Usize)
-  (err : Option codegen.tma.TmaSpecError) (d : Std.Usize) :
-  Result (ControlFlow ((Option codegen.tma.TmaSpecError) × Std.Usize)
-    (codegen.tma.TmaTiledSpec × (Option codegen.tma.TmaSpecError) ×
+  (spec : rime_cute.copy.TmaTiledSpec) (rank : Std.Usize)
+  (err : Option rime_cute.copy.TmaSpecError) (d : Std.Usize) :
+  Result (ControlFlow ((Option rime_cute.copy.TmaSpecError) × Std.Usize)
+    (rime_cute.copy.TmaTiledSpec × (Option rime_cute.copy.TmaSpecError) ×
     Std.Usize))
   := do
   let b := core.option.Option.is_none err
@@ -1769,36 +2724,38 @@ def codegen.tma.validate_tma_dims_loop0.body
         then
           do
           let i ← lift (UScalar.cast .U32 d)
-          ok (some (codegen.tma.TmaSpecError.GlobalDimOutOfRange i gdim))
+          ok (some (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange i gdim))
         else
           do
           let i ← codegen.tma.TMA_MAX_GLOBAL_DIM
           if gdim > i
           then
             let i1 ← lift (UScalar.cast .U32 d)
-            ok (some (codegen.tma.TmaSpecError.GlobalDimOutOfRange i1 gdim))
+            ok (some (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange i1 gdim))
           else
             if bdim = 0#u32
             then
               let i1 ← lift (UScalar.cast .U32 d)
-              ok (some (codegen.tma.TmaSpecError.BoxDimOutOfRange i1 bdim))
+              ok (some (rime_cute.copy.TmaSpecError.BoxDimOutOfRange i1 bdim))
             else
               if bdim > codegen.tma.TMA_MAX_BOX_DIM
               then
                 let i1 ← lift (UScalar.cast .U32 d)
-                ok (some (codegen.tma.TmaSpecError.BoxDimOutOfRange i1 bdim))
+                ok (some (rime_cute.copy.TmaSpecError.BoxDimOutOfRange i1
+                  bdim))
               else
                 if estride = 0#u32
                 then
                   let i1 ← lift (UScalar.cast .U32 d)
-                  ok (some (codegen.tma.TmaSpecError.ElementStrideOutOfRange i1
-                    estride))
+                  ok (some (rime_cute.copy.TmaSpecError.ElementStrideOutOfRange
+                    i1 estride))
                 else
                   if estride > codegen.tma.TMA_MAX_ELEMENT_STRIDE
                   then
                     let i1 ← lift (UScalar.cast .U32 d)
-                    ok (some (codegen.tma.TmaSpecError.ElementStrideOutOfRange
-                      i1 estride))
+                    ok (some
+                      (rime_cute.copy.TmaSpecError.ElementStrideOutOfRange i1
+                      estride))
                   else ok err
       let d1 ← d + 1#usize
       ok (cont (err1, d1))
@@ -1806,13 +2763,13 @@ def codegen.tma.validate_tma_dims_loop0.body
   else ok (done (spec, err, d))
 
 /-- [rime_ptx::codegen::tma::validate_tma_dims]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 420:4-441:5 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 94:4-115:5 -/
 @[rust_loop]
 def codegen.tma.validate_tma_dims_loop0
-  (spec : codegen.tma.TmaTiledSpec) (rank : Std.Usize)
-  (err : Option codegen.tma.TmaSpecError) (d : Std.Usize) :
-  Result (codegen.tma.TmaTiledSpec × (Option codegen.tma.TmaSpecError) ×
-    Std.Usize)
+  (spec : rime_cute.copy.TmaTiledSpec) (rank : Std.Usize)
+  (err : Option rime_cute.copy.TmaSpecError) (d : Std.Usize) :
+  Result (rime_cute.copy.TmaTiledSpec × (Option rime_cute.copy.TmaSpecError)
+    × Std.Usize)
   := do
   loop
     (fun (err1, d1) => codegen.tma.validate_tma_dims_loop0.body spec rank err1
@@ -1820,18 +2777,18 @@ def codegen.tma.validate_tma_dims_loop0
     (err, d)
 
 /-- [rime_ptx::codegen::tma::validate_tma_dims]: loop body 1:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 442:4-447:5 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 116:4-121:5 -/
 @[rust_loop_body]
 def codegen.tma.validate_tma_dims_loop1.body
-  (spec : codegen.tma.TmaTiledSpec) (err : Option codegen.tma.TmaSpecError)
-  (d : Std.Usize) :
-  Result (ControlFlow ((Option codegen.tma.TmaSpecError) × Std.Usize) (Option
-    codegen.tma.TmaSpecError))
+  (spec : rime_cute.copy.TmaTiledSpec)
+  (err : Option rime_cute.copy.TmaSpecError) (d : Std.Usize) :
+  Result (ControlFlow ((Option rime_cute.copy.TmaSpecError) × Std.Usize)
+    (Option rime_cute.copy.TmaSpecError))
   := do
   let b := core.option.Option.is_none err
   if b
   then
-    if d < codegen.tma.TMA_MAX_RANK
+    if d < rime_cute.copy.TMA_MAX_RANK
     then
       let i ← Array.index_usize spec.global_dim d
       let err1 ←
@@ -1839,20 +2796,20 @@ def codegen.tma.validate_tma_dims_loop1.body
         then
           do
           let i1 ← lift (UScalar.cast .U32 d)
-          ok (some (codegen.tma.TmaSpecError.NonCanonicalUnusedSlot i1))
+          ok (some (rime_cute.copy.TmaSpecError.NonCanonicalUnusedSlot i1))
         else
           do
           let i1 ← Array.index_usize spec.box_dim d
           if i1 != 1#u32
           then
             let i2 ← lift (UScalar.cast .U32 d)
-            ok (some (codegen.tma.TmaSpecError.NonCanonicalUnusedSlot i2))
+            ok (some (rime_cute.copy.TmaSpecError.NonCanonicalUnusedSlot i2))
           else
             let i2 ← Array.index_usize spec.element_stride d
             if i2 != 1#u32
             then
               let i3 ← lift (UScalar.cast .U32 d)
-              ok (some (codegen.tma.TmaSpecError.NonCanonicalUnusedSlot i3))
+              ok (some (rime_cute.copy.TmaSpecError.NonCanonicalUnusedSlot i3))
             else ok err
       let d1 ← d + 1#usize
       ok (cont (err1, d1))
@@ -1860,22 +2817,22 @@ def codegen.tma.validate_tma_dims_loop1.body
   else ok (done err)
 
 /-- [rime_ptx::codegen::tma::validate_tma_dims]: loop 1:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 442:4-447:5 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 116:4-121:5 -/
 @[rust_loop]
 def codegen.tma.validate_tma_dims_loop1
-  (spec : codegen.tma.TmaTiledSpec) (err : Option codegen.tma.TmaSpecError)
-  (d : Std.Usize) :
-  Result (Option codegen.tma.TmaSpecError)
+  (spec : rime_cute.copy.TmaTiledSpec)
+  (err : Option rime_cute.copy.TmaSpecError) (d : Std.Usize) :
+  Result (Option rime_cute.copy.TmaSpecError)
   := do
   loop
     (fun (err1, d1) => codegen.tma.validate_tma_dims_loop1.body spec err1 d1)
     (err, d)
 
 /-- [rime_ptx::codegen::tma::validate_tma_dims]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 417:0-452:1 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 91:0-126:1 -/
 def codegen.tma.validate_tma_dims
-  (spec : codegen.tma.TmaTiledSpec) (rank : Std.Usize) :
-  Result (core.result.Result Unit codegen.tma.TmaSpecError)
+  (spec : rime_cute.copy.TmaTiledSpec) (rank : Std.Usize) :
+  Result (core.result.Result Unit rime_cute.copy.TmaSpecError)
   := do
   let (spec1, err, d) ←
     codegen.tma.validate_tma_dims_loop0 spec rank none 0#usize
@@ -1885,7 +2842,7 @@ def codegen.tma.validate_tma_dims
   | some e => ok (core.result.Result.Err e)
 
 /-- [rime_ptx::codegen::tma::target_is_blackwell_tma]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 374:0-376:1
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 48:0-50:1
     Visibility: public -/
 def codegen.tma.target_is_blackwell_tma
   (target : rime_facts.TargetSm) : Result Bool := do
@@ -1898,179 +2855,78 @@ def codegen.tma.target_is_blackwell_tma
               else ok false
 
 /-- [rime_ptx::codegen::tma::target_supports_tma]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 363:0-365:1
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 37:0-39:1
     Visibility: public -/
 def codegen.tma.target_supports_tma
   (target : rime_facts.TargetSm) : Result Bool := do
   rime_facts.TargetSm.supports_tma target
 
-/-- [rime_ptx::codegen::tma::{impl core::cmp::PartialEq<rime_ptx::codegen::tma::TmaOobFill> for rime_ptx::codegen::tma::TmaOobFill}::eq]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 291:29-291:38
-    Visibility: public -/
-def codegen.tma.TmaOobFill.Insts.CoreCmpPartialEqTmaOobFill.eq
-  (self : codegen.tma.TmaOobFill) (other : codegen.tma.TmaOobFill) :
-  Result Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaSwizzle}::requires_blackwell]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 244:4-249:5
-    Visibility: public -/
-def codegen.tma.TmaSwizzle.requires_blackwell
-  (self : codegen.tma.TmaSwizzle) : Result Bool := do
-  match self with
-  | codegen.tma.TmaSwizzle.None => ok false
-  | codegen.tma.TmaSwizzle.B32 => ok false
-  | codegen.tma.TmaSwizzle.B64 => ok false
-  | codegen.tma.TmaSwizzle.B128 => ok false
-  | codegen.tma.TmaSwizzle.B128Atom32B => ok true
-  | codegen.tma.TmaSwizzle.B128Atom32BFlip8B => ok true
-  | codegen.tma.TmaSwizzle.B128Atom64B => ok true
-
-/-- [rime_ptx::codegen::tma::{impl core::cmp::PartialEq<rime_ptx::codegen::tma::TmaSwizzle> for rime_ptx::codegen::tma::TmaSwizzle}::eq]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 218:29-218:38
-    Visibility: public -/
-def codegen.tma.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle.eq
-  (self : codegen.tma.TmaSwizzle) (other : codegen.tma.TmaSwizzle) :
-  Result Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
-/-- Trait implementation: [rime_ptx::codegen::tma::{impl core::cmp::PartialEq<rime_ptx::codegen::tma::TmaSwizzle> for rime_ptx::codegen::tma::TmaSwizzle}]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 218:29-218:38 -/
-@[reducible]
-impl_def codegen.tma.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle :
-  core.cmp.PartialEq codegen.tma.TmaSwizzle codegen.tma.TmaSwizzle := {
-  eq := codegen.tma.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle.eq
-  ne := core.cmp.PartialEq.ne.trait_default
-    codegen.tma.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle
-}
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaInterleave}::required_addr_alignment]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 198:4-203:5
-    Visibility: public -/
-def codegen.tma.TmaInterleave.required_addr_alignment
-  (self : codegen.tma.TmaInterleave) : Result Std.U64 := do
-  match self with
-  | codegen.tma.TmaInterleave.None => ok 16#u64
-  | codegen.tma.TmaInterleave.B16 => ok 16#u64
-  | codegen.tma.TmaInterleave.B32 => ok 32#u64
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaDataType}::is_float_for_nan_oob]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 149:4-160:5
-    Visibility: public -/
-def codegen.tma.TmaDataType.is_float_for_nan_oob
-  (self : codegen.tma.TmaDataType) : Result Bool := do
-  match self with
-  | codegen.tma.TmaDataType.Uint8 => ok false
-  | codegen.tma.TmaDataType.Uint16 => ok false
-  | codegen.tma.TmaDataType.Uint32 => ok false
-  | codegen.tma.TmaDataType.Int32 => ok false
-  | codegen.tma.TmaDataType.Uint64 => ok false
-  | codegen.tma.TmaDataType.Int64 => ok false
-  | codegen.tma.TmaDataType.Float16 => ok true
-  | codegen.tma.TmaDataType.Float32 => ok true
-  | codegen.tma.TmaDataType.Float64 => ok true
-  | codegen.tma.TmaDataType.BFloat16 => ok true
-  | codegen.tma.TmaDataType.Float32Ftz => ok true
-  | codegen.tma.TmaDataType.TFloat32 => ok true
-  | codegen.tma.TmaDataType.TFloat32Ftz => ok true
-  | codegen.tma.TmaDataType.U4x16Align8B => ok false
-  | codegen.tma.TmaDataType.U4x16Align16B => ok false
-  | codegen.tma.TmaDataType.U6x16Align16B => ok false
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaDataType}::requires_blackwell]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 140:4-145:5
-    Visibility: public -/
-def codegen.tma.TmaDataType.requires_blackwell
-  (self : codegen.tma.TmaDataType) : Result Bool := do
-  match self with
-  | codegen.tma.TmaDataType.Uint8 => ok false
-  | codegen.tma.TmaDataType.Uint16 => ok false
-  | codegen.tma.TmaDataType.Uint32 => ok false
-  | codegen.tma.TmaDataType.Int32 => ok false
-  | codegen.tma.TmaDataType.Uint64 => ok false
-  | codegen.tma.TmaDataType.Int64 => ok false
-  | codegen.tma.TmaDataType.Float16 => ok false
-  | codegen.tma.TmaDataType.Float32 => ok false
-  | codegen.tma.TmaDataType.Float64 => ok false
-  | codegen.tma.TmaDataType.BFloat16 => ok false
-  | codegen.tma.TmaDataType.Float32Ftz => ok false
-  | codegen.tma.TmaDataType.TFloat32 => ok false
-  | codegen.tma.TmaDataType.TFloat32Ftz => ok false
-  | codegen.tma.TmaDataType.U4x16Align8B => ok true
-  | codegen.tma.TmaDataType.U4x16Align16B => ok true
-  | codegen.tma.TmaDataType.U6x16Align16B => ok true
-
 /-- [rime_ptx::codegen::tma::validate_tma_header]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 378:0-415:1 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 52:0-89:1 -/
 def codegen.tma.validate_tma_header
-  (spec : codegen.tma.TmaTiledSpec) (target : rime_facts.TargetSm)
+  (spec : rime_cute.copy.TmaTiledSpec) (target : rime_facts.TargetSm)
   (global_addr : Option Std.U64) :
-  Result (core.result.Result Std.U64 codegen.tma.TmaSpecError)
+  Result (core.result.Result Std.U64 rime_cute.copy.TmaSpecError)
   := do
   let b ← codegen.tma.target_supports_tma target
   if b
   then
-    let b1 ← codegen.tma.TmaDataType.requires_blackwell spec.data_type
+    let b1 ← rime_cute.copy.TmaDataType.requires_blackwell spec.data_type
     if b1
     then
       let b2 ← codegen.tma.target_is_blackwell_tma target
       if b2
       then
-        let b3 ← codegen.tma.TmaSwizzle.requires_blackwell spec.swizzle
+        let b3 ← rime_cute.swizzle.TmaSwizzle.requires_blackwell spec.swizzle
         if b3
         then
           if b2
           then
             if spec.rank = 0#u32
             then
-              ok (core.result.Result.Err (codegen.tma.TmaSpecError.InvalidRank
-                spec.rank))
+              ok (core.result.Result.Err
+                (rime_cute.copy.TmaSpecError.InvalidRank spec.rank))
             else
               let i ← lift (UScalar.cast .Usize spec.rank)
-              if i > codegen.tma.TMA_MAX_RANK
+              if i > rime_cute.copy.TMA_MAX_RANK
               then
                 ok (core.result.Result.Err
-                  (codegen.tma.TmaSpecError.InvalidRank spec.rank))
+                  (rime_cute.copy.TmaSpecError.InvalidRank spec.rank))
               else
                 let b4 ←
-                  codegen.tma.TmaOobFill.Insts.CoreCmpPartialEqTmaOobFill.eq
-                    spec.oob_fill codegen.tma.TmaOobFill.NanRequestZeroFma
+                  rime_cute.copy.TmaOobFill.Insts.CoreCmpPartialEqTmaOobFill.eq
+                    spec.oob_fill rime_cute.copy.TmaOobFill.NanRequestZeroFma
                 if b4
                 then
                   let b5 ←
-                    codegen.tma.TmaDataType.is_float_for_nan_oob spec.data_type
+                    rime_cute.copy.TmaDataType.is_float_for_nan_oob
+                      spec.data_type
                   if b5
                   then
                     let b6 ←
-                      codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
-                        spec.interleave codegen.tma.TmaInterleave.B32
+                      rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
+                        spec.interleave rime_cute.copy.TmaInterleave.B32
                     if b6
                     then
                       let b7 ←
                         core.cmp.PartialEq.ne.trait_default
-                          codegen.tma.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle
-                          spec.swizzle codegen.tma.TmaSwizzle.B32
+                          rime_cute.swizzle.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle
+                          spec.swizzle rime_cute.swizzle.TmaSwizzle.B32
                       if b7
                       then
                         ok (core.result.Result.Err
-                          codegen.tma.TmaSpecError.InterleaveB32RequiresSwizzleB32)
+                          rime_cute.copy.TmaSpecError.InterleaveB32RequiresSwizzleB32)
                       else
                         if b1
                         then
                           let b8 ←
                             core.cmp.PartialEq.ne.trait_default
-                              codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                              spec.interleave codegen.tma.TmaInterleave.None
+                              rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
+                              spec.interleave rime_cute.copy.TmaInterleave.None
                           if b8
                           then
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.InnerBoxBytesInvalid
+                              (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
                               0#u64))
                           else
                             if b1
@@ -2080,7 +2936,7 @@ def codegen.tma.validate_tma_header
                               if i1 = 0#u64
                               then
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                                  (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                                   0#u32 i1))
                               else
                                 let b9 ←
@@ -2088,7 +2944,7 @@ def codegen.tma.validate_tma_header
                                 if b9
                                 then
                                   let req_align ←
-                                    codegen.tma.TmaInterleave.required_addr_alignment
+                                    rime_cute.copy.TmaInterleave.required_addr_alignment
                                       spec.interleave
                                   match global_addr with
                                   | none =>
@@ -2097,7 +2953,7 @@ def codegen.tma.validate_tma_header
                                     if addr = 0#u64
                                     then
                                       ok (core.result.Result.Err
-                                        (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                        (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                         req_align))
                                     else
                                       let b10 ←
@@ -2107,15 +2963,15 @@ def codegen.tma.validate_tma_header
                                       then ok (core.result.Result.Ok req_align)
                                       else
                                         ok (core.result.Result.Err
-                                          (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                          (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                           req_align))
                                 else
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                                    (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                                     0#u32 i1))
                             else
                               let req_align ←
-                                codegen.tma.TmaInterleave.required_addr_alignment
+                                rime_cute.copy.TmaInterleave.required_addr_alignment
                                   spec.interleave
                               match global_addr with
                               | none => ok (core.result.Result.Ok req_align)
@@ -2123,7 +2979,7 @@ def codegen.tma.validate_tma_header
                                 if addr = 0#u64
                                 then
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                                 else
                                   let b9 ←
@@ -2132,7 +2988,7 @@ def codegen.tma.validate_tma_header
                                   then ok (core.result.Result.Ok req_align)
                                   else
                                     ok (core.result.Result.Err
-                                      (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                       req_align))
                         else
                           if b1
@@ -2142,14 +2998,14 @@ def codegen.tma.validate_tma_header
                             if i1 = 0#u64
                             then
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                                 0#u32 i1))
                             else
                               let b8 ← core.num.U64.is_multiple_of i1 16#u64
                               if b8
                               then
                                 let req_align ←
-                                  codegen.tma.TmaInterleave.required_addr_alignment
+                                  rime_cute.copy.TmaInterleave.required_addr_alignment
                                     spec.interleave
                                 match global_addr with
                                 | none => ok (core.result.Result.Ok req_align)
@@ -2157,7 +3013,7 @@ def codegen.tma.validate_tma_header
                                   if addr = 0#u64
                                   then
                                     ok (core.result.Result.Err
-                                      (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                       req_align))
                                   else
                                     let b9 ←
@@ -2167,15 +3023,15 @@ def codegen.tma.validate_tma_header
                                     then ok (core.result.Result.Ok req_align)
                                     else
                                       ok (core.result.Result.Err
-                                        (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                        (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                         req_align))
                               else
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                                  (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                                   0#u32 i1))
                           else
                             let req_align ←
-                              codegen.tma.TmaInterleave.required_addr_alignment
+                              rime_cute.copy.TmaInterleave.required_addr_alignment
                                 spec.interleave
                             match global_addr with
                             | none => ok (core.result.Result.Ok req_align)
@@ -2183,7 +3039,7 @@ def codegen.tma.validate_tma_header
                               if addr = 0#u64
                               then
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                               else
                                 let b8 ←
@@ -2192,19 +3048,19 @@ def codegen.tma.validate_tma_header
                                 then ok (core.result.Result.Ok req_align)
                                 else
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                     else
                       if b1
                       then
                         let b7 ←
                           core.cmp.PartialEq.ne.trait_default
-                            codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                            spec.interleave codegen.tma.TmaInterleave.None
+                            rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
+                            spec.interleave rime_cute.copy.TmaInterleave.None
                         if b7
                         then
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.InnerBoxBytesInvalid
+                            (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
                             0#u64))
                         else
                           if b1
@@ -2214,14 +3070,14 @@ def codegen.tma.validate_tma_header
                             if i1 = 0#u64
                             then
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                                 0#u32 i1))
                             else
                               let b8 ← core.num.U64.is_multiple_of i1 16#u64
                               if b8
                               then
                                 let req_align ←
-                                  codegen.tma.TmaInterleave.required_addr_alignment
+                                  rime_cute.copy.TmaInterleave.required_addr_alignment
                                     spec.interleave
                                 match global_addr with
                                 | none => ok (core.result.Result.Ok req_align)
@@ -2229,7 +3085,7 @@ def codegen.tma.validate_tma_header
                                   if addr = 0#u64
                                   then
                                     ok (core.result.Result.Err
-                                      (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                       req_align))
                                   else
                                     let b9 ←
@@ -2239,15 +3095,15 @@ def codegen.tma.validate_tma_header
                                     then ok (core.result.Result.Ok req_align)
                                     else
                                       ok (core.result.Result.Err
-                                        (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                        (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                         req_align))
                               else
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                                  (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                                   0#u32 i1))
                           else
                             let req_align ←
-                              codegen.tma.TmaInterleave.required_addr_alignment
+                              rime_cute.copy.TmaInterleave.required_addr_alignment
                                 spec.interleave
                             match global_addr with
                             | none => ok (core.result.Result.Ok req_align)
@@ -2255,7 +3111,7 @@ def codegen.tma.validate_tma_header
                               if addr = 0#u64
                               then
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                               else
                                 let b8 ←
@@ -2264,7 +3120,7 @@ def codegen.tma.validate_tma_header
                                 then ok (core.result.Result.Ok req_align)
                                 else
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                       else
                         if b1
@@ -2273,14 +3129,14 @@ def codegen.tma.validate_tma_header
                           if i1 = 0#u64
                           then
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                               0#u32 i1))
                           else
                             let b7 ← core.num.U64.is_multiple_of i1 16#u64
                             if b7
                             then
                               let req_align ←
-                                codegen.tma.TmaInterleave.required_addr_alignment
+                                rime_cute.copy.TmaInterleave.required_addr_alignment
                                   spec.interleave
                               match global_addr with
                               | none => ok (core.result.Result.Ok req_align)
@@ -2288,7 +3144,7 @@ def codegen.tma.validate_tma_header
                                 if addr = 0#u64
                                 then
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                                 else
                                   let b8 ←
@@ -2297,15 +3153,15 @@ def codegen.tma.validate_tma_header
                                   then ok (core.result.Result.Ok req_align)
                                   else
                                     ok (core.result.Result.Err
-                                      (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                       req_align))
                             else
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                                 0#u32 i1))
                         else
                           let req_align ←
-                            codegen.tma.TmaInterleave.required_addr_alignment
+                            rime_cute.copy.TmaInterleave.required_addr_alignment
                               spec.interleave
                           match global_addr with
                           | none => ok (core.result.Result.Ok req_align)
@@ -2313,7 +3169,7 @@ def codegen.tma.validate_tma_header
                             if addr = 0#u64
                             then
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                             else
                               let b7 ←
@@ -2322,36 +3178,36 @@ def codegen.tma.validate_tma_header
                               then ok (core.result.Result.Ok req_align)
                               else
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                   else
                     ok (core.result.Result.Err
-                      codegen.tma.TmaSpecError.NanOobRequiresFloatType)
+                      rime_cute.copy.TmaSpecError.NanOobRequiresFloatType)
                 else
                   let b5 ←
-                    codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
-                      spec.interleave codegen.tma.TmaInterleave.B32
+                    rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
+                      spec.interleave rime_cute.copy.TmaInterleave.B32
                   if b5
                   then
                     let b6 ←
                       core.cmp.PartialEq.ne.trait_default
-                        codegen.tma.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle
-                        spec.swizzle codegen.tma.TmaSwizzle.B32
+                        rime_cute.swizzle.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle
+                        spec.swizzle rime_cute.swizzle.TmaSwizzle.B32
                     if b6
                     then
                       ok (core.result.Result.Err
-                        codegen.tma.TmaSpecError.InterleaveB32RequiresSwizzleB32)
+                        rime_cute.copy.TmaSpecError.InterleaveB32RequiresSwizzleB32)
                     else
                       if b1
                       then
                         let b7 ←
                           core.cmp.PartialEq.ne.trait_default
-                            codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                            spec.interleave codegen.tma.TmaInterleave.None
+                            rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
+                            spec.interleave rime_cute.copy.TmaInterleave.None
                         if b7
                         then
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.InnerBoxBytesInvalid
+                            (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
                             0#u64))
                         else
                           if b1
@@ -2361,14 +3217,14 @@ def codegen.tma.validate_tma_header
                             if i1 = 0#u64
                             then
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                                 0#u32 i1))
                             else
                               let b8 ← core.num.U64.is_multiple_of i1 16#u64
                               if b8
                               then
                                 let req_align ←
-                                  codegen.tma.TmaInterleave.required_addr_alignment
+                                  rime_cute.copy.TmaInterleave.required_addr_alignment
                                     spec.interleave
                                 match global_addr with
                                 | none => ok (core.result.Result.Ok req_align)
@@ -2376,7 +3232,7 @@ def codegen.tma.validate_tma_header
                                   if addr = 0#u64
                                   then
                                     ok (core.result.Result.Err
-                                      (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                       req_align))
                                   else
                                     let b9 ←
@@ -2386,15 +3242,15 @@ def codegen.tma.validate_tma_header
                                     then ok (core.result.Result.Ok req_align)
                                     else
                                       ok (core.result.Result.Err
-                                        (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                        (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                         req_align))
                               else
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                                  (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                                   0#u32 i1))
                           else
                             let req_align ←
-                              codegen.tma.TmaInterleave.required_addr_alignment
+                              rime_cute.copy.TmaInterleave.required_addr_alignment
                                 spec.interleave
                             match global_addr with
                             | none => ok (core.result.Result.Ok req_align)
@@ -2402,7 +3258,7 @@ def codegen.tma.validate_tma_header
                               if addr = 0#u64
                               then
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                               else
                                 let b8 ←
@@ -2411,7 +3267,7 @@ def codegen.tma.validate_tma_header
                                 then ok (core.result.Result.Ok req_align)
                                 else
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                       else
                         if b1
@@ -2420,14 +3276,14 @@ def codegen.tma.validate_tma_header
                           if i1 = 0#u64
                           then
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                               0#u32 i1))
                           else
                             let b7 ← core.num.U64.is_multiple_of i1 16#u64
                             if b7
                             then
                               let req_align ←
-                                codegen.tma.TmaInterleave.required_addr_alignment
+                                rime_cute.copy.TmaInterleave.required_addr_alignment
                                   spec.interleave
                               match global_addr with
                               | none => ok (core.result.Result.Ok req_align)
@@ -2435,7 +3291,7 @@ def codegen.tma.validate_tma_header
                                 if addr = 0#u64
                                 then
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                                 else
                                   let b8 ←
@@ -2444,15 +3300,15 @@ def codegen.tma.validate_tma_header
                                   then ok (core.result.Result.Ok req_align)
                                   else
                                     ok (core.result.Result.Err
-                                      (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                       req_align))
                             else
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                                 0#u32 i1))
                         else
                           let req_align ←
-                            codegen.tma.TmaInterleave.required_addr_alignment
+                            rime_cute.copy.TmaInterleave.required_addr_alignment
                               spec.interleave
                           match global_addr with
                           | none => ok (core.result.Result.Ok req_align)
@@ -2460,7 +3316,7 @@ def codegen.tma.validate_tma_header
                             if addr = 0#u64
                             then
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                             else
                               let b7 ←
@@ -2469,19 +3325,19 @@ def codegen.tma.validate_tma_header
                               then ok (core.result.Result.Ok req_align)
                               else
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                   else
                     if b1
                     then
                       let b6 ←
                         core.cmp.PartialEq.ne.trait_default
-                          codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                          spec.interleave codegen.tma.TmaInterleave.None
+                          rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
+                          spec.interleave rime_cute.copy.TmaInterleave.None
                       if b6
                       then
                         ok (core.result.Result.Err
-                          (codegen.tma.TmaSpecError.InnerBoxBytesInvalid
+                          (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
                           0#u64))
                       else
                         if b1
@@ -2490,14 +3346,14 @@ def codegen.tma.validate_tma_header
                           if i1 = 0#u64
                           then
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                               0#u32 i1))
                           else
                             let b7 ← core.num.U64.is_multiple_of i1 16#u64
                             if b7
                             then
                               let req_align ←
-                                codegen.tma.TmaInterleave.required_addr_alignment
+                                rime_cute.copy.TmaInterleave.required_addr_alignment
                                   spec.interleave
                               match global_addr with
                               | none => ok (core.result.Result.Ok req_align)
@@ -2505,7 +3361,7 @@ def codegen.tma.validate_tma_header
                                 if addr = 0#u64
                                 then
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                                 else
                                   let b8 ←
@@ -2514,15 +3370,15 @@ def codegen.tma.validate_tma_header
                                   then ok (core.result.Result.Ok req_align)
                                   else
                                     ok (core.result.Result.Err
-                                      (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                       req_align))
                             else
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                                 0#u32 i1))
                         else
                           let req_align ←
-                            codegen.tma.TmaInterleave.required_addr_alignment
+                            rime_cute.copy.TmaInterleave.required_addr_alignment
                               spec.interleave
                           match global_addr with
                           | none => ok (core.result.Result.Ok req_align)
@@ -2530,7 +3386,7 @@ def codegen.tma.validate_tma_header
                             if addr = 0#u64
                             then
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                             else
                               let b7 ←
@@ -2539,7 +3395,7 @@ def codegen.tma.validate_tma_header
                               then ok (core.result.Result.Ok req_align)
                               else
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                     else
                       if b1
@@ -2548,14 +3404,14 @@ def codegen.tma.validate_tma_header
                         if i1 = 0#u64
                         then
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32
-                            i1))
+                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
+                            0#u32 i1))
                         else
                           let b6 ← core.num.U64.is_multiple_of i1 16#u64
                           if b6
                           then
                             let req_align ←
-                              codegen.tma.TmaInterleave.required_addr_alignment
+                              rime_cute.copy.TmaInterleave.required_addr_alignment
                                 spec.interleave
                             match global_addr with
                             | none => ok (core.result.Result.Ok req_align)
@@ -2563,7 +3419,7 @@ def codegen.tma.validate_tma_header
                               if addr = 0#u64
                               then
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                               else
                                 let b7 ←
@@ -2572,15 +3428,15 @@ def codegen.tma.validate_tma_header
                                 then ok (core.result.Result.Ok req_align)
                                 else
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                           else
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                               0#u32 i1))
                       else
                         let req_align ←
-                          codegen.tma.TmaInterleave.required_addr_alignment
+                          rime_cute.copy.TmaInterleave.required_addr_alignment
                             spec.interleave
                         match global_addr with
                         | none => ok (core.result.Result.Ok req_align)
@@ -2588,7 +3444,7 @@ def codegen.tma.validate_tma_header
                           if addr = 0#u64
                           then
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                               req_align))
                           else
                             let b6 ←
@@ -2597,56 +3453,57 @@ def codegen.tma.validate_tma_header
                             then ok (core.result.Result.Ok req_align)
                             else
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
           else
             ok (core.result.Result.Err
-              codegen.tma.TmaSpecError.SwizzleRequiresBlackwell)
+              rime_cute.copy.TmaSpecError.SwizzleRequiresBlackwell)
         else
           if spec.rank = 0#u32
           then
-            ok (core.result.Result.Err (codegen.tma.TmaSpecError.InvalidRank
+            ok (core.result.Result.Err (rime_cute.copy.TmaSpecError.InvalidRank
               spec.rank))
           else
             let i ← lift (UScalar.cast .Usize spec.rank)
-            if i > codegen.tma.TMA_MAX_RANK
+            if i > rime_cute.copy.TMA_MAX_RANK
             then
-              ok (core.result.Result.Err (codegen.tma.TmaSpecError.InvalidRank
-                spec.rank))
+              ok (core.result.Result.Err
+                (rime_cute.copy.TmaSpecError.InvalidRank spec.rank))
             else
               let b4 ←
-                codegen.tma.TmaOobFill.Insts.CoreCmpPartialEqTmaOobFill.eq
-                  spec.oob_fill codegen.tma.TmaOobFill.NanRequestZeroFma
+                rime_cute.copy.TmaOobFill.Insts.CoreCmpPartialEqTmaOobFill.eq
+                  spec.oob_fill rime_cute.copy.TmaOobFill.NanRequestZeroFma
               if b4
               then
                 let b5 ←
-                  codegen.tma.TmaDataType.is_float_for_nan_oob spec.data_type
+                  rime_cute.copy.TmaDataType.is_float_for_nan_oob
+                    spec.data_type
                 if b5
                 then
                   let b6 ←
-                    codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
-                      spec.interleave codegen.tma.TmaInterleave.B32
+                    rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
+                      spec.interleave rime_cute.copy.TmaInterleave.B32
                   if b6
                   then
                     let b7 ←
                       core.cmp.PartialEq.ne.trait_default
-                        codegen.tma.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle
-                        spec.swizzle codegen.tma.TmaSwizzle.B32
+                        rime_cute.swizzle.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle
+                        spec.swizzle rime_cute.swizzle.TmaSwizzle.B32
                     if b7
                     then
                       ok (core.result.Result.Err
-                        codegen.tma.TmaSpecError.InterleaveB32RequiresSwizzleB32)
+                        rime_cute.copy.TmaSpecError.InterleaveB32RequiresSwizzleB32)
                     else
                       if b1
                       then
                         let b8 ←
                           core.cmp.PartialEq.ne.trait_default
-                            codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                            spec.interleave codegen.tma.TmaInterleave.None
+                            rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
+                            spec.interleave rime_cute.copy.TmaInterleave.None
                         if b8
                         then
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.InnerBoxBytesInvalid
+                            (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
                             0#u64))
                         else
                           if b1
@@ -2656,14 +3513,14 @@ def codegen.tma.validate_tma_header
                             if i1 = 0#u64
                             then
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                                 0#u32 i1))
                             else
                               let b9 ← core.num.U64.is_multiple_of i1 16#u64
                               if b9
                               then
                                 let req_align ←
-                                  codegen.tma.TmaInterleave.required_addr_alignment
+                                  rime_cute.copy.TmaInterleave.required_addr_alignment
                                     spec.interleave
                                 match global_addr with
                                 | none => ok (core.result.Result.Ok req_align)
@@ -2671,7 +3528,7 @@ def codegen.tma.validate_tma_header
                                   if addr = 0#u64
                                   then
                                     ok (core.result.Result.Err
-                                      (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                       req_align))
                                   else
                                     let b10 ←
@@ -2681,15 +3538,15 @@ def codegen.tma.validate_tma_header
                                     then ok (core.result.Result.Ok req_align)
                                     else
                                       ok (core.result.Result.Err
-                                        (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                        (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                         req_align))
                               else
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                                  (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                                   0#u32 i1))
                           else
                             let req_align ←
-                              codegen.tma.TmaInterleave.required_addr_alignment
+                              rime_cute.copy.TmaInterleave.required_addr_alignment
                                 spec.interleave
                             match global_addr with
                             | none => ok (core.result.Result.Ok req_align)
@@ -2697,7 +3554,7 @@ def codegen.tma.validate_tma_header
                               if addr = 0#u64
                               then
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                               else
                                 let b9 ←
@@ -2706,7 +3563,7 @@ def codegen.tma.validate_tma_header
                                 then ok (core.result.Result.Ok req_align)
                                 else
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                       else
                         if b1
@@ -2715,14 +3572,14 @@ def codegen.tma.validate_tma_header
                           if i1 = 0#u64
                           then
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                               0#u32 i1))
                           else
                             let b8 ← core.num.U64.is_multiple_of i1 16#u64
                             if b8
                             then
                               let req_align ←
-                                codegen.tma.TmaInterleave.required_addr_alignment
+                                rime_cute.copy.TmaInterleave.required_addr_alignment
                                   spec.interleave
                               match global_addr with
                               | none => ok (core.result.Result.Ok req_align)
@@ -2730,7 +3587,7 @@ def codegen.tma.validate_tma_header
                                 if addr = 0#u64
                                 then
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                                 else
                                   let b9 ←
@@ -2739,15 +3596,15 @@ def codegen.tma.validate_tma_header
                                   then ok (core.result.Result.Ok req_align)
                                   else
                                     ok (core.result.Result.Err
-                                      (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                       req_align))
                             else
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                                 0#u32 i1))
                         else
                           let req_align ←
-                            codegen.tma.TmaInterleave.required_addr_alignment
+                            rime_cute.copy.TmaInterleave.required_addr_alignment
                               spec.interleave
                           match global_addr with
                           | none => ok (core.result.Result.Ok req_align)
@@ -2755,7 +3612,7 @@ def codegen.tma.validate_tma_header
                             if addr = 0#u64
                             then
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                             else
                               let b8 ←
@@ -2764,19 +3621,19 @@ def codegen.tma.validate_tma_header
                               then ok (core.result.Result.Ok req_align)
                               else
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                   else
                     if b1
                     then
                       let b7 ←
                         core.cmp.PartialEq.ne.trait_default
-                          codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                          spec.interleave codegen.tma.TmaInterleave.None
+                          rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
+                          spec.interleave rime_cute.copy.TmaInterleave.None
                       if b7
                       then
                         ok (core.result.Result.Err
-                          (codegen.tma.TmaSpecError.InnerBoxBytesInvalid
+                          (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
                           0#u64))
                       else
                         if b1
@@ -2785,14 +3642,14 @@ def codegen.tma.validate_tma_header
                           if i1 = 0#u64
                           then
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                               0#u32 i1))
                           else
                             let b8 ← core.num.U64.is_multiple_of i1 16#u64
                             if b8
                             then
                               let req_align ←
-                                codegen.tma.TmaInterleave.required_addr_alignment
+                                rime_cute.copy.TmaInterleave.required_addr_alignment
                                   spec.interleave
                               match global_addr with
                               | none => ok (core.result.Result.Ok req_align)
@@ -2800,7 +3657,7 @@ def codegen.tma.validate_tma_header
                                 if addr = 0#u64
                                 then
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                                 else
                                   let b9 ←
@@ -2809,15 +3666,15 @@ def codegen.tma.validate_tma_header
                                   then ok (core.result.Result.Ok req_align)
                                   else
                                     ok (core.result.Result.Err
-                                      (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                       req_align))
                             else
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                                 0#u32 i1))
                         else
                           let req_align ←
-                            codegen.tma.TmaInterleave.required_addr_alignment
+                            rime_cute.copy.TmaInterleave.required_addr_alignment
                               spec.interleave
                           match global_addr with
                           | none => ok (core.result.Result.Ok req_align)
@@ -2825,7 +3682,7 @@ def codegen.tma.validate_tma_header
                             if addr = 0#u64
                             then
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                             else
                               let b8 ←
@@ -2834,7 +3691,7 @@ def codegen.tma.validate_tma_header
                               then ok (core.result.Result.Ok req_align)
                               else
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                     else
                       if b1
@@ -2843,14 +3700,14 @@ def codegen.tma.validate_tma_header
                         if i1 = 0#u64
                         then
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32
-                            i1))
+                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
+                            0#u32 i1))
                         else
                           let b7 ← core.num.U64.is_multiple_of i1 16#u64
                           if b7
                           then
                             let req_align ←
-                              codegen.tma.TmaInterleave.required_addr_alignment
+                              rime_cute.copy.TmaInterleave.required_addr_alignment
                                 spec.interleave
                             match global_addr with
                             | none => ok (core.result.Result.Ok req_align)
@@ -2858,7 +3715,7 @@ def codegen.tma.validate_tma_header
                               if addr = 0#u64
                               then
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                               else
                                 let b8 ←
@@ -2867,15 +3724,15 @@ def codegen.tma.validate_tma_header
                                 then ok (core.result.Result.Ok req_align)
                                 else
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                           else
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                               0#u32 i1))
                       else
                         let req_align ←
-                          codegen.tma.TmaInterleave.required_addr_alignment
+                          rime_cute.copy.TmaInterleave.required_addr_alignment
                             spec.interleave
                         match global_addr with
                         | none => ok (core.result.Result.Ok req_align)
@@ -2883,7 +3740,7 @@ def codegen.tma.validate_tma_header
                           if addr = 0#u64
                           then
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                               req_align))
                           else
                             let b7 ←
@@ -2892,36 +3749,36 @@ def codegen.tma.validate_tma_header
                             then ok (core.result.Result.Ok req_align)
                             else
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                 else
                   ok (core.result.Result.Err
-                    codegen.tma.TmaSpecError.NanOobRequiresFloatType)
+                    rime_cute.copy.TmaSpecError.NanOobRequiresFloatType)
               else
                 let b5 ←
-                  codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
-                    spec.interleave codegen.tma.TmaInterleave.B32
+                  rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
+                    spec.interleave rime_cute.copy.TmaInterleave.B32
                 if b5
                 then
                   let b6 ←
                     core.cmp.PartialEq.ne.trait_default
-                      codegen.tma.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle
-                      spec.swizzle codegen.tma.TmaSwizzle.B32
+                      rime_cute.swizzle.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle
+                      spec.swizzle rime_cute.swizzle.TmaSwizzle.B32
                   if b6
                   then
                     ok (core.result.Result.Err
-                      codegen.tma.TmaSpecError.InterleaveB32RequiresSwizzleB32)
+                      rime_cute.copy.TmaSpecError.InterleaveB32RequiresSwizzleB32)
                   else
                     if b1
                     then
                       let b7 ←
                         core.cmp.PartialEq.ne.trait_default
-                          codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                          spec.interleave codegen.tma.TmaInterleave.None
+                          rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
+                          spec.interleave rime_cute.copy.TmaInterleave.None
                       if b7
                       then
                         ok (core.result.Result.Err
-                          (codegen.tma.TmaSpecError.InnerBoxBytesInvalid
+                          (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
                           0#u64))
                       else
                         if b1
@@ -2930,14 +3787,14 @@ def codegen.tma.validate_tma_header
                           if i1 = 0#u64
                           then
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                               0#u32 i1))
                           else
                             let b8 ← core.num.U64.is_multiple_of i1 16#u64
                             if b8
                             then
                               let req_align ←
-                                codegen.tma.TmaInterleave.required_addr_alignment
+                                rime_cute.copy.TmaInterleave.required_addr_alignment
                                   spec.interleave
                               match global_addr with
                               | none => ok (core.result.Result.Ok req_align)
@@ -2945,7 +3802,7 @@ def codegen.tma.validate_tma_header
                                 if addr = 0#u64
                                 then
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                                 else
                                   let b9 ←
@@ -2954,15 +3811,15 @@ def codegen.tma.validate_tma_header
                                   then ok (core.result.Result.Ok req_align)
                                   else
                                     ok (core.result.Result.Err
-                                      (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                       req_align))
                             else
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                                 0#u32 i1))
                         else
                           let req_align ←
-                            codegen.tma.TmaInterleave.required_addr_alignment
+                            rime_cute.copy.TmaInterleave.required_addr_alignment
                               spec.interleave
                           match global_addr with
                           | none => ok (core.result.Result.Ok req_align)
@@ -2970,7 +3827,7 @@ def codegen.tma.validate_tma_header
                             if addr = 0#u64
                             then
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                             else
                               let b8 ←
@@ -2979,7 +3836,7 @@ def codegen.tma.validate_tma_header
                               then ok (core.result.Result.Ok req_align)
                               else
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                     else
                       if b1
@@ -2988,14 +3845,14 @@ def codegen.tma.validate_tma_header
                         if i1 = 0#u64
                         then
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32
-                            i1))
+                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
+                            0#u32 i1))
                         else
                           let b7 ← core.num.U64.is_multiple_of i1 16#u64
                           if b7
                           then
                             let req_align ←
-                              codegen.tma.TmaInterleave.required_addr_alignment
+                              rime_cute.copy.TmaInterleave.required_addr_alignment
                                 spec.interleave
                             match global_addr with
                             | none => ok (core.result.Result.Ok req_align)
@@ -3003,7 +3860,7 @@ def codegen.tma.validate_tma_header
                               if addr = 0#u64
                               then
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                               else
                                 let b8 ←
@@ -3012,15 +3869,15 @@ def codegen.tma.validate_tma_header
                                 then ok (core.result.Result.Ok req_align)
                                 else
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                           else
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                               0#u32 i1))
                       else
                         let req_align ←
-                          codegen.tma.TmaInterleave.required_addr_alignment
+                          rime_cute.copy.TmaInterleave.required_addr_alignment
                             spec.interleave
                         match global_addr with
                         | none => ok (core.result.Result.Ok req_align)
@@ -3028,7 +3885,7 @@ def codegen.tma.validate_tma_header
                           if addr = 0#u64
                           then
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                               req_align))
                           else
                             let b7 ←
@@ -3037,19 +3894,20 @@ def codegen.tma.validate_tma_header
                             then ok (core.result.Result.Ok req_align)
                             else
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                 else
                   if b1
                   then
                     let b6 ←
                       core.cmp.PartialEq.ne.trait_default
-                        codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                        spec.interleave codegen.tma.TmaInterleave.None
+                        rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
+                        spec.interleave rime_cute.copy.TmaInterleave.None
                     if b6
                     then
                       ok (core.result.Result.Err
-                        (codegen.tma.TmaSpecError.InnerBoxBytesInvalid 0#u64))
+                        (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
+                        0#u64))
                     else
                       if b1
                       then
@@ -3057,14 +3915,14 @@ def codegen.tma.validate_tma_header
                         if i1 = 0#u64
                         then
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32
-                            i1))
+                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
+                            0#u32 i1))
                         else
                           let b7 ← core.num.U64.is_multiple_of i1 16#u64
                           if b7
                           then
                             let req_align ←
-                              codegen.tma.TmaInterleave.required_addr_alignment
+                              rime_cute.copy.TmaInterleave.required_addr_alignment
                                 spec.interleave
                             match global_addr with
                             | none => ok (core.result.Result.Ok req_align)
@@ -3072,7 +3930,7 @@ def codegen.tma.validate_tma_header
                               if addr = 0#u64
                               then
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                               else
                                 let b8 ←
@@ -3081,15 +3939,15 @@ def codegen.tma.validate_tma_header
                                 then ok (core.result.Result.Ok req_align)
                                 else
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                           else
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                               0#u32 i1))
                       else
                         let req_align ←
-                          codegen.tma.TmaInterleave.required_addr_alignment
+                          rime_cute.copy.TmaInterleave.required_addr_alignment
                             spec.interleave
                         match global_addr with
                         | none => ok (core.result.Result.Ok req_align)
@@ -3097,7 +3955,7 @@ def codegen.tma.validate_tma_header
                           if addr = 0#u64
                           then
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                               req_align))
                           else
                             let b7 ←
@@ -3106,7 +3964,7 @@ def codegen.tma.validate_tma_header
                             then ok (core.result.Result.Ok req_align)
                             else
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                   else
                     if b1
@@ -3115,14 +3973,14 @@ def codegen.tma.validate_tma_header
                       if i1 = 0#u64
                       then
                         ok (core.result.Result.Err
-                          (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32
-                          i1))
+                          (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
+                          0#u32 i1))
                       else
                         let b6 ← core.num.U64.is_multiple_of i1 16#u64
                         if b6
                         then
                           let req_align ←
-                            codegen.tma.TmaInterleave.required_addr_alignment
+                            rime_cute.copy.TmaInterleave.required_addr_alignment
                               spec.interleave
                           match global_addr with
                           | none => ok (core.result.Result.Ok req_align)
@@ -3130,7 +3988,7 @@ def codegen.tma.validate_tma_header
                             if addr = 0#u64
                             then
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                             else
                               let b7 ←
@@ -3139,15 +3997,15 @@ def codegen.tma.validate_tma_header
                               then ok (core.result.Result.Ok req_align)
                               else
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                         else
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32
-                            i1))
+                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
+                            0#u32 i1))
                     else
                       let req_align ←
-                        codegen.tma.TmaInterleave.required_addr_alignment
+                        rime_cute.copy.TmaInterleave.required_addr_alignment
                           spec.interleave
                       match global_addr with
                       | none => ok (core.result.Result.Ok req_align)
@@ -3155,7 +4013,7 @@ def codegen.tma.validate_tma_header
                         if addr = 0#u64
                         then
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                            (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                             req_align))
                         else
                           let b6 ← core.num.U64.is_multiple_of addr req_align
@@ -3163,13 +4021,13 @@ def codegen.tma.validate_tma_header
                           then ok (core.result.Result.Ok req_align)
                           else
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                               req_align))
       else
         ok (core.result.Result.Err
-          codegen.tma.TmaSpecError.DataTypeRequiresBlackwell)
+          rime_cute.copy.TmaSpecError.DataTypeRequiresBlackwell)
     else
-      let b2 ← codegen.tma.TmaSwizzle.requires_blackwell spec.swizzle
+      let b2 ← rime_cute.swizzle.TmaSwizzle.requires_blackwell spec.swizzle
       if b2
       then
         let b3 ← codegen.tma.target_is_blackwell_tma target
@@ -3177,48 +4035,49 @@ def codegen.tma.validate_tma_header
         then
           if spec.rank = 0#u32
           then
-            ok (core.result.Result.Err (codegen.tma.TmaSpecError.InvalidRank
+            ok (core.result.Result.Err (rime_cute.copy.TmaSpecError.InvalidRank
               spec.rank))
           else
             let i ← lift (UScalar.cast .Usize spec.rank)
-            if i > codegen.tma.TMA_MAX_RANK
+            if i > rime_cute.copy.TMA_MAX_RANK
             then
-              ok (core.result.Result.Err (codegen.tma.TmaSpecError.InvalidRank
-                spec.rank))
+              ok (core.result.Result.Err
+                (rime_cute.copy.TmaSpecError.InvalidRank spec.rank))
             else
               let b4 ←
-                codegen.tma.TmaOobFill.Insts.CoreCmpPartialEqTmaOobFill.eq
-                  spec.oob_fill codegen.tma.TmaOobFill.NanRequestZeroFma
+                rime_cute.copy.TmaOobFill.Insts.CoreCmpPartialEqTmaOobFill.eq
+                  spec.oob_fill rime_cute.copy.TmaOobFill.NanRequestZeroFma
               if b4
               then
                 let b5 ←
-                  codegen.tma.TmaDataType.is_float_for_nan_oob spec.data_type
+                  rime_cute.copy.TmaDataType.is_float_for_nan_oob
+                    spec.data_type
                 if b5
                 then
                   let b6 ←
-                    codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
-                      spec.interleave codegen.tma.TmaInterleave.B32
+                    rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
+                      spec.interleave rime_cute.copy.TmaInterleave.B32
                   if b6
                   then
                     let b7 ←
                       core.cmp.PartialEq.ne.trait_default
-                        codegen.tma.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle
-                        spec.swizzle codegen.tma.TmaSwizzle.B32
+                        rime_cute.swizzle.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle
+                        spec.swizzle rime_cute.swizzle.TmaSwizzle.B32
                     if b7
                     then
                       ok (core.result.Result.Err
-                        codegen.tma.TmaSpecError.InterleaveB32RequiresSwizzleB32)
+                        rime_cute.copy.TmaSpecError.InterleaveB32RequiresSwizzleB32)
                     else
                       if b1
                       then
                         let b8 ←
                           core.cmp.PartialEq.ne.trait_default
-                            codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                            spec.interleave codegen.tma.TmaInterleave.None
+                            rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
+                            spec.interleave rime_cute.copy.TmaInterleave.None
                         if b8
                         then
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.InnerBoxBytesInvalid
+                            (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
                             0#u64))
                         else
                           if b1
@@ -3228,14 +4087,14 @@ def codegen.tma.validate_tma_header
                             if i1 = 0#u64
                             then
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                                 0#u32 i1))
                             else
                               let b9 ← core.num.U64.is_multiple_of i1 16#u64
                               if b9
                               then
                                 let req_align ←
-                                  codegen.tma.TmaInterleave.required_addr_alignment
+                                  rime_cute.copy.TmaInterleave.required_addr_alignment
                                     spec.interleave
                                 match global_addr with
                                 | none => ok (core.result.Result.Ok req_align)
@@ -3243,7 +4102,7 @@ def codegen.tma.validate_tma_header
                                   if addr = 0#u64
                                   then
                                     ok (core.result.Result.Err
-                                      (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                       req_align))
                                   else
                                     let b10 ←
@@ -3253,15 +4112,15 @@ def codegen.tma.validate_tma_header
                                     then ok (core.result.Result.Ok req_align)
                                     else
                                       ok (core.result.Result.Err
-                                        (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                        (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                         req_align))
                               else
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                                  (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                                   0#u32 i1))
                           else
                             let req_align ←
-                              codegen.tma.TmaInterleave.required_addr_alignment
+                              rime_cute.copy.TmaInterleave.required_addr_alignment
                                 spec.interleave
                             match global_addr with
                             | none => ok (core.result.Result.Ok req_align)
@@ -3269,7 +4128,7 @@ def codegen.tma.validate_tma_header
                               if addr = 0#u64
                               then
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                               else
                                 let b9 ←
@@ -3278,7 +4137,7 @@ def codegen.tma.validate_tma_header
                                 then ok (core.result.Result.Ok req_align)
                                 else
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                       else
                         if b1
@@ -3287,14 +4146,14 @@ def codegen.tma.validate_tma_header
                           if i1 = 0#u64
                           then
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                               0#u32 i1))
                           else
                             let b8 ← core.num.U64.is_multiple_of i1 16#u64
                             if b8
                             then
                               let req_align ←
-                                codegen.tma.TmaInterleave.required_addr_alignment
+                                rime_cute.copy.TmaInterleave.required_addr_alignment
                                   spec.interleave
                               match global_addr with
                               | none => ok (core.result.Result.Ok req_align)
@@ -3302,7 +4161,7 @@ def codegen.tma.validate_tma_header
                                 if addr = 0#u64
                                 then
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                                 else
                                   let b9 ←
@@ -3311,15 +4170,15 @@ def codegen.tma.validate_tma_header
                                   then ok (core.result.Result.Ok req_align)
                                   else
                                     ok (core.result.Result.Err
-                                      (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                       req_align))
                             else
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                                 0#u32 i1))
                         else
                           let req_align ←
-                            codegen.tma.TmaInterleave.required_addr_alignment
+                            rime_cute.copy.TmaInterleave.required_addr_alignment
                               spec.interleave
                           match global_addr with
                           | none => ok (core.result.Result.Ok req_align)
@@ -3327,7 +4186,7 @@ def codegen.tma.validate_tma_header
                             if addr = 0#u64
                             then
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                             else
                               let b8 ←
@@ -3336,19 +4195,19 @@ def codegen.tma.validate_tma_header
                               then ok (core.result.Result.Ok req_align)
                               else
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                   else
                     if b1
                     then
                       let b7 ←
                         core.cmp.PartialEq.ne.trait_default
-                          codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                          spec.interleave codegen.tma.TmaInterleave.None
+                          rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
+                          spec.interleave rime_cute.copy.TmaInterleave.None
                       if b7
                       then
                         ok (core.result.Result.Err
-                          (codegen.tma.TmaSpecError.InnerBoxBytesInvalid
+                          (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
                           0#u64))
                       else
                         if b1
@@ -3357,14 +4216,14 @@ def codegen.tma.validate_tma_header
                           if i1 = 0#u64
                           then
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                               0#u32 i1))
                           else
                             let b8 ← core.num.U64.is_multiple_of i1 16#u64
                             if b8
                             then
                               let req_align ←
-                                codegen.tma.TmaInterleave.required_addr_alignment
+                                rime_cute.copy.TmaInterleave.required_addr_alignment
                                   spec.interleave
                               match global_addr with
                               | none => ok (core.result.Result.Ok req_align)
@@ -3372,7 +4231,7 @@ def codegen.tma.validate_tma_header
                                 if addr = 0#u64
                                 then
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                                 else
                                   let b9 ←
@@ -3381,15 +4240,15 @@ def codegen.tma.validate_tma_header
                                   then ok (core.result.Result.Ok req_align)
                                   else
                                     ok (core.result.Result.Err
-                                      (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                       req_align))
                             else
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                                 0#u32 i1))
                         else
                           let req_align ←
-                            codegen.tma.TmaInterleave.required_addr_alignment
+                            rime_cute.copy.TmaInterleave.required_addr_alignment
                               spec.interleave
                           match global_addr with
                           | none => ok (core.result.Result.Ok req_align)
@@ -3397,7 +4256,7 @@ def codegen.tma.validate_tma_header
                             if addr = 0#u64
                             then
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                             else
                               let b8 ←
@@ -3406,7 +4265,7 @@ def codegen.tma.validate_tma_header
                               then ok (core.result.Result.Ok req_align)
                               else
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                     else
                       if b1
@@ -3415,14 +4274,14 @@ def codegen.tma.validate_tma_header
                         if i1 = 0#u64
                         then
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32
-                            i1))
+                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
+                            0#u32 i1))
                         else
                           let b7 ← core.num.U64.is_multiple_of i1 16#u64
                           if b7
                           then
                             let req_align ←
-                              codegen.tma.TmaInterleave.required_addr_alignment
+                              rime_cute.copy.TmaInterleave.required_addr_alignment
                                 spec.interleave
                             match global_addr with
                             | none => ok (core.result.Result.Ok req_align)
@@ -3430,7 +4289,7 @@ def codegen.tma.validate_tma_header
                               if addr = 0#u64
                               then
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                               else
                                 let b8 ←
@@ -3439,15 +4298,15 @@ def codegen.tma.validate_tma_header
                                 then ok (core.result.Result.Ok req_align)
                                 else
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                           else
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                               0#u32 i1))
                       else
                         let req_align ←
-                          codegen.tma.TmaInterleave.required_addr_alignment
+                          rime_cute.copy.TmaInterleave.required_addr_alignment
                             spec.interleave
                         match global_addr with
                         | none => ok (core.result.Result.Ok req_align)
@@ -3455,7 +4314,7 @@ def codegen.tma.validate_tma_header
                           if addr = 0#u64
                           then
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                               req_align))
                           else
                             let b7 ←
@@ -3464,36 +4323,36 @@ def codegen.tma.validate_tma_header
                             then ok (core.result.Result.Ok req_align)
                             else
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                 else
                   ok (core.result.Result.Err
-                    codegen.tma.TmaSpecError.NanOobRequiresFloatType)
+                    rime_cute.copy.TmaSpecError.NanOobRequiresFloatType)
               else
                 let b5 ←
-                  codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
-                    spec.interleave codegen.tma.TmaInterleave.B32
+                  rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
+                    spec.interleave rime_cute.copy.TmaInterleave.B32
                 if b5
                 then
                   let b6 ←
                     core.cmp.PartialEq.ne.trait_default
-                      codegen.tma.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle
-                      spec.swizzle codegen.tma.TmaSwizzle.B32
+                      rime_cute.swizzle.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle
+                      spec.swizzle rime_cute.swizzle.TmaSwizzle.B32
                   if b6
                   then
                     ok (core.result.Result.Err
-                      codegen.tma.TmaSpecError.InterleaveB32RequiresSwizzleB32)
+                      rime_cute.copy.TmaSpecError.InterleaveB32RequiresSwizzleB32)
                   else
                     if b1
                     then
                       let b7 ←
                         core.cmp.PartialEq.ne.trait_default
-                          codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                          spec.interleave codegen.tma.TmaInterleave.None
+                          rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
+                          spec.interleave rime_cute.copy.TmaInterleave.None
                       if b7
                       then
                         ok (core.result.Result.Err
-                          (codegen.tma.TmaSpecError.InnerBoxBytesInvalid
+                          (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
                           0#u64))
                       else
                         if b1
@@ -3502,14 +4361,14 @@ def codegen.tma.validate_tma_header
                           if i1 = 0#u64
                           then
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                               0#u32 i1))
                           else
                             let b8 ← core.num.U64.is_multiple_of i1 16#u64
                             if b8
                             then
                               let req_align ←
-                                codegen.tma.TmaInterleave.required_addr_alignment
+                                rime_cute.copy.TmaInterleave.required_addr_alignment
                                   spec.interleave
                               match global_addr with
                               | none => ok (core.result.Result.Ok req_align)
@@ -3517,7 +4376,7 @@ def codegen.tma.validate_tma_header
                                 if addr = 0#u64
                                 then
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                                 else
                                   let b9 ←
@@ -3526,15 +4385,15 @@ def codegen.tma.validate_tma_header
                                   then ok (core.result.Result.Ok req_align)
                                   else
                                     ok (core.result.Result.Err
-                                      (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                       req_align))
                             else
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                                 0#u32 i1))
                         else
                           let req_align ←
-                            codegen.tma.TmaInterleave.required_addr_alignment
+                            rime_cute.copy.TmaInterleave.required_addr_alignment
                               spec.interleave
                           match global_addr with
                           | none => ok (core.result.Result.Ok req_align)
@@ -3542,7 +4401,7 @@ def codegen.tma.validate_tma_header
                             if addr = 0#u64
                             then
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                             else
                               let b8 ←
@@ -3551,7 +4410,7 @@ def codegen.tma.validate_tma_header
                               then ok (core.result.Result.Ok req_align)
                               else
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                     else
                       if b1
@@ -3560,14 +4419,14 @@ def codegen.tma.validate_tma_header
                         if i1 = 0#u64
                         then
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32
-                            i1))
+                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
+                            0#u32 i1))
                         else
                           let b7 ← core.num.U64.is_multiple_of i1 16#u64
                           if b7
                           then
                             let req_align ←
-                              codegen.tma.TmaInterleave.required_addr_alignment
+                              rime_cute.copy.TmaInterleave.required_addr_alignment
                                 spec.interleave
                             match global_addr with
                             | none => ok (core.result.Result.Ok req_align)
@@ -3575,7 +4434,7 @@ def codegen.tma.validate_tma_header
                               if addr = 0#u64
                               then
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                               else
                                 let b8 ←
@@ -3584,15 +4443,15 @@ def codegen.tma.validate_tma_header
                                 then ok (core.result.Result.Ok req_align)
                                 else
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                           else
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                               0#u32 i1))
                       else
                         let req_align ←
-                          codegen.tma.TmaInterleave.required_addr_alignment
+                          rime_cute.copy.TmaInterleave.required_addr_alignment
                             spec.interleave
                         match global_addr with
                         | none => ok (core.result.Result.Ok req_align)
@@ -3600,7 +4459,7 @@ def codegen.tma.validate_tma_header
                           if addr = 0#u64
                           then
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                               req_align))
                           else
                             let b7 ←
@@ -3609,19 +4468,20 @@ def codegen.tma.validate_tma_header
                             then ok (core.result.Result.Ok req_align)
                             else
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                 else
                   if b1
                   then
                     let b6 ←
                       core.cmp.PartialEq.ne.trait_default
-                        codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                        spec.interleave codegen.tma.TmaInterleave.None
+                        rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
+                        spec.interleave rime_cute.copy.TmaInterleave.None
                     if b6
                     then
                       ok (core.result.Result.Err
-                        (codegen.tma.TmaSpecError.InnerBoxBytesInvalid 0#u64))
+                        (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
+                        0#u64))
                     else
                       if b1
                       then
@@ -3629,14 +4489,14 @@ def codegen.tma.validate_tma_header
                         if i1 = 0#u64
                         then
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32
-                            i1))
+                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
+                            0#u32 i1))
                         else
                           let b7 ← core.num.U64.is_multiple_of i1 16#u64
                           if b7
                           then
                             let req_align ←
-                              codegen.tma.TmaInterleave.required_addr_alignment
+                              rime_cute.copy.TmaInterleave.required_addr_alignment
                                 spec.interleave
                             match global_addr with
                             | none => ok (core.result.Result.Ok req_align)
@@ -3644,7 +4504,7 @@ def codegen.tma.validate_tma_header
                               if addr = 0#u64
                               then
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                               else
                                 let b8 ←
@@ -3653,15 +4513,15 @@ def codegen.tma.validate_tma_header
                                 then ok (core.result.Result.Ok req_align)
                                 else
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                           else
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                               0#u32 i1))
                       else
                         let req_align ←
-                          codegen.tma.TmaInterleave.required_addr_alignment
+                          rime_cute.copy.TmaInterleave.required_addr_alignment
                             spec.interleave
                         match global_addr with
                         | none => ok (core.result.Result.Ok req_align)
@@ -3669,7 +4529,7 @@ def codegen.tma.validate_tma_header
                           if addr = 0#u64
                           then
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                               req_align))
                           else
                             let b7 ←
@@ -3678,7 +4538,7 @@ def codegen.tma.validate_tma_header
                             then ok (core.result.Result.Ok req_align)
                             else
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                   else
                     if b1
@@ -3687,14 +4547,14 @@ def codegen.tma.validate_tma_header
                       if i1 = 0#u64
                       then
                         ok (core.result.Result.Err
-                          (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32
-                          i1))
+                          (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
+                          0#u32 i1))
                       else
                         let b6 ← core.num.U64.is_multiple_of i1 16#u64
                         if b6
                         then
                           let req_align ←
-                            codegen.tma.TmaInterleave.required_addr_alignment
+                            rime_cute.copy.TmaInterleave.required_addr_alignment
                               spec.interleave
                           match global_addr with
                           | none => ok (core.result.Result.Ok req_align)
@@ -3702,7 +4562,7 @@ def codegen.tma.validate_tma_header
                             if addr = 0#u64
                             then
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                             else
                               let b7 ←
@@ -3711,15 +4571,15 @@ def codegen.tma.validate_tma_header
                               then ok (core.result.Result.Ok req_align)
                               else
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                         else
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32
-                            i1))
+                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
+                            0#u32 i1))
                     else
                       let req_align ←
-                        codegen.tma.TmaInterleave.required_addr_alignment
+                        rime_cute.copy.TmaInterleave.required_addr_alignment
                           spec.interleave
                       match global_addr with
                       | none => ok (core.result.Result.Ok req_align)
@@ -3727,7 +4587,7 @@ def codegen.tma.validate_tma_header
                         if addr = 0#u64
                         then
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                            (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                             req_align))
                         else
                           let b6 ← core.num.U64.is_multiple_of addr req_align
@@ -3735,56 +4595,56 @@ def codegen.tma.validate_tma_header
                           then ok (core.result.Result.Ok req_align)
                           else
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                               req_align))
         else
           ok (core.result.Result.Err
-            codegen.tma.TmaSpecError.SwizzleRequiresBlackwell)
+            rime_cute.copy.TmaSpecError.SwizzleRequiresBlackwell)
       else
         if spec.rank = 0#u32
         then
-          ok (core.result.Result.Err (codegen.tma.TmaSpecError.InvalidRank
+          ok (core.result.Result.Err (rime_cute.copy.TmaSpecError.InvalidRank
             spec.rank))
         else
           let i ← lift (UScalar.cast .Usize spec.rank)
-          if i > codegen.tma.TMA_MAX_RANK
+          if i > rime_cute.copy.TMA_MAX_RANK
           then
-            ok (core.result.Result.Err (codegen.tma.TmaSpecError.InvalidRank
+            ok (core.result.Result.Err (rime_cute.copy.TmaSpecError.InvalidRank
               spec.rank))
           else
             let b3 ←
-              codegen.tma.TmaOobFill.Insts.CoreCmpPartialEqTmaOobFill.eq
-                spec.oob_fill codegen.tma.TmaOobFill.NanRequestZeroFma
+              rime_cute.copy.TmaOobFill.Insts.CoreCmpPartialEqTmaOobFill.eq
+                spec.oob_fill rime_cute.copy.TmaOobFill.NanRequestZeroFma
             if b3
             then
               let b4 ←
-                codegen.tma.TmaDataType.is_float_for_nan_oob spec.data_type
+                rime_cute.copy.TmaDataType.is_float_for_nan_oob spec.data_type
               if b4
               then
                 let b5 ←
-                  codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
-                    spec.interleave codegen.tma.TmaInterleave.B32
+                  rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
+                    spec.interleave rime_cute.copy.TmaInterleave.B32
                 if b5
                 then
                   let b6 ←
                     core.cmp.PartialEq.ne.trait_default
-                      codegen.tma.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle
-                      spec.swizzle codegen.tma.TmaSwizzle.B32
+                      rime_cute.swizzle.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle
+                      spec.swizzle rime_cute.swizzle.TmaSwizzle.B32
                   if b6
                   then
                     ok (core.result.Result.Err
-                      codegen.tma.TmaSpecError.InterleaveB32RequiresSwizzleB32)
+                      rime_cute.copy.TmaSpecError.InterleaveB32RequiresSwizzleB32)
                   else
                     if b1
                     then
                       let b7 ←
                         core.cmp.PartialEq.ne.trait_default
-                          codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                          spec.interleave codegen.tma.TmaInterleave.None
+                          rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
+                          spec.interleave rime_cute.copy.TmaInterleave.None
                       if b7
                       then
                         ok (core.result.Result.Err
-                          (codegen.tma.TmaSpecError.InnerBoxBytesInvalid
+                          (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
                           0#u64))
                       else
                         if b1
@@ -3793,14 +4653,14 @@ def codegen.tma.validate_tma_header
                           if i1 = 0#u64
                           then
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                               0#u32 i1))
                           else
                             let b8 ← core.num.U64.is_multiple_of i1 16#u64
                             if b8
                             then
                               let req_align ←
-                                codegen.tma.TmaInterleave.required_addr_alignment
+                                rime_cute.copy.TmaInterleave.required_addr_alignment
                                   spec.interleave
                               match global_addr with
                               | none => ok (core.result.Result.Ok req_align)
@@ -3808,7 +4668,7 @@ def codegen.tma.validate_tma_header
                                 if addr = 0#u64
                                 then
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                                 else
                                   let b9 ←
@@ -3817,15 +4677,15 @@ def codegen.tma.validate_tma_header
                                   then ok (core.result.Result.Ok req_align)
                                   else
                                     ok (core.result.Result.Err
-                                      (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                      (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                       req_align))
                             else
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                                (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                                 0#u32 i1))
                         else
                           let req_align ←
-                            codegen.tma.TmaInterleave.required_addr_alignment
+                            rime_cute.copy.TmaInterleave.required_addr_alignment
                               spec.interleave
                           match global_addr with
                           | none => ok (core.result.Result.Ok req_align)
@@ -3833,7 +4693,7 @@ def codegen.tma.validate_tma_header
                             if addr = 0#u64
                             then
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                             else
                               let b8 ←
@@ -3842,7 +4702,7 @@ def codegen.tma.validate_tma_header
                               then ok (core.result.Result.Ok req_align)
                               else
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                     else
                       if b1
@@ -3851,14 +4711,14 @@ def codegen.tma.validate_tma_header
                         if i1 = 0#u64
                         then
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32
-                            i1))
+                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
+                            0#u32 i1))
                         else
                           let b7 ← core.num.U64.is_multiple_of i1 16#u64
                           if b7
                           then
                             let req_align ←
-                              codegen.tma.TmaInterleave.required_addr_alignment
+                              rime_cute.copy.TmaInterleave.required_addr_alignment
                                 spec.interleave
                             match global_addr with
                             | none => ok (core.result.Result.Ok req_align)
@@ -3866,7 +4726,7 @@ def codegen.tma.validate_tma_header
                               if addr = 0#u64
                               then
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                               else
                                 let b8 ←
@@ -3875,15 +4735,15 @@ def codegen.tma.validate_tma_header
                                 then ok (core.result.Result.Ok req_align)
                                 else
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                           else
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                               0#u32 i1))
                       else
                         let req_align ←
-                          codegen.tma.TmaInterleave.required_addr_alignment
+                          rime_cute.copy.TmaInterleave.required_addr_alignment
                             spec.interleave
                         match global_addr with
                         | none => ok (core.result.Result.Ok req_align)
@@ -3891,7 +4751,7 @@ def codegen.tma.validate_tma_header
                           if addr = 0#u64
                           then
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                               req_align))
                           else
                             let b7 ←
@@ -3900,19 +4760,20 @@ def codegen.tma.validate_tma_header
                             then ok (core.result.Result.Ok req_align)
                             else
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                 else
                   if b1
                   then
                     let b6 ←
                       core.cmp.PartialEq.ne.trait_default
-                        codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                        spec.interleave codegen.tma.TmaInterleave.None
+                        rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
+                        spec.interleave rime_cute.copy.TmaInterleave.None
                     if b6
                     then
                       ok (core.result.Result.Err
-                        (codegen.tma.TmaSpecError.InnerBoxBytesInvalid 0#u64))
+                        (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
+                        0#u64))
                     else
                       if b1
                       then
@@ -3920,14 +4781,14 @@ def codegen.tma.validate_tma_header
                         if i1 = 0#u64
                         then
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32
-                            i1))
+                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
+                            0#u32 i1))
                         else
                           let b7 ← core.num.U64.is_multiple_of i1 16#u64
                           if b7
                           then
                             let req_align ←
-                              codegen.tma.TmaInterleave.required_addr_alignment
+                              rime_cute.copy.TmaInterleave.required_addr_alignment
                                 spec.interleave
                             match global_addr with
                             | none => ok (core.result.Result.Ok req_align)
@@ -3935,7 +4796,7 @@ def codegen.tma.validate_tma_header
                               if addr = 0#u64
                               then
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                               else
                                 let b8 ←
@@ -3944,15 +4805,15 @@ def codegen.tma.validate_tma_header
                                 then ok (core.result.Result.Ok req_align)
                                 else
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                           else
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                               0#u32 i1))
                       else
                         let req_align ←
-                          codegen.tma.TmaInterleave.required_addr_alignment
+                          rime_cute.copy.TmaInterleave.required_addr_alignment
                             spec.interleave
                         match global_addr with
                         | none => ok (core.result.Result.Ok req_align)
@@ -3960,7 +4821,7 @@ def codegen.tma.validate_tma_header
                           if addr = 0#u64
                           then
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                               req_align))
                           else
                             let b7 ←
@@ -3969,7 +4830,7 @@ def codegen.tma.validate_tma_header
                             then ok (core.result.Result.Ok req_align)
                             else
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                   else
                     if b1
@@ -3978,14 +4839,14 @@ def codegen.tma.validate_tma_header
                       if i1 = 0#u64
                       then
                         ok (core.result.Result.Err
-                          (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32
-                          i1))
+                          (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
+                          0#u32 i1))
                       else
                         let b6 ← core.num.U64.is_multiple_of i1 16#u64
                         if b6
                         then
                           let req_align ←
-                            codegen.tma.TmaInterleave.required_addr_alignment
+                            rime_cute.copy.TmaInterleave.required_addr_alignment
                               spec.interleave
                           match global_addr with
                           | none => ok (core.result.Result.Ok req_align)
@@ -3993,7 +4854,7 @@ def codegen.tma.validate_tma_header
                             if addr = 0#u64
                             then
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                             else
                               let b7 ←
@@ -4002,15 +4863,15 @@ def codegen.tma.validate_tma_header
                               then ok (core.result.Result.Ok req_align)
                               else
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                         else
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32
-                            i1))
+                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
+                            0#u32 i1))
                     else
                       let req_align ←
-                        codegen.tma.TmaInterleave.required_addr_alignment
+                        rime_cute.copy.TmaInterleave.required_addr_alignment
                           spec.interleave
                       match global_addr with
                       | none => ok (core.result.Result.Ok req_align)
@@ -4018,7 +4879,7 @@ def codegen.tma.validate_tma_header
                         if addr = 0#u64
                         then
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                            (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                             req_align))
                         else
                           let b6 ← core.num.U64.is_multiple_of addr req_align
@@ -4026,36 +4887,37 @@ def codegen.tma.validate_tma_header
                           then ok (core.result.Result.Ok req_align)
                           else
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                               req_align))
               else
                 ok (core.result.Result.Err
-                  codegen.tma.TmaSpecError.NanOobRequiresFloatType)
+                  rime_cute.copy.TmaSpecError.NanOobRequiresFloatType)
             else
               let b4 ←
-                codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
-                  spec.interleave codegen.tma.TmaInterleave.B32
+                rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave.eq
+                  spec.interleave rime_cute.copy.TmaInterleave.B32
               if b4
               then
                 let b5 ←
                   core.cmp.PartialEq.ne.trait_default
-                    codegen.tma.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle
-                    spec.swizzle codegen.tma.TmaSwizzle.B32
+                    rime_cute.swizzle.TmaSwizzle.Insts.CoreCmpPartialEqTmaSwizzle
+                    spec.swizzle rime_cute.swizzle.TmaSwizzle.B32
                 if b5
                 then
                   ok (core.result.Result.Err
-                    codegen.tma.TmaSpecError.InterleaveB32RequiresSwizzleB32)
+                    rime_cute.copy.TmaSpecError.InterleaveB32RequiresSwizzleB32)
                 else
                   if b1
                   then
                     let b6 ←
                       core.cmp.PartialEq.ne.trait_default
-                        codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                        spec.interleave codegen.tma.TmaInterleave.None
+                        rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
+                        spec.interleave rime_cute.copy.TmaInterleave.None
                     if b6
                     then
                       ok (core.result.Result.Err
-                        (codegen.tma.TmaSpecError.InnerBoxBytesInvalid 0#u64))
+                        (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid
+                        0#u64))
                     else
                       if b1
                       then
@@ -4063,14 +4925,14 @@ def codegen.tma.validate_tma_header
                         if i1 = 0#u64
                         then
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32
-                            i1))
+                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
+                            0#u32 i1))
                         else
                           let b7 ← core.num.U64.is_multiple_of i1 16#u64
                           if b7
                           then
                             let req_align ←
-                              codegen.tma.TmaInterleave.required_addr_alignment
+                              rime_cute.copy.TmaInterleave.required_addr_alignment
                                 spec.interleave
                             match global_addr with
                             | none => ok (core.result.Result.Ok req_align)
@@ -4078,7 +4940,7 @@ def codegen.tma.validate_tma_header
                               if addr = 0#u64
                               then
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                               else
                                 let b8 ←
@@ -4087,15 +4949,15 @@ def codegen.tma.validate_tma_header
                                 then ok (core.result.Result.Ok req_align)
                                 else
                                   ok (core.result.Result.Err
-                                    (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                    (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                     req_align))
                           else
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalDimOutOfRange
+                              (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
                               0#u32 i1))
                       else
                         let req_align ←
-                          codegen.tma.TmaInterleave.required_addr_alignment
+                          rime_cute.copy.TmaInterleave.required_addr_alignment
                             spec.interleave
                         match global_addr with
                         | none => ok (core.result.Result.Ok req_align)
@@ -4103,7 +4965,7 @@ def codegen.tma.validate_tma_header
                           if addr = 0#u64
                           then
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                               req_align))
                           else
                             let b7 ←
@@ -4112,7 +4974,7 @@ def codegen.tma.validate_tma_header
                             then ok (core.result.Result.Ok req_align)
                             else
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                   else
                     if b1
@@ -4121,14 +4983,14 @@ def codegen.tma.validate_tma_header
                       if i1 = 0#u64
                       then
                         ok (core.result.Result.Err
-                          (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32
-                          i1))
+                          (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
+                          0#u32 i1))
                       else
                         let b6 ← core.num.U64.is_multiple_of i1 16#u64
                         if b6
                         then
                           let req_align ←
-                            codegen.tma.TmaInterleave.required_addr_alignment
+                            rime_cute.copy.TmaInterleave.required_addr_alignment
                               spec.interleave
                           match global_addr with
                           | none => ok (core.result.Result.Ok req_align)
@@ -4136,7 +4998,7 @@ def codegen.tma.validate_tma_header
                             if addr = 0#u64
                             then
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                             else
                               let b7 ←
@@ -4145,15 +5007,15 @@ def codegen.tma.validate_tma_header
                               then ok (core.result.Result.Ok req_align)
                               else
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                         else
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32
-                            i1))
+                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
+                            0#u32 i1))
                     else
                       let req_align ←
-                        codegen.tma.TmaInterleave.required_addr_alignment
+                        rime_cute.copy.TmaInterleave.required_addr_alignment
                           spec.interleave
                       match global_addr with
                       | none => ok (core.result.Result.Ok req_align)
@@ -4161,7 +5023,7 @@ def codegen.tma.validate_tma_header
                         if addr = 0#u64
                         then
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                            (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                             req_align))
                         else
                           let b6 ← core.num.U64.is_multiple_of addr req_align
@@ -4169,19 +5031,19 @@ def codegen.tma.validate_tma_header
                           then ok (core.result.Result.Ok req_align)
                           else
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                               req_align))
               else
                 if b1
                 then
                   let b5 ←
                     core.cmp.PartialEq.ne.trait_default
-                      codegen.tma.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
-                      spec.interleave codegen.tma.TmaInterleave.None
+                      rime_cute.copy.TmaInterleave.Insts.CoreCmpPartialEqTmaInterleave
+                      spec.interleave rime_cute.copy.TmaInterleave.None
                   if b5
                   then
                     ok (core.result.Result.Err
-                      (codegen.tma.TmaSpecError.InnerBoxBytesInvalid 0#u64))
+                      (rime_cute.copy.TmaSpecError.InnerBoxBytesInvalid 0#u64))
                   else
                     if b1
                     then
@@ -4189,14 +5051,14 @@ def codegen.tma.validate_tma_header
                       if i1 = 0#u64
                       then
                         ok (core.result.Result.Err
-                          (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32
-                          i1))
+                          (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
+                          0#u32 i1))
                       else
                         let b6 ← core.num.U64.is_multiple_of i1 16#u64
                         if b6
                         then
                           let req_align ←
-                            codegen.tma.TmaInterleave.required_addr_alignment
+                            rime_cute.copy.TmaInterleave.required_addr_alignment
                               spec.interleave
                           match global_addr with
                           | none => ok (core.result.Result.Ok req_align)
@@ -4204,7 +5066,7 @@ def codegen.tma.validate_tma_header
                             if addr = 0#u64
                             then
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                             else
                               let b7 ←
@@ -4213,15 +5075,15 @@ def codegen.tma.validate_tma_header
                               then ok (core.result.Result.Ok req_align)
                               else
                                 ok (core.result.Result.Err
-                                  (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                  (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                   req_align))
                         else
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32
-                            i1))
+                            (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
+                            0#u32 i1))
                     else
                       let req_align ←
-                        codegen.tma.TmaInterleave.required_addr_alignment
+                        rime_cute.copy.TmaInterleave.required_addr_alignment
                           spec.interleave
                       match global_addr with
                       | none => ok (core.result.Result.Ok req_align)
@@ -4229,7 +5091,7 @@ def codegen.tma.validate_tma_header
                         if addr = 0#u64
                         then
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                            (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                             req_align))
                         else
                           let b6 ← core.num.U64.is_multiple_of addr req_align
@@ -4237,7 +5099,7 @@ def codegen.tma.validate_tma_header
                           then ok (core.result.Result.Ok req_align)
                           else
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                               req_align))
                 else
                   if b1
@@ -4246,14 +5108,14 @@ def codegen.tma.validate_tma_header
                     if i1 = 0#u64
                     then
                       ok (core.result.Result.Err
-                        (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32
+                        (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange 0#u32
                         i1))
                     else
                       let b5 ← core.num.U64.is_multiple_of i1 16#u64
                       if b5
                       then
                         let req_align ←
-                          codegen.tma.TmaInterleave.required_addr_alignment
+                          rime_cute.copy.TmaInterleave.required_addr_alignment
                             spec.interleave
                         match global_addr with
                         | none => ok (core.result.Result.Ok req_align)
@@ -4261,7 +5123,7 @@ def codegen.tma.validate_tma_header
                           if addr = 0#u64
                           then
                             ok (core.result.Result.Err
-                              (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                              (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                               req_align))
                           else
                             let b6 ←
@@ -4270,15 +5132,15 @@ def codegen.tma.validate_tma_header
                             then ok (core.result.Result.Ok req_align)
                             else
                               ok (core.result.Result.Err
-                                (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                                (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                                 req_align))
                       else
                         ok (core.result.Result.Err
-                          (codegen.tma.TmaSpecError.GlobalDimOutOfRange 0#u32
-                          i1))
+                          (rime_cute.copy.TmaSpecError.GlobalDimOutOfRange
+                          0#u32 i1))
                   else
                     let req_align ←
-                      codegen.tma.TmaInterleave.required_addr_alignment
+                      rime_cute.copy.TmaInterleave.required_addr_alignment
                         spec.interleave
                     match global_addr with
                     | none => ok (core.result.Result.Ok req_align)
@@ -4286,7 +5148,7 @@ def codegen.tma.validate_tma_header
                       if addr = 0#u64
                       then
                         ok (core.result.Result.Err
-                          (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                          (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                           req_align))
                       else
                         let b5 ← core.num.U64.is_multiple_of addr req_align
@@ -4294,19 +5156,19 @@ def codegen.tma.validate_tma_header
                         then ok (core.result.Result.Ok req_align)
                         else
                           ok (core.result.Result.Err
-                            (codegen.tma.TmaSpecError.GlobalAddressMisaligned
+                            (rime_cute.copy.TmaSpecError.GlobalAddressMisaligned
                             req_align))
   else
     ok (core.result.Result.Err
-      codegen.tma.TmaSpecError.TargetDoesNotSupportTma)
+      rime_cute.copy.TmaSpecError.TargetDoesNotSupportTma)
 
 /-- [rime_ptx::codegen::tma::validate_tma_tiled_spec]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 518:0-528:1
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 192:0-202:1
     Visibility: public -/
 def codegen.tma.validate_tma_tiled_spec
-  (spec : codegen.tma.TmaTiledSpec) (target : rime_facts.TargetSm)
+  (spec : rime_cute.copy.TmaTiledSpec) (target : rime_facts.TargetSm)
   (global_addr : Option Std.U64) :
-  Result (core.result.Result Unit codegen.tma.TmaSpecError)
+  Result (core.result.Result Unit rime_cute.copy.TmaSpecError)
   := do
   let r ← codegen.tma.validate_tma_header spec target global_addr
   let cf ← core.result.Result.Insts.CoreOpsTry.branch r
@@ -4324,20 +5186,20 @@ def codegen.tma.validate_tma_tiled_spec
         codegen.tma.validate_tma_inner_box spec val
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-          Unit (core.convert.FromSame codegen.tma.TmaSpecError) residual
+          Unit (core.convert.FromSame rime_cute.copy.TmaSpecError) residual
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-        Unit (core.convert.FromSame codegen.tma.TmaSpecError) residual
+        Unit (core.convert.FromSame rime_cute.copy.TmaSpecError) residual
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-      Unit (core.convert.FromSame codegen.tma.TmaSpecError) residual
+      Unit (core.convert.FromSame rime_cute.copy.TmaSpecError) residual
 
 /-- [rime_ptx::codegen::abi::eval_tma_spec]:
     Source: 'crates/rime-ptx/src/codegen/abi.rs', lines 2194:0-2242:1 -/
 def codegen.abi.eval_tma_spec
   (exp : codegen.abi.FormalTmaExpectation)
   (buffer : codegen.tma.BufferContract) (target : rime_facts.TargetSm) :
-  Result (core.result.Result codegen.tma.TmaTiledSpec codegen.abi.AbiError)
+  Result (core.result.Result rime_cute.copy.TmaTiledSpec codegen.abi.AbiError)
   := do
   let rank ← lift (UScalar.cast .Usize buffer.rank)
   if buffer.rank != exp.rank
@@ -4366,14 +5228,15 @@ def codegen.abi.eval_tma_spec
             exp.param_index buffer.rank buffer.dtype))
         | some inner =>
           let r ←
-            codegen.tma.TmaDataType.inner_extent_bytes exp.data_type inner
+            rime_cute.copy.TmaDataType.inner_extent_bytes exp.data_type inner
           match r with
           | core.result.Result.Ok bytes =>
             let o1 ← codegen.abi.tensor_map_extents buffer inner bytes
             match o1 with
             | none =>
               ok (core.result.Result.Err (codegen.abi.AbiError.TmaIllegal
-                exp.param_index codegen.tma.TmaSpecError.ArithmeticOverflow))
+                exp.param_index
+                rime_cute.copy.TmaSpecError.ArithmeticOverflow))
             | some p =>
               let (global_dim, global_stride_bytes) := p
               let i2 ← lift (UScalar.cast .U32 exp.rank)
@@ -4388,7 +5251,7 @@ def codegen.abi.eval_tma_spec
                     element_stride := exp.element_stride,
                     interleave := exp.interleave,
                     swizzle := exp.swizzle,
-                    l2_promotion := codegen.tma.TmaL2Promotion.B128,
+                    l2_promotion := rime_cute.copy.TmaL2Promotion.B128,
                     oob_fill := exp.oob_fill
                   } target none
               match r1 with
@@ -4403,7 +5266,7 @@ def codegen.abi.eval_tma_spec
                     element_stride := exp.element_stride,
                     interleave := exp.interleave,
                     swizzle := exp.swizzle,
-                    l2_promotion := codegen.tma.TmaL2Promotion.B128,
+                    l2_promotion := rime_cute.copy.TmaL2Promotion.B128,
                     oob_fill := exp.oob_fill
                   })
               | core.result.Result.Err error =>
@@ -4458,7 +5321,7 @@ def codegen.abi.eval_tma_param_loop
 def codegen.abi.eval_tma_param
   (abi : codegen.abi.FormalKernelAbi) (param : Std.U8)
   (buffer : codegen.tma.BufferContract) (target : rime_facts.TargetSm) :
-  Result (core.result.Result codegen.tma.TmaTiledSpec codegen.abi.AbiError)
+  Result (core.result.Result rime_cute.copy.TmaTiledSpec codegen.abi.AbiError)
   := do
   let found ← codegen.abi.eval_tma_param_loop abi param none 0#usize
   match found with
@@ -5100,7 +5963,7 @@ def codegen.attention.plan.backward_walks_keys
   else ok false
 
 /-- [rime_ptx::codegen::ir::{rime_ptx::codegen::ir::MmaDType}::element_bits]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 226:4-233:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 180:4-187:5
     Visibility: public -/
 def codegen.ir.MmaDType.element_bits
   (self : codegen.ir.MmaDType) : Result Std.U32 := do
@@ -5168,7 +6031,7 @@ def codegen.attention.plan.halves_tiled
   | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
 
 /-- [rime_ptx::codegen::ir::checked_align_up]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 732:0-740:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 584:0-592:1
     Visibility: public -/
 def codegen.ir.checked_align_up
   (val : Std.U32) (align : Std.U32) : Result (Option Std.U32) := do
@@ -5189,7 +6052,7 @@ def codegen.ir.checked_align_up
         ok (some i3)
 
 /-- [rime_ptx::codegen::ir::{rime_ptx::codegen::ir::MmaDType}::checked_tile_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 300:4-310:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 254:4-264:5
     Visibility: public -/
 def codegen.ir.MmaDType.checked_tile_bytes
   (self : codegen.ir.MmaDType) (elems : Std.U32) :
@@ -5739,7 +6602,7 @@ def codegen.legalize.dtype_supported_on
     | rime_facts.TargetSm.Tpu7x => ok false
 
 /-- [rime_ptx::codegen::ir::{rime_ptx::codegen::ir::MmaDType}::is_block_scaled_fp4]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 237:4-239:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 191:4-193:5
     Visibility: public -/
 def codegen.ir.MmaDType.is_block_scaled_fp4
   (self : codegen.ir.MmaDType) : Result Bool := do
@@ -6323,7 +7186,7 @@ def codegen.attention.plan.plan_attention_decode
                 tmem_columns := 0#u32,
                 kv_splits,
                 page_size := req.page_size,
-                swizzle := codegen.ir.SwizzleMode.None
+                swizzle := rime_cute.swizzle.SwizzleMode.None
               })
           | core.ops.control_flow.ControlFlow.Break residual =>
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
@@ -6363,7 +7226,7 @@ def codegen.attention.plan.plan_attention_decode
                   tmem_columns := 0#u32,
                   kv_splits,
                   page_size := req.page_size,
-                  swizzle := codegen.ir.SwizzleMode.None
+                  swizzle := rime_cute.swizzle.SwizzleMode.None
                 })
             | core.ops.control_flow.ControlFlow.Break residual =>
               core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
@@ -6433,7 +7296,7 @@ def codegen.attention.plan.tiled_request
       codegen.attention.plan.AttentionPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::ir::{rime_ptx::codegen::ir::MmaDType}::tcgen05_k]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 313:4-320:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 267:4-274:5
     Visibility: public -/
 def codegen.ir.MmaDType.tcgen05_k
   (self : codegen.ir.MmaDType) : Result Std.U32 := do
@@ -8323,7 +9186,7 @@ def codegen.attention.plan.derive_prefill_tmem
   else ok (core.result.Result.Ok 0#u32)
 
 /-- [rime_ptx::codegen::ir::{rime_ptx::codegen::ir::MmaDType}::wgmma_k]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 291:4-297:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 245:4-251:5
     Visibility: public -/
 def codegen.ir.MmaDType.wgmma_k
   (self : codegen.ir.MmaDType) : Result Std.U32 := do
@@ -8393,7 +9256,7 @@ def codegen.attention.plan.with_probability_slots
       | some bytes => ok (core.result.Result.Ok bytes)
 
 /-- [rime_ptx::codegen::ir::hopper_setmaxnreg_budgets]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 755:0-788:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 607:0-640:1
     Visibility: public -/
 def codegen.ir.hopper_setmaxnreg_budgets
   (total_wgs : Std.U32) (prod_wgs : Std.U32) :
@@ -10181,7 +11044,7 @@ def codegen.attention.plan.decode_runs_on_forward
 def codegen.gemm.plan.derive_gemm_swizzle
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
   (tile_k : Std.U32) :
-  Result codegen.ir.SwizzleMode
+  Result rime_cute.swizzle.SwizzleMode
   := do
   let b ←
     match family with
@@ -10190,11 +11053,11 @@ def codegen.gemm.plan.derive_gemm_swizzle
     | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
     | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
   if b
-  then ok codegen.ir.SwizzleMode.None
+  then ok rime_cute.swizzle.SwizzleMode.None
   else
     let o ← codegen.ir.MmaDType.checked_tile_bytes dtype tile_k
     match o with
-    | none => ok codegen.ir.SwizzleMode.None
+    | none => ok rime_cute.swizzle.SwizzleMode.None
     | some v =>
       let b1 ←
         match family with
@@ -10206,107 +11069,107 @@ def codegen.gemm.plan.derive_gemm_swizzle
       then
         let b2 ← codegen.ir.MmaDType.is_block_scaled_fp4 dtype
         if b2
-        then ok codegen.ir.SwizzleMode.None
+        then ok rime_cute.swizzle.SwizzleMode.None
         else
           if v >= 128#u32
           then
             let b3 ← core.num.U32.is_multiple_of v 128#u32
             if b3
-            then ok codegen.ir.SwizzleMode.B128
+            then ok rime_cute.swizzle.SwizzleMode.B128
             else
               if v >= 64#u32
               then
                 let b4 ← core.num.U32.is_multiple_of v 64#u32
                 if b4
-                then ok codegen.ir.SwizzleMode.B64
+                then ok rime_cute.swizzle.SwizzleMode.B64
                 else
                   if v >= 32#u32
                   then
                     let b5 ← core.num.U32.is_multiple_of v 32#u32
                     if b5
-                    then ok codegen.ir.SwizzleMode.B32
-                    else ok codegen.ir.SwizzleMode.None
-                  else ok codegen.ir.SwizzleMode.None
+                    then ok rime_cute.swizzle.SwizzleMode.B32
+                    else ok rime_cute.swizzle.SwizzleMode.None
+                  else ok rime_cute.swizzle.SwizzleMode.None
               else
                 if v >= 32#u32
                 then
                   let b4 ← core.num.U32.is_multiple_of v 32#u32
                   if b4
-                  then ok codegen.ir.SwizzleMode.B32
-                  else ok codegen.ir.SwizzleMode.None
-                else ok codegen.ir.SwizzleMode.None
+                  then ok rime_cute.swizzle.SwizzleMode.B32
+                  else ok rime_cute.swizzle.SwizzleMode.None
+                else ok rime_cute.swizzle.SwizzleMode.None
           else
             if v >= 64#u32
             then
               let b3 ← core.num.U32.is_multiple_of v 64#u32
               if b3
-              then ok codegen.ir.SwizzleMode.B64
+              then ok rime_cute.swizzle.SwizzleMode.B64
               else
                 if v >= 32#u32
                 then
                   let b4 ← core.num.U32.is_multiple_of v 32#u32
                   if b4
-                  then ok codegen.ir.SwizzleMode.B32
-                  else ok codegen.ir.SwizzleMode.None
-                else ok codegen.ir.SwizzleMode.None
+                  then ok rime_cute.swizzle.SwizzleMode.B32
+                  else ok rime_cute.swizzle.SwizzleMode.None
+                else ok rime_cute.swizzle.SwizzleMode.None
             else
               if v >= 32#u32
               then
                 let b3 ← core.num.U32.is_multiple_of v 32#u32
                 if b3
-                then ok codegen.ir.SwizzleMode.B32
-                else ok codegen.ir.SwizzleMode.None
-              else ok codegen.ir.SwizzleMode.None
+                then ok rime_cute.swizzle.SwizzleMode.B32
+                else ok rime_cute.swizzle.SwizzleMode.None
+              else ok rime_cute.swizzle.SwizzleMode.None
       else
         if v >= 128#u32
         then
           let b2 ← core.num.U32.is_multiple_of v 128#u32
           if b2
-          then ok codegen.ir.SwizzleMode.B128
+          then ok rime_cute.swizzle.SwizzleMode.B128
           else
             if v >= 64#u32
             then
               let b3 ← core.num.U32.is_multiple_of v 64#u32
               if b3
-              then ok codegen.ir.SwizzleMode.B64
+              then ok rime_cute.swizzle.SwizzleMode.B64
               else
                 if v >= 32#u32
                 then
                   let b4 ← core.num.U32.is_multiple_of v 32#u32
                   if b4
-                  then ok codegen.ir.SwizzleMode.B32
-                  else ok codegen.ir.SwizzleMode.None
-                else ok codegen.ir.SwizzleMode.None
+                  then ok rime_cute.swizzle.SwizzleMode.B32
+                  else ok rime_cute.swizzle.SwizzleMode.None
+                else ok rime_cute.swizzle.SwizzleMode.None
             else
               if v >= 32#u32
               then
                 let b3 ← core.num.U32.is_multiple_of v 32#u32
                 if b3
-                then ok codegen.ir.SwizzleMode.B32
-                else ok codegen.ir.SwizzleMode.None
-              else ok codegen.ir.SwizzleMode.None
+                then ok rime_cute.swizzle.SwizzleMode.B32
+                else ok rime_cute.swizzle.SwizzleMode.None
+              else ok rime_cute.swizzle.SwizzleMode.None
         else
           if v >= 64#u32
           then
             let b2 ← core.num.U32.is_multiple_of v 64#u32
             if b2
-            then ok codegen.ir.SwizzleMode.B64
+            then ok rime_cute.swizzle.SwizzleMode.B64
             else
               if v >= 32#u32
               then
                 let b3 ← core.num.U32.is_multiple_of v 32#u32
                 if b3
-                then ok codegen.ir.SwizzleMode.B32
-                else ok codegen.ir.SwizzleMode.None
-              else ok codegen.ir.SwizzleMode.None
+                then ok rime_cute.swizzle.SwizzleMode.B32
+                else ok rime_cute.swizzle.SwizzleMode.None
+              else ok rime_cute.swizzle.SwizzleMode.None
           else
             if v >= 32#u32
             then
               let b2 ← core.num.U32.is_multiple_of v 32#u32
               if b2
-              then ok codegen.ir.SwizzleMode.B32
-              else ok codegen.ir.SwizzleMode.None
-            else ok codegen.ir.SwizzleMode.None
+              then ok rime_cute.swizzle.SwizzleMode.B32
+              else ok rime_cute.swizzle.SwizzleMode.None
+            else ok rime_cute.swizzle.SwizzleMode.None
 
 /-- [rime_ptx::codegen::attention::plan::plan_decode_forward]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 826:0-897:1 -/
@@ -10556,7 +11419,7 @@ def codegen.attention.plan.plan_decode_merge
                     tmem_columns := 0#u32,
                     kv_splits := splits,
                     page_size := req.page_size,
-                    swizzle := codegen.ir.SwizzleMode.None
+                    swizzle := rime_cute.swizzle.SwizzleMode.None
                   })
 
 /-- [rime_ptx::codegen::attention::plan::check_prefill_caps]:
@@ -14066,18 +14929,18 @@ def codegen.gemm.plan.mn_major_reads_dtype
 /-- [rime_ptx::codegen::gemm::plan::swizzle_rank]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 945:0-952:1 -/
 def codegen.gemm.plan.swizzle_rank
-  (s : codegen.ir.SwizzleMode) : Result Std.U32 := do
+  (s : rime_cute.swizzle.SwizzleMode) : Result Std.U32 := do
   match s with
-  | codegen.ir.SwizzleMode.None => ok 0#u32
-  | codegen.ir.SwizzleMode.B32 => ok 1#u32
-  | codegen.ir.SwizzleMode.B64 => ok 2#u32
-  | codegen.ir.SwizzleMode.B128 => ok 3#u32
+  | rime_cute.swizzle.SwizzleMode.None => ok 0#u32
+  | rime_cute.swizzle.SwizzleMode.B32 => ok 1#u32
+  | rime_cute.swizzle.SwizzleMode.B64 => ok 2#u32
+  | rime_cute.swizzle.SwizzleMode.B128 => ok 3#u32
 
 /-- [rime_ptx::codegen::gemm::plan::min_swizzle_mode]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 954:0-956:1 -/
 def codegen.gemm.plan.min_swizzle_mode
-  (a : codegen.ir.SwizzleMode) (b : codegen.ir.SwizzleMode) :
-  Result codegen.ir.SwizzleMode
+  (a : rime_cute.swizzle.SwizzleMode) (b : rime_cute.swizzle.SwizzleMode) :
+  Result rime_cute.swizzle.SwizzleMode
   := do
   let i ← codegen.gemm.plan.swizzle_rank a
   let i1 ← codegen.gemm.plan.swizzle_rank b
@@ -14090,8 +14953,8 @@ def codegen.gemm.plan.min_swizzle_mode
     Visibility: public -/
 def codegen.gemm.plan.gemm_n_minor_swizzle
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
-  (box_n : Std.U32) (swizzle : codegen.ir.SwizzleMode) :
-  Result (Option codegen.ir.SwizzleMode)
+  (box_n : Std.U32) (swizzle : rime_cute.swizzle.SwizzleMode) :
+  Result (Option rime_cute.swizzle.SwizzleMode)
   := do
   let b ← codegen.gemm.plan.mn_major_reads_dtype family dtype
   if b
@@ -14122,7 +14985,7 @@ def codegen.gemm.plan.tgmm_operand_lies
     then
       let o ←
         codegen.gemm.plan.gemm_n_minor_swizzle family req.dtype columns
-          codegen.ir.SwizzleMode.B128
+          rime_cute.swizzle.SwizzleMode.B128
       ok (core.option.Option.is_some o)
     else ok false
 
@@ -14253,62 +15116,62 @@ def codegen.gemm.plan.validate_gemm_epilogue_and_scales
     Visibility: public -/
 def codegen.gemm.plan.derive_tcgen05_halves_swizzle
   (dtype : codegen.ir.MmaDType) (extent : Std.U32) :
-  Result codegen.ir.SwizzleMode
+  Result rime_cute.swizzle.SwizzleMode
   := do
   let half ← extent / 2#u32
   let o ← codegen.ir.MmaDType.checked_tile_bytes dtype half
   match o with
-  | none => ok codegen.ir.SwizzleMode.None
+  | none => ok rime_cute.swizzle.SwizzleMode.None
   | some v =>
     if v >= 128#u32
     then
       let b ← core.num.U32.is_multiple_of v 128#u32
       if b
-      then ok codegen.ir.SwizzleMode.B128
+      then ok rime_cute.swizzle.SwizzleMode.B128
       else
         if v >= 64#u32
         then
           let b1 ← core.num.U32.is_multiple_of v 64#u32
           if b1
-          then ok codegen.ir.SwizzleMode.B64
+          then ok rime_cute.swizzle.SwizzleMode.B64
           else
             if v >= 32#u32
             then
               let b2 ← core.num.U32.is_multiple_of v 32#u32
               if b2
-              then ok codegen.ir.SwizzleMode.B32
-              else ok codegen.ir.SwizzleMode.None
-            else ok codegen.ir.SwizzleMode.None
+              then ok rime_cute.swizzle.SwizzleMode.B32
+              else ok rime_cute.swizzle.SwizzleMode.None
+            else ok rime_cute.swizzle.SwizzleMode.None
         else
           if v >= 32#u32
           then
             let b1 ← core.num.U32.is_multiple_of v 32#u32
             if b1
-            then ok codegen.ir.SwizzleMode.B32
-            else ok codegen.ir.SwizzleMode.None
-          else ok codegen.ir.SwizzleMode.None
+            then ok rime_cute.swizzle.SwizzleMode.B32
+            else ok rime_cute.swizzle.SwizzleMode.None
+          else ok rime_cute.swizzle.SwizzleMode.None
     else
       if v >= 64#u32
       then
         let b ← core.num.U32.is_multiple_of v 64#u32
         if b
-        then ok codegen.ir.SwizzleMode.B64
+        then ok rime_cute.swizzle.SwizzleMode.B64
         else
           if v >= 32#u32
           then
             let b1 ← core.num.U32.is_multiple_of v 32#u32
             if b1
-            then ok codegen.ir.SwizzleMode.B32
-            else ok codegen.ir.SwizzleMode.None
-          else ok codegen.ir.SwizzleMode.None
+            then ok rime_cute.swizzle.SwizzleMode.B32
+            else ok rime_cute.swizzle.SwizzleMode.None
+          else ok rime_cute.swizzle.SwizzleMode.None
       else
         if v >= 32#u32
         then
           let b ← core.num.U32.is_multiple_of v 32#u32
           if b
-          then ok codegen.ir.SwizzleMode.B32
-          else ok codegen.ir.SwizzleMode.None
-        else ok codegen.ir.SwizzleMode.None
+          then ok rime_cute.swizzle.SwizzleMode.B32
+          else ok rime_cute.swizzle.SwizzleMode.None
+        else ok rime_cute.swizzle.SwizzleMode.None
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_swizzle_for_tile]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1004:0-1019:1
@@ -14316,7 +15179,7 @@ def codegen.gemm.plan.derive_tcgen05_halves_swizzle
 def codegen.gemm.plan.derive_gemm_swizzle_for_tile
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
   (local_m : Std.U32) (tile_n : Std.U32) (tile_k : Std.U32) :
-  Result codegen.ir.SwizzleMode
+  Result rime_cute.swizzle.SwizzleMode
   := do
   let base ← codegen.gemm.plan.derive_gemm_swizzle family dtype tile_k
   let b ←
@@ -14341,7 +15204,7 @@ def codegen.gemm.plan.derive_gemm_swizzle_for_tile
     Visibility: public -/
 def codegen.gemm.plan.gemm_tma_swizzle_legal
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
-  (tile_k : Std.U32) (swizzle : codegen.ir.SwizzleMode) :
+  (tile_k : Std.U32) (swizzle : rime_cute.swizzle.SwizzleMode) :
   Result Bool
   := do
   let b ←
@@ -14354,10 +15217,10 @@ def codegen.gemm.plan.gemm_tma_swizzle_legal
   then
     let b1 ←
       match swizzle with
-      | codegen.ir.SwizzleMode.None => ok true
-      | codegen.ir.SwizzleMode.B32 => ok false
-      | codegen.ir.SwizzleMode.B64 => ok false
-      | codegen.ir.SwizzleMode.B128 => ok false
+      | rime_cute.swizzle.SwizzleMode.None => ok true
+      | rime_cute.swizzle.SwizzleMode.B32 => ok false
+      | rime_cute.swizzle.SwizzleMode.B64 => ok false
+      | rime_cute.swizzle.SwizzleMode.B128 => ok false
     if b1
     then
       let o ← codegen.ir.MmaDType.checked_tile_bytes dtype tile_k
@@ -14368,7 +15231,7 @@ def codegen.gemm.plan.gemm_tma_swizzle_legal
   else ok true
 
 /-- [rime_ptx::codegen::ir::{rime_ptx::codegen::ir::MmaDType}::mma_sync_k]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 253:4-260:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 207:4-214:5
     Visibility: public -/
 def codegen.ir.MmaDType.mma_sync_k
   (self : codegen.ir.MmaDType) : Result Std.U32 := do
@@ -17164,7 +18027,7 @@ def codegen.gemm.plan.plan_splitk_gemv
               uses_tma := false,
               b_uses_tma := false,
               splits,
-              swizzle := codegen.ir.SwizzleMode.None,
+              swizzle := rime_cute.swizzle.SwizzleMode.None,
               active_ctas
             })
         else
@@ -17804,7 +18667,7 @@ def codegen.gemm.plan.gemm_loaded_rows
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
   (rows : codegen.gemm.plan.GemmRows) (local_n : Std.U32) (tile_k : Std.U32)
-  (swizzle : codegen.ir.SwizzleMode) :
+  (swizzle : rime_cute.swizzle.SwizzleMode) :
   Result codegen.gemm.plan.GemmRows
   := do
   let b ← codegen.gemm.plan.tgmm_mn_rows req
@@ -17895,11 +18758,11 @@ def codegen.gemm.plan.gemm_stage_swizzle
   (exec_family : codegen.legalize.NvidiaIsaFamily)
   (rows : codegen.gemm.plan.GemmRows) (local_m : Std.U32) (tile_n : Std.U32)
   (tile_k : Std.U32) :
-  Result codegen.ir.SwizzleMode
+  Result rime_cute.swizzle.SwizzleMode
   := do
   let b ← codegen.gemm.plan.tgmm_mn_rows req
   if b
-  then ok codegen.ir.SwizzleMode.None
+  then ok rime_cute.swizzle.SwizzleMode.None
   else
     if rows.a_tma
     then
@@ -17911,7 +18774,7 @@ def codegen.gemm.plan.gemm_stage_swizzle
       then
         codegen.gemm.plan.derive_gemm_swizzle_for_tile exec_family req.dtype
           local_m tile_n tile_k
-      else ok codegen.ir.SwizzleMode.None
+      else ok rime_cute.swizzle.SwizzleMode.None
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_lay_rows]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2345:0-2358:1 -/
@@ -17920,7 +18783,7 @@ def codegen.gemm.plan.gemm_lay_rows
   (exec_family : codegen.legalize.NvidiaIsaFamily)
   (rows : codegen.gemm.plan.GemmRows)
   (tile : (Std.U32 × Std.U32 × Std.U32 × Std.U32)) :
-  Result (core.result.Result (codegen.ir.SwizzleMode ×
+  Result (core.result.Result (rime_cute.swizzle.SwizzleMode ×
     codegen.gemm.plan.GemmRows × Std.U32) codegen.gemm.plan.GemmPlanError)
   := do
   let (tile_m, tile_n, tile_k, cta_group) := tile
@@ -17941,7 +18804,7 @@ def codegen.gemm.plan.gemm_lay_rows
     ok (core.result.Result.Ok (swizzle, loaded, val))
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-      (codegen.ir.SwizzleMode × codegen.gemm.plan.GemmRows × Std.U32)
+      (rime_cute.swizzle.SwizzleMode × codegen.gemm.plan.GemmRows × Std.U32)
       (core.convert.FromSame codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::blackwell_epilogue_smem_bytes]:
@@ -20644,7 +21507,7 @@ def codegen.gemm.plan.plan_linear_ce_merge
             uses_tma := false,
             b_uses_tma := false,
             splits := 1#u32,
-            swizzle := codegen.ir.SwizzleMode.None,
+            swizzle := rime_cute.swizzle.SwizzleMode.None,
             active_ctas
           })
     | core.ops.control_flow.ControlFlow.Break residual =>
@@ -21195,7 +22058,7 @@ def codegen.gemm.plan.plan_weight_only_gmm
               uses_tma := false,
               b_uses_tma := false,
               splits := 1#u32,
-              swizzle := codegen.ir.SwizzleMode.None,
+              swizzle := rime_cute.swizzle.SwizzleMode.None,
               active_ctas := want_ctas
             })
         else
@@ -21221,7 +22084,7 @@ def codegen.gemm.plan.plan_weight_only_gmm
               uses_tma := false,
               b_uses_tma := false,
               splits := 1#u32,
-              swizzle := codegen.ir.SwizzleMode.None,
+              swizzle := rime_cute.swizzle.SwizzleMode.None,
               active_ctas := max_tiles
             })
       | core.ops.control_flow.ControlFlow.Break residual =>
@@ -21429,55 +22292,8 @@ def codegen.gemm.plan.derive_gemm_plan
   codegen.gemm.plan.derive_gemm_plan_for_b req facts false
     codegen.gemm.plan.GemmReads.NONE
 
-/-- [rime_ptx::codegen::ir::{rime_ptx::codegen::ir::SwizzleMode}::desc_code]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 125:4-132:5
-    Visibility: public -/
-def codegen.ir.SwizzleMode.desc_code
-  (self : codegen.ir.SwizzleMode) : Result Std.U64 := do
-  match self with
-  | codegen.ir.SwizzleMode.None => ok 0#u64
-  | codegen.ir.SwizzleMode.B32 => ok 3#u64
-  | codegen.ir.SwizzleMode.B64 => ok 2#u64
-  | codegen.ir.SwizzleMode.B128 => ok 1#u64
-
-/-- [rime_ptx::codegen::ir::swizzle_lbo_sbo]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 453:0-460:1
-    Visibility: public -/
-def codegen.ir.swizzle_lbo_sbo
-  (swizzle : codegen.ir.SwizzleMode) : Result (Std.U32 × Std.U32) := do
-  match swizzle with
-  | codegen.ir.SwizzleMode.None => ok (128#u32, 128#u32)
-  | codegen.ir.SwizzleMode.B32 => ok (16#u32, 256#u32)
-  | codegen.ir.SwizzleMode.B64 => ok (16#u32, 512#u32)
-  | codegen.ir.SwizzleMode.B128 => ok (16#u32, 1024#u32)
-
-/-- [rime_ptx::codegen::ir::swizzle_mn_major_lbo_sbo]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 466:0-474:1
-    Visibility: public -/
-def codegen.ir.swizzle_mn_major_lbo_sbo
-  (swizzle : codegen.ir.SwizzleMode) (k_rows : Std.U32) :
-  Result (Std.U32 × Std.U32)
-  := do
-  match swizzle with
-  | codegen.ir.SwizzleMode.None =>
-    let i ← 8#u32 * 16#u32
-    let i1 ← core.num.U32.saturating_mul k_rows 16#u32
-    ok (i, i1)
-  | codegen.ir.SwizzleMode.B32 =>
-    let i ← core.num.U32.saturating_mul k_rows 32#u32
-    let i1 ← 8#u32 * 32#u32
-    ok (i, i1)
-  | codegen.ir.SwizzleMode.B64 =>
-    let i ← core.num.U32.saturating_mul k_rows 64#u32
-    let i1 ← 8#u32 * 64#u32
-    ok (i, i1)
-  | codegen.ir.SwizzleMode.B128 =>
-    let i ← core.num.U32.saturating_mul k_rows 128#u32
-    let i1 ← 8#u32 * 128#u32
-    ok (i, i1)
-
 /-- [rime_ptx::codegen::ir::core_matrix_lbo_sbo]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 479:0-482:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 408:0-411:1
     Visibility: public -/
 def codegen.ir.core_matrix_lbo_sbo
   (row_bytes : Std.U32) (mn_major : Bool) : Result (Std.U32 × Std.U32) := do
@@ -21487,45 +22303,8 @@ def codegen.ir.core_matrix_lbo_sbo
   then ok (down, along)
   else ok (along, down)
 
-/-- [rime_ptx::codegen::ir::decode_smem_matrix_desc]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 498:0-517:1
-    Visibility: public -/
-def codegen.ir.decode_smem_matrix_desc
-  (desc : Std.U64) : Result codegen.ir.SmemMatrixDesc := do
-  let i ← 1#u64 <<< 62#i32
-  let code ← desc / i
-  let swizzle ←
-    if code = 0#u64
-    then ok codegen.ir.SwizzleMode.None
-    else
-      if code = 1#u64
-      then ok codegen.ir.SwizzleMode.B128
-      else
-        if code = 2#u64
-        then ok codegen.ir.SwizzleMode.B64
-        else ok codegen.ir.SwizzleMode.B32
-  let i1 ← 1#u64 <<< 14#i32
-  let i2 ← desc % i1
-  let i3 ← i2 * 16#u64
-  let i4 ← lift (UScalar.cast .U32 i3)
-  let i5 ← 1#u64 <<< 16#i32
-  let i6 ← desc / i5
-  let i7 ← i6 % i1
-  let i8 ← i7 * 16#u64
-  let i9 ← lift (UScalar.cast .U32 i8)
-  let i10 ← 1#u64 <<< 32#i32
-  let i11 ← desc / i10
-  let i12 ← i11 % i1
-  let i13 ← i12 * 16#u64
-  let i14 ← lift (UScalar.cast .U32 i13)
-  let i15 ← 1#u64 <<< 49#i32
-  let i16 ← desc / i15
-  let i17 ← i16 % 8#u64
-  let i18 ← lift (UScalar.cast .U8 i17)
-  ok { start := i4, lbo := i9, sbo := i14, base_offset := i18, swizzle }
-
 /-- [rime_ptx::codegen::ir::decode_tcgen05_idesc]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 530:0-540:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 430:0-440:1
     Visibility: public -/
 def codegen.ir.decode_tcgen05_idesc
   (idesc : Std.U32) (scaled : Bool) : Result codegen.ir.Tcgen05Shape := do
@@ -21555,54 +22334,8 @@ def codegen.ir.decode_tcgen05_idesc
   let i9 ← i8 % 2#u32
   ok { m, n := i3, a_mn_major := (i6 = 1#u32), b_mn_major := (i9 = 1#u32) }
 
-/-- [rime_ptx::codegen::ir::encode_smem_matrix_desc]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 544:0-557:1
-    Visibility: public -/
-def codegen.ir.encode_smem_matrix_desc
-  (start_addr_bytes : Std.U32) (leading_dim_bytes : Std.U32)
-  (stride_dim_bytes : Std.U32) (base_offset : Std.U8)
-  (swizzle : codegen.ir.SwizzleMode) :
-  Result Std.U64
-  := do
-  let i ← start_addr_bytes >>> 4#i32
-  let i1 ← lift (UScalar.cast .U64 i)
-  let start_enc ← lift (i1 &&& 16383#u64)
-  let i2 ← leading_dim_bytes >>> 4#i32
-  let i3 ← lift (UScalar.cast .U64 i2)
-  let lbo_enc ← lift (i3 &&& 16383#u64)
-  let i4 ← stride_dim_bytes >>> 4#i32
-  let i5 ← lift (UScalar.cast .U64 i4)
-  let sbo_enc ← lift (i5 &&& 16383#u64)
-  let i6 ← lift (UScalar.cast .U64 base_offset)
-  let base_enc ← lift (i6 &&& 7#u64)
-  let i7 ← codegen.ir.SwizzleMode.desc_code swizzle
-  let swiz_enc ← lift (i7 &&& 3#u64)
-  let i8 ← lbo_enc <<< 16#i32
-  let i9 ← lift (start_enc ||| i8)
-  let i10 ← sbo_enc <<< 32#i32
-  let i11 ← lift (i9 ||| i10)
-  let i12 ← base_enc <<< 49#i32
-  let i13 ← lift (i11 ||| i12)
-  let i14 ← swiz_enc <<< 62#i32
-  ok (i13 ||| i14)
-
-/-- [rime_ptx::codegen::ir::encode_tcgen05_smem_desc]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 561:0-575:1
-    Visibility: public -/
-def codegen.ir.encode_tcgen05_smem_desc
-  (start_addr_bytes : Std.U32) (leading_dim_bytes : Std.U32)
-  (stride_dim_bytes : Std.U32) (base_offset : Std.U8)
-  (swizzle : codegen.ir.SwizzleMode) :
-  Result Std.U64
-  := do
-  let i ←
-    codegen.ir.encode_smem_matrix_desc start_addr_bytes leading_dim_bytes
-      stride_dim_bytes base_offset swizzle
-  let i1 ← 1#u64 <<< 46#i32
-  ok (i ||| i1)
-
 /-- [rime_ptx::codegen::ir::encode_tcgen05_idesc_major]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 614:0-647:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 466:0-499:1
     Visibility: public -/
 def codegen.ir.encode_tcgen05_idesc_major
   (dtype : codegen.ir.MmaDType) (tile_m : Std.U32) (tile_n : Std.U32)
@@ -21667,7 +22400,7 @@ def codegen.ir.encode_tcgen05_idesc_major
     ok (i10 ||| m_bits)
 
 /-- [rime_ptx::codegen::ir::align_up]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 743:0-748:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 595:0-600:1
     Visibility: public -/
 def codegen.ir.align_up
   (val : Std.U32) (align : Std.U32) : Result Std.U32 := do
@@ -21680,7 +22413,7 @@ def codegen.ir.align_up
     ok (i1 &&& i2)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 829:4-835:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 681:4-687:5
     Visibility: public -/
 @[rust_loop_body]
 def codegen.ir.is_valid_ptx_symbol_loop0.body
@@ -21709,7 +22442,7 @@ def codegen.ir.is_valid_ptx_symbol_loop0.body
   else ok (done ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 829:4-835:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 681:4-687:5
     Visibility: public -/
 @[rust_loop]
 def codegen.ir.is_valid_ptx_symbol_loop0
@@ -21719,7 +22452,7 @@ def codegen.ir.is_valid_ptx_symbol_loop0
     (i, ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop body 1:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 829:4-835:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 681:4-687:5
     Visibility: public -/
 @[rust_loop_body]
 def codegen.ir.is_valid_ptx_symbol_loop1.body
@@ -21748,7 +22481,7 @@ def codegen.ir.is_valid_ptx_symbol_loop1.body
   else ok (done ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop 1:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 829:4-835:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 681:4-687:5
     Visibility: public -/
 @[rust_loop]
 def codegen.ir.is_valid_ptx_symbol_loop1
@@ -21758,7 +22491,7 @@ def codegen.ir.is_valid_ptx_symbol_loop1
     (i, ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop body 2:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 829:4-835:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 681:4-687:5
     Visibility: public -/
 @[rust_loop_body]
 def codegen.ir.is_valid_ptx_symbol_loop2.body
@@ -21787,7 +22520,7 @@ def codegen.ir.is_valid_ptx_symbol_loop2.body
   else ok (done ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop 2:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 829:4-835:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 681:4-687:5
     Visibility: public -/
 @[rust_loop]
 def codegen.ir.is_valid_ptx_symbol_loop2
@@ -21797,7 +22530,7 @@ def codegen.ir.is_valid_ptx_symbol_loop2
     (i, ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop body 3:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 829:4-835:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 681:4-687:5
     Visibility: public -/
 @[rust_loop_body]
 def codegen.ir.is_valid_ptx_symbol_loop3.body
@@ -21826,7 +22559,7 @@ def codegen.ir.is_valid_ptx_symbol_loop3.body
   else ok (done ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop 3:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 829:4-835:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 681:4-687:5
     Visibility: public -/
 @[rust_loop]
 def codegen.ir.is_valid_ptx_symbol_loop3
@@ -21836,7 +22569,7 @@ def codegen.ir.is_valid_ptx_symbol_loop3
     (i, ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 813:0-837:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 665:0-689:1
     Visibility: public -/
 def codegen.ir.is_valid_ptx_symbol («name» : Str) : Result Bool := do
   let bytes ← core.str.Str.as_bytes «name»
@@ -23545,20 +24278,53 @@ def codegen.loops.stream_waves
   let i7 ← i5 * i6
   codegen.legalize.div_ceil_u64 window i7
 
+/-- [rime_ptx::codegen::recurrence::{impl core::convert::From<rime_cute::layout::LayoutError> for rime_ptx::codegen::recurrence::plan::RecurrencePlanError}::from]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 94:4-99:5
+    Visibility: public -/
+def
+  codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError.from
+  (error : rime_cute.layout.LayoutError) :
+  Result codegen.recurrence.plan.RecurrencePlanError
+  := do
+  match error with
+  | rime_cute.layout.LayoutError.ZeroExtent =>
+    ok codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions
+  | rime_cute.layout.LayoutError.CongruenceMismatch =>
+    ok codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions
+  | rime_cute.layout.LayoutError.Overflow =>
+    ok codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded
+  | rime_cute.layout.LayoutError.IndivisibleCompose =>
+    ok codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions
+  | rime_cute.layout.LayoutError.InvalidComplement =>
+    ok codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions
+  | rime_cute.layout.LayoutError.OutOfBounds =>
+    ok codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions
+
+/-- Trait implementation: [rime_ptx::codegen::recurrence::{impl core::convert::From<rime_cute::layout::LayoutError> for rime_ptx::codegen::recurrence::plan::RecurrencePlanError}]
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 93:0-100:1 -/
+@[reducible]
+def
+  codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+  : core.convert.From codegen.recurrence.plan.RecurrencePlanError
+  rime_cute.layout.LayoutError := {
+  «from» :=
+    codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError.from
+}
+
 /-- [rime_ptx::codegen::recurrence::plan::CUDA_MAX_GRID_X]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 18:0-18:47
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 20:0-20:47
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.recurrence.plan.CUDA_MAX_GRID_X : Std.U32 := 2147483647#u32
 
 /-- [rime_ptx::codegen::recurrence::plan::CUDA_MAX_GRID_YZ]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 20:0-20:41
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 22:0-22:41
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.recurrence.plan.CUDA_MAX_GRID_YZ : Std.U32 := 65535#u32
 
 /-- [rime_ptx::codegen::recurrence::plan::validate_conv1d_spec]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 145:0-168:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 147:0-170:1
     Visibility: public -/
 def codegen.recurrence.plan.validate_conv1d_spec
   (kernel_width : Std.U32) (channels : Std.U32) (uses_pdl : Bool)
@@ -23611,7 +24377,7 @@ def codegen.recurrence.plan.validate_conv1d_spec
           else ok (core.result.Result.Ok threads)
 
 /-- [rime_ptx::codegen::recurrence::plan::compute_step_smem]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 172:0-212:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 174:0-214:1
     Visibility: public -/
 def codegen.recurrence.plan.compute_step_smem
   (is_bwd : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
@@ -23670,7 +24436,7 @@ def codegen.recurrence.plan.compute_step_smem
             else ok (core.result.Result.Ok v4)
 
 /-- [rime_ptx::codegen::recurrence::plan::tma_outer_box_dim]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 217:0-237:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 219:0-239:1
     Visibility: public -/
 def codegen.recurrence.plan.tma_outer_box_dim
   (outer_rows : Std.U32) : Result Std.U32 := do
@@ -23706,11 +24472,11 @@ def codegen.recurrence.plan.tma_outer_box_dim
                 else ok 0#u32
 
 /-- [rime_ptx::codegen::recurrence::plan::tma_row_swizzle_ok]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 243:0-271:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 245:0-273:1
     Visibility: public -/
 def codegen.recurrence.plan.tma_row_swizzle_ok
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
-  (inner_elems : Std.U32) (swizzle : codegen.ir.SwizzleMode) :
+  (inner_elems : Std.U32) (swizzle : rime_cute.swizzle.SwizzleMode) :
   Result Bool
   := do
   let o ← codegen.ir.MmaDType.checked_tile_bytes dtype inner_elems
@@ -23724,7 +24490,7 @@ def codegen.recurrence.plan.tma_row_swizzle_ok
       if b
       then
         match swizzle with
-        | codegen.ir.SwizzleMode.None =>
+        | rime_cute.swizzle.SwizzleMode.None =>
           let b1 ←
             match family with
             | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
@@ -23735,37 +24501,37 @@ def codegen.recurrence.plan.tma_row_swizzle_ok
           if b1
           then ok (v = 16#u32)
           else ok true
-        | codegen.ir.SwizzleMode.B32 =>
+        | rime_cute.swizzle.SwizzleMode.B32 =>
           if v >= 32#u32
           then core.num.U32.is_multiple_of v 32#u32
           else ok false
-        | codegen.ir.SwizzleMode.B64 =>
+        | rime_cute.swizzle.SwizzleMode.B64 =>
           if v >= 64#u32
           then core.num.U32.is_multiple_of v 64#u32
           else ok false
-        | codegen.ir.SwizzleMode.B128 =>
+        | rime_cute.swizzle.SwizzleMode.B128 =>
           if v >= 128#u32
           then core.num.U32.is_multiple_of v 128#u32
           else ok false
       else ok false
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_chunked_swizzle]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 274:0-280:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 276:0-282:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_chunked_swizzle
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
   (key_dim : Std.U32) :
-  Result codegen.ir.SwizzleMode
+  Result rime_cute.swizzle.SwizzleMode
   := do
   codegen.gemm.plan.derive_gemm_swizzle family dtype key_dim
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_chunked_v_swizzle]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 286:0-300:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 288:0-302:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_chunked_v_swizzle
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
-  (value_block : Std.U32) (k_swizzle : codegen.ir.SwizzleMode) :
-  Result codegen.ir.SwizzleMode
+  (value_block : Std.U32) (k_swizzle : rime_cute.swizzle.SwizzleMode) :
+  Result rime_cute.swizzle.SwizzleMode
   := do
   let b ←
     match family with
@@ -23774,7 +24540,7 @@ def codegen.recurrence.plan.derive_chunked_v_swizzle
     | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok false
     | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
   if b
-  then ok codegen.ir.SwizzleMode.None
+  then ok rime_cute.swizzle.SwizzleMode.None
   else
     let b1 ←
       codegen.recurrence.plan.tma_row_swizzle_ok family dtype value_block
@@ -23784,7 +24550,7 @@ def codegen.recurrence.plan.derive_chunked_v_swizzle
     else codegen.gemm.plan.derive_gemm_swizzle family dtype value_block
 
 /-- [rime_ptx::codegen::recurrence::plan::rows_fit]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 326:0-331:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 328:0-333:1 -/
 def codegen.recurrence.plan.rows_fit
   (stage : codegen.recurrence.RecurrenceStage) (tile_m : Std.U32)
   (unit : Std.U32) :
@@ -23797,7 +24563,7 @@ def codegen.recurrence.plan.rows_fit
   | codegen.recurrence.RecurrenceStage.ChunkOutput => ok (tile_m = 64#u32)
 
 /-- [rime_ptx::codegen::recurrence::plan::family_tiles]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 334:0-407:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 336:0-409:1 -/
 def codegen.recurrence.plan.family_tiles
   (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) (tile_m : Std.U32)
   (tile_n : Std.U32) (tile_k : Std.U32) :
@@ -24246,7 +25012,7 @@ def codegen.recurrence.plan.family_tiles
         codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::validate_chunked_recurrence_tiles]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 304:0-322:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 306:0-324:1
     Visibility: public -/
 def codegen.recurrence.plan.validate_chunked_recurrence_tiles
   (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
@@ -24323,7 +25089,7 @@ def codegen.recurrence.plan.validate_chunked_recurrence_tiles
                 tile_m tile_n tile_k
 
 /-- [rime_ptx::codegen::recurrence::plan::chunked_threads]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 412:0-428:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 414:0-430:1 -/
 def codegen.recurrence.plan.chunked_threads
   (family : codegen.legalize.NvidiaIsaFamily)
   (stage : codegen.recurrence.RecurrenceStage) (tile_m : Std.U32) :
@@ -24354,7 +25120,7 @@ def codegen.recurrence.plan.chunked_threads
     else ok (some 128#u32)
 
 /-- [rime_ptx::codegen::recurrence::plan::round_tmem_cols]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 430:0-445:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 432:0-447:1 -/
 def codegen.recurrence.plan.round_tmem_cols
   (raw : Std.U32) :
   Result (core.result.Result Std.U32
@@ -24379,7 +25145,7 @@ def codegen.recurrence.plan.round_tmem_cols
           else ok (core.result.Result.Ok 512#u32)
 
 /-- [rime_ptx::codegen::recurrence::plan::compute_chunked_smem]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 447:0-562:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 449:0-564:1 -/
 def codegen.recurrence.plan.compute_chunked_smem
   (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
   Result (core.result.Result Std.U32
@@ -24623,7 +25389,7 @@ def codegen.recurrence.plan.compute_chunked_smem
                               | some v13 => ok (core.result.Result.Ok v13)
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_chunked_recurrence_resources]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 566:0-606:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 568:0-608:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_chunked_recurrence_resources
   (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
@@ -24868,13 +25634,13 @@ def codegen.recurrence.plan.derive_chunked_recurrence_resources
       codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::try_chunked_candidate]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 608:0-640:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 610:0-642:1 -/
 def codegen.recurrence.plan.try_chunked_candidate
   (facts : codegen.legalize.NvidiaTargetFacts)
   (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
   Result (core.result.Result
     (codegen.recurrence.plan.ChunkedRecurrenceResources ×
-    codegen.ir.SwizzleMode × codegen.ir.SwizzleMode)
+    rime_cute.swizzle.SwizzleMode × rime_cute.swizzle.SwizzleMode)
     codegen.recurrence.plan.RecurrencePlanError)
   := do
   let k_swz ←
@@ -24939,7 +25705,7 @@ def codegen.recurrence.plan.try_chunked_candidate
             | core.ops.control_flow.ControlFlow.Break residual =>
               core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                 (codegen.recurrence.plan.ChunkedRecurrenceResources ×
-                codegen.ir.SwizzleMode × codegen.ir.SwizzleMode)
+                rime_cute.swizzle.SwizzleMode × rime_cute.swizzle.SwizzleMode)
                 (core.convert.FromSame
                 codegen.recurrence.plan.RecurrencePlanError) residual
           else
@@ -24971,19 +25737,19 @@ def codegen.recurrence.plan.try_chunked_candidate
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
         (codegen.recurrence.plan.ChunkedRecurrenceResources ×
-        codegen.ir.SwizzleMode × codegen.ir.SwizzleMode)
+        rime_cute.swizzle.SwizzleMode × rime_cute.swizzle.SwizzleMode)
         (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError)
         residual
 
 /-- [rime_ptx::codegen::recurrence::plan::try_vb_divisor]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 642:0-657:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 644:0-659:1 -/
 def codegen.recurrence.plan.try_vb_divisor
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
   (base_cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) (vb : Std.U32) :
   Result (core.result.Result (Std.U32 ×
     codegen.recurrence.plan.ChunkedRecurrenceResources ×
-    codegen.ir.SwizzleMode × codegen.ir.SwizzleMode)
+    rime_cute.swizzle.SwizzleMode × rime_cute.swizzle.SwizzleMode)
     codegen.recurrence.plan.RecurrencePlanError)
   := do
   let b ← core.num.U32.is_multiple_of req.value_dim vb
@@ -25000,7 +25766,7 @@ def codegen.recurrence.plan.try_vb_divisor
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
         (Std.U32 × codegen.recurrence.plan.ChunkedRecurrenceResources ×
-        codegen.ir.SwizzleMode × codegen.ir.SwizzleMode)
+        rime_cute.swizzle.SwizzleMode × rime_cute.swizzle.SwizzleMode)
         (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError)
         residual
   else
@@ -25008,7 +25774,7 @@ def codegen.recurrence.plan.try_vb_divisor
       codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunked_vb]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 659:0-705:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 661:0-707:1 -/
 def codegen.recurrence.plan.pick_chunked_vb
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -25016,7 +25782,7 @@ def codegen.recurrence.plan.pick_chunked_vb
   (stages : Std.U32) :
   Result (core.result.Result (Std.U32 ×
     codegen.recurrence.plan.ChunkedRecurrenceResources ×
-    codegen.ir.SwizzleMode × codegen.ir.SwizzleMode)
+    rime_cute.swizzle.SwizzleMode × rime_cute.swizzle.SwizzleMode)
     codegen.recurrence.plan.RecurrencePlanError)
   := do
   if req.requested_value_block > 0#u32
@@ -25203,7 +25969,7 @@ def codegen.recurrence.plan.pick_chunked_vb
               | core.result.Result.Err _ => ok r128
 
 /-- [rime_ptx::codegen::recurrence::plan::try_chunk_size]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 709:0-718:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 711:0-720:1 -/
 def codegen.recurrence.plan.try_chunk_size
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -25211,7 +25977,7 @@ def codegen.recurrence.plan.try_chunk_size
   :
   Result (core.result.Result (Std.U32 × Std.U32 ×
     codegen.recurrence.plan.ChunkedRecurrenceResources ×
-    codegen.ir.SwizzleMode × codegen.ir.SwizzleMode)
+    rime_cute.swizzle.SwizzleMode × rime_cute.swizzle.SwizzleMode)
     codegen.recurrence.plan.RecurrencePlanError)
   := do
   let r ← codegen.recurrence.plan.pick_chunked_vb req facts stage c stages
@@ -25223,19 +25989,19 @@ def codegen.recurrence.plan.try_chunk_size
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       (Std.U32 × Std.U32 × codegen.recurrence.plan.ChunkedRecurrenceResources
-      × codegen.ir.SwizzleMode × codegen.ir.SwizzleMode)
+      × rime_cute.swizzle.SwizzleMode × rime_cute.swizzle.SwizzleMode)
       (core.convert.FromSame codegen.recurrence.plan.RecurrencePlanError)
       residual
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunked_for_stages]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 720:0-749:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 722:0-751:1 -/
 def codegen.recurrence.plan.pick_chunked_for_stages
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
   (stage : codegen.recurrence.RecurrenceStage) (stages : Std.U32) :
   Result (core.result.Result (Std.U32 × Std.U32 ×
     codegen.recurrence.plan.ChunkedRecurrenceResources ×
-    codegen.ir.SwizzleMode × codegen.ir.SwizzleMode)
+    rime_cute.swizzle.SwizzleMode × rime_cute.swizzle.SwizzleMode)
     codegen.recurrence.plan.RecurrencePlanError)
   := do
   if req.requested_chunk_size > 0#u32
@@ -25266,7 +26032,7 @@ def codegen.recurrence.plan.pick_chunked_for_stages
           | core.result.Result.Err _ => ok r64
 
 /-- [rime_ptx::codegen::recurrence::plan::check_conv1d_caps]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 751:0-771:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 753:0-773:1 -/
 def codegen.recurrence.plan.check_conv1d_caps
   (req : codegen.recurrence.plan.RecurrencePlanRequest) :
   Result (core.result.Result Unit codegen.recurrence.plan.RecurrencePlanError)
@@ -25375,7 +26141,7 @@ def codegen.recurrence.plan.check_conv1d_caps
       codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_conv1d]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 773:0-802:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 775:0-804:1 -/
 def codegen.recurrence.plan.plan_conv1d
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -25438,8 +26204,8 @@ def codegen.recurrence.plan.plan_conv1d
                 threads_per_block := val,
                 smem_bytes := 0#u32,
                 tmem_columns := 0#u32,
-                swizzle := codegen.ir.SwizzleMode.None,
-                v_swizzle := codegen.ir.SwizzleMode.None,
+                swizzle := rime_cute.swizzle.SwizzleMode.None,
+                v_swizzle := rime_cute.swizzle.SwizzleMode.None,
                 k_outer_box := 1#u32,
                 v_outer_box := 1#u32
               })
@@ -25460,8 +26226,8 @@ def codegen.recurrence.plan.plan_conv1d
               threads_per_block := val,
               smem_bytes := 0#u32,
               tmem_columns := 0#u32,
-              swizzle := codegen.ir.SwizzleMode.None,
-              v_swizzle := codegen.ir.SwizzleMode.None,
+              swizzle := rime_cute.swizzle.SwizzleMode.None,
+              v_swizzle := rime_cute.swizzle.SwizzleMode.None,
               k_outer_box := 1#u32,
               v_outer_box := 1#u32
             })
@@ -25475,7 +26241,7 @@ def codegen.recurrence.plan.plan_conv1d
       codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::step_or_bwd_state_ok]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 804:0-817:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 806:0-819:1 -/
 def codegen.recurrence.plan.step_or_bwd_state_ok
   (is_bwd : Bool) (is_pool : Bool) (has_state_in : Bool) (has_state_out : Bool)
   :
@@ -25491,7 +26257,7 @@ def codegen.recurrence.plan.step_or_bwd_state_ok
     else ok true
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_step_or_bwd]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 819:0-889:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 821:0-891:1 -/
 def codegen.recurrence.plan.plan_step_or_bwd
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -25724,9 +26490,10 @@ def codegen.recurrence.plan.plan_step_or_bwd
                                         threads_per_block := 128#u32,
                                         smem_bytes := val,
                                         tmem_columns := 0#u32,
-                                        swizzle := codegen.ir.SwizzleMode.None,
+                                        swizzle :=
+                                          rime_cute.swizzle.SwizzleMode.None,
                                         v_swizzle :=
-                                          codegen.ir.SwizzleMode.None,
+                                          rime_cute.swizzle.SwizzleMode.None,
                                         k_outer_box := 1#u32,
                                         v_outer_box := 1#u32
                                       })
@@ -25806,9 +26573,9 @@ def codegen.recurrence.plan.plan_step_or_bwd
                                           smem_bytes := val,
                                           tmem_columns := 0#u32,
                                           swizzle :=
-                                            codegen.ir.SwizzleMode.None,
+                                            rime_cute.swizzle.SwizzleMode.None,
                                           v_swizzle :=
-                                            codegen.ir.SwizzleMode.None,
+                                            rime_cute.swizzle.SwizzleMode.None,
                                           k_outer_box := 1#u32,
                                           v_outer_box := 1#u32
                                         })
@@ -25990,8 +26757,10 @@ def codegen.recurrence.plan.plan_step_or_bwd
                                       threads_per_block := 128#u32,
                                       smem_bytes := val,
                                       tmem_columns := 0#u32,
-                                      swizzle := codegen.ir.SwizzleMode.None,
-                                      v_swizzle := codegen.ir.SwizzleMode.None,
+                                      swizzle :=
+                                        rime_cute.swizzle.SwizzleMode.None,
+                                      v_swizzle :=
+                                        rime_cute.swizzle.SwizzleMode.None,
                                       k_outer_box := 1#u32,
                                       v_outer_box := 1#u32
                                     })
@@ -26068,9 +26837,10 @@ def codegen.recurrence.plan.plan_step_or_bwd
                                         threads_per_block := 128#u32,
                                         smem_bytes := val,
                                         tmem_columns := 0#u32,
-                                        swizzle := codegen.ir.SwizzleMode.None,
+                                        swizzle :=
+                                          rime_cute.swizzle.SwizzleMode.None,
                                         v_swizzle :=
-                                          codegen.ir.SwizzleMode.None,
+                                          rime_cute.swizzle.SwizzleMode.None,
                                         k_outer_box := 1#u32,
                                         v_outer_box := 1#u32
                                       })
@@ -26089,7 +26859,7 @@ def codegen.recurrence.plan.plan_step_or_bwd
       codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_chunked]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 891:0-946:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 893:0-948:1 -/
 def codegen.recurrence.plan.plan_chunked
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -26239,51 +27009,49 @@ def codegen.recurrence.plan.plan_chunked
                           | core.result.Result.Err _ =>
                             ok (core.result.Result.Err first_err)
 
-/-- [rime_ptx::codegen::recurrence::plan::compute_chunk_bwd_g_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 948:0-980:1 -/
-def codegen.recurrence.plan.compute_chunk_bwd_g_bytes
-  (decay : codegen.recurrence.DecayKind) (chunk_size : Std.U32)
-  (key_dim : Std.U32) :
+/-- [rime_ptx::codegen::recurrence::plan::gate_columns]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 951:0-957:1 -/
+def codegen.recurrence.plan.gate_columns
+  (decay : codegen.recurrence.DecayKind) (keys : Std.U32)
+  (head_columns : Std.U32) :
+  Result Std.U32
+  := do
+  match decay with
+  | codegen.recurrence.DecayKind.None => ok 0#u32
+  | codegen.recurrence.DecayKind.PerHead => ok head_columns
+  | codegen.recurrence.DecayKind.PerKeyDim => ok keys
+
+/-- [rime_ptx::codegen::recurrence::plan::chunk_tile_bytes]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 961:0-965:1 -/
+def codegen.recurrence.plan.chunk_tile_bytes
+  (rows : Std.U32) (columns : Std.U32) (bytes : Std.U32) :
   Result (core.result.Result Std.U32
     codegen.recurrence.plan.RecurrencePlanError)
   := do
-  match decay with
-  | codegen.recurrence.DecayKind.None => ok (core.result.Result.Ok 0#u32)
-  | codegen.recurrence.DecayKind.PerHead =>
-    let o ← lift (U32.checked_mul chunk_size 4#u32)
-    match o with
-    | none =>
-      ok (core.result.Result.Err
-        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-    | some v =>
-      let o1 ← codegen.ir.checked_align_up v 1024#u32
-      match o1 with
-      | none =>
-        ok (core.result.Result.Err
-          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-      | some v1 => ok (core.result.Result.Ok v1)
-  | codegen.recurrence.DecayKind.PerKeyDim =>
-    let o ← lift (U32.checked_mul chunk_size key_dim)
-    match o with
-    | none =>
-      ok (core.result.Result.Err
-        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-    | some v =>
-      let o1 ← lift (U32.checked_mul v 4#u32)
-      match o1 with
-      | none =>
-        ok (core.result.Result.Err
-          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-      | some v1 =>
-        let o2 ← codegen.ir.checked_align_up v1 1024#u32
-        match o2 with
-        | none =>
-          ok (core.result.Result.Err
-            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-        | some v2 => ok (core.result.Result.Ok v2)
+  let r ← rime_cute.storage.SmemStorage.new 1024#u32
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let (r1, val1) ←
+      rime_cute.storage.SmemStorage.tile val rows columns bytes
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let i ← rime_cute.storage.SmemStorage.bytes val1
+      ok (core.result.Result.Ok i)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        Std.U32
+        codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+        residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      Std.U32
+      codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+      residual
 
 /-- [rime_ptx::codegen::recurrence::plan::prefetched_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1053:0-1055:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1038:0-1040:1 -/
 def codegen.recurrence.plan.prefetched_bytes
   (reuse : Bool) (need : Std.U32) (retired : Std.U32) : Result Std.U32 := do
   if reuse
@@ -26293,7 +27061,7 @@ def codegen.recurrence.plan.prefetched_bytes
   else ok need
 
 /-- [rime_ptx::codegen::recurrence::plan::backward_tiles]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1058:0-1286:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1043:0-1103:1 -/
 def codegen.recurrence.plan.backward_tiles
   (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
   (chunk_size : Std.U32) (key_dim : Std.U32) (value_block : Std.U32)
@@ -26307,387 +27075,318 @@ def codegen.recurrence.plan.backward_tiles
     ok (core.result.Result.Err
       codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
   | some v =>
-    let r ←
-      codegen.recurrence.plan.compute_chunk_bwd_g_bytes decay chunk_size
-        key_dim
+    let r ← rime_cute.storage.SmemStorage.new 1024#u32
     let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue val =>
-      let o1 ← lift (U32.checked_add 1024#u32 val)
-      match o1 with
-      | none =>
-        ok (core.result.Result.Err
-          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-      | some v1 =>
-        if is_wy_key
-        then
-          let o2 ← lift (U32.checked_mul chunk_size chunk_size)
-          match o2 with
-          | none =>
-            ok (core.result.Result.Err
-              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-          | some v2 =>
-            let o3 ← lift (U32.checked_mul v2 4#u32)
-            match o3 with
-            | none =>
-              ok (core.result.Result.Err
-                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-            | some b =>
-              let o4 ← codegen.ir.checked_align_up b 1024#u32
-              match o4 with
-              | none =>
-                ok (core.result.Result.Err
-                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-              | some v3 =>
-                let o5 ← lift (U32.checked_mul chunk_size key_dim)
-                match o5 with
-                | none =>
-                  ok (core.result.Result.Err
-                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                | some v4 =>
-                  let o6 ← lift (U32.checked_mul v4 4#u32)
-                  match o6 with
-                  | none =>
-                    ok (core.result.Result.Err
-                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                  | some b1 =>
-                    let o7 ← codegen.ir.checked_align_up b1 1024#u32
-                    match o7 with
-                    | none =>
-                      ok (core.result.Result.Err
-                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                    | some v5 =>
-                      let dw_b ← if delta_rule
-                                   then ok v5
-                                   else ok 0#u32
-                      let stage_a_cols ←
-                        if value_block > key_dim
-                        then ok value_block
+      let (r1, val1) ←
+        rime_cute.storage.SmemStorage.tile val 1#u32 1024#u32 1#u32
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        let i ← codegen.recurrence.plan.gate_columns decay key_dim 1#u32
+        let (r2, val2) ←
+          rime_cute.storage.SmemStorage.tile val1 chunk_size i 4#u32
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val3 =>
+          if is_wy_key
+          then
+            let (r3, val4) ←
+              rime_cute.storage.SmemStorage.tile val2 chunk_size chunk_size
+                4#u32
+            let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val5 =>
+              let (r4, val6) ←
+                rime_cute.storage.SmemStorage.tile val4 chunk_size key_dim
+                  4#u32
+              let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+              match cf4 with
+              | core.ops.control_flow.ControlFlow.Continue val7 =>
+                let (r5, val8) ←
+                  rime_cute.storage.SmemStorage.tile val6 chunk_size key_dim
+                    4#u32
+                let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
+                match cf5 with
+                | core.ops.control_flow.ControlFlow.Continue val9 =>
+                  let dw_cols ← if delta_rule
+                                  then ok key_dim
+                                  else ok 0#u32
+                  let (r6, tiles) ←
+                    rime_cute.storage.SmemStorage.tile val8 chunk_size dw_cols
+                      4#u32
+                  let cf6 ← core.result.Result.Insts.CoreOpsTry.branch r6
+                  match cf6 with
+                  | core.ops.control_flow.ControlFlow.Continue val10 =>
+                    let a_cols ←
+                      if value_block > key_dim
+                      then ok value_block
+                      else ok key_dim
+                    let (r7, tiles1) ←
+                      rime_cute.storage.SmemStorage.tile tiles chunk_size
+                        a_cols 2#u32
+                    let cf7 ← core.result.Result.Insts.CoreOpsTry.branch r7
+                    match cf7 with
+                    | core.ops.control_flow.ControlFlow.Continue val11 =>
+                      let b_rows ←
+                        if chunk_size > key_dim
+                        then ok chunk_size
                         else ok key_dim
-                      let o8 ← lift (U32.checked_mul chunk_size stage_a_cols)
-                      match o8 with
-                      | none =>
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                      | some v6 =>
-                        let o9 ← lift (U32.checked_mul v6 2#u32)
-                        match o9 with
-                        | none =>
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                        | some b2 =>
-                          let o10 ← codegen.ir.checked_align_up b2 1024#u32
-                          match o10 with
-                          | none =>
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                          | some v7 =>
-                            let stage_b_rows ←
-                              if chunk_size > key_dim
-                              then ok chunk_size
-                              else ok key_dim
-                            let o11 ←
-                              lift (U32.checked_mul stage_b_rows value_block)
-                            match o11 with
-                            | none =>
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                            | some v8 =>
-                              let o12 ← lift (U32.checked_mul v8 2#u32)
-                              match o12 with
-                              | none =>
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                              | some b3 =>
-                                let o13 ←
-                                  lift (U32.checked_mul chunk_size key_dim)
-                                match o13 with
-                                | none =>
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                | some v9 =>
-                                  let o14 ← lift (U32.checked_mul v9 2#u32)
-                                  match o14 with
-                                  | none =>
-                                    ok (core.result.Result.Err
-                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                  | some b4 =>
-                                    let stage_b_raw ←
-                                      if b3 > b4
-                                      then ok b3
-                                      else ok b4
-                                    let o15 ←
-                                      codegen.ir.checked_align_up stage_b_raw
-                                        1024#u32
-                                    match o15 with
-                                    | none =>
-                                      ok (core.result.Result.Err
-                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                    | some v10 =>
-                                      let o16 ← lift (U32.checked_add v1 v3)
-                                      match o16 with
-                                      | none =>
-                                        ok (core.result.Result.Err
-                                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                      | some v11 =>
-                                        let o17 ←
-                                          lift (U32.checked_add v11 v5)
-                                        match o17 with
-                                        | none =>
-                                          ok (core.result.Result.Err
-                                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                        | some v12 =>
-                                          let o18 ←
-                                            lift (U32.checked_add v12 v5)
-                                          match o18 with
-                                          | none =>
-                                            ok (core.result.Result.Err
-                                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                          | some v13 =>
-                                            let o19 ←
-                                              lift (U32.checked_add v13 dw_b)
-                                            match o19 with
-                                            | none =>
-                                              ok (core.result.Result.Err
-                                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                            | some v14 =>
-                                              let o20 ←
-                                                lift (U32.checked_add v14 v7)
-                                              match o20 with
-                                              | none =>
-                                                ok (core.result.Result.Err
-                                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                              | some v15 =>
-                                                let o21 ←
-                                                  lift (U32.checked_add v15
-                                                    v10)
-                                                match o21 with
-                                                | none =>
-                                                  ok (core.result.Result.Err
-                                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                | some v16 =>
-                                                  ok (core.result.Result.Ok
-                                                    {
-                                                      total_bytes := v16,
-                                                      g_off := 1024#u32,
-                                                      q_off := 0#u32,
-                                                      k_off := 0#u32,
-                                                      do_off := 0#u32,
-                                                      w_off := 0#u32,
-                                                      s_off := 0#u32,
-                                                      dh_f32_off := 0#u32,
-                                                      dh_16_off := 0#u32,
-                                                      ds_off := v1,
-                                                      dq_off := v11,
-                                                      dk_off := v12,
-                                                      dw_off := v13,
-                                                      sa_off := v14,
-                                                      sb_off := v15
-                                                    })
-        else
-          let o2 ← lift (U32.checked_mul chunk_size v)
-          match o2 with
-          | none =>
-            ok (core.result.Result.Err
-              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-          | some v2 =>
-            let o3 ← lift (U32.checked_mul v2 2#u32)
-            match o3 with
-            | none =>
-              ok (core.result.Result.Err
-                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-            | some b =>
-              let o4 ← codegen.ir.checked_align_up b 1024#u32
-              match o4 with
-              | none =>
-                ok (core.result.Result.Err
-                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-              | some v3 =>
-                let o5 ← lift (U32.checked_mul chunk_size value_block)
-                match o5 with
-                | none =>
-                  ok (core.result.Result.Err
-                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                | some v4 =>
-                  let o6 ← lift (U32.checked_mul v4 2#u32)
-                  match o6 with
-                  | none =>
-                    ok (core.result.Result.Err
-                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                  | some b1 =>
-                    let o7 ← codegen.ir.checked_align_up b1 1024#u32
-                    match o7 with
-                    | none =>
-                      ok (core.result.Result.Err
-                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                    | some v5 =>
-                      let o8 ← lift (U32.checked_mul chunk_size chunk_size)
-                      match o8 with
-                      | none =>
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                      | some v6 =>
-                        let o9 ← lift (U32.checked_mul v6 2#u32)
-                        match o9 with
-                        | none =>
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                        | some b2 =>
-                          let o10 ← codegen.ir.checked_align_up b2 1024#u32
-                          match o10 with
-                          | none =>
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                          | some v7 =>
-                            let o11 ← lift (U32.checked_mul v value_block)
-                            match o11 with
-                            | none =>
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                            | some v8 =>
-                              let o12 ← lift (U32.checked_mul v8 4#u32)
-                              match o12 with
-                              | none =>
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                              | some v9 =>
-                                let o13 ←
-                                  codegen.ir.checked_align_up v9 1024#u32
-                                match o13 with
-                                | none =>
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                | some v10 =>
-                                  let o14 ← lift (U32.checked_mul v8 2#u32)
-                                  match o14 with
-                                  | none =>
-                                    ok (core.result.Result.Err
-                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                  | some v11 =>
-                                    let o15 ←
-                                      codegen.ir.checked_align_up v11 1024#u32
-                                    match o15 with
-                                    | none =>
-                                      ok (core.result.Result.Err
-                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                    | some v12 =>
-                                      let o16 ← lift (U32.checked_add v1 v3)
-                                      match o16 with
-                                      | none =>
-                                        ok (core.result.Result.Err
-                                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                      | some v13 =>
-                                        let o17 ←
-                                          lift (U32.checked_add v13 v3)
-                                        match o17 with
-                                        | none =>
-                                          ok (core.result.Result.Err
-                                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                        | some v14 =>
-                                          let do_input ←
-                                            codegen.recurrence.plan.prefetched_bytes
-                                              reuse v5 val
-                                          let o18 ←
-                                            lift (U32.checked_add v14 do_input)
-                                          match o18 with
-                                          | none =>
-                                            ok (core.result.Result.Err
-                                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                          | some v15 =>
-                                            let w_b ←
-                                              if delta_rule
-                                              then ok v3
-                                              else ok 0#u32
-                                            let w_b1 ←
-                                              match decay with
-                                              |
-                                                codegen.recurrence.DecayKind.None
-                                                =>
-                                                ok w_b
-                                              |
-                                                codegen.recurrence.DecayKind.PerHead
-                                                =>
-                                                ok w_b
-                                              |
-                                                codegen.recurrence.DecayKind.PerKeyDim
-                                                =>
-                                                ok 0#u32
-                                            let w_input ←
-                                              codegen.recurrence.plan.prefetched_bytes
-                                                reuse w_b1 v12
-                                            let o19 ←
-                                              lift (U32.checked_add v15
-                                                w_input)
-                                            match o19 with
-                                            | none =>
-                                              ok (core.result.Result.Err
-                                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                            | some v16 =>
-                                              let s_b ←
-                                                match decay with
-                                                |
-                                                  codegen.recurrence.DecayKind.None
-                                                  =>
-                                                  ok 0#u32
-                                                |
-                                                  codegen.recurrence.DecayKind.PerHead
-                                                  =>
-                                                  ok 0#u32
-                                                |
-                                                  codegen.recurrence.DecayKind.PerKeyDim
-                                                  =>
-                                                  ok v7
-                                              let o20 ←
-                                                lift (U32.checked_add v16 s_b)
-                                              match o20 with
-                                              | none =>
-                                                ok (core.result.Result.Err
-                                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                              | some v17 =>
-                                                let carry_bytes ←
-                                                  codegen.recurrence.plan.prefetched_bytes
-                                                    true v10 register_bytes
-                                                let o21 ←
-                                                  lift (U32.checked_add v17
-                                                    carry_bytes)
-                                                match o21 with
-                                                | none =>
-                                                  ok (core.result.Result.Err
-                                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                | some v18 =>
-                                                  let o22 ←
-                                                    lift (U32.checked_add v18
-                                                      v12)
-                                                  match o22 with
-                                                  | none =>
-                                                    ok (core.result.Result.Err
-                                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                  | some v19 =>
-                                                    ok (core.result.Result.Ok
-                                                      {
-                                                        total_bytes := v19,
-                                                        g_off := 1024#u32,
-                                                        q_off := v1,
-                                                        k_off := v13,
-                                                        do_off := v14,
-                                                        w_off := v15,
-                                                        s_off := v16,
-                                                        dh_f32_off := v17,
-                                                        dh_16_off := v18,
-                                                        ds_off := 0#u32,
-                                                        dq_off := 0#u32,
-                                                        dk_off := 0#u32,
-                                                        dw_off := 0#u32,
-                                                        sa_off := 0#u32,
-                                                        sb_off := 0#u32
-                                                      })
+                      let (r8, tiles2) ←
+                        rime_cute.storage.SmemStorage.tile tiles1 b_rows
+                          value_block 2#u32
+                      let cf8 ← core.result.Result.Insts.CoreOpsTry.branch r8
+                      match cf8 with
+                      | core.ops.control_flow.ControlFlow.Continue val12 =>
+                        let (r9, tiles3) ←
+                          rime_cute.storage.SmemStorage.tile tiles1 chunk_size
+                            key_dim 2#u32
+                        let cf9 ←
+                          core.result.Result.Insts.CoreOpsTry.branch r9
+                        match cf9 with
+                        | core.ops.control_flow.ControlFlow.Continue _ =>
+                          let (r10, tiles4) ←
+                            rime_cute.storage.SmemStorage.overlay tiles2 tiles3
+                          let cf10 ←
+                            core.result.Result.Insts.CoreOpsTry.branch r10
+                          match cf10 with
+                          | core.ops.control_flow.ControlFlow.Continue _ =>
+                            let i1 ←
+                              rime_cute.storage.SmemStorage.bytes tiles4
+                            ok (core.result.Result.Ok
+                              {
+                                total_bytes := i1,
+                                g_off := val3,
+                                q_off := 0#u32,
+                                k_off := 0#u32,
+                                do_off := 0#u32,
+                                w_off := 0#u32,
+                                s_off := 0#u32,
+                                dh_f32_off := 0#u32,
+                                dh_16_off := 0#u32,
+                                ds_off := val5,
+                                dq_off := val7,
+                                dk_off := val9,
+                                dw_off := val10,
+                                sa_off := val11,
+                                sb_off := val12
+                              })
+                          | core.ops.control_flow.ControlFlow.Break residual =>
+                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                              codegen.recurrence.plan.ChunkBwdSmemLayout
+                              codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                              residual
+                        | core.ops.control_flow.ControlFlow.Break residual =>
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                            codegen.recurrence.plan.ChunkBwdSmemLayout
+                            codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                            residual
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                          codegen.recurrence.plan.ChunkBwdSmemLayout
+                          codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                          residual
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                        codegen.recurrence.plan.ChunkBwdSmemLayout
+                        codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                        residual
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                      codegen.recurrence.plan.ChunkBwdSmemLayout
+                      codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                      residual
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    codegen.recurrence.plan.ChunkBwdSmemLayout
+                    codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                    residual
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                  codegen.recurrence.plan.ChunkBwdSmemLayout
+                  codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                  residual
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                codegen.recurrence.plan.ChunkBwdSmemLayout
+                codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                residual
+          else
+            let i1 ← rime_cute.storage.SmemStorage.bytes val2
+            let g_bytes ← i1 - val3
+            let (r3, val4) ←
+              rime_cute.storage.SmemStorage.tile val2 chunk_size v 2#u32
+            let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val5 =>
+              let (r4, val6) ←
+                rime_cute.storage.SmemStorage.tile val4 chunk_size v 2#u32
+              let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+              match cf4 with
+              | core.ops.control_flow.ControlFlow.Continue val7 =>
+                let qk ← val7 - val5
+                let r5 ←
+                  codegen.recurrence.plan.chunk_tile_bytes v value_block 2#u32
+                let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
+                match cf5 with
+                | core.ops.control_flow.ControlFlow.Continue val8 =>
+                  let r6 ←
+                    codegen.recurrence.plan.chunk_tile_bytes chunk_size
+                      value_block 2#u32
+                  let cf6 ← core.result.Result.Insts.CoreOpsTry.branch r6
+                  match cf6 with
+                  | core.ops.control_flow.ControlFlow.Continue val9 =>
+                    let i2 ←
+                      codegen.recurrence.plan.prefetched_bytes reuse val9
+                        g_bytes
+                    let (r7, val10) ←
+                      rime_cute.storage.SmemStorage.tile val6 1#u32 i2 1#u32
+                    let cf7 ← core.result.Result.Insts.CoreOpsTry.branch r7
+                    match cf7 with
+                    | core.ops.control_flow.ControlFlow.Continue val11 =>
+                      let separate ← if delta_rule
+                                       then ok qk
+                                       else ok 0#u32
+                      let (w, gram) ←
+                        match decay with
+                        | codegen.recurrence.DecayKind.None =>
+                          ok (separate, 0#u32)
+                        | codegen.recurrence.DecayKind.PerHead =>
+                          ok (separate, 0#u32)
+                        | codegen.recurrence.DecayKind.PerKeyDim =>
+                          ok (0#u32, chunk_size)
+                      let i3 ←
+                        codegen.recurrence.plan.prefetched_bytes reuse w val8
+                      let (r8, tiles) ←
+                        rime_cute.storage.SmemStorage.tile val10 1#u32 i3 1#u32
+                      let cf8 ← core.result.Result.Insts.CoreOpsTry.branch r8
+                      match cf8 with
+                      | core.ops.control_flow.ControlFlow.Continue val12 =>
+                        let (r9, tiles1) ←
+                          rime_cute.storage.SmemStorage.tile tiles chunk_size
+                            gram 2#u32
+                        let cf9 ←
+                          core.result.Result.Insts.CoreOpsTry.branch r9
+                        match cf9 with
+                        | core.ops.control_flow.ControlFlow.Continue val13 =>
+                          let r10 ←
+                            codegen.recurrence.plan.chunk_tile_bytes v
+                              value_block 4#u32
+                          let cf10 ←
+                            core.result.Result.Insts.CoreOpsTry.branch r10
+                          match cf10 with
+                          | core.ops.control_flow.ControlFlow.Continue val14 =>
+                            let i4 ←
+                              codegen.recurrence.plan.prefetched_bytes true
+                                val14 register_bytes
+                            let (r11, tiles2) ←
+                              rime_cute.storage.SmemStorage.tile tiles1 1#u32
+                                i4 1#u32
+                            let cf11 ←
+                              core.result.Result.Insts.CoreOpsTry.branch r11
+                            match cf11 with
+                            | core.ops.control_flow.ControlFlow.Continue val15
+                              =>
+                              let (r12, tiles3) ←
+                                rime_cute.storage.SmemStorage.tile tiles2 1#u32
+                                  val8 1#u32
+                              let cf12 ←
+                                core.result.Result.Insts.CoreOpsTry.branch r12
+                              match cf12 with
+                              | core.ops.control_flow.ControlFlow.Continue
+                                val16 =>
+                                let i5 ←
+                                  rime_cute.storage.SmemStorage.bytes tiles3
+                                ok (core.result.Result.Ok
+                                  {
+                                    total_bytes := i5,
+                                    g_off := val3,
+                                    q_off := val5,
+                                    k_off := val7,
+                                    do_off := val11,
+                                    w_off := val12,
+                                    s_off := val13,
+                                    dh_f32_off := val15,
+                                    dh_16_off := val16,
+                                    ds_off := 0#u32,
+                                    dq_off := 0#u32,
+                                    dk_off := 0#u32,
+                                    dw_off := 0#u32,
+                                    sa_off := 0#u32,
+                                    sb_off := 0#u32
+                                  })
+                              | core.ops.control_flow.ControlFlow.Break
+                                residual =>
+                                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                  codegen.recurrence.plan.ChunkBwdSmemLayout
+                                  codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                                  residual
+                            | core.ops.control_flow.ControlFlow.Break residual
+                              =>
+                              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                codegen.recurrence.plan.ChunkBwdSmemLayout
+                                codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                                residual
+                          | core.ops.control_flow.ControlFlow.Break residual =>
+                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                              codegen.recurrence.plan.ChunkBwdSmemLayout
+                              (core.convert.FromSame
+                              codegen.recurrence.plan.RecurrencePlanError)
+                              residual
+                        | core.ops.control_flow.ControlFlow.Break residual =>
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                            codegen.recurrence.plan.ChunkBwdSmemLayout
+                            codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                            residual
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                          codegen.recurrence.plan.ChunkBwdSmemLayout
+                          codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                          residual
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                        codegen.recurrence.plan.ChunkBwdSmemLayout
+                        codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                        residual
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                      codegen.recurrence.plan.ChunkBwdSmemLayout
+                      (core.convert.FromSame
+                      codegen.recurrence.plan.RecurrencePlanError) residual
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    codegen.recurrence.plan.ChunkBwdSmemLayout
+                    (core.convert.FromSame
+                    codegen.recurrence.plan.RecurrencePlanError) residual
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                  codegen.recurrence.plan.ChunkBwdSmemLayout
+                  codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                  residual
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                codegen.recurrence.plan.ChunkBwdSmemLayout
+                codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            codegen.recurrence.plan.ChunkBwdSmemLayout
+            codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+            residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          codegen.recurrence.plan.ChunkBwdSmemLayout
+          codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+          residual
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-        codegen.recurrence.plan.ChunkBwdSmemLayout (core.convert.FromSame
-        codegen.recurrence.plan.RecurrencePlanError) residual
+        codegen.recurrence.plan.ChunkBwdSmemLayout
+        codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+        residual
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_chunk_bwd_smem_layout]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1011:0-1020:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 996:0-1005:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_chunk_bwd_smem_layout
   (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
@@ -26699,7 +27398,7 @@ def codegen.recurrence.plan.derive_chunk_bwd_smem_layout
     key_dim value_block false 0#u32
 
 /-- [rime_ptx::codegen::recurrence::plan::carry_register_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1030:0-1038:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1015:0-1023:1 -/
 def codegen.recurrence.plan.carry_register_bytes
   (facts : codegen.legalize.NvidiaTargetFacts)
   (decay : codegen.recurrence.DecayKind) (bytes : Std.U32) :
@@ -26740,7 +27439,7 @@ def codegen.recurrence.plan.carry_register_bytes
   else ok 0#u32
 
 /-- [rime_ptx::codegen::recurrence::plan::resident_backward_tiles]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1042:0-1051:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1027:0-1036:1 -/
 def codegen.recurrence.plan.resident_backward_tiles
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
@@ -26765,7 +27464,7 @@ def codegen.recurrence.plan.resident_backward_tiles
       codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::chunk_bwd_smem_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1289:0-1301:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1106:0-1118:1 -/
 def codegen.recurrence.plan.chunk_bwd_smem_bytes
   (layout : codegen.recurrence.plan.ChunkBwdSmemLayout) (stages : Std.U32) :
   Result (core.result.Result Std.U32
@@ -26788,7 +27487,7 @@ def codegen.recurrence.plan.chunk_bwd_smem_bytes
       | some v1 => ok (core.result.Result.Ok v1)
 
 /-- [rime_ptx::codegen::recurrence::plan::chunk_bwd_tmem_cols]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1305:0-1322:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1122:0-1139:1 -/
 def codegen.recurrence.plan.chunk_bwd_tmem_cols
   (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind)
   (chunk_size : Std.U32) (vb : Std.U32) :
@@ -26820,7 +27519,7 @@ def codegen.recurrence.plan.chunk_bwd_tmem_cols
       ok (core.result.Result.Ok slice)
 
 /-- [rime_ptx::codegen::recurrence::plan::try_chunk_bwd_vb]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1324:40-1351:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1141:40-1168:1 -/
 def codegen.recurrence.plan.try_chunk_bwd_vb
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
@@ -26910,7 +27609,7 @@ def codegen.recurrence.plan.try_chunk_bwd_vb
           codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunk_bwd_vb]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1353:0-1375:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1170:0-1192:1 -/
 def codegen.recurrence.plan.pick_chunk_bwd_vb
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
@@ -26951,7 +27650,7 @@ def codegen.recurrence.plan.pick_chunk_bwd_vb
               chunk_size 16#u32 1#u32
 
 /-- [rime_ptx::codegen::recurrence::plan::pick_chunk_bwd_stages]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1381:0-1394:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1198:0-1211:1 -/
 def codegen.recurrence.plan.pick_chunk_bwd_stages
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool)
@@ -26983,7 +27682,7 @@ def codegen.recurrence.plan.pick_chunk_bwd_stages
       codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::plan_chunk_bwd]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1397:0-1462:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1214:0-1279:1 -/
 def codegen.recurrence.plan.plan_chunk_bwd
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (is_wy_key : Bool) :
@@ -27126,9 +27825,9 @@ def codegen.recurrence.plan.plan_chunk_bwd
                                                 smem_bytes,
                                                 tmem_columns,
                                                 swizzle :=
-                                                  codegen.ir.SwizzleMode.None,
+                                                  rime_cute.swizzle.SwizzleMode.None,
                                                 v_swizzle :=
-                                                  codegen.ir.SwizzleMode.None,
+                                                  rime_cute.swizzle.SwizzleMode.None,
                                                 k_outer_box := 1#u32,
                                                 v_outer_box := 1#u32
                                               })
@@ -27153,9 +27852,9 @@ def codegen.recurrence.plan.plan_chunk_bwd
                                                   smem_bytes,
                                                   tmem_columns,
                                                   swizzle :=
-                                                    codegen.ir.SwizzleMode.None,
+                                                    rime_cute.swizzle.SwizzleMode.None,
                                                   v_swizzle :=
-                                                    codegen.ir.SwizzleMode.None,
+                                                    rime_cute.swizzle.SwizzleMode.None,
                                                   k_outer_box := 1#u32,
                                                   v_outer_box := 1#u32
                                                 })
@@ -27209,9 +27908,9 @@ def codegen.recurrence.plan.plan_chunk_bwd
                                               smem_bytes,
                                               tmem_columns,
                                               swizzle :=
-                                                codegen.ir.SwizzleMode.None,
+                                                rime_cute.swizzle.SwizzleMode.None,
                                               v_swizzle :=
-                                                codegen.ir.SwizzleMode.None,
+                                                rime_cute.swizzle.SwizzleMode.None,
                                               k_outer_box := 1#u32,
                                               v_outer_box := 1#u32
                                             })
@@ -27236,9 +27935,9 @@ def codegen.recurrence.plan.plan_chunk_bwd
                                                 smem_bytes,
                                                 tmem_columns,
                                                 swizzle :=
-                                                  codegen.ir.SwizzleMode.None,
+                                                  rime_cute.swizzle.SwizzleMode.None,
                                                 v_swizzle :=
-                                                  codegen.ir.SwizzleMode.None,
+                                                  rime_cute.swizzle.SwizzleMode.None,
                                                 k_outer_box := 1#u32,
                                                 v_outer_box := 1#u32
                                               })
@@ -27330,9 +28029,9 @@ def codegen.recurrence.plan.plan_chunk_bwd
                                               smem_bytes,
                                               tmem_columns,
                                               swizzle :=
-                                                codegen.ir.SwizzleMode.None,
+                                                rime_cute.swizzle.SwizzleMode.None,
                                               v_swizzle :=
-                                                codegen.ir.SwizzleMode.None,
+                                                rime_cute.swizzle.SwizzleMode.None,
                                               k_outer_box := 1#u32,
                                               v_outer_box := 1#u32
                                             })
@@ -27357,9 +28056,9 @@ def codegen.recurrence.plan.plan_chunk_bwd
                                                 smem_bytes,
                                                 tmem_columns,
                                                 swizzle :=
-                                                  codegen.ir.SwizzleMode.None,
+                                                  rime_cute.swizzle.SwizzleMode.None,
                                                 v_swizzle :=
-                                                  codegen.ir.SwizzleMode.None,
+                                                  rime_cute.swizzle.SwizzleMode.None,
                                                 k_outer_box := 1#u32,
                                                 v_outer_box := 1#u32
                                               })
@@ -27412,9 +28111,9 @@ def codegen.recurrence.plan.plan_chunk_bwd
                                             smem_bytes,
                                             tmem_columns,
                                             swizzle :=
-                                              codegen.ir.SwizzleMode.None,
+                                              rime_cute.swizzle.SwizzleMode.None,
                                             v_swizzle :=
-                                              codegen.ir.SwizzleMode.None,
+                                              rime_cute.swizzle.SwizzleMode.None,
                                             k_outer_box := 1#u32,
                                             v_outer_box := 1#u32
                                           })
@@ -27438,9 +28137,9 @@ def codegen.recurrence.plan.plan_chunk_bwd
                                               smem_bytes,
                                               tmem_columns,
                                               swizzle :=
-                                                codegen.ir.SwizzleMode.None,
+                                                rime_cute.swizzle.SwizzleMode.None,
                                               v_swizzle :=
-                                                codegen.ir.SwizzleMode.None,
+                                                rime_cute.swizzle.SwizzleMode.None,
                                               k_outer_box := 1#u32,
                                               v_outer_box := 1#u32
                                             })
@@ -27458,14 +28157,46 @@ def codegen.recurrence.plan.plan_chunk_bwd
     ok (core.result.Result.Err
       codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
-/-- [rime_ptx::codegen::recurrence::plan::derive_staged_step_smem_layout]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1482:0-1588:1
-    Visibility: public -/
-def codegen.recurrence.plan.derive_staged_step_smem_layout
-  (decay : codegen.recurrence.DecayKind) (key_dim : Std.U32)
-  (value_dim : Std.U32) (conv_width : Std.U32) (state_elem_bytes : Std.U32)
-  (hist_elem_bytes : Std.U32) :
-  Result (core.result.Result codegen.recurrence.plan.StagedStepSmemLayout
+/-- [rime_ptx::codegen::recurrence::plan::packed_after]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1299:0-1306:1 -/
+def codegen.recurrence.plan.packed_after
+  («end» : Std.U32) (alignment : Std.U32) :
+  Result (core.result.Result rime_cute.storage.SmemStorage
+    codegen.recurrence.plan.RecurrencePlanError)
+  := do
+  let o ← codegen.ir.checked_align_up «end» alignment
+  match o with
+  | none =>
+    ok (core.result.Result.Err
+      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+  | some start =>
+    let r ← rime_cute.storage.SmemStorage.new 1#u32
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (r1, val1) ←
+        rime_cute.storage.SmemStorage.tile val 1#u32 start 1#u32
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        ok (core.result.Result.Ok val1)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          rime_cute.storage.SmemStorage
+          codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+          residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        rime_cute.storage.SmemStorage
+        codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+        residual
+
+/-- [rime_ptx::codegen::recurrence::plan::staged_history_rows]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1310:0-1324:1 -/
+def codegen.recurrence.plan.staged_history_rows
+  (key_dim : Std.U32) (value_dim : Std.U32) (conv_width : Std.U32)
+  (state_elem_bytes : Std.U32) (hist_elem_bytes : Std.U32) :
+  Result (core.result.Result Std.U32
     codegen.recurrence.plan.RecurrencePlanError)
   := do
   if key_dim = 0#u32
@@ -27499,505 +28230,21 @@ def codegen.recurrence.plan.derive_staged_step_smem_layout
                   ok (core.result.Result.Err
                     codegen.recurrence.plan.RecurrencePlanError.InvalidConvWidth)
                 else
-                  let o ← lift (U32.checked_mul key_dim 4#u32)
-                  match o with
-                  | none =>
-                    ok (core.result.Result.Err
-                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                  | some v =>
-                    let o1 ← lift (U32.checked_mul value_dim 4#u32)
-                    match o1 with
-                    | none =>
-                      ok (core.result.Result.Err
-                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                    | some v1 =>
-                      let o2 ← lift (U32.checked_add 128#u32 v)
-                      match o2 with
-                      | none =>
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                      | some v2 =>
-                        let o3 ← lift (U32.checked_add v2 v)
-                        match o3 with
-                        | none =>
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                        | some v3 =>
-                          let b ←
-                            match decay with
-                            | codegen.recurrence.DecayKind.None => ok false
-                            | codegen.recurrence.DecayKind.PerHead => ok false
-                            | codegen.recurrence.DecayKind.PerKeyDim => ok true
-                          let g_bytes ← if b
-                                          then ok v
-                                          else ok 0#u32
-                          let o4 ← lift (U32.checked_add v3 g_bytes)
-                          match o4 with
-                          | none =>
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                          | some v4 =>
-                            let o5 ← lift (U32.checked_add v4 v1)
-                            match o5 with
-                            | none =>
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                            | some v5 =>
-                              let o6 ← lift (U32.checked_add v5 v1)
-                              match o6 with
-                              | none =>
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                              | some v6 =>
-                                let o7 ←
-                                  codegen.ir.checked_align_up v6 16#u32
-                                match o7 with
-                                | none =>
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                | some v7 =>
-                                  let hist_len ←
-                                    if conv_width >= 2#u32
-                                    then conv_width - 1#u32
-                                    else ok 0#u32
-                                  let o8 ←
-                                    lift (U32.checked_mul hist_len value_dim)
-                                  match o8 with
-                                  | none =>
-                                    ok (core.result.Result.Err
-                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                  | some v8 =>
-                                    let o9 ←
-                                      lift (U32.checked_mul v8 hist_elem_bytes)
-                                    match o9 with
-                                    | none =>
-                                      ok (core.result.Result.Err
-                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                    | some b1 =>
-                                      let o10 ←
-                                        lift (U32.checked_mul hist_len key_dim)
-                                      match o10 with
-                                      | none =>
-                                        ok (core.result.Result.Err
-                                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                      | some v9 =>
-                                        let o11 ←
-                                          lift (U32.checked_mul v9
-                                            hist_elem_bytes)
-                                        match o11 with
-                                        | none =>
-                                          ok (core.result.Result.Err
-                                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                        | some b2 =>
-                                          let o12 ←
-                                            lift (U32.checked_add v7 b1)
-                                          match o12 with
-                                          | none =>
-                                            ok (core.result.Result.Err
-                                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                          | some v10 =>
-                                            let o13 ←
-                                              lift (U32.checked_add v10 b2)
-                                            match o13 with
-                                            | none =>
-                                              ok (core.result.Result.Err
-                                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                            | some v11 =>
-                                              let o14 ←
-                                                lift (U32.checked_add v11 b2)
-                                              match o14 with
-                                              | none =>
-                                                ok (core.result.Result.Err
-                                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                              | some v12 =>
-                                                let o15 ←
-                                                  codegen.ir.checked_align_up
-                                                    v12 16#u32
-                                                match o15 with
-                                                | none =>
-                                                  ok (core.result.Result.Err
-                                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                | some v13 =>
-                                                  let o16 ←
-                                                    lift (U32.checked_mul
-                                                      key_dim value_dim)
-                                                  match o16 with
-                                                  | none =>
-                                                    ok (core.result.Result.Err
-                                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                  | some v14 =>
-                                                    let o17 ←
-                                                      lift (U32.checked_mul v14
-                                                        state_elem_bytes)
-                                                    match o17 with
-                                                    | none =>
-                                                      ok
-                                                        (core.result.Result.Err
-                                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                    | some b3 =>
-                                                      let o18 ←
-                                                        lift (U32.checked_add
-                                                          v13 b3)
-                                                      match o18 with
-                                                      | none =>
-                                                        ok
-                                                          (core.result.Result.Err
-                                                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                      | some v15 =>
-                                                        let o19 ←
-                                                          codegen.ir.checked_align_up
-                                                            v15 1024#u32
-                                                        match o19 with
-                                                        | none =>
-                                                          ok
-                                                            (core.result.Result.Err
-                                                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                        | some v16 =>
-                                                          ok
-                                                            (core.result.Result.Ok
-                                                            {
-                                                              q_off := 128#u32,
-                                                              k_off := v2,
-                                                              g_off := v3,
-                                                              v_off := v4,
-                                                              out_off := v5,
-                                                              held_v_off := v7,
-                                                              held_q_off := v10,
-                                                              held_k_off := v11,
-                                                              state_off := v13,
-                                                              total_bytes :=
-                                                                v16
-                                                            })
+                  if conv_width >= 2#u32
+                  then
+                    let i ← conv_width - 1#u32
+                    ok (core.result.Result.Ok i)
+                  else ok (core.result.Result.Ok 0#u32)
               else
-                let o ← lift (U32.checked_mul key_dim 4#u32)
-                match o with
-                | none =>
-                  ok (core.result.Result.Err
-                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                | some v =>
-                  let o1 ← lift (U32.checked_mul value_dim 4#u32)
-                  match o1 with
-                  | none =>
-                    ok (core.result.Result.Err
-                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                  | some v1 =>
-                    let o2 ← lift (U32.checked_add 128#u32 v)
-                    match o2 with
-                    | none =>
-                      ok (core.result.Result.Err
-                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                    | some v2 =>
-                      let o3 ← lift (U32.checked_add v2 v)
-                      match o3 with
-                      | none =>
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                      | some v3 =>
-                        let b ←
-                          match decay with
-                          | codegen.recurrence.DecayKind.None => ok false
-                          | codegen.recurrence.DecayKind.PerHead => ok false
-                          | codegen.recurrence.DecayKind.PerKeyDim => ok true
-                        let g_bytes ← if b
-                                        then ok v
-                                        else ok 0#u32
-                        let o4 ← lift (U32.checked_add v3 g_bytes)
-                        match o4 with
-                        | none =>
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                        | some v4 =>
-                          let o5 ← lift (U32.checked_add v4 v1)
-                          match o5 with
-                          | none =>
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                          | some v5 =>
-                            let o6 ← lift (U32.checked_add v5 v1)
-                            match o6 with
-                            | none =>
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                            | some v6 =>
-                              let o7 ← codegen.ir.checked_align_up v6 16#u32
-                              match o7 with
-                              | none =>
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                              | some v7 =>
-                                let hist_len ←
-                                  if conv_width >= 2#u32
-                                  then conv_width - 1#u32
-                                  else ok 0#u32
-                                let o8 ←
-                                  lift (U32.checked_mul hist_len value_dim)
-                                match o8 with
-                                | none =>
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                | some v8 =>
-                                  let o9 ←
-                                    lift (U32.checked_mul v8 hist_elem_bytes)
-                                  match o9 with
-                                  | none =>
-                                    ok (core.result.Result.Err
-                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                  | some b1 =>
-                                    let o10 ←
-                                      lift (U32.checked_mul hist_len key_dim)
-                                    match o10 with
-                                    | none =>
-                                      ok (core.result.Result.Err
-                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                    | some v9 =>
-                                      let o11 ←
-                                        lift (U32.checked_mul v9
-                                          hist_elem_bytes)
-                                      match o11 with
-                                      | none =>
-                                        ok (core.result.Result.Err
-                                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                      | some b2 =>
-                                        let o12 ←
-                                          lift (U32.checked_add v7 b1)
-                                        match o12 with
-                                        | none =>
-                                          ok (core.result.Result.Err
-                                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                        | some v10 =>
-                                          let o13 ←
-                                            lift (U32.checked_add v10 b2)
-                                          match o13 with
-                                          | none =>
-                                            ok (core.result.Result.Err
-                                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                          | some v11 =>
-                                            let o14 ←
-                                              lift (U32.checked_add v11 b2)
-                                            match o14 with
-                                            | none =>
-                                              ok (core.result.Result.Err
-                                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                            | some v12 =>
-                                              let o15 ←
-                                                codegen.ir.checked_align_up v12
-                                                  16#u32
-                                              match o15 with
-                                              | none =>
-                                                ok (core.result.Result.Err
-                                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                              | some v13 =>
-                                                let o16 ←
-                                                  lift (U32.checked_mul key_dim
-                                                    value_dim)
-                                                match o16 with
-                                                | none =>
-                                                  ok (core.result.Result.Err
-                                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                | some v14 =>
-                                                  let o17 ←
-                                                    lift (U32.checked_mul v14
-                                                      state_elem_bytes)
-                                                  match o17 with
-                                                  | none =>
-                                                    ok (core.result.Result.Err
-                                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                  | some b3 =>
-                                                    let o18 ←
-                                                      lift (U32.checked_add v13
-                                                        b3)
-                                                    match o18 with
-                                                    | none =>
-                                                      ok
-                                                        (core.result.Result.Err
-                                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                    | some v15 =>
-                                                      let o19 ←
-                                                        codegen.ir.checked_align_up
-                                                          v15 1024#u32
-                                                      match o19 with
-                                                      | none =>
-                                                        ok
-                                                          (core.result.Result.Err
-                                                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                      | some v16 =>
-                                                        ok
-                                                          (core.result.Result.Ok
-                                                          {
-                                                            q_off := 128#u32,
-                                                            k_off := v2,
-                                                            g_off := v3,
-                                                            v_off := v4,
-                                                            out_off := v5,
-                                                            held_v_off := v7,
-                                                            held_q_off := v10,
-                                                            held_k_off := v11,
-                                                            state_off := v13,
-                                                            total_bytes := v16
-                                                          })
+                if conv_width >= 2#u32
+                then let i ← conv_width - 1#u32
+                     ok (core.result.Result.Ok i)
+                else ok (core.result.Result.Ok 0#u32)
             else
-              let o ← lift (U32.checked_mul key_dim 4#u32)
-              match o with
-              | none =>
-                ok (core.result.Result.Err
-                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-              | some v =>
-                let o1 ← lift (U32.checked_mul value_dim 4#u32)
-                match o1 with
-                | none =>
-                  ok (core.result.Result.Err
-                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                | some v1 =>
-                  let o2 ← lift (U32.checked_add 128#u32 v)
-                  match o2 with
-                  | none =>
-                    ok (core.result.Result.Err
-                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                  | some v2 =>
-                    let o3 ← lift (U32.checked_add v2 v)
-                    match o3 with
-                    | none =>
-                      ok (core.result.Result.Err
-                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                    | some v3 =>
-                      let b ←
-                        match decay with
-                        | codegen.recurrence.DecayKind.None => ok false
-                        | codegen.recurrence.DecayKind.PerHead => ok false
-                        | codegen.recurrence.DecayKind.PerKeyDim => ok true
-                      let g_bytes ← if b
-                                      then ok v
-                                      else ok 0#u32
-                      let o4 ← lift (U32.checked_add v3 g_bytes)
-                      match o4 with
-                      | none =>
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                      | some v4 =>
-                        let o5 ← lift (U32.checked_add v4 v1)
-                        match o5 with
-                        | none =>
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                        | some v5 =>
-                          let o6 ← lift (U32.checked_add v5 v1)
-                          match o6 with
-                          | none =>
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                          | some v6 =>
-                            let o7 ← codegen.ir.checked_align_up v6 16#u32
-                            match o7 with
-                            | none =>
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                            | some v7 =>
-                              let hist_len ←
-                                if conv_width >= 2#u32
-                                then conv_width - 1#u32
-                                else ok 0#u32
-                              let o8 ←
-                                lift (U32.checked_mul hist_len value_dim)
-                              match o8 with
-                              | none =>
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                              | some v8 =>
-                                let o9 ←
-                                  lift (U32.checked_mul v8 hist_elem_bytes)
-                                match o9 with
-                                | none =>
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                | some b1 =>
-                                  let o10 ←
-                                    lift (U32.checked_mul hist_len key_dim)
-                                  match o10 with
-                                  | none =>
-                                    ok (core.result.Result.Err
-                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                  | some v9 =>
-                                    let o11 ←
-                                      lift (U32.checked_mul v9 hist_elem_bytes)
-                                    match o11 with
-                                    | none =>
-                                      ok (core.result.Result.Err
-                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                    | some b2 =>
-                                      let o12 ← lift (U32.checked_add v7 b1)
-                                      match o12 with
-                                      | none =>
-                                        ok (core.result.Result.Err
-                                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                      | some v10 =>
-                                        let o13 ←
-                                          lift (U32.checked_add v10 b2)
-                                        match o13 with
-                                        | none =>
-                                          ok (core.result.Result.Err
-                                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                        | some v11 =>
-                                          let o14 ←
-                                            lift (U32.checked_add v11 b2)
-                                          match o14 with
-                                          | none =>
-                                            ok (core.result.Result.Err
-                                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                          | some v12 =>
-                                            let o15 ←
-                                              codegen.ir.checked_align_up v12
-                                                16#u32
-                                            match o15 with
-                                            | none =>
-                                              ok (core.result.Result.Err
-                                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                            | some v13 =>
-                                              let o16 ←
-                                                lift (U32.checked_mul key_dim
-                                                  value_dim)
-                                              match o16 with
-                                              | none =>
-                                                ok (core.result.Result.Err
-                                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                              | some v14 =>
-                                                let o17 ←
-                                                  lift (U32.checked_mul v14
-                                                    state_elem_bytes)
-                                                match o17 with
-                                                | none =>
-                                                  ok (core.result.Result.Err
-                                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                | some b3 =>
-                                                  let o18 ←
-                                                    lift (U32.checked_add v13
-                                                      b3)
-                                                  match o18 with
-                                                  | none =>
-                                                    ok (core.result.Result.Err
-                                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                  | some v15 =>
-                                                    let o19 ←
-                                                      codegen.ir.checked_align_up
-                                                        v15 1024#u32
-                                                    match o19 with
-                                                    | none =>
-                                                      ok
-                                                        (core.result.Result.Err
-                                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                    | some v16 =>
-                                                      ok (core.result.Result.Ok
-                                                        {
-                                                          q_off := 128#u32,
-                                                          k_off := v2,
-                                                          g_off := v3,
-                                                          v_off := v4,
-                                                          out_off := v5,
-                                                          held_v_off := v7,
-                                                          held_q_off := v10,
-                                                          held_k_off := v11,
-                                                          state_off := v13,
-                                                          total_bytes := v16
-                                                        })
+              if conv_width >= 2#u32
+              then let i ← conv_width - 1#u32
+                   ok (core.result.Result.Ok i)
+              else ok (core.result.Result.Ok 0#u32)
       else
         if conv_width = 1#u32
         then
@@ -28013,498 +28260,207 @@ def codegen.recurrence.plan.derive_staged_step_smem_layout
                 ok (core.result.Result.Err
                   codegen.recurrence.plan.RecurrencePlanError.InvalidConvWidth)
               else
-                let o ← lift (U32.checked_mul key_dim 4#u32)
-                match o with
-                | none =>
-                  ok (core.result.Result.Err
-                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                | some v =>
-                  let o1 ← lift (U32.checked_mul value_dim 4#u32)
-                  match o1 with
-                  | none =>
-                    ok (core.result.Result.Err
-                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                  | some v1 =>
-                    let o2 ← lift (U32.checked_add 128#u32 v)
-                    match o2 with
-                    | none =>
-                      ok (core.result.Result.Err
-                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                    | some v2 =>
-                      let o3 ← lift (U32.checked_add v2 v)
-                      match o3 with
-                      | none =>
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                      | some v3 =>
-                        let b ←
-                          match decay with
-                          | codegen.recurrence.DecayKind.None => ok false
-                          | codegen.recurrence.DecayKind.PerHead => ok false
-                          | codegen.recurrence.DecayKind.PerKeyDim => ok true
-                        let g_bytes ← if b
-                                        then ok v
-                                        else ok 0#u32
-                        let o4 ← lift (U32.checked_add v3 g_bytes)
-                        match o4 with
-                        | none =>
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                        | some v4 =>
-                          let o5 ← lift (U32.checked_add v4 v1)
-                          match o5 with
-                          | none =>
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                          | some v5 =>
-                            let o6 ← lift (U32.checked_add v5 v1)
-                            match o6 with
-                            | none =>
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                            | some v6 =>
-                              let o7 ← codegen.ir.checked_align_up v6 16#u32
-                              match o7 with
-                              | none =>
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                              | some v7 =>
-                                let hist_len ←
-                                  if conv_width >= 2#u32
-                                  then conv_width - 1#u32
-                                  else ok 0#u32
-                                let o8 ←
-                                  lift (U32.checked_mul hist_len value_dim)
-                                match o8 with
-                                | none =>
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                | some v8 =>
-                                  let o9 ←
-                                    lift (U32.checked_mul v8 hist_elem_bytes)
-                                  match o9 with
-                                  | none =>
-                                    ok (core.result.Result.Err
-                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                  | some b1 =>
-                                    let o10 ←
-                                      lift (U32.checked_mul hist_len key_dim)
-                                    match o10 with
-                                    | none =>
-                                      ok (core.result.Result.Err
-                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                    | some v9 =>
-                                      let o11 ←
-                                        lift (U32.checked_mul v9
-                                          hist_elem_bytes)
-                                      match o11 with
-                                      | none =>
-                                        ok (core.result.Result.Err
-                                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                      | some b2 =>
-                                        let o12 ←
-                                          lift (U32.checked_add v7 b1)
-                                        match o12 with
-                                        | none =>
-                                          ok (core.result.Result.Err
-                                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                        | some v10 =>
-                                          let o13 ←
-                                            lift (U32.checked_add v10 b2)
-                                          match o13 with
-                                          | none =>
-                                            ok (core.result.Result.Err
-                                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                          | some v11 =>
-                                            let o14 ←
-                                              lift (U32.checked_add v11 b2)
-                                            match o14 with
-                                            | none =>
-                                              ok (core.result.Result.Err
-                                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                            | some v12 =>
-                                              let o15 ←
-                                                codegen.ir.checked_align_up v12
-                                                  16#u32
-                                              match o15 with
-                                              | none =>
-                                                ok (core.result.Result.Err
-                                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                              | some v13 =>
-                                                let o16 ←
-                                                  lift (U32.checked_mul key_dim
-                                                    value_dim)
-                                                match o16 with
-                                                | none =>
-                                                  ok (core.result.Result.Err
-                                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                | some v14 =>
-                                                  let o17 ←
-                                                    lift (U32.checked_mul v14
-                                                      state_elem_bytes)
-                                                  match o17 with
-                                                  | none =>
-                                                    ok (core.result.Result.Err
-                                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                  | some b3 =>
-                                                    let o18 ←
-                                                      lift (U32.checked_add v13
-                                                        b3)
-                                                    match o18 with
-                                                    | none =>
-                                                      ok
-                                                        (core.result.Result.Err
-                                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                    | some v15 =>
-                                                      let o19 ←
-                                                        codegen.ir.checked_align_up
-                                                          v15 1024#u32
-                                                      match o19 with
-                                                      | none =>
-                                                        ok
-                                                          (core.result.Result.Err
-                                                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                      | some v16 =>
-                                                        ok
-                                                          (core.result.Result.Ok
-                                                          {
-                                                            q_off := 128#u32,
-                                                            k_off := v2,
-                                                            g_off := v3,
-                                                            v_off := v4,
-                                                            out_off := v5,
-                                                            held_v_off := v7,
-                                                            held_q_off := v10,
-                                                            held_k_off := v11,
-                                                            state_off := v13,
-                                                            total_bytes := v16
-                                                          })
+                if conv_width >= 2#u32
+                then let i ← conv_width - 1#u32
+                     ok (core.result.Result.Ok i)
+                else ok (core.result.Result.Ok 0#u32)
             else
-              let o ← lift (U32.checked_mul key_dim 4#u32)
-              match o with
-              | none =>
-                ok (core.result.Result.Err
-                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-              | some v =>
-                let o1 ← lift (U32.checked_mul value_dim 4#u32)
-                match o1 with
-                | none =>
-                  ok (core.result.Result.Err
-                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                | some v1 =>
-                  let o2 ← lift (U32.checked_add 128#u32 v)
-                  match o2 with
-                  | none =>
-                    ok (core.result.Result.Err
-                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                  | some v2 =>
-                    let o3 ← lift (U32.checked_add v2 v)
-                    match o3 with
-                    | none =>
-                      ok (core.result.Result.Err
-                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                    | some v3 =>
-                      let b ←
-                        match decay with
-                        | codegen.recurrence.DecayKind.None => ok false
-                        | codegen.recurrence.DecayKind.PerHead => ok false
-                        | codegen.recurrence.DecayKind.PerKeyDim => ok true
-                      let g_bytes ← if b
-                                      then ok v
-                                      else ok 0#u32
-                      let o4 ← lift (U32.checked_add v3 g_bytes)
-                      match o4 with
-                      | none =>
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                      | some v4 =>
-                        let o5 ← lift (U32.checked_add v4 v1)
-                        match o5 with
-                        | none =>
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                        | some v5 =>
-                          let o6 ← lift (U32.checked_add v5 v1)
-                          match o6 with
-                          | none =>
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                          | some v6 =>
-                            let o7 ← codegen.ir.checked_align_up v6 16#u32
-                            match o7 with
-                            | none =>
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                            | some v7 =>
-                              let hist_len ←
-                                if conv_width >= 2#u32
-                                then conv_width - 1#u32
-                                else ok 0#u32
-                              let o8 ←
-                                lift (U32.checked_mul hist_len value_dim)
-                              match o8 with
-                              | none =>
-                                ok (core.result.Result.Err
-                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                              | some v8 =>
-                                let o9 ←
-                                  lift (U32.checked_mul v8 hist_elem_bytes)
-                                match o9 with
-                                | none =>
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                | some b1 =>
-                                  let o10 ←
-                                    lift (U32.checked_mul hist_len key_dim)
-                                  match o10 with
-                                  | none =>
-                                    ok (core.result.Result.Err
-                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                  | some v9 =>
-                                    let o11 ←
-                                      lift (U32.checked_mul v9 hist_elem_bytes)
-                                    match o11 with
-                                    | none =>
-                                      ok (core.result.Result.Err
-                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                    | some b2 =>
-                                      let o12 ← lift (U32.checked_add v7 b1)
-                                      match o12 with
-                                      | none =>
-                                        ok (core.result.Result.Err
-                                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                      | some v10 =>
-                                        let o13 ←
-                                          lift (U32.checked_add v10 b2)
-                                        match o13 with
-                                        | none =>
-                                          ok (core.result.Result.Err
-                                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                        | some v11 =>
-                                          let o14 ←
-                                            lift (U32.checked_add v11 b2)
-                                          match o14 with
-                                          | none =>
-                                            ok (core.result.Result.Err
-                                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                          | some v12 =>
-                                            let o15 ←
-                                              codegen.ir.checked_align_up v12
-                                                16#u32
-                                            match o15 with
-                                            | none =>
-                                              ok (core.result.Result.Err
-                                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                            | some v13 =>
-                                              let o16 ←
-                                                lift (U32.checked_mul key_dim
-                                                  value_dim)
-                                              match o16 with
-                                              | none =>
-                                                ok (core.result.Result.Err
-                                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                              | some v14 =>
-                                                let o17 ←
-                                                  lift (U32.checked_mul v14
-                                                    state_elem_bytes)
-                                                match o17 with
-                                                | none =>
-                                                  ok (core.result.Result.Err
-                                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                | some b3 =>
-                                                  let o18 ←
-                                                    lift (U32.checked_add v13
-                                                      b3)
-                                                  match o18 with
-                                                  | none =>
-                                                    ok (core.result.Result.Err
-                                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                  | some v15 =>
-                                                    let o19 ←
-                                                      codegen.ir.checked_align_up
-                                                        v15 1024#u32
-                                                    match o19 with
-                                                    | none =>
-                                                      ok
-                                                        (core.result.Result.Err
-                                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                    | some v16 =>
-                                                      ok (core.result.Result.Ok
-                                                        {
-                                                          q_off := 128#u32,
-                                                          k_off := v2,
-                                                          g_off := v3,
-                                                          v_off := v4,
-                                                          out_off := v5,
-                                                          held_v_off := v7,
-                                                          held_q_off := v10,
-                                                          held_k_off := v11,
-                                                          state_off := v13,
-                                                          total_bytes := v16
-                                                        })
+              if conv_width >= 2#u32
+              then let i ← conv_width - 1#u32
+                   ok (core.result.Result.Ok i)
+              else ok (core.result.Result.Ok 0#u32)
           else
-            let o ← lift (U32.checked_mul key_dim 4#u32)
-            match o with
-            | none =>
-              ok (core.result.Result.Err
-                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-            | some v =>
-              let o1 ← lift (U32.checked_mul value_dim 4#u32)
-              match o1 with
-              | none =>
-                ok (core.result.Result.Err
-                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-              | some v1 =>
-                let o2 ← lift (U32.checked_add 128#u32 v)
-                match o2 with
-                | none =>
-                  ok (core.result.Result.Err
-                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                | some v2 =>
-                  let o3 ← lift (U32.checked_add v2 v)
-                  match o3 with
-                  | none =>
-                    ok (core.result.Result.Err
-                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                  | some v3 =>
-                    let b ←
-                      match decay with
-                      | codegen.recurrence.DecayKind.None => ok false
-                      | codegen.recurrence.DecayKind.PerHead => ok false
-                      | codegen.recurrence.DecayKind.PerKeyDim => ok true
-                    let g_bytes ← if b
-                                    then ok v
-                                    else ok 0#u32
-                    let o4 ← lift (U32.checked_add v3 g_bytes)
-                    match o4 with
-                    | none =>
-                      ok (core.result.Result.Err
-                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                    | some v4 =>
-                      let o5 ← lift (U32.checked_add v4 v1)
-                      match o5 with
-                      | none =>
-                        ok (core.result.Result.Err
-                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                      | some v5 =>
-                        let o6 ← lift (U32.checked_add v5 v1)
-                        match o6 with
-                        | none =>
-                          ok (core.result.Result.Err
-                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                        | some v6 =>
-                          let o7 ← codegen.ir.checked_align_up v6 16#u32
-                          match o7 with
-                          | none =>
-                            ok (core.result.Result.Err
-                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                          | some v7 =>
-                            let hist_len ←
-                              if conv_width >= 2#u32
-                              then conv_width - 1#u32
-                              else ok 0#u32
-                            let o8 ←
-                              lift (U32.checked_mul hist_len value_dim)
-                            match o8 with
-                            | none =>
-                              ok (core.result.Result.Err
-                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                            | some v8 =>
-                              let o9 ←
-                                lift (U32.checked_mul v8 hist_elem_bytes)
-                              match o9 with
+            if conv_width >= 2#u32
+            then let i ← conv_width - 1#u32
+                 ok (core.result.Result.Ok i)
+            else ok (core.result.Result.Ok 0#u32)
+
+/-- [rime_ptx::codegen::recurrence::plan::derive_staged_step_smem_layout]:
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1327:0-1368:1
+    Visibility: public -/
+def codegen.recurrence.plan.derive_staged_step_smem_layout
+  (decay : codegen.recurrence.DecayKind) (key_dim : Std.U32)
+  (value_dim : Std.U32) (conv_width : Std.U32) (state_elem_bytes : Std.U32)
+  (hist_elem_bytes : Std.U32) :
+  Result (core.result.Result codegen.recurrence.plan.StagedStepSmemLayout
+    codegen.recurrence.plan.RecurrencePlanError)
+  := do
+  let r ←
+    codegen.recurrence.plan.staged_history_rows key_dim value_dim conv_width
+      state_elem_bytes hist_elem_bytes
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let r1 ← rime_cute.storage.SmemStorage.new 1#u32
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let (r2, val2) ←
+        rime_cute.storage.SmemStorage.tile val1 1#u32 128#u32 1#u32
+      let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+      match cf2 with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        let (r3, val3) ←
+          rime_cute.storage.SmemStorage.tile val2 1#u32 key_dim 4#u32
+        let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+        match cf3 with
+        | core.ops.control_flow.ControlFlow.Continue val4 =>
+          let (r4, val5) ←
+            rime_cute.storage.SmemStorage.tile val3 1#u32 key_dim 4#u32
+          let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+          match cf4 with
+          | core.ops.control_flow.ControlFlow.Continue val6 =>
+            let i ← codegen.recurrence.plan.gate_columns decay key_dim 0#u32
+            let (r5, val7) ←
+              rime_cute.storage.SmemStorage.tile val5 1#u32 i 4#u32
+            let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
+            match cf5 with
+            | core.ops.control_flow.ControlFlow.Continue val8 =>
+              let (r6, val9) ←
+                rime_cute.storage.SmemStorage.tile val7 1#u32 value_dim 4#u32
+              let cf6 ← core.result.Result.Insts.CoreOpsTry.branch r6
+              match cf6 with
+              | core.ops.control_flow.ControlFlow.Continue val10 =>
+                let (r7, val11) ←
+                  rime_cute.storage.SmemStorage.tile val9 1#u32 value_dim 4#u32
+                let cf7 ← core.result.Result.Insts.CoreOpsTry.branch r7
+                match cf7 with
+                | core.ops.control_flow.ControlFlow.Continue val12 =>
+                  let i1 ← rime_cute.storage.SmemStorage.bytes val11
+                  let r8 ← codegen.recurrence.plan.packed_after i1 16#u32
+                  let cf8 ← core.result.Result.Insts.CoreOpsTry.branch r8
+                  match cf8 with
+                  | core.ops.control_flow.ControlFlow.Continue val13 =>
+                    let (r9, val14) ←
+                      rime_cute.storage.SmemStorage.tile val13 val value_dim
+                        hist_elem_bytes
+                    let cf9 ← core.result.Result.Insts.CoreOpsTry.branch r9
+                    match cf9 with
+                    | core.ops.control_flow.ControlFlow.Continue val15 =>
+                      let (r10, val16) ←
+                        rime_cute.storage.SmemStorage.tile val14 val key_dim
+                          hist_elem_bytes
+                      let cf10 ←
+                        core.result.Result.Insts.CoreOpsTry.branch r10
+                      match cf10 with
+                      | core.ops.control_flow.ControlFlow.Continue val17 =>
+                        let (r11, val18) ←
+                          rime_cute.storage.SmemStorage.tile val16 val key_dim
+                            hist_elem_bytes
+                        let cf11 ←
+                          core.result.Result.Insts.CoreOpsTry.branch r11
+                        match cf11 with
+                        | core.ops.control_flow.ControlFlow.Continue val19 =>
+                          let i2 ← rime_cute.storage.SmemStorage.bytes val18
+                          let r12 ←
+                            codegen.recurrence.plan.packed_after i2 16#u32
+                          let cf12 ←
+                            core.result.Result.Insts.CoreOpsTry.branch r12
+                          match cf12 with
+                          | core.ops.control_flow.ControlFlow.Continue val20 =>
+                            let (r13, val21) ←
+                              rime_cute.storage.SmemStorage.tile val20 key_dim
+                                value_dim state_elem_bytes
+                            let cf13 ←
+                              core.result.Result.Insts.CoreOpsTry.branch r13
+                            match cf13 with
+                            | core.ops.control_flow.ControlFlow.Continue val22
+                              =>
+                              let i3 ←
+                                rime_cute.storage.SmemStorage.bytes val21
+                              let o ← codegen.ir.checked_align_up i3 1024#u32
+                              match o with
                               | none =>
                                 ok (core.result.Result.Err
                                   codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                              | some b1 =>
-                                let o10 ←
-                                  lift (U32.checked_mul hist_len key_dim)
-                                match o10 with
-                                | none =>
-                                  ok (core.result.Result.Err
-                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                | some v9 =>
-                                  let o11 ←
-                                    lift (U32.checked_mul v9 hist_elem_bytes)
-                                  match o11 with
-                                  | none =>
-                                    ok (core.result.Result.Err
-                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                  | some b2 =>
-                                    let o12 ← lift (U32.checked_add v7 b1)
-                                    match o12 with
-                                    | none =>
-                                      ok (core.result.Result.Err
-                                        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                    | some v10 =>
-                                      let o13 ← lift (U32.checked_add v10 b2)
-                                      match o13 with
-                                      | none =>
-                                        ok (core.result.Result.Err
-                                          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                      | some v11 =>
-                                        let o14 ←
-                                          lift (U32.checked_add v11 b2)
-                                        match o14 with
-                                        | none =>
-                                          ok (core.result.Result.Err
-                                            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                        | some v12 =>
-                                          let o15 ←
-                                            codegen.ir.checked_align_up v12
-                                              16#u32
-                                          match o15 with
-                                          | none =>
-                                            ok (core.result.Result.Err
-                                              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                          | some v13 =>
-                                            let o16 ←
-                                              lift (U32.checked_mul key_dim
-                                                value_dim)
-                                            match o16 with
-                                            | none =>
-                                              ok (core.result.Result.Err
-                                                codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                            | some v14 =>
-                                              let o17 ←
-                                                lift (U32.checked_mul v14
-                                                  state_elem_bytes)
-                                              match o17 with
-                                              | none =>
-                                                ok (core.result.Result.Err
-                                                  codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                              | some b3 =>
-                                                let o18 ←
-                                                  lift (U32.checked_add v13 b3)
-                                                match o18 with
-                                                | none =>
-                                                  ok (core.result.Result.Err
-                                                    codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                | some v15 =>
-                                                  let o19 ←
-                                                    codegen.ir.checked_align_up
-                                                      v15 1024#u32
-                                                  match o19 with
-                                                  | none =>
-                                                    ok (core.result.Result.Err
-                                                      codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                                                  | some v16 =>
-                                                    ok (core.result.Result.Ok
-                                                      {
-                                                        q_off := 128#u32,
-                                                        k_off := v2,
-                                                        g_off := v3,
-                                                        v_off := v4,
-                                                        out_off := v5,
-                                                        held_v_off := v7,
-                                                        held_q_off := v10,
-                                                        held_k_off := v11,
-                                                        state_off := v13,
-                                                        total_bytes := v16
-                                                      })
+                              | some bytes =>
+                                ok (core.result.Result.Ok
+                                  {
+                                    q_off := val4,
+                                    k_off := val6,
+                                    g_off := val8,
+                                    v_off := val10,
+                                    out_off := val12,
+                                    held_v_off := val15,
+                                    held_q_off := val17,
+                                    held_k_off := val19,
+                                    state_off := val22,
+                                    total_bytes := bytes
+                                  })
+                            | core.ops.control_flow.ControlFlow.Break residual
+                              =>
+                              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                                codegen.recurrence.plan.StagedStepSmemLayout
+                                codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                                residual
+                          | core.ops.control_flow.ControlFlow.Break residual =>
+                            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                              codegen.recurrence.plan.StagedStepSmemLayout
+                              (core.convert.FromSame
+                              codegen.recurrence.plan.RecurrencePlanError)
+                              residual
+                        | core.ops.control_flow.ControlFlow.Break residual =>
+                          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                            codegen.recurrence.plan.StagedStepSmemLayout
+                            codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                            residual
+                      | core.ops.control_flow.ControlFlow.Break residual =>
+                        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                          codegen.recurrence.plan.StagedStepSmemLayout
+                          codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                          residual
+                    | core.ops.control_flow.ControlFlow.Break residual =>
+                      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                        codegen.recurrence.plan.StagedStepSmemLayout
+                        codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                        residual
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                      codegen.recurrence.plan.StagedStepSmemLayout
+                      (core.convert.FromSame
+                      codegen.recurrence.plan.RecurrencePlanError) residual
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    codegen.recurrence.plan.StagedStepSmemLayout
+                    codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                    residual
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                  codegen.recurrence.plan.StagedStepSmemLayout
+                  codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                  residual
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                codegen.recurrence.plan.StagedStepSmemLayout
+                codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+                residual
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              codegen.recurrence.plan.StagedStepSmemLayout
+              codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+              residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            codegen.recurrence.plan.StagedStepSmemLayout
+            codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+            residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          codegen.recurrence.plan.StagedStepSmemLayout
+          codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+          residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        codegen.recurrence.plan.StagedStepSmemLayout
+        codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
+        residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      codegen.recurrence.plan.StagedStepSmemLayout (core.convert.FromSame
+      codegen.recurrence.plan.RecurrencePlanError) residual
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_staged_step_plan]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1592:0-1647:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1372:0-1427:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_staged_step_plan
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
@@ -28613,8 +28569,10 @@ def codegen.recurrence.plan.derive_staged_step_plan
                                        threads_per_block := 128#u32,
                                        smem_bytes := val.total_bytes,
                                        tmem_columns := 0#u32,
-                                       swizzle := codegen.ir.SwizzleMode.None,
-                                       v_swizzle := codegen.ir.SwizzleMode.None,
+                                       swizzle :=
+                                         rime_cute.swizzle.SwizzleMode.None,
+                                       v_swizzle :=
+                                         rime_cute.swizzle.SwizzleMode.None,
                                        k_outer_box := 1#u32,
                                        v_outer_box := 1#u32
                                      }, val))
@@ -28668,8 +28626,10 @@ def codegen.recurrence.plan.derive_staged_step_plan
                                    threads_per_block := 128#u32,
                                    smem_bytes := val.total_bytes,
                                    tmem_columns := 0#u32,
-                                   swizzle := codegen.ir.SwizzleMode.None,
-                                   v_swizzle := codegen.ir.SwizzleMode.None,
+                                   swizzle :=
+                                     rime_cute.swizzle.SwizzleMode.None,
+                                   v_swizzle :=
+                                     rime_cute.swizzle.SwizzleMode.None,
                                    k_outer_box := 1#u32,
                                    v_outer_box := 1#u32
                                  }, val))
@@ -28741,8 +28701,10 @@ def codegen.recurrence.plan.derive_staged_step_plan
                                      threads_per_block := 128#u32,
                                      smem_bytes := val.total_bytes,
                                      tmem_columns := 0#u32,
-                                     swizzle := codegen.ir.SwizzleMode.None,
-                                     v_swizzle := codegen.ir.SwizzleMode.None,
+                                     swizzle :=
+                                       rime_cute.swizzle.SwizzleMode.None,
+                                     v_swizzle :=
+                                       rime_cute.swizzle.SwizzleMode.None,
                                      k_outer_box := 1#u32,
                                      v_outer_box := 1#u32
                                    }, val))
@@ -28795,8 +28757,9 @@ def codegen.recurrence.plan.derive_staged_step_plan
                                  threads_per_block := 128#u32,
                                  smem_bytes := val.total_bytes,
                                  tmem_columns := 0#u32,
-                                 swizzle := codegen.ir.SwizzleMode.None,
-                                 v_swizzle := codegen.ir.SwizzleMode.None,
+                                 swizzle := rime_cute.swizzle.SwizzleMode.None,
+                                 v_swizzle :=
+                                   rime_cute.swizzle.SwizzleMode.None,
                                  k_outer_box := 1#u32,
                                  v_outer_box := 1#u32
                                }, val))
@@ -28812,7 +28775,7 @@ def codegen.recurrence.plan.derive_staged_step_plan
                 codegen.recurrence.plan.RecurrencePlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::recurrence::plan::derive_recurrence_plan]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1650:0-1680:1
+    Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1430:0-1460:1
     Visibility: public -/
 def codegen.recurrence.plan.derive_recurrence_plan
   (req : codegen.recurrence.plan.RecurrencePlanRequest)
@@ -33385,706 +33348,52 @@ def codegen.semantics.popc
   let left ← codegen.semantics.low width a
   codegen.semantics.popc_loop left 0#u64
 
-/-- [rime_ptx::codegen::tma::TMA_SPEC_WIRE_BYTES]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 30:0-30:43
-    Visibility: public -/
-@[global_simps, irreducible]
-def codegen.tma.TMA_SPEC_WIRE_BYTES : Std.Usize := 136#usize
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaDataType}::from_code]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 163:4-183:5
-    Visibility: public -/
-def codegen.tma.TmaDataType.from_code
-  (code : Std.U32) : Result (Option codegen.tma.TmaDataType) := do
-  match code with
-  | 0#uscalar => ok (some codegen.tma.TmaDataType.Uint8)
-  | 1#uscalar => ok (some codegen.tma.TmaDataType.Uint16)
-  | 2#uscalar => ok (some codegen.tma.TmaDataType.Uint32)
-  | 3#uscalar => ok (some codegen.tma.TmaDataType.Int32)
-  | 4#uscalar => ok (some codegen.tma.TmaDataType.Uint64)
-  | 5#uscalar => ok (some codegen.tma.TmaDataType.Int64)
-  | 6#uscalar => ok (some codegen.tma.TmaDataType.Float16)
-  | 7#uscalar => ok (some codegen.tma.TmaDataType.Float32)
-  | 8#uscalar => ok (some codegen.tma.TmaDataType.Float64)
-  | 9#uscalar => ok (some codegen.tma.TmaDataType.BFloat16)
-  | 10#uscalar => ok (some codegen.tma.TmaDataType.Float32Ftz)
-  | 11#uscalar => ok (some codegen.tma.TmaDataType.TFloat32)
-  | 12#uscalar => ok (some codegen.tma.TmaDataType.TFloat32Ftz)
-  | 13#uscalar => ok (some codegen.tma.TmaDataType.U4x16Align8B)
-  | 14#uscalar => ok (some codegen.tma.TmaDataType.U4x16Align16B)
-  | 15#uscalar => ok (some codegen.tma.TmaDataType.U6x16Align16B)
-  | _ => ok none
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaInterleave}::from_code]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 206:4-213:5
-    Visibility: public -/
-def codegen.tma.TmaInterleave.from_code
-  (code : Std.U32) : Result (Option codegen.tma.TmaInterleave) := do
-  match code with
-  | 0#uscalar => ok (some codegen.tma.TmaInterleave.None)
-  | 1#uscalar => ok (some codegen.tma.TmaInterleave.B16)
-  | 2#uscalar => ok (some codegen.tma.TmaInterleave.B32)
-  | _ => ok none
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaSwizzle}::from_code]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 252:4-263:5
-    Visibility: public -/
-def codegen.tma.TmaSwizzle.from_code
-  (code : Std.U32) : Result (Option codegen.tma.TmaSwizzle) := do
-  match code with
-  | 0#uscalar => ok (some codegen.tma.TmaSwizzle.None)
-  | 1#uscalar => ok (some codegen.tma.TmaSwizzle.B32)
-  | 2#uscalar => ok (some codegen.tma.TmaSwizzle.B64)
-  | 3#uscalar => ok (some codegen.tma.TmaSwizzle.B128)
-  | 4#uscalar => ok (some codegen.tma.TmaSwizzle.B128Atom32B)
-  | 5#uscalar => ok (some codegen.tma.TmaSwizzle.B128Atom32BFlip8B)
-  | 6#uscalar => ok (some codegen.tma.TmaSwizzle.B128Atom64B)
-  | _ => ok none
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaL2Promotion}::from_code]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 278:4-286:5
-    Visibility: public -/
-def codegen.tma.TmaL2Promotion.from_code
-  (code : Std.U32) : Result (Option codegen.tma.TmaL2Promotion) := do
-  match code with
-  | 0#uscalar => ok (some codegen.tma.TmaL2Promotion.None)
-  | 1#uscalar => ok (some codegen.tma.TmaL2Promotion.B64)
-  | 2#uscalar => ok (some codegen.tma.TmaL2Promotion.B128)
-  | 3#uscalar => ok (some codegen.tma.TmaL2Promotion.B256)
-  | _ => ok none
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaOobFill}::from_code]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 299:4-305:5
-    Visibility: public -/
-def codegen.tma.TmaOobFill.from_code
-  (code : Std.U32) : Result (Option codegen.tma.TmaOobFill) := do
-  match code with
-  | 0#uscalar => ok (some codegen.tma.TmaOobFill.Zero)
-  | 1#uscalar => ok (some codegen.tma.TmaOobFill.NanRequestZeroFma)
-  | _ => ok none
-
-/-- [rime_ptx::codegen::tma::put_u32_le]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 750:0-756:1 -/
-def codegen.tma.put_u32_le
-  (dst : Slice Std.U8) (off : Std.Usize) (v : Std.U32) :
-  Result (Slice Std.U8)
-  := do
-  let b ← lift (core.num.U32.to_le_bytes v)
-  let i ← Array.index_usize b 0#usize
-  let dst1 ← Slice.update dst off i
-  let i1 ← Array.index_usize b 1#usize
-  let i2 ← off + 1#usize
-  let dst2 ← Slice.update dst1 i2 i1
-  let i3 ← Array.index_usize b 2#usize
-  let i4 ← off + 2#usize
-  let dst3 ← Slice.update dst2 i4 i3
-  let i5 ← Array.index_usize b 3#usize
-  let i6 ← off + 3#usize
-  Slice.update dst3 i6 i5
-
-/-- [rime_ptx::codegen::tma::put_u64_le]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 761:4-764:5 -/
-@[rust_loop_body]
-def codegen.tma.put_u64_le_loop.body
-  (off : Std.Usize) (b : Array Std.U8 8#usize) (dst : Slice Std.U8)
-  (i : Std.Usize) :
-  Result (ControlFlow ((Slice Std.U8) × Std.Usize) (Slice Std.U8))
-  := do
-  if i < 8#usize
-  then
-    let i1 ← Array.index_usize b i
-    let i2 ← off + i
-    let s ← Slice.update dst i2 i1
-    let i3 ← i + 1#usize
-    ok (cont (s, i3))
-  else ok (done dst)
-
-/-- [rime_ptx::codegen::tma::put_u64_le]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 761:4-764:5 -/
-@[rust_loop]
-def codegen.tma.put_u64_le_loop
-  (dst : Slice Std.U8) (off : Std.Usize) (b : Array Std.U8 8#usize)
-  (i : Std.Usize) :
-  Result (Slice Std.U8)
-  := do
-  loop
-    (fun (dst1, i1) => codegen.tma.put_u64_le_loop.body off b dst1 i1)
-    (dst, i)
-
-/-- [rime_ptx::codegen::tma::put_u64_le]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 758:0-765:1 -/
-def codegen.tma.put_u64_le
-  (dst : Slice Std.U8) (off : Std.Usize) (v : Std.U64) :
-  Result (Slice Std.U8)
-  := do
-  let b ← lift (core.num.U64.to_le_bytes v)
-  codegen.tma.put_u64_le_loop dst off b 0#usize
-
-/-- [rime_ptx::codegen::tma::get_u32_le]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 767:0-769:1 -/
-def codegen.tma.get_u32_le
-  (src : Slice Std.U8) (off : Std.Usize) : Result Std.U32 := do
-  let i ← Slice.index_usize src off
-  let i1 ← off + 1#usize
-  let i2 ← Slice.index_usize src i1
-  let i3 ← off + 2#usize
-  let i4 ← Slice.index_usize src i3
-  let i5 ← off + 3#usize
-  let i6 ← Slice.index_usize src i5
-  ok (core.num.U32.from_le_bytes (Array.make 4#usize [ i, i2, i4, i6 ]))
-
-/-- [rime_ptx::codegen::tma::get_u64_le]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 771:0-782:1 -/
-def codegen.tma.get_u64_le
-  (src : Slice Std.U8) (off : Std.Usize) : Result Std.U64 := do
-  let i ← Slice.index_usize src off
-  let i1 ← off + 1#usize
-  let i2 ← Slice.index_usize src i1
-  let i3 ← off + 2#usize
-  let i4 ← Slice.index_usize src i3
-  let i5 ← off + 3#usize
-  let i6 ← Slice.index_usize src i5
-  let i7 ← off + 4#usize
-  let i8 ← Slice.index_usize src i7
-  let i9 ← off + 5#usize
-  let i10 ← Slice.index_usize src i9
-  let i11 ← off + 6#usize
-  let i12 ← Slice.index_usize src i11
-  let i13 ← off + 7#usize
-  let i14 ← Slice.index_usize src i13
-  ok (core.num.U64.from_le_bytes
-    (Array.make 8#usize [ i, i2, i4, i6, i8, i10, i12, i14 ]))
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaTiledSpec}::encode_wire]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 791:8-794:9
-    Visibility: public -/
-@[rust_loop_body]
-def codegen.tma.TmaTiledSpec.encode_wire_loop0.body
-  (a : Array Std.U64 5#usize) (out : Array Std.U8 136#usize) (i : Std.Usize) :
-  Result (ControlFlow ((Array Std.U8 136#usize) × Std.Usize) (Array Std.U8
-    136#usize))
-  := do
-  if i < codegen.tma.TMA_MAX_RANK
-  then
-    let (s, to_slice_mut_back) ← lift (Array.to_slice_mut out)
-    let i1 ← i * 8#usize
-    let i2 ← 8#usize + i1
-    let i3 ← Array.index_usize a i
-    let s1 ← codegen.tma.put_u64_le s i2 i3
-    let i4 ← i + 1#usize
-    let out1 := to_slice_mut_back s1
-    ok (cont (out1, i4))
-  else ok (done out)
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaTiledSpec}::encode_wire]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 791:8-794:9
-    Visibility: public -/
-@[rust_loop]
-def codegen.tma.TmaTiledSpec.encode_wire_loop0
-  (a : Array Std.U64 5#usize) (out : Array Std.U8 136#usize) (i : Std.Usize) :
-  Result (Array Std.U8 136#usize)
-  := do
-  loop
-    (fun (out1, i1) => codegen.tma.TmaTiledSpec.encode_wire_loop0.body a out1
-      i1)
-    (out, i)
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaTiledSpec}::encode_wire]: loop body 1:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 796:8-799:9
-    Visibility: public -/
-@[rust_loop_body]
-def codegen.tma.TmaTiledSpec.encode_wire_loop1.body
-  (a : Array Std.U64 4#usize) (out : Array Std.U8 136#usize) (s : Std.Usize) :
-  Result (ControlFlow ((Array Std.U8 136#usize) × Std.Usize) (Array Std.U8
-    136#usize))
-  := do
-  let i ← codegen.tma.TMA_MAX_RANK - 1#usize
-  if s < i
-  then
-    let (s1, to_slice_mut_back) ← lift (Array.to_slice_mut out)
-    let i1 ← s * 8#usize
-    let i2 ← 48#usize + i1
-    let i3 ← Array.index_usize a s
-    let s2 ← codegen.tma.put_u64_le s1 i2 i3
-    let s3 ← s + 1#usize
-    let out1 := to_slice_mut_back s2
-    ok (cont (out1, s3))
-  else ok (done out)
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaTiledSpec}::encode_wire]: loop 1:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 796:8-799:9
-    Visibility: public -/
-@[rust_loop]
-def codegen.tma.TmaTiledSpec.encode_wire_loop1
-  (a : Array Std.U64 4#usize) (out : Array Std.U8 136#usize) (s : Std.Usize) :
-  Result (Array Std.U8 136#usize)
-  := do
-  loop
-    (fun (out1, s1) => codegen.tma.TmaTiledSpec.encode_wire_loop1.body a out1
-      s1)
-    (out, s)
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaTiledSpec}::encode_wire]: loop body 2:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 801:8-805:9
-    Visibility: public -/
-@[rust_loop_body]
-def codegen.tma.TmaTiledSpec.encode_wire_loop2.body
-  (a : Array Std.U32 5#usize) (a1 : Array Std.U32 5#usize)
-  (out : Array Std.U8 136#usize) (j : Std.Usize) :
-  Result (ControlFlow ((Array Std.U8 136#usize) × Std.Usize) (Array Std.U8
-    136#usize))
-  := do
-  if j < codegen.tma.TMA_MAX_RANK
-  then
-    let (s, to_slice_mut_back) ← lift (Array.to_slice_mut out)
-    let i ← j * 4#usize
-    let i1 ← 80#usize + i
-    let i2 ← Array.index_usize a j
-    let s1 ← codegen.tma.put_u32_le s i1 i2
-    let out1 := to_slice_mut_back s1
-    let (s2, to_slice_mut_back1) ← lift (Array.to_slice_mut out1)
-    let i3 ← 100#usize + i
-    let i4 ← Array.index_usize a1 j
-    let s3 ← codegen.tma.put_u32_le s2 i3 i4
-    let j1 ← j + 1#usize
-    let out2 := to_slice_mut_back1 s3
-    ok (cont (out2, j1))
-  else ok (done out)
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaTiledSpec}::encode_wire]: loop 2:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 801:8-805:9
-    Visibility: public -/
-@[rust_loop]
-def codegen.tma.TmaTiledSpec.encode_wire_loop2
-  (a : Array Std.U32 5#usize) (a1 : Array Std.U32 5#usize)
-  (out : Array Std.U8 136#usize) (j : Std.Usize) :
-  Result (Array Std.U8 136#usize)
-  := do
-  loop
-    (fun (out1, j1) => codegen.tma.TmaTiledSpec.encode_wire_loop2.body a a1
-      out1 j1)
-    (out, j)
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaTiledSpec}::encode_wire]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 786:4-811:5
-    Visibility: public -/
-def codegen.tma.TmaTiledSpec.encode_wire
-  (self : codegen.tma.TmaTiledSpec) : Result (Array Std.U8 136#usize) := do
-  let out := Array.repeat 136#usize 0#u8
-  let (s, to_slice_mut_back) ← lift (Array.to_slice_mut out)
-  let s1 ← codegen.tma.put_u32_le s 0#usize self.rank
-  let out1 := to_slice_mut_back s1
-  let (s2, to_slice_mut_back1) ← lift (Array.to_slice_mut out1)
-  let i := read_discriminant self.data_type
-  let i1 ← lift (UScalar.cast .U32 i)
-  let s3 ← codegen.tma.put_u32_le s2 4#usize i1
-  let out2 := to_slice_mut_back1 s3
-  let out3 ←
-    codegen.tma.TmaTiledSpec.encode_wire_loop0 self.global_dim out2 0#usize
-  let out4 ←
-    codegen.tma.TmaTiledSpec.encode_wire_loop1 self.global_stride_bytes out3
-      0#usize
-  let out5 ←
-    codegen.tma.TmaTiledSpec.encode_wire_loop2 self.box_dim self.element_stride
-      out4 0#usize
-  let (s4, to_slice_mut_back2) ← lift (Array.to_slice_mut out5)
-  let i2 := read_discriminant self.interleave
-  let i3 ← lift (UScalar.cast .U32 i2)
-  let s5 ← codegen.tma.put_u32_le s4 120#usize i3
-  let out6 := to_slice_mut_back2 s5
-  let (s6, to_slice_mut_back3) ← lift (Array.to_slice_mut out6)
-  let i4 := read_discriminant self.swizzle
-  let i5 ← lift (UScalar.cast .U32 i4)
-  let s7 ← codegen.tma.put_u32_le s6 124#usize i5
-  let out7 := to_slice_mut_back3 s7
-  let (s8, to_slice_mut_back4) ← lift (Array.to_slice_mut out7)
-  let i6 := read_discriminant self.l2_promotion
-  let i7 ← lift (UScalar.cast .U32 i6)
-  let s9 ← codegen.tma.put_u32_le s8 128#usize i7
-  let out8 := to_slice_mut_back4 s9
-  let (s10, to_slice_mut_back5) ← lift (Array.to_slice_mut out8)
-  let i8 := read_discriminant self.oob_fill
-  let i9 ← lift (UScalar.cast .U32 i8)
-  let s11 ← codegen.tma.put_u32_le s10 132#usize i9
-  ok (to_slice_mut_back5 s11)
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaTiledSpec}::decode_wire]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 829:8-832:9
-    Visibility: public -/
-@[rust_loop_body]
-def codegen.tma.TmaTiledSpec.decode_wire_loop0.body
-  (bytes : Slice Std.U8) (global_dim : Array Std.U64 5#usize) (i : Std.Usize) :
-  Result (ControlFlow ((Array Std.U64 5#usize) × Std.Usize) (Array Std.U64
-    5#usize))
-  := do
-  if i < codegen.tma.TMA_MAX_RANK
-  then
-    let i1 ← i * 8#usize
-    let i2 ← 8#usize + i1
-    let i3 ← codegen.tma.get_u64_le bytes i2
-    let a ← Array.update global_dim i i3
-    let i4 ← i + 1#usize
-    ok (cont (a, i4))
-  else ok (done global_dim)
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaTiledSpec}::decode_wire]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 829:8-832:9
-    Visibility: public -/
-@[rust_loop]
-def codegen.tma.TmaTiledSpec.decode_wire_loop0
-  (bytes : Slice Std.U8) (global_dim : Array Std.U64 5#usize) (i : Std.Usize) :
-  Result (Array Std.U64 5#usize)
-  := do
-  loop
-    (fun (global_dim1, i1) => codegen.tma.TmaTiledSpec.decode_wire_loop0.body
-      bytes global_dim1 i1)
-    (global_dim, i)
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaTiledSpec}::decode_wire]: loop body 1:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 835:8-838:9
-    Visibility: public -/
-@[rust_loop_body]
-def codegen.tma.TmaTiledSpec.decode_wire_loop1.body
-  (bytes : Slice Std.U8) (global_stride_bytes : Array Std.U64 4#usize)
-  (s : Std.Usize) :
-  Result (ControlFlow ((Array Std.U64 4#usize) × Std.Usize) (Array Std.U64
-    4#usize))
-  := do
-  let i ← codegen.tma.TMA_MAX_RANK - 1#usize
-  if s < i
-  then
-    let i1 ← s * 8#usize
-    let i2 ← 48#usize + i1
-    let i3 ← codegen.tma.get_u64_le bytes i2
-    let a ← Array.update global_stride_bytes s i3
-    let s1 ← s + 1#usize
-    ok (cont (a, s1))
-  else ok (done global_stride_bytes)
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaTiledSpec}::decode_wire]: loop 1:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 835:8-838:9
-    Visibility: public -/
-@[rust_loop]
-def codegen.tma.TmaTiledSpec.decode_wire_loop1
-  (bytes : Slice Std.U8) (global_stride_bytes : Array Std.U64 4#usize)
-  (s : Std.Usize) :
-  Result (Array Std.U64 4#usize)
-  := do
-  loop
-    (fun (global_stride_bytes1, s1) =>
-      codegen.tma.TmaTiledSpec.decode_wire_loop1.body bytes
-      global_stride_bytes1 s1)
-    (global_stride_bytes, s)
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaTiledSpec}::decode_wire]: loop body 2:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 842:8-846:9
-    Visibility: public -/
-@[rust_loop_body]
-def codegen.tma.TmaTiledSpec.decode_wire_loop2.body
-  (bytes : Slice Std.U8) (box_dim : Array Std.U32 5#usize)
-  (element_stride : Array Std.U32 5#usize) (j : Std.Usize) :
-  Result (ControlFlow ((Array Std.U32 5#usize) × (Array Std.U32 5#usize) ×
-    Std.Usize) ((Array Std.U32 5#usize) × (Array Std.U32 5#usize)))
-  := do
-  if j < codegen.tma.TMA_MAX_RANK
-  then
-    let i ← j * 4#usize
-    let i1 ← 80#usize + i
-    let i2 ← codegen.tma.get_u32_le bytes i1
-    let a ← Array.update box_dim j i2
-    let i3 ← 100#usize + i
-    let i4 ← codegen.tma.get_u32_le bytes i3
-    let a1 ← Array.update element_stride j i4
-    let j1 ← j + 1#usize
-    ok (cont (a, a1, j1))
-  else ok (done (box_dim, element_stride))
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaTiledSpec}::decode_wire]: loop 2:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 842:8-846:9
-    Visibility: public -/
-@[rust_loop]
-def codegen.tma.TmaTiledSpec.decode_wire_loop2
-  (bytes : Slice Std.U8) (box_dim : Array Std.U32 5#usize)
-  (element_stride : Array Std.U32 5#usize) (j : Std.Usize) :
-  Result ((Array Std.U32 5#usize) × (Array Std.U32 5#usize))
-  := do
-  loop
-    (fun (box_dim1, element_stride1, j1) =>
-      codegen.tma.TmaTiledSpec.decode_wire_loop2.body bytes box_dim1
-      element_stride1 j1)
-    (box_dim, element_stride, j)
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaTiledSpec}::decode_wire]: loop body 3:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 863:8-868:9
-    Visibility: public -/
-@[rust_loop_body]
-def codegen.tma.TmaTiledSpec.decode_wire_loop3.body
-  (global_dim : Array Std.U64 5#usize) (box_dim : Array Std.U32 5#usize)
-  (element_stride : Array Std.U32 5#usize)
-  (err : Option codegen.tma.TmaWireError) (d : Std.Usize) :
-  Result (ControlFlow ((Option codegen.tma.TmaWireError) × Std.Usize) (Option
-    codegen.tma.TmaWireError))
-  := do
-  let b := core.option.Option.is_none err
-  if b
-  then
-    if d < codegen.tma.TMA_MAX_RANK
-    then
-      let i ← Array.index_usize global_dim d
-      let err1 ←
-        if i != 1#u64
-        then
-          do
-          let i1 ← lift (UScalar.cast .U32 d)
-          ok (some (codegen.tma.TmaWireError.NonCanonicalUnusedSlot i1))
-        else
-          do
-          let i1 ← Array.index_usize box_dim d
-          if i1 != 1#u32
-          then
-            let i2 ← lift (UScalar.cast .U32 d)
-            ok (some (codegen.tma.TmaWireError.NonCanonicalUnusedSlot i2))
-          else
-            let i2 ← Array.index_usize element_stride d
-            if i2 != 1#u32
-            then
-              let i3 ← lift (UScalar.cast .U32 d)
-              ok (some (codegen.tma.TmaWireError.NonCanonicalUnusedSlot i3))
-            else ok err
-      let d1 ← d + 1#usize
-      ok (cont (err1, d1))
-    else ok (done err)
-  else ok (done err)
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaTiledSpec}::decode_wire]: loop 3:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 863:8-868:9
-    Visibility: public -/
-@[rust_loop]
-def codegen.tma.TmaTiledSpec.decode_wire_loop3
-  (global_dim : Array Std.U64 5#usize) (box_dim : Array Std.U32 5#usize)
-  (element_stride : Array Std.U32 5#usize)
-  (err : Option codegen.tma.TmaWireError) (d : Std.Usize) :
-  Result (Option codegen.tma.TmaWireError)
-  := do
-  loop
-    (fun (err1, d1) => codegen.tma.TmaTiledSpec.decode_wire_loop3.body
-      global_dim box_dim element_stride err1 d1)
-    (err, d)
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaTiledSpec}::decode_wire]: loop body 4:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 870:8-875:9
-    Visibility: public -/
-@[rust_loop_body]
-def codegen.tma.TmaTiledSpec.decode_wire_loop4.body
-  (global_stride_bytes : Array Std.U64 4#usize)
-  (err : Option codegen.tma.TmaWireError) (su : Std.Usize) :
-  Result (ControlFlow ((Option codegen.tma.TmaWireError) × Std.Usize) (Option
-    codegen.tma.TmaWireError))
-  := do
-  let b := core.option.Option.is_none err
-  if b
-  then
-    let i ← codegen.tma.TMA_MAX_RANK - 1#usize
-    if su < i
-    then
-      let i1 ← Array.index_usize global_stride_bytes su
-      let err1 ←
-        if i1 != 0#u64
-        then
-          do
-          let i2 ← su + 1#usize
-          let i3 ← lift (UScalar.cast .U32 i2)
-          ok (some (codegen.tma.TmaWireError.NonCanonicalUnusedSlot i3))
-        else ok err
-      let su1 ← su + 1#usize
-      ok (cont (err1, su1))
-    else ok (done err)
-  else ok (done err)
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaTiledSpec}::decode_wire]: loop 4:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 870:8-875:9
-    Visibility: public -/
-@[rust_loop]
-def codegen.tma.TmaTiledSpec.decode_wire_loop4
-  (global_stride_bytes : Array Std.U64 4#usize)
-  (err : Option codegen.tma.TmaWireError) (su : Std.Usize) :
-  Result (Option codegen.tma.TmaWireError)
-  := do
-  loop
-    (fun (err1, su1) => codegen.tma.TmaTiledSpec.decode_wire_loop4.body
-      global_stride_bytes err1 su1)
-    (err, su)
-
-/-- [rime_ptx::codegen::tma::{rime_ptx::codegen::tma::TmaTiledSpec}::decode_wire]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 814:4-892:5
-    Visibility: public -/
-def codegen.tma.TmaTiledSpec.decode_wire
-  (bytes : Slice Std.U8) :
-  Result (core.result.Result codegen.tma.TmaTiledSpec codegen.tma.TmaWireError)
-  := do
-  let i := Slice.len bytes
-  if i < codegen.tma.TMA_SPEC_WIRE_BYTES
-  then ok (core.result.Result.Err codegen.tma.TmaWireError.UnexpectedEof)
-  else
-    let i1 := Slice.len bytes
-    if i1 > codegen.tma.TMA_SPEC_WIRE_BYTES
-    then ok (core.result.Result.Err codegen.tma.TmaWireError.TrailingBytes)
-    else
-      let rank ← codegen.tma.get_u32_le bytes 0#usize
-      if rank = 0#u32
-      then
-        ok (core.result.Result.Err (codegen.tma.TmaWireError.InvalidRank rank))
-      else
-        let i2 ← lift (UScalar.cast .Usize rank)
-        if i2 > codegen.tma.TMA_MAX_RANK
-        then
-          ok (core.result.Result.Err (codegen.tma.TmaWireError.InvalidRank
-            rank))
-        else
-          let dt_code ← codegen.tma.get_u32_le bytes 4#usize
-          let o ← codegen.tma.TmaDataType.from_code dt_code
-          let r ←
-            core.option.Option.ok_or o
-              (codegen.tma.TmaWireError.UnknownDataType dt_code)
-          let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-          match cf with
-          | core.ops.control_flow.ControlFlow.Continue val =>
-            let global_dim := Array.repeat 5#usize 1#u64
-            let global_dim1 ←
-              codegen.tma.TmaTiledSpec.decode_wire_loop0 bytes global_dim
-                0#usize
-            let global_stride_bytes := Array.repeat 4#usize 0#u64
-            let global_stride_bytes1 ←
-              codegen.tma.TmaTiledSpec.decode_wire_loop1 bytes
-                global_stride_bytes 0#usize
-            let box_dim := Array.repeat 5#usize 1#u32
-            let element_stride := Array.repeat 5#usize 1#u32
-            let (box_dim1, element_stride1) ←
-              codegen.tma.TmaTiledSpec.decode_wire_loop2 bytes box_dim
-                element_stride 0#usize
-            let interleave_code ← codegen.tma.get_u32_le bytes 120#usize
-            let o1 ← codegen.tma.TmaInterleave.from_code interleave_code
-            let r1 ←
-              core.option.Option.ok_or o1
-                (codegen.tma.TmaWireError.UnknownInterleave interleave_code)
-            let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
-            match cf1 with
-            | core.ops.control_flow.ControlFlow.Continue val1 =>
-              let swizzle_code ← codegen.tma.get_u32_le bytes 124#usize
-              let o2 ← codegen.tma.TmaSwizzle.from_code swizzle_code
-              let r2 ←
-                core.option.Option.ok_or o2
-                  (codegen.tma.TmaWireError.UnknownSwizzle swizzle_code)
-              let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-              match cf2 with
-              | core.ops.control_flow.ControlFlow.Continue val2 =>
-                let l2_code ← codegen.tma.get_u32_le bytes 128#usize
-                let o3 ← codegen.tma.TmaL2Promotion.from_code l2_code
-                let r3 ←
-                  core.option.Option.ok_or o3
-                    (codegen.tma.TmaWireError.UnknownL2Promotion l2_code)
-                let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
-                match cf3 with
-                | core.ops.control_flow.ControlFlow.Continue val3 =>
-                  let oob_code ← codegen.tma.get_u32_le bytes 132#usize
-                  let o4 ← codegen.tma.TmaOobFill.from_code oob_code
-                  let r4 ←
-                    core.option.Option.ok_or o4
-                      (codegen.tma.TmaWireError.UnknownOobFill oob_code)
-                  let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
-                  match cf4 with
-                  | core.ops.control_flow.ControlFlow.Continue val4 =>
-                    let rank_usize ← lift (UScalar.cast .Usize rank)
-                    let err ←
-                      codegen.tma.TmaTiledSpec.decode_wire_loop3 global_dim1
-                        box_dim1 element_stride1 none rank_usize
-                    let su ← rank_usize - 1#usize
-                    let err1 ←
-                      codegen.tma.TmaTiledSpec.decode_wire_loop4
-                        global_stride_bytes1 err su
-                    match err1 with
-                    | none =>
-                      ok (core.result.Result.Ok
-                        {
-                          rank,
-                          data_type := val,
-                          global_dim := global_dim1,
-                          global_stride_bytes := global_stride_bytes1,
-                          box_dim := box_dim1,
-                          element_stride := element_stride1,
-                          interleave := val1,
-                          swizzle := val2,
-                          l2_promotion := val3,
-                          oob_fill := val4
-                        })
-                    | some e => ok (core.result.Result.Err e)
-                  | core.ops.control_flow.ControlFlow.Break residual =>
-                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                      codegen.tma.TmaTiledSpec (core.convert.FromSame
-                      codegen.tma.TmaWireError) residual
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                    codegen.tma.TmaTiledSpec (core.convert.FromSame
-                    codegen.tma.TmaWireError) residual
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                  codegen.tma.TmaTiledSpec (core.convert.FromSame
-                  codegen.tma.TmaWireError) residual
-            | core.ops.control_flow.ControlFlow.Break residual =>
-              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                codegen.tma.TmaTiledSpec (core.convert.FromSame
-                codegen.tma.TmaWireError) residual
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              codegen.tma.TmaTiledSpec (core.convert.FromSame
-              codegen.tma.TmaWireError) residual
-
 /-- [rime_ptx::codegen::tma::BIND_TAG_DEVICE_ARG]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 910:0-910:34 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 439:0-439:34 -/
 @[global_simps, irreducible]
 def codegen.tma.BIND_TAG_DEVICE_ARG : Std.U8 := 0#u8
 
 /-- [rime_ptx::codegen::tma::BIND_TAG_DEVICE_RET]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 911:0-911:34 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 440:0-440:34 -/
 @[global_simps, irreducible]
 def codegen.tma.BIND_TAG_DEVICE_RET : Std.U8 := 1#u8
 
 /-- [rime_ptx::codegen::tma::BIND_TAG_TMA_INPUT]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 912:0-912:33 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 441:0-441:33 -/
 @[global_simps, irreducible]
 def codegen.tma.BIND_TAG_TMA_INPUT : Std.U8 := 2#u8
 
 /-- [rime_ptx::codegen::tma::BIND_TAG_TMA_OUTPUT]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 913:0-913:34 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 442:0-442:34 -/
 @[global_simps, irreducible]
 def codegen.tma.BIND_TAG_TMA_OUTPUT : Std.U8 := 3#u8
 
 /-- [rime_ptx::codegen::tma::BIND_TAG_SCALAR_U32]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 914:0-914:34 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 443:0-443:34 -/
 @[global_simps, irreducible]
 def codegen.tma.BIND_TAG_SCALAR_U32 : Std.U8 := 4#u8
 
 /-- [rime_ptx::codegen::tma::BIND_TAG_SCALAR_U64]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 915:0-915:34 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 444:0-444:34 -/
 @[global_simps, irreducible]
 def codegen.tma.BIND_TAG_SCALAR_U64 : Std.U8 := 5#u8
 
 /-- [rime_ptx::codegen::tma::BIND_TAG_SCALAR_F32]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 916:0-916:34 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 445:0-445:34 -/
 @[global_simps, irreducible]
 def codegen.tma.BIND_TAG_SCALAR_F32 : Std.U8 := 6#u8
 
 /-- [rime_ptx::codegen::tma::BIND_TAG_SCALAR_F64]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 917:0-917:34 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 446:0-446:34 -/
 @[global_simps, irreducible]
 def codegen.tma.BIND_TAG_SCALAR_F64 : Std.U8 := 7#u8
 
 /-- [rime_ptx::codegen::tma::BIND_TAG_SCRATCH]
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 918:0-918:31 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 447:0-447:31 -/
 @[global_simps, irreducible] def codegen.tma.BIND_TAG_SCRATCH : Std.U8 := 8#u8
 
 /-- [rime_ptx::codegen::tma::encode_one_param_binding]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 935:12-938:13 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 464:12-467:13 -/
 @[rust_loop_body]
 def codegen.tma.encode_one_param_binding_loop0.body
   (wire : Array Std.U8 136#usize) (out : alloc.vec.Vec Std.U8) (k : Std.Usize)
@@ -34092,7 +33401,7 @@ def codegen.tma.encode_one_param_binding_loop0.body
   Result (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
     Std.U8))
   := do
-  if k < codegen.tma.TMA_SPEC_WIRE_BYTES
+  if k < rime_cute.copy.TMA_SPEC_WIRE_BYTES
   then
     let i ← Array.index_usize wire k
     let out1 ← alloc.vec.Vec.push out i
@@ -34101,7 +33410,7 @@ def codegen.tma.encode_one_param_binding_loop0.body
   else ok (done out)
 
 /-- [rime_ptx::codegen::tma::encode_one_param_binding]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 935:12-938:13 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 464:12-467:13 -/
 @[rust_loop]
 def codegen.tma.encode_one_param_binding_loop0
   (out : alloc.vec.Vec Std.U8) (wire : Array Std.U8 136#usize) (k : Std.Usize)
@@ -34114,7 +33423,7 @@ def codegen.tma.encode_one_param_binding_loop0
     (out, k)
 
 /-- [rime_ptx::codegen::tma::encode_one_param_binding]: loop body 1:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 945:12-948:13 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 474:12-477:13 -/
 @[rust_loop_body]
 def codegen.tma.encode_one_param_binding_loop1.body
   (wire : Array Std.U8 136#usize) (out : alloc.vec.Vec Std.U8) (k : Std.Usize)
@@ -34122,7 +33431,7 @@ def codegen.tma.encode_one_param_binding_loop1.body
   Result (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
     Std.U8))
   := do
-  if k < codegen.tma.TMA_SPEC_WIRE_BYTES
+  if k < rime_cute.copy.TMA_SPEC_WIRE_BYTES
   then
     let i ← Array.index_usize wire k
     let out1 ← alloc.vec.Vec.push out i
@@ -34131,7 +33440,7 @@ def codegen.tma.encode_one_param_binding_loop1.body
   else ok (done out)
 
 /-- [rime_ptx::codegen::tma::encode_one_param_binding]: loop 1:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 945:12-948:13 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 474:12-477:13 -/
 @[rust_loop]
 def codegen.tma.encode_one_param_binding_loop1
   (out : alloc.vec.Vec Std.U8) (wire : Array Std.U8 136#usize) (k : Std.Usize)
@@ -34144,7 +33453,7 @@ def codegen.tma.encode_one_param_binding_loop1
     (out, k)
 
 /-- [rime_ptx::codegen::tma::encode_one_param_binding]: loop body 2:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 962:12-965:13 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 491:12-494:13 -/
 @[rust_loop_body]
 def codegen.tma.encode_one_param_binding_loop2.body
   (b : Array Std.U8 8#usize) (out : alloc.vec.Vec Std.U8) (k : Std.Usize) :
@@ -34160,7 +33469,7 @@ def codegen.tma.encode_one_param_binding_loop2.body
   else ok (done out)
 
 /-- [rime_ptx::codegen::tma::encode_one_param_binding]: loop 2:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 962:12-965:13 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 491:12-494:13 -/
 @[rust_loop]
 def codegen.tma.encode_one_param_binding_loop2
   (out : alloc.vec.Vec Std.U8) (b : Array Std.U8 8#usize) (k : Std.Usize) :
@@ -34172,7 +33481,7 @@ def codegen.tma.encode_one_param_binding_loop2
     (out, k)
 
 /-- [rime_ptx::codegen::tma::encode_one_param_binding]: loop body 3:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 979:12-982:13 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 508:12-511:13 -/
 @[rust_loop_body]
 def codegen.tma.encode_one_param_binding_loop3.body
   (b : Array Std.U8 8#usize) (out : alloc.vec.Vec Std.U8) (k : Std.Usize) :
@@ -34188,7 +33497,7 @@ def codegen.tma.encode_one_param_binding_loop3.body
   else ok (done out)
 
 /-- [rime_ptx::codegen::tma::encode_one_param_binding]: loop 3:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 979:12-982:13 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 508:12-511:13 -/
 @[rust_loop]
 def codegen.tma.encode_one_param_binding_loop3
   (out : alloc.vec.Vec Std.U8) (b : Array Std.U8 8#usize) (k : Std.Usize) :
@@ -34200,7 +33509,7 @@ def codegen.tma.encode_one_param_binding_loop3
     (out, k)
 
 /-- [rime_ptx::codegen::tma::encode_one_param_binding]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 920:0-989:1 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 449:0-518:1 -/
 def codegen.tma.encode_one_param_binding
   (binding : codegen.tma.KernelParamBinding) (out : alloc.vec.Vec Std.U8) :
   Result (alloc.vec.Vec Std.U8)
@@ -34215,12 +33524,12 @@ def codegen.tma.encode_one_param_binding
   | codegen.tma.KernelParamBinding.TmaInput arg_index spec =>
     let out1 ← alloc.vec.Vec.push out codegen.tma.BIND_TAG_TMA_INPUT
     let out2 ← alloc.vec.Vec.push out1 arg_index
-    let wire ← codegen.tma.TmaTiledSpec.encode_wire spec
+    let wire ← rime_cute.copy.TmaTiledSpec.encode_wire spec
     codegen.tma.encode_one_param_binding_loop0 out2 wire 0#usize
   | codegen.tma.KernelParamBinding.TmaOutput ret_index spec =>
     let out1 ← alloc.vec.Vec.push out codegen.tma.BIND_TAG_TMA_OUTPUT
     let out2 ← alloc.vec.Vec.push out1 ret_index
-    let wire ← codegen.tma.TmaTiledSpec.encode_wire spec
+    let wire ← rime_cute.copy.TmaTiledSpec.encode_wire spec
     codegen.tma.encode_one_param_binding_loop1 out2 wire 0#usize
   | codegen.tma.KernelParamBinding.ScalarU32 v =>
     let out1 ← alloc.vec.Vec.push out codegen.tma.BIND_TAG_SCALAR_U32
@@ -34257,7 +33566,7 @@ def codegen.tma.encode_one_param_binding
     alloc.vec.Vec.push out1 idx
 
 /-- [rime_ptx::codegen::tma::encode_param_bindings]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1002:4-1005:5
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 531:4-534:5
     Visibility: public -/
 @[rust_loop_body]
 def codegen.tma.encode_param_bindings_loop.body
@@ -34276,7 +33585,7 @@ def codegen.tma.encode_param_bindings_loop.body
   else ok (done out)
 
 /-- [rime_ptx::codegen::tma::encode_param_bindings]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1002:4-1005:5
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 531:4-534:5
     Visibility: public -/
 @[rust_loop]
 def codegen.tma.encode_param_bindings_loop
@@ -34290,18 +33599,20 @@ def codegen.tma.encode_param_bindings_loop
     (out, i)
 
 /-- [rime_ptx::codegen::tma::encode_param_bindings]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 992:0-1007:1
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 521:0-536:1
     Visibility: public -/
 def codegen.tma.encode_param_bindings
   (bindings : Slice codegen.tma.KernelParamBinding) :
-  Result (core.result.Result (alloc.vec.Vec Std.U8) codegen.tma.TmaWireError)
+  Result (core.result.Result (alloc.vec.Vec Std.U8)
+    rime_cute.copy.TmaWireError)
   := do
   let i := Slice.len bindings
   let i1 ← lift (UScalar.cast .Usize core.num.U16.MAX)
   if i > i1
   then
     let i2 := Slice.len bindings
-    ok (core.result.Result.Err (codegen.tma.TmaWireError.TooManyBindings i2))
+    ok (core.result.Result.Err (rime_cute.copy.TmaWireError.TooManyBindings
+      i2))
   else
     let i2 := Slice.len bindings
     let count ← lift (UScalar.cast .U16 i2)
@@ -34314,15 +33625,15 @@ def codegen.tma.encode_param_bindings
     ok (core.result.Result.Ok out2)
 
 /-- [rime_ptx::codegen::tma::decode_one_param_binding]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1010:0-1092:1 -/
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 539:0-621:1 -/
 def codegen.tma.decode_one_param_binding
   (bytes : Slice Std.U8) (pos : Std.Usize) :
   Result (core.result.Result (codegen.tma.KernelParamBinding × Std.Usize)
-    codegen.tma.TmaWireError)
+    rime_cute.copy.TmaWireError)
   := do
   let i := Slice.len bytes
   if pos >= i
-  then ok (core.result.Result.Err codegen.tma.TmaWireError.UnexpectedEof)
+  then ok (core.result.Result.Err rime_cute.copy.TmaWireError.UnexpectedEof)
   else
     let tag ← Slice.index_usize bytes pos
     let p ← pos + 1#usize
@@ -34330,7 +33641,8 @@ def codegen.tma.decode_one_param_binding
     | 0#uscalar =>
       let i1 := Slice.len bytes
       if p >= i1
-      then ok (core.result.Result.Err codegen.tma.TmaWireError.UnexpectedEof)
+      then
+        ok (core.result.Result.Err rime_cute.copy.TmaWireError.UnexpectedEof)
       else
         let i2 ← Slice.index_usize bytes p
         let i3 ← p + 1#usize
@@ -34339,22 +33651,24 @@ def codegen.tma.decode_one_param_binding
     | 1#uscalar =>
       let i1 := Slice.len bytes
       if p >= i1
-      then ok (core.result.Result.Err codegen.tma.TmaWireError.UnexpectedEof)
+      then
+        ok (core.result.Result.Err rime_cute.copy.TmaWireError.UnexpectedEof)
       else
         let i2 ← Slice.index_usize bytes p
         let i3 ← p + 1#usize
         ok (core.result.Result.Ok (codegen.tma.KernelParamBinding.DeviceRet i2,
           i3))
     | 2#uscalar =>
-      let i1 ← 1#usize + codegen.tma.TMA_SPEC_WIRE_BYTES
+      let i1 ← 1#usize + rime_cute.copy.TMA_SPEC_WIRE_BYTES
       let o ← lift (Usize.checked_add p i1)
       match o with
       | none =>
-        ok (core.result.Result.Err codegen.tma.TmaWireError.UnexpectedEof)
+        ok (core.result.Result.Err rime_cute.copy.TmaWireError.UnexpectedEof)
       | some «end» =>
         let i2 := Slice.len bytes
         if «end» > i2
-        then ok (core.result.Result.Err codegen.tma.TmaWireError.UnexpectedEof)
+        then
+          ok (core.result.Result.Err rime_cute.copy.TmaWireError.UnexpectedEof)
         else
           let idx ← Slice.index_usize bytes p
           let i3 ← p + 1#usize
@@ -34362,7 +33676,7 @@ def codegen.tma.decode_one_param_binding
             core.slice.index.Slice.index
               (core.slice.index.SliceIndexRangeUsizeSlice Std.U8) bytes
               { start := i3, «end» }
-          let r ← codegen.tma.TmaTiledSpec.decode_wire s
+          let r ← rime_cute.copy.TmaTiledSpec.decode_wire s
           let cf ← core.result.Result.Insts.CoreOpsTry.branch r
           match cf with
           | core.ops.control_flow.ControlFlow.Continue val =>
@@ -34376,17 +33690,18 @@ def codegen.tma.decode_one_param_binding
           | core.ops.control_flow.ControlFlow.Break residual =>
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
               (codegen.tma.KernelParamBinding × Std.Usize)
-              (core.convert.FromSame codegen.tma.TmaWireError) residual
+              (core.convert.FromSame rime_cute.copy.TmaWireError) residual
     | 3#uscalar =>
-      let i1 ← 1#usize + codegen.tma.TMA_SPEC_WIRE_BYTES
+      let i1 ← 1#usize + rime_cute.copy.TMA_SPEC_WIRE_BYTES
       let o ← lift (Usize.checked_add p i1)
       match o with
       | none =>
-        ok (core.result.Result.Err codegen.tma.TmaWireError.UnexpectedEof)
+        ok (core.result.Result.Err rime_cute.copy.TmaWireError.UnexpectedEof)
       | some «end» =>
         let i2 := Slice.len bytes
         if «end» > i2
-        then ok (core.result.Result.Err codegen.tma.TmaWireError.UnexpectedEof)
+        then
+          ok (core.result.Result.Err rime_cute.copy.TmaWireError.UnexpectedEof)
         else
           let idx ← Slice.index_usize bytes p
           let i3 ← p + 1#usize
@@ -34394,7 +33709,7 @@ def codegen.tma.decode_one_param_binding
             core.slice.index.Slice.index
               (core.slice.index.SliceIndexRangeUsizeSlice Std.U8) bytes
               { start := i3, «end» }
-          let r ← codegen.tma.TmaTiledSpec.decode_wire s
+          let r ← rime_cute.copy.TmaTiledSpec.decode_wire s
           let cf ← core.result.Result.Insts.CoreOpsTry.branch r
           match cf with
           | core.ops.control_flow.ControlFlow.Continue val =>
@@ -34408,18 +33723,19 @@ def codegen.tma.decode_one_param_binding
           | core.ops.control_flow.ControlFlow.Break residual =>
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
               (codegen.tma.KernelParamBinding × Std.Usize)
-              (core.convert.FromSame codegen.tma.TmaWireError) residual
+              (core.convert.FromSame rime_cute.copy.TmaWireError) residual
     | 4#uscalar =>
       let o ← lift (Usize.checked_add p 4#usize)
       match o with
       | none =>
-        ok (core.result.Result.Err codegen.tma.TmaWireError.UnexpectedEof)
+        ok (core.result.Result.Err rime_cute.copy.TmaWireError.UnexpectedEof)
       | some «end» =>
         let i1 := Slice.len bytes
         if «end» > i1
-        then ok (core.result.Result.Err codegen.tma.TmaWireError.UnexpectedEof)
+        then
+          ok (core.result.Result.Err rime_cute.copy.TmaWireError.UnexpectedEof)
         else
-          let v ← codegen.tma.get_u32_le bytes p
+          let v ← rime_cute.copy.get_u32_le bytes p
           if tag = codegen.tma.BIND_TAG_SCALAR_U32
           then
             ok (core.result.Result.Ok (codegen.tma.KernelParamBinding.ScalarU32
@@ -34431,13 +33747,14 @@ def codegen.tma.decode_one_param_binding
       let o ← lift (Usize.checked_add p 4#usize)
       match o with
       | none =>
-        ok (core.result.Result.Err codegen.tma.TmaWireError.UnexpectedEof)
+        ok (core.result.Result.Err rime_cute.copy.TmaWireError.UnexpectedEof)
       | some «end» =>
         let i1 := Slice.len bytes
         if «end» > i1
-        then ok (core.result.Result.Err codegen.tma.TmaWireError.UnexpectedEof)
+        then
+          ok (core.result.Result.Err rime_cute.copy.TmaWireError.UnexpectedEof)
         else
-          let v ← codegen.tma.get_u32_le bytes p
+          let v ← rime_cute.copy.get_u32_le bytes p
           if tag = codegen.tma.BIND_TAG_SCALAR_U32
           then
             ok (core.result.Result.Ok (codegen.tma.KernelParamBinding.ScalarU32
@@ -34449,13 +33766,14 @@ def codegen.tma.decode_one_param_binding
       let o ← lift (Usize.checked_add p 8#usize)
       match o with
       | none =>
-        ok (core.result.Result.Err codegen.tma.TmaWireError.UnexpectedEof)
+        ok (core.result.Result.Err rime_cute.copy.TmaWireError.UnexpectedEof)
       | some «end» =>
         let i1 := Slice.len bytes
         if «end» > i1
-        then ok (core.result.Result.Err codegen.tma.TmaWireError.UnexpectedEof)
+        then
+          ok (core.result.Result.Err rime_cute.copy.TmaWireError.UnexpectedEof)
         else
-          let v ← codegen.tma.get_u64_le bytes p
+          let v ← rime_cute.copy.get_u64_le bytes p
           if tag = codegen.tma.BIND_TAG_SCALAR_U64
           then
             ok (core.result.Result.Ok (codegen.tma.KernelParamBinding.ScalarU64
@@ -34467,13 +33785,14 @@ def codegen.tma.decode_one_param_binding
       let o ← lift (Usize.checked_add p 8#usize)
       match o with
       | none =>
-        ok (core.result.Result.Err codegen.tma.TmaWireError.UnexpectedEof)
+        ok (core.result.Result.Err rime_cute.copy.TmaWireError.UnexpectedEof)
       | some «end» =>
         let i1 := Slice.len bytes
         if «end» > i1
-        then ok (core.result.Result.Err codegen.tma.TmaWireError.UnexpectedEof)
+        then
+          ok (core.result.Result.Err rime_cute.copy.TmaWireError.UnexpectedEof)
         else
-          let v ← codegen.tma.get_u64_le bytes p
+          let v ← rime_cute.copy.get_u64_le bytes p
           if tag = codegen.tma.BIND_TAG_SCALAR_U64
           then
             ok (core.result.Result.Ok (codegen.tma.KernelParamBinding.ScalarU64
@@ -34484,28 +33803,29 @@ def codegen.tma.decode_one_param_binding
     | 8#uscalar =>
       let i1 := Slice.len bytes
       if p >= i1
-      then ok (core.result.Result.Err codegen.tma.TmaWireError.UnexpectedEof)
+      then
+        ok (core.result.Result.Err rime_cute.copy.TmaWireError.UnexpectedEof)
       else
         let i2 ← Slice.index_usize bytes p
         let i3 ← p + 1#usize
         ok (core.result.Result.Ok (codegen.tma.KernelParamBinding.Scratch i2,
           i3))
     | _ =>
-      ok (core.result.Result.Err (codegen.tma.TmaWireError.UnknownBindingTag
+      ok (core.result.Result.Err (rime_cute.copy.TmaWireError.UnknownBindingTag
         tag))
 
 /-- [rime_ptx::codegen::tma::decode_param_bindings]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1104:4-1113:5
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 633:4-642:5
     Visibility: public -/
 @[rust_loop_body]
 def codegen.tma.decode_param_bindings_loop.body
   (bytes : Slice Std.U8) (count : Std.Usize) (pos : Std.Usize)
   (out : alloc.vec.Vec codegen.tma.KernelParamBinding)
-  (err : Option codegen.tma.TmaWireError) (i : Std.Usize) :
+  (err : Option rime_cute.copy.TmaWireError) (i : Std.Usize) :
   Result (ControlFlow (Std.Usize × (alloc.vec.Vec
-    codegen.tma.KernelParamBinding) × (Option codegen.tma.TmaWireError) ×
+    codegen.tma.KernelParamBinding) × (Option rime_cute.copy.TmaWireError) ×
     Std.Usize) (Std.Usize × (alloc.vec.Vec codegen.tma.KernelParamBinding) ×
-    (Option codegen.tma.TmaWireError)))
+    (Option rime_cute.copy.TmaWireError)))
   := do
   let b := core.option.Option.is_none err
   if b
@@ -34527,15 +33847,15 @@ def codegen.tma.decode_param_bindings_loop.body
   else ok (done (pos, out, err))
 
 /-- [rime_ptx::codegen::tma::decode_param_bindings]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1104:4-1113:5
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 633:4-642:5
     Visibility: public -/
 @[rust_loop]
 def codegen.tma.decode_param_bindings_loop
   (bytes : Slice Std.U8) (count : Std.Usize) (pos : Std.Usize)
   (out : alloc.vec.Vec codegen.tma.KernelParamBinding)
-  (err : Option codegen.tma.TmaWireError) (i : Std.Usize) :
+  (err : Option rime_cute.copy.TmaWireError) (i : Std.Usize) :
   Result (Std.Usize × (alloc.vec.Vec codegen.tma.KernelParamBinding) ×
-    (Option codegen.tma.TmaWireError))
+    (Option rime_cute.copy.TmaWireError))
   := do
   loop
     (fun (pos1, out1, err1, i1) => codegen.tma.decode_param_bindings_loop.body
@@ -34543,16 +33863,16 @@ def codegen.tma.decode_param_bindings_loop
     (pos, out, err, i)
 
 /-- [rime_ptx::codegen::tma::decode_param_bindings]:
-    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 1095:0-1121:1
+    Source: 'crates/rime-ptx/src/codegen/tma.rs', lines 624:0-650:1
     Visibility: public -/
 def codegen.tma.decode_param_bindings
   (bytes : Slice Std.U8) :
   Result (core.result.Result (alloc.vec.Vec codegen.tma.KernelParamBinding)
-    codegen.tma.TmaWireError)
+    rime_cute.copy.TmaWireError)
   := do
   let i := Slice.len bytes
   if i < 2#usize
-  then ok (core.result.Result.Err codegen.tma.TmaWireError.UnexpectedEof)
+  then ok (core.result.Result.Err rime_cute.copy.TmaWireError.UnexpectedEof)
   else
     let i1 ← Slice.index_usize bytes 0#usize
     let i2 ← Slice.index_usize bytes 1#usize
@@ -34566,7 +33886,8 @@ def codegen.tma.decode_param_bindings
     | none =>
       let i4 := Slice.len bytes
       if pos != i4
-      then ok (core.result.Result.Err codegen.tma.TmaWireError.TrailingBytes)
+      then
+        ok (core.result.Result.Err rime_cute.copy.TmaWireError.TrailingBytes)
       else ok (core.result.Result.Ok out)
     | some e => ok (core.result.Result.Err e)
 

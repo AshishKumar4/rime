@@ -23,6 +23,29 @@ namespace rime_schedule
 variable [Division]
 set_option linter.concreteInstances false
 
+/-- [rime_cute::mma::DerivedTile]
+    Source: 'crates/rime-cute/src/mma.rs', lines 270:0-270:22
+    Name pattern: [rime_cute::mma::DerivedTile]
+    Visibility: public -/
+@[rust_type "rime_cute::mma::DerivedTile"]
+structure rime_cute.mma.DerivedTile where
+  tile_m : Std.U32
+  tile_n : Std.U32
+  tile_k : Std.U32
+  stages : Std.U32
+  smem_bytes : Std.U64
+
+/-- [rime_cute::swizzle::SwizzleMode]
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 135:0-135:20
+    Name pattern: [rime_cute::swizzle::SwizzleMode]
+    Visibility: public -/
+@[rime_discriminant isize, rust_type "rime_cute::swizzle::SwizzleMode"]
+inductive rime_cute.swizzle.SwizzleMode where
+| None : rime_cute.swizzle.SwizzleMode
+| B32 : rime_cute.swizzle.SwizzleMode
+| B64 : rime_cute.swizzle.SwizzleMode
+| B128 : rime_cute.swizzle.SwizzleMode
+
 /-- [rime_schedule::ir::MemorySpace]
     Source: 'crates/rime-schedule/src/ir.rs', lines 20:0-26:1
     Visibility: public -/
@@ -110,18 +133,8 @@ structure ir.RoleSpec where
   threads : Std.U32
   reg_target : Option Std.U32
 
-/-- [rime_schedule::ir::SwizzleMode]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 124:0-129:1
-    Visibility: public -/
-@[rime_discriminant isize]
-inductive ir.SwizzleMode where
-| None : ir.SwizzleMode
-| Bytes32 : ir.SwizzleMode
-| Bytes64 : ir.SwizzleMode
-| Bytes128 : ir.SwizzleMode
-
 /-- [rime_schedule::ir::TensorView]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 134:0-146:1
+    Source: 'crates/rime-schedule/src/ir.rs', lines 128:0-140:1
     Visibility: public -/
 structure ir.TensorView where
   id : Std.U32
@@ -130,12 +143,12 @@ structure ir.TensorView where
   dim_names : alloc.vec.Vec String
   major_to_minor : alloc.vec.Vec Std.U32
   space : ir.MemorySpace
-  swizzle : ir.SwizzleMode
+  swizzle : rime_cute.swizzle.SwizzleMode
   is_output : Bool
   aliased_input : Option Std.U32
 
 /-- [rime_schedule::ir::RingSpec]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 194:0-203:1
+    Source: 'crates/rime-schedule/src/ir.rs', lines 188:0-197:1
     Visibility: public -/
 structure ir.RingSpec where
   id : Std.U32
@@ -148,7 +161,7 @@ structure ir.RingSpec where
   consumer_role : Std.U32
 
 /-- [rime_schedule::ir::BarrierSpec]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 207:0-212:1
+    Source: 'crates/rime-schedule/src/ir.rs', lines 201:0-206:1
     Visibility: public -/
 structure ir.BarrierSpec where
   id : Std.U32
@@ -157,7 +170,7 @@ structure ir.BarrierSpec where
   track_tx_bytes : Bool
 
 /-- [rime_schedule::ir::GradientBarrierKind]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 216:0-220:1
+    Source: 'crates/rime-schedule/src/ir.rs', lines 210:0-214:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive ir.GradientBarrierKind where
@@ -166,7 +179,7 @@ inductive ir.GradientBarrierKind where
 | CotangentArrived : ir.GradientBarrierKind
 
 /-- [rime_schedule::ir::ScheduleOp]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 224:0-362:1
+    Source: 'crates/rime-schedule/src/ir.rs', lines 218:0-356:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive ir.ScheduleOp where
@@ -238,7 +251,7 @@ inductive ir.ScheduleOp where
 | LoopEnd : Std.U32 → ir.ScheduleOp
 
 /-- [rime_schedule::ir::KernelSchedule]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 402:0-418:1
+    Source: 'crates/rime-schedule/src/ir.rs', lines 396:0-412:1
     Visibility: public -/
 structure ir.KernelSchedule where
   «name» : String
@@ -257,7 +270,7 @@ structure ir.KernelSchedule where
   requires_gradient_barrier : Bool
 
 /-- [rime_schedule::ir::TargetCapabilities]
-    Source: 'crates/rime-schedule/src/ir.rs', lines 482:0-492:1
+    Source: 'crates/rime-schedule/src/ir.rs', lines 476:0-486:1
     Visibility: public -/
 structure ir.TargetCapabilities where
   max_smem_bytes : Std.U64
@@ -269,16 +282,6 @@ structure ir.TargetCapabilities where
   register_step : Std.U32
   supports_tma : Bool
   supports_cta_group_2 : Bool
-
-/-- [rime_schedule::plan::DerivedTile]
-    Source: 'crates/rime-schedule/src/plan.rs', lines 988:0-994:1
-    Visibility: public -/
-structure plan.DerivedTile where
-  tile_m : Std.U32
-  tile_n : Std.U32
-  tile_k : Std.U32
-  stages : Std.U32
-  smem_bytes : Std.U64
 
 /-- [rime_schedule::protocol::RingLtsConfig]
     Source: 'crates/rime-schedule/src/protocol.rs', lines 36:0-57:1

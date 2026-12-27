@@ -3,7 +3,6 @@
 module
 public import Aeneas
 public import Rime.Float.Model
-public import RimeCute.TypesExternal
 @[expose] public section
 open Aeneas Aeneas.Std Result ControlFlow Error
 set_option linter.dupNamespace false
@@ -91,7 +90,7 @@ inductive copy.TmaWireError where
 | TooManyBindings : Std.Usize → copy.TmaWireError
 
 /-- [rime_cute::swizzle::TmaSwizzle]
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 237:0-245:1
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 238:0-246:1
     Visibility: public -/
 @[rime_discriminant u32]
 inductive swizzle.TmaSwizzle where
@@ -143,8 +142,14 @@ structure layout.Mode where
 structure layout.FlatLayout where
   modes : alloc.vec.Vec layout.Mode
 
+/-- [rime_cute::layout::Digits]
+    Source: 'crates/rime-cute/src/layout.rs', lines 64:0-67:1 -/
+structure layout.Digits where
+  used : alloc.vec.Vec Std.U64
+  carry : Bool
+
 /-- [rime_cute::layout::ProjectionAxis]
-    Source: 'crates/rime-cute/src/layout.rs', lines 599:0-603:1
+    Source: 'crates/rime-cute/src/layout.rs', lines 662:0-666:1
     Visibility: public -/
 structure layout.ProjectionAxis where
   src_stride : Std.U64
@@ -152,7 +157,7 @@ structure layout.ProjectionAxis where
   dst_stride : Std.U64
 
 /-- [rime_cute::layout::AxisProjection]
-    Source: 'crates/rime-cute/src/layout.rs', lines 607:0-610:1
+    Source: 'crates/rime-cute/src/layout.rs', lines 670:0-673:1
     Visibility: public -/
 structure layout.AxisProjection where
   axes : alloc.vec.Vec layout.ProjectionAxis
@@ -186,7 +191,7 @@ structure swizzle.Swizzle where
   shift : Std.U8
 
 /-- [rime_cute::swizzle::SwizzleMode]
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 135:0-140:1
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 136:0-141:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive swizzle.SwizzleMode where
@@ -196,7 +201,7 @@ inductive swizzle.SwizzleMode where
 | B128 : swizzle.SwizzleMode
 
 /-- [rime_cute::swizzle::SmemMatrixDesc]
-    Source: 'crates/rime-cute/src/swizzle.rs', lines 329:0-336:1
+    Source: 'crates/rime-cute/src/swizzle.rs', lines 330:0-337:1
     Visibility: public -/
 structure swizzle.SmemMatrixDesc where
   start : Std.U32

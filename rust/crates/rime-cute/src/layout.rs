@@ -1105,9 +1105,11 @@ mod tests {
         let outer = FlatLayout::new(vec![Mode { shape: 2, stride: 6 }]).unwrap();
         assert_eq!(padded.compose(&outer).unwrap().crd2idx(1), padded.crd2idx(6));
         let block = FlatLayout::compact_col_major(&[4]).unwrap();
-        let (tile, rest) = padded.logical_divide(&block).unwrap();
-        for i in 0..8 {
-            let joint = tile.crd2idx(i % 4).unwrap() + rest.crd2idx(i / 4).unwrap();
+        assert_eq!(padded.logical_divide(&block), Err(LayoutError::IndivisibleCompose));
+        let rows = FlatLayout::compact_col_major(&[12]).unwrap();
+        let (tile, rest) = padded.logical_divide(&rows).unwrap();
+        for i in 0..12 {
+            let joint = tile.crd2idx(i).unwrap() + rest.crd2idx(0).unwrap();
             assert_eq!(joint, padded.crd2idx(i).unwrap());
         }
         for step in 1..12 {
