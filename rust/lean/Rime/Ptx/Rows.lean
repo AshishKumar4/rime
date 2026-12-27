@@ -824,6 +824,10 @@ private theorem sinkhorn_ckpt_budget_loop_spec
           apply WP.spec_bind hpair
           rintro ⟨best_c1, best_work1, best_avail1⟩ hba1
           simp only at hba1
+          change (if c' = max_ctas1 then ok (ControlFlow.done best_avail1)
+                  else do
+                    let c1 ← c' + 1#u32
+                    ok (ControlFlow.cont (best_c1, best_work1, best_avail1, c1))) ⦃ _ => _ ⦄
           by_cases heq : c' = max_ctas1
           · simp only [heq, ↓reduceIte, WP.spec_ok]; exact hba1
           · simp only [heq, ↓reduceIte]
@@ -835,7 +839,6 @@ private theorem sinkhorn_ckpt_budget_loop_spec
               have h1 : (1#u32 : Std.U32).val = 1 := rfl
               omega
             step as ⟨c1, hc1⟩
-            simp only [WP.spec_ok]
             exact ⟨⟨hba1, by omega, by omega⟩, by omega⟩
     · simp only [hc, ↓reduceIte, WP.spec_ok]; exact hba'
   · simp only; exact ⟨hba_le, hc_lo, hc_hi⟩
