@@ -967,7 +967,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     if by_key {
         reg_decls.extend(gram::registers());
     }
-    reg_decls.extend(inverse::registers());
+    reg_decls.extend(inverse::registers(c));
     finalize_planned_recurrence_kernel(
         Emitter::ChunkForwardWeighted,
         facts,

@@ -439,7 +439,7 @@ pub fn emit_recurrence_ptx_with_facts(
     };
 
     if spec.stage == RecurrenceStage::IntraChunkSolve {
-        kernel.reg_decls.extend(inverse::registers());
+        kernel.reg_decls.extend(inverse::registers(spec.chunk_size));
     }
     certify_kernel(
         Emitter::Recurrence,
