@@ -811,15 +811,21 @@ fn validate_cell(label: &str, cell: ResidualCell) -> Result<(), BoundsError> {
     Ok(())
 }
 
+pub(crate) fn sample_mean_and_variance(vals: &[f64]) -> (f64, f64) {
+    if vals.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+    if vals.len() < 2 {
+        return (mean, 0.0);
+    }
+    let ss: f64 = vals.iter().map(|&v| (v - mean) * (v - mean)).sum();
+    (mean, (ss / (vals.len() - 1) as f64).max(0.0))
+}
+
 pub(crate) fn sample_variance(values: impl Iterator<Item = f64>) -> f64 {
     let vals: Vec<f64> = values.collect();
-    if vals.len() < 2 {
-        return 0.0;
-    }
-    let n = vals.len() as f64;
-    let mean = vals.iter().sum::<f64>() / n;
-    let ss: f64 = vals.iter().map(|&v| (v - mean) * (v - mean)).sum();
-    (ss / (vals.len() - 1) as f64).max(0.0)
+    sample_mean_and_variance(&vals).1
 }
 
 fn compute_backoff_variances(

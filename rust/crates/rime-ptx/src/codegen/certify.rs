@@ -6,6 +6,8 @@
 //! a shape the target does not support.
 
 #[cfg(not(miri))]
+use std::ffi::OsStr;
+#[cfg(not(miri))]
 use std::sync::{LazyLock, OnceLock};
 #[cfg(not(miri))]
 use crate::codegen::cache::Cache;
@@ -18,8 +20,10 @@ use crate::codegen::abi::{
 };
 use crate::codegen::ir::{GeneratedKernel, PtxKernel, PtxModule, audit_kernel_ir};
 use crate::codegen::legalize::{LegalizedIsaPlan, NvidiaTargetFacts};
+use crate::codegen::machine::Program;
 #[cfg(not(miri))]
 use crate::codegen::pipeline::Defect;
+use crate::codegen::protocol::{dtype_of, storage_slot};
 #[cfg(not(miri))]
 use crate::codegen::protocol::{Audited, audit_protocol};
 use crate::codegen::ratchet::Emitter;
@@ -59,56 +63,77 @@ type KernelOnDevice = ([u8; 32], u32, u64, crate::codegen::inst::AuditSamples);
 #[cfg(not(miri))]
 static AUDITED: LazyLock<Cache<KernelOnDevice, Audited, String>> = LazyLock::new(Cache::default);
 
-/// Derives conservative, power-of-two buffer start alignments directly from `abi` in `O(|abi|)`
-/// without running [`audit_protocol`].
+/// Derives per-buffer start alignments statically from `kernel` and `abi` in `O(|IR|)` without
+/// simulating launches.
 ///
-/// Every non-TMA argument and result defaults to 16 bytes (the widest PTX global vector transfer,
-/// `.v4.b32` / `cp.async.16` / `red.global.v4.f32`), raised to any TMA descriptor's
-/// `interleave.required_addr_alignment()` and propagated across required argument/result aliases.
-/// Scratch buffers carry their declared `min_align` clamped to `[16, 128]`.
-pub(crate) fn static_buffer_starts(abi: &FormalKernelAbi) -> BufferStarts {
-    let mut args = vec![16u8; abi.arg_specs.len()];
-    let mut rets = vec![16u8; abi.ret_specs.len()];
-    let scratches = abi
-        .scratch_specs
-        .iter()
-        .map(|s| s.min_align.next_power_of_two().clamp(16, 128) as u8)
-        .collect();
+/// Each buffer begins at its element size (or `min_align.min(128)` for scratch), raised by any
+/// TMA map's `interleave.required_addr_alignment()`. For buffers whose address the kernel does not
+/// inspect (`!looked_at`), the requirement is raised to the widest global transfer (`ld`/`st`/
+/// `cp.async`/`red`/`atom`) reachable from that buffer's parameter. Required in-place aliases
+/// share one storage slot (`storage_slot`).
+///
+/// Both live compiles and audited CI runs ship this exact `BufferStarts`; when [`audit_protocol`]
+/// runs, it verifies that every audited requirement is covered (`static_start >= audited_start`)
+/// rather than altering the shipped ABI.
+pub(crate) fn static_buffer_starts(
+    kernel: &PtxKernel,
+    abi: &FormalKernelAbi,
+) -> Result<BufferStarts, String> {
+    let program = Program::lower(kernel.body.stmts()?)?;
+    let specs = abi.arg_specs.iter().chain(&abi.ret_specs);
+    let element = |spec| dtype_of(abi, spec).map_or(1, |dtype| dtype.element_bytes() as u32);
+    let mut starts: Vec<u32> = specs.map(element).collect();
+    let scratch_base = starts.len();
+    starts.extend(abi.scratch_specs.iter().map(|s| s.min_align.min(128)));
     for map in &abi.tma_expectations {
-        let req = (map.interleave.required_addr_alignment() as u32)
-            .next_power_of_two()
-            .clamp(16, 128) as u8;
-        match abi.param_roles.get(usize::from(map.param_index)) {
-            Some(FormalParamRole::TmaInput(arg)) => {
-                if let Some(slot) = args.get_mut(usize::from(*arg)) {
-                    *slot = (*slot).max(req);
-                }
-            }
-            Some(FormalParamRole::TmaOutput(ret)) => {
-                if let Some(slot) = rets.get_mut(usize::from(*ret)) {
-                    *slot = (*slot).max(req);
-                }
-            }
-            _ => {}
+        let buffer = match abi.param_roles.get(usize::from(map.param_index)) {
+            Some(FormalParamRole::TmaInput(arg)) => usize::from(*arg),
+            Some(FormalParamRole::TmaOutput(ret)) => storage_slot(abi, usize::from(*ret)),
+            _ => continue,
+        };
+        if let Some(slot) = starts.get_mut(buffer) {
+            *slot = (*slot).max(map.interleave.required_addr_alignment() as u32);
         }
     }
-    for rule in &abi.allowed_aliases {
-        if rule.required {
-            let a = usize::from(rule.arg_index);
-            let r = usize::from(rule.ret_index);
-            if a < args.len() && r < rets.len() {
-                let both = args[a].max(rets[r]);
-                args[a] = both;
-                rets[r] = both;
-            }
+    let buffers: Vec<(&str, usize)> = kernel
+        .params
+        .iter()
+        .zip(&abi.param_roles)
+        .filter_map(|(param, role)| {
+            let buffer = match *role {
+                FormalParamRole::DeviceArg(arg) => usize::from(arg),
+                FormalParamRole::DeviceRet(ret) => storage_slot(abi, usize::from(ret)),
+                FormalParamRole::Scratch(s) => scratch_base + usize::from(s),
+                _ => return None,
+            };
+            Some((param.name.as_str(), buffer))
+        })
+        .collect();
+    let names: Vec<&str> = buffers.iter().map(|(name, _)| *name).collect();
+    let mut looks = vec![false; starts.len()];
+    let mut max_bytes = vec![0u32; starts.len()];
+    for ((_, buffer), (looked, bytes)) in buffers.iter().zip(program.buffer_access_profile(&names)) {
+        if *buffer < starts.len() {
+            looks[*buffer] |= looked;
+            max_bytes[*buffer] = max_bytes[*buffer].max(bytes);
         }
     }
-    BufferStarts { args, rets, scratches }
+    for (buffer, slot) in starts.iter_mut().enumerate() {
+        if !looks[buffer] {
+            *slot = (*slot).max(max_bytes[buffer]);
+        }
+    }
+    let start = |buffer: usize| starts[buffer] as u8;
+    Ok(BufferStarts {
+        args: (0..abi.arg_specs.len()).map(start).collect(),
+        rets: (0..abi.ret_specs.len()).map(|ret| start(storage_slot(abi, ret))).collect(),
+        scratches: (0..abi.scratch_specs.len()).map(|s| start(scratch_base + s)).collect(),
+    })
 }
 
 /// Whether full abstract-interpreter protocol simulation (`audit_protocol`) runs during
 /// certification: always on in `rime-ptx` unit tests (`cfg(test)`), or when `RIME_AUDIT=1` /
-/// `RIME_AUDIT_DUMP` is set (such as workspace CI). Live AOT/JIT compiles keep static
+/// `RIME_AUDIT_DUMP` is set (workspace and runtime CI). Live AOT/JIT compiles always run static
 /// `audit_kernel_ir`, `check_transactions`, header cross-check, and [`static_buffer_starts`].
 #[cfg(not(miri))]
 fn audit_protocol_enabled() -> bool {
@@ -118,10 +143,7 @@ fn audit_protocol_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var_os("RIME_AUDIT_DUMP").is_some()
-            || std::env::var("RIME_AUDIT").ok().is_some_and(|v| {
-                let v = v.trim();
-                v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
-            })
+            || std::env::var_os("RIME_AUDIT").as_deref() == Some(OsStr::new("1"))
     })
 }
 
@@ -141,11 +163,12 @@ fn audit_once(
 }
 
 /// Audits `kernel`, planned for the device `facts` describe, prints it, and binds the printed text to
-/// `formal_abi`. Any kernel that breaks an overlap rule is refused.
+/// `formal_abi`. Any kernel that fails static checks (or, under test/`RIME_AUDIT=1`, protocol overlap
+/// auditing) is refused.
 ///
-/// `formal_abi.ptx_blake3` is computed here from the exact bytes returned, and `formal_abi.starts` is what the audit
-/// finds, whatever the emitter left in them; shared memory, block and TMA use are the ABI's, so the artifact cannot disagree
-/// with the launch rules it ships with.
+/// `formal_abi.ptx_blake3` is computed here from the exact bytes returned, and `formal_abi.starts` is
+/// derived statically via [`static_buffer_starts`] so CI and production ship identical ABIs; under
+/// protocol auditing, the audit verifies `formal_abi.starts` covers every audited alignment need.
 pub fn certify_kernel<P>(
     emitter: Emitter,
     facts: NvidiaTargetFacts,
@@ -171,10 +194,8 @@ pub fn certify_kernel_turning<P>(
 ) -> Result<GeneratedKernel, EmitError<P>> {
     // The registers its element programs write (`hooks::emit`), declared beside its own.
     let kernel = crate::codegen::hooks::emit::declared(kernel).map_err(EmitError::<P>::Internal)?;
-    // Deterministic `O(|abi|)` start alignments from vector width, TMA interleave, and scratch
-    // `min_align`; refined by `audit_protocol` when protocol auditing is enabled.
-    formal_abi.starts = static_buffer_starts(&formal_abi);
     audit_kernel_ir(&kernel).map_err(EmitError::<P>::Internal)?;
+    formal_abi.starts = static_buffer_starts(&kernel, &formal_abi).map_err(EmitError::<P>::Internal)?;
     let symbol = kernel.name.clone();
     let module = PtxModule {
         ptx_version: plan.ptx_version,
@@ -198,7 +219,19 @@ pub fn certify_kernel_turning<P>(
                 .map_err(EmitError::<P>::Internal)?;
         }
         let Audited { defects, starts, .. } = audited.map_err(EmitError::<P>::Internal)?;
-        formal_abi.starts = starts;
+        for (side, static_s, audited_s) in [
+            ("arg", &formal_abi.starts.args, &starts.args),
+            ("ret", &formal_abi.starts.rets, &starts.rets),
+            ("scratch", &formal_abi.starts.scratches, &starts.scratches),
+        ] {
+            for (i, (&st, &au)) in static_s.iter().zip(audited_s).enumerate() {
+                if st < au {
+                    return Err(EmitError::Internal(format!(
+                        "kernel {symbol}: static {side}[{i}] start alignment {st} < audited {au}"
+                    )));
+                }
+            }
+        }
         if let Some(Defect { rule, what }) = defects.first() {
             return Err(EmitError::Internal(format!("kernel {symbol} breaks {rule}: {what}")));
         }
@@ -237,7 +270,7 @@ mod tests {
     use rime_facts::TargetSm;
 
     #[test]
-    fn static_buffer_starts_bounds_audited_starts_and_propagates_tma_and_scratch_align() {
+    fn static_buffer_starts_matches_audited_and_propagates_tma_and_scratch_align() {
         let gemm = emit_gemm_ptx(&GemmCodegenSpec {
             symbol: "certify_static_starts_bf16".into(),
             target_sm: TargetSm::Sm103a,
@@ -261,22 +294,9 @@ mod tests {
         .expect("rmsnorm reduction");
 
         for kernel in [&gemm, &red] {
-            let static_s = static_buffer_starts(&kernel.formal_abi);
-            assert_eq!(static_s.args.len(), kernel.formal_abi.starts.args.len());
-            assert_eq!(static_s.rets.len(), kernel.formal_abi.starts.rets.len());
-            assert_eq!(static_s.scratches.len(), kernel.formal_abi.starts.scratches.len());
-            for (&st, &au) in static_s.args.iter().zip(&kernel.formal_abi.starts.args) {
-                assert!(st.is_power_of_two() && st >= au, "arg static {st} < audited {au}");
-            }
-            for (&st, &au) in static_s.rets.iter().zip(&kernel.formal_abi.starts.rets) {
-                assert!(st.is_power_of_two() && st >= au, "ret static {st} < audited {au}");
-            }
-            for (&st, &au) in static_s.scratches.iter().zip(&kernel.formal_abi.starts.scratches) {
-                assert!(st.is_power_of_two() && st >= au, "scratch static {st} < audited {au}");
-            }
-            let mut abi_with_static = kernel.formal_abi.clone();
-            abi_with_static.starts = static_s;
-            abi_with_static.validate_self().expect("static starts valid in ABI");
+            let static_s = static_buffer_starts(&kernel.module.kernels[0], &kernel.formal_abi).expect("static starts");
+            assert_eq!(static_s, kernel.formal_abi.starts);
+            kernel.formal_abi.validate_self().expect("static starts valid in ABI");
         }
 
         // Verify 32-byte TMA interleave propagates across a required alias and scratch min_align is preserved.
@@ -294,7 +314,7 @@ mod tests {
         synthetic.param_roles[0] = FormalParamRole::TmaInput(0);
         synthetic.allowed_aliases.push(AliasRule { arg_index: 0, ret_index: 0, required: true });
         synthetic.scratch_specs.push(FormalScratchSpec::fixed(64, 512, false, true));
-        let s = static_buffer_starts(&synthetic);
+        let s = static_buffer_starts(&gemm.module.kernels[0], &synthetic).expect("synthetic starts");
         assert_eq!(s.args[0], 32);
         assert_eq!(s.rets[0], 32);
         assert_eq!(*s.scratches.last().unwrap(), 64);

@@ -1448,19 +1448,10 @@ impl GbdtEnsemble {
             heap_preds = vec![0.0f64; n];
             &mut heap_preds
         };
-        let mut sum = 0.0f64;
         for (slot, member) in preds.iter_mut().zip(&self.members) {
-            let p = member.predict(features).clamp(lo, hi);
-            *slot = p;
-            sum += p;
+            *slot = member.predict(features).clamp(lo, hi);
         }
-        let mean = sum / (n as f64);
-        let epistemic_var = if n < 2 {
-            0.0
-        } else {
-            let ss: f64 = preds.iter().map(|&v| (v - mean) * (v - mean)).sum();
-            (ss / (n - 1) as f64).max(0.0)
-        };
+        let (mean, epistemic_var) = crate::bounds::sample_mean_and_variance(preds);
         Ok((mean, (epistemic_var + self.oob_var).max(0.0)))
     }
 }

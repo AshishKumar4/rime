@@ -225,7 +225,7 @@ fn arg_dim(arg: u8, dim: u8) -> DimRef {
     DimRef { side: Side::Arg, buffer: arg.into(), dim: dim.into() }
 }
 
-fn dtype_of(abi: &FormalKernelAbi, spec: &FormalBufferSpec) -> Option<BufferDType> {
+pub(crate) fn dtype_of(abi: &FormalKernelAbi, spec: &FormalBufferSpec) -> Option<BufferDType> {
     let spec = match spec.same_dtype_as_arg {
         Some(arg) => &abi.arg_specs[usize::from(arg)],
         None => spec,
@@ -589,7 +589,7 @@ struct Planned {
     about: String,
 }
 
-fn storage_slot(abi: &FormalKernelAbi, ret: usize) -> usize {
+pub(crate) fn storage_slot(abi: &FormalKernelAbi, ret: usize) -> usize {
     abi.allowed_aliases
         .iter()
         .find(|rule| rule.required && usize::from(rule.ret_index) == ret)

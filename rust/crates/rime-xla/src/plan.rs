@@ -103,15 +103,18 @@ impl PlanResult {
 }
 
 #[cfg(not(miri))]
-static PLAN_CACHE: LazyLock<Cache<(Vec<u8>, bool), PlanResult, ()>> = LazyLock::new(Cache::default);
+static PLAN_CACHE: LazyLock<Cache<([u8; 32], bool), PlanResult, ()>> =
+    LazyLock::new(|| Cache::with_capacity(2048));
 
 fn dispatch_plan(req: &RegionPlanRequest, results_optional: bool) -> Result<PlanResult, XlaError> {
     #[cfg(not(miri))]
-    if let Ok(encoded) = req.encode() {
-        return PLAN_CACHE.get_or_try_build((encoded, results_optional), || {
+    {
+        let digest = rime_canon::framing::blake3_domain(b"rime.xla.plan_req.v1", &req.encode()?);
+        PLAN_CACHE.get_or_try_build((digest, results_optional), || {
             dispatch_plan_uncached(req, results_optional)
-        });
+        })
     }
+    #[cfg(miri)]
     dispatch_plan_uncached(req, results_optional)
 }
 

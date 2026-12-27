@@ -894,13 +894,27 @@ impl<'a> Program<'a> {
     /// Which of the parameters `names` hold an address that the kernel does anything else with than read and write
     /// global memory some way from it.
     pub(crate) fn looks_at(&self, names: &[&str]) -> Vec<bool> {
-        let each = names.chunks(u64::BITS as usize).map(|names| (names.len(), self.looks_at_each(names)));
-        each.flat_map(|(count, looks)| (0..count).map(move |nth| (looks >> nth) & 1 == 1)).collect()
+        self.buffer_access_profile(names).into_iter().map(|(looked, _)| looked).collect()
     }
 
-    /// Of no more parameters `names` than a word has bits, the word of those whose address the kernel looks at, as each
-    /// statement finds what its registers may hold where each path to it leaves them.
-    fn looks_at_each(&self, names: &[&str]) -> u64 {
+    /// For each parameter in `names`: `(looked_at, max_global_bytes)`, where `looked_at` says whether any reachable
+    /// instruction inspects the address beyond pointer arithmetic and global loads/stores, and `max_global_bytes` is
+    /// the widest global memory transfer reachable from that parameter's address (`0` if never accessed directly).
+    pub(crate) fn buffer_access_profile(&self, names: &[&str]) -> Vec<(bool, u32)> {
+        let mut out = Vec::with_capacity(names.len());
+        for chunk in names.chunks(u64::BITS as usize) {
+            let (looks, max_bytes) = self.buffer_access_profile_each(chunk);
+            for (nth, bytes) in max_bytes.into_iter().enumerate() {
+                out.push(((looks >> nth) & 1 == 1, bytes));
+            }
+        }
+        out
+    }
+
+    /// Of no more parameters `names` than a word has bits, the word of those whose address the kernel looks at and the
+    /// widest global access bytes reachable from each, as each statement finds what its registers may hold where each
+    /// path to it leaves them.
+    fn buffer_access_profile_each(&self, names: &[&str]) -> (u64, Vec<u32>) {
         let mut symbols = vec![0u64; self.n_regs];
         for (reg, constant) in &self.constants {
             if let Constant::Symbol(name) = constant {
@@ -956,15 +970,41 @@ impl<'a> Program<'a> {
             }
         }
         // A product added to an address goes on from it; a product of the address looks at it, as does anything else.
-        let mut looks = 0;
+        let mut looks = 0u64;
+        let mut max_bytes = vec![0u32; names.len()];
         for ((op, held), _) in self.ops.iter().zip(&begins).zip(&reached).filter(|(_, reached)| **reached) {
             looks |= match &op.inst {
                 PtxInst::Scalar { op: ScalarOp::MadLoU64, .. } => of(held, &op.srcs[..2]),
                 _ if goes_on(op) => 0,
                 _ => of(held, &op.srcs) | of(held, &op.decides),
             };
+            let global_access = match &op.inst {
+                PtxInst::Load { space: Space::Global, ty, dst, addr } => {
+                    Some((reg_of(&addr.base), ty.bytes() * dst.len() as u32))
+                }
+                PtxInst::Store { space: Space::Global, ty, addr, src } => {
+                    Some((reg_of(&addr.base), ty.bytes() * src.len() as u32))
+                }
+                PtxInst::RedGlobal { op, addr, src } => {
+                    Some((reg_of(&addr.base), op.bytes() * src.len() as u32))
+                }
+                PtxInst::AtomGlobalCas { ty, addr, .. } => Some((reg_of(&addr.base), ty.bytes())),
+                PtxInst::AtomGlobalAddU32 { addr, .. }
+                | PtxInst::LoadAcquireU32 { addr, .. }
+                | PtxInst::StoreReleaseU32 { addr, .. } => Some((reg_of(&addr.base), 4)),
+                PtxInst::CpAsync { src, bytes, .. } => Some((reg_of(&src.base), *bytes)),
+                _ => None,
+            };
+            if let Some((base, bytes)) = global_access {
+                let mut mask = of(held, &[base]);
+                while mask != 0 {
+                    let nth = mask.trailing_zeros() as usize;
+                    max_bytes[nth] = max_bytes[nth].max(bytes);
+                    mask &= mask - 1;
+                }
+            }
         }
-        looks
+        (looks, max_bytes)
     }
 
     /// Every instruction the audit must witness: the synchronization itself, and the back edges of

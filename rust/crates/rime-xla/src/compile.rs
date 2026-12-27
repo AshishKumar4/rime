@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 use std::path::Path;
+use std::sync::Arc;
 #[cfg(not(miri))]
 use std::sync::LazyLock;
 
@@ -67,7 +68,7 @@ pub struct EmittedKernel {
 
 /// Compiles a planned `"__rime$kernel"` call after XLA `LayoutAssignment`.
 pub fn compile_kernel(req: &CompileKernelRequest) -> Result<CompileKernelResponse, XlaError> {
-    compile_kernel_with_abi(req).map(|compiled| compiled.response)
+    compile_kernel_cached(req).map(|compiled| compiled.response.clone())
 }
 
 /// The selected family plan and its temporary buffers. A single source
@@ -432,17 +433,24 @@ pub fn describe_custom_call_attributes(attrs: &str) -> Option<PlanDescription> {
 }
 
 #[cfg(not(miri))]
-static COMPILE_CACHE: LazyLock<Cache<Vec<u8>, CompiledKernel, ()>> = LazyLock::new(Cache::default);
+static COMPILE_CACHE: LazyLock<Cache<[u8; 32], Arc<CompiledKernel>, ()>> =
+    LazyLock::new(|| Cache::with_capacity(256));
+
+fn compile_kernel_cached(req: &CompileKernelRequest) -> Result<Arc<CompiledKernel>, XlaError> {
+    #[cfg(not(miri))]
+    {
+        let digest = rime_canon::framing::blake3_domain(b"rime.xla.compile_req.v1", &req.encode()?);
+        COMPILE_CACHE.get_or_try_build(digest, || {
+            compile_kernel_with_abi_uncached(req).map(Arc::new)
+        })
+    }
+    #[cfg(miri)]
+    compile_kernel_with_abi_uncached(req).map(Arc::new)
+}
 
 /// Compiles as [`compile_kernel`] does, for whoever launches the kernel by its own ABI.
 pub fn compile_kernel_with_abi(req: &CompileKernelRequest) -> Result<CompiledKernel, XlaError> {
-    #[cfg(not(miri))]
-    if std::env::var_os("RIME_AUDIT_DUMP").is_none()
-        && let Ok(encoded) = req.encode()
-    {
-        return COMPILE_CACHE.get_or_try_build(encoded, || compile_kernel_with_abi_uncached(req));
-    }
-    compile_kernel_with_abi_uncached(req)
+    compile_kernel_cached(req).map(Arc::unwrap_or_clone)
 }
 
 fn compile_kernel_with_abi_uncached(req: &CompileKernelRequest) -> Result<CompiledKernel, XlaError> {
