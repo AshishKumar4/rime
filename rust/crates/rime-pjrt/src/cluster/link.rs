@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::Builder;
 
@@ -158,6 +158,7 @@ impl Drop for Permit {
 }
 
 type Response = (Gathered, Option<Permit>);
+pub(super) type Submission = Result<(Vec<Arc<Vec<u8>>>, Option<Permit>), Error>;
 
 #[derive(Default)]
 struct Calls {
@@ -200,26 +201,32 @@ pub(super) struct Link {
 }
 
 impl Link {
-    pub(super) fn open(process: i32, count: i32, ip: std::net::IpAddr, store: &dyn Store) -> Result<Self, Error> {
+    pub(super) fn open(process: i32, count: i32, addresses: &[IpAddr], store: &dyn Store) -> Result<Self, Error> {
         const ENDPOINT: &str = "rime/meetings";
-        let (addr, cookie) = if process == 0 {
-            let listener = TcpListener::bind((ip, 0)).map_err(io)?;
-            let addr = listener.local_addr().map_err(io)?;
+        let (port, cookie) = if process == 0 {
+            let bind = match addresses {
+                [only] => *only,
+                _ if addresses.iter().any(IpAddr::is_ipv6) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                _ => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            };
+            let listener = TcpListener::bind((bind, 0)).map_err(io)?;
+            let port = listener.local_addr().map_err(io)?.port();
             let mut cookie = [0; 32];
             std::fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut cookie)).map_err(io)?;
             let mut value = cookie.to_vec();
-            value.extend_from_slice(addr.to_string().as_bytes());
+            value.extend_from_slice(&port.to_le_bytes());
             store.put(ENDPOINT, &value)?;
             Builder::new().name("rime-join".into()).spawn(move || Hub::accept(listener, count, cookie)).map_err(io)?;
-            (addr, cookie)
+            (port, cookie)
         } else {
             let value = store.get(ENDPOINT)?;
             let invalid = || Error::invalid("invalid process coordinator address");
             let (cookie, rest) = value.split_first_chunk::<32>().ok_or_else(invalid)?;
-            let addr = std::str::from_utf8(rest).ok().and_then(|addr| addr.parse::<SocketAddr>().ok());
-            (addr.ok_or_else(invalid)?, *cookie)
+            let port = u16::from_le_bytes(rest.try_into().map_err(|_| invalid())?);
+            (port, *cookie)
         };
-        let mut stream = TcpStream::connect(addr).map_err(io)?;
+        let endpoints: Vec<_> = addresses.iter().map(|&ip| SocketAddr::new(ip, port)).collect();
+        let mut stream = TcpStream::connect(endpoints.as_slice()).map_err(io)?;
         stream.set_nodelay(true).map_err(io)?;
         stream.write_all(&cookie).map_err(io)?;
         stream.write_all(&process.to_le_bytes()).map_err(io)?;
@@ -276,7 +283,7 @@ impl Session {
 
     pub(super) fn submit(
         &self, rank: u32, message: Message, ordered: bool,
-    ) -> Result<(Vec<Arc<Vec<u8>>>, Option<Permit>), Error> {
+    ) -> Submission {
         let (send, receive) = mpsc::channel();
         let ticket = {
             let mut state = lock(&self.link.calls);

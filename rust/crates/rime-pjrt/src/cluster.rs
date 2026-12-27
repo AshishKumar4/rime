@@ -17,7 +17,7 @@ mod link;
 #[cfg(test)]
 mod tests;
 pub(crate) use link::{Question, Answer, Session};
-use link::Link;
+use link::{Link, Submission};
 pub use link::Permit;
 
 /// One process's description, before numbering the devices globally.
@@ -160,11 +160,7 @@ impl Cluster {
         }
         // Assign consecutive ids to a fabric partition, then to a process.
         let one_host = all.iter().all(|node| node.host == local.host && node.namespace == local.namespace);
-        let address = if one_host {
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-        } else {
-            coordinator(&all)?
-        };
+        let addresses = endpoints(&all, one_host)?;
         if local.partition.is_none() {
             let mut hosts = HashMap::new();
             for node in &mut all {
@@ -194,33 +190,30 @@ impl Cluster {
                 process: node.process, ordinal, partition: node.partition.expect("assigned above"),
             }));
         }
-        let link = Link::open(nodes.process, nodes.count, address, store)?;
+        let link = Link::open(nodes.process, nodes.count, &addresses, store)?;
         Ok(Self { link: Arc::new(link), loads: Mutex::default() })
     }
 }
 
-/// Prefer the interface with the longest shared network prefix across
-/// all participants. Addresses on container-only bridges are often
-/// identical on every machine and cannot identify the coordinator.
-fn coordinator(nodes: &[Node]) -> Result<std::net::IpAddr, Error> {
-    use std::net::IpAddr;
-    let mut interfaces = nodes[0].addresses.iter().filter_map(|address| {
-        let ip: IpAddr = address.parse().ok()?;
-        let common = |other: &String| match (ip, other.parse::<IpAddr>().ok()?) {
-            (IpAddr::V4(a), IpAddr::V4(b)) => Some((a.to_bits() ^ b.to_bits()).leading_zeros()),
-            (IpAddr::V6(a), IpAddr::V6(b)) => Some((a.to_bits() ^ b.to_bits()).leading_zeros()),
-            _ => None,
+/// Publish all addresses of the coordinator on a common IP family.
+/// A bridge's private gateway can be identical on multiple hosts and
+/// cannot identify a peer. Never use a loopback address across namespaces.
+fn endpoints(nodes: &[Node], one_host: bool) -> Result<Vec<std::net::IpAddr>, Error> {
+    use std::net::{IpAddr, Ipv4Addr};
+    if one_host { return Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]); }
+    let root = &nodes[0];
+    let mut addresses = Vec::new();
+    for value in &root.addresses {
+        let ip = value.parse::<IpAddr>().map_err(|_| Error::invalid("invalid interface address"))?;
+        let reachable = |node: &Node| {
+            (node.host == root.host && node.namespace == root.namespace)
+                || (!node.addresses.contains(value) && node.addresses.iter()
+                    .any(|s| s.parse::<IpAddr>().is_ok_and(|a| a.is_ipv4() == ip.is_ipv4())))
         };
-        let mut score = u32::MAX;
-        for node in &nodes[1..] {
-            if node.host == nodes[0].host && node.namespace == nodes[0].namespace { continue; }
-            if node.addresses.contains(address) { return None; }
-            score = score.min(node.addresses.iter().filter_map(common).max()?);
-        }
-        Some((score, ip))
-    });
-    interfaces.by_ref().max().map(|(_, ip)| ip)
-        .ok_or_else(|| Error::unavailable("no shared IP family for distributed PJRT"))
+        if nodes.iter().all(reachable) { addresses.push(ip); }
+    }
+    if addresses.is_empty() { return Err(Error::unavailable("no shared IP family for distributed PJRT")); }
+    Ok(addresses)
 }
 
 /// The immutable mapping from each local launcher to a global program
@@ -331,7 +324,7 @@ impl Drop for Invocation {
 impl Invocation {
     pub fn distributed(&self) -> bool { self.entry.is_some() }
 
-    fn agree(&mut self, mine: Vec<u8>, ordered: bool) -> Result<(Vec<Arc<Vec<u8>>>, Option<Permit>), Error> {
+    fn agree(&mut self, mine: Vec<u8>, ordered: bool) -> Submission {
         let Some((across, entry)) = self.entry.take() else { return Ok((Vec::new(), None)) };
         let group = (0..across.participants.len() as u32).collect();
         let message = Message::Gather { group, result: Some(self.launch as usize), mine };
