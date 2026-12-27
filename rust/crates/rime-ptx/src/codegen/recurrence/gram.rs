@@ -166,9 +166,8 @@ fn off_diagonal(
         body.push(format!("add.u32 %r_dc, %r_d, {};", half * 8));
         body.push("shl.b32 %r_dcb, %r_dc, 1;".into());
         let logs = |body: &mut Vec<String>, row: &str, pair: &str| {
-            body.push(format!("mad.lo.u32 %r_idx, {row}, {}, %r_dc;", req.key_dim));
-            body.push("mad.lo.u32 %r_saddr, %r_idx, 4, %r_g_addr;".into());
-            body.push(format!("ld.shared.v2.f32 {{{pair}0, {pair}1}}, [%r_saddr];"));
+            emit_query_exponent(body, ChunkReadout::After, row, Some(("%r_dc", req.key_dim)),
+                                &[&format!("{pair}0"), &format!("{pair}1")], "%r_saddr");
         };
         logs(body, "%r_anchor", "%f_rg");
         for part in 0..3 {
@@ -398,6 +397,28 @@ struct GradientTile<'a> {
 }
 
 impl GradientTile<'_> {
+    fn solve_address(&self, body: &mut Vec<String>, i: &str, j: &str) {
+        body.push(format!("shl.b32 %r_lcb, {j}, 1;"));
+        emit_tile_addr(body, self.core, "%r_s16_addr", i, "%r_lcb", CHUNK * 2);
+    }
+
+    /// The solve already masked and rounded dS when it stored the Gram.
+    /// Keep the packed word for consecutive columns. For its transpose
+    /// the two halves come from adjacent rows of the physical tile.
+    fn solve_pair(&self, body: &mut Vec<String>, column: bool, slot: u32) {
+        if column {
+            for element in 0..2 {
+                body.push(format!("add.u32 %r_lc, %r_quad_x, {element};"));
+                self.solve_address(body, "%r_lc", "%r_lr");
+                body.push(format!("ld.shared.b16 %h{element}, [%r_saddr];"));
+            }
+            body.push(format!("mov.b32 %b_piece{slot}, {{%h0, %h1}};"));
+        } else {
+            self.solve_address(body, "%r_lr", "%r_quad_x");
+            body.push(format!("ld.shared.b32 %b_piece{slot}, [%r_saddr];"));
+        }
+    }
+
     fn score(&self, body: &mut Vec<String>, i: &str, j: &str, dst: &str, pair: bool) {
         match self.gradient {
             Gradient::Readout { .. } => {
@@ -410,18 +431,9 @@ impl GradientTile<'_> {
                 }
             }
             Gradient::Solve { .. } => {
-                body.push(format!("shl.b32 %r_lcb, {j}, 1;"));
-                emit_tile_addr(body, self.core, "%r_s16_addr", i, "%r_lcb", CHUNK * 2);
-                if pair {
-                    body.push("ld.shared.b32 %r_pk0, [%r_saddr];".into());
-                    body.push("mov.b32 {%h0, %h1}, %r_pk0;".into());
-                    emit_unpack_16_to_f32(body, dst, self.spec.req.dtype);
-                    body.push("mov.b16 %h0, %h1;".into());
-                    emit_unpack_16_to_f32(body, "%f_left1", self.spec.req.dtype);
-                } else {
-                    body.push("ld.shared.b16 %h0, [%r_saddr];".into());
-                    emit_unpack_16_to_f32(body, dst, self.spec.req.dtype);
-                }
+                self.solve_address(body, i, j);
+                body.push("ld.shared.b16 %h0, [%r_saddr];".into());
+                emit_unpack_16_to_f32(body, dst, self.spec.req.dtype);
             }
         }
     }
@@ -447,9 +459,7 @@ impl GradientTile<'_> {
         body.push(format!("@%p_in bra L_{tag}_ZERO;"));
         body.push("add.u32 %r_dc, %r_tile_x, %r_quad_y;".into());
         let log = |body: &mut Vec<String>, row, dst| {
-            body.push(format!("mad.lo.u32 %r_idx, {row}, {}, %r_dc;", self.width));
-            body.push("mad.lo.u32 %r_saddr, %r_idx, 4, %r_g_addr;".into());
-            body.push(format!("ld.shared.f32 {dst}, [%r_saddr];"));
+            emit_query_exponent(body, ChunkReadout::After, row, Some(("%r_dc", self.width)), &[dst], "%r_saddr");
         };
         log(body, "%r_anchor", "%f_rg0");
         if docs && !column {
@@ -519,8 +529,12 @@ impl GradientTile<'_> {
                     if line != 0 {
                         body.push("add.u32 %r_lr, %r_lr, 8;".into());
                     }
-                    let mask = docs && matches!(self.gradient, Gradient::Readout { .. });
-                    if mask && !column {
+                    let slot = 2 * half + line;
+                    if matches!(self.gradient, Gradient::Solve { .. }) {
+                        self.solve_pair(body, column, slot);
+                        continue;
+                    }
+                    if docs && !column {
                         emit_document_first_row(body, "%r_dfirst", i);
                     }
                     for element in 0..elements {
@@ -529,7 +543,7 @@ impl GradientTile<'_> {
                         if column || element == 0 {
                             self.score(body, i, j, &dst, !column && elements == 2);
                         }
-                        if mask {
+                        if docs {
                             if column {
                                 emit_document_first_row(body, "%r_dfirst", i);
                             }
@@ -537,7 +551,7 @@ impl GradientTile<'_> {
                             body.push(format!("selp.f32 {dst}, {dst}, 0f00000000, %p_doc;"));
                         }
                     }
-                    fill(body, 2 * half + line, "%f_left");
+                    fill(body, slot, "%f_left");
                 }
             }
             multiply_fragments(body, ty);

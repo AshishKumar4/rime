@@ -566,7 +566,7 @@ fn grouped(kind: Grouped, of: &[&Shape], ins: &[&[u8]], to: &Shape, out: &mut [u
         Grouped::Input => (1, 1),
         Grouped::Weight => (0, 0),
     };
-    let dot = Dot { batch: Vec::new(), contract: vec![contract], tf32: false };
+    let dot = Dot { batch: Vec::new(), contract: vec![contract], ..Dot::default() };
     for (group, span) in offsets.windows(2).enumerate() {
         let (start, end) = (span[0], span[1]);
         if start > end || end > of[0].dims[0] {
@@ -612,13 +612,22 @@ fn dots(dot: &Dot, of: &[&Shape], ins: &[&[u8]], to: &Shape, out: &mut [u8]) {
             let a_step: usize = steps().map(|((dim, _), at)| *at as usize * a[*dim]).sum();
             let b_step: usize = steps().map(|((_, dim), at)| *at as usize * b[*dim]).sum();
             let (x, y) = (&ins[0][a_at + a_step..], &ins[1][b_at + b_step..]);
-            let product = binary(
-                Binary::Multiply,
-                to.element,
-                Number::read(of[0].element, x),
-                Number::read(of[1].element, y),
-            );
-            sum = binary(Binary::Add, to.element, sum, product);
+            let (x, y) = (Number::read(of[0].element, x), Number::read(of[1].element, y));
+            sum = match dot.accumulator {
+                Some(Element::F32) => {
+                    let next = (x.float() as f32).mul_add(y.float() as f32, sum.float() as f32);
+                    Number::Float(f64::from(next))
+                }
+                Some(ty) => {
+                    let mut bytes = [0; 8];
+                    fused(ty, [x, y, sum]).write(ty, &mut bytes);
+                    Number::read(ty, &bytes)
+                }
+                None => {
+                    let product = binary(Binary::Multiply, to.element, x, y);
+                    binary(Binary::Add, to.element, sum, product)
+                }
+            };
         });
         sum.write(to.element, &mut out[at..]);
         at += to.element.bytes();

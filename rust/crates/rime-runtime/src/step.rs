@@ -102,6 +102,7 @@ pub(crate) struct Frame {
     pub(crate) nodes: Vec<Node>,
     /// Last optimization barrier for each root slot in this frame.
     barriers: HashMap<usize, usize>,
+    assembly: rime_graph::placement::Assembly,
 }
 
 impl Frame {
@@ -111,6 +112,7 @@ impl Frame {
             id: MADE.fetch_add(1, Ordering::Relaxed),
             nodes: Vec::new(),
             barriers: HashMap::new(),
+            assembly: rime_graph::placement::Assembly::default(),
         }
     }
 }
@@ -501,7 +503,9 @@ impl Step {
     pub fn barrier(&mut self, values: &[Value]) -> Result<(), RuntimeError> {
         let (_, slots) = self.operands(values)?;
         let token = self.place(0);
-        let accesses = slots.iter().copied().map(read).chain([write(token)]).collect();
+        let frame = self.frames.last().expect("a step has a frame");
+        let waits = slots.iter().map(|&id| frame.assembly.dependency(id, Slot::root(&self.slots, id)));
+        let accesses = waits.chain([write(token)]).collect();
         self.push(accesses, Action::Barrier);
         for slot in slots {
             let root = Slot::root(&self.slots, slot);
@@ -894,6 +898,31 @@ impl Step {
         self.add_loop(condition, Until::Turns(count), start, body, advance)
     }
 
+    /// As [`Self::repeat`], assembling complete stacks with the named
+    /// number of further in-place writes in this frame after the loop.
+    /// This concerns the enclosing graph only. Each individual launch
+    /// keeps the alias of its partially written result.
+    ///
+    /// # Safety
+    /// The count must be positive. For each stack, the turns and its remaining writes must replace
+    /// every byte without reading the incoming contents. No other use
+    /// may intervene before the final write.
+    pub unsafe fn repeat_assembling(
+        &mut self,
+        count: u32,
+        stacks: &[(Value, usize)],
+        body: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        let (_, slots) = self.operands(&stacks.iter().map(|(v, _)| *v).collect::<Vec<_>>())?;
+        self.repeat(count, body)?;
+        let frame = self.innermost();
+        let Some(Node { accesses, action: Action::Loop { until: Until::Turns(_), .. } }) = frame.nodes.last_mut()
+        else { return Err(RuntimeError::OutOfScope) };
+        frame.assembly.begin(slots.into_iter().zip(stacks.iter().map(|(_, n)| *n)));
+        frame.assembly.apply(accesses);
+        Ok(())
+    }
+
     /// Runs what `body` adds while `flag`, a `U32[1]`, is not zero, without the host. It is looked at
     /// before each turn, the first included, so `body` may run no times.
     pub fn repeat_while(
@@ -1022,7 +1051,9 @@ impl Step {
             tokens.dedup();
             accesses.extend(tokens.into_iter().map(read));
         }
-        self.innermost().nodes.push(Node { accesses, action });
+        let frame = self.innermost();
+        frame.assembly.apply(&mut accesses);
+        frame.nodes.push(Node { accesses, action });
     }
 
     /// The shapes and slots of `values`, each of which must be of this step and still in scope.

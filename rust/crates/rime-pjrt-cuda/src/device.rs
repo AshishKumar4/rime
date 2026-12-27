@@ -227,7 +227,13 @@ impl Cuda {
         }
         // The actual available memory after each primary context was opened.
         let memory = devices.iter().map(|device| device.limit).min();
-        let mut target = Target { device: Some(first), devices: (0..count as i64).collect(), memory, ..Target::default() };
+        let mut target = Target {
+            device: Some(first),
+            model: devices[0].kind.clone(),
+            devices: (0..count as i64).collect(),
+            memory,
+            ..Target::default()
+        };
         for (src, from) in devices.iter().enumerate() {
             for (dst, to) in devices.iter().enumerate() {
                 if src != dst && from.gpu.can_write(&to.gpu).map_err(failed)? {
@@ -765,8 +771,9 @@ impl Writer<'_> {
                     let pairs: Vec<(Element, [(usize, Value); 2])> = pairs.collect();
                     self.exchange(step, what, &pairs)?;
                 }
-                Action::Loop { until, own, steps } => {
+                Action::Loop { until, own, steps, stacks } => {
                     let flag = if let Until::Zero(flag) = until { values[*flag] } else { None };
+                    let stacks: Vec<_> = stacks.iter().filter_map(|s| Some((values[s.tensor]?, s.suffix?))).collect();
                     let turn = |step: &mut Step| {
                         for tensor in own.iter().filter(|tensor| self.bytes(**tensor) > 0) {
                             values[*tensor] = Some(step.workspace(BufferDType::U8, &[self.bytes(*tensor)])?);
@@ -781,6 +788,13 @@ impl Writer<'_> {
                             // its own flag before returning.
                             #[allow(unsafe_code)]
                             unsafe { step.alternatives(turn)?; }
+                        }
+                        (Until::Count(count), _) if !stacks.is_empty() => {
+                            // SAFETY: compile::stacks proves full row coverage
+                            // before the first observer and traces the in-place
+                            // stores through placement, including the suffix.
+                            #[allow(unsafe_code)]
+                            unsafe { step.repeat_assembling(*count, &stacks, turn)?; }
                         }
                         (Until::Count(count), _) => step.repeat(*count, turn)?,
                         (Until::Zero(_), Some(flag)) => {
