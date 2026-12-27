@@ -46,6 +46,25 @@ concurrency:
   cancel-in-progress: ${{ !inputs.upload_artifacts }}
 
 jobs:
+  # Apart from the others, which run whatever it finds: as the first step of all, a block copied by one merge hid
+  # every test of main's.
+  copies:
+    name: New Rust copies
+    if: ${{ !inputs.upload_artifacts && (!inputs.job || inputs.job == 'all' || inputs.job == 'rust') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check for new Rust copies
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'origin/main' }}
+        run: |
+          python3 -m unittest discover -s tests -p test_rust_duplicates.py
+          python3 tools/duplicates.py --base "$BASE"
+
   # What a push to main need not check again: a commit (or the branch parent of a disjoint merge commit) that already
   # passed its checks on its branch skips them on main; a release run (inputs.upload_artifacts) builds Linux x86_64 and
   # aarch64 wheels (skipping formal proofs/tests when inputs.packages_only is true for -rc.* tags).
@@ -67,18 +86,10 @@ jobs:
         run: echo "lane=$((GITHUB_RUN_NUMBER % 2 + 1))" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
-        if: github.ref == 'refs/heads/main' || !inputs.job || inputs.job == 'all' || inputs.job == 'rust'
+        if: github.ref == 'refs/heads/main'
         with:
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Check for new Rust copies
-        if: ${{ !inputs.job || inputs.job == 'all' || inputs.job == 'rust' }}
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'origin/main' }}
-        run: |
-          python3 -m unittest discover -s tests -p test_rust_duplicates.py
-          python3 tools/duplicates.py --base "$BASE"
 
       - id: asked
         if: github.ref == 'refs/heads/main'
