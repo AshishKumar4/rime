@@ -1483,6 +1483,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<(PlannedRecurrenceKernel, ChunkBwdSmemLayout), RecurrencePlanError> {
+    let facts = super::walk_facts(facts);
     if facts.target_sm != spec.target_sm {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }

@@ -110,6 +110,16 @@ fn wy_tile(req: RecurrencePlanRequest, key_dim: u32, values: u32) -> RecurrenceP
     }
 }
 
+/// The facts a sequential state walk plans its products on: a chunk's products, one after another
+/// on the carried state, run on warp tensor cores beside the state's registers on Blackwell's
+/// datacenter parts (`family_runs_on`), the state never leaving the SM's registers for tensor memory.
+pub(super) fn walk_facts(facts: NvidiaTargetFacts) -> NvidiaTargetFacts {
+    match facts.family {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => NvidiaTargetFacts { family: NvidiaIsaFamily::BlackwellConsumerMmaTma, ..facts },
+        _ => facts,
+    }
+}
+
 /// Compare the serial work of one walk with the throughput bound from
 /// total work across the chip. Every CTA reloads the head's keys, even
 /// when its state occupies only a stripe of the values.

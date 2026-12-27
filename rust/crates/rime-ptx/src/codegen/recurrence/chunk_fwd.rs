@@ -1123,6 +1123,7 @@ fn plan_chunk_fwd_h_internal(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<(PlannedRecurrenceKernel, ChunkFwdHLayout), RecurrencePlanError> {
+    let facts = super::walk_facts(facts);
     check_chunk_request(spec, facts, ChunkStage::H)?;
     let req = spec.req;
     let (dk, dv, hv) = (req.key_dim, req.value_dim, req.num_heads);
