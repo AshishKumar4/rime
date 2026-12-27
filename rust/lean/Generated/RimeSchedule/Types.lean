@@ -24,7 +24,7 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [rime_cute::mma::DerivedTile]
-    Source: 'crates/rime-cute/src/mma.rs', lines 214:0-214:22
+    Source: 'crates/rime-cute/src/mma.rs', lines 223:0-223:22
     Name pattern: [rime_cute::mma::DerivedTile]
     Visibility: public -/
 @[rust_type "rime_cute::mma::DerivedTile"]

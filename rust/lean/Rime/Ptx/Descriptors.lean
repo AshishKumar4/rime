@@ -135,42 +135,42 @@ theorem swizzle_banks (mode : _root_.rime_cute.swizzle.SwizzleMode) (a b : Std.U
         ok (x, y)) ⦃ p => p.1.val / 4 % 32 = p.2.val / 4 % 32 → a = b ⦄ := by
   have x := swizzle_addresses mode a
   have y := swizzle_addresses mode b
-  cases hs : _root_.rime_cute.swizzle.SwizzleMode.swizzle mode with
-  | ok sw =>
-    simp only [hs, bind_ok] at x y ⊢
-    apply WP.spec_bind x
-    intro left hl
-    apply WP.spec_bind y
-    intro right hr
-    simp only [WP.spec_ok, hl.1, hr.1]
-    intro bank
-    have width : columnBits mode ≤ 3 := by cases mode <;> decide
-    have same (i : ℕ) (low : 2 ≤ i) (high : i < 7) :=
-      field_bit (lo := 2) (width := 5) (i := i) bank low high
-    have column (i : ℕ) (low : 4 ≤ i) (high : i < 4 + columnBits mode) :=
-      field_bit (lo := 4) (width := columnBits mode) (i := i) col low high
-    apply UScalar.eq_of_val_eq
-    apply Nat.eq_of_testBit_eq
-    intro i
-    by_cases small : i < 2
-    · apply field_bit (lo := 0) (width := 2) _ (by omega) small
-      simpa using byte
-    by_cases line : i < 7
-    · have h := same i (by omega) line
-      rw [physical_bit, physical_bit] at h
-      by_cases within : 4 ≤ i ∧ i < 4 + columnBits mode
-      · exact column i within.1 within.2
-      · simpa only [within, ↓reduceIte] using h
-    by_cases outer : 7 + columnBits mode ≤ i
-    · have h := congrArg (fun z : ℕ => z.testBit (i - (7 + columnBits mode))) tile
-      simpa only [Nat.testBit_div_two_pow, Nat.sub_add_cancel outer] using h
-    have lo : 4 ≤ i - 3 := by omega
-    have hi : i - 3 < 4 + columnBits mode := by omega
-    have h := same (i - 3) (by omega) (by omega)
-    rw [physical_bit, physical_bit, if_pos ⟨lo, hi⟩, if_pos ⟨lo, hi⟩, column _ lo hi,
-      Nat.sub_add_cancel (by omega : 3 ≤ i)] at h
-    cases e : b.val.testBit (i - 3) <;> simpa [e] using h
-  | _ => cases mode <;> simp [_root_.rime_cute.swizzle.SwizzleMode.swizzle] at hs
+  obtain ⟨sw, hs⟩ : ∃ sw, _root_.rime_cute.swizzle.SwizzleMode.swizzle mode = ok sw := by
+    cases mode <;> exact ⟨_, rfl⟩
+  simp only [hs, bind_ok] at x y ⊢
+  apply WP.spec_bind x
+  intro left hl
+  apply WP.spec_bind y
+  intro right hr
+  simp only [WP.spec_ok, hl.1, hr.1]
+  intro bank
+  have width : columnBits mode ≤ 3 := by cases mode <;> decide
+  have same (i : ℕ) (low : 2 ≤ i) (high : i < 7) :=
+    field_bit (lo := 2) (width := 5) (i := i) bank low high
+  have column (i : ℕ) (low : 4 ≤ i) (high : i < 4 + columnBits mode) :=
+    field_bit (lo := 4) (width := columnBits mode) (i := i) col low high
+  apply UScalar.eq_of_val_eq
+  apply Nat.eq_of_testBit_eq
+  intro i
+  by_cases small : i < 2
+  · apply field_bit (lo := 0) (width := 2) _ (by omega) small
+    simpa using byte
+  by_cases line : i < 7
+  · have h := same i (by omega) line
+    rw [physical_bit, physical_bit] at h
+    by_cases within : 4 ≤ i ∧ i < 4 + columnBits mode
+    · exact column i within.1 within.2
+    · simpa only [within, ↓reduceIte] using h
+  by_cases outer : 7 + columnBits mode ≤ i
+  · have h := congrArg (fun z : ℕ => z.testBit (i - (7 + columnBits mode))) tile
+    simpa only [Nat.testBit_div_two_pow, Nat.sub_add_cancel outer] using h
+  have lo : 4 ≤ i - 3 := by omega
+  have hi : i - 3 < 4 + columnBits mode := by omega
+  have h := same (i - 3) (by omega) (by omega)
+  rw [physical_bit, physical_bit, if_pos ⟨lo, hi⟩, if_pos ⟨lo, hi⟩, column _ lo hi,
+    Nat.sub_add_cancel (by omega : 3 ≤ i)] at h
+  cases e : b.val.testBit (i - 3) <;> simpa [e] using h
+
 
 /-- The fields a descriptor of these arguments holds: each offset in the 16-byte units it keeps, 14 bits of them. -/
 def descOf (start lbo sbo : Std.U32) (base : Std.U8) (swz : _root_.rime_cute.swizzle.SwizzleMode) : NV.Async.Wgmma.Desc :=
