@@ -84,6 +84,22 @@ macro_rules! for_each_canon_node_kind {
             Unspecified => (UNSPECIFIED, "UNSPECIFIED", 47),
             UnorderedSet => (UNORDERED_SET, "UNORDERED_SET", 48),
             UnorderedMap => (UNORDERED_MAP, "UNORDERED_MAP", 49),
+            EnumValue => (ENUM_VALUE, "ENUM_VALUE", 50),
+            Layout => (LAYOUT, "LAYOUT", 51),
+            Mesh => (MESH, "MESH", 52),
+            AbstractMesh => (ABSTRACT_MESH, "ABSTRACT_MESH", 53),
+            NamedSharding => (NAMED_SHARDING, "NAMED_SHARDING", 54),
+            PartitionSpec => (PARTITION_SPEC, "PARTITION_SPEC", 55),
+            ShapedArray => (SHAPED_ARRAY, "SHAPED_ARRAY", 56),
+            Jaxpr => (JAXPR, "JAXPR", 57),
+            JaxprVar => (JAXPR_VAR, "JAXPR_VAR", 58),
+            JaxprEqn => (JAXPR_EQN, "JAXPR_EQN", 59),
+            JaxprLiteral => (JAXPR_LITERAL, "JAXPR_LITERAL", 60),
+            Primitive => (PRIMITIVE, "PRIMITIVE", 61),
+            EqnContext => (EQN_CONTEXT, "EQN_CONTEXT", 62),
+            Effect => (EFFECT, "EFFECT", 63),
+            HiPrimitive => (HI_PRIMITIVE, "HI_PRIMITIVE", 64),
+            OpaqueRef => (OPAQUE_REF, "OPAQUE_REF", 65),
         }
     };
 }

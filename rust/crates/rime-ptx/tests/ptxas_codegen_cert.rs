@@ -84,34 +84,65 @@ struct Report {
     failures: Vec<String>,
 }
 
-/// Certify every kernel family against `ptxas` in parallel.
-#[test]
-fn ptxas_accepts_every_family() {
+/// Certify one kernel family against `ptxas`.
+fn accepted(certify: fn(&Path, Version) -> Report) {
     let Some(ptxas) = resolve_ptxas() else {
         return;
     };
     let version = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas").version;
     require_blackwell_targets_if_enforced(version);
-    let families: [fn(&Path, Version) -> Report; 10] = [
-        certify_reduction,
-        certify_gemm,
-        certify_specialized_gemm,
-        certify_attention,
-        certify_recurrence,
-        certify_rows,
-        certify_stage4_gemm,
-        certify_decode,
-        certify_recurrence_steps,
-        certify_loops,
-    ];
-    let reports: Vec<Report> = std::thread::scope(|scope| {
-        let ptxas = &ptxas;
-        let running = families.map(|certify| scope.spawn(move || certify(ptxas, version)));
-        running.into_iter().map(|family| family.join().expect("a family")).collect()
-    });
-    let failures: Vec<&str> =
-        reports.iter().flat_map(|report| report.failures.iter().map(String::as_str)).collect();
+    let failures = certify(&ptxas, version).failures;
     assert!(failures.is_empty(), "ptxas failures:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn ptxas_accepts_reduction() {
+    accepted(certify_reduction);
+}
+
+#[test]
+fn ptxas_accepts_gemm() {
+    accepted(certify_gemm);
+}
+
+#[test]
+fn ptxas_accepts_specialized_gemm() {
+    accepted(certify_specialized_gemm);
+}
+
+#[test]
+fn ptxas_accepts_attention() {
+    accepted(certify_attention);
+}
+
+#[test]
+fn ptxas_accepts_recurrence() {
+    accepted(certify_recurrence);
+}
+
+#[test]
+fn ptxas_accepts_rows() {
+    accepted(certify_rows);
+}
+
+#[test]
+fn ptxas_accepts_stage4_gemm() {
+    accepted(certify_stage4_gemm);
+}
+
+#[test]
+fn ptxas_accepts_decode() {
+    accepted(certify_decode);
+}
+
+#[test]
+fn ptxas_accepts_recurrence_steps() {
+    accepted(certify_recurrence_steps);
+}
+
+#[test]
+fn ptxas_accepts_loops() {
+    accepted(certify_loops);
 }
 
 fn check_clean_cubin(
@@ -3088,6 +3119,61 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+
+        for (label, scale_mode, epilogue, out_dt, gather_mode) in [
+            (
+                "gemm_s4_weight_only_nvfp4_plain",
+                GemmScaleMode::WeightOnlyNvFp4,
+                GemmEpilogue::Plain,
+                GemmOutputDType::F32,
+                GemmGatherMode::GatheredRows,
+            ),
+            (
+                "gemm_s4_weight_only_nvfp4_swiglu",
+                GemmScaleMode::WeightOnlyNvFp4,
+                GemmEpilogue::SwigluPacked,
+                GemmOutputDType::Bf16,
+                GemmGatherMode::None,
+            ),
+            (
+                "gemm_s4_weight_only_mxfp8_bias",
+                GemmScaleMode::WeightOnlyMxFp8,
+                GemmEpilogue::Bias,
+                GemmOutputDType::Bf16,
+                GemmGatherMode::GatheredRows,
+            ),
+        ] {
+            let wo = emit_grouped_gmm_ptx(GroupedGemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedGmm,
+                    scale_mode,
+                    epilogue,
+                    output_dtype: out_dt,
+                    gather_mode,
+                    m: 16,
+                    n: 128,
+                    k: 128,
+                    groups: 8,
+                    ..base_req
+                },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: matches!(epilogue, GemmEpilogue::SwigluPacked),
+            })
+            .unwrap();
+            check_clean_cubin(
+                label,
+                &wo,
+                sm,
+                &wo.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+        }
 
         let tgmm = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: sm,
         req: GemmPlanRequest {
