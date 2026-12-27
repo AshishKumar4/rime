@@ -52,7 +52,7 @@ use crate::codegen::recurrence::heads::{
 };
 use crate::codegen::recurrence::plan::{
     CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError,
-    RecurrencePlanRequest, carry_register_bytes, round_tmem_cols,
+    RecurrencePlanRequest, carry_register_bytes, gate_columns, round_tmem_cols,
 };
 use crate::codegen::recurrence::{
     DecayKind, PlannedRecurrenceKernel, finalize_planned_recurrence_kernel, gram, inverse, legalize_recurrence_request,
@@ -183,15 +183,6 @@ fn chunk_storage(key_dim: u32) -> Result<(SmemStorage, u32), RecurrencePlanError
     let mut storage = SmemStorage::new(TILE_ALIGNMENT)?;
     storage.tile(1, TILE_ALIGNMENT, 1)?;
     Ok((storage, dk))
-}
-
-/// Head-wide gates may need both exponents and raised gates for WY.
-fn gate_columns(decay: DecayKind, keys: u32, head_columns: u32) -> u32 {
-    match decay {
-        DecayKind::None => 0,
-        DecayKind::PerHead => head_columns,
-        DecayKind::PerKeyDim => keys,
-    }
 }
 
 /// The layout of a chunk's WY launch of `decay` over keys of `key_dim` and values of `value_dim`, with `reads` of
