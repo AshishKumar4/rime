@@ -195,13 +195,26 @@ fn prewarm_kernels(
                         bodies.push(inner);
                     }
                 }
-                _ => {
-                    for inner in node.op.bodies() {
+                Op::While { condition, body } => {
+                    for inner in [*condition, *body] {
                         if seen.insert(inner) {
                             bodies.push(inner);
                         }
                     }
                 }
+                Op::Case { bodies: arms } => {
+                    for &inner in arms {
+                        if seen.insert(inner) {
+                            bodies.push(inner);
+                        }
+                    }
+                }
+                Op::Manual { body, .. } => {
+                    if seen.insert(*body) {
+                        bodies.push(*body);
+                    }
+                }
+                _ => {}
             }
         }
     }

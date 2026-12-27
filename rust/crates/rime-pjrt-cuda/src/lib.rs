@@ -29,8 +29,8 @@ impl Plugin for CudaPlugin {
 
     fn topology(name: &str, options: &[(String, Value)]) -> Result<TopologyInfo, Error> {
         Ok(TopologyInfo {
-            name: "rime_cuda".into(),
-            version: concat!("rime ", env!("CARGO_PKG_VERSION"), " on CUDA").into(),
+            name: device::PLATFORM_NAME.into(),
+            version: device::PLATFORM_VERSION.into(),
             target: Target::cuda_offline(name, options)?,
         })
     }

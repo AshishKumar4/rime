@@ -36,7 +36,7 @@ const TOPOLOGY_DOMAIN: &str = "rime.pjrt.topology";
 const TOPOLOGY_FORMAT: u32 = 1;
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 15;
+const FORMAT: u32 = 16;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -80,11 +80,41 @@ pub(crate) fn write(
     Ok(out.bytes)
 }
 
+/// Whether an executable compiled for `made_for` can run on `target`.
+/// Codegen depends on architecture, SM count, opt-in SMEM, and L2 capacity; clock frequency is
+/// unused by planning/codegen, and any live driver PTX ISA at least as new as the ISA compiled
+/// against can load the emitted PTX.
+fn compatible_target(made_for: Option<&DeviceTarget>, target: Option<&DeviceTarget>) -> bool {
+    match (made_for, target) {
+        (None, None) => true,
+        (Some(made), Some(live)) => {
+            (
+                made.sm_major,
+                made.sm_minor,
+                made.arch_suffix,
+                made.sm_count,
+                made.smem_per_block_optin,
+                made.l2_bytes,
+            ) == (
+                live.sm_major,
+                live.sm_minor,
+                live.arch_suffix,
+                live.sm_count,
+                live.smem_per_block_optin,
+                live.l2_bytes,
+            ) && ((live.driver_ptx_major == 0 && live.driver_ptx_minor == 0)
+                || (live.driver_ptx_major, live.driver_ptx_minor)
+                    >= (made.driver_ptx_major, made.driver_ptx_minor))
+        }
+        _ => false,
+    }
+}
+
 /// What `bytes` that [`write`] made hold: the program and what it was made of, which a device of `target` runs. Bytes
 /// of another format, version, build or device are refused, saying which.
 pub(crate) fn read(bytes: &[u8], target: Option<&DeviceTarget>) -> Result<(Compiled, Made), Error> {
     let (compiled, made, made_for) = whole(bytes)?;
-    if made_for.as_ref() != target {
+    if !compatible_target(made_for.as_ref(), target) {
         return Err(Error::invalid(format!(
             "the executable was compiled for {made_for:?}, and this plugin's devices are {target:?}"
         )));
@@ -641,6 +671,7 @@ variants!(Op {
     39 => Recv { channel },
     40 => Barrier,
     41 => Grouped(kind),
+    42 => BitcastBytes,
 });
 variants!(Grouped { 0 => Forward, 1 => Input, 2 => Weight });
 fields!(Gather { from, starts });

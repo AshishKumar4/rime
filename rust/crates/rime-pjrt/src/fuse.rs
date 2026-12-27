@@ -1306,13 +1306,13 @@ impl Pass<'_, '_> {
     fn node(&mut self, node: &Node) {
         // A view whose element width or lane count differs from its source shares the
         // exact same byte buffer; bind it at its original address before index fusion.
-        if let (Op::Reshape | Op::Bitcast, [source], [result]) = (&node.op, &node.operands[..], &node.results[..])
-            && (self.shape(*source).element == Element::C128
+        if let (Op::Reshape | Op::Bitcast | Op::BitcastBytes, [source], [result]) =
+            (&node.op, &node.operands[..], &node.results[..])
+            && (matches!(node.op, Op::BitcastBytes)
+                || self.shape(*source).element == Element::C128
                 || self.shape(*result).element == Element::C128
                 || (matches!(node.op, Op::Reshape)
-                    && self.shape(*source).element != self.shape(*result).element)
-                || (matches!(node.op, Op::Bitcast)
-                    && self.shape(*source).element.width() != self.shape(*result).element.width()))
+                    && self.shape(*source).element != self.shape(*result).element))
         {
             self.fuser.views.same.insert(*result, *source);
             self.needed.insert(*source);

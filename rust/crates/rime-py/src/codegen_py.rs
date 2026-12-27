@@ -2968,30 +2968,8 @@ fn codegen_plan_attention_launch<'py>(
     let mma_dtype = match parse_mma_dtype(dtype) {
         Ok(dt) => dt,
         Err(_)
-            if matches!(
-                dtype,
-                "f64"
-                    | "float64"
-                    | "fp64"
-                    | "i8"
-                    | "int8"
-                    | "u8"
-                    | "uint8"
-                    | "i16"
-                    | "int16"
-                    | "u16"
-                    | "uint16"
-                    | "i32"
-                    | "int32"
-                    | "u32"
-                    | "uint32"
-                    | "i64"
-                    | "int64"
-                    | "u64"
-                    | "uint64"
-                    | "bool"
-                    | "pred"
-            ) =>
+            if rime_facts::op_work::DtypeInfo::from_name(dtype).is_some()
+                || parse_xla_dtype(dtype).is_ok() =>
         {
             return declined(format!("unsupported MMA dtype {dtype:?}"));
         }

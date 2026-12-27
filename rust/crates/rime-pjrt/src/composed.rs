@@ -10,7 +10,7 @@ mod orderly;
 mod qr;
 pub(crate) use eigh::Eigen;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rime_xla::loops::{BLOCK, sort_passes};
 use rime_xla::wire::DeviceTarget;
@@ -1910,11 +1910,22 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
         }
     });
     // A product that tensor cores compute reads its operands in the order their kernels do.
-    rewrite(program, &mut |maker, _, node| {
-        if !maker.in_kernel_order(&node) {
-            maker.nodes.push(node);
+    for body in 0..program.bodies.len() {
+        let sole_transpose = sole_transpose_consumers(&program.bodies[body]);
+        let nodes = std::mem::take(&mut program.bodies[body].nodes);
+        let mut maker = Maker {
+            values: &mut program.values,
+            bodies: &mut program.bodies,
+            nodes: Vec::with_capacity(nodes.len()),
+        };
+        for node in nodes {
+            if !maker.in_kernel_order(&node, &sole_transpose) {
+                maker.nodes.push(node);
+            }
         }
-    });
+        let written = maker.nodes;
+        program.bodies[body].nodes = written;
+    }
     if deterministic {
         let mut failed = None;
         rewrite(program, &mut |maker, _, node| {
@@ -1980,11 +1991,38 @@ fn rewrite(program: &mut Program, each: &mut dyn FnMut(&mut Maker<'_>, &Ends, No
     }
 }
 
+/// Values in `body` that do not escape as results or captures and have a single consumer that is
+/// an `Op::Transpose`, so swapping a dot's operands can cancel or compose with that transpose.
+fn sole_transpose_consumers(body: &Body) -> HashSet<Value> {
+    let mut uses: HashMap<Value, usize> = HashMap::new();
+    let mut transpose_user: HashSet<Value> = HashSet::new();
+    for &value in &body.results {
+        *uses.entry(value).or_insert(0) += 2;
+    }
+    for node in &body.nodes {
+        for &value in &node.captures {
+            *uses.entry(value).or_insert(0) += 2;
+        }
+        for &value in &node.operands {
+            *uses.entry(value).or_insert(0) += 1;
+        }
+        if matches!(node.op, Op::Transpose { .. })
+            && let [operand] = node.operands.as_slice()
+        {
+            transpose_user.insert(*operand);
+        }
+    }
+    transpose_user
+        .into_iter()
+        .filter(|value| uses.get(value) == Some(&1))
+        .collect()
+}
+
 impl Maker<'_> {
     /// Whether `node` is a product that tensor cores compute (`kernel::on_tensor_cores`) of operands whose dimensions are
     /// not in the order their kernels read them (`kernel::kernel_order`); then it is one of them transposed into it, each
     /// its batch, then its rows or columns, then what is summed over.
-    fn in_kernel_order(&mut self, node: &Node) -> bool {
+    fn in_kernel_order(&mut self, node: &Node, sole_transpose: &HashSet<Value>) -> bool {
         let (Op::Dot(dot), [a, b], [result]) = (&node.op, &node.operands[..], &node.results[..]) else {
             return false;
         };
@@ -1993,17 +2031,33 @@ impl Maker<'_> {
         if !on_tensor_cores(dot, &x, &y, &out) || kernel_order(dot, x.dims.len(), y.dims.len()).is_some() {
             return false;
         }
+        let (rows, columns) = dot.free(x.dims.len(), y.dims.len());
+        let (a_batch, b_batch): (Vec<usize>, Vec<usize>) = dot.batch.iter().copied().unzip();
+        let (over, by): (Vec<usize>, Vec<usize>) = dot.contract.iter().copied().unzip();
+        let a_order = [&a_batch[..], &rows, &over].concat();
+        let b_order = [&b_batch[..], &columns, &by].concat();
+        let operand_tx_bytes = (if matches!(Op::transpose(a_order.clone(), &x.dims), Op::Transpose { .. }) {
+            x.bytes()
+        } else {
+            0
+        }) + (if matches!(Op::transpose(b_order.clone(), &y.dims), Op::Transpose { .. }) {
+            y.bytes()
+        } else {
+            0
+        });
         // Exchanging `(a, b) -> (b, a)` computes the transposed product without transposing a
-        // matrix-first weight operand (for example `einsum("dv,bd->bv", w, x)`). Any following
-        // output transpose then cancels in `simplify`.
+        // matrix-first weight operand (for example `einsum("dv,bd->bv", w, x)`). Take the swap only
+        // when a sole consumer transpose cancels/absorbs the output transpose or when transposing
+        // the output moves no more bytes than transposing the operands.
         let swapped = Dot {
             batch: dot.batch.iter().map(|&(i, j)| (j, i)).collect(),
             contract: dot.contract.iter().map(|&(i, j)| (j, i)).collect(),
             tf32: dot.tf32,
             accumulator: dot.accumulator,
         };
-        if kernel_order(&swapped, y.dims.len(), x.dims.len()).is_some() {
-            let (rows, columns) = dot.free(x.dims.len(), y.dims.len());
+        if kernel_order(&swapped, y.dims.len(), x.dims.len()).is_some()
+            && (sole_transpose.contains(result) || out.bytes() <= operand_tx_bytes)
+        {
             let nb = dot.batch.len();
             let (nr, nc) = (rows.len(), columns.len());
             let mut swapped_dims = Vec::with_capacity(nb + nc + nr);
@@ -2023,11 +2077,8 @@ impl Maker<'_> {
             });
             return true;
         }
-        let (rows, columns) = dot.free(x.dims.len(), y.dims.len());
-        let (a_batch, b_batch): (Vec<usize>, Vec<usize>) = dot.batch.iter().copied().unzip();
-        let (over, by): (Vec<usize>, Vec<usize>) = dot.contract.iter().copied().unzip();
-        let a = self.transpose(*a, [&a_batch[..], &rows, &over].concat());
-        let b = self.transpose(*b, [&b_batch[..], &columns, &by].concat());
+        let a = self.transpose(*a, a_order);
+        let b = self.transpose(*b, b_order);
         let count = dot.batch.len();
         let contract = (0..over.len()).map(|nth| (count + rows.len() + nth, count + columns.len() + nth)).collect();
         let dot = Dot { batch: (0..count).map(|nth| (nth, nth)).collect(), contract, tf32: dot.tf32, accumulator: dot.accumulator };

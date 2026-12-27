@@ -173,6 +173,9 @@ pub enum Op {
     Convert,
     /// The same bits as another type of the same size.
     Bitcast,
+    /// Little-endian byte reinterpretation between whole-byte types of different sizes,
+    /// adding or dropping a trailing pack axis.
+    BitcastBytes,
     /// Operand dimension `i` becomes dimension `dims[i]` of the result.
     Broadcast { dims: Vec<usize> },
     Reshape,
@@ -1293,7 +1296,7 @@ impl Builder {
                     (from.dims == to.dims).then_some(Op::Bitcast)
                 } else if lo >= 8 && hi % lo == 0 {
                     // Several whole-byte elements along the last dimension share the bytes of one wider element.
-                    (parts.dims == [&one.dims[..], &[count]].concat()).then_some(Op::Bitcast)
+                    (parts.dims == [&one.dims[..], &[count]].concat()).then_some(Op::BitcastBytes)
                 } else {
                     (parts.dims == [&one.dims[..], &[count]].concat()).then(|| Op::Unknown(name.into()))
                 }

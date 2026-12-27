@@ -62,6 +62,28 @@ pub struct Target {
     pub kernels: Kernels,
 }
 
+/// Default CUDA driver PTX ISA ceiling shared by live CUDA devices and offline AOT compilation
+/// when no explicit `driver_ptx` topology option is supplied.
+pub const DEFAULT_DRIVER_PTX: (u16, u16) = (9, 0);
+
+/// Parses a `"major.minor"` PTX ISA version string (such as `"9.0"` or `"8.8"`).
+fn parse_ptx_version(text: &str) -> Result<(u16, u16), Error> {
+    let (maj, min) = text
+        .trim()
+        .split_once('.')
+        .ok_or_else(|| Error::invalid(format!("invalid driver_ptx {text:?}: expected \"major.minor\"")))?;
+    let major = maj
+        .parse::<u16>()
+        .map_err(|_| Error::invalid(format!("invalid driver_ptx major in {text:?}")))?;
+    let minor = min
+        .parse::<u16>()
+        .map_err(|_| Error::invalid(format!("invalid driver_ptx minor in {text:?}")))?;
+    if major == 0 {
+        return Err(Error::invalid(format!("invalid driver_ptx {text:?}: major must be > 0")));
+    }
+    Ok((major, minor))
+}
+
 impl Target {
     /// Builds an offline CUDA compiler target from a SKU, architecture, or mesh description
     /// (for example `"b300:8"`, `"h100:2x4"`, `"8xB200"`, `"sm_103a"`, or `"NVIDIA H100 80GB HBM3"`)
@@ -163,6 +185,7 @@ impl Target {
             .and_then(|v| u64::try_from(v).ok());
         let mut connect_peers = true;
         let mut slice_size: usize = 8;
+        let mut driver_ptx: Option<(u16, u16)> = None;
         for (name, value) in options {
             match (name.as_str(), value) {
                 ("num_devices" | "device_count", crate::Value::Integer(n)) => {
@@ -194,6 +217,9 @@ impl Target {
                         .filter(|&n| n > 0)
                         .ok_or_else(|| Error::invalid(format!("invalid l2_bytes: {n}")))?;
                 }
+                ("driver_ptx", crate::Value::Text(s)) => {
+                    driver_ptx = Some(parse_ptx_version(s)?);
+                }
                 ("peers", crate::Value::Bool(enabled)) => connect_peers = *enabled,
                 ("devices_per_slice" | "slice_size", crate::Value::Integer(n)) => {
                     slice_size = usize::try_from(*n)
@@ -213,10 +239,11 @@ impl Target {
         } else {
             ArchSuffix::Base
         };
-        let (ptx_major, ptx_minor) = sm
+        let min_ptx = sm
             .min_ptx_isa()
-            .map(|(maj, min)| ((maj as u16).max(9), if maj >= 9 { min as u16 } else { 0 }))
-            .unwrap_or((9, 0));
+            .map(|(maj, min)| (maj as u16, min as u16))
+            .unwrap_or(DEFAULT_DRIVER_PTX);
+        let (ptx_major, ptx_minor) = driver_ptx.unwrap_or_else(|| DEFAULT_DRIVER_PTX.max(min_ptx));
         let device = DeviceTarget {
             sm_major: major as u16,
             sm_minor: minor as u16,
@@ -1002,7 +1029,7 @@ impl Placer<'_> {
                 to.clone_from(&from);
                 Action::Barrier
             }
-            Doing::Node(Node { op: Op::Reshape | Op::Bitcast, .. }) => Action::Copy,
+            Doing::Node(Node { op: Op::Reshape | Op::Bitcast | Op::BitcastBytes, .. }) => Action::Copy,
             Doing::Node(node) => Action::Define(node),
             Doing::Kernel(kernel) => {
                 // Its scratch, which only its launches use, comes after its results.
