@@ -76,8 +76,8 @@ impl GatedReadSpec {
 /// Optional element-program hooks attached to `GatedReadSpec`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GatedReadHooks<'a> {
-    /// Forward-only 1-lane element program over `[R, ways * D]` transforming each loaded
-    /// `streams` element in registers before multiplying by `logistic(up)`.
+    /// 1-lane element program over `[R, ways * D]` transforming each loaded `streams` element in
+    /// registers (forward: before multiplying by `logistic(up)`; backward: before forming `d_up`).
     pub streams_prologue: Option<&'a Program>,
     /// Backward-only post-`d_streams` cotangent consumer hook (`hook=`, `hook_outs=`).
     pub cotangent: Option<(&'a Program, &'a [CollapsedHookOut])>,
@@ -98,9 +98,6 @@ pub(crate) fn validate_gated_read_spec(
         return Err(RowSpecError::InvalidChainConfig);
     }
     if let Some(prog) = hooks.streams_prologue {
-        if spec.backward {
-            return Err(RowSpecError::InvalidChainConfig);
-        }
         validate_row_program(prog, 1, facts)?;
         if prog.outputs().len() != 1
             || prog.outputs()[0].dtype.kind() != crate::codegen::hooks::Kind::F32
@@ -241,6 +238,22 @@ fn plan_gated_read_inner(
                 Extent { arg: 0, dim: 1, div: ways_u16 },
             )?;
         }
+        if let Some(prog) = hooks.streams_prologue {
+            let mut tables = RowAbiTables {
+                params: &mut params,
+                param_roles: &mut param_roles,
+                scalar_rules: &mut scalar_rules,
+                arg_specs: &mut arg_specs,
+                ret_specs: &mut ret_specs,
+            };
+            declare_sides(
+                &mut tables,
+                prog,
+                RowHookRole::Formed,
+                Extent::of(0, 0),
+                Extent::of(0, 1),
+            )?;
+        }
         params.push(PtxParam { name: "p_dup".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceRet(0));
         scalar_rules.push(ScalarParamRule::Any);
@@ -376,9 +389,6 @@ pub fn emit_gated_read_ptx_with_facts(
     body.push("ld.param.u64 %rd_st, [p_streams]; cvta.to.global.u64 %rd_st, %rd_st;".into());
     if !spec.backward {
         body.push("ld.param.u64 %rd_out, [p_out]; cvta.to.global.u64 %rd_out, %rd_out;".into());
-        if let Some(prog) = hooks.streams_prologue {
-            emit_load_side_ptrs(&mut body, prog.sides().len(), RowHookRole::Formed);
-        }
     } else {
         body.push("ld.param.u64 %rd_dr, [p_dread]; cvta.to.global.u64 %rd_dr, %rd_dr;".into());
         if spec.has_other {
@@ -391,6 +401,9 @@ pub fn emit_gated_read_ptx_with_facts(
         } else {
             body.push("ld.param.u64 %rd_dst, [p_dstreams]; cvta.to.global.u64 %rd_dst, %rd_dst;".into());
         }
+    }
+    if let Some(prog) = hooks.streams_prologue {
+        emit_load_side_ptrs(&mut body, prog.sides().len(), RowHookRole::Formed);
     }
     body.push("ld.param.u32 %r_rows, [p_rows]; ld.param.u32 %r_cols, [p_cols];".into());
     if hooks.streams_prologue.is_some() {
@@ -450,21 +463,11 @@ pub fn emit_gated_read_ptx_with_facts(
         body.push("cvt.u64.u32 %rd_in_run, %r_in_run;".into());
     }
 
-    let contiguous = run_cols == 0;
-    if !spec.backward {
-        body.push("mov.f32 %f_acc, 0f00000000; mov.u32 %r_s, 0;".into());
-        body.push(format!("L_fs: setp.ge.u32 %p_sd, %r_s, {ways}; @%p_sd bra L_fse;"));
-        emit_up_off(&mut body, "%r_s");
-        body.push("add.u64 %rd_ptr, %rd_up_row, %rd_uoff;".into());
-        emit_scalar_load_to_f32(&mut body, "%f_up", "%rd_ptr", spec.up_dtype);
-        emit_gate_act_f32(&mut body, "%f_up", "%f_g", None, GateActivation::Sigmoid, spec.accurate);
-        body.push("cvt.u64.u32 %rd_s64, %r_s; mul.lo.u64 %rd_tmp, %rd_s64, %rd_d_io;".into());
-        body.push("add.u64 %rd_ptr, %rd_st_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_cio;".into());
-        emit_scalar_load_to_f32(&mut body, "%f_st", "%rd_ptr", spec.io_dtype);
+    let emit_streams_prologue = |body: &mut Vec<String>| {
         if let Some(prog) = hooks.streams_prologue {
             body.push("mad.lo.u32 %r_cflat, %r_s, %r_cols, %r_col;".into());
             let outs = emit_program_at(
-                &mut body,
+                body,
                 prog,
                 RowHookRole::Formed,
                 &["%f_st"],
@@ -476,13 +479,27 @@ pub fn emit_gated_read_ptx_with_facts(
             );
             if let Some(res_reg) = outs.first() {
                 crate::codegen::hooks::emit::emit_round(
-                    &mut body,
+                    body,
                     prog.outputs()[0].dtype,
                     res_reg,
                     "%f_st",
                 );
             }
         }
+    };
+
+    let contiguous = run_cols == 0;
+    if !spec.backward {
+        body.push("mov.f32 %f_acc, 0f00000000; mov.u32 %r_s, 0;".into());
+        body.push(format!("L_fs: setp.ge.u32 %p_sd, %r_s, {ways}; @%p_sd bra L_fse;"));
+        emit_up_off(&mut body, "%r_s");
+        body.push("add.u64 %rd_ptr, %rd_up_row, %rd_uoff;".into());
+        emit_scalar_load_to_f32(&mut body, "%f_up", "%rd_ptr", spec.up_dtype);
+        emit_gate_act_f32(&mut body, "%f_up", "%f_g", None, GateActivation::Sigmoid, spec.accurate);
+        body.push("cvt.u64.u32 %rd_s64, %r_s; mul.lo.u64 %rd_tmp, %rd_s64, %rd_d_io;".into());
+        body.push("add.u64 %rd_ptr, %rd_st_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_cio;".into());
+        emit_scalar_load_to_f32(&mut body, "%f_st", "%rd_ptr", spec.io_dtype);
+        emit_streams_prologue(&mut body);
         if contiguous {
             // Dew `gated_read.py:156-162` + `activations.py:89-91`: round `logistic(up)` to
             // `up_dtype`, multiply in `out_dtype = result_type(up, streams)`, then sum in f32.
@@ -512,6 +529,7 @@ pub fn emit_gated_read_ptx_with_facts(
             emit_gate_act_f32(body, "%f_up", "%f_g", Some("%f_gp"), GateActivation::Sigmoid, spec.accurate);
             body.push("add.u64 %rd_ptr, %rd_st_row, %rd_tmp; add.u64 %rd_ptr, %rd_ptr, %rd_cio;".into());
             emit_scalar_load_to_f32(body, "%f_st", "%rd_ptr", spec.io_dtype);
+            emit_streams_prologue(body);
             if contiguous {
                 // Contiguous VJP (`gated_read.py:183` + `tangents.py:295-300`):
                 // `g_r = round_up(sig(up))`, `d_g = round_up(round_out(d_prod * stream))`,

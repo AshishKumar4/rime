@@ -4188,6 +4188,97 @@ mod tests {
                 fused_res.buffers[4], plain_res.buffers[2],
                 "gated_read streams_prologue must match materialized row_norm_fwd->gated_read bit-for-bit (run_cols={run_cols}, up={up_dt:?}, out={out_dt:?})"
             );
+            // Backward `gated_read` with `streams_prologue` + `has_other` must match materialized
+            // `row_norm_fwd -> gated_read(backward=true)` bit-for-bit for both `d_up` and `d_streams`.
+            let bwd_spec = GatedReadSpec { backward: true, has_other: true, ..gr_spec };
+            let plain_bwd = emit_gated_read_ptx_with_facts(bwd_spec, GatedReadHooks::default(), facts).unwrap();
+            let fused_bwd = emit_gated_read_ptx_with_facts(
+                bwd_spec,
+                GatedReadHooks { streams_prologue: Some(&gr_prog), cotangent: None },
+                facts,
+            )
+            .unwrap();
+            let dr_f32: Vec<f32> = (0..gr_rows * gr_cols)
+                .map(|i| ((i as f32) * 0.21 - 0.5).sin() * 0.75)
+                .collect();
+            let dr_bytes = if matches!(out_dt, ReductionIoDType::F32) {
+                f32_bytes(&dr_f32)
+            } else {
+                bf16_bytes(&dr_f32)
+            };
+            let oth_bytes = bf16_bytes(
+                &(0..gr_rows * gr_wcols)
+                    .map(|i| ((i as f32) * 0.13 + 0.2).cos() * 0.5)
+                    .collect::<Vec<_>>(),
+            );
+            let up_bwd_f32: Vec<f32> = (0..gr_rows * gr_wcols)
+                .map(|i| ((i as f32) * 0.17 - 0.3).sin() * 1.1)
+                .collect();
+            let up_bwd_bytes = if matches!(up_dt, ReductionIoDType::F32) {
+                f32_bytes(&up_bwd_f32)
+            } else {
+                bf16_bytes(&up_bwd_f32)
+            };
+            let plain_bwd_res = run_ptx_grid(
+                &plain_bwd.ptx_text,
+                [gr_rows as u32, 1],
+                plain_bwd.threads_per_block,
+                plain_bwd.smem_bytes,
+                &[
+                    ("p_up", ParamVal::Buf(0)),
+                    ("p_streams", ParamVal::Buf(1)),
+                    ("p_dread", ParamVal::Buf(2)),
+                    ("p_other", ParamVal::Buf(3)),
+                    ("p_dup", ParamVal::Buf(4)),
+                    ("p_dstreams", ParamVal::Buf(5)),
+                    ("p_rows", ParamVal::U32(gr_rows as u32)),
+                    ("p_cols", ParamVal::U32(gr_cols as u32)),
+                ],
+                vec![
+                    up_bwd_bytes.clone(),
+                    mat_y_bytes.clone(),
+                    dr_bytes.clone(),
+                    oth_bytes.clone(),
+                    vec![0xFFu8; up_bwd_bytes.len()],
+                    vec![0xFFu8; mat_y_bytes.len()],
+                ],
+            );
+            let fused_bwd_res = run_ptx_grid(
+                &fused_bwd.ptx_text,
+                [gr_rows as u32, 1],
+                fused_bwd.threads_per_block,
+                fused_bwd.smem_bytes,
+                &[
+                    ("p_up", ParamVal::Buf(0)),
+                    ("p_streams", ParamVal::Buf(1)),
+                    ("p_dread", ParamVal::Buf(2)),
+                    ("p_other", ParamVal::Buf(3)),
+                    ("p_hook_a0", ParamVal::Buf(4)),
+                    ("p_hook_a1", ParamVal::Buf(5)),
+                    ("p_dup", ParamVal::Buf(6)),
+                    ("p_dstreams", ParamVal::Buf(7)),
+                    ("p_rows", ParamVal::U32(gr_rows as u32)),
+                    ("p_cols", ParamVal::U32(gr_cols as u32)),
+                ],
+                vec![
+                    up_bwd_bytes,
+                    bf16_bytes(&gr_x),
+                    dr_bytes,
+                    oth_bytes,
+                    gr_inv_bytes.clone(),
+                    bf16_bytes(&gr_sc),
+                    vec![0xFFu8; gr_rows * gr_wcols * (up_dt.element_bytes() as usize)],
+                    vec![0xFFu8; mat_y_bytes.len()],
+                ],
+            );
+            assert_eq!(
+                fused_bwd_res.buffers[6], plain_bwd_res.buffers[4],
+                "gated_read bwd streams_prologue d_up must match bit-for-bit (run_cols={run_cols}, up={up_dt:?}, out={out_dt:?})"
+            );
+            assert_eq!(
+                fused_bwd_res.buffers[7], plain_bwd_res.buffers[5],
+                "gated_read bwd streams_prologue d_streams must match bit-for-bit (run_cols={run_cols}, up={up_dt:?}, out={out_dt:?})"
+            );
             if matches!(out_dt, ReductionIoDType::F32) {
                 let got_f32 = read_f32s(&fused_res.buffers[4]);
                 assert_eq!(

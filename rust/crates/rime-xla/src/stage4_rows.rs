@@ -1002,12 +1002,9 @@ impl Stage4RowsPlan {
             }
             Self::GatedRead {
                 spec,
-                streams_prologue,
                 cotangent,
+                ..
             } => {
-                if streams_prologue.is_some() && spec.backward {
-                    return Err("GatedRead streams_prologue is valid on forward only".into());
-                }
                 if cotangent.is_some() && !spec.backward {
                     return Err("GatedRead cotangent hook is valid on backward only".into());
                 }
@@ -2237,11 +2234,6 @@ impl Stage4RowsPlan {
                 let row_width_hint = cur.read_u32()?;
                 let backward = (flags & 1) != 0;
                 let streams_prologue = if (flags & (1 << 5)) != 0 {
-                    if backward {
-                        return Err(XlaError::Wire(
-                            "GatedRead streams_prologue flag set on backward plan".into(),
-                        ));
-                    }
                     Some(cur.read_wire()?)
                 } else {
                     None
@@ -3009,9 +3001,6 @@ fn build_rows_plan(
             };
             let streams_prologue = match attrs.take_str("streams_prologue")? {
                 None => None,
-                Some(_) if backward => {
-                    return Ok(Err("gated_read streams_prologue is valid on forward only".into()));
-                }
                 Some(text) => match Program::parse(text) {
                     Ok(p) => Some(p),
                     Err(err) => {
@@ -6656,5 +6645,88 @@ mod tests {
             plan_region(&bwd_dyn).unwrap(),
             PlanOutcome::Accepted(_)
         ));
+
+        // 6. Backward gated_read with both `streams_prologue` and `cotangent` hook (`hook` +
+        //    `hook_outs`) plus `has_other=true` plans, round-trips over the wire, and compiles.
+        let gr_pro = {
+            let mut b = Builder::new(1);
+            let x = b.lane(0).unwrap();
+            let s = b
+                .side(
+                    HookDtype::F32,
+                    Index { group: false, row: Axis::EACH, col: Axis::CONSTANT },
+                )
+                .unwrap();
+            let y = b.binary(Binary::Mul, x, s).unwrap();
+            b.output(y, HookDtype::Bf16).unwrap();
+            b.finish().unwrap().canonical()
+        };
+        let gr_cot = {
+            let mut b = Builder::new(4);
+            let mut sum = b.lane(0).unwrap();
+            for lane in 1..4 {
+                let l = b.lane(lane).unwrap();
+                sum = b.binary(Binary::Add, sum, l).unwrap();
+            }
+            let cside = b
+                .side(
+                    HookDtype::F32,
+                    Index { group: false, row: Axis::CONSTANT, col: Axis::EACH },
+                )
+                .unwrap();
+            let out = b.binary(Binary::Mul, sum, cside).unwrap();
+            b.output(out, HookDtype::Bf16).unwrap();
+            b.finish().unwrap().canonical()
+        };
+        let gr_bwd_ops = vec![
+            tensor(Dtype::Bf16, &[16, 256], false),
+            tensor(Dtype::Bf16, &[16, 256], false),
+            tensor(Dtype::Bf16, &[16, 64], false),
+            tensor(Dtype::Bf16, &[16, 256], false),
+            tensor(Dtype::F32, &[64], false),
+            tensor(Dtype::F32, &[16], false),
+        ];
+        let gr_bwd_res = vec![
+            tensor(Dtype::Bf16, &[16, 256], false),
+            tensor(Dtype::Bf16, &[16, 64], false),
+        ];
+        let gr_bwd_req = RegionPlanRequest {
+            composite_name: COMPOSITE_GATED_READ.into(),
+            composite_version: 1,
+            target,
+            operands: gr_bwd_ops.clone(),
+            results: gr_bwd_res.clone(),
+            attrs: vec![
+                ("ways".into(), AttrValue::I64(4)),
+                ("backward".into(), AttrValue::Bool(true)),
+                ("has_other".into(), AttrValue::Bool(true)),
+                ("streams_prologue".into(), AttrValue::Str(gr_pro)),
+                ("hook".into(), AttrValue::Str(gr_cot)),
+                ("hook_outs".into(), AttrValue::Str("row".into())),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(gr_bwd_plan) = plan_region(&gr_bwd_req).unwrap() else {
+            panic!("expected backward gated_read with streams_prologue + cotangent hook accepted");
+        };
+        let (gr_dec, gr_smem, gr_sms) = Stage4RowsPlan::decode(&gr_bwd_plan.backend_config).unwrap();
+        assert_eq!(gr_dec.encode(gr_smem, gr_sms).unwrap(), gr_bwd_plan.backend_config);
+        let gr_comp = compile_kernel(&CompileKernelRequest {
+            backend_config: gr_bwd_plan.backend_config,
+            target,
+            operands: gr_bwd_ops
+                .iter()
+                .map(|t| tensor(t.dtype, &t.dims, true))
+                .collect(),
+            results: gr_bwd_res
+                .iter()
+                .map(|t| tensor(t.dtype, &t.dims, true))
+                .collect(),
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .expect("backward gated_read with streams_prologue + cotangent hook must compile");
+        assert_eq!(gr_comp.launches.len(), 1);
     }
 }

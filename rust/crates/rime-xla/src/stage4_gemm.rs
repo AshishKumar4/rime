@@ -362,16 +362,15 @@ impl Stage4GemmPlan {
         let gemv_read = matches!(self.req.kind, GemmKernelKind::SplitKGemv)
             && self.hooks.epilogue.is_none()
             && self.hooks.a.is_none();
-        let tgmm_epilogue = matches!(self.req.kind, GemmKernelKind::GroupedTgmm)
-            && self.hooks.a.is_none()
-            && self.hooks.b.is_none();
         if !self.hooks.is_empty()
             && !gemv_read
-            && !tgmm_epilogue
-            && !matches!(self.req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
+            && !matches!(
+                self.req.kind,
+                GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
+            )
         {
             return Err(
-                "a GEMM hook program runs in rime.gemm and rime.grouped_gmm, an epilogue's in rime.grouped_tgmm, W's \
+                "a GEMM hook program runs in rime.gemm, rime.grouped_gmm, and rime.grouped_tgmm, and W's \
                  alone in rime.splitk_gemv"
                     .into(),
             );
@@ -1104,22 +1103,10 @@ fn build_gemm_plan(
             let mut programs = [None, None, None];
             for (program, name) in programs.iter_mut().zip(["hook", "prologue_a", "prologue_b"]) {
                 *program = match attrs.take_str(name)? {
-                    // A kernel gradient's epilogue program, at each element of its `[G, N, K]` output.
-                    Some(text)
-                        if matches!(kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
-                            || (name == "hook" && matches!(kind, GemmKernelKind::GroupedTgmm)) =>
-                    {
-                        match Program::parse(text) {
-                            Ok(parsed) => Some(parsed),
-                            Err(error) => return Ok(Err(format!("unreadable GEMM {name} program: {error}"))),
-                        }
-                    }
-                    Some(_) => {
-                        return Ok(Err(format!(
-                            "a GEMM {name} program runs in rime.gemm and rime.grouped_gmm (an epilogue's in rime.grouped_tgmm \
-                             too)"
-                        )));
-                    }
+                    Some(text) => match Program::parse(text) {
+                        Ok(parsed) => Some(parsed),
+                        Err(error) => return Ok(Err(format!("unreadable GEMM {name} program: {error}"))),
+                    },
                     None => None,
                 };
             }
@@ -1177,6 +1164,9 @@ fn build_gemm_plan(
             // A's rows are the product's own, never packed; a packing names how a read operand lies.
             if packings[0].is_some() {
                 return Ok(Err("a GEMM's A is read as its own elements, never packed".into()));
+            }
+            if packings[1].is_some() && matches!(kind, GemmKernelKind::GroupedTgmm) {
+                return Ok(Err("a grouped_tgmm operand is read as its own elements, never packed".into()));
             }
             for (at, ((read, program), packing)) in reads.iter_mut().zip([prologue_a, prologue_b]).zip(packings).enumerate() {
                 let Some(program) = program else {
@@ -4085,5 +4075,97 @@ mod tests {
             .expect("hooked TGMM split pair must compile");
             assert_eq!(comp.launches.len(), 2, "must emit sums + finish launches");
         }
+
+        // 3. `prologue_a` (with split-K epilogue pair) and `prologue_b` on `rime.grouped_tgmm`
+        //    plan, wire round-trip, and compile cleanly; `prologue_b_packing` declines.
+        let pro_prog = {
+            let mut pb = rime_ptx::codegen::hooks::Builder::new(1);
+            let x = pb.lane(0).unwrap();
+            let s = pb
+                .side(
+                    HookDtype::F32,
+                    rime_ptx::codegen::hooks::Index {
+                        group: false,
+                        row: rime_ptx::codegen::hooks::Axis::EACH,
+                        col: rime_ptx::codegen::hooks::Axis::CONSTANT,
+                    },
+                )
+                .unwrap();
+            let y = pb.binary(rime_ptx::codegen::hooks::Binary::Mul, x, s).unwrap();
+            pb.output(y, HookDtype::Bf16).unwrap();
+            pb.finish().unwrap().canonical()
+        };
+        let pro_a_ops = vec![
+            tensor(Dtype::Bf16, &[4096, 256], false),
+            tensor(Dtype::Bf16, &[4096, 256], false),
+            tensor(Dtype::S32, &[5], false),
+            tensor(Dtype::F32, &[4096], false),
+        ];
+        let pro_a_req = RegionPlanRequest {
+            composite_name: COMPOSITE_GROUPED_TGMM.to_string(),
+            composite_version: 1,
+            target: b300,
+            operands: pro_a_ops.clone(),
+            results: vec![tensor(Dtype::Bf16, &[4, 256, 256], false)],
+            attrs: vec![
+                ("hook".into(), AttrValue::Str(hook_text.clone())),
+                ("prologue_a".into(), AttrValue::Str(pro_prog.clone())),
+                ("requested_splits".into(), AttrValue::I64(4)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(pro_a_plan) = plan_region(&pro_a_req).unwrap() else {
+            panic!("expected grouped_tgmm with prologue_a + split-K epilogue hook accepted");
+        };
+        let pro_a_dec = Stage4GemmPlan::decode(&pro_a_plan.backend_config).unwrap();
+        assert_eq!(pro_a_dec.encode().unwrap(), pro_a_plan.backend_config);
+        let pro_a_comp = compile_kernel(&CompileKernelRequest {
+            backend_config: pro_a_plan.backend_config,
+            target: b300,
+            operands: pro_a_ops
+                .iter()
+                .map(|t| tensor(t.dtype, &t.dims, true))
+                .collect(),
+            results: vec![tensor(Dtype::Bf16, &[4, 256, 256], true)],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .expect("grouped_tgmm with prologue_a + split-K hook must compile");
+        assert_eq!(pro_a_comp.launches.len(), 2);
+
+        let pro_b_req = RegionPlanRequest {
+            composite_name: COMPOSITE_GROUPED_TGMM.to_string(),
+            composite_version: 1,
+            target: b300,
+            operands: pro_a_ops.clone(),
+            results: vec![tensor(Dtype::F32, &[4, 256, 256], false)],
+            attrs: vec![
+                ("output_dtype".into(), AttrValue::Str("f32".into())),
+                ("prologue_b".into(), AttrValue::Str(pro_prog.clone())),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(pro_b_plan) = plan_region(&pro_b_req).unwrap() else {
+            panic!("expected grouped_tgmm with prologue_b accepted");
+        };
+        let pro_b_comp = compile_kernel(&CompileKernelRequest {
+            backend_config: pro_b_plan.backend_config,
+            target: b300,
+            operands: pro_a_ops
+                .iter()
+                .map(|t| tensor(t.dtype, &t.dims, true))
+                .collect(),
+            results: vec![tensor(Dtype::F32, &[4, 256, 256], true)],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .expect("grouped_tgmm with prologue_b must compile");
+        assert_eq!(pro_b_comp.launches.len(), 1);
+
+        let mut bad_pack = pro_b_req;
+        bad_pack.attrs.push(("prologue_b_packing".into(), AttrValue::Str("int4:1".into())));
+        assert!(matches!(plan_region(&bad_pack).unwrap(), PlanOutcome::Declined(_)));
     }
 }
