@@ -3714,35 +3714,41 @@ fn cross_width_bitcast_convert_runs_on_gpu_and_shards_leading_axes() {
 /// offline CUDA topology creation and parallel compilation).
 #[test]
 fn widened_bf16_dot_highest_lowers_to_tensor_core_gemm_on_offline_cuda_target() {
-    let mlir = r#"
-"builtin.module"() <{sym_name = "jit_vocab_head"}> ({
-  "func.func"() <{function_type = (tensor<64x128xbf16>, tensor<128x128xbf16>, tensor<128x128xbf16>) -> (tensor<64x128xf32>, tensor<64x128xf32>), sym_name = "main", sym_visibility = "public"}> ({
-  ^bb0(%x: tensor<64x128xbf16>, %w: tensor<128x128xbf16>, %w2: tensor<128x128xbf16>):
-    %xf = "stablehlo.convert"(%x) : (tensor<64x128xbf16>) -> tensor<64x128xf32>
-    %wf = "stablehlo.convert"(%w) : (tensor<128x128xbf16>) -> tensor<128x128xf32>
-    %wt = "stablehlo.transpose"(%wf) <{permutation = array<i64: 1, 0>}> : (tensor<128x128xf32>) -> tensor<128x128xf32>
-    %y1 = "stablehlo.dot_general"(%xf, %wt) <{dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>, precision_config = [#stablehlo<precision HIGHEST>, #stablehlo<precision HIGHEST>]}> : (tensor<64x128xf32>, tensor<128x128xf32>) -> tensor<64x128xf32>
-    %w2f = "stablehlo.convert"(%w2) : (tensor<128x128xbf16>) -> tensor<128x128xf32>
-    %y2 = "stablehlo.dot_general"(%xf, %w2f) <{dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>, precision_config = [#stablehlo<precision HIGHEST>, #stablehlo<precision HIGHEST>]}> : (tensor<64x128xf32>, tensor<128x128xf32>) -> tensor<64x128xf32>
-    "func.return"(%y1, %y2) : (tensor<64x128xf32>, tensor<64x128xf32>) -> ()
-  }) : () -> ()
-}) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()
-"#;
+    let make_mlir = |m: usize, k: usize, n: usize| {
+        format!(
+            r#"
+"builtin.module"() <{{sym_name = "jit_vocab_head"}}> ({{
+  "func.func"() <{{function_type = (tensor<{m}x{k}xbf16>, tensor<{n}x{k}xbf16>, tensor<{k}x{n}xbf16>) -> (tensor<{m}x{n}xf32>, tensor<{m}x{n}xf32>), sym_name = "main", sym_visibility = "public"}}> ({{
+  ^bb0(%x: tensor<{m}x{k}xbf16>, %w: tensor<{n}x{k}xbf16>, %w2: tensor<{k}x{n}xbf16>):
+    %xf = "stablehlo.convert"(%x) : (tensor<{m}x{k}xbf16>) -> tensor<{m}x{k}xf32>
+    %wf = "stablehlo.convert"(%w) : (tensor<{n}x{k}xbf16>) -> tensor<{n}x{k}xf32>
+    %wt = "stablehlo.transpose"(%wf) <{{permutation = array<i64: 1, 0>}}> : (tensor<{n}x{k}xf32>) -> tensor<{k}x{n}xf32>
+    %y1 = "stablehlo.dot_general"(%xf, %wt) <{{dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>, precision_config = [#stablehlo<precision HIGHEST>, #stablehlo<precision HIGHEST>]}}> : (tensor<{m}x{k}xf32>, tensor<{k}x{n}xf32>) -> tensor<{m}x{n}xf32>
+    %w2f = "stablehlo.convert"(%w2) : (tensor<{k}x{n}xbf16>) -> tensor<{k}x{n}xf32>
+    %y2 = "stablehlo.dot_general"(%xf, %w2f) <{{dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>, precision_config = [#stablehlo<precision HIGHEST>, #stablehlo<precision HIGHEST>]}}> : (tensor<{m}x{k}xf32>, tensor<{k}x{n}xf32>) -> tensor<{m}x{n}xf32>
+    "func.return"(%y1, %y2) : (tensor<{m}x{n}xf32>, tensor<{m}x{n}xf32>) -> ()
+  }}) : () -> ()
+}}) {{mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()
+"#
+        )
+    };
     let b300_8 = Target::cuda_offline("b300:8", &[]).expect("b300:8 offline target");
     assert_eq!(b300_8.devices.len(), 8);
     assert_eq!(b300_8.device.unwrap().sm_major, 10);
     assert_eq!(b300_8.device.unwrap().sm_minor, 3);
     let h100 = Target::cuda_offline("h100:1", &[]).expect("h100:1 offline target");
     assert_eq!(h100.device.unwrap().sm_major, 9);
-
-    let program = Program::read(mlir.as_bytes()).expect("widened dot must parse");
-    let compiled = compile(program.clone(), &Options::default(), &h100).expect("offline H100 compile");
-    let gemms = compiled
+    // Use a full-sized vocab-head-like projection on 132-SM H100 (above `folded()`'s L2 threshold)
+    // to prove widened HIGHEST bf16 dots route to `rime.gemm` rather than scalar `loops`.
+    let wide_mlir = make_mlir(256, 4096, 2048);
+    let wide_program = Program::read(wide_mlir.as_bytes()).expect("wide widened dot must parse");
+    let wide_compiled = compile(wide_program, &Options::default(), &h100).expect("offline H100 compile");
+    let gemms = wide_compiled
         .steps
         .iter()
         .filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.gemm"))
         .count();
-    let loops = compiled
+    let loops = wide_compiled
         .steps
         .iter()
         .filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"))
@@ -3750,9 +3756,22 @@ fn widened_bf16_dot_highest_lowers_to_tensor_core_gemm_on_offline_cuda_target() 
     assert_eq!(gemms, 2, "both widened bf16 dots must lower to rime.gemm");
     assert_eq!(loops, 0, "widened bf16 dots must not fall back to scalar loops");
 
-    // Verify numerical parity against host FP32 reference and offline Executable serialization.
+    // Verify numerical parity against host FP32 reference on 1-SM H100 (so 64x128x128 also hits
+    // `rime.gemm` and executes fast under `ptx_eval`) plus offline Executable serialization.
+    let h100_1sm = Target::cuda_offline("h100:1", &[("sm_count".into(), crate::Value::Integer(1))])
+        .expect("1-SM h100 target");
+    let small_mlir = make_mlir(64, 128, 128);
+    let program = Program::read(small_mlir.as_bytes()).expect("widened dot must parse");
     let mut random = Maker::new(20736).random;
-    let (_, found, want) = both_on(&program, &mut random, h100.device.unwrap());
+    let (small_compiled, found, want) = both_on(&program, &mut random, h100_1sm.device.unwrap());
+    assert_eq!(
+        small_compiled
+            .steps
+            .iter()
+            .filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.gemm"))
+            .count(),
+        2
+    );
     for out_idx in 0..2 {
         let got: Vec<f32> = found[0][out_idx].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
         let exp: Vec<f32> = want[0][out_idx].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
@@ -3760,7 +3779,7 @@ fn widened_bf16_dot_highest_lowers_to_tensor_core_gemm_on_offline_cuda_target() 
             assert!((g - e).abs() <= 1e-2 * e.abs().max(1.0), "out[{out_idx}][{i}]: got {g} want {e}");
         }
     }
-    let offline = crate::client::Executable::compile_offline(&h100, mlir.as_bytes(), &[]).expect("offline executable");
+    let offline = crate::client::Executable::compile_offline(&h100, wide_mlir.as_bytes(), &[]).expect("offline executable");
     assert!(offline.code_bytes() > 0);
     let serialized = offline.serialize().expect("offline executable serializes");
     assert!(!serialized.is_empty());
@@ -3771,19 +3790,23 @@ fn widened_bf16_dot_highest_lowers_to_tensor_core_gemm_on_offline_cuda_target() 
 /// compiling to a single `rime.gemm` with zero transpose launches or extra workspace.
 #[test]
 fn matrix_first_dot_with_output_transpose_avoids_weight_transpose_and_workspace() {
-    let mlir = r#"
-"builtin.module"() <{sym_name = "jit_matrix_first"}> ({
-  "func.func"() <{function_type = (tensor<128x256xbf16>, tensor<64x128xbf16>) -> tensor<64x256xf32>, sym_name = "main", sym_visibility = "public"}> ({
-  ^bb0(%w: tensor<128x256xbf16>, %x: tensor<64x128xbf16>):
-    %raw = "stablehlo.dot_general"(%w, %x) <{dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [0], rhs_contracting_dimensions = [1]>, precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]}> : (tensor<128x256xbf16>, tensor<64x128xbf16>) -> tensor<256x64xf32>
-    %out = "stablehlo.transpose"(%raw) <{permutation = array<i64: 1, 0>}> : (tensor<256x64xf32>) -> tensor<64x256xf32>
-    "func.return"(%out) : (tensor<64x256xf32>) -> ()
-  }) : () -> ()
-}) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()
-"#;
+    let make_mlir = |m: usize, k: usize, n: usize| {
+        format!(
+            r#"
+"builtin.module"() <{{sym_name = "jit_matrix_first"}}> ({{
+  "func.func"() <{{function_type = (tensor<{k}x{n}xbf16>, tensor<{m}x{k}xbf16>) -> tensor<{m}x{n}xf32>, sym_name = "main", sym_visibility = "public"}}> ({{
+  ^bb0(%w: tensor<{k}x{n}xbf16>, %x: tensor<{m}x{k}xbf16>):
+    %raw = "stablehlo.dot_general"(%w, %x) <{{dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [0], rhs_contracting_dimensions = [1]>, precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]}}> : (tensor<{k}x{n}xbf16>, tensor<{m}x{k}xbf16>) -> tensor<{n}x{m}xf32>
+    %out = "stablehlo.transpose"(%raw) <{{permutation = array<i64: 1, 0>}}> : (tensor<{n}x{m}xf32>) -> tensor<{m}x{n}xf32>
+    "func.return"(%out) : (tensor<{m}x{n}xf32>) -> ()
+  }}) : () -> ()
+}}) {{mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32}} : () -> ()
+"#
+        )
+    };
     let h100 = Target::cuda_offline("h100:1", &[]).expect("h100:1");
-    let program = Program::read(mlir.as_bytes()).expect("matrix-first dot parses");
-    let compiled = compile(program.clone(), &Options::default(), &h100).expect("H100 compile");
+    let wide_program = Program::read(make_mlir(256, 4096, 4096).as_bytes()).expect("matrix-first dot parses");
+    let compiled = compile(wide_program, &Options::default(), &h100).expect("H100 compile");
     let gemms = compiled
         .steps
         .iter()
@@ -3798,8 +3821,11 @@ fn matrix_first_dot_with_output_transpose_avoids_weight_transpose_and_workspace(
     assert_eq!(loops, 0, "matrix-first einsum must not emit weight or output transpose loops");
     assert_eq!(compiled.workspace, 0, "no weight-transpose workspace should be allocated");
 
+    let h100_1sm = Target::cuda_offline("h100:1", &[("sm_count".into(), crate::Value::Integer(1))])
+        .expect("1-SM h100 target");
+    let small_program = Program::read(make_mlir(64, 128, 256).as_bytes()).expect("small matrix-first dot parses");
     let mut random = Maker::new(20749).random;
-    let (_, found, want) = both_on(&program, &mut random, h100.device.unwrap());
+    let (_, found, want) = both_on(&small_program, &mut random, h100_1sm.device.unwrap());
     let got: Vec<f32> = found[0][0].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     let exp: Vec<f32> = want[0][0].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     for (i, (g, e)) in got.into_iter().zip(exp).enumerate() {

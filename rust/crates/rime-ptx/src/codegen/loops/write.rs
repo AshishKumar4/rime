@@ -113,11 +113,7 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism) -> Shares {
         });
         let (largest, stream) = candidates.map_or((largest, None), |(bytes, grid)| (bytes, Some(grid)));
         let width = stream.map_or(width, |grid| grid.lanes);
-        if stream.is_none()
-            && (width == 1
-                || (part.fold.is_some()
-                    && outer.saturating_mul(Shares::vectors(extent, width)) < device.resident))
-        {
+        if stream.is_none() && (width == 1 || outer.saturating_mul(Shares::vectors(extent, width)) < device.resident) {
             return None;
         }
         let whole = part.stores.iter().all(|store| {
