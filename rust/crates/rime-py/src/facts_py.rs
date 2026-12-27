@@ -3814,25 +3814,37 @@ fn facts_launch_seconds(
 }
 
 #[pyfunction]
+#[pyo3(signature = (w, target, *, calibrated = true))]
 fn facts_fused_pieces<'py>(
     py: Python<'py>,
     w: &PyWork,
     target: &Bound<'_, PyAny>,
+    calibrated: bool,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let handle = extract_target(target)?;
     let sched = FusedSchedule {
         facts: &handle.priced,
     };
-    PyTuple::new(py, sched.pieces(&w.inner))
+    let pieces = if calibrated {
+        sched.pieces(&w.inner)
+    } else {
+        sched.analytic_pieces(&w.inner)
+    };
+    PyTuple::new(py, pieces)
 }
 
 #[pyfunction]
-fn facts_fused_spanned(w: &PyWork, target: &Bound<'_, PyAny>) -> PyResult<f64> {
+#[pyo3(signature = (w, target, *, calibrated = true))]
+fn facts_fused_spanned(w: &PyWork, target: &Bound<'_, PyAny>, calibrated: bool) -> PyResult<f64> {
     let handle = extract_target(target)?;
     let sched = FusedSchedule {
         facts: &handle.priced,
     };
-    Ok(sched.spanned(&w.inner))
+    Ok(if calibrated {
+        sched.spanned(&w.inner)
+    } else {
+        sched.analytic_spanned(&w.inner)
+    })
 }
 
 #[pyfunction]

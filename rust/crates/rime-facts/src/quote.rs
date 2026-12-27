@@ -130,11 +130,7 @@ pub fn sku_of_spec(spec: &TargetSpec) -> Option<String> {
 /// exact `(sku, "fused")` pair cell, or `1.0` when that cell is absent (never backing off to
 /// native SKU or global bias cells).
 pub fn fused_scale_for_calibrator(calibrator: &ResidualCalibrator, sku: &str) -> f64 {
-    calibrator
-        .pair_cells()
-        .iter()
-        .find(|((s, f), _)| s.as_str() == sku && f.as_str() == crate::bounds::FUSED_FAMILY)
-        .map_or(1.0, |(_, cell)| cell.bias.exp())
+    calibrator.fused_cell(sku).map_or(1.0, |cell| cell.bias.exp())
 }
 
 /// Multiplicative factor (`exp(bias)`) for XLA-fused work on `spec`'s SKU from the shipped

@@ -822,6 +822,12 @@ pub(crate) fn sample_variance(values: impl Iterator<Item = f64>) -> f64 {
 /// native hierarchical backoff variances.
 pub const FUSED_FAMILY: &str = "fused";
 
+/// Whether `family` belongs to the native kernel-family hierarchy (not XLA-fused work).
+#[inline]
+pub fn is_native_family(family: &str) -> bool {
+    family != FUSED_FAMILY
+}
+
 fn compute_backoff_variances(
     global_bias: f64,
     sku_cells: &BTreeMap<String, ResidualCell>,
@@ -832,12 +838,12 @@ fn compute_backoff_variances(
     let tau_fam_sq = sample_variance(
         family_cells
             .iter()
-            .filter(|(f, _)| f.as_str() != FUSED_FAMILY)
+            .filter(|(f, _)| is_native_family(f))
             .map(|(_, c)| c.bias),
     );
     let native_pairs = pair_cells
         .iter()
-        .filter(|((_, f), _)| f.as_str() != FUSED_FAMILY);
+        .filter(|((_, f), _)| is_native_family(f));
     let tau_pair_sq = sample_variance(native_pairs.clone().map(|(_, c)| c.bias));
     let tau_pair_resid_sq = sample_variance(native_pairs.clone().filter_map(|((s, f), cell)| {
         let sc = sku_cells.get(s)?;
@@ -1033,6 +1039,13 @@ impl ResidualCalibrator {
     #[inline]
     pub fn pair_cells(&self) -> &BTreeMap<(String, String), ResidualCell> {
         &self.pair_cells
+    }
+
+    /// Exact `(sku, "fused")` pair cell if calibrated for `sku` (`None` when absent; never falls
+    /// back to native SKU or global bias cells).
+    #[inline]
+    pub fn fused_cell(&self, sku: &str) -> Option<&ResidualCell> {
+        self.pair_cells.get(&(sku.to_owned(), FUSED_FAMILY.to_owned()))
     }
 
     /// Immutable view of the validated, split-normalized Layer 2 GBDT ensemble.
@@ -1249,7 +1262,7 @@ impl ResidualCalibrator {
             obs.validate(idx)?;
             let r = (obs.observed_seconds / obs.physics_seconds).ln();
             obs_r.push(r);
-            if obs.family == FUSED_FAMILY {
+            if !is_native_family(&obs.family) {
                 fused_min_r = fused_min_r.min(r);
                 fused_max_r = fused_max_r.max(r);
                 fused_all.push(r);
@@ -1347,7 +1360,7 @@ impl ResidualCalibrator {
             let mut group_map: BTreeMap<(String, String, String), usize> = BTreeMap::new();
             let mut has_any_group = false;
             for (obs, &r) in observations.iter().zip(obs_r.iter()) {
-                if obs.family != FUSED_FAMILY
+                if is_native_family(&obs.family)
                     && obs.base_is_rime
                     && let Some(ref feats) = obs.features
                 {

@@ -2004,14 +2004,25 @@ pub struct FusedSchedule<'a> {
 }
 
 impl FusedSchedule<'_> {
-    pub fn pieces(&self, done: &Work) -> Vec<f64> {
+    /// Unscaled analytic pieces (never multiplied by `fused_scale`), used as the invariant
+    /// physics baseline when recording timing observations for future calibrator refits.
+    pub fn analytic_pieces(&self, done: &Work) -> Vec<f64> {
         let fixed = self.facts.spec().fixed_seconds().unwrap_or(0.0);
+        vec![units(done, self.facts.rates(true)).0.sum() + done.kernels * fixed]
+    }
+
+    /// Unscaled analytic span seconds (never multiplied by `fused_scale`).
+    pub fn analytic_spanned(&self, done: &Work) -> f64 {
+        spanned(done, step_latency(self.facts.spec(), true)).0
+    }
+
+    pub fn pieces(&self, done: &Work) -> Vec<f64> {
         let scale = self.facts.fused_scale();
-        vec![(units(done, self.facts.rates(true)).0.sum() + done.kernels * fixed) * scale]
+        self.analytic_pieces(done).into_iter().map(|v| v * scale).collect()
     }
 
     pub fn spanned(&self, done: &Work) -> f64 {
-        spanned(done, step_latency(self.facts.spec(), true)).0 * self.facts.fused_scale()
+        self.analytic_spanned(done) * self.facts.fused_scale()
     }
 
     pub fn price(&self, done: &Work) -> f64 {
@@ -2654,5 +2665,8 @@ mod tests {
         assert!((scaled_sched.pieces(&w)[0] - base_sched.pieces(&w)[0] * h100_scale).abs() < 1e-15);
         assert!((scaled_sched.spanned(&w) - base_sched.spanned(&w) * h100_scale).abs() < 1e-15);
         assert!((scaled_sched.price(&w) - base_sched.price(&w) * h100_scale).abs() < 1e-15);
+        // `analytic_pieces` / `analytic_spanned` stay unscaled regardless of `fused_scale`.
+        assert_eq!(scaled_sched.analytic_pieces(&w), base_sched.pieces(&w));
+        assert_eq!(scaled_sched.analytic_spanned(&w), base_sched.spanned(&w));
     }
 }
