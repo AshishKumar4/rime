@@ -12,6 +12,8 @@
 //! launch of their own sums over the group's parts in order (`WalkStage::Reduce`): no atomics, the same bits every
 //! run.
 
+use rime_cute::SmemStorage;
+
 use super::*;
 use crate::codegen::recurrence::lanes::emit_lane_sum;
 
@@ -79,13 +81,14 @@ pub(super) fn partial_rows(layout: &WalkLayout) -> u32 {
     layout.turn.div_ceil(layout.threads * layout.vec)
 }
 
-/// The shared memory a grouped backward's walk takes: a turn's staged shares, `[turn, threads]`, and its sums after
-/// them, `[turn, groups]`, fp32.
-pub(super) fn smem_bytes(layout: &WalkLayout, stage: WalkStage) -> u32 {
-    match stage {
-        WalkStage::Walk if layout.groups > 0 => layout.turn * (layout.threads + layout.groups) * 4,
-        _ => 0,
-    }
+/// The shared memory a grouped backward's walk takes (`WalkSmem`): a turn's staged shares, `[turn, threads]`, and its
+/// sums from `reduced_off`, `[turn, groups]`, fp32.
+pub(super) fn smem(layout: &WalkLayout, stage: WalkStage) -> Result<WalkSmem, RecurrencePlanError> {
+    let turn = if stage == WalkStage::Walk && layout.groups > 0 { layout.turn } else { 0 };
+    let mut storage = SmemStorage::new(4)?;
+    storage.tile(turn, layout.threads, 4)?;
+    let reduced_off = storage.tile(turn, layout.groups, 4)?;
+    Ok(WalkSmem { reduced_off, bytes: storage.bytes(), ..WalkSmem::default() })
 }
 
 /// A segment's threads, a block's share of one of its groups: the group's, or a part's, the block's.
@@ -151,7 +154,7 @@ impl WalkBody<'_> {
         let segment = segment(self.spec, self.layout);
         let lanes = crew(segment);
         let (each, crews, pairs) = (segment.div_ceil(lanes), threads / lanes, turn * groups);
-        let sums = turn * threads * 4;
+        let sums = self.smem.reduced_off;
         body.push("bar.sync 0;".into());
         for round in 0..pairs.div_ceil(crews) {
             // The crew's pair: token `pair / groups`'s shares of the block's segment `pair % groups`.
@@ -197,7 +200,7 @@ impl WalkBody<'_> {
     fn emit_group_writes(&self, body: &mut Vec<String>) {
         let (turn, threads, groups) = (self.layout.turn, self.layout.threads, self.layout.groups);
         let (values, decays) = (turn * groups, self.spec.channels / self.spec.gate_group);
-        let sums = turn * threads * 4;
+        let sums = self.smem.reduced_off;
         for r in 0..values.div_ceil(threads) {
             body.push(format!("add.u32 %r_o, %r_tid, {};", r * threads));
             body.push(format!("setp.lt.u32 %p_o, %r_o, {values};"));
@@ -225,7 +228,7 @@ impl WalkBody<'_> {
     fn emit_group_partials(&self, body: &mut Vec<String>) {
         let (turn, threads, vec) = (self.layout.turn, self.layout.threads, self.layout.vec);
         let rows = partial_rows(self.layout);
-        let sums = turn * threads * 4;
+        let sums = self.smem.reduced_off;
         let values = self.lane("%f_gp");
         for r in 0..rows {
             for (v, value) in (0u32..).zip(&values) {
