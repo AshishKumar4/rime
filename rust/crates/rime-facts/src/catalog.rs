@@ -1426,7 +1426,15 @@ pub const PEER_LINKS: &[(&str, f64, &str)] = &[
     ("NVIDIA B200", 900e9, "NVIDIA B200 datasheet: NVLink 5, 1.8 TB/s"),
     ("NVIDIA GB200", 900e9, "NVIDIA GB200 datasheet: NVLink 5, 1.8 TB/s"),
     ("NVIDIA B300", 900e9, "NVIDIA B300 datasheet: NVLink 5, 1.8 TB/s"),
+    ("NVIDIA GB300", 900e9, "NVIDIA GB300 datasheet: NVLink 5, 1.8 TB/s"),
     ("NVIDIA RTX PRO 6000", 64e9, "NVIDIA RTX PRO 6000 Blackwell datasheet: PCI Express 5.0 x16"),
+];
+
+/// Variant device-kind prefixes that share a catalog SKU's compute die while carrying distinct
+/// interconnect bandwidths (e.g. Grace-Blackwell superchips on B200/B300 dies).
+pub(crate) const DEVICE_KIND_SKU_ALIASES: &[(&str, &str)] = &[
+    ("NVIDIA GB200", "b200"),
+    ("NVIDIA GB300", "b300"),
 ];
 
 /// Token-boundary lookup of bidirectional-per-direction peer link bandwidth (`PEER_LINKS`) for a
@@ -2281,6 +2289,11 @@ fn built_skus() -> BTreeMap<(String, String), CatalogTarget> {
         );
     }
     map
+}
+
+/// Borrowed view of the target-qualified catalog keyed by `(sku_id, isa)`.
+pub(crate) fn sku_specs() -> &'static BTreeMap<(String, String), CatalogTarget> {
+    skus()
 }
 
 /// Single target-qualified catalog keyed by `(sku_id, isa)`.
