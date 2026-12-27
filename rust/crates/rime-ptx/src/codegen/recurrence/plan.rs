@@ -1027,9 +1027,9 @@ pub fn derive_chunk_bwd_smem_layout(
 /// carry, so charge two fp32 registers per owned element. The warp-issued
 /// head-decayed Gram product loads four A and two B registers alongside
 /// the carried state, one more warp allocation quantum.
-pub(super) fn carry_register_bytes(facts: NvidiaTargetFacts, decay: DecayKind, bytes: u32) -> u32 {
+pub(super) fn carry_register_bytes(facts: NvidiaTargetFacts, gram_decay: DecayKind, bytes: u32) -> u32 {
     let owners = if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) { 64 } else { 128 };
-    let fixed = match (facts.family, decay) {
+    let fixed = match (facts.family, gram_decay) {
         (NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma, DecayKind::PerHead) => 128,
         _ => 120,
     };

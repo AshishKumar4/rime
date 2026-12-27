@@ -1058,7 +1058,9 @@ fn plan_chunk_fwd_h_internal(
                 // the product's registers can hold the live state, making
                 // room for a wider value slice or a second operand stage.
                 if layout.total_bytes > facts.max_smem_bytes {
-                    let bytes = carry_register_bytes(facts, req.decay, layout.h16_off - layout.h32_off);
+                    // The state update decays K but never builds a Gram.
+                    // Its register tile can overlap both operand stages.
+                    let bytes = carry_register_bytes(facts, DecayKind::None, layout.h16_off - layout.h32_off);
                     layout.h16_off -= bytes;
                     layout.ring_off -= bytes;
                     layout.total_bytes -= bytes;

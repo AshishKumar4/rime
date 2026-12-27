@@ -24923,7 +24923,7 @@ def codegen.recurrence.plan.derive_chunk_bwd_smem_layout
     Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs', lines 1030:0-1038:1 -/
 def codegen.recurrence.plan.carry_register_bytes
   (facts : codegen.legalize.NvidiaTargetFacts)
-  (decay : codegen.recurrence.DecayKind) (bytes : Std.U32) :
+  (gram_decay : codegen.recurrence.DecayKind) (bytes : Std.U32) :
   Result Std.U32
   := do
   let (nif, b) ←
@@ -24940,7 +24940,7 @@ def codegen.recurrence.plan.carry_register_bytes
                  then ok 64#u32
                  else ok 128#u32
   let fixed ←
-    match decay with
+    match gram_decay with
     | codegen.recurrence.DecayKind.None => ok 120#u32
     | codegen.recurrence.DecayKind.PerHead =>
       match nif with
