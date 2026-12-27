@@ -3540,14 +3540,16 @@ fn backward_handles_all_neg_inf_bias_and_fp16_ds_overflow() {
         }
         let k_h = vec![0.0f32; h * skv * hd];
         let v_h = vec![64.0f32; h * skv * vd];
-        let mut do_h = vec![1.0f32; h * sq * vd];
+        // Baseline `dO = 128` keeps tile 0 below growth (`dS = 512 <= 32768`) while giving tile 0
+        // a 2.96% share of `sum_do` (above the 1% tolerance if tile-0 rescaling were lost).
+        let mut do_h = vec![128.0f32; h * sq * vd];
         for qi in 112..128 {
             for c in 0..vd {
                 do_h[qi * vd + c] = 16384.0;
             }
         }
         let p = 1.0f64 / (skv as f64);
-        let sum_do = 112.0f64 * 1.0 + 16.0f64 * 16384.0;
+        let sum_do = 112.0f64 * 128.0 + 16.0f64 * 16384.0;
         let sum_ds = p * (vd as f64) * 64.0 * sc * sum_do;
         let mut want_dk = vec![0.0f64; h * skv * hd];
         for ki in 0..skv {
@@ -3782,13 +3784,15 @@ fn backward_handles_all_neg_inf_bias_and_fp16_ds_overflow() {
             }
             out
         };
-        for (tag, hd, split_grads, with_spans, rope) in [
-            ("half4", 64usize, false, false, Rope { rotary_dim: 8, interleaved: false, trailing: false, rows: false }),
-            ("interleaved32", 64usize, false, false, Rope { rotary_dim: 32, interleaved: true, trailing: true, rows: true }),
-            ("d256_qwen35", 256usize, true, true, Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: true }),
+        for (tag, hd, split_grads, with_spans, gqa_splits, layout, hq, hkv, rope) in [
+            ("half4", 64usize, false, false, 0u32, AttentionLayout::Bshd, 4usize, 2usize, Rope { rotary_dim: 8, interleaved: false, trailing: false, rows: false }),
+            ("interleaved32", 64usize, false, false, 0, AttentionLayout::Bshd, 4, 2, Rope { rotary_dim: 32, interleaved: true, trailing: true, rows: true }),
+            ("d256_qwen35", 256usize, true, true, 0, AttentionLayout::Bshd, 4, 2, Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: true }),
+            ("d256_qwen35_gqa_split4_bshd", 256usize, false, true, 4, AttentionLayout::Bshd, 8, 2, Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: true }),
+            ("d64_gqa_split4_bhsd", 64usize, false, false, 4, AttentionLayout::Bhsd, 8, 2, Rope { rotary_dim: 32, interleaved: true, trailing: false, rows: false }),
         ] {
-            let (b, sq, skv, hq, hkv) = (2usize, 64usize, 64usize, 4usize, 2usize);
-            let call = Call { layout: AttentionLayout::Bshd, batch: b, heads: hq, kv_heads: hkv, queries: sq, keys: skv, width: hd, value_width: hd };
+            let (b, sq, skv) = (2usize, 64usize, 64usize);
+            let call = Call { layout, batch: b, heads: hq, kv_heads: hkv, queries: sq, keys: skv, width: hd, value_width: hd };
             let q_h = filled(b * sq * hq * hd, 83);
             let k_h = filled(b * skv * hkv * hd, 89);
             let v_h = filled(b * skv * hkv * hd, 97);
@@ -3842,17 +3846,18 @@ fn backward_handles_all_neg_inf_bias_and_fp16_ds_overflow() {
             let want_dk = rotate_back_ref(call, rope, &want_dk_raw, &cos_h, &sin_h, hkv, skv);
             let d_row_h: Vec<f32> = along.iter().map(|&x| x as f32).collect();
             let surf = AttentionSurface {
-                layout: AttentionLayout::Bshd,
+                layout,
                 heads: hq as u32,
                 spans: with_spans.then_some(KeySpans { runs: 1, ids: true, bits: false }),
                 rope_pullback: Some(RopePullback { rope, query: true, key: true }),
                 deterministic: false,
                 split_grads,
+                gqa_splits,
                 ..AttentionSurface::default()
             };
             let (block_q, block_kv, stages) = if hd == 256 && matches!(target_sm, TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm89) {
                 (32, 32, 2)
-            } else if hd == 256 {
+            } else if hd == 256 && split_grads {
                 (64, 64, 1)
             } else {
                 (64, 64, 2)
@@ -3880,31 +3885,35 @@ fn backward_handles_all_neg_inf_bias_and_fp16_ds_overflow() {
                 packed_heads: 1,
             };
             let emitted = emit_attention_ptx(&bwd_spec).unwrap_or_else(|e| panic!("P1-8 {tag}: {e}"));
-            assert_eq!(emitted.formal_abi.zeroed_ret_indices, vec![0], "P1-8 {tag} must request zeroed dQ ret");
+            let want_zeroed = if gqa_splits > 1 { vec![0, 1, 2] } else { vec![0] };
+            assert_eq!(emitted.formal_abi.zeroed_ret_indices, want_zeroed, "P1-8 {tag} zeroed_ret_indices");
             let f32s = |stream: &mut rime_runtime::Stream, dims: &[usize], data: &[f32]| {
                 gpu.from_host(stream, BufferDType::F32, &sizes(dims), data).unwrap()
             };
-            let q_buf = upload(&gpu, &mut stream, &sizes(&[b, sq, hq, hd]), &q_h);
-            let k_buf = upload(&gpu, &mut stream, &sizes(&[b, skv, hkv, hd]), &k_h);
-            let v_buf = upload(&gpu, &mut stream, &sizes(&[b, skv, hkv, hd]), &v_h);
+            let q_dims = call.dims(hq, sq, hd);
+            let k_dims = call.dims(hkv, skv, hd);
+            let q_buf = upload(&gpu, &mut stream, &q_dims, &q_h);
+            let k_buf = upload(&gpu, &mut stream, &k_dims, &k_h);
+            let v_buf = upload(&gpu, &mut stream, &k_dims, &v_h);
             let do_buf = if split_grads {
-                f32s(&mut stream, &[b, sq, hq, hd], &do_h)
+                gpu.from_host(&mut stream, BufferDType::F32, &q_dims, &do_h).unwrap()
             } else {
-                upload(&gpu, &mut stream, &sizes(&[b, sq, hq, hd]), &do_h)
+                upload(&gpu, &mut stream, &q_dims, &do_h)
             };
-            let lse_buf = f32s(&mut stream, &[b, hq, sq], &want_lse.iter().map(|&x| x as f32).collect::<Vec<_>>());
-            let tail_buf = f32s(&mut stream, &[b, hq, sq], &tail_of(&want_lse));
-            let drow_buf = f32s(&mut stream, &[b, hq, sq], &d_row_h);
+            let lse_buf = gpu.from_host(&mut stream, BufferDType::F32, &call.stats(), &want_lse.iter().map(|&x| x as f32).collect::<Vec<_>>()).unwrap();
+            let tail_buf = gpu.from_host(&mut stream, BufferDType::F32, &call.stats(), &tail_of(&want_lse)).unwrap();
+            let drow_buf = gpu.from_host(&mut stream, BufferDType::F32, &call.stats(), &d_row_h).unwrap();
             let starts_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &starts_h).unwrap();
             let ends_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &ends_h).unwrap();
             let qids_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &qids_h).unwrap();
             let kids_buf = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, skv]), &kids_h).unwrap();
             let cos_buf = f32s(&mut stream, &[trows, sq, half], &cos_h);
             let sin_buf = f32s(&mut stream, &[trows, sq, half], &sin_h);
-            // Seed `dq` with NaN so the runtime's `zeroed_ret_indices = [0]` zeroing is proven end-to-end!
-            let dq_buf = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[b, sq, hq, hd]), &vec![f32::NAN; b * sq * hq * hd]).unwrap();
-            let dk_buf = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[b, skv, hkv, hd])).unwrap();
-            let dv_buf = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[b, skv, hkv, hd])).unwrap();
+            // Seed `dq` (and `dk`/`dv` when `gqa_splits > 1`) with NaN so `zeroed_ret_indices` is proven end-to-end!
+            let dq_buf = gpu.from_host(&mut stream, BufferDType::F32, &q_dims, &vec![f32::NAN; b * sq * hq * hd]).unwrap();
+            let dk_init = if gqa_splits > 1 { f32::NAN } else { 0.0 };
+            let dk_buf = gpu.from_host(&mut stream, BufferDType::F32, &k_dims, &vec![dk_init; b * skv * hkv * hd]).unwrap();
+            let dv_buf = gpu.from_host(&mut stream, BufferDType::F32, &k_dims, &vec![dk_init; b * skv * hkv * hd]).unwrap();
             let mut args: Vec<&Tensor> = vec![&q_buf, &k_buf, &v_buf, &do_buf, &lse_buf, &tail_buf, &drow_buf];
             if with_spans {
                 args.extend([&starts_buf, &ends_buf, &qids_buf, &kids_buf]);

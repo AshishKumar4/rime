@@ -3523,7 +3523,7 @@ private theorem output_delta_resources_spec (family : codegen.legalize.NvidiaIsa
       match r with
       | .Err _ => True
       | .Ok res => outputDeltaSmem family dtype split accurate block_q.val block_kv.val value_dim.val ≤ res.smem_bytes.val ∧
-          res.threads_per_block.val = 128 ∧ res.tmem_columns.val ≤ 512 ∧
+          res.threads_per_block.val = (if accurate then 128 else 512) ∧ res.tmem_columns.val ≤ 512 ∧
           (family = .BlackwellTcgen05Tmem → accurate = true →
             32 ≤ res.tmem_columns.val ∧ (min block_kv.val block_q.val ≤ 512 → min block_kv.val block_q.val ≤ res.tmem_columns.val)) ⦄ := by
   unfold codegen.attention.plan.output_delta_resources
@@ -3752,7 +3752,7 @@ private theorem try_prefill_candidate_spec
       | Ok res =>
         simp only [attn_try_branch_ok, bind_ok]
         obtain ⟨hsm, hthr, h512, hbw⟩ := hrr
-        apply hchecks res (by rw [← hb]; simpa using hsm) (by omega) (by omega) h512
+        apply hchecks res (by rw [← hb]; simpa using hsm) (by cases accurate <;> simp at hthr <;> omega) (by cases accurate <;> simp at hthr <;> omega) h512
         intro hb'
         refine ⟨fun hor => ?_, fun _ => by rw [← hb]; simpa using fun ha => (hbw hb' ha).2 (by omega), fun h => absurd h (by decide)⟩
         rcases hor with hno | ha
@@ -3820,12 +3820,13 @@ private theorem pick_prefill_kv_spec
 
 /-- `hopper_rows_hold_values` never panics. -/
 @[step]
-private theorem hopper_rows_hold_values_spec (block_q value_dim : Std.U32) :
-    codegen.attention.plan.hopper_rows_hold_values block_q value_dim ⦃ _ => True ⦄ := by
+private theorem hopper_rows_hold_values_spec (block_q block_kv value_dim : Std.U32) :
+    codegen.attention.plan.hopper_rows_hold_values block_q block_kv value_dim ⦃ _ => True ⦄ := by
   unfold codegen.attention.plan.hopper_rows_hold_values
   split
   · simp only [WP.spec_ok]
   · step as ⟨part, _⟩
+    split <;> simp only [WP.spec_ok]
 
 @[step]
 private theorem pick_prefill_rows_spec
