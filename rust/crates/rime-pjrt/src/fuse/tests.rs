@@ -2071,7 +2071,7 @@ fn column_vectors_use_the_devices_own_processor_count() {
         fold: None,
         stores: vec![Store::new(0, Index::dim(0), 1)],
     };
-    let plain_op = Loops { inputs: vec![layout_buf], outputs: vec![layout_buf], parts: vec![plain], in_place: Vec::new() };
+    let plain_op = Loops { inputs: vec![layout_buf], outputs: vec![layout_buf], parts: vec![plain], in_place: Vec::new(), scalars: Vec::new() };
     assert_eq!(grid_threads(&plain_op, 114), layout_count / 8);
     assert_eq!(grid_threads(&plain_op, 132), layout_count / 8);
 }

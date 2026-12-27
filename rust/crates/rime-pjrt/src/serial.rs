@@ -622,7 +622,7 @@ macro_rules! packets {
             }
 
             pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Error> {
-                let mut from = Reader { bytes, at: 0, kernels: Vec::new() };
+                let mut from = Reader { bytes, at: 0, codes: Vec::new(), kernels: Vec::new() };
                 let packet = from.field(stringify!($ty))?;
                 if from.at != bytes.len() {
                     return Err(Error::invalid("trailing bytes in a process message"));
