@@ -38,7 +38,7 @@ pub(crate) fn check(program: &Program, main: &Frame, inputs: &[Option<Split>], r
     }
     let devices = program.partitions;
     let args = inputs.iter().map(|split| match split {
-        Some(split) => by(split.places.iter()),
+        Some(split) => by(split.places.iter().enumerate().map(|(rank, tile)| (tile, split.shares.get(rank)))),
         None => vec![0; devices as usize],
     });
     let args = args.collect();
