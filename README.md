@@ -13,7 +13,7 @@ GPU tensor compiler in Rust
 [Documentation](https://rime.dewml.dev) · [Tutorials](https://rime.dewml.dev/tutorials/first-graph/) · [Architecture](rust/docs/architecture.md) · [Dew](https://dewml.dev) · [nvgpu-lean](https://nvgpu.dewml.dev)
 </div>
 
-Rime is a GPU tensor compiler written in Rust. It canonicalizes tensor graphs, estimates op costs against GPU and TPU hardware catalogs, runs a typed e-graph with MILP extraction, emits and assembles PTX/CUBIN kernels, and links into XLA:GPU as a static C library (`librime_xla.a`) and XLA FFI runtime.
+Rime is a GPU tensor compiler written in Rust. It canonicalizes tensor graphs, estimates op costs against GPU and TPU hardware catalogs, runs a typed e-graph with MILP extraction, emits and assembles PTX/CUBIN kernels, and runs inside XLA:GPU as a C library (`librime_xla.so`) and XLA FFI runtime.
 
 I started Rime to replace the slow Python e-graph, fusion, and kernel-lowering code in [Dew](https://github.com/AshishKumar4/dew), a small JAX training library I am building. Over time, the goal is to grow Rime into a standalone GPU compiler and runtime that can replace XLA's GPU path end to end.
 
@@ -35,7 +35,7 @@ Rime is very new and changes quickly. Crate APIs, wire formats, and the Python w
 - **Hardware catalog and roofline pricing (`rime-facts`).** Models NVIDIA GPUs (`sm_75` through `sm_121a`) and TPUs (`v2` through `7x`) with explicit target matching (`sm_90` never silently promotes to `sm_90a`) and compute/memory/copy roofline work chains. A residual calibrator corrects the prices from measured launches, scores itself on the groups it was not fitted to, and saves to canonical bytes; Lean proves that the codec of its fitted state and ensemble decodes what it encoded, bit for bit.
 - **Typed e-graph fusion and MILP extraction (`rime-algebra`, `rime-highs`).** Runs parallel equality saturation over typed tensor regions in Rust, solves DAG extraction in process with MIT-licensed HiGHS, and checks every solver proposal for feasibility, acyclicity, types, and exact objective cost before accepting it.
 - **Schedule IR and direct PTX/CUBIN codegen (`rime-schedule`, `rime-ptx`).** Models async/TMA/tcgen05 schedules and emits direct PTX across `sm_80` through `sm_120a` for dense and MoE grouped GEMM, Split-K decode GEMV, fused linear cross-entropy, FlashAttention prefill/decode/QSA, chunked and single-step recurrences, depthwise Conv1D, and composable row ops. Runs `ptxas` and `nvdisasm` as isolated subprocesses with version fingerprinting and inspects compiled ELF64 CUBINs and SASS without linking CUDA at build time.
-- **XLA:GPU integration and runtime bundles (`rime-xla`, `rime-ffi`, `rime-py`).** Packages compiled kernels into content-addressed `.rimekb` bundles, registers XLA FFI v0.5 handlers, compiles the `rime.*` `stablehlo.composite` ops through `librime_xla.a` with TMA and PDL descriptors, and exposes the compiler to Python through a `cp312-abi3` wheel (`rime`) with no build-time CUDA or `jaxlib` dependency.
+- **XLA:GPU integration and runtime bundles (`rime-xla`, `rime-ffi`, `rime-py`).** Packages compiled kernels into content-addressed `.rimekb` bundles, registers XLA FFI v0.5 handlers, compiles the `rime.*` `stablehlo.composite` ops through `librime_xla.so` with TMA and PDL descriptors, and exposes the compiler to Python through a `cp312-abi3` wheel (`rime`) with no build-time CUDA or `jaxlib` dependency.
 - **Structured errors and machine-readable outputs.** Resource limits, illegal targets, and rejected extractions return typed Rust error enums and explicit cost breakdowns instead of falling back silently, which makes Rime straightforward to drive from scripts or coding agents as well as by hand.
 
 ## Using Rime
@@ -124,7 +124,7 @@ See [rust/docs/architecture.md](rust/docs/architecture.md) for crate boundaries 
                   |
                   v
    [ Stage 5: rime-ffi / xla ] .rimekb bundles, ImageRegistry, XLA FFI v0.5,
-                               in-process librime_xla.a pass (rime.* composites)
+                               in-process librime_xla.so pass (rime.* composites)
 ```
 
 | Crate | Role |
@@ -135,7 +135,7 @@ See [rust/docs/architecture.md](rust/docs/architecture.md) for crate boundaries 
 | `rime-schedule` | Async/TMA/tcgen05 schedule IR, tile and staging legality across `sm_80` through `sm_120a` |
 | `rime-graph` | Orders a step's operations with the fewest waits they need, packs its workspace, checks every plan, and decides whether the collectives of all ranks fit together |
 | `rime-ptx` | Direct PTX codegen, isolated `ptxas` assembly, ELF64 CUBIN and SASS inspection |
-| `rime-xla` | Static `librime_xla.a` pass over the `rime.*` composites and C99/C++17 wire codec for XLA:GPU |
+| `rime-xla` | `librime_xla.so`, the pass over the `rime.*` composites and C99/C++17 wire codec for XLA:GPU |
 | `rime-ffi` | XLA FFI v0.5 handlers, `.rimekb` bundle codec, `ImageRegistry` |
 | `rime-highs` | Static MIT HiGHS C-API solver wrapper; solver outputs are checked by `rime-algebra` |
 | `rime-fs` | Root-anchored, handle-relative no-follow filesystem I/O, bounded framed reads, atomic temp-file writes |
@@ -147,7 +147,7 @@ See [rust/docs/architecture.md](rust/docs/architecture.md) for crate boundaries 
 
 ## Building and checking
 
-The Rust workspace builds on Linux (x86-64 and aarch64), macOS (arm64), and Windows (x86-64) with the toolchain pinned in `rust-toolchain.toml`:
+The Rust workspace builds on Linux, x86-64 and aarch64, with the toolchain pinned in `rust-toolchain.toml`:
 
 ```bash
 cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
@@ -171,9 +171,6 @@ Build release artifacts from the version in `rust/Cargo.toml`:
 ```bash
 # Standalone cp312-abi3 Python wheel + PEP 658 metadata + sha256
 python3 rust/packaging/release.py wheel --out-dir dist
-
-# @rime_xla Bzlmod tarball (librime_xla.a + C/C++ headers + Bazel files)
-python3 rust/packaging/release.py xla-archive --out-dir dist --smoke-link
 ```
 
 ## Status and roadmap
@@ -184,7 +181,7 @@ python3 rust/packaging/release.py xla-archive --out-dir dist --smoke-link
 | Stage 2 | Typed e-graph, in-process HiGHS MILP, checked extraction (`rime-algebra`, `rime-highs`) | On `main` |
 | Stage 3 | Async/TMA/tcgen05 schedule IR (`rime-schedule`) | On `main` |
 | Stage 4 | Direct PTX/CUBIN codegen across `sm_80` through `sm_120a` (GEMM, Grouped GEMM, GEMV, Linear-CE, Attention/QSA/Decode, Recurrence/Conv1D, Rows) | On `main` |
-| Stage 5 | In-process `librime_xla.so` / `librime_xla.a` pass (`rime-xla`) inside XLA:GPU over the `rime.*` `stablehlo.composite` ops | On `main` |
+| Stage 5 | In-process `librime_xla.so` pass (`rime-xla`) inside XLA:GPU over the `rime.*` `stablehlo.composite` ops | On `main` |
 | Stage 6 | Standalone StableHLO/graph compiler, collective scheduling, memory planning, and GPU runtime | Whole-step ordering, workspace planning and collectives (`rime-graph`), the GPU runtime (`rime-runtime`), and PJRT plugins that run StableHLO on the host (`rime-pjrt-host`) and on CUDA devices (`rime-pjrt-cuda`), split over several by their shardings, on `main`; the rest planned |
 
 ## Related

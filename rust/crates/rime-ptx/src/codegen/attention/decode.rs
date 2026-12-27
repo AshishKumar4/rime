@@ -213,7 +213,7 @@ fn plan_flash_decode_core(
     let hm_tag = if spec.kv_head_major_pages { "_hm" } else { "" };
     let spn_tag = if spec.has_spans { "_spn" } else { "" };
 
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_attn_decode_{mode_tag}{hm_tag}{spn_tag}_{}_hkv{}_gqa{}_gt{}_dqk{}_dv{}_sp{}_pg{}_{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         req.num_kv_heads,
@@ -229,6 +229,10 @@ fn plan_flash_decode_core(
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
         arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_attn_decode_{}", spec.io_dtype.tag()),
+        &spec_key,
     );
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
@@ -1428,7 +1432,7 @@ pub fn plan_decode_merge_with_facts(
         return Err(AttentionPlanError::SmemBudgetExceeded);
     }
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_attn_decode_merge_{}_sp{splits}_dv{dv}_h{heads}{}{}{}{}_{arch}",
         spec.io_dtype.tag(),
         match spec.sinks {
@@ -1443,6 +1447,10 @@ pub fn plan_decode_merge_with_facts(
         },
         if spec.accurate { "_acc" } else { "" },
         if spec.uses_pdl { "_pdl" } else { "" },
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_attn_decode_merge_{}", spec.io_dtype.tag()),
+        &spec_key,
     );
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let f32_mask = dtype_bit(BufferDType::F32);

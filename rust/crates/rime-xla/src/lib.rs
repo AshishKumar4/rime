@@ -1,11 +1,11 @@
-//! In-process XLA:GPU static library (`librime_xla.a`) for lowering `stablehlo.composite`
+//! In-process XLA:GPU shared library (`librime_xla.so`) for lowering `stablehlo.composite`
 //! regions to native `xla::gpu::CustomKernelThunk` payloads.
 //!
 //! Architecture:
 //! - [`wire`], [`plan`], and [`compile`] are `#![forbid(unsafe_code)]`.
 //! - [`c_api`] is the sole narrow `extern "C"` ABI boundary checked under Miri and wrapped in
 //!   `std::panic::catch_unwind`.
-//! - Zero Python or CUDA driver linkage: builds identically on Linux, macOS, and Windows.
+//! - Zero Python or CUDA driver linkage: builds identically on Linux x86-64 and aarch64.
 
 #[cfg(feature = "c-api")]
 pub mod c_api;

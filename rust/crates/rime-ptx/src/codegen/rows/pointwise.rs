@@ -301,7 +301,7 @@ pub fn emit_swiglu_ptx_with_facts(
     } else {
         gate_dtype.tag().to_string()
     };
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_rows_swiglu_{}_{}_{}_{}{}_{}",
         if packed { "packed" } else { "apart" },
         if spec.backward { "bwd" } else { "fwd" },
@@ -309,6 +309,14 @@ pub fn emit_swiglu_ptx_with_facts(
         if spec.accurate { "acc" } else { "fast" },
         if spec.uses_pdl { "_pdl" } else { "" },
         arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!(
+            "rime_rows_swiglu_{}_{}",
+            if spec.backward { "bwd" } else { "fwd" },
+            dtype_tag
+        ),
+        &spec_key,
     );
 
     let mut body = Vec::with_capacity(256);
@@ -1035,7 +1043,7 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
         opt_tag.push_str("_wf1");
     }
 
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_rows_mhc_collapsed_{}_{}_s{}_w{}_off{}_ac{}_dr{}_{}{}{}{}_{}",
         if spec.backward { "bwd" } else { "fwd" },
         spec.io_dtype.tag(),
@@ -1049,6 +1057,14 @@ pub fn emit_mhc_collapsed_norm_ptx_with_options(
         opt_tag,
         hook_tag,
         arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!(
+            "rime_rows_mhc_collapsed_{}_{}",
+            if spec.backward { "bwd" } else { "fwd" },
+            spec.io_dtype.tag()
+        ),
+        &spec_key,
     );
 
     let mut body = Vec::with_capacity(512);
@@ -2466,7 +2482,7 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
         String::new()
     };
     let sq_tag = if opts.emit_squares { "_sq" } else { "" };
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_rows_{}_{}_{}{}_s{}{}{}_{}",
         if is_blend { "memblend" } else { "mhcmix" },
         if spec.backward { "bwd" } else { "fwd" },
@@ -2476,6 +2492,15 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
         sq_tag,
         if spec.uses_pdl { "_pdl" } else { "" },
         arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!(
+            "rime_rows_{}_{}_{}",
+            if is_blend { "memblend" } else { "mhcmix" },
+            if spec.backward { "bwd" } else { "fwd" },
+            spec.io_dtype.tag()
+        ),
+        &spec_key,
     );
 
     let mut body = Vec::with_capacity(288);
@@ -2905,7 +2930,7 @@ pub fn emit_sinkhorn_ptx_with_facts(
     let h = spec.dim;
     let hh = h * h;
 
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_rows_sinkhorn_{}_{}_h{}_i{}_c{}_{}{}_{}",
         if spec.backward { "bwd" } else { "fwd" },
         spec.io_dtype.tag(),
@@ -2915,6 +2940,14 @@ pub fn emit_sinkhorn_ptx_with_facts(
         if spec.accurate { "acc" } else { "fast" },
         if spec.uses_pdl { "_pdl" } else { "" },
         arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!(
+            "rime_rows_sinkhorn_{}_{}",
+            if spec.backward { "bwd" } else { "fwd" },
+            spec.io_dtype.tag()
+        ),
+        &spec_key,
     );
 
     let mut body = Vec::with_capacity(512);
@@ -4176,7 +4209,7 @@ pub fn emit_mixed_sources_ptx_with_options(
     if opts.want_dweights {
         ext.push_str("_dw");
     }
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_rows_mixed_sources_{}_{}_n{}_sc{}_k{}_v{}_sh{}_{}{}{}_{}",
         if is_anchored { "anchored" } else { "mixture" },
         spec.io_dtype.tag(),
@@ -4189,6 +4222,10 @@ pub fn emit_mixed_sources_ptx_with_options(
         if spec.uses_pdl { "_pdl" } else { "" },
         ext,
         arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_rows_mixed_sources_{}", spec.io_dtype.tag()),
+        &spec_key,
     );
 
     let mut body = Vec::with_capacity(720);

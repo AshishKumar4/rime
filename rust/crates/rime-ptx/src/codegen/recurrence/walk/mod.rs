@@ -907,6 +907,19 @@ fn plan_stage(
     }
     kernel_name.push('_');
     kernel_name.push_str(&spec.target_sm.to_string());
+    let short_kind = match spec.kind {
+        WalkKind::Diagonal => "diag",
+        WalkKind::Wkv4 => "wkv4",
+        WalkKind::Selective { .. } => "sel",
+    };
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!(
+            "rime_rec_{short_kind}_{}{}",
+            if backward { "bwd_" } else { "" },
+            spec.io_dtype.tag()
+        ),
+        &kernel_name,
+    );
 
     let mut params = Vec::new();
     let mut param_roles = Vec::new();

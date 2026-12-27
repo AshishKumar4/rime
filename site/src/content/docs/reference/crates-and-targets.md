@@ -16,7 +16,7 @@ description: Reference for Rime workspace crates, TargetSm variants, Python _rim
 | `rime-fs` | `rust/crates/rime-fs` | Audited OS boundary, Miri | Root-anchored handle-relative no-follow I/O, atomic publication |
 | `rime-highs` | `rust/crates/rime-highs` | Audited C-API FFI | Static MIT HiGHS MILP oracle (untrusted; validated by `rime-algebra`) |
 | `rime-ffi` | `rust/crates/rime-ffi` | Audited FFI, Miri | XLA FFI v0.5 runtime, `.rimekb` bundles, `ImageRegistry` |
-| `rime-xla` | `rust/crates/rime-xla` | Audited C99/C++17 FFI, Miri | Static `librime_xla.a` XLA:GPU bridge and composite wire codec |
+| `rime-xla` | `rust/crates/rime-xla` | Audited C99/C++17 FFI, Miri | `librime_xla.so`, the XLA:GPU bridge and composite wire codec |
 | `rime-py` | `rust/crates/rime-py` | PyO3 `abi3-py312` | The `rime` package's native module |
 | `rime-pjrt`, `rime-pjrt-host`, `rime-pjrt-cuda` | `rust/crates/rime-pjrt*` | Miri on the C API | PJRT plugins on which JAX runs programs, on the host and on CUDA devices |
 | `rime-pjrt-client` | `rust/crates/rime-pjrt-client` | Checked against a C compiler | A PJRT client in C that checks the plugins |

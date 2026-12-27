@@ -216,9 +216,9 @@ inline bool ValidateLayout(const std::vector<uint32_t>& layout,
   return true;
 }
 
-// Dynamic C ABI dispatch table populated via dlsym() from librime_xla.so (or
-// from direct symbols when compiled with -DRIME_XLA_STATIC_LINK). Passing this
-// table ensures every RimeXlaBuf is freed by the exact library that allocated it.
+// Dynamic C ABI dispatch table populated via dlsym() from librime_xla.so. Passing
+// this table ensures every RimeXlaBuf is freed by the exact library that allocated
+// it.
 struct RimeXlaApi {
   uint32_t (*abi_version)(void) = nullptr;
   int32_t (*plan_region)(const uint8_t*, size_t, RimeXlaBuf*,
@@ -1446,31 +1446,6 @@ inline RimeXlaStatus RewriteComputation(const RimeXlaApi& api,
   }
   return RIME_XLA_STATUS_OK;
 }
-
-#ifdef RIME_XLA_STATIC_LINK
-inline RimeXlaApi StaticApi() {
-  return RimeXlaApi{&rime_xla_abi_version, &rime_xla_plan_region,
-                    &rime_xla_compile_kernel, &rime_xla_free_buf,
-                    &rime_xla_rewrite_computation};
-}
-
-inline RimeXlaStatus PlanRegion(const RegionPlanRequest& req,
-                                RegionPlanResponse& out, std::string& err) {
-  return PlanRegion(StaticApi(), req, out, err);
-}
-
-inline RimeXlaStatus CompileKernel(const CompileKernelRequest& req,
-                                   CompileKernelResponse& out,
-                                   std::string& err) {
-  return CompileKernel(StaticApi(), req, out, err);
-}
-
-inline RimeXlaStatus RewriteComputation(const GraphRewriteRequest& req,
-                                        GraphRewriteResponse& out,
-                                        std::string& err) {
-  return RewriteComputation(StaticApi(), req, out, err);
-}
-#endif  // RIME_XLA_STATIC_LINK
 
 }  // namespace rime::xla_wire
 

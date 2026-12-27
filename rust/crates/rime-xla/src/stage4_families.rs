@@ -1093,7 +1093,7 @@ impl Stage4FamilyPlan {
             } => "rime_s4_attn_dq",
             Self::Recurrence { .. } => "rime_s4_rec",
         };
-        format!("{prefix}_{}", &hex[..16])
+        format!("{prefix}_{}", &hex[..12])
     }
 
     fn spec(&self, encoded_plan: &[u8]) -> Stage4FamilySpec {

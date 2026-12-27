@@ -365,7 +365,7 @@ pub fn emit_gated_read_ptx_with_facts(
         hooks.cotangent.map(|(p, _)| p),
         hooks.cotangent.map_or(&[], |(_, o)| o),
     );
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_rows_gated_read_{}_{}_{}_{}_w{}_rc{}_o{}_{}{}{}_{}",
         if spec.backward { "bwd" } else { "fwd" },
         spec.io_dtype.tag(),
@@ -378,6 +378,14 @@ pub fn emit_gated_read_ptx_with_facts(
         if spec.uses_pdl { "_pdl" } else { "" },
         hook_tag,
         arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!(
+            "rime_rows_gated_read_{}_{}",
+            if spec.backward { "bwd" } else { "fwd" },
+            spec.io_dtype.tag()
+        ),
+        &spec_key,
     );
 
     let mut body = Vec::with_capacity(256);
