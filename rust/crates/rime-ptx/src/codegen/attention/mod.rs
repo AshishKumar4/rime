@@ -638,7 +638,8 @@ impl AttentionCodegenSpec {
             check_tma_swizzle_row(self.target_sm, self.dtype, local_dv, v_swz)?;
         }
         // A delta call's walk stages neither `P` nor `dS` (`plan::compute_prefill_smem_for_cfg`, of `query_grads`).
-        let smem_bytes = res.smem_bytes;
+        let unused_codes = codes::CodeStage::of(self, 0).map_or(0, |stage| stage.unused(family, self.stages));
+        let smem_bytes = res.smem_bytes - unused_codes;
         // A Blackwell forward issues a product of 128 rows a softmax warpgroup (both CTAs' rows in a pair).
         let tile_m = if is_blackwell_dc && !is_bwd {
             self.block_q / blackwell_prefill_consumers(local_q)

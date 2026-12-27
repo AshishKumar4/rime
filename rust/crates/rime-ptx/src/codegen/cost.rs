@@ -1115,6 +1115,7 @@ fn gemm_launch_geometry_with_hooks(
     Some((work, (programs, resident, plan.threads_per_block, plan.smem_bytes)))
 }
 
+#[cfg(test)]
 pub(super) fn gemm_launch_geometry(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
@@ -1219,11 +1220,21 @@ fn product_price(
     if reduced {
         let scratch = elements * 4.0;
         let updates = scratch * f64::from(plan.splits);
-        work.l2_bytes += 2.0 * updates - scratch;
         let family = plan.exec_family();
         let hopper = crate::codegen::gemm::persistent::hopper_smem_epilogue(product, *plan, family);
-        if !pair && req.kind.is_dense() && hopper.is_some() {
+        let bytes = f64::from(plan.tile_m * plan.tile_n * 4) / f64::from(plan.cluster_ctas);
+        let consumers = if plan.pingpong { 1 } else { plan.warpgroups };
+        let chain = &mut work.chains[0];
+        chain.stores = 0.0;
+        chain.store_bytes = 0.0;
+        chain.reduced_store_bytes = bytes;
+        if let Some(ep) = hopper.filter(|_| !pair && req.kind.is_dense()) {
+            let subtiles = f64::from(ep.subtiles * consumers);
             work.bulk_reductions += updates;
+            work.shared_bytes += 2.0 * updates;
+            work.l2_bytes += 2.0 * updates - scratch;
+            chain.reduced_stores = subtiles;
+            chain.barriers += 2.0 * subtiles;
         } else {
             // A Hopper scratch pointer cannot carry a TMA map. It
             // takes scalar reductions. Its grouped kernel coalesces
@@ -1233,20 +1244,20 @@ fn product_price(
             if vector {
                 work.quad_reductions += updates / 512.0;
                 work.control += updates / 16.0;
+                work.l2_bytes += 2.0 * updates - scratch;
             } else {
                 work.global_reductions += updates / 128.0;
+                // Each group of four lanes owns eight adjacent columns,
+                // one pair per lane. Its two scalar reductions visit
+                // alternate words of the same sector. Charge both
+                // read-modify-write transactions.
+                work.l2_bytes += 4.0 * updates - scratch;
+                work.partial_reductions += updates / 128.0;
                 // Row/column bounds, the address and the reduction.
                 work.control += updates / 4.0;
                 work.integer_operations += 8.0 * updates / 4.0;
             }
-            if let Some(chain) = work.chains.first_mut() {
-                let bytes = f64::from(plan.tile_m * plan.tile_n * 4) / f64::from(plan.cluster_ctas);
-                let consumers = if plan.pingpong { 1 } else { plan.warpgroups };
-                chain.stores = 0.0;
-                chain.store_bytes = 0.0;
-                chain.reduced_store_bytes = bytes;
-                chain.reduced_stores = bytes / (f64::from(consumers * 128) * if vector { 16.0 } else { 4.0 });
-            }
+            chain.reduced_stores = bytes / (128.0 * if vector { 16.0 } else { 4.0 });
         }
         let target = priced_target(facts).map_err(GemmPlanError::Legalize)?;
         let rate = target.spec().memory_rate().ok_or(GemmPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable))?;
@@ -1271,12 +1282,10 @@ pub fn gemm_plan_rank_key_hooked(
     reads: GemmReads,
     read_hooks: OperandReadHooks<'_>,
 ) -> Result<Option<f64>, GemmPlanError> {
-    let Some((work, launch)) =
-        gemm_launch_geometry_with_hooks(req, plan, facts, reads, read_hooks, b_kn)
-    else {
-        return Ok(None);
-    };
-    ranked(facts, "gemm", work, launch).map(Some).map_err(GemmPlanError::Legalize)
+    // The split count differs by tile. Rank with the same reduction
+    // and clear costs included in the selected launch's quote.
+    let hooks = Hooks { a: read_hooks.a, b: read_hooks.b, epilogue: None };
+    product_price(req, plan, facts, reads, b_kn, hooks, false)
 }
 
 /// Within-group candidate rank key (lower is better) for a dense launch of `plan`, its operands read as `reads` says.

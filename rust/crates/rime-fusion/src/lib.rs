@@ -1987,10 +1987,10 @@ mod tests {
         }
 
         // A private A prologue can save the input pass or cost more
-        // than it saves in repeated operand staging. B escapes in both
-        // shapes. Compare the admitted variants to the global winner.
+        // than it saves in repeated operand staging. B always escapes.
+        // Compare the admitted variants to the global winner.
         let mut decisions = HashSet::new();
-        for n in [1024, 2048] {
+        for n in [128, 1024, 2048] {
             let mut g = Graph::default();
             let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
             let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [n, 1024])]);
