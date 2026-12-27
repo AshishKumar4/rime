@@ -780,6 +780,7 @@ pub fn emit_nvfp4_scale_from_peak(
 
 /// Emits one lane's accurate NVFP4 quotient (`quot_f32 = div.rn.f32(val, tscale)`) and peak entry
 /// (`r_entry = where(|quot| > inf & isfinite(val), 0, |quot|)`) matching `bits.nvfp4_blocks`.
+/// Captures `isfinite(val)` before writing `quot_f32` so `quot_f32 == val_f32` (in-place) is sound.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_nvfp4_accurate_quotient_peak_entry(
     body: &mut Vec<String>,
@@ -793,10 +794,10 @@ pub fn emit_nvfp4_accurate_quotient_peak_entry(
     p_nan_q: &str,
     p_i1: &str,
 ) {
-    body.push(format!("div.rn.f32 {quot_f32}, {val_f32}, {tscale_f32};"));
-    body.push(format!("mov.b32 {r_abs}, {quot_f32}; and.b32 {r_abs}, {r_abs}, 0x7fffffff;"));
     body.push(format!("mov.b32 {r_tmp}, {val_f32}; and.b32 {r_tmp}, {r_tmp}, 0x7fffffff;"));
     body.push(format!("setp.lt.u32 {p_fin}, {r_tmp}, 0x7f800000;"));
+    body.push(format!("div.rn.f32 {quot_f32}, {val_f32}, {tscale_f32};"));
+    body.push(format!("mov.b32 {r_abs}, {quot_f32}; and.b32 {r_abs}, {r_abs}, 0x7fffffff;"));
     body.push(format!("setp.gt.u32 {p_nan_q}, {r_abs}, 0x7f800000;"));
     body.push(format!("and.pred {p_i1}, {p_nan_q}, {p_fin};"));
     body.push(format!("selp.u32 {r_entry}, 0, {r_abs}, {p_i1};"));

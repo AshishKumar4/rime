@@ -1825,6 +1825,59 @@ pub fn emit_epilogue_store_f32(
 /// Quantizes a contiguous block of `16` (NVFP4) or `32` (MXFP8) FP32 registers owned by ONE thread
 /// for row `row_u32` starting at column `col_base_u32`, storing packed codes to `out_ptr` and the
 /// block scale byte to `scales_ptr` (linear or Blackwell 128×4 tiled layout).
+fn emit_block_quantize_regs_peak(
+    body: &mut Vec<String>,
+    regs_f32: &[String],
+    is_fp4: bool,
+    accurate: bool,
+    tscale: &str,
+) {
+    body.push("mov.u32 %r_qpeak, 0;".into());
+    if is_fp4 && accurate {
+        // Divide in place into each dead accumulator register so the store loop avoids a second
+        // `div.rn.f32(val, tscale)` per lane.
+        for reg in regs_f32 {
+            emit_nvfp4_accurate_quotient_peak_entry(
+                body, reg, tscale, reg, "%r_qabs", "%r_qbi", "%r_qtmp", "%p_qfin", "%p_qgt8",
+                "%p_qinv",
+            );
+            body.push("max.u32 %r_qpeak, %r_qpeak, %r_qbi;".into());
+        }
+    } else {
+        for reg in regs_f32 {
+            body.push(format!("mov.b32 %r_qabs, {reg};"));
+            body.push("and.b32 %r_qabs, %r_qabs, 0x7fffffff;".into());
+            body.push("max.u32 %r_qpeak, %r_qpeak, %r_qabs;".into());
+        }
+    }
+}
+
+fn emit_nvfp4_pair_pack_store(
+    body: &mut Vec<String>,
+    even: &str,
+    odd: &str,
+    accurate: bool,
+    byte_off: usize,
+) {
+    if accurate {
+        emit_nvfp4_accurate_scale_lane(
+            body, even, "%f_qden", "%p_qpos", "%f_qsc", "%r_qabs", "%p_qgt8",
+        );
+        emit_nvfp4_accurate_scale_lane(
+            body, odd, "%f_qden", "%p_qpos", "%f_qodd", "%r_qabs", "%p_qgt8",
+        );
+    } else {
+        body.push(format!("mul.f32 %f_qsc, {even}, %f_qinv;"));
+        body.push("selp.f32 %f_qsc, %f_qsc, 0f00000000, %p_qpos;".into());
+        body.push(format!("mul.f32 %f_qodd, {odd}, %f_qinv;"));
+        body.push("selp.f32 %f_qodd, %f_qodd, 0f00000000, %p_qpos;".into());
+    }
+    body.push("cvt.rn.satfinite.e2m1x2.f32 %b8_qp, %f_qodd, %f_qsc;".into());
+    body.push("mov.b32 %b_qpair, {%b8_qp, %b8_qp, %b8_qp, %b8_qp};".into());
+    body.push("mov.b32 %r_cvt, %b_qpair;".into());
+    body.push(format!("st.global.u8 [%rd_ep_ptr + {byte_off}], %r_cvt;"));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn emit_thread_block_quantize_store(
     body: &mut Vec<String>,
@@ -1842,22 +1895,7 @@ pub fn emit_thread_block_quantize_store(
     let is_fp4 = matches!(out_dtype, GemmOutputDType::NvFp4);
     let tscale = tensor_scale_f32.unwrap_or("0f3f800000");
     debug_assert_eq!(regs_f32.len(), if is_fp4 { 16 } else { 32 });
-    body.push("mov.u32 %r_qpeak, 0;".into());
-    if is_fp4 && accurate {
-        for reg in regs_f32 {
-            emit_nvfp4_accurate_quotient_peak_entry(
-                body, reg, tscale, "%f_qsc", "%r_qabs", "%r_qbi", "%r_qtmp", "%p_qfin", "%p_qgt8",
-                "%p_qinv",
-            );
-            body.push("max.u32 %r_qpeak, %r_qpeak, %r_qbi;".into());
-        }
-    } else {
-        for reg in regs_f32 {
-            body.push(format!("mov.b32 %r_qabs, {reg};"));
-            body.push("and.b32 %r_qabs, %r_qabs, 0x7fffffff;".into());
-            body.push("max.u32 %r_qpeak, %r_qpeak, %r_qabs;".into());
-        }
-    }
+    emit_block_quantize_regs_peak(body, regs_f32, is_fp4, accurate, tscale);
     if !is_fp4 {
         emit_mxfp8_scale_from_peak(
             body, "%r_qpeak", "%r_qbi", "%r_qtmp", "%r_qib", "%r_qst", "%f_qinv", "%p_qfin",
@@ -1909,27 +1947,9 @@ pub fn emit_thread_block_quantize_store(
         body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
         body.push(format!("add.u64 %rd_ep_ptr, {out_ptr}, %rd_ep_off;"));
         for pair in 0..8usize {
-            let even = &regs_f32[pair * 2];
-            let odd = &regs_f32[pair * 2 + 1];
-            if accurate {
-                body.push(format!("div.rn.f32 %f_qenc, {even}, {tscale};"));
-                emit_nvfp4_accurate_scale_lane(
-                    body, "%f_qenc", "%f_qden", "%p_qpos", "%f_qsc", "%r_qabs", "%p_qgt8",
-                );
-                body.push(format!("div.rn.f32 %f_qenc, {odd}, {tscale};"));
-                emit_nvfp4_accurate_scale_lane(
-                    body, "%f_qenc", "%f_qden", "%p_qpos", "%f_qodd", "%r_qabs", "%p_qgt8",
-                );
-            } else {
-                body.push(format!("mul.f32 %f_qsc, {even}, %f_qinv;"));
-                body.push("selp.f32 %f_qsc, %f_qsc, 0f00000000, %p_qpos;".into());
-                body.push(format!("mul.f32 %f_qodd, {odd}, %f_qinv;"));
-                body.push("selp.f32 %f_qodd, %f_qodd, 0f00000000, %p_qpos;".into());
-            }
-            body.push("cvt.rn.satfinite.e2m1x2.f32 %b8_qp, %f_qodd, %f_qsc;".into());
-            body.push("mov.b32 %b_qpair, {%b8_qp, %b8_qp, %b8_qp, %b8_qp};".into());
-            body.push("mov.b32 %r_cvt, %b_qpair;".into());
-            body.push(format!("st.global.u8 [%rd_ep_ptr + {pair}], %r_cvt;"));
+            emit_nvfp4_pair_pack_store(
+                body, &regs_f32[pair * 2], &regs_f32[pair * 2 + 1], accurate, pair,
+            );
         }
         body.push(format!("shr.u32 %r_qblk, {col_base_u32}, 4;"));
         body.push(format!("shr.u32 %r_qnblks, {ld_out_u32}, 4;"));
@@ -2070,22 +2090,7 @@ pub fn emit_quadlane_block_quantize_store(
     let is_fp4 = matches!(out_dtype, GemmOutputDType::NvFp4);
     let tscale = tensor_scale_f32.unwrap_or("0f3f800000");
     debug_assert_eq!(regs_f32.len(), if is_fp4 { 4 } else { 8 });
-    body.push("mov.u32 %r_qpeak, 0;".into());
-    if is_fp4 && accurate {
-        for reg in regs_f32 {
-            emit_nvfp4_accurate_quotient_peak_entry(
-                body, reg, tscale, "%f_qsc", "%r_qabs", "%r_qbi", "%r_qtmp", "%p_qfin", "%p_qgt8",
-                "%p_qinv",
-            );
-            body.push("max.u32 %r_qpeak, %r_qpeak, %r_qbi;".into());
-        }
-    } else {
-        for reg in regs_f32 {
-            body.push(format!("mov.b32 %r_qabs, {reg};"));
-            body.push("and.b32 %r_qabs, %r_qabs, 0x7fffffff;".into());
-            body.push("max.u32 %r_qpeak, %r_qpeak, %r_qabs;".into());
-        }
-    }
+    emit_block_quantize_regs_peak(body, regs_f32, is_fp4, accurate, tscale);
     for delta in [2u32, 1] {
         body.push("mov.b32 %b_qsi, %r_qpeak;".into());
         body.push(format!(
@@ -2142,28 +2147,9 @@ pub fn emit_quadlane_block_quantize_store(
         body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
         body.push(format!("add.u64 %rd_ep_ptr, {out_ptr}, %rd_ep_off;"));
         for g in 0..2usize {
-            let even = &regs_f32[g * 2];
-            let odd = &regs_f32[g * 2 + 1];
-            let byte_off = g * 4;
-            if accurate {
-                body.push(format!("div.rn.f32 %f_qenc, {even}, {tscale};"));
-                emit_nvfp4_accurate_scale_lane(
-                    body, "%f_qenc", "%f_qden", "%p_qpos", "%f_qsc", "%r_qabs", "%p_qgt8",
-                );
-                body.push(format!("div.rn.f32 %f_qenc, {odd}, {tscale};"));
-                emit_nvfp4_accurate_scale_lane(
-                    body, "%f_qenc", "%f_qden", "%p_qpos", "%f_qodd", "%r_qabs", "%p_qgt8",
-                );
-            } else {
-                body.push(format!("mul.f32 %f_qsc, {even}, %f_qinv;"));
-                body.push("selp.f32 %f_qsc, %f_qsc, 0f00000000, %p_qpos;".into());
-                body.push(format!("mul.f32 %f_qodd, {odd}, %f_qinv;"));
-                body.push("selp.f32 %f_qodd, %f_qodd, 0f00000000, %p_qpos;".into());
-            }
-            body.push("cvt.rn.satfinite.e2m1x2.f32 %b8_qp, %f_qodd, %f_qsc;".into());
-            body.push("mov.b32 %b_qpair, {%b8_qp, %b8_qp, %b8_qp, %b8_qp};".into());
-            body.push("mov.b32 %r_cvt, %b_qpair;".into());
-            body.push(format!("st.global.u8 [%rd_ep_ptr + {byte_off}], %r_cvt;"));
+            emit_nvfp4_pair_pack_store(
+                body, &regs_f32[g * 2], &regs_f32[g * 2 + 1], accurate, g * 4,
+            );
         }
         body.push(format!("shr.u32 %r_qblk, {block_col_base_u32}, 4;"));
         body.push(format!("shr.u32 %r_qnblks, {ld_out_u32}, 4;"));
