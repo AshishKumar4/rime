@@ -1206,7 +1206,9 @@ mod tests {
             &emit_stage4_gemm_ptx(other).unwrap(), &[a, a, scales, scales], &[buf2(Bt::Bf16, 128, 128)], &[],
         ).unwrap();
         let price = |request, launch| {
-            let secs = crate::codegen::cost::gemm_plan_seconds(request, launch, &facts, GemmReads::NONE).unwrap().unwrap();
+            let secs = crate::codegen::cost::gemm_product_seconds(
+                request, launch, &facts, false, super::hooked::Hooks::default(), false,
+            ).unwrap().unwrap();
             (secs * limits.clock_mhz as f64 * 1e6).ceil() as u128
         };
         let choices = [(&measured, price(&req, &plan)), (&alternate, price(&narrow, &tiled))];
@@ -1729,7 +1731,12 @@ mod tests {
             let case = format!("{target_sm:?} {n}x{k} {gather_mode:?} sp={splits}");
             let kern = emit_grouped_tgmm_ptx_with_facts(spec, facts).unwrap_or_else(|e| panic!("{case}: {e:?}"));
             let name = &kern.module.kernels[0].name;
-            assert!(name.contains(&format!("{loads}_")), "{case}: {name}");
+            assert!(name.starts_with("rime_tgmm_bf16_"), "{case}: {name}");
+            assert_eq!(
+                kern.formal_abi.tma_expectations.len(),
+                usize::from(!loads.contains('a')) + usize::from(!loads.contains('b')),
+                "{case}: TMA expectation count"
+            );
             if (loads.contains('a') && !(n * 2).is_multiple_of(16) && (n * 2).is_multiple_of(4))
                 || (loads.contains('b') && !(k * 2).is_multiple_of(16) && (k * 2).is_multiple_of(4))
             {
@@ -6131,8 +6138,8 @@ mod tests {
         let sku = rime_facts::bounds::SkuBounds::for_sku(&whole.bound.gpu).unwrap();
         let quote = |spec: SplitKGemvSpec| {
             let plan = derive_gemm_plan(spec.req, facts).unwrap();
-            let seconds = crate::codegen::cost::gemm_plan_seconds(
-                &spec.req, &plan, &facts, GemmReads::NONE,
+            let seconds = crate::codegen::cost::gemm_product_seconds(
+                &spec.req, &plan, &facts, false, super::hooked::Hooks::default(), false,
             ).unwrap().unwrap();
             (seconds * sku.clock_mhz as f64 * 1e6).ceil() as u128
         };
@@ -11968,7 +11975,7 @@ mod tests {
 
     #[test]
     fn row_20388_part2_blackwell_abox_stages_hopper_gmm_vec_and_2cta_behavioral() {
-        use crate::codegen::cost::gemm_plan_seconds;
+        use crate::codegen::cost::gemm_product_seconds;
         let sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let sm100 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
         let base_req = |kind, m, n, k, groups| GemmPlanRequest {
@@ -12012,8 +12019,8 @@ mod tests {
         let bw_req64 = base_req(GemmKernelKind::Dense, 64, 4096, 4096, 1);
         let bw_p8 = derive_gemm_plan(bw_req8, sm100).unwrap();
         let bw_p64 = derive_gemm_plan(bw_req64, sm100).unwrap();
-        let s8 = gemm_plan_seconds(&bw_req8, &bw_p8, &sm100, GemmReads::NONE).unwrap().unwrap();
-        let s64 = gemm_plan_seconds(&bw_req64, &bw_p64, &sm100, GemmReads::NONE).unwrap().unwrap();
+        let s8 = gemm_product_seconds(&bw_req8, &bw_p8, &sm100, false, super::hooked::Hooks::default(), false).unwrap().unwrap();
+        let s64 = gemm_product_seconds(&bw_req64, &bw_p64, &sm100, false, super::hooked::Hooks::default(), false).unwrap().unwrap();
         assert!(s8 < s64, "Blackwell A-box pricing should price 8 rows ({s8}) below 64 rows ({s64})");
 
         // 2. Derived ring depth:
@@ -12383,7 +12390,7 @@ mod tests {
         for kind in [GemmKernelKind::GroupedGmm, GemmKernelKind::GroupedTgmm] {
             let req = base_req(kind, 512, 256, 256, 4);
             let p = derive_gemm_plan(req, sm90).unwrap();
-            let secs = gemm_plan_seconds(&req, &p, &sm90, GemmReads::NONE).unwrap();
+            let secs = gemm_product_seconds(&req, &p, &sm90, false, super::hooked::Hooks::default(), false).unwrap();
             assert!(secs.is_some_and(|v| v > 0.0), "{kind:?} should be priced: {secs:?}");
         }
     }
@@ -13435,7 +13442,7 @@ mod tests {
 
     #[test]
     fn sm103a_nvfp4_k96_triple_stage_and_tail_match_f64_across_1cta_and_2cta_behavioral_ptx_eval() {
-        use crate::codegen::cost::gemm_plan_seconds;
+        use crate::codegen::cost::gemm_product_seconds;
         use crate::codegen::gemm::GemmEpilogueScales;
         use crate::codegen::gemm::persistent::{Stage4GemmSpec, emit_stage4_gemm_ptx_with_facts};
         use crate::codegen::inst::{PtxInst, PtxStmt, Tcgen05Kind, parse_ptx_body};
@@ -13486,8 +13493,8 @@ mod tests {
         };
         let p_b300 = derive_gemm_plan(large_req, b300).unwrap();
         let p_b200 = derive_gemm_plan(large_req, b200).unwrap();
-        let t_b300 = gemm_plan_seconds(&large_req, &p_b300, &b300, GemmReads::NONE).unwrap().unwrap();
-        let t_b200 = gemm_plan_seconds(&large_req, &p_b200, &b200, GemmReads::NONE).unwrap().unwrap();
+        let t_b300 = gemm_product_seconds(&large_req, &p_b300, &b300, false, super::hooked::Hooks::default(), false).unwrap().unwrap();
+        let t_b200 = gemm_product_seconds(&large_req, &p_b200, &b200, false, super::hooked::Hooks::default(), false).unwrap().unwrap();
         assert!(t_b300 < t_b200, "B300 K=96 NVFP4 ({t_b300:.6e}s) must price faster than B200 K=64 ({t_b200:.6e}s)");
 
         // 2. Behavioral PTX execution + ptxas 13.4 certification across:

@@ -1025,10 +1025,14 @@ fn try_fuse_matmul_inner(
                     }
                     // A removed input program reads its stored root and
                     // sides, and writes the operand the bare launch reads.
+                    // When part of the prologue escapes (e.g. a kept widening cast),
+                    // the surviving producer still reads root and sides.
                     boundary_saved_bytes += graph.value_shape(target_val).byte_size().unwrap_or(0);
-                    boundary_saved_bytes += graph.value_shape(pro.root_val).byte_size().unwrap_or(0);
-                    boundary_saved_bytes += pro.hook.sides.iter().filter_map(|s| s.value)
-                        .filter_map(|v| graph.value_shape(v).byte_size()).sum::<u64>();
+                    if !any_kept {
+                        boundary_saved_bytes += graph.value_shape(pro.root_val).byte_size().unwrap_or(0);
+                        boundary_saved_bytes += pro.hook.sides.iter().filter_map(|s| s.value)
+                            .filter_map(|v| graph.value_shape(v).byte_size()).sum::<u64>();
+                    }
                     let (s_bytes, s_cnt) = crate::hook_build::severed_side_materialization_cost(
                         graph,
                         index,

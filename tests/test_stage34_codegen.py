@@ -631,7 +631,7 @@ def test_stage4_rows_family_direct_ptx_codegen_and_abi() -> None:
     # All remaining Stage 4 rows emitters emit valid ABI-certified PTX.
     bwd_msq = rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", backward=True, residual="add", has_stream_cotangent=True, row_width_hint=2560)
     bwd_inv = rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", backward=True, residual="add", has_stream_cotangent=True, stat_is_inv=True, row_width_hint=2560)
-    assert "_sinv" in bwd_inv["symbol"] and bwd_inv["symbol"] != bwd_msq["symbol"]
+    assert bwd_inv["symbol"].startswith("rime_rows_rmsnorm_bwd_bf16_") and bwd_inv["symbol"] != bwd_msq["symbol"]
     for bad_kw in (
         {"kind": "rmsnorm", "backward": False, "stat_is_inv": True},
         {"kind": "layernorm", "backward": True, "stat_is_inv": True},

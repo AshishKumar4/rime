@@ -1933,6 +1933,7 @@ pub(crate) fn finalize_stage4_plan_launches(
             splits: None,
             output_dims: Some(output_dims),
             gemm_launch: None,
+            gemm_price: None,
         });
     }
 
@@ -2016,6 +2017,7 @@ pub(crate) fn finalize_stage4_plan_launches(
         output_dims: Some(output_dims),
         splits: None,
         gemm_launch: None,
+        gemm_price: None,
     })
 }
 
