@@ -30,6 +30,9 @@ use crate::{Communicator, Gpu, Kernel, RuntimeError, Staging, Step, Stream, Tens
 pub struct Graph {
     gpu: Gpu,
     state: State,
+    /// Check each independent transport once, however often a collective
+    /// uses it. The run's captures retain it past the last submission.
+    communicators: Vec<Communicator>,
     /// Capture determines which loops can be controlled entirely by the device.
     waits_for_host: bool,
     cancel: Option<Cancellation>,
@@ -383,8 +386,6 @@ pub(crate) struct Executable {
     launchable: sys::CUgraphExec,
     /// The kernels its nodes launch.
     functions: Vec<Arc<EntryPoint>>,
-    /// Those its collectives are run with. NCCL waits for the graph to be gone before it destroys one.
-    communicators: Vec<Communicator>,
 }
 
 // SAFETY: the handles belong to the driver, which lets any thread use them, one at a time. They are used
@@ -405,7 +406,6 @@ impl Executable {
             graph,
             launchable: null_mut(),
             functions: Vec::new(),
-            communicators: Vec::new(),
         })
     }
 
@@ -667,17 +667,10 @@ impl Graph {
     /// The error that a communicator of the step is known to have met.
     pub(crate) fn check_communicators(&self) -> Result<(), RuntimeError> {
         Cancellation::check(self.cancel.as_ref())?;
-        match &self.state {
-            State::Unbuilt(prepared) => {
-                let mut captured = prepared.captured.iter();
-                captured.try_for_each(|captured| captured.among.check())
-            }
-            State::Built { executable, .. } => {
-                let mut communicators = executable.executables.iter().flat_map(|own| &own.communicators);
-                communicators.try_for_each(Communicator::check)
-            }
-            State::Lost => Err(RuntimeError::Unbuilt),
+        if matches!(self.state, State::Lost) {
+            return Err(RuntimeError::Unbuilt);
         }
+        self.communicators.iter().try_for_each(Communicator::check)
     }
 
     /// Borrow the buffers directly. The stream takes a lease on each for the life of its submission.
@@ -839,13 +832,13 @@ impl Graph {
             first: Executable::new(context)?,
         };
         prepared.bind(&layout, false)?;
+        let mut communicators = Vec::new();
         if collective {
             // No argument is among their tensors, so all their addresses are known.
             let mut found = Vec::new();
             collectives(&layout, &prepared.frame, &mut found);
-            for collective in &found {
-                collective.among.capture_status()?;
-            }
+            communicators = Communicator::distinct(found.iter().map(|op| &op.among));
+            communicators.iter().try_for_each(Communicator::capture_status)?;
             if !found.is_empty() {
                 prepared.registrations = Registration::groups(&found, prepared.registered.as_ref())?;
                 prepared.capture = Some(Capture::ready(gpu, found)?);
@@ -854,6 +847,7 @@ impl Graph {
         let graph = Self {
             gpu: gpu.clone(),
             state: State::Unbuilt(Box::new(prepared)),
+            communicators,
             waits_for_host: false,
             peers: None,
             cancel: collective.then(|| gpu.staging(size_of::<u32>()).map(|word| Cancellation(Arc::new(word)))).transpose()?,
@@ -1474,7 +1468,6 @@ impl Builder<'_> {
     ) -> Result<sys::CUgraphNode, DriverError> {
         let captured = &mut self.captured[self.at.collective];
         self.at.collective += 1;
-        self.executables[self.current].communicators.push(captured.among.clone());
         // Where NCCL had nothing to do, there is still something for others to wait for.
         let empty = captured.empty;
         let kind = match empty {

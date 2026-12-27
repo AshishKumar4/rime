@@ -221,7 +221,7 @@ fn programs_compute_the_same_however_they_are_split() {
 }
 
 fn dot(batch: &[(usize, usize)], contract: &[(usize, usize)]) -> Op {
-    Op::Dot(Dot { batch: batch.to_vec(), contract: contract.to_vec(), tf32: false })
+    Op::Dot(Dot { batch: batch.to_vec(), contract: contract.to_vec(), ..Dot::default() })
 }
 
 fn along(axes: &[Axis]) -> Dim {
@@ -550,25 +550,64 @@ fn sorted_eigenvectors_keep_their_global_rows() {
     }
 }
 
+fn b200() -> Target {
+    Target { device: Some(B200), ..Target::default() }
+}
+
+#[test]
+fn cards_of_one_architecture_split_at_their_own_rates() {
+    let program = Program::read(&crate::fixtures::read("mlp.1.27.3.mixed.mlirbc")).unwrap();
+    let card = |model: &str| Target {
+        model: model.into(),
+        device: Some(rime_xla::wire::DeviceTarget { sm_major: 9, sm_minor: 0, sm_count: 114, ..B200 }),
+        devices: vec![0],
+        ..Target::default()
+    };
+    let (pcie, mut nvl) = (card("NVIDIA H100 PCIe"), card("NVIDIA H100 NVL"));
+    nvl.device.as_mut().unwrap().sm_count = 132;
+    let options = Options::default();
+    let price = |target: &Target| partition(&program, &options, target, false).unwrap().speeds;
+    let (slow, fast) = (price(&pcie), price(&nvl));
+    assert!(slow.products < fast.products && slow.sent_at_start() < fast.sent_at_start());
+    assert_eq!(slow.slowest(), 64e9);
+    assert_eq!(fast.slowest(), 300e9);
+    let key = |target: &Target| crate::fingerprint::fingerprint(&program, &options, target);
+    assert_ne!(key(&pcie), key(&nvl));
+    assert_eq!(key(&pcie), key(&card("h100-pcie")));
+    let mut slice = pcie.clone();
+    slice.device.as_mut().unwrap().sm_count /= 2;
+    let half = price(&slice);
+    assert_eq!((2. * half.cores, 2. * half.products), (slow.cores, slow.products));
+    let ampere = |model: &str| Target {
+        device: Some(rime_xla::wire::DeviceTarget {
+            sm_major: 8, sm_minor: 0, arch_suffix: rime_xla::wire::ArchSuffix::Base, sm_count: 108, ..B200
+        }),
+        ..card(model)
+    };
+    let (pcie, sxm) = (ampere("NVIDIA A100-PCIE-40GB"), ampere("NVIDIA A100-SXM4-40GB"));
+    assert_eq!((price(&pcie).slowest(), price(&sxm).slowest()), (32e9, 300e9));
+    assert_ne!(key(&pcie), key(&sxm));
+}
+
 /// An exchange along axes goes as fast as the slowest link along them that the program says, and along those it says
 /// nothing of, as rime-facts has the devices' links.
 #[test]
 fn an_exchange_goes_over_the_slowest_link_along_its_axes() {
     let (rows, columns) = (Axis { stride: 2, size: 2 }, Axis { stride: 1, size: 2 });
     let grid = Grid::new(4, std::iter::empty(), [rows, columns]).expect("a grid");
-    let speeds = Speeds::of(Some(&B200), &[(vec![0, 0, 1, 1], 1e9)]);
+    let speeds = Speeds::of(&b200(), &[(vec![0, 0, 1, 1], 1e9)]);
     let along = |axis: Axis| grid.along(axis).collect::<Vec<usize>>();
     assert_eq!(speeds.link_rate(&grid.groups(&along(rows))), 1e9);
     assert_eq!(speeds.link_rate(&grid.groups(&along(columns))), 900e9);
     assert_eq!(speeds.link_rate(&grid.groups(&[along(rows), along(columns)].concat())), 1e9);
     assert_eq!(speeds.slowest(), 1e9);
     // What the caller measured is what the links are, faster than rime-facts has them or not.
-    assert_eq!(Speeds::of(Some(&B200), &[(vec![0, 0, 1, 1], 2e12)]).slowest(), 2e12);
-    assert_eq!(Speeds::of(Some(&B200), &[]).slowest(), 900e9);
+    assert_eq!(Speeds::of(&b200(), &[(vec![0, 0, 1, 1], 2e12)]).slowest(), 2e12);
+    assert_eq!(Speeds::of(&b200(), &[]).slowest(), 900e9);
     // Changing from a physical 2x3 grid to a 3x2 computation still
     // crosses the boundary between ranks two and three.
     let grid = Grid::new(6, std::iter::empty(), [Axis { stride: 1, size: 2 }]).unwrap();
-    let speeds = Speeds::of(Some(&B200), &[(vec![0, 0, 0, 1, 1, 1], 1e9)]);
+    let speeds = Speeds::of(&b200(), &[(vec![0, 0, 0, 1, 1, 1], 1e9)]);
     assert_eq!(speeds.link_rate(&grid.groups(&[1])), 1e9);
 }
 
@@ -976,7 +1015,7 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
         let is_gather = |step: &&Step| matches!(&step.action, Action::Exchange(what, _) | Action::Peer(what, _) if matches!(what.kind, Kind::AllGather { .. }));
         let gathers: Vec<&Step> = compiled.steps.iter().filter(is_gather).collect();
         let tensors: BTreeSet<usize> = gathers.iter().flat_map(|step| &step.writes).copied().collect();
-        let (waits, one) = exposed(&compiled.steps, &compiled.tensors, &Speeds::of(Some(&B200), &[]));
+        let (waits, one) = exposed(&compiled.steps, &compiled.tensors, &Speeds::of(&b200(), &[]));
         assert!(waits < 1.01 * one, "{waits} s of waiting, where an exchange takes {one}: {back} {memory:?}");
         (gathers.len(), tensors.len(), compiled.bytes())
     };
@@ -985,7 +1024,7 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
     let mut peers = on(None);
     peers.peers = (0..8).flat_map(|a| (0..8).map(move |b| (a, b))).collect();
     let direct = compile(program(false), &anywhere(), &peers).unwrap();
-    let (stall, first) = exposed(&direct.steps, &direct.tensors, &Speeds::of(Some(&B200), &[]));
+    let (stall, first) = exposed(&direct.steps, &direct.tensors, &Speeds::of(&b200(), &[]));
     assert!(first > 0.0 && stall <= first * 1.01, "{stall} seconds exposed for {first} seconds on the first layer");
     let (gathers, tensors, all) = compiled(true, Some(1 << 40), compile);
     assert_eq!((gathers, tensors), (LAYERS, LAYERS));
@@ -1011,20 +1050,31 @@ fn scanned(maker: &mut Maker, layers: u64, [batch, width]: [u64; 2], kept: bool,
     use Element::{F32, S32};
     let x = maker.param(F32, &[batch, width]);
     let weights = maker.param(F32, &[layers, width, width]);
-    let (first, last, direction, by) = if reverse {
+    let (first, last, direction, by) = if reverse && !kept {
         (layers as i64 - 1, 0, Compare::Ge, Binary::Subtract)
     } else {
         (0, layers as i64, Compare::Lt, Binary::Add)
     };
-    let state = [maker.splat(0, S32, &[], first), x];
+    let mut state = vec![maker.splat(0, S32, &[], first), x];
+    let stack = [layers, batch, width];
+    if kept { state.push(maker.splat(0, F32, &stack, 0)); }
     let (condition, turn) = (maker.body(&state), maker.body(&state));
     let counter = maker.program.bodies[condition].args[0];
     let limit = maker.splat(condition, S32, &[], last);
     let more = maker.op(condition, Op::Compare(direction), &[counter, limit], (Element::Pred, &[]));
     maker.program.bodies[condition].results = vec![more];
-    let [counter, x] = maker.program.bodies[turn].args[..] else { unreachable!("it has two") };
+    let args = &maker.program.bodies[turn].args;
+    let (counter, x) = (args[0], args[1]);
     let zero = maker.splat(turn, S32, &[], 0);
-    let layer = maker.op(turn, Op::DynamicSlice, &[weights, counter, zero, zero], (F32, &[1, width, width]));
+    // Reverse scans may count upward while using n-1-i as the actual
+    // index. Pipelining then carries that index beside its gather.
+    let index = if reverse && kept {
+        let last = maker.splat(turn, S32, &[], layers as i64 - 1);
+        maker.op(turn, Op::Binary(Binary::Subtract), &[last, counter], (S32, &[]))
+    } else {
+        counter
+    };
+    let layer = maker.op(turn, Op::DynamicSlice, &[weights, index, zero, zero], (F32, &[1, width, width]));
     let split = over(vec![along(&[]), along(&[DATA]), along(&[])]);
     let layer = if kept { maker.op(turn, Op::Constrain(split), &[layer], (F32, &[1, width, width])) } else { layer };
     let layer = maker.op(turn, Op::Reshape, &[layer], (F32, &[width, width]));
@@ -1035,7 +1085,16 @@ fn scanned(maker: &mut Maker, layers: u64, [batch, width]: [u64; 2], kept: bool,
     let y = if kept { maker.op(turn, Op::Constrain(rows), &[y], (F32, &[batch, width])) } else { y };
     let one = maker.splat(turn, S32, &[], 1);
     let next = maker.op(turn, Op::Binary(by), &[counter, one], (S32, &[]));
-    maker.program.bodies[turn].results = vec![next, y];
+    let mut outputs = vec![next, y];
+    if kept {
+        // The pipeliner pairs turns and peels one or two. Only the
+        // writes of both together cover this returned stack.
+        let before = maker.program.bodies[turn].args[2];
+        let row = maker.op(turn, Op::Reshape, &[y], (F32, &[1, batch, width]));
+        let after = maker.op(turn, Op::DynamicUpdateSlice, &[before, row, index, zero, zero], (F32, &stack));
+        outputs.push(after);
+    }
+    maker.program.bodies[turn].results = outputs;
     let results: Vec<Value> = state.iter().map(|value| maker.like(*value)).collect();
     maker.node(0, Op::While { condition, body: turn }, &state, results.clone());
     let mut program = maker.returns(&results[1..]);
@@ -1065,18 +1124,22 @@ fn gathers(steps: &[Step]) -> (u32, u32) {
 /// the loop stays as it was.
 #[test]
 fn a_loop_of_layers_gathers_the_next_layer_behind_its_work() {
-    for (layers, reverse) in (2..=5).flat_map(|n| [(n, false), (n, true)]) {
+    for (layers, reverse) in (2..=6).flat_map(|n| [(n, false), (n, true)]) {
         let mut maker = Maker::new(layers);
         let program = scanned(&mut maker, layers, [64, 8], true, reverse);
         // So small a turn hides no exchange: its loop gathers ahead where nothing is gathered before it.
         let ahead: Compiler = |program, options, target| {
-            let mut local = partition(&program, options, target.device.as_ref(), false)?;
+            let mut local = partition(&program, options, target, false)?;
             if target.device.is_some() {
                 assert!(crate::next::ahead(&mut local)?, "a loop that gathers ahead");
             }
             finish(local, (target, options.deterministic), String::new())
         };
-        check_by(&program, &anywhere(), &mut maker, &format!("{layers} layers"), (|_| None, ahead));
+        let compiled = check_by(&program, &anywhere(), &mut maker, &format!("{layers} layers"), (|_| None, ahead));
+        if let Some(first) = compiled.steps.iter().position(|step| matches!(step.action, Action::Loop { .. })) {
+            let stack = compiled.outputs[1];
+            assert!(!compiled.steps[..first].iter().any(|step| step.writes.contains(&stack)));
+        }
     }
     let shape = [1 << 16, 4096];
     for (layers, reverse) in [(6, false), (7, false), (6, true), (7, true)] {
@@ -1095,7 +1158,7 @@ fn a_loop_of_layers_gathers_the_next_layer_behind_its_work() {
             _ => None,
         });
         let turn = turn.expect("a loop of pairs of turns");
-        let (waits, one) = exposed(turn, &compiled.tensors, &Speeds::of(Some(&B200), &[]));
+        let (waits, one) = exposed(turn, &compiled.tensors, &Speeds::of(&b200(), &[]));
         assert!(waits < 0.5 * one, "{layers}: {waits} s of waiting in a turn, where an exchange takes {one}");
         // One layer's weights less than the loop that gathers ahead has: it gathers in each turn, after nothing.
         let tight = compiled.bytes() - 1;
@@ -1122,7 +1185,7 @@ fn an_exchange_goes_behind_a_kernel_where_nothing_is_shared() {
     let compiled = compile(program, &anywhere(), &on).expect("a program");
     let found = exchanges(&compiled.steps);
     assert!(matches!(found[..], [Kind::AllGather { .. }]), "{found:?}");
-    let (waits, one) = exposed(&compiled.steps, &compiled.tensors, &Speeds::of(Some(&B200), &[]));
+    let (waits, one) = exposed(&compiled.steps, &compiled.tensors, &Speeds::of(&b200(), &[]));
     assert!(waits < 0.01 * one, "{waits} s of waiting, where the exchange takes {one}: {:#?}", compiled.steps);
 }
 
@@ -1169,7 +1232,7 @@ fn composites_stay_whole_where_devices_have_whole_rows() {
         let mut dims = vec![along(&[]), along(&[])];
         dims[dim] = along(&[DATA]);
         program.functions[0].params[0].sharding = Some(over(dims));
-        let local = partition(&program, &anywhere(), None, true).expect("what a device does");
+        let local = partition(&program, &anywhere(), &Target::default(), true).expect("what a device does");
         let nodes = local.program.bodies.iter().flat_map(|body| &body.nodes);
         assert_eq!(nodes.filter(|node| matches!(node.op, Op::Composite(_))).count(), usize::from(stays));
         check(&program, &anywhere(), &mut maker, "sums");

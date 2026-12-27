@@ -231,7 +231,8 @@ fn rename(step: &mut Step, names: &mut HashMap<usize, usize>, tensors: &mut Vec<
         }
     };
     step.reads.iter_mut().chain(&mut step.writes).for_each(&mut is);
-    if let Action::Loop { until, steps, .. } = &mut step.action {
+    if let Action::Loop { until, steps, stacks, .. } = &mut step.action {
+        for stack in stacks { is(&mut stack.tensor); }
         if let Until::Zero(flag) = until {
             is(flag);
         }
@@ -446,14 +447,14 @@ fn disjoint_exchanges_overlap_and_a_shared_rank_orders_them() {
     use crate::number::Element;
     use crate::program::{Shape, Space};
     let shape = Shape { element: Element::U8, dims: vec![1024] };
-    let tensor = Tensor { shape: shape.clone(), constant: None, space: Space::Device, origin: None, within: None };
+    let tensor = Tensor { shape: shape.clone(), constant: None, space: Space::Device, in_workspace: true, origin: None, within: None };
     let tensors = vec![tensor; 6];
     let exchange = |i, pairs: Vec<(u32, u32)>| {
         let joined: Vec<_> = pairs.iter().map(|&(a, b)| [a, b]).collect();
         let groups = crate::exchange::together(4, joined.iter().map(|pair| &pair[..]));
         Step {
             action: Action::Exchange(Exchange { kind: Kind::Permute(pairs), groups }, vec![shape.clone()]),
-            reads: vec![i], writes: vec![i + 1],
+            reads: vec![i], writes: vec![i + 1], definitions: Vec::new(),
         }
     };
     let steps = [
@@ -461,7 +462,7 @@ fn disjoint_exchanges_overlap_and_a_shared_rank_orders_them() {
         exchange(2, vec![(2, 3)]),
         exchange(4, vec![(0, 2), (1, 3)]),
     ];
-    let speeds = Speeds::of(None, &[]);
+    let speeds = Speeds::of(&crate::compile::Target::default(), &[]);
     let times = Times::of(&steps, &|_| false, &Uses::of(&steps, &tensors), &speeds);
     assert_eq!(times.begins[0], times.begins[1]);
     assert!(times.begins[2] >= times.ends[0] && times.begins[2] >= times.ends[1]);

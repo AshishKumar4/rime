@@ -113,7 +113,8 @@ unsafe fn capture(
 pub(crate) struct Captured {
     /// Null once it is part of a step's.
     pub(crate) graph: sys::CUgraph,
-    pub(crate) among: Communicator,
+    /// NCCL destroys a communicator only after its last graph has gone.
+    _among: Communicator,
     /// Whether it calls the host or uses events, which CUDA runs in no loop of a graph: NCCL's graph does where it
     /// reaches another machine.
     pub(crate) calls_host: bool,
@@ -151,7 +152,7 @@ impl Captured {
         let ended = unsafe { sys::cuStreamEndCapture(stream, &mut graph) }.result();
         let mut captured = Self {
             graph,
-            among: among.clone(),
+            _among: among.clone(),
             calls_host: false,
             empty: false,
             context: context.clone(),

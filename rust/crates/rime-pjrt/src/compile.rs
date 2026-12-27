@@ -8,6 +8,8 @@
 //! then finds which operations need their order and packs what only they see, and
 //! its checker accepts the plan before anything runs by it.
 
+mod stacks;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -39,6 +41,9 @@ pub struct Target {
     /// The device whose kernels to use, and the only thing to use; `None` where every operation is computed by its
     /// definition.
     pub device: Option<DeviceTarget>,
+    /// Driver device name, where known. Cards of one compute capability
+    /// can have different memory, tensor core and interconnect rates.
+    pub model: String,
     /// Devices that programs can run on.
     pub devices: Vec<i64>,
     /// Directed physical device pairs that can address one another.
@@ -51,6 +56,19 @@ pub struct Target {
 }
 
 impl Target {
+    /// The catalog part used for pricing. An offline compile that names
+    /// only the architecture uses its representative part.
+    pub(crate) fn sku(&self) -> Option<String> {
+        let sm = self.device?.to_target_sm()?;
+        if self.model.is_empty() {
+            return rime_facts::quote::sku_of(sm).map(str::to_owned);
+        }
+        // The link catalog also distinguishes form factors without
+        // their own compute entry (notably A100 PCIe).
+        Some(rime_facts::quote::sku_of_device(&self.model, None, false)
+            .unwrap_or_else(|| self.model.clone()))
+    }
+
     /// All ranks of a group must be able to write each other's devices.
     /// Singleton groups only move their own data.
     fn direct(&self, devices: &[i64], what: &Exchange) -> bool {
@@ -98,8 +116,7 @@ pub struct Compiled {
     pub aliases: Vec<Option<usize>>,
     /// The same for the same program, options and target, whatever its values are called.
     pub fingerprint: String,
-    /// The tensors of loops' states that each turn writes one row of, at its count: the stacks of a scan.
-    pub stacked: Vec<usize>,
+    pub(crate) sku: Option<String>,
 }
 
 /// Memory that steps work on.
@@ -111,6 +128,9 @@ pub struct Tensor {
     /// The memory it is in. One in the host's that the caller does not give is the executable's, apart from the plan's,
     /// as what the program offloads there is (`spaces`).
     pub space: Space,
+    /// Whether this allocation is charged to the planned workspace.
+    /// A view owns no allocation and inherits its root's charge.
+    pub in_workspace: bool,
     /// Where what it holds was made, where the program says.
     pub origin: Option<Origin>,
     /// The root tensor and byte offset of a view. An in-place update may write the view once
@@ -139,6 +159,15 @@ pub struct Step {
     pub action: Action,
     pub reads: Vec<usize>,
     pub writes: Vec<usize>,
+    /// Logical definitions by write position. Physical slots can be
+    /// renamed and reused after this step without losing provenance.
+    pub(crate) definitions: Vec<(usize, Value)>,
+}
+
+impl Step {
+    fn copy(from: usize, to: usize) -> Self {
+        Self { action: Action::Copy, reads: vec![from], writes: vec![to], definitions: Vec::new() }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -161,7 +190,13 @@ pub enum Action {
     Peer(Exchange, Vec<Shape>),
     /// Steps taken in order, again and again. It reads and writes what they do, but for tensors of its `own`, which hold
     /// nothing from one turn to the next.
-    Loop { until: Until, own: Vec<usize>, steps: Vec<Step> },
+    Loop {
+        until: Until,
+        own: Vec<usize>,
+        steps: Vec<Step>,
+        /// State slots this loop stacks, in state order.
+        stacks: Vec<Stack>,
+    },
     /// Sends the first tensor it reads to the host on `channel`, or receives from there the first it writes where it is
     /// not `to_host`, with whatever the host does with that ([`client::Transfers`](crate::client::Transfers)). Of the
     /// others, tokens, of no bytes, what it reads orders it after what wrote them, and what it writes, what reads them
@@ -169,6 +204,15 @@ pub enum Action {
     Transfer { channel: i64, to_host: bool },
     /// The same storage after a cut in the optimization schedule.
     Barrier,
+}
+
+#[derive(Clone, Debug)]
+pub struct Stack {
+    pub tensor: usize,
+    /// Whether the writer is independent of the previous occupant.
+    pub complete: bool,
+    /// For a removed seed, how many in-place launches finish coverage.
+    pub suffix: Option<usize>,
 }
 
 /// How long a loop goes on.
@@ -239,7 +283,7 @@ fn each_way(
     let ordered = (!options.devices.is_empty()).then(|| Target { devices: options.devices.clone(), ..target.clone() });
     let target = ordered.as_ref().unwrap_or(target);
     for hoist in [true, false] {
-        let local = partition(program, options, target.device.as_ref(), hoist)?;
+        let local = partition(program, options, target, hoist)?;
         let hoists = local.hoists;
         let mut tries = Vec::with_capacity(2);
         if target.device.is_some() {
@@ -288,7 +332,7 @@ pub(crate) fn finish(
     }
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let hosted = crate::spaces::hosted(&local.program)?;
-    let stacked = stacked(&local.program);
+    let stacks = stacks::analyze(&local.program);
     let mut main = frames(&mut local, (target, deterministic), &mut without, &mut declined, &mut refused)?;
     // Of what nothing here computes, only what runs is refused: a composite a kernel takes never runs its definition.
     let unknown = crate::frames::unknown(&local.program, &main);
@@ -314,7 +358,9 @@ pub(crate) fn finish(
         let updated = HashMap::new();
         let program = &mut local.program;
         let constants = crate::flat::constants(program);
-        let mut fuser = Fuser { program, parallel, views, constants, viewable, updated, refused, hosted };
+        let mut fuser = Fuser {
+            program, parallel, views, constants, viewable, updated, refused, hosted, fresh: &stacks.fresh,
+        };
         main = fuser.frame(main);
         if !fuser.refused.is_empty() {
             let refused: Vec<String> = without.into_iter().chain(fuser.refused).collect();
@@ -322,7 +368,7 @@ pub(crate) fn finish(
         }
         views = fuser.views;
     }
-    place(local, main, views, (hosted, stacked), target, fingerprint)
+    place(local, main, views, (hosted, stacks), target, fingerprint)
 }
 
 /// Gives every value that is used a tensor, and says what each step does with them.
@@ -341,6 +387,7 @@ struct Placer<'p> {
     /// Values in the host's memory (`spaces`), and the tensors that the caller gives.
     hosted: HashSet<Value>,
     given: BTreeSet<usize>,
+    stacks: stacks::Stacks,
 }
 
 /// Where a frame's result goes.
@@ -353,7 +400,8 @@ struct Goal {
 
 impl Placer<'_> {
     fn add(&mut self, shape: &Shape, constant: Option<Constant>, memory: Memory, space: Space) -> usize {
-        self.tensors.push(Tensor { shape: shape.clone(), constant, space, origin: None, within: None });
+        let in_workspace = matches!(memory, Memory::Workspace { .. });
+        self.tensors.push(Tensor { shape: shape.clone(), constant, space, in_workspace, origin: None, within: None });
         self.memory.push(memory);
         self.tensors.len() - 1
     }
@@ -642,9 +690,11 @@ impl Placer<'_> {
             }
         }
         let mut steps = Vec::with_capacity(frame.work.len());
+        let mut assembly = stacks::Assembly::default();
         for work in frame.work {
-            self.work(work, &mut steps)?;
+            self.work(work, &mut steps, &mut assembly)?;
         }
+        assembly.elide(&mut steps);
         // Those that are what the frame started from may be gone once others are in place.
         let mut late = Vec::new();
         for (value, goal) in results.iter().zip(goals) {
@@ -654,17 +704,17 @@ impl Placer<'_> {
             }
             if goals.iter().any(|other| other.old == Some(self.views.viewed(*value).0)) {
                 let between = self.fresh(*value);
-                steps.push(Step { action: Action::Copy, reads: vec![from], writes: vec![between] });
-                late.push(Step { action: Action::Copy, reads: vec![between], writes: vec![goal.tensor] });
+                steps.push(Step::copy(from, between));
+                late.push(Step::copy(between, goal.tensor));
             } else {
-                late.push(Step { action: Action::Copy, reads: vec![from], writes: vec![goal.tensor] });
+                late.push(Step::copy(from, goal.tensor));
             }
         }
         steps.append(&mut late);
         Ok(steps)
     }
 
-    fn work(&mut self, work: Work, steps: &mut Vec<Step>) -> Result<(), Error> {
+    fn work(&mut self, work: Work, steps: &mut Vec<Step>, assembly: &mut stacks::Assembly) -> Result<(), Error> {
         let updates = work.updates();
         let Work { reads, writes, doing } = work;
         if matches!(&doing, Doing::Node(Node { op: Op::Constant(_) | Op::PartitionId, .. })) {
@@ -675,7 +725,7 @@ impl Placer<'_> {
         // Where a result is wanted that updates something else, that is there first.
         for (write, read) in updates {
             if from[read] != to[write] {
-                steps.push(Step { action: Action::Copy, reads: vec![from[read]], writes: vec![to[write]] });
+                steps.push(Step::copy(from[read], to[write]));
                 from[read] = to[write];
             }
         }
@@ -707,7 +757,7 @@ impl Placer<'_> {
                             if self.is_given(from[nth]) || from[..nth].contains(&from[nth]) {
                                 let shape = self.tensors[from[nth]].shape.clone();
                                 let own = self.workspace(&shape);
-                                steps.push(Step { action: Action::Copy, reads: vec![from[nth]], writes: vec![own] });
+                                steps.push(Step::copy(from[nth], own));
                                 from[nth] = own;
                             }
                         }
@@ -716,7 +766,24 @@ impl Placer<'_> {
                 }
             }
             Doing::Loop { turns, body } => {
-                return self.turns(turns, body, &to, steps);
+                if matches!(turns, Turns::Count(_)) {
+                    assembly.begin(&self.stacks.fresh, &writes, &to, steps.len());
+                }
+                self.turns(turns, body, &to, steps)?;
+                let Some(Step { action: Action::Loop { stacks, .. }, writes: slots, definitions, .. }) = steps.last_mut()
+                else { unreachable!() };
+                for (&value, tensor) in writes.iter().zip(to) {
+                    let source = if let Some(&row) = self.stacks.results.get(&value) {
+                        stacks.push(Stack { tensor, complete: false, suffix: None });
+                        row
+                    } else { value };
+                    if self.program.origins.contains_key(&source)
+                        && let Some(position) = slots.iter().position(|&id| id == tensor)
+                    {
+                        definitions.push((position, source));
+                    }
+                }
+                return Ok(());
             }
             Doing::Transfer { channel, to_host } => Action::Transfer { channel, to_host },
             Doing::Zero => Action::Zero,
@@ -736,10 +803,12 @@ impl Placer<'_> {
                     arms.push(self.turn(first, Until::Zero(flag), turn));
                     to.push(flag);
                 }
-                Action::Loop { until: Until::Choice, own: Vec::new(), steps: arms }
+                Action::Loop { until: Until::Choice, own: Vec::new(), steps: arms, stacks: Vec::new() }
             }
         };
-        steps.push(Step { action, reads: from, writes: to });
+        assembly.finish(&writes, &to, steps.len());
+        let definitions = writes.into_iter().enumerate().filter(|(_, v)| self.program.origins.contains_key(v)).collect();
+        steps.push(Step { action, reads: from, writes: to, definitions });
         Ok(())
     }
 
@@ -789,7 +858,7 @@ impl Placer<'_> {
         {
             reads.push(flag);
         }
-        Step { action: Action::Loop { until, own, steps: turn }, reads, writes }
+        Step { action: Action::Loop { until, own, steps: turn, stacks: Vec::new() }, reads, writes, definitions: Vec::new() }
     }
 
     /// The kernel for `plain`, made once.
@@ -852,13 +921,13 @@ impl Placer<'_> {
         &mut self,
         steps: Vec<Step>,
         most: Option<u64>,
+        speeds: &Speeds,
     ) -> Result<(Vec<Step>, Schedule), Error> {
-        let speeds = Speeds::of(self.device, &self.program.links);
-        let (steps, schedule) = self.prefetched(steps, most, &speeds)?;
+        let (steps, schedule) = self.prefetched(steps, most, speeds)?;
         let Some(budget) = most else { return Ok((steps, schedule)) };
         let mut bytes = footprint(&self.tensors, &self.memory, schedule.workspace()?);
         if bytes <= budget { return Ok((steps, schedule)); }
-        let mut releases = ahead::Releases::new(&steps, &self.tensors, &self.memory, &speeds)?;
+        let mut releases = ahead::Releases::new(&steps, &self.tensors, &self.memory, speeds)?;
         let known = self.tensors.len();
         let mut best = None;
         // The live profile proposes cuts. Only a strict reduction in the
@@ -993,38 +1062,16 @@ impl Compiled {
     }
 }
 
-/// The states of `program`'s counted loops, which is as `flat` has it, that each turn writes one row of at its count,
-/// as a scan stacks what each of its turns makes: their values after the loop.
-fn stacked(program: &Program) -> HashSet<Value> {
-    let fixed = crate::flat::constants(program);
-    let mut stacked = HashSet::new();
-    for node in program.bodies.iter().flat_map(|body| &body.nodes) {
-        let Op::While { condition, body } = node.op else { continue };
-        let Some(counted) = crate::flat::counted(program, (condition, body), &node.operands, &fixed) else { continue };
-        let turn = &program.bodies[body];
-        let counter = turn.args[counted.nth];
-        for (nth, result) in turn.results.iter().enumerate() {
-            let made = turn.nodes.iter().find(|made| made.results.contains(result));
-            let Some(Node { op: Op::DynamicUpdateSlice, operands, .. }) = made else { continue };
-            let [into, _, at, rest @ ..] = &operands[..] else { continue };
-            if *into == turn.args[nth] && *at == counter && rest.iter().all(|start| fixed.get(start) == Some(&0)) {
-                stacked.insert(node.results[nth]);
-            }
-        }
-    }
-    stacked
-}
-
 /// Gives `main` its arguments and results, and all that it computes a place.
 fn place(
     local: Local,
     mut main: Frame,
     views: Views,
-    (hosted, stacked): (HashSet<Value>, HashSet<Value>),
+    (hosted, stacks): (HashSet<Value>, stacks::Stacks),
     target: &Target,
     fingerprint: String,
 ) -> Result<Compiled, Error> {
-    let Local { program, inputs: input_splits, outputs: output_splits, .. } = local;
+    let Local { program, inputs: input_splits, outputs: output_splits, speeds, .. } = local;
     let mut placer = Placer {
         program: &program,
         device: target.device.as_ref(),
@@ -1036,6 +1083,7 @@ fn place(
         kernels: HashMap::new(),
         inside: BTreeSet::new(),
         hosted,
+        stacks,
         given: BTreeSet::new(),
     };
     for (param, own) in main.args.iter().zip(&program.main().params) {
@@ -1086,14 +1134,13 @@ fn place(
     let results = main.results.iter().map(|value| program.values[*value].clone()).collect();
     let steps = placer.steps(main, &goals)?;
     let (steps, schedule) = if target.device.is_some() {
-        placer.held(steps, target.memory)?
+        placer.held(steps, target.memory, &speeds)?
     } else {
         let schedule = placer.plan(&steps)?;
         (steps, schedule)
     };
     let workspace = schedule.workspace()?;
     let external = footprint(&placer.tensors, &placer.memory, 0);
-    let stacked = stacked.iter().filter_map(|value| placer.of.get(&placer.views.is(*value)).copied()).collect();
     let tensors = placer.tensors;
     let splits = (input_splits, output_splits);
     Ok(Compiled {
@@ -1109,7 +1156,7 @@ fn place(
         splits,
         aliases,
         fingerprint,
-        stacked,
+        sku: target.sku(),
     })
 }
 

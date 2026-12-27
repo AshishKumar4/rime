@@ -108,6 +108,7 @@ struct Frame {
     ops: Vec<Vec<Access>>,
     barriers: HashMap<usize, usize>,
     turns: Vec<(usize, usize)>,
+    assembly: placement::Assembly,
 }
 
 impl Recording<'_> {
@@ -140,7 +141,9 @@ impl Recording<'_> {
             waits.dedup();
             accesses.extend(waits.into_iter().map(read));
         }
-        frame.ops.push(placement::whole(&accesses, |id| self.root(id)));
+        let mut whole = placement::whole(&accesses, |id| self.root(id));
+        frame.assembly.apply(&mut whole);
+        frame.ops.push(whole);
     }
 
     fn close(&mut self, frame: Frame) -> Result<usize, Error> {
@@ -300,7 +303,9 @@ impl Recording<'_> {
                 Action::Barrier => {
                     let token = self.place(frame.id, 0);
                     let slots = step.reads.iter().copied().filter(|&id| self.bytes(id) > 0);
-                    self.push(frame, slots.clone().map(read).chain([write(token)]).collect());
+                    let waits = slots.clone().map(|id| frame.assembly.dependency(id, self.root(id)));
+                    let accesses = waits.chain([write(token)]).collect();
+                    self.push(frame, accesses);
                     for id in slots { frame.barriers.insert(self.root(id), token); }
                 }
                 Action::Transfer { to_host, .. } => {
@@ -311,13 +316,16 @@ impl Recording<'_> {
                 Action::Loop { until: Until::Choice, steps, .. } => {
                     let mut arms = Vec::new();
                     for arm in steps {
-                        let Action::Loop { until, own, steps } = &arm.action else { unreachable!() };
+                        let Action::Loop { until, own, steps, .. } = &arm.action else { unreachable!() };
                         arms.push(self.turn(frame, own, steps, *until)?);
                     }
                     placement::alternatives(&arms, frame.ops.last_mut().expect("a choice has an arm"));
                 }
                 Action::Loop { until: Until::Count(0), .. } => {}
-                Action::Loop { until, own, steps } => { self.turn(frame, own, steps, *until)?; }
+                Action::Loop { until, own, steps, stacks } => {
+                    frame.assembly.begin(stacks.iter().filter_map(|s| Some((s.tensor, s.suffix?))));
+                    self.turn(frame, own, steps, *until)?;
+                }
                 Action::Define(_) => unreachable!("all device operations have been lowered"),
             }
         }
