@@ -32,6 +32,8 @@ use crate::sharding::{Axis, Dim, Sharding, Split};
 
 /// What the bytes say they are.
 const DOMAIN: &str = "rime.pjrt.executable";
+const TOPOLOGY_DOMAIN: &str = "rime.pjrt.topology";
+const TOPOLOGY_FORMAT: u32 = 1;
 
 /// The layout of what follows the domain, which changes whenever a type here does.
 const FORMAT: u32 = 15;
@@ -131,8 +133,73 @@ fn whole(bytes: &[u8]) -> Result<(Compiled, Made, Option<DeviceTarget>), Error> 
     Ok((compiled, made, made_for))
 }
 
+/// Serializes an offline or live topology description for caching and cross-process transfer.
+pub(crate) fn write_topology(
+    name: &str,
+    version: &str,
+    target: &crate::compile::Target,
+) -> Result<Vec<u8>, Error> {
+    let mut out = Writer::default();
+    out.text(TOPOLOGY_DOMAIN);
+    TOPOLOGY_FORMAT.put(&mut out)?;
+    out.text(env!("CARGO_PKG_VERSION"));
+    out.text(BUILD);
+    out.text(name);
+    out.text(version);
+    target.device.put(&mut out)?;
+    out.text(&target.model);
+    list(&target.devices, &mut out)?;
+    target.topology.process.put(&mut out)?;
+    list(target.topology.owners(), &mut out)?;
+    let peers: Vec<(i64, i64)> = target.peers.iter().copied().collect();
+    list(&peers, &mut out)?;
+    target.memory.put(&mut out)?;
+    Ok(out.bytes)
+}
+
+/// Deserializes a topology description produced by [`write_topology`].
+pub(crate) fn read_topology(bytes: &[u8]) -> Result<(String, String, crate::compile::Target), Error> {
+    let mut from = Reader { bytes, at: 0, kernels: Vec::new() };
+    let domain: String = from.field("domain")?;
+    if domain != TOPOLOGY_DOMAIN {
+        return Err(Error::invalid("the bytes are not a serialized topology of Rime"));
+    }
+    let format: u32 = from.field("format")?;
+    let version: String = from.field("version")?;
+    let made_by: String = from.field("build")?;
+    if (format, version.as_str(), made_by.as_str()) != (TOPOLOGY_FORMAT, env!("CARGO_PKG_VERSION"), BUILD) {
+        let own = env!("CARGO_PKG_VERSION");
+        return Err(Error::invalid(format!(
+            "the topology was serialized by Rime {version} of format {format}, build {made_by}, and this plugin is \
+             Rime {own} of format {TOPOLOGY_FORMAT}, build {BUILD}"
+        )));
+    }
+    let name: String = from.field("name")?;
+    let platform_version: String = from.field("platform_version")?;
+    let device: Option<DeviceTarget> = from.field("device")?;
+    let model: String = from.field("model")?;
+    let devices: Vec<i64> = from.field("devices")?;
+    let process: i32 = from.field("process")?;
+    let owners: Vec<crate::cluster::Location> = from.field("owners")?;
+    let peers: Vec<(i64, i64)> = from.field("peers")?;
+    let memory: Option<u64> = from.field("memory")?;
+    if from.at != bytes.len() {
+        return Err(Error::invalid(format!("{} bytes follow the serialized topology", bytes.len() - from.at)));
+    }
+    let target = crate::compile::Target {
+        device,
+        model,
+        devices,
+        topology: crate::cluster::Topology::with_owners(process, owners),
+        peers: peers.into_iter().collect(),
+        memory,
+        kernels: crate::kernel::Kernels::default(),
+    };
+    Ok((name, platform_version, target))
+}
+
 /// Calls `visit` with each kernel that `steps` and the loops among them launch.
-fn each_kernel<'s>(steps: &'s [Step], visit: &mut impl FnMut(&'s Arc<Kernel>)) {
+pub(crate) fn each_kernel<'s>(steps: &'s [Step], visit: &mut impl FnMut(&'s Arc<Kernel>)) {
     for step in steps {
         match &step.action {
             Action::Launch(kernel) => visit(kernel),
@@ -467,8 +534,9 @@ fields!(DeviceTarget {
 });
 variants!(ArchSuffix { 0 => Base, 1 => Accelerated });
 
-use crate::cluster::{Answer, Node as Process, Question};
+use crate::cluster::{Answer, Location, Node as Process, Question};
 use crate::exchange::Message;
+fields!(Location { process, ordinal, partition });
 fields!(Process { process, partition, count, model, device, memory, links, build, host, namespace, addresses });
 fields!(Question { session, owners, ticket, rank, message });
 fields!(Answer { ticket, values, error, lost });

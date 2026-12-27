@@ -2943,9 +2943,63 @@ fn codegen_plan_attention_launch<'py>(
         Some("output") => BackwardMakes { key_grads: false, query_grads: false, bias_grads: false, delta_of_output: true, adds_query_grads: false, ordered_band: false },
         Some(other) => return Err(val_err(format!("unknown attention delta_form {other:?}"))),
     };
+    let declined = |reason: String| -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("admitted", false)?;
+        d.set_item("reason", reason)?;
+        d.set_item("family", py.None())?;
+        d.set_item("block_q", 0u32)?;
+        d.set_item("block_kv", 0u32)?;
+        d.set_item("head_dim", 0u32)?;
+        d.set_item("value_dim", 0u32)?;
+        d.set_item("gqa_ratio", 0u32)?;
+        d.set_item("gqa_packed_q", false)?;
+        d.set_item("gqa_group_tile", 0u32)?;
+        d.set_item("uses_tensor_core", false)?;
+        d.set_item("stages", 0u32)?;
+        d.set_item("threads_per_block", 0u32)?;
+        d.set_item("smem_bytes", 0u32)?;
+        d.set_item("tmem_columns", 0u32)?;
+        d.set_item("kv_splits", 0u32)?;
+        d.set_item("page_size", 0u32)?;
+        d.set_item("swizzle", py.None())?;
+        Ok(d)
+    };
+    let mma_dtype = match parse_mma_dtype(dtype) {
+        Ok(dt) => dt,
+        Err(_)
+            if matches!(
+                dtype,
+                "f64"
+                    | "float64"
+                    | "fp64"
+                    | "i8"
+                    | "int8"
+                    | "u8"
+                    | "uint8"
+                    | "i16"
+                    | "int16"
+                    | "u16"
+                    | "uint16"
+                    | "i32"
+                    | "int32"
+                    | "u32"
+                    | "uint32"
+                    | "i64"
+                    | "int64"
+                    | "u64"
+                    | "uint64"
+                    | "bool"
+                    | "pred"
+            ) =>
+        {
+            return declined(format!("unsupported MMA dtype {dtype:?}"));
+        }
+        Err(err) => return Err(err),
+    };
     let req = AttentionPlanRequest {
         kind: parse_attention_schedule_kind(kind)?,
-        dtype: parse_mma_dtype(dtype)?,
+        dtype: mma_dtype,
         batch,
         seq_q,
         seq_kv,
@@ -3037,26 +3091,7 @@ fn codegen_plan_attention_launch<'py>(
             d.set_item("page_size", plan.page_size)?;
             d.set_item("swizzle", plan.swizzle.tag())?;
         }
-        Err(EmitError::Plan(reason)) => {
-            d.set_item("admitted", false)?;
-            d.set_item("reason", format!("{reason:?}"))?;
-            d.set_item("family", py.None())?;
-            d.set_item("block_q", 0u32)?;
-            d.set_item("block_kv", 0u32)?;
-            d.set_item("head_dim", 0u32)?;
-            d.set_item("value_dim", 0u32)?;
-            d.set_item("gqa_ratio", 0u32)?;
-            d.set_item("gqa_packed_q", false)?;
-            d.set_item("gqa_group_tile", 0u32)?;
-            d.set_item("uses_tensor_core", false)?;
-            d.set_item("stages", 0u32)?;
-            d.set_item("threads_per_block", 0u32)?;
-            d.set_item("smem_bytes", 0u32)?;
-            d.set_item("tmem_columns", 0u32)?;
-            d.set_item("kv_splits", 0u32)?;
-            d.set_item("page_size", 0u32)?;
-            d.set_item("swizzle", py.None())?;
-        }
+        Err(EmitError::Plan(reason)) => return declined(format!("{reason:?}")),
         Err(err @ EmitError::Internal(_)) => return Err(emit_err("attention launch plan", err)),
     }
     Ok(d)

@@ -187,8 +187,12 @@ const fn is_each(op: &Op) -> bool {
 /// The constants that `node` makes, where constants alone make it, the reference computes it, and what they hold is no
 /// more than its operands hold: as many bytes, or one element where it makes one value everywhere.
 fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Result<Option<Vec<Literal>>, Error> {
-    if matches!(node.op, Op::Reshape) && program.values[node.operands[0]].element != program.values[node.results[0]].element {
-        // A repeated complex element need not have two identical lanes.
+    if (matches!(node.op, Op::Reshape)
+        && program.values[node.operands[0]].element != program.values[node.results[0]].element)
+        || (matches!(node.op, Op::Bitcast)
+            && program.values[node.operands[0]].element.width() != program.values[node.results[0]].element.width())
+    {
+        // A repeated wide element need not have identical sub-elements or lanes.
         return Ok(None);
     }
     let computes = !matches!(

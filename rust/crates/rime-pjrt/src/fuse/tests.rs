@@ -3623,3 +3623,141 @@ fn fused_inplace_accumulate_aliases_dead_accumulator_in_compiled_pjrt_placement(
         &step.action, Action::Launch(kernel) if kernel.name == "rime.gemm" && !kernel.updates.is_empty()
     )));
 }
+
+/// Compensated TwoSum `stablehlo.reduce` with `stablehlo.optimization_barrier` compiles to GPU
+/// loops without folding `(a + b) - a` away, preserving the rounding error term on both host and
+/// emulated GPU execution.
+#[test]
+fn compensated_reduce_with_optimization_barrier_preserves_error_term() {
+    let mlir = r#"
+module @jit_twosum attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} {
+  func.func public @main(%arg0: tensor<2xf32>, %arg1: tensor<2xf32>, %arg2: tensor<f32>, %arg3: tensor<f32>) -> (tensor<f32>, tensor<f32>) {
+    %0:2 = stablehlo.reduce(%arg0 init: %arg2), (%arg1 init: %arg3) across dimensions = [0] : (tensor<2xf32>, tensor<2xf32>, tensor<f32>, tensor<f32>) -> (tensor<f32>, tensor<f32>)
+     reducer(%arg4: tensor<f32>, %arg6: tensor<f32>) (%arg5: tensor<f32>, %arg7: tensor<f32>)  {
+      %1:2 = stablehlo.optimization_barrier %arg4, %arg6 : tensor<f32>, tensor<f32>
+      %2 = stablehlo.add %1#0, %1#1 : tensor<f32>
+      %3 = stablehlo.subtract %2, %1#0 : tensor<f32>
+      %4 = stablehlo.subtract %2, %3 : tensor<f32>
+      %5 = stablehlo.subtract %1#0, %4 : tensor<f32>
+      %6 = stablehlo.subtract %1#1, %3 : tensor<f32>
+      %7 = stablehlo.add %5, %6 : tensor<f32>
+      %8 = stablehlo.add %arg5, %arg7 : tensor<f32>
+      %9 = stablehlo.add %8, %7 : tensor<f32>
+      stablehlo.return %2, %9 : tensor<f32>, tensor<f32>
+    }
+    return %0#0, %0#1 : tensor<f32>, tensor<f32>
+  }
+}
+"#;
+    let program = Program::read(mlir.as_bytes()).expect("reduce with optimization_barrier must parse");
+    let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let compiled = compile(program.clone(), &Options::default(), &target).expect("GPU loops compile");
+    let host = compile(program, &Options::default(), &Target::default()).expect("host compile");
+    let f32s = |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    // 2^24 + 0.25 rounds to 2^24 in fp32; TwoSum must recover exact error 0.25.
+    let inputs = vec![vec![f32s(&[16_777_216.0, 0.25]), f32s(&[0.0, 0.0]), f32s(&[0.0]), f32s(&[0.0])]];
+    let gpu_out = run(&compiled, &inputs);
+    let host_out = run(&host, &inputs);
+    assert_eq!(gpu_out, host_out);
+    let sum = f32::from_le_bytes(gpu_out[0][0].as_slice().try_into().unwrap());
+    let err = f32::from_le_bytes(gpu_out[0][1].as_slice().try_into().unwrap());
+    assert_eq!(sum, 16_777_216.0);
+    assert_eq!(err, 0.25, "TwoSum error must not fold away");
+}
+
+/// Cross-width `stablehlo.bitcast_convert` (`f32 <-> ui8[.., 4]`) aliases bytes without copying
+/// on a single GPU and shards only leading dimensions across multiple devices.
+#[test]
+fn cross_width_bitcast_convert_runs_on_gpu_and_shards_leading_axes() {
+    let mlir = r#"
+module @jit_bitcast attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} {
+  func.func public @main(%x: tensor<8xf32>, %zero: tensor<8x4xui8>) -> tensor<8xf32> {
+    %bytes = stablehlo.bitcast_convert %x : (tensor<8xf32>) -> tensor<8x4xui8>
+    %mixed = stablehlo.xor %bytes, %zero : tensor<8x4xui8>
+    %back = stablehlo.bitcast_convert %mixed : (tensor<8x4xui8>) -> tensor<8xf32>
+    return %back : tensor<8xf32>
+  }
+}
+"#;
+    let program = Program::read(mlir.as_bytes()).expect("cross-width bitcast_convert must parse");
+    let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let compiled = compile(program.clone(), &Options::default(), &target).expect("GPU compile");
+    let host = compile(program, &Options::default(), &Target::default()).expect("host compile");
+    let vals: Vec<f32> = vec![0.0, -1.5, 3.25, 1e-6, 42.0, f32::from_bits(0x3f80_0001), -0.0, 12345.5];
+    let x_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let inputs = vec![vec![x_bytes.clone(), vec![0u8; 32]]];
+    assert_eq!(run(&compiled, &inputs), run(&host, &inputs));
+    assert_eq!(run(&compiled, &inputs)[0][0], x_bytes);
+
+    // Multi-device sharding: split leading dim across 2 devices, keeping the trailing 4-byte axis whole.
+    let sharded_mlir = r#"
+module @jit_bitcast_sharded attributes {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} {
+  sdy.mesh @mesh = <["x"=2]>
+  func.func public @main(%x: tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<8x4xui8> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}) {
+    %bytes = stablehlo.bitcast_convert %x : (tensor<8xf32>) -> tensor<8x4xui8>
+    return %bytes : tensor<8x4xui8>
+  }
+}
+"#;
+    let sharded = Program::read(sharded_mlir.as_bytes()).expect("sharded cross-width bitcast must parse");
+    let two_dev = Target { device: Some(B200), devices: vec![0, 1], ..Target::default() };
+    let opts = Options { partitions: 2, ..Options::default() };
+    let compiled = compile(sharded, &opts, &two_dev).expect("2-device cross-width bitcast compile");
+    assert_eq!(compiled.results, [Shape { element: Element::U8, dims: vec![4, 4] }]);
+}
+
+/// Widened `dot(convert_f32(bf16), convert_f32(bf16)) -> f32` with `HIGHEST` precision lowers to
+/// tensor-core `rime.gemm` instead of scalar `loops`, matching FP32 truth (also exercising
+/// offline CUDA topology creation and parallel compilation).
+#[test]
+fn widened_bf16_dot_highest_lowers_to_tensor_core_gemm_on_offline_cuda_target() {
+    let mlir = r#"
+module @jit_vocab_head attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} {
+  func.func public @main(%x: tensor<64x128xbf16>, %w: tensor<128x128xbf16>, %w2: tensor<128x128xbf16>) -> (tensor<64x128xf32>, tensor<64x128xf32>) {
+    %xf = stablehlo.convert %x : (tensor<64x128xbf16>) -> tensor<64x128xf32>
+    %wf = stablehlo.convert %w : (tensor<128x128xbf16>) -> tensor<128x128xf32>
+    %wt = stablehlo.transpose %wf, dims = [1, 0] : (tensor<128x128xf32>) -> tensor<128x128xf32>
+    %y1 = stablehlo.dot_general %xf, %wt, contracting_dims = [1] x [0], precision = [HIGHEST, HIGHEST] : (tensor<64x128xf32>, tensor<128x128xf32>) -> tensor<64x128xf32>
+    %w2f = stablehlo.convert %w2 : (tensor<128x128xbf16>) -> tensor<128x128xf32>
+    %y2 = stablehlo.dot_general %xf, %w2f, contracting_dims = [1] x [0], precision = [HIGHEST, HIGHEST] : (tensor<64x128xf32>, tensor<128x128xf32>) -> tensor<64x128xf32>
+    return %y1, %y2 : tensor<64x128xf32>, tensor<64x128xf32>
+  }
+}
+"#;
+    let b300_8 = Target::cuda_offline("b300:8", &[]).expect("b300:8 offline target");
+    assert_eq!(b300_8.devices.len(), 8);
+    assert_eq!(b300_8.device.unwrap().sm_major, 10);
+    assert_eq!(b300_8.device.unwrap().sm_minor, 3);
+    let h100 = Target::cuda_offline("h100:1", &[]).expect("h100:1 offline target");
+    assert_eq!(h100.device.unwrap().sm_major, 9);
+
+    let program = Program::read(mlir.as_bytes()).expect("widened dot must parse");
+    let compiled = compile(program.clone(), &Options::default(), &h100).expect("offline H100 compile");
+    let gemms = compiled
+        .steps
+        .iter()
+        .filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.gemm"))
+        .count();
+    let loops = compiled
+        .steps
+        .iter()
+        .filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"))
+        .count();
+    assert_eq!(gemms, 2, "both widened bf16 dots must lower to rime.gemm");
+    assert_eq!(loops, 0, "widened bf16 dots must not fall back to scalar loops");
+
+    // Verify numerical parity against host FP32 reference and offline Executable serialization.
+    let mut random = Maker::new(20736).random;
+    let (_, found, want) = both_on(&program, &mut random, h100.device.unwrap());
+    for out_idx in 0..2 {
+        let got: Vec<f32> = found[0][out_idx].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        let exp: Vec<f32> = want[0][out_idx].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        for (i, (g, e)) in got.into_iter().zip(exp).enumerate() {
+            assert!((g - e).abs() <= 1e-2 * e.abs().max(1.0), "out[{out_idx}][{i}]: got {g} want {e}");
+        }
+    }
+    let offline = crate::client::Executable::compile_offline(&h100, mlir.as_bytes(), &[]).expect("offline executable");
+    assert!(offline.code_bytes() > 0);
+    let serialized = offline.serialize().expect("offline executable serializes");
+    assert!(!serialized.is_empty());
+}

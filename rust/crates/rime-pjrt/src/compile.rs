@@ -11,17 +11,21 @@
 mod stacks;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rime_canon::framing::to_hex;
+use rime_facts::TargetSm;
+use rime_facts::catalog::{catalog_skus, pinned_facts_for};
+use rime_facts::quote::{sku_of, sku_of_device};
 use rime_graph::{Access, AccessKind, Memory};
 pub use crate::placement::Schedule;
 use rime_xla::loops::LoopTarget;
-use rime_xla::wire::DeviceTarget;
+use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
 use crate::Error;
 use crate::ahead;
-use crate::composed::for_kernels;
+use crate::composed::{for_kernels, narrow_exact_dots};
 use crate::eval::literal;
 use crate::exchange::{Exchange, Kind};
 use crate::fingerprint::fingerprint;
@@ -59,6 +63,210 @@ pub struct Target {
 }
 
 impl Target {
+    /// Builds an offline CUDA compiler target from a SKU, architecture, or mesh description
+    /// (for example `"b300:8"`, `"h100:2x4"`, `"8xB200"`, `"sm_103a"`, or `"NVIDIA H100 80GB HBM3"`)
+    /// without opening a CUDA driver or requiring a live GPU. All hardware defaults are derived
+    /// from `rime-facts`.
+    pub fn cuda_offline(spec: &str, options: &[(String, crate::Value)]) -> Result<Self, Error> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Err(Error::invalid("offline CUDA topology name must not be empty"));
+        }
+        let parse_mesh = |mesh: &str| -> Option<usize> {
+            let mut total = 1usize;
+            for part in mesh.split(['x', 'X']) {
+                let n = part.parse::<usize>().ok().filter(|&n| n > 0)?;
+                total = total.checked_mul(n)?;
+            }
+            Some(total)
+        };
+        let (device_name, mut count) = if let Some((lhs, rhs)) = trimmed.rsplit_once(':')
+            && let Some(n) = parse_mesh(rhs)
+        {
+            (lhs.trim(), n)
+        } else if let Some((lhs, rhs)) = trimmed.split_once(['x', 'X'])
+            && let Ok(n) = lhs.trim().parse::<usize>()
+            && n > 0
+            && !rhs.trim().is_empty()
+        {
+            (rhs.trim(), n)
+        } else {
+            (trimmed, 1)
+        };
+        let skus = catalog_skus();
+        let resolved_sku = sku_of_device(device_name, None, false);
+        let catalog_entry = resolved_sku.as_deref().and_then(|sku| {
+            skus.iter().find(|((k, _), _)| k.eq_ignore_ascii_case(sku))
+        });
+        let (sm, entry) = if let Some(((_, isa), spec)) = catalog_entry {
+            let mut sm = TargetSm::parse_exact(isa)
+                .map_err(|e| Error::invalid(format!("catalog ISA {isa:?} for {device_name:?}: {e}")))?;
+            if let Some((major, minor)) = sm.compute_capability()
+                && major >= 9
+                && !sm.is_arch_accelerated()
+            {
+                let accel = format!("sm_{major}{minor}a");
+                if let Ok(a) = TargetSm::parse_exact(&accel) {
+                    sm = a;
+                }
+            }
+            (sm, Some(spec))
+        } else {
+            let direct = TargetSm::parse_exact(device_name).or_else(|_| {
+                let lower = device_name.to_ascii_lowercase();
+                if let Some(rest) = lower.strip_prefix("sm").filter(|r| !r.starts_with('_')) {
+                    TargetSm::parse_exact(&format!("sm_{rest}a"))
+                        .or_else(|_| TargetSm::parse_exact(&format!("sm_{rest}")))
+                } else if lower.starts_with("sm_") && !lower.ends_with('a') {
+                    TargetSm::parse_exact(&format!("{lower}a"))
+                } else {
+                    Err(rime_facts::FactsError::UnknownTarget(device_name.to_owned()))
+                }
+            });
+            let sm = direct.map_err(|_| {
+                Error::invalid(format!("unknown offline CUDA topology {spec:?}"))
+            })?;
+            let fallback_sku = sku_of(sm);
+            let entry = fallback_sku.and_then(|sku| {
+                skus.iter()
+                    .find(|((k, _), _)| k.eq_ignore_ascii_case(sku))
+                    .map(|(_, s)| s)
+            });
+            (sm, entry)
+        };
+        let (major, minor) = sm
+            .compute_capability()
+            .ok_or_else(|| Error::invalid(format!("target {sm:?} is not a CUDA architecture")))?;
+        let sku_key = resolved_sku
+            .as_deref()
+            .or_else(|| sku_of(sm));
+        let pinned = sku_key.and_then(pinned_facts_for);
+        let facts = rime_xla::device_facts(sm, 0, 0)
+            .map_err(|e| Error::invalid(format!("target {sm:?}: {e}")))?;
+        let mut sm_count = entry
+            .and_then(|e| e.multiprocessors)
+            .or_else(|| pinned.and_then(|p| p.sms))
+            .map(std::num::NonZeroU32::get)
+            .unwrap_or(facts.multiprocessors);
+        let mut smem_per_block_optin = entry
+            .and_then(|e| e.shared_limit)
+            .and_then(|v| u32::try_from(v).ok())
+            .or_else(|| pinned.and_then(|p| p.smem_per_cta_max).and_then(|v| u32::try_from(v).ok()))
+            .unwrap_or(facts.max_smem_bytes);
+        let mut l2_bytes = entry
+            .and_then(|e| e.l2_bytes)
+            .and_then(|v| u64::try_from(v).ok())
+            .or_else(|| pinned.and_then(|p| p.l2_bytes).and_then(|v| u64::try_from(v).ok()))
+            .unwrap_or(0);
+        let mut memory = entry
+            .and_then(|e| e.memory)
+            .and_then(|v| u64::try_from(v).ok());
+        let mut connect_peers = true;
+        let mut slice_size: usize = 8;
+        for (name, value) in options {
+            match (name.as_str(), value) {
+                ("num_devices" | "device_count", crate::Value::Integer(n)) => {
+                    count = usize::try_from(*n)
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| Error::invalid(format!("invalid {name}: {n}")))?;
+                }
+                ("memory_bytes" | "memory", crate::Value::Integer(n)) => {
+                    let bytes = u64::try_from(*n)
+                        .map_err(|_| Error::invalid(format!("invalid {name}: {n}")))?;
+                    memory = (bytes > 0).then_some(bytes);
+                }
+                ("sm_count", crate::Value::Integer(n)) => {
+                    sm_count = u32::try_from(*n)
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| Error::invalid(format!("invalid sm_count: {n}")))?;
+                }
+                ("smem_per_block_optin", crate::Value::Integer(n)) => {
+                    smem_per_block_optin = u32::try_from(*n)
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| Error::invalid(format!("invalid smem_per_block_optin: {n}")))?;
+                }
+                ("l2_bytes", crate::Value::Integer(n)) => {
+                    l2_bytes = u64::try_from(*n)
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| Error::invalid(format!("invalid l2_bytes: {n}")))?;
+                }
+                ("peers", crate::Value::Bool(enabled)) => connect_peers = *enabled,
+                ("devices_per_slice" | "slice_size", crate::Value::Integer(n)) => {
+                    slice_size = usize::try_from(*n)
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| Error::invalid(format!("invalid {name}: {n}")))?;
+                }
+                _ => {
+                    return Err(Error::invalid(format!(
+                        "offline CUDA topology has no option {name} of {value:?}"
+                    )));
+                }
+            }
+        }
+        let arch_suffix = if sm.is_arch_accelerated() || major >= 9 {
+            ArchSuffix::Accelerated
+        } else {
+            ArchSuffix::Base
+        };
+        let (ptx_major, ptx_minor) = sm
+            .min_ptx_isa()
+            .map(|(maj, min)| ((maj as u16).max(9), if maj >= 9 { min as u16 } else { 0 }))
+            .unwrap_or((9, 0));
+        let device = DeviceTarget {
+            sm_major: major as u16,
+            sm_minor: minor as u16,
+            arch_suffix,
+            sm_count,
+            clock_mhz: 0,
+            smem_per_block_optin,
+            l2_bytes,
+            driver_ptx_major: ptx_major,
+            driver_ptx_minor: ptx_minor,
+        };
+        let devices: Vec<i64> = (0..count as i64).collect();
+        let mut peers = BTreeSet::new();
+        if connect_peers {
+            for slice in devices.chunks(slice_size) {
+                for &src in slice {
+                    for &dst in slice {
+                        if src != dst {
+                            peers.insert((src, dst));
+                        }
+                    }
+                }
+            }
+        }
+        let topology = if count > slice_size {
+            let owners = (0..count)
+                .map(|id| crate::cluster::Location {
+                    process: (id / slice_size) as i32,
+                    ordinal: (id % slice_size) as i32,
+                    partition: (id / slice_size) as i32,
+                })
+                .collect();
+            crate::cluster::Topology::with_owners(0, owners)
+        } else {
+            crate::cluster::Topology::default()
+        };
+        let model = entry
+            .map(|e| e.device_kind.clone())
+            .unwrap_or_else(|| format!("NVIDIA sm_{major}{minor}"));
+        Ok(Self {
+            device: Some(device),
+            model,
+            devices,
+            topology,
+            peers,
+            memory,
+            kernels: Kernels::default(),
+        })
+    }
+
     /// All ranks in a direct group must be able to address each
     /// other, including when every device belongs to one process.
     fn connected(&self, devices: &[i64], what: &Exchange) -> bool {
@@ -340,6 +548,7 @@ pub(crate) fn finish(
     let viewable = viewable(&local.program);
     if let Some(device) = &target.device {
         crate::apart::write_out(&mut local, &viewable)?;
+        narrow_exact_dots(&mut local.program);
         crate::fusion::recognize(&mut local.program, device, deterministic)?;
         for_kernels(&mut local.program, device, deterministic)?;
         crate::simplify::simplify(&mut local.program)?;
@@ -704,6 +913,7 @@ impl Placer<'_> {
                 }
             }
         }
+        self.compile_plains(&frame.work)?;
         let mut steps = Vec::with_capacity(frame.work.len());
         let mut assembly = stacks::Assembly::default();
         for work in frame.work {
@@ -911,6 +1121,60 @@ impl Placer<'_> {
             reads.push(flag);
         }
         Step { action: Action::Loop { until, own, steps: turn, stacks: Vec::new() }, reads, writes, definitions: Vec::new() }
+    }
+
+    /// Compiles all distinct uncached `Plain` kernels in `work` across CPU cores once in-place
+    /// updates have settled, inserting them into `self.kernels` in deterministic order.
+    fn compile_plains(&mut self, work: &[Work]) -> Result<(), Error> {
+        let Some(device) = self.device else {
+            return Ok(());
+        };
+        let mut seen = HashSet::new();
+        let mut missing = Vec::new();
+        for item in work {
+            let plain = match &item.doing {
+                Doing::Loops(loops) => Plain::Loops((**loops).clone()),
+                Doing::Phases(phases) => Plain::Phases((**phases).clone()),
+                Doing::Sort(sort) => Plain::Sort((**sort).clone()),
+                _ => continue,
+            };
+            if !self.kernels.contains_key(&plain) && seen.insert(plain.clone()) {
+                missing.push(plain);
+            }
+        }
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(missing.len());
+        if workers <= 1 {
+            return Ok(());
+        }
+        let slots: Vec<Mutex<Option<Result<Arc<Kernel>, Error>>>> =
+            (0..missing.len()).map(|_| Mutex::new(None)).collect();
+        let cursor = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let (missing, slots, cursor) = (&missing, &slots, &cursor);
+                scope.spawn(move || {
+                    loop {
+                        let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                        let Some(plain) = missing.get(idx) else {
+                            break;
+                        };
+                        let compiled = Kernel::for_plain(plain, device).map(Arc::new);
+                        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(compiled);
+                    }
+                });
+            }
+        });
+        for (plain, slot) in missing.into_iter().zip(slots) {
+            let kernel = slot
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .ok_or_else(|| Error::internal("missing parallel loop compilation result"))??;
+            self.kernels.insert(plain, kernel);
+        }
+        Ok(())
     }
 
     /// The kernel for `plain`, made once.

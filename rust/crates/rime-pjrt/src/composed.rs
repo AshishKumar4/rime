@@ -1759,6 +1759,104 @@ impl Maker<'_> {
 
 // --- for devices --------------------------------------------------------------------------------
 
+/// Rewrites `f32` matrix products whose operands are lossless widenings (`Op::Convert`) from the
+/// same 16-bit float (`bf16` or `f16`, optionally followed by layout-only `Reshape`/`Transpose`
+/// views) directly onto those 16-bit operands with `f32` accumulation. Every `bf16 * bf16` or
+/// `f16 * f16` product is exact in `f32`, so tensor-core accumulation is exact per product even
+/// under `HIGHEST` precision while avoiding wide weight materialization and scalar fallback loops.
+pub(crate) fn narrow_exact_dots(program: &mut Program) {
+    #[derive(Clone)]
+    enum Move {
+        Reshape(Vec<u64>),
+        Transpose(Vec<usize>, Vec<u64>),
+    }
+
+    fn peel(
+        value: Value,
+        defs: &HashMap<Value, &Node>,
+        values: &[Shape],
+    ) -> Option<(Value, Element, Vec<Move>)> {
+        let mut moves = Vec::new();
+        let mut cur = value;
+        for _ in 0..8 {
+            let node = defs.get(&cur)?;
+            match (&node.op, &node.operands[..]) {
+                (Op::Convert, &[src])
+                    if matches!(values[src].element, Element::Bf16 | Element::F16)
+                        && values[cur].element == Element::F32 =>
+                {
+                    moves.reverse();
+                    return Some((src, values[src].element, moves));
+                }
+                (Op::Reshape, &[src]) => {
+                    moves.push(Move::Reshape(values[cur].dims.clone()));
+                    cur = src;
+                }
+                (Op::Transpose { dims }, &[src]) => {
+                    moves.push(Move::Transpose(dims.clone(), values[cur].dims.clone()));
+                    cur = src;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    for body in 0..program.bodies.len() {
+        let old = std::mem::take(&mut program.bodies[body].nodes);
+        let defs: HashMap<Value, &Node> = old
+            .iter()
+            .filter_map(|node| match &node.results[..] {
+                &[res] => Some((res, node)),
+                _ => None,
+            })
+            .collect();
+        let mut rewritten = Vec::with_capacity(old.len());
+        for node in &old {
+            if let (Op::Dot(dot), &[a, b], &[out]) = (&node.op, &node.operands[..], &node.results[..])
+                && program.values[a].element == Element::F32
+                && program.values[b].element == Element::F32
+                && matches!(dot.accumulator, None | Some(Element::F32))
+                && matches!(program.values[out].element, Element::F32 | Element::Bf16 | Element::F16)
+                && let (Some((a_src, a_el, a_moves)), Some((b_src, b_el, b_moves))) =
+                    (peel(a, &defs, &program.values), peel(b, &defs, &program.values))
+                && a_el == b_el
+            {
+                let mut replay = |mut v: Value, moves: Vec<Move>| -> Value {
+                    for mv in moves {
+                        let (op, dims) = match mv {
+                            Move::Reshape(dims) => (Op::Reshape, dims),
+                            Move::Transpose(perm, dims) => (Op::Transpose { dims: perm }, dims),
+                        };
+                        let res = program.values.len();
+                        program.values.push(Shape { element: a_el, dims });
+                        rewritten.push(Node {
+                            op,
+                            operands: vec![v],
+                            results: vec![res],
+                            captures: Vec::new(),
+                        });
+                        v = res;
+                    }
+                    v
+                };
+                let a_narrow = replay(a_src, a_moves);
+                let b_narrow = replay(b_src, b_moves);
+                let narrow_dot = Dot { accumulator: Some(Element::F32), ..dot.clone() };
+                rewritten.push(Node {
+                    op: Op::Dot(narrow_dot),
+                    operands: vec![a_narrow, b_narrow],
+                    results: node.results.clone(),
+                    captures: node.captures.clone(),
+                });
+                continue;
+            }
+            rewritten.push(node.clone());
+        }
+        program.bodies[body].nodes = rewritten;
+    }
+}
+
 /// Has `program`, which is flat, without the operations that kernels on `device` do not compute as they are but as others.
 /// A sort that the device has too little memory for stays one. Where runs are to agree to the bit (`deterministic`), the
 /// updates of a scatter that go to one place are combined in the order they are given (`orderly`).

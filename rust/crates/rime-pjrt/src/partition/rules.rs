@@ -304,7 +304,16 @@ pub(super) fn rule(program: &Program, node: &Node) -> Rule {
                 }
             }
         }
-        Op::Unary(_) | Op::Binary(_) | Op::Compare(_) | Op::Order(_) | Op::Select | Op::Clamp | Op::Fma | Op::Convert | Op::Bitcast
+        Op::Bitcast => {
+            // A cross-width bitcast adds or removes a trailing packed axis that must stay whole on each device.
+            let shared = ins[0].dims.len().min(outs[0].dims.len());
+            for (dim, &size) in ins[0].dims[..shared].iter().enumerate().filter(|(_, size)| splits(**size)) {
+                let factor = rule.factor(size, Role::Each);
+                rule.operands[0][dim].push(factor);
+                rule.results[0][dim].push(factor);
+            }
+        }
+        Op::Unary(_) | Op::Binary(_) | Op::Compare(_) | Op::Order(_) | Op::Select | Op::Clamp | Op::Fma | Op::Convert
         | Op::Constrain(_) | Op::Place(_) => {
             for (dim, size) in outs[0].dims.iter().enumerate().filter(|(_, size)| splits(**size)) {
                 let factor = rule.factor(*size, Role::Each);

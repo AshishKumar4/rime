@@ -17,6 +17,24 @@ impl Plugin for TwoHosts {
         assert_eq!(options, given);
         Ok(Box::new(Host::new(2)))
     }
+
+    fn topology(name: &str, options: &[(String, Value)]) -> Result<TopologyInfo, Error> {
+        let mut count = match name {
+            "offline_host:2" => 2usize,
+            "" => return Err(Error::invalid("empty topology name")),
+            _ => return Err(Error::invalid(format!("unknown test topology {name:?}"))),
+        };
+        for (k, v) in options {
+            if let ("num_devices", Value::Integer(n)) = (k.as_str(), v) {
+                count = usize::try_from(*n).map_err(|_| Error::invalid("bad num_devices"))?;
+            }
+        }
+        Ok(TopologyInfo {
+            name: "rime_host".into(),
+            version: "rime offline host".into(),
+            target: Target { model: "host".into(), devices: (0..count as i64).collect(), ..Target::default() },
+        })
+    }
 }
 
 static API: Api = api::<TwoHosts>();
@@ -716,6 +734,81 @@ fn a_program_loads_again_from_its_bytes() {
     assert_eq!(values(result), [2.0, 3.5, 0.0]);
     for buffer in [argument, result] {
         get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer }));
+    }
+    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
+    get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+}
+
+/// Offline topology creation, serialization, fingerprinting, and `PJRT_Compile` work through the
+/// C API without opening a live client, and the serialized executable loads onto a live client.
+#[test]
+fn offline_topology_and_compile_roundtrip_through_c_api() {
+    let name = b"offline_host:2";
+    let topo = get!(TopologyDescription_Create(PJRT_TopologyDescription_Create_Args {
+        topology_name: name.as_ptr().cast(),
+        topology_name_size: name.len(),
+    }))
+    .topology;
+    let pname = get!(TopologyDescription_PlatformName(PJRT_TopologyDescription_PlatformName_Args { topology: topo }));
+    assert_eq!(string(pname.platform_name, pname.platform_name_size), "rime_host");
+    let devs = get!(TopologyDescription_GetDeviceDescriptions(
+        PJRT_TopologyDescription_GetDeviceDescriptions_Args { topology: topo }
+    ));
+    assert_eq!(devs.num_descriptions, 2);
+    let fp1 = get!(TopologyDescription_Fingerprint(PJRT_TopologyDescription_Fingerprint_Args { topology: topo })).fingerprint;
+    let ser = get!(TopologyDescription_Serialize(PJRT_TopologyDescription_Serialize_Args { topology: topo }));
+    let topo_bytes = list(ser.serialized_bytes.cast::<u8>(), ser.serialized_bytes_size).to_vec();
+    // SAFETY: returned by TopologyDescription_Serialize and destroyed once here.
+    unsafe { ser.serialized_topology_deleter.expect("deleter")(ser.serialized_topology) };
+    let topo2 = get!(TopologyDescription_Deserialize(PJRT_TopologyDescription_Deserialize_Args {
+        serialized_topology: topo_bytes.as_ptr().cast(),
+        serialized_topology_size: topo_bytes.len(),
+    }))
+    .topology;
+    let fp2 = get!(TopologyDescription_Fingerprint(PJRT_TopologyDescription_Fingerprint_Args { topology: topo2 })).fingerprint;
+    assert_eq!(fp1, fp2);
+
+    let mlir = crate::fixtures::read("add_one.generic.mlir");
+    // SAFETY: PJRT_Program holds only integers and pointers.
+    let mut program: PJRT_Program = unsafe { std::mem::zeroed() };
+    program.struct_size = size_of::<PJRT_Program>();
+    program.code = mlir.as_ptr().cast_mut().cast();
+    program.code_size = mlir.len();
+    program.format = c"mlir".as_ptr();
+    program.format_size = 4;
+    let executable = get!(Compile(PJRT_Compile_Args {
+        topology: topo2,
+        program: &raw const program,
+    }))
+    .executable;
+    let stats = get!(Executable_GetCompiledMemoryStats(
+        PJRT_Executable_GetCompiledMemoryStats_Args { executable }
+    ));
+    assert!(stats.argument_size_in_bytes > 0 && stats.output_size_in_bytes > 0);
+    let ser_exec = get!(Executable_Serialize(PJRT_Executable_Serialize_Args { executable }));
+    let exec_bytes = list(ser_exec.serialized_bytes.cast::<u8>(), ser_exec.serialized_bytes_size).to_vec();
+    // SAFETY: returned by Executable_Serialize and destroyed once here.
+    unsafe { ser_exec.serialized_executable_deleter.expect("deleter")(ser_exec.serialized_executable) };
+    get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable }));
+    get!(TopologyDescription_Destroy(PJRT_TopologyDescription_Destroy_Args { topology: topo2 }));
+    get!(TopologyDescription_Destroy(PJRT_TopologyDescription_Destroy_Args { topology: topo }));
+
+    // Load the offline-compiled executable onto a live client and execute it.
+    let client = open();
+    let loaded = get!(Executable_DeserializeAndLoad(PJRT_Executable_DeserializeAndLoad_Args {
+        client,
+        serialized_executable: exec_bytes.as_ptr().cast(),
+        serialized_executable_size: exec_bytes.len(),
+    }))
+    .loaded_executable;
+    let argument = buffer(client, &[4.0, 5.5, -2.0], &[3], &[]);
+    // SAFETY: PJRT_ExecuteOptions holds only integers and pointers.
+    let mut options: PJRT_ExecuteOptions = unsafe { std::mem::zeroed() };
+    options.struct_size = size_of::<PJRT_ExecuteOptions>();
+    let result = run(loaded, &raw mut options, argument);
+    assert_eq!(values(result), [5.0, 6.5, -1.0]);
+    for buf in [argument, result] {
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: buf }));
     }
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
     get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
