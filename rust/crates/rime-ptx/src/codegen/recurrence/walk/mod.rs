@@ -1021,7 +1021,7 @@ pub fn emit_channel_walk_with_facts(
     let (layout, scratch, launches) = planned_walk(&spec, facts, backward)?;
     let mut emitted = Vec::with_capacity(launches.len());
     for (stage, planned) in launches {
-        let body = WalkBody { spec: &spec, layout: &layout, smem: planned.smem, buffers: &planned.buffers, backward, facts };
+        let body = WalkBody { spec: &spec, layout: &layout, smem: planned.smem, buffers: &planned.buffers, backward };
         let (body, reg_decls) = body.emit(stage);
         let shared = (planned.planned.formal_abi.smem_bytes != 0).then(|| SMEM_SYMBOL.to_string());
         let kernel = finalize_planned_recurrence_kernel(
@@ -1077,7 +1077,6 @@ fn emit_f32_run(body: &mut Vec<String>, store: bool, regs: &[String], pred: &str
 
 /// A walk launch's body being emitted.
 struct WalkBody<'a> {
-    facts: NvidiaTargetFacts,
     spec: &'a ChannelWalkSpec,
     layout: &'a WalkLayout,
     smem: WalkSmem,
