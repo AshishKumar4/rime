@@ -17,6 +17,8 @@
 //!   `chunk_fwd_o`): `O = (Q 2^g) H_c + (Q K^T 2^(g_i - g_j), causal) V_new`, both products accumulating together, a
 //!   CTA a chunk of a head's block of values.
 
+use rime_cute::SmemStorage;
+
 use crate::codegen::abi::{
     FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
 };
@@ -172,6 +174,26 @@ pub struct ChunkFwdWuLayout {
     pub total_bytes: u32,
 }
 
+/// A 128-byte swizzle repeats every eight rows. Reserve the first
+/// period for barriers and other launch state.
+const TILE_ALIGNMENT: u32 = 8 * SwizzleMode::B128.bytes();
+
+fn chunk_storage(key_dim: u32) -> Result<(SmemStorage, u32), RecurrencePlanError> {
+    let dk = checked_align_up(key_dim, CHUNK).ok_or(RecurrencePlanError::SmemBudgetExceeded)?;
+    let mut storage = SmemStorage::new(TILE_ALIGNMENT)?;
+    storage.tile(1, TILE_ALIGNMENT, 1)?;
+    Ok((storage, dk))
+}
+
+/// Head-wide gates may need both exponents and raised gates for WY.
+fn gate_columns(decay: DecayKind, keys: u32, head_columns: u32) -> u32 {
+    match decay {
+        DecayKind::None => 0,
+        DecayKind::PerHead => head_columns,
+        DecayKind::PerKeyDim => keys,
+    }
+}
+
 /// The layout of a chunk's WY launch of `decay` over keys of `key_dim` and values of `value_dim`, with `reads` of
 /// its own or not.
 pub fn derive_chunk_fwd_wu_layout(
@@ -180,26 +202,15 @@ pub fn derive_chunk_fwd_wu_layout(
     value_dim: u32,
     reads: bool,
 ) -> Result<ChunkFwdWuLayout, RecurrencePlanError> {
-    let budget = RecurrencePlanError::SmemBudgetExceeded;
-    let dk_pad = checked_align_up(key_dim, 64).ok_or(budget)?;
-    let piece = |bytes: u64| -> Result<u32, RecurrencePlanError> {
-        u32::try_from(bytes).ok().and_then(|b| checked_align_up(b, 1024)).ok_or(budget)
-    };
-    let (c, dk, dv) = (u64::from(CHUNK), u64::from(key_dim), u64::from(value_dim));
-    let g_bytes = match decay {
-        DecayKind::None => 0,
-        // Original exponents for the relative scores, raised gates for the reads.
-        DecayKind::PerHead => piece(2 * c * 4)?,
-        DecayKind::PerKeyDim => piece(c * dk * 4)?,
-    };
-    let g_off = 1024;
-    let beta_off = g_off + g_bytes;
-    let k_off = beta_off.checked_add(piece(c * 4)?).ok_or(budget)?;
-    let v_off = k_off.checked_add(piece(c * u64::from(dk_pad) * 2)?).ok_or(budget)?;
-    let a_off = v_off.checked_add(piece(c * dv * 2)?).ok_or(budget)?;
-    let t_off = a_off.checked_add(piece(c * c * 4)?).ok_or(budget)?;
-    let r_off = t_off.checked_add(piece(c * c * 2)?).ok_or(budget)?;
-    let total_bytes = r_off.checked_add(if reads { piece(c * u64::from(dk_pad) * 2)? } else { 0 }).ok_or(budget)?;
+    let (mut tiles, dk) = chunk_storage(key_dim)?;
+    let g_off = tiles.tile(CHUNK, gate_columns(decay, key_dim, 2), 4)?;
+    let beta_off = tiles.tile(CHUNK, 1, 4)?;
+    let k_off = tiles.tile(CHUNK, dk, 2)?;
+    let v_off = tiles.tile(CHUNK, value_dim, 2)?;
+    let a_off = tiles.tile(CHUNK, CHUNK, 4)?;
+    let t_off = tiles.tile(CHUNK, CHUNK, 2)?;
+    let r_off = tiles.tile(CHUNK, if reads { dk } else { 0 }, 2)?;
+    let total_bytes = tiles.bytes();
     Ok(ChunkFwdWuLayout { g_off, beta_off, k_off, v_off, a_off, t_off, r_off, total_bytes })
 }
 
@@ -1092,29 +1103,20 @@ pub fn derive_chunk_fwd_h_layout(
     value_block: u32,
     stages: u32,
 ) -> Result<ChunkFwdHLayout, RecurrencePlanError> {
-    let budget = RecurrencePlanError::SmemBudgetExceeded;
-    let dk_pad = u64::from(checked_align_up(key_dim, 64).ok_or(budget)?);
-    let piece = |bytes: u64| -> Result<u32, RecurrencePlanError> {
-        u32::try_from(bytes).ok().and_then(|b| checked_align_up(b, 1024)).ok_or(budget)
-    };
-    let (c, bv) = (u64::from(CHUNK), u64::from(value_block));
-    let h32_off = 1024;
-    let h16_off = h32_off + piece(dk_pad * bv * 4)?;
-    let h16_bytes = if delta_rule { piece(dk_pad * bv * 2)? } else { 0 };
-    let ring_off = h16_off.checked_add(h16_bytes).ok_or(budget)?;
-    let g_bytes = match decay {
-        DecayKind::None => 0,
-        DecayKind::PerHead => piece(c * 4)?,
-        DecayKind::PerKeyDim => piece(c * u64::from(key_dim) * 4)?,
-    };
-    let b_off = g_bytes;
-    let k_off = b_off.checked_add(if gated { piece(c * 4)? } else { 0 }).ok_or(budget)?;
-    let w_off = k_off.checked_add(piece(c * dk_pad * 2)?).ok_or(budget)?;
-    let w_bytes = if delta_rule { piece(c * dk_pad * 2)? } else { 0 };
-    let u_off = w_off.checked_add(w_bytes).ok_or(budget)?;
-    let stage_bytes = u_off.checked_add(piece(c * bv * 2)?).ok_or(budget)?;
-    let total_bytes = stage_bytes.checked_mul(stages).and_then(|ring| ring.checked_add(ring_off)).ok_or(budget)?;
-    Ok(ChunkFwdHLayout { h32_off, h16_off, ring_off, g_off: 0, b_off, k_off, w_off, u_off, stage_bytes, total_bytes })
+    let (mut tiles, dk) = chunk_storage(key_dim)?;
+    let h32_off = tiles.tile(dk, value_block, 4)?;
+    let h16_off = tiles.tile(dk, if delta_rule { value_block } else { 0 }, 2)?;
+
+    let mut stage = SmemStorage::new(TILE_ALIGNMENT)?;
+    let g_off = stage.tile(CHUNK, gate_columns(decay, key_dim, 1), 4)?;
+    let b_off = stage.tile(CHUNK, u32::from(gated), 4)?;
+    let k_off = stage.tile(CHUNK, dk, 2)?;
+    let w_off = stage.tile(CHUNK, if delta_rule { dk } else { 0 }, 2)?;
+    let u_off = stage.tile(CHUNK, value_block, 2)?;
+    let stage_bytes = stage.bytes();
+    let ring_off = tiles.tile(stages, stage_bytes, 1)?;
+    let total_bytes = tiles.bytes();
+    Ok(ChunkFwdHLayout { h32_off, h16_off, ring_off, g_off, b_off, k_off, w_off, u_off, stage_bytes, total_bytes })
 }
 
 /// The state walk serializes the chunks of a head, but its value columns are independent. Count
@@ -1807,27 +1809,18 @@ pub fn derive_chunk_fwd_o_layout(
     key_dim: u32,
     value_block: u32,
 ) -> Result<ChunkFwdOLayout, RecurrencePlanError> {
-    let budget = RecurrencePlanError::SmemBudgetExceeded;
-    let dk_pad = u64::from(checked_align_up(key_dim, 64).ok_or(budget)?);
-    let piece = |bytes: u64| -> Result<u32, RecurrencePlanError> {
-        u32::try_from(bytes).ok().and_then(|b| checked_align_up(b, 1024)).ok_or(budget)
-    };
-    let (c, bv) = (u64::from(CHUNK), u64::from(value_block));
-    let g_bytes = match decay {
-        DecayKind::None => 0,
-        DecayKind::PerHead => piece(c * 4)?,
-        DecayKind::PerKeyDim => piece(c * u64::from(key_dim) * 4)?,
-    };
-    // Once the scores and decayed queries are ready, neither K nor the decay is read
-    // again. The values and entering state can take their place for the output products.
-    let q_off = 1024_u32;
-    let s_off = q_off.checked_add(piece(c * dk_pad * 2)?).ok_or(budget)?;
-    let k_off = s_off.checked_add(piece(c * c * 2)?).ok_or(budget)?;
-    let g_off = k_off.checked_add(piece(c * dk_pad * 2)?).ok_or(budget)?;
-    let vn_off = k_off;
-    let h_off = vn_off.checked_add(piece(c * bv * 2)?).ok_or(budget)?;
-    let output = h_off.checked_add(piece(dk_pad * bv * 2)?).ok_or(budget)?;
-    let total_bytes = output.max(g_off.checked_add(g_bytes).ok_or(budget)?);
+    let (mut tiles, dk) = chunk_storage(key_dim)?;
+    let q_off = tiles.tile(CHUNK, dk, 2)?;
+    let s_off = tiles.tile(CHUNK, CHUNK, 2)?;
+
+    // Scores retire K and the gates. Start V and H at that same base.
+    let mut output = tiles;
+    let k_off = tiles.tile(CHUNK, dk, 2)?;
+    let g_off = tiles.tile(CHUNK, gate_columns(decay, key_dim, 1), 4)?;
+    let vn_off = output.tile(CHUNK, value_block, 2)?;
+    let h_off = output.tile(dk, value_block, 2)?;
+    tiles.overlay(output)?;
+    let total_bytes = tiles.bytes();
     Ok(ChunkFwdOLayout { g_off, q_off, k_off, vn_off, h_off, s_off, total_bytes })
 }
 
@@ -2227,39 +2220,34 @@ pub fn derive_chunk_wu_bwd_layout(
     value_dim: u32,
     reads: bool,
 ) -> Result<ChunkWuBwdLayout, RecurrencePlanError> {
-    let budget = RecurrencePlanError::SmemBudgetExceeded;
-    let dk_pad = u64::from(checked_align_up(key_dim, 64).ok_or(budget)?);
-    let piece = |bytes: u64| -> Result<u32, RecurrencePlanError> {
-        u32::try_from(bytes).ok().and_then(|b| checked_align_up(b, 1024)).ok_or(budget)
-    };
-    let (c, dv) = (u64::from(CHUNK), u64::from(value_dim));
-    let mut at = 1024u32;
-    let mut next = |bytes: u64| -> Result<u32, RecurrencePlanError> {
-        let off = at;
-        at = at.checked_add(piece(bytes)?).ok_or(budget)?;
-        Ok(off)
-    };
-    let vecs_off = next(c * 4 * 4)?;
-    let r_off = if reads { next(c * dk_pad * 2)? } else { 0 };
-    let k_off = next(c * dk_pad * 2)?;
-    // `K 2^g`, then two adjacent inverse-sized matrices.
-    let tile = u64::from(piece(c * c * 2)?);
-    let kg_off = next((c * dk_pad * 2).max(2 * tile))?;
-    let (d16_off, s16_off) = (kg_off, kg_off);
-    let t_off = kg_off + u32::try_from(tile).map_err(|_| budget)?;
-    // The values, then the second product, then the scaled inverse.
-    let dw_off = next(c * dk_pad * 2)?;
-    let v_bytes = piece((c * dv * 2).max(c * c * 4))?;
-    let values = u64::from(v_bytes) + c * dv * 2;
+    let (mut tiles, dk) = chunk_storage(key_dim)?;
+    let vecs_off = tiles.tile(CHUNK, 4, 4)?;
+    let r_off = if reads { tiles.tile(CHUNK, dk, 2)? } else { 0 };
+    let k_off = tiles.tile(CHUNK, dk, 2)?;
+
+    // The scaled keys retire before the two inverse-sized matrices.
+    let mut inverse = tiles;
+    let kg_off = tiles.tile(CHUNK, dk, 2)?;
+    let d16_off = inverse.tile(CHUNK, CHUNK, 2)?;
+    let s16_off = d16_off;
+    let t_off = inverse.tile(CHUNK, CHUNK, 2)?;
+    tiles.overlay(inverse)?;
+    let dw_off = tiles.tile(CHUNK, dk, 2)?;
+
+    // The value tile later holds an fp32 Gram. The exponent tile
+    // appears before V and again after dU has retired.
+    let mut gates = tiles;
+    let mut gram = tiles;
+    let v_off = tiles.tile(CHUNK, value_dim, 2)?;
+    let f2_off = gram.tile(CHUNK, CHUNK, 4)?;
+    tiles.overlay(gram)?;
+    let du_off = tiles.tile(CHUNK, value_dim, 2)?;
     let by_key = matches!(decay, DecayKind::PerKeyDim);
-    let exponents = if by_key { c * u64::from(key_dim) * 4 } else { 0 };
-    let v_off = next(values.max(exponents))?;
-    let du_off = v_off + v_bytes;
-    let gk_off = if by_key { v_off } else { 0 };
-    let f2_off = v_off;
+    let gk_off = if by_key { gates.tile(CHUNK, key_dim, 4)? } else { 0 };
+    tiles.overlay(gates)?;
     let ts_off = if by_key { t_off } else { f2_off };
-    let f1_off = next(c * c * 4)?;
-    let total_bytes = at;
+    let f1_off = tiles.tile(CHUNK, CHUNK, 4)?;
+    let total_bytes = tiles.bytes();
     Ok(ChunkWuBwdLayout {
         vecs_off, gk_off, r_off, k_off, kg_off, v_off, dw_off, du_off, t_off, ts_off, d16_off, s16_off, f1_off,
         f2_off, total_bytes,

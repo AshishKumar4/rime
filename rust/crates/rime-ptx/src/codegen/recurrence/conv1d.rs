@@ -19,6 +19,7 @@
 //! `db`. A filter whose taps and window no thread's registers hold streams them from memory, the backward its
 //! tokens' pre-activation gradients through the scratch (`emit_streamed_backward`).
 
+use rime_cute::SmemStorage;
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
@@ -330,8 +331,10 @@ pub fn derive_conv1d_layout(
     if furthest > u64::from(u32::MAX) {
         return Err(RecurrencePlanError::InvalidDimensions);
     }
-    let smem_bytes = sums.iter().flatten().filter(|sum| sum.group > sum.lanes)
-        .map(|sum| 2 * (threads / sum.lanes) * 4).max().unwrap_or(0);
+    let partials = sums.iter().flatten().map(|sum| sum.shared_slots(threads)).max().unwrap_or(0);
+    let mut scratch = SmemStorage::new(4)?;
+    scratch.tile(2, partials, 4)?;
+    let smem_bytes = scratch.bytes();
     Ok(ConvLayout { threads, vec, tokens, spans, blocks, streamed, starts, first_blocks, sums, smem_bytes })
 }
 
@@ -356,16 +359,23 @@ fn emit_slot_ptr(body: &mut Vec<String>, base: &str, slot: &str, stride: u32, ch
 }
 
 
+impl HeadSum {
+    /// One partial per subgroup for a head spread across several of them.
+    fn shared_slots(self, threads: u32) -> u32 {
+        if self.group == self.lanes { 0 } else { threads / self.lanes }
+    }
+}
+
 /// A head's sum on all its threads. Each aligned subgroup leaves one partial. Alternate
 /// shared buffers so the next sum can start before the other warps finish reading this one.
 fn emit_head_sum(body: &mut Vec<String>, sum: HeadSum, src: &str, dst: &str, threads: u32) {
     let HeadSum { group, lanes } = sum;
     body.push(format!("mov.f32 {dst}, {src};"));
     emit_lane_sum(body, dst, "%f_shfl", lanes);
-    if group == lanes {
+    let slots = sum.shared_slots(threads);
+    if slots == 0 {
         return;
     }
-    let slots = threads / lanes;
     let partials = group / lanes;
     body.extend([
         format!("and.b32 %r_gi, %r_tid, {};", lanes - 1),

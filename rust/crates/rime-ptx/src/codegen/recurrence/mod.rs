@@ -67,6 +67,7 @@ pub use step::{
     plan_recurrence_step_staged_with_facts, plan_recurrence_step_with_facts,
 };
 
+use rime_cute::LayoutError;
 use rime_facts::TargetSm;
 
 use chunk_bwd::{CopyOrder, Tail, emit_copy_rows};
@@ -88,6 +89,15 @@ use crate::codegen::tma::{
     check_tma_swizzle_row, emit_smem_ld_addr, emit_tma_tile_atoms, emit_tma_swizzle, target_supports_tma, TileRows,
     tma_atom_bytes, tma_atom_subtile_offset,
 };
+
+impl From<LayoutError> for RecurrencePlanError {
+    fn from(error: LayoutError) -> Self {
+        match error {
+            LayoutError::Overflow => Self::SmemBudgetExceeded,
+            _ => Self::InvalidDimensions,
+        }
+    }
+}
 
 /// A single product writes dW directly to the tokens. The physical WY tile
 /// only needs a dW accumulator where more than one product contributes.
