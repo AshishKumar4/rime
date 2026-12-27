@@ -121,27 +121,6 @@ where
     score_launches(facts, family, &[(work, geometry, live_regs)], scorer)
 }
 
-/// What one launch of `work` over `programs` CTAs of `threads` threads and `shared` bytes each, `resident` to a
-/// multiprocessor, is quoted at on `facts`' device, for a kernel `family`.
-fn quoted(
-    facts: &NvidiaTargetFacts,
-    family: &str,
-    work: Work,
-    geometry: (i64, i64, u32, u32),
-) -> Result<f64, IsaLegalityError> {
-    score_launch(facts, family, work, geometry, 0, quote)
-}
-
-/// Within-group candidate rank key (lower is better) for selecting among candidates of one kernel `family`.
-fn ranked(
-    facts: &NvidiaTargetFacts,
-    family: &str,
-    work: Work,
-    geometry: (i64, i64, u32, u32),
-) -> Result<f64, IsaLegalityError> {
-    score_launch(facts, family, work, geometry, 0, rank_key)
-}
-
 /// The tensor-core work of `flops` products of `dtype`.
 fn products_of(dtype: MmaDType, flops: f64) -> Option<Work> {
     let mode = match dtype {

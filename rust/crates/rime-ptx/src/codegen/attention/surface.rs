@@ -204,7 +204,6 @@ pub const DROP_DOMAIN: u32 = 0x6A09_E667;
 
 /// Scale converting dropout probability in `[0, 1)` to its `u32` hash threshold (`2**32`).
 pub const DROP_THRESHOLD_SCALE: f64 = 4_294_967_296.0;
-
 /// The activation a gate takes, in `f32`: `sigmoid(x)`, `x sigmoid(x)`, `ln(1 + e^x)` and `log2(1 + 2^x)` (softplus at
 /// `β = ln 2`), each softplus as `max(x, 0)` plus that of `-|x|`, which stays finite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

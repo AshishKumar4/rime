@@ -13,6 +13,7 @@ use crate::codegen::prefetch::CP_ASYNC_PENDING;
 use crate::codegen::legalize::{
     IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts, dtype_supported_on, div_ceil_u64, ring_stages,
 };
+use rime_cute::SmemStorage;
 use rime_facts::work::split_parts;
 
 /// CUDA maximum `grid.y` / `grid.z` launch extent (`65,535`).
@@ -310,17 +311,82 @@ pub(crate) fn hopper_dq_buf_bytes(
     checked_aligned_tile_bytes(MmaDType::Tf32, elems)
 }
 
-/// Adds backward's optional trailing scratch (`band_scratch_bytes` + `hopper_dq_buf_bytes`) onto `base`.
-fn add_bwd_tail_smem(
-    base: u32,
+fn smem_cursor_1024() -> Result<SmemStorage, AttentionPlanError> {
+    match SmemStorage::new(1024) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(AttentionPlanError::SmemBudgetExceeded),
+    }
+}
+
+fn smem_reserve(mut storage: SmemStorage, count: u32, bytes: u32) -> Result<SmemStorage, AttentionPlanError> {
+    match storage.tile(count, bytes, 1) {
+        Ok(_) => Ok(storage),
+        Err(_) => Err(AttentionPlanError::SmemBudgetExceeded),
+    }
+}
+
+fn smem_reserve_pair(storage: SmemStorage, a: u32, b: u32) -> Result<SmemStorage, AttentionPlanError> {
+    let storage = smem_reserve(storage, 1, a)?;
+    smem_reserve(storage, 1, b)
+}
+
+fn smem_overlay(mut storage: SmemStorage, other: SmemStorage) -> Result<SmemStorage, AttentionPlanError> {
+    match storage.overlay(other) {
+        Ok(()) => Ok(storage),
+        Err(_) => Err(AttentionPlanError::SmemBudgetExceeded),
+    }
+}
+
+fn bwd_split_smem(
+    base: SmemStorage,
+    k_aligned: u32,
+    v_aligned: u32,
+    q_bytes: u32,
+    do_bytes: u32,
+    p_bytes: u32,
+) -> Result<SmemStorage, AttentionPlanError> {
+    let dk = smem_reserve_pair(base, k_aligned, v_aligned)?;
+    let dk = smem_reserve_pair(dk, q_bytes, do_bytes)?;
+    let dk = smem_reserve(dk, 1, p_bytes)?;
+    let dv = smem_reserve_pair(base, k_aligned, q_bytes)?;
+    let dv = smem_reserve_pair(dv, do_bytes, p_bytes)?;
+    smem_overlay(dk, dv)
+}
+
+fn bwd_tail_smem(
+    smem: SmemStorage,
+    dq_wb: SmemStorage,
     cfg: PrefillTileConfig,
     local_q: u32,
+    p_bytes: u32,
 ) -> Result<u32, AttentionPlanError> {
-    let band = band_scratch_bytes(cfg.ordered_band, cfg.walks_keys, local_q, cfg.block_kv)?;
-    let with_band = match base.checked_add(band) {
-        Some(v) => v,
-        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    let smem = if cfg.walks_keys {
+        let words = match cfg.head_dim.checked_mul(4) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let pitch = match words.checked_add(32) {
+            Some(v) => v,
+            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        };
+        let dq_wb = smem_reserve(dq_wb, local_q, pitch)?;
+        smem_overlay(smem, dq_wb)?
+    } else {
+        smem
     };
+    let smem = if owns_probability_tile(
+        cfg.family,
+        cfg.block_kv,
+        cfg.head_dim,
+        cfg.value_dim,
+        cfg.key_grads,
+        cfg.keeps_probabilities,
+    ) {
+        smem_reserve(smem, 1, p_bytes)?
+    } else {
+        smem
+    };
+    let band = band_scratch_bytes(cfg.ordered_band, cfg.walks_keys, local_q, cfg.block_kv)?;
     let dq_buf = hopper_dq_buf_bytes(
         cfg.family,
         cfg.dtype,
@@ -332,10 +398,67 @@ fn add_bwd_tail_smem(
         cfg.head_dim,
         cfg.value_dim,
     )?;
-    match with_band.checked_add(dq_buf) {
-        Some(v) => Ok(v),
-        None => Err(AttentionPlanError::SmemBudgetExceeded),
-    }
+    let smem = smem_reserve_pair(smem, band, dq_buf)?;
+    Ok(smem.bytes())
+}
+
+fn prefill_fwd_smem(
+    cfg: PrefillTileConfig,
+    q_bytes: u32,
+    local_kv: u32,
+    local_dv: u32,
+    pv_k: u32,
+) -> Result<u32, AttentionPlanError> {
+    let smem = smem_cursor_1024()?;
+    let smem = smem_reserve(smem, 1, q_bytes)?;
+    let k_elems = match local_kv.checked_mul(cfg.head_dim) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let k_bytes = match cfg.dtype.checked_tile_bytes(k_elems) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let v_elems = match pv_k.checked_mul(local_dv) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let v_bytes = match cfg.dtype.checked_tile_bytes(v_elems) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let kv_raw = match k_bytes.checked_add(v_bytes) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let kv_stage = match checked_align_up(kv_raw, 1024) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let smem = smem_reserve(smem, key_tile_sets(cfg.family, cfg.stages, cfg.staged_key_bytes), kv_stage)?;
+    let staged_raw = match local_kv.checked_mul(cfg.staged_key_bytes) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let staged_stage = match checked_align_up(staged_raw, 1024) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let smem = smem_reserve(smem, code_areas(cfg.family, cfg.stages), staged_stage)?;
+    let per_stage = match ring_barrier_bytes(cfg.family, local_dv, cfg.staged_key_bytes, cfg.stages).checked_add(4) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let trailer_bars = match cfg.stages.checked_mul(per_stage) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let trailer_raw = match trailer_bars.checked_add(256) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let smem = smem_reserve(smem, 1, trailer_raw)?;
+    Ok(smem.bytes())
 }
 
 /// The shared memory of an fp32 output gradient's halves (`halves_tiled`), `elems` of them in `dtype`'s tiles: none
@@ -1007,14 +1130,10 @@ pub fn output_delta_resources(
         None => return Err(AttentionPlanError::SmemBudgetExceeded),
     };
     let o_bytes = checked_aligned_tile_bytes(dtype, o_elems)?;
-    let tiles = match do_bytes.checked_add(o_bytes) {
-        Some(v) => v,
-        None => return Err(AttentionPlanError::SmemBudgetExceeded),
-    };
-    let smem_bytes = match tiles.checked_add(1024) {
-        Some(v) => v,
-        None => return Err(AttentionPlanError::SmemBudgetExceeded),
-    };
+    let smem = smem_cursor_1024()?;
+    let smem = smem_reserve(smem, 1, 1024)?;
+    let smem = smem_reserve_pair(smem, do_bytes, o_bytes)?;
+    let smem_bytes = smem.bytes();
     let tmem_columns = if !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
         0
     } else if rows <= 32 {
@@ -1742,46 +1861,82 @@ fn compute_prefill_smem_for_cfg(
         None => return Err(AttentionPlanError::SmemBudgetExceeded),
     };
     let q_bytes = checked_aligned_tile_bytes(cfg.dtype, q_elems)?;
-    if cfg.is_bwd {
-        let k_elems = match cfg.block_kv.checked_mul(cfg.head_dim) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let k_aligned = checked_aligned_tile_bytes(cfg.dtype, k_elems)?;
-        let v_elems = match cfg.block_kv.checked_mul(cfg.value_dim) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let v_aligned = checked_aligned_tile_bytes(cfg.dtype, v_elems)?;
-        let p_elems = match local_q.checked_mul(pv_k) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let p_bytes = checked_aligned_tile_bytes(cfg.dtype, p_elems)?;
+    if !cfg.is_bwd {
+        return prefill_fwd_smem(cfg, q_bytes, local_kv, local_dv, pv_k);
+    }
+    let k_elems = match cfg.block_kv.checked_mul(cfg.head_dim) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let k_aligned = checked_aligned_tile_bytes(cfg.dtype, k_elems)?;
+    let v_elems = match cfg.block_kv.checked_mul(cfg.value_dim) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let v_aligned = checked_aligned_tile_bytes(cfg.dtype, v_elems)?;
+    let p_elems = match local_q.checked_mul(pv_k) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let p_bytes = checked_aligned_tile_bytes(cfg.dtype, p_elems)?;
+    let do_elems = match local_q.checked_mul(cfg.value_dim) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let do_bytes = checked_aligned_tile_bytes(grad_dtype(cfg.dtype, cfg.split_grads), do_elems)?;
+    let bwd_bars = match cfg.stages.checked_mul(16) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let bwd_hdr_raw = match bwd_bars.checked_add(288) {
+        Some(v) => v,
+        None => return Err(AttentionPlanError::SmemBudgetExceeded),
+    };
+    let base = smem_cursor_1024()?;
+    let base = smem_reserve(base, 1, bwd_hdr_raw)?;
+    let smem = if split_bf16_128_bwd(
+        cfg.family,
+        cfg.is_bwd,
+        cfg.walks_keys,
+        cfg.dtype,
+        local_q,
+        cfg.block_kv,
+        cfg.head_dim,
+        cfg.value_dim,
+        cfg.key_grads,
+        cfg.query_grads,
+        cfg.adds_query_grads,
+        cfg.stages,
+        cfg.split_grads,
+        cfg.ordered_band,
+    ) {
+        bwd_split_smem(base, k_aligned, v_aligned, q_bytes, do_bytes, p_bytes)?
+    } else if dq_asym_staged(
+        cfg.family,
+        cfg.is_bwd,
+        cfg.walks_keys,
+        cfg.dtype,
+        local_q,
+        cfg.block_kv,
+        cfg.head_dim,
+        cfg.value_dim,
+        cfg.stages,
+        cfg.split_grads,
+    ) {
+        let s = smem_reserve_pair(base, q_bytes, do_bytes)?;
+        let s = smem_reserve(s, 2, k_aligned)?;
+        smem_reserve(s, 1, v_aligned)?
+    } else {
         let kv2 = match k_aligned.checked_add(v_aligned) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        // Each stage holds a query tile and its output gradient, a value head wide.
-        let do_elems = match local_q.checked_mul(cfg.value_dim) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let do_bytes = checked_aligned_tile_bytes(grad_dtype(cfg.dtype, cfg.split_grads), do_elems)?;
         let q_stage = match q_bytes.checked_add(do_bytes) {
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        // The tiles the CTA holds, and those each stage of its ring holds: the keys and values, and a query tile and its
-        // output gradient, or the other way round where it walks the keys (`walks_keys`).
         let held = if cfg.walks_keys { q_stage } else { kv2 };
         let staged = if cfg.walks_keys { kv2 } else { q_stage };
-        let q_total = match staged.checked_mul(cfg.stages) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        // `P` and `dS`, which a delta call stages neither of (its threads keep `P`, `query_grads` false), and of which
-        // a walk of the keys stages `dS` alone (or none on Blackwell when `dS` packs into disjoint TMEM columns).
         let p_tiles = if cfg.walks_keys {
             if dq_packs_ds_in_tmem(cfg.family, cfg.dtype, cfg.block_kv, cfg.head_dim) { 0 } else { 1 }
         } else if cfg.query_grads {
@@ -1789,222 +1944,11 @@ fn compute_prefill_smem_for_cfg(
         } else {
             0
         };
-        let p2 = match p_bytes.checked_mul(p_tiles) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        // The header: the barriers, a ring's 16 bytes a stage, the spans' reach and the skipped tiles' words.
-        let bwd_bars = match cfg.stages.checked_mul(16) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let bwd_hdr_raw = match bwd_bars.checked_add(288) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let bwd_hdr = match checked_align_up(bwd_hdr_raw, 1024) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let s3 = if split_bf16_128_bwd(
-            cfg.family,
-            cfg.is_bwd,
-            cfg.walks_keys,
-            cfg.dtype,
-            local_q,
-            cfg.block_kv,
-            cfg.head_dim,
-            cfg.value_dim,
-            cfg.key_grads,
-            cfg.query_grads,
-            cfg.adds_query_grads,
-            cfg.stages,
-            cfg.split_grads,
-            cfg.ordered_band,
-        ) {
-            // `dK` CTA: hdr + K + V + Q + dO + dS (`209 KiB` at D=256);
-            // `dV` CTA: hdr + K + Q + dO + P (`177 KiB` at D=256).
-            let dk_s1 = match bwd_hdr.checked_add(kv2) {
-                Some(v) => v,
-                None => return Err(AttentionPlanError::SmemBudgetExceeded),
-            };
-            let dk_s2 = match dk_s1.checked_add(q_stage) {
-                Some(v) => v,
-                None => return Err(AttentionPlanError::SmemBudgetExceeded),
-            };
-            let dk_smem = match dk_s2.checked_add(p_bytes) {
-                Some(v) => v,
-                None => return Err(AttentionPlanError::SmemBudgetExceeded),
-            };
-            let dv_s1 = match bwd_hdr.checked_add(k_aligned) {
-                Some(v) => v,
-                None => return Err(AttentionPlanError::SmemBudgetExceeded),
-            };
-            let dv_s2 = match dv_s1.checked_add(q_stage) {
-                Some(v) => v,
-                None => return Err(AttentionPlanError::SmemBudgetExceeded),
-            };
-            let dv_smem = match dv_s2.checked_add(p_bytes) {
-                Some(v) => v,
-                None => return Err(AttentionPlanError::SmemBudgetExceeded),
-            };
-            if dk_smem >= dv_smem { dk_smem } else { dv_smem }
-        } else if dq_asym_staged(
-            cfg.family,
-            cfg.is_bwd,
-            cfg.walks_keys,
-            cfg.dtype,
-            local_q,
-            cfg.block_kv,
-            cfg.head_dim,
-            cfg.value_dim,
-            cfg.stages,
-            cfg.split_grads,
-        ) {
-            // `dQ` CTA (`128x64`, `D<=256`, `!split_grads`, `dS` in TMEM): hdr + Q + dO + 2*K + 1*V.
-            let k2 = match k_aligned.checked_mul(2) {
-                Some(v) => v,
-                None => return Err(AttentionPlanError::SmemBudgetExceeded),
-            };
-            let s1 = match bwd_hdr.checked_add(q_stage) {
-                Some(v) => v,
-                None => return Err(AttentionPlanError::SmemBudgetExceeded),
-            };
-            let s2 = match s1.checked_add(k2) {
-                Some(v) => v,
-                None => return Err(AttentionPlanError::SmemBudgetExceeded),
-            };
-            match s2.checked_add(v_aligned) {
-                Some(v) => v,
-                None => return Err(AttentionPlanError::SmemBudgetExceeded),
-            }
-        } else {
-            let s1 = match bwd_hdr.checked_add(held) {
-                Some(v) => v,
-                None => return Err(AttentionPlanError::SmemBudgetExceeded),
-            };
-            let s2 = match s1.checked_add(q_total) {
-                Some(v) => v,
-                None => return Err(AttentionPlanError::SmemBudgetExceeded),
-            };
-            match s2.checked_add(p2) {
-                Some(v) => v,
-                None => return Err(AttentionPlanError::SmemBudgetExceeded),
-            }
-        };
-        // An fp32 output gradient (`split_grads`) converts in-place into its two 16-bit halves (`dhi`, `dlo`) inside
-        // its own `do_bytes` slot (`emit_halves_tiles_bar`), requiring zero extra SMEM (unblocking `D=256` gated bwd).
-        // A walk of the keys writes `dQ` through an fp32 tile over the tiles it held and its ring, past the header: its
-        // rows of `head_dim` words and 8 more (`bwd::query_grads_pitch`). Its CTA makes no `dV`, whose probabilities a
-        // third tile would hold (`owns_probability_tile` of no key gradients).
-        let words = match cfg.head_dim.checked_mul(4) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let pitch = match words.checked_add(32) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let dq_tile = match local_q.checked_mul(pitch) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let dq_reach = match bwd_hdr.checked_add(dq_tile) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let dq_floor = if cfg.walks_keys { dq_reach } else { 0 };
-        let s3 = if dq_floor > s3 { dq_floor } else { s3 };
-        let owns = owns_probability_tile(
-            cfg.family,
-            cfg.block_kv,
-            cfg.head_dim,
-            cfg.value_dim,
-            cfg.key_grads,
-            cfg.keeps_probabilities,
-        );
-        let s3 = if owns {
-            match s3.checked_add(p_bytes) {
-                Some(v) => v,
-                None => return Err(AttentionPlanError::SmemBudgetExceeded),
-            }
-        } else {
-            s3
-        };
-        add_bwd_tail_smem(s3, cfg, local_q)
-    } else {
-        let k_elems = match local_kv.checked_mul(cfg.head_dim) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let k_bytes = match cfg.dtype.checked_tile_bytes(k_elems) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let v_elems = match pv_k.checked_mul(local_dv) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let v_bytes = match cfg.dtype.checked_tile_bytes(v_elems) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let kv_raw = match k_bytes.checked_add(v_bytes) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let kv_stage = match checked_align_up(kv_raw, 1024) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        // `P` stays in registers on Hopper and earlier, and in tensor memory over the scores on Blackwell.
-        let kv_tiles = match kv_stage.checked_mul(key_tile_sets(cfg.family, cfg.stages, cfg.staged_key_bytes)) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        // A cache of codes lands its stages' keys in `code_areas` areas past every stage's tiles (`codes::CodeStage`).
-        let staged_raw = match local_kv.checked_mul(cfg.staged_key_bytes) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let staged_stage = match checked_align_up(staged_raw, 1024) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let staged = match staged_stage.checked_mul(code_areas(cfg.family, cfg.stages)) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let kv_total = match kv_tiles.checked_add(staged) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let qkv_bytes = match kv_total.checked_add(q_bytes) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        // A stage's barriers (`ring_barrier_bytes`) and its keys' word where the walk skips tiles.
-        let per_stage = match ring_barrier_bytes(cfg.family, local_dv, cfg.staged_key_bytes, cfg.stages).checked_add(4) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let trailer_bars = match cfg.stages.checked_mul(per_stage) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let trailer_raw = match trailer_bars.checked_add(256) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let trailer = match checked_align_up(trailer_raw, 1024) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        match qkv_bytes.checked_add(trailer) {
-            Some(v) => Ok(v),
-            None => Err(AttentionPlanError::SmemBudgetExceeded),
-        }
-    }
+        let s = smem_reserve(base, 1, held)?;
+        let s = smem_reserve(s, cfg.stages, staged)?;
+        smem_reserve(s, p_tiles, p_bytes)?
+    };
+    bwd_tail_smem(smem, base, cfg, local_q, p_bytes)
 }
 
 /// Single source of truth for FlashAttention prefill SMEM, TMEM, thread count, and PV-K padding,
