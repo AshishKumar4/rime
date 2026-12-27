@@ -3555,8 +3555,8 @@ private theorem blackwell_select_raw_tile_spec
           · simp only [hg1, ↓reduceIte, WP.spec_ok]
     apply WP.spec_bind hsparse
     rintro ⟨facts2, sparse_gmm_n128⟩ hf2
-    dsimp only at hf2
-    rw [hf2]
+    dsimp only at hf2 ⊢
+    subst facts2
     have hsmall :
         (if req.requested_tile_n > 0#u32 then ok (64#u32, eff_tn1, 1#u32)
          else if min_1cta_tn > 64#u32 then ok (64#u32, min_1cta_tn, 1#u32)
