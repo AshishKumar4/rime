@@ -32,7 +32,7 @@ pub(super) use activations::Releases;
 fn repeatable(action: &Action) -> bool {
     match action {
         Action::Launch(kernel) => kernel.repeatable(),
-        Action::Copy | Action::Zero | Action::Peer(..) => true,
+        Action::Copy | Action::Zero | Action::Peer(..) | Action::Land { .. } => true,
         Action::Exchange(what, shapes) => {
             use crate::exchange::Kind;
             !matches!(what.kind, Kind::AllReduce(_) | Kind::ReduceScatter { .. })

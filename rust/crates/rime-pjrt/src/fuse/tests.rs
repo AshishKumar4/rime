@@ -200,6 +200,18 @@ fn steps(
                 memory[writes[0]].clone_from(&ins[0]);
             }
             Action::Zero => memory[writes[0]].fill(0),
+            Action::Land { sources, shapes } => {
+                let of: Vec<_> = shapes.iter().collect();
+                let bytes = of[0].bytes();
+                let per = of[2].count() / *sources as usize;
+                let mut result = ins[1].clone();
+                for source in 0..*sources as usize {
+                    let rows = &ins[0][source * bytes..][..bytes];
+                    let updates = source * per..(source + 1) * per;
+                    eval::land_rows(&of, [rows, &ins[2], &ins[3], &ins[4]], updates, &mut result);
+                }
+                memory[writes[0]] = result;
+            }
             Action::Barrier => continue,
             &Action::Transfer { channel, to_host } => {
                 let sizes = writes.iter().map(|id| compiled.tensors[*id].shape.bytes());

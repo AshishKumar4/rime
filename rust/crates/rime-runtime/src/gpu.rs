@@ -183,7 +183,16 @@ impl Gpu {
         ranks: &[usize],
         rank: usize,
     ) -> Result<Communicator, RuntimeError> {
-        Communicator::join(&self.context, &self.network, id, ranks, rank)
+        Communicator::join(&self.context, &self.network, id, ranks, rank, None)
+    }
+
+    /// Join a distributed communicator. While NCCL is starting, a
+    /// process failure can interrupt the join through `stop`. Once joined,
+    /// the caller also aborts each live communicator on failure.
+    pub fn join_cancellable(
+        &self, id: &CommunicatorId, ranks: &[usize], rank: usize, stop: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Communicator, RuntimeError> {
+        Communicator::join(&self.context, &self.network, id, ranks, rank, Some(stop))
     }
 
     /// Another runtime's NCCL communicator, used in place. `name` tells it from others of the same `ranks`, to

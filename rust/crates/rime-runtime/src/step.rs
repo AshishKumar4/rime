@@ -227,6 +227,9 @@ pub(crate) enum Route {
         updates: u32,
         per_peer: u32,
         row_bytes: u64,
+        /// Rows between senders for a receive-side indexed copy.
+        /// A direct send reads a single source.
+        source_stride: u64,
         /// Those of the operand, and of a received buffer.
         rows: [u64; 2],
     },
@@ -833,9 +836,20 @@ impl Step {
     /// written before it is ready, and from being read before all have written it, in a loop too. All ranks must run
     /// it, on tensors of the same sizes.
     pub fn ragged_all_to_all(&mut self, among: Option<&Communicator>, ragged: Ragged) -> Result<(), RuntimeError> {
+        self.indexed(among, 1, ragged)
+    }
+
+    /// The receive side of a staged ragged all-to-all. The operand is
+    /// an all-gather of equally sized sources. The three descriptor
+    /// arrays arrived by all-to-all, in that same sender order.
+    pub fn land_rows(&mut self, sources: u32, ragged: Ragged) -> Result<(), RuntimeError> {
+        self.indexed(None, u64::from(sources), ragged)
+    }
+
+    fn indexed(&mut self, among: Option<&Communicator>, sources: u64, ragged: Ragged) -> Result<(), RuntimeError> {
         let Ragged { operand, output, offsets, indices, result, row_bytes } = ragged;
         let (contracts, slots) = self.operands(&[operand, output, offsets[0], offsets[1], offsets[2], result])?;
-        let ranks = among.map_or(1, |among| among.ranks().len() as u64);
+        let ranks = among.map_or(sources, |among| among.ranks().len() as u64);
         let bytes = |nth: usize| contracts[nth].checked_byte_len().unwrap_or(0);
         // Its bytes' logarithm, and whether it has no sign.
         let kind = |index: &Index| {
@@ -848,7 +862,8 @@ impl Step {
                 n.checked_mul(u64::from(index.bytes)) == Some(bytes(nth))
             })
         });
-        let fits = row_bytes > 0 && bytes(0).is_multiple_of(row_bytes) && bytes(1) == bytes(5)
+        let fits = row_bytes > 0 && sources > 0 && bytes(0).is_multiple_of(row_bytes)
+            && (bytes(0) / row_bytes).is_multiple_of(sources) && bytes(1) == bytes(5)
             && bytes(1).is_multiple_of(row_bytes);
         let (Some(kinds), Some(updates), true) = (kinds, updates, fits) else {
             let what = format!(
@@ -876,13 +891,15 @@ impl Step {
         if among.is_some() {
             accesses.push(write(self.network()));
         }
+        let source_rows = bytes(0) / row_bytes / sources;
         let route = Route::Indexed {
             offsets: [slots[2], slots[3], slots[4]],
             kinds: kinds[0] | kinds[1] << 3 | kinds[2] << 6,
             updates,
             per_peer: updates / ranks as u32,
             row_bytes,
-            rows: [bytes(0) / row_bytes, bytes(5) / row_bytes],
+            source_stride: if sources == 1 { 0 } else { source_rows },
+            rows: [source_rows, bytes(5) / row_bytes],
         };
         let pieces = vec![Piece { operand: slots[0], received, route }];
         self.push(accesses, Action::Send { pieces, among: among.cloned() });

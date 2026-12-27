@@ -459,6 +459,7 @@ version = "0.2.23-rc.6"
 name = "rime-pjrt"
 version = "0.2.23-rc.6"
 dependencies = [
+ "libc",
  "rime-algebra",
  "rime-canon",
  "rime-cute",

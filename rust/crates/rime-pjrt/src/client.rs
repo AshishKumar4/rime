@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 
 use crate::compile::{Compiled, Target, compile, fit};
+use crate::cluster::{Cluster, Invocation, Processes, Store, Team};
 use crate::options::Options;
 use crate::program::{Program, Shape, Space};
 use crate::{Element, Error, serial};
@@ -16,6 +17,9 @@ pub trait Backend: Send + Sync {
     fn version(&self) -> &str;
     /// What to compile for. Its devices are this backend's, and each has one memory.
     fn target(&self) -> &Target;
+    /// At creation, before compiling any programs, join the other
+    /// processes' targets to the local one.
+    fn target_mut(&mut self) -> &mut Target;
     /// What kind of device `device` is.
     fn kind(&self, device: i64) -> &str;
     /// A stream reserved for producers of externally owned memory.
@@ -37,7 +41,7 @@ pub trait Backend: Send + Sync {
         through_host(self, memory, (device, space), after)
     }
     /// Makes `compiled` ready to run on as many devices as it is for.
-    fn load(&self, compiled: Arc<Compiled>, devices: &[i64]) -> Result<Arc<dyn Loaded>, Error>;
+    fn load(&self, compiled: Arc<Compiled>, team: Team) -> Result<Arc<dyn Loaded>, Error>;
     /// The bytes of a device's memory (`place`: the device and which of its memories) from an address on (`span`: it and
     /// how many), which another owns and lets go of by `release` once nothing here holds them; what is on the device's
     /// `stream` of the other's, where there is one, writes them first. Their memory here, and the event over once it
@@ -151,7 +155,7 @@ pub trait Loaded: Send + Sync {
     ///
     /// Of programs that use the same memory, each finds it as those started before it leave it, and changes it only when
     /// they are done with it, whether or not they are over when this returns.
-    fn run(&self, runs: Vec<Run>) -> Result<Vec<Event>, Error>;
+    fn run(&self, runs: Vec<Run>, invocation: Invocation) -> Result<Vec<Event>, Error>;
 
     /// Bytes of machine code it is.
     fn code_bytes(&self) -> usize;
@@ -275,6 +279,7 @@ impl Event {
 /// A backend and what frontends do with it.
 pub struct Client {
     backend: Arc<dyn Backend>,
+    cluster: Option<Cluster>,
 }
 
 /// Whether both are one backend, and so what each made can be used with the other.
@@ -284,11 +289,30 @@ fn same(one: &Arc<dyn Backend>, other: &Arc<dyn Backend>) -> bool {
 
 impl Client {
     pub fn new(backend: Box<dyn Backend>) -> Self {
-        Self { backend: backend.into() }
+        Self { backend: backend.into(), cluster: None }
+    }
+
+    /// Join several backends, borrowing the store only during startup.
+    pub fn join(mut backend: Box<dyn Backend>, process: i32, count: i32, partition: Option<i32>, store: &dyn Store) -> Result<Self, Error> {
+        let nodes = Processes { process, count, partition };
+        nodes.check()?;
+        if count == 1 { return Ok(Self::standalone(backend, partition)); }
+        let cluster = Cluster::connect(backend.target_mut(), nodes, store)?;
+        Ok(Self { backend: backend.into(), cluster: Some(cluster) })
     }
 
     pub fn backend(&self) -> &dyn Backend {
         &*self.backend
+    }
+
+    pub(crate) fn update_process(&self, process: i32, incarnation: Option<u64>) {
+        if let Some(cluster) = &self.cluster { cluster.update(process, incarnation); }
+    }
+
+    pub(crate) fn standalone(mut backend: Box<dyn Backend>, partition: Option<i32>) -> Self {
+        let target = backend.target_mut();
+        target.topology.standalone(target.devices.len(), partition);
+        Self::new(backend)
     }
 
     pub fn devices(&self) -> &[i64] {
@@ -325,6 +349,14 @@ impl Client {
             return self.load(compiled, (made.code, given), devices);
         }
         fit(&compiled.program, &asked)?;
+        let mut compiled = compiled;
+        if self.cluster.is_some() {
+            // The binary may have come from another device order, or
+            // even a topology with other links that it never used.
+            let options = Options { devices: devices.clone(), ..asked };
+            let digest = crate::fingerprint::fingerprint(&Program::read(&made.code)?, &options, target);
+            compiled.fingerprint = rime_canon::framing::to_hex(&digest);
+        }
         self.load(compiled, (made.code, given), devices)
     }
 
@@ -335,7 +367,9 @@ impl Client {
         let devices = devices.ok_or_else(|| {
             Error::precondition(format!("a program for {count} devices, of which there are {}", self.devices().len()))
         })?;
-        if devices.len() != count || (1..count).any(|nth| devices[..nth].contains(&devices[nth])) {
+        if devices.len() != count || (1..count).any(|nth| devices[..nth].contains(&devices[nth]))
+            || devices.iter().any(|device| !self.devices().contains(device))
+        {
             return Err(Error::invalid(format!("the devices {devices:?} for a program for {count}")));
         }
         Ok(devices.to_vec())
@@ -344,9 +378,12 @@ impl Client {
     /// `compiled`, made of `code` under `options`, ready to run on `devices`.
     fn load(&self, compiled: Compiled, (code, options): (Vec<u8>, Vec<u8>), devices: Vec<i64>) -> Result<Executable, Error> {
         let compiled = Arc::new(compiled);
-        let loaded = self.backend.load(Arc::clone(&compiled), &devices)?;
+        let participating = self.cluster.as_ref().filter(|_| compiled.communicates());
+        let team = Team::new(&devices, &self.backend.target().topology, participating, &compiled.fingerprint)?;
+        let local = team.local_devices().collect();
+        let loaded = self.backend.load(Arc::clone(&compiled), team.clone())?;
         let backend = Arc::clone(&self.backend);
-        Ok(Executable { backend, compiled, devices, code, options, loaded: Mutex::new(Some(loaded)) })
+        Ok(Executable { backend, compiled, devices, local, team, code, options, loaded: Mutex::new(Some(loaded)) })
     }
 
     /// A tensor in `device`'s memory `space` with these elements, in row-major order.
@@ -513,8 +550,11 @@ impl Buffer {
 /// A program compiled for some devices.
 pub struct Executable {
     backend: Arc<dyn Backend>,
+    team: Team,
     compiled: Arc<Compiled>,
     devices: Vec<i64>,
+    /// Addressable devices, in the same order as the global assignment.
+    local: Vec<i64>,
     /// What it was compiled from, and under which options.
     code: Vec<u8>,
     options: Vec<u8>,
@@ -530,6 +570,10 @@ impl Executable {
     /// The devices it runs on, each by its number in the program.
     pub fn devices(&self) -> &[i64] {
         &self.devices
+    }
+
+    pub fn local_devices(&self) -> &[i64] {
+        &self.local
     }
 
     pub fn code(&self) -> &[u8] {
@@ -572,20 +616,28 @@ impl Executable {
         keep: &[i64],
         transfers: &[Arc<dyn Transfers>],
     ) -> Result<Vec<(Vec<Buffer>, Event)>, Error> {
+        self.execute_with(self.begin(0), args, keep, transfers)
+    }
+
+    pub(crate) fn begin(&self, launch_id: i32) -> Invocation { self.team.begin(launch_id) }
+
+    pub(crate) fn execute_with(
+        &self, invocation: Invocation, args: &[&Buffer], keep: &[i64], transfers: &[Arc<dyn Transfers>],
+    ) -> Result<Vec<(Vec<Buffer>, Event)>, Error> {
         let loaded = lock(&self.loaded).clone();
         let loaded = loaded.ok_or_else(|| Error::precondition("the program was deleted"))?;
         let Compiled { tensors, inputs, aliases, results: shapes, .. } = &*self.compiled;
-        if !transfers.is_empty() && transfers.len() != self.devices.len() {
-            let (given, devices) = (transfers.len(), self.devices.len());
+        if !transfers.is_empty() && transfers.len() != self.local.len() {
+            let (given, devices) = (transfers.len(), self.local.len());
             return Err(Error::invalid(format!("transfers of {given} devices are given to a program on {devices}")));
         }
-        if args.len() != inputs.len() * self.devices.len() {
-            let (given, taken, devices) = (args.len(), inputs.len(), self.devices.len());
+        if args.len() != inputs.len() * self.local.len() {
+            let (given, taken, devices) = (args.len(), inputs.len(), self.local.len());
             let why = format!("{given} arguments are given to a program that takes {taken} on each of {devices} devices");
             return Err(Error::invalid(why));
         }
         // Which of the program's arguments each is, and for which device.
-        let of = |nth: usize| (nth % inputs.len(), self.devices[nth / inputs.len()]);
+        let of = |nth: usize| (nth % inputs.len(), self.local[nth / inputs.len()]);
         let (taken_in, _) = self.spaces();
         for (nth, arg) in args.iter().enumerate() {
             let (own, device) = of(nth);
@@ -638,7 +690,7 @@ impl Executable {
             } else {
                 let memory = args[nth].memory.read().unwrap_or_else(PoisonError::into_inner);
                 let of = memory.clone();
-                if transfers.is_empty() {
+                if transfers.is_empty() && !invocation.distributed() {
                     reading.push(memory);
                 } else {
                     let holds = &args[nth].holds;
@@ -656,8 +708,8 @@ impl Executable {
             (memory[nth], ready[nth]) = self.backend.duplicate(&memory[nth], (of(nth).1, args[nth].space), &ready[nth])?;
         }
         let spaces = &self.compiled.program.main().spaces;
-        let mut runs = Vec::with_capacity(self.devices.len());
-        for (nth, device) in self.devices.iter().enumerate() {
+        let mut runs = Vec::with_capacity(self.local.len());
+        for (nth, device) in self.local.iter().enumerate() {
             let own = nth * inputs.len()..(nth + 1) * inputs.len();
             let inputs = memory[own.clone()].to_vec();
             let mut over: Vec<Option<Arc<dyn Memory>>> = vec![None; shapes.len()];
@@ -676,9 +728,9 @@ impl Executable {
         // Whatever comes of the run, there is no telling what they hold after it.
         taking.iter_mut().for_each(|memory| drop(memory.take()));
         drop(taking);
-        let ends = loaded.run(runs)?;
+        let ends = loaded.run(runs, invocation)?;
         drop((reading, leases));
-        let results = outputs.into_iter().zip(ends).zip(&self.devices).map(|((outputs, end), device)| {
+        let results = outputs.into_iter().zip(ends).zip(&self.local).map(|((outputs, end), device)| {
             let results = outputs.into_iter().zip(shapes).zip(spaces);
             let results = results.map(|((memory, shape), space)| {
                 Buffer::new(&self.backend, shape.clone(), (*device, *space), memory, end.clone())

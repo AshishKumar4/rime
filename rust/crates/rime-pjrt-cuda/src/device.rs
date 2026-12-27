@@ -6,6 +6,7 @@
 
 use std::any::Any;
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::Builder;
@@ -13,7 +14,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use rime_pjrt::client::{Delivery, Event, ExternalStream, Held, Loaded, Memory, Producer, Release, Run, Then, Transfers, through_host};
 use rime_pjrt::compile::{Action, Compiled, Step as Operation, Target, Tensor as Shaped, Until};
-use rime_pjrt::exchange::{Exchange, Kind, Peer, Peers, Room};
+use rime_pjrt::cluster::{Invocation, Team, Transfers as GlobalTransfers};
+use rime_pjrt::exchange::{Exchange, Kind, Peer, Peers};
 use rime_pjrt::kernel::{Kernel, Launch};
 use rime_pjrt::program::{Binary, Shape, Space};
 use rime_pjrt::{Backend, Element, Error};
@@ -177,12 +179,16 @@ impl Device {
 
     /// The event that is over once all that was put on `work`, which is this device's, has ended, and nothing holds the
     /// memory it used on its behalf. It fails where one of `after` does, which are events of this device from before.
-    fn end_of(&self, work: &mut Stream, after: &[Event], cancel: Option<Cancellation>) -> Result<Event, Error> {
+    fn end_of(&self, work: &mut Stream, after: &[Event], part: Option<&Part>) -> Result<Event, Error> {
+        let cancel = part.and_then(|part| part.cancel.clone());
+        let watch = part.and_then(|part| part.watch.clone());
         let marker = Arc::new(Recorded(work.mark().map_err(failed)?));
         let (after, stream) = (after.to_vec(), Arc::clone(&self.work));
         self.ends.track(Event::from_producer(marker.clone()), move || {
+            // Until both the marker and its dependencies complete a
+            // transport failure can still invalidate the submission.
+            let _watch = watch;
             let ended = marker.0.wait().and_then(|()| lock(&stream).release_finished()).map_err(failed);
-            // All of them are over by now.
             after.iter().try_for_each(Event::wait).and(ended)?;
             if cancel.as_ref().is_some_and(Cancellation::stopped) {
                 return Err(rime_pjrt::exchange::left_alone());
@@ -251,7 +257,7 @@ impl Cuda {
     }
 
     fn device(&self, device: i64) -> Result<&Arc<Device>, Error> {
-        let device = usize::try_from(device).ok().and_then(|nth| self.devices.get(nth));
+        let device = self.devices.get(self.target.topology.local(device)?);
         device.ok_or_else(|| Error::not_found("there is no such CUDA device"))
     }
 }
@@ -269,8 +275,10 @@ impl Backend for Cuda {
         &self.target
     }
 
-    fn kind(&self, device: i64) -> &str {
-        self.device(device).map_or("", |device| &device.kind)
+    fn target_mut(&mut self) -> &mut Target { &mut self.target }
+
+    fn kind(&self, _: i64) -> &str {
+        &self.target.model
     }
 
     fn external_stream(&self, device: i64) -> Result<isize, Error> {
@@ -374,14 +382,14 @@ impl Backend for Cuda {
         Ok((copy, ready))
     }
 
-    fn load(&self, compiled: Arc<Compiled>, devices: &[i64]) -> Result<Arc<dyn Loaded>, Error> {
-        let devices = devices.iter().map(|device| self.device(*device).cloned()).collect::<Result<_, _>>()?;
-        let program = CudaProgram::load(&compiled, devices, self.order.clone())?;
+    fn load(&self, compiled: Arc<Compiled>, team: Team) -> Result<Arc<dyn Loaded>, Error> {
+        let devices = team.local_devices().map(|device| self.device(device).cloned()).collect::<Result<_, _>>()?;
+        let program = CudaProgram::load(&compiled, devices, self.order.clone(), &team, 0)?;
         if program.hosted {
             let code_bytes = program.code_bytes();
             let devices = program.parts.iter().map(|part| part.device.clone()).collect();
             Ok(Arc::new(Interactive {
-                compiled, devices, order: self.order.clone(), code_bytes, idle: Mutex::new(vec![program]),
+                compiled, devices, team, order: self.order.clone(), code_bytes, idle: Mutex::new(vec![(0, program)]),
             }))
         } else {
             Ok(Arc::new(program))
@@ -500,23 +508,41 @@ impl Memory for CudaMemory {
 /// workspace and rank workers it can reenter. Reuse an idle invocation
 /// without holding the pool lock while compiling, replaying or calling out.
 struct Interactive {
+    team: Team,
     compiled: Arc<Compiled>,
     devices: Vec<Arc<Device>>,
     order: Arc<Order>,
     code_bytes: usize,
-    idle: Mutex<Vec<CudaProgram>>,
+    idle: Mutex<Vec<(u64, CudaProgram)>>,
 }
 
 impl Loaded for Interactive {
-    fn run(&self, runs: Vec<Run>) -> Result<Vec<Event>, Error> {
-        let available = lock(&self.idle).pop();
+    fn run(&self, runs: Vec<Run>, mut invocation: Invocation) -> Result<Vec<Event>, Error> {
+        let (instance, available) = if self.team.distributed() {
+            let mut candidates = std::mem::take(&mut *lock(&self.idle));
+            let ids: Vec<_> = candidates.iter().map(|(id, _)| *id).collect();
+            let instance = match invocation.instance(&ids) {
+                Ok(instance) => instance,
+                Err(why) => {
+                    lock(&self.idle).extend(candidates);
+                    return Err(why);
+                }
+            };
+            let chosen = ids.iter().position(|&id| id == instance).map(|i| candidates.swap_remove(i).1);
+            lock(&self.idle).extend(candidates);
+            (instance, chosen)
+        } else {
+            (0, lock(&self.idle).pop().map(|(_, program)| program))
+        };
+        let global = invocation.transfers(&self.team);
         let program = match available {
             Some(program) => program,
-            None => CudaProgram::load(&self.compiled, self.devices.clone(), self.order.clone())?,
+            None => CudaProgram::load(&self.compiled, self.devices.clone(), self.order.clone(), &self.team, instance)
+                .inspect_err(|_| { if let Some(owners) = &global { owners.fail(); } })?,
         };
-        let result = program.run(runs);
+        let result = program.submit(runs, global);
         if result.is_ok() {
-            lock(&self.idle).push(program);
+            lock(&self.idle).push((instance, program));
         }
         result
     }
@@ -534,6 +560,8 @@ struct CudaProgram {
 /// What one device does of a program, as one CUDA graph whose arguments and results are named each time it runs.
 struct Part {
     device: Arc<Device>,
+    /// Keep failure notification live through the last asynchronous marker.
+    watch: Option<Arc<dyn Send + Sync>>,
     hosted: bool,
     /// `None` where there is nothing to do.
     graph: Option<Mutex<Graph>>,
@@ -578,7 +606,9 @@ enum Given {
 
 impl Part {
     /// Makes the part of the device that `peer` is, once those of all others are as far.
-    fn load(compiled: &Compiled, device: Arc<Device>, peer: &Peer<'_>) -> Result<Self, Error> {
+    fn load(
+        compiled: &Compiled, device: Arc<Device>, peer: &Peer<'_>, remote: Option<&ProcessLoss>,
+    ) -> Result<Self, Error> {
         // Not the stream programs run on, which nothing is to wait for as long as this takes.
         let mut stream = device.gpu.stream().map_err(failed)?;
         let placements = compiled.schedule.for_rank(peer.own())
@@ -625,7 +655,7 @@ impl Part {
         });
         let code_bytes = kernels.values().map(|launch| launch.code.ptx.len()).sum();
         let loaded = load_kernels(&device.gpu, kernels)?;
-        let joined = join(compiled, &device.gpu, peer)?;
+        let joined = join(compiled, &device.gpu, peer, remote)?;
         let writer = Writer {
             kernel: &|launch| &loaded[&launch.code.abi],
             own: peer.own(),
@@ -633,22 +663,30 @@ impl Part {
             tensors: &compiled.tensors,
         };
         writer.add(&mut step, &compiled.steps, &mut values).map_err(failed)?;
-        let all: Vec<u32> = (0..compiled.program.partitions).collect();
-        let exchange = |mine: &[u8]| {
-            let all = peer.gather(&all, mine.to_vec()).map_err(std::io::Error::other)?;
-            Ok(all.iter().map(|given| given.to_vec()).collect())
-        };
         let transfers = step.has_transfers();
         let writes = compiled.steps.iter().any(|step| step.writes.iter().any(|tensor| bytes(*tensor) > 0));
         let graph = if writes || transfers {
-            Some(Mutex::new(device.gpu.compile_among(&mut stream, step, exchange).map_err(failed)?))
+            let graph = if compiled.communicates() {
+                device.gpu.compile_among(&mut stream, step, exchange_all(peer, compiled.program.partitions))
+            } else {
+                device.gpu.compile(&mut stream, step)
+            };
+            Some(Mutex::new(graph.map_err(failed)?))
         } else {
             None
         };
         // Its constants and workspace are then there for the other stream.
         stream.synchronize().map_err(failed)?;
         let cancel = graph.as_ref().and_then(|graph| lock(graph).cancellation());
-        Ok(Self { device, hosted: transfers, graph, cancel, joined: joined.into_values().collect(), given, code_bytes })
+        Ok(Self { device, hosted: transfers, graph, cancel, joined: joined.into_values().collect(), given, code_bytes, watch: None })
+    }
+}
+
+fn exchange_all<'p>(peer: &'p Peer<'_>, partitions: u32) -> impl FnMut(&[u8]) -> std::io::Result<Vec<Vec<u8>>> + 'p {
+    let all: Vec<_> = (0..partitions).collect();
+    move |mine| {
+        let data = peer.gather(&all, mine.to_vec()).map_err(std::io::Error::other)?;
+        Ok(data.into_iter().map(Arc::unwrap_or_clone).collect())
     }
 }
 
@@ -663,7 +701,9 @@ fn for_each<'s>(steps: &'s [Operation], visit: &mut impl FnMut(&'s Operation)) {
 }
 
 /// The communicators of the groups in which `peer`'s device, `gpu`, exchanges tensors with others.
-fn join(compiled: &Compiled, gpu: &Gpu, peer: &Peer<'_>) -> Result<HashMap<Vec<u32>, Communicator>, Error> {
+fn join(
+    compiled: &Compiled, gpu: &Gpu, peer: &Peer<'_>, remote: Option<&ProcessLoss>,
+) -> Result<HashMap<Vec<u32>, Communicator>, Error> {
     // A group needs a transport only when at least one of its operations
     // is captured by NCCL. All ranks visit such groups in the same order.
     let mut groups = BTreeMap::<&Vec<u32>, bool>::new();
@@ -699,7 +739,20 @@ fn join(compiled: &Compiled, gpu: &Gpu, peer: &Peer<'_>) -> Result<HashMap<Vec<u
         for (nth, (group, ranks)) in nccl.into_iter().enumerate() {
             if group.contains(&peer.own()) {
                 let id = CommunicatorId::from_bytes(&ids[group[0] as usize].as_chunks().0[nth]);
-                joined.insert(group.clone(), gpu.join(&id, &ranks(), own).map_err(failed)?);
+                let comm = match remote {
+                    None => gpu.join(&id, &ranks(), own).map_err(failed)?,
+                    Some(loss) => {
+                        let comm = gpu.join_cancellable(&id, &ranks(), own, loss.stopped.clone()).map_err(failed)?;
+                        let mut live = lock(&loss.communicators);
+                        if loss.stopped.load(Ordering::Acquire) {
+                            comm.abort();
+                            return Err(rime_pjrt::exchange::left_alone());
+                        }
+                        live.push(comm.clone());
+                        comm
+                    }
+                };
+                joined.insert(group.clone(), comm);
             }
         }
     }
@@ -804,7 +857,10 @@ impl Writer<'_> {
                     }
                 }
                 Action::Exchange(what, shapes) if what.kind == Kind::RaggedAllToAll => {
-                    self.ragged(step, what, operation, shapes, values)?;
+                    self.ragged(step, (self.joined.get(what.group(self.own)), 1), operation, shapes, values)?;
+                }
+                Action::Land { sources, shapes } => {
+                    self.ragged(step, (None, *sources), operation, shapes, values)?;
                 }
                 Action::Exchange(what, shapes) => {
                     let pairs = shapes.iter().zip(operation.reads.iter().zip(&operation.writes));
@@ -892,13 +948,13 @@ impl Writer<'_> {
     fn ragged(
         &self,
         step: &mut Step,
-        what: &Exchange,
+        (among, sources): (Option<&Communicator>, u32),
         operation: &Operation,
         shapes: &[Shape],
         values: &[Option<Value>],
     ) -> Result<(), RuntimeError> {
         // The sizes each device receives are its senders' to say, which the kernel reads where they write.
-        let (&[operand, output, starts, sizes, lands, _received], &[result]) = (&operation.reads[..], &operation.writes[..])
+        let (&[operand, output, starts, sizes, lands, ..], &[result]) = (&operation.reads[..], &operation.writes[..])
         else {
             return Err(RuntimeError::Collective(format!("a ragged all-to-all of {operation:?}")));
         };
@@ -917,8 +973,8 @@ impl Writer<'_> {
         let offsets = [offsets(starts)?, offsets(sizes)?, offsets(lands)?];
         let index = |shape: &Shape| Index { bytes: shape.element.bytes() as u8, signed: shape.element.is_signed() };
         let indices = [index(&shapes[2]), index(&shapes[3]), index(&shapes[4])];
-        let among = self.joined.get(what.group(self.own));
-        step.ragged_all_to_all(among, Ragged { operand: rows, output, offsets, indices, result, row_bytes })
+        let ragged = Ragged { operand: rows, output, offsets, indices, result, row_bytes };
+        if sources == 1 { step.ragged_all_to_all(among, ragged) } else { step.land_rows(sources, ragged) }
     }
 
     /// Adds an exchange of tensors, each given by its number and value beside the one that it becomes, and by what both are
@@ -1064,9 +1120,9 @@ impl Part {
                 stream.replay_with(&mut graph, arguments, host).map_err(error)?;
                 stream
             };
-            return self.device.end_of(&mut stream, &run.after, self.cancel.clone());
+            return self.device.end_of(&mut stream, &run.after, Some(self));
         }
-        self.device.end_of(&mut lock(&self.device.work), &run.after, self.cancel.clone())
+        self.device.end_of(&mut lock(&self.device.work), &run.after, Some(self))
     }
 }
 
@@ -1094,6 +1150,7 @@ struct Batch {
     ready: Mutex<(usize, Option<Error>)>,
     changed: Condvar,
     ranks: Option<Rendezvous>,
+    global: Option<Arc<GlobalTransfers>>,
 }
 
 impl Batch {
@@ -1122,6 +1179,7 @@ impl Batch {
         let started = ready.0 == 0;
         drop(ready);
         self.changed.notify_all();
+        if let Some(global) = &self.global { global.fail(); }
         if started {
             abort(&self.parts);
             if let Some(ranks) = &self.ranks { ranks.stop(); }
@@ -1161,20 +1219,57 @@ impl Launcher {
     }
 }
 
+/// A remote process can disappear during communicator initialization,
+/// graph construction or a running collective. Signal the initializer
+/// before taking any of the live communicators' locks.
+#[derive(Default)]
+struct ProcessLoss {
+    stopped: Arc<AtomicBool>,
+    communicators: Mutex<Vec<Communicator>>,
+    markers: Mutex<Vec<Cancellation>>,
+}
+
+impl ProcessLoss {
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        Cancellation::stop_all(lock(&self.markers).iter());
+        for comm in lock(&self.communicators).iter() { comm.abort(); }
+    }
+}
+
 impl CudaProgram {
-    fn load(compiled: &Compiled, devices: Vec<Arc<Device>>, order: Arc<Order>) -> Result<Self, Error> {
-        let parts = Room::run(devices, |peer, device| Part::load(compiled, device, &peer))?;
-        Self::new(parts, order)
+    fn load(compiled: &Compiled, devices: Vec<Arc<Device>>, order: Arc<Order>, team: &Team, instance: u64) -> Result<Self, Error> {
+        let loss = team.distributed().then(|| Arc::new(ProcessLoss::default()));
+        let watch = loss.as_ref().and_then(|loss| {
+            let loss = loss.clone();
+            team.on_loss(move || loss.stop())
+        });
+        let parts = team.build(instance, devices, |peer, device| {
+            let mut part = Part::load(compiled, device, &peer, loss.as_deref())?;
+            if let Some(loss) = &loss {
+                let mut markers = lock(&loss.markers);
+                if loss.stopped.load(Ordering::Acquire) { return Err(rime_pjrt::exchange::left_alone()); }
+                markers.extend(part.cancel.clone());
+                part.watch.clone_from(&watch);
+            }
+            if part.hosted && team.distributed() && let Some(graph) = &mut part.graph {
+                graph.get_mut().unwrap_or_else(PoisonError::into_inner)
+                    .coordinate_distributed(peer.own() as usize, team.ranks(), exchange_all(&peer, compiled.program.partitions))
+                    .map_err(failed)?;
+            }
+            Ok(part)
+        })?;
+        Self::new(parts, order, team.distributed())
     }
 
-    fn new(mut parts: Vec<Part>, order: Arc<Order>) -> Result<Self, Error> {
+    fn new(mut parts: Vec<Part>, order: Arc<Order>, distributed: bool) -> Result<Self, Error> {
         let hosted = parts.iter().any(|p| p.hosted);
-        if hosted && parts.len() > 1 {
+        if hosted && !distributed && parts.len() > 1 {
             let mut graphs: Vec<_> = parts.iter_mut().filter_map(|p| p.graph.as_mut())
                 .map(|g| g.get_mut().unwrap_or_else(PoisonError::into_inner)).collect();
             Graph::coordinate(&mut graphs).map_err(failed)?;
         }
-        let concurrent = parts.len() > 1 && parts.iter().filter_map(|part| part.graph.as_ref())
+        let concurrent = hosted && distributed || parts.len() > 1 && parts.iter().filter_map(|part| part.graph.as_ref())
             .any(|graph| lock(graph).waits_for_host());
         let workers = if concurrent {
             // A nested mesh must never wait for its own caller's workers.
@@ -1189,14 +1284,25 @@ impl CudaProgram {
         Ok(Self { parts: parts.into(), order, workers, hosted })
     }
 
-    fn together(&self, workers: &[Launcher], runs: Vec<Run>) -> Result<Vec<Event>, Error> {
+    fn together(
+        &self, workers: &[Launcher], runs: Vec<Run>, global: Option<Arc<GlobalTransfers>>,
+    ) -> Result<Vec<Event>, Error> {
         let batch = Arc::new(Batch {
             parts: Arc::clone(&self.parts),
             ready: Mutex::new((runs.len(), None)),
-            ranks: self.hosted.then(|| Rendezvous::new(
-                self.order.primary.clone(), self.parts.iter().map(|p| p.device.work.clone()).collect(),
-                { let parts = self.parts.clone(); move || abort(&parts) },
-            )),
+            ranks: self.hosted.then(|| {
+                let local = Rendezvous::new(
+                    self.order.primary.clone(), self.parts.iter().map(|p| p.device.work.clone()).collect(),
+                    { let parts = self.parts.clone(); move || abort(&parts) },
+                );
+                let Some(remote) = global.clone() else { return local };
+                local.distributed(move |rank, group, piece| {
+                    let grant = remote.ready(rank, group, piece)
+                        .map_err(|why| RuntimeError::Exchange(std::io::Error::other(why)))?;
+                    Ok(Box::new(grant))
+                })
+            }),
+            global,
             changed: Condvar::new(),
         });
         let mut sent = 0;
@@ -1222,23 +1328,20 @@ impl CudaProgram {
         }
         Ok(events)
     }
-}
-
-impl Loaded for CudaProgram {
-    fn run(&self, runs: Vec<Run>) -> Result<Vec<Event>, Error> {
+    fn submit(&self, runs: Vec<Run>, global: Option<Arc<GlobalTransfers>>) -> Result<Vec<Event>, Error> {
         if runs.len() != self.parts.len() {
             return Err(Error::invalid("a run must supply every rank once"));
         }
         // Only peers need a preflight before any stream starts. A single replay binds once under
         // its stream lock, so another caller cannot move its arguments between binding and launch.
-        if let ([part], [run]) = (&self.parts[..], &runs[..]) {
+        if global.is_none() && let ([part], [run]) = (&self.parts[..], &runs[..]) {
             return Ok(vec![part.start(&part.arguments(run)?, run, None)?]);
         }
         // Transfer programs take the same order at the communicating
         // pieces alone. No callback needs to wait for its caller.
         let _order = (!self.hosted).then(|| lock(&self.order.primary));
         if let Some(workers) = &self.workers {
-            return self.together(&lock(workers), runs);
+            return self.together(&lock(workers), runs, global);
         }
         // A device that starts waits for those that do not, so none does before all can.
         let ready = self.parts.iter().zip(&runs).map(|(part, run)| Ok((part, part.ready(run)?, run)));
@@ -1249,6 +1352,22 @@ impl Loaded for CudaProgram {
             abort(&self.parts);
             drain(&self.parts, why)
         })
+    }
+
+}
+
+impl Loaded for CudaProgram {
+    fn run(&self, runs: Vec<Run>, mut invocation: Invocation) -> Result<Vec<Event>, Error> {
+        // No stream, argument or communicator lock spans a remote wait.
+        // The grant lasts only through submission, including one local
+        // device participating in a larger clique.
+        if invocation.distributed() {
+            for (part, run) in self.parts.iter().zip(&runs) { part.ready(run)?; }
+        }
+        let _grant = invocation.admit(true)?;
+        let result = self.submit(runs, None);
+        if result.is_err() && _grant.is_some() { abort(&self.parts); }
+        result
     }
 
     fn code_bytes(&self) -> usize {
@@ -1274,7 +1393,7 @@ mod tests {
         for (fail, preview) in [(false, false), (true, false), (false, true)] {
             let id = CommunicatorId::new().unwrap();
             let devices = cuda.devices[..2].to_vec();
-            let built = Room::run(devices, |peer, device| {
+            let built = rime_pjrt::exchange::Room::run(devices, |peer, device| {
                 let own = peer.own() as usize;
                 let gpu = &device.gpu;
                 let world = gpu.join(&id, &[0, 1], own).map_err(failed)?;
@@ -1303,21 +1422,21 @@ mod tests {
                 let graph = gpu.compile_among(&mut stream, step, exchange).map_err(failed)?;
                 stream.synchronize().map_err(failed)?;
                 let part = Part {
-                    device, hosted: preview || fail,
+                    device, hosted: preview || fail, watch: None,
                     cancel: graph.cancellation(), graph: Some(Mutex::new(graph)), joined: vec![world],
                     given: Vec::new(), code_bytes: 0,
                 };
                 Ok((part, total))
             }).unwrap();
             let (parts, totals): (Vec<_>, Vec<_>) = built.into_iter().unzip();
-            let program = CudaProgram::new(parts, Arc::clone(&cuda.order)).unwrap();
+            let program = CudaProgram::new(parts, Arc::clone(&cuda.order), false).unwrap();
             let runs = || (0..2).map(|_| Run {
                 inputs: vec![], outputs: vec![], after: vec![], transfers: None,
             }).collect::<Vec<_>>();
             let mut invalid = runs();
             let why = Error::invalid("input failed");
             invalid[1].after.push(Event::over(Err(why.clone())));
-            assert_eq!(program.run(invalid).err(), Some(why));
+            assert_eq!(program.run(invalid, Invocation::default()).err(), Some(why));
             for part in &*program.parts {
                 part.joined[0].status().unwrap();
             }
@@ -1326,18 +1445,18 @@ mod tests {
                 let mut first = runs();
                 for run in &mut first { run.transfers = Some(Arc::new(Recorder { sent: Mutex::default() })); }
                 first.iter_mut().for_each(|run| run.after.push(pending.clone()));
-                let earlier = program.run(first).unwrap();
+                let earlier = program.run(first, Invocation::default()).unwrap();
                 let mut given = runs();
                 let failed = Arc::new(FailSend::default());
                 given[0].transfers = Some(Arc::new(Recorder { sent: Mutex::default() }));
                 given[1].transfers = Some(failed.clone());
-                assert_eq!(program.run(given).err().unwrap().code, rime_pjrt::Code::InvalidArgument);
+                assert_eq!(program.run(given, Invocation::default()).err().unwrap().code, rime_pjrt::Code::InvalidArgument);
                 pending.set(Ok(()));
                 for event in earlier {
                     assert!(event.wait().is_err());
                 }
                 assert_eq!(*lock(&failed.channel), Some(7));
-                assert!(program.run(runs()).is_err());
+                assert!(program.run(runs(), Invocation::default()).is_err());
                 for part in &*program.parts {
                     assert!(part.joined[0].status().is_err());
                 }
@@ -1349,7 +1468,7 @@ mod tests {
                             run.transfers = Some(Arc::new(Preview { cuda: cuda.clone(), rank: rank as i64 }));
                         }
                     }
-                    for end in program.run(given).unwrap() {
+                    for end in program.run(given, Invocation::default()).unwrap() {
                         end.wait().unwrap();
                     }
                 }
@@ -1786,6 +1905,48 @@ mod tests {
             }
         }
 
+        // Independent PJRT clients, each owning two of the four devices.
+        // The rendezvous store is available during client creation only.
+        fn across_processes(run: impl Fn(Client) + Sync) {
+            #[derive(Default)]
+            struct Store(Mutex<HashMap<String, Vec<u8>>>, Condvar);
+            impl rime_pjrt::cluster::Store for Store {
+                fn put(&self, key: &str, value: &[u8]) -> Result<(), Error> {
+                    assert!(lock(&self.0).insert(key.to_owned(), value.to_vec()).is_none());
+                    self.1.notify_all();
+                    Ok(())
+                }
+
+                fn get(&self, key: &str) -> Result<Vec<u8>, Error> {
+                    let store = self.1.wait_while(lock(&self.0), |s| !s.contains_key(key)).unwrap();
+                    Ok(store[key].clone())
+                }
+            }
+            let cuda = Cuda::open().unwrap();
+            let clients = {
+                let store = Store::default();
+                std::thread::scope(|scope| {
+                    let join = |process: i32| {
+                        let mut target = cuda.target.clone();
+                        target.devices = vec![0, 1];
+                        target.peers.retain(|&(a, b)| a < 2 && b < 2);
+                        let devices = cuda.devices.as_chunks::<2>().0[process as usize].to_vec();
+                        let local = Cuda { target, devices, order: Arc::default() };
+                        Client::join(Box::new(local), process, 2, None, &store).unwrap()
+                    };
+                    let first = scope.spawn(move || join(0));
+                    let second = join(1);
+                    [first.join().unwrap(), second]
+                })
+            };
+            std::thread::scope(|scope| {
+                let [first, second] = clients;
+                let run = &run;
+                scope.spawn(move || run(first));
+                run(second);
+            });
+        }
+
         /// Transpose shards and gather the same input in non-device order.
         /// Keep both launches in flight, with different bindings and a
         /// partial vector at the end of each transposed row.
@@ -1828,31 +1989,46 @@ mod tests {
                 (0..257).flat_map(move |i| (((batch * 4 + rank) * 4 + piece) as i32 * 257 + i).to_le_bytes())
             };
             let input = |batch, rank| (0..4).flat_map(move |piece| row(batch, rank, piece)).collect::<Vec<u8>>();
-            let submit = |batch| {
-                let buffers = (0..4).flat_map(|rank| [batch, batch + 2].map(|which| {
-                    let shape = Shape { element: Element::S32, dims: vec![4, 257] };
-                    client.buffer(rank as i64, Space::Device, shape, &input(which, rank)).unwrap()
-                })).collect::<Vec<_>>();
-                let refs = buffers.iter().collect::<Vec<_>>();
-                (program.execute(&refs, &[], &[]).unwrap(), buffers)
-            };
-            for (batch, (results, inputs)) in [submit(0), submit(1)].into_iter().enumerate() {
-                assert_eq!(results.len() * 2, inputs.len());
-                let [all, other] = [batch, batch + 2].map(|which| {
-                    rank_order.into_iter().flat_map(|rank| input(which, rank)).collect::<Vec<_>>()
-                });
-                for (rank, (outputs, done)) in results.into_iter().enumerate() {
-                    done.wait().unwrap();
-                    let piece = rank_order.iter().position(|r| *r == rank).unwrap();
-                    let transposed = rank_order.into_iter().flat_map(|src| row(batch, src, piece)).collect::<Vec<_>>();
-                    assert_eq!(outputs.len(), 3);
-                    for (output, expected) in outputs.iter().zip([&all, &other, &transposed]) {
-                        let mut got = vec![0; expected.len()];
-                        output.read(0, &mut got).unwrap();
-                        assert_eq!(&got, expected);
+            let exercise = |client: &Client, program: &rime_pjrt::client::Executable| {
+                let local: Vec<_> = program.devices().iter().copied().enumerate()
+                    .filter(|(_, id)| program.local_devices().contains(id)).collect();
+                let submit = |batch| {
+                    let buffers = local.iter().flat_map(|&(rank, device)| [batch, batch + 2].map(|which| {
+                        let shape = Shape { element: Element::S32, dims: vec![4, 257] };
+                        client.buffer(device, Space::Device, shape, &input(which, rank)).unwrap()
+                    })).collect::<Vec<_>>();
+                    let refs = buffers.iter().collect::<Vec<_>>();
+                    (program.execute(&refs, &[], &[]).unwrap(), buffers)
+                };
+                for (batch, (results, inputs)) in [submit(0), submit(1)].into_iter().enumerate() {
+                    assert_eq!(results.len() * 2, inputs.len());
+                    let [all, other] = [batch, batch + 2].map(|which| {
+                        rank_order.into_iter().flat_map(|rank| input(which, rank)).collect::<Vec<_>>()
+                    });
+                    for (&(rank, _), (outputs, done)) in local.iter().zip(results) {
+                        done.wait().unwrap();
+                        let piece = rank_order.iter().position(|r| *r == rank).unwrap();
+                        let transposed = rank_order.into_iter().flat_map(|src| row(batch, src, piece)).collect::<Vec<_>>();
+                        assert_eq!(outputs.len(), 3);
+                        for (output, expected) in outputs.iter().zip([&all, &other, &transposed]) {
+                            let mut got = vec![0; expected.len()];
+                            output.read(0, &mut got).unwrap();
+                            assert_eq!(&got, expected);
+                        }
                     }
                 }
-            }
+            };
+            exercise(&client, &program);
+            across_processes(|client| {
+                // Reload the direct executable onto an interleaved global
+                // assignment. Both operations now cross the process boundary.
+                let options = [0x1a, 25, 0x28, 4, 0x60, 1, 0x90, 1, 1, 0x4a, 16,
+                    26, 2, 8, 2, 26, 2, 8, 0, 26, 2, 8, 3, 26, 2, 8, 1];
+                let program = client.deserialize(&serialized, Some(&options)).unwrap();
+                let addressable = if client.backend().target().topology.process == 0 { [0, 1] } else { [2, 3] };
+                assert_eq!(program.local_devices(), addressable);
+                exercise(&client, &program);
+            });
         }
 
         /// JAX's `ragged_all_to_all` within `shard_map`, compiled and run on four devices: each device's updates of its rows
@@ -1898,21 +2074,26 @@ mod tests {
             let received = |d: usize, i: usize| size(i / EACH, d * EACH + i % EACH);
             let row = |d: usize, r: usize| [(100 * d + 10 * r) as i32, (100 * d + 10 * r + 1) as i32];
             let words = |numbers: &[i32]| -> Vec<u8> { numbers.iter().flat_map(|val| val.to_le_bytes()).collect() };
-            let buffer = |device: usize, dims: &[u64], numbers: &[i32]| {
-                let shape = Shape { element: Element::S32, dims: dims.to_vec() };
-                client.buffer(device as i64, Space::Device, shape, &words(numbers)).expect("a buffer")
-            };
-            let indices = |device: usize, of: &dyn Fn(usize, usize) -> i32| {
-                buffer(device, &[updates as u64], &(0..updates).map(|i| of(device, i)).collect::<Vec<i32>>())
-            };
-            let mut given: Vec<Buffer> = Vec::new();
-            for device in 0..4 {
-                given.push(buffer(device, &[rows as u64, 2], &(0..rows).flat_map(|r| row(device, r)).collect::<Vec<i32>>()));
-                given.push(buffer(device, &[landing as u64, 2], &vec![-1; landing * 2]));
-                for of in [&start as &dyn Fn(usize, usize) -> i32, &size, &land, &received] {
-                    given.push(indices(device, of));
+            let arguments = |client: &Client, devices: &[i64]| {
+                let buffer = |device: usize, dims: &[u64], numbers: &[i32]| {
+                    let shape = Shape { element: Element::S32, dims: dims.to_vec() };
+                    client.buffer(device as i64, Space::Device, shape, &words(numbers)).expect("a buffer")
+                };
+                let indices = |device: usize, of: &dyn Fn(usize, usize) -> i32| {
+                    buffer(device, &[updates as u64], &(0..updates).map(|i| of(device, i)).collect::<Vec<i32>>())
+                };
+                let mut given: Vec<Buffer> = Vec::new();
+                for &id in devices {
+                    let device = id as usize;
+                    given.push(buffer(device, &[rows as u64, 2], &(0..rows).flat_map(|r| row(device, r)).collect::<Vec<i32>>()));
+                    given.push(buffer(device, &[landing as u64, 2], &vec![-1; landing * 2]));
+                    for of in [&start as &dyn Fn(usize, usize) -> i32, &size, &land, &received] {
+                        given.push(indices(device, of));
+                    }
                 }
-            }
+                given
+            };
+            let given = arguments(&client, program.local_devices());
             // An interrupted sender cannot strand a peer waiting at either
             // barrier. A different program then takes the same buffers again.
             let send = |value: &str, ty: &str, channel: u32| format!(
@@ -1921,8 +2102,8 @@ mod tests {
                    channel_handle = #stablehlo.channel_handle<handle = {channel}, type = 2>, is_host_transfer = true
                  }}> : ({ty}, !stablehlo.token) -> !stablehlo.token"
             );
-            let interrupted = module(&send("%rp", part, 3), &send("%z", out, 4));
-            let interrupted = client.compile(interrupted.as_bytes(), &options).unwrap();
+            let with_transfers = module(&send("%rp", part, 3), &send("%z", out, 4));
+            let interrupted = client.compile(with_transfers.as_bytes(), &options).unwrap();
             let given: Vec<_> = given.iter().collect();
             let fail = Arc::new(FailSend::default());
             let mut hosts: Vec<Arc<dyn Transfers>> = (0..4).map(|_| {
@@ -1934,22 +2115,47 @@ mod tests {
             assert_eq!(*lock(&fail.channel), Some(3));
             assert!(interrupted.execute(&given, &[], &hosts).is_err());
             drop(interrupted);
-            let ended = program.execute(&given, &[], &[]).expect("a run");
-            for (to, (results, end)) in ended.into_iter().enumerate() {
-                end.wait().expect("results");
-                let mut want = vec![-1; landing * 2];
-                for from in 0..4 {
-                    for i in to * EACH..(to + 1) * EACH {
-                        for r in 0..size(from, i) as usize {
-                            let at = (land(from, i) as usize + r) * 2;
-                            want[at..at + 2].copy_from_slice(&row(from, start(from, i) as usize + r));
+            let check = |program: &rime_pjrt::client::Executable, given: &[&Buffer]| {
+                let ended = program.execute(given, &[], &[]).expect("a run");
+                for (&device, (results, end)) in program.local_devices().iter().zip(ended) {
+                    let to = device as usize;
+                    end.wait().expect("results");
+                    let mut want = vec![-1; landing * 2];
+                    for from in 0..4 {
+                        for i in to * EACH..(to + 1) * EACH {
+                            for r in 0..size(from, i) as usize {
+                                let at = (land(from, i) as usize + r) * 2;
+                                want[at..at + 2].copy_from_slice(&row(from, start(from, i) as usize + r));
+                            }
                         }
                     }
+                    let mut bytes = vec![0; results[0].shape().bytes()];
+                    results[0].read(0, &mut bytes).expect("its bytes");
+                    assert_eq!(bytes, words(&want), "device {to}");
                 }
-                let mut bytes = vec![0; results[0].shape().bytes()];
-                results[0].read(0, &mut bytes).expect("its bytes");
-                assert_eq!(bytes, words(&want), "device {to}");
-            }
+            };
+            check(&program, &given);
+            let serialized = program.serialize().unwrap();
+            across_processes(|client| {
+                // The cache can be warm on only one process. Replanning
+                // the peer route and compiling fresh must name one load.
+                let program = if client.backend().target().topology.process == 0 {
+                    client.deserialize(&serialized, None).unwrap()
+                } else {
+                    client.compile(module("", "").as_bytes(), &options).unwrap()
+                };
+                let inputs = arguments(&client, program.local_devices());
+                let given = inputs.iter().collect::<Vec<_>>();
+                let interrupted = client.compile(with_transfers.as_bytes(), &options).unwrap();
+                let callbacks = program.local_devices().iter().map(|&device| -> Arc<dyn Transfers> {
+                    if device == 1 { Arc::new(FailSend::default()) }
+                    else { Arc::new(Recorder { sent: Mutex::new(Vec::new()) }) }
+                }).collect::<Vec<_>>();
+                // One owner fails its transfer before the NCCL graph.
+                // The other cannot enter the collective or wait forever.
+                assert!(interrupted.execute(&given, &[], &callbacks).is_err());
+                check(&program, &given);
+            });
         }
     }
 

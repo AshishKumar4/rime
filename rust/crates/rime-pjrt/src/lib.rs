@@ -21,6 +21,7 @@ mod ahead;
 mod alike;
 mod apart;
 pub mod client;
+pub mod cluster;
 pub mod compile;
 mod composed;
 mod error;

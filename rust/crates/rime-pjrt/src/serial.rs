@@ -34,7 +34,7 @@ use crate::sharding::{Axis, Dim, Sharding, Split};
 const DOMAIN: &str = "rime.pjrt.executable";
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 14;
+const FORMAT: u32 = 15;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -396,6 +396,7 @@ variants!(Action {
     6 => Transfer { channel, to_host },
     7 => Barrier,
     8 => Peer(exchange, shapes),
+    9 => Land { sources, shapes },
 });
 variants!(Until { 0 => Count(count), 1 => Zero(flag), 2 => Choice });
 
@@ -465,6 +466,42 @@ fields!(DeviceTarget {
     driver_ptx_minor,
 });
 variants!(ArchSuffix { 0 => Base, 1 => Accelerated });
+
+use crate::cluster::{Answer, Node as Process, Question};
+use crate::exchange::Message;
+fields!(Process { process, partition, count, model, device, memory, links, build, host, namespace, addresses });
+fields!(Question { session, owners, ticket, rank, message });
+fields!(Answer { ticket, values, error, lost });
+variants!(Message {
+    0 => Gather { group, result, mine },
+    1 => Leave { failed },
+    2 => Cancel,
+    3 => Lost(process),
+    4 => Goodbye,
+});
+
+macro_rules! packets {
+    ($($ty:ty),*) => {$(
+        impl $ty {
+            pub(crate) fn encode(&self) -> Result<Vec<u8>, Error> {
+                let mut out = Writer::default();
+                self.put(&mut out)?;
+                Ok(out.bytes)
+            }
+
+            pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Error> {
+                let mut from = Reader { bytes, at: 0, kernels: Vec::new() };
+                let packet = from.field(stringify!($ty))?;
+                if from.at != bytes.len() {
+                    return Err(Error::invalid("trailing bytes in a process message"));
+                }
+                Ok(packet)
+            }
+        }
+    )*};
+}
+
+packets!(Process, Question, Answer);
 
 fields!(Exchange { kind, groups });
 variants!(Kind {

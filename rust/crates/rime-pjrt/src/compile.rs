@@ -46,6 +46,9 @@ pub struct Target {
     pub model: String,
     /// Devices that programs can run on.
     pub devices: Vec<i64>,
+    /// The owner and local ordinal of each global device. The default
+    /// topology has one process and numbers devices by local ordinal.
+    pub topology: crate::cluster::Topology,
     /// Directed physical device pairs that can address one another.
     /// Absent links use the transport's registered buffers.
     pub peers: BTreeSet<(i64, i64)>,
@@ -56,6 +59,15 @@ pub struct Target {
 }
 
 impl Target {
+    /// All ranks in a direct group must be able to address each
+    /// other, including when every device belongs to one process.
+    fn connected(&self, devices: &[i64], what: &Exchange) -> bool {
+        what.groups.iter().all(|group| group.iter().all(|&src| group.iter().all(|&dst| {
+            src == dst || devices.get(src as usize).zip(devices.get(dst as usize))
+                .is_some_and(|(&a, &b)| self.peers.contains(&(a, b)))
+        })))
+    }
+
     /// The catalog part used for pricing. An offline compile that names
     /// only the architecture uses its representative part.
     pub(crate) fn sku(&self) -> Option<String> {
@@ -75,11 +87,7 @@ impl Target {
         let words = matches!(shapes, [s] if s.count() == 1 && matches!(s.element, Element::S32 | Element::U32));
         let supported = matches!(what.kind, Kind::AllGather { .. } | Kind::AllToAll { .. })
             || words && what.kind == Kind::AllReduce(Binary::Maximum);
-        self.device.is_some() && supported
-            && what.groups.iter().all(|group| group.iter().all(|&src| group.iter().all(|&dst| {
-                src == dst || devices.get(src as usize).zip(devices.get(dst as usize))
-                    .is_some_and(|(&a, &b)| self.peers.contains(&(a, b)))
-            })))
+        self.device.is_some() && supported && self.connected(devices, what)
     }
 
     /// Loading the same code onto a different topology can change which
@@ -87,6 +95,7 @@ impl Target {
     pub(crate) fn same_routes(&self, steps: &[Step], devices: &[i64]) -> bool {
         steps.iter().all(|step| match &step.action {
             Action::Peer(what, shapes) => self.direct(devices, what, shapes),
+            Action::Exchange(what, _) if what.kind == Kind::RaggedAllToAll => self.connected(devices, what),
             Action::Exchange(what, shapes) => !self.direct(devices, what, shapes),
             Action::Loop { steps, .. } => self.same_routes(steps, devices),
             _ => true,
@@ -188,6 +197,8 @@ pub enum Action {
     /// the one it writes. Beside it, the shape of each tensor it reads as the program has it: a tensor may be in the
     /// memory of another, of which it has the bytes and not the type or the dimensions.
     Exchange(Exchange, Vec<Shape>),
+    /// Land gathered sources locally, using each sender's descriptors.
+    Land { sources: u32, shapes: Vec<Shape> },
     /// A direct distribution into disjoint receiver intervals, including
     /// a one-word maximum that reduces the gathered words locally.
     Peer(Exchange, Vec<Shape>),
@@ -718,6 +729,49 @@ impl Placer<'_> {
         Ok(steps)
     }
 
+    fn registered(&mut self, steps: &mut Vec<Step>, from: &mut [usize]) {
+        // NCCL captures addresses, including those of views.
+        for nth in 0..from.len() {
+            if self.is_given(from[nth]) || from[..nth].contains(&from[nth]) {
+                let shape = self.tensors[from[nth]].shape.clone();
+                let own = self.workspace(&shape);
+                steps.push(Step::copy(from[nth], own));
+                from[nth] = own;
+            }
+        }
+    }
+
+    /// NCCL records fixed counts. Exchange the descriptors in sender
+    /// order and bring the sources together, then use the same indexed
+    /// device writes as a single-rank ragged exchange. No update size
+    /// or offset is read by the host, including inside dynamic loops.
+    fn remote_rows(
+        &mut self, steps: &mut Vec<Step>, what: Exchange, shapes: &[Shape], from: &mut Vec<usize>,
+    ) -> Result<Action, Error> {
+        let count = what.groups[0].len() as u64;
+        let mut rows = shapes[0].clone();
+        rows.dims[0] = rows.dims[0].checked_mul(count).ok_or_else(|| Error::exhausted("ragged row count"))?;
+        let mut inputs = vec![from[0], from[2], from[3], from[4]];
+        self.registered(steps, &mut inputs);
+        let sources = self.workspace(&rows);
+        let offsets: Vec<_> = shapes[2..5].iter().map(|shape| self.workspace(shape)).collect();
+        let gather = Exchange { kind: Kind::AllGather { dim: 0 }, groups: what.groups.clone() };
+        let scatter = Exchange { kind: Kind::AllToAll { split: 0, concat: 0 }, groups: what.groups };
+        steps.push(Step {
+            action: Action::Exchange(gather, vec![shapes[0].clone()]), reads: vec![inputs[0]],
+            writes: vec![sources], definitions: vec![],
+        });
+        steps.push(Step {
+            action: Action::Exchange(scatter, shapes[2..5].to_vec()), reads: inputs[1..].to_vec(),
+            writes: offsets.clone(), definitions: vec![],
+        });
+        // The gather and descriptor transpose have matching sender
+        // order, so one block per update can land every sender's rows.
+        *from = vec![sources, from[1]];
+        from.extend(offsets);
+        Ok(Action::Land { sources: count as u32, shapes: shapes[..5].to_vec() })
+    }
+
     fn work(&mut self, work: Work, steps: &mut Vec<Step>, assembly: &mut stacks::Assembly) -> Result<(), Error> {
         let updates = work.updates();
         let Work { reads, writes, doing } = work;
@@ -754,17 +808,11 @@ impl Placer<'_> {
                 let shapes: Vec<_> = reads.iter().map(|value| self.program.values[*value].clone()).collect();
                 if self.target.direct(&self.target.devices, &what, &shapes) {
                     Action::Peer(what, shapes)
+                } else if what.kind == Kind::RaggedAllToAll && !self.target.connected(&self.target.devices, &what) {
+                    self.remote_rows(steps, what, &shapes, &mut from)?
                 } else {
                     if what.kind != Kind::RaggedAllToAll {
-                        // NCCL captures addresses, including those of views.
-                        for nth in 0..from.len() {
-                            if self.is_given(from[nth]) || from[..nth].contains(&from[nth]) {
-                                let shape = self.tensors[from[nth]].shape.clone();
-                                let own = self.workspace(&shape);
-                                steps.push(Step::copy(from[nth], own));
-                                from[nth] = own;
-                            }
-                        }
+                        self.registered(steps, &mut from);
                     }
                     Action::Exchange(what, shapes)
                 }
@@ -1060,6 +1108,24 @@ fn footprint(tensors: &[Tensor], memory: &[Memory], workspace: u64) -> u64 {
 }
 
 impl Compiled {
+    /// A sharded computation can be entirely local on every rank.
+    /// Only actual exchanges need a distributed submission order.
+    pub fn communicates(&self) -> bool {
+        fn shared(what: &Exchange) -> bool { what.groups.iter().any(|group| group.len() > 1) }
+        fn on_device(steps: &[Step]) -> bool {
+            steps.iter().any(|op| match &op.action {
+                Action::Exchange(what, _) | Action::Peer(what, _) => shared(what),
+                Action::Loop { steps, .. } => on_device(steps),
+                _ => false,
+            })
+        }
+        match &self.schedule {
+            Schedule::Device { .. } => on_device(&self.steps),
+            Schedule::Host(_) => self.program.bodies.iter().flat_map(|body| &body.nodes)
+                .any(|node| matches!(&node.op, Op::Exchange(what) if shared(what))),
+        }
+    }
+
     /// The bytes it has of a device's memory.
     pub(crate) fn bytes(&self) -> u64 {
         self.external.saturating_add(self.workspace)
