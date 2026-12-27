@@ -3742,19 +3742,7 @@ private theorem hopper_select_raw_tile_spec (req : codegen.gemm.plan.GemmPlanReq
           · simp only [hm128, ↓reduceIte]
             by_cases hn256 : eff_n ≥ 256#u32
             · simp only [hn256, ↓reduceIte, lift, bind_ok]
-              step as ⟨i, _⟩
-              simp only [lift, bind_ok]
-              step as ⟨i2, _⟩
-              simp only [lift, bind_ok]
-              step as ⟨i4, _⟩
-              simp only [lift, bind_ok]
-              step as ⟨t256, _⟩
-              simp only [lift, bind_ok]
-              step as ⟨i7, _⟩
-              simp only [lift, bind_ok]
-              step as ⟨i9, _⟩
-              simp only [lift, bind_ok]
-              step as ⟨t128, _⟩
+              step*
               split_ifs <;> simp only [WP.spec_ok]
             · simp only [hn256, ↓reduceIte, WP.spec_ok]
           · simp only [hm128, ↓reduceIte, WP.spec_ok]
