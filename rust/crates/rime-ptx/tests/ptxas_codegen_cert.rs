@@ -4613,6 +4613,13 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
         // The state the queries read (`ChunkReadout`): before each token's update, or apart from each group of two
         // tokens' writes.
         let reading_out = |readout: ChunkReadout, kind| ChunkRecurrenceBwdSpec { readout, ..tabled(kind, false) };
+        // The states' and adjoints' tape in the tokens' dtype: the reverse walk's stores and the WY-key backward's
+        // reads, a head's decay and a key dimension's (its stripes of keys).
+        let taped = |kind, decay| {
+            let mut spec = ChunkRecurrenceBwdSpec { token_tape: true, ..tabled(kind, false) };
+            spec.req.decay = decay;
+            spec
+        };
         let (before, apart) = (ChunkReadout::Before, ChunkReadout::Apart { ranks: 2 });
         // Before the update, each token's own write weighed in the scores' diagonal (RWKV6's bonus).
         let owned = ChunkRecurrenceBwdSpec { own: true, ..reading_out(before, ChunkOutput) };
@@ -4633,6 +4640,12 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             ("rec_s4_chunk_bwd_dq_dh_apart", emit_recurrence_chunk_bwd_dq_dh_ptx(reading_out(apart, ChunkBwdDqDh))),
             ("rec_s4_chunk_bwd_wy_key_before",
              emit_recurrence_chunk_bwd_wy_key_ptx(reading_out(before, ChunkBwdWyKey))),
+            ("rec_s4_chunk_bwd_dq_dh_taped",
+             emit_recurrence_chunk_bwd_dq_dh_ptx(taped(ChunkBwdDqDh, DecayKind::PerHead))),
+            ("rec_s4_chunk_bwd_wy_key_taped",
+             emit_recurrence_chunk_bwd_wy_key_ptx(taped(ChunkBwdWyKey, DecayKind::PerHead))),
+            ("rec_s4_chunk_bwd_wy_key_taped_pkd",
+             emit_recurrence_chunk_bwd_wy_key_ptx(taped(ChunkBwdWyKey, DecayKind::PerKeyDim))),
         ];
         // The WY backward holds a chunk's six `[C, C]` products beside its `[C, D]` tiles in shared memory (a key
         // dimension's decay its exponents too): a target whose CTA holds fewer bytes (sm89's, sm120's) is one
