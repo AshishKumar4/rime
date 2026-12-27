@@ -821,7 +821,8 @@ private theorem sinkhorn_ckpt_budget_loop_spec
             by_cases hcmp : i11 ≤ i12
             · simp only [hcmp, ↓reduceIte, WP.spec_ok]; exact havail_le
             · simp only [hcmp, ↓reduceIte, WP.spec_ok]; exact hba'
-          step with hpair as ⟨⟨best_c1, best_work1, best_avail1⟩, hba1⟩
+          apply WP.spec_bind hpair
+          rintro ⟨best_c1, best_work1, best_avail1⟩ hba1
           simp only at hba1
           by_cases heq : c' = max_ctas1
           · simp only [heq, ↓reduceIte, WP.spec_ok]; exact hba1
