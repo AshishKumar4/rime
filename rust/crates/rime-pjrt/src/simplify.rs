@@ -11,7 +11,7 @@ use std::rc::Rc;
 use crate::Error;
 use crate::eval::{self, Alone, Bytes};
 use crate::flat::rename;
-use crate::number::Number;
+use crate::number::{Element, Number};
 use crate::program::{Literal, Node, Op, Program, Shape, Value};
 
 /// What makes two nodes of one body alike: what they do, their bodies by what those compute, of what, and what they
@@ -34,6 +34,24 @@ pub(crate) fn projection(gather: &crate::program::Gather, from: &Shape, to: &Sha
     full.then(|| gather.from.iter().filter_map(|part| part.at).collect())
 }
 
+/// Whether converting from `from` to `to` preserves every finite value losslessly so a following
+/// narrowing convert back to `from` is an exact identity.
+const fn lossless_widening(from: Element, to: Element) -> bool {
+    use Element::{Bf16, F8E4M3FN, F8E5M2, F16, F32, F64, S8, S16, S32, S64, U8, U16, U32, U64};
+    matches!(
+        (from, to),
+        (Bf16 | F16, F32 | F64)
+            | (F32, F64)
+            | (F8E4M3FN | F8E5M2, F16 | Bf16 | F32 | F64)
+            | (S8, S16 | S32 | S64)
+            | (S16, S32 | S64)
+            | (S32, S64)
+            | (U8, U16 | U32 | U64 | S16 | S32 | S64)
+            | (U16, U32 | U64 | S32 | S64)
+            | (U32, U64 | S64)
+    )
+}
+
 /// Folds and joins what `program`, which is as `flat` has it, computes.
 pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
     let mut same: HashMap<Value, Value> = HashMap::new();
@@ -43,13 +61,33 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
         let mut kept = Vec::with_capacity(nodes.len());
         let mut seen: HashMap<Key, Vec<Value>> = HashMap::new();
         let mut transposes: HashMap<Value, (Value, Vec<usize>)> = HashMap::new();
+        let mut converts: HashMap<Value, Value> = HashMap::new();
         for mut node in nodes {
             if matches!(node.op, Op::Barrier) {
                 seen.clear();
+                transposes.clear();
+                converts.clear();
             }
             for value in node.operands.iter_mut().chain(&mut node.captures) {
                 while let Some(other) = same.get(value) {
                     *value = *other;
+                }
+            }
+            // Cancel identity casts (`T -> T`) and lossless widening-then-narrowing round trips
+            // (`T -> Wide -> T`, e.g. `bf16 -> f32 -> bf16`) so downstream fusion never wraps
+            // hardware-TMA operands in no-op software-staged prologues.
+            if let (Op::Convert, &[src]) = (&node.op, &node.operands[..]) {
+                let dst = node.results[0];
+                let dst_el = program.values[dst].element;
+                if program.values[src].element == dst_el {
+                    same.insert(dst, src);
+                    continue;
+                }
+                if let Some(&orig) = converts.get(&src)
+                    && program.values[orig].element == dst_el
+                {
+                    same.insert(dst, orig);
+                    continue;
                 }
             }
             // Compose back-to-back transposes, canceling exact inverses (e.g. a swapped
@@ -98,6 +136,11 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 }
                 if let (Op::Transpose { dims }, &[src]) = (&node.op, &node.operands[..]) {
                     transposes.insert(node.results[0], (src, dims.clone()));
+                }
+                if let (Op::Convert, &[src]) = (&node.op, &node.operands[..])
+                    && lossless_widening(program.values[src].element, program.values[node.results[0]].element)
+                {
+                    converts.insert(node.results[0], src);
                 }
                 kept.push(node);
             }
