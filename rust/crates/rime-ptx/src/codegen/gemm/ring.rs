@@ -933,7 +933,7 @@ fn emit_gated_element(
     }
 }
 
-/// Warp-local SMEM coalesced epilogue stores for Blackwell `tcgen05` (`P0-3`):
+/// Warp-local SMEM coalesced epilogue stores for Blackwell `tcgen05`:
 /// stages each warp's `rows_per_warp × 32 B` sub-chunk into its exclusive SMEM slice
 /// (`512 B` for `local_m == 64`, `1,024 B` for `local_m == 128`) using zero-bank-conflict XOR
 /// swizzle `swz_v = v ^ ((r >> 2) & 1)`, synchronizes intra-warp (`bar.warp.sync`), then issues
@@ -993,9 +993,11 @@ fn emit_blackwell_smem_coalesced_stores(
         } else {
             body.push(format!("add.u32 %r_dst, {col_base_reg}, {sub_off};"));
         }
-        // Warp-uniform alignment & full-column bounds guard (identical across all 32 lanes).
-        body.push(format!("add.u32 %r_tmp, %r_dst, {sub_elems};"));
-        body.push(format!("setp.le.u32 %p_col_ok, %r_tmp, {ldo_reg};"));
+        // Warp-uniform alignment & wrap-free full-column bounds guard (identical across all 32 lanes).
+        body.push(format!("setp.lt.u32 %p_col_ok, %r_dst, {ldo_reg};"));
+        body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
+        body.push(format!("sub.u32 %r_tmp, {ldo_reg}, %r_dst;"));
+        body.push(format!("setp.ge.u32 %p_col_ok, %r_tmp, {sub_elems};"));
         body.push(format!("@!%p_col_ok bra L_BWS_FALL_{tag}_{sub};"));
         body.push(format!("mul.lo.u32 %r_tmp, {ldo_reg}, {elem_bytes};"));
         body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
@@ -1084,8 +1086,7 @@ fn emit_blackwell_smem_coalesced_stores(
             body.push("add.u32 %r_tcol, %r_tcol, %r_tmp;".into());
             body.push("add.u32 %r_tcol, %r_tcol, %r_sbase;".into());
             body.push(format!("mul.wide.u32 %rd_ep_off, %r_c1, {ldo_reg};"));
-            body.push(format!("mad.lo.u32 %r_tmp, %r_off, {vec_elems}, %r_dst;"));
-            body.push("cvt.u64.u32 %rd_ep_ptr, %r_tmp;".into());
+            body.push("cvt.u64.u32 %rd_ep_ptr, %r_dst;".into());
             body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
             if elem_bytes == 4 {
                 body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
@@ -1093,7 +1094,14 @@ fn emit_blackwell_smem_coalesced_stores(
                 body.push("shl.b64 %rd_ep_off, %rd_ep_off, 1;".into());
             }
             body.push(format!("add.u64 %rd_ep_ptr, {out_ptr}, %rd_ep_off;"));
+            body.push("shl.b32 %r_tmp, %r_off, 4;".into());
+            body.push("cvt.u64.u32 %rd_ep_off, %r_tmp;".into());
+            body.push("add.u64 %rd_ep_ptr, %rd_ep_ptr, %rd_ep_off;".into());
             if dense_split_k {
+                body.push("cvt.u32.u64 %r_tmp, %rd_ep_ptr;".into());
+                body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
+                body.push("setp.eq.u32 %p_col_ok, %r_tmp, 0;".into());
+                body.push(format!("@!%p_col_ok bra L_BWS_SK_{tag}_{sub}_{g};"));
                 body.push("ld.shared.v4.f32 {%f_qenc, %f_qheld, %f_qheld6, %f_qsc}, [%r_tcol];".into());
                 body.push("red.global.add.v4.f32 [%rd_ep_ptr], {%f_qenc, %f_qheld, %f_qheld6, %f_qsc};".into());
             } else {

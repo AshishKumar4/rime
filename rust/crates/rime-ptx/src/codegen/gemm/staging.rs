@@ -127,7 +127,7 @@ pub(crate) struct Place {
 /// The registers staging uses, for a kernel to add to its own.
 fn with_staging_registers(mut kernels: Vec<PtxRegDecl>) -> Vec<PtxRegDecl> {
     kernels.extend([
-        PtxRegDecl::named(PtxType::Pred, &["%p_sg_end", "%p_sg_in", "%p_sg_ok"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_sg_end", "%p_sg_in", "%p_sg_ok", "%p_sg_nan"]),
         PtxRegDecl::named(
             PtxType::U32,
             &[
@@ -392,7 +392,7 @@ impl StagedRows<'_> {
 
     /// Moves the rows that have arrived in the raw slot to their place, `thread` of [`SETTLE_THREADS`] each its
     /// share.
-    pub(crate) fn emit_settle(&self, body: &mut Vec<String>, stage: &str, thread: &str, place: Place) {
+    pub(crate) fn emit_settle(&self, body: &mut Vec<String>, stage: &str, thread: &str, place: Place, round_tf32: bool) {
         self.emit_each_row(body, stage, thread);
         for atom in 0..self.row_bytes / place.atom_bytes {
             body.push(format!("mad.lo.u32 %r_sg_place, %r_sg_row, {}, {stage};", place.atom_bytes));
@@ -411,6 +411,15 @@ impl StagedRows<'_> {
                         "shf.r.clamp.b32 %r_sg_o{w}, %r_sg_w{w}, %r_sg_w{}, %r_sg_bits;",
                         w + 1
                     ));
+                }
+                if round_tf32 {
+                    for w in 0..4 {
+                        body.extend([
+                            format!("setp.nan.f32 %p_sg_nan, %r_sg_o{w}, %r_sg_o{w};"),
+                            format!("@!%p_sg_nan add.u32 %r_sg_o{w}, %r_sg_o{w}, 4096;"),
+                            format!("@!%p_sg_nan and.b32 %r_sg_o{w}, %r_sg_o{w}, 0xFFFFE000;"),
+                        ]);
+                    }
                 }
                 // The address has zeros where the column goes, but for what the swizzle put there.
                 let to = if column == 0 {
@@ -875,6 +884,13 @@ impl StagedRows<'_> {
         body.push(format!("ld.shared.b32 %r_sg_w1, {};", at("%r_sg_slot", self.raw + 4)));
         body.push("shf.r.clamp.b32 %r_sg_o0, %r_sg_w0, %r_sg_w1, %r_sg_bits;".into());
         body.push("mov.b32 %r_sg_w0, %r_sg_w1;".into());
+        if elem_bytes == 4 {
+            body.extend([
+                "setp.nan.f32 %p_sg_nan, %r_sg_o0, %r_sg_o0;".into(),
+                "@!%p_sg_nan add.u32 %r_sg_o0, %r_sg_o0, 4096;".into(),
+                "@!%p_sg_nan and.b32 %r_sg_o0, %r_sg_o0, 0xFFFFE000;".into(),
+            ]);
+        }
         for element in 0..4 / elem_bytes {
             body.push("mov.u32 %r_sg_place, %r_sg_col;".into());
             emit_tma_swizzle(body, "%r_sg_place", "%r_sg_tmp", place.swizzle);
@@ -1435,8 +1451,14 @@ fn emit_narrow(body: &mut Vec<String>, placed: MmaDType, elements: u32) {
 fn emit_narrow_word(body: &mut Vec<String>, placed: MmaDType, first: u32, out: &str) {
     let e = |i: u32| format!("%f_sg_e{}", first + i);
     match placed {
-        // The FP32 value whole: the tensor cores read a TF32 operand's leading bits of it, as they read one TMA loads.
-        MmaDType::Tf32 => body.push(format!("mov.b32 {out}, {};", e(0))),
+        // Round FP32 to nearest TF32 (RNA) before tensor cores truncate the low 13 bits.
+        MmaDType::Tf32 => {
+            let src = e(0);
+            body.push(format!("mov.b32 {out}, {src};"));
+            body.push(format!("setp.nan.f32 %p_sg_nan, {src}, {src};"));
+            body.push(format!("@!%p_sg_nan add.u32 {out}, {out}, 4096;"));
+            body.push(format!("@!%p_sg_nan and.b32 {out}, {out}, 0xFFFFE000;"));
+        }
         MmaDType::Bf16 | MmaDType::F16 => {
             let pair = if placed == MmaDType::Bf16 { "bf16x2" } else { "f16x2" };
             body.push(format!("cvt.rn.{pair}.f32 {out}, {}, {};", e(1), e(0)));
@@ -1824,7 +1846,9 @@ impl<'a> Staging<'a> {
     pub(crate) fn emit_moves(&self, body: &mut Vec<String>, stage: &str, thread: &str, coords: Option<Coords<'_>>) {
         for (rows, settle) in &self.operands {
             match (*settle, rows.read, coords) {
-                (Settle::Rows(place), None, _) => rows.emit_settle(body, stage, thread, place),
+                (Settle::Rows(place), None, _) => {
+                    rows.emit_settle(body, stage, thread, place, self.dtype == MmaDType::Tf32);
+                }
                 (Settle::Rows(place), Some(read), Some(coords)) => {
                     rows.emit_settle_read(body, stage, thread, place, read, self.dtype, coords, self.k);
                 }
@@ -2028,6 +2052,18 @@ mod tests {
             let stride = dtype.checked_tile_bytes(K).unwrap();
             let row_bytes = dtype.checked_tile_bytes(tile_k).unwrap();
             let bytes = operand(M * stride);
+            let expected: Vec<u8> = if dtype == MmaDType::Tf32 {
+                bytes
+                    .chunks_exact(4)
+                    .flat_map(|c| {
+                        let w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        let r = if f32::from_bits(w).is_nan() { w } else { w.wrapping_add(4096) & 0xFFFF_E000 };
+                        r.to_le_bytes()
+                    })
+                    .collect()
+            } else {
+                bytes.clone()
+            };
             for (i, source) in [direct, gather, halves].into_iter().enumerate() {
                 for (rows, step) in [(64, 0), (64, K / tile_k), (128, 0), (48, 0)] {
                     let at = AT;
@@ -2042,7 +2078,7 @@ mod tests {
                             let from = step * row_bytes + column;
                             let want = row_of(i, row)
                                 .filter(|_| from < stride)
-                                .map_or(0, |row| bytes[(row * stride + from) as usize]);
+                                .map_or(0, |row| expected[(row * stride + from) as usize]);
                             assert_eq!(
                                 got[tma_place(place, at, row, column)],
                                 want,
@@ -2284,6 +2320,18 @@ mod tests {
             let elem = dtype.checked_tile_bytes(1).unwrap();
             let k_minor = SwizzleMode::B64;
             let bytes = operand(K * N * elem);
+            let expected: Vec<u8> = if dtype == MmaDType::Tf32 {
+                bytes
+                    .chunks_exact(4)
+                    .flat_map(|c| {
+                        let w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        let r = if f32::from_bits(w).is_nan() { w } else { w.wrapping_add(4096) & 0xFFFF_E000 };
+                        r.to_le_bytes()
+                    })
+                    .collect()
+            } else {
+                bytes.clone()
+            };
             for (columns, gated, step) in [(64, false, 0), (64, false, K / tile_k), (64, true, 0), (64, true, 1)] {
                 let halves = if gated { 2 } else { 1 };
                 let (width, half) = (columns / halves, N / 2);
@@ -2299,7 +2347,7 @@ mod tests {
                         let inside = from_k < K && from_n < N;
                         for byte in 0..elem {
                             let want = if inside {
-                                bytes[((from_k * N + from_n) * elem + byte) as usize]
+                                expected[((from_k * N + from_n) * elem + byte) as usize]
                             } else {
                                 0
                             };

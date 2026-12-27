@@ -5189,14 +5189,39 @@ pub(crate) fn verify_reduction_bounds_sound(
     }
 
     let n_ops = program.ops.len();
+    let mut is_block_head = vec![false; n_ops];
+    if n_ops > 0 {
+        is_block_head[0] = true;
+    }
+    for (pc, op) in program.ops.iter().enumerate() {
+        match &op.inst {
+            PtxInst::Bra { .. } => {
+                if op.target < n_ops {
+                    is_block_head[op.target] = true;
+                }
+                if pc + 1 < n_ops {
+                    is_block_head[pc + 1] = true;
+                }
+            }
+            PtxInst::Ret => {
+                if pc + 1 < n_ops {
+                    is_block_head[pc + 1] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
     let mut in_states: Vec<Option<AbsState>> = vec![None; n_ops];
     let mut backedge_visits: Vec<u8> = vec![0; n_ops];
     let mut work: std::collections::BinaryHeap<std::cmp::Reverse<usize>> =
         std::collections::BinaryHeap::new();
     let mut in_queue = vec![false; n_ops];
-    in_states[0] = Some(init);
-    work.push(std::cmp::Reverse(0usize));
-    in_queue[0] = true;
+    if n_ops > 0 {
+        in_states[0] = Some(init);
+        work.push(std::cmp::Reverse(0usize));
+        in_queue[0] = true;
+    }
 
     let propagate = |from_pc: usize,
                      next_pc: usize,
@@ -5225,7 +5250,7 @@ pub(crate) fn verify_reduction_bounds_sound(
                 if is_backedge {
                     backedge_visits[next_pc] = backedge_visits[next_pc].saturating_add(1);
                 }
-                let updated = if is_backedge && backedge_visits[next_pc] >= 16 {
+                let updated = if is_backedge && backedge_visits[next_pc] >= 4 {
                     old.widen(&joined)
                 } else {
                     joined
@@ -5241,274 +5266,312 @@ pub(crate) fn verify_reduction_bounds_sound(
         }
     };
 
-    while let Some(std::cmp::Reverse(pc)) = work.pop() {
-        in_queue[pc] = false;
-        let state = in_states[pc].clone().unwrap();
-        let op = &program.ops[pc];
-
-        match &op.inst {
-            PtxInst::Ret => match &op.guard {
-                None => {}
-                Some(g) => {
-                    if let Some(fall) = state.refine(g.pred, g.negated) {
-                        propagate(pc, pc + 1, fall, &mut in_states, &mut backedge_visits, &mut work, &mut in_queue);
-                    }
-                }
-            },
-            PtxInst::Bra { .. } => match &op.guard {
-                None => {
-                    propagate(pc, op.target, state, &mut in_states, &mut backedge_visits, &mut work, &mut in_queue);
-                }
-                Some(g) => {
-                    if let Some(taken) = state.refine(g.pred, !g.negated) {
-                        propagate(pc, op.target, taken, &mut in_states, &mut backedge_visits, &mut work, &mut in_queue);
-                    }
-                    if let Some(fall) = state.refine(g.pred, g.negated) {
-                        propagate(pc, pc + 1, fall, &mut in_states, &mut backedge_visits, &mut work, &mut in_queue);
-                    }
-                }
-            },
-            _ => {
-                let apply_step = |s: &mut AbsState| match &op.inst {
-                    PtxInst::Scalar { op: sop, dst, .. } => {
-                        s.eval_scalar(pc as u32, *sop, *dst, &op.srcs, &is_const_bits, &is_wide_reg)
-                    }
-                    PtxInst::Load { space: Space::Param, ty, dst, addr } => {
-                        let base_val = s.regs[reg_of(&addr.base) as usize].clone();
-                        let mut loaded = vec![AbsVal::Top; dst.len()];
-                        if let AbsVal::Param(idx) = base_val {
-                            match launch.params.get(idx).map(|(_, v)| v) {
-                                Some(ParamValue::Buffer { buffer, offset })
-                                    if dst.len() == 1 && addr.offset == 0 && ty.bytes() == 8 =>
+    let step_non_branch = |pc: usize, op: &Op, state: AbsState| -> Option<AbsState> {
+        let apply_step = |s: &mut AbsState| match &op.inst {
+            PtxInst::Scalar { op: sop, dst, .. } => {
+                s.eval_scalar(pc as u32, *sop, *dst, &op.srcs, &is_const_bits, &is_wide_reg)
+            }
+            PtxInst::Load { space: Space::Param, ty, dst, addr } => {
+                let base_val = s.regs[reg_of(&addr.base) as usize].clone();
+                let mut loaded = vec![AbsVal::Top; dst.len()];
+                if let AbsVal::Param(idx) = base_val {
+                    match launch.params.get(idx).map(|(_, v)| v) {
+                        Some(ParamValue::Buffer { buffer, offset })
+                            if dst.len() == 1 && addr.offset == 0 && ty.bytes() == 8 =>
+                        {
+                            loaded[0] = AbsVal::Ptr {
+                                buf: *buffer,
+                                lo: u128::from(*offset),
+                                hi: u128::from(*offset),
+                                align: pow2_align(*offset),
+                                linear: None,
+                                sym: Some((
+                                    Vec::new(),
+                                    u128::from(*offset),
+                                    u128::from(*offset),
+                                )),
+                            };
+                        }
+                        Some(ParamValue::Word(w)) => {
+                            let is_fixed = fixed_params
+                                .is_none_or(|fp| fp.get(idx).copied().unwrap_or(false));
+                            for (elem, slot) in loaded.iter_mut().enumerate() {
+                                *slot = if is_fixed {
+                                    super::extract_param_elem(*w, *ty, addr.offset, elem)
+                                        .map_or(AbsVal::Top, |val| AbsVal::Int {
+                                            lo: u128::from(val),
+                                            hi: u128::from(val),
+                                            align: pow2_align(val),
+                                        })
+                                } else if let Some(rule) = abi.scalar_rules.get(idx).copied()
+                                    && let Some(sp) = canon_scalar_rule(abi, rule)
                                 {
-                                    loaded[0] = AbsVal::Ptr {
-                                        buf: *buffer,
-                                        lo: u128::from(*offset),
-                                        hi: u128::from(*offset),
-                                        align: pow2_align(*offset),
-                                        linear: None,
-                                        sym: Some((
-                                            Vec::new(),
-                                            u128::from(*offset),
-                                            u128::from(*offset),
-                                        )),
-                                    };
-                                }
-                                Some(ParamValue::Word(w)) => {
-                                    let is_fixed = fixed_params
-                                        .is_none_or(|fp| fp.get(idx).copied().unwrap_or(false));
-                                    for (elem, slot) in loaded.iter_mut().enumerate() {
-                                        *slot = if is_fixed {
-                                            super::extract_param_elem(*w, *ty, addr.offset, elem)
-                                                .map_or(AbsVal::Top, |val| AbsVal::Int {
-                                                    lo: u128::from(val),
-                                                    hi: u128::from(val),
-                                                    align: pow2_align(val),
-                                                })
-                                        } else if let Some(rule) = abi.scalar_rules.get(idx).copied()
-                                            && let Some(sp) = canon_scalar_rule(abi, rule)
-                                        {
-                                            if sp.atoms.is_empty() {
-                                                super::extract_param_elem(
-                                                    sp.scale,
-                                                    *ty,
-                                                    addr.offset,
-                                                    elem,
-                                                )
-                                                .map_or(AbsVal::Top, |val| AbsVal::Int {
-                                                    lo: u128::from(val),
-                                                    hi: u128::from(val),
-                                                    align: pow2_align(val),
-                                                })
-                                            } else {
-                                                let role_bytes = match abi.param_roles.get(idx).copied() {
-                                                    Some(FormalParamRole::ScalarU32 | FormalParamRole::ScalarF32) => {
-                                                        Some(4u32)
-                                                    }
-                                                    Some(FormalParamRole::ScalarU64 | FormalParamRole::ScalarF64) => {
-                                                        Some(8u32)
-                                                    }
-                                                    _ => None,
-                                                };
-                                                // Retain symbolic ABI extent only for a single
-                                                // offset-0 load wide enough for the parameter role.
-                                                if dst.len() == 1
-                                                    && addr.offset == 0
-                                                    && role_bytes.is_some_and(|rb| ty.bytes() >= rb)
-                                                    && ty.bytes() <= 8
-                                                {
-                                                    AbsVal::Sym(sp, role_bytes == Some(4))
-                                                } else {
-                                                    super::extract_param_elem(
-                                                        u64::MAX,
-                                                        *ty,
-                                                        addr.offset,
-                                                        elem,
-                                                    )
-                                                    .map_or(AbsVal::Top, |max_v| AbsVal::Int {
-                                                        lo: 0,
-                                                        hi: u128::from(max_v),
-                                                        align: 1,
-                                                    })
-                                                }
+                                    if sp.atoms.is_empty() {
+                                        super::extract_param_elem(
+                                            sp.scale,
+                                            *ty,
+                                            addr.offset,
+                                            elem,
+                                        )
+                                        .map_or(AbsVal::Top, |val| AbsVal::Int {
+                                            lo: u128::from(val),
+                                            hi: u128::from(val),
+                                            align: pow2_align(val),
+                                        })
+                                    } else {
+                                        let role_bytes = match abi.param_roles.get(idx).copied() {
+                                            Some(FormalParamRole::ScalarU32 | FormalParamRole::ScalarF32) => {
+                                                Some(4u32)
                                             }
-                                        } else {
-                                            // Unconstrained `ScalarParamRule::Any` (or dynamic
-                                            // scalar not tied to a scratch dimension): must stay
-                                            // Top so arbitrary values like k==17 are explored.
-                                            AbsVal::Top
+                                            Some(FormalParamRole::ScalarU64 | FormalParamRole::ScalarF64) => {
+                                                Some(8u32)
+                                            }
+                                            _ => None,
                                         };
+                                        // Retain symbolic ABI extent only for a single
+                                        // offset-0 load wide enough for the parameter role.
+                                        if dst.len() == 1
+                                            && addr.offset == 0
+                                            && role_bytes.is_some_and(|rb| ty.bytes() >= rb)
+                                            && ty.bytes() <= 8
+                                        {
+                                            AbsVal::Sym(sp, role_bytes == Some(4))
+                                        } else {
+                                            super::extract_param_elem(
+                                                u64::MAX,
+                                                *ty,
+                                                addr.offset,
+                                                elem,
+                                            )
+                                            .map_or(AbsVal::Top, |max_v| AbsVal::Int {
+                                                lo: 0,
+                                                hi: u128::from(max_v),
+                                                align: 1,
+                                            })
+                                        }
                                     }
-                                }
-                                _ => {}
+                                } else {
+                                    // Unconstrained `ScalarParamRule::Any` (or dynamic
+                                    // scalar not tied to a scratch dimension): must stay
+                                    // Top so arbitrary values like k==17 are explored.
+                                    AbsVal::Top
+                                };
                             }
                         }
-                        for &d in &op.defs {
-                            s.invalidate(d);
-                            s.regs[d as usize] = AbsVal::Top;
-                        }
-                        for (&d, val) in dst.iter().zip(loaded) {
-                            s.regs[d as usize] = val;
-                        }
+                        _ => {}
                     }
-                    _ => {
-                        for &d in &op.defs {
-                            s.invalidate(d);
-                            s.regs[d as usize] = AbsVal::Top;
-                        }
-                    }
-                };
-
-                let next_state = match &op.guard {
-                    None => {
-                        let mut s = state;
-                        apply_step(&mut s);
-                        Some(s)
-                    }
-                    Some(g) => {
-                        let taken = state.refine(g.pred, !g.negated).map(|mut s| {
-                            apply_step(&mut s);
-                            s
-                        });
-                        let skip = state.refine(g.pred, g.negated);
-                        match (taken, skip) {
-                            (Some(a), Some(b)) => Some(a.join(&b)),
-                            (Some(a), None) | (None, Some(a)) => Some(a),
-                            (None, None) => None,
-                        }
-                    }
-                };
-                if let Some(ns) = next_state {
-                    propagate(pc, pc + 1, ns, &mut in_states, &mut backedge_visits, &mut work, &mut in_queue);
                 }
+                for &d in &op.defs {
+                    s.invalidate(d);
+                    s.regs[d as usize] = AbsVal::Top;
+                }
+                for (&d, val) in dst.iter().zip(loaded) {
+                    s.regs[d as usize] = val;
+                }
+            }
+            _ => {
+                for &d in &op.defs {
+                    s.invalidate(d);
+                    s.regs[d as usize] = AbsVal::Top;
+                }
+            }
+        };
+
+        match &op.guard {
+            None => {
+                let mut s = state;
+                apply_step(&mut s);
+                Some(s)
+            }
+            Some(g) => {
+                let taken = state.refine(g.pred, !g.negated).map(|mut s| {
+                    apply_step(&mut s);
+                    s
+                });
+                let skip = state.refine(g.pred, g.negated);
+                match (taken, skip) {
+                    (Some(a), Some(b)) => Some(a.join(&b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                }
+            }
+        }
+    };
+
+    while let Some(std::cmp::Reverse(block_start)) = work.pop() {
+        in_queue[block_start] = false;
+        let mut state = in_states[block_start].clone().unwrap();
+        let mut pc = block_start;
+        while pc < n_ops {
+            if pc > block_start && is_block_head[pc] {
+                propagate(pc - 1, pc, state, &mut in_states, &mut backedge_visits, &mut work, &mut in_queue);
+                break;
+            }
+            let op = &program.ops[pc];
+            match &op.inst {
+                PtxInst::Ret => {
+                    if let Some(g) = &op.guard
+                        && let Some(fall) = state.refine(g.pred, g.negated)
+                    {
+                        propagate(pc, pc + 1, fall, &mut in_states, &mut backedge_visits, &mut work, &mut in_queue);
+                    }
+                    break;
+                }
+                PtxInst::Bra { .. } => {
+                    match &op.guard {
+                        None => {
+                            propagate(pc, op.target, state, &mut in_states, &mut backedge_visits, &mut work, &mut in_queue);
+                        }
+                        Some(g) => {
+                            if let Some(taken) = state.refine(g.pred, !g.negated) {
+                                propagate(pc, op.target, taken, &mut in_states, &mut backedge_visits, &mut work, &mut in_queue);
+                            }
+                            if let Some(fall) = state.refine(g.pred, g.negated) {
+                                propagate(pc, pc + 1, fall, &mut in_states, &mut backedge_visits, &mut work, &mut in_queue);
+                            }
+                        }
+                    }
+                    break;
+                }
+                _ => match step_non_branch(pc, op, state) {
+                    Some(ns) => {
+                        state = ns;
+                        pc += 1;
+                    }
+                    None => break,
+                },
             }
         }
     }
 
     let mut max_aligns: HashMap<usize, u32> = HashMap::new();
-    for (pc, op) in program.ops.iter().enumerate() {
-        let Some(ref state) = in_states[pc] else {
-            continue;
-        };
-        let Some(base) = inst_global_base(&op.inst) else {
-            continue;
-        };
-        if !may_scratch[base as usize] {
+    for block_start in 0..n_ops {
+        if !is_block_head[block_start] {
             continue;
         }
-        let exec_state = match &op.guard {
-            None => state.clone(),
-            Some(g) => match state.refine(g.pred, !g.negated) {
-                Some(s) => s,
-                None => continue,
-            },
+        let Some(mut state) = in_states[block_start].clone() else {
+            continue;
         };
-        let PtxInst::RedGlobal { op: red_op, addr, src } = &op.inst else {
-            return Err(format!(
-                "non-reduction scratch access at `{}` in commuting reduction audit",
-                program.text(pc)
-            ));
-        };
-        let Some((buf, lo, hi, align)) = exec_state.effective_ptr(base) else {
-            return Err(format!(
-                "unproven reduction address at `{}` across grid {:?}",
-                program.text(pc),
-                launch.grid
-            ));
-        };
-        let Some(&target) = target_map.get(&buf) else {
-            return Err(format!(
-                "reduction at `{}` targets non-scratch buffer {buf}",
-                program.text(pc)
-            ));
-        };
-        let buffer = &launch.buffers[buf];
-        if !buffer.writable {
-            return Err(format!(
-                "reduction at `{}` writes read-only scratch buffer {buf}",
-                program.text(pc)
-            ));
-        }
-        let bytes = red_op.bytes() * src.len() as u32;
-        if addr.offset < 0 {
-            return Err(format!(
-                "reduction at `{}` uses negative offset {}",
-                program.text(pc),
-                addr.offset
-            ));
-        }
-        let off = addr.offset as u128;
-        if is_abi_wide {
-            let Some(spec_size) = abi
-                .scratch_specs
-                .get(target.scratch)
-                .and_then(|spec| canon_scratch_spec_size(abi, spec))
-            else {
-                return Err(format!(
-                    "reduction at `{}` targets scratch {} without canonical ABI size factors",
-                    program.text(pc),
-                    target.scratch
-                ));
-            };
-            let sym_ok = match &exec_state.regs[base as usize] {
-                AbsVal::Ptr { sym: Some((terms, _, c_hi)), .. } => verify_sym_scratch_bounds(
-                    &spec_size,
-                    terms,
-                    *c_hi,
-                    off,
-                    u128::from(bytes),
-                    &exec_state,
-                ),
-                _ => false,
-            };
-            if !sym_ok {
-                return Err(format!(
-                    "reduction at `{}` is not provably within ABI-wide scratch {} bounds",
-                    program.text(pc),
-                    target.scratch,
-                ));
+        let mut pc = block_start;
+        while pc < n_ops {
+            if pc > block_start && is_block_head[pc] {
+                break;
             }
-        } else {
-            let Some(end) = hi.checked_add(off).and_then(|v| v.checked_add(u128::from(bytes))) else {
-                return Err(format!("reduction at `{}` overflows address range", program.text(pc)));
-            };
-            if lo.checked_add(off).is_none() || end > u128::from(buffer.bytes) {
-                return Err(format!(
-                    "reduction at `{}` may exceed scratch buffer {buf} ({} B, max end {end} B)",
-                    program.text(pc),
-                    buffer.bytes
-                ));
+            let op = &program.ops[pc];
+            if let Some(base) = inst_global_base(&op.inst)
+                && may_scratch[base as usize]
+            {
+                let exec_state = match &op.guard {
+                    None => Some(state.clone()),
+                    Some(g) => state.refine(g.pred, !g.negated),
+                };
+                if let Some(exec_state) = exec_state {
+                    let PtxInst::RedGlobal { op: red_op, addr, src } = &op.inst else {
+                        return Err(format!(
+                            "non-reduction scratch access at `{}` in commuting reduction audit",
+                            program.text(pc)
+                        ));
+                    };
+                    let Some((buf, lo, hi, align)) = exec_state.effective_ptr(base) else {
+                        return Err(format!(
+                            "unproven reduction address at `{}` across grid {:?}",
+                            program.text(pc),
+                            launch.grid
+                        ));
+                    };
+                    let Some(&target) = target_map.get(&buf) else {
+                        return Err(format!(
+                            "reduction at `{}` targets non-scratch buffer {buf}",
+                            program.text(pc)
+                        ));
+                    };
+                    let buffer = &launch.buffers[buf];
+                    if !buffer.writable {
+                        return Err(format!(
+                            "reduction at `{}` writes read-only scratch buffer {buf}",
+                            program.text(pc)
+                        ));
+                    }
+                    let bytes = red_op.bytes() * src.len() as u32;
+                    if addr.offset < 0 {
+                        return Err(format!(
+                            "reduction at `{}` uses negative offset {}",
+                            program.text(pc),
+                            addr.offset
+                        ));
+                    }
+                    let off = addr.offset as u128;
+                    if is_abi_wide {
+                        let Some(spec_size) = abi
+                            .scratch_specs
+                            .get(target.scratch)
+                            .and_then(|spec| canon_scratch_spec_size(abi, spec))
+                        else {
+                            return Err(format!(
+                                "reduction at `{}` targets scratch {} without canonical ABI size factors",
+                                program.text(pc),
+                                target.scratch
+                            ));
+                        };
+                        let sym_ok = match &exec_state.regs[base as usize] {
+                            AbsVal::Ptr { sym: Some((terms, _, c_hi)), .. } => {
+                                verify_sym_scratch_bounds(
+                                    &spec_size,
+                                    terms,
+                                    *c_hi,
+                                    off,
+                                    u128::from(bytes),
+                                    &exec_state,
+                                )
+                            }
+                            _ => false,
+                        };
+                        if !sym_ok {
+                            return Err(format!(
+                                "reduction at `{}` is not provably within ABI-wide scratch {} bounds",
+                                program.text(pc),
+                                target.scratch,
+                            ));
+                        }
+                    } else {
+                        let Some(end) =
+                            hi.checked_add(off).and_then(|v| v.checked_add(u128::from(bytes)))
+                        else {
+                            return Err(format!(
+                                "reduction at `{}` overflows address range",
+                                program.text(pc)
+                            ));
+                        };
+                        if lo.checked_add(off).is_none() || end > u128::from(buffer.bytes) {
+                            return Err(format!(
+                                "reduction at `{}` may exceed scratch buffer {buf} ({} B, max end {end} B)",
+                                program.text(pc),
+                                buffer.bytes
+                            ));
+                        }
+                    }
+                    let need_align = u64::from(bytes);
+                    if align < need_align || !(addr.offset as u64).is_multiple_of(need_align) {
+                        return Err(format!(
+                            "reduction at `{}` is not {bytes}-byte aligned (proven align {align})",
+                            program.text(pc)
+                        ));
+                    }
+                    let entry = max_aligns.entry(buf).or_insert(1);
+                    *entry = (*entry).max(bytes);
+                }
+            }
+            if matches!(&op.inst, PtxInst::Bra { .. } | PtxInst::Ret) {
+                break;
+            }
+            match step_non_branch(pc, op, state) {
+                Some(ns) => {
+                    state = ns;
+                    pc += 1;
+                }
+                None => break,
             }
         }
-        let need_align = u64::from(bytes);
-        if align < need_align || !(addr.offset as u64).is_multiple_of(need_align) {
-            return Err(format!(
-                "reduction at `{}` is not {bytes}-byte aligned (proven align {align})",
-                program.text(pc)
-            ));
-        }
-        let entry = max_aligns.entry(buf).or_insert(1);
-        *entry = (*entry).max(bytes);
     }
 
     Ok(max_aligns)

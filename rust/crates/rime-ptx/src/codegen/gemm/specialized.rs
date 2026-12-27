@@ -800,6 +800,9 @@ fn build_spec_mma_sync(
                     body.push(format!("add.u32 %r_aaddr, %r_aaddr, {a_atom_off};"));
                 }
                 body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_fa0,%r_fa1,%r_fa2,%r_fa3}, [%r_aaddr];".into());
+                if cfg.dtype == MmaDType::Tf32 {
+                    crate::codegen::attention::emit_tf32_nearest(body, &["%r_fa0", "%r_fa1", "%r_fa2", "%r_fa3"]);
+                }
                 for p in 0..p_cnt {
                     let p_off = a_bytes + (p as u32) * b_bytes + b_atom_base;
                     let acc_base = (p as u32) * acc_per_p;
@@ -814,6 +817,9 @@ fn build_spec_mma_sync(
                         body.push("add.u32 %r_baddr, %r_baddr, %r_sbase;".into());
                         body.push(format!("add.u32 %r_baddr, %r_baddr, {p_off};"));
                         body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
+                        if cfg.dtype == MmaDType::Tf32 {
+                            crate::codegen::attention::emit_tf32_nearest(body, &["%r_fb0", "%r_fb1"]);
+                        }
                         let fb = acc_base + (mi * n_atoms + ni) * 4;
                         let d_reg = format!("{{%f{fb},%f{},%f{},%f{}}}", fb + 1, fb + 2, fb + 3);
                         body.push(cfg.dtype.mma_sync_instruction(
@@ -844,7 +850,7 @@ fn build_spec_mma_sync(
 
     let mut preds: Vec<String> = [
         "%p_t0", "%p_kdone", "%p_wait", "%p_wrap", "%p_v", "%p_r_in", "%p_k_in",
-        "%p_r0_ok", "%p_r1_ok", "%p_col_ok", "%p_store",
+        "%p_r0_ok", "%p_r1_ok", "%p_col_ok", "%p_store", "%p_tf_nan",
     ].into_iter().map(String::from).collect();
     push_unique(&mut preds, extra.preds);
     let mut b32s: Vec<String> = [
@@ -3138,7 +3144,7 @@ mod tests {
     }
 
     #[test]
-    fn row_20390_r15_chained_gemm_four_outputs_non_first_widest_emulated() {
+    fn chained_gemm_four_outputs_non_first_widest_emulated() {
         let (m, k) = (64usize, 64usize);
         let widths = [32usize, 64, 32, 96];
         let mk_mat = |rows: usize, cols: usize, seed: usize| -> Vec<f32> {

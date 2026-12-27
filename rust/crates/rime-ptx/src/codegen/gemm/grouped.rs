@@ -2264,6 +2264,15 @@ fn build_gmm_mma_sync(
                                 fa_regs[0], fa_regs[1], fa_regs[2], fa_regs[3]
                             ));
                         }
+                        if req.dtype == MmaDType::Tf32 {
+                            let refs = [
+                                fa_regs[0].as_str(),
+                                fa_regs[1].as_str(),
+                                fa_regs[2].as_str(),
+                                fa_regs[3].as_str(),
+                            ];
+                            crate::codegen::attention::emit_tf32_nearest(body, &refs);
+                        }
                     }
                     for ni in 0..n_atoms {
                         if is_block_scaled_in {
@@ -2315,6 +2324,9 @@ fn build_gmm_mma_sync(
                             body.push(format!("add.u32 %r_baddr, %r_baddr, {b_atom_off};"));
                             body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
                             body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
+                        }
+                        if req.dtype == MmaDType::Tf32 {
+                            crate::codegen::attention::emit_tf32_nearest(body, &["%r_fb0", "%r_fb1"]);
                         }
                         for mi in mi0..mi1 {
                             let slot = mi - mi0;
@@ -2788,7 +2800,7 @@ fn build_gmm_mma_sync(
                 "%p_t0", "%p_prod", "%p_p0", "%p_aux", "%p_gdone", "%p_empty", "%p_tdone",
                 "%p_kdone", "%p_wait", "%p_wrap", "%p_pref", "%p_v", "%p_r_in", "%p_k_in",
                 "%p_r0_ok", "%p_r1_ok", "%p_col_ok", "%p_store", "%p_sig_zero", "%p_ps0",
-                "%p_kb_ok", "%p_sfa_ok",
+                "%p_kb_ok", "%p_sfa_ok", "%p_tf_nan",
             ],
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
@@ -3008,7 +3020,7 @@ fn build_gmm_weight_only(
     let n_atoms = warp_n / 8; // 1, 2, or 4
     let n_acc_regs = m_atoms * n_atoms * 4;
     let ctas_per_sm =
-        super::plan::weight_only_ctas_per_sm(facts.max_smem_bytes, plan.smem_bytes, threads_per_block, n_atoms);
+        super::plan::weight_only_ctas_per_sm(facts.max_smem_bytes, plan.smem_bytes, threads_per_block);
     let k_subtiles = tile_k / 16; // 2 or 4
     // The weights' codes and the depths a scale covers (`weight_only_codes`), as the plan budgets their stages.
     let (code_bits, block) = weight_only_codes(req.scale_mode);
@@ -4139,11 +4151,12 @@ pub(crate) fn emit_load_tgmm_gathers(body: &mut Vec<String>, [gather_a, gather_b
 
 /// The registers `emit_load_tgmm_gathers` loads beyond the kernel's own (`%rd_gath`), and the one
 /// `emit_tgmm_transpose_stage` widens an element read through a program into.
-pub(crate) fn tgmm_stage_registers() -> [PtxRegDecl; 3] {
+pub(crate) fn tgmm_stage_registers() -> [PtxRegDecl; 4] {
     [
         PtxRegDecl::named(PtxType::U64, &["%rd_gath_a"]),
         PtxRegDecl::named(PtxType::U32, &["%r_M_a"]),
         PtxRegDecl::named(PtxType::F32, &["%f_tg_e"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_tf_nan"]),
     ]
 }
 
@@ -4417,7 +4430,14 @@ pub(crate) fn emit_tgmm_transpose_stage(
         body.push(format!("L_ST_{pfx}:"));
         emit_smem_dst(body);
         match elem_bytes {
-            4 => body.push("st.shared.u32 [%r_dst], %r_val;".into()),
+            4 => {
+                // Round FP32 to nearest TF32 (RNA, matching cuBLAS/TMA) before tensor-core truncation.
+                body.push("mov.b32 %f_tg_e, %r_val;".into());
+                body.push("setp.nan.f32 %p_tf_nan, %f_tg_e, %f_tg_e;".into());
+                body.push("@!%p_tf_nan add.u32 %r_val, %r_val, 4096;".into());
+                body.push("@!%p_tf_nan and.b32 %r_val, %r_val, 0xFFFFE000;".into());
+                body.push("st.shared.u32 [%r_dst], %r_val;".into());
+            }
             2 => {
                 body.push("selp.u16 %uh0, %uh0, 0, %p_r_in;".into());
                 body.push("st.shared.u16 [%r_dst], %uh0;".into());

@@ -1293,7 +1293,7 @@ pub fn emit_stage_rowmajor_tile_to_smem(
     );
 }
 
-/// Bank-conflict-free SMEM swizzle for non-TMA `mma.sync` row-major stages (`P1-1`):
+/// Bank-conflict-free SMEM swizzle for non-TMA `mma.sync` row-major stages:
 /// returns `(StageLayout::Swizzled { mask }, shift)` for power-of-two `row_bytes ∈ {32, 64, 128, 256}`,
 /// else `(StageLayout::Rows, 0)`. Matches [`emit_mma_sync_row_swizzle`] bit-for-bit.
 pub(crate) const fn mma_sync_row_swizzle(row_bytes: u32) -> (StageLayout, u32) {

@@ -1787,6 +1787,10 @@ impl Audit<'_> {
         audit_dump::runs(&runs)?;
         let failed = Queue::run(program, &runs, before, coverage);
         // Launches are judged in their order, whichever ended first.
+        let mut proven_abi_wide_red: BTreeMap<
+            ([bool; 3], [u64; 3], [u32; 3], [u32; 3], [u32; 3], Vec<(u8, u64, u64)>, Vec<(usize, usize, bool, bool, bool)>),
+            Vec<(usize, u32)>,
+        > = BTreeMap::new();
         for (index, plan) in planned.iter().enumerate() {
             let describe = |why: String| format!("{}: {why}", plan.about);
             if let Some((_, why)) = failed.as_ref().filter(|(run, _)| runs[*run].index == index) {
@@ -1833,6 +1837,61 @@ impl Audit<'_> {
                     }
                 }
                 if !accum.is_empty() {
+                    let abi_key = match &plan.affine_scope {
+                        AffineScope::AbiWide { fixed_axes, max_counts, fixed_params } => {
+                            let fixed_grid = std::array::from_fn(|a| {
+                                if fixed_axes[a] { plan.launch.grid[a] } else { 0 }
+                            });
+                            let params_key: Vec<(u8, u64, u64)> = plan
+                                .launch
+                                .params
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, (_, v))| match v {
+                                    ParamValue::Buffer { buffer, offset } => {
+                                        (0, *buffer as u64, *offset)
+                                    }
+                                    ParamValue::Word(w)
+                                        if fixed_params.get(idx).copied().unwrap_or(false) =>
+                                    {
+                                        (1, *w, 0)
+                                    }
+                                    ParamValue::Word(_) => (2, 0, 0),
+                                    ParamValue::TensorMap(_, _) => (3, 0, 0),
+                                })
+                                .collect();
+                            let accum_key: Vec<(usize, usize, bool, bool, bool)> = accum
+                                .iter()
+                                .map(|t| {
+                                    (
+                                        t.scratch,
+                                        t.buffer,
+                                        t.must_cover,
+                                        t.commuting_reductions,
+                                        plan.launch.buffers[t.buffer].writable,
+                                    )
+                                })
+                                .collect();
+                            Some((
+                                *fixed_axes,
+                                *max_counts,
+                                fixed_grid,
+                                plan.launch.block,
+                                plan.launch.cluster,
+                                params_key,
+                                accum_key,
+                            ))
+                        }
+                        AffineScope::Concrete => None,
+                    };
+                    if let Some(ref key) = abi_key
+                        && let Some(cached) = proven_abi_wide_red.get(key)
+                    {
+                        for &(buf, align) in cached {
+                            coverage.note_need(buf, align);
+                        }
+                        continue;
+                    }
                     let aligns = match verify_affine_scratch_coverage_classified(
                         program,
                         &plan.launch,
@@ -1852,6 +1911,10 @@ impl Audit<'_> {
                             .map_err(describe)?
                         }
                     };
+                    if let Some(key) = abi_key {
+                        proven_abi_wide_red
+                            .insert(key, aligns.iter().map(|(&b, &a)| (b, a)).collect());
+                    }
                     for (buf, align) in aligns {
                         coverage.note_need(buf, align);
                     }

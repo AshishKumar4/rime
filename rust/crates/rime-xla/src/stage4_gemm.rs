@@ -3984,7 +3984,7 @@ mod tests {
     }
 
     #[test]
-    fn row_20390_r13_hooked_tgmm_honors_requested_splits_via_split_finish_pair() {
+    fn hooked_tgmm_honors_requested_splits_via_split_finish_pair() {
         let h100 = target(9, 0, true, 232_448, 132, 6);
         let b300 = target(10, 3, true, 228 * 1024, 160, 8);
 

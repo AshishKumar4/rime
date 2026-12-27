@@ -2476,6 +2476,15 @@ fn build_stage4_mma_sync(
                                     fa_regs[0], fa_regs[1], fa_regs[2], fa_regs[3]
                                 ));
                             }
+                            if req.dtype == MmaDType::Tf32 {
+                                let refs = [
+                                    fa_regs[0].as_str(),
+                                    fa_regs[1].as_str(),
+                                    fa_regs[2].as_str(),
+                                    fa_regs[3].as_str(),
+                                ];
+                                crate::codegen::attention::emit_tf32_nearest(body, &refs);
+                            }
                         }
                         for ni in 0..n_atoms {
                             if is_block_scaled_in {
@@ -2530,6 +2539,9 @@ fn build_stage4_mma_sync(
                                 body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
                                 body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
                             }
+                            if req.dtype == MmaDType::Tf32 {
+                                crate::codegen::attention::emit_tf32_nearest(body, &["%r_fb0", "%r_fb1"]);
+                            }
                             for mi in mi0..mi1 {
                                 let slot = mi - mi0;
                                 let a_list = format!(
@@ -2542,10 +2554,11 @@ fn build_stage4_mma_sync(
                                 let sfa_reg = format!("%r_sfab{slot}");
                                 let fbase = (mi * n_atoms + ni) * 4;
                                 let d_reg = format!("{{%f{fbase},%f{},%f{},%f{}}}", fbase + 1, fbase + 2, fbase + 3);
+                                let sfa_op = if is_block_scaled_in { sfa_reg.as_str() } else { "%r_sfa" };
                                 if is_mxfp8 {
                                     let dt = req.dtype.ptx_elem();
                                     body.push(format!(
-                                        "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.{dt}.{dt}.f32.ue8m0 {d_reg}, {a_list}, {{%r_fb0,%r_fb1}}, {d_reg}, {sfa_reg}, {{0, 0}}, %r_sfb, {{0, 0}};"
+                                        "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.{dt}.{dt}.f32.ue8m0 {d_reg}, {a_list}, {{%r_fb0,%r_fb1}}, {d_reg}, {sfa_op}, {{0, 0}}, %r_sfb, {{0, 0}};"
                                     ));
                                 } else {
                                     body.push(req.dtype.mma_sync_instruction(
@@ -2553,7 +2566,7 @@ fn build_stage4_mma_sync(
                                         &a_list,
                                         "{%r_fb0,%r_fb1}",
                                         &d_reg,
-                                        &sfa_reg,
+                                        sfa_op,
                                         "%r_sfb",
                                     ));
                                 }
@@ -2918,7 +2931,7 @@ fn build_stage4_mma_sync(
                 "%p_t0", "%p_prod", "%p_p0", "%p_tdone", "%p_kdone", "%p_wait", "%p_wrap",
                 "%p_pref", "%p_v", "%p_r_in", "%p_k_in", "%p_r0_ok", "%p_r1_ok", "%p_col_ok",
                 "%p_store", "%p_ps0", "%p_sig_zero", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos",
-                "%p_kb_ok",
+                "%p_kb_ok", "%p_tf_nan",
             ],
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),

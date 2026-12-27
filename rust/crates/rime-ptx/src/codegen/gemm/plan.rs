@@ -1402,7 +1402,8 @@ fn blackwell_select_raw_tile(
         && grp_plain
         && eff_m >= 128
         && eff_n >= 256
-        && ((eff_m.div_ceil(128) as u64) * (eff_n.div_ceil(256) as u64) >= (facts.multiprocessors as u64));
+        && ((eff_m.div_ceil(128) as u64).saturating_mul(eff_n.div_ceil(256) as u64)
+            >= (facts.multiprocessors as u64));
     let eff_tn = if req.requested_tile_n > 0 {
         req.requested_tile_n
     } else if rows_lie && eff_n >= 128 {
@@ -1422,12 +1423,12 @@ fn blackwell_select_raw_tile(
     } else {
         64
     };
-    let active_g = req.m.min(req.groups);
+    let active_g = if req.m < req.groups { req.m } else { req.groups };
     let sparse_gmm_n128 = matches!(req.kind, GemmKernelKind::GroupedGmm)
         && grp_plain
         && req.groups > 1
         && eff_n >= 128
-        && ((active_g as u64) * ((eff_n / 128) as u64) >= (facts.multiprocessors as u64));
+        && ((active_g as u64).saturating_mul((eff_n / 128) as u64) >= (facts.multiprocessors as u64));
     if !rows_lie && blackwell_can_pair(req, facts, eff_tn) {
         (256, eff_tn, 2)
     } else if is_odd_64_dense_m(req) {
@@ -3117,6 +3118,26 @@ pub const fn weight_only_stage_layout(
     (a_bytes, w_smem_row_bytes, w_codes_bytes, scale_slot_stride, w_scales_bytes)
 }
 
+const fn weight_only_tile_m_ok(tile_m: u32, is_gated: bool) -> bool {
+    if tile_m == 16 || tile_m == 32 {
+        true
+    } else {
+        tile_m == 64 && !is_gated
+    }
+}
+
+const fn weight_only_tile_n_ok(tile_n: u32, is_gated: bool) -> bool {
+    if tile_n == 64 || tile_n == 128 {
+        true
+    } else {
+        tile_n == 32 && !is_gated
+    }
+}
+
+const fn weight_only_tile_k_ok(tile_k: u32) -> bool {
+    tile_k == 32 || tile_k == 64
+}
+
 fn weight_only_tile(req: GemmPlanRequest, facts: NvidiaTargetFacts) -> Result<(u32, u32, u32), GemmPlanError> {
     let is_gated = req.epilogue.is_gated_packed();
     let tile_m: u32 = if req.requested_tile_m > 0 {
@@ -3128,10 +3149,10 @@ fn weight_only_tile(req: GemmPlanRequest, facts: NvidiaTargetFacts) -> Result<(u
     } else {
         16
     };
-    if (is_gated && tile_m == 64) || (tile_m != 16 && tile_m != 32 && tile_m != 64) {
+    if !weight_only_tile_m_ok(tile_m, is_gated) {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    let active_g = req.m.min(req.groups) as u64;
+    let active_g = (if req.m < req.groups { req.m } else { req.groups }) as u64;
     let wide_n_ok = req.n >= 128
         && facts.max_smem_bytes >= 65_536
         && active_g.saturating_mul((req.n / 128) as u64)
@@ -3147,7 +3168,7 @@ fn weight_only_tile(req: GemmPlanRequest, facts: NvidiaTargetFacts) -> Result<(u
     } else {
         64
     };
-    if (is_gated && tile_n != 64 && tile_n != 128) || (tile_n != 32 && tile_n != 64 && tile_n != 128) {
+    if !weight_only_tile_n_ok(tile_n, is_gated) {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     let tile_k: u32 = if req.requested_tile_k > 0 {
@@ -3157,7 +3178,7 @@ fn weight_only_tile(req: GemmPlanRequest, facts: NvidiaTargetFacts) -> Result<(u
     } else {
         32
     };
-    if tile_k != 32 && tile_k != 64 {
+    if !weight_only_tile_k_ok(tile_k) {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     Ok((tile_m, tile_n, tile_k))
@@ -3168,7 +3189,6 @@ pub const fn weight_only_ctas_per_sm(
     max_smem_bytes: u32,
     smem_bytes: u32,
     threads_per_block: u32,
-    _n_atoms: u32,
 ) -> u32 {
     if smem_bytes == 0 || max_smem_bytes < smem_bytes {
         return 1;
@@ -3183,8 +3203,7 @@ fn plan_weight_only_gmm(
     facts: NvidiaTargetFacts,
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
     let (tile_m, tile_n, tile_k) = weight_only_tile(req, facts)?;
-    let (_, warps_n, threads_per_block) = weight_only_warps(tile_m, tile_n);
-    let n_atoms = (tile_n / warps_n) / 8;
+    let (_, _, threads_per_block) = weight_only_warps(tile_m, tile_n);
     if threads_per_block > facts.max_threads_per_block {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
@@ -3210,14 +3229,15 @@ fn plan_weight_only_gmm(
     let (stages, stage_stride_bytes, smem_bytes) =
         gemm_stage_budget_bounded(raw_stage, smem_cap, req.requested_stages, max_stages)?;
     let sms = if facts.multiprocessors == 0 { 1 } else { facts.multiprocessors };
-    let ctas_per_sm = weight_only_ctas_per_sm(facts.max_smem_bytes, smem_bytes, threads_per_block, n_atoms);
-    let active_g = req.m.min(req.groups);
+    let ctas_per_sm = weight_only_ctas_per_sm(facts.max_smem_bytes, smem_bytes, threads_per_block);
+    let active_g = if req.m < req.groups { req.m } else { req.groups };
     let max_m_tiles_raw = active_g.saturating_add(req.m / tile_m);
     let max_m_tiles = if max_m_tiles_raw == 0 { 1 } else { max_m_tiles_raw };
     let n_tiles_raw = req.n.div_ceil(tile_n);
     let n_tiles = if n_tiles_raw == 0 { 1 } else { n_tiles_raw };
     let max_tiles = max_m_tiles.saturating_mul(n_tiles);
-    let active_ctas = sms.saturating_mul(ctas_per_sm).min(max_tiles);
+    let want_ctas = sms.saturating_mul(ctas_per_sm);
+    let active_ctas = if want_ctas < max_tiles { want_ctas } else { max_tiles };
     Ok(GemmLaunchPlan {
         family: facts.family,
         tile_m,

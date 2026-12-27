@@ -1875,7 +1875,7 @@ mod tests {
     }
 
     #[test]
-    fn row_20390_r14_batched_dot_and_global_region_ranking() {
+    fn batched_dot_and_global_region_ranking() {
         let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
 
         // 1a. FP32-output batched 3D dot (`[4, 64, 128] @ [4, 128, 128]^T`) + FP32 residual add

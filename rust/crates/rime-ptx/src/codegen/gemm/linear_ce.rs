@@ -823,7 +823,7 @@ fn build_linear_ce_blackwell(
             &[
                 "%p_w0", "%p_t0", "%p_row_ok", "%p_m_ok", "%p_kdone", "%p_wait", "%p_acc",
                 "%p_wrap", "%p_lce_done", "%p_col_ok", "%p_valid", "%p_vnan", "%p_mnan", "%p_mok",
-                "%p_gt", "%p_eq", "%p_clt", "%p_take", "%p_bnan", "%p_istgt", "%p_ninf", "%p_v",
+                "%p_gt", "%p_eq", "%p_clt", "%p_take", "%p_bnan", "%p_istgt", "%p_ninf", "%p_tf_nan", "%p_v",
                 "%p_r_in", "%p_k_in", "%p_zv",
             ],
         ),
@@ -1411,6 +1411,9 @@ fn build_linear_ce_mma_sync(
                 }
                 body.push("add.u32 %r_aaddr, %r_aaddr, %r_sbase;".into());
                 body.push("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r_fa0,%r_fa1,%r_fa2,%r_fa3}, [%r_aaddr];".into());
+                if req.dtype == MmaDType::Tf32 {
+                    crate::codegen::attention::emit_tf32_nearest(body, &["%r_fa0", "%r_fa1", "%r_fa2", "%r_fa3"]);
+                }
                 for ni in 0..n_atoms {
                     let b_in_atom = ni * 8 * atom_bytes + sub_in_atom;
                     body.push("add.u32 %r_baddr, %r_wn, %r_lb;".into());
@@ -1421,6 +1424,9 @@ fn build_linear_ce_mma_sync(
                     body.push(format!("add.u32 %r_baddr, %r_baddr, {b_atom_off};"));
                     body.push("add.u32 %r_baddr, %r_baddr, %r_sbase;".into());
                     body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
+                    if req.dtype == MmaDType::Tf32 {
+                        crate::codegen::attention::emit_tf32_nearest(body, &["%r_fb0", "%r_fb1"]);
+                    }
                     let fb = (mi * n_atoms + ni) * 4;
                     let d_reg = format!("{{%f{fb},%f{},%f{},%f{}}}", fb + 1, fb + 2, fb + 3);
                     body.push(req.dtype.mma_sync_instruction(
@@ -1588,7 +1594,7 @@ fn build_linear_ce_mma_sync(
             &[
                 "%p_t0", "%p_kdone", "%p_wait", "%p_wrap", "%p_v", "%p_r_in", "%p_k_in",
                 "%p_row_ok", "%p_col_ok", "%p_valid", "%p_q0", "%p_vnan", "%p_mnan", "%p_mok",
-                "%p_gt", "%p_eq", "%p_clt", "%p_take", "%p_bnan", "%p_istgt", "%p_ninf",
+                "%p_gt", "%p_eq", "%p_clt", "%p_take", "%p_bnan", "%p_istgt", "%p_ninf", "%p_tf_nan",
             ],
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
