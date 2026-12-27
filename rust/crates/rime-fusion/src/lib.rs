@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod boundary_fusion;
 pub mod hook_build;
 pub mod ir;
 pub mod product_fusion;
@@ -184,12 +185,33 @@ where
         ) {
             replacements.push(rep);
         }
+        for rep in boundary_fusion::fuse_product_boundaries(
+            graph,
+            &index,
+            target,
+            options,
+            &safe_admit,
+            &mut claimed,
+        ) {
+            replacements.push(rep);
+        }
         for rep in product_fusion::fuse_products(graph, &index, target, options, &safe_admit, &mut claimed) {
             replacements.push(rep);
         }
     }
     if options.fuse_row_hooks {
         for rep in row_hook_fusion::fuse_row_hooks(graph, &index, target, options, &safe_admit, &mut claimed) {
+            replacements.push(rep);
+        }
+    }
+    if options.fuse_products || options.fuse_row_hooks {
+        for rep in boundary_fusion::fuse_composite_boundaries(
+            graph,
+            &index,
+            target,
+            &safe_admit,
+            &mut claimed,
+        ) {
             replacements.push(rep);
         }
     }
@@ -1427,7 +1449,7 @@ mod tests {
             assert_eq!(rep.results[2].composite_dims, vec![32, 512]);
         }
 
-        // 14. Astra 18Z precision, rank, and linear-time DAG contraction witnesses:
+        // 14. Precision, rank, and linear-time DAG contraction witnesses:
         //     (a) BF16 QK + BF16 softmax -> F32 PV MUST NOT match `rime.attention` (would drop QK
         //         BF16 rounding, turning equal BF16 logits into divergent F32 scores).
         {
@@ -1559,7 +1581,7 @@ mod tests {
             let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
             assert_eq!(plan.replacements.len(), 200);
         }
-        //     (e) Rebound-ancestor live-user tracking (Astra 18Z):
+        //     (e) Rebound-ancestor live-user tracking:
         //         `A = dot(...):f32; B = dot(...):bf16; C = f32(B); y = A + C` with cost gate off.
         //         If `A`'s epilogue bypasses `C` and binds `B` directly as a side input, a later
         //         `B + C` replacement MUST NOT erase `B` while `A` still reads `B`.
@@ -1987,10 +2009,10 @@ mod tests {
         }
 
         // A private A prologue can save the input pass or cost more
-        // than it saves in repeated operand staging. B escapes in both
-        // shapes. Compare the admitted variants to the global winner.
+        // than it saves in repeated operand staging. B always escapes.
+        // Compare the admitted variants to the global winner.
         let mut decisions = HashSet::new();
-        for n in [1024, 2048] {
+        for n in [128, 1024, 2048] {
             let mut g = Graph::default();
             let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
             let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [n, 1024])]);
@@ -2059,9 +2081,9 @@ mod tests {
 
         // 4. Kept-frontier prologue suffix: `h = neg(x)` escapes to graph outputs while
         //    `y = silu(h)` is private to `dot(y, W)`. Capture stops at `h`, fusing `silu` into
-        //    `prologue_a` while keeping `neg` outside.
+        //    `prologue_a` while keeping `neg` outside (single N-tile `n = 128`, no A replay).
         {
-            let n = 1024;
+            let n = 128;
             let mut g = Graph::default();
             let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
             let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [n, 1024])]);

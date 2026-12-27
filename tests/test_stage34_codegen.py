@@ -631,7 +631,7 @@ def test_stage4_rows_family_direct_ptx_codegen_and_abi() -> None:
     # All remaining Stage 4 rows emitters emit valid ABI-certified PTX.
     bwd_msq = rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", backward=True, residual="add", has_stream_cotangent=True, row_width_hint=2560)
     bwd_inv = rime.codegen_emit_row_norm_ptx("sm_100a", kind="rmsnorm", backward=True, residual="add", has_stream_cotangent=True, stat_is_inv=True, row_width_hint=2560)
-    assert "_sinv" in bwd_inv["symbol"] and bwd_inv["symbol"] != bwd_msq["symbol"]
+    assert bwd_inv["symbol"].startswith("rime_rows_rmsnorm_bwd_bf16_") and bwd_inv["symbol"] != bwd_msq["symbol"]
     for bad_kw in (
         {"kind": "rmsnorm", "backward": False, "stat_is_inv": True},
         {"kind": "layernorm", "backward": True, "stat_is_inv": True},
@@ -1099,10 +1099,13 @@ def test_stage4_attention_decode_direct_ptx_codegen_and_abi() -> None:
     for bad_plan in (
         rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 30, 8, 128),
         rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 32, 4, 128, has_doc_ids=True),
+        rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 32, 4, 128, dtype="float64"),
     ):
         assert bad_plan["admitted"] is False and bad_plan["reason"]
     with pytest.raises(ValueError):
         rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 32, 4, 128, kind="bogus_kind")
+    with pytest.raises(ValueError):
+        rime.codegen_plan_attention_launch("sm_103a", 2, 1, 8192, 32, 4, 128, dtype="bogus_dtype")
 
     plan_mrg = rime.codegen_plan_attention_launch(
         "sm_103a", 2, 1, 8192, 32, 4, 192, value_dim=128, kind="decode_merge", page_size=16,
@@ -1424,7 +1427,8 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         ),
     ]
     assert "ld.global.v4.f32" in t8_kernels[0]["ptx_text"]
-    assert "tcgen05.mma" in t8_kernels[1]["ptx_text"]
+    # Each chunk's product reads the state the last one summed, which the walk keeps in registers.
+    assert "mma.sync" in t8_kernels[1]["ptx_text"] and "tcgen05.mma" not in t8_kernels[1]["ptx_text"]
     assert "tcgen05.mma" in t8_kernels[2]["ptx_text"]
     for gen in t8_kernels:
         assert (
@@ -1458,6 +1462,18 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
     )
     assert plan_ok["admitted"] is True and plan_ok["plan_digest"] is not None
     assert plan_ok["output_dims"] == [[[[0, 0]], [[0, 1]]], [[[0, 0]]]]
+    # A direct output implies one part even when the device could run more.
+    product = rime.codegen_plan_xla_composite(
+        "sm_103a", "rime.splitk_gemv",
+        [("bf16", [4, 1024]), ("bf16", [2080, 1024])], [("bf16", [4, 2080])],
+    )
+    pinned = rime.codegen_plan_gemm_launch(
+        "sm_103a", 4, 2080, 1024, kind="gemv", persistent=False, requested_splits=1,
+    )
+    assert product["splits"] == 1 and product["seconds"] == pinned["seconds"] > 0
+    small = rime.codegen_plan_gemm_launch("sm_103a", 4, 2080, 1024, kind="gemv", sm_count=1)
+    full = rime.codegen_plan_gemm_launch("sm_103a", 4, 2080, 1024, kind="gemv")
+    assert small["splits"] == 1 < full["splits"]
 
     # Trace-time emission-free output_dims derived directly from FormalKernelAbi::ret_specs:
     # SwiGLU scales with rows, while RMSNorm backward weight partials keep an opaque group axis

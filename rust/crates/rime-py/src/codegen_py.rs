@@ -36,9 +36,7 @@ use rime_ptx::codegen::attention::{
     plan_attention_with_facts,
 };
 use rime_ptx::codegen::certify::EmitError;
-use rime_ptx::codegen::cost::{
-    cheapest_attention_request_with_admit, gemm_plan_seconds,
-};
+use rime_ptx::codegen::cost::{cheapest_attention_request_with_admit, gemm_product_seconds};
 use rime_ptx::codegen::gemm::{
     GemmCodegenSpec, GemmEpilogue, GemmEpilogueScales, GemmGatherMode, GemmKernelKind, GemmOutputDType,
     GemmPlanRequest, GemmReads, GemmScaleMode, GroupedGemmSpec, LinearCeSpec, SplitKGemvSpec, Stage4GemmSpec,
@@ -300,6 +298,8 @@ fn codegen_emit_gemm_ptx<'py>(
     deterministic=false,
     delta_form=None,
     precision="default",
+    output_only=false,
+    key_id_heads=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_attention_ptx<'py>(
@@ -369,6 +369,8 @@ fn codegen_emit_attention_ptx<'py>(
     deterministic: bool,
     delta_form: Option<&str>,
     precision: &str,
+    output_only: bool,
+    key_id_heads: Option<u32>,
 ) -> PyResult<Bound<'py, PyDict>> {
     if !cache && (page_size > 0 || head_major_pages || sources || partials) {
         return Err(val_err("page_size, head_major_pages, sources and partials describe a cache: set cache"));
@@ -399,6 +401,7 @@ fn codegen_emit_attention_ptx<'py>(
         },
         heads,
         spans: spans.map(|runs| KeySpans { runs, ids: span_ids, bits: span_bits }),
+        key_id_heads,
         sinks: match sinks {
             None => None,
             Some("head") => Some(Sinks::Head),
@@ -420,6 +423,7 @@ fn codegen_emit_attention_ptx<'py>(
         values_in_key,
         accurate,
         dq_only,
+        output_only,
         bias: match bias {
             None => None,
             Some("key") => Some(Bias::Key { rows: bias_rows, heads: bias_heads }),
@@ -2223,6 +2227,8 @@ fn splits_if_allowed(allow_split_k: bool, requested_splits: u32) -> PyResult<u32
     requested_splits=0,
     input_tiled_scales=false,
     round_pre_act=false,
+    sm_count=0,
+    smem_per_block_optin=0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_plan_gemm_launch<'py>(
@@ -2253,6 +2259,8 @@ fn codegen_plan_gemm_launch<'py>(
     requested_splits: u32,
     input_tiled_scales: bool,
     round_pre_act: bool,
+    sm_count: u32,
+    smem_per_block_optin: u32,
 ) -> PyResult<Bound<'py, PyDict>> {
     let b_kn = match b_layout {
         "nk" => false,
@@ -2264,7 +2272,7 @@ fn codegen_plan_gemm_launch<'py>(
         }
     };
     let sm = parse_target_sm(target_sm)?;
-    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
+    let facts = rime_xla::device_facts(sm, smem_per_block_optin, sm_count).map_err(val_err)?;
     // The parts of a split vector product are summed by a launch of their own.
     let splits = if parse_gemm_kind(kind)?.is_gemv() {
         requested_splits
@@ -2368,7 +2376,14 @@ fn codegen_plan_gemm_launch<'py>(
     let (tma_box_m, tma_box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
     d.set_item("tma_box_m", tma_box_m)?;
     d.set_item("tma_box_n", tma_box_n)?;
-    let seconds = gemm_plan_seconds(&req, &plan, &facts, GemmReads::NONE)
+    let seconds = gemm_product_seconds(
+        &req,
+        &plan,
+        &facts,
+        b_kn,
+        rime_ptx::codegen::gemm::Hooks::default(),
+        false,
+    )
         .map_err(|err| val_err(format!("gemm launch price: {err:?}")))?;
     d.set_item("seconds", seconds)?;
     Ok(d)
@@ -2939,9 +2954,41 @@ fn codegen_plan_attention_launch<'py>(
         Some("output") => BackwardMakes { key_grads: false, query_grads: false, bias_grads: false, delta_of_output: true, adds_query_grads: false, ordered_band: false },
         Some(other) => return Err(val_err(format!("unknown attention delta_form {other:?}"))),
     };
+    let declined = |reason: String| -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("admitted", false)?;
+        d.set_item("reason", reason)?;
+        d.set_item("family", py.None())?;
+        d.set_item("block_q", 0u32)?;
+        d.set_item("block_kv", 0u32)?;
+        d.set_item("head_dim", 0u32)?;
+        d.set_item("value_dim", 0u32)?;
+        d.set_item("gqa_ratio", 0u32)?;
+        d.set_item("gqa_packed_q", false)?;
+        d.set_item("gqa_group_tile", 0u32)?;
+        d.set_item("uses_tensor_core", false)?;
+        d.set_item("stages", 0u32)?;
+        d.set_item("threads_per_block", 0u32)?;
+        d.set_item("smem_bytes", 0u32)?;
+        d.set_item("tmem_columns", 0u32)?;
+        d.set_item("kv_splits", 0u32)?;
+        d.set_item("page_size", 0u32)?;
+        d.set_item("swizzle", py.None())?;
+        Ok(d)
+    };
+    let mma_dtype = match parse_mma_dtype(dtype) {
+        Ok(dt) => dt,
+        Err(_)
+            if rime_facts::op_work::DtypeInfo::from_name(dtype).is_some()
+                || parse_xla_dtype(dtype).is_ok() =>
+        {
+            return declined(format!("unsupported MMA dtype {dtype:?}"));
+        }
+        Err(err) => return Err(err),
+    };
     let req = AttentionPlanRequest {
         kind: parse_attention_schedule_kind(kind)?,
-        dtype: parse_mma_dtype(dtype)?,
+        dtype: mma_dtype,
         batch,
         seq_q,
         seq_kv,
@@ -3033,26 +3080,7 @@ fn codegen_plan_attention_launch<'py>(
             d.set_item("page_size", plan.page_size)?;
             d.set_item("swizzle", plan.swizzle.tag())?;
         }
-        Err(EmitError::Plan(reason)) => {
-            d.set_item("admitted", false)?;
-            d.set_item("reason", format!("{reason:?}"))?;
-            d.set_item("family", py.None())?;
-            d.set_item("block_q", 0u32)?;
-            d.set_item("block_kv", 0u32)?;
-            d.set_item("head_dim", 0u32)?;
-            d.set_item("value_dim", 0u32)?;
-            d.set_item("gqa_ratio", 0u32)?;
-            d.set_item("gqa_packed_q", false)?;
-            d.set_item("gqa_group_tile", 0u32)?;
-            d.set_item("uses_tensor_core", false)?;
-            d.set_item("stages", 0u32)?;
-            d.set_item("threads_per_block", 0u32)?;
-            d.set_item("smem_bytes", 0u32)?;
-            d.set_item("tmem_columns", 0u32)?;
-            d.set_item("kv_splits", 0u32)?;
-            d.set_item("page_size", 0u32)?;
-            d.set_item("swizzle", py.None())?;
-        }
+        Err(EmitError::Plan(reason)) => return declined(format!("{reason:?}")),
         Err(err @ EmitError::Internal(_)) => return Err(emit_err("attention launch plan", err)),
     }
     Ok(d)
@@ -4971,6 +4999,11 @@ fn xla_composite_schema<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     let dtype_tags: Vec<&str> = WIRE_DTYPE_TAGS.iter().map(|&(t, _)| t).collect();
     root.set_item("dtype_tags", dtype_tags)?;
     root.set_item("io_dtype_tags", IO_DTYPE_TAGS)?;
+    root.set_item("scan_default_threads", rime_ptx::codegen::rows::DEFAULT_SCAN_THREADS)?;
+    root.set_item("scan_items_per_thread", rime_ptx::codegen::rows::SCAN_ITEMS_PER_THREAD)?;
+    root.set_item("recurrence_dim_quantum", rime_ptx::codegen::recurrence::CHUNK_DIM_QUANTUM)?;
+    root.set_item("dropout_domain", rime_ptx::codegen::attention::DROP_DOMAIN)?;
+    root.set_item("dropout_threshold_scale", rime_ptx::codegen::attention::DROP_THRESHOLD_SCALE)?;
     let composites = PyDict::new(py);
     for schema in COMPOSITE_SCHEMAS {
         let entry = PyDict::new(py);
@@ -5272,40 +5305,39 @@ fn codegen_plan_xla_composite<'py>(
         driver_ptx_minor,
     )?;
     let out = PyDict::new(py);
-    match plan_region_with_output_dims(&req) {
-        Ok(res) => match res.outcome {
-            PlanOutcome::Accepted(resp) => {
-                out.set_item("admitted", true)?;
-                out.set_item("reason", py.None())?;
-                out.set_item("plan_digest", to_hex(&resp.plan_digest))?;
-                out.set_item("custom_call_target", resp.custom_call_target)?;
-                out.set_item("operand_layouts", resp.operand_layouts)?;
-                out.set_item("result_layouts", resp.result_layouts)?;
-                let aliases: Vec<(u32, u32)> = resp
-                    .output_aliases
-                    .iter()
-                    .map(|a| (a.result_index, a.operand_index))
-                    .collect();
-                out.set_item("output_aliases", aliases)?;
-                match res.output_dims {
-                    Some(dims) => out.set_item("output_dims", output_dims_to_py(py, &dims)?)?,
-                    None => out.set_item("output_dims", py.None())?,
-                }
-                out.set_item("splits", res.splits)?;
+    let res = plan_region_with_output_dims(&req).map_err(map_xla_plan_error)?;
+    out.set_item("seconds", res.gemm_seconds().map_err(map_xla_plan_error)?)?;
+    match res.outcome {
+        PlanOutcome::Accepted(resp) => {
+            out.set_item("admitted", true)?;
+            out.set_item("reason", py.None())?;
+            out.set_item("plan_digest", to_hex(&resp.plan_digest))?;
+            out.set_item("custom_call_target", resp.custom_call_target)?;
+            out.set_item("operand_layouts", resp.operand_layouts)?;
+            out.set_item("result_layouts", resp.result_layouts)?;
+            let aliases: Vec<(u32, u32)> = resp
+                .output_aliases
+                .iter()
+                .map(|a| (a.result_index, a.operand_index))
+                .collect();
+            out.set_item("output_aliases", aliases)?;
+            match res.output_dims {
+                Some(dims) => out.set_item("output_dims", output_dims_to_py(py, &dims)?)?,
+                None => out.set_item("output_dims", py.None())?,
             }
-            PlanOutcome::Declined(reason) => {
-                out.set_item("admitted", false)?;
-                out.set_item("reason", reason)?;
-                out.set_item("plan_digest", py.None())?;
-                out.set_item("custom_call_target", py.None())?;
-                out.set_item("operand_layouts", Vec::<Vec<u32>>::new())?;
-                out.set_item("result_layouts", Vec::<Vec<u32>>::new())?;
-                out.set_item("output_aliases", Vec::<(u32, u32)>::new())?;
-                out.set_item("output_dims", py.None())?;
-                out.set_item("splits", py.None())?;
-            }
-        },
-        Err(err) => return Err(map_xla_plan_error(err)),
+            out.set_item("splits", res.splits)?;
+        }
+        PlanOutcome::Declined(reason) => {
+            out.set_item("admitted", false)?;
+            out.set_item("reason", reason)?;
+            out.set_item("plan_digest", py.None())?;
+            out.set_item("custom_call_target", py.None())?;
+            out.set_item("operand_layouts", Vec::<Vec<u32>>::new())?;
+            out.set_item("result_layouts", Vec::<Vec<u32>>::new())?;
+            out.set_item("output_aliases", Vec::<(u32, u32)>::new())?;
+            out.set_item("output_dims", py.None())?;
+            out.set_item("splits", py.None())?;
+        }
     }
     Ok(out)
 }

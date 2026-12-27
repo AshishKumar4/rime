@@ -10,8 +10,11 @@ use std::sync::OnceLock;
 
 use crate::bounds::{BoundsError, ResidualCalibrator};
 use crate::TargetSm;
-use crate::catalog::{TargetSpec, catalog_skus, default_sku, device_prefix_matches, pinned_facts_for};
-use crate::gbdt::{LaunchFeatureInput, extract_residual_features};
+use crate::catalog::{
+    DEVICE_KIND_SKU_ALIASES, TargetSpec, default_sku, device_prefix_matches, pinned_facts_for,
+    skus,
+};
+use crate::gbdt::{LaunchFeatureInput, launch_features};
 
 /// The calibration Rime ships.
 pub fn shipped() -> &'static ResidualCalibrator {
@@ -43,30 +46,30 @@ struct SkuEntry {
 fn sku_entries() -> &'static [SkuEntry] {
     static ENTRIES: OnceLock<Vec<SkuEntry>> = OnceLock::new();
     ENTRIES.get_or_init(|| {
-        let mut out: Vec<SkuEntry> = catalog_skus()
-            .into_iter()
-            .map(|((sku, _isa), spec)| SkuEntry {
-                prefix: spec.device_kind.clone(),
-                sku,
-                generation: spec.generation,
-                canonical_device_kind: spec.device_kind,
-                aliases: spec.aliases,
+        let mut out: Vec<SkuEntry> = skus()
+            .iter()
+            .map(|((sku, _isa), target)| SkuEntry {
+                prefix: target.spec.device_kind.clone(),
+                sku: sku.clone(),
+                generation: target.spec.generation.clone(),
+                canonical_device_kind: target.spec.device_kind.clone(),
+                aliases: target.spec.aliases.clone(),
             })
             .collect();
-        out.push(SkuEntry {
-            prefix: "NVIDIA GB200".into(),
-            sku: "b200".into(),
-            generation: "sm100".into(),
-            canonical_device_kind: "NVIDIA B200".into(),
-            aliases: Vec::new(),
-        });
-        out.push(SkuEntry {
-            prefix: "NVIDIA GB300".into(),
-            sku: "b300".into(),
-            generation: "sm103".into(),
-            canonical_device_kind: "NVIDIA B300".into(),
-            aliases: Vec::new(),
-        });
+        for &(prefix, sku) in DEVICE_KIND_SKU_ALIASES {
+            let base = out
+                .iter()
+                .find(|e| e.sku == sku)
+                .unwrap_or_else(|| panic!("DEVICE_KIND_SKU_ALIASES entry ({prefix:?}, {sku:?}) missing catalog SKU"));
+            let entry = SkuEntry {
+                prefix: prefix.into(),
+                sku: base.sku.clone(),
+                generation: base.generation.clone(),
+                canonical_device_kind: base.canonical_device_kind.clone(),
+                aliases: Vec::new(),
+            };
+            out.push(entry);
+        }
         out
     })
 }
@@ -123,14 +126,47 @@ pub fn sku_of_spec(spec: &TargetSpec) -> Option<String> {
     sku_of_device(&spec.device_kind, Some(&spec.generation), false)
 }
 
+/// Multiplicative factor (`exp(bias)`) for XLA-fused work (`FusedSchedule`) from `calibrator`'s
+/// exact `(sku, "fused")` pair cell, or `1.0` when that cell is absent (never backing off to
+/// native SKU or global bias cells).
+pub fn fused_scale_for_calibrator(calibrator: &ResidualCalibrator, sku: &str) -> f64 {
+    calibrator.fused_cell(sku).map_or(1.0, |cell| cell.bias.exp())
+}
+
+/// Multiplicative factor (`exp(bias)`) for XLA-fused work on `spec`'s SKU from the shipped
+/// calibrator's `(sku, "fused")` pair cell, or `1.0` where absent.
+pub fn fused_scale(spec: &TargetSpec) -> f64 {
+    let Some(sku) = sku_of_spec(spec) else {
+        return 1.0;
+    };
+    fused_scale_for_calibrator(shipped(), &sku)
+}
+
 /// What `launches` of a kernel `family` on `sku` are quoted at, of Rime's `analytic` price for them: that price times
 /// the residual the calibration predicts from the launches, and never less than their physics bound. A SKU that
 /// `nvgpu-lean` has no facts of has neither features nor a physics bound, and is quoted at its analytic price.
 pub fn quote(sku: &str, family: &str, launches: &[LaunchFeatureInput], analytic: f64) -> Result<f64, BoundsError> {
-    if pinned_facts_for(sku).is_none() {
+    quote_demand(sku, family, launches, analytic, |work| work.l2_bytes)
+}
+
+/// Quote tiled work whose L2 estimate repeats operand reads at every
+/// tile. As in NV.Bounds.Work, only the distinct bytes contribute
+/// compulsory demand. Keep all estimated transfers in the features.
+pub fn quote_tiled(sku: &str, family: &str, launches: &[LaunchFeatureInput], analytic: f64) -> Result<f64, BoundsError> {
+    quote_demand(sku, family, launches, analytic, |work| work.l2_bytes.min(work.device_bytes))
+}
+
+fn quote_demand(
+    sku: &str,
+    family: &str,
+    launches: &[LaunchFeatureInput],
+    analytic: f64,
+    compulsory_l2: impl Fn(&crate::work::Work) -> f64,
+) -> Result<f64, BoundsError> {
+    let Some(facts) = pinned_facts_for(sku) else {
         return Ok(analytic);
-    }
-    let (physics, features) = extract_residual_features(sku, launches, Some(analytic), None)?;
+    };
+    let (physics, features) = launch_features(facts, launches, Some(analytic), None, compulsory_l2)?;
     let estimate = shipped().predict_with_features(analytic, Some(sku), Some(family), Some(&features), true)?;
     Ok(estimate.mu_seconds.max(physics))
 }
@@ -145,12 +181,14 @@ pub fn rank_key(sku: &str, family: &str, launches: &[LaunchFeatureInput], analyt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gbdt::extract_residual_features;
     use crate::work::Work;
 
     /// A target names the SKU of its device kind, a GH200 its own though the catalog prices sm90 as an H100's, and a
     /// device kind the catalog lists no SKU of its generation's.
     #[test]
     fn a_target_names_its_devices_sku() {
+        use crate::catalog::{catalog_skus, peer_link_rate};
         let gh200 = catalog_skus()
             .into_iter()
             .find_map(|((sku, _isa), spec)| (sku == "gh200").then_some(spec))
@@ -203,6 +241,7 @@ mod tests {
         assert_eq!(gb300.host_link_rate(), Some(450e9));
         assert_eq!(gb300.nvfp4_peak(), Some(13.5e15));
         assert_eq!(gb300.peer_link_rate(), Some(900e9));
+        assert_eq!(peer_link_rate("NVIDIA GB300 SXM"), Some(900e9));
 
         // Token-boundary protection on TargetSpec::part_key and peer_link_rate too.
         let a10 = catalog_skus()
@@ -246,6 +285,19 @@ mod tests {
             let quoted = quote(sku, "gemm", launches, 1e-3).expect("a quote");
             assert!(quoted.is_finite() && quoted >= physics, "{sku}: {quoted} < {physics}");
         }
+        // Four M tiles and 32 N tiles share a single 256 × 12288
+        // activation matrix and 4096 × 12288 weight matrix.
+        let mut repeated = launch;
+        let a = 256.0 * 12288.0 * 2.0;
+        let b = 4096.0 * 12288.0 * 2.0;
+        let output = 256.0 * 4096.0 * 2.0;
+        repeated.work = Work { device_bytes: a + b + output, l2_bytes: a * 32.0 + b * 4.0 + output, ..Work::default() };
+        let facts = pinned_facts_for("h100").unwrap();
+        let launches = &[repeated];
+        let (all, features) = extract_residual_features("h100", launches, None, None).unwrap();
+        let (compulsory, scored) = launch_features(facts, launches, None, None, |w| w.device_bytes).unwrap();
+        assert!(compulsory < all);
+        assert_eq!(features, scored);
     }
 
     /// Where the calibration has learnt a cell, what launches are like moves their quote, and not only their price.

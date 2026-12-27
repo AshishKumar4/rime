@@ -1,4 +1,4 @@
-//! Narrow, panic-free `extern "C"` ABI exported by `librime_xla.a`.
+//! Narrow, panic-free `extern "C"` ABI exported by `librime_xla.so`.
 //!
 //! Matches `include/rime_xla.h` verbatim. Every symbol routes through the Verus-verified
 //! [`crate::c_api_abi`] boundary, which catches panics before unwinding across FFI, zeroes
@@ -253,7 +253,7 @@ pub unsafe extern "C" fn rime_xla_rewrite_computation(
 ///
 /// # Safety
 /// `buf` must either be empty (`ptr == null` or `cap == 0`) or be the exact untouched
-/// [`RimeXlaBuf`] previously returned by `librime_xla.a` and not yet freed.
+/// [`RimeXlaBuf`] previously returned by `librime_xla.so` and not yet freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rime_xla_free_buf(buf: RimeXlaBuf) {
     // SAFETY: Caller meets the buffer ownership contract documented above.
@@ -446,7 +446,7 @@ mod tests {
         });
         assert_eq!(kresp.launches.len(), 1);
         let launch = &kresp.launches[0];
-        assert!(launch.entry_symbol.starts_with("rime_gemm_s4_"));
+        assert!(launch.entry_symbol.starts_with("rime_gemm_bf16_"));
         assert_eq!(launch.block_dims, [256, 1, 1]);
         assert_eq!(
             launch.arg_bindings,

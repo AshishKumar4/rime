@@ -130,4 +130,85 @@ theorem checked_choice_gap (rows : List (ℕ × ℕ)) {i P L T : ℕ} {ε : ℚ}
     have le := Nat.le_trans hL hop
     exact Rime.Optimality.gap hε (by positivity) (by exact_mod_cast pos) (by exact_mod_cast le) htime
 
+/-- An ordered plan, its external memory term, and a quote in cycles.
+The plan may have any number of launches. -/
+structure Candidate where
+  launches : List Bound
+  dram : Term
+  quoted : ℕ
+
+def Candidate.row (c : Candidate) : ℕ × ℕ :=
+  let floor := planCycles c.launches c.dram
+  (floor, max floor c.quoted)
+
+/-- A checker over serial alternatives needs no assumption about
+which plan minimizes work. Its rows are derived from the launches
+themselves. Each competitor can have a different number of launches
+and a different memory footprint. -/
+theorem checked_plan_gap (plans : List Candidate) {i P L T : ℕ} {ε : ℚ}
+    (accepted : checkedChoice (plans.map Candidate.row) i P L = true)
+    (hε : 0 ≤ 1 + ε) (htime : (T : ℚ) ≤ (1 + ε) * P)
+    (other : Candidate) (member : other ∈ plans) (times : ℕ → ℕ)
+    (runs : ∀ j (hj : j < other.launches.length),
+      ∀ t ∈ other.launches[j].terms, t.demand.Met (times j))
+    (memory : other.dram.demand.Met ((List.range other.launches.length).map times).sum) :
+    P ≤ other.row.2 ∧
+      (T : ℚ) ≤ (1 + ε) * ((P : ℚ) / L) * ((List.range other.launches.length).map times).sum := by
+  have choice := (checked_choice_gap _ accepted hε htime).2 other.row
+    (List.mem_map.mpr ⟨other, member, rfl⟩)
+  exact ⟨choice.1, choice.2 _ (planCycles_le other.launches other.dram times runs memory)⟩
+
+/-- A launch's distinct reads before any local write either came
+from an earlier launch or were already needed at entry. This still
+bounds cold traffic when aliasing between launches is unknown. -/
+theorem external_reads {α : Type*} [DecidableEq α]
+    (required prior incoming : Finset α)
+    (reads : required ⊆ prior ∪ incoming) {written : ℕ}
+    (accounted : prior.card ≤ written) :
+    required.card - written ≤ incoming.card := by
+  have h := (Finset.card_le_card reads).trans (Finset.card_union_le prior incoming)
+  omega
+
+/-- A rewrite pipeline carrying its semantic value alongside its multi-launch
+cost candidate (for example, unfused `[norm, gemm]` vs fused `[split_norm, hooked_gemm]`,
+or direct `[gemm]` vs split-K `[sums, finish]`). -/
+structure Pipeline (α : Type*) where
+  semantics : α
+  candidate : Candidate
+
+/-- **Multi-launch equivalent rewrite pipeline optimality**: if every pipeline in
+`pipelines` realizes the same semantics `target` and `checkedChoice` accepts the
+selected pipeline `i` at price `P` and common lower bound `L`, then the selected
+pipeline preserves `target` and runs within `(1 + ε) · (P / L)` of any competing
+equivalent pipeline's execution time. -/
+theorem checked_rewrite_pipeline_gap {α : Type*} (target : α)
+    (pipelines : List (Pipeline α)) {i P L T : ℕ} {ε : ℚ}
+    (hequiv : ∀ p ∈ pipelines, p.semantics = target)
+    (accepted : checkedChoice (pipelines.map (fun p => p.candidate.row)) i P L = true)
+    (hε : 0 ≤ 1 + ε) (htime : (T : ℚ) ≤ (1 + ε) * P) :
+    (∃ chosen, pipelines[i]? = some chosen ∧ chosen.semantics = target) ∧
+    ∀ other ∈ pipelines, ∀ times : ℕ → ℕ,
+      (∀ j (hj : j < other.candidate.launches.length),
+        ∀ t ∈ other.candidate.launches[j].terms, t.demand.Met (times j)) →
+      other.candidate.dram.demand.Met
+        ((List.range other.candidate.launches.length).map times).sum →
+      P ≤ other.candidate.row.2 ∧
+        (T : ℚ) ≤ (1 + ε) * ((P : ℚ) / L) *
+          ((List.range other.candidate.launches.length).map times).sum := by
+  have hmap : pipelines.map (fun p => p.candidate.row) =
+      (pipelines.map Pipeline.candidate).map Candidate.row := by
+    simp [List.map_map, Function.comp]
+  rw [hmap] at accepted
+  have hchoice := checked_choice_gap _ accepted hε htime
+  constructor
+  · obtain ⟨_, hlookup⟩ := hchoice.1
+    cases hpi : pipelines[i]? with
+    | none =>
+      simp [List.getElem?_map, hpi] at hlookup
+    | some chosen =>
+      exact ⟨chosen, rfl, hequiv chosen (List.mem_of_getElem? hpi)⟩
+  · intro other hmem times runs memory
+    exact checked_plan_gap (pipelines.map Pipeline.candidate) accepted hε htime
+      other.candidate (List.mem_map.mpr ⟨other, hmem, rfl⟩) times runs memory
+
 end Rime.Flight

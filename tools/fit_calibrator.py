@@ -21,13 +21,13 @@ SKUS = (("GH200", "gh200"), ("H100", "h100"), ("B300", "b300"), ("B200", "b200")
         ("A100", "a100-40"), ("RTX PRO 6000", "rtxpro6000"))
 
 
-# The within-group pairwise ranking loss's weight that is shipped (owner, 2026-12-20); the others are fitted beside it
+# The within-group pairwise ranking loss's weight that is shipped; the others are fitted beside it
 # to show what it does.
 SHIPPED = {"gbdt_ranking_weight": 1.0}
 
 # The kernel families the calibration and Rime's planners name, of those the receipts do.
 FAMILIES = {"gemm_tcgen05": "gemm", "gemm_wgmma": "gemm", "attention": "attention", "recurrence": "recurrence",
-            "rows": "rows"}
+            "rows": "rows", "fused": "fused"}
 
 
 def sku_of(kind):
@@ -35,10 +35,11 @@ def sku_of(kind):
 
 
 def analytic(row):
-    """Rime's price of a row: its family's, or what its emitted launches cost."""
-    if isinstance(row.get("family_seconds"), (int, float)) and row["family_seconds"] > 0:
-        return float(row["family_seconds"])
-    emitted = sum(launch["seconds"] for launch in row["launches"] if launch.get("seconds"))
+    """Rime's price of a row: its family's, `priced_seconds` (for XLA-fused rows), or what its emitted launches cost."""
+    for key in ("family_seconds", "priced_seconds"):
+        if isinstance(row.get(key), (int, float)) and row[key] > 0:
+            return float(row[key])
+    emitted = sum(launch["seconds"] for launch in row.get("launches") or () if launch.get("seconds"))
     return emitted if emitted > 0 else None
 
 
@@ -50,8 +51,12 @@ def drifted(row):
 
 def observation(row):
     """A row as Rime's planners quote a candidate: of its launches' work, programs, residency, warps and shared
-    memory, with no live registers and the catalogued clock, which are all a planner knows of a candidate."""
-    sku, base = sku_of(row["device_kind"]), analytic(row)
+    memory (or, for family `fused`, its analytic price and observed time with no native launches)."""
+    sku, family, base = sku_of(row["device_kind"]), FAMILIES[row["family"]], analytic(row)
+    if family == "fused":
+        return {"sku": sku, "family": "fused", "physics_seconds": base,
+                "observed_seconds": row["measured_us"] * 1e-6, "features": None, "base_is_rime": False,
+                "group_id": row.get("group"), "floor": base}
     launches = [{
         "work": rime.Work(**launch["work"]),
         "programs": max(1, launch.get("programs") or 1),
@@ -61,7 +66,7 @@ def observation(row):
         "shared_bytes_cta": int(launch.get("shared_bytes_cta") or 0),
     } for launch in row["launches"]]
     physics, features = rime.facts_extract_residual_features(sku, launches, base, None)
-    return {"sku": sku, "family": FAMILIES[row["family"]], "physics_seconds": base or physics,
+    return {"sku": sku, "family": family, "physics_seconds": base or physics,
             "observed_seconds": row["measured_us"] * 1e-6, "features": features, "base_is_rime": base is not None,
             "group_id": row["group"], "floor": physics}
 
@@ -109,7 +114,12 @@ def main(rows_path, out_path):
     rows = [json.loads(line) for line in open(rows_path)]
     dropped, observations = Counter(), []
     for row in rows:
-        if not row.get("measured_us") or not row.get("launches") or row.get("absolute") is False:
+        is_fused = row.get("family") == "fused"
+        if not row.get("measured_us") or row.get("absolute") is False:
+            dropped["not an absolute time"] += 1
+        elif is_fused and analytic(row) is None:
+            dropped["fused row missing price"] += 1
+        elif not is_fused and not row.get("launches"):
             dropped["not an absolute time of launches"] += 1
         elif drifted(row):
             dropped["rebuilt another config"] += 1

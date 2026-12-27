@@ -5,40 +5,24 @@
 //! `RIMEMLP1`/JSON verdicts), `rime-ffi::registry` (`.rimecubin`/`.rimekb`/`.rimeref` persistent
 //! image cache), and `rime-ptx` (`ptxas`/`nvdisasm` scratch directories) so every store pins its
 //! configured root first, walks managed subdirectories handle-relative without following
-//! symlinks/reparse points, preserves existing file permissions/DACLs on overwrite, and publishes
-//! atomically while compiler crates remain `#![forbid(unsafe_code)]`.
+//! symlinks, preserves existing file permissions on overwrite, and publishes atomically while
+//! compiler crates remain `#![forbid(unsafe_code)]`.
 
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(unix))]
 compile_error!(
-    "rime-fs requires Unix (openat/fstatat/renameat) or Windows (NtCreateFile/NtSetInformationFile) handle-relative filesystem primitives"
+    "rime-fs requires Unix (openat/fstatat/renameat) handle-relative filesystem primitives"
 );
 
-#[cfg(any(windows, test))]
-mod dacl;
 mod fs_abi;
-#[cfg(unix)]
 mod unix;
 
 const _: () = {
-    assert!(fs_abi::sd_revision() == fs_abi::SECURITY_DESCRIPTOR_REVISION);
-    assert!(fs_abi::se_dacl_present() == fs_abi::SE_DACL_PRESENT);
-    assert!(fs_abi::se_dacl_auto_inherit_req() == fs_abi::SE_DACL_AUTO_INHERIT_REQ);
-    assert!(fs_abi::se_dacl_auto_inherited() == fs_abi::SE_DACL_AUTO_INHERITED);
-    assert!(fs_abi::se_dacl_protected() == fs_abi::SE_DACL_PROTECTED);
-    assert!(fs_abi::se_dacl_policy_control_mask() == fs_abi::SE_DACL_POLICY_CONTROL_MASK);
-    assert!(fs_abi::se_self_relative() == fs_abi::SE_SELF_RELATIVE);
-    assert!(fs_abi::ace_flag_inherited_ace() == fs_abi::ACE_FLAG_INHERITED_ACE);
     assert!(fs_abi::max_read_initial_cap() == fs_abi::MAX_READ_INITIAL_CAP);
 };
-#[cfg(windows)]
-mod windows;
 #[cfg(test)]
 mod tests;
 
-#[cfg(unix)]
 pub(crate) use unix as platform;
-#[cfg(windows)]
-pub(crate) use windows as platform;
 
 use std::collections::hash_map::RandomState;
 use std::ffi::OsStr;
@@ -62,21 +46,13 @@ pub enum FsError {
 }
 
 fn has_trailing_separator(path: &Path) -> bool {
-    let raw = path.as_os_str().as_encoded_bytes();
-    #[cfg(windows)]
-    {
-        matches!(raw.last(), Some(b'/' | b'\\'))
-    }
-    #[cfg(not(windows))]
-    {
-        matches!(raw.last(), Some(b'/'))
-    }
+    matches!(path.as_os_str().as_encoded_bytes().last(), Some(b'/'))
 }
 
 /// Lexically normalizes a configured store root path without touching the filesystem or resolving
 /// symlinks: strips redundant trailing separators AND trailing/redundant `.` (`CurDir`) components
-/// so opening the root with `O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT` inspects the root link
-/// itself (e.g. `linked_root/.` -> `linked_root`) rather than traversing through `.`.
+/// so opening the root with `O_NOFOLLOW` inspects the root link itself (e.g. `linked_root/.` ->
+/// `linked_root`) rather than traversing through `.`.
 pub(crate) fn normalize_root_anchor(root: &Path) -> PathBuf {
     if root.as_os_str().is_empty() {
         return PathBuf::from(".");
@@ -179,15 +155,12 @@ impl PrivateTempDir {
         let pid = std::process::id();
         for attempt in 0..64u64 {
             let candidate = scratch_root.join(format!("{prefix}-{}", unique_token(pid, attempt)));
-            #[cfg(unix)]
             let builder = {
                 use std::os::unix::fs::DirBuilderExt;
                 let mut b = std::fs::DirBuilder::new();
                 b.mode(0o700);
                 b
             };
-            #[cfg(not(unix))]
-            let builder = std::fs::DirBuilder::new();
             match builder.create(&candidate) {
                 Ok(()) => return Ok(Self { path: candidate }),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,

@@ -4497,17 +4497,26 @@ def work.PricedTarget.new
       then
         match val1.device with
         | none =>
+          let fused_scale ← catalog.TargetSpec.fused_scale spec
           ok (core.result.Result.Ok
-            { spec, multiprocessor := val, device := val1, core := val })
+            {
+              spec,
+              multiprocessor := val,
+              device := val1,
+              core := val,
+              fused_scale
+            })
         | some whole =>
           match spec.multiprocessors with
           | none =>
+            let fused_scale ← catalog.TargetSpec.fused_scale spec
             ok (core.result.Result.Ok
               {
                 spec,
                 multiprocessor := val,
                 device := val1,
-                core := { val with device := val1.device }
+                core := { val with device := val1.device },
+                fused_scale
               })
           | some m =>
             let o ← work.ratio.Rate.shared whole m
@@ -4516,16 +4525,25 @@ def work.PricedTarget.new
               ok (core.result.Result.Err (FactsError.UnrepresentableRate (toStr
                 "core memory")))
             | some _ =>
+              let fused_scale ← catalog.TargetSpec.fused_scale spec
               ok (core.result.Result.Ok
                 {
                   spec,
                   multiprocessor := val,
                   device := val1,
-                  core := { val with device := o }
+                  core := { val with device := o },
+                  fused_scale
                 })
       else
+        let fused_scale ← catalog.TargetSpec.fused_scale spec
         ok (core.result.Result.Ok
-          { spec, multiprocessor := val, device := val1, core := val })
+          {
+            spec,
+            multiprocessor := val,
+            device := val1,
+            core := val,
+            fused_scale
+          })
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
         work.PricedTarget (core.convert.FromSame FactsError) residual

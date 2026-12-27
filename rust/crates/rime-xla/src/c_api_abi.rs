@@ -1,6 +1,6 @@
-//! Verus-verified `unsafe` C ABI ownership, aliasing, and slice-validation kernel for `librime_xla.a`.
+//! Verus-verified `unsafe` C ABI ownership, aliasing, and slice-validation kernel for `librime_xla.so`.
 //!
-//! This file is compiled directly into production `librime_xla.a` (under plain `cargo`, where
+//! This file is compiled directly into production `librime_xla.so` (under plain `cargo`, where
 //! `cfg(verus_keep_ghost)` is false and every specification/proof attribute strips cleanly to
 //! zero runtime overhead) AND included verbatim by `rust/verus/rime_xla_c_api.rs` for unbounded
 //! SMT verification via Verus (`tools/verus.sh`). Every executable function compiles identical

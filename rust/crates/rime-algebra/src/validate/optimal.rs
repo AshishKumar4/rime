@@ -98,9 +98,9 @@ pub struct OptimalRejected {
 }
 
 /// A node's fixing in a leaf's region.
-const FREE: u8 = 0;
-const UNTAKEN: u8 = 1;
-const TAKEN: u8 = 2;
+pub(super) const FREE: u8 = 0;
+pub(super) const UNTAKEN: u8 = 1;
+pub(super) const TAKEN: u8 = 2;
 
 /// Whether every level's pieces, peak and added sum index the problem's values.
 fn objective_laid(p: &ChoiceProblem, obj: &Objective) -> bool {
@@ -122,23 +122,37 @@ fn objective_laid(p: &ChoiceProblem, obj: &Objective) -> bool {
     ok
 }
 
-/// Whether each certificate cycle's node reads the class of the next (the last the first's).
-fn cycles_ok(p: &ChoiceProblem, cert: &BranchCert) -> bool {
+/// Allocates a fresh fixing table with every node in `0..nodes` set to `FREE`.
+pub(super) fn free_fixings(nodes: usize) -> Vec<u8> {
+    let mut fix = Vec::new();
+    let mut m = 0;
+    while m < nodes {
+        fix.push(FREE);
+        m += 1;
+    }
+    fix
+}
+
+/// Whether each cycle span in `(cycle_indptr, cycle_nodes)` is non-empty and every node reads the
+/// class of the next (wrapping around to the first).
+pub(super) fn cycles_valid(
+    p: &ChoiceProblem,
+    cycle_indptr: &[usize],
+    cycle_nodes: &[usize],
+) -> bool {
     let nodes = p.node_owner.len();
-    if !(spans_ok(&cert.cycle_indptr, cert.cycle_nodes.len())
-        && all_below(&cert.cycle_nodes, nodes))
-    {
+    if !(spans_ok(cycle_indptr, cycle_nodes.len()) && all_below(cycle_nodes, nodes)) {
         return false;
     }
     let mut ok = true;
     let mut i = 0;
-    while ok && i + 1 < cert.cycle_indptr.len() {
-        let start = cert.cycle_indptr[i];
-        let end = cert.cycle_indptr[i + 1];
+    while ok && i + 1 < cycle_indptr.len() {
+        let start = cycle_indptr[i];
+        let end = cycle_indptr[i + 1];
         let mut j = start;
         while ok && j < end {
             let next = if j + 1 < end { j + 1 } else { start };
-            ok = reads(p, cert.cycle_nodes[j], p.node_owner[cert.cycle_nodes[next]]);
+            ok = reads(p, cycle_nodes[j], p.node_owner[cycle_nodes[next]]);
             j += 1;
         }
         ok = ok && start < end;
@@ -147,8 +161,13 @@ fn cycles_ok(p: &ChoiceProblem, cert: &BranchCert) -> bool {
     ok
 }
 
+/// Whether each certificate cycle's node reads the class of the next (the last the first's).
+fn cycles_ok(p: &ChoiceProblem, cert: &BranchCert) -> bool {
+    cycles_valid(p, &cert.cycle_indptr, &cert.cycle_nodes)
+}
+
 /// Whether node `n` reads class `d`.
-fn reads(p: &ChoiceProblem, n: usize, d: usize) -> bool {
+pub(super) fn reads(p: &ChoiceProblem, n: usize, d: usize) -> bool {
     let mut j = p.child_indptr[n];
     while j < p.child_indptr[n + 1] && p.child_classes[j] != d {
         j += 1;
@@ -157,7 +176,7 @@ fn reads(p: &ChoiceProblem, n: usize, d: usize) -> bool {
 }
 
 /// Whether every node of class `k` is fixed untaken.
-fn class_shut(p: &ChoiceProblem, fix: &[u8], k: usize) -> bool {
+pub(super) fn class_shut(p: &ChoiceProblem, fix: &[u8], k: usize) -> bool {
     let mut n = 0;
     while n < fix.len() && (p.node_owner[n] != k || fix[n] == UNTAKEN) {
         n += 1;
@@ -166,12 +185,12 @@ fn class_shut(p: &ChoiceProblem, fix: &[u8], k: usize) -> bool {
 }
 
 /// Whether span `q` of `indptr` exists (`indptr[q]..indptr[q + 1]`).
-fn has_span(indptr: &[usize], q: usize) -> bool {
+pub(super) fn has_span(indptr: &[usize], q: usize) -> bool {
     q < indptr.len() && q + 1 < indptr.len()
 }
 
 /// Whether every node of `nodes` is fixed taken.
-fn all_taken(fix: &[u8], nodes: &[usize]) -> bool {
+pub(super) fn all_taken(fix: &[u8], nodes: &[usize]) -> bool {
     let mut j = 0;
     while j < nodes.len() && fix[nodes[j]] == TAKEN {
         j += 1;
@@ -765,12 +784,7 @@ fn walk_level(
 ) -> Option<(usize, OptimalFault)> {
     let tree = &cert.levels[l];
     let nodes = p.node_owner.len();
-    let mut fix = Vec::new();
-    let mut m = 0;
-    while m < nodes {
-        fix.push(FREE);
-        m += 1;
-    }
+    let mut fix = free_fixings(nodes);
     // The split nodes above the current subtree (the first `depth`), and whether each is in its
     // taken branch.
     let mut stack: Vec<usize> = Vec::new();
@@ -829,7 +843,7 @@ fn walk_level(
 
 /// After a closed leaf, backs up to the nearest split still in its untaken branch and takes it;
 /// whether there was one (else the tree is closed).
-fn backup(fix: &mut [u8], stack: &[usize], second: &mut [bool], depth: &mut usize) -> bool {
+pub(super) fn backup(fix: &mut [u8], stack: &[usize], second: &mut [bool], depth: &mut usize) -> bool {
     let mut resumed = false;
     while !resumed && *depth > 0 {
         let d = *depth - 1;

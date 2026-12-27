@@ -82,6 +82,11 @@ pub struct PlanResult {
     /// them (`GemmLaunchPlan::splits`): a kernel gradient's of several adds them in FP32 alone, so its caller asks
     /// for FP32 sums and rounds them once after. `None` where no GEMM is planned.
     pub splits: Option<u32>,
+    /// The admitted product tile, or its sums' tile for a split pair.
+    pub gemm_launch: Option<rime_ptx::codegen::gemm::GemmLaunchPlan>,
+    /// The admitted GEMM plan and whether it launches as a split-K sums+finish pair,
+    /// retained directly at planning time so `gemm_seconds` never re-decodes `backend_config`.
+    pub(crate) gemm_price: Option<Box<(crate::stage4_gemm::Stage4GemmPlan, bool)>>,
 }
 
 impl PlanResult {
@@ -90,6 +95,8 @@ impl PlanResult {
             outcome: PlanOutcome::Declined(reason),
             output_dims: None,
             splits: None,
+            gemm_launch: None,
+            gemm_price: None,
         }
     }
 }

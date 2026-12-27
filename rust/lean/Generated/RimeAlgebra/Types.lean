@@ -663,4 +663,59 @@ structure validate.replay.Replay where
   concls : alloc.vec.Vec validate.replay.Concl
   concl_args : alloc.vec.Vec Std.Usize
 
+/-- [rime_algebra::validate::search::SearchRow]
+    Source: 'crates/rime-algebra/src/validate/search.rs'
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive validate.search.SearchRow where
+| AtMostOne : Std.Usize → validate.search.SearchRow
+| Root : Std.Usize → validate.search.SearchRow
+| Closure : Std.Usize → Std.Usize → validate.search.SearchRow
+| Cut : Std.Usize → validate.search.SearchRow
+| Cycle : Std.Usize → validate.search.SearchRow
+
+/-- [rime_algebra::validate::search::SearchNode]
+    Source: 'crates/rime-algebra/src/validate/search.rs'
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive validate.search.SearchNode where
+| Split : Std.Usize → validate.search.SearchNode
+| Infeasible : validate.search.SearchRow → validate.search.SearchNode
+| Complete : validate.search.SearchNode
+| Pruned : validate.search.SearchNode
+
+/-- [rime_algebra::validate::search::SearchTree]
+    Source: 'crates/rime-algebra/src/validate/search.rs'
+    Visibility: public -/
+structure validate.search.SearchTree where
+  nodes : alloc.vec.Vec validate.search.SearchNode
+  cycle_indptr : alloc.vec.Vec Std.Usize
+  cycle_nodes : alloc.vec.Vec Std.Usize
+
+/-- [rime_algebra::validate::search::SearchLeaf]
+    Source: 'crates/rime-algebra/src/validate/search.rs'
+    Visibility: public -/
+structure validate.search.SearchLeaf where
+  chosen_nodes : alloc.vec.Vec Std.Usize
+  complete : Bool
+
+/-- [rime_algebra::validate::search::SearchFault]
+    Source: 'crates/rime-algebra/src/validate/search.rs'
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive validate.search.SearchFault where
+| Layout : validate.search.SearchFault
+| Cycle : validate.search.SearchFault
+| Tree : validate.search.SearchFault
+| Row : validate.search.SearchFault
+| Incomplete : validate.search.SearchFault
+| PrunedDisallowed : validate.search.SearchFault
+
+/-- [rime_algebra::validate::search::SearchRejected]
+    Source: 'crates/rime-algebra/src/validate/search.rs'
+    Visibility: public -/
+structure validate.search.SearchRejected where
+  «at» : Std.Usize
+  fault : validate.search.SearchFault
+
 end rime_algebra

@@ -1,4 +1,4 @@
-//! Bounded canonical little-endian binary wire codec for `librime_xla.a`.
+//! Bounded canonical little-endian binary wire codec for `librime_xla.so`.
 //!
 //! Every length and count is validated against the remaining encoded byte count before any
 //! allocation occurs; kernel-specific rank and parameter limits stay local to each family ABI.

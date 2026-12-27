@@ -11,6 +11,7 @@ import Rime.Algebra.Phase
 import Rime.Algebra.Replay
 import Rime.Algebra.Choice
 import Rime.Algebra.OptimalCheck
+import Rime.Algebra.Search
 import Rime.Canon.Main
 import Rime.Canon.Hex
 import Rime.Canon.Schema
@@ -486,6 +487,13 @@ def guarantees : List Guarantee := [
       choice no dearer at the earlier levels, each leaf breaking a row every such choice \
       satisfies or bounding the level below by a Lagrangian relaxation recomputed exactly"
     trusts := [`core.f64.F64.to_bits, `core.f64.F64.INFINITY, `core.f64.F64.NEG_INFINITY] },
+  -- The solver boundary's search-cover certificates: an accepted tree covers every rooted feasible choice.
+  { entry := `rime_algebra.validate.search.check_search_cover,
+    proof := `Rime.Algebra.check_search_cover_sound
+    domain := "every extraction problem, preorder split tree and allow_pruned flag: accepted only \
+      where every rooted feasible acyclic choice matches some returned leaf (taking every node in \
+      leaf.chosen_nodes, and taking exact equality whenever leaf.complete = true, with every leaf \
+      complete whenever allow_pruned = false)" },
   -- Rates and divisors: each constructor makes a valid one; each division is by one.
   { entry := `rime_facts.work.ratio.Rate.UNLIMITED, proof := `Rime.Facts.rate_unlimited_spec
     domain := "the unlimited rate, +∞, is a rate"
@@ -557,8 +565,8 @@ def guarantees : List Guarantee := [
     domain := "every target; Ok of one whose every rate is a rate, or InvalidRate or \
       UnrepresentableRate"
     trusts := readsNonZeroU64 ++ widensNonZeroU32 ++ targetTypes ++ inhabitedArchitecture ++
-      readsNonZeroU32 ++ reads ["architecture", "bf16_peak", "fp8_peak", "is_tpu", "l2_rate",
-      "loaded_clock_hz", "memory_rate", "tensor_rate"] ++ [`F64.Insts.CoreConvertFromU32.from,
+      readsNonZeroU32 ++ reads ["architecture", "bf16_peak", "fp8_peak", "fused_scale", "is_tpu",
+      "l2_rate", "loaded_clock_hz", "memory_rate", "tensor_rate"] ++ [`F64.Insts.CoreConvertFromU32.from,
       `core.f64.F64.INFINITY, `core.option.Option.or] },
   { entry := `rime_facts.work.PricedTarget.rates, proof := `Rime.Facts.priced_rates_spec
     domain := "every prepared target (PricedOk) and device: bool"

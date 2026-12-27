@@ -43,7 +43,7 @@ pub use norm::{
 };
 pub use plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec,
-    GateActivation, GateForm, GatherRowKind, GatherRowSpec, MAX_ABI_STREAM_DIVISOR,
+    DEFAULT_SCAN_THREADS, GateActivation, GateForm, GatherRowKind, GatherRowSpec, MAX_ABI_STREAM_DIVISOR,
     MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec, PrefixScanOp,
     ROW_CHAIN_MAX_ABI_PARAMS, ROW_CONTROL_REGISTERS, ROW_UNGATED_TWO_WARP_MAX_COLS, ResidualMode,
     RouterSpec, RowCacheTier, RowChainReduce, RowChainSpec, RowLaunchPlan,
@@ -81,8 +81,8 @@ pub use row_map::{
     RowMapOut, RowMapSpec, emit_row_map_ptx_with_facts, plan_row_map_with_facts,
 };
 pub use scan::{
-    emit_chunked_prefix_scan_ptx, emit_chunked_prefix_scan_ptx_with_facts, emit_top_k_mask_ptx,
-    emit_top_k_mask_ptx_with_facts, plan_chunked_prefix_scan_with_facts,
+    SCAN_ITEMS_PER_THREAD, emit_chunked_prefix_scan_ptx, emit_chunked_prefix_scan_ptx_with_facts,
+    emit_top_k_mask_ptx, emit_top_k_mask_ptx_with_facts, plan_chunked_prefix_scan_with_facts,
     plan_top_k_mask_with_facts,
 };
 
@@ -3946,7 +3946,7 @@ mod tests {
         for &(accurate, inverse_rounded) in &[(true, false), (false, false), (true, true)] {
             let s = RowNormSpec { accurate, inverse_rounded, ..full_spec };
             let bwd_inv = emit_row_norm_bwd_ptx_with_operands(s, inv_ops, facts).unwrap();
-            assert!(bwd_inv.symbol.contains("_sinv"));
+            assert!(bwd_inv.symbol.starts_with("rime_rows_rmsnorm_bwd_bf16_"));
             let res_bwd_inv = run_ptx_grid(
                 &bwd_inv.ptx_text,
                 [rows as u32, 1],
@@ -4925,7 +4925,7 @@ mod tests {
             assert_eq!(got_cnt, exp_cnt, "{mlabel} multi-token atomic counts mismatch");
         }
 
-        // Row 20611 (KAM-3): negative-tail `sqrtsoftplus` logits `[0, -15, -14.75, -16]` with
+        // Row 20611: negative-tail `sqrtsoftplus` logits `[0, -15, -14.75, -16]` with
         // `top_k=2` MUST preserve ordering without `1 + exp(x)` cancellation and select `[0, 2]`
         // (never tying 1 and 2 to pick `[0, 1]`) in both default and `accurate` modes.
         for accurate in [false, true] {

@@ -130,6 +130,7 @@ struct AttentionShape {
     value_dim: u32,
     /// Query heads of a batch row.
     heads: u32,
+    key_id_heads: Option<u32>,
     /// The bias, with the batch rows, heads and queries its operands have.
     bias: Option<Bias>,
     /// The gate, the query prologue and the pullback of rotations, with what their operands give them.
@@ -225,6 +226,7 @@ fn parse_attention_surface(
         layout,
         heads,
         spans: spans.then_some(KeySpans { runs, ids, bits }),
+        key_id_heads: None,
         sinks,
         carried,
         cache: None,
@@ -240,6 +242,7 @@ fn parse_attention_surface(
         rounds: attrs.take_opt_f64("rounds")?.map(Rounds::of),
         delta: false,
         delta_products: false,
+        output_only: false,
         gate,
         query_prologue,
         rope_pullback,
@@ -327,6 +330,18 @@ fn parse_attention_edges(
     Ok(Ok((gate, None, rope.filter(|_| query_rope || key_rope).map(|rope| RopePullback { rope, query: query_rope, key: key_rope }))))
 }
 
+/// The spans' fourth operand can state the ID of each key for each
+/// query head. A length-one head axis broadcasts like a shared row.
+fn key_id_heads(spans: Option<KeySpans>, operands: &[TensorDesc], end: usize, heads: u32) -> Result<Option<u32>, String> {
+    let Some(spans) = spans.filter(|s| s.ids) else { return Ok(None) };
+    match operands.get(end - 1 - usize::from(spans.bits)).map(|t| t.dims.as_slice()) {
+        Some([_, _]) => Ok(None),
+        Some([_, 1, _]) => Ok(Some(1)),
+        Some([_, h, _]) if *h == u64::from(heads) => Ok(Some(heads)),
+        _ => Err(format!("key IDs need [B,K] or [B,1 or {heads},K] for {heads} query heads")),
+    }
+}
+
 /// The shape of a `rime.attention` call from its operands, laid out as `surface` states, with the bias of form `bias`.
 fn attention_shape(
     operands: &[TensorDesc],
@@ -393,7 +408,8 @@ fn attention_shape(
     };
     let query_prologue = surface.query_prologue.map(|prologue| QueryPrologue { rope: prologue.rope.map(shaped), ..prologue });
     let rope_pullback = surface.rope_pullback.map(|back| RopePullback { rope: shaped(back.rope), ..back });
-    Ok(AttentionShape { bh_q, bh_kv, seq_q: q[1], seq_kv: k[1], head_dim, value_dim, heads, bias, gate, query_prologue, rope_pullback })
+    let key_id_heads = key_id_heads(surface.spans, operands, bias_at, heads)?;
+    Ok(AttentionShape { bh_q, bh_kv, seq_q: q[1], seq_kv: k[1], head_dim, value_dim, heads, key_id_heads, bias, gate, query_prologue, rope_pullback })
 }
 
 /// Where a `rime.attention` call of `surface` in `direction` with a bias of `terms` operands of terms (and a `band`'s
@@ -413,7 +429,7 @@ fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (te
         count += 3 + usize::from(!(surface.delta && surface.delta_products)) + usize::from(!caller_two_passes(surface));
         count += 2 * usize::from(surface.deterministic && surface.delta);
     }
-    // A cache's lengths, before the spans, and its table or sources after them.
+    // A cache's lengths, table or sources and scales follow the spans.
     if let Some(cache) = surface.cache {
         count += 1 + usize::from(cache.pages.is_some() || cache.sources) + 2 * usize::from(cache.codes.is_some());
     }
@@ -616,7 +632,8 @@ fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface, extend
     match surface.spans {
         None => out.push(0),
         Some(spans) => {
-            out.push(1 | (u8::from(spans.ids) << 1) | (u8::from(spans.bits) << 2));
+            let axis = match surface.key_id_heads { None => 0, Some(1) => 1, Some(_) => 2 };
+            out.push(1 | (u8::from(spans.ids) << 1) | (u8::from(spans.bits) << 2) | (axis << 3));
             out.extend_from_slice(&spans.runs.to_le_bytes());
         }
     }
@@ -629,7 +646,7 @@ fn encode_attention_surface(out: &mut Vec<u8>, surface: AttentionSurface, extend
         (Some(Sinks::Head), Some(Carried { values })) => 5 + u8::from(values),
         (Some(Sinks::Query), Some(Carried { values })) => 7 + u8::from(values),
     };
-    out.push(start | (u8::from(extended) << 7));
+    out.push(start | (u8::from(surface.output_only) << 6) | (u8::from(extended) << 7));
     out.push(
         u8::from(surface.values_in_key)
             | (u8::from(surface.accurate) << 1)
@@ -837,14 +854,23 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurfac
         v => return Err(wire("layout", v)),
     };
     let heads = cur.read_u32()?;
-    let spans = match cur.read_u8()? {
-        0 => None,
-        v if v & 1 == 1 && v >> 3 == 0 => Some(KeySpans { runs: cur.read_u32()?, ids: v & 2 != 0, bits: v & 4 != 0 }),
+    let (spans, key_id_heads) = match cur.read_u8()? {
+        0 => (None, None),
+        v if v & 1 == 1 => {
+            let ids = v & 2 != 0;
+            let axis = match v >> 3 {
+                0 => None,
+                1 if ids => Some(1),
+                2 if ids => Some(heads),
+                _ => return Err(wire("key ID axis", v)),
+            };
+            (Some(KeySpans { runs: cur.read_u32()?, ids, bits: v & 4 != 0 }), axis)
+        }
         v => return Err(wire("spans", v)),
     };
     let start = cur.read_u8()?;
     let extended = start & 0x80 != 0;
-    let (sinks, carried) = match start & 0x7f {
+    let (sinks, carried) = match start & 0x3f {
         0 => (None, None),
         1 => (Some(Sinks::Head), None),
         2 => (Some(Sinks::Query), None),
@@ -892,6 +918,7 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurfac
         layout,
         heads,
         spans,
+        key_id_heads,
         sinks,
         carried,
         cache: None,
@@ -907,6 +934,7 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurfac
         rounds,
         delta: false,
         delta_products: false,
+        output_only: start & 0x40 != 0,
         gate: None,
         query_prologue: None,
         rope_pullback: None,
@@ -995,6 +1023,12 @@ pub enum Stage4FamilyPlan {
     },
 }
 
+enum Stage4FamilySpec {
+    Reduction(ReductionSpec),
+    Attention(Box<AttentionCodegenSpec>),
+    Recurrence(RecurrenceCodegenSpec),
+}
+
 impl Stage4FamilyPlan {
     pub const fn composite_name(&self) -> &'static str {
         match self {
@@ -1059,7 +1093,107 @@ impl Stage4FamilyPlan {
             } => "rime_s4_attn_dq",
             Self::Recurrence { .. } => "rime_s4_rec",
         };
-        format!("{prefix}_{}", &hex[..16])
+        format!("{prefix}_{}", &hex[..12])
+    }
+
+    fn spec(&self, encoded_plan: &[u8]) -> Stage4FamilySpec {
+        match *self {
+            Self::Reduction {
+                target_sm,
+                kind,
+                io_dtype,
+                epilogue,
+                has_weight,
+                has_bias,
+                has_residual,
+                accurate,
+                uses_pdl,
+                threads_per_block,
+                row_width_hint,
+                ..
+            } => Stage4FamilySpec::Reduction(ReductionSpec {
+                target_sm,
+                kind,
+                io_dtype,
+                epilogue,
+                has_weight,
+                has_bias,
+                has_residual,
+                accurate,
+                uses_pdl,
+                threads_per_block,
+                row_width_hint,
+            }),
+            Self::Attention {
+                target_sm,
+                direction,
+                dtype,
+                block_q,
+                block_kv,
+                head_dim,
+                value_dim,
+                surface,
+                stages,
+                cluster_ctas,
+                allow_nonportable_cluster,
+                uses_cta_group_2,
+                uses_pdl,
+                mask,
+                softcap,
+                gqa_ratio,
+                swizzle,
+                kv_splits,
+                packed_heads,
+                ..
+            } => Stage4FamilySpec::Attention(Box::new(AttentionCodegenSpec {
+                symbol: self.canonical_symbol(encoded_plan),
+                target_sm,
+                direction,
+                dtype,
+                block_q,
+                block_kv,
+                head_dim,
+                value_dim,
+                stages,
+                cluster_ctas,
+                allow_nonportable_cluster,
+                uses_cta_group_2,
+                uses_pdl,
+                mask,
+                softcap,
+                gqa_ratio,
+                swizzle,
+                surface,
+                kv_splits,
+                packed_heads,
+            })),
+            Self::Recurrence {
+                target_sm,
+                stage,
+                decay,
+                delta_rule,
+                dtype,
+                chunk_size,
+                key_dim,
+                value_block,
+                stages,
+                uses_pdl,
+                swizzle,
+            } => Stage4FamilySpec::Recurrence(RecurrenceCodegenSpec {
+                symbol: self.canonical_symbol(encoded_plan),
+                target_sm,
+                stage,
+                decay,
+                delta_rule,
+                dtype,
+                chunk_size,
+                key_dim,
+                value_block,
+                stages,
+                uses_pdl,
+                swizzle,
+            }),
+        }
     }
 
     fn plan_abi(
@@ -1069,27 +1203,18 @@ impl Stage4FamilyPlan {
     ) -> Result<(FormalKernelAbi, (u32, u32)), EmitError<String>> {
         let facts = device_facts(self.target_sm(), device.smem_per_block_optin, device.sm_count)
             .map_err(EmitError::Plan)?;
-        match *self {
-            Self::Reduction { .. } => {
-                let spec = self.reduction_spec().ok_or_else(|| {
-                    EmitError::Internal("Stage4FamilyPlan::Reduction spec missing".into())
-                })?;
-                let planned = plan_reduction_kernel_with_facts(spec, facts)
+        match self.spec(encoded_plan) {
+            Stage4FamilySpec::Reduction(s) => {
+                let planned = plan_reduction_kernel_with_facts(s, facts)
                     .map_err(|reason| EmitError::Plan(format!("{reason:?}")))?;
                 Ok((planned.formal_abi, planned.isa_plan.ptx_version))
             }
-            Self::Attention { .. } => {
-                let spec = self.attention_spec(encoded_plan).ok_or_else(|| {
-                    EmitError::Internal("Stage4FamilyPlan::Attention spec missing".into())
-                })?;
-                let planned = plan_attention_with_facts(&spec, facts).map_err(emit_reason)?;
+            Stage4FamilySpec::Attention(s) => {
+                let planned = plan_attention_with_facts(&s, facts).map_err(emit_reason)?;
                 Ok((planned.formal_abi, planned.isa_plan.ptx_version))
             }
-            Self::Recurrence { .. } => {
-                let spec = self.recurrence_spec(encoded_plan).ok_or_else(|| {
-                    EmitError::Internal("Stage4FamilyPlan::Recurrence spec missing".into())
-                })?;
-                let planned = plan_recurrence_with_facts(&spec, facts).map_err(emit_reason)?;
+            Stage4FamilySpec::Recurrence(s) => {
+                let planned = plan_recurrence_with_facts(&s, facts).map_err(emit_reason)?;
                 Ok((planned.formal_abi, planned.isa_plan.ptx_version))
             }
         }
@@ -1102,78 +1227,24 @@ impl Stage4FamilyPlan {
     ) -> Result<GeneratedKernel, EmitError<String>> {
         let facts = device_facts(self.target_sm(), device.smem_per_block_optin, device.sm_count)
             .map_err(EmitError::Plan)?;
-        match *self {
-            Self::Reduction { .. } => {
-                let spec = self.reduction_spec().ok_or_else(|| {
-                    EmitError::Internal("Stage4FamilyPlan::Reduction spec missing".into())
-                })?;
-                emit_reduction_kernel_with_facts(spec, facts)
-                    .map_err(emit_reason)
+        match self.spec(encoded_plan) {
+            Stage4FamilySpec::Reduction(s) => {
+                emit_reduction_kernel_with_facts(s, facts).map_err(emit_reason)
             }
-            Self::Attention { .. } => {
-                let spec = self.attention_spec(encoded_plan).ok_or_else(|| {
-                    EmitError::Internal("Stage4FamilyPlan::Attention spec missing".into())
-                })?;
-                emit_attention_ptx_with_facts(&spec, facts).map_err(emit_reason)
+            Stage4FamilySpec::Attention(s) => {
+                emit_attention_ptx_with_facts(&s, facts).map_err(emit_reason)
             }
-            Self::Recurrence { .. } => {
-                let spec = self.recurrence_spec(encoded_plan).ok_or_else(|| {
-                    EmitError::Internal("Stage4FamilyPlan::Recurrence spec missing".into())
-                })?;
-                emit_recurrence_ptx_with_facts(&spec, facts)
-                    .map_err(emit_reason)
+            Stage4FamilySpec::Recurrence(s) => {
+                emit_recurrence_ptx_with_facts(&s, facts).map_err(emit_reason)
             }
         }
     }
 
     fn attention_spec(&self, encoded_plan: &[u8]) -> Option<AttentionCodegenSpec> {
-        let Self::Attention {
-            target_sm,
-            direction,
-            dtype,
-            block_q,
-            block_kv,
-            head_dim,
-            value_dim,
-            surface,
-            stages,
-            cluster_ctas,
-            allow_nonportable_cluster,
-            uses_cta_group_2,
-            uses_pdl,
-            mask,
-            softcap,
-            gqa_ratio,
-            swizzle,
-            kv_splits,
-            packed_heads,
-            ..
-        } = *self
-        else {
-            return None;
-        };
-        Some(AttentionCodegenSpec {
-            symbol: self.canonical_symbol(encoded_plan),
-            target_sm,
-            direction,
-            dtype,
-            block_q,
-            block_kv,
-            head_dim,
-            value_dim,
-            stages,
-            cluster_ctas,
-            allow_nonportable_cluster,
-            uses_cta_group_2,
-            uses_pdl,
-            mask,
-            softcap,
-            gqa_ratio,
-            swizzle,
-            surface,
-            kv_splits,
-            packed_heads,
-        })
+        match self.spec(encoded_plan) {
+            Stage4FamilySpec::Attention(spec) => Some(*spec),
+            _ => None,
+        }
     }
 
     /// Whether the plan is a backward of two passes (`two_passes`), whose kernels `attention_passes` makes.
@@ -1298,72 +1369,6 @@ impl Stage4FamilyPlan {
             .map(|(spec, results)| (spec, results.into_iter().filter(|result| *result != gathered.result).collect()))
             .collect();
         Ok((passes, Some(gathered)))
-    }
-
-    fn reduction_spec(&self) -> Option<ReductionSpec> {
-        let Self::Reduction {
-            target_sm,
-            kind,
-            io_dtype,
-            epilogue,
-            has_weight,
-            has_bias,
-            has_residual,
-            accurate,
-            uses_pdl,
-            threads_per_block,
-            row_width_hint,
-            ..
-        } = *self
-        else {
-            return None;
-        };
-        Some(ReductionSpec {
-            target_sm,
-            kind,
-            io_dtype,
-            epilogue,
-            has_weight,
-            has_bias,
-            has_residual,
-            accurate,
-            uses_pdl,
-            threads_per_block,
-            row_width_hint,
-        })
-    }
-
-    fn recurrence_spec(&self, encoded_plan: &[u8]) -> Option<RecurrenceCodegenSpec> {
-        let Self::Recurrence {
-            target_sm,
-            stage,
-            decay,
-            delta_rule,
-            dtype,
-            chunk_size,
-            key_dim,
-            value_block,
-            stages,
-            uses_pdl,
-            swizzle,
-        } = *self
-        else {
-            return None;
-        };
-        Some(RecurrenceCodegenSpec {
-            symbol: self.canonical_symbol(encoded_plan),
-            target_sm,
-            stage,
-            decay,
-            delta_rule,
-            dtype,
-            chunk_size,
-            key_dim,
-            value_block,
-            stages,
-            uses_pdl,
-            swizzle,
-        })
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -1798,6 +1803,7 @@ fn build_family_plan(
                 Err(reason) => return Ok(Err(reason)),
             };
             let req_value_dim = attrs.take_u32("value_dim", 0)?;
+            let output_only = attrs.take_bool("output_only", false)?;
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
@@ -1813,19 +1819,19 @@ fn build_family_plan(
                 (Some(false), true) => return Ok(Err("a dropout's D takes its draws, which only the walk's products see: delta_form products".into())),
                 (Some(products), _) => products,
             };
-            let surface = AttentionSurface { delta, delta_products, dq_only: surface.dq_only || delta, ..surface };
+            let surface = AttentionSurface { delta, delta_products, output_only, dq_only: surface.dq_only || delta, ..surface };
             let shape = match attention_shape(&req.operands, &surface, bias_form, direction, req_value_dim) {
                 Ok(shape) => shape,
                 Err(reason) => return Ok(Err(reason)),
             };
-            let AttentionShape { bh_q, bh_kv, seq_q, seq_kv, head_dim: q_head_dim, value_dim, heads, bias, gate, query_prologue, rope_pullback } = shape;
+            let AttentionShape { bh_q, bh_kv, seq_q, seq_kv, head_dim: q_head_dim, value_dim, heads, key_id_heads, bias, gate, query_prologue, rope_pullback } = shape;
             // A backward's output gradient in fp32 beside 16-bit operands (`AttentionSurface::split_grads`): its operand
             // after the queries, keys, values and gate (`operand_layout`).
             let grads_at = 2 + usize::from(!surface.values_in_key) + usize::from(gate.is_some());
             let split_grads = direction == AttentionDirection::BackwardDkvDq
                 && passes_take(dtype)
                 && req.operands.get(grads_at).is_some_and(|t| t.dtype == Dtype::F32);
-            let surface = AttentionSurface { heads, bias, gate, query_prologue, rope_pullback, split_grads, ..surface };
+            let surface = AttentionSurface { heads, key_id_heads, bias, gate, query_prologue, rope_pullback, split_grads, ..surface };
             // A fill walks every key, whatever the static mask hides.
             let walk_mask = if surface.fill { AttentionMask::Full } else { mask };
             let fill_bits = fill.map(f32::to_bits);
@@ -2969,9 +2975,14 @@ fn decode_forward_call(
         }),
         ..prologue
     });
+    let key_id_heads = match key_id_heads(surface.spans, &req.operands, after_values + spans_count, heads) {
+        Ok(axis) => axis,
+        Err(reason) => return Ok(Err(reason)),
+    };
     let surface = AttentionSurface {
         layout: AttentionLayout::Bshd,
         heads,
+        key_id_heads,
         cache: Some(cache),
         gate,
         query_prologue,
@@ -4925,6 +4936,7 @@ mod tests {
                     ("key_rope".into(), AttrValue::Bool(true)),
                     ("layout".into(), AttrValue::Str("bshd".into())),
                     ("mask".into(), AttrValue::Str("full".into())),
+                    ("output_only".into(), AttrValue::Bool(true)),
                     ("query_rope".into(), AttrValue::Bool(true)),
                     ("rope".into(), AttrValue::Str("half".into())),
                     ("rope_span".into(), AttrValue::Str("leading".into())),
@@ -5041,6 +5053,40 @@ mod tests {
             })
             .expect("d256 det compile");
             assert_eq!(det_compiled.launches.len(), 2, "deterministic RoPE backward emits dQ + dKV launches");
+
+            // Per-head `[B, Hq, K]` and broadcast `[B, 1, K]` key_ids roundtrip through XLA plan/compile,
+            // while mismatched head counts `[B, 3, K]` decline cleanly.
+            for (head_axis, want_ok) in [(16u64, true), (1u64, true), (3u64, false)] {
+                let mut kh_ops = make_short_ops(false);
+                kh_ops[10] = tensor(Dtype::S32, &[8, head_axis, 512], false);
+                let mut kh_req = short_req.clone();
+                kh_req.operands = kh_ops;
+                match plan_region(&kh_req).expect("key_id_heads plan") {
+                    PlanOutcome::Accepted(kh_plan) if want_ok => {
+                        let Stage4FamilyPlan::Attention { surface: kh_surf, .. } =
+                            Stage4FamilyPlan::decode(&kh_plan.backend_config).unwrap()
+                        else {
+                            panic!("expected Attention plan");
+                        };
+                        assert_eq!(kh_surf.key_id_heads, Some(head_axis as u32));
+                        let mut kh_laid = make_short_ops(true);
+                        kh_laid[10] = tensor(Dtype::S32, &[8, head_axis, 512], true);
+                        let kh_compiled = compile_kernel(&CompileKernelRequest {
+                            backend_config: kh_plan.backend_config,
+                            target,
+                            operands: kh_laid,
+                            results: make_short_rets(true),
+                            output_aliases: kh_plan.output_aliases,
+                            ptxas_path: None,
+                            scratch_dir: None,
+                        })
+                        .expect("key_id_heads compile");
+                        assert!(!kh_compiled.launches.is_empty());
+                    }
+                    PlanOutcome::Declined(_) if !want_ok => {}
+                    other => panic!("key_id_heads={head_axis} want_ok={want_ok}: unexpected {other:?}"),
+                }
+            }
         }
     }
 

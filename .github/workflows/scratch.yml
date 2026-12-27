@@ -42,11 +42,11 @@ jobs:
             ~/.cache/zig
             ~/.cache/cargo-zigbuild
             ~/.cache/uv
-          key: rime-linux-x86_64-ltofalse-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-${{ github.sha }}
+          key: rime-linux-x86_64-tests-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-${{ github.sha }}
           restore-keys: |
-            rime-linux-x86_64-ltofalse-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-
-            rime-linux-x86_64-ltofalse-
-            rime-linux-x86_64-
+            rime-linux-x86_64-tests-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-
+            rime-linux-x86_64-tests-
+            rime-linux-x86_64-clippy-
 
       - name: Restore Charon, Aeneas, Lean 4 and Mathlib
         if: ${{ hashFiles('.scratch/lean') != '' }}

@@ -13,11 +13,11 @@ use rime_ptx::codegen::tma::BufferContract;
 use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
 use rime_xla::loops::{LoopTarget, Loops, Phases, Sort};
-use rime_xla::plan::{PlanOutcome, plan_region};
+use rime_xla::plan::{PlanOutcome, plan_region_with_output_dims};
 use rime_xla::schema::{COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_VERSION, SUMMED_IN_PARTS};
 use rime_xla::stage4_attention::{Stage4AttentionKind as Attention, Stage4AttentionPlan, is_stage4_attention_composite};
 use rime_xla::stage4_families::{MAGIC_STAGE4_FAMILIES_PLAN, Stage4FamilyPlan};
-use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, Stage4GemmPlan, is_stage4_gemm_composite, stage4_gemm_work};
+use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, Stage4GemmPlan, is_stage4_gemm_composite};
 use rime_xla::stage4_gemm_ext::{
     COMPOSITE_BATCHED_GEMM, Stage4GemmExtKind, Stage4GemmExtPlan, is_stage4_gemm_ext_composite,
 };
@@ -85,6 +85,14 @@ pub struct Launch {
     pub scratch: Vec<(u32, u64)>,
     /// What of the scratch buffers holds zeros when it starts.
     pub zeroed_scratch: Vec<ScratchZeroRegion>,
+}
+
+impl Launch {
+    /// Slots in the enclosing operation, which can have more outputs
+    /// than this individual launch.
+    pub(crate) fn cleared_results(&self) -> impl Iterator<Item = usize> + '_ {
+        self.code.abi.zeroed_ret_indices.iter().map(|&i| self.results[i as usize] as usize)
+    }
 }
 
 impl TryFrom<EmittedKernel> for Launch {
@@ -348,6 +356,20 @@ pub(crate) enum Found {
 }
 
 impl Kernel {
+    /// Bytes initialized by clears for an operation's write position.
+    /// Scratch slots follow all the results, including for a sequence
+    /// whose first launch has no results of its own.
+    pub(crate) fn cleared_bytes(&self, index: usize, writes: usize, bytes: usize) -> usize {
+        let results = writes - self.scratch.len();
+        if index < results {
+            self.launches.iter().flat_map(Launch::cleared_results).filter(|&i| i == index).count() * bytes
+        } else {
+            self.launches.iter().flat_map(|l| &l.zeroed_scratch)
+                .filter(|z| z.scratch_index as usize == index - results)
+                .map(|z| z.size_bytes as usize).sum()
+        }
+    }
+
     pub(crate) fn repeatable(&self) -> bool {
         self.launches.iter().all(|launch| launch.code.repeatable)
     }
@@ -406,16 +428,19 @@ impl Kernel {
     fn planned(request: RegionPlanRequest) -> Result<Found, Error> {
         let name = request.composite_name.clone();
         let because = |why: &str| Ok(Found::Nothing(Some(format!("{name}, {why}"))));
-        let plan = match plan_region(&request).map_err(|why| Error::invalid(why.to_string()))? {
+        let admitted = plan_region_with_output_dims(&request).map_err(|why| Error::invalid(why.to_string()))?;
+        let plan = match admitted.outcome {
             PlanOutcome::Accepted(plan) => plan,
             PlanOutcome::Declined(why) => return because(&why),
         };
         if !stored_by_rows(&plan) {
             return because("not stored by rows");
         }
-        let work = || stage4_gemm_work(&plan.backend_config).map_err(|why| Error::internal(format!("{name}: {why}")));
-        if name == COMPOSITE_STAGE4_GEMM && work()?.is_some_and(|work| folded(&work, &request)) {
-            return Ok(Found::Loops);
+        if name == COMPOSITE_STAGE4_GEMM && let Some(tile) = admitted.gemm_launch {
+            let product = Stage4GemmPlan::decode(&plan.backend_config).map_err(|why| Error::internal(format!("{name}: {why}")))?;
+            if folded(&product.dense_work(tile), &request) {
+                return Ok(Found::Loops);
+            }
         }
         let RegionPlanRequest { operands, results, target, .. } = request;
         let updates = plan.output_aliases.iter();
@@ -669,7 +694,7 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
         has_inplace_accumulator: false,
     };
     let work = |req: &RegionPlanRequest| {
-        let PlanOutcome::Accepted(plan) = plan_region(req).unwrap() else { panic!("no plan for {}", req.composite_name) };
+        let PlanOutcome::Accepted(plan) = rime_xla::plan::plan_region(req).unwrap() else { panic!("no plan for {}", req.composite_name) };
         work_of(&req.composite_name, &plan.backend_config, &req.operands, &[]).unwrap()
     };
     // Four stripes read one tape, or each forms its own QK product.

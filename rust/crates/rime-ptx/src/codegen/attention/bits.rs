@@ -176,12 +176,13 @@ pub fn plan_packed_bits_with_facts(
         return Err(AttentionPlanError::InvalidDimensions);
     }
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_packed_bits_b{rows}_q{queries}_t{entries}_w{words}{}{}{}_{arch}",
         if spec.own { "_own" } else { "" },
         if spec.documents { "_docs" } else { "" },
         if spec.uses_pdl { "_pdl" } else { "" },
     );
+    let kernel_name = crate::codegen::ir::kernel_symbol("rime_packed_bits", &spec_key);
     let keys = spec.keys();
     let mut operands = vec![
         ("p_chosen", fixed_buffer(BufferDType::U8, &[rows, queries, entries])),
@@ -587,7 +588,8 @@ pub fn plan_packed_slot_bits_with_facts(
     }
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let pdl = if spec.uses_pdl { "_pdl" } else { "" };
-    let kernel_name = format!("rime_packed_slot_bits_b{rows}_q{queries}_k{kept}_n{keys}{pdl}_{arch}");
+    let spec_key = format!("rime_packed_slot_bits_b{rows}_q{queries}_k{kept}_n{keys}{pdl}_{arch}");
+    let kernel_name = crate::codegen::ir::kernel_symbol("rime_packed_slot_bits", &spec_key);
     let operands = vec![
         ("p_slots", fixed_buffer(BufferDType::S32, &[rows, queries, kept])),
         ("p_count", fixed_buffer(BufferDType::S32, &[rows, queries])),

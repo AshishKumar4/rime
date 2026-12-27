@@ -158,7 +158,7 @@ pub fn emit_top_k_mask_ptx_with_facts(
     let warp_idx_off = warp_key_off + warps * 4;
     let frontier_off = warp_idx_off + warps * 4;
 
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_rows_topk_mask_k{top_k}_{}{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if spec.has_keep { "_keep" } else { "" },
@@ -167,6 +167,10 @@ pub fn emit_top_k_mask_ptx_with_facts(
         if spec.emit_values { "_val" } else { "" },
         if spec.uses_pdl { "_pdl" } else { "" },
         arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_rows_topk_mask_{}", spec.io_dtype.tag()),
+        &spec_key,
     );
 
     let mut body = Vec::with_capacity(280);
@@ -520,13 +524,17 @@ fn emit_top_k_mask_radix_ptx(
     let warp_off = hist_off + 8192;
     let state_off = warp_off + 128;
 
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_rows_topk_radix_k{top_k}_{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if spec.has_keep { "_keep" } else { "" },
         if spec.mask_output { "_u8" } else { "" },
         if spec.uses_pdl { "_pdl" } else { "" },
         arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_rows_topk_radix_{}", spec.io_dtype.tag()),
+        &spec_key,
     );
 
     let mut body = Vec::with_capacity(420);
@@ -1127,6 +1135,9 @@ impl Default for ScanTerms {
     }
 }
 
+/// Elements processed per thread in one `rime.chunked_prefix_scan` tile (`tile_elems = threads * 4`).
+pub const SCAN_ITEMS_PER_THREAD: u32 = 4;
+
 fn plan_chunked_prefix_scan_inner(
     spec: ChunkedPrefixScanSpec,
     facts: NvidiaTargetFacts,
@@ -1152,7 +1163,7 @@ fn plan_chunked_prefix_scan_inner(
         validate_chunked_prefix_scan_spec(spec, facts)?
     };
     let threads = plan.threads_per_block;
-    let tile_elems = threads * 4;
+    let tile_elems = threads * SCAN_ITEMS_PER_THREAD;
     let affine = matches!(spec.op, PrefixScanOp::Affine);
     let rank = if channels_last { 3 } else { 2 };
     let mut params = Vec::new();
@@ -1490,26 +1501,35 @@ pub fn emit_channel_scan_with_terms(
         regs.push(PtxRegDecl::named(PtxType::Pred, &["%p_zero"]));
         regs.push(PtxRegDecl::named(PtxType::F32, &["%f_projected"]));
     }
-    let mut symbol = scan_symbol(spec, tile, "_channels");
+    let mut extra = String::new();
     if terms != ScanTerms::default() {
-        symbol.push_str(&format!("_s{:08x}{}{}", terms.scale_bits,
-            if terms.addend { "_add" } else { "" }, if terms.masked { "_masked" } else { "" }));
+        extra = format!(
+            "_s{:08x}{}{}",
+            terms.scale_bits,
+            if terms.addend { "_add" } else { "" },
+            if terms.masked { "_masked" } else { "" }
+        );
     }
+    let symbol = scan_symbol(spec, tile, &format!("_channels{extra}"));
     finalize_planned_row_kernel(Emitter::PrefixScan, facts, planned, symbol, None, regs, body)
 }
 
 fn scan_symbol(spec: ChunkedPrefixScanSpec, tile: u32, layout: &str) -> String {
-    format!(
-        "rime_rows_scan_{}_{}_{}_t{tile}{layout}{}_{}",
+    let dir = if spec.reverse { "rev" } else { "fwd" };
+    let spec_key = format!(
+        "rime_rows_scan_{}_{}_{dir}_t{tile}{layout}{}_{}",
         spec.op.tag(),
         if spec.exclusive { "excl" } else { "incl" },
-        if spec.reverse { "rev" } else { "fwd" },
         [
             if spec.emit_chunk_totals { "_tot" } else { "" },
             if spec.has_carry_in { "_cin" } else { "" },
             if spec.uses_pdl { "_pdl" } else { "" },
         ].concat(),
         spec.target_sm,
+    );
+    crate::codegen::ir::kernel_symbol(
+        &format!("rime_rows_scan_{}_{dir}", spec.op.tag()),
+        &spec_key,
     )
 }
 

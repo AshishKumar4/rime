@@ -1040,6 +1040,12 @@ impl TargetSpec {
         self.part().and_then(|m| m.fixed)
     }
 
+    /// Multiplicative calibration factor (`exp(bias)`) for XLA-fused work (`FusedSchedule`) from
+    /// the shipped calibrator's `(sku, "fused")` pair cell, or `1.0` where that cell is absent.
+    pub fn fused_scale(&self) -> f64 {
+        crate::quote::fused_scale(self)
+    }
+
     pub fn launch_seconds(&self) -> Option<f64> {
         self.part().and_then(|m| m.launch)
     }
@@ -1426,7 +1432,15 @@ pub const PEER_LINKS: &[(&str, f64, &str)] = &[
     ("NVIDIA B200", 900e9, "NVIDIA B200 datasheet: NVLink 5, 1.8 TB/s"),
     ("NVIDIA GB200", 900e9, "NVIDIA GB200 datasheet: NVLink 5, 1.8 TB/s"),
     ("NVIDIA B300", 900e9, "NVIDIA B300 datasheet: NVLink 5, 1.8 TB/s"),
+    ("NVIDIA GB300", 900e9, "NVIDIA GB300 datasheet: NVLink 5, 1.8 TB/s"),
     ("NVIDIA RTX PRO 6000", 64e9, "NVIDIA RTX PRO 6000 Blackwell datasheet: PCI Express 5.0 x16"),
+];
+
+/// Variant device-kind prefixes that share a catalog SKU's compute die while carrying distinct
+/// interconnect bandwidths (e.g. Grace-Blackwell superchips on B200/B300 dies).
+pub(crate) const DEVICE_KIND_SKU_ALIASES: &[(&str, &str)] = &[
+    ("NVIDIA GB200", "b200"),
+    ("NVIDIA GB300", "b300"),
 ];
 
 /// Token-boundary lookup of bidirectional-per-direction peer link bandwidth (`PEER_LINKS`) for a
@@ -2067,7 +2081,7 @@ pub fn catalog_skus_with_deps() -> BTreeMap<(String, String), CatalogTarget> {
 }
 
 /// The catalog by `(sku_id, isa)`, built once from the pinned facts: every lookup of a compile reads it.
-fn skus() -> &'static BTreeMap<(String, String), CatalogTarget> {
+pub(crate) fn skus() -> &'static BTreeMap<(String, String), CatalogTarget> {
     static SKUS: OnceLock<BTreeMap<(String, String), CatalogTarget>> = OnceLock::new();
     SKUS.get_or_init(built_skus)
 }

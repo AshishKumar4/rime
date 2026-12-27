@@ -23,6 +23,7 @@ use rime_ptx::codegen::hooks::{Dtype as HookDtype, Program};
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::reduction::ReductionIoDType;
+use rime_ptx::codegen::tma::KernelParamBinding;
 
 use crate::plan::{PlanOutcome, PlanResult};
 use crate::compile::CompiledKernel;
@@ -2165,7 +2166,7 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
             Ok(aliases) => aliases,
             Err(declined) => return Ok(PlanResult::declined(declined)),
         };
-        let (scratch, launches) = pair_launches(&pair, pair.finish.formal_abi.ret_specs.len(), plan.req.uses_pdl);
+        let (scratch, launches) = pair_launches(&pair, pair.finish.formal_abi.ret_specs.len(), &plan);
         let plans: Vec<Stage4LaunchPlan<'_>> = [&pair.sums, &pair.finish]
             .into_iter()
             .zip(&launches)
@@ -2175,7 +2176,7 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
                 operand_indices: &launch.operands,
                 result_indices: &launch.results,
                 scratch_bindings: &[(0, 0)],
-                free_scalars: &[],
+                free_scalars: launch.scale.as_slice(),
                 zeroed_scratch_regions: &launch.zeroed,
             })
             .collect();
@@ -2190,7 +2191,7 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
             plan.composite_name(),
             results_optional,
         )?;
-        return Ok(PlanResult { splits: pair.sums.launch_plan.map(|launch| launch.splits), ..finalized });
+        return Ok(finalized.with_product(&pair.sums, plan, true));
     }
     let planned = match plan.plan_kernel() {
         Ok(p) => p,
@@ -2201,10 +2202,6 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         Ok(aliases) => aliases,
         Err(declined) => return Ok(PlanResult::declined(declined)),
     };
-    let f32_slice: &[u32] = match plan.out_tensor_scale_bits {
-        Some(ref bits) => std::slice::from_ref(bits),
-        None => &[],
-    };
     let backend_config = plan.encode()?;
     let finalized = finalize_stage4_plan_abi(
         req,
@@ -2212,13 +2209,37 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         &planned.formal_abi,
         planned.isa_plan.ptx_version,
         output_aliases,
-        f32_slice,
+        plan.out_tensor_scale_bits.as_slice(),
         backend_config,
         b"rime.xla.plan.stage4_gemm.v1",
         plan.composite_name(),
         results_optional,
     )?;
-    Ok(PlanResult { splits: planned.launch_plan.map(|launch| launch.splits), ..finalized })
+    Ok(finalized.with_product(&planned, plan, false))
+}
+
+impl PlanResult {
+    fn with_product(mut self, kernel: &PlannedGemmKernel, plan: Stage4GemmPlan, pair: bool) -> Self {
+        if matches!(self.outcome, PlanOutcome::Accepted(_)) {
+            self.gemm_launch = kernel.launch_plan;
+            self.splits = self.gemm_launch.map(|launch| launch.splits);
+            self.gemm_price = Some(Box::new((plan, pair)));
+        }
+        self
+    }
+
+    /// Quote the admitted tile with its actual operand programs on demand.
+    /// No PTX emission, wire re-decode, or second search of the tile space is needed.
+    pub fn gemm_seconds(&self) -> Result<Option<f64>, XlaError> {
+        let (Some(launch), Some(price)) = (&self.gemm_launch, &self.gemm_price) else {
+            return Ok(None);
+        };
+        let (plan, pair) = &**price;
+        let (_, facts) = plan.to_spec_and_facts().map_err(|e| emission_failure(plan.composite_name(), e))?;
+        rime_ptx::codegen::cost::gemm_product_seconds(
+            &plan.req, launch, &facts, plan.b_kn, plan.hooks.hooks(), *pair,
+        ).map_err(|e| XlaError::Wire(format!("GEMM launch price: {e:?}")))
+    }
 }
 
 /// The aliases of a product's results to its operands that `abi` states, the ABI of the launch writing its results,
@@ -2257,28 +2278,33 @@ struct PairLaunch {
     operands: Vec<u32>,
     results: Vec<u32>,
     zeroed: Vec<ScratchZeroRegion>,
+    scale: Option<KernelParamBinding>,
     pdl: bool,
 }
 
 /// A split pair's scratch buffer, its FP32 sums, and its launches in order: the sums, into the buffer zeroed first and
 /// waiting as the product's own kernel would (`uses_pdl`), then their finish, after the sums whole, writing every one
 /// of the `results`.
-fn pair_launches<K>(pair: &SplitPair<K>, results: usize, uses_pdl: bool) -> (Vec<ScratchBufferSpec>, [PairLaunch; 2]) {
+fn pair_launches<K>(pair: &SplitPair<K>, results: usize, plan: &Stage4GemmPlan) -> (Vec<ScratchBufferSpec>, [PairLaunch; 2]) {
     let sums = ScratchBufferSpec { size_bytes: pair.scratch_bytes, align_bytes: 16 };
     let zeroed = ScratchZeroRegion { scratch_index: 0, offset_bytes: 0, size_bytes: pair.scratch_bytes };
     let launches = [
-        PairLaunch { operands: pair.sums_operands.clone(), results: Vec::new(), zeroed: vec![zeroed], pdl: uses_pdl },
+        PairLaunch {
+            operands: pair.sums_operands.clone(), results: Vec::new(), zeroed: vec![zeroed],
+            scale: None, pdl: plan.req.uses_pdl,
+        },
         PairLaunch {
             operands: pair.finish_operands.clone(),
             results: (0..results as u32).collect(),
             zeroed: Vec::new(),
+            scale: plan.out_tensor_scale_bits.map(KernelParamBinding::ScalarF32Bits),
             pdl: false,
         },
     ];
     (vec![sums], launches)
 }
 
-/// What the kernel of a dense product does, as its launch plan has it ([`stage4_gemm_work`]).
+/// What the kernel of a dense product does, as its launch plan has it ([`Stage4GemmPlan::dense_work`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GemmWork {
     /// Blocks of work of their own: its output's tiles times the splits of its depth. A persistent launch has more
@@ -2292,27 +2318,21 @@ pub struct GemmWork {
     pub target_sm: TargetSm,
 }
 
-/// What the kernel of the dense product that `backend_config` plans does, or `None` for a kernel of another kind.
-pub fn stage4_gemm_work(backend_config: &[u8]) -> Result<Option<GemmWork>, XlaError> {
-    let plan = Stage4GemmPlan::decode(backend_config)?;
-    if plan.req.kind != GemmKernelKind::Dense {
-        return Ok(None);
+impl Stage4GemmPlan {
+    /// Work of an already selected dense launch. PJRT has its tile at
+    /// admission and need not compare candidate products a second time.
+    pub fn dense_work(&self, launch: rime_ptx::codegen::gemm::GemmLaunchPlan) -> GemmWork {
+        let req = self.req;
+        let rows = u64::from(req.m.div_ceil(launch.tile_m));
+        let cols = u64::from(req.n.div_ceil(launch.tile_n));
+        let products = u128::from(req.m) * u128::from(req.n) * u128::from(req.k);
+        GemmWork {
+            blocks: rows * cols * u64::from(launch.splits),
+            processors: self.sm_count,
+            rereads: u64::try_from(products * u128::from(req.dtype.element_bits()) / 4).unwrap_or(u64::MAX),
+            target_sm: self.target_sm,
+        }
     }
-    let failed = |err| emission_failure(plan.composite_name(), err);
-    // A split pair's work is its sums'.
-    let launch = match plan.plan_pair().map_err(failed)? {
-        Some(pair) => pair.sums.launch_plan,
-        None => plan.plan_kernel().map_err(failed)?.launch_plan,
-    };
-    let (m, n, k) = (u64::from(plan.req.m), u64::from(plan.req.n), u64::from(plan.req.k));
-    let tiles = |size: u64, tile: u32| size.div_ceil(u64::from(tile.max(1)));
-    let rereads = (2 * m * n * k).saturating_mul(u64::from(plan.req.dtype.element_bits())) / 8;
-    Ok(launch.map(|launch| GemmWork {
-        blocks: tiles(m, launch.tile_m) * tiles(n, launch.tile_n) * u64::from(launch.splits.max(1)),
-        processors: plan.sm_count,
-        rereads,
-        target_sm: plan.target_sm,
-    }))
 }
 
 /// Compiles a planned Stage 4 GEMM / MoE grouped-GEMM `"__rime$kernel"` custom call after XLA
@@ -2323,7 +2343,7 @@ pub fn compile_stage4_gemm_kernel(
     let plan = Stage4GemmPlan::decode(&req.backend_config)?;
     let target_sm = check_compile_target(req, plan.target_sm, plan.composite_name())?;
     if let Some(pair) = plan.emit_pair().map_err(|err| emission_failure(plan.composite_name(), err))? {
-        let (scratch, launches) = pair_launches(&pair, pair.finish.formal_abi.ret_specs.len(), plan.req.uses_pdl);
+        let (scratch, launches) = pair_launches(&pair, pair.finish.formal_abi.ret_specs.len(), &plan);
         let inputs = [pair.sums, pair.finish]
             .into_iter()
             .zip(launches)
@@ -2332,7 +2352,7 @@ pub fn compile_stage4_gemm_kernel(
                 operand_indices: launch.operands,
                 result_indices: launch.results,
                 scratch_bindings: vec![(0, 0)],
-                free_scalars: Vec::new(),
+                free_scalars: launch.scale.into_iter().collect(),
                 zeroed_scratch_regions: launch.zeroed,
                 use_pdl: launch.pdl,
             })
@@ -2342,15 +2362,11 @@ pub fn compile_stage4_gemm_kernel(
     let emitted = plan
         .emit_kernel()
         .map_err(|err| emission_failure(plan.composite_name(), err))?;
-    let f32_slice: &[u32] = match plan.out_tensor_scale_bits {
-        Some(ref bits) => std::slice::from_ref(bits),
-        None => &[],
-    };
     finalize_stage4_compile(
         req,
         target_sm,
         emitted,
-        f32_slice,
+        plan.out_tensor_scale_bits.as_slice(),
         plan.req.uses_pdl,
         plan.composite_name(),
     )
@@ -2506,10 +2522,12 @@ mod tests {
                 attrs: vec![("b_layout".into(), AttrValue::Str("kn".into()))],
                 has_inplace_accumulator: false,
             };
-            let PlanOutcome::Accepted(plan) = plan_region(&request).expect("plan_region") else {
+            let detailed = crate::plan::plan_region_with_output_dims(&request).expect("plan_region");
+            let PlanOutcome::Accepted(plan) = detailed.outcome else {
                 panic!("a router's product is planned")
             };
-            stage4_gemm_work(&plan.backend_config).expect("a launch plan").expect("a dense product's work")
+            let decoded = Stage4GemmPlan::decode(&plan.backend_config).expect("decoded plan");
+            decoded.dense_work(detailed.gemm_launch.expect("launch plan"))
         };
         let router = blocks(32, 16);
         assert!(router.blocks < 132 && router.rereads == 2 * 32 * 16 * 1024 * 4, "{router:?}");
@@ -2540,11 +2558,18 @@ mod tests {
                 has_inplace_accumulator: false,
             };
             let splits = plan_region_with_output_dims(&request).expect("plan_region").splits;
-            let (_, launch) = plan_and_compile(COMPOSITE_GROUPED_TGMM, h100, operands, results, Vec::new(), false);
-            let ran: u32 = launch.entry_symbol.split("_sp").nth(1).and_then(|rest| rest.split('_').next())
-                .and_then(|parts| parts.parse().ok())
-                .unwrap_or_else(|| panic!("{}: no splits in its name", launch.entry_symbol));
-            assert_eq!(splits, Some(ran), "{sm_count} SMs: {}", launch.entry_symbol);
+            let (plan_resp, compiled) =
+                plan_and_compile_emitted(COMPOSITE_GROUPED_TGMM, h100, operands, results, Vec::new(), false);
+            let dec = Stage4GemmPlan::decode(&plan_resp.backend_config).unwrap();
+            let planned = dec.plan_kernel().unwrap().launch_plan.unwrap();
+            assert_eq!(dec.sm_count, sm_count, "{sm_count} SMs");
+            assert_eq!(splits, Some(planned.splits), "{sm_count} SMs");
+            assert_eq!(compiled.response.launches[0].grid_dims[0], planned.active_ctas, "{sm_count} SMs");
+            assert_eq!(
+                compiled.response.launches[0].zeroed_output_indices.is_empty(),
+                planned.splits == 1,
+                "{sm_count} SMs"
+            );
         }
     }
 
@@ -2580,7 +2605,22 @@ mod tests {
         assert!(!sums.arg_bindings.iter().any(|binding| matches!(binding, KernelArgBinding::Result(_) | KernelArgBinding::Operand(2))));
         assert!(finish.zeroed_scratch_regions.is_empty() && finish.arg_bindings.contains(&scratch));
         assert!(finish.arg_bindings.contains(&KernelArgBinding::Operand(2)) && finish.arg_bindings.contains(&KernelArgBinding::Result(0)));
-        let work = stage4_gemm_work(&plan.backend_config).unwrap().unwrap();
+        let detailed = crate::plan::plan_region_with_output_dims(&RegionPlanRequest {
+            composite_name: COMPOSITE_STAGE4_GEMM.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[64, 4096], false),
+                tensor(Dtype::Bf16, &[2048, 4096], false),
+                tensor(Dtype::Bf16, &[64, 2048], false),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[64, 2048], false)],
+            attrs: vec![("accumulate".into(), AttrValue::Bool(true))],
+            has_inplace_accumulator: true,
+        }).unwrap();
+        let work = Stage4GemmPlan::decode(&plan.backend_config)
+            .unwrap()
+            .dense_work(detailed.gemm_launch.unwrap());
         assert!(work.blocks > 16, "{work:?}");
 
         let (plan, launches) = accumulating(16384);
@@ -2718,14 +2758,14 @@ mod tests {
             false,
         );
         assert!(b300_plan.output_aliases.is_empty());
-        assert!(b300_res.entry_symbol.contains("rime_gemm_s4_bf16"));
+        assert!(b300_res.entry_symbol.starts_with("rime_gemm_bf16_"));
         assert_eq!(b300_res.tma_descriptors.len(), 2);
         assert!(b300_res.tma_descriptors.iter().all(|t| t.rank == 2 && !t.is_result));
         assert!(b300_res.use_pdl);
         assert!(matches!(b300_res.payload, CompiledKernelPayload::Ptx(_)));
 
         // 2. H100 BF16 SwiGLU packed epilogue (`[M, 2N] -> [M, N]`) with 2D TMA.
-        let (_, h100_swiglu) = plan_and_compile(
+        let (h100_swiglu_plan, h100_swiglu) = plan_and_compile(
             COMPOSITE_STAGE4_GEMM,
             h100,
             vec![
@@ -2736,7 +2776,10 @@ mod tests {
             vec![("epilogue".into(), AttrValue::Str("swiglu".into()))],
             false,
         );
-        assert!(h100_swiglu.entry_symbol.contains("swiglu"));
+        let dec_h100_swiglu = Stage4GemmPlan::decode(&h100_swiglu_plan.backend_config).unwrap();
+        assert_eq!(dec_h100_swiglu.req.epilogue, GemmEpilogue::SwigluPacked);
+        assert!(h100_swiglu.entry_symbol.starts_with("rime_gemm_bf16_"));
+        assert_ne!(h100_swiglu.entry_symbol, b300_res.entry_symbol);
         assert_eq!(h100_swiglu.tma_descriptors.len(), 3);
         assert!(h100_swiglu.tma_descriptors[2].is_result);
 
@@ -2779,7 +2822,7 @@ mod tests {
 
         // 4. Shared Stage 4 parser aliases (`scale_mode="step_scales"`, `output_dtype="float8_e4m3fn"`)
         //    match `rime-py/src/codegen_py.rs` on B300 FP8 GEMM.
-        let (_, fp8_step) = plan_and_compile(
+        let (fp8_step_plan, fp8_step) = plan_and_compile(
             COMPOSITE_STAGE4_GEMM,
             b300,
             vec![
@@ -2795,33 +2838,39 @@ mod tests {
             ],
             false,
         );
-        assert!(fp8_step.entry_symbol.contains("step128"));
-        assert!(fp8_step.entry_symbol.contains("f8e4m3"));
+        let dec_fp8_step = Stage4GemmPlan::decode(&fp8_step_plan.backend_config).unwrap();
+        assert_eq!(dec_fp8_step.req.scale_mode, GemmScaleMode::StepScales1x128);
+        assert_eq!(dec_fp8_step.req.dtype, MmaDType::F8E4M3);
+        assert_eq!(dec_fp8_step.req.output_dtype, GemmOutputDType::F8E4M3);
+        assert!(fp8_step.entry_symbol.starts_with("rime_gemm_f8e4m3_"));
 
         // 5. B300 post-GEMM NVFP4 quantizing epilogue (2 results + explicit f32 `out_tensor_scale`).
-        let (_, nvfp4) = plan_and_compile(
-            COMPOSITE_STAGE4_GEMM,
-            b300,
-            vec![
-                tensor(Dtype::Bf16, &[256, 256], false),
-                tensor(Dtype::Bf16, &[256, 256], false),
-            ],
-            vec![
-                tensor(Dtype::U8, &[256, 128], false),
-                tensor(Dtype::U8, &[256, 16], false),
-            ],
-            vec![
-                ("output_dtype".into(), AttrValue::Str("nvfp4".into())),
-                ("out_tensor_scale".into(), AttrValue::F64(1.5)),
-            ],
-            false,
-        );
-        assert!(nvfp4.arg_bindings.contains(&KernelArgBinding::Result(1)));
-        assert!(
-            nvfp4
-                .arg_bindings
-                .contains(&KernelArgBinding::ScalarF32Bits(1.5f32.to_bits()))
-        );
+        for splits in [1, 2] {
+            let (_, launches) = plan_and_compile_launches(
+                COMPOSITE_STAGE4_GEMM,
+                b300,
+                vec![
+                    tensor(Dtype::Bf16, &[256, 256], false),
+                    tensor(Dtype::Bf16, &[256, 256], false),
+                ],
+                vec![
+                    tensor(Dtype::U8, &[256, 128], false),
+                    tensor(Dtype::U8, &[256, 16], false),
+                ],
+                vec![
+                    ("output_dtype".into(), AttrValue::Str("nvfp4".into())),
+                    ("out_tensor_scale".into(), AttrValue::F64(1.5)),
+                    ("requested_splits".into(), AttrValue::I64(splits)),
+                ],
+                false,
+            );
+            assert_eq!(launches.len(), splits as usize);
+            let (quantize, sums) = launches.split_last().unwrap();
+            let scale = KernelArgBinding::ScalarF32Bits(1.5f32.to_bits());
+            assert!(sums.iter().all(|s| !s.arg_bindings.contains(&scale)));
+            assert!(quantize.arg_bindings.contains(&KernelArgBinding::Result(1)));
+            assert!(quantize.arg_bindings.contains(&scale));
+        }
 
         // 6. Missing or non-positive `out_tensor_scale` on NVFP4 is rejected cleanly.
         let bad_scale = RegionPlanRequest {
@@ -2952,7 +3001,11 @@ mod tests {
             vec![("gather_mode".into(), AttrValue::Str("gathered_steps".into()))],
             false,
         );
-        assert!(tgmm_f32.entry_symbol.contains("rime_tgmm_bf16_f32_sp32_gath"));
+        let dec_tgmm_f32 = Stage4GemmPlan::decode(&tgmm_f32_plan.backend_config).unwrap();
+        assert_eq!(dec_tgmm_f32.req.gather_mode, GemmGatherMode::GatheredSteps);
+        assert_eq!(dec_tgmm_f32.req.output_dtype, GemmOutputDType::F32);
+        assert_eq!(dec_tgmm_f32.plan_kernel().unwrap().launch_plan.unwrap().splits, 32);
+        assert!(tgmm_f32.entry_symbol.starts_with("rime_tgmm_bf16_"));
         assert!(tgmm_f32_plan.output_aliases.is_empty());
         assert_eq!(tgmm_f32.zeroed_output_indices, vec![0]);
         assert!(tgmm_f32.arg_bindings.contains(&KernelArgBinding::ScalarU32(4)));
@@ -2972,7 +3025,7 @@ mod tests {
             ],
             false,
         );
-        assert!(tgmm_acc.entry_symbol.contains("rime_tgmm_bf16_f32_sp32_gath"));
+        assert!(tgmm_acc.entry_symbol.starts_with("rime_tgmm_bf16_"));
         assert_eq!(
             tgmm_acc_plan.output_aliases,
             vec![OutputAlias { result_index: 0, operand_index: 4 }]
@@ -2990,15 +3043,13 @@ mod tests {
             ],
             false,
         );
-        assert!(tgmm_det.entry_symbol.contains("rime_tgmm_bf16_f32_sp1_gath"));
+        let dec_tgmm_det = Stage4GemmPlan::decode(&tgmm_det_plan.backend_config).unwrap();
+        assert_eq!(dec_tgmm_det.req.gather_mode, GemmGatherMode::GatheredSteps);
+        assert_eq!(dec_tgmm_det.plan_kernel().unwrap().launch_plan.unwrap().splits, 1);
+        assert!(tgmm_det.entry_symbol.starts_with("rime_tgmm_bf16_"));
+        assert_ne!(tgmm_det.entry_symbol, tgmm_f32.entry_symbol);
         assert!(tgmm_det.zeroed_output_indices.is_empty());
-        assert_eq!(
-            Stage4GemmPlan::decode(&tgmm_det_plan.backend_config)
-                .unwrap()
-                .encode()
-                .unwrap(),
-            tgmm_det_plan.backend_config
-        );
+        assert_eq!(dec_tgmm_det.encode().unwrap(), tgmm_det_plan.backend_config);
 
         // Its tokens gathered too (`gathered_both`, row 20075): the call's rows its token table's 16384 entries
         // into dY's own 6000 rows, X's steps by their own table into its 8192.
@@ -3009,7 +3060,7 @@ mod tests {
             tensor(Dtype::S32, &[16_384], false),       // token table [M_tok]
             tensor(Dtype::S32, &[16_384], false),       // step table [M_tok]
         ];
-        let (_, tgmm_both) = plan_and_compile(
+        let (tgmm_both_plan, tgmm_both) = plan_and_compile(
             COMPOSITE_GROUPED_TGMM,
             b300,
             both_ops,
@@ -3020,12 +3071,16 @@ mod tests {
             ],
             false,
         );
-        assert!(tgmm_both.entry_symbol.contains("rime_tgmm_bf16_f32_sp1_gboth"), "{}", tgmm_both.entry_symbol);
+        let dec_tgmm_both = Stage4GemmPlan::decode(&tgmm_both_plan.backend_config).unwrap();
+        assert_eq!(dec_tgmm_both.req.gather_mode, GemmGatherMode::GatheredBoth);
+        assert_eq!(dec_tgmm_both.plan_kernel().unwrap().launch_plan.unwrap().splits, 1);
+        assert!(tgmm_both.entry_symbol.starts_with("rime_tgmm_bf16_"), "{}", tgmm_both.entry_symbol);
+        assert_ne!(tgmm_both.entry_symbol, tgmm_det.entry_symbol);
         for rows in [16_384, 6_000, 8_192] {
             assert!(tgmm_both.arg_bindings.contains(&KernelArgBinding::ScalarU32(rows)), "{rows}");
         }
 
-        let (_, tgmm_bf16) = plan_and_compile(
+        let (tgmm_bf16_plan, tgmm_bf16) = plan_and_compile(
             COMPOSITE_GROUPED_TGMM,
             b300,
             tgmm_ops.clone(),
@@ -3033,7 +3088,12 @@ mod tests {
             vec![("gather_mode".into(), AttrValue::Str("gathered_steps".into()))],
             false,
         );
-        assert!(tgmm_bf16.entry_symbol.contains("rime_tgmm_bf16_bf16_sp1_gath"));
+        let dec_tgmm_bf16 = Stage4GemmPlan::decode(&tgmm_bf16_plan.backend_config).unwrap();
+        assert_eq!(dec_tgmm_bf16.req.output_dtype, GemmOutputDType::Bf16);
+        assert_eq!(dec_tgmm_bf16.req.gather_mode, GemmGatherMode::GatheredSteps);
+        assert_eq!(dec_tgmm_bf16.plan_kernel().unwrap().launch_plan.unwrap().splits, 1);
+        assert!(tgmm_bf16.entry_symbol.starts_with("rime_tgmm_bf16_"));
+        assert_ne!(tgmm_bf16.entry_symbol, tgmm_det.entry_symbol);
         assert!(tgmm_bf16.zeroed_output_indices.is_empty());
 
         // Skinny BLOCK_M=16 weight-only MXFP8 grouped_gmm (`scale_mode="mxfp8_w"`).
@@ -3056,11 +3116,15 @@ mod tests {
             ],
             false,
         );
-        assert!(wmx.entry_symbol.contains("rime_gmm_bf16_bf16_swiglu_gath_mxfp8_w_rpa_16x64x64"));
-        assert_eq!(
-            Stage4GemmPlan::decode(&wmx_plan.backend_config).unwrap().encode().unwrap(),
-            wmx_plan.backend_config
-        );
+        let dec_wmx = Stage4GemmPlan::decode(&wmx_plan.backend_config).unwrap();
+        let wmx_lp = dec_wmx.plan_kernel().unwrap().launch_plan.unwrap();
+        assert_eq!(dec_wmx.req.scale_mode, GemmScaleMode::WeightOnlyMxFp8);
+        assert_eq!(dec_wmx.req.gather_mode, GemmGatherMode::GatheredRows);
+        assert_eq!(dec_wmx.req.epilogue, GemmEpilogue::SwigluPacked);
+        assert!(dec_wmx.round_pre_act);
+        assert_eq!((wmx_lp.tile_m, wmx_lp.tile_n, wmx_lp.tile_k), (16, 64, 128));
+        assert!(wmx.entry_symbol.starts_with("rime_gmm_bf16_"));
+        assert_eq!(dec_wmx.encode().unwrap(), wmx_plan.backend_config);
 
         // Skinny BLOCK_M=16 weight-only NVFP4 grouped_gmm (`scale_mode="nvfp4_w"`).
         let (wnv_plan, wnv) = plan_and_compile(
@@ -3081,16 +3145,21 @@ mod tests {
             ],
             false,
         );
-        assert!(wnv.entry_symbol.contains("rime_gmm_bf16_f32_plain_gath_nvfp4_w_16x64x64"));
-        assert_eq!(
-            Stage4GemmPlan::decode(&wnv_plan.backend_config).unwrap().encode().unwrap(),
-            wnv_plan.backend_config
-        );
+        let dec_wnv = Stage4GemmPlan::decode(&wnv_plan.backend_config).unwrap();
+        let wnv_lp = dec_wnv.plan_kernel().unwrap().launch_plan.unwrap();
+        assert_eq!(dec_wnv.req.scale_mode, GemmScaleMode::WeightOnlyNvFp4);
+        assert_eq!(dec_wnv.req.gather_mode, GemmGatherMode::GatheredRows);
+        assert_eq!(dec_wnv.req.epilogue, GemmEpilogue::Plain);
+        assert_eq!(dec_wnv.req.output_dtype, GemmOutputDType::F32);
+        assert_eq!((wnv_lp.tile_m, wnv_lp.tile_n, wnv_lp.tile_k), (16, 64, 128));
+        assert!(wnv.entry_symbol.starts_with("rime_gmm_bf16_"));
+        assert_ne!(wnv.entry_symbol, wmx.entry_symbol);
+        assert_eq!(dec_wnv.encode().unwrap(), wnv_plan.backend_config);
 
         // Previously declined small-tile shapes (`2048x256x12 g=1`, `384x512x768 g=3`) are now
         // natively admitted with `[G, N, K]` F32 outputs via in-kernel Split-K reduction.
         for (m_tok, n_dim, k_dim, groups) in [(2048u64, 256u64, 12u64, 1u64), (384, 512, 768, 3)] {
-            let (_, small_tgmm) = plan_and_compile(
+            let (small_plan, small_tgmm) = plan_and_compile(
                 COMPOSITE_GROUPED_TGMM,
                 b300,
                 vec![
@@ -3102,7 +3171,10 @@ mod tests {
                 Vec::new(),
                 false,
             );
-            assert!(small_tgmm.entry_symbol.contains("rime_tgmm_bf16_f32_sp"));
+            let dec_small = Stage4GemmPlan::decode(&small_plan.backend_config).unwrap();
+            assert_eq!(dec_small.req.output_dtype, GemmOutputDType::F32);
+            assert!(dec_small.plan_kernel().unwrap().launch_plan.unwrap().splits >= 1);
+            assert!(small_tgmm.entry_symbol.starts_with("rime_tgmm_bf16_"));
         }
 
         // Reject legacy `[splits * G, N, K]` return shape `[32, 128, 128]`.
@@ -3740,7 +3812,7 @@ mod tests {
             ],
             false,
         );
-        assert!(gmm_kn_comp.entry_symbol.contains("_kn"));
+        assert!(gmm_kn_comp.entry_symbol.starts_with("rime_gmm_bf16_"));
         assert_eq!(gmm_kn_comp.tma_descriptors.len(), 2);
         let dec_gkn = Stage4GemmPlan::decode(&gmm_kn_plan.backend_config).unwrap();
         assert!(dec_gkn.b_kn && dec_gkn.req.n == 256 && dec_gkn.req.k == 512);
@@ -3776,7 +3848,7 @@ mod tests {
 
         // Traced device-buffer epilogue scales (`has_a_tensor_scale`, `has_b_tensor_scale`,
         // `has_b_column_scales`, `has_out_tensor_scale_buf`) on NVFP4-output `rime.gemm` + `rime.grouped_gmm`.
-        let (sc_plan, sc_comp) = plan_and_compile(
+        let (sc_plan, sc_launches) = plan_and_compile_launches(
             COMPOSITE_STAGE4_GEMM,
             b300,
             vec![
@@ -3801,7 +3873,13 @@ mod tests {
             ],
             false,
         );
-        assert!(sc_comp.entry_symbol.contains("_scf"));
+        let (store, sums) = sc_launches.split_last().unwrap();
+        for i in 2..6 {
+            let scale = KernelArgBinding::Operand(i);
+            assert!(store.arg_bindings.contains(&scale));
+            assert!(sums.iter().all(|s| !s.arg_bindings.contains(&scale)));
+        }
+        assert!(store.arg_bindings.contains(&KernelArgBinding::Result(1)));
         let dec_sc = Stage4GemmPlan::decode(&sc_plan.backend_config).unwrap();
         assert_eq!(dec_sc.epilogue_scales.to_mask(), 0x0F);
         assert!(dec_sc.out_tensor_scale_bits.is_none());
@@ -3834,7 +3912,8 @@ mod tests {
             ],
             false,
         );
-        assert!(gsc_comp.entry_symbol.contains("_kn_sc7"));
+        assert!(gsc_comp.entry_symbol.starts_with("rime_gmm_bf16_"));
+        assert_ne!(gsc_comp.entry_symbol, gmm_kn_comp.entry_symbol);
         let dec_gsc = Stage4GemmPlan::decode(&gsc_plan.backend_config).unwrap();
         assert_eq!(dec_gsc.epilogue_scales.to_mask(), 0x07);
         assert_eq!(dec_gsc.encode().unwrap(), gsc_plan.backend_config);
@@ -3860,7 +3939,7 @@ mod tests {
         let dec_mx_ti = Stage4GemmPlan::decode(&mx_ti_plan.backend_config).unwrap();
         assert!(dec_mx_ti.input_tiled_scales && !dec_mx_ti.req.tiled_scales);
         assert_eq!(dec_mx_ti.encode().unwrap(), mx_ti_plan.backend_config);
-        assert!(mx_ti_comp.entry_symbol.contains("_its"));
+        assert!(mx_ti_comp.entry_symbol.starts_with("rime_gemm_f8e4m3_"));
 
         let (gmm_mx_plan, gmm_mx_comp) = plan_and_compile(
             COMPOSITE_GROUPED_GMM,
@@ -3894,8 +3973,7 @@ mod tests {
                 && dec_gmm_mx.epilogue_scales.to_mask() == 0x07
         );
         assert_eq!(dec_gmm_mx.encode().unwrap(), gmm_mx_plan.backend_config);
-        assert!(gmm_mx_comp.entry_symbol.contains("_its"));
-        assert!(gmm_mx_comp.entry_symbol.contains("_rpa"));
+        assert!(gmm_mx_comp.entry_symbol.starts_with("rime_gmm_f8e4m3_"));
 
         // Dense `round_pre_act=true` on `swiglu_packed` + rejection on `plain`.
         let (rpa_plan, rpa_comp) = plan_and_compile(
@@ -3912,7 +3990,7 @@ mod tests {
             ],
             false,
         );
-        assert!(rpa_comp.entry_symbol.contains("_rpa"));
+        assert!(rpa_comp.entry_symbol.starts_with("rime_gemm_bf16_"));
         let dec_rpa = Stage4GemmPlan::decode(&rpa_plan.backend_config).unwrap();
         assert!(dec_rpa.round_pre_act);
         assert_eq!(dec_rpa.encode().unwrap(), rpa_plan.backend_config);
@@ -3956,7 +4034,7 @@ mod tests {
         let dec_tgmm_nv = Stage4GemmPlan::decode(&tgmm_nv_plan.backend_config).unwrap();
         assert!(dec_tgmm_nv.input_tiled_scales && dec_tgmm_nv.req.m == 512);
         assert_eq!(dec_tgmm_nv.encode().unwrap(), tgmm_nv_plan.backend_config);
-        assert!(tgmm_nv_comp.entry_symbol.contains("_its"));
+        assert!(tgmm_nv_comp.entry_symbol.starts_with("rime_tgmm_nvfp4_"));
 
         // Native F4E2M1Fn inputs + F8E4M3Fn scales (dense NVFP4) and native F8E8M0Fnu scales (MXFP8 + hook).
         let (nv_native_plan, nv_native_comp) = plan_and_compile(

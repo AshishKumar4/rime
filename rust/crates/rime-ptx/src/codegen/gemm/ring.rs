@@ -1433,20 +1433,6 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
             || !matches!(req.epilogue, GemmEpilogue::Plain)
             || req.accumulate
             || hooked.is_some();
-        let scalar_only_scale = !needs_elem_ops
-            && (epilogue_scales.has_a_tensor_scale || epilogue_scales.has_b_tensor_scale);
-        let scalar_scale_reg = if scalar_only_scale {
-            if epilogue_scales.has_a_tensor_scale && epilogue_scales.has_b_tensor_scale {
-                body.push("mul.f32 %f_ep_tmp2, %f_atscale, %f_btscale;".into());
-                Some("%f_ep_tmp2")
-            } else if epilogue_scales.has_a_tensor_scale {
-                Some("%f_atscale")
-            } else {
-                Some("%f_btscale")
-            }
-        } else {
-            None
-        };
         let chunk = derive_drain_chunk_cols_capped(
             plan.tile_n,
             if needs_elem_ops { 16 } else { 32 },
@@ -1495,11 +1481,13 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
             on_tmem_released(body);
             body.push("mov.u32 %r_gcol, %r_dcol;".into());
         }
-        if let Some(sc_reg) = scalar_scale_reg {
-            for i in 0..chunk {
-                body.push(format!("mul.f32 %f{i}, %f{i}, {sc_reg};"));
+        if !needs_elem_ops {
+            if epilogue_scales.has_tensor_scale() {
+                for i in 0..chunk {
+                    emit_apply_epilogue_input_scales_f32(body, &format!("%f{i}"), "%r_gcol", epilogue_scales, None);
+                }
             }
-        } else if needs_elem_ops {
+        } else {
             if let Some(hooked) = hooked
                 && !epilogue_scales.has_input_scales()
                 && chunk.is_multiple_of(4)
@@ -2085,7 +2073,8 @@ fn build_ws_tcgen05_kernel(
         stages,
         has_tma_producer,
         a_bytes + b_bytes + scale_bytes,
-    );
+    )
+    .with_hw_e2m1();
     // Operands read through programs (`hooked::Read`): A's rows span `M_src` (M where dense), B's its N.
     let a_rows = if is_gmm { "%r_M_src" } else { "%r_M" };
     let (a_read, b_read) = staged_reads(hooks, (a_rows, "%r_N"), is_gmm.then_some(("%r_g", gw)), req.accurate);

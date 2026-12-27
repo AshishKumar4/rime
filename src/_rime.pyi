@@ -70,6 +70,22 @@ class CanonNodeKinds:
     UNSPECIFIED: int
     UNORDERED_SET: int
     UNORDERED_MAP: int
+    ENUM_VALUE: int
+    LAYOUT: int
+    MESH: int
+    ABSTRACT_MESH: int
+    NAMED_SHARDING: int
+    PARTITION_SPEC: int
+    SHAPED_ARRAY: int
+    JAXPR: int
+    JAXPR_VAR: int
+    JAXPR_EQN: int
+    JAXPR_LITERAL: int
+    PRIMITIVE: int
+    EQN_CONTEXT: int
+    EFFECT: int
+    HI_PRIMITIVE: int
+    OPAQUE_REF: int
 
 NODE_KINDS: CanonNodeKinds
 CUDA_EXPONENTIALS: float
@@ -967,10 +983,36 @@ class StatedWalk(Generic[_Entry]):
         refused: type[BaseException],
         *,
         unordered: bool = False,
+        jax_values: bool = False,
+        own: bool = True,
+        sized: bool = True,
+        placed: bool = True,
+        here: bool = False,
+        stated_functions: type | None = None,
+        unstated: type[BaseException] | None = None,
     ) -> None: ...
     def digest(self, value: object, at: str, entry: _Entry) -> tuple[str, dict[str, int]]: ...
     def config_key(self, domain: str, value: object, at: str, entry: _Entry) -> str: ...
 
+def canonical_parameter_key(
+    value: object,
+    *,
+    domain: str,
+    sized: bool = True,
+    placed: bool = True,
+    resolve: Callable[[object], object] | None = None,
+    stated_functions: type | None = None,
+    unstated: type[BaseException] | None = None,
+) -> tuple[str, tuple[object, ...]]: ...
+def plain_key(
+    value: object,
+    *,
+    domain: str,
+    sized: bool = True,
+    placed: bool = True,
+    stated_functions: type | None = None,
+    unstated: type[BaseException] | None = None,
+) -> str | None: ...
 def canonical_key(domain: str, value: object) -> str: ...
 def blake3_array_fingerprint(dtype: str, shape: Sequence[int], raw_bytes: bytes) -> str: ...
 def blake3_domain_bytes(domain: str, data: bytes) -> str: ...
@@ -1184,7 +1226,8 @@ def facts_launch_seconds(
     warps: float = 0.0,
     serial: Serial | None = None,
 ) -> float: ...
-def facts_fused_pieces(w: Work, target: object) -> tuple[float, ...]: ...
+def facts_fused_pieces(w: Work, target: object, *, calibrated: bool = True) -> tuple[float, ...]: ...
+def facts_fused_spanned(w: Work, target: object, *, calibrated: bool = True) -> float: ...
 def facts_fused_unpriced(w: Work, target: object) -> tuple[float, ...]: ...
 def facts_walk_pieces(w: Work, target: object) -> tuple[float, ...]: ...
 def facts_walk_unpriced(w: Work, target: object) -> tuple[float, ...]: ...
@@ -2473,6 +2516,8 @@ def codegen_emit_attention_ptx(
     deterministic: bool = False,
     delta_form: Literal["output", "products"] | None = None,
     precision: Literal["default", "highest"] = "default",
+    output_only: bool = False,
+    key_id_heads: int | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_ptx(
     symbol: str,
@@ -2738,6 +2783,11 @@ class XlaCompositeSchemaDict(TypedDict):
     custom_call_target: str
     dtype_tags: list[str]
     io_dtype_tags: list[str]
+    scan_default_threads: int
+    scan_items_per_thread: int
+    recurrence_dim_quantum: int
+    dropout_domain: int
+    dropout_threshold_scale: float
     composites: dict[str, XlaCompositeEntrySchemaDict]
 
 def xla_composite_schema() -> XlaCompositeSchemaDict: ...
@@ -2767,6 +2817,7 @@ class XlaCompositePlanDict(TypedDict):
     output_aliases: list[tuple[int, int]]
     output_dims: list[list[list[list[int]] | None] | None] | None
     splits: int | None
+    seconds: float | None
 
 def codegen_plan_xla_composite(
     target_sm: str,
@@ -2810,6 +2861,8 @@ def codegen_plan_gemm_launch(
     requested_splits: int = 0,
     input_tiled_scales: bool = False,
     round_pre_act: bool = False,
+    sm_count: int = 0,
+    smem_per_block_optin: int = 0,
 ) -> dict[str, object]: ...
 def codegen_emit_stage4_gemm_ptx(
     target_sm: str,

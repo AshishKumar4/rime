@@ -546,6 +546,7 @@ structure work.PricedTarget where
   multiprocessor : work.Rates
   device : work.Rates
   core : work.Rates
+  fused_scale : F64
 
 /-- [rime_facts::work::UnitSeconds]
     Source: 'crates/rime-facts/src/work.rs'

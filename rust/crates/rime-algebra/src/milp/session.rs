@@ -2,6 +2,7 @@
 //! constraint construction, binary no-good cuts, exact reply verification, and global optimality
 //! certification vs feasible-only tracking.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use rime_facts::exact::ExactSum;
@@ -10,9 +11,11 @@ use rime_facts::work::{Work, step_latency};
 use crate::engine::AlgebraError;
 use crate::extract::{
     CertOutcome, ExactCost, ExactExtraction, ExtractGraph, ExtractionResult, FEASIBLE_SLACK,
-    SparseMilpBase, certify_optimal_choice_outcome, cmp_sums, exactly,
-    extract_exact_dag_monotone_slice,
+    SparseMilpBase, UNCHOSEN, certify_optimal_choice_outcome, cmp_sums, exactly,
+    extract_exact_dag_monotone_slice_with_trace, prune_and_rank_acyclic,
 };
+#[cfg(test)]
+use crate::extract::extract_exact_dag_monotone_slice;
 use crate::milp::{MilpOracle, MilpProblem};
 use crate::pricing::{
     ChunkCriticalPathEvaluator, ChunkPriceSpec, PriceSchedule, PricingFailure, RegionPriceSpec,
@@ -20,8 +23,9 @@ use crate::pricing::{
     check_chunk_choice_with_problem, check_region_choice_with_problem, lower_bound_margin_down,
     lower_div_real, raw_work_milp_level, reported_extra, schedule_certifiability,
 };
-use crate::validate::choice::{Choice, ChoiceProblem};
+use crate::validate::choice::{Choice, ChoiceProblem, check_choice};
 use crate::validate::optimal::{LevelSpec, Objective};
+use crate::validate::search::{SearchTree, check_search_cover};
 
 /// Verified DAG choices, exact canonical cost/work, and optimality certification returned by
 /// `MilpSession::finish_choices` (decoupled from legacy `ExtractedTermArena` reconstruction).
@@ -581,218 +585,27 @@ impl MilpSession {
         )
     }
 
-    /// Builds a root-gadget `(ChoiceProblem, Objective, Choice)` proving that every feasible
-    /// rooted acyclic DAG `x != returned_choices` in `self.extract_graph` has directed-downward
-    /// lower bound `L_lo(x) >=_lex E_canon(returned_choices)`.
-    ///
-    /// By Kani-proved `L_lo(x)[l] <= E_canon(x)[l]` at every level `l` and componentwise
-    /// monotonicity of lexicographic order, a Lean-verified `validate::optimal::check_optimal`
-    /// acceptance on this gadget proves `E_canon(x) >=_lex E_canon(returned_choices)` for every
-    /// feasible DAG `x` of `self.extract_graph`, with no node-count ceiling.
+    #[cfg(test)]
     fn build_region_cert_gadget(
         &self,
         spec: &RegionPriceSpec,
         returned_choices: &BTreeMap<usize, usize>,
         returned_cost: &ExactCost,
     ) -> Option<(ChoiceProblem, Objective, Choice)> {
-        let num_levels = spec.num_levels();
-        if returned_cost.levels.len() != num_levels {
-            return None;
-        }
-        let mut piece_widths = Vec::with_capacity(num_levels);
-        let mut level_sum_base = Vec::with_capacity(num_levels);
-        let mut level_added_col = Vec::with_capacity(num_levels);
-        let mut sum_width = 0usize;
-        let mut levels = Vec::with_capacity(num_levels);
-        for (l, lvl) in returned_cost.levels.iter().enumerate() {
-            let w = lvl.summed.len();
-            let base = sum_width;
-            let pieces: Vec<usize> = (base..base + w).collect();
-            sum_width += w;
-            let has_added = match spec.schedule {
-                PriceSchedule::Fused | PriceSchedule::Walk => l == 0,
-                PriceSchedule::Carry => l == 0 || l == 2,
-            };
-            let added = if has_added {
-                let col = sum_width;
-                sum_width += 1;
-                Some(col)
-            } else {
-                None
-            };
-            piece_widths.push(w);
-            level_sum_base.push(base);
-            level_added_col.push(added);
-            levels.push(LevelSpec {
-                pieces,
-                peak: Some(l),
-                added,
-            });
-        }
-
-        let orig_nodes = self.extract_graph.nodes().len();
-        let orig_classes = self.extract_graph.num_classes();
-        let mut returned_nodes: Vec<usize> = returned_choices.values().copied().collect();
-        returned_nodes.sort_unstable();
-        returned_nodes.dedup();
-
-        // Collect individual nonzero `extra` terms of `returned_choices` so `n_inc`'s child leaves
-        // preserve `returned_cost.levels[l].added` as an exact unrounded `ExactSum`.
-        let mut inc_extras: Vec<(usize, f64)> = Vec::new();
-        for &nid in &returned_nodes {
-            let (_, reads_state, extra) = self.region_works.get(nid)?;
-            if *extra != 0.0 {
-                let lvl_idx = match spec.schedule {
-                    PriceSchedule::Fused | PriceSchedule::Walk => 0,
-                    PriceSchedule::Carry => {
-                        if *reads_state {
-                            0
-                        } else {
-                            2
-                        }
-                    }
-                };
-                inc_extras.push((lvl_idx, *extra));
-            }
-        }
-
-        let extra_leaf_count = inc_extras.len();
-        let gadget_root_class = orig_classes;
-        let total_classes = orig_classes + 1 + extra_leaf_count;
-        let n_real = orig_nodes;
-        let n_inc = orig_nodes + 1;
-        let total_nodes = orig_nodes + 2 + extra_leaf_count;
-
-        let mut node_owner = Vec::with_capacity(total_nodes);
-        let mut child_indptr = Vec::with_capacity(total_nodes + 1);
-        child_indptr.push(0);
-        let mut child_classes = Vec::new();
-        let mut sums = Vec::with_capacity(total_nodes);
-        let mut maxes = Vec::with_capacity(total_nodes);
-
-        // 1. Original e-graph nodes `0..orig_nodes`, priced with directed-downward `L_lo` + exact `extra`.
-        for nid in 0..orig_nodes {
-            let node = &self.extract_graph.nodes()[nid];
-            node_owner.push(node.owner);
-            child_classes.extend_from_slice(&node.unique_children);
-            child_indptr.push(child_classes.len());
-            let (done, reads_state, extra) = &self.region_works[nid];
-            let mut s_row = vec![0.0; sum_width];
-            let mut m_row = vec![0.0; num_levels];
-            for l in 0..num_levels {
-                let (pieces_lo, peak_lo, _) = raw_work_milp_level(
-                    &spec.target,
-                    spec.schedule,
-                    done,
-                    *reads_state,
-                    *extra,
-                    l,
-                    1.0,
-                    true,
-                );
-                if pieces_lo.len() != piece_widths[l] {
-                    return None;
-                }
-                let base = level_sum_base[l];
-                s_row[base..base + pieces_lo.len()].copy_from_slice(&pieces_lo);
-                m_row[l] = peak_lo;
-                if let Some(col) = level_added_col[l] {
-                    let add = match spec.schedule {
-                        PriceSchedule::Fused | PriceSchedule::Walk => *extra,
-                        PriceSchedule::Carry => {
-                            if (l == 0 && *reads_state) || (l == 2 && !*reads_state) {
-                                *extra
-                            } else {
-                                0.0
-                            }
-                        }
-                    };
-                    s_row[col] = add;
-                }
-            }
-            sums.push(s_row);
-            maxes.push(m_row);
-        }
-
-        // 2. `n_real` (owner `gadget_root_class`, child `[self.root_class]`, zero own cost).
-        node_owner.push(gadget_root_class);
-        child_classes.push(self.root_class);
-        child_indptr.push(child_classes.len());
-        sums.push(vec![0.0; sum_width]);
-        maxes.push(vec![0.0; num_levels]);
-
-        // 3. `n_inc` (owner `gadget_root_class`, exact `returned_cost` pieces & peak; children = extra leaves).
-        node_owner.push(gadget_root_class);
-        for i in 0..extra_leaf_count {
-            child_classes.push(orig_classes + 1 + i);
-        }
-        child_indptr.push(child_classes.len());
-        let mut inc_s_row = vec![0.0; sum_width];
-        let mut inc_m_row = vec![0.0; num_levels];
-        for (l, (lvl, &base)) in returned_cost
-            .levels
-            .iter()
-            .zip(level_sum_base.iter())
-            .enumerate()
-        {
-            for (q, exact_piece) in lvl.summed.iter().enumerate() {
-                let v = exact_piece.finish();
-                if cmp_sums(&exactly(v), exact_piece) != std::cmp::Ordering::Equal {
-                    return None;
-                }
-                inc_s_row[base + q] = v;
-            }
-            inc_m_row[l] = lvl.peak;
-        }
-        sums.push(inc_s_row);
-        maxes.push(inc_m_row);
-
-        // 4. Extra-carrier leaves for `n_inc`.
-        for (i, &(lvl_idx, ex)) in inc_extras.iter().enumerate() {
-            let cls = orig_classes + 1 + i;
-            node_owner.push(cls);
-            child_indptr.push(child_classes.len());
-            let mut s_row = vec![0.0; sum_width];
-            if let Some(col) = level_added_col[lvl_idx] {
-                s_row[col] = ex;
-            }
-            sums.push(s_row);
-            maxes.push(vec![0.0; num_levels]);
-        }
-
-        // Exclude `{n_real} ∪ returned_nodes` because `returned_choices` itself has `E_canon == E_canon`.
-        let mut cut_nodes = Vec::with_capacity(1 + returned_nodes.len());
-        cut_nodes.push(n_real);
-        cut_nodes.extend_from_slice(&returned_nodes);
-        let cut_indptr = vec![0, cut_nodes.len()];
-
-        let problem = ChoiceProblem {
-            num_classes: total_classes,
-            node_owner,
-            child_indptr,
-            child_classes,
-            roots: vec![gadget_root_class],
-            cut_indptr,
-            cut_nodes,
-            sum_width,
-            sums,
-            max_width: num_levels,
-            maxes,
-        };
-
-        let mut chosen = vec![None; total_classes];
-        let mut rank = vec![0usize; total_classes];
-        chosen[gadget_root_class] = Some(n_inc);
-        rank[gadget_root_class] = if extra_leaf_count > 0 { 1 } else { 0 };
-        for i in 0..extra_leaf_count {
-            chosen[orig_classes + 1 + i] = Some(orig_nodes + 2 + i);
-            rank[orig_classes + 1 + i] = 0;
-        }
-        Some((problem, Objective { levels }, Choice { chosen, rank }))
+        build_region_cert_gadget_for(
+            &self.extract_graph,
+            &self.region_works,
+            spec,
+            self.root_class,
+            returned_choices,
+            returned_cost,
+        )
     }
 
-    /// Independently certifies in pure Rust that NO feasible rooted acyclic DAG in
-    /// `self.extract_graph` has strictly cheaper canonical cost than `(returned_choices, returned_cost)`.
+    /// Independently certifies through Lean-proved `validate::optimal::check_optimal` or
+    /// `validate::search::check_search_cover` that NO feasible rooted acyclic DAG in
+    /// `self.extract_graph` has strictly cheaper canonical cost than
+    /// `(returned_choices, returned_cost)`.
     ///
     /// Immune to BOTH numerical `1e-6` solver tolerances (e.g. two alternatives separated by `2^-24`)
     /// AND spoofed caller-supplied dual bounds (`dual_bound = opt_value`), and strictly refuses to
@@ -805,124 +618,47 @@ impl MilpSession {
         oracle: Option<&dyn MilpOracle>,
     ) -> Result<bool, AlgebraError> {
         // 1. Never certify a returned DAG that is strictly dearer than a known feasible DAG!
-        if returned_cost.cmp_exact(opt_cost) == std::cmp::Ordering::Greater {
+        if returned_cost.cmp_exact(opt_cost) == Ordering::Greater {
             return Ok(false);
         }
         if !self.can_certify_lb || !self.solver_within_tol {
             return Ok(false);
         }
-        // 2. Exact `O(1)` nonnegative floor, Lean-verified LP-dual `BranchCert`, or residual B&B.
-        // Scale verification budgets with graph size rather than imposing a fixed 512-node cap,
-        // and short-circuit immediately if a strictly cheaper feasible DAG is discovered.
         let n_nodes = self.extract_graph.nodes().len();
         let cert_node_budget = n_nodes.saturating_mul(32).max(512);
         let verify_step_budget = n_nodes.saturating_mul(256).max(4_096);
-        // Every level's value exactly zero (`cmp_sums`: an unpayable `+inf` level is not).
-        let zero = ExactSum::new();
-        let all_zero = returned_cost
-            .levels
-            .iter()
-            .all(|lvl| cmp_sums(&lvl.value(), &zero) == std::cmp::Ordering::Equal);
         if let Some(ref spec) = self.region_spec {
-            let mut evaluator = RegionRawWorkEvaluator::new(spec, &self.region_works);
-            if evaluator.can_prune() && all_zero {
-                return Ok(true);
-            }
-            // Prefer Lean-verified `validate::optimal::check_optimal` via LP duals.
-            if oracle.is_some()
-                && evaluator.can_prune()
-                && let Some((gadget_p, gadget_obj, inc_choice)) =
-                    self.build_region_cert_gadget(spec, returned_choices, returned_cost)
-            {
-                match certify_optimal_choice_outcome(
-                    &gadget_p,
-                    &gadget_obj,
-                    &inc_choice,
-                    oracle,
-                    cert_node_budget,
-                ) {
-                    CertOutcome::Certified(_) => return Ok(true),
-                    // A gadget `Suboptimal` outcome can arise solely because `raw_work_milp_level`
-                    // rounds alternative costs down below an exact canonical tie; fall through to
-                    // exact canonical B&B for all non-certified gadget outcomes.
-                    CertOutcome::Suboptimal | CertOutcome::Incomplete | CertOutcome::Invalid => {}
-                }
-            }
-            let mut chosen_nodes: Vec<usize> = returned_choices.values().copied().collect();
-            chosen_nodes.sort_unstable();
-            chosen_nodes.dedup();
-            let seed = ExtractionResult {
-                chosen_by_class: returned_choices.clone(),
-                chosen_nodes,
-                total_cost: returned_cost.clone(),
-            };
-            let failed = PricingFailure::default();
-            let can_prune = evaluator.can_prune();
-            let solved = extract_exact_dag_monotone_slice(
+            return certify_region_globally_optimal(
                 &self.extract_graph,
+                &self.region_works,
+                spec,
                 self.root_class,
+                returned_choices,
+                returned_cost,
+                oracle,
+                None,
+                cert_node_budget,
                 verify_step_budget,
-                can_prune,
-                seed,
-                |_chosen, nodes, len, out| evaluator.eval_into(&nodes[..len], out),
-                |_chosen, nodes| failed.cost(spec.sum_nodes_to_cost(&self.region_works, nodes)),
             );
-            evaluator.failure()?;
-            failed.checked()?;
-            return Ok(matches!(
-                solved,
-                Some(ExactExtraction::Solved(ref best))
-                    if best.total_cost.cmp_exact(returned_cost) != std::cmp::Ordering::Less
-            ));
         }
         if let Some(ref cspec) = self.chunk_spec {
-            let mut evaluator = ChunkCriticalPathEvaluator::new(
-                &self.extract_graph,
+            let p = ChunkCertPricing {
+                graph: &self.extract_graph,
+                chunk_works: &self.chunk_works,
                 cspec,
-                &self.chunk_works,
-            );
-            if evaluator.can_prune() && all_zero {
-                return Ok(true);
-            }
-            let mut chosen_nodes: Vec<usize> = returned_choices.values().copied().collect();
-            chosen_nodes.sort_unstable();
-            chosen_nodes.dedup();
-            let seed = ExtractionResult {
-                chosen_by_class: returned_choices.clone(),
-                chosen_nodes,
-                total_cost: returned_cost.clone(),
+                root_class: self.root_class,
             };
-            let failed = PricingFailure::default();
-            let can_prune = evaluator.can_prune();
-            let solved = extract_exact_dag_monotone_slice(
+            return certify_globally_optimal(
                 &self.extract_graph,
                 self.root_class,
+                returned_choices,
+                returned_cost,
+                oracle,
+                None,
+                cert_node_budget,
                 verify_step_budget,
-                can_prune,
-                seed,
-                |chosen_by_cls, nodes, len, out| {
-                    evaluator.eval_into(chosen_by_cls, &nodes[..len], self.root_class, out)
-                },
-                |chosen_by_cls, _nodes| {
-                    failed.cost(
-                        cspec
-                            .price_dag_work_and_cost(
-                                &self.extract_graph,
-                                &self.chunk_works,
-                                chosen_by_cls,
-                                self.root_class,
-                            )
-                            .map(|(_, cost)| cost),
-                    )
-                },
+                &p,
             );
-            evaluator.failure()?;
-            failed.checked()?;
-            return Ok(matches!(
-                solved,
-                Some(ExactExtraction::Solved(ref best))
-                    if best.total_cost.cmp_exact(returned_cost) != std::cmp::Ordering::Less
-            ));
         }
         Ok(false)
     }
@@ -1730,6 +1466,605 @@ impl MilpSession {
         })
     }
 
+}
+
+fn cmp_exact_sum_slices(a: &[ExactSum], b: &[ExactSum]) -> Ordering {
+    for (x, y) in a.iter().zip(b.iter()) {
+        let ord = cmp_sums(x, y);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Shared root-gadget `(ChoiceProblem, Objective, Choice)` builder proving that every feasible
+/// rooted acyclic DAG `x != returned_choices` in `graph` has directed-downward lower bound
+/// `L_lo(x) >=_lex E_canon(returned_choices)`.
+#[allow(clippy::too_many_arguments)]
+fn build_cert_gadget_from_rows<F>(
+    graph: &ExtractGraph,
+    root_class: usize,
+    returned_choices: &BTreeMap<usize, usize>,
+    returned_cost: &ExactCost,
+    num_levels: usize,
+    has_added_level: impl Fn(usize) -> bool,
+    inc_extras: Vec<(usize, f64)>,
+    mut node_level_lo: F,
+) -> Option<(ChoiceProblem, Objective, Choice)>
+where
+    F: FnMut(usize, usize) -> (Vec<f64>, f64, f64),
+{
+    if returned_cost.levels.len() != num_levels {
+        return None;
+    }
+    let mut piece_widths = Vec::with_capacity(num_levels);
+    let mut level_sum_base = Vec::with_capacity(num_levels);
+    let mut level_added_col = Vec::with_capacity(num_levels);
+    let mut sum_width = 0usize;
+    let mut levels = Vec::with_capacity(num_levels);
+    for (l, lvl) in returned_cost.levels.iter().enumerate() {
+        let w = lvl.summed.len();
+        let base = sum_width;
+        let pieces: Vec<usize> = (base..base + w).collect();
+        sum_width += w;
+        let added = if has_added_level(l) {
+            let col = sum_width;
+            sum_width += 1;
+            Some(col)
+        } else {
+            None
+        };
+        piece_widths.push(w);
+        level_sum_base.push(base);
+        level_added_col.push(added);
+        levels.push(LevelSpec {
+            pieces,
+            peak: Some(l),
+            added,
+        });
+    }
+
+    let orig_nodes = graph.nodes().len();
+    let orig_classes = graph.num_classes();
+    let mut returned_nodes: Vec<usize> = returned_choices.values().copied().collect();
+    returned_nodes.sort_unstable();
+    returned_nodes.dedup();
+
+    let extra_leaf_count = inc_extras.len();
+    let gadget_root_class = orig_classes;
+    let total_classes = orig_classes + 1 + extra_leaf_count;
+    let n_real = orig_nodes;
+    let n_inc = orig_nodes + 1;
+    let total_nodes = orig_nodes + 2 + extra_leaf_count;
+
+    let mut node_owner = Vec::with_capacity(total_nodes);
+    let mut child_indptr = Vec::with_capacity(total_nodes + 1);
+    child_indptr.push(0);
+    let mut child_classes = Vec::new();
+    let mut sums = Vec::with_capacity(total_nodes);
+    let mut maxes = Vec::with_capacity(total_nodes);
+
+    for nid in 0..orig_nodes {
+        let node = &graph.nodes()[nid];
+        node_owner.push(node.owner);
+        child_classes.extend_from_slice(&node.unique_children);
+        child_indptr.push(child_classes.len());
+        let mut s_row = vec![0.0; sum_width];
+        let mut m_row = vec![0.0; num_levels];
+        for l in 0..num_levels {
+            let (pieces_lo, peak_lo, add_lo) = node_level_lo(nid, l);
+            if pieces_lo.len() != piece_widths[l] {
+                return None;
+            }
+            let base = level_sum_base[l];
+            s_row[base..base + pieces_lo.len()].copy_from_slice(&pieces_lo);
+            m_row[l] = peak_lo;
+            if let Some(col) = level_added_col[l] {
+                s_row[col] = add_lo;
+            }
+        }
+        sums.push(s_row);
+        maxes.push(m_row);
+    }
+
+    node_owner.push(gadget_root_class);
+    child_classes.push(root_class);
+    child_indptr.push(child_classes.len());
+    sums.push(vec![0.0; sum_width]);
+    maxes.push(vec![0.0; num_levels]);
+
+    node_owner.push(gadget_root_class);
+    for i in 0..extra_leaf_count {
+        child_classes.push(orig_classes + 1 + i);
+    }
+    child_indptr.push(child_classes.len());
+    let mut inc_s_row = vec![0.0; sum_width];
+    let mut inc_m_row = vec![0.0; num_levels];
+    for (l, (lvl, &base)) in returned_cost
+        .levels
+        .iter()
+        .zip(level_sum_base.iter())
+        .enumerate()
+    {
+        for (q, exact_piece) in lvl.summed.iter().enumerate() {
+            let v = exact_piece.finish();
+            if cmp_sums(&exactly(v), exact_piece) != Ordering::Equal {
+                return None;
+            }
+            inc_s_row[base + q] = v;
+        }
+        inc_m_row[l] = lvl.peak;
+    }
+    sums.push(inc_s_row);
+    maxes.push(inc_m_row);
+
+    for (i, &(lvl_idx, ex)) in inc_extras.iter().enumerate() {
+        let cls = orig_classes + 1 + i;
+        node_owner.push(cls);
+        child_indptr.push(child_classes.len());
+        let mut s_row = vec![0.0; sum_width];
+        if let Some(col) = level_added_col[lvl_idx] {
+            s_row[col] = ex;
+        }
+        sums.push(s_row);
+        maxes.push(vec![0.0; num_levels]);
+    }
+
+    let mut cut_nodes = Vec::with_capacity(1 + returned_nodes.len());
+    cut_nodes.push(n_real);
+    cut_nodes.extend_from_slice(&returned_nodes);
+    let cut_indptr = vec![0, cut_nodes.len()];
+
+    let problem = ChoiceProblem {
+        num_classes: total_classes,
+        node_owner,
+        child_indptr,
+        child_classes,
+        roots: vec![gadget_root_class],
+        cut_indptr,
+        cut_nodes,
+        sum_width,
+        sums,
+        max_width: num_levels,
+        maxes,
+    };
+
+    let mut chosen = vec![None; total_classes];
+    let mut rank = vec![0usize; total_classes];
+    chosen[gadget_root_class] = Some(n_inc);
+    rank[gadget_root_class] = if extra_leaf_count > 0 { 1 } else { 0 };
+    for i in 0..extra_leaf_count {
+        chosen[orig_classes + 1 + i] = Some(orig_nodes + 2 + i);
+        rank[orig_classes + 1 + i] = 0;
+    }
+    Some((problem, Objective { levels }, Choice { chosen, rank }))
+}
+
+fn sorted_unique_nodes(returned_choices: &BTreeMap<usize, usize>) -> Vec<usize> {
+    let mut returned_nodes: Vec<usize> = returned_choices.values().copied().collect();
+    returned_nodes.sort_unstable();
+    returned_nodes.dedup();
+    returned_nodes
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_region_cert_gadget_for(
+    graph: &ExtractGraph,
+    region_works: &[(Work, bool, f64)],
+    spec: &RegionPriceSpec,
+    root_class: usize,
+    returned_choices: &BTreeMap<usize, usize>,
+    returned_cost: &ExactCost,
+) -> Option<(ChoiceProblem, Objective, Choice)> {
+    let mut inc_extras: Vec<(usize, f64)> = Vec::new();
+    for nid in sorted_unique_nodes(returned_choices) {
+        let (_, reads_state, extra) = region_works.get(nid)?;
+        if *extra != 0.0 {
+            let lvl_idx = match spec.schedule {
+                PriceSchedule::Fused | PriceSchedule::Walk => 0,
+                PriceSchedule::Carry => if *reads_state { 0 } else { 2 },
+            };
+            inc_extras.push((lvl_idx, *extra));
+        }
+    }
+    build_cert_gadget_from_rows(
+        graph,
+        root_class,
+        returned_choices,
+        returned_cost,
+        spec.num_levels(),
+        |l| match spec.schedule {
+            PriceSchedule::Fused | PriceSchedule::Walk => l == 0,
+            PriceSchedule::Carry => l == 0 || l == 2,
+        },
+        inc_extras,
+        |nid, l| {
+            let (done, reads_state, extra) = &region_works[nid];
+            let (pieces_lo, peak_lo, _) = raw_work_milp_level(
+                &spec.target,
+                spec.schedule,
+                done,
+                *reads_state,
+                *extra,
+                l,
+                1.0,
+                true,
+            );
+            let add_lo = match spec.schedule {
+                PriceSchedule::Fused | PriceSchedule::Walk => *extra,
+                PriceSchedule::Carry => {
+                    if (l == 0 && *reads_state) || (l == 2 && !*reads_state) {
+                        *extra
+                    } else {
+                        0.0
+                    }
+                }
+            };
+            (pieces_lo, peak_lo, add_lo)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_chunk_cert_gadget_for(
+    graph: &ExtractGraph,
+    chunk_works: &[(Work, f64)],
+    spec: &ChunkPriceSpec,
+    root_class: usize,
+    returned_choices: &BTreeMap<usize, usize>,
+    returned_cost: &ExactCost,
+) -> Option<(ChoiceProblem, Objective, Choice)> {
+    let mut inc_extras: Vec<(usize, f64)> = Vec::new();
+    for nid in sorted_unique_nodes(returned_choices) {
+        let (_, extra) = chunk_works.get(nid)?;
+        if *extra != 0.0 {
+            inc_extras.push((0, *extra));
+        }
+    }
+    let eff_sched = spec.effective_schedule();
+    build_cert_gadget_from_rows(
+        graph,
+        root_class,
+        returned_choices,
+        returned_cost,
+        2,
+        |l| l == 0,
+        inc_extras,
+        |nid, l| {
+            let (done, extra) = &chunk_works[nid];
+            let (pieces_lo, peak_lo, _) = raw_work_milp_level(
+                &spec.target,
+                eff_sched,
+                done,
+                false,
+                *extra,
+                l,
+                1.0,
+                false,
+            );
+            (pieces_lo, peak_lo, *extra)
+        },
+    )
+}
+
+/// Certifies that `returned_choices` is globally optimal for a `RegionPriceSpec` strictly through
+/// Pricing callbacks shared by [`certify_globally_optimal`] across region (`RegionPriceSpec`) and
+/// chunk (`ChunkPriceSpec`) certification paths.
+trait CertPricing {
+    type Evaluator;
+
+    fn choice_problem(&self) -> ChoiceProblem;
+    fn make_evaluator(&self) -> Self::Evaluator;
+    fn can_prune(eval: &Self::Evaluator) -> bool;
+    fn build_gadget(
+        &self,
+        returned_choices: &BTreeMap<usize, usize>,
+        returned_cost: &ExactCost,
+    ) -> Option<(ChoiceProblem, Objective, Choice)>;
+    fn val_levels(&self, returned_cost: &ExactCost) -> usize;
+    fn eval_partial(
+        &self,
+        eval: &mut Self::Evaluator,
+        chosen_by_cls: &[usize],
+        nodes: &[usize],
+        out: &mut [ExactSum],
+    );
+    fn eval_complete(
+        &self,
+        chosen_by_cls: &BTreeMap<usize, usize>,
+        nodes: &[usize],
+    ) -> Result<ExactCost, rime_facts::FactsError>;
+    fn failure(eval: &Self::Evaluator) -> Result<(), rime_facts::FactsError>;
+}
+
+/// Shared global-optimality certifier for both region and chunk DAG extraction.
+///
+/// Trust boundary:
+/// - Feasibility of `returned_choices` is verified by Lean-proved `validate::choice::check_choice`.
+/// - Primary path: Lean-proved `validate::optimal::check_optimal` (exact LP-dual / Lagrangian
+///   bounds, including zero-cost single-leaf proofs without an LP oracle).
+/// - Secondary path (exact canonical ties / near-ties where `L_lo` undercuts `E_canon`, or
+///   non-monotone chains where `can_prune == false`): Lean-proved `validate::search::check_search_cover`
+///   proves every rooted feasible acyclic choice matches a returned leaf. Complete leaves are
+///   checked by exact `ExactCost` comparison (`allow_pruned == false` rests on zero evaluator
+///   monotonicity assumptions). When `allow_pruned == true` (`can_prune == true`), pruned leaves
+///   rely on per-level subset monotonicity of `eval_partial` checked by `can_prune()`.
+#[allow(clippy::too_many_arguments)]
+fn certify_globally_optimal<P: CertPricing>(
+    graph: &ExtractGraph,
+    root_class: usize,
+    returned_choices: &BTreeMap<usize, usize>,
+    returned_cost: &ExactCost,
+    oracle: Option<&dyn MilpOracle>,
+    precomputed_trace: Option<&SearchTree>,
+    cert_node_budget: usize,
+    verify_step_budget: usize,
+    pricing: &P,
+) -> Result<bool, AlgebraError> {
+    let choice_problem = pricing.choice_problem();
+    let Some((_, ret_choice)) = prune_and_rank_acyclic(graph, root_class, returned_choices) else {
+        return Ok(false);
+    };
+    if check_choice(&choice_problem, &ret_choice).is_err() {
+        return Ok(false);
+    }
+
+    let mut evaluator = pricing.make_evaluator();
+    let can_prune = P::can_prune(&evaluator);
+
+    if can_prune
+        && let Some((gadget_p, gadget_obj, inc_choice)) =
+            pricing.build_gadget(returned_choices, returned_cost)
+        && matches!(
+            certify_optimal_choice_outcome(
+                &gadget_p,
+                &gadget_obj,
+                &inc_choice,
+                oracle,
+                cert_node_budget,
+            ),
+            CertOutcome::Certified(_)
+        )
+    {
+        return Ok(true);
+    }
+
+    let owned_trace: Option<SearchTree> = if precomputed_trace.is_some() {
+        None
+    } else {
+        let mut chosen_nodes: Vec<usize> = returned_choices.values().copied().collect();
+        chosen_nodes.sort_unstable();
+        chosen_nodes.dedup();
+        let seed = ExtractionResult {
+            chosen_by_class: returned_choices.clone(),
+            chosen_nodes,
+            total_cost: returned_cost.clone(),
+        };
+        let failed = PricingFailure::default();
+        let solved = extract_exact_dag_monotone_slice_with_trace(
+            graph,
+            root_class,
+            verify_step_budget,
+            can_prune,
+            seed,
+            |chosen_by_cls, nodes, len, out| {
+                pricing.eval_partial(&mut evaluator, chosen_by_cls, &nodes[..len], out)
+            },
+            |chosen_by_cls, nodes| failed.cost(pricing.eval_complete(chosen_by_cls, nodes)),
+        );
+        P::failure(&evaluator)?;
+        failed.checked()?;
+        match solved {
+            Some((ExactExtraction::Solved(ref best), Some(trace)))
+                if best.total_cost.cmp_exact(returned_cost) != Ordering::Less =>
+            {
+                Some(trace)
+            }
+            _ => return Ok(false),
+        }
+    };
+    let Some(trace) = precomputed_trace.or(owned_trace.as_ref()) else {
+        return Ok(false);
+    };
+    let Ok(leaves) = check_search_cover(&choice_problem, trace, can_prune) else {
+        return Ok(false);
+    };
+    let val_levels = pricing.val_levels(returned_cost);
+    let ret_vals: Vec<ExactSum> = (0..val_levels).map(|i| returned_cost.value_at(i)).collect();
+    let mut cur_vals = vec![ExactSum::new(); val_levels];
+    let mut chosen_by_cls = vec![UNCHOSEN; graph.num_classes()];
+    for leaf in &leaves {
+        chosen_by_cls.fill(UNCHOSEN);
+        let mut clash = false;
+        let mut chosen_map = BTreeMap::new();
+        for &nid in &leaf.chosen_nodes {
+            let owner = graph.nodes()[nid].owner;
+            if chosen_by_cls[owner] != UNCHOSEN {
+                clash = true;
+                break;
+            }
+            chosen_by_cls[owner] = nid;
+            chosen_map.insert(owner, nid);
+        }
+        if clash {
+            // No feasible choice can take two distinct nodes of the same class; this leaf is empty.
+            continue;
+        }
+        if leaf.complete {
+            let leaf_cost = pricing
+                .eval_complete(&chosen_map, &leaf.chosen_nodes)
+                .map_err(AlgebraError::Facts)?;
+            if leaf_cost.cmp_exact(returned_cost) == Ordering::Less {
+                return Ok(false);
+            }
+        } else {
+            if !can_prune {
+                return Ok(false);
+            }
+            pricing.eval_partial(&mut evaluator, &chosen_by_cls, &leaf.chosen_nodes, &mut cur_vals);
+            if cmp_exact_sum_slices(&cur_vals, &ret_vals) == Ordering::Less {
+                return Ok(false);
+            }
+        }
+    }
+    P::failure(&evaluator)?;
+    Ok(true)
+}
+
+struct RegionCertPricing<'a> {
+    graph: &'a ExtractGraph,
+    region_works: &'a [(Work, bool, f64)],
+    spec: &'a RegionPriceSpec,
+    root_class: usize,
+}
+
+impl<'a> CertPricing for RegionCertPricing<'a> {
+    type Evaluator = RegionRawWorkEvaluator<'a>;
+
+    fn choice_problem(&self) -> ChoiceProblem {
+        build_region_choice_problem(
+            self.graph,
+            self.region_works,
+            self.root_class,
+            self.spec.schedule == PriceSchedule::Carry,
+            &[],
+        )
+    }
+
+    fn make_evaluator(&self) -> Self::Evaluator {
+        RegionRawWorkEvaluator::new(self.spec, self.region_works)
+    }
+
+    fn can_prune(eval: &Self::Evaluator) -> bool {
+        eval.can_prune()
+    }
+
+    fn build_gadget(
+        &self,
+        returned_choices: &BTreeMap<usize, usize>,
+        returned_cost: &ExactCost,
+    ) -> Option<(ChoiceProblem, Objective, Choice)> {
+        build_region_cert_gadget_for(
+            self.graph,
+            self.region_works,
+            self.spec,
+            self.root_class,
+            returned_choices,
+            returned_cost,
+        )
+    }
+
+    fn val_levels(&self, returned_cost: &ExactCost) -> usize {
+        self.spec.num_levels().max(returned_cost.levels.len())
+    }
+
+    fn eval_partial(
+        &self,
+        eval: &mut Self::Evaluator,
+        _chosen_by_cls: &[usize],
+        nodes: &[usize],
+        out: &mut [ExactSum],
+    ) {
+        eval.eval_into(nodes, out);
+    }
+
+    fn eval_complete(
+        &self,
+        _chosen_by_cls: &BTreeMap<usize, usize>,
+        nodes: &[usize],
+    ) -> Result<ExactCost, rime_facts::FactsError> {
+        self.spec.sum_nodes_to_cost(self.region_works, nodes)
+    }
+
+    fn failure(eval: &Self::Evaluator) -> Result<(), rime_facts::FactsError> {
+        eval.failure()
+    }
+}
+
+struct ChunkCertPricing<'a> {
+    graph: &'a ExtractGraph,
+    chunk_works: &'a [(Work, f64)],
+    cspec: &'a ChunkPriceSpec,
+    root_class: usize,
+}
+
+impl<'a> CertPricing for ChunkCertPricing<'a> {
+    type Evaluator = ChunkCriticalPathEvaluator<'a>;
+
+    fn choice_problem(&self) -> ChoiceProblem {
+        build_chunk_choice_problem(self.graph, self.chunk_works, self.root_class, &[])
+    }
+
+    fn make_evaluator(&self) -> Self::Evaluator {
+        ChunkCriticalPathEvaluator::new(self.graph, self.cspec, self.chunk_works)
+    }
+
+    fn can_prune(eval: &Self::Evaluator) -> bool {
+        eval.can_prune()
+    }
+
+    fn build_gadget(
+        &self,
+        returned_choices: &BTreeMap<usize, usize>,
+        returned_cost: &ExactCost,
+    ) -> Option<(ChoiceProblem, Objective, Choice)> {
+        build_chunk_cert_gadget_for(
+            self.graph,
+            self.chunk_works,
+            self.cspec,
+            self.root_class,
+            returned_choices,
+            returned_cost,
+        )
+    }
+
+    fn val_levels(&self, returned_cost: &ExactCost) -> usize {
+        2usize.max(returned_cost.levels.len())
+    }
+
+    fn eval_partial(
+        &self,
+        eval: &mut Self::Evaluator,
+        chosen_by_cls: &[usize],
+        nodes: &[usize],
+        out: &mut [ExactSum],
+    ) {
+        eval.eval_into(chosen_by_cls, nodes, self.root_class, out);
+    }
+
+    fn eval_complete(
+        &self,
+        chosen_by_cls: &BTreeMap<usize, usize>,
+        _nodes: &[usize],
+    ) -> Result<ExactCost, rime_facts::FactsError> {
+        self.cspec
+            .price_dag_work_and_cost(self.graph, self.chunk_works, chosen_by_cls, self.root_class)
+            .map(|(_, cost)| cost)
+    }
+
+    fn failure(eval: &Self::Evaluator) -> Result<(), rime_facts::FactsError> {
+        eval.failure()
+    }
+}
+
+/// Certifies that `returned_choices` is globally optimal for a `RegionPriceSpec` via
+/// [`certify_globally_optimal`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn certify_region_globally_optimal(
+    graph: &ExtractGraph,
+    region_works: &[(Work, bool, f64)],
+    spec: &RegionPriceSpec,
+    root_class: usize,
+    returned_choices: &BTreeMap<usize, usize>,
+    returned_cost: &ExactCost,
+    oracle: Option<&dyn MilpOracle>,
+    precomputed_trace: Option<&SearchTree>,
+    cert_node_budget: usize,
+    verify_step_budget: usize,
+) -> Result<bool, AlgebraError> {
+    let p = RegionCertPricing { graph, region_works, spec, root_class };
+    certify_globally_optimal(graph, root_class, returned_choices, returned_cost, oracle, precomputed_trace, cert_node_budget, verify_step_budget, &p)
 }
 
 #[cfg(test)]
@@ -3317,11 +3652,43 @@ mod tests {
             let obj: f64 = (0..step.width).map(|j| step.cost_vec[j] * sol[j]).sum();
             sess.submit_solution(obj, &sol, Some(obj)).unwrap();
         }
-        // Checked finalization with an oracle must fall through to canonical B&B and certify `n_a`.
+        // Checked finalization with an oracle must fall through to canonical B&B + Lean-proved
+        // `check_search_cover` and certify `n_a`.
         let outcome = sess
             .finish_choices_with_oracle(true, true, Some(&NoLpOracle))
             .expect("canonical tie must remain certified when oracle gadget undercuts");
         assert!(outcome.certified_global);
         assert_eq!(outcome.total_cost, exact_cost);
+
+        // Tampered search-cover witness (omitting the second alternative) must be rejected by
+        // `certify_region_globally_optimal` when `check_optimal` undercuts.
+        let tampered_tree = crate::validate::search::SearchTree {
+            nodes: vec![
+                crate::validate::search::SearchNode::Split(n_a),
+                crate::validate::search::SearchNode::Infeasible(
+                    crate::validate::search::SearchRow::Root(0),
+                ),
+                crate::validate::search::SearchNode::Complete,
+            ],
+            cycle_indptr: vec![0],
+            cycle_nodes: vec![],
+        };
+        let certified_tampered = certify_region_globally_optimal(
+            &g,
+            &sess.region_works,
+            &spec,
+            0,
+            &BTreeMap::from([(0, n_a)]),
+            &exact_cost,
+            Some(&NoLpOracle),
+            Some(&tampered_tree),
+            64,
+            64,
+        )
+        .unwrap();
+        assert!(
+            !certified_tampered,
+            "tampered search-cover tree omitting AltB must never certify"
+        );
     }
 }

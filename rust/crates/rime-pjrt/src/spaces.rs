@@ -47,7 +47,7 @@ fn spread(program: &Program, node: &Node, hosted: &mut HashSet<Value>) {
         Op::Place(Space::PinnedHost) => {
             hosted.insert(node.results[0]);
         }
-        op if (op.is_move() || matches!(op, Op::Bitcast | Op::Constrain(_))) && is(hosted, &node.operands[0]) => {
+        op if (op.is_move() || matches!(op, Op::Bitcast | Op::BitcastBytes | Op::Constrain(_))) && is(hosted, &node.operands[0]) => {
             hosted.insert(node.results[0]);
         }
         Op::Same | Op::Barrier => {
@@ -82,7 +82,7 @@ fn spread(program: &Program, node: &Node, hosted: &mut HashSet<Value>) {
 /// Whether `op` only moves its operand number `nth`, without computing with its elements.
 const fn moves(op: &Op, nth: usize) -> bool {
     match op {
-        Op::Place(_) | Op::Bitcast | Op::Constrain(_) | Op::Same | Op::Barrier | Op::While { .. } => true,
+        Op::Place(_) | Op::Bitcast | Op::BitcastBytes | Op::Constrain(_) | Op::Same | Op::Barrier | Op::While { .. } => true,
         Op::DynamicUpdateSlice => nth < 2,
         op => op.is_move() && nth == 0,
     }

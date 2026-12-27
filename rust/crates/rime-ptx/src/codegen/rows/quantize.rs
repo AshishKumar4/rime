@@ -719,7 +719,7 @@ pub fn emit_block_quantize_ptx_with_options(
         opt_tag.push_str(&hooks_symbol_tag(Some(prog), None, &[]));
     }
 
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_rows_bquant_{}_{}_{}{}{}{}{}{}{}{}{}{}{}_{}",
         if is_fp4 { "nvfp4" } else { "mxfp8" },
         spec.io_dtype.tag(),
@@ -735,6 +735,14 @@ pub fn emit_block_quantize_ptx_with_options(
         if spec.uses_pdl { "_pdl" } else { "" },
         opt_tag,
         arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!(
+            "rime_rows_bquant_{}_{}",
+            if is_fp4 { "nvfp4" } else { "mxfp8" },
+            spec.io_dtype.tag()
+        ),
+        &spec_key,
     );
 
     let blk_shift = if is_fp4 { 4 } else { 5 };
@@ -1229,7 +1237,7 @@ fn emit_block_quantize_dual_ptx(
         Some(rt) => format!("_r{}", rt.tag()),
         None => String::new(),
     };
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_rows_bquant_mxfp8_{}_dual{}{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if spec.batched { "_b3" } else { "" },
@@ -1239,6 +1247,10 @@ fn emit_block_quantize_dual_ptx(
         if spec.tiled_scales_col { "_tc" } else { "" },
         if spec.uses_pdl { "_pdl" } else { "" },
         arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_rows_bquant_mxfp8_dual_{}", spec.io_dtype.tag()),
+        &spec_key,
     );
 
     let mut body = Vec::with_capacity(384);
@@ -1827,7 +1839,7 @@ pub fn emit_router_ptx_with_options(
         }
     }
 
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_rows_router_k{}_rn{}_cnt{}{}_{}{}_{}",
         top_k,
         u8::from(spec.renormalize),
@@ -1837,6 +1849,7 @@ pub fn emit_router_ptx_with_options(
         if spec.uses_pdl { "_pdl" } else { "" },
         arch,
     );
+    let kernel_name = crate::codegen::ir::kernel_symbol("rime_rows_router", &spec_key);
 
     let ex2 = if spec.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     let mut body = Vec::with_capacity(380);
@@ -2741,7 +2754,7 @@ pub fn emit_gather_row_ptx_with_facts(
     } else {
         String::new()
     };
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_rows_{}_{}{}_k{}_w{}_i{}{}_{}",
         if is_dot { "gather_dot" } else { "gather_sum" },
         spec.io_dtype.tag(),
@@ -2751,6 +2764,14 @@ pub fn emit_gather_row_ptx_with_facts(
         u8::from(spec.has_initial),
         if spec.uses_pdl { "_pdl" } else { "" },
         arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!(
+            "rime_rows_{}_{}",
+            if is_dot { "gather_dot" } else { "gather_sum" },
+            spec.io_dtype.tag()
+        ),
+        &spec_key,
     );
 
     let mut body = Vec::with_capacity(224);

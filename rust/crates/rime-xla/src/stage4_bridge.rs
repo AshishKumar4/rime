@@ -1,5 +1,5 @@
 //! Shared Stage 4 `FormalKernelAbi` launch certification, TMA descriptor derivation, layout
-//! validation, attention scalar/mask codecs, and plan/compile finalization for `librime_xla.a`
+//! validation, attention scalar/mask codecs, and plan/compile finalization for `librime_xla.so`
 //! (`#![forbid(unsafe_code)]`).
 //!
 //! Single source of truth shared by `stage4_rows`, `stage4_families`, `stage4_gemm`, and
@@ -1932,6 +1932,8 @@ pub(crate) fn finalize_stage4_plan_launches(
             }),
             splits: None,
             output_dims: Some(output_dims),
+            gemm_launch: None,
+            gemm_price: None,
         });
     }
 
@@ -2014,6 +2016,8 @@ pub(crate) fn finalize_stage4_plan_launches(
         }),
         output_dims: Some(output_dims),
         splits: None,
+        gemm_launch: None,
+        gemm_price: None,
     })
 }
 
