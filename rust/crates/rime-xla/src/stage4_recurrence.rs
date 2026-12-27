@@ -2632,7 +2632,7 @@ mod tests {
 
         // Explicit `requested_value_block = 64` splits Dv=128 into 2 CTAs along grid.y (`[4, 2, 1]`)
         // and survives RXR4 encode/decode round-trip.
-        let mut dqdh_vb64_req = dqdh_req;
+        let mut dqdh_vb64_req = dqdh_req.clone();
         dqdh_vb64_req
             .attrs
             .push(("requested_value_block".into(), AttrValue::I64(64)));
@@ -2721,22 +2721,18 @@ mod tests {
                 .collect()
         };
         let dqdh_tail = RegionPlanRequest {
-            composite_name: COMPOSITE_RECURRENCE_CHUNK_BWD_DQ_DH.into(),
-            composite_version: 1,
-            target: b300,
-            operands: tailed(&dqdh_vb64_req.operands),
-            results: tailed(&dqdh_vb64_req.results),
-            attrs: dqdh_vb64_req.attrs[..4].to_vec(),
-            has_inplace_accumulator: true,
+            operands: tailed(&dqdh_req.operands),
+            results: tailed(&dqdh_req.results),
+            ..dqdh_req
         };
         let wy_tail = RegionPlanRequest {
             operands: tailed(&wy_req.operands),
             results: tailed(&wy_req.results),
             ..wy_req.clone()
         };
-        // The dq/dh walk a program a sequence (its chunks in turn); the WY/key backward a program a chunk (x) of a
-        // sequence (y): 101 tokens two chunks.
-        for (req, grid) in [(&dqdh_tail, [4, 1, 1]), (&wy_tail, [2, 4, 1])] {
+        // Shortening the walk changes the chunk count, not its independent
+        // columns. The WY/key grid instead launches each chunk separately.
+        for (req, grid) in [(&dqdh_tail, dqdh_compiled.grid_dims), (&wy_tail, [2, 4, 1])] {
             let PlanOutcome::Accepted(plan) = plan_region(req).unwrap() else {
                 panic!("expected {} over a tail accepted", req.composite_name);
             };
