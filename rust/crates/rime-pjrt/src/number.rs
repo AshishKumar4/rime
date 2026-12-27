@@ -156,6 +156,14 @@ impl Element {
         }
     }
 
+    /// Whether this integer survives a store without wrapping.
+    pub(crate) fn represents(self, n: i128) -> bool {
+        self.most().is_some_and(|max| {
+            let min = if self.is_signed() { -max - 1 } else { 0 };
+            (min..=max).contains(&n)
+        })
+    }
+
     /// The type of a complex number's two parts.
     pub(crate) const fn part(self) -> Self {
         match self {

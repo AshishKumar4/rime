@@ -950,6 +950,11 @@ def guarantees : List Guarantee := [
     domain := "for accepted ordinary and collective plans on disjoint allocations, no two views across \
       arenas touch a common byte and the sum of the bounds is a lower bound for both plans together" },
   { entry := `rime_graph.check.check,
+    proof := `Rime.Graph.accepted_assembly
+    domain := "given independent row stores covering every byte before the first observer, an accepted \
+      plan orders each such store before that observer, the resulting bytes are independent of the \
+      initial contents, and the service rate bounds the cycles required even for overlapping stores" },
+  { entry := `rime_graph.check.check,
     proof := `Rime.Graph.accepted_distribution
     domain := "for an accepted plan and a direct gather or transpose recorded as a write to the view's root, \
       each byte of its in-bounds receive view belongs to just one equal-width sender interval in the arena, \

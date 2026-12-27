@@ -442,11 +442,14 @@ impl<'t, 'm> Parser<'t, 'm> {
         }
     }
 
-    /// Passes what a dictionary starts with, if one does here: a brace, or `#stablehlo.dot<`, whose fields are read as
-    /// one. What closes it.
+    /// A dictionary, a StableHLO struct, or the unqualified nested
+    /// struct of a dot operand (`lhs = <scale_idx = 2>`).
     fn open_dict(&mut self) -> Result<Option<&'static str>, Malformed> {
         if self.take("{")? {
             return Ok(Some("}"));
+        }
+        if self.take("<")? {
+            return Ok(Some(">"));
         }
         match self.token {
             // The one struct that is written in a way of its own is that of convolutions.
