@@ -9244,7 +9244,7 @@ def codegen.attention.plan.output_delta_resources
       {
         smem_bytes := 0#u32,
         tmem_columns := 0#u32,
-        threads_per_block := 128#u32,
+        threads_per_block := 512#u32,
         pv_k := rows
       })
 
@@ -9591,12 +9591,16 @@ def codegen.attention.plan.hopper_takes_parts
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 742:0-744:1
     Visibility: public -/
 def codegen.attention.plan.hopper_rows_hold_values
-  (block_q : Std.U32) (value_dim : Std.U32) : Result Bool := do
+  (block_q : Std.U32) (block_kv : Std.U32) (value_dim : Std.U32) :
+  Result Bool
+  := do
   if block_q <= 64#u32
   then ok true
   else
     let i ← codegen.attention.plan.value_part false value_dim
-    ok (i <= 128#u32)
+    if i <= 128#u32
+    then ok true
+    else ok (block_kv <= 64#u32)
 
 /-- [rime_ptx::codegen::attention::plan::pick_prefill_for_stages]:
     Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 2233:0-2266:1 -/
@@ -9640,7 +9644,8 @@ def codegen.attention.plan.pick_prefill_for_stages
     | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
       let takes ← codegen.attention.plan.hopper_takes_parts req
       let holds ←
-        codegen.attention.plan.hopper_rows_hold_values 128#u32 req.value_dim
+        codegen.attention.plan.hopper_rows_hold_values 128#u32 128#u32
+          req.value_dim
       let i ←
         if takes
         then ok 64#u32
@@ -10090,7 +10095,8 @@ def codegen.attention.plan.decode_rows
     if b1
     then
       let b2 ←
-        codegen.attention.plan.hopper_rows_hold_values 128#u32 value_dim
+        codegen.attention.plan.hopper_rows_hold_values 128#u32 128#u32
+          value_dim
       if b2
       then
         let i ← lift (UScalar.cast .U64 gqa_ratio)

@@ -324,6 +324,10 @@ pub struct AttentionSurface {
     /// Forward decode over a cache: place batch rows on `grid.x` (`<= CUDA_MAX_GRID_X`) and query tiles on `grid.y`
     /// (`<= 65535`) when `batch > 65535`, while keeping natural `[q_blks, batch, z]` whenever `batch <= 65535`.
     pub batch_on_x: bool,
+    /// Backward (`!walks_keys`, `!deterministic`, `!bias_grads`): split `gqa_ratio` query heads across this many
+    /// CTAs (`0` or `1` = unsplit; `> 1` must divide `gqa_ratio`), each CTA writing its partial `dK`/`dV` once at
+    /// epilogue via atomic adds into pre-zeroed `dK`/`dV` outputs (`zeroed_ret_indices`).
+    pub gqa_splits: u32,
 }
 
 impl Default for AttentionSurface {
@@ -355,6 +359,7 @@ impl Default for AttentionSurface {
             split_grads: false,
             separate_dq: false,
             batch_on_x: false,
+            gqa_splits: 0,
         }
     }
 }
@@ -572,7 +577,10 @@ pub(super) fn surface_params(spec: &AttentionCodegenSpec) -> Vec<PtxParam> {
 
 /// The registers the surface's PTX uses, for row slots `slots` (`"0"`, or `"0"` and `"1"` for two-row fragments).
 pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> Vec<PtxRegDecl> {
-    let u32s: Vec<String> = ["%r_batch", "%r_q_head", "%r_kv_head"].map(String::from).to_vec();
+    let mut u32s: Vec<String> = ["%r_batch", "%r_q_head", "%r_kv_head"].map(String::from).to_vec();
+    if spec.bwd_gqa_splits() > 1 {
+        u32s.extend(["%r_bid_dkv", "%r_dkv_head"].map(String::from));
+    }
     // The spans' registers hold signed bounds: `.b32` goes with signed and unsigned instructions alike.
     let mut b32s: Vec<String> = Vec::new();
     let mut u64s: Vec<String> = vec!["%rd_sf".into(), "%rd_sf_ptr".into(), "%rd_o_at".into()];
@@ -988,22 +996,42 @@ pub(super) fn emit_query_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec
 /// and `(key tiles, B, Hkv)` for `[B, S, H, D]`.
 pub(super) fn emit_backward_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     let kv_heads = spec.kv_heads();
+    let gqa_splits = spec.bwd_gqa_splits();
     // A deterministic backward's coordinates are those of the ticket it drew (`bwd::emit_ticket`), on every axis.
     let (y, z) = (super::bwd::grid_axis(spec, 'y'), super::bwd::grid_axis(spec, 'z'));
     match spec.surface.layout {
         AttentionLayout::Bhsd => {
-            body.push(format!("mov.u32 %r_bid_kv, {y};"));
+            if gqa_splits > 1 {
+                body.push(format!("mov.u32 %r_bid_dkv, {y};"));
+                emit_divide(body, "%r_bid_kv", "%r_bid_dkv", gqa_splits);
+            } else {
+                body.push(format!("mov.u32 %r_bid_kv, {y};"));
+            }
             if spec.reads_rows() {
                 emit_divide(body, "%r_batch", "%r_bid_kv", kv_heads);
                 body.push(format!("mul.lo.u32 %r_kv_head, %r_batch, {kv_heads};"));
                 body.push("sub.u32 %r_kv_head, %r_bid_kv, %r_kv_head;".into());
             }
         }
-        AttentionLayout::Bshd => body.extend([
-            format!("mov.u32 %r_batch, {y};"),
-            format!("mov.u32 %r_kv_head, {z};"),
-            format!("mad.lo.u32 %r_bid_kv, %r_batch, {kv_heads}, %r_kv_head;"),
-        ]),
+        AttentionLayout::Bshd => {
+            if gqa_splits > 1 {
+                body.extend([
+                    format!("mov.u32 %r_batch, {y};"),
+                    format!("mov.u32 %r_dkv_head, {z};"),
+                ]);
+                emit_divide(body, "%r_kv_head", "%r_dkv_head", gqa_splits);
+                body.extend([
+                    format!("mad.lo.u32 %r_bid_kv, %r_batch, {kv_heads}, %r_kv_head;"),
+                    format!("mad.lo.u32 %r_bid_dkv, %r_batch, {}, %r_dkv_head;", kv_heads * gqa_splits),
+                ]);
+            } else {
+                body.extend([
+                    format!("mov.u32 %r_batch, {y};"),
+                    format!("mov.u32 %r_kv_head, {z};"),
+                    format!("mad.lo.u32 %r_bid_kv, %r_batch, {kv_heads}, %r_kv_head;"),
+                ]);
+            }
+        }
     }
 }
 
