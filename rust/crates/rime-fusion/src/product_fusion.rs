@@ -418,7 +418,7 @@ pub(crate) fn match_plain_gemm_composite(
                     return None;
                 }
             }
-            "accumulate" | "first" | "scatter" | "has_a_tensor_scale" | "has_b_tensor_scale"
+            "accumulate" | "inplace" | "first" | "scatter" | "has_a_tensor_scale" | "has_b_tensor_scale"
             | "has_b_column_scales" | "has_out_tensor_scale_buf" | "tiled_scales"
             | "round_pre_act" => {
                 if *v != AttrVal::Bool(false) {

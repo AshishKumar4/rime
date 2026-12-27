@@ -391,9 +391,6 @@ impl Kernel {
         let (Some(operands), Some(results)) = (tensors(operands.iter()), tensors(results.iter())) else {
             return Ok(Found::Nothing(Some(format!("{name}, of types no kernel takes"))));
         };
-        let has_inplace_accumulator = attrs
-            .iter()
-            .any(|(k, v)| k == "inplace" && *v == rime_xla::wire::AttrValue::Bool(true));
         let request = RegionPlanRequest {
             composite_name: name,
             composite_version: version,
@@ -401,7 +398,7 @@ impl Kernel {
             operands,
             results,
             attrs,
-            has_inplace_accumulator,
+            has_inplace_accumulator: false,
         };
         let key = request.encode().map_err(|why| Error::invalid(format!("{}: {why}", request.composite_name)))?;
         let finding = Arc::clone(lock(&kernels.0).entry(key).or_default());

@@ -3309,8 +3309,10 @@ fn weighted_row_norm_train_stays_sound_through_pjrt_recognition() {
 }
 
 /// Fused F32 `dot + dead_acc` preserves explicit `inplace=true` alias intent across the
-/// fusion -> PJRT kernel planning boundary and updates the dead accumulator buffer in place,
-/// while an escaping accumulator stays out of place.
+/// fusion -> PJRT kernel planning boundary and updates the dead accumulator buffer in place
+/// (concrete `rime.gemm` launch with `updates == [(0, 2)]` and `writes[0] == reads[2]`), while
+/// an escaping accumulator stays out of place, and BF16 `dot + residual` preserves pre-add BF16
+/// cancellation (`bf16(1 + 1/256) + (-1) == 0`, not `1/256`) in both default and accurate modes.
 #[test]
 fn fused_inplace_accumulate_aliases_dead_accumulator_in_compiled_pjrt_placement() {
     for escape_acc in [false, true] {
@@ -3332,23 +3334,78 @@ fn fused_inplace_accumulate_aliases_dead_accumulator_in_compiled_pjrt_placement(
         };
         let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
         let compiled = compile(program, &Options::default(), &target).unwrap();
-        let inplace_steps: Vec<_> = compiled
+        let aliasing_gemms: Vec<_> = compiled
             .steps
             .iter()
-            .filter(|step| step.writes.iter().any(|w| step.reads.contains(w)))
+            .filter(|step| {
+                matches!(
+                    &step.action,
+                    Action::Launch(kernel)
+                        if kernel.name == "rime.gemm"
+                            && kernel.updates == vec![(0, 2)]
+                            && step.writes.first() == step.reads.get(2)
+                )
+            })
             .collect();
         if escape_acc {
             assert!(
-                inplace_steps.is_empty(),
-                "escaping accumulator must stay out-of-place, found {}",
-                inplace_steps.len()
+                aliasing_gemms.is_empty(),
+                "escaping accumulator must not emit an aliasing rime.gemm step"
             );
         } else {
-            assert!(
-                !inplace_steps.is_empty(),
-                "dead F32 accumulator must compile to an in-place aliased gemm step (steps={})",
-                compiled.steps.len()
+            assert_eq!(
+                aliasing_gemms.len(),
+                1,
+                "dead F32 accumulator must compile to a concrete aliasing rime.gemm step with updates=[(0,2)] and writes[0]==reads[2]"
             );
         }
     }
+
+    // Behavioral BF16 cancellation witness: `bf16(1 + 1/256) + (-1) == 0` (pre-add BF16 rounding),
+    // whereas stripping `Round(Bf16, Lane(0))` into FP32 `accumulate=true` yields `1/256`.
+    let encode_bf16 = |vals: &[f32]| -> Vec<u8> {
+        vals.iter()
+            .flat_map(|&v| {
+                let bits = v.to_bits();
+                let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+                ((rounded >> 16) as u16).to_le_bytes()
+            })
+            .collect()
+    };
+    let mut a_vals = vec![0.0f32; 128 * 128];
+    let mut b_vals = vec![0.0f32; 128 * 128];
+    let res_vals = vec![-1.0f32; 128 * 128];
+    // Column 0 contributes `1.0 * 1.0`, column 1 contributes `1.0 * (1/256)` -> FP32 dot = 1 + 1/256,
+    // which rounds in BF16 (7 mantissa bits, ULP=1/128 at 1.0, ties-to-even) to exact `1.0`.
+    for row in 0..128 {
+        a_vals[row * 128] = 1.0;
+        a_vals[row * 128 + 1] = 1.0 / 256.0;
+        b_vals[row * 128] = 1.0;
+        b_vals[row * 128 + 1] = 1.0;
+    }
+    let mut maker = Maker::new(92);
+    let shape = (Element::Bf16, &[128, 128][..]);
+    let a = maker.param(shape.0, shape.1);
+    let b = maker.param(shape.0, shape.1);
+    let res = maker.param(shape.0, shape.1);
+    let dot_op = Op::Dot(Dot { batch: vec![], contract: vec![(1, 1)], tf32: false });
+    let prod = maker.op(0, dot_op, &[a, b], shape);
+    let sum = maker.op(0, Op::Binary(Binary::Add), &[prod, res], shape);
+    let program = maker.returns(&[sum]);
+    let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let compiled = compile(program, &Options::default(), &target).unwrap();
+    let inputs = vec![vec![encode_bf16(&a_vals), encode_bf16(&b_vals), encode_bf16(&res_vals)]];
+    let out = run(&compiled, &inputs);
+    let first = Number::read(Element::Bf16, &out[0][0][..2]).float();
+    assert_eq!(
+        first, 0.0,
+        "bf16(1 + 1/256) + (-1) must preserve pre-add BF16 cancellation (0.0), got {first}"
+    );
+    assert!(
+        compiled.steps.iter().all(|step| !matches!(
+            &step.action,
+            Action::Launch(kernel) if kernel.name == "rime.gemm" && !kernel.updates.is_empty()
+        )),
+        "BF16 residual must stay on rounding-preserving epilogue hook, not in-place accumulate"
+    );
 }

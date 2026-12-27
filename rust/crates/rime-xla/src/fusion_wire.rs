@@ -957,7 +957,7 @@ mod tests {
             let attrs = rep.attrs.iter().map(|(k, v)| (k.clone(), fusion_attr_to_wire(v))).collect();
 
             let has_inplace_accumulator = rep.attrs.iter().any(|(k, v)| {
-                matches!((k.as_str(), v), ("accumulate" | "inplace", AttrVal::Bool(true)))
+                matches!((k.as_str(), v), ("inplace", AttrVal::Bool(true)))
             });
             let plan_req = RegionPlanRequest {
                 target,
@@ -1911,7 +1911,7 @@ mod tests {
         // operands for single and split-pair sums, and quotes strictly higher latency as tile
         // replay grows; deterministic split pinning applies equally to bare and fused plans.
         {
-            use rime_ptx::codegen::cost::gemm_plan_seconds;
+            use rime_ptx::codegen::cost::{gemm_plan_seconds, gemm_plan_seconds_hooked};
             use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
             use rime_ptx::codegen::gemm::grouped::{
                 GroupedGemmSpec, plan_grouped_tgmm_called, plan_grouped_tgmm_pair,
@@ -1990,9 +1990,25 @@ mod tests {
             // Hooked A stages MN-major (`uses_tma == false`) while unhooked B retains hardware TMA (`b_uses_tma == true`).
             assert!(!hook_s_p.launch_plan.unwrap().uses_tma && hook_s_p.launch_plan.unwrap().b_uses_tma);
             assert!(bare_s_p.launch_plan.unwrap().uses_tma && bare_s_p.launch_plan.unwrap().b_uses_tma);
-            let d_small = gemm_plan_seconds(&req_small, &hook_s_p.launch_plan.unwrap(), &facts, hooks_a.reads()).unwrap().unwrap()
+            let d_small = gemm_plan_seconds_hooked(
+                &req_small,
+                &hook_s_p.launch_plan.unwrap(),
+                &facts,
+                false,
+                rime_ptx::codegen::cost::OperandReadHooks::from_hooks(hooks_a),
+            )
+            .unwrap()
+            .unwrap()
                 - gemm_plan_seconds(&req_small, &bare_s_p.launch_plan.unwrap(), &facts, GemmReads::NONE).unwrap().unwrap();
-            let d_wide = gemm_plan_seconds(&req_wide, &hook_w_p.launch_plan.unwrap(), &facts, hooks_a.reads()).unwrap().unwrap()
+            let d_wide = gemm_plan_seconds_hooked(
+                &req_wide,
+                &hook_w_p.launch_plan.unwrap(),
+                &facts,
+                false,
+                rime_ptx::codegen::cost::OperandReadHooks::from_hooks(hooks_a),
+            )
+            .unwrap()
+            .unwrap()
                 - gemm_plan_seconds(&req_wide, &bare_w_p.launch_plan.unwrap(), &facts, GemmReads::NONE).unwrap().unwrap();
             assert!(d_small > 0.0, "hooked TGMM MN-major hook quote must exceed bare TMA: {d_small}");
             assert!(d_wide > d_small, "hooked TGMM replay penalty must grow with tiles_n: {d_wide} vs {d_small}");
@@ -2009,9 +2025,25 @@ mod tests {
             let hook_g64 = plan_grouped_tgmm_called(make_spec(req_g64), facts, hooks_b).unwrap();
             assert!(hook_g1.launch_plan.unwrap().uses_tma && !hook_g1.launch_plan.unwrap().b_uses_tma);
             assert!(hook_g64.launch_plan.unwrap().uses_tma && !hook_g64.launch_plan.unwrap().b_uses_tma);
-            let db_g1 = gemm_plan_seconds(&req_g1, &hook_g1.launch_plan.unwrap(), &facts, hooks_b.reads()).unwrap().unwrap()
+            let db_g1 = gemm_plan_seconds_hooked(
+                &req_g1,
+                &hook_g1.launch_plan.unwrap(),
+                &facts,
+                false,
+                rime_ptx::codegen::cost::OperandReadHooks::from_hooks(hooks_b),
+            )
+            .unwrap()
+            .unwrap()
                 - gemm_plan_seconds(&req_g1, &bare_g1.launch_plan.unwrap(), &facts, GemmReads::NONE).unwrap().unwrap();
-            let db_g64 = gemm_plan_seconds(&req_g64, &hook_g64.launch_plan.unwrap(), &facts, hooks_b.reads()).unwrap().unwrap()
+            let db_g64 = gemm_plan_seconds_hooked(
+                &req_g64,
+                &hook_g64.launch_plan.unwrap(),
+                &facts,
+                false,
+                rime_ptx::codegen::cost::OperandReadHooks::from_hooks(hooks_b),
+            )
+            .unwrap()
+            .unwrap()
                 - gemm_plan_seconds(&req_g64, &bare_g64.launch_plan.unwrap(), &facts, GemmReads::NONE).unwrap().unwrap();
             assert!(db_g1 > 0.0 && db_g64 > 0.0 && db_g64 <= db_g1 * 2.0,
                 "B-hooked quote delta must not multiply by G=64: g1={db_g1} g64={db_g64}");
@@ -2434,6 +2466,23 @@ mod tests {
             oop_resp.output_aliases
         );
 
+        // Direct `plan_region` with `inplace=true`, `accumulate` omitted, and `has_inplace=false`
+        // normalizes identically in the GEMM planner (no divergence between direct and PJRT callers).
+        let inplace_only_attrs: Vec<_> = rep_wire_attrs
+            .iter()
+            .filter(|(k, _)| k != "accumulate")
+            .cloned()
+            .collect();
+        let PlanOutcome::Accepted(inplace_only_resp) =
+            plan_region(&make_plan_req(inplace_only_attrs, false)).unwrap()
+        else {
+            panic!("direct plan_region with inplace=true and omitted accumulate must succeed");
+        };
+        assert_eq!(
+            inplace_only_resp.output_aliases,
+            vec![OutputAlias { result_index: 0, operand_index: 3 }]
+        );
+
         // Escaping `dX_gate`: must stay out-of-place (`hook`), NOT `accumulate=true`.
         let g_live = build_moe_add(true);
         let plan_live = rewrite_graph_admitted(&g_live, target, &RewriteOptions::default()).unwrap();
@@ -2451,7 +2500,7 @@ mod tests {
         );
 
         // BF16 cancellation witness: `bf16(dot) + dead_bf16_residual` must NEVER erase the
-        // pre-add BF16 rounding into native FP32 `accumulate=true` in either default or accurate mode.
+        // pre-add BF16 `Round(Lane(0))` into native FP32 `accumulate=true` in either mode.
         for accurate in [false, true] {
             let mut gb = Graph::default();
             let (_, a) = gb.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
@@ -2486,9 +2535,27 @@ mod tests {
                 "accurate={accurate}: BF16 dot+residual must preserve pre-add BF16 rounding, got {:?}",
                 r.attrs
             );
+            let hook_str = r
+                .attrs
+                .iter()
+                .find_map(|(k, v)| match (k.as_str(), v) {
+                    ("hook", AttrVal::Str(s)) => Some(s.as_str()),
+                    _ => None,
+                })
+                .expect("BF16 dot+residual must emit epilogue hook");
+            let prog = rime_ptx::codegen::hooks::Program::parse(hook_str)
+                .expect("emitted hook must parse");
+            let nodes = prog.nodes();
+            let has_rounded_lane = nodes.iter().any(|n| {
+                matches!(
+                    *n,
+                    rime_ptx::codegen::hooks::Node::Round(rime_ptx::codegen::hooks::Dtype::Bf16, inner)
+                        if matches!(nodes[inner.index()], rime_ptx::codegen::hooks::Node::Lane(0))
+                )
+            });
             assert!(
-                r.attrs.iter().any(|(k, _)| k == "hook"),
-                "accurate={accurate}: BF16 dot+residual should fuse via rounding-preserving hook"
+                has_rounded_lane,
+                "accurate={accurate}: BF16 residual hook must explicitly preserve Round(Bf16, Lane(0)): {hook_str}"
             );
         }
     }

@@ -1088,7 +1088,7 @@ fn match_grouped_tgmm(
                     return None;
                 }
             }
-            "first" | "scatter" | "round_pre_act" => {
+            "first" | "scatter" | "round_pre_act" | "inplace" => {
                 if *v != AttrVal::Bool(false) {
                     return None;
                 }

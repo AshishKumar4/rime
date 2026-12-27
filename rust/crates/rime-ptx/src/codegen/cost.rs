@@ -459,21 +459,29 @@ impl HookReadProfile {
     }
 }
 
-/// Remaining SM L1 SRAM capacity in bytes after reserving dynamic + driver-reserved SMEM for all
-/// `resident` CTAs on the SM, derived strictly from pinned hardware facts (returns `None` when
-/// pinned facts are unavailable rather than fabricating architecture constants).
+/// Sourced NVIDIA per-SM unified L1/SMEM SRAM capacity in bytes by compute capability
+/// (Ampere `sm_80`: 192 KiB; Ampere consumer `sm_86`/`sm_87` & Ada `sm_89`: 128 KiB;
+/// Hopper `sm_90` & Blackwell datacenter `sm_100`/`sm_103`: 256 KiB;
+/// Blackwell consumer `sm_120`/`sm_121`: 128 KiB). Returns `None` for unlisted targets.
+const fn sm_unified_sram_bytes(target: rime_facts::TargetSm) -> Option<u64> {
+    match target.compute_capability() {
+        Some((8, 0)) => Some(192 * 1024),
+        Some((8, 6 | 7 | 9)) => Some(128 * 1024),
+        Some((9, 0) | (10, 0 | 3)) => Some(256 * 1024),
+        Some((12, 0 | 1)) => Some(128 * 1024),
+        _ => None,
+    }
+}
+
+/// Remaining SM L1 SRAM capacity in bytes after reserving dynamic + hardware-reserved SMEM for
+/// all `resident` CTAs on the SM, derived from sourced unified SRAM capacity and `facts`.
 fn remaining_sm_l1_bytes(
     facts: &NvidiaTargetFacts,
     plan: &GemmLaunchPlan,
     resident: i64,
 ) -> Option<u64> {
-    let pf = sku_of(facts.target_sm).and_then(rime_facts::catalog::pinned_facts_for)?;
-    let smem_per_sm = u64::try_from(pf.smem_per_sm?).ok()?;
-    let reserved = u64::try_from(pf.smem_reserved_per_cta?).ok()?;
-    // NVIDIA unified L1/SMEM banks are 64 KiB-aligned (`smemPerSM` is the max SMEM carveout
-    // leaving the uncarveable L1 floor inside that 64 KiB bank).
-    let unified_sram = smem_per_sm.checked_next_multiple_of(65_536)?;
-    let per_cta = u64::from(plan.smem_bytes).checked_add(reserved)?;
+    let unified_sram = sm_unified_sram_bytes(facts.target_sm)?;
+    let per_cta = u64::from(plan.smem_bytes).checked_add(u64::from(facts.reserved_smem_per_cta))?;
     let used_smem = u64::try_from(resident.max(1)).ok()?.checked_mul(per_cta)?;
     Some(unified_sram.saturating_sub(used_smem))
 }
@@ -784,20 +792,14 @@ fn gemm_work(
                         };
                         let vec_elems = valid * vec_frac;
                         let scalar_elems = valid - vec_elems;
-                        let prof_vec = HookReadProfile::from_read(
+                        // `grouped.rs:4078-4100` hoists row-invariant held nodes (`length = per_piece`)
+                        // once per piece BEFORE branching to the vector vs scalar tail path (`:4153`).
+                        let prof = HookReadProfile::from_read(
                             hook_read,
                             Some(raw_op),
                             per_piece,
                             [plan.tile_k, op_cols],
                             true,
-                            l2_miss_frac,
-                        );
-                        let prof_sc = HookReadProfile::from_read(
-                            hook_read,
-                            Some(raw_op),
-                            1,
-                            [plan.tile_k, op_cols],
-                            false,
                             l2_miss_frac,
                         );
                         let (widen_int, unpack_conv) = match raw_op {
@@ -807,15 +809,15 @@ fn gemm_work(
                         };
                         // Direct `ld.global.v4` -> widen -> hook -> `cvt.rn.*x2` -> `st.shared.v4`
                         // (no raw-slot `ld.shared` + `shf.r.clamp` funnel-shift round trip).
-                        extra_int_ops += (widen_int + prof_vec.int_ops) * vec_elems
-                            + (2.5 + prof_sc.int_ops) * scalar_elems;
-                        extra_fp_ops += prof_vec.fp_ops * vec_elems + prof_sc.fp_ops * scalar_elems;
-                        extra_special_ops += prof_vec.special_ops * vec_elems + prof_sc.special_ops * scalar_elems;
-                        extra_convs += (unpack_conv + narrow_conv + prof_vec.convs) * vec_elems
-                            + (2.0 + prof_sc.convs) * scalar_elems;
-                        extra_l2_bytes += prof_vec.side_bytes * vec_elems + prof_sc.side_bytes * scalar_elems;
-                        l1_stall_ops += prof_vec.l1_stall_ops * vec_elems + prof_sc.l1_stall_ops * scalar_elems;
-                        l2_stall_ops += prof_vec.l2_stall_ops * vec_elems + prof_sc.l2_stall_ops * scalar_elems;
+                        extra_int_ops += (widen_int + prof.int_ops) * vec_elems
+                            + (2.5 + prof.int_ops) * scalar_elems;
+                        extra_fp_ops += prof.fp_ops * valid;
+                        extra_special_ops += prof.special_ops * valid;
+                        extra_convs += (unpack_conv + narrow_conv + prof.convs) * vec_elems
+                            + (2.0 + prof.convs) * scalar_elems;
+                        extra_l2_bytes += prof.side_bytes * valid;
+                        l1_stall_ops += prof.l1_stall_ops * valid;
+                        l2_stall_ops += prof.l2_stall_ops * valid;
                         copied_op_bytes += lying_bytes;
                     }
                 }
@@ -885,7 +887,10 @@ fn gemm_launch_geometry_with_hooks(
         _ => return None,
     };
     let by_threads = facts.resident_threads / plan.threads_per_block.max(1);
-    let by_memory = facts.max_smem_bytes / plan.smem_bytes.max(1);
+    let cta_smem = u64::from(plan.smem_bytes) + u64::from(facts.reserved_smem_per_cta);
+    let by_memory = u64::from(facts.smem_per_sm)
+        .checked_div(cta_smem)
+        .map_or(u32::MAX, |v| v.min(u64::from(u32::MAX)) as u32);
     let (by_regs, by_tmem) = match facts.family {
         NvidiaIsaFamily::HopperWgmmaTma => {
             let (prod_regs, cons_regs) = hopper_setmaxnreg_budgets(1 + plan.warpgroups, 1);
@@ -1838,7 +1843,10 @@ fn attention_launch_geometry_with_grid(
         _ => return None,
     };
     let by_threads = facts.resident_threads / plan.threads_per_block.max(1);
-    let by_memory = facts.max_smem_bytes / plan.smem_bytes.max(1);
+    let cta_smem = u64::from(plan.smem_bytes) + u64::from(facts.reserved_smem_per_cta);
+    let by_memory = u64::from(facts.smem_per_sm)
+        .checked_div(cta_smem)
+        .map_or(u32::MAX, |v| v.min(u64::from(u32::MAX)) as u32);
     let by_tmem = facts.max_tmem_columns.checked_div(plan.tmem_columns).unwrap_or(u32::MAX);
     let resident = i64::from(by_threads.min(by_memory).min(by_tmem).max(1));
     Some((work, (programs, resident, plan.threads_per_block, plan.smem_bytes)))
