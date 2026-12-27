@@ -19,9 +19,8 @@ mod tests;
 
 use std::collections::{BTreeSet, HashMap};
 
-use rime_xla::wire::DeviceTarget;
-
 use crate::Error;
+use crate::compile::Target;
 use crate::exchange::{Exchange, Kind, together};
 use crate::flat::{definition, flat, rename};
 use crate::frames::{visit, within};
@@ -30,12 +29,13 @@ use crate::number::Element;
 use crate::program::{Composite, Literal, Node, Op, Program, Shape};
 use crate::sharding::{Basis, Grid, Sharding, Split, device, moved};
 use choose::{Again, Layout, Open};
-pub(crate) use choose::{SOME, Speeds, sent_at_start};
+pub(crate) use choose::{SOME, Speeds};
 
 /// What one device does, and which part it has of each argument and result, where that is not all.
 #[derive(Clone)]
 pub(crate) struct Local {
     pub(crate) program: Program,
+    pub(crate) speeds: Speeds,
     pub(crate) inputs: Vec<Option<Split>>,
     pub(crate) outputs: Vec<Option<Split>>,
     /// Loops and branches whose condition is the same on all devices because the program says so, by their first body.
@@ -47,13 +47,13 @@ pub(crate) struct Local {
     pub(crate) hoists: bool,
 }
 
-/// What each device does of `program`, for which `device` says how fast devices are. What a turn of a loop computes of its
+/// What each device does of `program`, for which `target` says how fast devices are. What a turn of a loop computes of its
 /// count alone is exchanged ahead, in the turn before, behind as much of that turn's other work as there is. Where it may
 /// `hoist`, what is made before a loop and used in its turns may also be exchanged once before it, where that is less.
 pub(crate) fn partition(
     program: &Program,
     options: &Options,
-    device: Option<&DeviceTarget>,
+    target: &Target,
     hoist: bool,
 ) -> Result<Local, Error> {
     let mut program = flat(program)?;
@@ -80,7 +80,7 @@ pub(crate) fn partition(
             grid(&program).expect("all axes consist of the same prime digits")
         }
     };
-    let speeds = Speeds::of(device, &program.links);
+    let speeds = Speeds::of(target, &program.links);
     let open = Open { inputs: &|nth| options.inputs.has(nth), outputs: &|nth| options.outputs.has(nth) };
     let layout = loop {
         let mut layout = Layout::new(&program, &grid, &open)?;
@@ -113,7 +113,7 @@ pub(crate) fn partition(
     let hoists = layout.hoists();
     let (mut program, shared) = lower::lower(&program, &layout, &grid, per_rank)?;
     moved.place(&mut program, &mut inputs, &mut outputs);
-    Ok(Local { program, inputs, outputs, shared, local_inputs, hoists })
+    Ok(Local { program, speeds, inputs, outputs, shared, local_inputs, hoists })
 }
 
 /// A manual region already defines its own per-rank boundary. Native

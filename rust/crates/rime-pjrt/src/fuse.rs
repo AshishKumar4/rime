@@ -52,6 +52,8 @@ pub(crate) struct Fuser<'p> {
     pub(crate) refused: BTreeSet<String>,
     /// Values in the host's memory (`spaces`).
     pub(crate) hosted: &'p HashSet<Value>,
+    /// Scan results whose stores replace every row before the first read.
+    pub(crate) fresh: &'p HashMap<Value, Value>,
 }
 
 /// An element of a value, by its index.
@@ -719,7 +721,17 @@ impl Fuser<'_> {
         for value in frame.work.iter().flat_map(|work| &work.reads).chain(&frame.results) {
             if let Some(count) = zeros.get_mut(value) { *count += 1; }
         }
-        zeros.retain(|_, count| *count > 1);
+        // Keep a removable fill separate even for a single stack. A
+        // partial store always retains its in-place kernel contract.
+        let mut separate = HashSet::new();
+        for work in &frame.work {
+            if matches!(work.doing, Doing::Loop { .. }) {
+                for (&input, result) in work.reads.iter().zip(&work.writes) {
+                    if self.fresh.contains_key(result) { separate.insert(input); }
+                }
+            }
+        }
+        zeros.retain(|value, count| *count > 1 || separate.contains(value));
         if zeros.is_empty() { return; }
         let mut work = Vec::with_capacity(frame.work.len());
         for mut next in frame.work.drain(..) {
@@ -1574,8 +1586,10 @@ impl Pass<'_, '_> {
     fn dot(&mut self, dot: &Dot, node: &Node) -> Folds {
         let (a, b) = (self.shape(node.operands[0]).clone(), self.shape(node.operands[1]).clone());
         let of = self.shape(node.results[0]).element;
-        // Sums of floats of 16 bits are taken in 32, and rounded at the end.
-        let sum = if matches!(of, Element::F4E2M1FN | Element::F16 | Element::Bf16) { Element::F32 } else { of };
+        let sum = dot.accumulator.unwrap_or(match of {
+            Element::F4E2M1FN | Element::F16 | Element::Bf16 => Element::F32,
+            _ => of,
+        });
         let mut scalar = |element: Element| self.fuser.value(element, Vec::new());
         let node_of = |op: Op, operands: &[Value], result: Value| Node {
             op,

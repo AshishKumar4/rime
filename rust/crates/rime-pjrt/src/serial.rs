@@ -20,7 +20,7 @@ use rime_xla::loops::Pass;
 use rime_xla::wire::{ArchSuffix, DeviceTarget, ScratchZeroRegion};
 
 use crate::{BUILD, Error};
-use crate::compile::{Action, Compiled, Constant, Schedule, Step, Tensor, Until};
+use crate::compile::{Action, Compiled, Constant, Schedule, Stack, Step, Tensor, Until};
 use crate::exchange::{Exchange, Kind};
 use crate::kernel::{Code, Kernel, Launch};
 use crate::number::Element;
@@ -34,7 +34,7 @@ use crate::sharding::{Axis, Dim, Sharding, Split};
 const DOMAIN: &str = "rime.pjrt.executable";
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 10;
+const FORMAT: u32 = 14;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -90,8 +90,18 @@ pub(crate) fn read(bytes: &[u8], target: Option<&DeviceTarget>) -> Result<(Compi
     Ok((compiled, made))
 }
 
+/// A plan can be inspected from the PJRT serialization itself, or
+/// from the IFRT serialization returned by a JAX client. The plugin's
+/// own load entry point continues to take the PJRT format alone.
+pub(crate) fn for_plan(bytes: &[u8]) -> Result<Compiled, Error> {
+    let native = bytes.strip_prefix(&(DOMAIN.len() as u64).to_le_bytes())
+        .is_some_and(|rest| rest.starts_with(DOMAIN.as_bytes()));
+    let payload = if native { bytes } else { crate::options::ifrt_payload(bytes)? };
+    whole(payload).map(|(compiled, _, _)| compiled)
+}
+
 /// [`read`], for whichever device the executable was compiled for, which it says.
-pub(crate) fn whole(bytes: &[u8]) -> Result<(Compiled, Made, Option<DeviceTarget>), Error> {
+fn whole(bytes: &[u8]) -> Result<(Compiled, Made, Option<DeviceTarget>), Error> {
     let mut from = Reader { bytes, at: 0, kernels: Vec::new() };
     let domain: String = from.field("domain")?;
     if domain != DOMAIN {
@@ -369,19 +379,20 @@ macro_rules! variants {
 }
 
 fields!(Compiled {
-    program, steps, schedule, workspace, external, tensors, inputs, outputs, results, splits, aliases, fingerprint, stacked
+    program, steps, schedule, workspace, external, tensors, inputs, outputs, results, splits, aliases, fingerprint, sku
 });
-fields!(Tensor { shape, constant, space, origin, within });
+fields!(Tensor { shape, constant, space, in_workspace, origin, within });
 fields!(Origin { name, source, names });
 variants!(Constant { 0 => Literal(literal), 1 => Device });
-fields!(Step { action, reads, writes });
+fields!(Step { action, reads, writes, definitions });
+fields!(Stack { tensor, complete, suffix });
 variants!(Action {
     0 => Define(node),
     1 => Launch(kernel),
     2 => Copy,
     3 => Zero,
     4 => Exchange(exchange, shapes),
-    5 => Loop { until, own, steps },
+    5 => Loop { until, own, steps, stacks },
     6 => Transfer { channel, to_host },
     7 => Barrier,
     8 => Peer(exchange, shapes),
@@ -402,7 +413,7 @@ impl Serial for Arc<Kernel> {
     }
 }
 
-fields!(Kernel { name, launches, scratch, products, turns, updates });
+fields!(Kernel { name, launches, scratch, products, turns, updates, fill_inputs });
 fields!(Launch { code, args, rets, scalars, operands, results, scratch, zeroed_scratch });
 fields!(Code { symbol, target, ptx, abi, turns, repeatable });
 fields!(BufferContract { dtype, rank, dims });
@@ -530,7 +541,7 @@ variants!(Grouped { 0 => Forward, 1 => Input, 2 => Weight });
 fields!(Gather { from, starts });
 fields!(Scatter { unique, to, starts, by });
 fields!(Along { start, at, size });
-fields!(Dot { batch, contract, tf32 });
+fields!(Dot { batch, contract, accumulator, tf32 });
 fields!(Composite { name, version, attrs, function });
 variants!(Setting { 0 => Bool(value), 1 => Integer(value), 2 => Float(value), 3 => Text(value), 4 => Integers(values) });
 fields!(Pass { from, to, keep });

@@ -305,6 +305,18 @@ pub(crate) struct Counted {
     pub(crate) turns: u32,
 }
 
+/// Constant displacement of a loop-carried integer on every turn.
+/// An index used in the body need not be the loop's condition counter.
+pub(crate) fn induction(body: &Body, nth: usize, fixed: &HashMap<Value, i128>) -> Option<i128> {
+    let next = body.nodes.iter().find(|node| node.results.contains(&body.results[nth]))?;
+    match (&next.op, &next.operands[..]) {
+        (Op::Binary(Binary::Add), [counter, step]) if *counter == body.args[nth] => fixed.get(step).copied(),
+        (Op::Binary(Binary::Add), [step, counter]) if *counter == body.args[nth] => fixed.get(step).copied(),
+        (Op::Binary(Binary::Subtract), [counter, step]) if *counter == body.args[nth] => Some(-*fixed.get(step)?),
+        _ => None,
+    }
+}
+
 /// [`turns`], and how the loop counts them.
 pub(crate) fn counted(
     program: &Program,
@@ -315,9 +327,9 @@ pub(crate) fn counted(
     if crate::frames::transfers_in(program, &[condition]) {
         return None;
     }
-    let made = |body: &Body, value: Value| body.nodes.iter().find(|node| node.results.contains(&value)).cloned();
     let (condition, body) = (&program.bodies[condition], &program.bodies[body]);
-    let test = made(condition, *condition.results.first()?)?;
+    let value = condition.results.first()?;
+    let test = condition.nodes.iter().find(|node| node.results.contains(value))?;
     let (Op::Compare(direction), [a, b]) = (&test.op, &test.operands[..]) else {
         return None;
     };
@@ -325,13 +337,7 @@ pub(crate) fn counted(
     let nth = condition.args.iter().position(|arg| arg == counter)?;
     let ascending = matches!(direction, Compare::Lt | Compare::Le) == (counter == a);
     let (first, limit) = (*fixed.get(&inits[nth])?, *fixed.get(limit)?);
-    let next = made(body, body.results[nth])?;
-    let step = match (&next.op, &next.operands[..]) {
-        (Op::Binary(Binary::Add), [counter, step]) if *counter == body.args[nth] => *fixed.get(step)?,
-        (Op::Binary(Binary::Add), [step, counter]) if *counter == body.args[nth] => *fixed.get(step)?,
-        (Op::Binary(Binary::Subtract), [counter, step]) if *counter == body.args[nth] => -*fixed.get(step)?,
-        _ => return None,
-    };
+    let step = induction(body, nth, fixed)?;
     let count = match direction {
         Compare::Eq if first != limit => 0,
         Compare::Eq if step != 0 => 1,
@@ -349,8 +355,6 @@ pub(crate) fn counted(
     let turns = u32::try_from(count).ok()?;
     // A wrapping induction variable can cross the bound without stopping.
     let ty = program.values[inits[nth]].element;
-    let most = ty.most()?;
-    let least = if ty.is_signed() { -most - 1 } else { 0 };
-    if !(least..=most).contains(&(first + count * step)) { return None; }
+    if !ty.represents(first + count * step) { return None; }
     Some(Counted { nth, first, step, turns })
 }

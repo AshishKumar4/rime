@@ -24,7 +24,7 @@ struct Writer<'p> {
 }
 
 pub(crate) fn fingerprint(program: &Program, options: &Options, target: &Target) -> [u8; 32] {
-    let mut out = DigestWriter::new(b"rime.pjrt.program.v2");
+    let mut out = DigestWriter::new(b"rime.pjrt.program.v3");
     out.write_str(env!("CARGO_PKG_VERSION"));
     out.write_u32(options.replicas);
     out.write_u32(options.partitions);
@@ -34,6 +34,7 @@ pub(crate) fn fingerprint(program: &Program, options: &Options, target: &Target)
     out.write_bool(options.deterministic);
     out.write_bool(target.device.is_some());
     if let Some(device) = &target.device {
+        out.write_str(target.sku().as_deref().unwrap_or_default());
         out.write_u16(device.sm_major);
         out.write_u16(device.sm_minor);
         out.write_str(&format!("{:?}", device.arch_suffix));
@@ -236,6 +237,7 @@ impl Writer<'_> {
             }
             Op::Dot(dot) => {
                 self.out.write_str(if dot.tf32 { "dot tf32" } else { "dot" });
+                self.out.write_str(dot.accumulator.map_or("", |ty| ty.name()));
                 for pairs in [&dot.batch, &dot.contract] {
                     let flat: Vec<u64> = pairs.iter().flat_map(|(a, b)| [*a as u64, *b as u64]).collect();
                     self.numbers(flat.into_iter());
