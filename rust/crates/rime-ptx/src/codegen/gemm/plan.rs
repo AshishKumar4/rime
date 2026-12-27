@@ -1504,7 +1504,7 @@ fn hopper_tile_rows(req: GemmPlanRequest) -> u32 {
     }
 }
 
-fn hopper_select_raw_tile(req: GemmPlanRequest) -> (u32, u32) {
+fn hopper_select_raw_tile(req: GemmPlanRequest, facts: NvidiaTargetFacts) -> (u32, u32) {
     let eff_m = hopper_tile_rows(req);
     let eff_n = if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
         req.k
@@ -1518,8 +1518,25 @@ fn hopper_select_raw_tile(req: GemmPlanRequest) -> (u32, u32) {
     } else {
         64
     };
+    let tgmm_wide_n = matches!(req.kind, GemmKernelKind::GroupedTgmm)
+        && !req.scale_mode.is_per_step()
+        && !req.output_dtype.is_block_quant()
+        && eff_m >= 128
+        && eff_n >= 256
+        && {
+            let sms = facts.multiprocessors as u64;
+            let tiles_256 = (eff_m.div_ceil(128) as u64)
+                .saturating_mul(eff_n.div_ceil(256) as u64)
+                .saturating_mul(req.groups as u64);
+            let tiles_128 = (eff_m.div_ceil(128) as u64)
+                .saturating_mul(eff_n.div_ceil(128) as u64)
+                .saturating_mul(req.groups as u64);
+            tiles_256 >= sms || tiles_128 > sms
+        };
     let tn = if req.requested_tile_n > 0 {
         req.requested_tile_n
+    } else if tgmm_wide_n {
+        256
     } else if eff_n >= 128 {
         128
     } else {
@@ -1558,7 +1575,7 @@ fn derive_hopper_tile(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
 ) -> Result<(u32, u32, u32, u32, u32, bool), GemmPlanError> {
-    let (tm, tn) = hopper_select_raw_tile(req);
+    let (tm, tn) = hopper_select_raw_tile(req, facts);
     if tm == 0 || tm > 128 || !tm.is_multiple_of(64) {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
@@ -2004,7 +2021,10 @@ fn gemm_splits_k(req: GemmPlanRequest, exec_family: NvidiaIsaFamily) -> bool {
     }
     req.kind.is_tgmm()
         || (req.kind.is_dense()
-            && matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+            && matches!(
+                exec_family,
+                NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
+            )
             && matches!(req.epilogue, GemmEpilogue::Plain)
             && !req.accumulate
             && !req.uses_clc)
@@ -2636,11 +2656,13 @@ fn gemm_ring(
     // epilogue SMEM reserve from the eligible epilogue helper itself (zero when the shape/dtype
     // cannot use it) whenever >= 4 mainloop stages still fit.
     let budget = if requested_stages == 0
-        && matches!(
-            exec_family,
-            NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
-        )
-        && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
+        && ((matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma)
+            && matches!(
+                req.kind,
+                GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
+            ))
+            || (matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)))
     {
         match checked_align_up(raw_stage, 1024) {
             Some(stride) if stride > 0 => {
@@ -2879,22 +2901,33 @@ pub fn hopper_epilogue_tma_box(
     }
     let is_dense = matches!(req.kind, GemmKernelKind::Dense);
     let is_gmm = matches!(req.kind, GemmKernelKind::GroupedGmm);
-    if !is_dense && !is_gmm {
+    let is_tgmm = matches!(req.kind, GemmKernelKind::GroupedTgmm);
+    if !is_dense && !is_gmm && !is_tgmm {
         return (0, 0, 0);
     }
     if is_dense && !uses_tma {
         return (0, 0, 0);
     }
-    if is_gmm && matches!(req.output_dtype, GemmOutputDType::F8E4M3) {
+    if (is_gmm || is_tgmm) && matches!(req.output_dtype, GemmOutputDType::F8E4M3) {
         return (0, 0, 0);
     }
     let out_elem = req.output_dtype.element_bytes();
-    let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
+    let out_n = if is_tgmm {
+        req.k
+    } else if req.epilogue.is_gated_packed() {
+        req.n / 2
+    } else {
+        req.n
+    };
     let out_row_bytes = (out_n as u64) * (out_elem as u64);
     if out_row_bytes < 16 || !out_row_bytes.is_multiple_of(16) {
         return (0, 0, 0);
     }
-    let out_tile_n = if req.epilogue.is_gated_packed() { tile_n / 2 } else { tile_n };
+    let out_tile_n = if !is_tgmm && req.epilogue.is_gated_packed() {
+        tile_n / 2
+    } else {
+        tile_n
+    };
     let out_tile_bytes = (out_tile_n as u64) * (out_elem as u64);
     if out_tile_bytes == 0 {
         return (0, 0, 0);
@@ -2911,9 +2944,9 @@ pub fn hopper_epilogue_tma_box(
     if r32.0 > 0 {
         return r32;
     }
-    // Grouped `gmm` coalesced 16B stores require at least 32-byte atoms (`>= 2` 16B chunks per row);
+    // Grouped `gmm`/`tgmm` coalesced 16B stores require at least 32-byte atoms (`>= 2` 16B chunks per row);
     // each WGMMA group spans 8 columns (`8 * out_elem` bytes), so F32 also requires `atom >= 32`.
-    if is_gmm || out_elem > 2 {
+    if is_gmm || is_tgmm || out_elem > 2 {
         return (0, 0, 0);
     }
     hopper_ep_try_atom(out_tile_bytes, warpgroups, slack_smem, 16, is_dense, persistent)

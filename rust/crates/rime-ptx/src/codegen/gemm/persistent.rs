@@ -237,15 +237,18 @@ pub(crate) fn emit_hopper_smem_store_subtile(
     }
 }
 
-/// Single source of truth for dense Split-K `red.global.add.f32` accumulation (which requires
-/// output buffer 0 to be zero-initialized before every launch).
+/// Single source of truth for dense Split-K atomic FP32 reduction (`red.global.add.f32` /
+/// `cp.reduce.async.bulk.tensor.2d...add`, which requires output buffer 0 to be zero-initialized
+/// before every launch).
 const fn uses_dense_split_k(
     req: GemmPlanRequest,
     plan: GemmLaunchPlan,
     exec_family: NvidiaIsaFamily,
 ) -> bool {
-    matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        && plan.splits > 1
+    matches!(
+        exec_family,
+        NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
+    ) && plan.splits > 1
         && matches!(req.output_dtype, GemmOutputDType::F32)
         && matches!(req.epilogue, GemmEpilogue::Plain)
         && !req.accumulate
@@ -1209,7 +1212,9 @@ fn build_stage4_hopper_wgmma(
     let k_sub_stride_bytes = req.dtype.checked_tile_bytes(wk).unwrap_or(16);
     let consumer_wgs = plan.warpgroups;
     let consumer_threads = consumer_wgs * 128;
-    let tma_ep = if legacy_params {
+    let dense_split_k = uses_dense_split_k(req, plan, NvidiaIsaFamily::HopperWgmmaTma);
+    let splits = plan.splits.max(1);
+    let tma_ep = if legacy_params || !params.iter().any(|p| p.name == "tmap_out") {
         None
     } else {
         hopper_tma_epilogue(req, plan, NvidiaIsaFamily::HopperWgmmaTma, Launch::Whole)
@@ -1284,6 +1289,12 @@ fn build_stage4_hopper_wgmma(
     body.push(format!("add.u32 %r_kt, %r_K, {};", plan.tile_k - 1));
     body.push(format!("div.u32 %r_kt, %r_kt, {};", plan.tile_k));
     body.push("mul.lo.u32 %r_total_tiles, %r_tm, %r_tn;".into());
+    if dense_split_k {
+        body.push("mov.u32 %r_kt_total, %r_kt;".into());
+        body.push(format!("mul.lo.u32 %r_total_work, %r_total_tiles, {splits};"));
+        body.push(format!("div.u32 %r_kper, %r_kt_total, {splits};"));
+        body.push(format!("rem.u32 %r_krem, %r_kt_total, {splits};"));
+    }
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
     body.push("and.b32 %r_twg, %r_tid, 127;".into());
@@ -1349,6 +1360,17 @@ fn build_stage4_hopper_wgmma(
     let mut rings: Vec<Ring> = Vec::new();
     // Goes through every tile of this CTA, `steps` printing each tile's walk of its K steps, which leaves to
     // `L_{p}_NEXT_TILE`, after `start` set the walk's counters. `p` keeps the labels apart.
+    let emit_split_k_range = |body: &mut Vec<String>| {
+        if dense_split_k {
+            body.push("min.u32 %r_kend, %r_sp, %r_krem;".into());
+            body.push("mad.lo.u32 %r_kstart, %r_sp, %r_kper, %r_kend;".into());
+            body.push("setp.lt.u32 %p_kempty, %r_sp, %r_krem;".into());
+            body.push("selp.u32 %r_kend, 1, 0, %p_kempty;".into());
+            body.push("add.u32 %r_kend, %r_kend, %r_kper;".into());
+            body.push("add.u32 %r_kend, %r_kend, %r_kstart;".into());
+            body.push("sub.u32 %r_kt, %r_kend, %r_kstart;".into());
+        }
+    };
     let walk = |body: &mut Vec<String>,
                 p: &str,
                 start: &dyn Fn(&mut Vec<String>),
@@ -1356,13 +1378,28 @@ fn build_stage4_hopper_wgmma(
         start(body);
         body.push("mov.u32 %r_piter, 0;".into());
         if plan.persistent {
-            body.push("mov.u32 %r_tile_idx, %r_cx;".into());
+            if dense_split_k {
+                body.push("mov.u32 %r_work_idx, %r_cx;".into());
+            } else {
+                body.push("mov.u32 %r_tile_idx, %r_cx;".into());
+            }
         } else {
             body.push("mad.lo.u32 %r_tile_idx, %r_cy, %r_tn, %r_cx;".into());
+            if dense_split_k {
+                body.push("mov.u32 %r_sp, %ctaid.z;".into());
+            }
         }
         body.push(format!("L_{p}_TILE:"));
-        body.push("setp.ge.u32 %p_tdone, %r_tile_idx, %r_total_tiles;".into());
-        body.push("@%p_tdone bra L_PROD_EXIT;".into());
+        if dense_split_k && plan.persistent {
+            body.push("setp.ge.u32 %p_tdone, %r_work_idx, %r_total_work;".into());
+            body.push("@%p_tdone bra L_PROD_EXIT;".into());
+            body.push(format!("div.u32 %r_tile_idx, %r_work_idx, {splits};"));
+            body.push(format!("rem.u32 %r_sp, %r_work_idx, {splits};"));
+        } else {
+            body.push("setp.ge.u32 %p_tdone, %r_tile_idx, %r_total_tiles;".into());
+            body.push("@%p_tdone bra L_PROD_EXIT;".into());
+        }
+        emit_split_k_range(body);
         emit_planar_snake_coords(body, "%r_tile_idx", "%r_tm", "%r_tn", plan.grid_block_n, "%r_mt", "%r_nt");
         body.push(format!("mul.lo.u32 %r_arow, %r_mt, {};", plan.tile_m));
         body.push(format!("mul.lo.u32 %r_bcol, %r_nt, {out_tile_n};"));
@@ -1370,7 +1407,11 @@ fn build_stage4_hopper_wgmma(
         body.push(format!("L_{p}_NEXT_TILE:"));
         if plan.persistent {
             body.push("add.u32 %r_piter, %r_piter, 1;".into());
-            body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {};", plan.active_ctas));
+            if dense_split_k {
+                body.push(format!("add.u32 %r_work_idx, %r_work_idx, {};", plan.active_ctas));
+            } else {
+                body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {};", plan.active_ctas));
+            }
             body.push(format!("bra L_{p}_TILE;"));
         } else {
             body.push("bra L_PROD_EXIT;".into());
@@ -1378,7 +1419,13 @@ fn build_stage4_hopper_wgmma(
     };
     // A stage's TMA loads of its K step into the slot at `sbase`, completing the transactions on the barrier in `bar`.
     let load_tma = |body: &mut Vec<String>, kidx: &str, sbase: &str, bar: &str| {
-        body.push(format!("mul.lo.u32 %r_kcoord, {kidx}, {};", plan.tile_k));
+        let step_reg = if dense_split_k {
+            body.push(format!("add.u32 %r_kabs, %r_kstart, {kidx};"));
+            "%r_kabs"
+        } else {
+            kidx
+        };
+        body.push(format!("mul.lo.u32 %r_kcoord, {step_reg}, {};", plan.tile_k));
         emit_tma_2d_atoms_stage4(
             body,
             req.dtype,
@@ -1403,19 +1450,32 @@ fn build_stage4_hopper_wgmma(
         // The fetching lanes fill the raw slots (and lane 0 has TMA load the stage's other operands beside them); the
         // settling threads move the rows into the stage and complete it: two rings, the stages' and the raw slots'.
         let raw = staging.raw_slots();
-        let coords = Coords { step: "%r_kidx", b_col: "%r_bcol", half: "%r_ldo" };
+        let coords = Coords {
+            step: if dense_split_k { "%r_kabs" } else { "%r_kidx" },
+            b_col: "%r_bcol",
+            half: "%r_ldo",
+        };
         walk(&mut body, "PROD", &WsRing::start, &mut |body: &mut Vec<String>| {
             let fetched = if tx_bytes > 0 { Fetched::BesideTma { bytes: tx_bytes, load: load_tma } } else { Fetched::Alone };
             rings.push(producer_ring.fetch_staged(body, ("PROD", "L_PROD_K", "L_PROD_NEXT_TILE"), raw, fetched,
                 |body: &mut Vec<String>, kidx: &str, sbase: &str| {
-                    staging.emit_copies(body, kidx, ("%r_bcol", "%r_ldo"), sbase, "%r_tid");
+                    let step_reg = if dense_split_k {
+                        body.push(format!("add.u32 %r_kabs, %r_kstart, {kidx};"));
+                        "%r_kabs"
+                    } else {
+                        kidx
+                    };
+                    staging.emit_copies(body, step_reg, ("%r_bcol", "%r_ldo"), sbase, "%r_tid");
                 }));
         });
         body.push("L_PROD_SETTLE:".into());
         body.push("sub.u32 %r_tid, %r_tid, 64;".into());
         walk(&mut body, "SETTLE", &WsRing::start, &mut |body: &mut Vec<String>| {
             rings.push(producer_ring.settle_staged(body, ("SETTLE", "L_SETTLE_K", "L_SETTLE_NEXT_TILE"), raw,
-                |body: &mut Vec<String>, _kidx: &str, sbase: &str| {
+                |body: &mut Vec<String>, kidx: &str, sbase: &str| {
+                    if dense_split_k {
+                        body.push(format!("add.u32 %r_kabs, %r_kstart, {kidx};"));
+                    }
                     staging.emit_moves(body, sbase, "%r_tid", Some(coords));
                 }));
         });
@@ -1465,18 +1525,37 @@ fn build_stage4_hopper_wgmma(
     if plan.pingpong {
         Turns::start(&mut body);
         body.push("mov.u32 %r_citer, %r_cwg;".into());
-        body.push(format!("mad.lo.u32 %r_tile_idx, %r_cwg, {}, %r_cx;", plan.active_ctas));
+        if dense_split_k {
+            body.push(format!("mad.lo.u32 %r_work_idx, %r_cwg, {}, %r_cx;", plan.active_ctas));
+        } else {
+            body.push(format!("mad.lo.u32 %r_tile_idx, %r_cwg, {}, %r_cx;", plan.active_ctas));
+        }
     } else {
         WsRing::start(&mut body);
         if plan.persistent {
-            body.push("mov.u32 %r_tile_idx, %r_cx;".into());
+            if dense_split_k {
+                body.push("mov.u32 %r_work_idx, %r_cx;".into());
+            } else {
+                body.push("mov.u32 %r_tile_idx, %r_cx;".into());
+            }
         } else {
             body.push("mad.lo.u32 %r_tile_idx, %r_cy, %r_tn, %r_cx;".into());
+            if dense_split_k {
+                body.push("mov.u32 %r_sp, %ctaid.z;".into());
+            }
         }
     }
     body.push("L_CONS_TILE:".into());
-    body.push("setp.ge.u32 %p_tdone, %r_tile_idx, %r_total_tiles;".into());
-    body.push("@%p_tdone bra L_CONS_DONE;".into());
+    if dense_split_k && plan.persistent {
+        body.push("setp.ge.u32 %p_tdone, %r_work_idx, %r_total_work;".into());
+        body.push("@%p_tdone bra L_CONS_DONE;".into());
+        body.push(format!("div.u32 %r_tile_idx, %r_work_idx, {splits};"));
+        body.push(format!("rem.u32 %r_sp, %r_work_idx, {splits};"));
+    } else {
+        body.push("setp.ge.u32 %p_tdone, %r_tile_idx, %r_total_tiles;".into());
+        body.push("@%p_tdone bra L_CONS_DONE;".into());
+    }
+    emit_split_k_range(&mut body);
     emit_planar_snake_coords(&mut body, "%r_tile_idx", "%r_tm", "%r_tn", plan.grid_block_n, "%r_mt", "%r_nt");
     for fi in 0..n_acc_regs {
         body.push(format!("mov.f32 %f{fi}, 0f00000000;"));
@@ -1617,12 +1696,18 @@ fn build_stage4_hopper_wgmma(
     // Ping-pong: each warpgroup takes every other tile, its turn `%r_citer`. Step scales read each step's products as
     // they land; plain sums leave them in flight.
     let consumer = side("%r_citer");
-    let steps = hooks.packed_depth(req).map(|_| req.k.div_ceil(plan.tile_k));
+    let steps = (!dense_split_k)
+        .then(|| hooks.packed_depth(req).map(|_| req.k.div_ceil(plan.tile_k)))
+        .flatten();
     rings.push(if has_step_scales {
         consumer.consume_wgmma_read(&mut body, false, multiply, promote)
     } else {
         consumer.consume_wgmma(&mut body, false, steps, multiply)
     });
+    if dense_split_k {
+        body.push("setp.eq.u32 %p_kdone, %r_kt, 0;".into());
+        body.push("@%p_kdone bra L_CONS_NEXT_TILE;".into());
+    }
     if has_step_scales {
         for fi in 0..n_acc_regs {
             body.push(format!("mov.f32 %f{fi}, %f_s{fi};"));
@@ -1869,10 +1954,17 @@ fn build_stage4_hopper_wgmma(
                 body.push(format!("add.u32 %r_ep_col, %r_gc_tile, {col_off};"));
             }
             emit_wg_tma(&mut body, &format!("L_EP_TMA_{s}"), &|body| {
-                body.push(
-                    "cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%rd_tmap_out, {%r_ep_col, %r_ep_row}], [%r_ep_src];"
-                        .into(),
-                );
+                if dense_split_k {
+                    body.push(
+                        "cp.reduce.async.bulk.tensor.2d.global.shared::cta.add.tile.bulk_group [%rd_tmap_out, {%r_ep_col, %r_ep_row}], [%r_ep_src];"
+                            .into(),
+                    );
+                } else {
+                    body.push(
+                        "cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%rd_tmap_out, {%r_ep_col, %r_ep_row}], [%r_ep_src];"
+                            .into(),
+                    );
+                }
                 body.push("cp.async.bulk.commit_group;".into());
             });
             if ep.bufs > 1 {
@@ -1909,17 +2001,37 @@ fn build_stage4_hopper_wgmma(
                         acc_in_ptr,
                     )
                 };
-                emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", row_reg, "%r_gcol", "%r_ldo");
+                if dense_split_k {
+                    body.push(format!("mul.wide.u32 %rd_ep_off, {row_reg}, %r_ldo;"));
+                    body.push("cvt.u64.u32 %rd_ep_ptr, %r_gcol;".into());
+                    body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+                    body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+                    body.push("add.u64 %rd_red_ptr, %rd_out, %rd_ep_off;".into());
+                    body.push(format!("red.global.add.f32 [%rd_red_ptr], {out};"));
+                } else {
+                    emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", row_reg, "%r_gcol", "%r_ldo");
+                }
                 body.push(format!("{tag}:"));
             }
         }
     }
+    if dense_split_k {
+        body.push("L_CONS_NEXT_TILE:".into());
+    }
     if plan.pingpong {
         body.push("add.u32 %r_citer, %r_citer, 2;".into());
-        body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {};", plan.active_ctas * 2));
+        if dense_split_k {
+            body.push(format!("add.u32 %r_work_idx, %r_work_idx, {};", plan.active_ctas * 2));
+        } else {
+            body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {};", plan.active_ctas * 2));
+        }
         body.push("bra L_CONS_TILE;".into());
     } else if plan.persistent {
-        body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {};", plan.active_ctas));
+        if dense_split_k {
+            body.push(format!("add.u32 %r_work_idx, %r_work_idx, {};", plan.active_ctas));
+        } else {
+            body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {};", plan.active_ctas));
+        }
         body.push("bra L_CONS_TILE;".into());
     }
 
@@ -1941,7 +2053,7 @@ fn build_stage4_hopper_wgmma(
         PtxRegDecl::named(
             PtxType::Pred,
             &[
-                "%p_t0", "%p_rel", "%p_wg0", "%p_cwg1", "%p_prod", "%p_tdone", "%p_kdone", "%p_wait", "%p_held",
+                "%p_t0", "%p_rel", "%p_wg0", "%p_cwg1", "%p_prod", "%p_tdone", "%p_kdone", "%p_kempty", "%p_wait", "%p_held",
                 "%p_wrap", "%p_owner", "%p_m_ok", "%p_r0_ok", "%p_r1_ok", "%p_col_ok",
                 "%p_store", "%p_ps0", "%p_sig_zero", "%p_qfin", "%p_qgt8", "%p_qpos", "%p_z",
             ],
@@ -1952,7 +2064,8 @@ fn build_stage4_hopper_wgmma(
         PtxRegDecl::named(
             PtxType::U32,
             &[
-                "%r_M", "%r_N", "%r_K", "%r_ldo", "%r_tm", "%r_tn", "%r_kt", "%r_total_tiles",
+                "%r_M", "%r_N", "%r_K", "%r_ldo", "%r_tm", "%r_tn", "%r_kt", "%r_kt_total", "%r_total_tiles",
+                "%r_total_work", "%r_work_idx", "%r_sp", "%r_kper", "%r_krem", "%r_kstart", "%r_kend", "%r_kabs",
                 "%r_tid", "%r_wg", "%r_cwg", "%r_cwg_a", "%r_cx", "%r_cy", "%r_smem",
                 "%r_full_bars", "%r_empty_bars", "%r_full_bars1", "%r_fb_sel", "%r_stage",
                 "%r_par", "%r_epar", "%r_pbar", "%r_psbase", "%r_fpar_mask", "%r_bit", "%r_tkt",
@@ -1973,7 +2086,7 @@ fn build_stage4_hopper_wgmma(
             &[
                 "%rd_tmap_a", "%rd_tmap_b", "%rd_tmap_b1", "%rd_tmap_out", "%rd_sfa", "%rd_sfb", "%rd_bias", "%rd_b_col_s",
                 "%rd_res", "%rd_acc_in", "%rd_out", "%rd_os", "%rd_smem", "%rd_da", "%rd_db",
-                "%rd_ep_off", "%rd_ep_ptr", "%rd_st_tmp",
+                "%rd_ep_off", "%rd_ep_ptr", "%rd_red_ptr", "%rd_st_tmp",
             ],
         ),
         PtxRegDecl::bank(PtxType::F32, "%f", n_acc_regs),
@@ -2149,6 +2262,12 @@ fn build_stage4_mma_sync(
     body.push(format!("add.u32 %r_kt, %r_K, {};", plan.tile_k - 1));
     body.push(format!("div.u32 %r_kt, %r_kt, {};", plan.tile_k));
     body.push("mul.lo.u32 %r_total_tiles, %r_tm, %r_tn;".into());
+    if dense_split_k {
+        body.push("mov.u32 %r_kt_total, %r_kt;".into());
+        body.push(format!("mul.lo.u32 %r_total_work, %r_total_tiles, {splits};"));
+        body.push(format!("div.u32 %r_kper, %r_kt_total, {splits};"));
+        body.push(format!("rem.u32 %r_krem, %r_kt_total, {splits};"));
+    }
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
     body.push("mov.u32 %r_cx, %ctaid.x;".into());
