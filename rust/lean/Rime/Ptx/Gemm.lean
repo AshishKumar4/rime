@@ -3458,28 +3458,29 @@ private theorem blackwell_select_raw_tile_spec
     rintro ⟨facts1, grp_wide_n⟩ hf1
     dsimp only at hf1
     subst facts1
-    have hdef_tn :
-        (do
-          let b4 ← codegen.gemm.plan.is_dense_2cta_256n
-            { req with kind := gkk, scale_mode := gsm }
-            facts eff_m eff_n min_1cta_tn
-          if b4 = true then ok 256#u32
-          else if grp_wide_n = true then ok 256#u32
-          else do
-            let b5 ← codegen.gemm.plan.is_dense_odd_half_n
-              { req with kind := gkk, scale_mode := gsm } eff_n min_1cta_tn
-            if b5 = true then eff_n / 2#u32
-            else if eff_n ≥ 128#u32 then ok 128#u32
-            else if grp_plain = true then
-              if eff_n ≤ 16#u32 then ok 16#u32
-              else if grp_plain = true then
-                if eff_n ≤ 32#u32 then ok 32#u32
-                else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32
-              else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32
-            else if grp_plain = true then
-              if eff_n ≤ 32#u32 then ok 32#u32
-              else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32
-            else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32) ⦃ _ => True ⦄ := by
+    let def_tn : Result Std.U32 := do
+      let b4 ← codegen.gemm.plan.is_dense_2cta_256n
+        { req with kind := gkk, scale_mode := gsm }
+        facts eff_m eff_n min_1cta_tn
+      if b4 = true then ok 256#u32
+      else if grp_wide_n = true then ok 256#u32
+      else do
+        let b5 ← codegen.gemm.plan.is_dense_odd_half_n
+          { req with kind := gkk, scale_mode := gsm } eff_n min_1cta_tn
+        if b5 = true then eff_n / 2#u32
+        else if eff_n ≥ 128#u32 then ok 128#u32
+        else if grp_plain = true then
+          if eff_n ≤ 16#u32 then ok 16#u32
+          else if grp_plain = true then
+            if eff_n ≤ 32#u32 then ok 32#u32
+            else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32
+          else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32
+        else if grp_plain = true then
+          if eff_n ≤ 32#u32 then ok 32#u32
+          else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32
+        else if min_1cta_tn > 64#u32 then ok min_1cta_tn else ok 64#u32
+    have hdef_tn : def_tn ⦃ _ => True ⦄ := by
+      dsimp only [def_tn]
       step as ⟨b_2cta⟩
       cases b_2cta
       · simp only [Bool.false_eq_true, ↓reduceIte]
@@ -3494,8 +3495,8 @@ private theorem blackwell_select_raw_tile_spec
     have hetn :
         (if req.requested_tile_n > 0#u32 then ok req.requested_tile_n
          else if rows_lie = true then
-           if eff_n ≥ 128#u32 then ok eff_tn else _
-         else _) ⦃ _ => True ⦄ := by
+           if eff_n ≥ 128#u32 then ok eff_tn else def_tn
+         else def_tn) ⦃ _ => True ⦄ := by
       by_cases hrtn : req.requested_tile_n > 0#u32
       · simp only [hrtn, ↓reduceIte, WP.spec_ok]
       · simp only [hrtn, ↓reduceIte]
