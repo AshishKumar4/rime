@@ -4,8 +4,7 @@
 //! `#![forbid(unsafe_code)]`).
 
 use crate::codegen::abi::{
-    DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
-    ScalarParamRule, dtype_bit,
+    DimConstraint, FormalBufferSpec, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
 use crate::codegen::ratchet::Emitter;
@@ -20,7 +19,7 @@ use crate::codegen::rows::primitives::{
     PlannedRowKernel, emit_branch_unless_vector_aligned, emit_f32_order_key_u32,
     emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_v2_global_load_to_f32,
     emit_v4_global_load_to_f32, emit_warp_argmax_key_idx, finalize_planned_row_kernel,
-    io_to_buffer_dtype, plan_row_kernel,
+    io_to_buffer_dtype, plain_row_abi, plan_row_kernel,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -98,27 +97,19 @@ fn plan_top_k_mask_inner(
         ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
     ]);
 
-    let formal_abi = FormalKernelAbi {
+    let formal_abi = plain_row_abi(
         param_roles,
         scalar_rules,
         arg_specs,
         ret_specs,
-        scratch_specs: Vec::new(),
-        allowed_aliases: Vec::new(),
-        zeroed_ret_indices: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
+        threads,
+        [
             GridDimRule::EqArgDim { arg: 0, dim: 0 },
             GridDimRule::Fixed(1),
             GridDimRule::Fixed(1),
         ],
-        smem_bytes: plan.total_smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
-    };
+        plan.total_smem_bytes,
+    );
     let planned = plan_row_kernel(
         spec.target_sm,
         spec.io_dtype,
@@ -1221,17 +1212,13 @@ fn plan_chunked_prefix_scan_inner(
         scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim });
     }
 
-    let formal_abi = FormalKernelAbi {
+    let formal_abi = plain_row_abi(
         param_roles,
         scalar_rules,
         arg_specs,
         ret_specs,
-        scratch_specs: Vec::new(),
-        allowed_aliases: Vec::new(),
-        zeroed_ret_indices: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
+        threads,
+        [
             GridDimRule::EqArgDim { arg: 0, dim: 0 },
             GridDimRule::CeilDivArgDimClamped {
                 arg: 0,
@@ -1246,12 +1233,8 @@ fn plan_chunked_prefix_scan_inner(
                 GridDimRule::Fixed(1)
             },
         ],
-        smem_bytes: plan.total_smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
-    };
+        plan.total_smem_bytes,
+    );
     let planned = plan_row_kernel(
         spec.target_sm,
         ReductionIoDType::F32,

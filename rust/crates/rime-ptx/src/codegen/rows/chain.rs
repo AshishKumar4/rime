@@ -7,8 +7,7 @@
 //! staging (and automatic streaming fallback for arbitrarily wide rows, zero static width cap).
 
 use crate::codegen::abi::{
-    DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule,
-    ScalarParamRule, dtype_bit,
+    DimConstraint, FormalBufferSpec, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
 use crate::codegen::ratchet::Emitter;
@@ -22,7 +21,7 @@ use crate::codegen::rows::plan::{
 use crate::codegen::rows::primitives::{
     PlannedRowKernel, ReduceOp, emit_block_reduce_f32, emit_gate_act_f32, emit_round_to_io_f32,
     emit_scalar_load_to_f32, emit_scalar_store_from_f32, finalize_planned_row_kernel,
-    io_to_buffer_dtype, plan_row_kernel,
+    io_to_buffer_dtype, plain_row_abi, plan_row_kernel,
 };
 
 /// One pure elementwise instruction inside a composable `RowChainSpec` prologue or epilogue.
@@ -470,27 +469,19 @@ fn plan_row_chain_inner(
     scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
     scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 1 });
 
-    let formal_abi = FormalKernelAbi {
+    let formal_abi = plain_row_abi(
         param_roles,
         scalar_rules,
         arg_specs,
         ret_specs,
-        scratch_specs: Vec::new(),
-        allowed_aliases: Vec::new(),
-        zeroed_ret_indices: Vec::new(),
-        required_block: [threads, 1, 1],
-        required_cluster: [1, 1, 1],
-        grid_rules: [
+        threads,
+        [
             GridDimRule::EqArgDim { arg: 0, dim: 0 },
             GridDimRule::Fixed(1),
             GridDimRule::Fixed(1),
         ],
-        smem_bytes: plan.total_smem_bytes,
-        subbyte_fp4: false,
-        tma_expectations: Vec::new(),
-        starts: Default::default(),
-        ptx_blake3: [0u8; 32],
-    };
+        plan.total_smem_bytes,
+    );
     let planned = plan_row_kernel(
         spec.target_sm,
         spec.io_dtype,
