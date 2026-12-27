@@ -463,6 +463,14 @@ fn operand_bytes(dtype: MmaDType, rows: u32, columns: u32) -> Result<u32, Recurr
     }
 }
 
+/// The bytes of the tile a chunk's stage loads beside its keys (`chunk_values_tile`), none where it loads none.
+fn values_bytes(cfg: ChunkedRecurrenceConfig) -> Result<u32, RecurrencePlanError> {
+    match chunk_values_tile(cfg.stage, cfg.chunk_size, cfg.key_dim, cfg.value_block) {
+        Some((rows, columns)) => operand_bytes(cfg.dtype, rows, columns),
+        None => Ok(0),
+    }
+}
+
 /// Exact SMEM layout of a full-tile chunked recurrence kernel, read identically by
 /// `derive_chunked_recurrence_resources` (verified in Lean 4) and the `tcgen05`, `wgmma` and `mma.sync` builders.
 /// The header holds each stage's full barrier at `8 s`, each stage's second barrier from `release_off` (Hopper's
@@ -472,6 +480,10 @@ fn operand_bytes(dtype: MmaDType, rows: u32, columns: u32) -> Result<u32, Recurr
 /// chunk's fp32 Gram matrix at `tri_off` and, under a head-wide decay, the chunk's decays at `g_off`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkedSmemLayout {
+    /// The bytes of a chunk's key tile and of its value or state tile (`chunk_values_tile`), dense in global memory
+    /// as in a stage.
+    pub keys_bytes: u32,
+    pub values_bytes: u32,
     pub release_off: u32,
     pub tmem_slot_off: u32,
     pub ring_off: u32,
@@ -486,10 +498,7 @@ pub struct ChunkedSmemLayout {
 /// Derives the chunked kernel's SMEM layout from its stage, operand tiles and ring depth.
 pub fn derive_chunked_smem_layout(cfg: ChunkedRecurrenceConfig) -> Result<ChunkedSmemLayout, RecurrencePlanError> {
     let keys = operand_bytes(cfg.dtype, cfg.chunk_size, cfg.key_dim)?;
-    let values = match chunk_values_tile(cfg.stage, cfg.chunk_size, cfg.key_dim, cfg.value_block) {
-        Some((rows, columns)) => operand_bytes(cfg.dtype, rows, columns)?,
-        None => 0,
-    };
+    let values = values_bytes(cfg)?;
     let mut stage = SmemStorage::new(1)?;
     stage.tile(1, keys, 1)?;
     let values_off = stage.tile(1, values, 1)?;
@@ -509,6 +518,8 @@ pub fn derive_chunked_smem_layout(cfg: ChunkedRecurrenceConfig) -> Result<Chunke
     let tri_off = tiles.tile(gram, gram, 4)?;
     let g_off = tiles.tile(1, gate_columns(cfg.decay, 0, gram), 4)?;
     Ok(ChunkedSmemLayout {
+        keys_bytes: keys,
+        values_bytes: values,
         release_off,
         tmem_slot_off,
         ring_off,
