@@ -21778,19 +21778,12 @@ def codegen.legalize.legalize_nvidia_request_with_facts
     Visibility: public -/
 @[global_simps, irreducible] def codegen.loops.BLOCK : Std.U64 := 256#u64
 
-/-- [rime_ptx::codegen::loops::write::AHEAD]
-    Source: 'crates/rime-ptx/src/codegen/loops/write.rs', lines 149:0-149:32 -/
-@[global_simps, irreducible] def codegen.loops.write.AHEAD : Std.U64 := 4#u64
-
-/-- [rime_ptx::codegen::loops::write::VECTOR]
-    Source: 'crates/rime-ptx/src/codegen/loops/write.rs', lines 16:0-16:34 -/
-@[global_simps, irreducible] def codegen.loops.write.VECTOR : Std.U64 := 16#u64
-
 /-- [rime_ptx::codegen::loops::stream_waves]:
     Source: 'crates/rime-ptx/src/codegen/loops/mod.rs', lines 715:0-719:1
     Visibility: public -/
 def codegen.loops.stream_waves
-  (latency : Std.U32) (units : Std.U32) (cycles : Std.U32) (sms : Std.U32) :
+  (latency : Std.U32) (units : Std.U32) (cycles : Std.U32) (sms : Std.U32)
+  (flight : Std.U8) :
   Result Std.U64
   := do
   let i ← lift (UScalar.cast .U64 latency)
@@ -21800,8 +21793,8 @@ def codegen.loops.stream_waves
   let window ← codegen.legalize.div_ceil_u64 i2 i3
   let i4 ← lift (UScalar.cast .U64 sms)
   let i5 ← i4 * codegen.loops.BLOCK
-  let i6 ← i5 * codegen.loops.write.VECTOR
-  let i7 ← i6 * codegen.loops.write.AHEAD
+  let i6 ← lift (UScalar.cast .U64 flight)
+  let i7 ← i5 * i6
   codegen.legalize.div_ceil_u64 window i7
 
 /-- [rime_ptx::codegen::recurrence::plan::CUDA_MAX_GRID_X]

@@ -38,11 +38,17 @@ theorem stream_waves_spec (latency units cycles sms : Std.U32) (flight : Std.U8)
   step as ⟨demand, hd⟩
   step as ⟨window, hw⟩
   step as ⟨threads, ht⟩
+  have cast : (UScalar.cast .U64 flight).val = flight.val := by scalar_tac
+  have room : threads.val * (UScalar.cast .U64 flight).val ≤ U64.max := by
+    have left : threads.val ≤ (2 ^ 32 - 1) * 256 := by scalar_tac
+    have right : (UScalar.cast .U64 flight).val ≤ 255 := by scalar_tac
+    exact (Nat.mul_le_mul left right).trans (by rw [U64.max_eq]; decide)
   step as ⟨bytes, hb⟩
+  have positive : 0 < bytes.val := by
+    rw [hb, cast, ht, U32.cast_U64_val_eq]
+    exact Nat.mul_pos (Nat.mul_pos hs (by decide)) hp
   step as ⟨waves, h⟩
   rename_i n
-  have cast : (UScalar.cast .U64 flight).val = flight.val := by scalar_tac
-  have positive : 0 < bytes.val := by scalar_tac
   rw [h, ceil_ratio_le _ _ _ positive, hw, ceil_ratio_le _ _ _ (by scalar_tac), hd, hb, ht]
   simp only [U32.cast_U64_val_eq, cast]
 
