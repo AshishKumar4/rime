@@ -839,7 +839,7 @@ private theorem sinkhorn_ckpt_budget_loop_spec
               have h1 : (1#u32 : Std.U32).val = 1 := rfl
               omega
             step as ⟨c1, hc1⟩
-            exact ⟨⟨hba1, by omega, by omega⟩, by omega⟩
+            exact ⟨hba1, by omega, by omega, by omega⟩
     · simp only [hc, ↓reduceIte, WP.spec_ok]; exact hba'
   · simp only; exact ⟨hba_le, hc_lo, hc_hi⟩
 
