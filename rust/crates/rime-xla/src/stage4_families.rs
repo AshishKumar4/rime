@@ -1023,6 +1023,12 @@ pub enum Stage4FamilyPlan {
     },
 }
 
+enum Stage4FamilySpec {
+    Reduction(ReductionSpec),
+    Attention(Box<AttentionCodegenSpec>),
+    Recurrence(RecurrenceCodegenSpec),
+}
+
 impl Stage4FamilyPlan {
     pub const fn composite_name(&self) -> &'static str {
         match self {
@@ -1090,6 +1096,106 @@ impl Stage4FamilyPlan {
         format!("{prefix}_{}", &hex[..16])
     }
 
+    fn spec(&self, encoded_plan: &[u8]) -> Stage4FamilySpec {
+        match *self {
+            Self::Reduction {
+                target_sm,
+                kind,
+                io_dtype,
+                epilogue,
+                has_weight,
+                has_bias,
+                has_residual,
+                accurate,
+                uses_pdl,
+                threads_per_block,
+                row_width_hint,
+                ..
+            } => Stage4FamilySpec::Reduction(ReductionSpec {
+                target_sm,
+                kind,
+                io_dtype,
+                epilogue,
+                has_weight,
+                has_bias,
+                has_residual,
+                accurate,
+                uses_pdl,
+                threads_per_block,
+                row_width_hint,
+            }),
+            Self::Attention {
+                target_sm,
+                direction,
+                dtype,
+                block_q,
+                block_kv,
+                head_dim,
+                value_dim,
+                surface,
+                stages,
+                cluster_ctas,
+                allow_nonportable_cluster,
+                uses_cta_group_2,
+                uses_pdl,
+                mask,
+                softcap,
+                gqa_ratio,
+                swizzle,
+                kv_splits,
+                packed_heads,
+                ..
+            } => Stage4FamilySpec::Attention(Box::new(AttentionCodegenSpec {
+                symbol: self.canonical_symbol(encoded_plan),
+                target_sm,
+                direction,
+                dtype,
+                block_q,
+                block_kv,
+                head_dim,
+                value_dim,
+                stages,
+                cluster_ctas,
+                allow_nonportable_cluster,
+                uses_cta_group_2,
+                uses_pdl,
+                mask,
+                softcap,
+                gqa_ratio,
+                swizzle,
+                surface,
+                kv_splits,
+                packed_heads,
+            })),
+            Self::Recurrence {
+                target_sm,
+                stage,
+                decay,
+                delta_rule,
+                dtype,
+                chunk_size,
+                key_dim,
+                value_block,
+                stages,
+                uses_pdl,
+                swizzle,
+            } => Stage4FamilySpec::Recurrence(RecurrenceCodegenSpec {
+                symbol: self.canonical_symbol(encoded_plan),
+                target_sm,
+                stage,
+                decay,
+                delta_rule,
+                dtype,
+                chunk_size,
+                key_dim,
+                value_block,
+                stages,
+                uses_pdl,
+                swizzle,
+            }),
+        }
+    }
+
     fn plan_abi(
         &self,
         encoded_plan: &[u8],
@@ -1097,27 +1203,18 @@ impl Stage4FamilyPlan {
     ) -> Result<(FormalKernelAbi, (u32, u32)), EmitError<String>> {
         let facts = device_facts(self.target_sm(), device.smem_per_block_optin, device.sm_count)
             .map_err(EmitError::Plan)?;
-        match *self {
-            Self::Reduction { .. } => {
-                let spec = self.reduction_spec().ok_or_else(|| {
-                    EmitError::Internal("Stage4FamilyPlan::Reduction spec missing".into())
-                })?;
-                let planned = plan_reduction_kernel_with_facts(spec, facts)
+        match self.spec(encoded_plan) {
+            Stage4FamilySpec::Reduction(s) => {
+                let planned = plan_reduction_kernel_with_facts(s, facts)
                     .map_err(|reason| EmitError::Plan(format!("{reason:?}")))?;
                 Ok((planned.formal_abi, planned.isa_plan.ptx_version))
             }
-            Self::Attention { .. } => {
-                let spec = self.attention_spec(encoded_plan).ok_or_else(|| {
-                    EmitError::Internal("Stage4FamilyPlan::Attention spec missing".into())
-                })?;
-                let planned = plan_attention_with_facts(&spec, facts).map_err(emit_reason)?;
+            Stage4FamilySpec::Attention(s) => {
+                let planned = plan_attention_with_facts(&s, facts).map_err(emit_reason)?;
                 Ok((planned.formal_abi, planned.isa_plan.ptx_version))
             }
-            Self::Recurrence { .. } => {
-                let spec = self.recurrence_spec(encoded_plan).ok_or_else(|| {
-                    EmitError::Internal("Stage4FamilyPlan::Recurrence spec missing".into())
-                })?;
-                let planned = plan_recurrence_with_facts(&spec, facts).map_err(emit_reason)?;
+            Stage4FamilySpec::Recurrence(s) => {
+                let planned = plan_recurrence_with_facts(&s, facts).map_err(emit_reason)?;
                 Ok((planned.formal_abi, planned.isa_plan.ptx_version))
             }
         }
@@ -1130,78 +1227,24 @@ impl Stage4FamilyPlan {
     ) -> Result<GeneratedKernel, EmitError<String>> {
         let facts = device_facts(self.target_sm(), device.smem_per_block_optin, device.sm_count)
             .map_err(EmitError::Plan)?;
-        match *self {
-            Self::Reduction { .. } => {
-                let spec = self.reduction_spec().ok_or_else(|| {
-                    EmitError::Internal("Stage4FamilyPlan::Reduction spec missing".into())
-                })?;
-                emit_reduction_kernel_with_facts(spec, facts)
-                    .map_err(emit_reason)
+        match self.spec(encoded_plan) {
+            Stage4FamilySpec::Reduction(s) => {
+                emit_reduction_kernel_with_facts(s, facts).map_err(emit_reason)
             }
-            Self::Attention { .. } => {
-                let spec = self.attention_spec(encoded_plan).ok_or_else(|| {
-                    EmitError::Internal("Stage4FamilyPlan::Attention spec missing".into())
-                })?;
-                emit_attention_ptx_with_facts(&spec, facts).map_err(emit_reason)
+            Stage4FamilySpec::Attention(s) => {
+                emit_attention_ptx_with_facts(&s, facts).map_err(emit_reason)
             }
-            Self::Recurrence { .. } => {
-                let spec = self.recurrence_spec(encoded_plan).ok_or_else(|| {
-                    EmitError::Internal("Stage4FamilyPlan::Recurrence spec missing".into())
-                })?;
-                emit_recurrence_ptx_with_facts(&spec, facts)
-                    .map_err(emit_reason)
+            Stage4FamilySpec::Recurrence(s) => {
+                emit_recurrence_ptx_with_facts(&s, facts).map_err(emit_reason)
             }
         }
     }
 
     fn attention_spec(&self, encoded_plan: &[u8]) -> Option<AttentionCodegenSpec> {
-        let Self::Attention {
-            target_sm,
-            direction,
-            dtype,
-            block_q,
-            block_kv,
-            head_dim,
-            value_dim,
-            surface,
-            stages,
-            cluster_ctas,
-            allow_nonportable_cluster,
-            uses_cta_group_2,
-            uses_pdl,
-            mask,
-            softcap,
-            gqa_ratio,
-            swizzle,
-            kv_splits,
-            packed_heads,
-            ..
-        } = *self
-        else {
-            return None;
-        };
-        Some(AttentionCodegenSpec {
-            symbol: self.canonical_symbol(encoded_plan),
-            target_sm,
-            direction,
-            dtype,
-            block_q,
-            block_kv,
-            head_dim,
-            value_dim,
-            stages,
-            cluster_ctas,
-            allow_nonportable_cluster,
-            uses_cta_group_2,
-            uses_pdl,
-            mask,
-            softcap,
-            gqa_ratio,
-            swizzle,
-            surface,
-            kv_splits,
-            packed_heads,
-        })
+        match self.spec(encoded_plan) {
+            Stage4FamilySpec::Attention(spec) => Some(*spec),
+            _ => None,
+        }
     }
 
     /// Whether the plan is a backward of two passes (`two_passes`), whose kernels `attention_passes` makes.
@@ -1326,72 +1369,6 @@ impl Stage4FamilyPlan {
             .map(|(spec, results)| (spec, results.into_iter().filter(|result| *result != gathered.result).collect()))
             .collect();
         Ok((passes, Some(gathered)))
-    }
-
-    fn reduction_spec(&self) -> Option<ReductionSpec> {
-        let Self::Reduction {
-            target_sm,
-            kind,
-            io_dtype,
-            epilogue,
-            has_weight,
-            has_bias,
-            has_residual,
-            accurate,
-            uses_pdl,
-            threads_per_block,
-            row_width_hint,
-            ..
-        } = *self
-        else {
-            return None;
-        };
-        Some(ReductionSpec {
-            target_sm,
-            kind,
-            io_dtype,
-            epilogue,
-            has_weight,
-            has_bias,
-            has_residual,
-            accurate,
-            uses_pdl,
-            threads_per_block,
-            row_width_hint,
-        })
-    }
-
-    fn recurrence_spec(&self, encoded_plan: &[u8]) -> Option<RecurrenceCodegenSpec> {
-        let Self::Recurrence {
-            target_sm,
-            stage,
-            decay,
-            delta_rule,
-            dtype,
-            chunk_size,
-            key_dim,
-            value_block,
-            stages,
-            uses_pdl,
-            swizzle,
-        } = *self
-        else {
-            return None;
-        };
-        Some(RecurrenceCodegenSpec {
-            symbol: self.canonical_symbol(encoded_plan),
-            target_sm,
-            stage,
-            decay,
-            delta_rule,
-            dtype,
-            chunk_size,
-            key_dim,
-            value_block,
-            stages,
-            uses_pdl,
-            swizzle,
-        })
     }
 
     pub fn encode(&self) -> Vec<u8> {

@@ -2016,8 +2016,8 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 Res(2),
             ],
         },
-        // Row 19648: a packed conv's plans at the lab's shapes, spill-free: Qwen4's per-layer embedding's ten
-        // taps over 8192 channels, and a delta rule's four over 4096 in its normalized pieces.
+        // Packed conv plans at wide decoder shapes, spill-free: 10 taps over 8192 channels,
+        // and a delta rule's 4 taps over 4096 channels in its normalized pieces.
         CertCase {
             label: "conv1d_fwd_b300_w10_c8192_packed",
             composite: COMPOSITE_DEPTHWISE_CONV1D_FWD,
@@ -2264,10 +2264,10 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 Operand(3),
             ],
         },
-        // Row 19648: the gated delta rule's chunked plans at a lab shape (128-wide keys and values, 64-token
-        // chunks, 32 rows of heads over 4,096 tokens) as the plan chooses them, spill-free.
+        // Gated delta rule chunked plans (128-wide keys and values, 64-token chunks,
+        // 32 rows of heads over 4,096 tokens) as the plan chooses them, spill-free.
         CertCase {
-            label: "rec_inter_state_b300_gdn_lab",
+            label: "rec_inter_state_b300_gdn_chunked",
             composite: COMPOSITE_RECURRENCE,
             target: b300,
             operands: vec![

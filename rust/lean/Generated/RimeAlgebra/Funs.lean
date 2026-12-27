@@ -7494,15 +7494,15 @@ def validate.kernel.sort_dag
       validate.kernel.Rejected) residual
 
 /-- [rime_algebra::validate::optimal::FREE]
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 101:0-101:19 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 101:0-101:30 -/
 @[global_simps, irreducible] def validate.optimal.FREE : Std.U8 := 0#u8
 
 /-- [rime_algebra::validate::optimal::UNTAKEN]
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 102:0-102:22 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 102:0-102:33 -/
 @[global_simps, irreducible] def validate.optimal.UNTAKEN : Std.U8 := 1#u8
 
 /-- [rime_algebra::validate::optimal::TAKEN]
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 103:0-103:20 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 103:0-103:31 -/
 @[global_simps, irreducible] def validate.optimal.TAKEN : Std.U8 := 2#u8
 
 /-- [rime_algebra::validate::optimal::objective_laid]: loop body 0:
@@ -15901,5 +15901,807 @@ def validate.replay.check_cert
   else
     ok (core.result.Result.Err
       { step := 0#usize, fault := validate.replay.CertFault.Table })
+
+/-- [rime_algebra::validate::search::problem_laid]:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 77:0-86:1 -/
+def validate.search.problem_laid
+  (p : validate.choice.ChoiceProblem) : Result Bool := do
+  let nodes := alloc.vec.Vec.len p.node_owner
+  let s := alloc.vec.Vec.deref p.node_owner
+  let b ← validate.replay.all_below s p.num_classes
+  if b
+  then
+    let s1 := alloc.vec.Vec.deref p.child_indptr
+    let i := alloc.vec.Vec.len p.child_classes
+    let b1 ← validate.kernel.spans_ok s1 i
+    if b1
+    then
+      let i1 := alloc.vec.Vec.len p.child_indptr
+      let i2 ← i1 - 1#usize
+      if i2 = nodes
+      then
+        let s2 := alloc.vec.Vec.deref p.child_classes
+        let b2 ← validate.replay.all_below s2 p.num_classes
+        if b2
+        then
+          let s3 := alloc.vec.Vec.deref p.roots
+          let b3 ← validate.replay.all_below s3 p.num_classes
+          if b3
+          then
+            let s4 := alloc.vec.Vec.deref p.cut_indptr
+            let i3 := alloc.vec.Vec.len p.cut_nodes
+            let b4 ← validate.kernel.spans_ok s4 i3
+            if b4
+            then
+              let s5 := alloc.vec.Vec.deref p.cut_nodes
+              validate.replay.all_below s5 nodes
+            else ok false
+          else ok false
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- [rime_algebra::validate::search::search_cycles_ok]: loop body 1:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 102:8-106:9 -/
+@[rust_loop_body]
+def validate.search.search_cycles_ok_loop0_loop0.body
+  (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
+  (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
+  (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
+  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (v8 : alloc.vec.Vec Std.Usize)
+  (start : Std.Usize) («end» : Std.Usize) (ok1 : Bool) (j : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if ok1
+  then
+    if j < «end»
+    then
+      let i3 ← j + 1#usize
+      let next ← if i3 < «end»
+                   then ok i3
+                   else ok start
+      let i4 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          v8 j
+      let i5 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          v8 next
+      let i6 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) v
+          i5
+      let ok2 ←
+        validate.optimal.reads
+          {
+            num_classes := i,
+            node_owner := v,
+            child_indptr := v1,
+            child_classes := v2,
+            roots := v3,
+            cut_indptr := v4,
+            cut_nodes := v5,
+            sum_width := i1,
+            sums := v6,
+            max_width := i2,
+            maxes := v7
+          } i4 i6
+      ok (cont (ok2, i3))
+    else ok (done ok1)
+  else ok (done ok1)
+
+/-- [rime_algebra::validate::search::search_cycles_ok]: loop 1:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 102:8-106:9 -/
+@[rust_loop]
+def validate.search.search_cycles_ok_loop0_loop0
+  (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
+  (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
+  (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
+  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (v8 : alloc.vec.Vec Std.Usize)
+  (ok1 : Bool) (start : Std.Usize) («end» : Std.Usize) (j : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (ok2, j1) => validate.search.search_cycles_ok_loop0_loop0.body i v v1
+      v2 v3 v4 v5 i1 v6 i2 v7 v8 start «end» ok2 j1)
+    (ok1, j)
+
+/-- [rime_algebra::validate::search::search_cycles_ok]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 98:4-109:5 -/
+@[rust_loop_body]
+def validate.search.search_cycles_ok_loop0.body
+  (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
+  (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
+  (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
+  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (v8 : alloc.vec.Vec Std.Usize)
+  (v9 : alloc.vec.Vec Std.Usize) (ok1 : Bool) (i3 : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if ok1
+  then
+    let i4 ← i3 + 1#usize
+    let i5 := alloc.vec.Vec.len v8
+    if i4 < i5
+    then
+      let start ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          v8 i3
+      let «end» ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          v8 i4
+      let ok2 ←
+        validate.search.search_cycles_ok_loop0_loop0 i v v1 v2 v3 v4 v5 i1 v6
+          i2 v7 v9 ok1 start «end» start
+      let ok3 ← if ok2
+                  then ok (start < «end»)
+                  else ok false
+      let i6 ← i3 + 1#usize
+      ok (cont (ok3, i6))
+    else ok (done ok1)
+  else ok (done ok1)
+
+/-- [rime_algebra::validate::search::search_cycles_ok]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 98:4-109:5 -/
+@[rust_loop]
+def validate.search.search_cycles_ok_loop0
+  (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
+  (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
+  (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
+  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (v8 : alloc.vec.Vec Std.Usize)
+  (v9 : alloc.vec.Vec Std.Usize) (ok1 : Bool) (i3 : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (ok2, i4) => validate.search.search_cycles_ok_loop0.body i v v1 v2 v3
+      v4 v5 i1 v6 i2 v7 v8 v9 ok2 i4)
+    (ok1, i3)
+
+/-- [rime_algebra::validate::search::search_cycles_ok]:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 89:0-111:1 -/
+def validate.search.search_cycles_ok
+  (p : validate.choice.ChoiceProblem) (tree : validate.search.SearchTree) :
+  Result Bool
+  := do
+  let nodes := alloc.vec.Vec.len p.node_owner
+  let s := alloc.vec.Vec.deref tree.cycle_indptr
+  let i := alloc.vec.Vec.len tree.cycle_nodes
+  let b ← validate.kernel.spans_ok s i
+  if b
+  then
+    let s1 := alloc.vec.Vec.deref tree.cycle_nodes
+    let b1 ← validate.replay.all_below s1 nodes
+    if b1
+    then
+      validate.search.search_cycles_ok_loop0 p.num_classes p.node_owner
+        p.child_indptr p.child_classes p.roots p.cut_indptr p.cut_nodes
+        p.sum_width p.sums p.max_width p.maxes tree.cycle_indptr
+        tree.cycle_nodes true 0#usize
+    else ok false
+  else ok false
+
+/-- [rime_algebra::validate::search::breaks_struct]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 120:12-125:13 -/
+@[rust_loop_body]
+def validate.search.breaks_struct_loop.body
+  (v : alloc.vec.Vec Std.Usize) (fix : Slice Std.U8) (nodes : Std.Usize)
+  (k : Std.Usize) (taken : Std.Usize) (n : Std.Usize) :
+  Result (ControlFlow (Std.Usize × Std.Usize) Std.Usize)
+  := do
+  if n < nodes
+  then
+    let i ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) v n
+    let taken1 ←
+      if i = k
+      then
+        do
+        let i1 ← Slice.index_usize fix n
+        if i1 = validate.optimal.TAKEN
+        then taken + 1#usize
+        else ok taken
+      else ok taken
+    let n1 ← n + 1#usize
+    ok (cont (taken1, n1))
+  else ok (done taken)
+
+/-- [rime_algebra::validate::search::breaks_struct]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 120:12-125:13 -/
+@[rust_loop]
+def validate.search.breaks_struct_loop
+  (v : alloc.vec.Vec Std.Usize) (fix : Slice Std.U8) (nodes : Std.Usize)
+  (k : Std.Usize) (taken : Std.Usize) (n : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun (taken1, n1) => validate.search.breaks_struct_loop.body v fix nodes k
+      taken1 n1)
+    (taken, n)
+
+/-- [rime_algebra::validate::search::breaks_struct]:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 114:0-148:1 -/
+def validate.search.breaks_struct
+  (p : validate.choice.ChoiceProblem) (tree : validate.search.SearchTree)
+  (fix : Slice Std.U8) (r : validate.search.SearchRow) :
+  Result Bool
+  := do
+  let nodes := alloc.vec.Vec.len p.node_owner
+  match r with
+  | validate.search.SearchRow.AtMostOne k =>
+    let taken ←
+      validate.search.breaks_struct_loop p.node_owner fix nodes k 0#usize
+        0#usize
+    ok (taken > 1#usize)
+  | validate.search.SearchRow.Root r1 =>
+    let i := alloc.vec.Vec.len p.roots
+    if r1 < i
+    then
+      let i1 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          p.roots r1
+      validate.optimal.class_shut p fix i1
+    else ok false
+  | validate.search.SearchRow.Closure n d =>
+    if n < nodes
+    then
+      if d < p.num_classes
+      then
+        let i ← Slice.index_usize fix n
+        if i = validate.optimal.TAKEN
+        then
+          let b ← validate.optimal.reads p n d
+          if b
+          then validate.optimal.class_shut p fix d
+          else ok false
+        else ok false
+      else ok false
+    else ok false
+  | validate.search.SearchRow.Cut q =>
+    let s := alloc.vec.Vec.deref p.cut_indptr
+    let b ← validate.optimal.has_span s q
+    if b
+    then
+      let i ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          p.cut_indptr q
+      let i1 ← q + 1#usize
+      let i2 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          p.cut_indptr i1
+      let s1 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice
+          Std.Usize) p.cut_nodes { start := i, «end» := i2 }
+      validate.optimal.all_taken fix s1
+    else ok false
+  | validate.search.SearchRow.Cycle i =>
+    let s := alloc.vec.Vec.deref tree.cycle_indptr
+    let b ← validate.optimal.has_span s i
+    if b
+    then
+      let i1 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          tree.cycle_indptr i
+      let i2 ← i + 1#usize
+      let i3 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          tree.cycle_indptr i2
+      let s1 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice
+          Std.Usize) tree.cycle_nodes { start := i1, «end» := i3 }
+      validate.optimal.all_taken fix s1
+    else ok false
+
+/-- [rime_algebra::validate::search::taken_classes]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 154:4-157:5 -/
+@[rust_loop_body]
+def validate.search.taken_classes_loop0.body
+  (p : validate.choice.ChoiceProblem) (has : alloc.vec.Vec Bool)
+  (k : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Bool) × Std.Usize) ((alloc.vec.Vec
+    Std.Usize) × (alloc.vec.Vec Bool)))
+  := do
+  if k < p.num_classes
+  then
+    let has1 ← alloc.vec.Vec.push has false
+    let k1 ← k + 1#usize
+    ok (cont (has1, k1))
+  else ok (done (p.node_owner, has))
+
+/-- [rime_algebra::validate::search::taken_classes]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 154:4-157:5 -/
+@[rust_loop]
+def validate.search.taken_classes_loop0
+  (p : validate.choice.ChoiceProblem) (has : alloc.vec.Vec Bool)
+  (k : Std.Usize) :
+  Result ((alloc.vec.Vec Std.Usize) × (alloc.vec.Vec Bool))
+  := do
+  loop
+    (fun (has1, k1) => validate.search.taken_classes_loop0.body p has1 k1)
+    (has, k)
+
+/-- [rime_algebra::validate::search::taken_classes]: loop body 1:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 159:4-164:5 -/
+@[rust_loop_body]
+def validate.search.taken_classes_loop1.body
+  (v : alloc.vec.Vec Std.Usize) (fix : Slice Std.U8) (has : alloc.vec.Vec Bool)
+  (n : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Bool) × Std.Usize) (alloc.vec.Vec Bool))
+  := do
+  let i := Slice.len fix
+  if n < i
+  then
+    let i1 ← Slice.index_usize fix n
+    let has1 ←
+      if i1 = validate.optimal.TAKEN
+      then
+        do
+        let i2 ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+            v n
+        let (_, index_mut_back) ←
+          alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice Bool)
+            has i2
+        ok (index_mut_back true)
+      else ok has
+    let n1 ← n + 1#usize
+    ok (cont (has1, n1))
+  else ok (done has)
+
+/-- [rime_algebra::validate::search::taken_classes]: loop 1:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 159:4-164:5 -/
+@[rust_loop]
+def validate.search.taken_classes_loop1
+  (v : alloc.vec.Vec Std.Usize) (fix : Slice Std.U8) (has : alloc.vec.Vec Bool)
+  (n : Std.Usize) :
+  Result (alloc.vec.Vec Bool)
+  := do
+  loop
+    (fun (has1, n1) => validate.search.taken_classes_loop1.body v fix has1 n1)
+    (has, n)
+
+/-- [rime_algebra::validate::search::taken_classes]:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 151:0-166:1 -/
+def validate.search.taken_classes
+  (p : validate.choice.ChoiceProblem) (fix : Slice Std.U8) :
+  Result (alloc.vec.Vec Bool)
+  := do
+  let (v, has) ←
+    validate.search.taken_classes_loop0 p (alloc.vec.Vec.new Bool) 0#usize
+  validate.search.taken_classes_loop1 v fix has 0#usize
+
+/-- [rime_algebra::validate::search::complete_fix_ok]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 174:4-177:5 -/
+@[rust_loop_body]
+def validate.search.complete_fix_ok_loop0.body
+  (p : validate.choice.ChoiceProblem) (has : alloc.vec.Vec Bool) (ok1 : Bool)
+  (r : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) (validate.choice.ChoiceProblem ×
+    Bool))
+  := do
+  if ok1
+  then
+    let i := alloc.vec.Vec.len p.roots
+    if r < i
+    then
+      let i1 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          p.roots r
+      let ok2 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Bool) has i1
+      let r1 ← r + 1#usize
+      ok (cont (ok2, r1))
+    else ok (done (p, ok1))
+  else ok (done (p, ok1))
+
+/-- [rime_algebra::validate::search::complete_fix_ok]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 174:4-177:5 -/
+@[rust_loop]
+def validate.search.complete_fix_ok_loop0
+  (p : validate.choice.ChoiceProblem) (has : alloc.vec.Vec Bool) (ok1 : Bool)
+  (r : Std.Usize) :
+  Result (validate.choice.ChoiceProblem × Bool)
+  := do
+  loop
+    (fun (ok2, r1) => validate.search.complete_fix_ok_loop0.body p has ok2 r1)
+    (ok1, r)
+
+/-- [rime_algebra::validate::search::complete_fix_ok]: loop body 2:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 182:12-185:13 -/
+@[rust_loop_body]
+def validate.search.complete_fix_ok_loop1_loop0.body
+  (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
+  (has : alloc.vec.Vec Bool) (n : Std.Usize) (ok1 : Bool) (j : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if ok1
+  then
+    let i ← n + 1#usize
+    let i1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) v i
+    if j < i1
+    then
+      let i2 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          v1 j
+      let ok2 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Bool) has i2
+      let j1 ← j + 1#usize
+      ok (cont (ok2, j1))
+    else ok (done ok1)
+  else ok (done ok1)
+
+/-- [rime_algebra::validate::search::complete_fix_ok]: loop 2:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 182:12-185:13 -/
+@[rust_loop]
+def validate.search.complete_fix_ok_loop1_loop0
+  (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
+  (has : alloc.vec.Vec Bool) (ok1 : Bool) (n : Std.Usize) (j : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (ok2, j1) => validate.search.complete_fix_ok_loop1_loop0.body v v1 has
+      n ok2 j1)
+    (ok1, j)
+
+/-- [rime_algebra::validate::search::complete_fix_ok]: loop body 1:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 179:4-188:5 -/
+@[rust_loop_body]
+def validate.search.complete_fix_ok_loop1.body
+  (p : validate.choice.ChoiceProblem) (fix : Slice Std.U8)
+  (has : alloc.vec.Vec Bool) (ok1 : Bool) (n : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if ok1
+  then
+    let i := Slice.len fix
+    if n < i
+    then
+      let i1 ← Slice.index_usize fix n
+      if i1 = validate.optimal.TAKEN
+      then
+        let j ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+            p.child_indptr n
+        let ok2 ←
+          validate.search.complete_fix_ok_loop1_loop0 p.child_indptr
+            p.child_classes has ok1 n j
+        let n1 ← n + 1#usize
+        ok (cont (ok2, n1))
+      else let n1 ← n + 1#usize
+           ok (cont (ok1, n1))
+    else ok (done ok1)
+  else ok (done ok1)
+
+/-- [rime_algebra::validate::search::complete_fix_ok]: loop 1:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 179:4-188:5 -/
+@[rust_loop]
+def validate.search.complete_fix_ok_loop1
+  (p : validate.choice.ChoiceProblem) (fix : Slice Std.U8)
+  (has : alloc.vec.Vec Bool) (ok1 : Bool) (n : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (ok2, n1) => validate.search.complete_fix_ok_loop1.body p fix has ok2
+      n1)
+    (ok1, n)
+
+/-- [rime_algebra::validate::search::complete_fix_ok]:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 170:0-190:1 -/
+def validate.search.complete_fix_ok
+  (p : validate.choice.ChoiceProblem) (fix : Slice Std.U8) : Result Bool := do
+  let has ← validate.search.taken_classes p fix
+  let (p1, ok1) ← validate.search.complete_fix_ok_loop0 p has true 0#usize
+  validate.search.complete_fix_ok_loop1 p1 fix has ok1 0#usize
+
+/-- [rime_algebra::validate::search::collect_taken]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 196:4-201:5 -/
+@[rust_loop_body]
+def validate.search.collect_taken_loop.body
+  (fix : Slice Std.U8) (out : alloc.vec.Vec Std.Usize) (n : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.Usize) × Std.Usize) (alloc.vec.Vec
+    Std.Usize))
+  := do
+  let i := Slice.len fix
+  if n < i
+  then
+    let i1 ← Slice.index_usize fix n
+    let out1 ←
+      if i1 = validate.optimal.TAKEN
+      then alloc.vec.Vec.push out n
+      else ok out
+    let n1 ← n + 1#usize
+    ok (cont (out1, n1))
+  else ok (done out)
+
+/-- [rime_algebra::validate::search::collect_taken]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 196:4-201:5 -/
+@[rust_loop]
+def validate.search.collect_taken_loop
+  (fix : Slice Std.U8) (out : alloc.vec.Vec Std.Usize) (n : Std.Usize) :
+  Result (alloc.vec.Vec Std.Usize)
+  := do
+  loop
+    (fun (out1, n1) => validate.search.collect_taken_loop.body fix out1 n1)
+    (out, n)
+
+/-- [rime_algebra::validate::search::collect_taken]:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 193:0-203:1 -/
+@[reducible]
+def validate.search.collect_taken
+  (fix : Slice Std.U8) : Result (alloc.vec.Vec Std.Usize) := do
+  validate.search.collect_taken_loop fix (alloc.vec.Vec.new Std.Usize) 0#usize
+
+/-- [rime_algebra::validate::search::check_search_cover]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 227:4-230:5
+    Visibility: public -/
+@[rust_loop_body]
+def validate.search.check_search_cover_loop0.body
+  (nodes : Std.Usize) (fix : alloc.vec.Vec Std.U8) (m : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
+    Std.U8))
+  := do
+  if m < nodes
+  then
+    let fix1 ← alloc.vec.Vec.push fix validate.optimal.FREE
+    let m1 ← m + 1#usize
+    ok (cont (fix1, m1))
+  else ok (done fix)
+
+/-- [rime_algebra::validate::search::check_search_cover]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 227:4-230:5
+    Visibility: public -/
+@[rust_loop]
+def validate.search.check_search_cover_loop0
+  (nodes : Std.Usize) (fix : alloc.vec.Vec Std.U8) (m : Std.Usize) :
+  Result (alloc.vec.Vec Std.U8)
+  := do
+  loop
+    (fun (fix1, m1) => validate.search.check_search_cover_loop0.body nodes fix1
+      m1)
+    (fix, m)
+
+/-- [rime_algebra::validate::search::check_search_cover]: loop body 1:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 238:4-289:5
+    Visibility: public -/
+@[rust_loop_body]
+def validate.search.check_search_cover_loop1.body
+  (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
+  (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
+  (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
+  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (tree : validate.search.SearchTree)
+  (allow_pruned : Bool) (nodes : Std.Usize) (fix : alloc.vec.Vec Std.U8)
+  (stack : alloc.vec.Vec Std.Usize) (second : alloc.vec.Vec Bool)
+  (depth : Std.Usize) (leaves : alloc.vec.Vec validate.search.SearchLeaf)
+  (fault : Option (Std.Usize × validate.search.SearchFault)) (done1 : Bool)
+  (i3 : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.U8) × (alloc.vec.Vec Std.Usize) ×
+    (alloc.vec.Vec Bool) × Std.Usize × (alloc.vec.Vec
+    validate.search.SearchLeaf) × (Option (Std.Usize ×
+    validate.search.SearchFault)) × Bool × Std.Usize)
+    (validate.search.SearchTree × (alloc.vec.Vec validate.search.SearchLeaf)
+    × (Option (Std.Usize × validate.search.SearchFault)) × Bool ×
+    Std.Usize))
+  := do
+  let b := core.option.Option.is_none fault
+  if b
+  then
+    if done1
+    then ok (done (tree, leaves, fault, done1, i3))
+    else
+      let i4 := alloc.vec.Vec.len tree.nodes
+      if i3 < i4
+      then
+        let sn ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            validate.search.SearchNode) tree.nodes i3
+        match sn with
+        | validate.search.SearchNode.Split n =>
+          if n >= nodes
+          then
+            ok (cont (fix, stack, second, depth, leaves, some (i3,
+              validate.search.SearchFault.Tree), done1, i3))
+          else
+            let i5 ←
+              alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+                Std.U8) fix n
+            if i5 != validate.optimal.FREE
+            then
+              ok (cont (fix, stack, second, depth, leaves, some (i3,
+                validate.search.SearchFault.Tree), done1, i3))
+            else
+              let (_, index_mut_back) ←
+                alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+                  Std.U8) fix n
+              let i6 := alloc.vec.Vec.len stack
+              let (fix1, stack1, second1) ←
+                if depth < i6
+                then
+                  do
+                  let (_, index_mut_back1) ←
+                    alloc.vec.Vec.index_mut
+                      (core.slice.index.SliceIndexUsizeSlice Std.Usize) stack
+                      depth
+                  let (_, index_mut_back2) ←
+                    alloc.vec.Vec.index_mut
+                      (core.slice.index.SliceIndexUsizeSlice Bool) second depth
+                  let second2 := index_mut_back2 false
+                  let stack2 := index_mut_back1 n
+                  let fix2 := index_mut_back validate.optimal.UNTAKEN
+                  ok (fix2, stack2, second2)
+                else
+                  do
+                  let stack2 ← alloc.vec.Vec.push stack n
+                  let second2 ← alloc.vec.Vec.push second false
+                  let fix2 := index_mut_back validate.optimal.UNTAKEN
+                  ok (fix2, stack2, second2)
+              let depth1 ← depth + 1#usize
+              let i7 ← i3 + 1#usize
+              ok (cont (fix1, stack1, second1, depth1, leaves, fault, done1,
+                i7))
+        | validate.search.SearchNode.Infeasible r =>
+          let s := alloc.vec.Vec.deref fix
+          let b1 ←
+            validate.search.breaks_struct
+              {
+                num_classes := i,
+                node_owner := v,
+                child_indptr := v1,
+                child_classes := v2,
+                roots := v3,
+                cut_indptr := v4,
+                cut_nodes := v5,
+                sum_width := i1,
+                sums := v6,
+                max_width := i2,
+                maxes := v7
+              } tree s r
+          if b1
+          then
+            let (s1, deref_mut_back) ← lift (alloc.vec.Vec.deref_mut fix)
+            let s2 := alloc.vec.Vec.deref stack
+            let (s3, deref_mut_back1) ← lift (alloc.vec.Vec.deref_mut second)
+            let (b2, s4, s5, depth1) ← validate.optimal.backup s1 s2 s3 depth
+            let i5 ← i3 + 1#usize
+            let second1 := deref_mut_back1 s5
+            let fix1 := deref_mut_back s4
+            ok (cont (fix1, stack, second1, depth1, leaves, fault, ¬ b2, i5))
+          else
+            ok (cont (fix, stack, second, depth, leaves, some (i3,
+              validate.search.SearchFault.Row), done1, i3))
+        | validate.search.SearchNode.Complete =>
+          let s := alloc.vec.Vec.deref fix
+          let b1 ←
+            validate.search.complete_fix_ok
+              {
+                num_classes := i,
+                node_owner := v,
+                child_indptr := v1,
+                child_classes := v2,
+                roots := v3,
+                cut_indptr := v4,
+                cut_nodes := v5,
+                sum_width := i1,
+                sums := v6,
+                max_width := i2,
+                maxes := v7
+              } s
+          if b1
+          then
+            let s1 := alloc.vec.Vec.deref fix
+            let v8 ← validate.search.collect_taken s1
+            let leaves1 ←
+              alloc.vec.Vec.push leaves
+                ({ chosen_nodes := v8, complete := true } :
+                validate.search.SearchLeaf)
+            let (s2, deref_mut_back) ← lift (alloc.vec.Vec.deref_mut fix)
+            let s3 := alloc.vec.Vec.deref stack
+            let (s4, deref_mut_back1) ← lift (alloc.vec.Vec.deref_mut second)
+            let (b2, s5, s6, depth1) ← validate.optimal.backup s2 s3 s4 depth
+            let i5 ← i3 + 1#usize
+            let second1 := deref_mut_back1 s6
+            let fix1 := deref_mut_back s5
+            ok (cont (fix1, stack, second1, depth1, leaves1, fault, ¬ b2, i5))
+          else
+            ok (cont (fix, stack, second, depth, leaves, some (i3,
+              validate.search.SearchFault.Incomplete), done1, i3))
+        | validate.search.SearchNode.Pruned =>
+          if allow_pruned
+          then
+            let s := alloc.vec.Vec.deref fix
+            let v8 ← validate.search.collect_taken s
+            let leaves1 ←
+              alloc.vec.Vec.push leaves
+                ({ chosen_nodes := v8, complete := false } :
+                validate.search.SearchLeaf)
+            let (s1, deref_mut_back) ← lift (alloc.vec.Vec.deref_mut fix)
+            let s2 := alloc.vec.Vec.deref stack
+            let (s3, deref_mut_back1) ← lift (alloc.vec.Vec.deref_mut second)
+            let (b1, s4, s5, depth1) ← validate.optimal.backup s1 s2 s3 depth
+            let i5 ← i3 + 1#usize
+            let second1 := deref_mut_back1 s5
+            let fix1 := deref_mut_back s4
+            ok (cont (fix1, stack, second1, depth1, leaves1, fault, ¬ b1, i5))
+          else
+            ok (cont (fix, stack, second, depth, leaves, some (i3,
+              validate.search.SearchFault.PrunedDisallowed), done1, i3))
+      else ok (done (tree, leaves, fault, done1, i3))
+  else ok (done (tree, leaves, fault, done1, i3))
+
+/-- [rime_algebra::validate::search::check_search_cover]: loop 1:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 238:4-289:5
+    Visibility: public -/
+@[rust_loop]
+def validate.search.check_search_cover_loop1
+  (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
+  (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
+  (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
+  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (tree : validate.search.SearchTree)
+  (allow_pruned : Bool) (nodes : Std.Usize) (fix : alloc.vec.Vec Std.U8)
+  (stack : alloc.vec.Vec Std.Usize) (second : alloc.vec.Vec Bool)
+  (depth : Std.Usize) (leaves : alloc.vec.Vec validate.search.SearchLeaf)
+  (fault : Option (Std.Usize × validate.search.SearchFault)) (done1 : Bool)
+  (i3 : Std.Usize) :
+  Result (validate.search.SearchTree × (alloc.vec.Vec
+    validate.search.SearchLeaf) × (Option (Std.Usize ×
+    validate.search.SearchFault)) × Bool × Std.Usize)
+  := do
+  loop
+    (fun (fix1, stack1, second1, depth1, leaves1, fault1, done2, i4) =>
+      validate.search.check_search_cover_loop1.body i v v1 v2 v3 v4 v5 i1 v6 i2
+      v7 tree allow_pruned nodes fix1 stack1 second1 depth1 leaves1 fault1
+      done2 i4)
+    (fix, stack, second, depth, leaves, fault, done1, i3)
+
+/-- [rime_algebra::validate::search::check_search_cover]:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 207:0-303:1
+    Visibility: public -/
+def validate.search.check_search_cover
+  (p : validate.choice.ChoiceProblem) (tree : validate.search.SearchTree)
+  (allow_pruned : Bool) :
+  Result (core.result.Result (alloc.vec.Vec validate.search.SearchLeaf)
+    validate.search.SearchRejected)
+  := do
+  let b ← validate.search.problem_laid p
+  if b
+  then
+    let b1 ← validate.search.search_cycles_ok p tree
+    if b1
+    then
+      let nodes := alloc.vec.Vec.len p.node_owner
+      let fix ←
+        validate.search.check_search_cover_loop0 nodes (alloc.vec.Vec.new
+          Std.U8) 0#usize
+      let (tree1, leaves, fault, done1, i) ←
+        validate.search.check_search_cover_loop1 p.num_classes p.node_owner
+          p.child_indptr p.child_classes p.roots p.cut_indptr p.cut_nodes
+          p.sum_width p.sums p.max_width p.maxes tree allow_pruned nodes fix
+          (alloc.vec.Vec.new Std.Usize) (alloc.vec.Vec.new Bool) 0#usize
+          (alloc.vec.Vec.new validate.search.SearchLeaf) none false 0#usize
+      match fault with
+      | none =>
+        if done1
+        then
+          let i1 := alloc.vec.Vec.len tree1.nodes
+          if i = i1
+          then ok (core.result.Result.Ok leaves)
+          else
+            ok (core.result.Result.Err
+              { «at» := i, fault := validate.search.SearchFault.Tree })
+        else
+          ok (core.result.Result.Err
+            { «at» := i, fault := validate.search.SearchFault.Tree })
+      | some p1 =>
+        let («at», fault1) := p1
+        ok (core.result.Result.Err { «at», fault := fault1 })
+    else
+      ok (core.result.Result.Err
+        { «at» := 0#usize, fault := validate.search.SearchFault.Cycle })
+  else
+    ok (core.result.Result.Err
+      { «at» := 0#usize, fault := validate.search.SearchFault.Layout })
 
 end rime_algebra
