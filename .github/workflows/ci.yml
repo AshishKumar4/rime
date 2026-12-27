@@ -39,11 +39,11 @@ permissions:
 
 # The account's 40 jobs at once, for all of its repositories, are shared with Dew's trains, so Rime keeps to a few:
 # branch runs share two lanes; push to main runs Linux x86-64 fast checks alone (skipping jobs already passed on the
-# commit or on the branch parent of a disjoint clean merge) and cancels superseded runs immediately; Linux x86-64 and
-# aarch64 release wheels build only when called by release.yml (inputs.upload_artifacts == true).
+# commit or on the branch parent of a disjoint clean merge); Linux x86-64 and aarch64 release wheels build only when
+# called by release.yml (inputs.upload_artifacts == true). A newer push ends a branch's run, and waits for main's.
 concurrency:
   group: ${{ inputs.upload_artifacts && format('ci-{0}', github.run_id) || format('ci-{0}-{1}', github.ref, inputs.job || 'all') }}
-  cancel-in-progress: ${{ !inputs.upload_artifacts }}
+  cancel-in-progress: ${{ !inputs.upload_artifacts && github.ref != 'refs/heads/main' }}
 
 jobs:
   # Apart from the others, which run whatever it finds: as the first step of all, a block copied by one merge hid
