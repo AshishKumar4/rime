@@ -266,6 +266,8 @@ mod tests {
     use crate::codegen::reduction::{
         ReductionEpilogue, ReductionIoDType, ReductionKind, ReductionSpec, emit_reduction_kernel,
     };
+    use crate::codegen::rows::plan::TopKMaskSpec;
+    use crate::codegen::rows::scan::emit_top_k_mask_ptx;
     use crate::codegen::tma::{TmaDataType, TmaInterleave, TmaOobFill, TmaSwizzle};
     use rime_facts::TargetSm;
 
@@ -293,8 +295,21 @@ mod tests {
         })
         .expect("rmsnorm reduction");
 
+        let topk = emit_top_k_mask_ptx(TopKMaskSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::F32,
+            top_k: 2,
+            emit_indices: true,
+            emit_values: true,
+            has_keep: true,
+            mask_output: true,
+            uses_pdl: false,
+            threads_per_block: 128,
+        })
+        .expect("frontier top_k_mask with u8 keep and mask_output");
+
         let b300_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).expect("sm_103a facts");
-        for kernel in [&gemm, &red] {
+        for kernel in [&gemm, &red, &topk] {
             let static_s = static_buffer_starts(&kernel.module.kernels[0], &kernel.formal_abi).expect("static starts");
             let audited_s = audit_protocol(&kernel.module.kernels[0], &kernel.formal_abi, b300_facts, kernel.turns)
                 .expect("audit_protocol")
@@ -303,6 +318,10 @@ mod tests {
             assert_eq!(static_s, kernel.formal_abi.starts);
             kernel.formal_abi.validate_self().expect("static starts valid in ABI");
         }
+        // Reused `%rd_ptr` across U8 (`p_keep`, `p_masked`) and F32 (`p_logits`) must keep 1-byte
+        // start alignment on both U8 buffers without smearing F32's 4-byte requirement onto them.
+        assert_eq!(topk.formal_abi.starts.args[1], 1);
+        assert_eq!(topk.formal_abi.starts.rets[0], 1);
 
         // Verify 32-byte TMA interleave propagates across a required alias and scratch min_align is preserved.
         let mut synthetic = gemm.formal_abi.clone();
