@@ -25,7 +25,7 @@ impl Peers for Alone {
         self.0
     }
 
-    fn gather(&self, _: &[u32], _: Vec<u8>) -> Result<Vec<Arc<Vec<u8>>>, Error> {
+    fn gather_at(&self, _: &[u32], _: Option<usize>, _: Vec<u8>) -> Result<Vec<Arc<Vec<u8>>>, Error> {
         Err(Error::internal("an exchange is not known before it is made"))
     }
 }
@@ -207,7 +207,7 @@ fn enter(
             let ins: Vec<&[u8]> = ins.iter().map(|bytes| &bytes[..]).collect();
             let (of, to) = (shapes(&node.operands), shapes(&node.results));
             let results = match &node.op {
-                Op::Exchange(what) => exchange(program, what, &of, &ins, &to, peers)?,
+                Op::Exchange(what) => exchange(program, what, &of, &ins, &to, peers, &node.results)?,
                 Op::PartitionId => vec![peers.own().to_le_bytes().to_vec()],
                 op => compute(program, op, &of, &ins, &to)?,
             };
@@ -225,17 +225,18 @@ fn exchange(
     ins: &[&[u8]],
     to: &[&Shape],
     peers: &dyn Peers,
+    results_at: &[Value],
 ) -> Result<Vec<Vec<u8>>, Error> {
     let own = peers.own();
     let group = groups.iter().find(|group| group.contains(&own));
     let group = group.ok_or_else(|| Error::internal("a device exchanges tensors in no group"))?;
     let place = group.iter().position(|device| *device == own).unwrap_or_default();
     if *kind == Kind::RaggedAllToAll {
-        return Ok(vec![ragged(group, peers, of, ins)?]);
+        return Ok(vec![ragged(group, peers, of, ins, Some(results_at[0]))?]);
     }
     let mut results = Vec::with_capacity(to.len());
-    for ((of, mine), to) in of.iter().zip(ins).zip(to) {
-        let all = peers.gather(group, mine.to_vec())?;
+    for (((of, mine), to), &result) in of.iter().zip(ins).zip(to).zip(results_at) {
+        let all = peers.gather_at(group, Some(result), mine.to_vec())?;
         let all: Vec<&[u8]> = all.iter().map(|bytes| &bytes[..]).collect();
         let one = |op: &Op, of: &[&Shape], ins: &[&[u8]], to: &Shape| -> Result<Vec<u8>, Error> {
             compute(program, op, of, ins, &[to]).map(|mut found| found.swap_remove(0))
@@ -276,7 +277,7 @@ fn exchange(
 /// What this device of `group` gets of a ragged all-to-all ([`Kind::RaggedAllToAll`]) of operands of the shapes `of`,
 /// its own `ins`: its output, where the updates of the devices of the group that are for it land. An update that would
 /// reach past the rows it is of or the output, or that has a negative number, moves nothing.
-pub(crate) fn ragged(group: &[u32], peers: &dyn Peers, of: &[&Shape], ins: &[&[u8]]) -> Result<Vec<u8>, Error> {
+pub(crate) fn ragged(group: &[u32], peers: &dyn Peers, of: &[&Shape], ins: &[&[u8]], result: Option<Value>) -> Result<Vec<u8>, Error> {
     let ([operand, output, offsets @ ..], [_, mine, ..]) = (of, ins) else {
         return Err(Error::internal("a ragged all-to-all of other operands"));
     };
@@ -284,7 +285,7 @@ pub(crate) fn ragged(group: &[u32], peers: &dyn Peers, of: &[&Shape], ins: &[&[u
     let rows = |shape: &Shape| i128::from(shape.dims[0]);
     // What each device of the group gives: its rows, and where each of its updates starts in them, their rows, and where
     // each lands.
-    let given = [0, 2, 3, 4].map(|nth| peers.gather(group, ins[nth].to_vec()));
+    let given = [0, 2, 3, 4].map(|nth| peers.gather_at(group, result, ins[nth].to_vec()));
     let [sent, starts, sizes, lands] = given;
     let (sent, starts, sizes, lands) = (sent?, starts?, sizes?, lands?);
     let own = group.iter().position(|device| *device == peers.own()).unwrap_or_default();

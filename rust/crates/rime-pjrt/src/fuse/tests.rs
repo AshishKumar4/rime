@@ -216,7 +216,7 @@ fn steps(
                 if what.kind == Kind::RaggedAllToAll {
                     let of: Vec<&Shape> = shapes.iter().collect();
                     let ins: Vec<&[u8]> = ins.iter().map(|bytes| &bytes[..]).collect();
-                    memory[writes[0]] = eval::ragged(what.group(peer.own()), peer, &of, &ins)?;
+                    memory[writes[0]] = eval::ragged(what.group(peer.own()), peer, &of, &ins, None)?;
                     continue;
                 }
                 for ((shape, mine), to) in shapes.iter().zip(&ins).zip(writes) {
@@ -277,11 +277,11 @@ pub(crate) type Held = Vec<Vec<Vec<u8>>>;
 
 /// The results of each device for the arguments of each.
 pub(crate) fn run(compiled: &Compiled, inputs: &Held) -> Held {
-    run_with(compiled, inputs, None)
+    run_with(compiled, inputs, None).expect("results")
 }
 
-fn run_with(compiled: &Compiled, inputs: &Held, transfers: Option<&dyn Transfers>) -> Held {
-    let ended = Room::run(inputs.iter().collect(), |peer, inputs| {
+pub(crate) fn run_with(compiled: &Compiled, inputs: &Held, transfers: Option<&dyn Transfers>) -> Result<Held, Error> {
+    Room::run(inputs.iter().collect(), |peer, inputs| {
         let mut memory = Vec::with_capacity(compiled.tensors.len());
         for tensor in &compiled.tensors {
             memory.push(tensor.content(peer.own())?.unwrap_or_else(|| vec![0xa5; tensor.shape.bytes()]));
@@ -290,8 +290,7 @@ fn run_with(compiled: &Compiled, inputs: &Held, transfers: Option<&dyn Transfers
         steps(compiled, &compiled.steps, &mut memory, &peer, transfers)?;
         viewed(compiled, &compiled.outputs, &mut memory);
         Ok(compiled.outputs.iter().map(|tensor| memory[*tensor].clone()).collect())
-    });
-    ended.expect("results")
+    })
 }
 
 /// Reading a layer's weights consumes a message. Even the plan with the
@@ -341,7 +340,7 @@ fn rematerialization_never_consumes_the_next_message() {
     let inbox = Inbox(Mutex::new(Vec::new()));
     let values: Vec<u8> = (0..128 * 8).flat_map(|i| (i as f32).to_le_bytes()).collect();
     let given = vec![vec![values]];
-    assert_eq!(run_with(&compiled, &given, Some(&inbox)), given);
+    assert_eq!(run_with(&compiled, &given, Some(&inbox)).unwrap(), given);
     assert_eq!(inbox.0.into_inner().unwrap().len(), weights.len());
 }
 
@@ -1267,7 +1266,7 @@ fn conditions_that_may_differ_between_devices_that_meet_are_refused() {
         assert_eq!(val(run(&defined, &inputs)), want);
         match compile(program, &options, &on) {
             Ok(compiled) if matches!(limit, Limit::Agreed) => assert_eq!(val(run(&compiled, &inputs)), want),
-            Err(why) if !matches!(limit, Limit::Agreed) => assert!(why.message.contains("lax.pmax"), "{why}"),
+            Err(why) if !matches!(limit, Limit::Agreed) => assert_eq!(why.code, crate::Code::Unimplemented),
             other => panic!("{limit:?}: {:?}", other.err()),
         }
     }

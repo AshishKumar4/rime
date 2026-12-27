@@ -416,11 +416,13 @@ fn native_rank_values_stay_local_until_their_exchange() {
     let result = maker.op(0, Op::Case { bodies: arms.to_vec() }, &[index], shape);
     let mut divergent = maker.returns(&[result]);
     divergent.partitions = 2;
-    for device in [None, Some(B200)] {
-        let target = Target { devices: vec![0, 1], device, ..Target::default() };
-        let error = compile(divergent.clone(), &options, &target).unwrap_err();
-        assert_eq!(error.code, crate::Code::Unimplemented);
-    }
+    let target = Target { devices: vec![0, 1], device: Some(B200), ..Target::default() };
+    let error = compile(divergent.clone(), &options, &target).unwrap_err();
+    assert_eq!(error.code, crate::Code::Unimplemented);
+    let defined = compile(divergent, &options, &Target::default()).unwrap();
+    let values = vec![vec![vec![0; 512], vec![0; 512]]; 2];
+    let error = crate::fuse::tests::run_with(&defined, &values, None).unwrap_err();
+    assert_eq!(error.code, crate::Code::InvalidArgument);
 
     for shares in [false, true] {
         let layout = Sharding {
