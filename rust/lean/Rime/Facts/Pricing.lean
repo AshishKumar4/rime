@@ -41,6 +41,11 @@ private theorem scalars_spec (w : work.Work) : work.Work.scalars w ⦃ _ => True
   unfold work.Work.scalars
   simp only [WP.spec_ok]
 
+@[step]
+private theorem scalar_issued_spec (w : work.ScalarWork) : work.ScalarWork.issued w ⦃ _ => True ⦄ := by
+  unfold work.ScalarWork.issued
+  simp only [WP.spec_ok]
+
 /-- `Work::scaled_per_program(programs)`: every division is by the programs, a nonzero count. -/
 @[step]
 theorem scaled_per_program_spec [Division] [LawfulDivision] (w : work.Work) (programs : NZ64) :

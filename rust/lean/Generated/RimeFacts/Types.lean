@@ -410,6 +410,35 @@ structure work.Chain where
   stages : core.num.nonzero.NonZero Std.U32
     core.num.niche_types.NonZeroU32Inner
 
+/-- [rime_facts::work::ScalarWork]
+    Source: 'crates/rime-facts/src/work.rs', lines 512:0-537:1
+    Visibility: public -/
+structure work.ScalarWork where
+  flops : F64
+  operations : F64
+  exponentials : F64
+  conversions : F64
+  device_bytes : F64
+  l2_bytes : F64
+  shared_bytes : F64
+  tf32_flops : F64
+  fp8_flops : F64
+  nvfp4_flops : F64
+  nvfp4_k96_flops : F64
+  kernels : F64
+  kept_bytes : F64
+  integer_operations : F64
+  integer_multiply_adds : F64
+  fused_multiply_adds : F64
+  issue_excess : F64
+  shuffles : F64
+  global_reductions : F64
+  partial_reductions : F64
+  whole_reductions : F64
+  pair_reductions : F64
+  bulk_reductions : F64
+  control : F64
+
 /-- [rime_facts::work::Work]
     Source: 'crates/rime-facts/src/work.rs', lines 555:0-585:1
     Visibility: public -/
@@ -443,35 +472,6 @@ structure work.Work where
   bulk_reductions : F64
   control : F64
   chains : alloc.vec.Vec work.Chain
-
-/-- [rime_facts::work::ScalarWork]
-    Source: 'crates/rime-facts/src/work.rs', lines 512:0-537:1
-    Visibility: public -/
-structure work.ScalarWork where
-  flops : F64
-  operations : F64
-  exponentials : F64
-  conversions : F64
-  device_bytes : F64
-  l2_bytes : F64
-  shared_bytes : F64
-  tf32_flops : F64
-  fp8_flops : F64
-  nvfp4_flops : F64
-  nvfp4_k96_flops : F64
-  kernels : F64
-  kept_bytes : F64
-  integer_operations : F64
-  integer_multiply_adds : F64
-  fused_multiply_adds : F64
-  issue_excess : F64
-  shuffles : F64
-  global_reductions : F64
-  partial_reductions : F64
-  whole_reductions : F64
-  pair_reductions : F64
-  bulk_reductions : F64
-  control : F64
 
 /-- [rime_facts::work::Rates]
     Source: 'crates/rime-facts/src/work.rs', lines 854:0-875:1
@@ -560,66 +560,5 @@ structure work.UnitSeconds where
   reductions : F64
   issue : F64
   unpriced : F64
-
-/-- [rime_facts::work::Latencies]
-    Source: 'crates/rime-facts/src/work.rs', lines 1463:0-1478:1 -/
-structure work.Latencies where
-  step : F64
-  fixed : F64
-  per_column : F64
-  mma_fixed : F64
-  mma_per_column : F64
-  fence : F64
-  per_fenced : F64
-  stored : F64
-  per_stored : F64
-  reduced : F64
-  per_reduced : F64
-  barrier : F64
-  copied : F64
-  per_byte : F64
-
-/-- [rime_facts::work::Serial]
-    Source: 'crates/rime-facts/src/work.rs', lines 1805:0-1808:1
-    Visibility: public -/
-structure work.Serial where
-  consumers : Std.I64
-  ahead : F64
-
-/-- [rime_facts::work::ResidentWave]
-    Source: 'crates/rime-facts/src/work.rs', lines 1830:0-1842:1 -/
-structure work.ResidentWave where
-  per_program : work.Work
-  «at» : work.Rates
-  target : catalog.TargetSpec
-  share : F64
-  warps : F64
-  turns : Bool
-  throughput : F64
-  taken : F64
-  chain : F64
-  exposed : F64
-  lone : F64
-
-/-- [rime_facts::work::FusedSchedule]
-    Source: 'crates/rime-facts/src/work.rs', lines 1977:0-1979:1
-    Visibility: public -/
-structure work.FusedSchedule where
-  facts : work.PricedTarget
-
-/-- [rime_facts::work::WalkSchedule]
-    Source: 'crates/rime-facts/src/work.rs', lines 2013:0-2015:1
-    Visibility: public -/
-structure work.WalkSchedule where
-  facts : work.PricedTarget
-
-/-- [rime_facts::work::KernelFormsKind]
-    Source: 'crates/rime-facts/src/work.rs', lines 2063:0-2067:1
-    Visibility: public -/
-@[rime_discriminant isize]
-inductive work.KernelFormsKind where
-| None : work.KernelFormsKind
-| Approximate : work.KernelFormsKind
-| Accurate : work.KernelFormsKind
 
 end rime_facts
