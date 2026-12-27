@@ -6654,7 +6654,7 @@ mod tests {
             let s = b
                 .side(
                     HookDtype::F32,
-                    Index { group: false, row: Axis::EACH, col: Axis::CONSTANT },
+                    Index { group: false, row: Axis::EACH, col: Axis::Broadcast },
                 )
                 .unwrap();
             let y = b.binary(Binary::Mul, x, s).unwrap();
@@ -6671,7 +6671,7 @@ mod tests {
             let cside = b
                 .side(
                     HookDtype::F32,
-                    Index { group: false, row: Axis::CONSTANT, col: Axis::EACH },
+                    Index { group: false, row: Axis::Broadcast, col: Axis::EACH },
                 )
                 .unwrap();
             let out = b.binary(Binary::Mul, sum, cside).unwrap();

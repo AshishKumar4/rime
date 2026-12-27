@@ -4087,7 +4087,7 @@ mod tests {
                     rime_ptx::codegen::hooks::Index {
                         group: false,
                         row: rime_ptx::codegen::hooks::Axis::EACH,
-                        col: rime_ptx::codegen::hooks::Axis::CONSTANT,
+                        col: rime_ptx::codegen::hooks::Axis::Broadcast,
                     },
                 )
                 .unwrap();
