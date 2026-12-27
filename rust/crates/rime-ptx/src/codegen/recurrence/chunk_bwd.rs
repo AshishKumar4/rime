@@ -2559,8 +2559,8 @@ impl StatePairs {
                     body.push(format!("{pred}ld.global.v4.b32 {{{words}}}, [%rd_ptr];"));
                 }
                 if req.decay != DecayKind::None {
-                    for pair in 0..4 {
-                        let held = [(format!("%r_pk{pair}"), 2 * pair), (adjoint[pair].clone(), 8 + 2 * pair)];
+                    for (pair, word) in adjoint.iter().enumerate() {
+                        let held = [(format!("%r_pk{pair}"), 2 * pair), (word.clone(), 8 + 2 * pair)];
                         for (source, index) in held {
                             let high = STAGE_F32[index + 1].to_string();
                             super::lanes::emit_widened(body, &source, STAGE_F32[index], Some(&high), tape);
@@ -2584,9 +2584,9 @@ impl StatePairs {
                 }
             }
             if !narrow {
-                for pair in 0..4 {
+                for (pair, word) in adjoint.iter().enumerate() {
                     let lo = 8 + pair * 2;
-                    body.push(format!("{pred}{pack} {}, %f_sg{}, %f_sg{lo};", adjoint[pair], lo + 1));
+                    body.push(format!("{pred}{pack} {word}, %f_sg{}, %f_sg{lo};", lo + 1));
                     body.push(format!("{pred}{pack} %r_pk{pair}, %f_sg{}, %f_sg{};", lo - 7, lo - 8));
                 }
             }
