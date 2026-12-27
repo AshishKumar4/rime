@@ -16,8 +16,8 @@
 //!   - Warps `6..7` (64 threads): coalesced `W_codes` + scales loader + hardware decode
 //!     (`cvt.rn.f16x2.e2m1x2` + exact `2^112` BF16x2 FMA = 4 SASS/pair) into swizzled SMEM
 //!     with zero bank conflicts (4 threads/row × 8 rows/warp per atom).
-//! - Parallel SMEM expert prefix sum (`G <= 512`) + branch-free 9-step binary search replaces
-//!   the serial `L_GRP_LOOP` global scan across empty experts.
+//! - Parallel SMEM expert prefix sum (`(G + 1) * 4 B` trailer) + branch-free `ceil(log2(G))`-step
+//!   binary search replaces the serial `L_GRP_LOOP` global scan across empty experts for arbitrary `G`.
 
 use rime_cute::{
     BlockScaleKind, MmaAtom, MmaOperandType, SwizzleMode, TiledMma,

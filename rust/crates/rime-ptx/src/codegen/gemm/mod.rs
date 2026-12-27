@@ -11235,7 +11235,12 @@ mod tests {
                 facts,
             )
             .unwrap();
-            assert!(k.symbol.contains("nvfp4_w_16x64x64"), "{}", k.symbol);
+            let expected_sym = if matches!(target_sm, TargetSm::Sm103a) {
+                "nvfp4_w_g3_16x64x64"
+            } else {
+                "nvfp4_w_16x64x64"
+            };
+            assert!(k.symbol.contains(expected_sym), "{}", k.symbol);
             let res = run_ptx_grid(
                 &k.ptx_text,
                 [plan.active_ctas, 1],
