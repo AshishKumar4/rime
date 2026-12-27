@@ -4478,7 +4478,7 @@ mod tests {
             let code = format!("mov.u32 %r5, 0;
                 setp.ne.u32 %p1, %r1, {compare};
                 setp.ne.u32 %p2, %r0, %r0;
-                selp.u32 %r6, 0, 30, %p1;
+                selp.u32 %r6, 30, 60, %p1;
                 L_MORE:
                 setp.ge.u32 %p3, %r5, 11;
                 @%p3 bra L_STOP;
@@ -4491,7 +4491,7 @@ mod tests {
                 L_STOP:");
             audit_of(TargetSm::Sm90a, &params, &init_rw_abi, readback(32, 32, &code))
         };
-        for index in ["add.u32 %r8, %r6, %r5;
+        for index in ["sub.u32 %r8, %r6, %r5;
                        shl.b32 %r7, 4, %r8;",
                       "@%p2 mov.pred %p1, %p2;
                        selp.u32 %r8, %r5, 0, %p1;
