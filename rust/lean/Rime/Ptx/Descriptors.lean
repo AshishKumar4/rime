@@ -629,15 +629,12 @@ theorem decode_smem_matrix_desc_spec (d : Std.U64) :
       nvSwizzle sw = nvOfCode code.val ⦄ := by
     have codes : code = 0#u64 ∨ code = 1#u64 ∨ code = 2#u64 ∨ code = 3#u64 := by
       scalar_tac
-    obtain ⟨sw, dec, nv⟩ : ∃ sw, _root_.rime_cute.swizzle.SwizzleMode.from_desc_code code = ok sw ∧
-        nvSwizzle sw = nvOfCode code.val := by
-      rcases codes with rfl | rfl | rfl | rfl
-      · exact ⟨.None, rfl, rfl⟩
-      · exact ⟨.B128, rfl, rfl⟩
-      · exact ⟨.B64, rfl, rfl⟩
-      · exact ⟨.B32, rfl, rfl⟩
-    rw [dec, WP.spec_ok]
-    exact nv
+    have mask : code &&& 3#u64 = code := by
+      apply UScalar.eq_of_val_eq
+      rw [UScalar.val_and]
+      exact (Nat.and_two_pow_sub_one_eq_mod code.val 2).trans (Nat.mod_eq_of_lt hc4)
+    simp only [_root_.rime_cute.swizzle.SwizzleMode.from_desc_code, lift, bind_ok, mask]
+    rcases codes with rfl | rfl | rfl | rfl <;> simp only [WP.spec_ok] <;> rfl
   apply WP.spec_bind hsw
   intro sw hswv
   step as ⟨i1, hi1⟩
