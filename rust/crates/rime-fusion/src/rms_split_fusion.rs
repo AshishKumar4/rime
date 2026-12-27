@@ -1455,14 +1455,17 @@ fn estimate_row_norm_split_saved_seconds(
         fixed_ctas: None,
         opts: plain_opts,
     };
+    let plain_chosen = if norm.threads_per_block > 0 {
+        plain_price
+    } else {
+        cheapest_row_spec(plain_price, rows, cols, &target).ok()?
+    };
     let stats_threads_per_block = if norm.threads_per_block > 0 {
         norm.threads_per_block
     } else if row_norm_fwd_warp_per_row(plain_spec, plain_opts) {
         0
     } else {
-        cheapest_row_spec(plain_price, rows, cols, &target)
-            .ok()?
-            .requested_threads()
+        plain_chosen.requested_threads()
     };
     let stats_spec = RowNormSpec {
         epilogue: RowNormEpilogue::StatsOnly,
@@ -1475,14 +1478,19 @@ fn estimate_row_norm_split_saved_seconds(
         threads_per_block: stats_threads_per_block,
         ..plain_spec
     };
-    let plain_s = row_plan_seconds(plain_price, rows, cols, &target).ok()?;
-    let stats_s = row_plan_seconds(
-        RowPriceSpec::RowNorm { spec: stats_spec, backward: false, fixed_ctas: None, opts: stats_opts },
-        rows,
-        cols,
-        &target,
-    )
-    .ok()?;
+    let stats_price = RowPriceSpec::RowNorm {
+        spec: stats_spec,
+        backward: false,
+        fixed_ctas: None,
+        opts: stats_opts,
+    };
+    let stats_chosen = if stats_threads_per_block > 0 {
+        stats_price
+    } else {
+        cheapest_row_spec(stats_price, rows, cols, &target).ok()?
+    };
+    let plain_s = row_plan_seconds(plain_chosen, rows, cols, &target).ok()?;
+    let stats_s = row_plan_seconds(stats_chosen, rows, cols, &target).ok()?;
     let extra_msq_write_s = (norm.norm_rows as f64 * 4.0) / bw;
     Some((plain_s - stats_s - extra_msq_write_s, stats_threads_per_block))
 }

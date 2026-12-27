@@ -1852,7 +1852,7 @@ mod tests {
             use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index};
             use rime_ptx::codegen::ir::MmaDType;
             use rime_ptx::codegen::legalize::NvidiaTargetFacts;
-            use rime_ptx::TargetSm;
+            use rime_facts::TargetSm;
 
             let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
             let pro = {
