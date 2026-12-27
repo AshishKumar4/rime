@@ -227,7 +227,13 @@ impl Cuda {
         }
         // The actual available memory after each primary context was opened.
         let memory = devices.iter().map(|device| device.limit).min();
-        let mut target = Target { device: Some(first), devices: (0..count as i64).collect(), memory, ..Target::default() };
+        let mut target = Target {
+            device: Some(first),
+            model: devices[0].kind.clone(),
+            devices: (0..count as i64).collect(),
+            memory,
+            ..Target::default()
+        };
         for (src, from) in devices.iter().enumerate() {
             for (dst, to) in devices.iter().enumerate() {
                 if src != dst && from.gpu.can_write(&to.gpu).map_err(failed)? {

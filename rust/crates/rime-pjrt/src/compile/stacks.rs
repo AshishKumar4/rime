@@ -1,0 +1,180 @@
+//! Row stores made by a scan. A write-only chain can start in fresh
+//! storage exactly when the writes cover the buffer before any observer.
+//! Follow the paired turns and the peeled suffix made by `next::ahead`
+//! without enumerating iterations or allocating anything per row.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::flat::{constants, counted};
+use crate::program::{Binary, Body, Compare, Node, Op, Program, Value};
+
+#[derive(Default)]
+pub(super) struct Stacks {
+    /// Stack results for the memory report.
+    pub(super) results: HashSet<Value>,
+    /// Loop results that need no seed, and the first stores into them.
+    pub(super) fresh: HashSet<Value>,
+}
+
+/// Endpoints of a scalar affine in the turn number. Only exact arithmetic
+/// within the scalar's range is propagated. A changing comparison is
+/// unknown, including where only the interior can be equal.
+#[derive(Clone, Copy)]
+struct Line(i128, i128);
+
+impl Line {
+    fn low(self) -> i128 { self.0.min(self.1) }
+    fn high(self) -> i128 { self.0.max(self.1) }
+    fn fixed(self) -> Option<i128> { (self.0 == self.1).then_some(self.0) }
+
+    fn compare(self, op: Compare, other: Self) -> Option<Self> {
+        let lo = (self.0 - other.0).min(self.1 - other.1);
+        let hi = (self.0 - other.0).max(self.1 - other.1);
+        let same = match op {
+            Compare::Eq | Compare::Ne if lo == 0 && hi == 0 => op == Compare::Eq,
+            Compare::Eq | Compare::Ne if lo > 0 || hi < 0 => op == Compare::Ne,
+            Compare::Lt | Compare::Ge if hi < 0 || lo >= 0 => (op == Compare::Lt) == (hi < 0),
+            Compare::Gt | Compare::Le if lo > 0 || hi <= 0 => (op == Compare::Gt) == (lo > 0),
+            _ => return None,
+        };
+        Some(Self(same.into(), same.into()))
+    }
+}
+
+type Lines = HashMap<Value, Line>;
+
+fn propagate(program: &Program, node: &Node, known: &Lines) -> Option<(Value, Line)> {
+    let [out] = node.results[..] else { return None };
+    let shape = &program.values[out];
+    if !shape.dims.is_empty() { return None; }
+    let get = |v: &Value| known.get(v).copied();
+    let line = match (&node.op, node.operands.as_slice()) {
+        (Op::Binary(op), [a, b]) => {
+            let (a, b) = (get(a)?, get(b)?);
+            match op {
+                Binary::Add => Line(a.0 + b.0, a.1 + b.1),
+                Binary::Subtract => Line(a.0 - b.0, a.1 - b.1),
+                Binary::Multiply if a.fixed().is_some() || b.fixed().is_some() =>
+                    Line(a.0.checked_mul(b.0)?, a.1.checked_mul(b.1)?),
+                _ => return None,
+            }
+        }
+        (Op::Compare(op), [a, b]) => return Some((out, get(a)?.compare(*op, get(b)?)?)),
+        (Op::Select, [pred, yes, no]) => get(if get(pred)?.fixed()? != 0 { yes } else { no })?,
+        (Op::Convert | Op::Reshape, [a]) => get(a)?,
+        _ => return None,
+    };
+    let most = shape.element.most()?;
+    let least = if shape.element.is_signed() { -most - 1 } else { 0 };
+    (line.low() >= least && line.high() <= most).then_some((out, line))
+}
+
+/// A value's only consumer. An escape through any result or a capture
+/// is an observation too, and cannot be crossed by a write-only chain.
+fn consumers(body: &Body) -> HashMap<Value, Option<&Node>> {
+    let mut uses = HashMap::new();
+    for node in &body.nodes {
+        for &v in &node.operands {
+            uses.entry(v).and_modify(|one| *one = None).or_insert(Some(node));
+        }
+        uses.extend(node.captures.iter().map(|&v| (v, None)));
+    }
+    uses.extend(body.results.iter().map(|&v| (v, None)));
+    uses
+}
+
+/// One contiguous interval of full rows at every turn. Other starts
+/// clamp to zero since their slices span the entire dimension.
+fn store(program: &Program, node: &Node, into: Value, known: &Lines) -> Option<(Line, i128, Value)> {
+    let (Op::DynamicUpdateSlice, [old, data, start, ..], [result]) =
+        (&node.op, node.operands.as_slice(), node.results.as_slice()) else { return None };
+    let dims = &program.values[into].dims;
+    let slice = &program.values[*data].dims;
+    if *old != into || dims[1..] != slice[1..] || slice[0] == 0 { return None; }
+    let index = *known.get(start)?;
+    let rows = i128::from(slice[0]);
+    let end = i128::from(dims[0]) - rows;
+    let index = if let Some(i) = index.fixed() {
+        Line(i.clamp(0, end), i.clamp(0, end))
+    } else if index.low() >= 0 && index.high() <= end {
+        index
+    } else {
+        return None;
+    };
+    Some((index, rows, *result))
+}
+
+fn interval(mut spans: Vec<(i128, i128)>) -> Option<(i128, i128)> {
+    spans.sort_unstable();
+    let &(first, mut end) = spans.first()?;
+    for (lo, hi) in spans {
+        if lo > end { return None; }
+        end = end.max(hi);
+    }
+    Some((first, end))
+}
+
+pub(super) fn analyze(program: &Program) -> Stacks {
+    let fixed = constants(program);
+    let mut stacks = Stacks::default();
+    for parent in &program.bodies {
+        if !parent.nodes.iter().any(|node| matches!(node.op, Op::While { .. })) { continue; }
+        let outside = consumers(parent);
+        let mut known: Lines = fixed.iter().map(|(&v, &n)| (v, Line(n, n))).collect();
+        let scans = parent.nodes.iter().filter_map(|node| {
+            let Op::While { condition, body } = node.op else { return None };
+            let count = counted(program, (condition, body), &node.operands, &fixed)?;
+            let last = count.first + i128::from(count.turns) * count.step;
+            known.insert(node.results[count.nth], Line(last, last));
+            Some((node, body, count))
+        }).collect::<Vec<_>>();
+        // Peeled iterations can index with the counter after the loop.
+        for op in &parent.nodes {
+            if let Some((v, line)) = propagate(program, op, &known) { known.insert(v, line); }
+        }
+        for (node, body, count) in scans {
+            let turn = &program.bodies[body];
+            let inside = consumers(turn);
+            let steps = i128::from(count.turns) - 1;
+            if steps < 0 { continue; }
+            known.insert(turn.args[count.nth], Line(count.first, count.first + steps * count.step));
+            for op in &turn.nodes {
+                if let Some((v, line)) = propagate(program, op, &known) { known.insert(v, line); }
+            }
+            for (slot, &arg) in turn.args.iter().enumerate() {
+                let mut current = arg;
+                let mut writes = Vec::new();
+                while let Some(Some(next)) = inside.get(&current) {
+                    let Some((at, rows, out)) = store(program, next, current, &known) else { break };
+                    writes.push((at, rows, out));
+                    current = out;
+                }
+                if writes.is_empty() || current != turn.results[slot] { continue; }
+                let result = node.results[slot];
+                stacks.results.insert(result);
+                // Each pair of turns covers one continuous interval. Its
+                // translation by a turn must touch or overlap it. This
+                // works in either direction and permits repeated stores.
+                let (first_store, _, first_result) = writes[0];
+                let shift = first_store.1 - first_store.0;
+                if writes.iter().any(|(at, ..)| at.1 - at.0 != shift) { continue; }
+                let first = writes.iter().map(|(at, rows, _)| (at.0, at.0 + rows)).collect();
+                let Some((lo, hi)) = interval(first) else { continue };
+                if shift.abs() > (hi - lo) * steps { continue; }
+                let mut spans = vec![(lo + shift.min(0), hi + shift.max(0))];
+                let mut tail = result;
+                while let Some(Some(next)) = outside.get(&tail) {
+                    let Some((at, rows, out)) = store(program, next, tail, &known) else { break };
+                    let Some(start) = at.fixed() else { break };
+                    spans.push((start, start + rows));
+                    tail = out;
+                }
+                let rows = i128::from(program.values[arg].dims[0]);
+                if interval(spans) == Some((0, rows)) {
+                    stacks.fresh.extend([result, first_result]);
+                }
+            }
+        }
+    }
+    stacks
+}

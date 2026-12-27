@@ -1508,4 +1508,58 @@ theorem accepted_distribution (p : Program) (plan : Plan) (hf : Fits p) :
       exact (Nat.not_lt_of_ge lo) ((Nat.div_lt_iff_lt_mul pos).mp h)
     · exact Nat.le_of_lt_succ ((Nat.div_lt_iff_lt_mul pos).mpr (by rw [Nat.succ_mul]; exact hi))
 
+/-- Stores to the rows of a scan, most recent first. Each occurrence
+names its operation and the half-open byte interval it replaces. The
+payload is independent of the prior contents of that interval. -/
+def assembled (payload : ℕ → ℕ → ℕ) (seed : ℕ → ℕ) (k : ℕ) :
+    List (ℕ × (ℕ × ℕ)) → ℕ
+  | [] => seed k
+  | (op, range) :: rest =>
+    if k ∈ bytesOf range then payload op k else assembled payload seed k rest
+
+private theorem assembled_eq {k : ℕ} (stores : List (ℕ × (ℕ × ℕ)))
+    (covered : k ∈ cover (stores.map Prod.snd)) (payload : ℕ → ℕ → ℕ)
+    (seed other : ℕ → ℕ) :
+    assembled payload seed k stores = assembled payload other k stores := by
+  induction stores with
+  | nil => simp [cover] at covered
+  | cons a rest ih =>
+    rcases a with ⟨op, span⟩
+    change k ∈ bytesOf span ∪ cover (rest.map Prod.snd) at covered
+    by_cases h : k ∈ bytesOf span
+    · simp [assembled, h]
+    · have tail := (Finset.mem_union.mp covered).resolve_left h
+      simpa only [assembled, if_neg h] using ih tail
+
+/-- When a scan's writes before the first observer cover its buffer,
+an accepted graph orders every one of them before the observation.
+Replaying those stores gives the same bytes with any initial contents.
+Even overlapping stores must transfer at least the buffer's size. -/
+theorem accepted_assembly (p : Program) (plan : Plan) (hf : Fits p) :
+    check.check p plan ⦃ r => r = .Ok () →
+      ∀ t s, Respects t (Waits plan) s → ∀ j, ∀ x ∈ touches p j, reads x = true →
+      ∀ (n : ℕ) (stores : List (ℕ × (ℕ × ℕ))),
+      (∀ a ∈ stores, a.1 < j ∧ ∃ y ∈ touches p a.1, writes y = true ∧ y.tensor = x.tensor) →
+      Finset.range n ⊆ cover (stores.map Prod.snd) →
+      (∀ a ∈ stores, s a.1 + t.done a.1 ≤ s j) ∧
+      (∀ payload seed other k, k < n →
+        assembled payload seed k stores = assembled payload other k stores) ∧
+      ∀ (c : NV.Bounds.Capacity) (T : ℕ) (u : NV.Bounds.Use c T),
+        0 < c.instances * c.rate.units → ((stores.map Prod.snd).map Prod.snd).sum ≤ u.units →
+        c.minCycles n ≤ T ⦄ := by
+  refine WP.spec_mono (check_spec p plan hf) ?_
+  intro r hr hok t s hs j x hx _ n stores producers covers
+  refine ⟨?_, ?_, ?_⟩
+  · intro a ha
+    obtain ⟨before, y, hy, hw, eq⟩ := producers a ha
+    have need : Needs p a.1 j :=
+      ⟨before, touches_lt hx, y, hy, x, hx, .inl hw, .inl (by rw [eq])⟩
+    exact (((hr.mp hok).order a.1 j).mp (.single need)).over hs
+  · intro payload seed other k hk
+    exact assembled_eq stores (covers (Finset.mem_range.mpr hk)) payload seed other
+  · intro c T u rate serviced
+    apply u.time_ge rate
+    have bound := (Finset.card_le_card covers).trans ((covered_le _).trans serviced)
+    simpa only [Finset.card_range] using bound
+
 end Rime.Graph

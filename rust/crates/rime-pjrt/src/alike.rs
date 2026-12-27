@@ -55,7 +55,7 @@ fn want(frame: &Frame, wanted: &mut HashSet<Value>) {
         match doing {
             Doing::Agreed { shared, .. } if !shared => wanted.extend(reads),
             Doing::Node(_) if writes.iter().any(|value| wanted.contains(value)) => wanted.extend(reads),
-            Doing::Loop { turns, body } => {
+            Doing::Loop { turns, body, .. } => {
                 want(body, wanted);
                 if let Turns::While(condition) = turns {
                     want(condition, wanted);
@@ -116,7 +116,7 @@ impl Alike<'_> {
                     }
                     vec![own]
                 }
-                Doing::Loop { turns, body } => self.turns(turns, body, &reads[..writes.len()], last),
+                Doing::Loop { turns, body, .. } => self.turns(turns, body, &reads[..writes.len()], last),
                 Doing::Choose { flags, frames } => {
                     let mut found = vec![self.of(flags); writes.len()];
                     for frame in frames {

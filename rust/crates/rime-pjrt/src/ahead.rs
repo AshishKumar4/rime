@@ -461,7 +461,7 @@ fn disjoint_exchanges_overlap_and_a_shared_rank_orders_them() {
         exchange(2, vec![(2, 3)]),
         exchange(4, vec![(0, 2), (1, 3)]),
     ];
-    let speeds = Speeds::of(None, &[]);
+    let speeds = Speeds::of(&crate::compile::Target::default(), &[]);
     let times = Times::of(&steps, &|_| false, &Uses::of(&steps, &tensors), &speeds);
     assert_eq!(times.begins[0], times.begins[1]);
     assert!(times.begins[2] >= times.ends[0] && times.begins[2] >= times.ends[1]);

@@ -8,6 +8,8 @@
 //! then finds which operations need their order and packs what only they see, and
 //! its checker accepts the plan before anything runs by it.
 
+mod stacks;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -39,6 +41,9 @@ pub struct Target {
     /// The device whose kernels to use, and the only thing to use; `None` where every operation is computed by its
     /// definition.
     pub device: Option<DeviceTarget>,
+    /// Driver device name, where known. Cards of one compute capability
+    /// can have different memory, tensor core and interconnect rates.
+    pub model: String,
     /// Devices that programs can run on.
     pub devices: Vec<i64>,
     /// Directed physical device pairs that can address one another.
@@ -51,6 +56,13 @@ pub struct Target {
 }
 
 impl Target {
+    /// The catalog part used for pricing. An offline compile that names
+    /// only the architecture uses its representative part.
+    pub(crate) fn sku(&self) -> Option<String> {
+        let sm = self.device?.to_target_sm()?;
+        rime_facts::quote::sku_of_device(&self.model, sm.catalog_generation(), false)
+    }
+
     /// All ranks of a group must be able to write each other's devices.
     /// Singleton groups only move their own data.
     fn direct(&self, devices: &[i64], what: &Exchange) -> bool {
@@ -98,6 +110,7 @@ pub struct Compiled {
     pub aliases: Vec<Option<usize>>,
     /// The same for the same program, options and target, whatever its values are called.
     pub fingerprint: String,
+    pub(crate) sku: Option<String>,
     /// The tensors of loops' states that each turn writes one row of, at its count: the stacks of a scan.
     pub stacked: Vec<usize>,
 }
@@ -239,7 +252,7 @@ fn each_way(
     let ordered = (!options.devices.is_empty()).then(|| Target { devices: options.devices.clone(), ..target.clone() });
     let target = ordered.as_ref().unwrap_or(target);
     for hoist in [true, false] {
-        let local = partition(program, options, target.device.as_ref(), hoist)?;
+        let local = partition(program, options, target, hoist)?;
         let hoists = local.hoists;
         let mut tries = Vec::with_capacity(2);
         if target.device.is_some() {
@@ -288,7 +301,7 @@ pub(crate) fn finish(
     }
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let hosted = crate::spaces::hosted(&local.program)?;
-    let stacked = stacked(&local.program);
+    let stacks = stacks::analyze(&local.program);
     let mut main = frames(&mut local, (target, deterministic), &mut without, &mut declined, &mut refused)?;
     // Of what nothing here computes, only what runs is refused: a composite a kernel takes never runs its definition.
     let unknown = crate::frames::unknown(&local.program, &main);
@@ -314,7 +327,9 @@ pub(crate) fn finish(
         let updated = HashMap::new();
         let program = &mut local.program;
         let constants = crate::flat::constants(program);
-        let mut fuser = Fuser { program, parallel, views, constants, viewable, updated, refused, hosted };
+        let mut fuser = Fuser {
+            program, parallel, views, constants, viewable, updated, refused, hosted, fresh: &stacks.fresh,
+        };
         main = fuser.frame(main);
         if !fuser.refused.is_empty() {
             let refused: Vec<String> = without.into_iter().chain(fuser.refused).collect();
@@ -322,7 +337,7 @@ pub(crate) fn finish(
         }
         views = fuser.views;
     }
-    place(local, main, views, (hosted, stacked), target, fingerprint)
+    place(local, main, views, (hosted, stacks.results), target, fingerprint)
 }
 
 /// Gives every value that is used a tensor, and says what each step does with them.
@@ -715,7 +730,7 @@ impl Placer<'_> {
                     Action::Exchange(what, shapes)
                 }
             }
-            Doing::Loop { turns, body } => {
+            Doing::Loop { turns, body, .. } => {
                 return self.turns(turns, body, &to, steps);
             }
             Doing::Transfer { channel, to_host } => Action::Transfer { channel, to_host },
@@ -852,13 +867,13 @@ impl Placer<'_> {
         &mut self,
         steps: Vec<Step>,
         most: Option<u64>,
+        speeds: &Speeds,
     ) -> Result<(Vec<Step>, Schedule), Error> {
-        let speeds = Speeds::of(self.device, &self.program.links);
-        let (steps, schedule) = self.prefetched(steps, most, &speeds)?;
+        let (steps, schedule) = self.prefetched(steps, most, speeds)?;
         let Some(budget) = most else { return Ok((steps, schedule)) };
         let mut bytes = footprint(&self.tensors, &self.memory, schedule.workspace()?);
         if bytes <= budget { return Ok((steps, schedule)); }
-        let mut releases = ahead::Releases::new(&steps, &self.tensors, &self.memory, &speeds)?;
+        let mut releases = ahead::Releases::new(&steps, &self.tensors, &self.memory, speeds)?;
         let known = self.tensors.len();
         let mut best = None;
         // The live profile proposes cuts. Only a strict reduction in the
@@ -993,28 +1008,6 @@ impl Compiled {
     }
 }
 
-/// The states of `program`'s counted loops, which is as `flat` has it, that each turn writes one row of at its count,
-/// as a scan stacks what each of its turns makes: their values after the loop.
-fn stacked(program: &Program) -> HashSet<Value> {
-    let fixed = crate::flat::constants(program);
-    let mut stacked = HashSet::new();
-    for node in program.bodies.iter().flat_map(|body| &body.nodes) {
-        let Op::While { condition, body } = node.op else { continue };
-        let Some(counted) = crate::flat::counted(program, (condition, body), &node.operands, &fixed) else { continue };
-        let turn = &program.bodies[body];
-        let counter = turn.args[counted.nth];
-        for (nth, result) in turn.results.iter().enumerate() {
-            let made = turn.nodes.iter().find(|made| made.results.contains(result));
-            let Some(Node { op: Op::DynamicUpdateSlice, operands, .. }) = made else { continue };
-            let [into, _, at, rest @ ..] = &operands[..] else { continue };
-            if *into == turn.args[nth] && *at == counter && rest.iter().all(|start| fixed.get(start) == Some(&0)) {
-                stacked.insert(node.results[nth]);
-            }
-        }
-    }
-    stacked
-}
-
 /// Gives `main` its arguments and results, and all that it computes a place.
 fn place(
     local: Local,
@@ -1024,7 +1017,7 @@ fn place(
     target: &Target,
     fingerprint: String,
 ) -> Result<Compiled, Error> {
-    let Local { program, inputs: input_splits, outputs: output_splits, .. } = local;
+    let Local { program, inputs: input_splits, outputs: output_splits, speeds, .. } = local;
     let mut placer = Placer {
         program: &program,
         device: target.device.as_ref(),
@@ -1086,7 +1079,7 @@ fn place(
     let results = main.results.iter().map(|value| program.values[*value].clone()).collect();
     let steps = placer.steps(main, &goals)?;
     let (steps, schedule) = if target.device.is_some() {
-        placer.held(steps, target.memory)?
+        placer.held(steps, target.memory, &speeds)?
     } else {
         let schedule = placer.plan(&steps)?;
         (steps, schedule)
@@ -1109,6 +1102,7 @@ fn place(
         splits,
         aliases,
         fingerprint,
+        sku: target.sku(),
         stacked,
     })
 }

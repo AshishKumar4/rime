@@ -109,8 +109,7 @@ fn takes_layers(turn: &Body, counter: usize, (viewable, values): (&HashSet<Value
         }
         _ => false,
     };
-    let takes = |node: &Node| matches!(node.op, Op::Dot(_) | Op::Composite(_));
-    turn.nodes.iter().any(|node| takes(node) && node.operands.iter().any(|operand| layer(*operand)))
+    turn.nodes.iter().any(|node| crate::kernel::product(&node.op) && node.operands.iter().any(|operand| layer(*operand)))
 }
 
 /// Whether a slice of `of` of extents `sizes`, wherever it starts, is bytes side by side of it from a place where any

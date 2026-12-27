@@ -52,6 +52,8 @@ pub(crate) struct Fuser<'p> {
     pub(crate) refused: BTreeSet<String>,
     /// Values in the host's memory (`spaces`).
     pub(crate) hosted: &'p HashSet<Value>,
+    /// The first writes into stacks whose contents are entirely replaced.
+    pub(crate) fresh: &'p HashSet<Value>,
 }
 
 /// An element of a value, by its index.
@@ -739,16 +741,27 @@ impl Fuser<'_> {
 
     /// Makes loops of what is left of `frame`'s operations, and of the frames in it.
     pub(crate) fn frame(&mut self, mut frame: Frame) -> Frame {
+        for work in &mut frame.work {
+            if let Doing::Loop { seeded, .. } = &mut work.doing {
+                let mut i = 0;
+                work.reads.retain(|_| {
+                    let keep = i >= work.writes.len() || !self.fresh.contains(&work.writes[i]);
+                    i += 1;
+                    keep
+                });
+                seeded.retain(|&i| !self.fresh.contains(&work.writes[i]));
+            }
+        }
         self.initial_zeros(&mut frame);
         let Frame { args, work, results } = frame;
         let work = work.into_iter().map(|mut work| {
             work.doing = match work.doing {
-                Doing::Loop { turns, body } => {
+                Doing::Loop { turns, body, seeded } => {
                     let turns = match turns {
                         Turns::While(condition) => Turns::While(self.frame(condition)),
                         count @ Turns::Count(_) => count,
                     };
-                    Doing::Loop { turns, body: self.frame(body) }
+                    Doing::Loop { turns, body: self.frame(body), seeded }
                 }
                 Doing::Choose { flags, frames } => {
                     Doing::Choose { flags, frames: frames.into_iter().map(|frame| self.frame(frame)).collect() }
@@ -1543,10 +1556,12 @@ impl Pass<'_, '_> {
     /// Has `part`, which asks for `asks`, update `into` where it is to `node`'s result.
     fn updated(&mut self, part: Open, asks: Vec<At>, into: Value, node: &Node) {
         let group = self.group(vec![part], &node.results);
-        self.groups[group].updates = Some(into);
-        self.groups[group].asks.insert(into);
-        self.needed.insert(into);
-        self.read_elsewhere.insert(into);
+        if !self.fuser.fresh.contains(&node.results[0]) {
+            self.groups[group].updates = Some(into);
+            self.groups[group].asks.insert(into);
+            self.needed.insert(into);
+            self.read_elsewhere.insert(into);
+        }
         asks.into_iter().for_each(|ask| self.ask((group, 0), ask));
     }
 

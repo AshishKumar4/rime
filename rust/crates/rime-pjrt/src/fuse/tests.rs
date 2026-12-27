@@ -2198,11 +2198,14 @@ fn a_loop_updates_its_state_where_it_is() {
     let program = maker.returns(&results[1..]);
     let (compiled, found, want) = both(&program, &mut maker.random);
     assert_eq!(found, want);
-    let turns = compiled.steps.iter().find_map(|step| match &step.action {
-        Action::Loop { until: Until::Count(30), steps, .. } => Some(steps),
-        _ => None,
-    });
-    turns.expect("a loop of 30 turns");
+    let first = compiled.steps.iter().position(|step| matches!(step.action,
+        Action::Loop { until: Until::Count(30), .. })).expect("a loop of 30 turns");
+    // Workspace starts poisoned. Only the shifted scan needs any
+    // incoming bytes. Its uncovered row must remain zero.
+    let before = &compiled.steps[..first];
+    let initial = |id| before.iter().any(|step| step.writes.contains(&id));
+    assert!(!initial(compiled.outputs[1]));
+    assert!(initial(compiled.outputs[2]));
     let large = |step: &Step| step.writes.iter().any(|tensor| compiled.tensors[*tensor].shape.count() > 64);
     assert_eq!(count(&compiled.steps, &|step| matches!(step.action, Action::Copy) && large(step)), 0);
 

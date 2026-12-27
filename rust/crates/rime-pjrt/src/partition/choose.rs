@@ -15,12 +15,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rime_facts::TargetSm;
-use rime_facts::catalog::{TargetSpec, target_for_sm};
-use rime_xla::wire::DeviceTarget;
+use rime_facts::catalog::{TargetSpec, target_by_sku, target_for_sm};
 
 use super::pbqp::Choices;
 use super::rules::{Dims, Floats, Role, Rule, rule, shares};
 use crate::Error;
+use crate::compile::Target;
 use crate::exchange::reduced_as;
 use crate::flat::{constants, counted, steady, turns};
 use crate::number::Element;
@@ -201,27 +201,39 @@ impl Speeds {
         (devices - 1.0) / devices
     }
 
-    /// Those of `device`, or where a program is only run by its definition, those of a B200, so that it is split the same.
-    /// So are speeds of `device` that are not known. Its links along axes are as `links` say, where they say.
-    pub(crate) fn of(device: Option<&DeviceTarget>, links: &[(Vec<u32>, f64)]) -> Self {
-        let sm = device.and_then(|device| device.to_target_sm()).unwrap_or(TargetSm::Sm100a);
-        let facts = [sm, TargetSm::Sm100a].map(|sm| target_for_sm(sm).ok());
-        // What is known of neither costs nothing.
-        let known = |of: &dyn Fn(&TargetSpec) -> Option<f64>| {
-            facts.iter().flatten().find_map(of).filter(|speed| *speed > 0.0).unwrap_or(f64::INFINITY)
-        };
-        let peak = |target: &TargetSpec| {
-            let peaks = target.dense_peaks.values().filter_map(|peaks| peaks.get("bf16").copied());
-            peaks.reduce(f64::max)
-        };
-        // A peak counts a product and a sum as two. NCCL expects 7 to 14 microseconds before a ring or a tree sends
-        // anything (`baseLatencies` in its `src/tuning/cost_model.cc`).
-        let cores = |target: &TargetSpec| {
-            let per_clock = target.architecture().rates.vector_per_clock?;
-            Some(per_clock * f64::from(target.multiprocessors?.get()) * target.clock_hz? / 2.0)
-        };
-        let (memory, link) = (known(&|target| target.memory_bandwidth), known(&TargetSpec::peer_link_rate));
-        Self { memory, products: known(&peak) / 2.0, cores: known(&cores), link, links: links.to_vec(), start: 1e-5 }
+    /// Online compilation knows the actual card. Offline targets may
+    /// name just an architecture. The definition interpreter models a B200.
+    pub(crate) fn of(target: &Target, links: &[(Vec<u32>, f64)]) -> Self {
+        let sm = target.device.map_or(Some(TargetSm::Sm100a), |device| device.to_target_sm());
+        let part = sm.and_then(|sm| {
+            let exact = target.sku().zip(sm.ptx_arch_name())
+                .and_then(|(sku, isa)| target_by_sku(&sku, isa).ok());
+            exact.or_else(|| target_for_sm(sm).ok())
+        });
+        let rate = |of: fn(&TargetSpec) -> Option<f64>| part.as_ref().and_then(of).unwrap_or(f64::INFINITY);
+        // A peak counts a product and a sum as two. Use the actual SM
+        // count even on a partition of a card.
+        let cores = part.as_ref().and_then(|facts| {
+            let per_clock = facts.architecture().rates.vector_per_clock?;
+            let count = target.device.map(|d| d.sm_count).filter(|count| *count > 0)
+                .or_else(|| facts.multiprocessors.map(|n| n.get()))?;
+            Some(per_clock * f64::from(count) * facts.clock_hz? / 2.0)
+        }).unwrap_or(f64::INFINITY);
+        let products = part.as_ref().and_then(TargetSpec::bf16_peak).map_or(cores, |peak| peak / 2.0);
+        // NCCL's baseLatencies in src/tuning/cost_model.cc give 7 to 14 us.
+        Self {
+            memory: rate(|facts| facts.memory_bandwidth.or_else(|| facts.memory_rate())),
+            products,
+            cores,
+            link: rate(TargetSpec::peer_link_rate),
+            links: links.to_vec(),
+            start: 1e-5,
+        }
+    }
+
+    /// How much the slowest link can send while another exchange starts.
+    pub(crate) fn sent_at_start(&self) -> u64 {
+        (self.slowest() * self.start) as u64
     }
 
     /// A measured link belongs to the physical ranks in the caller's
@@ -238,12 +250,6 @@ impl Speeds {
     pub(crate) fn slowest(&self) -> f64 {
         self.links.iter().map(|(_, speed)| *speed).reduce(f64::min).unwrap_or(self.link)
     }
-}
-
-/// The bytes that `device` sends in the time it takes to start an exchange, over the slowest of `links`.
-pub(crate) fn sent_at_start(device: Option<&DeviceTarget>, links: &[(Vec<u32>, f64)]) -> u64 {
-    let speeds = Speeds::of(device, links);
-    (speeds.slowest() * speeds.start) as u64
 }
 
 /// What is said of a program's arguments and results: whether those of which nothing is may be split.

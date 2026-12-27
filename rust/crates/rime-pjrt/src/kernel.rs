@@ -242,6 +242,15 @@ fn matrices(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> Option<([Shape; 3], 
     Some(([matrix(a.element, [m, k]), second, matrix(to.element, [m, n])], columns_first))
 }
 
+/// A contraction whose layer can be read directly from an input bank.
+pub(crate) fn product(op: &Op) -> bool {
+    match op {
+        Op::Dot(_) | Op::Grouped(_) => true,
+        Op::Composite(c) => is_stage4_gemm_composite(&c.name) || is_stage4_gemm_ext_composite(&c.name),
+        _ => false,
+    }
+}
+
 /// The composite that `node` is, or that computes the same.
 fn wanted(program: &Program, node: &Node) -> Option<Wanted> {
     let shapes = |values: &[Value]| values.iter().map(|value| program.values[*value].clone()).collect::<Vec<_>>();
