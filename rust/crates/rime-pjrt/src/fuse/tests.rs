@@ -3055,6 +3055,10 @@ fn a_saved_activation_is_recomputed_inside_the_memory_budget() {
     // The small increment is below a TF32 ulp. Full FP32 arithmetic
     // would retain it through the identity products.
     assert_eq!(want[0][0], words(|_| 128.0));
+    let precise = Op::Dot(Dot { batch: vec![], contract: vec![(1, 0)], tf32: false });
+    let copied = maker.op(0, precise, &[x, w], shape);
+    let exact = compile(maker.returns(&[copied]), &Options::default(), &on(None)).unwrap();
+    assert_eq!(run(&exact, &inputs)[0][0], inputs[0][0]);
 }
 
 #[test]

@@ -404,7 +404,7 @@ impl Serial for Arc<Kernel> {
 
 fields!(Kernel { name, launches, scratch, products, turns, updates });
 fields!(Launch { code, args, rets, scalars, operands, results, scratch, zeroed_scratch });
-fields!(Code { symbol, target, ptx, abi, turns });
+fields!(Code { symbol, target, ptx, abi, turns, repeatable });
 fields!(BufferContract { dtype, rank, dims });
 fields!(ScratchZeroRegion { scratch_index, offset_bytes, size_bytes });
 

@@ -944,9 +944,9 @@ def guarantees : List Guarantee := [
       in the program, and what engines they queue for, is not modelled" },
   { entry := `rime_graph.check.check,
     proof := `Rime.Graph.accepted_overlap
-    domain := "a valid prefetch timing witness for the program's data and resource edges, including \
-      ordered collectives, implies the accepted plan at earliest starts hides all witnessed transfers \
-      behind compute for the given durations, in a loop turn or an unrolled graph" },
+    domain := "if a prefetch witness meets the program's dependencies at the earliest compute starts \
+      with free transfers, then the accepted plan preserves each such compute start with real transfer \
+      durations. Completion is covered when a compute sink depends on all the transfers" },
   { entry := `rime_graph.check.check,
     proof := `Rime.Graph.accepted_undisturbed
     domain := "the same, of an accepted plan and any start times that respect its waits: of two workspace \

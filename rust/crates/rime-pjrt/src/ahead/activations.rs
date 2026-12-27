@@ -65,6 +65,7 @@ impl Schedule {
             // Captured communication, reads from a host channel, writes
             // through aliases and in-place updates are not pure producers.
             if !matches!(step.action, Action::Launch(_) | Action::Copy)
+                || !super::repeatable(&step.action)
                 || step.reads.is_empty() || step.writes.is_empty()
                 || step.writes.iter().any(|&id| !by_root.contains_key(&id)
                     || uses.wrote(id) != [producer] || uses.read(id).contains(&producer))
@@ -89,21 +90,24 @@ impl Schedule {
                 }).max()?;
                 Some((birth - left, left, right, anchor))
             });
-            let Some((_, left, resume, anchor)) = gaps.max() else { continue };
+            let Some((_, _, resume, anchor)) = gaps.max() else { continue };
             let replay_at = at(resume)? - 1;
             let unit = position(units.len())?;
             let mut scratch = 0;
             for &output in &step.writes {
                 let span = &mut spans[by_root[&output]];
                 if span.end > replay_at {
-                    span.forward_end = at(left + 1)? - 1;
+                    // A sibling may have had an earlier last use, or
+                    // none before the gap except its initial write.
+                    let last = uses.read(output).iter().rev().copied().find(|&i| i < resume).unwrap_or(producer);
+                    span.forward_end = at(last + 1)? - 1;
                     span.recompute_start = replay_at;
                     span.remat_unit = Some(unit);
                 } else {
                     scratch += span.bytes;
                 }
             }
-            let required_when_dropped = inputs.into_iter().filter_map(|id| {
+            let required_when_dropped = inputs.into_iter().chain([root(anchor)]).filter_map(|id| {
                 let span = &spans[*by_root.get(&id)?];
                 // A dependency which is itself recomputed must keep the
                 // original version for this replay as well.

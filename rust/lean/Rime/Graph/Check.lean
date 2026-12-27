@@ -1281,7 +1281,8 @@ def withoutTransfers (t : Rime.Schedule.Pipeline.Times) (transfer : ℕ → Bool
 /-- A prefetch witness assigns a start to each exchange without moving
 any compute operation from its earliest start with free communication.
 If the witness meets the program's dependency edges, the checked waits
-hide those exchanges: no compute operation starts even one tick later.
+delay no compute operation. This includes any final compute sink whose
+dependencies include every exchange.
 Applies to a paired loop body and to unrolled layers alike. Durations
 are inputs to this dependency model, not measured hardware times. -/
 theorem accepted_overlap (p : Program) (plan : Plan) (hf : Fits p) :

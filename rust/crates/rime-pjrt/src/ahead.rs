@@ -27,6 +27,21 @@ use crate::partition::Speeds;
 mod activations;
 pub(super) use activations::release;
 
+/// Re-execution must produce the same bits for the old and new readers,
+/// independently of the caller's policy about *different* runs.
+fn repeatable(action: &Action) -> bool {
+    match action {
+        Action::Launch(kernel) => kernel.repeatable(),
+        Action::Copy | Action::Zero | Action::Peer(..) => true,
+        Action::Exchange(what, shapes) => {
+            use crate::exchange::Kind;
+            !matches!(what.kind, Kind::AllReduce(_) | Kind::ReduceScatter { .. })
+                || shapes.iter().all(|shape| shape.element.is_integer())
+        }
+        Action::Define(_) | Action::Loop { .. } | Action::Transfer { .. } | Action::Barrier => false,
+    }
+}
+
 /// Has `steps` hold what they make ahead only as long as it takes. What they share is of the `memory` that the program
 /// alone sees, and where they are the turn of a loop, of its `own`.
 pub(crate) fn share(
@@ -124,6 +139,7 @@ pub(crate) fn made(steps: &[Step], tensors: &[Tensor], memory: &[Memory], speeds
             let before = steps[nth].reads.iter().flat_map(&wrote).filter(|by| **by < nth);
             left.extend(before.filter(|by| from.insert(**by)));
         }
+        if from.iter().any(|&nth| !repeatable(&steps[nth].action)) { continue; }
         let takes: f64 = from.iter().map(|nth| ends[*nth] - begins[*nth]).sum();
         // The first use is of what the early step made.
         let mut over = f64::INFINITY;

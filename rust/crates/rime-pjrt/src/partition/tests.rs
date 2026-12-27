@@ -738,6 +738,11 @@ fn layers_hold_only_the_weights_they_are_about_to_use() {
     };
     let (gathers, tensors, few) = compiled(false, None, compile);
     assert!(gathers == LAYERS && tensors <= 4, "{tensors} tensors of {gathers}");
+    let mut peers = on(None);
+    peers.peers = (0..8).flat_map(|a| (0..8).map(move |b| (a, b))).collect();
+    let direct = compile(program(false), &anywhere(), &peers).unwrap();
+    let (stall, first) = exposed(&direct.steps, &direct.tensors, &Speeds::of(Some(&B200), &[]));
+    assert!(first > 0.0 && stall <= first * 1.01, "{stall} seconds exposed for {first} seconds on the first layer");
     let (gathers, tensors, all) = compiled(true, Some(1 << 40), compile);
     assert_eq!((gathers, tensors), (LAYERS, LAYERS));
     // In a memory that no way of it fits, the way of it that takes the least.
