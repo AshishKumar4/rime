@@ -821,22 +821,41 @@ impl Builder {
             _ => "",
         };
         match (name, &node.operands[..], &node.results[..]) {
-            ("stablehlo.custom_call", [a], [vectors, values]) if self.text(op, "call_target_name")? == "Eigh" => {
-                let config = self.text(op, "backend_config")?;
-                let Some(eigen) = crate::composed::Eigen::read(&config) else {
-                    return self.unfit(op, "backend_config");
+            ("stablehlo.custom_call", inputs, outputs) => {
+                let target = self.text(op, "call_target_name")?;
+                let (a, matrix, vector) = match (target.as_str(), inputs, outputs) {
+                    ("Qr" | "Eigh", [a], [matrix, vector]) | ("ProductOfElementaryHouseholderReflectors", [a, vector], [matrix]) =>
+                        (*a, *matrix, *vector),
+                    _ => return Ok(vec![node]),
                 };
-                let Shape { element, dims } = shape(self, *a);
-                let rank = dims.len();
-                if rank < 2 || dims[rank - 1] != dims[rank - 2]
+                let Shape { element, dims } = shape(self, a);
+                let [batch @ .., m, n] = dims.as_slice() else {
+                    return invalid(format!("{target} needs a matrix, got {dims:?}"));
+                };
+                let eigen = target == "Eigh";
+                let product = inputs.len() == 2;
+                let expected = if eigen { element.part() } else { element };
+                let valid = self.values[vector].dims.split_last().is_some_and(|(k, leading)| {
+                    leading == batch && if product { m >= n && k <= n } else { k == m.min(n) && (!eigen || m == n) }
+                });
+                if !valid || self.values[a] != self.values[matrix] || self.values[vector].element != expected
                     || !matches!(element.class(), Class::Float | Class::Complex) || !element.is_number()
-                    || self.values[*a] != self.values[*vectors]
-                    || self.values[*values].element != element.part() || self.values[*values].dims != dims[..rank - 1]
                 {
-                    return invalid(format!("Eigh needs a square Hermitian matrix and its matching eigenpairs: {dims:?}"));
+                    return invalid(format!("{target} has incompatible matrix and vector shapes: {dims:?}, {:?}", self.values[vector]));
                 }
+                let config = if eigen {
+                    let config = self.text(op, "backend_config")?;
+                    let Some(eigen) = crate::composed::Eigen::read(&config) else { return self.unfit(op, "backend_config") };
+                    Some(eigen)
+                } else { None };
                 let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
-                maker.eigh(eigen, *a, [*vectors, *values]);
+                if let Some(config) = config {
+                    maker.eigh(config, a, [matrix, vector]);
+                } else if product {
+                    maker.householder_product(a, vector, matrix);
+                } else {
+                    maker.qr(a, [matrix, vector]);
+                }
                 done = Some(maker.nodes);
             }
             ("stablehlo.rng_bit_generator", [state], [after, bits]) => {
@@ -2637,6 +2656,44 @@ mod tests {
                 let found = run(&compiled, &vec![vec![input.clone()]]).remove(0).remove(0);
                 for (x, y) in found.chunks(element.bytes()).zip(want.chunks(element.bytes())) {
                     assert_eq!(Number::read(element, x), Number::read(element, y));
+                }
+            }
+        }
+    }
+
+    /// The packed tails and coefficients are public results too. One
+    /// batch rotates the first column, the other has an empty first
+    /// column and rotates the second.
+    #[test]
+    fn householder_qr_keeps_the_packed_reflectors() {
+        use crate::compile::{Target, compile};
+        use crate::fuse::tests::{B200, run};
+        use crate::options::Options;
+        let text = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<2x3x2xf32>) -> (tensor<2x3x2xf32>, tensor<2x2xf32>, tensor<2x3x2xf32>)}> ({
+          ^bb0(%a: tensor<2x3x2xf32>):
+            %r:2 = "stablehlo.custom_call"(%a) <{call_target_name = "Qr", api_version = 1 : i32}> :
+              (tensor<2x3x2xf32>) -> (tensor<2x3x2xf32>, tensor<2x2xf32>)
+            %q = "stablehlo.custom_call"(%r#0, %r#1) <{call_target_name = "ProductOfElementaryHouseholderReflectors", api_version = 1 : i32}> :
+              (tensor<2x3x2xf32>, tensor<2x2xf32>) -> tensor<2x3x2xf32>
+            "func.return"(%r#0, %r#1, %q) : (tensor<2x3x2xf32>, tensor<2x2xf32>, tensor<2x3x2xf32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let program = Program::read(text.as_bytes()).unwrap();
+        let a = [3f32, 0., 4., 5., 0., 0., 0., 3., 0., 0., 0., 4.];
+        let packed = [-5., -4., 0.5, 3., 0., 0., 0., 3., 0., -4., 0., 1.];
+        let tau = [1.6, 0., 0., 1.];
+        let q = [-0.6, -0.8, -0.8, 0.6, 0., 0., 1., 0., 0., 0., 0., -1.];
+        let input = vec![vec![a.into_iter().flat_map(f32::to_le_bytes).collect()]];
+        for device in [None, Some(B200)] {
+            let target = Target { device, devices: vec![0], ..Target::default() };
+            let compiled = compile(program.clone(), &Options::default(), &target).unwrap();
+            let found = run(&compiled, &input).remove(0);
+            for (bytes, expected) in found.iter().zip([&packed[..], &tau[..], &q[..]]) {
+                assert_eq!(bytes.len(), 4 * expected.len());
+                for (part, want) in bytes.as_chunks::<4>().0.iter().zip(expected) {
+                    let got = f32::from_le_bytes(*part);
+                    assert!((got - want).abs() < 2e-6, "{got}, expected {want}");
                 }
             }
         }

@@ -37,9 +37,9 @@ impl Maker<'_> {
             self.all_become(&[vectors, real], &results);
             return;
         }
-        let element = if element.bytes() < 4 { Element::F32 } else { element };
-        let matrix = self.convert(matrix, element);
-        let index = if i32::try_from(n).is_ok() { Element::S32 } else { Element::S64 };
+        let matrix = self.factor_input(matrix);
+        let element = self.values[matrix].element;
+        let index = Self::index_type(n.next_multiple_of(2));
         let [i, j] = [row, col].map(|axis| self.iota(index, &dims, axis));
         let triangle = self.compare(if config.lower { Compare::Ge } else { Compare::Le }, i, j);
         let mut order: Vec<_> = (0..dims.len()).collect();
@@ -54,17 +54,8 @@ impl Maker<'_> {
             a = self.select(diagonal, real, a);
         }
 
-        // Normalize independently per matrix before squaring any entry.
         let real = element.part();
-        let magnitude = self.op(Op::Unary(Unary::Abs), &[a], real, &dims);
-        let scale = self.matrix_reduce(magnitude, Binary::Maximum);
-        let zero = self.all(real, &dims[..row], 0);
-        let one = self.all(real, &dims[..row], 1);
-        let empty = self.compare(Compare::Eq, scale, zero);
-        let scale = self.select(empty, one, scale);
-        let batch: Vec<_> = (0..row).collect();
-        let divisor = self.op(Op::Broadcast { dims: batch.clone() }, &[scale], real, &dims);
-        a = self.real_ratio(a, divisor);
+        let (mut a, scale) = self.normalized(a, row);
 
         // An odd matrix receives a zero row and column. Every rotation
         // involving that column is the identity, including at zero eigenvalues.
@@ -88,16 +79,16 @@ impl Maker<'_> {
             let matrix = state[0];
             let magnitude = maker.op(Op::Unary(Unary::Abs), &[matrix], real, &dims);
             let squares = maker.binary(Binary::Multiply, magnitude, magnitude);
-            let total = maker.matrix_reduce(squares, Binary::Add);
+            let total = maker.reduce_tail(squares, row, Binary::Add);
             let small = maker.by_float(Binary::Multiply, total, config.tolerance * config.tolerance);
             let zero = maker.all(real, &dims, 0);
             let off = maker.select(diagonal, zero, squares);
-            let off = maker.matrix_reduce(off, Binary::Add);
+            let off = maker.reduce_tail(off, row, Binary::Add);
             let mut active = maker.compare(Compare::Gt, off, small);
             if row > 0 {
                 let init = maker.all(Element::Pred, &[], 0);
                 let body = maker.combiner(Element::Pred, Binary::Or);
-                active = maker.op(Op::Reduce { dims: batch.clone(), body }, &[active, init], Element::Pred, &[]);
+                active = maker.op(Op::Reduce { dims: (0..row).collect(), body }, &[active, init], Element::Pred, &[]);
             }
             maker.binary(Binary::And, more, active)
         };
@@ -118,7 +109,7 @@ impl Maker<'_> {
                 // Write the two new diagonal entries analytically and
                 // annihilate each off-diagonal pair exactly.
                 let rotated = maker.convert(rotated, element);
-                let diag = maker.op(Op::Broadcast { dims: (0..col).collect() }, &[rotated], element, &dims);
+                let diag = maker.leading(rotated, &dims);
                 let both = maker.select(diagonal, diag, both);
                 let zero = maker.all(element, &dims, 0);
                 let both = maker.select(opposite, zero, both);
@@ -129,31 +120,12 @@ impl Maker<'_> {
         let values = self.diagonal(output[0], pairs);
         let values = self.convert(values, real);
         let values = self.slice(values, row, (0, n));
-        let scale = self.op(Op::Broadcast { dims: batch }, &[scale], real, &self.shape(values).dims);
+        let scale = self.leading(scale, &self.shape(values).dims);
         let values = self.binary(Binary::Multiply, values, scale);
         let vectors = self.slice(output[1], row, (0, n));
         let vectors = self.slice(vectors, col, (0, n));
         let result = if config.sort { self.sorted_pairs(vectors, values, index) } else { [vectors, values] };
         self.all_become(&result, &results);
-    }
-
-    fn matrix_reduce(&mut self, a: Value, by: Binary) -> Value {
-        let Shape { element, dims } = self.shape(a);
-        let row = dims.len() - 2;
-        let zero = self.all(element, &[], 0);
-        let body = self.combiner(element, by);
-        self.op(Op::Reduce { dims: vec![row, row + 1], body }, &[a, zero], element, &dims[..row])
-    }
-
-    /// Divide a complex tensor by real scalars without squaring them.
-    fn real_ratio(&mut self, a: Value, divisor: Value) -> Value {
-        let Shape { element, dims } = self.shape(a);
-        if element.class() != Class::Complex { return self.binary(Binary::Divide, a, divisor); }
-        let parts = [Unary::Real, Unary::Imag].map(|part| {
-            let lane = self.op(Op::Unary(part), &[a], element.part(), &dims);
-            self.binary(Binary::Divide, lane, divisor)
-        });
-        self.op(Op::Binary(Binary::Complex), &parts, element, &dims)
     }
 
     fn diagonal(&mut self, matrix: Value, pairs: Value) -> Value {

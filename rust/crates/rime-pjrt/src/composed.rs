@@ -6,6 +6,7 @@
 
 mod eigh;
 mod orderly;
+mod qr;
 pub(crate) use eigh::Eigen;
 
 use std::collections::HashMap;
@@ -1013,6 +1014,55 @@ impl Maker<'_> {
 // --- linear algebra -------------------------------------------------------------------------------
 
 impl Maker<'_> {
+    /// A batch or vector of scalars spread over the trailing dimensions.
+    fn leading(&mut self, value: Value, dims: &[u64]) -> Value {
+        let Shape { element, dims: from } = self.shape(value);
+        self.op(Op::Broadcast { dims: (0..from.len()).collect() }, &[value], element, dims)
+    }
+
+    /// Reduce the trailing dimensions of a real, nonnegative tensor.
+    fn reduce_tail(&mut self, a: Value, batch: usize, by: Binary) -> Value {
+        let Shape { element, dims } = self.shape(a);
+        let zero = self.all(element, &[], 0);
+        let body = self.combiner(element, by);
+        self.op(Op::Reduce { dims: (batch..dims.len()).collect(), body }, &[a, zero], element, &dims[..batch])
+    }
+
+    /// Divide a complex tensor by real scalars without squaring them.
+    fn real_ratio(&mut self, a: Value, divisor: Value) -> Value {
+        let Shape { element, dims } = self.shape(a);
+        if element.class() != Class::Complex { return self.binary(Binary::Divide, a, divisor); }
+        let parts = [Unary::Real, Unary::Imag].map(|part| {
+            let lane = self.op(Op::Unary(part), &[a], element.part(), &dims);
+            self.binary(Binary::Divide, lane, divisor)
+        });
+        self.op(Op::Binary(Binary::Complex), &parts, element, &dims)
+    }
+
+    /// Each matrix or column in its own units, so squaring entries for
+    /// a norm does not overflow. Zero needs no change of units.
+    fn normalized(&mut self, a: Value, batch: usize) -> (Value, Value) {
+        let Shape { element, dims } = self.shape(a);
+        let real = element.part();
+        let magnitude = self.op(Op::Unary(Unary::Abs), &[a], real, &dims);
+        let scale = self.reduce_tail(magnitude, batch, Binary::Maximum);
+        let zero = self.all(real, &dims[..batch], 0);
+        let one = self.all(real, &dims[..batch], 1);
+        let empty = self.compare(Compare::Eq, scale, zero);
+        let scale = self.select(empty, one, scale);
+        let divisor = self.leading(scale, &dims);
+        (self.real_ratio(a, divisor), scale)
+    }
+
+    /// Keep at least f32 while accumulating norms and applying rotations.
+    fn factor_input(&mut self, value: Value) -> Value {
+        if self.values[value].element.bytes() < 4 { self.convert(value, Element::F32) } else { value }
+    }
+
+    fn index_type(count: u64) -> Element {
+        if i32::try_from(count).is_ok() { Element::S32 } else { Element::U64 }
+    }
+
     /// What a loop of `count` turns ends with that starts as `state`: `turn` adds to the body of a turn what it makes of
     /// the count, from 0, and of the state, which it says.
     fn counted(&mut self, count: u64, state: &[Value], turn: impl FnOnce(&mut Maker<'_>, Value, &[Value]) -> Vec<Value>) -> Vec<Value> {
@@ -1026,7 +1076,8 @@ impl Maker<'_> {
         condition_of: impl FnOnce(&mut Maker<'_>, Value, &[Value]) -> Value,
         turn: impl FnOnce(&mut Maker<'_>, Value, &[Value]) -> Vec<Value>,
     ) -> Vec<Value> {
-        let index = if i32::try_from(count).is_ok() { Element::S32 } else { Element::U64 };
+        if count == 0 { return state.to_vec(); }
+        let index = Self::index_type(count);
         let first = self.all(index, &[], 0);
         let inits: Vec<Value> = [first].into_iter().chain(state.iter().copied()).collect();
         let shapes: Vec<Shape> = inits.iter().map(|value| self.shape(*value)).collect();
@@ -1058,7 +1109,7 @@ impl Maker<'_> {
     /// those, it takes one.
     fn line(&mut self, value: Value, dim: usize, at: Value) -> Value {
         let Shape { element, mut dims } = self.shape(value);
-        let zero = self.all(Element::S32, &[], 0);
+        let zero = self.all(self.values[at].element, &[], 0);
         let starts: Vec<Value> = (0..dims.len()).map(|nth| if nth == dim { at } else { zero }).collect();
         dims[dim] = 1;
         let line = self.op(Op::DynamicSlice, &[[value].as_slice(), &starts].concat(), element, &dims);
@@ -1071,7 +1122,7 @@ impl Maker<'_> {
         let mut dims = self.shape(value).dims;
         dims[dim] = 1;
         let line = self.reshape(line, &dims);
-        let zero = self.all(Element::S32, &[], 0);
+        let zero = self.all(self.values[at].element, &[], 0);
         let starts: Vec<Value> = (0..dims.len()).map(|nth| if nth == dim { at } else { zero }).collect();
         self.like(Op::DynamicUpdateSlice, &[[value, line].as_slice(), &starts].concat())
     }
@@ -1105,7 +1156,7 @@ impl Maker<'_> {
         let a = if upper { self.conjugate(a) } else { a };
         let n = dims[rank - 1];
         let zeros = self.all(element, &dims, 0);
-        let rows = self.iota(Element::S32, &dims[..rank - 1], rank - 2);
+        let rows = self.iota(Self::index_type(n), &dims[..rank - 1], rank - 2);
         let factor = self.counted(n, &[zeros], |maker, j, state| {
             let low = state[0];
             let row = maker.line(low, rank - 2, j);
@@ -1116,13 +1167,13 @@ impl Maker<'_> {
             let on = maker.line(left, rank - 2, j);
             let on = maker.convert(on, element.part());
             let root = maker.unary(Unary::Sqrt, on);
-            let root = maker.convert(root, element);
             let dims = maker.shape(left).dims;
-            let root = maker.op(Op::Broadcast { dims: (0..dims.len() - 1).collect() }, &[root], element, &dims);
-            let column = maker.binary(Binary::Divide, left, root);
+            let root = maker.leading(root, &dims);
+            let column = maker.real_ratio(left, root);
             let from = maker.spread(j, &maker.shape(rows).dims);
             let column = if element.class() == Class::Complex {
                 let diagonal = maker.compare(Compare::Eq, rows, from);
+                let root = maker.convert(root, element);
                 maker.select(diagonal, root, column)
             } else { column };
             let below = maker.compare(Compare::Ge, rows, from);
@@ -1151,13 +1202,13 @@ impl Maker<'_> {
         let (a, lower) = if turned { (swap(self, a), !lower) } else { (a, lower) };
         let m = self.shape(a).dims[rank - 1];
         let zeros = self.all(element, &self.shape(b).dims, 0);
-        let columns = self.iota(Element::S32, &self.shape(a).dims[..rank - 1], rank - 2);
+        let columns = self.iota(Self::index_type(m), &self.shape(a).dims[..rank - 1], rank - 2);
         let found = self.counted(m, &[zeros], |maker, count, state| {
             let x = state[0];
             let i = if lower {
                 count
             } else {
-                let last = maker.all(Element::S32, &[], i64::try_from(m).unwrap_or(i64::MAX) - 1);
+                let last = maker.all(maker.values[count].element, &[], (m - 1) as i64);
                 maker.binary(Binary::Subtract, last, count)
             };
             let row = maker.line(a, rank - 2, i);
@@ -1173,7 +1224,7 @@ impl Maker<'_> {
             if !unit {
                 let on = maker.line(row, rank - 2, i);
                 let dims = maker.shape(rest).dims;
-                let on = maker.op(Op::Broadcast { dims: (0..dims.len() - 1).collect() }, &[on], element, &dims);
+                let on = maker.leading(on, &dims);
                 rest = maker.binary(Binary::Divide, rest, on);
             }
             vec![maker.put_line(x, rank - 2, i, rest)]

@@ -113,7 +113,7 @@ def turned(z, w):
     lower = jnp.linalg.cholesky(matrix)
     return [z * w, z / w, z - w, -z, jnp.abs(z), z.real, z.imag, jnp.conj(z) + 1, jnp.exp(z), jnp.log(w), z == w, z != z,
             z @ w.T, z.sum(0), lax.complex(z.real, w.imag), real.astype(z.dtype), jnp.where(z.real > 0, z, w)[::-1].T,
-            lower, jax.scipy.linalg.cho_solve((lower, True), w)]
+            lower, jax.scipy.linalg.cho_solve((lower, True), w), jnp.linalg.qr(z.T)]
 
 
 def widened(a, b):
