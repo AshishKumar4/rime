@@ -2721,7 +2721,9 @@ theorem validate_chunked_prefix_scan_spec_sound
   · simp only [hfail.1, hfail.2, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
   rw [pdl_ite_eq spec.uses_pdl facts.supports_pdl _ _ hfail]
   simp only [pdl_imp_true hfail, true_and]
-  have hreq : (if spec.threads_per_block = 0#u32 then ok 256#u32 else ok spec.threads_per_block) ⦃ _ => True ⦄ := by
+  have hreq :
+      (if spec.threads_per_block = 0#u32 then ok codegen.rows.plan.DEFAULT_SCAN_THREADS
+        else ok spec.threads_per_block) ⦃ _ => True ⦄ := by
     split_ifs <;> simp only [WP.spec_ok]
   apply WP.spec_bind hreq
   intro requested _
