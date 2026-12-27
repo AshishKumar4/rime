@@ -28,6 +28,10 @@ name = "RimeFacts"
 srcDir = "Generated"
 
 [[lean_lib]]
+name = "RimeCute"
+srcDir = "Generated"
+
+[[lean_lib]]
 name = "RimeCanon"
 srcDir = "Generated"
 

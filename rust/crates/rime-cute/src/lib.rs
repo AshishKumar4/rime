@@ -10,6 +10,7 @@
 pub mod copy;
 pub mod layout;
 pub mod mma;
+pub mod storage;
 pub mod subbyte;
 pub mod swizzle;
 
@@ -20,6 +21,7 @@ pub use copy::{
 };
 pub use layout::{AxisProjection, FlatLayout, IntTuple, Layout, LayoutError, Mode, ProjectionAxis};
 pub use mma::{DerivedTile, MmaAtom, MmaArch, MmaAtomKind, MmaOperandType, TiledMma};
+pub use storage::SmemStorage;
 pub use subbyte::{
     BlockScaleKind, ElementBits, PackedLayout, block_scale_tiled_offset_128x4,
     packed_row_bytes_checked,
