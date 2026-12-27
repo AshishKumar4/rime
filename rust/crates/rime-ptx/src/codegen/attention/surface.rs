@@ -365,6 +365,13 @@ impl AttentionSurface {
         matches!(self.carried, Some(Carried { values: true }))
     }
 
+    /// Whether prefill/backward attention executes tensor-core MMA (true everywhere except default
+    /// output-form delta `delta && !delta_products && !accurate`, matching `attention/plan.rs:2562`
+    /// and `attention/bwd.rs:9939`).
+    pub const fn uses_tensor_core(&self) -> bool {
+        !(self.delta && !self.delta_products) || self.accurate
+    }
+
     /// Whether each row starts from a state: a sink, a carried state, or both.
     pub fn starts_with_state(&self) -> bool {
         self.sinks.is_some() || self.carried.is_some()

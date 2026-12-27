@@ -60,11 +60,18 @@ jobs:
       contents: read
     outputs:
       jobs: ${{ steps.asked.outputs.jobs }}
+      main_cached: ${{ steps.asked.outputs.main_cached }}
       lane: ${{ steps.placed.outputs.lane }}
     steps:
       - id: placed
         if: github.ref != 'refs/heads/main'
         run: echo "lane=$((GITHUB_RUN_NUMBER % 2 + 1))" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: github.ref == 'refs/heads/main'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - id: asked
         if: github.ref == 'refs/heads/main'
@@ -76,9 +83,9 @@ jobs:
           set -euo pipefail
           shas="$GITHUB_SHA"
           # For a clean 2-parent merge commit where one parent is the previous main tip (github.event.before) and
-          # the other is the landed branch tip with zero file overlap and no extra merge-commit edits, inherit jobs
-          # that already passed on the branch parent alone (never on the previous main tip).
-          parents=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents | map(.sha) | join(" ")')
+          # the other is the landed branch tip, verify BOTH disjoint filenames AND exact bit-for-bit git merge-tree
+          # equality (object IDs + file modes) against the actual merge commit before crediting branch-parent jobs.
+          parents=$(git rev-list --parents -n 1 "$GITHUB_SHA" | cut -d' ' -f2-)
           read -r p1 p2 p3 <<< "$parents"
           base=""
           branch=""
@@ -93,21 +100,15 @@ jobs:
             fi
           fi
           if [ -n "$branch" ]; then
-            if f_base_raw=$(gh api "repos/$GITHUB_REPOSITORY/compare/$branch...$base" --jq '[.files[]?.filename] | .[]') \
-              && f_branch_raw=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$branch" --jq '[.files[]?.filename] | .[]') \
-              && f_head_raw=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$GITHUB_SHA" --jq '[.files[]?.filename] | .[]'); then
-              f_base=$(printf '%s\n' "$f_base_raw" | sed '/^$/d' | LC_ALL=C sort -u)
-              f_branch=$(printf '%s\n' "$f_branch_raw" | sed '/^$/d' | LC_ALL=C sort -u)
-              f_head=$(printf '%s\n' "$f_head_raw" | sed '/^$/d' | LC_ALL=C sort -u)
-              n_base=$([ -n "$f_base" ] && printf '%s\n' "$f_base" | wc -l || echo 0)
-              n_branch=$([ -n "$f_branch" ] && printf '%s\n' "$f_branch" | wc -l || echo 0)
-              n_head=$([ -n "$f_head" ] && printf '%s\n' "$f_head" | wc -l || echo 0)
-              if [ "$n_branch" -gt 0 ] && [ "$n_base" -lt 300 ] && [ "$n_branch" -lt 300 ] && [ "$n_head" -lt 300 ] \
-                && [ "$f_head" = "$f_branch" ] \
-                && [ -z "$(LC_ALL=C comm -12 <(printf '%s\n' "$f_base") <(printf '%s\n' "$f_branch"))" ]; then
-                shas="$shas $branch"
-                echo "disjoint merge over $base: also checking passed jobs on branch parent $branch"
-              fi
+            f_base=$(git diff --name-only "$branch...$base" | LC_ALL=C sort -u)
+            f_branch=$(git diff --name-only "$base...$branch" | LC_ALL=C sort -u)
+            merge_tree=""
+            if [ -n "$f_branch" ] \
+              && [ -z "$(LC_ALL=C comm -12 <(printf '%s\n' "$f_base") <(printf '%s\n' "$f_branch"))" ] \
+              && merge_tree=$(git merge-tree --write-tree "$base" "$branch" 2>/dev/null) \
+              && [ "$merge_tree" = "$(git rev-parse "$GITHUB_SHA^{tree}")" ]; then
+              shas="$shas $branch"
+              echo "verified clean disjoint merge tree ($merge_tree) over $base: also checking passed jobs on branch parent $branch"
             fi
           fi
           # Derive reusable evidence strictly from completed successful job identities across ci.yml and
@@ -142,32 +143,48 @@ jobs:
               echo "runtime"
             fi
           done | sort -u | tr '\n' ' ')
+          # Track `refs/heads/main` cache warming strictly from `main`-branch ci.yml runs (never feature
+          # branches or tags, whose Actions caches are invisible to subsequent RC tags).
+          main_cached=$(
+            runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main" \
+              --jq ".workflow_runs[] | select(.id != $GITHUB_RUN_ID and (.event == \"push\" or .event == \"workflow_dispatch\")) | .id")
+            for run in $runs; do
+              gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" --jq '.jobs[]
+                | select(.conclusion == "success")
+                | {
+                    "Build, test & package (linux-x86_64, tests)": "x86_64",
+                    "Build, test & package (linux-x86_64, packages)": "x86_64",
+                    "Build, test & package (linux-aarch64, packages)": "aarch64"}[.name]
+                | select(.)'
+            done | sort -u | tr '\n' ' '
+          )
           echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
-          echo "passed already: ${jobs:-nothing}"
+          echo "main_cached=$main_cached" >> "$GITHUB_OUTPUT"
+          echo "passed already: ${jobs:-nothing}; main caches warmed: ${main_cached:-nothing}"
 
-  # Branch runs build and test Linux x86-64 fast checks. Pushes to main additionally build the Linux
-  # aarch64 package (ltofalse) so main publishes warm, mutually visible x86-64 and aarch64 caches that
-  # every subsequent RC tag restores cleanly. Release uploads run only when called by release.yml.
+  # Branch runs build and test Linux x86-64 fast checks. Pushes to main keep both Linux x86-64 and
+  # aarch64 `ltofalse` caches warm on `refs/heads/main` independently of cross-ref test credits so
+  # every subsequent RC tag restores warm caches cleanly. Release uploads run only via release.yml.
   rust-and-packaging:
     name: Build, test & package (${{ matrix.name }}, ${{ matrix.part }})
     needs: passed
-    if: ${{ !cancelled() && needs.passed.result != 'failure' && (inputs.upload_artifacts || (inputs.job == 'packages' && !contains(needs.passed.outputs.jobs, 'packages-x86_64')) || ((!inputs.job || inputs.job == 'all' || inputs.job == 'rust') && (!contains(needs.passed.outputs.jobs, 'tests') || (github.ref == 'refs/heads/main' && !contains(needs.passed.outputs.jobs, 'packages-aarch64'))))) }}
+    if: ${{ !cancelled() && needs.passed.result != 'failure' && (inputs.upload_artifacts || (inputs.job == 'packages' && !contains(needs.passed.outputs.jobs, 'packages-x86_64')) || ((!inputs.job || inputs.job == 'all' || inputs.job == 'rust') && (!contains(needs.passed.outputs.jobs, 'tests') || (github.ref == 'refs/heads/main' && (!contains(needs.passed.outputs.main_cached, 'x86_64') || !contains(needs.passed.outputs.main_cached, 'aarch64')))))) }}
     concurrency:
       group: ${{ matrix.name }}-${{ matrix.part }}-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
-      # Non-upload builds (branch/main tests + main aarch64 cache warmer) and RC packages_only wheels
-      # skip cross-crate thin LTO and parallelize codegen units so warm Linux x86_64/aarch64 wheels
-      # share the exact same cache key and compile in ~2-3 minutes; final non-RC releases keep thin LTO.
+      # Non-upload builds (branch/main tests + main cache warmers) and RC packages_only wheels skip
+      # cross-crate thin LTO and parallelize codegen units so warm Linux x86_64/aarch64 wheels share
+      # the exact same cache key and compile in ~2-3 minutes; final non-RC releases keep thin LTO.
       CARGO_PROFILE_RELEASE_LTO: ${{ (matrix.part == 'tests' || inputs.packages_only || !inputs.upload_artifacts) && 'false' || 'thin' }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ (matrix.part == 'tests' || inputs.packages_only || !inputs.upload_artifacts) && '16' || '4' }}
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
-        include: ${{ fromJSON(inputs.job == 'packages' && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"}]' || (inputs.upload_artifacts && inputs.packages_only) && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || inputs.upload_artifacts && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"tests"},{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || (github.ref == 'refs/heads/main' && !contains(needs.passed.outputs.jobs, 'tests') && !contains(needs.passed.outputs.jobs, 'packages-aarch64')) && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"tests"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || (github.ref == 'refs/heads/main' && contains(needs.passed.outputs.jobs, 'tests') && !contains(needs.passed.outputs.jobs, 'packages-aarch64')) && '[{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"tests"}]') }}
+        include: ${{ fromJSON(inputs.job == 'packages' && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"}]' || (inputs.upload_artifacts && inputs.packages_only) && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || inputs.upload_artifacts && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"tests"},{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || (github.ref == 'refs/heads/main' && !contains(needs.passed.outputs.jobs, 'tests') && !contains(needs.passed.outputs.main_cached, 'aarch64')) && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"tests"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || (github.ref == 'refs/heads/main' && !contains(needs.passed.outputs.jobs, 'tests') && contains(needs.passed.outputs.main_cached, 'aarch64')) && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"tests"}]' || (github.ref == 'refs/heads/main' && contains(needs.passed.outputs.jobs, 'tests') && !contains(needs.passed.outputs.main_cached, 'x86_64') && !contains(needs.passed.outputs.main_cached, 'aarch64')) && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || (github.ref == 'refs/heads/main' && contains(needs.passed.outputs.jobs, 'tests') && !contains(needs.passed.outputs.main_cached, 'x86_64')) && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"}]' || (github.ref == 'refs/heads/main' && contains(needs.passed.outputs.jobs, 'tests') && !contains(needs.passed.outputs.main_cached, 'aarch64')) && '[{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"tests"}]') }}
     steps:
       - uses: actions/checkout@v4
         with:

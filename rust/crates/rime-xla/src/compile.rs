@@ -10,7 +10,7 @@ use std::path::Path;
 
 use rime_canon::framing::DigestWriter;
 use rime_facts::TargetSm;
-use rime_ptx::codegen::gemm::{GemmKernelKind, derive_gemm_plan};
+use rime_ptx::codegen::gemm::GemmKernelKind;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::tma::BufferContract;
 use rime_ptx::ptxas::assemble_ptx;
@@ -92,53 +92,41 @@ const fn mma_dtype_arithmetic(dtype: MmaDType) -> &'static str {
         MmaDType::F16 => "fp16",
         MmaDType::Tf32 => "tf32",
         MmaDType::F8E4M3 | MmaDType::F8E5M2 => "fp8",
-        MmaDType::NvFp4 | MmaDType::MxFp4 => "nvfp4",
+        MmaDType::NvFp4 => "nvfp4",
+        MmaDType::MxFp4 => "mxfp4",
     }
 }
 
-fn describe_gemm_plan(plan: &Stage4GemmPlan) -> PlanDescription {
+fn describe_gemm_plan(plan: &Stage4GemmPlan) -> Option<PlanDescription> {
     match plan.req.kind {
-        GemmKernelKind::SplitKGemvMerge | GemmKernelKind::LinearCeMerge => PlanDescription {
+        GemmKernelKind::SplitKGemvMerge | GemmKernelKind::LinearCeMerge => Some(PlanDescription {
             family: "reduce",
             arithmetic: None,
-        },
+        }),
         GemmKernelKind::SplitKGemv => {
-            // Match `emit_splitk_gemv_ptx_hooked`: `tile_m > 1` executes tensor cores at
-            // `req.dtype`, while `tile_m == 1` executes FP32 vector FMA after unpacking operands.
-            let tensor_gemv = crate::device_facts(plan.target_sm, plan.max_smem_bytes, plan.sm_count)
-                .ok()
-                .and_then(|facts| {
-                    let req = if plan.hooks.b.is_some() && plan.req.requested_tile_m == 0 {
-                        rime_ptx::codegen::gemm::GemmPlanRequest {
-                            requested_tile_m: 1,
-                            ..plan.req
-                        }
-                    } else {
-                        plan.req
-                    };
-                    derive_gemm_plan(req, facts).ok()
-                })
-                .is_some_and(|p| p.tile_m > 1);
-            let arithmetic = if tensor_gemv {
+            // Reuse the hooked planner (`plan_kernel`) so invalid/unadmitted plans propagate `None`
+            // and `tile_m > 1` matches `emit_splitk_gemv_ptx_hooked`'s exact tensor-vs-vector split.
+            let launch = plan.plan_kernel().ok()?.launch_plan?;
+            let arithmetic = if launch.tile_m > 1 {
                 mma_dtype_arithmetic(plan.req.dtype)
             } else {
                 "f32"
             };
-            PlanDescription {
+            Some(PlanDescription {
                 family: "gemm",
                 arithmetic: Some(arithmetic),
-            }
+            })
         }
         GemmKernelKind::Dense
         | GemmKernelKind::GroupedGmm
         | GemmKernelKind::GroupedTgmm
-        | GemmKernelKind::LinearCe => PlanDescription {
+        | GemmKernelKind::LinearCe => Some(PlanDescription {
             family: "gemm",
             // `WeightOnlyMxFp8` and `WeightOnlyNvFp4` carry their decompressed MMA issue type
             // (`Bf16`/`F16`) in `plan.req.dtype`, so `mma_dtype_arithmetic` reports the effective
             // tensor-core issue precision directly.
             arithmetic: Some(mma_dtype_arithmetic(plan.req.dtype)),
-        },
+        }),
     }
 }
 
@@ -149,7 +137,7 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
     let (inner, _) = plan_config(backend_config).ok()?;
     if inner.starts_with(MAGIC_STAGE4_GEMM_PLAN) {
         let plan = Stage4GemmPlan::decode(inner).ok()?;
-        Some(describe_gemm_plan(&plan))
+        describe_gemm_plan(&plan)
     } else if inner.starts_with(MAGIC_STAGE4_GEMM_EXT_PLAN) {
         let plan = Stage4GemmExtPlan::decode(inner).ok()?;
         let dtype = match plan.kind {
@@ -175,16 +163,30 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
             }),
             Stage4FamilyPlan::Attention { dtype, surface, .. } => Some(PlanDescription {
                 family: "attention",
-                arithmetic: Some(if surface.highest {
+                arithmetic: Some(if surface.uses_tensor_core() {
+                    mma_dtype_arithmetic(dtype)
+                } else {
+                    "f32"
+                }),
+            }),
+            Stage4FamilyPlan::Recurrence {
+                stage,
+                decay,
+                dtype,
+                ..
+            } => {
+                let arithmetic = if rime_ptx::codegen::recurrence::recurrence_stage_uses_direct_pkd_intra_gram(
+                    stage, decay,
+                ) {
                     "f32"
                 } else {
                     mma_dtype_arithmetic(dtype)
-                }),
-            }),
-            Stage4FamilyPlan::Recurrence { dtype, .. } => Some(PlanDescription {
-                family: "recurrence",
-                arithmetic: Some(mma_dtype_arithmetic(dtype)),
-            }),
+                };
+                Some(PlanDescription {
+                    family: "recurrence",
+                    arithmetic: Some(arithmetic),
+                })
+            }
         }
     } else if inner.starts_with(crate::stage4_attention::MAGIC_STAGE4_ATTENTION_PLAN) {
         let plan = Stage4AttentionPlan::decode(inner).ok()?;
@@ -291,66 +293,138 @@ pub fn describe_plan_b64(plan_b64: &str) -> Option<PlanDescription> {
     describe_plan_bytes(&raw)
 }
 
-/// Extracts and decodes the `plan_b64` field from an XLA `custom_call_backend_config.attributes`
-/// MLIR dictionary string (e.g. `"{plan_b64 = \"...\"}"`). Returns `None` when absent, unknown,
-/// or malformed.
+/// Scans one quoted MLIR string literal starting at `bytes[*i] == b'"'`, returning the inner
+/// slice and advancing `*i` past the closing quote.
+fn scan_quoted_mlir_str<'a>(s: &'a str, i: &mut usize) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    if *i >= bytes.len() || bytes[*i] != b'"' {
+        return None;
+    }
+    *i += 1;
+    let start = *i;
+    let mut escaped = false;
+    while *i < bytes.len() {
+        if escaped {
+            escaped = false;
+        } else if bytes[*i] == b'\\' {
+            escaped = true;
+        } else if bytes[*i] == b'"' {
+            let inner = &s[start..*i];
+            *i += 1;
+            return Some(inner);
+        }
+        *i += 1;
+    }
+    None
+}
+
+/// Advances `*i` across one balanced non-empty MLIR attribute value up to the next top-level `,` or
+/// end of dictionary body, enforcing balanced `{}`, `[]`, `()`, `<>` and closed quoted strings.
+fn skip_balanced_mlir_value(s: &str, i: &mut usize) -> Option<()> {
+    let bytes = s.as_bytes();
+    let start = *i;
+    let mut stack: Vec<u8> = Vec::new();
+    while *i < bytes.len() {
+        match bytes[*i] {
+            b'"' => {
+                scan_quoted_mlir_str(s, i)?;
+                continue;
+            }
+            b'{' => stack.push(b'}'),
+            b'[' => stack.push(b']'),
+            b'(' => stack.push(b')'),
+            b'<' => stack.push(b'>'),
+            b'}' | b']' | b')' | b'>' => {
+                if stack.pop() != Some(bytes[*i]) {
+                    return None;
+                }
+            }
+            b',' if stack.is_empty() => break,
+            _ => {}
+        }
+        *i += 1;
+    }
+    if !stack.is_empty() || s[start..*i].trim().is_empty() {
+        return None;
+    }
+    Some(())
+}
+
+/// Extracts and decodes the top-level `plan_b64` field from an XLA
+/// `custom_call_backend_config.attributes` MLIR dictionary string (e.g. `"{plan_b64 = \"...\"}"`).
+/// Validates the entire top-level dictionary (balanced delimiters, no duplicate keys, no malformed
+/// entries) and ignores nested dictionaries, returning `None` when absent, unknown, or malformed.
 pub fn describe_custom_call_attributes(attrs: &str) -> Option<PlanDescription> {
     let inner = attrs.trim().strip_prefix('{')?.strip_suffix('}')?;
     let bytes = inner.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
-            i += 1;
+    let mut seen_keys = std::collections::BTreeSet::new();
+    let mut plan_b64_val: Option<&str> = None;
+
+    let skip_ws = |idx: &mut usize| {
+        while *idx < bytes.len() && bytes[*idx].is_ascii_whitespace() {
+            *idx += 1;
         }
-        if i >= bytes.len() {
-            break;
+    };
+
+    skip_ws(&mut i);
+    if i >= bytes.len() {
+        return None;
+    }
+    loop {
+        let key = if bytes[i] == b'"' {
+            scan_quoted_mlir_str(inner, &mut i)?
+        } else {
+            let key_start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'_'
+                    || bytes[i] == b'.'
+                    || bytes[i] == b'$'
+                    || bytes[i] == b'-')
+            {
+                i += 1;
+            }
+            if i == key_start {
+                return None;
+            }
+            &inner[key_start..i]
+        };
+        if !seen_keys.insert(key) {
+            return None;
         }
-        let key_start = i;
-        while i < bytes.len()
-            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
-        {
-            i += 1;
-        }
-        let key = &inner[key_start..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
+        skip_ws(&mut i);
         if i >= bytes.len() || bytes[i] != b'=' {
             return None;
         }
         i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            return None;
         }
-        if i < bytes.len() && bytes[i] == b'"' {
-            i += 1;
-            let val_start = i;
-            let mut escaped = false;
-            while i < bytes.len() {
-                if escaped {
-                    escaped = false;
-                } else if bytes[i] == b'\\' {
-                    escaped = true;
-                } else if bytes[i] == b'"' {
-                    break;
-                }
-                i += 1;
-            }
-            if i >= bytes.len() {
+        if key == "plan_b64" {
+            if bytes[i] != b'"' {
                 return None;
             }
-            let val = &inner[val_start..i];
-            i += 1;
-            if key == "plan_b64" {
-                return describe_plan_b64(val);
-            }
+            let val = scan_quoted_mlir_str(inner, &mut i)?;
+            plan_b64_val = Some(val);
         } else {
-            while i < bytes.len() && bytes[i] != b',' {
-                i += 1;
-            }
+            skip_balanced_mlir_value(inner, &mut i)?;
+        }
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] != b',' {
+            return None;
+        }
+        i += 1;
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            return None;
         }
     }
-    None
+    describe_plan_b64(plan_b64_val?)
 }
 
 /// Compiles as [`compile_kernel`] does, for whoever launches the kernel by its own ABI.
@@ -769,21 +843,29 @@ mod tests {
             })
         );
 
-        // 4. Attention (BF16 tensor core) and chunked recurrence (BF16 tensor core) report primary issue arithmetic.
+        // 4. Attention (BF16 tensor core, `highest` BF16 stays BF16, output-form default delta -> f32).
         let attn_fwd = plan_for(RegionPlanRequest {
-            composite_name: crate::schema::COMPOSITE_ATTENTION_FWD.into(),
+            composite_name: crate::schema::COMPOSITE_ATTENTION.into(),
             composite_version: 1,
             target: b300,
             operands: vec![
-                TensorDesc { dtype: Dtype::Bf16, dims: vec![1, 4, 128, 64], minor_to_major: vec![3, 2, 1, 0] },
-                TensorDesc { dtype: Dtype::Bf16, dims: vec![1, 4, 128, 64], minor_to_major: vec![3, 2, 1, 0] },
-                TensorDesc { dtype: Dtype::Bf16, dims: vec![1, 4, 128, 64], minor_to_major: vec![3, 2, 1, 0] },
+                TensorDesc { dtype: Dtype::Bf16, dims: vec![4, 256, 64], minor_to_major: vec![2, 1, 0] },
+                TensorDesc { dtype: Dtype::Bf16, dims: vec![4, 256, 64], minor_to_major: vec![2, 1, 0] },
+                TensorDesc { dtype: Dtype::Bf16, dims: vec![4, 256, 64], minor_to_major: vec![2, 1, 0] },
             ],
             results: vec![
-                TensorDesc { dtype: Dtype::Bf16, dims: vec![1, 4, 128, 64], minor_to_major: vec![3, 2, 1, 0] },
-                TensorDesc { dtype: Dtype::F32, dims: vec![1, 4, 128], minor_to_major: vec![2, 1, 0] },
+                TensorDesc { dtype: Dtype::Bf16, dims: vec![4, 256, 64], minor_to_major: vec![2, 1, 0] },
+                TensorDesc { dtype: Dtype::F32, dims: vec![4, 256], minor_to_major: vec![1, 0] },
+                TensorDesc { dtype: Dtype::F32, dims: vec![4, 256], minor_to_major: vec![1, 0] },
             ],
-            attrs: vec![("mask".into(), AttrValue::Str("causal".into()))],
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("forward".into())),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("block_q".into(), AttrValue::I64(128)),
+                ("block_kv".into(), AttrValue::I64(64)),
+                ("head_dim".into(), AttrValue::I64(64)),
+                ("scale".into(), AttrValue::F64(0.125)),
+            ],
             has_inplace_accumulator: false,
         });
         assert_eq!(
@@ -793,6 +875,77 @@ mod tests {
                 arithmetic: Some("bf16"),
             })
         );
+        // Mutating decoded attention plan: `highest` keeps bf16 tensor arithmetic, while default
+        // output-form delta (`delta=true, delta_products=false, accurate=false`) reports `f32`.
+        let mut attn_plan = Stage4FamilyPlan::decode(&attn_fwd).unwrap();
+        if let Stage4FamilyPlan::Attention { ref mut surface, .. } = attn_plan {
+            surface.highest = true;
+        }
+        assert_eq!(
+            describe_plan_bytes(&attn_plan.encode()),
+            Some(PlanDescription {
+                family: "attention",
+                arithmetic: Some("bf16"),
+            })
+        );
+        if let Stage4FamilyPlan::Attention { ref mut surface, .. } = attn_plan {
+            surface.highest = false;
+            surface.delta = true;
+            surface.delta_products = false;
+            surface.accurate = false;
+        }
+        assert_eq!(
+            describe_plan_bytes(&attn_plan.encode()),
+            Some(PlanDescription {
+                family: "attention",
+                arithmetic: Some("f32"),
+            })
+        );
+
+        // 4a. Recurrence `IntraChunkSolve`: `PerKeyDim` uses direct FP32 Gram (`"f32"`), while
+        // `Scalar` uses tensor cores (`"bf16"`).
+        let rec_pkd = Stage4FamilyPlan::Recurrence {
+            target_sm: TargetSm::Sm103a,
+            stage: rime_ptx::codegen::recurrence::RecurrenceStage::IntraChunkSolve,
+            decay: rime_ptx::codegen::recurrence::DecayKind::PerKeyDim,
+            delta_rule: true,
+            dtype: MmaDType::Bf16,
+            chunk_size: 64,
+            key_dim: 64,
+            value_block: 64,
+            stages: 2,
+            uses_pdl: false,
+            swizzle: rime_ptx::codegen::ir::SwizzleMode::B128,
+        };
+        assert_eq!(
+            describe_plan_bytes(&rec_pkd.encode()),
+            Some(PlanDescription {
+                family: "recurrence",
+                arithmetic: Some("f32"),
+            })
+        );
+        let rec_scalar = Stage4FamilyPlan::Recurrence {
+            decay: rime_ptx::codegen::recurrence::DecayKind::Scalar,
+            ..rec_pkd
+        };
+        assert_eq!(
+            describe_plan_bytes(&rec_scalar.encode()),
+            Some(PlanDescription {
+                family: "recurrence",
+                arithmetic: Some("bf16"),
+            })
+        );
+
+        // 4b. Unadmitted SplitKGemv (`requested_tile_k=3`) returns `None` instead of guessing `f32`.
+        let bad_gemv = Stage4GemmPlan {
+            req: rime_ptx::codegen::gemm::GemmPlanRequest {
+                kind: GemmKernelKind::SplitKGemv,
+                requested_tile_k: 3,
+                ..Stage4GemmPlan::decode(&bf16_gemm).unwrap().req
+            },
+            ..Stage4GemmPlan::decode(&bf16_gemm).unwrap()
+        };
+        assert_eq!(describe_plan_bytes(&bad_gemv.encode().unwrap()), None);
 
         // 5. Stage 4 Rows -> family "rows", arithmetic None.
         let swiglu = plan_for(RegionPlanRequest {
@@ -815,11 +968,27 @@ mod tests {
             })
         );
 
-        // 5. Unknown / malformed / missing attributes -> None (never panics or errors).
+        // 6. Unknown / malformed / nested / duplicate dictionary attributes -> None.
         assert_eq!(describe_plan_bytes(b"NOPE1234"), None);
         assert_eq!(describe_plan_b64("not-valid-base64!!!"), None);
         assert_eq!(describe_plan_b64(&b64_encode(b"RXG4short")), None);
         assert_eq!(describe_custom_call_attributes("{other = \"foo\"}"), None);
         assert_eq!(describe_custom_call_attributes("malformed"), None);
+        assert_eq!(
+            describe_custom_call_attributes(&format!("{{x = {{a = 0, plan_b64 = \"{b64}\"}}}}")),
+            None
+        );
+        assert_eq!(
+            describe_custom_call_attributes(&format!("{{plan_b64 = \"{b64}\", broken}}")),
+            None
+        );
+        assert_eq!(
+            describe_custom_call_attributes(&format!("{{plan_b64 = \"{b64}\", plan_b64 = \"{b64}\"}}")),
+            None
+        );
+        assert_eq!(
+            describe_custom_call_attributes(&format!("{{x = {{a = 1, b = [2, 3]}}, plan_b64 = \"{b64}\"}}")),
+            expected
+        );
     }
 }

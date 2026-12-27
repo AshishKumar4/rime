@@ -218,6 +218,8 @@ def test_ndarray_subclasses_delegate_to_ask_with_plain_fallback():
         pass
 
     def ask_masked(value, at, entry):
+        if isinstance(value, type):
+            return named(value, at, entry)
         asked_types.append(type(value))
         if isinstance(value, np.ma.MaskedArray):
             return rime.StatedNode(

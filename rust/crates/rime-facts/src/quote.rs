@@ -35,6 +35,7 @@ pub fn has_pinned_facts(sku: &str) -> bool {
 struct SkuEntry {
     prefix: String,
     sku: String,
+    generation: String,
     canonical_device_kind: String,
     aliases: Vec<String>,
 }
@@ -47,6 +48,7 @@ fn sku_entries() -> &'static [SkuEntry] {
             .map(|((sku, _isa), spec)| SkuEntry {
                 prefix: spec.device_kind.clone(),
                 sku,
+                generation: spec.generation,
                 canonical_device_kind: spec.device_kind,
                 aliases: spec.aliases,
             })
@@ -54,12 +56,14 @@ fn sku_entries() -> &'static [SkuEntry] {
         out.push(SkuEntry {
             prefix: "NVIDIA GB200".into(),
             sku: "b200".into(),
+            generation: "sm100".into(),
             canonical_device_kind: "NVIDIA B200".into(),
             aliases: Vec::new(),
         });
         out.push(SkuEntry {
             prefix: "NVIDIA GB300".into(),
             sku: "b300".into(),
+            generation: "sm103".into(),
             canonical_device_kind: "NVIDIA B300".into(),
             aliases: Vec::new(),
         });
@@ -91,6 +95,12 @@ fn match_sku_entry(identifier: &str) -> Option<&'static SkuEntry> {
 /// preserving alias-specific host links and display identity.
 pub(crate) fn canonical_device_kind(identifier: &str) -> Option<&'static str> {
     match_sku_entry(identifier).map(|e| e.canonical_device_kind.as_str())
+}
+
+/// Generation key (`"sm80"`, `"sm100"`, ...) of the SKU resolved for `identifier` without cloning
+/// the full SKU catalog.
+pub(crate) fn sku_generation(identifier: &str) -> Option<&'static str> {
+    match_sku_entry(identifier).map(|e| e.generation.as_str())
 }
 
 /// Canonical catalog SKU id (`"b200"`, `"b300"`, `"h100"`, `"gh200"`, ...) for a device `identifier`

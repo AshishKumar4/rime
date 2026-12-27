@@ -697,7 +697,7 @@ impl Stage4GemmPlan {
         Ok((spec, facts))
     }
 
-    fn plan_kernel(&self) -> Result<PlannedGemmKernel, EmitError<String>> {
+    pub(crate) fn plan_kernel(&self) -> Result<PlannedGemmKernel, EmitError<String>> {
         let (spec, facts) = self.to_spec_and_facts()?;
         let res = match spec {
             Stage4GemmKernelSpec::Dense(s, hooks) => plan_stage4_gemm_hooked(s, facts, hooks),

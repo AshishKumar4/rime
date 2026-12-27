@@ -965,18 +965,7 @@ impl TargetSpec {
     /// The bytes a second that each way of the link between two devices of its kind carries, as [`PEER_LINKS`] has
     /// the longest token-boundary prefix of its name (falling back to the canonical SKU device kind for aliases).
     pub fn peer_link_rate(&self) -> Option<f64> {
-        let lookup = |kind: &str| {
-            PEER_LINKS
-                .iter()
-                .filter(|(prefix, ..)| device_prefix_matches(kind, prefix))
-                .max_by_key(|(prefix, ..)| prefix.len())
-                .map(|(_, rate, _)| *rate)
-        };
-        lookup(&self.device_kind).or_else(|| {
-            crate::quote::canonical_device_kind(&self.device_kind)
-                .filter(|&canonical| canonical != self.device_kind)
-                .and_then(lookup)
-        })
+        peer_link_rate_for_device(&self.device_kind)
     }
 
     pub fn part(&self) -> Option<Measured> {
@@ -2569,17 +2558,31 @@ pub fn target_with_deps_by_generation(generation: &str) -> Result<CatalogTarget,
 /// `"NVIDIA RTX A6000"`, `"NVIDIA GeForce RTX 4080"`, or `"NVIDIA RTX PRO 6000 Blackwell"`) using
 /// token-boundary prefix matching so `"NVIDIA A100"` never collides with `"NVIDIA A10"` and
 /// `"NVIDIA L40S"` never collides with `"NVIDIA L4"`.
+/// Token-boundary lookup of bidirectional-per-direction peer link bandwidth (`PEER_LINKS`) for a
+/// reported GPU driver name or display kind, falling back to the canonical SKU device kind for
+/// aliases (e.g. `"NVIDIA GB200"` / `"NVIDIA GB300"`).
+pub fn peer_link_rate_for_device(device_kind: &str) -> Option<f64> {
+    let lookup = |kind: &str| {
+        PEER_LINKS
+            .iter()
+            .filter(|(prefix, ..)| device_prefix_matches(kind, prefix))
+            .max_by_key(|(prefix, ..)| prefix.len())
+            .map(|(_, rate, _)| *rate)
+    };
+    lookup(device_kind).or_else(|| {
+        crate::quote::canonical_device_kind(device_kind)
+            .filter(|&canonical| canonical != device_kind)
+            .and_then(lookup)
+    })
+}
+
 pub fn resolve_generation(identifier: &str) -> Option<String> {
     let gens = generations();
     if let Some((gen_key, _)) = gens.iter().find(|(gen_key, _)| gen_key == identifier) {
         return Some(gen_key.clone());
     }
-    if let Some(sku) = crate::quote::sku_of_device(identifier, None, false)
-        && let Some((_, spec)) = catalog_skus()
-            .into_iter()
-            .find(|((k, _), _)| k == &sku)
-    {
-        return Some(spec.generation);
+    if let Some(gen_key) = crate::quote::sku_generation(identifier) {
+        return Some(gen_key.to_string());
     }
     if let Some((gen_key, _)) = gens.iter().find(|(_, t)| {
         t.spec
