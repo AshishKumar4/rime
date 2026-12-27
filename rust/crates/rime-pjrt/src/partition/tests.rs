@@ -53,7 +53,7 @@ fn some_sharding(maker: &mut Maker, dims: &[u64], even: bool) -> Sharding {
         let fits = !meets && (size.is_multiple_of(count) || !even) && maker.random.below(3) > 0;
         let axes = if fits { axes.to_vec() } else { Vec::new() };
         free.extend(&axes);
-        found.push(Dim { axes, open: maker.random.below(3) == 0 });
+        found.push(Dim { axes, open: maker.random.below(3) == 0, priority: 0 });
     }
     let devices = if maker.random.below(3) == 0 { turned() } else { ORDER.to_vec() };
     Sharding { devices, ..over(found) }
@@ -225,7 +225,7 @@ fn dot(batch: &[(usize, usize)], contract: &[(usize, usize)]) -> Op {
 }
 
 fn along(axes: &[Axis]) -> Dim {
-    Dim { axes: axes.to_vec(), open: false }
+    Dim { axes: axes.to_vec(), ..Dim::default() }
 }
 
 const DATA: Axis = Axis { stride: 2, size: 4 };
@@ -280,6 +280,90 @@ fn meshes_may_have_the_devices_in_another_order() {
     let mut swapped = ORDER.to_vec();
     swapped.swap(0, 7);
     assert!(matches!(compiled(swapped, Axis { stride: 4, size: 2 })[..], [Kind::Permute(_)]));
+}
+
+/// The same six devices, arranged as rows of three on the way in
+/// and rows of two on the way out. Check the actual part delivered to
+/// each rank, including when none of the physical ranks are in order.
+#[test]
+fn crossing_mesh_boundaries_preserve_the_callers_tiles() {
+    let tiles = |devices, stride| Sharding {
+        devices,
+        dims: vec![along(&[Axis { stride, size: 6 / stride }]), along(&[Axis { stride: 1, size: stride }])],
+        ..Sharding::default()
+    };
+    let words = |rows: u32, columns: u32, tile: u32, scale: u32| {
+        let x = tile / columns * (6 / rows);
+        let y = tile % columns * (6 / columns);
+        (0..6 / rows).flat_map(move |r| (0..6 / columns).map(move |c| scale * ((r + x) * 6 + c + y)))
+            .flat_map(u32::to_le_bytes).collect::<Vec<_>>()
+    };
+    let mut maker = Maker::new(1);
+    let x = maker.param(Element::U32, &[6, 6]);
+    let y = maker.op(0, Op::Binary(Binary::Add), &[x, x], (Element::U32, &[6, 6]));
+    let mut program = maker.returns(&[y]);
+    program.partitions = 6;
+    program.functions[0].params[0].sharding = Some(tiles(Vec::new(), 3));
+    let input = (0..6).map(|i| vec![words(2, 3, i, 1)]).collect();
+    for order in [vec![0, 1, 2, 3, 4, 5], vec![3, 0, 5, 1, 4, 2]] {
+        program.functions[0].results[0] = Some(tiles(order.clone(), 2));
+        let mut expected = vec![vec![]; 6];
+        for (tile, rank) in order.into_iter().enumerate() {
+            expected[rank as usize] = vec![words(3, 2, tile as u32, 2)];
+        }
+        for device in [None, Some(B200)] {
+            let target = Target { devices: (0..6).collect(), device, ..Target::default() };
+            let plan = compile(program.clone(), &Options { partitions: 6, ..Options::default() }, &target).unwrap();
+            assert_eq!(run(&plan, &input), expected);
+        }
+    }
+}
+
+/// Only one of two orthogonal axes fits the two rows. The first
+/// priority places the result, the other input is exchanged.
+#[test]
+fn propagation_respects_each_dimensions_priority() {
+    let mut maker = Maker::new(1);
+    let dims = [2, 4096];
+    let [a, b] = [(); 2].map(|_| maker.param(Element::S32, &dims));
+    let c = maker.op(0, Op::Binary(Binary::Add), &[a, b], (Element::S32, &dims));
+    let mut program = maker.returns(&[c]);
+    program.partitions = 4;
+    let options = Options { partitions: 4, ..anywhere() };
+    for first in [1, 2] {
+        for (param, stride) in program.functions[0].params.iter_mut().zip([1, 2]) {
+            let axis = Axis { stride, size: 2 };
+            let rows = Dim { priority: u64::from(stride != first), ..along(&[axis]) };
+            param.sharding = Some(Sharding { dims: vec![rows, Dim::default()], ..Sharding::default() });
+        }
+        let compiled = check(&program, &options, &mut maker, "prioritized row split");
+        let result = compiled.splits.1[0].as_ref().unwrap();
+        for (rank, tile) in result.places.iter().enumerate() {
+            assert_eq!(tile[0], (rank as u64 / first) % 2);
+        }
+    }
+}
+
+/// Entry points can already describe an SPMD program. Their local
+/// inputs are different, and each group determines its own gather order.
+#[test]
+fn native_rank_operations_use_their_local_inputs() {
+    let mut maker = Maker::new(1);
+    let x = maker.param(Element::U32, &[1]);
+    let id = maker.op(0, Op::PartitionId, &[], (Element::U32, &[]));
+    let device = maker.op(0, Op::Reshape, &[id], (Element::U32, &[1]));
+    let mine = maker.op(0, Op::Binary(Binary::Add), &[x, device], (Element::U32, &[1]));
+    let gather = Exchange { kind: Kind::AllGather { dim: 0 }, groups: vec![vec![3, 0], vec![1, 2]] };
+    let both = maker.op(0, Op::Exchange(gather), &[mine], (Element::U32, &[2]));
+    let mut program = maker.returns(&[both]);
+    program.partitions = 4;
+    let input = (0..4u32).map(|i| vec![(3 * i).to_le_bytes().to_vec()]).collect();
+    let expected = [[12u32, 0], [4, 8], [4, 8], [12, 0]].map(|row| vec![row.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>()]);
+    for device in [None, Some(B200)] {
+        let target = Target { devices: (0..4).collect(), device, ..Target::default() };
+        let plan = compile(program.clone(), &Options { partitions: 4, ..Options::default() }, &target).unwrap();
+        assert_eq!(run(&plan, &input), expected);
+    }
 }
 
 /// Two nonidentical summands per tile. The result is replicated in a
@@ -922,7 +1006,7 @@ fn what_devices_do_by_themselves_is_split_along_the_other_axes() {
     let square = maker.op(body, Op::Binary(Binary::Multiply), &[inside, inside], (Element::S32, &[2, 16]));
     maker.program.bodies[body].results = vec![square];
     let result = maker.value(Element::S32, &[8, 16]);
-    let own = || over(vec![Dim { axes: vec![DATA], open: true }, Dim { axes: Vec::new(), open: true }]);
+    let own = || over(vec![Dim { axes: vec![DATA], open: true, priority: 0 }, Dim { open: true, ..Dim::default() }]);
     maker.node(0, Op::Manual { body, inputs: vec![own()], outputs: vec![own()], manual: vec![DATA] }, &[twice], vec![result]);
     let mut program = maker.returns(&[result]);
     program.partitions = 8;

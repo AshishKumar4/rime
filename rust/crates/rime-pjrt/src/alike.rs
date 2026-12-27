@@ -30,14 +30,17 @@ fn both(a: Groups, b: &Groups) -> Groups {
 
 /// Adds to `refused` the loops and branches of `main` in which devices meet that may not go the same way. `inputs` says
 /// which part of each argument each device has.
-pub(crate) fn check(program: &Program, main: &Frame, inputs: &[Option<Split>], refused: &mut BTreeSet<String>) {
+pub(crate) fn check(
+    program: &Program, main: &Frame, inputs: &[Option<Split>], local: &BTreeSet<usize>, refused: &mut BTreeSet<String>,
+) {
     let mut wanted = HashSet::new();
     want(main, &mut wanted);
     if wanted.is_empty() {
         return;
     }
     let devices = program.partitions;
-    let args = inputs.iter().map(|split| match split {
+    let args = inputs.iter().enumerate().map(|(i, split)| match split {
+        _ if local.contains(&i) => (0..devices).collect(),
         Some(split) => by(split.places.iter().enumerate().map(|(rank, tile)| (tile, split.shares.get(rank)))),
         None => vec![0; devices as usize],
     });

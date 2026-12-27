@@ -42,7 +42,7 @@ struct Held {
     /// The devices that reach it besides its own.
     peers: Vec<sys::CUdevice>,
     /// The memory of the last graph's collectives, which those after it share while it is held and large enough.
-    collective: Weak<OnePiece>,
+    collective: Weak<Backing>,
 }
 
 fn lock(held: &Mutex<Held>) -> MutexGuard<'_, Held> {
@@ -53,10 +53,14 @@ fn lock(held: &Mutex<Held>) -> MutexGuard<'_, Held> {
 /// What `context`'s device maps memory in pieces of, best, with `context` current.
 fn granularity(context: &Context) -> Result<usize, DriverError> {
     context.bind_to_thread()?;
+    recommended(&on_device(context.cu_device()))
+}
+
+fn recommended(prop: &sys::CUmemAllocationProp) -> Result<usize, DriverError> {
     let mut granularity = 0;
     let recommended = sys::CUmemAllocationGranularity_flags_enum_CU_MEM_ALLOC_GRANULARITY_RECOMMENDED;
     // SAFETY: the context is current, and the driver writes one integer.
-    unsafe { sys::cuMemGetAllocationGranularity(&mut granularity, &on_device(context.cu_device()), recommended) }
+    unsafe { sys::cuMemGetAllocationGranularity(&mut granularity, prop, recommended) }
         .result()?;
     Ok(granularity)
 }
@@ -119,13 +123,16 @@ impl Workspace {
     /// share the rest.
     pub(crate) fn collective(&self, bytes: usize) -> Result<Arc<OnePiece>, RuntimeError> {
         let mut held = lock(&self.held);
-        if let Some(piece) = held.collective.upgrade().filter(|piece| piece.bytes >= bytes) {
-            return Ok(piece);
-        }
-        self.room()?;
-        let piece = Arc::new(OnePiece::new(&self.context, bytes)?);
-        held.collective = Arc::downgrade(&piece);
-        Ok(piece)
+        let physical = match held.collective.upgrade().filter(|b| b.mapped >= bytes) {
+            Some(backing) => backing,
+            None => {
+                self.room()?;
+                let backing = Backing::allocate(&self.context, bytes)?;
+                held.collective = Arc::downgrade(&backing);
+                backing
+            }
+        };
+        Ok(Arc::new(OnePiece::map(physical, bytes)?))
     }
 
     /// Lets go of what the pool keeps of what tensors let go of, which is no tensor's, so that the device has room for
@@ -246,54 +253,90 @@ unsafe impl DeviceAllocation for Lease {
     }
 }
 
-/// Memory of a device's own in one piece, at addresses of its own, as `cuMemCreate` makes it: where a graph's
-/// collectives have their buffers (see the module), until it is dropped.
-pub(crate) struct OnePiece {
+/// The physical allocation shared by graphs run in series. Each graph
+/// maps it at its own address so one graph's NCCL window never applies
+/// to unrelated collective offsets in another graph.
+#[derive(Debug)]
+struct Backing {
     context: Arc<Context>,
-    base: sys::CUdeviceptr,
     handle: sys::CUmemGenericAllocationHandle,
-    /// What is mapped, a multiple of the device's granularity, and what of that is asked for.
+    alignment: usize,
     mapped: usize,
+}
+
+impl Backing {
+    fn allocate(context: &Arc<Context>, bytes: usize) -> Result<Arc<Self>, DriverError> {
+        context.bind_to_thread()?;
+        let device = context.cu_device();
+        let mut prop = on_device(device);
+        // NCCL user-buffer registration requires an exportable physical
+        // allocation and recommended granularity for both size and base.
+        prop.requestedHandleTypes = sys::CUmemAllocationHandleType_enum_CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+        let fabric = sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED;
+        let mut supported = 0;
+        // SAFETY: the context names a live device and the output is one integer.
+        unsafe { sys::cuDeviceGetAttribute(&mut supported, fabric, device) }.result()?;
+        if supported != 0 {
+            prop.requestedHandleTypes |= sys::CUmemAllocationHandleType_enum_CU_MEM_HANDLE_TYPE_FABRIC;
+        }
+        let alignment = recommended(&prop)?;
+        let mapped = bytes.next_multiple_of(alignment);
+        let mut handle = 0;
+        // SAFETY: the driver writes one handle to the new allocation.
+        unsafe { sys::cuMemCreate(&mut handle, mapped, &prop, 0) }.result()?;
+        Ok(Arc::new(Self { context: context.clone(), handle, alignment, mapped }))
+    }
+}
+
+impl Drop for Backing {
+    fn drop(&mut self) {
+        // SAFETY: all mappings and their windows have retired.
+        self.context.record_err(unsafe { sys::cuMemRelease(self.handle) }.result());
+    }
+}
+
+pub(crate) struct OnePiece {
+    backing: Arc<Backing>,
+    base: sys::CUdeviceptr,
     bytes: usize,
 }
 
 impl OnePiece {
+    pub(crate) fn mapped(&self) -> usize { self.backing.mapped }
+
     /// A registered receive can also serve as a direct destination.
     pub(crate) fn reach(&self, devices: &[sys::CUdevice]) -> Result<(), DriverError> {
-        grant(self.base, self.mapped, devices)
+        grant(self.base, self.mapped(), devices)
     }
 
-    /// `bytes` of `context`'s device's memory in one piece, which its device reaches.
-    pub(crate) fn new(context: &Arc<Context>, bytes: usize) -> Result<Self, RuntimeError> {
-        let mapped = bytes.next_multiple_of(granularity(context)?);
+    pub(crate) fn new(context: &Arc<Context>, bytes: usize) -> Result<Self, DriverError> {
+        Self::map(Backing::allocate(context, bytes)?, bytes)
+    }
+
+    fn map(backing: Arc<Backing>, bytes: usize) -> Result<Self, DriverError> {
+        let Backing { context, handle, mapped, alignment } = &*backing;
         let mut base = 0;
-        // SAFETY: the context is current, and the driver writes one address.
-        unsafe { sys::cuMemAddressReserve(&mut base, mapped, 0, 0, 0) }.result()?;
-        let mut handle = 0;
-        // SAFETY: as above; the driver writes one handle.
-        let made = unsafe { sys::cuMemCreate(&mut handle, mapped, &on_device(context.cu_device()), 0) }.result();
-        if let Err(why) = made {
-            // SAFETY: the range was just reserved, and nothing maps it.
-            context.record_err(unsafe { sys::cuMemAddressFree(base, mapped) }.result());
-            return Err(why.into());
+        // SAFETY: the context is current and the driver writes one address.
+        unsafe { sys::cuMemAddressReserve(&mut base, *mapped, *alignment, 0, 0) }.result()?;
+        // SAFETY: the range was just reserved for this physical allocation.
+        if let Err(why) = unsafe { sys::cuMemMap(base, *mapped, 0, *handle, 0) }.result() {
+            // SAFETY: the address is reserved and nothing is mapped there.
+            context.record_err(unsafe { sys::cuMemAddressFree(base, *mapped) }.result());
+            return Err(why);
         }
-        let piece = Self { context: context.clone(), base, handle, mapped, bytes };
-        // SAFETY: the addresses are the piece's, and the memory was just made, as many bytes.
-        unsafe { sys::cuMemMap(base, mapped, 0, handle, 0) }.result()?;
-        grant(base, mapped, &[context.cu_device()])?;
+        let piece = Self { backing, base, bytes };
+        piece.reach(&[piece.backing.context.cu_device()])?;
         Ok(piece)
     }
 }
 
 impl Drop for OnePiece {
     fn drop(&mut self) {
-        // Unmapping what was not mapped, where making the piece failed there, fails, which is only recorded.
+        let context = &self.backing.context;
         // SAFETY: nothing uses the piece once it is dropped: a graph that holds it holds it while it runs.
-        self.context.record_err(unsafe { sys::cuMemUnmap(self.base, self.mapped) }.result());
-        // SAFETY: nothing maps it now.
-        self.context.record_err(unsafe { sys::cuMemRelease(self.handle) }.result());
+        context.record_err(unsafe { sys::cuMemUnmap(self.base, self.mapped()) }.result());
         // SAFETY: the range was reserved by this, and nothing is mapped there.
-        self.context.record_err(unsafe { sys::cuMemAddressFree(self.base, self.mapped) }.result());
+        context.record_err(unsafe { sys::cuMemAddressFree(self.base, self.mapped()) }.result());
     }
 }
 
@@ -306,6 +349,6 @@ unsafe impl DeviceAllocation for OnePiece {
         self.bytes
     }
     fn context(&self) -> Arc<Context> {
-        self.context.clone()
+        self.backing.context.clone()
     }
 }

@@ -2,11 +2,12 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
-use cuda_core::{Context, DriverError, ForeignOwner, sys};
+use cuda_core::{Context, DeviceAllocation, DriverError, ForeignOwner, sys};
 use rime_graph::{Group, Kind};
 
 use crate::nccl::{self, Handle, Nccl, Part, Peers};
 use crate::retire::{Retired, Retirement};
+use crate::workspace::OnePiece;
 use crate::{CommunicatorId, RuntimeError};
 
 /// Ranks that can exchange tensors, and this process's place among them.
@@ -15,6 +16,32 @@ use crate::{CommunicatorId, RuntimeError};
 /// Clones are one communicator. It is destroyed when the last is gone, and every graph that uses it.
 #[derive(Clone)]
 pub struct Communicator(Arc<Joined>);
+
+/// Kept by the graph after its captures and by all outstanding
+/// submissions. Deregistration is local, registration is collective.
+pub(crate) struct Window {
+    among: Communicator,
+    _memory: Arc<OnePiece>,
+    handle: std::ptr::NonNull<c_void>,
+}
+
+// SAFETY: the opaque handle is only passed to NCCL in Drop, under
+// exclusive ownership and with the communicator locked.
+unsafe impl Send for Window {}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        let transport = self.among.0.transport.as_ref().expect("a registered communicator");
+        // A failed communicator is only aborted. Otherwise with records
+        // the first NCCL failure for status and subsequent submissions.
+        let _ = transport.with(|comm| {
+            transport.context.bind_to_thread()?;
+            // SAFETY: the graph and every submission have retired. The
+            // mapping stays live until this window has been released.
+            unsafe { transport.nccl.deregister(comm, self.handle.as_ptr()) }
+        });
+    }
+}
 
 struct Joined {
     group: Group,
@@ -191,6 +218,24 @@ impl Communicator {
     /// whether it is usable before any rank enters capture.
     pub(crate) fn capture_status(&self) -> Result<(), RuntimeError> {
         self.transport()?.status()
+    }
+
+    /// Called once by the capture thread, after all ranks agree on the
+    /// sequence of offsets in this graph. Leave transport and algorithm
+    /// selection to NCCL, including where it supplies no window.
+    pub(crate) fn register(&self, memory: &Arc<OnePiece>) -> Result<Option<Window>, RuntimeError> {
+        let transport = self.transport()?;
+        let mut result = None;
+        transport.with(|comm| {
+            // SAFETY: OnePiece maps one exportable allocation for this
+            // graph. The caller checked all participating offsets.
+            let raw = unsafe { transport.nccl.register(comm, memory.device_ptr(), memory.mapped()) }?;
+            result = std::ptr::NonNull::new(raw).map(|handle| Window {
+                among: self.clone(), _memory: memory.clone(), handle,
+            });
+            Ok(())
+        })?;
+        Ok(result)
     }
 
     /// Ends the collectives that wait for a rank which will not come, whose results are then anything. It is of no

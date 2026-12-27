@@ -17,6 +17,7 @@ fn assert_sound(driver: &mut Driver) {
         "overlapping-collectives",
         "mismatched-collective",
         "communicator-destroyed-early",
+        "window-leaked",
         "stuck",
         "out-of-bounds",
         "wrong-post",
@@ -60,6 +61,45 @@ fn ranks_reduce_other_arguments_each_time() {
             assert_eq!(rank.read(&sum), [2 * turn, 10]);
         }
     });
+    assert_sound(&mut driver);
+}
+
+/// Two live graphs share physical workspace. Each registers one
+/// symmetric allocation per rank across all its captures. A third
+/// graph uses unequal offsets, and must leave them unregistered.
+#[test]
+fn symmetric_windows_follow_collective_offsets_across_graphs() {
+    let mut driver = Driver::take();
+    on_ranks(2, |mut rank| {
+        rank.gpu.share_workspace().unwrap();
+        let world = rank.world();
+        let mut graphs = Vec::new();
+        for offset in [0, 1, rank.number] {
+            let mut step = Step::new();
+            let given = step.argument(BufferDType::U32, &[2]).unwrap();
+            let got = step.argument(BufferDType::U32, &[2]).unwrap();
+            let buffer = step.workspace(BufferDType::U32, &[rime_graph::ALIGN / 4 + 2]).unwrap();
+            let slice = step.within(buffer, offset as u64 * rime_graph::ALIGN, BufferDType::U32, &[2]).unwrap();
+            step.zero(buffer).unwrap();
+            step.copy(given, slice).unwrap();
+            step.collective(&world, SUM, &[(slice, slice)]).unwrap();
+            step.collective(&world, MAX, &[(slice, slice)]).unwrap();
+            step.copy(slice, got).unwrap();
+            graphs.push(rank.compile(step).unwrap());
+        }
+        for turn in 1..=6 {
+            let given = rank.words(&[turn, rank.number as u32]);
+            let got = rank.words(&[0, 0]);
+            let graph = &mut graphs[turn as usize % 3];
+            rank.stream.replay_with(graph, &[&given, &got], None).unwrap();
+            assert_eq!(rank.read(&got), [2 * turn, 1]);
+        }
+        rank.stream.release_finished().unwrap();
+    });
+    let journal = driver.journal();
+    let windows = |prefix: &str| journal.iter().filter(|line| line.starts_with(prefix)).count();
+    assert_eq!(windows("register-window "), 4);
+    assert_eq!(windows("deregister-window "), 4);
     assert_sound(&mut driver);
 }
 

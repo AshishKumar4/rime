@@ -1,12 +1,14 @@
 use std::ptr::null_mut;
 use std::sync::Arc;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 
 use cuda_core::{Context, DriverError, IntoResult, sys};
 use rime_graph::Kind;
 
 use crate::nccl::Part;
+use crate::communicator::Window;
+use crate::workspace::OnePiece;
 use crate::{Communicator, Gpu, RuntimeError, Stream};
 
 /// A collective for NCCL to make a graph of.
@@ -24,16 +26,22 @@ pub(crate) struct Uncaptured {
 /// And NCCL is asked on a thread of its own because it puts off what a thread asks within a group
 /// (`ncclGroupStart`) until the group ends, and the caller's thread may be in one.
 pub(crate) struct Capture {
+    enroll: Sender<Vec<Communicator>>,
+    registered: Receiver<Result<Vec<Window>, RuntimeError>>,
     go: Sender<()>,
     thread: JoinHandle<Option<Result<Vec<Captured>, RuntimeError>>>,
 }
 
 impl Capture {
-    pub(crate) fn ready(gpu: &Gpu, collectives: Vec<Uncaptured>) -> Result<Self, RuntimeError> {
+    pub(crate) fn ready(
+        gpu: &Gpu, collectives: Vec<Uncaptured>, memory: Option<Arc<OnePiece>>,
+    ) -> Result<Self, RuntimeError> {
         // Nothing runs on it. NCCL puts the collectives there while they are captured.
         let stream = gpu.stream()?;
         let context = gpu.context().clone();
         let (go, wait) = channel();
+        let (enroll, groups) = channel::<Vec<Communicator>>();
+        let (report, registered) = channel();
         let (tell, ready) = channel();
         let thread = std::thread::Builder::new().name("rime-capture".into());
         let run = move || {
@@ -41,13 +49,32 @@ impl Capture {
             let is_bound = bound.is_ok();
             // Neither end is gone but where the caller has given up.
             let _ = tell.send(bound);
-            let told = is_bound && wait.recv().is_ok();
+            if !is_bound { return None; }
+            let groups = groups.recv().ok()?;
+            let mut windows = Vec::new();
+            let mut outcome = Ok(());
+            // Visit every group even on failure. Peers of other groups
+            // may already be in their registration calls.
+            for among in groups {
+                let memory = memory.as_ref().expect("an agreed collective allocation");
+                match among.register(memory) {
+                    Ok(window) => windows.extend(window),
+                    Err(error) => outcome = outcome.and(Err(error)),
+                }
+            }
+            report.send(outcome.map(|()| windows)).ok()?;
+            let told = wait.recv().is_ok();
             // SAFETY: `go` takes the caller's promise, and only it has this go on.
             told.then(|| unsafe { capture(&context, &stream, &collectives) })
         };
         let thread = thread.spawn(run).map_err(RuntimeError::Thread)?;
         ready.recv().expect("the thread says whether it is ready")?;
-        Ok(Self { go, thread })
+        Ok(Self { enroll, registered, go, thread })
+    }
+
+    pub(crate) fn register(&self, groups: Vec<Communicator>) -> Result<Vec<Window>, RuntimeError> {
+        self.enroll.send(groups).expect("the thread is ready");
+        self.registered.recv().expect("the thread reports registration")
     }
 
     /// Captures the collectives, in their order.

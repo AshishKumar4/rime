@@ -55,6 +55,9 @@ pub struct Dim {
     pub axes: Vec<Axis>,
     /// Whether it may be split further, over axes after these.
     pub open: bool,
+    /// Earlier priorities propagate before later ones. All constraints
+    /// are reserved throughout, including those of lower priority.
+    pub priority: u64,
 }
 
 /// Which part of a tensor each device has: along each dimension, how many parts there are and which of them it is.
@@ -127,7 +130,9 @@ impl Meshes {
         };
         let mesh = self.mesh(module, *mesh)?;
         let dims = dims.iter().map(|dim| match &module.attrs[*dim] {
-            Attr::Dimension { axes, closed, .. } => Ok(Dim { axes: mesh.axes(module, axes)?, open: !closed }),
+            Attr::Dimension { axes, closed, priority } => Ok(Dim {
+                axes: mesh.axes(module, axes)?, open: !closed, priority: priority.unwrap_or_default(),
+            }),
             _ => unfit("dimension sharding"),
         });
         let sharding = Sharding {
@@ -348,7 +353,7 @@ impl Sharding {
     /// The same by axes of the numbers that `order` gives the devices, where there are such.
     pub(crate) fn in_order(&self, order: &[u32], devices: u32) -> Option<Self> {
         let moved = |axes: &[Axis]| moved(axes, (&self.devices, order), devices);
-        let dims = self.dims.iter().map(|dim| Some(Dim { axes: moved(&dim.axes)?, open: dim.open }));
+        let dims = self.dims.iter().map(|dim| Some(Dim { axes: moved(&dim.axes)?, ..*dim }));
         Some(Self {
             devices: order.to_vec(), dims: dims.collect::<Option<_>>()?,
             replicated: moved(&self.replicated)?, unreduced: moved(&self.unreduced)?,
@@ -371,6 +376,66 @@ impl Sharding {
     }
 }
 
+/// A change of mixed radix when two meshes have crossing boundaries,
+/// for example 2×3 and 3×2 on six devices. Each mesh is broken into
+/// prime-sized digits, then equal radices are put in the same places.
+/// This is a permutation of devices, never a split of one device's data.
+pub(crate) struct Basis {
+    digits: Vec<(Axis, Axis)>,
+}
+
+impl Basis {
+    pub(crate) fn new(devices: u32, axes: impl Iterator<Item = Axis>) -> Result<Self, Error> {
+        let mut boundaries = BTreeSet::from([1, u64::from(devices)]);
+        boundaries.extend(axes.flat_map(|a| [a.stride, a.end()]));
+        let mut places = Vec::new();
+        let mut stride = 1;
+        for end in boundaries {
+            if !end.is_multiple_of(stride) { return unfit("overlapping sub-axes of one mesh"); }
+            let mut size = end / stride;
+            let mut factor = 2;
+            while size > 1 {
+                if factor * factor > size { factor = size; }
+                if size.is_multiple_of(factor) {
+                    places.push(Axis { stride, size: factor });
+                    stride *= factor;
+                    size /= factor;
+                } else {
+                    factor += 1;
+                }
+            }
+        }
+        places.sort_by_key(|axis| axis.size);
+        let mut stride = 1;
+        let mut digits: Vec<_> = places.into_iter().map(|axis| {
+            let new = Axis { stride, size: axis.size };
+            stride = new.end();
+            (axis, new)
+        }).collect();
+        digits.sort_by_key(|(old, _)| std::cmp::Reverse(old.stride));
+        Ok(Self { digits })
+    }
+
+    pub(crate) fn axes(&self, axes: &[Axis]) -> Vec<Axis> {
+        axes.iter().flat_map(|axis| self.digits.iter().filter_map(move |(old, new)| old.is_in(*axis).then_some(*new))).collect()
+    }
+
+    /// Which physical device held each combination of the new digits.
+    pub(crate) fn devices(&self, order: &[u32], count: u32) -> Vec<u32> {
+        (0..u64::from(count)).map(|number| {
+            let before = self.digits.iter().map(|(old, new)| old.stride * new.place(number)).sum();
+            device(order, before)
+        }).collect()
+    }
+
+    pub(crate) fn rewrite(&self, sharding: &mut Sharding, order: &[u32]) {
+        for dim in &mut sharding.dims { dim.axes = self.axes(&dim.axes); }
+        sharding.unreduced = self.axes(&sharding.unreduced);
+        sharding.replicated = self.axes(&sharding.replicated);
+        sharding.devices = order.to_vec();
+    }
+}
+
 /// The devices of a program as places along axes so fine that all its shardings are made of whole ones.
 #[derive(Clone, Debug)]
 pub(crate) struct Grid {
@@ -388,7 +453,7 @@ impl Grid {
         devices: u32,
         shardings: impl IntoIterator<Item = &'s Sharding>,
         more: impl IntoIterator<Item = Axis>,
-    ) -> Result<Self, Error> {
+    ) -> Option<Self> {
         let mut order: &[u32] = &[];
         let mut ends = BTreeSet::from([1, u64::from(devices)]);
         for sharding in shardings {
@@ -398,12 +463,12 @@ impl Grid {
         ends.extend(more.into_iter().flat_map(|axis| [axis.stride, axis.end()]));
         let ends: Vec<u64> = ends.into_iter().collect();
         if ends.windows(2).any(|pair| !pair[1].is_multiple_of(pair[0])) {
-            return Err(Error::unimplemented("shardings over meshes whose axes have no common parts"));
+            return None;
         }
         let mut axes: Vec<Axis> =
             ends.windows(2).map(|pair| Axis { stride: pair[0], size: pair[1] / pair[0] }).collect();
         axes.reverse();
-        Ok(Self { axes, order: order.to_vec(), devices })
+        Some(Self { axes, order: order.to_vec(), devices })
     }
 
     /// Has the axis `nth` as two, the first of which is of `size`.

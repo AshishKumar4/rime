@@ -135,7 +135,7 @@ pub(crate) fn frames(
     declined: &mut BTreeSet<String>,
     refused: &mut BTreeSet<String>,
 ) -> Result<Frame, Error> {
-    let Local { program, inputs, shared, .. } = local;
+    let Local { program, inputs, shared, local_inputs, .. } = local;
     let (main, fixed) = (program.main().body, constants(program));
     let refused = &mut *refused;
     let (device, kernels) = (target.device.as_ref(), &target.kernels);
@@ -152,7 +152,7 @@ pub(crate) fn frames(
         shared,
     };
     let frame = writer.frame(main)?;
-    crate::alike::check(program, &frame, inputs, refused);
+    crate::alike::check(program, &frame, inputs, local_inputs, refused);
     Ok(frame)
 }
 

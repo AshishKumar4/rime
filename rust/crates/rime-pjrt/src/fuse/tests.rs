@@ -3119,7 +3119,7 @@ fn a_whole_slice_gather_ignores_its_indices_even_after_sharding() {
     let mut program = maker.returns(&[y]);
     program.partitions = 2;
     program.functions[0].results[0] = Some(Sharding {
-        dims: vec![Dim { axes: vec![Axis { size: 2, stride: 1 }], open: false }, Dim::default()],
+        dims: vec![Dim { axes: vec![Axis { size: 2, stride: 1 }], ..Dim::default() }, Dim::default()],
         ..Sharding::default()
     });
     let (plan, found, want) = both(&program, &mut maker.random);

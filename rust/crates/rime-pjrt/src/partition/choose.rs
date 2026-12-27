@@ -77,6 +77,8 @@ pub(super) struct Class {
     open: Vec<bool>,
     /// Whether devices may have shares of it.
     may_share: bool,
+    /// Shares inferred at a higher user priority.
+    fixed_shares: BTreeSet<usize>,
     /// Axes that it is not split over.
     barred: BTreeSet<usize>,
     /// How often it is another. As often, at most, it is exchanged.
@@ -114,7 +116,7 @@ struct Flow {
 
 impl Class {
     fn fixed(&self, axis: usize) -> Option<At> {
-        if !self.may_share && self.held.shares.contains_key(&axis) {
+        if self.fixed_shares.contains(&axis) || !self.may_share && self.held.shares.contains_key(&axis) {
             return Some(At::Shares);
         }
         self.held.dims.iter().zip(&self.given)
@@ -155,6 +157,8 @@ pub(super) struct Layout {
     pub(super) results: Vec<usize>,
     /// Where each axis comes among those of one dimension, where nothing says.
     order: Vec<usize>,
+    /// User priorities of explicit dimensions, omitting priority zero.
+    priorities: BTreeMap<(usize, usize), u64>,
 }
 
 /// Why a program is to be looked at again.
@@ -281,6 +285,7 @@ impl Layout {
             given: vec![0; rank],
             open: vec![true; rank],
             may_share,
+            fixed_shares: BTreeSet::new(),
             barred: barred.clone(),
             times,
             ahead: None,
@@ -301,6 +306,9 @@ impl Layout {
     /// Has `class` split as `sharding` says, but for the axes `manual`. An axis that would make parts of different sizes
     /// is left out, with those after it.
     fn give(&mut self, class: usize, sharding: &Sharding, grid: &Grid, manual: &[Axis]) -> Result<(), Error> {
+        for (dim, part) in sharding.dims.iter().enumerate() {
+            if part.priority != 0 { self.priorities.insert((class, dim), part.priority); }
+        }
         let class = &mut self.classes[class];
         if sharding.dims.len() != class.shape.dims.len() {
             return Err(Error::invalid(format!("a tensor of {:?} is to be split otherwise", class.shape.dims)));
@@ -326,7 +334,7 @@ impl Layout {
     }
 
     /// Where the axes that are given can get to, by class.
-    fn reach(&self, grid: &Grid) -> Result<Vec<HashSet<(At, usize)>>, Again> {
+    fn reach(&self, grid: &Grid, priority: u64) -> Result<Vec<HashSet<(At, usize)>>, Again> {
         let mut reach: Vec<HashSet<(At, usize)>> = vec![HashSet::new(); self.classes.len()];
         let mut near: Vec<(Vec<usize>, Vec<usize>)> = vec![Default::default(); self.classes.len()];
         for (nth, site) in self.sites.iter().enumerate() {
@@ -353,6 +361,11 @@ impl Layout {
             }
         }
         while let Some((class, at, axis)) = open.pop() {
+            if let At::Dim(dim) = at
+                && self.priorities.get(&(class, dim)).is_some_and(|&level| level > priority)
+            {
+                continue;
+            }
             if !self.may(class, at, axis, grid) || !reach[class].insert((at, axis)) {
                 continue;
             }
@@ -417,7 +430,6 @@ impl Layout {
         }
     }
 
-    /// Splits everything that is open at the least cost.
     /// Whether something made before a loop is exchanged once for all of its turns, which could be done in each instead.
     pub(super) fn hoists(&self) -> bool {
         self.sites.iter().any(|site| {
@@ -429,8 +441,6 @@ impl Layout {
     }
 
     pub(super) fn settle(&mut self, grid: &Grid, speeds: &Speeds, hoist: bool) -> Result<(), Again> {
-        let reach = self.reach(grid)?;
-        let used: BTreeSet<usize> = reach.iter().flatten().map(|(_, axis)| *axis).collect();
         // What a turn of each loop does besides what it computes of its count alone, which is what hides the exchanges of
         // that: all devices' work, split evenly, the same however it ends up split, so that there is one sum to make least.
         let mut hidden: HashMap<usize, f64> = HashMap::new();
@@ -443,15 +453,26 @@ impl Layout {
             }
         }
         let costs = Costs { hidden, ..whole };
-        loop {
-            let mut better = false;
-            for axis in &used {
-                better |= self.place(*axis, &reach, &costs);
+        // Shardy propagates user priorities incrementally. Later
+        // explicit constraints are reserved by give but cannot seed
+        // a placement until their turn. Keep earlier inferred prefixes.
+        let levels = self.priorities.values().copied().collect::<BTreeSet<_>>();
+        for level in std::iter::once(0).chain(levels) {
+            if level != 0 {
+                for class in &mut self.classes {
+                    for (n, axes) in class.given.iter_mut().zip(&class.held.dims) { *n = axes.len(); }
+                    class.fixed_shares.extend(class.held.shares.keys().copied());
+                }
             }
-            if !better {
-                return Ok(());
+            let reach = self.reach(grid, level)?;
+            let used: BTreeSet<usize> = reach.iter().flatten().map(|(_, axis)| *axis).collect();
+            loop {
+                let mut better = false;
+                for axis in &used { better |= self.place(*axis, &reach, &costs); }
+                if !better { break; }
             }
         }
+        Ok(())
     }
 
     /// The places that `class` has for `axis`, first those where it splits something.
@@ -793,7 +814,19 @@ impl Reader<'_> {
         let division = Division { along: vec![Vec::new(); rule.factors.len()], shares: BTreeMap::new() };
         let bytes = node.operands.iter().chain(&node.results).map(|value| program.values[*value].bytes() as f64).collect();
         layout.site.insert(place, layout.sites.len());
-        layout.sites.push(Site { place, rule, tensors, division, barred: barred.clone(), times, products, bytes });
+        let mut barred = barred.clone();
+        if let Op::Exchange(what) = &node.op {
+            // A collective combines complete local shards. Only axes
+            // constant throughout each group may shard it further.
+            for axis in 0..self.grid.axes.len() {
+                if barred.contains(&axis) { continue; }
+                let places = self.grid.places(&[axis]);
+                if what.groups.iter().any(|group| group.windows(2).any(|pair| places[pair[0] as usize] != places[pair[1] as usize])) {
+                    barred.insert(axis);
+                }
+            }
+        }
+        layout.sites.push(Site { place, rule, tensors, division, barred, times, products, bytes });
     }
 }
 

@@ -4,14 +4,14 @@ use std::ptr::null_mut;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use cuda_core::{Context, DriverError, Event, IntoResult, RawDeviceBuffer, sys};
+use cuda_core::{Context, DeviceAllocation, DriverError, Event, IntoResult, RawDeviceBuffer, sys};
 use rime_graph::placement::Placement;
 use rime_graph::{Access, Memory, Plan, PlanError, Program, Schedule, Violation};
 use rime_ptx::codegen::abi::CertifiedLaunch;
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 
 use crate::capture::{Capture, Captured, Uncaptured};
-use crate::communicator::Network;
+use crate::communicator::{Network, Window};
 use crate::error::INVALID_CONTEXT;
 use crate::kernel::Buffer;
 use crate::nccl::Part;
@@ -440,6 +440,8 @@ pub(crate) struct Run {
     /// what NCCL keeps for them may be theirs.
     #[expect(dead_code, reason = "held, for its drop")]
     captured: Vec<Captured>,
+    // Destroy both the executable and all of NCCL's captures first.
+    _windows: Vec<Window>,
 }
 
 // SAFETY: as for `Executable`: the handles are the driver's, used while building through `&mut Graph`, launched by
@@ -831,6 +833,8 @@ impl Graph {
             sends,
             capture: None,
             captured: Vec::new(),
+            registrations: Vec::new(),
+            windows: Vec::new(),
             control: vec![Control::Device; layout.slots.len()],
             first: Executable::new(context)?,
         };
@@ -843,7 +847,8 @@ impl Graph {
                 collective.among.capture_status()?;
             }
             if !found.is_empty() {
-                prepared.capture = Some(Capture::ready(gpu, found)?);
+                prepared.registrations = Registration::groups(&found, prepared.registered.as_deref());
+                prepared.capture = Some(Capture::ready(gpu, found, prepared.registered.clone())?);
             }
         }
         let graph = Self {
@@ -892,12 +897,12 @@ impl Graph {
         // one rank by itself has by now, and none goes on unless all can.
         let mine = (prepared.as_ref()).map_or(Vec::new(), |(_, schedule)| schedule.to_bytes());
         let schedules = all_well(exchange, &mine);
-        let (mut graph, _) = prepared?;
+        let (mut graph, schedule) = prepared?;
         let schedules: Vec<Schedule> = (schedules?.iter().enumerate())
             .map(|(rank, bytes)| Schedule::from_bytes(bytes).ok_or(RuntimeError::Peer { rank }))
             .collect::<Result<_, _>>()?;
         rime_graph::agree(&schedules)?;
-        graph.find_peers(stream, exchange)?;
+        graph.find_peers(stream, exchange, &schedule, &schedules)?;
         let built = graph.complete();
         let built_too = all_well(exchange, if built.is_ok() { b"built" } else { b"" });
         built?;
@@ -993,6 +998,8 @@ struct Prepared {
     capture: Option<Capture>,
     /// Its collectives, once they are.
     captured: Vec<Captured>,
+    registrations: Vec<Registration>,
+    windows: Vec<Window>,
     /// Whether each slot is the condition of a loop the host turns: see [`controls`].
     control: Vec<Control>,
     /// The graph of its run's first piece, made before any rank waits for another, as one that cannot be made fails by
@@ -1027,6 +1034,7 @@ impl Prepared {
             conditions,
             sends,
             captured,
+            windows,
             control,
             first,
             ..
@@ -1069,7 +1077,7 @@ impl Prepared {
             unsafe { sys::cuGraphInstantiateWithFlags(&mut executable.launchable, executable.graph, 0) }.result()?;
         }
         Ok(State::Built {
-            executable: Arc::new(Run { executables, pieces, captured, bridge, cancel }),
+            executable: Arc::new(Run { executables, pieces, captured, bridge, cancel, _windows: windows }),
             uses,
             users,
             dirty: Vec::new(),
@@ -1761,11 +1769,77 @@ fn process() -> [u8; 16] {
     })
 }
 
+/// Record all offsets used by a communicator, in capture order. The
+/// NCCL_WIN_COLL_SYMMETRIC promise applies to the whole window, not
+/// just its first collective. External tensors have no such promise.
+struct Registration {
+    among: Communicator,
+    offsets: Option<Vec<u8>>,
+}
+
+impl Registration {
+    fn groups(calls: &[Uncaptured], memory: Option<&OnePiece>) -> Vec<Self> {
+        let Some(memory) = memory else { return Vec::new() };
+        let mut groups = Vec::<Self>::new();
+        for call in calls {
+            let group = call.among.group();
+            let known = groups.iter().position(|r| r.among.group() == group);
+            let nth = known.unwrap_or_else(|| {
+                groups.push(Self { among: call.among.clone(), offsets: Some(Vec::new()) });
+                groups.len() - 1
+            });
+            let registration = &mut groups[nth];
+            for part in &call.parts {
+                let Some(offsets) = &mut registration.offsets else { break };
+                let offset = |address: u64| address.checked_sub(memory.device_ptr())
+                    .filter(|&at| at < memory.len_bytes() as u64);
+                let Some((from, to)) = offset(part.from).zip(offset(part.to)) else {
+                    registration.offsets = None;
+                    break;
+                };
+                offsets.extend(from.to_le_bytes());
+                offsets.extend(to.to_le_bytes());
+            }
+        }
+        groups.retain(|r| r.offsets.is_some());
+        groups
+    }
+
+    /// Encode one length per group in the already agreed schedule.
+    /// Nothing in this message is a device pointer.
+    fn offer(groups: &[Self], schedule: &Schedule, publication: Option<&Publication>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for group in &schedule.groups {
+            let offsets = groups.iter().find(|r| r.among.group() == group)
+                .and_then(|r| r.offsets.as_deref()).unwrap_or_default();
+            bytes.extend((offsets.len() as u64).to_le_bytes());
+            bytes.extend(offsets);
+        }
+        bytes.extend(publication.map_or(&[0][..], |p| &p.0[..]));
+        bytes
+    }
+
+    fn read<'a>(mut bytes: &'a [u8], schedule: &Schedule) -> Option<(Vec<&'a [u8]>, &'a [u8])> {
+        let mut offsets = Vec::with_capacity(schedule.groups.len());
+        for _ in &schedule.groups {
+            let (len, rest) = bytes.split_first_chunk::<8>()?;
+            let size = usize::try_from(u64::from_le_bytes(*len)).ok()?;
+            let (group, rest) = rest.split_at_checked(size)?;
+            offsets.push(group);
+            bytes = rest;
+        }
+        (bytes == [0] || bytes.len() == size_of::<Publication>()).then_some((offsets, bytes))
+    }
+}
+
 impl Graph {
-    /// Exchange receive addresses once per load. No peer may begin a
-    /// replay until every rank has initialized its counters and mappings.
-    fn find_peers(&mut self, stream: &mut Stream, exchange: Exchange) -> Result<(), RuntimeError> {
-        let State::Unbuilt(prepared) = &self.state else { unreachable!("before graph construction") };
+    /// Exchange receive addresses and collective offsets once per load.
+    /// No peer may begin a replay until every rank has initialized its
+    /// counters, mappings and collective windows.
+    fn find_peers(
+        &mut self, stream: &mut Stream, exchange: Exchange, schedule: &Schedule, schedules: &[Schedule],
+    ) -> Result<(), RuntimeError> {
+        let State::Unbuilt(prepared) = &mut self.state else { unreachable!("before graph construction") };
         let shared = prepared.sends.as_ref().filter(|tables| tables.shared());
         let publication = shared.map(|tables| {
             let mut sends = HashMap::new();
@@ -1782,9 +1856,38 @@ impl Graph {
                 .map(|(storage, _)| storage.clone()).collect();
             Publication::new(Shared { device: self.gpu.context().cu_device(), sends, buffers })
         });
-        let given = publication.as_ref().map_or(&[0][..], |p| &p.0[..]);
-        let ids = all_well(exchange, given)?;
-        if ids.iter().all(|id| id == &[0]) { return Ok(()); }
+        let given = Registration::offer(&prepared.registrations, schedule, publication.as_ref());
+        let offers = all_well(exchange, &given)?;
+        if offers.len() != schedules.len() {
+            return Err(RuntimeError::Collective("the rank count changed during graph preparation".into()));
+        }
+        let mut offsets = Vec::new();
+        let mut ids = Vec::new();
+        for (rank, (bytes, schedule)) in offers.iter().zip(schedules).enumerate() {
+            let (offered, id) = Registration::read(bytes, schedule).ok_or(RuntimeError::Peer { rank })?;
+            offsets.push(offered);
+            ids.push(id);
+        }
+        let symmetric = |group: &rime_graph::Group| {
+            let mut layouts = group.ranks.iter().map(|&rank| {
+                let pos = schedules[rank].groups.iter().position(|known| known == group)?;
+                Some(offsets[rank][pos])
+            });
+            let Some(Some(first)) = layouts.next() else { return false };
+            !first.is_empty() && layouts.all(|other| other == Some(first))
+        };
+        // All ranks derive the same need for an agreement round, even
+        // ranks which do not belong to any of the symmetric groups.
+        let windows = schedules.iter().flat_map(|s| &s.groups).any(symmetric);
+        let registration = if let Some(capture) = &prepared.capture {
+            let groups = prepared.registrations.iter()
+                .filter(|r| symmetric(r.among.group())).map(|r| r.among.clone()).collect();
+            capture.register(groups)
+        } else { Ok(Vec::new()) };
+        if !windows && ids.iter().all(|id| *id == [0]) {
+            prepared.windows = registration?;
+            return Ok(());
+        }
 
         let mut place = || -> Result<Option<Arc<[RemoteBuffers]>>, RuntimeError> {
             let Some(tables) = shared else { return Ok(None) };
@@ -1841,7 +1944,10 @@ impl Graph {
             Ok(Some(peers.into_values().map(|peer| peer.buffers.clone()).collect()))
         };
         // Keep the publication live until all ranks have taken ownership.
-        let placed = place();
+        let placed = registration.and_then(|windows| {
+            prepared.windows = windows;
+            place()
+        });
         let all = all_well(exchange, if placed.is_ok() { b"placed" } else { b"" });
         self.peers = placed?;
         all.map(drop)
