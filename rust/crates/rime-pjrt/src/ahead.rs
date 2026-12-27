@@ -61,32 +61,36 @@ pub(crate) fn share(
     let mut order = times.order();
     let mut places = vec![0; order.len()];
     order.iter().enumerate().for_each(|(place, nth)| places[*nth] = place);
-    let readers = |tensor: usize| uses.read(tensor).iter().copied();
-    // When nothing needs a tensor any more, and the last place where something does.
-    let over = |tensor: usize, by: usize| {
-        let users = || readers(tensor).chain([by]);
-        let ends = users().map(|nth| times.ends[nth]).fold(0.0, f64::max);
-        (ends, users().map(|nth| places[nth]).max().unwrap_or_default())
+    // The last access includes every write. In particular, the final
+    // write of a loop-carried value may outlive its last reader.
+    let over = |tensor: usize| {
+        let users = uses.read(tensor).iter().chain(uses.wrote(tensor));
+        users.fold((0.0f64, 0), |(end, last), &i| (end.max(times.ends[i]), last.max(places[i])))
     };
-    // Whether a tensor holds one thing from the step `by` on, and nothing before.
-    let is_once = |tensor: usize, by: usize| {
-        is_own(&tensor) && uses.wrote(tensor).len() == 1 && readers(tensor).all(|nth| places[nth] > places[by])
+    // A fill initializes the entire buffer, even where a later loop
+    // mutates it. It can take an older buffer just as a prefetch can.
+    let initializes = |tensor: usize, by: usize| {
+        let writes = uses.wrote(tensor);
+        is_own(&tensor) && writes.first() == Some(&by)
+            && (writes.len() == 1 || matches!(steps[by].action, Action::Zero))
+            && uses.read(tensor).iter().all(|&nth| places[nth] > places[by])
     };
-    // The tensors so far that hold one thing, by their bytes, with when they are free.
+    // The tensors so far, by their bytes, with when they are free.
     let mut held: HashMap<usize, Vec<(usize, End)>> = HashMap::new();
     let mut names: HashMap<usize, usize> = HashMap::new();
     for nth in order.iter().copied() {
-        for tensor in steps[nth].writes.iter().filter(|tensor| tensors[**tensor].shape.bytes() > 0 && is_once(**tensor, nth)) {
+        let may_wait = times.early[nth] || matches!(steps[nth].action, Action::Zero);
+        for tensor in steps[nth].writes.iter().filter(|tensor| tensors[**tensor].shape.bytes() > 0 && initializes(**tensor, nth)) {
             let all = held.entry(tensors[*tensor].shape.bytes()).or_default();
             // The one that has been free for the shortest time, so that others stay free for what starts sooner.
-            let is_free = |over: f64, last: usize| times.early[nth] && over <= times.begins[nth] && last < places[nth];
+            let is_free = |over: f64, last: usize| may_wait && over <= times.begins[nth] && last < places[nth];
             let free = all.iter_mut().filter(|(_, (over, last))| is_free(*over, *last));
             match free.max_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b)) {
                 Some((known, until)) => {
                     names.insert(*tensor, *known);
-                    *until = over(*tensor, nth);
+                    *until = over(*tensor);
                 }
-                None => all.push((*tensor, over(*tensor, nth))),
+                None => all.push((*tensor, over(*tensor))),
             }
         }
     }
