@@ -554,7 +554,7 @@ fn stage_exponents(body: &mut Vec<String>, dk: u32, hv: u32) {
 
 /// The entire first stage is one group, including the key exponents.
 /// A wait orders this lane's writes before the other warps consume them.
-fn publish_copies(body: &mut Vec<String>, core: bool) {
+pub(super) fn publish_copies(body: &mut Vec<String>, core: bool) {
     body.push("cp.async.commit_group;".into());
     body.push("cp.async.wait_group 0;".into());
     publish_tiles(body, core);
