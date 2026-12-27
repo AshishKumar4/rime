@@ -1121,8 +1121,9 @@ theorem derive_sinkhorn_plan_spec
                       have h48 : codegen.rows.plan.ROW_CONTROL_REGISTERS.val = 48 := by
                         simp [codegen.rows.plan.ROW_CONTROL_REGISTERS]
                       step as ⟨lr, hlr⟩
-                      simp only [hle, decide_true, ↓reduceIte]; omega
-                    · simp only [hle, ↓reduceIte, WP.spec_ok, decide_false, Bool.false_eq_true,
+                      rw [decide_eq_true hle]; simp only [↓reduceIte]; omega
+                    · rw [decide_eq_false hle]
+                      simp only [hle, ↓reduceIte, WP.spec_ok, Bool.false_eq_true,
                         codegen.rows.plan.ROW_CONTROL_REGISTERS]
                       rfl
                   have h_base_step :
