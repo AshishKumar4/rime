@@ -3921,7 +3921,7 @@ impl TgmmLoads {
         let reads_ok = [reads.a, reads.b]
             .into_iter()
             .flatten()
-            .all(|raw| matches!(raw, RawOperand::Elements(_)));
+            .all(|raw| matches!(raw, super::plan::RawOperand::Elements(_)));
         match (atoms(plan.tile_m / cta_group), atoms(plan.tile_n / cta_group)) {
             (Some(a), Some(b)) if reads_ok => Self::MnMajor {
                 a: MnRows { swizzle: a, tma: plan.uses_tma },
@@ -5450,7 +5450,7 @@ fn plan_grouped_tgmm_internal(
         };
         // MN-major rows that start whole 16-byte pieces apart, as TMA loads them and the threads copy them a piece at a
         // time, are stated so (`TgmmLoads::MnMajor`).
-        let columns = |width: u32, read: Option<&crate::codegen::hooked::Read<'_>>| match (loads, req.dtype.checked_tile_bytes(1)) {
+        let columns = |width: u32, read: Option<&super::hooked::Read<'_>>| match (loads, req.dtype.checked_tile_bytes(1)) {
             (TgmmLoads::MnMajor { .. }, Some(bytes))
                 if read.is_none() && gemm_row_stride_tma_aligned(req.dtype, width) =>
             {
