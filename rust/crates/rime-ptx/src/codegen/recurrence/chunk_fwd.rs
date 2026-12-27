@@ -30,7 +30,7 @@ use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::prefetch::{Copies, StepRing, emit_shared_ring, insert_tmem_free, with_ring_registers};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::recurrence::chunk_bwd::{
-    ChunkRecurrenceBwdSpec, ChunkSlots, CopyOrder, READOUT_PRED, READOUT_U32, SLICE, STAGE_F32, THREADS,
+    Access, Carry, Contribution, ChunkRecurrenceBwdSpec, ChunkSlots, CopyOrder, READOUT_PRED, READOUT_U32, SLICE, STAGE_F32, THREADS,
     COPY_U32, COPY_PRED, STAGE_U32, STAGE_PRED, STAGE_B32, SmemAccumMode, Staged, Tail, decay_tag,
     emit_copy_rows, emit_stage_tile,
     emit_drain_tc_to_smem_f32, emit_load_global_ptr, emit_non_bw_lane_setup, emit_pack_f32_to_16, emit_pack_quad,
@@ -50,7 +50,7 @@ use crate::codegen::recurrence::heads::{
 };
 use crate::codegen::recurrence::plan::{
     CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError,
-    RecurrencePlanRequest, round_tmem_cols,
+    RecurrencePlanRequest, carry_register_bytes, round_tmem_cols,
 };
 use crate::codegen::recurrence::{
     DecayKind, PlannedRecurrenceKernel, finalize_planned_recurrence_kernel, gram, inverse, legalize_recurrence_request,
@@ -567,18 +567,38 @@ fn publish_copies(body: &mut Vec<String>, core: bool) {
     body.push("bar.sync 0;".into());
 }
 
-/// The state launch's `[dk, bv]` fp32 state in shared memory (at `%r_hf_addr`, rows of `bv` values) stored to
-/// global memory four values a thread at a time (`emit_each_quad`), each quad at the `%rd_ptr` its row `%r_lr` and
-/// first value `%r_lc` give (`address`): a held slot's or the call's final state.
-fn emit_state_rows(body: &mut Vec<String>, (dk, bv): (u32, u32), tag: &str, address: impl FnOnce(&mut Vec<String>)) {
-    emit_each_quad(body, dk, bv, THREADS, tag, |body| {
-        let quad = QUAD.join(", ");
-        body.push("shl.b32 %r_soff, %r_i, 4;".into());
-        body.push("add.u32 %r_saddr, %r_hf_addr, %r_soff;".into());
-        body.push(format!("ld.shared.v4.f32 {{{quad}}}, [%r_saddr];"));
-        address(body);
-        body.push(format!("st.global.v4.f32 [%rd_ptr], {{{quad}}};"));
-    });
+impl Carry {
+    /// In shared memory a lane moves aligned quads. In a register
+    /// tile it already owns pairs in the order of the tensor product.
+    fn state(
+        &self, body: &mut Vec<String>, tag: &str, access: Access,
+        visit: impl Fn(&mut Vec<String>, &[&str]),
+    ) {
+        if self.registers {
+            self.pairs(body, tag, access, |body, a, b| visit(body, &[a, b]));
+            return;
+        }
+        emit_each_quad(body, self.padded, self.values, THREADS, tag, |body| {
+            body.push("mad.lo.u32 %r_dha, %r_i, 16, %r_carry_addr;".into());
+            if access != Access::Write {
+                body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_dha];", QUAD.join(", ")));
+            }
+            visit(body, &QUAD);
+            if access != Access::Read {
+                body.push(format!("st.shared.v4.f32 [%r_dha], {{{}}};", QUAD.join(", ")));
+            }
+        });
+    }
+
+    /// Publish a held slot or the caller's final state, omitting
+    /// the extra physical rows of a partial tensor-core tile.
+    fn store_state(&self, body: &mut Vec<String>, (dk, dv): (u32, u32), target: &str, tag: &str) {
+        self.state(body, tag, Access::Read, |body, values| {
+            body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
+            emit_block_element(body, target, dv);
+            body.push(format!("@%p_in st.global.v{}.f32 [%rd_ptr], {{{}}};", values.len(), values.join(", ")));
+        });
+    }
 }
 
 /// A chunk launch's registers: its predicates, `u32`s, `u64`s and `f32` scalars, beside every launch's 16-bit
@@ -947,7 +967,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     if by_key {
         reg_decls.extend(gram::registers());
     }
-    reg_decls.extend(inverse::registers());
+    reg_decls.extend(inverse::registers(c));
     finalize_planned_recurrence_kernel(
         Emitter::ChunkForwardWeighted,
         facts,
@@ -1033,7 +1053,16 @@ fn plan_chunk_fwd_h_internal(
     let (bv, stages, layout, _, _) = value_blocks(req)
         .filter_map(|bv| {
             let (stages, layout) = (1..=buffers).rev().find_map(|stages| {
-                let layout = derive_chunk_fwd_h_layout(req.decay, req.delta_rule, spec.gated, dk, bv, stages).ok()?;
+                let mut layout = derive_chunk_fwd_h_layout(req.decay, req.delta_rule, spec.gated, dk, bv, stages).ok()?;
+                // Keep coalesced quads if the whole layout fits. Otherwise
+                // the product's registers can hold the live state, making
+                // room for a wider value slice or a second operand stage.
+                if layout.total_bytes > facts.max_smem_bytes {
+                    let bytes = carry_register_bytes(facts, req.decay, layout.h16_off - layout.h32_off);
+                    layout.h16_off -= bytes;
+                    layout.ring_off -= bytes;
+                    layout.total_bytes -= bytes;
+                }
                 (layout.total_bytes <= facts.max_smem_bytes).then_some((stages, layout))
             })?;
             let columns = if facts.family == NvidiaIsaFamily::BlackwellTcgen05Tmem {
@@ -1156,6 +1185,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     // The bytes between a value head's tokens' rows of `V_new`, every value head's between them.
     let value_rows = token_stride(hv, dv) * 2;
     let dk_pad = align_up(dk, 64);
+    let carry = Carry { family, padded: dk_pad, values: bv, registers: layout.h32_off == layout.h16_off };
     let dtype = req.dtype;
     let ex2 = "ex2.approx.ftz.f32";
     let decays = !matches!(req.decay, DecayKind::None);
@@ -1238,7 +1268,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         "mov.u64 %rd_smem, smem_cfwd;".into(),
         "cvt.u32.u64 %r_smem_base, %rd_smem;".into(),
         format!("add.u32 %r_ring, %r_smem_base, {};", layout.ring_off),
-        format!("add.u32 %r_hf_addr, %r_smem_base, {};", layout.h32_off),
+        format!("add.u32 %r_carry_addr, %r_smem_base, {};", layout.h32_off),
         format!("add.u32 %r_h16_addr, %r_smem_base, {};", layout.h16_off),
         // The head's state block and the values' block of the head's tokens.
         format!("mul.wide.u32 %rd_h_bh, %r_bh, {};", dk * dv * 4),
@@ -1294,9 +1324,9 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     // The state's block, `[Dk_pad, Bv]`: the entering state's or zeros, the rows past the keys zero (a forked call's
     // first document enters its own slot).
     let enter = |body: &mut Vec<String>, tag: &str, source: Option<&str>, add_entry: bool| {
-        let quad = QUAD.join(", ");
-        emit_each_quad(body, dk_pad, bv, THREADS, tag, |body| {
-            for value in QUAD {
+        carry.state(body, tag, Access::Write, |body, values| {
+            let n = values.len();
+            for value in values {
                 body.push(format!("mov.f32 {value}, 0f00000000;"));
             }
             if let Some(base) = source {
@@ -1305,27 +1335,24 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                     body.push("and.pred %p_in, %p_in, %p_reset;".into());
                 }
                 emit_block_element(body, base, dv);
-                body.push(format!("@%p_in ld.global.v4.f32 {{{quad}}}, [%rd_ptr];"));
+                body.push(format!("@%p_in ld.global.v{n}.f32 {{{}}}, [%rd_ptr];", values.join(", ")));
                 if spec.slots.turns > 0 {
-                    super::heads::emit_slot_turn(body, spec.slots.turns, &QUAD, false, |body, peer| {
+                    super::heads::emit_slot_turn(body, spec.slots.turns, values, false, |body, peer| {
                         body.push("xor.b32 %r_lr, %r_lr, 1;".into());
                         emit_slot_element(body, dv);
-                        body.push(format!("@%p_turn ld.global.v4.f32 {{{}}}, [%rd_ptr];", peer.join(", ")));
+                        body.push(format!("@%p_turn ld.global.v{n}.f32 {{{}}}, [%rd_ptr];", peer.join(", ")));
                         body.push("xor.b32 %r_lr, %r_lr, 1;".into());
                     });
                 }
             }
             if add_entry {
                 emit_entry_element(body, (dk, dv));
-                let extra = &STAGE_F32[4..8];
-                body.push(format!("@%p_entered ld.global.v4.f32 {{{}}}, [%rd_ptr];", extra.join(", ")));
-                for (value, term) in QUAD.into_iter().zip(extra) {
+                let extra = &STAGE_F32[4..4 + n];
+                body.push(format!("@%p_entered ld.global.v{n}.f32 {{{}}}, [%rd_ptr];", extra.join(", ")));
+                for (value, term) in values.iter().zip(extra) {
                     body.push(format!("@%p_entered add.f32 {value}, {value}, {term};"));
                 }
             }
-            body.push("shl.b32 %r_soff, %r_i, 4;".into());
-            body.push("add.u32 %r_saddr, %r_hf_addr, %r_soff;".into());
-            body.push(format!("st.shared.v4.f32 [%r_saddr], {{{quad}}};"));
         });
         body.push("bar.sync 0;".into());
     };
@@ -1478,36 +1505,43 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         if (decays || documents) && !by_key {
             decay_state(body);
         }
-        emit_each_quad(body, dk_pad, bv, THREADS, "HS", |body| {
-            let quad = QUAD.join(", ");
-            body.push("shl.b32 %r_soff, %r_i, 4;".into());
-            body.push("add.u32 %r_saddr, %r_hf_addr, %r_soff;".into());
-            body.push(format!("ld.shared.v4.f32 {{{quad}}}, [%r_saddr];"));
-            if spec.requested_chunks > 0 {
-                for value in QUAD {
-                    body.push(format!("@%p_oob mov.f32 {value}, 0f00000000;"));
+        let scaled = decays || documents;
+        let access = if scaled { Access::Update } else { Access::Read };
+        carry.state(body, "HS", access, |body, values| {
+            let n = values.len();
+            // Padding publishes zero rows without replacing any live
+            // state that a caller will take as this walk's final state.
+            let tape = if documents {
+                let copy = &STAGE_F32[QUAD.len()..QUAD.len() + n];
+                for (out, value) in copy.iter().zip(values) {
+                    body.push(format!("selp.f32 {out}, 0f00000000, {value}, %p_oob;"));
                 }
-            }
+                copy
+            } else {
+                values
+            };
             body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
             emit_block_element(body, "%rd_hc_c", dv);
-            body.push(format!("@%p_in st.global.v4.f32 [%rd_ptr], {{{quad}}};"));
-            // `W H`'s operand, the delta rule's alone.
+            body.push(format!("@%p_in st.global.v{n}.f32 [%rd_ptr], {{{}}};", tape.join(", ")));
             if delta {
-                emit_pack_quad(body, QUAD, dtype);
                 body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
                 emit_tile_addr(body, core_matrix, "%r_h16_addr", "%r_lr", "%r_lcb", bv * 2);
-                body.push("st.shared.v2.b32 [%r_saddr], {%r_pk0, %r_pk1};".into());
+                if let &[a, b, c, d] = values {
+                    emit_pack_quad(body, [a, b, c, d], dtype);
+                    body.push("st.shared.v2.b32 [%r_saddr], {%r_pk0, %r_pk1};".into());
+                } else {
+                    body.push(format!("{pack} %r_pk0, {}, {};", values[1], values[0]));
+                    body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
+                }
             }
-            if decays || documents {
+            if scaled {
                 if by_key {
                     decay_state(body);
                 }
-                for value in QUAD {
-                    body.push(format!("mul.f32 {value}, {value}, %f_dg;"));
+                let active = if documents { "@!%p_oob " } else { "" };
+                for value in values {
+                    body.push(format!("{active}mul.f32 {value}, {value}, %f_dg;"));
                 }
-                body.push("mad.lo.u32 %r_saddr, %r_i, 16, %r_hf_addr;".into());
-                let store = if documents { "@!%p_oob " } else { "" };
-                body.push(format!("{store}st.shared.v4.f32 [%r_saddr], {{{quad}}};"));
             }
         });
         if core_matrix && delta {
@@ -1649,23 +1683,10 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         }
         body.push("bar.sync 0;".into());
 
-        // 4. `H += K_dec^T V_new` in tiles of 64 keys by at most 64 values.
-        for stripe in 0..(dk_pad / 64) {
-            let d0 = stripe * 64;
-            let keys = slice_byte_offset(d0, dk_pad * 2, true, core_matrix);
-            let mut off = 0;
-            while off < bv {
-                let n = (bv - off).min(64);
-                let values = slice_byte_offset(off, bv * 2, true, core_matrix);
-                let at = format!("HU{stripe}_{off}");
-                emit_rec_bwd_tc_mma_ss(
-                    body, family, SLICE, dtype, n, c, "%r_k_addr", keys, dk_pad * 2, true, "%r_u_addr", values,
-                    bv * 2, true, false, false, &at,
-                );
-                emit_drain_tc_to_smem_f32(body, family, n, "%r_hf_addr", d0, off, bv, Some(SmemAccumMode::Add), &at);
-                body.push("bar.sync 0;".into());
-                off += n;
-            }
+        // 4. The state and its adjoint have the same fragment layout.
+        for row in (0..dk_pad).step_by(CHUNK as usize) {
+            let keys = slice_byte_offset(row, dk_pad * 2, true, core_matrix);
+            carry.update(body, spec, row, ("%r_k_addr", keys, dk_pad * 2), Contribution::Write);
         }
         if held > 0 {
             // 5. A storing document's last chunk leaves its final in its held slot (`%r_fstore`, read at the chunk's
@@ -1678,7 +1699,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                 body.push(format!("add.u32 %r_fheld, %r_fstore, {given};"));
             }
             emit_slot_block(body, spec, (hv, dk, dv), "%r_fheld", slot_tables, "%rd_voff4");
-            emit_state_rows(body, (dk, bv), "HW", |body| emit_slot_element(body, dv));
+            carry.store_state(body, (dk, dv), "%rd_slot", "HW");
             body.push("bar.sync 0;".into());
             body.push("L_SLOT_LEFT:".into());
         }
@@ -1700,7 +1721,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
             body.push("@%p_done bra L_EXIT;".into());
         }
         body.push("add.u64 %rd_hf, %rd_hf, %rd_h_bh;".into());
-        emit_state_rows(&mut body, (dk, bv), "HF", |body| emit_block_element(body, "%rd_hf", dv));
+        carry.store_state(&mut body, (dk, dv), "%rd_hf", "HF");
     }
     emit_exit(&mut body, req.uses_pdl);
 
@@ -1713,7 +1734,8 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         "%r_begin", "%r_stop", "%r_steps", "%r_chunk",
         "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_voff", "%r_valid", "%r_valid_ld",
         "%r_last_ld", "%r_g_word", "%r_smem_base", "%r_g_addr", "%r_k_addr", "%r_w_addr", "%r_u_addr",
-        "%r_hf_addr", "%r_h16_addr", "%r_b_addr", "%r_bar_mma", "%r_taddr", "%r_tmem_row", "%r_tcol", "%r_lrow",
+        "%r_carry_addr", "%r_dha", "%r_h16_addr", "%r_b_addr", "%r_bar_mma", "%r_taddr", "%r_tmem_row",
+        "%r_tcol", "%r_lrow",
         "%r_tmp", "%r_grp",
         "%r_clane", "%r_c2", "%r_row0", "%r_row1", "%r_lm_arow", "%r_lm_acol", "%r_lm_brow", "%r_lm_bcol",
         "%r_lm_atrow", "%r_lm_atcol", "%r_i", "%r_lr", "%r_lc", "%r_lcb", "%r_dr", "%r_dc", "%r_idx", "%r_soff",
@@ -1727,7 +1749,10 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         "%rd_dst", "%rd_hc_c",
     ];
     let f32s = ["%f_tmp", "%f_old", "%f_gi", "%f_gend", "%f_dg"];
-    let reg_decls = with_ring_registers(chunk_registers(&preds, &u32s, &u64s, &f32s));
+    let mut reg_decls = with_ring_registers(chunk_registers(&preds, &u32s, &u64s, &f32s));
+    if carry.registers {
+        reg_decls.push(PtxRegDecl::Named { ty: PtxType::F32, names: carry.names().collect() });
+    }
     finalize_planned_recurrence_kernel(
         Emitter::ChunkForwardState,
         facts,
@@ -3870,8 +3895,41 @@ mod tests {
                 *x = (1 + h + j % 7) as f32;
             }
         }
-        let names = ["p_q", "p_k", "p_do", "p_w", "p_g", "p_dh_final", "p_dh_chunks", "p_dh0", "p_dv_new"];
+        let width = if decay == DecayKind::PerHead { 1 } else { dk };
+        // In the forward direction the first key predicts and writes.
+        // With a half decay the next state there is U - H/2. Check the
+        // state tape as well as the state after the six-token tail.
+        let mut forward = h_spec(sm, decay, t as u32, dk as u32, dv as u32);
+        forward.req.requested_value_block = bv;
+        forward.requested_chunks = 3;
+        let table: Vec<u8> = [0i32, 64, 0, 0, 64, 6, 0, 0, t as i32, 0, 0, 0]
+            .repeat(BATCH).into_iter().flat_map(i32::to_le_bytes).collect();
+        let fwd = emit_recurrence_chunk_fwd_h_ptx(forward).unwrap();
         let seed = f32_bytes(&exit);
+        let grid = [ROWS as u32, dv as u32 / bv, 1];
+        let args = ["p_k", "p_w", "p_u", "p_g", "p_h0", "p_chunks", "p_h_chunks", "p_v_new", "p_h_final"];
+        let inputs = vec![
+            bf16_bytes(&tokens(&k, KEY_HEADS, t, dk)), bf16_bytes(&tokens(&value_rows(&k, t, dk), HEADS, t, dk)),
+            bf16_bytes(&tokens(&dout, HEADS, t, dv)), f32_bytes(&vec![-1.0; ROWS * t * width]), seed.clone(),
+            table, vec![0xff; exit.len() * 12], vec![0xff; ROWS * t * dv * 2], vec![0xff; exit.len() * 4],
+        ];
+        let read = launch(&fwd, grid, &args, inputs, t);
+        let mut expected = exit.clone();
+        let mut tape = Vec::new();
+        for head in expected.chunks_mut(dk * dv) {
+            for u in [1.0, 2.0] {
+                tape.extend_from_slice(head);
+                for x in &mut head[..dv] {
+                    *x = u - *x / 2.0;
+                }
+            }
+            // A padding chunk records zero but leaves the last state live.
+            tape.resize(tape.len() + head.len(), 0.0);
+        }
+        assert_eq!(read_f32s(&read[6]), tape);
+        assert_eq!(read_f32s(&read[8]), expected);
+
+        let names = ["p_q", "p_k", "p_do", "p_w", "p_g", "p_dh_final", "p_dh_chunks", "p_dh0", "p_dv_new"];
         for head in exit.chunks_mut(dk * dv) {
             for j in 0..dv {
                 let written = 2.0 * head[j] + if scaled { 0.5 } else { 0.0 };
@@ -3887,7 +3945,6 @@ mod tests {
         spec.req.kind = RecurrenceKernelKind::ChunkBwdDqDh;
         spec.req.has_state_out = true;
         spec.req.requested_value_block = bv;
-        let width = if decay == DecayKind::PerHead { 1 } else { dk };
         let buffers = vec![
             bf16_bytes(&tokens(&q, KEY_HEADS, t, dk)), bf16_bytes(&tokens(&k, KEY_HEADS, t, dk)),
             bf16_bytes(&tokens(&dout, HEADS, t, dv)), bf16_bytes(&tokens(&w, HEADS, t, dk)),
@@ -3896,7 +3953,7 @@ mod tests {
         ];
         let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
         let kernel = crate::codegen::recurrence::chunk_bwd::emit_scaled_query_adjoint(spec, facts, scale).unwrap();
-        let walked = launch(&kernel, [ROWS as u32, dv as u32 / bv, 1], &names, buffers, t);
+        let walked = launch(&kernel, grid, &names, buffers, t);
         assert_eq!(read_f32s(&walked[7]), exit, "{sm:?} {decay:?}");
     }
 

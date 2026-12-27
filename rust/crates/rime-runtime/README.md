@@ -40,7 +40,8 @@ one CUDA graph:
    Lean 4 proves of that check, not of the planner, that it accepts exactly the right plans. For the operations as
    declared, starting each as soon as its waits finish is optimal, however long they take; reused workspace has disjoint
    lifetimes; and every accepted plan of them needs at least the reported bound. When CUDA starts a node is its own.
-3. The graph is built node by node with exactly the plan's waits, and its workspace is one allocation.
+3. The graph uses the plan's waits. Collective buffers occupy one contiguous allocation.
+   Other workspace may use gaps in that allocation when both placements pass the lifetime check.
 
 `Graph::plan` returns the plan. Its `certificate` is the operations and the plan as JSON, for a checker elsewhere.
 
@@ -53,8 +54,8 @@ the tensors, whatever earlier replays still run on. They are checked as those of
 the step writes. CUDA takes the addresses with the graph, so `Gpu::compile` does all but build it, and the first replay
 does that. Later ones change the nodes that use an argument, if any has moved: `cuda.h` promises that this leaves alone
 what already runs. Nodes in loops are changed in the same way. That is XLA's precedent and not `cuda.h`'s word, which
-speaks only of nodes of the graph itself; `tests/numerics.rs` checks it on a device. Collectives cannot use an argument,
-since NCCL is given addresses only once.
+speaks only of nodes of the graph itself. `tests/numerics.rs` checks it on a device. NCCL captures fixed addresses.
+Direct peer transfers can read a new argument on each replay.
 
 The plan never makes an operation wait for one it does not need. Which of the operations that may run at once do is up to
 CUDA.
@@ -73,12 +74,14 @@ Ranks that run collectives in different orders wait for each other forever. So `
    they would come to the same.
    Lean 4 proves of this check that ranks it accepts never get stuck, given that an all-reduce leaves the same on all its
    ranks: whatever order they go in, all are done or some rank can go on. How NCCL and CUDA run them is not part of that.
-4. Only then is NCCL asked for anything. Each collective becomes a graph of its own, in the same order on every rank, and
-   part of the step's graph.
+4. For each communicator the ranks compare allocation sizes and the offsets of every input and output. Where they match
+   and all ranks can register a fresh physical allocation, the capture thread requests a symmetric NCCL window.
+   Otherwise it captures ordinary NCCL collectives. Each capture becomes part of the step's graph.
 5. The ranks tell each other whether their graphs were built. If one was not, every rank gets an error.
 
-A device runs one collective at a time, in the order the step has them, whichever ranks they are among: NCCL can hang
-otherwise. Two streams of a `Gpu` cannot have collectives under way at once.
+NCCL chooses the algorithm for the topology, including NVLink SHARP where available. Registration runs once during
+graph construction. The window remains live through the last submission. Borrowed communicators keep their caller's
+registration and abort lifecycle. A device runs one collective at a time, in step order, across all its streams.
 
 What this does not cover, and the caller has to:
 
@@ -95,9 +98,9 @@ What this does not cover, and the caller has to:
   one is lost, the others may wait there for good. `Communicator::status` tells of an error NCCL has met. Nothing here ends
   such a wait but ending the process.
 
-In a loop, NCCL can run collectives only where it needs no help from the host. CUDA allows no calls to the host in a loop,
-and NCCL makes some to reach another machine. Such a loop is refused, with an error that says so. Outside loops there is no
-such limit, and a loop of a few turns can be written out.
+CUDA conditional graphs cannot contain host callbacks or event nodes. When an NCCL capture needs one, the runtime
+writes out a counted loop or lets the host test a data-dependent loop. Explicit host transfers also require host
+participation. `Graph::waits_for_host` tells the launcher when ranks need independent submission threads.
 
 The ranks of a loop must take the same number of turns. One that goes on while a word is not zero needs an all-reduce to be
 the last to write that word, before the loop and in every turn.

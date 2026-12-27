@@ -1282,7 +1282,11 @@ ptxas: &Path, version: Version) -> Report {
             if !ptxas_supports_target(version, sm) {
                 continue;
             }
-            for (grad_tag, split_grads, stages) in [("split_grads", true, 1u32), ("bf16", false, 2u32)] {
+            for (grad_tag, split_grads, accurate, uses_pdl, stages) in [
+                ("split_grads", true, false, false, 1u32),
+                ("split_grads_acc", true, true, true, 1u32),
+                ("bf16", false, false, false, 2u32),
+            ] {
                 for (mode_tag, direction, deterministic) in [
                     ("1pass", AttentionDirection::BackwardDkvDq, false),
                     ("dkv", AttentionDirection::BackwardDkvDq, true),
@@ -1302,8 +1306,8 @@ ptxas: &Path, version: Version) -> Report {
                         cluster_ctas: 1,
                         allow_nonportable_cluster: false,
                         uses_cta_group_2: false,
-                        uses_pdl: false,
-                        mask: AttentionMask::Full,
+                        uses_pdl,
+                        mask: AttentionMask::Causal,
                         softcap: false,
                         gqa_ratio: 4,
                         swizzle: SwizzleMode::B128,
@@ -1318,6 +1322,7 @@ ptxas: &Path, version: Version) -> Report {
                             }),
                             deterministic,
                             split_grads,
+                            accurate,
                             ..AttentionSurface::default()
                         },
                         kv_splits: 1,
@@ -1326,6 +1331,85 @@ ptxas: &Path, version: Version) -> Report {
                     let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
                     check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
                 }
+            }
+            // Default zero-SMEM coalesced warp-per-row gated `attention_delta` at `D=256` + Hopper `128x64 st=2`
+            // packed-document forward with SMEM `key_ids` cache and uniform-doc fast path.
+            for (delta_tag, split_grads) in [("bf16", false), ("f32", true)] {
+                let label = format!("attn_delta_vec_gated_{delta_tag}_d256_{sm_tag}");
+                let spec = AttentionCodegenSpec {
+                    symbol: format!("rime_{label}"),
+                    target_sm: sm,
+                    direction: AttentionDirection::BackwardDkvDq,
+                    dtype: MmaDType::Bf16,
+                    block_q: 64,
+                    block_kv: 64,
+                    head_dim: 256,
+                    value_dim: 256,
+                    stages: 1,
+                    cluster_ctas: 1,
+                    allow_nonportable_cluster: false,
+                    uses_cta_group_2: false,
+                    uses_pdl: true,
+                    mask: AttentionMask::Causal,
+                    softcap: false,
+                    gqa_ratio: 4,
+                    swizzle: SwizzleMode::B128,
+                    surface: AttentionSurface {
+                        layout: AttentionLayout::Bshd,
+                        heads: 16,
+                        gate: Some(Gate { act: GateAct::Sigmoid, per_head: false, scale: 1.0f32.to_bits(), keeps_ungated: false }),
+                        delta: true,
+                        delta_products: false,
+                        dq_only: true,
+                        split_grads,
+                        ..AttentionSurface::default()
+                    },
+                    kv_splits: 1,
+                    packed_heads: 1,
+                };
+                let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+                assert_eq!(generated.smem_bytes, 0, "{label} must use zero SMEM");
+                assert_eq!(generated.tmem_columns, 0, "{label} must use zero TMEM");
+                check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            }
+            if sm == TargetSm::Sm90a {
+                let label = "attn_fwd_d256_128x64_st2_packed_sm90a";
+                let spec = AttentionCodegenSpec {
+                    symbol: format!("rime_{label}"),
+                    target_sm: sm,
+                    direction: AttentionDirection::Forward,
+                    dtype: MmaDType::Bf16,
+                    block_q: 128,
+                    block_kv: 64,
+                    head_dim: 256,
+                    value_dim: 256,
+                    stages: 2,
+                    cluster_ctas: 1,
+                    allow_nonportable_cluster: false,
+                    uses_cta_group_2: false,
+                    uses_pdl: true,
+                    mask: AttentionMask::Causal,
+                    softcap: false,
+                    gqa_ratio: 4,
+                    swizzle: SwizzleMode::B128,
+                    surface: AttentionSurface {
+                        layout: AttentionLayout::Bshd,
+                        heads: 8,
+                        spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
+                        gate: Some(Gate { act: GateAct::Sigmoid, per_head: false, scale: 1.0f32.to_bits(), keeps_ungated: true }),
+                        query_prologue: Some(QueryPrologue {
+                            norm_eps: Some(1e-6f32.to_bits()),
+                            rope: Some(Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: false }),
+                            rope_first: false,
+                            keeps: true,
+                        }),
+                        ..AttentionSurface::default()
+                    },
+                    kv_splits: 1,
+                    packed_heads: 1,
+                };
+                let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+                check_clean_cubin(label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
             }
             // Blackwell 128x64 `split_bf16_128` ping-pong + `dq_asym` (`2*K + 1*V` + TMEM `dS`) at `D=256`.
             if sm == TargetSm::Sm100a {

@@ -18,26 +18,29 @@ use crate::sharding::Split;
 type Groups = Vec<u32>;
 
 /// The devices together that have the same of `keys`, which has one for each.
-fn by<K: Ord>(keys: impl Iterator<Item = K>) -> Groups {
+pub(crate) fn by<K: Ord>(keys: impl Iterator<Item = K>) -> Groups {
     let mut firsts = BTreeMap::new();
     (0..).zip(keys).map(|(device, key)| *firsts.entry(key).or_insert(device)).collect()
 }
 
 /// Those together that are in both.
-fn both(a: Groups, b: &Groups) -> Groups {
+pub(crate) fn both(a: Groups, b: &Groups) -> Groups {
     by(a.into_iter().zip(b))
 }
 
 /// Adds to `refused` the loops and branches of `main` in which devices meet that may not go the same way. `inputs` says
 /// which part of each argument each device has.
-pub(crate) fn check(program: &Program, main: &Frame, inputs: &[Option<Split>], refused: &mut BTreeSet<String>) {
+pub(crate) fn check(
+    program: &Program, main: &Frame, inputs: &[Option<Split>], local: &BTreeSet<usize>, refused: &mut BTreeSet<String>,
+) {
     let mut wanted = HashSet::new();
     want(main, &mut wanted);
     if wanted.is_empty() {
         return;
     }
     let devices = program.partitions;
-    let args = inputs.iter().map(|split| match split {
+    let args = inputs.iter().enumerate().map(|(i, split)| match split {
+        _ if local.contains(&i) => (0..devices).collect(),
         Some(split) => by(split.places.iter().enumerate().map(|(rank, tile)| (tile, split.shares.get(rank)))),
         None => vec![0; devices as usize],
     });
@@ -92,18 +95,13 @@ impl Alike<'_> {
         for Work { reads, writes, doing } in &frame.work {
             let found = match doing {
                 Doing::Node(node) => self.node(node, reads),
-                Doing::Loops(_) | Doing::Phases(_) | Doing::Sort(_) | Doing::Token => vec![self.of(reads); writes.len()],
+                Doing::Loops(_) | Doing::Phases(_) | Doing::Sort(_) | Doing::Zero => vec![self.of(reads); writes.len()],
                 // The host may give each device something else.
                 Doing::Transfer { .. } => vec![(0..self.devices).collect(); writes.len()],
                 // Threads of a kernel may add up floats in any order.
                 Doing::Kernel(_) => vec![(0..self.devices).collect(); writes.len()],
                 Doing::Exchange(what) => {
-                    let met = match what.kind {
-                        Kind::AllReduce(_) | Kind::AllGather { .. } => {
-                            by((0..self.devices).map(|device| what.group(device)))
-                        }
-                        _ => (0..self.devices).collect(),
-                    };
+                    let met = received(what, self.devices);
                     vec![met; writes.len()]
                 }
                 Doing::Agreed { what, shared: true } => vec![by((0..self.devices).map(|device| what.group(device)))],
@@ -193,5 +191,14 @@ impl Alike<'_> {
             self.known.insert(*value, found.iter().map(|results| results[nth].clone()).collect());
         }
         (0..node.results.len()).map(|nth| by(found.iter().map(|results| results[nth].clone()))).collect()
+    }
+}
+
+/// An all-reduce or all-gather makes the resulting bytes identical
+/// within each group. The other exchanges can deliver different tiles.
+pub(crate) fn received(what: &crate::exchange::Exchange, devices: u32) -> Groups {
+    match what.kind {
+        Kind::AllReduce(_) | Kind::AllGather { .. } => by((0..devices).map(|device| what.group(device))),
+        _ => (0..devices).collect(),
     }
 }

@@ -2899,19 +2899,19 @@ theorem derive_chunk_bwd_smem_layout_spec
   unfold codegen.recurrence.plan.derive_chunk_bwd_smem_layout
   exact backward_tiles_spec is_wy_key decay delta_rule chunk_size key_dim value_block false 0#u32
 
-private theorem carry_register_bytes_spec (facts : codegen.legalize.NvidiaTargetFacts)
-    (decay : codegen.recurrence.DecayKind)
-    (lay : codegen.recurrence.plan.ChunkBwdSmemLayout) (h : lay.dh_f32_off.val ≤ lay.dh_16_off.val) :
-    codegen.recurrence.plan.carry_register_bytes facts decay lay ⦃ r =>
-      r.val = carryRegisterBytes facts decay (lay.dh_16_off.val - lay.dh_f32_off.val) ⦄ := by
+/-- Both directions charge the same register footprint for an equal number of live bytes. -/
+@[step]
+theorem carry_register_bytes_spec (facts : codegen.legalize.NvidiaTargetFacts)
+    (decay : codegen.recurrence.DecayKind) (bytes : Std.U32) :
+    codegen.recurrence.plan.carry_register_bytes facts decay bytes ⦃ r =>
+      r.val = carryRegisterBytes facts decay bytes.val ⦄ := by
   unfold codegen.recurrence.plan.carry_register_bytes carryRegisterBytes
-  step as ⟨b, hb⟩
   cases facts.family <;> cases decay <;>
     simp only [bind_ok, Std.uncurry_apply_pair, ↓reduceIte, reduceCtorEq, Nat.reduceMul]
   all_goals
     step as ⟨i, hi⟩
     step as ⟨j, hj⟩
-    rw [hi, hb] at hj
+    rw [hi] at hj
     step as ⟨regs, hr⟩
     rw [hj] at hr
     split
@@ -2947,9 +2947,10 @@ private theorem resident_backward_tiles_spec
         simpa only [Bool.false_eq_true, ↓reduceIte, full] using (hr.2.2.2.1 rfl).2.2.2.2.2.2.2.1
       · have hp := hr.2.2.2.2 rfl
         simp [hp.1, hp.2.1]
-    apply WP.spec_bind (carry_register_bytes_spec facts req.decay lay (by omega))
-    intro avail havail
-    rw [dims, Nat.add_sub_cancel_left] at havail
+    have nonneg : lay.dh_f32_off.val ≤ lay.dh_16_off.val := by omega
+    step as ⟨bytes, hbytes⟩
+    step as ⟨avail, havail⟩
+    rw [hbytes, dims, Nat.add_sub_cancel_left] at havail
     have size := hr.1
     by_cases big : lay.total_bytes > facts.max_smem_bytes
     · have h : facts.max_smem_bytes.val < lay.total_bytes.val := by scalar_tac

@@ -1622,4 +1622,42 @@ theorem accepted_hosted (S : Slice rime_graph.ranks.Schedule) (hfit : RanksFit S
   · exact .inl done
   · exact .inr (hosted_progress _ _ _ _ posted step)
 
+/-- A communicator is registered at its first selected collective in
+the static capture sequence. The predicate can exclude peer stores or
+groups whose offsets were not symmetric. It is common to the ranks. -/
+def FirstWindow (select : What → Prop) (schedule : List (Event What)) (e : ℕ) (d : What) : Prop :=
+  schedule[e]? = some (.collective d) ∧ select d ∧
+    ∀ j < e, ∀ c, schedule[j]? = some (.collective c) → select c →
+      c.group = d.group → c.ranks ≠ d.ranks
+
+/-- Window registration meetings have a common strict order on each
+rank. Every participant's first selected event for the group has
+the same meeting number, even with interleaved groups and loops. -/
+theorem accepted_window_order (S : Slice rime_graph.ranks.Schedule) (hfit : RanksFit S.val) :
+    rime_graph.ranks.agree S ⦃ o => o = .Ok () →
+      ∃ met : ℕ → ℕ → ℕ,
+        (∀ r < S.val.length, ∀ i j, i < j → j < (scheduleOf S.val r).length → met r i < met r j) ∧
+        ∀ select r, r < S.val.length → ∀ e d, FirstWindow select (scheduleOf S.val r) e d →
+          ∀ q ∈ d.ranks, ∃ f, FirstWindow select (scheduleOf S.val q) f d ∧ met q f = met r e ⦄ := by
+  refine WP.spec_mono (agree_spec S hfit) fun _ ho ok => ?_
+  obtain ⟨rk, st, hR, hM, hall⟩ := ho ok
+  have m := hM.meetings_of hR hall
+  refine ⟨meetingOf S.val st, fun r hr i j ij hj => m.rises r hr i j ij (Nat.le_of_lt hj), ?_⟩
+  intro select r hr e d first q member
+  have he := (List.getElem?_eq_some_iff.mp first.1).1
+  obtain ⟨hq, f, hf, same⟩ := m.all r hr e d first.1 q member
+  refine ⟨f, ⟨m.collective r hr q hq e he f hf same.symm d first.1, first.2.1, ?_⟩, same⟩
+  intro j earlier c atj selected group ranks
+  have mine : r ∈ c.ranks := by rw [ranks]; exact m.mine r hr e d first.1
+  obtain ⟨_, i, hi, eq⟩ := m.all q hq j c atj r mine
+  have at_i := m.collective q hq r hr j (lt_trans earlier hf) i hi eq.symm c atj
+  have before := m.rises q hq j f earlier (Nat.le_of_lt hf)
+  rw [← eq, same] at before
+  have lt : i < e := by
+    rcases Nat.lt_trichotomy i e with lt | equal | later
+    · exact lt
+    · subst i; exact False.elim (Nat.lt_irrefl _ before)
+    · exact False.elim (Nat.lt_asymm before (m.rises r hr e i later (Nat.le_of_lt hi)))
+  exact first.2.2 i lt c at_i selected group ranks
+
 end Rime.Graph.Ranks

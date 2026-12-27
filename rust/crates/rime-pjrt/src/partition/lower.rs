@@ -19,11 +19,11 @@ use crate::program::{
     Along, Binary, Body, Compare, Composite, Function, Gather, Literal, Node, Op, Program, Scatter, Shape, Value,
     is_worth_nothing, nothing,
 };
-use crate::sharding::{Axis, Grid, name};
+use crate::sharding::{Grid, name};
 
 /// `program`, which is flat, as each device does it, and the conditions that are the same on all devices because the
 /// program says so and not each device: by the first body of the loop or branch.
-pub(super) fn lower(program: &Program, layout: &Layout, grid: &Grid) -> Result<(Program, BTreeSet<usize>), Error> {
+pub(super) fn lower(program: &Program, layout: &Layout, grid: &Grid, per_rank: bool) -> Result<(Program, BTreeSet<usize>), Error> {
     let main = program.main();
     let to = Program {
         name: program.name.clone(),
@@ -37,7 +37,7 @@ pub(super) fn lower(program: &Program, layout: &Layout, grid: &Grid) -> Result<(
         links: program.links.clone(),
     };
     let mut writer =
-        Writer { from: program, layout, grid, to, scopes: Vec::new(), numbers: HashMap::new(), alone: Vec::new(), shared: BTreeSet::new() };
+        Writer { from: program, layout, grid, to, scopes: Vec::new(), numbers: HashMap::new(), per_rank, shared: BTreeSet::new() };
     let results = vec![None; main.results.len()];
     let (params, spaces) = (main.params.clone(), main.spaces.clone());
     writer.to.functions.push(Function { name: main.name.clone(), body: 0, params, results, spaces });
@@ -63,8 +63,9 @@ struct Writer<'p> {
     scopes: Vec<Scope>,
     /// Integers that depend on the device alone, by what each device has and by their extents.
     numbers: HashMap<(Vec<Vec<u64>>, Vec<u64>), Value>,
-    /// The axes along which devices do on their own what is being written, for each such part around it.
-    alone: Vec<Vec<Axis>>,
+    /// Device-local control flow requires evidence that each group of
+    /// exchanging ranks takes the same branch and number of turns.
+    per_rank: bool,
     shared: BTreeSet<usize>,
 }
 
@@ -110,7 +111,27 @@ impl Writer<'_> {
         let args = args.iter().map(|arg| self.define(*arg)).collect();
         self.nodes(of)?;
         let ends = ends.iter().enumerate().map(|(nth, value)| {
-            let held = self.layout.classes[results(nth)].held.clone();
+            let class = results(nth);
+            let held = self.layout.classes[class].held.clone();
+            if let Some(order) = self.layout.local_results.get(&class).filter(|order| !order.is_empty()) {
+                let whole = self.get(*value, &Held::whole(held.dims.len()))?;
+                let Shape { element, mut dims } = self.to.values[whole].clone();
+                let grid = self.grid;
+                let places = |axes: &[usize]| {
+                    let places = grid.places(axes);
+                    order.iter().map(|&r| places[r as usize]).collect::<Vec<_>>()
+                };
+                let mut inputs = vec![whole];
+                for (dim, axes) in dims.iter_mut().zip(&held.dims) {
+                    *dim /= self.grid.count(axes);
+                    let start = places(axes).into_iter().map(|p| p * *dim).collect();
+                    inputs.push(self.number(start));
+                }
+                let tile = self.op(0, Op::DynamicSlice, &inputs, (element, dims));
+                if held.shares.is_empty() { return Ok(tile); }
+                let shares = places(&held.shares.keys().copied().collect::<Vec<_>>());
+                return self.first_share(0, tile, shares);
+            }
             self.get(*value, &held)
         });
         let results = ends.collect::<Result<_, _>>()?;
@@ -167,8 +188,12 @@ impl Writer<'_> {
         if new.is_empty() {
             return Ok(value);
         }
+        self.first_share(scope, value, self.grid.places(&new))
+    }
+
+    fn first_share(&mut self, scope: usize, value: Value, places: Vec<u64>) -> Result<Value, Error> {
         let Shape { element, dims } = self.to.values[value].clone();
-        let place = self.number(self.grid.places(&new));
+        let place = self.number(places);
         let zero = self.constant(scope, Element::S64, 0);
         let is_first = self.op(scope, Op::Compare(Compare::Eq), &[place, zero], (Element::Pred, Vec::new()));
         let is_first = self.op(scope, Op::Broadcast { dims: Vec::new() }, &[is_first], (Element::Pred, dims.clone()));
@@ -286,7 +311,7 @@ impl Writer<'_> {
                     let last = self.from.bodies[*condition].results[0];
                     let condition = self.body(*condition, &|_| self.layout.of[&last])?;
                     let body = self.body(*body, &state)?;
-                    if self.alone.is_empty() {
+                    if !self.per_rank {
                         self.shared.insert(condition);
                     }
                     self.finish(Op::While { condition, body }, operands, &node.results);
@@ -295,7 +320,7 @@ impl Writer<'_> {
                     let index = self.get(node.operands[0], &Held::default())?;
                     let result = |nth: usize| self.layout.of[&node.results[nth]];
                     let bodies: Vec<usize> = bodies.iter().map(|body| self.body(*body, &result)).collect::<Result<_, _>>()?;
-                    if self.alone.is_empty() {
+                    if !self.per_rank {
                         self.shared.extend(bodies.first());
                     }
                     self.finish(Op::Case { bodies }, vec![index], &node.results);
@@ -307,9 +332,9 @@ impl Writer<'_> {
                         let own = self.get(*value, &inner.inside(&own_axes(sharding, manual, self.grid)))?;
                         self.know(*arg, inner, own);
                     }
-                    self.alone.push(manual.clone());
+                    let outer = std::mem::replace(&mut self.per_rank, true);
                     self.nodes(*body)?;
-                    self.alone.pop();
+                    self.per_rank = outer;
                     for ((value, result), sharding) in results.iter().zip(&node.results).zip(outputs) {
                         let said = self.layout.classes[self.layout.said[result]].held.clone();
                         let own = self.get(*value, &said)?;
@@ -338,10 +363,6 @@ impl Writer<'_> {
     /// Writes an operation on parts of its operands.
     fn site(&mut self, node: &Node, site: &Site) -> Result<(), Error> {
         let scope = self.innermost();
-        if self.alone.is_empty() && self.grid.devices > 1 && matches!(node.op, Op::Exchange(_) | Op::PartitionId) {
-            let name = if matches!(node.op, Op::PartitionId) { "partition_id" } else { "an exchange between devices" };
-            return Err(Error::unimplemented(format!("{name} outside `shard_map`")));
-        }
         let (division, by) = (&site.division, &site.rule.by);
         let along = &division.along;
         let operands = node.operands.iter().enumerate().map(|(nth, value)| self.get(*value, &site.needs(nth, division)));

@@ -2,11 +2,12 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
-use cuda_core::{Context, DriverError, ForeignOwner, sys};
+use cuda_core::{Context, DeviceAllocation, DriverError, ForeignOwner, IntoResult, sys};
 use rime_graph::{Group, Kind};
 
 use crate::nccl::{self, Handle, Nccl, Part, Peers};
 use crate::retire::{Retired, Retirement};
+use crate::workspace::OnePiece;
 use crate::{CommunicatorId, RuntimeError};
 
 /// Ranks that can exchange tensors, and this process's place among them.
@@ -15,6 +16,61 @@ use crate::{CommunicatorId, RuntimeError};
 /// Clones are one communicator. It is destroyed when the last is gone, and every graph that uses it.
 #[derive(Clone)]
 pub struct Communicator(Arc<Joined>);
+
+/// Kept by the graph after its captures and by all outstanding
+/// submissions. Deregistration is local, registration is collective.
+pub(crate) struct Window {
+    pub(crate) among: Communicator,
+    physical: sys::CUmemGenericAllocationHandle,
+    handle: Option<std::ptr::NonNull<c_void>>,
+}
+
+// SAFETY: only passed to NCCL on the capture thread and in Drop, with
+// exclusive ownership and the communicator locked.
+unsafe impl Send for Window {}
+
+impl Window {
+    /// Every rank has reserved a new physical handle on its communicator
+    /// and reported matching sizes and offsets before this call.
+    pub(crate) fn register(&mut self) -> Result<(), RuntimeError> {
+        let transport = self.among.transport()?;
+        transport.with(|active| {
+            let memory = &active.windows[&self.physical];
+            // SAFETY: the allocation is retained by this communicator.
+            // No other thread can register the same backing on it.
+            let raw = unsafe { transport.nccl.register(active.handle, memory.device_ptr(), memory.mapped()) }?;
+            self.handle = std::ptr::NonNull::new(raw);
+            Ok(())
+        })
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        let transport = self.among.0.transport.as_ref().expect("a registered communicator");
+        let ended = transport.with(|active| {
+            if let Some(window) = self.handle {
+                // SAFETY: like retirement, do not consume a deferred
+                // CUDA error while releasing a resource in Drop.
+                unsafe { sys::cuCtxSetCurrent(transport.context.cu_ctx()) }.result()?;
+                // SAFETY: all submissions have retired, and the mapping
+                // stays live until after this local deregistration.
+                unsafe { transport.nccl.deregister(active.handle, window.as_ptr()) }?;
+            }
+            active.windows.remove(&self.physical);
+            Ok(())
+        });
+        // Failed mappings remain owned until communicator retirement.
+        if let Err(RuntimeError::Driver(error)) = ended { transport.context.record_err(Err::<(), _>(error)); }
+    }
+}
+
+/// The transport retains each reserved allocation even if a deferred
+/// error or abort prevents deregistration after graph destruction.
+pub(crate) struct Active {
+    pub(crate) handle: Handle,
+    windows: std::collections::HashMap<sys::CUmemGenericAllocationHandle, Arc<OnePiece>>,
+}
 
 struct Joined {
     group: Group,
@@ -26,11 +82,16 @@ struct Joined {
 struct Transport {
     nccl: &'static Nccl,
     /// NCCL takes one call at a time. There is none once it was aborted.
-    handle: Mutex<Option<Handle>>,
+    handle: Mutex<Option<Active>>,
     /// The first call that failed, with NCCL's code for it. After one a communicator can only be aborted.
-    failed: OnceLock<(&'static str, i32)>,
+    failed: OnceLock<Failure>,
     context: Arc<Context>,
     end: End,
+}
+
+enum Failure {
+    Nccl(&'static str, i32),
+    Driver(DriverError),
 }
 
 /// What happens to a communicator that is let go of.
@@ -168,7 +229,7 @@ impl Communicator {
     ) -> Self {
         let transport = Transport {
             nccl,
-            handle: Mutex::new(Some(handle)),
+            handle: Mutex::new(Some(Active { handle, windows: Default::default() })),
             failed: OnceLock::new(),
             context: context.clone(),
             end,
@@ -193,13 +254,32 @@ impl Communicator {
         self.transport()?.status()
     }
 
+    /// NCCL 2.29 skips its internal rendezvous on a physical cache
+    /// hit. Offer only an allocation whose registration will be fresh
+    /// everywhere. Borrowed handles have an external registration and
+    /// abort lifecycle that this transport does not own.
+    pub(crate) fn reserve(&self, memory: &Arc<OnePiece>) -> Result<Option<Window>, RuntimeError> {
+        let transport = self.transport()?;
+        if !matches!(transport.end, End::Destroy(_)) { return Ok(None); }
+        let mut result = None;
+        transport.with(|active| {
+            let physical = memory.physical();
+            if let std::collections::hash_map::Entry::Vacant(slot) = active.windows.entry(physical) {
+                slot.insert(memory.clone());
+                result = Some(Window { among: self.clone(), physical, handle: None });
+            }
+            Ok(())
+        })?;
+        Ok(result)
+    }
+
     /// Ends the collectives that wait for a rank which will not come, whose results are then anything. It is of no
     /// more use after that, as after an error. A borrowed one is only marked so, for its owner to abort.
     pub fn abort(&self) {
         let Some(transport) = &self.0.transport else { return };
         let mut handle = transport.handle.lock().unwrap_or_else(PoisonError::into_inner);
         // Where it has met an error already, that stays.
-        let _ = transport.failed.set(("ncclCommAbort", nccl::REMOTE_ERROR));
+        let _ = transport.failed.set(Failure::Nccl("ncclCommAbort", nccl::REMOTE_ERROR));
         if matches!(transport.end, End::Destroy(_)) {
             transport.retire(handle.take());
         }
@@ -234,7 +314,7 @@ impl Communicator {
             gets: (from.get(self.0.own).copied()).filter(|&giver| giver < from.len()),
         };
         // SAFETY: the handle is live until `self` is dropped, and no other thread uses it now.
-        transport.with(|handle| unsafe { transport.nccl.collective(handle, kind, peers, parts, stream) })
+        transport.with(|active| unsafe { transport.nccl.collective(active.handle, kind, peers, parts, stream) })
     }
 
     fn transport(&self) -> Result<&Transport, RuntimeError> {
@@ -251,32 +331,34 @@ impl Communicator {
 impl Transport {
     fn status(&self) -> Result<(), RuntimeError> {
         // SAFETY: the handle is live until `self` is dropped.
-        self.with(|handle| unsafe { self.nccl.status(handle) })
+        self.with(|active| unsafe { self.nccl.status(active.handle) })
     }
 
     fn check(&self) -> Result<(), RuntimeError> {
         match self.failed.get() {
-            Some(&(call, code)) => self.nccl.check(call, code),
+            Some(&Failure::Nccl(call, code)) => self.nccl.check(call, code),
+            Some(&Failure::Driver(error)) => Err(error.into()),
             None => Ok(()),
         }
     }
 
     fn with(
         &self,
-        call: impl FnOnce(Handle) -> Result<(), RuntimeError>,
+        call: impl FnOnce(&mut Active) -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
-        let handle = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut handle = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
         self.check()?;
-        let outcome = handle.map_or(Ok(()), call);
-        if let Err(RuntimeError::Nccl { call, code, .. }) = outcome {
-            // It is unset, as was just checked, and set only here, by one thread at a time.
-            let _ = self.failed.set((call, code));
+        let outcome = handle.as_mut().map_or(Ok(()), call);
+        match &outcome {
+            Err(RuntimeError::Nccl { call, code, .. }) => { let _ = self.failed.set(Failure::Nccl(call, *code)); }
+            Err(RuntimeError::Driver(error)) => { let _ = self.failed.set(Failure::Driver(*error)); }
+            _ => {}
         }
         outcome
     }
 
     /// Has the communicator's own thread end it.
-    fn retire(&self, handle: Option<Handle>) {
+    fn retire(&self, handle: Option<Active>) {
         if let (End::Destroy(retirement), Some(handle)) = (&self.end, handle) {
             let failed = self.failed.get().is_some();
             let context = self.context.clone();
