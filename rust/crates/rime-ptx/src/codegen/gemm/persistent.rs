@@ -3541,11 +3541,14 @@ fn plan_pair<'a>(
             &spec.req, tile, &facts, spec.b_kn, hooks, pair,
         );
         if let Some(whole) = whole {
-            let faster = match (seconds(&whole, false)?, seconds(&plan, true)?) {
-                (Some(single), Some(split)) => split < single,
-                _ => finished_splits(sums_spec.req, plan, facts),
-            };
-            if !faster {
+            let times = (seconds(&whole, false)?, seconds(&plan, true)?);
+            // A tile that saves only its last partial wave must still
+            // pay the wave of reads in its finish. A split can win
+            // only if it shortens its own walk including those reads
+            // and beats the best direct launch in elapsed time.
+            if !finished_splits(sums_spec.req, plan, facts)
+                || matches!(times, (Some(single), Some(split)) if split >= single)
+            {
                 return Ok(None);
             }
         }

@@ -777,10 +777,6 @@ fn gemm_work(
     let per_piece_prod = 128 / req.dtype.element_bits();
     let narrow_conv = if matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16) { 0.5 } else { 1.0 };
     let mut moved = 0.0;
-    let mut extra_int_ops = 0.0;
-    let mut extra_fp_ops = 0.0;
-    let mut extra_special_ops = 0.0;
-    let mut extra_convs = 0.0;
     let mut extra_l2_bytes = 0.0;
     let mut producer_work = Work::default();
     let mut copier_threads = 0u32;
@@ -838,7 +834,7 @@ fn gemm_work(
                 }
                 // Base raw-slot settle: `shf.r.clamp` alignment shift (`ld.shared`/`st.shared` are
                 // priced on the shared-memory pipe via `producer_work.shared_bytes`, not `control`).
-                extra_int_ops += 0.5 * staged_elems;
+                producer_work.integer_operations += 0.5 * staged_elems;
                 producer_work.shared_bytes += 2.0 * lying_bytes;
                 if let Some(raw_op) = raw {
                     let prof = HookReadProfile::from_read(
@@ -876,19 +872,15 @@ fn gemm_work(
                     let sp_e = prof.special_ops * staged_elems;
                     let cv_e = (widen_conv + narrow_conv + prof.convs) * staged_elems;
                     let sb_e = prof.side_bytes * staged_elems;
-                    extra_int_ops += int_e;
-                    extra_fp_ops += fp_e;
-                    extra_special_ops += sp_e;
-                    extra_convs += cv_e;
+                    producer_work.integer_operations += int_e;
+                    producer_work.operations += fp_e;
+                    producer_work.exponentials += sp_e;
+                    producer_work.conversions += cv_e;
                     extra_l2_bytes += sb_e;
                     l1_stall_ops += prof.l1_stall_ops * staged_elems;
                     l2_stall_ops += prof.l2_stall_ops * staged_elems;
                 }
             }
-            producer_work.integer_operations = extra_int_ops;
-            producer_work.operations = extra_fp_ops;
-            producer_work.exponentials = extra_special_ops;
-            producer_work.conversions = extra_convs;
             producer_work.l2_bytes = extra_l2_bytes;
         }
     } else if req.kind.is_tgmm() {
@@ -905,7 +897,7 @@ fn gemm_work(
                 // `emit_tgmm_transpose_stage` computes transpose indices and writes zero/value SMEM on every
                 // padded slot (`staged / element`), while hooks execute only on in-bounds elements.
                 let staged_elems = staged / element;
-                extra_int_ops = if core_matrix { 6.0 } else { 3.0 } * staged_elems;
+                producer_work.integer_operations = if core_matrix { 6.0 } else { 3.0 } * staged_elems;
                 // Scalar per-element shared stores (`st.shared.u16`/`u8`/`u32`) serialize across bank width vs TMA.
                 moved = 0.5 * staged;
                 for (raw, hook_read, valid, op_cols) in [
@@ -922,10 +914,10 @@ fn gemm_work(
                             0.0,
                             l2_miss_frac,
                         );
-                        extra_fp_ops += prof.fp_ops * valid;
-                        extra_special_ops += prof.special_ops * valid;
-                        extra_int_ops += prof.int_ops * valid;
-                        extra_convs += (2.0 + prof.convs) * valid;
+                        producer_work.operations += prof.fp_ops * valid;
+                        producer_work.exponentials += prof.special_ops * valid;
+                        producer_work.integer_operations += prof.int_ops * valid;
+                        producer_work.conversions += (2.0 + prof.convs) * valid;
                         extra_l2_bytes += prof.side_bytes * valid;
                     }
                 }
@@ -984,11 +976,11 @@ fn gemm_work(
                         };
                         // Direct `ld.global.v4` -> widen -> hook -> `cvt.rn.*x2` -> `st.shared.v4`
                         // (no raw-slot `ld.shared` + `shf.r.clamp` funnel-shift round trip).
-                        extra_int_ops += (widen_int + prof.int_ops) * vec_elems
+                        producer_work.integer_operations += (widen_int + prof.int_ops) * vec_elems
                             + (2.5 + prof.int_ops) * scalar_elems;
-                        extra_fp_ops += prof.fp_ops * valid;
-                        extra_special_ops += prof.special_ops * valid;
-                        extra_convs += (unpack_conv + narrow_conv + prof.convs) * vec_elems
+                        producer_work.operations += prof.fp_ops * valid;
+                        producer_work.exponentials += prof.special_ops * valid;
+                        producer_work.conversions += (unpack_conv + narrow_conv + prof.convs) * vec_elems
                             + (2.0 + prof.convs) * scalar_elems;
                         extra_l2_bytes += prof.side_bytes * valid;
                         l1_stall_ops += prof.l1_stall_ops * valid;
@@ -996,10 +988,6 @@ fn gemm_work(
                         copied_op_bytes += lying_bytes;
                     }
                 }
-                producer_work.integer_operations = extra_int_ops;
-                producer_work.operations = extra_fp_ops;
-                producer_work.exponentials = extra_special_ops;
-                producer_work.conversions = extra_convs;
                 producer_work.shared_bytes = copied_op_bytes;
                 producer_work.l2_bytes = copied_op_bytes + extra_l2_bytes;
             }
@@ -1032,11 +1020,14 @@ fn gemm_work(
     Some(Work {
         device_bytes: operands + result + aggregate_side_bytes as f64,
         l2_bytes: a_lying + b_lying + result + extra_l2_bytes,
-        shared_bytes: staged + 2.0 * moved,
-        integer_operations: tensor.integer_operations + extra_int_ops,
-        operations: tensor.operations + extra_fp_ops,
-        exponentials: tensor.exponentials + extra_special_ops,
-        conversions: tensor.conversions + extra_convs,
+        // Both the copy into shared memory and the tensor core's
+        // read cross the data path. A raw slot adds a second pair.
+        shared_bytes: 2.0 * (staged + moved),
+        control: tensor.control + producer_work.control,
+        integer_operations: tensor.integer_operations + producer_work.integer_operations,
+        operations: tensor.operations + producer_work.operations,
+        exponentials: tensor.exponentials + producer_work.exponentials,
+        conversions: tensor.conversions + producer_work.conversions,
         kernels: 1.0,
         chains,
         ..tensor
