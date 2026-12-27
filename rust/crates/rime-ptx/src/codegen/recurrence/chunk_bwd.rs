@@ -565,12 +565,122 @@ pub(super) fn emit_non_bw_lane_setup(body: &mut Vec<String>) {
 /// The four warps of the chunk's tensor-core tile.
 pub(super) const THREADS: u32 = 128;
 
-/// A thread's four vectors of fp32 state. All four loads issue before
-/// the lane narrows any row for the readout's tensor cores.
-pub(super) const STAGE_F32: [&str; 16] = [
+/// The inputs that replace a live tile. Their loads can overlap in
+/// registers before they take ownership of the previous matrix's bytes.
+#[derive(Clone, Copy)]
+pub(super) enum Staged {
+    Narrow,
+    Wide(MmaDType),
+    Exponents,
+}
+
+/// The 16-byte loads each thread of a tile's staging (`emit_stage_tile`) has in flight before it stores the first, so
+/// it waits on global memory once a batch rather than once an element.
+const STAGE_LOADS: usize = 4;
+
+/// The registers a tile's staging loads into (`emit_stage_tile`), four words a load for `STAGE_LOADS` loads: fp32 for
+/// a wide tile's states, 32-bit words of 16-bit pairs for a narrow tile's tokens; the index of a thread's load and
+/// whether it reads the tile.
+pub(super) const STAGE_F32: [&str; 4 * STAGE_LOADS] = [
     "%f_sg0", "%f_sg1", "%f_sg2", "%f_sg3", "%f_sg4", "%f_sg5", "%f_sg6", "%f_sg7", "%f_sg8", "%f_sg9", "%f_sg10",
     "%f_sg11", "%f_sg12", "%f_sg13", "%f_sg14", "%f_sg15",
 ];
+pub(super) const STAGE_B32: [&str; 4 * STAGE_LOADS] = [
+    "%r_sg0", "%r_sg1", "%r_sg2", "%r_sg3", "%r_sg4", "%r_sg5", "%r_sg6", "%r_sg7", "%r_sg8", "%r_sg9", "%r_sg10",
+    "%r_sg11", "%r_sg12", "%r_sg13", "%r_sg14", "%r_sg15",
+];
+pub(super) const STAGE_U32: [&str; 1] = ["%r_sgv"];
+pub(super) const STAGE_PRED: [&str; 1] = ["%p_sg"];
+
+/// Stages a `[rows, cols]` tile of global memory at `gmem_base_reg`, rows `g_stride_elems` elements apart, into
+/// shared memory at `smem_dst_reg` in core-matrix or row-major layout, rows of `smem_cols` 16-bit elements: the
+/// elements `staged` names, zero past `cols` and in the rows from `valid` on (an immediate, or a register: a tail's
+/// tokens). A load moves 16 bytes (eight narrow elements, four wide), each of the CTA's `threads` issuing
+/// `STAGE_LOADS` of them before it stores the first; `cols`, `smem_cols` and `g_stride_elems` are whole loads and
+/// the base is 16-byte aligned.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_stage_tile(
+    body: &mut Vec<String>,
+    staged: Staged,
+    gmem_base_reg: &str,
+    smem_dst_reg: &str,
+    (rows, valid): (u32, &str),
+    (cols, smem_cols): (u32, u32),
+    g_stride_elems: u64,
+    core_matrix: bool,
+    threads: u32,
+    tag: &str,
+) {
+    let (per, elem_bytes, words, ty) = match staged {
+        Staged::Narrow => (8, 2, &STAGE_B32, "b32"),
+        Staged::Wide(_) | Staged::Exponents => (4, 4, &STAGE_F32, "f32"),
+    };
+    let (loads, smem_row_bytes) = (smem_cols / per, smem_cols * 2);
+    let total = rows * loads;
+    let batch = STAGE_LOADS as u32;
+    // `%r_sgv`, a thread's `u`-th load of the batch from `%r_i`; its row `%r_lr` and first column `%r_lc`.
+    let place = |body: &mut Vec<String>, u: u32| {
+        body.push(format!("add.u32 %r_sgv, %r_i, {};", u * threads));
+        body.push(format!("div.u32 %r_lr, %r_sgv, {loads};"));
+        body.push(format!("rem.u32 %r_lc, %r_sgv, {loads};"));
+        body.push(format!("mul.lo.u32 %r_lc, %r_lc, {per};"));
+    };
+    let held = |u: u32| -> [&str; 4] { std::array::from_fn(|w| words[u as usize * 4 + w]) };
+    body.push("mov.u32 %r_i, %r_tid;".into());
+    body.push(format!("L_ST_{tag}:"));
+    body.push(format!("setp.ge.u32 %p_done, %r_i, {total};"));
+    body.push(format!("@%p_done bra L_STE_{tag};"));
+    // The batch's loads, each zero where it reads none of the tile.
+    for u in 0..batch {
+        place(body, u);
+        for word in held(u) {
+            body.push(if ty == "f32" { format!("mov.f32 {word}, 0f00000000;") } else { format!("mov.b32 {word}, 0;") });
+        }
+        body.push(format!("setp.lt.u32 %p_sg, %r_sgv, {total};"));
+        if matches!(staged, Staged::Exponents) {
+            body.push(format!("min.u32 %r_lr, %r_lr, {valid};"));
+        } else {
+            body.push(format!("setp.lt.u32 %p_in, %r_lr, {valid};"));
+            body.push("and.pred %p_sg, %p_sg, %p_in;".into());
+        }
+        if cols < smem_cols {
+            body.push(format!("setp.lt.u32 %p_in, %r_lc, {cols};"));
+            body.push("and.pred %p_sg, %p_sg, %p_in;".into());
+        }
+        body.push("cvt.u64.u32 %rd_off, %r_lr;".into());
+        body.push(format!("mul.lo.u64 %rd_off, %rd_off, {};", g_stride_elems * elem_bytes));
+        body.push(format!("add.u64 %rd_ptr, {gmem_base_reg}, %rd_off;"));
+        body.push(format!("mul.wide.u32 %rd_off, %r_lc, {elem_bytes};"));
+        body.push("add.u64 %rd_ptr, %rd_ptr, %rd_off;".into());
+        let [w0, w1, w2, w3] = held(u);
+        body.push(format!("@%p_sg ld.global.v4.{ty} {{{w0}, {w1}, {w2}, {w3}}}, [%rd_ptr];"));
+    }
+    // Then their stores: a narrow load's 16 bytes as they are, a wide one's four floats as four 16-bit elements.
+    for u in 0..batch {
+        place(body, u);
+        body.push(format!("setp.lt.u32 %p_sg, %r_sgv, {total};"));
+        if matches!(staged, Staged::Exponents) {
+            body.push(format!("mad.lo.u32 %r_saddr, %r_sgv, 16, {smem_dst_reg};"));
+        } else {
+            body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
+            emit_tile_addr(body, core_matrix, smem_dst_reg, "%r_lr", "%r_lcb", smem_row_bytes);
+        }
+        let [w0, w1, w2, w3] = held(u);
+        match staged {
+            Staged::Narrow | Staged::Exponents => {
+                body.push(format!("@%p_sg st.shared.v4.b32 [%r_saddr], {{{w0}, {w1}, {w2}, {w3}}};"));
+            }
+            Staged::Wide(dtype) => {
+                emit_pack_quad(body, [w0, w1, w2, w3], dtype);
+                body.push("@%p_sg st.shared.v2.b32 [%r_saddr], {%r_pk0, %r_pk1};".into());
+            }
+        }
+    }
+    body.push(format!("add.u32 %r_i, %r_i, {};", batch * threads));
+    body.push(format!("bra L_ST_{tag};"));
+    body.push(format!("L_STE_{tag}:"));
+}
+
 
 pub(super) const COPY_U32: [&str; 3] = ["%r_cp", "%r_src_sz", "%r_lr_src"];
 pub(super) const COPY_PRED: [&str; 2] = ["%p_cp_done", "%p_cp_row"];
@@ -682,32 +792,6 @@ pub(super) fn emit_copy_rows(
     }
 }
 
-/// The current chunk's token matrices use the same layout as the state
-/// walk. Each tile commits as one group so independent copies can issue
-/// before the first wait.
-pub(super) fn copy_tokens(
-    body: &mut Vec<String>, core: bool, src: &str, dst: &str, (cols, pitch): (u32, u32), stride: u64, tag: &str,
-) {
-    emit_copy_rows(body, src, dst, CHUNK, cols * 2, pitch * 2, stride * 2, CopyOrder::Matrix { core },
-                   Tail::Zeros("%r_valid"), THREADS, tag);
-    body.push("cp.async.commit_group;".into());
-}
-
-pub(super) fn copy_exponents(body: &mut Vec<String>, src: &str, cols: u32, stride: u64, tag: &str) {
-    emit_copy_rows(body, src, "%r_g_addr", CHUNK, cols * 4, cols * 4, stride * 4, CopyOrder::Linear,
-                   Tail::Last("%r_last"), THREADS, tag);
-    body.push("cp.async.commit_group;".into());
-}
-
-/// The copy wait orders each lane's writes. Publish them to the other
-/// warps and, where needed, the tensor cores' asynchronous proxy.
-pub(super) fn publish_copies(body: &mut Vec<String>, core: bool) {
-    body.push("cp.async.wait_group 0;".into());
-    if core {
-        body.push("fence.proxy.async.shared::cta;".into());
-    }
-    body.push("bar.sync 0;".into());
-}
 
 /// Where a product accumulates: tensor memory from the column in register `column` on Blackwell DC, and the
 /// registers numbered from `registers` elsewhere.
@@ -1891,8 +1975,14 @@ pub fn emit_scaled_query_adjoint(
             if start != 0 {
                 body.push(format!("add.u64 %rd_load_src, %rd_load_src, {};", start * 2));
             }
-            copy_tokens(body, core_matrix, "%rd_load_src", dest, columns, token_stride(hv, width), tag);
-            publish_copies(body, core_matrix);
+            emit_stage_tile(
+                body, Staged::Narrow, "%rd_load_src", dest, (c, "%r_valid"), columns,
+                token_stride(hv, width), core_matrix, threads, tag,
+            );
+            if core_matrix {
+                body.push("fence.proxy.async.shared::cta;".into());
+            }
+            body.push("bar.sync 0;".into());
         };
         if late_do {
             delayed(body, "%rd_do_v", "%r_do_addr", dv, (bv, bv), 0, "DO");
@@ -2140,6 +2230,9 @@ pub fn emit_scaled_query_adjoint(
         PtxRegDecl::named(PtxType::F32, &STAGE_F32[..12]),
         PtxRegDecl::named(PtxType::Pred, &COPY_PRED),
         PtxRegDecl::named(PtxType::U32, &COPY_U32),
+        PtxRegDecl::named(PtxType::U32, &STAGE_U32),
+        PtxRegDecl::named(PtxType::Pred, &STAGE_PRED),
+        PtxRegDecl::named(PtxType::B32, &STAGE_B32),
         PtxRegDecl::named(
             PtxType::Pred,
             &[
@@ -2845,7 +2938,9 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("bar.sync 0;".into());
     };
     let tokens = |body: &mut Vec<String>, src, dst, label| {
-        copy_tokens(body, core_matrix, src, dst, (vq, vq), token_stride(hv, dv), label);
+        emit_stage_tile(body, Staged::Narrow, src, dst, (c, "%r_valid"), (vq, vq), token_stride(hv, dv),
+                        core_matrix, threads, label);
+        publish(body);
     };
     let product = |body: &mut Vec<String>, op, dst, sign, adjoint, columns| {
         for offset in (0..columns).step_by(64) {
@@ -2878,28 +2973,19 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             }
         }
     };
-    // Overlap the first token matrix with H and dH. The two states
-    // occupy B and the future gate tile, leaving A free throughout.
+    pairs.stage(&mut body, req);
     if req.delta_rule {
         body.push("add.u64 %rd_dvn_v, %rd_dvn_c, %rd_voff_16;".into());
         tokens(&mut body, "%rd_dvn_v", "%r_sa_addr", "DVNV");
-    } else {
-        tokens(&mut body, "%rd_do_v", "%r_sa_addr", "DOV");
-    }
-    pairs.stage(&mut body, req);
-    publish_copies(&mut body, core_matrix);
-    if req.delta_rule {
         if single {
             head(&mut body, hv, "%r_h", &["dw"]);
             body.push("mov.u64 %rd_dst, %rd_dw_c;".into());
         }
         product(&mut body, "DW_INT", "%r_dw_addr", SmemAccumMode::Sub, false, dk);
-        tokens(&mut body, "%rd_do_v", "%r_sa_addr", "DOV");
-        publish_copies(&mut body, core_matrix);
     }
+    tokens(&mut body, "%rd_do_v", "%r_sa_addr", "DOV");
     product(&mut body, "DQ_INT", "%r_dq_addr", SmemAccumMode::Add, false, dk);
     tokens(&mut body, "%rd_vn_v", "%r_sb_addr", "VNV");
-    publish_copies(&mut body, core_matrix);
     if striped {
         body.push("@!%p_first_stripe bra L_DS_HELD;".into());
     }
@@ -2913,14 +2999,6 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     body.push("L_VLOOP_END:".into());
     if decays {
         pairs.finish(&mut body);
-    }
-    // Both staging areas have retired. Fetch Q and K while reading the
-    // gates and forming the pointers to the gradient rows.
-    head(&mut body, hk, "%r_hk", &["q", "k"]);
-    for (src, dst, tag) in [("%rd_q_c", "%r_sa_addr", "QC"), ("%rd_k_c", "%r_sb_addr", "KC")] {
-        copy_tokens(&mut body, core_matrix, src, dst, (dk, dk), token_stride(hk, width), tag);
-    }
-    if decays {
         // Only now can the exponents replace the last packed adjoint.
         if matches!(req.decay, DecayKind::PerHead) {
             body.push(format!("mul.lo.u64 %rd_g_c, %rd_bht, {};", token_stride(hv, 1) * 4));
@@ -2942,11 +3020,28 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             body.push(format!("mul.lo.u64 %rd_g_c, %rd_bht, {};", token_stride(hv, width) * 4));
             body.push("add.u64 %rd_dg_c, %rd_dg, %rd_g_c;".into());
             body.push("add.u64 %rd_g_c, %rd_g, %rd_g_c;".into());
-            copy_exponents(&mut body, "%rd_g_c", dk, token_stride(hv, width), "GPKD");
+            emit_stage_tile(&mut body, Staged::Exponents, "%rd_g_c", "%r_g_addr", (c, "%r_last"), (dk, dk),
+                            token_stride(hv, width), false, threads, "GPKD");
         }
+        body.push("bar.sync 0;".into());
     }
+
+    // Only a direct dW store needs a token pointer beside the packed adjoint.
+    head(&mut body, hk, "%r_hk", &["q", "k"]);
     head(&mut body, hv, "%r_h", if held_dw { &["dq", "dk", "dw"] } else { &["dq", "dk"] });
-    publish_copies(&mut body, core_matrix);
+    // 2. Scale inter-chunk `dQ_inter[i, d] *= exp2(gq[i, d])` (the readout's query exponent), `dK_inter[i, d] *=
+    //    exp2(g_end[d] - g[i, d])`, and stage `Q_c[C, dk]` into `stage_a` and `K_c[C, dk]` into `stage_b`: a packed
+    //    chunk's `dQ_inter` past its first document zero (the entering state its first document's) and `dK_inter`
+    //    before its last document zero (the leaving state its last's).
+    emit_stage_tile(
+        &mut body, Staged::Narrow, "%rd_q_c", "%r_sa_addr", (c, "%r_valid"), (dk, dk), token_stride(hk, width), core_matrix,
+        plan.threads_per_block, "QC",
+    );
+    emit_stage_tile(
+        &mut body, Staged::Narrow, "%rd_k_c", "%r_sb_addr", (c, "%r_valid"), (dk, dk), token_stride(hk, width), core_matrix,
+        plan.threads_per_block, "KC",
+    );
+    publish(&mut body);
     if decays || documents {
         scale_inter(&mut body, spec, core_matrix, dk, c, threads / 32);
         body.push("bar.sync 0;".into());
@@ -3117,6 +3212,9 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         PtxRegDecl::named(PtxType::F32, &SPAN_F32),
         PtxRegDecl::named(PtxType::Pred, &COPY_PRED),
         PtxRegDecl::named(PtxType::U32, &COPY_U32),
+        PtxRegDecl::named(PtxType::U32, &STAGE_U32),
+        PtxRegDecl::named(PtxType::Pred, &STAGE_PRED),
+        PtxRegDecl::named(PtxType::B32, &STAGE_B32),
         PtxRegDecl::named(PtxType::F32, &STAGE_F32),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
