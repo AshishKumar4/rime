@@ -682,6 +682,7 @@ impl Fuser<'_> {
                 | Op::Gather(_)
                 | Op::Scatter(Scatter { by: None, .. })
                 | Op::Merge { .. }
+                | Op::Barrier
         )
             || is_free(&node.op) && !matches!(node.op, Op::Convert | Op::Iota { .. });
         let known = if moves { stored } else { ty };
@@ -886,6 +887,12 @@ impl Fuser<'_> {
     /// Has `part` compute `nodes`, all of them on scalars.
     fn scalars(&self, part: &mut Open, nodes: &[Node]) {
         for node in nodes {
+            if matches!(node.op, Op::Barrier) {
+                for (&operand, &result) in node.operands.iter().zip(&node.results) {
+                    part.known.insert((result, Vec::new()), Made::Same((operand, Vec::new())));
+                }
+                continue;
+            }
             let (operands, result) = (self.shapes(&node.operands), self.shape(node.results[0]));
             part.compute(node, Vec::new(), &operands, result);
         }
@@ -1297,11 +1304,15 @@ impl Pass<'_, '_> {
     }
 
     fn node(&mut self, node: &Node) {
-        // A two-lane view of complex storage has twice the element
-        // count. Bind it at its original address before index fusion.
-        if let (Op::Reshape, [source], [result]) = (&node.op, &node.operands[..], &node.results[..])
-            && (self.shape(*source).element == Element::C128 || self.shape(*result).element == Element::C128
-                || self.shape(*source).element != self.shape(*result).element)
+        // A view whose element width or lane count differs from its source shares the
+        // exact same byte buffer; bind it at its original address before index fusion.
+        if let (Op::Reshape | Op::Bitcast | Op::BitcastBytes, [source], [result]) =
+            (&node.op, &node.operands[..], &node.results[..])
+            && (matches!(node.op, Op::BitcastBytes)
+                || self.shape(*source).element == Element::C128
+                || self.shape(*result).element == Element::C128
+                || (matches!(node.op, Op::Reshape)
+                    && self.shape(*source).element != self.shape(*result).element))
         {
             self.fuser.views.same.insert(*result, *source);
             self.needed.insert(*source);

@@ -10,7 +10,7 @@ mod orderly;
 mod qr;
 pub(crate) use eigh::Eigen;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rime_xla::loops::{BLOCK, sort_passes};
 use rime_xla::wire::DeviceTarget;
@@ -1759,6 +1759,135 @@ impl Maker<'_> {
 
 // --- for devices --------------------------------------------------------------------------------
 
+/// Rewrites `f32` matrix products whose operands are lossless widenings (`Op::Convert`) from the
+/// same 16-bit float (`bf16` or `f16`, optionally followed by layout-only `Reshape`/`Transpose`
+/// views) directly onto those 16-bit operands with `f32` accumulation. Every `bf16 * bf16` or
+/// `f16 * f16` product is exact in `f32`, so tensor-core accumulation is exact per product even
+/// under `HIGHEST` precision while avoiding wide weight materialization and scalar fallback loops.
+pub(crate) fn narrow_exact_dots(program: &mut Program) {
+    #[derive(Clone)]
+    enum Move {
+        Reshape(Vec<u64>),
+        Transpose(Vec<usize>, Vec<u64>),
+    }
+
+    fn peel(
+        value: Value,
+        defs: &HashMap<Value, &Node>,
+        values: &[Shape],
+    ) -> Option<(Value, Element, Vec<Move>)> {
+        let mut moves = Vec::new();
+        let mut cur = value;
+        for _ in 0..8 {
+            let node = defs.get(&cur)?;
+            match (&node.op, &node.operands[..]) {
+                (Op::Convert, &[src])
+                    if matches!(values[src].element, Element::Bf16 | Element::F16)
+                        && values[cur].element == Element::F32 =>
+                {
+                    moves.reverse();
+                    return Some((src, values[src].element, moves));
+                }
+                (Op::Reshape, &[src]) => {
+                    moves.push(Move::Reshape(values[cur].dims.clone()));
+                    cur = src;
+                }
+                (Op::Transpose { dims }, &[src]) => {
+                    moves.push(Move::Transpose(dims.clone(), values[cur].dims.clone()));
+                    cur = src;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    for body in 0..program.bodies.len() {
+        let old = std::mem::take(&mut program.bodies[body].nodes);
+        let defs: HashMap<Value, &Node> = old
+            .iter()
+            .filter_map(|node| match &node.results[..] {
+                &[res] => Some((res, node)),
+                _ => None,
+            })
+            .collect();
+        let mut rewritten = Vec::with_capacity(old.len());
+        for node in &old {
+            if let (Op::Dot(dot), &[a, b], &[out]) = (&node.op, &node.operands[..], &node.results[..])
+                && program.values[a].element == Element::F32
+                && program.values[b].element == Element::F32
+                && matches!(dot.accumulator, None | Some(Element::F32))
+                && matches!(program.values[out].element, Element::F32 | Element::Bf16 | Element::F16)
+                && let (Some((a_src, a_el, a_moves)), Some((b_src, b_el, b_moves))) =
+                    (peel(a, &defs, &program.values), peel(b, &defs, &program.values))
+                && a_el == b_el
+            {
+                let (rank_a, rank_b) = (program.values[a].dims.len(), program.values[b].dims.len());
+                let mut replay = |mut v: Value, moves: Vec<Move>| -> Value {
+                    for mv in moves {
+                        let (op, dims) = match mv {
+                            Move::Reshape(dims) => (Op::Reshape, dims),
+                            Move::Transpose(perm, dims) => (Op::Transpose { dims: perm }, dims),
+                        };
+                        let res = program.values.len();
+                        program.values.push(Shape { element: a_el, dims });
+                        rewritten.push(Node {
+                            op,
+                            operands: vec![v],
+                            results: vec![res],
+                            captures: Vec::new(),
+                        });
+                        v = res;
+                    }
+                    v
+                };
+                let mut narrow_dot = Dot { accumulator: Some(Element::F32), ..dot.clone() };
+                // Absorb any trailing transpose on `a` or `b` directly into `dot`'s batch/contract
+                // axes when the free axes stay in ascending order, avoiding an intermediate transpose
+                // kernel (for example `dot(convert(x), transpose(convert(w), [1, 0]))`).
+                let absorb_tail = |moves: &mut Vec<Move>,
+                                   dot: &mut Dot,
+                                   is_rhs: bool,
+                                   rank_a: usize,
+                                   rank_b: usize| {
+                    while let Some(Move::Transpose(perm, _)) = moves.last() {
+                        let (a_free, b_free) = dot.free(rank_a, rank_b);
+                        let free = if is_rhs { &b_free } else { &a_free };
+                        let mapped_free: Vec<usize> = free.iter().map(|&d| perm[d]).collect();
+                        if !mapped_free.windows(2).all(|w| w[0] < w[1]) {
+                            break;
+                        }
+                        let Some(Move::Transpose(perm, _)) = moves.pop() else { unreachable!() };
+                        if is_rhs {
+                            for (_, j) in dot.batch.iter_mut().chain(&mut dot.contract) {
+                                *j = perm[*j];
+                            }
+                        } else {
+                            for (i, _) in dot.batch.iter_mut().chain(&mut dot.contract) {
+                                *i = perm[*i];
+                            }
+                        }
+                    }
+                };
+                let (mut a_moves, mut b_moves) = (a_moves, b_moves);
+                absorb_tail(&mut a_moves, &mut narrow_dot, false, rank_a, rank_b);
+                absorb_tail(&mut b_moves, &mut narrow_dot, true, rank_a, rank_b);
+                let a_narrow = replay(a_src, a_moves);
+                let b_narrow = replay(b_src, b_moves);
+                rewritten.push(Node {
+                    op: Op::Dot(narrow_dot),
+                    operands: vec![a_narrow, b_narrow],
+                    results: node.results.clone(),
+                    captures: node.captures.clone(),
+                });
+                continue;
+            }
+            rewritten.push(node.clone());
+        }
+        program.bodies[body].nodes = rewritten;
+    }
+}
+
 /// Has `program`, which is flat, without the operations that kernels on `device` do not compute as they are but as others.
 /// A sort that the device has too little memory for stays one. Where runs are to agree to the bit (`deterministic`), the
 /// updates of a scatter that go to one place are combined in the order they are given (`orderly`).
@@ -1781,11 +1910,22 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
         }
     });
     // A product that tensor cores compute reads its operands in the order their kernels do.
-    rewrite(program, &mut |maker, _, node| {
-        if !maker.in_kernel_order(&node) {
-            maker.nodes.push(node);
+    for body in 0..program.bodies.len() {
+        let sole_transpose = sole_transpose_consumers(&program.bodies[body]);
+        let nodes = std::mem::take(&mut program.bodies[body].nodes);
+        let mut maker = Maker {
+            values: &mut program.values,
+            bodies: &mut program.bodies,
+            nodes: Vec::with_capacity(nodes.len()),
+        };
+        for node in nodes {
+            if !maker.in_kernel_order(&node, &sole_transpose) {
+                maker.nodes.push(node);
+            }
         }
-    });
+        let written = maker.nodes;
+        program.bodies[body].nodes = written;
+    }
     if deterministic {
         let mut failed = None;
         rewrite(program, &mut |maker, _, node| {
@@ -1851,23 +1991,94 @@ fn rewrite(program: &mut Program, each: &mut dyn FnMut(&mut Maker<'_>, &Ends, No
     }
 }
 
+/// Values in `body` that do not escape as results or captures and have a single consumer that is
+/// an `Op::Transpose`, so swapping a dot's operands can cancel or compose with that transpose.
+fn sole_transpose_consumers(body: &Body) -> HashSet<Value> {
+    let mut uses: HashMap<Value, usize> = HashMap::new();
+    let mut transpose_user: HashSet<Value> = HashSet::new();
+    for &value in &body.results {
+        *uses.entry(value).or_insert(0) += 2;
+    }
+    for node in &body.nodes {
+        for &value in &node.captures {
+            *uses.entry(value).or_insert(0) += 2;
+        }
+        for &value in &node.operands {
+            *uses.entry(value).or_insert(0) += 1;
+        }
+        if matches!(node.op, Op::Transpose { .. })
+            && let [operand] = node.operands.as_slice()
+        {
+            transpose_user.insert(*operand);
+        }
+    }
+    transpose_user
+        .into_iter()
+        .filter(|value| uses.get(value) == Some(&1))
+        .collect()
+}
+
 impl Maker<'_> {
     /// Whether `node` is a product that tensor cores compute (`kernel::on_tensor_cores`) of operands whose dimensions are
     /// not in the order their kernels read them (`kernel::kernel_order`); then it is one of them transposed into it, each
     /// its batch, then its rows or columns, then what is summed over.
-    fn in_kernel_order(&mut self, node: &Node) -> bool {
+    fn in_kernel_order(&mut self, node: &Node, sole_transpose: &HashSet<Value>) -> bool {
         let (Op::Dot(dot), [a, b], [result]) = (&node.op, &node.operands[..], &node.results[..]) else {
             return false;
         };
         let (x, y) = (self.shape(*a), self.shape(*b));
-        if !on_tensor_cores(dot, &x, &y, &self.shape(*result)) || kernel_order(dot, x.dims.len(), y.dims.len()).is_some() {
+        let out = self.shape(*result);
+        if !on_tensor_cores(dot, &x, &y, &out) || kernel_order(dot, x.dims.len(), y.dims.len()).is_some() {
             return false;
         }
         let (rows, columns) = dot.free(x.dims.len(), y.dims.len());
         let (a_batch, b_batch): (Vec<usize>, Vec<usize>) = dot.batch.iter().copied().unzip();
         let (over, by): (Vec<usize>, Vec<usize>) = dot.contract.iter().copied().unzip();
-        let a = self.transpose(*a, [&a_batch[..], &rows, &over].concat());
-        let b = self.transpose(*b, [&b_batch[..], &columns, &by].concat());
+        let a_order = [&a_batch[..], &rows, &over].concat();
+        let b_order = [&b_batch[..], &columns, &by].concat();
+        let operand_tx_bytes = (if matches!(Op::transpose(a_order.clone(), &x.dims), Op::Transpose { .. }) {
+            x.bytes()
+        } else {
+            0
+        }) + (if matches!(Op::transpose(b_order.clone(), &y.dims), Op::Transpose { .. }) {
+            y.bytes()
+        } else {
+            0
+        });
+        // Exchanging `(a, b) -> (b, a)` computes the transposed product without transposing a
+        // matrix-first weight operand (for example `einsum("dv,bd->bv", w, x)`). Take the swap only
+        // when a sole consumer transpose cancels/absorbs the output transpose or when transposing
+        // the output moves no more bytes than transposing the operands.
+        let swapped = Dot {
+            batch: dot.batch.iter().map(|&(i, j)| (j, i)).collect(),
+            contract: dot.contract.iter().map(|&(i, j)| (j, i)).collect(),
+            tf32: dot.tf32,
+            accumulator: dot.accumulator,
+        };
+        if kernel_order(&swapped, y.dims.len(), x.dims.len()).is_some()
+            && (sole_transpose.contains(result) || out.bytes() <= operand_tx_bytes)
+        {
+            let nb = dot.batch.len();
+            let (nr, nc) = (rows.len(), columns.len());
+            let mut swapped_dims = Vec::with_capacity(nb + nc + nr);
+            swapped_dims.extend(dot.batch.iter().map(|&(i, _)| x.dims[i]));
+            swapped_dims.extend(columns.iter().map(|&j| y.dims[j]));
+            swapped_dims.extend(rows.iter().map(|&i| x.dims[i]));
+            let swapped_out = self.op(Op::Dot(swapped), &[*b, *a], out.element, &swapped_dims);
+            let mut perm = Vec::with_capacity(nb + nr + nc);
+            perm.extend(0..nb);
+            perm.extend(nb + nc..nb + nc + nr);
+            perm.extend(nb..nb + nc);
+            self.nodes.push(Node {
+                op: Op::transpose(perm, &swapped_dims),
+                operands: vec![swapped_out],
+                results: vec![*result],
+                captures: Vec::new(),
+            });
+            return true;
+        }
+        let a = self.transpose(*a, a_order);
+        let b = self.transpose(*b, b_order);
         let count = dot.batch.len();
         let contract = (0..over.len()).map(|nth| (count + rows.len() + nth, count + columns.len() + nth)).collect();
         let dot = Dot { batch: (0..count).map(|nth| (nth, nth)).collect(), contract, tf32: dot.tf32, accumulator: dot.accumulator };
