@@ -989,7 +989,7 @@ pub fn plan_syrk_with_facts(
     let exec_family = plan.exec_family();
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_syrk_{}_{}{}{}_{}x{}_{}",
         spec.dtype.ptx_elem(),
         spec.output_dtype.tag(),
@@ -998,6 +998,10 @@ pub fn plan_syrk_with_facts(
         tile,
         tile_k,
         arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_syrk_{}", spec.dtype.tag()),
+        &spec_key,
     );
 
     let in_mask = mma_dtype_mask(spec.dtype);
@@ -1535,7 +1539,7 @@ pub fn plan_chained_gemm_with_facts(
 
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, base_req, plan, exec_family, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_chained{}_{}_{}{}{}_{}x{}x{}_{}",
         p_cnt,
         spec.dtype.ptx_elem(),
@@ -1546,6 +1550,10 @@ pub fn plan_chained_gemm_with_facts(
         plan.tile_n,
         plan.tile_k,
         arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_chained_{}", spec.dtype.tag()),
+        &spec_key,
     );
 
     let in_mask = mma_dtype_mask(spec.dtype);
@@ -2042,7 +2050,7 @@ pub fn plan_batched_gemm_with_facts(
     let exec_family = plan.exec_family();
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_bgemm_{}_{}_{}{}{}{}_{}x{}x{}_{}",
         spec.dtype.ptx_elem(),
         spec.output_dtype.tag(),
@@ -2054,6 +2062,10 @@ pub fn plan_batched_gemm_with_facts(
         plan.tile_n,
         plan.tile_k,
         arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_bgemm_{}", spec.dtype.tag()),
+        &spec_key,
     );
 
     let in_mask = mma_dtype_mask(spec.dtype);

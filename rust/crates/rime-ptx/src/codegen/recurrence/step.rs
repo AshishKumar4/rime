@@ -225,7 +225,7 @@ fn plan_recurrence_step_core(
     let heads = req.num_heads;
     let stripes = StepStripe::new(spec, facts, threads).blocks;
 
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_rec_{}_{}_{}_{}_h{}_dk{}_dv{}_y{}{}{}{}{}{}{}_{}",
         if is_pool { "step_pool" } else { "step" },
         spec.io_dtype.tag(),
@@ -242,6 +242,14 @@ fn plan_recurrence_step_core(
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
         spec.target_sm,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!(
+            "rime_rec_{}_{}",
+            if is_pool { "step_pool" } else { "step" },
+            spec.io_dtype.tag()
+        ),
+        &spec_key,
     );
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
@@ -1085,7 +1093,7 @@ pub fn plan_recurrence_bwd_with_facts(
     let heads = req.num_heads;
     let smem_bytes = plan.smem_bytes;
 
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_rec_bwd_{}_{}_{}_h{}_dk{}_dv{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if req.delta_rule { "delta" } else { "lin" },
@@ -1098,6 +1106,10 @@ pub fn plan_recurrence_bwd_with_facts(
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
         spec.target_sm,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_rec_bwd_{}", spec.io_dtype.tag()),
+        &spec_key,
     );
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
@@ -2420,6 +2432,10 @@ fn plan_recurrence_step_staged_internal(
     }
     kernel_name.push('_');
     kernel_name.push_str(&spec.target_sm.to_string());
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_rec_staged_{}", spec.io_dtype.tag()),
+        &kernel_name,
+    );
 
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
     let st_mask = dtype_bit(io_to_buffer_dtype(spec.state_dtype));

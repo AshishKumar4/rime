@@ -394,7 +394,7 @@ fn norm_kernel_name(
         ext.push_str(&format!("_wpr{warps}"));
     }
     ext.push_str(&hooks_symbol_tag(ops.epilogue_hook, ops.cotangent_hook, &[]));
-    format!(
+    let spec_key = format!(
         "rime_rows_{}_{}_{}_{}_{}_{}_{}_{}_w{}_b{}_p{}_ig{}_off{}_ac{}_ir{}_wf{}_ds{}{}{}_{}",
         spec.kind.tag(),
         dir,
@@ -416,6 +416,10 @@ fn norm_kernel_name(
         if spec.uses_pdl { "_pdl" } else { "" },
         ext,
         arch,
+    );
+    crate::codegen::ir::kernel_symbol(
+        &format!("rime_rows_{}_{}_{}", spec.kind.tag(), dir, spec.io_dtype.tag()),
+        &spec_key,
     )
 }
 

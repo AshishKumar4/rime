@@ -542,7 +542,7 @@ pub fn emit_row_chain_ptx_with_facts(
 
     let pre_tag: String = pre_ops.iter().map(|o| o.tag()).collect::<Vec<_>>().join("_");
     let post_tag: String = post_ops.iter().map(|o| o.tag()).collect::<Vec<_>>().join("_");
-    let kernel_name = format!(
+    let spec_key = format!(
         "rime_rows_chain_{}_{}_to_{}_s{}_a{}_{}_{}{}{}_{}",
         spec.reduce.tag(),
         spec.io_dtype.tag(),
@@ -554,6 +554,10 @@ pub fn emit_row_chain_ptx_with_facts(
         if spec.accurate { "_acc" } else { "" },
         if spec.uses_pdl { "_pdl" } else { "" },
         arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_rows_chain_{}_{}", spec.reduce.tag(), spec.io_dtype.tag()),
+        &spec_key,
     );
 
     let mut body = Vec::with_capacity(280);
