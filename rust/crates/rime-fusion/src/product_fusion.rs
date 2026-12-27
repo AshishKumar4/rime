@@ -1480,36 +1480,13 @@ const fn wire_to_gemm_out_dtype(dt: Dtype) -> Option<GemmOutputDType> {
 /// `bf16 -> f32 -> bf16` cast round-trip with no sides), so the GEMM should consume `pro.root_val`
 /// directly over hardware TMA instead of emitting a software-staged prologue hook.
 fn is_identity_prologue(pro: &PrologueCapture, target_mma: MmaDType) -> bool {
-    use rime_ptx::codegen::hooks::Dtype as HookDtype;
-    if pro.root_stored != Stored::Elements(target_mma)
-        || !pro.hook.sides.is_empty()
-        || !pro.hook.program.sides().is_empty()
-    {
+    if pro.root_stored != Stored::Elements(target_mma) || !pro.hook.sides.is_empty() {
         return false;
     }
     let Some(expected_hdt) = target_mma_to_hook_dtype(target_mma) else {
         return false;
     };
-    let [out] = pro.hook.program.outputs() else {
-        return false;
-    };
-    if out.summed.is_some() || out.dtype != expected_hdt {
-        return false;
-    }
-    let nodes = pro.hook.program.nodes();
-    let mut cur = out.value;
-    loop {
-        match nodes[cur.index()] {
-            HookNode::Lane(0) => return true,
-            HookNode::Round(dt, inner)
-                if dt == expected_hdt
-                    || (dt == HookDtype::F32 && matches!(expected_hdt, HookDtype::Bf16 | HookDtype::F16)) =>
-            {
-                cur = inner;
-            }
-            _ => return false,
-        }
-    }
+    pro.hook.program.is_lane_identity(expected_hdt)
 }
 
 const fn target_mma_to_hook_dtype(dt: MmaDType) -> Option<rime_ptx::codegen::hooks::Dtype> {

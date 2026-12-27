@@ -82,7 +82,7 @@ impl Index {
         self
     }
 
-    fn add(&mut self, atom: &Atom, by: i64) {
+    pub(super) fn add(&mut self, atom: &Atom, by: i64) {
         match self.terms.iter().position(|(known, _)| known == atom) {
             Some(at) => {
                 self.terms[at].1 += by;
@@ -331,10 +331,28 @@ impl Index {
         };
         by(inner).checked_mul(extent as i64) == Some(by(outer)) && self.terms.iter().all(|(atom, _)| deeper(atom))
     }
+    /// Shifts every [`Atom::Start`] node index inside `self` by `delta`.
+    pub(super) fn shift_starts(&mut self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        for (atom, _) in &mut self.terms {
+            match atom {
+                Atom::Dim(_) => {}
+                Atom::Start(node, _) => *node += delta,
+                Atom::Div(of, _) | Atom::Mod(of, _) => of.shift_starts(delta),
+            }
+        }
+    }
+
+    /// Same affine terms with top-level `constant` cleared, for structural matching.
+    pub(super) fn without_constant(&self) -> Self {
+        Self { terms: self.terms.clone(), constant: 0 }
+    }
 }
 
 /// The greatest common divisor.
-fn common(a: u64, b: u64) -> u64 {
+pub(super) fn common(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { common(b, a % b) }
 }
 

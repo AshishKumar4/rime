@@ -36,7 +36,7 @@ const TOPOLOGY_DOMAIN: &str = "rime.pjrt.topology";
 const TOPOLOGY_FORMAT: u32 = 1;
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 16;
+const FORMAT: u32 = 17;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -64,14 +64,25 @@ pub(crate) fn write(
     out.text(code);
     out.text(options);
     list(devices, &mut out)?;
-    // Kernels before the steps that launch them, each once however many steps do.
+    // Code objects before kernels, and kernels before steps, each written once however many share it.
+    let mut codes: Vec<&Arc<Code>> = Vec::new();
     let mut kernels: Vec<&Arc<Kernel>> = Vec::new();
     each_kernel(&compiled.steps, &mut |kernel| {
         if let Entry::Vacant(place) = out.kernels.entry(Arc::as_ptr(kernel)) {
             place.insert(kernels.len());
             kernels.push(kernel);
+            for launch in &kernel.launches {
+                if let Entry::Vacant(code_place) = out.codes.entry(Arc::as_ptr(&launch.code)) {
+                    code_place.insert(codes.len());
+                    codes.push(&launch.code);
+                }
+            }
         }
     });
+    codes.len().put(&mut out)?;
+    for code in codes {
+        Code::put(code, &mut out)?;
+    }
     kernels.len().put(&mut out)?;
     for kernel in kernels {
         Kernel::put(kernel, &mut out)?;
@@ -134,7 +145,7 @@ pub(crate) fn for_plan(bytes: &[u8]) -> Result<Compiled, Error> {
 
 /// [`read`], for whichever device the executable was compiled for, which it says.
 fn whole(bytes: &[u8]) -> Result<(Compiled, Made, Option<DeviceTarget>), Error> {
-    let mut from = Reader { bytes, at: 0, kernels: Vec::new() };
+    let mut from = Reader { bytes, at: 0, codes: Vec::new(), kernels: Vec::new() };
     let domain: String = from.field("domain")?;
     if domain != DOMAIN {
         return Err(Error::invalid(format!("the bytes are no serialized executable of Rime's but of `{domain}`")));
@@ -151,6 +162,11 @@ fn whole(bytes: &[u8]) -> Result<(Compiled, Made, Option<DeviceTarget>), Error> 
     }
     let made_for: Option<DeviceTarget> = from.field("target")?;
     let made = Made { code: from.field("code")?, options: from.field("options")?, devices: from.field("devices")? };
+    let code_count: usize = from.field("codes")?;
+    for _ in 0..code_count {
+        let code = Arc::new(from.field("code_entry")?);
+        from.codes.push(code);
+    }
     let count: usize = from.field("kernels")?;
     for _ in 0..count {
         let kernel = Arc::new(from.field("kernel")?);
@@ -189,7 +205,7 @@ pub(crate) fn write_topology(
 
 /// Deserializes a topology description produced by [`write_topology`].
 pub(crate) fn read_topology(bytes: &[u8]) -> Result<(String, String, crate::compile::Target), Error> {
-    let mut from = Reader { bytes, at: 0, kernels: Vec::new() };
+    let mut from = Reader { bytes, at: 0, codes: Vec::new(), kernels: Vec::new() };
     let domain: String = from.field("domain")?;
     if domain != TOPOLOGY_DOMAIN {
         return Err(Error::invalid("the bytes are not a serialized topology of Rime"));
@@ -242,6 +258,8 @@ pub(crate) fn each_kernel<'s>(steps: &'s [Step], visit: &mut impl FnMut(&'s Arc<
 #[derive(Default)]
 struct Writer {
     bytes: Vec<u8>,
+    /// The number of each code object written, by where it is.
+    codes: HashMap<*const Code, usize>,
     /// The number of each kernel written, by where it is.
     kernels: HashMap<*const Kernel, usize>,
 }
@@ -264,6 +282,8 @@ fn list<T: Serial>(items: &[T], out: &mut Writer) -> Result<(), Error> {
 struct Reader<'b> {
     bytes: &'b [u8],
     at: usize,
+    /// The code objects read so far, in their order.
+    codes: Vec<Arc<Code>>,
     /// The kernels read so far, in their order.
     kernels: Vec<Arc<Kernel>>,
 }
@@ -496,6 +516,20 @@ variants!(Action {
     9 => Land { sources, shapes },
 });
 variants!(Until { 0 => Count(count), 1 => Zero(flag), 2 => Choice });
+
+/// A kernel's code object is the number of its place among those written before kernels.
+impl Serial for Arc<Code> {
+    fn put(&self, out: &mut Writer) -> Result<(), Error> {
+        let nth = out.codes.get(&Arc::as_ptr(self)).copied();
+        nth.ok_or_else(|| Error::internal(format!("the code {} was not written before its launch", self.symbol)))?.put(out)
+    }
+
+    fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error> {
+        let nth: usize = from.field(what)?;
+        let code = from.codes.get(nth).map(Self::clone);
+        code.ok_or_else(|| Error::invalid(format!("the serialized executable launches code {nth}, which it lacks")))
+    }
+}
 
 /// A kernel that steps launch is the number of its place among those written before them.
 impl Serial for Arc<Kernel> {

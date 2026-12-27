@@ -7,7 +7,6 @@ use std::collections::{HashMap, HashSet};
 
 use rime_graph::placement::{self, Placement, ScratchView, read, update, write};
 use rime_graph::{Access, AccessKind, Memory, Plan, PlanError};
-use rime_ptx::codegen::tma::KernelParamBinding;
 
 use crate::Error;
 use crate::compile::{Action, Step, Tensor, Until};
@@ -179,7 +178,7 @@ impl Recording<'_> {
             }
             let mut views = Vec::new();
             if !launch.scratch.is_empty() {
-                let free: Vec<_> = launch.scalars.iter().copied().map(KernelParamBinding::ScalarF32Bits).collect();
+                let free = launch.free_scalar_bindings()?;
                 let certified = abi.eval_launch(code.target, &launch.args, &launch.rets, &free, None)
                     .map_err(|why| Error::internal(why.to_string()))?;
                 for (&(slot, first), spec) in launch.scratch.iter().zip(&abi.scratch_specs) {

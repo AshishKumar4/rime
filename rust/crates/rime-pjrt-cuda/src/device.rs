@@ -1073,7 +1073,18 @@ fn launch(
     };
     let args = seen_as(reads, &each.args)?;
     let rets = seen_as(writes, &each.rets)?;
-    let scalars: Vec<Scalar> = each.scalars.iter().map(|bits| Scalar::F32(f32::from_bits(*bits))).collect();
+    let free = each
+        .free_scalar_bindings()
+        .map_err(|why| RuntimeError::Abi(why.to_string()))?;
+    let scalars: Vec<Scalar> = free
+        .into_iter()
+        .map(|binding| match binding {
+            rime_ptx::codegen::tma::KernelParamBinding::ScalarU32(v) => Ok(Scalar::U32(v)),
+            rime_ptx::codegen::tma::KernelParamBinding::ScalarU64(v) => Ok(Scalar::U64(v)),
+            rime_ptx::codegen::tma::KernelParamBinding::ScalarF32Bits(bits) => Ok(Scalar::F32(f32::from_bits(bits))),
+            other => Err(RuntimeError::Abi(format!("unsupported scalar parameter binding {other:?}"))),
+        })
+        .collect::<Result<_, _>>()?;
     step.launch_with_scratch(loaded, &args, &rets, scratch, &scalars)
 }
 

@@ -4,7 +4,7 @@
 use rime_ptx::codegen::certify::EmitError;
 pub use rime_ptx::codegen::loops::{
     BLOCK, Binary, Buffer, Compare, Fold, Index, Loops, LoopsError, MOST_BUFFERS, Node, Part, Pass, Phases, Sort, Store, Ty,
-    Unary, has_binary, has_reduction, has_unary,
+    Unary, has_binary, has_reduction, has_unary, parameterize_loops, parameterize_phases,
 };
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
