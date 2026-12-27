@@ -3729,7 +3729,10 @@ private theorem hopper_select_raw_tile_spec (req : codegen.gemm.plan.GemmPlanReq
   · cases b1
     · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
     · simp only [↓reduceIte]
-      step as ⟨b2, _⟩
+      apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
+      · unfold codegen.gemm.plan.GemmScaleMode.is_per_step
+        cases req.scale_mode <;> simp only [WP.spec_ok]
+      intro b2 _
       cases b2
       · simp only [Bool.false_eq_true, ↓reduceIte]
         step as ⟨b3, _⟩
