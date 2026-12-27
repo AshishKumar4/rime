@@ -3508,7 +3508,6 @@ private theorem blackwell_select_raw_tile_spec
           · simp only [h128, ↓reduceIte]; exact hdef_tn
     apply WP.spec_bind hetn
     intro eff_tn1 _
-    clear def_tn
     have hact_g : (if req.m < req.groups then ok req.m else ok req.groups) ⦃ _ => True ⦄ := by
       split_ifs <;> simp only [WP.spec_ok]
     apply WP.spec_bind hact_g
