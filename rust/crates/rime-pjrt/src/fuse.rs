@@ -174,6 +174,19 @@ struct Folds {
     zero: Option<Node>,
 }
 
+/// A split run repeats the same length for consecutive partial sums.
+/// The last run may include the leftover elements of a prefetch group.
+struct SplitFold {
+    across: bool,
+    runs: [(u64, u64); 3],
+}
+
+struct FoldPlan {
+    shared: bool,
+    limit: u64,
+    split: Option<SplitFold>,
+}
+
 /// A fold's body, all of it on scalars.
 #[derive(Clone)]
 struct Folding {
@@ -1656,36 +1669,21 @@ impl Pass<'_, '_> {
             asks.into_iter().for_each(|ask| self.ask((group, 0), ask));
             return;
         }
-        // A fold of no more turns than a launch is worth is one launch.
-        let threads = self.fuser.parallel.resident;
         let steps: u64 = dims.iter().product();
         let turn: Vec<Index> = (dims.len()..dims.len() + over.len()).map(Index::dim).collect();
-        let across = self.across(inputs, &place(&own, &turn), dims.len());
-        let shared = self.shared((count, steps), across);
-        let lanes = if shared { WARP } else { 1 };
-        let alone = count.saturating_mul(steps).div_ceil(threads);
-        if count <= alone.max(FOLD) * lanes {
+        let plan = self.fold_plan(inputs, &place(&own, &turn), dims.len(), count, steps);
+        let shared = plan.shared;
+        let Some(SplitFold { across, runs }) = plan.split else {
             let to = Index::ravel(&own, dims);
             let part = self.folded(folding, inits, (dims, over), (&folding.out, &to), shared);
             let group = self.group(vec![part], results);
             self.ask_all((group, 0), (inputs, inits), folding, place(&own, &turn));
             return;
-        }
+        };
         // The first fold distributes whole pieces over the resident threads. Their storage order
         // is chosen by the second fold: a warp can sum a column's partials together if they are
         // contiguous. For a short sum, adjacent threads read the partials of adjacent columns.
-        let piece = (alone * lanes).next_multiple_of(16);
-        let mut spans = [(count / piece, piece), (1, count % piece), (0, 0)];
-        if across && let Some(&matrix) = inputs.iter().max_by_key(|input| self.shape(**input).bytes()) {
-            let shape = self.shape(matrix);
-            if let Some(ty) = stored(shape.element)
-                && let Some(grid) = self.fuser.parallel.stream_pieces(Buffer { ty, count: shape.count() as u64 }, count, steps)
-                && !self.shared((grid.iter().map(|(n, _)| n).sum(), steps), false)
-            {
-                spans = grid;
-            }
-        }
-        let spans = spans.into_iter().filter(|&(repeated, len)| repeated != 0 && len != 0);
+        let spans = runs.into_iter().filter(|&(repeated, len)| repeated != 0 && len != 0);
         let pieces = spans.clone().map(|(repeated, _)| repeated).sum();
         let by_column = across && !self.shared((pieces, steps), false);
         let partials = move |indices: &[Index], piece: &[Index]| {
@@ -1768,12 +1766,31 @@ impl Pass<'_, '_> {
         Reduction { folding, kept, dims: dims.to_vec(), input, inputs: node.results.len() }
     }
 
-    /// Whether the largest of `inputs`, each at its place of `places`, lies side by side along the last of a part's `own`
-    /// counters, as a matrix's columns that a row is multiplied by do.
-    fn across(&self, inputs: &[Value], places: &[Vec<Index>], own: usize) -> bool {
+    /// Select a cold matrix's issue grid before asking whether the
+    /// fold fits inside a consuming launch. Its depth alone says
+    /// nothing about the number of bytes it must stream.
+    fn fold_plan(&self, inputs: &[Value], places: &[Vec<Index>], own: usize, count: u64, steps: u64) -> FoldPlan {
         let largest = inputs.iter().zip(places).max_by_key(|(input, _)| self.shape(**input).bytes());
         let along = |at: &Index| own.checked_sub(1).is_some_and(|last| at.counters() == [last]);
-        largest.is_some_and(|(_, at)| at.last().is_some_and(along))
+        let across = largest.is_some_and(|(_, at)| at.last().is_some_and(along));
+        let parallel = self.fuser.parallel;
+        let shared = self.shared((count, steps), across);
+        let lanes = if shared { WARP } else { 1 };
+        let alone = count.saturating_mul(steps).div_ceil(parallel.resident);
+        let limit = alone.max(FOLD) * lanes;
+        let stream = largest.and_then(|(&value, _)| {
+            if !across { return None; }
+            let shape = self.shape(value);
+            let matrix = Buffer { ty: stored(shape.element)?, count: shape.count() as u64 };
+            parallel.stream_pieces(matrix, count, steps)
+        });
+        let split = if let Some(runs) = stream {
+            (runs.iter().map(|(n, _)| n).sum::<u64>() > 1).then_some(SplitFold { across, runs })
+        } else if count > limit {
+            let piece = (alone * lanes).next_multiple_of(16);
+            Some(SplitFold { across, runs: [(count / piece, piece), (1, count % piece), (0, 0)] })
+        } else { None };
+        FoldPlan { shared, limit, split }
     }
 
     /// Whether the threads of a warp share each fold of `count` turns for each of `steps`, each taking a 32nd of its
@@ -1817,7 +1834,6 @@ impl Pass<'_, '_> {
             return false;
         };
         let count = over.iter().product::<u64>();
-        let threads = self.fuser.parallel.resident;
         let mut within = Vec::with_capacity(asked.len());
         for (group, part, at) in asked {
             let open = &self.groups[group].parts[part];
@@ -1828,17 +1844,15 @@ impl Pass<'_, '_> {
             let (own, then) = (open.dims[..rows].to_vec(), open.dims[rows..].to_vec());
             let (steps, after) = (own.iter().product::<u64>(), then.iter().product::<u64>());
             let turn: Vec<Index> = (rows..rows + over.len()).map(Index::dim).collect();
-            let shared = self.shared((count, steps), self.across(&inputs, &place(&at, &turn), rows));
-            let alone = count.saturating_mul(steps).div_ceil(threads);
-            let piece = alone.max(FOLD) * if shared { WARP } else { 1 };
+            let FoldPlan { shared, limit, split } = self.fold_plan(&inputs, &place(&at, &turn), rows, count, steps);
             let Group { asks, results, updates, .. } = &self.groups[group];
             let more = inputs.iter().chain(&inits).filter(|value| !asks.contains(value)).count();
             let few = asks.len() - 1 + more + results.len() <= MOST_BUFFERS;
             // A thread that goes over a row by itself reads and writes it a column at a time, apart from its
             // neighbours', and what is updated in place is read before any of it is stored, which turns after a fold
             // are not.
-            let later = then.is_empty() || (shared && updates.is_none() && after <= piece);
-            if count == 0 || count > piece || !few || !later {
+            let later = then.is_empty() || (shared && updates.is_none() && after <= limit);
+            if count == 0 || split.is_some() || !few || !later {
                 return false;
             }
             within.push(((group, part, at), (rows, own, then), (steps, shared)));

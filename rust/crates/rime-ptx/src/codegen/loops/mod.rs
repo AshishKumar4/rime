@@ -746,19 +746,29 @@ pub struct Parallelism {
 
 impl Parallelism {
     pub fn of(facts: &NvidiaTargetFacts) -> Result<Self, IsaLegalityError> {
-        use rime_facts::{bounds::SkuBounds, catalog::pinned_facts_for, quote::sku_of};
+        Self::for_device(facts, rime_facts::quote::sku_of(facts.target_sm), None)
+    }
+
+    /// The SKU and cache reported by a particular device. A named board
+    /// need not have the memory system of the architecture's default.
+    pub fn for_device(
+        facts: &NvidiaTargetFacts, sku: Option<&str>, l2_bytes: Option<u64>,
+    ) -> Result<Self, IsaLegalityError> {
+        use rime_facts::{bounds::SkuBounds, catalog::pinned_facts_for};
         let sms = facts.multiprocessors;
         let resident = u64::from(sms) * u64::from(facts.resident_threads);
         let sums = target_reduces_vectors(facts.target_sm);
-        let measured = sku_of(facts.target_sm).and_then(pinned_facts_for);
-        let stream = match measured.and_then(|part| Some((part, part.dram_latency?, part.l2_bytes?))) {
+        let measured = sku.and_then(pinned_facts_for);
+        let stream = match measured.and_then(|part| {
+            let l2 = l2_bytes.or_else(|| u64::try_from(part.l2_bytes?).ok())?;
+            Some((part, part.dram_latency?, l2))
+        }) {
             Some((part, latency, l2)) => {
                 let defect = IsaLegalityError::CatalogFactUnavailable;
                 let bounds = SkuBounds::from_facts(part).map_err(|_| defect)?;
                 let rate = bounds.dram.ok_or(defect)?.capacity.rate;
                 let units = u32::try_from(rate.units).map_err(|_| defect)?;
                 let cycles = u32::try_from(rate.cycles).map_err(|_| defect)?;
-                let l2 = u64::try_from(l2).map_err(|_| defect)?;
                 Some(Stream { l2, latency, units, cycles, sms })
             }
             _ => None,
@@ -779,7 +789,7 @@ impl Parallelism {
         for requests in 1..=write::AHEAD {
             for bytes in [4, 8, write::VECTOR] {
                 let lanes = bytes / element;
-                if lanes <= 1 || !columns.is_multiple_of(lanes) { continue; }
+                if lanes == 0 || !columns.is_multiple_of(lanes) { continue; }
                 let waves = stream_waves(latency, units, cycles, sms, (bytes * requests) as u8);
                 let threads = waves * u64::from(sms) * BLOCK;
                 if threads <= self.resident { return Some(StreamGrid { lanes, threads, requests }); }
@@ -810,6 +820,13 @@ pub fn emit(loops: &Loops, target: TargetSm) -> Result<GeneratedKernel, EmitErro
 
 /// The kernel for a device with its actual multiprocessor count.
 pub fn emit_with_facts(loops: &Loops, facts: NvidiaTargetFacts) -> Result<GeneratedKernel, EmitError<LoopsError>> {
+    emit_planned(loops, facts, Parallelism::of(&facts).map_err(LoopsError::Target)?)
+}
+
+/// Emit with the same parallelism used to distribute and price the folds.
+pub fn emit_planned(
+    loops: &Loops, facts: NvidiaTargetFacts, parallel: Parallelism,
+) -> Result<GeneratedKernel, EmitError<LoopsError>> {
     check(loops)?;
     if loops.inputs.len() + loops.outputs.len() > MOST_BUFFERS {
         return Err(LoopsError::TooLarge.into());
@@ -819,7 +836,7 @@ pub fn emit_with_facts(loops: &Loops, facts: NvidiaTargetFacts) -> Result<Genera
     }
     let mut loops = loops.clone();
     loops.parts.iter_mut().for_each(Part::simplify);
-    let written = write::write(&loops, facts.target_sm, Parallelism::of(&facts).map_err(LoopsError::Target)?)?;
+    let written = write::write(&loops, facts.target_sm, parallel)?;
     let threads = threads(written.steps);
     let buffers = Buffers { inputs: &loops.inputs, outputs: &loops.outputs, in_place: &loops.in_place };
     certified(Emitter::Loops, written, &buffers, (threads, 0), facts)
@@ -950,6 +967,13 @@ pub fn emit_phases(phases: &Phases, target: TargetSm) -> Result<GeneratedKernel,
 
 /// As [`emit_phases`], on the part described by `facts`.
 pub fn emit_phases_with_facts(phases: &Phases, facts: NvidiaTargetFacts) -> Result<GeneratedKernel, EmitError<LoopsError>> {
+    emit_phases_planned(phases, facts, Parallelism::of(&facts).map_err(LoopsError::Target)?)
+}
+
+/// As [`emit_planned`], for phases of one block.
+pub fn emit_phases_planned(
+    phases: &Phases, facts: NvidiaTargetFacts, parallel: Parallelism,
+) -> Result<GeneratedKernel, EmitError<LoopsError>> {
     let malformed = |why: &str| Err(LoopsError::Malformed(why.into()).into());
     if phases.phases.len() < 2 || phases.bound.len() != phases.phases.len() {
         return malformed("phases are of more than one loops, each with what of its inputs is bound");
@@ -981,7 +1005,7 @@ pub fn emit_phases_with_facts(phases: &Phases, facts: NvidiaTargetFacts) -> Resu
     if inputs.len() + outputs.len() > MOST_BUFFERS {
         return Err(LoopsError::TooLarge.into());
     }
-    let written = write::write_phases(&simple, facts.target_sm, Parallelism::of(&facts).map_err(LoopsError::Target)?)?;
+    let written = write::write_phases(&simple, facts.target_sm, parallel)?;
     // One block, so that a barrier is all a phase waits at.
     let threads = threads(written.steps);
     if written.steps > threads {

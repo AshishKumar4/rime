@@ -4,7 +4,7 @@
 //! of its fold where a fold's elements lie side by side. A number that does not depend on the axis is worked out once
 //! for the vector, and one that a fold's counters do not change once for the fold.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::index::Atom;
 use super::math::{Bank, Writer};
@@ -99,9 +99,6 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism) -> Shares {
         let axis = prefix.len();
         let needs = needs(part, Some(axis));
         let width = lanes(axis, extent, &needs);
-        if width == 1 {
-            return None;
-        }
         let largest = widest(axis, &needs);
         let candidates = fold.filter(|&n| n >= AHEAD).and_then(|_| {
             part.nodes.iter().enumerate().filter_map(|(nth, node)| {
@@ -116,14 +113,14 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism) -> Shares {
         });
         let (largest, stream) = candidates.map_or((largest, None), |(bytes, grid)| (bytes, Some(grid)));
         let width = stream.map_or(width, |grid| grid.lanes);
-        if stream.is_none() && outer.saturating_mul(Shares::vectors(extent, width)) < device.resident {
+        if stream.is_none() && (width == 1 || outer.saturating_mul(Shares::vectors(extent, width)) < device.resident) {
             return None;
         }
         let whole = part.stores.iter().all(|store| {
             let ty = loops.outputs[store.output].ty;
             let alike = store.when.is_none_or(|when| !needs[when].axis);
             let has = store.unique || store.by.is_none_or(|by| device.sums && (by, ty) == (Binary::Add, Ty::F32));
-            alike && has && is_vector(&store.at, axis, VECTOR / ty.bytes(), &needs)
+            alike && has && (stream.is_some() || is_vector(&store.at, axis, VECTOR / ty.bytes(), &needs))
         });
         whole.then_some((axis, width, largest, stream))
     });
@@ -229,8 +226,10 @@ pub(super) struct Body<'a> {
     /// What another thread's share of it has come to, by what it holds.
     beside: Vec<String>,
     warp: Option<Warp>,
-    /// True where a buffer of the kernel starts off a vector's bytes.
-    unaligned: String,
+    /// Buffer alignments required by the vector instructions actually
+    /// emitted for this part, including those after a shared fold.
+    alignment: BTreeMap<String, u64>,
+    unaligned: Option<String>,
 }
 
 /// `loops` for a target that adds vectors of floats to memory if `sums`.
@@ -329,14 +328,6 @@ pub(super) fn write(loops: &Loops, target: TargetSm, device: Parallelism) -> Res
     };
     let end = body.out.label();
     body.leave_unless_below(&step, steps, &end);
-    // The buffers that vectors are moved to and from have to be aligned to them.
-    let unaligned = body.out.reg(Bank::Pred);
-    let bases = [&body.inputs[..], &body.outputs[..]].concat();
-    let all = bases[1..].to_vec().iter().fold(bases[0].clone(), |all, base| body.out.op(Bank::B64, "or.b64", &[&all, base]));
-    let low = body.out.op(Bank::B32, "cvt.u32.u64", &[&all]);
-    let low = body.out.op(Bank::B32, "and.b32", &[&low, &(VECTOR - 1).to_string()]);
-    body.out.put(format!("setp.ne.u32 {unaligned}, {low}, 0;"));
-
     let mut done = 0;
     let mut fold_edges = Vec::new();
     for ((part, shares), first) in loops.parts.iter().zip(&shares).zip(starts) {
@@ -354,7 +345,7 @@ pub(super) fn write(loops: &Loops, target: TargetSm, device: Parallelism) -> Res
             body.leave_unless_below(&step, first + shares.threads, &next);
         }
         let own = if first == 0 { step.clone() } else { body.index_op("sub", &[&step, &first.to_string()]) };
-        body.part(part, shares, &own, &unaligned, &end)?;
+        body.part(part, shares, &own, &end)?;
         body.out.put(format!("{next}:"));
         done = first + shares.threads;
     }
@@ -404,12 +395,6 @@ pub(super) fn write_phases(phases: &Phases, target: TargetSm, device: Parallelis
     let thread = body.out.reg(Bank::B32);
     body.out.put(format!("mov.u32 {thread}, %tid.x;"));
     let step = if body.wide { body.out.op(Bank::B64, "cvt.u64.u32", &[&thread]) } else { thread };
-    let unaligned = body.out.reg(Bank::Pred);
-    let bases = [&kernel_inputs[..], &kernel_outputs[..]].concat();
-    let any = bases[1..].iter().fold(bases[0].clone(), |any, base| body.out.op(Bank::B64, "or.b64", &[&any, base]));
-    let low = body.out.op(Bank::B32, "cvt.u32.u64", &[&any]);
-    let low = body.out.op(Bank::B32, "and.b32", &[&low, &(VECTOR - 1).to_string()]);
-    body.out.put(format!("setp.ne.u32 {unaligned}, {low}, 0;"));
     let mut given_at = 0usize;
     let slots = phases.slots();
     for (nth, ((loops, bound), (shares, starts))) in phases.phases.iter().zip(&phases.bound).zip(shares.iter().zip(&starts)).enumerate() {
@@ -434,7 +419,7 @@ pub(super) fn write_phases(phases: &Phases, target: TargetSm, device: Parallelis
             }
             body.leave_unless_below(&step, first + shares.threads, &next);
             let own = if *first == 0 { step.clone() } else { body.index_op("sub", &[&step, &first.to_string()]) };
-            body.part(part, shares, &own, &unaligned, &next)?;
+            body.part(part, shares, &own, &next)?;
             body.out.put(format!("{next}:"));
         }
         if nth + 1 < phases.phases.len() {
@@ -498,7 +483,8 @@ impl<'a> Body<'a> {
             types: Vec::new(),
             needs: Vec::new(),
             axis: None,
-            unaligned: String::new(),
+            alignment: BTreeMap::new(),
+            unaligned: None,
             folds: false,
             counters: Vec::new(),
             vectors: false,
@@ -553,18 +539,55 @@ impl<'a> Body<'a> {
         self.out.put(format!("@!{inside} bra {to};"));
     }
 
+    fn require_alignment(&mut self, base: &str, width: u64) {
+        let aligned = self.alignment.entry(base.to_owned()).or_default();
+        *aligned = (*aligned).max(width);
+    }
+
+    fn branch_if_unaligned(&mut self, scalars: &str) {
+        let predicate = self.unaligned.get_or_insert_with(|| self.out.reg(Bank::Pred));
+        self.out.put(format!("@{predicate} bra {scalars};"));
+    }
+
+    /// Put the alignment predicate before the first use, once the actual
+    /// vector instructions are known. A scalar operand cannot veto a
+    /// naturally aligned load through a view of a different buffer.
+    fn part(&mut self, part: &'a Part, shares: &Shares, step: &str, end: &str) -> Result<(), LoopsError> {
+        let first = self.out.text.len();
+        self.part_code(part, shares, step, end)?;
+        if let Some(predicate) = self.unaligned.take() {
+            let start = self.out.text.len();
+            let mut by_width: BTreeMap<u64, String> = BTreeMap::new();
+            for (base, width) in std::mem::take(&mut self.alignment) {
+                by_width.entry(width).and_modify(|any| *any = self.out.op(Bank::B64, "or.b64", &[any, &base]))
+                    .or_insert(base);
+            }
+            let mut bits: Option<String> = None;
+            for (width, base) in by_width {
+                let low = self.out.op(Bank::B32, "cvt.u32.u64", &[&base]);
+                let low = self.out.op(Bank::B32, "and.b32", &[&low, &(width - 1).to_string()]);
+                bits = Some(match bits {
+                    None => low,
+                    Some(previous) => self.out.op(Bank::B32, "or.b32", &[&previous, &low]),
+                });
+            }
+            self.out.put(format!("setp.ne.u32 {predicate}, {}, 0;", bits.as_deref().unwrap_or("0")));
+            let size = self.out.text.len() - start;
+            self.out.text[first..].rotate_right(size);
+        }
+        Ok(())
+    }
+
     /// Writes what thread number `step` of a part does, which goes on at `end`.
-    fn part(
+    fn part_code(
         &mut self,
         part: &'a Part,
         shares: &Shares,
         step: &str,
-        unaligned: &str,
         end: &str,
     ) -> Result<(), LoopsError> {
         let kept = part.dims.len();
         self.part = part;
-        self.unaligned = unaligned.to_owned();
         self.types = part.types(&self.loops.inputs)?;
         (self.axis, self.folds) = (shares.axis, shares.folds);
         self.stream_lanes = shares.streaming.map(|grid| grid.lanes);
@@ -590,13 +613,13 @@ impl<'a> Body<'a> {
         let go_on = format!("bra {end};");
         let lanes = shares.lanes;
         if let (true, Some(fold)) = (self.folds && self.warp.is_some(), &part.fold) {
-            self.shared_steps(fold, lanes, unaligned);
+            self.shared_steps(fold, lanes);
             self.out.put(go_on);
             return Ok(());
         }
         if lanes == 1 || self.folds {
             if self.folds {
-                self.out.put(format!("@{unaligned} bra {scalars};"));
+                self.branch_if_unaligned(&scalars);
                 self.vectors = true;
                 self.steps(1, lanes);
                 self.out.put(go_on.clone());
@@ -616,7 +639,7 @@ impl<'a> Body<'a> {
         if let Some(is_whole) = &is_whole {
             self.out.put(format!("@!{is_whole} bra {scalars};"));
         }
-        self.out.put(format!("@{unaligned} bra {scalars};"));
+        self.branch_if_unaligned(&scalars);
         self.counters[kept - 1].clone_from(&first);
         let outside = self.known.clone();
         self.vectors = true;
@@ -684,12 +707,12 @@ impl<'a> Body<'a> {
     /// The step of a part whose warp shares its fold, along the fold's axis in vectors of `lanes` where the buffers are
     /// aligned to them and an element at a time where they are not: both ways to the same registers, and what is after
     /// the fold, the join of the warp's shares first, once for both.
-    fn shared_steps(&mut self, fold: &'a Fold, lanes: u64, unaligned: &str) {
+    fn shared_steps(&mut self, fold: &'a Fold, lanes: u64) {
         self.known.push(HashMap::new());
         let (banks, sums) = self.fold_start(fold, 1);
         let before = self.known.clone();
         let (scalars, joined) = (self.out.label(), self.out.label());
-        self.out.put(format!("@{unaligned} bra {scalars};"));
+        self.branch_if_unaligned(&scalars);
         self.vectors = true;
         self.fold_turns(fold, (&banks, &sums), 1, lanes);
         self.out.put(format!("bra {joined};"));
@@ -760,7 +783,7 @@ impl<'a> Body<'a> {
         let vectors = self.warp.as_ref().map(|warp| warp.lane.clone()).filter(|_| lanes > 1 && count == 1);
         if let Some(lane) = vectors {
             let scalars = self.out.label();
-            self.out.put(format!("@{} bra {scalars};", self.unaligned));
+            self.branch_if_unaligned(&scalars);
             self.then_vectors(turns, &roots, (then, first), (&lane, lanes));
             self.out.put(format!("bra {done};"));
             self.out.put(format!("{scalars}:"));
@@ -1291,6 +1314,7 @@ impl<'a> Body<'a> {
         let first = step / per * per;
         let known = |step: u64| if is_half(ty) { Known::Raw(node, step) } else { Known::Node(node, step) };
         let (address, offset) = self.address((node, false), at, (&base, ty.bytes()), first);
+        self.require_alignment(&base, per * ty.bytes());
         let elements = self.load_vector(ty, &place(&address, offset), per);
         let found = elements[(step - first) as usize].clone();
         for (at, element) in (first..).zip(elements) {
@@ -1356,7 +1380,11 @@ impl<'a> Body<'a> {
         let ty = self.loops.outputs[*output].ty;
         let base = self.outputs[*output].clone();
         let per = VECTOR / ty.bytes();
-        let vectors = self.vectors && !self.folds && count >= per;
+        // A streaming thread may own fewer columns than a vector of
+        // the output type or store its partials with a nonunit stride.
+        let vectors = self.vectors && !self.folds && count >= per
+            && self.axis.is_some_and(|axis| is_vector(at, axis, per, &self.needs));
+        if vectors { self.require_alignment(&base, per * ty.bytes()); }
         let exclusive = by.filter(|_| *unique);
         let atomic = by.filter(|_| !unique);
         let tried = atomic.filter(|by| reduction(*by, ty).is_none());

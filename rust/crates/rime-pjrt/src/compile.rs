@@ -16,7 +16,7 @@ use std::sync::Arc;
 use rime_canon::framing::to_hex;
 use rime_graph::{Access, AccessKind, Memory};
 pub use crate::placement::Schedule;
-use rime_ptx::codegen::loops::Parallelism;
+use rime_xla::loops::LoopTarget;
 use rime_xla::wire::DeviceTarget;
 
 use crate::Error;
@@ -349,11 +349,12 @@ pub(crate) fn finish(
         return Err(Error::unimplemented(format!("over several devices: {}", refused.join("; "))));
     }
     let mut views = Views::default();
-    if let Some(device) = &target.device {
+    let loops = target.device.as_ref().map(|device| LoopTarget::new(device, target.sku().as_deref()))
+        .transpose().map_err(|why| Error::unimplemented(why.to_string()))?;
+    if let Some(device) = &loops {
         let refused = BTreeSet::new();
         let hosted = &hosted;
-        let facts = rime_xla::loops::facts(device).map_err(|why| Error::unimplemented(why.to_string()))?;
-        let parallel = Parallelism::of(&facts).map_err(|why| Error::internal(format!("loop target: {why:?}")))?;
+        let parallel = device.parallelism();
         let viewable = &viewable;
         let updated = HashMap::new();
         let program = &mut local.program;
@@ -368,13 +369,13 @@ pub(crate) fn finish(
         }
         views = fuser.views;
     }
-    place(local, main, views, (hosted, stacks), target, fingerprint)
+    place(local, main, views, (hosted, stacks), (target, loops.as_ref()), fingerprint)
 }
 
 /// Gives every value that is used a tensor, and says what each step does with them.
 struct Placer<'p> {
     program: &'p Program,
-    device: Option<&'p DeviceTarget>,
+    device: Option<&'p LoopTarget>,
     target: &'p Target,
     views: Views,
     tensors: Vec<Tensor>,
@@ -1068,13 +1069,13 @@ fn place(
     mut main: Frame,
     views: Views,
     (hosted, stacks): (HashSet<Value>, stacks::Stacks),
-    target: &Target,
+    (target, device): (&Target, Option<&LoopTarget>),
     fingerprint: String,
 ) -> Result<Compiled, Error> {
     let Local { program, inputs: input_splits, outputs: output_splits, speeds, .. } = local;
     let mut placer = Placer {
         program: &program,
-        device: target.device.as_ref(),
+        device,
         target,
         views,
         tensors: Vec::new(),
