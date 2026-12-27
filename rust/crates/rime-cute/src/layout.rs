@@ -284,40 +284,38 @@ impl FlatLayout {
         })
     }
 
+    /// The active modes in increasing stride order. Unit axes do not
+    /// move. Broadcast axes come first and occupy no additional space.
+    fn ordered_modes(&self) -> Result<Vec<Mode>, LayoutError> {
+        let mut active = Vec::with_capacity(self.modes.len());
+        let mut i = 0;
+        while i < self.modes.len() {
+            let mode = self.modes[i];
+            if mode.shape == 0 { return Err(LayoutError::ZeroExtent); }
+            if mode.shape > 1 { Self::insert_mode(&mut active, mode); }
+            i += 1;
+        }
+        Ok(active)
+    }
+
+    fn insert_mode(active: &mut Vec<Mode>, mode: Mode) {
+        let mut at = active.len();
+        active.push(mode);
+        while at > 0 && active[at - 1].stride > mode.stride {
+            active[at] = active[at - 1];
+            at -= 1;
+        }
+        active[at] = mode;
+    }
+
     /// Returns `Some(base_stride)` if the image of `self` is a single contiguous strided slice
     /// `{0, base_stride, 2*base_stride, ..., (size - 1)*base_stride}` (order-independent across
     /// row-major, column-major, or permuted compact modes), or `None` if gaps or broadcasts exist.
     pub fn contiguous_stride(&self) -> Result<Option<u64>, LayoutError> {
-        let mut active: Vec<Mode> = Vec::with_capacity(self.modes.len());
-        let mut i = 0;
-        while i < self.modes.len() {
-            let m = self.modes[i];
-            if m.shape == 0 {
-                return Err(LayoutError::ZeroExtent);
-            }
-            if m.shape > 1 {
-                if m.stride == 0 {
-                    return Ok(None);
-                }
-                active.push(m);
-            }
-            i += 1;
-        }
-        if active.is_empty() {
-            return Ok(Some(1));
-        }
-        let mut a = 1;
-        while a < active.len() {
-            let cur = active[a];
-            let mut b = a;
-            while b > 0 && active[b - 1].stride > cur.stride {
-                active[b] = active[b - 1];
-                b -= 1;
-            }
-            active[b] = cur;
-            a += 1;
-        }
+        let active = self.ordered_modes()?;
+        if active.is_empty() { return Ok(Some(1)); }
         let base = active[0].stride;
+        if base == 0 { return Ok(None); }
         let mut expected = base;
         let mut k = 0;
         while k < active.len() {
@@ -346,28 +344,14 @@ impl FlatLayout {
             if m.shape == 0 {
                 return Err(LayoutError::ZeroExtent);
             }
-            if m.shape == 1 {
-                i += 1;
-                continue;
-            }
-            if let Some(prev) = out.last_mut() {
-                if prev.stride == 0 && m.stride == 0 {
-                    prev.shape = prev
-                        .shape
-                        .checked_mul(m.shape)
-                        .ok_or(LayoutError::Overflow)?;
-                } else if let Some(next_stride) = prev.shape.checked_mul(prev.stride)
-                    && next_stride == m.stride
-                {
-                    prev.shape = prev
-                        .shape
-                        .checked_mul(m.shape)
-                        .ok_or(LayoutError::Overflow)?;
+            if m.shape > 1 {
+                let end = out.len();
+                if end > 0 && out[end - 1].shape.checked_mul(out[end - 1].stride) == Some(m.stride) {
+                    let size = out[end - 1].shape.checked_mul(m.shape).ok_or(LayoutError::Overflow)?;
+                    out[end - 1].shape = size;
                 } else {
                     out.push(m);
                 }
-            } else {
-                out.push(m);
             }
             i += 1;
         }
@@ -384,35 +368,11 @@ impl FlatLayout {
         if cotarget == 0 {
             return Err(LayoutError::InvalidComplement);
         }
-        // Filter out size-1 and broadcast (stride-0) modes, then sort ascending by stride.
-        let mut active: Vec<Mode> = Vec::with_capacity(self.modes.len());
-        let mut i = 0;
-        while i < self.modes.len() {
-            let m = self.modes[i];
-            if m.shape == 0 {
-                return Err(LayoutError::ZeroExtent);
-            }
-            if m.shape > 1 && m.stride > 0 {
-                active.push(m);
-            }
-            i += 1;
-        }
-        // Simple insertion sort (deterministic, Aeneas-friendly).
-        let mut a = 1;
-        while a < active.len() {
-            let cur = active[a];
-            let mut b = a;
-            while b > 0 && active[b - 1].stride > cur.stride {
-                active[b] = active[b - 1];
-                b -= 1;
-            }
-            active[b] = cur;
-            a += 1;
-        }
-
+        let active = self.ordered_modes()?;
         let mut comp: Vec<Mode> = Vec::with_capacity(active.len() + 1);
         let mut current_stride: u64 = 1;
         let mut k = 0;
+        while k < active.len() && active[k].stride == 0 { k += 1; }
         while k < active.len() {
             let m = active[k];
             if m.stride < current_stride || !m.stride.is_multiple_of(current_stride) {
@@ -553,53 +513,81 @@ impl FlatLayout {
         Ok((self.clone(), rep))
     }
 
-    /// Whether the layout maps distinct indices in `0..size()` to distinct offsets (checked
-    /// algebraically via sorted non-overlapping stride intervals, O(rank^2) with zero enumeration).
+    /// Is the distance between some pair of offsets of the first
+    /// `end` modes exactly `distance`? Bound the last coordinate
+    /// difference by the span of all remaining modes. Both signs of
+    /// that difference are possible. No coordinate array is needed.
+    fn reaches(modes: &[Mode], end: usize, span: u64, distance: u64) -> bool {
+        if distance == 0 { return true; }
+        if end == 0 || distance > span { return false; }
+        let next = end - 1;
+        let mode = modes[next];
+        if next == 0 { return distance.is_multiple_of(mode.stride); }
+        let rest = span - (mode.shape - 1) * mode.stride;
+        let low = distance.saturating_sub(rest).div_ceil(mode.stride);
+        let high = (distance.saturating_add(rest) / mode.stride).min(mode.shape - 1);
+        let mut delta = low;
+        while delta <= high {
+            let offset = delta * mode.stride;
+            if Self::reaches(modes, next, rest, distance.abs_diff(offset)) { return true; }
+            if offset > 0 && offset <= rest && distance <= rest - offset
+                && Self::reaches(modes, next, rest, distance + offset)
+            {
+                return true;
+            }
+            delta += 1;
+        }
+        false
+    }
+
+    /// Two coordinates collide exactly when their last differing mode
+    /// can be cancelled by differences in the lower modes. For a tiled
+    /// layout the stride usually exceeds the entire preceding span.
     pub fn is_injective(&self) -> Result<bool, LayoutError> {
-        let mut active: Vec<Mode> = Vec::with_capacity(self.modes.len());
+        let active = self.ordered_modes()?;
+        let mut span = 0u64;
         let mut i = 0;
-        while i < self.modes.len() {
-            let m = self.modes[i];
-            if m.shape == 0 {
-                return Err(LayoutError::ZeroExtent);
-            }
-            if m.shape > 1 {
-                if m.stride == 0 {
-                    return Ok(false);
-                }
-                active.push(m);
-            }
+        while i < active.len() {
+            let mode = active[i];
+            if mode.stride == 0 { return Ok(false); }
+            let extra = mode.span().ok_or(LayoutError::Overflow)?;
+            if mode.stride <= span && Self::overlaps(&active, i, span) { return Ok(false); }
+            span = span.checked_add(extra).ok_or(LayoutError::Overflow)?;
             i += 1;
-        }
-        // Sort ascending by stride.
-        let mut a = 1;
-        while a < active.len() {
-            let cur = active[a];
-            let mut b = a;
-            while b > 0 && active[b - 1].stride > cur.stride {
-                active[b] = active[b - 1];
-                b -= 1;
-            }
-            active[b] = cur;
-            a += 1;
-        }
-        let mut max_span: u64 = 0;
-        let mut k = 0;
-        while k < active.len() {
-            let m = active[k];
-            if m.stride <= max_span {
-                return Ok(false);
-            }
-            let span = m.span().ok_or(LayoutError::Overflow)?;
-            max_span = max_span.checked_add(span).ok_or(LayoutError::Overflow)?;
-            k += 1;
         }
         Ok(true)
     }
 
-    /// Whether the layout is a bijection onto `0..size()` (`is_injective() && cosize() == size()`).
+    fn overlaps(modes: &[Mode], at: usize, span: u64) -> bool {
+        let mode = modes[at];
+        let last = (span / mode.stride).min(mode.shape - 1);
+        // In two dimensions the first shared offset is the least
+        // common multiple of the strides. Compare its factors so the
+        // offset itself need never be represented.
+        if at == 1 {
+            let first = modes[0].stride;
+            return first / Self::gcd(first, mode.stride) <= last;
+        }
+        let mut delta = 1;
+        while delta <= last {
+            if Self::reaches(modes, at, span, delta * mode.stride) { return true; }
+            delta += 1;
+        }
+        false
+    }
+
+    fn gcd(mut a: u64, mut b: u64) -> u64 {
+        while b != 0 {
+            let remainder = a % b;
+            a = b;
+            b = remainder;
+        }
+        a
+    }
+
+    /// A permutation of compact modes covers every offset once.
     pub fn is_bijective(&self) -> Result<bool, LayoutError> {
-        Ok(self.is_injective()? && self.cosize()? == self.size()?)
+        self.is_contiguous()
     }
 }
 
@@ -955,6 +943,29 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinct_coordinates_of_interleaved_modes() {
+        use std::collections::BTreeSet;
+
+        // Overlapping stride intervals can still address distinct
+        // elements. A third axis can also create a collision between
+        // two otherwise disjoint residue classes.
+        for a in 0..=7 {
+            for b in 0..=7 {
+                for c in 0..=7 {
+                    let layout = FlatLayout::new(vec![
+                        Mode { shape: 3, stride: a },
+                        Mode { shape: 2, stride: b },
+                        Mode { shape: 3, stride: c },
+                    ]).unwrap();
+                    let offsets: BTreeSet<_> = (0..18).map(|i| layout.crd2idx(i).unwrap()).collect();
+                    assert_eq!(layout.is_injective().unwrap(), offsets.len() == 18, "{layout:?}");
+                    assert_eq!(layout.is_bijective().unwrap(), offsets.iter().copied().eq(0..18), "{layout:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn coalesce_preserves_crd2idx_pointwise() {
