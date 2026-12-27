@@ -7135,12 +7135,7 @@ private theorem weight_only_uses_tcgen05_spec
     codegen.gemm.plan.weight_only_uses_tcgen05 family tile_n ⦃ b =>
       b = true ↔ (family = .BlackwellTcgen05Tmem ∧ 64 ≤ tile_n.val) ⦄ := by
   unfold codegen.gemm.plan.weight_only_uses_tcgen05
-  cases family
-  · simp [WP.spec_ok]
-  · simp [WP.spec_ok]
-  · simp [WP.spec_ok]
-    exact ⟨fun h => by scalar_tac, fun h => by scalar_tac⟩
-  · simp [WP.spec_ok]
+  cases family <;> simp [WP.spec_ok]
 
 private theorem gemm_spec_bind_prod2 {α β γ : Type} {x : Result (α × β)} {f : α → β → Result γ}
     {P : α × β → Prop} {Q : γ → Prop}
