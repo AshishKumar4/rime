@@ -1,18 +1,25 @@
 //! Block forward substitution shared by the standalone triangular solve and the fused WY kernel.
 
+use super::chunk_bwd::THREADS;
 use crate::codegen::ir::{PtxRegDecl, PtxType};
 
 /// A column of a diagonal block lives in registers, as in FLA's 16-row subchunk solve.
 const SOLVE_BLOCK: u32 = 16;
 
-pub(super) fn registers() -> [PtxRegDecl; 4] {
+pub(super) fn registers(chunk: u32) -> [PtxRegDecl; 6] {
+    // A lane owns a diagonal column or its share of the largest
+    // off-diagonal square, whichever needs more registers.
+    let side = chunk / 2;
     [
         PtxRegDecl::named(PtxType::Pred, &["%p_inv_live", "%p_inv_test"]),
         PtxRegDecl::named(PtxType::U32, &[
             "%r_inv_first", "%r_inv_k", "%r_inv_idx", "%r_inv_off", "%r_inv_ptr", "%r_inv_col",
+            "%r_inv_left", "%r_inv_right", "%r_inv_dst",
         ]),
-        PtxRegDecl::named(PtxType::F32, &["%f_inv_a", "%f_inv_t", "%f_inv_sum"]),
-        PtxRegDecl::bank(PtxType::F32, "%f_tcol", SOLVE_BLOCK),
+        PtxRegDecl::named(PtxType::F32, &["%f_inv_a", "%f_inv_sum"]),
+        PtxRegDecl::bank(PtxType::F32, "%f_tcol", SOLVE_BLOCK.max(side * side / THREADS)),
+        PtxRegDecl::bank(PtxType::F32, "%f_inv_r", 4),
+        PtxRegDecl::bank(PtxType::F32, "%f_inv_l", 4),
     ]
 }
 
@@ -20,9 +27,9 @@ pub(super) fn registers() -> [PtxRegDecl; 4] {
 /// warpgroup to a chunk of 64 or 128 rows. On Hopper's split pipeline `tid` and `bar` are local to
 /// the consumers. Publish the complete lower triangle, including the unit diagonal.
 ///
-/// First solve all diagonal blocks in parallel. Thread j keeps its column in registers. In each
-/// subsequent block row i, form M = A[i, :i] T[:i, :i] and replace A[i, :i] by -T[i,i] M. Each
-/// block row needs a barrier before overwriting A and another before the next row can read T.
+/// Invert the diagonal blocks in parallel, then merge adjacent pairs. If the two halves
+/// already hold their inverses L and R, the lower left block B becomes -R (B L).
+/// Each level replaces half as many blocks, twice as wide, using the full warpgroup.
 pub(super) fn emit(body: &mut Vec<String>, c: u32, a_addr: &str, tid: &str, bar: &str) {
     let b = SOLVE_BLOCK;
     let held: [String; SOLVE_BLOCK as usize] = std::array::from_fn(|r| format!("%f_tcol{r}"));
@@ -65,54 +72,75 @@ pub(super) fn emit(body: &mut Vec<String>, c: u32, a_addr: &str, tid: &str, bar:
     }
     body.push("L_INV_DIAG_S:".into());
     body.push(bar.into());
-    // Each later block row `first..first + b`, thread `tid < first` its column of the rows above.
-    for first in (b..c).step_by(b as usize) {
-        let tag = format!("L_INV{first}");
-        body.push(format!("setp.lt.u32 %p_inv_live, {tid}, {first};"));
-        body.push(format!("@!%p_inv_live bra {tag}_W;"));
-        // `M`'s column from `A`'s, the term of `T_jj`'s unit diagonal (`k = j`).
-        body.push(format!("add.u32 %r_inv_idx, {tid}, {};", first * c));
-        body.push("shl.b32 %r_inv_off, %r_inv_idx, 2;".into());
-        body.push(format!("add.u32 %r_inv_col, {a_addr}, %r_inv_off;"));
-        for (r, value) in held.iter().enumerate() {
-            body.push(format!("ld.shared.f32 {value}, [%r_inv_col + {}];", r as u32 * row));
+    let mut side = b;
+    while side < c {
+        merge_pairs(body, c, side, a_addr, tid, bar);
+        side *= 2;
+    }
+}
+
+/// Every level covers c / 2 columns across all its pairs. Split a
+/// column into as many row strips as there are workers per column.
+/// Consecutive lanes read consecutive right-hand columns and share
+/// their left-hand rows. Each product fits the entire result in
+/// registers until the last read of the block it replaces.
+fn merge_pairs(body: &mut Vec<String>, c: u32, side: u32, base: &str, tid: &str, bar: &str) {
+    let owners = THREADS / (c / 2);
+    let rows = side / owners;
+    let pitch = c * 4;
+    let pair_lanes = side * owners;
+
+    // Local coordinates within a pair of diagonal blocks. The destination
+    // is a vertical strip of B starting at (side + strip * rows, column).
+    body.extend([
+        format!("shr.u32 %r_inv_first, {tid}, {};", pair_lanes.trailing_zeros()),
+        format!("mad.lo.u32 %r_inv_ptr, %r_inv_first, {}, {base};", 2 * side * (c + 1) * 4),
+        format!("and.b32 %r_inv_col, {tid}, {};", side - 1),
+        "mad.lo.u32 %r_inv_col, %r_inv_col, 4, %r_inv_ptr;".into(),
+        format!("shr.u32 %r_inv_idx, {tid}, {};", side.trailing_zeros()),
+        format!("and.b32 %r_inv_idx, %r_inv_idx, {};", owners - 1),
+        format!("mad.lo.u32 %r_inv_off, %r_inv_idx, {}, {};", rows * pitch, side * pitch),
+        "add.u32 %r_inv_ptr, %r_inv_ptr, %r_inv_off;".into(),
+        "add.u32 %r_inv_dst, %r_inv_col, %r_inv_off;".into(),
+    ]);
+    for negate in [false, true] {
+        let (step, left, right) = if negate { ("RBL", side * 4, side * pitch) } else { ("BL", 0, 0) };
+        let label = format!("L_INV_{side}_{step}");
+        body.push(format!("add.u32 %r_inv_left, %r_inv_ptr, {left};"));
+        body.push(format!("add.u32 %r_inv_right, %r_inv_col, {right};"));
+        for r in 0..rows {
+            body.push(format!("mov.f32 %f_tcol{r}, 0f00000000;"));
         }
-        // Then `A[first + r, k] T[k, j]` for every `j < k < first`.
-        body.push(format!("add.u32 %r_inv_k, {tid}, 1;"));
-        body.push(format!("{tag}_K:"));
-        body.push(format!("setp.ge.u32 %p_inv_test, %r_inv_k, {first};"));
-        body.push(format!("@%p_inv_test bra {tag}_W;"));
-        body.push(format!("mad.lo.u32 %r_inv_idx, %r_inv_k, {c}, {tid};"));
-        body.push("shl.b32 %r_inv_off, %r_inv_idx, 2;".into());
-        body.push(format!("add.u32 %r_inv_ptr, {a_addr}, %r_inv_off;"));
-        body.push("ld.shared.f32 %f_inv_t, [%r_inv_ptr];".into());
-        body.push(format!("add.u32 %r_inv_idx, %r_inv_k, {};", first * c));
-        body.push("shl.b32 %r_inv_off, %r_inv_idx, 2;".into());
-        body.push(format!("add.u32 %r_inv_ptr, {a_addr}, %r_inv_off;"));
-        for (r, value) in held.iter().enumerate() {
-            body.push(format!("ld.shared.f32 %f_inv_a, [%r_inv_ptr + {}];", r as u32 * row));
-            body.push(format!("fma.rn.f32 {value}, %f_inv_a, %f_inv_t, {value};"));
+        body.push("mov.u32 %r_inv_k, 0;".into());
+        body.push(format!("{label}:"));
+        // Four adjacent reduction terms from each row share one aligned
+        // load. The upper triangle of each diagonal inverse is zero.
+        for k in 0..4 {
+            body.push(format!("ld.shared.f32 %f_inv_r{k}, [%r_inv_right + {}];", k * pitch));
         }
-        body.push("add.u32 %r_inv_k, %r_inv_k, 1;".into());
-        body.push(format!("bra {tag}_K;"));
-        body.push(format!("{tag}_W:"));
-        // `T_ij = -T_ii M_ij` once every thread has read the block row it replaces: from the last row up, so each
-        // row reads `M`'s rows above it as they were.
-        body.push(bar.into());
-        body.push(format!("@!%p_inv_live bra {tag}_S;"));
-        for r in (0..b).rev() {
-            body.push(format!("mov.f32 %f_inv_sum, {};", held[r as usize]));
-            for k in 0..r {
-                let at = (first + r) * row + (first + k) * 4;
-                body.push(format!("ld.shared.f32 %f_inv_a, [{a_addr} + {at}];"));
-                body.push(format!("fma.rn.f32 %f_inv_sum, %f_inv_a, {}, %f_inv_sum;", held[k as usize]));
+        for r in 0..rows {
+            body.push(format!(
+                "ld.shared.v4.f32 {{%f_inv_l0, %f_inv_l1, %f_inv_l2, %f_inv_l3}}, [%r_inv_left + {}];",
+                r * pitch
+            ));
+            for k in 0..4 {
+                body.push(format!("fma.rn.f32 %f_tcol{r}, %f_inv_l{k}, %f_inv_r{k}, %f_tcol{r};"));
             }
-            body.push(format!("neg.f32 {}, %f_inv_sum;", held[r as usize]));
         }
-        for (r, value) in held.iter().enumerate() {
-            body.push(format!("st.shared.f32 [%r_inv_col + {}], {value};", r as u32 * row));
+        body.extend([
+            "add.u32 %r_inv_left, %r_inv_left, 16;".into(),
+            format!("add.u32 %r_inv_right, %r_inv_right, {};", 4 * pitch),
+            "add.u32 %r_inv_k, %r_inv_k, 4;".into(),
+            format!("setp.lt.u32 %p_inv_test, %r_inv_k, {side};"),
+            format!("@%p_inv_test bra {label};"),
+            bar.into(),
+        ]);
+        for r in 0..rows {
+            if negate {
+                body.push(format!("neg.f32 %f_tcol{r}, %f_tcol{r};"));
+            }
+            body.push(format!("st.shared.f32 [%r_inv_dst + {}], %f_tcol{r};", r * pitch));
         }
-        body.push(format!("{tag}_S:"));
         body.push(bar.into());
     }
 }

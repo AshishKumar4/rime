@@ -1027,8 +1027,7 @@ pub fn derive_chunk_bwd_smem_layout(
 /// carry, so charge two fp32 registers per owned element. The warp-issued
 /// head-decayed Gram product loads four A and two B registers alongside
 /// the carried state, one more warp allocation quantum.
-fn carry_register_bytes(facts: NvidiaTargetFacts, decay: DecayKind, layout: ChunkBwdSmemLayout) -> u32 {
-    let bytes = layout.dh_16_off - layout.dh_f32_off;
+pub(super) fn carry_register_bytes(facts: NvidiaTargetFacts, decay: DecayKind, bytes: u32) -> u32 {
     let owners = if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) { 64 } else { 128 };
     let fixed = match (facts.family, decay) {
         (NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma, DecayKind::PerHead) => 128,
@@ -1046,7 +1045,7 @@ pub(super) fn resident_backward_tiles(
     let full = derive_chunk_bwd_smem_layout(is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb)?;
     // A fragment fitting the register file can remain in its tensor-core
     // lanes even when all operands are resident. Input reuse is independent.
-    let registers = carry_register_bytes(facts, req.decay, full);
+    let registers = carry_register_bytes(facts, req.decay, full.dh_16_off - full.dh_f32_off);
     let reuse = full.total_bytes > facts.max_smem_bytes;
     backward_tiles(is_wy_key, req.decay, req.delta_rule, chunk, req.key_dim, vb, reuse, registers)
 }

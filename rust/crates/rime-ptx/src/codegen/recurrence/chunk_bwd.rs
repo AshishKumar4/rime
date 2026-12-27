@@ -1003,24 +1003,31 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
     }
 }
 
-/// The carry of a reverse walk. A lane owns the same register pairs throughout
-/// the walk as in the products that update them. When those fragments do not
-/// fit, the CTA visits pairs in the row-major shared tile instead.
-struct Adjoint {
-    family: NvidiaIsaFamily,
-    padded: u32,
-    values: u32,
-    registers: bool,
+/// A walk's state or its adjoint. A lane retains the same register
+/// pairs as the tensor products that update them. A larger fragment
+/// lives in a row-major shared tile.
+pub(super) struct Carry {
+    pub(super) family: NvidiaIsaFamily,
+    pub(super) padded: u32,
+    pub(super) values: u32,
+    pub(super) registers: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Access {
+pub(super) enum Access {
     Read,
     Write,
     Update,
 }
 
-impl Adjoint {
+pub(super) enum Contribution {
+    Write,
+    Query,
+    QueryLow,
+    Erase,
+}
+
+impl Carry {
     fn tmem(&self) -> bool {
         self.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
     }
@@ -1032,17 +1039,17 @@ impl Adjoint {
         (row / 64 * self.values + col) / if self.tmem() { 1 } else { 2 }
     }
 
-    fn names(&self) -> impl Iterator<Item = String> {
+    pub(super) fn names(&self) -> impl Iterator<Item = String> {
         let count = if self.registers { self.offset(self.padded, 0) } else { 0 };
         (0..count).map(|i| format!("%f_carry{i}"))
     }
 
     /// Visit each adjacent pair once with its coordinates in %r_lr and %r_lc.
-    fn pairs(&self, body: &mut Vec<String>, tag: &str, access: Access, visit: impl Fn(&mut Vec<String>, &str, &str)) {
+    pub(super) fn pairs(&self, body: &mut Vec<String>, tag: &str, access: Access, visit: impl Fn(&mut Vec<String>, &str, &str)) {
         if !self.registers {
             emit_each_element(body, self.padded, self.values / 2, 128, tag, |body| {
                 body.push("shl.b32 %r_lc, %r_lc, 1;".into());
-                body.push("mad.lo.u32 %r_dha, %r_i, 8, %r_dhf_addr;".into());
+                body.push("mad.lo.u32 %r_dha, %r_i, 8, %r_carry_addr;".into());
                 if access != Access::Write {
                     body.push("ld.shared.v2.f32 {%f_c0, %f_c1}, [%r_dha];".into());
                 }
@@ -1091,7 +1098,7 @@ impl Adjoint {
         } else {
             body.push("xor.b32 %r_pair, %r_lr, 1;".into());
             body.push(format!("mad.lo.u32 %r_pair, %r_pair, {}, %r_lc;", self.values));
-            body.push("mad.lo.u32 %r_pair, %r_pair, 4, %r_dhf_addr;".into());
+            body.push("mad.lo.u32 %r_pair, %r_pair, 4, %r_carry_addr;".into());
             body.push(format!("@%p_turn ld.shared.v2.f32 {{{}}}, [%r_pair];", peer.join(", ")));
         }
     }
@@ -1100,21 +1107,23 @@ impl Adjoint {
         self.registers && !self.tmem()
     }
 
-    /// Accumulate the projected read or the erase in the existing state
-    /// fragments. Only a product in a different storage class needs a drain.
-    fn update(
+    /// Add a write to the forward state or a read to its adjoint.
+    /// The erase has its sign folded into the product's right operand
+    /// when it accumulates directly into register fragments.
+    pub(super) fn update(
         &self, body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec,
-        row: u32, (base, offset, pitch): (&str, u32, u32), mode: SmemAccumMode, low: bool,
+        row: u32, (base, offset, pitch): (&str, u32, u32), product: Contribution,
     ) {
-        let name = match mode {
-            SmemAccumMode::Add if low => "QDO_LO",
-            SmemAccumMode::Add => "QDO",
-            SmemAccumMode::Sub => "WDV",
+        let (name, right, mode) = match product {
+            Contribution::Write => ("HU", "%r_u_addr", SmemAccumMode::Add),
+            Contribution::Query => ("QDO", "%r_do_addr", SmemAccumMode::Add),
+            Contribution::QueryLow => ("QDO_LO", "%r_do_addr", SmemAccumMode::Add),
+            Contribution::Erase => ("WDV", "%r_do_addr", SmemAccumMode::Sub),
         };
         let matrix = matches!(self.family, NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem);
         for col in (0..self.values).step_by(64) {
             let n = (self.values - col).min(64);
-            let tag = format!("DH_{name}_{row}_{col}");
+            let tag = format!("{name}_{row}_{col}");
             let tile = slice_byte_offset(col, self.values * 2, true, matrix);
             let into = if self.direct() {
                 Accumulators { registers: "%f_carry", first: self.offset(row, col), ..SLICE }
@@ -1123,7 +1132,7 @@ impl Adjoint {
             };
             emit_rec_bwd_tc_mma_ss(
                 body, self.family, into, spec.req.dtype, n, CHUNK, base, offset, pitch, true,
-                "%r_do_addr", tile, self.values * 2, true, self.direct(), false, &tag,
+                right, tile, self.values * 2, true, self.direct(), false, &tag,
             );
             if !self.direct() {
                 self.drain(body, n, (row, col), mode, &tag);
@@ -1135,7 +1144,7 @@ impl Adjoint {
     fn drain(&self, body: &mut Vec<String>, n: u32, at: (u32, u32), mode: SmemAccumMode, tag: &str) {
         let (row, col) = at;
         if !self.registers {
-            emit_drain_tc_to_smem_f32(body, self.family, n, "%r_dhf_addr", row, col, self.values, Some(mode), tag);
+            emit_drain_tc_to_smem_f32(body, self.family, n, "%r_carry_addr", row, col, self.values, Some(mode), tag);
             return;
         }
         let op = match mode { SmemAccumMode::Add => "add", SmemAccumMode::Sub => "sub" };
@@ -1159,7 +1168,7 @@ impl Adjoint {
 /// for the same tensor cores. One stripe's low parts fit in sixteen words
 /// per lane. The high and low tiles occupy the original query tile in turn.
 fn emit_gated_query(
-    body: &mut Vec<String>, carry: &Adjoint, spec: ChunkRecurrenceBwdSpec, row: u32, scale: f32, ex2: &str,
+    body: &mut Vec<String>, carry: &Carry, spec: ChunkRecurrenceBwdSpec, row: u32, scale: f32, ex2: &str,
 ) {
     let matrix = matches!(carry.family, NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem);
     let pitch = carry.padded * 2;
@@ -1207,7 +1216,8 @@ fn emit_gated_query(
             body.push("fence.proxy.async.shared::cta;".into());
         }
         body.push("bar.sync 0;".into());
-        carry.update(body, spec, row, ("%r_q_addr", offset, pitch), SmemAccumMode::Add, low);
+        let product = if low { Contribution::QueryLow } else { Contribution::Query };
+        carry.update(body, spec, row, ("%r_q_addr", offset, pitch), product);
     }
 }
 
@@ -1682,7 +1692,7 @@ pub fn emit_scaled_query_adjoint(
     body.push("cvt.u32.u64 %r_smem_base, %rd_smem;".into());
     body.push(format!("add.u32 %r_ring, %r_smem_base, {};", layout.g_off));
     body.push(format!("add.u32 %r_s_addr, %r_smem_base, {};", layout.s_off));
-    body.push(format!("add.u32 %r_dhf_addr, %r_smem_base, {dh_f32_off};"));
+    body.push(format!("add.u32 %r_carry_addr, %r_smem_base, {dh_f32_off};"));
     body.push(format!("add.u32 %r_dh16_addr, %r_smem_base, {dh_16_off};"));
 
     if is_bw {
@@ -1724,7 +1734,7 @@ pub fn emit_scaled_query_adjoint(
         body.push("add.u64 %rd_dhf_h, %rd_dhf_h, %rd_voff_f32;".into());
     }
     let threads = plan.threads_per_block;
-    let carry = Adjoint { family, padded: dk_pad, values: bv, registers: dh_f32_off == dh_16_off };
+    let carry = Carry { family, padded: dk_pad, values: bv, registers: dh_f32_off == dh_16_off };
     carry.pairs(&mut body, "INIT_DH", Access::Write, |body, a, b| {
         body.push(format!("mov.f32 {a}, 0f00000000;"));
         body.push(format!("mov.f32 {b}, 0f00000000;"));
@@ -1899,7 +1909,7 @@ pub fn emit_scaled_query_adjoint(
             gram::emit(body, spec, dk_pad, core_matrix, threads, gram::Product::Readout);
         } else {
             // Tensor-core `S = Q_c @ K_c^T` (`[64, dk_pad] @ [64, dk_pad]^T`).
-            // Without decay or documents, steps 3-4 are skipped and `DH_QDO_0_0` runs next on a disjoint TMEM
+            // Without decay or documents, steps 3-4 are skipped and `QDO_0_0` runs next on a disjoint TMEM
             // column without modifying `Q_c` or `K_c`, so Blackwell overlaps both before waiting.
             emit_rec_bwd_tc_mma_ss(
                 body, family, GRAM, req.dtype, c, dk_pad, "%r_q_addr", 0, dk_pad * 2, false,
@@ -1995,7 +2005,7 @@ pub fn emit_scaled_query_adjoint(
             if split_query {
                 emit_gated_query(body, &carry, spec, d0, query_scale, ex2);
             } else {
-                carry.update(body, spec, d0, ("%r_q_addr", q_sl, dk_pad * 2), SmemAccumMode::Add, false);
+                carry.update(body, spec, d0, ("%r_q_addr", q_sl, dk_pad * 2), Contribution::Query);
             }
         }
 
@@ -2118,7 +2128,7 @@ pub fn emit_scaled_query_adjoint(
                 } else {
                     ("%r_w_addr", slice_byte_offset(d0, dk_pad * 2, true, core_matrix), dk_pad * 2)
                 };
-                carry.update(body, spec, d0, (w, w_sl, pitch), SmemAccumMode::Sub, false);
+                carry.update(body, spec, d0, (w, w_sl, pitch), Contribution::Erase);
             }
         }
         if forked {
@@ -2261,7 +2271,7 @@ pub fn emit_scaled_query_adjoint(
                 "%r_B", "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_b", "%r_h", "%r_hk",
                 "%r_voff", "%r_valid", "%r_last", "%r_valid_ld", "%r_last_ld", "%r_g_word",
                 "%r_smem_base", "%r_g_addr", "%r_q_addr", "%r_k_addr", "%r_do_addr", "%r_s_addr",
-                "%r_dha", "%r_dhf_addr", "%r_dh16_addr", "%r_bar_mma", "%r_taddr", "%r_tmem_row",
+                "%r_dha", "%r_carry_addr", "%r_dh16_addr", "%r_bar_mma", "%r_taddr", "%r_tmem_row",
                 "%r_tcol", "%r_lrow", "%r_par", "%r_tmp", "%r_grp", "%r_clane", "%r_c2", "%r_row0",
                 "%r_row1", "%r_lm_arow", "%r_lm_acol", "%r_lm_brow", "%r_lm_bcol", "%r_lm_atrow",
                 "%r_lm_atcol", "%r_i", "%r_d", "%r_lr", "%r_lc", "%r_lcb", "%r_dcb", "%r_dr",

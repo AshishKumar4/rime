@@ -1641,6 +1641,13 @@ impl Spans {
         None
     }
 
+    /// Every access was checked inside this follower's buffer with
+    /// the same translation, so normalized spans stay ordered.
+    fn translated(&self, by: u64) -> Self {
+        let moved = |offset: usize| (offset as u64).wrapping_add(by) as usize;
+        Self(self.0.iter().map(|&(start, end)| (moved(start), moved(end))).collect())
+    }
+
     fn union_with(&mut self, other: &Self) {
         if other.0.is_empty() {
             return;
@@ -2468,8 +2475,6 @@ impl<'a> Machine<'a> {
             .filter(|(_, b)| b.is_scratch)
             .map(|(i, _)| i)
             .collect();
-        let track_any_scratch_race = launch.track_scratch_races
-            && launch.buffers.iter().any(|b| b.is_scratch && b.writable);
         let scratch_writes: Vec<Option<Spans>> = launch
             .buffers
             .iter()
@@ -2513,11 +2518,6 @@ impl<'a> Machine<'a> {
             numbers,
             tally,
         };
-        if track_any_scratch_race {
-            // Run each cluster independently so exact per-cluster sparse read/write spans are
-            // recorded for cross-cluster race detection.
-            machine.followers.keep(0);
-        }
         machine.set_constants();
         loop {
             let mut progress = false;
@@ -2943,10 +2943,8 @@ impl<'a> Machine<'a> {
                 }
                 let inner = &program.ops[at];
                 let (yes, no, unk) = if let Some(guard) = &inner.guard {
-                    let (holds, unknown) = self.ctas[c].warps[w].regs.holds(guard.pred, cur);
-                    let yes = if guard.negated { cur & !holds & !unknown } else { holds };
-                    let no = if guard.negated { holds } else { cur & !holds & !unknown };
-                    (yes, no, unknown)
+                    let (yes, unknown) = self.passes((c, w), inner, guard, cur);
+                    (yes, cur & !(yes | unknown), unknown)
                 } else {
                     (cur, 0, 0)
                 };
@@ -4489,14 +4487,20 @@ impl<'a> Machine<'a> {
             launch.conditional_store |= self.conditional_store;
         }
         if self.launch.pending_tiles.is_empty() && self.launch.track_scratch_races {
-            let launch = &mut self.coverage.launches[self.index];
             let uses = self.scratch_writes.iter_mut().zip(&mut self.scratch_reads).zip(&mut self.scratch_adds);
-            for (slot, ((w, r), a)) in launch.scratch_access.iter_mut().zip(uses) {
-                if let (Some(acc), Some(w), Some(r), Some(a)) = (slot, w, r, a) {
-                    w.normalize();
-                    r.normalize();
-                    a.normalize();
-                    acc.merge(w, r, a, None);
+            for (buffer, access) in uses.enumerate() {
+                let ((Some(w), Some(r)), Some(a)) = access else { continue };
+                w.normalize();
+                r.normalize();
+                a.normalize();
+                let clusters = std::iter::once((self.index, 0)).chain(self.followers.offsets(buffer));
+                for (index, by) in clusters {
+                    let acc = self.coverage.launches[index].scratch_access[buffer].as_mut().unwrap();
+                    if by == 0 {
+                        acc.merge(w, r, a, None);
+                    } else {
+                        acc.merge(&w.translated(by), &r.translated(by), &a.translated(by), None);
+                    }
                 }
             }
         }
@@ -6029,9 +6033,9 @@ impl<'a> Machine<'a> {
         if let Some(reach) = self
             .reach((c, w), mask, addr, (total, total))
             .filter(|reach| self.unzeroed[reach.buffer].as_ref().is_none_or(|written| {
-                // Initialization belongs to one run. A follower has its own
-                // history and cannot borrow the leader's evidence.
-                self.followers.on == 0 && intervals(mask, &reach.at, total, |span| written.has(span))
+                // Followers::access keeps only clusters whose entire
+                // initialization history is this one's translated intact.
+                intervals(mask, &reach.at, total, |span| written.has(span))
             }))
         {
             ragged(self, reach.buffer);
@@ -6044,7 +6048,7 @@ impl<'a> Machine<'a> {
                 self.note_scratch_reach(reach.buffer, mask, &reach.at, total, ScratchUse::Read);
             }
             let base = reg_of(&addr.base);
-            self.followers.access(warp, base, mask, &reach, (total, total));
+            self.followers.access(warp, base, mask, &reach, (total, total), ScratchUse::Read);
             words = self.launch.buffers[reach.buffer].words.is_some();
             if words {
                 if is_tensor(ty) {
@@ -6120,12 +6124,12 @@ impl<'a> Machine<'a> {
                 tally.requests(mask, &reach.at, total.into(), how);
             }
             self.note_move(reach.buffer, total);
+            let used = if adds { ScratchUse::Add } else { ScratchUse::Write };
             if self.launch.buffers[reach.buffer].is_scratch {
-                let used = if adds { ScratchUse::Add } else { ScratchUse::Write };
                 self.note_scratch_reach(reach.buffer, mask, &reach.at, total, used);
             }
             let base = reg_of(&addr.base);
-            self.followers.access(warp, base, mask, &reach, (total, total));
+            self.followers.access(warp, base, mask, &reach, (total, total), used);
             self.mark(reach.buffer, mask, &reach.at, total);
             let store = self.note_global_stores((c, w), op, mask, Some(&reach.at), (total, scalar));
             self.followers.store(self.coverage, (warp, base, mask), &reach, total, store);
@@ -6308,7 +6312,7 @@ impl<'a> Machine<'a> {
             if self.launch.buffers[reach.buffer].is_scratch {
                 self.note_scratch_reach(reach.buffer, mask, &reach.at, size.1, ScratchUse::Read);
             }
-            self.followers.access(warp, reg_of(&src.base), mask, reach, size);
+            self.followers.access(warp, reg_of(&src.base), mask, reach, size, ScratchUse::Read);
         } else {
             self.part_ways((c, w), mask, src);
         }
