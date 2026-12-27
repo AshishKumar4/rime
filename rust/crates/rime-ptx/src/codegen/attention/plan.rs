@@ -768,14 +768,14 @@ const fn decode_tile_rows(req: AttentionPlanRequest, family: NvidiaIsaFamily, gq
     }
 }
 
-/// The query heads of a group (`gqa_ratio`) that a tile of `rows` rows, a power of two, packs: the most that divide both,
-/// the largest power of two that divides the group up to `rows`.
+/// The query heads of a group (`gqa_ratio`) that a tile of `rows` rows packs: the largest divisor of `gqa_ratio`
+/// that fits in `rows` (so non-power-of-2 groups like Qwen 28/4 GQA=7 pack all 7 heads into one tile and walk KV once).
 pub const fn decode_packed_heads(gqa_ratio: u32, rows: u32) -> u32 {
-    let mut packed = rows;
+    let mut packed = if gqa_ratio < rows { gqa_ratio } else { rows };
     while packed > 1 && !gqa_ratio.is_multiple_of(packed) {
-        packed /= 2;
+        packed -= 1;
     }
-    packed
+    if packed == 0 { 1 } else { packed }
 }
 
 /// Whether tiles of `block_kv` keys line up with pages of `page_size` keys (0: rows) so that a tensor map's box places a
@@ -819,9 +819,10 @@ fn pick_decode_key_tile(
 /// (`AttentionSurface::cache`, where `decode_runs_on_forward`): a tile packs a key head's query heads, `gqa_group_tile`
 /// of them (`decode_packed_heads`), over `block_q / gqa_group_tile` queries, so that its keys stream once for all of
 /// them; its tile of keys is `pick_decode_key_tile`'s; and a split call takes the parts of its keys that fill the
-/// multiprocessors (`split_parts`) unless some are asked for. Its grid, `(query tiles * groups, B, Hkv * splits)` packed
-/// and `(query tiles, B, Hq * splits)` otherwise, is within CUDA's. `seq_kv` is the keys a batch row's walk can reach;
-/// documents come as the forward's spans, not ids.
+/// multiprocessors (`split_parts`) unless some are asked for. Its grid places batch rows on `grid.x` (up to
+/// `CUDA_MAX_GRID_X` so flattened 65,536+ query batches fit), `(query tiles * groups)` on `grid.y` (`<= 65535`), and
+/// `Hkv * splits * parts` (packed) or `Hq * splits * parts` (unpacked) on `grid.z`. `seq_kv` is the keys a batch row's
+/// walk can reach; documents come as the forward's spans, not ids.
 fn plan_decode_forward(
     req: AttentionPlanRequest,
     facts: NvidiaTargetFacts,
@@ -840,13 +841,21 @@ fn plan_decode_forward(
     let rows = decode_tile_rows(req, facts.family, gqa_ratio);
     let packed = decode_packed_heads(gqa_ratio, rows);
     let (stages, block_q, block_kv, res) = pick_decode_key_tile(decode_tile_request(req, rows, packed), req.page_size, facts)?;
-    // The grid of one split: its tiles of queries (`block_q / packed` queries each, and groups of a key head's heads,
-    // packed), batch rows and heads.
-    let q_tiles = (req.seq_q as u64 * packed as u64 - 1) / block_q as u64 + 1;
+    // The grid of one split: either natural `(q_tiles * groups, B, heads)` (admitting large `seq_q` up to
+    // `CUDA_MAX_GRID_X` when `B <= 65535`) or swapped `(B, q_tiles * groups, heads)` (admitting flattened
+    // `B > 65535` batches when `q_tiles * groups <= 65535`), whichever fits CUDA's grid limits.
+    let tile_tokens = block_q / packed;
+    if tile_tokens == 0 {
+        return Err(AttentionPlanError::InvalidDimensions);
+    }
+    let q_tiles = (req.seq_q as u64 - 1) / tile_tokens as u64 + 1;
     let groups = if packed > 1 { gqa_ratio / packed } else { 1 };
-    let grid_x = q_tiles.saturating_mul(groups as u64);
+    let q_blks = q_tiles.saturating_mul(groups as u64);
     let heads = if packed > 1 { req.num_kv_heads } else { req.num_q_heads };
-    if grid_x > CUDA_MAX_GRID_X as u64 || req.batch > CUDA_MAX_GRID_YZ || heads > CUDA_MAX_GRID_YZ {
+    let fits_natural = q_blks <= CUDA_MAX_GRID_X as u64 && req.batch <= CUDA_MAX_GRID_YZ;
+    let fits_swapped = req.batch <= CUDA_MAX_GRID_X && q_blks <= CUDA_MAX_GRID_YZ as u64;
+    let fits_grid = fits_natural || fits_swapped;
+    if !fits_grid || heads > CUDA_MAX_GRID_YZ {
         return Err(AttentionPlanError::InvalidDimensions);
     }
     // Each part of the value head (`value_parts`) is a CTA of its own beside the heads of every split, unless the CTA
@@ -858,7 +867,7 @@ fn plan_decode_forward(
         req.requested_splits
     } else {
         let part_ctas = forward_part_ctas(facts.family, req.dtype, req.values_in_key, req.staged_key_bytes, block_q, block_kv, req.value_dim);
-        let ctas = grid_x.saturating_mul(req.batch as u64).saturating_mul(heads as u64).saturating_mul(part_ctas as u64);
+        let ctas = (req.batch as u64).saturating_mul(q_blks).saturating_mul(heads as u64).saturating_mul(part_ctas as u64);
         let tiles = (req.seq_kv - 1) / block_kv + 1;
         split_parts(ctas, tiles, 1, PARTS_MERGED_AT_ONCE, facts.multiprocessors.saturating_mul(2))
     };
@@ -1582,6 +1591,108 @@ pub(crate) fn code_areas(family: NvidiaIsaFamily, stages: u32) -> u32 {
     }
 }
 
+/// Whether Blackwell `BackwardDq` (`walks_keys`) packs `dS` in its own disjoint TMEM slice
+/// `[head_dim + 2 * block_kv .. + p_cols)` without growing the power-of-two TMEM allocation,
+/// freeing `p_bytes` of shared memory so wide heads (`D=256`) fit a 2-stage K/V ring in 225 KiB.
+pub const fn dq_packs_ds_in_tmem(
+    family: NvidiaIsaFamily,
+    dtype: MmaDType,
+    block_kv: u32,
+    head_dim: u32,
+) -> bool {
+    if !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        return false;
+    }
+    let Some(base) = walk_columns(block_kv, head_dim) else {
+        return false;
+    };
+    if base > 512 {
+        return false;
+    }
+    let alloc = if base <= 32 {
+        32
+    } else if base <= 64 {
+        64
+    } else if base <= 128 {
+        128
+    } else if base <= 256 {
+        256
+    } else {
+        512
+    };
+    let p_cols = (block_kv * dtype.element_bits()) / 32;
+    base + p_cols <= alloc
+}
+
+/// Whether Blackwell `BackwardDq` (`walks_keys`) uses asymmetric `2*K + 1*V` (early-refilled after `dP`)
+/// staging so `block_q = 128, block_kv = 64` fits `D = 256` in `225 KiB <= 227 KiB` with full TMA overlap.
+#[allow(clippy::too_many_arguments)]
+pub const fn dq_asym_staged(
+    family: NvidiaIsaFamily,
+    is_bwd: bool,
+    walks_keys: bool,
+    dtype: MmaDType,
+    block_q: u32,
+    block_kv: u32,
+    head_dim: u32,
+    value_dim: u32,
+    stages: u32,
+    split_grads: bool,
+) -> bool {
+    is_bwd
+        && walks_keys
+        && matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && stages == 1
+        && !split_grads
+        && block_q == 128
+        && block_kv == 64
+        && (head_dim > 128 || value_dim > 128)
+        && head_dim <= 256
+        && value_dim <= 256
+        && dq_packs_ds_in_tmem(family, dtype, block_kv, head_dim)
+}
+
+/// Whether Blackwell split-CTA backward (`dK` and `dV` in separate CTAs) uses the `128x64` BF16/FP8
+/// pipeline for `D > 192` (`dK`: zero-bubble `buf_q <-> buf_do` ping-pong + fused `x16` `S+dP -> dS` in
+/// `<= 209 KiB`; `dV`: mid-softmax TMEM double-buffered `S_0`/`S_1` in `<= 177 KiB`), keeping all 128
+/// threads active and running `S`/`dP` at full `M=128` `tcgen05` rate with 512-col disjoint TMEM.
+/// Excludes `F16`, which uses CTA-wide `|dS|` max rescaling (`bwd::uses_f16_ds_scale`).
+#[allow(clippy::too_many_arguments)]
+pub const fn split_bf16_128_bwd(
+    family: NvidiaIsaFamily,
+    is_bwd: bool,
+    walks_keys: bool,
+    dtype: MmaDType,
+    block_q: u32,
+    block_kv: u32,
+    head_dim: u32,
+    value_dim: u32,
+    key_grads: bool,
+    query_grads: bool,
+    adds_query_grads: bool,
+    stages: u32,
+    split_grads: bool,
+    ordered_band: bool,
+) -> bool {
+    is_bwd
+        && !walks_keys
+        && matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && !matches!(dtype, MmaDType::F16)
+        && stages == 1
+        && !split_grads
+        && !ordered_band
+        && key_grads
+        && query_grads
+        && !adds_query_grads
+        && block_q == 128
+        && block_kv == 64
+        && head_dim > 192
+        && value_dim > 192
+        && head_dim <= 256
+        && value_dim <= 256
+        && splits_key_tile(block_kv, head_dim, value_dim, key_grads)
+}
+
 fn compute_prefill_smem_for_cfg(
     cfg: PrefillTileConfig,
     local_q: u32,
@@ -1633,9 +1744,9 @@ fn compute_prefill_smem_for_cfg(
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
         // `P` and `dS`, which a delta call stages neither of (its threads keep `P`, `query_grads` false), and of which
-        // a walk of the keys stages `dS` alone (it makes no `dV`).
+        // a walk of the keys stages `dS` alone (or none on Blackwell when `dS` packs into disjoint TMEM columns).
         let p_tiles = if cfg.walks_keys {
-            1
+            if dq_packs_ds_in_tmem(cfg.family, cfg.dtype, cfg.block_kv, cfg.head_dim) { 0 } else { 1 }
         } else if cfg.query_grads {
             2
         } else {
@@ -1658,17 +1769,91 @@ fn compute_prefill_smem_for_cfg(
             Some(v) => v,
             None => return Err(AttentionPlanError::SmemBudgetExceeded),
         };
-        let s1 = match bwd_hdr.checked_add(held) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let s2 = match s1.checked_add(q_total) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
-        };
-        let s3 = match s2.checked_add(p2) {
-            Some(v) => v,
-            None => return Err(AttentionPlanError::SmemBudgetExceeded),
+        let s3 = if split_bf16_128_bwd(
+            cfg.family,
+            cfg.is_bwd,
+            cfg.walks_keys,
+            cfg.dtype,
+            local_q,
+            cfg.block_kv,
+            cfg.head_dim,
+            cfg.value_dim,
+            cfg.key_grads,
+            cfg.query_grads,
+            cfg.adds_query_grads,
+            cfg.stages,
+            cfg.split_grads,
+            cfg.ordered_band,
+        ) {
+            // `dK` CTA: hdr + K + V + Q + dO + dS (`209 KiB` at D=256);
+            // `dV` CTA: hdr + K + Q + dO + P (`177 KiB` at D=256).
+            let dk_s1 = match bwd_hdr.checked_add(kv2) {
+                Some(v) => v,
+                None => return Err(AttentionPlanError::SmemBudgetExceeded),
+            };
+            let dk_s2 = match dk_s1.checked_add(q_stage) {
+                Some(v) => v,
+                None => return Err(AttentionPlanError::SmemBudgetExceeded),
+            };
+            let dk_smem = match dk_s2.checked_add(p_bytes) {
+                Some(v) => v,
+                None => return Err(AttentionPlanError::SmemBudgetExceeded),
+            };
+            let dv_s1 = match bwd_hdr.checked_add(k_aligned) {
+                Some(v) => v,
+                None => return Err(AttentionPlanError::SmemBudgetExceeded),
+            };
+            let dv_s2 = match dv_s1.checked_add(q_stage) {
+                Some(v) => v,
+                None => return Err(AttentionPlanError::SmemBudgetExceeded),
+            };
+            let dv_smem = match dv_s2.checked_add(p_bytes) {
+                Some(v) => v,
+                None => return Err(AttentionPlanError::SmemBudgetExceeded),
+            };
+            if dk_smem >= dv_smem { dk_smem } else { dv_smem }
+        } else if dq_asym_staged(
+            cfg.family,
+            cfg.is_bwd,
+            cfg.walks_keys,
+            cfg.dtype,
+            local_q,
+            cfg.block_kv,
+            cfg.head_dim,
+            cfg.value_dim,
+            cfg.stages,
+            cfg.split_grads,
+        ) {
+            // `dQ` CTA (`128x64`, `D<=256`, `!split_grads`, `dS` in TMEM): hdr + Q + dO + 2*K + 1*V.
+            let k2 = match k_aligned.checked_mul(2) {
+                Some(v) => v,
+                None => return Err(AttentionPlanError::SmemBudgetExceeded),
+            };
+            let s1 = match bwd_hdr.checked_add(q_stage) {
+                Some(v) => v,
+                None => return Err(AttentionPlanError::SmemBudgetExceeded),
+            };
+            let s2 = match s1.checked_add(k2) {
+                Some(v) => v,
+                None => return Err(AttentionPlanError::SmemBudgetExceeded),
+            };
+            match s2.checked_add(v_aligned) {
+                Some(v) => v,
+                None => return Err(AttentionPlanError::SmemBudgetExceeded),
+            }
+        } else {
+            let s1 = match bwd_hdr.checked_add(held) {
+                Some(v) => v,
+                None => return Err(AttentionPlanError::SmemBudgetExceeded),
+            };
+            let s2 = match s1.checked_add(q_total) {
+                Some(v) => v,
+                None => return Err(AttentionPlanError::SmemBudgetExceeded),
+            };
+            match s2.checked_add(p2) {
+                Some(v) => v,
+                None => return Err(AttentionPlanError::SmemBudgetExceeded),
+            }
         };
         // An fp32 output gradient (`split_grads`) converts in-place into its two 16-bit halves (`dhi`, `dlo`) inside
         // its own `do_bytes` slot (`emit_halves_tiles_bar`), requiring zero extra SMEM (unblocking `D=256` gated bwd).

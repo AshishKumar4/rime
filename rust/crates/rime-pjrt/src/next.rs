@@ -58,10 +58,13 @@ fn untried(program: &Program, tried: &BTreeSet<usize>) -> Option<(usize, usize)>
     None
 }
 
-/// `a + b`, and the node that makes it.
-fn sum(program: &mut Program, a: Value, b: Value) -> (Value, Node) {
-    let at = value(program, program.values[a].clone());
-    (at, Node { op: Op::Binary(Binary::Add), operands: vec![a, b], results: vec![at], ..Node::default() })
+/// Advance either direction without encoding a negative unsigned stride.
+fn advance(program: &mut Program, count: Value, step: i128, nodes: &mut Vec<Node>) -> Value {
+    let (stride, literal) = constant(program, count, step.abs());
+    let at = value(program, program.values[count].clone());
+    let op = Op::Binary(if step < 0 { Binary::Subtract } else { Binary::Add });
+    nodes.extend([literal, Node { op, operands: vec![count, stride], results: vec![at], ..Node::default() }]);
+    at
 }
 
 /// Has the loop at place `nth` of body `at` gather ahead, with what comes before and after it, if it gathers at all and
@@ -85,13 +88,19 @@ fn pipeline(local: &mut Local, at: usize, nth: usize, tried: &mut BTreeSet<usize
     // What exchanges of that need, but for what needs nothing, which each copy makes for itself.
     let made: HashMap<Value, usize> =
         turn.nodes.iter().enumerate().flat_map(|(nth, node)| node.results.iter().map(move |at| (*at, nth))).collect();
-    let is_exchange = |node: &Node| matches!(node.op, Op::Exchange(_)) && node.results.iter().all(|at| counted_on.contains(at));
+    let is_exchange = |node: &Node| matches!(node.op, Op::Exchange(_))
+        && node.results.iter().all(|at| counted_on.contains(at));
     let mut open: Vec<usize> = (0..turn.nodes.len()).filter(|nth| is_exchange(&turn.nodes[*nth])).collect();
     let mut early = BTreeSet::new();
+    let mut sources = BTreeSet::new();
     while let Some(nth) = open.pop() {
         let node = &turn.nodes[nth];
         let reads = || node.operands.iter().chain(&node.captures);
-        if reads().next().is_none() || !early.insert(nth) {
+        if reads().next().is_none() {
+            sources.insert(nth);
+            continue;
+        }
+        if !early.insert(nth) {
             continue;
         }
         open.extend(reads().filter_map(|of| made.get(of)));
@@ -108,8 +117,7 @@ fn pipeline(local: &mut Local, at: usize, nth: usize, tried: &mut BTreeSet<usize
             held.push(*of);
         }
     }
-    let gathers: Vec<Node> =
-        (0..turn.nodes.len()).filter(|nth| early.contains(nth) || turn.nodes[*nth].operands.is_empty()).map(|nth| turn.nodes[nth].clone()).collect();
+    let gathers: Vec<Node> = early.union(&sources).map(|&nth| turn.nodes[nth].clone()).collect();
     let rest: Vec<Node> = (0..turn.nodes.len()).filter(|nth| !early.contains(nth)).map(|nth| turn.nodes[nth].clone()).collect();
     let (args, results) = (turn.args.clone(), turn.results.clone());
 
@@ -146,14 +154,10 @@ fn pipeline(local: &mut Local, at: usize, nth: usize, tried: &mut BTreeSet<usize
         let count = turn_args[slot];
         let (state, mine) = turn_args.split_at(args.len());
         let mut nodes = Vec::new();
-        let (one, made_one) = constant(program, count, step);
-        let (second, made_second) = sum(program, count, one);
-        nodes.extend([made_one, made_second]);
+        let second = advance(program, count, step, &mut nodes);
         let other = gather(program, second, &mut nodes);
         let mut left = work(program, state, mine, &mut nodes);
-        let (two, made_two) = constant(program, count, 2 * step);
-        let (next, made_next) = sum(program, count, two);
-        nodes.extend([made_two, made_next]);
+        let next = advance(program, count, 2 * step, &mut nodes);
         let mine_next = gather(program, next, &mut nodes);
         left[slot] = second;
         let mut left = work(program, &left, &other, &mut nodes);
@@ -165,7 +169,8 @@ fn pipeline(local: &mut Local, at: usize, nth: usize, tried: &mut BTreeSet<usize
         let condition_args: Vec<Value> = shapes.iter().map(|shape| value(program, shape.clone())).collect();
         let (limit, made_limit) = constant(program, condition_args[slot], first + i128::from(pairs) * 2 * step);
         let more = value(program, Shape { element: Element::Pred, dims: Vec::new() });
-        let test = Node { op: Op::Compare(Compare::Lt), operands: vec![condition_args[slot], limit], results: vec![more], ..Node::default() };
+        let direction = if step > 0 { Compare::Lt } else { Compare::Gt };
+        let test = Node { op: Op::Compare(direction), operands: vec![condition_args[slot], limit], results: vec![more], ..Node::default() };
         program.bodies.push(Body { args: condition_args, nodes: vec![made_limit, test], results: vec![more] });
         let condition_body = program.bodies.len() - 1;
         if local.shared.contains(&condition) {
@@ -187,9 +192,7 @@ fn pipeline(local: &mut Local, at: usize, nth: usize, tried: &mut BTreeSet<usize
     let left = if turns % 2 == 1 {
         work(program, state, mine, &mut before)
     } else {
-        let (one, made_one) = constant(program, state[slot], step);
-        let (second, made_second) = sum(program, state[slot], one);
-        before.extend([made_one, made_second]);
+        let second = advance(program, state[slot], step, &mut before);
         let other = gather(program, second, &mut before);
         let mut left = work(program, state, mine, &mut before);
         left[slot] = second;

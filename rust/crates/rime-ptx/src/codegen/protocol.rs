@@ -1616,7 +1616,16 @@ impl Audit<'_> {
                         && root_of(self.abi, other).is_some_and(|(root, _)| root == at)
                 })
         };
-        let int_args = self.abi.arg_specs.iter().filter(|s| dtype_of(self.abi, s).is_some_and(is_integer)).count();
+        let int_args: Vec<&FormalBufferSpec> = self
+            .abi
+            .arg_specs
+            .iter()
+            .filter(|s| dtype_of(self.abi, s).is_some_and(is_integer))
+            .collect();
+        let single_offset_arg = int_args.len() == 1
+            && int_args[0].dims[..rank_of(int_args[0])]
+                .iter()
+                .any(|rule| matches!(rule, DimConstraint::AddArgDim { .. }));
         let has_grid_window = self
             .free
             .iter()
@@ -1627,10 +1636,10 @@ impl Audit<'_> {
             .iter()
             .enumerate()
             .any(|(j, dim)| j != i && !dim.in_grid && dim.tile.is_none() && is_bitmask_companion(dim.at));
-        // A single integer operand (e.g. group offsets) under `Values::Uniform` has no `Raised` pair
-        // and sets every offset equal (zero rows per group); without a grid window or companion
-        // bitmask axis, growing a looped output dimension only sweeps empty groups.
-        if int_args == 1 && !has_grid_window && !has_int_companion {
+        // A single `AddArgDim` offsets operand (`offsets[G + 1]`) under `Values::Uniform` has no
+        // `Raised` pair and sets every offset equal (zero rows per group); non-offset single
+        // integer operands such as `kv_lens[B]` still need `Integers::LARGEST` to reach ring refills.
+        if single_offset_arg && !has_grid_window && !has_int_companion {
             return Ok(());
         }
         for extent in [Extent::Tiles(tiles), Extent::Whole(tiles)] {
@@ -1758,10 +1767,16 @@ impl Audit<'_> {
         audit_dump::runs(&runs)?;
         let failed = Queue::run(program, &runs, before, coverage);
         // Launches are judged in their order, whichever ended first.
-        let mut proven_abi_wide_red: BTreeMap<
-            ([bool; 3], [u64; 3], [u32; 3], [u32; 3], [u32; 3], Vec<(u8, u64, u64)>, Vec<(usize, usize, bool, bool, bool)>),
-            Vec<(usize, u32)>,
-        > = BTreeMap::new();
+        type AbiWideRedKey = (
+            [bool; 3],
+            [u64; 3],
+            [u32; 3],
+            [u32; 3],
+            [u32; 3],
+            Vec<(u8, u64, u64)>,
+            Vec<(usize, usize, bool, bool, bool)>,
+        );
+        let mut proven_abi_wide_red: BTreeMap<AbiWideRedKey, Vec<(usize, u32)>> = BTreeMap::new();
         for (index, plan) in planned.iter().enumerate() {
             let describe = |why: String| format!("{}: {why}", plan.about);
             if let Some((_, why)) = failed.as_ref().filter(|(run, _)| runs[*run].index == index) {
@@ -3043,8 +3058,7 @@ mod tests {
                         matches!(i, PtxInst::MbarTryWait { scope: crate::codegen::inst::Scope::Cta, .. })
                     })
                     .into_iter()
-                    .filter(|&i| i < first_mma)
-                    .next_back()
+                    .rfind(|&i| i < first_mma)
                     .expect("expected local CTA full-stage wait before first tcgen05.mma");
                     let peer_full = all(s, |i| {
                         matches!(i, PtxInst::MbarTryWait { scope: crate::codegen::inst::Scope::Cluster, .. })
@@ -3270,6 +3284,37 @@ mod tests {
         audit(varying).expect_err("lane 31 reads past the pair");
         let unknown = "setp.eq.u32 %p0, %r1, 31; @%p0 ld.global.u32 %r2, [%rd0];";
         audit(body(unknown, "%r5")).expect_err("even a uniform source needs a known clamp in every lane");
+
+        let half = |peer| body("mov.u32 %r3, 0; setp.lt.u32 %p0, %r1, 16;", "%r1")
+            .replace("shfl.sync.idx.b32 %r3, %r1, 1, %r2, 0xffffffff;",
+                     &format!("@%p0 shfl.sync.idx.b32 %r3, %r1, {peer}, %r2, 0xffff;"));
+        audit(half(1)).unwrap();
+        audit(half(16)).expect_err("a shuffle cannot read a nonparticipant");
+
+        let exchange = |setup: &str, members: &str| {
+            let code = format!(
+                "ld.param.u64 %rd1, [out];
+                 mov.u32 %r0, %laneid;
+                 mov.u32 %r2, 0;
+                 setp.lt.u32 %p0, %r0, 16;
+                 {setup}
+                 shfl.sync.bfly.b32 %r2, %r0, 1, 31, {members};
+                 mul.wide.u32 %rd2, %r0, 4;
+                 add.u64 %rd3, %rd1, %rd2;
+                 st.global.u32 [%rd3], %r2;
+                 L_END: ret;"
+            );
+            let result = try_run_ptx_stmts(
+                &parse_ptx_body(&[&code]).unwrap(), None, [1; 3], [1; 3], 32, 0,
+                &[("out", ParamVal::Buf(0))], vec![vec![0; 128]],
+            ).unwrap();
+            read_u32s(&result.buffers[0])
+        };
+        let nested = exchange("selp.u32 %r1, 0xffff, 0xffff0000, %p0;", "%r1");
+        assert_eq!(nested, (0..32).map(|lane| lane ^ 1).collect::<Vec<_>>());
+        let exited = exchange("@!%p0 bra L_END;", "0xffffffff");
+        assert_eq!(exited[..16], nested[..16]);
+        assert_eq!(exited[16..], [0; 16]);
     }
 
     /// An inner loop recomputes the row address from the enclosing loop's counter.
@@ -6279,6 +6324,53 @@ mod tests {
             accurate: false,
         })
         .expect("legal split-ring Blackwell GEMM")
+    }
+
+    #[test]
+    fn a_recurrent_sum_is_not_a_serial_tile_copy() {
+        // Read and pack the same vectors. Only moves and conversions
+        // transport the input payload. The sum stores its evolving state.
+        let mut cases = vec![
+            ("mov.f32 %f6, %f4; mov.f32 %f7, %f5;", true),
+            ("add.f32 %f6, %f6, %f4; add.f32 %f7, %f7, %f5;", false),
+            ("mov.f32 %f6, %f4; ex2.approx.f32 %f7, %f5;", true),
+        ];
+        let pair = "ex2.approx.f32 %f7, %f5; cvt.rn.bf16x2.f32 %r12, %f7, %f4;";
+        let raw = format!("{pair} shl.b32 %r6, %r12, 16; mov.b32 %f6, %r6; mov.f32 %f7, %f6;");
+        let computed = format!("{pair} and.b32 %r6, %r12, 0xffff0000; mov.b32 %f6, %r6; mov.f32 %f7, %f6;");
+        let low = format!("{pair} mov.b32 {{%h1,%h2}}, %r12; cvt.f32.bf16 %f6, %h1; mov.f32 %f7, %f6;");
+        let high = format!("{pair} mov.b32 {{%h1,%h2}}, %r12; cvt.f32.bf16 %f6, %h2; mov.f32 %f7, %f6;");
+        cases.extend([(&raw[..], true), (&computed[..], false), (&low[..], true), (&high[..], false)]);
+        for (operation, copies) in cases {
+            let mut tile = String::new();
+            for offset in [0, 16, 32, 48] {
+                for part in 0..4 {
+                    tile += &format!("ld.global.v2.f32 {{%f4,%f5}}, [%rd1+{}];", 8 * part);
+                    tile += operation;
+                    tile += &format!("cvt.rn.bf16x2.f32 %r{}, %f7, %f6;", 8 + part);
+                }
+                tile += &format!("st.shared.v4.b32 [%r1+{offset}], {{%r8,%r9,%r10,%r11}};\n");
+            }
+            let code = wgmma_tiles(
+                "mov.f32 %f6, 0f00000000; mov.f32 %f7, 0f00000000;", &tile,
+                "fence.proxy.async.shared::cta; bar.sync 0;", "mov.u64 %rd5, %rd2;", 2,
+            );
+            let result = audited(TargetSm::Sm90a, 1, code).unwrap();
+            let serial = result.defects.iter().any(|d| d.rule == OverlapRule::LoadsInFlight);
+            assert_eq!(serial, copies, "{operation}");
+        }
+
+        let mut wide = String::new();
+        for offset in (0..64).step_by(8) {
+            wide += &format!(
+                "ld.global.u64 %rd6, [%rd1]; mov.u64 %rd7, %rd6;
+                 shl.b64 %rd8, %rd7, 32; and.b64 %rd9, %rd8, 0xffffffff00000000;
+                 shr.u64 %rd10, %rd9, 32; st.shared.u64 [%r1+{offset}], %rd10;"
+            );
+        }
+        let code = wgmma_tiles("", &wide, "fence.proxy.async.shared::cta; bar.sync 0;", "mov.u64 %rd5, %rd2;", 2);
+        let result = audited(TargetSm::Sm90a, 1, code).unwrap();
+        assert!(result.defects.iter().any(|d| d.rule == OverlapRule::LoadsInFlight));
     }
 
     #[test]

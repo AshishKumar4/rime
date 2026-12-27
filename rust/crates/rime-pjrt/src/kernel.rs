@@ -8,6 +8,7 @@ use rime_facts::TargetSm;
 use rime_fusion::deterministic_splits;
 use rime_ptx::codegen::abi::FormalKernelAbi;
 use rime_ptx::codegen::attention::{AttentionDirection, AttentionLayout, AttentionMask, two_passes};
+use rime_ptx::codegen::inst::{PtxInst, PtxStmt, RedOp};
 use rime_ptx::codegen::recurrence::{DecayKind, RECURRENCE_CHUNK, RecurrenceStage};
 use rime_ptx::codegen::tma::BufferContract;
 use rime_xla::XlaError;
@@ -61,6 +62,9 @@ pub struct Code {
     pub abi: FormalKernelAbi,
     /// The most turns a thread takes around loops that walk none of its launch's memory (`GeneratedKernel::turns`).
     pub turns: u64,
+    /// Whether rerunning this entry can reproduce one saved activation.
+    /// An unordered floating sum can round differently on each launch.
+    pub repeatable: bool,
 }
 
 /// One launch of a kernel's code, on tensors of the operation that launches it.
@@ -81,17 +85,31 @@ pub struct Launch {
     pub zeroed_scratch: Vec<ScratchZeroRegion>,
 }
 
-impl From<EmittedKernel> for Launch {
-    fn from(emitted: EmittedKernel) -> Self {
+impl TryFrom<EmittedKernel> for Launch {
+    type Error = Error;
+
+    fn try_from(emitted: EmittedKernel) -> Result<Self, Error> {
         let EmittedKernel { kernel, args, rets, scalars, operands, results, scratch, zeroed_scratch } = emitted;
+        // Check the actual instructions, including launches into split
+        // scratch. A cleared output does not imply a fixed reduction tree.
+        let mut repeatable = true;
+        for entry in &kernel.module.kernels {
+            let body = entry.body.stmts().map_err(Error::internal)?;
+            repeatable &= !body.iter().any(|stmt| matches!(stmt, PtxStmt::Op {
+                inst: PtxInst::RedGlobal { op: RedOp::AddF32 | RedOp::AddF64, .. }
+                    | PtxInst::TmaReduceAdd { .. } | PtxInst::AtomGlobalCas { .. },
+                ..
+            }));
+        }
         let code = Code {
             target: kernel.module.target_sm,
             symbol: kernel.symbol,
             ptx: kernel.ptx_text,
             abi: kernel.formal_abi,
             turns: kernel.turns,
+            repeatable,
         };
-        Self { code, args, rets, scalars, operands, results, scratch, zeroed_scratch }
+        Ok(Self { code, args, rets, scalars, operands, results, scratch, zeroed_scratch })
     }
 }
 
@@ -307,19 +325,18 @@ fn folded(work: &GemmWork, request: &RegionPlanRequest) -> bool {
     // For a matrix-vector product the matrix streams exactly once, however much larger than L2.
     // Treat a plain dense composite like the bare dot in its definition. Preserve a requested launch
     // configuration and composite epilogues, which have their own kernels.
-    if let ([_, _], [out]) = (&request.operands[..], &request.results[..])
-        && let Some((&columns, rows)) = out.dims.split_last()
-        && !matrix_product(rows.iter().product(), columns)
-        && request.attrs.iter().all(|(name, value)| match name.as_str() {
-            "b_layout" => true,
-            "requested_splits" => matches!(value, AttrValue::I64(0 | 1)),
-            _ => false,
-        })
-    {
-        return true;
-    }
-    let l2_bytes = request.target.l2_bytes;
-    work.blocks < u64::from(work.processors) && work.rereads <= l2_bytes
+    let plain = request.attrs.iter().all(|(name, value)| match name.as_str() {
+        "b_layout" => true,
+        // Product recognition spells these two defaults out even on a
+        // bare dot. Explicit changes to either stay with its kernel.
+        "accurate" => matches!(value, AttrValue::Bool(false)),
+        "persistent" => matches!(value, AttrValue::Bool(true)),
+        "requested_splits" => matches!(value, AttrValue::I64(0 | 1)),
+        _ => false,
+    });
+    let vector = matches!((&request.operands[..], &request.results[..]), ([_, _], [out])
+        if out.dims.split_last().is_some_and(|(&columns, rows)| !matrix_product(rows.iter().product(), columns)));
+    plain && (vector || (work.blocks < u64::from(work.processors) && work.rereads <= request.target.l2_bytes))
 }
 
 /// What Rime has for an operation.
@@ -334,6 +351,10 @@ pub(crate) enum Found {
 }
 
 impl Kernel {
+    pub(crate) fn repeatable(&self) -> bool {
+        self.launches.iter().all(|launch| launch.code.repeatable)
+    }
+
     /// The kernel for `plain` on `target`.
     pub(crate) fn for_plain(plain: &Plain, target: &DeviceTarget) -> Result<Self, Error> {
         let (name, code, updates) = match plain {
@@ -350,7 +371,7 @@ impl Kernel {
             Plain::Phases(phases) => phases.phases.iter().map(Loops::turns).sum(),
             Plain::Sort(_) => 0.0,
         };
-        Ok(Self { name: name.into(), launches: vec![code.into()], scratch: Vec::new(), products: 0.0, turns, updates })
+        Ok(Self { name: name.into(), launches: vec![code.try_into()?], scratch: Vec::new(), products: 0.0, turns, updates })
     }
 
     /// The kernel for `node` on `target`, where Rime has one, as `kernels` found it for the same request before; one that
@@ -416,7 +437,7 @@ impl Kernel {
         };
         let compiled = compile_kernel_with_abi(&request).map_err(|why| Error::internal(format!("{name}: {why}")))?;
         let scratch = compiled.response.scratch_buffers.iter().map(|buffer| buffer.size_bytes).collect();
-        let launches = compiled.emitted.into_iter().map(Launch::from).collect();
+        let launches = compiled.emitted.into_iter().map(Launch::try_from).collect::<Result<_, _>>()?;
         Ok(Found::Kernel(Arc::new(Self { name, launches, scratch, products, turns, updates })))
     }
 }
@@ -567,6 +588,26 @@ fn family_work(plan: Stage4FamilyPlan, operands: &[TensorDesc]) -> (f64, f64) {
         }
     };
     (products, 0.0)
+}
+
+/// Even when the partial sums are in private scratch, a second
+/// execution can see them in a different order before the finish.
+#[test]
+fn replay_keeps_unordered_products_at_their_first_execution() {
+    let tensor = |dtype, dims: &[u64]| TensorDesc { dtype, dims: dims.to_vec(), minor_to_major: row_major(dims.len()) };
+    for output in [Dtype::F32, Dtype::Bf16] {
+        let request = RegionPlanRequest {
+            composite_name: COMPOSITE_STAGE4_GEMM.into(),
+            composite_version: COMPOSITE_VERSION,
+            target: DeviceTarget { sm_count: 148, sm_minor: 3, ..crate::fuse::tests::B200 },
+            operands: vec![tensor(Dtype::Bf16, &[128, 4096]), tensor(Dtype::Bf16, &[128, 4096])],
+            results: vec![tensor(output, &[128, 128])],
+            attrs: vec![("requested_splits".into(), AttrValue::I64(4))],
+            has_inplace_accumulator: false,
+        };
+        let Found::Kernel(kernel) = Kernel::planned(request).unwrap() else { panic!("requested split product was lost") };
+        assert!(!kernel.repeatable());
+    }
 }
 
 #[test]

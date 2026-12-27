@@ -943,6 +943,11 @@ def guarantees : List Guarantee := [
       operations take; and leaving out any wait loses an order. How the operations are given their order \
       in the program, and what engines they queue for, is not modelled" },
   { entry := `rime_graph.check.check,
+    proof := `Rime.Graph.accepted_overlap
+    domain := "if a prefetch witness meets the program's dependencies at the earliest compute starts \
+      with free transfers, then the accepted plan preserves each such compute start with real transfer \
+      durations. Completion is covered when a compute sink depends on all the transfers" },
+  { entry := `rime_graph.check.check,
     proof := `Rime.Graph.accepted_undisturbed
     domain := "the same, of an accepted plan and any start times that respect its waits: of two workspace \
       tensors that share a byte, all uses of one are over before any of the other starts; and what is read \

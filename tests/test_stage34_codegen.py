@@ -1303,14 +1303,21 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         )
         assert (planned.pop("admitted"), planned.pop("reason")) == (True, None) and planned == unemitted(scanned)
         kernels.extend(launch["kernel"] for launch in scanned["launches"])
-    # A forked scan over one 4096-token row of a decision tree's documents, a given state and 64 held: one span, the
-    # forward a walk through no scratch, the backward its walk and reduction.
+    # The Rust walk tests certify every launch at this training shape.
+    # Exercise the wheel's planner there, then round-trip the same bindings
+    # through PTX on a row with complete turns and a partial last turn.
     for backward in (False, True):
-        forked = rime.codegen_emit_selective_scan_ptx(
-            "sm_103a", 1, 4096, 5120, 16, biased=True, backward=backward, slots_given=1, slots_held=64
-        )
-        assert [launch["stage"] for launch in forked["launches"]] == ["walk"] + (["reduce"] if backward else [])
-        assert forked["layout"]["spans"] == 1 and len(forked["scratch"]) == (2 if backward else 0)
+        options = dict(states=16, biased=True, backward=backward, slots_given=1, slots_held=64)
+        full = rime.codegen_plan_channel_walk("sm_103a", 1, 4096, 5120, **options)
+        assert full["admitted"] and full["layout"]["spans"] == 1
+        stages = ["walk"] + (["reduce"] if backward else [])
+        assert [launch["stage"] for launch in full["launches"]] == stages
+        assert len(full["scratch"]) == (2 if backward else 0)
+        tokens = 2 * full["layout"]["turn"] + 1
+        planned = rime.codegen_plan_channel_walk("sm_103a", 1, tokens, 5120, **options)
+        forked = rime.codegen_emit_selective_scan_ptx("sm_103a", 1, tokens, 5120, **options)
+        assert planned == {**unemitted(forked), "admitted": True, "reason": None}
+        assert [launch["stage"] for launch in forked["launches"]] == stages
         kernels.extend(launch["kernel"] for launch in forked["launches"])
     for gen in kernels:
         assert (
@@ -1325,14 +1332,22 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
     )
     assert pool_plan["chunk_size"] == 1 and pool_plan["value_block"] == 128
 
-    # Two chunks of a per-head decay fit in shared memory, and one of the exponents per key.
+    # Two chunks of a per-head decay fit in shared memory at vb=128, and one of the exponents per key;
+    # automatic planning picks a value-block divisor balancing grid utilization across SMs.
     for decay, stages in (("per_head", 2), ("per_key_dim", 1)):
-        bwd_dqdh_plan = rime.codegen_plan_recurrence_launch(
-            "sm_103a", 2, 256, 8, 128, 128, kind="chunk_bwd_dq_dh", decay=decay, delta_rule=True, uses_pdl=True
+        pinned = rime.codegen_plan_recurrence_launch(
+            "sm_103a", 2, 256, 8, 128, 128, kind="chunk_bwd_dq_dh", decay=decay, delta_rule=True,
+            uses_pdl=True, requested_value_block=128,
         )
-        assert bwd_dqdh_plan["chunk_size"] == 64 and bwd_dqdh_plan["value_block"] == 128
-        assert bwd_dqdh_plan["tmem_columns"] >= 64
-        assert bwd_dqdh_plan["stages"] == stages
+        assert pinned["chunk_size"] == 64 and pinned["value_block"] == 128
+        assert pinned["tmem_columns"] >= 64
+        assert pinned["stages"] == stages
+        auto = rime.codegen_plan_recurrence_launch(
+            "sm_103a", 2, 256, 8, 128, 128, kind="chunk_bwd_dq_dh", decay=decay, delta_rule=True,
+            uses_pdl=True,
+        )
+        assert auto["chunk_size"] == 64 and 128 % auto["value_block"] == 0
+        assert auto["tmem_columns"] >= min(64, auto["value_block"])
 
     bwd_wy_plan = rime.codegen_plan_recurrence_launch(
         "sm_103a", 2, 256, 8, 128, 128, kind="chunk_bwd_wy_key", decay="per_head", delta_rule=True, uses_pdl=True

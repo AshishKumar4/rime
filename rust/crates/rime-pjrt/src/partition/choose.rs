@@ -108,15 +108,31 @@ pub(super) struct Site {
 /// come before those of its class.
 #[derive(Clone, Debug)]
 struct Flow {
-    from: (usize, Spec),
-    to: (usize, Spec),
+    from: (usize, Held),
+    to: (usize, Held),
+}
+
+impl Class {
+    fn fixed(&self, axis: usize) -> Option<At> {
+        if !self.may_share && self.held.shares.contains_key(&axis) {
+            return Some(At::Shares);
+        }
+        self.held.dims.iter().zip(&self.given)
+            .position(|(axes, n)| axes[..*n].contains(&axis)).map(At::Dim)
+    }
 }
 
 impl Held {
+    fn whole(rank: usize) -> Self {
+        Self { dims: vec![Vec::new(); rank], ..Self::default() }
+    }
+
     /// The same of a tensor of which that one is the part that a device has along the axes `own`.
-    pub(super) fn inside(&self, own: &Spec) -> Self {
-        let dims = own.iter().zip(&self.dims).map(|(first, then)| [&first[..], then].concat()).collect();
-        Self { dims, shares: self.shares.clone() }
+    pub(super) fn inside(&self, own: &Self) -> Self {
+        let dims = own.dims.iter().zip(&self.dims).map(|(first, then)| [&first[..], then].concat()).collect();
+        let mut shares = self.shares.clone();
+        shares.extend(&own.shares);
+        Self { dims, shares }
     }
 
     /// Those of its shares that are the same in `to`.
@@ -261,7 +277,7 @@ impl Layout {
         let may_share = shape.element != Element::Pred && reduced_as(shape.element, Binary::Add).is_some();
         self.classes.push(Class {
             shape,
-            held: Held { dims: vec![Vec::new(); rank], ..Held::default() },
+            held: Held::whole(rank),
             given: vec![0; rank],
             open: vec![true; rank],
             may_share,
@@ -298,12 +314,14 @@ impl Layout {
             class.open[nth] = dim.open;
         }
         class.may_share = false;
+        class.held.shares = sharding.unreduced.iter().filter(is_free)
+            .flat_map(|axis| grid.along(*axis)).map(|axis| (axis, Binary::Add)).collect();
         class.barred.extend(sharding.replicated.iter().filter(is_free).flat_map(|axis| grid.along(*axis)));
         Ok(())
     }
 
     fn flow(&mut self, from: usize, to: usize) {
-        let none = vec![Vec::new(); self.classes[from].shape.dims.len()];
+        let none = Held::whole(self.classes[from].shape.dims.len());
         self.flows.push(Flow { from: (from, none.clone()), to: (to, none) });
     }
 
@@ -321,6 +339,7 @@ impl Layout {
         let mut apart = BTreeSet::new();
         let mut open = Vec::new();
         for (class, of) in self.classes.iter().enumerate() {
+            open.extend(of.held.shares.keys().map(|&axis| (class, At::Shares, axis)));
             for (dim, axes) in of.held.dims.iter().enumerate() {
                 open.extend(axes[..of.given[dim]].iter().map(|axis| (class, At::Dim(dim), *axis)));
             }
@@ -328,8 +347,9 @@ impl Layout {
         // What a device has of its own on one side is a part of the tensor on the other.
         for Flow { from: (from, before), to: (to, after) } in &self.flows {
             for (class, own) in [(*to, before), (*from, after)] {
-                let dims = own.iter().enumerate();
+                let dims = own.dims.iter().enumerate();
                 open.extend(dims.flat_map(|(dim, axes)| axes.iter().map(move |axis| (class, At::Dim(dim), *axis))));
+                open.extend(own.shares.keys().map(|&axis| (class, At::Shares, axis)));
             }
         }
         while let Some((class, at, axis)) = open.pop() {
@@ -389,11 +409,11 @@ impl Layout {
     /// Whether `class` may have `axis` there, as far as itself goes.
     fn may(&self, class: usize, at: At, axis: usize, grid: &Grid) -> bool {
         let of = &self.classes[class];
-        let given = |dim: usize| of.held.dims[dim][..of.given[dim]].contains(&axis);
-        let is_free = !of.barred.contains(&axis) && !(0..of.given.len()).any(given);
+        if let Some(fixed) = of.fixed(axis) { return fixed == at; }
+        if of.barred.contains(&axis) { return false; }
         match at {
-            At::Dim(dim) => (given(dim) || of.open[dim] && is_free) && of.shape.dims[dim].is_multiple_of(grid.axes[axis].size),
-            At::Shares => is_free && of.may_share,
+            At::Dim(dim) => of.open[dim] && of.shape.dims[dim].is_multiple_of(grid.axes[axis].size),
+            At::Shares => of.may_share,
         }
     }
 
@@ -437,9 +457,7 @@ impl Layout {
     /// The places that `class` has for `axis`, first those where it splits something.
     fn places(&self, class: usize, axis: usize, reach: &[HashSet<(At, usize)>], grid: &Grid) -> Vec<Option<At>> {
         let of = &self.classes[class];
-        if let Some(dim) = (0..of.given.len()).find(|dim| of.held.dims[*dim][..of.given[*dim]].contains(&axis)) {
-            return vec![Some(At::Dim(dim))];
-        }
+        if let Some(fixed) = of.fixed(axis) { return vec![Some(fixed)]; }
         let fits = |at: &At| {
             reach[class].contains(&(*at, axis))
                 && match at {
@@ -561,7 +579,7 @@ impl Layout {
         }
         for Flow { from: (from, before), to: (to, after) } in &self.flows {
             let times = self.classes[*from].times.min(self.classes[*to].times);
-            let bytes = self.classes[*from].shape.bytes() as f64 * costs.grid.count(&before.concat()) as f64;
+            let bytes = self.classes[*from].shape.bytes() as f64 * costs.grid.count(&before.dims.concat()) as f64;
             let cost = |a: usize, b: usize| {
                 times * costs.exchange(bytes, &held[*from][a].inside(before), &held[*to][b].inside(after))
             };
@@ -736,7 +754,7 @@ impl Reader<'_> {
                         let from = layout.class(program, *value, barred, times);
                         let to = layout.class(program, *arg, &inner, times);
                         layout.give(to, sharding, self.grid, manual)?;
-                        let none = vec![Vec::new(); sharding.dims.len()];
+                        let none = Held::whole(sharding.dims.len());
                         layout.flows.push(Flow { from: (from, none), to: (to, given(sharding)) });
                     }
                     self.body(layout, *body, &inner, times)?;
@@ -748,7 +766,7 @@ impl Reader<'_> {
                         layout.give(said, sharding, self.grid, manual)?;
                         layout.flow(from, said);
                         layout.said.entry(*result).or_insert(said);
-                        let none = vec![Vec::new(); sharding.dims.len()];
+                        let none = Held::whole(sharding.dims.len());
                         layout.flows.push(Flow { from: (said, given(sharding)), to: (to, none) });
                     }
                 }
@@ -780,9 +798,12 @@ impl Reader<'_> {
 }
 
 /// The axes of `sharding` along which each device has a part of its own, by dimension.
-pub(super) fn own_axes(sharding: &Sharding, manual: &[Axis], grid: &Grid) -> Spec {
+pub(super) fn own_axes(sharding: &Sharding, manual: &[Axis], grid: &Grid) -> Held {
     let is_own = |axis: &&Axis| manual.iter().any(|manual| axis.is_in(*manual));
-    sharding.dims.iter().map(|dim| dim.axes.iter().filter(is_own).flat_map(|axis| grid.along(*axis)).collect()).collect()
+    let axes = |axes: &[Axis]| axes.iter().filter(is_own).flat_map(|axis| grid.along(*axis)).collect::<Vec<_>>();
+    let dims = sharding.dims.iter().map(|dim| axes(&dim.axes)).collect();
+    let shares = axes(&sharding.unreduced).into_iter().map(|axis| (axis, Binary::Add)).collect();
+    Held { dims, shares }
 }
 
 fn products(dot: &Dot, a: &Shape, to: &Shape) -> f64 {

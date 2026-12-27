@@ -13,11 +13,15 @@ use rime_ptx::codegen::attention::{
     GateAct, KeyCache, KeySpans, Pages, PrefillTileConfig, QueryPrologue, Rope, RopePullback,
     Rounds, Sinks, checked_tile_cols, decode_runs_on_forward, tensor_cores_take_decode, derive_attention_plan, derive_prefill_resources,
     emit_attention_ptx_with_facts, emit_gathered_bias_sum, output_delta_resources, output_over_scores, passes_take, plan_attention_with_facts,
-    products_facts, products_family, two_passes,
+    products_facts, products_family, caller_two_passes, two_passes,
     validate_prefill_tiles,
 };
 use rime_ptx::codegen::certify::EmitError;
-use rime_ptx::codegen::cost::{attention_plan_seconds_with_grid, cheapest_attention_request_with_admit};
+use rime_ptx::codegen::cost::{
+    AttentionCostSurface, attention_plan_seconds_with_surface, cheapest_attention_request_with_surface_admit,
+};
+#[cfg(test)]
+use rime_ptx::codegen::cost::cheapest_attention_request_with_admit;
 use rime_ptx::codegen::gemm::derive_gemm_swizzle;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts, isa_family_for};
@@ -243,6 +247,7 @@ fn parse_attention_surface(
         // The output gradient's operand states it, read beside the call's shape.
         split_grads: false,
         separate_dq: false,
+        batch_on_x: false,
     };
     Ok(Ok(ParsedSurface { surface, bias, fill }))
 }
@@ -403,7 +408,7 @@ fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (te
     // deterministic delta call's zeros of its turns and of its ticket, which it returns after `D`'s, as it does `D`.
     if direction == AttentionDirection::BackwardDkvDq {
         // A products-form delta call takes no `O` where `D` would lie.
-        count += 3 + usize::from(!(surface.delta && surface.delta_products)) + usize::from(!two_passes(surface));
+        count += 3 + usize::from(!(surface.delta && surface.delta_products)) + usize::from(!caller_two_passes(surface));
         count += 2 * usize::from(surface.deterministic && surface.delta);
     }
     // A cache's lengths, before the spans, and its table or sources after them.
@@ -477,9 +482,7 @@ impl GatheredBias {
         total_operands: usize,
         gathered: Option<&GatheredBias>,
     ) -> Vec<u32> {
-        let caller_two_passes = !spec.surface.delta
-            && (spec.surface.deterministic || spec.surface.rope_pullback.is_some_and(|back| back.query));
-        let unused_dq_zeros = (spec.surface.separate_dq && !caller_two_passes).then(|| {
+        let unused_dq_zeros = (spec.surface.separate_dq && !caller_two_passes(&spec.surface)).then(|| {
             (2 + usize::from(!spec.surface.values_in_key) + usize::from(spec.surface.gate.is_some()) + 4) as u32
         });
         let gathered_op = gathered.map(|g| g.operand);
@@ -909,6 +912,7 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurfac
         highest: false,
         split_grads: false,
         separate_dq: false,
+        batch_on_x: false,
     }, extended))
 }
 
@@ -1209,22 +1213,40 @@ impl Stage4FamilyPlan {
             plan_attention_with_facts(&q_spec, facts).map_err(emit_reason)?;
             q_spec
         } else {
+            // Only derive a wider (128, 64) dQ tile when falling back from a 2-pass plan without a stored `dq_tile`;
+            // a single-pass `dQ`-only launch (`!keys`) already carries its exact planned `(block_q, block_kv, stages)`.
+            let tile_order: &[(u32, u32)] = if keys
+                && matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                && !spec.surface.split_grads
+                && spec.head_dim <= 256
+                && spec.value_dim <= 256
+                && (spec.block_q != 128 || spec.block_kv != 64)
+            {
+                &[(128, 64), (spec.block_q, spec.block_kv)]
+            } else {
+                &[(spec.block_q, spec.block_kv)]
+            };
+            let max_stages = if keys { spec.stages.max(2) } else { spec.stages };
             let mut found = None;
-            for stages in (1..=spec.stages).rev() {
-                let q_spec = AttentionCodegenSpec {
-                    symbol: format!("{}_dq", spec.symbol),
-                    direction: AttentionDirection::BackwardDq,
-                    stages,
-                    surface: dq_surface,
-                    ..spec.clone()
-                };
-                match plan_attention_with_facts(&q_spec, facts) {
-                    Ok(_) => {
-                        found = Some(q_spec);
-                        break;
+            'search: for &(block_q, block_kv) in tile_order {
+                for stages in (1..=max_stages).rev() {
+                    let q_spec = AttentionCodegenSpec {
+                        symbol: format!("{}_dq", spec.symbol),
+                        direction: AttentionDirection::BackwardDq,
+                        block_q,
+                        block_kv,
+                        stages,
+                        surface: dq_surface,
+                        ..spec.clone()
+                    };
+                    match plan_attention_with_facts(&q_spec, facts) {
+                        Ok(_) => {
+                            found = Some(q_spec);
+                            break 'search;
+                        }
+                        Err(EmitError::Plan(_)) => {}
+                        Err(internal) => return Err(emit_reason(internal)),
                     }
-                    Err(EmitError::Plan(_)) => {}
-                    Err(internal) => return Err(emit_reason(internal)),
                 }
             }
             found.ok_or_else(|| {
@@ -1413,6 +1435,7 @@ impl Stage4FamilyPlan {
                     softcap,
                     surface.separate_dq,
                     dq_tile.is_some(),
+                    surface.batch_on_x,
                 ]));
                 push_u32(&mut out, block_q);
                 push_u32(&mut out, block_kv);
@@ -1509,12 +1532,18 @@ impl Stage4FamilyPlan {
                 let dtype: MmaDType = cur.read_wire()?;
                 let mask_tag = cur.read_u8()?;
                 let swizzle: SwizzleMode = cur.read_wire()?;
-                let flags = cur.read_flags_u8(6, "Attention")?;
+                let flags = cur.read_flags_u8(7, "Attention")?;
                 let separate_dq = (flags & (1 << 4)) != 0;
                 let has_dq_tile = (flags & (1 << 5)) != 0;
+                let batch_on_x = (flags & (1 << 6)) != 0;
                 if separate_dq && (direction != AttentionDirection::BackwardDkvDq || delta) {
                     return Err(XlaError::Wire(
                         "Attention separate_dq is only valid on non-delta BackwardDkvDq plans".into(),
+                    ));
+                }
+                if batch_on_x && direction != AttentionDirection::Forward {
+                    return Err(XlaError::Wire(
+                        "Attention batch_on_x is only valid on Forward cache decode plans".into(),
                     ));
                 }
                 let block_q = cur.read_u32()?;
@@ -1544,7 +1573,13 @@ impl Stage4FamilyPlan {
                 }
                 let (kv_splits, packed_heads) =
                     if extended { decode_attention_extensions(&mut cur, &mut surface)? } else { (1, 1) };
+                if batch_on_x && surface.cache.is_none() {
+                    return Err(XlaError::Wire(
+                        "Attention batch_on_x requires a cache decode surface".into(),
+                    ));
+                }
                 surface.separate_dq = separate_dq;
+                surface.batch_on_x = batch_on_x;
                 let dq_tile = if has_dq_tile {
                     if direction != AttentionDirection::BackwardDkvDq || !two_passes(&surface) {
                         return Err(XlaError::Wire(
@@ -1798,7 +1833,8 @@ fn build_family_plan(
                     req_block_q == 0
                         || req_block_kv == 0
                         || req_stages == 0
-                        || (direction == AttentionDirection::BackwardDkvDq && two_passes(&surface)),
+                        || (direction == AttentionDirection::BackwardDkvDq
+                            && (two_passes(&surface) || caller_two_passes(&surface))),
                 ) {
                     (req_block_q, req_block_kv, req_stages, sw)
                 } else {
@@ -1857,7 +1893,12 @@ fn build_family_plan(
                     };
                     let rank_pass = |pass_dir: AttentionDirection, pass_surface: AttentionSurface, pass_makes: BackwardMakes, pinned: bool| {
                         let pass_req = make_plan_req(pass_dir, pass_surface, pass_makes, pinned);
-                        cheapest_attention_request_with_admit(pass_req, grid_z, &facts, |plan| {
+                        let cost_surface = AttentionCostSurface {
+                            has_spans: pass_surface.spans.is_some(),
+                            has_dropout: pass_surface.dropout.is_some(),
+                            split_products: pass_surface.highest && dtype == MmaDType::Tf32,
+                        };
+                        cheapest_attention_request_with_surface_admit(pass_req, grid_z, cost_surface, &facts, |plan| {
                             let spec = AttentionCodegenSpec {
                                 symbol: "rime_attn_admit".into(),
                                 target_sm,
@@ -1995,15 +2036,20 @@ fn build_family_plan(
                         };
                         match (one_res, two_res) {
                             (Ok((req_one, plan_one)), Ok(((req_dq, plan_dq), dkv_opt))) => {
-                                let t_one = attention_plan_seconds_with_grid(&req_one, &plan_one, grid_z, &facts)
+                                let cost_surface = AttentionCostSurface {
+                                    has_spans: surface.spans.is_some(),
+                                    has_dropout: surface.dropout.is_some(),
+                                    split_products: surface.highest && dtype == MmaDType::Tf32,
+                                };
+                                let t_one = attention_plan_seconds_with_surface(&req_one, &plan_one, grid_z, cost_surface, &facts)
                                     .ok()
                                     .flatten();
-                                let t_dq = attention_plan_seconds_with_grid(&req_dq, &plan_dq, grid_z, &facts)
+                                let t_dq = attention_plan_seconds_with_surface(&req_dq, &plan_dq, grid_z, cost_surface, &facts)
                                     .ok()
                                     .flatten();
                                 let t_dkv = match &dkv_opt {
                                     Some((req_dkv, plan_dkv)) => {
-                                        attention_plan_seconds_with_grid(req_dkv, plan_dkv, grid_z, &facts)
+                                        attention_plan_seconds_with_surface(req_dkv, plan_dkv, grid_z, cost_surface, &facts)
                                             .ok()
                                             .flatten()
                                     }
@@ -2040,6 +2086,50 @@ fn build_family_plan(
                     } else {
                         match try_rank(rank_pass(direction, surface, makes, true))? {
                             Ok((_, plan)) => plan,
+                            Err(err)
+                                if direction == AttentionDirection::BackwardDkvDq
+                                    && !surface.delta
+                                    && surface.rope_pullback.is_some_and(|b| b.query) =>
+                            {
+                                // Pinned query-RoPE call whose one-pass tile crosses register chunks: fall back to
+                                // two-pass `separate_dq` with the caller's pins.
+                                let surface_two = AttentionSurface { separate_dq: true, ..surface };
+                                let surface_dq = AttentionSurface {
+                                    dq_only: false,
+                                    bias_grads: surface_two.bias_grads && !surface_two.gathers_bias_grads(),
+                                    ..surface_two
+                                };
+                                let (_, plan_dq) = match try_rank(rank_pass(
+                                    AttentionDirection::BackwardDq,
+                                    surface_dq,
+                                    stationary_dq_makes,
+                                    true,
+                                ))? {
+                                    Ok(p) => p,
+                                    Err(_) => {
+                                        return Ok(Err(format!("Stage 4 prefill attention planner declined: {err:?}")));
+                                    }
+                                };
+                                surface = surface_two;
+                                let needs_key_walk = !surface.dq_only || surface.bias_grads;
+                                if !needs_key_walk {
+                                    plan_dq
+                                } else {
+                                    let (_, plan_dkv) = match try_rank(rank_pass(
+                                        direction,
+                                        surface,
+                                        two_pass_key_makes(surface),
+                                        true,
+                                    ))? {
+                                        Ok(p) => p,
+                                        Err(e2) => {
+                                            return Ok(Err(format!("Stage 4 prefill attention planner declined: {e2:?}")));
+                                        }
+                                    };
+                                    dq_tile = Some((plan_dq.block_q, plan_dq.block_kv, plan_dq.stages));
+                                    plan_dkv
+                                }
+                            }
                             Err(err) => {
                                 return Ok(Err(format!("Stage 4 prefill attention planner declined: {err:?}")));
                             }
@@ -2721,7 +2811,15 @@ fn decode_forward_call(
         }),
         ..prologue
     });
-    let surface = AttentionSurface { layout: AttentionLayout::Bshd, heads, cache: Some(cache), gate, query_prologue, ..surface };
+    let surface = AttentionSurface {
+        layout: AttentionLayout::Bshd,
+        heads,
+        cache: Some(cache),
+        gate,
+        query_prologue,
+        batch_on_x: batch > CUDA_MAX_GRID_YZ,
+        ..surface
+    };
     // The bias's terms and a band's origins, after the table or sources and a cache's scales, as `rime.attention` takes
     // them: of the batch rows, query heads and queries, and the keys a row's cache holds.
     let terms = bias_terms(bias);
@@ -3959,6 +4057,13 @@ mod tests {
             })
             .unwrap();
             assert_eq!(compiled.launches[0].tma_descriptors.len(), 3);
+            assert!(
+                compiled.launches[0].tma_descriptors.iter().all(|d| d.data_type == 7),
+                "fp32 attention ({precision}) on sm_{}{} must use exact Float32 (7) TMA descriptors, never lossy TFloat32 (11): {:?}",
+                device.sm_major,
+                device.sm_minor,
+                compiled.launches[0].tma_descriptors.iter().map(|d| d.data_type).collect::<Vec<_>>(),
+            );
         }
 
         // 3. Feasible tight SMEM budget on H100 D=128 automatically steps down stages/block_kv
@@ -4686,7 +4791,374 @@ mod tests {
                 scratch_dir: None,
             })
             .expect("d256 split_grads compile");
-            assert_eq!(compiled.launches.len(), 2, "two-pass RoPE backward emits dKV + dQ launches");
+            // P1-8: CM02 compares admitted 1-pass (in-tile dQ RoPE + zeroed_output_indices=[0]) vs 2-pass;
+            // long full-mask S=6144 may pick either 1 or 2 launches based on L2 atomic contention vs FLOPs.
+            assert!(
+                (1..=2).contains(&compiled.launches.len()),
+                "D=256 split_grads RoPE backward emits 1 or 2 launches"
+            );
+            assert!(
+                compiled.launches.iter().all(|launch| {
+                    launch
+                        .tma_descriptors
+                        .iter()
+                        .filter(|d| d.element_byte_width == 4)
+                        .all(|d| d.data_type == 7)
+                }),
+                "FP32 dO/dQ TMA descriptors on sm_{sm_major}{sm_minor} must use exact Float32 (7), never lossy TFloat32 (11)"
+            );
+
+            // Full-occupancy causal D=256 split_grads RoPE (`B=8, S=512, Hq=16, Hkv=4` -> 256 CTAs):
+            // 1-pass wins on CM02 (1 launch, `zeroed_output_indices = [0]`).
+            let make_short_ops = |laid: bool| {
+                vec![
+                    tensor(Dtype::Bf16, &[8, 512, 16, 256], laid),
+                    tensor(Dtype::Bf16, &[8, 512, 4, 256], laid),
+                    tensor(Dtype::Bf16, &[8, 512, 4, 256], laid),
+                    tensor(Dtype::F32, &[8, 512, 16, 256], laid),
+                    tensor(Dtype::F32, &[8, 16, 512], laid),
+                    tensor(Dtype::F32, &[8, 16, 512], laid),
+                    tensor(Dtype::F32, &[8, 16, 512], laid),
+                    tensor(Dtype::S32, &[8, 512], laid),
+                    tensor(Dtype::S32, &[8, 512], laid),
+                    tensor(Dtype::S32, &[8, 512], laid),
+                    tensor(Dtype::S32, &[8, 512], laid),
+                    tensor(Dtype::F32, &[8, 512, 32], laid),
+                    tensor(Dtype::F32, &[8, 512, 32], laid),
+                    tensor(Dtype::F32, &[8, 512, 32], laid),
+                    tensor(Dtype::F32, &[8, 512, 32], laid),
+                ]
+            };
+            let make_short_rets = |laid: bool| {
+                vec![
+                    tensor(Dtype::F32, &[8, 512, 16, 256], laid),
+                    tensor(Dtype::F32, &[8, 512, 4, 256], laid),
+                    tensor(Dtype::F32, &[8, 512, 4, 256], laid),
+                ]
+            };
+            let mut short_req = req.clone();
+            short_req.operands = make_short_ops(false);
+            short_req.results = make_short_rets(false);
+            for (k, v) in &mut short_req.attrs {
+                if k == "mask" {
+                    *v = AttrValue::Str("causal".into());
+                }
+            }
+            let PlanOutcome::Accepted(short_plan) = plan_region(&short_req).expect("short d256 rope plan") else {
+                panic!("sm_{sm_major}{sm_minor} must admit causal S=512 D=256 split_grads RoPE backward");
+            };
+            let short_compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: short_plan.backend_config,
+                target,
+                operands: make_short_ops(true),
+                results: make_short_rets(true),
+                output_aliases: short_plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("short d256 rope compile");
+            assert_eq!(short_compiled.launches.len(), 1, "P1-8 causal S=512 D=256 RoPE wins as 1-pass");
+            assert_eq!(short_compiled.launches[0].zeroed_output_indices, vec![0]);
+
+            // Deterministic mode keeps two passes (`BackwardDq` + `BackwardDkvDq`) with zero atomics.
+            let mut det_req = req;
+            det_req.attrs.push(("deterministic".into(), AttrValue::Bool(true)));
+            let PlanOutcome::Accepted(det_plan) = plan_region(&det_req).expect("d256 det plan") else {
+                panic!("sm_{sm_major}{sm_minor} must admit deterministic D=256 BF16 split_grads packed RoPE backward");
+            };
+            let det_compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: det_plan.backend_config,
+                target,
+                operands: make_ops(true),
+                results: make_rets(true),
+                output_aliases: det_plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("d256 det compile");
+            assert_eq!(det_compiled.launches.len(), 2, "deterministic RoPE backward emits dQ + dKV launches");
+        }
+    }
+
+    /// P1-5 & P1-6: decode forward supports `batch = 65_536` flattened queries via `grid.x = batch`,
+    /// and packs non-power-of-2 GQA ratios (Qwen `28/4`, GQA=7) into one KV walk (`grid.z = 4`, `packed_heads = 7`).
+    #[test]
+    fn stage4_decode_supports_65536_batch_and_gqa7_partial_pack() {
+        let a100 = target(8, 0, false, 166_912, 108);
+        let h100 = target(9, 0, true, 232_448, 132);
+        let b200 = target(10, 0, true, 232_448, 148);
+
+        // P1-5: 65,536 flattened batch rows on decode direct (`grid.x = 65536`, `grid.y = 1`).
+        for dev in [a100, h100, b200] {
+            let make_ops = |laid: bool| {
+                vec![
+                    tensor(Dtype::Bf16, &[65_536, 1, 8, 128], laid),
+                    tensor(Dtype::Bf16, &[65_536, 64, 1, 128], laid),
+                    tensor(Dtype::Bf16, &[65_536, 64, 1, 128], laid),
+                    tensor(Dtype::S32, &[65_536], laid),
+                ]
+            };
+            let make_rets = |laid: bool| {
+                vec![
+                    tensor(Dtype::Bf16, &[65_536, 1, 8, 128], laid),
+                    tensor(Dtype::F32, &[65_536, 8, 1], laid),
+                ]
+            };
+            let req = RegionPlanRequest {
+                composite_name: crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
+                composite_version: 1,
+                target: dev,
+                operands: make_ops(false),
+                results: make_rets(false),
+                attrs: vec![
+                    ("scale".into(), AttrValue::F64(0.08838834764831845)),
+                    ("mask".into(), AttrValue::Str("full".into())),
+                    ("softcap".into(), AttrValue::Bool(false)),
+                    ("accurate".into(), AttrValue::Bool(false)),
+                    ("uses_pdl".into(), AttrValue::Bool(false)),
+                ],
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(plan) = plan_region(&req).expect("65536 batch decode plan") else {
+                panic!("P1-5: decode direct must admit batch=65536 on sm_{}{}", dev.sm_major, dev.sm_minor);
+            };
+            let compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: dev,
+                operands: make_ops(true),
+                results: make_rets(true),
+                output_aliases: plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("65536 batch decode compile");
+            assert_eq!(compiled.launches[0].grid_dims, [65_536, 1, 1]);
+        }
+
+        // P1-6: Qwen 28/4 (GQA=7) packs all 7 query heads per KV head (`grid.z = 4`, single KV walk).
+        for dev in [a100, h100, b200] {
+            let make_ops = |laid: bool| {
+                vec![
+                    tensor(Dtype::Bf16, &[4, 10, 28, 128], laid),
+                    tensor(Dtype::Bf16, &[4, 128, 4, 128], laid),
+                    tensor(Dtype::Bf16, &[4, 128, 4, 128], laid),
+                    tensor(Dtype::S32, &[4], laid),
+                ]
+            };
+            let make_rets = |laid: bool| {
+                vec![
+                    tensor(Dtype::Bf16, &[4, 10, 28, 128], laid),
+                    tensor(Dtype::F32, &[4, 28, 10], laid),
+                ]
+            };
+            let req = RegionPlanRequest {
+                composite_name: crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
+                composite_version: 1,
+                target: dev,
+                operands: make_ops(false),
+                results: make_rets(false),
+                attrs: vec![
+                    ("scale".into(), AttrValue::F64(0.08838834764831845)),
+                    ("mask".into(), AttrValue::Str("full".into())),
+                    ("softcap".into(), AttrValue::Bool(false)),
+                    ("accurate".into(), AttrValue::Bool(false)),
+                    ("uses_pdl".into(), AttrValue::Bool(false)),
+                ],
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(plan) = plan_region(&req).expect("gqa7 decode plan") else {
+                panic!("P1-6: Qwen 28/4 GQA=7 decode must admit on sm_{}{}", dev.sm_major, dev.sm_minor);
+            };
+            let decoded = Stage4FamilyPlan::decode(&plan.backend_config).expect("decode plan");
+            let Stage4FamilyPlan::Attention { packed_heads, block_q, .. } = decoded else {
+                panic!("expected Stage4FamilyPlan::Attention");
+            };
+            assert_eq!(packed_heads, 7, "Qwen 28/4 must pack all 7 heads per KV head");
+            let expected_q_tiles = 10u32.div_ceil(block_q / 7);
+            let compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: dev,
+                operands: make_ops(true),
+                results: make_rets(true),
+                output_aliases: plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("gqa7 decode compile");
+            assert_eq!(compiled.launches[0].grid_dims, [expected_q_tiles, 4, 4]);
+        }
+
+        // P1-5 orientation preservation: large `seq_q = 65_536` with `batch = 1, Hq = 64, Hkv = 1, D = 64`
+        // keeps natural `[q_blks = 65536, batch = 1, hkv = 1]` (`batch_on_x = false`) on `Sm80` instead of
+        // overflowing `grid.y`.
+        {
+            let make_ops = |laid: bool| {
+                vec![
+                    tensor(Dtype::Bf16, &[1, 65_536, 64, 64], laid),
+                    tensor(Dtype::Bf16, &[1, 65_536, 1, 64], laid),
+                    tensor(Dtype::Bf16, &[1, 65_536, 1, 64], laid),
+                    tensor(Dtype::S32, &[1], laid),
+                ]
+            };
+            let make_rets = |laid: bool| {
+                vec![
+                    tensor(Dtype::Bf16, &[1, 65_536, 64, 64], laid),
+                    tensor(Dtype::F32, &[1, 64, 65_536], laid),
+                ]
+            };
+            let req = RegionPlanRequest {
+                composite_name: crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
+                composite_version: 1,
+                target: a100,
+                operands: make_ops(false),
+                results: make_rets(false),
+                attrs: vec![
+                    ("scale".into(), AttrValue::F64(0.125)),
+                    ("mask".into(), AttrValue::Str("full".into())),
+                    ("softcap".into(), AttrValue::Bool(false)),
+                    ("accurate".into(), AttrValue::Bool(false)),
+                    ("uses_pdl".into(), AttrValue::Bool(false)),
+                ],
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(plan) = plan_region(&req).expect("65536 seq_q decode plan") else {
+                panic!("Sm80 B=1 Hq=64/1 Sq=Skv=65536 D=64 decode must remain accepted");
+            };
+            let decoded = Stage4FamilyPlan::decode(&plan.backend_config).expect("decode plan");
+            let Stage4FamilyPlan::Attention { surface, packed_heads, .. } = decoded else {
+                panic!("expected Stage4FamilyPlan::Attention");
+            };
+            assert!(!surface.batch_on_x);
+            assert_eq!(packed_heads, 64);
+            let compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: a100,
+                operands: make_ops(true),
+                results: make_rets(true),
+                output_aliases: plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("65536 seq_q decode compile");
+            assert_eq!(compiled.launches[0].grid_dims, [65_536, 1, 1]);
+        }
+
+        // P1-5 sparse latent prefill shape (`sm90 B=65536 Sq=1 Hq=16 Hkv=1 D=192 V=128`):
+        // admits with `batch_on_x = true` (`grid.x = 65536`).
+        {
+            let make_ops = |laid: bool| {
+                vec![
+                    tensor(Dtype::Bf16, &[65_536, 1, 16, 192], laid),
+                    tensor(Dtype::Bf16, &[65_536, 64, 1, 192], laid),
+                    tensor(Dtype::Bf16, &[65_536, 64, 1, 128], laid),
+                    tensor(Dtype::S32, &[65_536], laid),
+                ]
+            };
+            let make_rets = |laid: bool| {
+                vec![
+                    tensor(Dtype::Bf16, &[65_536, 1, 16, 128], laid),
+                    tensor(Dtype::F32, &[65_536, 16, 1], laid),
+                ]
+            };
+            let req = RegionPlanRequest {
+                composite_name: crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT.into(),
+                composite_version: 1,
+                target: h100,
+                operands: make_ops(false),
+                results: make_rets(false),
+                attrs: vec![
+                    ("scale".into(), AttrValue::F64(0.07216878364870323)),
+                    ("mask".into(), AttrValue::Str("full".into())),
+                    ("softcap".into(), AttrValue::Bool(false)),
+                    ("accurate".into(), AttrValue::Bool(false)),
+                    ("uses_pdl".into(), AttrValue::Bool(false)),
+                ],
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(plan) = plan_region(&req).expect("sm90 sparse latent decode plan") else {
+                panic!("sm90 B=65536 Sq=1 Hq=16/1 D=192 V=128 decode must be accepted");
+            };
+            let decoded = Stage4FamilyPlan::decode(&plan.backend_config).expect("decode plan");
+            let Stage4FamilyPlan::Attention { surface, .. } = decoded else {
+                panic!("expected Stage4FamilyPlan::Attention");
+            };
+            assert!(surface.batch_on_x);
+            let compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: h100,
+                operands: make_ops(true),
+                results: make_rets(true),
+                output_aliases: plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("sm90 sparse latent decode compile");
+            assert_eq!(compiled.launches[0].grid_dims, [65_536, 1, 1]);
+        }
+
+        // P1-8 full-pin rescue: `Sm80 D=Dv=64, Q=KV=32, stages=1, swizzle=none, half-split rotary_dim=64`
+        // launches 128 threads (`WarpGrid 2x2`, splitting D=64 into 32+32), so single-pass query RoPE
+        // declines and full-pin rescue cleanly selects two-pass (`separate_dq = true`, 2 launches).
+        {
+            let make_ops = |laid: bool| {
+                vec![
+                    tensor(Dtype::Bf16, &[1, 64, 4, 64], laid),
+                    tensor(Dtype::Bf16, &[1, 64, 4, 64], laid),
+                    tensor(Dtype::Bf16, &[1, 64, 4, 64], laid),
+                    tensor(Dtype::Bf16, &[1, 64, 4, 64], laid),
+                    tensor(Dtype::F32, &[1, 4, 64], laid),
+                    tensor(Dtype::F32, &[1, 4, 64], laid),
+                    tensor(Dtype::F32, &[1, 4, 64], laid),
+                    tensor(Dtype::F32, &[1, 64, 32], laid),
+                    tensor(Dtype::F32, &[1, 64, 32], laid),
+                    tensor(Dtype::F32, &[1, 64, 32], laid),
+                    tensor(Dtype::F32, &[1, 64, 32], laid),
+                ]
+            };
+            let make_rets = |laid: bool| {
+                vec![
+                    tensor(Dtype::F32, &[1, 64, 4, 64], laid),
+                    tensor(Dtype::F32, &[1, 64, 4, 64], laid),
+                    tensor(Dtype::F32, &[1, 64, 4, 64], laid),
+                ]
+            };
+            let req = RegionPlanRequest {
+                composite_name: COMPOSITE_ATTENTION.into(),
+                composite_version: 1,
+                target: a100,
+                operands: make_ops(false),
+                results: make_rets(false),
+                attrs: vec![
+                    ("direction".into(), AttrValue::Str("backward".into())),
+                    ("layout".into(), AttrValue::Str("bshd".into())),
+                    ("heads".into(), AttrValue::I64(4)),
+                    ("mask".into(), AttrValue::Str("full".into())),
+                    ("scale".into(), AttrValue::F64(0.125)),
+                    ("rope".into(), AttrValue::Str("half".into())),
+                    ("rotary_dim".into(), AttrValue::I64(64)),
+                    ("query_rope".into(), AttrValue::Bool(true)),
+                    ("key_rope".into(), AttrValue::Bool(true)),
+                    ("block_q".into(), AttrValue::I64(32)),
+                    ("block_kv".into(), AttrValue::I64(32)),
+                    ("stages".into(), AttrValue::I64(2)),
+                    ("swizzle".into(), AttrValue::Str("none".into())),
+                ],
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(plan) = plan_region(&req).expect("sm80 full-pin rope rescue plan") else {
+                panic!("Sm80 full-pin Q=KV=32 D=64 half-split rotary_dim=64 must rescue to two-pass");
+            };
+            let compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: a100,
+                operands: make_ops(true),
+                results: make_rets(true),
+                output_aliases: plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("sm80 full-pin rope rescue compile");
+            assert_eq!(compiled.launches.len(), 2, "cross-part Sm80 32x32 D=64 RoPE must rescue to 2 passes");
         }
     }
 
@@ -5241,6 +5713,7 @@ mod tests {
                 ("mask".into(), AttrValue::Str("causal".into())),
                 ("scale".into(), AttrValue::F64(0.08838834764831845)),
                 ("rope".into(), AttrValue::Str("half".into())),
+                ("deterministic".into(), AttrValue::Bool(true)),
             ],
             has_inplace_accumulator: false,
         };
