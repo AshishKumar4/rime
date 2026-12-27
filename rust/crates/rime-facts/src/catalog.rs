@@ -533,7 +533,7 @@ pub struct FactProvenance {
 }
 
 /// Complete target specification combining generation identity, device facts, and deployment telemetry.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TargetSpec {
     pub generation: String,
     pub device_kind: String,
@@ -1682,6 +1682,31 @@ fn provenance_from_facts(
     (out, deps)
 }
 
+fn empty_spec(generation: String, device_kind: String) -> TargetSpec {
+    TargetSpec {
+        generation,
+        device_kind,
+        shared_limit: None,
+        dense_peaks: BTreeMap::new(),
+        aliases: Vec::new(),
+        multiprocessors: None,
+        clock_hz: None,
+        memory_bandwidth: None,
+        memory: None,
+        l2_bytes: None,
+        l2_partitions: None,
+        measured: BTreeMap::new(),
+        clocked: BTreeMap::new(),
+        int8_triton_gemm: false,
+        triton_gemm_fusions: false,
+        dot_merger: false,
+        vmem_rate: None,
+        compile_topology: None,
+        host_links: BTreeMap::new(),
+        provenance: Vec::new(),
+    }
+}
+
 fn a100_sxm4_clocked() -> Clocked {
     Clocked {
         step: Some(5.96e-6),
@@ -1741,15 +1766,13 @@ fn build_sku_from_pinned_facts(
         .ok_or_else(|| FactsError::InvalidJson(format!("pinned facts for {sku:?} missing target ISA")))?;
     let generation = generation_for_isa(&isa)?;
     let mut spec = TargetSpec {
-        generation,
-        device_kind: sku.clone(),
         shared_limit: facts.smem_per_cta_max,
         multiprocessors: facts.sms,
         clock_hz: facts.clock_mhz.map(|mhz| mhz * 1e6),
         memory_bandwidth: facts.dram_bytes_per_sec,
         l2_bytes: facts.l2_bytes,
         l2_partitions: facts.l2_partitions,
-        ..TargetSpec::default()
+        ..empty_spec(generation, sku.clone())
     };
 
     // Apply only separately-sourced deployment/runtime telemetry and documented SKU overlays.
@@ -2061,8 +2084,6 @@ fn built_skus() -> BTreeMap<(String, String), CatalogTarget> {
         (
             ("t4", "sm_75"),
             TargetSpec {
-                generation: "sm75".into(),
-                device_kind: "Tesla T4".into(),
                 shared_limit: Some(64 * 1024),
                 dense_peaks: peaks_map(&[("Tesla T4", &[]), ("NVIDIA Tesla T4", &[])]),
                 aliases: str_vec(&["gpu:t4", "t4"]),
@@ -2078,14 +2099,12 @@ fn built_skus() -> BTreeMap<(String, String), CatalogTarget> {
                     prov("memory_bandwidth", ProvenanceKind::Documented, "Tesla T4", UnitKind::BytesPerSecond, "NVIDIA T4 datasheet"),
                     prov("l2_bytes", ProvenanceKind::Documented, "Tesla T4", UnitKind::Bytes, "NVIDIA Turing architecture whitepaper (TU104, 4096 KB L2)"),
                 ],
-                ..TargetSpec::default()
+                ..empty_spec("sm75".into(), "Tesla T4".into())
             },
         ),
         (
             ("a10", "sm_86"),
             TargetSpec {
-                generation: "sm86".into(),
-                device_kind: "NVIDIA A10".into(),
                 shared_limit: Some(99 * 1024),
                 dense_peaks: peaks_map(&[
                     ("NVIDIA A10", &[("bf16", 125e12), ("fp16", 125e12), ("tf32", 62.5e12)]),
@@ -2109,14 +2128,12 @@ fn built_skus() -> BTreeMap<(String, String), CatalogTarget> {
                     prov("clock_hz", ProvenanceKind::Documented, "NVIDIA A10", UnitKind::Hertz, "NVIDIA A10 datasheet"),
                     prov("l2_bytes", ProvenanceKind::Documented, "NVIDIA A10", UnitKind::Bytes, "NVIDIA Ampere GA102 whitepaper (6144 KB L2)"),
                 ],
-                ..TargetSpec::default()
+                ..empty_spec("sm86".into(), "NVIDIA A10".into())
             },
         ),
         (
             ("l4", "sm_89"),
             TargetSpec {
-                generation: "sm89".into(),
-                device_kind: "NVIDIA L4".into(),
                 shared_limit: Some(99 * 1024),
                 dense_peaks: peaks_map(&[
                     ("NVIDIA L4", &[("bf16", 121e12), ("fp8", 242.5e12)]),
@@ -2133,47 +2150,39 @@ fn built_skus() -> BTreeMap<(String, String), CatalogTarget> {
                     prov("clock_hz", ProvenanceKind::Documented, "NVIDIA L4", UnitKind::Hertz, "NVIDIA L4 datasheet"),
                     prov("l2_bytes", ProvenanceKind::Documented, "NVIDIA L4", UnitKind::Bytes, "NVIDIA Ada Lovelace architecture whitepaper (AD104, 48 MB L2)"),
                 ],
-                ..TargetSpec::default()
+                ..empty_spec("sm89".into(), "NVIDIA L4".into())
             },
         ),
         (
             ("v2", "v2"),
             TargetSpec {
-                generation: "v2".into(),
-                device_kind: "TPU v2".into(),
                 dense_peaks: peaks_map(&[("TPU v2", &[("bf16", 22.5e12)])]),
                 triton_gemm_fusions: true,
                 provenance: vec![prov("dense_peaks", ProvenanceKind::Documented, "TPU v2", UnitKind::OpsPerSecond, "Google TPU docs")],
-                ..TargetSpec::default()
+                ..empty_spec("v2".into(), "TPU v2".into())
             },
         ),
         (
             ("v3", "v3"),
             TargetSpec {
-                generation: "v3".into(),
-                device_kind: "TPU v3".into(),
                 dense_peaks: peaks_map(&[("TPU v3", &[("bf16", 61.5e12)])]),
                 triton_gemm_fusions: true,
                 provenance: vec![prov("dense_peaks", ProvenanceKind::Documented, "TPU v3", UnitKind::OpsPerSecond, "Google TPU docs")],
-                ..TargetSpec::default()
+                ..empty_spec("v3".into(), "TPU v3".into())
             },
         ),
         (
             ("v4", "v4"),
             TargetSpec {
-                generation: "v4".into(),
-                device_kind: "TPU v4".into(),
                 dense_peaks: peaks_map(&[("TPU v4", &[("bf16", 275e12)])]),
                 triton_gemm_fusions: true,
                 provenance: vec![prov("dense_peaks", ProvenanceKind::Documented, "TPU v4", UnitKind::OpsPerSecond, "Google TPU docs")],
-                ..TargetSpec::default()
+                ..empty_spec("v4".into(), "TPU v4".into())
             },
         ),
         (
             ("v5e", "v5e"),
             TargetSpec {
-                generation: "v5e".into(),
-                device_kind: "TPU v5 lite".into(),
                 dense_peaks: peaks_map(&[("TPU v5 lite", &[("bf16", 197e12)])]),
                 multiprocessors: NonZeroU32::new(1),
                 clock_hz: Some(197e12 / 131072.0),
@@ -2193,14 +2202,12 @@ fn built_skus() -> BTreeMap<(String, String), CatalogTarget> {
                     prov("dense_peaks", ProvenanceKind::Documented, "TPU v5 lite", UnitKind::OpsPerSecond, "Google TPU v5e docs"),
                     prov("vmem_rate", ProvenanceKind::Measured, "TPU v5 lite", UnitKind::BytesPerSecond, "Pallas VMEM probe"),
                 ],
-                ..TargetSpec::default()
+                ..empty_spec("v5e".into(), "TPU v5 lite".into())
             },
         ),
         (
             ("v5p", "v5p"),
             TargetSpec {
-                generation: "v5p".into(),
-                device_kind: "TPU v5".into(),
                 dense_peaks: peaks_map(&[
                     ("TPU v5", &[("bf16", 459e12)]),
                     ("TPU v5p", &[("bf16", 459e12)]),
@@ -2211,14 +2218,12 @@ fn built_skus() -> BTreeMap<(String, String), CatalogTarget> {
                 triton_gemm_fusions: true,
                 compile_topology: Some("v5p:2x2x1".into()),
                 provenance: vec![prov("dense_peaks", ProvenanceKind::Documented, "TPU v5p", UnitKind::OpsPerSecond, "Google TPU v5p docs")],
-                ..TargetSpec::default()
+                ..empty_spec("v5p".into(), "TPU v5".into())
             },
         ),
         (
             ("v6e", "v6e"),
             TargetSpec {
-                generation: "v6e".into(),
-                device_kind: "TPU v6 lite".into(),
                 dense_peaks: peaks_map(&[("TPU v6 lite", &[("bf16", 918e12)])]),
                 multiprocessors: NonZeroU32::new(1),
                 clock_hz: Some(918e12 / 524288.0),
@@ -2239,14 +2244,12 @@ fn built_skus() -> BTreeMap<(String, String), CatalogTarget> {
                     prov("dense_peaks", ProvenanceKind::Documented, "TPU v6 lite", UnitKind::OpsPerSecond, "Google TPU v6e docs"),
                     prov("vmem_rate", ProvenanceKind::Measured, "TPU v6 lite", UnitKind::BytesPerSecond, "Pallas VMEM probe"),
                 ],
-                ..TargetSpec::default()
+                ..empty_spec("v6e".into(), "TPU v6 lite".into())
             },
         ),
         (
             ("tpu7x", "tpu7x"),
             TargetSpec {
-                generation: "tpu7x".into(),
-                device_kind: "TPU7x".into(),
                 dense_peaks: peaks_map(&[(
                     "TPU7x",
                     &[("bf16", 2307e12 / 2.0), ("fp8", 4614e12 / 2.0)],
@@ -2256,7 +2259,7 @@ fn built_skus() -> BTreeMap<(String, String), CatalogTarget> {
                 triton_gemm_fusions: true,
                 compile_topology: Some("tpu7x:2x2x1".into()),
                 provenance: vec![prov("dense_peaks", ProvenanceKind::Documented, "TPU7x", UnitKind::OpsPerSecond, "Google TPU7x docs")],
-                ..TargetSpec::default()
+                ..empty_spec("tpu7x".into(), "TPU7x".into())
             },
         ),
     ];

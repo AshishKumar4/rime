@@ -385,25 +385,28 @@ fn walked_whole(plan: &Stage4RecurrencePlan, arguments: usize, operands: usize) 
 }
 
 impl Stage4RecurrencePlan {
+    #[allow(clippy::too_many_arguments)]
     fn base(
         target_sm: TargetSm,
         kind: Stage4RecurrenceKind,
         io_dtype: ReductionIoDType,
+        dims: [u32; 5],
         accurate: bool,
         uses_pdl: bool,
         target: crate::wire::DeviceTarget,
     ) -> Self {
+        let [batch, seq_len, num_heads, key_dim, value_dim] = dims;
         Self {
             target_sm,
             kind,
             io_dtype,
             decay: DecayKind::None,
             delta_rule: false,
-            batch: 1,
-            seq_len: 1,
-            num_heads: 1,
-            key_dim: 1,
-            value_dim: 1,
+            batch,
+            seq_len,
+            num_heads,
+            key_dim,
+            value_dim,
             conv_width: 0,
             has_skip: false,
             has_active: false,
@@ -1337,15 +1340,14 @@ fn build_recurrence_plan(
             Stage4RecurrencePlan {
                 decay,
                 delta_rule,
-                batch,
-                num_heads,
-                key_dim,
-                value_dim,
                 has_skip,
                 has_active,
                 has_state_in,
                 has_state_out,
-                ..Stage4RecurrencePlan::base(target_sm, kind, io_dtype, accurate, uses_pdl, req.target)
+                ..Stage4RecurrencePlan::base(
+                    target_sm, kind, io_dtype, [batch, 1, num_heads, key_dim, value_dim],
+                    accurate, uses_pdl, req.target,
+                )
             }
         }
         Stage4RecurrenceKind::RecurrentStepStaged => {
@@ -1544,11 +1546,6 @@ fn build_recurrence_plan(
             Stage4RecurrencePlan {
                 decay,
                 delta_rule,
-                batch,
-                seq_len,
-                num_heads,
-                key_dim,
-                value_dim,
                 conv_width,
                 has_skip,
                 has_state_in: true,
@@ -1581,7 +1578,10 @@ fn build_recurrence_plan(
                     norm_rounded,
                     gates,
                 }),
-                ..Stage4RecurrencePlan::base(target_sm, kind, io_dtype, accurate, uses_pdl, req.target)
+                ..Stage4RecurrencePlan::base(
+                    target_sm, kind, io_dtype, [batch, seq_len, num_heads, key_dim, value_dim],
+                    accurate, uses_pdl, req.target,
+                )
             }
         }
         Stage4RecurrenceKind::ChunkBwdDqDh | Stage4RecurrenceKind::ChunkBwdWyKey => {
@@ -1641,11 +1641,6 @@ fn build_recurrence_plan(
             Stage4RecurrencePlan {
                 decay,
                 delta_rule,
-                batch,
-                seq_len,
-                num_heads,
-                key_dim,
-                value_dim,
                 has_state_out,
                 requested_chunk_size,
                 requested_value_block,
@@ -1655,7 +1650,10 @@ fn build_recurrence_plan(
                 readout,
                 score_tape,
                 query_scale_bits,
-                ..Stage4RecurrencePlan::base(target_sm, kind, io_dtype, accurate, uses_pdl, req.target)
+                ..Stage4RecurrencePlan::base(
+                    target_sm, kind, io_dtype, [batch, seq_len, num_heads, key_dim, value_dim],
+                    accurate, uses_pdl, req.target,
+                )
             }
         }
         Stage4RecurrenceKind::ChunkFwdWu
@@ -1736,11 +1734,6 @@ fn build_recurrence_plan(
             Stage4RecurrencePlan {
                 decay,
                 delta_rule,
-                batch,
-                seq_len,
-                num_heads,
-                key_dim,
-                value_dim,
                 has_state_in,
                 has_state_out,
                 requested_chunk_size,
@@ -1755,7 +1748,10 @@ fn build_recurrence_plan(
                 token_tape,
                 score_tape,
                 own,
-                ..Stage4RecurrencePlan::base(target_sm, kind, io_dtype, accurate, uses_pdl, req.target)
+                ..Stage4RecurrencePlan::base(
+                    target_sm, kind, io_dtype, [batch, seq_len, num_heads, key_dim, value_dim],
+                    accurate, uses_pdl, req.target,
+                )
             }
         }
         Stage4RecurrenceKind::RecurrentBackward => {
@@ -1830,15 +1826,13 @@ fn build_recurrence_plan(
             Stage4RecurrencePlan {
                 decay,
                 delta_rule,
-                batch,
-                seq_len,
-                num_heads,
-                key_dim,
-                value_dim,
                 has_skip,
                 has_state_in: true,
                 has_state_out,
-                ..Stage4RecurrencePlan::base(target_sm, kind, io_dtype, accurate, uses_pdl, req.target)
+                ..Stage4RecurrencePlan::base(
+                    target_sm, kind, io_dtype, [batch, seq_len, num_heads, key_dim, value_dim],
+                    accurate, uses_pdl, req.target,
+                )
             }
         }
         Stage4RecurrenceKind::DepthwiseConv1dFwd | Stage4RecurrenceKind::DepthwiseConv1dBwd => {
@@ -1929,16 +1923,16 @@ fn build_recurrence_plan(
             };
             let conv = Some(ConvExtra { pieces, has_valid, has_documents, norm_eps_bits, taps_dtype, bias_dtype });
             let mut plan = Stage4RecurrencePlan {
-                batch,
-                seq_len,
-                value_dim: channels,
                 conv_width,
                 has_state_in,
                 has_state_out,
                 has_silu,
                 has_bias,
                 conv,
-                ..Stage4RecurrencePlan::base(target_sm, kind, io_dtype, accurate, uses_pdl, req.target)
+                ..Stage4RecurrencePlan::base(
+                    target_sm, kind, io_dtype, [batch, seq_len, 1, 1, channels],
+                    accurate, uses_pdl, req.target,
+                )
             };
             // A plain conv's options are the plan's without them.
             let whole = ConvExtra::of(&DepthwiseConv1dSpec::whole(target_sm, io_dtype, plan.to_plan_request()));

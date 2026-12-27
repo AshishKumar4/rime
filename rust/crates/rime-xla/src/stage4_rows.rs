@@ -383,6 +383,25 @@ pub enum Stage4RowsPlan {
     },
 }
 
+enum RowsDispatch<'a> {
+    RowNormFwd(RowNormSpec, RowNormOperands<'a>),
+    RowNormBwd(RowNormSpec, RowNormOperands<'a>),
+    Swiglu(SwigluSpec),
+    MhcCollapsedNorm(MhcCollapsedNormSpec, MhcCollapsedOptions, CollapsedHooks<'a>),
+    MhcStreamMix(MhcStreamMixSpec, MhcStreamMixOptions),
+    Sinkhorn(SinkhornSpec),
+    MixedSources(MixedSourcesSpec, MixedSourcesOptions),
+    GatedRead(GatedReadSpec, GatedReadHooks<'a>),
+    BlockQuantize(BlockQuantizeSpec, BlockQuantizeOptions<'a>),
+    Router(RouterSpec, RouterOptions),
+    GatherRow(GatherRowSpec),
+    TopKMask(TopKMaskSpec),
+    ChannelScan(ChunkedPrefixScanSpec, ScanTerms),
+    ChunkedPrefixScan(ChunkedPrefixScanSpec),
+    RowChain(RowChainSpec, &'a [RowChainOp], &'a [RowChainOp]),
+    RowMap(RowMapSpec, &'a Program, &'a [RowMapOut]),
+}
+
 impl Stage4RowsPlan {
     pub const fn composite_name(&self) -> &'static str {
         match self {
@@ -703,139 +722,35 @@ impl Stage4RowsPlan {
         }
     }
 
-    fn row_norm_operands(&self) -> Option<(RowNormSpec, bool, RowNormOperands<'_>)> {
-        let Self::RowNorm {
-            spec,
-            backward,
-            out_dtype,
-            weight_dtype,
-            gate_dtype,
-            branch_dtype,
-            has_total,
-            emit_msq,
-            stat_is_inv,
-            epilogue_hook,
-            cotangent,
-            ..
-        } = self
-        else {
-            return None;
-        };
-        let operands = RowNormOperands {
-            out_dtype: *out_dtype,
-            weight_dtype: *weight_dtype,
-            gate_dtype: *gate_dtype,
-            branch_dtype: *branch_dtype,
-            has_total: !*backward && *has_total,
-            emit_msq: !*backward && *emit_msq,
-            stat_is_inv: *backward && *stat_is_inv,
-            epilogue_hook: epilogue_hook.as_ref(),
-            cotangent_hook: backward.then_some(cotangent.as_ref()).flatten(),
-        };
-        Some((*spec, *backward, operands))
-    }
-
-    fn collapsed_hooks(&self) -> Option<(MhcCollapsedNormSpec, MhcCollapsedOptions, CollapsedHooks<'_>)> {
-        let Self::MhcCollapsedNorm { spec, opts, formed, epilogue, cotangent, .. } = self else {
-            return None;
-        };
-        Some((
-            *spec,
-            *opts,
-            CollapsedHooks {
-                formed: formed.as_ref(),
-                epilogue: epilogue.as_ref(),
-                cotangent: cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
-            },
-        ))
-    }
-
-    fn gated_read_hooks(&self) -> Option<(GatedReadSpec, GatedReadHooks<'_>)> {
-        let Self::GatedRead { spec, streams_prologue, cotangent } = self else {
-            return None;
-        };
-        Some((
-            *spec,
-            GatedReadHooks {
-                streams_prologue: streams_prologue.as_ref(),
-                cotangent: cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
-            },
-        ))
-    }
-
-    fn block_quantize_options(&self) -> Option<(BlockQuantizeSpec, BlockQuantizeOptions<'_>)> {
-        let Self::BlockQuantize {
-            spec,
-            prologue,
-            input_parts,
-            decoded_dtype,
-            kept_dtype,
-            scale_group_blocks,
-            slices,
-            ..
-        } = self
-        else {
-            return None;
-        };
-        Some((
-            *spec,
-            BlockQuantizeOptions {
-                prologue: prologue.as_ref(),
-                input_parts: *input_parts,
-                decoded_dtype: *decoded_dtype,
-                kept_dtype: *kept_dtype,
-                scale_group_blocks: *scale_group_blocks,
-                slices: slices.as_slice(),
-            },
-        ))
-    }
-
     fn plan_kernel_with_facts(
         &self,
         facts: NvidiaTargetFacts,
     ) -> Result<PlannedRowKernel, RowSpecError> {
-        if let Some((spec, backward, operands)) = self.row_norm_operands() {
-            return if backward {
-                plan_row_norm_bwd_with_operands(spec, operands, facts)
-            } else {
-                plan_row_norm_fwd_with_operands(spec, operands, facts)
-            };
-        }
-        if let Some((spec, opts, hooks)) = self.collapsed_hooks() {
-            return plan_mhc_collapsed_norm_with_options(spec, opts, hooks, facts);
-        }
-        if let Some((spec, hooks)) = self.gated_read_hooks() {
-            return plan_gated_read_with_facts(spec, hooks, facts);
-        }
-        if let Some((spec, opts)) = self.block_quantize_options() {
-            return plan_block_quantize_with_options(spec, opts, facts);
-        }
-        match self {
-            Self::Swiglu { spec } => plan_swiglu_with_facts(*spec, facts),
-            Self::MhcStreamMix { spec, emit_squares } => {
-                plan_mhc_stream_mix_with_options(*spec, MhcStreamMixOptions { emit_squares: *emit_squares }, facts)
+        match self.dispatch() {
+            RowsDispatch::RowNormFwd(spec, ops) => plan_row_norm_fwd_with_operands(spec, ops, facts),
+            RowsDispatch::RowNormBwd(spec, ops) => plan_row_norm_bwd_with_operands(spec, ops, facts),
+            RowsDispatch::Swiglu(spec) => plan_swiglu_with_facts(spec, facts),
+            RowsDispatch::MhcCollapsedNorm(spec, opts, hooks) => {
+                plan_mhc_collapsed_norm_with_options(spec, opts, hooks, facts)
             }
-            Self::Sinkhorn { spec, .. } => plan_sinkhorn_with_facts(*spec, facts),
-            Self::MixedSources { spec, opts, .. } => {
-                plan_mixed_sources_with_options(*spec, *opts, facts)
+            RowsDispatch::MhcStreamMix(spec, opts) => {
+                plan_mhc_stream_mix_with_options(spec, opts, facts)
             }
-            Self::Router { spec, opts } => plan_router_with_options(*spec, *opts, facts),
-            Self::GatherRow { spec } => plan_gather_row_with_facts(*spec, facts),
-            Self::TopKMask { spec } => plan_top_k_mask_with_facts(*spec, facts),
-            Self::ChunkedPrefixScan { spec, channels } => match channels {
-                Some(terms) => plan_channel_scan_with_terms(*spec, facts, *terms),
-                None => plan_chunked_prefix_scan_with_facts(*spec, facts),
-            },
-            Self::RowChain { spec, pre_ops, post_ops } => {
-                plan_row_chain_with_facts(*spec, pre_ops, post_ops, facts)
+            RowsDispatch::Sinkhorn(spec) => plan_sinkhorn_with_facts(spec, facts),
+            RowsDispatch::MixedSources(spec, opts) => {
+                plan_mixed_sources_with_options(spec, opts, facts)
             }
-            Self::RowMap { spec, program, outputs } => {
-                plan_row_map_with_facts(*spec, program, outputs, facts)
+            RowsDispatch::GatedRead(spec, hooks) => plan_gated_read_with_facts(spec, hooks, facts),
+            RowsDispatch::BlockQuantize(spec, opts) => {
+                plan_block_quantize_with_options(spec, opts, facts)
             }
-            Self::RowNorm { .. }
-            | Self::MhcCollapsedNorm { .. }
-            | Self::GatedRead { .. }
-            | Self::BlockQuantize { .. } => unreachable!("handled above"),
+            RowsDispatch::Router(spec, opts) => plan_router_with_options(spec, opts, facts),
+            RowsDispatch::GatherRow(spec) => plan_gather_row_with_facts(spec, facts),
+            RowsDispatch::TopKMask(spec) => plan_top_k_mask_with_facts(spec, facts),
+            RowsDispatch::ChannelScan(spec, terms) => plan_channel_scan_with_terms(spec, facts, terms),
+            RowsDispatch::ChunkedPrefixScan(spec) => plan_chunked_prefix_scan_with_facts(spec, facts),
+            RowsDispatch::RowChain(spec, pre, post) => plan_row_chain_with_facts(spec, pre, post, facts),
+            RowsDispatch::RowMap(spec, prog, outs) => plan_row_map_with_facts(spec, prog, outs, facts),
         }
     }
 
@@ -843,48 +758,120 @@ impl Stage4RowsPlan {
         &self,
         facts: NvidiaTargetFacts,
     ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-        if let Some((spec, backward, operands)) = self.row_norm_operands() {
-            return if backward {
-                emit_row_norm_bwd_ptx_with_operands(spec, operands, facts)
-            } else {
-                emit_row_norm_fwd_ptx_with_operands(spec, operands, facts)
-            };
+        match self.dispatch() {
+            RowsDispatch::RowNormFwd(spec, ops) => emit_row_norm_fwd_ptx_with_operands(spec, ops, facts),
+            RowsDispatch::RowNormBwd(spec, ops) => emit_row_norm_bwd_ptx_with_operands(spec, ops, facts),
+            RowsDispatch::Swiglu(spec) => emit_swiglu_ptx_with_facts(spec, facts),
+            RowsDispatch::MhcCollapsedNorm(spec, opts, hooks) => {
+                emit_mhc_collapsed_norm_ptx_with_options(spec, opts, hooks, facts)
+            }
+            RowsDispatch::MhcStreamMix(spec, opts) => {
+                emit_mhc_stream_mix_ptx_with_options(spec, opts, facts)
+            }
+            RowsDispatch::Sinkhorn(spec) => emit_sinkhorn_ptx_with_facts(spec, facts),
+            RowsDispatch::MixedSources(spec, opts) => {
+                emit_mixed_sources_ptx_with_options(spec, opts, facts)
+            }
+            RowsDispatch::GatedRead(spec, hooks) => emit_gated_read_ptx_with_facts(spec, hooks, facts),
+            RowsDispatch::BlockQuantize(spec, opts) => {
+                emit_block_quantize_ptx_with_options(spec, opts, facts)
+            }
+            RowsDispatch::Router(spec, opts) => emit_router_ptx_with_options(spec, opts, facts),
+            RowsDispatch::GatherRow(spec) => emit_gather_row_ptx_with_facts(spec, facts),
+            RowsDispatch::TopKMask(spec) => emit_top_k_mask_ptx_with_facts(spec, facts),
+            RowsDispatch::ChannelScan(spec, terms) => emit_channel_scan_with_terms(spec, facts, terms),
+            RowsDispatch::ChunkedPrefixScan(spec) => emit_chunked_prefix_scan_ptx_with_facts(spec, facts),
+            RowsDispatch::RowChain(spec, pre, post) => emit_row_chain_ptx_with_facts(spec, pre, post, facts),
+            RowsDispatch::RowMap(spec, prog, outs) => emit_row_map_ptx_with_facts(spec, prog, outs, facts),
         }
-        if let Some((spec, opts, hooks)) = self.collapsed_hooks() {
-            return emit_mhc_collapsed_norm_ptx_with_options(spec, opts, hooks, facts);
-        }
-        if let Some((spec, hooks)) = self.gated_read_hooks() {
-            return emit_gated_read_ptx_with_facts(spec, hooks, facts);
-        }
-        if let Some((spec, opts)) = self.block_quantize_options() {
-            return emit_block_quantize_ptx_with_options(spec, opts, facts);
-        }
+    }
+
+    fn dispatch(&self) -> RowsDispatch<'_> {
         match self {
-            Self::Swiglu { spec } => emit_swiglu_ptx_with_facts(*spec, facts),
+            Self::RowNorm {
+                spec,
+                backward,
+                out_dtype,
+                weight_dtype,
+                gate_dtype,
+                branch_dtype,
+                has_total,
+                emit_msq,
+                stat_is_inv,
+                epilogue_hook,
+                cotangent,
+                ..
+            } => {
+                let ops = RowNormOperands {
+                    out_dtype: *out_dtype,
+                    weight_dtype: *weight_dtype,
+                    gate_dtype: *gate_dtype,
+                    branch_dtype: *branch_dtype,
+                    has_total: !*backward && *has_total,
+                    emit_msq: !*backward && *emit_msq,
+                    stat_is_inv: *backward && *stat_is_inv,
+                    epilogue_hook: epilogue_hook.as_ref(),
+                    cotangent_hook: backward.then_some(cotangent.as_ref()).flatten(),
+                };
+                if *backward {
+                    RowsDispatch::RowNormBwd(*spec, ops)
+                } else {
+                    RowsDispatch::RowNormFwd(*spec, ops)
+                }
+            }
+            Self::Swiglu { spec } => RowsDispatch::Swiglu(*spec),
+            Self::MhcCollapsedNorm { spec, opts, formed, epilogue, cotangent, .. } => {
+                RowsDispatch::MhcCollapsedNorm(
+                    *spec,
+                    *opts,
+                    CollapsedHooks {
+                        formed: formed.as_ref(),
+                        epilogue: epilogue.as_ref(),
+                        cotangent: cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
+                    },
+                )
+            }
             Self::MhcStreamMix { spec, emit_squares } => {
-                emit_mhc_stream_mix_ptx_with_options(*spec, MhcStreamMixOptions { emit_squares: *emit_squares }, facts)
+                RowsDispatch::MhcStreamMix(*spec, MhcStreamMixOptions { emit_squares: *emit_squares })
             }
-            Self::Sinkhorn { spec, .. } => emit_sinkhorn_ptx_with_facts(*spec, facts),
-            Self::MixedSources { spec, opts, .. } => {
-                emit_mixed_sources_ptx_with_options(*spec, *opts, facts)
-            }
-            Self::Router { spec, opts } => emit_router_ptx_with_options(*spec, *opts, facts),
-            Self::GatherRow { spec } => emit_gather_row_ptx_with_facts(*spec, facts),
-            Self::TopKMask { spec } => emit_top_k_mask_ptx_with_facts(*spec, facts),
-            Self::ChunkedPrefixScan { spec, channels } => match channels {
-                Some(terms) => emit_channel_scan_with_terms(*spec, facts, *terms),
-                None => emit_chunked_prefix_scan_ptx_with_facts(*spec, facts),
+            Self::Sinkhorn { spec, .. } => RowsDispatch::Sinkhorn(*spec),
+            Self::MixedSources { spec, opts, .. } => RowsDispatch::MixedSources(*spec, *opts),
+            Self::GatedRead { spec, streams_prologue, cotangent } => RowsDispatch::GatedRead(
+                *spec,
+                GatedReadHooks {
+                    streams_prologue: streams_prologue.as_ref(),
+                    cotangent: cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
+                },
+            ),
+            Self::BlockQuantize {
+                spec,
+                prologue,
+                input_parts,
+                decoded_dtype,
+                kept_dtype,
+                scale_group_blocks,
+                slices,
+                ..
+            } => RowsDispatch::BlockQuantize(
+                *spec,
+                BlockQuantizeOptions {
+                    prologue: prologue.as_ref(),
+                    input_parts: *input_parts,
+                    decoded_dtype: *decoded_dtype,
+                    kept_dtype: *kept_dtype,
+                    scale_group_blocks: *scale_group_blocks,
+                    slices: slices.as_slice(),
+                },
+            ),
+            Self::Router { spec, opts } => RowsDispatch::Router(*spec, *opts),
+            Self::GatherRow { spec } => RowsDispatch::GatherRow(*spec),
+            Self::TopKMask { spec } => RowsDispatch::TopKMask(*spec),
+            Self::ChunkedPrefixScan { spec, channels } => match *channels {
+                Some(terms) => RowsDispatch::ChannelScan(*spec, terms),
+                None => RowsDispatch::ChunkedPrefixScan(*spec),
             },
-            Self::RowChain { spec, pre_ops, post_ops } => {
-                emit_row_chain_ptx_with_facts(*spec, pre_ops, post_ops, facts)
-            }
-            Self::RowMap { spec, program, outputs } => {
-                emit_row_map_ptx_with_facts(*spec, program, outputs, facts)
-            }
-            Self::RowNorm { .. }
-            | Self::MhcCollapsedNorm { .. }
-            | Self::GatedRead { .. }
-            | Self::BlockQuantize { .. } => unreachable!("handled above"),
+            Self::RowChain { spec, pre_ops, post_ops } => RowsDispatch::RowChain(*spec, pre_ops, post_ops),
+            Self::RowMap { spec, program, outputs } => RowsDispatch::RowMap(*spec, program, outputs),
         }
     }
 
