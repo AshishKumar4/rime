@@ -9,7 +9,7 @@
 //! one or two turns that are left gather no more than they use, so each layer is gathered once. This is what XLA's
 //! collective pipeliner and its unrolling of loops for two buffers do together.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use crate::Error;
 use crate::flat::{Copied, Counted, constant, constants, copy, counted, counted_on, rename, value};
@@ -21,7 +21,7 @@ use crate::program::{Binary, Body, Compare, Node, Op, Program, Shape, Value};
 pub(crate) fn ahead(local: &mut Local) -> Result<bool, Error> {
     let mut tried = BTreeSet::new();
     let mut changed = false;
-    while let Some((at, nth)) = untried(&local.program, &tried) {
+    while let Some((at, nth)) = local.program.untried_loop(&tried) {
         let Op::While { body, .. } = local.program.bodies[at].nodes[nth].op else {
             return Err(Error::internal("an untried loop is no loop"));
         };
@@ -33,29 +33,6 @@ pub(crate) fn ahead(local: &mut Local) -> Result<bool, Error> {
         }
     }
     Ok(changed)
-}
-
-/// The body and the place in it of a loop of `program` that is run and whose turn is not among `tried`.
-fn untried(program: &Program, tried: &BTreeSet<usize>) -> Option<(usize, usize)> {
-    let mut open = vec![program.main().body];
-    let mut seen = HashSet::new();
-    while let Some(body) = open.pop() {
-        if !seen.insert(body) {
-            continue;
-        }
-        for (nth, node) in program.bodies[body].nodes.iter().enumerate() {
-            if let Op::While { body: turn, .. } = node.op
-                && !tried.contains(&turn)
-            {
-                return Some((body, nth));
-            }
-            open.extend(node.op.bodies());
-            if let Op::Composite(composite) = &node.op {
-                open.push(program.functions[composite.function].body);
-            }
-        }
-    }
-    None
 }
 
 /// Advance either direction without encoding a negative unsigned stride.
