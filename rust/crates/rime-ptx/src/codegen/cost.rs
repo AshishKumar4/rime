@@ -776,8 +776,7 @@ fn gemv_work(
         work.conversions += codes * profile.convs;
     }
     work.kernels = 1.0;
-    let zero_dkv_bytes = if !walks_keys && gqa_splits > 1 { dk_dv_writes } else { 0.0 };
-    Some((work, zero_dkv_bytes))
+    Some(work)
 }
 
 /// Only nonempty banks launch forward products. A weight gradient
@@ -1944,8 +1943,7 @@ fn attention_work_with_grid(
         }
         _ => Chain { whole_copies: longest, whole_copy_bytes: longest * stage_bytes, ..waited },
     }];
-    let zero_dkv_bytes = if !walks_keys && gqa_splits > 1 { dk_dv_writes } else { 0.0 };
-    Some((work, zero_dkv_bytes))
+    Some(work)
 }
 
 /// The tiles of queries each tile of `block_kv` keys of a prefill backward walks, as its kernel bounds them.
