@@ -2,6 +2,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::hash::{BuildHasher, RandomState};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use cuda_core::sys::CUstream;
@@ -249,8 +250,12 @@ impl Nccl {
         call: &'static str,
         handle: Handle,
         mut code: c_int,
+        stop: Option<&AtomicBool>,
     ) -> Result<(), RuntimeError> {
         while code == IN_PROGRESS {
+            if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return self.check(call, REMOTE_ERROR);
+            }
             std::thread::sleep(Duration::from_millis(1));
             // SAFETY: the handle is live, and NCCL writes one integer.
             self.check("ncclCommGetAsyncError", unsafe {
@@ -264,7 +269,7 @@ impl Nccl {
     /// The handle is exclusively held. All ranks register one live,
     /// exportable VMM allocation each with equal collective offsets.
     pub(crate) unsafe fn register(
-        &self, handle: Handle, address: u64, length: usize,
+        &self, handle: Handle, address: u64, length: usize, stop: Option<&AtomicBool>,
     ) -> Result<*mut c_void, RuntimeError> {
         const NCCL_WIN_COLL_SYMMETRIC: c_int = 1;
         let mut window = null_mut();
@@ -272,7 +277,7 @@ impl Nccl {
         // Registration runs outside any NCCL group on the capture thread.
         unsafe {
             let code = (self.window_register)(handle, address as *mut _, length, &mut window, NCCL_WIN_COLL_SYMMETRIC);
-            self.finish("ncclCommWindowRegister", handle, code)?;
+            self.finish("ncclCommWindowRegister", handle, code, stop)?;
         }
         // NCCL returns null on success when window support is disabled.
         Ok(window)
@@ -280,9 +285,9 @@ impl Nccl {
 
     /// # Safety
     /// The handle is exclusively held and the window has no pending use.
-    pub(crate) unsafe fn deregister(&self, handle: Handle, window: *mut c_void) -> Result<(), RuntimeError> {
+    pub(crate) unsafe fn deregister(&self, handle: Handle, window: *mut c_void, stop: Option<&AtomicBool>) -> Result<(), RuntimeError> {
         // SAFETY: this is the window's communicator and its only release.
-        unsafe { self.finish("ncclCommWindowDeregister", handle, (self.window_deregister)(handle, window)) }
+        unsafe { self.finish("ncclCommWindowDeregister", handle, (self.window_deregister)(handle, window), stop) }
     }
 
     /// Joins the communicator `id` as rank `own` of `ranks`, once all of them have come.
@@ -294,6 +299,7 @@ impl Nccl {
         id: &CommunicatorId,
         ranks: usize,
         own: usize,
+        stop: Option<&AtomicBool>,
     ) -> Result<Handle, RuntimeError> {
         let mut handle = Handle(null_mut());
         let number = |ranks: usize| {
@@ -301,14 +307,16 @@ impl Nccl {
             c_int::try_from(ranks).map_err(too_many)
         };
         let (ranks, own) = (number(ranks)?, number(own)?);
+        let mut config = Config::new();
+        // A remote failure may arrive even before this handle exists.
+        if stop.is_some() { config.blocking = 0; }
         // SAFETY: NCCL reads the configuration during the call, and writes one handle.
-        let code =
-            unsafe { (self.comm_init)(&mut handle, ranks, id.nccl, own, &mut Config::new()) };
+        let code = unsafe { (self.comm_init)(&mut handle, ranks, id.nccl, own, &mut config) };
         if handle.0.is_null() {
             self.check("ncclCommInitRankConfig", code)?;
         }
         // SAFETY: the handle is live once NCCL has set it, and no one else has it.
-        let joined = unsafe { self.finish("ncclCommInitRankConfig", handle, code) };
+        let joined = unsafe { self.finish("ncclCommInitRankConfig", handle, code, stop) };
         if joined.is_err() && !handle.0.is_null() {
             // SAFETY: as above, and it is not used after this.
             unsafe { (self.comm_abort)(handle) };
@@ -381,6 +389,7 @@ impl Nccl {
         peers: Peers,
         parts: &[Part],
         stream: CUstream,
+        stop: Option<&AtomicBool>,
     ) -> Result<(), RuntimeError> {
         // SAFETY: it only marks this thread.
         self.check("ncclGroupStart", unsafe { (self.group_start)() })?;
@@ -443,7 +452,7 @@ impl Nccl {
         }
         // SAFETY: it ends what this thread started above, which it must whatever happened since. The caller has
         // `handle` to itself until this returns.
-        let ended = unsafe { self.finish("ncclGroupEnd", handle, (self.group_end)()) };
+        let ended = unsafe { self.finish("ncclGroupEnd", handle, (self.group_end)(), stop) };
         started.and(ended)
     }
 }

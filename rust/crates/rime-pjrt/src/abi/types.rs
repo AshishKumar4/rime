@@ -449,6 +449,36 @@ impl Args for PJRT_Client_ProcessIndex_Args {
     const SIZE: usize = std::mem::offset_of!(Self, process_index) + size_of::<c_int>();
 }
 
+pub(crate) const PJRT_ProcessState_kConnected: c_int = 3;
+
+#[repr(C)]
+pub(crate) struct PJRT_ProcessInfo {
+    pub(crate) struct_size: usize,
+    pub(crate) task_id: c_int,
+    pub(crate) incarnation_id: u64,
+    pub(crate) state: c_int,
+    pub(crate) error_code: c_int,
+    pub(crate) error_message: *const c_char,
+    pub(crate) error_message_size: usize,
+}
+
+impl Args for PJRT_ProcessInfo {
+    const SIZE: usize = std::mem::offset_of!(Self, error_message_size) + size_of::<usize>();
+}
+
+#[repr(C)]
+pub(crate) struct PJRT_Client_UpdateGlobalProcessInfo_Args {
+    pub(crate) struct_size: usize,
+    pub(crate) extension_start: *mut PJRT_Extension_Base,
+    pub(crate) client: *mut PJRT_Client,
+    pub(crate) process_infos: *mut PJRT_ProcessInfo,
+    pub(crate) num_process_infos: usize,
+}
+
+impl Args for PJRT_Client_UpdateGlobalProcessInfo_Args {
+    const SIZE: usize = std::mem::offset_of!(Self, num_process_infos) + size_of::<usize>();
+}
+
 #[repr(C)]
 pub(crate) struct PJRT_Client_PlatformVersion_Args {
     pub(crate) struct_size: usize,
@@ -1866,7 +1896,7 @@ pub(crate) struct PJRT_Api {
     pub(crate) Client_DmaMap: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
     pub(crate) Client_DmaUnmap: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
     pub(crate) Client_CreateUninitializedBuffer: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
-    pub(crate) Client_UpdateGlobalProcessInfo: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
+    pub(crate) Client_UpdateGlobalProcessInfo: Option<unsafe extern "C" fn(*mut PJRT_Client_UpdateGlobalProcessInfo_Args) -> *mut PJRT_Error>,
     pub(crate) TopologyDescription_Deserialize: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
     pub(crate) Client_CreateAliasBuffer: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
     pub(crate) Client_FulfillAliasBuffer: Option<unsafe extern "C" fn(*mut Unsupported_Args) -> *mut PJRT_Error>,
@@ -2213,6 +2243,8 @@ pub(crate) fn layout() -> Vec<(&'static str, usize)> {
         PJRT_Client_Destroy_Args { struct_size extension_start client }
         PJRT_Client_PlatformName_Args { struct_size extension_start client platform_name platform_name_size }
         PJRT_Client_ProcessIndex_Args { struct_size extension_start client process_index }
+        PJRT_ProcessInfo { struct_size task_id incarnation_id state error_code error_message error_message_size }
+        PJRT_Client_UpdateGlobalProcessInfo_Args { struct_size extension_start client process_infos num_process_infos }
         PJRT_Client_PlatformVersion_Args { struct_size extension_start client platform_version platform_version_size }
         PJRT_Client_TopologyDescription_Args { struct_size extension_start client topology }
         PJRT_Client_Devices_Args { struct_size extension_start client devices num_devices }

@@ -121,9 +121,22 @@ impl Processes {
 pub(crate) struct Cluster {
     link: Arc<Link>,
     loads: Mutex<HashMap<String, u64>>,
+    incarnations: Mutex<HashMap<i32, u64>>,
 }
 
 impl Cluster {
+    /// A disconnected process and its replacement have different
+    /// communicators. The old ones must not wait for the new process.
+    pub(crate) fn update(&self, process: i32, current: Option<u64>) {
+        let mut known = self.incarnations.lock().unwrap_or_else(PoisonError::into_inner);
+        let previous = match current {
+            Some(id) => known.insert(process, id),
+            None => known.remove(&process),
+        };
+        drop(known);
+        if previous.is_some() && previous != current { self.link.lost(process); }
+    }
+
     /// Publish first, then read in process order. All participants see
     /// the same peer graph and compile against the same memory budget.
     pub(crate) fn connect(target: &mut Target, nodes: Processes, store: &dyn Store) -> Result<Self, Error> {
@@ -191,7 +204,7 @@ impl Cluster {
             }));
         }
         let link = Link::open(nodes.process, nodes.count, &addresses, store)?;
-        Ok(Self { link: Arc::new(link), loads: Mutex::default() })
+        Ok(Self { link: Arc::new(link), loads: Mutex::default(), incarnations: Mutex::default() })
     }
 }
 
@@ -271,6 +284,13 @@ impl Team {
     }
 
     pub fn distributed(&self) -> bool { self.across.is_some() }
+
+    /// The returned subscription lives beside the program whose
+    /// communicators it stops on process loss.
+    pub fn on_loss(&self, stop: impl Fn() + Send + Sync + 'static) -> Option<Arc<dyn Send + Sync>> {
+        let across = self.across.as_ref()?;
+        Some(across.link.watch(across.participants.clone(), stop))
+    }
 
     pub(crate) fn begin(&self, launch: i32) -> Invocation {
         let Some(across) = &self.across else { return Invocation::default() };

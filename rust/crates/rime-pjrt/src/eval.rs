@@ -278,11 +278,9 @@ fn exchange(
 /// its own `ins`: its output, where the updates of the devices of the group that are for it land. An update that would
 /// reach past the rows it is of or the output, or that has a negative number, moves nothing.
 pub(crate) fn ragged(group: &[u32], peers: &dyn Peers, of: &[&Shape], ins: &[&[u8]], result: Option<Value>) -> Result<Vec<u8>, Error> {
-    let ([operand, output, offsets @ ..], [_, mine, ..]) = (of, ins) else {
+    let ([_, _, offsets @ ..], [_, mine, ..]) = (of, ins) else {
         return Err(Error::internal("a ragged all-to-all of other operands"));
     };
-    let row = operand.dims[1..].iter().product::<u64>() as usize * operand.element.bytes();
-    let rows = |shape: &Shape| i128::from(shape.dims[0]);
     // What each device of the group gives: its rows, and where each of its updates starts in them, their rows, and where
     // each lands.
     let given = [0, 2, 3, 4].map(|nth| peers.gather_at(group, result, ins[nth].to_vec()));
@@ -290,24 +288,34 @@ pub(crate) fn ragged(group: &[u32], peers: &dyn Peers, of: &[&Shape], ins: &[&[u
     let (sent, starts, sizes, lands) = (sent?, starts?, sizes?, lands?);
     let own = group.iter().position(|device| *device == peers.own()).unwrap_or_default();
     let each = offsets[0].dims[0] as usize / group.len();
+    let mut result = mine.to_vec();
+    for from in 0..group.len() {
+        let data = [&sent[from][..], &starts[from][..], &sizes[from][..], &lands[from][..]];
+        land_rows(of, data, own * each..(own + 1) * each, &mut result);
+    }
+    Ok(result)
+}
+
+pub(crate) fn land_rows(
+    of: &[&Shape], [sent, starts, sizes, lands]: [&[u8]; 4], updates: std::ops::Range<usize>, result: &mut [u8],
+) {
+    let (operand, output, offsets) = (of[0], of[1], &of[2..]);
+    let row = operand.dims[1..].iter().product::<u64>() as usize * operand.element.bytes();
+    let rows = |shape: &Shape| i128::from(shape.dims[0]);
     let integer = |shape: &Shape, bytes: &[u8], nth: usize| {
         let size = shape.element.bytes();
         Number::read(shape.element, &bytes[nth * size..][..size]).integer(shape.element)
     };
-    let mut result = mine.to_vec();
-    for from in 0..group.len() {
-        for update in own * each..(own + 1) * each {
-            let start = integer(offsets[0], &starts[from], update);
-            let size = integer(offsets[1], &sizes[from], update);
-            let land = integer(offsets[2], &lands[from], update);
-            if start < 0 || size <= 0 || land < 0 || start + size > rows(operand) || land + size > rows(output) {
-                continue;
-            }
-            let (start, size, land) = (start as usize * row, size as usize * row, land as usize * row);
-            result[land..land + size].copy_from_slice(&sent[from][start..start + size]);
+    for update in updates {
+        let start = integer(offsets[0], starts, update);
+        let size = integer(offsets[1], sizes, update);
+        let land = integer(offsets[2], lands, update);
+        if start < 0 || size <= 0 || land < 0 || start + size > rows(operand) || land + size > rows(output) {
+            continue;
         }
+        let (start, size, land) = (start as usize * row, size as usize * row, land as usize * row);
+        result[land..land + size].copy_from_slice(&sent[start..start + size]);
     }
-    Ok(result)
 }
 
 /// Computes an operation that has no bodies of its own but, perhaps, one to combine elements by.

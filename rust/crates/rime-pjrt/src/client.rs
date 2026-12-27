@@ -305,6 +305,10 @@ impl Client {
         &*self.backend
     }
 
+    pub(crate) fn update_process(&self, process: i32, incarnation: Option<u64>) {
+        if let Some(cluster) = &self.cluster { cluster.update(process, incarnation); }
+    }
+
     pub(crate) fn standalone(mut backend: Box<dyn Backend>, partition: Option<i32>) -> Self {
         let target = backend.target_mut();
         target.topology.standalone(target.devices.len(), partition);

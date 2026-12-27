@@ -39,7 +39,9 @@ impl Window {
             let memory = &active.windows[&self.physical];
             // SAFETY: the allocation is retained by this communicator.
             // No other thread can register the same backing on it.
-            let raw = unsafe { transport.nccl.register(active.handle, memory.device_ptr(), memory.mapped()) }?;
+            let raw = unsafe {
+                transport.nccl.register(active.handle, memory.device_ptr(), memory.mapped(), transport.stop.as_deref())
+            }?;
             self.handle = std::ptr::NonNull::new(raw);
             Ok(())
         })
@@ -56,7 +58,7 @@ impl Drop for Window {
                 unsafe { sys::cuCtxSetCurrent(transport.context.cu_ctx()) }.result()?;
                 // SAFETY: all submissions have retired, and the mapping
                 // stays live until after this local deregistration.
-                unsafe { transport.nccl.deregister(active.handle, window.as_ptr()) }?;
+                unsafe { transport.nccl.deregister(active.handle, window.as_ptr(), transport.stop.as_deref()) }?;
             }
             active.windows.remove(&self.physical);
             Ok(())
@@ -86,6 +88,7 @@ struct Transport {
     handle: Mutex<Option<Active>>,
     /// The first call that failed, with NCCL's code for it. After one a communicator can only be aborted.
     failed: OnceLock<Failure>,
+    stop: Option<Arc<AtomicBool>>,
     context: Arc<Context>,
     end: End,
 }
@@ -169,6 +172,7 @@ impl Communicator {
         id: &CommunicatorId,
         ranks: &[usize],
         rank: usize,
+        stop: Option<Arc<AtomicBool>>,
     ) -> Result<Self, RuntimeError> {
         let own = position(ranks, rank)?;
         let nccl = Nccl::get()?;
@@ -177,7 +181,7 @@ impl Communicator {
         let handle = nccl::apart(|| {
             context.bind_to_thread()?;
             // SAFETY: the context was made current above.
-            unsafe { nccl.join(id, ranks.len(), own) }
+            unsafe { nccl.join(id, ranks.len(), own, stop.as_deref()) }
         })??;
         let group = Group {
             name,
@@ -190,6 +194,7 @@ impl Communicator {
             context,
             network,
             End::Destroy(retirement),
+            stop,
         );
         destroys().joined += 1;
         Ok(joined)
@@ -224,6 +229,7 @@ impl Communicator {
             context,
             network,
             End::Owner(owner),
+            None,
         ))
     }
 
@@ -234,11 +240,13 @@ impl Communicator {
         context: &Arc<Context>,
         network: &Arc<Network>,
         end: End,
+        stop: Option<Arc<AtomicBool>>,
     ) -> Self {
         let transport = Transport {
             nccl,
             handle: Mutex::new(Some(Active { handle, windows: Default::default() })),
             failed: OnceLock::new(),
+            stop,
             context: context.clone(),
             end,
         };
@@ -285,9 +293,10 @@ impl Communicator {
     /// more use after that, as after an error. A borrowed one is only marked so, for its owner to abort.
     pub fn abort(&self) {
         let Some(transport) = &self.0.transport else { return };
-        let mut handle = transport.handle.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(stop) = &transport.stop { stop.store(true, Ordering::Release); }
         // Where it has met an error already, that stays.
         let _ = transport.failed.set(Failure::Nccl("ncclCommAbort", nccl::REMOTE_ERROR));
+        let mut handle = transport.handle.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(transport.end, End::Destroy(_)) {
             transport.retire(handle.take());
         }
@@ -322,7 +331,9 @@ impl Communicator {
             gets: (from.get(self.0.own).copied()).filter(|&giver| giver < from.len()),
         };
         // SAFETY: the handle is live until `self` is dropped, and no other thread uses it now.
-        transport.with(|active| unsafe { transport.nccl.collective(active.handle, kind, peers, parts, stream) })
+        transport.with(|active| unsafe {
+            transport.nccl.collective(active.handle, kind, peers, parts, stream, transport.stop.as_deref())
+        })
     }
 
     fn transport(&self) -> Result<&Transport, RuntimeError> {

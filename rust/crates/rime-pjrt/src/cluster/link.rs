@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::thread::Builder;
 
 use super::Store;
@@ -28,6 +28,7 @@ pub(crate) struct Answer {
     pub(crate) ticket: u64,
     pub(crate) values: Vec<Vec<u8>>,
     pub(crate) error: Option<String>,
+    pub(crate) lost: Option<i32>,
 }
 
 fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -59,11 +60,16 @@ fn write(mut socket: &TcpStream, bytes: &[u8]) -> Result<(), Error> {
 struct Hub {
     rooms: HashMap<Id, (Vec<i32>, Meetings)>,
     left: HashSet<i32>,
+    clients: HashMap<i32, mpsc::Sender<Answer>>,
 }
 
 impl Hub {
     fn disconnect(&mut self, process: i32) {
-        self.left.insert(process);
+        if !self.left.insert(process) { return; }
+        self.clients.remove(&process);
+        for peer in self.clients.values() {
+            let _ = peer.send(Answer { ticket: 0, values: vec![], error: None, lost: Some(process) });
+        }
         self.rooms.retain(|_, (owners, state)| {
             if !owners.contains(&process) { return true; }
             state.fail(closed());
@@ -84,9 +90,13 @@ impl Hub {
                     Ok(all) => (all.into_iter().map(Arc::unwrap_or_clone).collect(), None),
                     Err(why) => (vec![], Some(why.message)),
                 };
-                let _ = send.send(Answer { ticket, values, error });
+                let _ = send.send(Answer { ticket, values, error, lost: None });
             };
             let mut hub = lock(hub);
+            if let Message::Lost(id) = q.message {
+                hub.disconnect(id);
+                continue;
+            }
             if q.owners.iter().any(|id| hub.left.contains(id)) {
                 if matches!(q.message, Message::Gather { .. }) { reply(Err(closed())); }
                 continue;
@@ -101,7 +111,7 @@ impl Hub {
     }
 
     fn accept(listener: TcpListener, count: i32, cookie: [u8; 32]) -> Result<(), Error> {
-        let hub = Arc::new(Mutex::new(Self { rooms: HashMap::new(), left: HashSet::new() }));
+        let hub = Arc::new(Mutex::new(Self { rooms: HashMap::new(), left: HashSet::new(), clients: HashMap::new() }));
         let mut joined = HashSet::new();
         for _ in 0..count {
             let (mut stream, _) = listener.accept().map_err(io)?;
@@ -115,6 +125,7 @@ impl Hub {
             }
             stream.set_nodelay(true).map_err(io)?;
             let (send, answers) = mpsc::channel::<Answer>();
+            lock(&hub).clients.insert(process, send.clone());
             let (reader, peer) = (hub.clone(), stream.try_clone().map_err(io)?);
             Builder::new().name("rime-meet".into()).spawn(move || {
                 if Self::serve(&reader, process, &peer, send).is_err() {
@@ -160,6 +171,11 @@ impl Drop for Permit {
 type Response = (Gathered, Option<Permit>);
 pub(super) type Submission = Result<(Vec<Arc<Vec<u8>>>, Option<Permit>), Error>;
 
+struct Subscription {
+    processes: Vec<i32>,
+    stop: Box<dyn Fn() + Send + Sync>,
+}
+
 #[derive(Default)]
 struct Calls {
     next: u64,
@@ -167,9 +183,23 @@ struct Calls {
     queue: Arc<(Mutex<u64>, Condvar)>,
     waiting: HashMap<u64, (bool, mpsc::Sender<Response>)>,
     error: Option<Error>,
+    lost: HashSet<i32>,
+    watching: Vec<Weak<Subscription>>,
 }
 
 impl Calls {
+    fn lost(&mut self, process: Option<i32>) -> Vec<Arc<Subscription>> {
+        if let Some(id) = process { self.lost.insert(id); }
+        let mut stop = Vec::new();
+        self.watching.retain(|weak| {
+            let Some(program) = weak.upgrade() else { return false };
+            if process.is_some_and(|id| !program.processes.contains(&id)) { return true; }
+            stop.push(program);
+            false
+        });
+        stop
+    }
+
     fn stop(&mut self, why: Error) {
         for (_, (_, send)) in self.waiting.drain() { let _ = send.send((Err(why.clone()), None)); }
         self.error = Some(why);
@@ -177,7 +207,12 @@ impl Calls {
 
     fn deliver(state: &Mutex<Self>, stream: &TcpStream) -> Result<(), Error> {
         loop {
-            let Answer { ticket, values, error } = Answer::decode(&receive(stream)?)?;
+            let Answer { ticket, values, error, lost } = Answer::decode(&receive(stream)?)?;
+            if let Some(id) = lost {
+                let affected = lock(state).lost(Some(id));
+                for program in affected { (program.stop)(); }
+                continue;
+            }
             let mut calls = lock(state);
             let (ordered, send) = calls.waiting.remove(&ticket).ok_or_else(|| Error::invalid("unsolicited PJRT answer"))?;
             let permit = (ordered && error.is_none()).then(|| {
@@ -198,9 +233,31 @@ impl Calls {
 pub(super) struct Link {
     stream: Mutex<TcpStream>,
     calls: Arc<Mutex<Calls>>,
+    process: i32,
 }
 
 impl Link {
+    pub(super) fn lost(&self, id: i32) {
+        let affected = lock(&self.calls).lost(Some(id));
+        for program in affected { (program.stop)(); }
+        let _ = self.post(Question {
+            session: (String::new(), 0), owners: vec![self.process], rank: 0, ticket: 0, message: Message::Lost(id),
+        });
+    }
+
+    pub(super) fn watch(&self, processes: Vec<i32>, stop: impl Fn() + Send + Sync + 'static) -> Arc<dyn Send + Sync> {
+        let program = Arc::new(Subscription { processes, stop: Box::new(stop) });
+        let mut calls = lock(&self.calls);
+        calls.watching.retain(|weak| weak.strong_count() != 0);
+        if calls.error.is_some() || program.processes.iter().any(|id| calls.lost.contains(id)) {
+            drop(calls);
+            (program.stop)();
+        } else {
+            calls.watching.push(Arc::downgrade(&program));
+        }
+        program
+    }
+
     pub(super) fn open(process: i32, count: i32, addresses: &[IpAddr], store: &dyn Store) -> Result<Self, Error> {
         const ENDPOINT: &str = "rime/meetings";
         let (port, cookie) = if process == 0 {
@@ -237,9 +294,11 @@ impl Link {
             if let Err(why) = Calls::deliver(&state, &reader) {
                 lock(&state).stop(why);
                 let _ = reader.shutdown(Shutdown::Both);
+                let affected = lock(&state).lost(None);
+                for program in affected { (program.stop)(); }
             }
         }).map_err(io)?;
-        Ok(Self { stream: Mutex::new(stream), calls })
+        Ok(Self { stream: Mutex::new(stream), calls, process })
     }
 
     fn post(&self, q: Question) -> Result<(), Error> {

@@ -197,6 +197,8 @@ pub enum Action {
     /// the one it writes. Beside it, the shape of each tensor it reads as the program has it: a tensor may be in the
     /// memory of another, of which it has the bytes and not the type or the dimensions.
     Exchange(Exchange, Vec<Shape>),
+    /// Land gathered sources locally, using each sender's descriptors.
+    Land { sources: u32, shapes: Vec<Shape> },
     /// A direct distribution into disjoint receiver intervals, including
     /// a one-word maximum that reduces the gathered words locally.
     Peer(Exchange, Vec<Shape>),
@@ -462,13 +464,9 @@ impl Placer<'_> {
     /// which the caller gives where it gives that one.
     fn view(&mut self, value: Value, of: Value, from: u64) -> usize {
         let of = self.tensor(of);
-        let shape = self.program.values[value].clone();
-        self.within(&shape, of, from)
-    }
-
-    fn within(&mut self, shape: &Shape, of: usize, from: u64) -> usize {
         let (of, from) = self.tensors[of].within.map_or((of, from), |(within, at)| (within, at + from));
-        let tensor = self.add(shape, None, Memory::Elsewhere, self.tensors[of].space);
+        let shape = self.program.values[value].clone();
+        let tensor = self.add(&shape, None, Memory::Elsewhere, self.tensors[of].space);
         self.tensors[tensor].within = Some((of, from));
         tensor
     }
@@ -748,8 +746,8 @@ impl Placer<'_> {
     /// device writes as a single-rank ragged exchange. No update size
     /// or offset is read by the host, including inside dynamic loops.
     fn remote_rows(
-        &mut self, steps: &mut Vec<Step>, what: Exchange, shapes: &[Shape], from: &[usize], result: usize,
-    ) -> Result<(), Error> {
+        &mut self, steps: &mut Vec<Step>, what: Exchange, shapes: &[Shape], from: &mut Vec<usize>,
+    ) -> Result<Action, Error> {
         let count = what.groups[0].len() as u64;
         let mut rows = shapes[0].clone();
         rows.dims[0] = rows.dims[0].checked_mul(count).ok_or_else(|| Error::exhausted("ragged row count"))?;
@@ -767,25 +765,11 @@ impl Placer<'_> {
             action: Action::Exchange(scatter, shapes[2..5].to_vec()), reads: inputs[1..].to_vec(),
             writes: offsets.clone(), definitions: vec![],
         });
-        let local = Exchange {
-            kind: Kind::RaggedAllToAll,
-            groups: (0..self.program.partitions).map(|rank| vec![rank]).collect(),
-        };
-        let mut one = shapes.to_vec();
-        for shape in &mut one[2..] { shape.dims[0] /= count; }
-        for source in 0..count {
-            let rows = self.within(&one[0], sources, source * one[0].bytes() as u64);
-            let mut reads = vec![rows, if source == 0 { from[1] } else { result }];
-            for (index, &slot) in one[2..5].iter().zip(&offsets) {
-                reads.push(self.within(index, slot, source * index.bytes() as u64));
-            }
-            // Receive sizes are implied by the sender's descriptors.
-            reads.push(from[5]);
-            steps.push(Step {
-                action: Action::Exchange(local.clone(), one.clone()), reads, writes: vec![result], definitions: vec![],
-            });
-        }
-        Ok(())
+        // The gather and descriptor transpose have matching sender
+        // order, so one block per update can land every sender's rows.
+        *from = vec![sources, from[1]];
+        from.extend(offsets);
+        Ok(Action::Land { sources: count as u32, shapes: shapes[..5].to_vec() })
     }
 
     fn work(&mut self, work: Work, steps: &mut Vec<Step>, assembly: &mut stacks::Assembly) -> Result<(), Error> {
@@ -825,12 +809,7 @@ impl Placer<'_> {
                 if self.target.direct(&self.target.devices, &what, &shapes) {
                     Action::Peer(what, shapes)
                 } else if what.kind == Kind::RaggedAllToAll && !self.target.connected(&self.target.devices, &what) {
-                    self.remote_rows(steps, what, &shapes, &from, to[0])?;
-                    assembly.finish(&writes, &to, steps.len() - 1);
-                    if self.program.origins.contains_key(&writes[0]) {
-                        steps.last_mut().expect("rows were placed").definitions.push((0, writes[0]));
-                    }
-                    return Ok(());
+                    self.remote_rows(steps, what, &shapes, &mut from)?
                 } else {
                     if what.kind != Kind::RaggedAllToAll {
                         self.registered(steps, &mut from);

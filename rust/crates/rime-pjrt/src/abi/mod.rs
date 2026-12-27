@@ -936,6 +936,16 @@ functions! {
         (*args).process_index = handle.client.backend().target().topology.process;
     }
 
+    fn client_processes(args: PJRT_Client_UpdateGlobalProcessInfo_Args) {
+        let handle: &ClientHandle = behind((*args).client)?;
+        let infos = elements((*args).process_infos, (*args).num_process_infos)?;
+        for info in infos {
+            whole(info)?;
+            let connected = info.state == PJRT_ProcessState_kConnected;
+            handle.client.update_process(info.task_id, connected.then_some(info.incarnation_id));
+        }
+    }
+
     fn client_topology(args: PJRT_Client_TopologyDescription_Args) {
         // The client describes its own devices.
         (*args).topology = (*args).client.cast();
@@ -2081,7 +2091,7 @@ pub const fn api<P: Plugin>() -> Api {
         Client_DmaMap: Some(unsupported),
         Client_DmaUnmap: Some(unsupported),
         Client_CreateUninitializedBuffer: Some(unsupported),
-        Client_UpdateGlobalProcessInfo: Some(unsupported),
+        Client_UpdateGlobalProcessInfo: Some(client_processes),
         TopologyDescription_Deserialize: Some(unsupported),
         Client_CreateAliasBuffer: Some(unsupported),
         Client_FulfillAliasBuffer: Some(unsupported),

@@ -79,6 +79,7 @@ fn show(compiled: &Compiled, steps: &[Step], depth: usize, launches: &mut BTreeM
             Action::Zero => println!("{indent}zero: [{writes}]"),
             Action::Barrier => println!("{indent}barrier: [{reads}]"),
             Action::Exchange(exchange, _) => println!("{indent}exchange {:?}: [{reads}] -> [{writes}]", exchange.kind),
+            Action::Land { sources, .. } => println!("{indent}land rows from {sources} sources [{reads}] -> [{writes}]"),
             Action::Peer(exchange, _) => println!("{indent}peer {:?}: [{reads}] -> [{writes}]", exchange.kind),
             Action::Transfer { channel, to_host } => {
                 let way = if *to_host { "to" } else { "from" };

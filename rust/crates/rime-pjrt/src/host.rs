@@ -238,7 +238,8 @@ impl HostProgram {
                     let sizes = step.writes.iter().map(|id| tensors[*id].shape.bytes());
                     eval::transfer(transfers.as_deref(), channel, to_host, &ins, sizes)?
                 }
-                Action::Launch(_) | Action::Exchange(..) | Action::Peer(..) | Action::Loop { .. } | Action::Barrier => {
+                Action::Launch(_) | Action::Exchange(..) | Action::Peer(..) | Action::Land { .. }
+                | Action::Loop { .. } | Action::Barrier => {
                     return Err(Error::internal("the host was given a program for a device"));
                 }
             };

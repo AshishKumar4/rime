@@ -22,7 +22,8 @@
     .param .u64 row_bytes,
     .param .u64 operand_rows,
     .param .u64 received_rows,
-    .param .u32 sender
+    .param .u32 sender,
+    .param .u64 source_stride
 )
 {
     .reg .pred %p, %signed, %w1, %w2, %w4, %w8;
@@ -155,6 +156,13 @@ INDEXED:
 
     // From the operand's rows to the receiver's.
     div.u32 %peer, %i, %per;
+    // When landing staged rows the peer identifies a source in the
+    // gathered operand. The local receiver is the only table entry.
+    ld.param.u64 %rows, [source_stride];
+    setp.ne.u64 %p, %rows, 0;
+    @%p cvt.u64.u32 %t, %peer;
+    @%p mad.lo.u64 %off, %t, %rows, %off;
+    @%p mov.u32 %peer, 0;
     cvt.u64.u32 %k, %thread;
     cvt.u64.u32 %step, %threads;
 ADDRESS:

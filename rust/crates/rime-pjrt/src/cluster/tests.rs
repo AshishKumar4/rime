@@ -30,25 +30,26 @@ fn distributed_owners_match_turns_and_release_failed_ranks() {
                 let mut target = Target { devices: vec![0], ..Target::default() };
                 let nodes = Processes { process, count: 3, partition: None };
                 let cluster = Cluster::connect(&mut target, nodes, connect).unwrap();
-                Team::new(&[1, 0], &target.topology, Some(&cluster), "program").unwrap()
+                let team = Team::new(&[1, 0], &target.topology, Some(&cluster), "program").unwrap();
+                (team, cluster)
             }));
             workers.map(|worker| worker.join().unwrap())
         })
     };
-    let [zero, one, outside] = teams;
+    let [(zero, root), (one, peer), outside] = teams;
     drop(outside);
     // The first process fails a local check before rank admission. The
     // second must not consume a contribution from a later execution.
     drop(zero.begin(7));
     assert!(one.begin(7).admit(false).is_err());
     let gate = Barrier::new(2);
-    let run = |team: Team| {
+    let run = |team: &Team| {
         let rank = team.ranks()[0];
         assert!(team.begin(10 + rank as i32).admit(false).is_err());
         let mut call = team.begin(12);
         let idle = if rank == 0 { vec![1, 3] } else { vec![3, 2] };
         assert_eq!(call.instance(&idle).unwrap(), 3);
-        let transfers = call.transfers(&team).unwrap();
+        let transfers = call.transfers(team).unwrap();
         gate.wait();
         if rank == 0 { transfers.fail(); } else { assert!(transfers.ready(0, &[0, 1], 1).is_err()); }
         drop(transfers);
@@ -73,8 +74,18 @@ fn distributed_owners_match_turns_and_release_failed_ranks() {
         order.into_inner().unwrap()
     };
     thread::scope(|scope| {
-        let first = scope.spawn(|| run(zero));
-        let second = run(one);
+        let first = scope.spawn(|| run(&zero));
+        let second = run(&one);
         assert_eq!(first.join().unwrap(), second);
     });
+    // Re-announcing a live process keeps its clique. A new incarnation
+    // of that process cannot satisfy the previous clique's waits.
+    let (send, stopped) = std::sync::mpsc::channel();
+    let _subscription = zero.on_loss(move || send.send(()).unwrap()).unwrap();
+    root.update(1, Some(5));
+    root.update(1, Some(5));
+    assert!(stopped.try_recv().is_err());
+    root.update(1, Some(6));
+    stopped.recv().unwrap();
+    drop(peer);
 }

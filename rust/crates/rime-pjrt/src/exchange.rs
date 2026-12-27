@@ -123,6 +123,7 @@ struct Meeting {
 pub(crate) enum Message {
     Gather { group: Vec<u32>, result: Option<usize>, mine: Vec<u8> },
     Cancel,
+    Lost(i32),
     Leave { failed: bool },
 }
 
@@ -208,7 +209,7 @@ impl Meetings {
     /// Never wait for a rank here, including an earlier caller.
     pub(crate) fn accept(&mut self, rank: u32, message: Message, reply: Reply) {
         match message {
-            Message::Cancel => self.fail(left_alone()),
+            Message::Cancel | Message::Lost(_) => self.fail(left_alone()),
             Message::Leave { failed } => {
                 self.remaining -= 1;
                 self.active -= 1;

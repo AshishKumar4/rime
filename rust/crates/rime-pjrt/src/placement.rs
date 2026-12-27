@@ -199,6 +199,17 @@ impl Recording<'_> {
         }
     }
 
+    fn land(&mut self, frame: &mut Frame, step: &Step, joined: bool) {
+        let [rows, output, start, size, land, ..] = step.reads[..] else { unreachable!() };
+        let result = step.writes[0];
+        self.copy(frame, output, result);
+        if self.bytes(result) > 0 && self.bytes(rows) > 0 {
+            let mut accesses = vec![read(rows), read(start), read(size), read(land), update(result)];
+            if joined { accesses.push(write(self.network())); }
+            self.push(frame, accesses);
+        }
+    }
+
     fn exchange(&mut self, frame: &mut Frame, step: &Step, what: &Exchange) {
         let group = what.group(self.rank);
         let joined = group.len() > 1;
@@ -218,15 +229,7 @@ impl Recording<'_> {
             return;
         }
         if what.kind == Kind::RaggedAllToAll {
-            let [rows, output, start, size, land, _] = step.reads[..] else { unreachable!() };
-            let result = step.writes[0];
-            self.copy(frame, output, result);
-            if self.bytes(result) > 0 && self.bytes(rows) > 0 {
-                let mut accesses = vec![read(rows), read(start), read(size), read(land), update(result)];
-                if joined { accesses.push(write(self.network())); }
-                self.push(frame, accesses);
-            }
-            return;
+            return self.land(frame, step, joined);
         }
         let from = what.givers(group);
         let own = group.iter().position(|i| *i == self.rank).expect("a rank belongs to a group");
@@ -295,6 +298,7 @@ impl Recording<'_> {
         for step in steps {
             match &step.action {
                 Action::Launch(kernel) => self.launch(frame, step, kernel)?,
+                Action::Land { .. } => self.land(frame, step, false),
                 Action::Exchange(what, _) | Action::Peer(what, _) => self.exchange(frame, step, what),
                 Action::Copy => {
                     for (&a, &b) in step.reads.iter().zip(&step.writes) { self.copy(frame, a, b); }

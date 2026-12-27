@@ -34,7 +34,7 @@ use crate::sharding::{Axis, Dim, Sharding, Split};
 const DOMAIN: &str = "rime.pjrt.executable";
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 14;
+const FORMAT: u32 = 15;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -396,6 +396,7 @@ variants!(Action {
     6 => Transfer { channel, to_host },
     7 => Barrier,
     8 => Peer(exchange, shapes),
+    9 => Land { sources, shapes },
 });
 variants!(Until { 0 => Count(count), 1 => Zero(flag), 2 => Choice });
 
@@ -470,11 +471,12 @@ use crate::cluster::{Answer, Node as Process, Question};
 use crate::exchange::Message;
 fields!(Process { process, partition, count, model, device, memory, links, build, host, namespace, addresses });
 fields!(Question { session, owners, ticket, rank, message });
-fields!(Answer { ticket, values, error });
+fields!(Answer { ticket, values, error, lost });
 variants!(Message {
     0 => Gather { group, result, mine },
     1 => Leave { failed },
     2 => Cancel,
+    3 => Lost(process),
 });
 
 macro_rules! packets {

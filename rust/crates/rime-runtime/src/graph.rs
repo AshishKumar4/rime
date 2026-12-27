@@ -1969,17 +1969,17 @@ impl PeerKernels {
         [own, ranks]: [u32; 2],
     ) -> (Work, Vec<usize>) {
         let mut slots = vec![operand];
-        let (kinds, per_peer, row_bytes, rows, grid) = match route {
-            Route::Indexed { offsets, kinds, updates, per_peer, row_bytes, rows } => {
+        let (kinds, per_peer, row_bytes, rows, grid, source_stride) = match route {
+            Route::Indexed { offsets, kinds, updates, per_peer, row_bytes, rows, source_stride } => {
                 slots.extend(offsets);
-                (kinds, per_peer, row_bytes, rows, [updates, 1, 1])
+                (kinds, per_peer, row_bytes, rows, [updates, 1, 1], source_stride)
             }
-            Route::Maximum { .. } => (0, 0, 4, [1, u64::from(ranks)], [1, ranks, 1]),
+            Route::Maximum { .. } => (0, 0, 4, [1, u64::from(ranks)], [1, ranks, 1], 0),
             Route::Uniform { kind, bytes } => {
                 let blocks = bytes.div_ceil(16 * u64::from(RAGGED_THREADS));
                 let blocks = blocks.min(i32::MAX as u64) as u32;
                 let source = if kind == rime_graph::Kind::AllGather { 1 } else { u64::from(ranks) };
-                (0, 0, bytes, [source, u64::from(ranks)], [blocks, ranks, 1])
+                (0, 0, bytes, [source, u64::from(ranks)], [blocks, ranks, 1], 0)
             }
         };
         let mut params: Vec<_> = slots.iter().map(|&slot| Param::U64(layout.addresses[slot])).collect();
@@ -1987,6 +1987,7 @@ impl PeerKernels {
         params.extend([
             Param::U64(table), Param::U64(skip), Param::U32(kinds), Param::U32(per_peer),
             Param::U64(row_bytes), Param::U64(rows[0]), Param::U64(rows[1]), Param::U32(own),
+            Param::U64(source_stride),
         ]);
         let work = Work {
             function: self.send.clone(), grid, block: [RAGGED_THREADS, 1, 1], cluster: [1; 3], smem_bytes: 0, params,

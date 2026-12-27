@@ -6,6 +6,7 @@
 
 use std::any::Any;
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::Builder;
@@ -178,11 +179,14 @@ impl Device {
 
     /// The event that is over once all that was put on `work`, which is this device's, has ended, and nothing holds the
     /// memory it used on its behalf. It fails where one of `after` does, which are events of this device from before.
-    fn end_of(&self, work: &mut Stream, after: &[Event], cancel: Option<Cancellation>) -> Result<Event, Error> {
+    fn end_of(&self, work: &mut Stream, after: &[Event], part: Option<&Part>) -> Result<Event, Error> {
+        let cancel = part.and_then(|part| part.cancel.clone());
+        let watch = part.and_then(|part| part.watch.clone());
         let marker = Arc::new(Recorded(work.mark().map_err(failed)?));
         let (after, stream) = (after.to_vec(), Arc::clone(&self.work));
         self.ends.track(Event::from_producer(marker.clone()), move || {
             let ended = marker.0.wait().and_then(|()| lock(&stream).release_finished()).map_err(failed);
+            drop(watch);
             // All of them are over by now.
             after.iter().try_for_each(Event::wait).and(ended)?;
             if cancel.as_ref().is_some_and(Cancellation::stopped) {
@@ -555,6 +559,8 @@ struct CudaProgram {
 /// What one device does of a program, as one CUDA graph whose arguments and results are named each time it runs.
 struct Part {
     device: Arc<Device>,
+    /// Keep failure notification live through the last asynchronous marker.
+    watch: Option<Arc<dyn Send + Sync>>,
     hosted: bool,
     /// `None` where there is nothing to do.
     graph: Option<Mutex<Graph>>,
@@ -599,7 +605,9 @@ enum Given {
 
 impl Part {
     /// Makes the part of the device that `peer` is, once those of all others are as far.
-    fn load(compiled: &Compiled, device: Arc<Device>, peer: &Peer<'_>) -> Result<Self, Error> {
+    fn load(
+        compiled: &Compiled, device: Arc<Device>, peer: &Peer<'_>, remote: Option<&ProcessLoss>,
+    ) -> Result<Self, Error> {
         // Not the stream programs run on, which nothing is to wait for as long as this takes.
         let mut stream = device.gpu.stream().map_err(failed)?;
         let placements = compiled.schedule.for_rank(peer.own())
@@ -646,7 +654,7 @@ impl Part {
         });
         let code_bytes = kernels.values().map(|launch| launch.code.ptx.len()).sum();
         let loaded = load_kernels(&device.gpu, kernels)?;
-        let joined = join(compiled, &device.gpu, peer)?;
+        let joined = join(compiled, &device.gpu, peer, remote)?;
         let writer = Writer {
             kernel: &|launch| &loaded[&launch.code.abi],
             own: peer.own(),
@@ -669,7 +677,7 @@ impl Part {
         // Its constants and workspace are then there for the other stream.
         stream.synchronize().map_err(failed)?;
         let cancel = graph.as_ref().and_then(|graph| lock(graph).cancellation());
-        Ok(Self { device, hosted: transfers, graph, cancel, joined: joined.into_values().collect(), given, code_bytes })
+        Ok(Self { device, hosted: transfers, graph, cancel, joined: joined.into_values().collect(), given, code_bytes, watch: None })
     }
 }
 
@@ -684,7 +692,9 @@ fn for_each<'s>(steps: &'s [Operation], visit: &mut impl FnMut(&'s Operation)) {
 }
 
 /// The communicators of the groups in which `peer`'s device, `gpu`, exchanges tensors with others.
-fn join(compiled: &Compiled, gpu: &Gpu, peer: &Peer<'_>) -> Result<HashMap<Vec<u32>, Communicator>, Error> {
+fn join(
+    compiled: &Compiled, gpu: &Gpu, peer: &Peer<'_>, remote: Option<&ProcessLoss>,
+) -> Result<HashMap<Vec<u32>, Communicator>, Error> {
     // A group needs a transport only when at least one of its operations
     // is captured by NCCL. All ranks visit such groups in the same order.
     let mut groups = BTreeMap::<&Vec<u32>, bool>::new();
@@ -720,7 +730,20 @@ fn join(compiled: &Compiled, gpu: &Gpu, peer: &Peer<'_>) -> Result<HashMap<Vec<u
         for (nth, (group, ranks)) in nccl.into_iter().enumerate() {
             if group.contains(&peer.own()) {
                 let id = CommunicatorId::from_bytes(&ids[group[0] as usize].as_chunks().0[nth]);
-                joined.insert(group.clone(), gpu.join(&id, &ranks(), own).map_err(failed)?);
+                let comm = match remote {
+                    None => gpu.join(&id, &ranks(), own).map_err(failed)?,
+                    Some(loss) => {
+                        let comm = gpu.join_cancellable(&id, &ranks(), own, loss.stopped.clone()).map_err(failed)?;
+                        let mut live = lock(&loss.communicators);
+                        if loss.stopped.load(Ordering::Acquire) {
+                            comm.abort();
+                            return Err(rime_pjrt::exchange::left_alone());
+                        }
+                        live.push(comm.clone());
+                        comm
+                    }
+                };
+                joined.insert(group.clone(), comm);
             }
         }
     }
@@ -825,7 +848,10 @@ impl Writer<'_> {
                     }
                 }
                 Action::Exchange(what, shapes) if what.kind == Kind::RaggedAllToAll => {
-                    self.ragged(step, what, operation, shapes, values)?;
+                    self.ragged(step, (self.joined.get(what.group(self.own)), 1), operation, shapes, values)?;
+                }
+                Action::Land { sources, shapes } => {
+                    self.ragged(step, (None, *sources), operation, shapes, values)?;
                 }
                 Action::Exchange(what, shapes) => {
                     let pairs = shapes.iter().zip(operation.reads.iter().zip(&operation.writes));
@@ -913,13 +939,13 @@ impl Writer<'_> {
     fn ragged(
         &self,
         step: &mut Step,
-        what: &Exchange,
+        (among, sources): (Option<&Communicator>, u32),
         operation: &Operation,
         shapes: &[Shape],
         values: &[Option<Value>],
     ) -> Result<(), RuntimeError> {
         // The sizes each device receives are its senders' to say, which the kernel reads where they write.
-        let (&[operand, output, starts, sizes, lands, _received], &[result]) = (&operation.reads[..], &operation.writes[..])
+        let (&[operand, output, starts, sizes, lands, ..], &[result]) = (&operation.reads[..], &operation.writes[..])
         else {
             return Err(RuntimeError::Collective(format!("a ragged all-to-all of {operation:?}")));
         };
@@ -938,8 +964,8 @@ impl Writer<'_> {
         let offsets = [offsets(starts)?, offsets(sizes)?, offsets(lands)?];
         let index = |shape: &Shape| Index { bytes: shape.element.bytes() as u8, signed: shape.element.is_signed() };
         let indices = [index(&shapes[2]), index(&shapes[3]), index(&shapes[4])];
-        let among = self.joined.get(what.group(self.own));
-        step.ragged_all_to_all(among, Ragged { operand: rows, output, offsets, indices, result, row_bytes })
+        let ragged = Ragged { operand: rows, output, offsets, indices, result, row_bytes };
+        if sources == 1 { step.ragged_all_to_all(among, ragged) } else { step.land_rows(sources, ragged) }
     }
 
     /// Adds an exchange of tensors, each given by its number and value beside the one that it becomes, and by what both are
@@ -1085,9 +1111,9 @@ impl Part {
                 stream.replay_with(&mut graph, arguments, host).map_err(error)?;
                 stream
             };
-            return self.device.end_of(&mut stream, &run.after, self.cancel.clone());
+            return self.device.end_of(&mut stream, &run.after, Some(self));
         }
-        self.device.end_of(&mut lock(&self.device.work), &run.after, self.cancel.clone())
+        self.device.end_of(&mut lock(&self.device.work), &run.after, Some(self))
     }
 }
 
@@ -1184,10 +1210,39 @@ impl Launcher {
     }
 }
 
+/// A remote process can disappear during communicator initialization,
+/// graph construction or a running collective. Signal the initializer
+/// before taking any of the live communicators' locks.
+#[derive(Default)]
+struct ProcessLoss {
+    stopped: Arc<AtomicBool>,
+    communicators: Mutex<Vec<Communicator>>,
+    markers: Mutex<Vec<Cancellation>>,
+}
+
+impl ProcessLoss {
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        Cancellation::stop_all(lock(&self.markers).iter());
+        for comm in lock(&self.communicators).iter() { comm.abort(); }
+    }
+}
+
 impl CudaProgram {
     fn load(compiled: &Compiled, devices: Vec<Arc<Device>>, order: Arc<Order>, team: &Team, instance: u64) -> Result<Self, Error> {
+        let loss = team.distributed().then(|| Arc::new(ProcessLoss::default()));
+        let watch = loss.as_ref().and_then(|loss| {
+            let loss = loss.clone();
+            team.on_loss(move || loss.stop())
+        });
         let parts = team.build(instance, devices, |peer, device| {
-            let mut part = Part::load(compiled, device, &peer)?;
+            let mut part = Part::load(compiled, device, &peer, loss.as_deref())?;
+            if let Some(loss) = &loss {
+                let mut markers = lock(&loss.markers);
+                if loss.stopped.load(Ordering::Acquire) { return Err(rime_pjrt::exchange::left_alone()); }
+                markers.extend(part.cancel.clone());
+                part.watch.clone_from(&watch);
+            }
             if part.hosted && team.distributed() && let Some(graph) = &mut part.graph {
                 let all: Vec<_> = (0..compiled.program.partitions).collect();
                 let exchange = |mine: &[u8]| {
@@ -1365,7 +1420,7 @@ mod tests {
                 let graph = gpu.compile_among(&mut stream, step, exchange).map_err(failed)?;
                 stream.synchronize().map_err(failed)?;
                 let part = Part {
-                    device, hosted: preview || fail,
+                    device, hosted: preview || fail, watch: None,
                     cancel: graph.cancellation(), graph: Some(Mutex::new(graph)), joined: vec![world],
                     given: Vec::new(), code_bytes: 0,
                 };
@@ -2080,7 +2135,13 @@ mod tests {
             check(&program, &given);
             let serialized = program.serialize().unwrap();
             across_processes(|client| {
-                let program = client.deserialize(&serialized, None).unwrap();
+                // The cache can be warm on only one process. Replanning
+                // the peer route and compiling fresh must name one load.
+                let program = if client.backend().target().topology.process == 0 {
+                    client.deserialize(&serialized, None).unwrap()
+                } else {
+                    client.compile(module("", "").as_bytes(), &options).unwrap()
+                };
                 let given = arguments(&client, program.local_devices());
                 check(&program, &given.iter().collect::<Vec<_>>());
             });
