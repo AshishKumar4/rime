@@ -97,7 +97,7 @@ fn store(program: &Program, node: &Node, into: Value, known: &Lines) -> Option<(
         (&node.op, node.operands.as_slice(), node.results.as_slice()) else { return None };
     let dims = &program.values[into].dims;
     let slice = &program.values[*data].dims;
-    if *old != into || dims[1..] != slice[1..] || slice[0] == 0 { return None; }
+    if *old != into || dims[1..] != slice[1..] || slice.contains(&0) { return None; }
     let index = *known.get(start)?;
     let rows = i128::from(slice[0]);
     let end = i128::from(dims[0]) - rows;
@@ -261,8 +261,9 @@ impl Assembly {
         let mut remove = HashSet::new();
         for (start, tensor, last) in self.complete {
             let touches = |s: &Step| s.reads.contains(&tensor) || s.writes.contains(&tensor);
-            let Some(seed) = steps[..start].iter().rposition(touches) else { continue };
-            if !matches!(steps[seed].action, Action::Zero) || steps[seed].writes != [tensor] { continue; }
+            let seed = steps[..start].iter().rposition(touches).filter(|&i| {
+                matches!(steps[i].action, Action::Zero) && steps[i].writes == [tensor]
+            });
             let mut suffix = 0;
             let in_place = steps[start + 1..=last].iter().filter(|s| touches(s)).all(|s| {
                 suffix += 1;
@@ -271,8 +272,12 @@ impl Assembly {
             });
             if !in_place { continue; }
             let Step { action: Action::Loop { stacks, .. }, reads, .. } = &mut steps[start] else { unreachable!() };
-            let (_, after) = stacks.iter_mut().find(|(id, _)| *id == tensor).expect("a scan stack");
-            *after = Some(suffix);
+            // A second scan may take its predecessor's memory without
+            // an intervening fill. It still begins an independent value.
+            let stack = stacks.iter_mut().find(|s| s.tensor == tensor).expect("a scan stack");
+            stack.complete = true;
+            let Some(seed) = seed else { continue };
+            stack.suffix = Some(suffix);
             reads.retain(|&v| v != tensor);
             remove.insert(seed);
         }

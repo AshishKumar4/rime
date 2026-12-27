@@ -773,7 +773,7 @@ impl Writer<'_> {
                 }
                 Action::Loop { until, own, steps, stacks } => {
                     let flag = if let Until::Zero(flag) = until { values[*flag] } else { None };
-                    let stacks: Vec<_> = stacks.iter().filter_map(|&(id, n)| Some((values[id]?, n?))).collect();
+                    let stacks: Vec<_> = stacks.iter().filter_map(|s| Some((values[s.tensor]?, s.suffix?))).collect();
                     let turn = |step: &mut Step| {
                         for tensor in own.iter().filter(|tensor| self.bytes(**tensor) > 0) {
                             values[*tensor] = Some(step.workspace(BufferDType::U8, &[self.bytes(*tensor)])?);
