@@ -1373,13 +1373,71 @@ ptxas: &Path, version: Version) -> Report {
                 check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
             }
             if sm == TargetSm::Sm90a {
-                let label = "attn_fwd_d256_128x64_st2_packed_sm90a";
+                // Certify Hopper `128x64 st=2` and `128x32 st=3` `D=256` ping-pong forward across surface variants (0 B spill).
+                let base_128 = AttentionSurface { layout: AttentionLayout::Bshd, heads: 8, ..AttentionSurface::default() };
+                for (tag, bkv, st, softcap, surface) in [
+                    ("128x64_st2_plain", 64u32, 2u32, false, base_128),
+                    ("128x32_st3_plain", 32, 3, false, base_128),
+                    ("128x64_st2_packed", 64, 2, false, AttentionSurface {
+                        spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
+                        gate: Some(Gate { act: GateAct::Sigmoid, per_head: false, scale: 1.0f32.to_bits(), keeps_ungated: true }),
+                        query_prologue: Some(QueryPrologue {
+                            norm_eps: Some(1e-6f32.to_bits()),
+                            rope: Some(Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: false }),
+                            rope_first: false,
+                            keeps: true,
+                        }),
+                        ..base_128
+                    }),
+                    ("128x32_st3_packed", 32, 3, false, AttentionSurface {
+                        spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
+                        gate: Some(Gate { act: GateAct::Sigmoid, per_head: false, scale: 1.0f32.to_bits(), keeps_ungated: true }),
+                        query_prologue: Some(QueryPrologue {
+                            norm_eps: Some(1e-6f32.to_bits()),
+                            rope: Some(Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: false }),
+                            rope_first: false,
+                            keeps: true,
+                        }),
+                        ..base_128
+                    }),
+                    ("128x64_st2_acc", 64, 2, false, AttentionSurface { accurate: true, ..base_128 }),
+                    ("128x64_st2_cap", 64, 2, true, base_128),
+                    ("128x64_st2_drop", 64, 2, false, AttentionSurface { dropout: Some(Dropout::of_rate(0.1, true, false)), ..base_128 }),
+                ] {
+                    let label = format!("attn_fwd_d256_{tag}_sm90a");
+                    let spec = AttentionCodegenSpec {
+                        symbol: format!("rime_{label}"),
+                        target_sm: sm,
+                        direction: AttentionDirection::Forward,
+                        dtype: MmaDType::Bf16,
+                        block_q: 128,
+                        block_kv: bkv,
+                        head_dim: 256,
+                        value_dim: 256,
+                        stages: st,
+                        cluster_ctas: 1,
+                        allow_nonportable_cluster: false,
+                        uses_cta_group_2: false,
+                        uses_pdl: true,
+                        mask: AttentionMask::Causal,
+                        softcap,
+                        gqa_ratio: 4,
+                        swizzle: SwizzleMode::B128,
+                        surface,
+                        kv_splits: 1,
+                        packed_heads: 1,
+                    };
+                    let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+                    check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+                }
+                // Hopper `gqa_splits = 4` causal D=256 backward with partial RoPE + spans+ids.
+                let label = "attn_bwd_d256_gqa_split4_rope_spans_sm90a";
                 let spec = AttentionCodegenSpec {
                     symbol: format!("rime_{label}"),
                     target_sm: sm,
-                    direction: AttentionDirection::Forward,
+                    direction: AttentionDirection::BackwardDkvDq,
                     dtype: MmaDType::Bf16,
-                    block_q: 128,
+                    block_q: 64,
                     block_kv: 64,
                     head_dim: 256,
                     value_dim: 256,
@@ -1396,13 +1454,51 @@ ptxas: &Path, version: Version) -> Report {
                         layout: AttentionLayout::Bshd,
                         heads: 8,
                         spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
-                        gate: Some(Gate { act: GateAct::Sigmoid, per_head: false, scale: 1.0f32.to_bits(), keeps_ungated: true }),
-                        query_prologue: Some(QueryPrologue {
-                            norm_eps: Some(1e-6f32.to_bits()),
-                            rope: Some(Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: false }),
-                            rope_first: false,
-                            keeps: true,
+                        rope_pullback: Some(RopePullback {
+                            rope: Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: false },
+                            query: true,
+                            key: true,
                         }),
+                        gqa_splits: 4,
+                        ..AttentionSurface::default()
+                    },
+                    kv_splits: 1,
+                    packed_heads: 1,
+                };
+                let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+                check_clean_cubin(label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            }
+            // Blackwell `128x64` `split_bf16_128` ping-pong (including `gqa_splits = 4`) + `dq_asym` at `D=256`.
+            if sm == TargetSm::Sm100a {
+                let label = "attn_bwd_d256_split128_gqa_split4_sm100a";
+                let spec = AttentionCodegenSpec {
+                    symbol: format!("rime_{label}"),
+                    target_sm: sm,
+                    direction: AttentionDirection::BackwardDkvDq,
+                    dtype: MmaDType::Bf16,
+                    block_q: 128,
+                    block_kv: 64,
+                    head_dim: 256,
+                    value_dim: 256,
+                    stages: 1,
+                    cluster_ctas: 1,
+                    allow_nonportable_cluster: false,
+                    uses_cta_group_2: false,
+                    uses_pdl: true,
+                    mask: AttentionMask::Causal,
+                    softcap: false,
+                    gqa_ratio: 4,
+                    swizzle: SwizzleMode::B128,
+                    surface: AttentionSurface {
+                        layout: AttentionLayout::Bshd,
+                        heads: 8,
+                        separate_dq: true,
+                        rope_pullback: Some(RopePullback {
+                            rope: Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: false },
+                            query: false,
+                            key: true,
+                        }),
+                        gqa_splits: 4,
                         ..AttentionSurface::default()
                     },
                     kv_splits: 1,

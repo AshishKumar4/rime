@@ -213,6 +213,12 @@ impl Pipelines {
         self.tmem = (self.tmem.0.max(allocated), self.tmem.1.max(live));
     }
 
+    /// Whether allocated tensor memory still exceeds what any launch so far held live at once.
+    pub(crate) fn idle_tmem(&self) -> bool {
+        let (allocated, live) = self.tmem;
+        allocated > live.next_power_of_two().max(32)
+    }
+
     pub(crate) fn note_stage(&mut self, bytes: u32) {
         self.stage_bytes = self.stage_bytes.max(bytes);
     }
@@ -418,9 +424,9 @@ impl Pipelines {
                 at + bytes,
             ));
         }
-        let (allocated, live) = self.tmem;
         // `tcgen05.alloc` takes a power of two from 32 up.
-        if allocated > live.next_power_of_two().max(32) {
+        if self.idle_tmem() {
+            let (allocated, live) = self.tmem;
             return Some(format!(
                 "{allocated} tensor-memory columns are allocated, and never more than {live} hold values \
                  at once"

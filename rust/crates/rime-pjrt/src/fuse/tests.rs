@@ -1678,6 +1678,15 @@ fn a_plan_says_where_each_tensor_was_made_and_which_a_scan_stacks() {
     }
     let bytes = crate::serial::write(&compiled, (&[], &[]), &[0], Some(&B200)).expect("its bytes");
     assert_eq!(crate::plan::plan(&bytes).expect("a plan"), crate::plan::json(&plan));
+    // IFRT's delimited metadata includes a computation name (field 7).
+    // The payload starts exactly after it, even when its length needs
+    // more than one byte and the embedded name contains zeroes.
+    let mut wrapped = vec![0x85, 1, 8, 1, 58, 0x80, 1];
+    wrapped.extend([0; 128]);
+    wrapped.extend_from_slice(&bytes);
+    assert_eq!(crate::plan::plan(&wrapped).unwrap(), crate::plan::json(&plan));
+    wrapped[0] -= 1;
+    assert!(crate::plan::plan(&wrapped).is_err());
 }
 
 /// Updates in place of tensors that neither of them reads are one kernel: a program that writes a row of two pools it
@@ -1952,21 +1961,34 @@ fn a_split_projection_keeps_the_device_busy_through_its_merge() {
 /// meeting that bound. Rounding a split's depth may leave one shorter piece.
 #[test]
 fn streaming_columns_keep_a_full_window_in_flight() {
-    use rime_facts::{bounds::SkuBounds, catalog::pinned_facts_for, quote::sku_of};
-    for (major, minor) in [(9, 0), (10, 0), (10, 3)] {
+    use rime_facts::{bounds::SkuBounds, catalog::pinned_facts_for};
+    for (major, minor, sku, k, n, batches) in [
+        (9, 0, "h100", 4096, 24576, None),
+        (9, 0, "h200", 4096, 24576, None),
+        (9, 0, "h100", 4097, 24578, None),
+        (9, 0, "h100", 1024, 65536, Some(1)),
+        (9, 0, "h100", 4096, 24578, Some(2)),
+        (10, 0, "b200", 4096, 24576, None),
+        (10, 3, "b300", 4096, 24576, None),
+    ] {
         let mut device = DeviceTarget { sm_major: major, sm_minor: minor, ..B200 };
         let sm = device.to_target_sm().unwrap();
-        let part = pinned_facts_for(sku_of(sm).unwrap()).unwrap();
+        let part = pinned_facts_for(sku).unwrap();
         let caps = SkuBounds::from_facts(part).unwrap();
         device.sm_count = caps.sms;
         device.l2_bytes = part.l2_bytes.unwrap() as u64;
-        let target = Target { device: Some(device), devices: vec![0], ..Target::default() };
-        let (k, n) = (4096, 24576);
+        let target = Target { device: Some(device), model: sku.into(), devices: vec![0], ..Target::default() };
         let mut maker = Maker::new(22);
-        let x = maker.param(Element::Bf16, &[1, k]);
-        let w = maker.param(Element::Bf16, &[k, n]);
-        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
-        let y = maker.op(0, Op::Dot(dot), &[x, w], (Element::Bf16, &[1, n]));
+        let steps = batches.unwrap_or(1) * n;
+        let y = if let Some(b) = batches {
+            let w = maker.param(Element::Bf16, &[b, k, n]);
+            maker.reduce(0, w, &[1], Binary::Add, 0)
+        } else {
+            let w = maker.param(Element::Bf16, &[k, n]);
+            let x = maker.param(Element::Bf16, &[1, k]);
+            let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
+            maker.op(0, Op::Dot(dot), &[x, w], (Element::Bf16, &[1, n]))
+        };
         let plan = compile(maker.returns(&[y]), &Options::default(), &target).unwrap();
         let [product, merge] = &plan.steps[..] else { panic!("a split product") };
         let grid = |step: &Step| {
@@ -1976,16 +1998,21 @@ fn streaming_columns_keep_a_full_window_in_flight() {
             let bound = abi.eval_launch(launch.code.target, &launch.args, &launch.rets, &[], None).unwrap();
             u64::from(bound.grid()[0]) * u64::from(abi.required_block[0])
         };
-        let parallel = Parallelism::of(&loops::facts(&device).unwrap()).unwrap();
-        let active = grid(product);
-        let required = parallel.stream_threads(k * n * 2).unwrap();
+        let parallel = loops::LoopTarget::new(&device, Some(sku)).unwrap().parallelism();
+        let selected = parallel.stream_grid(Buffer { ty: Ty::Bf16, count: k * steps }, n).unwrap();
+        let partials = plan.tensors[product.writes[0]].shape.count() as u64;
+        let active = partials / selected.lanes;
+        assert_eq!(grid(product), active.next_multiple_of(BLOCK));
+        let required = selected.threads;
         let rate = caps.dram.unwrap().capacity.rate;
-        let covers = |threads: u64| u128::from(threads) * 16 * 4 * rate.cycles
+        let covers = |threads: u64, bytes: u64| u128::from(threads) * u128::from(bytes) * rate.cycles
             >= u128::from(part.dram_latency.unwrap()) * rate.units;
-        assert!(covers(active));
-        assert!(!covers(required - BLOCK * u64::from(caps.sms)));
-        assert!((required..required + n / 8).contains(&active), "{sm:?} {active} vs {required}");
-        assert_eq!(grid(merge), n);
+        let flight = selected.lanes * 2 * selected.requests;
+        assert!(covers(active, flight));
+        assert!(required <= parallel.resident && !covers(required - BLOCK * u64::from(caps.sms), flight));
+        assert!(!covers(parallel.resident, flight / 2));
+        assert!((required..required + steps / selected.lanes).contains(&active), "{sm:?} {active} vs {required}");
+        assert_eq!(grid(merge), steps.next_multiple_of(BLOCK));
     }
 }
 
@@ -2863,13 +2890,20 @@ fn a_donated_stack_can_carry_layers_through_a_loop() {
 /// where no tensor may, which no view could read. All compute what the loop does.
 #[test]
 fn a_scan_whose_products_take_layers_of_an_argument_is_written_out() {
-    for stack in ["argument", "named otherwise", "computed", "of small layers"] {
+    for stack in ["argument", "named otherwise", "computed", "of small layers", "interleaved"] {
         // A layer of 4x4 integers is 64 bytes.
-        let n = if stack == "of small layers" { 4 } else { 16 };
+        let n = match stack {
+            "of small layers" => 4,
+            // A row starts on a tensor boundary but the next row
+            // belongs to a different layer.
+            "interleaved" => rime_graph::ALIGN / 4,
+            _ => 16,
+        };
         let mut maker = Maker::new(9);
         let x = maker.param(Element::S32, &[4, n]);
         let layers = match stack {
             "argument" | "of small layers" => maker.param(Element::S32, &[3, n, n]),
+            "interleaved" => maker.param(Element::S32, &[n, 3, n]),
             "named otherwise" => {
                 let layers = maker.param(Element::S32, &[1, 3, n, n]);
                 maker.op(0, Op::Reshape, &[layers], (Element::S32, &[3, n, n]))
@@ -2888,7 +2922,11 @@ fn a_scan_whose_products_take_layers_of_an_argument_is_written_out() {
         maker.program.bodies[condition].results = vec![pred];
         let [counter, rows] = maker.program.bodies[turn].args[..] else { unreachable!("it has two") };
         let start = maker.splat(turn, Element::S32, &[], 0);
-        let layer = maker.op(turn, Op::DynamicSlice, &[layers, counter, start, start], (Element::S32, &[1, n, n]));
+        let layer = if stack == "interleaved" {
+            maker.op(turn, Op::DynamicSlice, &[layers, start, counter, start], (Element::S32, &[n, 1, n]))
+        } else {
+            maker.op(turn, Op::DynamicSlice, &[layers, counter, start, start], (Element::S32, &[1, n, n]))
+        };
         let layer = maker.op(turn, Op::Reshape, &[layer], (Element::S32, &[n, n]));
         let layer = if stack == "named otherwise" {
             let layer = maker.op(turn, Op::Broadcast { dims: vec![1, 2] }, &[layer], (Element::S32, &[1, n, n]));
@@ -2907,7 +2945,7 @@ fn a_scan_whose_products_take_layers_of_an_argument_is_written_out() {
         let (compiled, found, want) = both(&program, &mut maker.random);
         assert_eq!(found, want, "{stack}");
         let loops = count(&compiled.steps, &|step| matches!(step.action, Action::Loop { .. }));
-        assert_eq!(loops, usize::from(stack == "computed" || stack == "of small layers"), "{stack}");
+        assert_eq!(loops, usize::from(matches!(stack, "computed" | "of small layers" | "interleaved")), "{stack}");
     }
 }
 
@@ -3317,20 +3355,14 @@ fn a_pinned_argument_is_staged_before_the_barrier() {
     assert_eq!(exchanged.reads, exchanged.writes);
 }
 
-/// Weighted training `rime.row_norm_fwd` -> `rime.gemm` + `rime.row_norm_bwd` must stay sound
-/// through PJRT recognition and execution: unspliceable multi-composite splits are declined at
-/// admission (never partially rewriting `row_norm_bwd` or erasing `y`), and executed outputs match
-/// the composite fallback definitions.
-#[test]
-fn weighted_row_norm_train_stays_sound_through_pjrt_recognition() {
+fn weighted_projection(rows: u64, cols: u64, out_cols: u64, training: bool) -> Program {
     use crate::program::{Composite, Dot, Setting};
 
     let mut maker = Maker::new(19634);
-    let (rows, cols, out_cols) = (64u64, 128u64, 128u64);
     let x = maker.param(Element::Bf16, &[rows, cols]);
-    let sc = maker.param(Element::Bf16, &[cols]);
+    let scale = if training { Element::Bf16 } else { Element::F32 };
+    let sc = maker.param(scale, &[cols]);
     let w = maker.param(Element::Bf16, &[cols, out_cols]);
-    let dy = maker.param(Element::Bf16, &[rows, cols]);
     let (wide, row) = ((Element::F32, &[rows, cols][..]), (Element::F32, &[rows][..]));
 
     let float_in = |maker: &mut Maker, body: usize, val: f64, dims: &[u64]| -> Value {
@@ -3352,7 +3384,12 @@ fn weighted_row_norm_train_stays_sound_through_pjrt_recognition() {
     let finv = maker.op(fwd_body, Op::Unary(Unary::Rsqrt), &[fmsq], row);
     let finv_b = maker.op(fwd_body, Op::Broadcast { dims: vec![0] }, &[finv], wide);
     let fnorm = maker.op(fwd_body, Op::Binary(Binary::Multiply), &[fx32, finv_b], wide);
-    let fsc32 = maker.op(fwd_body, Op::Convert, &[fsc], (Element::F32, &[cols]));
+    let (fnorm, fsc32) = if training {
+        (fnorm, maker.op(fwd_body, Op::Convert, &[fsc], (Element::F32, &[cols])))
+    } else {
+        let rounded = maker.op(fwd_body, Op::Convert, &[fnorm], (Element::Bf16, &[rows, cols]));
+        (maker.op(fwd_body, Op::Convert, &[rounded], wide), fsc)
+    };
     let fsc_b = maker.op(fwd_body, Op::Broadcast { dims: vec![1] }, &[fsc32], wide);
     let fy32 = maker.op(fwd_body, Op::Binary(Binary::Multiply), &[fnorm, fsc_b], wide);
     let fy = maker.op(fwd_body, Op::Convert, &[fy32], (Element::Bf16, &[rows, cols]));
@@ -3369,6 +3406,7 @@ fn weighted_row_norm_train_stays_sound_through_pjrt_recognition() {
     let msq = maker.value(Element::F32, &[rows]);
     let fwd_attrs = vec![
         ("kind".into(), Setting::Text("rmsnorm".into())),
+        ("after_cast".into(), Setting::Bool(!training)),
         ("eps".into(), Setting::Float(1e-6)),
     ];
     maker.node(
@@ -3379,6 +3417,9 @@ fn weighted_row_norm_train_stays_sound_through_pjrt_recognition() {
     );
 
     // Fallback body for `rime.gemm(y, w, b_layout="kn") -> out`.
+    let view = maker.op(0, Op::Reshape, &[y], (Element::Bf16, &[2, rows / 2, cols]));
+    let named = maker.op(0, Op::Convert, &[view], (Element::Bf16, &[2, rows / 2, cols]));
+    let y = maker.op(0, Op::Reshape, &[named], (Element::Bf16, &[rows, cols]));
     let gemm_body = maker.body(&[y, w]);
     let [ga, gb] = maker.program.bodies[gemm_body].args[..] else { unreachable!() };
     let dot_op = Op::Dot(Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() });
@@ -3402,7 +3443,11 @@ fn weighted_row_norm_train_stays_sound_through_pjrt_recognition() {
         vec![gemm_out],
     );
 
+    if !training {
+        return maker.returns(&[gemm_out, msq]);
+    }
     // Fallback body for `rime.row_norm_bwd(x, dy, msq, sc) -> (dx, dw[1, cols])`.
+    let dy = maker.param(Element::Bf16, &[rows, cols]);
     let bwd_body = maker.body(&[x, dy, msq, sc]);
     let [bx, bdy, bmsq, bsc] = maker.program.bodies[bwd_body].args[..] else { unreachable!() };
     let bx32 = maker.op(bwd_body, Op::Convert, &[bx], wide);
@@ -3448,8 +3493,45 @@ fn weighted_row_norm_train_stays_sound_through_pjrt_recognition() {
         vec![dx, dw],
     );
 
-    let program = maker.returns(&[gemm_out, dx, dw]);
-    let (compiled, found, want) = both(&program, &mut maker.random);
+    maker.returns(&[gemm_out, dx, dw])
+}
+
+/// A projection reads the activation, statistic and scale directly. The
+/// normalized matrix (including any checkpoint views) needs no allocation.
+#[test]
+fn a_split_norm_binds_the_saved_statistic_without_a_matrix() {
+    let (rows, cols) = (512, 1024);
+    let program = weighted_projection(rows, cols, 1536, false);
+    let device = DeviceTarget { sm_minor: 3, sm_count: 148, ..B200 };
+    let target = Target { device: Some(device), devices: vec![0], ..Target::default() };
+    let compiled = compile(program, &Options::default(), &target).unwrap();
+    compiled.program.clone().checked().unwrap();
+    let norm = compiled.steps.iter().find(|step| matches!(&step.action, Action::Launch(k) if k.name == "rime.row_norm_fwd")).unwrap();
+    let product = compiled.steps.iter().find(|step| matches!(&step.action, Action::Launch(k) if k.name == "rime.gemm")).unwrap();
+    assert!(norm.writes.iter().all(|&t| compiled.tensors[t].shape.bytes() <= rows as usize * 4));
+    for t in compiled.inputs.iter().chain(&compiled.outputs[1..]) {
+        assert!(product.reads.contains(t));
+    }
+    assert!(!compiled.tensors.iter().any(|t| t.in_workspace && t.shape.dims == [rows, cols]));
+
+    // Execute both portable definitions, including the saved msq and
+    // the rounding before multiplication by a nonuniform fp32 scale.
+    let original = weighted_projection(64, 128, 128, false);
+    let mut projected = crate::flat::flat(&original).unwrap();
+    crate::fusion::recognize(&mut projected, &device, false).unwrap();
+    let ops = &projected.body_of(projected.main).nodes;
+    assert!(ops.iter().any(|node| node.operands.len() == 4 && matches!(&node.op, Op::Composite(c) if c.name == "rime.gemm")));
+    let host = |program| compile(program, &Options::default(), &Target::default()).unwrap();
+    let (before, after) = (host(original), host(projected.checked().unwrap()));
+    let mut random = Maker::new(19634).random;
+    let inputs = vec![before.inputs.iter().map(|&i| random.tensor(&before.tensors[i].shape)).collect()];
+    assert_eq!(run(&after, &inputs), run(&before, &inputs));
+}
+
+#[test]
+fn weighted_row_norm_train_stays_sound_through_pjrt_recognition() {
+    let program = weighted_projection(64, 128, 128, true);
+    let (compiled, found, want) = both(&program, &mut Maker::new(19634).random);
     compiled.program.clone().checked().expect("recognized PJRT training program must stay well-typed and closed");
     let read_bf16 = |bytes: &[u8]| -> Vec<f64> {
         bytes.as_chunks::<2>().0.iter().map(|two| Number::read(Element::Bf16, two).float()).collect()
@@ -3465,4 +3547,62 @@ fn weighted_row_norm_train_stays_sound_through_pjrt_recognition() {
             assert!((g - e).abs() <= tol, "output {out_idx}[{i}]: got {g} want {e}");
         }
     }
+}
+
+/// A dead F32 accumulator may alias the sum. A BF16 product is
+/// rounded before adding a residual, even when the sum cancels.
+#[test]
+fn fused_inplace_accumulate_aliases_dead_accumulator_in_compiled_pjrt_placement() {
+    for escape_acc in [false, true] {
+        let mut maker = Maker::new(91);
+        let shape = (Element::Bf16, &[128, 128][..]);
+        let acc_shape = (Element::F32, &[128, 128][..]);
+        let a = maker.param(shape.0, shape.1);
+        let b1 = maker.param(shape.0, shape.1);
+        let b2 = maker.param(shape.0, shape.1);
+        let dot_op = Op::Dot(Dot { contract: vec![(1, 1)], ..Dot::default() });
+        let acc = maker.op(0, dot_op.clone(), &[a, b1], acc_shape);
+        let prod = maker.op(0, dot_op, &[a, b2], acc_shape);
+        let sum = maker.op(0, Op::Binary(Binary::Add), &[acc, prod], acc_shape);
+        let program = if escape_acc {
+            maker.returns(&[sum, acc])
+        } else {
+            maker.returns(&[sum])
+        };
+        let (compiled, found, expected) = both_on(&program, &mut maker.random, B200);
+        assert_eq!(found, expected);
+        let aliases = compiled.steps.iter().filter(|step| matches!(
+            &step.action, Action::Launch(kernel)
+                if kernel.name == "rime.gemm" && kernel.updates == [(0, 2)] && step.writes[0] == step.reads[2]
+        ));
+        assert_eq!(aliases.count(), usize::from(!escape_acc));
+    }
+
+    // The sum of products is 1 + 1/256, halfway between adjacent
+    // BF16 values. Rounding to even before subtracting one gives zero.
+    let row = |first, second| {
+        let mut bytes = vec![0; 2 * 128];
+        Number::Float(first).write(Element::Bf16, &mut bytes[..2]);
+        Number::Float(second).write(Element::Bf16, &mut bytes[2..4]);
+        bytes.repeat(128)
+    };
+    let mut maker = Maker::new(92);
+    let shape = (Element::Bf16, &[128, 128][..]);
+    let a = maker.param(shape.0, shape.1);
+    let b = maker.param(shape.0, shape.1);
+    let res = maker.param(shape.0, shape.1);
+    let dot_op = Op::Dot(Dot { contract: vec![(1, 1)], ..Dot::default() });
+    let prod = maker.op(0, dot_op, &[a, b], shape);
+    let sum = maker.op(0, Op::Binary(Binary::Add), &[prod, res], shape);
+    let program = maker.returns(&[sum]);
+    let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let compiled = compile(program, &Options::default(), &target).unwrap();
+    let mut minus_one = [0; 2];
+    Number::Float(-1.0).write(Element::Bf16, &mut minus_one);
+    let inputs = vec![vec![row(1.0, 1.0 / 256.0), row(1.0, 1.0), minus_one.repeat(128 * 128)]];
+    let out = run(&compiled, &inputs);
+    assert!(out[0][0].as_chunks::<2>().0.iter().all(|v| Number::read(Element::Bf16, v).float() == 0.0));
+    assert!(compiled.steps.iter().all(|step| !matches!(
+        &step.action, Action::Launch(kernel) if kernel.name == "rime.gemm" && !kernel.updates.is_empty()
+    )));
 }

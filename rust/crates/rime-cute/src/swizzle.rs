@@ -384,6 +384,18 @@ pub const fn encode_tcgen05_smem_desc(
     ) | (1u64 << 46)
 }
 
+/// Blackwell K96 uses bit 52 to interpret the leading field as
+/// the address of its second buffer, in the same sixteen-byte units.
+pub const fn encode_tcgen05_smem_desc_abs(
+    start_addr_bytes: u32,
+    second_buf_bytes: u32,
+    stride_dim_bytes: u32,
+    swizzle: SwizzleMode,
+) -> u64 {
+    encode_tcgen05_smem_desc(start_addr_bytes, second_buf_bytes, stride_dim_bytes, 0, swizzle)
+        | (1u64 << 52)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

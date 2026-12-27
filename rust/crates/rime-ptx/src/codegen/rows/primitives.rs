@@ -536,6 +536,62 @@ pub fn emit_gate_act_f32(
     }
 }
 
+/// Cancellation-safe in-place `lu = log1p(u)` (or `log2(1 + u)` when `base2` is true) for
+/// `u in [0, 1]` given precomputed `lu = 1 + u`, using Goldberg's identity: `u` (times `log2(e)` if
+/// `base2`) where `(1 + u) - 1 == 0`, else `log(1 + u) * (u / ((1 + u) - 1))`.
+///
+/// `u`, `lu`, and `tmp_du` must be distinct registers.
+pub(crate) fn emit_log1p_unit_f32(
+    body: &mut Vec<String>,
+    u: &str,
+    lu: &str,
+    tmp_du: &str,
+    pred: &str,
+    base2: bool,
+) {
+    let ln2_bits = std::f32::consts::LN_2.to_bits();
+    let log2e_bits = std::f32::consts::LOG2_E.to_bits();
+
+    body.push(format!("sub.f32 {tmp_du}, {lu}, 0f3f800000;"));
+    body.push(format!("setp.eq.f32 {pred}, {tmp_du}, 0f00000000;"));
+    body.push(format!("lg2.approx.f32 {lu}, {lu};"));
+    body.push(format!("@!{pred} div.approx.f32 {tmp_du}, {u}, {tmp_du};"));
+    body.push(format!("@!{pred} mul.f32 {lu}, {lu}, {tmp_du};"));
+    if base2 {
+        body.push(format!("@{pred} mul.f32 {lu}, {u}, 0f{log2e_bits:08x};"));
+    } else {
+        body.push(format!("@!{pred} mul.f32 {lu}, {lu}, 0f{ln2_bits:08x};"));
+        body.push(format!("@{pred} mov.f32 {lu}, {u};"));
+    }
+}
+
+/// Shared cancellation-safe `dst = max(src, 0) + log1p(exp(-|src|))` (or base-2 when `base2`).
+///
+/// `dst` may alias `src`; `scratch = [tmp_u, tmp_lu, tmp_du]` must be distinct from `src` and each other.
+pub(crate) fn emit_softplus_f32(
+    body: &mut Vec<String>,
+    src: &str,
+    dst: &str,
+    scratch: [&str; 3],
+    pred: &str,
+    ex2: &str,
+    base2: bool,
+) {
+    let [tmp_u, tmp_lu, tmp_du] = scratch;
+    let neg_scale_bits = if base2 {
+        (-1.0f32).to_bits()
+    } else {
+        (-std::f32::consts::LOG2_E).to_bits()
+    };
+    body.push(format!("abs.f32 {tmp_u}, {src};"));
+    body.push(format!("mul.f32 {tmp_u}, {tmp_u}, 0f{neg_scale_bits:08x};"));
+    body.push(format!("{ex2} {tmp_u}, {tmp_u};"));
+    body.push(format!("add.f32 {tmp_lu}, {tmp_u}, 0f3f800000;"));
+    emit_log1p_unit_f32(body, tmp_u, tmp_lu, tmp_du, pred, base2);
+    body.push(format!("max.f32 {dst}, {src}, 0f00000000;"));
+    body.push(format!("add.f32 {dst}, {dst}, {tmp_lu};"));
+}
+
 /// Reduction operator + neutral identity for warp/block f32 reductions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReduceOp {
@@ -749,20 +805,32 @@ pub fn emit_nvfp4_scale_from_peak(
     p_i0: &str,
     p_i1: &str,
     p_inv: &str,
+    accurate: bool,
 ) {
-    body.push(format!("div.rn.f32 {f_enc}, 0f3f800000, {tscale_f32};"));
-    body.push(format!("mov.b32 {r_tmp}, {f_enc};"));
-    body.push(format!("setp.gt.u32 {p_i0}, {r_tmp}, 0x7f800000;"));
-    body.push(format!("setp.gt.u32 {p_i1}, {peak_u32}, 0x7f800000;"));
-    body.push(format!("or.pred {p_inv}, {p_i0}, {p_i1};"));
-    body.push(format!("setp.eq.u32 {p_i0}, {peak_u32}, 0;"));
-    body.push(format!("setp.eq.u32 {p_i1}, {r_tmp}, 0x7f800000;"));
-    body.push(format!("and.pred {p_i0}, {p_i0}, {p_i1};"));
-    body.push(format!("or.pred {p_inv}, {p_inv}, {p_i0};"));
-    body.push(format!("min.f32 {f_held}, {f_enc}, 0f7f7fffff;"));
-    body.push(format!("mul.rn.f32 {f_held6}, {f_held}, 0f3e2aaaab;")); // held * fp32(1/6)
-    body.push(format!("mov.b32 {f_tmp}, {peak_u32};"));
-    body.push(format!("mul.f32 {f_tmp}, {f_tmp}, {f_held6};"));
+    let unit_tscale = tscale_f32 == "0f3f800000";
+    if unit_tscale {
+        body.push(format!("setp.gt.u32 {p_inv}, {peak_u32}, 0x7f800000;"));
+        body.push(format!("mov.b32 {f_tmp}, {peak_u32};"));
+        body.push(format!("mul.f32 {f_tmp}, {f_tmp}, 0f3e2aaaab;")); // peak * fp32(1/6)
+    } else {
+        if accurate {
+            body.push(format!("div.rn.f32 {f_enc}, 0f3f800000, {tscale_f32};"));
+        } else {
+            body.push(format!("rcp.approx.ftz.f32 {f_enc}, {tscale_f32};"));
+        }
+        body.push(format!("mov.b32 {r_tmp}, {f_enc};"));
+        body.push(format!("setp.gt.u32 {p_i0}, {r_tmp}, 0x7f800000;"));
+        body.push(format!("setp.gt.u32 {p_i1}, {peak_u32}, 0x7f800000;"));
+        body.push(format!("or.pred {p_inv}, {p_i0}, {p_i1};"));
+        body.push(format!("setp.eq.u32 {p_i0}, {peak_u32}, 0;"));
+        body.push(format!("setp.eq.u32 {p_i1}, {r_tmp}, 0x7f800000;"));
+        body.push(format!("and.pred {p_i0}, {p_i0}, {p_i1};"));
+        body.push(format!("or.pred {p_inv}, {p_inv}, {p_i0};"));
+        body.push(format!("min.f32 {f_held}, {f_enc}, 0f7f7fffff;"));
+        body.push(format!("mul.rn.f32 {f_held6}, {f_held}, 0f3e2aaaab;")); // held * fp32(1/6)
+        body.push(format!("mov.b32 {f_tmp}, {peak_u32};"));
+        body.push(format!("mul.f32 {f_tmp}, {f_tmp}, {f_held6};"));
+    }
     body.push(format!("cvt.rn.satfinite.e4m3x2.f32 %h0, {f_tmp}, {f_tmp};"));
     body.push("mov.b16 %uh0, %h0;".into());
     body.push(format!("cvt.u32.u16 {stored_u32}, %uh0;"));
@@ -775,7 +843,18 @@ pub fn emit_nvfp4_scale_from_peak(
     body.push(format!("cvt.f32.f16 {f_dec}, %h0;"));
     body.push(format!("setp.gt.f32 {p_pos}, {f_dec}, 0f00000000;"));
     body.push(format!("selp.f32 {f_den}, {f_dec}, 0f3f800000, {p_pos};"));
-    body.push(format!("div.rn.f32 {inv_f32}, {f_held}, {f_den};"));
+    if unit_tscale {
+        if accurate {
+            body.push(format!("div.rn.f32 {inv_f32}, 0f3f800000, {f_den};"));
+        } else {
+            body.push(format!("rcp.approx.ftz.f32 {inv_f32}, {f_den};"));
+        }
+    } else if accurate {
+        body.push(format!("div.rn.f32 {inv_f32}, {f_held}, {f_den};"));
+    } else {
+        body.push(format!("rcp.approx.ftz.f32 {f_tmp}, {f_den};"));
+        body.push(format!("mul.f32 {inv_f32}, {f_held}, {f_tmp};"));
+    }
 }
 
 /// Emits one lane's accurate NVFP4 quotient (`quot_f32 = div.rn.f32(val, tscale)`) and peak entry

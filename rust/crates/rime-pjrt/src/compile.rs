@@ -16,7 +16,7 @@ use std::sync::Arc;
 use rime_canon::framing::to_hex;
 use rime_graph::{Access, AccessKind, Memory};
 pub use crate::placement::Schedule;
-use rime_ptx::codegen::loops::Parallelism;
+use rime_xla::loops::LoopTarget;
 use rime_xla::wire::DeviceTarget;
 
 use crate::Error;
@@ -32,7 +32,7 @@ use crate::kernel::{Kernel, Kernels, Plain};
 use crate::number::Element;
 use crate::options::Options;
 use crate::partition::{Local, Speeds, partition};
-use crate::program::{Node, Op, Origin, Param, Program, Shape, Space, Value};
+use crate::program::{Binary, Node, Op, Origin, Param, Program, Shape, Space, Value};
 use crate::sharding::Split;
 
 /// What programs are compiled for.
@@ -71,8 +71,11 @@ impl Target {
 
     /// All ranks of a group must be able to write each other's devices.
     /// Singleton groups only move their own data.
-    fn direct(&self, devices: &[i64], what: &Exchange) -> bool {
-        self.device.is_some() && matches!(what.kind, Kind::AllGather { .. } | Kind::AllToAll { .. })
+    fn direct(&self, devices: &[i64], what: &Exchange, shapes: &[Shape]) -> bool {
+        let words = matches!(shapes, [s] if s.count() == 1 && matches!(s.element, Element::S32 | Element::U32));
+        let supported = matches!(what.kind, Kind::AllGather { .. } | Kind::AllToAll { .. })
+            || words && what.kind == Kind::AllReduce(Binary::Maximum);
+        self.device.is_some() && supported
             && what.groups.iter().all(|group| group.iter().all(|&src| group.iter().all(|&dst| {
                 src == dst || devices.get(src as usize).zip(devices.get(dst as usize))
                     .is_some_and(|(&a, &b)| self.peers.contains(&(a, b)))
@@ -83,8 +86,8 @@ impl Target {
     /// tensors need registered storage. Replan when a used route changes.
     pub(crate) fn same_routes(&self, steps: &[Step], devices: &[i64]) -> bool {
         steps.iter().all(|step| match &step.action {
-            Action::Peer(what, _) => self.direct(devices, what),
-            Action::Exchange(what, _) => !self.direct(devices, what),
+            Action::Peer(what, shapes) => self.direct(devices, what, shapes),
+            Action::Exchange(what, shapes) => !self.direct(devices, what, shapes),
             Action::Loop { steps, .. } => self.same_routes(steps, devices),
             _ => true,
         })
@@ -185,8 +188,8 @@ pub enum Action {
     /// the one it writes. Beside it, the shape of each tensor it reads as the program has it: a tensor may be in the
     /// memory of another, of which it has the bytes and not the type or the dimensions.
     Exchange(Exchange, Vec<Shape>),
-    /// A gather or transpose directly from the current binding into a
-    /// disjoint slice of each peer's receiving workspace.
+    /// A direct distribution into disjoint receiver intervals, including
+    /// a one-word maximum that reduces the gathered words locally.
     Peer(Exchange, Vec<Shape>),
     /// Steps taken in order, again and again. It reads and writes what they do, but for tensors of its `own`, which hold
     /// nothing from one turn to the next.
@@ -349,11 +352,12 @@ pub(crate) fn finish(
         return Err(Error::unimplemented(format!("over several devices: {}", refused.join("; "))));
     }
     let mut views = Views::default();
-    if let Some(device) = &target.device {
+    let loops = target.device.as_ref().map(|device| LoopTarget::new(device, target.sku().as_deref()))
+        .transpose().map_err(|why| Error::unimplemented(why.to_string()))?;
+    if let Some(device) = &loops {
         let refused = BTreeSet::new();
         let hosted = &hosted;
-        let facts = rime_xla::loops::facts(device).map_err(|why| Error::unimplemented(why.to_string()))?;
-        let parallel = Parallelism::of(&facts).map_err(|why| Error::internal(format!("loop target: {why:?}")))?;
+        let parallel = device.parallelism();
         let viewable = &viewable;
         let updated = HashMap::new();
         let program = &mut local.program;
@@ -368,13 +372,13 @@ pub(crate) fn finish(
         }
         views = fuser.views;
     }
-    place(local, main, views, (hosted, stacks), target, fingerprint)
+    place(local, main, views, (hosted, stacks), (target, loops.as_ref()), fingerprint)
 }
 
 /// Gives every value that is used a tensor, and says what each step does with them.
 struct Placer<'p> {
     program: &'p Program,
-    device: Option<&'p DeviceTarget>,
+    device: Option<&'p LoopTarget>,
     target: &'p Target,
     views: Views,
     tensors: Vec<Tensor>,
@@ -747,8 +751,8 @@ impl Placer<'_> {
             Doing::Phases(phases) => Action::Launch(self.kernel(Plain::Phases(*phases))?),
             Doing::Sort(sort) => Action::Launch(self.kernel(Plain::Sort(*sort))?),
             Doing::Exchange(what) | Doing::Agreed { what, .. } => {
-                let shapes = reads.iter().map(|value| self.program.values[*value].clone()).collect();
-                if self.target.direct(&self.target.devices, &what) {
+                let shapes: Vec<_> = reads.iter().map(|value| self.program.values[*value].clone()).collect();
+                if self.target.direct(&self.target.devices, &what, &shapes) {
                     Action::Peer(what, shapes)
                 } else {
                     if what.kind != Kind::RaggedAllToAll {
@@ -1068,13 +1072,13 @@ fn place(
     mut main: Frame,
     views: Views,
     (hosted, stacks): (HashSet<Value>, stacks::Stacks),
-    target: &Target,
+    (target, device): (&Target, Option<&LoopTarget>),
     fingerprint: String,
 ) -> Result<Compiled, Error> {
     let Local { program, inputs: input_splits, outputs: output_splits, speeds, .. } = local;
     let mut placer = Placer {
         program: &program,
-        device: target.device.as_ref(),
+        device,
         target,
         views,
         tensors: Vec::new(),

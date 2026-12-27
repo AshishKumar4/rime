@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::ptr::null_mut;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use cuda_core::{Context, DeviceAllocation, DriverError, Event, IntoResult, RawDeviceBuffer, sys};
@@ -384,6 +384,8 @@ pub(crate) struct Executable {
     graph: sys::CUgraph,
     /// Null until the graph is complete.
     launchable: sys::CUgraphExec,
+    /// Participating ranks in this uninterrupted piece of a host replay.
+    participants: Option<Arc<[usize]>>,
     /// The kernels its nodes launch.
     functions: Vec<Arc<EntryPoint>>,
 }
@@ -405,6 +407,7 @@ impl Executable {
             context: context.clone(),
             graph,
             launchable: null_mut(),
+            participants: None,
             functions: Vec::new(),
         })
     }
@@ -468,6 +471,9 @@ pub trait Host {
 /// A replay's host, and where the step's slots are for it.
 #[derive(Clone, Copy)]
 pub(crate) struct Hosted<'h> {
+    pub(crate) queue: Option<&'h Mutex<Stream>>,
+    pub(crate) ranks: Option<(&'h Rendezvous, usize)>,
+    pub(crate) context: &'h Context,
     pub(crate) host: Option<&'h dyn Host>,
     pub(crate) addresses: &'h [sys::CUdeviceptr],
 }
@@ -500,7 +506,10 @@ impl Cancellation {
     /// issued sends still rendezvous at the second barrier (ragged.ptx).
     pub fn stop_all<'a>(ranks: impl Iterator<Item = &'a Self> + Clone) {
         for rank in ranks.clone() {
-            rank.word().store(1, Ordering::SeqCst);
+            // A partial group submission publishes cancellation before
+            // the batch handles its error. A second publisher must not
+            // move an already released rank back to the first phase.
+            rank.word().fetch_max(1, Ordering::SeqCst);
         }
         for rank in ranks {
             rank.word().store(2, Ordering::SeqCst);
@@ -520,25 +529,110 @@ impl Cancellation {
     }
 }
 
+/// Rendezvous of the ranks executing one transfer program. Each
+/// synchronous callback may start another such program, with its own
+/// rendezvous. The shared order is held only while enqueueing a complete
+/// group of launches, never while waiting for a rank or for the host.
+pub struct Rendezvous {
+    order: Arc<Mutex<()>>,
+    queues: Vec<Arc<Mutex<Stream>>>,
+    abort: Box<dyn Fn() + Send + Sync>,
+    arrivals: Mutex<Arrivals>,
+    changed: Condvar,
+}
+
+type Arrivals = Option<Vec<Option<(Arc<Run>, usize)>>>;
+
+impl Rendezvous {
+    pub fn new(
+        order: Arc<Mutex<()>>, queues: Vec<Arc<Mutex<Stream>>>, abort: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let arrivals = Mutex::new(Some(vec![None; queues.len()]));
+        Self { order, queues, abort: Box::new(abort), arrivals, changed: Condvar::new() }
+    }
+
+    /// Release all arrivals when any participant fails to submit.
+    pub fn stop(&self) {
+        *self.arrivals.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.changed.notify_all();
+    }
+
+    fn submit(&self, rank: usize, run: &Arc<Run>, nth: usize, group: &Arc<[usize]>) -> Result<(), RuntimeError> {
+        let stopped = || RuntimeError::Peer { rank };
+        let mut pending = self.arrivals.lock().unwrap_or_else(PoisonError::into_inner);
+        let arrivals = pending.as_mut().ok_or_else(stopped)?;
+        arrivals[rank] = Some((run.clone(), nth));
+        // A participant may still be waiting in an earlier, overlapping
+        // group. Object identity names the shared control boundary as
+        // well as the component, independently of local executable IDs.
+        let here = |&r: &usize| arrivals[r].as_ref()
+            .and_then(|(run, nth)| run.executables[*nth].participants.as_ref())
+            .is_some_and(|other| Arc::ptr_eq(group, other));
+        if group.iter().all(here) {
+            let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+            for &r in group.iter() {
+                let (run, graph) = arrivals[r].as_ref().expect("all ranks present");
+                let exec = &run.executables[*graph];
+                let submitted = exec.context.bind_to_thread().and_then(|()| {
+                    let queue = self.queues[r].lock().unwrap_or_else(PoisonError::into_inner);
+                    // SAFETY: each arrival retains its run, leases and graph
+                    // lock until the group has been submitted on its queues.
+                    unsafe { sys::cuGraphLaunch(exec.launchable, queue.raw().cu_stream()) }.result()
+                });
+                if let Err(why) = submitted {
+                    // A prior rank may be waiting in this collective.
+                    // Cancel before touching any of its queues again.
+                    (self.abort)();
+                    return Err(why.into());
+                }
+            }
+            for &r in group.iter() { arrivals[r] = None; }
+            self.changed.notify_all();
+        } else {
+            let waiting = |arrivals: &mut Arrivals| {
+                arrivals.as_ref().is_some_and(|a| a[rank].is_some())
+            };
+            pending = self.changed.wait_while(pending, waiting).unwrap_or_else(PoisonError::into_inner);
+            if pending.is_none() { return Err(stopped()); }
+        }
+        Ok(())
+    }
+}
+
+impl Hosted<'_> {
+    fn lock(&self) -> Option<std::sync::MutexGuard<'_, Stream>> {
+        self.queue.map(|queue| queue.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
 impl Run {
     /// Puts it on `stream`, waiting there for the word that says whether a loop goes on, and for what is before each
     /// transfer, which `hosted` takes or gives.
     ///
     /// # Safety
     /// `stream` must be of its context, which must be current, and nothing else may launch its graphs meanwhile.
-    pub(crate) unsafe fn launch(&self, stream: sys::CUstream, hosted: Hosted<'_>) -> Result<(), RuntimeError> {
+    pub(crate) unsafe fn launch(self: &Arc<Self>, stream: sys::CUstream, hosted: Hosted<'_>) -> Result<(), RuntimeError> {
         // SAFETY: the caller's promise.
         unsafe { self.run(&self.pieces, stream, hosted) }
     }
 
     /// # Safety
     /// As for [`launch`](Self::launch).
-    unsafe fn run(&self, pieces: &[Piece], stream: sys::CUstream, hosted: Hosted<'_>) -> Result<(), RuntimeError> {
+    unsafe fn run(self: &Arc<Self>, pieces: &[Piece], stream: sys::CUstream, hosted: Hosted<'_>) -> Result<(), RuntimeError> {
         for piece in pieces {
             Cancellation::check(self.cancel.as_ref())?;
             match piece {
-                // SAFETY: the caller's promise, and the graph is complete.
-                Piece::Graph(nth) => unsafe { sys::cuGraphLaunch(self.executables[*nth].launchable, stream) }.result()?,
+                Piece::Graph(nth) => {
+                    let exec = &self.executables[*nth];
+                    if let (Some((ranks, rank)), Some(group)) = (hosted.ranks, &exec.participants) {
+                        ranks.submit(rank, self, *nth, group)?;
+                        hosted.context.bind_to_thread()?;
+                    } else {
+                        let _queue = hosted.lock();
+                        // SAFETY: the caller's promise, and the graph is complete.
+                        unsafe { sys::cuGraphLaunch(exec.launchable, stream) }.result()?;
+                    }
+                }
                 Piece::Loop { until: Turned::Turns(turns), body } => {
                     for _ in 0..*turns {
                         // SAFETY: as above.
@@ -551,7 +645,7 @@ impl Run {
                         // SAFETY: the flag is a word. The event precedes the host read, and the stream
                         // holds a write lease on staging even if the event reports a failure.
                         let more = unsafe {
-                            bridge.arrive(stream, Some(hosted.addresses[*flag]), size_of::<u32>())?;
+                            bridge.arrive(stream, hosted, Some(hosted.addresses[*flag]), size_of::<u32>())?;
                             Cancellation::check(self.cancel.as_ref())?;
                             bridge.staging.host().cast::<u32>().read_unaligned()
                         };
@@ -571,20 +665,24 @@ impl Run {
                     // SAFETY: the largest transfer fits. No other launch can touch the pinned buffer:
                     // other streams cannot obtain its lease and this stream is past its last access.
                     let on_host = unsafe {
-                        bridge.arrive(stream, source, bytes)?;
+                        bridge.arrive(stream, hosted, source, bytes)?;
                         Cancellation::check(self.cancel.as_ref())?;
                         std::slice::from_raw_parts_mut(bridge.staging.host().cast::<u8>(), bytes)
                     };
-                    if to_host {
-                        host.send(channel, on_host).map_err(failed)?;
+                    let result = if to_host {
+                        host.send(channel, on_host)
                     } else {
                         on_host.fill(0);
-                        host.receive(channel, on_host).map_err(failed)?;
-                        if let Some(address) = address {
-                            // SAFETY: the submission keeps both buffers. Stream order carries this
-                            // dependency to the consumer without a second wait on the host.
-                            unsafe { sys::cuMemcpyHtoDAsync_v2(address, on_host.as_ptr().cast(), bytes, stream) }.result()?;
-                        }
+                        host.receive(channel, on_host)
+                    };
+                    // Host code may have submitted work in a different CUDA context.
+                    hosted.context.bind_to_thread()?;
+                    result.map_err(failed)?;
+                    if !to_host && let Some(address) = address {
+                        let _queue = hosted.lock();
+                        // SAFETY: the submission keeps both buffers. Stream order carries this
+                        // dependency to the consumer without a second wait on the host.
+                        unsafe { sys::cuMemcpyHtoDAsync_v2(address, on_host.as_ptr().cast(), bytes, stream) }.result()?;
                     }
                 }
             }
@@ -616,13 +714,17 @@ impl Bridge {
     /// # Safety
     /// The stream is current and owns the staging lease. The source, if given, holds `bytes`
     /// bytes, which fit in the staging buffer.
-    unsafe fn arrive(&self, stream: sys::CUstream, source: Option<sys::CUdeviceptr>, bytes: usize) -> Result<(), DriverError> {
+    unsafe fn arrive(
+        &self, stream: sys::CUstream, hosted: Hosted<'_>, source: Option<sys::CUdeviceptr>, bytes: usize,
+    ) -> Result<(), DriverError> {
         // SAFETY: the caller holds the pinned allocation and the source until the stream is past this event.
         unsafe {
+            let queue = hosted.lock();
             if let Some(address) = source {
                 sys::cuMemcpyDtoHAsync_v2(self.staging.host(), address, bytes, stream).result()?;
             }
             sys::cuEventRecord(self.ready.cu_event(), stream).result()?;
+            drop(queue);
             sys::cuEventSynchronize(self.ready.cu_event()).result()
         }
     }
@@ -775,10 +877,14 @@ impl Graph {
             .collect();
         let size = |plan: &Plan| usize::try_from(plan.bytes).map_err(|_| PlanError::TooLarge);
         let shared = gpu.shared_workspace();
+        // A transfer can synchronously enter another executable while
+        // its caller's intermediates are live. Such a graph owns its
+        // buffers independently of the ordinary serial workspace.
+        let private = frame.transfers();
         let mut bases = (0, 0);
         if plan.plan.bytes > 0 {
             let bytes = size(&plan.plan)?;
-            let workspace = match &shared {
+            let workspace = match shared.as_ref().filter(|_| !private) {
                 Some(shared) => RawDeviceBuffer::foreign(Arc::new(shared.lease(bytes)?), bytes),
                 None => gpu.uninitialized(stream, BufferDType::U8, &[plan.plan.bytes])?.storage().clone(),
             };
@@ -789,7 +895,7 @@ impl Graph {
         if plan.collective_plan.bytes > 0 {
             let bytes = size(&plan.collective_plan)?;
             let piece = match &shared {
-                Some(shared) => shared.collective(bytes)?,
+                Some(shared) => shared.collective(bytes, private)?,
                 None => Arc::new(OnePiece::new(context, bytes)?),
             };
             registered = Some(Arc::clone(&piece));
@@ -829,6 +935,7 @@ impl Graph {
             registrations: Vec::new(),
             windows: Vec::new(),
             control: vec![Control::Device; layout.slots.len()],
+            groups: Vec::new(),
             first: Executable::new(context)?,
         };
         prepared.bind(&layout, false)?;
@@ -865,11 +972,27 @@ impl Graph {
     fn complete(&mut self) -> Result<(), RuntimeError> {
         if let State::Unbuilt(prepared) = &mut self.state {
             self.waits_for_host = prepared.capture_all()? == Control::Host;
+            // SPMD callers coordinate host boundaries before binding.
+            if prepared.frame.transfers() { return Ok(()); }
         }
         match self.arguments.is_empty() {
             true => self.build(),
             false => Ok(()),
         }
+    }
+
+    /// Align the pieces between transfers of one SPMD program. NCCL can
+    /// capture a host node on just one participant. Such a loop needs
+    /// the same submission boundaries everywhere, even on ranks where
+    /// the local capture alone could run in a conditional graph.
+    pub fn coordinate(graphs: &mut [&mut Self]) -> Result<(), RuntimeError> {
+        if graphs.is_empty() { return Ok(()); }
+        let mut plans = Vec::with_capacity(graphs.len());
+        for graph in graphs {
+            let State::Unbuilt(plan) = &mut graph.state else { return Err(RuntimeError::Unbuilt) };
+            plans.push(plan.as_mut());
+        }
+        coordinate(&mut plans)
     }
 
     pub(crate) fn compile(
@@ -996,9 +1119,87 @@ struct Prepared {
     windows: Vec<Window>,
     /// Whether each slot is the condition of a loop the host turns: see [`controls`].
     control: Vec<Control>,
+    groups: Vec<Option<Arc<[usize]>>>,
     /// The graph of its run's first piece, made before any rank waits for another, as one that cannot be made fails by
     /// itself. Of a run with loops the host turns, the others are made as it is built.
     first: Executable,
+}
+
+/// Ranks have the same logical loops and transfers, but can have
+/// different tensor slots, captures, and local copies in place of a
+/// singleton collective. Number boundaries by control flow alone.
+fn coordinate(plans: &mut [&mut Prepared]) -> Result<(), RuntimeError> {
+    fn loops(frame: &Frame, into: &mut Vec<usize>) {
+        for node in &frame.nodes {
+            if let Action::Loop { condition, body, .. } = &node.action {
+                into.push(*condition);
+                loops(body, into);
+            }
+        }
+    }
+    fn contacts(frame: &Frame, control: &[Control], groups: &mut Vec<Vec<usize>>) {
+        for node in &frame.nodes {
+            match &node.action {
+                Action::Transfer { .. } => groups.push(Vec::new()),
+                Action::Loop { condition, body, .. } => {
+                    let cut = control[*condition] == Control::Host;
+                    if cut { groups.push(Vec::new()); }
+                    contacts(body, control, groups);
+                    if cut { groups.push(Vec::new()); }
+                }
+                Action::Collective { among, .. } | Action::Send { among: Some(among), .. } => {
+                    groups.last_mut().expect("initial group").extend_from_slice(among.ranks());
+                }
+                _ => {}
+            }
+        }
+    }
+    let mismatch = || RuntimeError::Collective("different SPMD control regions".into());
+    let conditions: Vec<_> = plans.iter().map(|p| {
+        let mut slots = Vec::new();
+        loops(&p.frame, &mut slots);
+        slots
+    }).collect();
+    let mut host = vec![false; conditions[0].len()];
+    for (plan, slots) in plans.iter().zip(&conditions) {
+        if host.len() != slots.len() { return Err(mismatch()); }
+        for (cut, &slot) in host.iter_mut().zip(slots) {
+            *cut |= plan.control[slot] == Control::Host;
+        }
+    }
+    let mut peers = Vec::with_capacity(plans.len());
+    for (plan, slots) in plans.iter_mut().zip(conditions) {
+        for (&cut, slot) in host.iter().zip(slots) {
+            if cut { plan.control[slot] = Control::Host; }
+        }
+        let mut local = vec![Vec::new()];
+        contacts(&plan.frame, &plan.control, &mut local);
+        plan.groups = vec![None; local.len()];
+        peers.push(local);
+    }
+    let count = plans[0].groups.len();
+    if plans.iter().any(|p| p.groups.len() != count) { return Err(mismatch()); }
+    // Every connected component at a boundary can submit independently.
+    // The schedule's agreement check proves its participants take the
+    // same number of turns through the surrounding communication loops.
+    for piece in 0..count {
+        let mut seen = vec![false; plans.len()];
+        for rank in 0..plans.len() {
+            if seen[rank] || peers[rank][piece].is_empty() { continue; }
+            let mut members = vec![rank];
+            seen[rank] = true;
+            let mut next = 0;
+            while next < members.len() {
+                for &peer in &peers[members[next]][piece] {
+                    if !std::mem::replace(&mut seen[peer], true) { members.push(peer); }
+                }
+                next += 1;
+            }
+            let members: Arc<[usize]> = members.into();
+            for &peer in members.iter() { plans[peer].groups[piece] = Some(members.clone()); }
+        }
+    }
+    Ok(())
 }
 
 impl Prepared {
@@ -1030,6 +1231,7 @@ impl Prepared {
             captured,
             windows,
             control,
+            groups,
             first,
             ..
         } = self;
@@ -1051,6 +1253,7 @@ impl Prepared {
             staging_bytes: 0,
             stop: cancel.as_ref().map_or(0, Cancellation::address),
             control,
+            groups: groups.into_iter(),
             first: Some(first),
             executables: Vec::new(),
             current: 0,
@@ -1211,6 +1414,7 @@ struct Builder<'a> {
     staging_bytes: usize,
     stop: u64,
     control: Vec<Control>,
+    groups: std::vec::IntoIter<Option<Arc<[usize]>>>,
     /// The graph made first, until a piece takes it; the graphs of the run, and the one it is adding to.
     first: Option<Executable>,
     executables: Vec<Executable>,
@@ -1276,9 +1480,7 @@ impl Builder<'_> {
             pieces.push(piece);
             start = nth + 1;
         }
-        if start < frame.nodes.len() {
-            pieces.push(self.graph_of(frame, plan, start..frame.nodes.len())?);
-        }
+        self.graph_before(&mut pieces, (frame, plan), start..frame.nodes.len())?;
         Ok(pieces)
     }
 
@@ -1289,8 +1491,10 @@ impl Builder<'_> {
         (frame, plan): (&Frame, &StepPlan),
         range: Range<usize>,
     ) -> Result<(), RuntimeError> {
+        let participants = self.groups.next().flatten();
         if !range.is_empty() {
             pieces.push(self.graph_of(frame, plan, range)?);
+            self.executables[self.current].participants = participants;
         }
         Ok(())
     }
@@ -1411,8 +1615,29 @@ impl Builder<'_> {
                         if let Some(patch) = patch { self.remember(node, added, patch); }
                         sent.push(added);
                     }
-                    // A local indexed transfer has exactly one piece.
-                    if among.is_some() { self.launch(graph, &sent, barrier())? } else { sent[0] }
+                    // The exit rendezvous makes every sender's word
+                    // visible. Reduction is local, so the next entry
+                    // rendezvous can reuse the same inbox safely.
+                    let done = if among.is_some() { self.launch(graph, &sent, barrier())? } else { sent[0] };
+                    if let [piece] = pieces.as_slice()
+                        && let Route::Maximum { result, signed } = piece.route
+                    {
+                        let params = vec![
+                            Param::U64(self.layout.addresses[result]),
+                            Param::U64(self.layout.addresses[piece.received]),
+                            Param::U32(ranks),
+                            Param::U32(if signed { 1 << 31 } else { 0 }),
+                            Param::U64(stop),
+                        ];
+                        let work = one_thread(kernels.maximum.clone(), params);
+                        let added = self.launch(graph, &[done], work.clone())?;
+                        if Slot::argument_root(&self.layout.slots, result).is_some() {
+                            self.remember(node, added, Patch::Send { work, slots: vec![result] });
+                        }
+                        added
+                    } else {
+                        done
+                    }
                 }
                 Action::Loop {
                     condition,
@@ -1624,6 +1849,7 @@ fn controls(frame: &Frame, captured: &mut std::slice::Iter<'_, Captured>, loops:
 struct PeerKernels {
     send: Arc<EntryPoint>,
     barrier: Arc<EntryPoint>,
+    maximum: Arc<EntryPoint>,
 }
 
 impl PeerKernels {
@@ -1644,6 +1870,7 @@ impl PeerKernels {
                 slots.extend(offsets);
                 (kinds, per_peer, row_bytes, rows, [updates, 1, 1])
             }
+            Route::Maximum { .. } => (0, 0, 4, [1, u64::from(ranks)], [1, ranks, 1]),
             Route::Uniform { kind, bytes } => {
                 let blocks = bytes.div_ceil(16 * u64::from(RAGGED_THREADS));
                 let blocks = blocks.min(i32::MAX as u64) as u32;
@@ -1729,7 +1956,11 @@ impl PeerTables {
         let function = |name| -> Result<_, DriverError> {
             Ok(Arc::new(EntryPoint::new(context.clone(), module.load_function(name)?)))
         };
-        let kernels = PeerKernels { send: function("rime_ragged")?, barrier: function("rime_ragged_barrier")? };
+        let kernels = PeerKernels {
+            send: function("rime_ragged")?,
+            barrier: function("rime_ragged_barrier")?,
+            maximum: function("rime_word_maximum")?,
+        };
         let memory = gpu.uninitialized(stream, BufferDType::U64, &[words as u64])?;
         let mut sequence = HashMap::new();
         for table in &mut tables {

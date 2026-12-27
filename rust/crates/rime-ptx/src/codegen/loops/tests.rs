@@ -282,6 +282,46 @@ fn numbers_of_many_digits_are_rounded_once() {
     }
 }
 
+/// Distinct columns expose both an over-wide load at the end of a row
+/// and an over-wide store over the adjacent thread's partial sums.
+#[test]
+fn streaming_words_fold_only_the_columns_the_thread_owns() {
+    let target = TargetSm::Sm90a;
+    let facts = NvidiaTargetFacts::for_sm(target).unwrap();
+    let (rows, columns) = (7, 2048);
+    let at = Index::dim(1).times(columns as i64).plus(&Index::dim(0));
+    let part = Part {
+        dims: vec![columns],
+        nodes: vec![
+            Node::Const(Ty::F32, 0), Node::Held(0), load(0, at), Node::Convert(Ty::F32, 2),
+            Node::Binary(Binary::Add, 1, 3),
+        ],
+        fold: Some(Fold::alone(vec![rows], vec![0], vec![4])),
+        stores: vec![Store::new(0, Index::dim(0), 1)],
+    };
+    let loops = one(vec![buffer(Ty::Bf16, rows * columns)], buffer(Ty::F32, columns), part);
+    let buffers = Buffers { inputs: &loops.inputs, outputs: &loops.outputs, in_place: &[] };
+    let mut sums = vec![0.0; columns as usize];
+    let input: Vec<_> = (0..rows * columns).flat_map(|at| {
+        let x = ((at * 19) % 137) as f32;
+        sums[(at % columns) as usize] += x;
+        f32_to_bf16(x).to_le_bytes()
+    }).collect();
+    let places = HashMap::from([("in0".to_owned(), 0), ("out0".to_owned(), 1)]);
+    for units in [4, 8, 16] {
+        let stream = Some(Stream { l2: 0, latency: BLOCK as u32, units, cycles: 1, sms: 1 });
+        let device = Parallelism { resident: BLOCK, stream, sums: false };
+        let written = write::write(&loops, target, device).unwrap();
+        assert_eq!(written.steps * u64::from(units), columns * 2);
+        let kernel = certified(Emitter::Loops, written, &buffers, (BLOCK, 0), facts).unwrap();
+        for shift in SHIFTS {
+            let mut memory = vec![input.clone(), vec![0xa5; columns as usize * 4]];
+            launch(&kernel, &places, &mut memory, shift);
+            assert_eq!(read(&memory[1]), sums);
+        }
+    }
+}
+
 #[test]
 fn folds_go_over_every_element_once() {
     // The sum, and the first largest with its place, over some of three dimensions: by a thread, and by the threads of

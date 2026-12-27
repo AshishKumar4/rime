@@ -319,6 +319,49 @@ fn crossing_mesh_boundaries_preserve_the_callers_tiles() {
     }
 }
 
+/// Collective positions and the tensor shards returned to the caller
+/// must agree after a mesh dimension splits. The varying axes here
+/// are nonadjacent and named in reverse physical stride order.
+#[test]
+fn exchanging_subaxes_keeps_rank_and_shard_order() {
+    let text = r#""builtin.module"() ({
+      "sdy.mesh"() <{mesh = #sdy.mesh<["bank"=6, "lane"=2], device_ids=[5,1,2,10,6,9,3,7,11,4,0,8]>,
+        sym_name = "devices"}> : () -> ()
+      "func.func"() <{sym_name = "main", function_type = (tensor<1xui32>) -> tensor<4xui32>}> ({
+        ^bb0(%x: tensor<1xui32>):
+        %g = "stablehlo.all_gather"(%x) <{all_gather_dim = 0 : i64, use_global_device_ids,
+          channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+          replica_groups = #stablehlo.replica_group_mesh_axes<mesh = @devices, axes = [
+            #stablehlo.axis_ref<name = "lane">, #stablehlo.axis_ref<name = "bank", sub_axis_info = (1)2>]>}>
+          : (tensor<1xui32>) -> tensor<4xui32>
+        "func.return"(%g) : (tensor<4xui32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 12 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    let program = Program::read(text.as_bytes()).unwrap();
+    let target = Target { devices: (0..12).collect(), device: Some(B200), ..Target::default() };
+    let plan = compile(program, &Options { partitions: 12, ..Options::default() }, &target).unwrap();
+    let inputs = (0..12u32).map(|i| vec![i.to_le_bytes().to_vec()]).collect();
+    let outputs = run(&plan, &inputs);
+    let order = vec![5, 1, 2, 10, 6, 9, 3, 7, 11, 4, 0, 8];
+    let sharding = Sharding { devices: order.clone(), ..Sharding::default() };
+    let mut grid = Grid::new(12, [&sharding], [Axis { size: 6, stride: 2 }]).unwrap();
+    grid.divide(0, 2);
+    let split = grid.split(&[vec![2, 0]], &[1]).unwrap();
+    let groups = grid.groups(&[2, 0]);
+    assert_eq!(groups.len(), 3);
+    for (middle, members) in groups.iter().enumerate() {
+        assert_eq!(members.len(), 4);
+        for (tile, &device) in members.iter().enumerate() {
+            let coordinate = (tile % 2 * 3 + middle) * 2 + tile / 2;
+            assert_eq!(device, order[coordinate]);
+            let gathered: Vec<_> = members.iter().flat_map(|i| i.to_le_bytes()).collect();
+            assert_eq!(outputs[device as usize][0], gathered);
+            assert_eq!(split.places[device as usize], [tile as u64]);
+            assert_eq!(split.shares[device as usize], middle as u64);
+        }
+    }
+}
+
 /// Only one of two orthogonal axes fits the two rows. The first
 /// priority places the result, the other input is exchanged.
 #[test]

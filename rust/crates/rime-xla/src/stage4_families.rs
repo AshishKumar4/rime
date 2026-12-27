@@ -8,7 +8,8 @@ use rime_canon::framing::{DigestWriter, to_hex};
 use rime_facts::TargetSm;
 use rime_ptx::codegen::abi::FormalKernelAbi;
 use rime_ptx::codegen::attention::{
-    AttentionCodegenSpec, AttentionDirection, AttentionLayout, AttentionMask, AttentionPlanRequest, BackwardMakes, GRADIENTS_MADE,
+    AttentionCodegenSpec, AttentionDirection, AttentionLaunchPlan, AttentionLayout, AttentionMask,
+    AttentionPlanError, AttentionPlanRequest, BackwardMakes, GRADIENTS_MADE,
     AttentionScheduleKind, AttentionSurface, Bias, CUDA_MAX_GRID_YZ, Carried, CodeKind, CodeScales, Codes, Dropout, Gate,
     GateAct, KeyCache, KeySpans, Pages, PrefillTileConfig, QueryPrologue, Rope, RopePullback,
     Rounds, Sinks, checked_tile_cols, decode_runs_on_forward, tensor_cores_take_decode, derive_attention_plan, derive_prefill_resources,
@@ -248,6 +249,7 @@ fn parse_attention_surface(
         split_grads: false,
         separate_dq: false,
         batch_on_x: false,
+        gqa_splits: 0,
     };
     Ok(Ok(ParsedSurface { surface, bias, fill }))
 }
@@ -913,6 +915,7 @@ fn decode_attention_surface(cur: &mut PlanCursor<'_>) -> Result<(AttentionSurfac
         split_grads: false,
         separate_dq: false,
         batch_on_x: false,
+        gqa_splits: 0,
     }, extended))
 }
 
@@ -1198,6 +1201,7 @@ impl Stage4FamilyPlan {
         let dq_surface = AttentionSurface {
             dq_only: false,
             bias_grads: spec.surface.bias_grads && !dq_gathers,
+            gqa_splits: 0,
             ..spec.surface
         };
         let queries = if let Some((dq_bq, dq_bkv, dq_st)) = dq_tile {
@@ -1436,6 +1440,7 @@ impl Stage4FamilyPlan {
                     surface.separate_dq,
                     dq_tile.is_some(),
                     surface.batch_on_x,
+                    surface.gqa_splits > 1,
                 ]));
                 push_u32(&mut out, block_q);
                 push_u32(&mut out, block_kv);
@@ -1461,6 +1466,9 @@ impl Stage4FamilyPlan {
                     push_u32(&mut out, dq_bq);
                     push_u32(&mut out, dq_bkv);
                     push_u32(&mut out, dq_st);
+                }
+                if surface.gqa_splits > 1 {
+                    push_u32(&mut out, surface.gqa_splits);
                 }
             }
             Self::Recurrence {
@@ -1532,13 +1540,19 @@ impl Stage4FamilyPlan {
                 let dtype: MmaDType = cur.read_wire()?;
                 let mask_tag = cur.read_u8()?;
                 let swizzle: SwizzleMode = cur.read_wire()?;
-                let flags = cur.read_flags_u8(7, "Attention")?;
+                let flags = cur.read_flags_u8(8, "Attention")?;
                 let separate_dq = (flags & (1 << 4)) != 0;
                 let has_dq_tile = (flags & (1 << 5)) != 0;
                 let batch_on_x = (flags & (1 << 6)) != 0;
+                let has_gqa_splits = (flags & (1 << 7)) != 0;
                 if separate_dq && (direction != AttentionDirection::BackwardDkvDq || delta) {
                     return Err(XlaError::Wire(
                         "Attention separate_dq is only valid on non-delta BackwardDkvDq plans".into(),
+                    ));
+                }
+                if has_gqa_splits && (direction != AttentionDirection::BackwardDkvDq || delta) {
+                    return Err(XlaError::Wire(
+                        "Attention gqa_splits is only valid on non-delta BackwardDkvDq plans".into(),
                     ));
                 }
                 if batch_on_x && direction != AttentionDirection::Forward {
@@ -1594,6 +1608,21 @@ impl Stage4FamilyPlan {
                 } else {
                     None
                 };
+                if has_gqa_splits {
+                    let splits = cur.read_u32()?;
+                    if splits <= 1
+                        || surface.deterministic
+                        || surface.bias_grads
+                        || surface.dq_only
+                        || gqa_ratio == 0
+                        || !gqa_ratio.is_multiple_of(splits)
+                    {
+                        return Err(XlaError::Wire(format!(
+                            "invalid Attention gqa_splits={splits} for gqa_ratio={gqa_ratio}"
+                        )));
+                    }
+                    surface.gqa_splits = splits;
+                }
                 Self::Attention {
                     target_sm,
                     direction,
@@ -1893,36 +1922,127 @@ fn build_family_plan(
                     };
                     let rank_pass = |pass_dir: AttentionDirection, pass_surface: AttentionSurface, pass_makes: BackwardMakes, pinned: bool| {
                         let pass_req = make_plan_req(pass_dir, pass_surface, pass_makes, pinned);
-                        let cost_surface = AttentionCostSurface {
-                            has_spans: pass_surface.spans.is_some(),
-                            has_dropout: pass_surface.dropout.is_some(),
-                            split_products: pass_surface.highest && dtype == MmaDType::Tf32,
-                        };
-                        cheapest_attention_request_with_surface_admit(pass_req, grid_z, cost_surface, &facts, |plan| {
-                            let spec = AttentionCodegenSpec {
-                                symbol: "rime_attn_admit".into(),
-                                target_sm,
-                                direction: pass_dir,
-                                dtype,
-                                block_q: plan.block_q,
-                                block_kv: plan.block_kv,
-                                head_dim,
-                                value_dim,
-                                stages: plan.stages,
-                                cluster_ctas,
-                                allow_nonportable_cluster,
-                                uses_cta_group_2,
-                                uses_pdl,
-                                mask,
-                                softcap,
-                                gqa_ratio,
-                                swizzle: req_swizzle.unwrap_or(plan.swizzle),
-                                surface: pass_surface,
-                                kv_splits: 1,
-                                packed_heads: 1,
+                        let mut split_cands = vec![1u32];
+                        let can_split_gqa = pass_dir == AttentionDirection::BackwardDkvDq
+                            && pass_makes.key_grads
+                            && !pass_surface.delta
+                            && !pass_surface.deterministic
+                            && !pass_surface.bias_grads
+                            && gqa_ratio > 1
+                            && (!pinned || (req_block_q == 0 && req_block_kv == 0 && req_stages == 0));
+                        if can_split_gqa {
+                            let kv_axis = if pass_surface.layout == AttentionLayout::Bshd {
+                                u64::from(pass_surface.heads / gqa_ratio)
+                            } else {
+                                u64::from(pass_req.batch) * u64::from(pass_req.num_kv_heads)
                             };
-                            plan_attention_with_facts(&spec, facts).map(|_| ())
-                        })
+                            for s in 2..=gqa_ratio {
+                                if gqa_ratio.is_multiple_of(s) && kv_axis.saturating_mul(u64::from(s)) <= 65535 {
+                                    split_cands.push(s);
+                                }
+                            }
+                        }
+                        let admit_for = |cand_surface: AttentionSurface| {
+                            move |plan: &AttentionLaunchPlan| {
+                                let spec = AttentionCodegenSpec {
+                                    symbol: "rime_attn_admit".into(),
+                                    target_sm,
+                                    direction: pass_dir,
+                                    dtype,
+                                    block_q: plan.block_q,
+                                    block_kv: plan.block_kv,
+                                    head_dim,
+                                    value_dim,
+                                    stages: plan.stages,
+                                    cluster_ctas,
+                                    allow_nonportable_cluster,
+                                    uses_cta_group_2,
+                                    uses_pdl,
+                                    mask,
+                                    softcap,
+                                    gqa_ratio,
+                                    swizzle: req_swizzle.unwrap_or(plan.swizzle),
+                                    surface: cand_surface,
+                                    kv_splits: 1,
+                                    packed_heads: 1,
+                                };
+                                plan_attention_with_facts(&spec, facts).map(|_| ())
+                            }
+                        };
+                        if split_cands.len() == 1 {
+                            let cost_surface = AttentionCostSurface {
+                                has_spans: pass_surface.spans.is_some(),
+                                has_dropout: pass_surface.dropout.is_some(),
+                                split_products: pass_surface.highest && dtype == MmaDType::Tf32,
+                                gqa_splits: 1,
+                            };
+                            return cheapest_attention_request_with_surface_admit(
+                                pass_req,
+                                grid_z,
+                                cost_surface,
+                                &facts,
+                                admit_for(pass_surface),
+                            )
+                            .map(|(req_ok, plan_ok)| (0u32, req_ok, plan_ok));
+                        }
+                        let mut best: Option<(f64, u32, AttentionPlanRequest, AttentionLaunchPlan)> = None;
+                        let mut first_err: Option<EmitError<AttentionPlanError>> = None;
+                        for s in split_cands {
+                            let cand_surface = AttentionSurface {
+                                gqa_splits: if s > 1 { s } else { 0 },
+                                ..pass_surface
+                            };
+                            let cost_surface = AttentionCostSurface {
+                                has_spans: cand_surface.spans.is_some(),
+                                has_dropout: cand_surface.dropout.is_some(),
+                                split_products: cand_surface.highest && dtype == MmaDType::Tf32,
+                                gqa_splits: s,
+                            };
+                            match cheapest_attention_request_with_surface_admit(
+                                pass_req,
+                                grid_z,
+                                cost_surface,
+                                &facts,
+                                admit_for(cand_surface),
+                            ) {
+                                Ok((req_ok, plan_ok)) => {
+                                    let secs = match attention_plan_seconds_with_surface(
+                                        &req_ok,
+                                        &plan_ok,
+                                        grid_z,
+                                        cost_surface,
+                                        &facts,
+                                    ) {
+                                        Ok(Some(secs)) => secs,
+                                        Ok(None) => {
+                                            if first_err.is_none() {
+                                                first_err = Some(EmitError::Plan(AttentionPlanError::TileUnsupportedOnFamily));
+                                            }
+                                            continue;
+                                        }
+                                        Err(err) => {
+                                            if first_err.is_none() {
+                                                first_err = Some(EmitError::Plan(err));
+                                            }
+                                            continue;
+                                        }
+                                    };
+                                    if best.as_ref().is_none_or(|&(best_s, _, _, _)| secs < best_s) {
+                                        best = Some((secs, if s > 1 { s } else { 0 }, req_ok, plan_ok));
+                                    }
+                                }
+                                Err(EmitError::Internal(msg)) => return Err(EmitError::Internal(msg)),
+                                Err(err) => {
+                                    if first_err.is_none() {
+                                        first_err = Some(err);
+                                    }
+                                }
+                            }
+                        }
+                        match best {
+                            Some((_, splits, req_ok, plan_ok)) => Ok((splits, req_ok, plan_ok)),
+                            None => Err(first_err.unwrap_or(EmitError::Plan(AttentionPlanError::TileUnsupportedOnFamily))),
+                        }
                     };
                     let stationary_dq_makes = BackwardMakes {
                         key_grads: false,
@@ -1971,9 +2091,10 @@ fn build_family_plan(
                         let surface_dq = AttentionSurface {
                             dq_only: false,
                             bias_grads: surface.bias_grads && !surface.gathers_bias_grads(),
+                            gqa_splits: 0,
                             ..surface
                         };
-                        let (_, plan_dq) = match try_rank(rank_pass(
+                        let (_, _, plan_dq) = match try_rank(rank_pass(
                             AttentionDirection::BackwardDq,
                             surface_dq,
                             stationary_dq_makes,
@@ -1988,7 +2109,7 @@ fn build_family_plan(
                         if !needs_key_walk {
                             plan_dq
                         } else {
-                            let (_, plan_dkv) = match try_rank(rank_pass(
+                            let (dkv_splits, _, plan_dkv) = match try_rank(rank_pass(
                                 direction,
                                 surface,
                                 two_pass_key_makes(surface),
@@ -1999,6 +2120,7 @@ fn build_family_plan(
                                     return Ok(Err(format!("Stage 4 prefill attention planner declined: {err:?}")));
                                 }
                             };
+                            surface.gqa_splits = dkv_splits;
                             dq_tile = Some((plan_dq.block_q, plan_dq.block_kv, plan_dq.stages));
                             plan_dkv
                         }
@@ -2010,6 +2132,7 @@ fn build_family_plan(
                         let surface_dq = AttentionSurface {
                             dq_only: false,
                             bias_grads: surface_two.bias_grads && !surface_two.gathers_bias_grads(),
+                            gqa_splits: 0,
                             ..surface_two
                         };
                         let dq_res = try_rank(rank_pass(
@@ -2035,44 +2158,74 @@ fn build_family_plan(
                             (Err(e), _) | (_, Err(e)) => Err(e),
                         };
                         match (one_res, two_res) {
-                            (Ok((req_one, plan_one)), Ok(((req_dq, plan_dq), dkv_opt))) => {
-                                let cost_surface = AttentionCostSurface {
+                            (Ok((one_splits, req_one, plan_one)), Ok(((_, req_dq, plan_dq), dkv_opt))) => {
+                                let base_surface = AttentionCostSurface {
                                     has_spans: surface.spans.is_some(),
                                     has_dropout: surface.dropout.is_some(),
                                     split_products: surface.highest && dtype == MmaDType::Tf32,
+                                    gqa_splits: 1,
                                 };
-                                let t_one = attention_plan_seconds_with_surface(&req_one, &plan_one, grid_z, cost_surface, &facts)
-                                    .ok()
-                                    .flatten();
-                                let t_dq = attention_plan_seconds_with_surface(&req_dq, &plan_dq, grid_z, cost_surface, &facts)
-                                    .ok()
-                                    .flatten();
-                                let t_dkv = match &dkv_opt {
-                                    Some((req_dkv, plan_dkv)) => {
-                                        attention_plan_seconds_with_surface(req_dkv, plan_dkv, grid_z, cost_surface, &facts)
-                                            .ok()
-                                            .flatten()
+                                let quote_secs = |r: &AttentionPlanRequest, p: &AttentionLaunchPlan, splits: u32| {
+                                    attention_plan_seconds_with_surface(
+                                        r,
+                                        p,
+                                        grid_z,
+                                        AttentionCostSurface { gqa_splits: splits.max(1), ..base_surface },
+                                        &facts,
+                                    )
+                                };
+                                let t_one = match quote_secs(&req_one, &plan_one, one_splits) {
+                                    Ok(Some(secs)) => secs,
+                                    Ok(None) => {
+                                        return Ok(Err("Stage 4 prefill attention planner declined: unpriced one-pass backward".into()));
                                     }
-                                    None => Some(0.0),
+                                    Err(err) => {
+                                        return Ok(Err(format!("Stage 4 prefill attention planner declined: {err:?}")));
+                                    }
                                 };
-                                if let (Some(t_one), Some(t_dq), Some(t_dkv)) = (t_one, t_dq, t_dkv)
-                                    && t_dq + t_dkv < t_one
-                                {
+                                let t_dq = match quote_secs(&req_dq, &plan_dq, 1) {
+                                    Ok(Some(secs)) => secs,
+                                    Ok(None) => {
+                                        return Ok(Err("Stage 4 prefill attention planner declined: unpriced dQ pass".into()));
+                                    }
+                                    Err(err) => {
+                                        return Ok(Err(format!("Stage 4 prefill attention planner declined: {err:?}")));
+                                    }
+                                };
+                                let t_dkv = match &dkv_opt {
+                                    Some((dkv_splits, req_dkv, plan_dkv)) => match quote_secs(req_dkv, plan_dkv, *dkv_splits) {
+                                        Ok(Some(secs)) => secs,
+                                        Ok(None) => {
+                                            return Ok(Err("Stage 4 prefill attention planner declined: unpriced dKV pass".into()));
+                                        }
+                                        Err(err) => {
+                                            return Ok(Err(format!("Stage 4 prefill attention planner declined: {err:?}")));
+                                        }
+                                    },
+                                    None => 0.0,
+                                };
+                                if t_dq + t_dkv < t_one {
                                     surface = surface_two;
-                                    if let Some((_, plan_dkv)) = dkv_opt {
+                                    if let Some((dkv_splits, _, plan_dkv)) = dkv_opt {
+                                        surface.gqa_splits = dkv_splits;
                                         dq_tile = Some((plan_dq.block_q, plan_dq.block_kv, plan_dq.stages));
                                         plan_dkv
                                     } else {
                                         plan_dq
                                     }
                                 } else {
+                                    surface.gqa_splits = one_splits;
                                     plan_one
                                 }
                             }
-                            (Ok((_, plan_one)), Err(_)) => plan_one,
-                            (Err(_), Ok(((_, plan_dq), dkv_opt))) => {
+                            (Ok((one_splits, _, plan_one)), Err(_)) => {
+                                surface.gqa_splits = one_splits;
+                                plan_one
+                            }
+                            (Err(_), Ok(((_, _, plan_dq), dkv_opt))) => {
                                 surface = surface_two;
-                                if let Some((_, plan_dkv)) = dkv_opt {
+                                if let Some((dkv_splits, _, plan_dkv)) = dkv_opt {
+                                    surface.gqa_splits = dkv_splits;
                                     dq_tile = Some((plan_dq.block_q, plan_dq.block_kv, plan_dq.stages));
                                     plan_dkv
                                 } else {
@@ -2085,7 +2238,10 @@ fn build_family_plan(
                         }
                     } else {
                         match try_rank(rank_pass(direction, surface, makes, true))? {
-                            Ok((_, plan)) => plan,
+                            Ok((win_splits, _, plan)) => {
+                                surface.gqa_splits = win_splits;
+                                plan
+                            }
                             Err(err)
                                 if direction == AttentionDirection::BackwardDkvDq
                                     && !surface.delta
@@ -2097,9 +2253,10 @@ fn build_family_plan(
                                 let surface_dq = AttentionSurface {
                                     dq_only: false,
                                     bias_grads: surface_two.bias_grads && !surface_two.gathers_bias_grads(),
+                                    gqa_splits: 0,
                                     ..surface_two
                                 };
-                                let (_, plan_dq) = match try_rank(rank_pass(
+                                let (_, _, plan_dq) = match try_rank(rank_pass(
                                     AttentionDirection::BackwardDq,
                                     surface_dq,
                                     stationary_dq_makes,
@@ -2115,7 +2272,7 @@ fn build_family_plan(
                                 if !needs_key_walk {
                                     plan_dq
                                 } else {
-                                    let (_, plan_dkv) = match try_rank(rank_pass(
+                                    let (dkv_splits, _, plan_dkv) = match try_rank(rank_pass(
                                         direction,
                                         surface,
                                         two_pass_key_makes(surface),
@@ -2126,6 +2283,7 @@ fn build_family_plan(
                                             return Ok(Err(format!("Stage 4 prefill attention planner declined: {e2:?}")));
                                         }
                                     };
+                                    surface.gqa_splits = dkv_splits;
                                     dq_tile = Some((plan_dq.block_q, plan_dq.block_kv, plan_dq.stages));
                                     plan_dkv
                                 }
@@ -4847,6 +5005,11 @@ mod tests {
             let PlanOutcome::Accepted(short_plan) = plan_region(&short_req).expect("short d256 rope plan") else {
                 panic!("sm_{sm_major}{sm_minor} must admit causal S=512 D=256 split_grads RoPE backward");
             };
+            let Stage4FamilyPlan::Attention { surface: short_surf, .. } =
+                Stage4FamilyPlan::decode(&short_plan.backend_config).unwrap()
+            else {
+                panic!("expected Attention plan");
+            };
             let short_compiled = compile_kernel(&CompileKernelRequest {
                 backend_config: short_plan.backend_config,
                 target,
@@ -4858,7 +5021,8 @@ mod tests {
             })
             .expect("short d256 rope compile");
             assert_eq!(short_compiled.launches.len(), 1, "P1-8 causal S=512 D=256 RoPE wins as 1-pass");
-            assert_eq!(short_compiled.launches[0].zeroed_output_indices, vec![0]);
+            let want_zeroed = if short_surf.gqa_splits > 1 { vec![0, 1, 2] } else { vec![0] };
+            assert_eq!(short_compiled.launches[0].zeroed_output_indices, want_zeroed);
 
             // Deterministic mode keeps two passes (`BackwardDq` + `BackwardDkvDq`) with zero atomics.
             let mut det_req = req;
@@ -5818,6 +5982,131 @@ mod tests {
                 })
                 .unwrap_or_else(|e| panic!("F32 D={d} V={v} sm_{}{} must compile cleanly: {e}", dev.sm_major, dev.sm_minor));
             }
+        }
+    }
+
+    #[test]
+    fn stage4_attention_selects_gqa_splits_on_underfilled_bwd_and_128x64_on_hopper_d256_fwd() {
+        let h100 = target(9, 0, true, 232_448, 132);
+        let b200 = target(10, 0, true, 232_448, 148);
+        let (b, s, hq, hkv, d) = (2u64, 1024u64, 8u64, 2u64, 256u64);
+
+        // 1. Saturated Hopper D=256 forward (2x1024 Hq=8 -> 128 CTAs in 1 wave at 128x64 st=2 vs 2 waves at 64x64).
+        let fwd_req = RegionPlanRequest {
+            composite_name: COMPOSITE_ATTENTION.into(),
+            composite_version: 1,
+            target: h100,
+            operands: vec![
+                tensor(Dtype::Bf16, &[b, s, hq, d], false),
+                tensor(Dtype::Bf16, &[b, s, hkv, d], false),
+                tensor(Dtype::Bf16, &[b, s, hkv, d], false),
+            ],
+            results: vec![
+                tensor(Dtype::F32, &[b, s, hq, d], false),
+                tensor(Dtype::F32, &[b, hq, s], false),
+                tensor(Dtype::F32, &[b, hq, s], false),
+            ],
+            attrs: vec![
+                ("direction".into(), AttrValue::Str("forward".into())),
+                ("layout".into(), AttrValue::Str("bshd".into())),
+                ("heads".into(), AttrValue::I64(hq as i64)),
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.0625)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(fwd_plan) = plan_region(&fwd_req).expect("h100 d256 fwd plan") else {
+            panic!("H100 D=256 forward must be accepted");
+        };
+        let Stage4FamilyPlan::Attention { block_q, block_kv, stages, .. } =
+            Stage4FamilyPlan::decode(&fwd_plan.backend_config).unwrap()
+        else {
+            panic!("expected Attention plan");
+        };
+        assert_eq!(
+            (block_q, block_kv, stages),
+            (128, 64, 2),
+            "H100 2x1024 D=256 fwd must select 2-WG ping-pong 128x64 st=2"
+        );
+
+        // 2. Underfilled causal GQA=4 backward on both H100 (`2x1024 D=256`, 64 CTAs on 132 SMs) and
+        //    B200 (`2x1024 D=128`, 64 CTAs on 148 SMs) must pick `gqa_splits > 1`, pre-zero `dK`/`dV`,
+        //    and pass full compile+protocol audit cleanly.
+        let b200 = DeviceTarget { sm_count: 148, ..b200 };
+        for (dev, d_bwd) in [(h100, 256u64), (b200, 128u64)] {
+            let bwd_req = RegionPlanRequest {
+                composite_name: COMPOSITE_ATTENTION.into(),
+                composite_version: 1,
+                target: dev,
+                operands: vec![
+                    tensor(Dtype::Bf16, &[b, s, hq, d_bwd], false),
+                    tensor(Dtype::Bf16, &[b, s, hkv, d_bwd], false),
+                    tensor(Dtype::Bf16, &[b, s, hkv, d_bwd], false),
+                    tensor(Dtype::Bf16, &[b, s, hq, d_bwd], false),
+                    tensor(Dtype::F32, &[b, hq, s], false),
+                    tensor(Dtype::F32, &[b, hq, s], false),
+                    tensor(Dtype::F32, &[b, hq, s], false),
+                    tensor(Dtype::F32, &[b, s, hq, d_bwd], false),
+                ],
+                results: vec![
+                    tensor(Dtype::F32, &[b, s, hq, d_bwd], false),
+                    tensor(Dtype::F32, &[b, s, hkv, d_bwd], false),
+                    tensor(Dtype::F32, &[b, s, hkv, d_bwd], false),
+                ],
+                attrs: vec![
+                    ("direction".into(), AttrValue::Str("backward".into())),
+                    ("layout".into(), AttrValue::Str("bshd".into())),
+                    ("heads".into(), AttrValue::I64(hq as i64)),
+                    ("mask".into(), AttrValue::Str("causal".into())),
+                    ("scale".into(), AttrValue::F64(1.0 / (d_bwd as f64).sqrt())),
+                ],
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(bwd_plan) = plan_region(&bwd_req).expect("gqa_splits bwd plan") else {
+                panic!("sm_{}{} 2x1024 GQA=4 D={d_bwd} bwd must be accepted", dev.sm_major, dev.sm_minor);
+            };
+            let decoded = Stage4FamilyPlan::decode(&bwd_plan.backend_config).unwrap();
+            let Stage4FamilyPlan::Attention { surface, .. } = decoded else {
+                panic!("expected Attention plan");
+            };
+            assert!(
+                surface.gqa_splits > 1,
+                "sm_{}{} underfilled 2x1024 GQA=4 D={d_bwd} bwd must select gqa_splits > 1, got {}",
+                dev.sm_major,
+                dev.sm_minor,
+                surface.gqa_splits
+            );
+            let compiled = compile_kernel(&CompileKernelRequest {
+                backend_config: bwd_plan.backend_config,
+                target: dev,
+                operands: vec![
+                    tensor(Dtype::Bf16, &[b, s, hq, d_bwd], true),
+                    tensor(Dtype::Bf16, &[b, s, hkv, d_bwd], true),
+                    tensor(Dtype::Bf16, &[b, s, hkv, d_bwd], true),
+                    tensor(Dtype::Bf16, &[b, s, hq, d_bwd], true),
+                    tensor(Dtype::F32, &[b, hq, s], true),
+                    tensor(Dtype::F32, &[b, hq, s], true),
+                    tensor(Dtype::F32, &[b, hq, s], true),
+                    tensor(Dtype::F32, &[b, s, hq, d_bwd], true),
+                ],
+                results: vec![
+                    tensor(Dtype::F32, &[b, s, hq, d_bwd], true),
+                    tensor(Dtype::F32, &[b, s, hkv, d_bwd], true),
+                    tensor(Dtype::F32, &[b, s, hkv, d_bwd], true),
+                ],
+                output_aliases: bwd_plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .unwrap_or_else(|e| panic!("sm_{}{} gqa_splits bwd compile failed: {e}", dev.sm_major, dev.sm_minor));
+            let dkv_launch = compiled.launches.last().unwrap();
+            assert!(
+                dkv_launch.zeroed_output_indices.contains(&1) && dkv_launch.zeroed_output_indices.contains(&2),
+                "sm_{}{} gqa_splits bwd must pre-zero dK/dV outputs (1, 2), got {:?}",
+                dev.sm_major,
+                dev.sm_minor,
+                dkv_launch.zeroed_output_indices
+            );
         }
     }
 }

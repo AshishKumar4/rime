@@ -324,6 +324,10 @@ pub struct AttentionSurface {
     /// Forward decode over a cache: place batch rows on `grid.x` (`<= CUDA_MAX_GRID_X`) and query tiles on `grid.y`
     /// (`<= 65535`) when `batch > 65535`, while keeping natural `[q_blks, batch, z]` whenever `batch <= 65535`.
     pub batch_on_x: bool,
+    /// Backward (`!walks_keys`, `!deterministic`, `!bias_grads`): split `gqa_ratio` query heads across this many
+    /// CTAs (`0` or `1` = unsplit; `> 1` must divide `gqa_ratio`), each CTA writing its partial `dK`/`dV` once at
+    /// epilogue via atomic adds into pre-zeroed `dK`/`dV` outputs (`zeroed_ret_indices`).
+    pub gqa_splits: u32,
 }
 
 impl Default for AttentionSurface {
@@ -355,6 +359,7 @@ impl Default for AttentionSurface {
             split_grads: false,
             separate_dq: false,
             batch_on_x: false,
+            gqa_splits: 0,
         }
     }
 }
@@ -363,6 +368,13 @@ impl AttentionSurface {
     /// Whether a carried sum of values is in the output before the first key.
     pub fn starts_with_values(&self) -> bool {
         matches!(self.carried, Some(Carried { values: true }))
+    }
+
+    /// Whether prefill/backward attention executes tensor-core MMA (true everywhere except default
+    /// output-form delta `delta && !delta_products && !accurate`, matching `attention/plan.rs:2562`
+    /// and `attention/bwd.rs:9939`).
+    pub const fn uses_tensor_core(&self) -> bool {
+        !(self.delta && !self.delta_products) || self.accurate
     }
 
     /// Whether each row starts from a state: a sink, a carried state, or both.
@@ -572,7 +584,10 @@ pub(super) fn surface_params(spec: &AttentionCodegenSpec) -> Vec<PtxParam> {
 
 /// The registers the surface's PTX uses, for row slots `slots` (`"0"`, or `"0"` and `"1"` for two-row fragments).
 pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> Vec<PtxRegDecl> {
-    let u32s: Vec<String> = ["%r_batch", "%r_q_head", "%r_kv_head"].map(String::from).to_vec();
+    let mut u32s: Vec<String> = ["%r_batch", "%r_q_head", "%r_kv_head"].map(String::from).to_vec();
+    if spec.bwd_gqa_splits() > 1 {
+        u32s.extend(["%r_bid_dkv", "%r_dkv_head"].map(String::from));
+    }
     // The spans' registers hold signed bounds: `.b32` goes with signed and unsigned instructions alike.
     let mut b32s: Vec<String> = Vec::new();
     let mut u64s: Vec<String> = vec!["%rd_sf".into(), "%rd_sf_ptr".into(), "%rd_o_at".into()];
@@ -988,22 +1003,42 @@ pub(super) fn emit_query_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec
 /// and `(key tiles, B, Hkv)` for `[B, S, H, D]`.
 pub(super) fn emit_backward_heads(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     let kv_heads = spec.kv_heads();
+    let gqa_splits = spec.bwd_gqa_splits();
     // A deterministic backward's coordinates are those of the ticket it drew (`bwd::emit_ticket`), on every axis.
     let (y, z) = (super::bwd::grid_axis(spec, 'y'), super::bwd::grid_axis(spec, 'z'));
     match spec.surface.layout {
         AttentionLayout::Bhsd => {
-            body.push(format!("mov.u32 %r_bid_kv, {y};"));
+            if gqa_splits > 1 {
+                body.push(format!("mov.u32 %r_bid_dkv, {y};"));
+                emit_divide(body, "%r_bid_kv", "%r_bid_dkv", gqa_splits);
+            } else {
+                body.push(format!("mov.u32 %r_bid_kv, {y};"));
+            }
             if spec.reads_rows() {
                 emit_divide(body, "%r_batch", "%r_bid_kv", kv_heads);
                 body.push(format!("mul.lo.u32 %r_kv_head, %r_batch, {kv_heads};"));
                 body.push("sub.u32 %r_kv_head, %r_bid_kv, %r_kv_head;".into());
             }
         }
-        AttentionLayout::Bshd => body.extend([
-            format!("mov.u32 %r_batch, {y};"),
-            format!("mov.u32 %r_kv_head, {z};"),
-            format!("mad.lo.u32 %r_bid_kv, %r_batch, {kv_heads}, %r_kv_head;"),
-        ]),
+        AttentionLayout::Bshd => {
+            if gqa_splits > 1 {
+                body.extend([
+                    format!("mov.u32 %r_batch, {y};"),
+                    format!("mov.u32 %r_dkv_head, {z};"),
+                ]);
+                emit_divide(body, "%r_kv_head", "%r_dkv_head", gqa_splits);
+                body.extend([
+                    format!("mad.lo.u32 %r_bid_kv, %r_batch, {kv_heads}, %r_kv_head;"),
+                    format!("mad.lo.u32 %r_bid_dkv, %r_batch, {}, %r_dkv_head;", kv_heads * gqa_splits),
+                ]);
+            } else {
+                body.extend([
+                    format!("mov.u32 %r_batch, {y};"),
+                    format!("mov.u32 %r_kv_head, {z};"),
+                    format!("mad.lo.u32 %r_bid_kv, %r_batch, {kv_heads}, %r_kv_head;"),
+                ]);
+            }
+        }
     }
 }
 
@@ -2691,9 +2726,6 @@ pub(super) fn carried_alpha(spec: &AttentionCodegenSpec, slot: &str) -> Option<S
     (spec.surface.sinks.is_some() && spec.surface.starts_with_values()).then(|| format!("%f_sf_al{slot}"))
 }
 
-/// `ln 2` and `1 / ln 2` as `f32` bits.
-const LN2: &str = "0f3F317218";
-
 /// The gate's registers `emit_gate_act` takes, with those its callers add.
 pub(super) const GATE_ACT_F32S: [&str; 8] = ["%f_gx", "%f_ga", "%f_gd", "%f_gs", "%f_gn", "%f_gt0", "%f_gt1", "%f_gt2"];
 pub(super) const GATE_ACT_PREDS: [&str; 2] = ["%p_gz", "%p_gneg"];
@@ -2742,18 +2774,9 @@ pub(super) fn emit_gate_act(body: &mut Vec<String>, act: GateAct, slope: bool) {
                 sigmoids(body);
                 body.push("mov.f32 %f_gd, %f_gs;".into());
             }
-            body.extend([
-                "sub.f32 %f_gt2, %f_gt1, 0f3F800000;".into(),
-                "setp.eq.f32 %p_gz, %f_gt2, 0f00000000;".into(),
-                "lg2.approx.ftz.f32 %f_gt1, %f_gt1;".into(),
-                "div.approx.f32 %f_gt2, %f_gt0, %f_gt2;".into(),
-                "mul.f32 %f_gt1, %f_gt1, %f_gt2;".into(),
-                // Where `1 + u` rounds to 1, `log2(1 + u) = u log2 e`.
-                format!("@%p_gz mul.f32 %f_gt1, %f_gt0, {LOG2E};"),
-            ]);
-            if !base2 {
-                body.push(format!("mul.f32 %f_gt1, %f_gt1, {LN2};"));
-            }
+            crate::codegen::rows::primitives::emit_log1p_unit_f32(
+                body, "%f_gt0", "%f_gt1", "%f_gt2", "%p_gz", base2,
+            );
             body.extend(["max.f32 %f_ga, %f_gx, 0f00000000;".into(), "add.f32 %f_ga, %f_ga, %f_gt1;".into()]);
         }
     }

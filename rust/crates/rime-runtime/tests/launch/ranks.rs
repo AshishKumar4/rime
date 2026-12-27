@@ -115,6 +115,94 @@ fn symmetric_windows_follow_collective_offsets_across_graphs() {
     assert_sound(&mut driver);
 }
 
+/// Rank 2 can reach the second sum before rank 0 reaches the first.
+/// Rank 1 takes part in both. Neither transfer can wait for an unrelated
+/// rank, and the two arrivals of rank 1 must never substitute for each other.
+#[test]
+fn callbacks_between_overlapping_collectives() {
+    use rime_runtime::Rendezvous;
+    use std::sync::Barrier;
+
+    struct Delay<'a>(usize, &'a Barrier);
+    impl Host for Delay<'_> {
+        fn send(&self, channel: i64, _: &[u8]) -> Result<(), String> {
+            if matches!((self.0, channel), (0, 1) | (2, 2)) { self.1.wait(); }
+            Ok(())
+        }
+        fn receive(&self, _: i64, _: &mut [u8]) -> Result<(), String> { unreachable!() }
+    }
+
+    let mut driver = Driver::take();
+    let mut ranks = on_ranks(3, |mut rank| {
+        let groups = rank.join(&[&[0, 1], &[1, 2]]);
+        let value = rank.words(&[rank.number as u32 + 1]);
+        let mut step = Step::new();
+        let slot = step.tensor(&value);
+        for (channel, group) in (1..).zip(groups) {
+            step.transfer(channel, None, true).unwrap();
+            if let Some(group) = group { step.collective(&group, SUM, &[(slot, slot)]).unwrap(); }
+        }
+        let graph = rank.compile(step).unwrap();
+        (graph, value, Arc::new(Mutex::new(rank.stream)))
+    });
+    Graph::coordinate(&mut ranks.iter_mut().map(|(graph, _, _)| graph).collect::<Vec<_>>()).unwrap();
+    let queues = ranks.iter().map(|(_, _, queue)| queue.clone()).collect();
+    let batch = Rendezvous::new(Arc::default(), queues, || panic!("group failed"));
+    let gate = Barrier::new(2);
+    std::thread::scope(|scope| {
+        for (rank, (graph, value, queue)) in ranks.iter_mut().enumerate() {
+            let (gate, batch) = (&gate, &batch);
+            scope.spawn(move || {
+                let host = Delay(rank, gate);
+                // SAFETY: each rank has its own data and stream. All three
+                // run the coordinated graphs with the same rendezvous.
+                let mut stream = unsafe { Stream::replay_hosted(queue, graph, &[], Some(&host), Some((batch, rank))) }.unwrap();
+                assert_eq!(value.to_host::<u32>(&mut stream).unwrap(), [if rank == 0 { 3 } else { 6 }]);
+            });
+        }
+    });
+    drop(ranks);
+    assert_sound(&mut driver);
+}
+
+#[test]
+fn collective_reservations_follow_all_live_graphs() {
+    let mut driver = Driver::take();
+    on_ranks(2, |mut rank| {
+        rank.gpu.share_workspace().unwrap();
+        let world = rank.world();
+        let gpu = rank.gpu.clone();
+        let mapped = || gpu.workspace_bytes().unwrap();
+        let mut bucket = |words| {
+            let mut step = Step::new();
+            let buffer = step.workspace(BufferDType::U32, &[words]).unwrap();
+            step.zero(buffer).unwrap();
+            step.collective(&world, SUM, &[(buffer, buffer)]).unwrap();
+            rank.compile(step).unwrap()
+        };
+        let small = bucket(1);
+        let page = mapped();
+        assert!(page > 0);
+        let large = bucket(page / 4 + 1);
+        assert_eq!(mapped(), 3 * page);
+        let alias = bucket(1);
+        drop(large);
+        assert_eq!(mapped(), page);
+        drop(small);
+        assert_eq!(mapped(), page);
+        drop(alias);
+        assert_eq!(mapped(), 0);
+        let large = bucket(page / 4 + 1);
+        let alias = bucket(1);
+        assert_eq!(mapped(), 2 * page);
+        drop(alias);
+        assert_eq!(mapped(), 2 * page);
+        drop(large);
+        assert_eq!(mapped(), 0);
+    });
+    assert_sound(&mut driver);
+}
+
 #[test]
 fn collectives_leave_each_rank_what_it_should_have() {
     let mut driver = Driver::take();

@@ -28,5 +28,5 @@ pub use subbyte::{
 };
 pub use swizzle::{
     ComposedLayout, SmemMatrixDesc, Swizzle, SwizzleMode, TmaSwizzle, box_address,
-    decode_smem_matrix_desc, encode_smem_matrix_desc, encode_tcgen05_smem_desc,
+    decode_smem_matrix_desc, encode_smem_matrix_desc, encode_tcgen05_smem_desc, encode_tcgen05_smem_desc_abs,
 };

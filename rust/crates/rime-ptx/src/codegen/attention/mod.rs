@@ -398,6 +398,21 @@ impl AttentionCodegenSpec {
         matches!(self.direction, AttentionDirection::BackwardDkvDq) && !self.surface.dq_only
     }
 
+    /// Number of CTAs splitting `gqa_ratio` query heads per key tile on a query-walking backward (`1` = unsplit).
+    pub(super) const fn bwd_gqa_splits(&self) -> u32 {
+        if self.makes_key_grads() && !self.surface.delta && self.surface.gqa_splits > 1 {
+            self.surface.gqa_splits
+        } else {
+            1
+        }
+    }
+
+    /// Query heads walked sequentially by each CTA on a query-walking backward (`gqa_ratio / bwd_gqa_splits()`).
+    pub(super) const fn bwd_gqa_group(&self) -> u32 {
+        let splits = self.bwd_gqa_splits();
+        if splits > 1 { self.gqa_ratio / splits } else { self.gqa_ratio }
+    }
+
     /// Whether each tile of keys of a Blackwell backward takes two CTAs (`backward_columns`): one accumulates `dV`, the
     /// other `dK` and `dQ`. A backward of the queries alone holds neither.
     pub(super) fn splits_key_gradients(&self) -> bool {
@@ -518,7 +533,7 @@ impl AttentionCodegenSpec {
             self.walk_mask(),
             self.tile_tokens(),
             self.block_kv,
-            self.gqa_ratio,
+            self.bwd_gqa_group(),
         )
     }
 
@@ -860,7 +875,8 @@ pub fn plan_attention_with_facts(
             normalized_spec.surface.split_grads,
             normalized_spec.surface.accurate,
         )?;
-        let (delta_smem, delta_tmem) = (resources.smem_bytes, resources.tmem_columns);
+        let (delta_smem, delta_tmem, delta_threads) =
+            (resources.smem_bytes, resources.tmem_columns, resources.threads_per_block);
         let delta_req = IsaRequest {
             target_sm: normalized_spec.target_sm,
             mma_dtype: normalized_spec.dtype,
@@ -870,7 +886,7 @@ pub fn plan_attention_with_facts(
             stages: 1,
             smem_bytes: delta_smem,
             tmem_columns: delta_tmem,
-            threads_per_block: 128,
+            threads_per_block: delta_threads,
             cluster_ctas: 1,
             allow_nonportable_cluster: false,
             uses_tma: false,
@@ -882,7 +898,7 @@ pub fn plan_attention_with_facts(
         let delta_plan = legalize_nvidia_request_with_facts(delta_req, facts)
             .map_err(AttentionPlanError::Legalize)?;
         let mut formal_abi =
-            build_attention_formal_abi(&normalized_spec, &delta_plan, delta_smem, 128, false)
+            build_attention_formal_abi(&normalized_spec, &delta_plan, delta_smem, delta_threads, false)
                 .map_err(EmitError::<AttentionPlanError>::Internal)?;
         let heads = if normalized_spec.surface.layout == AttentionLayout::Bshd {
             normalized_spec.surface.heads
@@ -899,7 +915,7 @@ pub fn plan_attention_with_facts(
             formal_abi,
             smem_bytes: delta_smem,
             tmem_columns: delta_tmem,
-            threads_per_block: 128,
+            threads_per_block: delta_threads,
             uses_tma: false,
             normalized_spec,
         });
@@ -907,6 +923,9 @@ pub fn plan_attention_with_facts(
     let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
         normalized_spec.to_isa_request().map_err(AttentionPlanError::Legalize)?;
     let plan = legalize_nvidia_request_with_facts(req, facts).map_err(AttentionPlanError::Legalize)?;
+    if !bwd::supports_gqa_splits(&normalized_spec, plan.family, threads_per_block) {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
+    }
     if !forward
         && bwd::walk_adds_dq(&normalized_spec)
         && !bwd::single_pass_query_rope_supported(&normalized_spec, plan.family, threads_per_block)
@@ -1019,7 +1038,13 @@ fn emit_attention_delta_ptx(
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
     let spec = &planned.normalized_spec;
     let (family, _) = spec.tile_family().map_err(AttentionPlanError::Legalize)?;
-    let kernel = bwd::build_attention_delta_kernel(spec, family, attention_params(spec, false), planned.tmem_columns);
+    let kernel = bwd::build_attention_delta_kernel(
+        spec,
+        family,
+        attention_params(spec, false),
+        planned.tmem_columns,
+        planned.threads_per_block,
+    );
     certify_kernel(
         Emitter::AttentionBackward,
         facts,
@@ -1546,15 +1571,30 @@ fn build_attention_formal_abi(
         } else {
             1
         };
+        let gqa_splits = spec.bwd_gqa_splits();
         (
             [
                 GridDimRule::CeilDivArgDim { arg: k, dim: 1, div: spec.block_kv, mul: ctas },
-                GridDimRule::EqArgDim { arg: k, dim: 0 },
-                GridDimRule::Fixed(if tokens { kv_heads } else { 1 }),
+                if tokens || gqa_splits == 1 {
+                    GridDimRule::EqArgDim { arg: k, dim: 0 }
+                } else {
+                    GridDimRule::CeilDivArgDim { arg: k, dim: 0, div: 1, mul: gqa_splits }
+                },
+                GridDimRule::Fixed(if tokens { kv_heads * gqa_splits } else { 1 }),
             ],
             [1, 1, 1],
         )
     };
+
+    let mut zeroed_ret_indices = Vec::new();
+    if !forward && bwd::walk_adds_dq(spec) && !surface.delta && bwd::caller_two_passes(&surface) {
+        zeroed_ret_indices.push(0);
+    }
+    if !forward && spec.bwd_gqa_splits() > 1 {
+        let dk_ret = u8::from(bwd::writes_dq(spec));
+        zeroed_ret_indices.push(dk_ret);
+        zeroed_ret_indices.push(dk_ret + 1);
+    }
 
     Ok(FormalKernelAbi {
         param_roles: roles,
@@ -1564,11 +1604,7 @@ fn build_attention_formal_abi(
         ret_specs: rets,
         scratch_specs,
         allowed_aliases: aliases,
-        zeroed_ret_indices: if !forward && bwd::walk_adds_dq(spec) && !surface.delta && bwd::caller_two_passes(&surface) {
-            vec![0]
-        } else {
-            Vec::new()
-        },
+        zeroed_ret_indices,
         required_block: [threads_per_block, 1, 1],
         required_cluster,
         grid_rules,
@@ -2470,7 +2506,7 @@ pub(super) fn emit_tf32_split(body: &mut Vec<String>, regs: &[&str], prefix: &st
 /// bits, which a carry takes into the exponent, before the tensor cores drop the 13 bits past TF32's 10, truncating
 /// toward zero. A NaN keeps its bits, where the carry could make an infinity of it, or of NVIDIA's canonical
 /// `0x7fffffff` a zero; an infinity's 13 bits are zero.
-pub(super) fn emit_tf32_nearest(body: &mut Vec<String>, regs: &[&str]) {
+pub(crate) fn emit_tf32_nearest(body: &mut Vec<String>, regs: &[&str]) {
     for reg in regs {
         body.extend([format!("setp.nan.f32 %p_tf_nan, {reg}, {reg};"), format!("@!%p_tf_nan add.u32 {reg}, {reg}, 4096;")]);
     }
@@ -2487,7 +2523,7 @@ pub(super) fn rounds_tiles(spec: &AttentionCodegenSpec) -> bool {
 /// place, 16 bytes a thread at a time over `threads` threads (`emit_tf32_nearest`'s rounding, with the 13 bits past
 /// TF32's 10 cleared so that a word stays the fp32 number it stands for, and so is rounded again as it is): once a tile,
 /// where every warp's products read it. The caller orders the stores before the products' loads.
-pub(super) fn emit_tf32_round_tile(body: &mut Vec<String>, (base, bytes): (&str, u32), (tid, threads): (&str, u32), tag: &str) {
+pub(crate) fn emit_tf32_round_tile(body: &mut Vec<String>, (base, bytes): (&str, u32), (tid, threads): (&str, u32), tag: &str) {
     body.extend([
         format!("shl.b32 %r_tf_at, {tid}, 4;"),
         format!("L_TF_{tag}:"),
@@ -10659,7 +10695,9 @@ mod tests {
         }
         let k = vec![0.0f32; skv * hd];
         let v = vec![64.0f32; skv * vd];
-        let mut d_o = vec![1.0f32; sq * vd];
+        // Baseline `dO = 128` keeps tile 0 below growth (`dS = 512 <= 32768`) while giving tile 0
+        // a 2.96% share of `sum_do` (above the 1% tolerance if tile-0 rescaling were lost).
+        let mut d_o = vec![128.0f32; sq * vd];
         for qi in 112..128 {
             for c in 0..vd {
                 d_o[qi * vd + c] = 16384.0;
@@ -10725,7 +10763,7 @@ mod tests {
         let got_dk = read_f32s(&res.buffers[7]);
         let got_dv = read_f32s(&res.buffers[8]);
         let p = 1.0f64 / (skv as f64);
-        let sum_do = 112.0f64 * 1.0 + 16.0f64 * 16384.0;
+        let sum_do = 112.0f64 * 128.0 + 16.0f64 * 16384.0;
         let sum_ds = p * (vd as f64) * 64.0 * scale * sum_do;
         for ki in 0..skv {
             for c in 0..hd {
@@ -10745,6 +10783,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Regression witness: `mma.sync` (`sm_80` 32x32, `D=Dv=64`, 2 column groups of 32 cols with granule 8)
+    /// cannot apply non-interleaved `rotary_dim=64` key RoPE in registers because pairs cross the 32-col
+    /// partition boundary; `supports_gqa_splits` must reject `gqa_splits > 1` (preventing an inter-CTA race
+    /// during post-store global RoPE pullback), while `gqa_splits = 1` remains accepted.
+    #[test]
+    fn gqa_splits_rejects_cross_part_mma_sync_key_rope() {
+        let sm80 = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
+        for swizzle in [SwizzleMode::None, SwizzleMode::B128] {
+            let base = AttentionCodegenSpec {
+                symbol: "rime_test_sm80_cross_part_rope".into(),
+                target_sm: TargetSm::Sm80,
+                direction: AttentionDirection::BackwardDkvDq,
+                dtype: MmaDType::Bf16,
+                block_q: 32,
+                block_kv: 32,
+                head_dim: 64,
+                value_dim: 64,
+                stages: 2,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                gqa_ratio: 4,
+                swizzle,
+                surface: AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 8,
+                    rope_pullback: Some(RopePullback {
+                        rope: Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: false },
+                        query: false,
+                        key: true,
+                    }),
+                    gqa_splits: 2,
+                    ..AttentionSurface::default()
+                },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            assert!(
+                matches!(plan_attention_with_facts(&base, sm80), Err(EmitError::Plan(AttentionPlanError::TileUnsupportedOnFamily))),
+                "sm_80 cross-part key RoPE with gqa_splits=2 (swizzle={swizzle:?}) must be rejected"
+            );
+            let unsplit = AttentionCodegenSpec {
+                surface: AttentionSurface { gqa_splits: 0, ..base.surface },
+                ..base
+            };
+            assert!(
+                plan_attention_with_facts(&unsplit, sm80).is_ok(),
+                "sm_80 cross-part key RoPE unsplit (swizzle={swizzle:?}) must remain accepted"
+            );
+        }
+        // Sliding-window `window=1` with `gqa_ratio=4, gqa_splits=4` walks only 1 tile per CTA (not 4),
+        // so `most_tiles()` and `plan_attention_with_facts` must cap stages to 1.
+        let win1_split = AttentionCodegenSpec {
+            symbol: "rime_test_win1_gqa_split4".into(),
+            target_sm: TargetSm::Sm90a,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::Bf16,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: 64,
+            value_dim: 64,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::SlidingWindow { window_size: 1 },
+            softcap: false,
+            gqa_ratio: 4,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface { layout: AttentionLayout::Bshd, heads: 8, gqa_splits: 4, ..AttentionSurface::default() },
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        assert_eq!(win1_split.most_tiles(), 1);
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let planned = plan_attention_with_facts(&win1_split, h100).unwrap();
+        assert_eq!(planned.normalized_spec.stages, 1);
     }
 }
 

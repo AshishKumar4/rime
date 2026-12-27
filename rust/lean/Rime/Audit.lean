@@ -659,7 +659,7 @@ def guarantees : List Guarantee := [
       `core.num.U8.is_ascii_alphanumeric] },
   { entry := `rime_ptx.codegen.loops.stream_waves,
     proof := `Rime.Ptx.stream_waves_spec
-    domain := "positive SM count and rate denominator, every latency and rate numerator: least whole waves covering the bandwidth-delay product with four 16-byte loads in flight per thread" },
+    domain := "positive SM count, rate denominator and outstanding bytes per thread, every latency and rate numerator: least whole waves covering the bandwidth-delay product" },
   { entry := `rime_ptx.codegen.legalize.isa_family_for,
     proof := `Rime.Ptx.isa_family_for_spec
     domain := "every TargetSm: exact NVIDIA ISA family without silently promoting non-arch-accelerated SM90+/SM100+/SM120+" },
@@ -920,6 +920,11 @@ def guarantees : List Guarantee := [
       every needed order and starts each as early as any start times that do, however long the \
       operations take; and leaving out any wait loses an order. How the operations are given their order \
       in the program, and what engines they queue for, is not modelled" },
+  { entry := `rime_graph.check.check,
+    proof := `Rime.Graph.accepted_cycle_bound
+    domain := "given per-operation and whole-program demands with NV.Bounds port and issue histories, \
+      the larger of the aggregate service floor and the dependency-path floor bounds all legal \
+      completion times, and a feasible execution attaining that bound is optimal for the same program" },
   { entry := `rime_graph.check.check,
     proof := `Rime.Graph.accepted_overlap
     domain := "if a prefetch witness meets the program's dependencies at the earliest compute starts \

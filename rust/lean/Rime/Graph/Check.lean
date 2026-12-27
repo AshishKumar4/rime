@@ -1266,6 +1266,113 @@ theorem accepted_soonest (p : Program) (plan : Plan) (hfit : Fits p) :
   WP.spec_mono (check_spec p plan hfit) fun _ hr hok =>
     ⟨(hr.mp hok).optimal, fun _ _ hw => ((hr.mp hok).no_wait_spare hw).2⟩
 
+/-! ## Hardware bounds for an accepted graph -/
+
+namespace Cycles
+
+open NV.Bounds
+open Rime.Schedule.Pipeline (Times largest largest_le)
+
+/-- An unavoidable amount of work on a rate-limited port, or a
+number of issues on a pipelined engine. The scope of a demand can
+be a single operation or one resource shared by the entire graph. -/
+inductive Demand
+  | port (capacity : Capacity) (units : ℕ)
+  | pipe (instances interval issues : ℕ)
+
+def Demand.ticks : Demand → ℕ
+  | .port capacity units => capacity.minCycles units
+  | .pipe instances interval issues => pipeCycles instances interval issues
+
+/-- The engine's actual service history. A pipelined operation
+may finish issuing before its last use of the execution pipe ends. -/
+def Demand.served (duration : ℕ) : Demand → Prop
+  | .port capacity units =>
+    0 < capacity.instances * capacity.rate.units ∧
+      ∃ use : Use capacity duration, units ≤ use.units
+  | .pipe instances interval issues =>
+    0 < instances ∧ 0 < interval ∧
+      ∃ use : Slots instances interval duration, issues ≤ use.count
+
+def floorOf (work : List Demand) : ℕ := largest (work.map Demand.ticks)
+
+theorem service_floor {work : List Demand} {duration : ℕ}
+    (evidence : ∀ d ∈ work, d.served duration) : floorOf work ≤ duration := by
+  apply largest_le
+  intro cycles present
+  obtain ⟨d, hd, rfl⟩ := List.mem_map.mp present
+  cases d with
+  | port c units =>
+    obtain ⟨pos, use, enough⟩ := evidence (.port c units) hd
+    exact use.time_ge pos enough
+  | pipe n interval issues =>
+    obtain ⟨positive, intervalPos, use, enough⟩ := evidence (.pipe n interval issues) hd
+    exact use.time_ge positive intervalPos enough
+
+/-- Each operation gets the maximum of its individual hardware bounds.
+No service history has to serialize independent engines. -/
+def minimum (work : ℕ → List Demand) : Times where
+  busy := fun _ => 0
+  done := fun i => floorOf (work i)
+  busy_le_done := fun _ => Nat.zero_le _
+
+/-- A lower bound for the step is the maximum of its total resource
+demand and the earliest possible finish of any operation. Using
+both catches independent loads that contend for the same DRAM port
+as well as dependent operations using different resources. -/
+noncomputable def stepBound (p : Program) (plan : Plan)
+    (work : ℕ → List Demand) (total : List Demand) : ℕ :=
+  let t := minimum work
+  let start := soonest p.ops.val.length (Waits plan) t
+  max (floorOf total) (largest ((List.range p.ops.val.length).map fun i => start i + t.done i))
+
+/-- A feasible execution gives the dependency order and a completion
+deadline for every operation. Its histories must cover the stated
+demands. In particular a byte served from cache cannot be charged as
+a compulsory DRAM read without a separate justification. -/
+def Finishes (p : Program) (work : ℕ → List Demand) (total : List Demand) (deadline : ℕ) : Prop :=
+  ∃ (t : Times) (s : ℕ → ℕ), Respects t (Needs p) s ∧
+    (∀ i < p.ops.val.length, s i + t.done i ≤ deadline) ∧
+    (∀ i < p.ops.val.length, ∀ d ∈ work i, d.served (t.done i)) ∧
+    ∀ d ∈ total, d.served deadline
+
+theorem lower {p : Program} {plan : Plan} (valid : Valid p plan)
+    {work : ℕ → List Demand} {total : List Demand} {deadline : ℕ}
+    (run : Finishes p work total deadline) : stepBound p plan work total ≤ deadline := by
+  obtain ⟨t, s, respects, ends, localWork, globalWork⟩ := run
+  have perOp : ∀ i < p.ops.val.length, (minimum work).done i ≤ t.done i :=
+    fun i hi => service_floor (localWork i hi)
+  have deps : Respects (minimum work) (Needs p) s := by
+    intro i j needs
+    exact (Nat.add_le_add (Nat.le_refl (s i)) (perOp i (needs.1.trans needs.2.1))).trans (respects i j needs)
+  have starts := (valid.optimal (minimum work)).2 s deps
+  refine max_le (service_floor globalWork) (largest_le ?_)
+  intro finish present
+  obtain ⟨i, hi, rfl⟩ := List.mem_map.mp present
+  have inside := List.mem_range.mp hi
+  exact (Nat.add_le_add (starts i) (perOp i inside)).trans (ends i inside)
+
+end Cycles
+
+/-- A checked plan's hardware bound holds for all executions of
+the program respecting its dependencies and resource requirements,
+including schedules with different waits. A feasible execution meeting
+the bound is optimal among them, even with different operation times. -/
+theorem accepted_cycle_bound (p : Program) (plan : Plan) (hf : Fits p) :
+    check.check p plan ⦃ r => r = .Ok () →
+      ∀ work total,
+        let bound := Cycles.stepBound p plan work total
+        (∀ deadline, Cycles.Finishes p work total deadline → bound ≤ deadline) ∧
+        ∀ actual, Cycles.Finishes p work total actual → actual ≤ bound →
+          actual = bound ∧ ∀ other, Cycles.Finishes p work total other → actual ≤ other ⦄ := by
+  refine WP.spec_mono (check_spec p plan hf) ?_
+  intro r hr ok work total bound
+  have valid := hr.mp ok
+  refine ⟨fun _ run => Cycles.lower valid run, ?_⟩
+  intro actual run attained
+  exact ⟨Nat.le_antisymm attained (Cycles.lower valid run),
+    fun _ other => attained.trans (Cycles.lower valid other)⟩
+
 /-- Execution times with just the selected communication removed. All
 producer, reuse and ordered-link dependencies remain in the graph. -/
 def withoutTransfers (t : Rime.Schedule.Pipeline.Times) (transfer : ℕ → Bool) :

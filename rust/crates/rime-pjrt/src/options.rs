@@ -1,4 +1,5 @@
-//! What a caller asks of a compilation: the parts of XLA's `CompileOptionsProto` that mean something here.
+//! XLA protocol buffers at the PJRT boundary, including the delimited
+//! metadata preceding an IFRT executable.
 
 use crate::Error;
 
@@ -53,7 +54,7 @@ enum Field<'a> {
 }
 
 fn malformed<T>() -> Result<T, Error> {
-    Err(Error::invalid("the compile options are not a CompileOptionsProto"))
+    Err(Error::invalid("malformed XLA protocol buffer"))
 }
 
 fn varint(message: &mut &[u8]) -> Result<u64, Error> {
@@ -63,6 +64,7 @@ fn varint(message: &mut &[u8]) -> Result<u64, Error> {
             return malformed();
         };
         *message = rest;
+        if shift == 63 && *byte > 1 { return malformed(); }
         val |= u64::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
             return Ok(val);
@@ -80,6 +82,20 @@ fn take<'a>(message: &mut &'a [u8], count: u64) -> Result<&'a [u8], Error> {
     Ok(taken)
 }
 
+fn delimited<'a>(message: &mut &'a [u8]) -> Result<&'a [u8], Error> {
+    let length = varint(message)?;
+    take(message, length)
+}
+
+/// XLA's `PjRtExecutable::CommonMetadata::Serialize` writes one delimited
+/// SerializedXlaExecutableMetadata followed by the PJRT bytes verbatim.
+/// Reading a plan needs none of the IFRT-only fields or device bindings.
+pub(crate) fn ifrt_payload(mut bytes: &[u8]) -> Result<&[u8], Error> {
+    let metadata = delimited(&mut bytes)?;
+    fields(metadata, |_, _| Ok(()))?;
+    Ok(bytes)
+}
+
 /// Calls `each` with the number and content of every field of `message`.
 fn fields<'a>(
     mut message: &'a [u8],
@@ -87,13 +103,11 @@ fn fields<'a>(
 ) -> Result<(), Error> {
     while !message.is_empty() {
         let tag = varint(&mut message)?;
+        if tag >> 3 == 0 || tag > u64::from(u32::MAX) { return malformed(); }
         let field = match tag & 7 {
             0 => Field::Number(varint(&mut message)?),
             1 => take(&mut message, 8).map(|_| Field::Fixed)?,
-            2 => {
-                let len = varint(&mut message)?;
-                Field::Bytes(take(&mut message, len)?)
-            }
+            2 => Field::Bytes(delimited(&mut message)?),
             5 => take(&mut message, 4).map(|_| Field::Fixed)?,
             _ => return malformed(),
         };
