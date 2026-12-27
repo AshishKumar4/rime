@@ -4860,6 +4860,30 @@ private theorem decode_packed_heads_spec (gqa_ratio rows : Std.U32) (hrows : 1 �
       have hp1 : 1 ≤ p.val := by scalar_tac
       exact (WP.spec_ok _).mpr ⟨hp1, hp⟩
 
+@[step]
+private theorem try_decode_stage_spec
+    (tile_req : codegen.attention.plan.AttentionPlanRequest)
+    (facts : codegen.legalize.NvidiaTargetFacts)
+    (block_q block_kv stages half_smem : Std.U32) :
+    codegen.attention.plan.try_decode_stage tile_req facts block_q block_kv stages half_smem ⦃ o =>
+      match o with
+      | none => True
+      | some t => 1 ≤ t.1.val ∧
+          PrefillCandOk facts false tile_req.dtype tile_req.mask tile_req.keeps_probabilities tile_req.staged_key_bytes.val tile_req.values_in_key tile_req.makes tile_req.split_grads tile_req.accurate t.2.1 t.2.2.1
+            tile_req.head_dim tile_req.value_dim t.1 t.2.2.2 ⦄ := by
+  unfold codegen.attention.plan.try_decode_stage
+  apply WP.spec_bind (pick_prefill_spec _ facts false)
+  intro r hr
+  cases r with
+  | Err _ => dsimp only; rw [WP.spec_ok]; trivial
+  | Ok alt =>
+    dsimp only
+    rcases alt with ⟨s1, bq1, bkv1, pr1⟩
+    change (if pr1.smem_bytes ≤ half_smem then ok (some (s1, bq1, bkv1, pr1)) else ok none) ⦃ _ ⦄
+    split
+    · rw [WP.spec_ok]; exact ⟨hr.1, hr.2.2⟩
+    · rw [WP.spec_ok]; trivial
+
 /-- An occupancy-tuned decode tile (`pick_decode_tile_occupancy`) is a forward tile of the request's (`pick_prefill`), at
 least one stage deep. -/
 @[step]
@@ -4876,7 +4900,7 @@ private theorem pick_decode_tile_occupancy_spec
   apply WP.spec_bind (pick_prefill_spec tile_req facts false)
   intro r hr
   cases r with
-  | Err e => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
+  | Err _ => simp only [attn_try_branch_err, bind_ok, attn_from_residual_err, WP.spec_ok]
   | Ok val =>
     rcases val with ⟨stages, block_q, block_kv, res⟩
     simp only [attn_try_branch_ok, bind_ok]
@@ -4884,20 +4908,23 @@ private theorem pick_decode_tile_occupancy_spec
     split
     · split
       · split
-        · apply WP.spec_bind (pick_prefill_spec _ facts false)
-          intro r1 hr1
-          cases r1 with
-          | Err _ => dsimp only; rw [WP.spec_ok]; exact ⟨hr.1, hr.2.2⟩
-          | Ok alt =>
+        · step as ⟨o, ho⟩
+          cases o with
+          | some alt => dsimp only; rw [WP.spec_ok]; exact ho
+          | none =>
             dsimp only
-            rcases alt with ⟨s1, bq1, bkv1, pr1⟩
-            change (if pr1.smem_bytes ≤ half_smem
-              then ok (core.result.Result.Ok (s1, bq1, bkv1, pr1))
-              else ok (core.result.Result.Ok (stages, block_q, block_kv, res))) ⦃ _ ⦄
             split
-            · rw [WP.spec_ok]; exact ⟨hr1.1, hr1.2.2⟩
+            · step as ⟨o1, ho1⟩
+              cases o1 with
+              | some alt => dsimp only; rw [WP.spec_ok]; exact ho1
+              | none => dsimp only; rw [WP.spec_ok]; exact ⟨hr.1, hr.2.2⟩
             · rw [WP.spec_ok]; exact ⟨hr.1, hr.2.2⟩
-        · rw [WP.spec_ok]; exact ⟨hr.1, hr.2.2⟩
+        · split
+          · step as ⟨o, ho⟩
+            cases o with
+            | some alt => dsimp only; rw [WP.spec_ok]; exact ho
+            | none => dsimp only; rw [WP.spec_ok]; exact ⟨hr.1, hr.2.2⟩
+          · rw [WP.spec_ok]; exact ⟨hr.1, hr.2.2⟩
       · rw [WP.spec_ok]; exact ⟨hr.1, hr.2.2⟩
     · rw [WP.spec_ok]; exact ⟨hr.1, hr.2.2⟩
 
@@ -4980,21 +5007,26 @@ private theorem pick_decode_key_tile_spec
       | Ok t => exact (WP.spec_ok _).mpr hfound
       | Err _ => exact pick_decode_tile_occupancy_spec tile_req facts
 
-/-- A decode's tile has one warpgroup's rows or two (`decode_rows`). -/
+/-- A decode's tile has one, two, or four warpgroups of rows (`decode_rows`). -/
 @[step]
 private theorem decode_rows_spec (family : codegen.legalize.NvidiaIsaFamily) (gqa_ratio seq_q value_dim : Std.U32) :
-    codegen.attention.plan.decode_rows family gqa_ratio seq_q value_dim ⦃ r => 64 ≤ r.val ∧ r.val ≤ 128 ⦄ := by
+    codegen.attention.plan.decode_rows family gqa_ratio seq_q value_dim ⦃ r => 64 ≤ r.val ∧ r.val ≤ 256 ⦄ := by
   unfold codegen.attention.plan.decode_rows
   simp only [lift, bind_ok, core.num.U64.saturating_mul]
-  cases family <;> simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
-  all_goals first
-    | (rw [WP.spec_ok]; scalar_tac)
-    | (split <;> rw [WP.spec_ok] <;> scalar_tac)
-    | (step as ⟨hold⟩
-       split
-       · split <;> rw [WP.spec_ok] <;> scalar_tac
-       · rw [WP.spec_ok]
-         scalar_tac)
+  cases family
+  · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]; rw [WP.spec_ok]; scalar_tac
+  · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
+    step as ⟨hold⟩
+    split
+    · split <;> rw [WP.spec_ok] <;> scalar_tac
+    · rw [WP.spec_ok]; scalar_tac
+  · simp only [↓reduceIte, bind_ok]
+    split
+    · split
+      · rw [WP.spec_ok]; scalar_tac
+      · split <;> rw [WP.spec_ok] <;> scalar_tac
+    · split <;> rw [WP.spec_ok] <;> scalar_tac
+  · simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]; rw [WP.spec_ok]; scalar_tac
 
 @[step]
 private theorem decode_tile_rows_spec (req : codegen.attention.plan.AttentionPlanRequest)

@@ -11643,10 +11643,13 @@ mod tests {
         };
         let p_b200_1 = crate::codegen::attention::plan::derive_attention_plan(decode_req(1), b200).unwrap();
         let p_b200_32 = crate::codegen::attention::plan::derive_attention_plan(decode_req(32), b200).unwrap();
-        assert_eq!((p_b200_1.block_q, p_b200_1.block_kv), (64, 64));
-        assert!(p_b200_1.smem_bytes <= b200.max_smem_bytes / 2, "B200 Sq=1 page64 decode must fit 2 CTAs/SM");
+        let p_b200_64 = crate::codegen::attention::plan::derive_attention_plan(decode_req(64), b200).unwrap();
+        assert_eq!((p_b200_1.block_q, p_b200_1.block_kv, p_b200_1.stages), (64, 64, 3));
+        assert!(p_b200_1.smem_bytes <= b200.max_smem_bytes / 2, "B200 Sq=1 page64 decode must fit 2 CTAs/SM at st=3");
         assert_eq!((p_b200_32.block_q, p_b200_32.block_kv, p_b200_32.stages), (128, 64, 2));
         assert!(p_b200_32.smem_bytes <= b200.max_smem_bytes / 2, "B200 Sq=32 page64 decode must fit 2 CTAs/SM");
+        assert_eq!((p_b200_64.block_q, p_b200_64.block_kv), (256, 64));
+        assert!(p_b200_64.stages >= 3, "B200 Sq=64 admission must keep 3+ stages on 256x64");
 
         let h100_f = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let p_h100_1 = crate::codegen::attention::plan::derive_attention_plan(decode_req(1), h100_f).unwrap();

@@ -868,13 +868,22 @@ pub const fn hopper_rows_hold_values(block_q: u32, block_kv: u32, value_dim: u32
 
 /// The rows of a forward tile that decodes `seq_q` queries of each of a group's `gqa_ratio` heads on `family`:
 /// 64 rows when the packed queries fit one 64-row tile (halving Blackwell `tcgen05` M-tile Q SMEM, softmax work,
-/// and TMEM pressure for higher occupancy), else 128 on Blackwell and on Hopper where registers hold the values.
+/// and TMEM pressure for 2-CTA/SM residency), 256 rows on Blackwell when `packed_queries > 128` and `value_dim <= 128`
+/// (2 softmax warpgroups sharing one K/V ring to halve K/V reads on multi-query admission), else 128 on Blackwell and
+/// on Hopper where registers hold the values.
 const fn decode_rows(family: NvidiaIsaFamily, gqa_ratio: u32, seq_q: u32, value_dim: u32) -> u32 {
     let packed_queries = (gqa_ratio as u64).saturating_mul(seq_q as u64);
-    if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) && packed_queries > 64
-        || matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
-            && hopper_rows_hold_values(128, 128, value_dim)
-            && packed_queries > 64
+    if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        if packed_queries > 128 && value_dim <= 128 {
+            256
+        } else if packed_queries > 64 {
+            128
+        } else {
+            64
+        }
+    } else if matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+        && hopper_rows_hold_values(128, 128, value_dim)
+        && packed_queries > 64
     {
         128
     } else {
@@ -910,8 +919,31 @@ pub const fn decode_pages_line_up(page_size: u32, block_kv: u32) -> bool {
         || block_kv.is_multiple_of(page_size) && page_size.is_multiple_of(8)
 }
 
-/// Picks a decode tile via `pick_prefill`, preferring 2 stages when 3+ stages would drop SM occupancy
-/// from 2 CTAs/SM to 1 CTA/SM (`smem_bytes > max_smem_bytes / 2` while `stages = 2` fits `<= max_smem_bytes / 2`).
+fn try_decode_stage(
+    tile_req: AttentionPlanRequest,
+    facts: NvidiaTargetFacts,
+    block_q: u32,
+    block_kv: u32,
+    stages: u32,
+    half_smem: u32,
+) -> Option<(u32, u32, u32, PrefillResources)> {
+    let cand = AttentionPlanRequest {
+        requested_block_q: block_q,
+        requested_block_kv: block_kv,
+        requested_stages: stages,
+        ..tile_req
+    };
+    if let Ok(alt) = pick_prefill(cand, facts, false)
+        && alt.3.smem_bytes <= half_smem
+    {
+        return Some(alt);
+    }
+    None
+}
+
+/// Picks a decode tile via `pick_prefill`, preserving 2-CTA/SM SMEM residency (`<= max_smem_bytes / 2`)
+/// at the deepest ring that fits: tries 3 stages first (keeping `lookahead = 2` on Blackwell `64x64`
+/// at `115.7 KiB <= 116.2 KiB`), then 2 stages (`128x64` at `99.3 KiB`), else keeps `pick_prefill`'s tile.
 fn pick_decode_tile_occupancy(
     tile_req: AttentionPlanRequest,
     facts: NvidiaTargetFacts,
@@ -919,15 +951,14 @@ fn pick_decode_tile_occupancy(
     let tile = pick_prefill(tile_req, facts, false)?;
     let (stages, block_q, block_kv, res) = tile;
     let half_smem = facts.max_smem_bytes / 2;
-    if tile_req.requested_stages == 0 && stages > 2 && res.smem_bytes > half_smem {
-        let two = AttentionPlanRequest {
-            requested_block_q: block_q,
-            requested_block_kv: block_kv,
-            requested_stages: 2,
-            ..tile_req
-        };
-        if let Ok(alt) = pick_prefill(two, facts, false)
-            && alt.3.smem_bytes <= half_smem
+    if tile_req.requested_stages == 0 && res.smem_bytes > half_smem {
+        if stages > 3
+            && let Some(alt) = try_decode_stage(tile_req, facts, block_q, block_kv, 3, half_smem)
+        {
+            return Ok(alt);
+        }
+        if stages > 2
+            && let Some(alt) = try_decode_stage(tile_req, facts, block_q, block_kv, 2, half_smem)
         {
             return Ok(alt);
         }
