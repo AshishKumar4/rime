@@ -18,6 +18,7 @@ case "$1" in
       if [[ $source == "$sha" ]]; then
         echo "Restoring $DEPS from release run $run at $sha"
         gh run download "$run" --name "$DEPS" --dir "$RUNNER_TEMP"
+        mkdir -p "$HOME/.cache"
         tar --zstd -xf "$archive" -C "$HOME/.cache"
         exit 0
       fi
