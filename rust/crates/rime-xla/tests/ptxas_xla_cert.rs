@@ -482,8 +482,8 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
     let b300 = target(10, 3, true, 232_448, 148);
     let attn_scale_log2e = ((0.125_f64 * std::f64::consts::LOG2_E) as f32).to_bits();
 
-    // The persistent H100 grid can split the depth into FP32 sums
-    // before finishing the BF16 output. A single part stores directly.
+    // Shallow K = 512 on persistent H100 runs directly with TMA output; an explicit
+    // split exercises the two-launch FP32 sums + finish ABI alongside it.
     let kn = CertCase {
         label: "gemm_bf16_b_layout_kn_h100",
         composite: COMPOSITE_STAGE4_GEMM,
@@ -495,21 +495,21 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             ("b_layout".into(), AttrValue::Str("kn".into())),
         ],
         has_inplace_accumulator: false,
-        expect_tma: 2,
+        expect_tma: 3,
         expect_pdl: false,
         expect_aliases: Vec::new(),
-        expect_bindings: vec![
-            Operand(0), Operand(1), KernelArgBinding::Scratch { index: 0, byte_offset: 0 },
-            ScalarU32(256), ScalarU32(256), ScalarU32(512),
-            KernelArgBinding::Scratch { index: 0, byte_offset: 0 }, Res(0),
-            ScalarU32(256), ScalarU32(256), ScalarU32(512),
-        ],
+        expect_bindings: vec![Operand(0), Operand(1), Res(0), ScalarU32(256), ScalarU32(256), ScalarU32(512)],
     };
-    let mut direct = kn.clone();
-    direct.label = "gemm_bf16_b_layout_kn_h100_direct";
-    direct.attrs.push(("requested_splits".into(), AttrValue::I64(1)));
-    direct.expect_tma = 3;
-    direct.expect_bindings = vec![Operand(0), Operand(1), Res(0), ScalarU32(256), ScalarU32(256), ScalarU32(512)];
+    let mut split = kn.clone();
+    split.label = "gemm_bf16_b_layout_kn_h100_split";
+    split.attrs.push(("requested_splits".into(), AttrValue::I64(2)));
+    split.expect_tma = 2;
+    split.expect_bindings = vec![
+        Operand(0), Operand(1), KernelArgBinding::Scratch { index: 0, byte_offset: 0 },
+        ScalarU32(256), ScalarU32(256), ScalarU32(512),
+        KernelArgBinding::Scratch { index: 0, byte_offset: 0 }, Res(0),
+        ScalarU32(256), ScalarU32(256), ScalarU32(512),
+    ];
 
     let cases = vec![
         // 1. Stage 4 dense GEMM: B300 TMA + PDL, H100 SwiGLU TMA, A100 in-place accumulate.
@@ -3616,7 +3616,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             ],
         },
         kn,
-        direct,
+        split,
         // B300 NVFP4 dense + traced device-buffer tensor/column/output scales (delayed scaling).
         CertCase {
             label: "gemm_nvfp4_traced_dev_scales_b300",

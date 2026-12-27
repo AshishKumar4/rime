@@ -1458,6 +1458,18 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
     )
     assert plan_ok["admitted"] is True and plan_ok["plan_digest"] is not None
     assert plan_ok["output_dims"] == [[[[0, 0]], [[0, 1]]], [[[0, 0]]]]
+    # A direct output implies one part even when the device could run more.
+    product = rime.codegen_plan_xla_composite(
+        "sm_103a", "rime.splitk_gemv",
+        [("bf16", [4, 1024]), ("bf16", [2080, 1024])], [("bf16", [4, 2080])],
+    )
+    pinned = rime.codegen_plan_gemm_launch(
+        "sm_103a", 4, 2080, 1024, kind="gemv", persistent=False, requested_splits=1,
+    )
+    assert product["splits"] == 1 and product["seconds"] == pinned["seconds"] > 0
+    small = rime.codegen_plan_gemm_launch("sm_103a", 4, 2080, 1024, kind="gemv", sm_count=1)
+    full = rime.codegen_plan_gemm_launch("sm_103a", 4, 2080, 1024, kind="gemv")
+    assert small["splits"] == 1 < full["splits"]
 
     # Trace-time emission-free output_dims derived directly from FormalKernelAbi::ret_specs:
     # SwiGLU scales with rows, while RMSNorm backward weight partials keep an opaque group axis

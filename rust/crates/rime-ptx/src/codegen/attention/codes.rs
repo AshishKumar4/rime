@@ -19,6 +19,7 @@ pub(super) struct CodeStage {
     /// Bytes from the shared memory's start to the first area, and from one area to the next.
     pub start: u32,
     pub stride: u32,
+    alternating: bool,
     /// Bytes from an area's start to the keys' codes, the values' (`None` in the keys), and the two scales.
     pub keys: u32,
     pub values: Option<u32>,
@@ -42,7 +43,8 @@ impl CodeStage {
         };
         let stride = (rows * spec.surface.staged_key_bytes(hd, dv)).next_multiple_of(1024);
         let value_scales = key_scales + rows * key_scale_bytes;
-        Some(Self { codes, start, stride, keys: 0, values, key_scales, value_scales, key_scale_bytes, value_scale_bytes })
+        let alternating = spec.walked_tiles() > 1;
+        Some(Self { codes, start, stride, alternating, keys: 0, values, key_scales, value_scales, key_scale_bytes, value_scale_bytes })
     }
 
     /// Emits `dst =` the shared address of the area that a loader which takes stages into their tiles itself (`plan::code_areas`,
@@ -50,11 +52,21 @@ impl CodeStage {
     /// that each gather overwrites the area the loader last read, right after the wait for the tiles that reading wrote,
     /// and waits for nothing it does not need.
     pub(super) fn emit_area(&self, body: &mut Vec<String>, dst: &str, load: &str, smem: &str) {
+        if !self.alternating {
+            body.push(format!("add.u32 {dst}, {smem}, {};", self.start));
+            return;
+        }
         body.extend([
             format!("and.b32 {dst}, {load}, 1;"),
             format!("mad.lo.u32 {dst}, {dst}, {}, {smem};", self.stride),
             format!("add.u32 {dst}, {dst}, {};", self.start),
         ]);
+    }
+
+    /// The static resource plan reserves enough areas for an arbitrary
+    /// sequence. A bounded walk uses only its reachable prefix.
+    pub(super) fn unused(&self, family: crate::codegen::legalize::NvidiaIsaFamily, stages: u32) -> u32 {
+        if self.alternating { 0 } else { (super::plan::code_areas(family, stages) - 1) * self.stride }
     }
 }
 

@@ -72,49 +72,33 @@ fn row_major_layout(rank: usize) -> Vec<u32> {
 /// [`plan_region`] at those exact shapes, attributes, and hardware target, returning `Some(plan)`
 /// iff accepted.
 pub fn plan_replacement(target: DeviceTarget, rep: &Replacement) -> Option<RegionPlanResponse> {
-    let operands = rep
-        .operands
-        .iter()
-        .map(|s| {
-            Some(TensorDesc {
-                dtype: fusion_dtype_to_wire(s.dtype)?,
-                dims: s.composite_dims.clone(),
-                minor_to_major: row_major_layout(s.composite_dims.len()),
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let results = rep
-        .results
-        .iter()
-        .map(|s| {
-            Some(TensorDesc {
-                dtype: fusion_dtype_to_wire(s.dtype)?,
-                dims: s.composite_dims.clone(),
-                minor_to_major: row_major_layout(s.composite_dims.len()),
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let attrs = rep
-        .attrs
-        .iter()
-        .map(|(k, v)| (k.clone(), fusion_attr_to_wire(v)))
-        .collect();
-    let has_inplace_accumulator = rep.attrs.iter().any(|(k, v)| {
-        matches!((k.as_str(), v), ("inplace", AttrVal::Bool(true)))
-    });
-    let plan_req = RegionPlanRequest {
-        target,
-        composite_name: rep.composite_name.clone(),
-        composite_version: 1,
-        operands,
-        results,
-        attrs,
-        has_inplace_accumulator,
-    };
-    match plan_region(&plan_req) {
+    let request = replacement_request(target, rep)?;
+    match plan_region(&request) {
         Ok(PlanOutcome::Accepted(plan)) => Some(plan),
         Ok(PlanOutcome::Declined(_)) | Err(_) => None,
     }
+}
+
+fn replacement_request(target: DeviceTarget, rep: &Replacement) -> Option<RegionPlanRequest> {
+    let tensors = |slots: &[SlotShape]| {
+        slots.iter().map(|s| Some(TensorDesc {
+            dtype: fusion_dtype_to_wire(s.dtype)?,
+            dims: s.composite_dims.clone(),
+            minor_to_major: row_major_layout(s.composite_dims.len()),
+        })).collect::<Option<Vec<_>>>()
+    };
+    let has_inplace_accumulator = rep.attrs.iter().any(|(k, v)| {
+        matches!((k.as_str(), v), ("inplace", AttrVal::Bool(true)))
+    });
+    Some(RegionPlanRequest {
+        target,
+        composite_name: rep.composite_name.clone(),
+        composite_version: 1,
+        operands: tensors(&rep.operands)?,
+        results: tensors(&rep.results)?,
+        attrs: rep.attrs.iter().map(|(key, value)| (key.clone(), fusion_attr_to_wire(value))).collect(),
+        has_inplace_accumulator,
+    })
 }
 
 /// Returns whether [`plan_region`] accepts `rep` at its exact shapes, attributes, and `target`.
@@ -1486,41 +1470,48 @@ mod tests {
         };
 
         // (i) Dense bf16 + f32-master B + grouped experts + in-graph training + escaped-msq.
-        for kind in ["dense", "master", "experts", "train", "train_escaped"] {
-            let mut g = Graph::default();
-            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
-            let (_, sc) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [1024])]);
-            let (_, norm_res) = g.push_node(
+        // Single N-tile `n = 128` avoids replaying the staged norm across N tiles; wider
+        // multi-N-tile projections (`dense_wide`, `n = 1536`) decline once compulsory L2
+        // bounds stop hiding the replay cost.
+        let split_n = 128u64;
+        let push_rms_norm = |graph: &mut Graph, x: ValueId, sc: ValueId, eps: f64| {
+            graph.push_node(
                 Op::Composite {
                     name: "rime.row_norm_fwd".into(),
                     version: 1,
                     attrs: vec![
                         ("kind".into(), AttrVal::Str("rmsnorm".into())),
                         ("after_cast".into(), AttrVal::Bool(true)),
-                        ("eps".into(), AttrVal::F64(1e-6)),
+                        ("eps".into(), AttrVal::F64(eps)),
                     ],
                 },
-                vec![x[0], sc[0]],
-                vec![
-                    Shape::new(FusionDtype::Bf16, [512, 1024]),
-                    Shape::new(FusionDtype::F32, [512]),
-                ],
-            );
+                vec![x, sc],
+                vec![Shape::new(FusionDtype::Bf16, [512, 1024]), Shape::new(FusionDtype::F32, [512])],
+            )
+        };
+        let push_dense_gemm = |graph: &mut Graph, lhs: ValueId, w: ValueId, n: u64| {
+            graph.push_node(
+                Op::Composite {
+                    name: "rime.gemm".into(),
+                    version: 1,
+                    attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
+                },
+                vec![lhs, w],
+                vec![Shape::new(FusionDtype::Bf16, [512, n])],
+            ).1[0]
+        };
+        for kind in ["dense", "dense_wide", "master", "experts", "train", "train_escaped"] {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+            let (_, sc) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [1024])]);
+            let (_, norm_res) = push_rms_norm(&mut g, x[0], sc[0], 1e-6);
             let y_val = norm_res[0];
             let msq_val = norm_res[1];
             match kind {
                 "dense" => {
-                    let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1536])]);
-                    let (_, out) = g.push_node(
-                        Op::Composite {
-                            name: "rime.gemm".into(),
-                            version: 1,
-                            attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
-                        },
-                        vec![y_val, w[0]],
-                        vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
-                    );
-                    g.outputs = vec![out[0]];
+                    let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, split_n])]);
+                    let out = push_dense_gemm(&mut g, y_val, w[0], split_n);
+                    g.outputs = vec![out];
                     let p = assert_all_plan_and_compile(kind, &g, &["rime.row_norm_fwd", "rime.gemm"]);
                     assert!(p.replacements[0].attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())));
                     assert!(p.replacements[0].attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true)));
@@ -1533,33 +1524,13 @@ mod tests {
                     let mut cg = Graph::default();
                     let (_, cx) = cg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
                     let (_, csc) = cg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [1024])]);
-                    let (_, cw) = cg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1536])]);
-                    let (cnorm_id, cnorm_res) = cg.push_node(
-                        Op::Composite {
-                            name: "rime.row_norm_fwd".into(),
-                            version: 1,
-                            attrs: vec![
-                                ("kind".into(), AttrVal::Str("rmsnorm".into())),
-                                ("after_cast".into(), AttrVal::Bool(true)),
-                                ("eps".into(), AttrVal::F64(1e-5)),
-                            ],
-                        },
-                        vec![cx[0], csc[0]],
-                        vec![Shape::new(FusionDtype::Bf16, [512, 1024]), Shape::new(FusionDtype::F32, [512])],
-                    );
+                    let (_, cw) = cg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, split_n])]);
+                    let (cnorm_id, cnorm_res) = push_rms_norm(&mut cg, cx[0], csc[0], 1e-5);
                     let (_, r3d) = cg.push_node(Op::Reshape, vec![cnorm_res[0]], vec![Shape::new(FusionDtype::Bf16, [2, 256, 1024])]);
                     let (_, ckpt) = cg.push_node(Op::Convert, vec![r3d[0]], vec![Shape::new(FusionDtype::Bf16, [2, 256, 1024])]);
                     let (_, r2d) = cg.push_node(Op::Reshape, vec![ckpt[0]], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
-                    let (_, cout) = cg.push_node(
-                        Op::Composite {
-                            name: "rime.gemm".into(),
-                            version: 1,
-                            attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
-                        },
-                        vec![r2d[0], cw[0]],
-                        vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
-                    );
-                    cg.outputs = vec![cout[0]];
+                    let cout = push_dense_gemm(&mut cg, r2d[0], cw[0], split_n);
+                    cg.outputs = vec![cout];
                     let cp = assert_all_plan_and_compile("dense_ckpt", &cg, &["rime.row_norm_fwd", "rime.gemm"]);
                     assert_eq!(cp.replacements[0].replaced_nodes, vec![cnorm_id]);
                     assert_eq!(cp.replacements[1].operands.len(), 4);
@@ -1567,7 +1538,7 @@ mod tests {
                     // When the checkpointed view itself escapes as a saved graph output, splitting MUST decline
                     // so the checkpointed normalized activation is preserved intact.
                     let mut saved_cg = cg.clone();
-                    saved_cg.outputs = vec![cout[0], ckpt[0]];
+                    saved_cg.outputs = vec![cout, ckpt[0]];
                     let saved_plan = rewrite_graph_admitted(&saved_cg, target, &RewriteOptions::default())
                         .expect("saved checkpoint rewrite");
                     assert!(
@@ -1575,25 +1546,31 @@ mod tests {
                         "escaping checkpoint_name view must prevent splitting row_norm_fwd"
                     );
                 }
-                "master" => {
-                    let (_, wf) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F32, [1024, 1536])]);
-                    let (_, wb) = g.push_node(Op::Convert, vec![wf[0]], vec![Shape::new(FusionDtype::Bf16, [1024, 1536])]);
-                    let (_, out) = g.push_node(
-                        Op::Composite {
-                            name: "rime.gemm".into(),
-                            version: 1,
-                            attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
-                        },
-                        vec![y_val, wb[0]],
-                        vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
+                "dense_wide" => {
+                    // Multi-N-tile `[512, 1024] @ [1024, 1536]` replays the norm across 6 N tiles
+                    // to save 1 MB of HBM without removing a launch, so the cost gate declines.
+                    let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1536])]);
+                    let out = push_dense_gemm(&mut g, y_val, w[0], 1536);
+                    g.outputs = vec![out];
+                    let wide_plan = rewrite_graph_admitted(&g, target, &RewriteOptions::default())
+                        .expect("wide dense split-norm rewrite");
+                    assert!(
+                        wide_plan.replacements.is_empty(),
+                        "6-N-tile [512,1024]@[1024,1536] split-norm must decline: {:?}",
+                        wide_plan.replacements.iter().map(|r| &r.composite_name).collect::<Vec<_>>()
                     );
-                    g.outputs = vec![out[0]];
+                }
+                "master" => {
+                    let (_, wf) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F32, [1024, split_n])]);
+                    let (_, wb) = g.push_node(Op::Convert, vec![wf[0]], vec![Shape::new(FusionDtype::Bf16, [1024, split_n])]);
+                    let out = push_dense_gemm(&mut g, y_val, wb[0], split_n);
+                    g.outputs = vec![out];
                     let p = assert_all_plan_and_compile(kind, &g, &["rime.row_norm_fwd", "rime.gemm"]);
                     assert!(p.replacements[1].attrs.iter().any(|(k, _)| k == "prologue_a"));
                     assert!(p.replacements[1].attrs.iter().any(|(k, _)| k == "prologue_b"));
                 }
                 "experts" => {
-                    let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 1024, 1536])]);
+                    let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 1024, split_n])]);
                     let (_, offs) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::S32, [5])]);
                     let (_, out) = g.push_node(
                         Op::Composite {
@@ -1602,24 +1579,16 @@ mod tests {
                             attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
                         },
                         vec![y_val, w[0], offs[0]],
-                        vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
+                        vec![Shape::new(FusionDtype::Bf16, [512, split_n])],
                     );
                     g.outputs = vec![out[0]];
                     let p = assert_all_plan_and_compile("experts", &g, &["rime.row_norm_fwd", "rime.grouped_gmm"]);
                     assert_eq!(p.replacements[1].operands.len(), 5);
                 }
                 "train" => {
-                    let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1536])]);
+                    let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, split_n])]);
                     let (_, dy) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
-                    let (_, out) = g.push_node(
-                        Op::Composite {
-                            name: "rime.gemm".into(),
-                            version: 1,
-                            attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
-                        },
-                        vec![y_val, w[0]],
-                        vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
-                    );
+                    let out = push_dense_gemm(&mut g, y_val, w[0], split_n);
                     let (_, msq_2d) = g.push_node(Op::Reshape, vec![msq_val], vec![Shape::new(FusionDtype::F32, [2, 256])]);
                     let (_, msq_1d) = g.push_node(Op::Reshape, vec![msq_2d[0]], vec![Shape::new(FusionDtype::F32, [512])]);
                     let (_, bwd) = g.push_node(
@@ -1638,7 +1607,7 @@ mod tests {
                             Shape::new(FusionDtype::F32, [128, 1024]),
                         ],
                     );
-                    g.outputs = vec![out[0], bwd[0], bwd[1]];
+                    g.outputs = vec![out, bwd[0], bwd[1]];
                     let p = assert_all_plan_and_compile(
                         "train",
                         &g,
@@ -1650,17 +1619,9 @@ mod tests {
                     assert_eq!(p.replacements[0].results[1].value, Some(msq_val));
                 }
                 "train_escaped" => {
-                    let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1536])]);
-                    let (_, out) = g.push_node(
-                        Op::Composite {
-                            name: "rime.gemm".into(),
-                            version: 1,
-                            attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
-                        },
-                        vec![y_val, w[0]],
-                        vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
-                    );
-                    g.outputs = vec![out[0], msq_val];
+                    let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, split_n])]);
+                    let out = push_dense_gemm(&mut g, y_val, w[0], split_n);
+                    g.outputs = vec![out, msq_val];
                     let p = assert_all_plan_and_compile(kind, &g, &["rime.row_norm_fwd", "rime.gemm"]);
                     assert!(p.replacements[0].attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true)));
                     assert_eq!(p.replacements[0].results.len(), 2);
@@ -1859,36 +1820,16 @@ mod tests {
         assert!(tb_plan.replacements[1].attrs.iter().any(|(k, _)| k == "prologue_b"));
 
         // Dense forward + weight-gradient `rime.grouped_tgmm` training fan-out (`[512, 1024] ->
-        // [512, 1536]`, matching `test_ranged_streams.py` `[weights]`): both `rime.gemm` and
-        // `rime.grouped_tgmm` absorb `x * rsqrt(msq) * scale` so `row_norm_fwd` splits cleanly.
+        // [512, split_n]`): both `rime.gemm` and `rime.grouped_tgmm` absorb
+        // `x * rsqrt(msq) * scale` so `row_norm_fwd` splits cleanly.
         let mut wg = Graph::default();
         let (_, wx) = wg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
         let (_, wsc) = wg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [1024])]);
-        let (_, ww) = wg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1536])]);
-        let (_, wdy) = wg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1536])]);
+        let (_, ww) = wg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, split_n])]);
+        let (_, wdy) = wg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [512, split_n])]);
         let (_, woffs) = wg.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::S32, [2])]);
-        let (_, wnorm) = wg.push_node(
-            Op::Composite {
-                name: "rime.row_norm_fwd".into(),
-                version: 1,
-                attrs: vec![
-                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
-                    ("after_cast".into(), AttrVal::Bool(true)),
-                    ("eps".into(), AttrVal::F64(1e-6)),
-                ],
-            },
-            vec![wx[0], wsc[0]],
-            vec![Shape::new(FusionDtype::Bf16, [512, 1024]), Shape::new(FusionDtype::F32, [512])],
-        );
-        let (_, wfwd) = wg.push_node(
-            Op::Composite {
-                name: "rime.gemm".into(),
-                version: 1,
-                attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
-            },
-            vec![wnorm[0], ww[0]],
-            vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
-        );
+        let (_, wnorm) = push_rms_norm(&mut wg, wx[0], wsc[0], 1e-6);
+        let wfwd = push_dense_gemm(&mut wg, wnorm[0], ww[0], split_n);
         let (_, wtgmm) = wg.push_node(
             Op::Composite {
                 name: "rime.grouped_tgmm".into(),
@@ -1896,9 +1837,9 @@ mod tests {
                 attrs: vec![("output_dtype".into(), AttrVal::Str("f32".into()))],
             },
             vec![wnorm[0], wdy[0], woffs[0]],
-            vec![Shape::new(FusionDtype::F32, [1, 1024, 1536])],
+            vec![Shape::new(FusionDtype::F32, [1, 1024, split_n])],
         );
-        wg.outputs = vec![wfwd[0], wtgmm[0], wnorm[1]];
+        wg.outputs = vec![wfwd, wtgmm[0], wnorm[1]];
         let w_plan = assert_all_plan_and_compile(
             "weights_gemm_tgmm",
             &wg,
@@ -2140,7 +2081,7 @@ mod tests {
         let mut ag = Graph::default();
         let (_, ax) = ag.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
         let (_, asc) = ag.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
-        let (_, aw) = ag.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1536])]);
+        let (_, aw) = ag.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, split_n])]);
         let (_, anorm) = ag.push_node(
             Op::Composite {
                 name: "rime.row_norm_fwd".into(),
@@ -2167,7 +2108,7 @@ mod tests {
                 ],
             },
             vec![anorm[0], aw[0]],
-            vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
+            vec![Shape::new(FusionDtype::Bf16, [512, split_n])],
         );
         ag.outputs = vec![aout[0]];
         let aplan = assert_all_plan_and_compile("accurate", &ag, &["rime.row_norm_fwd", "rime.gemm"]);
@@ -2185,7 +2126,7 @@ mod tests {
         let mut bg = Graph::default();
         let (_, bx) = bg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
         let (_, bsc) = bg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
-        let (_, bw) = bg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F16, [1024, 1536])]);
+        let (_, bw) = bg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F16, [1024, split_n])]);
         let (_, bnorm) = bg.push_node(
             Op::Composite {
                 name: "rime.row_norm_fwd".into(),
@@ -2209,7 +2150,7 @@ mod tests {
                 attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
             },
             vec![bcast[0], bw[0]],
-            vec![Shape::new(FusionDtype::F16, [512, 1536])],
+            vec![Shape::new(FusionDtype::F16, [512, split_n])],
         );
         bg.outputs = vec![bout[0]];
         let bplan = rewrite_graph_admitted(&bg, target, &RewriteOptions::default()).unwrap();
@@ -2358,7 +2299,36 @@ mod tests {
         );
     }
 
-    /// Row 20596: MoE `dX_gate + dX_up` (`rime.grouped_gmm` f32 + dead `dX_gate` f32) lowers to
+    #[test]
+    fn bound_add_keeps_the_split_sums_and_updates_only_in_the_finish() {
+        let target = sm103_target();
+        let mut graph = Graph::default();
+        let operands: Vec<_> = [[64, 4096], [2048, 4096], [64, 2048]].into_iter().enumerate()
+            .map(|(i, dims)| graph.push_node(Op::Parameter(i as u32), vec![], vec![Shape::new(FusionDtype::Bf16, dims)]).1[0])
+            .collect();
+        let attrs = vec![("hook".into(), AttrVal::Str("h1 l1;s bf16 * *;side 0;lane 0;add 0 1;o 2 bf16".into()))];
+        let op = Op::Composite { name: "rime.gemm".into(), version: 1, attrs };
+        let (_, y) = graph.push_node(op, operands, vec![Shape::new(FusionDtype::Bf16, [64, 2048])]);
+        graph.outputs = y;
+        let planned = |g: &Graph, deterministic| {
+            let options = RewriteOptions { deterministic, ..RewriteOptions::default() };
+            let replacements = rewrite_graph_admitted(g, target, &options).unwrap().replacements;
+            let request = replacement_request(target, replacements.first()?)?;
+            Some(crate::plan::plan_region_with_output_dims(&request).unwrap())
+        };
+        let auto = planned(&graph, false).unwrap();
+        assert!(auto.splits.unwrap() > 1);
+        let PlanOutcome::Accepted(plan) = auto.outcome else { panic!("unadmitted product") };
+        assert_eq!(plan.output_aliases, vec![OutputAlias { result_index: 0, operand_index: 2 }]);
+        assert_eq!(plan.scratch_buffers[0].size_bytes, 64 * 2048 * 4);
+        assert_eq!(planned(&graph, true).unwrap().splits, Some(1));
+        let Op::Composite { attrs, .. } = &mut graph.nodes.last_mut().unwrap().op else { unreachable!() };
+        attrs.push(("requested_splits".into(), AttrVal::I64(3)));
+        assert_eq!(planned(&graph, false).unwrap().splits, Some(3));
+        assert!(planned(&graph, true).is_none());
+    }
+
+    /// MoE `dX_gate + dX_up` (`rime.grouped_gmm` f32 + dead `dX_gate` f32) lowers to
     /// native in-place `accumulate=true` with `output_aliases = [0 -> 3]` (saving a full `[M, N]`
     /// buffer allocation), while a live/escaping `dX_gate` stays on an out-of-place epilogue hook.
     #[test]
@@ -2393,6 +2363,35 @@ mod tests {
 
         // Dead `dX_gate`: native in-place `accumulate=true` + output alias `0 -> 3`, no `hook`.
         let g_dead = build_moe_add(false);
+        // The routed pullback can already have encoded the addition
+        // inside the second product. Pass it across the rewrite wire
+        // with its first product as the actual accumulator operand.
+        let mut bound = g_dead.clone();
+        let first = bound.nodes[4].clone();
+        let mut next = first.op.clone();
+        let Op::Composite { attrs, .. } = &mut next else { unreachable!() };
+        attrs.extend([
+            ("hook".into(), AttrVal::Str("h1 l1;s f32 * *;lane 0;side 0;add 0 1;o 2 f32".into())),
+            ("accumulate".into(), AttrVal::Bool(false)),
+        ]);
+        let sum = bound.nodes.last_mut().unwrap();
+        sum.op = next;
+        sum.operands = first.operands;
+        sum.operands.push(first.results[0]);
+        let check = |graph: Graph| {
+            let request = GraphRewriteRequest { target, graph, options: RewriteOptions::default() };
+            let received = GraphRewriteRequest::decode(&request.encode().unwrap()).unwrap();
+            rewrite_computation(&received).unwrap().plan.replacements
+        };
+        let replacements = check(bound.clone());
+        let [addition] = &replacements[..] else { panic!("{replacements:?}") };
+        let admitted = plan_replacement(target, addition).unwrap();
+        let [alias] = &admitted.output_aliases[..] else { panic!("no accumulator") };
+        assert_eq!(addition.operands[alias.operand_index as usize].value, Some(first.results[0]));
+        assert_eq!(addition.results[alias.result_index as usize].value, Some(bound.outputs[0]));
+        bound.outputs.push(first.results[0]);
+        assert!(check(bound).is_empty());
+
         let plan_dead = rewrite_graph_admitted(&g_dead, target, &RewriteOptions::default()).unwrap();
         assert_eq!(plan_dead.replacements.len(), 1);
         let rep = &plan_dead.replacements[0];
@@ -2408,36 +2407,11 @@ mod tests {
             "in-place accumulate must not emit an epilogue hook: {:?}",
             rep.attrs
         );
-        let make_plan_req = |attrs: Vec<(String, crate::wire::AttrValue)>, has_inplace: bool| RegionPlanRequest {
-            target,
-            composite_name: rep.composite_name.clone(),
-            composite_version: 1,
-            operands: rep
-                .operands
-                .iter()
-                .map(|s| TensorDesc {
-                    dtype: fusion_dtype_to_wire(s.dtype).expect("wire dtype"),
-                    dims: s.composite_dims.clone(),
-                    minor_to_major: row_major_layout(s.composite_dims.len()),
-                })
-                .collect(),
-            results: rep
-                .results
-                .iter()
-                .map(|s| TensorDesc {
-                    dtype: fusion_dtype_to_wire(s.dtype).expect("wire dtype"),
-                    dims: s.composite_dims.clone(),
-                    minor_to_major: row_major_layout(s.composite_dims.len()),
-                })
-                .collect(),
-            attrs,
-            has_inplace_accumulator: has_inplace,
+        let request = replacement_request(target, rep).unwrap();
+        let rep_wire_attrs = request.attrs.clone();
+        let make_plan_req = |attrs, has_inplace_accumulator| RegionPlanRequest {
+            attrs, has_inplace_accumulator, ..request.clone()
         };
-        let rep_wire_attrs: Vec<_> = rep
-            .attrs
-            .iter()
-            .map(|(k, v)| (k.clone(), fusion_attr_to_wire(v)))
-            .collect();
         // With explicit `inplace=true`, `plan_region` emits `output_aliases = [0 -> 3]` whether
         // the caller also sets `has_inplace_accumulator` or passes only `attrs` (e.g. PJRT).
         for has_inplace in [false, true] {

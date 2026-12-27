@@ -14,7 +14,7 @@ use crate::catalog::{
     DEVICE_KIND_SKU_ALIASES, TargetSpec, default_sku, device_prefix_matches, pinned_facts_for,
     skus,
 };
-use crate::gbdt::{LaunchFeatureInput, extract_residual_features};
+use crate::gbdt::{LaunchFeatureInput, launch_features};
 
 /// The calibration Rime ships.
 pub fn shipped() -> &'static ResidualCalibrator {
@@ -130,10 +130,27 @@ pub fn sku_of_spec(spec: &TargetSpec) -> Option<String> {
 /// the residual the calibration predicts from the launches, and never less than their physics bound. A SKU that
 /// `nvgpu-lean` has no facts of has neither features nor a physics bound, and is quoted at its analytic price.
 pub fn quote(sku: &str, family: &str, launches: &[LaunchFeatureInput], analytic: f64) -> Result<f64, BoundsError> {
-    if pinned_facts_for(sku).is_none() {
+    quote_demand(sku, family, launches, analytic, |work| work.l2_bytes)
+}
+
+/// Quote tiled work whose L2 estimate repeats operand reads at every
+/// tile. As in NV.Bounds.Work, only the distinct bytes contribute
+/// compulsory demand. Keep all estimated transfers in the features.
+pub fn quote_tiled(sku: &str, family: &str, launches: &[LaunchFeatureInput], analytic: f64) -> Result<f64, BoundsError> {
+    quote_demand(sku, family, launches, analytic, |work| work.l2_bytes.min(work.device_bytes))
+}
+
+fn quote_demand(
+    sku: &str,
+    family: &str,
+    launches: &[LaunchFeatureInput],
+    analytic: f64,
+    compulsory_l2: impl Fn(&crate::work::Work) -> f64,
+) -> Result<f64, BoundsError> {
+    let Some(facts) = pinned_facts_for(sku) else {
         return Ok(analytic);
-    }
-    let (physics, features) = extract_residual_features(sku, launches, Some(analytic), None)?;
+    };
+    let (physics, features) = launch_features(facts, launches, Some(analytic), None, compulsory_l2)?;
     let estimate = shipped().predict_with_features(analytic, Some(sku), Some(family), Some(&features), true)?;
     Ok(estimate.mu_seconds.max(physics))
 }
@@ -148,6 +165,7 @@ pub fn rank_key(sku: &str, family: &str, launches: &[LaunchFeatureInput], analyt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gbdt::extract_residual_features;
     use crate::work::Work;
 
     /// A target names the SKU of its device kind, a GH200 its own though the catalog prices sm90 as an H100's, and a
@@ -251,6 +269,19 @@ mod tests {
             let quoted = quote(sku, "gemm", launches, 1e-3).expect("a quote");
             assert!(quoted.is_finite() && quoted >= physics, "{sku}: {quoted} < {physics}");
         }
+        // Four M tiles and 32 N tiles share a single 256 × 12288
+        // activation matrix and 4096 × 12288 weight matrix.
+        let mut repeated = launch;
+        let a = 256.0 * 12288.0 * 2.0;
+        let b = 4096.0 * 12288.0 * 2.0;
+        let output = 256.0 * 4096.0 * 2.0;
+        repeated.work = Work { device_bytes: a + b + output, l2_bytes: a * 32.0 + b * 4.0 + output, ..Work::default() };
+        let facts = pinned_facts_for("h100").unwrap();
+        let launches = &[repeated];
+        let (all, features) = extract_residual_features("h100", launches, None, None).unwrap();
+        let (compulsory, scored) = launch_features(facts, launches, None, None, |w| w.device_bytes).unwrap();
+        assert!(compulsory < all);
+        assert_eq!(features, scored);
     }
 
     /// Where the calibration has learnt a cell, what launches are like moves their quote, and not only their price.

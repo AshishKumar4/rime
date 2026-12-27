@@ -130,6 +130,19 @@ pub fn extract_residual_features_from_facts(
     rime_seconds: Option<f64>,
     sm_clock_mhz: Option<f64>,
 ) -> Result<(f64, [f64; RESIDUAL_FEATURE_COUNT]), BoundsError> {
+    launch_features(facts, launches, rime_seconds, sm_clock_mhz, |work| work.l2_bytes)
+}
+
+/// Keep the fitted features on the same transfer estimates used at
+/// training. A planner can also identify the compulsory L2 traffic
+/// when its estimate includes repeated accesses across tiles.
+pub(crate) fn launch_features(
+    facts: &NvgpuLeanFacts,
+    launches: &[LaunchFeatureInput],
+    rime_seconds: Option<f64>,
+    sm_clock_mhz: Option<f64>,
+    compulsory_l2: impl Fn(&Work) -> f64,
+) -> Result<(f64, [f64; RESIDUAL_FEATURE_COUNT]), BoundsError> {
     if launches.is_empty() {
         return Err(BoundsError::InvalidModel(
             "extract_residual_features requires at least one launch".into(),
@@ -212,6 +225,7 @@ pub fn extract_residual_features_from_facts(
 
     let mut term_sums = [0.0f64; 8];
     let mut lean_total = 0.0f64;
+    let mut floor = 0.0f64;
     let mut max_waves = 0.0f64;
     let mut max_tail = 1.0f64;
 
@@ -271,10 +285,12 @@ pub fn extract_residual_features_from_facts(
         } else {
             1.0
         };
-        let launch_bound = [t_dram, t_l2, t_shared, t_tensor_total, t_mufu, t_issue]
+        let other = [t_dram, t_shared, t_tensor_total, t_mufu, t_issue]
             .into_iter()
             .fold(0.0f64, f64::max);
-        lean_total += launch_bound * tail + kernel_gap_s;
+        let service = |l2: f64| other.max(l2) * tail + kernel_gap_s;
+        lean_total += service(t_l2);
+        floor += service(demand_time(compulsory_l2(w), l2_per_s, "compulsory L2 bytes")?);
 
         for i in 0..8 {
             term_sums[i] += terms[i];
@@ -369,7 +385,7 @@ pub fn extract_residual_features_from_facts(
             "extract_residual_features produced non-finite feature value".into(),
         ));
     }
-    Ok((lean_total, features))
+    Ok((floor, features))
 }
 
 /// Convenience entry point resolving `sku` directly against pinned `nvgpu-lean` facts.
