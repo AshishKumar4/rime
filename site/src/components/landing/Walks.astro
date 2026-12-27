@@ -1,0 +1,89 @@
+---
+// The two forms of a softmax's sum side by side, on the same input. The page
+// renders both finished; with motion welcome the script below runs them again
+// and again on new inputs.
+import { WALKS, readouts, type Walk } from '../../scripts/walks';
+
+const x = [0.42, 1.1, -0.35, 0.8, 1.72, 0.15, -0.9, 1.3, 0.66, 2.1, 0.2, -0.4, 1.55, 0.95, 2.62, 0.3, 1.05, -0.7, 1.9, 0.5, 2.2, -0.1, 1.4, 0.75];
+const forms: { walk: Walk; name: string; note: string; code: string }[] = [
+	{ walk: 'written', name: 'As written', note: 'reads x twice', code: 'm = max(x)\ns = sum(exp(x - m))' },
+	{ walk: 'walked', name: 'One walk', note: 'reads x once', code: "m' = max(m, x)\ns' = s * exp(m - m') + exp(x - m')" },
+];
+const height = (value: number) => `${Math.round(((value + 1.2) / 4.2) * 100)}%`;
+---
+
+<div class="walks" data-walks>
+	{
+		forms.map(({ walk, name, note, code }) => {
+			const steps = WALKS[walk](x);
+			const end = readouts(steps, steps.length);
+			return (
+				<figure class="walk" data-walk={walk}>
+					<figcaption>
+						<span class="walk-name">{name}</span>
+						<span class="walk-note">{note}</span>
+					</figcaption>
+					<pre>{code}</pre>
+					<div class="walk-bars" aria-hidden="true">
+						{x.map((value) => <span class:list={['walk-bar', 'is-read', { 'is-max': value === Math.max(...x) }]} style={`--height: ${height(value)}`} />)}
+					</div>
+					<dl>
+						<div><dt>m</dt><dd data-max>{end.max}</dd></div>
+						<div><dt>s</dt><dd data-sum>{end.sum}</dd></div>
+						<div><dt>reads</dt><dd data-reads>{end.reads}</dd></div>
+					</dl>
+				</figure>
+			);
+		})
+	}
+</div>
+
+<script>
+	import { WALKS, readouts, type Walk } from '../../scripts/walks';
+
+	const TICK = 95; // milliseconds to a read
+	const REST = 2600; // milliseconds on the finished sums before the next input
+	const root = document.querySelector<HTMLElement>('[data-walks]');
+	if (root && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+		const forms = [...root.querySelectorAll<HTMLElement>('[data-walk]')].map((figure) => ({
+			walk: figure.dataset.walk as Walk,
+			bars: [...figure.querySelectorAll<HTMLElement>('.walk-bar')],
+			max: figure.querySelector('[data-max]')!,
+			sum: figure.querySelector<HTMLElement>('[data-sum]')!,
+			reads: figure.querySelector('[data-reads]')!,
+		}));
+		const count = forms[0].bars.length;
+		let timer = 0;
+		const run = () => {
+			const x = Array.from({ length: count }, () => -1 + 3.8 * Math.random());
+			const traces = forms.map((form) => ({ ...form, steps: WALKS[form.walk](x) }));
+			for (const { bars } of forms) bars.forEach((bar, i) => bar.style.setProperty('--height', `${((x[i] + 1.2) / 4.2) * 100}%`));
+			const longest = Math.max(...traces.map(({ steps }) => steps.length));
+			let tick = 0;
+			const read = () => {
+				for (const { bars, steps, ...out } of traces) {
+					const reads = Math.min(tick, steps.length);
+					const step = steps[reads - 1];
+					const text = readouts(steps, reads);
+					out.max.textContent = text.max;
+					out.sum.textContent = text.sum;
+					out.reads.textContent = text.reads;
+					const running = reads < steps.length;
+					bars.forEach((bar, i) => {
+						bar.classList.toggle('is-now', running && step?.at === i);
+						bar.classList.toggle('is-read', step !== undefined && (i <= step.at || !running));
+						bar.classList.toggle('is-max', step !== undefined && x[i] === step.max);
+					});
+					// The sum flashes when a new maximum rescales it.
+					if (running && step?.rescaled != null) out.sum.animate([{ color: 'var(--sl-color-white)', scale: '1.12' }, {}], { duration: 420, easing: 'ease-out' });
+				}
+				timer = window.setTimeout(tick++ < longest ? read : run, tick <= longest ? TICK : REST);
+			};
+			read();
+		};
+		new IntersectionObserver((entries) => {
+			clearTimeout(timer);
+			if (entries[entries.length - 1].isIntersecting) run();
+		}, { threshold: 0.25 }).observe(root);
+	}
+</script>

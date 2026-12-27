@@ -5,7 +5,10 @@ const install = 'uv pip install rime --extra-index-url https://pypi.dewml.dev/si
 ---
 
 <section class="hero" data-hero>
-	<div class="hero-stage" aria-hidden="true"></div>
+	<div class="hero-stage" aria-hidden="true">
+		<div class="hero-still"></div>
+		<canvas></canvas>
+	</div>
 	<div class="hero-copy">
 		<h1 id="_top">GPU tensor compiler in&nbsp;Rust.</h1>
 		<p class="hero-lede">
@@ -22,8 +25,12 @@ const install = 'uv pip install rime --extra-index-url https://pypi.dewml.dev/si
 </section>
 
 <script>
+	import { startHero } from '../../hero/hero';
+
 	const hero = document.querySelector<HTMLElement>('[data-hero]');
 	if (hero) {
+		void startHero(hero);
+		// The header is clear over the hero and solid below it.
 		const root = document.documentElement;
 		const onScroll = () => root.toggleAttribute('data-past-hero', scrollY > hero.offsetHeight - 72);
 		addEventListener('scroll', onScroll, { passive: true });
