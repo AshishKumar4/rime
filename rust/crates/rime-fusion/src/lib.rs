@@ -2059,9 +2059,9 @@ mod tests {
 
         // 4. Kept-frontier prologue suffix: `h = neg(x)` escapes to graph outputs while
         //    `y = silu(h)` is private to `dot(y, W)`. Capture stops at `h`, fusing `silu` into
-        //    `prologue_a` while keeping `neg` outside (single N-tile `n = 128`, no A replay).
+        //    `prologue_a` while keeping `neg` outside.
         {
-            let n = 128;
+            let n = 1024;
             let mut g = Graph::default();
             let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
             let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [n, 1024])]);
