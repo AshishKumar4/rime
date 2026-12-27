@@ -88,18 +88,72 @@ pub struct Choice {
 /// each price from below by the corresponding hardware floor. The caller
 /// supplies alternative implementations of the same modeled workload.
 pub fn certify_choice(choices: &[(&Evidence, u128)], selected: usize) -> Result<Choice, String> {
-    let Some(&(chosen, _)) = choices.get(selected) else {
-        return Err("the selected launch is absent".into());
-    };
-    let mut rows = Vec::with_capacity(choices.len());
-    for &(evidence, quoted) in choices {
-        if evidence.bound.gpu != chosen.bound.gpu {
+    check_rows(choices.iter().map(|&(evidence, quoted)| {
+        let floor = evidence.bound.cycles().map_err(|e| e.to_string())?;
+        Ok((evidence.bound.gpu.as_str(), floor, quoted))
+    }), selected)
+}
+
+/// A sequence with a dependency between every consecutive pair of
+/// launches. `quoted` includes the whole sequence in device cycles.
+#[derive(Debug)]
+pub struct Serial<'a> {
+    pub launches: &'a [&'a Evidence],
+    pub quoted: u128,
+}
+
+impl Serial<'_> {
+    /// NV.Bounds.planCycles for an initially cold device. Every byte
+    /// read before any write must have reached the device at least
+    /// once. With no cross-launch alias map, earlier writes can account
+    /// for at most their total size (`Rime.Flight.external_reads`).
+    pub fn cold_cycles(&self) -> Result<u128, String> {
+        let first = self.launches.first().ok_or("the sequence has no launch")?;
+        let mut cycles = 0u128;
+        let mut written = 0u128;
+        let mut incoming = 0u128;
+        for launch in self.launches {
+            if launch.bound.gpu != first.bound.gpu {
+                return Err("the serial launches target different devices".into());
+            }
+            let time = launch.bound.cycles().map_err(|e| e.to_string())?;
+            cycles = cycles.checked_add(time).ok_or("serial duration exceeds u128 cycles")?;
+            incoming = incoming.max(u128::from(launch.work.dram_candidates).saturating_sub(written));
+            written += u128::from(launch.work.write_bytes);
+        }
+        let hardware = SkuBounds::for_sku(&first.bound.gpu).map_err(|e| e.to_string())?;
+        let memory = hardware.roofline_bound("external reads", &WorkloadDemands {
+            dram_bytes: incoming,
+            ..WorkloadDemands::default()
+        }).map_err(|e| e.to_string())?;
+        Ok(cycles.max(memory.cycles().map_err(|e| e.to_string())?))
+    }
+}
+
+/// Check a choice of serial implementations of the same workload.
+/// This certificate assumes a cold start and does not apply to a
+/// graph in which any of a row's launches may overlap.
+pub fn certify_serial(choices: &[Serial<'_>], selected: usize) -> Result<Choice, String> {
+    check_rows(choices.iter().map(|choice| {
+        let floor = choice.cold_cycles()?;
+        Ok((choice.launches[0].bound.gpu.as_str(), floor, choice.quoted))
+    }), selected)
+}
+
+fn check_rows<'a>(
+    choices: impl Iterator<Item = Result<(&'a str, u128, u128), String>>,
+    selected: usize,
+) -> Result<Choice, String> {
+    let mut device = None;
+    let mut rows = Vec::with_capacity(choices.size_hint().0);
+    for choice in choices {
+        let (gpu, floor, quoted) = choice?;
+        if device.replace(gpu).is_some_and(|previous| previous != gpu) {
             return Err("the choices are for different devices".into());
         }
-        let floor = evidence.bound.cycles().map_err(|e| format!("{e:?}"))?;
         rows.push((floor, quoted.max(floor)));
     }
-    let (mut lower, price) = rows[selected];
+    let &(mut lower, price) = rows.get(selected).ok_or("the selected launch is absent")?;
     for &(floor, other) in &rows {
         if price > other {
             return Err(format!("a launch priced at {other} cycles beats the selection's {price}"));
@@ -124,7 +178,7 @@ pub fn emitted_floor(sm: TargetSm, work: &EmittedWork, shape: LaunchShape) -> Re
     let bounds = SkuBounds::from_facts(&active_facts).map_err(|e| format!("{sku}: {e:?}"))?;
     let macs = |bits: u32| u128::from(work.macs.get(&bits).copied().unwrap_or(0));
     let demands = WorkloadDemands {
-        l2_bytes: u128::from(work.read_bytes + work.write_bytes),
+        l2_bytes: u128::from(work.read_bytes) + u128::from(work.write_bytes),
         l1_bytes: work.shared_bytes.into(),
         tma_bytes: work.tma_bytes.into(),
         macs_16: macs(16),

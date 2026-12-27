@@ -130,4 +130,43 @@ theorem checked_choice_gap (rows : List (ℕ × ℕ)) {i P L T : ℕ} {ε : ℚ}
     have le := Nat.le_trans hL hop
     exact Rime.Optimality.gap hε (by positivity) (by exact_mod_cast pos) (by exact_mod_cast le) htime
 
+/-- An ordered plan, its external memory term, and a quote in cycles.
+The plan may have any number of launches. -/
+structure Candidate where
+  launches : List Bound
+  dram : Term
+  quoted : ℕ
+
+def Candidate.row (c : Candidate) : ℕ × ℕ :=
+  let floor := planCycles c.launches c.dram
+  (floor, max floor c.quoted)
+
+/-- A checker over serial alternatives needs no assumption about
+which plan minimizes work. Its rows are derived from the launches
+themselves. Each competitor can have a different number of launches
+and a different memory footprint. -/
+theorem checked_plan_gap (plans : List Candidate) {i P L T : ℕ} {ε : ℚ}
+    (accepted : checkedChoice (plans.map Candidate.row) i P L = true)
+    (hε : 0 ≤ 1 + ε) (htime : (T : ℚ) ≤ (1 + ε) * P)
+    (other : Candidate) (member : other ∈ plans) (times : ℕ → ℕ)
+    (runs : ∀ j (hj : j < other.launches.length),
+      ∀ t ∈ other.launches[j].terms, t.demand.Met (times j))
+    (memory : other.dram.demand.Met ((List.range other.launches.length).map times).sum) :
+    P ≤ other.row.2 ∧
+      (T : ℚ) ≤ (1 + ε) * ((P : ℚ) / L) * ((List.range other.launches.length).map times).sum := by
+  have choice := (checked_choice_gap _ accepted hε htime).2 other.row
+    (List.mem_map.mpr ⟨other, member, rfl⟩)
+  exact ⟨choice.1, choice.2 _ (planCycles_le other.launches other.dram times runs memory)⟩
+
+/-- A launch's distinct reads before any local write either came
+from an earlier launch or were already needed at entry. This still
+bounds cold traffic when aliasing between launches is unknown. -/
+theorem external_reads {α : Type*} [DecidableEq α]
+    (required prior incoming : Finset α)
+    (reads : required ⊆ prior ∪ incoming) {written : ℕ}
+    (accounted : prior.card ≤ written) :
+    required.card - written ≤ incoming.card := by
+  have h := (Finset.card_le_card reads).trans (Finset.card_union_le prior incoming)
+  omega
+
 end Rime.Flight
