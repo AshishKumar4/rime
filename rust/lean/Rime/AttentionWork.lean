@@ -1,5 +1,7 @@
 import NV.Bounds.Specs
 import Rime.Ptx.Attention
+import Mathlib.Analysis.Calculus.Deriv.Mul
+import Mathlib.Analysis.SpecialFunctions.Exp
 import Mathlib.Tactic
 
 /-!
@@ -184,5 +186,52 @@ theorem causal_le (heads seq bq bkv : ℕ) :
     _ = heads * (tiles seq bq * bq * (tiles seq bq * bq + bq) + 2 * (tiles seq bq * bq) * (bkv - 1)) := by
         rw [hramp]
         ring
+
+/-- The output component differentiated by an output-only attention
+backward. `gain` includes any fixed dropout draw and its rescaling.
+Only the visible keys contribute to the denominator. -/
+def component (visible : Finset ℕ) (score gain value : ℕ → ℝ) : ℝ :=
+  (∑ k ∈ visible, Real.exp (score k) * (gain k * value k)) /
+    ∑ k ∈ visible, Real.exp (score k)
+
+/-- The support test in the backward may use an interval larger than
+the set admitted by the IDs or key bits. When it succeeds, any change
+in the logits leaves the output unchanged, with exactly the indicated
+linear map on the values. The empty row is zero by convention. -/
+theorem short_component {lo hi : ℕ} (visible : Finset ℕ)
+    (covers : ∀ k ∈ visible, lo ≤ k ∧ k < hi) (narrow : hi ≤ lo + 1)
+    (score gain value : ℕ → ℝ) :
+    component visible score gain value =
+      (if lo ∈ visible then gain lo else 0) * value lo := by
+  have only : ∀ k ∈ visible, k = lo := by
+    intro k hk
+    obtain ⟨h₁, h₂⟩ := covers k hk
+    omega
+  by_cases present : lo ∈ visible
+  · have eq : visible = {lo} := by
+      ext k
+      rw [Finset.mem_singleton]
+      exact ⟨only k, fun h => h.symm ▸ present⟩
+    rw [if_pos present, eq]
+    simp only [component, Finset.sum_singleton]
+    exact (div_eq_iff (Real.exp_ne_zero _)).mpr (mul_comm _ _)
+  · have eq : visible = ∅ := by
+      apply Finset.eq_empty_iff_forall_notMem.mpr
+      intro k hk
+      exact present ((only k hk) ▸ hk)
+    simp [component, eq]
+
+/-- Every directional derivative of a short row is the value path
+alone. The score path can include arbitrary changes of Q, K, bias
+and the score transform. A log normalizer cotangent or a separate
+source of normalization mass is outside this statement. -/
+theorem output_only_pullback {lo hi : ℕ} (visible : Finset ℕ)
+    (covers : ∀ k ∈ visible, lo ≤ k ∧ k < hi) (narrow : hi ≤ lo + 1)
+    (score value : ℝ → ℕ → ℝ) (gain : ℕ → ℝ) (dy t dv : ℝ)
+    (deriv : HasDerivAt (fun x => value x lo) dv t) :
+    HasDerivAt (fun x => dy * component visible (score x) gain (value x))
+      (dy * ((if lo ∈ visible then gain lo else 0) * dv)) t := by
+  simp only [short_component visible covers narrow]
+  exact (deriv.const_mul _).const_mul dy
 
 end Rime.AttentionWork
