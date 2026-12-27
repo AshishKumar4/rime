@@ -602,7 +602,7 @@ def test_a_crates_digest_moves_with_what_its_library_is_built_of_and_with_nothin
 
 
 def test_a_version_bump_alone_moves_only_what_reads_the_version(tmp_path: Path) -> None:
-    """`rime/parts.json`: bumping the workspace's version, where a release does (its manifest, locks and MODULE.bazel),
+    """`rime/parts.json`: bumping the workspace's version, where a release does (its manifest and its locks),
     moves the digests of what reads its version, and no other."""
     sys.path.insert(0, str(ROOT / "rust" / "packaging"))
     import parts
@@ -622,11 +622,6 @@ def test_a_version_bump_alone_moves_only_what_reads_the_version(tmp_path: Path) 
     )
     assert manifest_bumped != manifest_text
     manifest.write_text(manifest_bumped, encoding="utf-8")
-    module = copied / "rust" / "crates" / "rime-xla" / "bzlmod" / "MODULE.bazel"
-    module_text = module.read_text(encoding="utf-8")
-    module_bumped = re.sub(rf'(\bversion\s*=\s*)"{quoted}"', r'\1"99.0.0"', module_text, count=1)
-    assert module_bumped != module_text
-    module.write_text(module_bumped, encoding="utf-8")
     members = "|".join(re.escape(member) for member in sorted(parts._Sources(copied).members))
     member_lock_re = re.compile(rf'(name = "(?:{members})"\r?\nversion = )"{quoted}"')
     for lock in (copied / "rust").rglob("Cargo.lock"):
