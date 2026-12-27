@@ -261,3 +261,155 @@ def test_ndarray_subclasses_delegate_to_ask_with_plain_fallback():
     assert digest(view, ask=ask_masked) == d_plain
     assert asked_types == [PlainView]
 
+
+def test_canonical_parameter_key_and_plain_key_cover_enums_dataclasses_cycles_and_resolve():
+    """`canonical_parameter_key` and `plain_key` walk enums, dataclasses (including unset fields),
+    unordered dicts/sets, cycles, NumPy arrays/scalars, and custom `resolve` callbacks cleanly."""
+    import enum
+
+    class Color(enum.Enum):
+        RED = 1
+        BLUE = 2
+
+    class OtherColor(enum.Enum):
+        RED = 1
+
+    @dataclasses.dataclass
+    class UnsetRecord:
+        a: int
+        b: int = dataclasses.field(init=False)
+
+    k_red, p_red = rime.canonical_parameter_key(Color.RED)
+    k_blue, p_blue = rime.canonical_parameter_key(Color.BLUE)
+    k_other, p_other = rime.canonical_parameter_key(OtherColor.RED)
+    assert p_red and p_blue and p_other
+    assert len({k_red, k_blue, k_other}) == 3
+    assert rime.plain_key(Color.RED) is not None
+
+    # Dict and set order do not change keys; unset dataclass fields stay distinct from `None`.
+    d1, p1 = rime.canonical_parameter_key({"a": 1, "b": {2, 3}, "c": Color.RED})
+    d2, p2 = rime.canonical_parameter_key({"c": Color.RED, "b": {3, 2}, "a": 1})
+    assert p1 and p2 and d1 == d2
+    r_unset = UnsetRecord(1)
+    r_none = UnsetRecord(1)
+    r_none.b = None  # type: ignore[assignment]
+    assert rime.canonical_parameter_key(r_unset) != rime.canonical_parameter_key(r_none)
+
+    # Cycles preserve shape without overflowing; object-dtype arrays and unknown objects mark non-portable.
+    ring1: list = [1]
+    ring1.append(ring1)
+    ring2: list = [1]
+    ring2.append(ring2)
+    assert rime.canonical_parameter_key(ring1) == rime.canonical_parameter_key(ring2)
+
+    obj_arr = np.array([object()], dtype=object)
+    _, p_obj = rime.canonical_parameter_key(obj_arr)
+    assert not p_obj and rime.plain_key(obj_arr) is None
+
+    token = Opaque()
+    k_unres, p_unres = rime.canonical_parameter_key([token])
+    assert not p_unres and rime.plain_key([token]) is None
+
+    seen_resolves: list[object] = []
+
+    def resolve_opaque(v):
+        seen_resolves.append(v)
+        if isinstance(v, Opaque):
+            return ("resolved_opaque", 42)
+        raise TypeError("unknown")
+
+    k_res, p_res = rime.canonical_parameter_key([token, token], resolve=resolve_opaque)
+    assert p_res and k_res != k_unres and len(seen_resolves) == 1
+
+    class UnknownObj:
+        pass
+
+    _, p_fail = rime.canonical_parameter_key(UnknownObj(), resolve=resolve_opaque)
+    assert not p_fail
+
+    # `StatedWalk(..., jax_values=True)` handles `enum.Enum` natively without consulting `ask`.
+    asked_enums: list[object] = []
+
+    def ask_no_enum(value, at, entry):
+        asked_enums.append(value)
+        return named(value, at, entry)
+
+    w = rime.StatedWalk(ask_no_enum, records, {}, Refused, jax_values=True)
+    e1 = w.digest(Color.RED, "v", ROOT)[0]
+    e2 = w.digest(Color.BLUE, "v", ROOT)[0]
+    assert e1 != e2 and asked_enums == []
+
+
+def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
+    """When JAX is imported, `StatedWalk(..., jax_values=True, sized=, placed=, here=)`,
+    `canonical_parameter_key`, and `plain_key` natively walk `Jaxpr`/`ClosedJaxpr`, `ShapedArray`,
+    `Mesh`, `AbstractMesh`, `NamedSharding`, `PartitionSpec`, `Layout`, `jax.Array`, and refuse tracers."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from jax.sharding import AbstractMesh, AxisType, Mesh, NamedSharding, PartitionSpec
+
+    closed = jax.make_jaxpr(lambda x, y: jnp.sin(x) + y * 2.0)(
+        jnp.ones((4, 8), jnp.float32), jnp.ones((4, 8), jnp.float32)
+    )
+    k_closed, p_closed = rime.canonical_parameter_key(closed)
+    k_open, p_open = rime.canonical_parameter_key(closed.jaxpr)
+    assert p_closed and p_open
+    if closed.jaxpr is not closed:
+        assert k_closed != k_open
+    assert rime.plain_key(closed) is not None
+
+    # ClosedJaxpr captured constants distinguish otherwise identical bodies.
+    c1 = jnp.asarray([1.0, 2.0, 3.0, 4.0], jnp.float32)
+    c2 = jnp.asarray([1.0, 2.0, 3.0, 5.0], jnp.float32)
+    with_c1 = jax.make_jaxpr(lambda x: x + c1)(jnp.ones((4,), jnp.float32))
+    with_c2 = jax.make_jaxpr(lambda x: x + c2)(jnp.ones((4,), jnp.float32))
+    assert rime.canonical_parameter_key(with_c1) != rime.canonical_parameter_key(with_c2)
+
+    # Equivalent traced bodies hash identically; different arithmetic hashes apart.
+    closed2 = jax.make_jaxpr(lambda a, b: jnp.sin(a) + b * 2.0)(
+        jnp.ones((4, 8), jnp.float32), jnp.ones((4, 8), jnp.float32)
+    )
+    closed_diff = jax.make_jaxpr(lambda a, b: jnp.cos(a) + b * 2.0)(
+        jnp.ones((4, 8), jnp.float32), jnp.ones((4, 8), jnp.float32)
+    )
+    assert rime.canonical_parameter_key(closed) == rime.canonical_parameter_key(closed2)
+    assert rime.canonical_parameter_key(closed) != rime.canonical_parameter_key(closed_diff)
+
+    # `sized=False` equates AbstractMeshes of different axis sizes; `placed=False` equates placements.
+    m1 = AbstractMesh((2,), ("data",), axis_types=(AxisType.Explicit,))
+    m2 = AbstractMesh((4,), ("data",), axis_types=(AxisType.Explicit,))
+    assert rime.canonical_parameter_key(m1, sized=True) != rime.canonical_parameter_key(m2, sized=True)
+    assert rime.canonical_parameter_key(m1, sized=False) == rime.canonical_parameter_key(m2, sized=False)
+
+    s1 = NamedSharding(m1, PartitionSpec("data", None))
+    s2 = NamedSharding(m2, PartitionSpec(None, "data"))
+    a1 = jax.core.ShapedArray((8, 16), jnp.float32, sharding=s1)
+    a2 = jax.core.ShapedArray((8, 16), jnp.float32, sharding=s2)
+    assert rime.canonical_parameter_key(a1, placed=True) != rime.canonical_parameter_key(a2, placed=True)
+    assert rime.canonical_parameter_key(a1, placed=False) == rime.canonical_parameter_key(a2, placed=False)
+
+    # `StatedWalk(..., jax_values=True, here=True)` walks live Mesh, NamedSharding, Device, and arrays.
+    live_mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
+    live_sh = NamedSharding(live_mesh, PartitionSpec("data"))
+    arr = jnp.asarray([1.0, 2.0], jnp.float32)
+    w_here = rime.StatedWalk(named, records, {}, Refused, jax_values=True, here=True)
+    d_here = w_here.digest((live_mesh, live_sh, jax.devices()[0], arr, closed), "v", ROOT)[0]
+    w_global = rime.StatedWalk(named, records, {}, Refused, jax_values=True, here=False)
+    d_global = w_global.digest((live_mesh, live_sh, jax.devices()[0], arr, closed), "v", ROOT)[0]
+    assert d_here != d_global
+
+    # Tracers are refused in `StatedWalk` and marked non-portable in `plain_key`.
+    seen_tracer_refused = False
+
+    def trace_check(x):
+        nonlocal seen_tracer_refused
+        with pytest.raises(Refused, match="tracer"):
+            w_here.digest(x, "v", ROOT)
+        assert rime.plain_key(x) is None
+        seen_tracer_refused = True
+        return x
+
+    jax.eval_shape(trace_check, jax.ShapeDtypeStruct((4,), jnp.float32))
+    assert seen_tracer_refused
+
+
