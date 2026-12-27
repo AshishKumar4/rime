@@ -17,12 +17,11 @@ let root = arena.alloc_node(NodeKind::Sequence, b"matmul_tn")?;
 arena.set_children(root, &[x, x])?;
 let digest = arena.finalize(root)?;`;
 
-const buildSnippet = `# Test the Rust workspace (Linux, macOS, Windows; no CUDA linkage required)
+const buildSnippet = `# Test the Rust workspace (Linux; no CUDA linkage required)
 cargo test --manifest-path rust/Cargo.toml --workspace --release
 
-# Build a standalone cp312-abi3 Python wheel or @rime_xla Bzlmod archive
-python3 rust/packaging/release.py wheel --out-dir dist
-python3 rust/packaging/release.py xla-archive --out-dir dist --smoke-link`;
+# Build a standalone cp312-abi3 Python wheel
+python3 rust/packaging/release.py wheel --out-dir dist`;
 
 const capabilities = [
 	{
@@ -43,7 +42,7 @@ const capabilities = [
 	{
 		name: 'PTX assembly and XLA:GPU pass',
 		crate: 'rime-ptx + rime-ffi + rime-xla',
-		what: 'Emits and inspects PTX/CUBIN kernels, packages .rimekb bundles, registers XLA FFI v0.5 handlers, and links librime_xla.a into XLA:GPU.',
+		what: 'Emits and inspects PTX/CUBIN kernels, packages .rimekb bundles, registers XLA FFI v0.5 handlers, and gives XLA:GPU librime_xla.so.',
 	},
 ];
 
@@ -128,7 +127,7 @@ const roadmap = [
 		<section class="band" data-reveal>
 			<h2 class="band-title">Build and package</h2>
 			<p class="band-lede">
-				The workspace compiles on Linux, macOS, and Windows with no build-time CUDA or{' '}
+				The workspace compiles on Linux, x86-64 and aarch64, with no build-time CUDA or{' '}
 				<code>jaxlib</code> linkage. Core crates also carry Lean 4, Verus, Kani, and Miri checks
 				under <code>tools/</code>.
 			</p>

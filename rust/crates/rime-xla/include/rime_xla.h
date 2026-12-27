@@ -23,7 +23,7 @@ typedef enum RimeXlaStatus {
   RIME_XLA_STATUS_INTERNAL_PANIC = 4,
 } RimeXlaStatus;
 
-/* Owned byte buffer returned by librime_xla.a.
+/* Owned byte buffer returned by librime_xla.so.
  * Callers must release every non-empty buffer via rime_xla_free_buf().
  * Calling rime_xla_free_buf() on a zeroed or empty buffer is a safe no-op. */
 typedef struct RimeXlaBuf {
@@ -32,7 +32,7 @@ typedef struct RimeXlaBuf {
   size_t cap;
 } RimeXlaBuf;
 
-/* Returns RIME_XLA_ABI_VERSION compiled into librime_xla.a. */
+/* Returns RIME_XLA_ABI_VERSION compiled into librime_xla.so. */
 uint32_t rime_xla_abi_version(void);
 
 /* Plans lowering of one stablehlo.composite region inside XLA:GPU's HLO pass.
