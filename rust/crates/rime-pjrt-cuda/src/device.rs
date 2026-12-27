@@ -376,9 +376,10 @@ impl Backend for Cuda {
 
     fn load(&self, compiled: Arc<Compiled>, devices: &[i64]) -> Result<Arc<dyn Loaded>, Error> {
         let devices = devices.iter().map(|device| self.device(*device).cloned()).collect::<Result<_, _>>()?;
-        let program = CudaProgram::load(&compiled, &devices, self.order.clone())?;
+        let program = CudaProgram::load(&compiled, devices, self.order.clone())?;
         if program.hosted {
             let code_bytes = program.code_bytes();
+            let devices = program.parts.iter().map(|part| part.device.clone()).collect();
             Ok(Arc::new(Interactive {
                 compiled, devices, order: self.order.clone(), code_bytes, idle: Mutex::new(vec![program]),
             }))
@@ -511,7 +512,7 @@ impl Loaded for Interactive {
         let available = lock(&self.idle).pop();
         let program = match available {
             Some(program) => program,
-            None => CudaProgram::load(&self.compiled, &self.devices, self.order.clone())?,
+            None => CudaProgram::load(&self.compiled, self.devices.clone(), self.order.clone())?,
         };
         let result = program.run(runs);
         if result.is_ok() {
@@ -1161,8 +1162,8 @@ impl Launcher {
 }
 
 impl CudaProgram {
-    fn load(compiled: &Compiled, devices: &[Arc<Device>], order: Arc<Order>) -> Result<Self, Error> {
-        let parts = Room::run(devices.to_vec(), |peer, device| Part::load(compiled, device, &peer))?;
+    fn load(compiled: &Compiled, devices: Vec<Arc<Device>>, order: Arc<Order>) -> Result<Self, Error> {
+        let parts = Room::run(devices, |peer, device| Part::load(compiled, device, &peer))?;
         Self::new(parts, order)
     }
 
