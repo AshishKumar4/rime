@@ -1601,7 +1601,7 @@ fn rank_dense_gemm_tiles_pass(
         Ok((plan, b_swizzle)) => {
             let own_part = part_rows(&plan, b_swizzle);
             let own_tma = (plan.uses_tma, plan.b_uses_tma);
-            if !part_rows_only && (finish.is_none() || plan.splits > 1) {
+            if !part_rows_only {
                 let Some(key) = price(&plan)? else {
                     return Ok((None, vec![None], false));
                 };
@@ -1737,19 +1737,24 @@ fn rank_dense_gemm_tiles_pass(
         return Ok((own_err, tiles, has_part_rows));
     }
 
-    let score_one = |plan: &GemmLaunchPlan,
-                     tile: Option<TileTriple>|
-     -> Result<Option<(f64, KWalk, Option<TileTriple>)>, GemmPlanError> {
-        let key = if tile.is_none() {
-            if let Some(k) = own_priced_key {
-                Some(k)
+    let score_slice = |slice: &[(GemmLaunchPlan, Option<TileTriple>)]|
+     -> Result<Vec<(f64, KWalk, Option<TileTriple>)>, GemmPlanError> {
+        let mut local = Vec::with_capacity(slice.len());
+        for &(ref plan, tile) in slice {
+            let key = if tile.is_none() {
+                if let Some(k) = own_priced_key {
+                    Some(k)
+                } else {
+                    price(plan)?
+                }
             } else {
                 price(plan)?
+            };
+            if let Some(k) = key {
+                local.push((k, walk(plan), tile));
             }
-        } else {
-            price(plan)?
-        };
-        Ok(key.map(|k| (k, walk(plan), tile)))
+        }
+        Ok(local)
     };
 
     #[cfg(not(miri))]
@@ -1777,22 +1782,12 @@ fn rank_dense_gemm_tiles_pass(
             }
             let _guard = ResetGuard(&RANK_PAR_ACTIVE);
             let chunk_size = derived.len().div_ceil(workers);
-            let score_one_ref = &score_one;
+            let score_slice_ref = &score_slice;
             let parts: Vec<Result<Vec<(f64, KWalk, Option<TileTriple>)>, GemmPlanError>> =
                 std::thread::scope(|scope| {
                     let handles: Vec<_> = derived
                         .chunks(chunk_size)
-                        .map(|chunk| {
-                            scope.spawn(move || {
-                                let mut local = Vec::with_capacity(chunk.len());
-                                for &(ref plan, tile) in chunk {
-                                    if let Some(entry) = score_one_ref(plan, tile)? {
-                                        local.push(entry);
-                                    }
-                                }
-                                Ok(local)
-                            })
-                        })
+                        .map(|chunk| scope.spawn(move || score_slice_ref(chunk)))
                         .collect();
                     handles
                         .into_iter()
@@ -1805,25 +1800,11 @@ fn rank_dense_gemm_tiles_pass(
             }
             all
         } else {
-            let mut all = Vec::with_capacity(derived.len());
-            for (plan, tile) in &derived {
-                if let Some(entry) = score_one(plan, *tile)? {
-                    all.push(entry);
-                }
-            }
-            all
+            score_slice(&derived)?
         }
     };
     #[cfg(miri)]
-    let mut scored: Vec<(f64, KWalk, Option<TileTriple>)> = {
-        let mut all = Vec::with_capacity(derived.len());
-        for (plan, tile) in &derived {
-            if let Some(entry) = score_one(plan, *tile)? {
-                all.push(entry);
-            }
-        }
-        all
-    };
+    let mut scored: Vec<(f64, KWalk, Option<TileTriple>)> = score_slice(&derived)?;
 
     scored.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let tiles = scored.into_iter().map(|(_, _, tile)| tile).collect();
