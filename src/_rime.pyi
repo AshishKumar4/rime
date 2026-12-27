@@ -984,6 +984,7 @@ class StatedWalk(Generic[_Entry]):
         *,
         unordered: bool = False,
         jax_values: bool = False,
+        own: bool = True,
         sized: bool = True,
         placed: bool = True,
         here: bool = False,
@@ -1225,7 +1226,8 @@ def facts_launch_seconds(
     warps: float = 0.0,
     serial: Serial | None = None,
 ) -> float: ...
-def facts_fused_pieces(w: Work, target: object) -> tuple[float, ...]: ...
+def facts_fused_pieces(w: Work, target: object, *, calibrated: bool = True) -> tuple[float, ...]: ...
+def facts_fused_spanned(w: Work, target: object, *, calibrated: bool = True) -> float: ...
 def facts_fused_unpriced(w: Work, target: object) -> tuple[float, ...]: ...
 def facts_walk_pieces(w: Work, target: object) -> tuple[float, ...]: ...
 def facts_walk_unpriced(w: Work, target: object) -> tuple[float, ...]: ...
@@ -2514,6 +2516,8 @@ def codegen_emit_attention_ptx(
     deterministic: bool = False,
     delta_form: Literal["output", "products"] | None = None,
     precision: Literal["default", "highest"] = "default",
+    output_only: bool = False,
+    key_id_heads: int | None = None,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_ptx(
     symbol: str,
@@ -2779,6 +2783,11 @@ class XlaCompositeSchemaDict(TypedDict):
     custom_call_target: str
     dtype_tags: list[str]
     io_dtype_tags: list[str]
+    scan_default_threads: int
+    scan_items_per_thread: int
+    recurrence_dim_quantum: int
+    dropout_domain: int
+    dropout_threshold_scale: float
     composites: dict[str, XlaCompositeEntrySchemaDict]
 
 def xla_composite_schema() -> XlaCompositeSchemaDict: ...

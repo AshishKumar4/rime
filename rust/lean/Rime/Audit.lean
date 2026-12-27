@@ -564,8 +564,8 @@ def guarantees : List Guarantee := [
     domain := "every target; Ok of one whose every rate is a rate, or InvalidRate or \
       UnrepresentableRate"
     trusts := readsNonZeroU64 ++ widensNonZeroU32 ++ targetTypes ++ inhabitedArchitecture ++
-      readsNonZeroU32 ++ reads ["architecture", "bf16_peak", "fp8_peak", "is_tpu", "l2_rate",
-      "loaded_clock_hz", "memory_rate", "tensor_rate"] ++ [`F64.Insts.CoreConvertFromU32.from,
+      readsNonZeroU32 ++ reads ["architecture", "bf16_peak", "fp8_peak", "fused_scale", "is_tpu",
+      "l2_rate", "loaded_clock_hz", "memory_rate", "tensor_rate"] ++ [`F64.Insts.CoreConvertFromU32.from,
       `core.f64.F64.INFINITY, `core.option.Option.or] },
   { entry := `rime_facts.work.PricedTarget.rates, proof := `Rime.Facts.priced_rates_spec
     domain := "every prepared target (PricedOk) and device: bool"

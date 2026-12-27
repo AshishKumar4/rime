@@ -173,6 +173,9 @@ pub enum Op {
     Convert,
     /// The same bits as another type of the same size.
     Bitcast,
+    /// Little-endian byte reinterpretation between whole-byte types of different sizes,
+    /// adding or dropping a trailing pack axis.
+    BitcastBytes,
     /// Operand dimension `i` becomes dimension `dims[i]` of the result.
     Broadcast { dims: Vec<usize> },
     Reshape,
@@ -1150,8 +1153,17 @@ impl Builder {
 
     /// [`Self::other_than_each`], within the calls of `calls`: one of those again is a call of itself, which is no element's.
     fn other_than_each_within(&self, op: OpId, calls: &mut Vec<OpId>) -> Option<&str> {
-        const EACH: [&str; 8] =
-            ["constant", "compare", "select", "clamp", "convert", "bitcast_convert", "return", "func.return"];
+        const EACH: [&str; 9] = [
+            "constant",
+            "compare",
+            "select",
+            "clamp",
+            "convert",
+            "bitcast_convert",
+            "optimization_barrier",
+            "return",
+            "func.return",
+        ];
         let blocks = self.module.ops[op].regions.concat();
         let mut inside = blocks.iter().flat_map(|block| &self.module.blocks[*block].ops);
         inside.find_map(|op| {
@@ -1278,11 +1290,14 @@ impl Builder {
             ("bitcast_convert", [from], [to]) => {
                 let bits = [from, to].map(|shape| shape.element.width());
                 let (one, parts) = if bits[0] > bits[1] { (from, to) } else { (to, from) };
-                let count = u64::from(bits[0].max(bits[1]) / bits[0].min(bits[1]));
+                let (lo, hi) = (bits[0].min(bits[1]), bits[0].max(bits[1]));
+                let count = u64::from(hi / lo);
                 if bits[0] == bits[1] {
                     (from.dims == to.dims).then_some(Op::Bitcast)
+                } else if lo >= 8 && hi % lo == 0 {
+                    // Several whole-byte elements along the last dimension share the bytes of one wider element.
+                    (parts.dims == [&one.dims[..], &[count]].concat()).then_some(Op::BitcastBytes)
                 } else {
-                    // Several along the last dimension are the bits of one.
                     (parts.dims == [&one.dims[..], &[count]].concat()).then(|| Op::Unknown(name.into()))
                 }
             }

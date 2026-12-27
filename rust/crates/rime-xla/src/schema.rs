@@ -561,6 +561,7 @@ macro_rules! attention_attrs {
 const ATTENTION_PREFILL_ATTRS: &[AttrSpec] = attention_attrs!(
     req_str("direction", &["forward", "fwd", "backward", "bwd", "delta"]),
     opt_str_none("delta_form", &["output", "products"]),
+    opt_bool("output_only", false),
     opt_u32("block_q", 0),
     opt_u32("block_kv", 0),
     opt_u32("head_dim", 0),

@@ -126,6 +126,22 @@ pub fn sku_of_spec(spec: &TargetSpec) -> Option<String> {
     sku_of_device(&spec.device_kind, Some(&spec.generation), false)
 }
 
+/// Multiplicative factor (`exp(bias)`) for XLA-fused work (`FusedSchedule`) from `calibrator`'s
+/// exact `(sku, "fused")` pair cell, or `1.0` when that cell is absent (never backing off to
+/// native SKU or global bias cells).
+pub fn fused_scale_for_calibrator(calibrator: &ResidualCalibrator, sku: &str) -> f64 {
+    calibrator.fused_cell(sku).map_or(1.0, |cell| cell.bias.exp())
+}
+
+/// Multiplicative factor (`exp(bias)`) for XLA-fused work on `spec`'s SKU from the shipped
+/// calibrator's `(sku, "fused")` pair cell, or `1.0` where absent.
+pub fn fused_scale(spec: &TargetSpec) -> f64 {
+    let Some(sku) = sku_of_spec(spec) else {
+        return 1.0;
+    };
+    fused_scale_for_calibrator(shipped(), &sku)
+}
+
 /// What `launches` of a kernel `family` on `sku` are quoted at, of Rime's `analytic` price for them: that price times
 /// the residual the calibration predicts from the launches, and never less than their physics bound. A SKU that
 /// `nvgpu-lean` has no facts of has neither features nor a physics bound, and is quoted at its analytic price.

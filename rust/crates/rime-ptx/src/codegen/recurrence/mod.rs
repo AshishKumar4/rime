@@ -44,6 +44,7 @@ pub use chunk_bwd::{
 /// The tokens of a chunk (`heads::CHUNK`) and the words of a chunk's entry in a packed row's chunk table
 /// (`S32 [B, NC, 4]`, `heads::TABLE_WORDS`): its first token, its tokens and the 64-bit mask of the documents
 /// starting at its rows.
+pub use chunk_fwd::CHUNK_DIM_QUANTUM;
 pub use heads::{CHUNK as RECURRENCE_CHUNK, TABLE_WORDS as CHUNK_TABLE_WORDS};
 pub use conv1d::{
     ConvLayout, ConvPiece, DepthwiseConv1dSpec, derive_conv1d_layout, emit_depthwise_conv1d_bwd_ptx,
@@ -108,6 +109,25 @@ fn wy_tile(req: RecurrencePlanRequest, key_dim: u32, values: u32) -> RecurrenceP
         requested_value_block: values,
         delta_rule: req.delta_rule && values != req.value_dim,
         ..req
+    }
+}
+
+/// The facts a sequential state walk (`ChunkState`'s and `ChunkBwdDqDh`'s) plans its products on. Each chunk's first
+/// product reads the state the chunk before accumulated (`W H`; `K dH`) as its `B` operand, which `tcgen05.mma`
+/// takes from shared memory alone while it accumulates in tensor memory (PTX ISA, `tcgen05.mma`): on a `tcgen05`
+/// part every chunk carries the state from tensor memory through registers into shared memory before its first
+/// product, on the walk's serial path. Warp tensor cores (`mma.sync`, its tiles still loaded by TMA: the consumer
+/// family's, which every Blackwell part runs, `family_runs_on`) multiply the state where they accumulate it, in
+/// registers: a B300's walks of 32768 tokens took a third and nearly half less. The transposed walk, its state
+/// `tcgen05`'s `A` operand read from tensor memory, would keep it there; the planner prices neither yet, as the
+/// catalog pins no B200 or B300 product, MMA or tensor-memory clocks (row 20742), which the walk's family takes
+/// once it has them (row 20743).
+pub(super) fn walk_facts(facts: NvidiaTargetFacts) -> Result<NvidiaTargetFacts, RecurrencePlanError> {
+    match facts.family {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+            facts.running(NvidiaIsaFamily::BlackwellConsumerMmaTma).map_err(RecurrencePlanError::Legalize)
+        }
+        _ => Ok(facts),
     }
 }
 

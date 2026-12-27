@@ -3120,6 +3120,61 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             &mut report,
         );
 
+        for (label, scale_mode, epilogue, out_dt, gather_mode) in [
+            (
+                "gemm_s4_weight_only_nvfp4_plain",
+                GemmScaleMode::WeightOnlyNvFp4,
+                GemmEpilogue::Plain,
+                GemmOutputDType::F32,
+                GemmGatherMode::GatheredRows,
+            ),
+            (
+                "gemm_s4_weight_only_nvfp4_swiglu",
+                GemmScaleMode::WeightOnlyNvFp4,
+                GemmEpilogue::SwigluPacked,
+                GemmOutputDType::Bf16,
+                GemmGatherMode::None,
+            ),
+            (
+                "gemm_s4_weight_only_mxfp8_bias",
+                GemmScaleMode::WeightOnlyMxFp8,
+                GemmEpilogue::Bias,
+                GemmOutputDType::Bf16,
+                GemmGatherMode::GatheredRows,
+            ),
+        ] {
+            let wo = emit_grouped_gmm_ptx(GroupedGemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedGmm,
+                    scale_mode,
+                    epilogue,
+                    output_dtype: out_dt,
+                    gather_mode,
+                    m: 16,
+                    n: 128,
+                    k: 128,
+                    groups: 8,
+                    ..base_req
+                },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: matches!(epilogue, GemmEpilogue::SwigluPacked),
+            })
+            .unwrap();
+            check_clean_cubin(
+                label,
+                &wo,
+                sm,
+                &wo.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+        }
+
         let tgmm = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: sm,
         req: GemmPlanRequest {
             kind: GemmKernelKind::GroupedTgmm,

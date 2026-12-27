@@ -296,6 +296,9 @@ impl ChunkStage {
     }
 }
 
+/// Required alignment quantum for chunked recurrence key/value dimensions (`16..=256`, multiple of 16).
+pub const CHUNK_DIM_QUANTUM: u32 = 16;
+
 /// `spec` checked against `stage` and `facts`, once for every chunk stage: the delta rule's kind `stage` plans; a
 /// state in or out only the states' launch holds; reads of the correction's own only the WY launch and its backward
 /// read (the others read `W`); every product reading
@@ -326,7 +329,7 @@ fn check_chunk_request(
     if !matches!(req.requested_chunk_size, 0 | CHUNK) {
         return Err(RecurrencePlanError::InvalidChunkSize);
     }
-    let width = |dim: u32| (16..=256).contains(&dim) && dim.is_multiple_of(16);
+    let width = |dim: u32| (CHUNK_DIM_QUANTUM..=256).contains(&dim) && dim.is_multiple_of(CHUNK_DIM_QUANTUM);
     let rows = u64::from(req.batch) * u64::from(req.num_heads);
     let gridded = match stage {
         ChunkStage::H if !spec.slots.independent => rows <= u64::from(CUDA_MAX_GRID_X),
@@ -577,7 +580,7 @@ impl Carry {
         visit: impl Fn(&mut Vec<String>, &[&str], bool),
     ) {
         if self.registers {
-            self.fragments(body, tag, |body, a, b, first| visit(body, &[a, b], first));
+            self.fragments(body, |body, a, b, first| visit(body, &[a, b], first));
             return;
         }
         emit_each_quad(body, self.padded, self.values, THREADS, tag, |body| {
@@ -600,7 +603,7 @@ impl Carry {
         let (dk, dv, dtype) = (req.key_dim, req.value_dim, req.dtype);
         let reverse = matches!(req.kind, RecurrenceKernelKind::ChunkBwdDqDh);
         let (target, shared) = if reverse { ("%rd_dhc_c", "%r_dh16_addr") } else { ("%rd_hc_c", "%r_h16_addr") };
-        let matrix = matches!(self.family, NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem);
+        let matrix = self.family == NvidiaIsaFamily::HopperWgmmaTma;
         let packed = spec.token_tape;
         let tape_bytes = spec.tape_dtype().element_bytes();
         let stage = req.delta_rule || reverse;
@@ -1123,6 +1126,7 @@ fn plan_chunk_fwd_h_internal(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<(PlannedRecurrenceKernel, ChunkFwdHLayout), RecurrencePlanError> {
+    let facts = super::walk_facts(facts)?;
     check_chunk_request(spec, facts, ChunkStage::H)?;
     let req = spec.req;
     let (dk, dv, hv) = (req.key_dim, req.value_dim, req.num_heads);
@@ -1144,13 +1148,8 @@ fn plan_chunk_fwd_h_internal(
                 }
                 (layout.total_bytes <= facts.max_smem_bytes).then_some((stages, layout))
             })?;
-            let columns = if facts.family == NvidiaIsaFamily::BlackwellTcgen05Tmem {
-                round_tmem_cols(bv.min(SLICE_COLUMNS)).ok()?
-            } else {
-                0
-            };
             let blocks = heads * u64::from(dv / bv);
-            let grid = super::state_grid(facts, THREADS, layout.total_bytes, columns, blocks, dk, bv)?;
+            let grid = super::state_grid(facts, THREADS, layout.total_bytes, 0, blocks, dk, bv)?;
             let slices = grid.waves * u64::from(bv.div_ceil(SLICE_COLUMNS));
             Some((bv, stages, layout, slices, grid))
         })
@@ -1257,8 +1256,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     let plan = planned.launch_plan.ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
     let req = spec.req;
     let family = plan.family;
-    let is_bw = matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    let core_matrix = is_bw || matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
+    let core_matrix = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
     let (c, dk, dv, bv) = (CHUNK, req.key_dim, req.value_dim, plan.value_block);
     let (hv, hk) = (req.num_heads, spec.key_heads());
     // The bytes between a value head's tokens' rows of `V_new`, every value head's between them.
@@ -1582,53 +1580,24 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                     body, family, SLICE, dtype, n, dk_pad, "%r_w_addr", 0, dk_pad * 2, false, "%r_h16_addr", slice,
                     bv * 2, true, false, false, &at,
                 );
-                if is_bw {
-                    let groups = n / 8;
-                    for c8 in 0..groups {
-                        let col0 = off + c8 * 8;
-                        emit_tmem_eight(body, c8 * 8);
-                        if c8 + 1 == groups {
-                            emit_tmem_barrier(body, 1);
-                        }
-                        body.push(format!("@!%p_lrow_ok bra L_VN_{at}_{c8};"));
-                        body.push(format!("mov.u32 %r_lcb, {};", col0 * 2));
-                        emit_tile_addr(body, core_matrix, "%r_u_addr", "%r_lrow", "%r_lcb", bv * 2);
-                        body.push("ld.shared.v4.b32 {%r_pk0, %r_pk1, %r_pk2, %r_pk3}, [%r_saddr];".into());
-                        for pair in 0..4u32 {
-                            body.push(format!("mov.b32 {{%h0, %h1}}, %r_pk{pair};"));
-                            for (half, f) in [("%h0", pair * 2), ("%h1", pair * 2 + 1)] {
-                                body.push(format!("mov.b16 %h0, {half};"));
-                                emit_unpack_16_to_f32(body, "%f_tmp", dtype);
-                                body.push(format!("sub.f32 %f_c{f}, %f_tmp, %f_c{f};"));
-                            }
-                            body.push(format!("{pack} %r_pk{pair}, %f_c{}, %f_c{};", pair * 2 + 1, pair * 2));
-                        }
-                        body.push("st.shared.v4.b32 [%r_saddr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
-                        emit_row_address(body, "%rd_dst", "%r_lrow", value_rows, Column::At(col0), 2);
-                        body.push("setp.lt.u32 %p_rowok, %r_lrow, %r_valid;".into());
-                        body.push("@%p_rowok st.global.v4.b32 [%rd_ptr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
-                        body.push(format!("L_VN_{at}_{c8}:"));
-                    }
-                } else {
-                    for g in 0..(n / 8) {
-                        for (ri, row) in [(0u32, "%r_row0"), (1u32, "%r_row1")] {
-                            let f = g * 4 + ri * 2;
-                            body.push(format!("add.u32 %r_dc, %r_c2, {};", off + g * 8));
-                            body.push("shl.b32 %r_lcb, %r_dc, 1;".into());
-                            emit_tile_addr(body, core_matrix, "%r_u_addr", row, "%r_lcb", bv * 2);
-                            body.push("ld.shared.b32 %r_pk0, [%r_saddr];".into());
-                            body.push("mov.b32 {%h0, %h1}, %r_pk0;".into());
-                            emit_unpack_16_to_f32(body, "%f_tmp", dtype);
-                            body.push(format!("sub.f32 %f_c{f}, %f_tmp, %f_c{f};"));
-                            body.push("mov.b16 %h0, %h1;".into());
-                            emit_unpack_16_to_f32(body, "%f_tmp", dtype);
-                            body.push(format!("sub.f32 %f_c{}, %f_tmp, %f_c{};", f + 1, f + 1));
-                            body.push(format!("{pack} %r_pk0, %f_c{}, %f_c{f};", f + 1));
-                            body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
-                            emit_row_address(body, "%rd_dst", row, value_rows, Column::Of("%r_dc"), 2);
-                            body.push(format!("setp.lt.u32 %p_rowok, {row}, %r_valid;"));
-                            body.push("@%p_rowok st.global.b32 [%rd_ptr], %r_pk0;".into());
-                        }
+                for g in 0..(n / 8) {
+                    for (ri, row) in [(0u32, "%r_row0"), (1u32, "%r_row1")] {
+                        let f = g * 4 + ri * 2;
+                        body.push(format!("add.u32 %r_dc, %r_c2, {};", off + g * 8));
+                        body.push("shl.b32 %r_lcb, %r_dc, 1;".into());
+                        emit_tile_addr(body, core_matrix, "%r_u_addr", row, "%r_lcb", bv * 2);
+                        body.push("ld.shared.b32 %r_pk0, [%r_saddr];".into());
+                        body.push("mov.b32 {%h0, %h1}, %r_pk0;".into());
+                        emit_unpack_16_to_f32(body, "%f_tmp", dtype);
+                        body.push(format!("sub.f32 %f_c{f}, %f_tmp, %f_c{f};"));
+                        body.push("mov.b16 %h0, %h1;".into());
+                        emit_unpack_16_to_f32(body, "%f_tmp", dtype);
+                        body.push(format!("sub.f32 %f_c{}, %f_tmp, %f_c{};", f + 1, f + 1));
+                        body.push(format!("{pack} %r_pk0, %f_c{}, %f_c{f};", f + 1));
+                        body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
+                        emit_row_address(body, "%rd_dst", row, value_rows, Column::Of("%r_dc"), 2);
+                        body.push(format!("setp.lt.u32 %p_rowok, {row}, %r_valid;"));
+                        body.push("@%p_rowok st.global.b32 [%rd_ptr], %r_pk0;".into());
                     }
                 }
                 body.push("bar.sync 0;".into());
@@ -1746,7 +1715,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         "%r_begin", "%r_stop", "%r_steps", "%r_chunk",
         "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_voff", "%r_valid", "%r_valid_ld",
         "%r_last_ld", "%r_g_word", "%r_smem_base", "%r_g_addr", "%r_k_addr", "%r_w_addr", "%r_u_addr",
-        "%r_carry_addr", "%r_dha", "%r_h16_addr", "%r_b_addr", "%r_bar_mma", "%r_taddr", "%r_tmem_row",
+        "%r_carry_addr", "%r_dha", "%r_h16_addr", "%r_b_addr",
         "%r_tcol", "%r_lrow",
         "%r_tmp", "%r_grp",
         "%r_clane", "%r_c2", "%r_row0", "%r_row1", "%r_lm_arow", "%r_lm_acol", "%r_lm_brow", "%r_lm_bcol",
@@ -3340,17 +3309,19 @@ mod tests {
         reverse.req.key_dim = 64;
         reverse.req.value_dim = 160;
         assert_eq!(stripes(reverse), 2);
+        // On a tcgen05 part the walk holds its state in registers, on warp tensor cores (`walk_facts`), and the
+        // output, no walk, a narrow block's 32 columns of tensor memory.
         let mut narrow = spec;
         narrow.target_sm = TargetSm::Sm103a;
         narrow.req.requested_value_block = 32;
         let state = emit_recurrence_chunk_fwd_h_ptx(narrow).unwrap();
-        assert_eq!(state.tmem_columns, 32);
+        assert_eq!(state.tmem_columns, 0);
         narrow.req.kind = RecurrenceKernelKind::ChunkOutput;
         narrow.req.has_state_in = false;
         narrow.req.has_state_out = false;
         narrow.req.decay = DecayKind::PerKeyDim;
         let output = emit_recurrence_chunk_fwd_o_ptx(narrow).unwrap();
-        assert_eq!(output.tmem_columns, state.tmem_columns);
+        assert_eq!(output.tmem_columns, 32);
         // A single entry in a packed table fixes the number of steps even though the token
         // count is a launch parameter. Only the current chunk will occupy the ring.
         spec.req.seq_len = 40;

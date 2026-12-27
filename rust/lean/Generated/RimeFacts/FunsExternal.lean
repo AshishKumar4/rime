@@ -153,6 +153,8 @@ opaque catalog.TargetSpec.copy_latency.read : catalog.TargetSpec → (Option (F6
 def catalog.TargetSpec.copy_latency (a0 : catalog.TargetSpec) : Result (Option (F64 × F64)) := ok (catalog.TargetSpec.copy_latency.read a0)
 opaque catalog.TargetSpec.fixed_seconds.read : catalog.TargetSpec → (Option F64)
 def catalog.TargetSpec.fixed_seconds (a0 : catalog.TargetSpec) : Result (Option F64) := ok (catalog.TargetSpec.fixed_seconds.read a0)
+opaque catalog.TargetSpec.fused_scale.read : catalog.TargetSpec → F64
+def catalog.TargetSpec.fused_scale (a0 : catalog.TargetSpec) : Result F64 := ok (catalog.TargetSpec.fused_scale.read a0)
 opaque catalog.TargetSpec.launch_seconds.read : catalog.TargetSpec → (Option F64)
 def catalog.TargetSpec.launch_seconds (a0 : catalog.TargetSpec) : Result (Option F64) := ok (catalog.TargetSpec.launch_seconds.read a0)
 opaque catalog.TargetSpec.tensor_rate.read : catalog.TargetSpec → Str → (Option F64)

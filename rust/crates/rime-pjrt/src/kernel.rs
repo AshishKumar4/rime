@@ -87,6 +87,14 @@ pub struct Launch {
     pub zeroed_scratch: Vec<ScratchZeroRegion>,
 }
 
+impl Launch {
+    /// Slots in the enclosing operation, which can have more outputs
+    /// than this individual launch.
+    pub(crate) fn cleared_results(&self) -> impl Iterator<Item = usize> + '_ {
+        self.code.abi.zeroed_ret_indices.iter().map(|&i| self.results[i as usize] as usize)
+    }
+}
+
 impl TryFrom<EmittedKernel> for Launch {
     type Error = Error;
 
@@ -348,6 +356,20 @@ pub(crate) enum Found {
 }
 
 impl Kernel {
+    /// Bytes initialized by clears for an operation's write position.
+    /// Scratch slots follow all the results, including for a sequence
+    /// whose first launch has no results of its own.
+    pub(crate) fn cleared_bytes(&self, index: usize, writes: usize, bytes: usize) -> usize {
+        let results = writes - self.scratch.len();
+        if index < results {
+            self.launches.iter().flat_map(Launch::cleared_results).filter(|&i| i == index).count() * bytes
+        } else {
+            self.launches.iter().flat_map(|l| &l.zeroed_scratch)
+                .filter(|z| z.scratch_index as usize == index - results)
+                .map(|z| z.size_bytes as usize).sum()
+        }
+    }
+
     pub(crate) fn repeatable(&self) -> bool {
         self.launches.iter().all(|launch| launch.code.repeatable)
     }
