@@ -284,6 +284,11 @@ impl ChunkRecurrenceBwdSpec {
         if self.token_tape { self.io_dtype } else { ReductionIoDType::F32 }
     }
 
+    /// The kernel name's mark of a tape in the tokens' dtype, so the two storages name two kernels.
+    pub(super) const fn tape_tag(&self) -> &'static str {
+        if self.token_tape { "_ht16" } else { "" }
+    }
+
     /// Head-wide gates retain a second bf16 term in the state adjoint.
     pub const fn split_head_gate(&self) -> bool {
         matches!(self.req.dtype, MmaDType::Bf16) && matches!(self.req.decay, DecayKind::PerHead)
@@ -1519,7 +1524,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     let smem_bytes = plan.smem_bytes;
 
     let kernel_name = format!(
-        "rime_rec_cbwd_dqdh_{}_{}_{}_c{}_dk{}_dv{}_bv{}{}{}{}{}{}{}_{}",
+        "rime_rec_cbwd_dqdh_{}_{}_{}_c{}_dk{}_dv{}_bv{}{}{}{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if req.delta_rule { "delta" } else { "lin" },
         decay_tag(req.decay),
@@ -1529,6 +1534,7 @@ fn plan_chunk_bwd_dq_dh_internal(
         bv,
         table_tag(spec),
         spec.readout.tag(),
+        spec.tape_tag(),
         if spec.score_tape { "_scores" } else { "" },
         if req.has_state_out { "_dhf" } else { "" },
         if req.accurate { "_acc" } else { "" },
@@ -2414,7 +2420,7 @@ fn plan_chunk_bwd_wy_key_internal(
     let layout = resident_backward_tiles(super::wy_tile(req, stripe, vq), facts, true, c, vq)?;
 
     let kernel_name = format!(
-        "rime_rec_cbwd_wykey_{}_{}_{}_c{}_dk{}_dv{}_vq{}{}{}{}{}{}_{}",
+        "rime_rec_cbwd_wykey_{}_{}_{}_c{}_dk{}_dv{}_vq{}{}{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if req.delta_rule { "delta" } else { "lin" },
         decay_tag(req.decay),
@@ -2425,6 +2431,7 @@ fn plan_chunk_bwd_wy_key_internal(
         if stripe == dk { String::new() } else { format!("_bk{stripe}") },
         table_tag(spec),
         spec.readout.tag(),
+        spec.tape_tag(),
         if req.accurate { "_acc" } else { "" },
         if req.uses_pdl { "_pdl" } else { "" },
         spec.target_sm,
