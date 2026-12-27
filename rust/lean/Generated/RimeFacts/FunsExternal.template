@@ -273,8 +273,13 @@ axiom catalog.TargetSpec.loaded_clock_hz
     Visibility: public -/
 axiom catalog.TargetSpec.l2_rate : catalog.TargetSpec → Result (Option F64)
 
+/-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::fused_scale]:
+    Source: 'crates/rime-facts/src/catalog.rs', lines 1045:4-1047:5
+    Visibility: public -/
+axiom catalog.TargetSpec.fused_scale : catalog.TargetSpec → Result F64
+
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::tensor_rate]:
-    Source: 'crates/rime-facts/src/catalog.rs', lines 1088:4-1098:5
+    Source: 'crates/rime-facts/src/catalog.rs', lines 1094:4-1104:5
     Visibility: public -/
 axiom catalog.TargetSpec.tensor_rate
   : catalog.TargetSpec → Str → Result (Option F64)
