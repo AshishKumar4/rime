@@ -5168,7 +5168,7 @@ def codegen.attention.plan.halves_tiled
   | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
 
 /-- [rime_ptx::codegen::ir::checked_align_up]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 702:0-710:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 732:0-740:1
     Visibility: public -/
 def codegen.ir.checked_align_up
   (val : Std.U32) (align : Std.U32) : Result (Option Std.U32) := do
@@ -5469,7 +5469,7 @@ def codegen.attention.plan.validate_paged_kv_alignment
             codegen.attention.plan.AttentionPlanError.InvalidPageAlignment)
 
 /-- [rime_ptx::codegen::gemm::plan::PARTS_MERGED_AT_ONCE]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1946:0-1946:40
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2007:0-2007:40
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.gemm.plan.PARTS_MERGED_AT_ONCE : Std.U32 := 8#u32
@@ -8393,7 +8393,7 @@ def codegen.attention.plan.with_probability_slots
       | some bytes => ok (core.result.Result.Ok bytes)
 
 /-- [rime_ptx::codegen::ir::hopper_setmaxnreg_budgets]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 725:0-758:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 755:0-788:1
     Visibility: public -/
 def codegen.ir.hopper_setmaxnreg_budgets
   (total_wgs : Std.U32) (prod_wgs : Std.U32) :
@@ -10176,7 +10176,7 @@ def codegen.attention.plan.decode_runs_on_forward
   | core.result.Result.Err _ => ok false
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_swizzle]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 970:0-990:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 979:0-999:1
     Visibility: public -/
 def codegen.gemm.plan.derive_gemm_swizzle
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -11064,13 +11064,12 @@ def codegen.gemm.plan.next_tmem_pow2
             then ok (core.result.Result.Ok 256#u32)
             else ok (core.result.Result.Ok 512#u32)
 
-/-- [rime_ptx::codegen::gemm::plan::derive_blackwell_tmem_turns_with_scales]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 340:0-363:1
+/-- [rime_ptx::codegen::gemm::plan::single_turn_tmem_cols]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 340:0-349:1
     Visibility: public -/
-def codegen.gemm.plan.derive_blackwell_tmem_turns_with_scales
-  (tile_n : Std.U32) (scale_cols : Std.U32) (max_tmem_cols : Std.U32) :
-  Result (core.result.Result (Std.U32 × Std.U32)
-    codegen.gemm.plan.GemmPlanError)
+def codegen.gemm.plan.single_turn_tmem_cols
+  (tile_n : Std.U32) (scale_cols : Std.U32) :
+  Result (core.result.Result Std.U32 codegen.gemm.plan.GemmPlanError)
   := do
   if tile_n = 0#u32
   then
@@ -11090,38 +11089,54 @@ def codegen.gemm.plan.derive_blackwell_tmem_turns_with_scales
         | none =>
           ok (core.result.Result.Err
             codegen.gemm.plan.GemmPlanError.TmemBudgetExceeded)
-        | some v =>
-          let r ← codegen.gemm.plan.next_tmem_pow2 v
-          let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-          match cf with
-          | core.ops.control_flow.ControlFlow.Continue val =>
-            if val > max_tmem_cols
-            then
-              ok (core.result.Result.Err
-                codegen.gemm.plan.GemmPlanError.TmemBudgetExceeded)
-            else
-              if val <= 256#u32
-              then
-                let doubled ← if v <= 16#u32
-                                then ok 32#u32
-                                else val * 2#u32
-                if doubled <= max_tmem_cols
-                then
-                  if doubled <= 512#u32
-                  then ok (core.result.Result.Ok (2#u32, doubled))
-                  else ok (core.result.Result.Ok (1#u32, val))
-                else ok (core.result.Result.Ok (1#u32, val))
-              else ok (core.result.Result.Ok (1#u32, val))
-          | core.ops.control_flow.ControlFlow.Break residual =>
-            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              (Std.U32 × Std.U32) (core.convert.FromSame
-              codegen.gemm.plan.GemmPlanError) residual
+        | some v => codegen.gemm.plan.next_tmem_pow2 v
       else
         ok (core.result.Result.Err
           codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
+/-- [rime_ptx::codegen::gemm::plan::derive_blackwell_tmem_turns_with_scales]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 354:0-372:1
+    Visibility: public -/
+def codegen.gemm.plan.derive_blackwell_tmem_turns_with_scales
+  (tile_n : Std.U32) (scale_cols : Std.U32) (max_tmem_cols : Std.U32) :
+  Result (core.result.Result (Std.U32 × Std.U32)
+    codegen.gemm.plan.GemmPlanError)
+  := do
+  let r ← codegen.gemm.plan.single_turn_tmem_cols tile_n scale_cols
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    if val > max_tmem_cols
+    then
+      ok (core.result.Result.Err
+        codegen.gemm.plan.GemmPlanError.TmemBudgetExceeded)
+    else
+      let o ← lift (U32.checked_mul tile_n 2#u32)
+      match o with
+      | none => ok (core.result.Result.Ok (1#u32, val))
+      | some two_acc =>
+        let o1 ← lift (U32.checked_add two_acc scale_cols)
+        match o1 with
+        | none => ok (core.result.Result.Ok (1#u32, val))
+        | some raw_double =>
+          if raw_double <= 512#u32
+          then
+            let r1 ← codegen.gemm.plan.next_tmem_pow2 raw_double
+            match r1 with
+            | core.result.Result.Ok doubled =>
+              if doubled <= max_tmem_cols
+              then ok (core.result.Result.Ok (2#u32, doubled))
+              else ok (core.result.Result.Ok (1#u32, val))
+            | core.result.Result.Err _ =>
+              ok (core.result.Result.Ok (1#u32, val))
+          else ok (core.result.Result.Ok (1#u32, val))
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      (Std.U32 × Std.U32) (core.convert.FromSame
+      codegen.gemm.plan.GemmPlanError) residual
+
 /-- [rime_ptx::codegen::gemm::plan::derive_blackwell_tmem_turns]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 369:0-380:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 378:0-389:1
     Visibility: public -/
 def codegen.gemm.plan.derive_blackwell_tmem_turns
   (tile_n : Std.U32) (needs_tmem_scales : Bool) (max_tmem_cols : Std.U32) :
@@ -11138,7 +11153,7 @@ def codegen.gemm.plan.derive_blackwell_tmem_turns
     max_tmem_cols
 
 /-- [rime_ptx::codegen::gemm::plan::derive_planar_snake_band]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 384:0-396:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 393:0-405:1
     Visibility: public -/
 def codegen.gemm.plan.derive_planar_snake_band
   (tile : (Std.U32 × Std.U32)) (tiles : (Std.U32 × Std.U32))
@@ -11160,7 +11175,7 @@ def codegen.gemm.plan.derive_planar_snake_band
       1#u32
 
 /-- [rime_ptx::codegen::gemm::plan::output_steps]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 399:0-407:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 408:0-416:1 -/
 def codegen.gemm.plan.output_steps
   (dtype : codegen.ir.MmaDType) (tile_m : Std.U32) (tile_n : Std.U32)
   (tile_k : Std.U32) :
@@ -11193,7 +11208,7 @@ def codegen.gemm.plan.output_steps
       else ok core.num.U32.MAX
 
 /-- [rime_ptx::codegen::gemm::plan::placed_stage_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 412:0-469:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 421:0-478:1
     Visibility: public -/
 def codegen.gemm.plan.placed_stage_bytes
   (dtype : codegen.ir.MmaDType) (tile_m : Std.U32) (tile_n : Std.U32)
@@ -11320,7 +11335,7 @@ def codegen.gemm.plan.placed_stage_bytes
                 codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_stage_budget_bounded]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 476:0-530:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 485:0-539:1
     Visibility: public -/
 def codegen.gemm.plan.gemm_stage_budget_bounded
   (raw_stage : Std.U32) (max_smem_bytes : Std.U32) (requested_stages : Std.U32)
@@ -11410,7 +11425,7 @@ def codegen.gemm.plan.gemm_stage_budget_bounded
           ok (core.result.Result.Ok (stages1, v, total))
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_dims_groups]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 541:0-582:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 550:0-591:1 -/
 def codegen.gemm.plan.check_gemm_dims_groups
   (req : codegen.gemm.plan.GemmPlanRequest) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
@@ -11581,7 +11596,7 @@ def codegen.gemm.plan.check_gemm_dims_groups
               else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_pdl]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 584:0-589:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 593:0-598:1 -/
 def codegen.gemm.plan.check_gemm_pdl
   (uses_pdl : Bool) (supports_pdl : Bool) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
@@ -11596,7 +11611,7 @@ def codegen.gemm.plan.check_gemm_pdl
   else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_clc]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 591:0-596:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 600:0-605:1 -/
 def codegen.gemm.plan.check_gemm_clc
   (uses_clc : Bool) (supports_clc : Bool) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
@@ -11611,7 +11626,7 @@ def codegen.gemm.plan.check_gemm_clc
   else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_target_caps]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 598:0-608:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 607:0-617:1 -/
 def codegen.gemm.plan.check_gemm_target_caps
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -11641,7 +11656,7 @@ def codegen.gemm.plan.check_gemm_target_caps
       codegen.gemm.plan.GemmPlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_output_caps]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 610:0-629:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 619:0-638:1 -/
 def codegen.gemm.plan.check_gemm_output_caps
   (out : codegen.gemm.plan.GemmOutputDType) (supports_fp8 : Bool)
   (supports_fp4 : Bool) :
@@ -11671,7 +11686,7 @@ def codegen.gemm.plan.check_gemm_output_caps
         codegen.gemm.plan.GemmPlanError.Fp4OutputUnsupportedOnTarget)
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_epilogue_and_acc]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 631:0-673:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 640:0-682:1 -/
 def codegen.gemm.plan.check_gemm_epilogue_and_acc
   (req : codegen.gemm.plan.GemmPlanRequest) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
@@ -13528,7 +13543,7 @@ def codegen.gemm.plan.check_gemm_epilogue_and_acc
           else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_block_quant_align]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 675:0-714:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 684:0-723:1 -/
 def codegen.gemm.plan.check_gemm_block_quant_align
   (m : Std.U32) (out_cols : Std.U32) (out : codegen.gemm.plan.GemmOutputDType)
   (tiled_scales : Bool) :
@@ -13585,7 +13600,7 @@ def codegen.gemm.plan.check_gemm_block_quant_align
         codegen.gemm.plan.GemmPlanError.BlockQuantOutputAlignment)
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_scale_mode]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 716:0-810:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 725:0-819:1 -/
 def codegen.gemm.plan.check_gemm_scale_mode
   (req : codegen.gemm.plan.GemmPlanRequest)
   (family : codegen.legalize.NvidiaIsaFamily) :
@@ -13855,7 +13870,7 @@ def codegen.gemm.plan.check_gemm_scale_mode
             codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_grouped_caps]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 812:0-833:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 821:0-842:1 -/
 def codegen.gemm.plan.check_gemm_grouped_caps
   (req : codegen.gemm.plan.GemmPlanRequest) :
   Result (core.result.Result Unit codegen.gemm.plan.GemmPlanError)
@@ -13954,7 +13969,7 @@ def codegen.gemm.plan.check_gemm_grouped_caps
   else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_row_stride_tma_aligned]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 836:0-844:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 845:0-853:1
     Visibility: public -/
 def codegen.gemm.plan.gemm_row_stride_tma_aligned
   (dtype : codegen.ir.MmaDType) (k : Std.U32) : Result Bool := do
@@ -13982,7 +13997,7 @@ def codegen.gemm.plan.gemm_row_stride_tma_aligned
       else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::tgmm_gathered]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 848:0-855:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 857:0-864:1
     Visibility: public -/
 def codegen.gemm.plan.tgmm_gathered
   (mode : codegen.gemm.plan.GemmGatherMode) (x : Bool) : Result Bool := do
@@ -13993,7 +14008,7 @@ def codegen.gemm.plan.tgmm_gathered
   | codegen.gemm.plan.GemmGatherMode.GatheredBoth => ok true
 
 /-- [rime_ptx::codegen::gemm::plan::tgmm_mn_rows]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 864:0-867:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 873:0-876:1
     Visibility: public -/
 def codegen.gemm.plan.tgmm_mn_rows
   (req : codegen.gemm.plan.GemmPlanRequest) : Result Bool := do
@@ -14020,7 +14035,7 @@ def codegen.gemm.plan.tgmm_mn_rows
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::mn_major_reads_dtype]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1040:0-1048:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1049:0-1057:1
     Visibility: public -/
 def codegen.gemm.plan.mn_major_reads_dtype
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) :
@@ -14049,7 +14064,7 @@ def codegen.gemm.plan.mn_major_reads_dtype
   | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
 
 /-- [rime_ptx::codegen::gemm::plan::swizzle_rank]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 936:0-943:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 945:0-952:1 -/
 def codegen.gemm.plan.swizzle_rank
   (s : codegen.ir.SwizzleMode) : Result Std.U32 := do
   match s with
@@ -14059,7 +14074,7 @@ def codegen.gemm.plan.swizzle_rank
   | codegen.ir.SwizzleMode.B128 => ok 3#u32
 
 /-- [rime_ptx::codegen::gemm::plan::min_swizzle_mode]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 945:0-947:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 954:0-956:1 -/
 def codegen.gemm.plan.min_swizzle_mode
   (a : codegen.ir.SwizzleMode) (b : codegen.ir.SwizzleMode) :
   Result codegen.ir.SwizzleMode
@@ -14071,7 +14086,7 @@ def codegen.gemm.plan.min_swizzle_mode
   else ok b
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_n_minor_swizzle]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1053:0-1063:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1062:0-1072:1
     Visibility: public -/
 def codegen.gemm.plan.gemm_n_minor_swizzle
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -14091,7 +14106,7 @@ def codegen.gemm.plan.gemm_n_minor_swizzle
   else ok none
 
 /-- [rime_ptx::codegen::gemm::plan::tgmm_operand_lies]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 873:0-878:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 882:0-887:1
     Visibility: public -/
 def codegen.gemm.plan.tgmm_operand_lies
   (req : codegen.gemm.plan.GemmPlanRequest)
@@ -14112,7 +14127,7 @@ def codegen.gemm.plan.tgmm_operand_lies
     else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::blackwell_tgmm_rows_mn]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 882:0-884:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 891:0-893:1
     Visibility: public -/
 def codegen.gemm.plan.blackwell_tgmm_rows_mn
   (req : codegen.gemm.plan.GemmPlanRequest) : Result Bool := do
@@ -14124,7 +14139,7 @@ def codegen.gemm.plan.blackwell_tgmm_rows_mn
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::bq_min_tile_n]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 889:0-913:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 898:0-922:1 -/
 def codegen.gemm.plan.bq_min_tile_n
   (epilogue : codegen.gemm.plan.GemmEpilogue)
   (output_dtype : codegen.gemm.plan.GemmOutputDType) (is_mma_sync : Bool)
@@ -14161,7 +14176,7 @@ def codegen.gemm.plan.bq_min_tile_n
   else ok 0#u32
 
 /-- [rime_ptx::codegen::gemm::plan::validate_gemm_epilogue_and_scales]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 917:0-934:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 926:0-943:1
     Visibility: public -/
 def codegen.gemm.plan.validate_gemm_epilogue_and_scales
   (req : codegen.gemm.plan.GemmPlanRequest)
@@ -14234,7 +14249,7 @@ def codegen.gemm.plan.validate_gemm_epilogue_and_scales
       Unit (core.convert.FromSame codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::derive_tcgen05_halves_swizzle]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 952:0-967:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 961:0-976:1
     Visibility: public -/
 def codegen.gemm.plan.derive_tcgen05_halves_swizzle
   (dtype : codegen.ir.MmaDType) (extent : Std.U32) :
@@ -14296,7 +14311,7 @@ def codegen.gemm.plan.derive_tcgen05_halves_swizzle
         else ok codegen.ir.SwizzleMode.None
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_swizzle_for_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 995:0-1010:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1004:0-1019:1
     Visibility: public -/
 def codegen.gemm.plan.derive_gemm_swizzle_for_tile
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -14322,7 +14337,7 @@ def codegen.gemm.plan.derive_gemm_swizzle_for_tile
   else ok base
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_tma_swizzle_legal]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1016:0-1035:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1025:0-1044:1
     Visibility: public -/
 def codegen.gemm.plan.gemm_tma_swizzle_legal
   (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType)
@@ -14367,7 +14382,7 @@ def codegen.ir.MmaDType.mma_sync_k
   | codegen.ir.MmaDType.MxFp4 => ok 64#u32
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_tile_k]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1065:0-1156:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1074:0-1165:1 -/
 def codegen.gemm.plan.derive_gemm_tile_k
   (req : codegen.gemm.plan.GemmPlanRequest)
   (family : codegen.legalize.NvidiaIsaFamily) :
@@ -14433,7 +14448,7 @@ def codegen.gemm.plan.derive_gemm_tile_k
             | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
             | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
               ok false
-          let (md2, nif, i) ←
+          let (nif, i) ←
             if b1
             then
               do
@@ -14448,65 +14463,27 @@ def codegen.gemm.plan.derive_gemm_tile_k
                 | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
               if b2
               then
-                let b3 ←
-                  match md with
-                  | codegen.ir.MmaDType.Bf16 => ok false
-                  | codegen.ir.MmaDType.F16 => ok false
-                  | codegen.ir.MmaDType.Tf32 => ok false
-                  | codegen.ir.MmaDType.F8E4M3 => ok false
-                  | codegen.ir.MmaDType.F8E5M2 => ok false
-                  | codegen.ir.MmaDType.NvFp4 => ok true
-                  | codegen.ir.MmaDType.MxFp4 => ok false
-                let (nif1, i1) ←
-                  if b3
-                  then
-                    if red_k >= 256#u32
-                    then ok (family, 256#u32)
-                    else
-                      do
-                      let b4 ←
-                        match family with
-                        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                          ok false
-                        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                          ok false
-                        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                          =>
-                          ok true
-                        |
-                          codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                          =>
-                          ok false
-                      let i2 ←
-                        if b4
-                        then if red_k >= 128#u32
-                             then ok 128#u32
-                             else ok 64#u32
-                        else ok 64#u32
-                      ok (family, i2)
-                  else
-                    do
-                    let b4 ←
-                      match family with
-                      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                        ok false
-                      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                        ok false
-                      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
-                        =>
-                        ok true
-                      |
-                        codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
-                        =>
-                        ok false
-                    let i2 ←
-                      if b4
-                      then if red_k >= 128#u32
-                           then ok 128#u32
-                           else ok 64#u32
-                      else ok 64#u32
-                    ok (family, i2)
-                ok (md, nif1, i1)
+                if red_k >= 256#u32
+                then ok (family, 256#u32)
+                else
+                  let b3 ←
+                    match family with
+                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                      ok false
+                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                      ok false
+                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                      ok true
+                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
+                      =>
+                      ok false
+                  let i1 ←
+                    if b3
+                    then if red_k >= 128#u32
+                         then ok 128#u32
+                         else ok 64#u32
+                    else ok 64#u32
+                  ok (family, i1)
               else
                 let b3 ←
                   match family with
@@ -14523,7 +14500,7 @@ def codegen.gemm.plan.derive_gemm_tile_k
                        then ok 128#u32
                        else ok 64#u32
                   else ok 64#u32
-                ok (md, family, i1)
+                ok (family, i1)
             else
               do
               let b2 ←
@@ -14540,8 +14517,8 @@ def codegen.gemm.plan.derive_gemm_tile_k
                      then ok 128#u32
                      else ok 64#u32
                 else ok 64#u32
-              ok (md, family, i1)
-          ok (md2, gsm, nif, i)
+              ok (family, i1)
+          ok (md, gsm, nif, i)
         else
           if is_fp8
           then
@@ -14776,46 +14753,39 @@ def codegen.gemm.plan.derive_gemm_tile_k
           codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
       else
         let b1 ←
-          match gsm1 with
-          | codegen.gemm.plan.GemmScaleMode.None => ok false
-          | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
-          | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok true
-          | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
-          | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
-          | codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4 => ok false
+          match family1 with
+          | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+          | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+          | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
+          | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+            ok false
         if b1
         then
-          if tile_k > 128#u32
-          then
+          let k_unit ←
+            match family1 with
+            | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+              codegen.ir.MmaDType.mma_sync_k md1
+            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+              codegen.ir.MmaDType.wgmma_k md1
+            | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+              codegen.ir.MmaDType.tcgen05_k md1
+            | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+              codegen.ir.MmaDType.mma_sync_k md1
+          let b2 ← core.num.U32.is_multiple_of tile_k k_unit
+          if b2
+          then ok (core.result.Result.Ok tile_k)
+          else
             ok (core.result.Result.Err
               codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-          else
-            let k_unit ←
-              match family1 with
-              | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                codegen.ir.MmaDType.mma_sync_k md1
-              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                codegen.ir.MmaDType.wgmma_k md1
-              | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                codegen.ir.MmaDType.tcgen05_k md1
-              | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                codegen.ir.MmaDType.mma_sync_k md1
-            let b2 ← core.num.U32.is_multiple_of tile_k k_unit
-            if b2
-            then ok (core.result.Result.Ok tile_k)
-            else
-              ok (core.result.Result.Err
-                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
         else
           let b2 ←
-            match md1 with
-            | codegen.ir.MmaDType.Bf16 => ok false
-            | codegen.ir.MmaDType.F16 => ok false
-            | codegen.ir.MmaDType.Tf32 => ok false
-            | codegen.ir.MmaDType.F8E4M3 => ok false
-            | codegen.ir.MmaDType.F8E5M2 => ok false
-            | codegen.ir.MmaDType.NvFp4 => ok false
-            | codegen.ir.MmaDType.MxFp4 => ok true
+            match gsm1 with
+            | codegen.gemm.plan.GemmScaleMode.None => ok false
+            | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
+            | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok true
+            | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
+            | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
+            | codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4 => ok false
           if b2
           then
             if tile_k > 128#u32
@@ -14840,64 +14810,89 @@ def codegen.gemm.plan.derive_gemm_tile_k
                 ok (core.result.Result.Err
                   codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
           else
-            let k_unit ←
-              match family1 with
-              | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-                codegen.ir.MmaDType.mma_sync_k md1
-              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-                codegen.ir.MmaDType.wgmma_k md1
-              | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-                codegen.ir.MmaDType.tcgen05_k md1
-              | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-                codegen.ir.MmaDType.mma_sync_k md1
-            let b3 ← core.num.U32.is_multiple_of tile_k k_unit
+            let b3 ←
+              match md1 with
+              | codegen.ir.MmaDType.Bf16 => ok false
+              | codegen.ir.MmaDType.F16 => ok false
+              | codegen.ir.MmaDType.Tf32 => ok false
+              | codegen.ir.MmaDType.F8E4M3 => ok false
+              | codegen.ir.MmaDType.F8E5M2 => ok false
+              | codegen.ir.MmaDType.NvFp4 => ok false
+              | codegen.ir.MmaDType.MxFp4 => ok true
             if b3
-            then ok (core.result.Result.Ok tile_k)
+            then
+              if tile_k > 128#u32
+              then
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              else
+                let k_unit ←
+                  match family1 with
+                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                    codegen.ir.MmaDType.mma_sync_k md1
+                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                    codegen.ir.MmaDType.wgmma_k md1
+                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                    codegen.ir.MmaDType.tcgen05_k md1
+                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+                    codegen.ir.MmaDType.mma_sync_k md1
+                let b4 ← core.num.U32.is_multiple_of tile_k k_unit
+                if b4
+                then ok (core.result.Result.Ok tile_k)
+                else
+                  ok (core.result.Result.Err
+                    codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
             else
-              ok (core.result.Result.Err
-                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+              let k_unit ←
+                match family1 with
+                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                  codegen.ir.MmaDType.mma_sync_k md1
+                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                  codegen.ir.MmaDType.wgmma_k md1
+                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                  codegen.ir.MmaDType.tcgen05_k md1
+                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+                  codegen.ir.MmaDType.mma_sync_k md1
+              let b4 ← core.num.U32.is_multiple_of tile_k k_unit
+              if b4
+              then ok (core.result.Result.Ok tile_k)
+              else
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
     else
       let b1 ←
-        match gsm1 with
-        | codegen.gemm.plan.GemmScaleMode.None => ok false
-        | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
-        | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok true
-        | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
-        | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
-        | codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4 => ok false
+        match family1 with
+        | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+        | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+        | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
+        | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
       if b1
       then
-        if tile_k > 128#u32
-        then
+        let k_unit ←
+          match family1 with
+          | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+            codegen.ir.MmaDType.mma_sync_k md1
+          | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+            codegen.ir.MmaDType.wgmma_k md1
+          | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+            codegen.ir.MmaDType.tcgen05_k md1
+          | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+            codegen.ir.MmaDType.mma_sync_k md1
+        let b2 ← core.num.U32.is_multiple_of tile_k k_unit
+        if b2
+        then ok (core.result.Result.Ok tile_k)
+        else
           ok (core.result.Result.Err
             codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-        else
-          let k_unit ←
-            match family1 with
-            | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-              codegen.ir.MmaDType.mma_sync_k md1
-            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-              codegen.ir.MmaDType.wgmma_k md1
-            | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-              codegen.ir.MmaDType.tcgen05_k md1
-            | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-              codegen.ir.MmaDType.mma_sync_k md1
-          let b2 ← core.num.U32.is_multiple_of tile_k k_unit
-          if b2
-          then ok (core.result.Result.Ok tile_k)
-          else
-            ok (core.result.Result.Err
-              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
       else
         let b2 ←
-          match md1 with
-          | codegen.ir.MmaDType.Bf16 => ok false
-          | codegen.ir.MmaDType.F16 => ok false
-          | codegen.ir.MmaDType.Tf32 => ok false
-          | codegen.ir.MmaDType.F8E4M3 => ok false
-          | codegen.ir.MmaDType.F8E5M2 => ok false
-          | codegen.ir.MmaDType.NvFp4 => ok false
-          | codegen.ir.MmaDType.MxFp4 => ok true
+          match gsm1 with
+          | codegen.gemm.plan.GemmScaleMode.None => ok false
+          | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
+          | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok true
+          | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
+          | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
+          | codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4 => ok false
         if b2
         then
           if tile_k > 128#u32
@@ -14922,25 +14917,58 @@ def codegen.gemm.plan.derive_gemm_tile_k
               ok (core.result.Result.Err
                 codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
         else
-          let k_unit ←
-            match family1 with
-            | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
-              codegen.ir.MmaDType.mma_sync_k md1
-            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
-              codegen.ir.MmaDType.wgmma_k md1
-            | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
-              codegen.ir.MmaDType.tcgen05_k md1
-            | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
-              codegen.ir.MmaDType.mma_sync_k md1
-          let b3 ← core.num.U32.is_multiple_of tile_k k_unit
+          let b3 ←
+            match md1 with
+            | codegen.ir.MmaDType.Bf16 => ok false
+            | codegen.ir.MmaDType.F16 => ok false
+            | codegen.ir.MmaDType.Tf32 => ok false
+            | codegen.ir.MmaDType.F8E4M3 => ok false
+            | codegen.ir.MmaDType.F8E5M2 => ok false
+            | codegen.ir.MmaDType.NvFp4 => ok false
+            | codegen.ir.MmaDType.MxFp4 => ok true
           if b3
-          then ok (core.result.Result.Ok tile_k)
+          then
+            if tile_k > 128#u32
+            then
+              ok (core.result.Result.Err
+                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+            else
+              let k_unit ←
+                match family1 with
+                | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                  codegen.ir.MmaDType.mma_sync_k md1
+                | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                  codegen.ir.MmaDType.wgmma_k md1
+                | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                  codegen.ir.MmaDType.tcgen05_k md1
+                | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+                  codegen.ir.MmaDType.mma_sync_k md1
+              let b4 ← core.num.U32.is_multiple_of tile_k k_unit
+              if b4
+              then ok (core.result.Result.Ok tile_k)
+              else
+                ok (core.result.Result.Err
+                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
           else
-            ok (core.result.Result.Err
-              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+            let k_unit ←
+              match family1 with
+              | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                codegen.ir.MmaDType.mma_sync_k md1
+              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                codegen.ir.MmaDType.wgmma_k md1
+              | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                codegen.ir.MmaDType.tcgen05_k md1
+              | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+                codegen.ir.MmaDType.mma_sync_k md1
+            let b4 ← core.num.U32.is_multiple_of tile_k k_unit
+            if b4
+            then ok (core.result.Result.Ok tile_k)
+            else
+              ok (core.result.Result.Err
+                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::is_block_scaled_dense_pairable]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1158:0-1172:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1167:0-1181:1 -/
 def codegen.gemm.plan.is_block_scaled_dense_pairable
   (req : codegen.gemm.plan.GemmPlanRequest) : Result Bool := do
   let b ←
@@ -14968,7 +14996,7 @@ def codegen.gemm.plan.is_block_scaled_dense_pairable
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::is_odd_64_dense_m]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1174:0-1194:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1183:0-1203:1 -/
 def codegen.gemm.plan.is_odd_64_dense_m
   (req : codegen.gemm.plan.GemmPlanRequest) : Result Bool := do
   let b ←
@@ -15012,7 +15040,7 @@ def codegen.gemm.plan.is_odd_64_dense_m
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::is_dense_odd_half_n]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1196:0-1219:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1205:0-1228:1 -/
 def codegen.gemm.plan.is_dense_odd_half_n
   (req : codegen.gemm.plan.GemmPlanRequest) (eff_n : Std.U32)
   (min_1cta_tn : Std.U32) :
@@ -15070,7 +15098,7 @@ def codegen.gemm.plan.is_dense_odd_half_n
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::is_grouped_unscaled_plain]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1221:0-1235:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1230:0-1244:1 -/
 def codegen.gemm.plan.is_grouped_unscaled_plain
   (req : codegen.gemm.plan.GemmPlanRequest) (min_1cta_tn : Std.U32) :
   Result Bool
@@ -15104,7 +15132,7 @@ def codegen.gemm.plan.is_grouped_unscaled_plain
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::is_dense_2cta_256n]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1237:0-1283:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1246:0-1292:1 -/
 def codegen.gemm.plan.is_dense_2cta_256n
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (eff_m : Std.U32)
@@ -15262,7 +15290,7 @@ def codegen.gemm.plan.is_dense_2cta_256n
     else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::blackwell_scale_and_m_pairable]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1285:0-1297:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1294:0-1306:1 -/
 def codegen.gemm.plan.blackwell_scale_and_m_pairable
   (req : codegen.gemm.plan.GemmPlanRequest) (tile_n : Std.U32) :
   Result Bool
@@ -15355,7 +15383,7 @@ def codegen.gemm.plan.blackwell_scale_and_m_pairable
       ok (¬ b2)
 
 /-- [rime_ptx::codegen::gemm::plan::blackwell_can_pair]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1299:0-1327:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1308:0-1336:1 -/
 def codegen.gemm.plan.blackwell_can_pair
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (tile_n : Std.U32) :
@@ -15489,8 +15517,24 @@ def codegen.gemm.plan.blackwell_can_pair
     else ok false
   else ok false
 
+/-- [rime_ptx::codegen::gemm::plan::hopper_tile_rows]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1501:0-1513:1 -/
+def codegen.gemm.plan.hopper_tile_rows
+  (req : codegen.gemm.plan.GemmPlanRequest) : Result Std.U32 := do
+  match req.kind with
+  | codegen.gemm.plan.GemmKernelKind.Dense => ok req.m
+  | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+    if req.groups > 1#u32
+    then core.num.U32.div_ceil req.m req.groups
+    else ok req.m
+  | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok req.n
+  | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok req.m
+  | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok req.m
+  | codegen.gemm.plan.GemmKernelKind.LinearCe => ok req.m
+  | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok req.m
+
 /-- [rime_ptx::codegen::gemm::plan::blackwell_select_raw_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1329:0-1423:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1338:0-1462:1 -/
 def codegen.gemm.plan.blackwell_select_raw_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -15676,6 +15720,8 @@ def codegen.gemm.plan.blackwell_select_raw_tile
       else ok (req.requested_tile_m, tn1, 1#u32)
     else ok (req.requested_tile_m, tn1, 1#u32)
   else
+    let eff_m ←
+      codegen.gemm.plan.hopper_tile_rows { req with scale_mode := gsm }
     let (gkk, b1) ←
       match req.kind with
       | codegen.gemm.plan.GemmKernelKind.Dense =>
@@ -15692,25 +15738,13 @@ def codegen.gemm.plan.blackwell_select_raw_tile
         ok (codegen.gemm.plan.GemmKernelKind.LinearCe, false)
       | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
         ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, false)
-    let eff_m ← if b1
-                  then ok req.n
-                  else ok req.m
-    let b2 ←
-      match gkk with
-      | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-      | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
-      | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
-      | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
-      | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
-      | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
-      | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
-    let eff_n ← if b2
+    let eff_n ← if b1
                   then ok req.k
                   else ok req.n
     let grp_plain ←
       codegen.gemm.plan.is_grouped_unscaled_plain
         { req with kind := gkk, scale_mode := gsm } min_1cta_tn
-    let b3 ←
+    let b2 ←
       match gsm with
       | codegen.gemm.plan.GemmScaleMode.None => ok true
       | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
@@ -15719,26 +15753,138 @@ def codegen.gemm.plan.blackwell_select_raw_tile
       | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
       | codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4 => ok false
     let rows_lie ←
-      if b3
+      if b2
       then
         codegen.gemm.plan.blackwell_tgmm_rows_mn
           { req with kind := gkk, scale_mode := gsm }
       else ok false
-    let eff_tn ←
+    let (facts1, eff_tn) ←
+      if eff_n >= 256#u32
+      then
+        do
+        let i ← core.num.U32.div_ceil eff_n 256#u32
+        let pad256 ← core.num.U32.saturating_mul i 256#u32
+        let i1 ← core.num.U32.div_ceil eff_n 64#u32
+        let pad64 ← core.num.U32.saturating_mul i1 64#u32
+        let i2 ← core.num.U32.div_ceil eff_m 128#u32
+        let tiles256 ← core.num.U32.saturating_mul i2 i
+        let i3 ← core.num.U32.saturating_mul pad64 5#u32
+        let i4 ← core.num.U32.saturating_mul pad256 4#u32
+        if i3 <= i4
+        then
+          let i5 ← core.num.U32.saturating_mul tiles256 2#u32
+          let i6 ←
+            if i5 < facts.multiprocessors
+            then ok 64#u32
+            else ok 256#u32
+          ok (facts, i6)
+        else ok (facts, 256#u32)
+      else
+        do
+        let i ← if eff_n >= 128#u32
+                  then ok 128#u32
+                  else ok 64#u32
+        ok (facts, i)
+    let b3 ←
+      match gkk with
+      | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+      | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok true
+      | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+      | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+      | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+      | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+      | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+    let (facts2, grp_wide_n) ←
+      if b3
+      then
+        if grp_plain
+        then
+          if eff_m >= 128#u32
+          then
+            if eff_n >= 256#u32
+            then
+              do
+              let i ← core.num.U32.div_ceil eff_m 128#u32
+              let i1 ← lift (UScalar.cast .U64 i)
+              let i2 ← core.num.U32.div_ceil eff_n 256#u32
+              let i3 ← lift (UScalar.cast .U64 i2)
+              let i4 ← core.num.U64.saturating_mul i1 i3
+              let i5 ← lift (UScalar.cast .U64 facts1.multiprocessors)
+              ok (facts1, i4 >= i5)
+            else ok (facts1, false)
+          else ok (facts1, false)
+        else ok (facts1, false)
+      else ok (facts1, false)
+    let eff_tn1 ←
       if req.requested_tile_n > 0#u32
       then ok req.requested_tile_n
       else
-        do
-        let b4 ←
-          codegen.gemm.plan.is_dense_2cta_256n
-            { req with kind := gkk, scale_mode := gsm } facts eff_m eff_n
-            min_1cta_tn
-        if b4
-        then ok 256#u32
+        if rows_lie
+        then
+          if eff_n >= 128#u32
+          then ok eff_tn
+          else
+            do
+            let b4 ←
+              codegen.gemm.plan.is_dense_2cta_256n
+                { req with kind := gkk, scale_mode := gsm } facts2 eff_m eff_n
+                min_1cta_tn
+            if b4
+            then ok 256#u32
+            else
+              if grp_wide_n
+              then ok 256#u32
+              else
+                let b5 ←
+                  codegen.gemm.plan.is_dense_odd_half_n
+                    { req with kind := gkk, scale_mode := gsm } eff_n
+                    min_1cta_tn
+                if b5
+                then eff_n / 2#u32
+                else
+                  if eff_n >= 128#u32
+                  then ok 128#u32
+                  else
+                    if grp_plain
+                    then
+                      if eff_n <= 16#u32
+                      then ok 16#u32
+                      else
+                        if grp_plain
+                        then
+                          if eff_n <= 32#u32
+                          then ok 32#u32
+                          else
+                            if min_1cta_tn > 64#u32
+                            then ok min_1cta_tn
+                            else ok 64#u32
+                        else
+                          if min_1cta_tn > 64#u32
+                          then ok min_1cta_tn
+                          else ok 64#u32
+                    else
+                      if grp_plain
+                      then
+                        if eff_n <= 32#u32
+                        then ok 32#u32
+                        else
+                          if min_1cta_tn > 64#u32
+                          then ok min_1cta_tn
+                          else ok 64#u32
+                      else
+                        if min_1cta_tn > 64#u32
+                        then ok min_1cta_tn
+                        else ok 64#u32
         else
-          if rows_lie
-          then
-            if eff_n >= 256#u32
+          do
+          let b4 ←
+            codegen.gemm.plan.is_dense_2cta_256n
+              { req with kind := gkk, scale_mode := gsm } facts2 eff_m eff_n
+              min_1cta_tn
+          if b4
+          then ok 256#u32
+          else
+            if grp_wide_n
             then ok 256#u32
             else
               let b5 ←
@@ -15780,124 +15926,128 @@ def codegen.gemm.plan.blackwell_select_raw_tile
                       if min_1cta_tn > 64#u32
                       then ok min_1cta_tn
                       else ok 64#u32
-          else
-            let b5 ←
-              codegen.gemm.plan.is_dense_odd_half_n
-                { req with kind := gkk, scale_mode := gsm } eff_n min_1cta_tn
-            if b5
-            then eff_n / 2#u32
-            else
-              if eff_n >= 128#u32
-              then ok 128#u32
-              else
-                if grp_plain
-                then
-                  if eff_n <= 16#u32
-                  then ok 16#u32
-                  else
-                    if grp_plain
-                    then
-                      if eff_n <= 32#u32
-                      then ok 32#u32
-                      else
-                        if min_1cta_tn > 64#u32
-                        then ok min_1cta_tn
-                        else ok 64#u32
-                    else
-                      if min_1cta_tn > 64#u32
-                      then ok min_1cta_tn
-                      else ok 64#u32
-                else
-                  if grp_plain
-                  then
-                    if eff_n <= 32#u32
-                    then ok 32#u32
-                    else
-                      if min_1cta_tn > 64#u32
-                      then ok min_1cta_tn
-                      else ok 64#u32
-                  else
-                    if min_1cta_tn > 64#u32
-                    then ok min_1cta_tn
-                    else ok 64#u32
+    let active_g ← if req.m < req.groups
+                     then ok req.m
+                     else ok req.groups
+    let b4 ←
+      match gkk with
+      | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+      | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok true
+      | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+      | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+      | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+      | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+      | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+    let (facts3, sparse_gmm_n128) ←
+      if b4
+      then
+        if grp_plain
+        then
+          if req.groups > 1#u32
+          then
+            if eff_n >= 128#u32
+            then
+              do
+              let i ← lift (UScalar.cast .U64 active_g)
+              let i1 ← eff_n / 128#u32
+              let i2 ← lift (UScalar.cast .U64 i1)
+              let i3 ← core.num.U64.saturating_mul i i2
+              let i4 ← lift (UScalar.cast .U64 facts2.multiprocessors)
+              ok (facts2, i3 >= i4)
+            else ok (facts2, false)
+          else ok (facts2, false)
+        else ok (facts2, false)
+      else ok (facts2, false)
     if rows_lie
     then
-      let b4 ←
+      let b5 ←
         codegen.gemm.plan.is_odd_64_dense_m
           { req with kind := gkk, scale_mode := gsm }
-      if b4
-      then ok (64#u32, eff_tn, 1#u32)
+      if b5
+      then ok (64#u32, eff_tn1, 1#u32)
       else
         if eff_m >= 128#u32
-        then ok (128#u32, eff_tn, 1#u32)
+        then ok (128#u32, eff_tn1, 1#u32)
         else
           if needs_m128
-          then ok (128#u32, eff_tn, 1#u32)
+          then ok (128#u32, eff_tn1, 1#u32)
           else
             if grp_plain
             then
-              if eff_tn < 64#u32
-              then ok (128#u32, eff_tn, 1#u32)
+              if eff_tn1 < 64#u32
+              then ok (128#u32, eff_tn1, 1#u32)
               else
                 if req.k < 64#u32
-                then ok (128#u32, eff_tn, 1#u32)
+                then ok (128#u32, eff_tn1, 1#u32)
                 else
                   if req.requested_tile_n > 0#u32
-                  then ok (64#u32, eff_tn, 1#u32)
+                  then ok (64#u32, eff_tn1, 1#u32)
                   else
                     if min_1cta_tn > 64#u32
                     then ok (64#u32, min_1cta_tn, 1#u32)
-                    else ok (64#u32, 64#u32, 1#u32)
+                    else
+                      if sparse_gmm_n128
+                      then ok (64#u32, 128#u32, 1#u32)
+                      else ok (64#u32, 64#u32, 1#u32)
             else
               if req.requested_tile_n > 0#u32
-              then ok (64#u32, eff_tn, 1#u32)
+              then ok (64#u32, eff_tn1, 1#u32)
               else
                 if min_1cta_tn > 64#u32
                 then ok (64#u32, min_1cta_tn, 1#u32)
-                else ok (64#u32, 64#u32, 1#u32)
+                else
+                  if sparse_gmm_n128
+                  then ok (64#u32, 128#u32, 1#u32)
+                  else ok (64#u32, 64#u32, 1#u32)
     else
-      let b4 ←
+      let b5 ←
         codegen.gemm.plan.blackwell_can_pair
-          { req with kind := gkk, scale_mode := gsm } facts eff_tn
-      if b4
-      then ok (256#u32, eff_tn, 2#u32)
+          { req with kind := gkk, scale_mode := gsm } facts3 eff_tn1
+      if b5
+      then ok (256#u32, eff_tn1, 2#u32)
       else
-        let b5 ←
+        let b6 ←
           codegen.gemm.plan.is_odd_64_dense_m
             { req with kind := gkk, scale_mode := gsm }
-        if b5
-        then ok (64#u32, eff_tn, 1#u32)
+        if b6
+        then ok (64#u32, eff_tn1, 1#u32)
         else
           if eff_m >= 128#u32
-          then ok (128#u32, eff_tn, 1#u32)
+          then ok (128#u32, eff_tn1, 1#u32)
           else
             if needs_m128
-            then ok (128#u32, eff_tn, 1#u32)
+            then ok (128#u32, eff_tn1, 1#u32)
             else
               if grp_plain
               then
-                if eff_tn < 64#u32
-                then ok (128#u32, eff_tn, 1#u32)
+                if eff_tn1 < 64#u32
+                then ok (128#u32, eff_tn1, 1#u32)
                 else
                   if req.k < 64#u32
-                  then ok (128#u32, eff_tn, 1#u32)
+                  then ok (128#u32, eff_tn1, 1#u32)
                   else
                     if req.requested_tile_n > 0#u32
-                    then ok (64#u32, eff_tn, 1#u32)
+                    then ok (64#u32, eff_tn1, 1#u32)
                     else
                       if min_1cta_tn > 64#u32
                       then ok (64#u32, min_1cta_tn, 1#u32)
-                      else ok (64#u32, 64#u32, 1#u32)
+                      else
+                        if sparse_gmm_n128
+                        then ok (64#u32, 128#u32, 1#u32)
+                        else ok (64#u32, 64#u32, 1#u32)
               else
                 if req.requested_tile_n > 0#u32
-                then ok (64#u32, eff_tn, 1#u32)
+                then ok (64#u32, eff_tn1, 1#u32)
                 else
                   if min_1cta_tn > 64#u32
                   then ok (64#u32, min_1cta_tn, 1#u32)
-                  else ok (64#u32, 64#u32, 1#u32)
+                  else
+                    if sparse_gmm_n128
+                    then ok (64#u32, 128#u32, 1#u32)
+                    else ok (64#u32, 64#u32, 1#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_blackwell_dc_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1425:0-1458:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1464:0-1497:1 -/
 def codegen.gemm.plan.derive_blackwell_dc_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -15971,26 +16121,13 @@ def codegen.gemm.plan.derive_blackwell_dc_tile
     ok (core.result.Result.Err
       codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
-/-- [rime_ptx::codegen::gemm::plan::hopper_tile_rows]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1462:0-1474:1 -/
-def codegen.gemm.plan.hopper_tile_rows
-  (req : codegen.gemm.plan.GemmPlanRequest) : Result Std.U32 := do
-  match req.kind with
-  | codegen.gemm.plan.GemmKernelKind.Dense => ok req.m
-  | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
-    if req.groups > 1#u32
-    then core.num.U32.div_ceil req.m req.groups
-    else ok req.m
-  | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok req.n
-  | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok req.m
-  | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok req.m
-  | codegen.gemm.plan.GemmKernelKind.LinearCe => ok req.m
-  | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok req.m
-
 /-- [rime_ptx::codegen::gemm::plan::hopper_select_raw_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1476:0-1498:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1515:0-1554:1 -/
 def codegen.gemm.plan.hopper_select_raw_tile
-  (req : codegen.gemm.plan.GemmPlanRequest) : Result (Std.U32 × Std.U32) := do
+  (req : codegen.gemm.plan.GemmPlanRequest)
+  (facts : codegen.legalize.NvidiaTargetFacts) :
+  Result (Std.U32 × Std.U32)
+  := do
   let eff_m ← codegen.gemm.plan.hopper_tile_rows req
   let (gkk, b) ←
     match req.kind with
@@ -16017,30 +16154,63 @@ def codegen.gemm.plan.hopper_select_raw_tile
     else if eff_m >= 128#u32
          then ok 128#u32
          else ok 64#u32
+  let b1 ←
+    match gkk with
+    | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+    | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+    | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+    | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+    | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+    | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+  let tgmm_wide_n ←
+    if b1
+    then
+      do
+      let b2 ← codegen.gemm.plan.GemmScaleMode.is_per_step req.scale_mode
+      if b2
+      then ok false
+      else
+        let b3 ←
+          codegen.gemm.plan.GemmOutputDType.is_block_quant req.output_dtype
+        if b3
+        then ok false
+        else
+          if eff_m >= 128#u32
+          then
+            if eff_n >= 256#u32
+            then
+              let sms ← lift (UScalar.cast .U64 facts.multiprocessors)
+              let i ← core.num.U32.div_ceil eff_m 128#u32
+              let i1 ← lift (UScalar.cast .U64 i)
+              let i2 ← core.num.U32.div_ceil eff_n 256#u32
+              let i3 ← lift (UScalar.cast .U64 i2)
+              let i4 ← core.num.U64.saturating_mul i1 i3
+              let i5 ← lift (UScalar.cast .U64 req.groups)
+              let tiles_256 ← core.num.U64.saturating_mul i4 i5
+              let i6 ← lift (UScalar.cast .U64 i)
+              let i7 ← core.num.U32.div_ceil eff_n 128#u32
+              let i8 ← lift (UScalar.cast .U64 i7)
+              let i9 ← core.num.U64.saturating_mul i6 i8
+              let i10 ← lift (UScalar.cast .U64 req.groups)
+              let tiles_128 ← core.num.U64.saturating_mul i9 i10
+              if tiles_256 >= sms
+              then ok true
+              else ok (tiles_128 > sms)
+            else ok false
+          else ok false
+    else ok false
   if req.requested_tile_n > 0#u32
   then ok (tm, req.requested_tile_n)
   else
-    if eff_n >= 128#u32
-    then
-      if eff_m >= 128#u32
-      then ok (tm, 128#u32)
-      else
-        let b1 ←
-          match gkk with
-          | codegen.gemm.plan.GemmKernelKind.Dense => ok false
-          | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
-          | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
-          | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
-          | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
-          | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
-          | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
-        if b1
-        then ok (tm, 128#u32)
-        else ok (tm, 64#u32)
-    else ok (tm, 64#u32)
+    if tgmm_wide_n
+    then ok (tm, 256#u32)
+    else if eff_n >= 128#u32
+         then ok (tm, 128#u32)
+         else ok (tm, 64#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::hopper_uses_pingpong]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1504:0-1518:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1560:0-1574:1 -/
 def codegen.gemm.plan.hopper_uses_pingpong
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (cwg : Std.U32) :
@@ -16085,7 +16255,7 @@ def codegen.gemm.plan.hopper_uses_pingpong
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::hopper_cluster_ctas]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1520:0-1524:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1576:0-1580:1 -/
 def codegen.gemm.plan.hopper_cluster_ctas
   (_req : codegen.gemm.plan.GemmPlanRequest) (_cwg : Std.U32) (_pp : Bool) :
   Result Std.U32
@@ -16093,14 +16263,14 @@ def codegen.gemm.plan.hopper_cluster_ctas
   ok 1#u32
 
 /-- [rime_ptx::codegen::gemm::plan::derive_hopper_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1526:0-1547:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1582:0-1603:1 -/
 def codegen.gemm.plan.derive_hopper_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
   Result (core.result.Result (Std.U32 × Std.U32 × Std.U32 × Std.U32 ×
     Std.U32 × Bool) codegen.gemm.plan.GemmPlanError)
   := do
-  let (tm, tn) ← codegen.gemm.plan.hopper_select_raw_tile req
+  let (tm, tn) ← codegen.gemm.plan.hopper_select_raw_tile req facts
   if tm = 0#u32
   then
     ok (core.result.Result.Err
@@ -16146,7 +16316,7 @@ def codegen.gemm.plan.derive_hopper_tile
           codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_mma_sync_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1549:0-1630:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1605:0-1686:1 -/
 def codegen.gemm.plan.derive_mma_sync_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -16513,7 +16683,7 @@ def codegen.gemm.plan.derive_mma_sync_tile
             codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_family_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1632:0-1652:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1688:0-1708:1 -/
 def codegen.gemm.plan.derive_gemm_family_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -16570,7 +16740,7 @@ def codegen.gemm.plan.derive_gemm_family_tile
       codegen.gemm.plan.derive_mma_sync_tile { req with kind := gkk } facts
 
 /-- [rime_ptx::codegen::gemm::plan::check_gemm_block_quant_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1654:0-1696:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1710:0-1752:1 -/
 def codegen.gemm.plan.check_gemm_block_quant_tile
   (req : codegen.gemm.plan.GemmPlanRequest)
   (family : codegen.legalize.NvidiaIsaFamily) (tile_n : Std.U32)
@@ -16632,7 +16802,7 @@ def codegen.gemm.plan.check_gemm_block_quant_tile
   else ok (core.result.Result.Ok ())
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_active_ctas]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1725:0-1748:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1781:0-1804:1 -/
 def codegen.gemm.plan.derive_gemm_active_ctas
   (effective_persistent : Bool) (multiprocessors : Std.U32)
   (cluster_ctas : Std.U32) (tiles_m : Std.U32) (tiles_n : Std.U32) :
@@ -16661,7 +16831,7 @@ def codegen.gemm.plan.derive_gemm_active_ctas
     else ok (UScalar.cast .U32 total_u64)
 
 /-- [rime_ptx::codegen::gemm::plan::gemv_takes_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1752:0-1761:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1808:0-1817:1 -/
 def codegen.gemm.plan.gemv_takes_tile
   (req : codegen.gemm.plan.GemmPlanRequest) (block_k : Std.U32) :
   Result Bool
@@ -16694,7 +16864,7 @@ def codegen.gemm.plan.gemv_takes_tile
       else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::gemv_active_ctas]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1764:0-1775:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1820:0-1831:1 -/
 def codegen.gemm.plan.gemv_active_ctas
   (req : codegen.gemm.plan.GemmPlanRequest) (out_n : Std.U32) (tiles : Std.U64)
   (splits : Std.U32) :
@@ -16721,13 +16891,13 @@ def codegen.gemm.plan.gemv_active_ctas
   else ok (UScalar.cast .U32 blocks)
 
 /-- [rime_ptx::codegen::gemm::plan::GEMV_THREADS]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1778:0-1778:33
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1834:0-1834:33
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.gemm.plan.GEMV_THREADS : Std.U32 := 64#u32
 
 /-- [rime_ptx::codegen::gemm::plan::gemv_rows]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1785:0-1799:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1841:0-1855:1
     Visibility: public -/
 def codegen.gemm.plan.gemv_rows
   (req : codegen.gemm.plan.GemmPlanRequest) (block_k : Std.U32) :
@@ -16786,7 +16956,7 @@ def codegen.gemm.plan.gemv_rows
       else ok 1#u32
 
 /-- [rime_ptx::codegen::gemm::plan::gemv_rows_hold]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1802:0-1808:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1858:0-1864:1
     Visibility: public -/
 def codegen.gemm.plan.gemv_rows_hold
   (req : codegen.gemm.plan.GemmPlanRequest) (rows : Std.U32) :
@@ -16812,7 +16982,7 @@ def codegen.gemm.plan.gemv_rows_hold
     else ok (req.requested_tile_m = rows)
 
 /-- [rime_ptx::codegen::gemm::plan::gemv_tile_n]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1812:0-1820:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1868:0-1876:1
     Visibility: public -/
 def codegen.gemm.plan.gemv_tile_n
   (rows : Std.U32) (paired : Bool) : Result Std.U32 := do
@@ -16823,21 +16993,56 @@ def codegen.gemm.plan.gemv_tile_n
        else ok 64#u32
 
 /-- [rime_ptx::codegen::gemm::plan::gemv_registers]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1825:0-1837:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1881:0-1898:1
     Visibility: public -/
 def codegen.gemm.plan.gemv_registers
-  (rows : Std.U32) (block_k : Std.U32) (paired : Bool) : Result Std.U32 := do
+  (rows : Std.U32) (block_k : Std.U32)
+  (scale : codegen.gemm.plan.GemmScaleMode) :
+  Result Std.U32
+  := do
   if rows = 1#u32
   then
-    let columns ← if paired
-                    then ok 8#u32
-                    else ok 4#u32
-    let i ← columns * 4#u32
-    let i1 ← i + 4#u32
-    let i2 ← i1 + columns
-    let i3 ← 2#u32 * columns
-    let i4 ← i2 + i3
-    i4 + 40#u32
+    match scale with
+    | codegen.gemm.plan.GemmScaleMode.None =>
+      let i ← 4#u32 + 2#u32
+      let i1 ← i + 1#u32
+      let i2 ← 4#u32 * i1
+      let i3 ← i2 + 4#u32
+      i3 + 40#u32
+    | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
+      let i ← 4#u32 + 2#u32
+      let i1 ← i + 1#u32
+      let i2 ← 4#u32 * i1
+      let i3 ← i2 + 4#u32
+      i3 + 40#u32
+    | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+      let i ← 4#u32 + 4#u32
+      let i1 ← i + 3#u32
+      let i2 ← 4#u32 * i1
+      let i3 ← i2 + 4#u32
+      let i4 ← i3 + 8#u32
+      i4 + 40#u32
+    | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+      let i ← 4#u32 + 4#u32
+      let i1 ← i + 3#u32
+      let i2 ← 4#u32 * i1
+      let i3 ← i2 + 4#u32
+      let i4 ← i3 + 8#u32
+      i4 + 40#u32
+    | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+      let i ← 4#u32 + 4#u32
+      let i1 ← i + 3#u32
+      let i2 ← 4#u32 * i1
+      let i3 ← i2 + 4#u32
+      let i4 ← i3 + 8#u32
+      i4 + 40#u32
+    | codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4 =>
+      let i ← 4#u32 + 4#u32
+      let i1 ← i + 3#u32
+      let i2 ← 4#u32 * i1
+      let i3 ← i2 + 4#u32
+      let i4 ← i3 + 8#u32
+      i4 + 40#u32
   else
     let runs ← block_k / 64#u32
     let fragments ← rows / 16#u32
@@ -16852,7 +17057,7 @@ def codegen.gemm.plan.gemv_registers
     i7 + 40#u32
 
 /-- [rime_ptx::codegen::gemm::plan::gemv_resident]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1841:0-1846:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1902:0-1907:1
     Visibility: public -/
 def codegen.gemm.plan.gemv_resident
   (facts : codegen.legalize.NvidiaTargetFacts) (threads : Std.U32)
@@ -16871,7 +17076,7 @@ def codegen.gemm.plan.gemv_resident
   else ok resident
 
 /-- [rime_ptx::codegen::gemm::plan::can_launch]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1949:0-1951:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2010:0-2012:1 -/
 def codegen.gemm.plan.can_launch
   (x : Std.U64) (y : Std.U32) (z : Std.U32) : Result Bool := do
   let i ← codegen.abi.CUDA_MAX_GRID_X
@@ -16884,7 +17089,7 @@ def codegen.gemm.plan.can_launch
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::launches_gemv]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1955:0-1961:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2016:0-2022:1 -/
 def codegen.gemm.plan.launches_gemv
   (req : codegen.gemm.plan.GemmPlanRequest) (n_tiles : Std.U32)
   (splits : Std.U32) :
@@ -16903,7 +17108,7 @@ def codegen.gemm.plan.launches_gemv
     codegen.gemm.plan.can_launch i req.m splits
 
 /-- [rime_ptx::codegen::gemm::plan::plan_splitk_gemv]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1849:0-1916:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1910:0-1977:1 -/
 def codegen.gemm.plan.plan_splitk_gemv
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -16954,7 +17159,7 @@ def codegen.gemm.plan.plan_splitk_gemv
         let i7 ← lift (UScalar.cast .U64 row_tiles)
         let i8 ← lift (UScalar.cast .U64 n_tiles)
         let tiles ← i7 * i8
-        let i9 ← codegen.gemm.plan.gemv_registers rows block_k paired
+        let i9 ← codegen.gemm.plan.gemv_registers rows block_k req.scale_mode
         let resident ←
           codegen.gemm.plan.gemv_resident facts codegen.gemm.plan.GEMV_THREADS
             i9
@@ -17008,7 +17213,7 @@ def codegen.gemm.plan.plan_splitk_gemv
       codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::linear_ce_summary_scratch_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1920:0-1942:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1981:0-2003:1 -/
 def codegen.gemm.plan.linear_ce_summary_scratch_bytes
   (kind : codegen.gemm.plan.GemmKernelKind)
   (exec_family : codegen.legalize.NvidiaIsaFamily) (tile_m : Std.U32) :
@@ -17049,7 +17254,7 @@ def codegen.gemm.plan.linear_ce_summary_scratch_bytes
   else ok (core.result.Result.Ok 0#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::numbers_splits]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1964:0-1966:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2025:0-2027:1 -/
 def codegen.gemm.plan.numbers_splits
   (tiles : Std.U64) (splits : Std.U32) : Result Bool := do
   if splits <= codegen.abi.CUDA_MAX_GRID_Z
@@ -17061,7 +17266,7 @@ def codegen.gemm.plan.numbers_splits
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_splits_k]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1970:0-1980:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2031:0-2044:1 -/
 def codegen.gemm.plan.gemm_splits_k
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily) :
@@ -17091,7 +17296,7 @@ def codegen.gemm.plan.gemm_splits_k
           let b4 ←
             match exec_family with
             | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
-            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
             | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
             | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
               ok false
@@ -17118,7 +17323,7 @@ def codegen.gemm.plan.gemm_splits_k
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::derive_plan_splits_and_ctas]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 1984:0-2032:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2048:0-2096:1 -/
 def codegen.gemm.plan.derive_plan_splits_and_ctas
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -17200,7 +17405,7 @@ def codegen.gemm.plan.derive_plan_splits_and_ctas
       codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
 
 /-- [rime_ptx::codegen::gemm::plan::copies_beside]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2046:0-2050:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2110:0-2114:1
     Visibility: public -/
 def codegen.gemm.plan.copies_beside
   (req : codegen.gemm.plan.GemmPlanRequest)
@@ -17232,7 +17437,7 @@ def codegen.gemm.plan.copies_beside
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::uses_blackwell_warp_spec]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2055:0-2068:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2119:0-2132:1
     Visibility: public -/
 def codegen.gemm.plan.uses_blackwell_warp_spec
   (req : codegen.gemm.plan.GemmPlanRequest)
@@ -17309,7 +17514,7 @@ def codegen.gemm.plan.uses_blackwell_warp_spec
     else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::block_scale_sf_slots]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2072:0-2086:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2136:0-2151:1
     Visibility: public -/
 def codegen.gemm.plan.block_scale_sf_slots
   (req : codegen.gemm.plan.GemmPlanRequest) (tile_k : Std.U32) :
@@ -17358,7 +17563,13 @@ def codegen.gemm.plan.block_scale_sf_slots
         | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
         | codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4 => ok false
       if b2
-      then ok 1#u32
+      then
+        let slots ← tile_k / 128#u32
+        if slots = 0#u32
+        then ok 1#u32
+        else if slots > 128#u32
+             then ok 128#u32
+             else ok slots
       else ok 0#u32
   else
     let b1 ←
@@ -17370,11 +17581,17 @@ def codegen.gemm.plan.block_scale_sf_slots
       | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
       | codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4 => ok false
     if b1
-    then ok 1#u32
+    then
+      let slots ← tile_k / 128#u32
+      if slots = 0#u32
+      then ok 1#u32
+      else if slots > 128#u32
+           then ok 128#u32
+           else ok slots
     else ok 0#u32
 
 /-- [rime_ptx::codegen::gemm::plan::block_scale_smem_bytes_per_stage]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2090:0-2106:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2155:0-2171:1
     Visibility: public -/
 def codegen.gemm.plan.block_scale_smem_bytes_per_stage
   (req : codegen.gemm.plan.GemmPlanRequest)
@@ -17398,7 +17615,7 @@ def codegen.gemm.plan.block_scale_smem_bytes_per_stage
   else ok 0#u32
 
 /-- [rime_ptx::codegen::gemm::plan::block_scale_tmem_cols]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2110:0-2120:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2175:0-2185:1
     Visibility: public -/
 def codegen.gemm.plan.block_scale_tmem_cols
   (req : codegen.gemm.plan.GemmPlanRequest) (tile_n : Std.U32)
@@ -17440,7 +17657,7 @@ def codegen.gemm.plan.block_scale_tmem_cols
   else ok 0#u32
 
 /-- [rime_ptx::codegen::gemm::plan::packed_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2167:0-2172:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2232:0-2237:1 -/
 def codegen.gemm.plan.packed_bytes
   (groups : Std.U32) (words : Std.U32) : Result (Option Std.U32) := do
   let o ← lift (U32.checked_mul groups words)
@@ -17449,7 +17666,7 @@ def codegen.gemm.plan.packed_bytes
   | some w => ok (U32.checked_mul w 4#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::{rime_ptx::codegen::gemm::plan::RawOperand}::row_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2134:4-2163:5
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2199:4-2228:5
     Visibility: public -/
 def codegen.gemm.plan.RawOperand.row_bytes
   (self : codegen.gemm.plan.RawOperand) (inner : Std.U32) :
@@ -17487,7 +17704,7 @@ def codegen.gemm.plan.RawOperand.row_bytes
                 codegen.gemm.plan.packed_bytes i1 words
 
 /-- [rime_ptx::codegen::gemm::plan::raw_operand_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2176:0-2192:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2241:0-2257:1
     Visibility: public -/
 def codegen.gemm.plan.raw_operand_bytes
   (raw : codegen.gemm.plan.RawOperand) (rows : Std.U32) (inner : Std.U32) :
@@ -17519,7 +17736,7 @@ def codegen.gemm.plan.raw_operand_bytes
         | some v3 => ok (core.result.Result.Ok v3)
 
 /-- [rime_ptx::codegen::gemm::plan::copy_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2197:0-2210:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2262:0-2275:1
     Visibility: public -/
 def codegen.gemm.plan.copy_bytes
   (raw : codegen.gemm.plan.RawOperand) (rows : Std.U32) (inner : Std.U32) :
@@ -17545,14 +17762,14 @@ def codegen.gemm.plan.copy_bytes
       | some v2 => ok (core.result.Result.Ok v2)
 
 /-- [rime_ptx::codegen::gemm::plan::{rime_ptx::codegen::gemm::plan::GemmReads}::NONE]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2223:4-2223:53
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2288:4-2288:53
     Visibility: public -/
 @[global_simps, irreducible]
 def codegen.gemm.plan.GemmReads.NONE : codegen.gemm.plan.GemmReads :=
   { a := none, b := none }
 
 /-- [rime_ptx::codegen::gemm::plan::raw_b_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2240:0-2260:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2305:0-2325:1 -/
 def codegen.gemm.plan.raw_b_bytes
   (req : codegen.gemm.plan.GemmPlanRequest) (rows : codegen.gemm.plan.GemmRows)
   (local_n : Std.U32) (tile_k : Std.U32) :
@@ -17585,7 +17802,7 @@ def codegen.gemm.plan.raw_b_bytes
     else codegen.gemm.plan.raw_operand_bytes rows.b_raw local_n tile_k
 
 /-- [rime_ptx::codegen::gemm::plan::raw_stage_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2264:0-2280:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2329:0-2345:1 -/
 def codegen.gemm.plan.raw_stage_bytes
   (req : codegen.gemm.plan.GemmPlanRequest) (rows : codegen.gemm.plan.GemmRows)
   (local_m : Std.U32) (local_n : Std.U32) (tile_k : Std.U32) :
@@ -17617,7 +17834,7 @@ def codegen.gemm.plan.raw_stage_bytes
       Std.U32 (core.convert.FromSame codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_loaded_rows]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2448:0-2476:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2513:0-2541:1 -/
 def codegen.gemm.plan.gemm_loaded_rows
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -17670,7 +17887,7 @@ def codegen.gemm.plan.gemm_loaded_rows
     else ok { rows with b_tma }
 
 /-- [rime_ptx::codegen::gemm::plan::is_tensor_core_family]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2442:0-2444:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2507:0-2509:1 -/
 def codegen.gemm.plan.is_tensor_core_family
   (family : codegen.legalize.NvidiaIsaFamily) : Result Bool := do
   match family with
@@ -17680,7 +17897,7 @@ def codegen.gemm.plan.is_tensor_core_family
   | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
 
 /-- [rime_ptx::codegen::gemm::plan::stages_rows]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2437:0-2439:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2502:0-2504:1 -/
 def codegen.gemm.plan.stages_rows
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily) :
@@ -17693,7 +17910,7 @@ def codegen.gemm.plan.stages_rows
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_raw_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2420:0-2434:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2485:0-2499:1 -/
 def codegen.gemm.plan.gemm_raw_bytes
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -17707,7 +17924,7 @@ def codegen.gemm.plan.gemm_raw_bytes
   else ok (core.result.Result.Ok 0#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_stage_swizzle]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2341:0-2358:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2406:0-2423:1 -/
 def codegen.gemm.plan.gemm_stage_swizzle
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -17732,7 +17949,7 @@ def codegen.gemm.plan.gemm_stage_swizzle
       else ok codegen.ir.SwizzleMode.None
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_lay_rows]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2285:0-2298:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2350:0-2363:1 -/
 def codegen.gemm.plan.gemm_lay_rows
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -17762,8 +17979,140 @@ def codegen.gemm.plan.gemm_lay_rows
       (codegen.ir.SwizzleMode × codegen.gemm.plan.GemmRows × Std.U32)
       (core.convert.FromSame codegen.gemm.plan.GemmPlanError) residual
 
+/-- [rime_ptx::codegen::gemm::plan::blackwell_epilogue_smem_bytes]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2971:0-3012:1
+    Visibility: public -/
+def codegen.gemm.plan.blackwell_epilogue_smem_bytes
+  (req : codegen.gemm.plan.GemmPlanRequest)
+  (exec_family : codegen.legalize.NvidiaIsaFamily) (tile_m : Std.U32)
+  (tile_n : Std.U32) (cta_group : Std.U32) (avail_smem : Std.U32) :
+  Result Std.U32
+  := do
+  let b ←
+    match exec_family with
+    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
+    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok false
+  if b
+  then
+    let b1 ←
+      match req.kind with
+      | codegen.gemm.plan.GemmKernelKind.Dense => ok true
+      | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok true
+      | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+      | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+      | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+      | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+      | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+    if b1
+    then
+      let (god, b2) ←
+        match req.output_dtype with
+        | codegen.gemm.plan.GemmOutputDType.F32 =>
+          ok (codegen.gemm.plan.GemmOutputDType.F32, true)
+        | codegen.gemm.plan.GemmOutputDType.Bf16 =>
+          ok (codegen.gemm.plan.GemmOutputDType.Bf16, true)
+        | codegen.gemm.plan.GemmOutputDType.F16 =>
+          ok (codegen.gemm.plan.GemmOutputDType.F16, true)
+        | codegen.gemm.plan.GemmOutputDType.F8E4M3 =>
+          ok (codegen.gemm.plan.GemmOutputDType.F8E4M3, false)
+        | codegen.gemm.plan.GemmOutputDType.MxFp8 =>
+          ok (codegen.gemm.plan.GemmOutputDType.MxFp8, false)
+        | codegen.gemm.plan.GemmOutputDType.NvFp4 =>
+          ok (codegen.gemm.plan.GemmOutputDType.NvFp4, false)
+      if b2
+      then
+        if cta_group = 0#u32
+        then ok 0#u32
+        else
+          let local_m ← tile_m / cta_group
+          if local_m != 64#u32
+          then
+            if local_m != 128#u32
+            then ok 0#u32
+            else
+              let out_elem ←
+                codegen.gemm.plan.GemmOutputDType.element_bytes god
+              let b3 ←
+                codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
+              let out_n ← if b3
+                            then req.n / 2#u32
+                            else ok req.n
+              let i ← lift (UScalar.cast .U64 out_n)
+              let i1 ← lift (UScalar.cast .U64 out_elem)
+              let out_row_bytes ← i * i1
+              if out_row_bytes < 32#u64
+              then ok 0#u32
+              else
+                let b4 ← core.num.U64.is_multiple_of out_row_bytes 16#u64
+                if b4
+                then
+                  let seg_n ←
+                    if b3
+                    then do
+                         let i2 ← tile_n / cta_group
+                         i2 / 2#u32
+                    else ok tile_n
+                  let i2 ← lift (UScalar.cast .U64 seg_n)
+                  let i3 ← lift (UScalar.cast .U64 out_elem)
+                  let seg_bytes ← i2 * i3
+                  if seg_bytes < 32#u64
+                  then ok 0#u32
+                  else
+                    let b5 ← core.num.U64.is_multiple_of seg_bytes 32#u64
+                    if b5
+                    then
+                      let need ← local_m * 32#u32
+                      if avail_smem >= need
+                      then ok need
+                      else ok 0#u32
+                    else ok 0#u32
+                else ok 0#u32
+          else
+            let out_elem ←
+              codegen.gemm.plan.GemmOutputDType.element_bytes god
+            let b3 ←
+              codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
+            let out_n ← if b3
+                          then req.n / 2#u32
+                          else ok req.n
+            let i ← lift (UScalar.cast .U64 out_n)
+            let i1 ← lift (UScalar.cast .U64 out_elem)
+            let out_row_bytes ← i * i1
+            if out_row_bytes < 32#u64
+            then ok 0#u32
+            else
+              let b4 ← core.num.U64.is_multiple_of out_row_bytes 16#u64
+              if b4
+              then
+                let seg_n ←
+                  if b3
+                  then do
+                       let i2 ← tile_n / cta_group
+                       i2 / 2#u32
+                  else ok tile_n
+                let i2 ← lift (UScalar.cast .U64 seg_n)
+                let i3 ← lift (UScalar.cast .U64 out_elem)
+                let seg_bytes ← i2 * i3
+                if seg_bytes < 32#u64
+                then ok 0#u32
+                else
+                  let b5 ← core.num.U64.is_multiple_of seg_bytes 32#u64
+                  if b5
+                  then
+                    let need ← local_m * 32#u32
+                    if avail_smem >= need
+                    then ok need
+                    else ok 0#u32
+                  else ok 0#u32
+              else ok 0#u32
+      else ok 0#u32
+    else ok 0#u32
+  else ok 0#u32
+
 /-- [rime_ptx::codegen::gemm::plan::hopper_ep_try_atom]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2796:0-2826:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2863:0-2893:1 -/
 def codegen.gemm.plan.hopper_ep_try_atom
   (out_tile_bytes : Std.U64) (warpgroups : Std.U32) (slack_smem : Std.U32)
   (atom : Std.U32) (allow_double : Bool) (persistent : Bool) :
@@ -17810,7 +18159,7 @@ def codegen.gemm.plan.hopper_ep_try_atom
             else ok (0#u32, 0#u32, 0#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::hopper_epilogue_tma_box]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2832:0-2888:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2899:0-2966:1
     Visibility: public -/
 def codegen.gemm.plan.hopper_epilogue_tma_box
   (req : codegen.gemm.plan.GemmPlanRequest)
@@ -17863,6 +18212,15 @@ def codegen.gemm.plan.hopper_epilogue_tma_box
             | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
             | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
             | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+          let is_tgmm ←
+            match gkk with
+            | codegen.gemm.plan.GemmKernelKind.Dense => ok false
+            | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok false
+            | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok true
+            | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+            | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+            | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+            | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
           if is_dense
           then
             if is_dense
@@ -17890,26 +18248,38 @@ def codegen.gemm.plan.hopper_epilogue_tma_box
                   else
                     let out_elem ←
                       codegen.gemm.plan.GemmOutputDType.element_bytes god
-                    let b3 ←
-                      codegen.gemm.plan.GemmEpilogue.is_gated_packed
-                        req.epilogue
-                    let out_n ← if b3
-                                  then req.n / 2#u32
-                                  else ok req.n
+                    let out_n ←
+                      if is_tgmm
+                      then ok req.k
+                      else
+                        do
+                        let b3 ←
+                          codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                            req.epilogue
+                        if b3
+                        then req.n / 2#u32
+                        else ok req.n
                     let i ← lift (UScalar.cast .U64 out_n)
                     let i1 ← lift (UScalar.cast .U64 out_elem)
                     let out_row_bytes ← i * i1
                     if out_row_bytes < 16#u64
                     then ok (0#u32, 0#u32, 0#u32)
                     else
-                      let b4 ←
+                      let b3 ←
                         core.num.U64.is_multiple_of out_row_bytes 16#u64
-                      if b4
+                      if b3
                       then
                         let out_tile_n ←
-                          if b3
-                          then tile_n / 2#u32
-                          else ok tile_n
+                          if is_tgmm
+                          then ok tile_n
+                          else
+                            do
+                            let b4 ←
+                              codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                req.epilogue
+                            if b4
+                            then tile_n / 2#u32
+                            else ok tile_n
                         let i2 ← lift (UScalar.cast .U64 out_tile_n)
                         let i3 ← lift (UScalar.cast .U64 out_elem)
                         let out_tile_bytes ← i2 * i3
@@ -17939,209 +18309,18 @@ def codegen.gemm.plan.hopper_epilogue_tma_box
                                 if is_gmm
                                 then ok (0#u32, 0#u32, 0#u32)
                                 else
-                                  if out_elem > 2#u32
+                                  if is_tgmm
                                   then ok (0#u32, 0#u32, 0#u32)
                                   else
-                                    codegen.gemm.plan.hopper_ep_try_atom
-                                      out_tile_bytes warpgroups slack_smem
-                                      16#u32 is_dense persistent
+                                    if out_elem > 2#u32
+                                    then ok (0#u32, 0#u32, 0#u32)
+                                    else
+                                      codegen.gemm.plan.hopper_ep_try_atom
+                                        out_tile_bytes warpgroups slack_smem
+                                        16#u32 is_dense persistent
                       else ok (0#u32, 0#u32, 0#u32)
                 else
-                  let out_elem ←
-                    codegen.gemm.plan.GemmOutputDType.element_bytes
-                      req.output_dtype
-                  let b2 ←
-                    codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
-                  let out_n ← if b2
-                                then req.n / 2#u32
-                                else ok req.n
-                  let i ← lift (UScalar.cast .U64 out_n)
-                  let i1 ← lift (UScalar.cast .U64 out_elem)
-                  let out_row_bytes ← i * i1
-                  if out_row_bytes < 16#u64
-                  then ok (0#u32, 0#u32, 0#u32)
-                  else
-                    let b3 ← core.num.U64.is_multiple_of out_row_bytes 16#u64
-                    if b3
-                    then
-                      let out_tile_n ←
-                        if b2
-                        then tile_n / 2#u32
-                        else ok tile_n
-                      let i2 ← lift (UScalar.cast .U64 out_tile_n)
-                      let i3 ← lift (UScalar.cast .U64 out_elem)
-                      let out_tile_bytes ← i2 * i3
-                      if out_tile_bytes = 0#u64
-                      then ok (0#u32, 0#u32, 0#u32)
-                      else
-                        let (i4, i5, i6) ←
-                          codegen.gemm.plan.hopper_ep_try_atom out_tile_bytes
-                            warpgroups slack_smem 128#u32 is_dense persistent
-                        if i4 > 0#u32
-                        then ok (i4, i5, i6)
-                        else
-                          let (i7, i8, i9) ←
-                            codegen.gemm.plan.hopper_ep_try_atom out_tile_bytes
-                              warpgroups slack_smem 64#u32 is_dense persistent
-                          if i7 > 0#u32
-                          then ok (i7, i8, i9)
-                          else
-                            let (i10, i11, i12) ←
-                              codegen.gemm.plan.hopper_ep_try_atom
-                                out_tile_bytes warpgroups slack_smem 32#u32
-                                is_dense persistent
-                            if i10 > 0#u32
-                            then ok (i10, i11, i12)
-                            else
-                              if is_gmm
-                              then ok (0#u32, 0#u32, 0#u32)
-                              else
-                                if out_elem > 2#u32
-                                then ok (0#u32, 0#u32, 0#u32)
-                                else
-                                  codegen.gemm.plan.hopper_ep_try_atom
-                                    out_tile_bytes warpgroups slack_smem 16#u32
-                                    is_dense persistent
-                    else ok (0#u32, 0#u32, 0#u32)
-              else ok (0#u32, 0#u32, 0#u32)
-            else
-              if is_gmm
-              then
-                let (god, b2) ←
-                  match req.output_dtype with
-                  | codegen.gemm.plan.GemmOutputDType.F32 =>
-                    ok (codegen.gemm.plan.GemmOutputDType.F32, false)
-                  | codegen.gemm.plan.GemmOutputDType.Bf16 =>
-                    ok (codegen.gemm.plan.GemmOutputDType.Bf16, false)
-                  | codegen.gemm.plan.GemmOutputDType.F16 =>
-                    ok (codegen.gemm.plan.GemmOutputDType.F16, false)
-                  | codegen.gemm.plan.GemmOutputDType.F8E4M3 =>
-                    ok (codegen.gemm.plan.GemmOutputDType.F8E4M3, true)
-                  | codegen.gemm.plan.GemmOutputDType.MxFp8 =>
-                    ok (codegen.gemm.plan.GemmOutputDType.MxFp8, false)
-                  | codegen.gemm.plan.GemmOutputDType.NvFp4 =>
-                    ok (codegen.gemm.plan.GemmOutputDType.NvFp4, false)
-                if b2
-                then ok (0#u32, 0#u32, 0#u32)
-                else
-                  let out_elem ←
-                    codegen.gemm.plan.GemmOutputDType.element_bytes god
-                  let b3 ←
-                    codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
-                  let out_n ← if b3
-                                then req.n / 2#u32
-                                else ok req.n
-                  let i ← lift (UScalar.cast .U64 out_n)
-                  let i1 ← lift (UScalar.cast .U64 out_elem)
-                  let out_row_bytes ← i * i1
-                  if out_row_bytes < 16#u64
-                  then ok (0#u32, 0#u32, 0#u32)
-                  else
-                    let b4 ← core.num.U64.is_multiple_of out_row_bytes 16#u64
-                    if b4
-                    then
-                      let out_tile_n ←
-                        if b3
-                        then tile_n / 2#u32
-                        else ok tile_n
-                      let i2 ← lift (UScalar.cast .U64 out_tile_n)
-                      let i3 ← lift (UScalar.cast .U64 out_elem)
-                      let out_tile_bytes ← i2 * i3
-                      if out_tile_bytes = 0#u64
-                      then ok (0#u32, 0#u32, 0#u32)
-                      else
-                        let (i4, i5, i6) ←
-                          codegen.gemm.plan.hopper_ep_try_atom out_tile_bytes
-                            warpgroups slack_smem 128#u32 is_dense persistent
-                        if i4 > 0#u32
-                        then ok (i4, i5, i6)
-                        else
-                          let (i7, i8, i9) ←
-                            codegen.gemm.plan.hopper_ep_try_atom out_tile_bytes
-                              warpgroups slack_smem 64#u32 is_dense persistent
-                          if i7 > 0#u32
-                          then ok (i7, i8, i9)
-                          else
-                            let (i10, i11, i12) ←
-                              codegen.gemm.plan.hopper_ep_try_atom
-                                out_tile_bytes warpgroups slack_smem 32#u32
-                                is_dense persistent
-                            if i10 > 0#u32
-                            then ok (i10, i11, i12)
-                            else
-                              if is_gmm
-                              then ok (0#u32, 0#u32, 0#u32)
-                              else
-                                if out_elem > 2#u32
-                                then ok (0#u32, 0#u32, 0#u32)
-                                else
-                                  codegen.gemm.plan.hopper_ep_try_atom
-                                    out_tile_bytes warpgroups slack_smem 16#u32
-                                    is_dense persistent
-                    else ok (0#u32, 0#u32, 0#u32)
-              else
-                let out_elem ←
-                  codegen.gemm.plan.GemmOutputDType.element_bytes
-                    req.output_dtype
-                let b2 ←
-                  codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
-                let out_n ← if b2
-                              then req.n / 2#u32
-                              else ok req.n
-                let i ← lift (UScalar.cast .U64 out_n)
-                let i1 ← lift (UScalar.cast .U64 out_elem)
-                let out_row_bytes ← i * i1
-                if out_row_bytes < 16#u64
-                then ok (0#u32, 0#u32, 0#u32)
-                else
-                  let b3 ← core.num.U64.is_multiple_of out_row_bytes 16#u64
-                  if b3
-                  then
-                    let out_tile_n ← if b2
-                                       then tile_n / 2#u32
-                                       else ok tile_n
-                    let i2 ← lift (UScalar.cast .U64 out_tile_n)
-                    let i3 ← lift (UScalar.cast .U64 out_elem)
-                    let out_tile_bytes ← i2 * i3
-                    if out_tile_bytes = 0#u64
-                    then ok (0#u32, 0#u32, 0#u32)
-                    else
-                      let (i4, i5, i6) ←
-                        codegen.gemm.plan.hopper_ep_try_atom out_tile_bytes
-                          warpgroups slack_smem 128#u32 is_dense persistent
-                      if i4 > 0#u32
-                      then ok (i4, i5, i6)
-                      else
-                        let (i7, i8, i9) ←
-                          codegen.gemm.plan.hopper_ep_try_atom out_tile_bytes
-                            warpgroups slack_smem 64#u32 is_dense persistent
-                        if i7 > 0#u32
-                        then ok (i7, i8, i9)
-                        else
-                          let (i10, i11, i12) ←
-                            codegen.gemm.plan.hopper_ep_try_atom out_tile_bytes
-                              warpgroups slack_smem 32#u32 is_dense persistent
-                          if i10 > 0#u32
-                          then ok (i10, i11, i12)
-                          else
-                            if is_gmm
-                            then ok (0#u32, 0#u32, 0#u32)
-                            else
-                              if out_elem > 2#u32
-                              then ok (0#u32, 0#u32, 0#u32)
-                              else
-                                codegen.gemm.plan.hopper_ep_try_atom
-                                  out_tile_bytes warpgroups slack_smem 16#u32
-                                  is_dense persistent
-                  else ok (0#u32, 0#u32, 0#u32)
-          else
-            if is_gmm
-            then
-              if is_dense
-              then
-                if uses_tma
-                then
-                  if is_gmm
+                  if is_tgmm
                   then
                     let (god, b2) ←
                       match req.output_dtype with
@@ -18162,26 +18341,38 @@ def codegen.gemm.plan.hopper_epilogue_tma_box
                     else
                       let out_elem ←
                         codegen.gemm.plan.GemmOutputDType.element_bytes god
-                      let b3 ←
-                        codegen.gemm.plan.GemmEpilogue.is_gated_packed
-                          req.epilogue
-                      let out_n ← if b3
-                                    then req.n / 2#u32
-                                    else ok req.n
+                      let out_n ←
+                        if is_tgmm
+                        then ok req.k
+                        else
+                          do
+                          let b3 ←
+                            codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                              req.epilogue
+                          if b3
+                          then req.n / 2#u32
+                          else ok req.n
                       let i ← lift (UScalar.cast .U64 out_n)
                       let i1 ← lift (UScalar.cast .U64 out_elem)
                       let out_row_bytes ← i * i1
                       if out_row_bytes < 16#u64
                       then ok (0#u32, 0#u32, 0#u32)
                       else
-                        let b4 ←
+                        let b3 ←
                           core.num.U64.is_multiple_of out_row_bytes 16#u64
-                        if b4
+                        if b3
                         then
                           let out_tile_n ←
-                            if b3
-                            then tile_n / 2#u32
-                            else ok tile_n
+                            if is_tgmm
+                            then ok tile_n
+                            else
+                              do
+                              let b4 ←
+                                codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                  req.epilogue
+                              if b4
+                              then tile_n / 2#u32
+                              else ok tile_n
                           let i2 ← lift (UScalar.cast .U64 out_tile_n)
                           let i3 ← lift (UScalar.cast .U64 out_elem)
                           let out_tile_bytes ← i2 * i3
@@ -18212,161 +18403,125 @@ def codegen.gemm.plan.hopper_epilogue_tma_box
                                   if is_gmm
                                   then ok (0#u32, 0#u32, 0#u32)
                                   else
+                                    if is_tgmm
+                                    then ok (0#u32, 0#u32, 0#u32)
+                                    else
+                                      if out_elem > 2#u32
+                                      then ok (0#u32, 0#u32, 0#u32)
+                                      else
+                                        codegen.gemm.plan.hopper_ep_try_atom
+                                          out_tile_bytes warpgroups slack_smem
+                                          16#u32 is_dense persistent
+                        else ok (0#u32, 0#u32, 0#u32)
+                  else
+                    let out_elem ←
+                      codegen.gemm.plan.GemmOutputDType.element_bytes
+                        req.output_dtype
+                    let out_n ←
+                      if is_tgmm
+                      then ok req.k
+                      else
+                        do
+                        let b2 ←
+                          codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                            req.epilogue
+                        if b2
+                        then req.n / 2#u32
+                        else ok req.n
+                    let i ← lift (UScalar.cast .U64 out_n)
+                    let i1 ← lift (UScalar.cast .U64 out_elem)
+                    let out_row_bytes ← i * i1
+                    if out_row_bytes < 16#u64
+                    then ok (0#u32, 0#u32, 0#u32)
+                    else
+                      let b2 ←
+                        core.num.U64.is_multiple_of out_row_bytes 16#u64
+                      if b2
+                      then
+                        let out_tile_n ←
+                          if is_tgmm
+                          then ok tile_n
+                          else
+                            do
+                            let b3 ←
+                              codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                req.epilogue
+                            if b3
+                            then tile_n / 2#u32
+                            else ok tile_n
+                        let i2 ← lift (UScalar.cast .U64 out_tile_n)
+                        let i3 ← lift (UScalar.cast .U64 out_elem)
+                        let out_tile_bytes ← i2 * i3
+                        if out_tile_bytes = 0#u64
+                        then ok (0#u32, 0#u32, 0#u32)
+                        else
+                          let (i4, i5, i6) ←
+                            codegen.gemm.plan.hopper_ep_try_atom out_tile_bytes
+                              warpgroups slack_smem 128#u32 is_dense persistent
+                          if i4 > 0#u32
+                          then ok (i4, i5, i6)
+                          else
+                            let (i7, i8, i9) ←
+                              codegen.gemm.plan.hopper_ep_try_atom
+                                out_tile_bytes warpgroups slack_smem 64#u32
+                                is_dense persistent
+                            if i7 > 0#u32
+                            then ok (i7, i8, i9)
+                            else
+                              let (i10, i11, i12) ←
+                                codegen.gemm.plan.hopper_ep_try_atom
+                                  out_tile_bytes warpgroups slack_smem 32#u32
+                                  is_dense persistent
+                              if i10 > 0#u32
+                              then ok (i10, i11, i12)
+                              else
+                                if is_gmm
+                                then ok (0#u32, 0#u32, 0#u32)
+                                else
+                                  if is_tgmm
+                                  then ok (0#u32, 0#u32, 0#u32)
+                                  else
                                     if out_elem > 2#u32
                                     then ok (0#u32, 0#u32, 0#u32)
                                     else
                                       codegen.gemm.plan.hopper_ep_try_atom
                                         out_tile_bytes warpgroups slack_smem
                                         16#u32 is_dense persistent
-                        else ok (0#u32, 0#u32, 0#u32)
-                  else
-                    let out_elem ←
-                      codegen.gemm.plan.GemmOutputDType.element_bytes
-                        req.output_dtype
-                    let b2 ←
-                      codegen.gemm.plan.GemmEpilogue.is_gated_packed
-                        req.epilogue
-                    let out_n ← if b2
-                                  then req.n / 2#u32
-                                  else ok req.n
-                    let i ← lift (UScalar.cast .U64 out_n)
-                    let i1 ← lift (UScalar.cast .U64 out_elem)
-                    let out_row_bytes ← i * i1
-                    if out_row_bytes < 16#u64
-                    then ok (0#u32, 0#u32, 0#u32)
-                    else
-                      let b3 ←
-                        core.num.U64.is_multiple_of out_row_bytes 16#u64
-                      if b3
-                      then
-                        let out_tile_n ←
-                          if b2
-                          then tile_n / 2#u32
-                          else ok tile_n
-                        let i2 ← lift (UScalar.cast .U64 out_tile_n)
-                        let i3 ← lift (UScalar.cast .U64 out_elem)
-                        let out_tile_bytes ← i2 * i3
-                        if out_tile_bytes = 0#u64
-                        then ok (0#u32, 0#u32, 0#u32)
-                        else
-                          let (i4, i5, i6) ←
-                            codegen.gemm.plan.hopper_ep_try_atom out_tile_bytes
-                              warpgroups slack_smem 128#u32 is_dense persistent
-                          if i4 > 0#u32
-                          then ok (i4, i5, i6)
-                          else
-                            let (i7, i8, i9) ←
-                              codegen.gemm.plan.hopper_ep_try_atom
-                                out_tile_bytes warpgroups slack_smem 64#u32
-                                is_dense persistent
-                            if i7 > 0#u32
-                            then ok (i7, i8, i9)
-                            else
-                              let (i10, i11, i12) ←
-                                codegen.gemm.plan.hopper_ep_try_atom
-                                  out_tile_bytes warpgroups slack_smem 32#u32
-                                  is_dense persistent
-                              if i10 > 0#u32
-                              then ok (i10, i11, i12)
-                              else
-                                if is_gmm
-                                then ok (0#u32, 0#u32, 0#u32)
-                                else
-                                  if out_elem > 2#u32
-                                  then ok (0#u32, 0#u32, 0#u32)
-                                  else
-                                    codegen.gemm.plan.hopper_ep_try_atom
-                                      out_tile_bytes warpgroups slack_smem
-                                      16#u32 is_dense persistent
                       else ok (0#u32, 0#u32, 0#u32)
-                else ok (0#u32, 0#u32, 0#u32)
-              else
-                if is_gmm
-                then
-                  let (god, b2) ←
-                    match req.output_dtype with
-                    | codegen.gemm.plan.GemmOutputDType.F32 =>
-                      ok (codegen.gemm.plan.GemmOutputDType.F32, false)
-                    | codegen.gemm.plan.GemmOutputDType.Bf16 =>
-                      ok (codegen.gemm.plan.GemmOutputDType.Bf16, false)
-                    | codegen.gemm.plan.GemmOutputDType.F16 =>
-                      ok (codegen.gemm.plan.GemmOutputDType.F16, false)
-                    | codegen.gemm.plan.GemmOutputDType.F8E4M3 =>
-                      ok (codegen.gemm.plan.GemmOutputDType.F8E4M3, true)
-                    | codegen.gemm.plan.GemmOutputDType.MxFp8 =>
-                      ok (codegen.gemm.plan.GemmOutputDType.MxFp8, false)
-                    | codegen.gemm.plan.GemmOutputDType.NvFp4 =>
-                      ok (codegen.gemm.plan.GemmOutputDType.NvFp4, false)
-                  if b2
-                  then ok (0#u32, 0#u32, 0#u32)
-                  else
-                    let out_elem ←
-                      codegen.gemm.plan.GemmOutputDType.element_bytes god
-                    let b3 ←
-                      codegen.gemm.plan.GemmEpilogue.is_gated_packed
-                        req.epilogue
-                    let out_n ← if b3
-                                  then req.n / 2#u32
-                                  else ok req.n
-                    let i ← lift (UScalar.cast .U64 out_n)
-                    let i1 ← lift (UScalar.cast .U64 out_elem)
-                    let out_row_bytes ← i * i1
-                    if out_row_bytes < 16#u64
-                    then ok (0#u32, 0#u32, 0#u32)
-                    else
-                      let b4 ←
-                        core.num.U64.is_multiple_of out_row_bytes 16#u64
-                      if b4
-                      then
-                        let out_tile_n ←
-                          if b3
-                          then tile_n / 2#u32
-                          else ok tile_n
-                        let i2 ← lift (UScalar.cast .U64 out_tile_n)
-                        let i3 ← lift (UScalar.cast .U64 out_elem)
-                        let out_tile_bytes ← i2 * i3
-                        if out_tile_bytes = 0#u64
-                        then ok (0#u32, 0#u32, 0#u32)
-                        else
-                          let (i4, i5, i6) ←
-                            codegen.gemm.plan.hopper_ep_try_atom out_tile_bytes
-                              warpgroups slack_smem 128#u32 is_dense persistent
-                          if i4 > 0#u32
-                          then ok (i4, i5, i6)
-                          else
-                            let (i7, i8, i9) ←
-                              codegen.gemm.plan.hopper_ep_try_atom
-                                out_tile_bytes warpgroups slack_smem 64#u32
-                                is_dense persistent
-                            if i7 > 0#u32
-                            then ok (i7, i8, i9)
-                            else
-                              let (i10, i11, i12) ←
-                                codegen.gemm.plan.hopper_ep_try_atom
-                                  out_tile_bytes warpgroups slack_smem 32#u32
-                                  is_dense persistent
-                              if i10 > 0#u32
-                              then ok (i10, i11, i12)
-                              else
-                                if is_gmm
-                                then ok (0#u32, 0#u32, 0#u32)
-                                else
-                                  if out_elem > 2#u32
-                                  then ok (0#u32, 0#u32, 0#u32)
-                                  else
-                                    codegen.gemm.plan.hopper_ep_try_atom
-                                      out_tile_bytes warpgroups slack_smem
-                                      16#u32 is_dense persistent
-                      else ok (0#u32, 0#u32, 0#u32)
+              else ok (0#u32, 0#u32, 0#u32)
+            else
+              if is_gmm
+              then
+                let (god, b2) ←
+                  match req.output_dtype with
+                  | codegen.gemm.plan.GemmOutputDType.F32 =>
+                    ok (codegen.gemm.plan.GemmOutputDType.F32, false)
+                  | codegen.gemm.plan.GemmOutputDType.Bf16 =>
+                    ok (codegen.gemm.plan.GemmOutputDType.Bf16, false)
+                  | codegen.gemm.plan.GemmOutputDType.F16 =>
+                    ok (codegen.gemm.plan.GemmOutputDType.F16, false)
+                  | codegen.gemm.plan.GemmOutputDType.F8E4M3 =>
+                    ok (codegen.gemm.plan.GemmOutputDType.F8E4M3, true)
+                  | codegen.gemm.plan.GemmOutputDType.MxFp8 =>
+                    ok (codegen.gemm.plan.GemmOutputDType.MxFp8, false)
+                  | codegen.gemm.plan.GemmOutputDType.NvFp4 =>
+                    ok (codegen.gemm.plan.GemmOutputDType.NvFp4, false)
+                if b2
+                then ok (0#u32, 0#u32, 0#u32)
                 else
                   let out_elem ←
-                    codegen.gemm.plan.GemmOutputDType.element_bytes
-                      req.output_dtype
-                  let b2 ←
-                    codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
-                  let out_n ← if b2
-                                then req.n / 2#u32
-                                else ok req.n
+                    codegen.gemm.plan.GemmOutputDType.element_bytes god
+                  let out_n ←
+                    if is_tgmm
+                    then ok req.k
+                    else
+                      do
+                      let b3 ←
+                        codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                          req.epilogue
+                      if b3
+                      then req.n / 2#u32
+                      else ok req.n
                   let i ← lift (UScalar.cast .U64 out_n)
                   let i1 ← lift (UScalar.cast .U64 out_elem)
                   let out_row_bytes ← i * i1
@@ -18377,9 +18532,16 @@ def codegen.gemm.plan.hopper_epilogue_tma_box
                     if b3
                     then
                       let out_tile_n ←
-                        if b2
-                        then tile_n / 2#u32
-                        else ok tile_n
+                        if is_tgmm
+                        then ok tile_n
+                        else
+                          do
+                          let b4 ←
+                            codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                              req.epilogue
+                          if b4
+                          then tile_n / 2#u32
+                          else ok tile_n
                       let i2 ← lift (UScalar.cast .U64 out_tile_n)
                       let i3 ← lift (UScalar.cast .U64 out_elem)
                       let out_tile_bytes ← i2 * i3
@@ -18408,18 +18570,1260 @@ def codegen.gemm.plan.hopper_epilogue_tma_box
                               if is_gmm
                               then ok (0#u32, 0#u32, 0#u32)
                               else
-                                if out_elem > 2#u32
+                                if is_tgmm
                                 then ok (0#u32, 0#u32, 0#u32)
                                 else
-                                  codegen.gemm.plan.hopper_ep_try_atom
-                                    out_tile_bytes warpgroups slack_smem 16#u32
-                                    is_dense persistent
+                                  if out_elem > 2#u32
+                                  then ok (0#u32, 0#u32, 0#u32)
+                                  else
+                                    codegen.gemm.plan.hopper_ep_try_atom
+                                      out_tile_bytes warpgroups slack_smem
+                                      16#u32 is_dense persistent
                     else ok (0#u32, 0#u32, 0#u32)
-            else ok (0#u32, 0#u32, 0#u32)
+              else
+                if is_tgmm
+                then
+                  let (god, b2) ←
+                    match req.output_dtype with
+                    | codegen.gemm.plan.GemmOutputDType.F32 =>
+                      ok (codegen.gemm.plan.GemmOutputDType.F32, false)
+                    | codegen.gemm.plan.GemmOutputDType.Bf16 =>
+                      ok (codegen.gemm.plan.GemmOutputDType.Bf16, false)
+                    | codegen.gemm.plan.GemmOutputDType.F16 =>
+                      ok (codegen.gemm.plan.GemmOutputDType.F16, false)
+                    | codegen.gemm.plan.GemmOutputDType.F8E4M3 =>
+                      ok (codegen.gemm.plan.GemmOutputDType.F8E4M3, true)
+                    | codegen.gemm.plan.GemmOutputDType.MxFp8 =>
+                      ok (codegen.gemm.plan.GemmOutputDType.MxFp8, false)
+                    | codegen.gemm.plan.GemmOutputDType.NvFp4 =>
+                      ok (codegen.gemm.plan.GemmOutputDType.NvFp4, false)
+                  if b2
+                  then ok (0#u32, 0#u32, 0#u32)
+                  else
+                    let out_elem ←
+                      codegen.gemm.plan.GemmOutputDType.element_bytes god
+                    let out_n ←
+                      if is_tgmm
+                      then ok req.k
+                      else
+                        do
+                        let b3 ←
+                          codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                            req.epilogue
+                        if b3
+                        then req.n / 2#u32
+                        else ok req.n
+                    let i ← lift (UScalar.cast .U64 out_n)
+                    let i1 ← lift (UScalar.cast .U64 out_elem)
+                    let out_row_bytes ← i * i1
+                    if out_row_bytes < 16#u64
+                    then ok (0#u32, 0#u32, 0#u32)
+                    else
+                      let b3 ←
+                        core.num.U64.is_multiple_of out_row_bytes 16#u64
+                      if b3
+                      then
+                        let out_tile_n ←
+                          if is_tgmm
+                          then ok tile_n
+                          else
+                            do
+                            let b4 ←
+                              codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                req.epilogue
+                            if b4
+                            then tile_n / 2#u32
+                            else ok tile_n
+                        let i2 ← lift (UScalar.cast .U64 out_tile_n)
+                        let i3 ← lift (UScalar.cast .U64 out_elem)
+                        let out_tile_bytes ← i2 * i3
+                        if out_tile_bytes = 0#u64
+                        then ok (0#u32, 0#u32, 0#u32)
+                        else
+                          let (i4, i5, i6) ←
+                            codegen.gemm.plan.hopper_ep_try_atom out_tile_bytes
+                              warpgroups slack_smem 128#u32 is_dense persistent
+                          if i4 > 0#u32
+                          then ok (i4, i5, i6)
+                          else
+                            let (i7, i8, i9) ←
+                              codegen.gemm.plan.hopper_ep_try_atom
+                                out_tile_bytes warpgroups slack_smem 64#u32
+                                is_dense persistent
+                            if i7 > 0#u32
+                            then ok (i7, i8, i9)
+                            else
+                              let (i10, i11, i12) ←
+                                codegen.gemm.plan.hopper_ep_try_atom
+                                  out_tile_bytes warpgroups slack_smem 32#u32
+                                  is_dense persistent
+                              if i10 > 0#u32
+                              then ok (i10, i11, i12)
+                              else
+                                if is_gmm
+                                then ok (0#u32, 0#u32, 0#u32)
+                                else
+                                  if is_tgmm
+                                  then ok (0#u32, 0#u32, 0#u32)
+                                  else
+                                    if out_elem > 2#u32
+                                    then ok (0#u32, 0#u32, 0#u32)
+                                    else
+                                      codegen.gemm.plan.hopper_ep_try_atom
+                                        out_tile_bytes warpgroups slack_smem
+                                        16#u32 is_dense persistent
+                      else ok (0#u32, 0#u32, 0#u32)
+                else
+                  let out_elem ←
+                    codegen.gemm.plan.GemmOutputDType.element_bytes
+                      req.output_dtype
+                  let out_n ←
+                    if is_tgmm
+                    then ok req.k
+                    else
+                      do
+                      let b2 ←
+                        codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                          req.epilogue
+                      if b2
+                      then req.n / 2#u32
+                      else ok req.n
+                  let i ← lift (UScalar.cast .U64 out_n)
+                  let i1 ← lift (UScalar.cast .U64 out_elem)
+                  let out_row_bytes ← i * i1
+                  if out_row_bytes < 16#u64
+                  then ok (0#u32, 0#u32, 0#u32)
+                  else
+                    let b2 ← core.num.U64.is_multiple_of out_row_bytes 16#u64
+                    if b2
+                    then
+                      let out_tile_n ←
+                        if is_tgmm
+                        then ok tile_n
+                        else
+                          do
+                          let b3 ←
+                            codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                              req.epilogue
+                          if b3
+                          then tile_n / 2#u32
+                          else ok tile_n
+                      let i2 ← lift (UScalar.cast .U64 out_tile_n)
+                      let i3 ← lift (UScalar.cast .U64 out_elem)
+                      let out_tile_bytes ← i2 * i3
+                      if out_tile_bytes = 0#u64
+                      then ok (0#u32, 0#u32, 0#u32)
+                      else
+                        let (i4, i5, i6) ←
+                          codegen.gemm.plan.hopper_ep_try_atom out_tile_bytes
+                            warpgroups slack_smem 128#u32 is_dense persistent
+                        if i4 > 0#u32
+                        then ok (i4, i5, i6)
+                        else
+                          let (i7, i8, i9) ←
+                            codegen.gemm.plan.hopper_ep_try_atom out_tile_bytes
+                              warpgroups slack_smem 64#u32 is_dense persistent
+                          if i7 > 0#u32
+                          then ok (i7, i8, i9)
+                          else
+                            let (i10, i11, i12) ←
+                              codegen.gemm.plan.hopper_ep_try_atom
+                                out_tile_bytes warpgroups slack_smem 32#u32
+                                is_dense persistent
+                            if i10 > 0#u32
+                            then ok (i10, i11, i12)
+                            else
+                              if is_gmm
+                              then ok (0#u32, 0#u32, 0#u32)
+                              else
+                                if is_tgmm
+                                then ok (0#u32, 0#u32, 0#u32)
+                                else
+                                  if out_elem > 2#u32
+                                  then ok (0#u32, 0#u32, 0#u32)
+                                  else
+                                    codegen.gemm.plan.hopper_ep_try_atom
+                                      out_tile_bytes warpgroups slack_smem
+                                      16#u32 is_dense persistent
+                    else ok (0#u32, 0#u32, 0#u32)
+          else
+            if is_gmm
+            then
+              if is_dense
+              then
+                if uses_tma
+                then
+                  if is_gmm
+                  then
+                    let (god, b2) ←
+                      match req.output_dtype with
+                      | codegen.gemm.plan.GemmOutputDType.F32 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.F32, false)
+                      | codegen.gemm.plan.GemmOutputDType.Bf16 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.Bf16, false)
+                      | codegen.gemm.plan.GemmOutputDType.F16 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.F16, false)
+                      | codegen.gemm.plan.GemmOutputDType.F8E4M3 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.F8E4M3, true)
+                      | codegen.gemm.plan.GemmOutputDType.MxFp8 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.MxFp8, false)
+                      | codegen.gemm.plan.GemmOutputDType.NvFp4 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.NvFp4, false)
+                    if b2
+                    then ok (0#u32, 0#u32, 0#u32)
+                    else
+                      let out_elem ←
+                        codegen.gemm.plan.GemmOutputDType.element_bytes god
+                      let out_n ←
+                        if is_tgmm
+                        then ok req.k
+                        else
+                          do
+                          let b3 ←
+                            codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                              req.epilogue
+                          if b3
+                          then req.n / 2#u32
+                          else ok req.n
+                      let i ← lift (UScalar.cast .U64 out_n)
+                      let i1 ← lift (UScalar.cast .U64 out_elem)
+                      let out_row_bytes ← i * i1
+                      if out_row_bytes < 16#u64
+                      then ok (0#u32, 0#u32, 0#u32)
+                      else
+                        let b3 ←
+                          core.num.U64.is_multiple_of out_row_bytes 16#u64
+                        if b3
+                        then
+                          let out_tile_n ←
+                            if is_tgmm
+                            then ok tile_n
+                            else
+                              do
+                              let b4 ←
+                                codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                  req.epilogue
+                              if b4
+                              then tile_n / 2#u32
+                              else ok tile_n
+                          let i2 ← lift (UScalar.cast .U64 out_tile_n)
+                          let i3 ← lift (UScalar.cast .U64 out_elem)
+                          let out_tile_bytes ← i2 * i3
+                          if out_tile_bytes = 0#u64
+                          then ok (0#u32, 0#u32, 0#u32)
+                          else
+                            let (i4, i5, i6) ←
+                              codegen.gemm.plan.hopper_ep_try_atom
+                                out_tile_bytes warpgroups slack_smem 128#u32
+                                is_dense persistent
+                            if i4 > 0#u32
+                            then ok (i4, i5, i6)
+                            else
+                              let (i7, i8, i9) ←
+                                codegen.gemm.plan.hopper_ep_try_atom
+                                  out_tile_bytes warpgroups slack_smem 64#u32
+                                  is_dense persistent
+                              if i7 > 0#u32
+                              then ok (i7, i8, i9)
+                              else
+                                let (i10, i11, i12) ←
+                                  codegen.gemm.plan.hopper_ep_try_atom
+                                    out_tile_bytes warpgroups slack_smem 32#u32
+                                    is_dense persistent
+                                if i10 > 0#u32
+                                then ok (i10, i11, i12)
+                                else
+                                  if is_gmm
+                                  then ok (0#u32, 0#u32, 0#u32)
+                                  else
+                                    if is_tgmm
+                                    then ok (0#u32, 0#u32, 0#u32)
+                                    else
+                                      if out_elem > 2#u32
+                                      then ok (0#u32, 0#u32, 0#u32)
+                                      else
+                                        codegen.gemm.plan.hopper_ep_try_atom
+                                          out_tile_bytes warpgroups slack_smem
+                                          16#u32 is_dense persistent
+                        else ok (0#u32, 0#u32, 0#u32)
+                  else
+                    if is_tgmm
+                    then
+                      let (god, b2) ←
+                        match req.output_dtype with
+                        | codegen.gemm.plan.GemmOutputDType.F32 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.F32, false)
+                        | codegen.gemm.plan.GemmOutputDType.Bf16 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.Bf16, false)
+                        | codegen.gemm.plan.GemmOutputDType.F16 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.F16, false)
+                        | codegen.gemm.plan.GemmOutputDType.F8E4M3 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.F8E4M3, true)
+                        | codegen.gemm.plan.GemmOutputDType.MxFp8 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.MxFp8, false)
+                        | codegen.gemm.plan.GemmOutputDType.NvFp4 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.NvFp4, false)
+                      if b2
+                      then ok (0#u32, 0#u32, 0#u32)
+                      else
+                        let out_elem ←
+                          codegen.gemm.plan.GemmOutputDType.element_bytes god
+                        let out_n ←
+                          if is_tgmm
+                          then ok req.k
+                          else
+                            do
+                            let b3 ←
+                              codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                req.epilogue
+                            if b3
+                            then req.n / 2#u32
+                            else ok req.n
+                        let i ← lift (UScalar.cast .U64 out_n)
+                        let i1 ← lift (UScalar.cast .U64 out_elem)
+                        let out_row_bytes ← i * i1
+                        if out_row_bytes < 16#u64
+                        then ok (0#u32, 0#u32, 0#u32)
+                        else
+                          let b3 ←
+                            core.num.U64.is_multiple_of out_row_bytes 16#u64
+                          if b3
+                          then
+                            let out_tile_n ←
+                              if is_tgmm
+                              then ok tile_n
+                              else
+                                do
+                                let b4 ←
+                                  codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                    req.epilogue
+                                if b4
+                                then tile_n / 2#u32
+                                else ok tile_n
+                            let i2 ← lift (UScalar.cast .U64 out_tile_n)
+                            let i3 ← lift (UScalar.cast .U64 out_elem)
+                            let out_tile_bytes ← i2 * i3
+                            if out_tile_bytes = 0#u64
+                            then ok (0#u32, 0#u32, 0#u32)
+                            else
+                              let (i4, i5, i6) ←
+                                codegen.gemm.plan.hopper_ep_try_atom
+                                  out_tile_bytes warpgroups slack_smem 128#u32
+                                  is_dense persistent
+                              if i4 > 0#u32
+                              then ok (i4, i5, i6)
+                              else
+                                let (i7, i8, i9) ←
+                                  codegen.gemm.plan.hopper_ep_try_atom
+                                    out_tile_bytes warpgroups slack_smem 64#u32
+                                    is_dense persistent
+                                if i7 > 0#u32
+                                then ok (i7, i8, i9)
+                                else
+                                  let (i10, i11, i12) ←
+                                    codegen.gemm.plan.hopper_ep_try_atom
+                                      out_tile_bytes warpgroups slack_smem
+                                      32#u32 is_dense persistent
+                                  if i10 > 0#u32
+                                  then ok (i10, i11, i12)
+                                  else
+                                    if is_gmm
+                                    then ok (0#u32, 0#u32, 0#u32)
+                                    else
+                                      if is_tgmm
+                                      then ok (0#u32, 0#u32, 0#u32)
+                                      else
+                                        if out_elem > 2#u32
+                                        then ok (0#u32, 0#u32, 0#u32)
+                                        else
+                                          codegen.gemm.plan.hopper_ep_try_atom
+                                            out_tile_bytes warpgroups
+                                            slack_smem 16#u32 is_dense
+                                            persistent
+                          else ok (0#u32, 0#u32, 0#u32)
+                    else
+                      let out_elem ←
+                        codegen.gemm.plan.GemmOutputDType.element_bytes
+                          req.output_dtype
+                      let out_n ←
+                        if is_tgmm
+                        then ok req.k
+                        else
+                          do
+                          let b2 ←
+                            codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                              req.epilogue
+                          if b2
+                          then req.n / 2#u32
+                          else ok req.n
+                      let i ← lift (UScalar.cast .U64 out_n)
+                      let i1 ← lift (UScalar.cast .U64 out_elem)
+                      let out_row_bytes ← i * i1
+                      if out_row_bytes < 16#u64
+                      then ok (0#u32, 0#u32, 0#u32)
+                      else
+                        let b2 ←
+                          core.num.U64.is_multiple_of out_row_bytes 16#u64
+                        if b2
+                        then
+                          let out_tile_n ←
+                            if is_tgmm
+                            then ok tile_n
+                            else
+                              do
+                              let b3 ←
+                                codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                  req.epilogue
+                              if b3
+                              then tile_n / 2#u32
+                              else ok tile_n
+                          let i2 ← lift (UScalar.cast .U64 out_tile_n)
+                          let i3 ← lift (UScalar.cast .U64 out_elem)
+                          let out_tile_bytes ← i2 * i3
+                          if out_tile_bytes = 0#u64
+                          then ok (0#u32, 0#u32, 0#u32)
+                          else
+                            let (i4, i5, i6) ←
+                              codegen.gemm.plan.hopper_ep_try_atom
+                                out_tile_bytes warpgroups slack_smem 128#u32
+                                is_dense persistent
+                            if i4 > 0#u32
+                            then ok (i4, i5, i6)
+                            else
+                              let (i7, i8, i9) ←
+                                codegen.gemm.plan.hopper_ep_try_atom
+                                  out_tile_bytes warpgroups slack_smem 64#u32
+                                  is_dense persistent
+                              if i7 > 0#u32
+                              then ok (i7, i8, i9)
+                              else
+                                let (i10, i11, i12) ←
+                                  codegen.gemm.plan.hopper_ep_try_atom
+                                    out_tile_bytes warpgroups slack_smem 32#u32
+                                    is_dense persistent
+                                if i10 > 0#u32
+                                then ok (i10, i11, i12)
+                                else
+                                  if is_gmm
+                                  then ok (0#u32, 0#u32, 0#u32)
+                                  else
+                                    if is_tgmm
+                                    then ok (0#u32, 0#u32, 0#u32)
+                                    else
+                                      if out_elem > 2#u32
+                                      then ok (0#u32, 0#u32, 0#u32)
+                                      else
+                                        codegen.gemm.plan.hopper_ep_try_atom
+                                          out_tile_bytes warpgroups slack_smem
+                                          16#u32 is_dense persistent
+                        else ok (0#u32, 0#u32, 0#u32)
+                else ok (0#u32, 0#u32, 0#u32)
+              else
+                if is_gmm
+                then
+                  let (god, b2) ←
+                    match req.output_dtype with
+                    | codegen.gemm.plan.GemmOutputDType.F32 =>
+                      ok (codegen.gemm.plan.GemmOutputDType.F32, false)
+                    | codegen.gemm.plan.GemmOutputDType.Bf16 =>
+                      ok (codegen.gemm.plan.GemmOutputDType.Bf16, false)
+                    | codegen.gemm.plan.GemmOutputDType.F16 =>
+                      ok (codegen.gemm.plan.GemmOutputDType.F16, false)
+                    | codegen.gemm.plan.GemmOutputDType.F8E4M3 =>
+                      ok (codegen.gemm.plan.GemmOutputDType.F8E4M3, true)
+                    | codegen.gemm.plan.GemmOutputDType.MxFp8 =>
+                      ok (codegen.gemm.plan.GemmOutputDType.MxFp8, false)
+                    | codegen.gemm.plan.GemmOutputDType.NvFp4 =>
+                      ok (codegen.gemm.plan.GemmOutputDType.NvFp4, false)
+                  if b2
+                  then ok (0#u32, 0#u32, 0#u32)
+                  else
+                    let out_elem ←
+                      codegen.gemm.plan.GemmOutputDType.element_bytes god
+                    let out_n ←
+                      if is_tgmm
+                      then ok req.k
+                      else
+                        do
+                        let b3 ←
+                          codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                            req.epilogue
+                        if b3
+                        then req.n / 2#u32
+                        else ok req.n
+                    let i ← lift (UScalar.cast .U64 out_n)
+                    let i1 ← lift (UScalar.cast .U64 out_elem)
+                    let out_row_bytes ← i * i1
+                    if out_row_bytes < 16#u64
+                    then ok (0#u32, 0#u32, 0#u32)
+                    else
+                      let b3 ←
+                        core.num.U64.is_multiple_of out_row_bytes 16#u64
+                      if b3
+                      then
+                        let out_tile_n ←
+                          if is_tgmm
+                          then ok tile_n
+                          else
+                            do
+                            let b4 ←
+                              codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                req.epilogue
+                            if b4
+                            then tile_n / 2#u32
+                            else ok tile_n
+                        let i2 ← lift (UScalar.cast .U64 out_tile_n)
+                        let i3 ← lift (UScalar.cast .U64 out_elem)
+                        let out_tile_bytes ← i2 * i3
+                        if out_tile_bytes = 0#u64
+                        then ok (0#u32, 0#u32, 0#u32)
+                        else
+                          let (i4, i5, i6) ←
+                            codegen.gemm.plan.hopper_ep_try_atom out_tile_bytes
+                              warpgroups slack_smem 128#u32 is_dense persistent
+                          if i4 > 0#u32
+                          then ok (i4, i5, i6)
+                          else
+                            let (i7, i8, i9) ←
+                              codegen.gemm.plan.hopper_ep_try_atom
+                                out_tile_bytes warpgroups slack_smem 64#u32
+                                is_dense persistent
+                            if i7 > 0#u32
+                            then ok (i7, i8, i9)
+                            else
+                              let (i10, i11, i12) ←
+                                codegen.gemm.plan.hopper_ep_try_atom
+                                  out_tile_bytes warpgroups slack_smem 32#u32
+                                  is_dense persistent
+                              if i10 > 0#u32
+                              then ok (i10, i11, i12)
+                              else
+                                if is_gmm
+                                then ok (0#u32, 0#u32, 0#u32)
+                                else
+                                  if is_tgmm
+                                  then ok (0#u32, 0#u32, 0#u32)
+                                  else
+                                    if out_elem > 2#u32
+                                    then ok (0#u32, 0#u32, 0#u32)
+                                    else
+                                      codegen.gemm.plan.hopper_ep_try_atom
+                                        out_tile_bytes warpgroups slack_smem
+                                        16#u32 is_dense persistent
+                      else ok (0#u32, 0#u32, 0#u32)
+                else
+                  if is_tgmm
+                  then
+                    let (god, b2) ←
+                      match req.output_dtype with
+                      | codegen.gemm.plan.GemmOutputDType.F32 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.F32, false)
+                      | codegen.gemm.plan.GemmOutputDType.Bf16 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.Bf16, false)
+                      | codegen.gemm.plan.GemmOutputDType.F16 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.F16, false)
+                      | codegen.gemm.plan.GemmOutputDType.F8E4M3 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.F8E4M3, true)
+                      | codegen.gemm.plan.GemmOutputDType.MxFp8 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.MxFp8, false)
+                      | codegen.gemm.plan.GemmOutputDType.NvFp4 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.NvFp4, false)
+                    if b2
+                    then ok (0#u32, 0#u32, 0#u32)
+                    else
+                      let out_elem ←
+                        codegen.gemm.plan.GemmOutputDType.element_bytes god
+                      let out_n ←
+                        if is_tgmm
+                        then ok req.k
+                        else
+                          do
+                          let b3 ←
+                            codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                              req.epilogue
+                          if b3
+                          then req.n / 2#u32
+                          else ok req.n
+                      let i ← lift (UScalar.cast .U64 out_n)
+                      let i1 ← lift (UScalar.cast .U64 out_elem)
+                      let out_row_bytes ← i * i1
+                      if out_row_bytes < 16#u64
+                      then ok (0#u32, 0#u32, 0#u32)
+                      else
+                        let b3 ←
+                          core.num.U64.is_multiple_of out_row_bytes 16#u64
+                        if b3
+                        then
+                          let out_tile_n ←
+                            if is_tgmm
+                            then ok tile_n
+                            else
+                              do
+                              let b4 ←
+                                codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                  req.epilogue
+                              if b4
+                              then tile_n / 2#u32
+                              else ok tile_n
+                          let i2 ← lift (UScalar.cast .U64 out_tile_n)
+                          let i3 ← lift (UScalar.cast .U64 out_elem)
+                          let out_tile_bytes ← i2 * i3
+                          if out_tile_bytes = 0#u64
+                          then ok (0#u32, 0#u32, 0#u32)
+                          else
+                            let (i4, i5, i6) ←
+                              codegen.gemm.plan.hopper_ep_try_atom
+                                out_tile_bytes warpgroups slack_smem 128#u32
+                                is_dense persistent
+                            if i4 > 0#u32
+                            then ok (i4, i5, i6)
+                            else
+                              let (i7, i8, i9) ←
+                                codegen.gemm.plan.hopper_ep_try_atom
+                                  out_tile_bytes warpgroups slack_smem 64#u32
+                                  is_dense persistent
+                              if i7 > 0#u32
+                              then ok (i7, i8, i9)
+                              else
+                                let (i10, i11, i12) ←
+                                  codegen.gemm.plan.hopper_ep_try_atom
+                                    out_tile_bytes warpgroups slack_smem 32#u32
+                                    is_dense persistent
+                                if i10 > 0#u32
+                                then ok (i10, i11, i12)
+                                else
+                                  if is_gmm
+                                  then ok (0#u32, 0#u32, 0#u32)
+                                  else
+                                    if is_tgmm
+                                    then ok (0#u32, 0#u32, 0#u32)
+                                    else
+                                      if out_elem > 2#u32
+                                      then ok (0#u32, 0#u32, 0#u32)
+                                      else
+                                        codegen.gemm.plan.hopper_ep_try_atom
+                                          out_tile_bytes warpgroups slack_smem
+                                          16#u32 is_dense persistent
+                        else ok (0#u32, 0#u32, 0#u32)
+                  else
+                    let out_elem ←
+                      codegen.gemm.plan.GemmOutputDType.element_bytes
+                        req.output_dtype
+                    let out_n ←
+                      if is_tgmm
+                      then ok req.k
+                      else
+                        do
+                        let b2 ←
+                          codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                            req.epilogue
+                        if b2
+                        then req.n / 2#u32
+                        else ok req.n
+                    let i ← lift (UScalar.cast .U64 out_n)
+                    let i1 ← lift (UScalar.cast .U64 out_elem)
+                    let out_row_bytes ← i * i1
+                    if out_row_bytes < 16#u64
+                    then ok (0#u32, 0#u32, 0#u32)
+                    else
+                      let b2 ←
+                        core.num.U64.is_multiple_of out_row_bytes 16#u64
+                      if b2
+                      then
+                        let out_tile_n ←
+                          if is_tgmm
+                          then ok tile_n
+                          else
+                            do
+                            let b3 ←
+                              codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                req.epilogue
+                            if b3
+                            then tile_n / 2#u32
+                            else ok tile_n
+                        let i2 ← lift (UScalar.cast .U64 out_tile_n)
+                        let i3 ← lift (UScalar.cast .U64 out_elem)
+                        let out_tile_bytes ← i2 * i3
+                        if out_tile_bytes = 0#u64
+                        then ok (0#u32, 0#u32, 0#u32)
+                        else
+                          let (i4, i5, i6) ←
+                            codegen.gemm.plan.hopper_ep_try_atom out_tile_bytes
+                              warpgroups slack_smem 128#u32 is_dense persistent
+                          if i4 > 0#u32
+                          then ok (i4, i5, i6)
+                          else
+                            let (i7, i8, i9) ←
+                              codegen.gemm.plan.hopper_ep_try_atom
+                                out_tile_bytes warpgroups slack_smem 64#u32
+                                is_dense persistent
+                            if i7 > 0#u32
+                            then ok (i7, i8, i9)
+                            else
+                              let (i10, i11, i12) ←
+                                codegen.gemm.plan.hopper_ep_try_atom
+                                  out_tile_bytes warpgroups slack_smem 32#u32
+                                  is_dense persistent
+                              if i10 > 0#u32
+                              then ok (i10, i11, i12)
+                              else
+                                if is_gmm
+                                then ok (0#u32, 0#u32, 0#u32)
+                                else
+                                  if is_tgmm
+                                  then ok (0#u32, 0#u32, 0#u32)
+                                  else
+                                    if out_elem > 2#u32
+                                    then ok (0#u32, 0#u32, 0#u32)
+                                    else
+                                      codegen.gemm.plan.hopper_ep_try_atom
+                                        out_tile_bytes warpgroups slack_smem
+                                        16#u32 is_dense persistent
+                      else ok (0#u32, 0#u32, 0#u32)
+            else
+              if is_tgmm
+              then
+                if is_dense
+                then
+                  if uses_tma
+                  then
+                    if is_gmm
+                    then
+                      let (god, b2) ←
+                        match req.output_dtype with
+                        | codegen.gemm.plan.GemmOutputDType.F32 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.F32, false)
+                        | codegen.gemm.plan.GemmOutputDType.Bf16 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.Bf16, false)
+                        | codegen.gemm.plan.GemmOutputDType.F16 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.F16, false)
+                        | codegen.gemm.plan.GemmOutputDType.F8E4M3 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.F8E4M3, true)
+                        | codegen.gemm.plan.GemmOutputDType.MxFp8 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.MxFp8, false)
+                        | codegen.gemm.plan.GemmOutputDType.NvFp4 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.NvFp4, false)
+                      if b2
+                      then ok (0#u32, 0#u32, 0#u32)
+                      else
+                        let out_elem ←
+                          codegen.gemm.plan.GemmOutputDType.element_bytes god
+                        let out_n ←
+                          if is_tgmm
+                          then ok req.k
+                          else
+                            do
+                            let b3 ←
+                              codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                req.epilogue
+                            if b3
+                            then req.n / 2#u32
+                            else ok req.n
+                        let i ← lift (UScalar.cast .U64 out_n)
+                        let i1 ← lift (UScalar.cast .U64 out_elem)
+                        let out_row_bytes ← i * i1
+                        if out_row_bytes < 16#u64
+                        then ok (0#u32, 0#u32, 0#u32)
+                        else
+                          let b3 ←
+                            core.num.U64.is_multiple_of out_row_bytes 16#u64
+                          if b3
+                          then
+                            let out_tile_n ←
+                              if is_tgmm
+                              then ok tile_n
+                              else
+                                do
+                                let b4 ←
+                                  codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                    req.epilogue
+                                if b4
+                                then tile_n / 2#u32
+                                else ok tile_n
+                            let i2 ← lift (UScalar.cast .U64 out_tile_n)
+                            let i3 ← lift (UScalar.cast .U64 out_elem)
+                            let out_tile_bytes ← i2 * i3
+                            if out_tile_bytes = 0#u64
+                            then ok (0#u32, 0#u32, 0#u32)
+                            else
+                              let (i4, i5, i6) ←
+                                codegen.gemm.plan.hopper_ep_try_atom
+                                  out_tile_bytes warpgroups slack_smem 128#u32
+                                  is_dense persistent
+                              if i4 > 0#u32
+                              then ok (i4, i5, i6)
+                              else
+                                let (i7, i8, i9) ←
+                                  codegen.gemm.plan.hopper_ep_try_atom
+                                    out_tile_bytes warpgroups slack_smem 64#u32
+                                    is_dense persistent
+                                if i7 > 0#u32
+                                then ok (i7, i8, i9)
+                                else
+                                  let (i10, i11, i12) ←
+                                    codegen.gemm.plan.hopper_ep_try_atom
+                                      out_tile_bytes warpgroups slack_smem
+                                      32#u32 is_dense persistent
+                                  if i10 > 0#u32
+                                  then ok (i10, i11, i12)
+                                  else
+                                    if is_gmm
+                                    then ok (0#u32, 0#u32, 0#u32)
+                                    else
+                                      if is_tgmm
+                                      then ok (0#u32, 0#u32, 0#u32)
+                                      else
+                                        if out_elem > 2#u32
+                                        then ok (0#u32, 0#u32, 0#u32)
+                                        else
+                                          codegen.gemm.plan.hopper_ep_try_atom
+                                            out_tile_bytes warpgroups
+                                            slack_smem 16#u32 is_dense
+                                            persistent
+                          else ok (0#u32, 0#u32, 0#u32)
+                    else
+                      if is_tgmm
+                      then
+                        let (god, b2) ←
+                          match req.output_dtype with
+                          | codegen.gemm.plan.GemmOutputDType.F32 =>
+                            ok (codegen.gemm.plan.GemmOutputDType.F32, false)
+                          | codegen.gemm.plan.GemmOutputDType.Bf16 =>
+                            ok (codegen.gemm.plan.GemmOutputDType.Bf16, false)
+                          | codegen.gemm.plan.GemmOutputDType.F16 =>
+                            ok (codegen.gemm.plan.GemmOutputDType.F16, false)
+                          | codegen.gemm.plan.GemmOutputDType.F8E4M3 =>
+                            ok (codegen.gemm.plan.GemmOutputDType.F8E4M3, true)
+                          | codegen.gemm.plan.GemmOutputDType.MxFp8 =>
+                            ok (codegen.gemm.plan.GemmOutputDType.MxFp8, false)
+                          | codegen.gemm.plan.GemmOutputDType.NvFp4 =>
+                            ok (codegen.gemm.plan.GemmOutputDType.NvFp4, false)
+                        if b2
+                        then ok (0#u32, 0#u32, 0#u32)
+                        else
+                          let out_elem ←
+                            codegen.gemm.plan.GemmOutputDType.element_bytes god
+                          let out_n ←
+                            if is_tgmm
+                            then ok req.k
+                            else
+                              do
+                              let b3 ←
+                                codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                  req.epilogue
+                              if b3
+                              then req.n / 2#u32
+                              else ok req.n
+                          let i ← lift (UScalar.cast .U64 out_n)
+                          let i1 ← lift (UScalar.cast .U64 out_elem)
+                          let out_row_bytes ← i * i1
+                          if out_row_bytes < 16#u64
+                          then ok (0#u32, 0#u32, 0#u32)
+                          else
+                            let b3 ←
+                              core.num.U64.is_multiple_of out_row_bytes 16#u64
+                            if b3
+                            then
+                              let out_tile_n ←
+                                if is_tgmm
+                                then ok tile_n
+                                else
+                                  do
+                                  let b4 ←
+                                    codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                      req.epilogue
+                                  if b4
+                                  then tile_n / 2#u32
+                                  else ok tile_n
+                              let i2 ← lift (UScalar.cast .U64 out_tile_n)
+                              let i3 ← lift (UScalar.cast .U64 out_elem)
+                              let out_tile_bytes ← i2 * i3
+                              if out_tile_bytes = 0#u64
+                              then ok (0#u32, 0#u32, 0#u32)
+                              else
+                                let (i4, i5, i6) ←
+                                  codegen.gemm.plan.hopper_ep_try_atom
+                                    out_tile_bytes warpgroups slack_smem
+                                    128#u32 is_dense persistent
+                                if i4 > 0#u32
+                                then ok (i4, i5, i6)
+                                else
+                                  let (i7, i8, i9) ←
+                                    codegen.gemm.plan.hopper_ep_try_atom
+                                      out_tile_bytes warpgroups slack_smem
+                                      64#u32 is_dense persistent
+                                  if i7 > 0#u32
+                                  then ok (i7, i8, i9)
+                                  else
+                                    let (i10, i11, i12) ←
+                                      codegen.gemm.plan.hopper_ep_try_atom
+                                        out_tile_bytes warpgroups slack_smem
+                                        32#u32 is_dense persistent
+                                    if i10 > 0#u32
+                                    then ok (i10, i11, i12)
+                                    else
+                                      if is_gmm
+                                      then ok (0#u32, 0#u32, 0#u32)
+                                      else
+                                        if is_tgmm
+                                        then ok (0#u32, 0#u32, 0#u32)
+                                        else
+                                          if out_elem > 2#u32
+                                          then ok (0#u32, 0#u32, 0#u32)
+                                          else
+                                            codegen.gemm.plan.hopper_ep_try_atom
+                                              out_tile_bytes warpgroups
+                                              slack_smem 16#u32 is_dense
+                                              persistent
+                            else ok (0#u32, 0#u32, 0#u32)
+                      else
+                        let out_elem ←
+                          codegen.gemm.plan.GemmOutputDType.element_bytes
+                            req.output_dtype
+                        let out_n ←
+                          if is_tgmm
+                          then ok req.k
+                          else
+                            do
+                            let b2 ←
+                              codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                req.epilogue
+                            if b2
+                            then req.n / 2#u32
+                            else ok req.n
+                        let i ← lift (UScalar.cast .U64 out_n)
+                        let i1 ← lift (UScalar.cast .U64 out_elem)
+                        let out_row_bytes ← i * i1
+                        if out_row_bytes < 16#u64
+                        then ok (0#u32, 0#u32, 0#u32)
+                        else
+                          let b2 ←
+                            core.num.U64.is_multiple_of out_row_bytes 16#u64
+                          if b2
+                          then
+                            let out_tile_n ←
+                              if is_tgmm
+                              then ok tile_n
+                              else
+                                do
+                                let b3 ←
+                                  codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                    req.epilogue
+                                if b3
+                                then tile_n / 2#u32
+                                else ok tile_n
+                            let i2 ← lift (UScalar.cast .U64 out_tile_n)
+                            let i3 ← lift (UScalar.cast .U64 out_elem)
+                            let out_tile_bytes ← i2 * i3
+                            if out_tile_bytes = 0#u64
+                            then ok (0#u32, 0#u32, 0#u32)
+                            else
+                              let (i4, i5, i6) ←
+                                codegen.gemm.plan.hopper_ep_try_atom
+                                  out_tile_bytes warpgroups slack_smem 128#u32
+                                  is_dense persistent
+                              if i4 > 0#u32
+                              then ok (i4, i5, i6)
+                              else
+                                let (i7, i8, i9) ←
+                                  codegen.gemm.plan.hopper_ep_try_atom
+                                    out_tile_bytes warpgroups slack_smem 64#u32
+                                    is_dense persistent
+                                if i7 > 0#u32
+                                then ok (i7, i8, i9)
+                                else
+                                  let (i10, i11, i12) ←
+                                    codegen.gemm.plan.hopper_ep_try_atom
+                                      out_tile_bytes warpgroups slack_smem
+                                      32#u32 is_dense persistent
+                                  if i10 > 0#u32
+                                  then ok (i10, i11, i12)
+                                  else
+                                    if is_gmm
+                                    then ok (0#u32, 0#u32, 0#u32)
+                                    else
+                                      if is_tgmm
+                                      then ok (0#u32, 0#u32, 0#u32)
+                                      else
+                                        if out_elem > 2#u32
+                                        then ok (0#u32, 0#u32, 0#u32)
+                                        else
+                                          codegen.gemm.plan.hopper_ep_try_atom
+                                            out_tile_bytes warpgroups
+                                            slack_smem 16#u32 is_dense
+                                            persistent
+                          else ok (0#u32, 0#u32, 0#u32)
+                  else ok (0#u32, 0#u32, 0#u32)
+                else
+                  if is_gmm
+                  then
+                    let (god, b2) ←
+                      match req.output_dtype with
+                      | codegen.gemm.plan.GemmOutputDType.F32 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.F32, false)
+                      | codegen.gemm.plan.GemmOutputDType.Bf16 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.Bf16, false)
+                      | codegen.gemm.plan.GemmOutputDType.F16 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.F16, false)
+                      | codegen.gemm.plan.GemmOutputDType.F8E4M3 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.F8E4M3, true)
+                      | codegen.gemm.plan.GemmOutputDType.MxFp8 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.MxFp8, false)
+                      | codegen.gemm.plan.GemmOutputDType.NvFp4 =>
+                        ok (codegen.gemm.plan.GemmOutputDType.NvFp4, false)
+                    if b2
+                    then ok (0#u32, 0#u32, 0#u32)
+                    else
+                      let out_elem ←
+                        codegen.gemm.plan.GemmOutputDType.element_bytes god
+                      let out_n ←
+                        if is_tgmm
+                        then ok req.k
+                        else
+                          do
+                          let b3 ←
+                            codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                              req.epilogue
+                          if b3
+                          then req.n / 2#u32
+                          else ok req.n
+                      let i ← lift (UScalar.cast .U64 out_n)
+                      let i1 ← lift (UScalar.cast .U64 out_elem)
+                      let out_row_bytes ← i * i1
+                      if out_row_bytes < 16#u64
+                      then ok (0#u32, 0#u32, 0#u32)
+                      else
+                        let b3 ←
+                          core.num.U64.is_multiple_of out_row_bytes 16#u64
+                        if b3
+                        then
+                          let out_tile_n ←
+                            if is_tgmm
+                            then ok tile_n
+                            else
+                              do
+                              let b4 ←
+                                codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                  req.epilogue
+                              if b4
+                              then tile_n / 2#u32
+                              else ok tile_n
+                          let i2 ← lift (UScalar.cast .U64 out_tile_n)
+                          let i3 ← lift (UScalar.cast .U64 out_elem)
+                          let out_tile_bytes ← i2 * i3
+                          if out_tile_bytes = 0#u64
+                          then ok (0#u32, 0#u32, 0#u32)
+                          else
+                            let (i4, i5, i6) ←
+                              codegen.gemm.plan.hopper_ep_try_atom
+                                out_tile_bytes warpgroups slack_smem 128#u32
+                                is_dense persistent
+                            if i4 > 0#u32
+                            then ok (i4, i5, i6)
+                            else
+                              let (i7, i8, i9) ←
+                                codegen.gemm.plan.hopper_ep_try_atom
+                                  out_tile_bytes warpgroups slack_smem 64#u32
+                                  is_dense persistent
+                              if i7 > 0#u32
+                              then ok (i7, i8, i9)
+                              else
+                                let (i10, i11, i12) ←
+                                  codegen.gemm.plan.hopper_ep_try_atom
+                                    out_tile_bytes warpgroups slack_smem 32#u32
+                                    is_dense persistent
+                                if i10 > 0#u32
+                                then ok (i10, i11, i12)
+                                else
+                                  if is_gmm
+                                  then ok (0#u32, 0#u32, 0#u32)
+                                  else
+                                    if is_tgmm
+                                    then ok (0#u32, 0#u32, 0#u32)
+                                    else
+                                      if out_elem > 2#u32
+                                      then ok (0#u32, 0#u32, 0#u32)
+                                      else
+                                        codegen.gemm.plan.hopper_ep_try_atom
+                                          out_tile_bytes warpgroups slack_smem
+                                          16#u32 is_dense persistent
+                        else ok (0#u32, 0#u32, 0#u32)
+                  else
+                    if is_tgmm
+                    then
+                      let (god, b2) ←
+                        match req.output_dtype with
+                        | codegen.gemm.plan.GemmOutputDType.F32 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.F32, false)
+                        | codegen.gemm.plan.GemmOutputDType.Bf16 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.Bf16, false)
+                        | codegen.gemm.plan.GemmOutputDType.F16 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.F16, false)
+                        | codegen.gemm.plan.GemmOutputDType.F8E4M3 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.F8E4M3, true)
+                        | codegen.gemm.plan.GemmOutputDType.MxFp8 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.MxFp8, false)
+                        | codegen.gemm.plan.GemmOutputDType.NvFp4 =>
+                          ok (codegen.gemm.plan.GemmOutputDType.NvFp4, false)
+                      if b2
+                      then ok (0#u32, 0#u32, 0#u32)
+                      else
+                        let out_elem ←
+                          codegen.gemm.plan.GemmOutputDType.element_bytes god
+                        let out_n ←
+                          if is_tgmm
+                          then ok req.k
+                          else
+                            do
+                            let b3 ←
+                              codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                req.epilogue
+                            if b3
+                            then req.n / 2#u32
+                            else ok req.n
+                        let i ← lift (UScalar.cast .U64 out_n)
+                        let i1 ← lift (UScalar.cast .U64 out_elem)
+                        let out_row_bytes ← i * i1
+                        if out_row_bytes < 16#u64
+                        then ok (0#u32, 0#u32, 0#u32)
+                        else
+                          let b3 ←
+                            core.num.U64.is_multiple_of out_row_bytes 16#u64
+                          if b3
+                          then
+                            let out_tile_n ←
+                              if is_tgmm
+                              then ok tile_n
+                              else
+                                do
+                                let b4 ←
+                                  codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                    req.epilogue
+                                if b4
+                                then tile_n / 2#u32
+                                else ok tile_n
+                            let i2 ← lift (UScalar.cast .U64 out_tile_n)
+                            let i3 ← lift (UScalar.cast .U64 out_elem)
+                            let out_tile_bytes ← i2 * i3
+                            if out_tile_bytes = 0#u64
+                            then ok (0#u32, 0#u32, 0#u32)
+                            else
+                              let (i4, i5, i6) ←
+                                codegen.gemm.plan.hopper_ep_try_atom
+                                  out_tile_bytes warpgroups slack_smem 128#u32
+                                  is_dense persistent
+                              if i4 > 0#u32
+                              then ok (i4, i5, i6)
+                              else
+                                let (i7, i8, i9) ←
+                                  codegen.gemm.plan.hopper_ep_try_atom
+                                    out_tile_bytes warpgroups slack_smem 64#u32
+                                    is_dense persistent
+                                if i7 > 0#u32
+                                then ok (i7, i8, i9)
+                                else
+                                  let (i10, i11, i12) ←
+                                    codegen.gemm.plan.hopper_ep_try_atom
+                                      out_tile_bytes warpgroups slack_smem
+                                      32#u32 is_dense persistent
+                                  if i10 > 0#u32
+                                  then ok (i10, i11, i12)
+                                  else
+                                    if is_gmm
+                                    then ok (0#u32, 0#u32, 0#u32)
+                                    else
+                                      if is_tgmm
+                                      then ok (0#u32, 0#u32, 0#u32)
+                                      else
+                                        if out_elem > 2#u32
+                                        then ok (0#u32, 0#u32, 0#u32)
+                                        else
+                                          codegen.gemm.plan.hopper_ep_try_atom
+                                            out_tile_bytes warpgroups
+                                            slack_smem 16#u32 is_dense
+                                            persistent
+                          else ok (0#u32, 0#u32, 0#u32)
+                    else
+                      let out_elem ←
+                        codegen.gemm.plan.GemmOutputDType.element_bytes
+                          req.output_dtype
+                      let out_n ←
+                        if is_tgmm
+                        then ok req.k
+                        else
+                          do
+                          let b2 ←
+                            codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                              req.epilogue
+                          if b2
+                          then req.n / 2#u32
+                          else ok req.n
+                      let i ← lift (UScalar.cast .U64 out_n)
+                      let i1 ← lift (UScalar.cast .U64 out_elem)
+                      let out_row_bytes ← i * i1
+                      if out_row_bytes < 16#u64
+                      then ok (0#u32, 0#u32, 0#u32)
+                      else
+                        let b2 ←
+                          core.num.U64.is_multiple_of out_row_bytes 16#u64
+                        if b2
+                        then
+                          let out_tile_n ←
+                            if is_tgmm
+                            then ok tile_n
+                            else
+                              do
+                              let b3 ←
+                                codegen.gemm.plan.GemmEpilogue.is_gated_packed
+                                  req.epilogue
+                              if b3
+                              then tile_n / 2#u32
+                              else ok tile_n
+                          let i2 ← lift (UScalar.cast .U64 out_tile_n)
+                          let i3 ← lift (UScalar.cast .U64 out_elem)
+                          let out_tile_bytes ← i2 * i3
+                          if out_tile_bytes = 0#u64
+                          then ok (0#u32, 0#u32, 0#u32)
+                          else
+                            let (i4, i5, i6) ←
+                              codegen.gemm.plan.hopper_ep_try_atom
+                                out_tile_bytes warpgroups slack_smem 128#u32
+                                is_dense persistent
+                            if i4 > 0#u32
+                            then ok (i4, i5, i6)
+                            else
+                              let (i7, i8, i9) ←
+                                codegen.gemm.plan.hopper_ep_try_atom
+                                  out_tile_bytes warpgroups slack_smem 64#u32
+                                  is_dense persistent
+                              if i7 > 0#u32
+                              then ok (i7, i8, i9)
+                              else
+                                let (i10, i11, i12) ←
+                                  codegen.gemm.plan.hopper_ep_try_atom
+                                    out_tile_bytes warpgroups slack_smem 32#u32
+                                    is_dense persistent
+                                if i10 > 0#u32
+                                then ok (i10, i11, i12)
+                                else
+                                  if is_gmm
+                                  then ok (0#u32, 0#u32, 0#u32)
+                                  else
+                                    if is_tgmm
+                                    then ok (0#u32, 0#u32, 0#u32)
+                                    else
+                                      if out_elem > 2#u32
+                                      then ok (0#u32, 0#u32, 0#u32)
+                                      else
+                                        codegen.gemm.plan.hopper_ep_try_atom
+                                          out_tile_bytes warpgroups slack_smem
+                                          16#u32 is_dense persistent
+                        else ok (0#u32, 0#u32, 0#u32)
+              else ok (0#u32, 0#u32, 0#u32)
   else ok (0#u32, 0#u32, 0#u32)
 
 /-- [rime_ptx::codegen::gemm::plan::ring_stage_bytes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2659:0-2682:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2726:0-2749:1 -/
 def codegen.gemm.plan.ring_stage_bytes
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily) (tile_m : Std.U32)
@@ -18490,7 +19894,7 @@ def codegen.gemm.plan.ring_stage_bytes
         cta_group b2 extra
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_ring]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2595:0-2653:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2652:0-2720:1 -/
 def codegen.gemm.plan.gemm_ring
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -18528,7 +19932,7 @@ def codegen.gemm.plan.gemm_ring
             | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
               ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, true)
             | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
-              ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, false)
+              ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, true)
             | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
               ok (codegen.gemm.plan.GemmKernelKind.SplitKGemv, false)
             | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
@@ -18559,14 +19963,35 @@ def codegen.gemm.plan.gemm_ring
                   if facts1.max_smem_bytes > min_ring
                   then facts1.max_smem_bytes - min_ring
                   else ok 0#u32
-                let b2 ← if loaded.a_tma
-                           then ok true
-                           else ok loaded.b_tma
-                let (atom, _, ep_bytes) ←
-                  codegen.gemm.plan.hopper_epilogue_tma_box
-                    { req with kind := gkk } exec_family warpgroups tile_n
-                    avail b2 persistent
-                if atom > 0#u32
+                let b2 ←
+                  match exec_family with
+                  | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                    ok false
+                  | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok true
+                  | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                    ok false
+                  | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+                    ok false
+                let ep_bytes ←
+                  if b2
+                  then
+                    do
+                    let b3 ←
+                      if loaded.a_tma
+                      then ok true
+                      else ok loaded.b_tma
+                    let (atom, _, bytes) ←
+                      codegen.gemm.plan.hopper_epilogue_tma_box
+                        { req with kind := gkk } exec_family warpgroups tile_n
+                        avail b3 persistent
+                    if atom > 0#u32
+                    then ok bytes
+                    else ok 0#u32
+                  else
+                    codegen.gemm.plan.blackwell_epilogue_smem_bytes
+                      { req with kind := gkk } exec_family tile_m tile_n
+                      cta_group avail
+                if ep_bytes > 0#u32
                 then
                   let i ← ep_bytes + 1024#u32
                   if facts1.max_smem_bytes > i
@@ -18574,8 +19999,178 @@ def codegen.gemm.plan.gemm_ring
                   else ok facts1.max_smem_bytes
                 else ok facts1.max_smem_bytes
               else ok facts.max_smem_bytes
+          else
+            let b2 ←
+              match exec_family with
+              | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+              | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+              | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                ok true
+              | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+                ok false
+            if b2
+            then
+              let b3 ←
+                match gkk with
+                | codegen.gemm.plan.GemmKernelKind.Dense => ok true
+                | codegen.gemm.plan.GemmKernelKind.GroupedGmm => ok true
+                | codegen.gemm.plan.GemmKernelKind.GroupedTgmm => ok false
+                | codegen.gemm.plan.GemmKernelKind.SplitKGemv => ok false
+                | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge => ok false
+                | codegen.gemm.plan.GemmKernelKind.LinearCe => ok false
+                | codegen.gemm.plan.GemmKernelKind.LinearCeMerge => ok false
+              if b3
+              then
+                let o ← codegen.ir.checked_align_up val 1024#u32
+                match o with
+                | none => ok facts.max_smem_bytes
+                | some stride =>
+                  if stride > 0#u32
+                  then
+                    let o1 ← lift (U32.checked_mul stride 4#u32)
+                    let (facts1, min_ring) ←
+                      match o1 with
+                      | none => ok (facts, facts.max_smem_bytes)
+                      | some v =>
+                        do
+                        let o2 ← lift (U32.checked_add v 1024#u32)
+                        match o2 with
+                        | none => ok (facts, facts.max_smem_bytes)
+                        | some t => ok (facts, t)
+                    let avail ←
+                      if facts1.max_smem_bytes > min_ring
+                      then facts1.max_smem_bytes - min_ring
+                      else ok 0#u32
+                    let b4 ←
+                      match exec_family with
+                      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                        ok false
+                      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                        ok true
+                      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem
+                        =>
+                        ok false
+                      |
+                        codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
+                        =>
+                        ok false
+                    let ep_bytes ←
+                      if b4
+                      then
+                        do
+                        let b5 ←
+                          if loaded.a_tma
+                          then ok true
+                          else ok loaded.b_tma
+                        let (atom, _, bytes) ←
+                          codegen.gemm.plan.hopper_epilogue_tma_box
+                            { req with kind := gkk } exec_family warpgroups
+                            tile_n avail b5 persistent
+                        if atom > 0#u32
+                        then ok bytes
+                        else ok 0#u32
+                      else
+                        codegen.gemm.plan.blackwell_epilogue_smem_bytes
+                          { req with kind := gkk } exec_family tile_m tile_n
+                          cta_group avail
+                    if ep_bytes > 0#u32
+                    then
+                      let i ← ep_bytes + 1024#u32
+                      if facts1.max_smem_bytes > i
+                      then facts1.max_smem_bytes - ep_bytes
+                      else ok facts1.max_smem_bytes
+                    else ok facts1.max_smem_bytes
+                  else ok facts.max_smem_bytes
+              else ok facts.max_smem_bytes
+            else ok facts.max_smem_bytes
+        else
+          let b1 ←
+            match exec_family with
+            | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok false
+            | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok false
+            | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok true
+            | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
+              ok false
+          if b1
+          then
+            let (gkk, b2) ←
+              match req.kind with
+              | codegen.gemm.plan.GemmKernelKind.Dense =>
+                ok (codegen.gemm.plan.GemmKernelKind.Dense, true)
+              | codegen.gemm.plan.GemmKernelKind.GroupedGmm =>
+                ok (codegen.gemm.plan.GemmKernelKind.GroupedGmm, true)
+              | codegen.gemm.plan.GemmKernelKind.GroupedTgmm =>
+                ok (codegen.gemm.plan.GemmKernelKind.GroupedTgmm, false)
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemv =>
+                ok (codegen.gemm.plan.GemmKernelKind.SplitKGemv, false)
+              | codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge =>
+                ok (codegen.gemm.plan.GemmKernelKind.SplitKGemvMerge, false)
+              | codegen.gemm.plan.GemmKernelKind.LinearCe =>
+                ok (codegen.gemm.plan.GemmKernelKind.LinearCe, false)
+              | codegen.gemm.plan.GemmKernelKind.LinearCeMerge =>
+                ok (codegen.gemm.plan.GemmKernelKind.LinearCeMerge, false)
+            if b2
+            then
+              let o ← codegen.ir.checked_align_up val 1024#u32
+              match o with
+              | none => ok facts.max_smem_bytes
+              | some stride =>
+                if stride > 0#u32
+                then
+                  let o1 ← lift (U32.checked_mul stride 4#u32)
+                  let (facts1, min_ring) ←
+                    match o1 with
+                    | none => ok (facts, facts.max_smem_bytes)
+                    | some v =>
+                      do
+                      let o2 ← lift (U32.checked_add v 1024#u32)
+                      match o2 with
+                      | none => ok (facts, facts.max_smem_bytes)
+                      | some t => ok (facts, t)
+                  let avail ←
+                    if facts1.max_smem_bytes > min_ring
+                    then facts1.max_smem_bytes - min_ring
+                    else ok 0#u32
+                  let b3 ←
+                    match exec_family with
+                    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+                      ok false
+                    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma =>
+                      ok true
+                    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem =>
+                      ok false
+                    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma
+                      =>
+                      ok false
+                  let ep_bytes ←
+                    if b3
+                    then
+                      do
+                      let b4 ←
+                        if loaded.a_tma
+                        then ok true
+                        else ok loaded.b_tma
+                      let (atom, _, bytes) ←
+                        codegen.gemm.plan.hopper_epilogue_tma_box
+                          { req with kind := gkk } exec_family warpgroups
+                          tile_n avail b4 persistent
+                      if atom > 0#u32
+                      then ok bytes
+                      else ok 0#u32
+                    else
+                      codegen.gemm.plan.blackwell_epilogue_smem_bytes
+                        { req with kind := gkk } exec_family tile_m tile_n
+                        cta_group avail
+                  if ep_bytes > 0#u32
+                  then
+                    let i ← ep_bytes + 1024#u32
+                    if facts1.max_smem_bytes > i
+                    then facts1.max_smem_bytes - ep_bytes
+                    else ok facts1.max_smem_bytes
+                  else ok facts1.max_smem_bytes
+                else ok facts.max_smem_bytes
+            else ok facts.max_smem_bytes
           else ok facts.max_smem_bytes
-        else ok facts.max_smem_bytes
       else ok facts.max_smem_bytes
     codegen.gemm.plan.gemm_stage_budget_bounded val budget requested_stages
       max_stages
@@ -18585,7 +20180,7 @@ def codegen.gemm.plan.gemm_ring
       codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::is_packed_raw]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2534:0-2536:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2591:0-2593:1 -/
 def codegen.gemm.plan.is_packed_raw
   (raw : codegen.gemm.plan.RawOperand) : Result Bool := do
   match raw with
@@ -18593,7 +20188,7 @@ def codegen.gemm.plan.is_packed_raw
   | codegen.gemm.plan.RawOperand.Packed _ _ => ok true
 
 /-- [rime_ptx::codegen::gemm::plan::pinned_ring_k_cap]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2564:0-2590:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2621:0-2647:1 -/
 def codegen.gemm.plan.pinned_ring_k_cap
   (req : codegen.gemm.plan.GemmPlanRequest) (streams_across_tiles : Bool)
   (loaded : codegen.gemm.plan.GemmRows) (tile_k : Std.U32) (splits : Std.U32) :
@@ -18647,7 +20242,7 @@ def codegen.gemm.plan.pinned_ring_k_cap
       else ok 0#u32
 
 /-- [rime_ptx::codegen::gemm::plan::ring_streams_across_tiles]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2548:0-2555:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2605:0-2612:1 -/
 def codegen.gemm.plan.ring_streams_across_tiles
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily) (persistent : Bool)
@@ -18662,7 +20257,7 @@ def codegen.gemm.plan.ring_streams_across_tiles
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_uses_mbarrier]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2538:0-2545:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2595:0-2602:1 -/
 def codegen.gemm.plan.gemm_uses_mbarrier
   (exec_family : codegen.legalize.NvidiaIsaFamily)
   (loaded : codegen.gemm.plan.GemmRows) :
@@ -18690,7 +20285,7 @@ def codegen.gemm.plan.gemm_uses_mbarrier
     else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_stages]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2686:0-2753:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2753:0-2820:1 -/
 def codegen.gemm.plan.gemm_stages
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -18789,7 +20384,7 @@ def codegen.gemm.plan.gemm_stages
           codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_tile_k]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2303:0-2322:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2368:0-2387:1 -/
 def codegen.gemm.plan.gemm_tile_k
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -18834,7 +20429,7 @@ def codegen.gemm.plan.gemm_tile_k
       Std.U32 (core.convert.FromSame codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_exec_family]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2326:0-2338:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2391:0-2403:1 -/
 def codegen.gemm.plan.gemm_exec_family
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -18858,7 +20453,7 @@ def codegen.gemm.plan.gemm_exec_family
           codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync)
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_grid]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2362:0-2416:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2427:0-2481:1 -/
 def codegen.gemm.plan.gemm_grid
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -18956,7 +20551,7 @@ def codegen.gemm.plan.gemm_grid
       codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_threads]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2480:0-2498:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2545:0-2563:1 -/
 def codegen.gemm.plan.gemm_threads
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -18997,19 +20592,8 @@ def codegen.gemm.plan.gemm_threads
         codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
     else ok (core.result.Result.Ok threads)
 
-/-- [rime_ptx::codegen::gemm::plan::single_turn_tmem_cols]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2502:0-2508:1
-    Visibility: public -/
-def codegen.gemm.plan.single_turn_tmem_cols
-  (turns : Std.U32) (columns : Std.U32) : Result Std.U32 := do
-  if columns > 32#u32
-  then if turns > 0#u32
-       then columns / turns
-       else ok columns
-  else ok columns
-
 /-- [rime_ptx::codegen::gemm::plan::gemm_tmem]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2512:0-2532:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2567:0-2589:1 -/
 def codegen.gemm.plan.gemm_tmem
   (req : codegen.gemm.plan.GemmPlanRequest)
   (exec_family : codegen.legalize.NvidiaIsaFamily)
@@ -19028,26 +20612,28 @@ def codegen.gemm.plan.gemm_tmem
   then
     let scale_columns ←
       codegen.gemm.plan.block_scale_tmem_cols req tile_n tile_k
-    let r ←
+    if takes_turns
+    then
       codegen.gemm.plan.derive_blackwell_tmem_turns_with_scales tile_n
         scale_columns facts.max_tmem_columns
-    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let (turns, columns) := val
-      if takes_turns
-      then ok (core.result.Result.Ok val)
-      else
-        let i ← codegen.gemm.plan.single_turn_tmem_cols turns columns
-        ok (core.result.Result.Ok (1#u32, i))
-    | core.ops.control_flow.ControlFlow.Break residual =>
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-        (Std.U32 × Std.U32) (core.convert.FromSame
-        codegen.gemm.plan.GemmPlanError) residual
+    else
+      let r ← codegen.gemm.plan.single_turn_tmem_cols tile_n scale_columns
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        if val > facts.max_tmem_columns
+        then
+          ok (core.result.Result.Err
+            codegen.gemm.plan.GemmPlanError.TmemBudgetExceeded)
+        else ok (core.result.Result.Ok (1#u32, val))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          (Std.U32 × Std.U32) (core.convert.FromSame
+          codegen.gemm.plan.GemmPlanError) residual
   else ok (core.result.Result.Ok (1#u32, 0#u32))
 
 /-- [rime_ptx::codegen::gemm::plan::plan_linear_ce_merge]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2756:0-2791:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2823:0-2858:1 -/
 def codegen.gemm.plan.plan_linear_ce_merge
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
@@ -19106,7 +20692,7 @@ def codegen.gemm.plan.plan_linear_ce_merge
       codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::hopper_epilogue_slack_smem]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2891:0-2898:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3015:0-3022:1
     Visibility: public -/
 def codegen.gemm.plan.hopper_epilogue_slack_smem
   (max_smem_bytes : Std.U32) (base_smem : Std.U32) : Result Std.U32 := do
@@ -19126,7 +20712,7 @@ def codegen.gemm.plan.hopper_epilogue_slack_smem
       else ok 0#u32
 
 /-- [rime_ptx::codegen::gemm::plan::plan_gemm_rows]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2902:0-2981:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3026:0-3108:1 -/
 def codegen.gemm.plan.plan_gemm_rows
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts)
@@ -19227,9 +20813,16 @@ def codegen.gemm.plan.plan_gemm_rows
                         if loaded.a_tma
                         then ok true
                         else ok loaded.b_tma
-                      let (_, _, ep_smem) ←
+                      let (_, _, hop_ep) ←
                         codegen.gemm.plan.hopper_epilogue_tma_box req val
                           warpgroups tile_n ep_slack b2 persistent
+                      let bw_ep ←
+                        codegen.gemm.plan.blackwell_epilogue_smem_bytes req val
+                          tile_m tile_n cta_group ep_slack
+                      let ep_smem ←
+                        if hop_ep > 0#u32
+                        then ok hop_ep
+                        else ok bw_ep
                       let smem_bytes ← base_smem + ep_smem
                       ok (core.result.Result.Ok
                         {
@@ -19294,7 +20887,7 @@ def codegen.gemm.plan.plan_gemm_rows
       codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::weight_only_codes]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2990:0-2995:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3117:0-3122:1
     Visibility: public -/
 def codegen.gemm.plan.weight_only_codes
   (scale_mode : codegen.gemm.plan.GemmScaleMode) :
@@ -19308,180 +20901,364 @@ def codegen.gemm.plan.weight_only_codes
   | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok (8#u32, 32#u32)
   | codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4 => ok (4#u32, 16#u32)
 
+/-- [rime_ptx::codegen::gemm::plan::weight_only_warps]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3125:0-3129:1
+    Visibility: public -/
+def codegen.gemm.plan.weight_only_warps
+  (tile_m : Std.U32) (tile_n : Std.U32) :
+  Result (Std.U32 × Std.U32 × Std.U32)
+  := do
+  let warps_m ← if tile_m = 64#u32
+                  then ok 2#u32
+                  else ok 1#u32
+  let warps_n ←
+    if tile_n = 128#u32
+    then if warps_m = 1#u32
+         then ok 8#u32
+         else ok 4#u32
+    else ok 4#u32
+  let i ← warps_m * warps_n
+  let i1 ← i * 32#u32
+  ok (warps_m, warps_n, i1)
+
+/-- [rime_ptx::codegen::gemm::plan::weight_only_stage_layout]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3133:0-3155:1
+    Visibility: public -/
+def codegen.gemm.plan.weight_only_stage_layout
+  (scale_mode : codegen.gemm.plan.GemmScaleMode) (tile_m : Std.U32)
+  (tile_n : Std.U32) (tile_k : Std.U32) :
+  Result (Std.U32 × Std.U32 × Std.U32 × Std.U32 × Std.U32)
+  := do
+  let is_nvfp4 ←
+    match scale_mode with
+    | codegen.gemm.plan.GemmScaleMode.None => ok false
+    | codegen.gemm.plan.GemmScaleMode.StepScales1x128 => ok false
+    | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 => ok false
+    | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 => ok false
+    | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 => ok false
+    | codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4 => ok true
+  let (code_bits, block) ← codegen.gemm.plan.weight_only_codes scale_mode
+  let i ← tile_m * tile_k
+  let a_bytes ← i * 2#u32
+  let i1 ← tile_k * code_bits
+  let w_row_tile_bytes ← i1 / 8#u32
+  let w_smem_row_bytes ←
+    if is_nvfp4
+    then if w_row_tile_bytes = 32#u32
+         then ok 48#u32
+         else ok w_row_tile_bytes
+    else ok w_row_tile_bytes
+  let w_codes_bytes ← tile_n * w_smem_row_bytes
+  let k_grps ← tile_k / block
+  let scale_slot_stride ←
+    if is_nvfp4
+    then
+      if k_grps = 4#u32
+      then ok 16#u32
+      else
+        if is_nvfp4
+        then ok k_grps
+        else if k_grps = 2#u32
+             then ok 8#u32
+             else ok k_grps
+    else
+      if is_nvfp4
+      then ok k_grps
+      else if k_grps = 2#u32
+           then ok 8#u32
+           else ok k_grps
+  let w_scales_bytes ← tile_n * scale_slot_stride
+  ok (a_bytes, w_smem_row_bytes, w_codes_bytes, scale_slot_stride,
+    w_scales_bytes)
+
+/-- [rime_ptx::codegen::gemm::plan::weight_only_tile_m_ok]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3157:0-3163:1 -/
+def codegen.gemm.plan.weight_only_tile_m_ok
+  (tile_m : Std.U32) (is_gated : Bool) : Result Bool := do
+  if tile_m = 16#u32
+  then ok true
+  else
+    if tile_m = 32#u32
+    then ok true
+    else if tile_m = 64#u32
+         then ok (¬ is_gated)
+         else ok false
+
+/-- [rime_ptx::codegen::gemm::plan::weight_only_tile_n_ok]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3165:0-3171:1 -/
+def codegen.gemm.plan.weight_only_tile_n_ok
+  (tile_n : Std.U32) (is_gated : Bool) : Result Bool := do
+  if tile_n = 64#u32
+  then ok true
+  else
+    if tile_n = 128#u32
+    then ok true
+    else if tile_n = 32#u32
+         then ok (¬ is_gated)
+         else ok false
+
+/-- [rime_ptx::codegen::gemm::plan::weight_only_tile_k_ok]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3173:0-3175:1 -/
+def codegen.gemm.plan.weight_only_tile_k_ok
+  (tile_k : Std.U32) : Result Bool := do
+  if tile_k = 32#u32
+  then ok true
+  else ok (tile_k = 64#u32)
+
 /-- [rime_ptx::codegen::gemm::plan::weight_only_tile]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 2997:0-3030:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3177:0-3221:1 -/
 def codegen.gemm.plan.weight_only_tile
-  (req : codegen.gemm.plan.GemmPlanRequest) :
+  (req : codegen.gemm.plan.GemmPlanRequest)
+  (facts : codegen.legalize.NvidiaTargetFacts) :
   Result (core.result.Result (Std.U32 × Std.U32 × Std.U32)
     codegen.gemm.plan.GemmPlanError)
   := do
-  let tile_m ←
+  let is_gated ← codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
+  let (facts1, tile_m) ←
     if req.requested_tile_m > 0#u32
-    then ok req.requested_tile_m
-    else ok 16#u32
-  if tile_m != 16#u32
+    then ok (facts, req.requested_tile_m)
+    else
+      do
+      let i ← core.num.U32.saturating_mul req.groups 24#u32
+      if req.m > i
+      then
+        if is_gated
+        then
+          let i1 ← core.num.U32.saturating_mul req.groups 16#u32
+          let i2 ← if req.m > i1
+                     then ok 32#u32
+                     else ok 16#u32
+          ok (facts, i2)
+        else
+          let i1 ←
+            if facts.max_smem_bytes >= 65536#u32
+            then ok 64#u32
+            else
+              do
+              let i2 ← core.num.U32.saturating_mul req.groups 16#u32
+              if req.m > i2
+              then ok 32#u32
+              else ok 16#u32
+          ok (facts, i1)
+      else
+        let i1 ← core.num.U32.saturating_mul req.groups 16#u32
+        let i2 ← if req.m > i1
+                   then ok 32#u32
+                   else ok 16#u32
+        ok (facts, i2)
+  let b ← codegen.gemm.plan.weight_only_tile_m_ok tile_m is_gated
+  if b
   then
-    ok (core.result.Result.Err
-      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-  else
-    let is_gated ←
-      codegen.gemm.plan.GemmEpilogue.is_gated_packed req.epilogue
+    let i ← if req.m < req.groups
+              then ok req.m
+              else ok req.groups
+    let active_g ← lift (UScalar.cast .U64 i)
+    let wide_n_ok ←
+      if req.n >= 128#u32
+      then
+        if facts1.max_smem_bytes >= 65536#u32
+        then
+          do
+          let i1 ← req.n / 128#u32
+          let i2 ← lift (UScalar.cast .U64 i1)
+          let i3 ← core.num.U64.saturating_mul active_g i2
+          let i4 ← lift (UScalar.cast .U64 facts1.multiprocessors)
+          let i5 ← core.num.U64.saturating_mul i4 2#u64
+          ok (i3 >= i5)
+        else ok false
+      else ok false
     let tile_n ←
       if req.requested_tile_n > 0#u32
       then ok req.requested_tile_n
       else
         if is_gated
-        then ok 64#u32
-        else if req.n <= 32#u32
-             then ok 32#u32
+        then if wide_n_ok
+             then ok 128#u32
              else ok 64#u32
-    if is_gated
+        else
+          if req.n <= 32#u32
+          then ok 32#u32
+          else if wide_n_ok
+               then ok 128#u32
+               else ok 64#u32
+    let b1 ← codegen.gemm.plan.weight_only_tile_n_ok tile_n is_gated
+    if b1
     then
-      if tile_n != 64#u32
-      then
+      let tile_k ←
+        if req.requested_tile_k > 0#u32
+        then ok req.requested_tile_k
+        else if req.k >= 64#u32
+             then ok 64#u32
+             else ok 32#u32
+      let b2 ← codegen.gemm.plan.weight_only_tile_k_ok tile_k
+      if b2
+      then ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
+      else
         ok (core.result.Result.Err
           codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-      else
-        if tile_n != 32#u32
-        then
-          if tile_n != 64#u32
-          then
-            ok (core.result.Result.Err
-              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-          else
-            let tile_k ←
-              if req.requested_tile_k > 0#u32
-              then ok req.requested_tile_k
-              else if req.k >= 64#u32
-                   then ok 64#u32
-                   else ok 32#u32
-            if tile_k != 32#u32
-            then
-              if tile_k != 64#u32
-              then
-                ok (core.result.Result.Err
-                  codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-              else ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
-            else ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
-        else
-          let tile_k ←
-            if req.requested_tile_k > 0#u32
-            then ok req.requested_tile_k
-            else if req.k >= 64#u32
-                 then ok 64#u32
-                 else ok 32#u32
-          if tile_k != 32#u32
-          then
-            if tile_k != 64#u32
-            then
-              ok (core.result.Result.Err
-                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-            else ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
-          else ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
     else
-      if tile_n != 32#u32
-      then
-        if tile_n != 64#u32
-        then
-          ok (core.result.Result.Err
-            codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-        else
-          let tile_k ←
-            if req.requested_tile_k > 0#u32
-            then ok req.requested_tile_k
-            else if req.k >= 64#u32
-                 then ok 64#u32
-                 else ok 32#u32
-          if tile_k != 32#u32
-          then
-            if tile_k != 64#u32
-            then
-              ok (core.result.Result.Err
-                codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-            else ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
-          else ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
-      else
-        let tile_k ←
-          if req.requested_tile_k > 0#u32
-          then ok req.requested_tile_k
-          else if req.k >= 64#u32
-               then ok 64#u32
-               else ok 32#u32
-        if tile_k != 32#u32
-        then
-          if tile_k != 64#u32
-          then
-            ok (core.result.Result.Err
-              codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
-          else ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
-        else ok (core.result.Result.Ok (tile_m, tile_n, tile_k))
+      ok (core.result.Result.Err
+        codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+  else
+    ok (core.result.Result.Err
+      codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
+
+/-- [rime_ptx::codegen::gemm::plan::weight_only_ctas_per_sm]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3224:0-3235:1
+    Visibility: public -/
+def codegen.gemm.plan.weight_only_ctas_per_sm
+  (max_smem_bytes : Std.U32) (smem_bytes : Std.U32)
+  (threads_per_block : Std.U32) :
+  Result Std.U32
+  := do
+  if smem_bytes = 0#u32
+  then ok 1#u32
+  else
+    if max_smem_bytes < smem_bytes
+    then ok 1#u32
+    else
+      let max_ctas ←
+        if threads_per_block >= 256#u32
+        then ok 3#u32
+        else ok 4#u32
+      let by_smem ← max_smem_bytes / smem_bytes
+      if by_smem > max_ctas
+      then ok max_ctas
+      else if by_smem = 0#u32
+           then ok 1#u32
+           else ok by_smem
 
 /-- [rime_ptx::codegen::gemm::plan::plan_weight_only_gmm]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3032:0-3074:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3237:0-3301:1 -/
 def codegen.gemm.plan.plan_weight_only_gmm
   (req : codegen.gemm.plan.GemmPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) :
   Result (core.result.Result codegen.gemm.plan.GemmLaunchPlan
     codegen.gemm.plan.GemmPlanError)
   := do
-  let r ← codegen.gemm.plan.weight_only_tile req
+  let r ← codegen.gemm.plan.weight_only_tile req facts
   let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let (tile_m, tile_n, tile_k) := val
-    if 128#u32 > facts.max_threads_per_block
+    let (_, _, threads_per_block) ←
+      codegen.gemm.plan.weight_only_warps tile_m tile_n
+    if threads_per_block > facts.max_threads_per_block
     then
       ok (core.result.Result.Err
         codegen.gemm.plan.GemmPlanError.TileUnsupportedOnFamily)
     else
-      let (code_bits, block) ←
-        codegen.gemm.plan.weight_only_codes req.scale_mode
-      let i ← tile_m * tile_k
-      let a_bytes ← i * 2#u32
-      let i1 ← tile_n * tile_k
-      let i2 ← i1 * code_bits
-      let w_codes_bytes ← i2 / 8#u32
-      let i3 ← tile_k / block
-      let w_scales_bytes ← tile_n * i3
-      let i4 ← a_bytes + w_codes_bytes
-      let raw_stage ← i4 + w_scales_bytes
-      let active_ctas ←
-        if facts.multiprocessors = 0#u32
-        then ok 1#u32
-        else ok facts.multiprocessors
+      let (a_bytes, _, w_codes_bytes, _, w_scales_bytes) ←
+        codegen.gemm.plan.weight_only_stage_layout req.scale_mode tile_m tile_n
+          tile_k
+      let i ← a_bytes + w_codes_bytes
+      let raw_stage ← i + w_scales_bytes
       let max_stages ← codegen.prefetch.CP_ASYNC_PENDING + 1#u32
+      let smem_cap ←
+        if req.requested_stages > 0#u32
+        then ok facts.max_smem_bytes
+        else
+          do
+          let o ← codegen.ir.checked_align_up raw_stage 1024#u32
+          let cap4 ←
+            match o with
+            | none => ok facts.max_smem_bytes
+            | some s =>
+              do
+              let o1 ← lift (U32.checked_mul s 4#u32)
+              match o1 with
+              | none => ok facts.max_smem_bytes
+              | some b =>
+                let o2 ← lift (U32.checked_add b 1024#u32)
+                match o2 with
+                | none => ok facts.max_smem_bytes
+                | some v => ok v
+          if cap4 < facts.max_smem_bytes
+          then ok cap4
+          else ok facts.max_smem_bytes
       let r1 ←
-        codegen.gemm.plan.gemm_stage_budget_bounded raw_stage
-          facts.max_smem_bytes req.requested_stages max_stages
+        codegen.gemm.plan.gemm_stage_budget_bounded raw_stage smem_cap
+          req.requested_stages max_stages
       let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
       match cf1 with
       | core.ops.control_flow.ControlFlow.Continue val1 =>
         let (stages, stage_stride_bytes, smem_bytes) := val1
-        ok (core.result.Result.Ok
-          {
-            family := facts.family,
-            tile_m,
-            tile_n,
-            tile_k,
-            stages,
-            cluster_ctas := 1#u32,
-            uses_cta_group_2 := false,
-            warpgroups := 1#u32,
-            threads_per_block := 128#u32,
-            stage_stride_bytes,
-            smem_bytes,
-            tmem_columns := 0#u32,
-            tmem_turns := 1#u32,
-            grid_block_n := 1#u32,
-            pingpong := false,
-            persistent := true,
-            uses_clc := false,
-            uses_tma := false,
-            b_uses_tma := false,
-            splits := 1#u32,
-            swizzle := codegen.ir.SwizzleMode.None,
-            active_ctas
-          })
+        let sms ←
+          if facts.multiprocessors = 0#u32
+          then ok 1#u32
+          else ok facts.multiprocessors
+        let ctas_per_sm ←
+          codegen.gemm.plan.weight_only_ctas_per_sm facts.max_smem_bytes
+            smem_bytes threads_per_block
+        let active_g ← if req.m < req.groups
+                         then ok req.m
+                         else ok req.groups
+        let i1 ← req.m / tile_m
+        let max_m_tiles_raw ← lift (core.num.U32.saturating_add active_g i1)
+        let max_m_tiles ←
+          if max_m_tiles_raw = 0#u32
+          then ok 1#u32
+          else ok max_m_tiles_raw
+        let n_tiles_raw ← core.num.U32.div_ceil req.n tile_n
+        let n_tiles ←
+          if n_tiles_raw = 0#u32
+          then ok 1#u32
+          else ok n_tiles_raw
+        let max_tiles ← core.num.U32.saturating_mul max_m_tiles n_tiles
+        let want_ctas ← core.num.U32.saturating_mul sms ctas_per_sm
+        if want_ctas < max_tiles
+        then
+          ok (core.result.Result.Ok
+            {
+              family := facts.family,
+              tile_m,
+              tile_n,
+              tile_k,
+              stages,
+              cluster_ctas := 1#u32,
+              uses_cta_group_2 := false,
+              warpgroups := 1#u32,
+              threads_per_block,
+              stage_stride_bytes,
+              smem_bytes,
+              tmem_columns := 0#u32,
+              tmem_turns := 1#u32,
+              grid_block_n := 1#u32,
+              pingpong := false,
+              persistent := true,
+              uses_clc := false,
+              uses_tma := false,
+              b_uses_tma := false,
+              splits := 1#u32,
+              swizzle := codegen.ir.SwizzleMode.None,
+              active_ctas := want_ctas
+            })
+        else
+          ok (core.result.Result.Ok
+            {
+              family := facts.family,
+              tile_m,
+              tile_n,
+              tile_k,
+              stages,
+              cluster_ctas := 1#u32,
+              uses_cta_group_2 := false,
+              warpgroups := 1#u32,
+              threads_per_block,
+              stage_stride_bytes,
+              smem_bytes,
+              tmem_columns := 0#u32,
+              tmem_turns := 1#u32,
+              grid_block_n := 1#u32,
+              pingpong := false,
+              persistent := true,
+              uses_clc := false,
+              uses_tma := false,
+              b_uses_tma := false,
+              splits := 1#u32,
+              swizzle := codegen.ir.SwizzleMode.None,
+              active_ctas := max_tiles
+            })
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
           codegen.gemm.plan.GemmLaunchPlan (core.convert.FromSame
@@ -19492,7 +21269,7 @@ def codegen.gemm.plan.plan_weight_only_gmm
       codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::read_rows]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3181:0-3193:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3408:0-3420:1 -/
 def codegen.gemm.plan.read_rows
   (rows : codegen.gemm.plan.GemmRows) (reads : codegen.gemm.plan.GemmReads)
   (apart : Bool) :
@@ -19527,7 +21304,7 @@ def codegen.gemm.plan.read_rows
   ok { rows1 with a_tma := b2, b_tma := b3, a_raw := ro, b_raw := ro1 }
 
 /-- [rime_ptx::codegen::gemm::plan::raw_is_elements]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3158:0-3163:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3385:0-3390:1 -/
 def codegen.gemm.plan.raw_is_elements
   (raw : Option codegen.gemm.plan.RawOperand) : Result Bool := do
   match raw with
@@ -19538,7 +21315,7 @@ def codegen.gemm.plan.raw_is_elements
     | codegen.gemm.plan.RawOperand.Packed _ _ => ok false
 
 /-- [rime_ptx::codegen::gemm::plan::tgmm_mn_reads_supported]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3166:0-3168:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3393:0-3395:1 -/
 def codegen.gemm.plan.tgmm_mn_reads_supported
   (reads : codegen.gemm.plan.GemmReads) : Result Bool := do
   let b ← codegen.gemm.plan.raw_is_elements reads.a
@@ -19547,7 +21324,7 @@ def codegen.gemm.plan.tgmm_mn_reads_supported
   else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::stages_apart]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3172:0-3174:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3399:0-3401:1 -/
 def codegen.gemm.plan.stages_apart
   (req : codegen.gemm.plan.GemmPlanRequest)
   (family : codegen.legalize.NvidiaIsaFamily)
@@ -19564,7 +21341,7 @@ def codegen.gemm.plan.stages_apart
     else ok false
 
 /-- [rime_ptx::codegen::gemm::plan::gemm_a_rows_tma_aligned]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3098:0-3106:1 -/
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3325:0-3333:1 -/
 def codegen.gemm.plan.gemm_a_rows_tma_aligned
   (req : codegen.gemm.plan.GemmPlanRequest)
   (family : codegen.legalize.NvidiaIsaFamily) :
@@ -19582,7 +21359,7 @@ def codegen.gemm.plan.gemm_a_rows_tma_aligned
   else codegen.gemm.plan.gemm_row_stride_tma_aligned req.dtype req.k
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_plan_for_b]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3110:0-3154:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3337:0-3381:1
     Visibility: public -/
 def codegen.gemm.plan.derive_gemm_plan_for_b
   (req : codegen.gemm.plan.GemmPlanRequest)
@@ -19676,7 +21453,7 @@ def codegen.gemm.plan.derive_gemm_plan_for_b
       codegen.gemm.plan.GemmPlanError) residual
 
 /-- [rime_ptx::codegen::gemm::plan::derive_gemm_plan]:
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3088:0-3093:1
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs', lines 3315:0-3320:1
     Visibility: public -/
 def codegen.gemm.plan.derive_gemm_plan
   (req : codegen.gemm.plan.GemmPlanRequest)
@@ -19860,7 +21637,7 @@ def codegen.ir.encode_tcgen05_smem_desc
   ok (i ||| i1)
 
 /-- [rime_ptx::codegen::ir::encode_tcgen05_idesc_major]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 601:0-634:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 614:0-647:1
     Visibility: public -/
 def codegen.ir.encode_tcgen05_idesc_major
   (dtype : codegen.ir.MmaDType) (tile_m : Std.U32) (tile_n : Std.U32)
@@ -19925,7 +21702,7 @@ def codegen.ir.encode_tcgen05_idesc_major
     ok (i10 ||| m_bits)
 
 /-- [rime_ptx::codegen::ir::align_up]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 713:0-718:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 743:0-748:1
     Visibility: public -/
 def codegen.ir.align_up
   (val : Std.U32) (align : Std.U32) : Result Std.U32 := do
@@ -19938,7 +21715,7 @@ def codegen.ir.align_up
     ok (i1 &&& i2)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop body 0:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 799:4-805:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 829:4-835:5
     Visibility: public -/
 @[rust_loop_body]
 def codegen.ir.is_valid_ptx_symbol_loop0.body
@@ -19967,7 +21744,7 @@ def codegen.ir.is_valid_ptx_symbol_loop0.body
   else ok (done ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop 0:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 799:4-805:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 829:4-835:5
     Visibility: public -/
 @[rust_loop]
 def codegen.ir.is_valid_ptx_symbol_loop0
@@ -19977,7 +21754,7 @@ def codegen.ir.is_valid_ptx_symbol_loop0
     (i, ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop body 1:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 799:4-805:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 829:4-835:5
     Visibility: public -/
 @[rust_loop_body]
 def codegen.ir.is_valid_ptx_symbol_loop1.body
@@ -20006,7 +21783,7 @@ def codegen.ir.is_valid_ptx_symbol_loop1.body
   else ok (done ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop 1:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 799:4-805:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 829:4-835:5
     Visibility: public -/
 @[rust_loop]
 def codegen.ir.is_valid_ptx_symbol_loop1
@@ -20016,7 +21793,7 @@ def codegen.ir.is_valid_ptx_symbol_loop1
     (i, ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop body 2:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 799:4-805:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 829:4-835:5
     Visibility: public -/
 @[rust_loop_body]
 def codegen.ir.is_valid_ptx_symbol_loop2.body
@@ -20045,7 +21822,7 @@ def codegen.ir.is_valid_ptx_symbol_loop2.body
   else ok (done ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop 2:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 799:4-805:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 829:4-835:5
     Visibility: public -/
 @[rust_loop]
 def codegen.ir.is_valid_ptx_symbol_loop2
@@ -20055,7 +21832,7 @@ def codegen.ir.is_valid_ptx_symbol_loop2
     (i, ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop body 3:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 799:4-805:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 829:4-835:5
     Visibility: public -/
 @[rust_loop_body]
 def codegen.ir.is_valid_ptx_symbol_loop3.body
@@ -20084,7 +21861,7 @@ def codegen.ir.is_valid_ptx_symbol_loop3.body
   else ok (done ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]: loop 3:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 799:4-805:5
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 829:4-835:5
     Visibility: public -/
 @[rust_loop]
 def codegen.ir.is_valid_ptx_symbol_loop3
@@ -20094,7 +21871,7 @@ def codegen.ir.is_valid_ptx_symbol_loop3
     (i, ok1)
 
 /-- [rime_ptx::codegen::ir::is_valid_ptx_symbol]:
-    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 783:0-807:1
+    Source: 'crates/rime-ptx/src/codegen/ir.rs', lines 813:0-837:1
     Visibility: public -/
 def codegen.ir.is_valid_ptx_symbol («name» : Str) : Result Bool := do
   let bytes ← core.str.Str.as_bytes «name»

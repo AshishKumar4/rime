@@ -3537,3 +3537,61 @@ fn weighted_row_norm_train_stays_sound_through_pjrt_recognition() {
         }
     }
 }
+
+/// A dead F32 accumulator may alias the sum. A BF16 product is
+/// rounded before adding a residual, even when the sum cancels.
+#[test]
+fn fused_inplace_accumulate_aliases_dead_accumulator_in_compiled_pjrt_placement() {
+    for escape_acc in [false, true] {
+        let mut maker = Maker::new(91);
+        let shape = (Element::Bf16, &[128, 128][..]);
+        let acc_shape = (Element::F32, &[128, 128][..]);
+        let a = maker.param(shape.0, shape.1);
+        let b1 = maker.param(shape.0, shape.1);
+        let b2 = maker.param(shape.0, shape.1);
+        let dot_op = Op::Dot(Dot { contract: vec![(1, 1)], ..Dot::default() });
+        let acc = maker.op(0, dot_op.clone(), &[a, b1], acc_shape);
+        let prod = maker.op(0, dot_op, &[a, b2], acc_shape);
+        let sum = maker.op(0, Op::Binary(Binary::Add), &[acc, prod], acc_shape);
+        let program = if escape_acc {
+            maker.returns(&[sum, acc])
+        } else {
+            maker.returns(&[sum])
+        };
+        let (compiled, found, expected) = both_on(&program, &mut maker.random, B200);
+        assert_eq!(found, expected);
+        let aliases = compiled.steps.iter().filter(|step| matches!(
+            &step.action, Action::Launch(kernel)
+                if kernel.name == "rime.gemm" && kernel.updates == [(0, 2)] && step.writes[0] == step.reads[2]
+        ));
+        assert_eq!(aliases.count(), usize::from(!escape_acc));
+    }
+
+    // The sum of products is 1 + 1/256, halfway between adjacent
+    // BF16 values. Rounding to even before subtracting one gives zero.
+    let row = |first, second| {
+        let mut bytes = vec![0; 2 * 128];
+        Number::Float(first).write(Element::Bf16, &mut bytes[..2]);
+        Number::Float(second).write(Element::Bf16, &mut bytes[2..4]);
+        bytes.repeat(128)
+    };
+    let mut maker = Maker::new(92);
+    let shape = (Element::Bf16, &[128, 128][..]);
+    let a = maker.param(shape.0, shape.1);
+    let b = maker.param(shape.0, shape.1);
+    let res = maker.param(shape.0, shape.1);
+    let dot_op = Op::Dot(Dot { contract: vec![(1, 1)], ..Dot::default() });
+    let prod = maker.op(0, dot_op, &[a, b], shape);
+    let sum = maker.op(0, Op::Binary(Binary::Add), &[prod, res], shape);
+    let program = maker.returns(&[sum]);
+    let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let compiled = compile(program, &Options::default(), &target).unwrap();
+    let mut minus_one = [0; 2];
+    Number::Float(-1.0).write(Element::Bf16, &mut minus_one);
+    let inputs = vec![vec![row(1.0, 1.0 / 256.0), row(1.0, 1.0), minus_one.repeat(128 * 128)]];
+    let out = run(&compiled, &inputs);
+    assert!(out[0][0].as_chunks::<2>().0.iter().all(|v| Number::read(Element::Bf16, v).float() == 0.0));
+    assert!(compiled.steps.iter().all(|step| !matches!(
+        &step.action, Action::Launch(kernel) if kernel.name == "rime.gemm" && !kernel.updates.is_empty()
+    )));
+}

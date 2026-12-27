@@ -3818,7 +3818,7 @@ def work.most_works
       } max_issued 1#usize
 
 /-- [rime_facts::work::stated]:
-    Source: 'crates/rime-facts/src/work.rs', lines 878:0-886:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 884:0-892:1 -/
 def work.stated
   (rate : Str) (value : Option F64) :
   Result (core.result.Result (Option work.ratio.Rate) FactsError)
@@ -3832,7 +3832,7 @@ def work.stated
     | some _ => ok (core.result.Result.Ok o)
 
 /-- [rime_facts::work::per_second]:
-    Source: 'crates/rime-facts/src/work.rs', lines 891:0-903:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 897:0-909:1 -/
 def work.per_second
   (rate : Str) (per_clock : Option F64) (each : Option work.ratio.Rate) :
   Result (core.result.Result (Option work.ratio.Rate) FactsError)
@@ -3857,7 +3857,7 @@ def work.per_second
       (Option work.ratio.Rate) (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::residual]:
-    Source: 'crates/rime-facts/src/work.rs', lines 908:0-930:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 914:0-936:1 -/
 def work.residual
   (rate : Str) (slower : Option work.ratio.Rate)
   (fast : Option work.ratio.Rate) :
@@ -3900,7 +3900,7 @@ def work.residual
                   rate))
 
 /-- [rime_facts::work::clocks_each]:
-    Source: 'crates/rime-facts/src/work.rs', lines 934:0-946:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 940:0-952:1 -/
 def work.clocks_each
   (target : catalog.TargetSpec) (device : Bool) :
   Result (core.result.Result (Option work.ratio.Rate) FactsError)
@@ -3931,7 +3931,7 @@ def work.clocks_each
       (Option work.ratio.Rate) (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::tensor_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 956:0-975:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 962:0-981:1 -/
 def work.tensor_rates
   (target : catalog.TargetSpec) (device : Bool) (each : Option work.ratio.Rate)
   :
@@ -3980,7 +3980,7 @@ def work.tensor_rates
       work.TensorRates (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::narrow_tensor_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 984:0-993:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 990:0-999:1 -/
 def work.narrow_tensor_rates
   (target : catalog.TargetSpec) (each : Option work.ratio.Rate) :
   Result (core.result.Result work.NarrowTensorRates FactsError)
@@ -4013,7 +4013,7 @@ def work.narrow_tensor_rates
       work.NarrowTensorRates (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::memory_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1004:0-1043:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1010:0-1049:1 -/
 def work.memory_rates
   (target : catalog.TargetSpec) (device : Bool) (each : Option work.ratio.Rate)
   :
@@ -4103,7 +4103,7 @@ def work.memory_rates
       work.MemoryRates (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::per_second_of]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1160:0-1172:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1166:0-1178:1 -/
 def work.per_second_of
   (rate : Str) (per_clock : Option work.ratio.Rate)
   (each : Option work.ratio.Rate) :
@@ -4122,7 +4122,7 @@ def work.per_second_of
       | some _ => ok (core.result.Result.Ok o)
 
 /-- [rime_facts::work::reduction_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1055:0-1077:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1061:0-1083:1 -/
 def work.reduction_rates
   (target : catalog.TargetSpec) (each : Option work.ratio.Rate) :
   Result (core.result.Result work.ReductionRates FactsError)
@@ -4235,7 +4235,7 @@ def work.reduction_rates
       work.ReductionRates (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::vector_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1090:0-1123:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1096:0-1129:1 -/
 def work.vector_rates
   (target : catalog.TargetSpec) (device : Bool) (each : Option work.ratio.Rate)
   :
@@ -4406,7 +4406,7 @@ def work.vector_rates
           work.VectorRates (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::derived_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1128:0-1157:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1134:0-1163:1 -/
 def work.derived_rates
   (target : catalog.TargetSpec) (device : Bool) :
   Result (core.result.Result work.Rates FactsError)
@@ -4478,7 +4478,7 @@ def work.derived_rates
       work.Rates (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::{rime_facts::work::PricedTarget}::new]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1188:4-1213:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1194:4-1219:5
     Visibility: public -/
 def work.PricedTarget.new
   (spec : catalog.TargetSpec) :
@@ -4534,14 +4534,14 @@ def work.PricedTarget.new
       work.PricedTarget (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::{rime_facts::work::PricedTarget}::spec]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1215:4-1217:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1221:4-1223:5
     Visibility: public -/
 def work.PricedTarget.impl.spec
   (self : work.PricedTarget) : Result catalog.TargetSpec := do
   ok self.spec
 
 /-- [rime_facts::work::{rime_facts::work::PricedTarget}::rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1220:4-1226:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1226:4-1232:5
     Visibility: public -/
 def work.PricedTarget.rates
   (self : work.PricedTarget) (device : Bool) : Result work.Rates := do
@@ -4550,14 +4550,14 @@ def work.PricedTarget.rates
   else ok self.multiprocessor
 
 /-- [rime_facts::work::{rime_facts::work::PricedTarget}::core_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1230:4-1232:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1236:4-1238:5
     Visibility: public -/
 def work.PricedTarget.core_rates
   (self : work.PricedTarget) : Result work.Rates := do
   ok self.core
 
 /-- [rime_facts::work::unit_items]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1295:0-1325:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1301:0-1331:1
     Visibility: public -/
 def work.unit_items
   (work1 : work.ScalarWork) (quad_reductions : F64) (unpriced_operations : F64)
@@ -4584,7 +4584,7 @@ def work.unit_items
       ])
 
 /-- [rime_facts::work::priced]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1331:4-1339:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1337:4-1345:5 -/
 @[rust_loop_body]
 def work.priced_loop.body
   (items : Array (F64 × (Option work.ratio.Rate)) 22#usize)
@@ -4611,7 +4611,7 @@ def work.priced_loop.body
   else ok (done sum)
 
 /-- [rime_facts::work::priced]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1331:4-1339:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1337:4-1345:5 -/
 @[rust_loop]
 def work.priced_loop
   (items : Array (F64 × (Option work.ratio.Rate)) 22#usize)
@@ -4623,7 +4623,7 @@ def work.priced_loop
     (sum, i)
 
 /-- [rime_facts::work::priced]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1328:0-1341:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1334:0-1347:1 -/
 @[reducible]
 def work.priced
   (items : Array (F64 × (Option work.ratio.Rate)) 22#usize)
@@ -4633,7 +4633,7 @@ def work.priced
   work.priced_loop items «to» (F64.ofBits 0#64) «from»
 
 /-- [rime_facts::work::seconds_of]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1344:0-1392:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1350:0-1398:1 -/
 def work.seconds_of
   (items : Array (F64 × (Option work.ratio.Rate)) 22#usize) :
   Result work.UnitSeconds
@@ -4661,7 +4661,7 @@ def work.seconds_of
     }
 
 /-- [rime_facts::work::units]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1410:4-1417:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1416:4-1423:5
     Visibility: public -/
 @[rust_loop_body]
 def work.units_loop.body
@@ -4688,7 +4688,7 @@ def work.units_loop.body
   else ok (done unpriced)
 
 /-- [rime_facts::work::units]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1410:4-1417:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1416:4-1423:5
     Visibility: public -/
 @[rust_loop]
 def work.units_loop
@@ -4701,7 +4701,7 @@ def work.units_loop
     (unpriced, i)
 
 /-- [rime_facts::work::units]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1401:0-1419:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1407:0-1425:1
     Visibility: public -/
 def work.units
   (work1 : work.Work) («at» : work.Rates) :
@@ -4718,7 +4718,7 @@ def work.units
   ok (us, unpriced1)
 
 /-- [rime_facts::work::at_least_one]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1628:0-1634:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1634:0-1640:1 -/
 def work.at_least_one
   (count : Std.I64) :
   Result (core.num.nonzero.NonZero Std.U64
@@ -4734,7 +4734,7 @@ def work.at_least_one
   core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_add nz i
 
 /-- [rime_facts::work::wave]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1638:0-1644:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1644:0-1650:1
     Visibility: public -/
 def work.wave
   (multiprocessors : Option (core.num.nonzero.NonZero Std.U32
@@ -4752,7 +4752,7 @@ def work.wave
     core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_mul held nz
 
 /-- [rime_facts::work::spread]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1648:0-1652:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1654:0-1658:1
     Visibility: public -/
 def work.spread
   (programs : Std.I64)
@@ -4775,14 +4775,14 @@ def work.spread
   ok (IScalar.cast .I64 whole1)
 
 /-- [rime_facts::work::DIGIT]
-    Source: 'crates/rime-facts/src/work.rs', lines 1655:0-1655:41 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1661:0-1661:41 -/
 @[global_simps, irreducible]
 def work.DIGIT : Result Std.U128 := do
   let i ← lift (UScalar.cast .U128 core.num.U64.MAX)
   i + 1#u128
 
 /-- [rime_facts::work::wide_product]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1659:0-1662:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1665:0-1668:1 -/
 def work.wide_product
   (a : Std.U128) (b : Std.U64) : Result (Std.U128 × Std.U64) := do
   let i ← work.DIGIT
@@ -4799,7 +4799,7 @@ def work.wide_product
   ok (i7, i9)
 
 /-- [rime_facts::work::ceil_quotient]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1665:0-1667:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1671:0-1673:1 -/
 def work.ceil_quotient (x : Std.U128) (d : Std.U128) : Result Std.U128 := do
   let i ← x / d
   let b ← core.num.U128.is_multiple_of x d
@@ -4807,7 +4807,7 @@ def work.ceil_quotient (x : Std.U128) (d : Std.U128) : Result Std.U128 := do
   i + i1
 
 /-- [rime_facts::work::cheaper]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1670:0-1672:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1676:0-1678:1 -/
 def work.cheaper
   (a : (Std.U128 × Std.U64)) (b : (Std.U128 × Std.U64)) : Result Bool := do
   let (i, i1) := a
@@ -4819,7 +4819,7 @@ def work.cheaper
        else ok false
 
 /-- [rime_facts::work::spans_price]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1678:0-1691:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1684:0-1697:1 -/
 def work.spans_price
   (blocks : Std.U64) (each : Std.U64) (joined : Std.U64) (programs : Std.U64)
   (wave_size : core.num.nonzero.NonZero Std.U64
@@ -4855,7 +4855,7 @@ def work.spans_price
   work.wide_product waves i8
 
 /-- [rime_facts::work::waved_spans_bounded]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1706:4-1713:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1712:4-1719:5
     Visibility: public -/
 @[rust_loop_body]
 def work.waved_spans_bounded_loop.body
@@ -4886,7 +4886,7 @@ def work.waved_spans_bounded_loop.body
   else ok (done best_count)
 
 /-- [rime_facts::work::waved_spans_bounded]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1706:4-1713:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1712:4-1719:5
     Visibility: public -/
 @[rust_loop]
 def work.waved_spans_bounded_loop
@@ -4907,7 +4907,7 @@ def work.waved_spans_bounded_loop
     (count, best_count, best_price)
 
 /-- [rime_facts::work::waved_spans_bounded]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1694:0-1715:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1700:0-1721:1
     Visibility: public -/
 def work.waved_spans_bounded
   (blocks : Std.U64) (each : Std.U64) (joined : Std.U64) (programs : Std.U64)
@@ -4925,7 +4925,7 @@ def work.waved_spans_bounded
     count count best_price
 
 /-- [rime_facts::work::waved_spans]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1718:0-1727:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1724:0-1733:1
     Visibility: public -/
 def work.waved_spans
   (blocks : Std.U64) (each : Std.U64) (joined : Std.U64) (programs : Std.U64)
@@ -4937,7 +4937,7 @@ def work.waved_spans
   work.waved_spans_bounded blocks each joined programs wave_size fewest blocks
 
 /-- [rime_facts::work::split_parts_at_most]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1731:0-1750:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1737:0-1756:1
     Visibility: public -/
 def work.split_parts_at_most
   (outputs : Std.U64) (steps : Std.U32) (output_steps : Std.U32)
@@ -4975,7 +4975,7 @@ def work.split_parts_at_most
       else ok 1#u32
 
 /-- [rime_facts::work::split_parts]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1756:0-1758:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1762:0-1764:1
     Visibility: public -/
 def work.split_parts
   (outputs : Std.U64) (steps : Std.U32) (output_steps : Std.U32)
@@ -4985,7 +4985,7 @@ def work.split_parts
   work.split_parts_at_most outputs steps output_steps joined wave steps
 
 /-- [rime_facts::work::busiest_programs]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1785:0-1793:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1791:0-1799:1
     Visibility: public -/
 def work.busiest_programs
   (programs : Std.I64)

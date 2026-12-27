@@ -1986,19 +1986,18 @@ mod tests {
             assert_eq!(rep.results[0].composite_dims, vec![6, 64, 96]);
         }
 
-        // 3. Global variant ranking across multiple admissible variants: both `(A+B+E)` (earlier
-        //    loop variant) and `(A+E)` (later loop variant) are admissible with positive savings,
-        //    and `(A+E)` scores strictly higher because `bw = w + b_side` escapes and replaying B
-        //    forces an extra DRAM read of `b_side` without eliminating the `bw` kernel.
-        //    Collect-sort-admit must present `(A+E)` FIRST, claim `ax`, and leave `bw` unclaimed.
-        {
+        // A private A prologue can save the input pass or cost more
+        // than it saves in repeated operand staging. B escapes in both
+        // shapes. Compare the admitted variants to the global winner.
+        let mut decisions = HashSet::new();
+        for n in [1024, 2048] {
             let mut g = Graph::default();
             let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
-            let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [2048, 1024])]);
-            let (_, bias) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [2048])]);
-            let (_, b_side) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [2048, 1024])]);
+            let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [n, 1024])]);
+            let (_, bias) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [n])]);
+            let (_, b_side) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [n, 1024])]);
             let (ax_id, ax) = g.push_node(Op::Unary(UnaryOp::Neg), vec![x[0]], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
-            let (bw_id, bw) = g.push_node(Op::Binary(BinaryOp::Add), vec![w[0], b_side[0]], vec![Shape::new(Dtype::Bf16, [2048, 1024])]);
+            let (bw_id, bw) = g.push_node(Op::Binary(BinaryOp::Add), vec![w[0], b_side[0]], vec![Shape::new(Dtype::Bf16, [n, 1024])]);
             let (_, dot) = g.push_node(
                 Op::Dot(DotDims {
                     lhs_batch: vec![],
@@ -2007,55 +2006,65 @@ mod tests {
                     rhs_contract: vec![1],
                 }),
                 vec![ax[0], bw[0]],
-                vec![Shape::new(Dtype::Bf16, [1024, 2048])],
+                vec![Shape::new(Dtype::Bf16, [1024, n])],
             );
             let (_, bcast) = g.push_node(
                 Op::Broadcast { dims: vec![1] },
                 vec![bias[0]],
-                vec![Shape::new(Dtype::Bf16, [1024, 2048])],
+                vec![Shape::new(Dtype::Bf16, [1024, n])],
             );
             let (_, out) = g.push_node(
                 Op::Binary(BinaryOp::Add),
                 vec![dot[0], bcast[0]],
-                vec![Shape::new(Dtype::Bf16, [1024, 2048])],
+                vec![Shape::new(Dtype::Bf16, [1024, n])],
             );
             g.outputs = vec![out[0], bw[0]];
 
-            let plan = rewrite_graph(&g, facts, &RewriteOptions::default());
-            assert_eq!(plan.replacements.len(), 1);
-            let rep = &plan.replacements[0];
-            assert_eq!(rep.composite_name, "rime.gemm");
-            assert!(rep.attrs.iter().any(|(k, _)| k == "hook"), "epilogue must fuse");
-            assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"), "private prologue_a must fuse");
-            assert!(
-                !rep.attrs.iter().any(|(k, _)| k == "prologue_b"),
-                "global ranking must beat admissible (A+B+E) with higher-scoring (A+E): {:?}",
-                rep.attrs
-            );
-            assert!(rep.replaced_nodes.contains(&ax_id), "private A prologue node must be claimed");
-            assert!(!rep.replaced_nodes.contains(&bw_id), "escaping B node must stay unclaimed");
+            let choose = |a: bool, b: bool| {
+                move |rep: &Replacement| {
+                    let binds = |name: &str| rep.attrs.iter().any(|(key, _)| key == name);
+                    binds("hook") && binds("prologue_a") == a && binds("prologue_b") == b
+                }
+            };
+            let options = RewriteOptions::default();
+            let score = |a| {
+                let plan = rewrite_graph_with_admission(&g, facts, &options, choose(a, false));
+                let [rep] = &plan.replacements[..] else { panic!("missing admitted variant for N={n}, A={a}") };
+                assert!(rep.estimated_saved_seconds > 0.0);
+                assert_eq!(rep.replaced_nodes.contains(&ax_id), a);
+                assert!(!rep.replaced_nodes.contains(&bw_id));
+                rep.estimated_saved_seconds
+            };
+            let (with_a, alone) = (score(true), score(false));
+            decisions.insert(with_a.total_cmp(&alone));
+            let best = rewrite_graph(&g, facts, &options);
+            let [winner] = &best.replacements[..] else { panic!("expected a single product region") };
+            assert_eq!(winner.composite_name, "rime.gemm");
+            assert!(choose(with_a > alone, false)(winner));
+            assert_eq!(winner.estimated_saved_seconds, with_a.max(alone));
+            assert_eq!(winner.replaced_nodes.contains(&ax_id), with_a > alone);
+            assert!(!winner.replaced_nodes.contains(&bw_id));
 
-            // Confirm the earlier `(A+B+E)` variant is genuinely admissible with strictly lower score.
-            let abe_plan = rewrite_graph_with_admission(&g, facts, &RewriteOptions::default(), |cand| {
-                cand.attrs.iter().any(|(k, _)| k == "prologue_b")
-            });
-            assert_eq!(abe_plan.replacements.len(), 1, "(A+B+E) must also be an admissible variant");
-            assert!(abe_plan.replacements[0].estimated_saved_seconds > 0.0);
-            assert!(
-                rep.estimated_saved_seconds > abe_plan.replacements[0].estimated_saved_seconds,
-                "chosen (A+E) score {} must strictly exceed admissible (A+B+E) score {}",
-                rep.estimated_saved_seconds,
-                abe_plan.replacements[0].estimated_saved_seconds
-            );
+            // Replaying the escaping B side is legal, but the extra
+            // reads cannot earn back a removed materialization.
+            let both = choose(true, true);
+            let gated = rewrite_graph_with_admission(&g, facts, &options, both);
+            assert!(gated.replacements.is_empty());
+            let ungated = RewriteOptions { use_cost_gate: false, ..options };
+            let all = rewrite_graph_with_admission(&g, facts, &ungated, both);
+            assert_eq!(all.replacements.len(), 1);
         }
+        assert!(decisions.contains(&std::cmp::Ordering::Greater));
+        assert!(decisions.contains(&std::cmp::Ordering::Less));
 
         // 4. Kept-frontier prologue suffix: `h = neg(x)` escapes to graph outputs while
         //    `y = silu(h)` is private to `dot(y, W)`. Capture stops at `h`, fusing `silu` into
         //    `prologue_a` while keeping `neg` outside.
         {
+            let n = 1024;
             let mut g = Graph::default();
             let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
-            let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [2048, 1024])]);
+            let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [n, 1024])]);
             let (neg_id, h) = g.push_node(Op::Unary(UnaryOp::Neg), vec![x[0]], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
             let (silu_id, y) = g.push_node(Op::Unary(UnaryOp::Silu), vec![h[0]], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
             let (_, dot) = g.push_node(
@@ -2066,7 +2075,7 @@ mod tests {
                     rhs_contract: vec![1],
                 }),
                 vec![y[0], w[0]],
-                vec![Shape::new(Dtype::Bf16, [1024, 2048])],
+                vec![Shape::new(Dtype::Bf16, [1024, n])],
             );
             g.outputs = vec![dot[0], h[0]];
             let plan = rewrite_graph(&g, facts, &RewriteOptions::default());

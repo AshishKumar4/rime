@@ -66,7 +66,7 @@ pub fn is_stage4_walk_composite(composite_name: &str) -> bool {
 
 /// A planned channel walk, as its `backend_config` carries it from plan to compile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct WalkPlan {
+pub(crate) struct WalkPlan {
     spec: ChannelWalkSpec,
     backward: bool,
     max_smem_bytes: u32,
@@ -110,7 +110,7 @@ impl WalkPlan {
         out
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
         let mut cur = PlanCursor::new(bytes, MAGIC_STAGE4_WALK_PLAN, "Stage4WalkPlan")?;
         let sm_code = cur.read_u16()?;
         let target_sm =
