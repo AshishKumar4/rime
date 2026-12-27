@@ -3446,12 +3446,9 @@ private theorem blackwell_select_raw_tile_spec
             by_cases hn256 : eff_n ≥ 256#u32
             · simp only [hn256, ↓reduceIte]
               step as ⟨i, _⟩
-              try simp only [lift, bind_ok]
+              simp only [lift, bind_ok]
               step as ⟨i2, _⟩
-              try simp only [lift, bind_ok]
               step as ⟨i4, _⟩
-              try simp only [lift, bind_ok, WP.spec_ok]
-              try rfl
             · simp only [hn256, ↓reduceIte, WP.spec_ok]
           · simp only [hm128, ↓reduceIte, WP.spec_ok]
     apply WP.spec_bind hgrp_wide
@@ -3545,11 +3542,9 @@ private theorem blackwell_select_raw_tile_spec
           · simp only [hg1, ↓reduceIte]
             by_cases hn128 : eff_n ≥ 128#u32
             · simp only [hn128, ↓reduceIte]
-              try simp only [lift, bind_ok]
+              simp only [lift, bind_ok]
               step as ⟨i1, _⟩
-              try simp only [lift, bind_ok]
               step as ⟨i3, _⟩
-              try simp only [lift, bind_ok, WP.spec_ok]
             · simp only [hn128, ↓reduceIte, WP.spec_ok]
           · simp only [hg1, ↓reduceIte, WP.spec_ok]
     apply WP.spec_bind hsparse
