@@ -127,7 +127,7 @@ pub(crate) struct Place {
 /// The registers staging uses, for a kernel to add to its own.
 fn with_staging_registers(mut kernels: Vec<PtxRegDecl>) -> Vec<PtxRegDecl> {
     kernels.extend([
-        PtxRegDecl::named(PtxType::Pred, &["%p_sg_end", "%p_sg_in", "%p_sg_ok"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_sg_end", "%p_sg_in", "%p_sg_ok", "%p_sg_nan"]),
         PtxRegDecl::named(
             PtxType::U32,
             &[
@@ -158,7 +158,10 @@ fn with_read_registers(mut kernels: Vec<PtxRegDecl>, words: u32) -> Vec<PtxRegDe
         PtxRegDecl::named(PtxType::Pred, &["%p_sg_rin", "%p_sg_kin"]),
         PtxRegDecl::named(
             PtxType::U32,
-            &["%r_sg_rrow", "%r_sg_k0", "%r_sg_kc", "%r_sg_klast", "%r_sg_rlast", "%r_sg_rstride", "%r_sg_rfirst"],
+            &[
+                "%r_sg_rrow", "%r_sg_k0", "%r_sg_kc", "%r_sg_klast", "%r_sg_rlast", "%r_sg_rstride",
+                "%r_sg_rfirst", "%r_sg_p", "%r_sg_pcol",
+            ],
         ),
         PtxRegDecl::bank(PtxType::B32, "%r_sg_rw", words + 1),
         PtxRegDecl::bank(PtxType::B32, "%r_sg_ro", words),
@@ -389,7 +392,7 @@ impl StagedRows<'_> {
 
     /// Moves the rows that have arrived in the raw slot to their place, `thread` of [`SETTLE_THREADS`] each its
     /// share.
-    pub(crate) fn emit_settle(&self, body: &mut Vec<String>, stage: &str, thread: &str, place: Place) {
+    pub(crate) fn emit_settle(&self, body: &mut Vec<String>, stage: &str, thread: &str, place: Place, round_tf32: bool) {
         self.emit_each_row(body, stage, thread);
         for atom in 0..self.row_bytes / place.atom_bytes {
             body.push(format!("mad.lo.u32 %r_sg_place, %r_sg_row, {}, {stage};", place.atom_bytes));
@@ -408,6 +411,15 @@ impl StagedRows<'_> {
                         "shf.r.clamp.b32 %r_sg_o{w}, %r_sg_w{w}, %r_sg_w{}, %r_sg_bits;",
                         w + 1
                     ));
+                }
+                if round_tf32 {
+                    for w in 0..4 {
+                        body.extend([
+                            format!("setp.nan.f32 %p_sg_nan, %r_sg_o{w}, %r_sg_o{w};"),
+                            format!("@!%p_sg_nan add.u32 %r_sg_o{w}, %r_sg_o{w}, 4096;"),
+                            format!("@!%p_sg_nan and.b32 %r_sg_o{w}, %r_sg_o{w}, 0xFFFFE000;"),
+                        ]);
+                    }
                 }
                 // The address has zeros where the column goes, but for what the swizzle put there.
                 let to = if column == 0 {
@@ -458,6 +470,136 @@ impl StagedRows<'_> {
             Along::K => body.push(format!("mul.lo.u32 %r_sg_k0, {}, {};", coords.step, self.placed_bytes / placed_bytes)),
             Along::N { up: false } => body.push(format!("mov.u32 %r_sg_k0, {};", coords.b_col)),
             Along::N { up: true } => body.push(format!("add.u32 %r_sg_k0, {}, {};", coords.b_col, coords.half)),
+        }
+        // Along K: distribute 16-byte pieces across warp lanes so consecutive lanes cover one row's
+        // contiguous columns (`pieces_per_row` lanes/row) and vector-load contiguous 2D/1D sides once per piece.
+        if self.along == Along::K {
+            let tag = self.tag;
+            let pieces_per_row = self.placed_bytes / 16;
+            let atom_pieces = place.atom_bytes / 16;
+            let piece_raw_bytes = elements * stored_bytes;
+            let total_pieces = self.rows * pieces_per_row;
+            let held = read.hooked.held(Run { along: Coordinate::Col, length: elements as u16 });
+            let vec_sides = read.hooked.col_vector_sides(elements);
+            let element_row = Element {
+                row: "%r_sg_rrow",
+                col: "%r_sg_kc",
+                stored: "%r_sg_rrow",
+                group: read.group,
+                rows: read.rows,
+                cols: k,
+            };
+            body.push(format!("mov.u32 %r_sg_p, {thread};"));
+            body.push(format!("L_SETTLE_{tag}:"));
+            body.push(format!("setp.ge.u32 %p_sg_end, %r_sg_p, {total_pieces};"));
+            body.push(format!("@%p_sg_end bra L_SETTLED_{tag};"));
+            if pieces_per_row.is_power_of_two() {
+                body.push(format!("shr.u32 %r_sg_row, %r_sg_p, {};", pieces_per_row.trailing_zeros()));
+                body.push(format!("and.b32 %r_sg_pcol, %r_sg_p, {};", pieces_per_row - 1));
+            } else {
+                body.push(format!("div.u32 %r_sg_row, %r_sg_p, {pieces_per_row};"));
+                body.push(format!("rem.u32 %r_sg_pcol, %r_sg_p, {pieces_per_row};"));
+            }
+            body.push(format!("mad.lo.u32 %r_sg_tmp, %r_sg_row, 4, {stage};"));
+            body.push(format!("ld.shared.u32 %r_sg_start, {};", at("%r_sg_tmp", self.notes())));
+            body.push(format!(
+                "mad.lo.u32 %r_sg_slot, %r_sg_row, {}, {stage};",
+                raw_row_bytes(self.row_bytes)
+            ));
+            body.push("and.b32 %r_sg_tmp, %r_sg_start, 12;".into());
+            body.push("add.u32 %r_sg_slot, %r_sg_slot, %r_sg_tmp;".into());
+            body.push(format!("mad.lo.u32 %r_sg_slot, %r_sg_pcol, {piece_raw_bytes}, %r_sg_slot;"));
+            body.push("and.b32 %r_sg_bits, %r_sg_start, 3;".into());
+            body.push("shl.b32 %r_sg_bits, %r_sg_bits, 3;".into());
+            if words == 4 && piece_raw_bytes.is_multiple_of(16) && self.raw.is_multiple_of(16) {
+                // Fast 16B-aligned SMEM vector load (avoids 5 scalar loads + 4-way bank conflicts at K=64).
+                body.push("and.b32 %r_sg_tmp, %r_sg_start, 15;".into());
+                body.push("setp.eq.u32 %p_sg_ok, %r_sg_tmp, 0;".into());
+                body.push(format!("@!%p_sg_ok bra L_RAWU_{tag};"));
+                body.push(format!(
+                    "ld.shared.v4.b32 {{%r_sg_ro0, %r_sg_ro1, %r_sg_ro2, %r_sg_ro3}}, {};",
+                    at("%r_sg_slot", self.raw)
+                ));
+                body.push(format!("bra L_RAWD_{tag};"));
+                body.push(format!("L_RAWU_{tag}:"));
+                for w in 0..=words {
+                    body.push(format!("ld.shared.b32 %r_sg_rw{w}, {};", at("%r_sg_slot", self.raw + 4 * w)));
+                }
+                for w in 0..words {
+                    body.push(format!(
+                        "shf.r.clamp.b32 %r_sg_ro{w}, %r_sg_rw{w}, %r_sg_rw{}, %r_sg_bits;",
+                        w + 1
+                    ));
+                }
+                body.push(format!("L_RAWD_{tag}:"));
+            } else {
+                for w in 0..=words {
+                    body.push(format!("ld.shared.b32 %r_sg_rw{w}, {};", at("%r_sg_slot", self.raw + 4 * w)));
+                }
+                for w in 0..words {
+                    body.push(format!(
+                        "shf.r.clamp.b32 %r_sg_ro{w}, %r_sg_rw{w}, %r_sg_rw{}, %r_sg_bits;",
+                        w + 1
+                    ));
+                }
+            }
+            self.emit_row_place(body, coords.step, k);
+            body.push(format!("mad.lo.u32 %r_sg_kw, %r_sg_pcol, {elements}, %r_sg_k0;"));
+            body.push("min.u32 %r_sg_kc, %r_sg_kw, %r_sg_klast;".into());
+            read.hooked.hold(body, &["%f_sg_e0"], element_row, read.accurate, &held);
+            let per_word = elements / 4;
+            for j in 0..4u32 {
+                for slot in 0..per_word {
+                    let e = j * per_word + slot;
+                    if e == 0 {
+                        body.push("mov.u32 %r_sg_kc, %r_sg_kw;".into());
+                    } else {
+                        body.push(format!("add.u32 %r_sg_kc, %r_sg_kw, {e};"));
+                    }
+                    read.hooked.load_col_vector_sides(body, element_row, &vec_sides, e, tag);
+                    body.push(format!("setp.lt.u32 %p_sg_kin, %r_sg_kc, {k};"));
+                    body.push("and.pred %p_sg_kin, %p_sg_kin, %p_sg_rin;".into());
+                    body.push("min.u32 %r_sg_kc, %r_sg_kc, %r_sg_klast;".into());
+                    let lane = format!("%f_sg_e{slot}");
+                    emit_widen(body, stored, e * stored_bytes, &lane);
+                    let made = read.hooked.element_held_preloaded(
+                        body,
+                        &[lane.as_str()],
+                        element_row,
+                        read.accurate,
+                        &held,
+                        &vec_sides,
+                        e,
+                        None,
+                    );
+                    body.push(format!("selp.f32 {lane}, {made}, 0f00000000, %p_sg_kin;"));
+                }
+                emit_narrow_word(body, placed, 0, &format!("%r_sg_o{j}"));
+            }
+            body.push(format!("mad.lo.u32 %r_sg_place, %r_sg_row, {}, {stage};", place.atom_bytes));
+            if self.at > 0 {
+                body.push(format!("add.u32 %r_sg_place, %r_sg_place, {};", self.at));
+            }
+            if pieces_per_row == atom_pieces {
+                body.push("shl.b32 %r_sg_col, %r_sg_pcol, 4;".into());
+            } else {
+                if atom_pieces.is_power_of_two() {
+                    body.push(format!("shr.u32 %r_sg_tmp, %r_sg_pcol, {};", atom_pieces.trailing_zeros()));
+                    body.push(format!("and.b32 %r_sg_col, %r_sg_pcol, {};", atom_pieces - 1));
+                } else {
+                    body.push(format!("div.u32 %r_sg_tmp, %r_sg_pcol, {atom_pieces};"));
+                    body.push(format!("rem.u32 %r_sg_col, %r_sg_pcol, {atom_pieces};"));
+                }
+                body.push(format!("mad.lo.u32 %r_sg_place, %r_sg_tmp, {}, %r_sg_place;", place.rows * place.atom_bytes));
+                body.push("shl.b32 %r_sg_col, %r_sg_col, 4;".into());
+            }
+            emit_tma_swizzle(body, "%r_sg_place", "%r_sg_tmp", place.swizzle);
+            body.push("xor.b32 %r_sg_place, %r_sg_place, %r_sg_col;".into());
+            body.push("st.shared.v4.b32 [%r_sg_place], {%r_sg_o0, %r_sg_o1, %r_sg_o2, %r_sg_o3};".into());
+            body.push(format!("add.u32 %r_sg_p, %r_sg_p, {SETTLE_THREADS};"));
+            body.push(format!("bra L_SETTLE_{tag};"));
+            body.push(format!("L_SETTLED_{tag}:"));
+            return;
         }
         self.emit_each_row(body, stage, thread);
         body.push("mov.b32 %r_sg_rw0, %r_sg_w0;".into());
@@ -743,6 +885,13 @@ impl StagedRows<'_> {
         body.push(format!("ld.shared.b32 %r_sg_w1, {};", at("%r_sg_slot", self.raw + 4)));
         body.push("shf.r.clamp.b32 %r_sg_o0, %r_sg_w0, %r_sg_w1, %r_sg_bits;".into());
         body.push("mov.b32 %r_sg_w0, %r_sg_w1;".into());
+        if elem_bytes == 4 {
+            body.extend([
+                "setp.nan.f32 %p_sg_nan, %r_sg_o0, %r_sg_o0;".into(),
+                "@!%p_sg_nan add.u32 %r_sg_o0, %r_sg_o0, 4096;".into(),
+                "@!%p_sg_nan and.b32 %r_sg_o0, %r_sg_o0, 0xFFFFE000;".into(),
+            ]);
+        }
         for element in 0..4 / elem_bytes {
             body.push("mov.u32 %r_sg_place, %r_sg_col;".into());
             emit_tma_swizzle(body, "%r_sg_place", "%r_sg_tmp", place.swizzle);
@@ -1303,8 +1452,14 @@ fn emit_narrow(body: &mut Vec<String>, placed: MmaDType, elements: u32) {
 fn emit_narrow_word(body: &mut Vec<String>, placed: MmaDType, first: u32, out: &str) {
     let e = |i: u32| format!("%f_sg_e{}", first + i);
     match placed {
-        // The FP32 value whole: the tensor cores read a TF32 operand's leading bits of it, as they read one TMA loads.
-        MmaDType::Tf32 => body.push(format!("mov.b32 {out}, {};", e(0))),
+        // Round FP32 to nearest TF32 (RNA) before tensor cores truncate the low 13 bits.
+        MmaDType::Tf32 => {
+            let src = e(0);
+            body.push(format!("mov.b32 {out}, {src};"));
+            body.push(format!("setp.nan.f32 %p_sg_nan, {src}, {src};"));
+            body.push(format!("@!%p_sg_nan add.u32 {out}, {out}, 4096;"));
+            body.push(format!("@!%p_sg_nan and.b32 {out}, {out}, 0xFFFFE000;"));
+        }
         MmaDType::Bf16 | MmaDType::F16 => {
             let pair = if placed == MmaDType::Bf16 { "bf16x2" } else { "f16x2" };
             body.push(format!("cvt.rn.{pair}.f32 {out}, {}, {};", e(1), e(0)));
@@ -1692,7 +1847,9 @@ impl<'a> Staging<'a> {
     pub(crate) fn emit_moves(&self, body: &mut Vec<String>, stage: &str, thread: &str, coords: Option<Coords<'_>>) {
         for (rows, settle) in &self.operands {
             match (*settle, rows.read, coords) {
-                (Settle::Rows(place), None, _) => rows.emit_settle(body, stage, thread, place),
+                (Settle::Rows(place), None, _) => {
+                    rows.emit_settle(body, stage, thread, place, self.dtype == MmaDType::Tf32);
+                }
                 (Settle::Rows(place), Some(read), Some(coords)) => {
                     rows.emit_settle_read(body, stage, thread, place, read, self.dtype, coords, self.k);
                 }
@@ -1896,6 +2053,20 @@ mod tests {
             let stride = dtype.checked_tile_bytes(K).unwrap();
             let row_bytes = dtype.checked_tile_bytes(tile_k).unwrap();
             let bytes = operand(M * stride);
+            let expected: Vec<u8> = if dtype == MmaDType::Tf32 {
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|c| {
+                        let w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        let r = if f32::from_bits(w).is_nan() { w } else { w.wrapping_add(4096) & 0xFFFF_E000 };
+                        r.to_le_bytes()
+                    })
+                    .collect()
+            } else {
+                bytes.clone()
+            };
             for (i, source) in [direct, gather, halves].into_iter().enumerate() {
                 for (rows, step) in [(64, 0), (64, K / tile_k), (128, 0), (48, 0)] {
                     let at = AT;
@@ -1910,7 +2081,7 @@ mod tests {
                             let from = step * row_bytes + column;
                             let want = row_of(i, row)
                                 .filter(|_| from < stride)
-                                .map_or(0, |row| bytes[(row * stride + from) as usize]);
+                                .map_or(0, |row| expected[(row * stride + from) as usize]);
                             assert_eq!(
                                 got[tma_place(place, at, row, column)],
                                 want,
@@ -2152,6 +2323,20 @@ mod tests {
             let elem = dtype.checked_tile_bytes(1).unwrap();
             let k_minor = SwizzleMode::B64;
             let bytes = operand(K * N * elem);
+            let expected: Vec<u8> = if dtype == MmaDType::Tf32 {
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|c| {
+                        let w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        let r = if f32::from_bits(w).is_nan() { w } else { w.wrapping_add(4096) & 0xFFFF_E000 };
+                        r.to_le_bytes()
+                    })
+                    .collect()
+            } else {
+                bytes.clone()
+            };
             for (columns, gated, step) in [(64, false, 0), (64, false, K / tile_k), (64, true, 0), (64, true, 1)] {
                 let halves = if gated { 2 } else { 1 };
                 let (width, half) = (columns / halves, N / 2);
@@ -2167,7 +2352,7 @@ mod tests {
                         let inside = from_k < K && from_n < N;
                         for byte in 0..elem {
                             let want = if inside {
-                                bytes[((from_k * N + from_n) * elem + byte) as usize]
+                                expected[((from_k * N + from_n) * elem + byte) as usize]
                             } else {
                                 0
                             };

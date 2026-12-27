@@ -803,20 +803,20 @@ fn classify_global_access(inst: &PtxInst<u32>, regs: &[Sym]) -> Option<GlobalAcc
                 reads_prior: !matches!(inst, PtxInst::StoreReleaseU32 { .. }),
             })
         }
-        PtxInst::CpAsync { src, src_bytes, .. } => {
+        PtxInst::CpAsync { src, bytes: cp_bytes, src_bytes, .. } => {
             let bytes = match src_bytes {
-                None => 16,
+                None => *cp_bytes,
                 Some(op) => match regs[reg_of(op) as usize].is_const_int() {
                     Some(0) => return None,
-                    Some(n) if n <= 16 => n as u32,
-                    _ => 16,
+                    Some(n) if n <= u64::from(*cp_bytes) => n as u32,
+                    _ => *cp_bytes,
                 },
             };
             Some(GlobalAccess {
                 base_reg: reg_of(&src.base),
                 offset: src.offset,
                 bytes,
-                align: 16,
+                align: *cp_bytes,
                 write: false,
                 reads_prior: true,
             })
@@ -3699,6 +3699,26 @@ impl AbsState {
                     };
                     new_val = AbsVal::Int { lo: 0, hi, align: 1 };
                     new_origin = RegOrigin::RemConst(x, *c);
+                } else if let (AbsVal::Sym(dim, true), Some(sub_r)) = (&v0, ref_r1) {
+                    if sb1.iter().any(|b| b.dim == *dim && b.slack >= 1) {
+                        new_val = AbsVal::Int { lo: 1, hi: u32_max, align: 1 };
+                        new_origin = RegOrigin::SubFromSym { dim: dim.clone(), sub_reg: sub_r };
+                    } else {
+                        new_origin = RegOrigin::SubFromSymRaw { dim: dim.clone(), sub_reg: sub_r };
+                    }
+                } else if let (AbsVal::Int { lo: l0, hi: h0, align: a0 }, Some(sub_r)) = (&v0, ref_r1)
+                    && l0 == h0
+                    && *l0 <= u32_max
+                {
+                    if let AbsVal::Int { lo: l1, hi: h1, align: a1 } = &v1
+                        && *h1 <= u32_max
+                        && l0 >= h1
+                    {
+                        new_val = AbsVal::Int { lo: l0 - h1, hi: h0 - l1, align: gcd_pow2(*a0, *a1) };
+                        new_origin = RegOrigin::SubFromConst { total: *l0, sub_reg: sub_r };
+                    } else {
+                        new_origin = RegOrigin::SubFromConstRaw { total: *l0, sub_reg: sub_r };
+                    }
                 } else if let Some(x) = sub_x
                     && let Some((factor, scale)) = match &o1 {
                         RegOrigin::MulConst(f, k) if *k > 0 && *k <= u32_max => Some((*f, *k)),
@@ -3710,14 +3730,17 @@ impl AbsState {
                         _ => None,
                     }
                 {
-                    new_origin = RegOrigin::SubMul { minuend: x, factor, scale };
-                } else if let (AbsVal::Sym(dim, true), Some(sub_r)) = (&v0, ref_r1) {
-                    if sb1.iter().any(|b| b.dim == *dim && b.slack >= 1) {
-                        new_val = AbsVal::Int { lo: 1, hi: u32_max, align: 1 };
-                        new_origin = RegOrigin::SubFromSym { dim: dim.clone(), sub_reg: sub_r };
-                    } else {
-                        new_origin = RegOrigin::SubFromSymRaw { dim: dim.clone(), sub_reg: sub_r };
+                    if let (
+                        AbsVal::Int { lo: l0, hi: h0, align: a0 },
+                        AbsVal::Int { lo: l1, hi: h1, align: a1 },
+                    ) = (&v0, &v1)
+                        && *h0 <= u32_max
+                        && *h1 <= u32_max
+                        && l0 >= h1
+                    {
+                        new_val = AbsVal::Int { lo: l0 - h1, hi: h0 - l1, align: gcd_pow2(*a0, *a1) };
                     }
+                    new_origin = RegOrigin::SubMul { minuend: x, factor, scale };
                 } else if let (
                     AbsVal::Int { lo: l0, hi: h0, align: a0 },
                     AbsVal::Int { lo: l1, hi: h1, align: a1 },
@@ -3727,16 +3750,6 @@ impl AbsState {
                     && l0 >= h1
                 {
                     new_val = AbsVal::Int { lo: l0 - h1, hi: h0 - l1, align: gcd_pow2(*a0, *a1) };
-                    if l0 == h0
-                        && let Some(sub_r) = ref_r1
-                    {
-                        new_origin = RegOrigin::SubFromConst { total: *l0, sub_reg: sub_r };
-                    }
-                } else if let (AbsVal::Int { lo: l0, hi: h0, .. }, Some(sub_r)) = (&v0, ref_r1)
-                    && l0 == h0
-                    && *l0 <= u32_max
-                {
-                    new_origin = RegOrigin::SubFromConstRaw { total: *l0, sub_reg: sub_r };
                 }
             }
             ScalarOp::MulLoU32 => {

@@ -4618,13 +4618,13 @@ mod tests {
             ),
         ];
 
-        let order_key = |v: f32| -> u32 {
-            let n = v + 0.0f32;
+        let order_key_f64 = |v: f64| -> u64 {
+            let n = v + 0.0f64;
             if n.is_nan() {
-                return u32::MAX;
+                return u64::MAX;
             }
             let b = n.to_bits();
-            if b >= 0x8000_0000 { b ^ u32::MAX } else { b ^ 0x8000_0000 }
+            if b >= 0x8000_0000_0000_0000 { b ^ u64::MAX } else { b ^ 0x8000_0000_0000_0000 }
         };
 
         for &(label, experts, top_k, renormalize, emit_counts, accurate, opts) in cases {
@@ -4719,22 +4719,22 @@ mod tests {
                     "{label} score[{e}] mismatch: got {gs} exp {es}"
                 );
             }
-            // Use PTX's quantized f32 scores for deterministic tie-free selection comparison.
-            let mut sel: Vec<f32> = (0..experts)
-                .map(|e| if opts.has_bias { got_sc[e] + bias[e] } else { got_sc[e] })
+            // Independent FP64 selection oracle (never derived from candidate `got_sc`).
+            let mut sel: Vec<f64> = (0..experts)
+                .map(|e| if opts.has_bias { ref_sc[e] + f64::from(bias[e]) } else { ref_sc[e] })
                 .collect();
             if opts.expert_groups > 1 {
                 let g_cnt = opts.expert_groups as usize;
                 let per_g = experts / g_cnt;
                 let mut gscores = Vec::with_capacity(g_cnt);
                 for g in 0..g_cnt {
-                    let mut vals: Vec<f32> = sel[g * per_g..(g + 1) * per_g].to_vec();
-                    vals.sort_by_key(|&a| std::cmp::Reverse(order_key(a)));
+                    let mut vals: Vec<f64> = sel[g * per_g..(g + 1) * per_g].to_vec();
+                    vals.sort_by_key(|&a| std::cmp::Reverse(order_key_f64(a)));
                     let gs = match opts.group_score {
                         RouterGroupScore::Max => vals[0],
                         RouterGroupScore::Top2 => vals[0] + vals[1],
                     };
-                    gscores.push((order_key(gs), g));
+                    gscores.push((order_key_f64(gs), g));
                 }
                 gscores.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                 let mut kept = vec![false; g_cnt];
@@ -4743,8 +4743,8 @@ mod tests {
                 }
                 let fill = opts
                     .excluded_group_score_bits
-                    .map(f32::from_bits)
-                    .unwrap_or(f32::NEG_INFINITY);
+                    .map(|b| f64::from(f32::from_bits(b)))
+                    .unwrap_or(f64::NEG_INFINITY);
                 for (e, s) in sel.iter_mut().enumerate() {
                     if !kept[e / per_g] {
                         *s = fill;
@@ -4752,7 +4752,9 @@ mod tests {
                 }
             }
             let mut order: Vec<usize> = (0..experts).collect();
-            order.sort_by(|&a, &b| order_key(sel[b]).cmp(&order_key(sel[a])).then_with(|| a.cmp(&b)));
+            order.sort_by(|&a, &b| {
+                order_key_f64(sel[b]).cmp(&order_key_f64(sel[a])).then_with(|| a.cmp(&b))
+            });
             let exp_idx: Vec<u32> = order.iter().take(top_k as usize).map(|&i| i as u32).collect();
             assert_eq!(got_idx, exp_idx, "{label} indices mismatch");
 
@@ -4871,16 +4873,17 @@ mod tests {
                 for (e, (&gs, &es)) in row_sc.iter().zip(ref_sc.iter()).enumerate() {
                     assert!((gs as f64 - es).abs() <= 2e-4, "{mlabel}[{r},{e}]: {gs} vs {es}");
                 }
-                let mut sel: Vec<f32> = (0..experts).map(|e| row_sc[e] + bias[e]).collect();
+                // Independent FP64 grouped selection oracle (never derived from candidate `row_sc`).
+                let mut sel: Vec<f64> = (0..experts).map(|e| ref_sc[e] + f64::from(bias[e])).collect();
                 let mut gscores = Vec::with_capacity(8);
                 for g in 0..8 {
-                    let mut vals: Vec<f32> = sel[g * 32..(g + 1) * 32].to_vec();
-                    vals.sort_by_key(|&a| std::cmp::Reverse(order_key(a)));
+                    let mut vals: Vec<f64> = sel[g * 32..(g + 1) * 32].to_vec();
+                    vals.sort_by_key(|&a| std::cmp::Reverse(order_key_f64(a)));
                     let gs = match gscore {
                         RouterGroupScore::Max => vals[0],
                         RouterGroupScore::Top2 => vals[0] + vals[1],
                     };
-                    gscores.push((order_key(gs), g));
+                    gscores.push((order_key_f64(gs), g));
                 }
                 gscores.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                 let mut kept = [false; 8];
@@ -4893,7 +4896,9 @@ mod tests {
                     }
                 }
                 let mut order: Vec<usize> = (0..experts).collect();
-                order.sort_by(|&a, &b| order_key(sel[b]).cmp(&order_key(sel[a])).then_with(|| a.cmp(&b)));
+                order.sort_by(|&a, &b| {
+                    order_key_f64(sel[b]).cmp(&order_key_f64(sel[a])).then_with(|| a.cmp(&b))
+                });
                 let exp_idx: Vec<u32> = order.iter().take(top_k as usize).map(|&i| i as u32).collect();
                 assert_eq!(&got_idx[r * 8..(r + 1) * 8], &exp_idx[..], "{mlabel} row {r} idx");
                 for &i in &exp_idx {
@@ -4918,6 +4923,83 @@ mod tests {
                 }
             }
             assert_eq!(got_cnt, exp_cnt, "{mlabel} multi-token atomic counts mismatch");
+        }
+
+        // Row 20611 (KAM-3): negative-tail `sqrtsoftplus` logits `[0, -15, -14.75, -16]` with
+        // `top_k=2` MUST preserve ordering without `1 + exp(x)` cancellation and select `[0, 2]`
+        // (never tying 1 and 2 to pick `[0, 1]`) in both default and `accurate` modes.
+        for accurate in [false, true] {
+            let logits = [0.0f32, -15.0, -14.75, -16.0];
+            let opts = RouterOptions {
+                score_function: RouterScore::SqrtSoftplus,
+                ..RouterOptions::default()
+            };
+            let spec = RouterSpec {
+                target_sm: sm,
+                top_k: 2,
+                renormalize: true,
+                emit_counts: true,
+                accurate,
+                uses_pdl: false,
+                threads_per_block: 32,
+            };
+            let kern = emit_router_ptx_with_options(spec, opts, facts).unwrap();
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [1, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &[
+                    ("p_logits", ParamVal::Buf(0)),
+                    ("p_weights", ParamVal::Buf(1)),
+                    ("p_indices", ParamVal::Buf(2)),
+                    ("p_scores", ParamVal::Buf(3)),
+                    ("p_counts", ParamVal::Buf(4)),
+                    ("p_rows", ParamVal::U32(1)),
+                    ("p_experts", ParamVal::U32(4)),
+                ],
+                vec![
+                    f32_bytes(&logits),
+                    vec![0u8; 2 * 4],
+                    vec![0u8; 2 * 4],
+                    vec![0u8; 4 * 4],
+                    vec![0u8; 4 * 4],
+                ],
+            );
+            let got_w = read_f32s(&res.buffers[1]);
+            let got_idx = read_u32s(&res.buffers[2]);
+            let got_sc = read_f32s(&res.buffers[3]);
+            let got_cnt = read_u32s(&res.buffers[4]);
+            let ref_sc: Vec<f64> = logits
+                .iter()
+                .map(|&v| {
+                    let x = f64::from(v);
+                    (x.max(0.0) + (-x.abs()).exp().ln_1p()).sqrt()
+                })
+                .collect();
+            for (e, (&gs, &es)) in got_sc.iter().zip(ref_sc.iter()).enumerate() {
+                assert!(
+                    (f64::from(gs) - es).abs() <= 1e-5,
+                    "sqrtsoftplus tail accurate={accurate} score[{e}]: got {gs} exp {es}"
+                );
+            }
+            assert!(
+                got_sc[2] > got_sc[1],
+                "sqrtsoftplus tail accurate={accurate} must keep -14.75 ({}) > -15.0 ({})",
+                got_sc[2],
+                got_sc[1]
+            );
+            assert_eq!(got_idx, vec![0, 2], "sqrtsoftplus tail accurate={accurate} indices");
+            assert_eq!(got_cnt, vec![1, 0, 1, 0], "sqrtsoftplus tail accurate={accurate} counts");
+            let total = ref_sc[0] + ref_sc[2];
+            for (j, &e) in [0usize, 2usize].iter().enumerate() {
+                let ew = ref_sc[e] / total;
+                assert!(
+                    (f64::from(got_w[j]) - ew).abs() <= 1e-5,
+                    "sqrtsoftplus tail accurate={accurate} weight[{j}]: got {} exp {ew}",
+                    got_w[j]
+                );
+            }
         }
 
         // Grouped router ABI MUST reject indivisible E=5, G=2, Top2, k=1 and raw PTX exits cleanly;

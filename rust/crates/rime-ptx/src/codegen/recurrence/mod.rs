@@ -648,11 +648,19 @@ fn emit_load_row_decay_and_beta(
     }
 }
 
+/// Whether a recurrence `(stage, decay)` uses exact FP32 relative-exponent evaluation
+/// `exp2(g[r,d] - g[c,d])` directly in SMEM (scalar FP32 Gram arithmetic, no tensor-core MMA).
+pub const fn recurrence_stage_uses_direct_pkd_intra_gram(
+    stage: RecurrenceStage,
+    decay: DecayKind,
+) -> bool {
+    matches!(stage, RecurrenceStage::IntraChunkSolve) && matches!(decay, DecayKind::PerKeyDim)
+}
+
 /// Whether `IntraChunkSolve` uses exact FP32 relative-exponent evaluation `exp2(g[r,d] - g[c,d])`
 /// directly in SMEM (avoiding `exp2(-g)` overflow in narrowed FP16/BF16/FP8 `K` tiles).
 const fn uses_direct_pkd_intra_gram(spec: &RecurrenceCodegenSpec) -> bool {
-    matches!(spec.stage, RecurrenceStage::IntraChunkSolve)
-        && matches!(spec.decay, DecayKind::PerKeyDim)
+    recurrence_stage_uses_direct_pkd_intra_gram(spec.stage, spec.decay)
 }
 
 /// Computes the SMEM byte address of element pair `(row_reg, pc_reg)` inside `%r_k_addr`

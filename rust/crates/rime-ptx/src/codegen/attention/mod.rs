@@ -2506,7 +2506,7 @@ pub(super) fn emit_tf32_split(body: &mut Vec<String>, regs: &[&str], prefix: &st
 /// bits, which a carry takes into the exponent, before the tensor cores drop the 13 bits past TF32's 10, truncating
 /// toward zero. A NaN keeps its bits, where the carry could make an infinity of it, or of NVIDIA's canonical
 /// `0x7fffffff` a zero; an infinity's 13 bits are zero.
-pub(super) fn emit_tf32_nearest(body: &mut Vec<String>, regs: &[&str]) {
+pub(crate) fn emit_tf32_nearest(body: &mut Vec<String>, regs: &[&str]) {
     for reg in regs {
         body.extend([format!("setp.nan.f32 %p_tf_nan, {reg}, {reg};"), format!("@!%p_tf_nan add.u32 {reg}, {reg}, 4096;")]);
     }
@@ -2523,7 +2523,7 @@ pub(super) fn rounds_tiles(spec: &AttentionCodegenSpec) -> bool {
 /// place, 16 bytes a thread at a time over `threads` threads (`emit_tf32_nearest`'s rounding, with the 13 bits past
 /// TF32's 10 cleared so that a word stays the fp32 number it stands for, and so is rounded again as it is): once a tile,
 /// where every warp's products read it. The caller orders the stores before the products' loads.
-pub(super) fn emit_tf32_round_tile(body: &mut Vec<String>, (base, bytes): (&str, u32), (tid, threads): (&str, u32), tag: &str) {
+pub(crate) fn emit_tf32_round_tile(body: &mut Vec<String>, (base, bytes): (&str, u32), (tid, threads): (&str, u32), tag: &str) {
     body.extend([
         format!("shl.b32 %r_tf_at, {tid}, 4;"),
         format!("L_TF_{tag}:"),

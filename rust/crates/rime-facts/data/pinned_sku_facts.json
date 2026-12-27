@@ -5289,8 +5289,20 @@
           "ref": "hgx-b200",
           "loc": "HGX B300: FP4 tensor 144 PFLOPS sparse, 108 dense, for eight GPUs"
         },
-        "note": "a K=64 MMA at the B200's rate; the dense peak's 24576 is K=96's, which the engine does not model",
+        "note": "a K=64 MMA at the B200's rate",
         "number": 16384
+      },
+      {
+        "name": "tensor.fmaPerCycle4K96",
+        "kind": "inferred",
+        "measuredOn": null,
+        "role": "engine",
+        "source": {
+          "ref": "hgx-b200",
+          "loc": "HGX B300: FP4 tensor 108 PFLOPS dense for eight GPUs"
+        },
+        "note": "B300 K=96 FP4 tcgen05 MMA rate (1.5x K=64)",
+        "number": 24576
       },
       {
         "name": "tensor.fmaPerCycleF64",

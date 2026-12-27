@@ -553,6 +553,23 @@ pub const fn encode_tcgen05_idesc_scaled(
     ab_bits | a_maj | b_maj | n_bits | scale_fmt | m_bits
 }
 
+/// Encodes the 32-bit Blackwell Ultra (`sm_103a`) K=96 NVFP4 block-scaled instruction descriptor
+/// (`kind::mxf4nvf4.block_scale.block16`, PTX 8.8/9.5 + CUTLASS `sm103_blockscaled_mma_warpspecialized`):
+/// K-major E2M1 A & B (`0x480`), UE4M3 scales (`bit 23 = 0`), K=96 depth bit (`bit 31 = 1`),
+/// `M/128` at `[28:27]`, `N/8` at `[22:17]`, `idA` at `[30:29]`, `idB` at `[5:4]`.
+pub const fn encode_tcgen05_idesc_scaled_k96(
+    tile_m: u32,
+    tile_n: u32,
+    id_a: u32,
+    id_b: u32,
+) -> u32 {
+    0x8000_0480u32
+        | (((tile_m >> 7) & 0x3) << 27)
+        | (((tile_n >> 3) & 0x3F) << 17)
+        | ((id_a & 0x3) << 29)
+        | ((id_b & 0x3) << 4)
+}
+
 /// Encodes the 32-bit Blackwell `tcgen05.mma` instruction descriptor (`idesc`) for K-major A & B.
 pub const fn encode_tcgen05_idesc(dtype: MmaDType, tile_m: u32, tile_n: u32) -> u32 {
     encode_tcgen05_idesc_major(dtype, tile_m, tile_n, false, false)
@@ -811,6 +828,22 @@ fn check_kernel(kernel: &PtxKernel) -> Result<(), String> {
             }
         }
         match inst {
+            PtxInst::Scalar { op, srcs, .. }
+                if !matches!(
+                    op,
+                    crate::codegen::inst::ScalarOp::MovB16
+                        | crate::codegen::inst::ScalarOp::MovB32
+                        | crate::codegen::inst::ScalarOp::MovB64
+                        | crate::codegen::inst::ScalarOp::MovF32
+                        | crate::codegen::inst::ScalarOp::MovPred
+                        | crate::codegen::inst::ScalarOp::MovS32
+                        | crate::codegen::inst::ScalarOp::MovU16
+                        | crate::codegen::inst::ScalarOp::MovU32
+                        | crate::codegen::inst::ScalarOp::MovU64
+                ) && srcs.iter().any(|s| matches!(s, Operand::Special(_))) =>
+            {
+                return Err(format!("`{stmt}` uses a special register outside `mov`"));
+            }
             PtxInst::Scalar { op, srcs, .. }
                 if op.is_comparison() && srcs.iter().all(|s| matches!(s, Operand::Imm(_))) =>
             {
