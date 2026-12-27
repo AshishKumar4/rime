@@ -1972,8 +1972,9 @@ mod tests {
                 input_tiled_scales: false,
                 round_pre_act: false,
             };
-            let req_small = make_req(128, GemmGatherMode::None);
-            let req_wide = make_req(1024, GemmGatherMode::None);
+            // Size N=2048 so K=128 (1 wave) vs K=1024 (multi-wave on 148-SM B300) replays hooked A across waves.
+            let req_small = GemmPlanRequest { n: 2048, ..make_req(128, GemmGatherMode::None) };
+            let req_wide = GemmPlanRequest { n: 2048, ..make_req(1024, GemmGatherMode::None) };
             let hooks_a = Hooks { epilogue: None, a: Some(read_a), b: None };
             let bare_s_p = plan_grouped_tgmm_called(make_spec(req_small), facts, Hooks::default()).unwrap();
             let hook_s_p = plan_grouped_tgmm_called(make_spec(req_small), facts, hooks_a).unwrap();
