@@ -522,11 +522,18 @@ impl AttentionCodegenSpec {
     }
 
     /// The most tiles that one CTA's loop goes over: the key tiles a block of queries attends to or, backward,
-    /// the query tiles that attend to a block of keys, in all heads that share it. Only a window bounds them, where the
-    /// queries' places among the keys are their own (a cache's lie past its earlier keys, at any place in a tile).
+    /// the query tiles that attend to a block of keys, in all heads that share it.
     pub(super) fn most_tiles(&self) -> u32 {
         if self.surface.cache.is_some() {
-            return u32::MAX;
+            // A variable prefix can place the left edge at the last
+            // key in a tile. Split only after rounding it down.
+            let AttentionMask::SlidingWindow { window_size } = self.walk_mask() else {
+                return u32::MAX;
+            };
+            let tile = u64::from(self.block_kv);
+            let keys = u64::from(window_size) + u64::from(self.tile_tokens()) - 1;
+            let tiles = (keys + tile - 1).div_ceil(tile * u64::from(self.kv_splits.max(1)));
+            return tiles.min(u64::from(u32::MAX)) as u32;
         }
         max_walked_tiles_for_mask(
             self.walks_keys(),
@@ -718,7 +725,7 @@ pub struct PlannedAttentionKernel {
     pub threads_per_block: u32,
     pub uses_tma: bool,
     pub normalized_spec: AttentionCodegenSpec,
-    walk: Option<crate::codegen::inst::WalkExtent>,
+    samples: crate::codegen::inst::AuditSamples,
 }
 
 /// Validates, legalizes, and derives the formal kernel ABI for a Stage 4 prefill attention kernel
@@ -898,7 +905,7 @@ pub fn plan_attention_with_facts(
         };
         let delta_plan = legalize_nvidia_request_with_facts(delta_req, facts)
             .map_err(AttentionPlanError::Legalize)?;
-        let (mut formal_abi, walk) =
+        let (mut formal_abi, samples) =
             build_attention_formal_abi(&normalized_spec, &delta_plan, delta_smem, delta_threads, false)
                 .map_err(EmitError::<AttentionPlanError>::Internal)?;
         let heads = if normalized_spec.surface.layout == AttentionLayout::Bshd {
@@ -919,7 +926,7 @@ pub fn plan_attention_with_facts(
             threads_per_block: delta_threads,
             uses_tma: false,
             normalized_spec,
-            walk,
+            samples,
         });
     }
     let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
@@ -962,7 +969,7 @@ pub fn plan_attention_with_facts(
                 .map_err(AttentionPlanError::Legalize)?;
         }
     }
-    let (formal_abi, walk) = build_attention_formal_abi(
+    let (formal_abi, samples) = build_attention_formal_abi(
         &normalized_spec,
         &plan,
         smem_bytes,
@@ -978,7 +985,7 @@ pub fn plan_attention_with_facts(
         threads_per_block,
         uses_tma,
         normalized_spec,
-        walk,
+        samples,
     })
 }
 
@@ -1028,7 +1035,7 @@ pub fn emit_attention_ptx_with_facts(
     };
 
     let emitter = if spec.backward() { Emitter::AttentionBackward } else { Emitter::AttentionForward };
-    kernel.body.samples.walk = planned.walk;
+    kernel.body.samples = planned.samples;
     certify_kernel(emitter, facts, plan, tmem_columns, kernel, planned.formal_abi)
 }
 
@@ -1065,7 +1072,7 @@ fn build_attention_formal_abi(
     smem_bytes: u32,
     threads_per_block: u32,
     uses_tma: bool,
-) -> Result<(crate::codegen::abi::FormalKernelAbi, Option<crate::codegen::inst::WalkExtent>), String> {
+) -> Result<(crate::codegen::abi::FormalKernelAbi, crate::codegen::inst::AuditSamples), String> {
     use crate::codegen::abi::{
         AliasRule, DimConstraint as Dim, FormalBufferSpec, FormalKernelAbi, FormalParamRole as Role, GridDimRule,
         ScalarParamRule, derive_expected_head_tma_spec, derive_expected_tma_spec, dtype_bit, mma_dtype_mask,
@@ -1276,8 +1283,10 @@ fn build_attention_formal_abi(
     // A cache's keys span its reach: a row of the table's pages (of a size the validation holds to 16 bits), or its
     // rows' keys.
     let pages = surface.cache.and_then(|cache| cache.pages);
-    let bits_at = (args.len() + surface.spans.map_or(0, |spans| 2 + 2 * usize::from(spans.ids))) as u8;
-    let table = (args.len() + 1 + surface.spans.map_or(0, |spans| 2 + 2 * usize::from(spans.ids) + usize::from(spans.bits))) as u8;
+    let bounds = args.len() as u8;
+    let bits_at = bounds + surface.spans.map_or(0, |spans| 2 + 2 * u8::from(spans.ids));
+    let lengths = bits_at + u8::from(surface.spans.is_some_and(|s| s.bits));
+    let table = lengths + 1;
     let seq_kv = match pages {
         Some(pages) => Dim::MulDivArgDim { arg: table, dim: 1, mul: pages.size as u16, div: 1 },
         None => Dim::EqArgDim { arg: k, dim: 1 },
@@ -1545,6 +1554,7 @@ fn build_attention_formal_abi(
         }
     }
 
+    let mut samples = crate::codegen::inst::AuditSamples::default();
     let (grid_rules, required_cluster) = if forward {
         // Packed, a tile of queries for each group of a key head's query heads; each part of the keys its own CTAs.
         // Cache decodes place batch rows on `grid.x` (up to `CUDA_MAX_GRID_X`) and query tiles on `grid.y`.
@@ -1576,6 +1586,7 @@ fn build_attention_formal_abi(
             1
         };
         let gqa_splits = spec.bwd_gqa_splits();
+        samples.extra_x_roles = ctas - 1;
         (
             [
                 GridDimRule::CeilDivArgDim { arg: k, dim: 1, div: spec.block_kv, mul: ctas },
@@ -1601,14 +1612,25 @@ fn build_attention_formal_abi(
     }
 
     // The ABI counts pages while the ring advances by KV tiles per
-    // split. Its refill requires one more tile than the resident stages.
-    let walk = surface.cache.map(|cache| {
-        let keys = u64::from(spec.stages + 1) * u64::from(spec.block_kv) * u64::from(spec.kv_splits.max(1));
+    // split. Conversion consumes the preceding code tile, so exercise
+    // the first refill in the loop as well as in the final drain.
+    samples.walk = surface.cache.map(|cache| {
+        // The shortest length reaching tile t of split zero is
+        // (t - 1) * splits * Bkv + 1. A window that only reaches t
+        // by straddling a tile boundary can walk it at this length.
+        let turns = spec.stages + 1 + u32::from(cache.codes.is_some());
+        let tiles = turns.min(spec.most_tiles());
+        let stride = u64::from(spec.block_kv) * u64::from(spec.kv_splits.max(1));
+        let keys = (u64::from(tiles - 1) * stride + 1).min(i32::MAX as u64);
         let (arg, elements) = match cache.pages {
             Some(pages) => (table, keys.div_ceil(u64::from(pages.size))),
             None => (k, keys),
         };
-        crate::codegen::inst::WalkExtent { arg, dim: 1, elements }
+        crate::codegen::inst::WalkExtent {
+            arg, elements, lengths, keys: keys as u32,
+            spans: surface.spans.map(|_| bounds),
+            bits: surface.spans.filter(|s| s.bits).map(|_| bits_at),
+        }
     });
     Ok((FormalKernelAbi {
         param_roles: roles,
@@ -1626,7 +1648,7 @@ fn build_attention_formal_abi(
         subbyte_fp4: spec.dtype.is_block_scaled_fp4(),
         starts: Default::default(),
         ptx_blake3: [0u8; 32],
-    }, walk))
+    }, samples))
 }
 
 /// The scratch a backward gathers its bias's gradient in (`AttentionSurface::gathers_bias_grads`): `f32`, a row of the
@@ -7528,7 +7550,8 @@ mod tests {
                     }
                 }
             }
-            for (kv_splits, stages) in [(1u32, 2u32), (8u32, 2u32), (16u32, 2u32)] {
+            for (kv_splits, page) in [(1, 64), (8, 64), (16, 64), (32, 1)] {
+                let stages = 2;
                 let fp8_paged = AttentionCodegenSpec {
                     symbol: format!("rime_attn_fp8_kv_{sm:?}_sp{kv_splits}_st{stages}"),
                     target_sm: sm,
@@ -7550,9 +7573,9 @@ mod tests {
                     surface: AttentionSurface {
                         layout: AttentionLayout::Bshd,
                         heads: 16,
-                        spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
+                        spans: (page > 1).then_some(KeySpans { runs: 1, ids: false, bits: true }),
                         cache: Some(KeyCache {
-                            pages: Some(super::surface::Pages { size: 64, head_major: true }),
+                            pages: Some(super::surface::Pages { size: page, head_major: true }),
                             sources: false,
                             partials: kv_splits > 1,
                             codes: Some(Codes { kind: CodeKind::E4m3, scales: CodeScales::Token }),

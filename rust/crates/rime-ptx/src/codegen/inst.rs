@@ -2455,6 +2455,8 @@ pub struct PtxBody {
 pub(super) struct AuditSamples {
     /// Blocks containing the boundaries of a cooperative fold.
     pub fold_blocks: Vec<u32>,
+    /// Distinct roles on the innermost grid axis beyond its first.
+    pub extra_x_roles: u32,
     /// An extent that walks a ring past its first lap, in the units
     /// of a caller-supplied buffer dimension.
     pub walk: Option<WalkExtent>,
@@ -2463,8 +2465,11 @@ pub(super) struct AuditSamples {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct WalkExtent {
     pub arg: u8,
-    pub dim: u8,
     pub elements: u64,
+    pub lengths: u8,
+    pub keys: u32,
+    pub spans: Option<u8>,
+    pub bits: Option<u8>,
 }
 
 impl PtxBody {

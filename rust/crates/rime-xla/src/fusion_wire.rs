@@ -72,49 +72,33 @@ fn row_major_layout(rank: usize) -> Vec<u32> {
 /// [`plan_region`] at those exact shapes, attributes, and hardware target, returning `Some(plan)`
 /// iff accepted.
 pub fn plan_replacement(target: DeviceTarget, rep: &Replacement) -> Option<RegionPlanResponse> {
-    let operands = rep
-        .operands
-        .iter()
-        .map(|s| {
-            Some(TensorDesc {
-                dtype: fusion_dtype_to_wire(s.dtype)?,
-                dims: s.composite_dims.clone(),
-                minor_to_major: row_major_layout(s.composite_dims.len()),
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let results = rep
-        .results
-        .iter()
-        .map(|s| {
-            Some(TensorDesc {
-                dtype: fusion_dtype_to_wire(s.dtype)?,
-                dims: s.composite_dims.clone(),
-                minor_to_major: row_major_layout(s.composite_dims.len()),
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let attrs = rep
-        .attrs
-        .iter()
-        .map(|(k, v)| (k.clone(), fusion_attr_to_wire(v)))
-        .collect();
-    let has_inplace_accumulator = rep.attrs.iter().any(|(k, v)| {
-        matches!((k.as_str(), v), ("inplace", AttrVal::Bool(true)))
-    });
-    let plan_req = RegionPlanRequest {
-        target,
-        composite_name: rep.composite_name.clone(),
-        composite_version: 1,
-        operands,
-        results,
-        attrs,
-        has_inplace_accumulator,
-    };
-    match plan_region(&plan_req) {
+    let request = replacement_request(target, rep)?;
+    match plan_region(&request) {
         Ok(PlanOutcome::Accepted(plan)) => Some(plan),
         Ok(PlanOutcome::Declined(_)) | Err(_) => None,
     }
+}
+
+fn replacement_request(target: DeviceTarget, rep: &Replacement) -> Option<RegionPlanRequest> {
+    let tensors = |slots: &[SlotShape]| {
+        slots.iter().map(|s| Some(TensorDesc {
+            dtype: fusion_dtype_to_wire(s.dtype)?,
+            dims: s.composite_dims.clone(),
+            minor_to_major: row_major_layout(s.composite_dims.len()),
+        })).collect::<Option<Vec<_>>>()
+    };
+    let has_inplace_accumulator = rep.attrs.iter().any(|(k, v)| {
+        matches!((k.as_str(), v), ("inplace", AttrVal::Bool(true)))
+    });
+    Some(RegionPlanRequest {
+        target,
+        composite_name: rep.composite_name.clone(),
+        composite_version: 1,
+        operands: tensors(&rep.operands)?,
+        results: tensors(&rep.results)?,
+        attrs: rep.attrs.iter().map(|(key, value)| (key.clone(), fusion_attr_to_wire(value))).collect(),
+        has_inplace_accumulator,
+    })
 }
 
 /// Returns whether [`plan_region`] accepts `rep` at its exact shapes, attributes, and `target`.
@@ -2358,7 +2342,36 @@ mod tests {
         );
     }
 
-    /// Row 20596: MoE `dX_gate + dX_up` (`rime.grouped_gmm` f32 + dead `dX_gate` f32) lowers to
+    #[test]
+    fn bound_add_keeps_the_split_sums_and_updates_only_in_the_finish() {
+        let target = sm103_target();
+        let mut graph = Graph::default();
+        let operands: Vec<_> = [[64, 4096], [2048, 4096], [64, 2048]].into_iter().enumerate()
+            .map(|(i, dims)| graph.push_node(Op::Parameter(i as u32), vec![], vec![Shape::new(FusionDtype::Bf16, dims)]).1[0])
+            .collect();
+        let attrs = vec![("hook".into(), AttrVal::Str("h1 l1;s bf16 * *;side 0;lane 0;add 0 1;o 2 bf16".into()))];
+        let op = Op::Composite { name: "rime.gemm".into(), version: 1, attrs };
+        let (_, y) = graph.push_node(op, operands, vec![Shape::new(FusionDtype::Bf16, [64, 2048])]);
+        graph.outputs = y;
+        let planned = |g: &Graph, deterministic| {
+            let options = RewriteOptions { deterministic, ..RewriteOptions::default() };
+            let replacements = rewrite_graph_admitted(g, target, &options).unwrap().replacements;
+            let request = replacement_request(target, replacements.first()?)?;
+            Some(crate::plan::plan_region_with_output_dims(&request).unwrap())
+        };
+        let auto = planned(&graph, false).unwrap();
+        assert!(auto.splits.unwrap() > 1);
+        let PlanOutcome::Accepted(plan) = auto.outcome else { panic!("unadmitted product") };
+        assert_eq!(plan.output_aliases, vec![OutputAlias { result_index: 0, operand_index: 2 }]);
+        assert_eq!(plan.scratch_buffers[0].size_bytes, 64 * 2048 * 4);
+        assert_eq!(planned(&graph, true).unwrap().splits, Some(1));
+        let Op::Composite { attrs, .. } = &mut graph.nodes.last_mut().unwrap().op else { unreachable!() };
+        attrs.push(("requested_splits".into(), AttrVal::I64(3)));
+        assert_eq!(planned(&graph, false).unwrap().splits, Some(3));
+        assert!(planned(&graph, true).is_none());
+    }
+
+    /// MoE `dX_gate + dX_up` (`rime.grouped_gmm` f32 + dead `dX_gate` f32) lowers to
     /// native in-place `accumulate=true` with `output_aliases = [0 -> 3]` (saving a full `[M, N]`
     /// buffer allocation), while a live/escaping `dX_gate` stays on an out-of-place epilogue hook.
     #[test]
@@ -2437,36 +2450,11 @@ mod tests {
             "in-place accumulate must not emit an epilogue hook: {:?}",
             rep.attrs
         );
-        let make_plan_req = |attrs: Vec<(String, crate::wire::AttrValue)>, has_inplace: bool| RegionPlanRequest {
-            target,
-            composite_name: rep.composite_name.clone(),
-            composite_version: 1,
-            operands: rep
-                .operands
-                .iter()
-                .map(|s| TensorDesc {
-                    dtype: fusion_dtype_to_wire(s.dtype).expect("wire dtype"),
-                    dims: s.composite_dims.clone(),
-                    minor_to_major: row_major_layout(s.composite_dims.len()),
-                })
-                .collect(),
-            results: rep
-                .results
-                .iter()
-                .map(|s| TensorDesc {
-                    dtype: fusion_dtype_to_wire(s.dtype).expect("wire dtype"),
-                    dims: s.composite_dims.clone(),
-                    minor_to_major: row_major_layout(s.composite_dims.len()),
-                })
-                .collect(),
-            attrs,
-            has_inplace_accumulator: has_inplace,
+        let request = replacement_request(target, rep).unwrap();
+        let rep_wire_attrs = request.attrs.clone();
+        let make_plan_req = |attrs, has_inplace_accumulator| RegionPlanRequest {
+            attrs, has_inplace_accumulator, ..request.clone()
         };
-        let rep_wire_attrs: Vec<_> = rep
-            .attrs
-            .iter()
-            .map(|(k, v)| (k.clone(), fusion_attr_to_wire(v)))
-            .collect();
         // With explicit `inplace=true`, `plan_region` emits `output_aliases = [0 -> 3]` whether
         // the caller also sets `has_inplace_accumulator` or passes only `attrs` (e.g. PJRT).
         for has_inplace in [false, true] {

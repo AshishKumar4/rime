@@ -1392,7 +1392,8 @@ fn match_inplace_accumulate(
 /// must read the same single element and round only after adding it.
 fn element_add(prog: &HookProgram, dtype: Dtype) -> bool {
     let ([out], [side]) = (prog.outputs(), prog.sides()) else { return false };
-    if prog.lanes() != 1 || out.summed.is_some() || side.index != HookIndex::ELEMENT
+    if prog.lanes() != 1 || prog.lane_kind(0) != rime_ptx::codegen::hooks::Kind::F32
+        || out.summed.is_some() || side.index != HookIndex::ELEMENT
         || side.dtype != out.dtype || Some(out.dtype) != dtype.to_hook_dtype()
     {
         return false;
@@ -1441,6 +1442,8 @@ fn reuse_add_operand(
 
     let mut kept = Vec::with_capacity(attrs.len() + 2);
     let mut trailing = 0;
+    let deterministic = name == "rime.gemm" && options.deterministic;
+    let mut splits = 0;
     for (key, value) in attrs {
         match (key.as_str(), value) {
             ("hook", _) | ("accumulate", AttrVal::Bool(false)) => continue,
@@ -1450,8 +1453,10 @@ fn reuse_add_operand(
             ("prologue_a" | "prologue_b", AttrVal::Str(text)) => {
                 trailing += HookProgram::parse(text).ok()?.sides().len();
             }
-            ("requested_splits", AttrVal::I64(0 | 1)) if name == "rime.gemm" => continue,
-            ("requested_splits", _) => return None,
+            ("requested_splits", AttrVal::I64(n)) if deterministic => {
+                splits = u32::try_from(*n).ok()?;
+                continue;
+            }
             ("accurate", _) if options.accurate => continue,
             _ => {}
         }
@@ -1465,10 +1470,10 @@ fn reuse_add_operand(
     {
         return None;
     }
-    // Hooked dense products always accumulate the entire K range
-    // before applying the element program. Preserve that order.
-    if name == "rime.gemm" {
-        kept.push(("requested_splits".to_owned(), AttrVal::I64(1)));
+    // Either representation can finish split FP32 sums by adding
+    // the operand. Keep the caller's split policy in both cases.
+    if deterministic {
+        kept.push(("requested_splits".to_owned(), AttrVal::I64(deterministic_splits(splits)?.into())));
     }
     if options.accurate {
         kept.push(("accurate".to_owned(), AttrVal::Bool(true)));

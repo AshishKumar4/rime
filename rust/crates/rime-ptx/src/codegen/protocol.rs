@@ -510,6 +510,7 @@ fn solve(abi: &FormalKernelAbi, free: &[(DimRef, u64)]) -> Option<[Vec<[u64; 5]>
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Integers {
     Each(Pattern),
+    Walk(crate::codegen::inst::WalkExtent),
     /// 0 in the first integer operand and the largest in every one past it: bounds `[start, end)` in the first two then
     /// hold every element, however late their place (lengths past every end, a cache's keys a row of its table's pages
     /// holds among them), while the operands past them agree, as ids that must match do, and hold bits.
@@ -524,9 +525,18 @@ impl Integers {
     const ZERO: Self = Self::Each(Pattern::Constant(0));
     const LARGEST: Self = Self::Each(Pattern::Constant(i32::MAX as u32));
 
-    fn pattern(self, before: usize) -> Pattern {
+    fn pattern(self, arg: usize, before: usize) -> Pattern {
         match self {
             Self::Each(pattern) => pattern,
+            Self::Walk(walk) => Pattern::Constant(if arg == usize::from(walk.lengths)
+                || walk.spans.is_some_and(|start| arg == usize::from(start) + 1)
+            {
+                walk.keys
+            } else if walk.bits.map(usize::from) == Some(arg) {
+                u32::MAX
+            } else {
+                0
+            }),
             Self::Raised => Pattern::Constant(if before == 0 { 0 } else { i32::MAX as u32 }),
             Self::RaisedIndexed => Pattern::Constant(if before == 1 || before == 2 { i32::MAX as u32 } else { 0 }),
         }
@@ -536,6 +546,8 @@ impl Integers {
 /// Which contents of integer operands and free scalars a shape is launched with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Values {
+    /// Exact length, covering spans and valid page indices for a cache walk.
+    Walk(crate::codegen::inst::WalkExtent),
     /// One set that gives the kernel work to do.
     Ordinary,
     /// The same integer everywhere, for few CTAs: one group of everything, or lengths past every end.
@@ -640,7 +652,7 @@ fn build_launch(
         let count = contract.checked_numel().unwrap_or(0);
         let words = integers.and_then(|ints| {
             (is_arg && is_integer(contract.dtype)).then(|| {
-                let pattern = ints.pattern(integers_before);
+                let pattern = ints.pattern(i, integers_before);
                 integers_before += 1;
                 Words { count, pattern }
             })
@@ -1502,13 +1514,16 @@ impl Audit<'_> {
         if let Some(walk) = self.kernel.body.samples.walk
             && (self.missed().is_some() || !self.coverage.pipelines.turned_over())
         {
-            let at = arg_dim(walk.arg, walk.dim);
-            let Some(i) = self.free.iter().position(|d| d.at == at) else {
-                return Err(format!("walk extent does not name a free dimension: {walk:?}"));
-            };
             let mut long = vec![Extent::Whole(1); dims];
-            long[i] = Extent::Elements(walk.elements);
-            self.run_shapes(&[(long, Values::Uniform)])?;
+            for (arg, size) in std::iter::once((walk.arg, walk.elements))
+                .chain(walk.bits.map(|arg| (arg, u64::from(walk.keys.div_ceil(32)))))
+            {
+                let Some(i) = self.free.iter().position(|dim| dim.at == arg_dim(arg, 1)) else {
+                    return Err(format!("walk extent does not name a free dimension: {walk:?}"));
+                };
+                long[i] = Extent::Elements(size);
+            }
+            self.run_shapes(&[(long, Values::Walk(walk))])?;
         }
         // A grid the ABI fixes shares out any number of tiles, one CTA taking every `ctas`-th.
         let fixed = |rule: &GridDimRule| match rule {
@@ -2056,11 +2071,8 @@ impl Audit<'_> {
     /// both ends: for a causal walk the first tile can take many steps
     /// while its last takes just one. Each cluster covers `stride` CTAs.
     fn samples(&self, axis: usize, stride: u32, count: u32, per_axis: u32) -> (u32, u32) {
-        let mul = match self.abi.grid_rules[axis] {
-            GridDimRule::CeilDivArgDim { mul, .. } | GridDimRule::CeilDivArgDimClamped { mul, .. } => mul,
-            _ => 1,
-        };
-        let roles = mul / gcd(mul.into(), stride.into()) as u32;
+        let extra = if axis == 0 { self.kernel.body.samples.extra_x_roles } else { 0 };
+        let roles = 1 + extra / stride;
         ((per_axis - 1).max(roles).min(count), count.saturating_sub(roles))
     }
 
@@ -2156,6 +2168,7 @@ impl Audit<'_> {
         let raised_indexed = (integer_operands > 2).then_some(Integers::RaisedIndexed);
         let contents = match (steered, values) {
             (false, _) => vec![Integers::ZERO],
+            (true, Values::Walk(walk)) => vec![Integers::Walk(walk)],
             (true, Values::Ordinary) => vec![split(most)],
             (true, Values::Uniform) => [Integers::ZERO, Integers::LARGEST].into_iter().chain(raised).collect(),
             (true, Values::All) => [
@@ -2182,7 +2195,7 @@ impl Audit<'_> {
             _ => &[1.0],
         };
         let clusters = match values {
-            Values::Uniform => SWEPT_CLUSTERS_PER_AXIS,
+            Values::Uniform | Values::Walk(_) => SWEPT_CLUSTERS_PER_AXIS,
             Values::Ordinary | Values::All => CLUSTERS_PER_AXIS,
         };
         let swept_clusters = if self
@@ -2606,6 +2619,10 @@ mod tests {
             };
             let spec = AttentionCodegenSpec::decoding("split_decode".into(), target_sm, &req, &plan, surface);
             emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("{target_sm:?} split {splits}: {e}"));
+            if indexed {
+                let window = AttentionMask::SlidingWindow { window_size: 2048 };
+                emit_attention_ptx(&AttentionCodegenSpec { mask: window, ..spec }).unwrap();
+            }
         }
     }
 
