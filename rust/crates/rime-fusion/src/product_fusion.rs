@@ -1522,7 +1522,7 @@ const fn target_mma_to_hook_dtype(dt: MmaDType) -> Option<rime_ptx::codegen::hoo
 mod tests {
     use super::*;
     use crate::ir::Shape;
-    use rime_ptx::codegen::ir::TargetSm;
+    use rime_facts::TargetSm;
 
     #[test]
     fn lossless_cast_roundtrip_prologues_strip_without_disabling_tma() {
