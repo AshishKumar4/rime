@@ -7931,9 +7931,13 @@ mod tests {
                     Hooks { a: read.then_some(reads), ..Hooks::default() },
                 )
                 .unwrap();
-                // An operand read through a program is staged through it, and so is the other beside it; else TMA loads
-                // the operand no table gathers, its rows whole 16-byte pieces, on Hopper and Blackwell.
-                let tma_loads = usize::from(!read && target_sm != TargetSm::Sm89);
+                // Each ungathered, unhooked operand with 16-byte-aligned rows stages via TMA on Hopper/Blackwell;
+                // a hooked operand (`read`) stages via its copier independently of the other operand (`d06f0714`).
+                let tma_loads = if target_sm == TargetSm::Sm89 {
+                    0
+                } else {
+                    usize::from(!gather_a && !read) + usize::from(!gather_b)
+                };
                 assert_eq!(kernel.formal_abi.tma_expectations.len(), tma_loads, "{target_sm:?} {gather_mode:?}");
                 let GridDimRule::Fixed(grid_x) = kernel.formal_abi.grid_rules[0] else { panic!("a fixed grid") };
                 let mut params = tgmm_operands(&kernel, [a_rows, x_rows], [n, k], 2);
