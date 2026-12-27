@@ -6404,6 +6404,9 @@ fn build_mma_sync_attn_kernel(
                 body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_b0, %r_b1}, [%r_ld_b];".into());
                 emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
                 emit_split_products(body, spec.dtype, [&s0, &s1, &s2, &s3]);
+                if (g + 1) % 4 == 0 || g + 1 == s_groups {
+                    body.push("bar.sync 0;".into());
+                }
             }
             body.extend([
                 format!("add.u32 %r_sp_k, %r_sp_k, {mk_bytes};"),
@@ -6555,6 +6558,9 @@ fn build_mma_sync_attn_kernel(
                 if split {
                     emit_tf32_split(body, &["%r_b0", "%r_b1"], "%r_sb");
                     emit_split_products(body, spec.dtype, [&d0, &d1, &d2, &d3]);
+                    if (n_tile + 1) % 4 == 0 || n_tile + 1 == o_n_tiles {
+                        body.push("bar.sync 0;".into());
+                    }
                 } else {
                     body.push(mma_op(&p_regs_arg, &d0, &d1, &d2, &d3, &d0, &d1, &d2, &d3));
                 }
