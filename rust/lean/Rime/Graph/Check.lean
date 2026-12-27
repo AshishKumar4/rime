@@ -1529,7 +1529,7 @@ private theorem assembled_eq {k : ℕ} (stores : List (ℕ × (ℕ × ℕ)))
     by_cases h : k ∈ bytesOf span
     · simp [assembled, h]
     · have tail := (Finset.mem_union.mp covered).resolve_left h
-      simpa only [assembled, if_neg h] using ih tail
+      simpa only [assembled, ite_eq_right h] using ih tail
 
 /-- When a scan's writes before the first observer cover its buffer,
 an accepted graph orders every one of them before the observation.
