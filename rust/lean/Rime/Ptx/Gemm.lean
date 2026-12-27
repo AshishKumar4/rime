@@ -7157,12 +7157,12 @@ private theorem weight_only_tcgen05_stage_and_trailer_spec
       | .Ok t =>
         t.2.2.1.val > 0 ∧ t.2.2.1.val % 1024 = 0 ∧ 3072 ≤ t.2.2.2.1.val ⦄ := by
   unfold codegen.gemm.plan.weight_only_tcgen05_stage_and_trailer
-  have hnew : rime_cute.storage.SmemStorage.new 128#u32 =
+  have hnew : rime_ptx.rime_cute.storage.SmemStorage.new 128#u32 =
       ok (.Ok { «end» := 0#u32, alignment := 128#u32 }) := by
-    simp [rime_cute.storage.SmemStorage.new]
+    simp [rime_ptx.rime_cute.storage.SmemStorage.new]
   rw [hnew]
   simp only [bind_ok]
-  let stage0 : rime_cute.storage.SmemStorage := { «end» := 0#u32, alignment := 128#u32 }
+  let stage0 : rime_ptx.rime_cute.storage.SmemStorage := { «end» := 0#u32, alignment := 128#u32 }
   have hsok : PtxSmemStorageOk stage0 128 := ⟨rfl, by decide, by decide⟩
   apply gemm_spec_bind_prod2 (ptx_smem_storage_tile_spec stage0 tile_n tile_k 2#u32 hsok)
   intro r1 stage1 hr1
