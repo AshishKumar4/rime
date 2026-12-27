@@ -516,18 +516,26 @@ impl Loaded for Interactive {
         let (instance, available) = if self.team.distributed() {
             let mut candidates = std::mem::take(&mut *lock(&self.idle));
             let ids: Vec<_> = candidates.iter().map(|(id, _)| *id).collect();
-            let instance = invocation.instance(&ids)?;
+            let instance = match invocation.instance(&ids) {
+                Ok(instance) => instance,
+                Err(why) => {
+                    lock(&self.idle).extend(candidates);
+                    return Err(why);
+                }
+            };
             let chosen = ids.iter().position(|&id| id == instance).map(|i| candidates.swap_remove(i).1);
             lock(&self.idle).extend(candidates);
             (instance, chosen)
         } else {
             (0, lock(&self.idle).pop().map(|(_, program)| program))
         };
+        let global = invocation.transfers(&self.team);
         let program = match available {
             Some(program) => program,
-            None => CudaProgram::load(&self.compiled, self.devices.clone(), self.order.clone(), &self.team, instance)?,
+            None => CudaProgram::load(&self.compiled, self.devices.clone(), self.order.clone(), &self.team, instance)
+                .inspect_err(|_| { if let Some(owners) = &global { owners.fail(); } })?,
         };
-        let result = program.submit(runs, invocation.transfers(&self.team));
+        let result = program.submit(runs, global);
         if result.is_ok() {
             lock(&self.idle).push((instance, program));
         }
@@ -1187,7 +1195,7 @@ impl CudaProgram {
                     Ok(data.into_iter().map(Arc::unwrap_or_clone).collect())
                 };
                 graph.get_mut().unwrap_or_else(PoisonError::into_inner)
-                    .coordinate_distributed(peer.own() as usize, exchange).map_err(failed)?;
+                    .coordinate_distributed(peer.own() as usize, team.ranks(), exchange).map_err(failed)?;
             }
             Ok(part)
         })?;
@@ -1865,7 +1873,7 @@ mod tests {
                         let mut target = cuda.target.clone();
                         target.devices = vec![0, 1];
                         target.peers.retain(|&(a, b)| a < 2 && b < 2);
-                        let devices = cuda.devices.chunks_exact(2).nth(process as usize).unwrap().to_vec();
+                        let devices = cuda.devices.as_chunks::<2>().0[process as usize].to_vec();
                         let local = Cuda { target, devices, order: Arc::default() };
                         Client::join(Box::new(local), process, 2, None, &store).unwrap()
                     };

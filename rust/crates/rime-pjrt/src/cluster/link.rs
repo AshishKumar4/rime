@@ -88,7 +88,7 @@ impl Hub {
             };
             let mut hub = lock(hub);
             if q.owners.iter().any(|id| hub.left.contains(id)) {
-                if !matches!(q.message, Message::Leave { .. }) { reply(Err(closed())); }
+                if matches!(q.message, Message::Gather { .. }) { reply(Err(closed())); }
                 continue;
             }
             let (_, room) = hub.rooms.entry(q.session.clone()).or_insert_with(|| {
@@ -266,7 +266,7 @@ impl Session {
         self.link.post(Question { session: self.id.clone(), owners: self.owners.clone(), ticket, rank, message })
     }
 
-    pub(crate) fn leave(&self, rank: u32, message: Message) {
+    pub(crate) fn notify(&self, rank: u32, message: Message) {
         let _ = self.post(rank, message, 0);
     }
 

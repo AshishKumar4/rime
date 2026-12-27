@@ -832,7 +832,9 @@ pub(crate) fn interfaces() -> Result<Vec<String>, Error> {
             let ip = match i32::from((*entry.ifa_addr).sa_family) {
                 libc::AF_INET => {
                     let addr = (*entry.ifa_addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr;
-                    IpAddr::V4(Ipv4Addr::from(addr.to_ne_bytes()))
+                    let ip = Ipv4Addr::from(addr.to_ne_bytes());
+                    if ip.is_link_local() { continue; }
+                    IpAddr::V4(ip)
                 }
                 libc::AF_INET6 => {
                     let addr = (*entry.ifa_addr.cast::<libc::sockaddr_in6>()).sin6_addr;

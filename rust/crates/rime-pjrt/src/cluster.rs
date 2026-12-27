@@ -323,7 +323,7 @@ pub struct Invocation {
 impl Drop for Invocation {
     fn drop(&mut self) {
         if let Some((across, entry)) = self.entry.take() {
-            entry.leave(across.process, Message::Leave { failed: true });
+            entry.notify(across.process, Message::Leave { failed: true });
         }
     }
 }
@@ -336,7 +336,7 @@ impl Invocation {
         let group = (0..across.participants.len() as u32).collect();
         let message = Message::Gather { group, result: Some(self.launch as usize), mine };
         let answer = entry.submit(across.process, message, ordered);
-        entry.leave(across.process, Message::Leave { failed: answer.is_err() });
+        entry.notify(across.process, Message::Leave { failed: answer.is_err() });
         answer
     }
 
@@ -350,7 +350,7 @@ impl Invocation {
         let mine = idle.iter().flat_map(|id| id.to_le_bytes()).collect();
         let (all, _) = self.agree(mine, false)?;
         Ok(idle.iter().copied().filter(|id| {
-            all.iter().all(|list| list.chunks_exact(8).any(|bytes| bytes == id.to_le_bytes()))
+            all.iter().all(|list| list.as_chunks::<8>().0.contains(&id.to_le_bytes()))
         }).min().unwrap_or(self.turn))
     }
 
@@ -367,24 +367,27 @@ pub struct Transfers {
 }
 
 impl Transfers {
-    pub fn ready(&self, local: usize, group: &[usize], piece: usize) -> Result<Permit, Error> {
+    pub fn ready(&self, local: usize, group: &[usize], piece: usize) -> Result<Option<Permit>, Error> {
+        if self.failed.load(Ordering::Acquire) { return Err(crate::exchange::left_alone()); }
+        let first = group.iter().find_map(|&rank| self.ranks.binary_search(&(rank as u32)).ok());
         let group = group.iter().map(|&rank| rank as u32).collect();
         let message = Message::Gather { group, result: Some(piece), mine: vec![] };
-        let (_, permit) = self.session.submit(self.ranks[local], message, true)?;
-        permit.ok_or_else(|| Error::internal("no grant for a distributed submission"))
+        let (_, permit) = self.session.submit(self.ranks[local], message, first == Some(local))?;
+        Ok(permit)
     }
 
     pub fn fail(&self) {
         if !self.failed.swap(true, Ordering::AcqRel) {
-            for &rank in &self.ranks { self.session.leave(rank, Message::Leave { failed: true }); }
+            // A sibling can still be inside a callback. Keep its
+            // membership until the last local worker has returned.
+            self.session.notify(self.ranks[0], Message::Cancel);
         }
     }
 }
 
 impl Drop for Transfers {
     fn drop(&mut self) {
-        if !self.failed.load(Ordering::Acquire) {
-            for &rank in &self.ranks { self.session.leave(rank, Message::Leave { failed: false }); }
-        }
+        let failed = self.failed.load(Ordering::Acquire);
+        for &rank in &self.ranks { self.session.notify(rank, Message::Leave { failed }); }
     }
 }

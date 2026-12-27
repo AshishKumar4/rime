@@ -685,7 +685,7 @@ impl Executable {
             } else {
                 let memory = args[nth].memory.read().unwrap_or_else(PoisonError::into_inner);
                 let of = memory.clone();
-                if transfers.is_empty() {
+                if transfers.is_empty() && !invocation.distributed() {
                     reading.push(memory);
                 } else {
                     let holds = &args[nth].holds;

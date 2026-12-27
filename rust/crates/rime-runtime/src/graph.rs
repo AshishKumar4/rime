@@ -385,7 +385,7 @@ pub(crate) struct Executable {
     /// Null until the graph is complete.
     launchable: sys::CUgraphExec,
     /// Participating ranks in this uninterrupted piece of a host replay.
-    participants: Option<Arc<[usize]>>,
+    participants: Option<Participants>,
     boundary: usize,
     /// The kernels its nodes launch.
     functions: Vec<Arc<EntryPoint>>,
@@ -578,22 +578,24 @@ impl Rendezvous {
         unsafe { sys::cuGraphLaunch(exec.launchable, queue.raw().cu_stream()) }.result()
     }
 
-    fn submit(&self, rank: usize, run: &Arc<Run>, nth: usize, group: &Arc<[usize]>) -> Result<(), RuntimeError> {
-        if let Some(admit) = &self.distributed {
-            let _grant = admit(rank, group, run.executables[nth].boundary)?;
-            let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
-            return self.enqueue(rank, run, nth).map_err(RuntimeError::from);
-        }
+    fn submit(&self, rank: usize, run: &Arc<Run>, nth: usize, members: &Participants) -> Result<(), RuntimeError> {
+        let boundary = run.executables[nth].boundary;
+        // All local arrivals retain their grants until the last one
+        // has enqueued the complete local batch under the same lock
+        // used by programs that never leave this process.
+        let _grant = self.distributed.as_ref().map(|admit| admit(rank, &members.global, boundary)).transpose()?;
+        let group = &members.local;
         let stopped = || RuntimeError::Peer { rank };
         let mut pending = self.arrivals.lock().unwrap_or_else(PoisonError::into_inner);
         let arrivals = pending.as_mut().ok_or_else(stopped)?;
         arrivals[rank] = Some((run.clone(), nth));
         // A participant may still be waiting in an earlier, overlapping
-        // group. Object identity names the shared control boundary as
-        // well as the component, independently of local executable IDs.
-        let here = |&r: &usize| arrivals[r].as_ref()
-            .and_then(|(run, nth)| run.executables[*nth].participants.as_ref())
-            .is_some_and(|other| Arc::ptr_eq(group, other));
+        // group. The logical boundary is independent of per-rank
+        // executable numbering and CUDA graph object identity.
+        let here = |&r: &usize| arrivals[r].as_ref().is_some_and(|(run, nth)| {
+            let other = &run.executables[*nth];
+            other.boundary == boundary && other.participants.as_ref().is_some_and(|p| p.global == members.global)
+        });
         if group.iter().all(here) {
             let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
             for &r in group.iter() {
@@ -1017,7 +1019,7 @@ impl Graph {
     /// Compute the same control components on all processes. Membership
     /// is global, including indirect paths through another process.
     pub fn coordinate_distributed(
-        &mut self, rank: usize, mut exchange: impl FnMut(&[u8]) -> std::io::Result<Vec<Vec<u8>>>,
+        &mut self, rank: usize, local: &[u32], mut exchange: impl FnMut(&[u8]) -> std::io::Result<Vec<Vec<u8>>>,
     ) -> Result<(), RuntimeError> {
         let State::Unbuilt(plan) = &mut self.state else { return Err(RuntimeError::Unbuilt) };
         let mine = contacts(plan);
@@ -1044,7 +1046,7 @@ impl Graph {
             }
             peers.push(groups);
         }
-        let mut components = components(&peers)?;
+        let mut components = components(&peers, Some(local))?;
         if rank >= count { return Err(RuntimeError::Peer { rank }); }
         plan.groups = components.swap_remove(rank);
         Ok(())
@@ -1195,7 +1197,7 @@ struct Prepared {
     windows: Vec<Window>,
     /// Whether each slot is the condition of a loop the host turns: see [`controls`].
     control: Vec<Control>,
-    groups: Vec<Option<Arc<[usize]>>>,
+    groups: Boundaries,
     /// The graph of its run's first piece, made before any rank waits for another, as one that cannot be made fails by
     /// itself. Of a run with loops the host turns, the others are made as it is built.
     first: Executable,
@@ -1257,13 +1259,19 @@ fn coordinate(plans: &mut [&mut Prepared]) -> Result<(), RuntimeError> {
         }
         peers.push(contacts(plan));
     }
-    for (plan, groups) in plans.iter_mut().zip(components(&peers)?) { plan.groups = groups; }
+    for (plan, groups) in plans.iter_mut().zip(components(&peers, None)?) { plan.groups = groups; }
     Ok(())
 }
 
-type Boundaries = Vec<Option<Arc<[usize]>>>;
+#[derive(Clone)]
+struct Participants {
+    global: Arc<[usize]>,
+    local: Arc<[usize]>,
+}
 
-fn components(peers: &[Vec<Vec<usize>>]) -> Result<Vec<Boundaries>, RuntimeError> {
+type Boundaries = Vec<Option<Participants>>;
+
+fn components(peers: &[Vec<Vec<usize>>], ranks: Option<&[u32]>) -> Result<Vec<Boundaries>, RuntimeError> {
     let count = peers[0].len();
     if peers.iter().any(|plan| plan.len() != count) {
         return Err(RuntimeError::Collective("different SPMD control regions".into()));
@@ -1285,8 +1293,13 @@ fn components(peers: &[Vec<Vec<usize>>]) -> Result<Vec<Boundaries>, RuntimeError
                 }
                 next += 1;
             }
-            let members: Arc<[usize]> = members.into();
-            for &peer in members.iter() { plans[peer][piece] = Some(members.clone()); }
+            let global: Arc<[usize]> = members.into();
+            let local = match ranks {
+                Some(ids) => global.iter().filter_map(|&id| ids.binary_search(&(id as u32)).ok()).collect(),
+                None => global.clone(),
+            };
+            let group = Participants { global, local };
+            for &peer in group.global.iter() { plans[peer][piece] = Some(group.clone()); }
         }
     }
     Ok(plans)
@@ -1504,7 +1517,7 @@ struct Builder<'a> {
     staging_bytes: usize,
     stop: u64,
     control: Vec<Control>,
-    groups: std::iter::Enumerate<std::vec::IntoIter<Option<Arc<[usize]>>>>,
+    groups: std::iter::Enumerate<std::vec::IntoIter<Option<Participants>>>,
     /// The graph made first, until a piece takes it; the graphs of the run, and the one it is adding to.
     first: Option<Executable>,
     executables: Vec<Executable>,

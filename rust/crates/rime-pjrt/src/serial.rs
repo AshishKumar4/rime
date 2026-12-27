@@ -474,6 +474,7 @@ fields!(Answer { ticket, values, error });
 variants!(Message {
     0 => Gather { group, result, mine },
     1 => Leave { failed },
+    2 => Cancel,
 });
 
 macro_rules! packets {
