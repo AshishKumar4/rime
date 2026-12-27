@@ -1635,6 +1635,9 @@ pub const fn validate_top_k_mask_spec(
     }
 }
 
+/// Default thread count per CTA for `rime.chunked_prefix_scan` when `threads_per_block == 0`.
+pub const DEFAULT_SCAN_THREADS: u32 = 256;
+
 /// Certifies `ChunkedPrefixScanSpec` against `facts` and derives its launch & SMEM plan (Aeneas-clean).
 pub const fn validate_chunked_prefix_scan_spec(
     spec: ChunkedPrefixScanSpec,
@@ -1644,7 +1647,7 @@ pub const fn validate_chunked_prefix_scan_spec(
         Err(RowSpecError::PdlUnsupportedOnTarget)
     } else {
         let requested = if spec.threads_per_block == 0 {
-            256
+            DEFAULT_SCAN_THREADS
         } else {
             spec.threads_per_block
         };

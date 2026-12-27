@@ -43,7 +43,7 @@ pub use norm::{
 };
 pub use plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec,
-    GateActivation, GateForm, GatherRowKind, GatherRowSpec, MAX_ABI_STREAM_DIVISOR,
+    DEFAULT_SCAN_THREADS, GateActivation, GateForm, GatherRowKind, GatherRowSpec, MAX_ABI_STREAM_DIVISOR,
     MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec, PrefixScanOp,
     ROW_CHAIN_MAX_ABI_PARAMS, ROW_CONTROL_REGISTERS, ROW_UNGATED_TWO_WARP_MAX_COLS, ResidualMode,
     RouterSpec, RowCacheTier, RowChainReduce, RowChainSpec, RowLaunchPlan,
@@ -81,8 +81,8 @@ pub use row_map::{
     RowMapOut, RowMapSpec, emit_row_map_ptx_with_facts, plan_row_map_with_facts,
 };
 pub use scan::{
-    emit_chunked_prefix_scan_ptx, emit_chunked_prefix_scan_ptx_with_facts, emit_top_k_mask_ptx,
-    emit_top_k_mask_ptx_with_facts, plan_chunked_prefix_scan_with_facts,
+    SCAN_ITEMS_PER_THREAD, emit_chunked_prefix_scan_ptx, emit_chunked_prefix_scan_ptx_with_facts,
+    emit_top_k_mask_ptx, emit_top_k_mask_ptx_with_facts, plan_chunked_prefix_scan_with_facts,
     plan_top_k_mask_with_facts,
 };
 

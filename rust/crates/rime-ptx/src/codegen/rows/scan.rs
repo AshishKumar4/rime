@@ -1135,6 +1135,9 @@ impl Default for ScanTerms {
     }
 }
 
+/// Elements processed per thread in one `rime.chunked_prefix_scan` tile (`tile_elems = threads * 4`).
+pub const SCAN_ITEMS_PER_THREAD: u32 = 4;
+
 fn plan_chunked_prefix_scan_inner(
     spec: ChunkedPrefixScanSpec,
     facts: NvidiaTargetFacts,
@@ -1160,7 +1163,7 @@ fn plan_chunked_prefix_scan_inner(
         validate_chunked_prefix_scan_spec(spec, facts)?
     };
     let threads = plan.threads_per_block;
-    let tile_elems = threads * 4;
+    let tile_elems = threads * SCAN_ITEMS_PER_THREAD;
     let affine = matches!(spec.op, PrefixScanOp::Affine);
     let rank = if channels_last { 3 } else { 2 };
     let mut params = Vec::new();

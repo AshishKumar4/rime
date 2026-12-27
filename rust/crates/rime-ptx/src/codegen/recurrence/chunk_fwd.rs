@@ -296,6 +296,9 @@ impl ChunkStage {
     }
 }
 
+/// Required alignment quantum for chunked recurrence key/value dimensions (`16..=256`, multiple of 16).
+pub const CHUNK_DIM_QUANTUM: u32 = 16;
+
 /// `spec` checked against `stage` and `facts`, once for every chunk stage: the delta rule's kind `stage` plans; a
 /// state in or out only the states' launch holds; reads of the correction's own only the WY launch and its backward
 /// read (the others read `W`); every product reading
@@ -326,7 +329,7 @@ fn check_chunk_request(
     if !matches!(req.requested_chunk_size, 0 | CHUNK) {
         return Err(RecurrencePlanError::InvalidChunkSize);
     }
-    let width = |dim: u32| (16..=256).contains(&dim) && dim.is_multiple_of(16);
+    let width = |dim: u32| (CHUNK_DIM_QUANTUM..=256).contains(&dim) && dim.is_multiple_of(CHUNK_DIM_QUANTUM);
     let rows = u64::from(req.batch) * u64::from(req.num_heads);
     let gridded = match stage {
         ChunkStage::H if !spec.slots.independent => rows <= u64::from(CUDA_MAX_GRID_X),
