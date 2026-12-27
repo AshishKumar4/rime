@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::Error;
-use crate::number::Number;
-use crate::program::{Binary, Body, Compare, Composite, Function, Literal, Node, Op, Program, Shape, Value};
+use crate::number::{Class, Element, Number};
+use crate::program::{Binary, Body, Compare, Composite, Function, Literal, Node, Op, Program, Shape, Unary, Value};
 
 /// `program` in that form.
 pub(crate) fn flat(program: &Program) -> Result<Program, Error> {
@@ -106,6 +106,16 @@ impl Writer<'_> {
                 continue;
             }
             let op = match &node.op {
+                Op::Unary(part @ (Unary::Real | Unary::Imag))
+                    if from.values[node.operands[0]].element.class() == Class::Float =>
+                {
+                    if *part == Unary::Real {
+                        self.names.insert(node.results[0], operands[0]);
+                        continue;
+                    }
+                    operands.clear();
+                    splat(from.values[node.results[0]].element, 0)
+                }
                 Op::Call { function } => {
                     let body = &from.bodies[from.functions[*function].body];
                     self.names.extend(body.args.iter().copied().zip(operands));
@@ -261,13 +271,17 @@ pub(crate) fn value(program: &mut Program, shape: Shape) -> Value {
     program.values.len() - 1
 }
 
+fn splat(element: Element, val: i64) -> Op {
+    let mut bytes = vec![0; element.bytes()];
+    Number::Int(val).write(element, &mut bytes);
+    Op::Constant(Literal { bytes, splat: true })
+}
+
 /// A scalar of the type of `like` that is `val`, and the node that makes it.
 pub(crate) fn constant(program: &mut Program, like: Value, val: i128) -> (Value, Node) {
     let element = program.values[like].element;
-    let mut bytes = vec![0; element.bytes()];
-    Number::Int(val as i64).write(element, &mut bytes);
     let at = value(program, Shape { element, dims: Vec::new() });
-    (at, Node { op: Op::Constant(Literal { bytes, splat: true }), results: vec![at], ..Node::default() })
+    (at, Node { op: splat(element, val as i64), results: vec![at], ..Node::default() })
 }
 
 /// The turns of a loop that counts to a limit, where both ends and the step are known: `inits` is what its state

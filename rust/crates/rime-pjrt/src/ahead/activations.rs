@@ -18,12 +18,13 @@ struct Cut {
     resume: usize,
     anchor: usize,
     readers: Vec<usize>,
+    /// Proposal in which this cut first contributes to a live peak.
+    proposal: Option<usize>,
 }
 
 pub(crate) struct Releases {
     problem: RematProblem,
     cuts: Vec<Cut>,
-    dropped: Vec<bool>,
     children: Vec<(usize, Self)>,
 }
 
@@ -124,7 +125,7 @@ impl Releases {
                 recompute_scratch: (scratch > 0).then_some((replay_at, replay_at + 1, scratch)),
                 required_when_dropped,
             });
-            cuts.push(Cut { producer, resume, anchor, readers });
+            cuts.push(Cut { producer, resume, anchor, readers, proposal: None });
         }
         let problem = RematProblem { spans, units, dependencies: Vec::new(), memory_budget_bytes: 0 };
         let mut children = Vec::new();
@@ -134,47 +135,52 @@ impl Releases {
                 if !child.cuts.is_empty() || !child.children.is_empty() { children.push((nth, child)); }
             }
         }
-        Ok(Self { problem, dropped: vec![false; cuts.len()], cuts, children })
+        Ok(Self { problem, cuts, children })
     }
 
     /// At each live peak solve the covering knapsack, retaining the least
     /// work for each distinct byte total and discarding dominated choices.
     /// Shared producer-input extensions are charged once by the same
     /// verified sweep used for the original and the proposed schedule.
-    pub(crate) fn advance(&mut self, short: u64) -> Result<bool, Error> {
+    pub(crate) fn advance(&mut self, short: u64, proposal: usize) -> Result<bool, Error> {
         let p = &self.problem;
         let mut changed = false;
-        if !self.dropped.is_empty() {
+        if !self.cuts.is_empty() {
+            let mut dropped: Vec<_> = self.cuts.iter().map(|cut| cut.proposal.is_some()).collect();
             let profile = |choices: &[bool]| evaluate_peak(p, choices)
                 .map_err(|why| Error::internal(format!("invalid activation schedule: {why}")));
-            let mut peak = profile(&self.dropped)?;
+            let mut peak = profile(&dropped)?;
             let target = peak.peak_bytes.saturating_sub(short);
             while peak.peak_bytes > target {
-                let selected = cover(p, &self.dropped, peak.peak_time, peak.peak_bytes - target);
+                let selected = cover(p, &dropped, peak.peak_time, peak.peak_bytes - target);
                 if selected.is_empty() { break; }
-                for i in selected { self.dropped[i] = true; }
+                for i in selected {
+                    dropped[i] = true;
+                    self.cuts[i].proposal = Some(proposal);
+                }
                 changed = true;
-                peak = profile(&self.dropped)?;
+                peak = profile(&dropped)?;
             }
         }
         if !changed {
-            for (_, child) in &mut self.children { changed |= child.advance(short)?; }
+            for (_, child) in &mut self.children { changed |= child.advance(short, proposal)?; }
         }
         Ok(changed)
     }
 
     /// Always materialize from the original frame and its original
     /// names. A rejected packing must never feed a later proposal.
-    pub(crate) fn install(&self, steps: &mut Vec<Step>, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>) -> std::ops::Range<usize> {
+    pub(crate) fn install(
+        &self, steps: &mut Vec<Step>, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>, since: usize,
+    ) -> std::ops::Range<usize> {
         for (index, child) in &self.children {
             let Action::Loop { own, steps, .. } = &mut steps[*index].action else { unreachable!("child frame") };
-            let added = child.install(steps, tensors, memory);
+            let added = child.install(steps, tensors, memory, since);
             own.extend(added.filter(|&i| matches!(memory[i], Memory::Workspace { .. })));
         }
         let first = tensors.len();
         let mut more = Insertions::new();
-        for (cut, &drop) in self.cuts.iter().zip(&self.dropped) {
-            if !drop { continue; }
+        for cut in self.cuts.iter().filter(|cut| cut.proposal.is_some_and(|p| p >= since)) {
             let step = &steps[cut.producer];
             let before = &mut more.entry(cut.resume).or_default().0;
             let mut joined = step.reads.clone();

@@ -868,17 +868,33 @@ impl Placer<'_> {
         // Alignment and independent operations can keep an arena at the
         // same size past the first cut. Move on to the next live peak in
         // that case, each proposal adding at least one new decision.
-        while bytes > budget && releases.advance(bytes - budget)? {
-            self.tensors.truncate(known);
-            self.memory.truncate(known);
+        let pack = |placer: &mut Self, releases: &ahead::Releases, since| {
+            placer.tensors.truncate(known);
+            placer.memory.truncate(known);
             let mut next = steps.clone();
-            releases.install(&mut next, &mut self.tensors, &mut self.memory);
-            let plan = self.plan(&next)?;
-            let required = footprint(&self.tensors, &self.memory, plan.workspace()?);
-            if required < bytes {
-                bytes = required;
-                let tensors = (self.tensors[known..].to_vec(), self.memory[known..].to_vec());
-                best = Some(Remade { steps: next, schedule: plan, bytes, tensors });
+            releases.install(&mut next, &mut placer.tensors, &mut placer.memory, since);
+            placer.repacked(known, next)
+        };
+        for proposal in 0.. {
+            if !releases.advance(bytes - budget, proposal)? { break; }
+            let next = pack(self, &releases, 0)?;
+            if next.bytes < bytes {
+                bytes = next.bytes;
+                best = Some(next);
+            }
+            if bytes <= budget {
+                // Earlier cuts can shrink logical liveness yet release
+                // no physical storage. Among these nested suffixes try
+                // the one with least work first. Packing need not be
+                // monotone, so a failed fit cannot eliminate another.
+                for since in (1..=proposal).rev() {
+                    let suffix = pack(self, &releases, since)?;
+                    if suffix.bytes <= budget {
+                        best = Some(suffix);
+                        break;
+                    }
+                }
+                break;
             }
         }
         Ok(self.install(known, best, (steps, schedule)))
@@ -910,11 +926,7 @@ impl Placer<'_> {
                 return Ok(None);
             }
             ahead::share(&mut again, None, &mut placer.tensors, &mut placer.memory, speeds);
-            let schedule = placer.plan(&again)?;
-            let workspace = schedule.workspace()?;
-            let bytes = footprint(&placer.tensors, &placer.memory, workspace);
-            let tensors = (placer.tensors[known..].to_vec(), placer.memory[known..].to_vec());
-            Ok(Some(Remade { steps: again, schedule, bytes, tensors }))
+            placer.repacked(known, again).map(Some)
         };
         let mut found = remade(self, cuts[0])?;
         // Where all that can be made again does not fit, the program takes the least memory so, if less.
@@ -931,6 +943,13 @@ impl Placer<'_> {
         }
         let best = found.filter(|remade| remade.bytes < footprint(&self.tensors[..known], &self.memory[..known], workspace));
         Ok(self.install(known, best, (steps, schedule)))
+    }
+
+    fn repacked(&self, known: usize, steps: Vec<Step>) -> Result<Remade, Error> {
+        let schedule = self.plan(&steps)?;
+        let bytes = footprint(&self.tensors, &self.memory, schedule.workspace()?);
+        let tensors = (self.tensors[known..].to_vec(), self.memory[known..].to_vec());
+        Ok(Remade { steps, schedule, bytes, tensors })
     }
 
     fn install(&mut self, known: usize, best: Option<Remade>, original: (Vec<Step>, Schedule)) -> (Vec<Step>, Schedule) {
