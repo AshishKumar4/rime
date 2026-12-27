@@ -70,6 +70,22 @@ class CanonNodeKinds:
     UNSPECIFIED: int
     UNORDERED_SET: int
     UNORDERED_MAP: int
+    ENUM_VALUE: int
+    LAYOUT: int
+    MESH: int
+    ABSTRACT_MESH: int
+    NAMED_SHARDING: int
+    PARTITION_SPEC: int
+    SHAPED_ARRAY: int
+    JAXPR: int
+    JAXPR_VAR: int
+    JAXPR_EQN: int
+    JAXPR_LITERAL: int
+    PRIMITIVE: int
+    EQN_CONTEXT: int
+    EFFECT: int
+    HI_PRIMITIVE: int
+    OPAQUE_REF: int
 
 NODE_KINDS: CanonNodeKinds
 CUDA_EXPONENTIALS: float
@@ -967,10 +983,35 @@ class StatedWalk(Generic[_Entry]):
         refused: type[BaseException],
         *,
         unordered: bool = False,
+        jax_values: bool = False,
+        sized: bool = True,
+        placed: bool = True,
+        here: bool = False,
+        stated_functions: type | None = None,
+        unstated: type[BaseException] | None = None,
     ) -> None: ...
     def digest(self, value: object, at: str, entry: _Entry) -> tuple[str, dict[str, int]]: ...
     def config_key(self, domain: str, value: object, at: str, entry: _Entry) -> str: ...
 
+def canonical_parameter_key(
+    value: object,
+    *,
+    domain: str,
+    sized: bool = True,
+    placed: bool = True,
+    resolve: Callable[[object], object] | None = None,
+    stated_functions: type | None = None,
+    unstated: type[BaseException] | None = None,
+) -> tuple[str, tuple[object, ...]]: ...
+def plain_key(
+    value: object,
+    *,
+    domain: str,
+    sized: bool = True,
+    placed: bool = True,
+    stated_functions: type | None = None,
+    unstated: type[BaseException] | None = None,
+) -> str | None: ...
 def canonical_key(domain: str, value: object) -> str: ...
 def blake3_array_fingerprint(dtype: str, shape: Sequence[int], raw_bytes: bytes) -> str: ...
 def blake3_domain_bytes(domain: str, data: bytes) -> str: ...
