@@ -855,26 +855,33 @@ impl Placer<'_> {
         most: Option<u64>,
     ) -> Result<(Vec<Step>, Schedule), Error> {
         let speeds = Speeds::of(self.device, &self.program.links);
-        let (mut steps, mut schedule) = self.prefetched(steps, most, &speeds)?;
+        let (steps, schedule) = self.prefetched(steps, most, &speeds)?;
         let Some(budget) = most else { return Ok((steps, schedule)) };
         let mut bytes = footprint(&self.tensors, &self.memory, schedule.workspace()?);
+        if bytes <= budget { return Ok((steps, schedule)); }
+        let mut releases = ahead::Releases::new(&steps, &self.tensors, &self.memory, &speeds)?;
+        let known = self.tensors.len();
+        let mut best = None;
         // The live profile proposes cuts. Only a strict reduction in the
         // checked physical allocations, including loop frames on every
         // rank and communication storage, can replace the incumbent.
-        while bytes > budget {
-            let start = self.tensors.len();
+        // Alignment and independent operations can keep an arena at the
+        // same size past the first cut. Move on to the next live peak in
+        // that case, each proposal adding at least one new decision.
+        while bytes > budget && releases.advance(bytes - budget)? {
+            self.tensors.truncate(known);
+            self.memory.truncate(known);
             let mut next = steps.clone();
-            if !ahead::release(&mut next, &mut self.tensors, &mut self.memory, &speeds, bytes - budget)? { break; }
+            releases.install(&mut next, &mut self.tensors, &mut self.memory);
             let plan = self.plan(&next)?;
             let required = footprint(&self.tensors, &self.memory, plan.workspace()?);
-            if required >= bytes {
-                self.tensors.truncate(start);
-                self.memory.truncate(start);
-                break;
+            if required < bytes {
+                bytes = required;
+                let tensors = (self.tensors[known..].to_vec(), self.memory[known..].to_vec());
+                best = Some(Remade { steps: next, schedule: plan, bytes, tensors });
             }
-            (steps, schedule, bytes) = (next, plan, required);
         }
-        Ok((steps, schedule))
+        Ok(self.install(known, best, (steps, schedule)))
     }
 
     fn prefetched(
@@ -922,15 +929,20 @@ impl Placer<'_> {
                 }
             }
         }
+        let best = found.filter(|remade| remade.bytes < footprint(&self.tensors[..known], &self.memory[..known], workspace));
+        Ok(self.install(known, best, (steps, schedule)))
+    }
+
+    fn install(&mut self, known: usize, best: Option<Remade>, original: (Vec<Step>, Schedule)) -> (Vec<Step>, Schedule) {
         self.tensors.truncate(known);
         self.memory.truncate(known);
-        match found.filter(|remade| remade.bytes < footprint(&self.tensors, &self.memory, workspace)) {
+        match best {
             Some(Remade { steps, schedule, tensors: (tensors, memory), .. }) => {
                 self.tensors.extend(tensors);
                 self.memory.extend(memory);
-                Ok((steps, schedule))
+                (steps, schedule)
             }
-            None => Ok((steps, schedule)),
+            None => original,
         }
     }
 }

@@ -4,7 +4,9 @@
 //! What they become computes the same elements, so whatever is known of the others, how they are split over devices and
 //! computed in loops, is known of these too.
 
+mod eigh;
 mod orderly;
+pub(crate) use eigh::Eigen;
 
 use std::collections::HashMap;
 
@@ -1014,13 +1016,25 @@ impl Maker<'_> {
     /// What a loop of `count` turns ends with that starts as `state`: `turn` adds to the body of a turn what it makes of
     /// the count, from 0, and of the state, which it says.
     fn counted(&mut self, count: u64, state: &[Value], turn: impl FnOnce(&mut Maker<'_>, Value, &[Value]) -> Vec<Value>) -> Vec<Value> {
-        let first = self.all(Element::S32, &[], 0);
+        self.while_counted(count, state, |_, more, _| more, turn)
+    }
+
+    /// Bounded iteration with an optional data-dependent stopping test
+    /// inside the same device loop as the counter.
+    fn while_counted(
+        &mut self, count: u64, state: &[Value],
+        condition_of: impl FnOnce(&mut Maker<'_>, Value, &[Value]) -> Value,
+        turn: impl FnOnce(&mut Maker<'_>, Value, &[Value]) -> Vec<Value>,
+    ) -> Vec<Value> {
+        let index = if i32::try_from(count).is_ok() { Element::S32 } else { Element::U64 };
+        let first = self.all(index, &[], 0);
         let inits: Vec<Value> = [first].into_iter().chain(state.iter().copied()).collect();
         let shapes: Vec<Shape> = inits.iter().map(|value| self.shape(*value)).collect();
         let mut condition = Maker { values: &mut *self.values, bodies: &mut *self.bodies, nodes: Vec::new() };
         let args = condition.values_of(&shapes);
-        let limit = condition.all(Element::S32, &[], i64::try_from(count).unwrap_or(i64::MAX));
+        let limit = condition.all(index, &[], count as i64);
         let more = condition.compare(Compare::Lt, args[0], limit);
+        let more = condition_of(&mut condition, more, &args[1..]);
         let nodes = condition.nodes;
         self.bodies.push(Body { args, nodes, results: vec![more] });
         let condition = self.bodies.len() - 1;

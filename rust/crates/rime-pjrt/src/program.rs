@@ -816,10 +816,29 @@ impl Builder {
             done = Some(maker.nodes);
         }
         let name = match &node.op {
-            Op::Unknown(name) => name.clone(),
-            _ => String::new(),
+            Op::Unknown(_) if self.module.ops[op].name == "stablehlo.custom_call" => "stablehlo.custom_call",
+            Op::Unknown(name) => name.as_str(),
+            _ => "",
         };
-        match (name.as_str(), &node.operands[..], &node.results[..]) {
+        match (name, &node.operands[..], &node.results[..]) {
+            ("stablehlo.custom_call", [a], [vectors, values]) if self.text(op, "call_target_name")? == "Eigh" => {
+                let config = self.text(op, "backend_config")?;
+                let Some(eigen) = crate::composed::Eigen::read(&config) else {
+                    return self.unfit(op, "backend_config");
+                };
+                let Shape { element, dims } = shape(self, *a);
+                let rank = dims.len();
+                if rank < 2 || dims[rank - 1] != dims[rank - 2]
+                    || !matches!(element.class(), Class::Float | Class::Complex) || !element.is_number()
+                    || self.values[*a] != self.values[*vectors]
+                    || self.values[*values].element != element.part() || self.values[*values].dims != dims[..rank - 1]
+                {
+                    return invalid(format!("Eigh needs a square Hermitian matrix and its matching eigenpairs: {dims:?}"));
+                }
+                let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
+                maker.eigh(eigen, *a, [*vectors, *values]);
+                done = Some(maker.nodes);
+            }
             ("stablehlo.rng_bit_generator", [state], [after, bits]) => {
                 let algorithm = match self.value(op, "rng_algorithm")? {
                     Attr::Case(name) if name == "THREE_FRY" => Algorithm::ThreeFry,
@@ -955,7 +974,7 @@ impl Builder {
             }
             // Factorizations use the real component type on the diagonal.
             ("stablehlo.cholesky" | "stablehlo.triangular_solve", operands, [result])
-                if matches!((name.as_str(), operands.len()), ("stablehlo.cholesky", 1) | ("stablehlo.triangular_solve", 2))
+                if matches!((name, operands.len()), ("stablehlo.cholesky", 1) | ("stablehlo.triangular_solve", 2))
                     && operands.iter().all(|of| {
                         let element = shape(self, *of).element;
                         matches!(element.class(), Class::Float | Class::Complex) && element.is_number()
@@ -963,7 +982,7 @@ impl Builder {
             {
                 let truth = |name: &str| matches!(self.attr(op, name).map(|attr| &self.module.attrs[attr]), Some(Attr::Bool(true)));
                 let (lower, left, unit) = (truth("lower"), truth("left_side"), truth("unit_diagonal"));
-                let (turned, conjugate) = match (name.as_str(), self.attr(op, "transpose_a").map(|attr| &self.module.attrs[attr])) {
+                let (turned, conjugate) = match (name, self.attr(op, "transpose_a").map(|attr| &self.module.attrs[attr])) {
                     ("stablehlo.cholesky", _) => (false, false),
                     (_, Some(Attr::Case(how))) if how == "NO_TRANSPOSE" => (false, false),
                     (_, Some(Attr::Case(how))) if how == "TRANSPOSE" => (true, false),
@@ -2618,6 +2637,48 @@ mod tests {
                 let found = run(&compiled, &vec![vec![input.clone()]]).remove(0).remove(0);
                 for (x, y) in found.chunks(element.bytes()).zip(want.chunks(element.bytes())) {
                     assert_eq!(Number::read(element, x), Number::read(element, y));
+                }
+            }
+        }
+    }
+
+    /// Eigenvectors are defined up to phase. Test the defining equations
+    /// and column order on two odd-sized matrices with different spectra.
+    #[test]
+    fn parallel_jacobi_returns_ordered_orthogonal_eigenpairs() {
+        use crate::compile::{Target, compile};
+        use crate::fuse::tests::{B200, run};
+        use crate::options::Options;
+        let text = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<2x3x3xf32>) -> (tensor<2x3x3xf32>, tensor<2x3xf32>)}> ({
+          ^bb0(%a: tensor<2x3x3xf32>):
+            %r:2 = "stablehlo.custom_call"(%a) <{call_target_name = "Eigh", api_version = 1 : i32,
+              backend_config = "1,1,100,1e-6"}> : (tensor<2x3x3xf32>) -> (tensor<2x3x3xf32>, tensor<2x3xf32>)
+            "func.return"(%r#0, %r#1) : (tensor<2x3x3xf32>, tensor<2x3xf32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let program = Program::read(text.as_bytes()).unwrap();
+        let matrices = [[3f32, 1., 0., 1., 3., 0., 0., 0., 1.], [4., 1., -1., 1., 3., 1., -1., 1., 2.]];
+        let input: Vec<_> = matrices.iter().flatten().enumerate().flat_map(|(i, &x)| {
+            (if i % 3 > (i / 3) % 3 { f32::NAN } else { x }).to_le_bytes()
+        }).collect();
+        for device in [None, Some(B200)] {
+            let target = Target { device, devices: vec![0], ..Target::default() };
+            let compiled = compile(program.clone(), &Options::default(), &target).unwrap();
+            let found = run(&compiled, &vec![vec![input.clone()]]).remove(0);
+            let [vectors, values] = [0, 1].map(|i| {
+                found[i].as_chunks::<4>().0.iter().map(|x| f32::from_le_bytes(*x)).collect::<Vec<_>>()
+            });
+            for (batch, a) in matrices.iter().enumerate() {
+                let (v, w) = (&vectors[batch * 9..], &values[batch * 3..][..3]);
+                assert!(w.is_sorted());
+                for i in 0..3 {
+                    for j in 0..3 {
+                        let av: f32 = (0..3).map(|k| a[i * 3 + k] * v[k * 3 + j]).sum();
+                        let vv: f32 = (0..3).map(|k| v[k * 3 + i] * v[k * 3 + j]).sum();
+                        assert!((av - v[i * 3 + j] * w[j]).abs() < 2e-5, "{av}, {v:?}, {w:?}");
+                        assert!((vv - f32::from(i == j)).abs() < 2e-5, "{vv}, {v:?}");
+                    }
                 }
             }
         }

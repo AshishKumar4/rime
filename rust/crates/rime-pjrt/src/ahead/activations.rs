@@ -20,9 +20,11 @@ struct Cut {
     readers: Vec<usize>,
 }
 
-struct Schedule {
+pub(crate) struct Releases {
     problem: RematProblem,
     cuts: Vec<Cut>,
+    dropped: Vec<bool>,
+    children: Vec<(usize, Self)>,
 }
 
 fn position(index: usize) -> Result<u32, Error> {
@@ -35,7 +37,11 @@ fn at(index: usize) -> Result<u32, Error> {
         .ok_or_else(|| Error::exhausted("activation schedule exceeds the rematerializer's time range"))
 }
 
-impl Schedule {
+impl Releases {
+    pub(crate) fn new(steps: &[Step], tensors: &[Tensor], memory: &[Memory], speeds: &Speeds) -> Result<Self, Error> {
+        Self::of(steps, None, tensors, memory, speeds)
+    }
+
     fn of(
         steps: &[Step], own: Option<&[usize]>, tensors: &[Tensor], memory: &[Memory], speeds: &Speeds,
     ) -> Result<Self, Error> {
@@ -121,33 +127,53 @@ impl Schedule {
             cuts.push(Cut { producer, resume, anchor, readers });
         }
         let problem = RematProblem { spans, units, dependencies: Vec::new(), memory_budget_bytes: 0 };
-        Ok(Self { problem, cuts })
+        let mut children = Vec::new();
+        for (nth, step) in steps.iter().enumerate() {
+            if let Action::Loop { own, steps, until, .. } = &step.action && !matches!(until, Until::Count(0)) {
+                let child = Self::of(steps, Some(own), tensors, memory, speeds)?;
+                if !child.cuts.is_empty() || !child.children.is_empty() { children.push((nth, child)); }
+            }
+        }
+        Ok(Self { problem, dropped: vec![false; cuts.len()], cuts, children })
     }
 
     /// At each live peak solve the covering knapsack, retaining the least
     /// work for each distinct byte total and discarding dominated choices.
     /// Shared producer-input extensions are charged once by the same
     /// verified sweep used for the original and the proposed schedule.
-    fn select(&self, short: u64) -> Result<Vec<bool>, Error> {
+    pub(crate) fn advance(&mut self, short: u64) -> Result<bool, Error> {
         let p = &self.problem;
-        let mut dropped = vec![false; self.cuts.len()];
-        if dropped.is_empty() { return Ok(dropped); }
-        let profile = |choices: &[bool]| evaluate_peak(p, choices)
-            .map_err(|why| Error::internal(format!("invalid activation schedule: {why}")));
-        let mut peak = profile(&dropped)?;
-        let target = peak.peak_bytes.saturating_sub(short);
-        while peak.peak_bytes > target {
-            let selected = cover(p, &dropped, peak.peak_time, peak.peak_bytes - target);
-            if selected.is_empty() { break; }
-            for i in selected { dropped[i] = true; }
-            peak = profile(&dropped)?;
+        let mut changed = false;
+        if !self.dropped.is_empty() {
+            let profile = |choices: &[bool]| evaluate_peak(p, choices)
+                .map_err(|why| Error::internal(format!("invalid activation schedule: {why}")));
+            let mut peak = profile(&self.dropped)?;
+            let target = peak.peak_bytes.saturating_sub(short);
+            while peak.peak_bytes > target {
+                let selected = cover(p, &self.dropped, peak.peak_time, peak.peak_bytes - target);
+                if selected.is_empty() { break; }
+                for i in selected { self.dropped[i] = true; }
+                changed = true;
+                peak = profile(&self.dropped)?;
+            }
         }
-        Ok(dropped)
+        if !changed {
+            for (_, child) in &mut self.children { changed |= child.advance(short)?; }
+        }
+        Ok(changed)
     }
 
-    fn install(self, chosen: &[bool], steps: &mut Vec<Step>, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>) -> bool {
+    /// Always materialize from the original frame and its original
+    /// names. A rejected packing must never feed a later proposal.
+    pub(crate) fn install(&self, steps: &mut Vec<Step>, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>) -> std::ops::Range<usize> {
+        for (index, child) in &self.children {
+            let Action::Loop { own, steps, .. } = &mut steps[*index].action else { unreachable!("child frame") };
+            let added = child.install(steps, tensors, memory);
+            own.extend(added.filter(|&i| matches!(memory[i], Memory::Workspace { .. })));
+        }
+        let first = tensors.len();
         let mut more = Insertions::new();
-        for (cut, &drop) in self.cuts.into_iter().zip(chosen) {
+        for (cut, &drop) in self.cuts.iter().zip(&self.dropped) {
             if !drop { continue; }
             let step = &steps[cut.producer];
             let before = &mut more.entry(cut.resume).or_default().0;
@@ -156,11 +182,12 @@ impl Schedule {
             before.push(Step { action: Action::Barrier, reads: joined.clone(), writes: joined });
             let mut names = HashMap::new();
             before.push(replay(step, &mut names, tensors, memory));
-            for user in cut.readers.into_iter().filter(|&nth| nth >= cut.resume) {
+            for user in cut.readers.iter().copied().filter(|&nth| nth >= cut.resume) {
                 more.entry(user).or_default().1.extend(names.iter().map(|(&a, &b)| (a, b)));
             }
         }
-        splice(steps, more, tensors, memory)
+        if !more.is_empty() { splice(steps, more, tensors, memory); }
+        first..tensors.len()
     }
 }
 
@@ -239,33 +266,4 @@ fn cover(problem: &RematProblem, dropped: &[bool], at: u32, short: u64) -> Vec<u
     let mut choices = frontier.remove(&Pending::new()).expect("all replay inputs have been priced");
     let saving = choices.range(needed..).next().or_else(|| choices.last_key_value()).map(|(&n, _)| n);
     saving.and_then(|n| choices.remove(&n)).map_or_else(Vec::new, |(_, selected)| selected)
-}
-
-/// Rebuild only the frame whose buffers are being split. Child scratch is
-/// private to its loop turn and is never introduced as an outer binding.
-pub(crate) fn release(
-    steps: &mut Vec<Step>, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>, speeds: &Speeds, short: u64,
-) -> Result<bool, Error> {
-    fn frame(
-        steps: &mut Vec<Step>, own: Option<&mut Vec<usize>>, tensors: &mut Vec<Tensor>,
-        memory: &mut Vec<Memory>, speeds: &Speeds, short: u64,
-    ) -> Result<bool, Error> {
-        let schedule = Schedule::of(steps, own.as_deref().map(Vec::as_slice), tensors, memory, speeds)?;
-        let chosen = schedule.select(short)?;
-        let first = tensors.len();
-        if schedule.install(&chosen, steps, tensors, memory) {
-            if let Some(own) = own {
-                own.extend((first..memory.len()).filter(|&i| matches!(memory[i], Memory::Workspace { .. })));
-            }
-            return Ok(true);
-        }
-        let mut changed = false;
-        for step in steps {
-            if let Action::Loop { own, steps, until, .. } = &mut step.action && !matches!(until, Until::Count(0)) {
-                changed |= frame(steps, Some(own), tensors, memory, speeds, short)?;
-            }
-        }
-        Ok(changed)
-    }
-    frame(steps, None, tensors, memory, speeds, short)
 }

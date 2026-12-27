@@ -454,15 +454,6 @@ scanned = (
 same(selective_scan, *scanned, by=1e-3)
 same(selective_scan_grads, *scanned, normal(77, 2, 64, 64), normal(78, 2, 64, 4), by=1e-3)
 
-# What nothing computes is said by name, and leaves the device usable.
-try:
-    jax.jit(lax.linalg.cholesky)(np.eye(3, dtype=np.complex64))
-except jax.errors.JaxRuntimeError as error:
-    assert "UNIMPLEMENTED" in str(error) and "stablehlo.cholesky" in str(error), error
-else:
-    raise AssertionError("a Cholesky decomposition was compiled")
-near(rows(kept, right), x.astype(np.float64) @ right.T.astype(np.float64), 0.5)
-
 # Numbers of 64 bits.
 jax.config.update("jax_enable_x64", True)
 wide = np.random.default_rng(50).integers(-(2**62), 2**62, (2, 41))

@@ -25,7 +25,7 @@ use crate::compile::{Action, Step, Tensor, Until};
 use crate::partition::Speeds;
 
 mod activations;
-pub(super) use activations::release;
+pub(super) use activations::Releases;
 
 /// Re-execution must produce the same bits for the old and new readers,
 /// independently of the caller's policy about *different* runs.
