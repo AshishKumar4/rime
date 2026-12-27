@@ -5,7 +5,7 @@
 use crate::codegen::ir::{MmaDType, PtxRegDecl, PtxType};
 
 use super::chunk_bwd::{
-    ChunkReadout, ChunkRecurrenceBwdSpec, emit_pack_f32_to_16, emit_pack_quad, emit_query_exponent, emit_readout_mask,
+    ChunkReadout, ChunkRecurrenceBwdSpec, emit_pack_quad, emit_query_exponent, emit_readout_mask,
     emit_tile_addr, emit_unpack_16_to_f32,
 };
 use super::heads::{CHUNK, Column, documents_within, emit_document_first_row, emit_key_range, emit_row_address, token_stride};
@@ -300,54 +300,53 @@ fn store_pair(
     body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, core: bool, product: Product,
     mask_kind: ChunkReadout, col: &str, first: u32,
 ) {
-    if matches!(product, Product::Pullback { .. }) && documents_within(spec) {
-        emit_document_first_row(body, "%r_dfirst", "%r_lr");
-    }
-    for p in 0..STORES {
-        body.push(format!("add.u32 %r_lc, {col}, {p};"));
-        body.push(format!("mad.lo.u32 %r_i, %r_lr, {CHUNK}, %r_lc;"));
-        body.push(format!("mov.f32 %f_sum, %f_pair{};", first + p));
-        match product {
-            Product::Readout => {
-                store_score(body, spec, core, "%r_s_addr", "%f_sum");
+    // Each lane owns two consecutive columns. Read the row's write
+    // gate once and keep both values in the same matrix word.
+    let scores = ["%f_left0", "%f_left1"];
+    let weighted = ["%f_right0", "%f_right1"];
+    let pack = pack_instruction(spec.req.dtype);
+    let wide = |body: &mut Vec<String>, base: &str| {
+        body.push(format!("mad.lo.u32 %r_i, %r_lr, {CHUNK}, {col};"));
+        body.push(format!("mad.lo.u32 %r_saddr, %r_i, 4, {base};"));
+    };
+    let narrow = |body: &mut Vec<String>, base, lo: &str, hi: &str| {
+        body.push(format!("{pack} %r_pk0, {hi}, {lo};"));
+        body.push(format!("shl.b32 %r_lcb, {col}, 1;"));
+        emit_tile_addr(body, core, base, "%r_lr", "%r_lcb", CHUNK * 2);
+        body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
+    };
+    let lo = format!("%f_pair{first}");
+    let hi = format!("%f_pair{}", first + 1);
+    match product {
+        Product::Readout => narrow(body, "%r_s_addr", &lo, &hi),
+        Product::Solve => {
+            body.push("mad.lo.u32 %r_saddr, %r_lr, 4, %r_b_addr;".into());
+            body.push("ld.shared.f32 %f_old, [%r_saddr];".into());
+            body.push(format!("mul.f32 %f_left0, {lo}, %f_old;"));
+            body.push(format!("mul.f32 %f_left1, {hi}, %f_old;"));
+            wide(body, "%r_a_addr");
+            body.push("st.shared.v2.f32 [%r_saddr], {%f_left0, %f_left1};".into());
+        }
+        Product::Pullback { beta } => {
+            if documents_within(spec) {
+                emit_document_first_row(body, "%r_dfirst", "%r_lr");
             }
-            Product::Solve => {
-                body.push("shl.b32 %r_soff, %r_lr, 2;".into());
-                body.push("add.u32 %r_saddr, %r_b_addr, %r_soff;".into());
-                body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
-                body.push("mul.f32 %f_sum, %f_sum, %f_tmp;".into());
-                store_wide(body, "%r_a_addr");
-            }
-            Product::Pullback { beta } => {
+            body.push("mad.lo.u32 %r_saddr, %r_lr, 4, %r_vec_addr;".into());
+            body.push(format!("ld.shared.f32 %f_old, [%r_saddr + {beta}];"));
+            wide(body, "%r_f1_addr");
+            body.push("ld.shared.v2.f32 {%f_left0, %f_left1}, [%r_saddr];".into());
+            for (p, (score, delta)) in scores.into_iter().zip(weighted).enumerate() {
+                body.push(format!("add.u32 %r_lc, {col}, {p};"));
                 mask(body, spec, mask_kind, "%p_in");
-                body.push("shl.b32 %r_soff, %r_lr, 2;".into());
-                body.push("add.u32 %r_saddr, %r_vec_addr, %r_soff;".into());
-                body.push(format!("ld.shared.f32 %f_old, [%r_saddr + {beta}];"));
-                body.push("shl.b32 %r_soff, %r_i, 2;".into());
-                body.push("add.u32 %r_saddr, %r_f1_addr, %r_soff;".into());
-                body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
-                body.push("neg.f32 %f_tmp, %f_tmp;".into());
-                body.push("selp.f32 %f_tmp, %f_tmp, 0f00000000, %p_in;".into());
-                body.push("mul.f32 %f_s, %f_tmp, %f_old;".into());
-                body.push("mul.f32 %f_sum, %f_tmp, %f_sum;".into());
-                store_score(body, spec, core, "%r_s16_addr", "%f_s");
-                store_wide(body, "%r_f1_addr");
+                body.push(format!("neg.f32 {score}, {score};"));
+                body.push(format!("@!%p_in mov.f32 {score}, 0f00000000;"));
+                body.push(format!("mul.f32 {delta}, {score}, %f_old;"));
+                body.push(format!("mul.f32 {score}, {score}, %f_pair{};", first + p as u32));
             }
+            body.push("st.shared.v2.f32 [%r_saddr], {%f_left0, %f_left1};".into());
+            narrow(body, "%r_s16_addr", weighted[0], weighted[1]);
         }
     }
-}
-
-fn store_score(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, core: bool, tile: &str, value: &str) {
-    emit_pack_f32_to_16(body, value, spec.req.dtype);
-    body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
-    emit_tile_addr(body, core, tile, "%r_lr", "%r_lcb", CHUNK * 2);
-    body.push("st.shared.b16 [%r_saddr], %h0;".into());
-}
-
-fn store_wide(body: &mut Vec<String>, tile: &str) {
-    body.push("shl.b32 %r_soff, %r_i, 2;".into());
-    body.push(format!("add.u32 %r_saddr, {tile}, %r_soff;"));
-    body.push("st.shared.f32 [%r_saddr], %f_sum;".into());
 }
 
 /// The readout's two partials add into fp32 dQ and dK. The solve multiplies the reads'
@@ -380,19 +379,8 @@ pub(super) fn load_quad(body: &mut Vec<String>, values: Quad, dtype: MmaDType) {
     }
 }
 
-fn exponents(body: &mut Vec<String>, row: &str, width: u32, dest: Quad) {
-    body.push(format!("mad.lo.u32 %r_idx, {row}, {width}, %r_d;"));
-    body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-    body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
-    body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", dest.join(", ")));
-}
-
-/// The query term before the update uses the preceding token. A first token of a
-/// document reads no writes, so its value here has no consumer.
-fn prior_exponents(body: &mut Vec<String>, row: &str, width: u32, dest: Quad) {
-    body.push(format!("max.u32 %r_qrow, {row}, 1;"));
-    body.push("sub.u32 %r_qrow, %r_qrow, 1;".into());
-    exponents(body, "%r_qrow", width, dest);
+fn exponents(body: &mut Vec<String>, row: &str, width: u32, dest: Quad, readout: ChunkReadout) {
+    emit_query_exponent(body, readout, row, Some(("%r_d", width)), &dest, "%r_saddr");
 }
 
 /// A warp owns 16 tokens by eight keys. For the reads' gradient it
@@ -410,18 +398,30 @@ struct GradientTile<'a> {
 }
 
 impl GradientTile<'_> {
-    fn score(&self, body: &mut Vec<String>, i: &str, j: &str, dst: &str) {
+    fn score(&self, body: &mut Vec<String>, i: &str, j: &str, dst: &str, pair: bool) {
         match self.gradient {
             Gradient::Readout { .. } => {
                 body.push(format!("mad.lo.u32 %r_idx, {i}, {CHUNK}, {j};"));
                 body.push("mad.lo.u32 %r_saddr, %r_idx, 4, %r_ds_addr;".into());
-                body.push(format!("ld.shared.f32 {dst}, [%r_saddr];"));
+                if pair {
+                    body.push(format!("ld.shared.v2.f32 {{{dst}, %f_left1}}, [%r_saddr];"));
+                } else {
+                    body.push(format!("ld.shared.f32 {dst}, [%r_saddr];"));
+                }
             }
             Gradient::Solve { .. } => {
                 body.push(format!("shl.b32 %r_lcb, {j}, 1;"));
                 emit_tile_addr(body, self.core, "%r_s16_addr", i, "%r_lcb", CHUNK * 2);
-                body.push("ld.shared.b16 %h0, [%r_saddr];".into());
-                emit_unpack_16_to_f32(body, dst, self.spec.req.dtype);
+                if pair {
+                    body.push("ld.shared.b32 %r_pk0, [%r_saddr];".into());
+                    body.push("mov.b32 {%h0, %h1}, %r_pk0;".into());
+                    emit_unpack_16_to_f32(body, dst, self.spec.req.dtype);
+                    body.push("mov.b16 %h0, %h1;".into());
+                    emit_unpack_16_to_f32(body, "%f_left1", self.spec.req.dtype);
+                } else {
+                    body.push("ld.shared.b16 %h0, [%r_saddr];".into());
+                    emit_unpack_16_to_f32(body, dst, self.spec.req.dtype);
+                }
             }
         }
     }
@@ -519,12 +519,20 @@ impl GradientTile<'_> {
                     if line != 0 {
                         body.push("add.u32 %r_lr, %r_lr, 8;".into());
                     }
+                    let mask = docs && matches!(self.gradient, Gradient::Readout { .. });
+                    if mask && !column {
+                        emit_document_first_row(body, "%r_dfirst", i);
+                    }
                     for element in 0..elements {
                         body.push(format!("add.u32 %r_lc, %r_quad_x, {element};"));
                         let dst = format!("%f_left{element}");
-                        self.score(body, i, j, &dst);
-                        if docs && matches!(self.gradient, Gradient::Readout { .. }) {
-                            emit_document_first_row(body, "%r_dfirst", i);
+                        if column || element == 0 {
+                            self.score(body, i, j, &dst, !column && elements == 2);
+                        }
+                        if mask {
+                            if column {
+                                emit_document_first_row(body, "%r_dfirst", i);
+                            }
                             body.push(format!("setp.ge.u32 %p_doc, {j}, %r_dfirst;"));
                             body.push(format!("selp.f32 {dst}, {dst}, 0f00000000, %p_doc;"));
                         }
@@ -564,7 +572,7 @@ impl GradientTile<'_> {
                 body.push("setp.le.u32 %p_doc, %r_dfirst, %r_anchor;".into());
             }
         }
-        exponents(body, "%r_anchor", self.width, OTHER);
+        exponents(body, "%r_anchor", self.width, OTHER, ChunkReadout::After);
         let (hi, lo) = if column { (OTHER, G) } else { (if self.before { GQ } else { G }, OTHER) };
         for ((sum, a), b) in sums.into_iter().zip(hi).zip(lo) {
             body.push(format!("sub.f32 %f_dg, {a}, {b};"));
@@ -624,9 +632,9 @@ pub(super) fn pull(
         body.push(format!("@%p_in bra L_{tag}_NEXT;"));
     }
     block.coordinates(body);
-    exponents(body, "%r_lr", width, G);
+    exponents(body, "%r_lr", width, G, ChunkReadout::After);
     if before {
-        prior_exponents(body, "%r_lr", width, GQ);
+        exponents(body, "%r_lr", width, GQ, ChunkReadout::Before);
     }
     block.product(body, false, right);
     block.product(body, true, left);
@@ -656,12 +664,9 @@ pub(super) fn pull(
             let skip = if column { "ADVANCE" } else { "END" };
             body.push(format!("@!%p_in bra {label}_{skip};"));
         }
-        block.score(body, i, j, "%f_tmp");
-        if before && column {
-            prior_exponents(body, "%r_j", width, OTHER);
-        } else {
-            exponents(body, "%r_j", width, OTHER);
-        }
+        block.score(body, i, j, "%f_tmp", false);
+        let at = if before && column { ChunkReadout::Before } else { ChunkReadout::After };
+        exponents(body, "%r_j", width, OTHER, at);
         tile(body, if column { left } else { right }, "%r_j", KEY);
         let (hi, lo) = if column { (OTHER, G) } else { (if before { GQ } else { G }, OTHER) };
         for ((sum, k), (a, b)) in sums.into_iter().zip(KEY).zip(hi.into_iter().zip(lo)) {

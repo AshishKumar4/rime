@@ -495,6 +495,9 @@ pub(super) fn decay_columns(
             emit_query_exponent(body, readout, "%r_lr", None, &["%f_gi"], "%r_saddr");
             if !query {
                 body.push("sub.f32 %f_gi, %f_gend, %f_gi;".into());
+                if documents {
+                    body.push("@!%p_doc mov.f32 %f_gi, 0f00000000;".into());
+                }
             }
             body.push(format!("{power} %f_dg, %f_gi;"));
         }
@@ -2572,15 +2575,10 @@ fn scale_inter(
     let decays = req.decay != DecayKind::None;
     let per_key = req.decay == DecayKind::PerKeyDim;
     let ex2 = if req.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
-    let gate = |body: &mut Vec<String>, row: &str, regs: [&str; 4]| {
-        if per_key {
-            body.push(format!("mad.lo.u32 %r_idx, {row}, {dk}, %r_lc;"));
-            body.push("mad.lo.u32 %r_gptr, %r_idx, 4, %r_g_addr;".into());
-            body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_gptr];", regs.join(", ")));
-        } else {
-            body.push(format!("mad.lo.u32 %r_gptr, {row}, 4, %r_g_addr;"));
-            body.push(format!("ld.shared.f32 {}, [%r_gptr];", regs[0]));
-        }
+    let gate = |body: &mut Vec<String>, row: &str, readout, regs: [&str; 4]| {
+        let columns = per_key.then_some(("%r_lc", dk));
+        let dest = if per_key { &regs[..] } else { &regs[..1] };
+        emit_query_exponent(body, readout, row, columns, dest, "%r_gptr");
     };
     let now = ["%f_c0", "%f_c1", "%f_c2", "%f_c3"];
     let end = ["%f_c4", "%f_c5", "%f_c6", "%f_c7"];
@@ -2595,7 +2593,7 @@ fn scale_inter(
             body.push(format!("@%p_oob bra L_SCALED_{base};"));
         }
         if decays {
-            gate(body, &(rows - 1).to_string(), end);
+            gate(body, &(rows - 1).to_string(), ChunkReadout::After, end);
             if documents {
                 emit_one_document_throughout(body, "%p_doc");
             }
@@ -2613,10 +2611,9 @@ fn scale_inter(
         body.push("mov.u32 %r_lr, %r_warp;".into());
         body.push(format!("L_SCALE_ROW_{base}:"));
         if decays {
-            gate(body, "%r_lr", now);
+            gate(body, "%r_lr", ChunkReadout::After, now);
             if before {
-                let row = emit_prior_query_row(body, "%r_lr");
-                gate(body, row, prior);
+                gate(body, "%r_lr", ChunkReadout::Before, prior);
             }
             emit_tile_addr(body, core, "%r_sb_addr", "%r_lr", "%r_lcb", dk * 2);
             gram::load_quad(body, keys, req.dtype);
@@ -2636,9 +2633,11 @@ fn scale_inter(
                 if decays && (per_key || i == 0) {
                     let exponent = if !query {
                         body.push(format!("sub.f32 %f_dg, {}, {};", end[i], now[i]));
+                        if documents {
+                            body.push("@!%p_doc mov.f32 %f_dg, 0f00000000;".into());
+                        }
                         "%f_dg"
                     } else if before {
-                        body.push(format!("@%p_q0 mov.f32 {}, 0f00000000;", prior[i]));
                         prior[i]
                     } else {
                         now[i]
