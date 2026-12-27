@@ -54,7 +54,7 @@ jobs:
       - name: Clippy
         run: |
           sh tools/rust_toolchain.sh rustup component add clippy
-          sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/crates/rime-runtime/Cargo.toml --all-targets --locked -- -D warnings
+          CARGO_BUILD_WARNINGS=deny sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/crates/rime-runtime/Cargo.toml --all-targets --locked --keep-going
 
       - name: Test
         run: sh tools/rust_toolchain.sh sh rust/crates/rime-runtime/test.sh
@@ -73,7 +73,7 @@ jobs:
       - name: Run JAX on the PJRT plugin for CUDA, on the emulated B200
         run: |
           set -euo pipefail
-          sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --all-targets --locked -- -D warnings
+          CARGO_BUILD_WARNINGS=deny sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --all-targets --locked --keep-going
           sh tools/rust_toolchain.sh cargo build --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --release --locked
           python3 -m venv "$RUNNER_TEMP/jax"
           # Dew's JAX, which donates buffers on rime_cuda as it does on CUDA.

@@ -3814,16 +3814,37 @@ fn facts_launch_seconds(
 }
 
 #[pyfunction]
+#[pyo3(signature = (w, target, *, calibrated = true))]
 fn facts_fused_pieces<'py>(
     py: Python<'py>,
     w: &PyWork,
     target: &Bound<'_, PyAny>,
+    calibrated: bool,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let handle = extract_target(target)?;
     let sched = FusedSchedule {
         facts: &handle.priced,
     };
-    PyTuple::new(py, sched.pieces(&w.inner))
+    let pieces = if calibrated {
+        sched.pieces(&w.inner)
+    } else {
+        sched.analytic_pieces(&w.inner)
+    };
+    PyTuple::new(py, pieces)
+}
+
+#[pyfunction]
+#[pyo3(signature = (w, target, *, calibrated = true))]
+fn facts_fused_spanned(w: &PyWork, target: &Bound<'_, PyAny>, calibrated: bool) -> PyResult<f64> {
+    let handle = extract_target(target)?;
+    let sched = FusedSchedule {
+        facts: &handle.priced,
+    };
+    Ok(if calibrated {
+        sched.spanned(&w.inner)
+    } else {
+        sched.analytic_spanned(&w.inner)
+    })
 }
 
 #[pyfunction]
@@ -4158,8 +4179,13 @@ pub fn register_facts(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(facts_busiest_programs, m)?)?;
     m.add_function(wrap_pyfunction!(facts_streamed, m)?)?;
     m.add_function(wrap_pyfunction!(facts_launch_seconds, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_fused_pieces, m)?)?;
-    m.add_function(wrap_pyfunction!(facts_fused_unpriced, m)?)?;
+    for f in [
+        wrap_pyfunction!(facts_fused_pieces, m)?,
+        wrap_pyfunction!(facts_fused_spanned, m)?,
+        wrap_pyfunction!(facts_fused_unpriced, m)?,
+    ] {
+        m.add_function(f)?;
+    }
     m.add_function(wrap_pyfunction!(facts_walk_pieces, m)?)?;
     m.add_function(wrap_pyfunction!(facts_walk_unpriced, m)?)?;
     m.add_function(wrap_pyfunction!(facts_walk_tiebreak, m)?)?;

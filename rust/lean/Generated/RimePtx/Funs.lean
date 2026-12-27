@@ -24659,7 +24659,7 @@ def codegen.loops.stream_waves
   codegen.legalize.div_ceil_u64 window i7
 
 /-- [rime_ptx::codegen::recurrence::{impl core::convert::From<rime_cute::layout::LayoutError> for rime_ptx::codegen::recurrence::plan::RecurrencePlanError}::from]:
-    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 95:4-100:5
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 96:4-101:5
     Visibility: public -/
 def
   codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError.from
@@ -24681,7 +24681,7 @@ def
     ok codegen.recurrence.plan.RecurrencePlanError.InvalidDimensions
 
 /-- Trait implementation: [rime_ptx::codegen::recurrence::{impl core::convert::From<rime_cute::layout::LayoutError> for rime_ptx::codegen::recurrence::plan::RecurrencePlanError}]
-    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 94:0-101:1 -/
+    Source: 'crates/rime-ptx/src/codegen/recurrence/mod.rs', lines 95:0-102:1 -/
 @[reducible]
 def
   codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError
@@ -33346,8 +33346,14 @@ def codegen.rows.plan.validate_top_k_mask_spec
       codegen.rows.plan.validate_topk_radix_plan spec.top_k spec.uses_pdl
         spec.threads_per_block facts
 
+/-- [rime_ptx::codegen::rows::plan::DEFAULT_SCAN_THREADS]
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1639:0-1639:42
+    Visibility: public -/
+@[global_simps, irreducible]
+def codegen.rows.plan.DEFAULT_SCAN_THREADS : Std.U32 := 256#u32
+
 /-- [rime_ptx::codegen::rows::plan::validate_chunked_prefix_scan_spec]:
-    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1639:0-1679:1
+    Source: 'crates/rime-ptx/src/codegen/rows/plan.rs', lines 1642:0-1682:1
     Visibility: public -/
 def codegen.rows.plan.validate_chunked_prefix_scan_spec
   (spec : codegen.rows.plan.ChunkedPrefixScanSpec)
@@ -33361,7 +33367,7 @@ def codegen.rows.plan.validate_chunked_prefix_scan_spec
     then
       let requested ←
         if spec.threads_per_block = 0#u32
-        then ok 256#u32
+        then ok codegen.rows.plan.DEFAULT_SCAN_THREADS
         else ok spec.threads_per_block
       let r ←
         codegen.rows.plan.derive_row_launch_plan
@@ -33414,7 +33420,7 @@ def codegen.rows.plan.validate_chunked_prefix_scan_spec
   else
     let requested ←
       if spec.threads_per_block = 0#u32
-      then ok 256#u32
+      then ok codegen.rows.plan.DEFAULT_SCAN_THREADS
       else ok spec.threads_per_block
     let r ←
       codegen.rows.plan.derive_row_launch_plan

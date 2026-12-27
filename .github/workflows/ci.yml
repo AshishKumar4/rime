@@ -303,7 +303,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --release --locked -- -D warnings
+          # Every crate's findings in one run: `-- -D warnings` stopped at the first crate that had one.
+          CARGO_BUILD_WARNINGS=deny sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --release --locked --keep-going
           sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --workspace --doc --release --locked --no-fail-fast
 
       - name: Rust workspace tests

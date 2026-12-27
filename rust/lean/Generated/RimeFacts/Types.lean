@@ -539,16 +539,17 @@ structure work.VectorRates where
   fused : Option work.ratio.Rate
 
 /-- [rime_facts::work::PricedTarget]
-    Source: 'crates/rime-facts/src/work.rs', lines 1184:0-1189:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1184:0-1190:1
     Visibility: public -/
 structure work.PricedTarget where
   spec : catalog.TargetSpec
   multiprocessor : work.Rates
   device : work.Rates
   core : work.Rates
+  fused_scale : F64
 
 /-- [rime_facts::work::UnitSeconds]
-    Source: 'crates/rime-facts/src/work.rs', lines 1243:0-1253:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1262:0-1272:1
     Visibility: public -/
 structure work.UnitSeconds where
   tensor : F64
