@@ -30,16 +30,17 @@ use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::prefetch::{Copies, StepRing, emit_shared_ring, insert_tmem_free, with_ring_registers};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::recurrence::chunk_bwd::{
-    ChunkRecurrenceBwdSpec, ChunkSlots, CopyOrder, READOUT_PRED, READOUT_U32, SLICE, STAGE_B32, STAGE_F32, STAGE_PRED,
-    STAGE_U32, SmemAccumMode, Staged, Tail, decay_tag, emit_copy_rows,
+    ChunkRecurrenceBwdSpec, ChunkSlots, CopyOrder, READOUT_PRED, READOUT_U32, SLICE, STAGE_F32, THREADS,
+    COPY_U32, COPY_PRED, STAGE_U32, STAGE_PRED, STAGE_B32, SmemAccumMode, Staged, Tail, decay_tag,
+    emit_copy_rows, emit_stage_tile,
     emit_drain_tc_to_smem_f32, emit_load_global_ptr, emit_non_bw_lane_setup, emit_pack_f32_to_16, emit_pack_quad,
-    emit_query_exponent, emit_readout_mask, emit_rec_bwd_tc_mma_ss, emit_stage_tile, emit_tile_addr, emit_tmem_eight, emit_unpack_16_to_f32,
+    MatrixResult, decay_columns, emit_rec_bwd_tc_mma_ss, emit_tile_addr, emit_tmem_eight, emit_unpack_16_to_f32,
     slice_byte_offset,
 };
 use crate::codegen::recurrence::heads::{
     CHUNK, Column, SPAN_F32, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand,
     documents_within, emit_batch_rows, emit_block_element, emit_chunk_count, emit_chunk_span, emit_chunk_starts,
-    emit_document_end_row, emit_document_first_row, emit_each_element, emit_each_quad, emit_first_document,
+    emit_document_first_row, emit_each_element, emit_each_quad, emit_first_document,
     emit_fork_entry, emit_heads, fork_words,
     emit_entry_block,
     emit_entry_element, emit_last_document, emit_launch_chunk, emit_load_chunk, emit_one_document_throughout,
@@ -57,9 +58,6 @@ use crate::codegen::recurrence::{
 use crate::codegen::rows::primitives::io_to_buffer_dtype;
 use crate::codegen::tma::BufferDType;
 
-
-/// The threads of a CTA: four warps, two rows of 16 tokens each in `mma.sync`'s tiles.
-const THREADS: u32 = 128;
 
 /// The fp32 registers a state's four values move through (`emit_each_quad`): the staging's first load's
 /// (`chunk_bwd::STAGE_F32`), which no state loop holds while a tile is staged.
@@ -530,37 +528,43 @@ fn emit_exit(body: &mut Vec<String>, uses_pdl: bool) {
     body.push("ret;".into());
 }
 
-/// A key dimension's cumulative exponents of the chunk's `c` tokens (`F32 [C, Dk]` from the rows at `%rd_row`, `stride`
-/// apart) into shared memory at `%r_g_addr`, a tail's past its last token (`%r_last`) its last one's, so no decay runs
-/// past it.
-fn emit_key_exponents(body: &mut Vec<String>, c: u32, dk: u32, stride: u64, tag: &str) {
-    emit_each_quad(body, c, dk, THREADS, tag, |body| {
-        body.push("min.u32 %r_d, %r_lr, %r_last;".into());
-        body.push("cvt.u64.u32 %rd_tmp, %r_d;".into());
-        body.push("add.u64 %rd_off, %rd_row, %rd_tmp;".into());
-        body.push(format!("mul.lo.u64 %rd_off, %rd_off, {stride};"));
-        body.push("cvt.u64.u32 %rd_tmp, %r_lc;".into());
-        body.push("add.u64 %rd_off, %rd_off, %rd_tmp;".into());
-        body.push("shl.b64 %rd_off, %rd_off, 2;".into());
-        body.push("add.u64 %rd_ptr, %rd_g, %rd_off;".into());
-        let quad = QUAD.join(", ");
-        body.push(format!("ld.global.v4.f32 {{{quad}}}, [%rd_ptr];"));
-        body.push("shl.b32 %r_soff, %r_i, 4;".into());
-        body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
-        body.push(format!("st.shared.v4.f32 [%r_saddr], {{{quad}}};"));
-    });
+/// Token matrices for the first tensor products can arrive together.
+/// An operand replacing one of them is loaded in independent register
+/// vectors. It cannot overwrite the shared bytes until the first read.
+fn stage_tokens(
+    body: &mut Vec<String>, core: bool, src: &str, dst: &str, (cols, pitch): (u32, u32), stride: u64, tag: &str,
+) {
+    chunk_start(body, src, stride * 2);
+    emit_copy_rows(body, "%rd_src", dst, CHUNK, cols * 2, pitch * 2, stride * 2, CopyOrder::Matrix { core },
+                   Tail::Zeros("%r_valid"), THREADS, tag);
 }
 
-/// Bring the current chunk's rows into a 16-bit tile. The ABI lays each head on a
-/// whole number of 16-byte loads. Only the address of the chunk's first token is global.
-fn stage_tokens(
-    body: &mut Vec<String>, core_matrix: bool, src: &str, dst: &str, cols: (u32, u32), stride: u32, tag: &str,
-) {
-    body.push(format!("mul.lo.u64 %rd_src, %rd_row, {};", u64::from(stride) * 2));
+fn replace_tokens(body: &mut Vec<String>, core: bool, src: &str, dst: &str, cols: u32, stride: u64, tag: &str) {
+    chunk_start(body, src, stride * 2);
+    emit_stage_tile(body, Staged::Narrow, "%rd_src", dst, (CHUNK, "%r_valid"), (cols, cols), stride, core, THREADS, tag);
+}
+
+fn chunk_start(body: &mut Vec<String>, src: &str, stride_bytes: u64) {
+    body.push(format!("mul.lo.u64 %rd_src, %rd_row, {stride_bytes};"));
     body.push(format!("add.u64 %rd_src, %rd_src, {src};"));
-    emit_stage_tile(
-        body, Staged::Narrow, "%rd_src", dst, (CHUNK, "%r_valid"), cols, stride, core_matrix, THREADS, tag,
-    );
+}
+
+fn stage_exponents(body: &mut Vec<String>, dk: u32, hv: u32) {
+    let bytes = token_stride(hv, dk) * 4;
+    chunk_start(body, "%rd_g", bytes);
+    emit_copy_rows(body, "%rd_src", "%r_g_addr", CHUNK, dk * 4, dk * 4, bytes, CopyOrder::Linear,
+                   Tail::Last("%r_last"), THREADS, "GK");
+}
+
+/// The entire first stage is one group, including the key exponents.
+/// A wait orders this lane's writes before the other warps consume them.
+fn publish_copies(body: &mut Vec<String>, core: bool) {
+    body.push("cp.async.commit_group;".into());
+    body.push("cp.async.wait_group 0;".into());
+    if core {
+        body.push("fence.proxy.async.shared::cta;".into());
+    }
+    body.push("bar.sync 0;".into());
 }
 
 /// The state launch's `[dk, bv]` fp32 state in shared memory (at `%r_hf_addr`, rows of `bv` values) stored to
@@ -584,10 +588,12 @@ fn chunk_registers(preds: &[&str], u32s: &[&str], u64s: &[&str], f32s: &[&str]) 
     f32_names.extend((0..32).map(|i| format!("%f_c{i}")));
     vec![
         PtxRegDecl::named(PtxType::Pred, preds),
-        PtxRegDecl::named(PtxType::Pred, &STAGE_PRED),
+        PtxRegDecl::named(PtxType::Pred, &COPY_PRED),
+        PtxRegDecl::named(PtxType::U32, &COPY_U32),
         PtxRegDecl::named(PtxType::U32, &STAGE_U32),
-        PtxRegDecl::named(PtxType::F32, &STAGE_F32),
+        PtxRegDecl::named(PtxType::Pred, &STAGE_PRED),
         PtxRegDecl::named(PtxType::B32, &STAGE_B32),
+        PtxRegDecl::named(PtxType::F32, &STAGE_F32),
         PtxRegDecl::named(PtxType::Pred, &SPAN_PRED),
         PtxRegDecl::named(PtxType::Pred, &READOUT_PRED),
         PtxRegDecl::named(PtxType::U32, &SPAN_U32),
@@ -636,7 +642,7 @@ pub(super) fn emit_store_product(
 ) {
     let wide = output == ProductOutput::Wide;
     let pair = |body: &mut Vec<String>, word: u32, first: u32| {
-        let pack = if matches!(dtype, MmaDType::F16) { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
+        let pack = gram::pack_instruction(dtype);
         body.push(format!("{pack} %r_pk{word}, %f_c{}, %f_c{first};", first + 1));
         if output == ProductOutput::Negated {
             body.push(format!("xor.b32 %r_pk{word}, %r_pk{word}, 0x80008000;"));
@@ -778,8 +784,15 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     }
     emit_lane_setup(&mut body, plan.tmem_columns);
 
-    // 1. The chunk's exponents (a tail's past its last token its last one's, so no decay runs past it) and write
-    //    gates (a tail's zero), and its keys and values (a tail's rows zero).
+    // Keys and values copy while the lanes read the scalar write gates.
+    stage_tokens(&mut body, core_matrix, "%rd_k", "%r_k_addr", (dk, dk_pad), token_stride(hk, dk), "K");
+    if spec.reads {
+        stage_tokens(&mut body, core_matrix, "%rd_r", "%r_r_addr", (dk, dk_pad), token_stride(hk, dk), "R");
+    }
+    stage_tokens(&mut body, core_matrix, "%rd_v", "%r_v_addr", (dv, dv), token_stride(hv, dv), "V");
+    if by_key {
+        stage_exponents(&mut body, dk, hv);
+    }
     body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
     body.push("@!%p_in bra L_GB_DONE;".into());
     body.push("min.u32 %r_lr, %r_tid, %r_last;".into());
@@ -802,18 +815,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     body.push("add.u32 %r_saddr, %r_b_addr, %r_soff;".into());
     body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
     body.push("L_GB_DONE:".into());
-    if by_key {
-        emit_key_exponents(&mut body, c, dk, token_stride(hv, dk), "GK");
-    }
-    stage_tokens(&mut body, core_matrix, "%rd_k", "%r_k_addr", (dk, dk_pad), hk * dk, "K");
-    if spec.reads {
-        stage_tokens(&mut body, core_matrix, "%rd_r", "%r_r_addr", (dk, dk_pad), hk * dk, "R");
-    }
-    stage_tokens(&mut body, core_matrix, "%rd_v", "%r_v_addr", (dv, dv), hv * dv, "V");
-    if core_matrix {
-        body.push("fence.proxy.async.shared::cta;".into());
-    }
-    body.push("bar.sync 0;".into());
+    publish_copies(&mut body, core_matrix);
 
     // 2. The Gram matrix `A[i, j] = beta_i sum_d R[i, d] K[j, d] 2^(g[i, d] - g[j, d])` (`R` the reads, else the keys)
     //    below the diagonal. A head-wide gate scales the completed product. Per-key gates factor
@@ -1157,7 +1159,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     let dtype = req.dtype;
     let ex2 = "ex2.approx.ftz.f32";
     let decays = !matches!(req.decay, DecayKind::None);
-    let pack = if matches!(dtype, MmaDType::F16) { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
+    let pack = gram::pack_instruction(dtype);
     let slots = [
         ("%r_g_addr", layout.g_off),
         ("%r_b_addr", layout.b_off),
@@ -1398,13 +1400,13 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         };
         let heads = |of: u32, bytes: u32| u64::from(of) * u64::from(bytes);
         if matches!(req.decay, DecayKind::PerKeyDim) {
-            copy("%rd_g", layout.g_off, (dk * 4, dk * 4, heads(hv, dk * 4)), CopyOrder::Linear, Tail::Last, "G");
+            copy("%rd_g", layout.g_off, (dk * 4, dk * 4, heads(hv, dk * 4)), CopyOrder::Linear, Tail::Last("%r_last_ld"), "G");
         }
-        copy("%rd_k", layout.k_off, (dk * 2, dk_pad * 2, heads(hk, dk * 2)), matrix, Tail::Zeros, "K");
+        copy("%rd_k", layout.k_off, (dk * 2, dk_pad * 2, heads(hk, dk * 2)), matrix, Tail::Zeros("%r_valid_ld"), "K");
         if delta {
-            copy("%rd_w", layout.w_off, (dk * 2, dk_pad * 2, heads(hv, dk * 2)), matrix, Tail::Zeros, "W");
+            copy("%rd_w", layout.w_off, (dk * 2, dk_pad * 2, heads(hv, dk * 2)), matrix, Tail::Zeros("%r_valid_ld"), "W");
         }
-        copy("%rd_u_v", layout.u_off, (bv * 2, bv * 2, heads(hv, dv * 2)), matrix, Tail::Zeros, "U");
+        copy("%rd_u_v", layout.u_off, (bv * 2, bv * 2, heads(hv, dv * 2)), matrix, Tail::Zeros("%r_valid_ld"), "U");
     };
     let step = |body: &mut Vec<String>| {
         for (slot, off) in slots {
@@ -1704,18 +1706,18 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
 
     let preds = [
         "%p_t0", "%p_w0", "%p_oob", "%p_done", "%p_in", "%p_lrow_ok", "%p_acc", "%p_wait", "%p_kdone", "%p_wrap",
-        "%p_cp_done", "%p_cp_row", "%p_rowok",
+        "%p_rowok",
     ];
     let u32s = [
         "%r_B", "%r_b", "%r_h", "%r_hk",
         "%r_begin", "%r_stop", "%r_steps", "%r_chunk",
         "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_voff", "%r_valid", "%r_valid_ld",
-        "%r_last_ld", "%r_lr_src", "%r_g_word", "%r_smem_base", "%r_g_addr", "%r_k_addr", "%r_w_addr", "%r_u_addr",
+        "%r_last_ld", "%r_g_word", "%r_smem_base", "%r_g_addr", "%r_k_addr", "%r_w_addr", "%r_u_addr",
         "%r_hf_addr", "%r_h16_addr", "%r_b_addr", "%r_bar_mma", "%r_taddr", "%r_tmem_row", "%r_tcol", "%r_lrow",
         "%r_tmp", "%r_grp",
         "%r_clane", "%r_c2", "%r_row0", "%r_row1", "%r_lm_arow", "%r_lm_acol", "%r_lm_brow", "%r_lm_bcol",
         "%r_lm_atrow", "%r_lm_atcol", "%r_i", "%r_lr", "%r_lc", "%r_lcb", "%r_dr", "%r_dc", "%r_idx", "%r_soff",
-        "%r_saddr", "%r_cvt", "%r_load_dst", "%r_cp", "%r_src_sz", "%r_ring", "%r_kidx", "%r_par", "%r_stage",
+        "%r_saddr", "%r_cvt", "%r_load_dst", "%r_ring", "%r_kidx", "%r_par", "%r_stage",
         "%r_sbase", "%r_cm_rg", "%r_cm_rl", "%r_cm_cg", "%r_cm_cl", "%r_cm_o", "%r_da", "%r_db", "%r_ar", "%r_ac",
         "%r_br", "%r_ld",
     ];
@@ -1875,7 +1877,6 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     let (hv, hk) = (req.num_heads, spec.key_heads());
     let dk_pad = align_up(dk, 64);
     let dtype = req.dtype;
-    let ex2 = "ex2.approx.ftz.f32";
     let decays = !matches!(req.decay, DecayKind::None);
     let by_key = matches!(req.decay, DecayKind::PerKeyDim);
 
@@ -1940,8 +1941,12 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     }
     emit_lane_setup(&mut body, plan.tmem_columns);
 
-    // 1. The chunk's exponents (a tail continues its final exponent), queries and keys.
-    //    Values and the entering state reuse the keys' storage after the scores.
+    // The exponent tile and the two score operands arrive together.
+    stage_tokens(&mut body, core_matrix, "%rd_q", "%r_q_addr", (dk, dk_pad), token_stride(hk, dk), "Q");
+    stage_tokens(&mut body, core_matrix, "%rd_k", "%r_k_addr", (dk, dk_pad), token_stride(hk, dk), "K");
+    if by_key {
+        stage_exponents(&mut body, dk, hv);
+    }
     if matches!(req.decay, DecayKind::PerHead) {
         body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
         body.push("@!%p_in bra L_G_DONE;".into());
@@ -1956,47 +1961,17 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
         body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
         body.push("L_G_DONE:".into());
     }
-    if by_key {
-        emit_key_exponents(&mut body, c, dk, token_stride(hv, dk), "GK");
-    }
     body.push("mul.wide.u32 %rd_tmp, %r_voff, 2;".into());
     body.push("add.u64 %rd_vn_v, %rd_vn, %rd_tmp;".into());
     body.push(format!("mul.wide.u32 %rd_tmp, %r_voff, {out_bytes};"));
     body.push("add.u64 %rd_out_v, %rd_out, %rd_tmp;".into());
-    stage_tokens(&mut body, core_matrix, "%rd_q", "%r_q_addr", (dk, dk_pad), hk * dk, "Q");
-    stage_tokens(&mut body, core_matrix, "%rd_k", "%r_k_addr", (dk, dk_pad), hk * dk, "K");
-    if core_matrix {
-        body.push("fence.proxy.async.shared::cta;".into());
-    }
-    body.push("bar.sync 0;".into());
+    publish_copies(&mut body, core_matrix);
 
     // 2. The causal scores `S[i, j] = sum_d Q[i, d] K[j, d] 2^(g[i(, d)] - g[j(, d)])`, `j <= i`, in the tokens'
     //    dtype: a head's decay (or none) a factor of the tensor cores' product, a key dimension's by the threads; a
     //    pair of two of a packed chunk's documents none (`first`, the register holding the first row of `row`'s
     //    document, `emit_document_first_row`).
-    let readout = spec.readout;
     let documents = documents_within(spec);
-    let score = |body: &mut Vec<String>, value: &str, row: &str, column: &str, first: &str| {
-        if decays {
-            emit_query_exponent(body, readout, "%f_gi", "%r_g_addr", row, None, ("%r_soff", "%r_saddr"));
-            body.push(format!("shl.b32 %r_soff, {column}, 2;"));
-            body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
-            body.push("ld.shared.f32 %f_gj, [%r_saddr];".into());
-            body.push("sub.f32 %f_dg, %f_gi, %f_gj;".into());
-            body.push(format!("{ex2} %f_dg, %f_dg;"));
-            body.push(format!("mul.f32 {value}, {value}, %f_dg;"));
-        }
-        emit_readout_mask(body, readout, "%p_in", column, row);
-        if documents {
-            body.push(format!("setp.ge.u32 %p_doc, {column}, {first};"));
-            body.push("and.pred %p_in, %p_in, %p_doc;".into());
-        }
-        body.push(format!("selp.f32 {value}, {value}, 0f00000000, %p_in;"));
-        emit_pack_f32_to_16(body, value, dtype);
-        body.push(format!("shl.b32 %r_lcb, {column}, 1;"));
-        emit_tile_addr(body, core_matrix, "%r_s_addr", row, "%r_lcb", c * 2);
-        body.push("st.shared.b16 [%r_saddr], %h0;".into());
-    };
     if by_key {
         gram::emit(&mut body, spec, dk_pad, core_matrix, THREADS, gram::Product::Readout);
     } else {
@@ -2004,91 +1979,51 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
             &mut body, family, SLICE, dtype, c, dk_pad, "%r_q_addr", 0, dk_pad * 2, false, "%r_k_addr", 0,
             dk_pad * 2, false, false, false, "O_QK",
         );
-        if is_bw {
-            if documents {
-                emit_document_first_row(&mut body, "%r_dfirst", "%r_lrow");
-            }
-            for c8 in 0..(c / 8) {
-                emit_tmem_eight(&mut body, c8 * 8);
-                if c8 + 1 == c / 8 {
-                    emit_tmem_barrier(&mut body, 1);
-                }
-                body.push(format!("@!%p_lrow_ok bra L_SB_{c8};"));
-                for j in 0..8u32 {
-                    body.push(format!("mov.u32 %r_dc, {};", c8 * 8 + j));
-                    score(&mut body, &format!("%f_c{j}"), "%r_lrow", "%r_dc", "%r_dfirst");
-                }
-                body.push(format!("L_SB_{c8}:"));
-            }
-        } else {
-            if documents {
-                emit_document_first_row(&mut body, "%r_dfirst", "%r_row0");
-                emit_document_first_row(&mut body, "%r_dfirst1", "%r_row1");
-            }
-            for g in 0..(c / 8) {
-                for (ri, row, first) in [(0u32, "%r_row0", "%r_dfirst"), (1u32, "%r_row1", "%r_dfirst1")] {
-                    for d in 0..2u32 {
-                        body.push(format!("add.u32 %r_dc, %r_c2, {};", g * 8 + d));
-                        score(&mut body, &format!("%f_c{}", g * 4 + ri * 2 + d), row, "%r_dc", first);
-                    }
-                }
-            }
-        }
+        MatrixResult::Output.emit(&mut body, family, spec);
     }
-    // 2b. Each token's own write weighed (`ChunkRecurrenceBwdSpec::own`, RWKV6's bonus): the diagonal a readout
-    //     before the update leaves empty, `S[i, i] = sum_d Q[i, d] own[d] K[i, d]` undecayed, in the tokens'
-    //     dtype as every score, once every warp has written its scores (a tail's rows zero, as its queries).
+    // Before the update the diagonal is empty. RWKV6 fills it with
+    // Q diag(own) K^T. Assign each row a whole group of adjacent quads.
     if spec.own {
+        let lanes = (1 << (dk / 4).trailing_zeros()).min(32);
         body.push("bar.sync 0;".into());
-        body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
-        body.push("@!%p_in bra L_OWN_DONE;".into());
-        body.push("mov.f32 %f_sum, 0f00000000;".into());
-        body.push("mov.u32 %r_d, 0;".into());
-        body.push("L_OWN_D:".into());
-        body.push("shl.b32 %r_dcb, %r_d, 1;".into());
-        for (base, value) in [("%r_q_addr", "%f_qv"), ("%r_k_addr", "%f_kv")] {
-            emit_tile_addr(&mut body, core_matrix, base, "%r_tid", "%r_dcb", dk_pad * 2);
-            body.push("ld.shared.b16 %h0, [%r_saddr];".into());
-            emit_unpack_16_to_f32(&mut body, value, dtype);
-        }
-        body.push("mul.wide.u32 %rd_off, %r_d, 4;".into());
-        body.push("add.u64 %rd_ptr, %rd_own, %rd_off;".into());
-        body.push("ld.global.f32 %f_own, [%rd_ptr];".into());
-        body.push("mul.f32 %f_tmp, %f_qv, %f_own;".into());
-        body.push("fma.rn.f32 %f_sum, %f_tmp, %f_kv, %f_sum;".into());
-        body.push("add.u32 %r_d, %r_d, 1;".into());
-        body.push(format!("setp.ge.u32 %p_ddone, %r_d, {dk};"));
-        body.push("@!%p_ddone bra L_OWN_D;".into());
-        emit_pack_f32_to_16(&mut body, "%f_sum", dtype);
-        body.push("shl.b32 %r_lcb, %r_tid, 1;".into());
-        emit_tile_addr(&mut body, core_matrix, "%r_s_addr", "%r_tid", "%r_lcb", c * 2);
-        body.push("st.shared.b16 [%r_saddr], %h0;".into());
-        body.push("L_OWN_DONE:".into());
+        emit_each_element(&mut body, c, lanes, THREADS, "OWN", |body| {
+            body.push("shl.b32 %r_d, %r_lc, 2;".into());
+            body.push("mov.f32 %f_sum, 0f00000000;".into());
+            body.push("L_OWN_D:".into());
+            body.push("mul.wide.u32 %rd_off, %r_d, 4;".into());
+            body.push("add.u64 %rd_ptr, %rd_own, %rd_off;".into());
+            let own = &STAGE_F32[8..12];
+            body.push(format!("ld.global.v4.f32 {{{}}}, [%rd_ptr];", own.join(", ")));
+            body.push("shl.b32 %r_dcb, %r_d, 1;".into());
+            let keys = [STAGE_F32[4], STAGE_F32[5], STAGE_F32[6], STAGE_F32[7]];
+            for (base, values) in [("%r_q_addr", QUAD), ("%r_k_addr", keys)] {
+                emit_tile_addr(body, core_matrix, base, "%r_lr", "%r_dcb", dk_pad * 2);
+                gram::load_quad(body, values, dtype);
+            }
+            for ((q, k), weight) in QUAD.into_iter().zip(keys).zip(own) {
+                body.push(format!("mul.f32 %f_tmp, {q}, {weight};"));
+                body.push(format!("fma.rn.f32 %f_sum, %f_tmp, {k}, %f_sum;"));
+            }
+            if 4 * lanes < dk {
+                body.push(format!("add.u32 %r_d, %r_d, {};", 4 * lanes));
+                body.push(format!("setp.lt.u32 %p_ddone, %r_d, {dk};"));
+                body.push("@%p_ddone bra L_OWN_D;".into());
+            }
+            super::lanes::emit_lane_sum(body, "%f_sum", "%f_tmp", lanes);
+            body.push("setp.eq.u32 %p_in, %r_lc, 0;".into());
+            emit_pack_f32_to_16(body, "%f_sum", dtype);
+            body.push("shl.b32 %r_lcb, %r_lr, 1;".into());
+            emit_tile_addr(body, core_matrix, "%r_s_addr", "%r_lr", "%r_lcb", c * 2);
+            body.push("@%p_in st.shared.b16 [%r_saddr], %h0;".into());
+        });
     }
     // 3. The queries in place to `Q[i] 2^g[i(, d)]` (the readout's exponent), which meet the entering state, once
     //    every warp has read them for the scores: a packed chunk's past its first document zero, the entering
     //    state its first document's.
     body.push("bar.sync 0;".into());
     if decays || documents {
-        emit_each_element(&mut body, c, dk, THREADS, "QD", |body| {
-            if decays {
-                let key = by_key.then_some(("%r_lc", dk));
-                emit_query_exponent(body, readout, "%f_gi", "%r_g_addr", "%r_lr", key, ("%r_idx", "%r_saddr"));
-                body.push(format!("{ex2} %f_dg, %f_gi;"));
-            } else {
-                body.push("mov.f32 %f_dg, 0f3F800000;".into());
-            }
-            if documents {
-                emit_first_document(body, "%p_doc", "%r_lr");
-                body.push("selp.f32 %f_dg, %f_dg, 0f00000000, %p_doc;".into());
-            }
-            body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
-            emit_tile_addr(body, core_matrix, "%r_q_addr", "%r_lr", "%r_lcb", dk_pad * 2);
-            body.push("ld.shared.b16 %h0, [%r_saddr];".into());
-            emit_unpack_16_to_f32(body, "%f_qv", dtype);
-            body.push("mul.f32 %f_qv, %f_qv, %f_dg;".into());
-            emit_pack_f32_to_16(body, "%f_qv", dtype);
-            body.push("st.shared.b16 [%r_saddr], %h0;".into());
+        emit_each_quad(&mut body, c, dk, THREADS, "QD", |body| {
+            decay_columns(body, spec, core_matrix, true);
         });
     }
     if core_matrix {
@@ -2097,7 +2032,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     body.push("bar.sync 0;".into());
 
     // Reuse the retired keys and exponents for V_new and the entering state.
-    stage_tokens(&mut body, core_matrix, "%rd_vn_v", "%r_vn_addr", (bv, bv), hv * dv, "VN");
+    replace_tokens(&mut body, core_matrix, "%rd_vn_v", "%r_vn_addr", bv, token_stride(hv, dv), "VN");
     body.push("mul.wide.u32 %rd_tmp, %r_bh, %r_NC;".into());
     body.push("cvt.u64.u32 %rd_off, %r_cidx;".into());
     body.push("add.u64 %rd_tmp, %rd_tmp, %rd_off;".into());
@@ -2106,8 +2041,8 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     body.push("mul.wide.u32 %rd_tmp, %r_voff, 4;".into());
     body.push("add.u64 %rd_src, %rd_src, %rd_tmp;".into());
     emit_stage_tile(
-        &mut body, Staged::Wide(dtype), "%rd_src", "%r_h16_addr", (dk_pad, &dk.to_string()), (bv, bv), dv,
-        core_matrix, THREADS, "H",
+        &mut body, Staged::Wide(dtype), "%rd_src", "%r_h16_addr", (dk_pad, &dk.to_string()), (bv, bv),
+        u64::from(dv), core_matrix, THREADS, "H",
     );
     if core_matrix {
         body.push("fence.proxy.async.shared::cta;".into());
@@ -2155,10 +2090,12 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
         "%rd_q", "%rd_k", "%rd_vn", "%rd_hc", "%rd_out", "%rd_g", "%rd_smem", "%rd_row", "%rd_tmp", "%rd_off",
         "%rd_ptr", "%rd_src", "%rd_dst", "%rd_vn_v", "%rd_out_v", "%rd_own",
     ];
-    let f32s = ["%f_tmp", "%f_old", "%f_sum", "%f_qv", "%f_kv", "%f_gi", "%f_gj", "%f_dg", "%f_own"];
+    let f32s = ["%f_tmp", "%f_old", "%f_sum", "%f_gi", "%f_dg"];
     let mut reg_decls = chunk_registers(&preds, &u32s, &u64s, &f32s);
     if by_key {
         reg_decls.extend(gram::registers());
+    } else if spec.own {
+        reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_shfl_out", "%b_shfl_in"]));
     }
     finalize_planned_recurrence_kernel(
         Emitter::ChunkForwardOutput,
@@ -2177,9 +2114,9 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
 /// (`[C, Dk_pad]`, `ChunkRecurrenceBwdSpec::reads`, else none), its keys and keys `K 2^g` (`[C, Dk_pad]`), values
 /// (`[C, Dv]`), `dW` (`[C, Dk_pad]`) and `dU` (`[C, Dv]`), its inverse `T`, `T`'s columns scaled, `dT` then `X = dT
 /// T^T`, and the scores' gradient `dS` (`[C, C]` each, the tensor cores' layout), and two `F32 [C, C]` products.
-/// The scaled keys retire after `dW (K 2^g)^T`. Their storage then holds `T` beside `dT`, `X` and `dS` in turn.
-/// The values retire after `dU V^T`. Their space holds the second product. Keywise exponents use
-/// both value tiles before the values arrive and again after the value gradient leaves.
+/// The scaled keys retire after `dW (K 2^g)^T`. Their storage then holds `T` beside `dT` and later `dS`.
+/// The values retire after `dU V^T`. Their space holds `X`, the Gram matrix or the scaled inverse.
+/// Keywise exponents use both value tiles before the values arrive and again after the value gradient leaves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkWuBwdLayout {
     pub vecs_off: u32,
@@ -2421,23 +2358,22 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             body.push(format!("add.u32 %r_saddr, %r_saddr, {off};"));
         }
     };
-    // Element `(row, col)` of a `[C, C]` f32 product at `%r_saddr`.
-    let product_at = |body: &mut Vec<String>, base: &str, row: &str, col: &str| {
-        body.push(format!("mad.lo.u32 %r_idx, {row}, {c}, {col};"));
-        body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-        body.push(format!("add.u32 %r_saddr, {base}, %r_soff;"));
-    };
-    // Element `(row, col)` of a `[C, C]` 16-bit tile into `value`.
-    let tile_value = |body: &mut Vec<String>, base: &str, row: &str, col: &str, value: &str| {
-        body.push(format!("shl.b32 %r_lcb, {col}, 1;"));
-        emit_tile_addr(body, core_matrix, base, row, "%r_lcb", c * 2);
-        body.push("ld.shared.b16 %h0, [%r_saddr];".into());
-        emit_unpack_16_to_f32(body, value, dtype);
-    };
 
-    // 1. The chunk's exponents (a tail's past its last token its last one's) and write gates (a tail's zero), and
-    //    the gradients' sums zeroed; then its keys, `K 2^g`, values, `dW` and `dU` (a tail's rows zero) and
-    //    the values and their cotangents.
+    // The value operands and the keywise gates share storage. Headwise
+    // gates leave it free to begin loading both value operands immediately.
+    let values = [("%rd_v", "%r_v_addr", "V"), ("%rd_du", "%r_du_addr", "DU")];
+    stage_tokens(&mut body, core_matrix, "%rd_k", "%r_k_addr", (dk, dk_pad), token_stride(hk, dk), "K");
+    if spec.reads {
+        stage_tokens(&mut body, core_matrix, "%rd_r", "%r_r_addr", (dk, dk_pad), token_stride(hk, dk), "R");
+    }
+    stage_tokens(&mut body, core_matrix, "%rd_dw", "%r_dw_addr", (dk, dk_pad), token_stride(hv, dk), "DW");
+    if by_key {
+        stage_exponents(&mut body, dk, hv);
+    } else {
+        for (src, dst, tag) in values {
+            stage_tokens(&mut body, core_matrix, src, dst, (dv, dv), token_stride(hv, dv), tag);
+        }
+    }
     body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
     body.push("@!%p_in bra L_VEC_DONE;".into());
     body.push("min.u32 %r_lr, %r_tid, %r_last;".into());
@@ -2463,16 +2399,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     if by_head {
         body.push(format!("add.u32 %r_g_addr, %r_vec_addr, {db_vec};"));
     }
-    if by_key {
-        emit_key_exponents(&mut body, c, dk, token_stride(hv, dk), "GK");
-    }
-    body.push("bar.sync 0;".into());
-    stage_tokens(&mut body, core_matrix, "%rd_k", "%r_k_addr", (dk, dk_pad), hk * dk, "K");
-    if spec.reads {
-        stage_tokens(&mut body, core_matrix, "%rd_r", "%r_r_addr", (dk, dk_pad), hk * dk, "R");
-    }
-    stage_tokens(&mut body, core_matrix, "%rd_dw", "%r_dw_addr", (dk, dk_pad), hv * dk, "DW");
-    body.push("bar.sync 0;".into());
+    publish_copies(&mut body, false);
     let documents = documents_within(spec);
     let reads = WyTile { matrix: core_matrix, dtype, source: rows_addr, pitch: dk_pad * 2 };
     emit_each_quad(&mut body, c, dk_pad, THREADS, "KG", |body| {
@@ -2491,73 +2418,141 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         emit_pack_quad(body, QUAD, dtype);
         body.push("st.shared.v2.b32 [%r_aptr], {%r_pk0, %r_pk1};".into());
     });
-    // Key scaling has consumed the exponents. V and dU use this storage through the value gradient.
+    // Key scaling has consumed the exponents. Only the keywise case
+    // now needs to load values. In both cases publish the scaled keys.
     if by_key {
         body.push("bar.sync 0;".into());
+        for (src, dst, tag) in values {
+            replace_tokens(&mut body, core_matrix, src, dst, dv, token_stride(hv, dv), tag);
+        }
     }
-    stage_tokens(&mut body, core_matrix, "%rd_v", "%r_v_addr", (dv, dv), hv * dv, "V");
-    stage_tokens(&mut body, core_matrix, "%rd_du", "%r_du_addr", (dv, dv), hv * dv, "DU");
     if core_matrix {
         body.push("fence.proxy.async.shared::cta;".into());
     }
     body.push("bar.sync 0;".into());
 
-    // A column sum `sum_j T[j, i] P[j, i]` (`j >= i`, `T` lower) of `T .* F1` for each token `i < C` into `%f_sum`.
-    let column_sum = |body: &mut Vec<String>, tag: &str| {
-        body.push("mov.f32 %f_sum, 0f00000000;".into());
-        body.push("mov.u32 %r_d, %r_tid;".into());
+    // One warp owns 16 columns. Each lane folds eight rows of four
+    // adjacent columns, then exchanges sums with the other seven owners.
+    // The inverse is lower triangular. The last fold reads the strict
+    // document-local lower triangle masked when P was formed.
+    enum Columns {
+        Key,
+        Write,
+        Later,
+    }
+    let inverse = WyTile { matrix: core_matrix, dtype, source: "%r_t_addr", pitch: c * 2 };
+    let fold = |body: &mut Vec<String>, part: Columns| {
+        let (tag, dst) = match part {
+            Columns::Key => ("DGK", dg_vec),
+            Columns::Write => ("DB", db_vec),
+            Columns::Later => ("DGM", dg_vec),
+        };
+        let product = &STAGE_F32[4..8];
+        let beta = &STAGE_F32[8..12];
+        let sums = &STAGE_F32[12..16];
+        let rows = THREADS / (c / 4);
+        let columns = 32 / rows;
+        body.push(format!("and.b32 %r_lc, %r_lane, {};", columns - 1));
+        body.push(format!("mad.lo.u32 %r_lc, %r_warp, {columns}, %r_lc;"));
+        body.push("shl.b32 %r_lc, %r_lc, 2;".into());
+        body.push(format!("shr.u32 %r_lr, %r_lane, {};", columns.trailing_zeros()));
+        if !matches!(part, Columns::Later) {
+            vec_at(body, b_vec, "%r_lc");
+            body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", beta.join(", ")));
+        }
+        for sum in sums {
+            body.push(format!("mov.f32 {sum}, 0f00000000;"));
+        }
         body.push(format!("L_CS_{tag}:"));
-        body.push(format!("setp.ge.u32 %p_ddone, %r_d, {c};"));
-        body.push(format!("@%p_ddone bra L_CSE_{tag};"));
-        tile_value(body, "%r_t_addr", "%r_d", "%r_tid", "%f_qv");
-        product_at(body, "%r_f1_addr", "%r_d", "%r_tid");
-        body.push("ld.shared.f32 %f_kv, [%r_saddr];".into());
-        body.push("fma.rn.f32 %f_sum, %f_qv, %f_kv, %f_sum;".into());
-        body.push("add.u32 %r_d, %r_d, 1;".into());
-        body.push(format!("bra L_CS_{tag};"));
+        body.push(format!("mad.lo.u32 %r_idx, %r_lr, {c}, %r_lc;"));
+        body.push("mad.lo.u32 %r_saddr, %r_idx, 4, %r_f1_addr;".into());
+        body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", product.join(", ")));
+        if matches!(part, Columns::Later) {
+            vec_at(body, b_vec, "%r_lr");
+            body.push("ld.shared.f32 %f_old, [%r_saddr];".into());
+        } else {
+            inverse.load(body);
+        }
+        for ((sum, p), t) in sums.iter().zip(product).zip(QUAD) {
+            let scale = if matches!(part, Columns::Later) { "%f_old" } else { t };
+            body.push(format!("fma.rn.f32 {sum}, {p}, {scale}, {sum};"));
+        }
+        if matches!(part, Columns::Write) {
+            // dT = tril(F1 diag(beta), -1). Narrow each group in its
+            // owning lane while both the product and beta are live.
+            for (value, p) in QUAD.iter().zip(product) {
+                body.push(format!("mov.f32 {value}, {p};"));
+            }
+            lower_quad(body, documents, |body, index, value| {
+                body.push(format!("mul.f32 {value}, {value}, {};", beta[index]));
+            });
+            store_quad(body, core_matrix, "%r_d16_addr", c * 2, dtype);
+        }
+        body.push(format!("add.u32 %r_lr, %r_lr, {rows};"));
+        body.push(format!("setp.lt.u32 %p_in, %r_lr, {c};"));
+        body.push(format!("@%p_in bra L_CS_{tag};"));
+        for sum in sums {
+            super::lanes::emit_strided_lane_sum(body, sum, "%f_tmp", rows, columns);
+        }
+        body.push(format!("setp.lt.u32 %p_in, %r_lane, {columns};"));
+        body.push(format!("@!%p_in bra L_CSE_{tag};"));
+        vec_at(body, dst, "%r_lc");
+        if matches!(part, Columns::Later) {
+            body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", QUAD.join(", ")));
+        }
+        for ((sum, b), old) in sums.iter().zip(beta).zip(QUAD) {
+            match part {
+                Columns::Key => {
+                    body.push(format!("mul.f32 {sum}, {sum}, {b};"));
+                    body.push(format!("mul.f32 {sum}, {sum}, {ln2};"));
+                }
+                Columns::Later => {
+                    body.push(format!("mul.f32 {sum}, {sum}, {ln2};"));
+                    body.push(format!("sub.f32 {sum}, {old}, {sum};"));
+                }
+                Columns::Write => {}
+            }
+        }
+        body.push(format!("st.shared.v4.f32 [%r_saddr], {{{}}};", sums.join(", ")));
         body.push(format!("L_CSE_{tag}:"));
     };
 
-    // 2. `F1 = dW (K 2^g)^T`: the exponents' gradient through `KB`, `ln 2 beta_i sum_j T[j, i] F1[j, i]`.
+    // 2. Only head decay needs dW (K 2^g)^T by itself. Otherwise
+    // accumulate both outer products in the same tensor-core fragments.
     emit_rec_bwd_tc_mma_ss(
         &mut body, family, SLICE, dtype, c, dk_pad, "%r_dw_addr", 0, dk_pad * 2, false, "%r_kg_addr", 0, dk_pad * 2,
-        false, false, false, "WB_DTK",
+        false, false, !by_head, "WB_DTK",
     );
-    emit_drain_tc_to_smem_f32(&mut body, family, c, "%r_f1_addr", 0, 0, c, None, "WB_DTK");
-    body.push("bar.sync 0;".into());
-    // All warps have consumed the scaled keys. Their storage now holds the inverse
-    // and its gradient beside one another.
-    stage_tokens(&mut body, core_matrix, "%rd_a", "%r_t_addr", (c, c), hv * c, "T");
-    body.push("bar.sync 0;".into());
+    let stage_inverse = |body: &mut Vec<String>| {
+        // K 2^g has retired. Its tile holds T and dT side by side.
+        body.push("bar.sync 0;".into());
+        replace_tokens(body, core_matrix, "%rd_a", "%r_t_addr", c, token_stride(hv, c), "T");
+        body.push("bar.sync 0;".into());
+    };
     if by_head {
-        body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
-        body.push("@!%p_in bra L_DGK_DONE;".into());
-        column_sum(&mut body, "DGK");
-        vec_at(&mut body, b_vec, "%r_tid");
-        body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
-        body.push("mul.f32 %f_sum, %f_sum, %f_tmp;".into());
-        body.push(format!("mul.f32 %f_sum, %f_sum, {ln2};"));
-        vec_at(&mut body, dg_vec, "%r_tid");
-        body.push("st.shared.f32 [%r_saddr], %f_sum;".into());
-        body.push("L_DGK_DONE:".into());
+        emit_drain_tc_to_smem_f32(&mut body, family, c, "%r_f1_addr", 0, 0, c, None, "WB_DTK");
+        stage_inverse(&mut body);
+        fold(&mut body, Columns::Key);
         body.push("bar.sync 0;".into());
     }
 
-    // 3. `F1 += dU V^T`, `dT'`: the write gates' gradient through `KB` and `VB`, `sum_j T[j, i] F1[j, i]`; then
-    //    `dT = tril(F1 diag(beta), -1)` in the tokens' dtype, a pair of two of a packed chunk's documents none (`T`
-    //    each document's block), so `X`, `dM` and `dS` after it each document's block.
+    // 3. F1 = dW (K 2^g)^T + dU V^T. Fold T .* F1 into the write
+    // gates' gradient and leave dT in the next product's input layout.
     emit_rec_bwd_tc_mma_ss(
-        &mut body, family, SLICE, dtype, c, dv, "%r_du_addr", 0, dv * 2, false, "%r_v_addr", 0, dv * 2, false, false,
-        false, "WB_DTV",
+        &mut body, family, SLICE, dtype, c, dv, "%r_du_addr", 0, dv * 2, false, "%r_v_addr", 0, dv * 2, false,
+        !by_head, false, "WB_DTV",
     );
-    emit_drain_tc_to_smem_f32(&mut body, family, c, "%r_f1_addr", 0, 0, c, Some(SmemAccumMode::Add), "WB_DTV");
+    emit_drain_tc_to_smem_f32(&mut body, family, c, "%r_f1_addr", 0, 0, c, by_head.then_some(SmemAccumMode::Add), "WB_DTV");
+    if by_head {
+        body.push("bar.sync 0;".into());
+    } else {
+        stage_inverse(&mut body);
+    }
+    fold(&mut body, Columns::Write);
+    if core_matrix {
+        body.push("fence.proxy.async.shared::cta;".into());
+    }
     body.push("bar.sync 0;".into());
-    body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
-    body.push("@!%p_in bra L_DB_DONE;".into());
-    column_sum(&mut body, "DB");
-    vec_at(&mut body, db_vec, "%r_tid");
-    body.push("st.shared.f32 [%r_saddr], %f_sum;".into());
-    body.push("L_DB_DONE:".into());
     // `T`'s columns scaled by `beta_c 2^g_c` (`decayed`) or `beta_c`, in the tokens' dtype.
     let scaled_t = |body: &mut Vec<String>, decayed: bool, dst: &str, tag: &str| {
         // Each lane reads the same four columns on every iteration.
@@ -2574,9 +2569,8 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
                 body.push(format!("{ex2} {gate}, {gate};"));
             }
         }
-        let t = WyTile { matrix: core_matrix, dtype, source: "%r_t_addr", pitch: c * 2 };
         emit_each_quad(body, c, c, THREADS, tag, |body| {
-            t.load(body);
+            inverse.load(body);
             for ((value, b), factor) in QUAD.iter().zip(beta).zip(decay) {
                 body.push(format!("mul.f32 {value}, {value}, {b};"));
                 if decayed {
@@ -2613,34 +2607,13 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         scaled_t(&mut body, false, "%r_f2_addr", "TSV");
         value_gradient(&mut body, "%r_f2_addr");
     }
-    emit_each_quad(&mut body, c, c, THREADS, "DT", |body| {
-        product_quad(body, "%r_f1_addr");
-        body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", QUAD.join(", ")));
-        let beta = &STAGE_F32[4..8];
-        vec_at(body, b_vec, "%r_lc");
-        body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", beta.join(", ")));
-        lower_quad(body, documents, |body, index, value| {
-            body.push(format!("mul.f32 {value}, {value}, {};", beta[index]));
-        });
-        store_quad(body, core_matrix, "%r_d16_addr", c * 2, dtype);
-    });
-    if core_matrix {
-        body.push("fence.proxy.async.shared::cta;".into());
-    }
-    body.push("bar.sync 0;".into());
-
-    // 4. `X = dT T^T` into `F2`, then in the tokens' dtype in `dT`'s place.
+    // 4. X = dT T^T. Drain directly into the retired value tile,
+    // disjoint from the dT rows that ldmatrix reads across lanes.
     emit_rec_bwd_tc_mma_ss(
         &mut body, family, SLICE, dtype, c, c, "%r_d16_addr", 0, c * 2, false, "%r_t_addr", 0, c * 2, false, false,
         false, "WB_X",
     );
-    emit_drain_tc_to_smem_f32(&mut body, family, c, "%r_f2_addr", 0, 0, c, None, "WB_X");
-    body.push("bar.sync 0;".into());
-    emit_each_quad(&mut body, c, c, THREADS, "XP", |body| {
-        product_quad(body, "%r_f2_addr");
-        body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", QUAD.join(", ")));
-        store_quad(body, core_matrix, "%r_d16_addr", c * 2, dtype);
-    });
+    MatrixResult::Inverse.emit(&mut body, family, spec);
     if core_matrix {
         body.push("fence.proxy.async.shared::cta;".into());
     }
@@ -2650,14 +2623,17 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     //    dimension's decay each pair's own inside the keys' sum, `F2[i, j] = sum_d K[i, d] K[j, d] 2^(g[i, d] -
     //    g[j, d])` below the diagonal (`j < i`, the exponent's difference at most zero), on the threads.
     emit_rec_bwd_tc_mma_ss(
-        &mut body, family, SLICE, dtype, c, c, "%r_t_addr", 0, c * 2, true, "%r_d16_addr", 0, c * 2, true, false,
+        &mut body, family, SLICE, dtype, c, c, "%r_t_addr", 0, c * 2, true, "%r_f2_addr", 0, c * 2, true, false,
         false, "WB_TX",
     );
     emit_drain_tc_to_smem_f32(&mut body, family, c, "%r_f1_addr", 0, 0, c, None, "WB_TX");
     body.push("bar.sync 0;".into());
     if by_key {
-        // X and dV have retired. Replace both value tiles with the cumulative exponents.
-        emit_key_exponents(&mut body, c, dk, token_stride(hv, dk), "GK_GRAM");
+        // dV has retired. Replace both value tiles with the cumulative exponents.
+        let stride = token_stride(hv, dk);
+        chunk_start(&mut body, "%rd_g", stride * 4);
+        emit_stage_tile(&mut body, Staged::Exponents, "%rd_src", "%r_g_addr", (c, "%r_last"), (dk, dk),
+                        stride, false, THREADS, "GK_GRAM");
         body.push("bar.sync 0;".into());
         gram::emit(&mut body, spec, dk_pad, core_matrix, THREADS, gram::Product::Pullback { beta: b_vec });
     } else {
@@ -2728,35 +2704,9 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         body.push("L_ROW_DONE:".into());
     });
     body.push("bar.sync 0;".into());
-    // 7. A column a thread: the exponent's gradient through `M`'s later tokens, `-ln 2 sum_{i > j} beta_i P[i, j]`.
+    // 7. Subtract later tokens' contribution to the exponent gradient.
     if by_head {
-        body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
-        body.push("@!%p_in bra L_COL_DONE;".into());
-        body.push("mov.f32 %f_sum, 0f00000000;".into());
-        body.push("add.u32 %r_d, %r_tid, 1;".into());
-        let end = if documents {
-            emit_document_end_row(&mut body, "%r_dend", "%r_tid");
-            "%r_dend".to_string()
-        } else {
-            c.to_string()
-        };
-        body.push("L_COL:".into());
-        body.push(format!("setp.ge.u32 %p_ddone, %r_d, {end};"));
-        body.push("@%p_ddone bra L_COL_E;".into());
-        product_at(&mut body, "%r_f1_addr", "%r_d", "%r_tid");
-        body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
-        vec_at(&mut body, b_vec, "%r_d");
-        body.push("ld.shared.f32 %f_kv, [%r_saddr];".into());
-        body.push("fma.rn.f32 %f_sum, %f_tmp, %f_kv, %f_sum;".into());
-        body.push("add.u32 %r_d, %r_d, 1;".into());
-        body.push("bra L_COL;".into());
-        body.push("L_COL_E:".into());
-        vec_at(&mut body, dg_vec, "%r_tid");
-        body.push("ld.shared.f32 %f_tmp, [%r_saddr];".into());
-        body.push(format!("mul.f32 %f_sum, %f_sum, {ln2};"));
-        body.push("sub.f32 %f_tmp, %f_tmp, %f_sum;".into());
-        body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
-        body.push("L_COL_DONE:".into());
+        fold(&mut body, Columns::Later);
     }
 
     // 8. `dK = (T diag(beta 2^g))^T dW + dS K + dS^T K` a slice of keys at a time, the three products together; a key

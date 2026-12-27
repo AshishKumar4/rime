@@ -4804,7 +4804,8 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                     }
                     body.push(format!("add.u32 %r_mc_n, %r_mc_col, {};", 2 * w + 1));
                     let made1 = emit_el(body);
-                    body.push(format!("cvt.rn.{pair_out}.f32 {word}, {made1}, %f_mc_lo;"));
+                    body.push(format!("cvt.rn.{pair_out}.f32 %b_mc_pk, {made1}, %f_mc_lo;"));
+                    body.push(format!("mov.b32 {word}, %b_mc_pk;"));
                 }
                 body.push(format!("bra L_MC_{tag}_PUT;"));
                 body.push(format!("L_MC_{tag}_TAIL:"));
@@ -4894,11 +4895,12 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
 }
 
 /// The registers `emit_tgmm_mn_rows_copy` copies through.
-pub(crate) fn tgmm_copy_registers() -> [PtxRegDecl; 6] {
+pub(crate) fn tgmm_copy_registers() -> [PtxRegDecl; 7] {
     [
         PtxRegDecl::named(PtxType::Pred, &["%p_mc", "%p_mc_v"]),
         PtxRegDecl::named(PtxType::U16, &["%uh_mc"]),
         PtxRegDecl::named(PtxType::B16, &["%h_mc0", "%h_mc1"]),
+        PtxRegDecl::named(PtxType::B32, &["%b_mc_pk"]),
         PtxRegDecl::named(PtxType::F32, &["%f_mc_lo"]),
         PtxRegDecl::named(
             PtxType::U32,

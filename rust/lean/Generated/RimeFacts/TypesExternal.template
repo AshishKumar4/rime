@@ -44,13 +44,6 @@ axiom core.num.niche_types.NonZeroU64Inner : Type
 @[rust_type "core::num::niche_types::NonZeroU32Inner"]
 axiom core.num.niche_types.NonZeroU32Inner : Type
 
-/-- [core::mem::maybe_uninit::MaybeUninit]
-    Source: '/rustc/library/core/src/mem/maybe_uninit.rs', lines 355:0-355:24
-    Name pattern: [core::mem::maybe_uninit::MaybeUninit]
-    Visibility: public -/
-@[rust_type "core::mem::maybe_uninit::MaybeUninit"]
-axiom core.mem.maybe_uninit.MaybeUninit (T : Type _) : Type
-
 /-- [alloc::collections::btree::map::BTreeMap]
     Source: '/rustc/library/alloc/src/collections/btree/map.rs', lines 189:0-193:1
     Name pattern: [alloc::collections::btree::map::BTreeMap]
