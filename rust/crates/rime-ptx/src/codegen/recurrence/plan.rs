@@ -169,48 +169,44 @@ pub fn validate_conv1d_spec(
     Ok(threads)
 }
 
-/// Computes exact SMEM bytes staged by `RecurrentStep` / `RecurrentBackward` (`128B` warp-reduce
-/// scratch + `q`/`k`/(optional `g`) + (for bwd: `dO`/`v`/(optional `u`)), aligned up to `128B`).
-pub fn compute_step_smem(
+/// Exact SMEM layout of `RecurrentStep`, `RecurrentStepPool` and `RecurrentBackward`, read identically by
+/// `derive_recurrence_plan` (verified in Lean 4) and the `step.rs` emitters: the block's 128-byte warp-reduce
+/// scratch, then fp32 rows of `q`, `k` and a keywise decay, and for a backward step `dO`, `v` and the delta rule's
+/// `u`. Equal successive offsets denote an absent row; the total is 128-byte aligned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepSmemLayout {
+    pub q_off: u32,
+    pub k_off: u32,
+    pub g_off: u32,
+    pub do_off: u32,
+    pub v_off: u32,
+    pub u_off: u32,
+    pub total_bytes: u32,
+}
+
+/// Derives the step's SMEM layout. A head-wide decay is read from its scalar, and a forward step stages no values.
+pub fn derive_step_smem_layout(
     is_bwd: bool,
     decay: DecayKind,
     delta_rule: bool,
     key_dim: u32,
     value_dim: u32,
-    max_smem_bytes: u32,
-) -> Result<u32, RecurrencePlanError> {
-    let k_mult: u32 = if matches!(decay, DecayKind::PerKeyDim) { 12 } else { 8 };
-    let v_mult: u32 = if !is_bwd {
-        0
-    } else if delta_rule {
-        12
-    } else {
-        8
-    };
-    let k_bytes = match key_dim.checked_mul(k_mult) {
-        Some(v) => v,
+) -> Result<StepSmemLayout, RecurrencePlanError> {
+    let values = if is_bwd { value_dim } else { 0 };
+    let errors = if delta_rule { values } else { 0 };
+    let mut words = SmemStorage::new(1)?;
+    words.tile(1, 128, 1)?;
+    let q_off = words.tile(1, key_dim, 4)?;
+    let k_off = words.tile(1, key_dim, 4)?;
+    let g_off = words.tile(1, gate_columns(decay, key_dim, 0), 4)?;
+    let do_off = words.tile(1, values, 4)?;
+    let v_off = words.tile(1, values, 4)?;
+    let u_off = words.tile(1, errors, 4)?;
+    let total_bytes = match checked_align_up(words.bytes(), 128) {
+        Some(bytes) => bytes,
         None => return Err(RecurrencePlanError::SmemBudgetExceeded),
     };
-    let v_bytes = match value_dim.checked_mul(v_mult) {
-        Some(v) => v,
-        None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-    };
-    let sum1 = match 128u32.checked_add(k_bytes) {
-        Some(v) => v,
-        None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-    };
-    let raw = match sum1.checked_add(v_bytes) {
-        Some(v) => v,
-        None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-    };
-    let aligned = match checked_align_up(raw, 128) {
-        Some(v) => v,
-        None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-    };
-    if aligned > max_smem_bytes {
-        return Err(RecurrencePlanError::SmemBudgetExceeded);
-    }
-    Ok(aligned)
+    Ok(StepSmemLayout { q_off, k_off, g_off, do_off, v_off, u_off, total_bytes })
 }
 
 /// Derives the widest legal TMA outer box extent (`1 <= box <= 256`, exact divisor of
@@ -446,121 +442,83 @@ pub(super) fn round_tmem_cols(raw: u32) -> Result<u32, RecurrencePlanError> {
     }
 }
 
-fn compute_chunked_smem(cfg: ChunkedRecurrenceConfig) -> Result<u32, RecurrencePlanError> {
-    let ck_elems = match cfg.chunk_size.checked_mul(cfg.key_dim) {
-        Some(v) => v,
-        None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-    };
-    let ck_bytes = match cfg.dtype.checked_tile_bytes(ck_elems) {
-        Some(v) => v,
-        None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-    };
-    let cv_elems = match cfg.chunk_size.checked_mul(cfg.value_block) {
-        Some(v) => v,
-        None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-    };
-    let cv_bytes = match cfg.dtype.checked_tile_bytes(cv_elems) {
-        Some(v) => v,
-        None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-    };
-    let kv_elems = match cfg.key_dim.checked_mul(cfg.value_block) {
-        Some(v) => v,
-        None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-    };
-    let kv_bytes = match cfg.dtype.checked_tile_bytes(kv_elems) {
-        Some(v) => v,
-        None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-    };
+/// Rows and columns of the tile a chunk's stage loads beside its `[chunk_size, key_dim]` keys: its tokens' values
+/// for `InterChunkState`, its state for `ChunkOutput`, and none for `IntraChunkSolve`.
+pub fn chunk_values_tile(stage: RecurrenceStage, chunk_size: u32, key_dim: u32, value_block: u32) -> Option<(u32, u32)> {
+    match stage {
+        RecurrenceStage::IntraChunkSolve => None,
+        RecurrenceStage::InterChunkState => Some((chunk_size, value_block)),
+        RecurrenceStage::ChunkOutput => Some((key_dim, value_block)),
+    }
+}
 
-    let tri_bytes: u32 = match cfg.stage {
-        RecurrenceStage::IntraChunkSolve => {
-            let cc = match cfg.chunk_size.checked_mul(cfg.chunk_size) {
-                Some(v) => v,
-                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-            };
-            let cc4 = match cc.checked_mul(4) {
-                Some(v) => v,
-                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-            };
-            let tri_mat = match checked_align_up(cc4, 1024) {
-                Some(v) => v,
-                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-            };
-            let c4 = match cfg.chunk_size.checked_mul(4) {
-                Some(v) => v,
-                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-            };
-            let g_vec = match checked_align_up(c4, 128) {
-                Some(v) => v,
-                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-            };
-            let aux_vecs = match g_vec.checked_mul(2) {
-                Some(v) => v,
-                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-            };
-            let tri_sum = match tri_mat.checked_add(aux_vecs) {
-                Some(v) => v,
-                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-            };
-            match checked_align_up(tri_sum, 1024) {
-                Some(v) => v,
-                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-            }
-        }
-        RecurrenceStage::InterChunkState | RecurrenceStage::ChunkOutput => 0,
+/// The bytes of a dense `[rows, columns]` operand tile in `dtype`, sub-byte formats packed.
+fn operand_bytes(dtype: MmaDType, rows: u32, columns: u32) -> Result<u32, RecurrencePlanError> {
+    let Some(elements) = rows.checked_mul(columns) else {
+        return Err(RecurrencePlanError::SmemBudgetExceeded);
     };
-
-    let stage_bytes: u32 = match cfg.stage {
-        RecurrenceStage::IntraChunkSolve => match checked_align_up(ck_bytes, 1024) {
-            Some(v) => v,
-            None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-        },
-        RecurrenceStage::InterChunkState => {
-            let s = match ck_bytes.checked_add(cv_bytes) {
-                Some(v) => v,
-                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-            };
-            match checked_align_up(s, 1024) {
-                Some(v) => v,
-                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-            }
-        }
-        RecurrenceStage::ChunkOutput => {
-            let s = match ck_bytes.checked_add(kv_bytes) {
-                Some(v) => v,
-                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-            };
-            match checked_align_up(s, 1024) {
-                Some(v) => v,
-                None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-            }
-        }
-    };
-
-    let t16 = match cfg.stages.checked_mul(16) {
-        Some(v) => v,
-        None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-    };
-    let t128 = match t16.checked_add(128) {
-        Some(v) => v,
-        None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-    };
-    let trailer_bytes = match checked_align_up(t128, 1024) {
-        Some(v) => v,
-        None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-    };
-    let staged = match stage_bytes.checked_mul(cfg.stages) {
-        Some(v) => v,
-        None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-    };
-    let with_tri = match staged.checked_add(tri_bytes) {
-        Some(v) => v,
-        None => return Err(RecurrencePlanError::SmemBudgetExceeded),
-    };
-    match with_tri.checked_add(trailer_bytes) {
-        Some(v) => Ok(v),
+    match dtype.checked_tile_bytes(elements) {
+        Some(bytes) => Ok(bytes),
         None => Err(RecurrencePlanError::SmemBudgetExceeded),
     }
+}
+
+/// Exact SMEM layout of a full-tile chunked recurrence kernel, read identically by
+/// `derive_chunked_recurrence_resources` (verified in Lean 4) and the `tcgen05`, `wgmma` and `mma.sync` builders.
+/// The header holds each stage's full barrier at `8 s`, each stage's second barrier from `release_off` (Hopper's
+/// consumer release; Blackwell's tensor-core commit is the first of them) and Blackwell's TMEM address at
+/// `tmem_slot_off`. The ring's stages follow from `ring_off`, `stage_stride` apart: a stage's copies deliver
+/// `stage_bytes`, the chunk's keys and, from `values_off`, its value or state tile. Only `IntraChunkSolve` keeps the
+/// chunk's fp32 Gram matrix at `tri_off` and, under a head-wide decay, the chunk's decays at `g_off`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkedSmemLayout {
+    pub release_off: u32,
+    pub tmem_slot_off: u32,
+    pub ring_off: u32,
+    pub stage_stride: u32,
+    pub stage_bytes: u32,
+    pub values_off: u32,
+    pub tri_off: u32,
+    pub g_off: u32,
+    pub total_bytes: u32,
+}
+
+/// Derives the chunked kernel's SMEM layout from its stage, operand tiles and ring depth.
+pub fn derive_chunked_smem_layout(cfg: ChunkedRecurrenceConfig) -> Result<ChunkedSmemLayout, RecurrencePlanError> {
+    let keys = operand_bytes(cfg.dtype, cfg.chunk_size, cfg.key_dim)?;
+    let values = match chunk_values_tile(cfg.stage, cfg.chunk_size, cfg.key_dim, cfg.value_block) {
+        Some((rows, columns)) => operand_bytes(cfg.dtype, rows, columns)?,
+        None => 0,
+    };
+    let mut stage = SmemStorage::new(1)?;
+    stage.tile(1, keys, 1)?;
+    let values_off = stage.tile(1, values, 1)?;
+    let stage_bytes = stage.bytes();
+
+    let mut barriers = SmemStorage::new(1)?;
+    barriers.tile(cfg.stages, 8, 1)?;
+    let release_off = barriers.tile(cfg.stages, 8, 1)?;
+    let mut slot = packed_after(barriers.bytes(), 64)?;
+    let tmem_slot_off = slot.tile(1, 1, 4)?;
+
+    let mut tiles = SmemStorage::new(1024)?;
+    tiles.tile(1, slot.bytes(), 1)?;
+    let stage_stride = chunk_tile_bytes(1, stage_bytes, 1)?;
+    let ring_off = tiles.tile(cfg.stages, stage_stride, 1)?;
+    let gram = if matches!(cfg.stage, RecurrenceStage::IntraChunkSolve) { cfg.chunk_size } else { 0 };
+    let tri_off = tiles.tile(gram, gram, 4)?;
+    let g_off = tiles.tile(1, gate_columns(cfg.decay, 0, gram), 4)?;
+    Ok(ChunkedSmemLayout {
+        release_off,
+        tmem_slot_off,
+        ring_off,
+        stage_stride,
+        stage_bytes,
+        values_off,
+        tri_off,
+        g_off,
+        total_bytes: tiles.bytes(),
+    })
 }
 
 /// Single source of truth for chunked recurrence SMEM, TMEM, tile legality, and thread count,
@@ -571,7 +529,7 @@ pub fn derive_chunked_recurrence_resources(
     let (tile_m, tile_n, tile_k) = validate_chunked_recurrence_tiles(cfg)?;
     let threads_per_block = chunked_threads(cfg.family, cfg.stage, tile_m)
         .ok_or(RecurrencePlanError::TileUnsupportedOnFamily)?;
-    let smem_bytes = compute_chunked_smem(cfg)?;
+    let smem_bytes = derive_chunked_smem_layout(cfg)?.total_bytes;
     let direct_pkd_gram = matches!(cfg.stage, RecurrenceStage::IntraChunkSolve)
         && matches!(cfg.decay, DecayKind::PerKeyDim);
     let is_blackwell_dc = matches!(cfg.family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
@@ -865,14 +823,10 @@ fn plan_step_or_bwd(
     if threads > facts.max_threads_per_block {
         return Err(RecurrencePlanError::TileUnsupportedOnFamily);
     }
-    let smem_bytes = compute_step_smem(
-        is_bwd,
-        req.decay,
-        req.delta_rule,
-        req.key_dim,
-        req.value_dim,
-        facts.max_smem_bytes,
-    )?;
+    let smem = derive_step_smem_layout(is_bwd, req.decay, req.delta_rule, req.key_dim, req.value_dim)?;
+    if smem.total_bytes > facts.max_smem_bytes {
+        return Err(RecurrencePlanError::SmemBudgetExceeded);
+    }
     Ok(RecurrenceLaunchPlan {
         family: facts.family,
         chunk_size: 1,
@@ -881,7 +835,7 @@ fn plan_step_or_bwd(
         conv_width: 0,
         stages: 1,
         threads_per_block: threads,
-        smem_bytes,
+        smem_bytes: smem.total_bytes,
         tmem_columns: 0,
         swizzle: SwizzleMode::None,
         v_swizzle: SwizzleMode::None,
