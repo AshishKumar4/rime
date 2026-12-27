@@ -2897,7 +2897,7 @@ fn a_donated_stack_takes_its_layers_back_at_their_own_offsets() {
     let (compiled, found, want) = both(&prog, &mut maker.random);
     assert_eq!(found, want);
     assert!(
-        compiled.workspace <= 16,
+        compiled.workspace <= rime_graph::ALIGN,
         "donated 4096-byte buffer must update in place with only scalar reduction workspace, got {}",
         compiled.workspace
     );
