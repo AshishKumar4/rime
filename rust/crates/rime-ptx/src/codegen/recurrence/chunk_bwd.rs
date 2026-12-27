@@ -3044,7 +3044,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
                         core_matrix, threads, label);
         publish(body);
     };
-    let product = |body: &mut Vec<String>, op, dst, sign, adjoint, columns: u32| {
+    let product = |body: &mut Vec<String>, op, dst, sign, adjoint: bool, columns: u32| {
         // While packed dH occupies registers, retire one dO tile at a time.
         let resident = if pairs.adjoint.is_some() { columns } else { c.min(columns) };
         let span = product_columns(family, resident);
