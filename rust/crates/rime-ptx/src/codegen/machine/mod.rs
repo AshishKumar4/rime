@@ -44,7 +44,7 @@ pub(crate) use followers::{Run, Watch};
 use followers::{Followers, Reach};
 use numbers::Numbers;
 pub use tally::EmittedWork;
-pub(crate) use tally::{Global, MapGeometry, Tally};
+pub(crate) use tally::{Global, MapGeometry, SECTOR_BYTES, Tally};
 use shadow::{
     Access, Event, Events, Footprint, Kind, MANY_LANES, Overlap, PAGE, Part, Proxy, Queue, Seen, Shadow, TICKET,
     WHOLE, bits, parts,
