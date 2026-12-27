@@ -5,9 +5,9 @@ import NV.Bounds.Rate
 /-!
 # In-flight bytes for a streaming projection
 
-`stream_waves` sizes a grid of whole blocks per SM. One thread can have four successive
-16-byte vectors in flight. This is the execution window of the vectorized main loop, not
-a promise about issue order or sustained bandwidth. A cold load's rate and latency are
+`stream_waves` sizes a grid of whole blocks per SM from the number of bytes
+in flight per thread, including a single outstanding request. This bounds
+coverage independently of the actual issue order. A cold load's rate and latency are
 inputs from the target. The compulsory-byte bound below applies independently of the
 chosen split, including to a fused implementation with no partial sums in memory.
 -/
@@ -24,11 +24,11 @@ private theorem ceil_ratio_le (a b n : ℕ) (hb : 0 < b) :
 /-- The extracted planner returns the **least** wave count which covers the entire
 bandwidth-delay product. A candidate can be tested with one integer comparison.
 No lower count can hold enough bytes even if every request is outstanding together. -/
-theorem stream_waves_spec (latency units cycles sms : Std.U32)
-    (hc : 0 < cycles.val) (hs : 0 < sms.val) :
-    codegen.loops.stream_waves latency units cycles sms ⦃ w => ∀ n : ℕ,
-      w.val ≤ n ↔ latency.val * units.val ≤ n * (sms.val * 256 * 16 * 4) * cycles.val ⦄ := by
-  unfold codegen.loops.stream_waves codegen.loops.BLOCK codegen.loops.write.VECTOR codegen.loops.write.AHEAD
+theorem stream_waves_spec (latency units cycles sms : Std.U32) (flight : Std.U8)
+    (hc : 0 < cycles.val) (hs : 0 < sms.val) (hp : 0 < flight.val) :
+    codegen.loops.stream_waves latency units cycles sms flight ⦃ w => ∀ n : ℕ,
+      w.val ≤ n ↔ latency.val * units.val ≤ n * (sms.val * 256 * flight.val) * cycles.val ⦄ := by
+  unfold codegen.loops.stream_waves codegen.loops.BLOCK
   simp only [lift, bind_ok]
   have hfit : (UScalar.cast .U64 latency).val * (UScalar.cast .U64 units).val ≤ U64.max := by
     rw [U32.cast_U64_val_eq, U32.cast_U64_val_eq]
@@ -39,12 +39,28 @@ theorem stream_waves_spec (latency units cycles sms : Std.U32)
   step as ⟨window, hw⟩
   step as ⟨threads, ht⟩
   step as ⟨bytes, hb⟩
-  step as ⟨flight, hf⟩
   step as ⟨waves, h⟩
   rename_i n
-  have hflight : 0 < flight.val := by scalar_tac
-  rw [h, ceil_ratio_le _ _ _ hflight, hw, ceil_ratio_le _ _ _ (by scalar_tac), hd, hf, hb, ht]
-  simp only [U32.cast_U64_val_eq]
+  have cast : (UScalar.cast .U64 flight).val = flight.val := by scalar_tac
+  have positive : 0 < bytes.val := by scalar_tac
+  rw [h, ceil_ratio_le _ _ _ positive, hw, ceil_ratio_le _ _ _ (by scalar_tac), hd, hb, ht]
+  simp only [U32.cast_U64_val_eq, cast]
+
+/-- Among aligned widths with the same issue depth and sufficient residency,
+the least covering grid for a narrower vector needs no more partial sums.
+A wider vector moves an integral multiple of its elements at a time. -/
+theorem narrower_grid {demand perWave narrow multiple waves wide columns : ℕ}
+    (least : ∀ n, waves ≤ n ↔ demand ≤ n * (perWave * narrow))
+    (covers : demand ≤ wide * (perWave * (narrow * multiple)))
+    (enough : wide * (narrow * multiple) ≤ columns) :
+    waves * narrow ≤ columns := by
+  have h : waves ≤ wide * multiple := (least _).mpr (by
+    rw [show wide * multiple * (perWave * narrow) = wide * (perWave * (narrow * multiple)) by ring]
+    exact covers)
+  calc
+    waves * narrow ≤ wide * multiple * narrow := Nat.mul_le_mul_right _ h
+    _ = wide * (narrow * multiple) := by ring
+    _ ≤ columns := enough
 
 end Rime.Ptx
 

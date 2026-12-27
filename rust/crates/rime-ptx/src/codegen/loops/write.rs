@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use super::index::Atom;
 use super::math::{Bank, Writer};
-use super::{Parallelism, TargetSm};
+use super::{Parallelism, StreamGrid, TargetSm};
 use super::{Binary, Fold, Index, Loops, LoopsError, Node, Part, Phases, Store, Ty, reduction};
 use crate::codegen::ir::PtxRegDecl;
 
@@ -40,7 +40,7 @@ struct Shares {
     /// Whether the threads of a warp share each step's fold.
     warp: bool,
     /// Threads with complete, contiguous loads in the fold's prefetch window.
-    streaming: u64,
+    streaming: Option<StreamGrid>,
 }
 
 impl Shares {
@@ -103,16 +103,20 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism) -> Shares {
             return None;
         }
         let largest = widest(axis, &needs);
-        let stream = device.stream_threads(largest).is_some() && fold.is_some_and(|n| n >= AHEAD)
-            && part.nodes.iter().enumerate().any(|(nth, node)| {
-                let Node::Load { input, at } = node else { return false };
+        let candidates = fold.filter(|&n| n >= AHEAD).and_then(|_| {
+            part.nodes.iter().enumerate().filter_map(|(nth, node)| {
+                let Node::Load { input, at } = node else { return None };
                 let buffer = loops.inputs[*input];
-                let per = VECTOR / buffer.ty.bytes();
-                needs[nth].fold && per <= width && buffer.count.saturating_mul(buffer.ty.bytes()) == largest
-                    && is_vector(at, axis, per, &needs) && at.factor(along_fold).is_some_and(|by| by != 0)
-                    && part.fold.as_ref().is_some_and(|fold| part.reached(&fold.next)[nth])
-            });
-        if !stream && outer.saturating_mul(Shares::vectors(extent, width)) < device.resident {
+                let grid = device.stream_grid(buffer, extent)?;
+                let bytes = buffer.count.checked_mul(buffer.ty.bytes())?;
+                (needs[nth].fold && bytes >= largest
+                    && is_vector(at, axis, grid.lanes, &needs) && at.factor(along_fold).is_some_and(|by| by != 0)
+                    && part.fold.as_ref().is_some_and(|fold| part.reached(&fold.next)[nth])).then_some((bytes, grid))
+            }).max_by_key(|(bytes, _)| *bytes)
+        });
+        let (largest, stream) = candidates.map_or((largest, None), |(bytes, grid)| (bytes, Some(grid)));
+        let width = stream.map_or(width, |grid| grid.lanes);
+        if stream.is_none() && outer.saturating_mul(Shares::vectors(extent, width)) < device.resident {
             return None;
         }
         let whole = part.stores.iter().all(|store| {
@@ -130,12 +134,11 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism) -> Shares {
         (width > 1 && whole > 0 && whole >= columns.map_or(0, |(_, _, bytes, _)| bytes)).then_some(width)
     });
     let (axis, lanes, folds, streaming) = if let Some(width) = along_it {
-        (Some(along_fold), width, true, 0)
+        (Some(along_fold), width, true, None)
     } else if let Some((axis, width, _, stream)) = columns {
-        let full = if stream { outer.saturating_mul(part.dims[axis] / width) } else { 0 };
-        (Some(axis), width, false, full)
+        (Some(axis), width, false, stream)
     } else {
-        (None, 1, false, 0)
+        (None, 1, false, None)
     };
     let mut found = Shares { axis, folds, lanes, threads: 0, warp, streaming };
     found.threads = outer.saturating_mul(found.along(part)).saturating_mul(if warp { WARP } else { 1 });
@@ -217,6 +220,8 @@ pub(super) struct Body<'a> {
     counters: Vec<String>,
     /// Whether loads may be of whole vectors.
     vectors: bool,
+    /// The column steps one thread owns, when the fold narrows the load.
+    stream_lanes: Option<u64>,
     /// What is known here, and in what is around it.
     known: Vec<HashMap<Known, String>>,
     /// What the fold has come to, by what it holds and by step of the vector.
@@ -244,15 +249,18 @@ fn laid_out(shares: &[Shares]) -> Result<(Vec<u64>, u64), LoopsError> {
 
 fn distribution(loops: &Loops, device: Parallelism) -> Vec<Shares> {
     let mut all: Vec<_> = loops.parts.iter().map(|part| shares(part, loops, device)).collect();
-    if let Some((_, required)) = device.stream
-        && all.iter().map(|part| part.streaming).fold(0, u64::saturating_add) < required
-    {
-        // If grouping columns would leave too few independent requests, keep
-        // the parallelism and vectorize the reduction axis where possible.
-        for (part, chosen) in loops.parts.iter().zip(&mut all) {
-            if chosen.streaming > 0 && chosen.threads < device.resident {
-                *chosen = shares(part, loops, Parallelism { stream: None, ..device });
-            }
+    // Split remainders share one grid with the longer pieces. Only
+    // parts with the same issue window contribute to its coverage.
+    let mut active = HashMap::new();
+    for part in &all {
+        if let Some(grid) = part.streaming {
+            let threads = active.entry(grid).or_insert(0u64);
+            *threads = threads.saturating_add(part.threads);
+        }
+    }
+    for (part, chosen) in loops.parts.iter().zip(&mut all) {
+        if let Some(grid) = chosen.streaming && active[&grid] < grid.threads {
+            *chosen = shares(part, loops, Parallelism { stream: None, ..device });
         }
     }
     all
@@ -494,6 +502,7 @@ impl<'a> Body<'a> {
             folds: false,
             counters: Vec::new(),
             vectors: false,
+            stream_lanes: None,
             known: Vec::new(),
             held: Vec::new(),
             beside: Vec::new(),
@@ -558,6 +567,7 @@ impl<'a> Body<'a> {
         self.unaligned = unaligned.to_owned();
         self.types = part.types(&self.loops.inputs)?;
         (self.axis, self.folds) = (shares.axis, shares.folds);
+        self.stream_lanes = shares.streaming.map(|grid| grid.lanes);
         self.needs = needs(part, shares.axis);
         self.counters = vec![String::new(); part.extents().len()];
         self.known = vec![HashMap::new()];
@@ -1271,15 +1281,17 @@ impl<'a> Body<'a> {
     fn load(&mut self, node: usize, input: usize, at: &Index, step: u64) -> String {
         let ty = self.types[node];
         let base = self.inputs[input].clone();
-        let per = VECTOR / ty.bytes();
-        if !(self.vectors && self.axis.is_some_and(|axis| is_vector(at, axis, per, &self.needs))) {
+        let per = (VECTOR / ty.bytes()).min(self.stream_lanes.unwrap_or(VECTOR));
+        if !(self.vectors && per > 1 && per * ty.bytes() >= 4
+            && self.axis.is_some_and(|axis| is_vector(at, axis, per, &self.needs)))
+        {
             let (address, offset) = self.address((node, false), at, (&base, ty.bytes()), step);
             return self.load_element(ty, &place(&address, offset));
         }
         let first = step / per * per;
         let known = |step: u64| if is_half(ty) { Known::Raw(node, step) } else { Known::Node(node, step) };
         let (address, offset) = self.address((node, false), at, (&base, ty.bytes()), first);
-        let elements = self.load_vector(ty, &place(&address, offset));
+        let elements = self.load_vector(ty, &place(&address, offset), per);
         let found = elements[(step - first) as usize].clone();
         for (at, element) in (first..).zip(elements) {
             self.know(known(at), &element);
@@ -1292,12 +1304,16 @@ impl<'a> Body<'a> {
         if is_half(ty) { bits } else { self.element(ty, &bits, 0) }
     }
 
-    fn load_vector(&mut self, ty: Ty, from: &str) -> Vec<String> {
-        let (bank, op, words) =
-            if ty.bytes() == 8 { (Bank::B64, "ld.global.v2.b64", 2) } else { (Bank::B32, "ld.global.v4.b32", 4) };
-        let words: Vec<String> = (0..words).map(|_| self.out.reg(bank)).collect();
-        self.out.put(format!("{op} {{{}}}, {from};", words.join(", ")));
-        let per = VECTOR / ty.bytes();
+    fn load_vector(&mut self, ty: Ty, from: &str, per: u64) -> Vec<String> {
+        let bank = if ty.bytes() == 8 { Bank::B64 } else { Bank::B32 };
+        let bits = if ty.bytes() == 8 { 64 } else { 32 };
+        let count = per * ty.bytes() * 8 / bits;
+        let words: Vec<_> = (0..count).map(|_| self.out.reg(bank)).collect();
+        if count == 1 {
+            self.out.put(format!("ld.global.b{bits} {}, {from};", words[0]));
+        } else {
+            self.out.put(format!("ld.global.v{count}.b{bits} {{{}}}, {from};", words.join(", ")));
+        }
         let in_word = per / words.len() as u64;
         let mut elements = Vec::with_capacity(per as usize);
         for word in &words {
@@ -1340,7 +1356,7 @@ impl<'a> Body<'a> {
         let ty = self.loops.outputs[*output].ty;
         let base = self.outputs[*output].clone();
         let per = VECTOR / ty.bytes();
-        let vectors = self.vectors && !self.folds;
+        let vectors = self.vectors && !self.folds && count >= per;
         let exclusive = by.filter(|_| *unique);
         let atomic = by.filter(|_| !unique);
         let tried = atomic.filter(|by| reduction(*by, ty).is_none());
@@ -1368,7 +1384,7 @@ impl<'a> Body<'a> {
                     self.out.put(format!("@!{predicate} bra {skip};"));
                     done = Some(skip);
                 }
-                let old = if vectors { self.load_vector(ty, &to) } else { vec![self.load_element(ty, &to)] };
+                let old = if vectors { self.load_vector(ty, &to, per) } else { vec![self.load_element(ty, &to)] };
                 for (was, value) in old.into_iter().zip(&mut values) {
                     let was = if is_half(ty) { self.out.widen(ty, &was) } else { was };
                     let new = self.out.binary(by, ty, &was, value);

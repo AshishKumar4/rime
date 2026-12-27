@@ -1978,13 +1978,18 @@ fn streaming_columns_keep_a_full_window_in_flight() {
         };
         let parallel = Parallelism::of(&loops::facts(&device).unwrap()).unwrap();
         let active = grid(product);
-        let required = parallel.stream_threads(k * n * 2).unwrap();
+        let selected = parallel.stream_grid(Buffer { ty: Ty::Bf16, count: k * n }, n).unwrap();
+        let required = selected.threads;
         let rate = caps.dram.unwrap().capacity.rate;
-        let covers = |threads: u64| u128::from(threads) * 16 * 4 * rate.cycles
+        let covers = |threads: u64, bytes: u64| u128::from(threads) * u128::from(bytes) * rate.cycles
             >= u128::from(part.dram_latency.unwrap()) * rate.units;
-        assert!(covers(active));
-        assert!(!covers(required - BLOCK * u64::from(caps.sms)));
-        assert!((required..required + n / 8).contains(&active), "{sm:?} {active} vs {required}");
+        let flight = selected.lanes * 2 * selected.requests;
+        assert!(covers(active, flight));
+        assert!(required <= parallel.resident && !covers(required - BLOCK * u64::from(caps.sms), flight));
+        assert!(!covers(parallel.resident, flight / 2));
+        assert!((required..required + n / selected.lanes).contains(&active), "{sm:?} {active} vs {required}");
+        let partials = plan.tensors[product.writes[0]].shape.count() as u64;
+        assert_eq!(partials, active * selected.lanes);
         assert_eq!(grid(merge), n);
     }
 }

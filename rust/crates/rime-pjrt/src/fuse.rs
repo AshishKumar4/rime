@@ -1674,18 +1674,19 @@ impl Pass<'_, '_> {
         // The first fold distributes whole pieces over the resident threads. Their storage order
         // is chosen by the second fold: a warp can sum a column's partials together if they are
         // contiguous. For a short sum, adjacent threads read the partials of adjacent columns.
-        let mut piece = (alone * lanes).next_multiple_of(16);
+        let piece = (alone * lanes).next_multiple_of(16);
+        let mut spans = [(count / piece, piece), (1, count % piece), (0, 0)];
         if across && let Some(&matrix) = inputs.iter().max_by_key(|input| self.shape(**input).bytes()) {
             let shape = self.shape(matrix);
             if let Some(ty) = stored(shape.element)
-                && let Some(limit) = self.fuser.parallel.stream_piece(Buffer { ty, count: shape.count() as u64 }, count, steps)
-                && !self.shared((count.div_ceil(limit.min(piece)), steps), false)
+                && let Some(grid) = self.fuser.parallel.stream_pieces(Buffer { ty, count: shape.count() as u64 }, count, steps)
+                && !self.shared((grid.iter().map(|(n, _)| n).sum(), steps), false)
             {
-                piece = piece.min(limit);
+                spans = grid;
             }
         }
-        let (whole, rest) = (count / piece, count % piece);
-        let pieces = whole + u64::from(rest > 0);
+        let spans = spans.into_iter().filter(|&(repeated, len)| repeated != 0 && len != 0);
+        let pieces = spans.clone().map(|(repeated, _)| repeated).sum();
         let by_column = across && !self.shared((pieces, steps), false);
         let partials = move |indices: &[Index], piece: &[Index]| {
             if by_column { [piece, indices].concat() } else { [indices, piece].concat() }
@@ -1727,22 +1728,23 @@ impl Pass<'_, '_> {
         let mut asks = Vec::new();
         // Shared pieces take a warp each, and as many of those as there are threads in all. Where steps side by side
         // read side by side, the part's own counters are the last, after the piece's.
-        let (all, own_at, nth) = if across {
-            ([&[whole], dims].concat(), (1..=rank).map(Index::dim).collect(), Index::dim(0))
-        } else {
-            ([dims, &[whole]].concat(), own.clone(), Index::dim(rank))
-        };
-        let at = Index::ravel(&partials(&own_at, std::slice::from_ref(&nth)), &to);
-        parts.push(self.folded(folding, inits, (&all, &[piece]), (&folding.held, &at), shared));
-        let turn = nth.times(piece as i64).plus(&Index::dim(rank + 1));
-        let extents = [&all[..], &[piece]].concat();
-        asks.push(place(&own_at, &turn.unravel(over, &extents)));
-        if rest > 0 {
-            let last = [Index::constant(whole as i64)];
-            let to = Index::ravel(&partials(&own, &last), &to);
-            parts.push(self.folded(folding, inits, (dims, &[rest]), (&folding.held, &to), shared && rest >= WARP));
-            let turn = Index::constant((whole * piece) as i64).plus(&Index::dim(rank));
-            asks.push(place(&own, &turn.unravel(over, &[dims, &[rest]].concat())));
+        let (mut depth, mut piece_at) = (0, 0);
+        for (repeated, len) in spans {
+            let (all, own_at, nth) = if repeated == 1 {
+                (dims.to_vec(), own.clone(), Index::constant(0))
+            } else if across {
+                ([&[repeated], dims].concat(), (1..=rank).map(Index::dim).collect(), Index::dim(0))
+            } else {
+                ([dims, &[repeated]].concat(), own.clone(), Index::dim(rank))
+            };
+            let result = nth.clone().plus(&Index::constant(piece_at as i64));
+            let at = Index::ravel(&partials(&own_at, &[result]), &to);
+            parts.push(self.folded(folding, inits, (&all, &[len]), (&folding.held, &at), shared && len >= WARP));
+            let turn = nth.times(len as i64).plus(&Index::constant(depth as i64)).plus(&Index::dim(all.len()));
+            let extents = [&all[..], &[len]].concat();
+            asks.push(place(&own_at, &turn.unravel(over, &extents)));
+            depth += len * repeated;
+            piece_at += repeated;
         }
         let group = self.group(parts, &between);
         for (part, places) in asks.into_iter().enumerate() {

@@ -659,7 +659,7 @@ def guarantees : List Guarantee := [
       `core.num.U8.is_ascii_alphanumeric] },
   { entry := `rime_ptx.codegen.loops.stream_waves,
     proof := `Rime.Ptx.stream_waves_spec
-    domain := "positive SM count and rate denominator, every latency and rate numerator: least whole waves covering the bandwidth-delay product with four 16-byte loads in flight per thread" },
+    domain := "positive SM count, rate denominator and outstanding bytes per thread, every latency and rate numerator: least whole waves covering the bandwidth-delay product" },
   { entry := `rime_ptx.codegen.legalize.isa_family_for,
     proof := `Rime.Ptx.isa_family_for_spec
     domain := "every TargetSm: exact NVIDIA ISA family without silently promoting non-arch-accelerated SM90+/SM100+/SM120+" },

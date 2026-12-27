@@ -709,21 +709,38 @@ impl Loops {
     }
 }
 
-/// Minimum whole waves of vector loads whose outstanding bytes cover the DRAM
-/// bandwidth-delay product. The rate is an exact fraction of bytes per SM clock
-/// across the whole device. The numerator and the bytes in one wave fit in u64.
-pub const fn stream_waves(latency: u32, units: u32, cycles: u32, sms: u32) -> u64 {
+/// Least number of whole block waves per SM needed to cover the DRAM
+/// bandwidth-delay product with `flight` bytes outstanding per thread.
+/// The device rate is in bytes per SM clock across the whole device.
+pub const fn stream_waves(latency: u32, units: u32, cycles: u32, sms: u32, flight: u8) -> u64 {
     use crate::codegen::legalize::div_ceil_u64;
     let window = div_ceil_u64(latency as u64 * units as u64, cycles as u64);
-    div_ceil_u64(window, sms as u64 * BLOCK * write::VECTOR * write::AHEAD)
+    div_ceil_u64(window, sms as u64 * BLOCK * flight as u64)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Stream {
+    l2: u64,
+    latency: u32,
+    units: u32,
+    cycles: u32,
+    sms: u32,
+}
+
+/// An aligned transaction and the least whole waves that sustain its
+/// issue window. Threads are counted across all pieces of the fold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StreamGrid {
+    pub lanes: u64,
+    pub threads: u64,
+    pub requests: u64,
 }
 
 /// Shared by split planning, the count used in fusion, and the emitted launch.
 #[derive(Clone, Copy, Debug)]
 pub struct Parallelism {
     pub resident: u64,
-    /// L2 capacity and the active threads needed for a streaming column fold.
-    stream: Option<(u64, u64)>,
+    stream: Option<Stream>,
     sums: bool,
 }
 
@@ -741,36 +758,48 @@ impl Parallelism {
                 let rate = bounds.dram.ok_or(defect)?.capacity.rate;
                 let units = u32::try_from(rate.units).map_err(|_| defect)?;
                 let cycles = u32::try_from(rate.cycles).map_err(|_| defect)?;
-                let waves = stream_waves(latency, units, cycles, sms);
                 let l2 = u64::try_from(l2).map_err(|_| defect)?;
-                Some((l2, waves * u64::from(sms) * BLOCK))
+                Some(Stream { l2, latency, units, cycles, sms })
             }
             _ => None,
         };
         Ok(Self { resident, stream, sums })
     }
 
-    /// A reduction of partial sums that fit in cache still needs independent
-    /// work across the device. Only a streaming load can use the DRAM window.
-    pub fn stream_threads(self, bytes: u64) -> Option<u64> {
-        self.stream.and_then(|(l2, threads)| (bytes > l2).then_some(threads))
+    /// A cold column fold needs independent resident warps. Issuing all
+    /// prefetched iterations together is possible, but a dependency on a
+    /// loaded value can stall the warp before it issues the next request.
+    /// First minimize reliance on that overlap. Then choose the narrowest
+    /// aligned word transaction that fits, to expose more runnable warps
+    /// without requiring more partial sums than a wider transaction.
+    pub fn stream_grid(self, matrix: Buffer, columns: u64) -> Option<StreamGrid> {
+        let Stream { l2, latency, units, cycles, sms } = self.stream?;
+        let element = matrix.ty.bytes();
+        if columns == 0 || matrix.count.checked_mul(element)? <= l2 { return None; }
+        for requests in 1..=write::AHEAD {
+            for bytes in [4, 8, write::VECTOR] {
+                let lanes = bytes / element;
+                if lanes <= 1 || !columns.is_multiple_of(lanes) { continue; }
+                let waves = stream_waves(latency, units, cycles, sms, (bytes * requests) as u8);
+                let threads = waves * u64::from(sms) * BLOCK;
+                if threads <= self.resident { return Some(StreamGrid { lanes, threads, requests }); }
+            }
+        }
+        None
     }
 
-    /// Largest aligned split length keeping enough independent column vectors in
-    /// flight. The final piece must itself have a full window of prefetched turns.
-    /// Only a full, row-aligned sweep of the matrix qualifies.
-    pub fn stream_piece(self, matrix: Buffer, depth: u64, columns: u64) -> Option<u64> {
-        let per = write::VECTOR / matrix.ty.bytes();
-        if columns == 0 || !columns.is_multiple_of(per) || depth.checked_mul(columns)? != matrix.count {
-            return None;
-        }
-        let threads = self.stream_threads(matrix.count.checked_mul(matrix.ty.bytes())?)?;
-        let pieces = threads.div_ceil(columns / per);
-        if pieces <= 1 {
-            return Some(depth);
-        }
-        let max = depth.checked_sub(write::AHEAD)? / (pieces - 1);
-        (max >= write::AHEAD).then_some(max / write::AHEAD * write::AHEAD)
+    /// (Repetitions, depth) runs of the minimum split count. Distribute
+    /// complete prefetch groups evenly and attach any leftover turns to
+    /// one short piece. Even that piece issues a complete group.
+    pub fn stream_pieces(self, matrix: Buffer, depth: u64, columns: u64) -> Option<[(u64, u64); 3]> {
+        if depth.checked_mul(columns)? != matrix.count { return None; }
+        let StreamGrid { lanes, threads, .. } = self.stream_grid(matrix, columns)?;
+        let pieces = threads.div_ceil(columns / lanes);
+        let (groups, tail) = (depth / write::AHEAD, depth % write::AHEAD);
+        if groups < pieces { return None; }
+        let (short, long) = (groups / pieces * write::AHEAD, groups % pieces);
+        let last = u64::from(tail != 0);
+        Some([(long, short + write::AHEAD), (pieces - long - last, short), (last, short + tail)])
     }
 }
 
