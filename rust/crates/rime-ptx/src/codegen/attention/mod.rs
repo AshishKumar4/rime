@@ -8413,9 +8413,7 @@ mod tests {
         s1_4[0] = 1;
         let qids4 = vec![1i32; sq4];
         let mut kids4 = vec![2i32; hq4 * skv4];
-        for ki in 0..32 {
-            kids4[ki] = 1;
-        }
+        kids4[..32].fill(1);
         for ki in 32..skv4 {
             kids4[skv4 + ki] = 1;
         }
@@ -9320,7 +9318,7 @@ mod tests {
             uses_pdl: false,
             ..dec_req
         };
-        // Keys asked for 16 at a time route alike, the vector kernels taking them as asked (Astra on 4cbc2006).
+        // Keys asked for 16 at a time route alike, the vector kernels taking them as asked.
         for (sm, on_forward) in [(TargetSm::Sm86, false), (TargetSm::Sm90a, true)] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             for requested_block_kv in [0, 16] {

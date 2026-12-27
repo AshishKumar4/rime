@@ -4925,7 +4925,7 @@ mod tests {
             assert_eq!(got_cnt, exp_cnt, "{mlabel} multi-token atomic counts mismatch");
         }
 
-        // Row 20611 (KAM-3): negative-tail `sqrtsoftplus` logits `[0, -15, -14.75, -16]` with
+        // Row 20611: negative-tail `sqrtsoftplus` logits `[0, -15, -14.75, -16]` with
         // `top_k=2` MUST preserve ordering without `1 + exp(x)` cancellation and select `[0, 2]`
         // (never tying 1 and 2 to pick `[0, 1]`) in both default and `accurate` modes.
         for accurate in [false, true] {

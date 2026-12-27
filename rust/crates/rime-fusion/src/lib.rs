@@ -1449,7 +1449,7 @@ mod tests {
             assert_eq!(rep.results[2].composite_dims, vec![32, 512]);
         }
 
-        // 14. Astra 18Z precision, rank, and linear-time DAG contraction witnesses:
+        // 14. Precision, rank, and linear-time DAG contraction witnesses:
         //     (a) BF16 QK + BF16 softmax -> F32 PV MUST NOT match `rime.attention` (would drop QK
         //         BF16 rounding, turning equal BF16 logits into divergent F32 scores).
         {
@@ -1581,7 +1581,7 @@ mod tests {
             let plan = rewrite_graph(&g, sm103_facts(), &RewriteOptions::default());
             assert_eq!(plan.replacements.len(), 200);
         }
-        //     (e) Rebound-ancestor live-user tracking (Astra 18Z):
+        //     (e) Rebound-ancestor live-user tracking:
         //         `A = dot(...):f32; B = dot(...):bf16; C = f32(B); y = A + C` with cost gate off.
         //         If `A`'s epilogue bypasses `C` and binds `B` directly as a side input, a later
         //         `B + C` replacement MUST NOT erase `B` while `A` still reads `B`.
