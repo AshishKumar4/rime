@@ -2917,11 +2917,14 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
     // Row 0 ends before kv_len (18 < 21); row 1 ends past kv_len (40 > 32), exercising both sides of min(kv_len, end).
     let span_end_host: [i32; 2] = [18, 40];
     let sinks_host: [f32; 4] = [-0.75, 0.25, -0.125, 0.5];
-    for (d, has_spans, cap_opt, has_sinks) in [
-        (256usize, true, Some(0.5f32), true),
-        (256usize, false, Some(0.5f32), false),
-        (64usize, true, None, true),
-        (64usize, false, None, false),
+    for (io_dtype, mma_dtype, buf_dtype, d, has_spans, cap_opt, has_sinks, out_tol, lse_tol) in [
+        (ReductionIoDType::Bf16, MmaDType::Bf16, BufferDType::Bf16, 256usize, true, Some(0.5f32), true, 0.006, 1e-3),
+        (ReductionIoDType::Bf16, MmaDType::Bf16, BufferDType::Bf16, 256usize, false, Some(0.5f32), false, 0.006, 1e-3),
+        (ReductionIoDType::Bf16, MmaDType::Bf16, BufferDType::Bf16, 64usize, true, None, true, 0.006, 1e-3),
+        (ReductionIoDType::Bf16, MmaDType::Bf16, BufferDType::Bf16, 64usize, false, None, false, 0.006, 1e-3),
+        // FP32 softcap (both small-|z| polynomial cap=30.0 and large-|z| exp branch cap=0.5) must hold FP32 accuracy.
+        (ReductionIoDType::F32, MmaDType::Tf32, BufferDType::F32, 128usize, false, Some(30.0f32), false, 1e-6, 1e-5),
+        (ReductionIoDType::F32, MmaDType::Tf32, BufferDType::F32, 128usize, true, Some(0.5f32), true, 1e-6, 1e-5),
     ] {
         let q_host = filled(b * sq * hq * d, 19);
         let k_host = filled(hkv * pool * pg * d, 29);
@@ -2930,10 +2933,10 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
         let scale_log2e = (scale_nat * std::f64::consts::LOG2_E) as f32;
         let spec = FlashDecodeSpec {
             target_sm,
-            io_dtype: ReductionIoDType::Bf16,
+            io_dtype,
             req: AttentionPlanRequest {
                 kind: AttentionScheduleKind::DecodeDirect,
-                dtype: MmaDType::Bf16,
+                dtype: mma_dtype,
                 batch: b as u32,
                 seq_q: sq as u32,
                 seq_kv: (max_pg * pg) as u32,
@@ -2962,9 +2965,9 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
             has_spans,
         };
         let kernel = load(&gpu, &emit_flash_decode_direct_ptx(spec).unwrap());
-        let q = upload_as(&gpu, &mut stream, &sizes(&[b, sq, hq, d]), &q_host, MmaDType::Bf16);
-        let k = upload_as(&gpu, &mut stream, &sizes(&[hkv, pool, pg, d]), &k_host, MmaDType::Bf16);
-        let v = upload_as(&gpu, &mut stream, &sizes(&[hkv, pool, pg, d]), &v_host, MmaDType::Bf16);
+        let q = upload_as(&gpu, &mut stream, &sizes(&[b, sq, hq, d]), &q_host, mma_dtype);
+        let k = upload_as(&gpu, &mut stream, &sizes(&[hkv, pool, pg, d]), &k_host, mma_dtype);
+        let v = upload_as(&gpu, &mut stream, &sizes(&[hkv, pool, pg, d]), &v_host, mma_dtype);
         let sstart = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &span_start_host).unwrap();
         let send = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &span_end_host).unwrap();
         let lens = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b]), &kv_lens_host).unwrap();
@@ -2978,11 +2981,12 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
         if has_sinks {
             args.push(&sinks);
         }
-        let out = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[b, sq, hq, d])).unwrap();
+        let out = gpu.zeros(&mut stream, buf_dtype, &sizes(&[b, sq, hq, d])).unwrap();
         let lse = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[b, hq, sq])).unwrap();
         let scalars = [Scalar::F32(scale_log2e), Scalar::F32(cap_opt.unwrap_or(0.0))];
         stream.run(kernel.launch(&args, &[&out, &lse], &scalars).unwrap()).unwrap();
 
+        let quant = |x: f32| if io_dtype == ReductionIoDType::F32 { f64::from(x) } else { bf16(f64::from(x)) };
         let mut want_out = vec![0.0f64; b * sq * hq * d];
         let mut want_lse = vec![0.0f64; b * hq * sq];
         let gqa = hq / hkv;
@@ -3002,8 +3006,8 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
                     let poff = ki % pg;
                     let mut dot = 0.0f64;
                     for c in 0..d {
-                        let qv = bf16(f64::from(q_host[(row * hq + head) * d + c]));
-                        let kv = bf16(f64::from(k_host[((kh * pool + phys) * pg + poff) * d + c]));
+                        let qv = quant(q_host[(row * hq + head) * d + c]);
+                        let kv = quant(k_host[((kh * pool + phys) * pg + poff) * d + c]);
                         dot += qv * kv;
                     }
                     let logit = match cap_opt {
@@ -3019,7 +3023,7 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
                     let w = (logit - m).exp();
                     denom += w;
                     for c in 0..d {
-                        let vv = bf16(f64::from(v_host[((kh * pool + phys) * pg + poff) * d + c]));
+                        let vv = quant(v_host[((kh * pool + phys) * pg + poff) * d + c]);
                         acc[c] += w * vv;
                     }
                 }
@@ -3029,9 +3033,9 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
                 }
             }
         }
-        let what = format!("decode paged d={d} spans={has_spans} cap={cap_opt:?} sinks={has_sinks}");
-        assert_near(&format!("{what} out"), &values(&mut stream, &out), &want_out, 0.006);
-        assert_near(&format!("{what} lse"), &values(&mut stream, &lse), &want_lse, 1e-3);
+        let what = format!("decode paged {io_dtype:?} d={d} spans={has_spans} cap={cap_opt:?} sinks={has_sinks}");
+        assert_near(&format!("{what} out"), &values(&mut stream, &out), &want_out, out_tol);
+        assert_near(&format!("{what} lse"), &values(&mut stream, &lse), &want_lse, lse_tol);
     }
 }
 
