@@ -4417,7 +4417,7 @@ mod tests {
 
         // The output always covers every CTA's rows. Vary only the
         // scratch offsets. At CTA zero the three programs agree.
-        let readback = |store_stride: u32, load_stride: u32| format!("
+        let readback = |store_stride: u32, load_stride: u32, extra: &str| format!("
             ld.param.u64 %rd0, [in];
             ld.param.u64 %rd1, [scratch];
             ld.param.u64 %rd2, [out];
@@ -4437,17 +4437,26 @@ mod tests {
             add.u64 %rd5, %rd1, %rd5;
             ld.global.v4.f32 {{%f0, %f1, %f2, %f3}}, [%rd0];
             st.global.v4.f32 [%rd4], {{%f0, %f1, %f2, %f3}};
+            {extra}
             ld.global.v4.f32 {{%f0, %f1, %f2, %f3}}, [%rd5];
             st.global.v4.f32 [%rd2], {{%f0, %f1, %f2, %f3}};
             L_DONE: ret;");
         for scratch in [&uninit_rw_abi, &init_rw_abi] {
-            assert!(audit_of(TargetSm::Sm90a, &params, scratch, readback(32, 32)).is_ok());
+            assert!(audit_of(TargetSm::Sm90a, &params, scratch, readback(32, 32, "")).is_ok());
             // Only CTA zero reads its own write. Initialization cannot
             // be borrowed from it. A zeroed buffer still races.
-            assert!(audit_of(TargetSm::Sm90a, &params, scratch, readback(32, 0)).is_err());
+            assert!(audit_of(TargetSm::Sm90a, &params, scratch, readback(32, 0, "")).is_err());
         }
         // A translation by zero leaves overlapping ordinary stores.
-        assert!(audit_of(TargetSm::Sm90a, &params, &init_rw_abi, readback(0, 0)).is_err());
+        assert!(audit_of(TargetSm::Sm90a, &params, &init_rw_abi, readback(0, 0, "")).is_err());
+        // A token-dependent branch can guard a second, cluster-specific
+        // write. CTA zero takes no such write, but the others overlap it.
+        let nested = "setp.ne.u32 %p1, %r1, 0;
+                      setp.gt.f32 %p2, %f0, 0f00000000;
+                      @%p2 bra L_SKIP;
+                      @%p1 st.global.f32 [%rd1], %f0;
+                      L_SKIP:";
+        assert!(audit_of(TargetSm::Sm90a, &params, &init_rw_abi, readback(32, 32, nested)).is_err());
 
         // Integer-steered operand (S32 mask) and conditional stores must NOT waive producer scratch
         // coverage: a 4096 B producer that only writes 2048 B must still fail coverage.
