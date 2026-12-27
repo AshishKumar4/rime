@@ -3958,6 +3958,13 @@ pub(crate) struct MnCopy<'a> {
     pub(crate) aligned: bool,
 }
 
+/// Whether `emit_tgmm_mn_rows_copy` runs its 16B `ld.global.v4.u32` + packed `cvt.rn.*x2` fast path
+/// for a hooked `stored` raw operand feeding a `product` MMA tile (BF16/F16, including cross-cast).
+pub(crate) const fn tgmm_mn_copy_vectorizes(product: MmaDType, stored: super::plan::RawOperand) -> bool {
+    matches!(product, MmaDType::Bf16 | MmaDType::F16)
+        && matches!(stored, super::plan::RawOperand::Elements(MmaDType::Bf16 | MmaDType::F16))
+}
+
 /// Copies a `tgmm` operand's rows of a step (`op`) into its stage at `stage` (a register) as TMA lays them MN-major: of
 /// its `tile_k` rows from `step` (a register) on, each row's `op.columns` columns from `op.first` on, in atoms of rows of
 /// the swizzle's bytes (`stage_atom_bytes`), each atom `tile_k` rows, the atoms side by side from `op.at`. A row past
@@ -3988,12 +3995,6 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
     let aligned = op.aligned && asynchronous && op.read.is_none();
     // Where the threads wait for their own copies, a piece whole in the operand is one 16-byte load.
     let whole_pieces = op.aligned && !asynchronous && op.read.is_none();
-    let held_mask = op.read.map(|read| {
-        read.hooked.held(crate::codegen::hooks::emit::Run {
-            along: crate::codegen::hooks::Coordinate::Col,
-            length: per_piece as u16,
-        })
-    });
     body.push("mov.u32 %r_mc_i, %r_tid;".into());
     body.push(format!("L_MC_{tag}:"));
     body.push(format!("setp.ge.u32 %p_mc, %r_mc_i, {items};"));
@@ -4073,19 +4074,19 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
             body.push(format!("setp.lt.u32 %p_mc, %r_mc_col, {};", op.extent));
             body.push("and.pred %p_mc, %p_mc, %p_mc_v;".into());
             body.push(format!("@!%p_mc bra L_MC_{tag}_PUT;"));
-            let held = held_mask.as_deref().unwrap_or(&[]);
-            let has_held = held.iter().any(|&h| h);
-            if has_held {
-                let first_el = Element {
-                    row: "%r_mc_tok",
-                    col: "%r_mc_col",
-                    stored: "%r_mc_tok",
-                    group: read.group,
-                    rows: read.rows,
-                    cols: op.extent,
-                };
-                read.hooked.hold(body, &["%f_tg_e"], first_el, read.accurate, held);
-            }
+            let held = read.hooked.held(crate::codegen::hooks::emit::Run {
+                along: crate::codegen::hooks::Coordinate::Col,
+                length: per_piece as u16,
+            });
+            let first_el = Element {
+                row: "%r_mc_tok",
+                col: "%r_mc_col",
+                stored: "%r_mc_tok",
+                group: read.group,
+                rows: read.rows,
+                cols: op.extent,
+            };
+            read.hooked.hold(body, &["%f_tg_e"], first_el, read.accurate, &held);
             let emit_el = |body: &mut Vec<String>| {
                 let element = Element {
                     row: "%r_mc_tok",
@@ -4095,19 +4096,17 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                     rows: read.rows,
                     cols: op.extent,
                 };
-                if has_held {
-                    read.hooked.element_held(body, &["%f_tg_e"], element, read.accurate, held)
-                } else {
-                    read.hooked.element(body, &["%f_tg_e"], element, read.accurate)
-                }
+                read.hooked.element_held(body, &["%f_tg_e"], element, read.accurate, &held)
             };
             // Vectorized 16B packed fast path for BF16/F16 stored -> BF16/F16 product:
             // one `ld.global.v4.u32`, hoisted row sides, and packed `cvt.rn.{bf16,f16}x2.f32`.
             // Guard both remaining columns and runtime 16B address alignment so unaligned row
             // strides or partial tail pieces fall cleanly to the scalar element loop.
-            if elem_bytes == 2
-                && load_bytes == 2
-                && matches!(stored, Dtype::Bf16 | Dtype::F16)
+            let stored_raw = match read.stored {
+                Stored::Elements(dt) => super::plan::RawOperand::Elements(dt),
+                Stored::Packed(p) => super::plan::RawOperand::Packed { group: p.group, words: p.words },
+            };
+            if tgmm_mn_copy_vectorizes(dtype, stored_raw)
                 && matches!(made_as, Dtype::Bf16 | Dtype::F16)
             {
                 body.push(format!("add.u32 %r_mc_n, %r_mc_col, {per_piece};"));

@@ -26,7 +26,7 @@ use crate::codegen::attention::plan::{
 };
 use crate::codegen::certify::EmitError;
 use crate::codegen::gemm::epilogue::derive_gemm_plan_for_layout;
-use crate::codegen::gemm::grouped::TgmmLoads;
+use crate::codegen::gemm::grouped::{TgmmLoads, tgmm_mn_copy_vectorizes};
 use crate::codegen::gemm::plan::{
     GemmKernelKind, GemmLaunchPlan, GemmPlanError, GemmPlanRequest, GemmReads, GemmScaleMode,
     RawOperand, gemm_stage_trailer_bytes, hopper_epilogue_tma_box, stages_rows,
@@ -186,10 +186,25 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
     } else {
         (0.0, 0.0)
     };
-    // Each hooked TGMM operand replaces hardware TMA `expect_tx` with software copier staging
-    // arriving on the stage barrier each K-step (`ring.rs:3694`).
-    let extra_barriers = if req.kind.is_tgmm() {
-        steps * f64::from(u8::from(reads.a.is_some()) + u8::from(reads.b.is_some()))
+    // On `TgmmLoads::MnMajor` async-ring families (Blackwell `ring.rs:3665,3693-94`, Hopper), any
+    // non-TMA operand that cannot use `cp.async.mbarrier.arrive.noinc` (hooked or unaligned stride)
+    // signals the stage `mbarrier` from software; parallel A/B copiers share one stage barrier.
+    // `TgmmLoads::Transposed` (and SM80/SM120) executes the same `bar.sync` regardless of hooks.
+    let extra_barriers = if req.kind.is_tgmm()
+        && matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma)
+    {
+        match TgmmLoads::planned(*req, *plan, reads) {
+            TgmmLoads::MnMajor { a, b } => {
+                let a_sync = !a.tma
+                    && (reads.a.is_some()
+                        || !crate::codegen::gemm::plan::gemm_row_stride_tma_aligned(req.dtype, req.n));
+                let b_sync = !b.tma
+                    && (reads.b.is_some()
+                        || !crate::codegen::gemm::plan::gemm_row_stride_tma_aligned(req.dtype, req.k));
+                if a_sync || b_sync { steps } else { 0.0 }
+            }
+            TgmmLoads::KMajor | TgmmLoads::Transposed => 0.0,
+        }
     } else {
         0.0
     };
@@ -320,38 +335,39 @@ fn gemm_work(
                 let scalar_smem = 0.5 * staged;
                 (scalar_smem, transpose_int_ops, 2.0 * hooked_elems, 2.0 * hooked_elems)
             }
-            TgmmLoads::MnMajor { a, b } if hooked_elems > 0.0 => {
-                // `emit_tgmm_mn_rows_copy` keeps hardware TMA on the unhooked operand and stages the hooked
-                // operand on dedicated copier warp(s) (1 warp on Blackwell, 2 on Hopper when TMA loads the
-                // other operand). `rime-facts` `latency_bound` already applies the 8-warp CTA issue-interval
-                // penalty (~2.3x on Blackwell), so `copier_dilute` captures the remaining single-warp
-                // sub-partition dilution (`2.0` on Blackwell, `1.5` on Hopper with TMA) without double-counting.
-                let copier_dilute = match family {
-                    NvidiaIsaFamily::BlackwellTcgen05Tmem => 2.0,
-                    NvidiaIsaFamily::HopperWgmmaTma if a.tma || b.tma => 1.5,
-                    _ => 1.0,
-                };
-                let vec_16 = |read: Option<RawOperand>, width: u32| {
-                    matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16)
-                        && read == Some(RawOperand::Elements(req.dtype))
-                        && crate::codegen::gemm::plan::gemm_row_stride_tma_aligned(req.dtype, width)
-                };
-                let (mut int_ops, mut ops, mut convs) = (0.0, 0.0, 0.0);
+            TgmmLoads::MnMajor { .. } if hooked_elems > 0.0 => {
+                // `emit_tgmm_mn_rows_copy` writes one `st.shared.v4.u32` directly into the stage (no
+                // extra raw-tile SMEM round trip), using 16B `ld.global.v4.u32` + hoisted row sides +
+                // packed `cvt.rn.{bf16,f16}x2.f32` on each 16B-aligned full 8-element piece and scalar
+                // loads/packing on unaligned rows or trailing tail columns.
+                let (mut int_ops, mut convs) = (0.0, 0.0);
                 for (read, valid, width) in [(reads.a, valid_a, req.n), (reads.b, valid_b, req.k)] {
-                    if read.is_some() {
-                        if vec_16(read, width) {
-                            int_ops += 1.5 * copier_dilute * valid;
-                            ops += 1.0 * copier_dilute * valid;
-                            convs += if req.dtype == MmaDType::Bf16 { 0.5 } else { 1.5 } * copier_dilute * valid;
+                    if let Some(raw) = read {
+                        let (vec_frac, unpack_conv) = if let RawOperand::Elements(stored_dt) = raw
+                            && tgmm_mn_copy_vectorizes(req.dtype, raw)
+                            && width > 0
+                        {
+                            let elem_b = u32::from(stored_dt.element_bits()) / 8;
+                            let per_piece = 16 / elem_b;
+                            let row_bytes = width.saturating_mul(elem_b);
+                            // With a 16B-aligned base pointer, `gcd(row_bytes, 16) / 16` of rows start
+                            // on a 16B boundary, and `floor(width / per_piece) * per_piece` columns of
+                            // each aligned row take the vectorized 16B fast path.
+                            let align_gcd = 16u32.min(row_bytes & row_bytes.wrapping_neg()).max(1);
+                            let row_frac = f64::from(align_gcd) / 16.0;
+                            let col_frac = f64::from((width / per_piece) * per_piece) / f64::from(width);
+                            let uconv = if stored_dt == MmaDType::Bf16 { 0.0 } else { 1.0 };
+                            (row_frac * col_frac, uconv)
                         } else {
-                            int_ops += 3.0 * copier_dilute * valid;
-                            ops += 1.5 * copier_dilute * valid;
-                            convs += 2.0 * copier_dilute * valid;
-                        }
+                            (0.0, 1.0)
+                        };
+                        let vec_elems = valid * vec_frac;
+                        let scalar_elems = valid - vec_elems;
+                        int_ops += 1.5 * vec_elems + 3.0 * scalar_elems;
+                        convs += (unpack_conv + 0.5) * vec_elems + 2.0 * scalar_elems;
                     }
                 }
-                let hooked_smem = 0.5 * hooked_elems * element;
-                (hooked_smem, int_ops, ops, convs)
+                (0.0, int_ops, 2.0 * hooked_elems, convs)
             }
             _ => (0.0, 0.0, 0.0, 0.0),
         }

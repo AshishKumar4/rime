@@ -5228,23 +5228,6 @@ theorem tgmm_mn_rows_spec (req : codegen.gemm.plan.GemmPlanRequest) :
   cases req.kind <;> cases req.scale_mode <;> simp
 
 @[step]
-private theorem raw_is_elements_spec (raw : Option codegen.gemm.plan.RawOperand) :
-    codegen.gemm.plan.raw_is_elements raw ⦃ _ => True ⦄ := by
-  unfold codegen.gemm.plan.raw_is_elements
-  cases raw with
-  | none => simp only [WP.spec_ok]
-  | some r => cases r <;> simp only [WP.spec_ok]
-
-@[step]
-private theorem tgmm_mn_reads_supported_spec (reads : codegen.gemm.plan.GemmReads) :
-    codegen.gemm.plan.tgmm_mn_reads_supported reads ⦃ _ => True ⦄ := by
-  unfold codegen.gemm.plan.tgmm_mn_reads_supported
-  step as ⟨a⟩
-  cases a
-  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-  · simp only [↓reduceIte]; exact raw_is_elements_spec reads.b
-
-@[step]
 private theorem stages_apart_spec (req : codegen.gemm.plan.GemmPlanRequest)
     (f : codegen.legalize.NvidiaIsaFamily) (reads : codegen.gemm.plan.GemmReads) :
     codegen.gemm.plan.stages_apart req f reads
@@ -5257,9 +5240,22 @@ private theorem stages_apart_spec (req : codegen.gemm.plan.GemmPlanRequest)
     cases mn
     · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; simp at h
     · simp only [↓reduceIte]
-      apply WP.spec_mono (tgmm_mn_reads_supported_spec reads)
-      intro _ _ _
-      exact Or.inr (hmn.mp rfl)
+      unfold codegen.gemm.plan.tgmm_mn_reads_supported codegen.gemm.plan.raw_is_elements
+      cases reads.a with
+      | none =>
+        simp only [bind_ok, ↓reduceIte]
+        cases reads.b with
+        | none => simp only [WP.spec_ok]; intro _; exact Or.inr (hmn.mp rfl)
+        | some rb => cases rb <;> simp only [WP.spec_ok] <;> intro _ <;> exact Or.inr (hmn.mp rfl)
+      | some ra =>
+        cases ra with
+        | Elements _ =>
+          simp only [bind_ok, ↓reduceIte]
+          cases reads.b with
+          | none => simp only [WP.spec_ok]; intro _; exact Or.inr (hmn.mp rfl)
+          | some rb => cases rb <;> simp only [WP.spec_ok] <;> intro _ <;> exact Or.inr (hmn.mp rfl)
+        | Packed _ _ =>
+          simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; simp at h
   · simp only [↓reduceIte, WP.spec_ok]
     intro _
     exact Or.inl (hsr.mp rfl)
