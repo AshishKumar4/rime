@@ -1729,7 +1729,12 @@ mod tests {
             let case = format!("{target_sm:?} {n}x{k} {gather_mode:?} sp={splits}");
             let kern = emit_grouped_tgmm_ptx_with_facts(spec, facts).unwrap_or_else(|e| panic!("{case}: {e:?}"));
             let name = &kern.module.kernels[0].name;
-            assert!(name.contains(&format!("{loads}_")), "{case}: {name}");
+            assert!(name.starts_with("rime_tgmm_bf16_"), "{case}: {name}");
+            assert_eq!(
+                kern.formal_abi.tma_expectations.len(),
+                usize::from(!loads.contains('a')) + usize::from(!loads.contains('b')),
+                "{case}: TMA expectation count"
+            );
             if (loads.contains('a') && !(n * 2).is_multiple_of(16) && (n * 2).is_multiple_of(4))
                 || (loads.contains('b') && !(k * 2).is_multiple_of(16) && (k * 2).is_multiple_of(4))
             {

@@ -4056,7 +4056,7 @@ fn lossless_cast_roundtrip_on_gemm_operands_keeps_hardware_tma() {
 "#;
     let lossy = Program::read(lossy_mlir.as_bytes()).unwrap();
     let compiled = compile(lossy, &Options::default(), &Target::default()).unwrap();
-    let input_f: Vec<u8> = [1.0001f32, 1.00390625, 3.1415927, -0.33333334]
+    let input_f: Vec<u8> = [1.0001f32, 1.0 + 1.0 / 256.0, std::f32::consts::PI, -0.33333334]
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect();
@@ -4068,6 +4068,6 @@ fn lossless_cast_roundtrip_on_gemm_operands_keeps_hardware_tma() {
     let out = run(&compiled, &vec![vec![input_f, input_b.clone(), input_s]]);
     let got: Vec<f32> = out[0][0].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     assert_eq!(got[0], 1.0, "lossy f32->bf16->f32 must still round 1.0001 to 1.0");
-    assert_ne!(got[2], 3.1415927, "lossy f32->bf16->f32 must still round pi");
+    assert_ne!(got[2], std::f32::consts::PI, "lossy f32->bf16->f32 must still round pi");
     assert_ne!(&out[0][1][0..2], &input_b[0..2], "lossy bf16->f16->bf16 must still overflow 1e10");
 }

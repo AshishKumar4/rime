@@ -8413,9 +8413,7 @@ mod tests {
         s1_4[0] = 1;
         let qids4 = vec![1i32; sq4];
         let mut kids4 = vec![2i32; hq4 * skv4];
-        for ki in 0..32 {
-            kids4[ki] = 1;
-        }
+        kids4[..32].fill(1);
         for ki in 32..skv4 {
             kids4[skv4 + ki] = 1;
         }
