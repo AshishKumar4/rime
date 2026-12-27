@@ -50,6 +50,9 @@ pub struct Kernel {
     pub turns: f64,
     /// Results that it adds into, each with the operand that holds what it adds to.
     pub updates: Vec<(usize, usize)>,
+    /// Aliased inputs that provide storage without contributing data.
+    /// A partial row store still needs this alias in the launch ABI.
+    pub(crate) fill_inputs: Vec<usize>,
 }
 
 /// A kernel's code as a device loads it: the PTX of one entry, which the driver compiles for the device it finds, and the
@@ -380,7 +383,8 @@ impl Kernel {
             Plain::Phases(phases) => phases.phases.iter().map(Loops::turns).sum(),
             Plain::Sort(_) => 0.0,
         };
-        Ok(Self { name: name.into(), launches: vec![code.try_into()?], scratch: Vec::new(), products: 0.0, turns, updates })
+        let fill_inputs = fill_inputs(plain, &updates);
+        Ok(Self { name: name.into(), launches: vec![code.try_into()?], scratch: Vec::new(), products: 0.0, turns, updates, fill_inputs })
     }
 
     /// The kernel for `node` on `target`, where Rime has one, as `kernels` found it for the same request before; one that
@@ -447,8 +451,39 @@ impl Kernel {
         let compiled = compile_kernel_with_abi(&request).map_err(|why| Error::internal(format!("{name}: {why}")))?;
         let scratch = compiled.response.scratch_buffers.iter().map(|buffer| buffer.size_bytes).collect();
         let launches = compiled.emitted.into_iter().map(Launch::try_from).collect::<Result<_, _>>()?;
-        Ok(Found::Kernel(Arc::new(Self { name, launches, scratch, products, turns, updates })))
+        Ok(Found::Kernel(Arc::new(Self { name, launches, scratch, products, turns, updates, fill_inputs: Vec::new() })))
     }
+}
+
+/// A write-only destination is neither loaded nor used by a combining
+/// store. For a fused sequence, follow the destination through successive
+/// phases sharing its storage.
+fn fill_inputs(plain: &Plain, updates: &[(usize, usize)]) -> Vec<usize> {
+    if updates.is_empty() { return Vec::new(); }
+    let loads = |loops: &Loops, index| loops.parts.iter().flat_map(|p| &p.nodes)
+        .any(|node| matches!(node, rime_xla::loops::Node::Load { input, .. } if *input == index));
+    let combines = |loops: &Loops, index| loops.parts.iter().flat_map(|p| &p.stores)
+        .any(|store| store.output == index && store.by.is_some());
+    let slots = match plain {
+        Plain::Phases(phases) => phases.slots(),
+        _ => Vec::new(),
+    };
+    updates.iter().filter_map(|&(out, input)| {
+        let read = match plain {
+            Plain::Loops(loops) => loads(loops, input) || combines(loops, out),
+            Plain::Phases(phases) => {
+                let (start, index) = phases.given(input)?;
+                loads(&phases.phases[start], index) || phases.phases.iter().enumerate().skip(start).any(|(i, loops)| {
+                    let read = phases.bound[i].iter().enumerate().any(|(j, from)| {
+                        from.is_some_and(|(p, r)| slots[p][r] == out && loads(loops, j))
+                    });
+                    read || slots[i].iter().enumerate().any(|(j, &id)| id == out && combines(loops, j))
+                })
+            }
+            Plain::Sort(_) => return None,
+        };
+        (!read).then_some(input)
+    }).collect()
 }
 
 /// Logical multiply-adds on tensor cores and on CUDA cores. These are for

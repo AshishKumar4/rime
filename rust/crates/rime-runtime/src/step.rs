@@ -918,8 +918,7 @@ impl Step {
         let frame = self.innermost();
         let Some(Node { accesses, action: Action::Loop { until: Until::Turns(_), .. } }) = frame.nodes.last_mut()
         else { return Err(RuntimeError::OutOfScope) };
-        let stacks: Vec<_> = slots.into_iter().zip(stacks.iter().map(|(_, n)| *n)).collect();
-        frame.assembly.begin(&stacks);
+        frame.assembly.begin(slots.into_iter().zip(stacks.iter().map(|(_, n)| *n)));
         frame.assembly.apply(accesses);
         Ok(())
     }

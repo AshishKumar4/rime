@@ -1430,6 +1430,13 @@ fn what_a_program_offloads_is_in_the_hosts_memory() {
     let (kept, on_device, _) = both(&program, &mut Random(5));
     near(&found, &on_device, &kept);
     assert!(offloaded.bytes() < kept.bytes(), "{} {}", offloaded.bytes(), kept.bytes());
+    for (compiled, device_stacks) in [(&offloaded, 1), (&kept, 2)] {
+        let plan = crate::plan::of(compiled);
+        let scan = plan.loops.iter().find(|l| l.stacked.len() == 2).expect("two stacks");
+        let roots = scan.stacked.iter().map(|&i| &plan.tensors[i]);
+        assert_eq!(roots.clone().filter(|t| t.in_workspace).count(), device_stacks);
+        for t in roots { assert_eq!(t.in_workspace, t.memory_space == Space::Device); }
+    }
 }
 
 /// What is offloaded to the host is placed on the device again before anything computes with it.
@@ -1644,7 +1651,11 @@ fn a_plan_says_where_each_tensor_was_made_and_which_a_scan_stacks() {
     let [looped] = &plan.loops[..] else { panic!("one loop: {:?}", plan.loops) };
     assert_eq!((plan.steps[looped.start].kind, plan.steps[looped.end].kind), ("loop_start", "loop_end"));
     let [stack] = looped.stacked[..] else { panic!("one stack: {looped:?}") };
-    assert!(plan.steps[looped.start + 1..looped.end].iter().any(|step| step.writes.contains(&stack)));
+    let row = plan.steps[looped.start + 1..looped.end].iter().find(|step| step.writes.contains(&stack)).unwrap();
+    assert!(row.fills.contains(&stack) && !row.data_reads.contains(&stack));
+    assert!(plan.steps[looped.start].data_reads.is_empty());
+    assert!(plan.steps[looped.end + 1..].iter().any(|step| step.data_reads.contains(&stack)));
+    assert!(plan.tensors[stack].in_workspace && !out.in_workspace);
     for (nth, held) in plan.tensors.iter().enumerate() {
         let Some((first, last)) = held.used else { continue };
         let uses = |step: &crate::plan::Said| step.reads.contains(&nth) || step.writes.contains(&nth);

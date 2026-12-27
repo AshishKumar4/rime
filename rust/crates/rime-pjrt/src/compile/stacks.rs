@@ -258,7 +258,8 @@ impl Assembly {
             });
             if !in_place { continue; }
             let Step { action: Action::Loop { stacks, .. }, reads, .. } = &mut steps[start] else { unreachable!() };
-            stacks.push((tensor, suffix));
+            let (_, after) = stacks.iter_mut().find(|(id, _)| *id == tensor).expect("a scan stack");
+            *after = Some(suffix);
             reads.retain(|&v| v != tensor);
             remove.insert(seed);
         }

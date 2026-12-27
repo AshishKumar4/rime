@@ -34,7 +34,7 @@ use crate::sharding::{Axis, Dim, Sharding, Split};
 const DOMAIN: &str = "rime.pjrt.executable";
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 11;
+const FORMAT: u32 = 12;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -369,9 +369,9 @@ macro_rules! variants {
 }
 
 fields!(Compiled {
-    program, steps, schedule, workspace, external, tensors, inputs, outputs, results, splits, aliases, fingerprint, sku, stacked
+    program, steps, schedule, workspace, external, tensors, inputs, outputs, results, splits, aliases, fingerprint, sku
 });
-fields!(Tensor { shape, constant, space, origin, within });
+fields!(Tensor { shape, constant, space, in_workspace, origin, within });
 fields!(Origin { name, source, names });
 variants!(Constant { 0 => Literal(literal), 1 => Device });
 fields!(Step { action, reads, writes });
@@ -402,7 +402,7 @@ impl Serial for Arc<Kernel> {
     }
 }
 
-fields!(Kernel { name, launches, scratch, products, turns, updates });
+fields!(Kernel { name, launches, scratch, products, turns, updates, fill_inputs });
 fields!(Launch { code, args, rets, scalars, operands, results, scratch, zeroed_scratch });
 fields!(Code { symbol, target, ptx, abi, turns, repeatable });
 fields!(BufferContract { dtype, rank, dims });

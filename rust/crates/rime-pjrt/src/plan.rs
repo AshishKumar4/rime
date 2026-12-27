@@ -9,7 +9,7 @@
 use crate::Error;
 use crate::compile::{Action, Compiled, Step, Tensor};
 use crate::number::Element;
-use crate::program::Origin;
+use crate::program::{Origin, Space};
 
 /// The JSON of what the executable serialized as `bytes` holds of memory.
 pub fn plan(bytes: &[u8]) -> Result<String, Error> {
@@ -29,11 +29,15 @@ pub(crate) struct Plan {
 }
 
 /// A step, its tensors by number.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct Said {
     pub(crate) kind: &'static str,
     pub(crate) reads: Vec<usize>,
     pub(crate) writes: Vec<usize>,
+    /// Values consumed by the computation, excluding scheduling edges
+    /// and the destination pointer of an in-place fill.
+    pub(crate) data_reads: Vec<usize>,
+    pub(crate) fills: Vec<usize>,
 }
 
 /// A tensor: its bytes, shape and XLA's name of its type; whose it is (a parameter's or output's, by number, or the
@@ -41,6 +45,8 @@ pub(crate) struct Said {
 #[derive(Debug)]
 pub(crate) struct Held {
     pub(crate) storage: usize,
+    pub(crate) memory_space: Space,
+    pub(crate) in_workspace: bool,
     pub(crate) bytes: usize,
     pub(crate) shape: Vec<u64>,
     pub(crate) dtype: String,
@@ -84,7 +90,9 @@ pub(crate) fn of(compiled: &Compiled) -> Plan {
             let storage = Tensor::root(&compiled.tensors, nth);
             let (bytes, shape) = (tensor.shape.bytes(), tensor.shape.dims.clone());
             let (dtype, origin) = (xla_name(tensor.shape.element), tensor.origin.clone().unwrap_or_default());
-            Held { storage, bytes, shape, dtype, kind, number, used, origin }
+            let root = &compiled.tensors[storage];
+            let (memory_space, in_workspace) = (root.space, root.in_workspace);
+            Held { storage, memory_space, in_workspace, bytes, shape, dtype, kind, number, used, origin }
         })
         .collect();
     Plan { temporary_bytes: compiled.workspace, steps, tensors, loops }
@@ -93,46 +101,69 @@ pub(crate) fn of(compiled: &Compiled) -> Plan {
 /// Adds `steps` to `said` in the order they run, a loop's turn between its start and its end: each loop to `loops`, and
 /// the tensors that only a kernel's launches use to `scratch`.
 fn flatten(compiled: &Compiled, steps: &[Step], said: &mut Vec<Said>, loops: &mut Vec<Looped>, scratch: &mut Vec<usize>) {
+    let storage = |id| Tensor::root(&compiled.tensors, id);
     for step in steps {
         let (reads, writes) = (step.reads.clone(), step.writes.clone());
+        let mut fills = Vec::new();
+        let mut data_reads = reads.clone();
         let kind = match &step.action {
             Action::Launch(kernel) => {
                 scratch.extend(&step.writes[step.writes.len() - kernel.scratch.len()..]);
+                if !kernel.fill_inputs.is_empty() {
+                    data_reads = reads.iter().enumerate().filter_map(|(i, &id)| {
+                        if kernel.fill_inputs.contains(&i) {
+                            fills.push(storage(id));
+                            None
+                        } else {
+                            Some(id)
+                        }
+                    }).collect();
+                }
                 if matches!(kernel.name.as_str(), "loops" | "sort") { "kernel" } else { "library" }
             }
             Action::Define(_) => "kernel",
-            Action::Copy | Action::Zero => "copy",
+            Action::Copy => "copy",
+            Action::Zero => {
+                fills.extend(writes.iter().copied().map(storage));
+                "copy"
+            }
             Action::Exchange(..) | Action::Peer(..) => "exchange",
             Action::Transfer { .. } => "transfer",
-            Action::Barrier => "barrier",
-            Action::Loop { steps, .. } => {
+            Action::Barrier => {
+                data_reads.clear();
+                "barrier"
+            }
+            Action::Loop { steps, stacks, .. } => {
                 let start = said.len();
-                said.push(Said { kind: "loop_start", reads, writes: Vec::new() });
+                said.push(Said { kind: "loop_start", reads, ..Said::default() });
                 flatten(compiled, steps, said, loops, scratch);
-                let stacked = writes.iter().copied().filter(|tensor| compiled.stacked.contains(tensor)).collect();
+                let stacked = stacks.iter().map(|&(id, _)| storage(id)).collect();
                 loops.push(Looped { start, end: said.len(), stacked });
-                said.push(Said { kind: "loop_end", reads: Vec::new(), writes });
+                said.push(Said { kind: "loop_end", writes, ..Said::default() });
                 continue;
             }
         };
-        said.push(Said { kind, reads, writes });
+        said.push(Said { kind, reads, writes, data_reads, fills });
     }
 }
 
 /// `plan` as JSON, its steps and tensors by their numbers.
 pub(crate) fn json(plan: &Plan) -> String {
     let list = |items: Vec<String>| items.join(", ");
-    let steps = plan.steps.iter().map(|Said { kind, reads, writes }| {
-        format!("{{\"kind\": \"{kind}\", \"reads\": {reads:?}, \"writes\": {writes:?}}}")
+    let steps = plan.steps.iter().map(|Said { kind, reads, writes, data_reads, fills }| {
+        format!("{{\"kind\": \"{kind}\", \"reads\": {reads:?}, \"writes\": {writes:?}, \
+                   \"data_reads\": {data_reads:?}, \"fills\": {fills:?}}}")
     });
     let tensors = plan.tensors.iter().map(|held| {
-        let Held { storage, bytes, shape, dtype, kind, number, used, origin } = held;
+        let Held { storage, memory_space, in_workspace, bytes, shape, dtype, kind, number, used, origin } = held;
+        let memory_space = memory_space.name();
         let Origin { name, source, names } = origin;
         let (first, last) = (used.map(|(first, _)| first), used.map(|(_, last)| last));
         let source = source.as_ref().map(|(file, line)| format!("{file}:{line}"));
         format!(
             "{{\"bytes\": {bytes}, \"shape\": {shape:?}, \"dtype\": \"{dtype}\", \"kind\": \"{kind}\", \"number\": {}, \
-             \"first\": {}, \"last\": {}, \"name\": {}, \"source\": {}, \"names\": [{}], \"storage\": {storage}}}",
+             \"first\": {}, \"last\": {}, \"name\": {}, \"source\": {}, \"names\": [{}], \"storage\": {storage}, \
+             \"memory_space\": \"{memory_space}\", \"in_workspace\": {in_workspace}}}",
             or_null(*number),
             or_null(first),
             or_null(last),

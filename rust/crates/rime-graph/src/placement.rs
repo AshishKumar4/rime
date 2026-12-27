@@ -142,8 +142,8 @@ pub struct Assembly(std::collections::HashMap<usize, usize>);
 impl Assembly {
     /// Record the loop and how many subsequent in-place writes complete
     /// each of its stacks. The compiler proves coverage before any read.
-    pub fn begin(&mut self, stacks: &[(usize, usize)]) {
-        self.0.extend(stacks.iter().copied());
+    pub fn begin(&mut self, stacks: impl IntoIterator<Item = (usize, usize)>) {
+        self.0.extend(stacks);
     }
 
     /// A replay barrier can wait on the writer of a partial stack.

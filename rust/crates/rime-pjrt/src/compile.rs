@@ -117,8 +117,6 @@ pub struct Compiled {
     /// The same for the same program, options and target, whatever its values are called.
     pub fingerprint: String,
     pub(crate) sku: Option<String>,
-    /// The tensors of loops' states that each turn writes one row of, at its count: the stacks of a scan.
-    pub stacked: Vec<usize>,
 }
 
 /// Memory that steps work on.
@@ -130,6 +128,9 @@ pub struct Tensor {
     /// The memory it is in. One in the host's that the caller does not give is the executable's, apart from the plan's,
     /// as what the program offloads there is (`spaces`).
     pub space: Space,
+    /// Whether this allocation is charged to the planned workspace.
+    /// A view owns no allocation and inherits its root's charge.
+    pub in_workspace: bool,
     /// Where what it holds was made, where the program says.
     pub origin: Option<Origin>,
     /// The root tensor and byte offset of a view. An in-place update may write the view once
@@ -180,9 +181,15 @@ pub enum Action {
     Peer(Exchange, Vec<Shape>),
     /// Steps taken in order, again and again. It reads and writes what they do, but for tensors of its `own`, which hold
     /// nothing from one turn to the next.
-    /// For each stack assembled from scratch, its tensor and the number
-    /// of later in-place launches that finish its peeled suffix.
-    Loop { until: Until, own: Vec<usize>, steps: Vec<Step>, stacks: Vec<(usize, usize)> },
+    Loop {
+        until: Until,
+        own: Vec<usize>,
+        steps: Vec<Step>,
+        /// State slots this loop stacks, in state order. For stacks
+        /// assembled from scratch the count is the number of later
+        /// in-place launches that finish the peeled suffix.
+        stacks: Vec<(usize, Option<usize>)>,
+    },
     /// Sends the first tensor it reads to the host on `channel`, or receives from there the first it writes where it is
     /// not `to_host`, with whatever the host does with that ([`client::Transfers`](crate::client::Transfers)). Of the
     /// others, tokens, of no bytes, what it reads orders it after what wrote them, and what it writes, what reads them
@@ -364,7 +371,7 @@ struct Placer<'p> {
     /// Values in the host's memory (`spaces`), and the tensors that the caller gives.
     hosted: HashSet<Value>,
     given: BTreeSet<usize>,
-    fresh: HashMap<Value, Value>,
+    stacks: stacks::Stacks,
 }
 
 /// Where a frame's result goes.
@@ -377,7 +384,8 @@ struct Goal {
 
 impl Placer<'_> {
     fn add(&mut self, shape: &Shape, constant: Option<Constant>, memory: Memory, space: Space) -> usize {
-        self.tensors.push(Tensor { shape: shape.clone(), constant, space, origin: None, within: None });
+        let in_workspace = matches!(memory, Memory::Workspace { .. });
+        self.tensors.push(Tensor { shape: shape.clone(), constant, space, in_workspace, origin: None, within: None });
         self.memory.push(memory);
         self.tensors.len() - 1
     }
@@ -743,9 +751,14 @@ impl Placer<'_> {
             }
             Doing::Loop { turns, body } => {
                 if matches!(turns, Turns::Count(_)) {
-                    assembly.begin(&self.fresh, &writes, &to, steps.len());
+                    assembly.begin(&self.stacks.fresh, &writes, &to, steps.len());
                 }
-                return self.turns(turns, body, &to, steps);
+                self.turns(turns, body, &to, steps)?;
+                let Some(Step { action: Action::Loop { stacks, .. }, .. }) = steps.last_mut() else { unreachable!() };
+                for (value, tensor) in writes.iter().zip(to) {
+                    if self.stacks.results.contains(value) { stacks.push((tensor, None)); }
+                }
+                return Ok(());
             }
             Doing::Transfer { channel, to_host } => Action::Transfer { channel, to_host },
             Doing::Zero => Action::Zero,
@@ -1044,7 +1057,7 @@ fn place(
         kernels: HashMap::new(),
         inside: BTreeSet::new(),
         hosted,
-        fresh: stacks.fresh,
+        stacks,
         given: BTreeSet::new(),
     };
     for (param, own) in main.args.iter().zip(&program.main().params) {
@@ -1102,7 +1115,6 @@ fn place(
     };
     let workspace = schedule.workspace()?;
     let external = footprint(&placer.tensors, &placer.memory, 0);
-    let stacked = stacks.results.iter().filter_map(|value| placer.of.get(&placer.views.is(*value)).copied()).collect();
     let tensors = placer.tensors;
     let splits = (input_splits, output_splits);
     Ok(Compiled {
@@ -1119,7 +1131,6 @@ fn place(
         aliases,
         fingerprint,
         sku: target.sku(),
-        stacked,
     })
 }
 

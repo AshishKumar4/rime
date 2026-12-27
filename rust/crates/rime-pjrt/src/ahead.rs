@@ -447,7 +447,7 @@ fn disjoint_exchanges_overlap_and_a_shared_rank_orders_them() {
     use crate::number::Element;
     use crate::program::{Shape, Space};
     let shape = Shape { element: Element::U8, dims: vec![1024] };
-    let tensor = Tensor { shape: shape.clone(), constant: None, space: Space::Device, origin: None, within: None };
+    let tensor = Tensor { shape: shape.clone(), constant: None, space: Space::Device, in_workspace: true, origin: None, within: None };
     let tensors = vec![tensor; 6];
     let exchange = |i, pairs: Vec<(u32, u32)>| {
         let joined: Vec<_> = pairs.iter().map(|&(a, b)| [a, b]).collect();
