@@ -226,11 +226,12 @@ pub(crate) struct WsRing<'a> {
 /// fill on that warpgroup's full barriers, `full[t % 2]`, selected into the ring's `full` register as the turn starts
 /// ([`Turns::select`]). Both share the empty barriers. A consumer keeps each slot's phase apart, as bit `s` of
 /// `%r_fpar_mask` (started at zero before its tiles, [`Turns::start`]; a 32-bit mask, so 32 slots at most), and starts
-/// a turn's walk at the slot of its first step, `t * %r_kt % stages`, which it takes as `(t % stages) * (%r_kt %
-/// stages) % stages`: the product of the counts themselves outgrows 32 bits on a long enough launch.
+/// each turn by advancing past the steps of the other warpgroup's intervening turn. Split-K turns may
+/// have different lengths, including zero.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Turns<'a> {
     pub counter: &'a str,
+    pub previous: &'a str,
     pub full: [&'a str; 2],
 }
 
@@ -255,6 +256,7 @@ pub(crate) enum Fetched<L> {
 impl Turns<'_> {
     /// A consumer's slot phases at the start of its tiles: every slot at phase 0.
     pub(crate) fn start(body: &mut Vec<String>) {
+        body.push("mov.u32 %r_stage, 0;".into());
         body.push("mov.u32 %r_fpar_mask, 0;".into());
     }
 
@@ -321,9 +323,9 @@ impl WsRing<'_> {
     fn consume_head(&self, body: &mut Vec<String>) {
         if let Some(turns) = &self.turns {
             turns.select(body, self.full);
-            body.push(format!("rem.u32 %r_stage, {}, {};", turns.counter, self.stages));
-            body.push(format!("rem.u32 %r_tkt, %r_kt, {};", self.stages));
-            body.push("mul.lo.u32 %r_stage, %r_stage, %r_tkt;".into());
+            body.push(format!("setp.ne.u32 %p_wrap, {}, 0;", turns.counter));
+            body.push(format!("rem.u32 %r_tkt, {}, {};", turns.previous, self.stages));
+            body.push("@%p_wrap add.u32 %r_stage, %r_stage, %r_tkt;".into());
             body.push(format!("rem.u32 %r_stage, %r_stage, {};", self.stages));
         }
         body.push("mov.u32 %r_kidx, 0;".into());
@@ -605,7 +607,11 @@ impl WsRing<'_> {
             arrive: self.arrive.into(),
             turns: self
                 .turns
-                .map(|turns| Box::new(OwnedTurns { counter: turns.counter.into(), full: turns.full.map(Into::into) })),
+                .map(|turns| Box::new(OwnedTurns {
+                    counter: turns.counter.into(),
+                    previous: turns.previous.into(),
+                    full: turns.full.map(Into::into),
+                })),
             role,
         })
     }

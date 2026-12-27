@@ -1247,7 +1247,7 @@ pub fn emit_splitk_gemv_ptx_hooked(
         ]);
     }
 
-    let resident = gemv_resident(facts, threads, gemv_registers(1, block_k, paired));
+    let resident = gemv_resident(facts, threads, gemv_registers(1, block_k, req.scale_mode));
     let kernel = PtxKernel {
         name: planned.kernel_name,
         params: planned.params,
@@ -1523,7 +1523,7 @@ fn emit_tensor_gemv(
             ],
         ),
     ];
-    let resident = gemv_resident(facts, plan.threads_per_block, gemv_registers(rows, plan.tile_k, paired));
+    let resident = gemv_resident(facts, plan.threads_per_block, gemv_registers(rows, plan.tile_k, req.scale_mode));
     let kernel = PtxKernel {
         name: planned.kernel_name,
         params: planned.params,

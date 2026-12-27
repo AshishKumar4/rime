@@ -67,6 +67,7 @@ pub(crate) struct WsSide {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OwnedTurns {
     pub counter: String,
+    pub previous: String,
     pub full: [String; 2],
 }
 
@@ -388,7 +389,7 @@ fn ws_step(stages: u32) -> [String; 4] {
 
 /// A turn's selection of its full barriers into `full`: its warpgroup's, `turns.full[counter % 2]`.
 fn turn_select(turns: &OwnedTurns, full: &str) -> [String; 3] {
-    let OwnedTurns { counter, full: [even, odd] } = turns;
+    let OwnedTurns { counter, full: [even, odd], .. } = turns;
     [
         format!("and.b32 %r_owner, {counter}, 1;"),
         "setp.eq.u32 %p_owner, %r_owner, 1;".into(),
@@ -420,9 +421,9 @@ fn ws_side(side: &WsSide) -> Template {
             if let Some(turns) = turns {
                 lines.extend(turn_select(turns, full));
                 lines.extend([
-                    format!("rem.u32 %r_stage, {}, {stages};", turns.counter),
-                    format!("rem.u32 %r_tkt, %r_kt, {stages};"),
-                    "mul.lo.u32 %r_stage, %r_stage, %r_tkt;".into(),
+                    format!("setp.ne.u32 %p_wrap, {}, 0;", turns.counter),
+                    format!("rem.u32 %r_tkt, {}, {stages};", turns.previous),
+                    "@%p_wrap add.u32 %r_stage, %r_stage, %r_tkt;".into(),
                     format!("rem.u32 %r_stage, %r_stage, {stages};"),
                 ]);
             }
@@ -604,15 +605,17 @@ fn ws_side(side: &WsSide) -> Template {
         }
     };
     let mut inputs = vec!["%r_kt".into(), "%r_smem".into(), full.clone(), empty.clone()];
-    inputs.extend(turns.iter().flat_map(|turns| [turns.counter.clone(), turns.full[0].clone(), turns.full[1].clone()]));
+    inputs.extend(turns.iter().flat_map(|turns| [
+        turns.counter.clone(), turns.previous.clone(), turns.full[0].clone(), turns.full[1].clone(),
+    ]));
     match role {
         WsRole::Fetch { rows, free, .. } => inputs.extend([rows.clone(), free.clone()]),
         WsRole::Settle { rows, moved, .. } => inputs.extend(std::iter::once(rows.clone()).chain(moved.clone())),
         WsRole::Consumer(_) | WsRole::Producer { .. } => {}
     }
-    // A consumer taking turns starts its slot at each turn, and its phases, once, before its tiles.
+    // A consumer taking turns carries both its next slot and its per-slot phases across tiles.
     let started: &'static [&'static str] = match (role, turns) {
-        (WsRole::Consumer(_), Some(_)) => &["%r_fpar_mask"],
+        (WsRole::Consumer(_), Some(_)) => &["%r_stage", "%r_fpar_mask"],
         _ => &["%r_stage", "%r_par"],
     };
     let rel_wg = matches!(role, WsRole::Consumer(Consumed::Wgmma { .. }));
@@ -1081,7 +1084,7 @@ mod tests {
             body.push(product.clone());
         };
         let consumer = if turns {
-            ring.taking_turns(Turns { counter: "%r_citer", full: bars }).consume_wgmma(&mut body, false, None, multiply)
+            ring.taking_turns(Turns { counter: "%r_citer", previous: "%r_kt", full: bars }).consume_wgmma(&mut body, false, None, multiply)
         } else {
             ring.consume_wgmma(&mut body, false, None, multiply)
         };
@@ -1093,7 +1096,7 @@ mod tests {
         ]);
         WsRing::start(&mut body);
         body.extend(["mov.u32 %r_piter, 0;".to_owned(), "L_P_TILE:".to_owned()]);
-        let side = if turns { ring.taking_turns(Turns { counter: "%r_piter", full: bars }) } else { ring };
+        let side = if turns { ring.taking_turns(Turns { counter: "%r_piter", previous: "%r_kt", full: bars }) } else { ring };
         let producer = side.produce(&mut body, ("P", "L_PK", "L_P_NEXT"), Arrival::Transactions(4096), |body, _, _, _| {
             body.push(TMA_LOAD.to_owned());
         });
@@ -1122,7 +1125,7 @@ mod tests {
         ];
         Turns::start(&mut body);
         body.extend(["mov.u32 %r_citer, %r_cwg;".to_owned(), "L_C_TILE:".to_owned()]);
-        let consumer = ring.taking_turns(Turns { counter: "%r_citer", full: bars }).consume_wgmma_read(
+        let consumer = ring.taking_turns(Turns { counter: "%r_citer", previous: "%r_kt", full: bars }).consume_wgmma_read(
             &mut body,
             false,
             |body, _kidx, sbase| {
@@ -1140,7 +1143,7 @@ mod tests {
         ]);
         WsRing::start(&mut body);
         body.extend(["mov.u32 %r_piter, 0;".to_owned(), "L_P_TILE:".to_owned()]);
-        let producer = ring.taking_turns(Turns { counter: "%r_piter", full: bars }).produce(
+        let producer = ring.taking_turns(Turns { counter: "%r_piter", previous: "%r_kt", full: bars }).produce(
             &mut body,
             ("P", "L_PK", "L_P_NEXT"),
             Arrival::Transactions(4096),
@@ -1274,8 +1277,7 @@ mod tests {
     }
 
     /// A side taking turns off its template is refused: a consumer whose phases restart each tile or never start, that
-    /// waits at one phase for every slot, starts each turn at slot 0 or at the slot of the counts' 32-bit product
-    /// (which wraps on a long launch), takes the other warpgroup's barriers or flips
+    /// waits at one phase for every slot, skips the wrong intervening turn, takes the other warpgroup's barriers or flips
     /// the phase of a slot it is not leaving, a stage that moves its turn, a producer filling one warpgroup's barriers
     /// for every turn, and a consumer of more slots than its mask has bits.
     #[test]
@@ -1287,15 +1289,10 @@ mod tests {
             ("phases restarted each tile", restarted),
             ("phases never started", without_nth(&plain, start, 0)),
             ("one phase for every slot", without_nth(&plain, "shr.u32 %r_par, %r_fpar_mask, %r_stage;", 0)),
-            ("each turn at slot 0", edited(&plain, "rem.u32 %r_stage, %r_citer, 3;", &["mov.u32 %r_stage, 0;"], false)),
+            ("never skipped a turn", without_nth(&plain, "@%p_wrap add.u32 %r_stage, %r_stage, %r_tkt;", 0)),
             (
-                "a turn's slot from the counts' 32-bit product",
-                edited(
-                    &without_nth(&without_nth(&plain, "rem.u32 %r_tkt, %r_kt, 3;", 0), "rem.u32 %r_stage, %r_citer, 3;", 0),
-                    "mul.lo.u32 %r_stage, %r_stage, %r_tkt;",
-                    &["mul.lo.u32 %r_stage, %r_citer, %r_kt;"],
-                    false,
-                ),
+                "skip includes the first turn",
+                edited(&plain, "@%p_wrap add.u32 %r_stage, %r_stage, %r_tkt;", &["add.u32 %r_stage, %r_stage, %r_tkt;"], false),
             ),
             (
                 "the other warpgroup's barriers",
