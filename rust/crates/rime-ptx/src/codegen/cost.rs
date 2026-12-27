@@ -621,7 +621,11 @@ fn output_row_bytes(dtype: GemmOutputDType, cols: u32) -> f64 {
 
 fn stage_payload(req: &GemmPlanRequest, plan: &GemmLaunchPlan, a_rows: u32) -> f64 {
     let row = f64::from(plan.tile_k) * f64::from(req.dtype.element_bits()) / 8.0;
-    let weight = if req.scale_mode.is_weight_only() { weight_bytes(req.scale_mode, plan.tile_k) } else { row };
+    let weight = if req.scale_mode.is_weight_only() && plan.tmem_columns == 0 {
+        weight_bytes(req.scale_mode, plan.tile_k)
+    } else {
+        row
+    };
     f64::from(a_rows) * row + f64::from(plan.tile_n) * weight
 }
 
@@ -743,7 +747,9 @@ fn gemm_work(
 ) -> Option<Work> {
     let [programs, resident] = launch_ctas;
     let weights = req.scale_mode.is_weight_only();
-    let family = if weights { NvidiaIsaFamily::AmpereAdaMmaSync } else { plan.exec_family() };
+    let tcgen05_weights =
+        weights && matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem) && plan.tmem_columns > 0;
+    let family = if weights && !tcgen05_weights { NvidiaIsaFamily::AmpereAdaMmaSync } else { plan.exec_family() };
     let tiles = |extent: u32, tile: u32| i64::from(extent.div_ceil(tile));
     let element = f64::from(req.dtype.element_bits()) / 8.0;
     let row = |raw: Option<RawOperand>, depth: u32| {
@@ -843,7 +849,25 @@ fn gemm_work(
         _ => 0.0,
     };
 
-    if weights {
+    if tcgen05_weights {
+        // `weight_only::build_tcgen05_weight_only`: 64-thread W loader+decoder decodes directly from
+        // global into swizzled BF16/F16 SMEM (no raw-slot round-trip).
+        let w_elems = steps * f64::from(plan.tile_n) * f64::from(plan.tile_k);
+        copier_threads = 64;
+        if matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4) {
+            producer_work.integer_operations = 1.5 * w_elems;
+            producer_work.operations = 0.5 * w_elems;
+            producer_work.conversions = 0.5 * w_elems;
+        } else {
+            producer_work.operations = 1.0 * w_elems;
+            producer_work.conversions = 2.0 * w_elems;
+        }
+        producer_work.shared_bytes = w_elems * element;
+        producer_work.l2_bytes = b_lying;
+        tensor.integer_operations += producer_work.integer_operations;
+        tensor.operations += producer_work.operations;
+        tensor.conversions += producer_work.conversions;
+    } else if weights {
         let (warps_m, _, _) = weight_only_warps(plan.tile_m, plan.tile_n);
         let codes = steps * f64::from(plan.tile_n * plan.tile_k * warps_m);
         expand_weights(req, facts, codes, &mut tensor);

@@ -3087,7 +3087,7 @@ mod tests {
             ],
             false,
         );
-        assert!(wmx.entry_symbol.contains("rime_gmm_bf16_bf16_swiglu_gath_mxfp8_w_rpa_16x64x64"));
+        assert!(wmx.entry_symbol.contains("rime_gmm_bf16_bf16_swiglu_gath_mxfp8_w_rpa_16x64x128"));
         assert_eq!(
             Stage4GemmPlan::decode(&wmx_plan.backend_config).unwrap().encode().unwrap(),
             wmx_plan.backend_config
@@ -3112,7 +3112,7 @@ mod tests {
             ],
             false,
         );
-        assert!(wnv.entry_symbol.contains("rime_gmm_bf16_f32_plain_gath_nvfp4_w_16x64x64"));
+        assert!(wnv.entry_symbol.contains("rime_gmm_bf16_f32_plain_gath_nvfp4_w_16x64x128"));
         assert_eq!(
             Stage4GemmPlan::decode(&wnv_plan.backend_config).unwrap().encode().unwrap(),
             wnv_plan.backend_config
