@@ -21,7 +21,11 @@ import Rime.Canon.Same
 import Rime.Canon.Keys
 import Rime.Graph.Check
 import Rime.Graph.Agree
+import Rime.Cute.Storage
+import Rime.Cute.Subbyte
+import Rime.Cute.Layout
 import Rime.Ptx.Ir
+import Rime.Ptx.Storage
 import Rime.Ptx.Descriptors
 import Rime.Ptx.Legalize
 import Rime.Ptx.Streaming
@@ -578,6 +582,58 @@ def guarantees : List Guarantee := [
     trusts := chainStages },
   -- Schedules.
   -- Operation forms.
+  -- CuTe layout algebra, shared-memory storage cursor, and sub-byte block-scale layouts (`rime-cute`):
+  { entry := `rime_cute.storage.SmemStorage.new,
+    proof := `Rime.Cute.smem_storage_new_spec
+    domain := "every u32 alignment: rejects zero, starts an aligned empty cursor at 0 otherwise" },
+  { entry := `rime_cute.storage.SmemStorage.bytes,
+    proof := `Rime.Cute.smem_storage_bytes_spec
+    domain := "every SmemStorage: returns its current aligned byte extent" },
+  { entry := `rime_cute.storage.SmemStorage.tile,
+    proof := `Rime.Cute.smem_storage_tile_spec
+    domain := "every valid SmemStorage (any alignment a > 0) and tile dimensions: returns pre-reservation offset, advances by alignUp(rows*cols*elem, a) without overlap, leaves cursor intact on u32 overflow" },
+  { entry := `rime_cute.storage.SmemStorage.overlay,
+    proof := `Rime.Cute.smem_storage_overlay_spec
+    domain := "every valid SmemStorage (any alignment a > 0) and disjoint-lifetime peer: advances to max(self.end, alignUp(other.end, a)), leaves cursor intact on u32 overflow" },
+  { entry := `rime_cute.subbyte.ElementBits.bits,
+    proof := `Rime.Cute.element_bits_spec
+    domain := "every ElementBits variant: exact width in {2, 4, 8, 16, 32, 64}" },
+  { entry := `rime_cute.subbyte.packed_row_bytes_checked,
+    proof := `Rime.Cute.packed_row_bytes_checked_spec
+    domain := "every ElementBits and element count: exact bit-to-byte conservation (bytes*8 = elements*bits) when accepted, rejecting overflow and partial-byte rows" },
+  { entry := `rime_cute.subbyte.block_scale_tiled_offset_128x4,
+    proof := `Rime.Cute.block_scale_tiled_offset_128x4_spec
+    domain := "every (row, k_block, k_sf_tiles): exact Blackwell 128x4 512B tiled scale offset (injective and buffer-bounded by block_scale_tiled_offset_128x4_{injective,lt})" },
+  { entry := `rime_cute.layout.Mode.new,
+    proof := `Rime.Cute.mode_new_spec
+    domain := "every (shape, stride): rejects zero extent, preserves positive ModeOk otherwise" },
+  { entry := `rime_cute.layout.Mode.span,
+    proof := `Rime.Cute.mode_span_spec
+    domain := "every Mode: exact (shape - 1) * stride span or none on zero extent / u64 overflow" },
+  { entry := `rime_cute.layout.FlatLayout.new,
+    proof := `Rime.Cute.flat_layout_new_spec
+    domain := "every mode vector: rejects zero extents and produces a non-empty valid FlatLayoutOk" },
+  { entry := `rime_cute.layout.FlatLayout.size,
+    proof := `Rime.Cute.flat_layout_size_spec
+    domain := "every FlatLayout: exact product of mode shapes or Overflow" },
+  { entry := `rime_cute.layout.FlatLayout.cosize,
+    proof := `Rime.Cute.flat_layout_cosize_spec
+    domain := "every FlatLayout: FlatLayoutOk and exact 1 + sum((shape_i - 1) * stride_i) or Overflow" },
+  { entry := `rime_cute.layout.FlatLayout.eval_coords,
+    proof := `Rime.Cute.flat_layout_eval_coords_spec
+    domain := "every FlatLayout and coordinate slice: exact dot product strictly below cosize on acceptance" },
+  { entry := `rime_cute.layout.FlatLayout.crd2idx,
+    proof := `Rime.Cute.flat_layout_crd2idx_spec
+    domain := "every FlatLayout and flat index: exact colexicographical offset, strictly below cosize for all idx < size" },
+  { entry := `rime_cute.layout.FlatLayout.compact_col_major,
+    proof := `Rime.Cute.flat_layout_compact_col_major_spec
+    domain := "every shape slice: non-empty FlatLayoutOk preserving shapes on acceptance" },
+  { entry := `rime_cute.layout.FlatLayout.compact_row_major,
+    proof := `Rime.Cute.flat_layout_compact_row_major_spec
+    domain := "every shape slice: non-empty FlatLayoutOk preserving shapes on acceptance" },
+  { entry := `rime_cute.layout.AxisProjection.project,
+    proof := `Rime.Cute.axis_projection_project_spec
+    domain := "every valid AxisProjectionOk and rank: panic-free exact projected rank strictly below codomain_size" },
   -- Stage 4 direct PTX codegen (`rime-ptx::codegen`): bitfield encoders, legalizer, reduction, TMA & wire codecs.
   { entry := `rime_cute.swizzle.Swizzle.apply_u64,
     proof := `Rime.Ptx.swizzle_addresses
