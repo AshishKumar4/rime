@@ -7688,18 +7688,18 @@ private theorem weight_only_tcgen05_smem_for_spec
       | Err _ => simp only [WP.spec_ok]
       | Ok t =>
         obtain ⟨_, _, _, _, trailer_bytes⟩ := t
-        dsimp only at hrt ⊢
+        dsimp at hrt ⊢
         simp only [lift, bind_ok]
         cases hm : U32.checked_mul stage_stride stages with
         | none => simp only [WP.spec_ok]
         | some ring =>
           have hring : ring.val = stage_stride.val * stages.val := u32_checked_mul_some_gemm hm
-          dsimp only
+          dsimp
           cases ha : U32.checked_add ring trailer_bytes with
           | none => simp only [WP.spec_ok]
           | some smem =>
             have hsm : smem.val = ring.val + trailer_bytes.val := u32_checked_add_some_gemm ha
-            dsimp only
+            dsimp
             by_cases hgt : smem > cap
             · simp only [hgt, ↓reduceIte, WP.spec_ok]
             · simp only [hgt, ↓reduceIte, WP.spec_ok]
@@ -7722,21 +7722,21 @@ private theorem weight_only_tcgen05_fit_in_cap_spec
   unfold codegen.gemm.plan.weight_only_tcgen05_fit_in_cap
   step as ⟨r4, hr4⟩
   cases r4 with
-  | Ok smem => exact (WP.spec_ok _).mpr ⟨by decide, by decide, hr4.2.1, hr4.2.2⟩
+  | Ok smem => exact (WP.spec_ok _).mpr ⟨by dsimp only; decide, by dsimp only; decide, hr4.2.1, hr4.2.2⟩
   | Err _ =>
     step as ⟨r3, hr3⟩
     cases r3 with
-    | Ok smem => exact (WP.spec_ok _).mpr ⟨by decide, by decide, hr3.2.1, hr3.2.2⟩
+    | Ok smem => exact (WP.spec_ok _).mpr ⟨by dsimp only; decide, by dsimp only; decide, hr3.2.1, hr3.2.2⟩
     | Err _ =>
       step as ⟨r2, hr2⟩
       cases r2 with
-      | Ok smem => exact (WP.spec_ok _).mpr ⟨by decide, by decide, hr2.2.1, hr2.2.2⟩
+      | Ok smem => exact (WP.spec_ok _).mpr ⟨by dsimp only; decide, by dsimp only; decide, hr2.2.1, hr2.2.2⟩
       | Err _ =>
         by_cases hmin : min_s ≤ 1#u32
         · simp only [hmin, ↓reduceIte]
           step as ⟨r1, hr1⟩
           cases r1 with
-          | Ok smem => exact (WP.spec_ok _).mpr ⟨by decide, by decide, hr1.2.1, hr1.2.2⟩
+          | Ok smem => exact (WP.spec_ok _).mpr ⟨by dsimp only; decide, by dsimp only; decide, hr1.2.1, hr1.2.2⟩
           | Err _ => exact (WP.spec_ok _).mpr trivial
         · simp only [hmin, ↓reduceIte, WP.spec_ok]
 

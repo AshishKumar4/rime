@@ -4047,13 +4047,12 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 check_clean_cubin(tag, &k, sm, &k.module.kernels[0].name, ptxas, &scratch, &mut report);
             }
             let mut rms_b = hk::Builder::new(1);
-            let rms_y = rms_b
-                .binary(
-                    hk::Binary::Mul,
-                    rms_b.binary(hk::Binary::Mul, rms_b.lane(0).unwrap(), rms_b.side(hk::Dtype::F32, hk::Index::ROW).unwrap()).unwrap(),
-                    rms_b.binary(hk::Binary::Add, rms_b.side(hk::Dtype::F32, hk::Index::COL).unwrap(), rms_b.constant(1.0).unwrap()).unwrap(),
-                )
-                .unwrap();
+            let (lx, s_inv, s_w, c1) = (
+                rms_b.lane(0).unwrap(), rms_b.side(hk::Dtype::F32, hk::Index::ROW).unwrap(),
+                rms_b.side(hk::Dtype::F32, hk::Index::COL).unwrap(), rms_b.constant(1.0).unwrap(),
+            );
+            let (xn, wp1) = (rms_b.binary(hk::Binary::Mul, lx, s_inv).unwrap(), rms_b.binary(hk::Binary::Add, s_w, c1).unwrap());
+            let rms_y = rms_b.binary(hk::Binary::Mul, xn, wp1).unwrap();
             rms_b.output(rms_y, hk::Dtype::Bf16).unwrap();
             let rms_a = rms_b.finish().unwrap();
             let k_hk = emit_stage4_gemm_ptx_hooked(
