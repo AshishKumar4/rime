@@ -29,21 +29,35 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use types::*;
 
+use rime_canon::framing::DigestWriter;
 use rime_xla::wire::DeviceTarget;
 
 use crate::client::{Backend, Buffer, Client, Event, Executable, Held, Transfers, strided};
 use crate::cluster::{Location, Processes, Store};
+use crate::compile::Target;
 use crate::program::{Shape, Space};
 use crate::sharding::Split;
 use crate::{Code, Element, Error};
 
-/// What a plugin has to say about itself: how to make its backend.
+/// Offline topology description built without a live device client.
+pub struct TopologyInfo {
+    pub name: String,
+    pub version: String,
+    pub target: Target,
+}
+
+/// What a plugin has to say about itself: how to make its backend and optional offline topologies.
 pub trait Plugin {
     /// Whether the backend can order buffer readiness on external streams.
     const STREAMS: bool = false;
 
     /// Opens the backend, with the options its caller gave.
     fn open(options: &[(String, Value)]) -> Result<Box<dyn Backend>, Error>;
+
+    /// Creates an offline topology description for AOT compilation without opening live devices.
+    fn topology(_name: &str, _options: &[(String, Value)]) -> Result<TopologyInfo, Error> {
+        Err(Error::unimplemented("this plugin does not support offline topology descriptions"))
+    }
 }
 
 /// The value of an option.
@@ -266,18 +280,64 @@ macro_rules! functions {
 // What the handles are
 // ------------------------------------------------------------------------------------------------
 
+struct TopologyHandle {
+    name: String,
+    version: String,
+    target: Target,
+    descriptions: Vec<*mut PJRT_DeviceDescription>,
+    /// True for standalone offline topologies (`TopologyDescription_Create` / `Deserialize`),
+    /// false when borrowed from a `ClientHandle` (whose `devices` own the `DeviceHandle`s).
+    owned_descriptions: bool,
+}
+
+impl Drop for TopologyHandle {
+    fn drop(&mut self) {
+        if self.owned_descriptions {
+            // SAFETY: standalone topologies own each DeviceHandle in `descriptions`.
+            unsafe {
+                self.descriptions
+                    .drain(..)
+                    .for_each(|desc| drop_handle::<_, DeviceHandle>(desc));
+            }
+        }
+    }
+}
+
+impl TopologyHandle {
+    fn standalone(name: String, version: String, target: Target) -> Result<Self, Error> {
+        let mut descriptions = Vec::with_capacity(target.devices.len());
+        for &id in &target.devices {
+            let location = target
+                .topology
+                .location(id)
+                .ok_or_else(|| Error::invalid(format!("no device {id}")))?;
+            let (capability, attrs) = device_attributes_for(&target, location);
+            let device = DeviceHandle {
+                client: None,
+                id,
+                location,
+                kind: target.model.clone(),
+                text: format!("{name}:{id}"),
+                memories: [null_mut(); 2],
+                attributes: attrs,
+                _capability: capability,
+            };
+            descriptions.push(Box::into_raw(Box::new(device)).cast());
+        }
+        Ok(Self { name, version, target, descriptions, owned_descriptions: true })
+    }
+}
+
 struct ClientHandle {
     client: Arc<Client>,
     local: std::ops::Range<usize>,
-    name: String,
-    version: String,
     devices: Vec<*mut PJRT_Device>,
     memories: Vec<*mut PJRT_Memory>,
-    descriptions: Vec<*mut PJRT_DeviceDescription>,
+    topology: TopologyHandle,
 }
 
 struct DeviceHandle {
-    client: Arc<Client>,
+    client: Option<Arc<Client>>,
     id: i64,
     location: Location,
     kind: String,
@@ -287,6 +347,33 @@ struct DeviceHandle {
     /// What it says of itself by name, whose texts `_capability` holds.
     attributes: Vec<PJRT_NamedValue>,
     _capability: String,
+}
+
+impl DeviceHandle {
+    fn client(&self) -> Result<&Arc<Client>, Error> {
+        self.client
+            .as_ref()
+            .ok_or_else(|| Error::invalid("an offline device description has no live client"))
+    }
+}
+
+/// Builds the `PJRT_NamedValue` attribute list and backing capability string for one device.
+fn device_attributes_for(target: &Target, location: Location) -> (String, Vec<PJRT_NamedValue>) {
+    let dev = target.device.as_ref();
+    let capability = dev.map_or_else(String::new, |t| format!("{}.{}", t.sm_major, t.sm_minor));
+    let mut attrs = attributes(dev, &capability);
+    if target.topology.described() {
+        attrs.push(PJRT_NamedValue {
+            struct_size: PJRT_NamedValue::SIZE,
+            extension_start: null_mut(),
+            name: b"slice_index".as_ptr().cast(),
+            name_size: b"slice_index".len(),
+            type_: PJRT_NamedValue_kInt64,
+            value: PJRT_NamedValue_Value { int64_value: location.partition.into() },
+            value_size: 1,
+        });
+    }
+    (capability, attrs)
 }
 
 /// What a device of `target` says of itself by name, as XLA's CUDA devices do: its compute capability, `major.minor`
@@ -474,8 +561,19 @@ impl ClientHandle {
         let backend = client.backend();
         // A frontend keys what it keeps compiled by the version, which names the build that compiled it.
         let (name, version) = (backend.name().to_owned(), format!("{} (build {})", backend.version(), crate::BUILD));
+        let target = backend.target().clone();
         let mut handle = Self {
-            name, version, devices: vec![], memories: vec![], descriptions: vec![], client: Arc::new(client), local: 0..0,
+            devices: vec![],
+            memories: vec![],
+            topology: TopologyHandle {
+                name,
+                version,
+                target,
+                descriptions: vec![],
+                owned_descriptions: false,
+            },
+            client: Arc::new(client),
+            local: 0..0,
         };
         for (nth, id) in handle.client.devices().iter().enumerate() {
             let topology = &handle.client.backend().target().topology;
@@ -491,7 +589,7 @@ impl ClientHandle {
                 let base = PJRT_Memory { vtable: &raw const MEMORY_FUNCTIONS.0, local_device_id, memory_kind_id: space as i32 };
                 Box::into_raw(Box::new(MemoryHandle {
                     base,
-                    text: format!("{}:{id} {}", handle.name, space.name()),
+                    text: format!("{}:{id} {}", handle.topology.name, space.name()),
                     devices: [null_mut()],
                     client: Arc::clone(&handle.client),
                     id: (nth * Space::ALL.len() + space as usize) as i64,
@@ -500,21 +598,11 @@ impl ClientHandle {
                     attached: Mutex::default(),
                 }))
             });
-            let text = format!("{}:{id}", handle.name);
+            let text = format!("{}:{id}", handle.topology.name);
             let client = Arc::clone(&handle.client);
-            let target = handle.client.backend().target().device.as_ref();
-            let capability = target.map_or_else(String::new, |target| format!("{}.{}", target.sm_major, target.sm_minor));
-            let mut attributes = attributes(target, &capability);
-            if topology.described() {
-                attributes.push(PJRT_NamedValue {
-                    struct_size: PJRT_NamedValue::SIZE, extension_start: null_mut(),
-                    name: b"slice_index".as_ptr().cast(), name_size: b"slice_index".len(),
-                    type_: PJRT_NamedValue_kInt64,
-                    value: PJRT_NamedValue_Value { int64_value: location.partition.into() }, value_size: 1,
-                });
-            }
+            let (capability, attributes) = device_attributes_for(handle.client.backend().target(), location);
             let device = DeviceHandle {
-                client,
+                client: Some(client),
                 id: *id,
                 location,
                 kind,
@@ -531,7 +619,7 @@ impl ClientHandle {
             }
             handle.devices.push(device);
             // A device is its own description.
-            handle.descriptions.push(device.cast());
+            handle.topology.descriptions.push(device.cast());
         }
         Ok(handle)
     }
@@ -905,6 +993,27 @@ unsafe extern "C" fn client_create<P: Plugin>(args: *mut PJRT_Client_Create_Args
     }
 }
 
+unsafe extern "C" fn topology_create<P: Plugin>(
+    args: *mut PJRT_TopologyDescription_Create_Args,
+) -> *mut PJRT_Error {
+    // SAFETY: arguments are as the module says.
+    unsafe {
+        call(args, |args| {
+            let name = if (*args).topology_name.is_null() && (*args).topology_name_size == 0 {
+                String::new()
+            } else {
+                text((*args).topology_name, (*args).topology_name_size)?
+            };
+            let options = options((*args).create_options, (*args).num_options)?;
+            let TopologyInfo { name, version, target } = P::topology(&name, &options)?;
+            let version = format!("{version} (build {})", crate::BUILD);
+            let handle = TopologyHandle::standalone(name, version, target)?;
+            (*args).topology = Box::into_raw(Box::new(handle)).cast();
+            Ok(())
+        })
+    }
+}
+
 /// Finds a device by its number.
 fn lookup(client: &ClientHandle, id: c_int) -> Result<*mut PJRT_Device, Error> {
     client.place(id.into()).map(|(device, _)| device)
@@ -923,12 +1032,14 @@ functions! {
 
     fn client_platform_name(args: PJRT_Client_PlatformName_Args) {
         let client: &ClientHandle = behind((*args).client)?;
-        ((*args).platform_name, (*args).platform_name_size) = (client.name.as_ptr().cast(), client.name.len());
+        ((*args).platform_name, (*args).platform_name_size) =
+            (client.topology.name.as_ptr().cast(), client.topology.name.len());
     }
 
     fn client_platform_version(args: PJRT_Client_PlatformVersion_Args) {
         let client: &ClientHandle = behind((*args).client)?;
-        ((*args).platform_version, (*args).platform_version_size) = (client.version.as_ptr().cast(), client.version.len());
+        ((*args).platform_version, (*args).platform_version_size) =
+            (client.topology.version.as_ptr().cast(), client.topology.version.len());
     }
 
     fn client_process_index(args: PJRT_Client_ProcessIndex_Args) {
@@ -951,8 +1062,9 @@ functions! {
     }
 
     fn client_topology(args: PJRT_Client_TopologyDescription_Args) {
-        // The client describes its own devices.
-        (*args).topology = (*args).client.cast();
+        // The client owns its topology description for its lifetime.
+        let client: &ClientHandle = behind((*args).client)?;
+        (*args).topology = (&raw const client.topology).cast_mut().cast();
     }
 
     fn client_devices(args: PJRT_Client_Devices_Args) {
@@ -1036,7 +1148,7 @@ functions! {
         let client: &ClientHandle = behind((*args).client)?;
         let (of, device, space) = if (*args).memory.is_null() {
             let device: &DeviceHandle = behind((*args).device)?;
-            (&device.client, device.id, Space::Device)
+            (device.client()?, device.id, Space::Device)
         } else {
             let memory: &MemoryHandle = behind((*args).memory)?;
             (&memory.client, memory.device, memory.space)
@@ -1090,7 +1202,7 @@ functions! {
             }
             None => {
                 let device: &DeviceHandle = behind((*args).device)?;
-                (&device.client, device.id, Space::Device)
+                (device.client()?, device.id, Space::Device)
             }
         };
         if !Arc::ptr_eq(of, &client.client) {
@@ -1122,23 +1234,80 @@ functions! {
         (*args).buffer = BufferHandle::give(buffer, client.place(device)?);
     }
 
+    fn topology_destroy(args: PJRT_TopologyDescription_Destroy_Args) {
+        if !(*args).topology.is_null() {
+            drop_handle::<_, TopologyHandle>((*args).topology);
+        }
+    }
+
     fn topology_name(args: PJRT_TopologyDescription_PlatformName_Args) {
-        let client: &ClientHandle = behind((*args).topology)?;
-        ((*args).platform_name, (*args).platform_name_size) = (client.name.as_ptr().cast(), client.name.len());
+        let topology: &TopologyHandle = behind((*args).topology)?;
+        ((*args).platform_name, (*args).platform_name_size) =
+            (topology.name.as_ptr().cast(), topology.name.len());
     }
 
     fn topology_version(args: PJRT_TopologyDescription_PlatformVersion_Args) {
-        let client: &ClientHandle = behind((*args).topology)?;
-        ((*args).platform_version, (*args).platform_version_size) = (client.version.as_ptr().cast(), client.version.len());
+        let topology: &TopologyHandle = behind((*args).topology)?;
+        ((*args).platform_version, (*args).platform_version_size) =
+            (topology.version.as_ptr().cast(), topology.version.len());
     }
 
     fn topology_devices(args: PJRT_TopologyDescription_GetDeviceDescriptions_Args) {
-        let client: &ClientHandle = behind((*args).topology)?;
-        ((*args).descriptions, (*args).num_descriptions) = (client.descriptions.as_ptr(), client.descriptions.len());
+        let topology: &TopologyHandle = behind((*args).topology)?;
+        ((*args).descriptions, (*args).num_descriptions) =
+            (topology.descriptions.as_ptr(), topology.descriptions.len());
+    }
+
+    fn topology_serialize(args: PJRT_TopologyDescription_Serialize_Args) {
+        unsafe extern "C" fn delete(serialized: *mut PJRT_SerializedTopology) {
+            // SAFETY: the caller got it from here and calls this once.
+            unsafe { drop_handle::<_, Vec<u8>>(serialized) };
+        }
+        let topology: &TopologyHandle = behind((*args).topology)?;
+        let serialized = Box::new(crate::serial::write_topology(
+            &topology.name,
+            &topology.version,
+            &topology.target,
+        )?);
+        ((*args).serialized_bytes, (*args).serialized_bytes_size) =
+            (serialized.as_ptr().cast(), serialized.len());
+        (*args).serialized_topology = Box::into_raw(serialized).cast();
+        (*args).serialized_topology_deleter = Some(delete);
+    }
+
+    fn topology_deserialize(args: PJRT_TopologyDescription_Deserialize_Args) {
+        let bytes = elements((*args).serialized_topology.cast::<u8>(), (*args).serialized_topology_size)?;
+        let (name, version, target) = crate::serial::read_topology(bytes)?;
+        let handle = TopologyHandle::standalone(name, version, target)?;
+        (*args).topology = Box::into_raw(Box::new(handle)).cast();
+    }
+
+    fn topology_fingerprint(args: PJRT_TopologyDescription_Fingerprint_Args) {
+        let topology: &TopologyHandle = behind((*args).topology)?;
+        let bytes = crate::serial::write_topology(&topology.name, &topology.version, &topology.target)?;
+        let mut hasher = DigestWriter::new(b"rime.pjrt.topology.v1");
+        hasher.write_bytes(&bytes);
+        let digest = hasher.finalize().0;
+        (*args).fingerprint = u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
     }
 
     fn topology_attributes(args: PJRT_TopologyDescription_Attributes_Args) {
         ((*args).attributes, (*args).num_attributes) = (null(), 0);
+    }
+
+    fn offline_compile(args: PJRT_Compile_Args) {
+        let topology: &TopologyHandle = behind((*args).topology)?;
+        let program = whole((*args).program)?;
+        let format = text((*program).format, (*program).format_size)?;
+        if format != "mlir" {
+            return Err(Error::unimplemented(format!("programs in the format {format}")));
+        }
+        let code = elements((*program).code.cast_const().cast::<u8>(), (*program).code_size)?;
+        let options = elements((*args).compile_options.cast::<u8>(), (*args).compile_options_size)?;
+        let executable = Executable::compile_offline(&topology.target, code, options)?;
+        (*args).executable = Box::into_raw(Box::new(ExecutableHandle::new(Arc::new(executable)))).cast();
     }
 
     // --- devices and memories -------------------------------------------------------------------
@@ -1177,12 +1346,12 @@ functions! {
 
     fn device_addressable(args: PJRT_Device_IsAddressable_Args) {
         let device: &DeviceHandle = behind((*args).device)?;
-        (*args).is_addressable = device.location.process == device.client.backend().target().topology.process;
+        (*args).is_addressable = device.location.process == device.client()?.backend().target().topology.process;
     }
 
     fn device_local_id(args: PJRT_Device_LocalHardwareId_Args) {
         let device: &DeviceHandle = behind((*args).device)?;
-        let local = device.location.process == device.client.backend().target().topology.process;
+        let local = device.location.process == device.client()?.backend().target().topology.process;
         (*args).local_hardware_id = if local { device.location.ordinal } else { -1 };
     }
 
@@ -1190,7 +1359,7 @@ functions! {
     /// set or said not to be.
     fn device_memory_stats(args: PJRT_Device_MemoryStats_Args) {
         let device: &DeviceHandle = behind((*args).device)?;
-        let Some(Held { in_use, peak, limit, pool, reserved }) = device.client.backend().memory(device.id)? else {
+        let Some(Held { in_use, peak, limit, pool, reserved }) = device.client()?.backend().memory(device.id)? else {
             return Err(Error::unimplemented("statistics of the memory of this device"));
         };
         // Each field by itself, as the caller sets only the header and the device: no reference to the whole. What is
@@ -1639,7 +1808,7 @@ functions! {
     fn buffer_copy_to_device(args: PJRT_Buffer_CopyToDevice_Args) {
         let device: &DeviceHandle = behind((*args).dst_device)?;
         let place = ((*args).dst_device, device.memories);
-        (*args).dst_buffer = copy(behind((*args).buffer)?, (&device.client, device.id, Space::Device), place)?;
+        (*args).dst_buffer = copy(behind((*args).buffer)?, (device.client()?, device.id, Space::Device), place)?;
     }
 
     fn buffer_copy_to_memory(args: PJRT_Buffer_CopyToMemory_Args) {
@@ -1702,7 +1871,7 @@ functions! {
 
     fn get_stream(args: PJRT_Get_Stream_For_External_Ready_Events_Args) {
         let device: &DeviceHandle = behind((*args).device)?;
-        (*args).stream = device.client.backend().external_stream(device.id)?;
+        (*args).stream = device.client()?.backend().external_stream(device.id)?;
     }
 
     fn wait_stream(args: PJRT_Wait_Until_Buffer_Ready_On_Stream_Args) {
@@ -2064,14 +2233,14 @@ pub const fn api<P: Plugin>() -> Api {
         CopyToDeviceStream_TotalBytes: Some(stream_total_bytes),
         CopyToDeviceStream_GranuleSize: Some(stream_granule_size),
         CopyToDeviceStream_CurrentBytes: Some(stream_current_bytes),
-        TopologyDescription_Create: Some(unsupported),
-        TopologyDescription_Destroy: Some(unsupported),
+        TopologyDescription_Create: Some(topology_create::<P>),
+        TopologyDescription_Destroy: Some(topology_destroy),
         TopologyDescription_PlatformName: Some(topology_name),
         TopologyDescription_PlatformVersion: Some(topology_version),
         TopologyDescription_GetDeviceDescriptions: Some(topology_devices),
-        TopologyDescription_Serialize: Some(unsupported),
+        TopologyDescription_Serialize: Some(topology_serialize),
         TopologyDescription_Attributes: Some(topology_attributes),
-        Compile: Some(unsupported),
+        Compile: Some(offline_compile),
         Executable_OutputElementTypes: Some(executable_output_types),
         Executable_OutputDimensions: Some(executable_output_dims),
         Buffer_CopyToMemory: Some(buffer_copy_to_memory),
@@ -2096,7 +2265,7 @@ pub const fn api<P: Plugin>() -> Api {
         Client_DmaUnmap: Some(unsupported),
         Client_CreateUninitializedBuffer: Some(unsupported),
         Client_UpdateGlobalProcessInfo: Some(client_processes),
-        TopologyDescription_Deserialize: Some(unsupported),
+        TopologyDescription_Deserialize: Some(topology_deserialize),
         Client_CreateAliasBuffer: Some(unsupported),
         Client_FulfillAliasBuffer: Some(unsupported),
         LoadedExecutable_GetDeviceAssignment: Some(loaded_assignment),
@@ -2115,7 +2284,7 @@ pub const fn api<P: Plugin>() -> Api {
         LoadedExecutable_AddressableDeviceLogicalIds: Some(loaded_logical_ids),
         Buffer_Bitcast: Some(unsupported),
         Error_ForEachPayload: Some(api_error_payloads),
-        TopologyDescription_Fingerprint: Some(unsupported),
+        TopologyDescription_Fingerprint: Some(topology_fingerprint),
         Executable_ParameterMemoryKinds: Some(executable_parameter_memories),
         Device_ClearMemoryStats: Some(unsupported),
         TopologyDescription_MakeCanonicalShapeForMemorySpace: Some(unsupported),
