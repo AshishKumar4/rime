@@ -56,6 +56,50 @@ impl<K: Eq + Hash + Clone, V: Clone, E: Clone> Cache<K, V, E> {
     }
 }
 
+impl<K: Eq + Hash + Clone, V: Clone> Cache<K, V, ()> {
+    /// Share an in-progress computation whose error type is not `Clone`, retaining only successes.
+    /// The caller that ran a failing `build` receives its exact owned error; any concurrent waiter
+    /// that observed the failed slot re-runs `build` to produce its own error without caching it.
+    pub fn get_or_try_build<E>(
+        &self,
+        key: K,
+        mut build: impl FnMut() -> Result<V, E>,
+    ) -> Result<V, E> {
+        let entry = {
+            let mut entries = self.entries();
+            entries.get(&key).cloned().unwrap_or_else(|| {
+                let entry = Arc::new(OnceLock::new());
+                entries.insert(key.clone(), Arc::clone(&entry));
+                entry
+            })
+        };
+        let mut my_err: Option<E> = None;
+        let result = entry.get_or_init(|| match build() {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                my_err = Some(e);
+                Err(())
+            }
+        });
+        if let Ok(v) = result {
+            return Ok(v.clone());
+        }
+        {
+            let mut entries = self.entries();
+            if entries
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &entry))
+            {
+                entries.remove(&key);
+            }
+        }
+        match my_err {
+            Some(e) => Err(e),
+            None => build(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,5 +129,33 @@ mod tests {
                 assert!(Arc::ptr_eq(artifact, &results[id % 2]));
             }
         });
+    }
+
+    #[test]
+    fn get_or_try_build_shares_success_and_does_not_cache_non_clone_errors() {
+        struct NonCloneErr(&'static str);
+        let cache: Cache<u32, Arc<u32>, ()> = Cache::default();
+        let err = cache
+            .get_or_try_build(1, || Err(NonCloneErr("transient")))
+            .err()
+            .expect("first call fails");
+        assert_eq!(err.0, "transient");
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let a = cache
+            .get_or_try_build(1, || -> Result<Arc<u32>, NonCloneErr> {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(Arc::new(42))
+            })
+            .ok()
+            .expect("second call succeeds");
+        let b = cache
+            .get_or_try_build(1, || -> Result<Arc<u32>, NonCloneErr> {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(Arc::new(99))
+            })
+            .ok()
+            .expect("third call hits cache");
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }

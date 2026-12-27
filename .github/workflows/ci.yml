@@ -310,6 +310,7 @@ jobs:
         if: startsWith(matrix.part, 'tests')
         shell: bash
         env:
+          RIME_AUDIT: "1"
           PART: ${{ matrix.part }}
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: ${{ github.workspace }}/tools/ci/test_share.sh
         run: |

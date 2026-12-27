@@ -20,6 +20,7 @@ pub mod row_hook_fusion;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rime_facts::catalog::target_for_sm;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
@@ -137,12 +138,14 @@ where
             if !admit(producer) || dependents.iter().any(|r| !admit(r)) {
                 return false;
             }
-            let mut staged = contracted.borrow().clone();
+            let mut state = contracted.borrow_mut();
+            let mut undo = DagUndo::new(&state);
             for rep in dependents {
-                let Some(check) = staged.check_replacement(graph, &index, rep) else {
+                let Some(check) = state.check_replacement(graph, &index, rep) else {
+                    state.rollback(undo);
                     return false;
                 };
-                staged.commit_replacement(graph, rep, check);
+                state.commit_replacement_impl(graph, rep, check, Some(&mut undo));
             }
             // Contract intermediate view nodes inside `ContractedDag` alongside the producer so
             // existing non-escaping-user & `erased_values` checks apply verbatim without adding
@@ -158,11 +161,11 @@ where
                 Some(cloned)
             };
             let dag_prod = prod_for_dag.as_ref().unwrap_or(producer);
-            let Some(prod_check) = staged.check_replacement(graph, &index, dag_prod) else {
+            let Some(prod_check) = state.check_replacement(graph, &index, dag_prod) else {
+                state.rollback(undo);
                 return false;
             };
-            staged.commit_replacement(graph, dag_prod, prod_check);
-            *contracted.borrow_mut() = staged;
+            state.commit_replacement_impl(graph, dag_prod, prod_check, Some(&mut undo));
             true
         };
     let mut replacements: Vec<Replacement> = Vec::new();
@@ -209,7 +212,54 @@ where
     RewritePlan { replacements }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+/// Runs [`rewrite_graph_with_admission`] across multiple independent computations in parallel
+/// using scoped OS worker threads, returning plans in exact input order.
+pub fn rewrite_graphs_parallel<F>(
+    graphs: &[Graph],
+    target: NvidiaTargetFacts,
+    options: &RewriteOptions,
+    admit: F,
+) -> Vec<RewritePlan>
+where
+    F: Fn(usize, &Replacement) -> bool + Sync,
+{
+    if graphs.len() <= 1 {
+        return graphs
+            .iter()
+            .enumerate()
+            .map(|(idx, g)| rewrite_graph_with_admission(g, target, options, |rep| admit(idx, rep)))
+            .collect();
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(graphs.len());
+    let next = AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<RewritePlan>>> =
+        (0..graphs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let next = &next;
+            let results = &results;
+            let admit = &admit;
+            scope.spawn(move || loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= graphs.len() {
+                    break;
+                }
+                let plan = rewrite_graph_with_admission(&graphs[idx], target, options, |rep| {
+                    admit(idx, rep)
+                });
+                *results[idx].lock().expect("parallel rewrite result lock") = Some(plan);
+            });
+        }
+    });
+    results
+        .into_iter()
+        .map(|slot| slot.into_inner().expect("parallel rewrite slot").expect("rewrite computed"))
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum DagVertex {
     Single(NodeId),
     Super(usize),
@@ -221,6 +271,32 @@ struct ApprovedContraction {
     forward_in_span: HashSet<DagVertex>,
 }
 
+/// `O(|touched|)` rollback journal for speculative multi-replacement group admission in
+/// `admit_group`, replacing full `ContractedDag::clone()` (`O(|V| + |E|)` per candidate).
+struct DagUndo {
+    saved_super_len: usize,
+    operand_user_pushes: Vec<ValueId>,
+    erased_set: Vec<ValueId>,
+    node_to_rep_set: Vec<NodeId>,
+    single_ord_saved: Vec<(NodeId, usize)>,
+    super_ord_saved: Vec<(usize, usize)>,
+    by_ord_saved: Vec<(usize, Option<DagVertex>)>,
+}
+
+impl DagUndo {
+    fn new(dag: &ContractedDag) -> Self {
+        Self {
+            saved_super_len: dag.super_ord.len(),
+            operand_user_pushes: Vec::new(),
+            erased_set: Vec::new(),
+            node_to_rep_set: Vec::new(),
+            single_ord_saved: Vec::new(),
+            super_ord_saved: Vec::new(),
+            by_ord_saved: Vec::new(),
+        }
+    }
+}
+
 /// Maintains an exact strict topological order (`ord[u] < ord[v]` for every live edge `u -> v`)
 /// across all unreplaced singleton nodes and contracted replacement supernodes.
 ///
@@ -228,6 +304,7 @@ struct ApprovedContraction {
 /// commits in `O(|replaced_nodes| + |operands|)` with zero graph traversal; overlapping multi-branch
 /// contractions bound BFS and topological repair strictly to `[min_rep_ord, max_prod_ord]`.
 #[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq, Debug))]
 struct ContractedDag {
     node_to_rep: Vec<Option<usize>>,
     single_ord: Vec<usize>,
@@ -277,12 +354,60 @@ impl ContractedDag {
     }
 
     #[inline]
-    fn set_vertex_ord(&mut self, v: DagVertex, ord: usize) {
+    fn set_vertex_ord(&mut self, v: DagVertex, ord: usize, undo: Option<&mut DagUndo>) {
+        if let Some(u) = undo {
+            match v {
+                DagVertex::Single(nid) => {
+                    u.single_ord_saved.push((nid, self.single_ord[nid.0 as usize]));
+                }
+                DagVertex::Super(r) if r < u.saved_super_len => {
+                    u.super_ord_saved.push((r, self.super_ord[r]));
+                }
+                DagVertex::Super(_) => {}
+            }
+            u.by_ord_saved.push((ord, self.by_ord[ord]));
+        }
         match v {
             DagVertex::Single(nid) => self.single_ord[nid.0 as usize] = ord,
             DagVertex::Super(r) => self.super_ord[r] = ord,
         }
         self.by_ord[ord] = Some(v);
+    }
+
+    #[inline]
+    fn clear_by_ord(&mut self, ord: usize, undo: Option<&mut DagUndo>) {
+        if let Some(u) = undo {
+            u.by_ord_saved.push((ord, self.by_ord[ord]));
+        }
+        self.by_ord[ord] = None;
+    }
+
+    fn rollback(&mut self, undo: DagUndo) {
+        self.super_ord.truncate(undo.saved_super_len);
+        self.super_results.truncate(undo.saved_super_len);
+        for v in undo.operand_user_pushes.into_iter().rev() {
+            if let Some(users) = self.super_operand_users.get_mut(&v) {
+                users.pop();
+                if users.is_empty() {
+                    self.super_operand_users.remove(&v);
+                }
+            }
+        }
+        for v in undo.erased_set {
+            self.erased_values[v.0 as usize] = false;
+        }
+        for nid in undo.node_to_rep_set {
+            self.node_to_rep[nid.0 as usize] = None;
+        }
+        for (nid, ord) in undo.single_ord_saved.into_iter().rev() {
+            self.single_ord[nid.0 as usize] = ord;
+        }
+        for (r, ord) in undo.super_ord_saved.into_iter().rev() {
+            self.super_ord[r] = ord;
+        }
+        for (pos, entry) in undo.by_ord_saved.into_iter().rev() {
+            self.by_ord[pos] = entry;
+        }
     }
 
     /// Universal graph-validity invariant enforced on EVERY replacement before its nodes are claimed:
@@ -454,6 +579,16 @@ impl ContractedDag {
     }
 
     fn commit_replacement(&mut self, graph: &Graph, rep: &Replacement, check: ApprovedContraction) {
+        self.commit_replacement_impl(graph, rep, check, None);
+    }
+
+    fn commit_replacement_impl(
+        &mut self,
+        graph: &Graph,
+        rep: &Replacement,
+        check: ApprovedContraction,
+        mut undo: Option<&mut DagUndo>,
+    ) {
         let rep_idx = self.super_ord.len();
         let results: Vec<ValueId> = rep.results.iter().filter_map(|s| s.value).collect();
         let bound_results: HashSet<ValueId> = results.iter().copied().collect();
@@ -462,13 +597,19 @@ impl ContractedDag {
                 let users = self.super_operand_users.entry(v).or_default();
                 if users.last() != Some(&rep_idx) {
                     users.push(rep_idx);
+                    if let Some(u) = undo.as_deref_mut() {
+                        u.operand_user_pushes.push(v);
+                    }
                 }
             }
         }
         for &nid in &rep.replaced_nodes {
             for &r in &graph.node(nid).results {
-                if !bound_results.contains(&r) {
+                if !bound_results.contains(&r) && !self.erased_values[r.0 as usize] {
                     self.erased_values[r.0 as usize] = true;
+                    if let Some(u) = undo.as_deref_mut() {
+                        u.erased_set.push(r);
+                    }
                 }
             }
         }
@@ -481,10 +622,13 @@ impl ContractedDag {
             for &nid in &rep.replaced_nodes {
                 let idx = nid.0 as usize;
                 let old_ord = self.single_ord[idx];
-                self.by_ord[old_ord] = None;
+                self.clear_by_ord(old_ord, undo.as_deref_mut());
                 self.node_to_rep[idx] = Some(rep_idx);
+                if let Some(u) = undo.as_deref_mut() {
+                    u.node_to_rep_set.push(nid);
+                }
             }
-            self.set_vertex_ord(super_v, check.min_rep_ord);
+            self.set_vertex_ord(super_v, check.min_rep_ord, undo);
             return;
         }
 
@@ -510,25 +654,28 @@ impl ContractedDag {
             let idx = nid.0 as usize;
             let old_ord = self.single_ord[idx];
             if old_ord > max_p {
-                self.by_ord[old_ord] = None;
+                self.clear_by_ord(old_ord, undo.as_deref_mut());
             }
             self.node_to_rep[idx] = Some(rep_idx);
+            if let Some(u) = undo.as_deref_mut() {
+                u.node_to_rep_set.push(nid);
+            }
         }
         // Reassign `before`, then `super_v`, then `after` into the exact ascending `slots` in
         // `[min_rep_ord, max_p]`, clearing any leftover freed slots.
         let mut cursor = 0usize;
         for v in before {
-            self.set_vertex_ord(v, slots[cursor]);
+            self.set_vertex_ord(v, slots[cursor], undo.as_deref_mut());
             cursor += 1;
         }
-        self.set_vertex_ord(super_v, slots[cursor]);
+        self.set_vertex_ord(super_v, slots[cursor], undo.as_deref_mut());
         cursor += 1;
         for v in after {
-            self.set_vertex_ord(v, slots[cursor]);
+            self.set_vertex_ord(v, slots[cursor], undo.as_deref_mut());
             cursor += 1;
         }
         for &pos in &slots[cursor..] {
-            self.by_ord[pos] = None;
+            self.clear_by_ord(pos, undo.as_deref_mut());
         }
     }
 }
@@ -2229,5 +2376,96 @@ mod tests {
             "3-operand MLA attention must not emit value_dim: {:?}",
             rep.attrs
         );
+    }
+
+    #[test]
+    fn dag_undo_restores_exact_state_on_fast_and_reordered_paths() {
+        use crate::ir::SlotShape;
+
+        // Graph where committing a later node and then rolling back exercises both the fast path
+        // (max_prod_ord < min_rep_ord) and the topological-reordering slow path (max_prod_ord > min_rep_ord).
+        let mut g = Graph::default();
+        let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::F32, [4])]);
+        let (n1, v1) = g.push_node(Op::Unary(UnaryOp::Neg), vec![x[0]], vec![Shape::new(Dtype::F32, [4])]);
+        let (n2, v2) = g.push_node(Op::Unary(UnaryOp::Exp), vec![x[0]], vec![Shape::new(Dtype::F32, [4])]);
+        let (n3, v3) = g.push_node(Op::Unary(UnaryOp::Silu), vec![v1[0]], vec![Shape::new(Dtype::F32, [4])]);
+        let (n4, v4) = g.push_node(Op::Binary(BinaryOp::Add), vec![v2[0], v3[0]], vec![Shape::new(Dtype::F32, [4])]);
+        g.outputs = vec![v4[0]];
+        let index = GraphIndex::build(&g);
+
+        let mut dag = ContractedDag::new(&g);
+        let snap0 = dag.clone();
+        let make_rep = |anchor: NodeId, nodes: Vec<NodeId>, ops: Vec<ValueId>, res: ValueId| Replacement {
+            anchor,
+            composite_name: "rime.test".into(),
+            attrs: Vec::new(),
+            operands: ops.into_iter().map(|v| SlotShape { value: Some(v), dtype: Dtype::F32, composite_dims: vec![4] }).collect(),
+            results: vec![SlotShape { value: Some(res), dtype: Dtype::F32, composite_dims: vec![4] }],
+            replaced_nodes: nodes,
+            model_flops: 0.0,
+            hardware_flops: 0.0,
+            estimated_saved_seconds: 0.0,
+        };
+
+        // Fast path: replace n1 alone, then roll back.
+        let r_fast = make_rep(n1, vec![n1], vec![x[0]], v1[0]);
+        let mut undo = DagUndo::new(&dag);
+        let chk = dag.check_replacement(&g, &index, &r_fast).expect("fast check");
+        dag.commit_replacement_impl(&g, &r_fast, chk, Some(&mut undo));
+        assert_ne!(dag, snap0);
+        dag.rollback(undo);
+        assert_eq!(dag, snap0);
+
+        // Slow reordering path: replace {n1, n4} taking operand v2 (produced at ord 2 > min_rep_ord 1),
+        // with n3 sitting in between on v1; instead replace {n2, n4} taking v3 (ord 3 > min_rep_ord 2)
+        // so n3 must reorder before the supernode.
+        let r_slow = make_rep(n4, vec![n2, n4], vec![x[0], v3[0]], v4[0]);
+        let mut undo2 = DagUndo::new(&dag);
+        let chk2 = dag.check_replacement(&g, &index, &r_slow).expect("slow check");
+        assert!(chk2.max_prod_ord.unwrap() > chk2.min_rep_ord);
+        dag.commit_replacement_impl(&g, &r_slow, chk2, Some(&mut undo2));
+        assert_ne!(dag, snap0);
+        dag.rollback(undo2);
+        assert_eq!(dag, snap0);
+    }
+
+    #[test]
+    fn rewrite_graphs_parallel_matches_sequential_in_order() {
+        let facts = sm103_facts();
+        let options = RewriteOptions::default();
+        let make_dot_graph = |n_cols: u64| {
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [256, n_cols])]);
+            let (_, bias) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [n_cols])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::F32, [128, n_cols])],
+            );
+            let (_, bias_b) = g.push_node(Op::Broadcast { dims: vec![1] }, vec![bias[0]], vec![Shape::new(Dtype::Bf16, [128, n_cols])]);
+            let (_, added) = g.push_node(Op::Binary(BinaryOp::Add), vec![dot[0], bias_b[0]], vec![Shape::new(Dtype::F32, [128, n_cols])]);
+            let (_, out) = g.push_node(Op::Convert, vec![added[0]], vec![Shape::new(Dtype::Bf16, [128, n_cols])]);
+            g.outputs = vec![out[0]];
+            g
+        };
+        let graphs: Vec<Graph> = [128u64, 256, 384, 512, 640, 768].into_iter().map(make_dot_graph).collect();
+        let seq: Vec<RewritePlan> = graphs
+            .iter()
+            .enumerate()
+            .map(|(i, g)| rewrite_graph_with_admission(g, facts, &options, |_| i % 2 == 0))
+            .collect();
+        let par = rewrite_graphs_parallel(&graphs, facts, &options, |i, _| i % 2 == 0);
+        assert_eq!(par.len(), seq.len());
+        for (i, (p, s)) in par.iter().zip(&seq).enumerate() {
+            assert_eq!(p.replacements.len(), s.replacements.len(), "graph {i}");
+            assert_eq!(p.replacements.is_empty(), i % 2 != 0, "graph {i}");
+            for (pr, sr) in p.replacements.iter().zip(&s.replacements) {
+                assert_eq!(pr.anchor, sr.anchor);
+                assert_eq!(pr.composite_name, sr.composite_name);
+                assert_eq!(pr.attrs, sr.attrs);
+                assert_eq!(pr.replaced_nodes, sr.replaced_nodes);
+            }
+        }
     }
 }

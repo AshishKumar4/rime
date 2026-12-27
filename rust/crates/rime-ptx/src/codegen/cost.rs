@@ -68,12 +68,27 @@ use crate::codegen::rows::quantize::{
 };
 use crate::codegen::rows::row_map::RowMapSpec;
 
-/// The device `facts` describes, at its catalogued rates and its own multiprocessor count.
-fn priced_target(facts: &NvidiaTargetFacts) -> Result<PricedTarget, IsaLegalityError> {
+/// The device `facts` describes, at its catalogued rates and its own multiprocessor count,
+/// cached per `(target_sm, multiprocessors)` so tile ranking never rebuilds `PricedTarget` per candidate.
+#[cfg(not(miri))]
+fn priced_target(facts: &NvidiaTargetFacts) -> Result<std::sync::Arc<PricedTarget>, IsaLegalityError> {
+    static TARGETS: std::sync::LazyLock<
+        crate::codegen::cache::Cache<(rime_facts::TargetSm, u32), std::sync::Arc<PricedTarget>, ()>,
+    > = std::sync::LazyLock::new(crate::codegen::cache::Cache::default);
+    TARGETS.get_or_try_build((facts.target_sm, facts.multiprocessors), || {
+        let unavailable = |_| IsaLegalityError::CatalogFactUnavailable;
+        let mut spec = target_for_sm(facts.target_sm).map_err(unavailable)?;
+        spec.multiprocessors = NonZeroU32::new(facts.multiprocessors);
+        PricedTarget::new(spec).map(std::sync::Arc::new).map_err(unavailable)
+    })
+}
+
+#[cfg(miri)]
+fn priced_target(facts: &NvidiaTargetFacts) -> Result<std::sync::Arc<PricedTarget>, IsaLegalityError> {
     let unavailable = |_| IsaLegalityError::CatalogFactUnavailable;
     let mut spec = target_for_sm(facts.target_sm).map_err(unavailable)?;
     spec.multiprocessors = NonZeroU32::new(facts.multiprocessors);
-    PricedTarget::new(spec).map_err(unavailable)
+    PricedTarget::new(spec).map(std::sync::Arc::new).map_err(unavailable)
 }
 
 fn score_launch<F, E>(
@@ -1634,9 +1649,12 @@ fn rank_dense_gemm_tiles(
                     requested_tile_k: tile_k,
                     ..req
                 };
-                let Ok((plan, b_swizzle)) = derive(asked)
-                else {
-                    continue;
+                let (plan, b_swizzle) = match derive(asked) {
+                    Ok(v) => v,
+                    // `raw_stage` strictly increases with `tile_k` for fixed `(tile_m, tile_n)`;
+                    // once a `tile_k` exceeds SMEM, no larger `tile_k` can fit.
+                    Err(GemmPlanError::SmemBudgetExceeded) if req.requested_tile_k == 0 => break,
+                    Err(_) => continue,
                 };
                 // Never drop hardware TMA when the planner's own tile uses TMA: `gemm_work` prices a
                 // staged operand's moves through shared memory, not its threads' issue of the copies.

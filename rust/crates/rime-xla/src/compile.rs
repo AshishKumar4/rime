@@ -7,9 +7,13 @@
 #![forbid(unsafe_code)]
 
 use std::path::Path;
+#[cfg(not(miri))]
+use std::sync::LazyLock;
 
 use rime_canon::framing::DigestWriter;
 use rime_facts::TargetSm;
+#[cfg(not(miri))]
+use rime_ptx::codegen::cache::Cache;
 use rime_ptx::codegen::gemm::GemmKernelKind;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::tma::BufferContract;
@@ -427,8 +431,21 @@ pub fn describe_custom_call_attributes(attrs: &str) -> Option<PlanDescription> {
     describe_plan_b64(plan_b64_val?)
 }
 
+#[cfg(not(miri))]
+static COMPILE_CACHE: LazyLock<Cache<Vec<u8>, CompiledKernel, ()>> = LazyLock::new(Cache::default);
+
 /// Compiles as [`compile_kernel`] does, for whoever launches the kernel by its own ABI.
 pub fn compile_kernel_with_abi(req: &CompileKernelRequest) -> Result<CompiledKernel, XlaError> {
+    #[cfg(not(miri))]
+    if std::env::var_os("RIME_AUDIT_DUMP").is_none()
+        && let Ok(encoded) = req.encode()
+    {
+        return COMPILE_CACHE.get_or_try_build(encoded, || compile_kernel_with_abi_uncached(req));
+    }
+    compile_kernel_with_abi_uncached(req)
+}
+
+fn compile_kernel_with_abi_uncached(req: &CompileKernelRequest) -> Result<CompiledKernel, XlaError> {
     let (inner, expected_scratch) = plan_config(&req.backend_config)?;
     let compiled = if inner.starts_with(MAGIC_STAGE4_ROWS_PLAN) {
         compile_rows_kernel(req)?

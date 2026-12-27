@@ -364,24 +364,29 @@ fn positive_i64_u128(v: Option<i64>) -> Option<u128> {
     v.filter(|&x| x > 0).map(|x| x as u128)
 }
 
+pub(crate) fn sku_core_geometry(facts: &NvgpuLeanFacts) -> Result<(u32, u32, u64), BoundsError> {
+    let sms = facts
+        .sms
+        .map(std::num::NonZeroU32::get)
+        .ok_or_else(|| BoundsError::InvalidModel(format!("facts for {:?} missing sms", facts.part)))?;
+    let smsps = facts
+        .smsps
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .ok_or_else(|| BoundsError::InvalidModel(format!("facts for {:?} missing smsps", facts.part)))?;
+    let clock_mhz = facts
+        .clock_mhz
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.round() as u64)
+        .filter(|&v| v > 0)
+        .ok_or_else(|| BoundsError::InvalidModel(format!("facts for {:?} missing clockMHz", facts.part)))?;
+    Ok((sms, smsps, clock_mhz))
+}
+
 impl SkuBounds {
     /// Constructs exact `NV.Bounds` capacities directly from parsed `nvgpu-lean` facts.
     pub fn from_facts(facts: &NvgpuLeanFacts) -> Result<Self, BoundsError> {
-        let sms = facts
-            .sms
-            .map(std::num::NonZeroU32::get)
-            .ok_or_else(|| BoundsError::InvalidModel(format!("facts for {:?} missing sms", facts.part)))?;
-        let smsps = facts
-            .smsps
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|&v| v > 0)
-            .ok_or_else(|| BoundsError::InvalidModel(format!("facts for {:?} missing smsps", facts.part)))?;
-        let clock_mhz = facts
-            .clock_mhz
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .map(|v| v.round() as u64)
-            .filter(|&v| v > 0)
-            .ok_or_else(|| BoundsError::InvalidModel(format!("facts for {:?} missing clockMHz", facts.part)))?;
+        let (sms, smsps, clock_mhz) = sku_core_geometry(facts)?;
 
         let clock_u = u128::from(clock_mhz);
         let sms_u = u128::from(sms);

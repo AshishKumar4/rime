@@ -6,7 +6,12 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(miri))]
+use std::sync::LazyLock;
+
 use rime_facts::TargetSm;
+#[cfg(not(miri))]
+use rime_ptx::codegen::cache::Cache;
 
 use crate::schema::{CompositeFamily, schema_for};
 use crate::stage4_families::{plan_stage4_decode_qsa_detailed, plan_stage4_family_composite_detailed};
@@ -97,7 +102,23 @@ impl PlanResult {
     }
 }
 
+#[cfg(not(miri))]
+static PLAN_CACHE: LazyLock<Cache<(Vec<u8>, bool), PlanResult, ()>> = LazyLock::new(Cache::default);
+
 fn dispatch_plan(req: &RegionPlanRequest, results_optional: bool) -> Result<PlanResult, XlaError> {
+    #[cfg(not(miri))]
+    if let Ok(encoded) = req.encode() {
+        return PLAN_CACHE.get_or_try_build((encoded, results_optional), || {
+            dispatch_plan_uncached(req, results_optional)
+        });
+    }
+    dispatch_plan_uncached(req, results_optional)
+}
+
+fn dispatch_plan_uncached(
+    req: &RegionPlanRequest,
+    results_optional: bool,
+) -> Result<PlanResult, XlaError> {
     let Some(schema) = schema_for(&req.composite_name) else {
         return Ok(PlanResult::declined(format!(
             "unsupported composite family {:?}",
