@@ -2916,10 +2916,29 @@ private theorem carry_register_bytes_spec (facts : codegen.legalize.NvidiaTarget
     cases facts.family <;> simp [WP.spec_ok]
   apply WP.spec_bind kind
   rintro ⟨fam, tmem⟩ ⟨hfam, htmem⟩
+  have owners : (if tmem then ok 64#u32 else ok 128#u32)
+      ⦃ n => n = (if tmem then 64#u32 else 128#u32) ⦄ := by
+    cases tmem <;> simp [WP.spec_ok]
+  apply WP.spec_bind owners
+  rintro n rfl
+  have reserve : (match decay with
+      | .None => ok 120#u32
+      | .PerHead => match fam with
+        | .AmpereAdaMmaSync => ok 128#u32
+        | .HopperWgmmaTma => ok 120#u32
+        | .BlackwellTcgen05Tmem => ok 120#u32
+        | .BlackwellConsumerMmaTma => ok 128#u32
+      | .PerKeyDim => ok 120#u32)
+      ⦃ n => n = (match fam, decay with
+        | .AmpereAdaMmaSync, .PerHead | .BlackwellConsumerMmaTma, .PerHead => 128#u32
+        | _, _ => 120#u32) ⦄ := by
+    cases fam <;> cases decay <;> simp [WP.spec_ok]
+  apply WP.spec_bind reserve
+  rintro fixed rfl
   change fam = facts.family at hfam
   change tmem = (match facts.family with | .BlackwellTcgen05Tmem => true | _ => false) at htmem
   subst fam tmem
-  cases facts.family <;> cases decay <;> simp only [bind_ok, ↓reduceIte, Bool.false_eq_true, Nat.reduceMul]
+  cases facts.family <;> cases decay <;> simp only [↓reduceIte, Bool.false_eq_true, Nat.reduceMul]
   all_goals
     step as ⟨i, hi⟩
     step as ⟨j, hj⟩
