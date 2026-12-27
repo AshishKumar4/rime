@@ -305,9 +305,9 @@ theorem owner_at (w : SplitWalk) (t i : ℕ) (hi : i < w.length t) :
     apply Nat.le_antisymm (Nat.find_min' exists_t at_t)
     by_contra! h
     have first : p (Nat.find exists_t) := Nat.find_spec exists_t
-    have early := mono (Nat.succ_le_of_lt h)
+    have early : w.start (Nat.find exists_t + 1) ≤ w.start t := mono (Nat.succ_le_of_lt h)
     unfold p at first
-    omega
+    exact Nat.not_lt_of_ge (early.trans (Nat.le_add_right _ i)) first
   unfold owner
   rw [dite_eq_left exists_t, least]
 
