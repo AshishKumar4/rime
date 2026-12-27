@@ -970,14 +970,12 @@ mod tests {
             composite_version: 1,
             target: b300,
             operands: vec![
-                bf16_desc(vec![1, 1024], vec![1, 0]),
-                bf16_desc(vec![512, 1024], vec![1, 0]),
+                bf16_desc(vec![4, 1024], vec![1, 0]),
+                TensorDesc { dtype: Dtype::Bf16, dims: vec![8, 512, 1024], minor_to_major: vec![2, 1, 0] },
+                TensorDesc { dtype: Dtype::S32, dims: vec![8], minor_to_major: vec![0] },
             ],
-            results: vec![bf16_desc(vec![1, 256], vec![1, 0])],
-            attrs: vec![
-                ("epilogue".into(), AttrValue::Str("geglu_packed".into())),
-                ("round_pre_act".into(), AttrValue::Bool(true)),
-            ],
+            results: vec![TensorDesc { dtype: Dtype::F32, dims: vec![8, 4, 2, 256], minor_to_major: vec![3, 2, 1, 0] }],
+            attrs: vec![("epilogue".into(), AttrValue::Str("swiglu_packed".into()))],
             has_inplace_accumulator: false,
         });
         assert_eq!(

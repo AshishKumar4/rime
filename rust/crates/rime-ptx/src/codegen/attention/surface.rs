@@ -2747,7 +2747,7 @@ pub(super) fn emit_gate_act(body: &mut Vec<String>, act: GateAct, slope: bool) {
                 body.push("mov.f32 %f_gd, %f_gs;".into());
             }
             crate::codegen::rows::primitives::emit_log1p_unit_f32(
-                body, "%f_gt0", "%f_gt1", "%f_gt1", "%f_gt2", "%p_gz", base2,
+                body, "%f_gt0", "%f_gt1", "%f_gt2", "%p_gz", base2,
             );
             body.extend(["max.f32 %f_ga, %f_gx, 0f00000000;".into(), "add.f32 %f_ga, %f_ga, %f_gt1;".into()]);
         }

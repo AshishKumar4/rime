@@ -536,23 +536,19 @@ pub fn emit_gate_act_f32(
     }
 }
 
-/// Cancellation-safe `dst = log1p(u)` (or `log2(1 + u)` when `base2` is true) for `u in [0, 1]`
-/// given precomputed `lu = 1 + u`, using Goldberg's identity: `u` (times `log2(e)` if `base2`)
-/// where `(1 + u) - 1 == 0`, else `log(1 + u) * (u / ((1 + u) - 1))`.
+/// Cancellation-safe in-place `lu = log1p(u)` (or `log2(1 + u)` when `base2` is true) for
+/// `u in [0, 1]` given precomputed `lu = 1 + u`, using Goldberg's identity: `u` (times `log2(e)` if
+/// `base2`) where `(1 + u) - 1 == 0`, else `log(1 + u) * (u / ((1 + u) - 1))`.
 ///
-/// `dst` may alias `lu` or `u`; `lu` and `tmp_du` must be distinct from `u` and each other.
+/// `u`, `lu`, and `tmp_du` must be distinct registers.
 pub(crate) fn emit_log1p_unit_f32(
     body: &mut Vec<String>,
     u: &str,
     lu: &str,
-    dst: &str,
     tmp_du: &str,
     pred: &str,
     base2: bool,
 ) {
-    debug_assert_ne!(u, lu, "emit_log1p_unit_f32 requires distinct u and lu");
-    debug_assert_ne!(u, tmp_du, "emit_log1p_unit_f32 requires distinct u and tmp_du");
-    debug_assert_ne!(lu, tmp_du, "emit_log1p_unit_f32 requires distinct lu and tmp_du");
     let ln2_bits = std::f32::consts::LN_2.to_bits();
     let log2e_bits = std::f32::consts::LOG2_E.to_bits();
 
@@ -566,9 +562,6 @@ pub(crate) fn emit_log1p_unit_f32(
     } else {
         body.push(format!("@!{pred} mul.f32 {lu}, {lu}, 0f{ln2_bits:08x};"));
         body.push(format!("@{pred} mov.f32 {lu}, {u};"));
-    }
-    if dst != lu {
-        body.push(format!("mov.f32 {dst}, {lu};"));
     }
 }
 
@@ -595,7 +588,7 @@ pub(crate) fn emit_softplus_f32(
     body.push(format!("mul.f32 {tmp_u}, {tmp_u}, 0f{neg_scale_bits:08x};"));
     body.push(format!("{ex2} {tmp_u}, {tmp_u};"));
     body.push(format!("add.f32 {tmp_lu}, {tmp_u}, 0f3f800000;"));
-    emit_log1p_unit_f32(body, tmp_u, tmp_lu, tmp_lu, tmp_du, pred, base2);
+    emit_log1p_unit_f32(body, tmp_u, tmp_lu, tmp_du, pred, base2);
     body.push(format!("max.f32 {dst}, {src}, 0f00000000;"));
     body.push(format!("add.f32 {dst}, {dst}, {tmp_lu};"));
 }
