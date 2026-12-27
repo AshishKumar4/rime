@@ -801,10 +801,10 @@ impl Parallelism {
     /// (Repetitions, depth) runs of the minimum split count. Distribute
     /// complete prefetch groups evenly and attach any leftover turns to
     /// one short piece. Even that piece issues a complete group.
-    pub fn stream_pieces(self, matrix: Buffer, depth: u64, columns: u64) -> Option<[(u64, u64); 3]> {
-        if depth.checked_mul(columns)? != matrix.count { return None; }
+    pub fn stream_pieces(self, matrix: Buffer, depth: u64, steps: u64, columns: u64) -> Option<[(u64, u64); 3]> {
+        if depth.checked_mul(steps)? != matrix.count { return None; }
         let StreamGrid { lanes, threads, .. } = self.stream_grid(matrix, columns)?;
-        let pieces = threads.div_ceil(columns / lanes);
+        let pieces = threads.div_ceil(steps / lanes);
         let (groups, tail) = (depth / write::AHEAD, depth % write::AHEAD);
         if groups < pieces { return None; }
         let (short, long) = (groups / pieces * write::AHEAD, groups % pieces);

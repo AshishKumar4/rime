@@ -1953,13 +1953,14 @@ fn a_split_projection_keeps_the_device_busy_through_its_merge() {
 #[test]
 fn streaming_columns_keep_a_full_window_in_flight() {
     use rime_facts::{bounds::SkuBounds, catalog::pinned_facts_for};
-    for (major, minor, sku, k, n, reduction) in [
-        (9, 0, "h100", 4096, 24576, false),
-        (9, 0, "h200", 4096, 24576, false),
-        (9, 0, "h100", 4097, 24578, false),
-        (9, 0, "h100", 1024, 65536, true),
-        (10, 0, "b200", 4096, 24576, false),
-        (10, 3, "b300", 4096, 24576, false),
+    for (major, minor, sku, k, n, batches) in [
+        (9, 0, "h100", 4096, 24576, None),
+        (9, 0, "h200", 4096, 24576, None),
+        (9, 0, "h100", 4097, 24578, None),
+        (9, 0, "h100", 1024, 65536, Some(1)),
+        (9, 0, "h100", 4096, 24578, Some(2)),
+        (10, 0, "b200", 4096, 24576, None),
+        (10, 3, "b300", 4096, 24576, None),
     ] {
         let mut device = DeviceTarget { sm_major: major, sm_minor: minor, ..B200 };
         let sm = device.to_target_sm().unwrap();
@@ -1969,10 +1970,12 @@ fn streaming_columns_keep_a_full_window_in_flight() {
         device.l2_bytes = part.l2_bytes.unwrap() as u64;
         let target = Target { device: Some(device), model: sku.into(), devices: vec![0], ..Target::default() };
         let mut maker = Maker::new(22);
-        let w = maker.param(Element::Bf16, &[k, n]);
-        let y = if reduction {
-            maker.reduce(0, w, &[0], Binary::Add, 0)
+        let steps = batches.unwrap_or(1) * n;
+        let y = if let Some(b) = batches {
+            let w = maker.param(Element::Bf16, &[b, k, n]);
+            maker.reduce(0, w, &[1], Binary::Add, 0)
         } else {
+            let w = maker.param(Element::Bf16, &[k, n]);
             let x = maker.param(Element::Bf16, &[1, k]);
             let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
             maker.op(0, Op::Dot(dot), &[x, w], (Element::Bf16, &[1, n]))
@@ -1987,7 +1990,7 @@ fn streaming_columns_keep_a_full_window_in_flight() {
             u64::from(bound.grid()[0]) * u64::from(abi.required_block[0])
         };
         let parallel = loops::LoopTarget::new(&device, Some(sku)).unwrap().parallelism();
-        let selected = parallel.stream_grid(Buffer { ty: Ty::Bf16, count: k * n }, n).unwrap();
+        let selected = parallel.stream_grid(Buffer { ty: Ty::Bf16, count: k * steps }, n).unwrap();
         let partials = plan.tensors[product.writes[0]].shape.count() as u64;
         let active = partials / selected.lanes;
         assert_eq!(grid(product), active.next_multiple_of(BLOCK));
@@ -1999,8 +2002,8 @@ fn streaming_columns_keep_a_full_window_in_flight() {
         assert!(covers(active, flight));
         assert!(required <= parallel.resident && !covers(required - BLOCK * u64::from(caps.sms), flight));
         assert!(!covers(parallel.resident, flight / 2));
-        assert!((required..required + n / selected.lanes).contains(&active), "{sm:?} {active} vs {required}");
-        assert_eq!(grid(merge), n.next_multiple_of(BLOCK));
+        assert!((required..required + steps / selected.lanes).contains(&active), "{sm:?} {active} vs {required}");
+        assert_eq!(grid(merge), steps.next_multiple_of(BLOCK));
     }
 }
 

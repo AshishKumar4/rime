@@ -1671,7 +1671,7 @@ impl Pass<'_, '_> {
         }
         let steps: u64 = dims.iter().product();
         let turn: Vec<Index> = (dims.len()..dims.len() + over.len()).map(Index::dim).collect();
-        let plan = self.fold_plan(inputs, &place(&own, &turn), dims.len(), count, steps);
+        let plan = self.fold_plan(inputs, &place(&own, &turn), dims, count, steps);
         let shared = plan.shared;
         let Some(SplitFold { across, runs }) = plan.split else {
             let to = Index::ravel(&own, dims);
@@ -1769,20 +1769,20 @@ impl Pass<'_, '_> {
     /// Select a cold matrix's issue grid before asking whether the
     /// fold fits inside a consuming launch. Its depth alone says
     /// nothing about the number of bytes it must stream.
-    fn fold_plan(&self, inputs: &[Value], places: &[Vec<Index>], own: usize, count: u64, steps: u64) -> FoldPlan {
-        let largest = inputs.iter().zip(places).max_by_key(|(input, _)| self.shape(**input).bytes());
-        let along = |at: &Index| own.checked_sub(1).is_some_and(|last| at.counters() == [last]);
-        let across = largest.is_some_and(|(_, at)| at.last().is_some_and(along));
+    fn fold_plan(&self, inputs: &[Value], places: &[Vec<Index>], own: &[u64], count: u64, steps: u64) -> FoldPlan {
+        let addresses: Vec<_> = inputs.iter().zip(places)
+            .map(|(&value, at)| Index::ravel(at, &self.shape(value).dims)).collect();
+        let row = inputs.iter().zip(&addresses).max_by_key(|(input, _)| self.shape(**input).bytes())
+            .and_then(|(&value, at)| Some((self.shape(value), at.row_width(own, &addresses)?)));
+        let across = row.is_some();
         let parallel = self.fuser.parallel;
         let shared = self.shared((count, steps), across);
         let lanes = if shared { WARP } else { 1 };
         let alone = count.saturating_mul(steps).div_ceil(parallel.resident);
         let limit = alone.max(FOLD) * lanes;
-        let stream = largest.and_then(|(&value, _)| {
-            if !across { return None; }
-            let shape = self.shape(value);
+        let stream = row.and_then(|(shape, columns)| {
             let matrix = Buffer { ty: stored(shape.element)?, count: shape.count() as u64 };
-            parallel.stream_pieces(matrix, count, steps)
+            parallel.stream_pieces(matrix, count, steps, columns)
         });
         let split = if let Some(runs) = stream {
             (runs.iter().map(|(n, _)| n).sum::<u64>() > 1).then_some(SplitFold { across, runs })
@@ -1844,7 +1844,7 @@ impl Pass<'_, '_> {
             let (own, then) = (open.dims[..rows].to_vec(), open.dims[rows..].to_vec());
             let (steps, after) = (own.iter().product::<u64>(), then.iter().product::<u64>());
             let turn: Vec<Index> = (rows..rows + over.len()).map(Index::dim).collect();
-            let FoldPlan { shared, limit, split } = self.fold_plan(&inputs, &place(&at, &turn), rows, count, steps);
+            let FoldPlan { shared, limit, split } = self.fold_plan(&inputs, &place(&at, &turn), &own, count, steps);
             let Group { asks, results, updates, .. } = &self.groups[group];
             let more = inputs.iter().chain(&inits).filter(|value| !asks.contains(value)).count();
             let few = asks.len() - 1 + more + results.len() <= MOST_BUFFERS;
