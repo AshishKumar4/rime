@@ -279,36 +279,79 @@ def test_canonical_parameter_key_and_plain_key_cover_enums_dataclasses_cycles_an
         a: int
         b: int = dataclasses.field(init=False)
 
-    k_red, p_red = rime.canonical_parameter_key(Color.RED)
-    k_blue, p_blue = rime.canonical_parameter_key(Color.BLUE)
-    k_other, p_other = rime.canonical_parameter_key(OtherColor.RED)
-    assert p_red and p_blue and p_other
+    @dataclasses.dataclass(eq=False)
+    class IdentityBox:
+        x: int
+
+    @dataclasses.dataclass(eq=False)
+    class CustomEqBox:
+        x: int
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, CustomEqBox) and self.x == other.x
+
+        def __hash__(self) -> int:
+            return hash(self.x)
+
+    @dataclasses.dataclass
+    class SlottedExtra:
+        __slots__ = ("x", "_cache")
+        x: int
+
+        def __post_init__(self) -> None:
+            self._cache = 99
+
+    dom = "test.param.v1"
+    k_red, o_red = rime.canonical_parameter_key(Color.RED, domain=dom)
+    k_blue, o_blue = rime.canonical_parameter_key(Color.BLUE, domain=dom)
+    k_other, o_other = rime.canonical_parameter_key(OtherColor.RED, domain=dom)
+    assert o_red == () and o_blue == () and o_other == ()
     assert len({k_red, k_blue, k_other}) == 3
-    assert rime.plain_key(Color.RED) is not None
+    assert rime.plain_key(Color.RED, domain=dom) is not None
 
     # Dict and set order do not change keys; unset dataclass fields stay distinct from `None`.
-    d1, p1 = rime.canonical_parameter_key({"a": 1, "b": {2, 3}, "c": Color.RED})
-    d2, p2 = rime.canonical_parameter_key({"c": Color.RED, "b": {3, 2}, "a": 1})
-    assert p1 and p2 and d1 == d2
+    d1, o1 = rime.canonical_parameter_key({"a": 1, "b": {2, 3}, "c": Color.RED}, domain=dom)
+    d2, o2 = rime.canonical_parameter_key({"c": Color.RED, "b": {3, 2}, "a": 1}, domain=dom)
+    assert o1 == () and o2 == () and d1 == d2
     r_unset = UnsetRecord(1)
     r_none = UnsetRecord(1)
     r_none.b = None  # type: ignore[assignment]
-    assert rime.canonical_parameter_key(r_unset) != rime.canonical_parameter_key(r_none)
+    assert rime.canonical_parameter_key(r_unset, domain=dom) != rime.canonical_parameter_key(r_none, domain=dom)
 
-    # Cycles preserve shape without overflowing; object-dtype arrays and unknown objects mark non-portable.
+    # Identity-compared dataclasses, custom-eq dataclasses, and dataclasses with extra
+    # undeclared `__dict__` / `__slots__` attributes are non-portable and return themselves in `opaques`.
+    ib1, ib2 = IdentityBox(1), IdentityBox(1)
+    assert rime.plain_key(ib1, domain=dom) is None
+    _, o_ib1 = rime.canonical_parameter_key(ib1, domain=dom)
+    _, o_ib2 = rime.canonical_parameter_key(ib2, domain=dom)
+    assert o_ib1 == (ib1,) and o_ib2 == (ib2,) and o_ib1[0] is not o_ib2[0]
+    k_pair_same, o_pair_same = rime.canonical_parameter_key([ib1, ib1], domain=dom)
+    k_pair_diff, o_pair_diff = rime.canonical_parameter_key([ib1, ib2], domain=dom)
+    assert k_pair_same != k_pair_diff and o_pair_same == (ib1,) and o_pair_diff == (ib1, ib2)
+
+    assert rime.plain_key(CustomEqBox(1), domain=dom) is None
+    assert rime.plain_key(SlottedExtra(1), domain=dom) is None
+    r_extra = UnsetRecord(1)
+    r_extra.b = 2
+    r_extra.extra_attr = "hidden"  # type: ignore[attr-defined]
+    assert rime.plain_key(r_extra, domain=dom) is None
+
+    # Cycles preserve shape without overflowing; object-dtype arrays and unknown objects return opaques.
     ring1: list = [1]
     ring1.append(ring1)
     ring2: list = [1]
     ring2.append(ring2)
-    assert rime.canonical_parameter_key(ring1) == rime.canonical_parameter_key(ring2)
+    assert rime.canonical_parameter_key(ring1, domain=dom) == rime.canonical_parameter_key(ring2, domain=dom)
 
     obj_arr = np.array([object()], dtype=object)
-    _, p_obj = rime.canonical_parameter_key(obj_arr)
-    assert not p_obj and rime.plain_key(obj_arr) is None
+    _, o_obj = rime.canonical_parameter_key(obj_arr, domain=dom)
+    assert len(o_obj) == 1 and o_obj[0] is obj_arr and rime.plain_key(obj_arr, domain=dom) is None
 
-    token = Opaque()
-    k_unres, p_unres = rime.canonical_parameter_key([token])
-    assert not p_unres and rime.plain_key([token]) is None
+    token, token2 = Opaque(), Opaque()
+    k_unres, o_unres = rime.canonical_parameter_key([token], domain=dom)
+    _, o_unres2 = rime.canonical_parameter_key([token2], domain=dom)
+    assert o_unres == (token,) and o_unres2 == (token2,) and o_unres[0] is not o_unres2[0]
+    assert rime.plain_key([token], domain=dom) is None
 
     seen_resolves: list[object] = []
 
@@ -318,14 +361,15 @@ def test_canonical_parameter_key_and_plain_key_cover_enums_dataclasses_cycles_an
             return ("resolved_opaque", 42)
         raise TypeError("unknown")
 
-    k_res, p_res = rime.canonical_parameter_key([token, token], resolve=resolve_opaque)
-    assert p_res and k_res != k_unres and len(seen_resolves) == 1
+    k_res, o_res = rime.canonical_parameter_key([token, token], domain=dom, resolve=resolve_opaque)
+    assert o_res == () and k_res != k_unres and len(seen_resolves) == 1
 
     class UnknownObj:
         pass
 
-    _, p_fail = rime.canonical_parameter_key(UnknownObj(), resolve=resolve_opaque)
-    assert not p_fail
+    u_obj = UnknownObj()
+    _, o_fail = rime.canonical_parameter_key(u_obj, domain=dom, resolve=resolve_opaque)
+    assert o_fail == (u_obj,)
 
     # `StatedWalk(..., jax_values=True)` handles `enum.Enum` natively without consulting `ask`.
     asked_enums: list[object] = []
@@ -348,22 +392,23 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
     import jax.numpy as jnp
     from jax.sharding import AbstractMesh, AxisType, Mesh, NamedSharding, PartitionSpec
 
+    dom = "test.jax.v1"
     closed = jax.make_jaxpr(lambda x, y: jnp.sin(x) + y * 2.0)(
         jnp.ones((4, 8), jnp.float32), jnp.ones((4, 8), jnp.float32)
     )
-    k_closed, p_closed = rime.canonical_parameter_key(closed)
-    k_open, p_open = rime.canonical_parameter_key(closed.jaxpr)
-    assert p_closed and p_open
+    k_closed, o_closed = rime.canonical_parameter_key(closed, domain=dom)
+    k_open, o_open = rime.canonical_parameter_key(closed.jaxpr, domain=dom)
+    assert o_closed == () and o_open == ()
     if closed.jaxpr is not closed:
         assert k_closed != k_open
-    assert rime.plain_key(closed) is not None
+    assert rime.plain_key(closed, domain=dom) is not None
 
     # ClosedJaxpr captured constants distinguish otherwise identical bodies.
     c1 = jnp.asarray([1.0, 2.0, 3.0, 4.0], jnp.float32)
     c2 = jnp.asarray([1.0, 2.0, 3.0, 5.0], jnp.float32)
     with_c1 = jax.make_jaxpr(lambda x: x + c1)(jnp.ones((4,), jnp.float32))
     with_c2 = jax.make_jaxpr(lambda x: x + c2)(jnp.ones((4,), jnp.float32))
-    assert rime.canonical_parameter_key(with_c1) != rime.canonical_parameter_key(with_c2)
+    assert rime.canonical_parameter_key(with_c1, domain=dom) != rime.canonical_parameter_key(with_c2, domain=dom)
 
     # Equivalent traced bodies hash identically; different arithmetic hashes apart.
     closed2 = jax.make_jaxpr(lambda a, b: jnp.sin(a) + b * 2.0)(
@@ -372,21 +417,21 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
     closed_diff = jax.make_jaxpr(lambda a, b: jnp.cos(a) + b * 2.0)(
         jnp.ones((4, 8), jnp.float32), jnp.ones((4, 8), jnp.float32)
     )
-    assert rime.canonical_parameter_key(closed) == rime.canonical_parameter_key(closed2)
-    assert rime.canonical_parameter_key(closed) != rime.canonical_parameter_key(closed_diff)
+    assert rime.canonical_parameter_key(closed, domain=dom) == rime.canonical_parameter_key(closed2, domain=dom)
+    assert rime.canonical_parameter_key(closed, domain=dom) != rime.canonical_parameter_key(closed_diff, domain=dom)
 
     # `sized=False` equates AbstractMeshes of different axis sizes; `placed=False` equates placements.
     m1 = AbstractMesh((2,), ("data",), axis_types=(AxisType.Explicit,))
     m2 = AbstractMesh((4,), ("data",), axis_types=(AxisType.Explicit,))
-    assert rime.canonical_parameter_key(m1, sized=True) != rime.canonical_parameter_key(m2, sized=True)
-    assert rime.canonical_parameter_key(m1, sized=False) == rime.canonical_parameter_key(m2, sized=False)
+    assert rime.canonical_parameter_key(m1, domain=dom, sized=True) != rime.canonical_parameter_key(m2, domain=dom, sized=True)
+    assert rime.canonical_parameter_key(m1, domain=dom, sized=False) == rime.canonical_parameter_key(m2, domain=dom, sized=False)
 
     s1 = NamedSharding(m1, PartitionSpec("data", None))
     s2 = NamedSharding(m2, PartitionSpec(None, "data"))
     a1 = jax.core.ShapedArray((8, 16), jnp.float32, sharding=s1)
     a2 = jax.core.ShapedArray((8, 16), jnp.float32, sharding=s2)
-    assert rime.canonical_parameter_key(a1, placed=True) != rime.canonical_parameter_key(a2, placed=True)
-    assert rime.canonical_parameter_key(a1, placed=False) == rime.canonical_parameter_key(a2, placed=False)
+    assert rime.canonical_parameter_key(a1, domain=dom, placed=True) != rime.canonical_parameter_key(a2, domain=dom, placed=True)
+    assert rime.canonical_parameter_key(a1, domain=dom, placed=False) == rime.canonical_parameter_key(a2, domain=dom, placed=False)
 
     # `StatedWalk(..., jax_values=True, here=True)` walks live Mesh, NamedSharding, Device, and arrays.
     live_mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
@@ -405,11 +450,61 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
         nonlocal seen_tracer_refused
         with pytest.raises(Refused, match="tracer"):
             w_here.digest(x, "v", ROOT)
-        assert rime.plain_key(x) is None
+        assert rime.plain_key(x, domain=dom) is None
         seen_tracer_refused = True
         return x
 
     jax.eval_shape(trace_check, jax.ShapeDtypeStruct((4,), jnp.float32))
     assert seen_tracer_refused
+
+    # `HiPrim` functions: only `stated_functions` subclasses invoke `stated()`; only `unstated`
+    # falls back to opaque; unexpected errors propagate strictly.
+    from jax._src.hijax import HiPrim
+
+    class UnstatedErr(Exception):
+        pass
+
+    class StatedBase:
+        pass
+
+    class PlainHi(HiPrim):
+        def __init__(self, fn):
+            self.in_avals = ()
+            self.out_aval = a1
+            self.params = {"fn": fn}
+
+    class GoodHi(HiPrim, StatedBase):
+        def __init__(self, fn, mode):
+            self.in_avals = ()
+            self.out_aval = a1
+            self.params = {"fn": fn}
+            self._mode = mode
+
+        def stated(self, fn, at):
+            if self._mode == "ok":
+                return f"stated:{fn.__name__}@{at}"
+            if self._mode == "unstated":
+                raise UnstatedErr("local")
+            raise RuntimeError("boom")
+
+    def sample_fn(x):
+        return x
+
+    _, o_plain_hi = rime.canonical_parameter_key(
+        PlainHi(sample_fn), domain=dom, stated_functions=StatedBase, unstated=UnstatedErr
+    )
+    assert o_plain_hi == (sample_fn,)
+    _, o_good_hi = rime.canonical_parameter_key(
+        GoodHi(sample_fn, "ok"), domain=dom, stated_functions=StatedBase, unstated=UnstatedErr
+    )
+    assert o_good_hi == ()
+    _, o_unstated_hi = rime.canonical_parameter_key(
+        GoodHi(sample_fn, "unstated"), domain=dom, stated_functions=StatedBase, unstated=UnstatedErr
+    )
+    assert o_unstated_hi == (sample_fn,)
+    with pytest.raises(RuntimeError, match="boom"):
+        rime.canonical_parameter_key(
+            GoodHi(sample_fn, "boom"), domain=dom, stated_functions=StatedBase, unstated=UnstatedErr
+        )
 
 

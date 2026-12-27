@@ -987,6 +987,8 @@ class StatedWalk(Generic[_Entry]):
         sized: bool = True,
         placed: bool = True,
         here: bool = False,
+        stated_functions: type | None = None,
+        unstated: type[BaseException] | None = None,
     ) -> None: ...
     def digest(self, value: object, at: str, entry: _Entry) -> tuple[str, dict[str, int]]: ...
     def config_key(self, domain: str, value: object, at: str, entry: _Entry) -> str: ...
@@ -994,17 +996,21 @@ class StatedWalk(Generic[_Entry]):
 def canonical_parameter_key(
     value: object,
     *,
+    domain: str,
     sized: bool = True,
     placed: bool = True,
     resolve: Callable[[object], object] | None = None,
-    domain: str = "dew.param.v1",
-) -> tuple[str, bool]: ...
+    stated_functions: type | None = None,
+    unstated: type[BaseException] | None = None,
+) -> tuple[str, tuple[object, ...]]: ...
 def plain_key(
     value: object,
     *,
+    domain: str,
     sized: bool = True,
     placed: bool = True,
-    domain: str = "dew.plain.v1",
+    stated_functions: type | None = None,
+    unstated: type[BaseException] | None = None,
 ) -> str | None: ...
 def canonical_key(domain: str, value: object) -> str: ...
 def blake3_array_fingerprint(dtype: str, shape: Sequence[int], raw_bytes: bytes) -> str: ...

@@ -106,6 +106,8 @@ pub struct StatedWalk {
     record_fields: Py<PyAny>,
     known: Py<PyAny>,
     refused: Py<PyType>,
+    stated_functions: Option<Py<PyAny>>,
+    unstated: Option<Py<PyType>>,
     flags: WalkFlags,
 }
 
@@ -123,6 +125,8 @@ impl StatedWalk {
         sized = true,
         placed = true,
         here = false,
+        stated_functions = None,
+        unstated = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -135,12 +139,16 @@ impl StatedWalk {
         sized: bool,
         placed: bool,
         here: bool,
+        stated_functions: Option<Py<PyAny>>,
+        unstated: Option<Py<PyType>>,
     ) -> Self {
         Self {
             ask,
             record_fields,
             known,
             refused,
+            stated_functions,
+            unstated,
             flags: WalkFlags { unordered, jax_values, sized, placed, here },
         }
     }
@@ -177,42 +185,82 @@ impl StatedWalk {
 }
 
 /// Canonical domain-separated BLAKE3 hex key of `value` (including `Jaxpr`/`ClosedJaxpr`, JAX
-/// library values, dataclasses, enums, NumPy arrays/scalars, and unordered containers) plus a
-/// portability boolean (`false` if any object lacked a portable representation or `resolve` raised
-/// `TypeError`).
+/// library values, dataclasses, enums, NumPy arrays/scalars, and unordered containers) paired with
+/// the ordered tuple of process-local opaque objects encountered (empty iff portable across
+/// processes). Each distinct opaque object receives a unique slot in the digest and is retained in
+/// the returned tuple so callers hold strong references and never confuse non-portable entries.
 #[pyfunction]
-#[pyo3(signature = (value, *, sized = true, placed = true, resolve = None, domain = "dew.param.v1"))]
-fn canonical_parameter_key(
-    py: Python<'_>,
-    value: Bound<'_, PyAny>,
+#[pyo3(signature = (
+    value,
+    *,
+    domain,
+    sized = true,
+    placed = true,
+    resolve = None,
+    stated_functions = None,
+    unstated = None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn canonical_parameter_key<'py>(
+    py: Python<'py>,
+    value: Bound<'py, PyAny>,
+    domain: &str,
     sized: bool,
     placed: bool,
-    resolve: Option<Bound<'_, PyAny>>,
-    domain: &str,
-) -> PyResult<(String, bool)> {
-    let mut walk = Walk::for_param_key(py, sized, placed, resolve, false)?;
+    resolve: Option<Bound<'py, PyAny>>,
+    stated_functions: Option<Bound<'py, PyAny>>,
+    unstated: Option<Bound<'py, PyType>>,
+) -> PyResult<(String, Bound<'py, PyTuple>)> {
+    let mut walk = Walk::for_param_key(
+        py,
+        sized,
+        placed,
+        resolve,
+        stated_functions,
+        unstated,
+        false,
+    )?;
     let root_at = PyString::new(py, "value");
     let root_entry = (py.None(), PyFrozenSet::empty(py)?).into_pyobject(py)?.into_any();
     let root = walk.run(value, root_at, root_entry)?;
-    let portable = walk.is_portable();
+    let opaques = walk.take_opaques(py)?;
     let key = ConfigKey::derive(domain, &walk.arena, root)
         .map_err(val_err)?
         .to_hex();
-    Ok((key, portable))
+    Ok((key, opaques))
 }
 
-/// Portable canonical BLAKE3 hex key of `value`, or `None` if any reachable part requires local
-/// process identity (tracers, non-addressable arrays, object-dtype arrays, unknown objects).
+/// Portable canonical BLAKE3 hex key of `value` under `domain`, or `None` if any reachable part
+/// requires local process identity (tracers, non-addressable arrays, object-dtype arrays,
+/// identity-compared or extra-state dataclasses, unstated functions, or unknown objects).
 #[pyfunction]
-#[pyo3(signature = (value, *, sized = true, placed = true, domain = "dew.plain.v1"))]
+#[pyo3(signature = (
+    value,
+    *,
+    domain,
+    sized = true,
+    placed = true,
+    stated_functions = None,
+    unstated = None,
+))]
 fn plain_key(
     py: Python<'_>,
     value: Bound<'_, PyAny>,
+    domain: &str,
     sized: bool,
     placed: bool,
-    domain: &str,
+    stated_functions: Option<Bound<'_, PyAny>>,
+    unstated: Option<Bound<'_, PyType>>,
 ) -> PyResult<Option<String>> {
-    let mut walk = Walk::for_param_key(py, sized, placed, None, true)?;
+    let mut walk = Walk::for_param_key(
+        py,
+        sized,
+        placed,
+        None,
+        stated_functions,
+        unstated,
+        true,
+    )?;
     let root_at = PyString::new(py, "value");
     let root_entry = (py.None(), PyFrozenSet::empty(py)?).into_pyobject(py)?.into_any();
     let root = walk.run(value, root_at, root_entry)?;
@@ -294,10 +342,11 @@ impl Drop for At<'_> {
     }
 }
 
-/// A value to state, or a node of the walk's own over values to state (a mapping's entry, a field).
+/// A value to state, a synthetic node of the walk's own, or an already-allocated node id.
 enum Item<'py> {
     Value(Bound<'py, PyAny>),
     Synthetic(NodeKind, Vec<u8>, Vec<Child<'py>>),
+    Ready(NodeId),
 }
 
 struct Child<'py> {
@@ -331,7 +380,7 @@ struct Numpy<'py> {
     contiguous: Bound<'py, PyAny>,
 }
 
-/// JAX's types and helpers, loaded only when `jax_values=True` and `jax` is already imported.
+/// JAX's types and helpers, loaded strictly when `jax_values=True` and `jax` is already imported.
 struct Jax<'py> {
     array_cls: Bound<'py, PyAny>,
     device_cls: Bound<'py, PyAny>,
@@ -348,11 +397,11 @@ struct Jax<'py> {
     partition_spec_cls: Bound<'py, PyAny>,
     sharding_cls: Bound<'py, PyAny>,
     is_single_device_sharding: Bound<'py, PyAny>,
-    layout_cls: Option<Bound<'py, PyAny>>,
-    layout_auto: Option<Bound<'py, PyAny>>,
+    layout_cls: Bound<'py, PyAny>,
+    layout_auto: Bound<'py, PyAny>,
     input_effect_cls: Bound<'py, PyAny>,
-    hi_prim_cls: Option<Bound<'py, PyAny>>,
-    typed_literal_types: Vec<Bound<'py, PyAny>>,
+    hi_prim_cls: Bound<'py, PyAny>,
+    typed_literal_types: [Bound<'py, PyAny>; 4],
     prng_key_dtype: Bound<'py, PyAny>,
     issubdtype: Bound<'py, PyAny>,
     key_data: Bound<'py, PyAny>,
@@ -374,26 +423,16 @@ impl<'py> Jax<'py> {
         let jax_dtypes = py.import("jax.dtypes")?;
         let jax_random = py.import("jax.random")?;
         let jax_config = py.import("jax._src.config")?;
-        let (layout_cls, layout_auto) = match py.import("jax.experimental.layout") {
-            Ok(mod_layout) => {
-                let cls = mod_layout.getattr("Layout")?;
-                let auto = cls.getattr("AUTO").ok();
-                (Some(cls), auto)
-            }
-            Err(_) => (None, None),
-        };
-        let hi_prim_cls = py
-            .import("jax._src.hijax")
-            .ok()
-            .and_then(|m| m.getattr("HiPrim").ok());
-        let mut typed_literal_types = Vec::new();
-        if let Ok(lit_mod) = py.import("jax._src.literals") {
-            for attr in ["TypedNdArray", "TypedInt", "TypedFloat", "TypedComplex"] {
-                if let Ok(cls) = lit_mod.getattr(attr) {
-                    typed_literal_types.push(cls);
-                }
-            }
-        }
+        let layout_cls = py.import("jax.experimental.layout")?.getattr("Layout")?;
+        let layout_auto = layout_cls.getattr("AUTO")?;
+        let hi_prim_cls = py.import("jax._src.hijax")?.getattr("HiPrim")?;
+        let lit_mod = py.import("jax._src.literals")?;
+        let typed_literal_types = [
+            lit_mod.getattr("TypedNdArray")?,
+            lit_mod.getattr("TypedInt")?,
+            lit_mod.getattr("TypedFloat")?,
+            lit_mod.getattr("TypedComplex")?,
+        ];
         let function_type = py.import("types")?.getattr("FunctionType")?;
         Ok(Some(Self {
             array_cls: jax.getattr("Array")?,
@@ -425,6 +464,17 @@ impl<'py> Jax<'py> {
     }
 }
 
+#[derive(Clone)]
+enum RecordSpec<'py> {
+    NotRecord,
+    IdentityOnly,
+    Fields {
+        names: Rc<[Bound<'py, PyString>]>,
+        field_names: Rc<HashSet<String>>,
+        has_dict_in_mro: bool,
+    },
+}
+
 enum KeyMode<'py> {
     Ask {
         ask: Bound<'py, PyAny>,
@@ -437,10 +487,12 @@ enum KeyMode<'py> {
         resolve: Option<Bound<'py, PyAny>>,
         dc_is_dataclass: Bound<'py, PyAny>,
         dc_fields: Bound<'py, PyAny>,
+        object_eq: Bound<'py, PyAny>,
         resolved: HashMap<usize, Bound<'py, PyAny>>,
         resolving: HashSet<usize>,
         fail_fast_opaque: bool,
-        portable: bool,
+        opaques: Vec<Bound<'py, PyAny>>,
+        opaque_slots: HashMap<usize, u32>,
     },
 }
 
@@ -448,6 +500,8 @@ struct Walk<'py> {
     py: Python<'py>,
     mode: KeyMode<'py>,
     flags: WalkFlags,
+    stated_functions: Option<Bound<'py, PyAny>>,
+    unstated: Option<Bound<'py, PyType>>,
     known: HashMap<usize, Bound<'py, PyAny>>,
     mapping: Bound<'py, PyAny>,
     partial: Bound<'py, PyAny>,
@@ -460,8 +514,8 @@ struct Walk<'py> {
     pinned: Vec<Bound<'py, PyAny>>,
     contexts: Bound<'py, PyDict>,
     entries: HashMap<(bool, usize), u64>,
-    /// Each class met, by its identity, with the fields its instances are stated by.
-    records: HashMap<usize, Option<Rc<[Bound<'py, PyString>]>>>,
+    /// Each class met, by its identity, with its record specification.
+    records: HashMap<usize, RecordSpec<'py>>,
     slots: Vec<Vec<NodeId>>,
     stack: Vec<Frame<'py>>,
 }
@@ -484,6 +538,8 @@ impl<'py> Walk<'py> {
         py: Python<'py>,
         mode: KeyMode<'py>,
         flags: WalkFlags,
+        stated_functions: Option<Bound<'py, PyAny>>,
+        unstated: Option<Bound<'py, PyType>>,
         known: HashMap<usize, Bound<'py, PyAny>>,
     ) -> PyResult<Self> {
         let modules_any = py.import("sys")?.getattr("modules")?;
@@ -498,7 +554,7 @@ impl<'py> Walk<'py> {
             (None, None)
         };
         Ok(Self {
-            py, mode, flags, known,
+            py, mode, flags, stated_functions, unstated, known,
             mapping: py.import("collections.abc")?.getattr("Mapping")?,
             partial: py.import("functools")?.getattr("partial")?,
             enum_cls, numpy, jax,
@@ -527,6 +583,8 @@ impl<'py> Walk<'py> {
                 leaves: HashMap::new(),
             },
             spec.flags,
+            spec.stated_functions.as_ref().map(|v| v.bind(py).clone()),
+            spec.unstated.as_ref().map(|v| v.bind(py).clone()),
             known,
         )
     }
@@ -536,21 +594,28 @@ impl<'py> Walk<'py> {
         sized: bool,
         placed: bool,
         resolve: Option<Bound<'py, PyAny>>,
+        stated_functions: Option<Bound<'py, PyAny>>,
+        unstated: Option<Bound<'py, PyType>>,
         fail_fast_opaque: bool,
     ) -> PyResult<Self> {
         let dc = py.import("dataclasses")?;
+        let object_eq = py.import("builtins")?.getattr("object")?.getattr("__eq__")?;
         Self::with_mode(
             py,
             KeyMode::Param {
                 resolve,
                 dc_is_dataclass: dc.getattr("is_dataclass")?,
                 dc_fields: dc.getattr("fields")?,
+                object_eq,
                 resolved: HashMap::new(),
                 resolving: HashSet::new(),
                 fail_fast_opaque,
-                portable: true,
+                opaques: Vec::new(),
+                opaque_slots: HashMap::new(),
             },
             WalkFlags { unordered: true, jax_values: true, sized, placed, here: false },
+            stated_functions,
+            unstated,
             HashMap::new(),
         )
     }
@@ -558,7 +623,14 @@ impl<'py> Walk<'py> {
     fn is_portable(&self) -> bool {
         match &self.mode {
             KeyMode::Ask { .. } => true,
-            KeyMode::Param { portable, .. } => *portable,
+            KeyMode::Param { opaques, .. } => opaques.is_empty(),
+        }
+    }
+
+    fn take_opaques(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        match &mut self.mode {
+            KeyMode::Ask { .. } => Ok(PyTuple::empty(py)),
+            KeyMode::Param { opaques, .. } => PyTuple::new(py, std::mem::take(opaques)),
         }
     }
 
@@ -567,9 +639,9 @@ impl<'py> Walk<'py> {
             &self.mode,
             KeyMode::Param {
                 fail_fast_opaque: true,
-                portable: false,
+                opaques,
                 ..
-            }
+            } if !opaques.is_empty()
         )
     }
 
@@ -623,24 +695,42 @@ impl<'py> Walk<'py> {
         self.arena.alloc_node(kind, payload).map_err(val_err)
     }
 
-    /// Marks the walk non-portable in `Param` mode (returning an `OpaqueRef` node), or raises the
-    /// configured refusal error in `Ask` mode.
+    /// Marks the walk non-portable in `Param` mode (assigning a per-instance slot in `opaques` and
+    /// returning an `OpaqueRef` node), or raises the configured refusal error in `Ask` mode.
     fn refuse_or_opaque(
         &mut self,
         value: &Bound<'py, PyAny>,
         message: String,
     ) -> PyResult<NodeId> {
-        match &mut self.mode {
-            KeyMode::Ask { refused, .. } => Err(PyErr::from_type(refused.clone(), message)),
-            KeyMode::Param { portable, .. } => {
-                *portable = false;
-                if self.aborted() {
+        let slot = match &mut self.mode {
+            KeyMode::Ask { refused, .. } => return Err(PyErr::from_type(refused.clone(), message)),
+            KeyMode::Param {
+                fail_fast_opaque,
+                opaques,
+                opaque_slots,
+                ..
+            } => {
+                if *fail_fast_opaque {
+                    if opaques.is_empty() {
+                        opaques.push(value.clone());
+                    }
                     return Ok(NodeId(0));
                 }
-                let path = type_path(&value.get_type())?;
-                self.alloc(NodeKind::OpaqueRef, path.as_bytes())
+                let ptr = value.as_ptr() as usize;
+                match opaque_slots.get(&ptr) {
+                    Some(&slot) => slot,
+                    None => {
+                        let slot = opaques.len() as u32;
+                        opaques.push(value.clone());
+                        opaque_slots.insert(ptr, slot);
+                        slot
+                    }
+                }
             }
-        }
+        };
+        let path = type_path(&value.get_type())?;
+        let payload = format!("{path}\0{slot}");
+        self.alloc(NodeKind::OpaqueRef, payload.as_bytes())
     }
 
     /// The context `entry` names, read with or without `known`, as the walk's interning keys it:
@@ -748,6 +838,7 @@ impl<'py> Walk<'py> {
     fn visit(&mut self, child: Child<'py>, use_known: bool) -> PyResult<NodeId> {
         let Child { item, at, entry } = child;
         let value = match item {
+            Item::Ready(node) => return Ok(node),
             Item::Synthetic(kind, payload, children) => {
                 let node = self.alloc(kind, &payload)?;
                 self.push(node, children, use_known);
@@ -970,41 +1061,112 @@ impl<'py> Walk<'py> {
         let key = kind.as_ptr() as usize;
         let is_param_mode = matches!(self.mode, KeyMode::Param { .. });
         if !self.records.contains_key(&key) {
-            let names = match &self.mode {
+            let spec = match &self.mode {
                 KeyMode::Ask { record_fields, .. } => {
                     let named = record_fields.call1((&kind,))?;
                     if named.is_none() {
-                        None
+                        RecordSpec::NotRecord
                     } else {
                         let mut names = Vec::new();
                         for name in named.try_iter()? {
                             names.push(name?.downcast_into::<PyString>()?);
                         }
-                        Some(Rc::from(names))
+                        RecordSpec::Fields {
+                            names: Rc::from(names),
+                            field_names: Rc::new(HashSet::new()),
+                            has_dict_in_mro: false,
+                        }
                     }
                 }
                 KeyMode::Param {
                     dc_is_dataclass,
                     dc_fields,
+                    object_eq,
                     ..
                 } => {
                     if dc_is_dataclass.call1((&kind,))?.is_truthy()? {
-                        let mut names = Vec::new();
-                        for field in dc_fields.call1((&kind,))?.try_iter()? {
-                            names.push(field?.getattr("name")?.downcast_into::<PyString>()?);
+                        let kind_eq = kind.getattr("__eq__")?;
+                        let dc_eq = kind.getattr("__dataclass_params__")?.getattr("eq")?.is_truthy()?;
+                        if kind_eq.is(object_eq) || !dc_eq {
+                            RecordSpec::IdentityOnly
+                        } else {
+                            let mut names = Vec::new();
+                            let mut field_names = HashSet::new();
+                            for field in dc_fields.call1((&kind,))?.try_iter()? {
+                                let name = field?.getattr("name")?.downcast_into::<PyString>()?;
+                                field_names.insert(name.to_str()?.to_owned());
+                                names.push(name);
+                            }
+                            let mut has_dict_in_mro = false;
+                            let mut extra_slot = false;
+                            for cls in kind.getattr("__mro__")?.try_iter()? {
+                                let cls = cls?;
+                                let cls_dict = cls.getattr("__dict__")?;
+                                if cls_dict.contains("__dict__")? {
+                                    has_dict_in_mro = true;
+                                }
+                                if cls_dict.contains("__slots__")? {
+                                    let slots = cls_dict.get_item("__slots__")?;
+                                    if let Ok(single) = slots.downcast::<PyString>() {
+                                        let s = single.to_str()?;
+                                        if s != "__dict__" && s != "__weakref__" && !field_names.contains(s) {
+                                            extra_slot = true;
+                                            break;
+                                        }
+                                    } else {
+                                        for slot in slots.try_iter()? {
+                                            let slot = slot?;
+                                            let s = slot.downcast::<PyString>()?.to_str()?;
+                                            if s != "__dict__" && s != "__weakref__" && !field_names.contains(s) {
+                                                extra_slot = true;
+                                                break;
+                                            }
+                                        }
+                                        if extra_slot {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if extra_slot {
+                                RecordSpec::IdentityOnly
+                            } else {
+                                RecordSpec::Fields {
+                                    names: Rc::from(names),
+                                    field_names: Rc::new(field_names),
+                                    has_dict_in_mro,
+                                }
+                            }
                         }
-                        Some(Rc::from(names))
                     } else {
-                        None
+                        RecordSpec::NotRecord
                     }
                 }
             };
             self.pinned.push(kind.clone().into_any());
-            self.records.insert(key, names);
+            self.records.insert(key, spec);
         }
-        let Some(names) = self.records[&key].clone() else {
-            return Ok(None);
+        let (names, field_names, has_dict_in_mro) = match self.records[&key].clone() {
+            RecordSpec::NotRecord => return Ok(None),
+            RecordSpec::IdentityOnly => {
+                return self.refuse_or_opaque(value, String::new()).map(Some);
+            }
+            RecordSpec::Fields {
+                names,
+                field_names,
+                has_dict_in_mro,
+            } => (names, field_names, has_dict_in_mro),
         };
+        if is_param_mode && has_dict_in_mro {
+            let inst_dict = value.getattr("__dict__")?;
+            for k in inst_dict.try_iter()? {
+                let k = k?;
+                let ks = k.downcast::<PyString>()?.to_str()?;
+                if !field_names.contains(ks) {
+                    return self.refuse_or_opaque(value, String::new()).map(Some);
+                }
+            }
+        }
         if !is_param_mode && names_another(value)? {
             return Ok(None);
         }
@@ -1223,23 +1385,16 @@ impl<'py> Walk<'py> {
         if is_typed_lit {
             return self.jax_array_leaf(value, at).map(Some);
         }
-        if let Some(auto) = &jax.layout_auto
-            && value.is(auto)
-        {
+        if value.is(&jax.layout_auto) {
             return self.alloc(NodeKind::LayoutAuto, b"").map(Some);
         }
-        if let Some(layout_cls) = &jax.layout_cls
-            && value.is_instance(layout_cls)?
-        {
+        if value.is_instance(&jax.layout_cls)? {
             let (node, inserted) = self.intern(value, entry, use_known, NodeKind::Layout, b"")?;
             if inserted {
-                let sub_byte = value
-                    .getattr("sub_byte_element_size_in_bits")
-                    .unwrap_or_else(|_| self.py.None().into_bound(self.py));
                 let children = vec![
                     self.child(value.getattr("major_to_minor")?, at, entry),
                     self.child(value.getattr("tiling")?, at, entry),
-                    self.child(sub_byte, at, entry),
+                    self.child(value.getattr("sub_byte_element_size_in_bits")?, at, entry),
                 ];
                 self.push(node, children, use_known);
             }
@@ -1249,20 +1404,11 @@ impl<'py> Walk<'py> {
             let (node, inserted) =
                 self.intern(value, entry, use_known, NodeKind::PartitionSpec, b"")?;
             if inserted {
-                let unreduced = value
-                    .getattr("unreduced")
-                    .unwrap_or_else(|_| self.py.None().into_bound(self.py));
-                let reduced = value
-                    .getattr("reduced")
-                    .unwrap_or_else(|_| self.py.None().into_bound(self.py));
-                let unreduced_kind = value
-                    .getattr("unreduced_kind")
-                    .unwrap_or_else(|_| self.py.None().into_bound(self.py));
                 let children = vec![
                     self.child(value.getattr("partitions")?, at, entry),
-                    self.child(unreduced, at, entry),
-                    self.child(reduced, at, entry),
-                    self.child(unreduced_kind, at, entry),
+                    self.child(value.getattr("unreduced")?, at, entry),
+                    self.child(value.getattr("reduced")?, at, entry),
+                    self.child(value.getattr("unreduced_kind")?, at, entry),
                 ];
                 self.push(node, children, use_known);
             }
@@ -1338,21 +1484,21 @@ impl<'py> Walk<'py> {
         if value.is_instance(&jax.device_cls)? {
             let platform: String = value.getattr("platform")?.extract()?;
             let device_kind: String = value.getattr("device_kind")?.extract()?;
-            let mut place_name: Option<String> = None;
-            if self.flags.here
-                && let Ok(client) = value.getattr("client")
-                && let Ok(local_devs) = client.call_method0("local_devices")
-            {
+            let name = if self.flags.here {
+                let local_devs = value.getattr("client")?.call_method0("local_devices")?;
+                let mut place_name: Option<String> = None;
                 for (idx, dev) in local_devs.try_iter()?.enumerate() {
                     if dev?.eq(value)? {
                         place_name = Some(format!("here {idx}"));
                         break;
                     }
                 }
-            }
-            let name = match place_name {
-                Some(p) => p,
-                None => value.getattr("id")?.str()?.extract::<String>()?,
+                match place_name {
+                    Some(p) => p,
+                    None => value.getattr("id")?.str()?.extract::<String>()?,
+                }
+            } else {
+                value.getattr("id")?.str()?.extract::<String>()?
             };
             let payload = format!("{platform}\0{name}\0{device_kind}");
             return self.alloc(NodeKind::Device, payload.as_bytes()).map(Some);
@@ -1393,13 +1539,7 @@ impl<'py> Walk<'py> {
                     self.child(value.getattr("shape")?, at, entry),
                     self.child(value.getattr("weak_type")?, at, entry),
                     self.child(value.getattr("memory_space")?, at, entry),
-                    self.child(
-                        value
-                            .getattr("layout")
-                            .unwrap_or_else(|_| self.py.None().into_bound(self.py)),
-                        at,
-                        entry,
-                    ),
+                    self.child(value.getattr("layout")?, at, entry),
                 ];
                 if self.flags.placed {
                     let sharding = value.getattr("sharding")?;
@@ -1428,12 +1568,7 @@ impl<'py> Walk<'py> {
                         self.child(axes.getattr("varying")?, at, entry),
                         self.child(axes.getattr("unreduced")?, at, entry),
                         self.child(axes.getattr("reduced")?, at, entry),
-                        self.child(
-                            axes.getattr("unreduced_kind")
-                                .unwrap_or_else(|_| self.py.None().into_bound(self.py)),
-                            at,
-                            entry,
-                        ),
+                        self.child(axes.getattr("unreduced_kind")?, at, entry),
                     ];
                     children.push(self.synthetic_child(
                         NodeKind::PartitionSpec,
@@ -1451,10 +1586,7 @@ impl<'py> Walk<'py> {
             return Ok(Some(node));
         }
         if value.is_instance(&jax.closed_jaxpr_cls)?
-            && value
-                .getattr("jaxpr")
-                .ok()
-                .is_some_and(|inner| !inner.is(value))
+            && !value.getattr("jaxpr")?.is(value)
         {
             return self
                 .walk_closed_jaxpr(value, at, entry, use_known)
@@ -1469,9 +1601,7 @@ impl<'py> Walk<'py> {
             let payload = format!("{path}\0{name}");
             return self.alloc(NodeKind::Primitive, payload.as_bytes()).map(Some);
         }
-        if let Some(hi_prim_cls) = &jax.hi_prim_cls
-            && value.is_instance(hi_prim_cls)?
-        {
+        if value.is_instance(&jax.hi_prim_cls)? {
             let path = type_path(&value.get_type())?;
             let (node, inserted) = self.intern(
                 value,
@@ -1481,10 +1611,12 @@ impl<'py> Walk<'py> {
                 path.as_bytes(),
             )?;
             if inserted {
-                let jax = self.jax.as_ref().expect("jax loaded");
-                let fn_type = jax.function_type.clone();
+                let fn_type = self.jax.as_ref().expect("jax loaded").function_type.clone();
+                let is_stated_fns = match &self.stated_functions {
+                    Some(sf_cls) => value.is_instance(sf_cls)?,
+                    None => false,
+                };
                 let params_obj = value.getattr("params")?;
-                let stated_method = value.getattr("stated").ok();
                 let mut param_children = Vec::new();
                 let mut pairs: Vec<(String, Bound<'py, PyAny>)> = Vec::new();
                 for pair in params_obj.call_method0("items")?.try_iter()? {
@@ -1493,20 +1625,44 @@ impl<'py> Walk<'py> {
                 }
                 pairs.sort_by(|a, b| a.0.cmp(&b.0));
                 for (name, val) in pairs {
-                    let child = if val.is_instance(&fn_type)?
-                        && let Some(ref stated_fn) = stated_method
-                        && matches!(self.mode, KeyMode::Param { .. })
-                    {
-                        let label = format!("a {path}'s {name}");
-                        match stated_fn.call1((&val, label)) {
-                            Ok(s) => self.synthetic_child(
+                    let child = if val.is_instance(&fn_type)? {
+                        let stated = if is_stated_fns {
+                            let label = format!("a {path}'s {name}");
+                            match value.call_method1("stated", (&val, label)) {
+                                Ok(s) => Some(s.extract::<String>()?),
+                                Err(err)
+                                    if self
+                                        .unstated
+                                        .as_ref()
+                                        .is_some_and(|u| err.is_instance(self.py, u)) =>
+                                {
+                                    None
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        } else {
+                            None
+                        };
+                        match stated {
+                            Some(s) => self.synthetic_child(
                                 NodeKind::Function,
-                                s.extract::<String>()?.into_bytes(),
+                                s.into_bytes(),
                                 Vec::new(),
                                 at,
                                 entry,
                             ),
-                            Err(_) => self.child(val, at, entry),
+                            None => {
+                                let msg = format!(
+                                    "{}: unstated function in {path}.{name}",
+                                    at.text()?
+                                );
+                                let opaque = self.refuse_or_opaque(&val, msg)?;
+                                Child {
+                                    item: Item::Ready(opaque),
+                                    at: at.clone(),
+                                    entry: entry.clone(),
+                                }
+                            }
                         }
                     } else {
                         self.child(val, at, entry)
@@ -1672,29 +1828,28 @@ impl<'py> Walk<'py> {
             );
 
             // Context (`xla_metadata` + named configs, omitting `abstract_mesh_context_manager`
-            // when `!self.placed`).
+            // when `!self.flags.placed`).
             let ctx = eqn.getattr("ctx")?;
             let mut ctx_children = vec![self.child(ctx.getattr("xla_metadata")?, at, entry)];
-            if let Ok(configs) = ctx.getattr("configs") {
-                for (name, cfg_val) in ctx_names.iter().zip(configs.try_iter()?) {
-                    if !self.flags.placed && name == "abstract_mesh_context_manager" {
-                        continue;
-                    }
-                    let cfg_val = cfg_val?;
-                    let val_child = if name == "layout_tracing_mode" {
-                        let s: String = cfg_val.str()?.extract()?;
-                        self.synthetic_child(NodeKind::Str, s.into_bytes(), Vec::new(), at, entry)
-                    } else {
-                        self.child(cfg_val, at, entry)
-                    };
-                    ctx_children.push(self.synthetic_child(
-                        NodeKind::NamedField,
-                        name.as_bytes().to_vec(),
-                        vec![val_child],
-                        at,
-                        entry,
-                    ));
+            let configs = ctx.getattr("configs")?;
+            for (name, cfg_val) in ctx_names.iter().zip(configs.try_iter()?) {
+                if !self.flags.placed && name == "abstract_mesh_context_manager" {
+                    continue;
                 }
+                let cfg_val = cfg_val?;
+                let val_child = if name == "layout_tracing_mode" {
+                    let s: String = cfg_val.str()?.extract()?;
+                    self.synthetic_child(NodeKind::Str, s.into_bytes(), Vec::new(), at, entry)
+                } else {
+                    self.child(cfg_val, at, entry)
+                };
+                ctx_children.push(self.synthetic_child(
+                    NodeKind::NamedField,
+                    name.as_bytes().to_vec(),
+                    vec![val_child],
+                    at,
+                    entry,
+                ));
             }
             let ctx_child =
                 self.synthetic_child(NodeKind::EqnContext, Vec::new(), ctx_children, at, entry);
@@ -1778,14 +1933,12 @@ impl<'py> Walk<'py> {
             entry,
         )?;
         let mut const_children = Vec::new();
-        if let Ok(consts) = value.getattr("consts") {
-            for (i, c) in consts.try_iter()?.enumerate() {
-                const_children.push(Child {
-                    item: Item::Value(c?),
-                    at: At::below(at, Step::Index(i)),
-                    entry: entry.clone(),
-                });
-            }
+        for (i, c) in value.getattr("consts")?.try_iter()?.enumerate() {
+            const_children.push(Child {
+                item: Item::Value(c?),
+                at: At::below(at, Step::Index(i)),
+                entry: entry.clone(),
+            });
         }
 
         let mut children = vec![
@@ -1876,13 +2029,13 @@ impl<'py> Walk<'py> {
         let mut others: Vec<Child<'py>> = Vec::new();
         for eff in effects.try_iter()? {
             let eff = eff?;
-            if eff.is_instance(input_effect_cls)?
-                && let Ok(inp) = eff.getattr("input")
-                && let Some(&ord) = binders.get(&(inp.as_ptr() as usize))
-            {
-                let path = type_path(&eff.get_type())?;
-                on_inputs.push(format!("{path}\0{ord}").into_bytes());
-                continue;
+            if eff.is_instance(input_effect_cls)? {
+                let inp = eff.getattr("input")?;
+                if let Some(&ord) = binders.get(&(inp.as_ptr() as usize)) {
+                    let path = type_path(&eff.get_type())?;
+                    on_inputs.push(format!("{path}\0{ord}").into_bytes());
+                    continue;
+                }
             }
             others.push(self.child(eff, at, entry));
         }
