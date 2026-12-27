@@ -15,7 +15,7 @@ use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
 use rime_ptx::codegen::tma::BufferContract;
 use rime_ptx::ptxas::assemble_ptx;
 
-use crate::stage4_attention::Stage4AttentionPlan;
+use crate::stage4_attention::{Stage4AttentionKind, Stage4AttentionPlan};
 use crate::stage4_bits::BitsPlan;
 use crate::stage4_families::{
     MAGIC_STAGE4_FAMILIES_PLAN, Stage4FamilyPlan, compile_stage4_family_kernel,
@@ -25,7 +25,7 @@ use crate::stage4_gemm_ext::{
     MAGIC_STAGE4_GEMM_EXT_PLAN, Stage4GemmExtKind, Stage4GemmExtPlan,
     compile_stage4_gemm_ext_kernel,
 };
-use crate::stage4_recurrence::Stage4RecurrencePlan;
+use crate::stage4_recurrence::{Stage4RecurrenceKind, Stage4RecurrencePlan};
 use crate::stage4_rows::{MAGIC_STAGE4_ROWS_PLAN, Stage4RowsPlan, compile_rows_kernel};
 use crate::stage4_walk::WalkPlan;
 use crate::wire::{
@@ -168,21 +168,38 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
             arithmetic: None,
         })
     } else if inner.starts_with(MAGIC_STAGE4_FAMILIES_PLAN) {
-        let family = match Stage4FamilyPlan::decode(inner).ok()? {
-            Stage4FamilyPlan::Reduction { .. } => "rows",
-            Stage4FamilyPlan::Attention { .. } => "attention",
-            Stage4FamilyPlan::Recurrence { .. } => "recurrence",
-        };
-        Some(PlanDescription {
-            family,
-            arithmetic: None,
-        })
+        match Stage4FamilyPlan::decode(inner).ok()? {
+            Stage4FamilyPlan::Reduction { .. } => Some(PlanDescription {
+                family: "rows",
+                arithmetic: None,
+            }),
+            Stage4FamilyPlan::Attention { dtype, surface, .. } => Some(PlanDescription {
+                family: "attention",
+                arithmetic: Some(if surface.highest {
+                    "f32"
+                } else {
+                    mma_dtype_arithmetic(dtype)
+                }),
+            }),
+            Stage4FamilyPlan::Recurrence { dtype, .. } => Some(PlanDescription {
+                family: "recurrence",
+                arithmetic: Some(mma_dtype_arithmetic(dtype)),
+            }),
+        }
     } else if inner.starts_with(crate::stage4_attention::MAGIC_STAGE4_ATTENTION_PLAN) {
-        Stage4AttentionPlan::decode(inner).ok()?;
-        Some(PlanDescription {
-            family: "attention",
-            arithmetic: None,
-        })
+        let plan = Stage4AttentionPlan::decode(inner).ok()?;
+        match plan.kind {
+            Stage4AttentionKind::DecodeMerge => Some(PlanDescription {
+                family: "reduce",
+                arithmetic: None,
+            }),
+            Stage4AttentionKind::DecodeSplitKv | Stage4AttentionKind::DecodeDirect => {
+                Some(PlanDescription {
+                    family: "attention",
+                    arithmetic: Some("f32"),
+                })
+            }
+        }
     } else if inner.starts_with(crate::stage4_bits::MAGIC_STAGE4_BITS_PLAN) {
         BitsPlan::decode(inner).ok()?;
         Some(PlanDescription {
@@ -190,16 +207,30 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
             arithmetic: None,
         })
     } else if inner.starts_with(crate::stage4_recurrence::MAGIC_STAGE4_RECURRENCE_PLAN) {
-        Stage4RecurrencePlan::decode(inner).ok()?;
+        let plan = Stage4RecurrencePlan::decode(inner).ok()?;
+        let arithmetic = match plan.kind {
+            Stage4RecurrenceKind::ChunkBwdDqDh
+            | Stage4RecurrenceKind::ChunkBwdWyKey
+            | Stage4RecurrenceKind::ChunkFwdWu
+            | Stage4RecurrenceKind::ChunkFwdH
+            | Stage4RecurrenceKind::ChunkFwdO
+            | Stage4RecurrenceKind::ChunkWuBwd => mma_dtype_arithmetic(plan.io_dtype.to_mma_dtype()),
+            Stage4RecurrenceKind::RecurrentStep
+            | Stage4RecurrenceKind::RecurrentBackward
+            | Stage4RecurrenceKind::DepthwiseConv1dFwd
+            | Stage4RecurrenceKind::DepthwiseConv1dBwd
+            | Stage4RecurrenceKind::RecurrentStepPool
+            | Stage4RecurrenceKind::RecurrentStepStaged => "f32",
+        };
         Some(PlanDescription {
             family: "recurrence",
-            arithmetic: None,
+            arithmetic: Some(arithmetic),
         })
     } else if inner.starts_with(crate::stage4_walk::MAGIC_STAGE4_WALK_PLAN) {
         WalkPlan::decode(inner).ok()?;
         Some(PlanDescription {
             family: "recurrence",
-            arithmetic: None,
+            arithmetic: Some("f32"),
         })
     } else {
         None
@@ -738,7 +769,32 @@ mod tests {
             })
         );
 
-        // 4. Stage 4 Rows -> family "rows", arithmetic None.
+        // 4. Attention (BF16 tensor core) and chunked recurrence (BF16 tensor core) report primary issue arithmetic.
+        let attn_fwd = plan_for(RegionPlanRequest {
+            composite_name: crate::schema::COMPOSITE_ATTENTION_FWD.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                TensorDesc { dtype: Dtype::Bf16, dims: vec![1, 4, 128, 64], minor_to_major: vec![3, 2, 1, 0] },
+                TensorDesc { dtype: Dtype::Bf16, dims: vec![1, 4, 128, 64], minor_to_major: vec![3, 2, 1, 0] },
+                TensorDesc { dtype: Dtype::Bf16, dims: vec![1, 4, 128, 64], minor_to_major: vec![3, 2, 1, 0] },
+            ],
+            results: vec![
+                TensorDesc { dtype: Dtype::Bf16, dims: vec![1, 4, 128, 64], minor_to_major: vec![3, 2, 1, 0] },
+                TensorDesc { dtype: Dtype::F32, dims: vec![1, 4, 128], minor_to_major: vec![2, 1, 0] },
+            ],
+            attrs: vec![("mask".into(), AttrValue::Str("causal".into()))],
+            has_inplace_accumulator: false,
+        });
+        assert_eq!(
+            describe_plan_bytes(&attn_fwd),
+            Some(PlanDescription {
+                family: "attention",
+                arithmetic: Some("bf16"),
+            })
+        );
+
+        // 5. Stage 4 Rows -> family "rows", arithmetic None.
         let swiglu = plan_for(RegionPlanRequest {
             composite_name: COMPOSITE_SWIGLU.into(),
             composite_version: 1,
