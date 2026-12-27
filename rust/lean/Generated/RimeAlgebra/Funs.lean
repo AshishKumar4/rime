@@ -7564,8 +7564,41 @@ def validate.optimal.objective_laid
   := do
   validate.optimal.objective_laid_loop p obj true 0#usize
 
+/-- [rime_algebra::validate::optimal::free_fixings]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 129:4-132:5 -/
+@[rust_loop_body]
+def validate.optimal.free_fixings_loop.body
+  (nodes : Std.Usize) (fix : alloc.vec.Vec Std.U8) (m : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
+    Std.U8))
+  := do
+  if m < nodes
+  then
+    let fix1 ← alloc.vec.Vec.push fix validate.optimal.FREE
+    let m1 ← m + 1#usize
+    ok (cont (fix1, m1))
+  else ok (done fix)
+
+/-- [rime_algebra::validate::optimal::free_fixings]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 129:4-132:5 -/
+@[rust_loop]
+def validate.optimal.free_fixings_loop
+  (nodes : Std.Usize) (fix : alloc.vec.Vec Std.U8) (m : Std.Usize) :
+  Result (alloc.vec.Vec Std.U8)
+  := do
+  loop
+    (fun (fix1, m1) => validate.optimal.free_fixings_loop.body nodes fix1 m1)
+    (fix, m)
+
+/-- [rime_algebra::validate::optimal::free_fixings]:
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 126:0-134:1 -/
+@[reducible]
+def validate.optimal.free_fixings
+  (nodes : Std.Usize) : Result (alloc.vec.Vec Std.U8) := do
+  validate.optimal.free_fixings_loop nodes (alloc.vec.Vec.new Std.U8) 0#usize
+
 /-- [rime_algebra::validate::optimal::reads]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 153:4-155:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 172:4-174:5 -/
 @[rust_loop_body]
 def validate.optimal.reads_loop.body
   (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize) (n : Std.Usize)
@@ -7587,7 +7620,7 @@ def validate.optimal.reads_loop.body
   else ok (done j)
 
 /-- [rime_algebra::validate::optimal::reads]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 153:4-155:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 172:4-174:5 -/
 @[rust_loop]
 def validate.optimal.reads_loop
   (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize) (n : Std.Usize)
@@ -7599,7 +7632,7 @@ def validate.optimal.reads_loop
     j
 
 /-- [rime_algebra::validate::optimal::reads]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 151:0-157:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 170:0-176:1 -/
 def validate.optimal.reads
   (p : validate.choice.ChoiceProblem) (n : Std.Usize) (d : Std.Usize) :
   Result Bool
@@ -7614,15 +7647,15 @@ def validate.optimal.reads
       p.child_indptr i
   ok (j1 < i1)
 
-/-- [rime_algebra::validate::optimal::cycles_ok]: loop body 1:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 139:8-143:9 -/
+/-- [rime_algebra::validate::optimal::cycles_valid]: loop body 1:
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 153:8-157:9 -/
 @[rust_loop_body]
-def validate.optimal.cycles_ok_loop0_loop0.body
+def validate.optimal.cycles_valid_loop0_loop0.body
   (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
   (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
   (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
   (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
-  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (v8 : alloc.vec.Vec Std.Usize)
+  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (cycle_nodes : Slice Std.Usize)
   (start : Std.Usize) («end» : Std.Usize) (ok1 : Bool) (j : Std.Usize) :
   Result (ControlFlow (Bool × Std.Usize) Bool)
   := do
@@ -7634,12 +7667,8 @@ def validate.optimal.cycles_ok_loop0_loop0.body
       let next ← if i3 < «end»
                    then ok i3
                    else ok start
-      let i4 ←
-        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
-          v8 j
-      let i5 ←
-        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
-          v8 next
+      let i4 ← Slice.index_usize cycle_nodes j
+      let i5 ← Slice.index_usize cycle_nodes next
       let i6 ←
         alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) v
           i5
@@ -7662,50 +7691,46 @@ def validate.optimal.cycles_ok_loop0_loop0.body
     else ok (done ok1)
   else ok (done ok1)
 
-/-- [rime_algebra::validate::optimal::cycles_ok]: loop 1:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 139:8-143:9 -/
+/-- [rime_algebra::validate::optimal::cycles_valid]: loop 1:
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 153:8-157:9 -/
 @[rust_loop]
-def validate.optimal.cycles_ok_loop0_loop0
+def validate.optimal.cycles_valid_loop0_loop0
   (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
   (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
   (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
   (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
-  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (v8 : alloc.vec.Vec Std.Usize)
+  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (cycle_nodes : Slice Std.Usize)
   (ok1 : Bool) (start : Std.Usize) («end» : Std.Usize) (j : Std.Usize) :
   Result Bool
   := do
   loop
-    (fun (ok2, j1) => validate.optimal.cycles_ok_loop0_loop0.body i v v1 v2 v3
-      v4 v5 i1 v6 i2 v7 v8 start «end» ok2 j1)
+    (fun (ok2, j1) => validate.optimal.cycles_valid_loop0_loop0.body i v v1 v2
+      v3 v4 v5 i1 v6 i2 v7 cycle_nodes start «end» ok2 j1)
     (ok1, j)
 
-/-- [rime_algebra::validate::optimal::cycles_ok]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 135:4-146:5 -/
+/-- [rime_algebra::validate::optimal::cycles_valid]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 149:4-160:5 -/
 @[rust_loop_body]
-def validate.optimal.cycles_ok_loop0.body
+def validate.optimal.cycles_valid_loop0.body
   (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
   (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
   (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
   (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
-  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (v8 : alloc.vec.Vec Std.Usize)
-  (v9 : alloc.vec.Vec Std.Usize) (ok1 : Bool) (i3 : Std.Usize) :
+  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (cycle_indptr : Slice Std.Usize)
+  (cycle_nodes : Slice Std.Usize) (ok1 : Bool) (i3 : Std.Usize) :
   Result (ControlFlow (Bool × Std.Usize) Bool)
   := do
   if ok1
   then
     let i4 ← i3 + 1#usize
-    let i5 := alloc.vec.Vec.len v8
+    let i5 := Slice.len cycle_indptr
     if i4 < i5
     then
-      let start ←
-        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
-          v8 i3
-      let «end» ←
-        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
-          v8 i4
+      let start ← Slice.index_usize cycle_indptr i3
+      let «end» ← Slice.index_usize cycle_indptr i4
       let ok2 ←
-        validate.optimal.cycles_ok_loop0_loop0 i v v1 v2 v3 v4 v5 i1 v6 i2 v7
-          v9 ok1 start «end» start
+        validate.optimal.cycles_valid_loop0_loop0 i v v1 v2 v3 v4 v5 i1 v6 i2
+          v7 cycle_nodes ok1 start «end» start
       let ok3 ← if ok2
                   then ok (start < «end»)
                   else ok false
@@ -7714,48 +7739,57 @@ def validate.optimal.cycles_ok_loop0.body
     else ok (done ok1)
   else ok (done ok1)
 
-/-- [rime_algebra::validate::optimal::cycles_ok]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 135:4-146:5 -/
+/-- [rime_algebra::validate::optimal::cycles_valid]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 149:4-160:5 -/
 @[rust_loop]
-def validate.optimal.cycles_ok_loop0
+def validate.optimal.cycles_valid_loop0
   (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
   (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
   (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
   (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
-  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (v8 : alloc.vec.Vec Std.Usize)
-  (v9 : alloc.vec.Vec Std.Usize) (ok1 : Bool) (i3 : Std.Usize) :
+  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (cycle_indptr : Slice Std.Usize)
+  (cycle_nodes : Slice Std.Usize) (ok1 : Bool) (i3 : Std.Usize) :
   Result Bool
   := do
   loop
-    (fun (ok2, i4) => validate.optimal.cycles_ok_loop0.body i v v1 v2 v3 v4 v5
-      i1 v6 i2 v7 v8 v9 ok2 i4)
+    (fun (ok2, i4) => validate.optimal.cycles_valid_loop0.body i v v1 v2 v3 v4
+      v5 i1 v6 i2 v7 cycle_indptr cycle_nodes ok2 i4)
     (ok1, i3)
 
+/-- [rime_algebra::validate::optimal::cycles_valid]:
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 138:0-162:1 -/
+def validate.optimal.cycles_valid
+  (p : validate.choice.ChoiceProblem) (cycle_indptr : Slice Std.Usize)
+  (cycle_nodes : Slice Std.Usize) :
+  Result Bool
+  := do
+  let nodes := alloc.vec.Vec.len p.node_owner
+  let i := Slice.len cycle_nodes
+  let b ← validate.kernel.spans_ok cycle_indptr i
+  if b
+  then
+    let b1 ← validate.replay.all_below cycle_nodes nodes
+    if b1
+    then
+      validate.optimal.cycles_valid_loop0 p.num_classes p.node_owner
+        p.child_indptr p.child_classes p.roots p.cut_indptr p.cut_nodes
+        p.sum_width p.sums p.max_width p.maxes cycle_indptr cycle_nodes true
+        0#usize
+    else ok false
+  else ok false
+
 /-- [rime_algebra::validate::optimal::cycles_ok]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 126:0-148:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 165:0-167:1 -/
 def validate.optimal.cycles_ok
   (p : validate.choice.ChoiceProblem) (cert : validate.optimal.BranchCert) :
   Result Bool
   := do
-  let nodes := alloc.vec.Vec.len p.node_owner
   let s := alloc.vec.Vec.deref cert.cycle_indptr
-  let i := alloc.vec.Vec.len cert.cycle_nodes
-  let b ← validate.kernel.spans_ok s i
-  if b
-  then
-    let s1 := alloc.vec.Vec.deref cert.cycle_nodes
-    let b1 ← validate.replay.all_below s1 nodes
-    if b1
-    then
-      validate.optimal.cycles_ok_loop0 p.num_classes p.node_owner
-        p.child_indptr p.child_classes p.roots p.cut_indptr p.cut_nodes
-        p.sum_width p.sums p.max_width p.maxes cert.cycle_indptr
-        cert.cycle_nodes true 0#usize
-    else ok false
-  else ok false
+  let s1 := alloc.vec.Vec.deref cert.cycle_nodes
+  validate.optimal.cycles_valid p s s1
 
 /-- [rime_algebra::validate::optimal::class_shut]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 162:4-164:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 181:4-183:5 -/
 @[rust_loop_body]
 def validate.optimal.class_shut_loop.body
   (p : validate.choice.ChoiceProblem) (fix : Slice Std.U8) (k : Std.Usize)
@@ -7780,7 +7814,7 @@ def validate.optimal.class_shut_loop.body
   else ok (done n)
 
 /-- [rime_algebra::validate::optimal::class_shut]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 162:4-164:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 181:4-183:5 -/
 @[rust_loop]
 def validate.optimal.class_shut_loop
   (p : validate.choice.ChoiceProblem) (fix : Slice Std.U8) (k : Std.Usize)
@@ -7792,7 +7826,7 @@ def validate.optimal.class_shut_loop
     n
 
 /-- [rime_algebra::validate::optimal::class_shut]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 160:0-166:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 179:0-185:1 -/
 def validate.optimal.class_shut
   (p : validate.choice.ChoiceProblem) (fix : Slice Std.U8) (k : Std.Usize) :
   Result Bool
@@ -7802,7 +7836,7 @@ def validate.optimal.class_shut
   ok (n = i)
 
 /-- [rime_algebra::validate::optimal::has_span]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 169:0-171:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 188:0-190:1 -/
 def validate.optimal.has_span
   (indptr : Slice Std.Usize) (q : Std.Usize) : Result Bool := do
   let i := Slice.len indptr
@@ -7813,7 +7847,7 @@ def validate.optimal.has_span
   else ok false
 
 /-- [rime_algebra::validate::optimal::all_taken]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 176:4-178:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 195:4-197:5 -/
 @[rust_loop_body]
 def validate.optimal.all_taken_loop.body
   (fix : Slice Std.U8) (nodes : Slice Std.Usize) (j : Std.Usize) :
@@ -7831,7 +7865,7 @@ def validate.optimal.all_taken_loop.body
   else ok (done j)
 
 /-- [rime_algebra::validate::optimal::all_taken]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 176:4-178:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 195:4-197:5 -/
 @[rust_loop]
 def validate.optimal.all_taken_loop
   (fix : Slice Std.U8) (nodes : Slice Std.Usize) (j : Std.Usize) :
@@ -7842,7 +7876,7 @@ def validate.optimal.all_taken_loop
     j
 
 /-- [rime_algebra::validate::optimal::all_taken]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 174:0-180:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 193:0-199:1 -/
 def validate.optimal.all_taken
   (fix : Slice Std.U8) (nodes : Slice Std.Usize) : Result Bool := do
   let j ← validate.optimal.all_taken_loop fix nodes 0#usize
@@ -7850,7 +7884,7 @@ def validate.optimal.all_taken
   ok (j = i)
 
 /-- [rime_algebra::validate::optimal::sum_of]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 198:0-200:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 217:0-219:1 -/
 def validate.optimal.sum_of
   (p : validate.choice.ChoiceProblem) (n : Std.Usize) (k : Std.Usize) :
   Result F64
@@ -7861,14 +7895,14 @@ def validate.optimal.sum_of
   alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice F64) v k
 
 /-- [rime_algebra::validate::optimal::signed]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 233:0-235:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 252:0-254:1 -/
 def validate.optimal.signed (x : F64) (negated : Bool) : Result F64 := do
   if negated
   then ok (IEEEFloat.neg x)
   else ok x
 
 /-- [rime_algebra::validate::optimal::add_component]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 216:4-226:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 235:4-245:5 -/
 @[rust_loop_body]
 def validate.optimal.add_component_loop.body
   (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
@@ -7921,7 +7955,7 @@ def validate.optimal.add_component_loop.body
       p.maxes, lv, w, acc))
 
 /-- [rime_algebra::validate::optimal::add_component]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 216:4-226:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 235:4-245:5 -/
 @[rust_loop]
 def validate.optimal.add_component_loop
   (p : validate.choice.ChoiceProblem) (lv : validate.optimal.LevelSpec)
@@ -7941,7 +7975,7 @@ def validate.optimal.add_component_loop
     (lv, w, acc, m)
 
 /-- [rime_algebra::validate::optimal::add_component]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 205:0-230:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 224:0-249:1 -/
 def validate.optimal.add_component
   (p : validate.choice.ChoiceProblem) (lv : validate.optimal.LevelSpec)
   (c : validate.choice.Choice) (w : validate.optimal.Component) (n : Std.U64)
@@ -7975,7 +8009,7 @@ def validate.optimal.add_component
       rime_facts.exact.ExactSum.add_times acc1 n fl1 scale
 
 /-- [rime_algebra::validate::optimal::level_at]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 242:4-247:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 261:4-266:5 -/
 @[rust_loop_body]
 def validate.optimal.level_at_loop.body
   (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
@@ -7998,7 +8032,7 @@ def validate.optimal.level_at_loop.body
   else ok (done (lv.pieces, lv.peak, lv.added, pieces))
 
 /-- [rime_algebra::validate::optimal::level_at]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 242:4-247:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 261:4-266:5 -/
 @[rust_loop]
 def validate.optimal.level_at_loop
   (p : validate.choice.ChoiceProblem) (c : validate.choice.Choice)
@@ -8013,7 +8047,7 @@ def validate.optimal.level_at_loop
     (pieces, q)
 
 /-- [rime_algebra::validate::optimal::level_at]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 238:0-251:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 257:0-270:1 -/
 def validate.optimal.level_at
   (p : validate.choice.ChoiceProblem) (obj : validate.optimal.Objective)
   (c : validate.choice.Choice) (l : Std.Usize) (scale : Std.Usize) :
@@ -8032,7 +8066,7 @@ def validate.optimal.level_at
   ok { pieces, rest := rest1 }
 
 /-- [rime_algebra::validate::optimal::level_infinite]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 256:4-258:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 275:4-277:5 -/
 @[rust_loop_body]
 def validate.optimal.level_infinite_loop.body
   («at» : validate.optimal.LevelAt) (i : Std.Usize) :
@@ -8053,7 +8087,7 @@ def validate.optimal.level_infinite_loop.body
   else ok (done («at».pieces, «at».rest, i))
 
 /-- [rime_algebra::validate::optimal::level_infinite]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 256:4-258:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 275:4-277:5 -/
 @[rust_loop]
 def validate.optimal.level_infinite_loop
   («at» : validate.optimal.LevelAt) (i : Std.Usize) :
@@ -8065,7 +8099,7 @@ def validate.optimal.level_infinite_loop
     i
 
 /-- [rime_algebra::validate::optimal::level_infinite]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 254:0-260:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 273:0-279:1 -/
 def validate.optimal.level_infinite
   («at» : validate.optimal.LevelAt) : Result Bool := do
   let (v, es, i) ← validate.optimal.level_infinite_loop «at» 0#usize
@@ -8076,7 +8110,7 @@ def validate.optimal.level_infinite
        ok (¬ b)
 
 /-- [rime_algebra::validate::optimal::at_least_all]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 279:4-281:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 298:4-300:5 -/
 @[rust_loop_body]
 def validate.optimal.at_least_all_loop.body
   (s : rime_facts.exact.ExactSum) («at» : validate.optimal.LevelAt)
@@ -8098,7 +8132,7 @@ def validate.optimal.at_least_all_loop.body
   else ok (done («at».pieces, «at».rest, i))
 
 /-- [rime_algebra::validate::optimal::at_least_all]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 279:4-281:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 298:4-300:5 -/
 @[rust_loop]
 def validate.optimal.at_least_all_loop
   (s : rime_facts.exact.ExactSum) («at» : validate.optimal.LevelAt)
@@ -8111,7 +8145,7 @@ def validate.optimal.at_least_all_loop
     i
 
 /-- [rime_algebra::validate::optimal::at_least_all]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 277:0-283:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 296:0-302:1 -/
 def validate.optimal.at_least_all
   (s : rime_facts.exact.ExactSum) («at» : validate.optimal.LevelAt) :
   Result Bool
@@ -8123,7 +8157,7 @@ def validate.optimal.at_least_all
   else ok false
 
 /-- [rime_algebra::validate::optimal::top_component]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 266:4-268:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 285:4-287:5 -/
 @[rust_loop_body]
 def validate.optimal.top_component_loop.body
   («at» : validate.optimal.LevelAt) (i : Std.Usize) :
@@ -8144,7 +8178,7 @@ def validate.optimal.top_component_loop.body
   else ok (done («at».pieces, i))
 
 /-- [rime_algebra::validate::optimal::top_component]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 266:4-268:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 285:4-287:5 -/
 @[rust_loop]
 def validate.optimal.top_component_loop
   («at» : validate.optimal.LevelAt) (i : Std.Usize) :
@@ -8155,7 +8189,7 @@ def validate.optimal.top_component_loop
     i
 
 /-- [rime_algebra::validate::optimal::top_component]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 264:0-274:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 283:0-293:1 -/
 def validate.optimal.top_component
   («at» : validate.optimal.LevelAt) : Result validate.optimal.Component := do
   let (v, i) ← validate.optimal.top_component_loop «at» 0#usize
@@ -8165,7 +8199,7 @@ def validate.optimal.top_component
   else ok validate.optimal.Component.Rest
 
 /-- [rime_algebra::validate::optimal::exceeds_level]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 288:4-290:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 307:4-309:5 -/
 @[rust_loop_body]
 def validate.optimal.exceeds_level_loop.body
   (s : rime_facts.exact.ExactSum) («at» : validate.optimal.LevelAt)
@@ -8187,7 +8221,7 @@ def validate.optimal.exceeds_level_loop.body
   else ok (done («at».pieces, «at».rest, i))
 
 /-- [rime_algebra::validate::optimal::exceeds_level]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 288:4-290:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 307:4-309:5 -/
 @[rust_loop]
 def validate.optimal.exceeds_level_loop
   (s : rime_facts.exact.ExactSum) («at» : validate.optimal.LevelAt)
@@ -8200,7 +8234,7 @@ def validate.optimal.exceeds_level_loop
     i
 
 /-- [rime_algebra::validate::optimal::exceeds_level]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 286:0-292:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 305:0-311:1 -/
 def validate.optimal.exceeds_level
   (s : rime_facts.exact.ExactSum) («at» : validate.optimal.LevelAt) :
   Result Bool
@@ -8213,7 +8247,7 @@ def validate.optimal.exceeds_level
   else ok false
 
 /-- [rime_algebra::validate::optimal::pin_peak_taken]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 396:8-401:9 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 415:8-420:9 -/
 @[rust_loop_body]
 def validate.optimal.pin_peak_taken_loop.body
   (p : validate.choice.ChoiceProblem) (fix : Slice Std.U8) (a : Std.Usize)
@@ -8237,7 +8271,7 @@ def validate.optimal.pin_peak_taken_loop.body
   else ok (done s)
 
 /-- [rime_algebra::validate::optimal::pin_peak_taken]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 396:8-401:9 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 415:8-420:9 -/
 @[rust_loop]
 def validate.optimal.pin_peak_taken_loop
   (p : validate.choice.ChoiceProblem) (fix : Slice Std.U8)
@@ -8249,7 +8283,7 @@ def validate.optimal.pin_peak_taken_loop
     (s, n)
 
 /-- [rime_algebra::validate::optimal::pin_peak_taken]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 382:0-403:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 401:0-422:1 -/
 def validate.optimal.pin_peak_taken
   (p : validate.choice.ChoiceProblem) (obj : validate.optimal.Objective)
   (fix : Slice Std.U8) (j : Std.Usize) (m : Std.Usize)
@@ -8276,7 +8310,7 @@ def validate.optimal.pin_peak_taken
   | some a => validate.optimal.pin_peak_taken_loop p1 fix s1 a 0#usize
 
 /-- [rime_algebra::validate::optimal::pin_piece_taken]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 370:4-378:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 389:4-397:5 -/
 @[rust_loop_body]
 def validate.optimal.pin_piece_taken_loop.body
   (p : validate.choice.ChoiceProblem) (fix : Slice Std.U8) (q : Std.Usize)
@@ -8313,7 +8347,7 @@ def validate.optimal.pin_piece_taken_loop.body
   else ok (done s)
 
 /-- [rime_algebra::validate::optimal::pin_piece_taken]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 370:4-378:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 389:4-397:5 -/
 @[rust_loop]
 def validate.optimal.pin_piece_taken_loop
   (p : validate.choice.ChoiceProblem) (fix : Slice Std.U8) (q : Std.Usize)
@@ -8327,7 +8361,7 @@ def validate.optimal.pin_piece_taken_loop
     (s, lv, n)
 
 /-- [rime_algebra::validate::optimal::pin_piece_taken]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 360:0-379:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 379:0-398:1 -/
 def validate.optimal.pin_piece_taken
   (p : validate.choice.ChoiceProblem) (obj : validate.optimal.Objective)
   (fix : Slice Std.U8) (j : Std.Usize) (q : Std.Usize)
@@ -8340,7 +8374,7 @@ def validate.optimal.pin_piece_taken
   validate.optimal.pin_piece_taken_loop p fix q s lv 0#usize
 
 /-- [rime_algebra::validate::optimal::breaks]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 310:12-315:13 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 329:12-334:13 -/
 @[rust_loop_body]
 def validate.optimal.breaks_loop.body
   (v : alloc.vec.Vec Std.Usize) (fix : Slice Std.U8) (nodes : Std.Usize)
@@ -8365,7 +8399,7 @@ def validate.optimal.breaks_loop.body
   else ok (done taken)
 
 /-- [rime_algebra::validate::optimal::breaks]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 310:12-315:13 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 329:12-334:13 -/
 @[rust_loop]
 def validate.optimal.breaks_loop
   (v : alloc.vec.Vec Std.Usize) (fix : Slice Std.U8) (nodes : Std.Usize)
@@ -8378,7 +8412,7 @@ def validate.optimal.breaks_loop
     (taken, n)
 
 /-- [rime_algebra::validate::optimal::breaks]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 296:0-357:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 315:0-376:1 -/
 def validate.optimal.breaks
   (p : validate.choice.ChoiceProblem) (obj : validate.optimal.Objective)
   (cert : validate.optimal.BranchCert) (pins : Slice validate.optimal.LevelAt)
@@ -8502,7 +8536,7 @@ def validate.optimal.breaks
     else ok false
 
 /-- [rime_algebra::validate::optimal::sub_pin]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 407:0-419:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 426:0-438:1 -/
 def validate.optimal.sub_pin
   (p : validate.choice.ChoiceProblem) (obj : validate.optimal.Objective)
   (c : validate.choice.Choice) (pins : Slice validate.optimal.LevelAt)
@@ -8518,7 +8552,7 @@ def validate.optimal.sub_pin
   validate.optimal.add_component p ls c top n scale true acc
 
 /-- [rime_algebra::validate::optimal::charge]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 429:0-438:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 448:0-457:1 -/
 def validate.optimal.charge
   (r : Slice validate.optimal.Reduced) (m : Std.Usize) (n : Std.U64) 
   (x : F64) (scale : Std.Usize) :
@@ -8538,7 +8572,7 @@ def validate.optimal.charge
       ok (index_mut_back { r1 with infinite := true })
 
 /-- [rime_algebra::validate::optimal::infinite_at]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 444:4-446:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 463:4-465:5 -/
 @[rust_loop_body]
 def validate.optimal.infinite_at_loop.body
   (p : validate.choice.ChoiceProblem) (m : Std.Usize)
@@ -8561,7 +8595,7 @@ def validate.optimal.infinite_at_loop.body
   else ok (done (lv.pieces, lv.peak, lv.added, q))
 
 /-- [rime_algebra::validate::optimal::infinite_at]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 444:4-446:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 463:4-465:5 -/
 @[rust_loop]
 def validate.optimal.infinite_at_loop
   (p : validate.choice.ChoiceProblem) (m : Std.Usize)
@@ -8574,7 +8608,7 @@ def validate.optimal.infinite_at_loop
     q
 
 /-- [rime_algebra::validate::optimal::infinite_at]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 441:0-456:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 460:0-475:1 -/
 def validate.optimal.infinite_at
   (p : validate.choice.ChoiceProblem) (obj : validate.optimal.Objective)
   (l : Std.Usize) (m : Std.Usize) :
@@ -8611,7 +8645,7 @@ def validate.optimal.infinite_at
        else ok added
 
 /-- [rime_algebra::validate::optimal::weights_ok]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 466:4-469:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 485:4-488:5 -/
 @[rust_loop_body]
 def validate.optimal.weights_ok_loop0.body
   (v : alloc.vec.Vec Std.U64) (total : Std.U128) (q : Std.Usize) :
@@ -8629,7 +8663,7 @@ def validate.optimal.weights_ok_loop0.body
   else ok (done total)
 
 /-- [rime_algebra::validate::optimal::weights_ok]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 466:4-469:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 485:4-488:5 -/
 @[rust_loop]
 def validate.optimal.weights_ok_loop0
   (v : alloc.vec.Vec Std.U64) (total : Std.U128) (q : Std.Usize) :
@@ -8640,7 +8674,7 @@ def validate.optimal.weights_ok_loop0
     (total, q)
 
 /-- [rime_algebra::validate::optimal::weights_ok]: loop body 1:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 472:4-477:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 491:4-496:5 -/
 @[rust_loop_body]
 def validate.optimal.weights_ok_loop1.body
   (p : validate.choice.ChoiceProblem) (o : Option Std.Usize)
@@ -8673,7 +8707,7 @@ def validate.optimal.weights_ok_loop1.body
   else ok (done (total, ok1))
 
 /-- [rime_algebra::validate::optimal::weights_ok]: loop 1:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 472:4-477:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 491:4-496:5 -/
 @[rust_loop]
 def validate.optimal.weights_ok_loop1
   (p : validate.choice.ChoiceProblem) (o : Option Std.Usize)
@@ -8687,7 +8721,7 @@ def validate.optimal.weights_ok_loop1
     (total, ok1, i)
 
 /-- [rime_algebra::validate::optimal::weights_ok]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 459:0-480:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 478:0-499:1 -/
 def validate.optimal.weights_ok
   (p : validate.choice.ChoiceProblem) (lv : validate.optimal.LevelSpec)
   (b : validate.optimal.LeafBound) :
@@ -8716,7 +8750,7 @@ def validate.optimal.weights_ok
       else ok false
 
 /-- [rime_algebra::validate::optimal::charge_row]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 502:12-507:13 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 521:12-526:13 -/
 @[rust_loop_body]
 def validate.optimal.charge_row_loop0.body
   (v : alloc.vec.Vec Std.Usize) (n : Std.U64) (scale : Std.Usize)
@@ -8740,7 +8774,7 @@ def validate.optimal.charge_row_loop0.body
   else ok (done red)
 
 /-- [rime_algebra::validate::optimal::charge_row]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 502:12-507:13 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 521:12-526:13 -/
 @[rust_loop]
 def validate.optimal.charge_row_loop0
   (v : alloc.vec.Vec Std.Usize) (n : Std.U64) (scale : Std.Usize)
@@ -8754,7 +8788,7 @@ def validate.optimal.charge_row_loop0
     (red, m)
 
 /-- [rime_algebra::validate::optimal::charge_row]: loop body 1:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 516:12-521:13 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 535:12-540:13 -/
 @[rust_loop_body]
 def validate.optimal.charge_row_loop1.body
   (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize) (n : Std.U64)
@@ -8781,7 +8815,7 @@ def validate.optimal.charge_row_loop1.body
   else ok (done red)
 
 /-- [rime_algebra::validate::optimal::charge_row]: loop 1:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 516:12-521:13 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 535:12-540:13 -/
 @[rust_loop]
 def validate.optimal.charge_row_loop1
   (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize) (n : Std.U64)
@@ -8795,7 +8829,7 @@ def validate.optimal.charge_row_loop1
     (red, m)
 
 /-- [rime_algebra::validate::optimal::charge_row]: loop body 2:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 531:12-536:13 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 550:12-555:13 -/
 @[rust_loop_body]
 def validate.optimal.charge_row_loop2.body
   (v : alloc.vec.Vec Std.Usize) (n : Std.U64) (scale : Std.Usize)
@@ -8819,7 +8853,7 @@ def validate.optimal.charge_row_loop2.body
   else ok (done red)
 
 /-- [rime_algebra::validate::optimal::charge_row]: loop 2:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 531:12-536:13 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 550:12-555:13 -/
 @[rust_loop]
 def validate.optimal.charge_row_loop2
   (v : alloc.vec.Vec Std.Usize) (n : Std.U64) (scale : Std.Usize)
@@ -8833,7 +8867,7 @@ def validate.optimal.charge_row_loop2
     (red, m)
 
 /-- [rime_algebra::validate::optimal::charge_row]: loop body 3:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 546:12-550:13 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 565:12-569:13 -/
 @[rust_loop_body]
 def validate.optimal.charge_row_loop3.body
   (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize) (n : Std.U64)
@@ -8862,7 +8896,7 @@ def validate.optimal.charge_row_loop3.body
   else ok (done (red, rhs))
 
 /-- [rime_algebra::validate::optimal::charge_row]: loop 3:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 546:12-550:13 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 565:12-569:13 -/
 @[rust_loop]
 def validate.optimal.charge_row_loop3
   (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize) (n : Std.U64)
@@ -8876,7 +8910,7 @@ def validate.optimal.charge_row_loop3
     (red, rhs, j)
 
 /-- [rime_algebra::validate::optimal::charge_row]: loop body 4:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 559:12-563:13 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 578:12-582:13 -/
 @[rust_loop_body]
 def validate.optimal.charge_row_loop4.body
   (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize) (n : Std.U64)
@@ -8905,7 +8939,7 @@ def validate.optimal.charge_row_loop4.body
   else ok (done (red, rhs))
 
 /-- [rime_algebra::validate::optimal::charge_row]: loop 4:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 559:12-563:13 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 578:12-582:13 -/
 @[rust_loop]
 def validate.optimal.charge_row_loop4
   (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize) (n : Std.U64)
@@ -8919,7 +8953,7 @@ def validate.optimal.charge_row_loop4
     (red, rhs, j)
 
 /-- [rime_algebra::validate::optimal::charge_row]: loop body 5:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 572:12-578:13 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 591:12-597:13 -/
 @[rust_loop_body]
 def validate.optimal.charge_row_loop5.body
   (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
@@ -8980,7 +9014,7 @@ def validate.optimal.charge_row_loop5.body
   else ok (done red)
 
 /-- [rime_algebra::validate::optimal::charge_row]: loop 5:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 572:12-578:13 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 591:12-597:13 -/
 @[rust_loop]
 def validate.optimal.charge_row_loop5
   (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
@@ -8998,7 +9032,7 @@ def validate.optimal.charge_row_loop5
     (red, lv, m)
 
 /-- [rime_algebra::validate::optimal::charge_row]: loop body 6:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 592:16-595:17 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 611:16-614:17 -/
 @[rust_loop_body]
 def validate.optimal.charge_row_loop6.body
   (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
@@ -9034,7 +9068,7 @@ def validate.optimal.charge_row_loop6.body
   else ok (done red)
 
 /-- [rime_algebra::validate::optimal::charge_row]: loop 6:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 592:16-595:17 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 611:16-614:17 -/
 @[rust_loop]
 def validate.optimal.charge_row_loop6
   (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
@@ -9052,7 +9086,7 @@ def validate.optimal.charge_row_loop6
     (red, m)
 
 /-- [rime_algebra::validate::optimal::charge_row]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 485:0-601:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 504:0-620:1 -/
 def validate.optimal.charge_row
   (p : validate.choice.ChoiceProblem) (obj : validate.optimal.Objective)
   (c : validate.choice.Choice) (cert : validate.optimal.BranchCert)
@@ -9202,7 +9236,7 @@ def validate.optimal.charge_row
               ok (true, red2, rhs1)
 
 /-- [rime_algebra::validate::optimal::initial_costs]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 616:4-634:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 635:4-653:5 -/
 @[rust_loop_body]
 def validate.optimal.initial_costs_loop.body
   (p : validate.choice.ChoiceProblem)
@@ -9259,7 +9293,7 @@ def validate.optimal.initial_costs_loop.body
   else ok (done red)
 
 /-- [rime_algebra::validate::optimal::initial_costs]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 616:4-634:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 635:4-653:5 -/
 @[rust_loop]
 def validate.optimal.initial_costs_loop
   (p : validate.choice.ChoiceProblem)
@@ -9275,7 +9309,7 @@ def validate.optimal.initial_costs_loop
     (b, lv, red, m)
 
 /-- [rime_algebra::validate::optimal::initial_costs]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 606:0-636:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 625:0-655:1 -/
 def validate.optimal.initial_costs
   (p : validate.choice.ChoiceProblem) (obj : validate.optimal.Objective)
   (l : Std.Usize) (b : validate.optimal.LeafBound) (unpayable : Bool) :
@@ -9288,7 +9322,7 @@ def validate.optimal.initial_costs
     (alloc.vec.Vec.new validate.optimal.Reduced) 0#usize
 
 /-- [rime_algebra::validate::optimal::charge_objective]: loop body 1:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 643:8-646:9 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 662:8-665:9 -/
 @[rust_loop_body]
 def validate.optimal.charge_objective_loop0_loop0.body
   (p : validate.choice.ChoiceProblem) (v : alloc.vec.Vec Std.Usize)
@@ -9319,7 +9353,7 @@ def validate.optimal.charge_objective_loop0_loop0.body
       p.maxes, b, red))
 
 /-- [rime_algebra::validate::optimal::charge_objective]: loop 1:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 643:8-646:9 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 662:8-665:9 -/
 @[rust_loop]
 def validate.optimal.charge_objective_loop0_loop0
   (p : validate.choice.ChoiceProblem) (v : alloc.vec.Vec Std.Usize)
@@ -9337,7 +9371,7 @@ def validate.optimal.charge_objective_loop0_loop0
     (red, m)
 
 /-- [rime_algebra::validate::optimal::charge_objective]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 641:4-648:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 660:4-667:5 -/
 @[rust_loop_body]
 def validate.optimal.charge_objective_loop0.body
   (lv : validate.optimal.LevelSpec) (p : validate.choice.ChoiceProblem)
@@ -9371,7 +9405,7 @@ def validate.optimal.charge_objective_loop0.body
   else ok (done (p, lv.peak, b, red))
 
 /-- [rime_algebra::validate::optimal::charge_objective]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 641:4-648:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 660:4-667:5 -/
 @[rust_loop]
 def validate.optimal.charge_objective_loop0
   (p : validate.choice.ChoiceProblem) (lv : validate.optimal.LevelSpec)
@@ -9386,7 +9420,7 @@ def validate.optimal.charge_objective_loop0
     (p, b, red, q)
 
 /-- [rime_algebra::validate::optimal::charge_objective]: loop body 2:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 651:8-655:9 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 670:8-674:9 -/
 @[rust_loop_body]
 def validate.optimal.charge_objective_loop1.body
   (p : validate.choice.ChoiceProblem) (b : validate.optimal.LeafBound)
@@ -9411,7 +9445,7 @@ def validate.optimal.charge_objective_loop1.body
   else ok (done red)
 
 /-- [rime_algebra::validate::optimal::charge_objective]: loop 2:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 651:8-655:9 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 670:8-674:9 -/
 @[rust_loop]
 def validate.optimal.charge_objective_loop1
   (p : validate.choice.ChoiceProblem) (b : validate.optimal.LeafBound)
@@ -9424,7 +9458,7 @@ def validate.optimal.charge_objective_loop1
     (red, i)
 
 /-- [rime_algebra::validate::optimal::charge_objective]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 639:0-657:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 658:0-676:1 -/
 def validate.optimal.charge_objective
   (p : validate.choice.ChoiceProblem) (lv : validate.optimal.LevelSpec)
   (b : validate.optimal.LeafBound) (red : Slice validate.optimal.Reduced) :
@@ -9437,7 +9471,7 @@ def validate.optimal.charge_objective
   | some k => validate.optimal.charge_objective_loop1 p1 b1 red1 k 0#usize
 
 /-- [rime_algebra::validate::optimal::charge_rows]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 675:4-679:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 694:4-698:5 -/
 @[rust_loop_body]
 def validate.optimal.charge_rows_loop.body
   (p : validate.choice.ChoiceProblem) (obj : validate.optimal.Objective)
@@ -9466,7 +9500,7 @@ def validate.optimal.charge_rows_loop.body
   else ok (done (rows_ok, red, lb))
 
 /-- [rime_algebra::validate::optimal::charge_rows]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 675:4-679:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 694:4-698:5 -/
 @[rust_loop]
 def validate.optimal.charge_rows_loop
   (p : validate.choice.ChoiceProblem) (obj : validate.optimal.Objective)
@@ -9484,7 +9518,7 @@ def validate.optimal.charge_rows_loop
     (red, lb, rows_ok, i)
 
 /-- [rime_algebra::validate::optimal::charge_rows]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 662:0-681:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 681:0-700:1 -/
 @[reducible]
 def validate.optimal.charge_rows
   (p : validate.choice.ChoiceProblem) (obj : validate.optimal.Objective)
@@ -9499,7 +9533,7 @@ def validate.optimal.charge_rows
     0#usize
 
 /-- [rime_algebra::validate::optimal::lowers]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 751:0-753:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 770:0-772:1 -/
 def validate.optimal.lowers (s : rime_facts.exact.ExactSum) : Result Bool := do
   let b ← rime_facts.exact.ExactSum.is_finite s
   if b
@@ -9507,7 +9541,7 @@ def validate.optimal.lowers (s : rime_facts.exact.ExactSum) : Result Bool := do
   else ok true
 
 /-- [rime_algebra::validate::optimal::gathers]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 684:0-690:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 703:0-709:1 -/
 def validate.optimal.gathers
   (fixed : Std.U8) (r : validate.optimal.Reduced) : Result Bool := do
   if fixed = validate.optimal.TAKEN
@@ -9520,7 +9554,7 @@ def validate.optimal.gathers
     else ok false
 
 /-- [rime_algebra::validate::optimal::gather]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 697:4-703:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 716:4-722:5 -/
 @[rust_loop_body]
 def validate.optimal.gather_loop.body
   (fix : Slice Std.U8) (red : Slice validate.optimal.Reduced)
@@ -9552,7 +9586,7 @@ def validate.optimal.gather_loop.body
   else ok (done (unbounded, lb))
 
 /-- [rime_algebra::validate::optimal::gather]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 697:4-703:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 716:4-722:5 -/
 @[rust_loop]
 def validate.optimal.gather_loop
   (fix : Slice Std.U8) (red : Slice validate.optimal.Reduced)
@@ -9565,7 +9599,7 @@ def validate.optimal.gather_loop
     (lb, unbounded, m)
 
 /-- [rime_algebra::validate::optimal::gather]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 694:0-705:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 713:0-724:1 -/
 @[reducible]
 def validate.optimal.gather
   (fix : Slice Std.U8) (red : Slice validate.optimal.Reduced)
@@ -9575,7 +9609,7 @@ def validate.optimal.gather
   validate.optimal.gather_loop fix red lb false 0#usize
 
 /-- [rime_algebra::validate::optimal::bound_holds]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 712:0-747:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 731:0-766:1 -/
 def validate.optimal.bound_holds
   (p : validate.choice.ChoiceProblem) (obj : validate.optimal.Objective)
   (c : validate.choice.Choice) (cert : validate.optimal.BranchCert)
@@ -9634,7 +9668,7 @@ def validate.optimal.bound_holds
   else ok false
 
 /-- [rime_algebra::validate::optimal::backup]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 834:4-844:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 848:4-858:5 -/
 @[rust_loop_body]
 def validate.optimal.backup_loop.body
   (stack : Slice Std.Usize) (fix : Slice Std.U8) (second : Slice Bool)
@@ -9662,7 +9696,7 @@ def validate.optimal.backup_loop.body
     else ok (done (resumed, fix, second, depth))
 
 /-- [rime_algebra::validate::optimal::backup]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 834:4-844:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 848:4-858:5 -/
 @[rust_loop]
 def validate.optimal.backup_loop
   (fix : Slice Std.U8) (stack : Slice Std.Usize) (second : Slice Bool)
@@ -9675,7 +9709,7 @@ def validate.optimal.backup_loop
     (fix, second, depth, resumed)
 
 /-- [rime_algebra::validate::optimal::backup]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 832:0-846:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 846:0-860:1 -/
 @[reducible]
 def validate.optimal.backup
   (fix : Slice Std.U8) (stack : Slice Std.Usize) (second : Slice Bool)
@@ -9685,35 +9719,9 @@ def validate.optimal.backup
   validate.optimal.backup_loop fix stack second depth false
 
 /-- [rime_algebra::validate::optimal::walk_level]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 770:4-773:5 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 796:4-831:5 -/
 @[rust_loop_body]
-def validate.optimal.walk_level_loop0.body
-  (nodes : Std.Usize) (fix : alloc.vec.Vec Std.U8) (m : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
-    Std.U8))
-  := do
-  if m < nodes
-  then
-    let fix1 ← alloc.vec.Vec.push fix validate.optimal.FREE
-    let m1 ← m + 1#usize
-    ok (cont (fix1, m1))
-  else ok (done fix)
-
-/-- [rime_algebra::validate::optimal::walk_level]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 770:4-773:5 -/
-@[rust_loop]
-def validate.optimal.walk_level_loop0
-  (nodes : Std.Usize) (fix : alloc.vec.Vec Std.U8) (m : Std.Usize) :
-  Result (alloc.vec.Vec Std.U8)
-  := do
-  loop
-    (fun (fix1, m1) => validate.optimal.walk_level_loop0.body nodes fix1 m1)
-    (fix, m)
-
-/-- [rime_algebra::validate::optimal::walk_level]: loop body 1:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 782:4-817:5 -/
-@[rust_loop_body]
-def validate.optimal.walk_level_loop1.body
+def validate.optimal.walk_level_loop.body
   (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
   (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
   (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
@@ -9853,10 +9861,10 @@ def validate.optimal.walk_level_loop1.body
       else ok (done (fault, done1, i3))
   else ok (done (fault, done1, i3))
 
-/-- [rime_algebra::validate::optimal::walk_level]: loop 1:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 782:4-817:5 -/
+/-- [rime_algebra::validate::optimal::walk_level]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 796:4-831:5 -/
 @[rust_loop]
-def validate.optimal.walk_level_loop1
+def validate.optimal.walk_level_loop
   (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
   (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
   (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
@@ -9876,12 +9884,12 @@ def validate.optimal.walk_level_loop1
   := do
   loop
     (fun (fix1, stack1, second1, depth1, fault1, done2, i4) =>
-      validate.optimal.walk_level_loop1.body i v v1 v2 v3 v4 v5 i1 v6 i2 v7 obj
+      validate.optimal.walk_level_loop.body i v v1 v2 v3 v4 v5 i1 v6 i2 v7 obj
       c v8 v9 v10 pins l tree nodes fix1 stack1 second1 depth1 fault1 done2 i4)
     (fix, stack, second, depth, fault, done1, i3)
 
 /-- [rime_algebra::validate::optimal::walk_level]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 758:0-828:1 -/
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 777:0-842:1 -/
 def validate.optimal.walk_level
   (p : validate.choice.ChoiceProblem) (obj : validate.optimal.Objective)
   (c : validate.choice.Choice) (cert : validate.optimal.BranchCert)
@@ -9892,10 +9900,9 @@ def validate.optimal.walk_level
     alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (alloc.vec.Vec
       validate.optimal.CertNode)) cert.levels l
   let nodes := alloc.vec.Vec.len p.node_owner
-  let fix ←
-    validate.optimal.walk_level_loop0 nodes (alloc.vec.Vec.new Std.U8) 0#usize
+  let fix ← validate.optimal.free_fixings nodes
   let (fault, done1, i) ←
-    validate.optimal.walk_level_loop1 p.num_classes p.node_owner p.child_indptr
+    validate.optimal.walk_level_loop p.num_classes p.node_owner p.child_indptr
       p.child_classes p.roots p.cut_indptr p.cut_nodes p.sum_width p.sums
       p.max_width p.maxes obj c cert.levels cert.cycle_indptr cert.cycle_nodes
       pins l tree nodes fix (alloc.vec.Vec.new Std.Usize) (alloc.vec.Vec.new
@@ -9912,7 +9919,7 @@ def validate.optimal.walk_level
   | some _ => ok fault
 
 /-- [rime_algebra::validate::optimal::check_optimal]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 874:4-877:5
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 888:4-891:5
     Visibility: public -/
 @[rust_loop_body]
 def validate.optimal.check_optimal_loop0.body
@@ -9932,7 +9939,7 @@ def validate.optimal.check_optimal_loop0.body
   else ok (done pins)
 
 /-- [rime_algebra::validate::optimal::check_optimal]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 874:4-877:5
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 888:4-891:5
     Visibility: public -/
 @[rust_loop]
 def validate.optimal.check_optimal_loop0
@@ -9947,7 +9954,7 @@ def validate.optimal.check_optimal_loop0
     (pins, l)
 
 /-- [rime_algebra::validate::optimal::check_optimal]: loop body 1:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 880:4-883:5
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 894:4-897:5
     Visibility: public -/
 @[rust_loop_body]
 def validate.optimal.check_optimal_loop1.body
@@ -9978,7 +9985,7 @@ def validate.optimal.check_optimal_loop1.body
   else ok (done (rejected, l))
 
 /-- [rime_algebra::validate::optimal::check_optimal]: loop 1:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 880:4-883:5
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 894:4-897:5
     Visibility: public -/
 @[rust_loop]
 def validate.optimal.check_optimal_loop1
@@ -9997,7 +10004,7 @@ def validate.optimal.check_optimal_loop1
     (rejected, l)
 
 /-- [rime_algebra::validate::optimal::check_optimal]:
-    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 852:0-892:1
+    Source: 'crates/rime-algebra/src/validate/optimal.rs', lines 866:0-906:1
     Visibility: public -/
 def validate.optimal.check_optimal
   (p : validate.choice.ChoiceProblem) (obj : validate.optimal.Objective)
@@ -15903,7 +15910,7 @@ def validate.replay.check_cert
       { step := 0#usize, fault := validate.replay.CertFault.Table })
 
 /-- [rime_algebra::validate::search::problem_laid]:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 77:0-86:1 -/
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 80:0-89:1 -/
 def validate.search.problem_laid
   (p : validate.choice.ChoiceProblem) : Result Bool := do
   let nodes := alloc.vec.Vec.len p.node_owner
@@ -15942,148 +15949,8 @@ def validate.search.problem_laid
     else ok false
   else ok false
 
-/-- [rime_algebra::validate::search::search_cycles_ok]: loop body 1:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 102:8-106:9 -/
-@[rust_loop_body]
-def validate.search.search_cycles_ok_loop0_loop0.body
-  (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
-  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
-  (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
-  (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
-  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (v8 : alloc.vec.Vec Std.Usize)
-  (start : Std.Usize) («end» : Std.Usize) (ok1 : Bool) (j : Std.Usize) :
-  Result (ControlFlow (Bool × Std.Usize) Bool)
-  := do
-  if ok1
-  then
-    if j < «end»
-    then
-      let i3 ← j + 1#usize
-      let next ← if i3 < «end»
-                   then ok i3
-                   else ok start
-      let i4 ←
-        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
-          v8 j
-      let i5 ←
-        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
-          v8 next
-      let i6 ←
-        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) v
-          i5
-      let ok2 ←
-        validate.optimal.reads
-          {
-            num_classes := i,
-            node_owner := v,
-            child_indptr := v1,
-            child_classes := v2,
-            roots := v3,
-            cut_indptr := v4,
-            cut_nodes := v5,
-            sum_width := i1,
-            sums := v6,
-            max_width := i2,
-            maxes := v7
-          } i4 i6
-      ok (cont (ok2, i3))
-    else ok (done ok1)
-  else ok (done ok1)
-
-/-- [rime_algebra::validate::search::search_cycles_ok]: loop 1:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 102:8-106:9 -/
-@[rust_loop]
-def validate.search.search_cycles_ok_loop0_loop0
-  (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
-  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
-  (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
-  (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
-  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (v8 : alloc.vec.Vec Std.Usize)
-  (ok1 : Bool) (start : Std.Usize) («end» : Std.Usize) (j : Std.Usize) :
-  Result Bool
-  := do
-  loop
-    (fun (ok2, j1) => validate.search.search_cycles_ok_loop0_loop0.body i v v1
-      v2 v3 v4 v5 i1 v6 i2 v7 v8 start «end» ok2 j1)
-    (ok1, j)
-
-/-- [rime_algebra::validate::search::search_cycles_ok]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 98:4-109:5 -/
-@[rust_loop_body]
-def validate.search.search_cycles_ok_loop0.body
-  (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
-  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
-  (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
-  (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
-  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (v8 : alloc.vec.Vec Std.Usize)
-  (v9 : alloc.vec.Vec Std.Usize) (ok1 : Bool) (i3 : Std.Usize) :
-  Result (ControlFlow (Bool × Std.Usize) Bool)
-  := do
-  if ok1
-  then
-    let i4 ← i3 + 1#usize
-    let i5 := alloc.vec.Vec.len v8
-    if i4 < i5
-    then
-      let start ←
-        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
-          v8 i3
-      let «end» ←
-        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
-          v8 i4
-      let ok2 ←
-        validate.search.search_cycles_ok_loop0_loop0 i v v1 v2 v3 v4 v5 i1 v6
-          i2 v7 v9 ok1 start «end» start
-      let ok3 ← if ok2
-                  then ok (start < «end»)
-                  else ok false
-      let i6 ← i3 + 1#usize
-      ok (cont (ok3, i6))
-    else ok (done ok1)
-  else ok (done ok1)
-
-/-- [rime_algebra::validate::search::search_cycles_ok]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 98:4-109:5 -/
-@[rust_loop]
-def validate.search.search_cycles_ok_loop0
-  (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
-  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
-  (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
-  (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
-  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (v8 : alloc.vec.Vec Std.Usize)
-  (v9 : alloc.vec.Vec Std.Usize) (ok1 : Bool) (i3 : Std.Usize) :
-  Result Bool
-  := do
-  loop
-    (fun (ok2, i4) => validate.search.search_cycles_ok_loop0.body i v v1 v2 v3
-      v4 v5 i1 v6 i2 v7 v8 v9 ok2 i4)
-    (ok1, i3)
-
-/-- [rime_algebra::validate::search::search_cycles_ok]:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 89:0-111:1 -/
-def validate.search.search_cycles_ok
-  (p : validate.choice.ChoiceProblem) (tree : validate.search.SearchTree) :
-  Result Bool
-  := do
-  let nodes := alloc.vec.Vec.len p.node_owner
-  let s := alloc.vec.Vec.deref tree.cycle_indptr
-  let i := alloc.vec.Vec.len tree.cycle_nodes
-  let b ← validate.kernel.spans_ok s i
-  if b
-  then
-    let s1 := alloc.vec.Vec.deref tree.cycle_nodes
-    let b1 ← validate.replay.all_below s1 nodes
-    if b1
-    then
-      validate.search.search_cycles_ok_loop0 p.num_classes p.node_owner
-        p.child_indptr p.child_classes p.roots p.cut_indptr p.cut_nodes
-        p.sum_width p.sums p.max_width p.maxes tree.cycle_indptr
-        tree.cycle_nodes true 0#usize
-    else ok false
-  else ok false
-
 /-- [rime_algebra::validate::search::breaks_struct]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 120:12-125:13 -/
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 98:12-103:13 -/
 @[rust_loop_body]
 def validate.search.breaks_struct_loop.body
   (v : alloc.vec.Vec Std.Usize) (fix : Slice Std.U8) (nodes : Std.Usize)
@@ -16108,7 +15975,7 @@ def validate.search.breaks_struct_loop.body
   else ok (done taken)
 
 /-- [rime_algebra::validate::search::breaks_struct]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 120:12-125:13 -/
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 98:12-103:13 -/
 @[rust_loop]
 def validate.search.breaks_struct_loop
   (v : alloc.vec.Vec Std.Usize) (fix : Slice Std.U8) (nodes : Std.Usize)
@@ -16121,7 +15988,7 @@ def validate.search.breaks_struct_loop
     (taken, n)
 
 /-- [rime_algebra::validate::search::breaks_struct]:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 114:0-148:1 -/
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 92:0-126:1 -/
 def validate.search.breaks_struct
   (p : validate.choice.ChoiceProblem) (tree : validate.search.SearchTree)
   (fix : Slice Std.U8) (r : validate.search.SearchRow) :
@@ -16194,7 +16061,7 @@ def validate.search.breaks_struct
     else ok false
 
 /-- [rime_algebra::validate::search::taken_classes]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 154:4-157:5 -/
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 132:4-135:5 -/
 @[rust_loop_body]
 def validate.search.taken_classes_loop0.body
   (p : validate.choice.ChoiceProblem) (has : alloc.vec.Vec Bool)
@@ -16210,7 +16077,7 @@ def validate.search.taken_classes_loop0.body
   else ok (done (p.node_owner, has))
 
 /-- [rime_algebra::validate::search::taken_classes]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 154:4-157:5 -/
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 132:4-135:5 -/
 @[rust_loop]
 def validate.search.taken_classes_loop0
   (p : validate.choice.ChoiceProblem) (has : alloc.vec.Vec Bool)
@@ -16222,7 +16089,7 @@ def validate.search.taken_classes_loop0
     (has, k)
 
 /-- [rime_algebra::validate::search::taken_classes]: loop body 1:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 159:4-164:5 -/
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 137:4-142:5 -/
 @[rust_loop_body]
 def validate.search.taken_classes_loop1.body
   (v : alloc.vec.Vec Std.Usize) (fix : Slice Std.U8) (has : alloc.vec.Vec Bool)
@@ -16250,7 +16117,7 @@ def validate.search.taken_classes_loop1.body
   else ok (done has)
 
 /-- [rime_algebra::validate::search::taken_classes]: loop 1:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 159:4-164:5 -/
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 137:4-142:5 -/
 @[rust_loop]
 def validate.search.taken_classes_loop1
   (v : alloc.vec.Vec Std.Usize) (fix : Slice Std.U8) (has : alloc.vec.Vec Bool)
@@ -16262,7 +16129,7 @@ def validate.search.taken_classes_loop1
     (has, n)
 
 /-- [rime_algebra::validate::search::taken_classes]:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 151:0-166:1 -/
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 129:0-144:1 -/
 def validate.search.taken_classes
   (p : validate.choice.ChoiceProblem) (fix : Slice Std.U8) :
   Result (alloc.vec.Vec Bool)
@@ -16272,7 +16139,7 @@ def validate.search.taken_classes
   validate.search.taken_classes_loop1 v fix has 0#usize
 
 /-- [rime_algebra::validate::search::complete_fix_ok]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 174:4-177:5 -/
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 152:4-155:5 -/
 @[rust_loop_body]
 def validate.search.complete_fix_ok_loop0.body
   (p : validate.choice.ChoiceProblem) (has : alloc.vec.Vec Bool) (ok1 : Bool)
@@ -16296,7 +16163,7 @@ def validate.search.complete_fix_ok_loop0.body
   else ok (done (p, ok1))
 
 /-- [rime_algebra::validate::search::complete_fix_ok]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 174:4-177:5 -/
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 152:4-155:5 -/
 @[rust_loop]
 def validate.search.complete_fix_ok_loop0
   (p : validate.choice.ChoiceProblem) (has : alloc.vec.Vec Bool) (ok1 : Bool)
@@ -16308,7 +16175,7 @@ def validate.search.complete_fix_ok_loop0
     (ok1, r)
 
 /-- [rime_algebra::validate::search::complete_fix_ok]: loop body 2:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 182:12-185:13 -/
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 160:12-163:13 -/
 @[rust_loop_body]
 def validate.search.complete_fix_ok_loop1_loop0.body
   (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
@@ -16333,7 +16200,7 @@ def validate.search.complete_fix_ok_loop1_loop0.body
   else ok (done ok1)
 
 /-- [rime_algebra::validate::search::complete_fix_ok]: loop 2:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 182:12-185:13 -/
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 160:12-163:13 -/
 @[rust_loop]
 def validate.search.complete_fix_ok_loop1_loop0
   (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
@@ -16346,7 +16213,7 @@ def validate.search.complete_fix_ok_loop1_loop0
     (ok1, j)
 
 /-- [rime_algebra::validate::search::complete_fix_ok]: loop body 1:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 179:4-188:5 -/
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 157:4-166:5 -/
 @[rust_loop_body]
 def validate.search.complete_fix_ok_loop1.body
   (p : validate.choice.ChoiceProblem) (fix : Slice Std.U8)
@@ -16375,7 +16242,7 @@ def validate.search.complete_fix_ok_loop1.body
   else ok (done ok1)
 
 /-- [rime_algebra::validate::search::complete_fix_ok]: loop 1:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 179:4-188:5 -/
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 157:4-166:5 -/
 @[rust_loop]
 def validate.search.complete_fix_ok_loop1
   (p : validate.choice.ChoiceProblem) (fix : Slice Std.U8)
@@ -16388,7 +16255,7 @@ def validate.search.complete_fix_ok_loop1
     (ok1, n)
 
 /-- [rime_algebra::validate::search::complete_fix_ok]:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 170:0-190:1 -/
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 148:0-168:1 -/
 def validate.search.complete_fix_ok
   (p : validate.choice.ChoiceProblem) (fix : Slice Std.U8) : Result Bool := do
   let has ← validate.search.taken_classes p fix
@@ -16396,7 +16263,7 @@ def validate.search.complete_fix_ok
   validate.search.complete_fix_ok_loop1 p1 fix has ok1 0#usize
 
 /-- [rime_algebra::validate::search::collect_taken]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 196:4-201:5 -/
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 174:4-179:5 -/
 @[rust_loop_body]
 def validate.search.collect_taken_loop.body
   (fix : Slice Std.U8) (out : alloc.vec.Vec Std.Usize) (n : Std.Usize) :
@@ -16416,7 +16283,7 @@ def validate.search.collect_taken_loop.body
   else ok (done out)
 
 /-- [rime_algebra::validate::search::collect_taken]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 196:4-201:5 -/
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 174:4-179:5 -/
 @[rust_loop]
 def validate.search.collect_taken_loop
   (fix : Slice Std.U8) (out : alloc.vec.Vec Std.Usize) (n : Std.Usize) :
@@ -16427,51 +16294,24 @@ def validate.search.collect_taken_loop
     (out, n)
 
 /-- [rime_algebra::validate::search::collect_taken]:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 193:0-203:1 -/
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 171:0-181:1 -/
 @[reducible]
 def validate.search.collect_taken
   (fix : Slice Std.U8) : Result (alloc.vec.Vec Std.Usize) := do
   validate.search.collect_taken_loop fix (alloc.vec.Vec.new Std.Usize) 0#usize
 
 /-- [rime_algebra::validate::search::check_search_cover]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 227:4-230:5
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 211:4-262:5
     Visibility: public -/
 @[rust_loop_body]
-def validate.search.check_search_cover_loop0.body
-  (nodes : Std.Usize) (fix : alloc.vec.Vec Std.U8) (m : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
-    Std.U8))
-  := do
-  if m < nodes
-  then
-    let fix1 ← alloc.vec.Vec.push fix validate.optimal.FREE
-    let m1 ← m + 1#usize
-    ok (cont (fix1, m1))
-  else ok (done fix)
-
-/-- [rime_algebra::validate::search::check_search_cover]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 227:4-230:5
-    Visibility: public -/
-@[rust_loop]
-def validate.search.check_search_cover_loop0
-  (nodes : Std.Usize) (fix : alloc.vec.Vec Std.U8) (m : Std.Usize) :
-  Result (alloc.vec.Vec Std.U8)
-  := do
-  loop
-    (fun (fix1, m1) => validate.search.check_search_cover_loop0.body nodes fix1
-      m1)
-    (fix, m)
-
-/-- [rime_algebra::validate::search::check_search_cover]: loop body 1:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 238:4-289:5
-    Visibility: public -/
-@[rust_loop_body]
-def validate.search.check_search_cover_loop1.body
+def validate.search.check_search_cover_loop.body
   (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
   (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
   (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
   (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
-  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (tree : validate.search.SearchTree)
+  (v7 : alloc.vec.Vec (alloc.vec.Vec F64))
+  (v8 : alloc.vec.Vec validate.search.SearchNode)
+  (v9 : alloc.vec.Vec Std.Usize) (v10 : alloc.vec.Vec Std.Usize)
   (allow_pruned : Bool) (nodes : Std.Usize) (fix : alloc.vec.Vec Std.U8)
   (stack : alloc.vec.Vec Std.Usize) (second : alloc.vec.Vec Bool)
   (depth : Std.Usize) (leaves : alloc.vec.Vec validate.search.SearchLeaf)
@@ -16480,23 +16320,22 @@ def validate.search.check_search_cover_loop1.body
   Result (ControlFlow ((alloc.vec.Vec Std.U8) × (alloc.vec.Vec Std.Usize) ×
     (alloc.vec.Vec Bool) × Std.Usize × (alloc.vec.Vec
     validate.search.SearchLeaf) × (Option (Std.Usize ×
-    validate.search.SearchFault)) × Bool × Std.Usize)
-    (validate.search.SearchTree × (alloc.vec.Vec validate.search.SearchLeaf)
-    × (Option (Std.Usize × validate.search.SearchFault)) × Bool ×
-    Std.Usize))
+    validate.search.SearchFault)) × Bool × Std.Usize) ((alloc.vec.Vec
+    validate.search.SearchLeaf) × (Option (Std.Usize ×
+    validate.search.SearchFault)) × Bool × Std.Usize))
   := do
   let b := core.option.Option.is_none fault
   if b
   then
     if done1
-    then ok (done (tree, leaves, fault, done1, i3))
+    then ok (done (leaves, fault, done1, i3))
     else
-      let i4 := alloc.vec.Vec.len tree.nodes
+      let i4 := alloc.vec.Vec.len v8
       if i3 < i4
       then
         let sn ←
           alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-            validate.search.SearchNode) tree.nodes i3
+            validate.search.SearchNode) v8 i3
         match sn with
         | validate.search.SearchNode.Split n =>
           if n >= nodes
@@ -16557,7 +16396,7 @@ def validate.search.check_search_cover_loop1.body
                 sums := v6,
                 max_width := i2,
                 maxes := v7
-              } tree s r
+              } { nodes := v8, cycle_indptr := v9, cycle_nodes := v10 } s r
           if b1
           then
             let (s1, deref_mut_back) ← lift (alloc.vec.Vec.deref_mut fix)
@@ -16591,10 +16430,10 @@ def validate.search.check_search_cover_loop1.body
           if b1
           then
             let s1 := alloc.vec.Vec.deref fix
-            let v8 ← validate.search.collect_taken s1
+            let v11 ← validate.search.collect_taken s1
             let leaves1 ←
               alloc.vec.Vec.push leaves
-                ({ chosen_nodes := v8, complete := true } :
+                ({ chosen_nodes := v11, complete := true } :
                 validate.search.SearchLeaf)
             let (s2, deref_mut_back) ← lift (alloc.vec.Vec.deref_mut fix)
             let s3 := alloc.vec.Vec.deref stack
@@ -16611,10 +16450,10 @@ def validate.search.check_search_cover_loop1.body
           if allow_pruned
           then
             let s := alloc.vec.Vec.deref fix
-            let v8 ← validate.search.collect_taken s
+            let v11 ← validate.search.collect_taken s
             let leaves1 ←
               alloc.vec.Vec.push leaves
-                ({ chosen_nodes := v8, complete := false } :
+                ({ chosen_nodes := v11, complete := false } :
                 validate.search.SearchLeaf)
             let (s1, deref_mut_back) ← lift (alloc.vec.Vec.deref_mut fix)
             let s2 := alloc.vec.Vec.deref stack
@@ -16627,37 +16466,38 @@ def validate.search.check_search_cover_loop1.body
           else
             ok (cont (fix, stack, second, depth, leaves, some (i3,
               validate.search.SearchFault.PrunedDisallowed), done1, i3))
-      else ok (done (tree, leaves, fault, done1, i3))
-  else ok (done (tree, leaves, fault, done1, i3))
+      else ok (done (leaves, fault, done1, i3))
+  else ok (done (leaves, fault, done1, i3))
 
-/-- [rime_algebra::validate::search::check_search_cover]: loop 1:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 238:4-289:5
+/-- [rime_algebra::validate::search::check_search_cover]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 211:4-262:5
     Visibility: public -/
 @[rust_loop]
-def validate.search.check_search_cover_loop1
+def validate.search.check_search_cover_loop
   (i : Std.Usize) (v : alloc.vec.Vec Std.Usize) (v1 : alloc.vec.Vec Std.Usize)
   (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.Usize)
   (v4 : alloc.vec.Vec Std.Usize) (v5 : alloc.vec.Vec Std.Usize)
   (i1 : Std.Usize) (v6 : alloc.vec.Vec (alloc.vec.Vec F64)) (i2 : Std.Usize)
-  (v7 : alloc.vec.Vec (alloc.vec.Vec F64)) (tree : validate.search.SearchTree)
+  (v7 : alloc.vec.Vec (alloc.vec.Vec F64))
+  (v8 : alloc.vec.Vec validate.search.SearchNode)
+  (v9 : alloc.vec.Vec Std.Usize) (v10 : alloc.vec.Vec Std.Usize)
   (allow_pruned : Bool) (nodes : Std.Usize) (fix : alloc.vec.Vec Std.U8)
   (stack : alloc.vec.Vec Std.Usize) (second : alloc.vec.Vec Bool)
   (depth : Std.Usize) (leaves : alloc.vec.Vec validate.search.SearchLeaf)
   (fault : Option (Std.Usize × validate.search.SearchFault)) (done1 : Bool)
   (i3 : Std.Usize) :
-  Result (validate.search.SearchTree × (alloc.vec.Vec
-    validate.search.SearchLeaf) × (Option (Std.Usize ×
+  Result ((alloc.vec.Vec validate.search.SearchLeaf) × (Option (Std.Usize ×
     validate.search.SearchFault)) × Bool × Std.Usize)
   := do
   loop
     (fun (fix1, stack1, second1, depth1, leaves1, fault1, done2, i4) =>
-      validate.search.check_search_cover_loop1.body i v v1 v2 v3 v4 v5 i1 v6 i2
-      v7 tree allow_pruned nodes fix1 stack1 second1 depth1 leaves1 fault1
+      validate.search.check_search_cover_loop.body i v v1 v2 v3 v4 v5 i1 v6 i2
+      v7 v8 v9 v10 allow_pruned nodes fix1 stack1 second1 depth1 leaves1 fault1
       done2 i4)
     (fix, stack, second, depth, leaves, fault, done1, i3)
 
 /-- [rime_algebra::validate::search::check_search_cover]:
-    Source: 'crates/rime-algebra/src/validate/search.rs', lines 207:0-303:1
+    Source: 'crates/rime-algebra/src/validate/search.rs', lines 185:0-276:1
     Visibility: public -/
 def validate.search.check_search_cover
   (p : validate.choice.ChoiceProblem) (tree : validate.search.SearchTree)
@@ -16668,24 +16508,25 @@ def validate.search.check_search_cover
   let b ← validate.search.problem_laid p
   if b
   then
-    let b1 ← validate.search.search_cycles_ok p tree
+    let s := alloc.vec.Vec.deref tree.cycle_indptr
+    let s1 := alloc.vec.Vec.deref tree.cycle_nodes
+    let b1 ← validate.optimal.cycles_valid p s s1
     if b1
     then
       let nodes := alloc.vec.Vec.len p.node_owner
-      let fix ←
-        validate.search.check_search_cover_loop0 nodes (alloc.vec.Vec.new
-          Std.U8) 0#usize
-      let (tree1, leaves, fault, done1, i) ←
-        validate.search.check_search_cover_loop1 p.num_classes p.node_owner
+      let fix ← validate.optimal.free_fixings nodes
+      let (leaves, fault, done1, i) ←
+        validate.search.check_search_cover_loop p.num_classes p.node_owner
           p.child_indptr p.child_classes p.roots p.cut_indptr p.cut_nodes
-          p.sum_width p.sums p.max_width p.maxes tree allow_pruned nodes fix
-          (alloc.vec.Vec.new Std.Usize) (alloc.vec.Vec.new Bool) 0#usize
-          (alloc.vec.Vec.new validate.search.SearchLeaf) none false 0#usize
+          p.sum_width p.sums p.max_width p.maxes tree.nodes tree.cycle_indptr
+          tree.cycle_nodes allow_pruned nodes fix (alloc.vec.Vec.new Std.Usize)
+          (alloc.vec.Vec.new Bool) 0#usize (alloc.vec.Vec.new
+          validate.search.SearchLeaf) none false 0#usize
       match fault with
       | none =>
         if done1
         then
-          let i1 := alloc.vec.Vec.len tree1.nodes
+          let i1 := alloc.vec.Vec.len tree.nodes
           if i = i1
           then ok (core.result.Result.Ok leaves)
           else

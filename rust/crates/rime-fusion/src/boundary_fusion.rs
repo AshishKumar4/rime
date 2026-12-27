@@ -190,6 +190,7 @@ fn attr_bool(attrs: &[(String, AttrVal)], key: &str) -> Option<bool> {
     }
 }
 
+#[cfg(test)]
 fn attr_i64(attrs: &[(String, AttrVal)], key: &str) -> Option<i64> {
     match find_attr(attrs, key)? {
         AttrVal::I64(i) => Some(*i),
@@ -197,6 +198,7 @@ fn attr_i64(attrs: &[(String, AttrVal)], key: &str) -> Option<i64> {
     }
 }
 
+#[cfg(test)]
 fn attr_f64(attrs: &[(String, AttrVal)], key: &str) -> Option<f64> {
     attrs.iter().find_map(|(k, v)| match (k.as_str(), v) {
         (k0, AttrVal::F64(f)) if k0 == key => Some(*f),
@@ -1183,10 +1185,7 @@ fn match_gate_activation(
     // Strip optional per-head broadcast `[..., 1] -> [..., Dv]` on the FP32 activation result.
     let mut cur = val;
     let mut bcast_tail = Vec::new();
-    loop {
-        let Some((bid, _)) = index.producer_of(cur) else {
-            break;
-        };
+    while let Some((bid, _)) = index.producer_of(cur) {
         if claimed.contains(&bid) {
             break;
         }
@@ -1402,9 +1401,10 @@ fn match_attention_output_gate(
         let mut region: HashSet<NodeId> = nodes.iter().copied().collect();
         let mut private_nodes = Vec::new();
         for &nid in nodes.iter().rev() {
-            if nid == u || graph.node(nid).results[0] == mul_out {
-                private_nodes.push(nid);
-            } else if !index.escapes(graph.node(nid).results[0], &region) {
+            if nid == u
+                || graph.node(nid).results[0] == mul_out
+                || !index.escapes(graph.node(nid).results[0], &region)
+            {
                 private_nodes.push(nid);
             } else {
                 region.remove(&nid);

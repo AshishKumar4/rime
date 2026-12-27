@@ -1176,8 +1176,8 @@ impl Placer<'_> {
         if workers <= 1 {
             return Ok(());
         }
-        let slots: Vec<Mutex<Option<Result<Arc<Kernel>, Error>>>> =
-            (0..missing.len()).map(|_| Mutex::new(None)).collect();
+        type KernelSlot = Mutex<Option<Result<Arc<Kernel>, Error>>>;
+        let slots: Vec<KernelSlot> = (0..missing.len()).map(|_| Mutex::new(None)).collect();
         let cursor = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..workers {
