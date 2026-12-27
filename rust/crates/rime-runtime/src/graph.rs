@@ -506,7 +506,10 @@ impl Cancellation {
     /// issued sends still rendezvous at the second barrier (ragged.ptx).
     pub fn stop_all<'a>(ranks: impl Iterator<Item = &'a Self> + Clone) {
         for rank in ranks.clone() {
-            rank.word().store(1, Ordering::SeqCst);
+            // A partial group submission publishes cancellation before
+            // the batch handles its error. A second publisher must not
+            // move an already released rank back to the first phase.
+            rank.word().fetch_max(1, Ordering::SeqCst);
         }
         for rank in ranks {
             rank.word().store(2, Ordering::SeqCst);
