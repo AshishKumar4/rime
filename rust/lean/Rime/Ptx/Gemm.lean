@@ -5904,7 +5904,7 @@ private theorem hopper_epilogue_tma_box_spec (req : codegen.gemm.plan.GemmPlanRe
       (hcore .GroupedGmm _ false true false (fun h => by cases h) (fun _ => rfl) (fun h => by cases h) (Or.inr (Or.inl rfl))))
   · cases hod : req.output_dtype <;> simp only [bind_ok, uncurry, ↓reduceIte, Bool.false_eq_true, WP.spec_ok]
     all_goals try exact ⟨by scalar_tac, fun _ => rfl⟩
-    all_goals (simpa only [↓reduceIte, Bool.false_eq_true] using
+    all_goals (simpa only [bind_ok, ↓reduceIte, Bool.false_eq_true] using
       (hcore .GroupedTgmm _ false false true (fun h => by cases h) (fun h => by cases h) (fun _ => rfl) (Or.inr (Or.inr rfl))))
 
 /-- `blackwell_epilogue_smem_bytes` fits within `avail_smem` and is zero outside Blackwell `Dense`/`GroupedGmm`. -/
