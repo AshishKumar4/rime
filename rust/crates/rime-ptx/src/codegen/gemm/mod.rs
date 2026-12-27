@@ -2298,6 +2298,15 @@ mod tests {
                     input_tiled_scales: false,
                     round_pre_act: false,
                 };
+                if output_dtype == GemmOutputDType::MxFp8 && !tiled_scales {
+                    // A 16-column tile cannot quantize a 32-column
+                    // block alone. The finish sees every column.
+                    let mut automatic = spec(0);
+                    automatic.req.k = 4096;
+                    automatic.req.requested_tile_n = 16;
+                    assert!(plan_stage4_gemm_with_facts(automatic, facts).is_err());
+                    emit_stage4_gemm_pair(automatic, facts, Hooks::default()).unwrap().unwrap();
+                }
                 // A launch of `kernel` over `buffers`, its parameters bound by name (`out`, the buffer its `p_out` is).
                 let run = |kernel: &GeneratedKernel, rets: &[BufferContract], out: usize, buffers: Vec<Vec<u8>>| {
                     // An NVFP4 output's tensor scale, 1, its one free scalar.

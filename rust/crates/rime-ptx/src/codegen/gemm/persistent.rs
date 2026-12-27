@@ -1069,14 +1069,7 @@ fn build_stage4_gemm_abi_and_params(
     };
     let (block, cluster, smem_bytes) = match launch {
         Launch::Finish { threads, .. } => (threads, 1, 0),
-        Launch::Whole | Launch::Sums => {
-            let smem = if tma_ep.is_none() && matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) {
-                plan.stage_stride_bytes * plan.stages + gemm_stage_trailer_bytes(plan.stages)
-            } else {
-                plan.smem_bytes
-            };
-            (plan.threads_per_block, plan.cluster_ctas, smem)
-        }
+        Launch::Whole | Launch::Sums => (plan.threads_per_block, plan.cluster_ctas, plan.smem_bytes),
     };
     let abi = FormalKernelAbi {
         param_roles,
@@ -3188,7 +3181,7 @@ pub fn plan_stage4_gemm_hooked(
     hooks: Hooks<'_>,
 ) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
     admit_dense(spec, facts, hooks)?;
-    plan_dense(hooked_spec(spec, hooks), facts, hooks, Launch::Whole)
+    plan_dense(hooked_spec(spec, hooks), facts, hooks, None)
 }
 
 /// Whether a target of `facts` takes the dense product `spec` running `hooks`: its programs at their sites
@@ -3221,14 +3214,15 @@ fn admit_dense(spec: Stage4GemmSpec, facts: NvidiaTargetFacts, hooks: Hooks<'_>)
     Ok(())
 }
 
-/// `launch` (the whole product or its sums, `Launch`) of the admitted dense product `spec` (`admit_dense`) planned on a
+/// The whole product, or the sums feeding `finish`, of the admitted dense product `spec` (`admit_dense`) planned on a
 /// target of `facts`: the kernel its request costs least on (`cheapest_gemm_request_for_layout`).
 fn plan_dense(
     spec: Stage4GemmSpec,
     facts: NvidiaTargetFacts,
     hooks: Hooks<'_>,
-    launch: Launch,
+    finish: Option<GemmPlanRequest>,
 ) -> Result<PlannedGemmKernel, EmitError<GemmPlanError>> {
+    let launch = if finish.is_some() { Launch::Sums } else { Launch::Whole };
     let admit_plan = |plan: &GemmLaunchPlan, swz: Option<SwizzleMode>| -> Result<(), GemmPlanError> {
         let ef = plan.exec_family();
         hooks.sums_on(ef, plan.tile_n, spec.req)?;
@@ -3244,20 +3238,16 @@ fn plan_dense(
         legalize_gemm_isa_request(spec.target_sm, spec.req, *plan, ef, facts)?;
         Ok(())
     };
-    let (_, mut plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_request_for_layout_hooked(
+    let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_launch(
         spec.req,
         &facts,
         (spec.b_kn, spec.b_parts),
         hooks.reads(),
         crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
+        finish,
         admit_plan,
     )?;
     let exec_family = plan.exec_family();
-    if !plan.uses_tma && matches!(exec_family, NvidiaIsaFamily::AmpereAdaMmaSync) {
-        // Non-TMA `mma.sync` uses no mbarrier/TMEM/CLC trailer (`%r_bars` is never dereferenced),
-        // so allocating the 1024 B trailer wastes SMEM and trips `live-buffers` on small stages.
-        plan.smem_bytes = plan.stages * plan.stage_stride_bytes;
-    }
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let sc_tag = if spec.epilogue_scales.any() {
         format!("_sc{:x}", spec.epilogue_scales.to_mask())
@@ -3529,24 +3519,35 @@ fn plan_pair<'a>(
     let Some((sums_spec, sums_hooks)) = split_sums(spec, hooks) else {
         return Ok(None);
     };
-    let sums = plan_dense(sums_spec, facts, sums_hooks, Launch::Sums)?;
+    let automatic = spec.req.requested_splits == 0;
+    let sums = match plan_dense(sums_spec, facts, sums_hooks, Some(spec.req)) {
+        Err(EmitError::Plan(_)) if automatic => return Ok(None),
+        other => other?,
+    };
     let Some(plan) = sums.launch_plan.filter(|plan| plan.splits > 1) else {
         return Ok(None);
     };
-    if spec.req.requested_splits == 0 {
+    if automatic {
         // The sums and the direct result can use different tile shapes.
         // Compare their actual launches, including materialization.
-        let direct = plan_dense(hooked_spec(spec, hooks), facts, hooks, Launch::Whole)?;
-        let whole = direct.launch_plan.ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
+        // A pinned tile can fit only the FP32 accumulation, e.g. a
+        // quantization block wider than the requested output tile.
+        let whole = match plan_dense(hooked_spec(spec, hooks), facts, hooks, None) {
+            Ok(kernel) => kernel.launch_plan,
+            Err(EmitError::Plan(_)) => None,
+            Err(defect) => return Err(defect),
+        };
         let seconds = |tile, pair| crate::codegen::cost::gemm_product_seconds(
             &spec.req, tile, &facts, spec.b_kn, hooks, pair,
         );
-        let faster = match (seconds(&whole, false)?, seconds(&plan, true)?) {
-            (Some(single), Some(split)) => split < single,
-            _ => finished_splits(sums_spec.req, plan, facts),
-        };
-        if !faster {
-            return Ok(None);
+        if let Some(whole) = whole {
+            let faster = match (seconds(&whole, false)?, seconds(&plan, true)?) {
+                (Some(single), Some(split)) => split < single,
+                _ => finished_splits(sums_spec.req, plan, facts),
+            };
+            if !faster {
+                return Ok(None);
+            }
         }
     }
     let req = spec.req;

@@ -576,6 +576,16 @@ fn weight_bytes(mode: GemmScaleMode, depth: u32) -> f64 {
     f64::from(depth) * f64::from(bits) / 8.0 + f64::from(depth.div_ceil(block))
 }
 
+/// The codes and scale bytes a whole output row writes. Tiling a
+/// scale plane changes only its ordering.
+fn output_row_bytes(dtype: GemmOutputDType, cols: u32) -> f64 {
+    match dtype {
+        GemmOutputDType::NvFp4 => weight_bytes(GemmScaleMode::WeightOnlyNvFp4, cols),
+        GemmOutputDType::MxFp8 => weight_bytes(GemmScaleMode::WeightOnlyMxFp8, cols),
+        _ => f64::from(cols) * f64::from(dtype.element_bytes()),
+    }
+}
+
 fn stage_payload(req: &GemmPlanRequest, plan: &GemmLaunchPlan, a_rows: u32) -> f64 {
     let row = f64::from(plan.tile_k) * f64::from(req.dtype.element_bits()) / 8.0;
     let weight = if req.scale_mode.is_weight_only() { weight_bytes(req.scale_mode, plan.tile_k) } else { row };
@@ -633,7 +643,7 @@ fn gemv_work(
     let (m, n, k) = (f64::from(req.m), f64::from(req.n), f64::from(req.k));
     let parts = f64::from(plan.splits);
     let out = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
-    let output = m * f64::from(out) * f64::from(req.output_dtype.element_bytes());
+    let output = m * output_row_bytes(req.output_dtype, out);
     let partials = m * n * parts * 4.0;
     if req.kind.is_gemv_merge() {
         return Some(Work {
@@ -708,16 +718,7 @@ fn gemm_work(
     };
     let b_row = |depth| if weights { Some(weight_bytes(req.scale_mode, depth)) } else { row(reads.b, depth) };
     let (tiles_m, tiles_n, depth, operands, result) = match req.kind {
-        GemmKernelKind::Dense => {
-            let tm = tiles(req.m, plan.tile_m);
-            let tn = tiles(req.n, plan.tile_n);
-            let d = tiles(req.k, plan.tile_k) * i64::from(plan.tile_k);
-            let ops = f64::from(req.m) * row(reads.a, req.k)? + f64::from(req.n) * b_row(req.k)?;
-            let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
-            let res = f64::from(req.m) * f64::from(out_n) * f64::from(req.output_dtype.element_bytes());
-            (tm, tn, d, ops, res)
-        }
-        GemmKernelKind::GroupedGmm => {
+        GemmKernelKind::Dense | GemmKernelKind::GroupedGmm => {
             let groups = product_groups(req);
             let g = i64::from(groups);
             let m_per_g = req.m.div_ceil(groups);
@@ -727,7 +728,7 @@ fn gemm_work(
             let ops = f64::from(req.m) * row(reads.a, req.k)?
                 + f64::from(groups) * f64::from(req.n) * b_row(req.k)?;
             let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
-            let res = f64::from(req.m) * f64::from(out_n) * f64::from(req.output_dtype.element_bytes());
+            let res = f64::from(req.m) * output_row_bytes(req.output_dtype, out_n);
             (tm, tn, d, ops, res)
         }
         GemmKernelKind::GroupedTgmm => {
@@ -1199,7 +1200,7 @@ fn product_price(
     };
     let elements = f64::from(rows) * f64::from(cols) * f64::from(groups);
     let out_cols = cols / (1 + u32::from(req.epilogue.is_gated_packed()));
-    let output = f64::from(rows) * f64::from(out_cols) * f64::from(groups) * f64::from(req.output_dtype.element_bytes());
+    let output = f64::from(rows) * f64::from(groups) * output_row_bytes(req.output_dtype, out_cols);
     let mut extra = 0.0;
     if let Some(program) = hooks.epilogue {
         extra += side_footprint_bytes(program, [rows, out_cols], product_groups(req)) as f64;
@@ -1300,6 +1301,7 @@ pub fn gemm_plan_rank_key(
 
 type DenseGemmCacheKey = (
     GemmPlanRequest,
+    Option<GemmPlanRequest>,
     NvidiaTargetFacts,
     (bool, u8),
     GemmReads,
@@ -1459,12 +1461,41 @@ fn staged_operand_bits_bound(raw: Option<RawOperand>, mma_dtype: MmaDType) -> (u
     }
 }
 
+/// Match a dense tile to the storage that its actual destination
+/// uses before testing residency or ranking it. A scratch pointer
+/// cannot use a TMA epilogue, and a synchronous MMA needs no trailer.
+fn gemm_tile(
+    req: GemmPlanRequest,
+    facts: NvidiaTargetFacts,
+    b_layout: (bool, u8),
+    reads: GemmReads,
+    scratch: bool,
+) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
+    let (mut plan, swizzle) = derive_gemm_plan_for_layout(req, facts, b_layout, reads)?;
+    if req.kind.is_dense() {
+        let family = plan.exec_family();
+        match family {
+            NvidiaIsaFamily::HopperWgmmaTma if scratch ||
+                crate::codegen::gemm::persistent::hopper_smem_epilogue(req, plan, family).is_none() =>
+            {
+                plan.smem_bytes = plan.stages * plan.stage_stride_bytes + gemm_stage_trailer_bytes(plan.stages);
+            }
+            NvidiaIsaFamily::AmpereAdaMmaSync if !plan.uses_tma => {
+                plan.smem_bytes = plan.stages * plan.stage_stride_bytes;
+            }
+            _ => {}
+        }
+    }
+    Ok((plan, swizzle))
+}
+
 fn rank_dense_gemm_tiles(
     req: GemmPlanRequest,
     facts: &NvidiaTargetFacts,
     b_layout: (bool, u8),
     reads: GemmReads,
     read_hooks: OperandReadHooks<'_>,
+    finish: Option<GemmPlanRequest>,
 ) -> Result<RankedGemmTiles, GemmPlanError> {
     // A TMA family's stage holds whole rows of its widest swizzle (128 bytes) where K holds one: narrower rows lie in
     // a narrower swizzle, or none, which TMA fills and the tensor cores read in more and narrower pieces a step than
@@ -1497,11 +1528,14 @@ fn rank_dense_gemm_tiles(
         (std::cmp::Reverse(in_flight_k), k_steps)
     };
     let mut scored: Vec<(bool, f64, KWalk, Option<TileTriple>)> = Vec::new();
-    let (own_err, own_tma) = match derive_gemm_plan_for_layout(req, *facts, b_layout, reads) {
+    let hooks = Hooks { a: read_hooks.a, b: read_hooks.b, epilogue: None };
+    let price = |tile: &GemmLaunchPlan| product_price(
+        finish.as_ref().unwrap_or(&req), tile, facts, reads, b_layout.0, hooks, finish.is_some(),
+    );
+    let derive = |asked| gemm_tile(asked, *facts, b_layout, reads, finish.is_some());
+    let (own_err, own_tma) = match derive(req) {
         Ok((plan, b_swizzle)) => {
-            if let Some(key) =
-                gemm_plan_rank_key_hooked(&req, &plan, facts, b_layout.0, reads, read_hooks)?
-            {
+            if let Some(key) = price(&plan)? {
                 scored.push((part_rows(&plan, b_swizzle), key, walk(&plan), None));
                 (None, (plan.uses_tma, plan.b_uses_tma))
             } else {
@@ -1594,7 +1628,7 @@ fn rank_dense_gemm_tiles(
                     requested_tile_k: tile_k,
                     ..req
                 };
-                let Ok((plan, b_swizzle)) = derive_gemm_plan_for_layout(asked, *facts, b_layout, reads)
+                let Ok((plan, b_swizzle)) = derive(asked)
                 else {
                     continue;
                 };
@@ -1603,9 +1637,7 @@ fn rank_dense_gemm_tiles(
                 if (own_tma.0 && !plan.uses_tma) || (own_tma.1 && !plan.b_uses_tma) {
                     continue;
                 }
-                if let Some(key) =
-                    gemm_plan_rank_key_hooked(&asked, &plan, facts, b_layout.0, reads, read_hooks)?
-                {
+                if let Some(key) = price(&plan)? {
                     scored.push((part_rows(&plan, b_swizzle), key, walk(&plan), Some((tile_m, tile_n, tile_k))));
                 }
             }
@@ -1630,19 +1662,31 @@ pub fn cheapest_gemm_request_for_layout_hooked(
     read_hooks: OperandReadHooks<'_>,
     admit: impl Fn(&GemmLaunchPlan, Option<SwizzleMode>) -> Result<(), GemmPlanError>,
 ) -> Result<(GemmPlanRequest, GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
+    cheapest_gemm_launch(req, facts, b_layout, reads, read_hooks, None, admit)
+}
+
+pub(crate) fn cheapest_gemm_launch(
+    req: GemmPlanRequest,
+    facts: &NvidiaTargetFacts,
+    b_layout: (bool, u8),
+    reads: GemmReads,
+    read_hooks: OperandReadHooks<'_>,
+    finish: Option<GemmPlanRequest>,
+    admit: impl Fn(&GemmLaunchPlan, Option<SwizzleMode>) -> Result<(), GemmPlanError>,
+) -> Result<(GemmPlanRequest, GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
     if !matches!(
         req.kind,
         GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
     ) || (req.requested_tile_m > 0 && req.requested_tile_n > 0 && req.requested_tile_k > 0)
     {
-        let (plan, swz) = derive_gemm_plan_for_layout(req, *facts, b_layout, reads)?;
+        let (plan, swz) = gemm_tile(req, *facts, b_layout, reads, finish.is_some())?;
         admit(&plan, swz)?;
         return Ok((req, plan, swz));
     }
 
-    let cache_key: DenseGemmCacheKey = (req, *facts, b_layout, reads, read_hooks.cache_key());
+    let cache_key: DenseGemmCacheKey = (req, finish, *facts, b_layout, reads, read_hooks.cache_key());
     let ranked = dense_gemm_rank_cache().get_or_try_insert_with(cache_key, || {
-        rank_dense_gemm_tiles(req, facts, b_layout, reads, read_hooks)
+        rank_dense_gemm_tiles(req, facts, b_layout, reads, read_hooks, finish)
     })?;
 
     let mut own_admit_err: Option<GemmPlanError> = None;
@@ -1656,7 +1700,7 @@ pub fn cheapest_gemm_request_for_layout_hooked(
                 ..req
             },
         };
-        let Ok((plan, swz)) = derive_gemm_plan_for_layout(asked, *facts, b_layout, reads) else {
+        let Ok((plan, swz)) = gemm_tile(asked, *facts, b_layout, reads, finish.is_some()) else {
             continue;
         };
         match admit(&plan, swz) {
