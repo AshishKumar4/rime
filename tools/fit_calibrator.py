@@ -21,7 +21,7 @@ SKUS = (("GH200", "gh200"), ("H100", "h100"), ("B300", "b300"), ("B200", "b200")
         ("A100", "a100-40"), ("RTX PRO 6000", "rtxpro6000"))
 
 
-# The within-group pairwise ranking loss's weight that is shipped (owner, 2026-12-20); the others are fitted beside it
+# The within-group pairwise ranking loss's weight that is shipped; the others are fitted beside it
 # to show what it does.
 SHIPPED = {"gbdt_ranking_weight": 1.0}
 
