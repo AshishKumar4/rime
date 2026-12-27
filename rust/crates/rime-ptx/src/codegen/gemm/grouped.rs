@@ -5382,9 +5382,9 @@ fn build_tgmm_hopper(
                             body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
                             body.push(format!("@!%p_store bra {tag};"));
                             emit_apply_epilogue_input_scales_f32(
-                                &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
+                                body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
                             );
-                            let out = tgmm_element(&mut body, hooked.as_ref(), &reg, rreg, "%r_gcol", req.accurate);
+                            let out = tgmm_element(body, hooked.as_ref(), &reg, rreg, "%r_gcol", req.accurate);
                             if out != reg {
                                 body.push(format!("mov.f32 {reg}, {out};"));
                             }
@@ -5396,7 +5396,7 @@ fn build_tgmm_hopper(
                                     body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {side_eb};"));
                                 }
                                 body.push("add.u64 %rd_ep_ptr, %rd_acc_g, %rd_ep_off;".into());
-                                emit_epilogue_load_f32(&mut body, "%f_ep_tmp", "%rd_ep_ptr", req.output_dtype);
+                                emit_epilogue_load_f32(body, "%f_ep_tmp", "%rd_ep_ptr", req.output_dtype);
                                 body.push(format!("add.f32 {reg}, {reg}, %f_ep_tmp;"));
                             }
                             body.push(format!("{tag}:"));
@@ -5404,7 +5404,7 @@ fn build_tgmm_hopper(
                     }
                 }
                 emit_hopper_smem_coalesced_subtile_stores(
-                    &mut body,
+                    body,
                     ep,
                     s,
                     consumer_wgs,
@@ -5433,11 +5433,11 @@ fn build_tgmm_hopper(
                     body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
                     body.push(format!("@!%p_store bra {tag};"));
                     emit_apply_epilogue_input_scales_f32(
-                        &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
+                        body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
                     );
-                    let out = tgmm_element(&mut body, hooked.as_ref(), &reg, rreg, "%r_gcol", req.accurate);
+                    let out = tgmm_element(body, hooked.as_ref(), &reg, rreg, "%r_gcol", req.accurate);
                     emit_tgmm_store_elem(
-                        &mut body, &out, rreg, "%r_gcol", req.output_dtype, req.accumulate, splits, &tag,
+                        body, &out, rreg, "%r_gcol", req.output_dtype, req.accumulate, splits, &tag,
                     );
                     body.push(format!("{tag}:"));
                 }
