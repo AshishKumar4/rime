@@ -895,6 +895,9 @@ pub fn plan_attention_with_facts(
         surface.values_in_key,
         spec.swizzle,
     );
+    if !bwd::supports_gqa_splits_surface(spec) {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
+    }
     // Packed heads of none are one, as every emitter reads them.
     let normalized_spec = AttentionCodegenSpec {
         stages: spec.stages.min(spec.most_tiles()),
@@ -975,7 +978,7 @@ pub fn plan_attention_with_facts(
     let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
         normalized_spec.to_isa_request().map_err(AttentionPlanError::Legalize)?;
     let plan = legalize_nvidia_request_with_facts(req, facts).map_err(AttentionPlanError::Legalize)?;
-    if !bwd::supports_gqa_splits(&normalized_spec, plan.family, threads_per_block) {
+    if !bwd::supports_gqa_splits_geometry(&normalized_spec, plan.family, threads_per_block) {
         return Err(AttentionPlanError::TileUnsupportedOnFamily.into());
     }
     if !forward
@@ -11236,6 +11239,24 @@ mod tests {
         let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let planned = plan_attention_with_facts(&win1_split, h100).unwrap();
         assert_eq!(planned.normalized_spec.stages, 1);
+        // Output-delta calls must reject `gqa_splits > 1` before the delta early-return path.
+        let delta_split = AttentionCodegenSpec {
+            symbol: "rime_test_delta_gqa_split2".into(),
+            surface: AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: 8,
+                dq_only: true,
+                delta: true,
+                delta_products: false,
+                gqa_splits: 2,
+                ..AttentionSurface::default()
+            },
+            ..win1_split
+        };
+        assert!(
+            matches!(plan_attention_with_facts(&delta_split, h100), Err(EmitError::Plan(AttentionPlanError::TileUnsupportedOnFamily))),
+            "output-delta spec with gqa_splits=2 must be rejected"
+        );
     }
 }
 

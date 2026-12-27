@@ -2192,10 +2192,13 @@ fn backward_attention_work_with_grid(
     if gqa_splits > 1 && dk_dv_l2 > 0.0 {
         // `rime-facts` prices `pair_reductions` / `global_reductions` in 32-lane warp requests
         // (`256 B` per `v2.f32` warp request, `128 B` per `f32` warp request); Blackwell `red.global.add.v4.f32`
-        // records `quad_reductions` (`512 B` per 32-lane warp request, counted in `work.issued()`, distinct from
-        // TMA `bulk_reductions`) alongside `l2_bytes`, `device_bytes`, `kernels`, and `Chain::reduced_stores`.
+        // issues `16 B` per lane (`512 B` per 32-lane warp), charged in lane units via `work.control` -> `work.issued()`
+        // (and recorded in `work.quad_reductions`, distinct from unrated TMA `bulk_reductions`).
         match plan.family {
-            NvidiaIsaFamily::BlackwellTcgen05Tmem => work.quad_reductions += dk_dv_l2 / 512.0,
+            NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+                work.quad_reductions += dk_dv_l2 / 512.0;
+                work.control += dk_dv_l2 / 16.0;
+            }
             NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
                 work.pair_reductions += dk_dv_l2 / 256.0;
             }
@@ -4420,6 +4423,34 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(t_b1 < t_b4, "saturated 33x4096 GQA=4 must keep gqa_splits=1 ({t_b1:.3e}s vs {t_b4:.3e}s)");
+
+        // Controlled Blackwell `red.global.add.v4.f32` issue-delta witness: `gqa_splits = 2` vs `1` keeps
+        // identical tile math (`scores`, `operations`, `conversions`, `exponentials`) while adding exactly
+        // `dk_dv_l2 / 16.0` lane-issued instructions (`32 lanes * dk_dv_l2 / 512 B`) to `work.issued()`.
+        let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
+        let bw_req = make(2, 1024, 8, 2);
+        let bw_plan = derive_attention_plan(bw_req, b200).unwrap();
+        let w_bw1 = backward_attention_work_with_grid(&bw_req, &bw_plan, (1, 1), AttentionCostSurface::default()).unwrap();
+        let w_bw2 = backward_attention_work_with_grid(
+            &bw_req,
+            &bw_plan,
+            (1, 1),
+            AttentionCostSurface { gqa_splits: 2, ..AttentionCostSurface::default() },
+        )
+        .unwrap();
+        // `dK` + `dV` FP32 atomic bytes per split = `seq_kv * (head_dim + value_dim) * 4 * (batch * hkv)`, times `splits = 2`.
+        let expected_dk_dv_l2 = 2.0 * 1024.0 * (256.0 + 256.0) * 4.0 * 4.0;
+        let expected_issue_delta = expected_dk_dv_l2 / 16.0;
+        assert!(
+            ((w_bw2.issued() - w_bw1.issued()) - expected_issue_delta).abs() < 1.0,
+            "Blackwell gqa_splits=2 must charge red.global.add.v4.f32 in lane-issued units: delta={} expected={}",
+            w_bw2.issued() - w_bw1.issued(),
+            expected_issue_delta,
+        );
+        assert!(
+            (w_bw2.quad_reductions - expected_dk_dv_l2 / 512.0).abs() < 1.0,
+            "Blackwell quad_reductions must match warp request count",
+        );
     }
 
     #[test]

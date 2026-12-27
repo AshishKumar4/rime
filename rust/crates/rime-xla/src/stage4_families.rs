@@ -2171,42 +2171,31 @@ fn build_family_plan(
                                     split_products: surface.highest && dtype == MmaDType::Tf32,
                                     gqa_splits: 1,
                                 };
-                                let quote_secs = |r: &AttentionPlanRequest, p: &AttentionLaunchPlan, splits: u32| {
-                                    attention_plan_seconds_with_surface(
+                                let quote_secs = |label: &str, r: &AttentionPlanRequest, p: &AttentionLaunchPlan, splits: u32| -> Result<f64, String> {
+                                    match attention_plan_seconds_with_surface(
                                         r,
                                         p,
                                         grid_z,
                                         AttentionCostSurface { gqa_splits: splits.max(1), ..base_surface },
                                         &facts,
-                                    )
-                                };
-                                let t_one = match quote_secs(&req_one, &plan_one, one_splits) {
-                                    Ok(Some(secs)) => secs,
-                                    Ok(None) => {
-                                        return Ok(Err("Stage 4 prefill attention planner declined: unpriced one-pass backward".into()));
-                                    }
-                                    Err(err) => {
-                                        return Ok(Err(format!("Stage 4 prefill attention planner declined: {err:?}")));
+                                    ) {
+                                        Ok(Some(secs)) => Ok(secs),
+                                        Ok(None) => Err(format!("Stage 4 prefill attention planner declined: unpriced {label}")),
+                                        Err(err) => Err(format!("Stage 4 prefill attention planner declined: {err:?}")),
                                     }
                                 };
-                                let t_dq = match quote_secs(&req_dq, &plan_dq, 1) {
-                                    Ok(Some(secs)) => secs,
-                                    Ok(None) => {
-                                        return Ok(Err("Stage 4 prefill attention planner declined: unpriced dQ pass".into()));
-                                    }
-                                    Err(err) => {
-                                        return Ok(Err(format!("Stage 4 prefill attention planner declined: {err:?}")));
-                                    }
+                                let t_one = match quote_secs("one-pass backward", &req_one, &plan_one, one_splits) {
+                                    Ok(secs) => secs,
+                                    Err(reason) => return Ok(Err(reason)),
+                                };
+                                let t_dq = match quote_secs("dQ pass", &req_dq, &plan_dq, 1) {
+                                    Ok(secs) => secs,
+                                    Err(reason) => return Ok(Err(reason)),
                                 };
                                 let t_dkv = match &dkv_opt {
-                                    Some((dkv_splits, req_dkv, plan_dkv)) => match quote_secs(req_dkv, plan_dkv, *dkv_splits) {
-                                        Ok(Some(secs)) => secs,
-                                        Ok(None) => {
-                                            return Ok(Err("Stage 4 prefill attention planner declined: unpriced dKV pass".into()));
-                                        }
-                                        Err(err) => {
-                                            return Ok(Err(format!("Stage 4 prefill attention planner declined: {err:?}")));
-                                        }
+                                    Some((dkv_splits, req_dkv, plan_dkv)) => match quote_secs("dKV pass", req_dkv, plan_dkv, *dkv_splits) {
+                                        Ok(secs) => secs,
+                                        Err(reason) => return Ok(Err(reason)),
                                     },
                                     None => 0.0,
                                 };

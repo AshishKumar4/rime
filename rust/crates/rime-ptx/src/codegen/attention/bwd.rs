@@ -87,43 +87,101 @@ fn bwd_d_parts(
     }
 }
 
-/// Whether Hopper `two_walk_wide` stages `dK` in SMEM (`[held_off .. dq_buf_off)`) for in-SMEM inverse RoPE
-/// before writing out (shared between `supports_gqa_splits` and `build_hopper_wgmma_attn_bwd_kernel`).
-fn hopper_bwd_staged_dk_rope(spec: &AttentionCodegenSpec, two_walk_wide: bool) -> bool {
-    let keys_walk = spec.walks_keys();
-    if keys_walk || !two_walk_wide || !spec.surface.rope_pullback.is_some_and(|b| b.key) {
-        return false;
-    }
-    let ((ring_a, ring_b), (held_a, held_b)) = ring_slots(spec);
-    let p_bytes = products_tile_bytes(spec);
-    let band_bytes = band_scratch_bytes(spec.surface.orders_band_grads(), false, spec.block_q, spec.block_kv).unwrap_or(0);
-    let avail = held_a + held_b + spec.stages * (ring_a + ring_b) + if spec.surface.delta { 0 } else { 2 * p_bytes } + band_bytes;
-    spec.block_kv * query_grads_pitch(spec.head_cols()) <= avail
+/// Shared Hopper backward SMEM layout offsets (`(held_off, q_off, p_off, ds_off, band_off, band_orig_off, dq_buf_off)`)
+/// used by both `hopper_bwd_staged_dk_rope` admission and `build_hopper_wgmma_attn_bwd_kernel` codegen.
+struct HopperBwdSmemOffsets {
+    slots_off: u32,
+    stage_meta_off: u32,
+    hdr_end: u32,
+    held_off: u32,
+    q_off: u32,
+    p_off: u32,
+    ds_off: u32,
+    band_off: u32,
+    band_orig_off: u32,
+    dq_buf_off: u32,
+    ring_a: u32,
+    ring_b: u32,
+    held_a: u32,
+    held_b: u32,
 }
 
-/// Whether `spec.surface.gqa_splits` is valid for `spec` on `family` (`threads_per_block`): `0`/`1` (unsplit)
-/// is always valid; `> 1` splits `gqa_ratio` query heads across CTAs on non-deterministic, bias-grad-free,
-/// query-walking key-grad calls (writing partial `dK`/`dV` once at epilogue via atomic adds into pre-zeroed
-/// `dK`/`dV` outputs) whenever key RoPE pullback (if enabled) runs in registers or SMEM before the atomic add
-/// rather than post-store (which would race across split CTAs with only CTA-scoped sync).
-pub(super) fn supports_gqa_splits(
-    spec: &AttentionCodegenSpec,
-    family: NvidiaIsaFamily,
-    threads_per_block: u32,
-) -> bool {
+fn hopper_bwd_smem_offsets(spec: &AttentionCodegenSpec, threads: u32) -> HopperBwdSmemOffsets {
+    let keys_walk = spec.walks_keys();
+    let full_bars_off = 64u32;
+    let empty_bars_off = full_bars_off + 8 * spec.stages;
+    let slots_off = empty_bars_off + 8 * spec.stages;
+    let skip_bits = bwd_skips_bits(spec);
+    let slots_end = slots_off + 8 * (threads / 32);
+    let stage_meta_off = align_up(slots_end, 8);
+    let hdr_end = stage_meta_off + if skip_bits { 8 * spec.stages } else { 0 };
+    let held_off = align_up(hdr_end, 1024);
+    let ((ring_a, ring_b), (held_a, held_b)) = ring_slots(spec);
+    let stage_stride = ring_a + ring_b;
+    let p_bytes = products_tile_bytes(spec);
+    let q_off = held_off + held_a + held_b;
+    let p_off = q_off + spec.stages * stage_stride;
+    let ds_off = if keys_walk { p_off } else { p_off + p_bytes };
+    let band_off = p_off + if spec.surface.delta { 0 } else if keys_walk { p_bytes } else { 2 * p_bytes };
+    let band_orig_off = band_off + 4 * spec.block_q * spec.block_kv;
+    let band_bytes = band_scratch_bytes(spec.surface.orders_band_grads(), keys_walk, spec.block_q, spec.block_kv).unwrap_or(0);
+    let dq_buf_off = band_off + band_bytes;
+    HopperBwdSmemOffsets {
+        slots_off,
+        stage_meta_off,
+        hdr_end,
+        held_off,
+        q_off,
+        p_off,
+        ds_off,
+        band_off,
+        band_orig_off,
+        dq_buf_off,
+        ring_a,
+        ring_b,
+        held_a,
+        held_b,
+    }
+}
+
+/// Whether Hopper `two_walk_wide` stages `dK` in SMEM (`[held_off .. dq_buf_off)`) for in-SMEM inverse RoPE
+/// before writing out (shared between `supports_gqa_splits_geometry` and `build_hopper_wgmma_attn_bwd_kernel`).
+fn hopper_bwd_staged_dk_rope(spec: &AttentionCodegenSpec, two_walk_wide: bool, threads: u32) -> bool {
+    if spec.walks_keys() || !two_walk_wide || !spec.surface.rope_pullback.is_some_and(|b| b.key) {
+        return false;
+    }
+    let off = hopper_bwd_smem_offsets(spec, threads);
+    spec.block_kv * query_grads_pitch(spec.head_cols()) <= off.dq_buf_off - off.held_off
+}
+
+/// Surface-level eligibility for `spec.surface.gqa_splits`, checked before output-delta early return and
+/// legalization so unsupported surfaces (including output-delta calls) never silently ignore `gqa_splits > 1`.
+pub(super) fn supports_gqa_splits_surface(spec: &AttentionCodegenSpec) -> bool {
     let splits = spec.surface.gqa_splits;
     if splits <= 1 {
         return true;
     }
-    if !spec.backward()
-        || spec.walks_keys()
-        || !spec.makes_key_grads()
-        || spec.surface.delta
-        || spec.surface.deterministic
-        || spec.surface.bias_grads
-        || !spec.gqa_ratio.is_multiple_of(splits)
-    {
+    spec.backward()
+        && !spec.walks_keys()
+        && spec.makes_key_grads()
+        && !spec.surface.delta
+        && !spec.surface.deterministic
+        && !spec.surface.bias_grads
+        && spec.gqa_ratio.is_multiple_of(splits)
+}
+
+/// Geometry-dependent `gqa_splits > 1` admission (key RoPE pullback must run in registers or staged SMEM
+/// before atomic `dK` reduction rather than post-store global rotation, which would race across split CTAs).
+pub(super) fn supports_gqa_splits_geometry(
+    spec: &AttentionCodegenSpec,
+    family: NvidiaIsaFamily,
+    threads_per_block: u32,
+) -> bool {
+    if !supports_gqa_splits_surface(spec) {
         return false;
+    }
+    if spec.surface.gqa_splits <= 1 {
+        return true;
     }
     if let Some(back) = spec.surface.rope_pullback.filter(|b| b.key)
         && !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
@@ -145,7 +203,7 @@ pub(super) fn supports_gqa_splits(
                 spec.softcap,
                 spec.surface.split_grads,
             );
-        let staged = two_walk && hopper_bwd_staged_dk_rope(spec, true);
+        let staged = two_walk && hopper_bwd_staged_dk_rope(spec, true, threads_per_block);
         if !staged && !rope_fits_in_regs(spec, back.rope, &d_parts) {
             return false;
         }
@@ -6319,10 +6377,6 @@ fn emit_two_row_dk_write_bar(
     }
     let label = format!("{tag}_DK");
     let atomic_dkv = spec.bwd_gqa_splits() > 1;
-    debug_assert!(
-        key_rope.is_none() || in_reg_rope.is_some() || !atomic_dkv,
-        "gqa_splits > 1 requires in-register key RoPE pullback to avoid inter-CTA post-store races"
-    );
     grid.emit_parts(body, dk, &label, |body, first, len| {
         if let Some(rope) = in_reg_rope {
             emit_two_row_fused_rope_write(
@@ -6789,12 +6843,10 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
     let ticket_off = 24u32;
     let full_bars_off = 64u32;
     let empty_bars_off = full_bars_off + 8 * spec.stages;
-    let slots_off = empty_bars_off + 8 * spec.stages;
     let skip_bits = bwd_skips_bits(spec);
-    let slots_end = slots_off + 8 * (threads / 32);
-    let stage_meta_off = align_up(slots_end, 8);
-    let hdr_end = stage_meta_off + if skip_bits { 8 * spec.stages } else { 0 };
-    let held_off = align_up(hdr_end, 1024);
+    let smem_off = hopper_bwd_smem_offsets(spec, threads);
+    let (slots_off, stage_meta_off, hdr_end, held_off) =
+        (smem_off.slots_off, smem_off.stage_meta_off, smem_off.hdr_end, smem_off.held_off);
     // Cache stationary KV tile's `key_ids` once inside the spare `[512..1024)` header bytes before
     // the role split (zero extra SMEM, zero extra barriers, eliminates per-column global loads and
     // frees `%rd_sf_kids`/`%r_sf_kv_last` across consumer WGs).
@@ -6805,18 +6857,13 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
         && hdr_end <= HOPPER_KEY_IDS_OFF;
     let cached_key_ids_off = cache_key_ids.then_some(HOPPER_KEY_IDS_OFF);
 
-    let ((ring_a, ring_b), (held_a, held_b)) = ring_slots(spec);
+    let ((ring_a, ring_b), (held_a, held_b)) = ((smem_off.ring_a, smem_off.ring_b), (smem_off.held_a, smem_off.held_b));
     let stage_stride = ring_a + ring_b;
     let (held_first, held_second) = if keys_walk { ("%r_q_addr", "%r_do_addr") } else { ("%r_k_addr", "%r_v_addr") };
-    let q_off = held_off + held_a + held_b;
-    let p_off = q_off + spec.stages * stage_stride;
-    let ds_off = if keys_walk { p_off } else { p_off + p_bytes };
+    let (q_off, p_off, ds_off) = (smem_off.q_off, smem_off.p_off, smem_off.ds_off);
     let split = spec.surface.split_grads;
     let half_tile = align_up(spec.dtype.checked_tile_bytes(spec.block_q * value_cols).unwrap_or(0), 1024);
-    let band_off = p_off + if spec.surface.delta { 0 } else if keys_walk { p_bytes } else { 2 * p_bytes };
-    let band_orig_off = band_off + 4 * spec.block_q * spec.block_kv;
-    let band_bytes = band_scratch_bytes(spec.surface.orders_band_grads(), keys_walk, spec.block_q, spec.block_kv).unwrap_or(0);
-    let dq_buf_off = band_off + band_bytes;
+    let (band_off, band_orig_off, dq_buf_off) = (smem_off.band_off, smem_off.band_orig_off, smem_off.dq_buf_off);
     let grad_addr = "%r_do_addr";
     // `dQ`'s tile of fp32 words, where the walk adds each tile's part by TMA (`reduces_dq`): uses a dedicated SMEM
     // buffer (`dedicated_dq`) when allocated by `hopper_dq_buf_bytes` so `dQ` staging and TMA bulk reduction overlap
@@ -8254,14 +8301,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             emit_f16_ds_scale_bank(&mut body, "%f_dk", d_regs, "%f_ds_scale", "HP_OUT_DK");
         }
     }
-    let staged_dk_rope = hopper_bwd_staged_dk_rope(spec, two_walk_wide);
-    debug_assert_eq!(
-        staged_dk_rope,
-        !keys_walk
-            && two_walk_wide
-            && spec.surface.rope_pullback.is_some_and(|b| b.key)
-            && spec.block_kv * query_grads_pitch(head_cols) <= dq_buf_off - held_off
-    );
+    let staged_dk_rope = hopper_bwd_staged_dk_rope(spec, two_walk_wide, threads);
     if keys_walk {
         emit_query_grads_out_bar(&mut body, spec, wg_grid, &d_parts, ("%r_ds_addr", held_off), consumer_threads, &consumer_bar);
     } else if staged_dk_rope {
