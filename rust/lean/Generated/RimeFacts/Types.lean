@@ -59,7 +59,7 @@ structure calibrator_bytes.Fitted where
   feature_counts : alloc.vec.Vec calibrator_bytes.Row
 
 /-- [rime_facts::gbdt::TreeNode]
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 474:0-479:1
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 556:0-561:1
     Visibility: public -/
 structure gbdt.TreeNode where
   feature : Std.U16
@@ -68,20 +68,20 @@ structure gbdt.TreeNode where
   value : F64
 
 /-- [rime_facts::gbdt::RegressionTree]
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 483:0-485:1
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 565:0-567:1
     Visibility: public -/
 structure gbdt.RegressionTree where
   nodes : alloc.vec.Vec gbdt.TreeNode
 
 /-- [rime_facts::gbdt::GbdtMember]
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 588:0-591:1
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 670:0-673:1
     Visibility: public -/
 structure gbdt.GbdtMember where
   base_score : F64
   trees : alloc.vec.Vec gbdt.RegressionTree
 
 /-- [rime_facts::gbdt::GbdtEnsemble]
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 634:0-640:1
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 716:0-722:1
     Visibility: public -/
 structure gbdt.GbdtEnsemble where
   feature_dim : Std.Usize
@@ -302,7 +302,7 @@ inductive gbdt.FeatureFault where
 | Provenance : gbdt.FeatureFault
 
 /-- [rime_facts::gbdt::TreeFault]
-    Source: 'crates/rime-facts/src/gbdt.rs', lines 489:0-499:1
+    Source: 'crates/rime-facts/src/gbdt.rs', lines 571:0-581:1
     Visibility: public -/
 @[rime_discriminant isize]
 inductive gbdt.TreeFault where

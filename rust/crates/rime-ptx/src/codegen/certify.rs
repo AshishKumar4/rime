@@ -254,17 +254,9 @@ mod tests {
         })
         .expect("dense bf16 gemm");
         let red = emit_reduction_kernel(ReductionSpec {
-            target_sm: TargetSm::Sm103a,
-            kind: ReductionKind::RmsNorm,
-            io_dtype: ReductionIoDType::Bf16,
-            epilogue: ReductionEpilogue::Plain,
-            has_weight: true,
-            has_bias: false,
-            has_residual: false,
-            accurate: false,
-            uses_pdl: false,
-            threads_per_block: 128,
-            row_width_hint: 256,
+            target_sm: TargetSm::Sm103a, kind: ReductionKind::RmsNorm, io_dtype: ReductionIoDType::Bf16,
+            epilogue: ReductionEpilogue::Plain, has_weight: true, has_bias: false, has_residual: false,
+            accurate: false, uses_pdl: false, threads_per_block: 128, row_width_hint: 256,
         })
         .expect("rmsnorm reduction");
 
