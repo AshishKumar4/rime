@@ -378,7 +378,8 @@ impl Client {
     /// `compiled`, made of `code` under `options`, ready to run on `devices`.
     fn load(&self, compiled: Compiled, (code, options): (Vec<u8>, Vec<u8>), devices: Vec<i64>) -> Result<Executable, Error> {
         let compiled = Arc::new(compiled);
-        let team = Team::new(&devices, &self.backend.target().topology, self.cluster.as_ref(), &compiled.fingerprint)?;
+        let participating = self.cluster.as_ref().filter(|_| compiled.communicates());
+        let team = Team::new(&devices, &self.backend.target().topology, participating, &compiled.fingerprint)?;
         let local = team.local_devices().collect();
         let loaded = self.backend.load(Arc::clone(&compiled), team.clone())?;
         let backend = Arc::clone(&self.backend);

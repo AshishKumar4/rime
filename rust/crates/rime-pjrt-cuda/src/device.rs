@@ -663,15 +663,15 @@ impl Part {
             tensors: &compiled.tensors,
         };
         writer.add(&mut step, &compiled.steps, &mut values).map_err(failed)?;
-        let all: Vec<u32> = (0..compiled.program.partitions).collect();
-        let exchange = |mine: &[u8]| {
-            let all = peer.gather(&all, mine.to_vec()).map_err(std::io::Error::other)?;
-            Ok(all.iter().map(|given| given.to_vec()).collect())
-        };
         let transfers = step.has_transfers();
         let writes = compiled.steps.iter().any(|step| step.writes.iter().any(|tensor| bytes(*tensor) > 0));
         let graph = if writes || transfers {
-            Some(Mutex::new(device.gpu.compile_among(&mut stream, step, exchange).map_err(failed)?))
+            let graph = if compiled.communicates() {
+                device.gpu.compile_among(&mut stream, step, exchange_all(peer, compiled.program.partitions))
+            } else {
+                device.gpu.compile(&mut stream, step)
+            };
+            Some(Mutex::new(graph.map_err(failed)?))
         } else {
             None
         };
@@ -679,6 +679,14 @@ impl Part {
         stream.synchronize().map_err(failed)?;
         let cancel = graph.as_ref().and_then(|graph| lock(graph).cancellation());
         Ok(Self { device, hosted: transfers, graph, cancel, joined: joined.into_values().collect(), given, code_bytes, watch: None })
+    }
+}
+
+fn exchange_all<'p>(peer: &'p Peer<'_>, partitions: u32) -> impl FnMut(&[u8]) -> std::io::Result<Vec<Vec<u8>>> + 'p {
+    let all: Vec<_> = (0..partitions).collect();
+    move |mine| {
+        let data = peer.gather(&all, mine.to_vec()).map_err(std::io::Error::other)?;
+        Ok(data.into_iter().map(Arc::unwrap_or_clone).collect())
     }
 }
 
@@ -1245,13 +1253,9 @@ impl CudaProgram {
                 part.watch.clone_from(&watch);
             }
             if part.hosted && team.distributed() && let Some(graph) = &mut part.graph {
-                let all: Vec<_> = (0..compiled.program.partitions).collect();
-                let exchange = |mine: &[u8]| {
-                    let data = peer.gather(&all, mine.to_vec()).map_err(std::io::Error::other)?;
-                    Ok(data.into_iter().map(Arc::unwrap_or_clone).collect())
-                };
                 graph.get_mut().unwrap_or_else(PoisonError::into_inner)
-                    .coordinate_distributed(peer.own() as usize, team.ranks(), exchange).map_err(failed)?;
+                    .coordinate_distributed(peer.own() as usize, team.ranks(), exchange_all(&peer, compiled.program.partitions))
+                    .map_err(failed)?;
             }
             Ok(part)
         })?;

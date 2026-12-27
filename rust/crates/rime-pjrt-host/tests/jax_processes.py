@@ -29,6 +29,13 @@ def worker(library, endpoint, process):
         mesh = Mesh(np.array(devices[::-1]), ("d",))
         sharding = NamedSharding(mesh, P("d"))
 
+        # The constants differ by process. No rank needs the other
+        # client's executable for an elementwise shard-local update.
+        @jax.jit
+        @jax.shard_map(mesh=mesh, in_specs=P("d"), out_specs=P("d"), check_vma=False)
+        def local_bias(x):
+            return x + (2 * process + 1)
+
         @jax.jit
         @jax.shard_map(mesh=mesh, in_specs=P("d"), out_specs=(P("d"), P()), check_vma=False)
         def exchange(x):
@@ -38,11 +45,11 @@ def worker(library, endpoint, process):
         for step in (1, 3, 9):
             a = np.arange(16, dtype=np.int32) * step
             x = jax.make_array_from_callback(a.shape, sharding, lambda index: a[index])
-            received, total = exchange(x)
+            received, total = exchange(local_bias(x))
             rank = 1 - process
             expected = np.split(a, 2)
-            np.testing.assert_array_equal(received.addressable_data(0), expected[1 - rank] + (1 - rank))
-            np.testing.assert_array_equal(total.addressable_data(0), expected[0] + expected[1] + 1)
+            np.testing.assert_array_equal(received.addressable_data(0), expected[1 - rank] + 2 + rank)
+            np.testing.assert_array_equal(total.addressable_data(0), expected[0] + expected[1] + 5)
         print(f"Process {process} completed three global assignments", flush=True)
     finally:
         jax.distributed.shutdown()

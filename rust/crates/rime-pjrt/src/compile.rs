@@ -1108,6 +1108,24 @@ fn footprint(tensors: &[Tensor], memory: &[Memory], workspace: u64) -> u64 {
 }
 
 impl Compiled {
+    /// A sharded computation can be entirely local on every rank.
+    /// Only actual exchanges need a distributed submission order.
+    pub fn communicates(&self) -> bool {
+        fn shared(what: &Exchange) -> bool { what.groups.iter().any(|group| group.len() > 1) }
+        fn on_device(steps: &[Step]) -> bool {
+            steps.iter().any(|op| match &op.action {
+                Action::Exchange(what, _) | Action::Peer(what, _) => shared(what),
+                Action::Loop { steps, .. } => on_device(steps),
+                _ => false,
+            })
+        }
+        match &self.schedule {
+            Schedule::Device { .. } => on_device(&self.steps),
+            Schedule::Host(_) => self.program.bodies.iter().flat_map(|body| &body.nodes)
+                .any(|node| matches!(&node.op, Op::Exchange(what) if shared(what))),
+        }
+    }
+
     /// The bytes it has of a device's memory.
     pub(crate) fn bytes(&self) -> u64 {
         self.external.saturating_add(self.workspace)
