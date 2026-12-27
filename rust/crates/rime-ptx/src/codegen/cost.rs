@@ -27,6 +27,7 @@ use crate::codegen::attention::plan::{
 };
 use crate::codegen::certify::EmitError;
 use crate::codegen::gemm::epilogue::derive_gemm_plan_for_layout;
+use crate::codegen::gemm::grouped::{TgmmLoads, tgmm_mn_copy_vectorizes};
 use crate::codegen::gemm::plan::{
     GemmKernelKind, GemmLaunchPlan, GemmPlanError, GemmPlanRequest, GemmReads, GemmScaleMode,
     RawOperand, gemm_stage_trailer_bytes, hopper_epilogue_tma_box, stages_rows,
@@ -147,7 +148,7 @@ fn gemm_cta_k_steps(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> u32 {
 /// that ends the step, and its copy. Hopper warp-specialized, Blackwell 3-role `tcgen05` TMA, and
 /// `mma.sync` ring loops overlap copies across the multi-stage ring; only serial fallback loops wait
 /// on each step's copy in series.
-fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFamily) -> Chain {
+fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFamily, reads: GemmReads) -> Chain {
     let k_steps = gemm_cta_k_steps(req, plan);
     let steps = f64::from(k_steps);
     let columns = steps * f64::from(plan.tile_n);
@@ -187,17 +188,43 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
     } else {
         (0.0, 0.0)
     };
+    // On `TgmmLoads::MnMajor` async-ring families (Blackwell `ring.rs:3665,3693-94`, Hopper), any
+    // non-TMA operand that cannot use `cp.async.mbarrier.arrive.noinc` (hooked or unaligned stride)
+    // signals the stage `mbarrier` from software; parallel A/B copiers share one stage barrier.
+    // `TgmmLoads::Transposed` (and SM80/SM120) executes the same `bar.sync` regardless of hooks.
+    let extra_barriers = if req.kind.is_tgmm()
+        && matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma)
+    {
+        match TgmmLoads::planned(*req, *plan, reads) {
+            TgmmLoads::MnMajor { a, b } => {
+                let a_sync = !a.tma
+                    && (reads.a.is_some()
+                        || !crate::codegen::gemm::plan::gemm_row_stride_tma_aligned(req.dtype, req.n));
+                let b_sync = !b.tma
+                    && (reads.b.is_some()
+                        || !crate::codegen::gemm::plan::gemm_row_stride_tma_aligned(req.dtype, req.k));
+                if a_sync || b_sync { steps } else { 0.0 }
+            }
+            TgmmLoads::KMajor | TgmmLoads::Transposed => 0.0,
+        }
+    } else {
+        0.0
+    };
     let waited = match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma => Chain {
             products: steps,
             columns,
+            barriers: extra_barriers,
             stores: ep_stores,
             store_bytes: ep_store_bytes,
             ..Chain::default()
         },
-        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
-            Chain { mma_products: steps, mma_columns: columns, ..Chain::default() }
-        }
+        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => Chain {
+            mma_products: steps,
+            mma_columns: columns,
+            barriers: extra_barriers,
+            ..Chain::default()
+        },
     };
     // A ring has no more loads in flight than the K-walk makes (`attention_work_with_grid`),
     // and with one stage waits for each step in turn.
@@ -209,7 +236,7 @@ fn gemm_chain(req: &GemmPlanRequest, plan: &GemmLaunchPlan, family: NvidiaIsaFam
         _ => Chain {
             whole_copies: steps,
             whole_copy_bytes: staged,
-            barriers: steps,
+            barriers: steps + extra_barriers,
             ..waited
         },
     }
@@ -284,18 +311,87 @@ fn gemm_work(
     let staged = steps * (f64::from(a_rows) + f64::from(plan.tile_n)) * f64::from(plan.tile_k) * element;
     // Rows threads stage where tensor cores read them as TMA's would lie (`stages_rows`: an operand TMA does not
     // load, `gemm::staging`) pass through shared memory twice more as they lie: copied into a raw slot, then read
-    // from it into the stage.
-    let moved = if stages_rows(*req, family) {
-        f64::from(u8::from(!plan.uses_tma)) * a_lying + f64::from(u8::from(!plan.b_uses_tma)) * b_lying
+    // from it into the stage. For `GroupedTgmm`, `TgmmLoads::Transposed` drops TMA on both operands and stages every
+    // element through scalar transpose loops (`emit_tgmm_transpose_stage`), executing integer transpose/swizzle
+    // address math on all staged elements and FP32 hook arithmetic/conversions on in-bounds hooked elements on
+    // every output tile replay.
+    let (moved, tgmm_int_ops, tgmm_ops, tgmm_convs) = if stages_rows(*req, family) {
+        let m = f64::from(u8::from(!plan.uses_tma)) * a_lying + f64::from(u8::from(!plan.b_uses_tma)) * b_lying;
+        (m, 0.0, 0.0, 0.0)
+    } else if req.kind.is_tgmm() {
+        let valid_a = f64::from(req.m) * f64::from(req.n) * (tiles_n as f64);
+        let valid_b = f64::from(req.m) * f64::from(req.k) * (tiles(req.n, plan.tile_m) as f64);
+        let hooked_elems = f64::from(u8::from(reads.a.is_some())) * valid_a
+            + f64::from(u8::from(reads.b.is_some())) * valid_b;
+        match TgmmLoads::planned(*req, *plan, reads) {
+            TgmmLoads::Transposed => {
+                let core_matrix = matches!(
+                    family,
+                    NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
+                );
+                // `emit_tgmm_transpose_stage` computes transpose indices and writes zero/value SMEM on every
+                // padded slot (`staged / element`), while hooks execute only on in-bounds elements.
+                let staged_elems = staged / element;
+                let transpose_int_ops = if core_matrix { 6.0 } else { 3.0 } * staged_elems;
+                // Scalar per-element shared stores (`st.shared.u16`/`u8`/`u32`) serialize across bank width vs TMA.
+                let scalar_smem = 0.5 * staged;
+                (scalar_smem, transpose_int_ops, 2.0 * hooked_elems, 2.0 * hooked_elems)
+            }
+            TgmmLoads::MnMajor { .. } if hooked_elems > 0.0 => {
+                // `emit_tgmm_mn_rows_copy` writes one `st.shared.v4.u32` directly into the stage (no
+                // extra raw-tile SMEM round trip), using 16B `ld.global.v4.u32` + hoisted row sides +
+                // packed `cvt.rn.{bf16,f16}x2.f32` on each 16B-aligned full 8-element piece and scalar
+                // loads/packing on unaligned rows or trailing tail columns.
+                let (mut int_ops, mut convs) = (0.0, 0.0);
+                for (read, valid, width) in [(reads.a, valid_a, req.n), (reads.b, valid_b, req.k)] {
+                    if let Some(raw) = read {
+                        let (vec_frac, unpack_conv) = if let RawOperand::Elements(stored_dt) = raw
+                            && tgmm_mn_copy_vectorizes(req.dtype, raw)
+                            && width > 0
+                        {
+                            let elem_b = u32::from(stored_dt.element_bits()) / 8;
+                            let per_piece = 16 / elem_b;
+                            let row_bytes = width.saturating_mul(elem_b);
+                            // With a 16B-aligned base pointer, every `period = 16 / gcd(row_bytes, 16)`-th
+                            // row starts on a 16B boundary: exact `ceil(M / period) / M` for sequential rows,
+                            // and the asymptotic period average `1 / period` estimate for gathered rows.
+                            let align_gcd = 16u32.min(row_bytes & row_bytes.wrapping_neg()).max(1);
+                            let period = 16 / align_gcd;
+                            let row_frac = if matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::None)
+                                && req.m > 0
+                            {
+                                f64::from(req.m.div_ceil(period)) / f64::from(req.m)
+                            } else {
+                                f64::from(align_gcd) / 16.0
+                            };
+                            let col_frac = f64::from((width / per_piece) * per_piece) / f64::from(width);
+                            let uconv = if stored_dt == MmaDType::Bf16 { 0.0 } else { 1.0 };
+                            (row_frac * col_frac, uconv)
+                        } else {
+                            (0.0, 1.0)
+                        };
+                        let vec_elems = valid * vec_frac;
+                        let scalar_elems = valid - vec_elems;
+                        int_ops += 1.5 * vec_elems + 3.0 * scalar_elems;
+                        convs += (unpack_conv + 0.5) * vec_elems + 2.0 * scalar_elems;
+                    }
+                }
+                (0.0, int_ops, 2.0 * hooked_elems, convs)
+            }
+            _ => (0.0, 0.0, 0.0, 0.0),
+        }
     } else {
-        0.0
+        (0.0, 0.0, 0.0, 0.0)
     };
     Some(Work {
         device_bytes: operands + result,
         l2_bytes: a_lying + b_lying + result,
         shared_bytes: staged + 2.0 * moved,
+        integer_operations: tensor.integer_operations + tgmm_int_ops,
+        operations: tensor.operations + tgmm_ops,
+        conversions: tensor.conversions + tgmm_convs,
         kernels: 1.0,
-        chains: vec![gemm_chain(req, plan, family)],
+        chains: vec![gemm_chain(req, plan, family, reads)],
         ..tensor
     })
 }
@@ -1562,11 +1658,9 @@ fn rows_resident(
 ) -> Result<i64, IsaLegalityError> {
     let by_threads = i64::from(facts.resident_threads / threads.max(1));
     let cta_smem = u64::from(smem_bytes) + u64::from(facts.reserved_smem_per_cta);
-    let by_memory = if cta_smem > 0 {
-        (u64::from(facts.smem_per_sm) / cta_smem) as i64
-    } else {
-        i64::MAX
-    };
+    let by_memory = u64::from(facts.smem_per_sm)
+        .checked_div(cta_smem)
+        .map_or(i64::MAX, |v| v as i64);
     let by_regs = if live_regs > 0 {
         i64::from(facts.block_registers / threads.max(1).saturating_mul(live_regs).max(1))
     } else {
@@ -4286,7 +4380,7 @@ mod tests {
             "non-TMA plan must preserve physical A tile_m rows"
         );
         let work = gemm_work(&req, &plan, sm86.family, GemmReads::NONE).unwrap();
-        let chain = gemm_chain(&req, &plan, sm86.family);
+        let chain = gemm_chain(&req, &plan, sm86.family, GemmReads::NONE);
         let tiles_m = f64::from(req.m.div_ceil(plan.tile_m));
         let tiles_n = f64::from(req.n.div_ceil(plan.tile_n));
         let steps = tiles_m * tiles_n * f64::from(req.k / plan.tile_k);
@@ -4327,7 +4421,7 @@ mod tests {
         let split_plan = derive_gemm_plan(split_req, b200).unwrap();
         assert_eq!(split_plan.splits, 4);
         assert!(split_plan.stages > 1);
-        let split_chain = gemm_chain(&split_req, &split_plan, b200.family);
+        let split_chain = gemm_chain(&split_req, &split_plan, b200.family, GemmReads::NONE);
         assert_eq!(split_chain.products, 1.0);
         assert_eq!(split_chain.copies, 0.0);
         assert_eq!(split_chain.whole_copies, 1.0);
