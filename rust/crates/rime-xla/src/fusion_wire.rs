@@ -2060,7 +2060,7 @@ mod tests {
             vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
         );
         ag.outputs = vec![aout[0]];
-        let aplan = assert_all_plan_and_compile(&ag, &["rime.row_norm_fwd", "rime.gemm"]);
+        let aplan = assert_all_plan_and_compile("accurate", &ag, &["rime.row_norm_fwd", "rime.gemm"]);
         assert!(
             aplan.replacements[1]
                 .attrs
