@@ -8306,12 +8306,17 @@ mod tests {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let plan = derive_attention_plan(request(head, block, makes), facts).unwrap_or_else(|e| panic!("{sm:?} {head}: {e:?}"));
             if makes == walk {
+                assert!(plan.uses_tensor_core, "{sm:?} {head}: product-walk delta uses tensor cores");
                 assert_eq!(plan.stages, 2, "{sm:?} {head}: a delta walk's stages");
             } else {
                 let own = output_delta_resources(facts.family, MmaDType::Bf16, plan.block_q, plan.block_kv, head, false, false).unwrap();
+                assert!(!plan.uses_tensor_core, "{sm:?} {head}: default zero-SMEM output delta does not use tensor cores");
                 assert_eq!(own.smem_bytes, 0, "{sm:?} {head}: default output delta uses zero SMEM");
                 assert_eq!(plan.smem_bytes, own.smem_bytes, "{sm:?} {head}: the output delta's own kernel");
                 assert_eq!(plan.stages, 1, "{sm:?} {head}: the output delta's kernel has no ring");
+                let acc_req = AttentionPlanRequest { accurate: true, ..request(head, block, makes) };
+                let acc_plan = derive_attention_plan(acc_req, facts).unwrap();
+                assert!(acc_plan.uses_tensor_core, "{sm:?} {head}: accurate output delta uses tensor cores");
                 let acc = output_delta_resources(facts.family, MmaDType::Bf16, plan.block_q, plan.block_kv, head, false, true).unwrap();
                 assert!(acc.smem_bytes > 0, "{sm:?} {head}: accurate output delta keeps tile SMEM");
             }
@@ -10630,6 +10635,115 @@ mod tests {
             let run = numbers::launch(&kernel, &arguments, vec![bytes(&sliced), bytes(&zeros)]).unwrap();
             let got: Vec<f32> = run.buffers[1].as_chunks::<4>().0.iter().map(|word| f32::from_le_bytes(*word)).collect();
             assert_eq!(got, want, "sliced band rows {rows}, heads {by_head}");
+        }
+    }
+
+    /// Behavioral interpreter witness for Hopper asymmetric F16 deterministic `dKV` (`D=256, Dv=64`,
+    /// `v_parts = [(0, 64), (64, 0)]`, `d_parts = [(0, 128), (128, 128)]`): tile 1's warp-local `dS` scale growth
+    /// rescales `%f_dk` across both consumer warpgroups, and WG1 (which skips `dV`) must still execute an
+    /// unconditional `wgmma.fence.sync.aligned` before its `dK` WGMMA (enforced by the PTX machine interpreter).
+    #[test]
+    fn hopper_asymmetric_f16_dkv_fences_wg1_after_ds_growth() {
+        use crate::codegen::machine::launch::{ParamVal, f32_bytes, f32_to_f16, read_f32s, run_ptx_grid_3d};
+        let f16_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|&x| f32_to_f16(x).to_le_bytes()).collect()
+        };
+        let (sq, skv, hd, vd) = (128usize, 64usize, 256usize, 64usize);
+        let scale = 1.0f64 / (hd as f64).sqrt();
+        let scale_log2e = (scale * std::f64::consts::LOG2_E) as f32;
+        let mut q = vec![0.0f32; sq * hd];
+        for qi in 0..sq {
+            for c in 0..hd {
+                q[qi * hd + c] = if c < 128 { 1.0 } else { 0.5 };
+            }
+        }
+        let k = vec![0.0f32; skv * hd];
+        let v = vec![64.0f32; skv * vd];
+        let mut d_o = vec![1.0f32; sq * vd];
+        for qi in 112..128 {
+            for c in 0..vd {
+                d_o[qi * vd + c] = 16384.0;
+            }
+        }
+        let lse = vec![6.0f32; sq];
+        let lse_tail = vec![0.0f32; sq];
+        let d_row = vec![0.0f32; sq];
+        let spec = AttentionCodegenSpec {
+            symbol: "rime_test_hopper_asym_f16_dkv_fence".into(),
+            target_sm: TargetSm::Sm90a,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::F16,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: hd as u32,
+            value_dim: vd as u32,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface { deterministic: true, ..AttentionSurface::default() },
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let kernel = emit_attention_ptx(&spec).unwrap();
+        let res = run_ptx_grid_3d(
+            &kernel.ptx_text,
+            [1, 1, 1],
+            kernel.threads_per_block,
+            kernel.smem_bytes,
+            &[
+                ("tmap_q", ParamVal::Tma3d { buf: 0, batches: 1, rows: sq as u32, cols: hd as u32, box_rows: 64, box_cols: 64, elem_bytes: 2 }),
+                ("tmap_k", ParamVal::Tma3d { buf: 1, batches: 1, rows: skv as u32, cols: hd as u32, box_rows: 64, box_cols: 64, elem_bytes: 2 }),
+                ("tmap_v", ParamVal::Tma3d { buf: 2, batches: 1, rows: skv as u32, cols: vd as u32, box_rows: 64, box_cols: 64, elem_bytes: 2 }),
+                ("tmap_do", ParamVal::Tma3d { buf: 3, batches: 1, rows: sq as u32, cols: vd as u32, box_rows: 64, box_cols: 64, elem_bytes: 2 }),
+                ("ptr_lse", ParamVal::Buf(4)),
+                ("ptr_lse_tail", ParamVal::Buf(5)),
+                ("ptr_d_row", ParamVal::Buf(6)),
+                ("ptr_dk", ParamVal::Buf(7)),
+                ("ptr_dv", ParamVal::Buf(8)),
+                ("seq_q", ParamVal::U32(sq as u32)),
+                ("seq_kv", ParamVal::U32(skv as u32)),
+                ("scale_log2e", ParamVal::F32(scale_log2e)),
+            ],
+            vec![
+                f16_bytes(&q),
+                f16_bytes(&k),
+                f16_bytes(&v),
+                f16_bytes(&d_o),
+                f32_bytes(&lse),
+                f32_bytes(&lse_tail),
+                f32_bytes(&d_row),
+                vec![0u8; skv * hd * 4],
+                vec![0u8; skv * vd * 4],
+            ],
+        );
+        let got_dk = read_f32s(&res.buffers[7]);
+        let got_dv = read_f32s(&res.buffers[8]);
+        let p = 1.0f64 / (skv as f64);
+        let sum_do = 112.0f64 * 1.0 + 16.0f64 * 16384.0;
+        let sum_ds = p * (vd as f64) * 64.0 * scale * sum_do;
+        for ki in 0..skv {
+            for c in 0..hd {
+                let want = (sum_ds * if c < 128 { 1.0 } else { 0.5 }) as f32;
+                let got = got_dk[ki * hd + c];
+                assert!(
+                    got.is_finite() && (got - want).abs() <= 1e-2 * want.abs().max(1.0),
+                    "dK[{ki},{c}] got={got} want={want}"
+                );
+            }
+            for c in 0..vd {
+                let want = (p * sum_do) as f32;
+                let got = got_dv[ki * vd + c];
+                assert!(
+                    got.is_finite() && (got - want).abs() <= 1e-2 * want.abs().max(1.0),
+                    "dV[{ki},{c}] got={got} want={want}"
+                );
+            }
         }
     }
 }
