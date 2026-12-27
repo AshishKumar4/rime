@@ -4186,7 +4186,7 @@ mod tests {
             tensor(Dtype::Bf16, &[1536, 2560], false),
         ];
         let skinny_req = RegionPlanRequest {
-            composite_name: COMPOSITE_GEMM.to_string(),
+            composite_name: COMPOSITE_STAGE4_GEMM.to_string(),
             composite_version: 1,
             target: b300,
             operands: skinny_ops.clone(),
