@@ -60,7 +60,6 @@ jobs:
       contents: read
     outputs:
       jobs: ${{ steps.asked.outputs.jobs }}
-      main_cached: ${{ steps.asked.outputs.main_cached }}
       lane: ${{ steps.placed.outputs.lane }}
     steps:
       - id: placed
@@ -151,58 +150,57 @@ jobs:
               echo "runtime"
             fi
           done | sort -u | tr '\n' ' ')
-          # Track `refs/heads/main` cache warming strictly from `main`-branch ci.yml runs (never feature
-          # branches or tags, whose Actions caches are invisible to subsequent RC tags).
-          main_cached=$(
-            runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main" \
-              --jq ".workflow_runs[] | select(.id != $GITHUB_RUN_ID and (.event == \"push\" or .event == \"workflow_dispatch\")) | .id")
-            for run in $runs; do
-              gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" --jq '.jobs[]
-                | select(.conclusion == "success")
-                | {
-                    "Build, test & package (linux-x86_64, tests)": "x86_64",
-                    "Build, test & package (linux-x86_64, packages)": "x86_64",
-                    "Build, test & package (linux-aarch64, packages)": "aarch64"}[.name]
-                | select(.)'
-            done | sort -u | tr '\n' ' '
-          )
           echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
-          echo "main_cached=$main_cached" >> "$GITHUB_OUTPUT"
-          echo "passed already: ${jobs:-nothing}; main caches warmed: ${main_cached:-nothing}"
+          echo "passed already: ${jobs:-nothing}"
 
-  # Branch runs build and test Linux x86-64 fast checks. Pushes to main keep both Linux x86-64 and
-  # aarch64 `ltofalse` caches warm on `refs/heads/main` independently of cross-ref test credits so
-  # every subsequent RC tag restores warm caches cleanly. Release uploads run only via release.yml.
+  # Native tests and manylinux cross-builds use different Cargo targets, C++ toolchains and
+  # linker flags. A release reuses the preceding wheel build, without running it again on main.
   rust-and-packaging:
     name: Build, test & package (${{ matrix.name }}, ${{ matrix.part }})
     needs: passed
-    if: ${{ !cancelled() && needs.passed.result != 'failure' && (inputs.upload_artifacts || (inputs.job == 'packages' && !contains(needs.passed.outputs.jobs, 'packages-x86_64')) || ((!inputs.job || inputs.job == 'all' || inputs.job == 'rust') && (!contains(needs.passed.outputs.jobs, 'tests') || (github.ref == 'refs/heads/main' && (!contains(needs.passed.outputs.main_cached, 'x86_64') || !contains(needs.passed.outputs.main_cached, 'aarch64')))))) }}
+    permissions:
+      actions: read
+      contents: read
+    if: >-
+      ${{ !cancelled() && needs.passed.result != 'failure' &&
+          (inputs.upload_artifacts ||
+           (inputs.job == 'packages' && !contains(needs.passed.outputs.jobs, 'packages-x86_64')) ||
+           ((!inputs.job || inputs.job == 'all' || inputs.job == 'rust') && !contains(needs.passed.outputs.jobs, 'tests'))) }}
     concurrency:
       group: ${{ matrix.name }}-${{ matrix.part }}-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
-      # Non-upload builds (branch/main tests + main cache warmers) and RC packages_only wheels skip
-      # cross-crate thin LTO and parallelize codegen units so warm Linux x86_64/aarch64 wheels share
-      # the exact same cache key and compile in ~2-3 minutes; final non-RC releases keep thin LTO.
+      # The final (non-RC) distribution keeps thin LTO.
       CARGO_PROFILE_RELEASE_LTO: ${{ (matrix.part == 'tests' || inputs.packages_only || !inputs.upload_artifacts) && 'false' || 'thin' }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ (matrix.part == 'tests' || inputs.packages_only || !inputs.upload_artifacts) && '16' || '4' }}
     strategy:
       fail-fast: false
-      max-parallel: 4
       matrix:
-        include: ${{ fromJSON(inputs.job == 'packages' && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"}]' || (inputs.upload_artifacts && inputs.packages_only) && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || inputs.upload_artifacts && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"tests"},{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || (github.ref == 'refs/heads/main' && !contains(needs.passed.outputs.jobs, 'tests') && !contains(needs.passed.outputs.main_cached, 'aarch64')) && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"tests"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || (github.ref == 'refs/heads/main' && !contains(needs.passed.outputs.jobs, 'tests') && contains(needs.passed.outputs.main_cached, 'aarch64')) && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"tests"}]' || (github.ref == 'refs/heads/main' && contains(needs.passed.outputs.jobs, 'tests') && !contains(needs.passed.outputs.main_cached, 'x86_64') && !contains(needs.passed.outputs.main_cached, 'aarch64')) && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"},{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || (github.ref == 'refs/heads/main' && contains(needs.passed.outputs.jobs, 'tests') && !contains(needs.passed.outputs.main_cached, 'x86_64')) && '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"}]' || (github.ref == 'refs/heads/main' && contains(needs.passed.outputs.jobs, 'tests') && !contains(needs.passed.outputs.main_cached, 'aarch64')) && '[{"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' || '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"tests"}]') }}
+        include: >-
+          ${{ fromJSON(inputs.job == 'packages' &&
+             '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"}]' ||
+             inputs.upload_artifacts && inputs.packages_only &&
+             '[{"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"},
+               {"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' ||
+             inputs.upload_artifacts &&
+             '[{"name":"linux-x86_64","os":"ubuntu-latest","part":"tests"},
+               {"name":"linux-x86_64","os":"ubuntu-latest","glibc":"2.28","part":"packages"},
+               {"name":"linux-aarch64","os":"ubuntu-24.04-arm","glibc":"2.28","part":"packages"}]' ||
+             '[{"name":"linux-x86_64","os":"ubuntu-latest","part":"tests"}]') }}
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: ${{ matrix.part == 'packages' && '0' || '1' }}
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: false
 
-      - name: Cache Rust toolchain, Cargo deps, prebuilt HiGHS, synced src, target dir, and Zig (Linux)
+      - name: Cache the native Rust test toolchain and dependencies
+        if: matrix.part == 'tests'
         uses: actions/cache@v4
         with:
           path: |
@@ -211,16 +209,18 @@ jobs:
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
             ~/.cache/dew/rust/highs
-            ~/.cache/dew/rust/src
             ~/.cache/dew/rust/target
-            ~/.cache/zig
-            ~/.cache/cargo-zigbuild
-            ~/.cache/uv
-          key: rime-${{ matrix.name }}-lto${{ env.CARGO_PROFILE_RELEASE_LTO }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-${{ github.sha }}
-          restore-keys: |
-            rime-${{ matrix.name }}-lto${{ env.CARGO_PROFILE_RELEASE_LTO }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-
-            rime-${{ matrix.name }}-lto${{ env.CARGO_PROFILE_RELEASE_LTO }}-
-            rime-${{ matrix.name }}-
+          key: rime-${{ matrix.name }}-tests-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}
+          restore-keys: rime-${{ matrix.name }}-tests-
+
+      - name: Restore manylinux dependencies from the last successful ancestor release
+        if: matrix.part == 'packages'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPS: wheel-deps-${{ matrix.name }}-glibc${{ matrix.glibc }}-lto${{ env.CARGO_PROFILE_RELEASE_LTO }}-${{ hashFiles('rust-toolchain.toml') }}
+        run: |
+          echo "DEPS=$DEPS" >> "$GITHUB_ENV"
+          bash tools/ci/wheel_deps.sh restore
 
       - name: Set up Python 3.12 packaging environment
         shell: bash
@@ -233,17 +233,11 @@ jobs:
           rm -rf "$venv_dir"
           uv venv --seed -p 3.12 "$venv_dir"
           py="$venv_dir/bin/python"
-          if [ "$MATRIX_PART" = "packages" ]; then
-            uv pip install --python "$py" packaging pytest \
-              auditwheel==6.8.2 patchelf==0.19.3.0 ziglang==0.17.1 cargo-zigbuild==0.25.0
-          elif [ "$MATRIX_NAME" = "linux-x86_64" ]; then
-            uv pip install --python "$py" packaging pytest \
-              auditwheel==6.8.2 patchelf==0.19.3.0 ziglang==0.17.1 cargo-zigbuild==0.25.0 \
-              nvidia-cuda-nvcc==13.4.92
-          else
-            uv pip install --python "$py" packaging pytest \
-              auditwheel==6.8.2 patchelf==0.19.3.0 ziglang==0.17.1 cargo-zigbuild==0.25.0
+          packages=(packaging pytest auditwheel==6.8.2 patchelf==0.19.3.0 ziglang==0.17.1 cargo-zigbuild==0.25.0)
+          if [ "$MATRIX_PART" = "tests" ]; then
+            packages+=(nvidia-cuda-nvcc==13.4.92)
           fi
+          uv pip install --python "$py" "${packages[@]}"
           "$py" - <<'PY'
           import importlib.util
           import os
@@ -297,17 +291,11 @@ jobs:
       - name: Clippy and Rust workspace tests
         if: matrix.part != 'packages'
         shell: bash
-        env:
-          MATRIX_NAME: ${{ matrix.name }}
         run: |
           set -euo pipefail
           # At the tests' profile, so what builds the crates (HiGHS among it) is built once.
           sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --release --locked -- -D warnings
-          if [ "$MATRIX_NAME" = "linux-x86_64" ]; then
-            sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --workspace --release --locked -- --nocapture
-          else
-            sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --workspace --release --locked
-          fi
+          sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --workspace --release --locked -- --nocapture
 
       - name: Run JAX on the PJRT plugin for the host
         if: matrix.name == 'linux-x86_64' && matrix.part != 'packages'
@@ -399,6 +387,19 @@ jobs:
           print("SMOKE_OK", rime.__version__, target.generation)
           PY
           "$smoke_py" -m pytest -n auto -q --durations=5 tests/test_smt_audit.py tests/test_stage34_codegen.py tests/test_canonical_key.py tests/test_stated_walk.py tests/test_calibrator.py tests/test_algebra_boundary.py
+
+      - name: Keep the manylinux dependencies for the next release
+        if: inputs.upload_artifacts && matrix.part == 'packages'
+        run: bash tools/ci/wheel_deps.sh save
+
+      - uses: actions/upload-artifact@v4
+        if: inputs.upload_artifacts && matrix.part == 'packages'
+        with:
+          name: ${{ env.DEPS }}
+          path: ${{ runner.temp }}/wheel-deps.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
 
       - name: Upload release artifacts
         if: ${{ inputs.upload_artifacts && matrix.part != 'tests' }}
