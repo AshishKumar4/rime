@@ -758,6 +758,24 @@ fn prefill_key_tiles(req: &AttentionPlanRequest, block_q: u32, block_kv: u32) ->
         .collect()
 }
 
+/// Surface traits that affect emitted attention kernel work and CM02 ranking.
+/// Carried in both the work model and the prefill rank cache key so distinct codegen paths
+/// (Hopper `two_walk_wide` and FP32 `precision="highest"` 3-part TF32 split products) never share quotes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct AttentionCostSurface {
+    pub has_spans: bool,
+    pub has_dropout: bool,
+    pub split_products: bool,
+}
+
+fn tf32_split_mult(dtype: MmaDType, surface: AttentionCostSurface) -> f64 {
+    if surface.split_products && dtype == MmaDType::Tf32 {
+        crate::codegen::attention::SPLIT_PRODUCT_TERMS.len() as f64
+    } else {
+        1.0
+    }
+}
+
 /// What a prefill forward of `plan` makes the device do. Each part of the value head (`value_parts`, a CTA's, or a
 /// warpgroup's of one CTA that takes them all, `forward_part_ctas`, whose scores the first part's finds once) walks the
 /// tiles of keys: both products of every softmax warpgroup over the heads' tile columns, the scores' by the query and key
@@ -768,13 +786,14 @@ fn prefill_key_tiles(req: &AttentionPlanRequest, block_q: u32, block_kv: u32) ->
 /// most tiles is the longest chain.
 #[cfg(test)]
 fn attention_work(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan) -> Option<Work> {
-    attention_work_with_grid(req, plan, (1, 1))
+    attention_work_with_grid(req, plan, (1, 1), AttentionCostSurface::default())
 }
 
 fn attention_work_with_grid(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
     grid_z: (u32, u32),
+    surface: AttentionCostSurface,
 ) -> Option<Work> {
     let tiles = prefill_key_tiles(req, plan.block_q, plan.block_kv);
     let walked = tiles.iter().sum::<u64>() as f64;
@@ -807,8 +826,16 @@ fn attention_work_with_grid(
     }
     .min(walked)
         * part_ctas;
-    let mut work =
-        products_of(req.dtype, 2.0 * walked * block_q * (part_ctas * block_kv * head_cols + parts * pv_k * part) * heads)?;
+    let split_mult = tf32_split_mult(req.dtype, surface);
+    let base_macs = walked * block_q * (part_ctas * block_kv * head_cols + parts * pv_k * part) * heads;
+    let mut work = products_of(req.dtype, 2.0 * split_mult * base_macs)?;
+    // Each `m16n8k8` split-product tile adds 4 FP32 accumulator adds (`0.125/MAC`) + B-operand 3-part split
+    // (`0.375/MAC`) plus A-operand 3-part split (`6` ops per A element).
+    let split_ops = if split_mult > 1.0 {
+        0.5 * base_macs + 6.0 * walked * block_q * (part_ctas * head_cols + parts * pv_k) * heads
+    } else {
+        0.0
+    };
     let stage_bytes = (block_kv * head_cols + if shares { 0.0 } else { pv_k * part }) * element;
     let staged = part_ctas * (walked * stage_bytes * heads + rows * head_cols * element);
     let consumers = f64::from(match plan.family {
@@ -821,7 +848,7 @@ fn attention_work_with_grid(
     let outputs = rows * f64::from(req.value_dim) * 4.0;
     let values = if req.values_in_key { 0.0 } else { f64::from(req.value_dim) };
     work.exponentials = scores + part_ctas * walked * block_q * heads;
-    work.operations = 4.0 * scores + 3.0 * cut * block_q * block_kv * heads;
+    work.operations = 4.0 * scores + 3.0 * cut * block_q * block_kv * heads + split_ops;
     work.conversions = scores / 2.0;
     work.device_bytes = rows * f64::from(req.head_dim) * element
         + f64::from(req.seq_kv) * (f64::from(req.head_dim) + values) * element * kv_heads
@@ -837,7 +864,12 @@ fn attention_work_with_grid(
         + if handed > 0.0 { (1.0 + handed) * walked * block_q * block_kv * element * heads } else { 0.0 };
     work.kernels = 1.0;
     let steps = longest * consumers;
-    let waited = Chain { products: 2.0 * steps, columns: steps * (block_kv + part), barriers: steps, ..Chain::default() };
+    let waited = Chain {
+        products: 2.0 * split_mult * steps,
+        columns: steps * (block_kv + part),
+        barriers: steps,
+        ..Chain::default()
+    };
     // A ring has no more loads on their way than the walk makes, and with one stage waits for each in turn (`gemm_chain`).
     let ring = tiles.iter().copied().max().unwrap_or(0).min(u64::from(plan.stages));
     work.chains = vec![match u32::try_from(ring).ok().and_then(NonZeroU32::new) {
@@ -883,7 +915,7 @@ fn backward_attention_work_with_grid(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
     grid_z: (u32, u32),
-    (has_spans, has_dropout): (bool, bool),
+    surface: AttentionCostSurface,
 ) -> Option<Work> {
     let makes = req.makes;
     let walks_keys = crate::codegen::attention::plan::backward_walks_keys(true, makes);
@@ -902,8 +934,49 @@ fn backward_attention_work_with_grid(
     let (head_cols, value_cols) = (f64::from(plan.head_dim), f64::from(plan.value_dim));
     let element = f64::from(req.dtype.element_bits()) / 8.0;
     let grad_elem = if req.split_grads { 4.0 } else { element };
+    let is_bw = plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem;
+    // On Blackwell `tcgen05.mma.cta_group::1`, `M < 128` executes at half tensor-core width and
+    // leaves half of the 128 softmax threads idle.
+    let q_mma_mult = if is_bw && plan.block_q < 128 { 2.0 } else { 1.0 };
+    let kv_mma_mult = if is_bw && plan.block_kv < 128 { 2.0 } else { 1.0 };
+    let q_sfu_mult = if is_bw && plan.block_q < 128 { 2.0 } else { 1.0 };
+    let split_bf16_128 = crate::codegen::attention::plan::split_bf16_128_bwd(
+        plan.family,
+        true,
+        walks_keys,
+        req.dtype,
+        plan.block_q,
+        plan.block_kv,
+        plan.head_dim,
+        plan.value_dim,
+        makes.key_grads,
+        crate::codegen::attention::plan::makes_gradients(makes),
+        makes.adds_query_grads,
+        plan.stages,
+        req.split_grads,
+        makes.ordered_band,
+    );
+    let dq_tmem_ds = walks_keys
+        && crate::codegen::attention::plan::dq_packs_ds_in_tmem(
+            plan.family,
+            req.dtype,
+            plan.block_kv,
+            plan.head_dim,
+        );
+    let dq_asym = crate::codegen::attention::plan::dq_asym_staged(
+        plan.family,
+        true,
+        walks_keys,
+        req.dtype,
+        plan.block_q,
+        plan.block_kv,
+        plan.head_dim,
+        plan.value_dim,
+        plan.stages,
+        req.split_grads,
+    );
     let blackwell_split = !walks_keys
-        && plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
+        && is_bw
         && crate::codegen::attention::plan::splits_key_tile(
             plan.block_kv,
             plan.head_dim,
@@ -921,8 +994,8 @@ fn backward_attention_work_with_grid(
             plan.block_kv,
             plan.head_dim,
             plan.value_dim,
-            has_spans,
-            has_dropout,
+            surface.has_spans,
+            surface.has_dropout,
             makes.bias_grads,
             req.softcap,
             req.split_grads,
@@ -942,8 +1015,18 @@ fn backward_attention_work_with_grid(
     } else {
         0.0
     };
-    let total_widths = score_widths + key_widths + dq_widths;
-    let mut work = products_of(req.dtype, 2.0 * walked * block_q * block_kv * total_widths * active_heads)?;
+    let split_mult = tf32_split_mult(req.dtype, surface);
+    let eff_widths = q_mma_mult * (score_widths + dq_widths) + kv_mma_mult * key_widths;
+    let base_macs = walked * block_q * block_kv * eff_widths * active_heads;
+    let mut work = products_of(req.dtype, 2.0 * split_mult * base_macs)?;
+    let split_ops = if split_mult > 1.0 {
+        let a_elems = block_q * (split_ctas * head_cols + value_cols)
+            + if makes.key_grads { 2.0 * block_kv * block_q } else { 0.0 }
+            + if dq_widths > 0.0 { block_q * block_kv } else { 0.0 };
+        0.5 * base_macs + 6.0 * walked * a_elems * active_heads
+    } else {
+        0.0
+    };
     let scores = split_ctas * walked * block_q * block_kv * active_heads;
     let stage_bytes = if walks_keys {
         block_kv * (head_cols + value_cols) * element
@@ -980,15 +1063,17 @@ fn backward_attention_work_with_grid(
     } else {
         0.0
     };
-    work.exponentials = scores;
-    work.operations = 7.0 * scores;
-    work.conversions = 2.0 * scores;
+    work.exponentials = scores * q_sfu_mult;
+    work.operations = 7.0 * scores * q_sfu_mult + split_ops;
+    work.conversions = 2.0 * scores * q_sfu_mult;
     work.device_bytes = kv_bytes + q_bytes + dk_dv_writes + dq_dram_bytes + 2.0 * f64::from(req.seq_q) * q_heads * 4.0;
     work.l2_bytes = split_ctas * walked * stage_bytes * active_heads
         + if walks_keys { q_bytes } else { split_ctas * kv_bytes }
         + dk_dv_writes
         + dq_l2_bytes;
-    let p_stage_bytes = if walks_keys {
+    let p_stage_bytes = if dq_tmem_ds {
+        0.0
+    } else if walks_keys || split_bf16_128 {
         block_q * block_kv * element
     } else if crate::codegen::attention::plan::makes_gradients(makes) {
         2.0 * block_q * block_kv * element
@@ -1007,19 +1092,23 @@ fn backward_attention_work_with_grid(
         + if walks_keys { q_bytes } else { split_ctas * kv_bytes };
     work.kernels = 1.0;
     let mmas_per_step = 2.0
-        + if makes.key_grads { 2.0 } else { 0.0 }
+        + if makes.key_grads { if blackwell_split { 1.0 } else { 2.0 } } else { 0.0 }
         + if makes.query_grads && (walks_keys || makes.adds_query_grads) { 1.0 } else { 0.0 }
         + if hopper_two_walk { 1.0 } else { 0.0 };
     // Hopper `two_walk_wide` runs both walks sequentially on the same CTA, doubling barriers and TMA ring copies
     // while adding the repeated `S` contraction's `block_kv` columns to the serial chain.
     let chain_walks = if hopper_two_walk { 2.0 } else { 1.0 };
+    let chain_key_widths = if blackwell_split { head_cols } else { key_widths };
     let waited = Chain {
-        products: longest * mmas_per_step,
-        columns: longest * ((if hopper_two_walk { 3.0 } else { 2.0 }) * block_kv + key_widths + dq_widths),
+        products: longest * mmas_per_step * split_mult,
+        columns: longest * ((if hopper_two_walk { 3.0 } else { 2.0 }) * block_kv + chain_key_widths + dq_widths),
         barriers: longest * chain_walks,
         ..Chain::default()
     };
-    let ring = (tiles.iter().copied().max().unwrap_or(0) * gqa).min(u64::from(plan.stages));
+    // Ping-pong `split_bf16_128` (`dK` buf_q<->buf_do + `dV` TMEM double-buf S) and asymmetric
+    // `dq_asym` (`2*K + 1*V`) overlap TMA copies with compute despite `plan.stages == 1`.
+    let eff_stages = if split_bf16_128 || dq_asym { plan.stages.max(2) } else { plan.stages };
+    let ring = (tiles.iter().copied().max().unwrap_or(0) * gqa).min(u64::from(eff_stages));
     let chain_copies = longest * chain_walks;
     work.chains = vec![match u32::try_from(ring).ok().and_then(NonZeroU32::new) {
         Some(stages) if stages.get() > 1 => {
@@ -1034,12 +1123,12 @@ fn attention_launch_geometry_with_grid(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
     grid_z: (u32, u32),
-    surface: (bool, bool),
+    surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
 ) -> Option<(Work, (i64, i64, u32, u32))> {
     let (work, programs) = match req.kind {
         AttentionScheduleKind::PrefillForward => {
-            let work = attention_work_with_grid(req, plan, grid_z)?;
+            let work = attention_work_with_grid(req, plan, grid_z, surface)?;
             let programs = i64::from(req.seq_q.div_ceil(plan.block_q))
                 * i64::from(req.batch)
                 * i64::from(req.num_q_heads)
@@ -1097,12 +1186,12 @@ fn attention_launch_geometry_with_grid(
 }
 
 /// Predicted seconds of a prefill forward or backward launch of `plan` with explicit `grid_z = (q_heads, kv_heads)`
-/// and `(has_spans, has_dropout)` surface flags (matching `bwd::hopper_bwd_two_walk_wide`).
+/// and `surface` flags (`has_spans`, `has_dropout`, `split_products`).
 pub fn attention_plan_seconds_with_surface(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
     grid_z: (u32, u32),
-    surface: (bool, bool),
+    surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
     let Some((work, launch)) = attention_launch_geometry_with_grid(req, plan, grid_z, surface, facts) else {
@@ -1118,7 +1207,7 @@ pub fn attention_plan_seconds_with_grid(
     grid_z: (u32, u32),
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
-    attention_plan_seconds_with_surface(req, plan, grid_z, (false, false), facts)
+    attention_plan_seconds_with_surface(req, plan, grid_z, AttentionCostSurface::default(), facts)
 }
 
 /// Predicted seconds of a prefill forward or backward launch of `plan`, which `facts`' planner derived for `req`.
@@ -1137,14 +1226,14 @@ pub fn attention_plan_rank_key(
     plan: &AttentionLaunchPlan,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
-    attention_plan_rank_key_with_grid(req, plan, (1, 1), (false, false), facts)
+    attention_plan_rank_key_with_grid(req, plan, (1, 1), AttentionCostSurface::default(), facts)
 }
 
 fn attention_plan_rank_key_with_grid(
     req: &AttentionPlanRequest,
     plan: &AttentionLaunchPlan,
     grid_z: (u32, u32),
-    surface: (bool, bool),
+    surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
     let Some((work, launch)) = attention_launch_geometry_with_grid(req, plan, grid_z, surface, facts) else {
@@ -1153,7 +1242,7 @@ fn attention_plan_rank_key_with_grid(
     ranked(facts, "attention", work, launch).map(Some).map_err(AttentionPlanError::Legalize)
 }
 
-type PrefillAttentionCacheKey = (AttentionPlanRequest, NvidiaTargetFacts, (u32, u32), (bool, bool));
+type PrefillAttentionCacheKey = (AttentionPlanRequest, NvidiaTargetFacts, (u32, u32), AttentionCostSurface);
 
 struct RankedAttentionTiles {
     own_err: Option<AttentionPlanError>,
@@ -1229,7 +1318,7 @@ fn effective_attention_plan(
 fn rank_prefill_attention_tiles(
     req: AttentionPlanRequest,
     grid_z: (u32, u32),
-    surface: (bool, bool),
+    surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
 ) -> Result<RankedAttentionTiles, AttentionPlanError> {
     let mut scored: Vec<(f64, Option<TileTriple>)> = Vec::new();
@@ -1274,12 +1363,12 @@ fn rank_prefill_attention_tiles(
 }
 
 /// `req` with the prefill forward or backward tile whose normalized plan has the lowest CM02 rank key among
-/// legal plans accepted by `effective_attention_plan` and `admit`, carrying `(has_spans, has_dropout)` so
-/// Hopper `two_walk_wide` costing matches `bwd.rs`.
+/// legal plans accepted by `effective_attention_plan` and `admit`, carrying `surface` (`has_spans`,
+/// `has_dropout`, `split_products`) so Hopper `two_walk_wide` and FP32 `precision="highest"` match codegen.
 pub fn cheapest_attention_request_with_surface_admit(
     req: AttentionPlanRequest,
     grid_z: (u32, u32),
-    surface: (bool, bool),
+    surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
     mut admit: impl FnMut(&AttentionLaunchPlan) -> Result<(), EmitError<AttentionPlanError>>,
 ) -> Result<(AttentionPlanRequest, AttentionLaunchPlan), EmitError<AttentionPlanError>> {
@@ -1335,7 +1424,7 @@ pub fn cheapest_attention_request_with_admit(
     facts: &NvidiaTargetFacts,
     admit: impl FnMut(&AttentionLaunchPlan) -> Result<(), EmitError<AttentionPlanError>>,
 ) -> Result<(AttentionPlanRequest, AttentionLaunchPlan), EmitError<AttentionPlanError>> {
-    cheapest_attention_request_with_surface_admit(req, grid_z, (false, false), facts, admit)
+    cheapest_attention_request_with_surface_admit(req, grid_z, AttentionCostSurface::default(), facts, admit)
 }
 
 /// `req` with the prefill forward tile whose plan has the lowest rank key, of those the planner allows. What `req` states
@@ -3925,10 +4014,12 @@ mod tests {
             ..base
         };
         let wide_plan = derive_attention_plan(wide_h100, sm90).unwrap();
+        let bare_surf = AttentionCostSurface::default();
+        let both_surf = AttentionCostSurface { has_spans: true, has_dropout: true, split_products: false };
         let (w_bare, g_bare) =
-            attention_launch_geometry_with_grid(&wide_h100, &wide_plan, (1, 1), (false, false), &sm90).unwrap();
+            attention_launch_geometry_with_grid(&wide_h100, &wide_plan, (1, 1), bare_surf, &sm90).unwrap();
         let (w_both, g_both) =
-            attention_launch_geometry_with_grid(&wide_h100, &wide_plan, (1, 1), (true, true), &sm90).unwrap();
+            attention_launch_geometry_with_grid(&wide_h100, &wide_plan, (1, 1), both_surf, &sm90).unwrap();
         assert!(w_both.flops > w_bare.flops && w_both.operations > w_bare.operations);
         assert_eq!(w_both.exponentials, 2.0 * w_bare.exponentials);
         assert!(w_both.l2_bytes > w_bare.l2_bytes);
@@ -3937,13 +4028,80 @@ mod tests {
         let a_bare = launch_seconds(&w_bare, g_bare.0, &target_sm90, g_bare.1, f64::from(g_bare.2) / 32.0, None);
         let a_both = launch_seconds(&w_both, g_both.0, &target_sm90, g_both.1, f64::from(g_both.2) / 32.0, None);
         assert!(a_both > a_bare, "Hopper two_walk_wide analytic seconds must exceed single-walk ({a_both} vs {a_bare})");
-        let t_bare = attention_plan_seconds_with_surface(&wide_h100, &wide_plan, (1, 1), (false, false), &sm90)
+        let t_bare = attention_plan_seconds_with_surface(&wide_h100, &wide_plan, (1, 1), bare_surf, &sm90)
             .unwrap()
             .unwrap();
-        let t_both = attention_plan_seconds_with_surface(&wide_h100, &wide_plan, (1, 1), (true, true), &sm90)
+        let t_both = attention_plan_seconds_with_surface(&wide_h100, &wide_plan, (1, 1), both_surf, &sm90)
             .unwrap()
             .unwrap();
         assert!(t_both != t_bare && t_both > 0.0 && t_bare > 0.0);
+
+        // FP32 `precision="highest"` (`split_products = true`) charges `SPLIT_PRODUCT_TERMS.len()`x MMAs + split/add
+        // ALU work across forward, one-pass backward, and stationary-dQ backward (and separates rank cache entries).
+        let sm80 = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
+        let high_surf = AttentionCostSurface { split_products: true, ..AttentionCostSurface::default() };
+        let mult = crate::codegen::attention::SPLIT_PRODUCT_TERMS.len() as f64;
+        for (tag, req) in [
+            (
+                "fwd",
+                AttentionPlanRequest {
+                    kind: AttentionScheduleKind::PrefillForward,
+                    dtype: MmaDType::Tf32,
+                    head_dim: 64,
+                    value_dim: 64,
+                    requested_block_q: 64,
+                    requested_block_kv: 64,
+                    ..base
+                },
+            ),
+            (
+                "bwd_1pass",
+                AttentionPlanRequest {
+                    kind: AttentionScheduleKind::PrefillBackward,
+                    dtype: MmaDType::Tf32,
+                    head_dim: 64,
+                    value_dim: 64,
+                    requested_block_q: 32,
+                    requested_block_kv: 32,
+                    ..base
+                },
+            ),
+            (
+                "bwd_dq",
+                AttentionPlanRequest {
+                    kind: AttentionScheduleKind::PrefillBackward,
+                    dtype: MmaDType::Tf32,
+                    head_dim: 64,
+                    value_dim: 64,
+                    requested_block_q: 32,
+                    requested_block_kv: 32,
+                    makes: crate::codegen::attention::plan::BackwardMakes {
+                        key_grads: false,
+                        query_grads: true,
+                        bias_grads: false,
+                        delta_of_output: false,
+                        adds_query_grads: false,
+                        ordered_band: false,
+                    },
+                    ..base
+                },
+            ),
+        ] {
+            let plan = derive_attention_plan(req, sm80).unwrap();
+            let (w_tf, g_tf) = attention_launch_geometry_with_grid(&req, &plan, (1, 1), bare_surf, &sm80).unwrap();
+            let (w_hi, g_hi) = attention_launch_geometry_with_grid(&req, &plan, (1, 1), high_surf, &sm80).unwrap();
+            assert_eq!(w_hi.flops, mult * w_tf.flops, "{tag}: split_products flops must scale by SPLIT_PRODUCT_TERMS");
+            assert_eq!(
+                w_hi.chains[0].products,
+                mult * w_tf.chains[0].products,
+                "{tag}: split_products chain products must scale by SPLIT_PRODUCT_TERMS"
+            );
+            assert!(w_hi.operations > w_tf.operations, "{tag}: split_products must charge split/add ALU ops");
+            let target_sm80 = priced_target(&sm80).unwrap();
+            let a_tf = launch_seconds(&w_tf, g_tf.0, &target_sm80, g_tf.1, f64::from(g_tf.2) / 32.0, None);
+            let a_hi = launch_seconds(&w_hi, g_hi.0, &target_sm80, g_hi.1, f64::from(g_hi.2) / 32.0, None);
+            assert!(a_hi > a_tf, "{tag}: split_products analytic time must exceed default TF32 ({a_hi} vs {a_tf})");
+        }
 
         // Blackwell backward ranks 128x128 / 128x64 / 64x128 tiles.
         let b200_bwd = AttentionPlanRequest { kind: AttentionScheduleKind::PrefillBackward, ..base };
@@ -4023,8 +4181,8 @@ mod tests {
                     "BHSD vs BSHD plan mismatch for {:?} {mask:?} {makes:?}",
                     facts.target_sm
                 );
-                let k_bhsd = attention_plan_rank_key_with_grid(&bhsd, &p_bhsd, (1, 1), (false, false), &facts).unwrap().unwrap();
-                let k_bshd = attention_plan_rank_key_with_grid(&bshd, &p_bshd, (32, 8), (false, false), &facts).unwrap().unwrap();
+                let k_bhsd = attention_plan_rank_key_with_grid(&bhsd, &p_bhsd, (1, 1), AttentionCostSurface::default(), &facts).unwrap().unwrap();
+                let k_bshd = attention_plan_rank_key_with_grid(&bshd, &p_bshd, (32, 8), AttentionCostSurface::default(), &facts).unwrap().unwrap();
                 assert_eq!(
                     k_bhsd.to_bits(),
                     k_bshd.to_bits(),
