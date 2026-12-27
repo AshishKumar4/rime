@@ -1958,8 +1958,39 @@ impl Maker<'_> {
             return false;
         };
         let (x, y) = (self.shape(*a), self.shape(*b));
-        if !on_tensor_cores(dot, &x, &y, &self.shape(*result)) || kernel_order(dot, x.dims.len(), y.dims.len()).is_some() {
+        let out = self.shape(*result);
+        if !on_tensor_cores(dot, &x, &y, &out) || kernel_order(dot, x.dims.len(), y.dims.len()).is_some() {
             return false;
+        }
+        // Exchanging `(a, b) -> (b, a)` computes the transposed product without transposing a
+        // matrix-first weight operand (for example `einsum("dv,bd->bv", w, x)`). Any following
+        // output transpose then cancels in `simplify`.
+        let swapped = Dot {
+            batch: dot.batch.iter().map(|&(i, j)| (j, i)).collect(),
+            contract: dot.contract.iter().map(|&(i, j)| (j, i)).collect(),
+            tf32: dot.tf32,
+            accumulator: dot.accumulator,
+        };
+        if kernel_order(&swapped, y.dims.len(), x.dims.len()).is_some() {
+            let (rows, columns) = dot.free(x.dims.len(), y.dims.len());
+            let nb = dot.batch.len();
+            let (nr, nc) = (rows.len(), columns.len());
+            let mut swapped_dims = Vec::with_capacity(nb + nc + nr);
+            swapped_dims.extend(dot.batch.iter().map(|&(i, _)| x.dims[i]));
+            swapped_dims.extend(columns.iter().map(|&j| y.dims[j]));
+            swapped_dims.extend(rows.iter().map(|&i| x.dims[i]));
+            let swapped_out = self.op(Op::Dot(swapped), &[*b, *a], out.element, &swapped_dims);
+            let mut perm = Vec::with_capacity(nb + nr + nc);
+            perm.extend(0..nb);
+            perm.extend(nb + nc..nb + nc + nr);
+            perm.extend(nb..nb + nc);
+            self.nodes.push(Node {
+                op: Op::transpose(perm, &swapped_dims),
+                operands: vec![swapped_out],
+                results: vec![*result],
+                captures: Vec::new(),
+            });
+            return true;
         }
         let (rows, columns) = dot.free(x.dims.len(), y.dims.len());
         let (a_batch, b_batch): (Vec<usize>, Vec<usize>) = dot.batch.iter().copied().unzip();

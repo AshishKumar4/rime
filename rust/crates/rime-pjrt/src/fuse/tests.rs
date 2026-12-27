@@ -3761,3 +3761,43 @@ module @jit_vocab_head attributes {mhlo.num_partitions = 1 : i32, mhlo.num_repli
     let serialized = offline.serialize().expect("offline executable serializes");
     assert!(!serialized.is_empty());
 }
+
+/// Matrix-first `dot_general(w [K, N], x [M, K])` followed by `transpose([1, 0])` (as
+/// `jnp.einsum("dv,bd->bv", w, x)` lowers) swaps operands and cancels the output transpose,
+/// compiling to a single `rime.gemm` with zero transpose launches or extra workspace.
+#[test]
+fn matrix_first_dot_with_output_transpose_avoids_weight_transpose_and_workspace() {
+    let mlir = r#"
+module @jit_matrix_first attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} {
+  func.func public @main(%w: tensor<128x256xbf16>, %x: tensor<64x128xbf16>) -> tensor<64x256xf32> {
+    %raw = stablehlo.dot_general %w, %x, contracting_dims = [0] x [1] : (tensor<128x256xbf16>, tensor<64x128xbf16>) -> tensor<256x64xf32>
+    %out = stablehlo.transpose %raw, dims = [1, 0] : (tensor<256x64xf32>) -> tensor<64x256xf32>
+    return %out : tensor<64x256xf32>
+  }
+}
+"#;
+    let h100 = Target::cuda_offline("h100:1", &[]).expect("h100:1");
+    let program = Program::read(mlir.as_bytes()).expect("matrix-first dot parses");
+    let compiled = compile(program.clone(), &Options::default(), &h100).expect("H100 compile");
+    let gemms = compiled
+        .steps
+        .iter()
+        .filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "rime.gemm"))
+        .count();
+    let loops = compiled
+        .steps
+        .iter()
+        .filter(|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"))
+        .count();
+    assert_eq!(gemms, 1, "matrix-first einsum must compile to one rime.gemm");
+    assert_eq!(loops, 0, "matrix-first einsum must not emit weight or output transpose loops");
+    assert_eq!(compiled.workspace, 0, "no weight-transpose workspace should be allocated");
+
+    let mut random = Maker::new(20749).random;
+    let (_, found, want) = both_on(&program, &mut random, h100.device.unwrap());
+    let got: Vec<f32> = found[0][0].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    let exp: Vec<f32> = want[0][0].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    for (i, (g, e)) in got.into_iter().zip(exp).enumerate() {
+        assert!((g - e).abs() <= 1e-2 * e.abs().max(1.0), "out[{i}]: got {g} want {e}");
+    }
+}

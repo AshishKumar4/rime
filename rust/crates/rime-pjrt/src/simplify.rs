@@ -42,6 +42,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
         let nodes = std::mem::take(&mut program.bodies[body].nodes);
         let mut kept = Vec::with_capacity(nodes.len());
         let mut seen: HashMap<Key, Vec<Value>> = HashMap::new();
+        let mut transposes: HashMap<Value, (Value, Vec<usize>)> = HashMap::new();
         for mut node in nodes {
             if matches!(node.op, Op::Barrier) {
                 seen.clear();
@@ -50,6 +51,19 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 while let Some(other) = same.get(value) {
                     *value = *other;
                 }
+            }
+            // Compose back-to-back transposes, canceling exact inverses (e.g. a swapped
+            // matrix-first dot followed by its output transpose).
+            if let (Op::Transpose { dims: outer }, &[mid]) = (&node.op, &node.operands[..])
+                && let Some((orig, inner)) = transposes.get(&mid).cloned()
+            {
+                let composed: Vec<usize> = outer.iter().map(|&d| inner[d]).collect();
+                if composed.iter().enumerate().all(|(i, &d)| i == d) {
+                    same.insert(node.results[0], orig);
+                    continue;
+                }
+                node.op = Op::transpose(composed, &program.values[orig].dims);
+                node.operands[0] = orig;
             }
             // An optimizer may select a whole parameter bank against its old value. A
             // uniform predicate or identical alternatives need no data from the other arm.
@@ -81,6 +95,9 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                         continue;
                     }
                     seen.insert(key, node.results.clone());
+                }
+                if let (Op::Transpose { dims }, &[src]) = (&node.op, &node.operands[..]) {
+                    transposes.insert(node.results[0], (src, dims.clone()));
                 }
                 kept.push(node);
             }
