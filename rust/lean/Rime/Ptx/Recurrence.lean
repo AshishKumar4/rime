@@ -518,7 +518,8 @@ theorem validate_conv1d_spec_sound
 
 /-- `Rime.Cute.alignUpNat` at the step's packing and a chunk's swizzle period. -/
 private theorem rec_align_one (n : Nat) : Rime.Cute.alignUpNat n 1 = n := by
-  simp [Rime.Cute.alignUpNat]
+  unfold Rime.Cute.alignUpNat
+  simp [Nat.mod_one]
 
 private theorem rec_align_period (n : Nat) : Rime.Cute.alignUpNat n 1024 = alignUp1024 n := by
   unfold Rime.Cute.alignUpNat alignUp1024
@@ -2823,7 +2824,7 @@ private theorem backward_tiles_spec
     simp only [WP.spec_ok, ChunkBwdSmemLayoutOk,
       chunkBwdSmemBytes, chunkBwdStageBytes, ↓reduceIte, Bool.false_eq_true]
     have smod := aW.2
-    have dmod := ad.2
+    have dmod := ad.2.2
     simp only [hro, hrw, hrc, hw, hsep, qkSize, gateSize, ho.1, hd.1, hc.1, h2, h4, hdk] at hout hW hC hD hq hk
     exact ⟨by omega, dmod, by omega, fun _ => ⟨by omega, by omega, by omega, by omega, by omega,
       by omega, by omega, by omega, by omega⟩, fun h => by cases h⟩
@@ -2860,7 +2861,7 @@ private theorem backward_tiles_spec
         start + alignUp1024 (max x y) := by rw [← overlayAligned]; omega
     rw [hB, hKeys, overlay] at total
     simp only [h2, h4, ha, hb, hcolsW] at hs hq hk hw hA total
-    exact ⟨by omega, aligned.2, by omega, False.elim,
+    exact ⟨by omega, aligned.2.2, by omega, False.elim,
       fun _ => ⟨rfl, rfl, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩⟩
 
 /-- The public layout reserves the input tiles before their reuse is considered. -/
