@@ -3018,7 +3018,9 @@ mod tests {
         //    `output_dtype`, declines mismatched target dtype (`F16` on `BF16` Q), and declines
         //    narrowing when `keeps_ungated=true` (where `O_ungated` would remain F32).
         {
-            let build_narrow = |q_dt: Dtype, cast_dt: Dtype, keeps_ungated: bool| {
+            #[derive(Clone, Copy)]
+            enum NarrowCase { Plain, PresetKeepsUngated, StepCKeepsUngated }
+            let build_narrow = |q_dt: Dtype, cast_dt: Dtype, case: NarrowCase| {
                 let mut g = Graph::default();
                 let q = g.add_param(0, Shape::new(q_dt, [2, 128, 8, 64]));
                 let k = g.add_param(1, Shape::new(q_dt, [2, 128, 2, 64]));
@@ -3034,71 +3036,46 @@ mod tests {
                     Shape::new(Dtype::F32, [2, 8, 128]),
                     Shape::new(Dtype::F32, [2, 8, 128]),
                 ];
-                if keeps_ungated {
-                    let gate = g.add_param(3, Shape::new(q_dt, [2, 128, 8, 64]));
-                    ops.push(gate);
+                let gate = matches!(case, NarrowCase::PresetKeepsUngated | NarrowCase::StepCKeepsUngated)
+                    .then(|| g.add_param(3, Shape::new(q_dt, [2, 128, 8, 64])));
+                if matches!(case, NarrowCase::PresetKeepsUngated) {
+                    ops.push(gate.unwrap());
                     attrs.push(("gate".into(), AttrVal::Str("sigmoid".into())));
                     attrs.push(("keeps_ungated".into(), AttrVal::Bool(true)));
                     res.push(Shape::new(Dtype::F32, [2, 128, 8, 64]));
                 }
-                let attn = g.add_node(
-                    Op::Composite { name: "rime.attention".into(), version: 1, attrs },
-                    ops,
-                    res,
-                );
-                let cast = g.add_node(Op::Convert, vec![attn[0]], vec![Shape::new(cast_dt, [2, 128, 8, 64])])[0];
-                g.outputs = if keeps_ungated {
-                    vec![cast, attn[1], attn[2], attn[3]]
+                let attn = g.add_node(Op::Composite { name: "rime.attention".into(), version: 1, attrs }, ops, res);
+                let out_f32 = if matches!(case, NarrowCase::StepCKeepsUngated) {
+                    let gf = g.add_node(Op::Convert, vec![gate.unwrap()], vec![Shape::new(Dtype::F32, [2, 128, 8, 64])])[0];
+                    let gs = g.add_node(Op::Unary(UnaryOp::Sigmoid), vec![gf], vec![Shape::new(Dtype::F32, [2, 128, 8, 64])])[0];
+                    g.add_node(Op::Binary(BinaryOp::Mul), vec![attn[0], gs], vec![Shape::new(Dtype::F32, [2, 128, 8, 64])])[0]
                 } else {
-                    vec![cast, attn[1], attn[2]]
+                    attn[0]
+                };
+                let cast = g.add_node(Op::Convert, vec![out_f32], vec![Shape::new(cast_dt, [2, 128, 8, 64])])[0];
+                g.outputs = match case {
+                    NarrowCase::Plain => vec![cast, attn[1], attn[2]],
+                    NarrowCase::PresetKeepsUngated => vec![cast, attn[1], attn[2], attn[3]],
+                    NarrowCase::StepCKeepsUngated => vec![cast, attn[0], attn[1], attn[2]],
                 };
                 g
             };
-            let ok_bf16 = rewrite_graph(&build_narrow(Dtype::Bf16, Dtype::Bf16, false), b300_facts(), &RewriteOptions::default());
+            let ok_bf16 = rewrite_graph(&build_narrow(Dtype::Bf16, Dtype::Bf16, NarrowCase::Plain), b300_facts(), &RewriteOptions::default());
             assert_eq!(ok_bf16.replacements.len(), 1);
             assert_eq!(attr_str(&ok_bf16.replacements[0].attrs, "output_dtype"), Some("bf16"));
             assert_eq!(ok_bf16.replacements[0].results[0].dtype, Dtype::Bf16);
             // Mismatched narrow dtype (F16 on BF16 Q) and pre-set `keeps_ungated=true` both decline.
-            assert!(rewrite_graph(&build_narrow(Dtype::Bf16, Dtype::F16, false), b300_facts(), &RewriteOptions::default()).replacements.is_empty());
-            assert!(rewrite_graph(&build_narrow(Dtype::Bf16, Dtype::Bf16, true), b300_facts(), &RewriteOptions::default()).replacements.is_empty());
+            assert!(rewrite_graph(&build_narrow(Dtype::Bf16, Dtype::F16, NarrowCase::Plain), b300_facts(), &RewriteOptions::default()).replacements.is_empty());
+            assert!(rewrite_graph(&build_narrow(Dtype::Bf16, Dtype::Bf16, NarrowCase::PresetKeepsUngated), b300_facts(), &RewriteOptions::default()).replacements.is_empty());
             // Step C setting `keeps_ungated=true` (escaping ungated O) + trailing cast on gated O:
             // Step C fuses the gate while Step D declines narrowing so `O_ungated` stays F32.
-            {
-                let mut g = Graph::default();
-                let q = g.add_param(0, Shape::new(Dtype::Bf16, [2, 128, 8, 64]));
-                let k = g.add_param(1, Shape::new(Dtype::Bf16, [2, 128, 2, 64]));
-                let v = g.add_param(2, Shape::new(Dtype::Bf16, [2, 128, 2, 64]));
-                let gate = g.add_param(3, Shape::new(Dtype::Bf16, [2, 128, 8, 64]));
-                let attn = g.add_node(
-                    Op::Composite {
-                        name: "rime.attention".into(),
-                        version: 1,
-                        attrs: vec![
-                            ("direction".into(), AttrVal::Str("forward".into())),
-                            ("layout".into(), AttrVal::Str("bshd".into())),
-                            ("heads".into(), AttrVal::I64(8)),
-                        ],
-                    },
-                    vec![q, k, v],
-                    vec![
-                        Shape::new(Dtype::F32, [2, 128, 8, 64]),
-                        Shape::new(Dtype::F32, [2, 8, 128]),
-                        Shape::new(Dtype::F32, [2, 8, 128]),
-                    ],
-                );
-                let gf = g.add_node(Op::Convert, vec![gate], vec![Shape::new(Dtype::F32, [2, 128, 8, 64])])[0];
-                let gs = g.add_node(Op::Unary(UnaryOp::Sigmoid), vec![gf], vec![Shape::new(Dtype::F32, [2, 128, 8, 64])])[0];
-                let gated = g.add_node(Op::Binary(BinaryOp::Mul), vec![attn[0], gs], vec![Shape::new(Dtype::F32, [2, 128, 8, 64])])[0];
-                let cast = g.add_node(Op::Convert, vec![gated], vec![Shape::new(Dtype::Bf16, [2, 128, 8, 64])])[0];
-                g.outputs = vec![cast, attn[0], attn[1], attn[2]];
-                let plan = rewrite_graph(&g, b300_facts(), &RewriteOptions::default());
-                assert_eq!(plan.replacements.len(), 1);
-                let rep = &plan.replacements[0];
-                assert_eq!(attr_str(&rep.attrs, "gate"), Some("sigmoid"));
-                assert_eq!(attr_bool(&rep.attrs, "keeps_ungated"), Some(true));
-                assert_eq!(attr_str(&rep.attrs, "output_dtype"), None);
-                assert_eq!(rep.results[0].dtype, Dtype::F32);
-            }
+            let step_c = rewrite_graph(&build_narrow(Dtype::Bf16, Dtype::Bf16, NarrowCase::StepCKeepsUngated), b300_facts(), &RewriteOptions::default());
+            assert_eq!(step_c.replacements.len(), 1);
+            let rep = &step_c.replacements[0];
+            assert_eq!(attr_str(&rep.attrs, "gate"), Some("sigmoid"));
+            assert_eq!(attr_bool(&rep.attrs, "keeps_ungated"), Some(true));
+            assert_eq!(attr_str(&rep.attrs, "output_dtype"), None);
+            assert_eq!(rep.results[0].dtype, Dtype::F32);
         }
     }
 }
