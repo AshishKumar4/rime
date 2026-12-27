@@ -291,22 +291,20 @@ fn gemm_work(
         let m = f64::from(u8::from(!plan.uses_tma)) * a_lying + f64::from(u8::from(!plan.b_uses_tma)) * b_lying;
         (m, 0.0, 0.0, 0.0)
     } else if req.kind.is_tgmm() && matches!(TgmmLoads::planned(*req, *plan, reads), TgmmLoads::Transposed) {
-        let a_elems = steps * f64::from(a_rows) * f64::from(plan.tile_k);
-        let b_elems = steps * f64::from(plan.tile_n) * f64::from(plan.tile_k);
         let core_matrix = matches!(
             family,
             NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
         );
-        let transpose_int_ops = if core_matrix { 6.0 } else { 3.0 } * (a_elems + b_elems);
         // Out-of-bounds columns branch directly to the zero shared store, skipping loads and hooks.
         let valid_a = f64::from(req.m) * f64::from(req.n) * (tiles_n as f64);
         let valid_b = f64::from(req.m) * f64::from(req.k) * (tiles_m as f64);
+        let transpose_int_ops = if core_matrix { 6.0 } else { 3.0 } * (valid_a + valid_b);
         let hooked_elems = f64::from(u8::from(reads.a.is_some())) * valid_a
             + f64::from(u8::from(reads.b.is_some())) * valid_b;
         let hook_ops = 2.0 * hooked_elems;
         let hook_convs = 2.0 * hooked_elems;
         // Scalar per-element shared stores (`st.shared.u16`/`u8`/`u32`) serialize across bank width vs TMA.
-        let scalar_smem = 0.5 * (a_lying + b_lying);
+        let scalar_smem = 0.5 * (valid_a + valid_b) * element;
         (scalar_smem, transpose_int_ops, hook_ops, hook_convs)
     } else {
         (0.0, 0.0, 0.0, 0.0)

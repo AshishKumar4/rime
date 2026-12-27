@@ -1851,6 +1851,55 @@ mod tests {
         let tb_plan = assert_all_plan_and_compile("tgmm_prologue_b", &tbg, &["rime.row_norm_fwd", "rime.grouped_tgmm"]);
         assert!(tb_plan.replacements[1].attrs.iter().any(|(k, _)| k == "prologue_b"));
 
+        // Dense forward + weight-gradient `rime.grouped_tgmm` training fan-out (`[512, 1024] ->
+        // [512, 1536]`, matching `test_ranged_streams.py` `[weights]`): both `rime.gemm` and
+        // `rime.grouped_tgmm` absorb `x * rsqrt(msq) * scale` so `row_norm_fwd` splits cleanly.
+        let mut wg = Graph::default();
+        let (_, wx) = wg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+        let (_, wsc) = wg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [1024])]);
+        let (_, ww) = wg.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1536])]);
+        let (_, wdy) = wg.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1536])]);
+        let (_, woffs) = wg.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::S32, [2])]);
+        let (_, wnorm) = wg.push_node(
+            Op::Composite {
+                name: "rime.row_norm_fwd".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                    ("after_cast".into(), AttrVal::Bool(true)),
+                    ("eps".into(), AttrVal::F64(1e-6)),
+                ],
+            },
+            vec![wx[0], wsc[0]],
+            vec![Shape::new(FusionDtype::Bf16, [512, 1024]), Shape::new(FusionDtype::F32, [512])],
+        );
+        let (_, wfwd) = wg.push_node(
+            Op::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))],
+            },
+            vec![wnorm[0], ww[0]],
+            vec![Shape::new(FusionDtype::Bf16, [512, 1536])],
+        );
+        let (_, wtgmm) = wg.push_node(
+            Op::Composite {
+                name: "rime.grouped_tgmm".into(),
+                version: 1,
+                attrs: vec![("output_dtype".into(), AttrVal::Str("f32".into()))],
+            },
+            vec![wnorm[0], wdy[0], woffs[0]],
+            vec![Shape::new(FusionDtype::F32, [1, 1024, 1536])],
+        );
+        wg.outputs = vec![wfwd[0], wtgmm[0], wnorm[1]];
+        let w_plan = assert_all_plan_and_compile(
+            "weights_gemm_tgmm",
+            &wg,
+            &["rime.row_norm_fwd", "rime.gemm", "rime.grouped_tgmm"],
+        );
+        assert_eq!(w_plan.replacements.len(), 3);
+        assert!(w_plan.replacements[2].attrs.iter().any(|(k, _)| k == "prologue_a"));
+
         // TGMM prologue planning & pricing check: threading `hooks.reads()` disables TMA on both
         // operands for single and split-pair sums, and quotes strictly higher latency as tile
         // replay grows; deterministic split pinning applies equally to bare and fused plans.
