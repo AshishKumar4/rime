@@ -793,6 +793,7 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
   ((req.kind = .DecodeSplitKv ∨ req.kind = .DecodeDirect) → p.uses_tensor_core = true →
     DecodeForwardOk p req facts) ∧
   (req.kind = .PrefillForward →
+    p.uses_tensor_core = true ∧
     req.page_size.val = 0 ∧
     req.batch.val * req.num_q_heads.val ≤ 65535 ∧ req.num_q_heads.val * valueParts false req.value_dim.val ≤ 65535 ∧
     req.seq_q.val ≤ 2147483647 ∧
@@ -807,6 +808,7 @@ def AttentionPlanOk (p : codegen.attention.plan.AttentionLaunchPlan)
       prefillTmemNeed (walksOneTile false req.mask p.block_q.val p.block_kv.val) (prefillPCols req.dtype p.block_kv.val)
         p.block_q.val p.block_kv.val (valuePart false p.value_dim.val) p.stages.val ≤ p.tmem_columns.val)) ∧
   (req.kind = .PrefillBackward →
+    p.uses_tensor_core = (!deltaOfOutput true req.makes || req.accurate) ∧
     req.page_size.val = 0 ∧
     (makesGradients req.makes = false → mmaElemBits req.dtype ≠ 8) ∧
     (if deltaOfOutput true req.makes || backwardWalksKeys true req.makes then req.batch.val * req.num_q_heads.val ≤ 65535 ∧ req.seq_q.val ≤ 2147483647
@@ -5187,25 +5189,22 @@ private theorem plan_attention_prefill_spec
     have hnot_ds : req.kind ≠ .DecodeSplitKv := by rcases hkind with h | h <;> simp [h]
     have hnot_dm : req.kind ≠ .DecodeMerge := by rcases hkind with h | h <;> simp [h]
     have hnot_dd : req.kind ≠ .DecodeDirect := by rcases hkind with h | h <;> simp [h]
-    have hmk : ∀ (st bq bkv : U32) (res : codegen.attention.plan.PrefillResources),
+    have hmk : ∀ (st bq bkv : U32) (res : codegen.attention.plan.PrefillResources)
+        (swizzle : codegen.ir.SwizzleMode) (uses_tc : Bool),
         1 ≤ st.val → (deltaOfOutput is_bwd req.makes = true → st.val = 1) →
+        uses_tc = (!deltaOfOutput is_bwd req.makes || req.accurate) →
         PrefillCandOk facts is_bwd req.dtype req.mask req.keeps_probabilities req.staged_key_bytes.val req.values_in_key req.makes req.split_grads req.accurate bq bkv req.head_dim req.value_dim st res →
-        (do
-          let swizzle ← codegen.gemm.plan.derive_gemm_swizzle facts.family req.dtype req.head_dim
-          ok (core.result.Result.Ok (E := codegen.attention.plan.AttentionPlanError)
-            ({ family := facts.family, block_q := bq, block_kv := bkv,
-               head_dim := req.head_dim, value_dim := req.value_dim,
-               gqa_ratio := gqa, gqa_packed_q := false, gqa_group_tile := 1#u32,
-               uses_tensor_core := true, stages := st,
-               cluster_ctas := 1#u32, uses_cta_group_2 := false,
-               threads_per_block := res.threads_per_block, smem_bytes := res.smem_bytes,
-               tmem_columns := res.tmem_columns, kv_splits := 1#u32, page_size := 0#u32,
-               swizzle } : codegen.attention.plan.AttentionLaunchPlan))) ⦃ r =>
-          match r with | .Err _ => True | .Ok p => AttentionPlanOk p req facts ⦄ := by
-      intro st bq bkv res hst1 hst_one hcand
-      apply WP.spec_bind (derive_gemm_swizzle_spec facts.family req.dtype req.head_dim)
-      intro swizzle _
-      simp only [WP.spec_ok, AttentionPlanOk]
+        AttentionPlanOk
+          ({ family := facts.family, block_q := bq, block_kv := bkv,
+             head_dim := req.head_dim, value_dim := req.value_dim,
+             gqa_ratio := gqa, gqa_packed_q := false, gqa_group_tile := 1#u32,
+             uses_tensor_core := uses_tc, stages := st,
+             cluster_ctas := 1#u32, uses_cta_group_2 := false,
+             threads_per_block := res.threads_per_block, smem_bytes := res.smem_bytes,
+             tmem_columns := res.tmem_columns, kv_splits := 1#u32, page_size := 0#u32,
+             swizzle } : codegen.attention.plan.AttentionLaunchPlan) req facts := by
+      intro st bq bkv res swizzle uses_tc hst1 hst_one hutc hcand
+      unfold AttentionPlanOk
       obtain ⟨htiles, hsm_min, hsm_max, htp128, htp256, htp_hw, htm_hw, htm512, htm_bw⟩ := hcand
       have hbq_pos : bq.val > 0 := by
         cases hfam_c : facts.family with
@@ -5214,7 +5213,7 @@ private theorem plan_attention_prefill_spec
         | AmpereAdaMmaSync | HopperWgmmaTma | BlackwellConsumerMmaTma =>
           have hq := (htiles.2.2.2.2.2.2.2.2.2.2 (by rw [hfam_c]; intro h; cases h)).1; omega
       have hbkv_pos : bkv.val > 0 := by have := htiles.1; omega
-      refine ⟨trivial, trivial, trivial, hhd_pos, hvd_pos, hbq_pos, hbkv_pos,
+      refine ⟨rfl, rfl, rfl, hhd_pos, hvd_pos, hbq_pos, hbkv_pos,
         hq_lo, hq_hi, hgqa_eq, hgqa_ge1, hgqa_mod, by scalar_tac, hst1, htp128, htp256, htp_hw,
         hsm_max, htm_hw, htm512, by scalar_tac, by scalar_tac, fun h => False.elim (h.elim hnot_ds hnot_dm),
         fun hp => by omega, hpdl_ok,
@@ -5226,8 +5225,9 @@ private theorem plan_attention_prefill_spec
           | false => rfl
           | true => have := hisbwd_iff.mp h; rw [hpf] at this; cases this
         obtain ⟨hg1, hgp, hg2⟩ := hgf (by simp [walksKeys, hf])
-        rw [hf] at htiles hsm_min hgp
-        refine ⟨hpg0, hg1, hgp, hg2, htiles, by simpa [deltaOfOutput, backwardWalksKeys] using hsm_min, fun hbw => ?_⟩
+        rw [hf] at htiles hsm_min hgp hutc
+        refine ⟨by simpa [deltaOfOutput] using hutc, hpg0, hg1, hgp, hg2, htiles,
+          by simpa [deltaOfOutput, backwardWalksKeys] using hsm_min, fun hbw => ?_⟩
         obtain ⟨hc32, _, hcf⟩ := htm_bw hbw
         exact ⟨hc32 (Or.inl (by simp [deltaOfOutput, hf])), by simpa [hf] using hcf hf⟩
       · have ht : is_bwd = true := hisbwd_iff.mpr hpb
@@ -5247,8 +5247,8 @@ private theorem plan_attention_prefill_spec
             obtain ⟨hq1, _, hq3⟩ := hgf (by simp [walksKeys, ht, hd, hwk])
             exact ⟨hq1, hq3⟩
         rw [ht, prefillLocalDv_bwd] at hsm_min
-        rw [ht] at htiles hst_one
-        refine ⟨hpg0, fun hq => hdt ht hq, hgrid, hst_one, htiles, by simpa using hsm_min, fun hbw => ?_⟩
+        rw [ht] at htiles hst_one hutc
+        refine ⟨hutc, hpg0, fun hq => hdt ht hq, hgrid, hst_one, htiles, by simpa using hsm_min, fun hbw => ?_⟩
         obtain ⟨hc32, hcb, _⟩ := htm_bw hbw
         exact ⟨by simpa [ht] using hc32, by simpa [ht] using hcb ht⟩
     step as ⟨r1, hr1⟩
@@ -5257,7 +5257,14 @@ private theorem plan_attention_prefill_spec
     | Ok t =>
       obtain ⟨st, bq, bkv, res⟩ := t
       simp only [attn_try_branch_ok, bind_ok]
-      exact hmk st bq bkv res hr1.1 hr1.2.1 hr1.2.2
+      apply WP.spec_bind (derive_gemm_swizzle_spec facts.family req.dtype req.head_dim)
+      intro swizzle _
+      step as ⟨b_delta, hb_delta⟩
+      cases b_delta
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+        exact hmk st bq bkv res swizzle true hr1.1 hr1.2.1 (by simp [← hb_delta]) hr1.2.2
+      · simp only [↓reduceIte, WP.spec_ok]
+        exact hmk st bq bkv res swizzle req.accurate hr1.1 hr1.2.1 (by simp [← hb_delta]) hr1.2.2
 
 /-- The step of a tile's columns of a head (`checked_tile_cols`): the products' `K`, 32 of an 8-bit type and 16 of any
 other. -/

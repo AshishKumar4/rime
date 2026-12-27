@@ -50,6 +50,9 @@ pub struct Kernel {
     pub turns: f64,
     /// Results that it adds into, each with the operand that holds what it adds to.
     pub updates: Vec<(usize, usize)>,
+    /// Aliased inputs that provide storage without contributing data.
+    /// A partial row store still needs this alias in the launch ABI.
+    pub(crate) fill_inputs: Vec<usize>,
 }
 
 /// A kernel's code as a device loads it: the PTX of one entry, which the driver compiles for the device it finds, and the
@@ -194,20 +197,20 @@ struct Wanted {
 /// floats of 16 or 32 bits; matrices of more than one row and column, as a product of a matrix and a vector reads
 /// each element once, and is as fast as it is read, folded in loops.
 pub(crate) fn on_tensor_cores(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> bool {
-    let operands = a.element == b.element
-        && match a.element {
-            Element::Bf16 | Element::F16 => true,
-            Element::F32 => dot.tf32,
-            _ => false,
-        };
     let (rows, columns) = dot.free(a.dims.len(), b.dims.len());
     let size = |shape: &Shape, dims: &[usize]| -> u64 { dims.iter().map(|dim| shape.dims[*dim]).product() };
     let matrices = matrix_product(size(a, &rows), size(b, &columns));
-    let types = operands && matches!(to.element, Element::Bf16 | Element::F16 | Element::F32);
-    types && matrices && [a, b].iter().all(|shape| shape.count() > 0)
+    tensor_arithmetic(dot, [a.element, b.element, to.element])
+        && matrices && [a, b].iter().all(|shape| shape.count() > 0)
 }
 
-fn matrix_product(rows: u64, columns: u64) -> bool {
+pub(crate) fn tensor_arithmetic(dot: &Dot, [a, b, to]: [Element; 3]) -> bool {
+    a == b && (matches!(a, Element::Bf16 | Element::F16) || a == Element::F32 && dot.tf32)
+        && matches!(dot.accumulator, None | Some(Element::F32))
+        && matches!(to, Element::Bf16 | Element::F16 | Element::F32)
+}
+
+pub(crate) fn matrix_product(rows: u64, columns: u64) -> bool {
     rows > 1 && columns > 1
 }
 
@@ -240,6 +243,15 @@ fn matrices(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> Option<([Shape; 3], 
     };
     let second = matrix(b.element, if columns_first { [n, k] } else { [k, n] });
     Some(([matrix(a.element, [m, k]), second, matrix(to.element, [m, n])], columns_first))
+}
+
+/// A contraction whose layer can be read directly from an input bank.
+pub(crate) fn product(op: &Op) -> bool {
+    match op {
+        Op::Dot(_) | Op::Grouped(_) => true,
+        Op::Composite(c) => is_stage4_gemm_composite(&c.name) || is_stage4_gemm_ext_composite(&c.name),
+        _ => false,
+    }
 }
 
 /// The composite that `node` is, or that computes the same.
@@ -371,7 +383,8 @@ impl Kernel {
             Plain::Phases(phases) => phases.phases.iter().map(Loops::turns).sum(),
             Plain::Sort(_) => 0.0,
         };
-        Ok(Self { name: name.into(), launches: vec![code.try_into()?], scratch: Vec::new(), products: 0.0, turns, updates })
+        let fill_inputs = fill_inputs(plain, &updates);
+        Ok(Self { name: name.into(), launches: vec![code.try_into()?], scratch: Vec::new(), products: 0.0, turns, updates, fill_inputs })
     }
 
     /// The kernel for `node` on `target`, where Rime has one, as `kernels` found it for the same request before; one that
@@ -438,8 +451,39 @@ impl Kernel {
             .map_err(|why| Error::internal(format!("{name}: {why}")))?;
         let scratch = compiled.response.scratch_buffers.iter().map(|buffer| buffer.size_bytes).collect();
         let launches = compiled.emitted.into_iter().map(Launch::try_from).collect::<Result<_, _>>()?;
-        Ok(Found::Kernel(Arc::new(Self { name, launches, scratch, products, turns, updates })))
+        Ok(Found::Kernel(Arc::new(Self { name, launches, scratch, products, turns, updates, fill_inputs: Vec::new() })))
     }
+}
+
+/// A write-only destination is neither loaded nor used by a combining
+/// store. For a fused sequence, follow the destination through successive
+/// phases sharing its storage.
+fn fill_inputs(plain: &Plain, updates: &[(usize, usize)]) -> Vec<usize> {
+    if updates.is_empty() { return Vec::new(); }
+    let loads = |loops: &Loops, index| loops.parts.iter().flat_map(|p| &p.nodes)
+        .any(|node| matches!(node, rime_xla::loops::Node::Load { input, .. } if *input == index));
+    let combines = |loops: &Loops, index| loops.parts.iter().flat_map(|p| &p.stores)
+        .any(|store| store.output == index && store.by.is_some());
+    let slots = match plain {
+        Plain::Phases(phases) => phases.slots(),
+        _ => Vec::new(),
+    };
+    updates.iter().filter_map(|&(out, input)| {
+        let read = match plain {
+            Plain::Loops(loops) => loads(loops, input) || combines(loops, out),
+            Plain::Phases(phases) => {
+                let (start, index) = phases.given(input)?;
+                loads(&phases.phases[start], index) || phases.phases.iter().enumerate().skip(start).any(|(i, loops)| {
+                    let read = phases.bound[i].iter().enumerate().any(|(j, from)| {
+                        from.is_some_and(|(p, r)| slots[p][r] == out && loads(loops, j))
+                    });
+                    read || slots[i].iter().enumerate().any(|(j, &id)| id == out && combines(loops, j))
+                })
+            }
+            Plain::Sort(_) => return None,
+        };
+        (!read).then_some(input)
+    }).collect()
 }
 
 /// Logical multiply-adds on tensor cores and on CUDA cores. These are for

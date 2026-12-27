@@ -119,14 +119,8 @@ pub struct RoleSpec {
     pub reg_target: Option<u32>,
 }
 
-/// Swizzle / tiling mode on a staged tensor view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SwizzleMode {
-    None,
-    Bytes32,
-    Bytes64,
-    Bytes128,
-}
+/// Swizzle / tiling mode on a staged tensor view (owned once by `rime-cute`).
+pub use rime_cute::SwizzleMode;
 
 /// Typed tensor view owning shape, named dimensions, canonical major-to-minor axis order,
 /// memory space, and swizzle mode.

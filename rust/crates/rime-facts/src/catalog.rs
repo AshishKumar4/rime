@@ -940,8 +940,7 @@ impl TargetSpec {
     /// The bytes a second that each way of the link between two devices of its kind carries, as [`PEER_LINKS`] has
     /// the longest beginning of its name.
     pub fn peer_link_rate(&self) -> Option<f64> {
-        let known = PEER_LINKS.iter().filter(|(prefix, ..)| self.device_kind.starts_with(prefix));
-        known.max_by_key(|(prefix, ..)| prefix.len()).map(|(_, rate, _)| *rate)
+        peer_link_rate(&self.device_kind)
     }
 
     pub fn part(&self) -> Option<Measured> {
@@ -1404,6 +1403,13 @@ pub const PEER_LINKS: &[(&str, f64, &str)] = &[
     ("NVIDIA B300", 900e9, "NVIDIA B300 datasheet: NVLink 5, 1.8 TB/s"),
     ("NVIDIA RTX PRO 6000", 64e9, "NVIDIA RTX PRO 6000 Blackwell datasheet: PCI Express 5.0 x16"),
 ];
+
+/// Link rate of the most specific device name prefix, including form
+/// factors that share a compute SKU but use different interconnects.
+pub fn peer_link_rate(device_kind: &str) -> Option<f64> {
+    let known = PEER_LINKS.iter().filter(|(prefix, ..)| device_kind.starts_with(prefix));
+    known.max_by_key(|(prefix, ..)| prefix.len()).map(|(_, rate, _)| *rate)
+}
 
 /// Strict architecture lookup by generation name.
 ///

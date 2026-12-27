@@ -1,0 +1,12 @@
+[package]
+name = "rime-cute"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Formally verifiable CuTe-inspired Layout Algebra, Swizzle, Sub-byte/Block-scale, CopyAtom/TiledCopy, and MmaAtom/TiledMMA crate for Rime"
+
+[lints]
+workspace = true
+
+[dependencies]

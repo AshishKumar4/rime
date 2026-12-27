@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
@@ -147,6 +148,13 @@ impl Drop for Destroying {
 }
 
 impl Communicator {
+    /// One handle per independent failure state, in first use order.
+    /// Equal rank sets can join more than once.
+    pub(crate) fn distinct<'a>(all: impl Iterator<Item = &'a Self>) -> Vec<Self> {
+        let mut seen = HashSet::new();
+        all.filter(|comm| seen.insert(Arc::as_ptr(&comm.0))).cloned().collect()
+    }
+
     /// A group for direct device writes only. Ordered ranks identify it
     /// consistently across participants without joining a transport.
     pub fn direct(gpu: &crate::Gpu, ranks: &[usize], rank: usize) -> Result<Self, RuntimeError> {

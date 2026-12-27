@@ -289,6 +289,7 @@ impl<'a> Reader<'a> {
             }
             ("vhlo", 23) | ("builtin", 15) => Type::Tuple(ids(&mut data)?),
             ("vhlo", 22) => Type::Other("token".into()),
+            ("vhlo", 33) => Type::Other("none".into()),
             ("vhlo", code) => match vhlo::element(code) {
                 Some(name) => Type::Element(name.into()),
                 None => return Ok((Type::Other(format!("VHLO type {code}")), None)),

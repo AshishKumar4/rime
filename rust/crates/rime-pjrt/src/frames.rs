@@ -142,6 +142,7 @@ pub(crate) fn frames(
     let (device, kernels) = (target.device.as_ref(), &target.kernels);
     let mut writer = Writer {
         program: &mut *program,
+        sent_at_start: local.speeds.sent_at_start(),
         device,
         kernels,
         deterministic,
@@ -206,6 +207,7 @@ fn unknown_in_node(program: &Program, node: &Node, found: &mut BTreeSet<String>)
 
 struct Writer<'p> {
     program: &'p mut Program,
+    sent_at_start: u64,
     device: Option<&'p rime_xla::wire::DeviceTarget>,
     kernels: &'p Kernels,
     /// Whether runs are to agree to the bit: each kernel sums in one order.
@@ -359,7 +361,7 @@ impl Writer<'_> {
         let results = self.named(&results);
         let mut frame = Frame { args, work, results };
         frame.drop_unused(self.program);
-        frame.join(self.program, crate::partition::sent_at_start(self.device, &self.program.links));
+        frame.join(self.program, self.sent_at_start);
         Ok(frame)
     }
 
