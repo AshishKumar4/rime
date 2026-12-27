@@ -3158,7 +3158,7 @@ pub fn derive_gemm_plan_for_b(
 pub(crate) const fn raw_is_elements(raw: Option<RawOperand>) -> bool {
     match raw {
         None | Some(RawOperand::Elements(_)) => true,
-        Some(RawOperand::Packed(_)) => false,
+        Some(RawOperand::Packed { .. }) => false,
     }
 }
 
