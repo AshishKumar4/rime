@@ -1433,7 +1433,12 @@ def ChunkedSmemLayoutOk (l : codegen.recurrence.plan.ChunkedSmemLayout)
     cfg.key_dim.val cfg.value_block.val ∧
   l.stage_stride.val = alignUp1024 l.stage_bytes.val ∧
   l.ring_off.val = alignUp1024 (l.tmem_slot_off.val + 4) ∧
-  l.tri_off.val = l.ring_off.val + cfg.stages.val * l.stage_stride.val
+  l.tri_off.val = l.ring_off.val + cfg.stages.val * l.stage_stride.val ∧
+  l.g_off.val = l.tri_off.val + alignUp1024 (chunkedGram cfg.stage cfg.chunk_size.val *
+    chunkedGram cfg.stage cfg.chunk_size.val * 4) ∧
+  l.keys_bytes.val = tileBytesNat cfg.dtype (cfg.chunk_size.val * cfg.key_dim.val) ∧
+  l.values_bytes.val = chunkedValueBytes cfg.stage cfg.dtype cfg.chunk_size.val cfg.key_dim.val
+    cfg.value_block.val
 
 set_option maxHeartbeats 1000000 in
 /-- `derive_chunked_smem_layout` never panics and reserves exactly `chunkedSmemBytesMin`'s bytes. -/
@@ -1498,7 +1503,7 @@ theorem derive_chunked_smem_layout_spec (cfg : codegen.recurrence.plan.ChunkedRe
   apply WP.spec_bind (rec_gate_rows cfg.decay gram)
   intro gate hgate
   place_tile (rec_chunk_tile fT 1#u32 gate 4#u32 aT)
-  rintro go fG ⟨_, _, hG⟩
+  rintro go fG ⟨ogo, _, hG⟩
   simp only [WP.spec_ok, ChunkedSmemLayoutOk]
   simp only [show (1#u32 : U32).val = 1 from rfl, show (4#u32 : U32).val = 4 from rfl,
     show (8#u32 : U32).val = 8 from rfl, one_mul, mul_one] at hK hV hB hR hS hH hstride hRing hT hG
@@ -1515,7 +1520,8 @@ theorem derive_chunked_smem_layout_spec (cfg : codegen.recurrence.plan.ChunkedRe
   have hring_pad : alignUp1024 (cfg.stages.val * stride.val) = cfg.stages.val * stride.val :=
     rec_unpadded _ (by rw [Nat.mul_mod, hstride.2, mul_zero, Nat.zero_mod])
   refine ⟨?_, by rw [oro, hfB], hslot, by rw [ovo, hfK, hkeys], by rw [hV, ovo, hvalues], hstride.1,
-    by rw [oring, hfH, hS, ← oto], by rw [otri, hRing, hring_pad, oring]⟩
+    by rw [oring, hfH, hS, ← oto], by rw [otri, hRing, hring_pad, oring], by rw [ogo, hT, otri, hgram], hkeys,
+    hvalues⟩
   rw [hG, hT, hRing, hring_pad, hheader, hstage, hgate, hgram]
   unfold chunkedSmemBytesMin
   rfl
