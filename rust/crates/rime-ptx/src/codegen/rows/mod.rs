@@ -5405,6 +5405,116 @@ mod tests {
                         }
                     }
                 }
+                // Bit-exact accurate NVFP4 (`bits.nvfp4_blocks` + Dekker `bits.nvfp4_slices`):
+                // exercises least-E4M3 ceiling on `nextafter(6 * e4m3, inf)`, subnormal words 1..4,
+                // signed zeros, and multi-term residual `[0, 1, 0]` with `accurate = true`.
+                let k_sl_acc = emit_block_quantize_ptx_with_options(
+                    BlockQuantizeSpec {
+                        format: BlockQuantFormat::NvFp4,
+                        io_dtype: ReductionIoDType::F32,
+                        accurate: true,
+                        dynamic_tensor_scale: true,
+                        ..base_bq
+                    },
+                    BlockQuantizeOptions { slices: &[0, 1, 0], ..Default::default() },
+                    f,
+                )
+                .unwrap();
+                assert!(k_sl_acc.module.kernels[0].name.contains("_acc"));
+                assert_ne!(k_sl_acc.module.kernels[0].name, k_sl.module.kernels[0].name);
+                audit_kernel_ir(&k_sl_acc.module.kernels[0]).unwrap();
+                let acc_tscale = 3.0f32;
+                let mut acc_x = vec![0.0f32; 64]; // 4 blocks of 16
+                // Block 0: ceiling trigger just above `6 * e4m3(0x38 = 1.0) = 6.0` scaled by `acc_tscale`
+                acc_x[0] = f32::from_bits((6.0f32 * acc_tscale).to_bits() + 4);
+                acc_x[1] = -0.0f32;
+                for j in 2..16 {
+                    acc_x[j] = ((j as f32) - 7.5) * 1.13;
+                }
+                // Block 1: subnormal words 1..=3 under tscale=1.0 stay zero; here quotient is tiny.
+                acc_x[16] = f32::from_bits(3) * acc_tscale;
+                acc_x[17] = -0.0f32;
+                // Block 2: subnormal word 4 bumps scale to 1.
+                acc_x[32] = f32::from_bits(4) * acc_tscale;
+                // Block 3: all-zero with negative zero.
+                acc_x[48] = -0.0f32;
+                let res_acc = run_ptx_grid(
+                    &k_sl_acc.ptx_text,
+                    [1, 1],
+                    k_sl_acc.threads_per_block,
+                    k_sl_acc.smem_bytes,
+                    &[
+                        ("p_x", ParamVal::Buf(0)),
+                        ("p_tscale_buf", ParamVal::Buf(1)),
+                        ("p_codes", ParamVal::Buf(2)),
+                        ("p_scales", ParamVal::Buf(3)),
+                        ("p_rows", ParamVal::U32(1)),
+                        ("p_cols", ParamVal::U32(64)),
+                    ],
+                    vec![
+                        acc_x.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                        acc_tscale.to_le_bytes().to_vec(),
+                        vec![0u8; 32 * 3],
+                        vec![0u8; 4 * 3],
+                    ],
+                );
+                let acc_ts_hi = f32::from_bits(acc_tscale.to_bits() & 0xffff_f000);
+                let acc_ts_lo = acc_tscale - acc_ts_hi;
+                for b in 0..4usize {
+                    let mut cur = [0.0f32; 16];
+                    cur.copy_from_slice(&acc_x[b * 16..(b + 1) * 16]);
+                    let mut term_codes = [[0u8; 8]; 2];
+                    let mut term_scales = [0u8; 2];
+                    for term in 0..2 {
+                        let quots: [f32; 16] = std::array::from_fn(|i| cur[i] / acc_tscale);
+                        let peak_bits = (0..16).fold(0u32, |m, i| {
+                            let mag = quots[i].to_bits() & 0x7fff_ffff;
+                            let entry = if mag > 0x7f80_0000 && cur[i].is_finite() { 0 } else { mag };
+                            m.max(entry)
+                        });
+                        let ts_bits = acc_tscale.to_bits();
+                        let invalid = ts_bits > 0x7f80_0000 || (peak_bits == 0 && ts_bits == 0);
+                        let ratio = f32::from_bits(peak_bits) * f32::from_bits(0x3e2aaaab);
+                        let nearest = f32_to_e4m3fn_satfinite(ratio);
+                        let limit = (e4m3fn_to_f32(nearest) * 6.0f32).to_bits().max(3);
+                        let mut rounded = if limit < peak_bits { nearest.saturating_add(1).min(126) } else { nearest };
+                        if peak_bits > 0x7f80_0000 || invalid {
+                            rounded = 127;
+                        }
+                        let sdec = e4m3fn_to_f32(rounded);
+                        term_scales[term] = rounded;
+                        for p in 0..8 {
+                            let mut lane_q = [0.0f32; 2];
+                            let mut lane_c = [0u8; 2];
+                            for k in 0..2 {
+                                let idx = 2 * p + k;
+                                let mag = quots[idx].to_bits() & 0x7fff_ffff;
+                                let v = if sdec > 0.0 {
+                                    if mag > 0x7f80_0000 { f32::INFINITY } else { quots[idx] }
+                                } else {
+                                    0.0f32
+                                };
+                                let sc = v / if sdec > 0.0 { sdec } else { 1.0f32 };
+                                let (c, q) = quant_e2m1(sc);
+                                lane_c[k] = c;
+                                lane_q[k] = q;
+                            }
+                            term_codes[term][p] = lane_c[0] | (lane_c[1] << 4);
+                            if term == 0 {
+                                for k in 0..2 {
+                                    let idx = 2 * p + k;
+                                    let ev = lane_q[k] * sdec;
+                                    cur[idx] = (cur[idx] - ev * acc_ts_hi) - ev * acc_ts_lo;
+                                }
+                            }
+                        }
+                    }
+                    for (copy, &t_idx) in [0usize, 1, 0].iter().enumerate() {
+                        let blk_out = b * 3 + copy;
+                        assert_eq!(res_acc.buffers[3][blk_out], term_scales[t_idx], "acc scale b={b} copy={copy}");
+                        assert_eq!(&res_acc.buffers[2][blk_out * 8..blk_out * 8 + 8], &term_codes[t_idx], "acc codes b={b} copy={copy}");
+                    }
+                }
             }
         }
 

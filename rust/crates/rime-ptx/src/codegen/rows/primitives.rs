@@ -778,6 +778,74 @@ pub fn emit_nvfp4_scale_from_peak(
     body.push(format!("div.rn.f32 {inv_f32}, {f_held}, {f_den};"));
 }
 
+/// Emits accurate NVFP4 block scale (`stored_u32`, `dec_f32`) and scaled value (`sc_f32`) for a
+/// 16-lane subwarp matching `bits.nvfp4_blocks` bit-for-bit: exact `div.rn.f32(val, tscale)`
+/// quotients, least E4M3FN scale `>= max(|quotient|) / 6` via `_scale_ceiling` (preserving the
+/// 3-subnormal-word zero floor and `0/0` NaN handling), and exact `div.rn.f32(quotient, scale)`.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_nvfp4_accurate_block(
+    body: &mut Vec<String>,
+    val_f32: &str,
+    tscale_f32: &str,
+    stored_u32: &str,
+    dec_f32: &str,
+    sc_f32: &str,
+    f_quot: &str,
+    f_tmp: &str,
+    f_held6: &str,
+    f_den: &str,
+    r_abs: &str,
+    r_peak_in: &str,
+    peak_u32: &str,
+    r_st_bits: &str,
+    r_tmp: &str,
+    b_f16x2: &str,
+    p_fin: &str,
+    p_nan_q: &str,
+    p_i0: &str,
+    p_i1: &str,
+    p_inv: &str,
+    p_pos: &str,
+) {
+    body.push(format!("div.rn.f32 {f_quot}, {val_f32}, {tscale_f32};"));
+    body.push(format!("mov.b32 {r_abs}, {f_quot}; and.b32 {r_abs}, {r_abs}, 0x7fffffff;"));
+    body.push(format!("mov.b32 {r_tmp}, {val_f32}; and.b32 {r_tmp}, {r_tmp}, 0x7fffffff;"));
+    body.push(format!("setp.lt.u32 {p_fin}, {r_tmp}, 0x7f800000;"));
+    body.push(format!("setp.gt.u32 {p_nan_q}, {r_abs}, 0x7f800000;"));
+    body.push(format!("and.pred {p_i1}, {p_nan_q}, {p_fin};"));
+    body.push(format!("selp.u32 {r_peak_in}, 0, {r_abs}, {p_i1};"));
+    emit_subwarp_max_u32(body, r_peak_in, peak_u32, true);
+    body.push(format!("mov.b32 {r_tmp}, {tscale_f32};"));
+    body.push(format!("setp.gt.u32 {p_inv}, {r_tmp}, 0x7f800000;"));
+    body.push(format!("setp.eq.u32 {p_i0}, {peak_u32}, 0;"));
+    body.push(format!("setp.eq.u32 {p_i1}, {r_tmp}, 0;"));
+    body.push(format!("and.pred {p_i0}, {p_i0}, {p_i1};"));
+    body.push(format!("or.pred {p_inv}, {p_inv}, {p_i0};"));
+    body.push(format!("mov.b32 {f_tmp}, {peak_u32};"));
+    body.push(format!("mul.rn.f32 {f_tmp}, {f_tmp}, 0f3e2aaaab;"));
+    body.push(format!("cvt.rn.satfinite.e4m3x2.f32 %h0, {f_tmp}, {f_tmp};"));
+    body.push("mov.b16 %uh0, %h0;".into());
+    body.push(format!("cvt.u32.u16 {stored_u32}, %uh0; and.b32 {stored_u32}, {stored_u32}, 255;"));
+    body.push(format!("cvt.rn.f16x2.e4m3x2 {b_f16x2}, %h0;"));
+    body.push(format!("mov.b32 {{%h0, %h1}}, {b_f16x2}; cvt.f32.f16 {dec_f32}, %h0;"));
+    body.push(format!("mul.rn.f32 {f_held6}, {dec_f32}, 0f40c00000;"));
+    body.push(format!("mov.b32 {r_st_bits}, {f_held6}; max.u32 {r_st_bits}, {r_st_bits}, 3;"));
+    body.push(format!("setp.lt.u32 {p_i0}, {r_st_bits}, {peak_u32};"));
+    body.push(format!("add.u32 {r_tmp}, {stored_u32}, 1; min.u32 {r_tmp}, {r_tmp}, 126;"));
+    body.push(format!("selp.u32 {stored_u32}, {r_tmp}, {stored_u32}, {p_i0};"));
+    body.push(format!("setp.gt.u32 {p_i1}, {peak_u32}, 0x7f800000;"));
+    body.push(format!("selp.u32 {stored_u32}, 127, {stored_u32}, {p_i1};"));
+    body.push(format!("selp.u32 {stored_u32}, 127, {stored_u32}, {p_inv};"));
+    body.push(format!("cvt.u16.u32 %uh0, {stored_u32}; mov.b16 %h0, %uh0;"));
+    body.push(format!("cvt.rn.f16x2.e4m3x2 {b_f16x2}, %h0;"));
+    body.push(format!("mov.b32 {{%h0, %h1}}, {b_f16x2}; cvt.f32.f16 {dec_f32}, %h0;"));
+    body.push(format!("setp.gt.f32 {p_pos}, {dec_f32}, 0f00000000;"));
+    body.push(format!("selp.f32 {f_den}, {dec_f32}, 0f3f800000, {p_pos};"));
+    body.push(format!("selp.f32 {sc_f32}, 0f7f800000, {f_quot}, {p_nan_q};"));
+    body.push(format!("selp.f32 {sc_f32}, {sc_f32}, 0f00000000, {p_pos};"));
+    body.push(format!("div.rn.f32 {sc_f32}, {sc_f32}, {f_den};"));
+}
+
 /// Maps any IEEE-754 FP32 value `src_f32` to a strictly order-preserving `u32` rank key in
 /// `dst_u32` matching `lax.top_k` total order:
 /// - empty sentinel: `0x00000000` (strictly below every valid float!)
