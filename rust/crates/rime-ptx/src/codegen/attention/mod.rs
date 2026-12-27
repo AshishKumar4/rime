@@ -7805,30 +7805,55 @@ mod tests {
             ..AttentionSurface::default()
         };
 
+        let make_spec = |symbol: String,
+                         target_sm: TargetSm,
+                         direction: AttentionDirection,
+                         block_q: u32,
+                         gqa_ratio: u32,
+                         surface: AttentionSurface| AttentionCodegenSpec {
+            symbol,
+            target_sm,
+            direction,
+            dtype: MmaDType::Bf16,
+            block_q,
+            block_kv: 64,
+            head_dim: d as u32,
+            value_dim: d as u32,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio,
+            swizzle: SwizzleMode::B128,
+            surface,
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let tmap_dq = |batches: usize, rows: usize| {
+            ParamVal::Writable(Box::new(ParamVal::Tma3d {
+                buf: 7,
+                batches: batches as u32,
+                rows: rows as u32,
+                cols: d as u32,
+                box_rows: 64,
+                box_cols: 32,
+                elem_bytes: 4,
+            }))
+        };
+
         for sm in [TargetSm::Sm103a, TargetSm::Sm90a] {
             let fwd_bq = if sm == TargetSm::Sm103a { 128 } else { 64 };
-            let fwd_spec = AttentionCodegenSpec {
-                symbol: format!("rime_attn_bits_skip_fwd_{sm:?}"),
-                target_sm: sm,
-                direction: AttentionDirection::Forward,
-                dtype: MmaDType::Bf16,
-                block_q: fwd_bq,
-                block_kv: 64,
-                head_dim: d as u32,
-                value_dim: d as u32,
-                stages: 2,
-                cluster_ctas: 1,
-                allow_nonportable_cluster: false,
-                uses_cta_group_2: false,
-                uses_pdl: false,
-                mask: AttentionMask::Full,
-                softcap: false,
-                gqa_ratio: gqa as u32,
-                swizzle: SwizzleMode::B128,
+            let fwd_spec = make_spec(
+                format!("rime_attn_bits_skip_fwd_{sm:?}"),
+                sm,
+                AttentionDirection::Forward,
+                fwd_bq,
+                gqa as u32,
                 surface,
-                kv_splits: 1,
-                packed_heads: 1,
-            };
+            );
             let fwd_k = emit_attention_ptx(&fwd_spec).unwrap();
             let fwd_res = run_ptx_grid_3d(
                 &fwd_k.ptx_text,
@@ -7926,28 +7951,14 @@ mod tests {
                     d_row[h * sq + qi] = if qi == 0 { sum.next_up() } else { sum };
                 }
             }
-            let bwd_spec = AttentionCodegenSpec {
-                symbol: format!("rime_attn_bits_skip_bwd_{sm:?}"),
-                target_sm: sm,
-                direction: AttentionDirection::BackwardDkvDq,
-                dtype: MmaDType::Bf16,
-                block_q: 64,
-                block_kv: 64,
-                head_dim: d as u32,
-                value_dim: d as u32,
-                stages: 2,
-                cluster_ctas: 1,
-                allow_nonportable_cluster: false,
-                uses_cta_group_2: false,
-                uses_pdl: false,
-                mask: AttentionMask::Full,
-                softcap: false,
-                gqa_ratio: gqa as u32,
-                swizzle: SwizzleMode::B128,
-                surface: AttentionSurface { output_only: true, ..surface },
-                kv_splits: 1,
-                packed_heads: 1,
-            };
+            let bwd_spec = make_spec(
+                format!("rime_attn_bits_skip_bwd_{sm:?}"),
+                sm,
+                AttentionDirection::BackwardDkvDq,
+                64,
+                gqa as u32,
+                AttentionSurface { output_only: true, ..surface },
+            );
             let bwd_k = emit_attention_ptx(&bwd_spec).unwrap();
             let bwd_res = run_ptx_grid_3d(
                 &bwd_k.ptx_text,
@@ -8008,18 +8019,7 @@ mod tests {
                     ("ptr_d_row", ParamVal::Buf(6)),
                     // Blackwell adds `dQ` through its pointer, Hopper by TMA through its map (`bwd::reduces_dq`).
                     ("ptr_dq", ParamVal::Buf(7)),
-                    (
-                        "tmap_dq",
-                        ParamVal::Writable(Box::new(ParamVal::Tma3d {
-                            buf: 7,
-                            batches: hq as u32,
-                            rows: sq as u32,
-                            cols: d as u32,
-                            box_rows: 64,
-                            box_cols: 32,
-                            elem_bytes: 4,
-                        })),
-                    ),
+                    ("tmap_dq", tmap_dq(hq, sq)),
                     ("ptr_dk", ParamVal::Buf(8)),
                     ("ptr_dv", ParamVal::Buf(9)),
                     ("ptr_span_start", ParamVal::Buf(10)),
@@ -8236,28 +8236,14 @@ mod tests {
             ..AttentionSurface::default()
         };
         for sm in [TargetSm::Sm103a, TargetSm::Sm90a] {
-            let bwd2 = AttentionCodegenSpec {
-                symbol: format!("rime_attn_bits_chunk2_bwd_{sm:?}"),
-                target_sm: sm,
-                direction: AttentionDirection::BackwardDkvDq,
-                dtype: MmaDType::Bf16,
-                block_q: 64,
-                block_kv: 64,
-                head_dim: d as u32,
-                value_dim: d as u32,
-                stages: 2,
-                cluster_ctas: 1,
-                allow_nonportable_cluster: false,
-                uses_cta_group_2: false,
-                uses_pdl: false,
-                mask: AttentionMask::Full,
-                softcap: false,
-                gqa_ratio: 1,
-                swizzle: SwizzleMode::B128,
-                surface: surface2,
-                kv_splits: 1,
-                packed_heads: 1,
-            };
+            let bwd2 = make_spec(
+                format!("rime_attn_bits_chunk2_bwd_{sm:?}"),
+                sm,
+                AttentionDirection::BackwardDkvDq,
+                64,
+                1,
+                surface2,
+            );
             let k_bwd2 = emit_attention_ptx(&bwd2).unwrap();
             let res2 = run_ptx_grid_3d(
                 &k_bwd2.ptx_text,
@@ -8317,18 +8303,7 @@ mod tests {
                     ("ptr_lse_tail", ParamVal::Buf(5)),
                     ("ptr_d_row", ParamVal::Buf(6)),
                     ("ptr_dq", ParamVal::Buf(7)),
-                    (
-                        "tmap_dq",
-                        ParamVal::Writable(Box::new(ParamVal::Tma3d {
-                            buf: 7,
-                            batches: 1,
-                            rows: sq2 as u32,
-                            cols: d as u32,
-                            box_rows: 64,
-                            box_cols: 32,
-                            elem_bytes: 4,
-                        })),
-                    ),
+                    ("tmap_dq", tmap_dq(1, sq2)),
                     ("ptr_dk", ParamVal::Buf(8)),
                     ("ptr_dv", ParamVal::Buf(9)),
                     ("ptr_span_start", ParamVal::Buf(10)),
@@ -8515,28 +8490,14 @@ mod tests {
             ..AttentionSurface::default()
         };
         for sm in [TargetSm::Sm103a, TargetSm::Sm90a] {
-            let fwd4 = AttentionCodegenSpec {
-                symbol: format!("rime_attn_key_id_heads_fwd_{sm:?}"),
-                target_sm: sm,
-                direction: AttentionDirection::Forward,
-                dtype: MmaDType::Bf16,
-                block_q: 64,
-                block_kv: 64,
-                head_dim: d as u32,
-                value_dim: d as u32,
-                stages: 2,
-                cluster_ctas: 1,
-                allow_nonportable_cluster: false,
-                uses_cta_group_2: false,
-                uses_pdl: false,
-                mask: AttentionMask::Full,
-                softcap: false,
-                gqa_ratio: hq4 as u32,
-                swizzle: SwizzleMode::B128,
-                surface: head_id_surface,
-                kv_splits: 1,
-                packed_heads: 1,
-            };
+            let fwd4 = make_spec(
+                format!("rime_attn_key_id_heads_fwd_{sm:?}"),
+                sm,
+                AttentionDirection::Forward,
+                64,
+                hq4 as u32,
+                head_id_surface,
+            );
             let k_fwd4 = emit_attention_ptx(&fwd4).unwrap();
             let tma4 = |buf: usize, batches: usize, rows: usize| ParamVal::Tma3d {
                 buf,
@@ -8621,18 +8582,7 @@ mod tests {
                     ("ptr_lse_tail", ParamVal::Buf(5)),
                     ("ptr_d_row", ParamVal::Buf(6)),
                     ("ptr_dq", ParamVal::Buf(7)),
-                    (
-                        "tmap_dq",
-                        ParamVal::Writable(Box::new(ParamVal::Tma3d {
-                            buf: 7,
-                            batches: hq4 as u32,
-                            rows: sq4 as u32,
-                            cols: d as u32,
-                            box_rows: 64,
-                            box_cols: 32,
-                            elem_bytes: 4,
-                        })),
-                    ),
+                    ("tmap_dq", tmap_dq(hq4, sq4)),
                     ("ptr_dk", ParamVal::Buf(8)),
                     ("ptr_dv", ParamVal::Buf(9)),
                     ("ptr_span_start", ParamVal::Buf(10)),
