@@ -564,12 +564,12 @@ fn publish_copies(body: &mut Vec<String>, core: bool) {
 impl Carry {
     /// In shared memory a lane moves aligned quads. In a register
     /// tile it already owns pairs in the order of the tensor product.
-    fn state(
+    pub(super) fn state(
         &self, body: &mut Vec<String>, tag: &str, access: Access,
-        visit: impl Fn(&mut Vec<String>, &[&str]),
+        visit: impl Fn(&mut Vec<String>, &[&str], bool),
     ) {
         if self.registers {
-            self.pairs(body, tag, access, |body, a, b| visit(body, &[a, b]));
+            self.fragments(body, tag, |body, a, b, first| visit(body, &[a, b], first));
             return;
         }
         emit_each_quad(body, self.padded, self.values, THREADS, tag, |body| {
@@ -577,17 +577,106 @@ impl Carry {
             if access != Access::Write {
                 body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_dha];", QUAD.join(", ")));
             }
-            visit(body, &QUAD);
+            visit(body, &QUAD, true);
             if access != Access::Read {
                 body.push(format!("st.shared.v4.f32 [%r_dha], {{{}}};", QUAD.join(", ")));
             }
         });
     }
 
+    /// Store the unscaled state (or its adjoint) and the narrow operand
+    /// that the next product reads, then scale that same fragment. A row
+    /// held in registers reads its terminal exponent just once.
+    pub(super) fn publish(&self, body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, ex2: &str) {
+        let req = spec.req;
+        let (dk, dv, dtype) = (req.key_dim, req.value_dim, req.dtype);
+        let reverse = matches!(req.kind, RecurrenceKernelKind::ChunkBwdDqDh);
+        let (target, shared) = if reverse { ("%rd_dhc_c", "%r_dh16_addr") } else { ("%rd_hc_c", "%r_h16_addr") };
+        let matrix = matches!(self.family, NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem);
+        let packed = spec.token_tape;
+        let tape_bytes = spec.tape_dtype().element_bytes();
+        let stage = req.delta_rule || reverse;
+        let pack = gram::pack_instruction(dtype);
+        let decays = req.decay != DecayKind::None;
+        let documents = documents_within(spec);
+        let padding = documents && !reverse;
+        let by_key = matches!(req.decay, DecayKind::PerKeyDim);
+        let decay_state = |body: &mut Vec<String>| {
+            if by_key {
+                body.push(format!("min.u32 %r_idx, %r_lr, {};", dk - 1));
+                emit_query_exponent(body, ChunkReadout::After, &(CHUNK - 1).to_string(),
+                                    Some(("%r_idx", dk)), &["%f_gend"], "%r_saddr");
+            } else if decays {
+                body.push(format!("ld.shared.f32 %f_gend, [%r_g_addr + {}];", (CHUNK - 1) * 4));
+            }
+            if decays {
+                body.push(format!("{ex2} %f_dg, %f_gend;"));
+            } else {
+                body.push("mov.f32 %f_dg, 0f3F800000;".into());
+            }
+            if documents {
+                emit_one_document_throughout(body, "%p_doc");
+                body.push("@!%p_doc mov.f32 %f_dg, 0f00000000;".into());
+            }
+        };
+        let scaled = decays || documents;
+        if scaled && !by_key {
+            decay_state(body);
+        }
+        let access = if scaled { Access::Update } else { Access::Read };
+        self.state(body, "STATE_TAPE", access, |body, values, first| {
+            let n = values.len();
+            // Padding publishes zero rows without replacing any live
+            // state that a caller will take as this walk's final state.
+            let tape = if padding {
+                let copy = &STAGE_F32[QUAD.len()..QUAD.len() + n];
+                for (out, value) in copy.iter().zip(values) {
+                    body.push(format!("selp.f32 {out}, 0f00000000, {value}, %p_oob;"));
+                }
+                copy
+            } else {
+                values
+            };
+            body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
+            emit_block_element(body, target, dv, tape_bytes);
+            if !packed {
+                body.push(format!("@%p_in st.global.v{n}.f32 [%rd_ptr], {{{}}};", tape.join(", ")));
+            }
+            if stage || packed {
+                // A readout-only tape and a shared operand take the
+                // same rounded pairs. The live carry stays in fp32.
+                let (ty, words) = if let &[a, b, c, d] = tape {
+                    emit_pack_quad(body, [a, b, c, d], dtype);
+                    ("v2.b32", "{%r_pk0, %r_pk1}")
+                } else {
+                    body.push(format!("{pack} %r_pk0, {}, {};", tape[1], tape[0]));
+                    ("b32", "%r_pk0")
+                };
+                if packed {
+                    body.push(format!("@%p_in st.global.{ty} [%rd_ptr], {words};"));
+                }
+                if stage {
+                    body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
+                    emit_tile_addr(body, matrix, shared, "%r_lr", "%r_lcb", self.values * 2);
+                    body.push(format!("st.shared.{ty} [%r_saddr], {words};"));
+                }
+            }
+            if scaled {
+                if by_key && first {
+                    decay_state(body);
+                }
+                let active = if padding { "@!%p_oob " } else { "" };
+                for value in values {
+                    body.push(format!("{active}mul.f32 {value}, {value}, %f_dg;"));
+                }
+            }
+        });
+    }
+
     /// Publish a held slot or the caller's final state, omitting
     /// the extra physical rows of a partial tensor-core tile.
-    fn store_state(&self, body: &mut Vec<String>, (dk, dv): (u32, u32), target: &str, tag: &str) {
-        self.state(body, tag, Access::Read, |body, values| {
+    pub(super) fn store_state(&self, body: &mut Vec<String>, (dk, dv): (u32, u32), target: &str, tag: &str) {
+        self.state(body, tag, Access::Read, |body, values, _| {
             body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
             emit_block_element(body, target, dv, 4);
             body.push(format!("@%p_in st.global.v{}.f32 [%rd_ptr], {{{}}};", values.len(), values.join(", ")));
@@ -1321,7 +1410,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     // The state's block, `[Dk_pad, Bv]`: the entering state's or zeros, the rows past the keys zero (a forked call's
     // first document enters its own slot).
     let enter = |body: &mut Vec<String>, tag: &str, source: Option<&str>, add_entry: bool| {
-        carry.state(body, tag, Access::Write, |body, values| {
+        carry.state(body, tag, Access::Write, |body, values, _| {
             let n = values.len();
             for value in values {
                 body.push(format!("mov.f32 {value}, 0f00000000;"));
@@ -1476,81 +1565,10 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         body.push("add.u64 %rd_hc_c, %rd_hc_c, %rd_tmp;".into());
         body.push(format!("mul.lo.u64 %rd_hc_c, %rd_hc_c, {};", dk * dv * tape_bytes));
         body.push("add.u64 %rd_hc_c, %rd_hc_c, %rd_hc;".into());
-        // Store the entering state and its narrow product operand, then
-        // decay that same fragment in place. Empty chunks write zeros only
-        // to the tape and leave the live state intact.
+        // Empty chunks publish zeros and leave the live state intact.
         let documents = documents_within(spec);
         let by_key = matches!(req.decay, DecayKind::PerKeyDim);
-        let decay_state = |body: &mut Vec<String>| {
-            if by_key {
-                body.push(format!("min.u32 %r_idx, %r_lr, {};", dk - 1));
-                emit_query_exponent(body, ChunkReadout::After, &(c - 1).to_string(),
-                                    Some(("%r_idx", dk)), &["%f_gend"], "%r_saddr");
-            } else if decays {
-                body.push(format!("ld.shared.f32 %f_gend, [%r_g_addr + {}];", (c - 1) * 4));
-            }
-            if decays {
-                body.push(format!("{ex2} %f_dg, %f_gend;"));
-            } else {
-                body.push("mov.f32 %f_dg, 0f3F800000;".into());
-            }
-            if documents {
-                emit_one_document_throughout(body, "%p_doc");
-                body.push("@!%p_doc mov.f32 %f_dg, 0f00000000;".into());
-            }
-        };
-        if (decays || documents) && !by_key {
-            decay_state(body);
-        }
-        let scaled = decays || documents;
-        let access = if scaled { Access::Update } else { Access::Read };
-        carry.state(body, "HS", access, |body, values| {
-            let n = values.len();
-            // Padding publishes zero rows without replacing any live
-            // state that a caller will take as this walk's final state.
-            let tape = if documents {
-                let copy = &STAGE_F32[QUAD.len()..QUAD.len() + n];
-                for (out, value) in copy.iter().zip(values) {
-                    body.push(format!("selp.f32 {out}, 0f00000000, {value}, %p_oob;"));
-                }
-                copy
-            } else {
-                values
-            };
-            body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
-            emit_block_element(body, "%rd_hc_c", dv, tape_bytes);
-            if !spec.token_tape {
-                body.push(format!("@%p_in st.global.v{n}.f32 [%rd_ptr], {{{}}};", tape.join(", ")));
-            }
-            if delta || spec.token_tape {
-                // The same rounded pairs feed W H and the next launch's
-                // Q H. Padding has no prediction and publishes zeros.
-                let (ty, words) = if let &[a, b, c, d] = tape {
-                    emit_pack_quad(body, [a, b, c, d], dtype);
-                    ("v2.b32", "{%r_pk0, %r_pk1}")
-                } else {
-                    body.push(format!("{pack} %r_pk0, {}, {};", tape[1], tape[0]));
-                    ("b32", "%r_pk0")
-                };
-                if spec.token_tape {
-                    body.push(format!("@%p_in st.global.{ty} [%rd_ptr], {words};"));
-                }
-                if delta {
-                    body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
-                    emit_tile_addr(body, core_matrix, "%r_h16_addr", "%r_lr", "%r_lcb", bv * 2);
-                    body.push(format!("st.shared.{ty} [%r_saddr], {words};"));
-                }
-            }
-            if scaled {
-                if by_key {
-                    decay_state(body);
-                }
-                let active = if documents { "@!%p_oob " } else { "" };
-                for value in values {
-                    body.push(format!("{active}mul.f32 {value}, {value}, %f_dg;"));
-                }
-            }
-        });
+        carry.publish(body, spec, ex2);
         if core_matrix && delta {
             body.push("fence.proxy.async.shared::cta;".into());
         }

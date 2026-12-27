@@ -1088,7 +1088,7 @@ impl Carry {
     }
 
     /// Visit each adjacent pair once with its coordinates in %r_lr and %r_lc.
-    pub(super) fn pairs(&self, body: &mut Vec<String>, tag: &str, access: Access, visit: impl Fn(&mut Vec<String>, &str, &str)) {
+    fn pairs(&self, body: &mut Vec<String>, tag: &str, access: Access, visit: impl Fn(&mut Vec<String>, &str, &str)) {
         if !self.registers {
             emit_each_element(body, self.padded, self.values / 2, 128, tag, |body| {
                 body.push("shl.b32 %r_lc, %r_lc, 1;".into());
@@ -1103,6 +1103,14 @@ impl Carry {
             });
             return;
         }
+        self.fragments(body, tag, |body, a, b, _| visit(body, a, b));
+    }
+
+    /// Pairs in the same key row share a decay exponent. Mark the
+    /// first pair of the row so it can load that exponent once.
+    pub(super) fn fragments(
+        &self, body: &mut Vec<String>, tag: &str, visit: impl Fn(&mut Vec<String>, &str, &str, bool),
+    ) {
         let rows: &[&str] = if self.tmem() { &["%r_lrow"] } else { &["%r_row0", "%r_row1"] };
         if self.tmem() {
             body.push(format!("@!%p_lrow_ok bra L_ROW_END_{tag};"));
@@ -1118,7 +1126,7 @@ impl Carry {
                         body.push(format!("add.u32 %r_lc, %r_c2, {col};"));
                     }
                     let reg = self.offset(d, col) + 2 * r as u32;
-                    visit(body, &format!("%f_carry{reg}"), &format!("%f_carry{}", reg + 1));
+                    visit(body, &format!("%f_carry{reg}"), &format!("%f_carry{}", reg + 1), col == 0);
                 }
             }
         }
@@ -1681,8 +1689,8 @@ pub fn emit_scaled_query_adjoint(
     let staged_w = layout.w_off != layout.s_off;
     let decays = !matches!(req.decay, DecayKind::None);
     let documents = documents_within(spec);
-    // Whether steps 3-4 scale `K_c`, `Q_c` and the carried adjoint in place: under a decay, or where a packed
-    // chunk's documents cut them (`documents`).
+    // The walk scales the adjoint as it saves it and the chunk's
+    // query and key after forming the local scores.
     let scaled = decays || documents;
     // The operands of a chunk lie together from `g_off` to `s_off`. The first stage is followed by the buffers of
     // the chunk being worked on, and the second comes after those.
@@ -1814,13 +1822,14 @@ pub fn emit_scaled_query_adjoint(
     }
     let threads = plan.threads_per_block;
     let carry = Carry { family, padded: dk_pad, values: bv, registers: dh_f32_off == dh_16_off };
-    carry.pairs(&mut body, "INIT_DH", Access::Write, |body, a, b| {
-        body.push(format!("mov.f32 {a}, 0f00000000;"));
-        body.push(format!("mov.f32 {b}, 0f00000000;"));
+    carry.state(&mut body, "INIT_DH", Access::Write, |body, values, _| {
+        for value in values {
+            body.push(format!("mov.f32 {value}, 0f00000000;"));
+        }
         if req.has_state_out {
             body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
             emit_block_element(body, "%rd_dhf_h", dv, 4);
-            body.push(format!("@%p_in ld.global.v2.f32 {{{a}, {b}}}, [%rd_ptr];"));
+            body.push(format!("@%p_in ld.global.v{}.f32 {{{}}}, [%rd_ptr];", values.len(), values.join(", ")));
         }
     });
     body.push("bar.sync 0;".into());
@@ -1973,15 +1982,7 @@ pub fn emit_scaled_query_adjoint(
             body.push("L_HELD_TAKEN:".into());
         }
 
-        carry.pairs(body, "SAVE_DH", Access::Read, |body, a, b| {
-            body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
-            emit_block_element(body, "%rd_dhc_c", dv, 4);
-            body.push(format!("@%p_in st.global.v2.f32 [%rd_ptr], {{{a}, {b}}};"));
-            body.push(format!("{pack_op} %r_pk0, {b}, {a};"));
-            body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
-            emit_tile_addr(body, core_matrix, "%r_dh16_addr", "%r_lr", "%r_lcb", bv * 2);
-            body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
-        });
+        carry.publish(body, spec, ex2);
 
         // 2. Compute the readout's decayed `S[C, C]` (BF16/F16 core-matrix or row-major): its mask and its queries'
         //    exponents the readout's (`ChunkReadout`).
@@ -2008,39 +2009,9 @@ pub fn emit_scaled_query_adjoint(
             body.push("bar.sync 0;".into());
         }
 
-        // 3. The entering adjoint reaches only the chunk's first document.
-        // Apply a head-wide decay once per lane, or use the key row's decay.
+        // The tape already consumed the terminal decay. The readout
+        // used Q and K unscaled, so only now can they change in place.
         if scaled {
-            let carry_scale = |body: &mut Vec<String>| {
-                match req.decay {
-                    DecayKind::PerHead => body.push(format!("ld.shared.f32 %f_gend, [%r_g_addr + {}];", (c - 1) * 4)),
-                    DecayKind::PerKeyDim => {
-                        body.push(format!("min.u32 %r_idx, %r_lr, {};", dk - 1));
-                        emit_query_exponent(body, ChunkReadout::After, &(c - 1).to_string(),
-                                            Some(("%r_idx", dk)), &["%f_gend"], "%r_gptr");
-                    }
-                    DecayKind::None => {}
-                }
-                if decays {
-                    body.push(format!("{ex2} %f_dg, %f_gend;"));
-                } else {
-                    body.push("mov.f32 %f_dg, 0f3F800000;".into());
-                }
-                if documents {
-                    emit_one_document_throughout(body, "%p_doc");
-                    body.push("selp.f32 %f_dg, %f_dg, 0f00000000, %p_doc;".into());
-                }
-            };
-            if !by_threads {
-                carry_scale(body);
-            }
-            carry.pairs(body, "DHDEC", Access::Update, |body, a, b| {
-                if by_threads {
-                    carry_scale(body);
-                }
-                body.push(format!("mul.f32 {a}, {a}, %f_dg;"));
-                body.push(format!("mul.f32 {b}, {b}, %f_dg;"));
-            });
 
             emit_each_quad(body, c, dk, threads, "QKDEC", |body| {
                 decay_columns(body, spec, core_matrix, false);
@@ -2283,11 +2254,7 @@ pub fn emit_scaled_query_adjoint(
 
     // Store final `dH_0[bh, :, v_off..]` to `p_dh0` (a forked call's slots took their gradients as they went).
     if !forked {
-        carry.pairs(&mut body, "ST_DH0", Access::Read, |body, a, b| {
-            body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
-            emit_block_element(body, "%rd_dh0_h", dv, 4);
-            body.push(format!("@%p_in st.global.v2.f32 [%rd_ptr], {{{a}, {b}}};"));
-        });
+        carry.store_state(&mut body, (dk, dv), "%rd_dh0_h", "ST_DH0");
     }
 
     body.push("L_EXIT:".into());
