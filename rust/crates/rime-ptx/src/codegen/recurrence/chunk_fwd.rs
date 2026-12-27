@@ -3940,7 +3940,7 @@ mod tests {
             bf16_bytes(&tokens(&dout, HEADS, t, dv)), f32_bytes(&vec![-1.0; ROWS * t * width]), seed.clone(),
             table, vec![0xff; exit.len() * 12], vec![0xff; ROWS * t * dv * 2], vec![0xff; exit.len() * 4],
         ];
-        let read = launch(&fwd, grid, &args, inputs, t);
+        let read = launch(&fwd, grid, &args, inputs.clone(), t);
         let mut expected = exit.clone();
         let mut tape = Vec::new();
         for head in expected.chunks_mut(dk * dv) {
@@ -3955,6 +3955,15 @@ mod tests {
         }
         assert_eq!(read_f32s(&read[6]), tape);
         assert_eq!(read_f32s(&read[8]), expected);
+        // A column stripe can live in register pairs or shared quads.
+        // Both layouts write through nonzero stripe offsets and a padded slot.
+        forward.token_tape = true;
+        let compact = emit_recurrence_chunk_fwd_h_ptx(forward).unwrap();
+        let mut inputs = inputs;
+        inputs[6] = vec![0xff; tape.len() * 2];
+        let narrow = launch(&compact, grid, &args, inputs, t);
+        assert_eq!(narrow[6], bf16_bytes(&tape));
+        assert_eq!(narrow[7..], read[7..]);
 
         let names = ["p_q", "p_k", "p_do", "p_w", "p_g", "p_dh_final", "p_dh_chunks", "p_dh0", "p_dv_new"];
         for head in exit.chunks_mut(dk * dv) {
