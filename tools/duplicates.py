@@ -5,7 +5,8 @@ Two readings (applied independently):
 - Text: strips comments, `use` imports, attributes, and brace-only lines, then finds any identical
   run of `>= TEXT_LINES` lines appearing in multiple places.
 - Structure: tokenizes Rust functions (`fn name(...) { ... }`), renames non-keyword identifiers in
-  first-use order (`_v0`, `_v1`, ...) and normalizes numeric/string literals by kind, then finds
+  first-use order (`_v0`, `_v1`, ...) and normalizes numbers by kind. Calls, fields and embedded
+  instructions retain their identities. Finds
   duplicate normalized function bodies (`>= FN_TOKENS` tokens) and duplicate sliding windows of
   `>= WINDOW_STMTS` normalized statements (`>= WINDOW_TOKENS` tokens).
 
@@ -134,9 +135,11 @@ def _text_lines(source: str) -> list[tuple[int, str]]:
 def _normalize_tokens(tokens: list[Token]) -> tuple[str, ...]:
     names: dict[str, str] = {}
     out: list[str] = []
-    for tok in tokens:
+    for i, tok in enumerate(tokens):
         if tok.kind == "ident":
-            if tok.text in RUST_KEYWORDS:
+            member = i > 0 and tokens[i - 1].text in (".", "::")
+            called = i + 1 < len(tokens) and tokens[i + 1].text in ("(", "!")
+            if member or called or tok.text in RUST_KEYWORDS:
                 out.append(tok.text)
             else:
                 mapped = names.get(tok.text)
@@ -144,7 +147,7 @@ def _normalize_tokens(tokens: list[Token]) -> tuple[str, ...]:
                     mapped = f"_v{len(names)}"
                     names[tok.text] = mapped
                 out.append(mapped)
-        elif tok.kind in ("int", "float", "str", "rstr", "chr"):
+        elif tok.kind in ("int", "float"):
             out.append(f"_{tok.kind.upper()}")
         else:
             out.append(tok.text)

@@ -60,6 +60,13 @@ class RustCopies(TestCase):
         self.assertTrue(scan_files(moved, base={"b.rs": fn_b_renamed}))
         self.assertTrue(scan_files({**moved, "c.rs": fn_a}, base=base))
 
+        # Instruction and callee changes perform different work.
+        def emit(op):
+            return 'fn step() {' + ''.join(f'emit("{op}", lane, {i});' for i in range(6)) + '}'
+
+        self.assertFalse(scan_files({"a.rs": emit("min.u32"), "b.rs": emit("max.u32")}))
+        self.assertFalse(scan_files({"a.rs": fn_a, "b.rs": fn_b_renamed.replace("wrapping_add", "wrapping_sub")}))
+
         # Distinct functions produce zero duplicate groups.
         clean = scan_files({"a.rs": fn_a, "b.rs": fn_distinct}, reading="all")
         self.assertFalse(clean)
