@@ -6201,20 +6201,26 @@ mod tests {
 
         // Prefill `rime.attention(direction="forward")` infers `narrow_output = true` from BF16 result[0]
         // (and accepts explicit `output_dtype="bf16"`), round-tripping wire tag 5 and emitting BF16 `O`.
+        let qkv = |aligned: bool| {
+            vec![
+                tensor(Dtype::Bf16, &[2, 256, 8, 128], aligned),
+                tensor(Dtype::Bf16, &[2, 256, 2, 128], aligned),
+                tensor(Dtype::Bf16, &[2, 256, 2, 128], aligned),
+            ]
+        };
+        let fwd_rets = |aligned: bool| {
+            vec![
+                tensor(Dtype::Bf16, &[2, 256, 8, 128], aligned),
+                tensor(Dtype::F32, &[2, 8, 256], aligned),
+                tensor(Dtype::F32, &[2, 8, 256], aligned),
+            ]
+        };
         let narrow_req = RegionPlanRequest {
             composite_name: COMPOSITE_ATTENTION.into(),
             composite_version: 1,
             target: b200,
-            operands: vec![
-                tensor(Dtype::Bf16, &[2, 256, 8, 128], false),
-                tensor(Dtype::Bf16, &[2, 256, 2, 128], false),
-                tensor(Dtype::Bf16, &[2, 256, 2, 128], false),
-            ],
-            results: vec![
-                tensor(Dtype::Bf16, &[2, 256, 8, 128], false),
-                tensor(Dtype::F32, &[2, 8, 256], false),
-                tensor(Dtype::F32, &[2, 8, 256], false),
-            ],
+            operands: qkv(false),
+            results: fwd_rets(false),
             attrs: vec![
                 ("direction".into(), AttrValue::Str("forward".into())),
                 ("layout".into(), AttrValue::Str("bshd".into())),
@@ -6238,16 +6244,8 @@ mod tests {
         let compiled_narrow = compile_kernel(&CompileKernelRequest {
             backend_config: narrow_plan.backend_config,
             target: b200,
-            operands: vec![
-                tensor(Dtype::Bf16, &[2, 256, 8, 128], true),
-                tensor(Dtype::Bf16, &[2, 256, 2, 128], true),
-                tensor(Dtype::Bf16, &[2, 256, 2, 128], true),
-            ],
-            results: vec![
-                tensor(Dtype::Bf16, &[2, 256, 8, 128], true),
-                tensor(Dtype::F32, &[2, 8, 256], true),
-                tensor(Dtype::F32, &[2, 8, 256], true),
-            ],
+            operands: qkv(true),
+            results: fwd_rets(true),
             output_aliases: narrow_plan.output_aliases,
             ptxas_path: None,
             scratch_dir: None,
@@ -6257,21 +6255,23 @@ mod tests {
 
         // Output-form `rime.attention(direction="delta")` auto-detects narrow BF16 `O`, round-trips wire tag 6,
         // and compiles cleanly for both default vector delta and accurate tensor-core delta.
+        let delta_ops = |aligned: bool| {
+            let mut ops = qkv(aligned);
+            ops.extend([
+                tensor(Dtype::Bf16, &[2, 256, 8, 128], aligned),
+                tensor(Dtype::F32, &[2, 8, 256], aligned),
+                tensor(Dtype::F32, &[2, 8, 256], aligned),
+                tensor(Dtype::Bf16, &[2, 256, 8, 128], aligned),
+                tensor(Dtype::F32, &[2, 8, 256], aligned),
+            ]);
+            ops
+        };
         for accurate in [false, true] {
             let delta_req = RegionPlanRequest {
                 composite_name: COMPOSITE_ATTENTION.into(),
                 composite_version: 1,
                 target: b200,
-                operands: vec![
-                    tensor(Dtype::Bf16, &[2, 256, 8, 128], false),
-                    tensor(Dtype::Bf16, &[2, 256, 2, 128], false),
-                    tensor(Dtype::Bf16, &[2, 256, 2, 128], false),
-                    tensor(Dtype::Bf16, &[2, 256, 8, 128], false),
-                    tensor(Dtype::F32, &[2, 8, 256], false),
-                    tensor(Dtype::F32, &[2, 8, 256], false),
-                    tensor(Dtype::Bf16, &[2, 256, 8, 128], false),
-                    tensor(Dtype::F32, &[2, 8, 256], false),
-                ],
+                operands: delta_ops(false),
                 results: vec![tensor(Dtype::F32, &[2, 8, 256], false)],
                 attrs: vec![
                     ("direction".into(), AttrValue::Str("delta".into())),
@@ -6296,16 +6296,7 @@ mod tests {
             let compiled_delta = compile_kernel(&CompileKernelRequest {
                 backend_config: delta_plan.backend_config,
                 target: b200,
-                operands: vec![
-                    tensor(Dtype::Bf16, &[2, 256, 8, 128], true),
-                    tensor(Dtype::Bf16, &[2, 256, 2, 128], true),
-                    tensor(Dtype::Bf16, &[2, 256, 2, 128], true),
-                    tensor(Dtype::Bf16, &[2, 256, 8, 128], true),
-                    tensor(Dtype::F32, &[2, 8, 256], true),
-                    tensor(Dtype::F32, &[2, 8, 256], true),
-                    tensor(Dtype::Bf16, &[2, 256, 8, 128], true),
-                    tensor(Dtype::F32, &[2, 8, 256], true),
-                ],
+                operands: delta_ops(true),
                 results: vec![tensor(Dtype::F32, &[2, 8, 256], true)],
                 output_aliases: delta_plan.output_aliases,
                 ptxas_path: None,

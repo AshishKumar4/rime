@@ -3390,6 +3390,7 @@ fn can_fast_empty_fwd(spec: &AttentionCodegenSpec, pair: bool) -> bool {
     !pair
         && spec.cluster_ctas == 1
         && !spec.uses_pdl
+        && !spec.surface.spans.is_some_and(|s| s.bits)
         && spec.value_parts() == 1
         && !spec.surface.fill
         && spec.surface.sinks.is_none()
@@ -11033,33 +11034,7 @@ mod tests {
                 AttentionScheduleKind::DecodeDirect,
                 AttentionScheduleKind::DecodeMerge,
             ] {
-                let request = AttentionPlanRequest {
-                    kind,
-                    dtype: MmaDType::Bf16,
-                    batch: 1,
-                    seq_q: 1,
-                    seq_kv: 384,
-                    num_q_heads: 32,
-                    num_kv_heads: 4,
-                    head_dim: 128,
-                    value_dim: 128,
-                    page_size: 96,
-                    mask: AttentionMask::Full,
-                    softcap: false,
-                    has_sinks: false,
-                    has_doc_ids: false,
-                    accurate: false,
-                    uses_pdl: false,
-                    requested_block_q: 0,
-                    requested_block_kv: 0,
-                    requested_stages: 0,
-                    requested_splits: 0,
-                    keeps_probabilities: false,
-                    staged_key_bytes: 0,
-                    values_in_key: false,
-                    makes: GRADIENTS_MADE,
-                    split_grads: false,
-                };
+                let request = decode_plan_req(kind, 1, 1, 384, 32, 4, 128, 96, AttentionMask::Full, 0);
                 let p = derive_attention_plan(request, facts103).unwrap();
                 if kind == AttentionScheduleKind::DecodeMerge {
                     let split = derive_attention_plan(AttentionPlanRequest { kind: AttentionScheduleKind::DecodeSplitKv, ..request }, facts103).unwrap();
@@ -11108,33 +11083,18 @@ mod tests {
             let q: Vec<f32> = (0..batch * (h_q as usize) * d)
                 .map(|i| (((i * 13 + 1) % 23) as f32 - 11.0) * 0.0625)
                 .collect();
-            let req = AttentionPlanRequest {
-                kind: AttentionScheduleKind::DecodeDirect,
-                dtype: MmaDType::Bf16,
-                batch: batch as u32,
-                seq_q: 1,
-                seq_kv: (max_pages * page_size) as u32,
-                num_q_heads: h_q,
-                num_kv_heads: h_kv as u32,
-                head_dim: d as u32,
-                value_dim: d as u32,
-                page_size: page_size as u32,
-                mask: AttentionMask::Full,
-                softcap: false,
-                has_sinks: false,
-                has_doc_ids: false,
-                accurate: false,
-                uses_pdl: false,
-                requested_block_q: 0,
-                requested_block_kv: 0,
-                requested_stages: 0,
-                requested_splits: 1,
-                keeps_probabilities: false,
-                staged_key_bytes: 0,
-                values_in_key: false,
-                makes: GRADIENTS_MADE,
-                split_grads: false,
-            };
+            let req = decode_plan_req(
+                AttentionScheduleKind::DecodeDirect,
+                batch as u32,
+                1,
+                (max_pages * page_size) as u32,
+                h_q,
+                h_kv as u32,
+                d as u32,
+                page_size as u32,
+                AttentionMask::Full,
+                1,
+            );
             let scale_log2e = (1.0f32 / (d as f32).sqrt()) * std::f32::consts::LOG2_E;
             let k_pm_gen = emit_flash_decode_direct_ptx(FlashDecodeSpec {
                 target_sm: TargetSm::Sm103a,
@@ -11590,6 +11550,48 @@ mod tests {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn decode_plan_req(
+        kind: AttentionScheduleKind,
+        batch: u32,
+        seq_q: u32,
+        seq_kv: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        page_size: u32,
+        mask: AttentionMask,
+        requested_splits: u32,
+    ) -> AttentionPlanRequest {
+        AttentionPlanRequest {
+            kind,
+            dtype: MmaDType::Bf16,
+            batch,
+            seq_q,
+            seq_kv,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            value_dim: head_dim,
+            page_size,
+            mask,
+            softcap: false,
+            has_sinks: false,
+            has_doc_ids: false,
+            accurate: false,
+            uses_pdl: false,
+            requested_block_q: 0,
+            requested_block_kv: 0,
+            requested_stages: 0,
+            requested_splits,
+            keeps_probabilities: false,
+            staged_key_bytes: 0,
+            values_in_key: false,
+            makes: GRADIENTS_MADE,
+            split_grads: false,
+        }
+    }
+
     /// Behavioral witness covering:
     /// 1. `rime_cute::ComposedLayout` (`cute_tile_layout`) agrees bit-for-bit with TMA swizzled atom addressing;
     /// 2. 64-row Blackwell decode planning when `seq_q * gqa_ratio <= 64`;
@@ -11616,32 +11618,8 @@ mod tests {
         }
         // Blackwell decode with `seq_q * gqa_ratio = 4 <= 64` picks 64 rows; `seq_q * gqa_ratio = 128 > 64` picks 128.
         let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
-        let decode_req = |seq_q: u32| AttentionPlanRequest {
-            kind: AttentionScheduleKind::DecodeDirect,
-            dtype: MmaDType::Bf16,
-            batch: 32,
-            seq_q,
-            seq_kv: 1280,
-            num_q_heads: 32,
-            num_kv_heads: 8,
-            head_dim: 128,
-            value_dim: 128,
-            page_size: 64,
-            mask: AttentionMask::Full,
-            softcap: false,
-            has_sinks: false,
-            has_doc_ids: false,
-            accurate: false,
-            uses_pdl: false,
-            requested_block_q: 0,
-            requested_block_kv: 0,
-            requested_stages: 0,
-            requested_splits: 1,
-            keeps_probabilities: false,
-            staged_key_bytes: 0,
-            values_in_key: false,
-            makes: GRADIENTS_MADE,
-            split_grads: false,
+        let decode_req = |seq_q: u32| {
+            decode_plan_req(AttentionScheduleKind::DecodeDirect, 32, seq_q, 1280, 32, 8, 128, 64, AttentionMask::Full, 1)
         };
         let p_b200_1 = crate::codegen::attention::plan::derive_attention_plan(decode_req(1), b200).unwrap();
         let p_b200_32 = crate::codegen::attention::plan::derive_attention_plan(decode_req(32), b200).unwrap();
