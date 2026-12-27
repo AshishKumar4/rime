@@ -561,20 +561,20 @@ private theorem sinkhorn_checkpoint_schedule_spec
     have hi2_le : i2.val ≤ i.val := by rw [hi2]; exact Nat.div_le_self _ _
     have hak_fit : i2.val + 1 ≤ U32.max := by omega
     step as ⟨actual_kept, hak⟩
+    have hst_eq : stride.val = (rounds.val - 1) / used_kept.val + 1 := by rw [hst, hi1, hi]
+    have hak_eq : actual_kept.val = (rounds.val - 1) / stride.val + 1 := by rw [hak, hi2, hi]
     have hmul_cov : rounds.val ≤ stride.val * used_kept.val := by
       have hdm := Nat.div_add_mod (rounds.val - 1) used_kept.val
       have hml := Nat.mod_lt (rounds.val - 1) (by omega : 0 < used_kept.val)
       have hs_eq : stride.val * used_kept.val =
           ((rounds.val - 1) / used_kept.val) * used_kept.val + used_kept.val := by
-        have : stride.val = (rounds.val - 1) / used_kept.val + 1 := by omega
-        rw [this, Nat.add_mul, Nat.one_mul]
+        rw [hst_eq, Nat.add_mul, Nat.one_mul]
       rw [Nat.mul_comm] at hdm
       omega
     have hak_le_uk : actual_kept.val ≤ used_kept.val := by
       have hlt : rounds.val - 1 < stride.val * used_kept.val := by omega
       have hdiv_lt : (rounds.val - 1) / stride.val < used_kept.val :=
         Nat.div_lt_of_lt_mul hlt
-      have : actual_kept.val = (rounds.val - 1) / stride.val + 1 := by omega
       omega
     have hbound : actual_kept.val * per_ckpt_smem.val ≤ avail.val := by
       have h1 : actual_kept.val * per_ckpt_smem.val ≤ max_kept.val * per_ckpt_smem.val :=
@@ -591,8 +591,7 @@ private theorem sinkhorn_checkpoint_schedule_spec
       have hml := Nat.mod_lt (rounds.val - 1) (by omega : 0 < stride.val)
       have h1 : actual_kept.val * stride.val =
           ((rounds.val - 1) / stride.val) * stride.val + stride.val := by
-        have : actual_kept.val = (rounds.val - 1) / stride.val + 1 := by omega
-        rw [this, Nat.add_mul, Nat.one_mul]
+        rw [hak_eq, Nat.add_mul, Nat.one_mul]
       rw [Nat.mul_comm] at hdm
       omega
     refine ⟨hbound, by omega, fun _ => ⟨hcov_lo, hcov_hi⟩⟩
@@ -824,10 +823,14 @@ private theorem sinkhorn_ckpt_budget_loop_spec
             · simp only [hcmp, ↓reduceIte, WP.spec_ok]; exact hba'
           apply WP.spec_bind hpick
           rintro ⟨bc1, bw1, ba1⟩ hba1
-          dsimp only at hba1 ⊢
+          simp only at hba1
           by_cases heq : c' = max_ctas1
-          · simp only [heq, ↓reduceIte, WP.spec_ok]; exact hba1
           · simp only [heq, ↓reduceIte]
+            dsimp only
+            simp only [WP.spec_ok]
+            exact hba1
+          · simp only [heq, ↓reduceIte]
+            dsimp only
             have hlt_max : c'.val < max_ctas1.val := by
               have hne : c'.val ≠ max_ctas1.val := by intro h; apply heq; exact UScalar.eq_of_val_eq h
               omega
