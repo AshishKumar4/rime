@@ -166,9 +166,8 @@ fn off_diagonal(
         body.push(format!("add.u32 %r_dc, %r_d, {};", half * 8));
         body.push("shl.b32 %r_dcb, %r_dc, 1;".into());
         let logs = |body: &mut Vec<String>, row: &str, pair: &str| {
-            body.push(format!("mad.lo.u32 %r_idx, {row}, {}, %r_dc;", req.key_dim));
-            body.push("mad.lo.u32 %r_saddr, %r_idx, 4, %r_g_addr;".into());
-            body.push(format!("ld.shared.v2.f32 {{{pair}0, {pair}1}}, [%r_saddr];"));
+            emit_query_exponent(body, ChunkReadout::After, row, Some(("%r_dc", req.key_dim)),
+                                &[&format!("{pair}0"), &format!("{pair}1")], "%r_saddr");
         };
         logs(body, "%r_anchor", "%f_rg");
         for part in 0..3 {
@@ -447,9 +446,7 @@ impl GradientTile<'_> {
         body.push(format!("@%p_in bra L_{tag}_ZERO;"));
         body.push("add.u32 %r_dc, %r_tile_x, %r_quad_y;".into());
         let log = |body: &mut Vec<String>, row, dst| {
-            body.push(format!("mad.lo.u32 %r_idx, {row}, {}, %r_dc;", self.width));
-            body.push("mad.lo.u32 %r_saddr, %r_idx, 4, %r_g_addr;".into());
-            body.push(format!("ld.shared.f32 {dst}, [%r_saddr];"));
+            emit_query_exponent(body, ChunkReadout::After, row, Some(("%r_dc", self.width)), &[dst], "%r_saddr");
         };
         log(body, "%r_anchor", "%f_rg0");
         if docs && !column {

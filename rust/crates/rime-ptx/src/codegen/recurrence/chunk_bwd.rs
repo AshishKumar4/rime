@@ -167,6 +167,7 @@ pub(super) fn emit_query_exponent(
     if let Some((column, width)) = keys {
         body.push(format!("mad.lo.u32 %r_idx, {at}, {width}, {column};"));
         body.push(format!("mad.lo.u32 {addr}, %r_idx, 4, %r_g_addr;"));
+        emit_bank_address(body, addr, at, width * 4);
     } else {
         body.push(format!("mad.lo.u32 {addr}, {at}, 4, %r_g_addr;"));
     }
@@ -522,8 +523,8 @@ pub(super) fn decay_columns(
         DecayKind::PerKeyDim => {
             emit_query_exponent(body, readout, "%r_lr", Some(("%r_lc", dk)), gates, "%r_saddr");
             if !query {
-                body.push("mad.lo.u32 %r_saddr, %r_lc, 4, %r_g_addr;".into());
-                body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr+{}];", ends.join(", "), (CHUNK - 1) * dk * 4));
+                emit_query_exponent(body, ChunkReadout::After, &(CHUNK - 1).to_string(),
+                                    Some(("%r_lc", dk)), ends, "%r_saddr");
             }
             for (gate, end) in gates.iter().zip(ends) {
                 if !query {
@@ -679,6 +680,7 @@ pub(super) fn emit_stage_tile(
         body.push(format!("setp.lt.u32 %p_sg, %r_sgv, {total};"));
         if matches!(staged, Staged::Exponents) {
             body.push(format!("mad.lo.u32 %r_saddr, %r_sgv, 16, {smem_dst_reg};"));
+            emit_bank_address(body, "%r_saddr", "%r_lr", smem_cols * 4);
         } else {
             body.push("shl.b32 %r_lcb, %r_lc, 1;".into());
             emit_tile_addr(body, core_matrix, smem_dst_reg, "%r_lr", "%r_lcb", smem_row_bytes);
@@ -714,8 +716,8 @@ pub(super) enum Tail {
     Whole,
 }
 
-/// Matrix inputs feed the chunk products. Scalar exponents and the standalone
-/// recurrence's operands keep the order in which they are copied.
+/// The standalone recurrence uses linear tiles. Keywise exponents use
+/// the same 16-byte bank permutation as warp-level matrix operands.
 #[derive(Clone, Copy)]
 pub(super) enum CopyOrder {
     Linear,
@@ -1838,7 +1840,8 @@ pub fn emit_scaled_query_adjoint(
             );
         };
         if matches!(req.decay, DecayKind::PerKeyDim) {
-            copy("%rd_g", layout.g_off, (dk * 4, dk * 4, token_stride(hv, dk) * 4), CopyOrder::Linear, Tail::Last("%r_last_ld"), "G");
+            copy("%rd_g", layout.g_off, (dk * 4, dk * 4, token_stride(hv, dk) * 4),
+                 CopyOrder::Matrix { core: false }, Tail::Last("%r_last_ld"), "G");
         }
         let keys = (dk * 2, dk_pad * 2, token_stride(hk, dk) * 2);
         copy("%rd_q", layout.q_off, keys, matrix, Tail::Zeros("%r_valid_ld"), "Q");
@@ -1954,10 +1957,8 @@ pub fn emit_scaled_query_adjoint(
                     DecayKind::PerHead => body.push(format!("ld.shared.f32 %f_gend, [%r_g_addr + {}];", (c - 1) * 4)),
                     DecayKind::PerKeyDim => {
                         body.push(format!("min.u32 %r_idx, %r_lr, {};", dk - 1));
-                        body.push(format!("add.u32 %r_idx, %r_idx, {};", (c - 1) * dk));
-                        body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-                        body.push("add.u32 %r_gptr, %r_g_addr, %r_soff;".into());
-                        body.push("ld.shared.f32 %f_gend, [%r_gptr];".into());
+                        emit_query_exponent(body, ChunkReadout::After, &(c - 1).to_string(),
+                                            Some(("%r_idx", dk)), &["%f_gend"], "%r_gptr");
                     }
                     DecayKind::None => {}
                 }

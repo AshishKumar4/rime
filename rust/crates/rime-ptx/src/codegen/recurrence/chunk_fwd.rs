@@ -32,7 +32,7 @@ use crate::codegen::ratchet::Emitter;
 use crate::codegen::recurrence::chunk_bwd::{
     Access, Carry, Contribution, ChunkRecurrenceBwdSpec, ChunkSlots, CopyOrder, READOUT_PRED, READOUT_U32, SLICE, STAGE_F32, THREADS,
     COPY_U32, COPY_PRED, STAGE_U32, STAGE_PRED, STAGE_B32, SmemAccumMode, Staged, Tail, decay_tag,
-    emit_copy_rows, emit_stage_tile,
+    ChunkReadout, emit_copy_rows, emit_query_exponent, emit_stage_tile,
     emit_drain_tc_to_smem_f32, emit_load_global_ptr, emit_non_bw_lane_setup, emit_pack_f32_to_16, emit_pack_quad,
     MatrixResult, decay_columns, emit_rec_bwd_tc_mma_ss, emit_tile_addr, emit_tmem_eight, emit_unpack_16_to_f32,
     slice_byte_offset,
@@ -98,7 +98,7 @@ fn lower_quad(body: &mut Vec<String>, documents: bool, exponent: impl Fn(&mut Ve
 
 /// Scale the chunk's keys or values in the solve, or form the decay-weighted
 /// read tile for its transpose. Each row shares one head gate across its
-/// columns. Per-key exponents have the same contiguous layout as their keys.
+/// columns. Keywise scales retain the bank layout of the Gram's exponents.
 struct WyTile {
     matrix: bool,
     dtype: MmaDType,
@@ -128,10 +128,7 @@ impl WyTile {
             }
             DecayKind::PerKeyDim => {
                 body.push(format!("min.u32 %r_dc, %r_lc, {};", width - 4));
-                body.push(format!("mad.lo.u32 %r_idx, %r_lr, {width}, %r_dc;"));
-                body.push("shl.b32 %r_soff, %r_idx, 2;".into());
-                body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
-                body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", gates.join(", ")));
+                emit_query_exponent(body, ChunkReadout::After, "%r_lr", Some(("%r_dc", width)), gates, "%r_saddr");
             }
             DecayKind::None => {}
         }
@@ -549,8 +546,8 @@ fn chunk_start(body: &mut Vec<String>, src: &str, stride_bytes: u64) {
 fn stage_exponents(body: &mut Vec<String>, dk: u32, hv: u32) {
     let bytes = token_stride(hv, dk) * 4;
     chunk_start(body, "%rd_g", bytes);
-    emit_copy_rows(body, "%rd_src", "%r_g_addr", CHUNK, dk * 4, dk * 4, bytes, CopyOrder::Linear,
-                   Tail::Last("%r_last"), THREADS, "GK");
+    emit_copy_rows(body, "%rd_src", "%r_g_addr", CHUNK, dk * 4, dk * 4, bytes,
+                   CopyOrder::Matrix { core: false }, Tail::Last("%r_last"), THREADS, "GK");
 }
 
 /// The entire first stage is one group, including the key exponents.
@@ -1427,7 +1424,8 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         };
         let heads = |of: u32, bytes: u32| u64::from(of) * u64::from(bytes);
         if matches!(req.decay, DecayKind::PerKeyDim) {
-            copy("%rd_g", layout.g_off, (dk * 4, dk * 4, heads(hv, dk * 4)), CopyOrder::Linear, Tail::Last("%r_last_ld"), "G");
+            copy("%rd_g", layout.g_off, (dk * 4, dk * 4, heads(hv, dk * 4)),
+                 CopyOrder::Matrix { core: false }, Tail::Last("%r_last_ld"), "G");
         }
         copy("%rd_k", layout.k_off, (dk * 2, dk_pad * 2, heads(hk, dk * 2)), matrix, Tail::Zeros("%r_valid_ld"), "K");
         if delta {
@@ -1486,8 +1484,8 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         let decay_state = |body: &mut Vec<String>| {
             if by_key {
                 body.push(format!("min.u32 %r_idx, %r_lr, {};", dk - 1));
-                body.push("mad.lo.u32 %r_saddr, %r_idx, 4, %r_g_addr;".into());
-                body.push(format!("ld.shared.f32 %f_gend, [%r_saddr+{}];", (c - 1) * dk * 4));
+                emit_query_exponent(body, ChunkReadout::After, &(c - 1).to_string(),
+                                    Some(("%r_idx", dk)), &["%f_gend"], "%r_saddr");
             } else if decays {
                 body.push(format!("ld.shared.f32 %f_gend, [%r_g_addr + {}];", (c - 1) * 4));
             }
@@ -1639,12 +1637,9 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                 let scales = if by_key {
                     let ends = &STAGE_F32[4..8];
                     let rows = &STAGE_F32[8..12];
-                    body.push("shl.b32 %r_soff, %r_lc, 2;".into());
-                    body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
-                    body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr+{}];", ends.join(", "), (c - 1) * dk * 4));
-                    body.push("shl.b32 %r_soff, %r_i, 4;".into());
-                    body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
-                    body.push(format!("ld.shared.v4.f32 {{{}}}, [%r_saddr];", rows.join(", ")));
+                    let columns = Some(("%r_lc", dk));
+                    emit_query_exponent(body, ChunkReadout::After, &(c - 1).to_string(), columns, ends, "%r_saddr");
+                    emit_query_exponent(body, ChunkReadout::After, "%r_lr", columns, rows, "%r_saddr");
                     for (end, row) in ends.iter().zip(rows) {
                         body.push(format!("sub.f32 {end}, {end}, {row};"));
                         body.push(format!("{ex2} {end}, {end};"));
