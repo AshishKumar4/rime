@@ -141,6 +141,15 @@ fn catalog_u32(value: i64) -> Result<u32, IsaLegalityError> {
 }
 
 impl NvidiaTargetFacts {
+
+    /// These facts as code of `family` runs on the device: its products issued as `family`'s, where the device's own
+    /// family runs them (`family_on`); every other fact the device's.
+    pub const fn running(self, family: NvidiaIsaFamily) -> Result<Self, IsaLegalityError> {
+        match family_on(family, self.family) {
+            Ok(family) => Ok(Self { family, ..self }),
+            Err(error) => Err(error),
+        }
+    }
     /// Resolves `sm` from `rime-facts`' single catalog. A target the catalog does not describe
     /// completely is an error: no fact is ever filled in with a guess.
     pub fn for_sm(sm: TargetSm) -> Result<Self, IsaLegalityError> {

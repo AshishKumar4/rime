@@ -433,23 +433,44 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
     assert rime.canonical_parameter_key(a1, domain=dom, placed=True) != rime.canonical_parameter_key(a2, domain=dom, placed=True)
     assert rime.canonical_parameter_key(a1, domain=dom, placed=False) == rime.canonical_parameter_key(a2, domain=dom, placed=False)
 
-    # `StatedWalk(..., jax_values=True, here=True)` walks live Mesh, NamedSharding, Device, and arrays.
+    # `StatedWalk(..., jax_values=True, own=, placed=, here=)` walks live Mesh, NamedSharding,
+    # Device, and arrays with `own=False` refusal, `weak_type`, and `placed`-gated sharding.
     live_mesh = Mesh(np.array(jax.devices()[:1]), ("data",))
     live_sh = NamedSharding(live_mesh, PartitionSpec("data"))
     arr = jnp.asarray([1.0, 2.0], jnp.float32)
-    w_here = rime.StatedWalk(named, records, {}, Refused, jax_values=True, here=True)
+    w_here = rime.StatedWalk(named, records, {}, Refused, jax_values=True, own=True, here=True)
     d_here = w_here.digest((live_mesh, live_sh, jax.devices()[0], arr, closed), "v", ROOT)[0]
-    w_global = rime.StatedWalk(named, records, {}, Refused, jax_values=True, here=False)
+    w_global = rime.StatedWalk(named, records, {}, Refused, jax_values=True, own=True, here=False)
     d_global = w_global.digest((live_mesh, live_sh, jax.devices()[0], arr, closed), "v", ROOT)[0]
     assert d_here != d_global
 
-    # Tracers are refused in `StatedWalk` and marked non-portable in `plain_key`.
+    # `own=False` refuses top-level jax.Array (while still allowing ClosedJaxpr constants).
+    w_no_own = rime.StatedWalk(named, records, {}, Refused, jax_values=True, own=False)
+    with pytest.raises(Refused, match=r"^v: an array on a device, which naming it would read whole$"):
+        w_no_own.digest(arr, "v", ROOT)
+    assert w_no_own.digest(closed, "v", ROOT)[0]
+
+    # `own=True` distinguishes weak_type, PRNG key data, and (when `placed=True` only) sharding/here.
+    weak_arr = jnp.asarray(1.0)
+    strong_arr = jnp.asarray(1.0, dtype=weak_arr.dtype)
+    assert jax.typeof(weak_arr).weak_type and not jax.typeof(strong_arr).weak_type
+    assert w_here.digest(weak_arr, "v", ROOT)[0] != w_here.digest(strong_arr, "v", ROOT)[0]
+    sh_a = jax.device_put(arr, NamedSharding(live_mesh, PartitionSpec("data")))
+    sh_b = jax.device_put(arr, NamedSharding(live_mesh, PartitionSpec()))
+    assert w_here.digest(sh_a, "v", ROOT)[0] != w_here.digest(sh_b, "v", ROOT)[0]
+    assert w_here.digest(sh_a, "v", ROOT)[0] != w_global.digest(sh_a, "v", ROOT)[0]
+    w_unplaced = rime.StatedWalk(named, records, {}, Refused, jax_values=True, own=True, placed=False)
+    assert w_unplaced.digest(sh_a, "v", ROOT)[0] == w_unplaced.digest(sh_b, "v", ROOT)[0]
+
+    # Tracers are refused in `StatedWalk` (under both `own=True` and `own=False`) and `plain_key`.
     seen_tracer_refused = False
 
     def trace_check(x):
         nonlocal seen_tracer_refused
         with pytest.raises(Refused, match="tracer"):
             w_here.digest(x, "v", ROOT)
+        with pytest.raises(Refused, match="tracer"):
+            w_no_own.digest(x, "v", ROOT)
         assert rime.plain_key(x, domain=dom) is None
         seen_tracer_refused = True
         return x

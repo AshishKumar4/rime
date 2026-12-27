@@ -49,8 +49,9 @@ mod simplify;
 mod spaces;
 pub mod sharding;
 
-pub use abi::{Api, Plugin, Value, api, layout};
+pub use abi::{Api, Plugin, TopologyInfo, Value, api, layout};
 pub use client::Backend;
+pub use compile::{DEFAULT_DRIVER_PTX, Target};
 pub use error::{Code, Error};
 pub use number::Element;
 
