@@ -155,14 +155,14 @@ jobs:
               echo "runtime"
             fi
           done | sort -u | tr '\n' ' ')
-          # The Rust checks have passed when each of their cells has.
-          unmet=$(LC_ALL=C comm -23 <(printf 'rust-%s\n' 1 2 3 4 5 clippy) <(tr ' ' '\n' <<< "$jobs" | LC_ALL=C sort))
+          # The Rust checks and the wheel's have passed when each of their cells has.
+          unmet=$(LC_ALL=C comm -23 <(printf '%s\n' packages-x86_64 rust-{1..5} rust-clippy) <(tr ' ' '\n' <<< "$jobs" | LC_ALL=C sort))
           [ -n "$unmet" ] || jobs="$jobs tests"
           echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
           echo "passed already: ${jobs:-nothing}"
 
   # Native tests and manylinux cross-builds use different Cargo targets, C++ toolchains and
-  # linker flags. A release reuses the preceding wheel build, without running it again on main.
+  # linker flags.
   rust-and-packaging:
     name: Build, test & package (${{ matrix.name }}, ${{ matrix.part }})
     needs: passed
@@ -187,10 +187,12 @@ jobs:
       fail-fast: false
       matrix:
         # The Rust checks took 33 minutes one after the other; each cell of tests runs its share of every crate's.
+        # A full run tests the wheel too: only Python's tests read what its functions emit, and a merge turned one red
+        # (8f6f06ac) with every Rust cell green.
         include: >-
           ${{ fromJSON(format(
              inputs.job == 'packages' && '[{1}]' || inputs.packages_only && '[{1},{2}]' ||
-             inputs.upload_artifacts && '[{0},{1},{2}]' || '[{0}]',
+             inputs.upload_artifacts && '[{0},{1},{2}]' || inputs.job == 'rust' && '[{0}]' || '[{0},{1}]',
              '{"name":"linux-x86_64","os":"ubuntu-latest","part":"clippy"},
               {"name":"linux-x86_64","os":"ubuntu-latest","part":"tests 1/5"},
               {"name":"linux-x86_64","os":"ubuntu-latest","part":"tests 2/5"},
