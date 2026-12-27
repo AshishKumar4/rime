@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod boundary_fusion;
 pub mod hook_build;
 pub mod ir;
 pub mod product_fusion;
@@ -184,12 +185,32 @@ where
         ) {
             replacements.push(rep);
         }
+        for rep in boundary_fusion::fuse_product_boundaries(
+            graph,
+            &index,
+            target,
+            options,
+            &safe_admit,
+            &mut claimed,
+        ) {
+            replacements.push(rep);
+        }
         for rep in product_fusion::fuse_products(graph, &index, target, options, &safe_admit, &mut claimed) {
             replacements.push(rep);
         }
     }
     if options.fuse_row_hooks {
         for rep in row_hook_fusion::fuse_row_hooks(graph, &index, target, options, &safe_admit, &mut claimed) {
+            replacements.push(rep);
+        }
+        for rep in boundary_fusion::fuse_composite_boundaries(
+            graph,
+            &index,
+            target,
+            options,
+            &safe_admit,
+            &mut claimed,
+        ) {
             replacements.push(rep);
         }
     }

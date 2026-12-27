@@ -43,15 +43,43 @@ use crate::{RewriteOptions, deterministic_splits};
 /// CM02 costing, and emitted `rime.gemm` composite attributes (matching `stage4_gemm.rs` defaults).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GemmControls {
-    persistent: bool,
-    uses_pdl: bool,
-    uses_clc: bool,
+    pub(crate) persistent: bool,
+    pub(crate) uses_pdl: bool,
+    pub(crate) uses_clc: bool,
     pub(crate) accurate: bool,
-    requested_tile_m: u32,
-    requested_tile_n: u32,
-    requested_tile_k: u32,
-    requested_stages: u32,
-    requested_splits: u32,
+    pub(crate) requested_tile_m: u32,
+    pub(crate) requested_tile_n: u32,
+    pub(crate) requested_tile_k: u32,
+    pub(crate) requested_stages: u32,
+    pub(crate) requested_splits: u32,
+}
+
+impl GemmControls {
+    /// Appends canonical schedule/execution control attributes for `rime.gemm` / `rime.grouped_gmm`.
+    pub(crate) fn push_attrs(&self, attrs: &mut Vec<(String, AttrVal)>, grouped: bool) {
+        attrs.push(("persistent".to_owned(), AttrVal::Bool(self.persistent)));
+        if self.uses_pdl {
+            attrs.push(("uses_pdl".to_owned(), AttrVal::Bool(true)));
+        }
+        if self.uses_clc {
+            attrs.push(("uses_clc".to_owned(), AttrVal::Bool(true)));
+        }
+        if self.requested_tile_m > 0 {
+            attrs.push(("requested_tile_m".to_owned(), AttrVal::I64(i64::from(self.requested_tile_m))));
+        }
+        if self.requested_tile_n > 0 {
+            attrs.push(("requested_tile_n".to_owned(), AttrVal::I64(i64::from(self.requested_tile_n))));
+        }
+        if self.requested_tile_k > 0 {
+            attrs.push(("requested_tile_k".to_owned(), AttrVal::I64(i64::from(self.requested_tile_k))));
+        }
+        if self.requested_stages > 0 {
+            attrs.push(("requested_stages".to_owned(), AttrVal::I64(i64::from(self.requested_stages))));
+        }
+        if !grouped && self.requested_splits > 0 {
+            attrs.push(("requested_splits".to_owned(), AttrVal::I64(i64::from(self.requested_splits))));
+        }
+    }
 }
 
 impl Default for GemmControls {
@@ -1113,29 +1141,8 @@ fn try_fuse_matmul_inner(
         let mut attrs = vec![
             ("b_layout".to_owned(), AttrVal::Str(if mm.b_kn { "kn" } else { "nk" }.to_owned())),
             ("accurate".to_owned(), AttrVal::Bool(options.accurate || mm.controls.accurate)),
-            ("persistent".to_owned(), AttrVal::Bool(mm.controls.persistent)),
         ];
-        if mm.controls.uses_pdl {
-            attrs.push(("uses_pdl".to_owned(), AttrVal::Bool(true)));
-        }
-        if mm.controls.uses_clc {
-            attrs.push(("uses_clc".to_owned(), AttrVal::Bool(true)));
-        }
-        if mm.controls.requested_tile_m > 0 {
-            attrs.push(("requested_tile_m".to_owned(), AttrVal::I64(i64::from(mm.controls.requested_tile_m))));
-        }
-        if mm.controls.requested_tile_n > 0 {
-            attrs.push(("requested_tile_n".to_owned(), AttrVal::I64(i64::from(mm.controls.requested_tile_n))));
-        }
-        if mm.controls.requested_tile_k > 0 {
-            attrs.push(("requested_tile_k".to_owned(), AttrVal::I64(i64::from(mm.controls.requested_tile_k))));
-        }
-        if mm.controls.requested_stages > 0 {
-            attrs.push(("requested_stages".to_owned(), AttrVal::I64(i64::from(mm.controls.requested_stages))));
-        }
-        if mm.grouped.is_none() && mm.controls.requested_splits > 0 {
-            attrs.push(("requested_splits".to_owned(), AttrVal::I64(i64::from(mm.controls.requested_splits))));
-        }
+        mm.controls.push_attrs(&mut attrs, mm.grouped.is_some());
         if use_inplace_acc {
             attrs.push(("accumulate".to_owned(), AttrVal::Bool(true)));
             attrs.push(("inplace".to_owned(), AttrVal::Bool(true)));
