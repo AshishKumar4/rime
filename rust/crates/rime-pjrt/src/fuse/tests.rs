@@ -3307,3 +3307,48 @@ fn weighted_row_norm_train_stays_sound_through_pjrt_recognition() {
         }
     }
 }
+
+/// Fused F32 `dot + dead_acc` preserves explicit `inplace=true` alias intent across the
+/// fusion -> PJRT kernel planning boundary and updates the dead accumulator buffer in place,
+/// while an escaping accumulator stays out of place.
+#[test]
+fn fused_inplace_accumulate_aliases_dead_accumulator_in_compiled_pjrt_placement() {
+    for escape_acc in [false, true] {
+        let mut maker = Maker::new(91);
+        let a_shape = (Element::Bf16, &[128, 128][..]);
+        let b_shape = (Element::Bf16, &[128, 128][..]);
+        let acc_shape = (Element::F32, &[128, 128][..]);
+        let a = maker.param(a_shape.0, a_shape.1);
+        let b1 = maker.param(b_shape.0, b_shape.1);
+        let b2 = maker.param(b_shape.0, b_shape.1);
+        let dot_op = Op::Dot(Dot { batch: vec![], contract: vec![(1, 1)], tf32: false });
+        let acc = maker.op(0, dot_op.clone(), &[a, b1], acc_shape);
+        let prod = maker.op(0, dot_op, &[a, b2], acc_shape);
+        let sum = maker.op(0, Op::Binary(Binary::Add), &[acc, prod], acc_shape);
+        let program = if escape_acc {
+            maker.returns(&[sum, acc])
+        } else {
+            maker.returns(&[sum])
+        };
+        let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+        let compiled = compile(program, &Options::default(), &target).unwrap();
+        let inplace_steps: Vec<_> = compiled
+            .steps
+            .iter()
+            .filter(|step| step.writes.iter().any(|w| step.reads.contains(w)))
+            .collect();
+        if escape_acc {
+            assert!(
+                inplace_steps.is_empty(),
+                "escaping accumulator must stay out-of-place, found {}",
+                inplace_steps.len()
+            );
+        } else {
+            assert!(
+                !inplace_steps.is_empty(),
+                "dead F32 accumulator must compile to an in-place aliased gemm step (steps={})",
+                compiled.steps.len()
+            );
+        }
+    }
+}

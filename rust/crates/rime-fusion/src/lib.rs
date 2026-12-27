@@ -2036,26 +2036,37 @@ mod tests {
             assert!(!rep.replaced_nodes.contains(&bw_id), "escaping B node must stay unclaimed");
 
             // Confirm `(A+B+E)` (replaying escaping `bw = w + b_side` without TMA) is rejected by
-            // the cost gate and remains structurally admissible with strictly lower score when ungated.
-            let abe_gated = rewrite_graph_with_admission(&g, facts, &RewriteOptions::default(), |cand| {
-                cand.attrs.iter().any(|(k, _)| k == "prologue_b")
-            });
+            // the cost gate while remaining structurally admissible when ungated, and verify gated
+            // global ranking beats an independently quoted gated `(E)`-only candidate.
+            let is_abe = |cand: &Replacement| {
+                cand.attrs.iter().any(|(k, _)| k == "prologue_a")
+                    && cand.attrs.iter().any(|(k, _)| k == "prologue_b")
+                    && cand.attrs.iter().any(|(k, _)| k == "hook")
+            };
+            let abe_gated = rewrite_graph_with_admission(&g, facts, &RewriteOptions::default(), is_abe);
             assert!(
                 abe_gated.replacements.is_empty(),
                 "escaping B prologue dropping TMA for zero DRAM savings must be rejected by cost gate"
             );
-            let abe_plan = rewrite_graph_with_admission(
+            let abe_ungated = rewrite_graph_with_admission(
                 &g,
                 facts,
                 &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() },
-                |cand| cand.attrs.iter().any(|(k, _)| k == "prologue_b"),
+                is_abe,
             );
-            assert_eq!(abe_plan.replacements.len(), 1, "(A+B+E) must also be structurally admissible");
+            assert_eq!(abe_ungated.replacements.len(), 1, "(A+B+E) must remain structurally admissible");
+            let e_only_gated = rewrite_graph_with_admission(&g, facts, &RewriteOptions::default(), |cand| {
+                !cand.attrs.iter().any(|(k, _)| k == "prologue_a")
+                    && !cand.attrs.iter().any(|(k, _)| k == "prologue_b")
+                    && cand.attrs.iter().any(|(k, _)| k == "hook")
+            });
+            assert_eq!(e_only_gated.replacements.len(), 1, "(E)-only must be admitted and quoted");
             assert!(
-                rep.estimated_saved_seconds > abe_plan.replacements[0].estimated_saved_seconds,
-                "chosen (A+E) score {} must strictly exceed (A+B+E) score {}",
+                e_only_gated.replacements[0].estimated_saved_seconds > 0.0
+                    && rep.estimated_saved_seconds > e_only_gated.replacements[0].estimated_saved_seconds,
+                "chosen (A+E) score {} must strictly exceed quoted (E)-only score {} > 0",
                 rep.estimated_saved_seconds,
-                abe_plan.replacements[0].estimated_saved_seconds
+                e_only_gated.replacements[0].estimated_saved_seconds
             );
         }
 

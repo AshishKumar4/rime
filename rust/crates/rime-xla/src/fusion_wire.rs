@@ -100,7 +100,7 @@ pub fn plan_replacement(target: DeviceTarget, rep: &Replacement) -> Option<Regio
         .map(|(k, v)| (k.clone(), fusion_attr_to_wire(v)))
         .collect();
     let has_inplace_accumulator = rep.attrs.iter().any(|(k, v)| {
-        matches!((k.as_str(), v), ("accumulate" | "inplace", AttrVal::Bool(true)))
+        matches!((k.as_str(), v), ("inplace", AttrVal::Bool(true)))
     });
     let plan_req = RegionPlanRequest {
         target,
@@ -2255,7 +2255,7 @@ mod tests {
             smem_per_block_optin: 227 * 1024,
             l2_bytes: 50 * 1024 * 1024,
             driver_ptx_major: 8,
-            driver_ptx_minor: 5,
+            driver_ptx_minor: 6,
         };
         let mut hg = Graph::default();
         let (_, hx) = hg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [32768, 2560])]);
@@ -2305,6 +2305,25 @@ mod tests {
             "wide Hopper 32768x2560x4096 RMS split must be declined by cost gate, got {:?}",
             hplan.replacements
         );
+        // Paired ungated positive proves the wide Hopper graph is structurally admissible and
+        // rejected specifically by the cost gate.
+        let hplan_ungated = rewrite_graph_admitted(
+            &hg,
+            h100_target,
+            &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() },
+        )
+        .unwrap();
+        let ungated_names: Vec<&str> = hplan_ungated
+            .replacements
+            .iter()
+            .map(|r| r.composite_name.as_str())
+            .collect();
+        assert!(
+            ungated_names.contains(&"rime.row_norm_fwd")
+                && ungated_names.contains(&"rime.gemm")
+                && ungated_names.contains(&"rime.grouped_tgmm"),
+            "wide Hopper graph must be structurally admissible without cost gate, got {ungated_names:?}"
+        );
     }
 
     /// Row 20596: MoE `dX_gate + dX_up` (`rime.grouped_gmm` f32 + dead `dX_gate` f32) lowers to
@@ -2347,8 +2366,9 @@ mod tests {
         let rep = &plan_dead.replacements[0];
         assert_eq!(rep.composite_name, "rime.grouped_gmm");
         assert!(
-            rep.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true)),
-            "expected accumulate=true, got {:?}",
+            rep.attrs.iter().any(|(k, v)| k == "accumulate" && *v == AttrVal::Bool(true))
+                && rep.attrs.iter().any(|(k, v)| k == "inplace" && *v == AttrVal::Bool(true)),
+            "expected accumulate=true and inplace=true, got {:?}",
             rep.attrs
         );
         assert!(
@@ -2356,36 +2376,41 @@ mod tests {
             "in-place accumulate must not emit an epilogue hook: {:?}",
             rep.attrs
         );
-        // Verify `plan_region` emits `output_aliases = [ret 0 -> op 3]` even when
-        // `has_inplace_accumulator = false` (post51 compatibility) and when `true` (post52).
+        let make_plan_req = |attrs: Vec<(String, crate::wire::AttrValue)>, has_inplace: bool| RegionPlanRequest {
+            target,
+            composite_name: rep.composite_name.clone(),
+            composite_version: 1,
+            operands: rep
+                .operands
+                .iter()
+                .map(|s| TensorDesc {
+                    dtype: fusion_dtype_to_wire(s.dtype).expect("wire dtype"),
+                    dims: s.composite_dims.clone(),
+                    minor_to_major: row_major_layout(s.composite_dims.len()),
+                })
+                .collect(),
+            results: rep
+                .results
+                .iter()
+                .map(|s| TensorDesc {
+                    dtype: fusion_dtype_to_wire(s.dtype).expect("wire dtype"),
+                    dims: s.composite_dims.clone(),
+                    minor_to_major: row_major_layout(s.composite_dims.len()),
+                })
+                .collect(),
+            attrs,
+            has_inplace_accumulator: has_inplace,
+        };
+        let rep_wire_attrs: Vec<_> = rep
+            .attrs
+            .iter()
+            .map(|(k, v)| (k.clone(), fusion_attr_to_wire(v)))
+            .collect();
+        // With explicit `inplace=true`, `plan_region` emits `output_aliases = [0 -> 3]` whether
+        // the caller also sets `has_inplace_accumulator` or passes only `attrs` (e.g. PJRT).
         for has_inplace in [false, true] {
-            let plan_req = RegionPlanRequest {
-                target,
-                composite_name: rep.composite_name.clone(),
-                composite_version: 1,
-                operands: rep
-                    .operands
-                    .iter()
-                    .map(|s| TensorDesc {
-                        dtype: fusion_dtype_to_wire(s.dtype).expect("wire dtype"),
-                        dims: s.composite_dims.clone(),
-                        minor_to_major: row_major_layout(s.composite_dims.len()),
-                    })
-                    .collect(),
-                results: rep
-                    .results
-                    .iter()
-                    .map(|s| TensorDesc {
-                        dtype: fusion_dtype_to_wire(s.dtype).expect("wire dtype"),
-                        dims: s.composite_dims.clone(),
-                        minor_to_major: row_major_layout(s.composite_dims.len()),
-                    })
-                    .collect(),
-                attrs: rep.attrs.iter().map(|(k, v)| (k.clone(), fusion_attr_to_wire(v))).collect(),
-                has_inplace_accumulator: has_inplace,
-            };
-            let PlanOutcome::Accepted(resp) = plan_region(&plan_req).unwrap() else {
-                panic!("expected accumulate=true grouped_gmm accepted (has_inplace={has_inplace})");
+            let PlanOutcome::Accepted(resp) = plan_region(&make_plan_req(rep_wire_attrs.clone(), has_inplace)).unwrap() else {
+                panic!("expected inplace accumulate grouped_gmm accepted (has_inplace={has_inplace})");
             };
             assert_eq!(
                 resp.output_aliases,
@@ -2393,6 +2418,21 @@ mod tests {
                 "has_inplace={has_inplace}: must alias output 0 onto dX_gate operand 3"
             );
         }
+        // Ordinary out-of-place `accumulate=true` caller (no `inplace=true`, `has_inplace=false`)
+        // must remain valid with `output_aliases == []`.
+        let out_of_place_attrs: Vec<_> = rep_wire_attrs
+            .iter()
+            .filter(|(k, _)| k != "inplace")
+            .cloned()
+            .collect();
+        let PlanOutcome::Accepted(oop_resp) = plan_region(&make_plan_req(out_of_place_attrs, false)).unwrap() else {
+            panic!("ordinary out-of-place accumulate=true grouped_gmm must remain accepted");
+        };
+        assert!(
+            oop_resp.output_aliases.is_empty(),
+            "ordinary out-of-place accumulate=true must not force aliasing, got {:?}",
+            oop_resp.output_aliases
+        );
 
         // Escaping `dX_gate`: must stay out-of-place (`hook`), NOT `accumulate=true`.
         let g_live = build_moe_add(true);
@@ -2409,5 +2449,47 @@ mod tests {
             "live escaping dX_gate should still fuse via epilogue hook: {:?}",
             rep_live.attrs
         );
+
+        // BF16 cancellation witness: `bf16(dot) + dead_bf16_residual` must NEVER erase the
+        // pre-add BF16 rounding into native FP32 `accumulate=true` in either default or accurate mode.
+        for accurate in [false, true] {
+            let mut gb = Graph::default();
+            let (_, a) = gb.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
+            let (_, b) = gb.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
+            let (_, res) = gb.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 256])]);
+            let (_, dot) = gb.push_node(
+                Op::Dot(DotDims {
+                    lhs_batch: vec![],
+                    rhs_batch: vec![],
+                    lhs_contract: vec![1],
+                    rhs_contract: vec![1],
+                }),
+                vec![a[0], b[0]],
+                vec![Shape::new(FusionDtype::Bf16, [256, 256])],
+            );
+            let (_, sum) = gb.push_node(
+                Op::Binary(BinaryOp::Add),
+                vec![dot[0], res[0]],
+                vec![Shape::new(FusionDtype::Bf16, [256, 256])],
+            );
+            gb.outputs = vec![sum[0]];
+            let p = rewrite_graph_admitted(
+                &gb,
+                target,
+                &RewriteOptions { accurate, ..RewriteOptions::default() },
+            )
+            .unwrap();
+            assert_eq!(p.replacements.len(), 1, "accurate={accurate}");
+            let r = &p.replacements[0];
+            assert!(
+                !r.attrs.iter().any(|(k, v)| matches!((k.as_str(), v), ("accumulate" | "inplace", AttrVal::Bool(true)))),
+                "accurate={accurate}: BF16 dot+residual must preserve pre-add BF16 rounding, got {:?}",
+                r.attrs
+            );
+            assert!(
+                r.attrs.iter().any(|(k, _)| k == "hook"),
+                "accurate={accurate}: BF16 dot+residual should fuse via rounding-preserving hook"
+            );
+        }
     }
 }

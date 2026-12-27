@@ -13,7 +13,7 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use rime_ptx::codegen::cost::{gemm_plan_seconds, gemm_plan_seconds_hooked};
+use rime_ptx::codegen::cost::{OperandReadHooks, gemm_plan_seconds, gemm_plan_seconds_hooked};
 use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
 use rime_ptx::codegen::gemm::grouped::{GroupedCall, GroupedGemmSpec, plan_grouped_gmm_called};
 use rime_ptx::codegen::gemm::hooked::{Hooks, Read, Stored};
@@ -713,9 +713,7 @@ fn try_fuse_matmul_inner(
                 e,
                 &acc_region,
                 &acc_blocked,
-                ca,
-                cb,
-                options.accurate || mm.controls.accurate,
+                [ca, cb],
             )
         });
 
@@ -1046,7 +1044,7 @@ fn try_fuse_matmul_inner(
 
             let bare_out_dt = wire_to_gemm_out_dtype(graph.value_shape(mm.out_val).dtype)
                 .unwrap_or(GemmOutputDType::Bf16);
-            let bare_req = GemmPlanRequest { output_dtype: bare_out_dt, ..req };
+            let bare_req = GemmPlanRequest { output_dtype: bare_out_dt, ..base_req };
             let bare_planned_res = try_plan(bare_req, Hooks::default());
             let quoted = bare_planned_res.and_then(|(bare_planned, bare_price_req, bare_is_split)| {
                 let fused_lp = fused_planned.launch_plan.as_ref()?;
@@ -1073,7 +1071,14 @@ fn try_fuse_matmul_inner(
                             / bw_bytes_per_s;
                     (fused_price_req, if fused_is_split { finish_s } else { -finish_s })
                 };
-                let fused_s = gemm_plan_seconds_hooked(&q_fused_req, fused_lp, &target, hooks).ok()??
+                let fused_s = gemm_plan_seconds_hooked(
+                    &q_fused_req,
+                    fused_lp,
+                    &target,
+                    mm.b_kn,
+                    OperandReadHooks::from_hooks(hooks),
+                )
+                .ok()??
                     + finish_delta;
                 let bare_s = gemm_plan_seconds(&bare_price_req, bare_lp, &target, GemmReads::NONE).ok()??;
                 Some((fused_s - bare_s) - unfused_extra_s)
@@ -1133,6 +1138,7 @@ fn try_fuse_matmul_inner(
         }
         if use_inplace_acc {
             attrs.push(("accumulate".to_owned(), AttrVal::Bool(true)));
+            attrs.push(("inplace".to_owned(), AttrVal::Bool(true)));
         } else if let Some(e) = ce {
             attrs.push(("hook".to_owned(), AttrVal::Str(e.hook.program.canonical())));
         }
@@ -1337,7 +1343,6 @@ fn capture_epilogue(
 
 /// Returns the `[M, N]` accumulator operand when `ce` is a pure dead-buffer residual add
 /// `out = dot(A, B) + acc_in` eligible for native in-place `accumulate: true` + `output_aliases`.
-#[allow(clippy::too_many_arguments)]
 fn match_inplace_accumulate(
     graph: &Graph,
     index: &GraphIndex,
@@ -1345,9 +1350,7 @@ fn match_inplace_accumulate(
     ce: &EpilogueCapture,
     region_set: &HashSet<NodeId>,
     blocked_inputs: &[Option<ValueId>],
-    ca: Option<&PrologueCapture>,
-    cb: Option<&PrologueCapture>,
-    accurate: bool,
+    prologues: [Option<&PrologueCapture>; 2],
 ) -> Option<SlotShape> {
     if ce.hook.outputs.len() != 1 || ce.hook.sides.len() != 1 {
         return None;
@@ -1363,7 +1366,7 @@ fn match_inplace_accumulate(
         return None;
     }
     if blocked_inputs.iter().flatten().any(|&v| v == acc_val)
-        || [ca, cb]
+        || prologues
             .into_iter()
             .flatten()
             .any(|p| p.hook.sides.iter().filter_map(|s| s.value).any(|v| v == acc_val))
@@ -1392,13 +1395,9 @@ fn match_inplace_accumulate(
     let HookNode::Binary(HookBinary::Add, lhs, rhs) = nodes[root.index()] else {
         return None;
     };
-    let is_dot_lane = |v: rime_ptx::codegen::hooks::Value| match nodes[v.index()] {
-        HookNode::Lane(0) => true,
-        HookNode::Round(dt, inner) if !accurate && dt == out.dtype => {
-            matches!(nodes[inner.index()], HookNode::Lane(0))
-        }
-        _ => false,
-    };
+    // Require a bare `Lane(0)` (never strip `Round(Lane(0))` inserted for BF16/F16 dots: native
+    // `accumulate=true` adds in FP32 before rounding and would break pre-add cancellation).
+    let is_dot_lane = |v: rime_ptx::codegen::hooks::Value| matches!(nodes[v.index()], HookNode::Lane(0));
     let is_acc_side = |v: rime_ptx::codegen::hooks::Value| matches!(nodes[v.index()], HookNode::Side(0));
     if (is_dot_lane(lhs) && is_acc_side(rhs)) || (is_acc_side(lhs) && is_dot_lane(rhs)) {
         Some(acc_slot.clone())

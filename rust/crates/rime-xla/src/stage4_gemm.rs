@@ -1237,10 +1237,11 @@ fn build_gemm_plan(
                 None => GemmGatherMode::None,
             };
             let accumulate = attrs.take_bool("accumulate", req.has_inplace_accumulator)?;
-            if req.has_inplace_accumulator && !accumulate {
+            let inplace = attrs.take_bool("inplace", false)?;
+            if (req.has_inplace_accumulator || inplace) && !accumulate {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
-                    detail: "has_inplace_accumulator=true requires accumulate=true".into(),
+                    detail: "in-place accumulator aliasing requires accumulate=true".into(),
                 });
             }
             let tiled_scales = attrs.take_bool("tiled_scales", false)?;
@@ -1626,10 +1627,11 @@ fn build_gemm_plan(
             };
             let has_routes = matches!(gather_mode, GemmGatherMode::GatheredRows);
             let accumulate = attrs.take_bool("accumulate", req.has_inplace_accumulator)?;
-            if req.has_inplace_accumulator && !accumulate {
+            let inplace = attrs.take_bool("inplace", false)?;
+            if (req.has_inplace_accumulator || inplace) && !accumulate {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
-                    detail: "has_inplace_accumulator=true requires accumulate=true".into(),
+                    detail: "in-place accumulator aliasing requires accumulate=true".into(),
                 });
             }
             let round_pre_act = attrs.take_bool("round_pre_act", false)?;
@@ -1902,10 +1904,11 @@ fn build_gemm_plan(
                 1
             };
             let accumulate = attrs.take_bool("accumulate", req.has_inplace_accumulator)?;
-            if req.has_inplace_accumulator && !accumulate {
+            let inplace = attrs.take_bool("inplace", false)?;
+            if (req.has_inplace_accumulator || inplace) && !accumulate {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
-                    detail: "has_inplace_accumulator=true requires accumulate=true".into(),
+                    detail: "in-place accumulator aliasing requires accumulate=true".into(),
                 });
             }
             let round_pre_act = attrs.take_bool("round_pre_act", false)?;
@@ -2156,7 +2159,6 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
     if let Some(pair) = pair {
         let output_aliases = match aliases_of(
             req,
-            plan.req,
             &pair.finish.formal_abi,
             Some(&pair.finish_operands),
             plan.composite_name(),
@@ -2196,7 +2198,7 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         Err(EmitError::Plan(reason)) => return rejected(reason),
         Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
     };
-    let output_aliases = match aliases_of(req, plan.req, &planned.formal_abi, None, plan.composite_name()) {
+    let output_aliases = match aliases_of(req, &planned.formal_abi, None, plan.composite_name()) {
         Ok(aliases) => aliases,
         Err(declined) => return Ok(PlanResult::declined(declined)),
     };
@@ -2225,7 +2227,6 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
 /// it in place. Why the call is declined where it asks for an accumulator the launch has none of.
 fn aliases_of(
     req: &RegionPlanRequest,
-    plan_req: GemmPlanRequest,
     abi: &FormalKernelAbi,
     operand_map: Option<&[u32]>,
     name: &str,
@@ -2237,8 +2238,11 @@ fn aliases_of(
             .unwrap_or_else(|| u32::from(rule.arg_index)),
     };
     let mut aliases: Vec<OutputAlias> = abi.allowed_aliases.iter().filter(|rule| rule.required).map(alias).collect();
-    let want_acc_alias =
-        req.has_inplace_accumulator || (plan_req.kind == GemmKernelKind::GroupedGmm && plan_req.accumulate);
+    let want_acc_alias = req.has_inplace_accumulator
+        || matches!(
+            req.attrs.iter().find(|(k, _)| k == "inplace").map(|(_, v)| v),
+            Some(crate::wire::AttrValue::Bool(true))
+        );
     if want_acc_alias && !aliases.iter().any(|a| a.result_index == 0) {
         let Some(rule) = abi.allowed_aliases.iter().find(|rule| rule.ret_index == 0) else {
             return Err(format!("in-place accumulator aliasing unsupported for {name} with current launch plan"));
@@ -2565,8 +2569,39 @@ mod tests {
         assert!(plan.scratch_buffers.is_empty() && launches.len() == 1);
     }
 
+    fn parse_emitted_insts(payload: &CompiledKernelPayload) -> Vec<rime_ptx::codegen::inst::PtxInst> {
+        let CompiledKernelPayload::Ptx(ptx_text) = payload else {
+            panic!("expected PTX payload, got {payload:?}");
+        };
+        let open = ptx_text.find('{').expect("kernel opening brace");
+        let close = ptx_text.rfind('}').expect("kernel closing brace");
+        let lines: Vec<String> = ptx_text[open + 1..close]
+            .lines()
+            .map(str::trim)
+            .filter(|l| {
+                !l.is_empty()
+                    && !l.starts_with("//")
+                    && !l.starts_with(".reg")
+                    && !l.starts_with(".shared")
+                    && !l.starts_with(".local")
+                    && !l.starts_with(".pragma")
+            })
+            .map(str::to_owned)
+            .collect();
+        rime_ptx::codegen::inst::parse_ptx_body(&lines)
+            .expect("emitted PTX body must parse into typed instructions")
+            .into_iter()
+            .filter_map(|stmt| match stmt {
+                rime_ptx::codegen::inst::PtxStmt::Op { inst, .. } => Some(inst),
+                rime_ptx::codegen::inst::PtxStmt::Label(_) => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn rime_gemm_takes_f32_operands_in_tf32_with_b_either_way() {
+        use rime_ptx::codegen::inst::{Elem, PtxInst, Tcgen05Kind};
+
         let b300 = target(10, 3, true, 232_448, 148, 8);
         let h100 = target(9, 0, true, 232_448, 132, 6);
         let a100 = target(8, 0, false, 166_912, 108, 4);
@@ -2583,7 +2618,16 @@ mod tests {
                 let decoded = Stage4GemmPlan::decode(&plan.backend_config).unwrap();
                 assert_eq!(decoded.req.dtype, MmaDType::Tf32, "{tgt:?} {layout}");
                 assert_eq!(decoded.b_kn, layout == "kn", "{tgt:?} {layout}");
-                assert!(!compiled.entry_symbol.is_empty());
+                let insts = parse_emitted_insts(&compiled.payload);
+                let has_tf32_mma = insts.iter().any(|inst| {
+                    matches!(
+                        inst,
+                        PtxInst::MmaSync { a_elem: Elem::Tf32, b_elem: Elem::Tf32, .. }
+                            | PtxInst::WgmmaMma { a_elem: Elem::Tf32, b_elem: Elem::Tf32, .. }
+                            | PtxInst::Tcgen05Mma { kind: Tcgen05Kind::Tf32, .. }
+                    )
+                });
+                assert!(has_tf32_mma, "{tgt:?} {layout} must emit typed TF32 tensor-core MMA");
             }
         }
     }
@@ -3461,8 +3505,28 @@ mod tests {
         bad_wire[len - 4..].copy_from_slice(&0u32.to_le_bytes());
         assert!(Stage4GemmPlan::decode(&bad_wire).is_err());
 
-        // 7. LinearCe & LinearCeMerge `accurate=true` round-trip through RXG4 with distinct
-        //    compiled entries, plus strict RXG4 decode validation of unowned fields.
+        // 7. LinearCe & LinearCeMerge `accurate=true` disables FTZ in typed PTX instructions and
+        //    round-trips through RXG4, plus strict RXG4 decode validation of unowned fields.
+        use rime_ptx::codegen::inst::{PtxInst, ScalarOp};
+        let has_ftz = |payload: &CompiledKernelPayload| {
+            parse_emitted_insts(payload).iter().any(|inst| {
+                matches!(
+                    inst,
+                    PtxInst::Scalar {
+                        op: ScalarOp::Ex2FtzF32 | ScalarOp::Lg2FtzF32 | ScalarOp::RcpFtzF32 | ScalarOp::RsqrtFtzF32,
+                        ..
+                    }
+                )
+            })
+        };
+        let has_non_ftz_exp_or_log = |payload: &CompiledKernelPayload| {
+            parse_emitted_insts(payload).iter().any(|inst| {
+                matches!(
+                    inst,
+                    PtxInst::Scalar { op: ScalarOp::Ex2F32 | ScalarOp::Lg2F32, .. }
+                )
+            })
+        };
         let (lce_acc_plan, lce_acc) = plan_and_compile(
             COMPOSITE_LINEAR_CE,
             b300,
@@ -3480,7 +3544,8 @@ mod tests {
             vec![("accurate".into(), AttrValue::Bool(true))],
             false,
         );
-        assert_ne!(lce_acc.entry_symbol, lce.entry_symbol);
+        assert!(has_ftz(&lce.payload), "default LinearCe uses fast FTZ transcendentals");
+        assert!(!has_ftz(&lce_acc.payload) && has_non_ftz_exp_or_log(&lce_acc.payload), "accurate LinearCe must disable FTZ");
         assert_ne!(lce_acc_plan.backend_config, lce_plan.backend_config);
         let decoded_lce_acc = Stage4GemmPlan::decode(&lce_acc_plan.backend_config).unwrap();
         assert!(decoded_lce_acc.req.accurate);
@@ -3508,7 +3573,8 @@ mod tests {
             ],
             false,
         );
-        assert_ne!(lce_m_acc.entry_symbol, lce_m.entry_symbol);
+        assert!(has_ftz(&lce_m.payload), "default LinearCeMerge uses fast FTZ transcendentals");
+        assert!(!has_ftz(&lce_m_acc.payload) && has_non_ftz_exp_or_log(&lce_m_acc.payload), "accurate LinearCeMerge must disable FTZ");
         let decoded_lce_m_acc = Stage4GemmPlan::decode(&lce_m_acc_plan.backend_config).unwrap();
         assert!(decoded_lce_m_acc.req.accurate);
         assert_eq!(decoded_lce_m_acc.encode().unwrap(), lce_m_acc_plan.backend_config);

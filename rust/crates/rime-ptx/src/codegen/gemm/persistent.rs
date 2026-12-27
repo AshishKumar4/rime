@@ -2931,11 +2931,12 @@ fn plan_dense(
         legalize_gemm_isa_request(spec.target_sm, spec.req, *plan, ef, facts)?;
         Ok(())
     };
-    let (_, mut plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_request_for_layout(
+    let (_, mut plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_request_for_layout_hooked(
         spec.req,
         &facts,
         (spec.b_kn, spec.b_parts),
         hooks.reads(),
+        crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
         admit_plan,
     )?;
     let exec_family = plan.exec_family();
