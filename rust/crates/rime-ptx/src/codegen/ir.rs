@@ -13,14 +13,17 @@ use crate::codegen::inst::{Operand, PtxBody, PtxInst, PtxStmt, Space};
 use crate::codegen::pipeline::Defect;
 use crate::codegen::ratchet::Emitter;
 
-/// Derives a concise, human-readable, PTX-valid kernel entry symbol (`<prefix>_<hash8>`) from a
+/// Derives a concise, human-readable, PTX-valid kernel entry symbol (`<prefix>_<hash12>`) from a
 /// short descriptive prefix (e.g. `rime_gemm_bf16`, `rime_rows_rmsnorm_fwd_bf16`) and the full
-/// canonical specialization key, preserving BLAKE3 uniqueness across all kernel variants without
-/// multi-flag symbol soup.
+/// canonical specialization key, preserving 48-bit BLAKE3 uniqueness across all kernel variants
+/// without multi-flag symbol soup.
 pub fn kernel_symbol(prefix: &str, specialization_key: &str) -> String {
     let digest = blake3::hash(specialization_key.as_bytes());
     let b = digest.as_bytes();
-    format!("{prefix}_{:02x}{:02x}{:02x}{:02x}", b[0], b[1], b[2], b[3])
+    format!(
+        "{prefix}_{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5]
+    )
 }
 
 /// PTX scalar storage type.
@@ -1113,7 +1116,7 @@ mod kernel_symbol_tests {
         let a = kernel_symbol("rime_gemm_bf16", "rime_gemm_s4_bf16_bf16_plain_none_clc_sm_103a");
         let b = kernel_symbol("rime_gemm_bf16", "rime_gemm_s4_bf16_bf16_swiglu_none_clc_sm_103a");
         assert!(a.starts_with("rime_gemm_bf16_"), "{a}");
-        assert_eq!(a.len(), "rime_gemm_bf16_".len() + 8);
+        assert_eq!(a.len(), "rime_gemm_bf16_".len() + 12);
         assert!(a.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
         assert_eq!(a, kernel_symbol("rime_gemm_bf16", "rime_gemm_s4_bf16_bf16_plain_none_clc_sm_103a"));
         assert_ne!(a, b);
