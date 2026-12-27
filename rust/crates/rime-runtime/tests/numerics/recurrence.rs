@@ -255,7 +255,7 @@ fn a_recurrence_by_chunks_goes_back_to_its_gradients() {
     }
     decays.iter_mut().for_each(|decay| *decay *= std::f64::consts::LN_2);
 
-    let spec = |kind| ChunkRecurrenceBwdSpec {
+    let spec = |kind, token_tape| ChunkRecurrenceBwdSpec {
         target_sm,
         io_dtype: ReductionIoDType::Bf16,
         requested_key_heads: KEY_HEADS as u32,
@@ -264,7 +264,7 @@ fn a_recurrence_by_chunks_goes_back_to_its_gradients() {
         slots: ChunkSlots::NONE,
         gated: false,
         readout: ChunkReadout::After,
-        token_tape: false,
+        token_tape,
         score_tape: false,
         wide: false,
         own: false,
@@ -298,31 +298,38 @@ fn a_recurrence_by_chunks_goes_back_to_its_gradients() {
     let exponents: Vec<f32> =
         (0..TOKENS * VALUE_HEADS).map(|at| left(at % VALUE_HEADS, at / VALUE_HEADS % SIDE) as f32).collect();
     let exponents = gpu.from_host(&mut stream, BufferDType::F32, &tokens[..3], &exponents).unwrap();
-    // Each chunk's entering state (`ChunkFwdH`'s), the first chunk's the entering state.
+    // Each chunk's entering state (`ChunkFwdH`'s), the first chunk's the entering state, on a tape of fp32 or, as
+    // the tensor cores read it, of the tokens' dtype: the states' and the adjoints' alike.
     let entering: Vec<f32> = entering.iter().map(|x| *x as f32).collect();
-    let entering = gpu.from_host(&mut stream, BufferDType::F32, &states, &entering).unwrap();
-    let back = emit_recurrence_chunk_bwd_dq_dh_ptx(spec(RecurrenceKernelKind::ChunkBwdDqDh)).unwrap();
-    let state = gpu.zeros(&mut stream, BufferDType::F32, &states).unwrap();
-    let first = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, VALUE_HEADS, SIDE, SIDE])).unwrap();
-    let [of_q, of_k, of_v] = [(); 3].map(|()| gpu.zeros(&mut stream, BufferDType::Bf16, &tokens).unwrap());
-    let launch = load(&gpu, &back).launch(&[&q, &k, &cotangent, &exponents], &[&state, &first, &of_v], &[]);
-    stream.run(launch.unwrap()).unwrap();
-    let each = emit_recurrence_chunk_bwd_wy_key_ptx(spec(RecurrenceKernelKind::ChunkBwdWyKey)).unwrap();
-    let of_exponents = gpu.zeros(&mut stream, BufferDType::F32, &tokens[..3]).unwrap();
-    let launch = load(&gpu, &each).launch(
-        &[&q, &k, &v, &cotangent, &entering, &state, &exponents],
-        &[&of_q, &of_k, &of_exponents],
-        &[],
-    );
-    stream.run(launch.unwrap()).unwrap();
-    for (name, got, want) in [
-        ("states", &state, &into_state),
-        ("entering state", &first, &into_first),
-        ("values", &of_v, &dv),
-        ("queries", &of_q, &dq),
-        ("keys", &of_k, &dk),
-        ("decays", &of_exponents, &decays),
-    ] {
-        assert_near(name, &values(&mut stream, got), want, 0.02);
+    for (token_tape, tape) in [(false, BufferDType::F32), (true, BufferDType::Bf16)] {
+        let entering = if token_tape {
+            upload(&gpu, &mut stream, &states, &entering)
+        } else {
+            gpu.from_host(&mut stream, tape, &states, &entering).unwrap()
+        };
+        let back = emit_recurrence_chunk_bwd_dq_dh_ptx(spec(RecurrenceKernelKind::ChunkBwdDqDh, token_tape)).unwrap();
+        let state = gpu.zeros(&mut stream, tape, &states).unwrap();
+        let first = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[1, VALUE_HEADS, SIDE, SIDE])).unwrap();
+        let [of_q, of_k, of_v] = [(); 3].map(|()| gpu.zeros(&mut stream, BufferDType::Bf16, &tokens).unwrap());
+        let launch = load(&gpu, &back).launch(&[&q, &k, &cotangent, &exponents], &[&state, &first, &of_v], &[]);
+        stream.run(launch.unwrap()).unwrap();
+        let each = emit_recurrence_chunk_bwd_wy_key_ptx(spec(RecurrenceKernelKind::ChunkBwdWyKey, token_tape)).unwrap();
+        let of_exponents = gpu.zeros(&mut stream, BufferDType::F32, &tokens[..3]).unwrap();
+        let launch = load(&gpu, &each).launch(
+            &[&q, &k, &v, &cotangent, &entering, &state, &exponents],
+            &[&of_q, &of_k, &of_exponents],
+            &[],
+        );
+        stream.run(launch.unwrap()).unwrap();
+        for (name, got, want) in [
+            ("states", &state, &into_state),
+            ("entering state", &first, &into_first),
+            ("values", &of_v, &dv),
+            ("queries", &of_q, &dq),
+            ("keys", &of_k, &dk),
+            ("decays", &of_exponents, &decays),
+        ] {
+            assert_near(&format!("{name} (token tape {token_tape})"), &values(&mut stream, got), want, 0.02);
+        }
     }
 }
