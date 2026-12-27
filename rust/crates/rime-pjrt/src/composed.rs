@@ -1041,7 +1041,7 @@ impl Maker<'_> {
 
     /// Each matrix or column in its own units, so squaring entries for
     /// a norm does not overflow. Zero needs no change of units.
-    fn normalized(&mut self, a: Value, batch: usize) -> (Value, Value) {
+    fn scaled_by_max(&mut self, a: Value, batch: usize) -> (Value, Value) {
         let Shape { element, dims } = self.shape(a);
         let real = element.part();
         let magnitude = self.op(Op::Unary(Unary::Abs), &[a], real, &dims);

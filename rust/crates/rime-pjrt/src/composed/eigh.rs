@@ -55,7 +55,7 @@ impl Maker<'_> {
         }
 
         let real = element.part();
-        let (mut a, scale) = self.normalized(a, row);
+        let (mut a, scale) = self.scaled_by_max(a, row);
 
         // An odd matrix receives a zero row and column. Every rotation
         // involving that column is the identity, including at zero eigenvalues.

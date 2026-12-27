@@ -42,7 +42,7 @@ impl Maker<'_> {
         let zero = self.all(element, &dims, 0);
         let tail = self.select(below, x, zero);
         let active = self.select(diagonal, x, tail);
-        let (scaled, scale) = self.normalized(active, row);
+        let (scaled, scale) = self.scaled_by_max(active, row);
         let alpha = self.line(scaled, row, j);
         let re = self.convert(alpha, real);
         let squares = self.conjugate(scaled);
