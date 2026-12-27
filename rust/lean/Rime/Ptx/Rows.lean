@@ -698,12 +698,11 @@ private theorem sinkhorn_replay_rounds_spec
       step
 
 private theorem sinkhorn_fits_two_spec
+    (o : Option Std.U32)
     (tot threads live_regs : Std.U32)
     (facts : codegen.legalize.NvidiaTargetFacts)
     (hth_pos : 1 ≤ threads.val) :
-    (do
-      let o ← codegen.rows.plan.cta_smem_cap facts 2#u32
-      match o with
+    (match o with
       | none => ok false
       | some cap =>
         if tot ≤ cap then
@@ -718,7 +717,6 @@ private theorem sinkhorn_fits_two_spec
           else ok false
         else ok false) ⦃ b =>
       b = true → live_regs.val ≤ facts.block_registers.val / (threads.val * 2) ⦄ := by
-  step as ⟨o, _⟩
   cases o with
   | none => simp only [WP.spec_ok]; intro h; cases h
   | some cap =>
@@ -1094,7 +1092,8 @@ theorem derive_sinkhorn_plan_spec
                          else if backward = true then 5 * (dim.val * dim.val) + 2 * dim.val
                          else dim.val * dim.val) + kept_checkpoints.val * (dim.val * dim.val) := by
                       rw [hptf, hbf_val, hwf_eq, hi1, hhh]
-                    apply WP.spec_bind (sinkhorn_fits_two_spec smem_bytes threads live_regs facts (by omega))
+                    step as ⟨o6, _⟩
+                    apply WP.spec_bind (sinkhorn_fits_two_spec o6 smem_bytes threads live_regs facts (by omega))
                     intro fits_two hft_reg
                     cases fits_two
                     · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok, SinkhornPlanOk]
