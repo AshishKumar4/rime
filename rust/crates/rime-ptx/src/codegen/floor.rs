@@ -102,12 +102,27 @@ pub struct Serial<'a> {
     pub quoted: u128,
 }
 
+/// The two independent terms of a serial plan's hardware bound.
+#[derive(Debug, Clone, Copy)]
+pub struct SerialBound<'a> {
+    pub gpu: &'a str,
+    pub external_bytes: u128,
+    pub dram_cycles: u128,
+    pub launch_cycles: u128,
+}
+
+impl SerialBound<'_> {
+    pub fn cycles(&self) -> u128 {
+        self.launch_cycles.max(self.dram_cycles)
+    }
+}
+
 impl Serial<'_> {
     /// NV.Bounds.planCycles for an initially cold device. Every byte
     /// read before any write must have reached the device at least
     /// once. With no cross-launch alias map, earlier writes can account
     /// for at most their total size (`Rime.Flight.external_reads`).
-    pub fn cold_cycles(&self) -> Result<u128, String> {
+    pub fn cold_bound(&self) -> Result<SerialBound<'_>, String> {
         let first = self.launches.first().ok_or("the sequence has no launch")?;
         let mut cycles = 0u128;
         let mut written = 0u128;
@@ -126,7 +141,12 @@ impl Serial<'_> {
             dram_bytes: incoming,
             ..WorkloadDemands::default()
         }).map_err(|e| e.to_string())?;
-        Ok(cycles.max(memory.cycles().map_err(|e| e.to_string())?))
+        Ok(SerialBound {
+            gpu: &first.bound.gpu,
+            external_bytes: incoming,
+            dram_cycles: memory.cycles().map_err(|e| e.to_string())?,
+            launch_cycles: cycles,
+        })
     }
 }
 
@@ -135,8 +155,8 @@ impl Serial<'_> {
 /// graph in which any of a row's launches may overlap.
 pub fn certify_serial(choices: &[Serial<'_>], selected: usize) -> Result<Choice, String> {
     check_rows(choices.iter().map(|choice| {
-        let floor = choice.cold_cycles()?;
-        Ok((choice.launches[0].bound.gpu.as_str(), floor, choice.quoted))
+        let bound = choice.cold_bound()?;
+        Ok((bound.gpu, bound.cycles(), choice.quoted))
     }), selected)
 }
 

@@ -6139,7 +6139,13 @@ mod tests {
             Serial { launches: &[&whole], quoted: quote(direct) },
             Serial { launches: &[&sums, &finish], quoted: quote(split) + quote(merge) },
         ];
-        let dram = sku.dram.unwrap().capacity.min_cycles(u128::from(whole.work.read_bytes)).unwrap();
+        let bytes = (1 + 72) * 200 * 2;
+        let memory = sku.dram.as_ref().unwrap().capacity;
+        let dram = memory.min_cycles(bytes).unwrap();
+        for candidate in &alternatives {
+            let bound = candidate.cold_bound().unwrap();
+            assert_eq!((bound.external_bytes, bound.dram_cycles), (bytes, dram));
+        }
         let single = whole.bound.cycles().unwrap().max(dram);
         let joined = (sums.bound.cycles().unwrap() + finish.bound.cycles().unwrap()).max(dram);
         let prices = [single.max(alternatives[0].quoted), joined.max(alternatives[1].quoted)];
@@ -6147,6 +6153,20 @@ mod tests {
         let choice = certify_serial(&alternatives, best).unwrap();
         assert_eq!(choice.rows, [(single, prices[0]), (joined, prices[1])]);
         assert_eq!(choice.lower, single.min(joined));
+        // The second projection consumes y and a larger weight
+        // matrix. At most y's bytes came from the earlier launch.
+        let next = SplitKGemvSpec {
+            req: GemmPlanRequest { k: 72, n: 512, ..direct.req }, ..direct
+        };
+        let projection = evidence(
+            emit_splitk_gemv_ptx(next).unwrap(), &[y, buf2(BufferDType::Bf16, 512, 72)],
+            buf2(BufferDType::Bf16, 1, 512),
+        );
+        let two = Serial { launches: &[&whole, &projection], quoted: quote(direct) + quote(next) };
+        let bound = two.cold_bound().unwrap();
+        let weights = 512 * 72 * 2;
+        assert_eq!(bound.external_bytes, weights);
+        assert_eq!(bound.dram_cycles, memory.min_cycles(weights).unwrap());
     }
 
     #[test]
