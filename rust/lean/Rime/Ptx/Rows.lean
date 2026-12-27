@@ -545,13 +545,17 @@ private theorem sinkhorn_checkpoint_schedule_spec
     · simp only [hlt, ↓reduceIte, WP.spec_ok]; exact ⟨by scalar_tac, le_refl _⟩
   apply WP.spec_bind huk_spec
   intro used_kept ⟨huk_mk, huk_r⟩
-  by_cases huk0 : used_kept = 0#u32
-  · simp only [huk0, ↓reduceIte, WP.spec_ok]
+  step as ⟨i, hi⟩
+  simp only [lift, bind_ok]
+  have hdiv := U32.checked_div_bv_spec i used_kept
+  cases hq : U32.checked_div i used_kept with
+  | none =>
+    simp only [WP.spec_ok]
     exact ⟨by simp, hr_pos, fun hpos => by scalar_tac⟩
-  · simp only [huk0, ↓reduceIte]
+  | some i1 =>
+    simp only [hq] at hdiv
+    obtain ⟨huk_nz, hi1, -⟩ := hdiv
     have huk_pos : 1 ≤ used_kept.val := by scalar_tac
-    step as ⟨i, hi⟩
-    step as ⟨i1, hi1⟩
     have hi1_le : i1.val ≤ i.val := by rw [hi1]; exact Nat.div_le_self _ _
     have hr_u32 : rounds.val ≤ U32.max := by scalar_tac
     have hst_fit : i1.val + 1 ≤ U32.max := by omega

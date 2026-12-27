@@ -4056,28 +4056,101 @@ mod tests {
                 got_msq[r]
             );
         }
+        // Exact producer `msq` parity witness: aligned BF16 width 64 (`row_bytes <= 512`,
+        // `warp_per_row`), `accurate=true`, `x[0]=1`, `x[2]=x[3]=2^-12`, rest zero, `eps=1e-6`.
+        // `Plain` and `StatsOnly(emit_msq=true)` must share the warp reduction order and emit
+        // bit-identical `msq` (a serial 8-element CTA sum would lose `2^-23` and differ by `2^-29`).
+        let mut cancel_row = vec![0.0f32; cols];
+        cancel_row[0] = 1.0;
+        cancel_row[2] = f32::from_bits(0x3980_0000); // 2^-12 (exact in BF16)
+        cancel_row[3] = f32::from_bits(0x3980_0000);
+        let plain_w64_spec = RowNormSpec {
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: true,
+            accurate: true,
+            threads_per_block: 128,
+            ..base
+        };
+        let stats_w64_spec = RowNormSpec {
+            epilogue: RowNormEpilogue::StatsOnly,
+            has_weight: false,
+            accurate: true,
+            threads_per_block: 128,
+            ..base
+        };
+        let plain_w64 = emit_row_norm_fwd_ptx_with_operands(
+            plain_w64_spec,
+            RowNormOperands::default(),
+            facts,
+        )
+        .unwrap();
+        let stats_w64 = emit_row_norm_fwd_ptx_with_operands(stats_w64_spec, msq_ops, facts).unwrap();
+        assert_eq!(plain_w64.smem_bytes, 0);
+        assert_eq!(stats_w64.smem_bytes, 0);
+        let plain_w64_res = run_ptx_grid(
+            &plain_w64.ptx_text,
+            [1, 1],
+            plain_w64.threads_per_block,
+            plain_w64.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_y", ParamVal::Buf(1)),
+                ("p_stat0", ParamVal::Buf(2)),
+                ("p_w", ParamVal::Buf(3)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+                ("p_eps", ParamVal::U32(eps.to_bits())),
+            ],
+            vec![bf16_bytes(&cancel_row), vec![0u8; cols * 2], vec![0u8; 4], bf16_bytes(&w)],
+        );
+        let stats_w64_res = run_ptx_grid(
+            &stats_w64.ptx_text,
+            [1, 1],
+            stats_w64.threads_per_block,
+            stats_w64.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_stat0", ParamVal::Buf(1)),
+                ("p_stat1", ParamVal::Buf(2)),
+                ("p_rows", ParamVal::U32(1)),
+                ("p_cols", ParamVal::U32(cols as u32)),
+                ("p_eps", ParamVal::U32(eps.to_bits())),
+            ],
+            vec![bf16_bytes(&cancel_row), vec![0u8; 4], vec![0u8; 4]],
+        );
+        let plain_cancel_msq = read_f32s(&plain_w64_res.buffers[2])[0];
+        let stats_cancel_msq = read_f32s(&stats_w64_res.buffers[2])[0];
+        assert_eq!(
+            stats_cancel_msq.to_bits(),
+            plain_cancel_msq.to_bits(),
+            "StatsOnly(emit_msq=true) must match Plain msq bit-for-bit on width-64 cancellation: got {stats_cancel_msq:#?} ({:#010x}) vs plain {plain_cancel_msq:#?} ({:#010x})",
+            stats_cancel_msq.to_bits(),
+            plain_cancel_msq.to_bits(),
+        );
         assert!(emit_row_norm_fwd_ptx_with_operands(full_spec, msq_ops, facts).is_err());
         assert!(emit_row_norm_bwd_ptx_with_operands(base, msq_ops, facts).is_err());
 
-        // 7. Forward `gated_read` with `streams_prologue` must round the prologue output to its
-        //    declared BF16 dtype before multiplying by `logistic(up)`, matching materialized
+        // 7. Forward and backward `gated_read` with `streams_prologue` fed by the actual
+        //    `StatsOnly(emit_msq=true)` producer (`rsqrt(msq)`) must round the prologue output to
+        //    its declared BF16 dtype before multiplying by `logistic(up)`, matching materialized
         //    `row_norm_fwd(Plain)` -> `gated_read` bit-for-bit at a BF16 rounding boundary
-        //    (`x = [1, 1, 3, 5]`, unit weight, `inv = 1/3`, `up = 0` -> `0.1669921875`, not
+        //    (`x = [1, 1, 3, 5]`, unit weight, `msq = 9`, `up = 0` -> `0.1669921875`, not
         //    unrounded `0.16666667`) across both contiguous (`run_cols=0`) and interleaved
         //    (`run_cols=2`) read layouts.
-        use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index};
+        use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index, Unary};
         let gr_rows = 1usize;
         let gr_ways = 4usize;
         let gr_cols = 4usize;
         let gr_wcols = gr_ways * gr_cols;
         let mut hb = Builder::new(1);
         let lane0 = hb.lane(0).unwrap();
-        let inv_side = hb
+        let msq_side = hb
             .side(
                 HookDtype::F32,
                 Index { group: false, row: Axis::EACH, col: Axis::Block(gr_cols as u16) },
             )
             .unwrap();
+        let inv_val = hb.unary(Unary::Rsqrt, msq_side).unwrap();
         let sc_side = hb
             .side(
                 HookDtype::Bf16,
@@ -4087,7 +4160,7 @@ mod tests {
         let one = hb.constant(1.0).unwrap();
         let sc_add = hb.binary(Binary::Add, sc_side, one).unwrap();
         let sc_p1 = hb.round(HookDtype::Bf16, sc_add).unwrap();
-        let x_inv = hb.binary(Binary::Mul, lane0, inv_side).unwrap();
+        let x_inv = hb.binary(Binary::Mul, lane0, inv_val).unwrap();
         let normed = hb.binary(Binary::Mul, x_inv, sc_p1).unwrap();
         hb.output(normed, HookDtype::Bf16).unwrap();
         let gr_prog = hb.finish().unwrap();
@@ -4144,10 +4217,34 @@ mod tests {
             ],
         );
         let mat_y_bytes = mat_norm_res.buffers[1].clone();
-        let gr_inv_bytes: Vec<u8> = vec![1.0f32 / 3.0; gr_ways]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
+        let split_norm_spec = RowNormSpec {
+            epilogue: RowNormEpilogue::StatsOnly,
+            has_weight: false,
+            weight_offset: false,
+            weight_period: 1,
+            ..mat_norm_spec
+        };
+        let split_norm = emit_row_norm_fwd_ptx_with_operands(split_norm_spec, msq_ops, facts).unwrap();
+        let split_norm_res = run_ptx_grid(
+            &split_norm.ptx_text,
+            [gr_ways as u32, 1],
+            split_norm.threads_per_block,
+            split_norm.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_stat0", ParamVal::Buf(1)),
+                ("p_stat1", ParamVal::Buf(2)),
+                ("p_rows", ParamVal::U32(gr_ways as u32)),
+                ("p_cols", ParamVal::U32(gr_cols as u32)),
+                ("p_eps", ParamVal::U32(0.0f32.to_bits())),
+            ],
+            vec![bf16_bytes(&gr_x), vec![0u8; gr_ways * 4], vec![0u8; gr_ways * 4]],
+        );
+        assert_eq!(
+            split_norm_res.buffers[2], mat_norm_res.buffers[2],
+            "StatsOnly(emit_msq=true) producer msq must match Plain row_norm_fwd bit-for-bit"
+        );
+        let gr_inv_bytes = split_norm_res.buffers[2].clone();
 
         for &(run_cols, up_dt, out_dt) in &[
             (0u32, ReductionIoDType::F32, ReductionIoDType::F32),
@@ -4225,6 +4322,97 @@ mod tests {
             assert_eq!(
                 fused_res.buffers[4], plain_res.buffers[2],
                 "gated_read streams_prologue must match materialized row_norm_fwd->gated_read bit-for-bit (run_cols={run_cols}, up={up_dt:?}, out={out_dt:?})"
+            );
+            // Backward `gated_read` with `streams_prologue` + `has_other` must match materialized
+            // `row_norm_fwd -> gated_read(backward=true)` bit-for-bit for both `d_up` and `d_streams`.
+            let bwd_spec = GatedReadSpec { backward: true, has_other: true, ..gr_spec };
+            let plain_bwd = emit_gated_read_ptx_with_facts(bwd_spec, GatedReadHooks::default(), facts).unwrap();
+            let fused_bwd = emit_gated_read_ptx_with_facts(
+                bwd_spec,
+                GatedReadHooks { streams_prologue: Some(&gr_prog), cotangent: None },
+                facts,
+            )
+            .unwrap();
+            let dr_f32: Vec<f32> = (0..gr_rows * gr_cols)
+                .map(|i| ((i as f32) * 0.21 - 0.5).sin() * 0.75)
+                .collect();
+            let dr_bytes = if matches!(out_dt, ReductionIoDType::F32) {
+                f32_bytes(&dr_f32)
+            } else {
+                bf16_bytes(&dr_f32)
+            };
+            let oth_bytes = bf16_bytes(
+                &(0..gr_rows * gr_wcols)
+                    .map(|i| ((i as f32) * 0.13 + 0.2).cos() * 0.5)
+                    .collect::<Vec<_>>(),
+            );
+            let up_bwd_f32: Vec<f32> = (0..gr_rows * gr_wcols)
+                .map(|i| ((i as f32) * 0.17 - 0.3).sin() * 1.1)
+                .collect();
+            let up_bwd_bytes = if matches!(up_dt, ReductionIoDType::F32) {
+                f32_bytes(&up_bwd_f32)
+            } else {
+                bf16_bytes(&up_bwd_f32)
+            };
+            let plain_bwd_res = run_ptx_grid(
+                &plain_bwd.ptx_text,
+                [gr_rows as u32, 1],
+                plain_bwd.threads_per_block,
+                plain_bwd.smem_bytes,
+                &[
+                    ("p_up", ParamVal::Buf(0)),
+                    ("p_streams", ParamVal::Buf(1)),
+                    ("p_dread", ParamVal::Buf(2)),
+                    ("p_other", ParamVal::Buf(3)),
+                    ("p_dup", ParamVal::Buf(4)),
+                    ("p_dstreams", ParamVal::Buf(5)),
+                    ("p_rows", ParamVal::U32(gr_rows as u32)),
+                    ("p_cols", ParamVal::U32(gr_cols as u32)),
+                ],
+                vec![
+                    up_bwd_bytes.clone(),
+                    mat_y_bytes.clone(),
+                    dr_bytes.clone(),
+                    oth_bytes.clone(),
+                    vec![0xFFu8; up_bwd_bytes.len()],
+                    vec![0xFFu8; mat_y_bytes.len()],
+                ],
+            );
+            let fused_bwd_res = run_ptx_grid(
+                &fused_bwd.ptx_text,
+                [gr_rows as u32, 1],
+                fused_bwd.threads_per_block,
+                fused_bwd.smem_bytes,
+                &[
+                    ("p_up", ParamVal::Buf(0)),
+                    ("p_streams", ParamVal::Buf(1)),
+                    ("p_dread", ParamVal::Buf(2)),
+                    ("p_other", ParamVal::Buf(3)),
+                    ("p_hook_a0", ParamVal::Buf(4)),
+                    ("p_hook_a1", ParamVal::Buf(5)),
+                    ("p_dup", ParamVal::Buf(6)),
+                    ("p_dstreams", ParamVal::Buf(7)),
+                    ("p_rows", ParamVal::U32(gr_rows as u32)),
+                    ("p_cols", ParamVal::U32(gr_cols as u32)),
+                ],
+                vec![
+                    up_bwd_bytes,
+                    bf16_bytes(&gr_x),
+                    dr_bytes,
+                    oth_bytes,
+                    gr_inv_bytes.clone(),
+                    bf16_bytes(&gr_sc),
+                    vec![0xFFu8; gr_rows * gr_wcols * (up_dt.element_bytes() as usize)],
+                    vec![0xFFu8; mat_y_bytes.len()],
+                ],
+            );
+            assert_eq!(
+                fused_bwd_res.buffers[6], plain_bwd_res.buffers[4],
+                "gated_read bwd streams_prologue d_up must match bit-for-bit (run_cols={run_cols}, up={up_dt:?}, out={out_dt:?})"
+            );
+            assert_eq!(
+                fused_bwd_res.buffers[7], plain_bwd_res.buffers[5],
+                "gated_read bwd streams_prologue d_streams must match bit-for-bit (run_cols={run_cols}, up={up_dt:?}, out={out_dt:?})"
             );
             if matches!(out_dt, ReductionIoDType::F32) {
                 let got_f32 = read_f32s(&fused_res.buffers[4]);
@@ -6414,5 +6602,112 @@ mod tests {
         let unw_plan =
             super::norm::derive_row_norm_bwd_plan(spec_unw, RowNormPriceOpts::default(), sm90).unwrap();
         assert!(unw_plan.warp_per_row && unw_plan.wpr_multi_elems.is_none());
+    }
+
+    #[test]
+    fn radix_topk_mask_output_unifies_pass4_across_aligned_and_tail_widths() {
+        use crate::codegen::machine::launch::{ParamVal, f32_bytes, run_ptx_grid};
+
+        // 1. Large K=8192 `mask_output=true` with `has_keep=true` must emit and pass full
+        //    protocol audit across Hopper/Blackwell (no unreachable duplicate scalar ballot loop).
+        for sm in [TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a] {
+            let _ = emit_top_k_mask_ptx(TopKMaskSpec {
+                target_sm: sm,
+                io_dtype: ReductionIoDType::F32,
+                top_k: 8192,
+                emit_indices: false,
+                emit_values: false,
+                has_keep: true,
+                mask_output: true,
+                uses_pdl: false,
+                threads_per_block: 0,
+            })
+            .expect("radix top_k_mask k=8192 mask_output must pass audit");
+        }
+
+        // 2. Behavioral PTX evaluation for 3-byte tail without `keep` (`cols=67, k=17`) and
+        //    1-byte tail with `keep` (`cols=73, k=17`) under ties and `mask_output=true`.
+        for (cols, top_k, has_keep) in [(67usize, 17usize, false), (73usize, 17usize, true)] {
+            let rows = 2usize;
+            let kern = emit_top_k_mask_ptx(TopKMaskSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::F32,
+                top_k: top_k as u32,
+                emit_indices: false,
+                emit_values: false,
+                has_keep,
+                mask_output: true,
+                uses_pdl: false,
+                threads_per_block: 64,
+            })
+            .expect("radix top_k_mask behavioral witness must emit");
+            let mut logits = vec![0.0f32; rows * cols];
+            let mut keep = vec![1u8; rows * cols];
+            for r in 0..rows {
+                for c in 0..cols {
+                    logits[r * cols + c] = match (c + r * 5) % 7 {
+                        0 => 5.0,
+                        1 => 2.0,
+                        2 => -1.5,
+                        3 => 2.0,
+                        4 => 0.0,
+                        5 => 5.0,
+                        _ => 1.0,
+                    };
+                    if has_keep && (c + r) % 9 == 0 {
+                        keep[r * cols + c] = 0;
+                    }
+                }
+                logits[r * cols + cols - 1] = 5.0;
+                keep[r * cols + cols - 1] = 1;
+            }
+            let res = if has_keep {
+                run_ptx_grid(
+                    &kern.ptx_text,
+                    [rows as u32, 1],
+                    kern.threads_per_block,
+                    kern.smem_bytes,
+                    &[
+                        ("p_logits", ParamVal::Buf(0)),
+                        ("p_keep", ParamVal::Buf(1)),
+                        ("p_masked", ParamVal::Buf(2)),
+                        ("p_rows", ParamVal::U32(rows as u32)),
+                        ("p_cols", ParamVal::U32(cols as u32)),
+                    ],
+                    vec![f32_bytes(&logits), keep.clone(), vec![0xAAu8; rows * cols]],
+                )
+            } else {
+                run_ptx_grid(
+                    &kern.ptx_text,
+                    [rows as u32, 1],
+                    kern.threads_per_block,
+                    kern.smem_bytes,
+                    &[
+                        ("p_logits", ParamVal::Buf(0)),
+                        ("p_masked", ParamVal::Buf(1)),
+                        ("p_rows", ParamVal::U32(rows as u32)),
+                        ("p_cols", ParamVal::U32(cols as u32)),
+                    ],
+                    vec![f32_bytes(&logits), vec![0xAAu8; rows * cols]],
+                )
+            };
+            let got = &res.buffers[if has_keep { 2 } else { 1 }];
+            for r in 0..rows {
+                let mut eligible: Vec<(f32, usize)> = (0..cols)
+                    .filter(|&c| !has_keep || keep[r * cols + c] != 0)
+                    .map(|c| (logits[r * cols + c], c))
+                    .collect();
+                eligible.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let mut exp = vec![0u8; cols];
+                for &(_, c) in eligible.iter().take(top_k) {
+                    exp[c] = 1;
+                }
+                assert_eq!(
+                    &got[r * cols..(r + 1) * cols],
+                    &exp[..],
+                    "radix top_k_mask mismatch for cols={cols} k={top_k} has_keep={has_keep} row={r}"
+                );
+            }
+        }
     }
 }
