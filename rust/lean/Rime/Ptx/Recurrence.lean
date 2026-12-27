@@ -373,18 +373,6 @@ private theorem rec_from_residual_err {T E : Type} (e : E) :
   simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual,
     core.convert.FromSame.from]
 
-private theorem rec_u32_checked_add_some {a b r : U32} (h : U32.checked_add a b = some r) :
-    r.val = a.val + b.val := by
-  have hs := U32.checked_add_bv_spec a b
-  rw [h] at hs
-  exact hs.2.1
-
-private theorem rec_u32_checked_mul_some {a b r : U32} (h : U32.checked_mul a b = some r) :
-    r.val = a.val * b.val := by
-  have hs := U32.checked_mul_bv_spec a b
-  rw [h] at hs
-  exact hs.2.1
-
 private theorem rec_u64_checked_mul_some {a b r : U64} (h : U64.checked_mul a b = some r) :
     r.val = a.val * b.val := by
   have hs := U64.checked_mul_bv_spec a b
@@ -1317,7 +1305,7 @@ private theorem rec_operand_bytes (dtype : codegen.ir.MmaDType) (rows cols : U32
   | none => simp only [WP.spec_ok]
   | some e =>
     dsimp only
-    have he := rec_u32_checked_mul_some hm
+    have he := ptx_u32_checked_mul_some hm
     apply WP.spec_bind (rec_checked_tile_bytes_spec dtype e)
     intro o ho
     cases o with
@@ -1493,7 +1481,7 @@ private theorem chunked_threads_spec (family : codegen.legalize.NvidiaIsaFamily)
     step as ⟨q, hq⟩
     try (step as ⟨i, hi⟩)
     intro t ht
-    have ht' := rec_u32_checked_mul_some ht
+    have ht' := ptx_u32_checked_mul_some ht
     simp_all [chunkedThreads]
 
 /-- `derive_chunked_recurrence_resources` never panics and certifies exact `ChunkedFamilyTilesOk`,
@@ -1593,7 +1581,7 @@ theorem derive_chunked_recurrence_resources_spec
             | none => simp only [WP.spec_ok]
             | some v =>
               dsimp only
-              have hv := rec_u32_checked_add_some ha
+              have hv := ptx_u32_checked_add_some ha
               step as ⟨r2, hr2⟩
               cases r2 with
               | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
@@ -1662,7 +1650,7 @@ theorem derive_chunked_recurrence_resources_spec
               | some v =>
                 apply hlift_opt
                 dsimp only
-                have hv := rec_u32_checked_mul_some hm
+                have hv := ptx_u32_checked_mul_some hm
                 apply WP.spec_mono (htmem_tail v)
                 intro r hr; cases r with
                 | Err _ => trivial
@@ -2967,7 +2955,7 @@ private theorem chunk_bwd_smem_bytes_spec
       cases ha : U32.checked_add lay.total_bytes v with
       | none => simp only [WP.spec_ok]
       | some b =>
-        have hb := rec_u32_checked_add_some ha
+        have hb := ptx_u32_checked_add_some ha
         simp only [WP.spec_ok]
         omega
 
@@ -2996,14 +2984,14 @@ private theorem chunk_bwd_tmem_cols_spec
       cases ha : U32.checked_add slice chunk_size with
       | none => simp only [WP.spec_ok]
       | some v =>
-        have hv := rec_u32_checked_add_some ha
+        have hv := ptx_u32_checked_add_some ha
         simp only [WP.spec_ok, chunkBwdTmemMin]
         omega
     · simp only [lift, bind_ok]
       cases ha : U32.checked_add slice chunk_size with
       | none => simp only [WP.spec_ok]
       | some v =>
-        have hv := rec_u32_checked_add_some ha
+        have hv := ptx_u32_checked_add_some ha
         simp only [WP.spec_ok, chunkBwdTmemMin]
         omega
     · simp only [WP.spec_ok, chunkBwdTmemMin]
