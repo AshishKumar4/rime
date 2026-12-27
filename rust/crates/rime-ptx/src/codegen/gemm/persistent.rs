@@ -2262,12 +2262,6 @@ fn build_stage4_mma_sync(
     body.push(format!("add.u32 %r_kt, %r_K, {};", plan.tile_k - 1));
     body.push(format!("div.u32 %r_kt, %r_kt, {};", plan.tile_k));
     body.push("mul.lo.u32 %r_total_tiles, %r_tm, %r_tn;".into());
-    if dense_split_k {
-        body.push("mov.u32 %r_kt_total, %r_kt;".into());
-        body.push(format!("mul.lo.u32 %r_total_work, %r_total_tiles, {splits};"));
-        body.push(format!("div.u32 %r_kper, %r_kt_total, {splits};"));
-        body.push(format!("rem.u32 %r_krem, %r_kt_total, {splits};"));
-    }
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
     body.push("mov.u32 %r_cx, %ctaid.x;".into());

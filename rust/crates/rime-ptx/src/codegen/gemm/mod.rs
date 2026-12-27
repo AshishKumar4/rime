@@ -13326,7 +13326,7 @@ mod tests {
     #[test]
     fn hopper_peak_tgmm_smem_epilogue_256n_and_dense_split_k_behavioral_ptx_eval() {
         use crate::codegen::machine::launch::{
-            ParamVal, bf16_bytes, f32_bytes, read_bf16s, read_f32s, run_ptx_grid, s32_bytes,
+            ParamVal, bf16_bytes, read_bf16s, read_f32s, run_ptx_grid, s32_bytes,
         };
 
         let mut sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
