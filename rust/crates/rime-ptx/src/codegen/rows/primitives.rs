@@ -567,18 +567,17 @@ pub(crate) fn emit_log1p_unit_f32(
 
 /// Shared cancellation-safe `dst = max(src, 0) + log1p(exp(-|src|))` (or base-2 when `base2`).
 ///
-/// `dst` may alias `src`; `tmp_u`, `tmp_lu`, `tmp_du` must be distinct from `src` and each other.
+/// `dst` may alias `src`; `scratch = [tmp_u, tmp_lu, tmp_du]` must be distinct from `src` and each other.
 pub(crate) fn emit_softplus_f32(
     body: &mut Vec<String>,
     src: &str,
     dst: &str,
-    tmp_u: &str,
-    tmp_lu: &str,
-    tmp_du: &str,
+    scratch: [&str; 3],
     pred: &str,
     ex2: &str,
     base2: bool,
 ) {
+    let [tmp_u, tmp_lu, tmp_du] = scratch;
     let neg_scale_bits = if base2 {
         (-1.0f32).to_bits()
     } else {

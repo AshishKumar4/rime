@@ -167,7 +167,7 @@ pub(crate) fn emit_sigmoid(body: &mut Vec<String>, value: &str, ex2: &str) {
 /// `%f_du` and `%p_gl` (`GATE_LAW_F32`); `dst` another register than `src`.
 pub(crate) fn emit_softplus(body: &mut Vec<String>, src: &str, dst: &str, ex2: &str) {
     crate::codegen::rows::primitives::emit_softplus_f32(
-        body, src, dst, "%f_gl", "%f_lu", "%f_du", "%p_gl", ex2, false,
+        body, src, dst, ["%f_gl", "%f_lu", "%f_du"], "%p_gl", ex2, false,
     );
 }
 
