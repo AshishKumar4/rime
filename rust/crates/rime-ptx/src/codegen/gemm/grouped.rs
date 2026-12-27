@@ -6793,11 +6793,7 @@ fn plan_tgmm_pair<'a>(
     }
     check_gemm_grouped_caps(spec.req)?;
     let sums_spec = GroupedGemmSpec {
-        req: GemmPlanRequest {
-            output_dtype: GemmOutputDType::F32,
-            accumulate: false,
-            ..spec.req
-        },
+        req: spec.req.fp32_sums(),
         epilogue_scales: GemmEpilogueScales::default(),
         ..spec
     };

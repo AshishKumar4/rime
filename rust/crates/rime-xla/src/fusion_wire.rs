@@ -69,13 +69,16 @@ fn row_major_layout(rank: usize) -> Vec<u32> {
 }
 
 /// Converts a candidate [`Replacement`] into a [`RegionPlanRequest`] and plans it through
-/// [`plan_region`] at those exact shapes, attributes, and hardware target, returning `Some(plan)`
-/// iff accepted.
-pub fn plan_replacement(target: DeviceTarget, rep: &Replacement) -> Option<RegionPlanResponse> {
-    let request = replacement_request(target, rep)?;
-    match plan_region(&request) {
-        Ok(PlanOutcome::Accepted(plan)) => Some(plan),
-        Ok(PlanOutcome::Declined(_)) | Err(_) => None,
+/// [`plan_region`] at those exact shapes, attributes, and hardware target, returning `Ok(Some(plan))`
+/// iff accepted, `Ok(None)` iff declined (or unsupported dtype), and propagating real planning or
+/// contract errors as `Err`.
+pub fn plan_replacement(target: DeviceTarget, rep: &Replacement) -> Result<Option<RegionPlanResponse>, XlaError> {
+    let Some(request) = replacement_request(target, rep) else {
+        return Ok(None);
+    };
+    match plan_region(&request)? {
+        PlanOutcome::Accepted(plan) => Ok(Some(plan)),
+        PlanOutcome::Declined(_) => Ok(None),
     }
 }
 
@@ -101,17 +104,16 @@ fn replacement_request(target: DeviceTarget, rep: &Replacement) -> Option<Region
     })
 }
 
-/// Returns whether [`plan_region`] accepts `rep` at its exact shapes, attributes, and `target`.
-///
-/// Guarantees that neither Stage 5 (`rime-xla`) nor Stage 6 (`rime-pjrt`) ever turns a running
-/// program into a composite refusal.
-pub fn replacement_is_admitted(target: DeviceTarget, rep: &Replacement) -> bool {
-    plan_replacement(target, rep).is_some()
+/// Returns whether [`plan_region`] accepts `rep` at its exact shapes, attributes, and `target`,
+/// propagating real planning/contract errors instead of swallowing them.
+pub fn replacement_is_admitted(target: DeviceTarget, rep: &Replacement) -> Result<bool, XlaError> {
+    Ok(plan_replacement(target, rep)?.is_some())
 }
 
 /// Runs `rime_fusion::rewrite_graph_with_admission` gated by BOTH [`plan_region`] AND a caller
 /// predicate `also(rep, plan)` (e.g. checking row-major operand/result layouts in `rime-pjrt`
-/// without calling `plan_region` twice), leaving declined candidates' nodes unclaimed.
+/// without calling `plan_region` twice), leaving declined candidates' nodes unclaimed while
+/// surfacing any real planning or contract error.
 pub fn rewrite_graph_admitted_with(
     graph: &Graph,
     target: DeviceTarget,
@@ -129,9 +131,24 @@ pub fn rewrite_graph_admitted_with(
     let Ok(facts) = device_facts(sm, target.smem_per_block_optin, target.sm_count) else {
         return Ok(RewritePlan { replacements: Vec::new() });
     };
-    Ok(rime_fusion::rewrite_graph_with_admission(graph, facts, options, |rep| {
-        plan_replacement(target, rep).is_some_and(|plan| also(rep, &plan))
-    }))
+    let failure: std::cell::RefCell<Option<XlaError>> = std::cell::RefCell::new(None);
+    let plan = rime_fusion::rewrite_graph_with_admission(graph, facts, options, |rep| {
+        if failure.borrow().is_some() {
+            return false;
+        }
+        match plan_replacement(target, rep) {
+            Ok(Some(plan)) => also(rep, &plan),
+            Ok(None) => false,
+            Err(err) => {
+                *failure.borrow_mut() = Some(err);
+                false
+            }
+        }
+    });
+    if let Some(err) = failure.into_inner() {
+        return Err(err);
+    }
+    Ok(plan)
 }
 
 /// Runs [`rewrite_graph_admitted_with`] accepting every [`plan_region`]-admitted composite.
@@ -1040,7 +1057,7 @@ mod tests {
         let admitted = rewrite_graph_admitted(&g, target, &RewriteOptions::default()).unwrap();
         assert_eq!(admitted.replacements.len(), 1, "admitted pass keeps only plan_region-accepted composite");
         assert_eq!(admitted.replacements[0].anchor, good_bwd_id);
-        assert!(replacement_is_admitted(target, &admitted.replacements[0]));
+        assert!(replacement_is_admitted(target, &admitted.replacements[0]).unwrap());
 
         // Verify `rewrite_graph_admitted_with` passes the planned `RegionPlanResponse` directly
         // and leaves nodes unclaimed when `also` rejects a plan.
@@ -1100,7 +1117,7 @@ mod tests {
         let cplan = rewrite_graph_admitted(&cg, target, &RewriteOptions::default()).unwrap();
         assert_eq!(cplan.replacements.len(), 1);
         assert!(cplan.replacements[0].attrs.iter().any(|(k, _)| k == "hook"));
-        assert!(plan_replacement(target, &cplan.replacements[0]).is_some());
+        assert!(plan_replacement(target, &cplan.replacements[0]).unwrap().is_some());
 
         // Row 20026: `rime.mhc_collapsed_norm(backward=true)` + reshaped residual cotangent add
         // fuses into one hooked `rime.mhc_collapsed_norm`, plans cleanly, and compiles to PTX.
@@ -1136,7 +1153,7 @@ mod tests {
         let mrep = &mplan.replacements[0];
         assert_eq!(mrep.composite_name, "rime.mhc_collapsed_norm");
         assert!(mrep.attrs.iter().any(|(k, v)| k == "hook_outs" && v == &AttrVal::Str("parted".into())));
-        let m_plan_resp = plan_replacement(target, mrep).expect("hooked mhc_collapsed_norm must plan");
+        let m_plan_resp = plan_replacement(target, mrep).unwrap().expect("hooked mhc_collapsed_norm must plan");
         #[cfg(not(miri))]
         {
             let creq = CompileKernelRequest {
@@ -1206,7 +1223,7 @@ mod tests {
             assert_eq!(plan.replacements.len(), 1, "expected 1 replacement for {want_name}: {plan:?}");
             let rep = &plan.replacements[0];
             assert_eq!(rep.composite_name, want_name);
-            let plan_resp = plan_replacement(target, rep).expect("admitted replacement must plan");
+            let plan_resp = plan_replacement(target, rep).unwrap().expect("admitted replacement must plan");
             #[cfg(not(miri))]
             {
                 let creq = CompileKernelRequest {
@@ -1433,7 +1450,7 @@ mod tests {
                 }
             }
             for rep in &plan.replacements {
-                let plan_resp = plan_replacement(target, rep).expect("rms split replacement must plan");
+                let plan_resp = plan_replacement(target, rep).unwrap().expect("rms split replacement must plan");
                 #[cfg(not(miri))]
                 {
                     let creq = CompileKernelRequest {
@@ -1852,7 +1869,7 @@ mod tests {
         // operands for single and split-pair sums, and quotes strictly higher latency as tile
         // replay grows; deterministic split pinning applies equally to bare and fused plans.
         {
-            use rime_ptx::codegen::cost::{gemm_plan_seconds, gemm_plan_seconds_hooked};
+            use rime_ptx::codegen::cost::gemm_product_seconds;
             use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
             use rime_ptx::codegen::gemm::grouped::{
                 GroupedGemmSpec, plan_grouped_tgmm_called, plan_grouped_tgmm_pair,
@@ -1860,7 +1877,7 @@ mod tests {
             use rime_ptx::codegen::gemm::hooked::{Hooks, Read, Stored};
             use rime_ptx::codegen::gemm::plan::{
                 GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest,
-                GemmReads, GemmScaleMode,
+                GemmScaleMode,
             };
             use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index};
             use rime_ptx::codegen::ir::MmaDType;
@@ -1931,26 +1948,28 @@ mod tests {
             // Hooked A stages MN-major (`uses_tma == false`) while unhooked B retains hardware TMA (`b_uses_tma == true`).
             assert!(!hook_s_p.launch_plan.unwrap().uses_tma && hook_s_p.launch_plan.unwrap().b_uses_tma);
             assert!(bare_s_p.launch_plan.unwrap().uses_tma && bare_s_p.launch_plan.unwrap().b_uses_tma);
-            let d_small = gemm_plan_seconds_hooked(
+            let d_small = gemm_product_seconds(
                 &req_small,
                 &hook_s_p.launch_plan.unwrap(),
                 &facts,
                 false,
-                rime_ptx::codegen::cost::OperandReadHooks::from_hooks(hooks_a),
+                hooks_a,
+                false,
             )
             .unwrap()
             .unwrap()
-                - gemm_plan_seconds(&req_small, &bare_s_p.launch_plan.unwrap(), &facts, GemmReads::NONE).unwrap().unwrap();
-            let d_wide = gemm_plan_seconds_hooked(
+                - gemm_product_seconds(&req_small, &bare_s_p.launch_plan.unwrap(), &facts, false, Hooks::default(), false).unwrap().unwrap();
+            let d_wide = gemm_product_seconds(
                 &req_wide,
                 &hook_w_p.launch_plan.unwrap(),
                 &facts,
                 false,
-                rime_ptx::codegen::cost::OperandReadHooks::from_hooks(hooks_a),
+                hooks_a,
+                false,
             )
             .unwrap()
             .unwrap()
-                - gemm_plan_seconds(&req_wide, &bare_w_p.launch_plan.unwrap(), &facts, GemmReads::NONE).unwrap().unwrap();
+                - gemm_product_seconds(&req_wide, &bare_w_p.launch_plan.unwrap(), &facts, false, Hooks::default(), false).unwrap().unwrap();
             assert!(d_small > 0.0, "hooked TGMM MN-major hook quote must exceed bare TMA: {d_small}");
             assert!(d_wide > d_small, "hooked TGMM replay penalty must grow with tiles_n: {d_wide} vs {d_small}");
 
@@ -1966,26 +1985,28 @@ mod tests {
             let hook_g64 = plan_grouped_tgmm_called(make_spec(req_g64), facts, hooks_b).unwrap();
             assert!(hook_g1.launch_plan.unwrap().uses_tma && !hook_g1.launch_plan.unwrap().b_uses_tma);
             assert!(hook_g64.launch_plan.unwrap().uses_tma && !hook_g64.launch_plan.unwrap().b_uses_tma);
-            let db_g1 = gemm_plan_seconds_hooked(
+            let db_g1 = gemm_product_seconds(
                 &req_g1,
                 &hook_g1.launch_plan.unwrap(),
                 &facts,
                 false,
-                rime_ptx::codegen::cost::OperandReadHooks::from_hooks(hooks_b),
+                hooks_b,
+                false,
             )
             .unwrap()
             .unwrap()
-                - gemm_plan_seconds(&req_g1, &bare_g1.launch_plan.unwrap(), &facts, GemmReads::NONE).unwrap().unwrap();
-            let db_g64 = gemm_plan_seconds_hooked(
+                - gemm_product_seconds(&req_g1, &bare_g1.launch_plan.unwrap(), &facts, false, Hooks::default(), false).unwrap().unwrap();
+            let db_g64 = gemm_product_seconds(
                 &req_g64,
                 &hook_g64.launch_plan.unwrap(),
                 &facts,
                 false,
-                rime_ptx::codegen::cost::OperandReadHooks::from_hooks(hooks_b),
+                hooks_b,
+                false,
             )
             .unwrap()
             .unwrap()
-                - gemm_plan_seconds(&req_g64, &bare_g64.launch_plan.unwrap(), &facts, GemmReads::NONE).unwrap().unwrap();
+                - gemm_product_seconds(&req_g64, &bare_g64.launch_plan.unwrap(), &facts, false, Hooks::default(), false).unwrap().unwrap();
             assert!(db_g1 > 0.0 && db_g64 > 0.0 && db_g64 <= db_g1 * 2.0,
                 "B-hooked quote delta must not multiply by G=64: g1={db_g1} g64={db_g64}");
 
@@ -2385,7 +2406,7 @@ mod tests {
         };
         let replacements = check(bound.clone());
         let [addition] = &replacements[..] else { panic!("{replacements:?}") };
-        let admitted = plan_replacement(target, addition).unwrap();
+        let admitted = plan_replacement(target, addition).unwrap().unwrap();
         let [alias] = &admitted.output_aliases[..] else { panic!("no accumulator") };
         assert_eq!(addition.operands[alias.operand_index as usize].value, Some(first.results[0]));
         assert_eq!(addition.results[alias.result_index as usize].value, Some(bound.outputs[0]));

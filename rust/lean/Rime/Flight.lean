@@ -169,4 +169,46 @@ theorem external_reads {α : Type*} [DecidableEq α]
   have h := (Finset.card_le_card reads).trans (Finset.card_union_le prior incoming)
   omega
 
+/-- A rewrite pipeline carrying its semantic value alongside its multi-launch
+cost candidate (for example, unfused `[norm, gemm]` vs fused `[split_norm, hooked_gemm]`,
+or direct `[gemm]` vs split-K `[sums, finish]`). -/
+structure Pipeline (α : Type*) where
+  semantics : α
+  candidate : Candidate
+
+/-- **Multi-launch equivalent rewrite pipeline optimality**: if every pipeline in
+`pipelines` realizes the same semantics `target` and `checkedChoice` accepts the
+selected pipeline `i` at price `P` and common lower bound `L`, then the selected
+pipeline preserves `target` and runs within `(1 + ε) · (P / L)` of any competing
+equivalent pipeline's execution time. -/
+theorem checked_rewrite_pipeline_gap {α : Type*} (target : α)
+    (pipelines : List (Pipeline α)) {i P L T : ℕ} {ε : ℚ}
+    (hequiv : ∀ p ∈ pipelines, p.semantics = target)
+    (accepted : checkedChoice (pipelines.map (fun p => p.candidate.row)) i P L = true)
+    (hε : 0 ≤ 1 + ε) (htime : (T : ℚ) ≤ (1 + ε) * P) :
+    (∃ chosen, pipelines[i]? = some chosen ∧ chosen.semantics = target) ∧
+    ∀ other ∈ pipelines, ∀ times : ℕ → ℕ,
+      (∀ j (hj : j < other.candidate.launches.length),
+        ∀ t ∈ other.candidate.launches[j].terms, t.demand.Met (times j)) →
+      other.candidate.dram.demand.Met
+        ((List.range other.candidate.launches.length).map times).sum →
+      P ≤ other.candidate.row.2 ∧
+        (T : ℚ) ≤ (1 + ε) * ((P : ℚ) / L) *
+          ((List.range other.candidate.launches.length).map times).sum := by
+  have hmap : pipelines.map (fun p => p.candidate.row) =
+      (pipelines.map Pipeline.candidate).map Candidate.row := by
+    simp [List.map_map, Function.comp]
+  rw [hmap] at accepted
+  have hchoice := checked_choice_gap _ accepted hε htime
+  constructor
+  · obtain ⟨_, hlookup⟩ := hchoice.1
+    cases hpi : pipelines[i]? with
+    | none =>
+      simp [List.getElem?_map, hpi] at hlookup
+    | some chosen =>
+      exact ⟨chosen, rfl, hequiv chosen (List.mem_of_getElem? hpi)⟩
+  · intro other hmem times runs memory
+    exact checked_plan_gap (pipelines.map Pipeline.candidate) accepted hε htime
+      other.candidate (List.mem_map.mpr ⟨other, hmem, rfl⟩) times runs memory
+
 end Rime.Flight

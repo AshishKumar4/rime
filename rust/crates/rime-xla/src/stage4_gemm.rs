@@ -2191,7 +2191,7 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
             plan.composite_name(),
             results_optional,
         )?;
-        return Ok(finalized.with_product(&pair.sums));
+        return Ok(finalized.with_product(&pair.sums, plan, true));
     }
     let planned = match plan.plan_kernel() {
         Ok(p) => p,
@@ -2215,26 +2215,27 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         plan.composite_name(),
         results_optional,
     )?;
-    Ok(finalized.with_product(&planned))
+    Ok(finalized.with_product(&planned, plan, false))
 }
 
 impl PlanResult {
-    fn with_product(mut self, kernel: &PlannedGemmKernel) -> Self {
+    fn with_product(mut self, kernel: &PlannedGemmKernel, plan: Stage4GemmPlan, pair: bool) -> Self {
         self.gemm_launch = kernel.launch_plan;
         self.splits = self.gemm_launch.map(|launch| launch.splits);
+        self.gemm_price = Some(Box::new((plan, pair)));
         self
     }
 
     /// Quote the admitted tile with its actual operand programs on demand.
-    /// No PTX emission or second search of the tile space is needed.
+    /// No PTX emission, wire re-decode, or second search of the tile space is needed.
     pub fn gemm_seconds(&self) -> Result<Option<f64>, XlaError> {
-        let (Some(launch), PlanOutcome::Accepted(response)) = (&self.gemm_launch, &self.outcome) else {
+        let (Some(launch), Some(price)) = (&self.gemm_launch, &self.gemm_price) else {
             return Ok(None);
         };
-        let plan = Stage4GemmPlan::decode(&response.backend_config)?;
+        let (plan, pair) = &**price;
         let (_, facts) = plan.to_spec_and_facts().map_err(|e| emission_failure(plan.composite_name(), e))?;
         rime_ptx::codegen::cost::gemm_product_seconds(
-            &plan.req, launch, &facts, plan.b_kn, plan.hooks.hooks(), !response.scratch_buffers.is_empty(),
+            &plan.req, launch, &facts, plan.b_kn, plan.hooks.hooks(), *pair,
         ).map_err(|e| XlaError::Wire(format!("GEMM launch price: {e:?}")))
     }
 }
@@ -2301,7 +2302,7 @@ fn pair_launches<K>(pair: &SplitPair<K>, results: usize, plan: &Stage4GemmPlan) 
     (vec![sums], launches)
 }
 
-/// What the kernel of a dense product does, as its launch plan has it ([`stage4_gemm_work`]).
+/// What the kernel of a dense product does, as its launch plan has it ([`Stage4GemmPlan::dense_work`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GemmWork {
     /// Blocks of work of their own: its output's tiles times the splits of its depth. A persistent launch has more
@@ -2313,21 +2314,6 @@ pub struct GemmWork {
     /// or column: `2·m·n·k` elements.
     pub rereads: u64,
     pub target_sm: TargetSm,
-}
-
-/// What the kernel of the dense product that `backend_config` plans does, or `None` for a kernel of another kind.
-pub fn stage4_gemm_work(backend_config: &[u8]) -> Result<Option<GemmWork>, XlaError> {
-    let plan = Stage4GemmPlan::decode(backend_config)?;
-    if plan.req.kind != GemmKernelKind::Dense {
-        return Ok(None);
-    }
-    let failed = |err| emission_failure(plan.composite_name(), err);
-    // A split pair's work is its sums'.
-    let launch = match plan.plan_pair().map_err(failed)? {
-        Some(pair) => pair.sums.launch_plan,
-        None => plan.plan_kernel().map_err(failed)?.launch_plan,
-    };
-    Ok(launch.map(|launch| plan.dense_work(launch)))
 }
 
 impl Stage4GemmPlan {
@@ -2534,10 +2520,12 @@ mod tests {
                 attrs: vec![("b_layout".into(), AttrValue::Str("kn".into()))],
                 has_inplace_accumulator: false,
             };
-            let PlanOutcome::Accepted(plan) = plan_region(&request).expect("plan_region") else {
+            let detailed = crate::plan::plan_region_with_output_dims(&request).expect("plan_region");
+            let PlanOutcome::Accepted(plan) = detailed.outcome else {
                 panic!("a router's product is planned")
             };
-            stage4_gemm_work(&plan.backend_config).expect("a launch plan").expect("a dense product's work")
+            let decoded = Stage4GemmPlan::decode(&plan.backend_config).expect("decoded plan");
+            decoded.dense_work(detailed.gemm_launch.expect("launch plan"))
         };
         let router = blocks(32, 16);
         assert!(router.blocks < 132 && router.rereads == 2 * 32 * 16 * 1024 * 4, "{router:?}");
@@ -2608,7 +2596,22 @@ mod tests {
         assert!(!sums.arg_bindings.iter().any(|binding| matches!(binding, KernelArgBinding::Result(_) | KernelArgBinding::Operand(2))));
         assert!(finish.zeroed_scratch_regions.is_empty() && finish.arg_bindings.contains(&scratch));
         assert!(finish.arg_bindings.contains(&KernelArgBinding::Operand(2)) && finish.arg_bindings.contains(&KernelArgBinding::Result(0)));
-        let work = stage4_gemm_work(&plan.backend_config).unwrap().unwrap();
+        let detailed = crate::plan::plan_region_with_output_dims(&RegionPlanRequest {
+            composite_name: COMPOSITE_STAGE4_GEMM.into(),
+            composite_version: 1,
+            target: b300,
+            operands: vec![
+                tensor(Dtype::Bf16, &[64, 4096], false),
+                tensor(Dtype::Bf16, &[2048, 4096], false),
+                tensor(Dtype::Bf16, &[64, 2048], false),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[64, 2048], false)],
+            attrs: vec![("accumulate".into(), AttrValue::Bool(true))],
+            has_inplace_accumulator: true,
+        }).unwrap();
+        let work = Stage4GemmPlan::decode(&plan.backend_config)
+            .unwrap()
+            .dense_work(detailed.gemm_launch.unwrap());
         assert!(work.blocks > 16, "{work:?}");
 
         let (plan, launches) = accumulating(16384);

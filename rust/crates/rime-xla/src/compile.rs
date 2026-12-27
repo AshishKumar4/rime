@@ -10,9 +10,10 @@ use std::path::Path;
 
 use rime_canon::framing::DigestWriter;
 use rime_facts::TargetSm;
+use rime_ptx::codegen::floor::{Choice, Evidence, Serial, certify_serial};
 use rime_ptx::codegen::gemm::GemmKernelKind;
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType};
-use rime_ptx::codegen::tma::BufferContract;
+use rime_ptx::codegen::tma::{BufferContract, KernelParamBinding};
 use rime_ptx::ptxas::assemble_ptx;
 
 use crate::stage4_attention::{Stage4AttentionKind, Stage4AttentionPlan};
@@ -64,6 +65,60 @@ pub struct EmittedKernel {
 /// Compiles a planned `"__rime$kernel"` call after XLA `LayoutAssignment`.
 pub fn compile_kernel(req: &CompileKernelRequest) -> Result<CompileKernelResponse, XlaError> {
     compile_kernel_with_abi(req).map(|compiled| compiled.response)
+}
+
+/// Certifies the chosen multi-launch compiled pipeline among semantically equivalent
+/// alternatives (for example, direct vs split-K sums+finish, or unfused `[norm, gemm]`
+/// vs fused `[split_norm, hooked_gemm]`), lowering each emitted launch to its `nvgpu-lean`
+/// hardware floor (`Evidence::of`) and verifying `Rime.Flight.checked_rewrite_pipeline_gap`
+/// via [`certify_serial`].
+pub fn certify_compiled_pipelines(
+    pipelines: &[(&[&CompiledKernel], f64)],
+    selected: usize,
+) -> Result<Choice, XlaError> {
+    if pipelines.is_empty() {
+        return Err(XlaError::Wire("certify_compiled_pipelines requires at least one pipeline".into()));
+    }
+    let mut all_evidences: Vec<(Vec<Evidence>, f64)> = Vec::with_capacity(pipelines.len());
+    for &(compiled_seq, quoted_seconds) in pipelines {
+        if !quoted_seconds.is_finite() || quoted_seconds < 0.0 {
+            return Err(XlaError::Wire(format!("invalid quoted_seconds {quoted_seconds}")));
+        }
+        let mut seq_ev = Vec::new();
+        for compiled in compiled_seq {
+            for emitted in &compiled.emitted {
+                let scalars: Vec<KernelParamBinding> = emitted
+                    .scalars
+                    .iter()
+                    .copied()
+                    .map(KernelParamBinding::ScalarF32Bits)
+                    .collect();
+                let ev = Evidence::of(&emitted.kernel, &emitted.args, &emitted.rets, &scalars)
+                    .map_err(|why| XlaError::Wire(format!("emitted floor evidence failed: {why}")))?;
+                seq_ev.push(ev);
+            }
+        }
+        if seq_ev.is_empty() {
+            return Err(XlaError::Wire("each certified pipeline must contain at least one launch".into()));
+        }
+        all_evidences.push((seq_ev, quoted_seconds));
+    }
+    let sku_name = all_evidences[0].0[0].bound.gpu.as_str();
+    let sku = rime_facts::bounds::SkuBounds::for_sku(sku_name)
+        .map_err(|e| XlaError::Wire(format!("SKU bounds for {sku_name}: {e:?}")))?;
+    let refs: Vec<(Vec<&Evidence>, u128)> = all_evidences
+        .iter()
+        .map(|(evs, secs)| {
+            let quoted_cycles = (secs * (sku.clock_mhz as f64) * 1e6).ceil() as u128;
+            (evs.iter().collect(), quoted_cycles)
+        })
+        .collect();
+    let serials: Vec<Serial<'_>> = refs
+        .iter()
+        .map(|(launches, quoted)| Serial { launches: launches.as_slice(), quoted: *quoted })
+        .collect();
+    certify_serial(&serials, selected)
+        .map_err(|why| XlaError::Wire(format!("pipeline optimality certification failed: {why}")))
 }
 
 /// The selected family plan and its temporary buffers. A single source
@@ -1032,5 +1087,108 @@ mod tests {
             describe_custom_call_attributes(&format!("{{x = {{a = 1, b = [2, 3]}}, plan_b64 = \"{b64}\"}}")),
             expected
         );
+    }
+
+    #[test]
+    fn certify_compiled_pipelines_certifies_split_k_and_equivalent_rewrite_pipelines() {
+        use crate::plan::{PlanOutcome, plan_region_with_output_dims};
+        use crate::schema::{COMPOSITE_ROW_NORM_FWD, COMPOSITE_STAGE4_GEMM};
+        use crate::wire::{ArchSuffix, AttrValue, DeviceTarget, Dtype, RegionPlanRequest, TensorDesc};
+
+        let b300 = DeviceTarget {
+            sm_major: 10,
+            sm_minor: 3,
+            arch_suffix: ArchSuffix::Accelerated,
+            sm_count: 148,
+            clock_mhz: 2100,
+            smem_per_block_optin: 232_448,
+            l2_bytes: 132_644_864,
+            driver_ptx_major: 9,
+            driver_ptx_minor: 0,
+        };
+        let desc = |dtype, dims: Vec<u64>| {
+            let rank = dims.len();
+            TensorDesc { dtype, dims, minor_to_major: (0..rank as u32).rev().collect() }
+        };
+        let plan_and_emit = |name: &str, operands: Vec<TensorDesc>, results: Vec<TensorDesc>, attrs: Vec<(String, AttrValue)>| {
+            let req = RegionPlanRequest {
+                composite_name: name.into(),
+                composite_version: 1,
+                target: b300,
+                operands: operands.clone(),
+                results: results.clone(),
+                attrs,
+                has_inplace_accumulator: false,
+            };
+            let detailed = plan_region_with_output_dims(&req).expect("plan_region_with_output_dims");
+            let secs = detailed.gemm_seconds().expect("gemm_seconds");
+            let PlanOutcome::Accepted(plan) = detailed.outcome else {
+                panic!("{name} must plan on B300");
+            };
+            let compiled = compile_kernel_with_abi(&CompileKernelRequest {
+                backend_config: plan.backend_config,
+                target: b300,
+                operands,
+                results,
+                output_aliases: plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .expect("compile_kernel_with_abi");
+            (compiled, secs)
+        };
+
+        // 1. Direct single-launch vs two-launch split-K pair (`[direct]` vs `[sums, finish]`).
+        let a = desc(Dtype::Bf16, vec![64, 512]);
+        let b = desc(Dtype::Bf16, vec![128, 512]);
+        let y = desc(Dtype::Bf16, vec![64, 128]);
+        let (direct_k, direct_s) = plan_and_emit(
+            COMPOSITE_STAGE4_GEMM,
+            vec![a.clone(), b.clone()],
+            vec![y.clone()],
+            vec![
+                ("output_dtype".into(), AttrValue::Str("bf16".into())),
+                ("requested_splits".into(), AttrValue::I64(1)),
+            ],
+        );
+        let (split_k, split_s) = plan_and_emit(
+            COMPOSITE_STAGE4_GEMM,
+            vec![a.clone(), b.clone()],
+            vec![y.clone()],
+            vec![
+                ("output_dtype".into(), AttrValue::Str("bf16".into())),
+                ("requested_splits".into(), AttrValue::I64(2)),
+            ],
+        );
+        assert_eq!(direct_k.emitted.len(), 1);
+        assert_eq!(split_k.emitted.len(), 2);
+        let (ds, ss) = (direct_s.unwrap(), split_s.unwrap());
+        let direct_seq = [&direct_k];
+        let split_seq = [&split_k];
+        let alts: [(&[&CompiledKernel], f64); 2] = [(&direct_seq, ds), (&split_seq, ss)];
+        let best = usize::from(ss < ds);
+        let choice = certify_compiled_pipelines(&alts, best).expect("best split/direct must certify");
+        assert_eq!(choice.selected, best);
+        assert!(choice.lower > 0 && choice.price >= choice.lower);
+        assert!(certify_compiled_pipelines(&alts, 1 - best).is_err());
+
+        // 2. Multi-launch equivalent rewrite pipeline (`[row_norm_fwd, bare_gemm]` vs `[direct_gemm]`
+        //    on the normalized input): exercises cross-launch external-read accounting across 2 composites.
+        let gamma = desc(Dtype::Bf16, vec![512]);
+        let rstd = desc(Dtype::F32, vec![64]);
+        let (norm_k, _) = plan_and_emit(
+            COMPOSITE_ROW_NORM_FWD,
+            vec![a.clone(), gamma],
+            vec![a.clone(), rstd],
+            vec![("kind".into(), AttrValue::Str("rmsnorm".into()))],
+        );
+        let unfused_seq = [&norm_k, &direct_k];
+        let fused_seq = [&direct_k];
+        let unfused_s = ds + 5e-6;
+        let rewrite_alts: [(&[&CompiledKernel], f64); 2] = [(&unfused_seq, unfused_s), (&fused_seq, ds)];
+        let rw_choice = certify_compiled_pipelines(&rewrite_alts, 1).expect("cheaper rewrite pipeline must certify");
+        assert_eq!(rw_choice.rows.len(), 2);
+        assert!(rw_choice.rows[0].0 >= rw_choice.rows[1].0);
+        assert!(certify_compiled_pipelines(&rewrite_alts, 0).is_err());
     }
 }
