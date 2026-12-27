@@ -5093,43 +5093,6 @@ private theorem stages_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
     step as ⟨t, ht⟩
     cases t <;> simp_all
 
-@[step]
-private theorem raw_is_elements_spec (raw : Option codegen.gemm.plan.RawOperand) :
-    codegen.gemm.plan.raw_is_elements raw ⦃ _ => True ⦄ := by
-  unfold codegen.gemm.plan.raw_is_elements
-  cases raw with
-  | none => simp only [WP.spec_ok]
-  | some r => cases r <;> simp only [WP.spec_ok]
-
-@[step]
-private theorem tgmm_mn_reads_supported_spec (reads : codegen.gemm.plan.GemmReads) :
-    codegen.gemm.plan.tgmm_mn_reads_supported reads ⦃ _ => True ⦄ := by
-  unfold codegen.gemm.plan.tgmm_mn_reads_supported
-  step as ⟨a⟩
-  cases a
-  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-  · simp only [↓reduceIte]; exact raw_is_elements_spec reads.b
-
-@[step]
-private theorem stages_apart_spec (req : codegen.gemm.plan.GemmPlanRequest)
-    (f : codegen.legalize.NvidiaIsaFamily) (reads : codegen.gemm.plan.GemmReads) :
-    codegen.gemm.plan.stages_apart req f reads
-      ⦃ b => b = true → (TensorCores f ∧ req.kind ≠ .GroupedTgmm) ∨ MnTgmm req ⦄ := by
-  unfold codegen.gemm.plan.stages_apart
-  step as ⟨sr, hsr⟩
-  cases sr
-  · simp only [Bool.false_eq_true, ↓reduceIte]
-    step as ⟨mn, hmn⟩
-    cases mn
-    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; simp at h
-    · simp only [↓reduceIte]
-      apply WP.spec_mono (tgmm_mn_reads_supported_spec reads)
-      intro _ _ _
-      exact Or.inr (hmn.mp rfl)
-  · simp only [↓reduceIte, WP.spec_ok]
-    intro _
-    exact Or.inl (hsr.mp rfl)
-
 /-- `packed_bytes` never panics: its groups' words and bytes are counted in checked arithmetic. -/
 @[step]
 private theorem packed_bytes_spec (groups words : Std.U32) :
@@ -5263,6 +5226,43 @@ theorem tgmm_mn_rows_spec (req : codegen.gemm.plan.GemmPlanRequest) :
     codegen.gemm.plan.tgmm_mn_rows req ⦃ b => (b = true ↔ MnTgmm req) ⦄ := by
   unfold codegen.gemm.plan.tgmm_mn_rows MnTgmm
   cases req.kind <;> cases req.scale_mode <;> simp
+
+@[step]
+private theorem raw_is_elements_spec (raw : Option codegen.gemm.plan.RawOperand) :
+    codegen.gemm.plan.raw_is_elements raw ⦃ _ => True ⦄ := by
+  unfold codegen.gemm.plan.raw_is_elements
+  cases raw with
+  | none => simp only [WP.spec_ok]
+  | some r => cases r <;> simp only [WP.spec_ok]
+
+@[step]
+private theorem tgmm_mn_reads_supported_spec (reads : codegen.gemm.plan.GemmReads) :
+    codegen.gemm.plan.tgmm_mn_reads_supported reads ⦃ _ => True ⦄ := by
+  unfold codegen.gemm.plan.tgmm_mn_reads_supported
+  step as ⟨a⟩
+  cases a
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  · simp only [↓reduceIte]; exact raw_is_elements_spec reads.b
+
+@[step]
+private theorem stages_apart_spec (req : codegen.gemm.plan.GemmPlanRequest)
+    (f : codegen.legalize.NvidiaIsaFamily) (reads : codegen.gemm.plan.GemmReads) :
+    codegen.gemm.plan.stages_apart req f reads
+      ⦃ b => b = true → (TensorCores f ∧ req.kind ≠ .GroupedTgmm) ∨ MnTgmm req ⦄ := by
+  unfold codegen.gemm.plan.stages_apart
+  step as ⟨sr, hsr⟩
+  cases sr
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    step as ⟨mn, hmn⟩
+    cases mn
+    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; simp at h
+    · simp only [↓reduceIte]
+      apply WP.spec_mono (tgmm_mn_reads_supported_spec reads)
+      intro _ _ _
+      exact Or.inr (hmn.mp rfl)
+  · simp only [↓reduceIte, WP.spec_ok]
+    intro _
+    exact Or.inl (hsr.mp rfl)
 
 /-- TMA loads a kernel gradient's operand as it lies only on a family of tensor cores. -/
 @[step]
