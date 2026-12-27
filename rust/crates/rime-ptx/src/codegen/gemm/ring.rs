@@ -3632,10 +3632,18 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     // The operands of MN-major rows TMA does not load, each one an aux warp's to copy, every lane of it arriving on a
     // stage's full barrier; any other aux warp arrives once.
     let copied: Vec<(MnCopy<'_>, char)> = match mn_major {
-        Some((a, b)) => tgmm_mn_copies(req, (a, b), (local_m, local_n), a_bytes, gathers, ("%r_my_nbase", "%r_my_kbase"))
-            .into_iter()
-            .filter_map(|(rows, copy, tag)| (!rows.tma).then_some((copy, tag)))
-            .collect(),
+        Some((a, b)) => tgmm_mn_copies(
+            req,
+            (a, b),
+            (local_m, local_n),
+            a_bytes,
+            gathers,
+            tgmm_reads(hooks, gathers, req.accurate),
+            ("%r_my_nbase", "%r_my_kbase"),
+        )
+        .into_iter()
+        .filter_map(|(rows, copy, tag)| (!rows.tma).then_some((copy, tag)))
+        .collect(),
         None => Vec::new(),
     };
     let full_arrivals = 2 + 31 * copied.len() as u32;

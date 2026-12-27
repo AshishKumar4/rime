@@ -272,21 +272,32 @@ pub(super) fn emit_softcap_prologue_f32(
     }
 }
 
+/// Exact IEEE-precision softcap evaluation is used when `accurate` is requested or when the
+/// kernel runs in FP32 `precision="highest"` (`splits_products`), avoiding hardware `MUFU.TANH`
+/// rounding loss while keeping BF16/F16/FP8/default-TF32 on fast `tanh.approx.f32`.
+pub(super) fn exact_softcap(spec: &AttentionCodegenSpec) -> bool {
+    spec.surface.accurate || splits_products(spec)
+}
+
 /// Shared overflow-free softcap evaluation from normalized `z_reg = score_nat / cap`:
 /// writes `score_out_reg = tanh(z) * cap_log2e_reg` and optionally `dcap_out_reg = sech^2(z)` via
 /// cancellation-free `4 * e / (1 + e)^2` (`e = exp2(-2 * log2(e) * |z|) ∈ [0, 1]`).
 ///
-/// Fast default (`accurate = false`) uses hardware `tanh.approx.f32` + `rcp.approx.ftz.f32` (zero
-/// `div.rn.f32`); accurate mode uses one shared `div.rn.f32` for `1 / (1 + e)`.
+/// Fast default (`exact = false`) uses hardware `tanh.approx.f32` + `rcp.approx.ftz.f32` (zero
+/// `div.rn.f32`); exact mode (`accurate = true` or FP32 `precision="highest"` / FP32 decode) uses a
+/// branchless hybrid IEEE `tanhf`: degree-11 odd Taylor polynomial on `|z| < 0.375` (`< 0.25 ULP`,
+/// eliminating `1 - e` cancellation where typical logits live) and `(1 - e) / (1 + e)` with
+/// `div.rn.f32` for `|z| >= 0.375`. Reuses existing scratch registers (`%f_tmp`, `%f_sc_e`,
+/// `%f_sc_den`, `%f_t`, `%p_tmp`).
 pub(super) fn emit_softcap_from_z_f32(
     body: &mut Vec<String>,
     z_reg: &str,
     score_out_reg: &str,
     cap_log2e_reg: &str,
     dcap_out_reg: Option<&str>,
-    accurate: bool,
+    exact: bool,
 ) {
-    if !accurate {
+    if !exact {
         body.push(format!("tanh.approx.f32 %f_t, {z_reg};"));
         // Rounded on its own (`.rn`), so that no subtraction of the LSE fuses into it.
         body.push(format!("mul.rn.f32 {score_out_reg}, %f_t, {cap_log2e_reg};"));
@@ -301,30 +312,47 @@ pub(super) fn emit_softcap_from_z_f32(
             body.push(format!("mul.f32 {dcap}, {dcap}, %f_tmp;"));
         }
     } else {
+        let c1 = ((-1.0_f64 / 3.0_f64) as f32).to_bits();
+        let c2 = ((2.0_f64 / 15.0_f64) as f32).to_bits();
+        let c3 = ((-17.0_f64 / 315.0_f64) as f32).to_bits();
+        let c4 = ((62.0_f64 / 2835.0_f64) as f32).to_bits();
+        let c5 = ((-1382.0_f64 / 155925.0_f64) as f32).to_bits();
         body.push(format!("abs.f32 %f_tmp, {z_reg};"));
-        body.push("mul.f32 %f_tmp, %f_tmp, 0fc038aa3b;".into()); // -2 * log2(e)
-        body.push("ex2.approx.f32 %f_sc_e, %f_tmp;".into());
+        body.push("mul.f32 %f_sc_e, %f_tmp, 0fc038aa3b;".into()); // -2 * log2(e) * |z|
+        body.push("ex2.approx.f32 %f_sc_e, %f_sc_e;".into());
         body.push("add.f32 %f_sc_den, %f_sc_e, 0f3f800000;".into()); // 1 + e ∈ [1, 2]
         body.push("div.rn.f32 %f_sc_den, 0f3f800000, %f_sc_den;".into()); // 1 / (1 + e)
-        body.push("sub.f32 %f_tmp, 0f3f800000, %f_sc_e;".into()); // 1 - e
-        body.push("mul.f32 %f_t, %f_tmp, %f_sc_den;".into()); // tanh(|z|)
-        body.push(format!("setp.lt.f32 %p_tmp, {z_reg}, 0f00000000;"));
-        body.push("neg.f32 %f_tmp, %f_t;".into());
-        body.push("selp.f32 %f_t, %f_tmp, %f_t, %p_tmp;".into()); // sign(z) * tanh(|z|)
         if let Some(dcap) = dcap_out_reg {
-            body.push("mul.f32 %f_tmp, %f_sc_den, %f_sc_den;".into());
+            body.push("mul.f32 %f_t, %f_sc_den, %f_sc_den;".into());
             body.push(format!("mul.f32 {dcap}, %f_sc_e, 0f40800000;"));
-            body.push(format!("mul.f32 {dcap}, {dcap}, %f_tmp;"));
+            body.push(format!("mul.f32 {dcap}, {dcap}, %f_t;"));
         }
-        body.push(format!("mul.rn.f32 {score_out_reg}, %f_t, {cap_log2e_reg};"));
+        body.push("sub.f32 %f_sc_e, 0f3f800000, %f_sc_e;".into()); // 1 - e
+        body.push("mul.f32 %f_t, %f_sc_e, %f_sc_den;".into()); // exp-branch tanh(|z|)
+        // Small-|z| (< 0.375) odd Taylor polynomial: a + a^3 * P(a^2), avoiding 1 - e cancellation.
+        body.extend([
+            "mul.rn.f32 %f_sc_e, %f_tmp, %f_tmp;".into(),
+            format!("fma.rn.f32 %f_sc_den, %f_sc_e, 0f{c5:08X}, 0f{c4:08X};"),
+            format!("fma.rn.f32 %f_sc_den, %f_sc_den, %f_sc_e, 0f{c3:08X};"),
+            format!("fma.rn.f32 %f_sc_den, %f_sc_den, %f_sc_e, 0f{c2:08X};"),
+            format!("fma.rn.f32 %f_sc_den, %f_sc_den, %f_sc_e, 0f{c1:08X};"),
+            "mul.rn.f32 %f_sc_e, %f_tmp, %f_sc_e;".into(),
+            "fma.rn.f32 %f_sc_den, %f_sc_e, %f_sc_den, %f_tmp;".into(),
+            "setp.lt.f32 %p_tmp, %f_tmp, 0f3ec00000;".into(),
+            "selp.f32 %f_t, %f_sc_den, %f_t, %p_tmp;".into(),
+            format!("setp.lt.f32 %p_tmp, {z_reg}, 0f00000000;"),
+            "neg.f32 %f_tmp, %f_t;".into(),
+            "selp.f32 %f_t, %f_tmp, %f_t, %p_tmp;".into(),
+            format!("mul.rn.f32 {score_out_reg}, %f_t, {cap_log2e_reg};"),
+        ]);
     }
 }
 
 /// Emits `z = sr / cap` of score `sr` (weighed by powers of 2) and `%f_cap` (the cap times `log2(e)`) into `z`, as every
 /// prefill forward and backward evaluates it, so that a backward's capped score is its forward's bit for bit: IEEE where
-/// the call is accurate.
+/// the call uses exact softcap (`accurate` or FP32 `precision="highest"`).
 pub(super) fn emit_softcap_z(body: &mut Vec<String>, spec: &AttentionCodegenSpec, sr: &str, z: &str) {
-    let div = if spec.surface.accurate { "div.rn.f32" } else { "div.approx.f32" };
+    let div = if exact_softcap(spec) { "div.rn.f32" } else { "div.approx.f32" };
     body.push(format!("{div} {z}, {sr}, %f_cap;"));
 }
 
@@ -1902,7 +1930,7 @@ fn emit_forward_softcap(body: &mut Vec<String>, spec: &AttentionCodegenSpec, sr:
         return;
     }
     emit_softcap_z(body, spec, sr, "%f_sc_z");
-    emit_softcap_from_z_f32(body, "%f_sc_z", sr, "%f_cap", None, spec.surface.accurate);
+    emit_softcap_from_z_f32(body, "%f_sc_z", sr, "%f_cap", None, exact_softcap(spec));
 }
 
 /// Registers `first..first + 4` of a bank, as one vector operand.
@@ -2268,10 +2296,7 @@ fn emit_two_row_rescale_and_pack_p(body: &mut Vec<String>, spec: &AttentionCodeg
         _ => "cvt.rn.bf16x2.f32",
     };
     emit_two_row_rescale(body, o_groups);
-    if spec.dtype == MmaDType::Tf32 {
-        emit_two_row_tf32_p(body, spec, pv_steps);
-        return;
-    }
+    debug_assert_ne!(spec.dtype, MmaDType::Tf32, "TF32 uses per-step emit_two_row_tf32_p_step");
     for step in 0..pv_steps {
         for (pair_idx, g) in [step * 2, step * 2 + 1].into_iter().enumerate() {
             let r0 = g * 4;
@@ -2331,32 +2356,7 @@ fn emit_two_row_tf32_p_step(body: &mut Vec<String>, spec: &AttentionCodegenSpec,
     emit_two_row_tf32_p_shuffle(body, [&regs[0], &regs[1], &regs[2], &regs[3]]);
 }
 
-/// A `tf32` call's register-resident `P` (`mma.sync` `m16n8k8`): of each step's 8 keys, a lane of group `g` takes columns
-/// `t` and `t + 4` (its place `t` in its four) of rows `g` and `g + 8` (`a0..a3`), which the scores' fragment gives the
-/// lanes of its four in pairs, column `c` lane `c / 2`'s `c % 2`-th.
-fn emit_two_row_tf32_p(body: &mut Vec<String>, spec: &AttentionCodegenSpec, pv_steps: u32) {
-    emit_two_row_tf32_p_setup(body);
-    for step in 0..pv_steps {
-        let r0 = step * 4;
-        for r in r0..r0 + 4 {
-            surface::emit_round_codes(body, spec, &format!("%f_s{r}"));
-        }
-        for (k, (src, lo, hi)) in [("%r_pk_lo", r0, r0 + 1), ("%r_pk_lo", r0 + 2, r0 + 3), ("%r_pk_hi", r0, r0 + 1), ("%r_pk_hi", r0 + 2, r0 + 3)]
-            .into_iter()
-            .enumerate()
-        {
-            body.extend([
-                format!("mov.b32 %r_pk_x0, %f_s{lo};"),
-                format!("mov.b32 %r_pk_x1, %f_s{hi};"),
-                format!("shfl.sync.idx.b32 %r_pk_x0, %r_pk_x0, {src}, 31, 0xffffffff;"),
-                format!("shfl.sync.idx.b32 %r_pk_x1, %r_pk_x1, {src}, 31, 0xffffffff;"),
-                format!("selp.b32 %r_p{}, %r_pk_x1, %r_pk_x0, %p_pk_odd;", step * 4 + k as u32),
-            ]);
-        }
-    }
-}
-
-/// Whether a call's `mma.sync` products split each fp32 operand in two (`AttentionSurface::highest` of a `tf32` call).
+/// Whether a call's `mma.sync` products split each fp32 operand into exact TF32 parts (`AttentionSurface::highest` of a `tf32` call).
 pub(super) fn splits_products(spec: &AttentionCodegenSpec) -> bool {
     spec.surface.highest && spec.dtype == MmaDType::Tf32
 }
@@ -2438,32 +2438,52 @@ pub(crate) fn emit_tf32_round_tile(body: &mut Vec<String>, (base, bytes): (&str,
     ]);
 }
 
+/// The exact ordered `(A_part, B_part)` TF32 MMA terms emitted by `emit_split_products` for
+/// `precision="highest"` (`x == xh + xm + xl`, omitted terms `<= 2^-33`). Shared single source of
+/// truth between codegen and `cost.rs` so CM02 pricing matches the emitted MMA multiplicity (`6x`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tf32SplitPart {
+    Hi,
+    Mid,
+    Lo,
+}
+
+pub(crate) const SPLIT_PRODUCT_TERMS: &[(Tf32SplitPart, Tf32SplitPart)] = &[
+    (Tf32SplitPart::Lo, Tf32SplitPart::Hi),
+    (Tf32SplitPart::Hi, Tf32SplitPart::Lo),
+    (Tf32SplitPart::Mid, Tf32SplitPart::Mid),
+    (Tf32SplitPart::Mid, Tf32SplitPart::Hi),
+    (Tf32SplitPart::Hi, Tf32SplitPart::Mid),
+    (Tf32SplitPart::Hi, Tf32SplitPart::Hi),
+];
+
 /// Emits `acc += A · B` of one `mma.sync` `k=8` step whose fp32 operands are split into 3 exact TF32 parts
-/// (`emit_tf32_split`: `x == xh + xm + xl`, zero bits dropped by Tensor Cores). Accumulates all 6 terms
-/// (`al·bh + ah·bl + am·bm + am·bh + ah·bm + ah·bh`, omitted terms `<= 2^-33`) from zero into `%f_split_lo0..3`
-/// before adding once into `acc` (avoiding running-sum swamping and hitting `~3e-8` / `0.999×` FP32 parity on H100).
-/// The trailing `bar.warp.sync 0xffffffff` is already converged (right after `mma.sync.aligned`) and prevents
-/// `ptxas` from hoisting independent `%f_split_lo0..3` chains across unrolled `g`/`step` iterations (`0 B` spill).
+/// (`emit_tf32_split`: `x == xh + xm + xl`, zero bits dropped by Tensor Cores). Accumulates all
+/// `SPLIT_PRODUCT_TERMS` from zero into `%f_split_lo0..3` before adding once into `acc` (avoiding
+/// running-sum swamping and matching IEEE FP32 accuracy). The trailing `bar.warp.sync 0xffffffff` is
+/// already converged (right after `mma.sync.aligned`) and prevents `ptxas` from hoisting independent
+/// `%f_split_lo0..3` chains across unrolled `g`/`step` iterations (`0 B` spill).
 pub(super) fn emit_split_products(body: &mut Vec<String>, dtype: MmaDType, acc: [&str; 4]) {
-    let (ah, am, al) = (
-        "{%r_sah0, %r_sah1, %r_sah2, %r_sah3}",
-        "{%r_sam0, %r_sam1, %r_sam2, %r_sam3}",
-        "{%r_sal0, %r_sal1, %r_sal2, %r_sal3}",
-    );
-    let (bh, bm, bl) = ("{%r_sbh0, %r_sbh1}", "{%r_sbm0, %r_sbm1}", "{%r_sbl0, %r_sbl1}");
+    let a_regs = |part: Tf32SplitPart| match part {
+        Tf32SplitPart::Hi => "{%r_sah0, %r_sah1, %r_sah2, %r_sah3}",
+        Tf32SplitPart::Mid => "{%r_sam0, %r_sam1, %r_sam2, %r_sam3}",
+        Tf32SplitPart::Lo => "{%r_sal0, %r_sal1, %r_sal2, %r_sal3}",
+    };
+    let b_regs = |part: Tf32SplitPart| match part {
+        Tf32SplitPart::Hi => "{%r_sbh0, %r_sbh1}",
+        Tf32SplitPart::Mid => "{%r_sbm0, %r_sbm1}",
+        Tf32SplitPart::Lo => "{%r_sbl0, %r_sbl1}",
+    };
     let lo = "{%f_split_lo0, %f_split_lo1, %f_split_lo2, %f_split_lo3}";
     body.extend([
         "mov.f32 %f_split_lo0, 0f00000000;".into(),
         "mov.f32 %f_split_lo1, 0f00000000;".into(),
         "mov.f32 %f_split_lo2, 0f00000000;".into(),
         "mov.f32 %f_split_lo3, 0f00000000;".into(),
-        dtype.mma_sync_instruction(lo, al, bh, lo, "%r_zero", "%r_zero"),
-        dtype.mma_sync_instruction(lo, ah, bl, lo, "%r_zero", "%r_zero"),
-        dtype.mma_sync_instruction(lo, am, bm, lo, "%r_zero", "%r_zero"),
-        dtype.mma_sync_instruction(lo, am, bh, lo, "%r_zero", "%r_zero"),
-        dtype.mma_sync_instruction(lo, ah, bm, lo, "%r_zero", "%r_zero"),
-        dtype.mma_sync_instruction(lo, ah, bh, lo, "%r_zero", "%r_zero"),
     ]);
+    for &(ap, bp) in SPLIT_PRODUCT_TERMS {
+        body.push(dtype.mma_sync_instruction(lo, a_regs(ap), b_regs(bp), lo, "%r_zero", "%r_zero"));
+    }
     for (i, dst) in acc.iter().enumerate() {
         body.push(format!("add.f32 {dst}, {dst}, %f_split_lo{i};"));
     }
@@ -2505,7 +2525,7 @@ pub(super) fn tf32_registers(spec: &AttentionCodegenSpec) -> Vec<PtxRegDecl> {
     ]
 }
 
-/// The registers `emit_two_row_tf32_p` takes.
+/// The registers `emit_two_row_tf32_p_step` takes.
 fn tf32_p_registers() -> [PtxRegDecl; 2] {
     [
         PtxRegDecl::named(PtxType::U32, &["%r_pk_lo", "%r_pk_hi", "%r_pk_h", "%r_pk_x0", "%r_pk_x1"]),
@@ -4507,46 +4527,31 @@ fn build_blackwell_tcgen05_attn_kernel(
         } else {
             (16, 1, [("%f_o", 0), ("%f_o", 0)])
         };
-        if n_steps >= 2 {
-            let (p0, b0) = bufs[0];
-            body.extend([
-                "mov.u32 %r_tmem_col, %r_tmem_o;".into(),
-                format!("tcgen05.ld.sync.aligned.32x32b.x{step}.b32 {{{}}}, [%r_tmem_col];", regs_of(b0, step, p0)),
-            ]);
-            for c in 0..n_steps {
-                let (pc, bc) = bufs[(c & 1) as usize];
-                body.push("tcgen05.wait::ld.sync.aligned;".into());
-                if c + 1 < n_steps {
-                    if c > 0 {
-                        body.push("tcgen05.wait::st.sync.aligned;".into());
-                    }
-                    let (pn, bn) = bufs[((c + 1) & 1) as usize];
-                    body.extend([
-                        format!("add.u32 %r_tmem_col, %r_tmem_o, {};", (c + 1) * step),
-                        format!("tcgen05.ld.sync.aligned.32x32b.x{step}.b32 {{{}}}, [%r_tmem_col];", regs_of(bn, step, pn)),
-                    ]);
+        let (p0, b0) = bufs[0];
+        body.extend([
+            "mov.u32 %r_tmem_col, %r_tmem_o;".into(),
+            format!("tcgen05.ld.sync.aligned.32x32b.x{step}.b32 {{{}}}, [%r_tmem_col];", regs_of(b0, step, p0)),
+        ]);
+        for c in 0..n_steps {
+            let (pc, bc) = bufs[(c & 1) as usize];
+            body.push("tcgen05.wait::ld.sync.aligned;".into());
+            if c + 1 < n_steps {
+                if c > 0 {
+                    body.push("tcgen05.wait::st.sync.aligned;".into());
                 }
-                for i in 0..step {
-                    body.push(format!("mul.f32 {pc}{}, {pc}{}, %f_alpha;", bc + i, bc + i));
-                }
+                let (pn, bn) = bufs[((c + 1) & 1) as usize];
                 body.extend([
-                    format!("add.u32 %r_tmem_col, %r_tmem_o, {};", c * step),
-                    format!("tcgen05.st.sync.aligned.32x32b.x{step}.b32 [%r_tmem_col], {{{}}};", regs_of(bc, step, pc)),
+                    format!("add.u32 %r_tmem_col, %r_tmem_o, {};", (c + 1) * step),
+                    format!("tcgen05.ld.sync.aligned.32x32b.x{step}.b32 {{{}}}, [%r_tmem_col];", regs_of(bn, step, pn)),
                 ]);
             }
-        } else {
-            body.extend([
-                "mov.u32 %r_tmem_col, %r_tmem_o;".into(),
-                format!("tcgen05.ld.sync.aligned.32x32b.x16.b32 {{{}}}, [%r_tmem_col];", regs_of(0, 16, "%f_o")),
-                "tcgen05.wait::ld.sync.aligned;".into(),
-            ]);
-            for i in 0..16 {
-                body.push(format!("mul.f32 %f_o{i}, %f_o{i}, %f_alpha;"));
+            for i in 0..step {
+                body.push(format!("mul.f32 {pc}{}, {pc}{}, %f_alpha;", bc + i, bc + i));
             }
-            body.push(format!(
-                "tcgen05.st.sync.aligned.32x32b.x16.b32 [%r_tmem_col], {{{}}};",
-                regs_of(0, 16, "%f_o")
-            ));
+            body.extend([
+                format!("add.u32 %r_tmem_col, %r_tmem_o, {};", c * step),
+                format!("tcgen05.st.sync.aligned.32x32b.x{step}.b32 [%r_tmem_col], {{{}}};", regs_of(bc, step, pc)),
+            ]);
         }
     }
     body.extend([
@@ -6265,7 +6270,7 @@ fn build_mma_sync_attn_kernel(
         "shl.b32 %r_lm_bcol, %r_lm_bcol, 1;".into(),
         "mad.lo.u32 %r_q_warp_row, %r_warp, 16, %r_lm_arow;".into(),
     ]);
-    // A `tf32` lane's column of the values, its group's (`emit_two_row_tf32_p`'s `g`), in bytes.
+    // A `tf32` lane's column of the values, its group's (`emit_two_row_tf32_p_step`'s `g`), in bytes.
     if spec.dtype == MmaDType::Tf32 {
         body.push("shl.b32 %r_v_lane, %r_group, 2;".into());
     }
@@ -8818,8 +8823,9 @@ mod tests {
             AttentionPlanError::SmemBudgetExceeded
         );
 
-        // Default-mode softcap (`accurate=false`) must emit zero `div.rn.f32`, and prefill
-        // backward softcap must use the shared `4*e/(1+e)^2` derivative (no `1 - tanh^2`).
+        // Default-mode 16-bit softcap (`accurate=false`) keeps fast `tanh.approx.f32` (zero `div.rn.f32`),
+        // while FP32 decode and FP32 `precision="highest"` prefill use exact hybrid `tanhf` (no `tanh.approx.f32`),
+        // and prefill backward softcap uses the shared `4*e/(1+e)^2` derivative (no `1 - tanh^2`).
         let fast_dec = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
             target_sm: TargetSm::Sm100a,
             io_dtype: ReductionIoDType::Bf16,
@@ -8828,7 +8834,49 @@ mod tests {
             has_spans: false,
         })
         .unwrap();
-        assert!(!fast_dec.ptx_text.contains("div.rn.f32"), "fast default decode must avoid div.rn.f32");
+        assert!(
+            fast_dec.ptx_text.contains("tanh.approx.f32") && !fast_dec.ptx_text.contains("div.rn.f32"),
+            "fast default BF16 decode must keep tanh.approx.f32 and avoid div.rn.f32"
+        );
+        let f32_dec = emit_flash_decode_split_kv_ptx(FlashDecodeSpec {
+            target_sm: TargetSm::Sm80,
+            io_dtype: ReductionIoDType::F32,
+            req: AttentionPlanRequest { dtype: MmaDType::Tf32, accurate: false, softcap: true, uses_pdl: false, ..dec_req },
+            kv_head_major_pages: false,
+            has_spans: false,
+        })
+        .unwrap();
+        assert!(
+            !f32_dec.ptx_text.contains("tanh.approx.f32") && f32_dec.ptx_text.contains("div.rn.f32"),
+            "FP32 decode softcap must use exact hybrid tanhf (no tanh.approx.f32)"
+        );
+        let f32_high_fwd = emit_attention_ptx(&AttentionCodegenSpec {
+            symbol: "rime_fwd_f32_highest_softcap".into(),
+            target_sm: TargetSm::Sm80,
+            direction: AttentionDirection::Forward,
+            dtype: MmaDType::Tf32,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: 64,
+            value_dim: 64,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: true,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface { highest: true, ..Default::default() },
+            kv_splits: 1,
+            packed_heads: 1,
+        })
+        .unwrap();
+        assert!(
+            !f32_high_fwd.ptx_text.contains("tanh.approx.f32") && f32_high_fwd.ptx_text.contains("div.rn.f32"),
+            "FP32 highest prefill forward softcap must use exact hybrid tanhf"
+        );
         let bwd_cap = emit_attention_ptx(&AttentionCodegenSpec {
             symbol: "rime_bwd_softcap_sech2".into(),
             target_sm: TargetSm::Sm100a,
@@ -8853,6 +8901,815 @@ mod tests {
         })
         .unwrap();
         assert!(bwd_cap.ptx_text.contains("0fc038aa3b") && !bwd_cap.ptx_text.contains("sub.f32 %f_dcap, 0f3f800000"));
+    }
+
+    /// Behavioral float64 `ptx_eval` proof for Blackwell `D=256` attention backward:
+    /// (a) `split_bf16_128` `dK` zero-bubble `buf_q <-> buf_do` ping-pong + `dV` mid-softmax TMEM
+    ///     double-buffered `S_0`/`S_1` across `tiles = 1, 2, 3`, GQA=2, asymmetric `(D=256, Dv=208)`,
+    ///     and multi-chunk `skip_bits` (`even -> empty -> odd -> single` chunks) + `spans.ids`
+    ///     (uniform-doc tile + mixed-doc edge tile) + nonzero `lse_tail`,
+    /// (b) `BackwardDq` `D=256` `stages=2` TMEM `dS` (`64x64`, both BF16 `dO` and FP32 `split_grads` `dO`,
+    ///     plus multi-chunk `skip_bits` + `spans.ids` + nonzero `lse_tail`) and `128x64` `dq_asym_staged`,
+    /// (c) `cost.rs` default selection of `128x64` `split_bf16_128` and `BackwardDq` `stages=2`/`dq_asym`,
+    /// (d) `ptxas` zero-spill (`0 B` frame/stack) certification on `sm_103a` under `DEW_PTXAS`.
+    #[test]
+    fn behavioral_witness_blackwell_d256_split_128_pingpong_and_dq_tmem_ds_vs_f64() {
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_grid_3d, s32_bytes,
+        };
+
+        let rbf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
+        let log2e = std::f64::consts::LOG2_E;
+        let fill = |len: usize, seed: usize, scale: f32| -> Vec<f32> {
+            (0..len).map(|i| rbf16((((i * 17 + seed * 13 + 3) % 23) as f32 - 11.0) * scale)).collect()
+        };
+        let tma_16 = |buf: usize, batches: usize, rows: usize, cols: usize, box_rows: u32| {
+            let swz = effective_local_swizzle(MmaDType::Bf16, cols as u32, SwizzleMode::B128);
+            let box_cols = crate::codegen::tma::tma_atom_bytes(MmaDType::Bf16, swz, cols as u32) / 2;
+            ParamVal::Tma3d {
+                buf,
+                batches: batches as u32,
+                rows: rows as u32,
+                cols: cols as u32,
+                box_rows,
+                box_cols,
+                elem_bytes: 2,
+            }
+        };
+        let tma_32 = |buf: usize, batches: usize, rows: usize, cols: usize, box_rows: u32| {
+            let swz = effective_local_swizzle(MmaDType::Tf32, cols as u32, SwizzleMode::B128);
+            let box_cols = crate::codegen::tma::tma_atom_bytes(MmaDType::Tf32, swz, cols as u32) / 4;
+            ParamVal::Tma3d {
+                buf,
+                batches: batches as u32,
+                rows: rows as u32,
+                cols: cols as u32,
+                box_rows,
+                box_cols,
+                elem_bytes: 4,
+            }
+        };
+
+        // --- (a) `split_bf16_128` dK ping-pong + dV TMEM double-buf S across tiles=1, 2, 3 & GQA/asym ---
+        for &(sq, skv, hq, hkv, hd, vd, mask) in &[
+            (100usize, 64usize, 1usize, 1usize, 256usize, 256usize, AttentionMask::Full),
+            (200, 64, 1, 1, 256, 256, AttentionMask::Causal),
+            (300, 64, 1, 1, 256, 256, AttentionMask::Full),
+            (300, 64, 2, 1, 256, 208, AttentionMask::Causal),
+        ] {
+            let gqa = hq / hkv;
+            let scale = 1.0 / (hd as f64).sqrt();
+            let scale_log2e = (scale * log2e) as f32;
+            let q = fill(hq * sq * hd, 1, 0.04);
+            let k = fill(hkv * skv * hd, 2, 0.04);
+            let v = fill(hkv * skv * vd, 3, 0.05);
+            let d_o = fill(hq * sq * vd, 4, 0.05);
+
+            let mut lse = vec![0.0f32; hq * sq];
+            let mut lse_tail = vec![0.0f32; hq * sq];
+            let mut d_row = vec![0.0f32; hq * sq];
+            let mut ref_dk = vec![0.0f64; hkv * skv * hd];
+            let mut ref_dv = vec![0.0f64; hkv * skv * vd];
+            for h in 0..hq {
+                let kh = h / gqa;
+                for qi in 0..sq {
+                    let mut logits = vec![f64::NEG_INFINITY; skv];
+                    let mut peak = f64::NEG_INFINITY;
+                    for ki in 0..skv {
+                        if matches!(mask, AttentionMask::Causal) && ki > qi {
+                            continue;
+                        }
+                        let mut acc = 0.0f64;
+                        for d in 0..hd {
+                            acc += f64::from(q[(h * sq + qi) * hd + d]) * f64::from(k[(kh * skv + ki) * hd + d]);
+                        }
+                        let s = acc * scale;
+                        logits[ki] = s;
+                        peak = peak.max(s);
+                    }
+                    let sum_e: f64 = logits.iter().map(|&s| if s.is_finite() { (s - peak).exp() } else { 0.0 }).sum();
+                    let lse2 = (peak + sum_e.ln()) * log2e;
+                    let tail = 0.0625 * ((qi % 5) as f64 - 2.0);
+                    lse[h * sq + qi] = (lse2 - tail) as f32;
+                    lse_tail[h * sq + qi] = tail as f32;
+                    let mut out_row = vec![0.0f64; vd];
+                    let mut probs = vec![0.0f64; skv];
+                    for ki in 0..skv {
+                        if logits[ki].is_finite() {
+                            let p = (logits[ki] - peak).exp() / sum_e;
+                            probs[ki] = p;
+                            for d in 0..vd {
+                                out_row[d] += p * f64::from(v[(kh * skv + ki) * vd + d]);
+                            }
+                        }
+                    }
+                    let mut d_val = 0.0f64;
+                    for d in 0..vd {
+                        d_val += out_row[d] * f64::from(d_o[(h * sq + qi) * vd + d]);
+                    }
+                    d_row[h * sq + qi] = d_val as f32;
+                    for ki in 0..skv {
+                        let p = probs[ki];
+                        if p == 0.0 {
+                            continue;
+                        }
+                        let mut dp = 0.0f64;
+                        for d in 0..vd {
+                            dp += f64::from(d_o[(h * sq + qi) * vd + d]) * f64::from(v[(kh * skv + ki) * vd + d]);
+                        }
+                        let ds = p * (dp - d_val) * scale;
+                        for d in 0..hd {
+                            ref_dk[(kh * skv + ki) * hd + d] += ds * f64::from(q[(h * sq + qi) * hd + d]);
+                        }
+                        for d in 0..vd {
+                            ref_dv[(kh * skv + ki) * vd + d] += p * f64::from(d_o[(h * sq + qi) * vd + d]);
+                        }
+                    }
+                }
+            }
+
+            let dkv_spec = AttentionCodegenSpec {
+                symbol: format!("rime_test_s128_sq{sq}_dv{vd}"),
+                target_sm: TargetSm::Sm103a,
+                direction: AttentionDirection::BackwardDkvDq,
+                dtype: MmaDType::Bf16,
+                block_q: 128,
+                block_kv: 64,
+                head_dim: hd as u32,
+                value_dim: vd as u32,
+                stages: 1,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask,
+                softcap: false,
+                gqa_ratio: gqa as u32,
+                swizzle: SwizzleMode::B128,
+                surface: AttentionSurface { heads: hq as u32, deterministic: true, ..AttentionSurface::default() },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let dkv_k = emit_attention_ptx(&dkv_spec).unwrap_or_else(|e| panic!("emit s128 sq={sq}: {e}"));
+            assert!(dkv_k.smem_bytes <= 230_400, "s128 smem {}", dkv_k.smem_bytes);
+            assert_eq!(dkv_k.tmem_columns, 512);
+            let dkv_res = run_ptx_grid_3d(
+                &dkv_k.ptx_text,
+                [2 * skv.div_ceil(64) as u32, hkv as u32, 1],
+                dkv_k.threads_per_block,
+                dkv_k.smem_bytes,
+                &[
+                    ("tmap_q", tma_16(0, hq, sq, hd, 128)),
+                    ("tmap_k", tma_16(1, hkv, skv, hd, 64)),
+                    ("tmap_v", tma_16(2, hkv, skv, vd, 64)),
+                    ("tmap_do", tma_16(3, hq, sq, vd, 128)),
+                    ("ptr_lse", ParamVal::Buf(4)),
+                    ("ptr_lse_tail", ParamVal::Buf(5)),
+                    ("ptr_d_row", ParamVal::Buf(6)),
+                    ("ptr_dk", ParamVal::Buf(7)),
+                    ("ptr_dv", ParamVal::Buf(8)),
+                    ("seq_q", ParamVal::U32(sq as u32)),
+                    ("seq_kv", ParamVal::U32(skv as u32)),
+                    ("scale_log2e", ParamVal::F32(scale_log2e)),
+                ],
+                vec![
+                    bf16_bytes(&q),
+                    bf16_bytes(&k),
+                    bf16_bytes(&v),
+                    bf16_bytes(&d_o),
+                    f32_bytes(&lse),
+                    f32_bytes(&lse_tail),
+                    f32_bytes(&d_row),
+                    vec![0xAAu8; hkv * skv * hd * 4],
+                    vec![0xAAu8; hkv * skv * vd * 4],
+                ],
+            );
+            let got_dk = read_f32s(&dkv_res.buffers[7]);
+            let got_dv = read_f32s(&dkv_res.buffers[8]);
+            for (name, got, want) in [("dK", &got_dk, &ref_dk), ("dV", &got_dv, &ref_dv)] {
+                for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                    let err = (f64::from(g) - w).abs();
+                    assert!(
+                        err < 2e-2 * w.abs().max(1.0),
+                        "s128 sq={sq} dv={vd} {name}[{i}] got={g} ref={w} err={err}"
+                    );
+                }
+            }
+        }
+
+        // --- (a2) `split_bf16_128` multi-chunk `skip_bits` (chunks: 2 -> 0 -> 3 -> 1) + `spans.ids` + `lse_tail` ---
+        {
+            let (sq, skv, d) = (12_800usize, 128usize, 256usize);
+            let key_words = skv.div_ceil(32);
+            let active_tiles: &[usize] = &[0, 3, 64, 67, 70, 97];
+            let scale = 1.0 / (d as f64).sqrt();
+            let scale_log2e = (scale * log2e) as f32;
+            let mut q = vec![0.0f32; sq * d];
+            let mut d_o = vec![0.0f32; sq * d];
+            let k = fill(skv * d, 5, 0.04);
+            let v = fill(skv * d, 6, 0.05);
+            let span_start = vec![0i32; sq];
+            let span_end = vec![skv as i32; sq];
+            let key_ids: Vec<i32> = (0..skv).map(|ki| if ki < 96 { 1 } else { 2 }).collect();
+            let mut query_ids = vec![1i32; sq];
+            let mut key_bits = vec![0i32; key_words * sq];
+            let mut lse = vec![0.0f32; sq];
+            let mut lse_tail = vec![0.0f32; sq];
+            let mut d_row = vec![0.0f32; sq];
+            let mut ref_dk = vec![0.0f64; skv * d];
+            let mut ref_dv = vec![0.0f64; skv * d];
+
+            for (t_idx, &tile) in active_tiles.iter().enumerate() {
+                for row in 0..128usize {
+                    let qi = tile * 128 + row;
+                    query_ids[qi] = if (row + t_idx) % 3 == 0 { 2 } else { 1 };
+                    for j in 0..d {
+                        q[qi * d + j] = rbf16((((qi * 11 + j * 7 + 1) % 19) as f32 - 9.0) * 0.04);
+                        d_o[qi * d + j] = rbf16((((qi * 13 + j * 5 + 3) % 17) as f32 - 8.0) * 0.05);
+                    }
+                    let m0 = 0x55AA_33CCu32.rotate_left((row as u32) % 13) as i32;
+                    let m1 = 0x3C69_F00Fu32.rotate_left((row as u32) % 11) as i32;
+                    let m2 = 0xA55A_0FF0u32.rotate_left((row as u32) % 7) as i32;
+                    let m3 = 0xF0F0_5555u32.rotate_left((row as u32) % 5) as i32;
+                    for (w, bits) in [m0, m1, m2, m3].into_iter().enumerate() {
+                        key_bits[w * sq + qi] = bits;
+                    }
+                    let mut logits = vec![f64::NEG_INFINITY; skv];
+                    let mut peak = f64::NEG_INFINITY;
+                    for ki in 0..skv {
+                        let bit_on = ((key_bits[(ki / 32) * sq + qi] as u32) >> (ki % 32)) & 1 != 0;
+                        if !bit_on || key_ids[ki] != query_ids[qi] {
+                            continue;
+                        }
+                        let mut acc = 0.0f64;
+                        for j in 0..d {
+                            acc += f64::from(q[qi * d + j]) * f64::from(k[ki * d + j]);
+                        }
+                        let s = acc * scale;
+                        logits[ki] = s;
+                        peak = peak.max(s);
+                    }
+                    if !peak.is_finite() {
+                        continue;
+                    }
+                    let sum_e: f64 = logits.iter().map(|&s| if s.is_finite() { (s - peak).exp() } else { 0.0 }).sum();
+                    let lse2 = (peak + sum_e.ln()) * log2e;
+                    let tail = 0.09375 * ((t_idx as f64) - 2.0);
+                    lse[qi] = (lse2 - tail) as f32;
+                    lse_tail[qi] = tail as f32;
+                    let mut out_row = vec![0.0f64; d];
+                    let mut probs = vec![0.0f64; skv];
+                    for ki in 0..skv {
+                        if logits[ki].is_finite() {
+                            let p = (logits[ki] - peak).exp() / sum_e;
+                            probs[ki] = p;
+                            for j in 0..d {
+                                out_row[j] += p * f64::from(v[ki * d + j]);
+                            }
+                        }
+                    }
+                    let mut d_val = 0.0f64;
+                    for j in 0..d {
+                        d_val += out_row[j] * f64::from(d_o[qi * d + j]);
+                    }
+                    d_row[qi] = d_val as f32;
+                    for ki in 0..skv {
+                        let p = probs[ki];
+                        if p == 0.0 {
+                            continue;
+                        }
+                        let mut dp = 0.0f64;
+                        for j in 0..d {
+                            dp += f64::from(d_o[qi * d + j]) * f64::from(v[ki * d + j]);
+                        }
+                        let ds = p * (dp - d_val) * scale;
+                        for j in 0..d {
+                            ref_dk[ki * d + j] += ds * f64::from(q[qi * d + j]);
+                            ref_dv[ki * d + j] += p * f64::from(d_o[qi * d + j]);
+                        }
+                    }
+                }
+            }
+
+            let dkv_spec = AttentionCodegenSpec {
+                symbol: "rime_test_s128_multichunk_bits_ids".into(),
+                target_sm: TargetSm::Sm103a,
+                direction: AttentionDirection::BackwardDkvDq,
+                dtype: MmaDType::Bf16,
+                block_q: 128,
+                block_kv: 64,
+                head_dim: d as u32,
+                value_dim: d as u32,
+                stages: 1,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Full,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: SwizzleMode::B128,
+                surface: AttentionSurface {
+                    heads: 1,
+                    spans: Some(KeySpans { runs: 1, ids: true, bits: true }),
+                    deterministic: true,
+                    ..AttentionSurface::default()
+                },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let dkv_k = emit_attention_ptx(&dkv_spec).expect("emit multi-chunk s128");
+            let dkv_res = run_ptx_grid_3d(
+                &dkv_k.ptx_text,
+                [2 * skv.div_ceil(64) as u32, 1, 1],
+                dkv_k.threads_per_block,
+                dkv_k.smem_bytes,
+                &[
+                    ("tmap_q", tma_16(0, 1, sq, d, 128)),
+                    ("tmap_k", tma_16(1, 1, skv, d, 64)),
+                    ("tmap_v", tma_16(2, 1, skv, d, 64)),
+                    ("tmap_do", tma_16(3, 1, sq, d, 128)),
+                    ("ptr_lse", ParamVal::Buf(4)),
+                    ("ptr_lse_tail", ParamVal::Buf(5)),
+                    ("ptr_d_row", ParamVal::Buf(6)),
+                    ("ptr_dk", ParamVal::Buf(7)),
+                    ("ptr_dv", ParamVal::Buf(8)),
+                    ("ptr_span_start", ParamVal::Buf(9)),
+                    ("ptr_span_end", ParamVal::Buf(10)),
+                    ("ptr_query_ids", ParamVal::Buf(11)),
+                    ("ptr_key_ids", ParamVal::Buf(12)),
+                    ("ptr_key_bits", ParamVal::Buf(13)),
+                    ("seq_q", ParamVal::U32(sq as u32)),
+                    ("seq_kv", ParamVal::U32(skv as u32)),
+                    ("key_words", ParamVal::U32(key_words as u32)),
+                    ("scale_log2e", ParamVal::F32(scale_log2e)),
+                ],
+                vec![
+                    bf16_bytes(&q),
+                    bf16_bytes(&k),
+                    bf16_bytes(&v),
+                    bf16_bytes(&d_o),
+                    f32_bytes(&lse),
+                    f32_bytes(&lse_tail),
+                    f32_bytes(&d_row),
+                    vec![0xAAu8; skv * d * 4],
+                    vec![0xAAu8; skv * d * 4],
+                    s32_bytes(&span_start),
+                    s32_bytes(&span_end),
+                    s32_bytes(&query_ids),
+                    s32_bytes(&key_ids),
+                    s32_bytes(&key_bits),
+                ],
+            );
+            let got_dk = read_f32s(&dkv_res.buffers[7]);
+            let got_dv = read_f32s(&dkv_res.buffers[8]);
+            for (name, got, want) in [("dK", &got_dk, &ref_dk), ("dV", &got_dv, &ref_dv)] {
+                for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                    let err = (f64::from(g) - w).abs();
+                    assert!(
+                        err < 2e-2 * w.abs().max(1.0),
+                        "s128 multi-chunk skip_bits {name}[{i}] got={g} ref={w} err={err}"
+                    );
+                }
+            }
+        }
+
+        // --- (b) `BackwardDq` `D=256`: `64x64 stages=2` (BF16 & FP32 `split_grads` dO) + `128x64 dq_asym`
+        //     multi-chunk (`skv = 4224`, live tiles `0, 64, 65`, skipped tiles `1..63` poisoned with NaN) ---
+        for &(bq, stages, split_grads, sq, skv, sparse_multi) in &[
+            (64u32, 2u32, false, 64usize, 192usize, false),
+            (64, 2, true, 64, 192, false),
+            (128, 1, false, 140, 66 * 64, true),
+        ] {
+            let d = 256usize;
+            let key_words = skv.div_ceil(32);
+            let scale = 1.0 / (d as f64).sqrt();
+            let scale_log2e = (scale * log2e) as f32;
+            let q = fill(sq * d, 7, 0.04);
+            let k = fill(skv * d, 8, 0.04);
+            let mut v = fill(skv * d, 9, 0.05);
+            let d_o: Vec<f32> = if split_grads {
+                (0..sq * d).map(|i| (((i * 19 + 5) % 29) as f32 - 14.0) * 0.037).collect()
+            } else {
+                fill(sq * d, 10, 0.05)
+            };
+            let span_start = vec![0i32; sq];
+            let span_end = vec![skv as i32; sq];
+            let key_ids: Vec<i32> = if sparse_multi {
+                (0..skv).map(|ki| if !(64..65 * 64).contains(&ki) { 1 } else { 2 }).collect()
+            } else {
+                (0..skv).map(|ki| if ki < 96 { 1 } else { 2 }).collect()
+            };
+            let query_ids: Vec<i32> = (0..sq).map(|qi| if qi % 3 == 0 { 2 } else { 1 }).collect();
+            let mut key_bits = vec![0i32; key_words * sq];
+            if sparse_multi {
+                // Poison skipped tiles `1..63` (`64..4096`) in `V` so failing to skip any tile turns `dQ` to NaN.
+                for val in &mut v[64 * d..64 * 64 * d] {
+                    *val = f32::NAN;
+                }
+            }
+            let live_keys: Vec<usize> = if sparse_multi {
+                (0..64).chain(64 * 64..66 * 64).collect()
+            } else {
+                (0..skv).collect()
+            };
+            let mut lse = vec![0.0f32; sq];
+            let mut lse_tail = vec![0.0f32; sq];
+            let mut d_row = vec![0.0f32; sq];
+            let mut ref_dq = vec![0.0f64; sq * d];
+            let mask = AttentionMask::Full;
+            for qi in 0..sq {
+                if sparse_multi {
+                    for w in [0usize, 1, 128, 129, 130, 131] {
+                        key_bits[w * sq + qi] = 0xF5A3_C69Du32.rotate_left((qi + w * 3) as u32 % 17) as i32;
+                    }
+                } else {
+                    for w in 0..key_words {
+                        key_bits[w * sq + qi] = 0xF5A3_C69Du32.rotate_left((qi + w * 3) as u32 % 17) as i32;
+                    }
+                }
+                let mut logits = vec![f64::NEG_INFINITY; live_keys.len()];
+                let mut peak = f64::NEG_INFINITY;
+                for (li, &ki) in live_keys.iter().enumerate() {
+                    let bit_on = ((key_bits[(ki / 32) * sq + qi] as u32) >> (ki % 32)) & 1 != 0;
+                    if !bit_on || key_ids[ki] != query_ids[qi] {
+                        continue;
+                    }
+                    let mut acc = 0.0f64;
+                    for j in 0..d {
+                        acc += f64::from(q[qi * d + j]) * f64::from(k[ki * d + j]);
+                    }
+                    let s = acc * scale;
+                    logits[li] = s;
+                    peak = peak.max(s);
+                }
+                if !peak.is_finite() {
+                    continue;
+                }
+                let sum_e: f64 = logits.iter().map(|&s| if s.is_finite() { (s - peak).exp() } else { 0.0 }).sum();
+                let lse2 = (peak + sum_e.ln()) * log2e;
+                let tail = 0.03125 * ((qi % 7) as f64 - 3.0);
+                lse[qi] = (lse2 - tail) as f32;
+                lse_tail[qi] = tail as f32;
+                let mut out_row = vec![0.0f64; d];
+                let mut probs = vec![0.0f64; live_keys.len()];
+                for (li, &ki) in live_keys.iter().enumerate() {
+                    if logits[li].is_finite() {
+                        let p = (logits[li] - peak).exp() / sum_e;
+                        probs[li] = p;
+                        for j in 0..d {
+                            out_row[j] += p * f64::from(v[ki * d + j]);
+                        }
+                    }
+                }
+                let mut d_val = 0.0f64;
+                for j in 0..d {
+                    d_val += out_row[j] * f64::from(d_o[qi * d + j]);
+                }
+                d_row[qi] = d_val as f32;
+                for (li, &ki) in live_keys.iter().enumerate() {
+                    let p = probs[li];
+                    if p == 0.0 {
+                        continue;
+                    }
+                    let mut dp = 0.0f64;
+                    for j in 0..d {
+                        dp += f64::from(d_o[qi * d + j]) * f64::from(v[ki * d + j]);
+                    }
+                    let ds = p * (dp - d_val) * scale;
+                    for j in 0..d {
+                        ref_dq[qi * d + j] += ds * f64::from(k[ki * d + j]);
+                    }
+                }
+            }
+            let dq_spec = AttentionCodegenSpec {
+                symbol: format!("rime_test_dq_d256_bq{bq}_st{stages}_sg{}", u8::from(split_grads)),
+                target_sm: TargetSm::Sm103a,
+                direction: AttentionDirection::BackwardDq,
+                dtype: MmaDType::Bf16,
+                block_q: bq,
+                block_kv: 64,
+                head_dim: d as u32,
+                value_dim: d as u32,
+                stages,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: SwizzleMode::B128,
+                surface: AttentionSurface {
+                    heads: 1,
+                    spans: Some(KeySpans { runs: 1, ids: true, bits: true }),
+                    deterministic: true,
+                    split_grads,
+                    ..AttentionSurface::default()
+                },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let dq_k = emit_attention_ptx(&dq_spec)
+                .unwrap_or_else(|e| panic!("emit dq bq={bq} st={stages} sg={split_grads}: {e}"));
+            assert!(dq_k.smem_bytes <= 230_400, "dq bq={bq} st={stages} sg={split_grads} smem {}", dq_k.smem_bytes);
+            assert_eq!(dq_k.tmem_columns, 512);
+            let do_tma = if split_grads { tma_32(3, 1, sq, d, bq) } else { tma_16(3, 1, sq, d, bq) };
+            let do_bytes = if split_grads { f32_bytes(&d_o) } else { bf16_bytes(&d_o) };
+            let dq_res = run_ptx_grid_3d(
+                &dq_k.ptx_text,
+                [sq.div_ceil(bq as usize) as u32, 1, 1],
+                dq_k.threads_per_block,
+                dq_k.smem_bytes,
+                &[
+                    ("tmap_q", tma_16(0, 1, sq, d, bq)),
+                    ("tmap_k", tma_16(1, 1, skv, d, 64)),
+                    ("tmap_v", tma_16(2, 1, skv, d, 64)),
+                    ("tmap_do", do_tma),
+                    ("ptr_lse", ParamVal::Buf(4)),
+                    ("ptr_lse_tail", ParamVal::Buf(5)),
+                    ("ptr_d_row", ParamVal::Buf(6)),
+                    ("ptr_dq", ParamVal::Buf(7)),
+                    ("ptr_span_start", ParamVal::Buf(8)),
+                    ("ptr_span_end", ParamVal::Buf(9)),
+                    ("ptr_query_ids", ParamVal::Buf(10)),
+                    ("ptr_key_ids", ParamVal::Buf(11)),
+                    ("ptr_key_bits", ParamVal::Buf(12)),
+                    ("seq_q", ParamVal::U32(sq as u32)),
+                    ("seq_kv", ParamVal::U32(skv as u32)),
+                    ("key_words", ParamVal::U32(key_words as u32)),
+                    ("scale_log2e", ParamVal::F32(scale_log2e)),
+                ],
+                vec![
+                    bf16_bytes(&q),
+                    bf16_bytes(&k),
+                    bf16_bytes(&v),
+                    do_bytes,
+                    f32_bytes(&lse),
+                    f32_bytes(&lse_tail),
+                    f32_bytes(&d_row),
+                    f32_bytes(&vec![f32::NAN; sq * d]),
+                    s32_bytes(&span_start),
+                    s32_bytes(&span_end),
+                    s32_bytes(&query_ids),
+                    s32_bytes(&key_ids),
+                    s32_bytes(&key_bits),
+                ],
+            );
+            let got_dq = read_f32s(&dq_res.buffers[7]);
+            for (i, (&g, &w)) in got_dq.iter().zip(ref_dq.iter()).enumerate() {
+                let err = (f64::from(g) - w).abs();
+                assert!(
+                    err < 2e-2 * w.abs().max(1.0),
+                    "BackwardDq D256 bq={bq} st={stages} sg={split_grads} dQ[{i}] got={g} ref={w} err={err}"
+                );
+            }
+        }
+
+        // --- (c) `cost.rs` ranking selects `128x64` `split_bf16_128` and `BackwardDq` `stages=2`/`dq_asym` ---
+        for sm in [TargetSm::Sm100a, TargetSm::Sm103a] {
+            let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+            let base_req = AttentionPlanRequest {
+                kind: AttentionScheduleKind::PrefillBackward,
+                dtype: MmaDType::Bf16,
+                batch: 2,
+                seq_q: 4096,
+                seq_kv: 4096,
+                num_q_heads: 16,
+                num_kv_heads: 4,
+                head_dim: 256,
+                value_dim: 256,
+                page_size: 0,
+                mask: AttentionMask::Causal,
+                softcap: false,
+                has_sinks: false,
+                has_doc_ids: false,
+                accurate: false,
+                uses_pdl: false,
+                keeps_probabilities: false,
+                staged_key_bytes: 0,
+                values_in_key: false,
+                makes: BackwardMakes {
+                    key_grads: true,
+                    query_grads: false,
+                    bias_grads: false,
+                    delta_of_output: false,
+                    adds_query_grads: false,
+                    ordered_band: false,
+                },
+                split_grads: false,
+                requested_block_q: 0,
+                requested_block_kv: 0,
+                requested_stages: 0,
+                requested_splits: 1,
+            };
+            let (_, dkv_plan) =
+                crate::codegen::cost::cheapest_attention_request_with_admit(base_req, (1, 1), &facts, |_| Ok(()))
+                    .unwrap();
+            assert_eq!(
+                (dkv_plan.block_q, dkv_plan.block_kv, dkv_plan.stages),
+                (128, 64, 1),
+                "{sm:?}: expected split_bf16_128 (128x64, stages=1) ranked first, got {dkv_plan:?}"
+            );
+            let dq_makes = BackwardMakes {
+                key_grads: false,
+                query_grads: true,
+                bias_grads: false,
+                delta_of_output: false,
+                adds_query_grads: false,
+                ordered_band: false,
+            };
+            let (_, dq_sg_plan) = crate::codegen::cost::cheapest_attention_request_with_admit(
+                AttentionPlanRequest { makes: dq_makes, split_grads: true, ..base_req },
+                (1, 1),
+                &facts,
+                |_| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(
+                (dq_sg_plan.block_q, dq_sg_plan.block_kv, dq_sg_plan.stages),
+                (64, 64, 2),
+                "{sm:?}: expected BackwardDq split_grads D256 (64x64, stages=2), got {dq_sg_plan:?}"
+            );
+            let (_, dq_asym_plan) = crate::codegen::cost::cheapest_attention_request_with_admit(
+                AttentionPlanRequest { makes: dq_makes, split_grads: false, ..base_req },
+                (1, 1),
+                &facts,
+                |_| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(
+                (dq_asym_plan.block_q, dq_asym_plan.block_kv, dq_asym_plan.stages),
+                (128, 64, 1),
+                "{sm:?}: expected BackwardDq D256 (128x64, stages=1 dq_asym), got {dq_asym_plan:?}"
+            );
+        }
+
+        // --- (d) `ptxas` zero-spill (`0 B` frame/stack) certification on `sm_103a` under `DEW_PTXAS` ---
+        if let Some(ptxas) = crate::ptxas::resolve_ptxas_from_env().expect("resolve ptxas") {
+            let version = crate::ptxas::fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas").version;
+            if crate::ptxas::ptxas_supports_target(version, TargetSm::Sm103a) {
+                let scratch_base = std::env::var_os("CARGO_TARGET_DIR")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| std::env::current_dir().expect("cwd").join("target"));
+                let scratch = crate::ptxas::ptxas_scratch_dir(&scratch_base).expect("ptxas scratch dir");
+                let cert_cases = [
+                    (
+                        "s128_d256_plain",
+                        AttentionCodegenSpec {
+                            symbol: "rime_cert_s128_d256_plain".into(),
+                            target_sm: TargetSm::Sm103a,
+                            direction: AttentionDirection::BackwardDkvDq,
+                            dtype: MmaDType::Bf16,
+                            block_q: 128,
+                            block_kv: 64,
+                            head_dim: 256,
+                            value_dim: 256,
+                            stages: 1,
+                            cluster_ctas: 1,
+                            allow_nonportable_cluster: false,
+                            uses_cta_group_2: false,
+                            uses_pdl: true,
+                            mask: AttentionMask::Causal,
+                            softcap: false,
+                            gqa_ratio: 4,
+                            swizzle: SwizzleMode::B128,
+                            surface: AttentionSurface { heads: 16, deterministic: true, ..AttentionSurface::default() },
+                            kv_splits: 1,
+                            packed_heads: 1,
+                        },
+                    ),
+                    (
+                        "s128_d256_spans_rope",
+                        AttentionCodegenSpec {
+                            symbol: "rime_cert_s128_d256_spans_rope".into(),
+                            target_sm: TargetSm::Sm103a,
+                            direction: AttentionDirection::BackwardDkvDq,
+                            dtype: MmaDType::Bf16,
+                            block_q: 128,
+                            block_kv: 64,
+                            head_dim: 256,
+                            value_dim: 256,
+                            stages: 1,
+                            cluster_ctas: 1,
+                            allow_nonportable_cluster: false,
+                            uses_cta_group_2: false,
+                            uses_pdl: true,
+                            mask: AttentionMask::Full,
+                            softcap: false,
+                            gqa_ratio: 4,
+                            swizzle: SwizzleMode::B128,
+                            surface: AttentionSurface {
+                                layout: AttentionLayout::Bshd,
+                                heads: 16,
+                                spans: Some(KeySpans { runs: 1, ids: true, bits: true }),
+                                rope_pullback: Some(RopePullback {
+                                    rope: Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: true },
+                                    query: true,
+                                    key: true,
+                                }),
+                                deterministic: true,
+                                ..AttentionSurface::default()
+                            },
+                            kv_splits: 1,
+                            packed_heads: 1,
+                        },
+                    ),
+                    (
+                        "dq_d256_64x64_st2_sg",
+                        AttentionCodegenSpec {
+                            symbol: "rime_cert_dq_d256_64x64_st2_sg".into(),
+                            target_sm: TargetSm::Sm103a,
+                            direction: AttentionDirection::BackwardDq,
+                            dtype: MmaDType::Bf16,
+                            block_q: 64,
+                            block_kv: 64,
+                            head_dim: 256,
+                            value_dim: 256,
+                            stages: 2,
+                            cluster_ctas: 1,
+                            allow_nonportable_cluster: false,
+                            uses_cta_group_2: false,
+                            uses_pdl: true,
+                            mask: AttentionMask::Full,
+                            softcap: false,
+                            gqa_ratio: 4,
+                            swizzle: SwizzleMode::B128,
+                            surface: AttentionSurface {
+                                layout: AttentionLayout::Bshd,
+                                heads: 16,
+                                spans: Some(KeySpans { runs: 1, ids: true, bits: true }),
+                                rope_pullback: Some(RopePullback {
+                                    rope: Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: true },
+                                    query: true,
+                                    key: true,
+                                }),
+                                deterministic: true,
+                                split_grads: true,
+                                ..AttentionSurface::default()
+                            },
+                            kv_splits: 1,
+                            packed_heads: 1,
+                        },
+                    ),
+                    (
+                        "dq_d256_128x64_asym",
+                        AttentionCodegenSpec {
+                            symbol: "rime_cert_dq_d256_128x64_asym".into(),
+                            target_sm: TargetSm::Sm103a,
+                            direction: AttentionDirection::BackwardDq,
+                            dtype: MmaDType::Bf16,
+                            block_q: 128,
+                            block_kv: 64,
+                            head_dim: 256,
+                            value_dim: 256,
+                            stages: 1,
+                            cluster_ctas: 1,
+                            allow_nonportable_cluster: false,
+                            uses_cta_group_2: false,
+                            uses_pdl: true,
+                            mask: AttentionMask::Causal,
+                            softcap: false,
+                            gqa_ratio: 4,
+                            swizzle: SwizzleMode::B128,
+                            surface: AttentionSurface {
+                                layout: AttentionLayout::Bshd,
+                                heads: 16,
+                                spans: Some(KeySpans { runs: 1, ids: true, bits: true }),
+                                rope_pullback: Some(RopePullback {
+                                    rope: Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: true },
+                                    query: true,
+                                    key: true,
+                                }),
+                                deterministic: true,
+                                ..AttentionSurface::default()
+                            },
+                            kv_splits: 1,
+                            packed_heads: 1,
+                        },
+                    ),
+                ];
+                for (tag, spec) in cert_cases {
+                    let kernel = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {tag}: {e}"));
+                    let assembled = crate::ptxas::assemble_ptx(&kernel.ptx_text, TargetSm::Sm103a, &ptxas, &scratch, &[])
+                        .unwrap_or_else(|e| panic!("ptxas {tag}: {e}"));
+                    let entry = assembled
+                        .info
+                        .kernels
+                        .iter()
+                        .find(|k| k.name == spec.symbol)
+                        .unwrap_or_else(|| panic!("{tag}: missing kernel entry"));
+                    assert_eq!(
+                        (entry.frame_bytes, entry.min_stack_bytes),
+                        (0, 0),
+                        "{tag} (sm_103a): register spill frame={}B stack={}B regs={}",
+                        entry.frame_bytes,
+                        entry.min_stack_bytes,
+                        entry.registers
+                    );
+                }
+            }
+        }
     }
 
     /// End-to-end multi-thread PTX behavioral witness for FlashDecoding Split-KV + Merge

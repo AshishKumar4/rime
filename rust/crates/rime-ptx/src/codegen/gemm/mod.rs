@@ -1892,6 +1892,141 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_hooked_tgmm_stages_mn_major_and_keeps_tma_on_unhooked_operand_behavioral_ptx_eval() {
+        use crate::codegen::gemm::grouped::emit_grouped_tgmm_ptx_called;
+        use crate::codegen::gemm::hooked::{Hooks, Read, Stored};
+        use crate::codegen::hooks::{Axis, Binary, Builder, Dtype, Index};
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_grid, s32_bytes,
+        };
+
+        let mut b = Builder::new(1);
+        let x_lane = b.lane(0).unwrap();
+        let inv = b.side(Dtype::F32, Index { group: false, row: Axis::EACH, col: Axis::Broadcast }).unwrap();
+        let w = b.side(Dtype::F32, Index { group: false, row: Axis::Broadcast, col: Axis::EACH }).unwrap();
+        let scaled = b.binary(Binary::Mul, x_lane, inv).unwrap();
+        let normed = b.binary(Binary::Mul, scaled, w).unwrap();
+        b.output(normed, Dtype::Bf16).unwrap();
+        let prog = b.finish().unwrap();
+
+        let base = base_stage4_req();
+        let m_tok = 96usize;
+        let offsets = [0i32, 29, 29, 96];
+        let groups = offsets.len() - 1;
+        let draw_bf16 = |count: usize, salt: usize| -> Vec<f32> {
+            (0..count)
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * (2 * salt + 1) + salt) % 13) as f32 - 6.0) * 0.125)))
+                .collect()
+        };
+
+        for (target_sm, hook_a, n_dim, k_dim) in [
+            (TargetSm::Sm100a, true, 132usize, 64usize),
+            (TargetSm::Sm100a, false, 128usize, 68usize),
+            (TargetSm::Sm90a, true, 132usize, 64usize),
+        ] {
+            let mut facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+            facts.multiprocessors = 2;
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedTgmm,
+                output_dtype: GemmOutputDType::F32,
+                m: m_tok as u32,
+                n: n_dim as u32,
+                k: k_dim as u32,
+                groups: groups as u32,
+                uses_pdl: false,
+                requested_splits: 1,
+                ..base
+            };
+            let spec = GroupedGemmSpec {
+                target_sm,
+                req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            };
+            let read = Read { stored: Stored::Elements(MmaDType::Bf16), program: &prog };
+            let hooks = if hook_a {
+                Hooks { a: Some(read), ..Hooks::default() }
+            } else {
+                Hooks { b: Some(read), ..Hooks::default() }
+            };
+            let kern = emit_grouped_tgmm_ptx_called(spec, facts, hooks).unwrap();
+            assert_eq!(kern.formal_abi.tma_expectations.len(), 1, "{target_sm:?} hook_a={hook_a}");
+            assert_eq!(
+                kern.formal_abi.tma_expectations[0].param_index,
+                if hook_a { 1 } else { 0 },
+                "{target_sm:?} hook_a={hook_a}"
+            );
+            let plan = super::plan::derive_gemm_plan_for_b(req, facts, false, hooks.reads()).unwrap();
+
+            let (dy, x) = (draw_bf16(m_tok * n_dim, 1), draw_bf16(m_tok * k_dim, 2));
+            let inv_vals: Vec<f32> = (0..m_tok).map(|t| 0.5 + 0.01 * (t % 17) as f32).collect();
+            let hooked_cols = if hook_a { n_dim } else { k_dim };
+            let w_vals: Vec<f32> = (0..hooked_cols).map(|c| 0.75 + 0.02 * (c % 11) as f32).collect();
+            let side_pfx = if hook_a { "p_hook_a" } else { "p_hook_b" };
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [plan.active_ctas, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &[
+                    &tgmm_operands(&kern, [m_tok; 2], [n_dim, k_dim], 2)[..],
+                    &[
+                        ("p_offsets", ParamVal::Buf(2)),
+                        ("p_dw", ParamVal::Buf(3)),
+                        (&format!("{side_pfx}0"), ParamVal::Buf(4)),
+                        (&format!("{side_pfx}1"), ParamVal::Buf(5)),
+                        ("p_groups", ParamVal::U32(groups as u32)),
+                        ("p_n", ParamVal::U32(n_dim as u32)),
+                        ("p_k", ParamVal::U32(k_dim as u32)),
+                        ("p_m_tok", ParamVal::U32(m_tok as u32)),
+                        ("p_m_src", ParamVal::U32(m_tok as u32)),
+                    ][..],
+                ]
+                .concat(),
+                vec![
+                    bf16_bytes(&dy),
+                    bf16_bytes(&x),
+                    s32_bytes(&offsets),
+                    f32_bytes(&vec![0.0f32; groups * n_dim * k_dim]),
+                    f32_bytes(&inv_vals),
+                    f32_bytes(&w_vals),
+                ],
+            );
+            let out = read_f32s(&res.buffers[3]);
+            for g in 0..groups {
+                let (t0, t1) = (offsets[g] as usize, offsets[g + 1] as usize);
+                for r in (0..n_dim).step_by(7) {
+                    for c in (0..k_dim).step_by(5) {
+                        let want: f64 = (t0..t1)
+                            .map(|t| {
+                                let a = if hook_a {
+                                    bf16_to_f32(f32_to_bf16(dy[t * n_dim + r] * inv_vals[t] * w_vals[r]))
+                                } else {
+                                    dy[t * n_dim + r]
+                                };
+                                let b = if hook_a {
+                                    x[t * k_dim + c]
+                                } else {
+                                    bf16_to_f32(f32_to_bf16(x[t * k_dim + c] * inv_vals[t] * w_vals[c]))
+                                };
+                                a as f64 * b as f64
+                            })
+                            .sum();
+                        let got = out[(g * n_dim + r) * k_dim + c] as f64;
+                        assert!(
+                            (got - want).abs() <= 1e-4 * want.abs().max(1.0),
+                            "hooked MN-major tgmm {target_sm:?} hook_a={hook_a} g={g} ({r},{c}): got={got} want={want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// A bf16 product of 64 rows by 2048 columns over a depth of 4096 is 16 tiles on a B300's 148 processors: its kernel
     /// cannot add parts of the depth into a bf16 output, so the depth splits through FP32 sums a finish takes the
     /// output from, both launches planned as they are emitted; and an epilogue's program, which takes the depth whole in

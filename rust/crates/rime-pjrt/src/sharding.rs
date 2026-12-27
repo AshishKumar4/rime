@@ -44,6 +44,8 @@ pub struct Sharding {
     pub dims: Vec<Dim>,
     /// Axes along which all devices have the same.
     pub replicated: Vec<Axis>,
+    /// Each device holds a summand of the same logical elements.
+    pub unreduced: Vec<Axis>,
 }
 
 /// How one dimension is split.
@@ -62,6 +64,8 @@ pub struct Split {
     pub counts: Vec<u64>,
     /// By device, then by dimension.
     pub places: Vec<Vec<u64>>,
+    /// Summand index per device, empty for fully reduced tiles.
+    pub shares: Vec<u64>,
 }
 
 fn unfit<T>(what: &str) -> Result<T, Error> {
@@ -122,15 +126,16 @@ impl Meshes {
             return unfit("sharding");
         };
         let mesh = self.mesh(module, *mesh)?;
-        if !unreduced.is_empty() {
-            return Err(Error::unimplemented("a tensor whose parts are still to be added up over devices"));
-        }
         let dims = dims.iter().map(|dim| match &module.attrs[*dim] {
             Attr::Dimension { axes, closed, .. } => Ok(Dim { axes: mesh.axes(module, axes)?, open: !closed }),
             _ => unfit("dimension sharding"),
         });
-        let sharding =
-            Sharding { dims: dims.collect::<Result<_, _>>()?, replicated: mesh.axes(module, replicated)?, devices: mesh.devices };
+        let sharding = Sharding {
+            dims: dims.collect::<Result<_, _>>()?,
+            replicated: mesh.axes(module, replicated)?,
+            unreduced: mesh.axes(module, unreduced)?,
+            devices: mesh.devices,
+        };
         let mut axes: Vec<Axis> = sharding.axes().collect();
         axes.sort_unstable();
         if axes.windows(2).any(|pair| pair[0].meets(pair[1])) {
@@ -337,14 +342,17 @@ impl Mesh {
 impl Sharding {
     /// All axes it names.
     pub(crate) fn axes(&self) -> impl Iterator<Item = Axis> {
-        self.dims.iter().flat_map(|dim| &dim.axes).chain(&self.replicated).copied()
+        self.dims.iter().flat_map(|dim| &dim.axes).chain(&self.replicated).chain(&self.unreduced).copied()
     }
 
     /// The same by axes of the numbers that `order` gives the devices, where there are such.
     pub(crate) fn in_order(&self, order: &[u32], devices: u32) -> Option<Self> {
         let moved = |axes: &[Axis]| moved(axes, (&self.devices, order), devices);
         let dims = self.dims.iter().map(|dim| Some(Dim { axes: moved(&dim.axes)?, open: dim.open }));
-        Some(Self { devices: order.to_vec(), dims: dims.collect::<Option<_>>()?, replicated: moved(&self.replicated)? })
+        Some(Self {
+            devices: order.to_vec(), dims: dims.collect::<Option<_>>()?,
+            replicated: moved(&self.replicated)?, unreduced: moved(&self.unreduced)?,
+        })
     }
 
     /// The shape of the part of a tensor of `shape` that each device has by those of its axes that are along `over`.
@@ -434,13 +442,14 @@ impl Grid {
 
     /// Which part each device has of a tensor whose dimensions are split over the axes `dims`, or `None` where each has
     /// all of it.
-    pub(crate) fn split(&self, dims: &[Vec<usize>]) -> Option<Split> {
-        if dims.iter().all(Vec::is_empty) {
+    pub(crate) fn split(&self, dims: &[Vec<usize>], unreduced: &[usize]) -> Option<Split> {
+        if dims.iter().all(Vec::is_empty) && unreduced.is_empty() {
             return None;
         }
         let along: Vec<Vec<u64>> = dims.iter().map(|axes| self.places(axes)).collect();
         let places = (0..self.devices as usize).map(|device| along.iter().map(|places| places[device]).collect());
-        Some(Split { counts: dims.iter().map(|axes| self.count(axes)).collect(), places: places.collect() })
+        let shares = if unreduced.is_empty() { Vec::new() } else { self.places(unreduced) };
+        Some(Split { counts: dims.iter().map(|axes| self.count(axes)).collect(), places: places.collect(), shares })
     }
 
     /// The same for the planner of exchanges, which knows axes by names: [`name`] has them.

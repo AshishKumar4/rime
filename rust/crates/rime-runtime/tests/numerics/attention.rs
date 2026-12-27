@@ -2917,11 +2917,14 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
     // Row 0 ends before kv_len (18 < 21); row 1 ends past kv_len (40 > 32), exercising both sides of min(kv_len, end).
     let span_end_host: [i32; 2] = [18, 40];
     let sinks_host: [f32; 4] = [-0.75, 0.25, -0.125, 0.5];
-    for (d, has_spans, cap_opt, has_sinks) in [
-        (256usize, true, Some(0.5f32), true),
-        (256usize, false, Some(0.5f32), false),
-        (64usize, true, None, true),
-        (64usize, false, None, false),
+    for (io_dtype, mma_dtype, buf_dtype, d, has_spans, cap_opt, has_sinks, out_tol, lse_tol) in [
+        (ReductionIoDType::Bf16, MmaDType::Bf16, BufferDType::Bf16, 256usize, true, Some(0.5f32), true, 0.006, 1e-3),
+        (ReductionIoDType::Bf16, MmaDType::Bf16, BufferDType::Bf16, 256usize, false, Some(0.5f32), false, 0.006, 1e-3),
+        (ReductionIoDType::Bf16, MmaDType::Bf16, BufferDType::Bf16, 64usize, true, None, true, 0.006, 1e-3),
+        (ReductionIoDType::Bf16, MmaDType::Bf16, BufferDType::Bf16, 64usize, false, None, false, 0.006, 1e-3),
+        // FP32 softcap (both small-|z| polynomial cap=30.0 and large-|z| exp branch cap=0.5) must hold FP32 accuracy.
+        (ReductionIoDType::F32, MmaDType::Tf32, BufferDType::F32, 128usize, false, Some(30.0f32), false, 1e-6, 1e-5),
+        (ReductionIoDType::F32, MmaDType::Tf32, BufferDType::F32, 128usize, true, Some(0.5f32), true, 1e-6, 1e-5),
     ] {
         let q_host = filled(b * sq * hq * d, 19);
         let k_host = filled(hkv * pool * pg * d, 29);
@@ -2930,10 +2933,10 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
         let scale_log2e = (scale_nat * std::f64::consts::LOG2_E) as f32;
         let spec = FlashDecodeSpec {
             target_sm,
-            io_dtype: ReductionIoDType::Bf16,
+            io_dtype,
             req: AttentionPlanRequest {
                 kind: AttentionScheduleKind::DecodeDirect,
-                dtype: MmaDType::Bf16,
+                dtype: mma_dtype,
                 batch: b as u32,
                 seq_q: sq as u32,
                 seq_kv: (max_pg * pg) as u32,
@@ -2962,9 +2965,9 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
             has_spans,
         };
         let kernel = load(&gpu, &emit_flash_decode_direct_ptx(spec).unwrap());
-        let q = upload_as(&gpu, &mut stream, &sizes(&[b, sq, hq, d]), &q_host, MmaDType::Bf16);
-        let k = upload_as(&gpu, &mut stream, &sizes(&[hkv, pool, pg, d]), &k_host, MmaDType::Bf16);
-        let v = upload_as(&gpu, &mut stream, &sizes(&[hkv, pool, pg, d]), &v_host, MmaDType::Bf16);
+        let q = upload_as(&gpu, &mut stream, &sizes(&[b, sq, hq, d]), &q_host, mma_dtype);
+        let k = upload_as(&gpu, &mut stream, &sizes(&[hkv, pool, pg, d]), &k_host, mma_dtype);
+        let v = upload_as(&gpu, &mut stream, &sizes(&[hkv, pool, pg, d]), &v_host, mma_dtype);
         let sstart = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &span_start_host).unwrap();
         let send = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b, sq]), &span_end_host).unwrap();
         let lens = gpu.from_host(&mut stream, BufferDType::S32, &sizes(&[b]), &kv_lens_host).unwrap();
@@ -2978,11 +2981,12 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
         if has_sinks {
             args.push(&sinks);
         }
-        let out = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[b, sq, hq, d])).unwrap();
+        let out = gpu.zeros(&mut stream, buf_dtype, &sizes(&[b, sq, hq, d])).unwrap();
         let lse = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[b, hq, sq])).unwrap();
         let scalars = [Scalar::F32(scale_log2e), Scalar::F32(cap_opt.unwrap_or(0.0))];
         stream.run(kernel.launch(&args, &[&out, &lse], &scalars).unwrap()).unwrap();
 
+        let quant = |x: f32| if io_dtype == ReductionIoDType::F32 { f64::from(x) } else { bf16(f64::from(x)) };
         let mut want_out = vec![0.0f64; b * sq * hq * d];
         let mut want_lse = vec![0.0f64; b * hq * sq];
         let gqa = hq / hkv;
@@ -3002,8 +3006,8 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
                     let poff = ki % pg;
                     let mut dot = 0.0f64;
                     for c in 0..d {
-                        let qv = bf16(f64::from(q_host[(row * hq + head) * d + c]));
-                        let kv = bf16(f64::from(k_host[((kh * pool + phys) * pg + poff) * d + c]));
+                        let qv = quant(q_host[(row * hq + head) * d + c]);
+                        let kv = quant(k_host[((kh * pool + phys) * pg + poff) * d + c]);
                         dot += qv * kv;
                     }
                     let logit = match cap_opt {
@@ -3019,7 +3023,7 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
                     let w = (logit - m).exp();
                     denom += w;
                     for c in 0..d {
-                        let vv = bf16(f64::from(v_host[((kh * pool + phys) * pg + poff) * d + c]));
+                        let vv = quant(v_host[((kh * pool + phys) * pg + poff) * d + c]);
                         acc[c] += w * vv;
                     }
                 }
@@ -3029,9 +3033,9 @@ fn decoding_with_head_major_pages_spans_softcap_and_sinks_matches_fp64() {
                 }
             }
         }
-        let what = format!("decode paged d={d} spans={has_spans} cap={cap_opt:?} sinks={has_sinks}");
-        assert_near(&format!("{what} out"), &values(&mut stream, &out), &want_out, 0.006);
-        assert_near(&format!("{what} lse"), &values(&mut stream, &lse), &want_lse, 1e-3);
+        let what = format!("decode paged {io_dtype:?} d={d} spans={has_spans} cap={cap_opt:?} sinks={has_sinks}");
+        assert_near(&format!("{what} out"), &values(&mut stream, &out), &want_out, out_tol);
+        assert_near(&format!("{what} lse"), &values(&mut stream, &lse), &want_lse, lse_tol);
     }
 }
 
@@ -3323,6 +3327,114 @@ fn backward_handles_all_neg_inf_bias_and_fp16_ds_overflow() {
                 let got = values(&mut stream, buf);
                 assert!(got.iter().all(|x| x.is_finite()), "P0-2 multi-tile {name} (det={deterministic}) overflowed");
                 assert_near(&format!("P0-2 multi-tile {name} det={deterministic}"), &got, want, 1e-2);
+            }
+        }
+    }
+
+    // 3b. Blackwell Layout D (`block_q = 128`) F16 `dS` scale growth via `%laneid` warp-leader publication:
+    //     ONLY warp 3 (`r in 96..127`) has large `dO = 16384`, triggering `|dS| = 131_072 > 65_504` on tile 1,
+    //     proving warp 3 publishes its max and warps 0..2 rescale accumulated tile 0 gradients identically.
+    //     Covers BOTH `128x64 D=256 stages=1` (`dq_asym`) `BackwardDq` AND `128x128 D=64 stages=2` plain `dKV`.
+    if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        for &(hd, bq, bkv, stages, is_dq_only) in &[
+            (256usize, 128u32, 64u32, 1u32, true),
+            (64usize, 128u32, 128u32, 2u32, false),
+        ] {
+            let (sq, skv, h) = (128usize, 128usize, 1usize);
+            let sc_nat = 1.0f64 / (hd as f64).sqrt();
+            let sc_s = Scalar::F32((sc_nat * std::f64::consts::LOG2_E) as f32);
+            let mut q_h = vec![0.0f32; sq * hd];
+            let mut k_h = vec![0.0f32; skv * hd];
+            let mut v_h = vec![0.0f32; skv * hd];
+            let mut do_h = vec![0.0f32; sq * hd];
+            for r in 0..sq {
+                let do_mag = if r >= 96 { 16_384.0f32 } else { 1.0f32 };
+                for c in 0..hd {
+                    q_h[r * hd + c] = if c % 2 == 0 { 0.25 } else { -0.25 };
+                    do_h[r * hd + c] = do_mag;
+                }
+            }
+            let k_mag = 1.0f32 / 512.0f32;
+            let v1_mag = if hd == 256 { 64.0f32 } else { 128.0f32 };
+            for c in 0..hd {
+                k_h[c] = k_mag;
+                k_h[hd + c] = -k_mag;
+                v_h[c] = 1.0;
+                v_h[hd + c] = -1.0;
+                k_h[64 * hd + c] = k_mag;
+                k_h[65 * hd + c] = -k_mag;
+                v_h[64 * hd + c] = v1_mag;
+                v_h[65 * hd + c] = -v1_mag;
+            }
+            let p = 1.0f64 / 128.0;
+            let mut want_dq = vec![0.0f64; sq * hd];
+            let mut want_dk = vec![0.0f64; skv * hd];
+            let mut want_dv = vec![0.0f64; skv * hd];
+            for r in 0..sq {
+                let do_mag = if r >= 96 { 16_384.0f64 } else { 1.0f64 };
+                let ds0 = p * ((hd as f64) * 1.0 * do_mag) * sc_nat;
+                let ds64 = p * ((hd as f64) * f64::from(v1_mag) * do_mag) * sc_nat;
+                let dq_val = 2.0 * (ds0 + ds64) * f64::from(k_mag);
+                for c in 0..hd {
+                    let q_val = if c % 2 == 0 { 0.25 } else { -0.25 };
+                    want_dq[r * hd + c] = dq_val;
+                    want_dk[c] += ds0 * q_val;
+                    want_dk[hd + c] -= ds0 * q_val;
+                    want_dk[64 * hd + c] += ds64 * q_val;
+                    want_dk[65 * hd + c] -= ds64 * q_val;
+                }
+            }
+            let sum_do = 96.0 * 1.0 + 32.0 * 16_384.0;
+            for ki in 0..skv {
+                for c in 0..hd {
+                    want_dv[ki * hd + c] = p * sum_do;
+                }
+            }
+            let q = upload_as(&gpu, &mut stream, &sizes(&[h, sq, hd]), &q_h, MmaDType::F16);
+            let k = upload_as(&gpu, &mut stream, &sizes(&[h, skv, hd]), &k_h, MmaDType::F16);
+            let v = upload_as(&gpu, &mut stream, &sizes(&[h, skv, hd]), &v_h, MmaDType::F16);
+            let d_out = upload_as(&gpu, &mut stream, &sizes(&[h, sq, hd]), &do_h, MmaDType::F16);
+            let lse = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[h, sq]), &vec![7.0f32; sq]).unwrap();
+            let lse_tail = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq])).unwrap();
+            let d_row = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq])).unwrap();
+            let spec = AttentionCodegenSpec {
+                symbol: format!("rime_p02_layoutd_d{hd}_bq{bq}_bkv{bkv}_st{stages}"),
+                target_sm,
+                direction: if is_dq_only { AttentionDirection::BackwardDq } else { AttentionDirection::BackwardDkvDq },
+                dtype: MmaDType::F16,
+                block_q: bq,
+                block_kv: bkv,
+                head_dim: hd as u32,
+                value_dim: hd as u32,
+                stages,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Full,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: SwizzleMode::B128,
+                surface: AttentionSurface { deterministic: is_dq_only, ..AttentionSurface::default() },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let kern = load(&gpu, &emit_attention_ptx(&spec).unwrap());
+            let dq = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq, hd])).unwrap();
+            if is_dq_only {
+                stream.run(kern.launch(&[&q, &k, &v, &d_out, &lse, &lse_tail, &d_row], &[&dq], &[sc_s]).unwrap()).unwrap();
+                let got = values(&mut stream, &dq);
+                assert!(got.iter().all(|x| x.is_finite()), "Layout D D256 dq_asym F16 dQ overflowed");
+                assert_near("Layout D D256 dq_asym F16 dQ", &got, &want_dq, 1e-2);
+            } else {
+                let dk = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, skv, hd])).unwrap();
+                let dv = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, skv, hd])).unwrap();
+                stream.run(kern.launch(&[&q, &k, &v, &d_out, &lse, &lse_tail, &d_row, &dq], &[&dq, &dk, &dv], &[sc_s]).unwrap()).unwrap();
+                for (name, buf, want) in [("dq", &dq, &want_dq), ("dk", &dk, &want_dk), ("dv", &dv, &want_dv)] {
+                    let got = values(&mut stream, buf);
+                    assert!(got.iter().all(|x| x.is_finite()), "Layout D 128x128 F16 {name} overflowed");
+                    assert_near(&format!("Layout D 128x128 F16 {name}"), &got, want, 1e-2);
+                }
             }
         }
     }

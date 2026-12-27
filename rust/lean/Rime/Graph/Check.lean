@@ -1266,6 +1266,45 @@ theorem accepted_soonest (p : Program) (plan : Plan) (hfit : Fits p) :
   WP.spec_mono (check_spec p plan hfit) fun _ hr hok =>
     ⟨(hr.mp hok).optimal, fun _ _ hw => ((hr.mp hok).no_wait_spare hw).2⟩
 
+/-- Execution times with just the selected communication removed. All
+producer, reuse and ordered-link dependencies remain in the graph. -/
+def withoutTransfers (t : Rime.Schedule.Pipeline.Times) (transfer : ℕ → Bool) :
+    Rime.Schedule.Pipeline.Times where
+  busy := fun i => if transfer i then 0 else t.busy i
+  done := fun i => if transfer i then 0 else t.done i
+  busy_le_done := by
+    intro i
+    split
+    · exact Nat.le_refl _
+    · exact t.busy_le_done i
+
+/-- A prefetch witness assigns a start to each exchange without moving
+any compute operation from its earliest start with free communication.
+If the witness meets the program's dependency edges, the checked waits
+delay no compute operation. This includes any final compute sink whose
+dependencies include every exchange.
+Applies to a paired loop body and to unrolled layers alike. Durations
+are inputs to this dependency model, not measured hardware times. -/
+theorem accepted_overlap (p : Program) (plan : Plan) (hf : Fits p) :
+    check.check p plan ⦃ r => r = .Ok () →
+      ∀ t transfer,
+        let baseline := soonest p.ops.val.length (Waits plan) (withoutTransfers t transfer)
+        ∀ prefetch : ℕ → ℕ,
+          Respects t (Needs p) (fun i => if transfer i then prefetch i else baseline i) →
+          ∀ i, transfer i = false → soonest p.ops.val.length (Waits plan) t i = baseline i ⦄ := by
+  refine WP.spec_mono (check_spec p plan hf) ?_
+  intro r hr hok t transfer baseline prefetch feasible i compute
+  have valid := hr.mp hok
+  have actual := valid.optimal t
+  apply Nat.le_antisymm
+  · simpa [compute] using actual.2 _ feasible i
+  · refine (valid.optimal (withoutTransfers t transfer)).2 _ ?_ i
+    intro a b edge
+    apply le_trans _ (actual.1 a b edge)
+    apply Nat.add_le_add_left
+    simp only [withoutTransfers]
+    split <;> omega
+
 /-- **Memory that tensors share holds one at a time**, whenever the operations of an accepted plan start
 after their waits: all uses of one are over before any of the other; and what an operation reads of a
 workspace tensor, one that writes all of it has written. -/

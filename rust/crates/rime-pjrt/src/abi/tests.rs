@@ -673,10 +673,14 @@ fn every_code_comes_back() {
 fn messages_say_which_device_has_what() {
     assert_eq!(assignment(&[2, 300]), [8, 1, 16, 2, 26, 3, 10, 1, 2, 26, 4, 10, 2, 172, 2]);
     // Four devices, of which the first and third have the first half of the rows.
-    let split = Split { counts: vec![2, 1], places: vec![vec![0, 0], vec![1, 0], vec![0, 0], vec![1, 0]] };
+    let split = Split { counts: vec![2, 1], places: vec![vec![0, 0], vec![1, 0], vec![0, 0], vec![1, 0]], shares: Vec::new() };
     assert_eq!(sharding(&split), [8, 3, 26, 3, 2, 1, 2, 34, 4, 0, 2, 1, 3, 48, 1]);
-    let split = Split { counts: vec![1, 2], places: vec![vec![0, 1], vec![0, 0]] };
+    let split = Split { counts: vec![1, 2], places: vec![vec![0, 1], vec![0, 0]], shares: Vec::new() };
     assert_eq!(sharding(&split), [8, 3, 26, 2, 1, 2, 34, 2, 1, 0]);
+    // UNREDUCED is a subgroup, not a replica. The two contributions
+    // for each tile are consecutive in summand order.
+    let split = Split { counts: vec![2], places: vec![vec![0], vec![1], vec![0], vec![1]], shares: vec![1, 0, 0, 1] };
+    assert_eq!(sharding(&split), [8, 3, 26, 2, 2, 2, 34, 4, 2, 0, 1, 3, 66, 1, 6]);
 }
 
 /// What a program serializes to loads as that program again, in place of compiling it; bytes that are not whole are

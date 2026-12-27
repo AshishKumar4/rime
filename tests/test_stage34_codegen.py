@@ -1303,14 +1303,21 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         )
         assert (planned.pop("admitted"), planned.pop("reason")) == (True, None) and planned == unemitted(scanned)
         kernels.extend(launch["kernel"] for launch in scanned["launches"])
-    # A forked scan over one 4096-token row of a decision tree's documents, a given state and 64 held: one span, the
-    # forward a walk through no scratch, the backward its walk and reduction.
+    # The Rust walk tests certify every launch at this training shape.
+    # Exercise the wheel's planner there, then round-trip the same bindings
+    # through PTX on a row with complete turns and a partial last turn.
     for backward in (False, True):
-        forked = rime.codegen_emit_selective_scan_ptx(
-            "sm_103a", 1, 4096, 5120, 16, biased=True, backward=backward, slots_given=1, slots_held=64
-        )
-        assert [launch["stage"] for launch in forked["launches"]] == ["walk"] + (["reduce"] if backward else [])
-        assert forked["layout"]["spans"] == 1 and len(forked["scratch"]) == (2 if backward else 0)
+        options = dict(states=16, biased=True, backward=backward, slots_given=1, slots_held=64)
+        full = rime.codegen_plan_channel_walk("sm_103a", 1, 4096, 5120, **options)
+        assert full["admitted"] and full["layout"]["spans"] == 1
+        stages = ["walk"] + (["reduce"] if backward else [])
+        assert [launch["stage"] for launch in full["launches"]] == stages
+        assert len(full["scratch"]) == (2 if backward else 0)
+        tokens = 2 * full["layout"]["turn"] + 1
+        planned = rime.codegen_plan_channel_walk("sm_103a", 1, tokens, 5120, **options)
+        forked = rime.codegen_emit_selective_scan_ptx("sm_103a", 1, tokens, 5120, **options)
+        assert planned == {**unemitted(forked), "admitted": True, "reason": None}
+        assert [launch["stage"] for launch in forked["launches"]] == stages
         kernels.extend(launch["kernel"] for launch in forked["launches"])
     for gen in kernels:
         assert (

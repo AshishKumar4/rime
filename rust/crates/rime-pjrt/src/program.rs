@@ -816,10 +816,48 @@ impl Builder {
             done = Some(maker.nodes);
         }
         let name = match &node.op {
-            Op::Unknown(name) => name.clone(),
-            _ => String::new(),
+            Op::Unknown(_) if self.module.ops[op].name == "stablehlo.custom_call" => "stablehlo.custom_call",
+            Op::Unknown(name) => name.as_str(),
+            _ => "",
         };
-        match (name.as_str(), &node.operands[..], &node.results[..]) {
+        match (name, &node.operands[..], &node.results[..]) {
+            ("stablehlo.custom_call", inputs, outputs) => {
+                let target = self.text(op, "call_target_name")?;
+                let (a, matrix, vector) = match (target.as_str(), inputs, outputs) {
+                    ("Qr" | "Eigh", [a], [matrix, vector]) | ("ProductOfElementaryHouseholderReflectors", [a, vector], [matrix]) =>
+                        (*a, *matrix, *vector),
+                    _ => return Ok(vec![node]),
+                };
+                let Shape { element, dims } = shape(self, a);
+                let [batch @ .., m, n] = dims.as_slice() else {
+                    return invalid(format!("{target} needs a matrix, got {dims:?}"));
+                };
+                let eigen = target == "Eigh";
+                let product = inputs.len() == 2;
+                let expected = if eigen { element.part() } else { element };
+                let valid = self.values[vector].dims.split_last().is_some_and(|(k, leading)| {
+                    leading == batch && if product { m >= n && k <= n } else { k == m.min(n) && (!eigen || m == n) }
+                });
+                if !valid || self.values[a] != self.values[matrix] || self.values[vector].element != expected
+                    || !matches!(element.class(), Class::Float | Class::Complex) || !element.is_number()
+                {
+                    return invalid(format!("{target} has incompatible matrix and vector shapes: {dims:?}, {:?}", self.values[vector]));
+                }
+                let config = if eigen {
+                    let config = self.text(op, "backend_config")?;
+                    let Some(eigen) = crate::composed::Eigen::read(&config) else { return self.unfit(op, "backend_config") };
+                    Some(eigen)
+                } else { None };
+                let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
+                if let Some(config) = config {
+                    maker.eigh(config, a, [matrix, vector]);
+                } else if product {
+                    maker.householder_product(a, vector, matrix);
+                } else {
+                    maker.qr(a, [matrix, vector]);
+                }
+                done = Some(maker.nodes);
+            }
             ("stablehlo.rng_bit_generator", [state], [after, bits]) => {
                 let algorithm = match self.value(op, "rng_algorithm")? {
                     Attr::Case(name) if name == "THREE_FRY" => Algorithm::ThreeFry,
@@ -953,20 +991,21 @@ impl Builder {
                 let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
                 done = maker.cut(*value, bits, *result).then_some(maker.nodes);
             }
-            // Of floats that this crate calculates with; complex numbers are refused by name until they are on CUDA too.
+            // Factorizations use the real component type on the diagonal.
             ("stablehlo.cholesky" | "stablehlo.triangular_solve", operands, [result])
-                if matches!((name.as_str(), operands.len()), ("stablehlo.cholesky", 1) | ("stablehlo.triangular_solve", 2))
+                if matches!((name, operands.len()), ("stablehlo.cholesky", 1) | ("stablehlo.triangular_solve", 2))
                     && operands.iter().all(|of| {
                         let element = shape(self, *of).element;
-                        element.class() == Class::Float && element.is_number()
+                        matches!(element.class(), Class::Float | Class::Complex) && element.is_number()
                     }) =>
             {
                 let truth = |name: &str| matches!(self.attr(op, name).map(|attr| &self.module.attrs[attr]), Some(Attr::Bool(true)));
                 let (lower, left, unit) = (truth("lower"), truth("left_side"), truth("unit_diagonal"));
-                let turned = match (name.as_str(), self.attr(op, "transpose_a").map(|attr| &self.module.attrs[attr])) {
-                    ("stablehlo.cholesky", _) => false,
-                    (_, Some(Attr::Case(how))) if how == "NO_TRANSPOSE" => false,
-                    (_, Some(Attr::Case(how))) if matches!(how.as_str(), "TRANSPOSE" | "ADJOINT") => true,
+                let (turned, conjugate) = match (name, self.attr(op, "transpose_a").map(|attr| &self.module.attrs[attr])) {
+                    ("stablehlo.cholesky", _) => (false, false),
+                    (_, Some(Attr::Case(how))) if how == "NO_TRANSPOSE" => (false, false),
+                    (_, Some(Attr::Case(how))) if how == "TRANSPOSE" => (true, false),
+                    (_, Some(Attr::Case(how))) if how == "ADJOINT" => (true, true),
                     _ => return self.unfit(op, "transpose_a"),
                 };
                 // Square matrices of one type and of the same leading dimensions, of as many rows as `b` has where they meet it.
@@ -987,7 +1026,10 @@ impl Builder {
                 let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
                 match operands {
                     [a] => maker.cholesky(*a, !lower, *result),
-                    [a, b] => maker.triangular_solve([*a, *b], (left, lower, unit, turned), *result),
+                    [a, b] => {
+                        let a = if conjugate { maker.conjugate(*a) } else { *a };
+                        maker.triangular_solve([a, *b], (left, lower, unit, turned), *result);
+                    }
                     _ => return invalid(format!("{name} of {} operands", operands.len())),
                 }
                 done = Some(maker.nodes);
@@ -2584,13 +2626,123 @@ mod tests {
         assert!(found.as_chunks::<2>().0.iter().all(|half| u16::from_le_bytes(*half) == 0xb800), "{:?}", &found[..8]);
     }
 
+    /// For Hermitian A = UᴴU, solving UᴴX = A must give U, including
+    /// its imaginary sign. A plain transpose gives a different result.
+    #[test]
+    fn a_complex_factor_and_its_adjoint_solve_agree() {
+        use crate::compile::{Target, compile};
+        use crate::fuse::tests::{B200, run};
+        use crate::options::Options;
+        for element in [Element::C64, Element::C128] {
+            let t = format!("tensor<2x2x{element}>");
+            let body = format!(
+                "%u = \"stablehlo.cholesky\"(%a) <{{lower = false}}> : ({t}) -> {t}
+                 %r = \"stablehlo.triangular_solve\"(%u, %a) <{{left_side = true, lower = false,
+                   transpose_a = #stablehlo<transpose ADJOINT>, unit_diagonal = false}}> : ({t}, {t}) -> {t}"
+            );
+            let program = with(&t, &body).unwrap();
+            let bytes = |values: [(f64, f64); 4]| {
+                let mut out = vec![0; 4 * element.bytes()];
+                for ((x, y), part) in values.into_iter().zip(out.chunks_mut(element.bytes())) {
+                    Number::Complex(x, y).write(element, part);
+                }
+                out
+            };
+            let input = bytes([(4., 0.), (2., 2.), (2., -2.), (6., 0.)]);
+            let want = bytes([(2., 0.), (1., 1.), (0., 0.), (2., 0.)]);
+            for device in [None, Some(B200)] {
+                let target = Target { device, devices: vec![0], ..Target::default() };
+                let compiled = compile(program.clone(), &Options::default(), &target).unwrap();
+                let found = run(&compiled, &vec![vec![input.clone()]]).remove(0).remove(0);
+                for (x, y) in found.chunks(element.bytes()).zip(want.chunks(element.bytes())) {
+                    assert_eq!(Number::read(element, x), Number::read(element, y));
+                }
+            }
+        }
+    }
+
+    /// The packed tails and coefficients are public results too. One
+    /// batch rotates the first column, the other has an empty first
+    /// column and rotates the second.
+    #[test]
+    fn householder_qr_keeps_the_packed_reflectors() {
+        use crate::compile::{Target, compile};
+        use crate::fuse::tests::{B200, run};
+        use crate::options::Options;
+        let text = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<2x3x2xf32>) -> (tensor<2x3x2xf32>, tensor<2x2xf32>, tensor<2x3x2xf32>)}> ({
+          ^bb0(%a: tensor<2x3x2xf32>):
+            %r:2 = "stablehlo.custom_call"(%a) <{call_target_name = "Qr", api_version = 1 : i32}> :
+              (tensor<2x3x2xf32>) -> (tensor<2x3x2xf32>, tensor<2x2xf32>)
+            %q = "stablehlo.custom_call"(%r#0, %r#1) <{call_target_name = "ProductOfElementaryHouseholderReflectors", api_version = 1 : i32}> :
+              (tensor<2x3x2xf32>, tensor<2x2xf32>) -> tensor<2x3x2xf32>
+            "func.return"(%r#0, %r#1, %q) : (tensor<2x3x2xf32>, tensor<2x2xf32>, tensor<2x3x2xf32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let program = Program::read(text.as_bytes()).unwrap();
+        let a = [3f32, 0., 4., 5., 0., 0., 0., 3., 0., 0., 0., 4.];
+        let packed = [-5., -4., 0.5, 3., 0., 0., 0., 3., 0., -4., 0., 1.];
+        let tau = [1.6, 0., 0., 1.];
+        let q = [-0.6, -0.8, -0.8, 0.6, 0., 0., 1., 0., 0., 0., 0., -1.];
+        let input = vec![vec![a.into_iter().flat_map(f32::to_le_bytes).collect()]];
+        for device in [None, Some(B200)] {
+            let target = Target { device, devices: vec![0], ..Target::default() };
+            let compiled = compile(program.clone(), &Options::default(), &target).unwrap();
+            let found = run(&compiled, &input).remove(0);
+            for (bytes, expected) in found.iter().zip([&packed[..], &tau[..], &q[..]]) {
+                assert_eq!(bytes.len(), 4 * expected.len());
+                for (part, want) in bytes.as_chunks::<4>().0.iter().zip(expected) {
+                    let got = f32::from_le_bytes(*part);
+                    assert!((got - want).abs() < 2e-6, "{got}, expected {want}");
+                }
+            }
+        }
+    }
+
+    /// Eigenvectors are defined up to phase. Test the defining equations
+    /// and column order on two odd-sized matrices with different spectra.
+    #[test]
+    fn parallel_jacobi_returns_ordered_orthogonal_eigenpairs() {
+        use crate::compile::{Target, compile};
+        use crate::fuse::tests::{B200, run};
+        use crate::options::Options;
+        let text = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<2x3x3xf32>) -> (tensor<2x3x3xf32>, tensor<2x3xf32>)}> ({
+          ^bb0(%a: tensor<2x3x3xf32>):
+            %r:2 = "stablehlo.custom_call"(%a) <{call_target_name = "Eigh", api_version = 1 : i32,
+              backend_config = "1,1,100,1e-6"}> : (tensor<2x3x3xf32>) -> (tensor<2x3x3xf32>, tensor<2x3xf32>)
+            "func.return"(%r#0, %r#1) : (tensor<2x3x3xf32>, tensor<2x3xf32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let program = Program::read(text.as_bytes()).unwrap();
+        let matrices = [[3f32, 1., 0., 1., 3., 0., 0., 0., 1.], [4., 1., -1., 1., 3., 1., -1., 1., 2.]];
+        let input: Vec<_> = matrices.iter().flatten().enumerate().flat_map(|(i, &x)| {
+            (if i % 3 > (i / 3) % 3 { f32::NAN } else { x }).to_le_bytes()
+        }).collect();
+        for device in [None, Some(B200)] {
+            let target = Target { device, devices: vec![0], ..Target::default() };
+            let compiled = compile(program.clone(), &Options::default(), &target).unwrap();
+            let found = run(&compiled, &vec![vec![input.clone()]]).remove(0);
+            let [vectors, values] = [0, 1].map(|i| {
+                found[i].as_chunks::<4>().0.iter().map(|x| f32::from_le_bytes(*x)).collect::<Vec<_>>()
+            });
+            for (batch, a) in matrices.iter().enumerate() {
+                let (v, w) = (&vectors[batch * 9..], &values[batch * 3..][..3]);
+                assert!(w.is_sorted());
+                for i in 0..3 {
+                    for j in 0..3 {
+                        let av: f32 = (0..3).map(|k| a[i * 3 + k] * v[k * 3 + j]).sum();
+                        let vv: f32 = (0..3).map(|k| v[k * 3 + i] * v[k * 3 + j]).sum();
+                        assert!((av - v[i * 3 + j] * w[j]).abs() < 2e-5, "{av}, {v:?}, {w:?}");
+                        assert!((vv - f32::from(i == j)).abs() < 2e-5, "{vv}, {v:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn what_has_no_meaning_is_named() {
-        let program = with(
-            "tensor<4x4xcomplex<f32>>",
-            "%r = \"stablehlo.cholesky\"(%a) : (tensor<4x4xcomplex<f32>>) -> tensor<4x4xcomplex<f32>>",
-        );
-        assert_eq!(program.expect("a module").unknown(), ["stablehlo.cholesky"]);
         assert!(with("tensor<?xf32>", "%r = \"stablehlo.negate\"(%a) : (tensor<?xf32>) -> tensor<?xf32>").is_err());
         // Floats that nothing is calculated with have an order all the same.
         for (order, unknown) in [("TOTALORDER", &[][..]), ("FLOAT", &["stablehlo.compare"][..])] {

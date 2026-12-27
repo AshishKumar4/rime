@@ -793,13 +793,14 @@ pub(super) fn surface_registers(spec: &AttentionCodegenSpec, slots: &[&str]) -> 
         preds.push("%p_sf_in".into());
     }
     // The cap's scratch (`emit_softcap_z`, `emit_softcap_from_z_f32`), which a backward has already; its exact form's sign.
+    let exact_cap = spec.softcap && super::exact_softcap(spec);
     if spec.softcap && spec.direction == AttentionDirection::Forward {
         f32s.extend(["%f_sc_z", "%f_t"].map(String::from));
-        if spec.surface.accurate {
+        if exact_cap {
             f32s.extend(["%f_sc_e", "%f_sc_den"].map(String::from));
         }
     }
-    if spec.surface.accurate && spec.softcap {
+    if exact_cap {
         preds.push("%p_tmp".into());
     }
     if spec.valid_q_rows() < spec.block_q {

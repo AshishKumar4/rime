@@ -1287,9 +1287,6 @@ ptxas: &Path, version: Version) -> Report {
                     ("dkv", AttentionDirection::BackwardDkvDq, true),
                     ("dq", AttentionDirection::BackwardDq, true),
                 ] {
-                    if !split_grads && direction == AttentionDirection::BackwardDq && sm == TargetSm::Sm100a {
-                        continue;
-                    }
                     let label = format!("attn_bwd_d256_{grad_tag}_rope_{mode_tag}_{sm_tag}");
                     let spec = AttentionCodegenSpec {
                         symbol: format!("rime_{label}"),
@@ -1320,6 +1317,50 @@ ptxas: &Path, version: Version) -> Report {
                             }),
                             deterministic,
                             split_grads,
+                            ..AttentionSurface::default()
+                        },
+                        kv_splits: 1,
+                        packed_heads: 1,
+                    };
+                    let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+                    check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+                }
+            }
+            // Blackwell 128x64 `split_bf16_128` ping-pong + `dq_asym` (`2*K + 1*V` + TMEM `dS`) at `D=256`.
+            if sm == TargetSm::Sm100a {
+                for (mode_tag, direction) in [
+                    ("split128_dkv", AttentionDirection::BackwardDkvDq),
+                    ("dq_asym", AttentionDirection::BackwardDq),
+                ] {
+                    let label = format!("attn_bwd_d256_{mode_tag}_{sm_tag}");
+                    let spec = AttentionCodegenSpec {
+                        symbol: format!("rime_{label}"),
+                        target_sm: sm,
+                        direction,
+                        dtype: MmaDType::Bf16,
+                        block_q: 128,
+                        block_kv: 64,
+                        head_dim: 256,
+                        value_dim: 256,
+                        stages: 1,
+                        cluster_ctas: 1,
+                        allow_nonportable_cluster: false,
+                        uses_cta_group_2: false,
+                        uses_pdl: true,
+                        mask: AttentionMask::Full,
+                        softcap: false,
+                        gqa_ratio: 4,
+                        swizzle: SwizzleMode::B128,
+                        surface: AttentionSurface {
+                            layout: AttentionLayout::Bshd,
+                            heads: 16,
+                            spans: Some(KeySpans { runs: 1, ids: true, bits: true }),
+                            rope_pullback: Some(RopePullback {
+                                rope: Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: true },
+                                query: true,
+                                key: true,
+                            }),
+                            deterministic: true,
                             ..AttentionSurface::default()
                         },
                         kv_splits: 1,
