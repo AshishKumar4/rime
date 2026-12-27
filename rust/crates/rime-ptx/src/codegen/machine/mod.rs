@@ -6048,7 +6048,7 @@ impl<'a> Machine<'a> {
                 self.note_scratch_reach(reach.buffer, mask, &reach.at, total, ScratchUse::Read);
             }
             let base = reg_of(&addr.base);
-            self.followers.access(warp, base, mask, &reach, (total, total));
+            self.followers.access(warp, base, mask, &reach, (total, total), ScratchUse::Read);
             words = self.launch.buffers[reach.buffer].words.is_some();
             if words {
                 if is_tensor(ty) {
@@ -6124,12 +6124,12 @@ impl<'a> Machine<'a> {
                 tally.requests(mask, &reach.at, total.into(), how);
             }
             self.note_move(reach.buffer, total);
+            let used = if adds { ScratchUse::Add } else { ScratchUse::Write };
             if self.launch.buffers[reach.buffer].is_scratch {
-                let used = if adds { ScratchUse::Add } else { ScratchUse::Write };
                 self.note_scratch_reach(reach.buffer, mask, &reach.at, total, used);
             }
             let base = reg_of(&addr.base);
-            self.followers.access(warp, base, mask, &reach, (total, total));
+            self.followers.access(warp, base, mask, &reach, (total, total), used);
             self.mark(reach.buffer, mask, &reach.at, total);
             let store = self.note_global_stores((c, w), op, mask, Some(&reach.at), (total, scalar));
             self.followers.store(self.coverage, (warp, base, mask), &reach, total, store);
@@ -6312,7 +6312,7 @@ impl<'a> Machine<'a> {
             if self.launch.buffers[reach.buffer].is_scratch {
                 self.note_scratch_reach(reach.buffer, mask, &reach.at, size.1, ScratchUse::Read);
             }
-            self.followers.access(warp, reg_of(&src.base), mask, reach, size);
+            self.followers.access(warp, reg_of(&src.base), mask, reach, size, ScratchUse::Read);
         } else {
             self.part_ways((c, w), mask, src);
         }

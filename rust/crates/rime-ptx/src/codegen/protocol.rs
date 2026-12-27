@@ -4456,6 +4456,19 @@ mod tests {
             // be borrowed from it. A zeroed buffer still races.
             assert!(audit_of(TargetSm::Sm90a, &params, scratch, readback(32, 0, "")).is_err());
         }
+        // Each CTA owns four words per lane. Every CTA writes the
+        // first word, but only CTA zero writes the second. A later
+        // load must not inherit that write from the leader.
+        for offset in [0, 4] {
+            let mixed = format!("st.global.f32 [%rd2], %f0;
+                min.u32 %r5, %r1, 1;
+                mul.wide.u32 %rd6, %r5, 4;
+                add.u64 %rd6, %rd2, %rd6;
+                st.global.f32 [%rd6 + 4], %f1;
+                ld.global.f32 %f2, [%rd2 + {offset}];");
+            let result = audit_of(TargetSm::Sm90a, &params, &init_rw_abi, readback(32, 32, &mixed));
+            assert_eq!(result.is_ok(), offset == 0, "{:?}", result.err());
+        }
         // A translation by zero leaves overlapping ordinary stores.
         assert!(audit_of(TargetSm::Sm90a, &params, &init_rw_abi, readback(0, 0, "")).is_err());
         // A token-dependent branch can guard a second, cluster-specific

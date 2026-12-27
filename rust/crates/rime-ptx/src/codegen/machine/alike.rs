@@ -470,7 +470,8 @@ impl Machine<'_> {
                 Some(by) if reaches.iter().all(|reach| {
                     let mask = first.passes[reach.nth];
                     by.at[reach.at].is_some_and(|shifts| {
-                        lanes(mask).all(|lane| self.followers.translated(run, reach.buffer, shifts[lane]))
+                        let used = if reach.store.is_some() { ScratchUse::Write } else { ScratchUse::Read };
+                        lanes(mask).all(|lane| self.followers.translated(run, reach.buffer, shifts[lane], used))
                     })
                 }) => follow.push((run, by)),
                 _ => self.followers.keep(self.followers.on & !(1 << run)),
