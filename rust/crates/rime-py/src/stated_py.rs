@@ -488,7 +488,7 @@ impl<'py> Walk<'py> {
         if let Some(node) = self.record(&value, &at, &entry, use_known)? {
             return Ok(node);
         }
-        if let Some(node) = self.array(&value, &at)? {
+        if let Some(node) = self.array(&value, &at, true)? {
             return Ok(node);
         }
         self.asked(value, at, entry, use_known)
@@ -711,13 +711,25 @@ impl<'py> Walk<'py> {
     }
 
     /// A NumPy array or scalar by its dtype, shape and bytes, refused where its bytes are pointers;
-    /// a dtype by its name.
-    fn array(&mut self, value: &Bound<'py, PyAny>, at: &Rc<At<'py>>) -> PyResult<Option<NodeId>> {
+    /// a dtype by its name. `exact`, only plain `numpy.ndarray` (not subclasses like
+    /// `numpy.ma.MaskedArray`, which delegate to `ask` like container subclasses); else any
+    /// `numpy.ndarray` subclass when `ask` answered `None`.
+    fn array(
+        &mut self,
+        value: &Bound<'py, PyAny>,
+        at: &Rc<At<'py>>,
+        exact: bool,
+    ) -> PyResult<Option<NodeId>> {
         let Some(numpy) = &self.numpy else {
             return Ok(None);
         };
-        let scalar = value.is_instance(&numpy.generic)?;
-        if scalar || value.is_instance(&numpy.ndarray)? {
+        let scalar = exact && value.is_instance(&numpy.generic)?;
+        let is_ndarray = if exact {
+            value.get_type().is(&numpy.ndarray)
+        } else {
+            value.is_instance(&numpy.ndarray)?
+        };
+        if scalar || is_ndarray {
             let raw = numpy.asarray.call1((value,))?;
             let dtype = raw.getattr("dtype")?;
             if dtype.getattr("hasobject")?.is_truthy()? {
@@ -742,7 +754,7 @@ impl<'py> Walk<'py> {
             };
             return self.alloc(kind, digest.as_bytes()).map(Some);
         }
-        if value.is_instance(&numpy.dtype)? {
+        if exact && value.is_instance(&numpy.dtype)? {
             let name = value.str()?;
             return self
                 .alloc(NodeKind::DType, name.to_str()?.as_bytes())
@@ -771,14 +783,17 @@ impl<'py> Walk<'py> {
         }
         let answer = self.ask.call1((&value, at.string(self.py)?, &entry))?;
         if answer.is_none() {
-            return match self.container(&value, &at, &entry, use_known, false)? {
-                Some(node) => Ok(node),
-                None => Err(PyTypeError::new_err(format!(
-                    "{}: ask answered None for a {}, which is no container",
-                    at.text()?,
-                    value.get_type().fully_qualified_name()?
-                ))),
-            };
+            if let Some(node) = self.container(&value, &at, &entry, use_known, false)? {
+                return Ok(node);
+            }
+            if let Some(node) = self.array(&value, &at, false)? {
+                return Ok(node);
+            }
+            return Err(PyTypeError::new_err(format!(
+                "{}: ask answered None for a {}, which is no container or array",
+                at.text()?,
+                value.get_type().fully_qualified_name()?
+            )));
         }
         if let Ok(leaf) = answer.downcast_exact::<StatedLeaf>() {
             let leaf = leaf.get();

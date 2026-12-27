@@ -28,16 +28,25 @@ jobs:
         with:
           enable-cache: false
 
-      - name: Restore main's Cargo registry and HiGHS source
+      - name: Restore main's Linux x86-64 Rust toolchain, Cargo deps, prebuilt HiGHS, and build artifacts
         uses: actions/cache/restore@v4
         with:
           path: |
+            ~/.cache/dew/rust/rustup
+            ~/.cache/dew/rust/cargo/bin
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
             ~/.cache/dew/rust/highs
-          key: rime-linux-x86_64-deps-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}
+            ~/.cache/dew/rust/src
+            ~/.cache/dew/rust/target
+            ~/.cache/zig
+            ~/.cache/cargo-zigbuild
+            ~/.cache/uv
+          key: rime-linux-x86_64-ltofalse-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-${{ github.sha }}
           restore-keys: |
-            rime-linux-x86_64-deps-
+            rime-linux-x86_64-ltofalse-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-
+            rime-linux-x86_64-ltofalse-
+            rime-linux-x86_64-
 
       - name: Restore Charon, Aeneas, Lean 4 and Mathlib
         if: ${{ hashFiles('.scratch/lean') != '' }}

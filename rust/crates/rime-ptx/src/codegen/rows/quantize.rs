@@ -25,7 +25,7 @@ use crate::codegen::rows::primitives::{
     PlannedRowKernel, RESULTS, ReduceOp, emit_block_reduce_f32, emit_block_reduce_f32_disjoint,
     emit_f32_order_key_u32, emit_gate_act_f32, emit_mxfp8_scale_from_peak,
     emit_nvfp4_accurate_block, emit_nvfp4_scale_from_peak, emit_results_store,
-    emit_round_to_io_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
+    emit_round_to_io_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_softplus_f32,
     emit_subwarp_max_u32, emit_warp_argmax_key_idx_val, emit_warp_reduce_f32,
     finalize_planned_row_kernel, finalize_planned_row_kernel_turning, io_to_buffer_dtype,
     plan_row_kernel, results_per_store,
@@ -1584,25 +1584,26 @@ fn emit_router_non_softmax_score(
             }
         }
         RouterScore::SqrtSoftplus => {
-            // Matches Dew's `moe.sqrt_softplus`: `exp(x / 2)` below `ln(f32::EPSILON)`,
-            // else `sqrt(max(x, 0) + ln(1 + exp(-|x|)))`.
+            // Matches Dew's `moe.sqrt_softplus`: `exp(x / 2)` below `ln(f32::EPSILON)` (avoiding
+            // `exp(x)` underflow while keeping exact 24-bit continuity), else cancellation-safe
+            // `sqrt(max(x, 0) + log1p(exp(-|x|)))` via shared `emit_softplus_f32`.
             let tail_bits = (-23.0f32 * std::f32::consts::LN_2).to_bits();
             let half_log2e_bits = (0.5f32 * std::f32::consts::LOG2_E).to_bits();
-            let ln2_bits = std::f32::consts::LN_2.to_bits();
             let sqrt_op = if accurate { "sqrt.rn.f32" } else { "sqrt.approx.f32" };
             body.push(format!("setp.lt.f32 %p_sp_lo, {src_f32}, 0f{tail_bits:08x};"));
             body.push(format!(
                 "mul.f32 %f_sp_t, {src_f32}, 0f{half_log2e_bits:08x}; {ex2} %f_sp_t, %f_sp_t;"
             ));
-            body.push(format!(
-                "selp.f32 %f_sp_c, 0f{tail_bits:08x}, {src_f32}, %p_sp_lo; abs.f32 %f_sp_a, %f_sp_c; neg.f32 %f_sp_a, %f_sp_a;"
-            ));
-            body.push(format!(
-                "mul.f32 %f_sp_a, %f_sp_a, 0f3fb8aa3b; {ex2} %f_sp_a, %f_sp_a; add.f32 %f_sp_a, %f_sp_a, 0f3f800000;"
-            ));
-            body.push(format!(
-                "lg2.approx.f32 %f_sp_a, %f_sp_a; mul.f32 %f_sp_a, %f_sp_a, 0f{ln2_bits:08x}; max.f32 %f_sp_m, %f_sp_c, 0f00000000; add.f32 %f_sp_a, %f_sp_m, %f_sp_a;"
-            ));
+            body.push(format!("selp.f32 %f_sp_c, 0f{tail_bits:08x}, {src_f32}, %p_sp_lo;"));
+            emit_softplus_f32(
+                body,
+                "%f_sp_c",
+                "%f_sp_a",
+                ["%f_sp_m", "%f_sp_lu", "%f_sp_du"],
+                "%p_sp_sm",
+                ex2,
+                false,
+            );
             body.push(format!(
                 "{sqrt_op} %f_sp_a, %f_sp_a; selp.f32 {dst_f32}, %f_sp_t, %f_sp_a, %p_sp_lo;"
             ));
@@ -2533,7 +2534,7 @@ pub fn emit_router_ptx_with_options(
         f32_regs.push("%f_sel");
     }
     if matches!(opts.score_function, RouterScore::SqrtSoftplus) {
-        f32_regs.extend(["%f_sp_t", "%f_sp_c", "%f_sp_a", "%f_sp_m"]);
+        f32_regs.extend(["%f_sp_t", "%f_sp_c", "%f_sp_a", "%f_sp_m", "%f_sp_lu", "%f_sp_du"]);
     }
     let mut u32_regs = vec![
         "%r_rows", "%r_E", "%r_row", "%r_tid", "%r_lane", "%r_warp", "%r_smem_base", "%r_bank0",
@@ -2562,7 +2563,7 @@ pub fn emit_router_ptx_with_options(
         pred_regs.push("%p_wgrp");
     }
     if matches!(opts.score_function, RouterScore::SqrtSoftplus) {
-        pred_regs.push("%p_sp_lo");
+        pred_regs.extend(["%p_sp_lo", "%p_sp_sm"]);
     }
 
     let mut reg_decls = vec![

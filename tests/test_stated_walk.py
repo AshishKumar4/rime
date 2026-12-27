@@ -209,3 +209,55 @@ def test_depth_is_no_limit():
     for _ in range(200_000):
         value = [value]
     assert digest(value) != digest([value])
+
+
+def test_ndarray_subclasses_delegate_to_ask_with_plain_fallback():
+    asked_types: list[type] = []
+
+    class PlainView(np.ndarray):
+        pass
+
+    def ask_masked(value, at, entry):
+        if isinstance(value, type):
+            return named(value, at, entry)
+        asked_types.append(type(value))
+        if isinstance(value, np.ma.MaskedArray):
+            return rime.StatedNode(
+                K.OBJECT,
+                b"masked",
+                [
+                    (type(value), f"{at} (type)", entry),
+                    (np.asarray(value.data), f"{at}.data", entry),
+                    (np.asarray(np.ma.getmaskarray(value)), f"{at}.mask", entry),
+                    (bool(value.hardmask), f"{at}.hardmask", entry),
+                    (value.fill_value, f"{at}.fill_value", entry),
+                ],
+                interned=True,
+            )
+        if isinstance(value, PlainView):
+            return None
+        raise Refused(f"{at}: no form")
+
+    base = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    d_plain = digest(base, ask=ask_masked)
+    assert asked_types == []
+    d_scalar = digest(np.float32(1.0), ask=ask_masked)
+    assert d_scalar != d_plain
+    assert asked_types == []
+
+    m1 = np.ma.masked_array(base, mask=[False, True, False], fill_value=0.0, hard_mask=False)
+    m2 = np.ma.masked_array(base, mask=[False, False, True], fill_value=0.0, hard_mask=False)
+    m3 = np.ma.masked_array(base, mask=[False, True, False], fill_value=-1.0, hard_mask=False)
+    m4 = np.ma.masked_array(base, mask=[False, True, False], fill_value=0.0, hard_mask=True)
+    d1 = digest(m1, ask=ask_masked)
+    d2 = digest(m2, ask=ask_masked)
+    d3 = digest(m3, ask=ask_masked)
+    d4 = digest(m4, ask=ask_masked)
+    assert len({d_plain, d1, d2, d3, d4}) == 5
+    assert all(t is np.ma.MaskedArray for t in asked_types)
+
+    asked_types.clear()
+    view = base.view(PlainView)
+    assert digest(view, ask=ask_masked) == d_plain
+    assert asked_types == [PlainView]
+

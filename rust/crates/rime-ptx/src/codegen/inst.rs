@@ -450,6 +450,7 @@ spelled! {
         ShrS64 = "shr.s64",
         ShrU32 = "shr.u32",
         ShrU64 = "shr.u64",
+        SqrtApproxF32 = "sqrt.approx.f32",
         SqrtF32 = "sqrt.rn.f32",
         SqrtF64 = "sqrt.rn.f64",
         SubF32 = "sub.f32",
@@ -544,6 +545,7 @@ impl ScalarOp {
             | Self::RoundF64
             | Self::RsqrtF32
             | Self::RsqrtFtzF32
+            | Self::SqrtApproxF32
             | Self::SqrtF32
             | Self::SqrtF64
             | Self::TanhF32
@@ -739,6 +741,7 @@ impl ScalarOp {
             | Self::ShlB32
             | Self::ShrS32
             | Self::ShrU32
+            | Self::SqrtApproxF32
             | Self::SqrtF32
             | Self::SubF32
             | Self::SubU32

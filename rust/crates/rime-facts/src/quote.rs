@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 
 use crate::bounds::{BoundsError, ResidualCalibrator};
 use crate::TargetSm;
-use crate::catalog::{TargetSpec, catalog_skus, default_sku, pinned_facts_for};
+use crate::catalog::{TargetSpec, catalog_skus, default_sku, device_prefix_matches, pinned_facts_for};
 use crate::gbdt::{LaunchFeatureInput, extract_residual_features};
 
 /// The calibration Rime ships.
@@ -32,39 +32,85 @@ pub fn has_pinned_facts(sku: &str) -> bool {
     pinned_facts_for(sku).is_some()
 }
 
-/// Canonical catalog SKU id (`"b200"`, `"b300"`, `"h100"`, `"gh200"`, ...) for a device `identifier`
-/// (exact `device_kind`, case-insensitive SKU id, or longest known device-kind prefix including
-/// `"NVIDIA GB200"` and `"NVIDIA GB300"`), falling back to `default_sku(generation)` when `generation`
-/// is given. Returns `None` when unknown or when `pinned_only` is true and the resolved SKU lacks
-/// pinned `nvgpu-lean` facts.
-pub fn sku_of_device(identifier: &str, generation: Option<&str>, pinned_only: bool) -> Option<String> {
-    static ENTRIES: OnceLock<Vec<(String, String)>> = OnceLock::new();
-    let entries = ENTRIES.get_or_init(|| {
-        let mut out: Vec<(String, String)> = catalog_skus()
+struct SkuEntry {
+    prefix: String,
+    sku: String,
+    generation: String,
+    canonical_device_kind: String,
+    aliases: Vec<String>,
+}
+
+fn sku_entries() -> &'static [SkuEntry] {
+    static ENTRIES: OnceLock<Vec<SkuEntry>> = OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        let mut out: Vec<SkuEntry> = catalog_skus()
             .into_iter()
-            .map(|((sku, _isa), spec)| (spec.device_kind, sku))
+            .map(|((sku, _isa), spec)| SkuEntry {
+                prefix: spec.device_kind.clone(),
+                sku,
+                generation: spec.generation,
+                canonical_device_kind: spec.device_kind,
+                aliases: spec.aliases,
+            })
             .collect();
-        out.push(("NVIDIA GB200".into(), "b200".into()));
-        out.push(("NVIDIA GB300".into(), "b300".into()));
+        out.push(SkuEntry {
+            prefix: "NVIDIA GB200".into(),
+            sku: "b200".into(),
+            generation: "sm100".into(),
+            canonical_device_kind: "NVIDIA B200".into(),
+            aliases: Vec::new(),
+        });
+        out.push(SkuEntry {
+            prefix: "NVIDIA GB300".into(),
+            sku: "b300".into(),
+            generation: "sm103".into(),
+            canonical_device_kind: "NVIDIA B300".into(),
+            aliases: Vec::new(),
+        });
         out
-    });
-    let matched = entries
+    })
+}
+
+fn match_sku_entry(identifier: &str) -> Option<&'static SkuEntry> {
+    let entries = sku_entries();
+    entries
         .iter()
-        .find(|(device_kind, _)| identifier == device_kind)
-        .map(|(_, sku)| sku.as_str())
+        .find(|e| identifier == e.prefix)
         .or_else(|| {
-            entries
-                .iter()
-                .find(|(_, sku)| identifier.eq_ignore_ascii_case(sku))
-                .map(|(_, sku)| sku.as_str())
+            entries.iter().find(|e| {
+                identifier.eq_ignore_ascii_case(&e.sku)
+                    || e.aliases.iter().any(|a| identifier.eq_ignore_ascii_case(a))
+            })
         })
         .or_else(|| {
             entries
                 .iter()
-                .filter(|(device_kind, _)| identifier.starts_with(device_kind.as_str()))
-                .max_by_key(|(device_kind, _)| device_kind.len())
-                .map(|(_, sku)| sku.as_str())
+                .filter(|e| device_prefix_matches(identifier, &e.prefix))
+                .max_by_key(|e| e.prefix.len())
         })
+}
+
+/// Canonical `device_kind` of the SKU resolved for `identifier` (e.g. `"NVIDIA GB200"` ->
+/// `"NVIDIA B200"`), used by [`TargetSpec::part_key`] to inherit canonical compute rates while
+/// preserving alias-specific host links and display identity.
+pub(crate) fn canonical_device_kind(identifier: &str) -> Option<&'static str> {
+    match_sku_entry(identifier).map(|e| e.canonical_device_kind.as_str())
+}
+
+/// Generation key (`"sm80"`, `"sm100"`, ...) of the SKU resolved for `identifier` without cloning
+/// the full SKU catalog.
+pub(crate) fn sku_generation(identifier: &str) -> Option<&'static str> {
+    match_sku_entry(identifier).map(|e| e.generation.as_str())
+}
+
+/// Canonical catalog SKU id (`"b200"`, `"b300"`, `"h100"`, `"gh200"`, ...) for a device `identifier`
+/// (exact `device_kind`, case-insensitive SKU id or alias, or longest token-boundary device-kind
+/// prefix including `"NVIDIA GB200"` and `"NVIDIA GB300"`), falling back to `default_sku(generation)`
+/// when `generation` is given. Returns `None` when unknown or when `pinned_only` is true and the
+/// resolved SKU lacks pinned `nvgpu-lean` facts.
+pub fn sku_of_device(identifier: &str, generation: Option<&str>, pinned_only: bool) -> Option<String> {
+    let matched = match_sku_entry(identifier)
+        .map(|e| e.sku.as_str())
         .or_else(|| generation.and_then(default_sku));
     matched
         .filter(|sku| !pinned_only || pinned_facts_for(sku).is_some())
@@ -119,9 +165,74 @@ mod tests {
         assert_eq!(sku_of_device("NVIDIA B300 SXM6 AC", None, true).as_deref(), Some("b300"));
         assert_eq!(sku_of_device("Tesla T4", None, false).as_deref(), Some("t4"));
         assert_eq!(sku_of_device("Tesla T4", None, true), None);
+        assert_eq!(sku_of_device("gpu:g4", None, true).as_deref(), Some("rtxpro6000"));
+        assert_eq!(sku_of_device("gpu:l4", None, false).as_deref(), Some("l4"));
+        // Token-boundary SKU/prefix identity (Row 20645): A100 never collides with A10, L40S never collides with L4.
+        assert_eq!(sku_of_device("NVIDIA A100", None, false), None);
+        assert_eq!(sku_of_device("NVIDIA A100-PCIE-40GB", None, false), None);
+        assert_eq!(sku_of_device("NVIDIA A100", Some("sm80"), true).as_deref(), default_sku("sm80"));
+        assert_eq!(sku_of_device("NVIDIA A100-PCIE-40GB", Some("sm80"), true).as_deref(), default_sku("sm80"));
+        assert_eq!(sku_of_device("NVIDIA A10", None, false).as_deref(), Some("a10"));
+        assert_eq!(sku_of_device("NVIDIA A10-24GB", None, false).as_deref(), Some("a10"));
+        assert_eq!(sku_of_device("NVIDIA L40S", None, false), None);
+        assert_eq!(sku_of_device("NVIDIA L4", None, false).as_deref(), Some("l4"));
+        assert_eq!(sku_of_device("NVIDIA L4 24GB", None, false).as_deref(), Some("l4"));
         assert_eq!(sku_of_device("unknown-gpu", None, false), None);
         assert_eq!(sku_of_device("unknown-gpu", Some("sm100"), true).as_deref(), Some("b200"));
         assert!(has_pinned_facts("b200") && has_pinned_facts("B300") && !has_pinned_facts("t4"));
+
+        // Alias-preserving TargetSpec lookup: GB200 retains 450 GB/s host link while inheriting B200 peaks/measured/clocked.
+        let b200 = catalog_skus()
+            .into_iter()
+            .find_map(|((sku, _isa), spec)| (sku == "b200").then_some(spec))
+            .expect("the catalog's B200");
+        let gb200 = TargetSpec { device_kind: "NVIDIA GB200".into(), ..b200.clone() };
+        assert_eq!(gb200.host_link_rate(), Some(450e9));
+        assert_eq!(b200.host_link_rate(), Some(64e9));
+        assert_eq!(gb200.bf16_peak(), Some(2.25e15));
+        assert_eq!(gb200.fp8_peak(), Some(4.5e15));
+        assert_eq!(gb200.nvfp4_peak(), Some(9.0e15));
+        assert_eq!(gb200.part(), b200.part());
+        assert_eq!(gb200.peer_link_rate(), Some(900e9));
+
+        let b300 = catalog_skus()
+            .into_iter()
+            .find_map(|((sku, _isa), spec)| (sku == "b300").then_some(spec))
+            .expect("the catalog's B300");
+        let gb300 = TargetSpec { device_kind: "NVIDIA GB300".into(), ..b300.clone() };
+        assert_eq!(gb300.host_link_rate(), Some(450e9));
+        assert_eq!(gb300.nvfp4_peak(), Some(13.5e15));
+        assert_eq!(gb300.peer_link_rate(), Some(900e9));
+
+        // Token-boundary protection on TargetSpec::part_key and peer_link_rate too.
+        let a10 = catalog_skus()
+            .into_iter()
+            .find_map(|((sku, _isa), spec)| (sku == "a10").then_some(spec))
+            .expect("the catalog's A10");
+        let a10_as_a100 = TargetSpec { device_kind: "NVIDIA A100-PCIE-40GB".into(), ..a10 };
+        assert_eq!(a10_as_a100.bf16_peak(), None);
+        let l4 = catalog_skus()
+            .into_iter()
+            .find_map(|((sku, _isa), spec)| (sku == "l4").then_some(spec))
+            .expect("the catalog's L4");
+        let l4_as_l40s = TargetSpec { device_kind: "NVIDIA L40S".into(), ..l4 };
+        assert_eq!(l4_as_l40s.bf16_peak(), None);
+        assert_eq!(l4_as_l40s.peer_link_rate(), None);
+
+        // Native catalog generation resolution for non-SKU display names (Row 20645).
+        use crate::catalog::resolve_generation;
+        assert_eq!(resolve_generation("NVIDIA A100").as_deref(), Some("sm80"));
+        assert_eq!(resolve_generation("NVIDIA A100-PCIE-40GB").as_deref(), Some("sm80"));
+        assert_eq!(resolve_generation("NVIDIA A10").as_deref(), Some("sm86"));
+        assert_eq!(resolve_generation("NVIDIA L4").as_deref(), Some("sm89"));
+        assert_eq!(resolve_generation("NVIDIA L40S"), None);
+        assert_eq!(resolve_generation("NVIDIA GeForce RTX 3090").as_deref(), Some("sm86"));
+        assert_eq!(resolve_generation("NVIDIA RTX A6000").as_deref(), Some("sm86"));
+        assert_eq!(resolve_generation("NVIDIA GeForce RTX 4080").as_deref(), Some("sm89"));
+        assert_eq!(resolve_generation("NVIDIA RTX PRO 6000 Blackwell").as_deref(), Some("sm120"));
+        assert_eq!(resolve_generation("NVIDIA GB200").as_deref(), Some("sm100"));
+        assert_eq!(resolve_generation("NVIDIA GB300").as_deref(), Some("sm103"));
+        assert_eq!(resolve_generation("gpu:g4").as_deref(), Some("sm120"));
     }
 
     /// On every SKU the calibration names, a quote is finite and never less than the physics bound of its launches.

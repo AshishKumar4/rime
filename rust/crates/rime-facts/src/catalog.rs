@@ -557,6 +557,26 @@ pub struct TargetSpec {
     pub provenance: Vec<FactProvenance>,
 }
 
+/// Whether `identifier` matches `prefix` on a token boundary (exact match, or the character
+/// immediately following `prefix` is non-alphanumeric so `"NVIDIA A10"` never matches
+/// `"NVIDIA A100"` and `"NVIDIA L4"` never matches `"NVIDIA L40S"`).
+pub(crate) fn device_prefix_matches(identifier: &str, prefix: &str) -> bool {
+    if !identifier.starts_with(prefix) {
+        return false;
+    }
+    match identifier.as_bytes().get(prefix.len()) {
+        None => true,
+        Some(next) => !next.is_ascii_alphanumeric(),
+    }
+}
+
+fn longest_prefix_key<'a, T>(device_kind: &str, map: &'a BTreeMap<String, T>) -> Option<&'a str> {
+    map.keys()
+        .filter(|prefix| device_prefix_matches(device_kind, prefix.as_str()))
+        .max_by_key(|prefix| prefix.len())
+        .map(String::as_str)
+}
+
 impl TargetSpec {
     /// Semantic equality across all 19 target fields (excluding provenance metadata so
     /// catalog-sourced and deserialized handles with identical facts compare equal).
@@ -911,10 +931,11 @@ impl TargetSpec {
     }
 
     pub fn part_key<'a, T>(&self, map: &'a BTreeMap<String, T>) -> Option<&'a str> {
-        map.keys()
-            .filter(|prefix| self.device_kind.starts_with(prefix.as_str()))
-            .max_by_key(|prefix| prefix.len())
-            .map(String::as_str)
+        longest_prefix_key(&self.device_kind, map).or_else(|| {
+            crate::quote::canonical_device_kind(&self.device_kind)
+                .filter(|&canonical| canonical != self.device_kind)
+                .and_then(|canonical| longest_prefix_key(canonical, map))
+        })
     }
 
     pub fn part_lookup<'a, T>(&self, map: &'a BTreeMap<String, T>) -> Option<&'a T> {
@@ -933,12 +954,16 @@ impl TargetSpec {
         self.peaks().and_then(|p| p.get("fp8").copied())
     }
 
+    pub fn nvfp4_peak(&self) -> Option<f64> {
+        self.peaks().and_then(|p| p.get("nvfp4").copied())
+    }
+
     pub fn host_link_rate(&self) -> Option<f64> {
         self.part_lookup(&self.host_links).copied()
     }
 
     /// The bytes a second that each way of the link between two devices of its kind carries, as [`PEER_LINKS`] has
-    /// the longest beginning of its name.
+    /// the longest token-boundary prefix of its name (falling back to the canonical SKU device kind for aliases).
     pub fn peer_link_rate(&self) -> Option<f64> {
         peer_link_rate(&self.device_kind)
     }
@@ -1404,11 +1429,23 @@ pub const PEER_LINKS: &[(&str, f64, &str)] = &[
     ("NVIDIA RTX PRO 6000", 64e9, "NVIDIA RTX PRO 6000 Blackwell datasheet: PCI Express 5.0 x16"),
 ];
 
-/// Link rate of the most specific device name prefix, including form
-/// factors that share a compute SKU but use different interconnects.
+/// Token-boundary lookup of bidirectional-per-direction peer link bandwidth (`PEER_LINKS`) for a
+/// reported GPU driver name or display kind, including form factors that share a compute SKU but
+/// use different interconnects, falling back to the canonical SKU device kind for aliases (e.g.
+/// `"NVIDIA GB200"` / `"NVIDIA GB300"`).
 pub fn peer_link_rate(device_kind: &str) -> Option<f64> {
-    let known = PEER_LINKS.iter().filter(|(prefix, ..)| device_kind.starts_with(prefix));
-    known.max_by_key(|(prefix, ..)| prefix.len()).map(|(_, rate, _)| *rate)
+    let lookup = |kind: &str| {
+        PEER_LINKS
+            .iter()
+            .filter(|(prefix, ..)| device_prefix_matches(kind, prefix))
+            .max_by_key(|(prefix, ..)| prefix.len())
+            .map(|(_, rate, _)| *rate)
+    };
+    lookup(device_kind).or_else(|| {
+        crate::quote::canonical_device_kind(device_kind)
+            .filter(|&canonical| canonical != device_kind)
+            .and_then(lookup)
+    })
 }
 
 /// Strict architecture lookup by generation name.
@@ -1461,6 +1498,9 @@ fn derived_peaks_for_clock(facts: &NvgpuLeanFacts, clock_hz: f64) -> BTreeMap<St
     }
     if let Some(&r8) = rates.get("8bit") {
         out.insert("fp8".into(), (r8 as f64) * sm_clock);
+    }
+    if let Some(&r4) = rates.get("nvfp4_k96").or_else(|| rates.get("nvfp4")) {
+        out.insert("nvfp4".into(), (r4 as f64) * sm_clock);
     }
     out
 }
@@ -1943,7 +1983,10 @@ fn build_sku_from_pinned_facts(
         }
         "b200" => {
             spec.device_kind = "NVIDIA B200".into();
-            spec.dense_peaks = peaks_map(&[("NVIDIA B200", &[("bf16", 2.25e15), ("fp8", 4.5e15)])]);
+            spec.dense_peaks = peaks_map(&[(
+                "NVIDIA B200",
+                &[("bf16", 2.25e15), ("fp8", 4.5e15), ("nvfp4", 9.0e15)],
+            )]);
             // Driver-captured HBM capacity & L2 bytes; memory_bandwidth comes directly from pinned facts.
             spec.memory = Some(180 * 1_000_000_000);
             spec.l2_bytes = Some(132_644_864);
@@ -1968,13 +2011,16 @@ fn build_sku_from_pinned_facts(
         "b300" => {
             let b200_clocks = b200_to_b300_clock_scale();
             spec.device_kind = "NVIDIA B300".into();
-            spec.dense_peaks = peaks_map(&[("NVIDIA B300", &[("bf16", 2.25e15), ("fp8", 4.5e15)])]);
+            spec.dense_peaks = peaks_map(&[(
+                "NVIDIA B300",
+                &[("bf16", 2.25e15), ("fp8", 4.5e15), ("nvfp4", 13.5e15)],
+            )]);
             // clock_hz (2032 MHz), memory_bandwidth (7.672 TB/s), and l2_bytes (132,120,576 B)
             // come directly from pinned_sku_facts.json; partition geometry stays unset until stated.
             spec.memory = Some(287_428_640_768);
             spec.l2_partitions = None;
             spec.triton_gemm_fusions = true;
-            spec.host_links = links_map(&[("NVIDIA B300", 64e9)]);
+            spec.host_links = links_map(&[("NVIDIA B300", 64e9), ("NVIDIA GB300", 450e9)]);
             spec.clocked = BTreeMap::from([(
                 "NVIDIA B300".into(),
                 scale_clocked_for_b300(&b200_clocked(), b200_clocks),
@@ -1988,7 +2034,7 @@ fn build_sku_from_pinned_facts(
             spec.device_kind = "NVIDIA RTX PRO 6000 Blackwell Server Edition".into();
             spec.dense_peaks = peaks_map(&[(
                 "NVIDIA RTX PRO 6000 Blackwell",
-                &[("bf16", 500e12), ("fp8", 1000e12)],
+                &[("bf16", 500e12), ("fp8", 1000e12), ("nvfp4", 2000e12)],
             )]);
             spec.aliases = str_vec(&["gpu:g4", "g4"]);
             spec.clock_hz = Some(2617e6);
@@ -2527,6 +2573,45 @@ pub fn target_with_deps_by_generation(generation: &str) -> Result<CatalogTarget,
         .find(|(gen_key, _)| gen_key == generation)
         .map(|(_, target)| target.clone())
         .ok_or_else(|| FactsError::UnknownTarget(generation.to_string()))
+}
+
+/// Resolves a generation key (`"sm80"`, `"sm86"`, `"sm89"`, `"sm90"`, `"sm100"`, `"sm103"`,
+/// `"sm120"`, ...) for a generation name, canonical SKU / alias, or non-SKU device display name
+/// (such as `"NVIDIA A100"`, `"NVIDIA A100-PCIE-40GB"`, `"NVIDIA GeForce RTX 3090"`,
+/// `"NVIDIA RTX A6000"`, `"NVIDIA GeForce RTX 4080"`, or `"NVIDIA RTX PRO 6000 Blackwell"`) using
+/// token-boundary prefix matching so `"NVIDIA A100"` never collides with `"NVIDIA A10"` and
+/// `"NVIDIA L40S"` never collides with `"NVIDIA L4"`.
+pub fn resolve_generation(identifier: &str) -> Option<String> {
+    let gens = generations();
+    if let Some((gen_key, _)) = gens.iter().find(|(gen_key, _)| gen_key == identifier) {
+        return Some(gen_key.clone());
+    }
+    if let Some(gen_key) = crate::quote::sku_generation(identifier) {
+        return Some(gen_key.to_string());
+    }
+    if let Some((gen_key, _)) = gens.iter().find(|(_, t)| {
+        t.spec
+            .aliases
+            .iter()
+            .any(|a| identifier.eq_ignore_ascii_case(a))
+    }) {
+        return Some(gen_key.clone());
+    }
+    gens.iter()
+        .flat_map(|(gen_key, t)| {
+            let spec = &t.spec;
+            spec.dense_peaks
+                .keys()
+                .chain(spec.host_links.keys())
+                .chain(spec.measured.keys())
+                .chain(spec.clocked.keys())
+                .map(String::as_str)
+                .chain(std::iter::once(spec.device_kind.as_str()))
+                .filter(|prefix| device_prefix_matches(identifier, prefix))
+                .map(move |prefix| (prefix.len(), gen_key.as_str()))
+        })
+        .max_by_key(|&(len, _)| len)
+        .map(|(_, gen_key)| gen_key.to_string())
 }
 
 pub fn target_by_generation(generation: &str) -> Result<TargetSpec, FactsError> {

@@ -536,6 +536,62 @@ pub fn emit_gate_act_f32(
     }
 }
 
+/// Cancellation-safe in-place `lu = log1p(u)` (or `log2(1 + u)` when `base2` is true) for
+/// `u in [0, 1]` given precomputed `lu = 1 + u`, using Goldberg's identity: `u` (times `log2(e)` if
+/// `base2`) where `(1 + u) - 1 == 0`, else `log(1 + u) * (u / ((1 + u) - 1))`.
+///
+/// `u`, `lu`, and `tmp_du` must be distinct registers.
+pub(crate) fn emit_log1p_unit_f32(
+    body: &mut Vec<String>,
+    u: &str,
+    lu: &str,
+    tmp_du: &str,
+    pred: &str,
+    base2: bool,
+) {
+    let ln2_bits = std::f32::consts::LN_2.to_bits();
+    let log2e_bits = std::f32::consts::LOG2_E.to_bits();
+
+    body.push(format!("sub.f32 {tmp_du}, {lu}, 0f3f800000;"));
+    body.push(format!("setp.eq.f32 {pred}, {tmp_du}, 0f00000000;"));
+    body.push(format!("lg2.approx.f32 {lu}, {lu};"));
+    body.push(format!("@!{pred} div.approx.f32 {tmp_du}, {u}, {tmp_du};"));
+    body.push(format!("@!{pred} mul.f32 {lu}, {lu}, {tmp_du};"));
+    if base2 {
+        body.push(format!("@{pred} mul.f32 {lu}, {u}, 0f{log2e_bits:08x};"));
+    } else {
+        body.push(format!("@!{pred} mul.f32 {lu}, {lu}, 0f{ln2_bits:08x};"));
+        body.push(format!("@{pred} mov.f32 {lu}, {u};"));
+    }
+}
+
+/// Shared cancellation-safe `dst = max(src, 0) + log1p(exp(-|src|))` (or base-2 when `base2`).
+///
+/// `dst` may alias `src`; `scratch = [tmp_u, tmp_lu, tmp_du]` must be distinct from `src` and each other.
+pub(crate) fn emit_softplus_f32(
+    body: &mut Vec<String>,
+    src: &str,
+    dst: &str,
+    scratch: [&str; 3],
+    pred: &str,
+    ex2: &str,
+    base2: bool,
+) {
+    let [tmp_u, tmp_lu, tmp_du] = scratch;
+    let neg_scale_bits = if base2 {
+        (-1.0f32).to_bits()
+    } else {
+        (-std::f32::consts::LOG2_E).to_bits()
+    };
+    body.push(format!("abs.f32 {tmp_u}, {src};"));
+    body.push(format!("mul.f32 {tmp_u}, {tmp_u}, 0f{neg_scale_bits:08x};"));
+    body.push(format!("{ex2} {tmp_u}, {tmp_u};"));
+    body.push(format!("add.f32 {tmp_lu}, {tmp_u}, 0f3f800000;"));
+    emit_log1p_unit_f32(body, tmp_u, tmp_lu, tmp_du, pred, base2);
+    body.push(format!("max.f32 {dst}, {src}, 0f00000000;"));
+    body.push(format!("add.f32 {dst}, {dst}, {tmp_lu};"));
+}
+
 /// Reduction operator + neutral identity for warp/block f32 reductions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReduceOp {

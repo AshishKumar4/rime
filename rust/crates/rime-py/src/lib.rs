@@ -669,6 +669,38 @@ fn ffi_probe_snapshot<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     Ok(d)
 }
 
+fn plan_description_to_pydict<'py>(
+    py: Python<'py>,
+    desc: rime_xla::compile::PlanDescription,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("family", desc.family)?;
+    d.set_item("arithmetic", desc.arithmetic)?;
+    Ok(d)
+}
+
+/// Decodes a base64 `"__rime$kernel"` `plan_b64` payload into `{"family": str, "arithmetic": str | None}`,
+/// returning `None` for any unknown or malformed input.
+#[pyfunction]
+fn describe_plan_b64<'py>(py: Python<'py>, plan_b64: &str) -> PyResult<Option<Bound<'py, PyDict>>> {
+    rime_xla::compile::describe_plan_b64(plan_b64)
+        .map(|desc| plan_description_to_pydict(py, desc))
+        .transpose()
+}
+
+/// Extracts and decodes the `plan_b64` field from an XLA `custom_call_backend_config.attributes`
+/// MLIR dictionary string into `{"family": str, "arithmetic": str | None}`, returning `None` when
+/// absent, unknown, or malformed.
+#[pyfunction]
+fn describe_custom_call_attributes<'py>(
+    py: Python<'py>,
+    attrs: &str,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    rime_xla::compile::describe_custom_call_attributes(attrs)
+        .map(|desc| plan_description_to_pydict(py, desc))
+        .transpose()
+}
+
 #[pymodule]
 fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("REGION_IR_VERSION", REGION_IR_VERSION)?;
@@ -713,6 +745,8 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ffi_handler_capsule, m)?)?;
     m.add_function(wrap_pyfunction!(reset_ffi_probe, m)?)?;
     m.add_function(wrap_pyfunction!(ffi_probe_snapshot, m)?)?;
+    m.add_function(wrap_pyfunction!(describe_plan_b64, m)?)?;
+    m.add_function(wrap_pyfunction!(describe_custom_call_attributes, m)?)?;
     facts_py::register_facts(m)?;
     online_cal_py::register_online_cal(m)?;
     algebra_py::register_algebra(m)?;
