@@ -1961,21 +1961,34 @@ fn a_split_projection_keeps_the_device_busy_through_its_merge() {
 /// meeting that bound. Rounding a split's depth may leave one shorter piece.
 #[test]
 fn streaming_columns_keep_a_full_window_in_flight() {
-    use rime_facts::{bounds::SkuBounds, catalog::pinned_facts_for, quote::sku_of};
-    for (major, minor) in [(9, 0), (10, 0), (10, 3)] {
+    use rime_facts::{bounds::SkuBounds, catalog::pinned_facts_for};
+    for (major, minor, sku, k, n, batches) in [
+        (9, 0, "h100", 4096, 24576, None),
+        (9, 0, "h200", 4096, 24576, None),
+        (9, 0, "h100", 4097, 24578, None),
+        (9, 0, "h100", 1024, 65536, Some(1)),
+        (9, 0, "h100", 4096, 24578, Some(2)),
+        (10, 0, "b200", 4096, 24576, None),
+        (10, 3, "b300", 4096, 24576, None),
+    ] {
         let mut device = DeviceTarget { sm_major: major, sm_minor: minor, ..B200 };
         let sm = device.to_target_sm().unwrap();
-        let part = pinned_facts_for(sku_of(sm).unwrap()).unwrap();
+        let part = pinned_facts_for(sku).unwrap();
         let caps = SkuBounds::from_facts(part).unwrap();
         device.sm_count = caps.sms;
         device.l2_bytes = part.l2_bytes.unwrap() as u64;
-        let target = Target { device: Some(device), devices: vec![0], ..Target::default() };
-        let (k, n) = (4096, 24576);
+        let target = Target { device: Some(device), model: sku.into(), devices: vec![0], ..Target::default() };
         let mut maker = Maker::new(22);
-        let x = maker.param(Element::Bf16, &[1, k]);
-        let w = maker.param(Element::Bf16, &[k, n]);
-        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
-        let y = maker.op(0, Op::Dot(dot), &[x, w], (Element::Bf16, &[1, n]));
+        let steps = batches.unwrap_or(1) * n;
+        let y = if let Some(b) = batches {
+            let w = maker.param(Element::Bf16, &[b, k, n]);
+            maker.reduce(0, w, &[1], Binary::Add, 0)
+        } else {
+            let w = maker.param(Element::Bf16, &[k, n]);
+            let x = maker.param(Element::Bf16, &[1, k]);
+            let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
+            maker.op(0, Op::Dot(dot), &[x, w], (Element::Bf16, &[1, n]))
+        };
         let plan = compile(maker.returns(&[y]), &Options::default(), &target).unwrap();
         let [product, merge] = &plan.steps[..] else { panic!("a split product") };
         let grid = |step: &Step| {
@@ -1985,16 +1998,21 @@ fn streaming_columns_keep_a_full_window_in_flight() {
             let bound = abi.eval_launch(launch.code.target, &launch.args, &launch.rets, &[], None).unwrap();
             u64::from(bound.grid()[0]) * u64::from(abi.required_block[0])
         };
-        let parallel = Parallelism::of(&loops::facts(&device).unwrap()).unwrap();
-        let active = grid(product);
-        let required = parallel.stream_threads(k * n * 2).unwrap();
+        let parallel = loops::LoopTarget::new(&device, Some(sku)).unwrap().parallelism();
+        let selected = parallel.stream_grid(Buffer { ty: Ty::Bf16, count: k * steps }, n).unwrap();
+        let partials = plan.tensors[product.writes[0]].shape.count() as u64;
+        let active = partials / selected.lanes;
+        assert_eq!(grid(product), active.next_multiple_of(BLOCK));
+        let required = selected.threads;
         let rate = caps.dram.unwrap().capacity.rate;
-        let covers = |threads: u64| u128::from(threads) * 16 * 4 * rate.cycles
+        let covers = |threads: u64, bytes: u64| u128::from(threads) * u128::from(bytes) * rate.cycles
             >= u128::from(part.dram_latency.unwrap()) * rate.units;
-        assert!(covers(active));
-        assert!(!covers(required - BLOCK * u64::from(caps.sms)));
-        assert!((required..required + n / 8).contains(&active), "{sm:?} {active} vs {required}");
-        assert_eq!(grid(merge), n);
+        let flight = selected.lanes * 2 * selected.requests;
+        assert!(covers(active, flight));
+        assert!(required <= parallel.resident && !covers(required - BLOCK * u64::from(caps.sms), flight));
+        assert!(!covers(parallel.resident, flight / 2));
+        assert!((required..required + steps / selected.lanes).contains(&active), "{sm:?} {active} vs {required}");
+        assert_eq!(grid(merge), steps.next_multiple_of(BLOCK));
     }
 }
 
