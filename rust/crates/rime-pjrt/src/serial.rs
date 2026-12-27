@@ -90,8 +90,18 @@ pub(crate) fn read(bytes: &[u8], target: Option<&DeviceTarget>) -> Result<(Compi
     Ok((compiled, made))
 }
 
+/// A plan can be inspected from the PJRT serialization itself, or
+/// from the IFRT serialization returned by a JAX client. The plugin's
+/// own load entry point continues to take the PJRT format alone.
+pub(crate) fn for_plan(bytes: &[u8]) -> Result<Compiled, Error> {
+    let native = bytes.strip_prefix(&(DOMAIN.len() as u64).to_le_bytes())
+        .is_some_and(|rest| rest.starts_with(DOMAIN.as_bytes()));
+    let payload = if native { bytes } else { crate::options::ifrt_payload(bytes)? };
+    whole(payload).map(|(compiled, _, _)| compiled)
+}
+
 /// [`read`], for whichever device the executable was compiled for, which it says.
-pub(crate) fn whole(bytes: &[u8]) -> Result<(Compiled, Made, Option<DeviceTarget>), Error> {
+fn whole(bytes: &[u8]) -> Result<(Compiled, Made, Option<DeviceTarget>), Error> {
     let mut from = Reader { bytes, at: 0, kernels: Vec::new() };
     let domain: String = from.field("domain")?;
     if domain != DOMAIN {

@@ -7265,6 +7265,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
     let wgmma_p_base: (&str, u32) = if !kv_split { ("%r_smem32", p_off) } else { ("%r_p_addr", 0) };
     let wgmma_ds_base: (&str, u32) = if !kv_split { ("%r_smem32", ds_off) } else { ("%r_ds_addr", 0) };
     let emit_issue_s_dp = |body: &mut Vec<String>, tag: &str, with_dp: bool| {
+        body.push("wgmma.fence.sync.aligned;".into());
         emit_hopper_wgmma_ss_parts(
             body,
             wg_grid,
@@ -7277,7 +7278,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             (wgmma_q_base, wgmma_k_base),
             |len| list("%f_s", len),
             false,
-            true,
+            false,
         );
         if with_dp {
             let dp_halves: &[((&str, u32), bool)] =
@@ -7603,8 +7604,11 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             }
         }
         if makes_keys {
+            // One unconditional warpgroup fence outside partition branches so every WG (even one whose
+            // `v_parts` slice is empty on asymmetric `D > Dv`, e.g. `D=256, Dv=64`) fences any prior
+            // register update (such as F16 `dS` scale growth on `%f_dk`) before entering `dV`/`dK` WGMMA.
+            body.push("wgmma.fence.sync.aligned;".into());
             let halves: &[(&str, u32)] = if split { &[wgmma_dlo_base, wgmma_do_base] } else { &[wgmma_do_base] };
-            let mut dv_emitted = false;
             if !two_walk_wide {
                 for (hi, &half) in halves.iter().enumerate() {
                     emit_hopper_wgmma_ss_parts(
@@ -7619,10 +7623,9 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                         (wgmma_p_base, half),
                         |len| list("%f_dv", len),
                         true,
-                        hi == 0,
+                        false,
                     );
                 }
-                dv_emitted = true;
             }
             emit_hopper_wgmma_ss_parts(
                 body,
@@ -7636,7 +7639,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                 (wgmma_ds_base, wgmma_q_base),
                 |len| list("%f_dk", len),
                 true,
-                !dv_emitted,
+                false,
             );
         }
     };
@@ -7864,6 +7867,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
             emit_issue_s_dp(&mut body, "VAL", false);
             emit_softmax_and_sync(&mut body, "VAL", Pass::Values);
             let halves: &[(&str, u32)] = if split { &[wgmma_dlo_base, wgmma_do_base] } else { &[wgmma_do_base] };
+            body.push("wgmma.fence.sync.aligned;".into());
             for (hi, &half) in halves.iter().enumerate() {
                 emit_hopper_wgmma_ss_parts(
                     &mut body,
@@ -7877,7 +7881,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(spec: &AttentionCodegenSpec, th
                     (wgmma_p_base, half),
                     |len| list("%f_dk", len),
                     true,
-                    hi == 0,
+                    false,
                 );
             }
             body.extend([
@@ -9583,10 +9587,10 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
     let do_wide = grad == MmaDType::Tf32;
     let elem = spec.dtype.checked_tile_bytes(1).unwrap_or(2);
     let do_elem = if do_wide { 4 } else { elem };
-    let vec_w = if dv.is_multiple_of(8) && dv >= 256 {
-        8u32
-    } else if dv.is_multiple_of(4) && dv >= 128 {
-        4
+    // Cap at 4 elements (16-byte FP32 `v4.f32` vector) so all 32 warp lanes access contiguous
+    // 512-byte (16-sector) chunks with zero stride gaps on FP32 `O`, `dO`, and `dO_eff`.
+    let vec_w = if dv.is_multiple_of(4) && dv >= 128 {
+        4u32
     } else if dv.is_multiple_of(2) && dv >= 64 {
         2
     } else {
@@ -9626,20 +9630,12 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
     let emit_load_f32_vec = |body: &mut Vec<String>, pred: &str, ptr: &str, dst: &str, n: u32| {
         body.extend((0..n).map(|i| format!("mov.f32 {dst}{i}, 0f00000000;")));
         match n {
-            8 => body.extend([
-                format!("@{pred} ld.global.v4.f32 {{{dst}0, {dst}1, {dst}2, {dst}3}}, [{ptr} + 0];"),
-                format!("@{pred} ld.global.v4.f32 {{{dst}4, {dst}5, {dst}6, {dst}7}}, [{ptr} + 16];"),
-            ]),
             4 => body.push(format!("@{pred} ld.global.v4.f32 {{{dst}0, {dst}1, {dst}2, {dst}3}}, [{ptr} + 0];")),
             2 => body.push(format!("@{pred} ld.global.v2.f32 {{{dst}0, {dst}1}}, [{ptr} + 0];")),
             _ => body.push(format!("@{pred} ld.global.f32 {dst}0, [{ptr} + 0];")),
         }
     };
     let emit_load_16_vec = |body: &mut Vec<String>, pred: &str, ptr: &str, words_prefix: &str, n: u32| match n {
-        8 => {
-            body.extend((0..4).map(|i| format!("mov.b32 {words_prefix}{i}, 0;")));
-            body.push(format!("@{pred} ld.global.v4.b32 {{{words_prefix}0, {words_prefix}1, {words_prefix}2, {words_prefix}3}}, [{ptr} + 0];"));
-        }
         4 => {
             body.extend((0..2).map(|i| format!("mov.b32 {words_prefix}{i}, 0;")));
             body.push(format!("@{pred} ld.global.v2.b32 {{{words_prefix}0, {words_prefix}1}}, [{ptr} + 0];"));
@@ -9654,16 +9650,11 @@ fn build_attention_delta_vector_kernel(spec: &AttentionCodegenSpec, params: Vec<
         }
     };
     let emit_store_16_vec = |body: &mut Vec<String>, pred: &str, ptr: &str, words_prefix: &str, n: u32| match n {
-        8 => body.push(format!("@{pred} st.global.v4.b32 [{ptr} + 0], {{{words_prefix}0, {words_prefix}1, {words_prefix}2, {words_prefix}3}};")),
         4 => body.push(format!("@{pred} st.global.v2.b32 [{ptr} + 0], {{{words_prefix}0, {words_prefix}1}};")),
         2 => body.push(format!("@{pred} st.global.b32 [{ptr} + 0], {words_prefix}0;")),
         _ => body.push(format!("@{pred} st.global.b16 [{ptr} + 0], %h_lo;")),
     };
     let emit_store_f32_vec = |body: &mut Vec<String>, pred: &str, ptr: &str, src: &str, n: u32| match n {
-        8 => body.extend([
-            format!("@{pred} st.global.v4.f32 [{ptr} + 0], {{{src}0, {src}1, {src}2, {src}3}};"),
-            format!("@{pred} st.global.v4.f32 [{ptr} + 16], {{{src}4, {src}5, {src}6, {src}7}};"),
-        ]),
         4 => body.push(format!("@{pred} st.global.v4.f32 [{ptr} + 0], {{{src}0, {src}1, {src}2, {src}3}};")),
         2 => body.push(format!("@{pred} st.global.v2.f32 [{ptr} + 0], {{{src}0, {src}1}};")),
         _ => body.push(format!("@{pred} st.global.f32 [{ptr} + 0], {src}0;")),

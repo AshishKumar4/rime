@@ -265,6 +265,7 @@ fn a_recurrence_by_chunks_goes_back_to_its_gradients() {
         gated: false,
         readout: ChunkReadout::After,
         token_tape: false,
+        score_tape: false,
         wide: false,
         own: false,
         req: RecurrencePlanRequest {

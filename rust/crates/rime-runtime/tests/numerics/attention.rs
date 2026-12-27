@@ -506,6 +506,85 @@ fn a_delta_call_is_each_rows_output_against_its_gradient() {
             assert_near(&format!("{dtype:?} delta, products {products}, fp32 gradient {split_grads}"), &values(&mut stream, &terms), &along, 0.01);
         }
     }
+    // Coalesced `Dv = 256` gated output delta (`vec_w = 4`, two 16-byte rounds) across BF16 and FP32 `dO`.
+    {
+        let (h, sq, dv) = (2usize, 64usize, 256usize);
+        let gate_scale = 1.25f32;
+        let gate = Gate { act: GateAct::Sigmoid, per_head: false, scale: gate_scale.to_bits(), keeps_ungated: false };
+        let o_h = filled(h * sq * dv, 11);
+        let do_h = filled(h * sq * dv, 17);
+        let g_h = filled(h * sq * dv, 23);
+        let o_buf = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[h, sq, dv]), &o_h).unwrap();
+        let g_buf = upload_as(&gpu, &mut stream, &sizes(&[h, sq, dv]), &g_h, MmaDType::Bf16);
+        let dummy = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq])).unwrap();
+        for split_grads in [false, true] {
+            let do_dt = if split_grads { MmaDType::Tf32 } else { MmaDType::Bf16 };
+            let do_buf = upload_as(&gpu, &mut stream, &sizes(&[h, sq, dv]), &do_h, do_dt);
+            let mut want_d = vec![0.0f64; h * sq];
+            let mut want_dg = vec![0.0f64; h * sq * dv];
+            let mut want_de = vec![0.0f64; h * sq * dv];
+            for hi in 0..h {
+                for qi in 0..sq {
+                    let mut sum = 0.0f64;
+                    for ci in 0..dv {
+                        let idx = (hi * sq + qi) * dv + ci;
+                        let o = f64::from(o_h[idx]);
+                        let d_o = if split_grads { f64::from(do_h[idx]) } else { f64::from(f32::from_bits(do_h[idx].to_bits() & 0xFFFF_0000)) };
+                        let g = f64::from(f32::from_bits(g_h[idx].to_bits() & 0xFFFF_0000));
+                        let (sig, dsig) = act_of(GateAct::Sigmoid, g);
+                        let scaled = d_o * f64::from(gate_scale);
+                        let de = if split_grads { scaled * sig } else { bf16(scaled * sig) };
+                        want_de[idx] = de;
+                        want_dg[idx] = scaled * o * dsig;
+                        sum += de * o;
+                    }
+                    want_d[hi * sq + qi] = sum;
+                }
+            }
+            let block = if matches!(family(target, MmaDType::Bf16), NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma) {
+                32
+            } else {
+                64
+            };
+            let spec = AttentionCodegenSpec {
+                symbol: format!("delta_d256_sg{}", usize::from(split_grads)),
+                target_sm: target,
+                direction: AttentionDirection::BackwardDkvDq,
+                dtype: MmaDType::Bf16,
+                block_q: block,
+                block_kv: block,
+                head_dim: dv as u32,
+                value_dim: dv as u32,
+                stages: 1,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+                mask: AttentionMask::Full,
+                softcap: false,
+                gqa_ratio: 1,
+                swizzle: derive_gemm_swizzle(family(target, MmaDType::Bf16), MmaDType::Bf16, dv as u32),
+                surface: AttentionSurface {
+                    delta: true,
+                    delta_products: false,
+                    dq_only: true,
+                    split_grads,
+                    gate: Some(gate),
+                    ..AttentionSurface::default()
+                },
+                kv_splits: 1,
+                packed_heads: 1,
+            };
+            let kernel = load(&gpu, &emit_attention_ptx(&spec).unwrap());
+            let d_buf = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq])).unwrap();
+            let de_buf = gpu.zeros(&mut stream, if split_grads { BufferDType::F32 } else { BufferDType::Bf16 }, &sizes(&[h, sq, dv])).unwrap();
+            let dg_buf = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[h, sq, dv])).unwrap();
+            stream.run(kernel.launch(&[&g_buf, &g_buf, &g_buf, &g_buf, &do_buf, &dummy, &dummy, &o_buf, &d_buf], &[&d_buf, &de_buf, &dg_buf], &[scale_log2e()]).unwrap()).unwrap();
+            assert_near(&format!("Dv=256 gated delta D sg={split_grads}"), &values(&mut stream, &d_buf), &want_d, 1e-2);
+            assert_near(&format!("Dv=256 gated delta dO_eff sg={split_grads}"), &values(&mut stream, &de_buf), &want_de, 2e-2);
+            assert_near(&format!("Dv=256 gated delta dgate sg={split_grads}"), &values(&mut stream, &dg_buf), &want_dg, 2e-2);
+        }
+    }
 }
 
 /// fp32 values off TF32's grid over one key, whose weight is exactly 1: each output is its value rounded to the nearest
@@ -3444,6 +3523,82 @@ fn backward_handles_all_neg_inf_bias_and_fp16_ds_overflow() {
                 }
             }
         }
+    }
+
+    // 3c. Hopper asymmetric F16 deterministic `dKV` (`D=256, Dv=64`, `v_parts=[64,0]`, `d_parts=[128,128]`):
+    //     tile 0 keeps scale=1 while tile 1 warp 3 triggers `f16_ds_scale` growth (`dS = 65536 > 32768`),
+    //     rescaling `%f_dk` on both WG0 and WG1; WG1 skips `dV` yet still fences before `dK` WGMMA.
+    if target_sm == TargetSm::Sm90a {
+        let (h, sq, skv, hd, vd) = (1usize, 128usize, 64usize, 256usize, 64usize);
+        let sc = scale_of(hd);
+        let sc_s = Scalar::F32((sc * std::f64::consts::LOG2_E) as f32);
+        let mut q_h = vec![0.0f32; h * sq * hd];
+        for qi in 0..sq {
+            for c in 0..hd {
+                q_h[qi * hd + c] = if c < 128 { 1.0 } else { 0.5 };
+            }
+        }
+        let k_h = vec![0.0f32; h * skv * hd];
+        let v_h = vec![64.0f32; h * skv * vd];
+        let mut do_h = vec![1.0f32; h * sq * vd];
+        for qi in 112..128 {
+            for c in 0..vd {
+                do_h[qi * vd + c] = 16384.0;
+            }
+        }
+        let p = 1.0f64 / (skv as f64);
+        let sum_do = 112.0f64 * 1.0 + 16.0f64 * 16384.0;
+        let sum_ds = p * (vd as f64) * 64.0 * sc * sum_do;
+        let mut want_dk = vec![0.0f64; h * skv * hd];
+        for ki in 0..skv {
+            for c in 0..hd {
+                want_dk[ki * hd + c] = sum_ds * if c < 128 { 1.0 } else { 0.5 };
+            }
+        }
+        let want_dv = vec![p * sum_do; h * skv * vd];
+        let q = upload_as(&gpu, &mut stream, &sizes(&[h, sq, hd]), &q_h, MmaDType::F16);
+        let k = upload_as(&gpu, &mut stream, &sizes(&[h, skv, hd]), &k_h, MmaDType::F16);
+        let v = upload_as(&gpu, &mut stream, &sizes(&[h, skv, vd]), &v_h, MmaDType::F16);
+        let d_out = upload_as(&gpu, &mut stream, &sizes(&[h, sq, vd]), &do_h, MmaDType::F16);
+        let lse = gpu.from_host(&mut stream, BufferDType::F32, &sizes(&[h, sq]), &vec![6.0f32; sq]).unwrap();
+        let lse_tail = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq])).unwrap();
+        let d_row = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, sq])).unwrap();
+        let spec = AttentionCodegenSpec {
+            symbol: "rime_hopper_asym_f16_dkv_d256_dv64".into(),
+            target_sm,
+            direction: AttentionDirection::BackwardDkvDq,
+            dtype: MmaDType::F16,
+            block_q: 64,
+            block_kv: 64,
+            head_dim: hd as u32,
+            value_dim: vd as u32,
+            stages: 2,
+            cluster_ctas: 1,
+            allow_nonportable_cluster: false,
+            uses_cta_group_2: false,
+            uses_pdl: false,
+            mask: AttentionMask::Full,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B128,
+            surface: AttentionSurface { deterministic: true, ..AttentionSurface::default() },
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let kern = load(&gpu, &emit_attention_ptx(&spec).unwrap());
+        let dk = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, skv, hd])).unwrap();
+        let dv = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, skv, vd])).unwrap();
+        stream.run(kern.launch(&[&q, &k, &v, &d_out, &lse, &lse_tail, &d_row], &[&dk, &dv], &[sc_s]).unwrap()).unwrap();
+        let got_dk = values(&mut stream, &dk);
+        let got_dv = values(&mut stream, &dv);
+        assert!(got_dk.iter().all(|x| x.is_finite()) && got_dv.iter().all(|x| x.is_finite()), "Hopper asym F16 dKV overflowed");
+        let wg0_got: Vec<f32> = (0..skv).flat_map(|ki| got_dk[ki * hd..ki * hd + 128].iter().copied()).collect();
+        let wg0_want: Vec<f64> = (0..skv).flat_map(|ki| want_dk[ki * hd..ki * hd + 128].iter().copied()).collect();
+        let wg1_got: Vec<f32> = (0..skv).flat_map(|ki| got_dk[ki * hd + 128..(ki + 1) * hd].iter().copied()).collect();
+        let wg1_want: Vec<f64> = (0..skv).flat_map(|ki| want_dk[ki * hd + 128..(ki + 1) * hd].iter().copied()).collect();
+        assert_near("Hopper asym F16 D256/Dv64 dK WG0", &wg0_got, &wg0_want, 1e-2);
+        assert_near("Hopper asym F16 D256/Dv64 dK WG1", &wg1_got, &wg1_want, 1e-2);
+        assert_near("Hopper asym F16 D256/Dv64 dV", &got_dv, &want_dv, 1e-2);
     }
 
     // 4. P1-4: Forward `spans.bits` active-tile compaction (only KV tile 1 = keys 64..128 active, tile 0 skipped).

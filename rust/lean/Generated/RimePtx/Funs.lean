@@ -6384,7 +6384,7 @@ def codegen.attention.plan.plan_attention_decode
       codegen.attention.plan.AttentionPlanError) residual
 
 /-- [rime_ptx::codegen::attention::plan::checked_tile_cols]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 2636:0-2638:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 2637:0-2639:1
     Visibility: public -/
 def codegen.attention.plan.checked_tile_cols
   (dtype : codegen.ir.MmaDType) (width : Std.U32) :
@@ -6397,7 +6397,7 @@ def codegen.attention.plan.checked_tile_cols
   codegen.ir.checked_align_up width i1
 
 /-- [rime_ptx::codegen::attention::plan::tiled_request]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 2643:0-2652:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 2644:0-2653:1 -/
 def codegen.attention.plan.tiled_request
   (req : codegen.attention.plan.AttentionPlanRequest) :
   Result (core.result.Result codegen.attention.plan.AttentionPlanRequest
@@ -10622,7 +10622,7 @@ def codegen.attention.plan.check_prefill_caps
           codegen.attention.plan.AttentionPlanError.UnsupportedDTypeOnTarget)
 
 /-- [rime_ptx::codegen::attention::plan::plan_attention_prefill]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 2553:0-2582:1 -/
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 2553:0-2583:1 -/
 def codegen.attention.plan.plan_attention_prefill
   (req : codegen.attention.plan.AttentionPlanRequest)
   (facts : codegen.legalize.NvidiaTargetFacts) (gqa_ratio : Std.U32) :
@@ -10655,27 +10655,52 @@ def codegen.attention.plan.plan_attention_prefill
       let swizzle ←
         codegen.gemm.plan.derive_gemm_swizzle facts.family req.dtype
           req.head_dim
-      ok (core.result.Result.Ok
-        {
-          family := facts.family,
-          block_q,
-          block_kv,
-          head_dim := req.head_dim,
-          value_dim := req.value_dim,
-          gqa_ratio,
-          gqa_packed_q := false,
-          gqa_group_tile := 1#u32,
-          uses_tensor_core := true,
-          stages,
-          cluster_ctas := 1#u32,
-          uses_cta_group_2 := false,
-          threads_per_block := res.threads_per_block,
-          smem_bytes := res.smem_bytes,
-          tmem_columns := res.tmem_columns,
-          kv_splits := 1#u32,
-          page_size := 0#u32,
-          swizzle
-        })
+      let b ← codegen.attention.plan.delta_of_output is_bwd req.makes
+      if b
+      then
+        ok (core.result.Result.Ok
+          {
+            family := facts.family,
+            block_q,
+            block_kv,
+            head_dim := req.head_dim,
+            value_dim := req.value_dim,
+            gqa_ratio,
+            gqa_packed_q := false,
+            gqa_group_tile := 1#u32,
+            uses_tensor_core := req.accurate,
+            stages,
+            cluster_ctas := 1#u32,
+            uses_cta_group_2 := false,
+            threads_per_block := res.threads_per_block,
+            smem_bytes := res.smem_bytes,
+            tmem_columns := res.tmem_columns,
+            kv_splits := 1#u32,
+            page_size := 0#u32,
+            swizzle
+          })
+      else
+        ok (core.result.Result.Ok
+          {
+            family := facts.family,
+            block_q,
+            block_kv,
+            head_dim := req.head_dim,
+            value_dim := req.value_dim,
+            gqa_ratio,
+            gqa_packed_q := false,
+            gqa_group_tile := 1#u32,
+            uses_tensor_core := true,
+            stages,
+            cluster_ctas := 1#u32,
+            uses_cta_group_2 := false,
+            threads_per_block := res.threads_per_block,
+            smem_bytes := res.smem_bytes,
+            tmem_columns := res.tmem_columns,
+            kv_splits := 1#u32,
+            page_size := 0#u32,
+            swizzle
+          })
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
         codegen.attention.plan.AttentionLaunchPlan (core.convert.FromSame
@@ -10686,7 +10711,7 @@ def codegen.attention.plan.plan_attention_prefill
       codegen.attention.plan.AttentionPlanError) residual
 
 /-- [rime_ptx::codegen::attention::plan::derive_vector_decode_plan]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 2586:0-2597:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 2587:0-2598:1
     Visibility: public -/
 def codegen.attention.plan.derive_vector_decode_plan
   (req : codegen.attention.plan.AttentionPlanRequest)
@@ -10717,7 +10742,7 @@ def codegen.attention.plan.derive_vector_decode_plan
       codegen.attention.plan.AttentionPlanError) residual
 
 /-- [rime_ptx::codegen::attention::plan::derive_attention_plan]:
-    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 2601:0-2631:1
+    Source: 'crates/rime-ptx/src/codegen/attention/plan.rs', lines 2602:0-2632:1
     Visibility: public -/
 def codegen.attention.plan.derive_attention_plan
   (req : codegen.attention.plan.AttentionPlanRequest)
