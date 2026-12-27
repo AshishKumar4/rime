@@ -3425,12 +3425,19 @@ fn backward_handles_all_neg_inf_bias_and_fp16_ds_overflow() {
                 stream.run(kern.launch(&[&q, &k, &v, &d_out, &lse, &lse_tail, &d_row], &[&dq], &[sc_s]).unwrap()).unwrap();
                 let got = values(&mut stream, &dq);
                 assert!(got.iter().all(|x| x.is_finite()), "Layout D D256 dq_asym F16 dQ overflowed");
-                assert_near("Layout D D256 dq_asym F16 dQ", &got, &want_dq, 1e-2);
+                // Check warps 0..2 (`rows 0..96`, small `dO=1`) and warp 3 (`rows 96..128`, large `dO=16384`)
+                // independently so warp 3's magnitude cannot hide rescaling errors in warps 0..2.
+                assert_near("Layout D D256 dq_asym F16 dQ warps 0..2", &got[..96 * hd], &want_dq[..96 * hd], 1e-2);
+                assert_near("Layout D D256 dq_asym F16 dQ warp 3", &got[96 * hd..], &want_dq[96 * hd..], 1e-2);
             } else {
                 let dk = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, skv, hd])).unwrap();
                 let dv = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[h, skv, hd])).unwrap();
                 stream.run(kern.launch(&[&q, &k, &v, &d_out, &lse, &lse_tail, &d_row, &dq], &[&dq, &dk, &dv], &[sc_s]).unwrap()).unwrap();
-                for (name, buf, want) in [("dq", &dq, &want_dq), ("dk", &dk, &want_dk), ("dv", &dv, &want_dv)] {
+                let got_dq = values(&mut stream, &dq);
+                assert!(got_dq.iter().all(|x| x.is_finite()), "Layout D 128x128 F16 dq overflowed");
+                assert_near("Layout D 128x128 F16 dq warps 0..2", &got_dq[..96 * hd], &want_dq[..96 * hd], 1e-2);
+                assert_near("Layout D 128x128 F16 dq warp 3", &got_dq[96 * hd..], &want_dq[96 * hd..], 1e-2);
+                for (name, buf, want) in [("dk", &dk, &want_dk), ("dv", &dv, &want_dv)] {
                     let got = values(&mut stream, buf);
                     assert!(got.iter().all(|x| x.is_finite()), "Layout D 128x128 F16 {name} overflowed");
                     assert_near(&format!("Layout D 128x128 F16 {name}"), &got, want, 1e-2);

@@ -948,9 +948,9 @@ fn plan_decode_merge(
 }
 
 /// The resources of a delta call from the output (`BackwardMakes::delta_of_output`): a CTA of 128 threads a tile of
-/// `block_q` queries, `D` from the backward's own `dP` product over the tile's `dO` and the rows of `O` in `V`'s place
-/// (`bwd::build_attention_delta_kernel`), `min(block_kv, block_q)` of them: the header and the two tiles, each aligned
-/// to 1024 bytes; on Blackwell, `dP`'s columns of tensor memory.
+/// `block_q` queries (`bwd::build_attention_delta_kernel`). In default mode (`!accurate`), a zero-SMEM, zero-TMEM
+/// coalesced warp-per-row FP32 vector dot product; in `accurate` mode, the backward's own `dP` product over the tile's
+/// `dO` and `min(block_kv, block_q)` rows of `O` with header + aligned tiles (and Blackwell TMEM columns).
 pub fn output_delta_resources(
     family: NvidiaIsaFamily,
     dtype: MmaDType,
@@ -958,8 +958,12 @@ pub fn output_delta_resources(
     block_kv: u32,
     value_dim: u32,
     split_grads: bool,
+    accurate: bool,
 ) -> Result<PrefillResources, AttentionPlanError> {
     let rows = if block_kv < block_q { block_kv } else { block_q };
+    if !accurate {
+        return Ok(PrefillResources { smem_bytes: 0, tmem_columns: 0, threads_per_block: 128, pv_k: rows });
+    }
     let do_elems = match block_q.checked_mul(value_dim) {
         Some(v) => v,
         None => return Err(AttentionPlanError::SmemBudgetExceeded),
@@ -2083,12 +2087,13 @@ pub fn derive_prefill_resources(
     values_in_key: bool,
     makes: BackwardMakes,
     split_grads: bool,
+    accurate: bool,
 ) -> Result<PrefillResources, AttentionPlanError> {
     validate_prefill_tiles(facts.family, is_bwd, dtype, block_q, block_kv, head_dim, value_dim, false)?;
     // A backward makes what the request says (`AttentionPlanRequest::makes`); a delta of the output runs a kernel of its
     // own.
     let res = if delta_of_output(is_bwd, makes) {
-        output_delta_resources(facts.family, dtype, block_q, block_kv, value_dim, split_grads)?
+        output_delta_resources(facts.family, dtype, block_q, block_kv, value_dim, split_grads, accurate)?
     } else {
         derive_prefill_resources(PrefillTileConfig {
             family: facts.family,
@@ -2141,7 +2146,7 @@ fn pick_prefill_kv(
             req.requested_block_kv,
             req.head_dim, req.value_dim,
             stages,
-            req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes, req.split_grads,
+            req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes, req.split_grads, req.accurate,
         )?;
         return Ok((req.requested_block_kv, res));
     }
@@ -2169,6 +2174,7 @@ fn pick_prefill_kv(
             req.values_in_key,
             req.makes,
             req.split_grads,
+            req.accurate,
         ) {
             Ok(res) => Ok((first_kv, res)),
             Err(why) => {
@@ -2190,6 +2196,7 @@ fn pick_prefill_kv(
                     req.values_in_key,
                     req.makes,
                     req.split_grads,
+                    req.accurate,
                 ) {
                     Ok(res) => Ok((64, res)),
                     Err(_) => Err(why),
@@ -2197,10 +2204,10 @@ fn pick_prefill_kv(
             }
         };
     }
-    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes, req.split_grads) {
+    match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 64, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes, req.split_grads, req.accurate) {
         Ok(res) => Ok((64, res)),
         Err(first_err) => {
-            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes, req.split_grads)
+            match try_prefill_candidate(facts, false, req.dtype, req.mask, block_q, 32, req.head_dim, req.value_dim, stages, req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes, req.split_grads, req.accurate)
             {
                 Ok(res) => Ok((32, res)),
                 Err(_) => match try_prefill_candidate(
@@ -2212,7 +2219,7 @@ fn pick_prefill_kv(
                     16,
                     req.head_dim, req.value_dim,
                     stages,
-                    req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes, req.split_grads,
+                    req.keeps_probabilities, req.staged_key_bytes, req.values_in_key, req.makes, req.split_grads, req.accurate,
                 ) {
                     Ok(res) => Ok((16, res)),
                     Err(_) => Err(first_err),
@@ -2495,6 +2502,7 @@ fn deepen_prefill(
                 req.values_in_key,
                 req.makes,
                 req.split_grads,
+                req.accurate,
             ) {
                 Ok(deeper) => {
                     stages = next;
@@ -2707,7 +2715,7 @@ mod tests {
                 if u64::from(plan.stages) < want {
                     let deeper = try_prefill_candidate(
                         facts, is_bwd, dtype, req.mask, plan.block_q, plan.block_kv, head, head, plan.stages + 1,
-                        false, 0, false, GRADIENTS_MADE, false,
+                        false, 0, false, GRADIENTS_MADE, false, false,
                     );
                     assert!(deeper.is_err(), "{at}: short of the {want} its latencies take, though one more fits");
                 }
