@@ -2967,9 +2967,11 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     // tile before writing any part of dK there.
     let single = vq == dv;
     let adjoint_bytes = dk * vq * 2;
-    let adjoint_tile = if adjoint_bytes <= ds_off - g_off {
+    let in_exponents = adjoint_bytes <= ds_off - g_off;
+    let in_output = !in_exponents && single && product_columns(family, dk) == dk && adjoint_bytes <= dw_off - dk_off;
+    let adjoint_tile = if in_exponents {
         Some("%r_g_addr")
-    } else if single && product_columns(family, dk) == dk && adjoint_bytes <= dw_off - dk_off {
+    } else if in_output {
         Some("%r_dk_addr")
     } else {
         None
@@ -3063,7 +3065,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             };
             emit_rec_bwd_tc_mma_ss(body, family, SLICE, req.dtype, n, vq, a, 0, vq * 2, false,
                                    b, start, vq * 2, false, false, false, &tag);
-            if b == dst && !is_bw {
+            if adjoint && in_output && !is_bw {
                 body.push("bar.sync 0;".into());
             }
             if single && matches!(sign, SmemAccumMode::Sub) {
