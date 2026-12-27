@@ -2574,24 +2574,24 @@ pub fn plan_recurrence_chunk_bwd_wy_key_with_facts(
 /// The entering state and leaving adjoint are read together, in coalesced
 /// quads. The product for the decay gradient sees both in fp32. Only the
 /// two operands for tensor cores are rounded. H goes to shared memory and
-/// dH uses the future exponent tile when it fits, otherwise its issuing
-/// lanes hold the packed values until they can replace dO.
+/// dH borrows an idle shared tile, or remains packed in its issuing
+/// lanes until it can replace dO.
 struct StatePairs {
     keys: u32,
     values: u32,
     lanes: u32,
     rows: u32,
     core: bool,
-    uses_gate_tile: bool,
+    adjoint: Option<&'static str>,
 }
 
 impl StatePairs {
-    fn new(keys: u32, values: u32, threads: u32, core: bool, gate_bytes: u32) -> Self {
+    fn new(keys: u32, values: u32, threads: u32, core: bool, adjoint: Option<&'static str>) -> Self {
         // A group fills one 128-byte line or the largest power-of-two
         // part of one that divides every row. Each lane issues both
         // halves of its 32 bytes together, then stores one packed vector.
         let lanes = (1 << (values / 8).trailing_zeros()).min(128 / 32);
-        Self { keys, values, lanes, rows: threads / lanes, core, uses_gate_tile: keys * values * 2 <= gate_bytes }
+        Self { keys, values, lanes, rows: threads / lanes, core, adjoint }
     }
 
     fn groups(&self) -> u32 {
@@ -2599,7 +2599,7 @@ impl StatePairs {
     }
 
     fn words(&self) -> u32 {
-        if self.uses_gate_tile { 4 } else { self.groups() * self.values / (2 * self.lanes) }
+        if self.adjoint.is_some() { 4 } else { self.groups() * self.values / (2 * self.lanes) }
     }
 
     fn start(&self, body: &mut Vec<String>) {
@@ -2649,15 +2649,15 @@ impl StatePairs {
                     body.push(format!("{pred}fma.rn.f32 %f_state{group}, %f_sg{i}, %f_sg{}, %f_state{group};", i + 8));
                 }
             }
-            let word = if self.uses_gate_tile { 0 } else { word };
+            let word = if self.adjoint.is_some() { 0 } else { word };
             for pair in 0..4 {
                 let lo = 8 + pair * 2;
                 body.push(format!("{pred}{pack} %b_adj{}, %f_sg{}, %f_sg{lo};", word + pair, lo + 1));
                 body.push(format!("{pred}{pack} %r_pk{pair}, %f_sg{}, %f_sg{};", lo - 7, lo - 8));
             }
             body.push(format!("{pred}st.shared.v4.b32 [%r_saddr], {{%r_pk0, %r_pk1, %r_pk2, %r_pk3}};"));
-            if self.uses_gate_tile {
-                self.store(body, "%r_g_addr", word, pred);
+            if let Some(tile) = self.adjoint {
+                self.store(body, tile, word, pred);
             }
         });
     }
@@ -2962,7 +2962,19 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         body.push("setp.eq.u32 %p_first_stripe, %r_stripe, 0;".into());
     }
     let threads = plan.threads_per_block;
-    let pairs = StatePairs::new(dk, vq, threads, core_matrix, ds_off - g_off);
+    // With a single value block there is no running dK sum. A product
+    // retiring all keys together can consume dH out of dK's shared
+    // tile before writing any part of dK there.
+    let single = vq == dv;
+    let adjoint_bytes = dk * vq * 2;
+    let adjoint_tile = if adjoint_bytes <= ds_off - g_off {
+        Some("%r_g_addr")
+    } else if single && product_columns(family, dk) == dk && adjoint_bytes <= dw_off - dk_off {
+        Some("%r_dk_addr")
+    } else {
+        None
+    };
+    let pairs = StatePairs::new(dk, vq, threads, core_matrix, adjoint_tile);
     // The source pair belongs to the key head, the gradients to the value head.
     let head = |body: &mut Vec<String>, heads, index, names: &[&str]| {
         body.push(format!("mul.lo.u64 %rd_qk_off, %rd_bht, {};", token_stride(heads, width) * 2));
@@ -2978,7 +2990,6 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
             body.push(format!("add.u64 {ptr}, {ptr}, %rd_qk_off;"));
         }
     };
-    let single = vq == dv;
     let held_dw = req.delta_rule && !single;
     if !single {
         let zero_quads = (sa_off - ds_off) / 16;
@@ -3032,26 +3043,29 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         publish(body);
     };
     let product = |body: &mut Vec<String>, op, dst, sign, adjoint, columns: u32| {
-        // An adjoint replacing dO has only the chunk's rows available.
-        let resident = if adjoint && !pairs.uses_gate_tile { c.min(columns) } else { columns };
+        // While packed dH occupies registers, retire one dO tile at a time.
+        let resident = if pairs.adjoint.is_some() { columns } else { c.min(columns) };
         let span = product_columns(family, resident);
         for offset in (0..columns).step_by(span as usize) {
             let n = (columns - offset).min(span);
             let tag = format!("{op}_{offset}");
             let slice = slice_byte_offset(offset, vq * 2, false, core_matrix);
-            let (a, b, start) = if adjoint && pairs.uses_gate_tile {
-                ("%r_sb_addr", "%r_g_addr", slice)
-            } else if adjoint {
+            let (a, b, start) = if !adjoint {
+                ("%r_sa_addr", "%r_sb_addr", slice)
+            } else if let Some(tile) = pairs.adjoint {
+                ("%r_sb_addr", tile, slice)
+            } else {
                 // Stage A has at least one chunk's worth of rows. Reuse it
                 // for successive 64-key tiles of dH, irrespective of Dk.
                 pairs.packets(body, offset, n, |body, _, word, pred| pairs.store(body, "%r_sa_addr", word, pred));
                 publish(body);
                 ("%r_sb_addr", "%r_sa_addr", 0)
-            } else {
-                ("%r_sa_addr", "%r_sb_addr", slice)
             };
             emit_rec_bwd_tc_mma_ss(body, family, SLICE, req.dtype, n, vq, a, 0, vq * 2, false,
                                    b, start, vq * 2, false, false, false, &tag);
+            if b == dst && !is_bw {
+                body.push("bar.sync 0;".into());
+            }
             if single && matches!(sign, SmemAccumMode::Sub) {
                 use super::chunk_fwd::{ProductOutput, emit_store_product};
                 emit_store_product(body, family, req.dtype, n, offset, dk, token_stride(hv, width), &tag,
