@@ -61,128 +61,127 @@ pub struct FlatLayout {
 }
 
 impl FlatLayout {
-    /// Constructs a validated flat layout; empty mode list represents the unit scalar layout `(1:0)`.
-    pub fn new(modes: Vec<Mode>) -> Result<Self, LayoutError> {
+    /// A layout with no active modes denotes the scalar domain.
+    pub fn new(mut modes: Vec<Mode>) -> Result<Self, LayoutError> {
         let mut i = 0;
-        while i < modes.len() {
-            if modes[i].shape == 0 {
-                return Err(LayoutError::ZeroExtent);
-            }
-            i += 1;
-        }
-        if modes.is_empty() {
-            Ok(Self {
-                modes: vec![Mode { shape: 1, stride: 0 }],
-            })
-        } else {
-            Ok(Self { modes })
-        }
+        while i < modes.len() && modes[i].shape != 0 { i += 1; }
+        if i != modes.len() { return Err(LayoutError::ZeroExtent); }
+        if modes.is_empty() { modes.push(Mode { shape: 1, stride: 0 }); }
+        Ok(Self { modes })
     }
 
-    /// Constructs a compact column-major (mode-0 contiguous) layout from `shapes`.
+    /// Mode zero varies fastest.
     pub fn compact_col_major(shapes: &[u64]) -> Result<Self, LayoutError> {
-        if shapes.is_empty() {
-            return Self::new(Vec::new());
-        }
-        let mut modes = Vec::with_capacity(shapes.len());
-        let mut stride: u64 = 1;
-        let mut i = 0;
-        while i < shapes.len() {
-            let s = shapes[i];
-            if s == 0 {
-                return Err(LayoutError::ZeroExtent);
-            }
-            modes.push(Mode { shape: s, stride });
-            stride = stride.checked_mul(s).ok_or(LayoutError::Overflow)?;
-            i += 1;
-        }
-        Ok(Self { modes })
+        Self::compact(shapes, false)
     }
 
-    /// Constructs a compact row-major (last-mode contiguous) layout from `shapes`.
+    /// The last mode varies fastest.
     pub fn compact_row_major(shapes: &[u64]) -> Result<Self, LayoutError> {
-        if shapes.is_empty() {
-            return Self::new(Vec::new());
-        }
+        Self::compact(shapes, true)
+    }
+
+    fn compact(shapes: &[u64], row_major: bool) -> Result<Self, LayoutError> {
+        if shapes.is_empty() { return Self::new(Vec::new()); }
         let mut modes = vec![Mode { shape: 1, stride: 0 }; shapes.len()];
-        let mut stride: u64 = 1;
-        let mut i = shapes.len();
-        while i > 0 {
-            i -= 1;
-            let s = shapes[i];
-            if s == 0 {
-                return Err(LayoutError::ZeroExtent);
+        let mut i = 0;
+        let mut stride = 1u64;
+        let mut error = None;
+        while i < shapes.len() && error.is_none() {
+            let at = if row_major { shapes.len() - 1 - i } else { i };
+            let shape = shapes[at];
+            modes[at] = Mode { shape, stride };
+            match stride.checked_mul(shape) {
+                Some(0) => error = Some(LayoutError::ZeroExtent),
+                Some(next) => stride = next,
+                None => error = Some(LayoutError::Overflow),
             }
-            modes[i] = Mode { shape: s, stride };
-            stride = stride.checked_mul(s).ok_or(LayoutError::Overflow)?;
+            i += 1;
         }
-        Ok(Self { modes })
+        match error { Some(why) => Err(why), None => Ok(Self { modes }) }
     }
 
-    /// Total number of domain elements (`prod_k shape_k`).
+    /// Number of points in the coordinate domain.
     pub fn size(&self) -> Result<u64, LayoutError> {
-        let mut acc: u64 = 1;
         let mut i = 0;
-        while i < self.modes.len() {
-            acc = acc
-                .checked_mul(self.modes[i].shape)
-                .ok_or(LayoutError::Overflow)?;
+        let mut size = 1u64;
+        let mut valid = true;
+        while i < self.modes.len() && valid {
+            match size.checked_mul(self.modes[i].shape) {
+                Some(product) => size = product,
+                None => valid = false,
+            }
             i += 1;
         }
-        Ok(acc)
+        if valid { Ok(size) } else { Err(LayoutError::Overflow) }
     }
 
-    /// Smallest codomain extent covering all offsets (`1 + max_{c} L(c)`).
+    fn add_offset(at: u64, coordinate: u64, stride: u64) -> Option<u64> {
+        match coordinate.checked_mul(stride) {
+            Some(delta) => at.checked_add(delta),
+            None => None,
+        }
+    }
+
+    /// One beyond the largest offset.
     pub fn cosize(&self) -> Result<u64, LayoutError> {
-        let mut max_off: u64 = 0;
         let mut i = 0;
-        while i < self.modes.len() {
-            let span = self.modes[i].span().ok_or(LayoutError::Overflow)?;
-            max_off = max_off.checked_add(span).ok_or(LayoutError::Overflow)?;
-            i += 1;
-        }
-        max_off.checked_add(1).ok_or(LayoutError::Overflow)
-    }
-
-    /// Evaluates the layout at a 1D flat domain index `idx` (colexicographical order).
-    pub fn crd2idx(&self, mut idx: u64) -> Result<u64, LayoutError> {
-        let mut off: u64 = 0;
-        let mut i = 0;
-        while i < self.modes.len() {
-            let m = self.modes[i];
-            if m.shape == 0 {
-                return Err(LayoutError::ZeroExtent);
+        let mut size = 1u64;
+        let mut valid = true;
+        while i < self.modes.len() && valid {
+            let mode = self.modes[i];
+            let sum = match mode.span() {
+                Some(bytes) => size.checked_add(bytes),
+                None => None,
+            };
+            match sum {
+                Some(next) => size = next,
+                None => valid = false,
             }
-            let coord = idx % m.shape;
-            idx /= m.shape;
-            let term = coord
-                .checked_mul(m.stride)
-                .ok_or(LayoutError::Overflow)?;
-            off = off.checked_add(term).ok_or(LayoutError::Overflow)?;
             i += 1;
         }
-        Ok(off)
+        if valid { Ok(size) } else { Err(LayoutError::Overflow) }
     }
 
-    /// Evaluates the layout at an explicit multi-mode coordinate vector (mode 0 first).
+    /// Evaluate a colexicographic flat index.
+    pub fn crd2idx(&self, idx: u64) -> Result<u64, LayoutError> {
+        self.offset(idx, None)
+    }
+
+    /// Evaluate one coordinate per mode.
     pub fn eval_coords(&self, coords: &[u64]) -> Result<u64, LayoutError> {
-        if coords.len() != self.modes.len() {
-            return Err(LayoutError::CongruenceMismatch);
-        }
-        let mut off: u64 = 0;
+        if coords.len() != self.modes.len() { return Err(LayoutError::CongruenceMismatch); }
+        self.offset(0, Some(coords))
+    }
+
+    fn offset(&self, mut idx: u64, coords: Option<&[u64]>) -> Result<u64, LayoutError> {
+        let mut at = 0u64;
         let mut i = 0;
-        while i < self.modes.len() {
-            let m = self.modes[i];
-            if coords[i] >= m.shape {
-                return Err(LayoutError::OutOfBounds);
+        let mut error = None;
+        while i < self.modes.len() && error.is_none() {
+            let mode = self.modes[i];
+            if mode.shape == 0 {
+                error = Some(LayoutError::ZeroExtent);
+            } else {
+                let coordinate = match coords {
+                    Some(values) => values[i],
+                    None => {
+                        let digit = idx % mode.shape;
+                        idx /= mode.shape;
+                        digit
+                    }
+                };
+                if coordinate >= mode.shape {
+                    error = Some(LayoutError::OutOfBounds);
+                } else {
+                    match Self::add_offset(at, coordinate, mode.stride) {
+                        Some(next) => at = next,
+                        None => error = Some(LayoutError::Overflow),
+                    }
+                }
             }
-            let term = coords[i]
-                .checked_mul(m.stride)
-                .ok_or(LayoutError::Overflow)?;
-            off = off.checked_add(term).ok_or(LayoutError::Overflow)?;
             i += 1;
         }
-        Ok(off)
+        match error { Some(why) => Err(why), None => Ok(at) }
     }
 
     /// Decomposes flat index `idx` into its colexicographical natural coordinates (mode 0 fastest).
@@ -289,13 +288,12 @@ impl FlatLayout {
     fn ordered_modes(&self) -> Result<Vec<Mode>, LayoutError> {
         let mut active = Vec::with_capacity(self.modes.len());
         let mut i = 0;
-        while i < self.modes.len() {
+        while i < self.modes.len() && self.modes[i].shape > 0 {
             let mode = self.modes[i];
-            if mode.shape == 0 { return Err(LayoutError::ZeroExtent); }
             if mode.shape > 1 { Self::insert_mode(&mut active, mode); }
             i += 1;
         }
-        Ok(active)
+        if i == self.modes.len() { Ok(active) } else { Err(LayoutError::ZeroExtent) }
     }
 
     fn insert_mode(active: &mut Vec<Mode>, mode: Mode) {
@@ -318,15 +316,16 @@ impl FlatLayout {
         if base == 0 { return Ok(None); }
         let mut expected = base;
         let mut k = 0;
-        while k < active.len() {
-            let m = active[k];
-            if m.stride != expected {
-                return Ok(None);
+        let mut overflow = false;
+        while k < active.len() && !overflow && active[k].stride == expected {
+            match expected.checked_mul(active[k].shape) {
+                Some(next) => expected = next,
+                None => overflow = true,
             }
-            expected = expected.checked_mul(m.shape).ok_or(LayoutError::Overflow)?;
             k += 1;
         }
-        Ok(Some(base))
+        if overflow { return Err(LayoutError::Overflow); }
+        if k == active.len() { Ok(Some(base)) } else { Ok(None) }
     }
 
     /// Whether the layout covers a single unit-stride contiguous slice `0..size()`.
@@ -339,22 +338,25 @@ impl FlatLayout {
     pub fn coalesce(&self) -> Result<Self, LayoutError> {
         let mut out: Vec<Mode> = Vec::with_capacity(self.modes.len());
         let mut i = 0;
-        while i < self.modes.len() {
+        let mut error = None;
+        while i < self.modes.len() && error.is_none() {
             let m = self.modes[i];
             if m.shape == 0 {
-                return Err(LayoutError::ZeroExtent);
-            }
-            if m.shape > 1 {
+                error = Some(LayoutError::ZeroExtent);
+            } else if m.shape > 1 {
                 let end = out.len();
                 if end > 0 && out[end - 1].shape.checked_mul(out[end - 1].stride) == Some(m.stride) {
-                    let size = out[end - 1].shape.checked_mul(m.shape).ok_or(LayoutError::Overflow)?;
-                    out[end - 1].shape = size;
+                    match out[end - 1].shape.checked_mul(m.shape) {
+                        Some(size) => out[end - 1].shape = size,
+                        None => error = Some(LayoutError::Overflow),
+                    }
                 } else {
                     out.push(m);
                 }
             }
             i += 1;
         }
+        if let Some(why) = error { return Err(why); }
         if out.is_empty() {
             out.push(Mode { shape: 1, stride: 0 });
         }
@@ -372,25 +374,24 @@ impl FlatLayout {
         let mut comp: Vec<Mode> = Vec::with_capacity(active.len() + 1);
         let mut current_stride: u64 = 1;
         let mut k = 0;
-        while k < active.len() && active[k].stride == 0 { k += 1; }
-        while k < active.len() {
+        let mut error = None;
+        while k < active.len() && error.is_none() {
             let m = active[k];
-            if m.stride < current_stride || !m.stride.is_multiple_of(current_stride) {
-                return Err(LayoutError::InvalidComplement);
+            if m.stride > 0 {
+                if !m.stride.is_multiple_of(current_stride) {
+                    error = Some(LayoutError::InvalidComplement);
+                } else {
+                    let gap = m.stride / current_stride;
+                    if gap > 1 { comp.push(Mode { shape: gap, stride: current_stride }); }
+                    match m.stride.checked_mul(m.shape) {
+                        Some(next) => current_stride = next,
+                        None => error = Some(LayoutError::Overflow),
+                    }
+                }
             }
-            let gap = m.stride / current_stride;
-            if gap > 1 {
-                comp.push(Mode {
-                    shape: gap,
-                    stride: current_stride,
-                });
-            }
-            current_stride = m
-                .stride
-                .checked_mul(m.shape)
-                .ok_or(LayoutError::Overflow)?;
             k += 1;
         }
+        if let Some(why) = error { return Err(why); }
         if cotarget > current_stride {
             let tail = cotarget.div_ceil(current_stride);
             if tail > 1 {
@@ -421,43 +422,36 @@ impl FlatLayout {
         let mut rem_shape = b_shape;
         let mut rem_stride = b_stride;
         let mut i = 0;
-        while i < self.modes.len() && rem_shape > 1 {
+        let mut error = None;
+        while i < self.modes.len() && rem_shape > 1 && error.is_none() {
             let a = self.modes[i];
             if rem_stride >= a.shape {
-                if !rem_stride.is_multiple_of(a.shape) {
-                    return Err(LayoutError::IndivisibleCompose);
+                if rem_stride.is_multiple_of(a.shape) {
+                    rem_stride /= a.shape;
+                } else {
+                    error = Some(LayoutError::IndivisibleCompose);
                 }
-                rem_stride /= a.shape;
-                i += 1;
-                continue;
-            }
-            if !a.shape.is_multiple_of(rem_stride) {
-                return Err(LayoutError::IndivisibleCompose);
-            }
-            let avail = a.shape / rem_stride;
-            let eff_stride = a
-                .stride
-                .checked_mul(rem_stride)
-                .ok_or(LayoutError::Overflow)?;
-            if rem_shape <= avail {
-                out.push(Mode {
-                    shape: rem_shape,
-                    stride: eff_stride,
-                });
-                rem_shape = 1;
+            } else if !a.shape.is_multiple_of(rem_stride) {
+                error = Some(LayoutError::IndivisibleCompose);
             } else {
-                if !rem_shape.is_multiple_of(avail) {
-                    return Err(LayoutError::IndivisibleCompose);
+                let available = a.shape / rem_stride;
+                let shape = if rem_shape < available { rem_shape } else { available };
+                if !rem_shape.is_multiple_of(shape) {
+                    error = Some(LayoutError::IndivisibleCompose);
+                } else {
+                    match a.stride.checked_mul(rem_stride) {
+                        None => error = Some(LayoutError::Overflow),
+                        Some(stride) => {
+                            out.push(Mode { shape, stride });
+                            rem_shape /= shape;
+                            rem_stride = 1;
+                        }
+                    }
                 }
-                out.push(Mode {
-                    shape: avail,
-                    stride: eff_stride,
-                });
-                rem_shape /= avail;
-                rem_stride = 1;
             }
             i += 1;
         }
+        if let Some(why) = error { return Err(why); }
         // Any remaining factor extends the outermost mode of `self` (CuTe open last-mode rule).
         if rem_shape > 1 {
             let last = self
@@ -485,12 +479,16 @@ impl FlatLayout {
         let coal_a = self.coalesce()?;
         let mut out = Vec::new();
         let mut i = 0;
-        while i < rhs.modes.len() {
+        let mut error = None;
+        while i < rhs.modes.len() && error.is_none() {
             let m = rhs.modes[i];
-            let piece = coal_a.compose_mode(m.shape, m.stride)?;
-            out.extend_from_slice(&piece);
+            match coal_a.compose_mode(m.shape, m.stride) {
+                Ok(piece) => out.extend_from_slice(&piece),
+                Err(why) => error = Some(why),
+            }
             i += 1;
         }
+        if let Some(why) = error { return Err(why); }
         Self::new(out)?.coalesce()
     }
 
@@ -527,17 +525,15 @@ impl FlatLayout {
         let low = distance.saturating_sub(rest).div_ceil(mode.stride);
         let high = (distance.saturating_add(rest) / mode.stride).min(mode.shape - 1);
         let mut delta = low;
-        while delta <= high {
+        let mut found = false;
+        while delta <= high && !found {
             let offset = delta * mode.stride;
-            if Self::reaches(modes, next, rest, distance.abs_diff(offset)) { return true; }
-            if offset > 0 && offset <= rest && distance <= rest - offset
-                && Self::reaches(modes, next, rest, distance + offset)
-            {
-                return true;
-            }
+            found = Self::reaches(modes, next, rest, distance.abs_diff(offset))
+                || (offset > 0 && offset <= rest && distance <= rest - offset
+                    && Self::reaches(modes, next, rest, distance + offset));
             delta += 1;
         }
-        false
+        found
     }
 
     /// Two coordinates collide exactly when their last differing mode
@@ -547,15 +543,21 @@ impl FlatLayout {
         let active = self.ordered_modes()?;
         let mut span = 0u64;
         let mut i = 0;
-        while i < active.len() {
+        let mut injective = true;
+        let mut overflow = false;
+        while i < active.len() && injective && !overflow {
             let mode = active[i];
-            if mode.stride == 0 { return Ok(false); }
-            let extra = mode.span().ok_or(LayoutError::Overflow)?;
-            if mode.stride <= span && Self::overlaps(&active, i, span) { return Ok(false); }
-            span = span.checked_add(extra).ok_or(LayoutError::Overflow)?;
+            if mode.stride == 0 || (mode.stride <= span && Self::overlaps(&active, i, span)) {
+                injective = false;
+            } else {
+                match Self::add_offset(span, mode.shape - 1, mode.stride) {
+                    Some(next) => span = next,
+                    None => overflow = true,
+                }
+            }
             i += 1;
         }
-        Ok(true)
+        if overflow { Err(LayoutError::Overflow) } else { Ok(injective) }
     }
 
     fn overlaps(modes: &[Mode], at: usize, span: u64) -> bool {
@@ -569,11 +571,12 @@ impl FlatLayout {
             return first / Self::gcd(first, mode.stride) <= last;
         }
         let mut delta = 1;
-        while delta <= last {
-            if Self::reaches(modes, at, span, delta * mode.stride) { return true; }
+        let mut found = false;
+        while delta <= last && !found {
+            found = Self::reaches(modes, at, span, delta * mode.stride);
             delta += 1;
         }
-        false
+        found
     }
 
     fn gcd(mut a: u64, mut b: u64) -> u64 {
