@@ -342,12 +342,14 @@ pub enum Compare {
     Lt,
 }
 
-/// Pairs of dimensions of the two operands. The result has the batch pairs, then what is left of each operand. Its
-/// operands are of one type, which the result's holds, and their products are summed in that.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Pairs of dimensions of the two operands. The result has the batch pairs, then what is left of each operand.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Dot {
     pub batch: Vec<(usize, usize)>,
     pub contract: Vec<(usize, usize)>,
+    /// The explicit DotAlgorithm sum type, after operand rounding.
+    /// An unspecified accumulator may be wider than the result.
+    pub accumulator: Option<Element>,
     /// Whether products of floats of 32 bits may round them to TF32 first, as a GPU does for a product that asks no
     /// more than `HIGH` precision of it (`IsTf32Allowed` in XLA's `algorithm_util.cc`; JAX's `Precision`), or whose
     /// algorithm says so.
@@ -1701,7 +1703,7 @@ impl Builder {
         let contract: Vec<_> = a_over.into_iter().zip(b_over).collect();
         let pairs = || batch.iter().chain(&contract);
         let alike = pairs().all(|(i, j)| a.dims[*i] == b.dims[*j]);
-        let dot = Dot { batch: batch.clone(), contract: contract.clone(), tf32: self.lets_tf32(op) };
+        let dot = Dot { batch: batch.clone(), contract: contract.clone(), tf32: self.lets_tf32(op), ..Dot::default() };
         let (a_free, b_free) = dot.free(a.dims.len(), b.dims.len());
         let distinct = a_free.len() + batch.len() + contract.len() == a.dims.len()
             && b_free.len() + batch.len() + contract.len() == b.dims.len();

@@ -203,7 +203,8 @@ pub(crate) fn on_tensor_cores(dot: &Dot, a: &Shape, b: &Shape, to: &Shape) -> bo
     let (rows, columns) = dot.free(a.dims.len(), b.dims.len());
     let size = |shape: &Shape, dims: &[usize]| -> u64 { dims.iter().map(|dim| shape.dims[*dim]).product() };
     let matrices = matrix_product(size(a, &rows), size(b, &columns));
-    let types = operands && matches!(to.element, Element::Bf16 | Element::F16 | Element::F32);
+    let types = operands && matches!(dot.accumulator, None | Some(Element::F32))
+        && matches!(to.element, Element::Bf16 | Element::F16 | Element::F32);
     types && matrices && [a, b].iter().all(|shape| shape.count() > 0)
 }
 

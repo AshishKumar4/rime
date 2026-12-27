@@ -34,7 +34,7 @@ pub(crate) struct Sparse {
 }
 
 impl Maker<'_> {
-    pub(crate) fn effective(&mut self, value: Value, operand: &Operand) -> Value {
+    pub(crate) fn effective(&mut self, value: Value, operand: &Operand, arithmetic: Option<Element>) -> Value {
         let mut value = value;
         if let Some(scaling) = &operand.scaling {
             let dims = self.shape(value).dims;
@@ -45,6 +45,10 @@ impl Maker<'_> {
             }
             let scale = self.factor(scaling.scale, scaling, &dims);
             value = self.binary(Binary::Multiply, value, scale);
+        } else if let Some(ty) = arithmetic && self.values[value].element.is_integer() {
+            // One-sided scaling leaves the integer peer unscaled, but
+            // multiplication takes place in the dequantized domain.
+            value = self.as_number(value, ty);
         }
         if let Some(sparse) = &operand.sparse {
             value = self.dense(value, sparse);
@@ -232,7 +236,7 @@ impl Maker<'_> {
         let mut parts = Vec::with_capacity(count);
         for nth in 0..count {
             let part = match rounded {
-                Rounded::To(narrow) => self.convert(rest, narrow),
+                Rounded::To(narrow) => self.as_number(rest, narrow),
                 Rounded::Tf32 => {
                     let wide = self.as_number(rest, Element::F32);
                     self.rounded(wide, (8, 10)).expect("TF32 rounds a binary32 operand")

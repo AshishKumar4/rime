@@ -332,7 +332,7 @@ fn rematerialization_never_consumes_the_next_message() {
         weights.push(w);
     }
     for &weight in weights.iter().chain(weights.iter().rev()) {
-        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
         x = maker.op(0, Op::Dot(dot), &[x, weight], rows);
     }
     let target = Target { device: Some(B200), devices: vec![0], memory: Some(0), ..Target::default() };
@@ -720,7 +720,7 @@ impl Maker {
             21 if rank > 0 && calculates => {
                 let b = self.another(pool, a);
                 let batch = if rank > 1 && self.random.below(2) == 0 { vec![(0, 0)] } else { Vec::new() };
-                let dot = Dot { batch, contract: vec![(rank - 1, rank - 1)], tf32: false };
+                let dot = Dot { batch, contract: vec![(rank - 1, rank - 1)], ..Dot::default() };
                 let (rows, columns) = dot.free(rank, rank);
                 let to: Vec<u64> = dot.batch.iter().map(|(dim, _)| dim).chain(&rows).chain(&columns).map(|dim| dims[*dim]).collect();
                 self.op(body, Op::Dot(dot), &[a, b], (element, &to))
@@ -1758,7 +1758,7 @@ fn long_reductions_and_products_are_folded_in_pieces() {
     let y = maker.param(Element::Bf16, &[2, 40000]);
     let all = maker.reduce(0, long, &[0, 1], Binary::Add, 0);
     let some = maker.reduce(0, x, &[2, 1], Binary::Add, 0);
-    let dot = Dot { batch: vec![(0, 0)], contract: vec![(1, 1)], tf32: false };
+    let dot = Dot { batch: vec![(0, 0)], contract: vec![(1, 1)], ..Dot::default() };
     let dot = maker.op(0, Op::Dot(dot), &[y, y], (Element::Bf16, &[2]));
     let program = maker.returns(&[all, some, dot]);
     let (compiled, found, want) = both(&program, &mut maker.random);
@@ -1883,7 +1883,7 @@ fn a_row_against_columns_side_by_side_is_folded_a_column_a_thread() {
         let mut maker = Maker::new(23);
         let x = maker.param(Element::S32, &[1, depth]);
         let w = maker.param(Element::S32, &[depth, columns]);
-        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
         let mut y = maker.op(0, Op::Dot(dot), &[x, w], (Element::S32, &[1, columns]));
         if added {
             let residual = maker.param(Element::S32, &[1, columns]);
@@ -1905,7 +1905,7 @@ fn a_split_projection_keeps_the_device_busy_through_its_merge() {
         let mut maker = Maker::new(23);
         let x = maker.param(Element::Bf16, &[1, depth]);
         let w = maker.param(Element::Bf16, &[depth, columns]);
-        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
         let y = maker.op(0, Op::Dot(dot), &[x, w], (Element::Bf16, &[1, columns]));
         let compiled = compile(maker.returns(&[y]), &Options::default(), &target).unwrap();
         let launches: Vec<_> = compiled.steps.iter().filter_map(|step| match &step.action {
@@ -1939,7 +1939,7 @@ fn streaming_columns_keep_a_full_window_in_flight() {
         let mut maker = Maker::new(22);
         let x = maker.param(Element::Bf16, &[1, k]);
         let w = maker.param(Element::Bf16, &[k, n]);
-        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
         let y = maker.op(0, Op::Dot(dot), &[x, w], (Element::Bf16, &[1, n]));
         let plan = compile(maker.returns(&[y]), &Options::default(), &target).unwrap();
         let [product, merge] = &plan.steps[..] else { panic!("a split product") };
@@ -1998,7 +1998,7 @@ fn a_product_of_a_few_blocks_is_folded_in_loops() {
     let on = |device: DeviceTarget, rows: u64, columns: u64, depth: u64| {
         let mut maker = Maker::new(3);
         let (x, w) = (maker.param(Element::Bf16, &[rows, depth]), maker.param(Element::Bf16, &[depth, columns]));
-        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
         let y = maker.op(0, Op::Dot(dot), &[x, w], (Element::Bf16, &[rows, columns]));
         let program = maker.returns(&[y]);
         let (compiled, found, want) = both_on(&program, &mut maker.random, device);
@@ -2062,7 +2062,7 @@ fn a_constant_that_small_loops_update_is_copied_in_a_phase_of_theirs() {
 fn a_product_in_loops_is_folded_in_what_is_made_of_it() {
     let mut maker = Maker::new(5);
     let (x, w) = (maker.param(Element::F32, &[32, 1, 1024]), maker.param(Element::F32, &[1024, 16]));
-    let dot = Dot { batch: Vec::new(), contract: vec![(2, 0)], tf32: false };
+    let dot = Dot { batch: Vec::new(), contract: vec![(2, 0)], ..Dot::default() };
     let product = maker.op(0, Op::Dot(dot), &[x, w], (Element::F32, &[32, 1, 16]));
     let half = maker.splat(0, Element::F32, &[32, 1, 16], 2);
     let scores = maker.op(0, Op::Binary(Binary::Divide), &[product, half], (Element::F32, &[32, 1, 16]));
@@ -2166,6 +2166,36 @@ fn a_softmax_is_two_launches() {
     let launched = |step: &&Step| matches!(step.action, Action::Launch(_));
     assert_eq!(compiled.steps.iter().filter(launched).count(), 2);
     near(&found, &want, &compiled);
+}
+
+/// The stack will be covered eventually, but each intermediate sum
+/// still sees the initial contents of all the later rows.
+#[test]
+fn a_scan_that_observes_its_partial_result_keeps_the_seed() {
+    let mut maker = Maker::new(21);
+    let rows = [6, 32];
+    let seed = maker.splat(0, Element::S32, &rows, 3);
+    let zero = maker.splat(0, Element::S32, &[], 0);
+    let state = [zero, seed, zero];
+    let (condition, turn) = (maker.body(&state), maker.body(&state));
+    let count = maker.program.bodies[condition].args[0];
+    let limit = maker.splat(condition, Element::S32, &[], 6);
+    let go = maker.op(condition, Op::Compare(Compare::Lt), &[count, limit], (Element::Pred, &[]));
+    maker.program.bodies[condition].results = vec![go];
+    let [at, stack, total] = maker.program.bodies[turn].args[..] else { unreachable!() };
+    let part = maker.splat(turn, Element::S32, &[1, 32], 1);
+    let after = maker.op(turn, Op::DynamicUpdateSlice, &[stack, part, at, zero], (Element::S32, &rows));
+    let sum = maker.reduce(turn, after, &[0, 1], Binary::Add, 0);
+    let added = maker.op(turn, Op::Binary(Binary::Add), &[total, sum], (Element::S32, &[]));
+    let one = maker.splat(turn, Element::S32, &[], 1);
+    let next = maker.op(turn, Op::Binary(Binary::Add), &[at, one], (Element::S32, &[]));
+    maker.program.bodies[turn].results = vec![next, after, added];
+    let outputs: Vec<_> = state.iter().map(|v| maker.like(*v)).collect();
+    maker.node(0, Op::While { condition, body: turn }, &state, outputs.clone());
+    let p = maker.returns(&outputs[2..]);
+    let (_, actual, expected) = both(&p, &mut maker.random);
+    assert_eq!(actual, expected);
+    assert_eq!(actual[0][0], (32i32 * (21 + 3 * 15)).to_le_bytes());
 }
 
 /// What a scan does: every turn reads a part of one array and stores a part of another, neither of which is copied.
@@ -2307,7 +2337,7 @@ fn a_long_product_sums_its_depth_in_one_part_where_runs_are_to_agree() {
     let on = Target { device: Some(DeviceTarget { sm_count: 148, ..B200 }), devices: vec![0], ..Target::default() };
     let mut maker = Maker::new(3);
     let (a, b) = (maker.param(Element::Bf16, &[128, 16384]), maker.param(Element::Bf16, &[16384, 128]));
-    let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+    let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
     let product = maker.op(0, Op::Dot(dot), &[a, b], (Element::F32, &[128, 128]));
     let program = maker.returns(&[product]);
     let adds = |deterministic| {
@@ -2564,7 +2594,7 @@ fn a_stack_updated_in_place_is_read_a_layer_at_a_time_where_it_is() {
         let cut = Op::Slice { start: vec![layer, 0, 0], stride: vec![1, 1, 1] };
         let slice = maker.op(0, cut, &[stack], (Element::Bf16, &[1, 64, 64]));
         let slice = maker.op(0, Op::Reshape, &[slice], (Element::Bf16, &[64, 64]));
-        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
         row = maker.op(0, Op::Dot(dot), &[row, slice], (Element::Bf16, &[64, 64]));
     }
     let program = maker.returns(&[row, stack]);
@@ -2788,7 +2818,7 @@ fn a_scan_whose_products_take_layers_of_an_argument_is_written_out() {
         } else {
             layer
         };
-        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false };
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
         let next = maker.op(turn, Op::Dot(dot), &[rows, layer], (Element::S32, &[4, n]));
         let one = maker.splat(turn, Element::S32, &[], 1);
         let count_up = maker.op(turn, Op::Binary(Binary::Add), &[counter, one], (Element::S32, &[]));
@@ -3040,7 +3070,7 @@ fn a_saved_activation_is_recomputed_inside_the_memory_budget() {
     let shape = (Element::F32, &[128, 128][..]);
     let (x, w) = (maker.param(shape.0, shape.1), maker.param(shape.0, shape.1));
     let product = |maker: &mut Maker, a, b| {
-        let op = Op::Dot(Dot { batch: vec![], contract: vec![(1, 0)], tf32: true });
+        let op = Op::Dot(Dot { batch: vec![], contract: vec![(1, 0)], tf32: true, ..Dot::default() });
         maker.op(0, op, &[a, b], shape)
     };
     let saved = product(&mut maker, x, w);
@@ -3060,7 +3090,7 @@ fn a_saved_activation_is_recomputed_inside_the_memory_budget() {
     // The small increment is below a TF32 ulp. Full FP32 arithmetic
     // would retain it through the identity products.
     assert_eq!(want[0][0], words(|_| 128.0));
-    let precise = Op::Dot(Dot { batch: vec![], contract: vec![(1, 0)], tf32: false });
+    let precise = Op::Dot(Dot { batch: vec![], contract: vec![(1, 0)], ..Dot::default() });
     let copied = maker.op(0, precise, &[x, w], shape);
     let exact = compile(maker.returns(&[copied]), &Options::default(), &on(None)).unwrap();
     assert_eq!(run(&exact, &inputs)[0][0], inputs[0][0]);
@@ -3077,7 +3107,7 @@ fn replay_can_fit_when_replaying_more_does_not() {
     let matrix = |maker: &mut Maker, m, n| maker.param(ty, &[m, n]);
     let product = |maker: &mut Maker, a, b, rhs| {
         let dims = [maker.shape(a).dims[0], maker.shape(b).dims[1 - rhs]];
-        let dot = Dot { batch: Vec::new(), contract: vec![(1, rhs)], tf32: false };
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, rhs)], ..Dot::default() };
         maker.op(0, Op::Dot(dot), &[a, b], (ty, &dims))
     };
     let layer = |maker: &mut Maker, a, n| {
@@ -3225,7 +3255,7 @@ fn weighted_row_norm_train_stays_sound_through_pjrt_recognition() {
     // Fallback body for `rime.gemm(y, w, b_layout="kn") -> out`.
     let gemm_body = maker.body(&[y, w]);
     let [ga, gb] = maker.program.bodies[gemm_body].args[..] else { unreachable!() };
-    let dot_op = Op::Dot(Dot { batch: Vec::new(), contract: vec![(1, 0)], tf32: false });
+    let dot_op = Op::Dot(Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() });
     let gout32 = maker.op(gemm_body, dot_op, &[ga, gb], (Element::F32, &[rows, out_cols]));
     let gout = maker.op(gemm_body, Op::Convert, &[gout32], (Element::Bf16, &[rows, out_cols]));
     maker.program.bodies[gemm_body].results = vec![gout];

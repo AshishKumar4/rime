@@ -267,6 +267,27 @@ impl Maker<'_> {
     /// nothing is rounded twice before it is small: integers of more than 53 bits are, once, to a float far larger than
     /// any small one.
     fn small_floats(&mut self, node: &Node) -> bool {
+        if let (Op::Dot(dot), [a, b], [result]) = (&node.op, &node.operands[..], &node.results[..])
+            && [a, b].iter().any(|&&v| is_small_float(self.values[v].element))
+        {
+            // Byte floats are already rounded. BF16 holds all E4M3
+            // and E5M2 values exactly, so ordinary GEMM and vector
+            // reductions can consume them without another rounding.
+            let operands = [*a, *b].map(|v| {
+                if !is_small_float(self.values[v].element) { return v; }
+                let decoded = self.decoded(v);
+                self.convert(decoded, Element::Bf16)
+            });
+            let Shape { element, dims } = self.shape(*result);
+            if is_small_float(element) && dot.accumulator.is_none() {
+                let wide = self.op(node.op.clone(), &operands, Element::F32, &dims);
+                let value = self.encoded(wide, element);
+                self.becomes(value, *result);
+            } else {
+                self.nodes.push(Node { operands: operands.to_vec(), ..node.clone() });
+            }
+            return true;
+        }
         let (Op::Convert, [value], [result]) = (&node.op, &node.operands[..], &node.results[..]) else {
             return false;
         };
@@ -463,7 +484,7 @@ impl Maker<'_> {
         let matrix = self.complexes(element, &[from, to], |at| entry(at / to, at % to));
         dims.remove(dim);
         dims.push(to);
-        let product = self.op(Op::Dot(Dot { batch: Vec::new(), contract: vec![(dim, 0)], tf32: false }), &[value, matrix], element, &dims);
+        let product = self.op(Op::Dot(Dot { batch: Vec::new(), contract: vec![(dim, 0)], ..Dot::default() }), &[value, matrix], element, &dims);
         let mut order: Vec<usize> = (0..rank - 1).collect();
         order.insert(dim, rank - 1);
         self.transpose(product, order)
@@ -1048,7 +1069,7 @@ impl Maker<'_> {
         let mut dims = a_dims[..=batch].to_vec();
         dims.extend(b_dims[batch..].iter().enumerate().filter(|(dim, _)| batch + dim != along).map(|(_, size)| *size));
         let element = self.shape(a).element;
-        self.op(Op::Dot(Dot { batch: pairs, contract: vec![(batch + 1, along)], tf32: false }), &[a, b], element, &dims)
+        self.op(Op::Dot(Dot { batch: pairs, contract: vec![(batch + 1, along)], ..Dot::default() }), &[a, b], element, &dims)
     }
 
     /// Has `result` be the factor `L` of each matrix `A` of `a` with `L Lᴴ = A`, which is zero above its diagonal, or
@@ -1153,7 +1174,7 @@ impl Maker<'_> {
         let mut dims = row_dims[..batch].to_vec();
         dims.push(x_dims[batch + 1]);
         let element = self.shape(row).element;
-        self.op(Op::Dot(Dot { batch: pairs, contract: vec![(batch, batch)], tf32: false }), &[row, x], element, &dims)
+        self.op(Op::Dot(Dot { batch: pairs, contract: vec![(batch, batch)], ..Dot::default() }), &[row, x], element, &dims)
     }
 }
 
@@ -1598,10 +1619,10 @@ impl Maker<'_> {
             let x = self.reshape(x, &x_dims[1..]);
             let kernel = self.reshape(kernel, &[&sizes[..], &[inside, outside]].concat());
             let contract = contract.into_iter().map(|(a, b)| (a - 1, b)).collect();
-            self.op(Op::Dot(Dot { batch: Vec::new(), contract, tf32: own.tf32 }), &[x, kernel], to.element, &want)
+            self.op(Op::Dot(Dot { batch: Vec::new(), contract, tf32: own.tf32, ..Dot::default() }), &[x, kernel], to.element, &want)
         } else {
             let dims = [&[groups, batch][..], places, &[outside / groups]].concat();
-            let found = self.op(Op::Dot(Dot { batch: vec![(0, over)], contract, tf32: own.tf32 }), &[x, kernel], to.element, &dims);
+            let found = self.op(Op::Dot(Dot { batch: vec![(0, over)], contract, tf32: own.tf32, ..Dot::default() }), &[x, kernel], to.element, &dims);
             // The groups are next to the features that they are of.
             let order = [&(1..count + 2).collect::<Vec<_>>()[..], &[0, count + 2]].concat();
             let found = self.transpose(found, order);
@@ -1720,7 +1741,7 @@ impl Maker<'_> {
             let from = vec![first, each(1, dims[1]), each(2, dims[2])];
             let matrices = self.op(Op::Gather(Gather { from, starts: index }), &[b, starts], Element::F32, &dims);
             let over = if kind == Grouped::Forward { 1 } else { 2 };
-            let dot = Dot { batch: vec![(0, 0)], contract: vec![(1, over)], tf32: false };
+            let dot = Dot { batch: vec![(0, 0)], contract: vec![(1, over)], ..Dot::default() };
             self.op(Op::Dot(dot), &[a, matrices], Element::F32, result)
         }
     }
@@ -1839,7 +1860,7 @@ impl Maker<'_> {
         let b = self.transpose(*b, [&b_batch[..], &columns, &by].concat());
         let count = dot.batch.len();
         let contract = (0..over.len()).map(|nth| (count + rows.len() + nth, count + columns.len() + nth)).collect();
-        let dot = Dot { batch: (0..count).map(|nth| (nth, nth)).collect(), contract, tf32: dot.tf32 };
+        let dot = Dot { batch: (0..count).map(|nth| (nth, nth)).collect(), contract, tf32: dot.tf32, accumulator: dot.accumulator };
         self.nodes.push(Node { op: Op::Dot(dot), operands: vec![a, b], ..node.clone() });
         true
     }

@@ -23,7 +23,7 @@ impl<'a> Extra<'a> {
     fn entries(&self, name: &str) -> Result<[Option<Fields<'a>>; 2], Error> {
         let Some(attr) = self.builder.attr(self.op, name) else { return Ok([None; 2]) };
         let fields = match &self.builder.module.attrs[attr] {
-            Attr::Type(ty) if matches!(self.builder.module.types[*ty], Type::Other(_)) => return Ok([None; 2]),
+            Attr::Type(ty) if matches!(&self.builder.module.types[*ty], Type::Other(t) if t == "none") => return Ok([None; 2]),
             Attr::Dict(fields) if !fields.is_empty() => fields,
             _ => return self.builder.unfit(self.op, name),
         };
@@ -146,7 +146,9 @@ impl Builder {
             return self.unfit(op, "unreferenced extra operands");
         }
         let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
-        let operands = [0, 1].map(|i| maker.effective(inputs[i], &sides[i]));
+        let scaling = sides.iter().filter_map(|s| s.scaling.as_ref().map(|s| s.element))
+            .max_by_key(|ty| ty.width());
+        let operands = [0, 1].map(|i| maker.effective(inputs[i], &sides[i], scaling));
         let mut nodes = maker.nodes;
         let [a, b] = operands.map(|v| &self.values[v]);
         let to = &self.values[result];
@@ -158,6 +160,7 @@ impl Builder {
         }
         let arithmetic = if let Some(arithmetic) = self.arithmetic(op)? {
             dot.tf32 = arithmetic.rounded == [Rounded::Tf32; 2];
+            dot.accumulator = Some(arithmetic.sum);
             arithmetic
         } else if a.element == b.element && to.element.holds(a.element) {
             nodes.push(Node { op: Op::Dot(dot), operands: operands.to_vec(), results: vec![result], captures: Vec::new() });
@@ -186,7 +189,7 @@ impl Builder {
         let element = |name: &str| match field(name) {
             Some(Attr::Type(ty)) => match &self.module.types[*ty] {
                 Type::Element(element) => Ok(Some(element.as_str())),
-                Type::Other(_) => Ok(None),
+                Type::Other(name) if name == "none" => Ok(None),
                 _ => self.unfit(op, name),
             },
             None => Ok(None),
@@ -300,6 +303,46 @@ mod tests {
         for (field, bad) in [("scale_idx = 5", "scale_idx = 3"), ("steps = [0, 1]", "steps = [0, 3]"),
                              ("stride = 2", "stride = 3"), ("dimension = 1,", "dimension = 0,")] {
             assert!(Program::read(source.replace(field, bad).as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn one_sided_block_scaling_multiplies_signed_values_as_floats() {
+        let source = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<2xi4>, tensor<2xi4>, tensor<1xf32>) -> tensor<f32>}> ({
+          ^bb0(%a: tensor<2xi4>, %b: tensor<2xi4>, %s: tensor<1xf32>):
+            %r = "stablehlo.dot_general"(%a, %b, %s) <{
+              dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [0], rhs_contracting_dimensions = [0]>,
+              block_scaling_config = #stablehlo.block_scaling_config<rhs = <scale_idx = 2>>
+            }> : (tensor<2xi4>, tensor<2xi4>, tensor<1xf32>) -> tensor<f32>
+            "func.return"(%r) : (tensor<f32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        // The low nibble of 14 is -2.
+        check(Program::read(source.as_bytes()).unwrap(), vec![vec![14, 4], vec![3, 5], floats(&[0.5])], &[7.]);
+    }
+
+    #[test]
+    fn explicit_accumulation_rounds_each_sum_before_result_conversion() {
+        // The product of these two numbers is slightly above 1.109375.
+        // Accumulating wide and rounding once instead gives 3.34375.
+        for (input, sum, a, want) in [
+            ("bf16", "bf16", 135. / 128., 3.328125),
+            ("f8E4M3FN", "f32", 1.125, 3.796875),
+        ] {
+            let source = format!(r#""builtin.module"() ({{
+              "func.func"() <{{sym_name = "main", function_type = (tensor<3xf32>) -> tensor<f32>}}> ({{
+              ^bb0(%a: tensor<3xf32>):
+                %r = "stablehlo.dot_general"(%a, %a) <{{
+                  dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [0], rhs_contracting_dimensions = [0]>,
+                  algorithm = #stablehlo.dot_algorithm<lhs_precision_type = {input}, rhs_precision_type = {input},
+                    accumulation_type = {sum}, lhs_component_count = 1, rhs_component_count = 1,
+                    num_primitive_operations = 1, allow_imprecise_accumulation = false>
+                }}> : (tensor<3xf32>, tensor<3xf32>) -> tensor<f32>
+                "func.return"(%r) : (tensor<f32>) -> ()
+              }}) : () -> ()
+            }}) : () -> ()"#);
+            check(Program::read(source.as_bytes()).unwrap(), vec![floats(&[a; 3])], &[want]);
         }
     }
 

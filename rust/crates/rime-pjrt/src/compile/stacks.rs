@@ -69,17 +69,25 @@ fn propagate(program: &Program, node: &Node, known: &Lines) -> Option<(Value, Li
     (line.low() >= least && line.high() <= most).then_some((out, line))
 }
 
-/// A value's only consumer. An escape through any result or a capture
-/// is an observation too, and cannot be crossed by a write-only chain.
-fn consumers(body: &Body) -> HashMap<Value, Option<&Node>> {
+/// A single update can extend a chain. Inside the loop, its last
+/// result must only be returned in the original state position. A
+/// second use, even another return, can expose unwritten rows.
+enum Use<'a> {
+    One(&'a Node),
+    Returned(usize),
+    Observed,
+}
+
+fn consumers(body: &Body) -> HashMap<Value, Use<'_>> {
     let mut uses = HashMap::new();
+    let mut note = |v, how| {
+        uses.entry(v).and_modify(|one| *one = Use::Observed).or_insert(how);
+    };
     for node in &body.nodes {
-        for &v in &node.operands {
-            uses.entry(v).and_modify(|one| *one = None).or_insert(Some(node));
-        }
-        uses.extend(node.captures.iter().map(|&v| (v, None)));
+        for &v in &node.operands { note(v, Use::One(node)); }
+        for &v in &node.captures { note(v, Use::Observed); }
     }
-    uses.extend(body.results.iter().map(|&v| (v, None)));
+    for (slot, &v) in body.results.iter().enumerate() { note(v, Use::Returned(slot)); }
     uses
 }
 
@@ -144,7 +152,7 @@ pub(super) fn analyze(program: &Program) -> Stacks {
             for (slot, &arg) in turn.args.iter().enumerate() {
                 let mut current = arg;
                 let mut writes = Vec::new();
-                while let Some(Some(next)) = inside.get(&current) {
+                while let Some(Use::One(next)) = inside.get(&current) {
                     let Some((at, rows, out)) = store(program, next, current, &known) else { break };
                     writes.push((at, rows, out));
                     current = out;
@@ -152,6 +160,9 @@ pub(super) fn analyze(program: &Program) -> Stacks {
                 if writes.is_empty() || current != turn.results[slot] { continue; }
                 let result = node.results[slot];
                 stacks.results.insert(result);
+                if !matches!(inside.get(&current), Some(Use::Returned(i)) if *i == slot) {
+                    continue;
+                }
                 // Each pair of turns covers one continuous interval. Its
                 // translation by a turn must touch or overlap it. This
                 // works in either direction and permits repeated stores.
@@ -163,7 +174,7 @@ pub(super) fn analyze(program: &Program) -> Stacks {
                 if shift.abs() > (hi - lo) * steps { continue; }
                 let mut spans = vec![(lo + shift.min(0), hi + shift.max(0))];
                 let mut tail = result;
-                while let Some(Some(next)) = outside.get(&tail) {
+                while let Some(Use::One(next)) = outside.get(&tail) {
                     let Some((at, rows, out)) = store(program, next, tail, &known) else { break };
                     let Some(start) = at.fixed() else { break };
                     spans.push((start, start + rows));

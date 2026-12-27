@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rime_facts::TargetSm;
-use rime_facts::catalog::{TargetSpec, target_by_sku, target_for_sm};
+use rime_facts::catalog::{TargetSpec, peer_link_rate, pinned_facts_for, target_by_sku, target_for_sm};
 
 use super::pbqp::Choices;
 use super::rules::{Dims, Floats, Role, Rule, rule, shares};
@@ -205,27 +205,33 @@ impl Speeds {
     /// name just an architecture. The definition interpreter models a B200.
     pub(crate) fn of(target: &Target, links: &[(Vec<u32>, f64)]) -> Self {
         let sm = target.device.map_or(Some(TargetSm::Sm100a), |device| device.to_target_sm());
-        let part = sm.and_then(|sm| {
-            let exact = target.sku().zip(sm.ptx_arch_name())
-                .and_then(|(sku, isa)| target_by_sku(&sku, isa).ok());
-            exact.or_else(|| target_for_sm(sm).ok())
+        // The ISA used by a card's facts describes its hardware even
+        // when the executable uses only the base instruction set.
+        let exact = target.sku().and_then(|sku| {
+            let isa = pinned_facts_for(&sku).and_then(|p| p.target_isa.as_deref()).or_else(|| sm?.ptx_arch_name())?;
+            target_by_sku(&sku, isa).ok()
         });
+        let part = exact.or_else(|| target_for_sm(sm?).ok());
         let rate = |of: fn(&TargetSpec) -> Option<f64>| part.as_ref().and_then(of).unwrap_or(f64::INFINITY);
         // A peak counts a product and a sum as two. Use the actual SM
         // count even on a partition of a card.
+        let active = target.device.map(|d| d.sm_count).filter(|count| *count > 0);
         let cores = part.as_ref().and_then(|facts| {
             let per_clock = facts.architecture().rates.vector_per_clock?;
-            let count = target.device.map(|d| d.sm_count).filter(|count| *count > 0)
-                .or_else(|| facts.multiprocessors.map(|n| n.get()))?;
+            let count = active.or_else(|| facts.multiprocessors.map(|n| n.get()))?;
             Some(per_clock * f64::from(count) * facts.clock_hz? / 2.0)
         }).unwrap_or(f64::INFINITY);
-        let products = part.as_ref().and_then(TargetSpec::bf16_peak).map_or(cores, |peak| peak / 2.0);
+        let products = part.as_ref().and_then(|facts| {
+            let fraction = active.zip(facts.multiprocessors)
+                .map_or(1.0, |(n, all)| f64::from(n) / f64::from(all.get()));
+            Some(facts.bf16_peak()? * fraction / 2.0)
+        }).unwrap_or(cores);
         // NCCL's baseLatencies in src/tuning/cost_model.cc give 7 to 14 us.
         Self {
             memory: rate(|facts| facts.memory_bandwidth.or_else(|| facts.memory_rate())),
             products,
             cores,
-            link: rate(TargetSpec::peer_link_rate),
+            link: peer_link_rate(&target.model).unwrap_or_else(|| rate(TargetSpec::peer_link_rate)),
             links: links.to_vec(),
             start: 1e-5,
         }

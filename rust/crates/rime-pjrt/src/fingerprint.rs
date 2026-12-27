@@ -237,6 +237,7 @@ impl Writer<'_> {
             }
             Op::Dot(dot) => {
                 self.out.write_str(if dot.tf32 { "dot tf32" } else { "dot" });
+                self.out.write_str(dot.accumulator.map_or("", Element::name));
                 for pairs in [&dot.batch, &dot.contract] {
                     let flat: Vec<u64> = pairs.iter().flat_map(|(a, b)| [*a as u64, *b as u64]).collect();
                     self.numbers(flat.into_iter());

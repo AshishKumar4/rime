@@ -60,7 +60,13 @@ impl Target {
     /// only the architecture uses its representative part.
     pub(crate) fn sku(&self) -> Option<String> {
         let sm = self.device?.to_target_sm()?;
-        rime_facts::quote::sku_of_device(&self.model, sm.catalog_generation(), false)
+        if self.model.is_empty() {
+            return rime_facts::quote::sku_of(sm).map(str::to_owned);
+        }
+        // The link catalog also distinguishes form factors without
+        // their own compute entry (notably A100 PCIe).
+        Some(rime_facts::quote::sku_of_device(&self.model, None, false)
+            .unwrap_or_else(|| self.model.clone()))
     }
 
     /// All ranks of a group must be able to write each other's devices.

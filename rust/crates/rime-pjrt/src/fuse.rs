@@ -1589,8 +1589,10 @@ impl Pass<'_, '_> {
     fn dot(&mut self, dot: &Dot, node: &Node) -> Folds {
         let (a, b) = (self.shape(node.operands[0]).clone(), self.shape(node.operands[1]).clone());
         let of = self.shape(node.results[0]).element;
-        // Sums of floats of 16 bits are taken in 32, and rounded at the end.
-        let sum = if matches!(of, Element::F4E2M1FN | Element::F16 | Element::Bf16) { Element::F32 } else { of };
+        let sum = dot.accumulator.unwrap_or(match of {
+            Element::F4E2M1FN | Element::F16 | Element::Bf16 => Element::F32,
+            _ => of,
+        });
         let mut scalar = |element: Element| self.fuser.value(element, Vec::new());
         let node_of = |op: Op, operands: &[Value], result: Value| Node {
             op,

@@ -530,7 +530,7 @@ variants!(Grouped { 0 => Forward, 1 => Input, 2 => Weight });
 fields!(Gather { from, starts });
 fields!(Scatter { unique, to, starts, by });
 fields!(Along { start, at, size });
-fields!(Dot { batch, contract, tf32 });
+fields!(Dot { batch, contract, accumulator, tf32 });
 fields!(Composite { name, version, attrs, function });
 variants!(Setting { 0 => Bool(value), 1 => Integer(value), 2 => Float(value), 3 => Text(value), 4 => Integers(values) });
 fields!(Pass { from, to, keep });

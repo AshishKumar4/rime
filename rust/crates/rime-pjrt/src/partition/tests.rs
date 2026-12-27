@@ -221,7 +221,7 @@ fn programs_compute_the_same_however_they_are_split() {
 }
 
 fn dot(batch: &[(usize, usize)], contract: &[(usize, usize)]) -> Op {
-    Op::Dot(Dot { batch: batch.to_vec(), contract: contract.to_vec(), tf32: false })
+    Op::Dot(Dot { batch: batch.to_vec(), contract: contract.to_vec(), ..Dot::default() })
 }
 
 fn along(axes: &[Axis]) -> Dim {
@@ -573,6 +573,19 @@ fn cards_of_one_architecture_split_at_their_own_rates() {
     let key = |target| crate::fingerprint::fingerprint(&program, &options, target);
     assert_ne!(key(&pcie), key(&nvl));
     assert_eq!(key(&pcie), key(&card("h100-pcie")));
+    let mut slice = pcie.clone();
+    slice.device.as_mut().unwrap().sm_count /= 2;
+    let half = price(&slice);
+    assert_eq!((2. * half.cores, 2. * half.products), (slow.cores, slow.products));
+    let ampere = |model: &str| Target {
+        device: Some(rime_xla::wire::DeviceTarget {
+            sm_major: 8, sm_minor: 0, arch_suffix: rime_xla::wire::ArchSuffix::Base, sm_count: 108, ..B200
+        }),
+        ..card(model)
+    };
+    let (pcie, sxm) = (ampere("NVIDIA A100-PCIE-40GB"), ampere("NVIDIA A100-SXM4-40GB"));
+    assert_eq!((price(&pcie).slowest(), price(&sxm).slowest()), (32e9, 300e9));
+    assert_ne!(key(&pcie), key(&sxm));
 }
 
 /// An exchange along axes goes as fast as the slowest link along them that the program says, and along those it says
