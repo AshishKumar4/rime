@@ -4458,6 +4458,19 @@ mod tests {
                       L_SKIP:";
         assert!(audit_of(TargetSm::Sm90a, &params, &init_rw_abi, readback(32, 32, nested)).is_err());
 
+        // A predicated write in a loop can leave a cluster-dependent
+        // register intact. Its value still decides the trailing store.
+        let carried = "mov.u32 %r5, 0;
+                       setp.ne.u32 %p1, %r0, %r0;
+                       L_REPEAT:
+                       @%p1 mov.u32 %r1, 0;
+                       add.u32 %r5, %r5, 1;
+                       setp.lt.u32 %p2, %r5, 8;
+                       @%p2 bra L_REPEAT;
+                       setp.ne.u32 %p3, %r1, 0;
+                       @%p3 st.global.f32 [%rd1], %f0;";
+        assert!(audit_of(TargetSm::Sm90a, &params, &init_rw_abi, readback(32, 32, carried)).is_err());
+
         // Integer-steered operand (S32 mask) and conditional stores must NOT waive producer scratch
         // coverage: a 4096 B producer that only writes 2048 B must still fail coverage.
         let steered_params = [
