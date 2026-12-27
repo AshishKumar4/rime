@@ -545,9 +545,14 @@ theorem scalars_spec (w : work.Work) : work.Work.scalars w ⦃ _ => True ⦄ := 
   simp only [WP.spec_ok]
 
 @[step]
-theorem scalar_issued_spec (w : work.ScalarWork) : work.ScalarWork.issued w ⦃ _ => True ⦄ := by
+private theorem scalar_issued_spec (w : work.ScalarWork) : work.ScalarWork.issued w ⦃ _ => True ⦄ := by
   unfold work.ScalarWork.issued
   simp only [WP.spec_ok]
+
+@[step]
+private theorem issued_spec (w : work.Work) : work.Work.issued w ⦃ _ => True ⦄ := by
+  unfold work.Work.issued
+  step*
 
 /-- `Work::scaled_per_program(programs)`: every division is by the programs, a nonzero count. -/
 @[step]

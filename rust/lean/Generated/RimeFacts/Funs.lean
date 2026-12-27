@@ -2536,6 +2536,17 @@ def work.ratio.Divisor.stages
 def work.ratio.Divisor.get (self : work.ratio.Divisor) : Result F64 := do
   ok self
 
+/-- [rime_facts::work::{impl rime_facts::work::Settled for f64}::larger]:
+    Source: 'crates/rime-facts/src/work.rs', lines 171:4-177:5 -/
+def F64.Insts.Rime_factsWorkSettled.larger
+  (self : F64) (other : F64) : Result F64 := do
+  if self < other
+  then ok other
+  else let b ← lift (core.f64.is_nan self)
+       if b
+       then ok other
+       else ok self
+
 /-- [rime_facts::work::{impl core::clone::Clone for rime_facts::work::Chain}::clone]:
     Source: 'crates/rime-facts/src/work.rs', lines 189:16-189:21
     Visibility: public -/
@@ -2550,6 +2561,715 @@ def work.Chain.Insts.CoreCloneClone : core.clone.Clone work.Chain := {
   clone := work.Chain.Insts.CoreCloneClone.clone
 }
 
+/-- [rime_facts::work::{rime_facts::work::Chain}::copied]:
+    Source: 'crates/rime-facts/src/work.rs', lines 248:4-250:5
+    Visibility: public -/
+def work.Chain.copied (self : work.Chain) : Result Bool := do
+  if self.copies != (F64.ofBits 0#64)
+  then ok true
+  else ok (self.copy_bytes != (F64.ofBits 0#64))
+
+/-- [rime_facts::work::{rime_facts::work::Chain}::then]:
+    Source: 'crates/rime-facts/src/work.rs', lines 252:4-281:5
+    Visibility: public -/
+def work.Chain.then
+  (self : work.Chain) (other : work.Chain) : Result work.Chain := do
+  let b ← work.Chain.copied self
+  let (self1, other1, stages) ←
+    if b
+    then
+      do
+      let b1 ← work.Chain.copied other
+      if b1
+      then
+        let stages1 ←
+          core.num.nonzero.NonZero.Insts.CoreCmpOrd.min
+            U32.Insts.CoreNumNonzeroZeroablePrimitiveNonZeroU32Inner
+            core.cmp.OrdU32 self.stages other.stages
+        ok (self, other, stages1)
+      else
+        if b
+        then ok (self, other, self.stages)
+        else ok (self, other, other.stages)
+    else
+      if b
+      then ok (self, other, self.stages)
+      else ok (self, other, other.stages)
+  ok
+    {
+      span := (IEEEFloat.add self1.span other1.span),
+      products := (IEEEFloat.add self1.products other1.products),
+      columns := (IEEEFloat.add self1.columns other1.columns),
+      mma_products := (IEEEFloat.add self1.mma_products other1.mma_products),
+      mma_columns := (IEEEFloat.add self1.mma_columns other1.mma_columns),
+      fences := (IEEEFloat.add self1.fences other1.fences),
+      fence_bytes := (IEEEFloat.add self1.fence_bytes other1.fence_bytes),
+      barriers := (IEEEFloat.add self1.barriers other1.barriers),
+      copies := (IEEEFloat.add self1.copies other1.copies),
+      copy_bytes := (IEEEFloat.add self1.copy_bytes other1.copy_bytes),
+      whole_copies := (IEEEFloat.add self1.whole_copies other1.whole_copies),
+      whole_copy_bytes :=
+        (IEEEFloat.add self1.whole_copy_bytes other1.whole_copy_bytes),
+      stores := (IEEEFloat.add self1.stores other1.stores),
+      store_bytes := (IEEEFloat.add self1.store_bytes other1.store_bytes),
+      reduced_stores :=
+        (IEEEFloat.add self1.reduced_stores other1.reduced_stores),
+      reduced_store_bytes :=
+        (IEEEFloat.add self1.reduced_store_bytes other1.reduced_store_bytes),
+      exposed := (IEEEFloat.add self1.exposed other1.exposed),
+      seconds := (IEEEFloat.add self1.seconds other1.seconds),
+      stages
+    }
+
+/-- [rime_facts::work::{rime_facts::work::Chain}::times]:
+    Source: 'crates/rime-facts/src/work.rs', lines 294:4-316:5
+    Visibility: public -/
+def work.Chain.times
+  (self : work.Chain) (count : F64) : Result work.Chain := do
+  ok
+    {
+      self
+        with
+        span := (IEEEFloat.mul self.span count),
+        products := (IEEEFloat.mul self.products count),
+        columns := (IEEEFloat.mul self.columns count),
+        mma_products := (IEEEFloat.mul self.mma_products count),
+        mma_columns := (IEEEFloat.mul self.mma_columns count),
+        fences := (IEEEFloat.mul self.fences count),
+        fence_bytes := (IEEEFloat.mul self.fence_bytes count),
+        barriers := (IEEEFloat.mul self.barriers count),
+        copies := (IEEEFloat.mul self.copies count),
+        copy_bytes := (IEEEFloat.mul self.copy_bytes count),
+        whole_copies := (IEEEFloat.mul self.whole_copies count),
+        whole_copy_bytes := (IEEEFloat.mul self.whole_copy_bytes count),
+        stores := (IEEEFloat.mul self.stores count),
+        store_bytes := (IEEEFloat.mul self.store_bytes count),
+        reduced_stores := (IEEEFloat.mul self.reduced_stores count),
+        reduced_store_bytes := (IEEEFloat.mul self.reduced_store_bytes count),
+        exposed := (IEEEFloat.mul self.exposed count),
+        seconds := (IEEEFloat.mul self.seconds count)
+    }
+
+/-- [rime_facts::work::{rime_facts::work::Chain}::outlasts]:
+    Source: 'crates/rime-facts/src/work.rs', lines 318:4-338:5
+    Visibility: public -/
+def work.Chain.outlasts
+  (self : work.Chain) (other : work.Chain) : Result Bool := do
+  if self.span >= other.span
+  then
+    if self.products >= other.products
+    then
+      if self.columns >= other.columns
+      then
+        if self.mma_products >= other.mma_products
+        then
+          if self.mma_columns >= other.mma_columns
+          then
+            if self.fences >= other.fences
+            then
+              if self.fence_bytes >= other.fence_bytes
+              then
+                if self.barriers >= other.barriers
+                then
+                  if self.copies >= other.copies
+                  then
+                    if self.copy_bytes >= other.copy_bytes
+                    then
+                      if self.whole_copies >= other.whole_copies
+                      then
+                        if self.whole_copy_bytes >= other.whole_copy_bytes
+                        then
+                          if self.stores >= other.stores
+                          then
+                            if self.store_bytes >= other.store_bytes
+                            then
+                              if self.reduced_stores >= other.reduced_stores
+                              then
+                                if self.reduced_store_bytes >=
+                                  other.reduced_store_bytes
+                                then
+                                  if self.exposed >= other.exposed
+                                  then
+                                    if self.seconds >= other.seconds
+                                    then
+                                      let b ←
+                                        core.num.nonzero.NonZero.Insts.CoreCmpPartialOrdNonZero.le
+                                          U32.Insts.CoreNumNonzeroZeroablePrimitiveNonZeroU32Inner
+                                          core.cmp.PartialOrdU32 self.stages
+                                          other.stages
+                                      if b
+                                      then ok true
+                                      else
+                                        let b1 ← work.Chain.copied other
+                                        ok (¬ b1)
+                                    else ok false
+                                  else ok false
+                                else ok false
+                              else ok false
+                            else ok false
+                          else ok false
+                        else ok false
+                      else ok false
+                    else ok false
+                  else ok false
+                else ok false
+              else ok false
+            else ok false
+          else ok false
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- [rime_facts::work::outlasted]: loop body 0:
+    Source: 'crates/rime-facts/src/work.rs', lines 345:4-348:5 -/
+@[rust_loop_body]
+def work.outlasted_loop.body
+  (kept : Slice work.Chain) (chain : work.Chain) (found : Bool) (i : Std.Usize)
+  :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if found
+  then ok (done found)
+  else
+    let i1 := Slice.len kept
+    if i < i1
+    then
+      let c ← Slice.index_usize kept i
+      let found1 ← work.Chain.outlasts c chain
+      let i2 ← i + 1#usize
+      ok (cont (found1, i2))
+    else ok (done found)
+
+/-- [rime_facts::work::outlasted]: loop 0:
+    Source: 'crates/rime-facts/src/work.rs', lines 345:4-348:5 -/
+@[rust_loop]
+def work.outlasted_loop
+  (kept : Slice work.Chain) (chain : work.Chain) (found : Bool) (i : Std.Usize)
+  :
+  Result Bool
+  := do
+  loop
+    (fun (found1, i1) => work.outlasted_loop.body kept chain found1 i1)
+    (found, i)
+
+/-- [rime_facts::work::outlasted]:
+    Source: 'crates/rime-facts/src/work.rs', lines 342:0-350:1 -/
+@[reducible]
+def work.outlasted
+  (kept : Slice work.Chain) (chain : work.Chain) : Result Bool := do
+  work.outlasted_loop kept chain false 0#usize
+
+/-- [rime_facts::work::without_outlasted]: loop body 0:
+    Source: 'crates/rime-facts/src/work.rs', lines 373:4-380:5 -/
+@[rust_loop_body]
+def work.without_outlasted_loop.body
+  (chain : work.Chain) (kept : alloc.vec.Vec work.Chain) (held : Std.Usize)
+  (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec work.Chain) × Std.Usize × Std.Usize)
+    ((alloc.vec.Vec work.Chain) × Std.Usize))
+  := do
+  let i1 := alloc.vec.Vec.len kept
+  if i < i1
+  then
+    let survivor ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice work.Chain)
+        kept i
+    let b ← work.Chain.outlasts chain survivor
+    let (kept1, held1) ←
+      if b
+      then ok (kept, held)
+      else
+        do
+        let (_, index_mut_back) ←
+          alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+            work.Chain) kept held
+        let held2 ← held + 1#usize
+        let kept2 := index_mut_back survivor
+        ok (kept2, held2)
+    let i2 ← i + 1#usize
+    ok (cont (kept1, held1, i2))
+  else ok (done (kept, held))
+
+/-- [rime_facts::work::without_outlasted]: loop 0:
+    Source: 'crates/rime-facts/src/work.rs', lines 373:4-380:5 -/
+@[rust_loop]
+def work.without_outlasted_loop
+  (kept : alloc.vec.Vec work.Chain) (chain : work.Chain) (held : Std.Usize)
+  (i : Std.Usize) :
+  Result ((alloc.vec.Vec work.Chain) × Std.Usize)
+  := do
+  loop
+    (fun (kept1, held1, i1) => work.without_outlasted_loop.body chain kept1
+      held1 i1)
+    (kept, held, i)
+
+/-- [rime_facts::work::without_outlasted]:
+    Source: 'crates/rime-facts/src/work.rs', lines 370:0-383:1 -/
+def work.without_outlasted
+  (kept : alloc.vec.Vec work.Chain) (chain : work.Chain) :
+  Result (alloc.vec.Vec work.Chain)
+  := do
+  let (kept1, held) ← work.without_outlasted_loop kept chain 0#usize 0#usize
+  alloc.vec.Vec.truncate alloc.alloc.Global kept1 held
+
+/-- [rime_facts::work::kept_chains]: loop body 0:
+    Source: 'crates/rime-facts/src/work.rs', lines 357:4-364:5
+    Visibility: public -/
+@[rust_loop_body]
+def work.kept_chains_loop.body
+  (chains : Slice work.Chain) (kept : alloc.vec.Vec work.Chain) (c : Std.Usize)
+  :
+  Result (ControlFlow ((alloc.vec.Vec work.Chain) × Std.Usize) (alloc.vec.Vec
+    work.Chain))
+  := do
+  let i := Slice.len chains
+  if c < i
+  then
+    let chain ← Slice.index_usize chains c
+    let s := alloc.vec.Vec.deref kept
+    let b ← work.outlasted s chain
+    let kept1 ←
+      if b
+      then ok kept
+      else
+        do
+        let kept2 ← work.without_outlasted kept chain
+        alloc.vec.Vec.push kept2 chain
+    let c1 ← c + 1#usize
+    ok (cont (kept1, c1))
+  else ok (done kept)
+
+/-- [rime_facts::work::kept_chains]: loop 0:
+    Source: 'crates/rime-facts/src/work.rs', lines 357:4-364:5
+    Visibility: public -/
+@[rust_loop]
+def work.kept_chains_loop
+  (chains : Slice work.Chain) (kept : alloc.vec.Vec work.Chain) (c : Std.Usize)
+  :
+  Result (alloc.vec.Vec work.Chain)
+  := do
+  loop
+    (fun (kept1, c1) => work.kept_chains_loop.body chains kept1 c1)
+    (kept, c)
+
+/-- [rime_facts::work::kept_chains]:
+    Source: 'crates/rime-facts/src/work.rs', lines 354:0-366:1
+    Visibility: public -/
+def work.kept_chains
+  (chains : Slice work.Chain) : Result (alloc.vec.Vec work.Chain) := do
+  let i := Slice.len chains
+  let kept := alloc.vec.Vec.with_capacity work.Chain i
+  work.kept_chains_loop chains kept 0#usize
+
+/-- [rime_facts::work::chain_room]:
+    Source: 'crates/rime-facts/src/work.rs', lines 388:0-396:1
+    Visibility: public -/
+def work.chain_room
+  (count : Option Std.Usize) :
+  Result (core.result.Result (alloc.vec.Vec work.Chain) FactsError)
+  := do
+  match count with
+  | none => ok (core.result.Result.Err FactsError.UnrepresentableChains)
+  | some count1 =>
+    let i ← core.mem.size_of work.Chain
+    let o ← lift (Usize.checked_mul count1 i)
+    match o with
+    | none => ok (core.result.Result.Err FactsError.UnrepresentableChains)
+    | some bytes =>
+      let i1 ← lift (IScalar.hcast .Usize core.num.Isize.MAX)
+      if bytes <= i1
+      then
+        let v := alloc.vec.Vec.with_capacity work.Chain count1
+        ok (core.result.Result.Ok v)
+      else ok (core.result.Result.Err FactsError.UnrepresentableChains)
+
+/-- [rime_facts::work::parallel_chains]:
+    Source: 'crates/rime-facts/src/work.rs', lines 399:0-410:1
+    Visibility: public -/
+def work.parallel_chains
+  (left : Slice work.Chain) (right : Slice work.Chain) :
+  Result (core.result.Result (alloc.vec.Vec work.Chain) FactsError)
+  := do
+  let b ← core.slice.Slice.is_empty left
+  if b
+  then
+    let v ← alloc.slice.Slice.to_vec work.Chain.Insts.CoreCloneClone right
+    ok (core.result.Result.Ok v)
+  else
+    let b1 ← core.slice.Slice.is_empty right
+    if b1
+    then
+      let v ← alloc.slice.Slice.to_vec work.Chain.Insts.CoreCloneClone left
+      ok (core.result.Result.Ok v)
+    else
+      let i := Slice.len left
+      let i1 := Slice.len right
+      let o ← lift (Usize.checked_add i i1)
+      let r ← work.chain_room o
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let val1 ←
+          alloc.vec.Vec.extend_from_slice work.Chain.Insts.CoreCloneClone val
+            left
+        let val2 ←
+          alloc.vec.Vec.extend_from_slice work.Chain.Insts.CoreCloneClone val1
+            right
+        let s := alloc.vec.Vec.deref val2
+        let v ← work.kept_chains s
+        ok (core.result.Result.Ok v)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          (alloc.vec.Vec work.Chain) (core.convert.FromSame FactsError)
+          residual
+
+/-- [rime_facts::work::followed_chains]: loop body 1:
+    Source: 'crates/rime-facts/src/work.rs', lines 425:8-428:9
+    Visibility: public -/
+@[rust_loop_body]
+def work.followed_chains_loop0_loop0.body
+  (first : Slice work.Chain) («then» : Slice work.Chain) (i : Std.Usize)
+  (product : alloc.vec.Vec work.Chain) (j : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec work.Chain) × Std.Usize) (alloc.vec.Vec
+    work.Chain))
+  := do
+  let i1 := Slice.len «then»
+  if j < i1
+  then
+    let c ← Slice.index_usize first i
+    let c1 ← Slice.index_usize «then» j
+    let c2 ← work.Chain.then c c1
+    let product1 ← alloc.vec.Vec.push product c2
+    let j1 ← j + 1#usize
+    ok (cont (product1, j1))
+  else ok (done product)
+
+/-- [rime_facts::work::followed_chains]: loop 1:
+    Source: 'crates/rime-facts/src/work.rs', lines 425:8-428:9
+    Visibility: public -/
+@[rust_loop]
+def work.followed_chains_loop0_loop0
+  (first : Slice work.Chain) («then» : Slice work.Chain)
+  (product : alloc.vec.Vec work.Chain) (i : Std.Usize) (j : Std.Usize) :
+  Result (alloc.vec.Vec work.Chain)
+  := do
+  loop
+    (fun (product1, j1) => work.followed_chains_loop0_loop0.body first «then»
+      i product1 j1)
+    (product, j)
+
+/-- [rime_facts::work::followed_chains]: loop body 0:
+    Source: 'crates/rime-facts/src/work.rs', lines 423:4-430:5
+    Visibility: public -/
+@[rust_loop_body]
+def work.followed_chains_loop0.body
+  (first : Slice work.Chain) («then» : Slice work.Chain)
+  (product : alloc.vec.Vec work.Chain) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec work.Chain) × Std.Usize) (alloc.vec.Vec
+    work.Chain))
+  := do
+  let i1 := Slice.len first
+  if i < i1
+  then
+    let product1 ←
+      work.followed_chains_loop0_loop0 first «then» product i 0#usize
+    let i2 ← i + 1#usize
+    ok (cont (product1, i2))
+  else ok (done product)
+
+/-- [rime_facts::work::followed_chains]: loop 0:
+    Source: 'crates/rime-facts/src/work.rs', lines 423:4-430:5
+    Visibility: public -/
+@[rust_loop]
+def work.followed_chains_loop0
+  (first : Slice work.Chain) («then» : Slice work.Chain)
+  (product : alloc.vec.Vec work.Chain) (i : Std.Usize) :
+  Result (alloc.vec.Vec work.Chain)
+  := do
+  loop
+    (fun (product1, i1) => work.followed_chains_loop0.body first «then»
+      product1 i1)
+    (product, i)
+
+/-- [rime_facts::work::followed_chains]:
+    Source: 'crates/rime-facts/src/work.rs', lines 414:0-432:1
+    Visibility: public -/
+def work.followed_chains
+  (first : Slice work.Chain) («then» : Slice work.Chain) :
+  Result (core.result.Result (alloc.vec.Vec work.Chain) FactsError)
+  := do
+  let b ← core.slice.Slice.is_empty first
+  if b
+  then
+    let v ← alloc.slice.Slice.to_vec work.Chain.Insts.CoreCloneClone «then»
+    ok (core.result.Result.Ok v)
+  else
+    let b1 ← core.slice.Slice.is_empty «then»
+    if b1
+    then
+      let v ← alloc.slice.Slice.to_vec work.Chain.Insts.CoreCloneClone first
+      ok (core.result.Result.Ok v)
+    else
+      let i := Slice.len first
+      let i1 := Slice.len «then»
+      let o ← lift (Usize.checked_mul i i1)
+      let r ← work.chain_room o
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let product ← work.followed_chains_loop0 first «then» val 0#usize
+        let s := alloc.vec.Vec.deref product
+        let v ← work.kept_chains s
+        ok (core.result.Result.Ok v)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          (alloc.vec.Vec work.Chain) (core.convert.FromSame FactsError)
+          residual
+
+/-- [rime_facts::work::read_at]:
+    Source: 'crates/rime-facts/src/work.rs', lines 435:0-437:1 -/
+def work.read_at (reads : Slice F64) (i : Std.Usize) : Result F64 := do
+  let i1 := Slice.len reads
+  if i < i1
+  then Slice.index_usize reads i
+  else ok (F64.ofBits 0#64)
+
+/-- [rime_facts::work::by_buffer_add]: loop body 0:
+    Source: 'crates/rime-facts/src/work.rs', lines 449:4-452:5
+    Visibility: public -/
+@[rust_loop_body]
+def work.by_buffer_add_loop.body
+  (left : Slice F64) (right : Slice F64) (len : Std.Usize)
+  (out : alloc.vec.Vec F64) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec F64) × Std.Usize) (alloc.vec.Vec F64))
+  := do
+  if i < len
+  then
+    let fl ← work.read_at left i
+    let fl1 ← work.read_at right i
+    let out1 ← alloc.vec.Vec.push out (IEEEFloat.add fl fl1)
+    let i1 ← i + 1#usize
+    ok (cont (out1, i1))
+  else ok (done out)
+
+/-- [rime_facts::work::by_buffer_add]: loop 0:
+    Source: 'crates/rime-facts/src/work.rs', lines 449:4-452:5
+    Visibility: public -/
+@[rust_loop]
+def work.by_buffer_add_loop
+  (left : Slice F64) (right : Slice F64) (len : Std.Usize)
+  (out : alloc.vec.Vec F64) (i : Std.Usize) :
+  Result (alloc.vec.Vec F64)
+  := do
+  loop
+    (fun (out1, i1) => work.by_buffer_add_loop.body left right len out1 i1)
+    (out, i)
+
+/-- [rime_facts::work::by_buffer_add]:
+    Source: 'crates/rime-facts/src/work.rs', lines 439:0-454:1
+    Visibility: public -/
+def work.by_buffer_add
+  (left : Slice F64) (right : Slice F64) : Result (alloc.vec.Vec F64) := do
+  let b ← core.slice.Slice.is_empty left
+  if b
+  then alloc.slice.Slice.to_vec core.clone.CloneF64 right
+  else
+    let b1 ← core.slice.Slice.is_empty right
+    if b1
+    then alloc.slice.Slice.to_vec core.clone.CloneF64 left
+    else
+      let i := Slice.len left
+      let i1 := Slice.len right
+      let len ← lift (core.cmp.impls.OrdUsize.max i i1)
+      let out := alloc.vec.Vec.with_capacity F64 len
+      work.by_buffer_add_loop left right len out 0#usize
+
+/-- [rime_facts::work::exceeding]:
+    Source: 'crates/rime-facts/src/work.rs', lines 485:0-487:1 -/
+def work.exceeding (best : F64) (read : F64) : Result F64 := do
+  if read > best
+  then ok read
+  else ok best
+
+/-- [rime_facts::work::read_maximum]: loop body 0:
+    Source: 'crates/rime-facts/src/work.rs', lines 477:4-480:5 -/
+@[rust_loop_body]
+def work.read_maximum_loop.body
+  (works : Slice work.Work) (i : Std.Usize) (best : F64) (w : Std.Usize) :
+  Result (ControlFlow (F64 × Std.Usize) F64)
+  := do
+  let i1 := Slice.len works
+  if w < i1
+  then
+    let w1 ← Slice.index_usize works w
+    let s := alloc.vec.Vec.deref w1.device_reads
+    let fl ← work.read_at s i
+    let best1 ← work.exceeding best fl
+    let w2 ← w + 1#usize
+    ok (cont (best1, w2))
+  else ok (done best)
+
+/-- [rime_facts::work::read_maximum]: loop 0:
+    Source: 'crates/rime-facts/src/work.rs', lines 477:4-480:5 -/
+@[rust_loop]
+def work.read_maximum_loop
+  (works : Slice work.Work) (i : Std.Usize) (best : F64) (w : Std.Usize) :
+  Result F64
+  := do
+  loop
+    (fun (best1, w1) => work.read_maximum_loop.body works i best1 w1)
+    (best, w)
+
+/-- [rime_facts::work::read_maximum]:
+    Source: 'crates/rime-facts/src/work.rs', lines 474:0-482:1 -/
+def work.read_maximum
+  (works : Slice work.Work) (i : Std.Usize) : Result F64 := do
+  let w ← Slice.index_usize works 0#usize
+  let s := alloc.vec.Vec.deref w.device_reads
+  let best ← work.read_at s i
+  work.read_maximum_loop works i best 1#usize
+
+/-- [rime_facts::work::read_maxima]: loop body 0:
+    Source: 'crates/rime-facts/src/work.rs', lines 460:4-463:5 -/
+@[rust_loop_body]
+def work.read_maxima_loop0.body
+  (works : Slice work.Work) (len : Std.Usize) (w : Std.Usize) :
+  Result (ControlFlow (Std.Usize × Std.Usize) Std.Usize)
+  := do
+  let i := Slice.len works
+  if w < i
+  then
+    let w1 ← Slice.index_usize works w
+    let i1 := alloc.vec.Vec.len w1.device_reads
+    let len1 ← lift (core.cmp.impls.OrdUsize.max len i1)
+    let w2 ← w + 1#usize
+    ok (cont (len1, w2))
+  else ok (done len)
+
+/-- [rime_facts::work::read_maxima]: loop 0:
+    Source: 'crates/rime-facts/src/work.rs', lines 460:4-463:5 -/
+@[rust_loop]
+def work.read_maxima_loop0
+  (works : Slice work.Work) (len : Std.Usize) (w : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun (len1, w1) => work.read_maxima_loop0.body works len1 w1)
+    (len, w)
+
+/-- [rime_facts::work::read_maxima]: loop body 1:
+    Source: 'crates/rime-facts/src/work.rs', lines 466:4-469:5 -/
+@[rust_loop_body]
+def work.read_maxima_loop1.body
+  (works : Slice work.Work) (len : Std.Usize) (out : alloc.vec.Vec F64)
+  (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec F64) × Std.Usize) (alloc.vec.Vec F64))
+  := do
+  if i < len
+  then
+    let fl ← work.read_maximum works i
+    let out1 ← alloc.vec.Vec.push out fl
+    let i1 ← i + 1#usize
+    ok (cont (out1, i1))
+  else ok (done out)
+
+/-- [rime_facts::work::read_maxima]: loop 1:
+    Source: 'crates/rime-facts/src/work.rs', lines 466:4-469:5 -/
+@[rust_loop]
+def work.read_maxima_loop1
+  (works : Slice work.Work) (len : Std.Usize) (out : alloc.vec.Vec F64)
+  (i : Std.Usize) :
+  Result (alloc.vec.Vec F64)
+  := do
+  loop
+    (fun (out1, i1) => work.read_maxima_loop1.body works len out1 i1)
+    (out, i)
+
+/-- [rime_facts::work::read_maxima]:
+    Source: 'crates/rime-facts/src/work.rs', lines 457:0-471:1 -/
+def work.read_maxima
+  (works : Slice work.Work) : Result (alloc.vec.Vec F64) := do
+  let len ← work.read_maxima_loop0 works 0#usize 0#usize
+  let out := alloc.vec.Vec.with_capacity F64 len
+  work.read_maxima_loop1 works len out 0#usize
+
+/-- [rime_facts::work::repeated_reads]: loop body 0:
+    Source: 'crates/rime-facts/src/work.rs', lines 492:4-495:5 -/
+@[rust_loop_body]
+def work.repeated_reads_loop.body
+  (reads : Slice F64) (count : F64) (out : alloc.vec.Vec F64) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec F64) × Std.Usize) (alloc.vec.Vec F64))
+  := do
+  let i1 := Slice.len reads
+  if i < i1
+  then
+    let fl ← Slice.index_usize reads i
+    let out1 ← alloc.vec.Vec.push out (IEEEFloat.mul fl count)
+    let i2 ← i + 1#usize
+    ok (cont (out1, i2))
+  else ok (done out)
+
+/-- [rime_facts::work::repeated_reads]: loop 0:
+    Source: 'crates/rime-facts/src/work.rs', lines 492:4-495:5 -/
+@[rust_loop]
+def work.repeated_reads_loop
+  (reads : Slice F64) (count : F64) (out : alloc.vec.Vec F64) (i : Std.Usize) :
+  Result (alloc.vec.Vec F64)
+  := do
+  loop
+    (fun (out1, i1) => work.repeated_reads_loop.body reads count out1 i1)
+    (out, i)
+
+/-- [rime_facts::work::repeated_reads]:
+    Source: 'crates/rime-facts/src/work.rs', lines 489:0-497:1 -/
+def work.repeated_reads
+  (reads : Slice F64) (count : F64) : Result (alloc.vec.Vec F64) := do
+  let i := Slice.len reads
+  let out := alloc.vec.Vec.with_capacity F64 i
+  work.repeated_reads_loop reads count out 0#usize
+
+/-- [rime_facts::work::repeated_chains]: loop body 0:
+    Source: 'crates/rime-facts/src/work.rs', lines 502:4-505:5 -/
+@[rust_loop_body]
+def work.repeated_chains_loop.body
+  (chains : Slice work.Chain) (count : F64) (out : alloc.vec.Vec work.Chain)
+  (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec work.Chain) × Std.Usize) (alloc.vec.Vec
+    work.Chain))
+  := do
+  let i1 := Slice.len chains
+  if i < i1
+  then
+    let c ← Slice.index_usize chains i
+    let c1 ← work.Chain.times c count
+    let out1 ← alloc.vec.Vec.push out c1
+    let i2 ← i + 1#usize
+    ok (cont (out1, i2))
+  else ok (done out)
+
+/-- [rime_facts::work::repeated_chains]: loop 0:
+    Source: 'crates/rime-facts/src/work.rs', lines 502:4-505:5 -/
+@[rust_loop]
+def work.repeated_chains_loop
+  (chains : Slice work.Chain) (count : F64) (out : alloc.vec.Vec work.Chain)
+  (i : Std.Usize) :
+  Result (alloc.vec.Vec work.Chain)
+  := do
+  loop
+    (fun (out1, i1) => work.repeated_chains_loop.body chains count out1 i1)
+    (out, i)
+
+/-- [rime_facts::work::repeated_chains]:
+    Source: 'crates/rime-facts/src/work.rs', lines 499:0-507:1 -/
+def work.repeated_chains
+  (chains : Slice work.Chain) (count : F64) :
+  Result (alloc.vec.Vec work.Chain)
+  := do
+  let i := Slice.len chains
+  let out := alloc.vec.Vec.with_capacity work.Chain i
+  work.repeated_chains_loop chains count out 0#usize
+
 /-- [rime_facts::work::{rime_facts::work::ScalarWork}::issued]:
     Source: 'crates/rime-facts/src/work.rs', lines 541:4-550:5
     Visibility: public -/
@@ -2558,6 +3278,251 @@ def work.ScalarWork.issued (self : work.ScalarWork) : Result F64 := do
     (IEEEFloat.add (IEEEFloat.add self.operations self.conversions)
     self.integer_operations) self.integer_multiply_adds) self.exponentials)
     self.shuffles) self.control) self.issue_excess)
+
+/-- [rime_facts::work::{impl core::clone::Clone for rime_facts::work::Work}::clone]:
+    Source: 'crates/rime-facts/src/work.rs', lines 554:16-554:21
+    Visibility: public -/
+def work.Work.Insts.CoreCloneClone.clone
+  (self : work.Work) : Result work.Work := do
+  let fl ← lift (core.clone.impls.CloneF64.clone self.flops)
+  let fl1 ← lift (core.clone.impls.CloneF64.clone self.operations)
+  let fl2 ← lift (core.clone.impls.CloneF64.clone self.exponentials)
+  let fl3 ← lift (core.clone.impls.CloneF64.clone self.conversions)
+  let fl4 ← lift (core.clone.impls.CloneF64.clone self.device_bytes)
+  let fl5 ← lift (core.clone.impls.CloneF64.clone self.l2_bytes)
+  let v ← alloc.vec.CloneVec.clone core.clone.CloneF64 self.device_reads
+  let fl6 ← lift (core.clone.impls.CloneF64.clone self.shared_bytes)
+  let fl7 ← lift (core.clone.impls.CloneF64.clone self.tf32_flops)
+  let fl8 ← lift (core.clone.impls.CloneF64.clone self.span)
+  let fl9 ← lift (core.clone.impls.CloneF64.clone self.fp8_flops)
+  let fl10 ← lift (core.clone.impls.CloneF64.clone self.nvfp4_flops)
+  let fl11 ← lift (core.clone.impls.CloneF64.clone self.nvfp4_k96_flops)
+  let fl12 ← lift (core.clone.impls.CloneF64.clone self.kernels)
+  let fl13 ← lift (core.clone.impls.CloneF64.clone self.kept_bytes)
+  let fl14 ← lift (core.clone.impls.CloneF64.clone self.integer_operations)
+  let fl15 ←
+    lift (core.clone.impls.CloneF64.clone self.integer_multiply_adds)
+  let fl16 ← lift (core.clone.impls.CloneF64.clone self.unpriced_operations)
+  let fl17 ← lift (core.clone.impls.CloneF64.clone self.fused_multiply_adds)
+  let fl18 ← lift (core.clone.impls.CloneF64.clone self.issue_excess)
+  let fl19 ← lift (core.clone.impls.CloneF64.clone self.shuffles)
+  let fl20 ← lift (core.clone.impls.CloneF64.clone self.global_reductions)
+  let fl21 ← lift (core.clone.impls.CloneF64.clone self.partial_reductions)
+  let fl22 ← lift (core.clone.impls.CloneF64.clone self.whole_reductions)
+  let fl23 ← lift (core.clone.impls.CloneF64.clone self.pair_reductions)
+  let fl24 ← lift (core.clone.impls.CloneF64.clone self.quad_reductions)
+  let fl25 ← lift (core.clone.impls.CloneF64.clone self.bulk_reductions)
+  let fl26 ← lift (core.clone.impls.CloneF64.clone self.control)
+  let v1 ←
+    alloc.vec.CloneVec.clone work.Chain.Insts.CoreCloneClone self.chains
+  ok
+    {
+      flops := fl,
+      operations := fl1,
+      exponentials := fl2,
+      conversions := fl3,
+      device_bytes := fl4,
+      l2_bytes := fl5,
+      device_reads := v,
+      shared_bytes := fl6,
+      tf32_flops := fl7,
+      span := fl8,
+      fp8_flops := fl9,
+      nvfp4_flops := fl10,
+      nvfp4_k96_flops := fl11,
+      kernels := fl12,
+      kept_bytes := fl13,
+      integer_operations := fl14,
+      integer_multiply_adds := fl15,
+      unpriced_operations := fl16,
+      fused_multiply_adds := fl17,
+      issue_excess := fl18,
+      shuffles := fl19,
+      global_reductions := fl20,
+      partial_reductions := fl21,
+      whole_reductions := fl22,
+      pair_reductions := fl23,
+      quad_reductions := fl24,
+      bulk_reductions := fl25,
+      control := fl26,
+      chains := v1
+    }
+
+/-- [rime_facts::work::{impl core::default::Default for rime_facts::work::Work}::default]:
+    Source: 'crates/rime-facts/src/work.rs', lines 554:34-554:41
+    Visibility: public -/
+def work.Work.Insts.CoreDefaultDefault.default : Result work.Work := do
+  let fl ← F64.Insts.CoreDefaultDefault.default
+  let v ← alloc.vec.Vec.Insts.CoreDefaultDefault.default F64
+  let v1 ← alloc.vec.Vec.Insts.CoreDefaultDefault.default work.Chain
+  ok
+    {
+      flops := fl,
+      operations := fl,
+      exponentials := fl,
+      conversions := fl,
+      device_bytes := fl,
+      l2_bytes := fl,
+      device_reads := v,
+      shared_bytes := fl,
+      tf32_flops := fl,
+      span := fl,
+      fp8_flops := fl,
+      nvfp4_flops := fl,
+      nvfp4_k96_flops := fl,
+      kernels := fl,
+      kept_bytes := fl,
+      integer_operations := fl,
+      integer_multiply_adds := fl,
+      unpriced_operations := fl,
+      fused_multiply_adds := fl,
+      issue_excess := fl,
+      shuffles := fl,
+      global_reductions := fl,
+      partial_reductions := fl,
+      whole_reductions := fl,
+      pair_reductions := fl,
+      quad_reductions := fl,
+      bulk_reductions := fl,
+      control := fl,
+      chains := v1
+    }
+
+/-- [rime_facts::work::{rime_facts::work::Work}::joined]:
+    Source: 'crates/rime-facts/src/work.rs', lines 588:4-620:5 -/
+def work.Work.joined
+  (self : work.Work) (other : work.Work) (chains : alloc.vec.Vec work.Chain) :
+  Result work.Work
+  := do
+  let s := alloc.vec.Vec.deref self.device_reads
+  let s1 := alloc.vec.Vec.deref other.device_reads
+  let v ← work.by_buffer_add s s1
+  let fl ← F64.Insts.Rime_factsWorkSettled.larger self.span other.span
+  ok
+    {
+      flops := (IEEEFloat.add self.flops other.flops),
+      operations := (IEEEFloat.add self.operations other.operations),
+      exponentials := (IEEEFloat.add self.exponentials other.exponentials),
+      conversions := (IEEEFloat.add self.conversions other.conversions),
+      device_bytes := (IEEEFloat.add self.device_bytes other.device_bytes),
+      l2_bytes := (IEEEFloat.add self.l2_bytes other.l2_bytes),
+      device_reads := v,
+      shared_bytes := (IEEEFloat.add self.shared_bytes other.shared_bytes),
+      tf32_flops := (IEEEFloat.add self.tf32_flops other.tf32_flops),
+      span := fl,
+      fp8_flops := (IEEEFloat.add self.fp8_flops other.fp8_flops),
+      nvfp4_flops := (IEEEFloat.add self.nvfp4_flops other.nvfp4_flops),
+      nvfp4_k96_flops :=
+        (IEEEFloat.add self.nvfp4_k96_flops other.nvfp4_k96_flops),
+      kernels := (IEEEFloat.add self.kernels other.kernels),
+      kept_bytes := (IEEEFloat.add self.kept_bytes other.kept_bytes),
+      integer_operations :=
+        (IEEEFloat.add self.integer_operations other.integer_operations),
+      integer_multiply_adds :=
+        (IEEEFloat.add self.integer_multiply_adds other.integer_multiply_adds),
+      unpriced_operations :=
+        (IEEEFloat.add self.unpriced_operations other.unpriced_operations),
+      fused_multiply_adds :=
+        (IEEEFloat.add self.fused_multiply_adds other.fused_multiply_adds),
+      issue_excess := (IEEEFloat.add self.issue_excess other.issue_excess),
+      shuffles := (IEEEFloat.add self.shuffles other.shuffles),
+      global_reductions :=
+        (IEEEFloat.add self.global_reductions other.global_reductions),
+      partial_reductions :=
+        (IEEEFloat.add self.partial_reductions other.partial_reductions),
+      whole_reductions :=
+        (IEEEFloat.add self.whole_reductions other.whole_reductions),
+      pair_reductions :=
+        (IEEEFloat.add self.pair_reductions other.pair_reductions),
+      quad_reductions :=
+        (IEEEFloat.add self.quad_reductions other.quad_reductions),
+      bulk_reductions :=
+        (IEEEFloat.add self.bulk_reductions other.bulk_reductions),
+      control := (IEEEFloat.add self.control other.control),
+      chains
+    }
+
+/-- [rime_facts::work::{rime_facts::work::Work}::add_parallel]:
+    Source: 'crates/rime-facts/src/work.rs', lines 622:4-624:5
+    Visibility: public -/
+def work.Work.add_parallel
+  (self : work.Work) (other : work.Work) :
+  Result (core.result.Result work.Work FactsError)
+  := do
+  let s := alloc.vec.Vec.deref self.chains
+  let s1 := alloc.vec.Vec.deref other.chains
+  let r ← work.parallel_chains s s1
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let w ← work.Work.joined self other val
+    ok (core.result.Result.Ok w)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      work.Work (core.convert.FromSame FactsError) residual
+
+/-- [rime_facts::work::{rime_facts::work::Work}::then]:
+    Source: 'crates/rime-facts/src/work.rs', lines 626:4-628:5
+    Visibility: public -/
+def work.Work.then
+  (self : work.Work) (other : work.Work) :
+  Result (core.result.Result work.Work FactsError)
+  := do
+  let s := alloc.vec.Vec.deref self.chains
+  let s1 := alloc.vec.Vec.deref other.chains
+  let r ← work.followed_chains s s1
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let w ← work.Work.joined self other val
+    ok (core.result.Result.Ok w)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      work.Work (core.convert.FromSame FactsError) residual
+
+/-- [rime_facts::work::{rime_facts::work::Work}::repeated]:
+    Source: 'crates/rime-facts/src/work.rs', lines 630:4-662:5
+    Visibility: public -/
+def work.Work.repeated
+  (self : work.Work) (count : F64) : Result work.Work := do
+  let s := alloc.vec.Vec.deref self.device_reads
+  let v ← work.repeated_reads s count
+  let s1 := alloc.vec.Vec.deref self.chains
+  let v1 ← work.repeated_chains s1 count
+  ok
+    {
+      self
+        with
+        flops := (IEEEFloat.mul self.flops count),
+        operations := (IEEEFloat.mul self.operations count),
+        exponentials := (IEEEFloat.mul self.exponentials count),
+        conversions := (IEEEFloat.mul self.conversions count),
+        device_bytes := (IEEEFloat.mul self.device_bytes count),
+        l2_bytes := (IEEEFloat.mul self.l2_bytes count),
+        device_reads := v,
+        shared_bytes := (IEEEFloat.mul self.shared_bytes count),
+        tf32_flops := (IEEEFloat.mul self.tf32_flops count),
+        span := (IEEEFloat.mul self.span count),
+        fp8_flops := (IEEEFloat.mul self.fp8_flops count),
+        nvfp4_flops := (IEEEFloat.mul self.nvfp4_flops count),
+        nvfp4_k96_flops := (IEEEFloat.mul self.nvfp4_k96_flops count),
+        kept_bytes := (IEEEFloat.mul self.kept_bytes count),
+        integer_operations := (IEEEFloat.mul self.integer_operations count),
+        integer_multiply_adds :=
+          (IEEEFloat.mul self.integer_multiply_adds count),
+        unpriced_operations := (IEEEFloat.mul self.unpriced_operations count),
+        fused_multiply_adds := (IEEEFloat.mul self.fused_multiply_adds count),
+        issue_excess := (IEEEFloat.mul self.issue_excess count),
+        shuffles := (IEEEFloat.mul self.shuffles count),
+        global_reductions := (IEEEFloat.mul self.global_reductions count),
+        partial_reductions := (IEEEFloat.mul self.partial_reductions count),
+        whole_reductions := (IEEEFloat.mul self.whole_reductions count),
+        pair_reductions := (IEEEFloat.mul self.pair_reductions count),
+        quad_reductions := (IEEEFloat.mul self.quad_reductions count),
+        bulk_reductions := (IEEEFloat.mul self.bulk_reductions count),
+        control := (IEEEFloat.mul self.control count),
+        chains := v1
+    }
 
 /-- [rime_facts::work::{rime_facts::work::Work}::scalars]:
     Source: 'crates/rime-facts/src/work.rs', lines 665:4-692:5
@@ -2590,6 +3555,122 @@ def work.Work.scalars (self : work.Work) : Result work.ScalarWork := do
       bulk_reductions := self.bulk_reductions,
       control := self.control
     }
+
+/-- [rime_facts::work::{rime_facts::work::Work}::issued]:
+    Source: 'crates/rime-facts/src/work.rs', lines 694:4-696:5
+    Visibility: public -/
+def work.Work.issued (self : work.Work) : Result F64 := do
+  let sw ← work.Work.scalars self
+  work.ScalarWork.issued sw
+
+/-- [rime_facts::work::{rime_facts::work::Work}::widened]:
+    Source: 'crates/rime-facts/src/work.rs', lines 735:4-766:5 -/
+def work.Work.widened
+  (self : work.Work) (other : work.Work) :
+  Result (core.result.Result work.Work FactsError)
+  := do
+  let fl ← F64.Insts.Rime_factsWorkSettled.larger self.flops other.flops
+  let fl1 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.operations other.operations
+  let fl2 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.exponentials other.exponentials
+  let fl3 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.conversions other.conversions
+  let fl4 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.device_bytes other.device_bytes
+  let fl5 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.l2_bytes other.l2_bytes
+  let fl6 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.shared_bytes other.shared_bytes
+  let fl7 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.tf32_flops other.tf32_flops
+  let fl8 ← F64.Insts.Rime_factsWorkSettled.larger self.span other.span
+  let fl9 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.fp8_flops other.fp8_flops
+  let fl10 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.nvfp4_flops other.nvfp4_flops
+  let fl11 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.nvfp4_k96_flops
+      other.nvfp4_k96_flops
+  let fl12 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.kernels other.kernels
+  let fl13 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.kept_bytes other.kept_bytes
+  let fl14 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.integer_operations
+      other.integer_operations
+  let fl15 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.integer_multiply_adds
+      other.integer_multiply_adds
+  let fl16 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.unpriced_operations
+      other.unpriced_operations
+  let fl17 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.fused_multiply_adds
+      other.fused_multiply_adds
+  let fl18 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.shuffles other.shuffles
+  let fl19 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.global_reductions
+      other.global_reductions
+  let fl20 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.partial_reductions
+      other.partial_reductions
+  let fl21 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.whole_reductions
+      other.whole_reductions
+  let fl22 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.pair_reductions
+      other.pair_reductions
+  let fl23 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.quad_reductions
+      other.quad_reductions
+  let fl24 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.bulk_reductions
+      other.bulk_reductions
+  let fl25 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.control other.control
+  let s := alloc.vec.Vec.deref self.chains
+  let s1 := alloc.vec.Vec.deref other.chains
+  let r ← work.parallel_chains s s1
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    ok (core.result.Result.Ok
+      {
+        self
+          with
+          flops := fl,
+          operations := fl1,
+          exponentials := fl2,
+          conversions := fl3,
+          device_bytes := fl4,
+          l2_bytes := fl5,
+          shared_bytes := fl6,
+          tf32_flops := fl7,
+          span := fl8,
+          fp8_flops := fl9,
+          nvfp4_flops := fl10,
+          nvfp4_k96_flops := fl11,
+          kernels := fl12,
+          kept_bytes := fl13,
+          integer_operations := fl14,
+          integer_multiply_adds := fl15,
+          unpriced_operations := fl16,
+          fused_multiply_adds := fl17,
+          shuffles := fl18,
+          global_reductions := fl19,
+          partial_reductions := fl20,
+          whole_reductions := fl21,
+          pair_reductions := fl22,
+          quad_reductions := fl23,
+          bulk_reductions := fl24,
+          control := fl25,
+          chains := val
+      })
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      work.Work (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::{rime_facts::work::Work}::scaled_per_program]:
     Source: 'crates/rime-facts/src/work.rs', lines 769:4-802:5
@@ -2658,6 +3739,83 @@ def work.Work.scaled_per_program
         control := fl22,
         chains := v1
     }
+
+/-- [rime_facts::work::most_works]: loop body 0:
+    Source: 'crates/rime-facts/src/work.rs', lines 818:4-828:1
+    Visibility: public -/
+@[rust_loop_body]
+def work.most_works_loop.body
+  (works : Slice work.Work) (acc : work.Work) (max_issued : F64)
+  (next : Std.Usize) :
+  Result (ControlFlow (work.Work × F64 × Std.Usize) (core.result.Result
+    work.Work FactsError))
+  := do
+  let i := Slice.len works
+  if next < i
+  then
+    let w ← Slice.index_usize works next
+    let next1 ← next + 1#usize
+    let r ← work.Work.widened acc w
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let fl ← work.Work.issued w
+      let max_issued1 ← F64.Insts.Rime_factsWorkSettled.larger max_issued fl
+      ok (cont (val, max_issued1, next1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          work.Work (core.convert.FromSame FactsError) residual
+      ok (done r1)
+  else
+    let v ← work.read_maxima works
+    let fl ← work.Work.issued { acc with device_reads := v }
+    let fl1 ←
+      F64.Insts.Rime_factsWorkSettled.larger (IEEEFloat.sub fl max_issued)
+        (F64.ofBits 0#64)
+    ok (done (core.result.Result.Ok
+      { acc with device_reads := v, issue_excess := fl1 }))
+
+/-- [rime_facts::work::most_works]: loop 0:
+    Source: 'crates/rime-facts/src/work.rs', lines 818:4-828:1
+    Visibility: public -/
+@[rust_loop]
+def work.most_works_loop
+  (works : Slice work.Work) (acc : work.Work) (max_issued : F64)
+  (next : Std.Usize) :
+  Result (core.result.Result work.Work FactsError)
+  := do
+  loop
+    (fun (acc1, max_issued1, next1) => work.most_works_loop.body works acc1
+      max_issued1 next1)
+    (acc, max_issued, next)
+
+/-- [rime_facts::work::most_works]:
+    Source: 'crates/rime-facts/src/work.rs', lines 805:0-828:1
+    Visibility: public -/
+def work.most_works
+  (works : Slice work.Work) :
+  Result (core.result.Result work.Work FactsError)
+  := do
+  let b ← core.slice.Slice.is_empty works
+  if b
+  then
+    let w ← work.Work.Insts.CoreDefaultDefault.default
+    ok (core.result.Result.Ok w)
+  else
+    let first ← Slice.index_usize works 0#usize
+    let v ←
+      alloc.vec.CloneVec.clone work.Chain.Insts.CoreCloneClone first.chains
+    let w ← work.Work.Insts.CoreCloneClone.clone first
+    let max_issued ← work.Work.issued first
+    work.most_works_loop works
+      {
+        w
+          with
+          device_reads := (alloc.vec.Vec.new F64),
+          issue_excess := (F64.ofBits 0#64),
+          chains := v
+      } max_issued 1#usize
 
 /-- [rime_facts::work::stated]:
     Source: 'crates/rime-facts/src/work.rs', lines 878:0-886:1 -/

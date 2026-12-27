@@ -44,6 +44,20 @@ axiom
     Result (core.num.nonzero.NonZero Std.U64
     core.num.niche_types.NonZeroU64Inner)
 
+/-- [core::default::{impl core::default::Default for f64}::default]:
+    Source: '/rustc/library/core/src/default.rs', lines 157:12-157:30; this code is generated from a macro invocation at: '/rustc/library/core/src/default.rs', lines 185:0-185:67
+    Name pattern: [core::default::{core::default::Default<f64>}::default]
+    Visibility: public -/
+@[rust_fun "core::default::{core::default::Default<f64>}::default"]
+axiom F64.Insts.CoreDefaultDefault.default : Result F64
+
+/-- [core::mem::size_of]:
+    Source: '/rustc/library/core/src/mem/mod.rs', lines 375:0-375:34
+    Name pattern: [core::mem::size_of]
+    Visibility: public -/
+@[rust_fun "core::mem::size_of"]
+axiom core.mem.size_of (T : Type _) : Result Std.Usize
+
 /-- [core::f64::{f64}::INFINITY]
     Source: '/rustc/library/core/src/num/float_macros.rs', lines 156:4-156:28; this code is generated from a macro invocation at: '/rustc/library/core/src/num/f64.rs', lines 407:4-428:5
     Name pattern: [core::f64::{f64}::INFINITY]
@@ -100,6 +114,33 @@ axiom core.num.niche_types.NonZeroU64Inner.Insts.CoreCloneClone.clone
   :
   core.num.niche_types.NonZeroU64Inner → Result
     core.num.niche_types.NonZeroU64Inner
+
+/-- [core::num::nonzero::{impl core::cmp::PartialOrd<core::num::nonzero::NonZero<T, Clause0_NonZeroInner>> for core::num::nonzero::NonZero<T, Clause0_NonZeroInner>}::le]:
+    Source: '/rustc/library/core/src/num/nonzero.rs', lines 234:4-234:38
+    Name pattern: [core::num::nonzero::{core::cmp::PartialOrd<core::num::nonzero::NonZero<@T, @Clause0_NonZeroInner>, core::num::nonzero::NonZero<@T, @Clause0_NonZeroInner>>}::le]
+    Visibility: public -/
+@[rust_fun
+  "core::num::nonzero::{core::cmp::PartialOrd<core::num::nonzero::NonZero<@T, @Clause0_NonZeroInner>, core::num::nonzero::NonZero<@T, @Clause0_NonZeroInner>>}::le"]
+axiom core.num.nonzero.NonZero.Insts.CoreCmpPartialOrdNonZero.le
+  {T : Type _} {Clause0_NonZeroInner : Type _} (ZeroablePrimitiveInst :
+  core.num.nonzero.ZeroablePrimitive T Clause0_NonZeroInner) (cmpPartialOrdInst
+  : core.cmp.PartialOrd T T) :
+  core.num.nonzero.NonZero T Clause0_NonZeroInner → core.num.nonzero.NonZero
+    T Clause0_NonZeroInner → Result Bool
+
+/-- [core::num::nonzero::{impl core::cmp::Ord for core::num::nonzero::NonZero<T, Clause0_NonZeroInner>}::min]:
+    Source: '/rustc/library/core/src/num/nonzero.rs', lines 269:4-269:37
+    Name pattern: [core::num::nonzero::{core::cmp::Ord<core::num::nonzero::NonZero<@T, @Clause0_NonZeroInner>>}::min]
+    Visibility: public -/
+@[rust_fun
+  "core::num::nonzero::{core::cmp::Ord<core::num::nonzero::NonZero<@T, @Clause0_NonZeroInner>>}::min"]
+axiom core.num.nonzero.NonZero.Insts.CoreCmpOrd.min
+  {T : Type _} {Clause0_NonZeroInner : Type _} (ZeroablePrimitiveInst :
+  core.num.nonzero.ZeroablePrimitive T Clause0_NonZeroInner) (cmpOrdInst :
+  core.cmp.Ord T) :
+  core.num.nonzero.NonZero T Clause0_NonZeroInner → core.num.nonzero.NonZero
+    T Clause0_NonZeroInner → Result (core.num.nonzero.NonZero T
+    Clause0_NonZeroInner)
 
 /-- [core::num::nonzero::{core::num::nonzero::NonZero<T, Clause0_NonZeroInner>}::get]:
     Source: '/rustc/library/core/src/num/nonzero.rs', lines 614:4-614:31
@@ -175,6 +216,24 @@ axiom core.option.Option.Insts.CoreOpsTry_traitTry.branch
 axiom
   core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
   (T : Type _) : Option Never → Result (Option T)
+
+/-- [alloc::vec::{alloc::vec::Vec<T>}::truncate]:
+    Source: '/rustc/library/alloc/src/vec/mod.rs', lines 1736:4-1736:42
+    Name pattern: [alloc::vec::{alloc::vec::Vec<@T>}::truncate]
+    Visibility: public -/
+@[rust_fun "alloc::vec::{alloc::vec::Vec<@T>}::truncate"]
+axiom alloc.vec.Vec.truncate
+  {T : Type _} (A : Type _) :
+  alloc.vec.Vec T → Std.Usize → Result (alloc.vec.Vec T)
+
+/-- [alloc::vec::{impl core::default::Default for alloc::vec::Vec<T>}::default]:
+    Source: '/rustc/library/alloc/src/vec/mod.rs', lines 4616:4-4616:26
+    Name pattern: [alloc::vec::{core::default::Default<alloc::vec::Vec<@T>>}::default]
+    Visibility: public -/
+@[rust_fun
+  "alloc::vec::{core::default::Default<alloc::vec::Vec<@T>>}::default"]
+axiom alloc.vec.Vec.Insts.CoreDefaultDefault.default
+  (T : Type _) : Result (alloc.vec.Vec T)
 
 /-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::is_tpu]:
     Source: 'crates/rime-facts/src/catalog.rs', lines 905:4-907:5

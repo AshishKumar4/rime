@@ -410,35 +410,6 @@ structure work.Chain where
   stages : core.num.nonzero.NonZero Std.U32
     core.num.niche_types.NonZeroU32Inner
 
-/-- [rime_facts::work::ScalarWork]
-    Source: 'crates/rime-facts/src/work.rs', lines 512:0-537:1
-    Visibility: public -/
-structure work.ScalarWork where
-  flops : F64
-  operations : F64
-  exponentials : F64
-  conversions : F64
-  device_bytes : F64
-  l2_bytes : F64
-  shared_bytes : F64
-  tf32_flops : F64
-  fp8_flops : F64
-  nvfp4_flops : F64
-  nvfp4_k96_flops : F64
-  kernels : F64
-  kept_bytes : F64
-  integer_operations : F64
-  integer_multiply_adds : F64
-  fused_multiply_adds : F64
-  issue_excess : F64
-  shuffles : F64
-  global_reductions : F64
-  partial_reductions : F64
-  whole_reductions : F64
-  pair_reductions : F64
-  bulk_reductions : F64
-  control : F64
-
 /-- [rime_facts::work::Work]
     Source: 'crates/rime-facts/src/work.rs', lines 555:0-585:1
     Visibility: public -/
@@ -472,6 +443,35 @@ structure work.Work where
   bulk_reductions : F64
   control : F64
   chains : alloc.vec.Vec work.Chain
+
+/-- [rime_facts::work::ScalarWork]
+    Source: 'crates/rime-facts/src/work.rs', lines 512:0-537:1
+    Visibility: public -/
+structure work.ScalarWork where
+  flops : F64
+  operations : F64
+  exponentials : F64
+  conversions : F64
+  device_bytes : F64
+  l2_bytes : F64
+  shared_bytes : F64
+  tf32_flops : F64
+  fp8_flops : F64
+  nvfp4_flops : F64
+  nvfp4_k96_flops : F64
+  kernels : F64
+  kept_bytes : F64
+  integer_operations : F64
+  integer_multiply_adds : F64
+  fused_multiply_adds : F64
+  issue_excess : F64
+  shuffles : F64
+  global_reductions : F64
+  partial_reductions : F64
+  whole_reductions : F64
+  pair_reductions : F64
+  bulk_reductions : F64
+  control : F64
 
 /-- [rime_facts::work::Rates]
     Source: 'crates/rime-facts/src/work.rs', lines 854:0-875:1
