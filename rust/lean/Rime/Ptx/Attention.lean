@@ -1549,8 +1549,6 @@ private theorem dq_packs_ds_in_tmem_spec
         have : U32.max = 4294967295 := U32.max_eq
         omega
       step as ⟨i2, hi2⟩
-      have h32 : (32#u32 : U32).val = 32 := by decide
-      rw [h32] at hp_cols
       simp only [decide_eq_decide]
       rw [UScalar.le_equiv, hi2, hp_cols, hi1, heb_eq, ha_eq]
 
