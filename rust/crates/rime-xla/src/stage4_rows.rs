@@ -703,81 +703,115 @@ impl Stage4RowsPlan {
         }
     }
 
+    fn row_norm_operands(&self) -> Option<(RowNormSpec, bool, RowNormOperands<'_>)> {
+        let Self::RowNorm {
+            spec,
+            backward,
+            out_dtype,
+            weight_dtype,
+            gate_dtype,
+            branch_dtype,
+            has_total,
+            emit_msq,
+            stat_is_inv,
+            epilogue_hook,
+            cotangent,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let operands = RowNormOperands {
+            out_dtype: *out_dtype,
+            weight_dtype: *weight_dtype,
+            gate_dtype: *gate_dtype,
+            branch_dtype: *branch_dtype,
+            has_total: !*backward && *has_total,
+            emit_msq: !*backward && *emit_msq,
+            stat_is_inv: *backward && *stat_is_inv,
+            epilogue_hook: epilogue_hook.as_ref(),
+            cotangent_hook: backward.then_some(cotangent.as_ref()).flatten(),
+        };
+        Some((*spec, *backward, operands))
+    }
+
+    fn collapsed_hooks(&self) -> Option<(MhcCollapsedNormSpec, MhcCollapsedOptions, CollapsedHooks<'_>)> {
+        let Self::MhcCollapsedNorm { spec, opts, formed, epilogue, cotangent, .. } = self else {
+            return None;
+        };
+        Some((
+            *spec,
+            *opts,
+            CollapsedHooks {
+                formed: formed.as_ref(),
+                epilogue: epilogue.as_ref(),
+                cotangent: cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
+            },
+        ))
+    }
+
+    fn gated_read_hooks(&self) -> Option<(GatedReadSpec, GatedReadHooks<'_>)> {
+        let Self::GatedRead { spec, streams_prologue, cotangent } = self else {
+            return None;
+        };
+        Some((
+            *spec,
+            GatedReadHooks {
+                streams_prologue: streams_prologue.as_ref(),
+                cotangent: cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
+            },
+        ))
+    }
+
+    fn block_quantize_options(&self) -> Option<(BlockQuantizeSpec, BlockQuantizeOptions<'_>)> {
+        let Self::BlockQuantize {
+            spec,
+            prologue,
+            input_parts,
+            decoded_dtype,
+            kept_dtype,
+            scale_group_blocks,
+            slices,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some((
+            *spec,
+            BlockQuantizeOptions {
+                prologue: prologue.as_ref(),
+                input_parts: *input_parts,
+                decoded_dtype: *decoded_dtype,
+                kept_dtype: *kept_dtype,
+                scale_group_blocks: *scale_group_blocks,
+                slices: slices.as_slice(),
+            },
+        ))
+    }
+
     fn plan_kernel_with_facts(
         &self,
         facts: NvidiaTargetFacts,
     ) -> Result<PlannedRowKernel, RowSpecError> {
+        if let Some((spec, backward, operands)) = self.row_norm_operands() {
+            return if backward {
+                plan_row_norm_bwd_with_operands(spec, operands, facts)
+            } else {
+                plan_row_norm_fwd_with_operands(spec, operands, facts)
+            };
+        }
+        if let Some((spec, opts, hooks)) = self.collapsed_hooks() {
+            return plan_mhc_collapsed_norm_with_options(spec, opts, hooks, facts);
+        }
+        if let Some((spec, hooks)) = self.gated_read_hooks() {
+            return plan_gated_read_with_facts(spec, hooks, facts);
+        }
+        if let Some((spec, opts)) = self.block_quantize_options() {
+            return plan_block_quantize_with_options(spec, opts, facts);
+        }
         match self {
-            Self::RowNorm {
-                spec,
-                backward: false,
-                out_dtype,
-                weight_dtype,
-                gate_dtype,
-                branch_dtype,
-                has_total,
-                emit_msq,
-                epilogue_hook,
-                ..
-            } => plan_row_norm_fwd_with_operands(
-                *spec,
-                RowNormOperands {
-                    out_dtype: *out_dtype,
-                    weight_dtype: *weight_dtype,
-                    gate_dtype: *gate_dtype,
-                    branch_dtype: *branch_dtype,
-                    has_total: *has_total,
-                    emit_msq: *emit_msq,
-                    stat_is_inv: false,
-                    epilogue_hook: epilogue_hook.as_ref(),
-                    cotangent_hook: None,
-                },
-                facts,
-            ),
-            Self::RowNorm {
-                spec,
-                backward: true,
-                out_dtype,
-                weight_dtype,
-                gate_dtype,
-                branch_dtype,
-                stat_is_inv,
-                epilogue_hook,
-                cotangent,
-                ..
-            } => plan_row_norm_bwd_with_operands(
-                *spec,
-                RowNormOperands {
-                    out_dtype: *out_dtype,
-                    weight_dtype: *weight_dtype,
-                    gate_dtype: *gate_dtype,
-                    branch_dtype: *branch_dtype,
-                    has_total: false,
-                    emit_msq: false,
-                    stat_is_inv: *stat_is_inv,
-                    epilogue_hook: epilogue_hook.as_ref(),
-                    cotangent_hook: cotangent.as_ref(),
-                },
-                facts,
-            ),
             Self::Swiglu { spec } => plan_swiglu_with_facts(*spec, facts),
-            Self::MhcCollapsedNorm {
-                spec,
-                opts,
-                formed,
-                epilogue,
-                cotangent,
-                ..
-            } => plan_mhc_collapsed_norm_with_options(
-                *spec,
-                *opts,
-                CollapsedHooks {
-                    formed: formed.as_ref(),
-                    epilogue: epilogue.as_ref(),
-                    cotangent: cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
-                },
-                facts,
-            ),
             Self::MhcStreamMix { spec, emit_squares } => {
                 plan_mhc_stream_mix_with_options(*spec, MhcStreamMixOptions { emit_squares: *emit_squares }, facts)
             }
@@ -785,39 +819,6 @@ impl Stage4RowsPlan {
             Self::MixedSources { spec, opts, .. } => {
                 plan_mixed_sources_with_options(*spec, *opts, facts)
             }
-            Self::GatedRead {
-                spec,
-                streams_prologue,
-                cotangent,
-            } => plan_gated_read_with_facts(
-                *spec,
-                GatedReadHooks {
-                    streams_prologue: streams_prologue.as_ref(),
-                    cotangent: cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
-                },
-                facts,
-            ),
-            Self::BlockQuantize {
-                spec,
-                prologue,
-                input_parts,
-                decoded_dtype,
-                kept_dtype,
-                scale_group_blocks,
-                slices,
-                ..
-            } => plan_block_quantize_with_options(
-                *spec,
-                BlockQuantizeOptions {
-                    prologue: prologue.as_ref(),
-                    input_parts: *input_parts,
-                    decoded_dtype: *decoded_dtype,
-                    kept_dtype: *kept_dtype,
-                    scale_group_blocks: *scale_group_blocks,
-                    slices: slices.as_slice(),
-                },
-                facts,
-            ),
             Self::Router { spec, opts } => plan_router_with_options(*spec, *opts, facts),
             Self::GatherRow { spec } => plan_gather_row_with_facts(*spec, facts),
             Self::TopKMask { spec } => plan_top_k_mask_with_facts(*spec, facts),
@@ -825,16 +826,16 @@ impl Stage4RowsPlan {
                 Some(terms) => plan_channel_scan_with_terms(*spec, facts, *terms),
                 None => plan_chunked_prefix_scan_with_facts(*spec, facts),
             },
-            Self::RowChain {
-                spec,
-                pre_ops,
-                post_ops,
-            } => plan_row_chain_with_facts(*spec, pre_ops, post_ops, facts),
-            Self::RowMap {
-                spec,
-                program,
-                outputs,
-            } => plan_row_map_with_facts(*spec, program, outputs, facts),
+            Self::RowChain { spec, pre_ops, post_ops } => {
+                plan_row_chain_with_facts(*spec, pre_ops, post_ops, facts)
+            }
+            Self::RowMap { spec, program, outputs } => {
+                plan_row_map_with_facts(*spec, program, outputs, facts)
+            }
+            Self::RowNorm { .. }
+            | Self::MhcCollapsedNorm { .. }
+            | Self::GatedRead { .. }
+            | Self::BlockQuantize { .. } => unreachable!("handled above"),
         }
     }
 
@@ -842,77 +843,24 @@ impl Stage4RowsPlan {
         &self,
         facts: NvidiaTargetFacts,
     ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+        if let Some((spec, backward, operands)) = self.row_norm_operands() {
+            return if backward {
+                emit_row_norm_bwd_ptx_with_operands(spec, operands, facts)
+            } else {
+                emit_row_norm_fwd_ptx_with_operands(spec, operands, facts)
+            };
+        }
+        if let Some((spec, opts, hooks)) = self.collapsed_hooks() {
+            return emit_mhc_collapsed_norm_ptx_with_options(spec, opts, hooks, facts);
+        }
+        if let Some((spec, hooks)) = self.gated_read_hooks() {
+            return emit_gated_read_ptx_with_facts(spec, hooks, facts);
+        }
+        if let Some((spec, opts)) = self.block_quantize_options() {
+            return emit_block_quantize_ptx_with_options(spec, opts, facts);
+        }
         match self {
-            Self::RowNorm {
-                spec,
-                backward: false,
-                out_dtype,
-                weight_dtype,
-                gate_dtype,
-                branch_dtype,
-                has_total,
-                emit_msq,
-                epilogue_hook,
-                ..
-            } => emit_row_norm_fwd_ptx_with_operands(
-                *spec,
-                RowNormOperands {
-                    out_dtype: *out_dtype,
-                    weight_dtype: *weight_dtype,
-                    gate_dtype: *gate_dtype,
-                    branch_dtype: *branch_dtype,
-                    has_total: *has_total,
-                    emit_msq: *emit_msq,
-                    stat_is_inv: false,
-                    epilogue_hook: epilogue_hook.as_ref(),
-                    cotangent_hook: None,
-                },
-                facts,
-            ),
-            Self::RowNorm {
-                spec,
-                backward: true,
-                out_dtype,
-                weight_dtype,
-                gate_dtype,
-                branch_dtype,
-                stat_is_inv,
-                epilogue_hook,
-                cotangent,
-                ..
-            } => emit_row_norm_bwd_ptx_with_operands(
-                *spec,
-                RowNormOperands {
-                    out_dtype: *out_dtype,
-                    weight_dtype: *weight_dtype,
-                    gate_dtype: *gate_dtype,
-                    branch_dtype: *branch_dtype,
-                    has_total: false,
-                    emit_msq: false,
-                    stat_is_inv: *stat_is_inv,
-                    epilogue_hook: epilogue_hook.as_ref(),
-                    cotangent_hook: cotangent.as_ref(),
-                },
-                facts,
-            ),
             Self::Swiglu { spec } => emit_swiglu_ptx_with_facts(*spec, facts),
-            Self::MhcCollapsedNorm {
-                spec,
-                opts,
-                formed,
-                epilogue,
-                cotangent,
-                ..
-            } => emit_mhc_collapsed_norm_ptx_with_options(
-                *spec,
-                *opts,
-                CollapsedHooks {
-                    formed: formed.as_ref(),
-                    epilogue: epilogue.as_ref(),
-                    cotangent: cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
-                },
-                facts,
-            ),
             Self::MhcStreamMix { spec, emit_squares } => {
                 emit_mhc_stream_mix_ptx_with_options(*spec, MhcStreamMixOptions { emit_squares: *emit_squares }, facts)
             }
@@ -920,39 +868,6 @@ impl Stage4RowsPlan {
             Self::MixedSources { spec, opts, .. } => {
                 emit_mixed_sources_ptx_with_options(*spec, *opts, facts)
             }
-            Self::GatedRead {
-                spec,
-                streams_prologue,
-                cotangent,
-            } => emit_gated_read_ptx_with_facts(
-                *spec,
-                GatedReadHooks {
-                    streams_prologue: streams_prologue.as_ref(),
-                    cotangent: cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
-                },
-                facts,
-            ),
-            Self::BlockQuantize {
-                spec,
-                prologue,
-                input_parts,
-                decoded_dtype,
-                kept_dtype,
-                scale_group_blocks,
-                slices,
-                ..
-            } => emit_block_quantize_ptx_with_options(
-                *spec,
-                BlockQuantizeOptions {
-                    prologue: prologue.as_ref(),
-                    input_parts: *input_parts,
-                    decoded_dtype: *decoded_dtype,
-                    kept_dtype: *kept_dtype,
-                    scale_group_blocks: *scale_group_blocks,
-                    slices: slices.as_slice(),
-                },
-                facts,
-            ),
             Self::Router { spec, opts } => emit_router_ptx_with_options(*spec, *opts, facts),
             Self::GatherRow { spec } => emit_gather_row_ptx_with_facts(*spec, facts),
             Self::TopKMask { spec } => emit_top_k_mask_ptx_with_facts(*spec, facts),
@@ -960,16 +875,16 @@ impl Stage4RowsPlan {
                 Some(terms) => emit_channel_scan_with_terms(*spec, facts, *terms),
                 None => emit_chunked_prefix_scan_ptx_with_facts(*spec, facts),
             },
-            Self::RowChain {
-                spec,
-                pre_ops,
-                post_ops,
-            } => emit_row_chain_ptx_with_facts(*spec, pre_ops, post_ops, facts),
-            Self::RowMap {
-                spec,
-                program,
-                outputs,
-            } => emit_row_map_ptx_with_facts(*spec, program, outputs, facts),
+            Self::RowChain { spec, pre_ops, post_ops } => {
+                emit_row_chain_ptx_with_facts(*spec, pre_ops, post_ops, facts)
+            }
+            Self::RowMap { spec, program, outputs } => {
+                emit_row_map_ptx_with_facts(*spec, program, outputs, facts)
+            }
+            Self::RowNorm { .. }
+            | Self::MhcCollapsedNorm { .. }
+            | Self::GatedRead { .. }
+            | Self::BlockQuantize { .. } => unreachable!("handled above"),
         }
     }
 

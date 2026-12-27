@@ -385,6 +385,53 @@ fn walked_whole(plan: &Stage4RecurrencePlan, arguments: usize, operands: usize) 
 }
 
 impl Stage4RecurrencePlan {
+    fn base(
+        target_sm: TargetSm,
+        kind: Stage4RecurrenceKind,
+        io_dtype: ReductionIoDType,
+        accurate: bool,
+        uses_pdl: bool,
+        target: crate::wire::DeviceTarget,
+    ) -> Self {
+        Self {
+            target_sm,
+            kind,
+            io_dtype,
+            decay: DecayKind::None,
+            delta_rule: false,
+            batch: 1,
+            seq_len: 1,
+            num_heads: 1,
+            key_dim: 1,
+            value_dim: 1,
+            conv_width: 0,
+            has_skip: false,
+            has_active: false,
+            has_state_in: false,
+            has_state_out: false,
+            has_silu: false,
+            has_bias: false,
+            accurate,
+            uses_pdl,
+            requested_chunk_size: 0,
+            requested_value_block: 0,
+            key_heads: 0,
+            chunks: 0,
+            reads: false,
+            slots: ChunkSlots::NONE,
+            gated: false,
+            readout: ChunkReadout::After,
+            token_tape: false,
+            score_tape: false,
+            wide: false,
+            own: false,
+            query_scale_bits: 1.0f32.to_bits(),
+            max_smem_bytes: target.smem_per_block_optin,
+            sm_count: target.sm_count,
+            staged: None,
+            conv: None,
+        }
+    }
     pub const fn composite_name(&self) -> &'static str {
         self.kind.composite_name()
     }
@@ -1288,42 +1335,17 @@ fn build_recurrence_plan(
                 )));
             };
             Stage4RecurrencePlan {
-                target_sm,
-                kind,
-                io_dtype,
                 decay,
                 delta_rule,
                 batch,
-                seq_len: 1,
                 num_heads,
                 key_dim,
                 value_dim,
-                conv_width: 0,
                 has_skip,
                 has_active,
                 has_state_in,
                 has_state_out,
-                has_silu: false,
-                has_bias: false,
-                accurate,
-                uses_pdl,
-                requested_chunk_size: 0,
-                requested_value_block: 0,
-                key_heads: 0,
-                chunks: 0,
-                reads: false,
-                slots: ChunkSlots::NONE,
-                gated: false,
-                readout: ChunkReadout::After,
-                token_tape: false,
-                score_tape: false,
-                wide: false,
-                own: false,
-                query_scale_bits: 1.0f32.to_bits(),
-                max_smem_bytes: req.target.smem_per_block_optin,
-                sm_count: req.target.sm_count,
-                staged: None,
-                conv: None,
+                ..Stage4RecurrencePlan::base(target_sm, kind, io_dtype, accurate, uses_pdl, req.target)
             }
         }
         Stage4RecurrenceKind::RecurrentStepStaged => {
@@ -1520,9 +1542,6 @@ fn build_recurrence_plan(
                 });
             };
             Stage4RecurrencePlan {
-                target_sm,
-                kind,
-                io_dtype,
                 decay,
                 delta_rule,
                 batch,
@@ -1532,28 +1551,10 @@ fn build_recurrence_plan(
                 value_dim,
                 conv_width,
                 has_skip,
-                has_active: false,
                 has_state_in: true,
                 has_state_out: true,
                 has_silu,
                 has_bias,
-                accurate,
-                uses_pdl,
-                requested_chunk_size: 0,
-                requested_value_block: 0,
-                key_heads: 0,
-                chunks: 0,
-                reads: false,
-                slots: ChunkSlots::NONE,
-                gated: false,
-                readout: ChunkReadout::After,
-                token_tape: false,
-                score_tape: false,
-                wide: false,
-                own: false,
-                query_scale_bits: 1.0f32.to_bits(),
-                max_smem_bytes: req.target.smem_per_block_optin,
-                sm_count: req.target.sm_count,
                 staged: Some(StagedStepExtra {
                     state_dtype,
                     hist_dtype,
@@ -1580,7 +1581,7 @@ fn build_recurrence_plan(
                     norm_rounded,
                     gates,
                 }),
-                conv: None,
+                ..Stage4RecurrencePlan::base(target_sm, kind, io_dtype, accurate, uses_pdl, req.target)
             }
         }
         Stage4RecurrenceKind::ChunkBwdDqDh | Stage4RecurrenceKind::ChunkBwdWyKey => {
@@ -1638,9 +1639,6 @@ fn build_recurrence_plan(
                 )));
             };
             Stage4RecurrencePlan {
-                target_sm,
-                kind,
-                io_dtype,
                 decay,
                 delta_rule,
                 batch,
@@ -1648,32 +1646,16 @@ fn build_recurrence_plan(
                 num_heads,
                 key_dim,
                 value_dim,
-                conv_width: 0,
-                has_skip: false,
-                has_active: false,
-                has_state_in: false,
                 has_state_out,
-                has_silu: false,
-                has_bias: false,
-                accurate,
-                uses_pdl,
                 requested_chunk_size,
                 requested_value_block,
                 key_heads,
                 chunks,
-                reads: false,
                 slots,
-                gated: false,
                 readout,
-                token_tape: false,
                 score_tape,
-                wide: false,
-                own: false,
                 query_scale_bits,
-                max_smem_bytes: req.target.smem_per_block_optin,
-                sm_count: req.target.sm_count,
-                staged: None,
-                conv: None,
+                ..Stage4RecurrencePlan::base(target_sm, kind, io_dtype, accurate, uses_pdl, req.target)
             }
         }
         Stage4RecurrenceKind::ChunkFwdWu
@@ -1752,9 +1734,6 @@ fn build_recurrence_plan(
                 return Ok(Err(format!("{} dimensions exceed u32 or are zero", req.composite_name)));
             };
             Stage4RecurrencePlan {
-                target_sm,
-                kind,
-                io_dtype,
                 decay,
                 delta_rule,
                 batch,
@@ -1762,15 +1741,8 @@ fn build_recurrence_plan(
                 num_heads,
                 key_dim,
                 value_dim,
-                conv_width: 0,
-                has_skip: false,
-                has_active: false,
                 has_state_in,
                 has_state_out,
-                has_silu: false,
-                has_bias: false,
-                accurate,
-                uses_pdl,
                 requested_chunk_size,
                 requested_value_block,
                 key_heads,
@@ -1783,11 +1755,7 @@ fn build_recurrence_plan(
                 token_tape,
                 score_tape,
                 own,
-                query_scale_bits: 1.0f32.to_bits(),
-                max_smem_bytes: req.target.smem_per_block_optin,
-                sm_count: req.target.sm_count,
-                staged: None,
-                conv: None,
+                ..Stage4RecurrencePlan::base(target_sm, kind, io_dtype, accurate, uses_pdl, req.target)
             }
         }
         Stage4RecurrenceKind::RecurrentBackward => {
@@ -1860,9 +1828,6 @@ fn build_recurrence_plan(
             }
             let batch = bh / num_heads;
             Stage4RecurrencePlan {
-                target_sm,
-                kind,
-                io_dtype,
                 decay,
                 delta_rule,
                 batch,
@@ -1870,32 +1835,10 @@ fn build_recurrence_plan(
                 num_heads,
                 key_dim,
                 value_dim,
-                conv_width: 0,
                 has_skip,
-                has_active: false,
                 has_state_in: true,
                 has_state_out,
-                has_silu: false,
-                has_bias: false,
-                accurate,
-                uses_pdl,
-                requested_chunk_size: 0,
-                requested_value_block: 0,
-                key_heads: 0,
-                chunks: 0,
-                reads: false,
-                slots: ChunkSlots::NONE,
-                gated: false,
-                readout: ChunkReadout::After,
-                token_tape: false,
-                score_tape: false,
-                wide: false,
-                own: false,
-                query_scale_bits: 1.0f32.to_bits(),
-                max_smem_bytes: req.target.smem_per_block_optin,
-                sm_count: req.target.sm_count,
-                staged: None,
-                conv: None,
+                ..Stage4RecurrencePlan::base(target_sm, kind, io_dtype, accurate, uses_pdl, req.target)
             }
         }
         Stage4RecurrenceKind::DepthwiseConv1dFwd | Stage4RecurrenceKind::DepthwiseConv1dBwd => {
@@ -1986,42 +1929,16 @@ fn build_recurrence_plan(
             };
             let conv = Some(ConvExtra { pieces, has_valid, has_documents, norm_eps_bits, taps_dtype, bias_dtype });
             let mut plan = Stage4RecurrencePlan {
-                target_sm,
-                kind,
-                io_dtype,
-                decay: DecayKind::None,
-                delta_rule: false,
                 batch,
                 seq_len,
-                num_heads: 1,
-                key_dim: 1,
                 value_dim: channels,
                 conv_width,
-                has_skip: false,
-                has_active: false,
                 has_state_in,
                 has_state_out,
                 has_silu,
                 has_bias,
-                accurate,
-                uses_pdl,
-                requested_chunk_size: 0,
-                requested_value_block: 0,
-                key_heads: 0,
-                chunks: 0,
-                reads: false,
-                slots: ChunkSlots::NONE,
-                gated: false,
-                readout: ChunkReadout::After,
-                token_tape: false,
-                score_tape: false,
-                wide: false,
-                own: false,
-                query_scale_bits: 1.0f32.to_bits(),
-                max_smem_bytes: req.target.smem_per_block_optin,
-                sm_count: req.target.sm_count,
-                staged: None,
                 conv,
+                ..Stage4RecurrencePlan::base(target_sm, kind, io_dtype, accurate, uses_pdl, req.target)
             };
             // A plain conv's options are the plan's without them.
             let whole = ConvExtra::of(&DepthwiseConv1dSpec::whole(target_sm, io_dtype, plan.to_plan_request()));
