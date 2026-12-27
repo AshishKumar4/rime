@@ -185,12 +185,12 @@ impl Device {
         let marker = Arc::new(Recorded(work.mark().map_err(failed)?));
         let (after, stream) = (after.to_vec(), Arc::clone(&self.work));
         self.ends.track(Event::from_producer(marker.clone()), move || {
+            // Until both the marker and its dependencies complete a
+            // transport failure can still invalidate the submission.
+            let _watch = watch;
             let ended = marker.0.wait().and_then(|()| lock(&stream).release_finished()).map_err(failed);
-            let stopped = cancel.as_ref().is_some_and(Cancellation::stopped);
-            drop(watch);
-            // All of them are over by now.
             after.iter().try_for_each(Event::wait).and(ended)?;
-            if stopped {
+            if cancel.as_ref().is_some_and(Cancellation::stopped) {
                 return Err(rime_pjrt::exchange::left_alone());
             }
             Ok(())
