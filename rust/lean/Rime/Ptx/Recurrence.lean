@@ -3,6 +3,7 @@ import Rime.Ptx.Ir
 import Rime.Ptx.Legalize
 import Rime.Ptx.Gemm
 import Rime.Ptx.Attention
+import Rime.Ptx.Storage
 
 /-!
 # Stage 4 `recurrence` (GDN/KDA/SSD/GLA) & Causal Conv1D hardware planners (`rime_ptx::codegen::recurrence::plan`)
@@ -90,6 +91,12 @@ def Tma3dDescOk (family : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.
     (outer inner outer_box : Nat) (swz : rime_ptx.rime_cute.swizzle.SwizzleMode) : Prop :=
   1 ≤ outer_box ∧ outer_box ≤ 256 ∧ outer % outer_box = 0 ∧
   TmaRowSwizzleOk family dtype inner swz
+
+/-- Bytes a step keeps for its gains: a vector of them where each key dimension has its own. -/
+def gainBytes (decay : codegen.recurrence.DecayKind) (key_dim : Nat) : Nat :=
+  match decay with
+  | .PerKeyDim => key_dim * 4
+  | .None | .PerHead => 0
 
 /-- Exact layout-size SMEM lower bound for `RecurrentStep` / `RecurrentBackward`. -/
 def stepSmemBytesMin (is_bwd : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
@@ -232,22 +239,35 @@ def ChunkBwdSmemLayoutOk (lay : codegen.recurrence.plan.ChunkBwdSmemLayout)
     lay.sb_off.val = lay.sa_off.val + sa ∧
     lay.total_bytes.val = lay.sb_off.val + sb)
 
-/-- Exact layout-size SMEM lower bound for chunked recurrence (`IntraChunkSolve`,
-`InterChunkState`, `ChunkOutput`) matching `compute_chunked_smem` byte-for-byte. -/
-def chunkedSmemBytesMin (stage : codegen.recurrence.RecurrenceStage) (dtype : codegen.ir.MmaDType)
-    (c dk vb stages : Nat) : Nat :=
-  let trailer := alignUp1024 (stages * 16 + 128)
+/-- The bytes of the tile a chunk's stage loads beside its keys (`values_bytes`). -/
+def chunkedValueBytes (stage : codegen.recurrence.RecurrenceStage) (dtype : codegen.ir.MmaDType)
+    (c dk vb : Nat) : Nat :=
   match stage with
-  | .IntraChunkSolve =>
-    stages * alignUp1024 (tileBytesNat dtype (c * dk)) +
-    alignUp1024 (alignUp1024 (c * c * 4) + alignUp128 (c * 4) * 2) +
-    trailer
-  | .InterChunkState =>
-    stages * alignUp1024 (tileBytesNat dtype (c * dk) + tileBytesNat dtype (c * vb)) +
-    trailer
-  | .ChunkOutput =>
-    stages * alignUp1024 (tileBytesNat dtype (c * dk) + tileBytesNat dtype (dk * vb)) +
-    trailer
+  | .IntraChunkSolve => 0
+  | .InterChunkState => tileBytesNat dtype (c * vb)
+  | .ChunkOutput => tileBytesNat dtype (dk * vb)
+
+/-- The rows and columns of `IntraChunkSolve`'s fp32 Gram matrix, none past it. -/
+def chunkedGram (stage : codegen.recurrence.RecurrenceStage) (c : Nat) : Nat :=
+  match stage with
+  | .IntraChunkSolve => c
+  | _ => 0
+
+/-- The chunk decays `IntraChunkSolve` keeps under a head-wide decay. -/
+def chunkedGate (decay : codegen.recurrence.DecayKind) (gram : Nat) : Nat :=
+  match decay with
+  | .PerHead => gram
+  | _ => 0
+
+/-- Exact SMEM bytes of a chunked full-tile kernel (`IntraChunkSolve`, `InterChunkState`, `ChunkOutput`)
+matching `derive_chunked_smem_layout` byte-for-byte: the barrier header with Blackwell's TMEM slot, `stages` ring
+stages of the chunk's keys and its value or state tile, and `IntraChunkSolve`'s Gram matrix and head-wide decays. -/
+def chunkedSmemBytesMin (stage : codegen.recurrence.RecurrenceStage) (decay : codegen.recurrence.DecayKind)
+    (dtype : codegen.ir.MmaDType) (c dk vb stages : Nat) : Nat :=
+  alignUp1024 (alignUp (stages * 16) 64 + 4) +
+  stages * alignUp1024 (tileBytesNat dtype (c * dk) + chunkedValueBytes stage dtype c dk vb) +
+  alignUp1024 (chunkedGram stage c * chunkedGram stage c * 4) +
+  alignUp1024 (chunkedGate decay (chunkedGram stage c) * 4)
 
 /-- Exact Blackwell TMEM column requirement before power-of-2 rounding. -/
 def chunkedTmemMin (stage : codegen.recurrence.RecurrenceStage) (dtype : codegen.ir.MmaDType)
@@ -496,59 +516,193 @@ theorem validate_conv1d_spec_sound
         · rw [ite_eq_right hu]
           exact hthr (fun h => absurd h hu)
 
-/-- `compute_step_smem` never panics and returns exact 128-byte-aligned step/bwd SMEM bytes
-matching `stepSmemBytesMin` within `max_smem_bytes`. -/
-@[step]
-private theorem compute_step_smem_spec
-    (is_bwd : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
-    (key_dim value_dim max_smem_bytes : Std.U32) :
-    codegen.recurrence.plan.compute_step_smem is_bwd decay delta_rule key_dim value_dim
-      max_smem_bytes ⦃ r =>
+/-- `Rime.Cute.alignUpNat` at the step's packing and a chunk's swizzle period. -/
+private theorem rec_align_one (n : Nat) : Rime.Cute.alignUpNat n 1 = n := by
+  simp [Rime.Cute.alignUpNat]
+
+private theorem rec_align_period (n : Nat) : Rime.Cute.alignUpNat n 1024 = alignUp1024 n := by
+  unfold Rime.Cute.alignUpNat alignUp1024
+  split <;> omega
+
+private theorem rec_cursor_overlay (left right : rime_ptx.rime_cute.storage.SmemStorage)
+    (hl : PtxSmemStorageOk left 1024) (hr : PtxSmemStorageOk right 1024) :
+    rime_ptx.rime_cute.storage.SmemStorage.overlay left right ⦃ p =>
+      match p.1 with
+      | .Err _ => True
+      | .Ok _ => p.2.end.val = max left.end.val right.end.val ∧ PtxSmemStorageOk p.2 1024 ⦄ := by
+  apply WP.spec_mono (ptx_smem_storage_overlay_spec left right hl)
+  rintro ⟨r, out⟩ h
+  cases r with
+  | Err _ => trivial
+  | Ok _ =>
+    obtain ⟨hok, _, _, he⟩ := h
+    have aligned : Rime.Cute.alignUpNat right.end.val 1024 = right.end.val := by
+      rw [rec_align_period]; have := hr.2.2; unfold alignUp1024; omega
+    exact ⟨by rw [he, aligned], hok⟩
+
+private theorem rec_chunk_tile (s : rime_ptx.rime_cute.storage.SmemStorage) (rows columns elem : U32)
+    (hs : PtxSmemStorageOk s 1024) :
+    rime_ptx.rime_cute.storage.SmemStorage.tile s rows columns elem ⦃ p =>
+      match p.1 with
+      | .Err _ => True
+      | .Ok off => off.val = s.end.val ∧ PtxSmemStorageOk p.2 1024 ∧
+          p.2.end.val = s.end.val + alignUp1024 (rows.val * columns.val * elem.val) ⦄ := by
+  apply WP.spec_mono (ptx_smem_storage_tile_spec s rows columns elem hs)
+  rintro ⟨r, out⟩ h
+  cases r with
+  | Err _ => trivial
+  | Ok off =>
+    obtain ⟨ho, hok, he, _⟩ := h
+    exact ⟨by rw [ho], hok, by rw [he, rec_align_period]⟩
+
+private theorem rec_word_tile (s : rime_ptx.rime_cute.storage.SmemStorage) (rows columns elem : U32)
+    (hs : PtxSmemStorageOk s 1) :
+    rime_ptx.rime_cute.storage.SmemStorage.tile s rows columns elem ⦃ p =>
+      match p.1 with
+      | .Err _ => True
+      | .Ok off => off.val = s.end.val ∧ PtxSmemStorageOk p.2 1 ∧
+          p.2.end.val = s.end.val + rows.val * columns.val * elem.val ⦄ := by
+  apply WP.spec_mono (ptx_smem_storage_tile_spec s rows columns elem hs)
+  rintro ⟨r, out⟩ h
+  cases r with
+  | Err _ => trivial
+  | Ok off =>
+    obtain ⟨ho, hok, he, _⟩ := h
+    exact ⟨by rw [ho], hok, by rw [he, rec_align_one]⟩
+
+private theorem rec_layout_error {T : Type} (e : rime_ptx.rime_cute.layout.LayoutError) :
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual T
+      codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError (.Err e) =
+        ok (.Err (match e with | .Overflow => .SmemBudgetExceeded | _ => .InvalidDimensions)) := by
+  cases e <;> simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual,
+    codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError.from]
+
+/-- A successful reservation continues with the returned offset and
+updated storage. The plan translates an allocation error immediately. -/
+local macro "place_tile " h:term : tactic =>
+  `(tactic| (
+    apply rec_spec_bind_prod2 $h
+    intro result
+    cases result
+    case Err =>
+      intro _ _
+      simp only [rec_try_branch_err, bind_ok, rec_layout_error, WP.spec_ok]
+    rename_i off
+    revert off
+    simp only [rec_try_branch_ok, bind_ok]))
+
+private theorem rec_cursor_new (a : U32) (ha : a ≠ 0#u32) :
+    rime_ptx.rime_cute.storage.SmemStorage.new a = ok (.Ok { «end» := 0#u32, alignment := a }) := by
+  simp only [rime_ptx.rime_cute.storage.SmemStorage.new, ha, ↓reduceIte]
+
+private theorem rec_chunk_bytes (rows cols elem : U32) :
+    codegen.recurrence.plan.chunk_tile_bytes rows cols elem ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok smem =>
-        stepSmemBytesMin is_bwd decay delta_rule key_dim.val value_dim.val ≤ smem.val ∧
-        smem.val ≤ max_smem_bytes.val ⦄ := by
-  unfold codegen.recurrence.plan.compute_step_smem
-  cases decay <;> cases is_bwd <;> cases delta_rule <;>
-  · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, lift]
-    cases hm1 : U32.checked_mul key_dim _ with
-    | none => simp only [WP.spec_ok]
-    | some v =>
-      dsimp only
-      have hv := rec_u32_checked_mul_some hm1
-      cases hm2 : U32.checked_mul value_dim _ with
-      | none => simp only [WP.spec_ok]
-      | some v1 =>
-        dsimp only
-        have hv1 := rec_u32_checked_mul_some hm2
-        cases ha1 : U32.checked_add 128#u32 v with
-        | none => simp only [WP.spec_ok]
-        | some v2 =>
-          dsimp only
-          have hv2 := rec_u32_checked_add_some ha1
-          cases ha2 : U32.checked_add v2 v1 with
-          | none => simp only [WP.spec_ok]
-          | some v3 =>
-            dsimp only
-            have hv3 := rec_u32_checked_add_some ha2
-            apply WP.spec_bind (checked_align_up_spec v3 128#u32)
-            intro o4 ho4
-            cases o4 with
-            | none => simp only [WP.spec_ok]
-            | some v4 =>
-              obtain ⟨_, _, hge, hlt, hmod⟩ := ho4
-              have halign : v4.val = alignUp128 v3.val := alignUp128_eq_of_bounds hge hlt hmod
-              by_cases hgt : v4 > max_smem_bytes
-              · simp only [hgt, ↓reduceIte, WP.spec_ok]
-              · simp only [hgt, ↓reduceIte, WP.spec_ok]
-                have hle : v4.val ≤ max_smem_bytes.val := by scalar_tac
-                refine ⟨?_, hle⟩
-                rw [halign]
-                unfold stepSmemBytesMin
-                dsimp only
-                simp only [Bool.false_eq_true, ↓reduceIte]
-                exact Nat.le_of_eq (congrArg alignUp128 (by scalar_tac))
+      | .Ok b => b.val = alignUp1024 (rows.val * cols.val * elem.val) ∧ b.val % 1024 = 0 ⦄ := by
+  unfold codegen.recurrence.plan.chunk_tile_bytes
+  simp only [rec_cursor_new 1024#u32 (by decide), bind_ok, rec_try_branch_ok]
+  place_tile (rec_chunk_tile ⟨0#u32, 1024#u32⟩ rows cols elem ⟨rfl, by decide, rfl⟩)
+  rintro _ s ⟨_, hs, he⟩
+  simp only [rime_ptx.rime_cute.storage.SmemStorage.bytes, bind_ok, WP.spec_ok]
+  exact ⟨by simpa using he, hs.2.2⟩
+
+private theorem rec_pack_after (last align : U32) :
+    codegen.recurrence.plan.packed_after last align ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok s => PtxSmemStorageOk s 1 ∧ last.val ≤ s.end.val ∧ s.end.val % align.val = 0 ⦄ := by
+  unfold codegen.recurrence.plan.packed_after
+  apply WP.spec_bind (checked_align_up_spec last align)
+  intro o h
+  cases o with | none => simp only [WP.spec_ok] | some start =>
+  simp only [rec_cursor_new 1#u32 (by decide), bind_ok, rec_try_branch_ok]
+  place_tile (rec_word_tile ⟨0#u32, 1#u32⟩ 1#u32 start 1#u32 ⟨rfl, by decide, rfl⟩)
+  rintro _ s ⟨_, hs, he⟩
+  have heq : s.end.val = start.val := by simpa using he
+  simp only [WP.spec_ok, heq]
+  exact ⟨hs, h.2.2.1, h.2.2.2.2⟩
+
+private theorem rec_aligned (n : Nat) : alignUp1024 n % 1024 = 0 := by simp [alignUp1024]
+
+private theorem rec_unpadded (n : Nat) (h : n % 1024 = 0) : alignUp1024 n = n := by
+  unfold alignUp1024
+  omega
+
+/-- The step's rows packed after its warp-reduce scratch, each where the last ends. -/
+def StepSmemLayoutOk (l : codegen.recurrence.plan.StepSmemLayout) (is_bwd : Bool)
+    (decay : codegen.recurrence.DecayKind) (delta_rule : Bool) (dk dv : Nat) : Prop :=
+  l.total_bytes.val = stepSmemBytesMin is_bwd decay delta_rule dk dv ∧
+  l.q_off.val = 128 ∧
+  l.k_off.val = l.q_off.val + dk * 4 ∧
+  l.g_off.val = l.k_off.val + dk * 4 ∧
+  l.do_off.val = l.g_off.val + gainBytes decay dk ∧
+  l.v_off.val = l.do_off.val + (if is_bwd = true then dv else 0) * 4 ∧
+  l.u_off.val = l.v_off.val + (if is_bwd = true then dv else 0) * 4
+
+private theorem rec_gain_columns (decay : codegen.recurrence.DecayKind) (key : U32) :
+    codegen.recurrence.plan.gate_columns decay key 0#u32 ⦃ w => w.val * 4 = gainBytes decay key.val ⦄ := by
+  cases decay <;> simp [codegen.recurrence.plan.gate_columns, WP.spec_ok, gainBytes]
+
+/-- `derive_step_smem_layout` never panics and places each row of a step where the one before it ends, its
+total `stepSmemBytesMin`'s exactly. -/
+@[step]
+theorem derive_step_smem_layout_spec
+    (is_bwd : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
+    (key_dim value_dim : Std.U32) :
+    codegen.recurrence.plan.derive_step_smem_layout is_bwd decay delta_rule key_dim value_dim ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok l => StepSmemLayoutOk l is_bwd decay delta_rule key_dim.val value_dim.val ⦄ := by
+  unfold codegen.recurrence.plan.derive_step_smem_layout
+  have hvalues : (if is_bwd then ok value_dim else ok 0#u32 : Result U32) ⦃ v =>
+      v.val = if is_bwd = true then value_dim.val else 0 ⦄ := by
+    cases is_bwd <;> simp [WP.spec_ok]
+  apply WP.spec_bind hvalues
+  intro values hv
+  have herrors : (if delta_rule then ok values else ok 0#u32 : Result U32) ⦃ e =>
+      e.val = if delta_rule = true then values.val else 0 ⦄ := by
+    cases delta_rule <;> simp [WP.spec_ok]
+  apply WP.spec_bind herrors
+  intro errors he
+  simp only [rec_cursor_new 1#u32 (by decide), rec_try_branch_ok, bind_ok]
+  place_tile (rec_word_tile ⟨0#u32, 1#u32⟩ 1#u32 128#u32 1#u32 ⟨rfl, by decide, rfl⟩)
+  rintro _ hdr ⟨_, ahdr, hhdr⟩
+  place_tile (rec_word_tile hdr 1#u32 key_dim 4#u32 ahdr)
+  rintro q fQ ⟨oq, aq, hq⟩
+  place_tile (rec_word_tile fQ 1#u32 key_dim 4#u32 aq)
+  rintro k fK ⟨okey, ak, hk⟩
+  apply WP.spec_bind (rec_gain_columns decay key_dim)
+  intro cols hcols
+  place_tile (rec_word_tile fK 1#u32 cols 4#u32 ak)
+  rintro g fG ⟨og, ag, hg⟩
+  place_tile (rec_word_tile fG 1#u32 values 4#u32 ag)
+  rintro dO fD ⟨od, ad, hd⟩
+  place_tile (rec_word_tile fD 1#u32 values 4#u32 ad)
+  rintro v fV ⟨ov, av, hvv⟩
+  place_tile (rec_word_tile fV 1#u32 errors 4#u32 av)
+  rintro u fU ⟨ou, _, hu⟩
+  simp only [rime_ptx.rime_cute.storage.SmemStorage.bytes, bind_ok]
+  apply WP.spec_bind (checked_align_up_spec fU.end 128#u32)
+  intro o htotal
+  cases o with | none => simp only [WP.spec_ok] | some total =>
+  obtain ⟨_, _, hge, hlt, hmod⟩ := htotal
+  have halign : total.val = alignUp128 fU.end.val := alignUp128_eq_of_bounds hge hlt hmod
+  have header : hdr.end.val = 128 := by simpa using hhdr
+  simp only [show (1#u32 : U32).val = 1 from rfl, show (4#u32 : U32).val = 4 from rfl, one_mul] at hq hk hg hd hvv hu
+  simp only [WP.spec_ok, StepSmemLayoutOk]
+  refine ⟨?_, by rw [oq, header], by rw [okey, oq, hq], by rw [og, okey, hk], ?_, ?_, ?_⟩
+  · have hsum : fU.end.val = 128 + key_dim.val * 8 + gainBytes decay key_dim.val
+        + (if is_bwd = true then value_dim.val else 0) * 8
+        + (if delta_rule = true then (if is_bwd = true then value_dim.val else 0) else 0) * 4 := by
+      rw [hu, hvv, hd, hg, hk, hq, header, he, hv, ← hcols]; ring
+    rw [halign, hsum]
+    unfold stepSmemBytesMin
+    cases is_bwd <;> cases delta_rule <;> cases decay <;>
+      simp only [Bool.false_eq_true, ↓reduceIte, gainBytes] <;> congr 1 <;> omega
+  · rw [od, og, hg, hcols]
+  · rw [ov, od, hd, hv]
+  · rw [ou, ov, hvv, hv]
 
 /-- `tma_outer_box_dim` never panics and returns `tmaOuterBoxNat outer_rows.val`, certifying
 `1 ≤ box ≤ 256` and `outer_rows % box = 0` whenever nonzero. -/
@@ -1151,235 +1305,170 @@ private theorem round_tmem_cols_spec (raw : Std.U32) :
           · simp only [h256, ↓reduceIte, WP.spec_ok]
             exact ⟨by decide, by decide, by scalar_tac, Or.inr (Or.inr (Or.inr (Or.inr rfl)))⟩
 
-@[step]
-private theorem compute_chunked_smem_spec (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
-    codegen.recurrence.plan.compute_chunked_smem cfg ⦃ r =>
+private theorem rec_operand_bytes (dtype : codegen.ir.MmaDType) (rows cols : U32) :
+    codegen.recurrence.plan.operand_bytes dtype rows cols ⦃ r =>
       match r with
       | .Err _ => True
-      | .Ok smem =>
-        chunkedSmemBytesMin cfg.stage cfg.dtype cfg.chunk_size.val cfg.key_dim.val
-          cfg.value_block.val cfg.stages.val ≤ smem.val ⦄ := by
-  unfold codegen.recurrence.plan.compute_chunked_smem
+      | .Ok b => b.val = tileBytesNat dtype (rows.val * cols.val) ⦄ := by
+  unfold codegen.recurrence.plan.operand_bytes
   simp only [lift, bind_ok]
-  cases hm_ck : U32.checked_mul cfg.chunk_size cfg.key_dim with
+  cases hm : U32.checked_mul rows cols with
   | none => simp only [WP.spec_ok]
-  | some ck_el =>
+  | some e =>
     dsimp only
-    have hck_el := rec_u32_checked_mul_some hm_ck
-    step as ⟨o_ck, ho_ck⟩
-    cases o_ck with
+    have he := rec_u32_checked_mul_some hm
+    apply WP.spec_bind (rec_checked_tile_bytes_spec dtype e)
+    intro o ho
+    cases o with
     | none => simp only [WP.spec_ok]
-    | some ck_b =>
-      dsimp only at ho_ck ⊢
-      cases hm_cv : U32.checked_mul cfg.chunk_size cfg.value_block with
-      | none => simp only [WP.spec_ok]
-      | some cv_el =>
-        dsimp only
-        have hcv_el := rec_u32_checked_mul_some hm_cv
-        step as ⟨o_cv, ho_cv⟩
-        cases o_cv with
-        | none => simp only [WP.spec_ok]
-        | some cv_b =>
-          dsimp only at ho_cv ⊢
-          cases hm_kv : U32.checked_mul cfg.key_dim cfg.value_block with
-          | none => simp only [WP.spec_ok]
-          | some kv_el =>
-            dsimp only
-            have hkv_el := rec_u32_checked_mul_some hm_kv
-            step as ⟨o_kv, ho_kv⟩
-            cases o_kv with
-            | none => simp only [WP.spec_ok]
-            | some kv_b =>
-              dsimp only at ho_kv ⊢
-              have htail : ∀ (stage_b tri_b : U32),
-                  (match U32.checked_mul cfg.stages 16#u32 with
-                  | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                  | some v3 =>
-                    match U32.checked_add v3 128#u32 with
-                    | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                    | some v4 => do
-                      let o5 ← codegen.ir.checked_align_up v4 1024#u32
-                      match o5 with
-                      | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                      | some v5 =>
-                        match U32.checked_mul stage_b cfg.stages with
-                        | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                        | some v6 =>
-                          match U32.checked_add v6 tri_b with
-                          | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                          | some v7 =>
-                            match U32.checked_add v7 v5 with
-                            | none => ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-                            | some v8 => ok (core.result.Result.Ok v8)) ⦃ r =>
-                  match r with
-                  | .Err _ => True
-                  | .Ok smem =>
-                    cfg.stages.val * stage_b.val + tri_b.val +
-                      alignUp1024 (cfg.stages.val * 16 + 128) ≤ smem.val ⦄ := by
-                intro stage_b tri_b
-                cases hm_t16 : U32.checked_mul cfg.stages 16#u32 with
-                | none => simp only [WP.spec_ok]
-                | some t16 =>
-                  dsimp only
-                  have ht16 := rec_u32_checked_mul_some hm_t16
-                  cases ha_t128 : U32.checked_add t16 128#u32 with
-                  | none => simp only [WP.spec_ok]
-                  | some t128 =>
-                    dsimp only
-                    have ht128 := rec_u32_checked_add_some ha_t128
-                    apply WP.spec_bind (checked_align_up_spec t128 1024#u32)
-                    intro o5 ho5
-                    cases o5 with
-                    | none => simp only [WP.spec_ok]
-                    | some tr =>
-                      dsimp only
-                      obtain ⟨_, _, hge, hlt, hmod⟩ := ho5
-                      have htr : tr.val = alignUp1024 (cfg.stages.val * 16 + 128) := by
-                        have h := rec_alignUp1024_eq_of_bounds hge hlt hmod
-                        have heq : t128.val = cfg.stages.val * 16 + 128 := by scalar_tac
-                        rw [heq] at h; exact h
-                      cases hm_st : U32.checked_mul stage_b cfg.stages with
-                      | none => simp only [WP.spec_ok]
-                      | some staged =>
-                        dsimp only
-                        have hst_eq := rec_u32_checked_mul_some hm_st
-                        cases ha_wt : U32.checked_add staged tri_b with
-                        | none => simp only [WP.spec_ok]
-                        | some wt =>
-                          dsimp only
-                          have hwt := rec_u32_checked_add_some ha_wt
-                          cases ha_tot : U32.checked_add wt tr with
-                          | none => simp only [WP.spec_ok]
-                          | some tot =>
-                            simp only [WP.spec_ok]
-                            have htot := rec_u32_checked_add_some ha_tot
-                            have hmul_comm : stage_b.val * cfg.stages.val = cfg.stages.val * stage_b.val :=
-                              Nat.mul_comm _ _
-                            omega
-              cases hst : cfg.stage
-              · -- IntraChunkSolve
-                cases hm_cc : U32.checked_mul cfg.chunk_size cfg.chunk_size with
-                | none => simp only [WP.spec_ok]
-                | some cc =>
-                  dsimp only
-                  have hcc := rec_u32_checked_mul_some hm_cc
-                  cases hm_cc4 : U32.checked_mul cc 4#u32 with
-                  | none => simp only [WP.spec_ok]
-                  | some cc4 =>
-                    dsimp only
-                    have hcc4 := rec_u32_checked_mul_some hm_cc4
-                    apply WP.spec_bind (checked_align_up_spec cc4 1024#u32)
-                    intro o_tm ho_tm
-                    cases o_tm with
-                    | none => simp only [WP.spec_ok]
-                    | some tri_mat =>
-                      dsimp only
-                      obtain ⟨_, _, hge1, hlt1, hmod1⟩ := ho_tm
-                      have htm_eq : tri_mat.val = alignUp1024 (cfg.chunk_size.val * cfg.chunk_size.val * 4) := by
-                        have h := rec_alignUp1024_eq_of_bounds hge1 hlt1 hmod1
-                        have heq : cc4.val = cfg.chunk_size.val * cfg.chunk_size.val * 4 := by scalar_tac
-                        rw [heq] at h; exact h
-                      cases hm_c4 : U32.checked_mul cfg.chunk_size 4#u32 with
-                      | none => simp only [WP.spec_ok]
-                      | some c4 =>
-                        dsimp only
-                        have hc4 := rec_u32_checked_mul_some hm_c4
-                        apply WP.spec_bind (checked_align_up_spec c4 128#u32)
-                        intro o_gv ho_gv
-                        cases o_gv with
-                        | none => simp only [WP.spec_ok]
-                        | some g_vec =>
-                          dsimp only
-                          obtain ⟨_, _, hge2, hlt2, hmod2⟩ := ho_gv
-                          have hgv_eq : g_vec.val = alignUp128 (cfg.chunk_size.val * 4) := by
-                            have h := alignUp128_eq_of_bounds hge2 hlt2 hmod2
-                            have heq : c4.val = cfg.chunk_size.val * 4 := by scalar_tac
-                            rw [heq] at h; exact h
-                          cases hm_aux : U32.checked_mul g_vec 2#u32 with
-                          | none => simp only [WP.spec_ok]
-                          | some aux =>
-                            dsimp only
-                            have haux := rec_u32_checked_mul_some hm_aux
-                            cases ha_ts : U32.checked_add tri_mat aux with
-                            | none => simp only [WP.spec_ok]
-                            | some tri_sum =>
-                              dsimp only
-                              have hts := rec_u32_checked_add_some ha_ts
-                              apply WP.spec_bind (checked_align_up_spec tri_sum 1024#u32)
-                              intro o_tb ho_tb
-                              cases o_tb with
-                              | none => simp only [WP.spec_ok]
-                              | some tri_b =>
-                                dsimp only
-                                obtain ⟨_, _, hge3, hlt3, hmod3⟩ := ho_tb
-                                have htb_eq : tri_b.val = alignUp1024 (alignUp1024 (cfg.chunk_size.val * cfg.chunk_size.val * 4) + alignUp128 (cfg.chunk_size.val * 4) * 2) := by
-                                  have h := rec_alignUp1024_eq_of_bounds hge3 hlt3 hmod3
-                                  have heq : tri_sum.val = alignUp1024 (cfg.chunk_size.val * cfg.chunk_size.val * 4) + alignUp128 (cfg.chunk_size.val * 4) * 2 := by scalar_tac
-                                  rw [heq] at h; exact h
-                                apply WP.spec_bind (checked_align_up_spec ck_b 1024#u32)
-                                intro o_sb ho_sb
-                                cases o_sb with
-                                | none => simp only [WP.spec_ok]
-                                | some stage_b =>
-                                  dsimp only
-                                  obtain ⟨_, _, hge4, hlt4, hmod4⟩ := ho_sb
-                                  have hsb_eq : stage_b.val = alignUp1024 (tileBytesNat cfg.dtype (cfg.chunk_size.val * cfg.key_dim.val)) := by
-                                    have h := rec_alignUp1024_eq_of_bounds hge4 hlt4 hmod4
-                                    rw [ho_ck, hck_el] at h; exact h
-                                  apply WP.spec_mono (htail stage_b tri_b)
-                                  intro r hr; cases r with
-                                  | Err _ => trivial
-                                  | Ok smem =>
-                                    unfold chunkedSmemBytesMin; dsimp only
-                                    rw [hsb_eq, htb_eq] at hr; exact hr
-              · -- InterChunkState
-                cases ha_s : U32.checked_add ck_b cv_b with
-                | none => simp only [WP.spec_ok]
-                | some s =>
-                  dsimp only
-                  have hs_eq := rec_u32_checked_add_some ha_s
-                  apply WP.spec_bind (checked_align_up_spec s 1024#u32)
-                  intro o_sb ho_sb
-                  cases o_sb with
-                  | none => simp only [WP.spec_ok]
-                  | some stage_b =>
-                    dsimp only
-                    obtain ⟨_, _, hge, hlt, hmod⟩ := ho_sb
-                    have hsb_eq : stage_b.val = alignUp1024 (tileBytesNat cfg.dtype (cfg.chunk_size.val * cfg.key_dim.val) + tileBytesNat cfg.dtype (cfg.chunk_size.val * cfg.value_block.val)) := by
-                      have h := rec_alignUp1024_eq_of_bounds hge hlt hmod
-                      have heq : s.val = tileBytesNat cfg.dtype (cfg.chunk_size.val * cfg.key_dim.val) + tileBytesNat cfg.dtype (cfg.chunk_size.val * cfg.value_block.val) := by
-                        rw [hs_eq, ho_ck, ho_cv, hck_el, hcv_el]
-                      rw [heq] at h; exact h
-                    apply WP.spec_mono (htail stage_b 0#u32)
-                    intro r hr; cases r with
-                    | Err _ => trivial
-                    | Ok smem =>
-                      unfold chunkedSmemBytesMin; dsimp only
-                      rw [hsb_eq] at hr; have h0 : (0#u32).val = 0 := rfl; omega
-              · -- ChunkOutput
-                cases ha_s : U32.checked_add ck_b kv_b with
-                | none => simp only [WP.spec_ok]
-                | some s =>
-                  dsimp only
-                  have hs_eq := rec_u32_checked_add_some ha_s
-                  apply WP.spec_bind (checked_align_up_spec s 1024#u32)
-                  intro o_sb ho_sb
-                  cases o_sb with
-                  | none => simp only [WP.spec_ok]
-                  | some stage_b =>
-                    dsimp only
-                    obtain ⟨_, _, hge, hlt, hmod⟩ := ho_sb
-                    have hsb_eq : stage_b.val = alignUp1024 (tileBytesNat cfg.dtype (cfg.chunk_size.val * cfg.key_dim.val) + tileBytesNat cfg.dtype (cfg.key_dim.val * cfg.value_block.val)) := by
-                      have h := rec_alignUp1024_eq_of_bounds hge hlt hmod
-                      have heq : s.val = tileBytesNat cfg.dtype (cfg.chunk_size.val * cfg.key_dim.val) + tileBytesNat cfg.dtype (cfg.key_dim.val * cfg.value_block.val) := by
-                        rw [hs_eq, ho_ck, ho_kv, hck_el, hkv_el]
-                      rw [heq] at h; exact h
-                    apply WP.spec_mono (htail stage_b 0#u32)
-                    intro r hr; cases r with
-                    | Err _ => trivial
-                    | Ok smem =>
-                      unfold chunkedSmemBytesMin; dsimp only
-                      rw [hsb_eq] at hr; have h0 : (0#u32).val = 0 := rfl; omega
+    | some b =>
+      simp only [WP.spec_ok]
+      rw [ho, he]
+
+private theorem rec_values_bytes (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
+    codegen.recurrence.plan.values_bytes cfg ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok b => b.val = chunkedValueBytes cfg.stage cfg.dtype cfg.chunk_size.val cfg.key_dim.val
+          cfg.value_block.val ⦄ := by
+  unfold codegen.recurrence.plan.values_bytes codegen.recurrence.plan.chunk_values_tile
+  cases hs : cfg.stage
+  · simp only [bind_ok, WP.spec_ok, chunkedValueBytes]; rfl
+  · simp only [bind_ok]
+    apply WP.spec_mono (rec_operand_bytes cfg.dtype cfg.chunk_size cfg.value_block)
+    intro r hr; cases r with
+    | Err _ => trivial
+    | Ok b => simp only [chunkedValueBytes]; exact hr
+  · simp only [bind_ok]
+    apply WP.spec_mono (rec_operand_bytes cfg.dtype cfg.key_dim cfg.value_block)
+    intro r hr; cases r with
+    | Err _ => trivial
+    | Ok b => simp only [chunkedValueBytes]; exact hr
+
+private theorem rec_pack_after64 (last : U32) :
+    codegen.recurrence.plan.packed_after last 64#u32 ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok s => PtxSmemStorageOk s 1 ∧ s.end.val = alignUp last.val 64 ⦄ := by
+  unfold codegen.recurrence.plan.packed_after
+  apply WP.spec_bind (checked_align_up_spec last 64#u32)
+  intro o h
+  cases o with | none => simp only [WP.spec_ok] | some start =>
+  simp only [rec_cursor_new 1#u32 (by decide), bind_ok, rec_try_branch_ok]
+  place_tile (rec_word_tile ⟨0#u32, 1#u32⟩ 1#u32 start 1#u32 ⟨rfl, by decide, rfl⟩)
+  rintro _ s ⟨_, hs, he⟩
+  have heq : s.end.val = start.val := by simpa using he
+  simp only [WP.spec_ok]
+  exact ⟨hs, by rw [heq]; exact rec_alignUp64_eq_of_bounds h.2.2.1 h.2.2.2.1 h.2.2.2.2⟩
+
+private theorem rec_gate_rows (decay : codegen.recurrence.DecayKind) (gram : U32) :
+    codegen.recurrence.plan.gate_columns decay 0#u32 gram ⦃ g => g.val = chunkedGate decay gram.val ⦄ := by
+  cases decay <;> simp [codegen.recurrence.plan.gate_columns, WP.spec_ok, chunkedGate]
+
+/-- A chunked kernel's header, ring, Gram matrix and decays in order. -/
+def ChunkedSmemLayoutOk (l : codegen.recurrence.plan.ChunkedSmemLayout)
+    (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) : Prop :=
+  l.total_bytes.val = chunkedSmemBytesMin cfg.stage cfg.decay cfg.dtype cfg.chunk_size.val cfg.key_dim.val
+    cfg.value_block.val cfg.stages.val ∧
+  l.release_off.val = cfg.stages.val * 8 ∧
+  l.tmem_slot_off.val = alignUp (cfg.stages.val * 16) 64 ∧
+  l.values_off.val = tileBytesNat cfg.dtype (cfg.chunk_size.val * cfg.key_dim.val) ∧
+  l.stage_bytes.val = l.values_off.val + chunkedValueBytes cfg.stage cfg.dtype cfg.chunk_size.val
+    cfg.key_dim.val cfg.value_block.val ∧
+  l.stage_stride.val = alignUp1024 l.stage_bytes.val ∧
+  l.ring_off.val = alignUp1024 (l.tmem_slot_off.val + 4) ∧
+  l.tri_off.val = l.ring_off.val + cfg.stages.val * l.stage_stride.val ∧
+  l.g_off.val = l.tri_off.val + alignUp1024 (chunkedGram cfg.stage cfg.chunk_size.val *
+    chunkedGram cfg.stage cfg.chunk_size.val * 4) ∧
+  l.keys_bytes.val = tileBytesNat cfg.dtype (cfg.chunk_size.val * cfg.key_dim.val) ∧
+  l.values_bytes.val = chunkedValueBytes cfg.stage cfg.dtype cfg.chunk_size.val cfg.key_dim.val
+    cfg.value_block.val
+
+set_option maxHeartbeats 1000000 in
+/-- `derive_chunked_smem_layout` never panics and reserves exactly `chunkedSmemBytesMin`'s bytes. -/
+@[step]
+theorem derive_chunked_smem_layout_spec (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
+    codegen.recurrence.plan.derive_chunked_smem_layout cfg ⦃ r =>
+      match r with
+      | .Err _ => True
+      | .Ok l => ChunkedSmemLayoutOk l cfg ⦄ := by
+  unfold codegen.recurrence.plan.derive_chunked_smem_layout
+  apply WP.spec_bind (rec_operand_bytes cfg.dtype cfg.chunk_size cfg.key_dim)
+  intro r hkeys
+  cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok keys =>
+  simp only [rec_try_branch_ok, bind_ok]
+  apply WP.spec_bind (rec_values_bytes cfg)
+  intro r hvalues
+  cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok values =>
+  simp only [rec_try_branch_ok, bind_ok, rec_cursor_new 1#u32 (by decide)]
+  place_tile (rec_word_tile ⟨0#u32, 1#u32⟩ 1#u32 keys 1#u32 ⟨rfl, by decide, rfl⟩)
+  rintro _ fK ⟨_, aK, hK⟩
+  place_tile (rec_word_tile fK 1#u32 values 1#u32 aK)
+  rintro vo fV ⟨ovo, _, hV⟩
+  simp only [rime_ptx.rime_cute.storage.SmemStorage.bytes, bind_ok]
+  place_tile (rec_word_tile ⟨0#u32, 1#u32⟩ cfg.stages 8#u32 1#u32 ⟨rfl, by decide, rfl⟩)
+  rintro _ fB ⟨_, aB, hB⟩
+  place_tile (rec_word_tile fB cfg.stages 8#u32 1#u32 aB)
+  rintro ro fR ⟨oro, _, hR⟩
+  apply WP.spec_bind (rec_pack_after64 fR.end)
+  intro r hs
+  cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok slot =>
+  simp only [rec_try_branch_ok, bind_ok]
+  place_tile (rec_word_tile slot 1#u32 1#u32 4#u32 hs.1)
+  rintro tslot fS ⟨oto, _, hS⟩
+  simp only [rec_cursor_new 1024#u32 (by decide), rec_try_branch_ok, bind_ok]
+  place_tile (rec_chunk_tile ⟨0#u32, 1024#u32⟩ 1#u32 fS.end 1#u32 ⟨rfl, by decide, rfl⟩)
+  rintro _ fH ⟨_, aH, hH⟩
+  apply WP.spec_bind (rec_chunk_bytes 1#u32 fV.end 1#u32)
+  intro r hstride
+  cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok stride =>
+  simp only [rec_try_branch_ok, bind_ok]
+  place_tile (rec_chunk_tile fH cfg.stages stride 1#u32 aH)
+  rintro ringo fRing ⟨oring, aRing, hRing⟩
+  have hb : (match cfg.stage with
+      | .IntraChunkSolve => ok true
+      | .InterChunkState => ok false
+      | .ChunkOutput => ok false : Result Bool) ⦃ b => (b = true ↔ cfg.stage = .IntraChunkSolve) ⦄ := by
+    cases cfg.stage <;> simp
+  apply WP.spec_bind hb
+  intro b hbi
+  have hgram_spec : (if b then ok cfg.chunk_size else ok 0#u32 : Result U32) ⦃ g =>
+      g.val = chunkedGram cfg.stage cfg.chunk_size.val ⦄ := by
+    cases b
+    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+      have hni : cfg.stage ≠ .IntraChunkSolve := fun h => absurd (hbi.mpr h) (by decide)
+      cases hs : cfg.stage <;> simp_all [chunkedGram]
+    · simp only [↓reduceIte, WP.spec_ok]
+      simp [hbi.mp rfl, chunkedGram]
+  apply WP.spec_bind hgram_spec
+  intro gram hgram
+  place_tile (rec_chunk_tile fRing gram gram 4#u32 aRing)
+  rintro trio fT ⟨otri, aT, hT⟩
+  apply WP.spec_bind (rec_gate_rows cfg.decay gram)
+  intro gate hgate
+  place_tile (rec_chunk_tile fT 1#u32 gate 4#u32 aT)
+  rintro go fG ⟨ogo, _, hG⟩
+  simp only [WP.spec_ok, ChunkedSmemLayoutOk]
+  simp only [show (1#u32 : U32).val = 1 from rfl, show (4#u32 : U32).val = 4 from rfl,
+    show (8#u32 : U32).val = 8 from rfl, one_mul, mul_one] at hK hV hB hR hS hH hstride hRing hT hG
+  have hfK : fK.end.val = keys.val := by simpa using hK
+  have hfB : fB.end.val = cfg.stages.val * 8 := by simpa using hB
+  have hfH : fH.end.val = alignUp1024 fS.end.val := by simpa using hH
+  have hslot : tslot.val = alignUp (cfg.stages.val * 16) 64 := by
+    rw [oto, hs.2, hR, hfB]; ring_nf
+  have hheader : fH.end.val = alignUp1024 (alignUp (cfg.stages.val * 16) 64 + 4) := by
+    rw [hfH, hS, ← oto, hslot]
+  have hstage : stride.val = alignUp1024 (tileBytesNat cfg.dtype (cfg.chunk_size.val * cfg.key_dim.val) +
+      chunkedValueBytes cfg.stage cfg.dtype cfg.chunk_size.val cfg.key_dim.val cfg.value_block.val) := by
+    rw [hstride.1, hV, hfK, hkeys, hvalues]
+  have hring_pad : alignUp1024 (cfg.stages.val * stride.val) = cfg.stages.val * stride.val :=
+    rec_unpadded _ (by rw [Nat.mul_mod, hstride.2, mul_zero, Nat.zero_mod])
+  refine ⟨?_, by rw [oro, hfB], hslot, by rw [ovo, hfK, hkeys], by rw [hV, ovo, hvalues], hstride.1,
+    by rw [oring, hfH, hS, ← oto], by rw [otri, hRing, hring_pad, oring], by rw [ogo, hT, otri, hgram], hkeys,
+    hvalues⟩
+  rw [hG, hT, hRing, hring_pad, hheader, hstage, hgate, hgram]
+  unfold chunkedSmemBytesMin
+  rfl
 
 /-- A stage's threads read its tile's key rows only for a chunk's state, whose are `dk`. -/
 theorem chunkedThreads_tile {family : codegen.legalize.NvidiaIsaFamily}
@@ -1419,7 +1508,7 @@ theorem derive_chunked_recurrence_resources_spec
         1 ≤ cfg.stages.val ∧ cfg.stages.val ≤ 8 ∧
         ChunkedFamilyTilesOk cfg.family cfg.stage cfg.decay cfg.dtype
           cfg.chunk_size.val cfg.key_dim.val cfg.value_block.val ∧
-        chunkedSmemBytesMin cfg.stage cfg.dtype cfg.chunk_size.val cfg.key_dim.val
+        chunkedSmemBytesMin cfg.stage cfg.decay cfg.dtype cfg.chunk_size.val cfg.key_dim.val
           cfg.value_block.val cfg.stages.val ≤ res.smem_bytes.val ∧
         32 ≤ res.threads_per_block.val ∧ res.threads_per_block.val % 32 = 0 ∧
         res.tmem_columns.val ≤ 512 ∧
@@ -1450,7 +1539,7 @@ theorem derive_chunked_recurrence_resources_spec
       step as ⟨rsm, hrsm⟩
       cases rsm with
       | Err e => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
-      | Ok smem =>
+      | Ok lay =>
         simp only [rec_try_branch_ok, bind_ok]
         -- Blackwell's tensor memory columns: the stage's base, a block-scaled fp4's pad, rounded.
         have htmem_tail : ∀ (base : U32),
@@ -1465,7 +1554,7 @@ theorem derive_chunked_recurrence_resources_spec
                   let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
                   match cf2 with
                   | .Continue val2 =>
-                    ok (core.result.Result.Ok ({ tile_m, tile_n, tile_k, smem_bytes := smem, tmem_columns := val2, threads_per_block := threads, direct_pkd_gram := false } : codegen.recurrence.plan.ChunkedRecurrenceResources))
+                    ok (core.result.Result.Ok ({ tile_m, tile_n, tile_k, smem_bytes := lay.total_bytes, tmem_columns := val2, threads_per_block := threads, direct_pkd_gram := false } : codegen.recurrence.plan.ChunkedRecurrenceResources))
                   | .Break residual =>
                     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                       codegen.recurrence.plan.ChunkedRecurrenceResources
@@ -1475,7 +1564,7 @@ theorem derive_chunked_recurrence_resources_spec
                 let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
                 match cf2 with
                 | .Continue val2 =>
-                  ok (core.result.Result.Ok ({ tile_m, tile_n, tile_k, smem_bytes := smem, tmem_columns := val2, threads_per_block := threads, direct_pkd_gram := false } : codegen.recurrence.plan.ChunkedRecurrenceResources))
+                  ok (core.result.Result.Ok ({ tile_m, tile_n, tile_k, smem_bytes := lay.total_bytes, tmem_columns := val2, threads_per_block := threads, direct_pkd_gram := false } : codegen.recurrence.plan.ChunkedRecurrenceResources))
                 | .Break residual =>
                   core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                     codegen.recurrence.plan.ChunkedRecurrenceResources
@@ -1483,7 +1572,7 @@ theorem derive_chunked_recurrence_resources_spec
               match r with
               | .Err _ => True
               | .Ok res =>
-                res.smem_bytes = smem ∧ res.threads_per_block = threads ∧
+                res.smem_bytes = lay.total_bytes ∧ res.threads_per_block = threads ∧
                 32 ≤ res.tmem_columns.val ∧ res.tmem_columns.val ≤ 512 ∧
                 base.val + (if isFp4DType cfg.dtype = true then 8 else 0) ≤ res.tmem_columns.val ⦄ := by
           intro base
@@ -1549,7 +1638,7 @@ theorem derive_chunked_recurrence_resources_spec
         cases is_blackwell_dc
         · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
           have hnbw : cfg.family ≠ .BlackwellTcgen05Tmem := fun h => absurd (hbw_iff.mpr h) (by decide)
-          exact ⟨hst1, hst8, htiles, hrsm, hthr.1, hthr.2, by decide, fun h => absurd h hnbw⟩
+          exact ⟨hst1, hst8, htiles, le_of_eq hrsm.1.symm, hthr.1, hthr.2, by decide, fun h => absurd h hnbw⟩
         · simp only [↓reduceIte]
           cases direct_pkd_gram
           · simp only [Bool.false_eq_true, ↓reduceIte]
@@ -1560,7 +1649,7 @@ theorem derive_chunked_recurrence_resources_spec
               | Err _ => trivial
               | Ok res =>
                 obtain ⟨hsm, hth, h32, h512, htm⟩ := hr
-                exact ⟨hst1, hst8, htiles, by rw [hsm]; exact hrsm, by rw [hth]; exact hthr.1,
+                exact ⟨hst1, hst8, htiles, by rw [hsm]; exact le_of_eq hrsm.1.symm, by rw [hth]; exact hthr.1,
                   by rw [hth]; exact hthr.2, h512,
                   fun _ _ => ⟨h32, by rw [hst_i]; unfold chunkedTmemMin; exact htm⟩⟩
             · have hst_s : cfg.stage = .InterChunkState := hrs.symm.trans hrs_c
@@ -1578,7 +1667,7 @@ theorem derive_chunked_recurrence_resources_spec
                 | Err _ => trivial
                 | Ok res =>
                   obtain ⟨hsm, hth, h32, h512, htm⟩ := hr
-                  exact ⟨hst1, hst8, htiles, by rw [hsm]; exact hrsm, by rw [hth]; exact hthr.1,
+                  exact ⟨hst1, hst8, htiles, by rw [hsm]; exact le_of_eq hrsm.1.symm, by rw [hth]; exact hthr.1,
                     by rw [hth]; exact hthr.2, h512,
                     fun _ _ => ⟨h32, by rw [hst_s]; unfold chunkedTmemMin; scalar_tac⟩⟩
             · have hst_o : cfg.stage = .ChunkOutput := hrs.symm.trans hrs_c
@@ -1587,12 +1676,12 @@ theorem derive_chunked_recurrence_resources_spec
               | Err _ => trivial
               | Ok res =>
                 obtain ⟨hsm, hth, h32, h512, htm⟩ := hr
-                exact ⟨hst1, hst8, htiles, by rw [hsm]; exact hrsm, by rw [hth]; exact hthr.1,
+                exact ⟨hst1, hst8, htiles, by rw [hsm]; exact le_of_eq hrsm.1.symm, by rw [hth]; exact hthr.1,
                   by rw [hth]; exact hthr.2, h512,
                   fun _ _ => ⟨h32, by rw [hst_o]; unfold chunkedTmemMin; exact htm⟩⟩
           · simp only [↓reduceIte, WP.spec_ok]
             have hpkd := hdpkd_iff.mp rfl
-            exact ⟨hst1, hst8, htiles, hrsm, hthr.1, hthr.2, by decide, fun _ hnd => absurd hpkd hnd⟩
+            exact ⟨hst1, hst8, htiles, le_of_eq hrsm.1.symm, hthr.1, hthr.2, by decide, fun _ hnd => absurd hpkd hnd⟩
 
 /-- Bundled invariants of a certified chunked recurrence candidate `(res, k_swz, v_swz)`. -/
 def ChunkedCandOk (facts : codegen.legalize.NvidiaTargetFacts)
@@ -1606,7 +1695,7 @@ def ChunkedCandOk (facts : codegen.legalize.NvidiaTargetFacts)
   (facts.supports_tma = true →
     Tma3dDescOk facts.family dtype c.val dk.val (tmaOuterBoxNat c.val) k_swz ∧
     Tma3dDescOk facts.family dtype v_outer vb.val (tmaOuterBoxNat v_outer) v_swz) ∧
-  chunkedSmemBytesMin stage dtype c.val dk.val vb.val stages.val ≤ res.smem_bytes.val ∧
+  chunkedSmemBytesMin stage decay dtype c.val dk.val vb.val stages.val ≤ res.smem_bytes.val ∧
   res.smem_bytes.val ≤ facts.max_smem_bytes.val ∧
   32 ≤ res.threads_per_block.val ∧ res.threads_per_block.val % 32 = 0 ∧
   res.threads_per_block.val ≤ facts.max_threads_per_block.val ∧
@@ -1961,7 +2050,7 @@ def RecurrencePlanOk (p : codegen.recurrence.plan.RecurrenceLaunchPlan)
       Tma3dDescOk facts.family req.dtype p.chunk_size.val p.value_block.val p.v_outer_box.val p.v_swizzle) ∧
     ChunkedFamilyTilesOk facts.family .IntraChunkSolve req.decay req.dtype
       p.chunk_size.val req.key_dim.val p.value_block.val ∧
-    chunkedSmemBytesMin .IntraChunkSolve req.dtype p.chunk_size.val req.key_dim.val p.value_block.val p.stages.val ≤ p.smem_bytes.val ∧
+    chunkedSmemBytesMin .IntraChunkSolve req.decay req.dtype p.chunk_size.val req.key_dim.val p.value_block.val p.stages.val ≤ p.smem_bytes.val ∧
     (facts.family = .BlackwellTcgen05Tmem → req.decay ≠ .PerKeyDim →
       32 ≤ p.tmem_columns.val ∧ chunkedTmemMin .IntraChunkSolve req.dtype p.chunk_size.val p.value_block.val ≤ p.tmem_columns.val)) ∧
   (req.kind = .ChunkState →
@@ -1974,7 +2063,7 @@ def RecurrencePlanOk (p : codegen.recurrence.plan.RecurrenceLaunchPlan)
       Tma3dDescOk facts.family req.dtype p.chunk_size.val p.value_block.val p.v_outer_box.val p.v_swizzle) ∧
     ChunkedFamilyTilesOk facts.family .InterChunkState req.decay req.dtype
       p.chunk_size.val req.key_dim.val p.value_block.val ∧
-    chunkedSmemBytesMin .InterChunkState req.dtype p.chunk_size.val req.key_dim.val p.value_block.val p.stages.val ≤ p.smem_bytes.val ∧
+    chunkedSmemBytesMin .InterChunkState req.decay req.dtype p.chunk_size.val req.key_dim.val p.value_block.val p.stages.val ≤ p.smem_bytes.val ∧
     (facts.family = .BlackwellTcgen05Tmem →
       32 ≤ p.tmem_columns.val ∧ chunkedTmemMin .InterChunkState req.dtype p.chunk_size.val p.value_block.val ≤ p.tmem_columns.val)) ∧
   (req.kind = .ChunkOutput →
@@ -1987,7 +2076,7 @@ def RecurrencePlanOk (p : codegen.recurrence.plan.RecurrenceLaunchPlan)
       Tma3dDescOk facts.family req.dtype req.key_dim.val p.value_block.val p.v_outer_box.val p.v_swizzle) ∧
     ChunkedFamilyTilesOk facts.family .ChunkOutput req.decay req.dtype
       p.chunk_size.val req.key_dim.val p.value_block.val ∧
-    chunkedSmemBytesMin .ChunkOutput req.dtype p.chunk_size.val req.key_dim.val p.value_block.val p.stages.val ≤ p.smem_bytes.val ∧
+    chunkedSmemBytesMin .ChunkOutput req.decay req.dtype p.chunk_size.val req.key_dim.val p.value_block.val p.stages.val ≤ p.smem_bytes.val ∧
     (facts.family = .BlackwellTcgen05Tmem →
       32 ≤ p.tmem_columns.val ∧ chunkedTmemMin .ChunkOutput req.dtype p.chunk_size.val p.value_block.val ≤ p.tmem_columns.val))
 
@@ -2204,15 +2293,18 @@ private theorem plan_step_or_bwd_spec
                             else if 128#u32 > facts.max_threads_per_block then
                               ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
                             else
-                              let r ← codegen.recurrence.plan.compute_step_smem is_bwd req.decay req.delta_rule req.key_dim req.value_dim facts.max_smem_bytes
+                              let r ← codegen.recurrence.plan.derive_step_smem_layout is_bwd req.decay req.delta_rule req.key_dim req.value_dim
                               let cf ← core.result.Result.Insts.CoreOpsTry.branch r
                               match cf with
                               | .Continue val =>
-                                ok (core.result.Result.Ok
-                                  ({ family := facts.family, chunk_size := 1#u32, key_dim := req.key_dim,
-                                     value_block := req.value_dim, conv_width := 0#u32, stages := 1#u32,
-                                     threads_per_block := 128#u32, smem_bytes := val, tmem_columns := 0#u32,
-                                     swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, v_swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
+                                if val.total_bytes > facts.max_smem_bytes then
+                                  ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                else
+                                  ok (core.result.Result.Ok
+                                    ({ family := facts.family, chunk_size := 1#u32, key_dim := req.key_dim,
+                                       value_block := req.value_dim, conv_width := 0#u32, stages := 1#u32,
+                                       threads_per_block := 128#u32, smem_bytes := val.total_bytes, tmem_columns := 0#u32,
+                                       swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, v_swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
                               | .Break residual =>
                                 core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                                   codegen.recurrence.plan.RecurrenceLaunchPlan
@@ -2252,37 +2344,41 @@ private theorem plan_step_or_bwd_spec
                             | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok]
                             | Ok val =>
                               simp only [rec_try_branch_ok, bind_ok]
-                              rw [WP.spec_ok]; unfold RecurrencePlanOk
-                              obtain ⟨hsm_min, hsm_max⟩ := hr
-                              cases is_bwd
-                              · cases is_pool
-                                · obtain ⟨hk, hseq1⟩ := hst rfl rfl
+                              by_cases hsmx : val.total_bytes > facts.max_smem_bytes
+                              · simp only [hsmx, ↓reduceIte, WP.spec_ok]
+                              · simp only [hsmx, ↓reduceIte]
+                                rw [WP.spec_ok]; unfold RecurrencePlanOk
+                                have hsm_max : val.total_bytes.val ≤ facts.max_smem_bytes.val := by scalar_tac
+                                have hsm_min := le_of_eq hr.1.symm
+                                cases is_bwd
+                                · cases is_pool
+                                  · obtain ⟨hk, hseq1⟩ := hst rfl rfl
+                                    exact ⟨rfl, by scalar_tac, hdk_pos, hdv_pos, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac,
+                                      by scalar_tac, hsm_max, by scalar_tac, by scalar_tac, hpdl,
+                                      (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                                      (fun _ => ⟨hseq1, rfl, rfl, hbh_le, hsm_min, rfl⟩),
+                                      (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                                      (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                                      (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                                      (fun h => by rw [hk] at h; cases h)⟩
+                                  · obtain ⟨hk, hseq1, hsin, hsout⟩ := hpl rfl rfl
+                                    exact ⟨rfl, by scalar_tac, hdk_pos, hdv_pos, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac,
+                                      by scalar_tac, hsm_max, by scalar_tac, by scalar_tac, hpdl,
+                                      (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                                      (fun h => by rw [hk] at h; cases h),
+                                      (fun _ => ⟨hseq1, hsin, hsout, rfl, rfl, hbh_le, hsm_min, rfl⟩),
+                                      (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                                      (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                                      (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h)⟩
+                                · obtain ⟨hk, hsin⟩ := hbwd rfl
                                   exact ⟨rfl, by scalar_tac, hdk_pos, hdv_pos, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac,
                                     by scalar_tac, hsm_max, by scalar_tac, by scalar_tac, hpdl,
                                     (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
-                                    (fun _ => ⟨hseq1, rfl, rfl, hbh_le, hsm_min, rfl⟩),
                                     (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
+                                    (fun _ => ⟨hsin, rfl, rfl, hbh_le, hsm_min, rfl⟩),
                                     (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
                                     (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
                                     (fun h => by rw [hk] at h; cases h)⟩
-                                · obtain ⟨hk, hseq1, hsin, hsout⟩ := hpl rfl rfl
-                                  exact ⟨rfl, by scalar_tac, hdk_pos, hdv_pos, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac,
-                                    by scalar_tac, hsm_max, by scalar_tac, by scalar_tac, hpdl,
-                                    (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
-                                    (fun h => by rw [hk] at h; cases h),
-                                    (fun _ => ⟨hseq1, hsin, hsout, rfl, rfl, hbh_le, hsm_min, rfl⟩),
-                                    (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
-                                    (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
-                                    (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h)⟩
-                              · obtain ⟨hk, hsin⟩ := hbwd rfl
-                                exact ⟨rfl, by scalar_tac, hdk_pos, hdv_pos, by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac,
-                                  by scalar_tac, hsm_max, by scalar_tac, by scalar_tac, hpdl,
-                                  (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
-                                  (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
-                                  (fun _ => ⟨hsin, rfl, rfl, hbh_le, hsm_min, rfl⟩),
-                                  (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
-                                  (fun h => by rw [hk] at h; cases h), (fun h => by rw [hk] at h; cases h),
-                                  (fun h => by rw [hk] at h; cases h)⟩
                   have hdispatch :
                       (do
                         let (rkk, is_bwd) ←
@@ -2323,15 +2419,18 @@ private theorem plan_step_or_bwd_spec
                                 else if 128#u32 > facts.max_threads_per_block then
                                   ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
                                 else
-                                  let r ← codegen.recurrence.plan.compute_step_smem is_bwd req.decay req.delta_rule req.key_dim req.value_dim facts.max_smem_bytes
+                                  let r ← codegen.recurrence.plan.derive_step_smem_layout is_bwd req.decay req.delta_rule req.key_dim req.value_dim
                                   let cf ← core.result.Result.Insts.CoreOpsTry.branch r
                                   match cf with
                                   | .Continue val =>
-                                    ok (core.result.Result.Ok
-                                      ({ family := facts.family, chunk_size := 1#u32, key_dim := req.key_dim,
-                                         value_block := req.value_dim, conv_width := 0#u32, stages := 1#u32,
-                                         threads_per_block := 128#u32, smem_bytes := val, tmem_columns := 0#u32,
-                                         swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, v_swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
+                                    if val.total_bytes > facts.max_smem_bytes then
+                                      ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                    else
+                                      ok (core.result.Result.Ok
+                                        ({ family := facts.family, chunk_size := 1#u32, key_dim := req.key_dim,
+                                           value_block := req.value_dim, conv_width := 0#u32, stages := 1#u32,
+                                           threads_per_block := 128#u32, smem_bytes := val.total_bytes, tmem_columns := 0#u32,
+                                           swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, v_swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
                                   | .Break residual =>
                                     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                                       codegen.recurrence.plan.RecurrenceLaunchPlan
@@ -2358,15 +2457,18 @@ private theorem plan_step_or_bwd_spec
                                 else if 128#u32 > facts.max_threads_per_block then
                                   ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.TileUnsupportedOnFamily)
                                 else
-                                  let r ← codegen.recurrence.plan.compute_step_smem is_bwd req.decay req.delta_rule req.key_dim req.value_dim facts.max_smem_bytes
+                                  let r ← codegen.recurrence.plan.derive_step_smem_layout is_bwd req.decay req.delta_rule req.key_dim req.value_dim
                                   let cf ← core.result.Result.Insts.CoreOpsTry.branch r
                                   match cf with
                                   | .Continue val =>
-                                    ok (core.result.Result.Ok
-                                      ({ family := facts.family, chunk_size := 1#u32, key_dim := req.key_dim,
-                                         value_block := req.value_dim, conv_width := 0#u32, stages := 1#u32,
-                                         threads_per_block := 128#u32, smem_bytes := val, tmem_columns := 0#u32,
-                                         swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, v_swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
+                                    if val.total_bytes > facts.max_smem_bytes then
+                                      ok (core.result.Result.Err codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+                                    else
+                                      ok (core.result.Result.Ok
+                                        ({ family := facts.family, chunk_size := 1#u32, key_dim := req.key_dim,
+                                           value_block := req.value_dim, conv_width := 0#u32, stages := 1#u32,
+                                           threads_per_block := 128#u32, smem_bytes := val.total_bytes, tmem_columns := 0#u32,
+                                           swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, v_swizzle := rime_ptx.rime_cute.swizzle.SwizzleMode.None, k_outer_box := 1#u32, v_outer_box := 1#u32 } : codegen.recurrence.plan.RecurrenceLaunchPlan))
                                   | .Break residual =>
                                     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                                       codegen.recurrence.plan.RecurrenceLaunchPlan
@@ -2597,181 +2699,11 @@ private theorem plan_chunked_spec
             · simp only [↓reduceIte, WP.spec_ok]
           · simp only [↓reduceIte, WP.spec_ok]
 
-/-- The step packs its words together, while each matrix of a chunk
-occupies a whole swizzle period. -/
-private def CursorLayout (s : rime_ptx.rime_cute.storage.SmemStorage) (a : Nat) : Prop :=
-  s.alignment.val = a ∧ s.end.val % a = 0
-
-private theorem rec_cursor_extent (s : rime_ptx.rime_cute.storage.SmemStorage) (next : U32)
-    (a : Nat) (hu : a = 1 ∨ a = 1024) (ha : s.alignment.val = a) :
-    rime_ptx.rime_cute.storage.SmemStorage.extend_to s next ⦃ p =>
-      match p.1 with
-      | .Err _ => True
-      | .Ok start => start = s.end ∧ CursorLayout p.2 a ∧ p.2.end.val = alignUp next.val a ⦄ := by
-  unfold rime_ptx.rime_cute.storage.SmemStorage.extend_to
-  apply WP.spec_bind (U32.rem_spec next (by rw [ha]; omega))
-  intro rest hr
-  rw [ha] at hr
-  have hp : (if rest = 0#u32 then ok (0#u32 : U32) else s.alignment - rest) ⦃ pad =>
-      next.val + pad.val = alignUp next.val a ⦄ := by
-    have hlt : rest.val < a := by rw [hr]; exact Nat.mod_lt _ (by omega)
-    by_cases hz : rest = 0#u32
-    · have hzero : rest.val = 0 := by rw [hz]; rfl
-      rw [ite_eq_left hz, WP.spec_ok]
-      change next.val + 0 = _
-      rcases hu with rfl | rfl <;> unfold alignUp <;> omega
-    · have hpos : 0 < rest.val := by scalar_tac
-      rw [ite_eq_right hz]
-      apply WP.spec_mono (UScalar.sub_spec (x := s.alignment) (y := rest) (by omega))
-      rintro p ⟨h, _⟩
-      rcases hu with rfl | rfl <;> unfold alignUp <;> omega
-  apply WP.spec_bind hp
-  intro pad hpad
-  simp only [lift, bind_ok]
-  cases he : U32.checked_add next pad with
-  | none => simp only [WP.spec_ok]
-  | some stop =>
-    have hend := rec_u32_checked_add_some he
-    rw [hpad] at hend
-    simp only [WP.spec_ok, CursorLayout]
-    exact ⟨trivial, ⟨ha, by rw [hend]; unfold alignUp; simp⟩, hend⟩
-
-private theorem rec_cursor_tile (s : rime_ptx.rime_cute.storage.SmemStorage) (rows columns elem : U32)
-    {a : Nat} (hu : a = 1 ∨ a = 1024) (hs : CursorLayout s a) :
-    rime_ptx.rime_cute.storage.SmemStorage.tile s rows columns elem ⦃ p =>
-      match p.1 with
-      | .Err _ => True
-      | .Ok off => off.val = s.end.val ∧ CursorLayout p.2 a ∧
-          p.2.end.val = s.end.val + alignUp (rows.val * columns.val * elem.val) a ⦄ := by
-  unfold rime_ptx.rime_cute.storage.SmemStorage.tile
-  simp only [lift, bind_ok]
-  cases hm : U32.checked_mul rows columns with | none => simp only [WP.spec_ok] | some count =>
-  dsimp only
-  cases hb : U32.checked_mul count elem with | none => simp only [WP.spec_ok] | some bytes =>
-  dsimp only
-  cases he : U32.checked_add s.end bytes with | none => simp only [WP.spec_ok] | some next =>
-  apply WP.spec_mono (rec_cursor_extent s next a hu hs.1)
-  intro ⟨r, out⟩ h
-  cases r with
-  | Err _ => trivial
-  | Ok at_ =>
-    dsimp only at h ⊢
-    refine ⟨by rw [h.1], h.2.1, ?_⟩
-    rw [h.2.2, rec_u32_checked_add_some he, rec_u32_checked_mul_some hb, rec_u32_checked_mul_some hm]
-    have hdiv := hs.2
-    rcases hu with rfl | rfl <;> unfold alignUp <;> omega
-
-private theorem rec_cursor_overlay (left right : rime_ptx.rime_cute.storage.SmemStorage)
-    (hl : CursorLayout left 1024) (hr : CursorLayout right 1024) :
-    rime_ptx.rime_cute.storage.SmemStorage.overlay left right ⦃ p =>
-      match p.1 with
-      | .Err _ => True
-      | .Ok _ => p.2.end.val = max left.end.val right.end.val ∧ CursorLayout p.2 1024 ⦄ := by
-  unfold rime_ptx.rime_cute.storage.SmemStorage.overlay
-  by_cases fits : right.end ≤ left.end
-  · have order : right.end.val ≤ left.end.val := by scalar_tac
-    simp only [fits, ↓reduceIte, WP.spec_ok, max_eq_left order]
-    exact ⟨trivial, hl⟩
-  · have order : left.end.val ≤ right.end.val := by scalar_tac
-    rw [ite_eq_right fits]
-    apply rec_spec_bind_prod2 (rec_cursor_extent left right.end 1024 (.inr rfl) hl.1)
-    intro r out ho
-    cases r with
-    | Err _ => simp only [WP.spec_ok]
-    | Ok offset =>
-      dsimp only at ho
-      have end_eq : alignUp right.end.val 1024 = right.end.val := by
-        have := hr.2
-        unfold alignUp
-        omega
-      rw [end_eq] at ho
-      simp only [WP.spec_ok, max_eq_right order]
-      exact ⟨ho.2.2, ho.2.1⟩
-
-private theorem rec_chunk_tile (s : rime_ptx.rime_cute.storage.SmemStorage) (rows columns elem : U32)
-    (hs : CursorLayout s 1024) :
-    rime_ptx.rime_cute.storage.SmemStorage.tile s rows columns elem ⦃ p =>
-      match p.1 with
-      | .Err _ => True
-      | .Ok off => off.val = s.end.val ∧ CursorLayout p.2 1024 ∧
-          p.2.end.val = s.end.val + alignUp1024 (rows.val * columns.val * elem.val) ⦄ := by
-  have eq (x : Nat) : alignUp x 1024 = alignUp1024 x := by unfold alignUp alignUp1024; omega
-  simpa only [eq] using rec_cursor_tile s rows columns elem (.inr rfl) hs
-
-private theorem rec_word_tile (s : rime_ptx.rime_cute.storage.SmemStorage) (rows columns elem : U32)
-    (hs : CursorLayout s 1) :
-    rime_ptx.rime_cute.storage.SmemStorage.tile s rows columns elem ⦃ p =>
-      match p.1 with
-      | .Err _ => True
-      | .Ok off => off.val = s.end.val ∧ CursorLayout p.2 1 ∧
-          p.2.end.val = s.end.val + rows.val * columns.val * elem.val ⦄ := by
-  have eq (x : Nat) : alignUp x 1 = x := by simp [alignUp]
-  simpa only [eq] using rec_cursor_tile s rows columns elem (.inl rfl) hs
-
-private theorem rec_layout_error {T : Type} (e : rime_ptx.rime_cute.layout.LayoutError) :
-    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual T
-      codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError (.Err e) =
-        ok (.Err (match e with | .Overflow => .SmemBudgetExceeded | _ => .InvalidDimensions)) := by
-  cases e <;> simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual,
-    codegen.recurrence.plan.RecurrencePlanError.Insts.CoreConvertFromLayoutError.from]
-
-/-- A successful reservation continues with the returned offset and
-updated storage. The plan translates an allocation error immediately. -/
-local macro "place_tile " h:term : tactic =>
-  `(tactic| (
-    apply rec_spec_bind_prod2 $h
-    intro result
-    cases result
-    case Err =>
-      intro _ _
-      simp only [rec_try_branch_err, bind_ok, rec_layout_error, WP.spec_ok]
-    rename_i off
-    revert off
-    simp only [rec_try_branch_ok, bind_ok]))
-
-private theorem rec_cursor_new (a : U32) (ha : a ≠ 0#u32) :
-    rime_ptx.rime_cute.storage.SmemStorage.new a = ok (.Ok { «end» := 0#u32, alignment := a }) := by
-  simp only [rime_ptx.rime_cute.storage.SmemStorage.new, ha, ↓reduceIte]
-
-private theorem rec_chunk_bytes (rows cols elem : U32) :
-    codegen.recurrence.plan.chunk_tile_bytes rows cols elem ⦃ r =>
-      match r with
-      | .Err _ => True
-      | .Ok b => b.val = alignUp1024 (rows.val * cols.val * elem.val) ∧ b.val % 1024 = 0 ⦄ := by
-  unfold codegen.recurrence.plan.chunk_tile_bytes
-  simp only [rec_cursor_new 1024#u32 (by decide), bind_ok, rec_try_branch_ok]
-  place_tile (rec_chunk_tile ⟨0#u32, 1024#u32⟩ rows cols elem ⟨rfl, rfl⟩)
-  rintro _ s ⟨_, hs, he⟩
-  simp only [rime_ptx.rime_cute.storage.SmemStorage.bytes, bind_ok, WP.spec_ok]
-  exact ⟨by simpa using he, hs.2⟩
-
-private theorem rec_pack_after (last align : U32) :
-    codegen.recurrence.plan.packed_after last align ⦃ r =>
-      match r with
-      | .Err _ => True
-      | .Ok s => CursorLayout s 1 ∧ last.val ≤ s.end.val ∧ s.end.val % align.val = 0 ⦄ := by
-  unfold codegen.recurrence.plan.packed_after
-  apply WP.spec_bind (checked_align_up_spec last align)
-  intro o h
-  cases o with | none => simp only [WP.spec_ok] | some start =>
-  simp only [rec_cursor_new 1#u32 (by decide), bind_ok, rec_try_branch_ok]
-  place_tile (rec_word_tile ⟨0#u32, 1#u32⟩ 1#u32 start 1#u32 ⟨rfl, rfl⟩)
-  rintro _ s ⟨_, hs, he⟩
-  have heq : s.end.val = start.val := by simpa using he
-  simp only [WP.spec_ok, heq]
-  exact ⟨hs, h.2.2.1, h.2.2.2.2⟩
-
 private theorem rec_max_spec (x y : U32) :
     (if x > y then ok x else ok y) ⦃ v => v.val = max x.val y.val ⦄ := by
   by_cases h : x > y
   · simp [h, WP.spec_ok, max_eq_left (show y.val ≤ x.val by scalar_tac)]
   · simp [h, WP.spec_ok, max_eq_right (show x.val ≤ y.val by scalar_tac)]
-
-private theorem rec_aligned (n : Nat) : alignUp1024 n % 1024 = 0 := by simp [alignUp1024]
-
-private theorem rec_unpadded (n : Nat) (h : n % 1024 = 0) : alignUp1024 n = n := by
-  unfold alignUp1024
-  omega
 
 private theorem overlayAligned (left right : Nat) :
     max (alignUp1024 left) (alignUp1024 right) = alignUp1024 (max left right) := by
@@ -2826,7 +2758,7 @@ private theorem backward_tiles_spec
   have hdk : dk.val = alignUp key_dim.val 64 :=
     rec_alignUp64_eq_of_bounds h.2.2.1 h.2.2.2.1 h.2.2.2.2
   simp only [rec_cursor_new 1024#u32 (by decide), rec_try_branch_ok, bind_ok]
-  place_tile (rec_chunk_tile ⟨0#u32, 1024#u32⟩ 1#u32 1024#u32 1#u32 ⟨rfl, rfl⟩)
+  place_tile (rec_chunk_tile ⟨0#u32, 1024#u32⟩ 1#u32 1024#u32 1#u32 ⟨rfl, by decide, rfl⟩)
   rintro _ hdr ⟨_, ahdr, hhdr⟩
   have header : hdr.end.val = 1024 := hhdr
   apply WP.spec_bind (rec_chunk_columns decay chunk_size key_dim)
@@ -3552,12 +3484,6 @@ private theorem rec_spec_ite {α : Type} {c : Prop} [Decidable c] {a b : Result 
   · rw [ite_eq_right h]
     exact hf h
 
-/-- Bytes a staged step keeps for its gains: a vector of them where each key dimension has its own. -/
-def gainBytes (decay : codegen.recurrence.DecayKind) (key_dim : Nat) : Nat :=
-  match decay with
-  | .PerKeyDim => key_dim * 4
-  | .None | .PerHead => 0
-
 /-- Causal convolution history length (`conv_width - 1` when `conv_width >= 2`, else `0`). -/
 def histLen (conv_width : Nat) : Nat :=
   if conv_width ≥ 2 then conv_width - 1 else 0
@@ -3618,10 +3544,6 @@ private theorem rec_history_rows (k v cw se he : U32) :
       (fun _ => rec_spec_ite (fun _ => (WP.spec_ok _).mpr trivial) fun _ => valid) fun _ => valid)
       fun _ => valid
 
-private theorem rec_gain_columns (decay : codegen.recurrence.DecayKind) (key : U32) :
-    codegen.recurrence.plan.gate_columns decay key 0#u32 ⦃ w => w.val * 4 = gainBytes decay key.val ⦄ := by
-  cases decay <;> simp [codegen.recurrence.plan.gate_columns, WP.spec_ok, gainBytes]
-
 /-- The vectors and histories are disjoint, both history and state start on
 16-byte boundaries and the final extent is a whole swizzle period. -/
 @[step]
@@ -3638,7 +3560,7 @@ theorem derive_staged_step_smem_layout_spec
   intro r h
   cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok rows =>
   simp only [rec_cursor_new 1#u32 (by decide), rec_try_branch_ok, bind_ok]
-  place_tile (rec_word_tile ⟨0#u32, 1#u32⟩ 1#u32 128#u32 1#u32 ⟨rfl, rfl⟩)
+  place_tile (rec_word_tile ⟨0#u32, 1#u32⟩ 1#u32 128#u32 1#u32 ⟨rfl, by decide, rfl⟩)
   rintro _ hdr ⟨_, ahdr, hhdr⟩
   have header : hdr.end.val = 128 := hhdr
   place_tile (rec_word_tile hdr 1#u32 key_dim 4#u32 ahdr)

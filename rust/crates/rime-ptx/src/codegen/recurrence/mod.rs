@@ -1313,10 +1313,9 @@ fn build_blackwell_tcgen05_rec_kernel(
     tmem_columns: u32,
     threads_per_block: u32,
 ) -> PtxKernel {
-    let b_rows = match spec.stage {
-        RecurrenceStage::IntraChunkSolve | RecurrenceStage::InterChunkState => spec.chunk_size,
-        RecurrenceStage::ChunkOutput => spec.key_dim,
-    };
+    // The B operand's rows: the stage's values or states (`chunk_values_tile`), the chunk's keys in its Gram matrix.
+    let b_rows = chunk_values_tile(spec.stage, spec.chunk_size, spec.key_dim, spec.value_block)
+        .map_or(spec.chunk_size, |(rows, _)| rows);
     let loads_b = !matches!(spec.stage, RecurrenceStage::IntraChunkSolve);
     let direct_pkd = uses_direct_pkd_intra_gram(spec);
     let tc_kind = spec.dtype.tcgen05_kind();
@@ -1868,10 +1867,9 @@ fn build_hopper_wgmma_rec_kernel(
     smem: &ChunkedSmemLayout,
     threads_per_block: u32,
 ) -> PtxKernel {
-    let b_rows = match spec.stage {
-        RecurrenceStage::IntraChunkSolve | RecurrenceStage::InterChunkState => spec.chunk_size,
-        RecurrenceStage::ChunkOutput => spec.key_dim,
-    };
+    // The B operand's rows: the stage's values or states (`chunk_values_tile`), the chunk's keys in its Gram matrix.
+    let b_rows = chunk_values_tile(spec.stage, spec.chunk_size, spec.key_dim, spec.value_block)
+        .map_or(spec.chunk_size, |(rows, _)| rows);
     let loads_b = !matches!(spec.stage, RecurrenceStage::IntraChunkSolve);
     let direct_pkd = uses_direct_pkd_intra_gram(spec);
     let dtype_ptx = spec.dtype.ptx_elem();
@@ -2374,19 +2372,14 @@ fn build_mma_sync_rec_kernel(
     threads_per_block: u32,
     uses_tma: bool,
 ) -> PtxKernel {
-    let b_rows = match spec.stage {
-        RecurrenceStage::IntraChunkSolve | RecurrenceStage::InterChunkState => spec.chunk_size,
-        RecurrenceStage::ChunkOutput => spec.key_dim,
-    };
-    let b_cols = match spec.stage {
-        RecurrenceStage::IntraChunkSolve => spec.key_dim,
-        RecurrenceStage::InterChunkState | RecurrenceStage::ChunkOutput => spec.value_block,
-    };
-    // A chunk's key tile and its value or state tile are dense: a chunk spans their stage bytes in global memory too.
-    let k_tile_bytes = smem.values_off;
-    let b_tile_bytes = smem.stage_bytes - smem.values_off;
-    let k_row_bytes = spec.dtype.checked_tile_bytes(spec.key_dim).unwrap_or(0);
-    let b_row_bytes = spec.dtype.checked_tile_bytes(b_cols).unwrap_or(0);
+    // The B operand's rows: the stage's values or states (`chunk_values_tile`), the chunk's keys in its Gram matrix.
+    let b_rows = chunk_values_tile(spec.stage, spec.chunk_size, spec.key_dim, spec.value_block)
+        .map_or(spec.chunk_size, |(rows, _)| rows);
+    // A chunk's key tile and its value or state tile are dense: a chunk spans their bytes in global memory too, a
+    // row of either its tile's over its rows.
+    let (k_tile_bytes, b_tile_bytes) = (smem.keys_bytes, smem.values_bytes);
+    let k_row_bytes = k_tile_bytes / spec.chunk_size;
+    let b_row_bytes = b_tile_bytes / b_rows;
     let loads_b = !matches!(spec.stage, RecurrenceStage::IntraChunkSolve);
     // The chunk output's values are each chunk's state, rows of keys rather than of tokens.
     let values_are_states = matches!(spec.stage, RecurrenceStage::ChunkOutput);
