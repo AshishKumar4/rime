@@ -346,7 +346,7 @@ impl Layout {
     /// cycles and branch decisions, stopping where an exchange makes
     /// the result equal across an entire line of the grid.
     pub(super) fn rank_local(
-        &mut self, program: &Program, grid: &Grid, local_inputs: &BTreeSet<usize>,
+        &mut self, program: &Program, grid: &Grid, local_inputs: &BTreeSet<usize>, moved: &super::Moved,
     ) -> Result<(), Error> {
         let main = program.body_of(program.main);
         let mut next = vec![Vec::new(); self.classes.len()];
@@ -363,59 +363,65 @@ impl Layout {
                 }
             }
         }
-        let mut exchanges = Vec::new();
-        let mut local = Vec::new();
-        for &i in local_inputs { local.push(self.of[&main.args[i]]); }
+        let mut groups = vec![vec![0; grid.devices as usize]; self.classes.len()];
+        let distinct: Vec<_> = (0..grid.devices).collect();
+        let mut open = Vec::new();
+        for &i in local_inputs { open.push((self.of[&main.args[i]], distinct.clone())); }
         for site in &self.sites {
             let node = &program.bodies[site.place.0].nodes[site.place.1];
             let (reads, writes) = site.tensors.split_at(node.operands.len());
-            match &node.op {
-                Op::PartitionId | Op::Recv { .. } => local.extend_from_slice(writes),
-                Op::Exchange(what) => exchanges.push((what, writes.to_vec())),
+            let partition = match &node.op {
+                Op::PartitionId | Op::Recv { .. } => distinct.clone(),
+                Op::Exchange(what) => crate::alike::received(what, grid.devices),
                 _ => {
                     for &class in reads { next[class].extend_from_slice(writes); }
+                    continue;
                 }
+            };
+            open.extend(writes.iter().map(|&class| (class, partition.clone())));
+        }
+        // Refine the equivalence classes of physical ranks, independent
+        // of which mesh will ultimately project the value.
+        while let Some((class, incoming)) = open.pop() {
+            let merged = crate::alike::both(incoming, &groups[class]);
+            if groups[class] != merged {
+                open.extend(next[class].iter().map(|&c| (c, merged.clone())));
+                groups[class] = merged;
             }
         }
+        let outputs: BTreeMap<_, _> = self.results.iter().copied().enumerate()
+            .filter(|&(_, class)| groups[class].iter().any(|&group| group != 0))
+            .map(|(nth, class)| (class, nth)).collect();
+        self.local_results.extend(outputs.iter().map(|(&class, &nth)| (class, moved.result_order(nth, false))));
         for axis in 0..grid.axes.len() {
             let lines = grid.groups(&[axis]);
-            let mut open = local.clone();
-            for (what, writes) in &exchanges {
-                let same = matches!(what.kind, crate::exchange::Kind::AllReduce(_) | crate::exchange::Kind::AllGather { .. })
-                    && lines.iter().all(|line| {
-                        let group = what.group(line[0]);
-                        line.iter().all(|rank| group.contains(rank))
-                    });
-                if same { continue; }
-                // All other exchanges may deliver rank-specific parts
-                // even with identical inputs (scatter and permutation).
-                open.extend_from_slice(writes);
-            }
-            let mut different = vec![false; self.classes.len()];
-            while let Some(class) = open.pop() {
-                if !std::mem::replace(&mut different[class], true) {
-                    if self.results.contains(&class) { self.local_results.entry(class).or_default(); }
-                    // A return value may expose just the caller's tile.
-                    // An intermediate with a different logical value on
-                    // every rank cannot be reconstructed from those tiles.
-                    if let Some(fixed) = self.classes[class].fixed(axis) {
-                        if !self.local_results.contains_key(&class) {
-                            return Err(Error::invalid(format!(
-                                "a rank-local value of shape {:?} cannot share a sharding across ranks {lines:?}",
-                                self.classes[class].shape.dims,
-                            )));
-                        }
-                        if fixed == At::Shares {
+            let mut varies = vec![false; self.classes.len()];
+            for (class, group) in groups.iter().enumerate() {
+                let differs = |i: u32, j: u32| group[i as usize] != group[j as usize];
+                let different = lines.iter().any(|line| line.windows(2).any(|pair| differs(pair[0], pair[1])));
+                if let Some(&nth) = outputs.get(&class) {
+                    if self.classes[class].fixed(axis) == Some(At::Shares) {
+                        let caller = moved.result_order(nth, true);
+                        let physical = if caller.is_empty() { different } else {
+                            lines.iter().any(|line| line.windows(2).any(|p| differs(caller[p[0] as usize], caller[p[1] as usize])))
+                        };
+                        if physical {
                             self.classes[class].held.shares.remove(&axis);
                             self.contributions.entry(class).or_default().push(axis);
+                            self.classes[class].barred.insert(axis);
                         }
                     }
-                    self.classes[class].barred.insert(axis);
-                    open.extend_from_slice(&next[class]);
+                } else if different && self.classes[class].fixed(axis).is_some() {
+                    return Err(Error::invalid(format!(
+                        "a rank-local value of shape {:?} cannot share a sharding across ranks {lines:?}",
+                        self.classes[class].shape.dims,
+                    )));
                 }
+                varies[class] = different;
+                if different { self.classes[class].barred.insert(axis); }
             }
             for site in &mut self.sites {
-                if site.tensors.iter().any(|&class| different[class]) {
+                if site.tensors.iter().any(|&class| varies[class]) {
                     site.barred.insert(axis);
                 }
             }

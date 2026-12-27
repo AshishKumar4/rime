@@ -465,6 +465,32 @@ fn native_rank_values_stay_local_until_their_exchange() {
     }
 }
 
+/// The rows of the reduction mesh are columns of the output mesh.
+/// The two different reductions must both contribute to each tile.
+#[test]
+fn native_rank_contributions_follow_the_output_mesh() {
+    let mut maker = Maker::new(1);
+    let x = maker.param(Element::U32, &[4]);
+    let id = maker.op(0, Op::PartitionId, &[], (Element::U32, &[]));
+    let local = maker.op(0, Op::Broadcast { dims: vec![] }, &[id], (Element::U32, &[4]));
+    let what = Exchange { kind: Kind::AllReduce(Binary::Add), groups: vec![vec![0, 1], vec![2, 3]] };
+    let rows = maker.op(0, Op::Exchange(what), &[local], (Element::U32, &[4]));
+    let mut program = maker.returns(&[x, rows]);
+    program.partitions = 4;
+    let (outer, inner) = (Axis { stride: 2, size: 2 }, Axis { stride: 1, size: 2 });
+    let tiled = Sharding { dims: vec![along(&[outer])], ..Sharding::default() };
+    program.functions[0].params[0].sharding = Some(tiled.clone());
+    program.functions[0].results[0] = Some(tiled.clone());
+    program.functions[0].results[1] = Some(Sharding { devices: vec![0, 2, 3, 1], unreduced: vec![inner], ..tiled });
+    let inputs = vec![vec![vec![0; 8]]; 4];
+    let expected = [1u32, 1, 5, 5].map(|rank| vec![vec![0; 8], rank.to_le_bytes().repeat(2)]);
+    for device in [None, Some(B200)] {
+        let target = Target { devices: vec![0, 1, 2, 3], device, ..Target::default() };
+        let plan = compile(program.clone(), &Options { partitions: 4, ..Options::default() }, &target).unwrap();
+        assert_eq!(run(&plan, &inputs), expected);
+    }
+}
+
 /// Two nonidentical summands per tile. The result is replicated in a
 /// different mesh order, while the second output retains the summands.
 #[test]

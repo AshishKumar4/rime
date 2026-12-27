@@ -18,13 +18,13 @@ use crate::sharding::Split;
 type Groups = Vec<u32>;
 
 /// The devices together that have the same of `keys`, which has one for each.
-fn by<K: Ord>(keys: impl Iterator<Item = K>) -> Groups {
+pub(crate) fn by<K: Ord>(keys: impl Iterator<Item = K>) -> Groups {
     let mut firsts = BTreeMap::new();
     (0..).zip(keys).map(|(device, key)| *firsts.entry(key).or_insert(device)).collect()
 }
 
 /// Those together that are in both.
-fn both(a: Groups, b: &Groups) -> Groups {
+pub(crate) fn both(a: Groups, b: &Groups) -> Groups {
     by(a.into_iter().zip(b))
 }
 
@@ -101,12 +101,7 @@ impl Alike<'_> {
                 // Threads of a kernel may add up floats in any order.
                 Doing::Kernel(_) => vec![(0..self.devices).collect(); writes.len()],
                 Doing::Exchange(what) => {
-                    let met = match what.kind {
-                        Kind::AllReduce(_) | Kind::AllGather { .. } => {
-                            by((0..self.devices).map(|device| what.group(device)))
-                        }
-                        _ => (0..self.devices).collect(),
-                    };
+                    let met = received(what, self.devices);
                     vec![met; writes.len()]
                 }
                 Doing::Agreed { what, shared: true } => vec![by((0..self.devices).map(|device| what.group(device)))],
@@ -196,5 +191,14 @@ impl Alike<'_> {
             self.known.insert(*value, found.iter().map(|results| results[nth].clone()).collect());
         }
         (0..node.results.len()).map(|nth| by(found.iter().map(|results| results[nth].clone()))).collect()
+    }
+}
+
+/// An all-reduce or all-gather makes the resulting bytes identical
+/// within each group. The other exchanges can deliver different tiles.
+pub(crate) fn received(what: &crate::exchange::Exchange, devices: u32) -> Groups {
+    match what.kind {
+        Kind::AllReduce(_) | Kind::AllGather { .. } => by((0..devices).map(|device| what.group(device))),
+        _ => (0..devices).collect(),
     }
 }

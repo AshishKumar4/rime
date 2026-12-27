@@ -82,9 +82,9 @@ pub(crate) fn partition(
     };
     let speeds = Speeds::of(device, &program.links);
     let open = Open { inputs: &|nth| options.inputs.has(nth), outputs: &|nth| options.outputs.has(nth) };
-    let mut layout = loop {
+    let layout = loop {
         let mut layout = Layout::new(&program, &grid, &open)?;
-        if per_rank { layout.rank_local(&program, &grid, &local_inputs)?; }
+        if per_rank { layout.rank_local(&program, &grid, &local_inputs, &moved)?; }
         match layout.settle(&grid, &speeds, hoist) {
             Ok(()) => break layout,
             Err(Again::Axis(axis, size)) => grid.divide(axis, size),
@@ -104,11 +104,9 @@ pub(crate) fn partition(
     let mut inputs: Vec<Option<Split>> = args.map(|class| split(&class)).collect();
     let mut outputs: Vec<Option<Split>> = layout.results.iter().map(split).collect();
     moved.results.retain(|(nth, theirs)| {
-        let Some(order) = layout.local_results.get_mut(&layout.results[*nth]) else { return true };
+        if !layout.local_results.contains_key(&layout.results[*nth]) { return true; }
         if let Some(split) = &mut outputs[*nth] {
             split.reorder(&moved.order, theirs);
-            order.resize(theirs.len(), 0);
-            for (&rank, &ours) in theirs.iter().zip(&moved.order) { order[rank as usize] = ours; }
         }
         false
     });
@@ -138,6 +136,14 @@ struct Moved {
 }
 
 impl Moved {
+    fn result_order(&self, nth: usize, to_caller: bool) -> Vec<u32> {
+        let Some((_, theirs)) = self.results.iter().find(|(i, _)| *i == nth) else { return Vec::new() };
+        let (from, to) = if to_caller { (&self.order, theirs) } else { (theirs, &self.order) };
+        let mut order = vec![0; from.len()];
+        for (&a, &b) in from.iter().zip(to) { order[a as usize] = b; }
+        order
+    }
+
     /// Factor each independent declaration, preserving the original
     /// caller order when an earlier normalization already moved it.
     fn refine(&mut self, program: &mut Program) -> Result<(), Error> {
