@@ -591,9 +591,13 @@ fn gemm_work(
             let tm = g.checked_mul(tiles(m_per_g, plan.tile_m))?;
             let tn = tiles(req.n, plan.tile_n);
             let d = tiles(req.k, plan.tile_k) * i64::from(plan.tile_k);
-            let ops = (f64::from(req.m) + f64::from(req.groups.max(1)) * f64::from(req.n))
-                * f64::from(req.k)
-                * element;
+            let w_elem = match req.scale_mode {
+                GemmScaleMode::WeightOnlyNvFp4 => 9.0 / 16.0,
+                GemmScaleMode::WeightOnlyMxFp8 => 33.0 / 32.0,
+                _ => element,
+            };
+            let ops = f64::from(req.m) * f64::from(req.k) * element
+                + f64::from(req.groups.max(1)) * f64::from(req.n) * f64::from(req.k) * w_elem;
             let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
             let res = f64::from(req.m) * f64::from(out_n) * f64::from(req.output_dtype.element_bytes());
             (tm, tn, d, ops, res)
@@ -643,7 +647,11 @@ fn gemm_work(
         Some(steps * f64::from(rows) * f64::from(row))
     };
     let a_lying = lying(reads.a, a_rows)?;
-    let b_lying = lying(reads.b, plan.tile_n)?;
+    let b_lying = match req.scale_mode {
+        GemmScaleMode::WeightOnlyNvFp4 => steps * f64::from(plan.tile_n) * f64::from(plan.tile_k) * (9.0 / 16.0),
+        GemmScaleMode::WeightOnlyMxFp8 => steps * f64::from(plan.tile_n) * f64::from(plan.tile_k) * (33.0 / 32.0),
+        _ => lying(reads.b, plan.tile_n)?,
+    };
     let staged = steps * (f64::from(a_rows) + f64::from(plan.tile_n)) * f64::from(plan.tile_k) * element;
     let per_piece_prod = 16 / req.dtype.checked_tile_bytes(1)?;
     let narrow_conv = if matches!(req.dtype, MmaDType::Bf16 | MmaDType::F16) { 0.5 } else { 1.0 };
@@ -685,7 +693,33 @@ fn gemm_work(
         _ => 0.0,
     };
 
-    if stages_rows(*req, family) {
+    if req.scale_mode.is_weight_only() {
+        let w_elems = steps * f64::from(plan.tile_n) * f64::from(plan.tile_k);
+        if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) && plan.tmem_columns > 0 {
+            // `weight_only::build_tcgen05_weight_only`: 64-thread W loader+decoder decodes directly from
+            // global into swizzled BF16/F16 SMEM (no raw-slot round-trip).
+            copier_threads = 64;
+            if matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4) {
+                extra_int_ops = 1.5 * w_elems;
+                extra_fp_ops = 0.5 * w_elems;
+                extra_convs = 0.5 * w_elems;
+            } else {
+                extra_fp_ops = 1.0 * w_elems;
+                extra_convs = 2.0 * w_elems;
+            }
+            producer_work.integer_operations = extra_int_ops;
+            producer_work.operations = extra_fp_ops;
+            producer_work.conversions = extra_convs;
+            producer_work.shared_bytes = steps * f64::from(plan.tile_n) * f64::from(plan.tile_k) * element;
+            producer_work.l2_bytes = b_lying;
+        } else if matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4) {
+            extra_int_ops = 4.5 * w_elems;
+            extra_fp_ops = 0.5 * w_elems;
+        } else {
+            extra_fp_ops = 1.0 * w_elems;
+            extra_convs = 2.0 * w_elems;
+        }
+    } else if stages_rows(*req, family) {
         // `staging.rs::emit_settle_read` runs on `SETTLE_THREADS` (64 threads / 2 warps) in the
         // producer warpgroup across ALL `staged_elems` (padding elements are masked via `selp.f32`
         // after running the hook); `Along::N` (`b_kn` on operand B) skips column-run hoisting.

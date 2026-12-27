@@ -946,7 +946,7 @@ pub(crate) fn legalize_gemm_aux_request(
     let mut isa_plan =
         legalize_nvidia_request_with_facts(req, facts).map_err(GemmPlanError::Legalize)?;
     isa_plan.ptx_version =
-        resolve_gemm_ptx_version(req.target_sm, isa_plan.ptx_version, version_dtype, output_dtype);
+        resolve_gemm_ptx_version(req.target_sm, isa_plan.ptx_version, version_dtype, output_dtype, false);
     Ok(isa_plan)
 }
 
@@ -967,11 +967,13 @@ pub fn legalize_gemm_isa_request(
             plan.family,
             NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
         );
+    let transposed_wo =
+        req.scale_mode.is_weight_only() && matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
     let legalize_req = IsaRequest {
         target_sm,
         mma_dtype: req.dtype,
-        tile_m: plan.tile_m,
-        tile_n: plan.tile_n,
+        tile_m: if transposed_wo { plan.tile_n } else { plan.tile_m },
+        tile_n: if transposed_wo { plan.tile_m } else { plan.tile_n },
         tile_k: plan.tile_k,
         stages: plan.stages,
         smem_bytes: plan.smem_bytes,
@@ -999,21 +1001,28 @@ pub fn legalize_gemm_isa_request(
         check_tma_swizzle_row(target_sm, req.dtype, plan.tile_k, plan.swizzle)
             .map_err(GemmPlanError::Legalize)?;
     }
-    isa_plan.ptx_version =
-        resolve_gemm_ptx_version(target_sm, isa_plan.ptx_version, req.dtype, req.output_dtype);
+    isa_plan.ptx_version = resolve_gemm_ptx_version(
+        target_sm,
+        isa_plan.ptx_version,
+        req.dtype,
+        req.output_dtype,
+        req.scale_mode.is_weight_only(),
+    );
     Ok(isa_plan)
 }
 
 /// Single-source-of-truth PTX ISA version resolution for Stage 4 dense and grouped GEMM kernels
-/// (`sm_89` FP8 `mma.sync` / `cvt.rn.satfinite.e4m3x2` requires PTX ISA >= 8.4).
+/// (`sm_89` FP8 `mma.sync` / `cvt.rn.satfinite.e4m3x2` / `cvt.rn.f16x2.e4m3x2` requires PTX ISA >= 8.4).
 pub const fn resolve_gemm_ptx_version(
     target_sm: TargetSm,
     base_version: (u32, u32),
     dtype: MmaDType,
     output_dtype: GemmOutputDType,
+    weight_only: bool,
 ) -> (u32, u32) {
     if matches!(target_sm, TargetSm::Sm89)
-        && (matches!(dtype, MmaDType::F8E4M3 | MmaDType::F8E5M2)
+        && (weight_only
+            || matches!(dtype, MmaDType::F8E4M3 | MmaDType::F8E5M2)
             || matches!(output_dtype, GemmOutputDType::F8E4M3 | GemmOutputDType::MxFp8))
         && (base_version.0 < 8 || (base_version.0 == 8 && base_version.1 < 4))
     {
@@ -1125,6 +1134,12 @@ pub enum TileRowSource<'a> {
         gather_ptr: &'a str,
         m_src: &'a str,
     },
+    /// Like [`Gathered`](Self::Gathered), with the tile's `[tile_rows]` resolved source row indices
+    /// (`0xFFFFFFFF` sentinel for invalid/OOB rows) cached once per tile in SMEM at `smem_base + smem_off`.
+    GatheredCached {
+        smem_base: &'a str,
+        smem_off: u32,
+    },
     /// SwiGLU concatenated-halves B layout (`B[0..ldo]` = gate, `B[ldo..2*ldo]` = up) split into
     /// two warp halves (`warp_n = tile_rows / 2`, `warp_half = warp_n / 2`):
     /// within each warp half `w ∈ {0, 1}`, rows `0..warp_half` read `gate[base_out_col + w*warp_half + r]`
@@ -1206,6 +1221,14 @@ pub(crate) fn emit_resolve_tile_row(
             body.push("setp.lt.u32 %p_k_in, %r_src_row, 0x80000000;".into());
             body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
             body.push(format!("setp.lt.u32 %p_k_in, %r_src_row, {m_src};"));
+            body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
+            body.push(format!("selp.u32 {lr_reg}, %r_src_row, 0, %p_r_in;"));
+        }
+        TileRowSource::GatheredCached { smem_base, smem_off } => {
+            body.push(format!("shl.b32 %r_src_row, {lr_reg}, 2;"));
+            body.push(format!("add.u32 %r_src_row, %r_src_row, {smem_base};"));
+            body.push(format!("ld.shared.u32 %r_src_row, [%r_src_row + {smem_off}];"));
+            body.push("setp.ne.u32 %p_r_in, %r_src_row, 0xFFFFFFFF;".into());
             body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
             body.push(format!("selp.u32 {lr_reg}, %r_src_row, 0, %p_r_in;"));
         }
