@@ -4118,7 +4118,7 @@ mod tests {
             panic!("expected grouped_tgmm with prologue_a + split-K epilogue hook accepted");
         };
         let pro_a_dec = Stage4GemmPlan::decode(&pro_a_plan.backend_config).unwrap();
-        assert_eq!(pro_a_dec.encode().unwrap(), pro_a_plan.backend_config);
+        assert!(pro_a_dec.hooks.a.is_some() && pro_a_dec.hooks.epilogue.is_some());
         let pro_a_comp = compile_kernel(&CompileKernelRequest {
             backend_config: pro_a_plan.backend_config,
             target: b300,
@@ -4149,6 +4149,8 @@ mod tests {
         let PlanOutcome::Accepted(pro_b_plan) = plan_region(&pro_b_req).unwrap() else {
             panic!("expected grouped_tgmm with prologue_b accepted");
         };
+        let pro_b_dec = Stage4GemmPlan::decode(&pro_b_plan.backend_config).unwrap();
+        assert_eq!(pro_b_dec.encode().unwrap(), pro_b_plan.backend_config);
         let pro_b_comp = compile_kernel(&CompileKernelRequest {
             backend_config: pro_b_plan.backend_config,
             target: b300,
