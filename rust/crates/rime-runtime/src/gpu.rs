@@ -84,7 +84,8 @@ impl Gpu {
 
     /// Has the graphs compiled after this share one workspace, as large as the largest of them needs, which grows and
     /// shrinks at the same addresses as they come and go, in place of one each that each holds for as long as it is
-    /// there. Whoever calls it runs this device's graphs one at a time, on one stream, as their workspaces are one.
+    /// there. Graphs with host transfers have private storage so their callbacks may run other graphs.
+    /// Run the sharing graphs one at a time, on one stream.
     pub fn share_workspace(&self) -> Result<(), RuntimeError> {
         let mut shared = self.workspace.lock().unwrap_or_else(PoisonError::into_inner);
         if shared.is_none() {
@@ -99,8 +100,7 @@ impl Gpu {
         self.workspace.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// The bytes its graphs' shared workspace has mapped now, where they share one: as many as the largest of them
-    /// needs, apart from the pool.
+    /// Physical workspace outside the pool, counting every live collective allocation once.
     pub fn workspace_bytes(&self) -> Option<u64> {
         self.shared_workspace().map(|workspace| workspace.mapped() as u64)
     }

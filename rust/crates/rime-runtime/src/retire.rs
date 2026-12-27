@@ -96,10 +96,16 @@ impl Retired {
         unsafe { sys::cuCtxSetCurrent(self.context().cu_ctx()) }.result()?;
         match self {
             // Work on a stream ends in order, so all of it is finished once the last is.
-            Self::Work(work, _) => work.back().map_or(Ok(()), |last| {
-                // SAFETY: the event is live.
-                unsafe { sys::cuEventQuery(last.finished.cu_event()) }.result()
-            }),
+            Self::Work(work, stream) => {
+                // SAFETY: the event or, after a recording failure, the
+                // stream itself is retained until this query succeeds.
+                unsafe {
+                    match work.back().and_then(|last| last.finished.as_ref()) {
+                        Some(event) => sys::cuEventQuery(event.cu_event()),
+                        None => sys::cuStreamQuery(stream.cu_stream()),
+                    }
+                }.result()
+            }
             Self::Memory(address, stream) => {
                 // SAFETY: the stream is live, and whatever used the memory held it until it was done.
                 unsafe { sys::cuMemFreeAsync(*address, stream.cu_stream()) }.result()

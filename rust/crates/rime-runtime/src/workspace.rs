@@ -41,8 +41,9 @@ struct Held {
     leases: Vec<usize>,
     /// The devices that reach it besides its own.
     peers: Vec<sys::CUdevice>,
-    /// The memory of the last graph's collectives, which those after it share while it is held and large enough.
-    collective: Weak<Backing>,
+    /// One entry per physical allocation, including older buckets and
+    /// private graphs. Each graph can have its own virtual mapping.
+    collective: Vec<(Weak<Backing>, bool)>,
 }
 
 fn lock(held: &Mutex<Held>) -> MutexGuard<'_, Held> {
@@ -118,17 +119,19 @@ impl Workspace {
         Ok(Lease { workspace: Arc::clone(self), bytes })
     }
 
-    /// Memory in one piece of `bytes` at least for the buffers of a graph's collectives (see the module): that of the
-    /// last graph whose they were, while it is held and as large, which graphs that run one after another share as they
-    /// share the rest.
-    pub(crate) fn collective(&self, bytes: usize) -> Result<Arc<OnePiece>, RuntimeError> {
+    /// The smallest live allocation that can hold this graph's collectives.
+    /// A graph that can run nested work needs its own backing.
+    pub(crate) fn collective(&self, bytes: usize, private: bool) -> Result<Arc<OnePiece>, RuntimeError> {
         let mut held = lock(&self.held);
-        let physical = match held.collective.upgrade().filter(|b| b.mapped >= bytes) {
+        held.collective.retain(|(allocation, _)| allocation.strong_count() > 0);
+        let reusable = held.collective.iter().filter(|(_, exclusive)| !private && !*exclusive)
+            .filter_map(|(allocation, _)| allocation.upgrade()).filter(|b| b.mapped >= bytes);
+        let physical = match reusable.min_by_key(|b| b.mapped) {
             Some(backing) => backing,
             None => {
                 self.room()?;
                 let backing = Backing::allocate(&self.context, bytes)?;
-                held.collective = Arc::downgrade(&backing);
+                held.collective.push((Arc::downgrade(&backing), private));
                 backing
             }
         };
@@ -207,10 +210,10 @@ fn mapped(held: &Held) -> usize {
 }
 
 impl Workspace {
-    /// The bytes it has mapped now, and those of the memory of the last graph's collectives while that is held.
+    /// The bytes it has mapped now, counting each live backing exactly once.
     pub(crate) fn mapped(&self) -> usize {
         let held = lock(&self.held);
-        mapped(&held) + held.collective.upgrade().map_or(0, |piece| piece.mapped)
+        mapped(&held) + held.collective.iter().filter_map(|(weak, _)| weak.upgrade()).map(|b| b.mapped).sum::<usize>()
     }
 }
 
