@@ -2546,22 +2546,13 @@ fn gemm_tmem(
         return Ok((1, 0));
     }
     let scale_columns = block_scale_tmem_cols(req, tile_n, tile_k);
+    let (turns, columns) =
+        derive_blackwell_tmem_turns_with_scales(tile_n, scale_columns, facts.max_tmem_columns)?;
     // A block that runs at most one tile, all steps of it scaled alike, has nothing to take turns with.
     if takes_turns {
-        derive_blackwell_tmem_turns_with_scales(tile_n, scale_columns, facts.max_tmem_columns)
+        Ok((turns, columns))
     } else {
-        if tile_n == 0 || tile_n > 256 || !tile_n.is_multiple_of(8) {
-            return Err(GemmPlanError::TileUnsupportedOnFamily);
-        }
-        let raw = match tile_n.checked_add(scale_columns) {
-            Some(v) => v,
-            None => return Err(GemmPlanError::TmemBudgetExceeded),
-        };
-        let single = next_tmem_pow2(raw)?;
-        if single > facts.max_tmem_columns {
-            return Err(GemmPlanError::TmemBudgetExceeded);
-        }
-        Ok((1, single))
+        Ok((1, single_turn_tmem_cols(turns, columns)))
     }
 }
 

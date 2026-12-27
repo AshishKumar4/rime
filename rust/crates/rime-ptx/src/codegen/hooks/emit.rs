@@ -213,7 +213,7 @@ pub fn col_vector_sides(program: &Program, length: u32) -> Vec<(u8, u32)> {
         if !matches!(laid.dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32) {
             continue;
         }
-        if !(length * u32::from(laid.dtype.bytes())).is_multiple_of(16) {
+        if !(length * laid.dtype.bytes()).is_multiple_of(16) {
             continue;
         }
         let regs = match laid.dtype {

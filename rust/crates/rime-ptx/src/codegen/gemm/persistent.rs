@@ -2938,7 +2938,7 @@ fn build_stage4_mma_sync(
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::B8, &["%b8_qp"]),
         PtxRegDecl::bank(PtxType::B32, "%r_fa", (m_atoms.min(4) * 4).max(4)),
-        PtxRegDecl::bank(PtxType::B32, "%r_sfab", m_atoms.min(4).max(1)),
+        PtxRegDecl::bank(PtxType::B32, "%r_sfab", m_atoms.clamp(1, 4)),
         PtxRegDecl::named(
             PtxType::B32,
             &[

@@ -5508,50 +5508,24 @@ private theorem gemm_tmem_spec (req : codegen.gemm.plan.GemmPlanRequest)
     simp [hf]
   · simp only [↓reduceIte]
     step as ⟨scale_columns⟩
-    have hmulti :
-        codegen.gemm.plan.derive_blackwell_tmem_turns_with_scales tile_n scale_columns facts.max_tmem_columns ⦃ r =>
-          match r with
-          | .Err _ => True
-          | .Ok res =>
-            (res.1.val = 1 ∨ res.1.val = 2) ∧ res.2.val ≤ facts.max_tmem_columns.val ∧ res.2.val ≤ 512 ∧
-            (f = .BlackwellTcgen05Tmem → 32 ≤ res.2.val) ∧ (true = false → res.1.val = 1) ⦄ := by
-      apply WP.spec_mono (derive_blackwell_tmem_turns_with_scales_spec tile_n scale_columns facts.max_tmem_columns)
-      intro r hr
-      cases r with
-      | Err _ => trivial
-      | Ok res =>
-        obtain ⟨ht, hmax, h512, hvalid, _⟩ := hr
-        have h32 : 32 ≤ res.2.val := by rcases hvalid with h | h | h | h | h <;> omega
-        exact ⟨ht, hmax, h512, fun _ => h32, fun h => by cases h⟩
-    cases takes_turns
-    · simp only [Bool.false_eq_true, ↓reduceIte]
-      by_cases h0 : tile_n = 0#u32
-      · simp only [h0, ↓reduceIte, WP.spec_ok]
-      · simp only [h0, ↓reduceIte]
-        by_cases h256 : tile_n > 256#u32
-        · simp only [h256, ↓reduceIte, WP.spec_ok]
-        · simp only [h256, ↓reduceIte]
-          step as ⟨bm, _⟩
-          cases bm
-          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-          · simp only [↓reduceIte]
-            rw [show lift (U32.checked_add tile_n scale_columns) = ok (U32.checked_add tile_n scale_columns) from rfl, bind_ok]
-            cases ha : U32.checked_add tile_n scale_columns with
-            | none => simp only [WP.spec_ok]
-            | some raw =>
-              dsimp only
-              step as ⟨rn, hrn⟩
-              cases rn with
-              | Err _ => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
-              | Ok single =>
-                simp only [try_branch_ok, bind_ok]
-                obtain ⟨_, _, hs512, hsvalid⟩ := hrn
-                have h32 : 32 ≤ single.val := by rcases hsvalid with h | h | h | h | h <;> omega
-                by_cases hgt : single > facts.max_tmem_columns
-                · simp only [hgt, ↓reduceIte, WP.spec_ok]
-                · simp only [hgt, ↓reduceIte, WP.spec_ok]
-                  exact ⟨Or.inl rfl, by scalar_tac, hs512, fun _ => h32, rfl⟩
-    · simp only [↓reduceIte]; exact hmulti
+    step as ⟨r, hr⟩
+    cases r with
+    | Err e => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
+    | Ok res =>
+      obtain ⟨turns, columns⟩ := res
+      simp only [try_branch_ok, bind_ok]
+      obtain ⟨ht, hmax, h512, hvalid, _⟩ := hr
+      dsimp only at ht hmax h512 hvalid
+      have h32 : 32 ≤ columns.val := by
+        rcases hvalid with h | h | h | h | h <;> omega
+      cases takes_turns
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        change (do let c ← codegen.gemm.plan.single_turn_tmem_cols turns columns; ok (core.result.Result.Ok (1#u32, c))) ⦃ _ ⦄
+        apply WP.spec_bind (single_turn_tmem_cols_spec turns columns ht hvalid)
+        intro c ⟨hle, hge⟩
+        exact (WP.spec_ok _).mpr ⟨Or.inl rfl, le_trans hle hmax, le_trans hle h512, fun _ => hge, fun _ => rfl⟩
+      · simp only [↓reduceIte]
+        exact (WP.spec_ok _).mpr ⟨ht, hmax, h512, fun _ => h32, fun h => by cases h⟩
 
 /-- What holds of a ring of `stages` of `stage_bytes` in `smem_bytes` of shared memory. -/
 def GemmStagesOk (req : codegen.gemm.plan.GemmPlanRequest) (f : codegen.legalize.NvidiaIsaFamily)

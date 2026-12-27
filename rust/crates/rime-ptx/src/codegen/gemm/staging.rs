@@ -2054,7 +2054,9 @@ mod tests {
             let bytes = operand(M * stride);
             let expected: Vec<u8> = if dtype == MmaDType::Tf32 {
                 bytes
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .flat_map(|c| {
                         let w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                         let r = if f32::from_bits(w).is_nan() { w } else { w.wrapping_add(4096) & 0xFFFF_E000 };
@@ -2322,7 +2324,9 @@ mod tests {
             let bytes = operand(K * N * elem);
             let expected: Vec<u8> = if dtype == MmaDType::Tf32 {
                 bytes
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .flat_map(|c| {
                         let w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                         let r = if f32::from_bits(w).is_nan() { w } else { w.wrapping_add(4096) & 0xFFFF_E000 };
