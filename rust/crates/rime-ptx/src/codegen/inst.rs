@@ -1019,8 +1019,8 @@ pub enum PtxInst<R = Reg> {
     /// `cp.async.bulk.wait_group[.read] pending`: all but the `pending` most recent of the thread's bulk groups are
     /// done, or with `read`, done reading their sources.
     BulkWait { pending: u32, read: bool },
-    /// 16-byte `cp.async`, zero-filled past `src_bytes`.
-    CpAsync { dst: Addr<R>, src: Addr<R>, src_bytes: Option<Operand<R>> },
+    /// 4-, 8-, or 16-byte `cp.async`, zero-filled past `src_bytes`.
+    CpAsync { dst: Addr<R>, src: Addr<R>, bytes: u32, src_bytes: Option<Operand<R>> },
     CpAsyncCommit,
     CpAsyncWait { pending: u32 },
     /// `cp.async.mbarrier.arrive`: an arrival at `addr` once the `cp.async` copies the lane issued so far are done. The
@@ -1253,9 +1253,10 @@ impl<R> PtxInst<R> {
             }
             Self::BulkCommit => PtxInst::BulkCommit,
             Self::BulkWait { pending, read } => PtxInst::BulkWait { pending: *pending, read: *read },
-            Self::CpAsync { dst, src, src_bytes } => PtxInst::CpAsync {
+            Self::CpAsync { dst, src, bytes, src_bytes } => PtxInst::CpAsync {
                 dst: dst.map(f),
                 src: src.map(f),
+                bytes: *bytes,
                 src_bytes: src_bytes.as_ref().map(|b| b.map(f)),
             },
             Self::CpAsyncCommit => PtxInst::CpAsyncCommit,
@@ -1384,7 +1385,7 @@ impl<R> PtxInst<R> {
             Self::TmaStore { coords, src, .. } | Self::TmaReduceAdd { coords, src, .. } => {
                 coords.iter_mut().chain(once(&mut src.base)).collect()
             }
-            Self::CpAsync { dst, src, src_bytes } => {
+            Self::CpAsync { dst, src, src_bytes, .. } => {
                 [&mut dst.base, &mut src.base].into_iter().chain(src_bytes).collect()
             }
             Self::WgmmaMma { flags, .. } => flags.iter_mut().collect(),
@@ -1597,7 +1598,8 @@ impl<R> PtxInst<R> {
             Self::BulkCommit => "cp.async.bulk.commit_group".into(),
             Self::BulkWait { read: false, .. } => "cp.async.bulk.wait_group".into(),
             Self::BulkWait { read: true, .. } => "cp.async.bulk.wait_group.read".into(),
-            Self::CpAsync { .. } => "cp.async.cg.shared.global".into(),
+            Self::CpAsync { bytes: 16, .. } => "cp.async.cg.shared.global".into(),
+            Self::CpAsync { .. } => "cp.async.ca.shared.global".into(),
             Self::CpAsyncCommit => "cp.async.commit_group".into(),
             Self::CpAsyncWait { .. } => "cp.async.wait_group".into(),
             Self::CpAsyncMbarArrive { noinc: true, .. } => "cp.async.mbarrier.arrive.noinc.shared::cta.b64".into(),
@@ -1733,9 +1735,9 @@ impl<R: Display> Display for PtxInst<R> {
             Self::TmaStore { map, coords, src } => {
                 write!(f, " [{map}, {}], {src}", Tuple(coords))
             }
-            Self::CpAsync { dst, src, src_bytes: None } => write!(f, " {dst}, {src}, 16"),
-            Self::CpAsync { dst, src, src_bytes: Some(bytes) } => {
-                write!(f, " {dst}, {src}, 16, {bytes}")
+            Self::CpAsync { dst, src, bytes, src_bytes: None } => write!(f, " {dst}, {src}, {bytes}"),
+            Self::CpAsync { dst, src, bytes, src_bytes: Some(src_bytes) } => {
+                write!(f, " {dst}, {src}, {bytes}, {src_bytes}")
             }
             Self::TmaReduceAdd { map, coords, src } => write!(f, " [{map}, {}], {src}", Tuple(coords)),
             Self::CpAsyncWait { pending } | Self::WgmmaWait { pending } | Self::BulkWait { pending, .. } => {
@@ -2313,13 +2315,22 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
         (_, "cp.async.mbarrier.arrive.noinc.shared::cta.b64") => {
             Some(PtxInst::CpAsyncMbarArrive { addr: args.addr()?, noinc: true })
         }
-        (_, "cp.async.cg.shared.global") => {
+        (_, "cp.async.cg.shared.global" | "cp.async.cg.shared::cta.global") => {
             let (dst, src) = (args.addr()?, args.addr()?);
             if args.count()? != 16 {
                 return None;
             }
             let src_bytes = if args.is_empty() { None } else { Some(args.operand()?) };
-            Some(PtxInst::CpAsync { dst, src, src_bytes })
+            Some(PtxInst::CpAsync { dst, src, bytes: 16, src_bytes })
+        }
+        (_, "cp.async.ca.shared.global" | "cp.async.ca.shared::cta.global") => {
+            let (dst, src) = (args.addr()?, args.addr()?);
+            let bytes = args.count()?;
+            if !matches!(bytes, 4 | 8 | 16) {
+                return None;
+            }
+            let src_bytes = if args.is_empty() { None } else { Some(args.operand()?) };
+            Some(PtxInst::CpAsync { dst, src, bytes, src_bytes })
         }
         ("cp", _) if opcode.starts_with("cp.reduce.async.bulk.tensor.") => {
             let Arg::Tile(map, coords) = args.left.next()? else {
@@ -2428,21 +2439,28 @@ pub fn parse_ptx_body<T: AsRef<str>>(items: &[T]) -> Result<Vec<PtxStmt>, String
 /// Emitters assemble text and convert it here; the defect travels with the kernel so that
 /// `certify_kernel` reports it as the codegen defect it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PtxBody(Result<Vec<PtxStmt>, String>, Vec<crate::codegen::sync_check::Ring>);
+pub struct PtxBody {
+    statements: Result<Vec<PtxStmt>, String>,
+    rings: Vec<crate::codegen::sync_check::Ring>,
+    /// Blocks containing the boundaries of a cooperative fold in a
+    /// multi-part launch. Extra audit probes, never a substitute for a
+    /// launch the ABI or the scratch checker requires.
+    pub(super) fold_blocks: Vec<u32>,
+}
 
 impl PtxBody {
     /// A body refused for `defect`, which travels with the kernel as a parse defect does.
     pub(crate) fn refused(defect: String) -> Self {
-        Self(Err(defect), Vec::new())
+        Self { statements: Err(defect), rings: Vec::new(), fold_blocks: Vec::new() }
     }
 
     /// This body, holding the `rings` it was checked against.
     pub(crate) fn with_rings(self, rings: &[crate::codegen::sync_check::Ring]) -> Self {
-        Self(self.0, rings.to_vec())
+        Self { rings: rings.to_vec(), ..self }
     }
 
     pub fn stmts(&self) -> Result<&[PtxStmt], String> {
-        match &self.0 {
+        match &self.statements {
             Ok(stmts) => Ok(stmts),
             Err(defect) => Err(defect.clone()),
         }
@@ -2450,18 +2468,18 @@ impl PtxBody {
 
     /// The rings its engines printed in it.
     pub(crate) fn rings(&self) -> &[crate::codegen::sync_check::Ring] {
-        &self.1
+        &self.rings
     }
 }
 
 impl From<Vec<String>> for PtxBody {
     fn from(text: Vec<String>) -> Self {
-        Self(parse_ptx_body(&text), Vec::new())
+        Self { statements: parse_ptx_body(&text), rings: Vec::new(), fold_blocks: Vec::new() }
     }
 }
 
 impl From<Vec<PtxStmt>> for PtxBody {
     fn from(stmts: Vec<PtxStmt>) -> Self {
-        Self(Ok(stmts), Vec::new())
+        Self { statements: Ok(stmts), rings: Vec::new(), fold_blocks: Vec::new() }
     }
 }

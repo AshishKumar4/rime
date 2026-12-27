@@ -132,24 +132,39 @@ where
         state.commit_replacement(graph, rep, check);
         true
     };
-    let admit_group = |dependents: &[Replacement], producer: &Replacement| -> bool {
-        if !admit(producer) || dependents.iter().any(|r| !admit(r)) {
-            return false;
-        }
-        let mut staged = contracted.borrow().clone();
-        for rep in dependents {
-            let Some(check) = staged.check_replacement(graph, &index, rep) else {
+    let admit_group =
+        |dependents: &[Replacement], producer: &Replacement, dead_views: &[NodeId]| -> bool {
+            if !admit(producer) || dependents.iter().any(|r| !admit(r)) {
+                return false;
+            }
+            let mut staged = contracted.borrow().clone();
+            for rep in dependents {
+                let Some(check) = staged.check_replacement(graph, &index, rep) else {
+                    return false;
+                };
+                staged.commit_replacement(graph, rep, check);
+            }
+            // Contract intermediate view nodes inside `ContractedDag` alongside the producer so
+            // existing non-escaping-user & `erased_values` checks apply verbatim without adding
+            // `checkpoint_name`-tagged views to the emitted `producer.replaced_nodes`.
+            let prod_for_dag = if dead_views.is_empty() {
+                None
+            } else {
+                let mut cloned = producer.clone();
+                cloned.replaced_nodes.extend_from_slice(dead_views);
+                cloned
+                    .replaced_nodes
+                    .sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+                Some(cloned)
+            };
+            let dag_prod = prod_for_dag.as_ref().unwrap_or(producer);
+            let Some(prod_check) = staged.check_replacement(graph, &index, dag_prod) else {
                 return false;
             };
-            staged.commit_replacement(graph, rep, check);
-        }
-        let Some(prod_check) = staged.check_replacement(graph, &index, producer) else {
-            return false;
+            staged.commit_replacement(graph, dag_prod, prod_check);
+            *contracted.borrow_mut() = staged;
+            true
         };
-        staged.commit_replacement(graph, producer, prod_check);
-        *contracted.borrow_mut() = staged;
-        true
-    };
     let mut replacements: Vec<Replacement> = Vec::new();
 
     if options.recognize_patterns {
@@ -1860,7 +1875,7 @@ mod tests {
     }
 
     #[test]
-    fn row_20390_r14_batched_dot_and_global_region_ranking() {
+    fn batched_dot_and_global_region_ranking() {
         let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
 
         // 1a. FP32-output batched 3D dot (`[4, 64, 128] @ [4, 128, 128]^T`) + FP32 residual add

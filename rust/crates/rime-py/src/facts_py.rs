@@ -3415,6 +3415,14 @@ fn facts_sku_bounds_summary<'py>(py: Python<'py>, sku: &str) -> PyResult<Bound<'
         "tensor_macs_8_per_cycle",
         bounds.tensor_macs_8.as_ref().map(|r| r.capacity.aggregate_per_cycle_f64()),
     )?;
+    d.set_item(
+        "tensor_macs_4_per_cycle",
+        bounds.tensor_macs_4.as_ref().map(|r| r.capacity.aggregate_per_cycle_f64()),
+    )?;
+    d.set_item(
+        "tensor_macs_4_k96_per_cycle",
+        bounds.tensor_macs_4_k96.as_ref().map(|r| r.capacity.aggregate_per_cycle_f64()),
+    )?;
     let pipes = PyDict::new(py);
     for (op, p) in &bounds.pipes {
         pipes.set_item(op, (p.instances, p.interval))?;
@@ -3445,6 +3453,8 @@ fn facts_sku_roofline_bound<'py>(
                 "macs_16" => demands.macs_16 = v.extract()?,
                 "macs_tf32" => demands.macs_tf32 = v.extract()?,
                 "macs_8" => demands.macs_8 = v.extract()?,
+                "macs_4" => demands.macs_4 = v.extract()?,
+                "macs_4_k96" => demands.macs_4_k96 = v.extract()?,
                 "macs_f64" => demands.macs_f64 = v.extract()?,
                 "issued_warps" => demands.issued_warps = v.extract()?,
                 "pipe_warps" => demands.pipe_warps = v.extract()?,

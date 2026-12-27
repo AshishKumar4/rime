@@ -953,6 +953,22 @@ fn check_kernel(kernel: &PtxKernel) -> Result<(), String> {
         }
         match inst {
             PtxInst::Scalar { op, srcs, .. }
+                if !matches!(
+                    op,
+                    crate::codegen::inst::ScalarOp::MovB16
+                        | crate::codegen::inst::ScalarOp::MovB32
+                        | crate::codegen::inst::ScalarOp::MovB64
+                        | crate::codegen::inst::ScalarOp::MovF32
+                        | crate::codegen::inst::ScalarOp::MovPred
+                        | crate::codegen::inst::ScalarOp::MovS32
+                        | crate::codegen::inst::ScalarOp::MovU16
+                        | crate::codegen::inst::ScalarOp::MovU32
+                        | crate::codegen::inst::ScalarOp::MovU64
+                ) && srcs.iter().any(|s| matches!(s, Operand::Special(_))) =>
+            {
+                return Err(format!("`{stmt}` uses a special register outside `mov`"));
+            }
+            PtxInst::Scalar { op, srcs, .. }
                 if op.is_comparison() && srcs.iter().all(|s| matches!(s, Operand::Imm(_))) =>
             {
                 return Err(format!("`{stmt}` compares two immediates"));

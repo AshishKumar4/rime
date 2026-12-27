@@ -14,7 +14,7 @@ use rime_xla::wire::DeviceTarget;
 use crate::Error;
 use crate::kernel::{kernel_order, on_tensor_cores};
 use crate::number::{Class, Element, Number};
-use crate::program::{Along, Binary, Body, Compare, Dot, Gather, Literal, Node, Op, Program, Scatter, Shape, Unary, Value};
+use crate::program::{Along, Binary, Body, Compare, Dot, Gather, Grouped, Literal, Node, Op, Program, Scatter, Shape, Unary, Value};
 
 /// Operations being added to a body.
 pub(crate) struct Maker<'m> {
@@ -1340,6 +1340,22 @@ impl Maker<'_> {
         self.op(Op::Gather(gather), &[value, starts], element, &to)
     }
 
+    /// A prefix (or suffix) reduction. Each round doubles the span already reduced.
+    fn scan(&mut self, mut sums: Value, dim: usize, up: bool, by: Binary, init: Value) -> Value {
+        let Shape { dims, element } = self.shape(sums);
+        let mut done = 1;
+        while done < dims[dim] {
+            let kept = if up { (0, dims[dim] - done) } else { (done, dims[dim]) };
+            let part = self.slice(sums, dim, kept);
+            let mut low = vec![0; dims.len()];
+            low[dim] = if up { done as i64 } else { 0 };
+            let others = self.op(Op::Pad { low, interior: vec![0; dims.len()] }, &[part, init], element, &dims);
+            sums = self.binary(by, sums, others);
+            done *= 2;
+        }
+        sums
+    }
+
     /// What `body` combines the elements of every window of each of `inputs` to, from those of `inits` on. `by` is the
     /// operation that it combines them by where it is one that `inits` changes nothing for.
     pub(crate) fn window(
@@ -1365,19 +1381,7 @@ impl Maker<'_> {
         if let ([dim], Some(by), [input], [init]) = (&moving[..], by, inputs, inits)
             && is_all(*dim)
         {
-            let up = windows.high[*dim] == 0;
-            let mut sums = *input;
-            let mut done = 1;
-            while done < dims[*dim] {
-                let kept = if up { (0, dims[*dim] - done) } else { (done, dims[*dim]) };
-                let part = self.slice(sums, *dim, kept);
-                let mut low = vec![0; dims.len()];
-                low[*dim] = if up { done as i64 } else { 0 };
-                let element = self.shape(part).element;
-                let others = self.op(Op::Pad { low, interior: vec![0; dims.len()] }, &[part, *init], element, &dims);
-                sums = self.binary(by, sums, others);
-                done *= 2;
-            }
+            let sums = self.scan(*input, *dim, windows.high[*dim] == 0, by, *init);
             self.becomes(sums, results[0]);
             return;
         }
@@ -1551,6 +1555,115 @@ impl Maker<'_> {
         let found = self.transpose(found, back);
         self.becomes(found, result);
         Some(())
+    }
+}
+
+impl Maker<'_> {
+    /// CHLO gives group lengths, whereas the grouped kernels take adjacent
+    /// row offsets. Each batch has its own partition. A weight gradient's
+    /// group dimension precedes its batches in the CHLO result.
+    pub(crate) fn grouped(&mut self, kind: Grouped, node: &Node, tf32: bool) {
+        let [a, b, sizes] = node.operands[..] else { unreachable!() };
+        let out = node.results[0];
+        let Shape { element, dims } = self.shape(out);
+        let lengths = self.shape(sizes).dims;
+        let axis = lengths.len() - 1;
+        let batches: u64 = lengths[..axis].iter().product();
+        let groups = lengths[axis];
+        let rows = self.values[a].dims[axis];
+        if self.values[a].count() == 0 || self.values[b].count() == 0 || groups == 0 {
+            let zero = self.all(element, &dims, 0);
+            self.becomes(zero, out);
+            return;
+        }
+        let sizes = self.convert(sizes, Element::S32);
+        let zero = self.all(Element::S32, &[], 0);
+        let ends = self.scan(sizes, axis, true, Binary::Add, zero);
+        let batch = |maker: &mut Self, value: Value, nth| {
+            let rest = maker.values[value].dims[axis..].to_vec();
+            let bank = maker.reshape(value, &[&[batches][..], &rest].concat());
+            let part = maker.slice(bank, 0, (nth, nth + 1));
+            maker.reshape(part, &rest)
+        };
+        let mut products = Vec::new();
+        for nth in 0..batches {
+            let [a, b, ends] = [a, b, ends].map(|v| batch(self, v, nth));
+            let mut shape = dims[dims.len() - 2..].to_vec();
+            if kind == Grouped::Weight {
+                shape.insert(0, groups);
+            }
+            let product = if self.values[a].element == Element::F32 && !tf32 {
+                self.exact_grouped(kind, [a, b, ends], &shape)
+            } else {
+                let start = self.reshape(zero, &[1]);
+                let limits = if kind == Grouped::Weight {
+                    ends
+                } else {
+                    // A partial final group leaves padding. Cover every
+                    // output row, and mask the padding below.
+                    let prefix = self.slice(ends, 0, (0, groups - 1));
+                    let last = self.all(Element::S32, &[1], rows as i64);
+                    self.concatenate(&[prefix, last], 0)
+                };
+                let offsets = self.concatenate(&[start, limits], 0);
+                self.op(Op::Grouped(kind), &[a, b, offsets], element, &shape)
+            };
+            let product = if kind == Grouped::Weight {
+                product
+            } else {
+                let end = self.slice(ends, 0, (groups - 1, groups));
+                let end = self.reshape(end, &[]);
+                let last = self.spread(end, &[rows]);
+                let row = self.iota(Element::S32, &[rows], 0);
+                let valid = self.compare(Compare::Lt, row, last);
+                let valid = self.op(Op::Broadcast { dims: vec![0] }, &[valid], Element::Pred, &shape);
+                let zeros = self.all(element, &shape, 0);
+                self.select(valid, product, zeros)
+            };
+            shape.insert(0, 1);
+            products.push(self.reshape(product, &shape));
+        }
+        let stacked = if batches == 1 { products[0] } else { self.concatenate(&products, 0) };
+        let ordered = if kind == Grouped::Weight && batches > 1 {
+            self.transpose(stacked, vec![1, 0, 2, 3])
+        } else {
+            stacked
+        };
+        self.becomes(ordered, out);
+    }
+
+    /// An explicit full-width F32 request excludes TF32 tensor cores. Look
+    /// up the expert of each token once. Its row reads only that expert's
+    /// matrix, and its outer product contributes to only that gradient.
+    fn exact_grouped(&mut self, kind: Grouped, [a, b, ends]: [Value; 3], result: &[u64]) -> Value {
+        let (rows, groups) = (self.values[a].dims[0], self.values[ends].dims[0]);
+        let token = self.iota(Element::S32, &[rows, groups], 0);
+        let last = self.op(Op::Broadcast { dims: vec![1] }, &[ends], Element::S32, &[rows, groups]);
+        let passed = self.compare(Compare::Ge, token, last);
+        let passed = self.convert(passed, Element::S32);
+        let group = self.sums(passed, 0);
+        let starts = self.reshape(group, &[rows, 1]);
+        let first = Along { start: Some(0), at: None, size: 1 };
+        let each = |at, size| Along { start: None, at: Some(at), size };
+        let index = vec![Some(0), None];
+        if kind == Grouped::Weight {
+            let dims = [rows, result[1], result[2]];
+            let x = self.op(Op::Broadcast { dims: vec![0, 1] }, &[a], Element::F32, &dims);
+            let y = self.op(Op::Broadcast { dims: vec![0, 2] }, &[b], Element::F32, &dims);
+            let updates = self.binary(Binary::Multiply, x, y);
+            let initial = self.all(Element::F32, result, 0);
+            let to = vec![first, each(1, dims[1]), each(2, dims[2])];
+            let scatter = Scatter { unique: false, to, starts: index, by: Some(Binary::Add) };
+            self.op(Op::Scatter(scatter), &[initial, starts, updates], Element::F32, result)
+        } else {
+            let shape = &self.values[b].dims;
+            let dims = [rows, shape[1], shape[2]];
+            let from = vec![first, each(1, dims[1]), each(2, dims[2])];
+            let matrices = self.op(Op::Gather(Gather { from, starts: index }), &[b, starts], Element::F32, &dims);
+            let over = if kind == Grouped::Forward { 1 } else { 2 };
+            let dot = Dot { batch: vec![(0, 0)], contract: vec![(1, over)], tf32: false };
+            self.op(Op::Dot(dot), &[a, matrices], Element::F32, result)
+        }
     }
 }
 

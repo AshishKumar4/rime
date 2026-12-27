@@ -1,0 +1,282 @@
+//! The same lifetime graph is packed into two disjoint address spaces.
+//! A loop occupies one contiguous subregion in each, for exactly one turn.
+
+use crate::{Access, AccessKind, Memory, Plan, PlanError, Program, Violation, check};
+
+/// One placement per turn, independent of the addresses bound at replay.
+/// The two plans use the same tensor numbers and ordering. Each child adds
+/// one private tensor in each arena, touched only by its parent loop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placement {
+    pub local: Plan,
+    pub exchanged: Plan,
+    /// Ordinary tensors placed in gaps in the registered allocation.
+    /// Checked against the projections before either plan can be used.
+    pub borrowed: Vec<usize>,
+}
+
+impl Placement {
+    pub fn bytes(&self) -> Result<u64, PlanError> {
+        self.local.bytes.checked_add(self.exchanged.bytes).ok_or(PlanError::TooLarge)
+    }
+
+    /// Tensor numbers local to this frame, and both projections of its
+    /// operations. Each turn is a single operation in both projections.
+    pub fn split<'a>(
+        ops: Vec<Vec<Access>>,
+        mut memory: impl FnMut(usize) -> (Memory, bool),
+        turns: impl IntoIterator<Item = (usize, &'a Plan, &'a Plan)>,
+    ) -> (Vec<usize>, Program, Program) {
+        let mut slots = Vec::new();
+        let mut numbers = std::collections::HashMap::new();
+        let mut local = Program { tensors: Vec::new(), ops };
+        let mut exchanged = Vec::new();
+        for access in local.ops.iter_mut().flatten() {
+            let slot = access.tensor;
+            access.tensor = *numbers.entry(slot).or_insert_with(|| {
+                let (place, separate) = memory(slot);
+                let (a, b) = match place {
+                    Memory::Workspace { .. } if separate => (Memory::Elsewhere, place),
+                    Memory::Workspace { .. } => (place, Memory::Elsewhere),
+                    _ => (place, place),
+                };
+                local.tensors.push(a);
+                exchanged.push(b);
+                slots.push(slot);
+                slots.len() - 1
+            });
+        }
+        for (op, child, buffers) in turns {
+            let region = |p: &Plan| Memory::Workspace { bytes: p.bytes, least: p.bound.bytes };
+            let tensor = local.tensors.len();
+            local.tensors.push(region(child));
+            exchanged.push(region(buffers));
+            local.ops[op].push(write(tensor));
+        }
+        let exchanged = Program { tensors: exchanged, ops: local.ops.clone() };
+        (slots, local, exchanged)
+    }
+
+    /// For each arena the checker runs against the actual operations.
+    /// The second packing shares the first's waits: changing the arena of
+    /// private storage changes neither overlap nor access order. The last
+    /// argument gives each child arena's size without lending, in split
+    /// order. Return the corresponding size for this frame as well.
+    pub fn make(local: &Program, exchanged: &Program, children: &[u64]) -> Result<(Self, u64), PlanError> {
+        let mut plan = crate::plan(local)?;
+        let mut fixed = crate::plan::with_waits(exchanged, plan.waits.clone())?;
+        // Smaller children can change the packing order and make a parent
+        // bigger. The original offsets remain feasible for every shrunken
+        // interval. Keep them as a candidate up to and including the root.
+        let mut original = None;
+        let slots = local.tensors.iter().enumerate().rev().zip(children.iter().rev());
+        for ((slot, &memory), &before) in slots {
+            if let Memory::Workspace { bytes, least } = memory && before > bytes {
+                let original = original.get_or_insert_with(|| local.clone());
+                original.tensors[slot] = Memory::Workspace { bytes: before, least };
+            }
+        }
+        let before = match original {
+            Some(wide) => {
+                let base = crate::plan::with_waits(&wide, plan.waits.clone())?;
+                if base.bytes < plan.bytes {
+                    plan.offsets = base.offsets;
+                    plan.bytes = base.bytes;
+                }
+                base.bytes
+            }
+            None => plan.bytes,
+        };
+        let mut borrowed = if plan.bytes == 0 { Vec::new() } else { crate::plan::lend(local, exchanged, &mut fixed)? };
+        if !borrowed.is_empty() {
+            let mut remaining = local.clone();
+            for &slot in &borrowed { remaining.tensors[slot] = Memory::Elsewhere; }
+            let smaller = crate::plan::with_waits(&remaining, plan.waits.clone())?;
+            if smaller.bytes < plan.bytes {
+                plan = smaller;
+            } else {
+                for slot in borrowed.drain(..) { fixed.offsets[slot] = 0; }
+            }
+        }
+        Ok((Self { local: plan, exchanged: fixed, borrowed }, before))
+    }
+
+    /// Install the proposed assignment, then verify both placements against
+    /// their actual accesses. Only private ordinary workspace can move.
+    pub fn check(&self, local: &mut Program, exchanged: &mut Program) -> Result<(), Violation> {
+        for &slot in &self.borrowed {
+            let a = local.tensors.get_mut(slot).ok_or(Violation::Shape)?;
+            let b = exchanged.tensors.get_mut(slot).ok_or(Violation::Shape)?;
+            if !matches!((*a, *b), (Memory::Workspace { .. }, Memory::Elsewhere)) {
+                return Err(Violation::Shape);
+            }
+            std::mem::swap(a, b);
+        }
+        check(local, &self.local)?;
+        check(exchanged, &self.exchanged)?;
+        if self.local.waits != self.exchanged.waits {
+            return Err(Violation::Shape);
+        }
+        Ok(())
+    }
+}
+
+pub fn read(tensor: usize) -> Access {
+    Access { tensor, kind: AccessKind::Read }
+}
+
+pub fn write(tensor: usize) -> Access {
+    Access { tensor, kind: AccessKind::Write { reads: false, all: true } }
+}
+
+pub fn update(tensor: usize) -> Access {
+    Access { tensor, kind: AccessKind::Write { reads: true, all: true } }
+}
+
+/// Every participant contributes one disjoint slice of each destination.
+/// One exit rendezvous completes every write before a local reader.
+pub fn distribution(pairs: impl IntoIterator<Item = (usize, usize)>, network: usize) -> Vec<Access> {
+    pairs.into_iter().flat_map(|(from, to)| [read(from), write(to)]).chain([write(network)]).collect()
+}
+
+/// A write through a view preserves the rest of its root. Resolve all
+/// views before computing lifetimes, including those in nested loops.
+pub fn whole(accesses: &[Access], root: impl Fn(usize) -> usize) -> Vec<Access> {
+    let mut found: Vec<Access> = Vec::with_capacity(accesses.len());
+    let mut position = std::collections::HashMap::new();
+    for &Access { tensor, kind } in accesses {
+        let slot = root(tensor);
+        let kind = match kind {
+            AccessKind::Write { .. } if tensor != slot => AccessKind::Write { reads: true, all: false },
+            _ => kind,
+        };
+        let at = *position.entry(slot).or_insert_with(|| {
+            found.push(Access { tensor: slot, kind });
+            found.len() - 1
+        });
+        let other = &mut found[at];
+        let access = Access { tensor: slot, kind };
+        if other.writes() || access.writes() {
+            other.kind = AccessKind::Write {
+                reads: other.reads() || access.reads(),
+                all: other.writes_all() || access.writes_all(),
+            };
+        }
+    }
+    found
+}
+
+/// A loop reads an incoming value only if a turn needs it before a complete
+/// write. A loop which can take no turns definitely initializes nothing.
+pub fn outside<'a>(
+    ops: impl IntoIterator<Item = &'a [Access]>,
+    external: impl Fn(usize) -> bool,
+    runs: bool,
+) -> Vec<Access> {
+    let mut found: Vec<Access> = Vec::new();
+    let mut position = std::collections::HashMap::new();
+    for &access in ops.into_iter().flatten() {
+        if !external(access.tensor) {
+            continue;
+        }
+        match position.entry(access.tensor) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(found.len());
+                found.push(access);
+            }
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let other = &mut found[*entry.get()];
+                if other.writes() || access.writes() {
+                    other.kind = AccessKind::Write {
+                        reads: other.reads() || (access.reads() && !other.writes_all()),
+                        all: other.writes_all() || access.writes_all(),
+                    };
+                }
+            }
+        }
+    }
+    if !runs {
+        for access in &mut found {
+            if let AccessKind::Write { all, .. } = &mut access.kind {
+                *all = false;
+            }
+        }
+    }
+    found
+}
+
+/// The memory a launch's scratch parameter is: `span` bytes of a slot from byte `first`, which it writes or only reads.
+#[derive(Clone, Copy, Debug)]
+pub struct ScratchView {
+    pub slot: usize,
+    pub first: u64,
+    pub span: u64,
+    pub writes: bool,
+}
+
+impl ScratchView {
+    /// Whether it shares bytes with `other`'s, where either writes them.
+    pub fn collides(&self, other: &Self) -> bool {
+        (self.writes || other.writes) && self.slot == other.slot
+            && self.first < other.first + other.span && other.first < self.first + self.span
+    }
+}
+
+/// What a launch does with the memory of its scratch `views`, each with whether it needs what is there: reads a slot
+/// where a view does, and writes all of it where the views it writes from nothing cover it, which the views of a
+/// composite's launches in turn do.
+fn scratch_accesses(views: &[(ScratchView, bool)], bytes: impl Fn(usize) -> u64) -> Vec<Access> {
+    let mut held: Vec<usize> = views.iter().map(|(view, _)| view.slot).collect();
+    held.sort_unstable();
+    held.dedup();
+    let mut accesses = Vec::with_capacity(held.len());
+    for slot in held {
+        let of = || views.iter().filter(move |(view, _)| view.slot == slot);
+        let reads = of().any(|(_, needs)| *needs);
+        if !of().any(|(view, _)| view.writes) {
+            accesses.extend(reads.then(|| read(slot)));
+            continue;
+        }
+        let written = of().filter(|(view, needs)| view.writes && !needs);
+        let mut whole: Vec<(u64, u64)> = written.map(|(view, _)| (view.first, view.first + view.span)).collect();
+        whole.sort_unstable();
+        let reached = whole.iter().try_fold(0, |end, &(first, last)| (first <= end).then_some(end.max(last)));
+        let all = reached.is_some_and(|end| end >= bytes(slot));
+        accesses.push(Access { tensor: slot, kind: AccessKind::Write { reads, all } });
+    }
+    accesses
+}
+
+/// A kernel reads its arguments, updates its aliases and accumulators,
+/// writes its remaining results and touches the regions in its scratch ABI.
+pub fn launch(
+    args: &[usize],
+    rets: &[usize],
+    zeroed: &[usize],
+    scratch: &[(ScratchView, bool)],
+    bytes: impl Fn(usize) -> u64,
+) -> Vec<Access> {
+    let results = rets.iter().map(|&slot| {
+        if zeroed.contains(&slot) || args.contains(&slot) { update(slot) } else { write(slot) }
+    });
+    let inputs = args.iter().filter(|id| !rets.contains(id)).map(|&slot| read(slot));
+    inputs.chain(results).chain(scratch_accesses(scratch, bytes)).collect()
+}
+
+/// For one-hot conditional loops, the last arm completes every slot
+/// unconditionally written by each alternative before its first read.
+pub fn alternatives(arms: &[Vec<Access>], last: &mut [Access]) {
+    let mut assigned = std::collections::HashMap::new();
+    for arm in arms {
+        for access in arm {
+            if access.writes_all() && !access.reads() {
+                *assigned.entry(access.tensor).or_insert(0) += 1;
+            }
+        }
+    }
+    for access in last {
+        if assigned.get(&access.tensor) == Some(&arms.len()) {
+            *access = write(access.tensor);
+        }
+    }
+}

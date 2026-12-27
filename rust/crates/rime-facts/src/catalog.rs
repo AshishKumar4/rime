@@ -1284,26 +1284,10 @@ fn arch_blackwell_base() -> Architecture {
     arch_blackwell_from_facts(require_pinned_facts("b200"))
 }
 
-fn arch_b200() -> Architecture {
-    let mut a = arch_blackwell_base();
-    a.rates.tensor_rates.insert("nvfp4".into(), 32768);
-    a
-}
-
-fn arch_b300() -> Architecture {
-    // Derives B300's 2x exponential throughput (32.0/clock) directly from pinned `MUFU.EX2` facts.
-    let mut a = arch_blackwell_from_facts(require_pinned_facts("b300"));
-    a.rates.tensor_rates.insert("nvfp4".into(), 32768);
-    a.rates.tensor_rates.insert("nvfp4_k96".into(), 49152);
-    a
-}
-
 fn arch_blackwell_consumer() -> Architecture {
     let facts = require_pinned_facts("rtxpro6000");
     let (portable_cluster, nonportable_cluster) = facts.cluster_limits();
     let mut rates = rates_from_facts(facts);
-    // SM120 5th-gen Tensor Core dense FP4 throughput is 2x dense FP8 (2 * 2048 = 4096 FLOPs/clk/SM).
-    rates.tensor_rates.insert("nvfp4".into(), 4096);
     rates.global_reduction_requests_per_clock = Some(0.2695);
     rates.whole_reduction_requests_per_clock = Some(0.2192);
     rates.pair_reduction_requests_per_clock = Some(0.2190);
@@ -1436,9 +1420,8 @@ pub fn architecture_for(generation: &str) -> Option<Architecture> {
         (8, 6) | (8, 7) => Some(arch_ampere_consumer()),
         (8, 9) => Some(arch_ada()),
         (9, 0) => Some(arch_hopper()),
-        (10, 0) => Some(arch_b200()),
-        (10, 3) => Some(arch_b300()),
-        (11, 0) => Some(arch_blackwell_base()),
+        (10, 0) | (11, 0) => Some(arch_blackwell_base()),
+        (10, 3) => Some(arch_blackwell_from_facts(require_pinned_facts("b300"))),
         (12, 0) | (12, 1) => Some(arch_blackwell_consumer()),
         _ => None,
     }
@@ -1577,7 +1560,11 @@ fn pinned_row_unit(name: &str) -> Option<UnitKind> {
         "mem.dramBytesPerSec" | "mem.dramStreamBytesPerSec" | "tma.issueBytesPerSec" => {
             Some(UnitKind::BytesPerSecond)
         }
-        "tensor.fmaPerCycle16" | "tensor.fmaPerCycleTF32" | "tensor.fmaPerCycle8"
+        "tensor.fmaPerCycle16"
+        | "tensor.fmaPerCycleTF32"
+        | "tensor.fmaPerCycle8"
+        | "tensor.fmaPerCycle4"
+        | "tensor.fmaPerCycle4K96"
         | "tensor.fmaPerCycleF64" => Some(UnitKind::FmaPerCyclePerSm),
         "mem.l2NearHitLatency" | "mem.l2FarHitLatency" | "mem.dramLatency"
         | "mem.smemLatency" | "sync.mbarrierLatency" | "sync.clusterMbarrierLatency"
@@ -2575,6 +2562,7 @@ mod tests {
         assert_eq!(arch.legality.portable_max_cluster_ctas, 8);
         assert_eq!(arch.legality.nonportable_max_cluster_ctas, 16);
         assert_eq!(arch.rates.exponentials_per_clock, Some(32.0));
+        assert_eq!(unit_for("tensor.fmaPerCycle4K96"), Some(UnitKind::FmaPerCyclePerSm));
         assert_eq!(arch.rates.tensor_rates.get("nvfp4_k96"), Some(&49152));
         let sm120 = architecture_for("sm120").unwrap();
         assert_eq!(sm120.rates.tensor_rates.get("nvfp4"), Some(&4096));

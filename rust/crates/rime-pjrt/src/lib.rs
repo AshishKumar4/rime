@@ -40,6 +40,7 @@ mod number;
 pub mod options;
 mod partition;
 pub mod plan;
+mod placement;
 pub mod program;
 mod read;
 mod serial;

@@ -208,17 +208,24 @@ impl GemmCodegenSpec {
             check_tma_swizzle_row(self.target_sm, self.dtype, self.tile_k, self.swizzle)?;
         }
         let tmem_columns = if is_blackwell_dc {
-            // Single-turn TMEM allocation: reserves 4 A-scale cols + `ceil(tile_n/32)` rounded to
-            // 4-col `x4` chunks (`8` for `<=128`, `12` for `129..=256`).
+            // Single source of truth shared with Stage 4 persistent GEMM (`single_turn_tmem_cols`):
+            // reserves 4 A-scale cols + `ceil(tile_n/32)` rounded to 4-col `x4` chunks (`8` for `<=128`,
+            // `12` for `129..=256`, covering `tile_n = 192 / 248 / 256` without overflowing 256 cols).
             let scale_cols = if self.dtype.is_block_scaled_fp4() {
                 if self.tile_n > 128 { 12 } else { 8 }
             } else {
                 0
             };
-            let need = self.tile_n.saturating_add(scale_cols);
-            plan::next_tmem_pow2(need).map_err(|_| IsaLegalityError::TmemExceedsBudget {
-                need,
-                max: 512,
+            plan::single_turn_tmem_cols(self.tile_n, scale_cols).map_err(|e| match e {
+                GemmPlanError::TmemBudgetExceeded => IsaLegalityError::TmemExceedsBudget {
+                    need: self.tile_n.saturating_add(scale_cols),
+                    max: 512,
+                },
+                _ => IsaLegalityError::TileAlignmentInvalid {
+                    tile_m: self.tile_m,
+                    tile_n: self.tile_n,
+                    tile_k: self.tile_k,
+                },
             })?
         } else {
             0
@@ -1175,6 +1182,39 @@ mod tests {
             Kpb::ScalarU32(256),
         ];
         // Both packed U8[128,128] and native F4E2M1Fn[128,256] must require sfa/sfb [*, 16].
+        let a = buf2(Bt::F4E2M1Fn, 128, 256);
+        let scales = buf2(Bt::U8, 128, 16);
+        let measured = crate::codegen::floor::Evidence::of(
+            &k, &[a, a, scales, scales], &[buf2(Bt::Bf16, 128, 128)], &[],
+        ).unwrap();
+        let macs = u64::from(plan.tile_m) * u64::from(plan.tile_n) * 256
+            * u64::from(grid[0]) * u64::from(grid[1]);
+        assert_eq!(measured.work.macs.get(&4), Some(&macs));
+        let limits = rime_facts::bounds::SkuBounds::for_sku("b200").unwrap();
+        let cap = limits.tensor_macs_4.as_ref().unwrap().capacity;
+        let active = rime_facts::bounds::Capacity { instances: measured.shape.ctas.into(), ..cap };
+        assert!(measured.bound.terms.iter().any(|term| matches!(term.demand,
+            rime_facts::bounds::Demand::Rate(cap, n) if cap == active && n == u128::from(macs)
+        )));
+        // The same product in two narrower tiles. Check both possible
+        // selections against the launch prices and the rival's floor.
+        let narrow = GemmPlanRequest { requested_tile_n: 64, ..req };
+        let other = Stage4GemmSpec { req: narrow, ..spec };
+        let tiled = plan_stage4_gemm_with_facts(other, facts).unwrap().launch_plan.unwrap();
+        let alternate = crate::codegen::floor::Evidence::of(
+            &emit_stage4_gemm_ptx(other).unwrap(), &[a, a, scales, scales], &[buf2(Bt::Bf16, 128, 128)], &[],
+        ).unwrap();
+        let price = |request, launch| {
+            let secs = crate::codegen::cost::gemm_plan_seconds(request, launch, &facts, GemmReads::NONE).unwrap().unwrap();
+            (secs * limits.clock_mhz as f64 * 1e6).ceil() as u128
+        };
+        let choices = [(&measured, price(&req, &plan)), (&alternate, price(&narrow, &tiled))];
+        let floors = choices.map(|(e, _)| e.bound.cycles().unwrap());
+        let [first, second] = [0, 1].map(|i| choices[i].1.max(floors[i]));
+        let best = usize::from(second < first);
+        let choice = crate::codegen::floor::certify_choice(&choices, best).unwrap();
+        assert_eq!((choice.lower, choice.price), (floors[0].min(floors[1]), first.min(second)));
+        assert!(crate::codegen::floor::certify_choice(&choices, 1 - best).is_err());
         for (in_dt, in_k) in [(Bt::U8, 128u64), (Bt::F4E2M1Fn, 256u64)] {
             validate_stage4_launch_against_abi(
                 &k.formal_abi,
@@ -1652,6 +1692,8 @@ mod tests {
         let (table_a, table_x) = (table(m_a, 7, 5), table(m_src, 11, 17));
         for (target_sm, n, k, gather_mode, splits, loads) in [
             (TargetSm::Sm100a, 128usize, 12usize, GemmGatherMode::None, 1u32, "_mnb"),
+            (TargetSm::Sm100a, 128, 10, GemmGatherMode::None, 1, "_mnb"),
+            (TargetSm::Sm100a, 128, 260, GemmGatherMode::None, 2, "_mnb"),
             (TargetSm::Sm100a, 100, 64, GemmGatherMode::None, 2, "_mna"),
             (TargetSm::Sm100a, 128, 64, GemmGatherMode::GatheredSteps, 1, "_mnb"),
             (TargetSm::Sm100a, 256, 128, GemmGatherMode::GatheredSteps, 2, "_mnb"),
@@ -1687,6 +1729,21 @@ mod tests {
             let kern = emit_grouped_tgmm_ptx_with_facts(spec, facts).unwrap_or_else(|e| panic!("{case}: {e:?}"));
             let name = &kern.module.kernels[0].name;
             assert!(name.contains(&format!("{loads}_")), "{case}: {name}");
+            if (loads.contains('a') && !(n * 2).is_multiple_of(16) && (n * 2).is_multiple_of(4))
+                || (loads.contains('b') && !(k * 2).is_multiple_of(16) && (k * 2).is_multiple_of(4))
+            {
+                let stmts = kern.module.kernels[0].body.stmts().unwrap();
+                assert!(
+                    stmts.iter().any(|s| matches!(
+                        s,
+                        crate::codegen::inst::PtxStmt::Op {
+                            inst: crate::codegen::inst::PtxInst::CpAsync { bytes: 4 | 8, .. },
+                            ..
+                        }
+                    )),
+                    "{case}: expected 4B/8B cp.async.ca instruction"
+                );
+            }
             let plan = derive_gemm_plan(req, facts).unwrap();
             assert_eq!(plan.uses_tma, !loads.contains('a'), "{case}: dY by TMA");
             assert_eq!(plan.b_uses_tma, !loads.contains('b'), "{case}: X by TMA");
@@ -2128,6 +2185,38 @@ mod tests {
                 assert_eq!(finished.buffers[scales_at], alone.buffers[scales_at], "{label}: scales");
                 assert!(alone.buffers[scales_at].iter().any(|scale| *scale != 0), "{label}: no scale was stored");
             }
+            // Wide N=512 on Sm103a reaches `grid.y = 2` exact-count quantized finish (`col_blocks > 1`).
+            let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+            let wide_pair = emit_stage4_gemm_pair(
+                Stage4GemmSpec {
+                    target_sm: TargetSm::Sm103a,
+                    req: GemmPlanRequest {
+                        m: 128,
+                        n: 512,
+                        k: 256,
+                        output_dtype,
+                        tiled_scales: false,
+                        persistent: false,
+                        uses_pdl: false,
+                        requested_tile_m: 128,
+                        requested_tile_n: 64,
+                        requested_tile_k: 64,
+                        requested_stages: 2,
+                        requested_splits: 2,
+                        ..base_stage4_req()
+                    },
+                    b_kn: false,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                },
+                sm103,
+                Hooks::default(),
+            )
+            .unwrap()
+            .expect("wide quantized split pair");
+            assert_eq!(wide_pair.finish.formal_abi.grid_rules[1], crate::codegen::abi::GridDimRule::Fixed(2));
         }
     }
 
@@ -11217,7 +11306,10 @@ mod tests {
         assert_eq!(p_h_st7.stages, 7);
         assert!(p_h_st7.smem_bytes >= 7 * 32768 + 1024 && p_h_st7.smem_bytes <= sm90.max_smem_bytes);
         let p_b_auto = derive_gemm_plan(h100_128_auto, sm100).unwrap();
-        assert_eq!(p_b_auto.stages, 7, "Blackwell auto unlocks 7 stages on 128x128x64");
+        assert_eq!(p_b_auto.stages, 6, "Blackwell auto preserves epilogue SMEM slack on aligned 128x128x64");
+        assert!(p_b_auto.smem_bytes >= 6 * 32768 + 1024 + 4096, "Blackwell 128x128x64 reserves epilogue SMEM");
+        let p_b_st7 = derive_gemm_plan(GemmPlanRequest { requested_stages: 7, ..h100_128_auto }, sm100).unwrap();
+        assert_eq!(p_b_st7.stages, 7, "Blackwell explicit 7 stages still fits 128x128x64");
         let h100_deep_auto = GemmPlanRequest {
             requested_tile_m: 64,
             requested_tile_n: 64,
@@ -11553,7 +11645,7 @@ mod tests {
     }
 
     #[test]
-    fn row_20390_r13_hooked_tgmm_split_pair_behavioral_ptx_eval() {
+    fn hooked_tgmm_split_pair_behavioral_ptx_eval() {
         use crate::codegen::abi::FormalParamRole;
         use crate::codegen::gemm::grouped::{
             emit_grouped_tgmm_pair, plan_grouped_tgmm_called, plan_grouped_tgmm_pair,
@@ -12244,8 +12336,8 @@ mod tests {
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
 
-        // 1. P0-5: Shared scale-factor TMEM unlocks `tmem_turns == 2` at `tile_n = 240` (NVFP4)
-        // and `tile_n = 224, tile_k = 256` (NVFP4), and P1-5 defaults `MxFp4` at `K >= 256` to `tile_k = 256`.
+        // 1. Shared scale-factor TMEM unlocks `tmem_turns == 2` at `tile_n = 240` (NVFP4)
+        // and `tile_n = 224, tile_k = 256` (NVFP4), and `MxFp4` at `K >= 256` defaults to `tile_k = 256`.
         let nv_240 = GemmPlanRequest {
             kind: GemmKernelKind::Dense,
             dtype: MmaDType::NvFp4,
@@ -12276,7 +12368,7 @@ mod tests {
         let mx4_req = GemmPlanRequest {
             dtype: MmaDType::MxFp4,
             scale_mode: GemmScaleMode::BlockScaledNvFp4,
-            m: 16384,
+            m: 32768,
             n: 128,
             k: 256,
             requested_tile_m: 0,
@@ -12288,7 +12380,7 @@ mod tests {
         assert_eq!(p_mx4.tile_k, 256, "MxFp4 at K>=256 must default to tile_k=256");
         assert_eq!(p_mx4.tmem_turns, 2);
 
-        // 2. P0-10: 256-expert MoE (`m_per_g = 16`) picks small `tile_m` on Blackwell (not 256!)
+        // 2. 256-expert MoE (`m_per_g = 16`) picks small `tile_m` on Blackwell (not 256!)
         // and `cheapest_gemm_request_for_layout` searches GroupedGmm tiles on Hopper & Blackwell.
         let moe_req = GemmPlanRequest {
             kind: GemmKernelKind::GroupedGmm,
@@ -12322,7 +12414,7 @@ mod tests {
                 .unwrap();
         assert!(searched_h.tile_m == 64 && searched_h.tile_n >= 128);
 
-        // 3. P0-3: Blackwell `local_m=64` and `local_m=128` Dense BF16 GEMMs use the warp-local
+        // 3. Blackwell `local_m=64` and `local_m=128` Dense BF16 GEMMs use the warp-local
         // coalesced SMEM store path (`smem_bytes >= base + local_m * 32`) and match exact math.
         for (m, n, k, tm) in [(64u32, 64u32, 64u32, 64u32), (128, 128, 64, 128)] {
             let req = GemmPlanRequest {
@@ -12422,7 +12514,7 @@ mod tests {
             }
         }
 
-        // 4. P1-3: `build_dense_finish` 2D grid (`grid.y > 1`) + v4 vectorization + unaligned tail.
+        // 4. `build_dense_finish` 2D grid (`grid.y > 1`) + v4 vectorization + unaligned tail.
         for n in [1024u32, 1026u32] {
             let req = GemmPlanRequest {
                 kind: GemmKernelKind::Dense,
@@ -12467,8 +12559,10 @@ mod tests {
                 GridDimRule::Fixed(v) => v,
                 other => panic!("unexpected finish grid.y: {other:?}"),
             };
-            if n == 1026 {
-                assert_eq!(gy, 2, "N=1026 with 256*4=1024 cols/CTA must launch 2 column blocks");
+            if n == 1024 {
+                assert!(gy > 1, "N=1024 exact-divisor finish_geometry must launch >1 column block, got {gy}");
+            } else {
+                assert_eq!(gy, 1, "N=1026 non-multiple of 32 falls back to single column block");
             }
             let sums: Vec<f32> = (0..(4 * n) as usize)
                 .map(|i| ((i % 19) as f32 - 9.0) * 0.5)
@@ -12493,7 +12587,7 @@ mod tests {
             }
         }
 
-        // 5. P0-3 scattered GroupedGmm through warp-local SMEM coalesced store with sentinel `-1`.
+        // 5. Scattered GroupedGmm through warp-local SMEM coalesced store with sentinel `-1`.
         let g_req = GemmPlanRequest {
             kind: GemmKernelKind::GroupedGmm,
             dtype: MmaDType::Bf16,
@@ -12817,7 +12911,416 @@ mod tests {
                     );
                 }
             }
+
+            // Verify `emitted_work.macs_4_k96` and `emitted_floor` 24576-rate billing.
+            {
+                use crate::codegen::floor::Evidence;
+                use crate::codegen::tma::{BufferContract, BufferDType};
+                use rime_facts::bounds::{Capacity, Demand, SkuBounds};
+
+                let k96_depth = (k / 768) * 768;
+                let expected_k96_macs = (m * n * k96_depth) as u64;
+                let expected_total_macs = (m * n * k) as u64;
+                let args = [
+                    BufferContract { dtype: BufferDType::U8, rank: 2, dims: [m as u64, k_bytes as u64, 1, 1, 1] },
+                    BufferContract { dtype: BufferDType::U8, rank: 2, dims: [n as u64, k_bytes as u64, 1, 1, 1] },
+                    BufferContract { dtype: BufferDType::U8, rank: 2, dims: [m as u64, kblks as u64, 1, 1, 1] },
+                    BufferContract { dtype: BufferDType::U8, rank: 2, dims: [n as u64, kblks as u64, 1, 1, 1] },
+                ];
+                let rets = [BufferContract { dtype: BufferDType::F32, rank: 2, dims: [m as u64, n as u64, 1, 1, 1] }];
+                let ev = Evidence::of(&kern, &args, &rets, &[]).expect("K96 floor evidence");
+                assert_eq!(ev.work.macs_4_k96, expected_k96_macs, "K96 MAC tally for {m}x{n}x{k}");
+                assert_eq!(
+                    ev.work.macs.get(&4).copied().unwrap_or(0),
+                    expected_total_macs,
+                    "total FP4 MAC tally for {m}x{n}x{k}"
+                );
+                let limits = SkuBounds::for_sku("b300").unwrap();
+                let cap = limits.tensor_macs_4_k96.as_ref().unwrap().capacity;
+                assert_eq!(cap.rate.units / cap.rate.cycles, 24_576);
+                let active = Capacity { instances: ev.shape.ctas.min(u64::from(limits.sms)).into(), ..cap };
+                assert!(
+                    ev.bound.terms.iter().any(|term| matches!(
+                        term.demand,
+                        Demand::Rate(c, n_work) if c == active && n_work == u128::from(expected_k96_macs)
+                    )),
+                    "emitted_floor must bill 24576 MACs/SM/cycle for {m}x{n}x{k}: {:?}",
+                    ev.bound.terms
+                );
+            }
         }
+    }
+
+    #[test]
+    fn legacy_blackwell_cluster_directive_and_narrow_tmem_min_certify() {
+        // 1. Legacy Blackwell dense specs with explicit cluster sizes exceeding `cta_group`
+        //    (`cluster_ctas = 2, group2 = false` and `cluster_ctas = 4, group2 = true`) must emit
+        //    matching `.reqnctapercluster` directives and certify cleanly.
+        for (tile_m, cluster_ctas, uses_cta_group_2) in [(128u32, 2u32, false), (256, 4, true)] {
+            let spec = GemmCodegenSpec {
+                symbol: format!("legacy_cluster_m{tile_m}_c{cluster_ctas}"),
+                target_sm: TargetSm::Sm100a,
+                dtype: MmaDType::Bf16,
+                tile_m,
+                tile_n: 64,
+                tile_k: 64,
+                stages: 2,
+                swizzle: SwizzleMode::B128,
+                cluster_ctas,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2,
+                uses_pdl: false,
+            };
+            let kern = emit_gemm_ptx(&spec)
+                .unwrap_or_else(|e| panic!("M={tile_m} cluster={cluster_ctas} g2={uses_cta_group_2}: {e:?}"));
+            assert_eq!(kern.formal_abi.required_cluster, [cluster_ctas, 1, 1]);
+        }
+
+        // 2. Narrow Blackwell `tile_n ∈ {8, 16}` preserves the 32-column hardware TMEM minimum
+        //    via `single_turn_tmem_cols` instead of halving 32 into illegal 16.
+        for tile_n in [8u32, 16u32] {
+            let spec = GemmCodegenSpec {
+                symbol: format!("legacy_narrow_n{tile_n}"),
+                target_sm: TargetSm::Sm100a,
+                dtype: MmaDType::Bf16,
+                tile_m: 128,
+                tile_n,
+                tile_k: 64,
+                stages: 2,
+                swizzle: SwizzleMode::B128,
+                cluster_ctas: 1,
+                allow_nonportable_cluster: false,
+                uses_cta_group_2: false,
+                uses_pdl: false,
+            };
+            let kern = emit_gemm_ptx(&spec)
+                .unwrap_or_else(|e| panic!("narrow tile_n={tile_n} must certify with 32 TMEM cols: {e:?}"));
+            assert_eq!(kern.tmem_columns, 32, "tile_n={tile_n} must allocate >= 32 TMEM cols");
+        }
+    }
+
+    #[test]
+    fn sm86_tf32_dense_gmm_and_tgmm_round_inputs_rna_instead_of_truncating_behavioral_ptx_eval() {
+        use crate::codegen::machine::launch::{ParamVal, read_f32s, run_ptx_grid};
+
+        let sm86 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
+        // 1.0 + 0.75 * 2^-10: RZ truncation gives 1.0, while RNA rounding gives 1.0 + 2^-10.
+        let near_up = f32::from_bits(0x3f80_1800);
+        let expected_rna = f32::from_bits(0x3f80_2000);
+        assert_eq!(f32::from_bits(near_up.to_bits() & !0x1fff), 1.0);
+        let f32_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+
+        // 1. Dense TF32 on sm_86: 64x64x16 with row 0 holding `near_up`, row 1 holding NaN, row 2 holding +Inf.
+        let (m, n, k) = (64usize, 64usize, 16usize);
+        let mut a = vec![0.0f32; m * k];
+        a[0] = near_up;
+        a[k] = f32::from_bits(0x7fff_ffff);
+        a[2 * k] = f32::INFINITY;
+        let mut b = vec![0.0f32; n * k];
+        b[0] = 1.0;
+        let dense_req = GemmPlanRequest {
+            kind: GemmKernelKind::Dense,
+            dtype: MmaDType::Tf32,
+            output_dtype: GemmOutputDType::F32,
+            scale_mode: GemmScaleMode::None,
+            m: m as u32,
+            n: n as u32,
+            k: k as u32,
+            persistent: false,
+            uses_pdl: false,
+            requested_tile_m: 64,
+            requested_tile_n: 64,
+            requested_tile_k: 16,
+            ..base_stage4_req()
+        };
+        let dense_kern = emit_stage4_gemm_ptx_with_facts(
+            Stage4GemmSpec {
+                target_sm: TargetSm::Sm86,
+                req: dense_req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            sm86,
+        )
+        .unwrap();
+        let dense_res = run_ptx_grid(
+            &dense_kern.ptx_text,
+            [1, 1],
+            dense_kern.threads_per_block,
+            dense_kern.smem_bytes,
+            &[
+                ("p_a", ParamVal::Buf(0)),
+                ("p_b", ParamVal::Buf(1)),
+                ("p_out", ParamVal::Buf(2)),
+                ("p_m", ParamVal::U32(m as u32)),
+                ("p_n", ParamVal::U32(n as u32)),
+                ("p_k", ParamVal::U32(k as u32)),
+            ],
+            vec![f32_bytes(&a), f32_bytes(&b), vec![0u8; m * n * 4]],
+        );
+        let dense_out = read_f32s(&dense_res.buffers[2]);
+        assert_eq!(dense_out[0].to_bits(), expected_rna.to_bits(), "dense TF32 must round RNA");
+        assert!(dense_out[n].is_nan(), "dense TF32 must preserve NaN (0x7fffffff must not carry)");
+        assert!(dense_out[2 * n].is_infinite() && dense_out[2 * n].is_sign_positive());
+
+        // 2. GroupedGmm TF32 on sm_86.
+        let offs = [0i32, m as i32];
+        let off_bytes: Vec<u8> = offs.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let gmm_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm,
+            groups: 1,
+            persistent: true,
+            ..dense_req
+        };
+        let gmm_kern = emit_grouped_gmm_ptx_with_facts(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm86,
+                req: gmm_req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            sm86,
+        )
+        .unwrap();
+        let gmm_plan = derive_gemm_plan(gmm_req, sm86).unwrap();
+        let gmm_res = run_ptx_grid(
+            &gmm_kern.ptx_text,
+            [gmm_plan.active_ctas, 1],
+            gmm_kern.threads_per_block,
+            gmm_kern.smem_bytes,
+            &[
+                ("p_a", ParamVal::Buf(0)),
+                ("p_w", ParamVal::Buf(1)),
+                ("p_offsets", ParamVal::Buf(2)),
+                ("p_out", ParamVal::Buf(3)),
+                ("p_groups", ParamVal::U32(1)),
+                ("p_n", ParamVal::U32(n as u32)),
+                ("p_k", ParamVal::U32(k as u32)),
+                ("p_m_src", ParamVal::U32(m as u32)),
+                ("p_m_out", ParamVal::U32(m as u32)),
+            ],
+            vec![f32_bytes(&a), f32_bytes(&b), off_bytes.clone(), vec![0u8; m * n * 4]],
+        );
+        let gmm_out = read_f32s(&gmm_res.buffers[3]);
+        assert_eq!(gmm_out[0].to_bits(), expected_rna.to_bits(), "grouped_gmm TF32 must round RNA");
+        assert!(gmm_out[n].is_nan(), "grouped_gmm TF32 must preserve NaN");
+
+        // 3. GroupedTgmm TF32 on sm_86 (`dW[N, K] = dY[M, N]^T @ X[M, K]`).
+        let (tm, tn, tk) = (16usize, 64usize, 64usize);
+        let mut dy = vec![0.0f32; tm * tn];
+        dy[0] = near_up;
+        dy[1] = f32::from_bits(0x7fff_ffff);
+        let mut x = vec![0.0f32; tm * tk];
+        x[0] = 1.0;
+        let tgmm_offs = [0i32, tm as i32];
+        let tgmm_off_bytes: Vec<u8> = tgmm_offs.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let tgmm_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedTgmm,
+            dtype: MmaDType::Tf32,
+            output_dtype: GemmOutputDType::F32,
+            scale_mode: GemmScaleMode::None,
+            groups: 1,
+            m: tm as u32,
+            n: tn as u32,
+            k: tk as u32,
+            persistent: true,
+            uses_pdl: false,
+            requested_tile_m: 64,
+            requested_tile_n: 64,
+            requested_tile_k: 16,
+            requested_splits: 1,
+            ..base_stage4_req()
+        };
+        let tgmm_kern = emit_grouped_tgmm_ptx_with_facts(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm86,
+                req: tgmm_req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            sm86,
+        )
+        .unwrap();
+        let tgmm_plan = derive_gemm_plan(tgmm_req, sm86).unwrap();
+        let tgmm_res = run_ptx_grid(
+            &tgmm_kern.ptx_text,
+            [tgmm_plan.active_ctas, 1],
+            tgmm_kern.threads_per_block,
+            tgmm_kern.smem_bytes,
+            &[
+                ("p_dy", ParamVal::Buf(0)),
+                ("p_x", ParamVal::Buf(1)),
+                ("p_offsets", ParamVal::Buf(2)),
+                ("p_dw", ParamVal::Buf(3)),
+                ("p_groups", ParamVal::U32(1)),
+                ("p_n", ParamVal::U32(tn as u32)),
+                ("p_k", ParamVal::U32(tk as u32)),
+                ("p_m_tok", ParamVal::U32(tm as u32)),
+                ("p_m_src", ParamVal::U32(tm as u32)),
+            ],
+            vec![f32_bytes(&dy), f32_bytes(&x), tgmm_off_bytes, vec![0u8; tn * tk * 4]],
+        );
+        let tgmm_out = read_f32s(&tgmm_res.buffers[3]);
+        assert_eq!(tgmm_out[0].to_bits(), expected_rna.to_bits(), "grouped_tgmm TF32 must round RNA");
+        assert!(tgmm_out[tk].is_nan(), "grouped_tgmm TF32 must preserve NaN");
+
+        // 4. Hopper sm_90a Dense b_kn=true (`Staging::add_n_minor` -> `emit_transpose`) and GroupedTgmm (`emit_tgmm_transpose_stage`).
+        let mut sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        sm90.multiprocessors = 2;
+        let h_req = GemmPlanRequest {
+            kind: GemmKernelKind::Dense,
+            dtype: MmaDType::Tf32,
+            output_dtype: GemmOutputDType::F32,
+            scale_mode: GemmScaleMode::None,
+            m: 64,
+            n: 64,
+            k: 32,
+            persistent: true,
+            uses_pdl: false,
+            requested_tile_m: 64,
+            requested_tile_n: 64,
+            requested_tile_k: 32,
+            requested_stages: 2,
+            ..base_stage4_req()
+        };
+        let h_spec = Stage4GemmSpec {
+            target_sm: TargetSm::Sm90a,
+            req: h_req,
+            b_kn: true,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let h_plan = plan_stage4_gemm_with_facts(h_spec, sm90).unwrap().launch_plan.unwrap();
+        assert!(!h_plan.b_uses_tma, "Hopper b_kn=true TF32 stages B via emit_transpose");
+        let h_kern = emit_stage4_gemm_ptx_with_facts(h_spec, sm90).unwrap();
+        let mut ha = vec![0.0f32; 64 * 32];
+        ha[0] = 1.0;
+        let mut hb_kn = vec![0.0f32; 32 * 64];
+        hb_kn[0] = near_up;
+        hb_kn[1] = f32::from_bits(0x7fff_ffff);
+        let tma_for = |param_idx: usize, buf: usize, rows: u32, cols: u32| {
+            let expected = h_kern
+                .formal_abi
+                .tma_expectations
+                .iter()
+                .find(|t| usize::from(t.param_index) == param_idx)
+                .unwrap();
+            ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d {
+                    buf,
+                    rows,
+                    cols,
+                    box_rows: expected.box_dim[1],
+                    box_cols: expected.box_dim[0],
+                    elem_bytes: 4,
+                }),
+                expected.swizzle,
+            )
+        };
+        let h_params: Vec<(&str, ParamVal)> = h_kern
+            .module
+            .kernels[0]
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let v = match p.name.as_str() {
+                    "tmap_a" => tma_for(i, 0, 64, 32),
+                    "tmap_out" => tma_for(i, 2, 64, 64),
+                    "p_b" => ParamVal::Buf(1),
+                    "p_out" => ParamVal::Buf(2),
+                    "p_m" => ParamVal::U32(64),
+                    "p_n" => ParamVal::U32(64),
+                    "p_k" => ParamVal::U32(32),
+                    other => panic!("unexpected Hopper dense TF32 param {other}"),
+                };
+                (p.name.as_str(), v)
+            })
+            .collect();
+        let h_res = run_ptx_grid(
+            &h_kern.ptx_text,
+            [h_plan.active_ctas, 1],
+            h_kern.threads_per_block,
+            h_kern.smem_bytes,
+            &h_params,
+            vec![f32_bytes(&ha), f32_bytes(&hb_kn), vec![0u8; 64 * 64 * 4]],
+        );
+        let h_out = read_f32s(&h_res.buffers[2]);
+        assert_eq!(h_out[0].to_bits(), expected_rna.to_bits(), "Hopper b_kn=true staged TF32 B must round RNA");
+        assert!(h_out[1].is_nan(), "Hopper b_kn=true staged TF32 B must preserve NaN");
+
+        let ht_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedTgmm,
+            dtype: MmaDType::Tf32,
+            output_dtype: GemmOutputDType::F32,
+            scale_mode: GemmScaleMode::None,
+            groups: 1,
+            m: 32,
+            n: 64,
+            k: 64,
+            persistent: true,
+            uses_pdl: false,
+            requested_tile_m: 64,
+            requested_tile_n: 64,
+            requested_tile_k: 32,
+            requested_stages: 2,
+            requested_splits: 1,
+            ..base_stage4_req()
+        };
+        let ht_kern = emit_grouped_tgmm_ptx_with_facts(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm90a,
+                req: ht_req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            sm90,
+        )
+        .unwrap();
+        let ht_plan = derive_gemm_plan(ht_req, sm90).unwrap();
+        let mut hdy = vec![0.0f32; 32 * 64];
+        hdy[0] = near_up;
+        hdy[1] = f32::from_bits(0x7fff_ffff);
+        let mut hx = vec![0.0f32; 32 * 64];
+        hx[0] = 1.0;
+        let ht_offs: Vec<u8> = [0i32, 32i32].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let ht_res = run_ptx_grid(
+            &ht_kern.ptx_text,
+            [ht_plan.active_ctas, 1],
+            ht_kern.threads_per_block,
+            ht_kern.smem_bytes,
+            &[
+                ("p_dy", ParamVal::Buf(0)),
+                ("p_x", ParamVal::Buf(1)),
+                ("p_offsets", ParamVal::Buf(2)),
+                ("p_dw", ParamVal::Buf(3)),
+                ("p_groups", ParamVal::U32(1)),
+                ("p_n", ParamVal::U32(64)),
+                ("p_k", ParamVal::U32(64)),
+                ("p_m_tok", ParamVal::U32(32)),
+                ("p_m_src", ParamVal::U32(32)),
+            ],
+            vec![f32_bytes(&hdy), f32_bytes(&hx), ht_offs, vec![0u8; 64 * 64 * 4]],
+        );
+        let ht_out = read_f32s(&ht_res.buffers[3]);
+        assert_eq!(ht_out[0].to_bits(), expected_rna.to_bits(), "Hopper TGMM TF32 must round RNA");
+        assert!(ht_out[64].is_nan(), "Hopper TGMM TF32 must preserve NaN");
     }
 }
 
@@ -12825,7 +13328,7 @@ mod tests {
 mod kani_proofs {
     use super::*;
     use crate::codegen::legalize::{
-        kani_any_nvidia_target_and_facts, legalize_nvidia_request_with_facts,
+        NvidiaIsaFamily, kani_any_nvidia_target_and_facts, legalize_nvidia_request_with_facts,
     };
 
     #[kani::proof]

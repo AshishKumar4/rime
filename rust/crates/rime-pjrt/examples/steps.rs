@@ -38,7 +38,7 @@ fn main() {
     let compiled = compile(program, &options, &target).expect("a program Rime compiles");
     let mut launches = BTreeMap::new();
     show(&compiled, &compiled.steps, 0, &mut launches);
-    println!("workspace {} bytes", compiled.plan.bytes);
+    println!("workspace {} bytes", compiled.workspace);
     for (name, count) in launches {
         println!("{count:6} launches of {name}");
     }
@@ -77,7 +77,9 @@ fn show(compiled: &Compiled, steps: &[Step], depth: usize, launches: &mut BTreeM
             Action::Define(node) => println!("{indent}define {:?}: [{reads}] -> [{writes}]", node.op),
             Action::Copy => println!("{indent}copy: [{reads}] -> [{writes}]"),
             Action::Zero => println!("{indent}zero: [{writes}]"),
+            Action::Barrier => println!("{indent}barrier: [{reads}]"),
             Action::Exchange(exchange, _) => println!("{indent}exchange {:?}: [{reads}] -> [{writes}]", exchange.kind),
+            Action::Peer(exchange, _) => println!("{indent}peer {:?}: [{reads}] -> [{writes}]", exchange.kind),
             Action::Transfer { channel, to_host } => {
                 let way = if *to_host { "to" } else { "from" };
                 println!("{indent}transfer {way} the host on {channel}: [{reads}] -> [{writes}]");

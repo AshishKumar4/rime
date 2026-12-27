@@ -77,4 +77,57 @@ theorem emitted_gap (b : Bound) {ι : Type*} (s : Finset ι) (start lat : ι →
     max_le (Bound.cycles_le b hopt) (flight_cycles_le s start lat hflight hlat hend hcap)
   exact Rime.Optimality.gap hε hP (by exact_mod_cast hpos) (by exact_mod_cast hfloor) htime
 
+/-- Work as counted by the PTX interpreter, with the K96 part separately
+identified by the instruction tally. The width total counts each issue once. -/
+def packedWork (w : Work) : ℕ :=
+  (w.macs.map fun p => if p.1 = 4 then p.2 else 0).sum
+
+def packedFloor (w : Work) (k96 : ℕ) (ordinary deep : Capacity) : ℕ :=
+  max (ordinary.minCycles (packedWork w - k96)) (deep.minCycles k96)
+
+/-- A service history for each instruction depth bounds the tally Rime
+charges. Even if the two modes share hardware, allowing them to overlap
+completely is a valid lower bound. -/
+theorem packed_cycles_le (w : Work) (k96 : ℕ) {ordinary deep : Capacity} {T : ℕ}
+    (a : Use ordinary T) (b : Use deep T)
+    (ha : 0 < ordinary.instances * ordinary.rate.units)
+    (hb : 0 < deep.instances * deep.rate.units)
+    (total : packedWork w = a.units + k96) (issued : k96 ≤ b.units) :
+    packedFloor w k96 ordinary deep ≤ T := by
+  apply max_le
+  · exact a.time_ge ha (by omega)
+  · exact b.time_ge hb issued
+
+/-- A checkable choice certificate. Each row is the emitted timing floor
+and charged price in cycles for one candidate. The selected index is part
+of the certificate, as is the common lower bound. -/
+def checkedChoice (rows : List (ℕ × ℕ)) (selected price lower : ℕ) : Bool :=
+  (rows[selected]?.map (·.2) == some price) && decide (0 < lower) &&
+    rows.all fun row => decide (lower ≤ row.1 ∧ price ≤ row.2)
+
+/-- Compute the least-price and lower-bound checks on the actual rows.
+The time premise remains explicit: a calibrated price is not a measurement.
+Only the upper side uses that premise. -/
+theorem checked_choice_gap (rows : List (ℕ × ℕ)) {i P L T : ℕ} {ε : ℚ}
+    (accepted : checkedChoice rows i P L = true)
+    (hε : 0 ≤ 1 + ε) (htime : (T : ℚ) ≤ (1 + ε) * P) :
+    (∃ floor, rows[i]? = some (floor, P)) ∧
+    ∀ r ∈ rows, P ≤ r.2 ∧ ∀ opt : ℕ, r.1 ≤ opt →
+      (T : ℚ) ≤ (1 + ε) * ((P : ℚ) / L) * opt := by
+  simp only [checkedChoice, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true] at accepted
+  obtain ⟨⟨index, pos⟩, checked⟩ := accepted
+  constructor
+  · cases lookup : rows[i]? with
+    | none => simp [lookup] at index
+    | some pair =>
+      obtain ⟨floor, price⟩ := pair
+      simp [lookup] at index
+      exact ⟨floor, by rw [index]⟩
+  · intro r hr
+    obtain ⟨hL, hP⟩ := checked r hr
+    refine ⟨hP, ?_⟩
+    intro opt hop
+    have le := Nat.le_trans hL hop
+    exact Rime.Optimality.gap hε (by positivity) (by exact_mod_cast pos) (by exact_mod_cast le) htime
+
 end Rime.Flight

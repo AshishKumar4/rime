@@ -124,7 +124,18 @@ void note(const T&... parts) {
     journal += line.str() + "\n";
 }
 
-Stream* of(CUstream handle) { return reinterpret_cast<Stream*>(handle); }
+Stream* of(CUstream handle) {
+    if (handle && handle != CU_STREAM_LEGACY && handle != CU_STREAM_PER_THREAD)
+        return reinterpret_cast<Stream*>(handle);
+    // CUDA's special handles are not Stream pointers. The legacy queue
+    // belongs to the context, the per-thread queue to this context/thread.
+    Guard guard(lock);
+    static std::map<std::pair<CUcontext, std::thread::id>, Stream> defaults;
+    auto thread = handle == CU_STREAM_PER_THREAD ? std::this_thread::get_id() : std::thread::id{};
+    auto [found, fresh] = defaults.try_emplace(std::make_pair(current, thread));
+    if (fresh) streams.push_back(&found->second);
+    return &found->second;
+}
 uint64_t id(const void* handle) { return reinterpret_cast<uint64_t>(handle); }
 
 bool step(Stream* stream) {
@@ -490,6 +501,11 @@ CUresult CUDAAPI cuDeviceGet(CUdevice* device, int ordinal) {
     *device = ordinal;
     return ordinal < kDevices ? CUDA_SUCCESS : CUDA_ERROR_INVALID_DEVICE;
 }
+CUresult CUDAAPI cuDeviceCanAccessPeer(int* can, CUdevice from, CUdevice to) {
+    // Devices in adjacent pairs have a peer link. Other pairs use staging.
+    *can = (from / 2 == to / 2) && from != to;
+    return CUDA_SUCCESS;
+}
 CUresult CUDAAPI cuDeviceGetName(char* name, int length, CUdevice) {
     std::strncpy(name, "stand-in", length);
     return CUDA_SUCCESS;
@@ -599,7 +615,11 @@ CUresult CUDAAPI cuStreamGetPriority(CUstream, int* priority) {
     *priority = 0;
     return CUDA_SUCCESS;
 }
-CUresult CUDAAPI cuStreamWaitEvent(CUstream, CUevent, unsigned int) { return CUDA_SUCCESS; }
+CUresult CUDAAPI cuStreamWaitEvent(CUstream stream, CUevent event, unsigned int) {
+    Guard guard(lock);
+    const Event ready = *reinterpret_cast<Event*>(event);
+    return submit(stream, [=] { return !ready.stream || ready.stream->completed >= ready.position; });
+}
 
 CUresult CUDAAPI cuEventCreate(CUevent* event, unsigned int) {
     if (!current) return CUDA_ERROR_INVALID_CONTEXT;
@@ -639,6 +659,7 @@ CUresult CUDAAPI cuMemPoolDestroy(CUmemoryPool pool) {
     return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuMemPoolSetAttribute(CUmemoryPool, CUmemPool_attribute, void*) { return CUDA_SUCCESS; }
+CUresult CUDAAPI cuMemPoolSetAccess(CUmemoryPool, const CUmemAccessDesc*, size_t) { return CUDA_SUCCESS; }
 // What a pool keeps of what was let go of goes back to the host's allocator at once here.
 CUresult CUDAAPI cuMemPoolTrimTo(CUmemoryPool, size_t) { return CUDA_SUCCESS; }
 CUresult CUDAAPI cuMemAllocFromPoolAsync(CUdeviceptr* out, size_t bytes, CUmemoryPool, CUstream stream) {
@@ -678,6 +699,20 @@ CUresult CUDAAPI cuMemcpyDtoHAsync(void* to, CUdeviceptr from, size_t bytes, CUs
         std::memcpy(to, reinterpret_cast<const void*>(from), bytes);
     });
 }
+CUresult CUDAAPI cuMemcpyPeerAsync(CUdeviceptr to, CUcontext target, CUdeviceptr from, CUcontext source,
+                                   size_t bytes, CUstream stream) {
+    Guard guard(lock);
+    const Block* input = find(from);
+    const Block* output = find(to);
+    if (!input || !output) return CUDA_ERROR_INVALID_VALUE;
+    if (current != source || input->context != source || output->context != target)
+        return CUDA_ERROR_INVALID_CONTEXT;
+    return submit(stream, [=] {
+        touch("peer", from);
+        touch("peer", to);
+        std::memcpy(reinterpret_cast<void*>(to), reinterpret_cast<const void*>(from), bytes);
+    });
+}
 CUresult CUDAAPI cuMemcpyDtoDAsync(CUdeviceptr to, CUdeviceptr from, size_t bytes, CUstream stream) {
     Guard guard(lock);
     name("copy", from);
@@ -691,6 +726,8 @@ CUresult CUDAAPI cuMemcpyDtoDAsync(CUdeviceptr to, CUdeviceptr from, size_t byte
 // The host's pinned memory is the host's here, at the same address for the device.
 CUresult CUDAAPI cuMemHostAlloc(void** host, size_t bytes, unsigned int) {
     if (!current) return CUDA_ERROR_INVALID_CONTEXT;
+    Guard guard(lock);
+    note("pin ", bytes);
     *host = std::malloc(bytes == 0 ? 1 : bytes);
     return *host ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY;
 }

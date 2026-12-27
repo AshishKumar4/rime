@@ -2570,6 +2570,84 @@ mod tests {
             assert_eq!(got, expected.as_slice(), "radix u8 top_k_mask mismatch on row {ri}");
         }
 
+        // Multi-chunk vectorized 4-aligned (`V = 1540`, 4 `L_P4V` iterations at 128 threads,
+        // exercising both ping-pong banks and bank-0 reuse) with 0xff-seeded outputs so any missed
+        // write fails loudly, covering Pass-0 `%p_exact`, ties across the 3rd chunk, `act_quads`
+        // tail skip, `allowed < K` shortage, and narrow BF16 vectorized loads.
+        let cols_v = 1540usize;
+        let rows_v = 3usize;
+        let mut sc_v = vec![-5.0f32; rows_v * cols_v];
+        let mut keep_v = vec![1u8; rows_v * cols_v];
+        for c in 0..cols_v {
+            // Row 0: exactly `k_val` entries in distinct high exponent bins spread across all chunks.
+            sc_v[c] = if c % 79 == 0 && c / 79 < k_val { 100.0 + (c as f32) } else { -10.0 };
+            // Row 1: trailing tail masked out (`c >= 1472`), 9 strictly larger values plus 19
+            // cutoff ties spread across chunks 0, 1, and 2 (`c = 1024..1472` reuses bank 0).
+            let r1 = cols_v + c;
+            if c >= 1472 {
+                keep_v[r1] = 0;
+                sc_v[r1] = 999.0;
+            } else if c < 9 {
+                sc_v[r1] = 8.0 + (c as f32);
+            } else if (c >= 1024 && (c - 1024) % 23 == 0 && (c - 1024) / 23 < 19)
+                || c == 200
+                || c == 600
+            {
+                sc_v[r1] = 3.25;
+            } else {
+                sc_v[r1] = ((c * 17) % 19) as f32 * 0.125 - 1.0;
+            }
+            // Row 2: shortage (`allowed = 7 < k_val`), so `%r_prefix == 0`.
+            let r2 = 2 * cols_v + c;
+            keep_v[r2] = u8::from(matches!(c, 1 | 5 | 513 | 1025 | 1030 | 1200 | 1539));
+            sc_v[r2] = (c as f32) * 0.25;
+        }
+        let radix_bf16 = emit_top_k_mask_ptx(TopKMaskSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            top_k: k_val as u32,
+            emit_indices: false,
+            emit_values: false,
+            has_keep: true,
+            mask_output: true,
+            uses_pdl: false,
+            threads_per_block: 128,
+        })
+        .unwrap();
+        let sc_v_bf16: Vec<f32> = sc_v.iter().map(|&v| bf16_to_f32(f32_to_bf16(v))).collect();
+        for (label, kernel, vals, input_bytes) in [
+            ("f32", &radix_u8, sc_v.as_slice(), f32_bytes(&sc_v)),
+            ("bf16", &radix_bf16, sc_v_bf16.as_slice(), bf16_bytes(&sc_v)),
+        ] {
+            let rv_res = run_ptx_grid(
+                &kernel.ptx_text,
+                [rows_v as u32, 1],
+                kernel.threads_per_block,
+                kernel.smem_bytes,
+                &[
+                    ("p_logits", ParamVal::Buf(0)),
+                    ("p_keep", ParamVal::Buf(1)),
+                    ("p_masked", ParamVal::Buf(2)),
+                    ("p_rows", ParamVal::U32(rows_v as u32)),
+                    ("p_cols", ParamVal::U32(cols_v as u32)),
+                ],
+                vec![input_bytes, keep_v.clone(), vec![0xffu8; rows_v * cols_v]],
+            );
+            for ri in 0..rows_v {
+                let mut pairs: Vec<(u32, usize)> = (0..cols_v)
+                    .filter(|&c| keep_v[ri * cols_v + c] != 0)
+                    .map(|c| (order_key(vals[ri * cols_v + c]), c))
+                    .collect();
+                pairs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let mut expected = vec![0u8; cols_v];
+                for &(_, c) in pairs.iter().take(k_val) {
+                    expected[c] = 1;
+                }
+                let got = &rv_res.buffers[2][ri * cols_v..(ri + 1) * cols_v];
+                assert_eq!(got, expected.as_slice(), "vectorized {label} radix u8 top_k_mask mismatch on row {ri}");
+            }
+        }
+
         // Also test radix logit-mask mode (`mask_output=false, has_keep=false`) on row 0.
         let radix_logit = emit_top_k_mask_ptx(TopKMaskSpec {
             target_sm: TargetSm::Sm103a,
@@ -6020,5 +6098,283 @@ mod tests {
             );
             assert_eq!(read_f32s(&rb.buffers[7]), vec![0.0; 4], "bwd weight_first hook must reconstruct (3*7)*(1/3) == 7.0, giving 0 slope");
         }
+    }
+
+    #[test]
+    fn multi_warp_wpr_row_norm_bwd_matches_f64_across_gated_bias_and_period() {
+        let sm90 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+        let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+
+        // 1. Gated RMSNorm (BF16 io/gate, F32 weight, GateAfter SiLU, C=128, R=19 non-multiple of
+        //    ctas*warps=8) on H100: multi-warp `_wpr4` must match single-warp and exact f64.
+        let r_g = 19usize;
+        let c_g = 128usize;
+        let ctas_g = 2u32;
+        let eps = 1e-6f64;
+        let spec_g = RowNormSpec {
+            target_sm: TargetSm::Sm90a,
+            kind: RowNormKind::RmsNorm,
+            io_dtype: ReductionIoDType::Bf16,
+            residual: ResidualMode::None,
+            gate_form: GateForm::GateAfter,
+            gate_activation: GateActivation::Silu,
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: true,
+            has_bias: false,
+            weight_offset: false,
+            after_cast: false,
+            inverse_rounded: false,
+            weight_first: false,
+            weight_period: 1,
+            inject_group_size: 1,
+            has_stream_cotangent: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 128,
+            row_width_hint: c_g as u32,
+        };
+        let ops_g = RowNormOperands { weight_dtype: Some(ReductionIoDType::F32), ..Default::default() };
+        let kb_wpr4 = emit_row_norm_bwd_ptx_with_operands(spec_g, ops_g, sm90).unwrap();
+
+        // Exercise matched width (C=128 fast register path), narrow dynamic width (C=96 per-warp
+        // SMEM path), and wide dynamic width (C=192 warp-0 GMEM path) on the SAME hint=128 kernel,
+        // validating all three against an independent f64 oracle on BF16-rounded inputs.
+        for c_run in [c_g, 96usize, 192usize] {
+            let x_raw: Vec<f32> = (0..r_g * c_run).map(|i| ((i as f32) * 0.13).sin() * 1.3).collect();
+            let dy_raw: Vec<f32> = (0..r_g * c_run).map(|i| ((i as f32) * 0.19 + 0.4).cos() * 0.9).collect();
+            let g_raw: Vec<f32> = (0..r_g * c_run).map(|i| ((i as f32) * 0.07 - 0.3).sin() * 2.0).collect();
+            let x_b = bf16_bytes(&x_raw);
+            let dy_b = bf16_bytes(&dy_raw);
+            let g_b = bf16_bytes(&g_raw);
+            let x_q = read_bf16s(&x_b);
+            let dy_q = read_bf16s(&dy_b);
+            let g_q = read_bf16s(&g_b);
+            let w_f32: Vec<f32> = (0..c_run).map(|j| 0.75 + 0.5 * ((j as f32) * 0.11).cos()).collect();
+            let msq_g: Vec<f32> = (0..r_g)
+                .map(|r| {
+                    let s: f64 = x_q[r * c_run..(r + 1) * c_run].iter().map(|&v| (v as f64) * (v as f64)).sum();
+                    (s / (c_run as f64) + eps) as f32
+                })
+                .collect();
+            let res4 = run_ptx_grid(
+                &kb_wpr4.ptx_text,
+                [ctas_g, 1],
+                kb_wpr4.threads_per_block,
+                kb_wpr4.smem_bytes,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_dy", ParamVal::Buf(1)),
+                    ("p_stat0", ParamVal::Buf(2)),
+                    ("p_w", ParamVal::Buf(3)),
+                    ("p_gate", ParamVal::Buf(4)),
+                    ("p_dx", ParamVal::Buf(5)),
+                    ("p_dgate", ParamVal::Buf(6)),
+                    ("p_dw", ParamVal::Buf(7)),
+                    ("p_rows", ParamVal::U32(r_g as u32)),
+                    ("p_cols", ParamVal::U32(c_run as u32)),
+                ],
+                vec![
+                    x_b,
+                    dy_b,
+                    f32_bytes(&msq_g),
+                    f32_bytes(&w_f32),
+                    g_b,
+                    vec![0xFFu8; r_g * c_run * 2],
+                    vec![0xFFu8; r_g * c_run * 2],
+                    vec![0xFFu8; (ctas_g as usize) * c_run * 4],
+                ],
+            );
+            let got_dx = read_bf16s(&res4.buffers[5]);
+            let got_dg = read_bf16s(&res4.buffers[6]);
+            let dw_parts = read_f32s(&res4.buffers[7]);
+            let mut exp_dw = vec![0.0f64; c_run];
+            for r in 0..r_g {
+                let msq = msq_g[r] as f64;
+                let inv = 1.0 / msq.sqrt();
+                let mut sum0 = 0.0f64;
+                let mut m_row = vec![0.0f64; c_run];
+                for j in 0..c_run {
+                    let x = x_q[r * c_run + j] as f64;
+                    let dy = dy_q[r * c_run + j] as f64;
+                    let g = g_q[r * c_run + j] as f64;
+                    let w = w_f32[j] as f64;
+                    let sig = 1.0 / (1.0 + (-g).exp());
+                    let gact = g * sig;
+                    let gslope = sig * (1.0 + g * (1.0 - sig));
+                    let xhat = x * inv;
+                    let exp_dg = dy * (xhat * w) * gslope;
+                    let tol_dg = 2e-2 * exp_dg.abs().max(1.0);
+                    assert!(
+                        ((got_dg[r * c_run + j] as f64) - exp_dg).abs() < tol_dg,
+                        "c={c_run} dgate[{r},{j}]: got {} exp {exp_dg}",
+                        got_dg[r * c_run + j]
+                    );
+                    let dy_eff = dy * gact;
+                    exp_dw[j] += dy_eff * xhat;
+                    let m = dy_eff * w;
+                    m_row[j] = m;
+                    sum0 += m * xhat;
+                }
+                let corr = -sum0 / (msq * (c_run as f64));
+                for j in 0..c_run {
+                    let x = x_q[r * c_run + j] as f64;
+                    let exp_dx = m_row[j] * inv + x * corr;
+                    let tol_dx = 2e-2 * exp_dx.abs().max(1.0);
+                    assert!(
+                        ((got_dx[r * c_run + j] as f64) - exp_dx).abs() < tol_dx,
+                        "c={c_run} dx[{r},{j}]: got {} exp {exp_dx}",
+                        got_dx[r * c_run + j]
+                    );
+                }
+            }
+            for j in 0..c_run {
+                let got_sum = (dw_parts[j] as f64) + (dw_parts[c_run + j] as f64);
+                let tol_dw = 1e-2 * exp_dw[j].abs().max(1.0);
+                assert!(
+                    (got_sum - exp_dw[j]).abs() < tol_dw,
+                    "c={c_run} dw[{j}]: got {got_sum} exp {}",
+                    exp_dw[j]
+                );
+            }
+        }
+
+        // 2. LayerNorm (F32, has_weight + has_bias, weight_period=2, C=64, R=15, ctas=2)
+        //    on B300: verifies single-barrier SMEM flush of both dw & db AND residue-preserving
+        //    stride (`cta 0` accumulates even rows, `cta 1` accumulates odd rows).
+        let r_l = 15usize;
+        let c_l = 64usize;
+        let ctas_l = 2u32;
+        let spec_l = RowNormSpec {
+            target_sm: TargetSm::Sm103a,
+            kind: RowNormKind::LayerNorm,
+            io_dtype: ReductionIoDType::F32,
+            residual: ResidualMode::None,
+            gate_form: GateForm::None,
+            gate_activation: GateActivation::Silu,
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: true,
+            has_bias: true,
+            weight_offset: false,
+            after_cast: false,
+            inverse_rounded: false,
+            weight_first: false,
+            weight_period: 2,
+            inject_group_size: 1,
+            has_stream_cotangent: false,
+            accurate: true,
+            uses_pdl: false,
+            threads_per_block: 128,
+            row_width_hint: c_l as u32,
+        };
+        let kl = emit_row_norm_bwd_ptx_with_facts(spec_l, sm103).unwrap();
+        let xl: Vec<f32> = (0..r_l * c_l).map(|i| ((i as f32) * 0.17).sin() * 1.4).collect();
+        let dyl: Vec<f32> = (0..r_l * c_l).map(|i| ((i as f32) * 0.23 - 0.2).cos()).collect();
+        let wl: Vec<f32> = (0..2 * c_l).map(|i| 0.6 + 0.4 * ((i as f32) * 0.09).sin()).collect();
+        let mut meanl = vec![0f32; r_l];
+        let mut varl = vec![0f32; r_l];
+        for r in 0..r_l {
+            let m: f64 = xl[r * c_l..(r + 1) * c_l].iter().map(|&v| v as f64).sum::<f64>() / (c_l as f64);
+            let v: f64 = xl[r * c_l..(r + 1) * c_l]
+                .iter()
+                .map(|&x| {
+                    let d = (x as f64) - m;
+                    d * d
+                })
+                .sum::<f64>()
+                / (c_l as f64)
+                + eps;
+            meanl[r] = m as f32;
+            varl[r] = v as f32;
+        }
+        let rl = run_ptx_grid(
+            &kl.ptx_text,
+            [ctas_l, 1],
+            kl.threads_per_block,
+            kl.smem_bytes,
+            &[
+                ("p_x", ParamVal::Buf(0)),
+                ("p_dy", ParamVal::Buf(1)),
+                ("p_stat0", ParamVal::Buf(2)),
+                ("p_stat1", ParamVal::Buf(3)),
+                ("p_w", ParamVal::Buf(4)),
+                ("p_dx", ParamVal::Buf(5)),
+                ("p_dw", ParamVal::Buf(6)),
+                ("p_db", ParamVal::Buf(7)),
+                ("p_rows", ParamVal::U32(r_l as u32)),
+                ("p_cols", ParamVal::U32(c_l as u32)),
+            ],
+            vec![
+                f32_bytes(&xl),
+                f32_bytes(&dyl),
+                f32_bytes(&meanl),
+                f32_bytes(&varl),
+                f32_bytes(&wl),
+                vec![0xFFu8; r_l * c_l * 4],
+                vec![0xFFu8; 2 * c_l * 4],
+                vec![0xFFu8; 2 * c_l * 4],
+            ],
+        );
+        let got_dx = read_f32s(&rl.buffers[5]);
+        let got_dw = read_f32s(&rl.buffers[6]);
+        let got_db = read_f32s(&rl.buffers[7]);
+        let mut exp_dw = vec![0.0f64; 2 * c_l];
+        let mut exp_db = vec![0.0f64; 2 * c_l];
+        for r in 0..r_l {
+            let res = r % 2;
+            let inv = 1.0 / (varl[r] as f64).sqrt();
+            let mut s0 = 0.0f64;
+            let mut s1 = 0.0f64;
+            for j in 0..c_l {
+                let xhat = ((xl[r * c_l + j] as f64) - (meanl[r] as f64)) * inv;
+                let dy = dyl[r * c_l + j] as f64;
+                let m = dy * (wl[res * c_l + j] as f64);
+                s0 += m;
+                s1 += m * xhat;
+                exp_dw[res * c_l + j] += dy * xhat;
+                exp_db[res * c_l + j] += dy;
+            }
+            for j in 0..c_l {
+                let xhat = ((xl[r * c_l + j] as f64) - (meanl[r] as f64)) * inv;
+                let m = (dyl[r * c_l + j] as f64) * (wl[res * c_l + j] as f64);
+                let exp = (m - s0 / (c_l as f64) - xhat * (s1 / (c_l as f64))) * inv;
+                assert!(
+                    ((got_dx[r * c_l + j] as f64) - exp).abs() < 1e-4,
+                    "ln dx[{r},{j}]: got {} exp {exp}",
+                    got_dx[r * c_l + j]
+                );
+            }
+        }
+        for i in 0..2 * c_l {
+            assert!(((got_dw[i] as f64) - exp_dw[i]).abs() < 1e-4, "ln dw[{i}]: got {} exp {}", got_dw[i], exp_dw[i]);
+            assert!(((got_db[i] as f64) - exp_db[i]).abs() < 1e-4, "ln db[{i}]: got {} exp {}", got_db[i], exp_db[i]);
+        }
+
+        // 3. Unweighted single-warp C=256 F32 preserves the 1-warp 8-elem/lane WPR register path
+        //    (only multi-warp WPR requires partial_rows > 0).
+        let spec_unw = RowNormSpec {
+            target_sm: TargetSm::Sm90a,
+            kind: RowNormKind::RmsNorm,
+            io_dtype: ReductionIoDType::F32,
+            residual: ResidualMode::None,
+            gate_form: GateForm::None,
+            gate_activation: GateActivation::Silu,
+            epilogue: RowNormEpilogue::Plain,
+            has_weight: false,
+            has_bias: false,
+            weight_offset: false,
+            after_cast: false,
+            inverse_rounded: false,
+            weight_first: false,
+            weight_period: 1,
+            inject_group_size: 1,
+            has_stream_cotangent: false,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 32,
+            row_width_hint: 256,
+        };
+        let unw_plan =
+            super::norm::derive_row_norm_bwd_plan(spec_unw, RowNormPriceOpts::default(), sm90).unwrap();
+        assert!(unw_plan.warp_per_row && unw_plan.wpr_multi_elems.is_none());
     }
 }

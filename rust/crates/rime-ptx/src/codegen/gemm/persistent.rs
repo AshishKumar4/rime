@@ -259,7 +259,7 @@ const fn uses_dense_split_k(
 enum Launch {
     Whole,
     Sums,
-    Finish { threads: u32 },
+    Finish { threads: u32, col_blocks: u32 },
 }
 
 impl Launch {
@@ -274,40 +274,73 @@ impl Launch {
     }
 }
 
-/// The threads of a finish's block (`Launch::Finish`): whole warps capped at 256 so narrow-M
-/// Split-K launches distribute columns across SMs along `grid.y`.
+/// The threads of a single-block finish row (`grouped.rs` TGMM split-finish and `finish_geometry` fallback).
 pub(crate) fn finish_threads(columns: u32, facts: NvidiaTargetFacts) -> u32 {
-    columns.next_multiple_of(32).min(facts.max_threads_per_block).min(256)
+    columns.next_multiple_of(32).min(facts.max_threads_per_block).max(32)
 }
 
-/// Elements processed per thread per iteration in `build_dense_finish`: 4 (`ld.global.v4.f32` +
-/// vectorized store) for contiguous plain/bias/act outputs without hooks/residual/accumulate, else 1.
-fn finish_vec_elems(spec: Stage4GemmSpec, hooks: Hooks<'_>) -> u32 {
+/// Whether `Launch::Finish` uses the vectorized 4-element-per-thread (`ld.global.v4.f32` +
+/// `st.global.v2.b32`/`v4.f32`) fast path: plain non-quantized BF16/F16/F32 with 4-aligned columns.
+fn finish_vectorized_v4(spec: Stage4GemmSpec, hooks: Hooks<'_>) -> bool {
     let req = spec.req;
-    if !req.output_dtype.is_block_quant()
-        && !req.epilogue.is_gated_packed()
-        && hooks.epilogue.is_none()
+    !req.output_dtype.is_block_quant()
+        && matches!(req.epilogue, GemmEpilogue::Plain)
+        && hooks.epilogue().is_none()
+        && !spec.epilogue_scales.any()
         && !req.accumulate
-        && !req.epilogue.has_residual()
         && matches!(
             req.output_dtype,
-            GemmOutputDType::F32
-                | GemmOutputDType::Bf16
-                | GemmOutputDType::F16
-                | GemmOutputDType::F8E4M3
+            GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32
         )
-    {
-        4
-    } else {
-        1
-    }
+        && req.n.is_multiple_of(4)
 }
 
-/// `grid.y` blocks along the column axis for `build_dense_finish` (capped at `CUDA_MAX_GRID_Y`).
-fn finish_col_blocks(spec: Stage4GemmSpec, hooks: Hooks<'_>, threads: u32) -> u32 {
-    let out_n = spec.req.n / (1 + u32::from(spec.req.epilogue.is_gated_packed()));
-    let cols_per_cta = threads.saturating_mul(finish_vec_elems(spec, hooks)).max(1);
-    out_n.div_ceil(cols_per_cta).clamp(1, 65535)
+/// `(threads, col_blocks)` of a finish block (`Launch::Finish`): jointly prices warp-multiple CTA widths
+/// (`32, 64, 128, 256`) and exact `grid.y` column partitions (`work_cols % (threads * col_blocks) == 0`)
+/// to saturate the GPU's SMs when `m < multiprocessors`, preferring wider blocks once SMs are filled.
+fn finish_geometry(m: u32, work_cols: u32, facts: NvidiaTargetFacts) -> (u32, u32) {
+    let single = (finish_threads(work_cols, facts), 1);
+    if m >= facts.multiprocessors || work_cols <= 32 {
+        return single;
+    }
+    let target_ctas = facts.multiprocessors.saturating_mul(2);
+    let want = target_ctas.div_ceil(m.max(1)).min(65_535);
+    let mut best = single;
+    let mut best_key = (m.min(target_ctas), single.0);
+    for threads in [32u32, 64, 128, 256] {
+        if threads > facts.max_threads_per_block || !work_cols.is_multiple_of(threads) {
+            continue;
+        }
+        let tiles = work_cols / threads;
+        if tiles <= 1 {
+            continue;
+        }
+        let mut exact = 1u32;
+        let mut d = 1u32;
+        while d.saturating_mul(d) <= tiles {
+            if tiles.is_multiple_of(d) {
+                if d <= want && d > exact {
+                    exact = d;
+                }
+                let q = tiles / d;
+                if q <= want && q > exact {
+                    exact = q;
+                }
+            }
+            d += 1;
+        }
+        let col_blocks = exact.min(65_535);
+        if col_blocks <= 1 {
+            continue;
+        }
+        let covered = m.saturating_mul(col_blocks).min(target_ctas);
+        let key = (covered, threads);
+        if key > best_key {
+            best_key = key;
+            best = (threads, col_blocks);
+        }
+    }
+    best
 }
 
 /// The bytes of a dense product's FP32 sums, `[M, N]`, which a split depth's parts add into (`Launch::Sums`).
@@ -998,13 +1031,9 @@ fn build_stage4_gemm_abi_and_params(
 
     // CLC dynamic work-stealing requires the full 2D tile grid so `try_cancel` steals pending tiles;
     // static persistent wave schedules launch `active_ctas` CTAs linearly.
-    let grid_rules = if let Launch::Finish { threads } = launch {
-        // 2D grid: `ctaid.x` = row (`M`), `ctaid.y` = column tile (`ceil(out_n / (threads * vec))`).
-        [
-            GridDimRule::Fixed(req.m),
-            GridDimRule::Fixed(finish_col_blocks(spec, hooks, threads)),
-            GridDimRule::Fixed(1),
-        ]
+    let grid_rules = if let Launch::Finish { col_blocks, .. } = launch {
+        // `col_blocks` column tiles per row (`build_dense_finish`).
+        [GridDimRule::Fixed(req.m), GridDimRule::Fixed(col_blocks), GridDimRule::Fixed(1)]
     } else if plan.persistent && !plan.uses_clc {
         [
             GridDimRule::Fixed(plan.active_ctas),
@@ -1036,7 +1065,7 @@ fn build_stage4_gemm_abi_and_params(
         Vec::new()
     };
     let (block, cluster, smem_bytes) = match launch {
-        Launch::Finish { threads } => (threads, 1, 0),
+        Launch::Finish { threads, .. } => (threads, 1, 0),
         Launch::Whole | Launch::Sums => {
             let smem = if tma_ep.is_none() && matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) {
                 plan.stage_stride_bytes * plan.stages + gemm_stage_trailer_bytes(plan.stages)
@@ -2447,6 +2476,15 @@ fn build_stage4_mma_sync(
                                     fa_regs[0], fa_regs[1], fa_regs[2], fa_regs[3]
                                 ));
                             }
+                            if req.dtype == MmaDType::Tf32 {
+                                let refs = [
+                                    fa_regs[0].as_str(),
+                                    fa_regs[1].as_str(),
+                                    fa_regs[2].as_str(),
+                                    fa_regs[3].as_str(),
+                                ];
+                                crate::codegen::attention::emit_tf32_nearest(body, &refs);
+                            }
                         }
                         for ni in 0..n_atoms {
                             if is_block_scaled_in {
@@ -2501,6 +2539,9 @@ fn build_stage4_mma_sync(
                                 body.push(format!("add.u32 %r_baddr, %r_baddr, {sbase};"));
                                 body.push("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r_fb0,%r_fb1}, [%r_baddr];".into());
                             }
+                            if req.dtype == MmaDType::Tf32 {
+                                crate::codegen::attention::emit_tf32_nearest(body, &["%r_fb0", "%r_fb1"]);
+                            }
                             for mi in mi0..mi1 {
                                 let slot = mi - mi0;
                                 let a_list = format!(
@@ -2513,10 +2554,11 @@ fn build_stage4_mma_sync(
                                 let sfa_reg = format!("%r_sfab{slot}");
                                 let fbase = (mi * n_atoms + ni) * 4;
                                 let d_reg = format!("{{%f{fbase},%f{},%f{},%f{}}}", fbase + 1, fbase + 2, fbase + 3);
+                                let sfa_op = if is_block_scaled_in { sfa_reg.as_str() } else { "%r_sfa" };
                                 if is_mxfp8 {
                                     let dt = req.dtype.ptx_elem();
                                     body.push(format!(
-                                        "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.{dt}.{dt}.f32.ue8m0 {d_reg}, {a_list}, {{%r_fb0,%r_fb1}}, {d_reg}, {sfa_reg}, {{0, 0}}, %r_sfb, {{0, 0}};"
+                                        "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.{dt}.{dt}.f32.ue8m0 {d_reg}, {a_list}, {{%r_fb0,%r_fb1}}, {d_reg}, {sfa_op}, {{0, 0}}, %r_sfb, {{0, 0}};"
                                     ));
                                 } else {
                                     body.push(req.dtype.mma_sync_instruction(
@@ -2524,7 +2566,7 @@ fn build_stage4_mma_sync(
                                         &a_list,
                                         "{%r_fb0,%r_fb1}",
                                         &d_reg,
-                                        &sfa_reg,
+                                        sfa_op,
                                         "%r_sfb",
                                     ));
                                 }
@@ -2889,14 +2931,14 @@ fn build_stage4_mma_sync(
                 "%p_t0", "%p_prod", "%p_p0", "%p_tdone", "%p_kdone", "%p_wait", "%p_wrap",
                 "%p_pref", "%p_v", "%p_r_in", "%p_k_in", "%p_r0_ok", "%p_r1_ok", "%p_col_ok",
                 "%p_store", "%p_ps0", "%p_sig_zero", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos",
-                "%p_kb_ok",
+                "%p_kb_ok", "%p_tf_nan",
             ],
         ),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::B8, &["%b8_qp"]),
         PtxRegDecl::bank(PtxType::B32, "%r_fa", (m_atoms.min(4) * 4).max(4)),
-        PtxRegDecl::bank(PtxType::B32, "%r_sfab", m_atoms.min(4).max(1)),
+        PtxRegDecl::bank(PtxType::B32, "%r_sfab", m_atoms.clamp(1, 4)),
         PtxRegDecl::named(
             PtxType::B32,
             &[
@@ -3350,7 +3392,10 @@ fn plan_pair<'a>(
         return Ok(None);
     };
     let req = spec.req;
-    let threads = finish_threads(req.n / (1 + u32::from(req.epilogue.is_gated_packed())), facts);
+    let out_cols = req.n / (1 + u32::from(req.epilogue.is_gated_packed()));
+    let vec4 = finish_vectorized_v4(spec, hooks);
+    let work_cols = if vec4 { out_cols / 4 } else { out_cols };
+    let (threads, col_blocks) = finish_geometry(req.m, work_cols, facts);
     let isa_plan = legalize_gemm_aux_request(
         IsaRequest {
             target_sm: spec.target_sm,
@@ -3375,21 +3420,38 @@ fn plan_pair<'a>(
         req.output_dtype,
     )?;
     // Its arguments' extents those of the sums' operands (`plan`).
-    let (params, formal_abi) =
-        build_stage4_gemm_abi_and_params(spec, plan, sums.exec_family, sums.b_kn_swz, hooks, Launch::Finish { threads })?;
+    let (params, formal_abi) = build_stage4_gemm_abi_and_params(
+        spec,
+        plan,
+        sums.exec_family,
+        sums.b_kn_swz,
+        hooks,
+        Launch::Finish { threads, col_blocks },
+    )?;
     let sc_tag = if spec.epilogue_scales.any() {
         format!("_sc{:x}", spec.epilogue_scales.to_mask())
     } else {
         String::new()
     };
+    let stride = threads * col_blocks;
+    let exact_iters = (col_blocks > 1 && work_cols.is_multiple_of(stride)).then_some(work_cols / stride);
+    let geom_tag = if col_blocks > 1 {
+        let it_tag = exact_iters.map_or_else(String::new, |it| format!("_it{it}"));
+        format!("{}_t{threads}_ny{col_blocks}{it_tag}", if vec4 { "_v4" } else { "" })
+    } else if vec4 {
+        "_v4".to_string()
+    } else {
+        String::new()
+    };
     let kernel_name = format!(
-        "rime_gemm_s4_finish_{}_{}{}{}{}{}{}_{}",
+        "rime_gemm_s4_finish_{}_{}{}{}{}{}{}{}_{}",
         req.output_dtype.tag(),
         req.epilogue.tag(),
         if spec.round_pre_act { "_rpa" } else { "" },
         sc_tag,
         if req.accumulate { "_accum" } else { "" },
         if req.accurate { "_accurate" } else { "" },
+        geom_tag,
         Hooks { a: None, b: None, ..hooks }.tag(),
         spec.target_sm.ptx_arch_name().unwrap_or("sm_100a"),
     );
@@ -3444,20 +3506,23 @@ pub fn emit_stage4_gemm_pair(
     let SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes } = pair;
     let sums = emit_dense(sums_spec, facts, sums_hooks, sums)?;
     let PlannedGemmKernel { isa_plan, formal_abi, kernel_name, params, threads_per_block, .. } = finish;
-    let kernel = build_dense_finish(spec, hooks, threads_per_block, kernel_name, params);
+    let col_blocks = match formal_abi.grid_rules[1] {
+        GridDimRule::Fixed(n) => n.max(1),
+        _ => 1,
+    };
+    let kernel = build_dense_finish(spec, hooks, threads_per_block, col_blocks, kernel_name, params);
     let finish = certify_kernel(Emitter::PersistentGemm, facts, isa_plan, 0, kernel, formal_abi)?;
     Ok(Some(SplitPair { sums, finish, sums_operands, finish_operands, scratch_bytes }))
 }
 
-/// The finish of a dense product's split sums (`SplitPair`): a block at each row of the output, its `threads` threads
-/// (`finish_threads`) walking the row's columns side by side, each element's FP32 sum (and a gated pair's value's, the output's
-/// columns on) read from the scratch buffer, scaled as the request's input scales say, taken through its epilogue
-/// (`epilogue_element`: the program, the gated pair or the fused epilogue, then the output it accumulates into), and
-/// stored as the output's type.
+/// The finish of a dense product's split sums (`SplitPair`): `col_blocks` blocks per output row,
+/// each with `threads` threads (`finish_geometry`) walking columns side by side (4 elements per
+/// thread on plain aligned BF16/F16/F32 via `ld.global.v4.f32` + `st.global.v2.b32`/`v4.f32`).
 fn build_dense_finish(
     spec: Stage4GemmSpec,
     hooks: Hooks<'_>,
     threads: u32,
+    col_blocks: u32,
     kernel_name: String,
     params: Vec<PtxParam>,
 ) -> PtxKernel {
@@ -3498,169 +3563,134 @@ fn build_dense_finish(
             body.push("ld.param.f32 %f_otscale, [p_out_tscale];".into());
         }
     }
-    let vec_elems = finish_vec_elems(spec, hooks);
-    let col_blocks = finish_col_blocks(spec, hooks, threads);
-    let out_n = req.n / (1 + u32::from(gated));
-    let cols_per_cta = threads * vec_elems;
-    let needs_col_loop = u64::from(out_n) > u64::from(col_blocks) * u64::from(cols_per_cta);
-    let col_stride = cols_per_cta.saturating_mul(col_blocks);
     body.push("mov.u32 %r_row, %ctaid.x;".into());
-    if col_blocks > 1 {
-        body.push("mov.u32 %r_wcol, %ctaid.y;".into());
-        body.push("mov.u32 %r_cvt, %tid.x;".into());
-        body.push(format!("mad.lo.u32 %r_col, %r_wcol, {threads}, %r_cvt;"));
-    } else {
-        body.push("mov.u32 %r_col, %tid.x;".into());
-    }
-    if vec_elems == 4 {
+    let stride = threads * col_blocks;
+    let out_cols = req.n / (1 + u32::from(gated));
+    let vec4 = finish_vectorized_v4(spec, hooks);
+    let work_cols = if vec4 { out_cols / 4 } else { out_cols };
+    let exact_iters = (col_blocks > 1 && work_cols.is_multiple_of(stride)).then_some(work_cols / stride);
+    if vec4 {
+        if col_blocks > 1 {
+            body.extend([
+                "mov.u32 %r_qtmp, %ctaid.y;".into(),
+                "mov.u32 %r_col, %tid.x;".into(),
+                format!("mad.lo.u32 %r_col, %r_qtmp, {threads}, %r_col;"),
+            ]);
+        } else {
+            body.push("mov.u32 %r_col, %tid.x;".into());
+        }
         body.push("shl.b32 %r_col, %r_col, 2;".into());
-    }
-    if needs_col_loop {
-        body.push("L_COLUMN:".into());
-    }
-    if vec_elems == 4 {
-        body.push("setp.ge.u32 %p_oob, %r_col, %r_ldo;".into());
-        body.push("@%p_oob bra L_EXIT;".into());
-        let b_col_ptr = scales.has_b_column_scales.then_some("%rd_b_col_s");
-        let out_eb = req.output_dtype.element_bytes();
-        let out_vec_bytes = 4 * out_eb;
-        // Fast vectorized path: 4 contiguous sums (`ld.global.v4.f32`) + vectorized store when
-        // `[col .. col + 4) <= ldo` and both source and destination addresses are naturally aligned.
-        body.push("add.u32 %r_wcol, %r_col, 4;".into());
-        body.push("setp.le.u32 %p_in, %r_wcol, %r_ldo;".into());
-        body.push("@!%p_in bra L_FIN_SCAL;".into());
-        body.push("mul.wide.u32 %rd_off, %r_row, %r_N;".into());
-        body.push("cvt.u64.u32 %rd_ptr, %r_col;".into());
-        body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
-        body.push("shl.b64 %rd_off, %rd_off, 2;".into());
-        body.push("add.u64 %rd_ptr, %rd_sums, %rd_off;".into());
-        body.push("cvt.u32.u64 %r_wcol, %rd_ptr;".into());
-        body.push("and.b32 %r_wcol, %r_wcol, 15;".into());
-        body.push("setp.eq.u32 %p_in, %r_wcol, 0;".into());
-        body.push("@!%p_in bra L_FIN_SCAL;".into());
-        body.push("mul.wide.u32 %rd_ep_off, %r_row, %r_ldo;".into());
-        body.push("cvt.u64.u32 %rd_ep_ptr, %r_col;".into());
-        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-        if out_eb == 4 {
-            body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
-        } else if out_eb == 2 {
-            body.push("shl.b64 %rd_ep_off, %rd_ep_off, 1;".into());
-        }
-        body.push("add.u64 %rd_ep_ptr, %rd_out, %rd_ep_off;".into());
-        body.push("cvt.u32.u64 %r_wcol, %rd_ep_ptr;".into());
-        body.push(format!("and.b32 %r_wcol, %r_wcol, {};", out_vec_bytes - 1));
-        body.push("setp.eq.u32 %p_in, %r_wcol, 0;".into());
-        body.push("@!%p_in bra L_FIN_SCAL;".into());
-        body.push("ld.global.v4.f32 {%f_v0, %f_v1, %f_v2, %f_v3}, [%rd_ptr];".into());
-        let vregs = ["%f_v0", "%f_v1", "%f_v2", "%f_v3"];
-        for (i, &vreg) in vregs.iter().enumerate() {
-            if i == 0 {
-                body.push("mov.u32 %r_wcol, %r_col;".into());
-            } else {
-                body.push(format!("add.u32 %r_wcol, %r_col, {i};"));
+        match exact_iters {
+            Some(1) => {}
+            Some(iters) => {
+                body.extend([
+                    "mov.u32 %r_col_stride, 0;".into(),
+                    "L_COLUMN:".into(),
+                    format!("setp.ge.u32 %p_oob, %r_col_stride, {iters};"),
+                    "@%p_oob bra L_EXIT;".into(),
+                ]);
             }
-            emit_apply_epilogue_input_scales_f32(&mut body, vreg, "%r_wcol", scales, b_col_ptr);
-            let element = Element { row: "%r_row", col: "%r_wcol", stored: "%r_row", group: None, rows: "%r_M", cols: "%r_ldo" };
-            let out = epilogue_element(
-                &mut body,
-                req,
-                spec.round_pre_act,
-                None,
-                &[vreg],
-                element,
-                None,
-                bias_ptr,
-                None,
-                None,
-            );
-            if out != vreg {
-                body.push(format!("mov.f32 {vreg}, {out};"));
+            None => {
+                body.extend([
+                    "L_COLUMN:".into(),
+                    "setp.ge.u32 %p_oob, %r_col, %r_ldo;".into(),
+                    "@%p_oob bra L_EXIT;".into(),
+                ]);
             }
         }
-        // Recompute destination pointer since `epilogue_element` (bias) may clobber `%rd_ep_ptr`.
-        body.push("mul.wide.u32 %rd_ep_off, %r_row, %r_ldo;".into());
-        body.push("cvt.u64.u32 %rd_ep_ptr, %r_col;".into());
-        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-        if out_eb == 4 {
-            body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
-        } else if out_eb == 2 {
-            body.push("shl.b64 %rd_ep_off, %rd_ep_off, 1;".into());
-        }
-        body.push("add.u64 %rd_ep_ptr, %rd_out, %rd_ep_off;".into());
+        body.extend([
+            "mul.wide.u32 %rd_off, %r_row, %r_N;".into(),
+            "cvt.u64.u32 %rd_ptr, %r_col;".into(),
+            "add.u64 %rd_off, %rd_off, %rd_ptr;".into(),
+            "shl.b64 %rd_ptr, %rd_off, 2;".into(),
+            "add.u64 %rd_ptr, %rd_sums, %rd_ptr;".into(),
+            "ld.global.v4.f32 {%f_g, %f_u, %f_ep_tmp, %f_ep_tmp2}, [%rd_ptr];".into(),
+        ]);
         match req.output_dtype {
             GemmOutputDType::F32 => {
-                body.push("st.global.v4.f32 [%rd_ep_ptr], {%f_v0, %f_v1, %f_v2, %f_v3};".into());
+                body.extend([
+                    "shl.b64 %rd_ep_off, %rd_off, 2;".into(),
+                    "add.u64 %rd_ep_ptr, %rd_out, %rd_ep_off;".into(),
+                    "st.global.v4.f32 [%rd_ep_ptr], {%f_g, %f_u, %f_ep_tmp, %f_ep_tmp2};".into(),
+                ]);
             }
-            GemmOutputDType::Bf16 => {
-                body.push("cvt.rn.bf16x2.f32 %r_pk0, %f_v1, %f_v0;".into());
-                body.push("cvt.rn.bf16x2.f32 %r_pk1, %f_v3, %f_v2;".into());
-                body.push("st.global.v2.b32 [%rd_ep_ptr], {%r_pk0, %r_pk1};".into());
+            GemmOutputDType::Bf16 | GemmOutputDType::F16 => {
+                let pack = if matches!(req.output_dtype, GemmOutputDType::F16) {
+                    "cvt.rn.f16x2.f32"
+                } else {
+                    "cvt.rn.bf16x2.f32"
+                };
+                body.extend([
+                    format!("{pack} %b_qf16x2, %f_u, %f_g;"),
+                    format!("{pack} %b_qpair, %f_ep_tmp2, %f_ep_tmp;"),
+                    "shl.b64 %rd_ep_off, %rd_off, 1;".into(),
+                    "add.u64 %rd_ep_ptr, %rd_out, %rd_ep_off;".into(),
+                    "st.global.v2.b32 [%rd_ep_ptr], {%b_qf16x2, %b_qpair};".into(),
+                ]);
             }
-            GemmOutputDType::F16 => {
-                body.push("cvt.rn.f16x2.f32 %r_pk0, %f_v1, %f_v0;".into());
-                body.push("cvt.rn.f16x2.f32 %r_pk1, %f_v3, %f_v2;".into());
-                body.push("st.global.v2.b32 [%rd_ep_ptr], {%r_pk0, %r_pk1};".into());
-            }
-            GemmOutputDType::F8E4M3 => {
-                body.push("cvt.rn.satfinite.e4m3x2.f32 %h0, %f_v1, %f_v0;".into());
-                body.push("cvt.rn.satfinite.e4m3x2.f32 %h1, %f_v3, %f_v2;".into());
-                body.push("mov.b32 %r_pk0, {%h0, %h1};".into());
-                body.push("st.global.b32 [%rd_ep_ptr], %r_pk0;".into());
-            }
-            _ => unreachable!(),
+            _ => unreachable!("finish_vectorized_v4 only admits F32/Bf16/F16"),
         }
-        body.push("bra L_FIN_NEXT;".into());
-        body.push("L_FIN_SCAL:".into());
-        for i in 0..4u32 {
-            if i == 0 {
-                body.push("mov.u32 %r_wcol, %r_col;".into());
-            } else {
-                body.push(format!("add.u32 %r_wcol, %r_col, {i};"));
+        match exact_iters {
+            Some(1) => body.push("ret;".into()),
+            Some(_) => {
+                body.extend([
+                    format!("add.u32 %r_col, %r_col, {};", stride * 4),
+                    "add.u32 %r_col_stride, %r_col_stride, 1;".into(),
+                    "bra L_COLUMN;".into(),
+                    "L_EXIT:".into(),
+                    "ret;".into(),
+                ]);
             }
-            body.push("setp.lt.u32 %p_in, %r_wcol, %r_ldo;".into());
-            body.push(format!("@!%p_in bra L_FIN_S_{i};"));
-            body.push("mul.wide.u32 %rd_off, %r_row, %r_N;".into());
-            body.push("cvt.u64.u32 %rd_ptr, %r_wcol;".into());
-            body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
-            body.push("shl.b64 %rd_off, %rd_off, 2;".into());
-            body.push("add.u64 %rd_ptr, %rd_sums, %rd_off;".into());
-            body.push("ld.global.f32 %f_g, [%rd_ptr];".into());
-            emit_apply_epilogue_input_scales_f32(&mut body, "%f_g", "%r_wcol", scales, b_col_ptr);
-            let element = Element { row: "%r_row", col: "%r_wcol", stored: "%r_row", group: None, rows: "%r_M", cols: "%r_ldo" };
-            let out = epilogue_element(
-                &mut body,
-                req,
-                spec.round_pre_act,
-                None,
-                &["%f_g"],
-                element,
-                None,
-                bias_ptr,
-                None,
-                None,
-            );
-            emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", "%r_row", "%r_wcol", "%r_ldo");
-            body.push(format!("L_FIN_S_{i}:"));
-        }
-        body.push("L_FIN_NEXT:".into());
-        if needs_col_loop {
-            body.push(format!("add.u32 %r_col, %r_col, {col_stride};"));
-            body.push("bra L_COLUMN;".into());
+            None => {
+                body.extend([
+                    format!("add.u32 %r_col, %r_col, {};", stride * 4),
+                    "bra L_COLUMN;".into(),
+                    "L_EXIT:".into(),
+                    "ret;".into(),
+                ]);
+            }
         }
     } else {
-        if quantized {
-            // A warp's 32 columns quantized together (`emit_warp_block_quantize_store`): it goes on while its first
-            // column is the row's, each lane past the row's columns a zero that stores nothing.
-            body.push("and.b32 %r_wcol, %r_col, 0xFFFFFFE0;".into());
-            body.push("setp.ge.u32 %p_oob, %r_wcol, %r_ldo;".into());
-            body.push("@%p_oob bra L_EXIT;".into());
-            body.push("setp.lt.u32 %p_in, %r_col, %r_ldo;".into());
-            body.push("@!%p_in bra L_NO_VALUE;".into());
+        if col_blocks > 1 {
+            body.extend([
+                "mov.u32 %r_qtmp, %ctaid.y;".into(),
+                "mov.u32 %r_col, %tid.x;".into(),
+                format!("mad.lo.u32 %r_col, %r_qtmp, {threads}, %r_col;"),
+            ]);
         } else {
-            body.push("setp.ge.u32 %p_oob, %r_col, %r_ldo;".into());
-            body.push("@%p_oob bra L_EXIT;".into());
+            body.push("mov.u32 %r_col, %tid.x;".into());
         }
-        // The element's sum, `[row, col]` of the `[M, N]` sums, and a gated pair's value's `ldo` columns on.
+        match exact_iters {
+            Some(1) => {
+                if quantized {
+                    body.push("setp.eq.u32 %p_in, %r_col, %r_col;".into());
+                }
+            }
+            Some(iters) => {
+                body.extend([
+                    "mov.u32 %r_col_stride, 0;".into(),
+                    "L_COLUMN:".into(),
+                    format!("setp.ge.u32 %p_oob, %r_col_stride, {iters};"),
+                    "@%p_oob bra L_EXIT;".into(),
+                ]);
+                if quantized {
+                    body.push("setp.eq.u32 %p_in, %r_col, %r_col;".into());
+                }
+            }
+            None => {
+                body.push("L_COLUMN:".into());
+                if quantized {
+                    body.push("and.b32 %r_wcol, %r_col, 0xFFFFFFE0;".into());
+                    body.push("setp.ge.u32 %p_oob, %r_wcol, %r_ldo;".into());
+                    body.push("@%p_oob bra L_EXIT;".into());
+                    body.push("setp.lt.u32 %p_in, %r_col, %r_ldo;".into());
+                    body.push("@!%p_in bra L_NO_VALUE;".into());
+                } else {
+                    body.push("setp.ge.u32 %p_oob, %r_col, %r_ldo;".into());
+                    body.push("@%p_oob bra L_EXIT;".into());
+                }
+            }
+        }
         body.push("mul.wide.u32 %rd_off, %r_row, %r_N;".into());
         body.push("cvt.u64.u32 %rd_ptr, %r_col;".into());
         body.push("add.u64 %rd_off, %rd_off, %rd_ptr;".into());
@@ -3693,10 +3723,12 @@ fn build_dense_finish(
         );
         if quantized {
             body.push(format!("mov.f32 %f_qv, {out};"));
-            body.push("bra L_VALUED;".into());
-            body.push("L_NO_VALUE:".into());
-            body.push("mov.f32 %f_qv, 0f00000000;".into());
-            body.push("L_VALUED:".into());
+            if exact_iters.is_none() {
+                body.push("bra L_VALUED;".into());
+                body.push("L_NO_VALUE:".into());
+                body.push("mov.f32 %f_qv, 0f00000000;".into());
+                body.push("L_VALUED:".into());
+            }
             emit_warp_block_quantize_store(
                 &mut body,
                 "%f_qv",
@@ -3711,13 +3743,27 @@ fn build_dense_finish(
         } else {
             emit_epilogue_store_f32(&mut body, &out, req.output_dtype, "%rd_out", "%r_row", "%r_col", "%r_ldo");
         }
-        if needs_col_loop {
-            body.push(format!("add.u32 %r_col, %r_col, {col_stride};"));
-            body.push("bra L_COLUMN;".into());
+        match exact_iters {
+            Some(1) => body.push("ret;".into()),
+            Some(_) => {
+                body.extend([
+                    format!("add.u32 %r_col, %r_col, {stride};"),
+                    "add.u32 %r_col_stride, %r_col_stride, 1;".into(),
+                    "bra L_COLUMN;".into(),
+                    "L_EXIT:".into(),
+                    "ret;".into(),
+                ]);
+            }
+            None => {
+                body.extend([
+                    format!("add.u32 %r_col, %r_col, {stride};"),
+                    "bra L_COLUMN;".into(),
+                    "L_EXIT:".into(),
+                    "ret;".into(),
+                ]);
+            }
         }
     }
-    body.push("L_EXIT:".into());
-    body.push("ret;".into());
 
     let reg_decls = vec![
         PtxRegDecl::named(
@@ -3731,7 +3777,7 @@ fn build_dense_finish(
         PtxRegDecl::named(
             PtxType::U32,
             &[
-                "%r_M", "%r_N", "%r_ldo", "%r_row", "%r_col", "%r_wcol", "%r_cvt", "%r_qpeak", "%r_qbi", "%r_qtmp",
+                "%r_M", "%r_N", "%r_ldo", "%r_row", "%r_col", "%r_col_stride", "%r_wcol", "%r_cvt", "%r_qpeak", "%r_qbi", "%r_qtmp",
                 "%r_qst", "%r_qib", "%r_qblk", "%r_qnblks", "%r_st0", "%r_st1",
             ],
         ),

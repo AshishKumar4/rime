@@ -13,7 +13,11 @@ use crate::program::{Node, Op, Program, Space, Value};
 /// it on. Anything else
 /// would compute with the host's memory, over the bus, where the program says it is to be brought back first.
 pub(crate) fn hosted(program: &Program) -> Result<HashSet<Value>, Error> {
-    let mut hosted = HashSet::new();
+    let main = program.main();
+    let args = &program.bodies[main.body].args;
+    let mut hosted: HashSet<_> = args.iter().zip(&main.params)
+        .filter_map(|(&arg, param)| (param.space == Space::PinnedHost).then_some(arg))
+        .collect();
     // What a loop's turn makes of it may be what an earlier operation hands on: until nothing more is found.
     loop {
         let before = hosted.len();
@@ -28,8 +32,7 @@ pub(crate) fn hosted(program: &Program) -> Result<HashSet<Value>, Error> {
         let read = node.operands.iter().enumerate().find(|(nth, value)| hosted.contains(value) && !moves(&node.op, *nth));
         if let Some((nth, _)) = read {
             return Err(Error::unimplemented(format!(
-                "{}, whose operand {nth} is in the host's memory, where annotate_device_placement put it: it is to be \
-                 placed on the device first",
+                "{}, whose operand {nth} is in the host's memory: it is to be placed on the device first",
                 name_of(program, node)
             )));
         }
@@ -47,7 +50,7 @@ fn spread(program: &Program, node: &Node, hosted: &mut HashSet<Value>) {
         op if (op.is_move() || matches!(op, Op::Bitcast | Op::Constrain(_))) && is(hosted, &node.operands[0]) => {
             hosted.insert(node.results[0]);
         }
-        Op::Same => {
+        Op::Same | Op::Barrier => {
             let moved = node.operands.iter().zip(&node.results).filter(|(operand, _)| is(hosted, operand));
             let moved: Vec<Value> = moved.map(|(_, result)| *result).collect();
             hosted.extend(moved);
@@ -79,7 +82,7 @@ fn spread(program: &Program, node: &Node, hosted: &mut HashSet<Value>) {
 /// Whether `op` only moves its operand number `nth`, without computing with its elements.
 const fn moves(op: &Op, nth: usize) -> bool {
     match op {
-        Op::Place(_) | Op::Bitcast | Op::Constrain(_) | Op::Same | Op::While { .. } => true,
+        Op::Place(_) | Op::Bitcast | Op::Constrain(_) | Op::Same | Op::Barrier | Op::While { .. } => true,
         Op::DynamicUpdateSlice => nth < 2,
         op => op.is_move() && nth == 0,
     }

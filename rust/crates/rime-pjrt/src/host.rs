@@ -186,7 +186,10 @@ impl HostProgram {
     fn run_one(&self, Run { inputs, outputs, after, transfers }: Run, peers: &dyn Peers) -> Result<(), Error> {
         after.iter().try_for_each(Event::wait)?;
         let constants = &self.constants[peers.own() as usize];
-        let Compiled { program, steps, graph, plan, tensors, .. } = &*self.compiled;
+        let Compiled { program, steps, schedule, tensors, .. } = &*self.compiled;
+        let crate::compile::Schedule::Host(plan) = schedule else {
+            return Err(Error::invalid("a device program cannot run on the host"));
+        };
         let mut places: Vec<Place<'_>> = (0..tensors.len())
             .map(|tensor| match &constants[tensor] {
                 Some(bytes) => Place::Constant(bytes),
@@ -201,7 +204,7 @@ impl HostProgram {
         workspace.fill(0xa5);
 
         let mut waits: Vec<usize> = plan.waits.iter().map(Vec::len).collect();
-        let mut waiting = vec![Vec::new(); graph.ops.len()];
+        let mut waiting = vec![Vec::new(); steps.len()];
         for (op, before) in plan.waits.iter().enumerate() {
             before.iter().for_each(|before| waiting[*before].push(op));
         }
@@ -229,7 +232,7 @@ impl HostProgram {
                     let sizes = step.writes.iter().map(|id| tensors[*id].shape.bytes());
                     eval::transfer(transfers.as_deref(), channel, to_host, &ins, sizes)?
                 }
-                Action::Launch(_) | Action::Exchange(..) | Action::Loop { .. } => {
+                Action::Launch(_) | Action::Exchange(..) | Action::Peer(..) | Action::Loop { .. } | Action::Barrier => {
                     return Err(Error::internal("the host was given a program for a device"));
                 }
             };
