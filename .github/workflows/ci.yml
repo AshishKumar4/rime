@@ -155,8 +155,9 @@ jobs:
               echo "runtime"
             fi
           done | sort -u | tr '\n' ' ')
-          # The Rust checks have passed when each of their six cells has.
-          if [ "$(grep -o 'rust-' <<< "$jobs" | wc -l)" = 6 ]; then jobs="$jobs tests"; fi
+          # The Rust checks have passed when each of their cells has.
+          unmet=$(comm -23 <(printf 'rust-%s\n' 1 2 3 4 5 clippy) <(tr ' ' '\n' <<< "$jobs"))
+          [ -n "$unmet" ] || jobs="$jobs tests"
           echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
           echo "passed already: ${jobs:-nothing}"
 
@@ -297,12 +298,13 @@ jobs:
           set -euo pipefail
           sh tools/rust_toolchain.sh rustup component add clippy
 
-      - name: Clippy
+      - name: Clippy and doc tests
         if: matrix.part == 'clippy'
         shell: bash
         run: |
           set -euo pipefail
           sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --release --locked -- -D warnings
+          sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --workspace --doc --release --locked --no-fail-fast
 
       - name: Rust workspace tests
         if: startsWith(matrix.part, 'tests')
@@ -313,7 +315,7 @@ jobs:
         run: |
           set -euo pipefail
           export SHARE=${PART#tests }
-          sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --workspace --release --locked --no-fail-fast -- --nocapture
+          sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --workspace --tests --release --locked --no-fail-fast -- --nocapture
 
       - name: Run JAX on the PJRT plugin for the host
         if: matrix.part == 'clippy'
