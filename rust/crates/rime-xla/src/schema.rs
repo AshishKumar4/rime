@@ -812,6 +812,7 @@ const RECURRENCE_BWD_ATTRS: &[AttrSpec] = &[
 /// and its held ones' after its results) and its documents' entry writes' gradients (`slots_entries`, after the
 /// held ones').
 const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
+    opt_bool("score_tape", false),
     opt_f64("q_scale", 1.0),
     req_str("decay", DECAY_NAMES),
     req_bool("delta_rule"),
@@ -836,6 +837,7 @@ const RECURRENCE_CHUNK_BWD_DQ_DH_ATTRS: &[AttrSpec] = &[
 /// `ChunkRecurrenceBwdSpec::wide`), its caller reading it wider than the tokens, and whether it weighs each token's
 /// own write (`has_own`, `F32 [Hv, Dk]` after the decays; `ChunkRecurrenceBwdSpec::own`).
 const RECURRENCE_CHUNK_O_ATTRS: &[AttrSpec] = &[
+    opt_bool("score_tape", false),
     req_str("decay", DECAY_NAMES),
     opt_bool("has_state_in", false),
     opt_bool("has_state_out", false),
@@ -1621,6 +1623,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("w_wy", "delta_rule"),
             opt_slot("decay", "decay != none"),
             opt_slot("dh_final", "has_state_out"),
+            opt_slot("scores", "score_tape"),
             opt_slot("chunks", "has_chunks"),
             opt_slot("forks", "slots_given > 0"),
             opt_slot("turns", "slots_turns > 0"),
@@ -1709,7 +1712,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("own", "has_own"),
             opt_slot("chunks", "has_chunks"),
         ],
-        results: &[req_slot("out")],
+        results: &[req_slot("out"), opt_slot("scores", "score_tape")],
     },
     CompositeSchema {
         name: COMPOSITE_RECURRENCE_CHUNK_WU_BWD,

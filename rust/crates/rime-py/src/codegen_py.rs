@@ -4456,6 +4456,7 @@ fn key_heads_of(key_heads: Option<u32>, num_heads: u32) -> PyResult<u32> {
     slots_held=0,
     slots_entries=0,
     slots_turns=0,
+    score_tape=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
@@ -4481,6 +4482,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     slots_held: u32,
     slots_entries: u32,
     slots_turns: u32,
+    score_tape: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let is_wy_key = match stage {
@@ -4498,6 +4500,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
         gated: false,
         readout: ChunkReadout::After,
         token_tape: false,
+        score_tape,
         wide: false,
         own: false,
         req: RecurrencePlanRequest {
@@ -4568,6 +4571,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     slots_turns=0,
     independent=false,
     token_tape=false,
+    score_tape=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
@@ -4596,6 +4600,7 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
     slots_turns: u32,
     independent: bool,
     token_tape: bool,
+    score_tape: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let kind = match stage {
@@ -4612,6 +4617,7 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
         reads,
         slots: ChunkSlots { given: slots_given, held: slots_held, entries: slots_entries, turns: slots_turns, independent },
         token_tape,
+        score_tape,
         gated: false,
         readout: ChunkReadout::After,
         wide: false,

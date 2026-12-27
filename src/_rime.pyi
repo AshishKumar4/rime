@@ -3188,6 +3188,7 @@ def codegen_emit_recurrence_chunk_bwd_ptx(
     slots_held: int = 0,
     slots_entries: int = 0,
     slots_turns: int = 0,
+    score_tape: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_chunk_fwd_ptx(
     target_sm: str,
@@ -3215,6 +3216,7 @@ def codegen_emit_recurrence_chunk_fwd_ptx(
     slots_turns: int = 0,
     independent: bool = False,
     token_tape: bool = False,
+    score_tape: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_row_chain_ptx(
     target_sm: str,
