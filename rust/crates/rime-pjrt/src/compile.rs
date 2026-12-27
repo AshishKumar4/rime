@@ -719,8 +719,7 @@ impl Placer<'_> {
                 return self.turns(turns, body, &to, steps);
             }
             Doing::Transfer { channel, to_host } => Action::Transfer { channel, to_host },
-            // Its token, of no bytes, is written after those it reads.
-            Doing::Token => Action::Zero,
+            Doing::Zero => Action::Zero,
             Doing::Choose { flags, frames } => {
                 let mut arms = Vec::with_capacity(frames.len());
                 let mut goals: Vec<_> = to.iter().map(|&tensor| {

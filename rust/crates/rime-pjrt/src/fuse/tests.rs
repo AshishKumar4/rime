@@ -2176,20 +2176,23 @@ fn a_loop_updates_its_state_where_it_is() {
     let zero = maker.splat(0, Element::S32, &[], 0);
     let stacked = maker.splat(0, Element::F32, &[rows, 64], 0);
     let sum = maker.splat(0, Element::F32, &[1, 64], 0);
-    let state = [zero, sum, stacked];
+    let state = [zero, sum, stacked, stacked];
     let (condition, turn) = (maker.body(&state), maker.body(&state));
     let counter = maker.program.bodies[condition].args[0];
     let limit = maker.splat(condition, Element::S32, &[], rows as i64);
     let pred = maker.op(condition, Op::Compare(Compare::Lt), &[counter, limit], (Element::Pred, &[]));
     maker.program.bodies[condition].results = vec![pred];
-    let [counter, sum, stacked] = maker.program.bodies[turn].args[..] else { unreachable!("it has three") };
+    let [counter, sum, stacked, previous] = maker.program.bodies[turn].args[..] else { unreachable!("four states") };
     let start = maker.splat(turn, Element::S32, &[], 0);
     let row = maker.op(turn, Op::DynamicSlice, &[xs, counter, start], (Element::F32, &[1, 64]));
     let next = maker.op(turn, Op::Binary(Binary::Maximum), &[sum, row], (Element::F32, &[1, 64]));
     let stacked = maker.op(turn, Op::DynamicUpdateSlice, &[stacked, next, counter, start], (Element::F32, &[rows, 64]));
+    // The first row of the second stack remains zero and must not
+    // alias the first stack, whose first row the loop writes.
     let one = maker.splat(turn, Element::S32, &[], 1);
     let count_up = maker.op(turn, Op::Binary(Binary::Add), &[counter, one], (Element::S32, &[]));
-    maker.program.bodies[turn].results = vec![count_up, next, stacked];
+    let previous = maker.op(turn, Op::DynamicUpdateSlice, &[previous, sum, count_up, start], (Element::F32, &[rows, 64]));
+    maker.program.bodies[turn].results = vec![count_up, next, stacked, previous];
     let results: Vec<Value> = state.iter().map(|value| maker.like(*value)).collect();
     maker.node(0, Op::While { condition, body: turn }, &state, results.clone());
     let program = maker.returns(&results[1..]);
@@ -2199,9 +2202,9 @@ fn a_loop_updates_its_state_where_it_is() {
         Action::Loop { until: Until::Count(30), steps, .. } => Some(steps),
         _ => None,
     });
-    let turns = turns.expect("a loop of 30 turns");
+    turns.expect("a loop of 30 turns");
     let large = |step: &Step| step.writes.iter().any(|tensor| compiled.tensors[*tensor].shape.count() > 64);
-    assert_eq!(count(turns, &|step| matches!(step.action, Action::Copy) && large(step)), 0);
+    assert_eq!(count(&compiled.steps, &|step| matches!(step.action, Action::Copy) && large(step)), 0);
 
     // When only a reduction of the transformed stack escapes, the
     // pointwise transform needs no second stack, even across a cut.
@@ -2209,7 +2212,7 @@ fn a_loop_updates_its_state_where_it_is() {
     let cut = maker.like(scaled);
     maker.node(0, Op::Barrier, &[scaled], vec![cut]);
     let reduced = maker.reduce(0, cut, &[0], Binary::Minimum, 0);
-    let program = maker.returns(&[results[1], reduced]);
+    let program = maker.returns(&[results[1], results[3], reduced]);
     let (compiled, found, want) = both(&program, &mut maker.random);
     assert_eq!(found, want);
     assert!(compiled.workspace < 2 * rows * 64 * 4, "{} bytes of workspace", compiled.workspace);

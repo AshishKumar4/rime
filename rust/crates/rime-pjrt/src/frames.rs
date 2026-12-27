@@ -62,8 +62,9 @@ pub(crate) enum Doing {
     /// where it is not `to_host`. The token it reads orders it after what made that, and the token it writes, what
     /// takes that after it. It is done whether or not anything needs what it writes.
     Transfer { channel: i64, to_host: bool },
-    /// A token after all it reads, which are tokens.
-    Token,
+    /// Fill the result with zero bytes. For a dependency token this
+    /// orders its users after its inputs without writing any data.
+    Zero,
 }
 
 #[derive(Clone, Debug)]
@@ -104,7 +105,7 @@ impl Work {
             | Doing::Agreed { .. }
             | Doing::Choose { .. }
             | Doing::Transfer { .. }
-            | Doing::Token => Vec::new(),
+            | Doing::Zero => Vec::new(),
         }
     }
 
@@ -183,7 +184,7 @@ fn unknown_in_frame(program: &Program, frame: &Frame, found: &mut BTreeSet<Strin
             | Doing::Exchange(_)
             | Doing::Agreed { .. }
             | Doing::Transfer { .. }
-            | Doing::Token => {}
+            | Doing::Zero => {}
         }
     }
 }
@@ -348,7 +349,7 @@ impl Writer<'_> {
                     let doing = Doing::Transfer { channel, to_host: matches!(node.op, Op::Send { .. }) };
                     work.push(Work { reads: node.operands, writes: node.results, doing });
                 }
-                Op::After => work.push(Work { reads: node.operands, writes: node.results, doing: Doing::Token }),
+                Op::After => work.push(Work { reads: node.operands, writes: node.results, doing: Doing::Zero }),
                 _ => {
                     let reads = [&node.operands[..], &captured].concat();
                     work.push(Work { reads, writes: node.results.clone(), doing: Doing::Node(node) });
