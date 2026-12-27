@@ -3962,10 +3962,12 @@ mod tests {
         assert_eq!(gathered.barriers, direct.barriers);
         let grad = GemmPlanRequest {
             kind: GemmKernelKind::GroupedTgmm, requested_stages: 2, requested_splits: 1,
-            requested_tile_k: 64, n: 128, k: 128, ..req
+            requested_tile_k: 64, n: 64, k: 64, ..req
         };
         let plan = derive_gemm_plan(grad, facts).unwrap();
         let paths = gemm_chains(&grad, &plan, facts.family, GemmReads::NONE).unwrap();
+        assert_eq!(paths.len(), 3);
+        assert!(paths[0].barriers > 0.0 && paths[1].barriers == 0.0 && paths[2].barriers == 0.0);
         let mut work = Work { chains: paths, ..Work::default() };
         let hw = target_for_sm(facts.target_sm).unwrap();
         let duration = rime_facts::work::chained(&work, &hw);
