@@ -1134,7 +1134,7 @@ pub fn gemm_plan_seconds(
     facts: &NvidiaTargetFacts,
     reads: GemmReads,
 ) -> Result<Option<f64>, GemmPlanError> {
-    product_price(req, plan, facts, reads, false, Hooks::default(), false)
+    product_price(req, plan, facts, false, (reads, Hooks::default()), false, rime_facts::quote::quote_tiled)
 }
 
 /// Predicted seconds of a dense/grouped launch of `plan` with concrete operand read hooks
@@ -1175,17 +1175,17 @@ pub fn gemm_product_seconds(
     hooks: Hooks<'_>,
     pair: bool,
 ) -> Result<Option<f64>, GemmPlanError> {
-    product_price(req, plan, facts, hooks.reads(), b_kn, hooks, pair)
+    product_price(req, plan, facts, b_kn, (hooks.reads(), hooks), pair, rime_facts::quote::quote_tiled)
 }
 
-fn product_price(
+fn product_price<E>(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
     facts: &NvidiaTargetFacts,
-    reads: GemmReads,
     b_kn: bool,
-    hooks: Hooks<'_>,
+    (reads, hooks): (GemmReads, Hooks<'_>),
     pair: bool,
+    scorer: impl FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
 ) -> Result<Option<f64>, GemmPlanError> {
     let product = if pair { req.fp32_sums() } else { *req };
     let Some((mut work, geometry)) = gemm_launch_geometry_with_hooks(
@@ -1270,7 +1270,7 @@ fn product_price(
             auxiliary += launch + (scratch + output + extra) / rate;
         }
     }
-    let seconds = score_launch(facts, "gemm", work, geometry, 0, rime_facts::quote::quote_tiled)
+    let seconds = score_launch(facts, "gemm", work, geometry, 0, scorer)
         .map_err(GemmPlanError::Legalize)?;
     Ok(Some(seconds + auxiliary))
 }
@@ -1288,7 +1288,7 @@ pub fn gemm_plan_rank_key_hooked(
     // The split count differs by tile. Rank with the same reduction
     // and clear costs included in the selected launch's quote.
     let hooks = Hooks { a: read_hooks.a, b: read_hooks.b, epilogue: None };
-    product_price(req, plan, facts, reads, b_kn, hooks, false)
+    product_price(req, plan, facts, b_kn, (reads, hooks), false, rank_key)
 }
 
 /// Within-group candidate rank key (lower is better) for a dense launch of `plan`, its operands read as `reads` says.
@@ -1474,6 +1474,11 @@ fn gemm_tile(
     scratch: bool,
 ) -> Result<(GemmLaunchPlan, Option<SwizzleMode>), GemmPlanError> {
     let (mut plan, swizzle) = derive_gemm_plan_for_layout(req, facts, b_layout, reads)?;
+    if scratch && plan.splits == 1 {
+        // A one-part candidate belongs to the direct search. It cannot
+        // stand in for a legal split on a different K tile.
+        return Err(GemmPlanError::TileUnsupportedOnFamily);
+    }
     if req.kind.is_dense() {
         let family = plan.exec_family();
         match family {
@@ -1531,8 +1536,11 @@ fn rank_dense_gemm_tiles(
     };
     let mut scored: Vec<(bool, f64, KWalk, Option<TileTriple>)> = Vec::new();
     let hooks = Hooks { a: read_hooks.a, b: read_hooks.b, epilogue: None };
+    // Rank tile geometries by their full estimated L2 traffic. The
+    // duration comparison across different launches instead uses
+    // quote_tiled, where repeated reads are a feature, not a floor.
     let price = |tile: &GemmLaunchPlan| product_price(
-        finish.as_ref().unwrap_or(&req), tile, facts, reads, b_layout.0, hooks, finish.is_some(),
+        finish.as_ref().unwrap_or(&req), tile, facts, b_layout.0, (reads, hooks), finish.is_some(), rank_key,
     );
     let derive = |asked| gemm_tile(asked, *facts, b_layout, reads, finish.is_some());
     let (own_err, own_tma) = match derive(req) {
