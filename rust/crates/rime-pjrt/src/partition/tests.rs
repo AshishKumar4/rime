@@ -565,12 +565,12 @@ fn cards_of_one_architecture_split_at_their_own_rates() {
     };
     let (pcie, nvl) = (card("NVIDIA H100 PCIe"), card("NVIDIA H100 NVL"));
     let options = Options::default();
-    let price = |target| partition(&program, &options, target, false).unwrap().speeds;
+    let price = |target: &Target| partition(&program, &options, target, false).unwrap().speeds;
     let (slow, fast) = (price(&pcie), price(&nvl));
     assert!(slow.products < fast.products && slow.sent_at_start() < fast.sent_at_start());
     assert_eq!(slow.slowest(), 64e9);
     assert_eq!(fast.slowest(), 300e9);
-    let key = |target| crate::fingerprint::fingerprint(&program, &options, target);
+    let key = |target: &Target| crate::fingerprint::fingerprint(&program, &options, target);
     assert_ne!(key(&pcie), key(&nvl));
     assert_eq!(key(&pcie), key(&card("h100-pcie")));
     let mut slice = pcie.clone();
@@ -1049,7 +1049,7 @@ fn scanned(maker: &mut Maker, layers: u64, [batch, width]: [u64; 2], kept: bool,
     use Element::{F32, S32};
     let x = maker.param(F32, &[batch, width]);
     let weights = maker.param(F32, &[layers, width, width]);
-    let (first, last, direction, by) = if reverse {
+    let (first, last, direction, by) = if reverse && !kept {
         (layers as i64 - 1, 0, Compare::Ge, Binary::Subtract)
     } else {
         (0, layers as i64, Compare::Lt, Binary::Add)
@@ -1065,7 +1065,15 @@ fn scanned(maker: &mut Maker, layers: u64, [batch, width]: [u64; 2], kept: bool,
     let args = &maker.program.bodies[turn].args;
     let (counter, x) = (args[0], args[1]);
     let zero = maker.splat(turn, S32, &[], 0);
-    let layer = maker.op(turn, Op::DynamicSlice, &[weights, counter, zero, zero], (F32, &[1, width, width]));
+    // Reverse scans may count upward while using n-1-i as the actual
+    // index. Pipelining then carries that index beside its gather.
+    let index = if reverse && kept {
+        let last = maker.splat(turn, S32, &[], layers as i64 - 1);
+        maker.op(turn, Op::Binary(Binary::Subtract), &[last, counter], (S32, &[]))
+    } else {
+        counter
+    };
+    let layer = maker.op(turn, Op::DynamicSlice, &[weights, index, zero, zero], (F32, &[1, width, width]));
     let split = over(vec![along(&[]), along(&[DATA]), along(&[])]);
     let layer = if kept { maker.op(turn, Op::Constrain(split), &[layer], (F32, &[1, width, width])) } else { layer };
     let layer = maker.op(turn, Op::Reshape, &[layer], (F32, &[width, width]));
@@ -1082,7 +1090,7 @@ fn scanned(maker: &mut Maker, layers: u64, [batch, width]: [u64; 2], kept: bool,
         // writes of both together cover this returned stack.
         let before = maker.program.bodies[turn].args[2];
         let row = maker.op(turn, Op::Reshape, &[y], (F32, &[1, batch, width]));
-        let after = maker.op(turn, Op::DynamicUpdateSlice, &[before, row, counter, zero, zero], (F32, &stack));
+        let after = maker.op(turn, Op::DynamicUpdateSlice, &[before, row, index, zero, zero], (F32, &stack));
         outputs.push(after);
     }
     maker.program.bodies[turn].results = outputs;
@@ -1115,7 +1123,7 @@ fn gathers(steps: &[Step]) -> (u32, u32) {
 /// the loop stays as it was.
 #[test]
 fn a_loop_of_layers_gathers_the_next_layer_behind_its_work() {
-    for (layers, reverse) in (2..=5).flat_map(|n| [(n, false), (n, true)]) {
+    for (layers, reverse) in (2..=6).flat_map(|n| [(n, false), (n, true)]) {
         let mut maker = Maker::new(layers);
         let program = scanned(&mut maker, layers, [64, 8], true, reverse);
         // So small a turn hides no exchange: its loop gathers ahead where nothing is gathered before it.

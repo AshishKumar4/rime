@@ -129,26 +129,37 @@ pub(super) fn analyze(program: &Program) -> Stacks {
         if !parent.nodes.iter().any(|node| matches!(node.op, Op::While { .. })) { continue; }
         let outside = consumers(parent);
         let mut known: Lines = fixed.iter().map(|(&v, &n)| (v, Line(n, n))).collect();
-        let scans = parent.nodes.iter().filter_map(|node| {
-            let Op::While { condition, body } = node.op else { return None };
-            let count = counted(program, (condition, body), &node.operands, &fixed)?;
-            let last = count.first + i128::from(count.turns) * count.step;
-            known.insert(node.results[count.nth], Line(last, last));
-            Some((node, body, count))
-        }).collect::<Vec<_>>();
-        // Peeled iterations can index with the counter after the loop.
-        for op in &parent.nodes {
-            if let Some((v, line)) = propagate(program, op, &known) { known.insert(v, line); }
-        }
-        for (node, body, count) in scans {
+        let mut scans = Vec::new();
+        for node in &parent.nodes {
+            let Op::While { condition, body } = node.op else {
+                if let Some((v, line)) = propagate(program, node, &known) { known.insert(v, line); }
+                continue;
+            };
+            let Some(count) = counted(program, (condition, body), &node.operands, &fixed) else { continue };
             let turn = &program.bodies[body];
-            let inside = consumers(turn);
             let steps = i128::from(count.turns) - 1;
             if steps < 0 { continue; }
             known.insert(turn.args[count.nth], Line(count.first, count.first + steps * count.step));
             for op in &turn.nodes {
                 if let Some((v, line)) = propagate(program, op, &known) { known.insert(v, line); }
             }
+            // A pipelined gather can carry the next row index alongside
+            // its weights. If the initial index continues the affine
+            // sequence of next indices, its values at entry to every
+            // turn are known too. The suffix sees the final exit value.
+            for (i, &result) in turn.results.iter().enumerate() {
+                let Some(&Line(next, last)) = known.get(&result) else { continue };
+                known.insert(node.results[i], Line(last, last));
+                let Some(first) = known.get(&node.operands[i]).and_then(|v| v.fixed()) else { continue };
+                let delta = next - first;
+                if next + steps * delta == last {
+                    known.insert(turn.args[i], Line(first, last - delta));
+                }
+            }
+            scans.push((node, turn, steps));
+        }
+        for (node, turn, steps) in scans {
+            let inside = consumers(turn);
             for (slot, &arg) in turn.args.iter().enumerate() {
                 let mut current = arg;
                 let mut writes = Vec::new();
