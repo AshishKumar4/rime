@@ -3581,26 +3581,24 @@ fn validate_mixed_sources_layout(
     if facts.block_registers / plan.threads_per_block < est_regs {
         return Err(RowSpecError::InvalidThreadsPerBlock);
     }
-    let shares_off = plan.reduce_scratch_bytes;
+    let mut head = rime_cute::SmemStorage::new(1).map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
+    head.tile(1, plan.reduce_scratch_bytes, 1)
+        .map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
     let src_slots: u32 = if opts.backward { 8 } else { 2 };
-    let src_bytes = spec
-        .sources
-        .checked_mul(src_slots)
-        .and_then(|v| v.checked_mul(4))
-        .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-    let after_src = shares_off
-        .checked_add(src_bytes)
-        .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+    let shares_off = head
+        .tile(spec.sources, src_slots, 4)
+        .map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
     if !opts.is_table_folded() {
-        let extra = crate::codegen::ir::checked_align_up(src_bytes, 128)
-            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-        let total = shares_off
-            .checked_add(extra)
-            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+        let mut aligned =
+            rime_cute::SmemStorage::new(128).map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
+        aligned
+            .overlay(head)
+            .map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
+        let total = aligned.bytes();
         if total > facts.max_smem_bytes {
             return Err(RowSpecError::SmemBudgetInsufficient);
         }
-        plan.stage_smem_bytes = extra;
+        plan.stage_smem_bytes = total - shares_off;
         plan.total_smem_bytes = total;
         let fits_two = total <= facts.max_smem_bytes / 2
             && plan.threads_per_block <= 512
@@ -3621,23 +3619,20 @@ fn validate_mixed_sources_layout(
     }
 
     let r = opts.table_rows;
-    let w_off = after_src;
-    let w_bytes = r
-        .checked_mul(4)
-        .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-    let after_w = crate::codegen::ir::checked_align_up(
-        w_off
-            .checked_add(w_bytes)
-            .ok_or(RowSpecError::SmemBudgetInsufficient)?,
-        128,
-    )
-    .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+    let w_off = head
+        .tile(r, 1, 4)
+        .map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
+    let mut smem =
+        rime_cute::SmemStorage::new(128).map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
+    smem.overlay(head)
+        .map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
+    let after_w = smem.bytes();
     if after_w > facts.max_smem_bytes {
         return Err(RowSpecError::SmemBudgetInsufficient);
     }
 
     let half_cap = facts.max_smem_bytes / 2;
-    let (dw_off, dw_k_tile, after_dw) = if opts.want_dweights {
+    let (dw_off, dw_k_tile) = if opts.want_dweights {
         let per_k_bytes = plan
             .threads_per_block
             .checked_mul(4)
@@ -3654,45 +3649,37 @@ fn validate_mixed_sources_layout(
         if k_tile == 0 {
             return Err(RowSpecError::SmemBudgetInsufficient);
         }
-        let dw_bytes = k_tile
-            .checked_mul(per_k_bytes)
-            .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-        let end = crate::codegen::ir::checked_align_up(
-            after_w
-                .checked_add(dw_bytes)
-                .ok_or(RowSpecError::SmemBudgetInsufficient)?,
-            128,
-        )
-        .ok_or(RowSpecError::SmemBudgetInsufficient)?;
-        if end > facts.max_smem_bytes {
+        let off = smem
+            .tile(k_tile, plan.threads_per_block, 4)
+            .map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
+        if smem.bytes() > facts.max_smem_bytes {
             return Err(RowSpecError::SmemBudgetInsufficient);
         }
-        (after_w, k_tile, end)
+        (off, k_tile)
     } else {
-        (after_w, 0, after_w)
+        (after_w, 0)
     };
 
-    let (q_stage_off, q_stage_cols, total) = if spec.row_width_hint > 0 {
-        let q_bytes = spec
-            .row_width_hint
-            .checked_mul(4)
-            .and_then(|b| crate::codegen::ir::checked_align_up(b, 128));
+    let after_dw = smem.bytes();
+    let (q_stage_off, q_stage_cols) = if spec.row_width_hint > 0 {
         let cap = if after_dw <= half_cap {
             half_cap
         } else {
             facts.max_smem_bytes
         };
-        if let Some(qb) = q_bytes
-            && let Some(end) = after_dw.checked_add(qb)
-            && end <= cap
+        let mut with_q = smem;
+        if let Ok(off) = with_q.tile(1, spec.row_width_hint, 4)
+            && with_q.bytes() <= cap
         {
-            (after_dw, spec.row_width_hint, end)
+            smem = with_q;
+            (off, spec.row_width_hint)
         } else {
-            (after_dw, 0, after_dw)
+            (after_dw, 0)
         }
     } else {
-        (after_dw, 0, after_dw)
+        (after_dw, 0)
     };
+    let total = smem.bytes();
     if total > facts.max_smem_bytes {
         return Err(RowSpecError::SmemBudgetInsufficient);
     }
