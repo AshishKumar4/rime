@@ -1614,6 +1614,29 @@ fn try_fuse_attention_boundary(
         let o_bytes = graph.value_shape(active_o_val).byte_size().unwrap_or(0);
         saved_bytes = saved_bytes.saturating_add(o_bytes.saturating_mul(2));
         saved_launches += 1;
+        active_o_val = gm.out_val;
+        changed = true;
+    }
+
+    // Step D: Absorb trailing narrowing `Convert(f32 -> Q.dtype)` on prefill forward output `O`
+    // into `output_dtype="bf16"|"f16"` (`AttentionSurface::narrow_output`). Declines when
+    // `keeps_ungated=true` because `O_ungated` shares `results[0]`'s dtype in the kernel ABI.
+    if matches!(q_dtype, Dtype::Bf16 | Dtype::F16)
+        && attr_str(&attrs, "output_dtype").is_none()
+        && !attr_bool(&attrs, "keeps_ungated").unwrap_or(false)
+        && let Some((cast_id, cast_out, cast_dt, o_bytes)) =
+            match_trailing_narrow_cast(graph, index, claimed, active_o_val, Some(q_dtype))
+    {
+        let dt_str = match cast_dt {
+            Dtype::Bf16 => "bf16",
+            Dtype::F16 => "f16",
+            _ => unreachable!(),
+        };
+        results[0] = SlotShape::bound(cast_out, cast_dt, results[0].composite_dims.clone());
+        set_attr(&mut attrs, "output_dtype", AttrVal::Str(dt_str.to_owned()));
+        replaced_nodes.push(cast_id);
+        saved_bytes = saved_bytes.saturating_add(o_bytes.saturating_mul(2));
+        saved_launches += 1;
         changed = true;
     }
 
@@ -1974,6 +1997,36 @@ fn try_fuse_recurrence_step_staged_gated_norm(
     })
 }
 
+/// Matches a private trailing narrowing `Convert(f32 -> bf16/f16)` on `out_val` (optionally
+/// restricted to `expected_narrow`), returning `(cast_node, cast_out, cast_dtype, f32_bytes)`.
+fn match_trailing_narrow_cast(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    out_val: ValueId,
+    expected_narrow: Option<Dtype>,
+) -> Option<(NodeId, ValueId, Dtype, u64)> {
+    let out_sh = graph.value_shape(out_val);
+    // Only fuse narrowing casts from F32 (never erase BF16/F16 rounding before widening).
+    if out_sh.dtype != Dtype::F32 || index.is_graph_output(out_val) {
+        return None;
+    }
+    let &[cast_id] = index.users_of(out_val) else { return None };
+    if claimed.contains(&cast_id) || !matches!(graph.node(cast_id).op, Op::Convert) {
+        return None;
+    }
+    let cast_out = graph.node(cast_id).results[0];
+    let cast_sh = graph.value_shape(cast_out);
+    let dtype_ok = match expected_narrow {
+        Some(io_dt) => cast_sh.dtype == io_dt,
+        None => matches!(cast_sh.dtype, Dtype::Bf16 | Dtype::F16),
+    };
+    if !dtype_ok || cast_sh.dims != out_sh.dims {
+        return None;
+    }
+    Some((cast_id, cast_out, cast_sh.dtype, out_sh.byte_size().unwrap_or(0)))
+}
+
 /// Absorbs a trailing narrowing `Convert(f32 -> bf16/f16)` on `rime.recurrence_step_staged`
 /// (deriving `out_dtype` from `results[0].dtype`) or `rime.recurrence_chunk_o` (flipping
 /// `wide=false` when matching `io_dtype`).
@@ -2009,28 +2062,11 @@ fn try_fuse_recurrence_trailing_cast(
             Some(io_dt)
         }
     };
-    let out_val = node.results[0];
-    let out_sh = graph.value_shape(out_val);
-    // Only fuse narrowing casts from F32 (never erase BF16/F16 rounding before widening).
-    if out_sh.dtype != Dtype::F32 || index.is_graph_output(out_val) {
-        return None;
-    }
-    let &[cast_id] = index.users_of(out_val) else { return None };
-    if claimed.contains(&cast_id) || !matches!(graph.node(cast_id).op, Op::Convert) {
-        return None;
-    }
-    let cast_out = graph.node(cast_id).results[0];
-    let cast_sh = graph.value_shape(cast_out);
-    let dtype_ok = match expected_narrow {
-        Some(io_dt) => cast_sh.dtype == io_dt,
-        None => matches!(cast_sh.dtype, Dtype::Bf16 | Dtype::F16),
-    };
-    if !dtype_ok || cast_sh.dims != out_sh.dims {
-        return None;
-    }
+    let (cast_id, cast_out, cast_dt, out_bytes) =
+        match_trailing_narrow_cast(graph, index, claimed, node.results[0], expected_narrow)?;
     let operands = bound_slots(graph, &node.operands);
     let mut results = bound_slots(graph, &node.results);
-    results[0] = SlotShape::bound(cast_out, cast_sh.dtype, cast_sh.dims.clone());
+    results[0] = SlotShape::bound(cast_out, cast_dt, results[0].composite_dims.clone());
     let mut attrs = orig_attrs.to_vec();
     let composite_name = match cast_target {
         RecurrenceCastTarget::StagedStep => "rime.recurrence_step_staged",
@@ -2039,7 +2075,7 @@ fn try_fuse_recurrence_trailing_cast(
             "rime.recurrence_chunk_o"
         }
     };
-    let saved_bytes = out_sh.byte_size().unwrap_or(0).saturating_mul(2);
+    let saved_bytes = out_bytes.saturating_mul(2);
     let saved_seconds = saved_kernel_dram_seconds(target, saved_bytes, 1);
     Some(Replacement {
         anchor: anchor_id,
@@ -2972,6 +3008,54 @@ mod tests {
             assert_eq!(ok.replacements.len(), 1);
             assert_eq!(attr_bool(&ok.replacements[0].attrs, "query_norm"), Some(true));
             assert!(rewrite_graph(&build_qn(true), b300_facts(), &RewriteOptions::default()).replacements.is_empty());
+        }
+        // 5. Prefill forward `rime.attention` folds trailing `Convert(F32 -> Q.dtype)` into
+        //    `output_dtype`, declines mismatched target dtype (`F16` on `BF16` Q), and declines
+        //    narrowing when `keeps_ungated=true` (where `O_ungated` would remain F32).
+        {
+            let build_narrow = |q_dt: Dtype, cast_dt: Dtype, keeps_ungated: bool| {
+                let mut g = Graph::default();
+                let q = g.add_param(0, Shape::new(q_dt, [2, 128, 8, 64]));
+                let k = g.add_param(1, Shape::new(q_dt, [2, 128, 2, 64]));
+                let v = g.add_param(2, Shape::new(q_dt, [2, 128, 2, 64]));
+                let mut attrs = vec![
+                    ("direction".into(), AttrVal::Str("forward".into())),
+                    ("layout".into(), AttrVal::Str("bshd".into())),
+                    ("heads".into(), AttrVal::I64(8)),
+                ];
+                let mut ops = vec![q, k, v];
+                let mut res = vec![
+                    Shape::new(Dtype::F32, [2, 128, 8, 64]),
+                    Shape::new(Dtype::F32, [2, 8, 128]),
+                    Shape::new(Dtype::F32, [2, 8, 128]),
+                ];
+                if keeps_ungated {
+                    let gate = g.add_param(3, Shape::new(q_dt, [2, 128, 8, 64]));
+                    ops.push(gate);
+                    attrs.push(("gate".into(), AttrVal::Str("sigmoid".into())));
+                    attrs.push(("keeps_ungated".into(), AttrVal::Bool(true)));
+                    res.push(Shape::new(Dtype::F32, [2, 128, 8, 64]));
+                }
+                let attn = g.add_node(
+                    Op::Composite { name: "rime.attention".into(), version: 1, attrs },
+                    ops,
+                    res,
+                );
+                let cast = g.add_node(Op::Convert, vec![attn[0]], vec![Shape::new(cast_dt, [2, 128, 8, 64])])[0];
+                g.outputs = if keeps_ungated {
+                    vec![cast, attn[1], attn[2], attn[3]]
+                } else {
+                    vec![cast, attn[1], attn[2]]
+                };
+                g
+            };
+            let ok_bf16 = rewrite_graph(&build_narrow(Dtype::Bf16, Dtype::Bf16, false), b300_facts(), &RewriteOptions::default());
+            assert_eq!(ok_bf16.replacements.len(), 1);
+            assert_eq!(attr_str(&ok_bf16.replacements[0].attrs, "output_dtype"), Some("bf16"));
+            assert_eq!(ok_bf16.replacements[0].results[0].dtype, Dtype::Bf16);
+            // Mismatched narrow dtype (F16 on BF16 Q) and `keeps_ungated=true` both decline.
+            assert!(rewrite_graph(&build_narrow(Dtype::Bf16, Dtype::F16, false), b300_facts(), &RewriteOptions::default()).replacements.is_empty());
+            assert!(rewrite_graph(&build_narrow(Dtype::Bf16, Dtype::Bf16, true), b300_facts(), &RewriteOptions::default()).replacements.is_empty());
         }
     }
 }
