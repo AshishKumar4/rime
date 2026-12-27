@@ -822,6 +822,7 @@ private theorem sinkhorn_ckpt_budget_loop_spec
             · simp only [hcmp, ↓reduceIte, WP.spec_ok]; exact havail_le
             · simp only [hcmp, ↓reduceIte, WP.spec_ok]; exact hba'
           step with hpair as ⟨⟨best_c1, best_work1, best_avail1⟩, hba1⟩
+          simp only at hba1
           by_cases heq : c' = max_ctas1
           · simp only [heq, ↓reduceIte, WP.spec_ok]; exact hba1
           · simp only [heq, ↓reduceIte]
@@ -833,9 +834,10 @@ private theorem sinkhorn_ckpt_budget_loop_spec
               have h1 : (1#u32 : Std.U32).val = 1 := rfl
               omega
             step as ⟨c1, hc1⟩
-            exact ⟨hba1, by omega, by omega, by omega⟩
+            simp only [WP.spec_ok]
+            exact ⟨⟨hba1, by omega, by omega⟩, by omega⟩
     · simp only [hc, ↓reduceIte, WP.spec_ok]; exact hba'
-  · exact ⟨hba_le, hc_lo, hc_hi⟩
+  · simp only; exact ⟨hba_le, hc_lo, hc_hi⟩
 
 @[step]
 private theorem sinkhorn_ckpt_budget_spec
