@@ -407,98 +407,114 @@ impl FlatLayout {
         Self { modes: comp }.coalesce()
     }
 
-    /// Composes `self` with a single flat mode `(b_shape, b_stride)`: computes `self ∘ (b_shape:b_stride)`.
-    fn compose_mode(&self, b_shape: u64, b_stride: u64) -> Result<Vec<Mode>, LayoutError> {
-        if b_shape == 0 {
-            return Err(LayoutError::ZeroExtent);
-        }
-        if b_shape == 1 || b_stride == 0 {
-            return Ok(vec![Mode {
-                shape: b_shape,
-                stride: 0,
-            }]);
-        }
-        let mut out: Vec<Mode> = Vec::new();
-        let mut rem_shape = b_shape;
-        let mut rem_stride = b_stride;
+    /// Consecutive steps of one RHS mode add the digits of its
+    /// stride. Split at the first carry, if it is actually reached.
+    /// The last mode is open, as in CuTe's composition rule.
+    fn first_run(&self, mode: Mode) -> Result<Mode, LayoutError> {
+        let mut shape = mode.shape;
+        let mut step = mode.stride;
+        let mut stride = 0u64;
         let mut i = 0;
-        let mut error = None;
-        while i < self.modes.len() && rem_shape > 1 && error.is_none() {
-            let a = self.modes[i];
-            if rem_stride >= a.shape {
-                if rem_stride.is_multiple_of(a.shape) {
-                    rem_stride /= a.shape;
-                } else {
-                    error = Some(LayoutError::IndivisibleCompose);
-                }
-            } else if !a.shape.is_multiple_of(rem_stride) {
-                error = Some(LayoutError::IndivisibleCompose);
+        let mut overflow = false;
+        while i < self.modes.len() && step != 0 && !overflow {
+            let axis = self.modes[i];
+            i += 1;
+            let digit = if i == self.modes.len() {
+                step
             } else {
-                let available = a.shape / rem_stride;
-                let shape = if rem_shape < available { rem_shape } else { available };
-                if !rem_shape.is_multiple_of(shape) {
-                    error = Some(LayoutError::IndivisibleCompose);
-                } else {
-                    match a.stride.checked_mul(rem_stride) {
-                        None => error = Some(LayoutError::Overflow),
-                        Some(stride) => {
-                            out.push(Mode { shape, stride });
-                            rem_shape /= shape;
-                            rem_stride = 1;
+                let digit = step % axis.shape;
+                step /= axis.shape;
+                if digit != 0 {
+                    let run = 1 + (axis.shape - 1) / digit;
+                    if run < shape { shape = run; }
+                }
+                digit
+            };
+            match Self::add_offset(stride, digit, axis.stride) {
+                Some(sum) => stride = sum,
+                None => overflow = true,
+            }
+        }
+        if overflow { return Err(LayoutError::Overflow); }
+        if !mode.shape.is_multiple_of(shape) { return Err(LayoutError::IndivisibleCompose); }
+        Ok(Mode { shape, stride })
+    }
+
+    /// Track each digit's maximum over all independent RHS axes. A
+    /// carry into a noncontiguous mode changes the stride of a joint
+    /// step, which an additive layout cannot represent.
+    fn occupy(&self, mode: Mode, used: &mut [u64]) -> bool {
+        let mut step = mode.stride;
+        let mut i = 0;
+        let mut fits = true;
+        while i + 1 < self.modes.len() && step != 0 && fits {
+            let radix = self.modes[i].shape;
+            let digit = step % radix;
+            step /= radix;
+            let extra = (mode.shape - 1) * digit;
+            if extra >= radix - used[i] {
+                fits = false;
+            } else {
+                used[i] += extra;
+            }
+            i += 1;
+        }
+        fits
+    }
+
+    fn compose_mode(&self, mut mode: Mode, used: &mut [u64], out: &mut Vec<Mode>) -> Result<(), LayoutError> {
+        if mode.shape == 0 { return Err(LayoutError::ZeroExtent); }
+        let mut error = None;
+        while mode.shape > 1 && error.is_none() {
+            match self.first_run(mode) {
+                Err(why) => error = Some(why),
+                Ok(run) => {
+                    let taken = Mode { shape: run.shape, stride: mode.stride };
+                    if !self.occupy(taken, used) {
+                        error = Some(LayoutError::IndivisibleCompose);
+                    } else {
+                        out.push(run);
+                        mode.shape /= run.shape;
+                        if mode.shape > 1 {
+                            match mode.stride.checked_mul(run.shape) {
+                                Some(stride) => mode.stride = stride,
+                                None => error = Some(LayoutError::Overflow),
+                            }
                         }
                     }
                 }
             }
-            i += 1;
         }
-        if let Some(why) = error { return Err(why); }
-        // Any remaining factor extends the outermost mode of `self` (CuTe open last-mode rule).
-        if rem_shape > 1 {
-            let last = self
-                .modes
-                .last()
-                .copied()
-                .unwrap_or(Mode { shape: 1, stride: 0 });
-            let eff_stride = last
-                .stride
-                .checked_mul(rem_stride)
-                .ok_or(LayoutError::Overflow)?;
-            out.push(Mode {
-                shape: rem_shape,
-                stride: eff_stride,
-            });
-        }
-        if out.is_empty() {
-            out.push(Mode { shape: 1, stride: 0 });
-        }
-        Ok(out)
+        match error { Some(why) => Err(why), None => Ok(()) }
     }
 
-    /// CuTe functional composition `A ∘ B` satisfying `(A ∘ B)(i) == A(B(i))` for all `i in 0..B.size()`.
-    pub fn compose(&self, rhs: &Self) -> Result<Self, LayoutError> {
-        let coal_a = self.coalesce()?;
+    fn compose_axes(&self, rhs: &Self, used: &mut [u64]) -> Result<Self, LayoutError> {
         let mut out = Vec::new();
         let mut i = 0;
         let mut error = None;
         while i < rhs.modes.len() && error.is_none() {
-            let m = rhs.modes[i];
-            match coal_a.compose_mode(m.shape, m.stride) {
-                Ok(piece) => out.extend_from_slice(&piece),
-                Err(why) => error = Some(why),
-            }
+            if let Err(why) = self.compose_mode(rhs.modes[i], used, &mut out) { error = Some(why); }
             i += 1;
         }
         if let Some(why) = error { return Err(why); }
-        Self::new(out)?.coalesce()
+        Self { modes: out }.coalesce()
     }
 
-    /// CuTe logical divide `A / B = (A ∘ B, A ∘ complement(B, size(A)))`.
+    /// CuTe composition with the first mode varying fastest.
+    pub fn compose(&self, rhs: &Self) -> Result<Self, LayoutError> {
+        let base = self.coalesce()?;
+        let mut used = vec![0; base.modes.len()];
+        base.compose_axes(rhs, &mut used)
+    }
+
+    /// Compose both halves of a divide against the same digit spans.
     pub fn logical_divide(&self, tiler: &Self) -> Result<(Self, Self), LayoutError> {
-        let total = self.size()?;
-        let comp = tiler.complement(total)?;
-        let tile_part = self.compose(tiler)?;
-        let rest_part = self.compose(&comp)?;
-        Ok((tile_part, rest_part))
+        let base = self.coalesce()?;
+        let comp = tiler.complement(base.size()?)?;
+        let mut used = vec![0; base.modes.len()];
+        let tile = base.compose_axes(tiler, &mut used)?;
+        let rest = base.compose_axes(&comp, &mut used)?;
+        Ok((tile, rest))
     }
 
     /// CuTe logical product `A * B = (A, complement(A, size(A) * cosize(B)) ∘ B)`.
@@ -515,25 +531,30 @@ impl FlatLayout {
     /// `end` modes exactly `distance`? Bound the last coordinate
     /// difference by the span of all remaining modes. Both signs of
     /// that difference are possible. No coordinate array is needed.
-    fn reaches(modes: &[Mode], end: usize, span: u64, distance: u64) -> bool {
+    fn reaches(modes: &[Mode], end: usize, span: u64, distance: u64, range: Option<(u64, u64)>) -> bool {
         if distance == 0 { return true; }
         if end == 0 || distance > span { return false; }
         let next = end - 1;
         let mode = modes[next];
         if next == 0 { return distance.is_multiple_of(mode.stride); }
         let rest = span - (mode.shape - 1) * mode.stride;
-        let low = distance.saturating_sub(rest).div_ceil(mode.stride);
-        let high = (distance.saturating_add(rest) / mode.stride).min(mode.shape - 1);
-        let mut delta = low;
-        let mut found = false;
-        while delta <= high && !found {
-            let offset = delta * mode.stride;
-            found = Self::reaches(modes, next, rest, distance.abs_diff(offset))
-                || (offset > 0 && offset <= rest && distance <= rest - offset
-                    && Self::reaches(modes, next, rest, distance + offset));
-            delta += 1;
+        let (low, high) = match range {
+            Some(bounds) => bounds,
+            None => (
+                distance.saturating_sub(rest).div_ceil(mode.stride),
+                (distance.saturating_add(rest) / mode.stride).min(mode.shape - 1),
+            ),
+        };
+        if low > high { return false; }
+        if low != high {
+            let middle = low + (high - low) / 2;
+            return Self::reaches(modes, end, span, distance, Some((low, middle)))
+                || Self::reaches(modes, end, span, distance, Some((middle + 1, high)));
         }
-        found
+        let offset = low * mode.stride;
+        Self::reaches(modes, next, rest, distance.abs_diff(offset), None)
+            || (offset > 0 && offset <= rest && distance <= rest - offset
+                && Self::reaches(modes, next, rest, distance + offset, None))
     }
 
     /// Two coordinates collide exactly when their last differing mode
@@ -573,7 +594,7 @@ impl FlatLayout {
         let mut delta = 1;
         let mut found = false;
         while delta <= last && !found {
-            found = Self::reaches(modes, at, span, delta * mode.stride);
+            found = Self::reaches(modes, at, span, delta * mode.stride, None);
             delta += 1;
         }
         found
@@ -843,20 +864,21 @@ impl Layout {
 
     /// Composes `self ∘ rhs` (preserving top-level tuple structure of `rhs` when mode-wise).
     pub fn compose(&self, rhs: &Self) -> Result<Self, LayoutError> {
-        let a_flat = self.flatten()?;
+        let a_flat = self.flatten()?.coalesce()?;
+        let mut used = vec![0; a_flat.modes.len()];
         match (&rhs.shape, &rhs.stride) {
             (IntTuple::Tuple(rs), IntTuple::Tuple(rd)) => {
                 let mut out_s = Vec::with_capacity(rs.len());
                 let mut out_d = Vec::with_capacity(rd.len());
                 for (s, d) in rs.iter().zip(rd.iter()) {
                     let sub_rhs = Self::new(s.clone(), d.clone())?;
-                    let sub_res = Self::from_flat(&a_flat.compose(&sub_rhs.flatten()?)?)?;
+                    let sub_res = Self::from_flat(&a_flat.compose_axes(&sub_rhs.flatten()?, &mut used)?)?;
                     out_s.push(sub_res.shape);
                     out_d.push(sub_res.stride);
                 }
                 Self::new(IntTuple::Tuple(out_s), IntTuple::Tuple(out_d))
             }
-            _ => Self::from_flat(&a_flat.compose(&rhs.flatten()?)?),
+            _ => Self::from_flat(&a_flat.compose_axes(&rhs.flatten()?, &mut used)?),
         }
     }
 
@@ -1001,8 +1023,6 @@ mod tests {
         let mat = FlatLayout::compact_row_major(&[16, 32]).unwrap();
         // Strided 4x8 sub-tile sampling every 2nd row and every 4th col:
         // flat domain index of (r, c) in mat is `r + 16*c` (colex):
-        // Wait: in colex flat index, mode 0 is rows (extent 16), mode 1 is cols (extent 32),
-        // so `(r, c)` has flat index `r + 16*c`.
         let sub = FlatLayout::new(vec![
             Mode { shape: 4, stride: 2 },
             Mode { shape: 8, stride: 64 },
@@ -1013,6 +1033,35 @@ mod tests {
             let lhs = comp.crd2idx(i).unwrap();
             let rhs = mat.crd2idx(sub.crd2idx(i).unwrap()).unwrap();
             assert_eq!(lhs, rhs, "compose mismatch at {i}");
+        }
+    }
+
+    #[test]
+    fn composition_carries_across_tuple_axes() {
+        let base = FlatLayout::new(vec![Mode { shape: 6, stride: 1 }, Mode { shape: 2, stride: 8 }]).unwrap();
+        let b = FlatLayout::new(vec![Mode { shape: 3, stride: 2 }, Mode { shape: 2, stride: 3 }]).unwrap();
+        let nested = Layout::from_flat(&base).unwrap();
+        assert_eq!(base.compose(&b), Err(LayoutError::IndivisibleCompose));
+        assert_eq!(nested.compose(&Layout::from_flat(&b).unwrap()), Err(LayoutError::IndivisibleCompose));
+        for step in 1..12 {
+            let samples = FlatLayout::new(vec![Mode { shape: 2, stride: step }]).unwrap();
+            let selected = base.compose(&samples).unwrap();
+            assert_eq!(selected.crd2idx(1), base.crd2idx(step));
+        }
+        for a in 1..6 {
+            for b in 1..=11 - a {
+                let sample = FlatLayout::new(vec![Mode { shape: 2, stride: a }, Mode { shape: 2, stride: b }]).unwrap();
+                let sum = base.crd2idx(a).unwrap() + base.crd2idx(b).unwrap();
+                let result = base.compose(&sample);
+                if sum == base.crd2idx(a + b).unwrap() {
+                    let composition = result.unwrap();
+                    for index in 0..4 {
+                        assert_eq!(composition.crd2idx(index), base.crd2idx(sample.crd2idx(index).unwrap()));
+                    }
+                } else {
+                    assert_eq!(result, Err(LayoutError::IndivisibleCompose));
+                }
+            }
         }
     }
 
