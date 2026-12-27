@@ -82,7 +82,14 @@ pub trait Peers: Send + Sync {
 
     /// What each device of `group` gave, its own included, once all of them have called this as often. An error where
     /// one of them never will.
-    fn gather(&self, group: &[u32], mine: Vec<u8>) -> Result<Vec<Arc<Vec<u8>>>, Error>;
+    fn gather(&self, group: &[u32], mine: Vec<u8>) -> Result<Vec<Arc<Vec<u8>>>, Error> {
+        self.gather_at(group, None, mine)
+    }
+
+    /// An interpreted exchange is identified by its result in the
+    /// program. Different branches can otherwise rendezvous at the
+    /// same ordinal and silently combine unrelated tensors.
+    fn gather_at(&self, group: &[u32], result: Option<usize>, mine: Vec<u8>) -> Result<Vec<Arc<Vec<u8>>>, Error>;
 }
 
 /// Where threads, each for one device of a program, give each other bytes.
@@ -101,6 +108,7 @@ struct Meetings {
 }
 
 struct Meeting {
+    result: Option<usize>,
     /// What each has given so far, by its place in the group.
     given: Vec<Option<Arc<Vec<u8>>>>,
     /// How many are still to take what all have given.
@@ -199,7 +207,7 @@ impl Peers for Peer<'_> {
         self.own
     }
 
-    fn gather(&self, group: &[u32], mine: Vec<u8>) -> Result<Vec<Arc<Vec<u8>>>, Error> {
+    fn gather_at(&self, group: &[u32], result: Option<usize>, mine: Vec<u8>) -> Result<Vec<Arc<Vec<u8>>>, Error> {
         let mut met = self.met.lock().unwrap_or_else(PoisonError::into_inner);
         let times = met.entry(group.to_vec()).or_default();
         let key = (group.to_vec(), *times);
@@ -208,8 +216,11 @@ impl Peers for Peer<'_> {
         let place = group.iter().position(|device| *device == self.own);
         let place = place.ok_or_else(|| Error::internal("a device meets a group that it is not in"))?;
         let mut state = self.room.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let new = || Meeting { given: vec![None; group.len()], left: group.len() };
+        let new = || Meeting { result, given: vec![None; group.len()], left: group.len() };
         let meeting = state.meetings.entry(key.clone()).or_insert_with(new);
+        if meeting.result != result {
+            return Err(Error::invalid(format!("ranks in {group:?} reached different exchanges in the same round")));
+        }
         meeting.given[place] = Some(Arc::new(mine));
         if meeting.given.contains(&None) {
             state.rest();

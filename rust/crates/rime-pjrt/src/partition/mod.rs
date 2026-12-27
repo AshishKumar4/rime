@@ -28,7 +28,7 @@ use crate::frames::{visit, within};
 use crate::options::Options;
 use crate::number::Element;
 use crate::program::{Composite, Literal, Node, Op, Program, Shape};
-use crate::sharding::{Grid, Sharding, Split, device, moved};
+use crate::sharding::{Basis, Grid, Sharding, Split, device, moved};
 use choose::{Again, Layout, Open};
 pub(crate) use choose::{SOME, Speeds, sent_at_start};
 
@@ -40,6 +40,9 @@ pub(crate) struct Local {
     pub(crate) outputs: Vec<Option<Split>>,
     /// Loops and branches whose condition is the same on all devices because the program says so, by their first body.
     pub(crate) shared: BTreeSet<usize>,
+    /// Unannotated inputs of an already partitioned program can differ
+    /// on every device even though their shapes agree.
+    pub(crate) local_inputs: BTreeSet<usize>,
     /// Whether something made before a loop is exchanged once for all of its turns, where it could be in each instead.
     pub(crate) hoists: bool,
 }
@@ -62,12 +65,26 @@ pub(crate) fn partition(
         }
         take_apart(&mut program, &places);
     }
-    let moved = one_order(&mut program);
-    let mut grid = grid(&program)?;
+    let per_rank = rank_operations(&program, program.main().body);
+    let mut local_inputs = BTreeSet::new();
+    if per_rank {
+        for (i, p) in program.main().params.iter().enumerate() {
+            if p.sharding.is_none() { local_inputs.insert(i); }
+        }
+    }
+    let mut moved = one_order(&mut program);
+    let mut grid = match grid(&program) {
+        Some(grid) => grid,
+        None => {
+            moved.refine(&mut program)?;
+            grid(&program).expect("all axes consist of the same prime digits")
+        }
+    };
     let speeds = Speeds::of(device, &program.links);
     let open = Open { inputs: &|nth| options.inputs.has(nth), outputs: &|nth| options.outputs.has(nth) };
     let layout = loop {
         let mut layout = Layout::new(&program, &grid, &open)?;
+        if per_rank { layout.rank_local(&program, &grid, &local_inputs, &moved)?; }
         match layout.settle(&grid, &speeds, hoist) {
             Ok(()) => break layout,
             Err(Again::Axis(axis, size)) => grid.divide(axis, size),
@@ -76,15 +93,38 @@ pub(crate) fn partition(
     };
     let split = |class: &usize| {
         let held = &layout.classes[*class].held;
-        grid.split(&held.dims, &held.shares.keys().copied().collect::<Vec<_>>())
+        let mut shares = held.shares.keys().copied().collect::<Vec<_>>();
+        if let Some(local) = layout.contributions.get(class) {
+            shares.extend_from_slice(local);
+            shares.sort_unstable();
+        }
+        grid.split(&held.dims, &shares)
     };
     let args = program.bodies[program.main().body].args.iter().map(|arg| layout.of[arg]);
     let mut inputs: Vec<Option<Split>> = args.map(|class| split(&class)).collect();
     let mut outputs: Vec<Option<Split>> = layout.results.iter().map(split).collect();
+    moved.results.retain(|(nth, theirs)| {
+        if !layout.local_results.contains_key(&layout.results[*nth]) { return true; }
+        if let Some(split) = &mut outputs[*nth] {
+            split.reorder(&moved.order, theirs);
+        }
+        false
+    });
     let hoists = layout.hoists();
-    let (mut program, shared) = lower::lower(&program, &layout, &grid)?;
+    let (mut program, shared) = lower::lower(&program, &layout, &grid, per_rank)?;
     moved.place(&mut program, &mut inputs, &mut outputs);
-    Ok(Local { program, inputs, outputs, shared, hoists })
+    Ok(Local { program, inputs, outputs, shared, local_inputs, hoists })
+}
+
+/// A manual region already defines its own per-rank boundary. Native
+/// StableHLO can express the same operations directly in the entry
+/// point, including in loops and branches.
+fn rank_operations(program: &Program, body: usize) -> bool {
+    program.bodies[body].nodes.iter().any(|node| match &node.op {
+        Op::Exchange(_) | Op::PartitionId => true,
+        Op::Manual { .. } => false,
+        op => op.bodies().into_iter().any(|nested| rank_operations(program, nested)),
+    })
 }
 
 /// The arguments and results that the caller has over the program's devices in another order than the program's
@@ -96,6 +136,59 @@ struct Moved {
 }
 
 impl Moved {
+    fn result_order(&self, nth: usize, to_caller: bool) -> Vec<u32> {
+        let Some((_, theirs)) = self.results.iter().find(|(i, _)| *i == nth) else { return Vec::new() };
+        let (from, to) = if to_caller { (&self.order, theirs) } else { (theirs, &self.order) };
+        let mut order = vec![0; from.len()];
+        for (&a, &b) in from.iter().zip(to) { order[a as usize] = b; }
+        order
+    }
+
+    /// Factor each independent declaration, preserving the original
+    /// caller order when an earlier normalization already moved it.
+    fn refine(&mut self, program: &mut Program) -> Result<(), Error> {
+        let count = program.partitions;
+        let reorder = |nth, s: &mut Sharding, moves: &mut Vec<(usize, Vec<u32>)>| -> Result<(), Error> {
+            let basis = Basis::new(count, s.axes())?;
+            let old = moves.iter().position(|(slot, _)| *slot == nth);
+            let before = old.map_or(&self.order, |at| &moves[at].1);
+            let theirs = basis.devices(before, count);
+            basis.rewrite(s, &self.order);
+            if let Some(at) = old { moves.swap_remove(at); }
+            if theirs != self.order { moves.push((nth, theirs)); }
+            Ok(())
+        };
+        let main = &mut program.functions[program.main];
+        for (nth, param) in main.params.iter_mut().enumerate() {
+            if let Some(s) = &mut param.sharding { reorder(nth, s, &mut self.params)?; }
+        }
+        for (nth, out) in main.results.iter_mut().enumerate() {
+            if let Some(s) = out { reorder(nth, s, &mut self.results)?; }
+        }
+        // Manual inputs and outputs share one coordinate system. Play
+        // their device identities and rank groups through that same map.
+        for body in live(program) {
+            for nth in 0..program.bodies[body].nodes.len() {
+                match &mut program.bodies[body].nodes[nth].op {
+                    Op::Constrain(s) => Basis::new(count, s.axes())?.rewrite(s, &self.order),
+                    Op::Manual { inputs, outputs, manual, body: inside } => {
+                        let axes = inputs.iter().chain(&*outputs).flat_map(Sharding::axes);
+                        let basis = Basis::new(count, axes.chain(manual.iter().copied()))?;
+                        let theirs = basis.devices(&order_of(inputs, outputs), count);
+                        *manual = basis.axes(manual);
+                        for s in inputs.iter_mut().chain(outputs) { basis.rewrite(s, &self.order); }
+                        let inside = *inside;
+                        if theirs != self.order {
+                            play_between(program, inside, &theirs, &self.order);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Has each argument and result of local `program` that the caller has in another order of the devices be as it
     /// has them: split so, its parts moved to where the program has them as it starts, and back as it ends.
     fn place(&self, program: &mut Program, inputs: &mut [Option<Split>], outputs: &mut [Option<Split>]) {
@@ -149,7 +242,7 @@ impl Split {
 /// them in an order that shares no axes with it, the same axes are taken of the first mesh's numbers, which only says
 /// where parts are: those of arguments and results are moved there and back as the program starts and ends
 /// ([`Moved`]). What devices do by themselves over such a mesh is done by the device of each number in the first mesh,
-/// for the device of that number in its own, which it plays ([`play`]); outer ones first, as an inner one is then over
+/// for the device of that number in its own, which it plays ([`play_between`]); outer ones first, as an inner one is then over
 /// the devices that play its own.
 fn one_order(program: &mut Program) -> Moved {
     // One that names no axes is for devices in any order.
@@ -197,16 +290,14 @@ fn one_order(program: &mut Program) -> Moved {
                         // Its axes are of the numbers of the first mesh, whose device of each plays that of its own.
                         None => {
                             inputs.iter_mut().chain(outputs.iter_mut()).for_each(|sharding| sharding.devices.clone_from(&order));
-                            let mut plays = vec![0; devices as usize];
-                            every(&theirs).into_iter().zip(&given.order).for_each(|(theirs, ours)| plays[theirs as usize] = *ours);
-                            played = Some((*inside, plays));
+                            played = Some((*inside, every(&theirs)));
                         }
                     }
                 }
                 _ => {}
             }
-            if let Some((inside, plays)) = played {
-                play(program, inside, &plays);
+            if let Some((inside, theirs)) = played {
+                play_between(program, inside, &theirs, &given.order);
             }
         }
     }
@@ -228,8 +319,10 @@ pub(super) fn live(program: &Program) -> Vec<usize> {
 /// Has what devices do in `body`, and within it, be done by those that play them: `plays` has, by device, the one that
 /// does what it did. They exchange with each other's players and in their places in groups, are split as their mesh says
 /// of those, and the number of each is that of the one it plays.
-fn play(program: &mut Program, body: usize, plays: &[u32]) {
+fn play_between(program: &mut Program, body: usize, theirs: &[u32], ours: &[u32]) {
     let devices = program.partitions;
+    let mut plays = vec![0; devices as usize];
+    for (&theirs, &ours) in theirs.iter().zip(ours) { plays[theirs as usize] = ours; }
     let mut played = vec![0u32; plays.len()];
     plays.iter().enumerate().for_each(|(device, player)| played[*player as usize] = device as u32);
     let table: Vec<u8> = played.iter().flat_map(|device| device.to_le_bytes()).collect();
@@ -301,7 +394,7 @@ fn said(program: &Program) -> Vec<&Sharding> {
 }
 
 /// The axes of all shardings that `program` has.
-fn grid(program: &Program) -> Result<Grid, Error> {
+fn grid(program: &Program) -> Option<Grid> {
     let nodes = live(program).into_iter().flat_map(|body| &program.bodies[body].nodes);
     let manual = nodes.filter_map(|node| if let Op::Manual { manual, .. } = &node.op { Some(manual) } else { None });
     Grid::new(program.partitions, said(program), manual.flatten().copied())

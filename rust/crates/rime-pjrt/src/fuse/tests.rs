@@ -216,7 +216,7 @@ fn steps(
                 if what.kind == Kind::RaggedAllToAll {
                     let of: Vec<&Shape> = shapes.iter().collect();
                     let ins: Vec<&[u8]> = ins.iter().map(|bytes| &bytes[..]).collect();
-                    memory[writes[0]] = eval::ragged(what.group(peer.own()), peer, &of, &ins)?;
+                    memory[writes[0]] = eval::ragged(what.group(peer.own()), peer, &of, &ins, None)?;
                     continue;
                 }
                 for ((shape, mine), to) in shapes.iter().zip(&ins).zip(writes) {
@@ -277,11 +277,11 @@ pub(crate) type Held = Vec<Vec<Vec<u8>>>;
 
 /// The results of each device for the arguments of each.
 pub(crate) fn run(compiled: &Compiled, inputs: &Held) -> Held {
-    run_with(compiled, inputs, None)
+    run_with(compiled, inputs, None).expect("results")
 }
 
-fn run_with(compiled: &Compiled, inputs: &Held, transfers: Option<&dyn Transfers>) -> Held {
-    let ended = Room::run(inputs.iter().collect(), |peer, inputs| {
+pub(crate) fn run_with(compiled: &Compiled, inputs: &Held, transfers: Option<&dyn Transfers>) -> Result<Held, Error> {
+    Room::run(inputs.iter().collect(), |peer, inputs| {
         let mut memory = Vec::with_capacity(compiled.tensors.len());
         for tensor in &compiled.tensors {
             memory.push(tensor.content(peer.own())?.unwrap_or_else(|| vec![0xa5; tensor.shape.bytes()]));
@@ -290,8 +290,7 @@ fn run_with(compiled: &Compiled, inputs: &Held, transfers: Option<&dyn Transfers
         steps(compiled, &compiled.steps, &mut memory, &peer, transfers)?;
         viewed(compiled, &compiled.outputs, &mut memory);
         Ok(compiled.outputs.iter().map(|tensor| memory[*tensor].clone()).collect())
-    });
-    ended.expect("results")
+    })
 }
 
 /// Reading a layer's weights consumes a message. Even the plan with the
@@ -341,7 +340,7 @@ fn rematerialization_never_consumes_the_next_message() {
     let inbox = Inbox(Mutex::new(Vec::new()));
     let values: Vec<u8> = (0..128 * 8).flat_map(|i| (i as f32).to_le_bytes()).collect();
     let given = vec![vec![values]];
-    assert_eq!(run_with(&compiled, &given, Some(&inbox)), given);
+    assert_eq!(run_with(&compiled, &given, Some(&inbox)).unwrap(), given);
     assert_eq!(inbox.0.into_inner().unwrap().len(), weights.len());
 }
 
@@ -1267,7 +1266,7 @@ fn conditions_that_may_differ_between_devices_that_meet_are_refused() {
         assert_eq!(val(run(&defined, &inputs)), want);
         match compile(program, &options, &on) {
             Ok(compiled) if matches!(limit, Limit::Agreed) => assert_eq!(val(run(&compiled, &inputs)), want),
-            Err(why) if !matches!(limit, Limit::Agreed) => assert!(why.message.contains("lax.pmax"), "{why}"),
+            Err(why) if !matches!(limit, Limit::Agreed) => assert_eq!(why.code, crate::Code::Unimplemented),
             other => panic!("{limit:?}: {:?}", other.err()),
         }
     }
@@ -2177,20 +2176,23 @@ fn a_loop_updates_its_state_where_it_is() {
     let zero = maker.splat(0, Element::S32, &[], 0);
     let stacked = maker.splat(0, Element::F32, &[rows, 64], 0);
     let sum = maker.splat(0, Element::F32, &[1, 64], 0);
-    let state = [zero, sum, stacked];
+    let state = [zero, sum, stacked, stacked];
     let (condition, turn) = (maker.body(&state), maker.body(&state));
     let counter = maker.program.bodies[condition].args[0];
     let limit = maker.splat(condition, Element::S32, &[], rows as i64);
     let pred = maker.op(condition, Op::Compare(Compare::Lt), &[counter, limit], (Element::Pred, &[]));
     maker.program.bodies[condition].results = vec![pred];
-    let [counter, sum, stacked] = maker.program.bodies[turn].args[..] else { unreachable!("it has three") };
+    let [counter, sum, stacked, previous] = maker.program.bodies[turn].args[..] else { unreachable!("four states") };
     let start = maker.splat(turn, Element::S32, &[], 0);
     let row = maker.op(turn, Op::DynamicSlice, &[xs, counter, start], (Element::F32, &[1, 64]));
     let next = maker.op(turn, Op::Binary(Binary::Maximum), &[sum, row], (Element::F32, &[1, 64]));
     let stacked = maker.op(turn, Op::DynamicUpdateSlice, &[stacked, next, counter, start], (Element::F32, &[rows, 64]));
+    // The first row of the second stack remains zero and must not
+    // alias the first stack, whose first row the loop writes.
     let one = maker.splat(turn, Element::S32, &[], 1);
     let count_up = maker.op(turn, Op::Binary(Binary::Add), &[counter, one], (Element::S32, &[]));
-    maker.program.bodies[turn].results = vec![count_up, next, stacked];
+    let previous = maker.op(turn, Op::DynamicUpdateSlice, &[previous, sum, count_up, start], (Element::F32, &[rows, 64]));
+    maker.program.bodies[turn].results = vec![count_up, next, stacked, previous];
     let results: Vec<Value> = state.iter().map(|value| maker.like(*value)).collect();
     maker.node(0, Op::While { condition, body: turn }, &state, results.clone());
     let program = maker.returns(&results[1..]);
@@ -2200,9 +2202,9 @@ fn a_loop_updates_its_state_where_it_is() {
         Action::Loop { until: Until::Count(30), steps, .. } => Some(steps),
         _ => None,
     });
-    let turns = turns.expect("a loop of 30 turns");
+    turns.expect("a loop of 30 turns");
     let large = |step: &Step| step.writes.iter().any(|tensor| compiled.tensors[*tensor].shape.count() > 64);
-    assert_eq!(count(turns, &|step| matches!(step.action, Action::Copy) && large(step)), 0);
+    assert_eq!(count(&compiled.steps, &|step| matches!(step.action, Action::Copy) && large(step)), 0);
 
     // When only a reduction of the transformed stack escapes, the
     // pointwise transform needs no second stack, even across a cut.
@@ -2210,7 +2212,7 @@ fn a_loop_updates_its_state_where_it_is() {
     let cut = maker.like(scaled);
     maker.node(0, Op::Barrier, &[scaled], vec![cut]);
     let reduced = maker.reduce(0, cut, &[0], Binary::Minimum, 0);
-    let program = maker.returns(&[results[1], reduced]);
+    let program = maker.returns(&[results[1], results[3], reduced]);
     let (compiled, found, want) = both(&program, &mut maker.random);
     assert_eq!(found, want);
     assert!(compiled.workspace < 2 * rows * 64 * 4, "{} bytes of workspace", compiled.workspace);
@@ -3119,7 +3121,7 @@ fn a_whole_slice_gather_ignores_its_indices_even_after_sharding() {
     let mut program = maker.returns(&[y]);
     program.partitions = 2;
     program.functions[0].results[0] = Some(Sharding {
-        dims: vec![Dim { axes: vec![Axis { size: 2, stride: 1 }], open: false }, Dim::default()],
+        dims: vec![Dim { axes: vec![Axis { size: 2, stride: 1 }], ..Dim::default() }, Dim::default()],
         ..Sharding::default()
     });
     let (plan, found, want) = both(&program, &mut maker.random);

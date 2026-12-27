@@ -4497,6 +4497,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
         slots: ChunkSlots { entries: slots_entries, turns: slots_turns, ..ChunkSlots::of(slots_given, slots_held) },
         gated: false,
         readout: ChunkReadout::After,
+        token_tape: false,
         wide: false,
         own: false,
         req: RecurrencePlanRequest {
@@ -4566,6 +4567,7 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
     slots_entries=0,
     slots_turns=0,
     independent=false,
+    token_tape=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
@@ -4593,6 +4595,7 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
     slots_entries: u32,
     slots_turns: u32,
     independent: bool,
+    token_tape: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let io = parse_io_dtype(io_dtype)?;
     let kind = match stage {
@@ -4608,6 +4611,7 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
         requested_chunks: chunks,
         reads,
         slots: ChunkSlots { given: slots_given, held: slots_held, entries: slots_entries, turns: slots_turns, independent },
+        token_tape,
         gated: false,
         readout: ChunkReadout::After,
         wide: false,

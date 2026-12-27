@@ -702,8 +702,44 @@ impl Fuser<'_> {
             }
     }
 
+    /// Shared initial zeros cannot occupy several mutable destinations.
+    /// Give each update its own fill, so placement can initialize the
+    /// destination directly. The source stays a literal for other uses,
+    /// including computations fused into a consumer's loop.
+    fn initial_zeros(&mut self, frame: &mut Frame) {
+        let mut zeros = HashMap::new();
+        for work in &frame.work {
+            if let Doing::Node(Node { op: Op::Constant(literal), results, .. }) = &work.doing
+                && literal.splat && literal.bytes.iter().all(|&byte| byte == 0)
+            {
+                zeros.insert(results[0], 0usize);
+            }
+        }
+        if zeros.is_empty() { return; }
+        for value in frame.work.iter().flat_map(|work| &work.reads).chain(&frame.results) {
+            if let Some(count) = zeros.get_mut(value) { *count += 1; }
+        }
+        zeros.retain(|_, count| *count > 1);
+        if zeros.is_empty() { return; }
+        let mut work = Vec::with_capacity(frame.work.len());
+        for mut next in frame.work.drain(..) {
+            for (_, input) in next.updates() {
+                let value = next.reads[input];
+                if zeros.contains_key(&value) {
+                    let Shape { element, dims } = self.shape(value).clone();
+                    let initial = self.value(element, dims);
+                    next.reads[input] = initial;
+                    work.push(Work { reads: vec![], writes: vec![initial], doing: Doing::Zero });
+                }
+            }
+            work.push(next);
+        }
+        frame.work = work;
+    }
+
     /// Makes loops of what is left of `frame`'s operations, and of the frames in it.
-    pub(crate) fn frame(&mut self, frame: Frame) -> Frame {
+    pub(crate) fn frame(&mut self, mut frame: Frame) -> Frame {
+        self.initial_zeros(&mut frame);
         let Frame { args, work, results } = frame;
         let work = work.into_iter().map(|mut work| {
             work.doing = match work.doing {

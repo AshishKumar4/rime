@@ -1237,8 +1237,8 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
             }
             let regs: Vec<String> = (0..32u32).map(|c| format!("%f{c}")).collect();
             emit_thread_block_quantize_store(
-                body, &regs, GemmOutputDType::MxFp8, req.tiled_scales,
-                "%rd_out", "%rd_os", None, element.stored, "%r_gcol", "%r_ldo", req.accurate,
+                body, &regs, GemmOutputDType::MxFp8, req.tiled_scales, req.accurate,
+                "%rd_out", "%rd_os", None, element.stored, "%r_gcol", "%r_ldo",
             );
             store_kept(body, hooked, element.stored, 32, &format!("Q{cc}"));
             body.push(format!("L_EPQ_{cc}:"));
@@ -1271,8 +1271,8 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
             }
             let regs: Vec<String> = (0..16u32).map(|c| format!("%f{c}")).collect();
             emit_thread_block_quantize_store(
-                body, &regs, GemmOutputDType::NvFp4, req.tiled_scales,
-                "%rd_out", "%rd_os", out_tscale, element.stored, "%r_gcol", "%r_ldo", req.accurate,
+                body, &regs, GemmOutputDType::NvFp4, req.tiled_scales, req.accurate,
+                "%rd_out", "%rd_os", out_tscale, element.stored, "%r_gcol", "%r_ldo",
             );
             store_kept(body, hooked, element.stored, 16, &format!("Q{cc}"));
             body.push(format!("L_EPQ_{cc}:"));
@@ -1319,8 +1319,8 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
                 body.push(format!("@!%p_store bra L_EPSWQ_{p}_{b};"));
                 let regs: Vec<String> = (0..blk_elems).map(|c| format!("%f{c}")).collect();
                 emit_thread_block_quantize_store(
-                    body, &regs, req.output_dtype, req.tiled_scales,
-                    "%rd_out", "%rd_os", out_tscale, element.stored, "%r_gcol", "%r_ldo", req.accurate,
+                    body, &regs, req.output_dtype, req.tiled_scales, req.accurate,
+                    "%rd_out", "%rd_os", out_tscale, element.stored, "%r_gcol", "%r_ldo",
                 );
                 store_kept(body, hooked, element.stored, blk_elems, &format!("SWQ_{p}_{b}"));
                 body.push(format!("L_EPSWQ_{p}_{b}:"));

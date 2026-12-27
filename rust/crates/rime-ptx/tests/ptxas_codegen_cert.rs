@@ -49,15 +49,15 @@ use rime_ptx::codegen::reduction::{
     ReductionEpilogue, ReductionIoDType, ReductionKind, ReductionSpec, emit_reduction_kernel,
 };
 use rime_ptx::codegen::rows::{
-    BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GateActivation, GateForm,
-    GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind,
-    MixedSourcesSpec, PrefixScanOp, ResidualMode, RouterSpec, RowChainOp, RowChainReduce,
-    RowChainSpec, RowNormEpilogue, RowNormKind, RowNormSpec, SinkhornSpec, StreamMixKind,
-    SwigluLayout, SwigluSpec, TopKMaskSpec, emit_block_quantize_ptx,
-    emit_chunked_prefix_scan_ptx, emit_gather_row_ptx, emit_mhc_collapsed_norm_ptx,
-    emit_mhc_stream_mix_ptx, emit_mixed_sources_ptx, emit_router_ptx, emit_row_chain_ptx,
-    emit_row_norm_bwd_ptx, emit_row_norm_fwd_ptx, emit_sinkhorn_ptx, emit_swiglu_ptx,
-    emit_top_k_mask_ptx,
+    BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, ChunkedPrefixScanSpec,
+    GateActivation, GateForm, GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec,
+    MixedSourcesKind, MixedSourcesSpec, PrefixScanOp, ResidualMode, RouterSpec, RowChainOp,
+    RowChainReduce, RowChainSpec, RowNormEpilogue, RowNormKind, RowNormSpec, SinkhornSpec,
+    StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec, emit_block_quantize_ptx,
+    emit_block_quantize_ptx_with_options, emit_chunked_prefix_scan_ptx, emit_gather_row_ptx,
+    emit_mhc_collapsed_norm_ptx, emit_mhc_stream_mix_ptx, emit_mixed_sources_ptx, emit_router_ptx,
+    emit_row_chain_ptx, emit_row_norm_bwd_ptx, emit_row_norm_fwd_ptx, emit_sinkhorn_ptx,
+    emit_swiglu_ptx, emit_top_k_mask_ptx,
 };
 use rime_ptx::ptxas::{
     assemble_ptx, fingerprint_ptxas, ptxas_scratch_dir, ptxas_supports_target,
@@ -1282,7 +1282,11 @@ ptxas: &Path, version: Version) -> Report {
             if !ptxas_supports_target(version, sm) {
                 continue;
             }
-            for (grad_tag, split_grads, stages) in [("split_grads", true, 1u32), ("bf16", false, 2u32)] {
+            for (grad_tag, split_grads, accurate, uses_pdl, stages) in [
+                ("split_grads", true, false, false, 1u32),
+                ("split_grads_acc", true, true, true, 1u32),
+                ("bf16", false, false, false, 2u32),
+            ] {
                 for (mode_tag, direction, deterministic) in [
                     ("1pass", AttentionDirection::BackwardDkvDq, false),
                     ("dkv", AttentionDirection::BackwardDkvDq, true),
@@ -1302,8 +1306,8 @@ ptxas: &Path, version: Version) -> Report {
                         cluster_ctas: 1,
                         allow_nonportable_cluster: false,
                         uses_cta_group_2: false,
-                        uses_pdl: false,
-                        mask: AttentionMask::Full,
+                        uses_pdl,
+                        mask: AttentionMask::Causal,
                         softcap: false,
                         gqa_ratio: 4,
                         swizzle: SwizzleMode::B128,
@@ -1318,6 +1322,7 @@ ptxas: &Path, version: Version) -> Report {
                             }),
                             deterministic,
                             split_grads,
+                            accurate,
                             ..AttentionSurface::default()
                         },
                         kv_splits: 1,
@@ -1326,6 +1331,85 @@ ptxas: &Path, version: Version) -> Report {
                     let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
                     check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
                 }
+            }
+            // Default zero-SMEM coalesced warp-per-row gated `attention_delta` at `D=256` + Hopper `128x64 st=2`
+            // packed-document forward with SMEM `key_ids` cache and uniform-doc fast path.
+            for (delta_tag, split_grads) in [("bf16", false), ("f32", true)] {
+                let label = format!("attn_delta_vec_gated_{delta_tag}_d256_{sm_tag}");
+                let spec = AttentionCodegenSpec {
+                    symbol: format!("rime_{label}"),
+                    target_sm: sm,
+                    direction: AttentionDirection::BackwardDkvDq,
+                    dtype: MmaDType::Bf16,
+                    block_q: 64,
+                    block_kv: 64,
+                    head_dim: 256,
+                    value_dim: 256,
+                    stages: 1,
+                    cluster_ctas: 1,
+                    allow_nonportable_cluster: false,
+                    uses_cta_group_2: false,
+                    uses_pdl: true,
+                    mask: AttentionMask::Causal,
+                    softcap: false,
+                    gqa_ratio: 4,
+                    swizzle: SwizzleMode::B128,
+                    surface: AttentionSurface {
+                        layout: AttentionLayout::Bshd,
+                        heads: 16,
+                        gate: Some(Gate { act: GateAct::Sigmoid, per_head: false, scale: 1.0f32.to_bits(), keeps_ungated: false }),
+                        delta: true,
+                        delta_products: false,
+                        dq_only: true,
+                        split_grads,
+                        ..AttentionSurface::default()
+                    },
+                    kv_splits: 1,
+                    packed_heads: 1,
+                };
+                let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+                assert_eq!(generated.smem_bytes, 0, "{label} must use zero SMEM");
+                assert_eq!(generated.tmem_columns, 0, "{label} must use zero TMEM");
+                check_clean_cubin(&label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
+            }
+            if sm == TargetSm::Sm90a {
+                let label = "attn_fwd_d256_128x64_st2_packed_sm90a";
+                let spec = AttentionCodegenSpec {
+                    symbol: format!("rime_{label}"),
+                    target_sm: sm,
+                    direction: AttentionDirection::Forward,
+                    dtype: MmaDType::Bf16,
+                    block_q: 128,
+                    block_kv: 64,
+                    head_dim: 256,
+                    value_dim: 256,
+                    stages: 2,
+                    cluster_ctas: 1,
+                    allow_nonportable_cluster: false,
+                    uses_cta_group_2: false,
+                    uses_pdl: true,
+                    mask: AttentionMask::Causal,
+                    softcap: false,
+                    gqa_ratio: 4,
+                    swizzle: SwizzleMode::B128,
+                    surface: AttentionSurface {
+                        layout: AttentionLayout::Bshd,
+                        heads: 8,
+                        spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
+                        gate: Some(Gate { act: GateAct::Sigmoid, per_head: false, scale: 1.0f32.to_bits(), keeps_ungated: true }),
+                        query_prologue: Some(QueryPrologue {
+                            norm_eps: Some(1e-6f32.to_bits()),
+                            rope: Some(Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: false }),
+                            rope_first: false,
+                            keeps: true,
+                        }),
+                        ..AttentionSurface::default()
+                    },
+                    kv_splits: 1,
+                    packed_heads: 1,
+                };
+                let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
+                check_clean_cubin(label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
             }
             // Blackwell 128x64 `split_bf16_128` ping-pong + `dq_asym` (`2*K + 1*V` + TMEM `dS`) at `D=256`.
             if sm == TargetSm::Sm100a {
@@ -2260,6 +2344,43 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                 &scratch,
                 &mut report,
             );
+            for (label, accurate, transpose) in [
+                ("rows_nvfp4_slices_tiled_fast", false, false),
+                ("rows_nvfp4_slices_tiled_acc", true, true),
+            ] {
+                let fp4_sl = emit_block_quantize_ptx_with_options(
+                    BlockQuantizeSpec {
+                        target_sm: sm,
+                        io_dtype: ReductionIoDType::F32,
+                        format: BlockQuantFormat::NvFp4,
+                        transpose,
+                        tiled_scales: true,
+                        dual_orientation: false,
+                        tiled_scales_col: false,
+                        batched: false,
+                        has_live: true,
+                        rounded_to: None,
+                        dynamic_tensor_scale: true,
+                        fused_gated_swiglu: false,
+                        keep_activation: false,
+                        accurate,
+                        uses_pdl: pdl,
+                        threads_per_block: 128,
+                    },
+                    BlockQuantizeOptions { slices: &[0, 1, 0], ..Default::default() },
+                    NvidiaTargetFacts::for_sm(sm).unwrap(),
+                )
+                .unwrap();
+                check_clean_cubin(
+                    label,
+                    &fp4_sl,
+                    sm,
+                    &fp4_sl.module.kernels[0].name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
+            }
         }
     }
     report
@@ -2374,6 +2495,28 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &nvfp4,
                 sm,
                 &nvfp4.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+
+            let nvfp4_acc = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
+            req: GemmPlanRequest {
+                dtype: MmaDType::Bf16,
+                scale_mode: GemmScaleMode::None,
+                output_dtype: GemmOutputDType::NvFp4,
+                epilogue: GemmEpilogue::Plain,
+                tiled_scales: true,
+                accurate: true,
+                ..base_req
+            },
+            b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_blackwell_nvfp4_tiled_acc",
+                &nvfp4_acc,
+                sm,
+                &nvfp4_acc.module.kernels[0].name,
                 ptxas,
                 &scratch,
                 &mut report,
@@ -4290,6 +4433,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                 slots: ChunkSlots::NONE,
                 gated: false,
                 readout: ChunkReadout::After,
+                token_tape: false,
                 wide: false,
                 own: false,
                 req: RecurrencePlanRequest { decay, ..cbwd_base },
@@ -4315,6 +4459,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             slots: ChunkSlots::NONE,
             gated: false,
             readout: ChunkReadout::After,
+            token_tape: false,
             wide: false,
             own: false,
             req: RecurrencePlanRequest {
@@ -4345,6 +4490,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             slots: ChunkSlots::NONE,
             gated: false,
             readout: ChunkReadout::After,
+            token_tape: false,
             wide: false,
             own: false,
             req: RecurrencePlanRequest { kind, has_state_in: states, has_state_out: states, ..cbwd_base },

@@ -11,7 +11,7 @@ use crate::fuse::tests::{B200, Held, Maker, run};
 use crate::number::{Element, Number};
 use crate::options::{Options, Which};
 use crate::program::{
-    Along, Binary, Compare, Composite, Dot, Function, Gather, Literal, Op, Program, Scatter, Shape, Space, Unary, Value,
+    Along, Binary, Compare, Composite, Dot, Function, Gather, Literal, Node, Op, Program, Scatter, Shape, Space, Unary, Value,
 };
 use crate::sharding::{Axis, Dim, Grid, Sharding, Split};
 
@@ -53,7 +53,7 @@ fn some_sharding(maker: &mut Maker, dims: &[u64], even: bool) -> Sharding {
         let fits = !meets && (size.is_multiple_of(count) || !even) && maker.random.below(3) > 0;
         let axes = if fits { axes.to_vec() } else { Vec::new() };
         free.extend(&axes);
-        found.push(Dim { axes, open: maker.random.below(3) == 0 });
+        found.push(Dim { axes, open: maker.random.below(3) == 0, priority: 0 });
     }
     let devices = if maker.random.below(3) == 0 { turned() } else { ORDER.to_vec() };
     Sharding { devices, ..over(found) }
@@ -225,7 +225,7 @@ fn dot(batch: &[(usize, usize)], contract: &[(usize, usize)]) -> Op {
 }
 
 fn along(axes: &[Axis]) -> Dim {
-    Dim { axes: axes.to_vec(), open: false }
+    Dim { axes: axes.to_vec(), ..Dim::default() }
 }
 
 const DATA: Axis = Axis { stride: 2, size: 4 };
@@ -280,6 +280,217 @@ fn meshes_may_have_the_devices_in_another_order() {
     let mut swapped = ORDER.to_vec();
     swapped.swap(0, 7);
     assert!(matches!(compiled(swapped, Axis { stride: 4, size: 2 })[..], [Kind::Permute(_)]));
+}
+
+/// The same six devices, arranged as rows of three on the way in
+/// and rows of two on the way out. Check the actual part delivered to
+/// each rank, including when none of the physical ranks are in order.
+#[test]
+fn crossing_mesh_boundaries_preserve_the_callers_tiles() {
+    let tiles = |devices, stride| Sharding {
+        devices,
+        dims: vec![along(&[Axis { stride, size: 6 / stride }]), along(&[Axis { stride: 1, size: stride }])],
+        ..Sharding::default()
+    };
+    let words = |rows: u32, columns: u32, tile: u32, scale: u32| {
+        let x = tile / columns * (6 / rows);
+        let y = tile % columns * (6 / columns);
+        (0..6 / rows).flat_map(move |r| (0..6 / columns).map(move |c| scale * ((r + x) * 6 + c + y)))
+            .flat_map(u32::to_le_bytes).collect::<Vec<_>>()
+    };
+    let mut maker = Maker::new(1);
+    let x = maker.param(Element::U32, &[6, 6]);
+    let y = maker.op(0, Op::Binary(Binary::Add), &[x, x], (Element::U32, &[6, 6]));
+    let mut program = maker.returns(&[y]);
+    program.partitions = 6;
+    program.functions[0].params[0].sharding = Some(tiles(Vec::new(), 3));
+    let input = (0..6).map(|i| vec![words(2, 3, i, 1)]).collect();
+    for order in [vec![0, 1, 2, 3, 4, 5], vec![3, 0, 5, 1, 4, 2]] {
+        program.functions[0].results[0] = Some(tiles(order.clone(), 2));
+        let mut expected = vec![vec![]; 6];
+        for (tile, rank) in order.into_iter().enumerate() {
+            expected[rank as usize] = vec![words(3, 2, tile as u32, 2)];
+        }
+        for device in [None, Some(B200)] {
+            let target = Target { devices: (0..6).collect(), device, ..Target::default() };
+            let plan = compile(program.clone(), &Options { partitions: 6, ..Options::default() }, &target).unwrap();
+            assert_eq!(run(&plan, &input), expected);
+        }
+    }
+}
+
+/// Only one of two orthogonal axes fits the two rows. The first
+/// priority places the result, the other input is exchanged.
+#[test]
+fn propagation_respects_each_dimensions_priority() {
+    let mut maker = Maker::new(1);
+    let dims = [2, 4096];
+    let [a, b] = [(); 2].map(|_| maker.param(Element::S32, &dims));
+    let c = maker.op(0, Op::Binary(Binary::Add), &[a, b], (Element::S32, &dims));
+    let mut program = maker.returns(&[c]);
+    program.partitions = 4;
+    let options = Options { partitions: 4, ..anywhere() };
+    for first in [1, 2] {
+        for (param, stride) in program.functions[0].params.iter_mut().zip([1, 2]) {
+            let axis = Axis { stride, size: 2 };
+            let rows = Dim { priority: u64::from(stride != first), ..along(&[axis]) };
+            param.sharding = Some(Sharding { dims: vec![rows, Dim::default()], ..Sharding::default() });
+        }
+        let compiled = check(&program, &options, &mut maker, "prioritized row split");
+        let result = compiled.splits.1[0].as_ref().unwrap();
+        for (rank, tile) in result.places.iter().enumerate() {
+            assert_eq!(tile[0], (rank as u64 / first) % 2);
+        }
+    }
+}
+
+/// Entry points can already describe an SPMD program. Their local
+/// inputs are different, and each group determines its own gather order.
+#[test]
+fn native_rank_operations_use_their_local_inputs() {
+    let mut maker = Maker::new(1);
+    let x = maker.param(Element::U32, &[1]);
+    let id = maker.op(0, Op::PartitionId, &[], (Element::U32, &[]));
+    let device = maker.op(0, Op::Reshape, &[id], (Element::U32, &[1]));
+    let mine = maker.op(0, Op::Binary(Binary::Add), &[x, device], (Element::U32, &[1]));
+    let gather = Exchange { kind: Kind::AllGather { dim: 0 }, groups: vec![vec![3, 0], vec![1, 2]] };
+    let both = maker.op(0, Op::Exchange(gather), &[mine], (Element::U32, &[2]));
+    let mut program = maker.returns(&[both]);
+    program.partitions = 4;
+    let input = (0..4u32).map(|i| vec![(3 * i).to_le_bytes().to_vec()]).collect();
+    let expected = [[12u32, 0], [4, 8], [4, 8], [12, 0]].map(|row| vec![row.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>()]);
+    for device in [None, Some(B200)] {
+        let target = Target { devices: (0..4).collect(), device, ..Target::default() };
+        let plan = compile(program.clone(), &Options { partitions: 4, ..Options::default() }, &target).unwrap();
+        assert_eq!(run(&plan, &input), expected);
+    }
+}
+
+#[test]
+fn native_rank_values_stay_local_until_their_exchange() {
+    let mut maker = Maker::new(1);
+    let shape = (Element::U32, &[128][..]);
+    let [local, tiled] = [(); 2].map(|_| maker.param(shape.0, shape.1));
+    let id = maker.op(0, Op::PartitionId, &[], (Element::U32, &[]));
+    let bias = maker.op(0, Op::Broadcast { dims: vec![] }, &[id], shape);
+    let add = |m: &mut Maker, a, b| m.op(0, Op::Binary(Binary::Add), &[a, b], shape);
+    let groups = vec![vec![0, 1]];
+    let sum = |m: &mut Maker, x| {
+        let what = Exchange { kind: Kind::AllReduce(Binary::Add), groups: groups.clone() };
+        m.op(0, Op::Exchange(what), &[x], shape)
+    };
+    let x = add(&mut maker, local, tiled);
+    let y = add(&mut maker, bias, tiled);
+    let results = [x, y].map(|v| sum(&mut maker, v));
+    let mut program = maker.returns(&results);
+    program.partitions = 2;
+    let axis = Axis { stride: 1, size: 2 };
+    program.functions[0].params[1].sharding = Some(Sharding {
+        dims: vec![along(&[axis])], ..Sharding::default()
+    });
+    let inputs = (0..2u32).map(|rank| vec![
+        (0..128).flat_map(|i| (rank * 1000 + i).to_le_bytes()).collect(),
+        (rank * 64..rank * 64 + 64).flat_map(u32::to_le_bytes).collect(),
+    ]).collect();
+    let expected: Held = vec![vec![
+        (0..128u32).flat_map(|i| (1000 + i * 4).to_le_bytes()).collect(),
+        (0..128u32).flat_map(|i| (1 + i * 2).to_le_bytes()).collect(),
+    ]; 2];
+    let options = Options { partitions: 2, ..Options::default() };
+    for device in [None, Some(B200)] {
+        let target = Target { devices: vec![0, 1], device, ..Target::default() };
+        let plan = compile(program.clone(), &options, &target).unwrap();
+        assert_eq!(run(&plan, &inputs), expected);
+    }
+
+    // Different branches must not combine unrelated reductions simply
+    // because a rank is at the same ordinal within its communicator.
+    let index = maker.op(0, Op::Convert, &[id], (Element::S32, &[]));
+    let arms = [local, bias].map(|v| {
+        let arm = maker.body(&[]);
+        let what = Exchange { kind: Kind::AllReduce(Binary::Add), groups: groups.clone() };
+        let result = maker.op(arm, Op::Exchange(what), &[v], shape);
+        maker.program.bodies[arm].results = vec![result];
+        arm
+    });
+    let result = maker.op(0, Op::Case { bodies: arms.to_vec() }, &[index], shape);
+    let mut divergent = maker.returns(&[result]);
+    divergent.partitions = 2;
+    let target = Target { devices: vec![0, 1], device: Some(B200), ..Target::default() };
+    let error = compile(divergent.clone(), &options, &target).unwrap_err();
+    assert_eq!(error.code, crate::Code::Unimplemented);
+    let defined = compile(divergent, &options, &Target::default()).unwrap();
+    let values = vec![vec![vec![0; 512], vec![0; 512]]; 2];
+    let error = crate::fuse::tests::run_with(&defined, &values, None).unwrap_err();
+    assert_eq!(error.code, crate::Code::InvalidArgument);
+
+    for shares in [false, true] {
+        let layout = Sharding {
+            dims: vec![if shares { Dim::default() } else { along(&[axis]) }],
+            unreduced: if shares { vec![axis] } else { vec![] },
+            ..Sharding::default()
+        };
+        let mut wrong = program.clone();
+        let body = wrong.main().body;
+        let nodes = &mut wrong.bodies[body].nodes;
+        let index = nodes.iter().position(|n| n.results == [y]).unwrap();
+        let illegal = wrong.values.len();
+        wrong.values.push(wrong.values[bias].clone());
+        nodes[index].operands[0] = illegal;
+        nodes.insert(index, Node {
+            op: Op::Constrain(layout), operands: vec![bias], results: vec![illegal], captures: vec![],
+        });
+        let error = compile(wrong, &options, &Target::default()).unwrap_err();
+        assert_eq!(error.code, crate::Code::InvalidArgument);
+    }
+
+    // Exporting each rank's own contribution is different from
+    // projecting a replicated tensor into one nonzero summand.
+    let mut returned = maker.returns(&[bias, local, local]);
+    returned.partitions = 2;
+    returned.functions[0].results[0] = Some(Sharding {
+        dims: vec![Dim::default()], unreduced: vec![axis], ..Sharding::default()
+    });
+    for (nth, devices) in [Vec::new(), vec![1, 0]].into_iter().enumerate() {
+        returned.functions[0].results[1 + nth] = Some(Sharding {
+            devices, dims: vec![along(&[axis])], ..Sharding::default()
+        });
+    }
+    for device in [None, Some(B200)] {
+        let target = Target { devices: vec![0, 1], device, ..Target::default() };
+        let plan = compile(returned.clone(), &options, &target).unwrap();
+        assert_eq!(plan.splits.1[0].as_ref().unwrap().shares, [0, 1]);
+        let tile = |rank: u32, which: u32| (0..64u32).flat_map(|i| (rank * 1000 + which * 64 + i).to_le_bytes()).collect::<Vec<_>>();
+        let inputs = (0..2).map(|rank| vec![[tile(rank, 0), tile(rank, 1)].concat(), vec![0; 512]]).collect();
+        let expected = [0u32, 1].map(|rank| vec![rank.to_le_bytes().repeat(128), tile(rank, rank), tile(rank, 1 - rank)]);
+        assert_eq!(run(&plan, &inputs), expected);
+    }
+}
+
+/// The rows of the reduction mesh are columns of the output mesh.
+/// The two different reductions must both contribute to each tile.
+#[test]
+fn native_rank_contributions_follow_the_output_mesh() {
+    let mut maker = Maker::new(1);
+    let x = maker.param(Element::U32, &[4]);
+    let id = maker.op(0, Op::PartitionId, &[], (Element::U32, &[]));
+    let local = maker.op(0, Op::Broadcast { dims: vec![] }, &[id], (Element::U32, &[4]));
+    let what = Exchange { kind: Kind::AllReduce(Binary::Add), groups: vec![vec![0, 1], vec![2, 3]] };
+    let rows = maker.op(0, Op::Exchange(what), &[local], (Element::U32, &[4]));
+    let mut program = maker.returns(&[x, rows]);
+    program.partitions = 4;
+    let (outer, inner) = (Axis { stride: 2, size: 2 }, Axis { stride: 1, size: 2 });
+    let tiled = Sharding { dims: vec![along(&[outer])], ..Sharding::default() };
+    program.functions[0].params[0].sharding = Some(tiled.clone());
+    program.functions[0].results[0] = Some(tiled.clone());
+    program.functions[0].results[1] = Some(Sharding { devices: vec![0, 2, 3, 1], unreduced: vec![inner], ..tiled });
+    let inputs = vec![vec![vec![0; 8]]; 4];
+    let expected = [1u32, 1, 5, 5].map(|rank| vec![vec![0; 8], rank.to_le_bytes().repeat(2)]);
+    for device in [None, Some(B200)] {
+        let target = Target { devices: vec![0, 1, 2, 3], device, ..Target::default() };
+        let plan = compile(program.clone(), &Options { partitions: 4, ..Options::default() }, &target).unwrap();
+        assert_eq!(run(&plan, &inputs), expected);
+    }
 }
 
 /// Two nonidentical summands per tile. The result is replicated in a
@@ -345,15 +556,20 @@ fn sorted_eigenvectors_keep_their_global_rows() {
 fn an_exchange_goes_over_the_slowest_link_along_its_axes() {
     let (rows, columns) = (Axis { stride: 2, size: 2 }, Axis { stride: 1, size: 2 });
     let grid = Grid::new(4, std::iter::empty(), [rows, columns]).expect("a grid");
-    let speeds = Speeds::of(Some(&B200), &[(rows, 1e9)]);
+    let speeds = Speeds::of(Some(&B200), &[(vec![0, 0, 1, 1], 1e9)]);
     let along = |axis: Axis| grid.along(axis).collect::<Vec<usize>>();
-    assert_eq!(speeds.link_along(&grid, &along(rows)), 1e9);
-    assert_eq!(speeds.link_along(&grid, &along(columns)), 900e9);
-    assert_eq!(speeds.link_along(&grid, &[along(rows), along(columns)].concat()), 1e9);
+    assert_eq!(speeds.link_rate(&grid.groups(&along(rows))), 1e9);
+    assert_eq!(speeds.link_rate(&grid.groups(&along(columns))), 900e9);
+    assert_eq!(speeds.link_rate(&grid.groups(&[along(rows), along(columns)].concat())), 1e9);
     assert_eq!(speeds.slowest(), 1e9);
     // What the caller measured is what the links are, faster than rime-facts has them or not.
-    assert_eq!(Speeds::of(Some(&B200), &[(rows, 2e12)]).slowest(), 2e12);
+    assert_eq!(Speeds::of(Some(&B200), &[(vec![0, 0, 1, 1], 2e12)]).slowest(), 2e12);
     assert_eq!(Speeds::of(Some(&B200), &[]).slowest(), 900e9);
+    // Changing from a physical 2x3 grid to a 3x2 computation still
+    // crosses the boundary between ranks two and three.
+    let grid = Grid::new(6, std::iter::empty(), [Axis { stride: 1, size: 2 }]).unwrap();
+    let speeds = Speeds::of(Some(&B200), &[(vec![0, 0, 0, 1, 1, 1], 1e9)]);
+    assert_eq!(speeds.link_rate(&grid.groups(&[1])), 1e9);
 }
 
 /// So it is where one of the meshes has the devices in their own order, which it names by none of them: of two devices,
@@ -922,7 +1138,7 @@ fn what_devices_do_by_themselves_is_split_along_the_other_axes() {
     let square = maker.op(body, Op::Binary(Binary::Multiply), &[inside, inside], (Element::S32, &[2, 16]));
     maker.program.bodies[body].results = vec![square];
     let result = maker.value(Element::S32, &[8, 16]);
-    let own = || over(vec![Dim { axes: vec![DATA], open: true }, Dim { axes: Vec::new(), open: true }]);
+    let own = || over(vec![Dim { axes: vec![DATA], open: true, priority: 0 }, Dim { open: true, ..Dim::default() }]);
     maker.node(0, Op::Manual { body, inputs: vec![own()], outputs: vec![own()], manual: vec![DATA] }, &[twice], vec![result]);
     let mut program = maker.returns(&[result]);
     program.partitions = 8;

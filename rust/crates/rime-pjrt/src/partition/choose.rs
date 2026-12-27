@@ -77,6 +77,8 @@ pub(super) struct Class {
     open: Vec<bool>,
     /// Whether devices may have shares of it.
     may_share: bool,
+    /// Shares inferred at a higher user priority.
+    fixed_shares: BTreeSet<usize>,
     /// Axes that it is not split over.
     barred: BTreeSet<usize>,
     /// How often it is another. As often, at most, it is exchanged.
@@ -114,7 +116,7 @@ struct Flow {
 
 impl Class {
     fn fixed(&self, axis: usize) -> Option<At> {
-        if !self.may_share && self.held.shares.contains_key(&axis) {
+        if self.fixed_shares.contains(&axis) || !self.may_share && self.held.shares.contains_key(&axis) {
             return Some(At::Shares);
         }
         self.held.dims.iter().zip(&self.given)
@@ -123,7 +125,7 @@ impl Class {
 }
 
 impl Held {
-    fn whole(rank: usize) -> Self {
+    pub(super) fn whole(rank: usize) -> Self {
         Self { dims: vec![Vec::new(); rank], ..Self::default() }
     }
 
@@ -153,8 +155,18 @@ pub(super) struct Layout {
     pub(super) said: HashMap<Value, usize>,
     /// The class of each result of the program.
     pub(super) results: Vec<usize>,
+    /// Rank-local outputs already are distinct summands on these
+    /// axes. They are part of the return contract only, not a request
+    /// for the compiler to split one replicated value into summands.
+    pub(super) contributions: BTreeMap<usize, Vec<usize>>,
+    /// A local result cannot be sent to another device to change its
+    /// mesh order. Instead index that device's own value by the tile
+    /// the caller requests. Empty orders are already in place.
+    pub(super) local_results: BTreeMap<usize, Vec<u32>>,
     /// Where each axis comes among those of one dimension, where nothing says.
     order: Vec<usize>,
+    /// User priorities of explicit dimensions, omitting priority zero.
+    priorities: BTreeMap<(usize, usize), u64>,
 }
 
 /// Why a program is to be looked at again.
@@ -178,7 +190,7 @@ pub(crate) struct Speeds {
     /// The bytes a second that each way of a link between two devices carries, as rime-facts has it of their kind.
     pub(crate) link: f64,
     /// That of the links along each axis that the program says it of, as its caller measured them.
-    pub(crate) links: Vec<(Axis, f64)>,
+    pub(crate) links: Vec<(Vec<u32>, f64)>,
     pub(crate) start: f64,
 }
 
@@ -191,7 +203,7 @@ impl Speeds {
 
     /// Those of `device`, or where a program is only run by its definition, those of a B200, so that it is split the same.
     /// So are speeds of `device` that are not known. Its links along axes are as `links` say, where they say.
-    pub(crate) fn of(device: Option<&DeviceTarget>, links: &[(Axis, f64)]) -> Self {
+    pub(crate) fn of(device: Option<&DeviceTarget>, links: &[(Vec<u32>, f64)]) -> Self {
         let sm = device.and_then(|device| device.to_target_sm()).unwrap_or(TargetSm::Sm100a);
         let facts = [sm, TargetSm::Sm100a].map(|sm| target_for_sm(sm).ok());
         // What is known of neither costs nothing.
@@ -212,14 +224,13 @@ impl Speeds {
         Self { memory, products: known(&peak) / 2.0, cores: known(&cores), link, links: links.to_vec(), start: 1e-5 }
     }
 
-    /// The bytes a second that each way of an exchange among devices along the axes `along` of `grid` carries: the
-    /// slowest of the links along any of them.
-    pub(crate) fn link_along(&self, grid: &Grid, along: &[usize]) -> f64 {
-        let own = |axis: &usize| {
-            let said = self.links.iter().filter(|(over, _)| grid.axes[*axis].is_in(*over)).map(|(_, speed)| *speed);
-            said.reduce(f64::min).unwrap_or(self.link)
-        };
-        along.iter().map(own).fold(f64::INFINITY, f64::min)
+    /// A measured link belongs to the physical ranks in the caller's
+    /// mesh. A new basis can cross several original coordinates at once.
+    pub(crate) fn link_rate(&self, groups: &[Vec<u32>]) -> f64 {
+        self.links.iter().filter_map(|(axis, speed)| {
+            let crosses = groups.iter().any(|g| g.windows(2).any(|pair| axis[pair[0] as usize] != axis[pair[1] as usize]));
+            crosses.then_some(*speed)
+        }).reduce(f64::min).unwrap_or(self.link)
     }
 
     /// The bytes a second of the slowest link that an exchange may go over, where nothing says which: of those the
@@ -230,7 +241,7 @@ impl Speeds {
 }
 
 /// The bytes that `device` sends in the time it takes to start an exchange, over the slowest of `links`.
-pub(crate) fn sent_at_start(device: Option<&DeviceTarget>, links: &[(Axis, f64)]) -> u64 {
+pub(crate) fn sent_at_start(device: Option<&DeviceTarget>, links: &[(Vec<u32>, f64)]) -> u64 {
     let speeds = Speeds::of(device, links);
     (speeds.slowest() * speeds.start) as u64
 }
@@ -281,6 +292,7 @@ impl Layout {
             given: vec![0; rank],
             open: vec![true; rank],
             may_share,
+            fixed_shares: BTreeSet::new(),
             barred: barred.clone(),
             times,
             ahead: None,
@@ -301,6 +313,9 @@ impl Layout {
     /// Has `class` split as `sharding` says, but for the axes `manual`. An axis that would make parts of different sizes
     /// is left out, with those after it.
     fn give(&mut self, class: usize, sharding: &Sharding, grid: &Grid, manual: &[Axis]) -> Result<(), Error> {
+        for (dim, part) in sharding.dims.iter().enumerate() {
+            if part.priority != 0 { self.priorities.insert((class, dim), part.priority); }
+        }
         let class = &mut self.classes[class];
         if sharding.dims.len() != class.shape.dims.len() {
             return Err(Error::invalid(format!("a tensor of {:?} is to be split otherwise", class.shape.dims)));
@@ -325,8 +340,97 @@ impl Layout {
         self.flows.push(Flow { from: (from, none.clone()), to: (to, none) });
     }
 
+    /// A native SPMD tensor is a different logical value on ranks
+    /// that disagree. Splitting a consumer across such an axis would
+    /// assemble pieces of different values. Propagate through state
+    /// cycles and branch decisions, stopping where an exchange makes
+    /// the result equal across an entire line of the grid.
+    pub(super) fn rank_local(
+        &mut self, program: &Program, grid: &Grid, local_inputs: &BTreeSet<usize>, moved: &super::Moved,
+    ) -> Result<(), Error> {
+        let main = program.body_of(program.main);
+        let mut next = vec![Vec::new(); self.classes.len()];
+        for flow in &self.flows { next[flow.from.0].push(flow.to.0); }
+        for body in super::live(program) {
+            for node in &program.bodies[body].nodes {
+                let control = match node.op {
+                    Op::Case { .. } => node.operands[0],
+                    Op::While { condition, .. } => program.bodies[condition].results[0],
+                    _ => continue,
+                };
+                if let Some(&condition) = self.of.get(&control) {
+                    next[condition].extend(node.results.iter().filter_map(|v| self.of.get(v).copied()));
+                }
+            }
+        }
+        let mut groups = vec![vec![0; grid.devices as usize]; self.classes.len()];
+        let distinct: Vec<_> = (0..grid.devices).collect();
+        let mut open = Vec::new();
+        for &i in local_inputs { open.push((self.of[&main.args[i]], distinct.clone())); }
+        for site in &self.sites {
+            let node = &program.bodies[site.place.0].nodes[site.place.1];
+            let (reads, writes) = site.tensors.split_at(node.operands.len());
+            let partition = match &node.op {
+                Op::PartitionId | Op::Recv { .. } => distinct.clone(),
+                Op::Exchange(what) => crate::alike::received(what, grid.devices),
+                _ => {
+                    for &class in reads { next[class].extend_from_slice(writes); }
+                    continue;
+                }
+            };
+            open.extend(writes.iter().map(|&class| (class, partition.clone())));
+        }
+        // Refine the equivalence classes of physical ranks, independent
+        // of which mesh will ultimately project the value.
+        while let Some((class, incoming)) = open.pop() {
+            let merged = crate::alike::both(incoming, &groups[class]);
+            if groups[class] != merged {
+                open.extend(next[class].iter().map(|&c| (c, merged.clone())));
+                groups[class] = merged;
+            }
+        }
+        let outputs: BTreeMap<_, _> = self.results.iter().copied().enumerate()
+            .filter(|&(_, class)| groups[class].iter().any(|&group| group != 0))
+            .map(|(nth, class)| (class, nth)).collect();
+        self.local_results.extend(outputs.iter().map(|(&class, &nth)| (class, moved.result_order(nth, false))));
+        for axis in 0..grid.axes.len() {
+            let lines = grid.groups(&[axis]);
+            let mut varies = vec![false; self.classes.len()];
+            for (class, group) in groups.iter().enumerate() {
+                let differs = |i: u32, j: u32| group[i as usize] != group[j as usize];
+                let different = lines.iter().any(|line| line.windows(2).any(|pair| differs(pair[0], pair[1])));
+                if let Some(&nth) = outputs.get(&class) {
+                    if self.classes[class].fixed(axis) == Some(At::Shares) {
+                        let caller = moved.result_order(nth, true);
+                        let physical = if caller.is_empty() { different } else {
+                            lines.iter().any(|line| line.windows(2).any(|p| differs(caller[p[0] as usize], caller[p[1] as usize])))
+                        };
+                        if physical {
+                            self.classes[class].held.shares.remove(&axis);
+                            self.contributions.entry(class).or_default().push(axis);
+                            self.classes[class].barred.insert(axis);
+                        }
+                    }
+                } else if different && self.classes[class].fixed(axis).is_some() {
+                    return Err(Error::invalid(format!(
+                        "a rank-local value of shape {:?} cannot share a sharding across ranks {lines:?}",
+                        self.classes[class].shape.dims,
+                    )));
+                }
+                varies[class] = different;
+                if different { self.classes[class].barred.insert(axis); }
+            }
+            for site in &mut self.sites {
+                if site.tensors.iter().any(|&class| varies[class]) {
+                    site.barred.insert(axis);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Where the axes that are given can get to, by class.
-    fn reach(&self, grid: &Grid) -> Result<Vec<HashSet<(At, usize)>>, Again> {
+    fn reach(&self, grid: &Grid, priority: u64) -> Result<Vec<HashSet<(At, usize)>>, Again> {
         let mut reach: Vec<HashSet<(At, usize)>> = vec![HashSet::new(); self.classes.len()];
         let mut near: Vec<(Vec<usize>, Vec<usize>)> = vec![Default::default(); self.classes.len()];
         for (nth, site) in self.sites.iter().enumerate() {
@@ -353,6 +457,11 @@ impl Layout {
             }
         }
         while let Some((class, at, axis)) = open.pop() {
+            if let At::Dim(dim) = at
+                && self.priorities.get(&(class, dim)).is_some_and(|&level| level > priority)
+            {
+                continue;
+            }
             if !self.may(class, at, axis, grid) || !reach[class].insert((at, axis)) {
                 continue;
             }
@@ -417,7 +526,6 @@ impl Layout {
         }
     }
 
-    /// Splits everything that is open at the least cost.
     /// Whether something made before a loop is exchanged once for all of its turns, which could be done in each instead.
     pub(super) fn hoists(&self) -> bool {
         self.sites.iter().any(|site| {
@@ -429,12 +537,13 @@ impl Layout {
     }
 
     pub(super) fn settle(&mut self, grid: &Grid, speeds: &Speeds, hoist: bool) -> Result<(), Again> {
-        let reach = self.reach(grid)?;
-        let used: BTreeSet<usize> = reach.iter().flatten().map(|(_, axis)| *axis).collect();
         // What a turn of each loop does besides what it computes of its count alone, which is what hides the exchanges of
         // that: all devices' work, split evenly, the same however it ends up split, so that there is one sum to make least.
         let mut hidden: HashMap<usize, f64> = HashMap::new();
-        let whole = Costs { grid, speeds, hoist, hidden: HashMap::new() };
+        let links = (0..grid.axes.len()).map(|axis| {
+            if speeds.links.is_empty() { speeds.link } else { speeds.link_rate(&grid.groups(&[axis])) }
+        }).collect();
+        let whole = Costs { grid, speeds, links, hoist, hidden: HashMap::new() };
         for site in &self.sites {
             let results = &site.tensors[site.rule.operands.len()..];
             if results.iter().any(|class| self.classes[*class].ahead.is_none()) {
@@ -443,15 +552,26 @@ impl Layout {
             }
         }
         let costs = Costs { hidden, ..whole };
-        loop {
-            let mut better = false;
-            for axis in &used {
-                better |= self.place(*axis, &reach, &costs);
+        // Shardy propagates user priorities incrementally. Later
+        // explicit constraints are reserved by give but cannot seed
+        // a placement until their turn. Keep earlier inferred prefixes.
+        let levels = self.priorities.values().copied().collect::<BTreeSet<_>>();
+        for level in std::iter::once(0).chain(levels) {
+            if level != 0 {
+                for class in &mut self.classes {
+                    for (n, axes) in class.given.iter_mut().zip(&class.held.dims) { *n = axes.len(); }
+                    class.fixed_shares.extend(class.held.shares.keys().copied());
+                }
             }
-            if !better {
-                return Ok(());
+            let reach = self.reach(grid, level)?;
+            let used: BTreeSet<usize> = reach.iter().flatten().map(|(_, axis)| *axis).collect();
+            loop {
+                let mut better = false;
+                for axis in &used { better |= self.place(*axis, &reach, &costs); }
+                if !better { break; }
             }
         }
+        Ok(())
     }
 
     /// The places that `class` has for `axis`, first those where it splits something.
@@ -793,7 +913,19 @@ impl Reader<'_> {
         let division = Division { along: vec![Vec::new(); rule.factors.len()], shares: BTreeMap::new() };
         let bytes = node.operands.iter().chain(&node.results).map(|value| program.values[*value].bytes() as f64).collect();
         layout.site.insert(place, layout.sites.len());
-        layout.sites.push(Site { place, rule, tensors, division, barred: barred.clone(), times, products, bytes });
+        let mut barred = barred.clone();
+        if let Op::Exchange(what) = &node.op {
+            // A collective combines complete local shards. Only axes
+            // constant throughout each group may shard it further.
+            for axis in 0..self.grid.axes.len() {
+                if barred.contains(&axis) { continue; }
+                let places = self.grid.places(&[axis]);
+                if what.groups.iter().any(|group| group.windows(2).any(|pair| places[pair[0] as usize] != places[pair[1] as usize])) {
+                    barred.insert(axis);
+                }
+            }
+        }
+        layout.sites.push(Site { place, rule, tensors, division, barred, times, products, bytes });
     }
 }
 
@@ -816,6 +948,7 @@ fn products(dot: &Dot, a: &Shape, to: &Shape) -> f64 {
 struct Costs<'c> {
     grid: &'c Grid,
     speeds: &'c Speeds,
+    links: Vec<f64>,
     /// Whether what is made before a loop and used in its turns may be exchanged once before it, or is exchanged in each.
     hoist: bool,
     /// By the turn of each loop, the seconds of its work that hide what it exchanges of its count alone.
@@ -870,7 +1003,8 @@ impl Costs<'_> {
         let mut send = |axes: Vec<usize>, share: fn(f64) -> f64, held: f64| {
             let devices = self.grid.count(&axes) as f64;
             if devices > 1.0 {
-                seconds += start + held * share(devices) / self.speeds.link_along(self.grid, &axes);
+                let link = axes.iter().map(|&axis| self.links[axis]).fold(f64::INFINITY, f64::min);
+                seconds += start + held * share(devices) / link;
             }
             devices
         };

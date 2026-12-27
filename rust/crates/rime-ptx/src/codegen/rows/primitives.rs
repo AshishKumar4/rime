@@ -801,6 +801,135 @@ pub fn emit_nvfp4_scale_from_peak(
     }
 }
 
+/// Emits one lane's accurate NVFP4 quotient (`quot_f32 = div.rn.f32(val, tscale)`) and peak entry
+/// (`r_entry = where(|quot| > inf & isfinite(val), 0, |quot|)`) matching `bits.nvfp4_blocks`.
+/// Captures `isfinite(val)` before writing `quot_f32` so `quot_f32 == val_f32` (in-place) is sound.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_nvfp4_accurate_quotient_peak_entry(
+    body: &mut Vec<String>,
+    val_f32: &str,
+    tscale_f32: &str,
+    quot_f32: &str,
+    r_abs: &str,
+    r_entry: &str,
+    r_tmp: &str,
+    p_fin: &str,
+    p_nan_q: &str,
+    p_i1: &str,
+) {
+    body.push(format!("mov.b32 {r_tmp}, {val_f32}; and.b32 {r_tmp}, {r_tmp}, 0x7fffffff;"));
+    body.push(format!("setp.lt.u32 {p_fin}, {r_tmp}, 0x7f800000;"));
+    body.push(format!("div.rn.f32 {quot_f32}, {val_f32}, {tscale_f32};"));
+    body.push(format!("mov.b32 {r_abs}, {quot_f32}; and.b32 {r_abs}, {r_abs}, 0x7fffffff;"));
+    body.push(format!("setp.gt.u32 {p_nan_q}, {r_abs}, 0x7f800000;"));
+    body.push(format!("and.pred {p_i1}, {p_nan_q}, {p_fin};"));
+    body.push(format!("selp.u32 {r_entry}, 0, {r_abs}, {p_i1};"));
+}
+
+/// Emits accurate NVFP4 least-E4M3FN block scale (`stored_u32`, `dec_f32`, `den_f32`, `p_pos`) from
+/// an already-reduced block quotient `peak_u32` and `tscale_f32` (`bits.nvfp4_blocks` + `_scale_ceiling`).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_nvfp4_accurate_scale_from_peak(
+    body: &mut Vec<String>,
+    peak_u32: &str,
+    tscale_f32: &str,
+    stored_u32: &str,
+    dec_f32: &str,
+    den_f32: &str,
+    f_tmp: &str,
+    f_held6: &str,
+    r_st_bits: &str,
+    r_tmp: &str,
+    b_f16x2: &str,
+    p_i0: &str,
+    p_i1: &str,
+    p_inv: &str,
+    p_pos: &str,
+) {
+    body.push(format!("mov.b32 {r_tmp}, {tscale_f32};"));
+    body.push(format!("setp.gt.u32 {p_inv}, {r_tmp}, 0x7f800000;"));
+    body.push(format!("setp.eq.u32 {p_i0}, {peak_u32}, 0;"));
+    body.push(format!("setp.eq.u32 {p_i1}, {r_tmp}, 0;"));
+    body.push(format!("and.pred {p_i0}, {p_i0}, {p_i1};"));
+    body.push(format!("or.pred {p_inv}, {p_inv}, {p_i0};"));
+    body.push(format!("mov.b32 {f_tmp}, {peak_u32};"));
+    body.push(format!("mul.rn.f32 {f_tmp}, {f_tmp}, 0f3e2aaaab;"));
+    body.push(format!("cvt.rn.satfinite.e4m3x2.f32 %h0, {f_tmp}, {f_tmp};"));
+    body.push("mov.b16 %uh0, %h0;".into());
+    body.push(format!("cvt.u32.u16 {stored_u32}, %uh0; and.b32 {stored_u32}, {stored_u32}, 255;"));
+    body.push(format!("cvt.rn.f16x2.e4m3x2 {b_f16x2}, %h0;"));
+    body.push(format!("mov.b32 {{%h0, %h1}}, {b_f16x2}; cvt.f32.f16 {dec_f32}, %h0;"));
+    body.push(format!("mul.rn.f32 {f_held6}, {dec_f32}, 0f40c00000;"));
+    body.push(format!("mov.b32 {r_st_bits}, {f_held6}; max.u32 {r_st_bits}, {r_st_bits}, 3;"));
+    body.push(format!("setp.lt.u32 {p_i0}, {r_st_bits}, {peak_u32};"));
+    body.push(format!("add.u32 {r_tmp}, {stored_u32}, 1; min.u32 {r_tmp}, {r_tmp}, 126;"));
+    body.push(format!("selp.u32 {stored_u32}, {r_tmp}, {stored_u32}, {p_i0};"));
+    body.push(format!("setp.gt.u32 {p_i1}, {peak_u32}, 0x7f800000;"));
+    body.push(format!("selp.u32 {stored_u32}, 127, {stored_u32}, {p_i1};"));
+    body.push(format!("selp.u32 {stored_u32}, 127, {stored_u32}, {p_inv};"));
+    body.push(format!("cvt.u16.u32 %uh0, {stored_u32}; mov.b16 %h0, %uh0;"));
+    body.push(format!("cvt.rn.f16x2.e4m3x2 {b_f16x2}, %h0;"));
+    body.push(format!("mov.b32 {{%h0, %h1}}, {b_f16x2}; cvt.f32.f16 {dec_f32}, %h0;"));
+    body.push(format!("setp.gt.f32 {p_pos}, {dec_f32}, 0f00000000;"));
+    body.push(format!("selp.f32 {den_f32}, {dec_f32}, 0f3f800000, {p_pos};"));
+}
+
+/// Emits one lane's accurate NVFP4 scaled value (`div.rn.f32(where(pos, where(nan_q, +inf, quot), 0), den)`).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_nvfp4_accurate_scale_lane(
+    body: &mut Vec<String>,
+    quot_f32: &str,
+    den_f32: &str,
+    p_pos: &str,
+    sc_f32: &str,
+    r_abs: &str,
+    p_nan_q: &str,
+) {
+    body.push(format!("mov.b32 {r_abs}, {quot_f32}; and.b32 {r_abs}, {r_abs}, 0x7fffffff;"));
+    body.push(format!("setp.gt.u32 {p_nan_q}, {r_abs}, 0x7f800000;"));
+    body.push(format!("selp.f32 {sc_f32}, 0f7f800000, {quot_f32}, {p_nan_q};"));
+    body.push(format!("selp.f32 {sc_f32}, {sc_f32}, 0f00000000, {p_pos};"));
+    body.push(format!("div.rn.f32 {sc_f32}, {sc_f32}, {den_f32};"));
+}
+
+/// Emits accurate NVFP4 block scale (`stored_u32`, `dec_f32`) and scaled value (`sc_f32`) for a
+/// 16-lane subwarp matching `bits.nvfp4_blocks` bit-for-bit.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_nvfp4_accurate_block(
+    body: &mut Vec<String>,
+    val_f32: &str,
+    tscale_f32: &str,
+    stored_u32: &str,
+    dec_f32: &str,
+    sc_f32: &str,
+    f_quot: &str,
+    f_tmp: &str,
+    f_held6: &str,
+    f_den: &str,
+    r_abs: &str,
+    r_peak_in: &str,
+    peak_u32: &str,
+    r_st_bits: &str,
+    r_tmp: &str,
+    b_f16x2: &str,
+    p_fin: &str,
+    p_nan_q: &str,
+    p_i0: &str,
+    p_i1: &str,
+    p_inv: &str,
+    p_pos: &str,
+) {
+    emit_nvfp4_accurate_quotient_peak_entry(
+        body, val_f32, tscale_f32, f_quot, r_abs, r_peak_in, r_tmp, p_fin, p_nan_q, p_i1,
+    );
+    emit_subwarp_max_u32(body, r_peak_in, peak_u32, true);
+    emit_nvfp4_accurate_scale_from_peak(
+        body, peak_u32, tscale_f32, stored_u32, dec_f32, f_den, f_tmp, f_held6, r_st_bits, r_tmp,
+        b_f16x2, p_i0, p_i1, p_inv, p_pos,
+    );
+    emit_nvfp4_accurate_scale_lane(body, f_quot, f_den, p_pos, sc_f32, r_abs, p_nan_q);
+}
+
 /// Maps any IEEE-754 FP32 value `src_f32` to a strictly order-preserving `u32` rank key in
 /// `dst_u32` matching `lax.top_k` total order:
 /// - empty sentinel: `0x00000000` (strictly below every valid float!)
