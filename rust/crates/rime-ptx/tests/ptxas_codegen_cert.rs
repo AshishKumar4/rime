@@ -559,7 +559,7 @@ fn certify_specialized_gemm(ptxas: &Path, version: Version) -> Report {
             };
             kernels.push(("batched", emit_batched_gemm_ptx(batched).expect("batched")));
         }
-        for (num_outputs, n_dims) in [(2, [256, 256, 0]), (3, [256, 128, 128])] {
+        for (num_outputs, n_dims) in [(2, vec![256, 256]), (3, vec![128, 256, 128]), (4, vec![64, 128, 64, 256])] {
             let chained = ChainedGemmSpec {
                 target_sm,
                 dtype,

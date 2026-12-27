@@ -1501,10 +1501,10 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("x"),
             req_slot("w0"),
             req_slot("w1"),
-            opt_slot("w2", "num_outputs == 3"),
+            opt_slot("w2..", "num_outputs > 2"),
             opt_slot("biases", "has_bias"),
         ],
-        results: &[req_slot("y0"), req_slot("y1"), opt_slot("y2", "num_outputs == 3")],
+        results: &[req_slot("y0"), req_slot("y1"), opt_slot("y2..", "num_outputs > 2")],
     },
     CompositeSchema {
         name: COMPOSITE_BATCHED_GEMM,

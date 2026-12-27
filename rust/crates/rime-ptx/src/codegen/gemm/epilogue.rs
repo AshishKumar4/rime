@@ -224,37 +224,6 @@ pub const fn tcgen05_sfb_panel_chunks(tile_n: u32) -> u32 {
 
 /// Emits Blackwell `tcgen05` unit-scale TMEM panel initialization (`[sfa]` 4 cols + `[sfb]`
 /// `4 * tcgen05_sfb_panel_chunks(tile_n)` cols) shared across `gemm::mod` and `gemm::persistent`.
-pub(crate) fn emit_tcgen05_unit_scale_panels(
-    body: &mut Vec<String>,
-    tile_n: u32,
-    unit_sf: u32,
-    tmem_base_reg: &str,
-    warp_reg: &str,
-    val_reg: &str,
-    cta_group: u32,
-) {
-    let sfa_off = tile_n;
-    let sfb_off = tile_n + 4;
-    let sfb_chunks = tcgen05_sfb_panel_chunks(tile_n);
-    body.push(format!("add.u32 %r_tmem_sfa, {tmem_base_reg}, {sfa_off};"));
-    body.push(format!("add.u32 %r_tmem_sfb, {tmem_base_reg}, {sfb_off};"));
-    body.push(format!("shl.b32 %r_sf_row, {warp_reg}, 21;"));
-    body.push(format!("add.u32 %r_sf_row, %r_sf_row, {tmem_base_reg};"));
-    body.push(format!("mov.b32 {val_reg}, 0x{unit_sf:08X};"));
-    body.push(format!("add.u32 %r_sf_col, %r_sf_row, {sfa_off};"));
-    body.push(format!(
-        "tcgen05.st.sync.aligned.32x32b.x4.b32 [%r_sf_col], {{{val_reg}, {val_reg}, {val_reg}, {val_reg}}};"
-    ));
-    for chunk in 0..sfb_chunks {
-        body.push(format!("add.u32 %r_sf_col, %r_sf_row, {};", sfb_off + chunk * 4));
-        body.push(format!(
-            "tcgen05.st.sync.aligned.32x32b.x4.b32 [%r_sf_col], {{{val_reg}, {val_reg}, {val_reg}, {val_reg}}};"
-        ));
-    }
-    body.push("tcgen05.wait::st.sync.aligned;".into());
-    emit_tmem_barrier(body, cta_group);
-}
-
 /// Ends the block's generic loads (`ldmatrix`, `ld.shared`) of a slot. Before TMA refills it each reader also
 /// fences them towards the async proxy: a barrier alone does not order the two proxies (PTX ISA §8.6).
 pub(crate) fn emit_slot_release(body: &mut Vec<String>, uses_tma: bool) {
