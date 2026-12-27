@@ -1,7 +1,7 @@
 use rime_graph::{Collective, Event, Kind, Schedule, Turns, last_writer};
 
 use crate::graph::StepPlan;
-use crate::step::{Action, Frame, Route, Slot, Until};
+use crate::step::{Action, Frame, Node, Route, Slot, Until};
 use crate::RuntimeError;
 
 /// The collectives of a step in the order its plan keeps them in, and the loops they are in, for the ranks to
@@ -104,6 +104,21 @@ impl Writer<'_> {
         Ok(firsts)
     }
 
+    fn writes_flag(&self, node: &Node, flag: usize) -> bool {
+        let (owner, (first, length)) = Slot::range(self.slots, flag);
+        let overlaps = |slot, sub: Option<(u64, u64)>| {
+            let (base, (at, bytes)) = Slot::range(self.slots, slot);
+            let (off, span) = sub.unwrap_or((0, bytes));
+            base == owner && rime_graph::overlap(at + off, span, first, length)
+        };
+        match &node.action {
+            Action::Loop { body, .. } => body.nodes.iter().any(|node| self.writes_flag(node, flag)),
+            Action::Fill { slot, span, .. } => overlaps(*slot, *span),
+            Action::Barrier => false,
+            _ => node.accesses.iter().any(|a| a.writes() && overlaps(a.tensor, None)),
+        }
+    }
+
     /// The event that wrote the word in `flag` last before operation `before`, if that is an all-reduce whose
     /// result is that word.
     fn all_reduce(
@@ -121,7 +136,19 @@ impl Writer<'_> {
         let is_flag = |slot| Slot::range(self.slots, slot) == word;
         let root = Slot::root(self.slots, flag);
         let tensor = plan.slots.iter().position(|&slot| slot == root);
-        let op = tensor.and_then(|tensor| last_writer(&plan.program, before, tensor));
+        // A later store to another view of the same root does not
+        // change this word. Use the checked order to visit possible
+        // writers and their original accesses to distinguish slices.
+        let op = tensor.and_then(|tensor| {
+            let mut end = before;
+            while let Some(i) = last_writer(&plan.program, end, tensor) {
+                if self.writes_flag(&frame.nodes[i], flag) {
+                    return Some(i);
+                }
+                end = i;
+            }
+            None
+        });
         let event = op.and_then(|op| match &frame.nodes[op].action {
             Action::Collective {
                 kind: Kind::AllReduce(_),

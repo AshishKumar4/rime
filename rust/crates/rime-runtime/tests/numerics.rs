@@ -175,14 +175,17 @@ fn peer_decisions_keep_dynamic_loops_in_the_graph() {
         step.zero(flags).unwrap();
         let view = |step: &mut Step| step.within(flags, rime_graph::ALIGN, BufferDType::U32, &[1]).unwrap();
         let (flag, test, next) = (view(&mut step), view(&mut step), view(&mut step));
+        let other = step.within(flags, 0, BufferDType::U32, &[1]).unwrap();
         let mine = step.view(mine, BufferDType::S32, &[1]).unwrap();
         let out = step.view(out, BufferDType::S32, &[1]).unwrap();
         step.zero(out).unwrap();
         step.word_maximum(&group, initial, flag).unwrap();
+        step.zero(other).unwrap();
         step.repeat_while(test, |step| {
             step.word_maximum(&group, mine, out)?;
             step.zero(next)?;
-            step.word_maximum(&group, next, next)
+            step.word_maximum(&group, flag, next)?;
+            step.zero(other)
         }).unwrap();
         let mut graph = rank.compile(step).unwrap();
         assert!(!graph.waits_for_host());

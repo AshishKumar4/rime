@@ -659,10 +659,14 @@ impl Step {
                 return Err(RuntimeError::ArgumentIn("a tensor of a collective"));
             }
             let (element, count) = elements(kind, ranks, contracts[0], contracts[1])?;
-            let in_place = from == to && matches!(kind, Kind::AllReduce(_));
+            let same = Slot::range(&self.slots, from) == Slot::range(&self.slots, to);
+            let in_place = same && matches!(kind, Kind::AllReduce(_));
             // Whether this rank uses them or not, so that all ranks refuse the same.
-            let used = |slot| (exchanged.iter()).any(|pair| pair.from == slot || pair.to == slot);
-            if used(from) || used(to) || (from == to && !in_place) {
+            let used = |slot| {
+                let span = Slot::range(&self.slots, slot);
+                exchanged.iter().any(|pair| [pair.from, pair.to].iter().any(|&prior| Slot::range(&self.slots, prior) == span))
+            };
+            if used(from) || used(to) || (same && !in_place) {
                 let what = "its tensors must all be different, but for an all-reduce's own two";
                 return Err(RuntimeError::Collective(what.into()));
             }
@@ -711,7 +715,9 @@ impl Step {
         let received = self.place(among.ranks().len() as u64 * size_of::<u32>() as u64);
         let route = Route::Maximum { result: slots[1], signed: types[0].dtype == BufferDType::S32 };
         let pieces = vec![Piece { operand: slots[0], route, received }];
-        let accesses = rime_graph::placement::word_maximum(slots[0], slots[1], received, network);
+        let same = Slot::range(&self.slots, slots[0]) == Slot::range(&self.slots, slots[1]);
+        let input = if same { slots[1] } else { slots[0] };
+        let accesses = rime_graph::placement::word_maximum(input, slots[1], received, network);
         self.push(accesses, Action::Send { among: Some(among.clone()), pieces });
         Ok(())
     }
