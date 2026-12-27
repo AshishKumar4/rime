@@ -1,7 +1,7 @@
 use rime_graph::{Collective, Event, Kind, Schedule, Turns, last_writer};
 
 use crate::graph::StepPlan;
-use crate::step::{Action, Frame, Slot, Until};
+use crate::step::{Action, Frame, Route, Slot, Until};
 use crate::{RuntimeError, Tensor};
 
 /// The collectives of a step in the order its plan keeps them in, and the loops they are in, for the ranks to
@@ -131,6 +131,10 @@ impl Writer<'_> {
                 ..
             } => {
                 let pair = pairs.iter().position(|pair| is_flag(pair.to))?;
+                Some(firsts[op]? + pair)
+            }
+            Action::Send { pieces, among: Some(_) } => {
+                let pair = pieces.iter().position(|p| matches!(p.route, Route::Maximum { result, .. } if is_flag(result)))?;
                 Some(firsts[op]? + pair)
             }
             _ => None,

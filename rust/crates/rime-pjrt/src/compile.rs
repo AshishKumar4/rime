@@ -32,7 +32,7 @@ use crate::kernel::{Kernel, Kernels, Plain};
 use crate::number::Element;
 use crate::options::Options;
 use crate::partition::{Local, Speeds, partition};
-use crate::program::{Node, Op, Origin, Param, Program, Shape, Space, Value};
+use crate::program::{Binary, Node, Op, Origin, Param, Program, Shape, Space, Value};
 use crate::sharding::Split;
 
 /// What programs are compiled for.
@@ -71,8 +71,11 @@ impl Target {
 
     /// All ranks of a group must be able to write each other's devices.
     /// Singleton groups only move their own data.
-    fn direct(&self, devices: &[i64], what: &Exchange) -> bool {
-        self.device.is_some() && matches!(what.kind, Kind::AllGather { .. } | Kind::AllToAll { .. })
+    fn direct(&self, devices: &[i64], what: &Exchange, shapes: &[Shape]) -> bool {
+        let words = matches!(shapes, [s] if s.count() == 1 && matches!(s.element, Element::S32 | Element::U32));
+        let supported = matches!(what.kind, Kind::AllGather { .. } | Kind::AllToAll { .. })
+            || words && what.kind == Kind::AllReduce(Binary::Maximum);
+        self.device.is_some() && supported
             && what.groups.iter().all(|group| group.iter().all(|&src| group.iter().all(|&dst| {
                 src == dst || devices.get(src as usize).zip(devices.get(dst as usize))
                     .is_some_and(|(&a, &b)| self.peers.contains(&(a, b)))
@@ -83,8 +86,8 @@ impl Target {
     /// tensors need registered storage. Replan when a used route changes.
     pub(crate) fn same_routes(&self, steps: &[Step], devices: &[i64]) -> bool {
         steps.iter().all(|step| match &step.action {
-            Action::Peer(what, _) => self.direct(devices, what),
-            Action::Exchange(what, _) => !self.direct(devices, what),
+            Action::Peer(what, shapes) => self.direct(devices, what, shapes),
+            Action::Exchange(what, shapes) => !self.direct(devices, what, shapes),
             Action::Loop { steps, .. } => self.same_routes(steps, devices),
             _ => true,
         })
@@ -176,8 +179,8 @@ pub enum Action {
     /// the one it writes. Beside it, the shape of each tensor it reads as the program has it: a tensor may be in the
     /// memory of another, of which it has the bytes and not the type or the dimensions.
     Exchange(Exchange, Vec<Shape>),
-    /// A gather or transpose directly from the current binding into a
-    /// disjoint slice of each peer's receiving workspace.
+    /// A direct distribution into disjoint receiver intervals, including
+    /// a one-word maximum that reduces the gathered words locally.
     Peer(Exchange, Vec<Shape>),
     /// Steps taken in order, again and again. It reads and writes what they do, but for tensors of its `own`, which hold
     /// nothing from one turn to the next.
@@ -731,8 +734,8 @@ impl Placer<'_> {
             Doing::Phases(phases) => Action::Launch(self.kernel(Plain::Phases(*phases))?),
             Doing::Sort(sort) => Action::Launch(self.kernel(Plain::Sort(*sort))?),
             Doing::Exchange(what) | Doing::Agreed { what, .. } => {
-                let shapes = reads.iter().map(|value| self.program.values[*value].clone()).collect();
-                if self.target.direct(&self.target.devices, &what) {
+                let shapes: Vec<_> = reads.iter().map(|value| self.program.values[*value].clone()).collect();
+                if self.target.direct(&self.target.devices, &what, &shapes) {
                     Action::Peer(what, shapes)
                 } else {
                     if what.kind != Kind::RaggedAllToAll {

@@ -197,6 +197,8 @@ pub(crate) struct Piece {
 pub(crate) enum Route {
     /// Each rank writes one equally sized interval of every result.
     Uniform { kind: Kind, bytes: u64 },
+    /// One 32-bit word per rank, followed by a local maximum.
+    Maximum { result: usize, signed: bool },
     /// Each rank supplies table entries for the rows it sends.
     Indexed {
         /// Its updates' offsets in it, their sizes, and their offsets in the buffers they are written into.
@@ -219,6 +221,7 @@ impl Route {
             // Byte counts, distinguished from NCCL's typed element counts
             // even when a group uses both mechanisms on the same stream.
             Self::Uniform { kind, bytes } => (kind, bytes, u32::MAX),
+            Self::Maximum { signed, .. } => (Kind::AllReduce(rime_graph::Reduction::Max), 1, u32::MAX - u32::from(signed)),
         }
     }
 }
@@ -678,6 +681,26 @@ impl Step {
                 pairs: exchanged,
             },
         );
+        Ok(())
+    }
+
+    /// All-reduce one signed or unsigned decision word by maximum.
+    /// The same two peer rendezvous as a gather separate successive
+    /// rounds. The agreed word can control a device loop even when
+    /// capturing NCCL would put host nodes inside that loop.
+    pub fn word_maximum(&mut self, among: &Communicator, from: Value, to: Value) -> Result<(), RuntimeError> {
+        let (types, slots) = self.operands(&[from, to])?;
+        if types[0] != types[1] || types[0].checked_numel() != Some(1)
+            || !matches!(types[0].dtype, BufferDType::S32 | BufferDType::U32)
+        {
+            return Err(RuntimeError::Collective("a peer maximum requires one 32-bit integer per rank".into()));
+        }
+        let network = self.network();
+        let received = self.place(among.ranks().len() as u64 * size_of::<u32>() as u64);
+        let route = Route::Maximum { result: slots[1], signed: types[0].dtype == BufferDType::S32 };
+        let pieces = vec![Piece { operand: slots[0], route, received }];
+        let accesses = rime_graph::placement::word_maximum(slots[0], slots[1], received, network);
+        self.push(accesses, Action::Send { among: Some(among.clone()), pieces });
         Ok(())
     }
 

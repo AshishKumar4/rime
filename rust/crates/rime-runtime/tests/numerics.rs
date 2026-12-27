@@ -155,6 +155,35 @@ fn a_ragged_all_to_all_lands_each_ranks_rows_where_they_say() {
     }
 }
 
+/// The two ranks disagree on entry. Both take the body, see the
+/// signed maximum and jointly exit in the same graph on every replay.
+#[test]
+fn peer_decisions_keep_dynamic_loops_in_the_graph() {
+    let found = on_ranks(2, |mut rank| {
+        let group = rank.world();
+        let first = rank.words(&[rank.number as u32]);
+        let value = rank.words(&[if rank.number == 0 { (-5i32) as u32 } else { 7 }]);
+        let result = rank.words(&[0]);
+        let mut step = Step::new();
+        let [initial, mine, out] = [&first, &value, &result].map(|v| step.tensor(v));
+        let flag = step.workspace(BufferDType::U32, &[1]).unwrap();
+        let mine = step.view(mine, BufferDType::S32, &[1]).unwrap();
+        let out = step.view(out, BufferDType::S32, &[1]).unwrap();
+        step.zero(out).unwrap();
+        step.word_maximum(&group, initial, flag).unwrap();
+        step.repeat_while(flag, |step| {
+            step.word_maximum(&group, mine, out)?;
+            step.zero(flag)?;
+            step.word_maximum(&group, flag, flag)
+        }).unwrap();
+        let mut graph = rank.compile(step).unwrap();
+        assert!(!graph.waits_for_host());
+        for _ in 0..3 { rank.replay(&mut graph); }
+        rank.read(&result)
+    });
+    assert_eq!(found, [vec![7], vec![7]]);
+}
+
 /// All-reduces in a loop of a fixed number of turns, as a model's layers run them, on as many devices as there are,
 /// with the NCCL there is: where it calls the host, as an emulator's does or one reaching another machine, the loop
 /// is written out.

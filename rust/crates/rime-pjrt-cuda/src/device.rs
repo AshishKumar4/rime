@@ -747,17 +747,21 @@ impl Writer<'_> {
                 }
                 Action::Zero => writes.iter().try_for_each(|to| step.zero(*to))?,
                 Action::Launch(kernel) => self.launch(step, kernel, operation, values)?,
-                Action::Peer(what, _) => {
-                    let kind = match what.kind {
-                        Kind::AllGather { .. } => Collective::AllGather,
-                        Kind::AllToAll { .. } => Collective::AllToAll,
-                        _ => return Err(RuntimeError::Collective("a direct distribution must gather or transpose".into())),
+                Action::Peer(what, shapes) => {
+                    let Some(among) = self.joined.get(what.group(self.own)) else {
+                        for (from, to) in reads.into_iter().zip(writes) { step.copy(from, to)?; }
+                        continue;
                     };
-                    let pairs = reads.into_iter().zip(writes);
-                    if let Some(among) = self.joined.get(what.group(self.own)) {
-                        step.distribute(among, kind, pairs)?;
-                    } else {
-                        for (from, to) in pairs { step.copy(from, to)?; }
+                    match what.kind {
+                        Kind::AllGather { .. } => step.distribute(among, Collective::AllGather, reads.into_iter().zip(writes))?,
+                        Kind::AllToAll { .. } => step.distribute(among, Collective::AllToAll, reads.into_iter().zip(writes))?,
+                        Kind::AllReduce(Binary::Maximum) => {
+                            let ty = dtype(shapes[0].element)?;
+                            let from = step.view(reads[0], ty, &[1])?;
+                            let to = step.view(writes[0], ty, &[1])?;
+                            step.word_maximum(among, from, to)?;
+                        }
+                        _ => return Err(RuntimeError::Collective(format!("no direct route for {:?}", what.kind))),
                     }
                 }
                 Action::Exchange(what, shapes) if what.kind == Kind::RaggedAllToAll => {

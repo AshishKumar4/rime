@@ -178,6 +178,18 @@ pub fn distribution(pairs: impl IntoIterator<Item = (usize, usize)>, network: us
     pairs.into_iter().flat_map(|(from, to)| [read(from), write(to)]).chain([write(network)]).collect()
 }
 
+/// Each rank gathers a word from every sender in private storage.
+/// Its own output is written only after every sender has arrived.
+pub fn word_maximum(from: usize, to: usize, words: usize, network: usize) -> Vec<Access> {
+    let mut accesses = distribution([(from, words)], network);
+    if from == to {
+        accesses[0] = update(from);
+    } else {
+        accesses.push(write(to));
+    }
+    accesses
+}
+
 /// A write through a view preserves the rest of its root. Resolve all
 /// views before computing lifetimes, including those in nested loops.
 pub fn whole(accesses: &[Access], root: impl Fn(usize) -> usize) -> Vec<Access> {

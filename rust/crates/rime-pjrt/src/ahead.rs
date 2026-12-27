@@ -393,7 +393,12 @@ fn seconds(step: &Step, tensors: &[Tensor], speeds: &Speeds) -> f64 {
             // the nonlocal intervals (Rime.Graph.accepted_distribution).
             let ranks = what.groups.iter().map(Vec::len).max().unwrap_or(1);
             if ranks == 1 { return all / speeds.memory; }
-            let payload = written * Speeds::remote(ranks as f64);
+            let received = if matches!(what.kind, crate::exchange::Kind::AllReduce(_)) {
+                written * ranks as f64
+            } else {
+                written
+            };
+            let payload = received * Speeds::remote(ranks as f64);
             speeds.start + (payload / speeds.link_rate(&what.groups)).max(all / speeds.memory)
         }
         Action::Exchange(what, _) if what.groups.iter().any(|group| group.len() > 1) => {

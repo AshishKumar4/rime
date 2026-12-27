@@ -1411,8 +1411,29 @@ impl Builder<'_> {
                         if let Some(patch) = patch { self.remember(node, added, patch); }
                         sent.push(added);
                     }
-                    // A local indexed transfer has exactly one piece.
-                    if among.is_some() { self.launch(graph, &sent, barrier())? } else { sent[0] }
+                    // The exit rendezvous makes every sender's word
+                    // visible. Reduction is local, so the next entry
+                    // rendezvous can reuse the same inbox safely.
+                    let done = if among.is_some() { self.launch(graph, &sent, barrier())? } else { sent[0] };
+                    if let [piece] = pieces.as_slice()
+                        && let Route::Maximum { result, signed } = piece.route
+                    {
+                        let params = vec![
+                            Param::U64(self.layout.addresses[result]),
+                            Param::U64(self.layout.addresses[piece.received]),
+                            Param::U32(ranks),
+                            Param::U32(if signed { 1 << 31 } else { 0 }),
+                            Param::U64(stop),
+                        ];
+                        let work = one_thread(kernels.maximum.clone(), params);
+                        let added = self.launch(graph, &[done], work.clone())?;
+                        if Slot::argument_root(&self.layout.slots, result).is_some() {
+                            self.remember(node, added, Patch::Send { work, slots: vec![result] });
+                        }
+                        added
+                    } else {
+                        done
+                    }
                 }
                 Action::Loop {
                     condition,
@@ -1624,6 +1645,7 @@ fn controls(frame: &Frame, captured: &mut std::slice::Iter<'_, Captured>, loops:
 struct PeerKernels {
     send: Arc<EntryPoint>,
     barrier: Arc<EntryPoint>,
+    maximum: Arc<EntryPoint>,
 }
 
 impl PeerKernels {
@@ -1644,6 +1666,7 @@ impl PeerKernels {
                 slots.extend(offsets);
                 (kinds, per_peer, row_bytes, rows, [updates, 1, 1])
             }
+            Route::Maximum { .. } => (0, 0, 4, [1, u64::from(ranks)], [1, ranks, 1]),
             Route::Uniform { kind, bytes } => {
                 let blocks = bytes.div_ceil(16 * u64::from(RAGGED_THREADS));
                 let blocks = blocks.min(i32::MAX as u64) as u32;
@@ -1729,7 +1752,11 @@ impl PeerTables {
         let function = |name| -> Result<_, DriverError> {
             Ok(Arc::new(EntryPoint::new(context.clone(), module.load_function(name)?)))
         };
-        let kernels = PeerKernels { send: function("rime_ragged")?, barrier: function("rime_ragged_barrier")? };
+        let kernels = PeerKernels {
+            send: function("rime_ragged")?,
+            barrier: function("rime_ragged_barrier")?,
+            maximum: function("rime_word_maximum")?,
+        };
         let memory = gpu.uninitialized(stream, BufferDType::U64, &[words as u64])?;
         let mut sequence = HashMap::new();
         for table in &mut tables {
