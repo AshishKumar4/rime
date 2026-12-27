@@ -24,6 +24,24 @@ use rime_graph::Memory;
 use crate::compile::{Action, Step, Tensor, Until};
 use crate::partition::Speeds;
 
+mod activations;
+pub(super) use activations::Releases;
+
+/// Re-execution must produce the same bits for the old and new readers,
+/// independently of the caller's policy about *different* runs.
+fn repeatable(action: &Action) -> bool {
+    match action {
+        Action::Launch(kernel) => kernel.repeatable(),
+        Action::Copy | Action::Zero | Action::Peer(..) => true,
+        Action::Exchange(what, shapes) => {
+            use crate::exchange::Kind;
+            !matches!(what.kind, Kind::AllReduce(_) | Kind::ReduceScatter { .. })
+                || shapes.iter().all(|shape| shape.element.is_integer())
+        }
+        Action::Define(_) | Action::Loop { .. } | Action::Transfer { .. } | Action::Barrier => false,
+    }
+}
+
 /// Has `steps` hold what they make ahead only as long as it takes. What they share is of the `memory` that the program
 /// alone sees, and where they are the turn of a loop, of its `own`.
 pub(crate) fn share(
@@ -121,6 +139,7 @@ pub(crate) fn made(steps: &[Step], tensors: &[Tensor], memory: &[Memory], speeds
             let before = steps[nth].reads.iter().flat_map(&wrote).filter(|by| **by < nth);
             left.extend(before.filter(|by| from.insert(**by)));
         }
+        if from.iter().any(|&nth| !repeatable(&steps[nth].action)) { continue; }
         let takes: f64 = from.iter().map(|nth| ends[*nth] - begins[*nth]).sum();
         // The first use is of what the early step made.
         let mut over = f64::INFINITY;
@@ -142,7 +161,7 @@ pub(crate) fn made(steps: &[Step], tensors: &[Tensor], memory: &[Memory], speeds
 /// before. That takes less memory, and more exchanges. Whether there is any such use.
 pub(crate) fn remake(steps: &mut Vec<Step>, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>, all: &[Made], least: f64) -> bool {
     // What goes before a step, and what that step reads instead.
-    let mut more: HashMap<usize, (Vec<Step>, HashMap<usize, usize>)> = HashMap::new();
+    let mut more = Insertions::new();
     for Made { made, from, uses } in all {
         let mut names = HashMap::new();
         for (user, longer) in uses {
@@ -150,14 +169,7 @@ pub(crate) fn remake(steps: &mut Vec<Step>, tensors: &mut Vec<Tensor>, memory: &
                 names.clear();
                 let own = &mut more.entry(*user).or_default().0;
                 for nth in from {
-                    let mut again = steps[*nth].clone();
-                    for tensor in &again.writes {
-                        tensors.push(tensors[*tensor].clone());
-                        memory.push(memory[*tensor]);
-                        names.insert(*tensor, tensors.len() - 1);
-                    }
-                    rename(&mut again, &mut names, tensors, memory);
-                    own.push(again);
+                    own.push(replay(&steps[*nth], &mut names, tensors, memory));
                 }
             }
             if !names.is_empty() {
@@ -165,6 +177,26 @@ pub(crate) fn remake(steps: &mut Vec<Step>, tensors: &mut Vec<Tensor>, memory: &
             }
         }
     }
+    splice(steps, more, tensors, memory)
+}
+
+type Insertions = HashMap<usize, (Vec<Step>, HashMap<usize, usize>)>;
+
+/// Each replay has its own outputs, including every scratch allocation.
+fn replay(
+    step: &Step, names: &mut HashMap<usize, usize>, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>,
+) -> Step {
+    let mut again = step.clone();
+    for &tensor in &step.writes {
+        tensors.push(tensors[tensor].clone());
+        memory.push(memory[tensor]);
+        names.insert(tensor, tensors.len() - 1);
+    }
+    rename(&mut again, names, tensors, memory);
+    again
+}
+
+fn splice(steps: &mut Vec<Step>, mut more: Insertions, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>) -> bool {
     let is_any = !more.is_empty();
     for (nth, mut step) in std::mem::take(steps).into_iter().enumerate() {
         if let Some((again, mut names)) = more.remove(&nth) {

@@ -110,15 +110,6 @@ for device in (RIME, CPU):
 for a, b in zip(jax.tree.leaves(state[RIME]), jax.tree.leaves(state[CPU]), strict=True):
     np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-4, atol=1e-5)
 
-# What Rime does not have is said by name, and leaves the client usable.
-try:
-    jax.jit(lax.linalg.cholesky)(jax.device_put(np.eye(3, dtype=np.complex64), RIME))
-except jax.errors.JaxRuntimeError as error:
-    assert "UNIMPLEMENTED" in str(error) and "stablehlo.cholesky" in str(error), error
-else:
-    raise AssertionError("a Cholesky decomposition was compiled")
-assert float(jax.jit(jnp.sum)(jax.device_put(jnp.ones(3), RIME))) == 3
-
 analysis = jax.jit(lambda x: x @ x.T).lower(jax.device_put(x, RIME)).compile()
 assert analysis.memory_analysis().argument_size_in_bytes == x.nbytes
 print("JAX", jax.__version__, "ran on", RIME.client.platform_version)

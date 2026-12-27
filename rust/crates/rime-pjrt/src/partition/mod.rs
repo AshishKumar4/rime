@@ -74,7 +74,10 @@ pub(crate) fn partition(
             Err(Again::Composites(places)) => take_apart(&mut program, &places),
         }
     };
-    let split = |class: &usize| grid.split(&layout.classes[*class].held.dims);
+    let split = |class: &usize| {
+        let held = &layout.classes[*class].held;
+        grid.split(&held.dims, &held.shares.keys().copied().collect::<Vec<_>>())
+    };
     let args = program.bodies[program.main().body].args.iter().map(|arg| layout.of[arg]);
     let mut inputs: Vec<Option<Split>> = args.map(|class| split(&class)).collect();
     let mut outputs: Vec<Option<Split>> = layout.results.iter().map(split).collect();
@@ -106,7 +109,7 @@ impl Moved {
         };
         for (nth, theirs) in &self.params {
             let Some(split) = &mut inputs[*nth] else { continue };
-            split.places = moved_places(&split.places, (&self.order, theirs));
+            split.reorder(&self.order, theirs);
             let arg = program.bodies[main].args[*nth];
             let shape = program.values[arg].clone();
             program.values.push(shape);
@@ -117,7 +120,7 @@ impl Moved {
         }
         for (nth, theirs) in &self.results {
             let Some(split) = &mut outputs[*nth] else { continue };
-            split.places = moved_places(&split.places, (&self.order, theirs));
+            split.reorder(&self.order, theirs);
             let ours = program.bodies[main].results[*nth];
             let shape = program.values[ours].clone();
             program.values.push(shape);
@@ -129,14 +132,17 @@ impl Moved {
     }
 }
 
-/// The places of the parts that devices have in `order`, of which the device of each number of the mesh is the one
-/// there, as devices have them in `theirs`.
-fn moved_places(places: &[Vec<u64>], (order, theirs): (&[u32], &[u32])) -> Vec<Vec<u64>> {
-    let mut moved = places.to_vec();
-    for (ours, theirs) in order.iter().zip(theirs) {
-        moved[*theirs as usize].clone_from(&places[*ours as usize]);
+impl Split {
+    /// Move both a tile and its summand into the caller's mesh order.
+    fn reorder(&mut self, order: &[u32], theirs: &[u32]) {
+        let before = self.clone();
+        for (&ours, &theirs) in order.iter().zip(theirs) {
+            self.places[theirs as usize].clone_from(&before.places[ours as usize]);
+            if !self.shares.is_empty() {
+                self.shares[theirs as usize] = before.shares[ours as usize];
+            }
+        }
     }
-    moved
 }
 
 /// Has all shardings of `program` be by axes of the numbers that the first mesh gives the devices. Where a mesh has
