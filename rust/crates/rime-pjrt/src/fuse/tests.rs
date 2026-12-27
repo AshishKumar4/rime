@@ -4079,11 +4079,13 @@ fn lossless_cast_roundtrip_on_gemm_operands_keeps_hardware_tma() {
 fn unrolled_layer_loops_share_one_parameterized_kernel_and_serialize_code_once() {
     let mlir = r#"
 "builtin.module"() <{sym_name = "jit_unrolled_layer_loops"}> ({
-  "func.func"() <{function_type = (tensor<4x16xf32>, tensor<16xf32>) -> (tensor<16xf32>, tensor<4x16xi32>), sym_name = "main", sym_visibility = "public"}> ({
-  ^bb0(%weights: tensor<4x16xf32>, %x0: tensor<16xf32>):
+  "func.func"() <{arg_attrs = [{}, {tf.aliasing_output = 0 : i32}, {tf.aliasing_output = 1 : i32}], function_type = (tensor<4x16xf32>, tensor<16xf32>, tensor<4x16xi32>) -> (tensor<16xf32>, tensor<4x16xi32>), sym_name = "main", sym_visibility = "public"}> ({
+  ^bb0(%weights: tensor<4x16xf32>, %x0: tensor<16xf32>, %ids0: tensor<4x16xi32>):
     %z0 = "stablehlo.constant"() <{value = dense<0> : tensor<i32>}> : () -> tensor<i32>
-    %one = "stablehlo.constant"() <{value = dense<1> : tensor<i32>}> : () -> tensor<i32>
-    %ids0 = "stablehlo.constant"() <{value = dense<0> : tensor<4x16xi32>}> : () -> tensor<4x16xi32>
+    %c1 = "stablehlo.constant"() <{value = dense<1> : tensor<i32>}> : () -> tensor<i32>
+    %c2 = "stablehlo.constant"() <{value = dense<2> : tensor<i32>}> : () -> tensor<i32>
+    %c3 = "stablehlo.constant"() <{value = dense<3> : tensor<i32>}> : () -> tensor<i32>
+
     %w0 = "stablehlo.slice"(%weights) <{start_indices = array<i64: 0, 0>, limit_indices = array<i64: 1, 16>, strides = array<i64: 1, 1>}> : (tensor<4x16xf32>) -> tensor<1x16xf32>
     %w0r = "stablehlo.reshape"(%w0) : (tensor<1x16xf32>) -> tensor<16xf32>
     %x1 = "stablehlo.multiply"(%x0, %w0r) : (tensor<16xf32>, tensor<16xf32>) -> tensor<16xf32>
@@ -4092,7 +4094,6 @@ fn unrolled_layer_loops_share_one_parameterized_kernel_and_serialize_code_once()
     %ids1 = "stablehlo.dynamic_update_slice"(%ids0, %i0, %z0, %z0) : (tensor<4x16xi32>, tensor<1x16xi32>, tensor<i32>, tensor<i32>) -> tensor<4x16xi32>
     %ids1b = "stablehlo.optimization_barrier"(%ids1) : (tensor<4x16xi32>) -> tensor<4x16xi32>
 
-    %c1 = "stablehlo.add"(%z0, %one) : (tensor<i32>, tensor<i32>) -> tensor<i32>
     %w1 = "stablehlo.slice"(%weights) <{start_indices = array<i64: 1, 0>, limit_indices = array<i64: 2, 16>, strides = array<i64: 1, 1>}> : (tensor<4x16xf32>) -> tensor<1x16xf32>
     %w1r = "stablehlo.reshape"(%w1) : (tensor<1x16xf32>) -> tensor<16xf32>
     %x2 = "stablehlo.multiply"(%x1b, %w1r) : (tensor<16xf32>, tensor<16xf32>) -> tensor<16xf32>
@@ -4101,7 +4102,6 @@ fn unrolled_layer_loops_share_one_parameterized_kernel_and_serialize_code_once()
     %ids2 = "stablehlo.dynamic_update_slice"(%ids1b, %i1, %c1, %z0) : (tensor<4x16xi32>, tensor<1x16xi32>, tensor<i32>, tensor<i32>) -> tensor<4x16xi32>
     %ids2b = "stablehlo.optimization_barrier"(%ids2) : (tensor<4x16xi32>) -> tensor<4x16xi32>
 
-    %c2 = "stablehlo.add"(%c1, %one) : (tensor<i32>, tensor<i32>) -> tensor<i32>
     %w2 = "stablehlo.slice"(%weights) <{start_indices = array<i64: 2, 0>, limit_indices = array<i64: 3, 16>, strides = array<i64: 1, 1>}> : (tensor<4x16xf32>) -> tensor<1x16xf32>
     %w2r = "stablehlo.reshape"(%w2) : (tensor<1x16xf32>) -> tensor<16xf32>
     %x3 = "stablehlo.multiply"(%x2b, %w2r) : (tensor<16xf32>, tensor<16xf32>) -> tensor<16xf32>
@@ -4110,7 +4110,6 @@ fn unrolled_layer_loops_share_one_parameterized_kernel_and_serialize_code_once()
     %ids3 = "stablehlo.dynamic_update_slice"(%ids2b, %i2, %c2, %z0) : (tensor<4x16xi32>, tensor<1x16xi32>, tensor<i32>, tensor<i32>) -> tensor<4x16xi32>
     %ids3b = "stablehlo.optimization_barrier"(%ids3) : (tensor<4x16xi32>) -> tensor<4x16xi32>
 
-    %c3 = "stablehlo.add"(%c2, %one) : (tensor<i32>, tensor<i32>) -> tensor<i32>
     %w3 = "stablehlo.slice"(%weights) <{start_indices = array<i64: 3, 0>, limit_indices = array<i64: 4, 16>, strides = array<i64: 1, 1>}> : (tensor<4x16xf32>) -> tensor<1x16xf32>
     %w3r = "stablehlo.reshape"(%w3) : (tensor<1x16xf32>) -> tensor<16xf32>
     %x4 = "stablehlo.multiply"(%x3b, %w3r) : (tensor<16xf32>, tensor<16xf32>) -> tensor<16xf32>
@@ -4133,13 +4132,13 @@ fn unrolled_layer_loops_share_one_parameterized_kernel_and_serialize_code_once()
             _ => None,
         })
         .collect();
-    assert!(loop_launches.len() >= 4, "expected at least 4 per-layer loop launches, got {}", loop_launches.len());
+    assert_eq!(loop_launches.len(), 4, "expected 4 per-layer loop launches");
     let distinct_symbols: std::collections::HashSet<&str> =
         loop_launches.iter().map(|l| l.code.symbol.as_str()).collect();
-    assert!(
-        distinct_symbols.len() <= 2,
-        "4 unrolled layers must collapse into parameterized loop kernels, got {} distinct symbols: {:?}",
+    assert_eq!(
         distinct_symbols.len(),
+        1,
+        "all 4 unrolled layers must collapse into one parameterized loop kernel, got {:?}",
         distinct_symbols
     );
     // Serialized round-trip must preserve shared `Arc<Code>` identity and scalar bindings.
@@ -4153,7 +4152,7 @@ fn unrolled_layer_loops_share_one_parameterized_kernel_and_serialize_code_once()
             _ => None,
         })
         .collect();
-    assert_eq!(reloaded_ptrs.len(), distinct_symbols.len(), "deserialized Arc<Code> must stay deduplicated");
+    assert_eq!(reloaded_ptrs.len(), 1, "deserialized Arc<Code> must stay deduplicated");
 }
 
 /// Raw JAX StableHLO exports before CHLO legalization carry `chlo.square`; lowering it to
