@@ -7691,7 +7691,7 @@ private theorem weight_only_tcgen05_smem_for_spec
         dsimp at hrt ⊢
         simp only [lift, bind_ok]
         cases hm : U32.checked_mul stage_stride stages with
-        | none => simp only [WP.spec_ok]
+        | none => simp only
         | some ring =>
           have hring : ring.val = stage_stride.val * stages.val := u32_checked_mul_some_gemm hm
           dsimp
