@@ -2579,12 +2579,12 @@ fn build_mma_sync_rec_kernel(
         body.push("add.u64 %rd_ck, %rd_k, %rd_off;".into());
         emit_copy_rows(
             body, "%rd_ck", "%r_sbase", spec.chunk_size, k_row_bytes, k_row_bytes, u64::from(k_row_bytes), CopyOrder::Linear,
-            Tail::Zeros, threads_per_block, &format!("RK_{suffix}"),
+            Tail::Zeros("%r_valid_ld"), threads_per_block, &format!("RK_{suffix}"),
         );
         if loads_b {
             body.push(format!("mul.wide.u32 %rd_off, {actual_chunk}, {b_tile_bytes};"));
             body.push("add.u64 %rd_cv, %rd_v, %rd_off;".into());
-            let tail = if values_are_states { Tail::Whole } else { Tail::Zeros };
+            let tail = if values_are_states { Tail::Whole } else { Tail::Zeros("%r_valid_ld") };
             emit_copy_rows(
                 body, "%rd_cv", "%r_load_v", b_rows, b_row_bytes, b_row_bytes, u64::from(b_row_bytes), CopyOrder::Linear, tail,
                 threads_per_block, &format!("RV_{suffix}"),
