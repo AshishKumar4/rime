@@ -4988,6 +4988,11 @@ fn xla_composite_schema<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     let dtype_tags: Vec<&str> = WIRE_DTYPE_TAGS.iter().map(|&(t, _)| t).collect();
     root.set_item("dtype_tags", dtype_tags)?;
     root.set_item("io_dtype_tags", IO_DTYPE_TAGS)?;
+    root.set_item("scan_default_threads", rime_ptx::codegen::rows::DEFAULT_SCAN_THREADS)?;
+    root.set_item("scan_items_per_thread", rime_ptx::codegen::rows::SCAN_ITEMS_PER_THREAD)?;
+    root.set_item("recurrence_dim_quantum", rime_ptx::codegen::recurrence::CHUNK_DIM_QUANTUM)?;
+    root.set_item("dropout_domain", rime_ptx::codegen::attention::DROP_DOMAIN)?;
+    root.set_item("dropout_threshold_scale", rime_ptx::codegen::attention::DROP_THRESHOLD_SCALE)?;
     let composites = PyDict::new(py);
     for schema in COMPOSITE_SCHEMAS {
         let entry = PyDict::new(py);

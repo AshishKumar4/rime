@@ -43,8 +43,9 @@ pub use plan::{
     hopper_value_warpgroups, probability_slot_bytes, hopper_values_ring, ring_barrier_bytes,
 };
 pub use surface::{
-    AttentionLayout, AttentionSurface, Bias, Carried, CodeKind, CodeScales, Codes, Dropout, Gate, GateAct, KeyCache, KeySpans,
-    Pages, QueryPrologue, Rope, RopePullback, Rounds, Sinks,
+    AttentionLayout, AttentionSurface, Bias, Carried, CodeKind, CodeScales, Codes, DROP_DOMAIN,
+    DROP_THRESHOLD_SCALE, Dropout, Gate, GateAct, KeyCache, KeySpans, Pages, QueryPrologue, Rope,
+    RopePullback, Rounds, Sinks,
 };
 
 use rime_facts::TargetSm;

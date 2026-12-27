@@ -2781,6 +2781,11 @@ class XlaCompositeSchemaDict(TypedDict):
     custom_call_target: str
     dtype_tags: list[str]
     io_dtype_tags: list[str]
+    scan_default_threads: int
+    scan_items_per_thread: int
+    recurrence_dim_quantum: int
+    dropout_domain: int
+    dropout_threshold_scale: float
     composites: dict[str, XlaCompositeEntrySchemaDict]
 
 def xla_composite_schema() -> XlaCompositeSchemaDict: ...
