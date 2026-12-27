@@ -768,7 +768,7 @@ fn offline_topology_and_compile_roundtrip_through_c_api() {
     let fp2 = get!(TopologyDescription_Fingerprint(PJRT_TopologyDescription_Fingerprint_Args { topology: topo2 })).fingerprint;
     assert_eq!(fp1, fp2);
 
-    let mlir = crate::fixtures::read("add_one.generic.mlir");
+    let mlir = include_str!("../../tests/fixtures/add_one.generic.mlir").as_bytes();
     // SAFETY: PJRT_Program holds only integers and pointers.
     let mut program: PJRT_Program = unsafe { std::mem::zeroed() };
     program.struct_size = size_of::<PJRT_Program>();
