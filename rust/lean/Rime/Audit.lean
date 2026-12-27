@@ -65,10 +65,10 @@ What is assumed, not proved:
 - the shared base above, and each guarantee's external models, among them the catalog's accessors,
   whose own arithmetic (`tensor_rate`'s scaling by a quotient) is outside the zero-divisor check;
 - that the allocator returns the memory a valid layout asks for (Aeneas's `Vec` never fails below
-  `usize::MAX` elements; Rust's also panics past `isize::MAX` bytes, which the plan checker's
-  guarantees rule out by `Rime.Graph.Fits` and the rank checker's by `Rime.Graph.Ranks.RanksFit`,
-  every other `Vec` the pricing makes holding at most a slice already in memory or a fixed 22-entry
-  table);
+  `usize::MAX` elements; Rust's also panics past `isize::MAX` bytes, which the chain lists' guarantees
+  rule out by `ChainsFit` at the target's `size_of::<Chain>()`, the plan checker's by `Rime.Graph.Fits` and the
+  rank checker's by `Rime.Graph.Ranks.RanksFit`,
+  every other `Vec` the pricing makes holding at most a slice already in memory or a handful);
 - that a `Rate`, `Divisor` or `PricedTarget` holds its invariant (`RateOk`, `DivisorOk`, `PricedOk`):
   their fields are private to Rust, so every value is made by a constructor, each of which has its
   guarantee here, while the extraction erases the privacy and the prices' theorems assume it.
@@ -153,10 +153,22 @@ def readsNonZeroU32 : List Name :=
     `core.num.niche_types.NonZeroU32Inner.Insts.CoreCloneClone.clone] ++ niche ++
     [`instNicheNonZeroU32InnerU32]
 
+/-- Comparing two chains' stages (`NonZero<u32>`'s `<=`, through its niche). -/
+def comparesStages : List Name :=
+  niche ++ [`core.num.niche_types.NonZeroU32Inner.Insts.CoreCloneClone.clone,
+    `core.num.nonzero.NonZero.Insts.CoreCmpPartialOrdNonZero.le, `instNicheNonZeroU32InnerU32]
+
+/-- The fewer of two chains' stages (`NonZero<u32>`'s `Ord::min`). -/
+def fewestStages : List Name :=
+  [`core.num.nonzero.NonZero.Insts.CoreCmpOrd.min, `core.num.nonzero.NonZero.Insts.CoreCmpOrd.min.match_1]
+
 /-- Comparing strings, and an error message's text (`to_string` of a `str`). -/
 def toStringModel : List Name :=
   [`Str.Insts.CoreCmpPartialEqStr.eq, `Str.Insts.CoreFmtDisplay.fmt,
     `alloc.string.ToString.Blanket.to_string, `alloc.string.ToString.Blanket.to_string.read]
+
+/-- A chain list's room (`chain_room`): `size_of::<Chain>()`, uninterpreted, and `Vec::truncate`. -/
+def chainRoom : List Name := [`core.mem.size_of, `core.mem.size_of.read, `alloc.vec.Vec.truncate]
 
 /-- A target's facts, each read through its uninterpreted accessor: `TargetSpec::<fact>` and the
 `read` its model returns. -/
@@ -501,10 +513,40 @@ def guarantees : List Guarantee := [
     domain := "every divisor" },
   { entry := `rime_facts.work.ratio.Divisor.quotient, proof := `Rime.Facts.divisor_quotient_spec
     domain := "every divisor (DivisorOk) and numerator: f64" },
-  -- Work scaling & unit pricing zero-division-freedom.
+  -- Chains and works.
+  { entry := `rime_facts.work.kept_chains, proof := `Rime.Facts.kept_chains_spec
+    domain := "every chains"
+    trusts := chainStages ++ comparesStages ++ [`alloc.vec.Vec.truncate] },
+  { entry := `rime_facts.work.chain_room, proof := `Rime.Facts.chain_room_spec
+    domain := "every count (None: more than a usize counts): room exactly where that many chains \
+      fit one allocation, UnrepresentableChains otherwise"
+    trusts := chainStages ++ [`core.mem.size_of, `core.mem.size_of.read] },
+  { entry := `rime_facts.work.parallel_chains, proof := `Rime.Facts.parallel_chains_spec
+    domain := "every left and right chains; Ok where both fit one allocation, \
+      UnrepresentableChains otherwise"
+    trusts := chainStages ++ comparesStages ++ chainRoom },
+  { entry := `rime_facts.work.followed_chains, proof := `Rime.Facts.followed_chains_spec
+    domain := "every first and then chains; Ok where every pair fits one allocation, \
+      UnrepresentableChains otherwise"
+    trusts := chainStages ++ comparesStages ++ fewestStages ++ chainRoom },
+  { entry := `rime_facts.work.by_buffer_add, proof := `Rime.Facts.by_buffer_add_spec
+    domain := "every left and right" },
+  { entry := `rime_facts.work.Work.add_parallel, proof := `Rime.Facts.add_parallel_spec
+    domain := "every two works; Ok where their chains fit one allocation"
+    trusts := chainStages ++ comparesStages ++ chainRoom },
+  { entry := `rime_facts.work.Work.then, proof := `Rime.Facts.work_then_spec
+    domain := "every two works; Ok where every pair of their chains fits one allocation"
+    trusts := chainStages ++ comparesStages ++ fewestStages ++ chainRoom },
+  { entry := `rime_facts.work.Work.repeated, proof := `Rime.Facts.work_repeated_spec
+    domain := "every work and count: f64"
+    trusts := chainStages },
   { entry := `rime_facts.work.Work.scaled_per_program, proof := `Rime.Facts.scaled_per_program_spec
     domain := "every work and programs: NonZeroU64"
     trusts := readsNonZeroU64 ++ chainStages },
+  { entry := `rime_facts.work.most_works, proof := `Rime.Facts.most_works_spec
+    domain := "every works; Ok where all their chains fit one allocation"
+    trusts := chainStages ++ comparesStages ++ chainRoom ++ [`F64.Insts.CoreDefaultDefault.default,
+      `alloc.vec.Vec.Insts.CoreDefaultDefault.default] },
   -- A target prepared for pricing.
   { entry := `rime_facts.work.PricedTarget.new, proof := `Rime.Facts.priced_target_new_spec
     domain := "every target; Ok of one whose every rate is a rate, or InvalidRate or \

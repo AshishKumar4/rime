@@ -28,7 +28,16 @@
 --start-from=rime_facts::work::ratio::Divisor::stages
 --start-from=rime_facts::work::ratio::Divisor::get
 --start-from=rime_facts::work::ratio::Divisor::quotient
+--start-from=rime_facts::work::kept_chains
+--start-from=rime_facts::work::chain_room
+--start-from=rime_facts::work::parallel_chains
+--start-from=rime_facts::work::followed_chains
+--start-from=rime_facts::work::by_buffer_add
+--start-from=rime_facts::work::Work::add_parallel
+--start-from=rime_facts::work::Work::then
+--start-from=rime_facts::work::Work::repeated
 --start-from=rime_facts::work::Work::scaled_per_program
+--start-from=rime_facts::work::most_works
 --start-from=rime_facts::work::PricedTarget::new
 --start-from=rime_facts::work::PricedTarget::rates
 --start-from=rime_facts::work::PricedTarget::spec
