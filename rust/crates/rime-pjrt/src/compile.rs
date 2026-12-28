@@ -609,12 +609,27 @@ pub(crate) fn finish(
         let parallel = device.parallelism();
         let viewable = &viewable;
         let updated = HashMap::new();
+        let main_aliases: Vec<(Value, Value)> = local
+            .program
+            .main()
+            .params
+            .iter()
+            .enumerate()
+            .filter_map(|(param_idx, param)| {
+                let res_idx = param.alias?;
+                let arg = main.args[param_idx];
+                let res = main.results[res_idx];
+                (local.program.values[arg].bytes() == local.program.values[res].bytes()
+                    && param.space == local.program.main().spaces[res_idx])
+                    .then_some((res, arg))
+            })
+            .collect();
         let program = &mut local.program;
         let constants = crate::flat::constants(program);
         let mut fuser = Fuser {
             program, parallel, views, constants, viewable, updated, refused, hosted, fresh: &stacks.fresh,
         };
-        main = fuser.frame(main);
+        main = fuser.frame(main, &main_aliases);
         if !fuser.refused.is_empty() {
             let refused: Vec<String> = without.into_iter().chain(fuser.refused).collect();
             return Err(Error::unimplemented(format!("these operations on this device: {}", refused.join(", "))));

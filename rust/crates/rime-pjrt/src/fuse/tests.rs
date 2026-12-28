@@ -4208,3 +4208,86 @@ fn offline_cuda_targets_match_driver_reported_h100_b200_b300_devices() {
             .unwrap_or_else(|e| panic!("{sku} offline target {:?} failed live load: {e}", offline.device));
     }
 }
+
+/// When a large training step (>255 total buffer slots across parameter banks) updates donated Adam
+/// `m`/`v` moments before late `bf16` compute-weight casts absorb the `p` update, co-packing and
+/// alias-aware ordering must preserve every requested input/output alias without losing `m`/`v`
+/// donation to horizontal `MOST_BUFFERS` saturation.
+#[test]
+fn donated_adam_moments_survive_late_bf16_casts_past_255_slots() {
+    // 45 banks × (p, m, v, g) = 180 inputs + 45 × (p, m, v, p_bf16) = 180 outputs (360 slots > 255).
+    const BANKS: usize = 45;
+    let dims = &[512u64];
+    let mut maker = Maker::new(207321);
+    let pred = maker.param(Element::Pred, &[]);
+    let mut ps = Vec::with_capacity(BANKS);
+    let mut ms = Vec::with_capacity(BANKS);
+    let mut vs = Vec::with_capacity(BANKS);
+    let mut gs = Vec::with_capacity(BANKS);
+    for _ in 0..BANKS {
+        ps.push(maker.param(Element::F32, dims));
+        ms.push(maker.param(Element::F32, dims));
+        vs.push(maker.param(Element::F32, dims));
+        gs.push(maker.param(Element::F32, dims));
+    }
+    let b1 = maker.splat(0, Element::F32, dims, 0.9f32.to_bits() as u64);
+    let b2 = maker.splat(0, Element::F32, dims, 0.99f32.to_bits() as u64);
+    let lr = maker.splat(0, Element::F32, dims, 0.01f32.to_bits() as u64);
+    let eps = maker.splat(0, Element::F32, dims, 1e-5f32.to_bits() as u64);
+    let mut p_sels = Vec::with_capacity(BANKS);
+    let mut m_sels = Vec::with_capacity(BANKS);
+    let mut v_sels = Vec::with_capacity(BANKS);
+    let mut p_bf16s = Vec::with_capacity(BANKS);
+    // Emit all m_new / v_new first, then p_select, then m_select / v_select, then late bf16 casts
+    // (mirroring the trainer's exact IR order where `stores_where_asked` pulls `p_select` late).
+    let mut m_news = Vec::with_capacity(BANKS);
+    let mut v_news = Vec::with_capacity(BANKS);
+    for i in 0..BANKS {
+        let bm = maker.op(0, Op::Binary(Binary::Multiply), &[b1, ms[i]], (Element::F32, dims));
+        let m_new = maker.op(0, Op::Binary(Binary::Add), &[bm, gs[i]], (Element::F32, dims));
+        let g2 = maker.op(0, Op::Binary(Binary::Multiply), &[gs[i], gs[i]], (Element::F32, dims));
+        let bv = maker.op(0, Op::Binary(Binary::Multiply), &[b2, vs[i]], (Element::F32, dims));
+        let v_new = maker.op(0, Op::Binary(Binary::Add), &[bv, g2], (Element::F32, dims));
+        m_news.push(m_new);
+        v_news.push(v_new);
+    }
+    for i in 0..BANKS {
+        let sq = maker.op(0, Op::Unary(Unary::Sqrt), &[v_news[i]], (Element::F32, dims));
+        let den = maker.op(0, Op::Binary(Binary::Add), &[sq, eps], (Element::F32, dims));
+        let step = maker.op(0, Op::Binary(Binary::Divide), &[m_news[i], den], (Element::F32, dims));
+        let scaled = maker.op(0, Op::Binary(Binary::Multiply), &[lr, step], (Element::F32, dims));
+        let p_new = maker.op(0, Op::Binary(Binary::Subtract), &[ps[i], scaled], (Element::F32, dims));
+        p_sels.push(maker.op(0, Op::Select, &[pred, p_new, ps[i]], (Element::F32, dims)));
+    }
+    for i in 0..BANKS {
+        m_sels.push(maker.op(0, Op::Select, &[pred, m_news[i], ms[i]], (Element::F32, dims)));
+        v_sels.push(maker.op(0, Op::Select, &[pred, v_news[i], vs[i]], (Element::F32, dims)));
+    }
+    for i in 0..BANKS {
+        p_bf16s.push(maker.op(0, Op::Convert, &[p_sels[i]], (Element::Bf16, dims)));
+    }
+    let mut results = Vec::with_capacity(BANKS * 4);
+    for i in 0..BANKS {
+        let p_out = results.len();
+        results.push(p_sels[i]);
+        let m_out = results.len();
+        results.push(m_sels[i]);
+        let v_out = results.len();
+        results.push(v_sels[i]);
+        results.push(p_bf16s[i]);
+        // Params start at index 1 (after `pred`), 4 per bank: (p, m, v, g).
+        let base = 1 + 4 * i;
+        maker.program.functions[0].params[base].alias = Some(p_out);
+        maker.program.functions[0].params[base + 1].alias = Some(m_out);
+        maker.program.functions[0].params[base + 2].alias = Some(v_out);
+    }
+    let prog = maker.returns(&results);
+    let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+    assert_eq!(found, want);
+    for i in 0..BANKS {
+        let base = 1 + 4 * i;
+        assert_eq!(compiled.aliases[base], Some(4 * i), "bank {i} p lost alias");
+        assert_eq!(compiled.aliases[base + 1], Some(4 * i + 1), "bank {i} m lost alias");
+        assert_eq!(compiled.aliases[base + 2], Some(4 * i + 2), "bank {i} v lost alias");
+    }
+}

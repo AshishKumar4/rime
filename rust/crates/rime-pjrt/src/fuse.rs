@@ -816,20 +816,32 @@ impl Fuser<'_> {
     }
 
     /// Makes loops of what is left of `frame`'s operations, and of the frames in it.
-    pub(crate) fn frame(&mut self, mut frame: Frame) -> Frame {
+    /// `aliases` names `(result_value, donated_input_value)` pairs so donated siblings co-pack
+    /// and alias writers stay ordered after independent readers of their donated inputs.
+    pub(crate) fn frame(&mut self, mut frame: Frame, aliases: &[(Value, Value)]) -> Frame {
         self.initial_zeros(&mut frame);
         let Frame { args, work, results } = frame;
         let work = work.into_iter().map(|mut work| {
             work.doing = match work.doing {
                 Doing::Loop { turns, body } => {
                     let turns = match turns {
-                        Turns::While(condition) => Turns::While(self.frame(condition)),
+                        Turns::While(condition) => Turns::While(self.frame(condition, &[])),
                         count @ Turns::Count(_) => count,
                     };
-                    Doing::Loop { turns, body: self.frame(body) }
+                    let loop_aliases: Vec<(Value, Value)> = body
+                        .args
+                        .iter()
+                        .zip(&body.results)
+                        .filter(|&(&arg, &res)| self.shape(arg).bytes() == self.shape(res).bytes())
+                        .map(|(&arg, &res)| (res, arg))
+                        .collect();
+                    Doing::Loop { turns, body: self.frame(body, &loop_aliases) }
                 }
                 Doing::Choose { flags, frames } => {
-                    Doing::Choose { flags, frames: frames.into_iter().map(|frame| self.frame(frame)).collect() }
+                    Doing::Choose {
+                        flags,
+                        frames: frames.into_iter().map(|frame| self.frame(frame, &[])).collect(),
+                    }
                 }
                 Doing::Node(ref node @ Node { op: Op::Merge { body, pass }, .. }) if self.fits(node) => {
                     Doing::Sort(Box::new(self.sort(node, body, pass)))
@@ -923,7 +935,14 @@ impl Fuser<'_> {
             }
         }
         let device = self.parallel;
-        let work = beside(work, &self.views, self.program);
+        let alias_of: HashMap<Value, Value> = aliases
+            .iter()
+            .map(|&(res, old)| (self.views.is(res), self.views.is(old)))
+            .filter(|&(res, old)| res != old)
+            .collect();
+        let work = copack_alias_siblings(work, &alias_of, &self.views, self.program);
+        let work = defer_alias_writers(work, &alias_of, &self.views, self.program);
+        let work = beside(work, &alias_of, &self.views, self.program);
         Frame { work: self.after(work, (&args, &results), device), args, results }
     }
 
@@ -1025,30 +1044,249 @@ fn alone(loops: &Loops, device: Parallelism) -> Option<Loops> {
     alone.steps(device).is_ok_and(|steps| steps <= BLOCK).then_some(alone)
 }
 
+/// Side-effecting, collective, control-flow, or barrier work that loops must not reorder across.
+fn is_fence(work: &Work) -> bool {
+    matches!(
+        work.doing,
+        Doing::Exchange(_)
+            | Doing::Agreed { .. }
+            | Doing::Loop { .. }
+            | Doing::Choose { .. }
+            | Doing::Node(Node { op: Op::Barrier | Op::After | Op::Send { .. } | Op::Recv { .. }, .. })
+    )
+}
+
+/// True data/in-place hazard between `before` and `next` (without alias targets).
+fn data_waits(before: &Work, next: &Work, views: &Views, program: &Program) -> bool {
+    let overlaps_any = |a: &[Value], b: &[Value]| {
+        a.iter().any(|&x| b.iter().any(|&y| views.overlaps(program, x, y)))
+    };
+    let written = |w: &Work| -> Vec<Value> {
+        let mut out = w.writes.clone();
+        out.extend(w.updates().into_iter().map(|(_, input)| w.reads[input]));
+        out
+    };
+    let (bw, nw) = (written(before), written(next));
+    overlaps_any(&bw, &next.reads) || overlaps_any(&nw, &before.reads) || overlaps_any(&bw, &nw)
+}
+
+/// Donated input roots that `work` intends to overwrite in place via its alias-bound outputs.
+fn alias_targets<'a>(
+    work: &'a Work,
+    alias_of: &'a HashMap<Value, Value>,
+    views: &'a Views,
+) -> impl Iterator<Item = Value> + 'a {
+    work.writes.iter().filter_map(|&w| alias_of.get(&views.is(w)).copied())
+}
+
+/// Verifies that every alias-bound output in `work` still satisfies `Loops::try_update` together
+/// with all other alias outputs in `work` (matching `Placer::updates`).
+fn can_alias_all(
+    work: &Work,
+    alias_of: &HashMap<Value, Value>,
+    views: &Views,
+    program: &Program,
+) -> bool {
+    let Doing::Loops(loops) = &work.doing else {
+        return false;
+    };
+    let mut test = (**loops).clone();
+    for (to, &written) in work.writes.iter().enumerate() {
+        let Some(&old) = alias_of.get(&views.is(written)) else {
+            continue;
+        };
+        let reads: Vec<usize> = (0..work.reads.len())
+            .filter(|&r| views.overlaps(program, work.reads[r], old))
+            .collect();
+        match reads[..] {
+            [] => {}
+            [from] if test.in_place.contains(&(to, from)) => {}
+            [from] => {
+                if !test.try_update(to, from) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Co-packs donated alias writers with same-shape `Doing::Loops` siblings that still read their
+/// donated input before unrelated horizontal packing consumes the `MOST_BUFFERS` budget. Moving an
+/// earlier alias writer (such as Adam `m`/`v`) forward into its later reader (such as a parameter
+/// update fused with a late bf16 cast) lets `Loops::try_update` merge both into one part via
+/// `Part::together`, preserving in-place aliasing and deduplicating shared arithmetic.
+fn copack_alias_siblings(
+    mut work: Vec<Work>,
+    alias_of: &HashMap<Value, Value>,
+    views: &Views,
+    program: &Program,
+) -> Vec<Work> {
+    if alias_of.is_empty() {
+        return work;
+    }
+    let mut i = 0;
+    while i < work.len() {
+        if !matches!(work[i].doing, Doing::Loops(_)) {
+            i += 1;
+            continue;
+        }
+        let targets: Vec<Value> = alias_targets(&work[i], alias_of, views).collect();
+        if targets.is_empty() {
+            i += 1;
+            continue;
+        }
+        // Find the last reader of any of `work[i]`'s donated inputs before the next fence.
+        let mut last_reader = None;
+        for (j, later) in work.iter().enumerate().skip(i + 1) {
+            if is_fence(later) {
+                break;
+            }
+            if later
+                .reads
+                .iter()
+                .any(|&read| targets.iter().any(|&old| views.overlaps(program, read, old)))
+            {
+                last_reader = Some(j);
+            }
+        }
+        let Some(j) = last_reader else {
+            i += 1;
+            continue;
+        };
+        let legal_move = matches!(work[j].doing, Doing::Loops(_))
+            && fit_beside(&work[j], &work[i])
+            && (i + 1..=j).all(|k| !data_waits(&work[i], &work[k], views, program));
+        if legal_move {
+            let candidate = join(work[j].clone(), work[i].clone());
+            if can_alias_all(&candidate, alias_of, views, program) {
+                work[j] = candidate;
+                work.remove(i);
+                continue;
+            }
+        }
+        i += 1;
+    }
+    work
+}
+
+/// Topologically defers any remaining alias writer past later independent readers of its donated
+/// input (including view overlaps) within each fence-free segment so `Placer::is_over` holds.
+fn defer_alias_writers(
+    mut work: Vec<Work>,
+    alias_of: &HashMap<Value, Value>,
+    views: &Views,
+    program: &Program,
+) -> Vec<Work> {
+    if alias_of.is_empty() {
+        return work;
+    }
+    let max_moves = work.len();
+    for _ in 0..max_moves {
+        let mut moved_any = false;
+        for i in (0..work.len()).rev() {
+            if is_fence(&work[i]) {
+                continue;
+            }
+            let targets: Vec<Value> = alias_targets(&work[i], alias_of, views).collect();
+            if targets.is_empty() {
+                continue;
+            }
+            let mut last_reader = None;
+            for (j, later) in work.iter().enumerate().skip(i + 1) {
+                if is_fence(later) {
+                    break;
+                }
+                if later
+                    .reads
+                    .iter()
+                    .any(|&read| targets.iter().any(|&old| views.overlaps(program, read, old)))
+                {
+                    last_reader = Some(j);
+                }
+            }
+            let Some(j) = last_reader else {
+                continue;
+            };
+            // Closure of works in `i..=j` that transitively depend on `work[i]`.
+            let span = j - i + 1;
+            let mut in_closure = vec![false; span];
+            in_closure[0] = true;
+            for rel in 1..span {
+                let k = i + rel;
+                if (0..rel).any(|p| in_closure[p] && data_waits(&work[i + p], &work[k], views, program)) {
+                    in_closure[rel] = true;
+                }
+            }
+            if in_closure[span - 1] {
+                continue;
+            }
+            // Only defer when moving `in_closure` past `!in_closure` does not introduce a reverse
+            // alias hazard (where an alias writer moving earlier has its donated input read by
+            // `in_closure`).
+            let creates_reverse = (1..span).any(|rel| {
+                !in_closure[rel]
+                    && alias_targets(&work[i + rel], alias_of, views).any(|old| {
+                        (0..span).any(|m| {
+                            in_closure[m]
+                                && work[i + m]
+                                    .reads
+                                    .iter()
+                                    .any(|&read| views.overlaps(program, read, old))
+                        })
+                    })
+            });
+            if creates_reverse {
+                continue;
+            }
+            let mut before_part = Vec::with_capacity(span);
+            let mut after_part = Vec::with_capacity(span);
+            for (rel, item) in work.drain(i..=j).enumerate() {
+                if in_closure[rel] {
+                    after_part.push(item);
+                } else {
+                    before_part.push(item);
+                }
+            }
+            before_part.append(&mut after_part);
+            work.splice(i..i, before_part);
+            moved_any = true;
+            break;
+        }
+        if !moved_any {
+            break;
+        }
+    }
+    work
+}
+
 /// `work` with loops that wait for nothing of each other in one kernel, one launch: each joins the latest loops before it
 /// that neither they nor anything after them makes what it reads or reads what it makes, where one kernel has buffers for
-/// both, and no exchange is between them, which what comes after it hides. Loops that update a tensor where it is make
-/// what they read: the memory they update is only theirs once whatever reads it before has.
-fn beside(work: Vec<Work>, views: &Views, program: &Program) -> Vec<Work> {
-    // One that reads what the other writes, either way, waits for it: an update writes what it reads.
+/// both, and no exchange is between them, which what comes after it hides. Loops that update a tensor where it is, or
+/// produce an alias-bound result, wait until whatever reads that donated memory before has finished.
+fn beside(
+    work: Vec<Work>,
+    alias_of: &HashMap<Value, Value>,
+    views: &Views,
+    program: &Program,
+) -> Vec<Work> {
     let waits = |before: &Work, next: &Work| {
-        let reads = |reader: &Work, writer: &Work| {
-            let updates = writer.updates();
-            let updated = updates.iter().map(|(_, input)| &writer.reads[*input]);
-            writer.writes.iter().chain(updated).any(|&out| {
-                reader.reads.iter().any(|&input| views.overlaps(program, out, input))
-            })
+        if data_waits(before, next, views, program) {
+            return true;
+        }
+        let reads_alias_of = |reader: &Work, writer: &Work| {
+            alias_targets(writer, alias_of, views)
+                .any(|old| reader.reads.iter().any(|&input| views.overlaps(program, old, input)))
         };
-        reads(next, before) || reads(before, next)
+        reads_alias_of(before, next) || reads_alias_of(next, before)
     };
     let mut joined: Vec<Work> = Vec::with_capacity(work.len());
     'next: for next in work {
         if matches!(&next.doing, Doing::Loops(_)) {
             for at in (0..joined.len()).rev() {
                 let before = &joined[at];
-                let exchanges = matches!(before.doing, Doing::Exchange(_) | Doing::Agreed { .. } | Doing::Loop { .. }
-                    | Doing::Node(Node { op: Op::Barrier, .. }));
-                if exchanges || waits(before, &next) {
+                if is_fence(before) || waits(before, &next) {
                     break;
                 }
                 if matches!(&before.doing, Doing::Loops(_)) && fit_beside(before, &next) {
