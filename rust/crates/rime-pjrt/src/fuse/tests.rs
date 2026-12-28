@@ -4292,3 +4292,41 @@ fn donated_adam_moments_survive_late_bf16_casts_past_255_slots() {
         assert_eq!(compiled.aliases[base + 2], Some(4 * i + 2), "bank {i} v lost alias");
     }
 }
+
+/// Co-packing an earlier alias writer (`X = x + y[0, :]`) forward into a later reader of `x`
+/// (`R = x * Y[0, :]`) must not cross an intervening kernel (`Y = dot(a, b)`) that aliases `y`:
+/// delaying the `y[0, :]` view read past `Y` would permanently destroy `Y`'s much larger donation
+/// because `Y -> R` is a true data dependency.
+#[test]
+fn copack_does_not_delay_view_read_past_intervening_donated_gemm() {
+    const N: u64 = 128;
+    let mut maker = Maker::new(207322);
+    let x = maker.param(Element::Bf16, &[N]);
+    let y = maker.param(Element::Bf16, &[N, N]);
+    let a = maker.param(Element::Bf16, &[N, N]);
+    let b = maker.param(Element::Bf16, &[N, N]);
+    let y_row_2d = maker.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[y], (Element::Bf16, &[1, N]));
+    let y_row = maker.op(0, Op::Reshape, &[y_row_2d], (Element::Bf16, &[N]));
+    let x_out = maker.op(0, Op::Binary(Binary::Add), &[x, y_row], (Element::Bf16, &[N]));
+    let dot = crate::program::Dot {
+        batch: Vec::new(),
+        contract: vec![(1, 0)],
+        accumulator: Some(Element::F32),
+        tf32: false,
+    };
+    let y_out = maker.op(0, Op::Dot(dot), &[a, b], (Element::Bf16, &[N, N]));
+    let y_out_row_2d =
+        maker.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[y_out], (Element::Bf16, &[1, N]));
+    let y_out_row = maker.op(0, Op::Reshape, &[y_out_row_2d], (Element::Bf16, &[N]));
+    let r_out = maker.op(0, Op::Binary(Binary::Multiply), &[x, y_out_row], (Element::Bf16, &[N]));
+    maker.program.functions[0].params[0].alias = Some(0); // x -> x_out
+    maker.program.functions[0].params[1].alias = Some(1); // y -> y_out (GEMM)
+    let prog = maker.returns(&[x_out, y_out, r_out]);
+    let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+    assert_eq!(found, want);
+    assert_eq!(
+        compiled.aliases[1],
+        Some(1),
+        "intervening donated GEMM output Y must keep its y alias (not lost to X->R co-packing)"
+    );
+}

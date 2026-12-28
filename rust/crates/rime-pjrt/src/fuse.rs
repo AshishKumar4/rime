@@ -1112,6 +1112,27 @@ fn can_alias_all(
     true
 }
 
+/// Whether moving `moving_later` past `staying_earlier` would place a read of some donated root
+/// (or overlapping view) after an earlier work that aliases that donated root.
+fn creates_reverse_alias_hazard(
+    moving_later: &[&Work],
+    staying_earlier: &[&Work],
+    alias_of: &HashMap<Value, Value>,
+    views: &Views,
+    program: &Program,
+) -> bool {
+    staying_earlier.iter().any(|earlier| {
+        alias_targets(earlier, alias_of, views).any(|old| {
+            moving_later.iter().any(|moved| {
+                moved
+                    .reads
+                    .iter()
+                    .any(|&read| views.overlaps(program, read, old))
+            })
+        })
+    })
+}
+
 /// Co-packs donated alias writers with same-shape `Doing::Loops` siblings that still read their
 /// donated input before unrelated horizontal packing consumes the `MOST_BUFFERS` budget. Moving an
 /// earlier alias writer (such as Adam `m`/`v`) forward into its later reader (such as a parameter
@@ -1155,9 +1176,11 @@ fn copack_alias_siblings(
             i += 1;
             continue;
         };
+        let intervening: Vec<&Work> = work[i + 1..j].iter().collect();
         let legal_move = matches!(work[j].doing, Doing::Loops(_))
             && fit_beside(&work[j], &work[i])
-            && (i + 1..=j).all(|k| !data_waits(&work[i], &work[k], views, program));
+            && (i + 1..=j).all(|k| !data_waits(&work[i], &work[k], views, program))
+            && !creates_reverse_alias_hazard(&[&work[i]], &intervening, alias_of, views, program);
         if legal_move {
             let candidate = join(work[j].clone(), work[i].clone());
             if can_alias_all(&candidate, alias_of, views, program) {
@@ -1225,19 +1248,15 @@ fn defer_alias_writers(
             // Only defer when moving `in_closure` past `!in_closure` does not introduce a reverse
             // alias hazard (where an alias writer moving earlier has its donated input read by
             // `in_closure`).
-            let creates_reverse = (1..span).any(|rel| {
-                !in_closure[rel]
-                    && alias_targets(&work[i + rel], alias_of, views).any(|old| {
-                        (0..span).any(|m| {
-                            in_closure[m]
-                                && work[i + m]
-                                    .reads
-                                    .iter()
-                                    .any(|&read| views.overlaps(program, read, old))
-                        })
-                    })
-            });
-            if creates_reverse {
+            let moving_later: Vec<&Work> = (0..span)
+                .filter(|&rel| in_closure[rel])
+                .map(|rel| &work[i + rel])
+                .collect();
+            let staying_earlier: Vec<&Work> = (1..span)
+                .filter(|&rel| !in_closure[rel])
+                .map(|rel| &work[i + rel])
+                .collect();
+            if creates_reverse_alias_hazard(&moving_later, &staying_earlier, alias_of, views, program) {
                 continue;
             }
             let mut before_part = Vec::with_capacity(span);
