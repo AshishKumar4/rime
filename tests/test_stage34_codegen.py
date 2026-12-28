@@ -669,13 +669,17 @@ def test_stage4_rows_family_direct_ptx_codegen_and_abi() -> None:
 
 
 def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
-    # Blackwell B300 dense persistent plan: 2-CTA 256×128, double-buffered TMEM turns=2.
+    # Blackwell B300 dense persistent plan: double-buffered TMEM turns=2, wide tile_n, planar snake band >= 4.
     plan_b300 = rime.codegen_plan_gemm_launch(
         "sm_103a", 4096, 2560, 5120, epilogue="bias_residual", persistent=True, uses_pdl=True
     )
-    assert plan_b300["uses_cta_group_2"] is True and plan_b300["tmem_turns"] == 2
-    n_peers = max(1, plan_b300["cluster_ctas"] // 2)
-    assert plan_b300["grid_block_n"] * n_peers >= 4
+    assert plan_b300["tmem_turns"] == 2 and plan_b300["tile_n"] >= 128
+    assert plan_b300["cluster_ctas"] == (2 if plan_b300["uses_cta_group_2"] else 1)
+    assert plan_b300["grid_block_n"] >= 4
+    plan_b300_2cta = rime.codegen_plan_gemm_launch(
+        "sm_103a", 4096, 2560, 5120, epilogue="bias_residual", persistent=True, uses_pdl=True, requested_tile_m=256
+    )
+    assert plan_b300_2cta["uses_cta_group_2"] is True and plan_b300_2cta["cluster_ctas"] == 2 and plan_b300_2cta["tmem_turns"] == 2
 
     # GatheredRows disables 2-CTA cluster multicast; GatheredSteps forces band=1 and derives split-K.
     plan_gmm = rime.codegen_plan_gemm_launch(
@@ -955,10 +959,19 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     clc_tma_b = rime.codegen_derive_tma_2d(
         256, 256, True, plan_clc["tma_box_n"], plan_clc["tile_k"], "bf16", "sm_103a", plan_clc["swizzle"]
     )
+    if "tma_output:0" in clc_k["param_signature"]:
+        clc_out_cols = 16 if (plan_clc["tma_box_n"] % 16 == 0) else 8
+        clc_tma_out = rime.codegen_derive_tma_2d(
+            512, 128, True, plan_clc["tile_m"] // clc_cta_div, clc_out_cols, "bf16", "sm_103a",
+            f"b{clc_out_cols * 2}",
+        )
+        clc_ret_bind = {"kind": "tma_output", "index": 0, "spec": clc_tma_out}
+    else:
+        clc_ret_bind = {"kind": "device_ret", "index": 0}
     clc_bindings = [
         {"kind": "tma_input", "index": 0, "spec": clc_tma_a},
         {"kind": "tma_input", "index": 1, "spec": clc_tma_b},
-        {"kind": "device_ret", "index": 0},
+        clc_ret_bind,
         {"kind": "u32", "value": 512},
         {"kind": "u32", "value": 256},
         {"kind": "u32", "value": 256},

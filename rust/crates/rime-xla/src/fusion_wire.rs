@@ -1674,13 +1674,12 @@ mod tests {
                         vec![Shape::new(FusionDtype::Bf16, [split_rows, split_n])],
                     );
                     g.outputs = vec![out[0]];
-                    // GroupedGmm hardcodes `tile_k=64` (no tile search yet), so test structural
-                    // split-norm + grouped_gmm composition with `use_cost_gate: false`.
-                    let p = assert_all_plan_and_compile_declined(
+                    // GroupedGmm runs CM02 tile search, so split-norm + grouped_gmm wins the
+                    // default cost gate on single-N-tile `n = 128` over `16384` rows on B300.
+                    let p = assert_all_plan_and_compile(
                         "experts",
                         &g,
                         &["rime.row_norm_fwd", "rime.grouped_gmm"],
-                        &[],
                     );
                     assert_eq!(p.replacements.len(), 2);
                     let _ = rep_by_anchor(&p, norm_id, "rime.row_norm_fwd");

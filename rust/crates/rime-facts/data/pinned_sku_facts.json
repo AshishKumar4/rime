@@ -4689,15 +4689,15 @@
       },
       {
         "name": "tensor.tcgen05MinCycles",
-        "kind": "documented",
-        "measuredOn": null,
+        "kind": "measured",
+        "measuredOn": "B200",
         "role": "engine",
         "source": {
-          "ref": "ptx-isa-9.5",
-          "loc": "\u00a79.7.18: tcgen05 needs sm_100a"
+          "ref": "device-measurement",
+          "loc": "tcgen05 back-to-back issue rate at M64/128/256, N64"
         },
-        "note": "",
-        "number": 0
+        "note": "minimum cycles per tcgen05.mma instruction on narrow tiles",
+        "number": 45
       },
       {
         "name": "FFMA",
@@ -5330,15 +5330,15 @@
       },
       {
         "name": "tensor.tcgen05MinCycles",
-        "kind": "documented",
+        "kind": "inferred",
         "measuredOn": null,
         "role": "engine",
         "source": {
-          "ref": "ptx-isa-9.5",
-          "loc": "\u00a79.7.18: tcgen05 needs sm_100a"
+          "ref": "device-measurement",
+          "loc": "B200 tcgen05 back-to-back issue rate at M64/128/256, N64"
         },
-        "note": "",
-        "number": 0
+        "note": "minimum cycles per tcgen05.mma instruction on narrow tiles",
+        "number": 45
       },
       {
         "name": "FFMA",

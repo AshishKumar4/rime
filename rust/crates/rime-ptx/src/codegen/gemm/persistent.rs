@@ -30,11 +30,13 @@ use crate::codegen::gemm::epilogue::{
 };
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType,
-    GemmPlanError, GemmPlanRequest, GemmScaleMode, copy_bytes, derive_gemm_box_mn, derive_gemm_tma_box_mn, finished_splits,
-    gemm_stage_trailer_bytes, hopper_epilogue_tma_box,
+    GemmPlanError, GemmPlanRequest, GemmScaleMode, blackwell_epilogue_smem_box, copy_bytes,
+    derive_gemm_box_mn, derive_gemm_tma_box_mn, finished_splits, gemm_stage_trailer_bytes,
+    hopper_epilogue_tma_box,
 };
 use crate::codegen::gemm::ring::{
-    Arrival, Fetched, Turns, WsRing, build_ws_tcgen05_dense_kernel, emit_pipelined_mma_sync_k_loop,
+    Arrival, BlackwellTmaEpilogue, Fetched, Turns, WsRing, blackwell_tcgen05_drain_chunk,
+    build_ws_tcgen05_dense_kernel, emit_pipelined_mma_sync_k_loop,
 };
 use crate::codegen::sync_check::Ring;
 use crate::codegen::gemm::staging::{
@@ -132,6 +134,121 @@ fn hopper_tma_epilogue(
         return None;
     }
     hopper_smem_epilogue(req, plan, exec_family)
+}
+
+/// Shared Blackwell `tcgen05` 2D TMA epilogue geometry for pricing (`cost.rs`) and emission.
+/// `has_elem_ops` reflects per-element epilogue work (`has_b_column_scales || hooks.epilogue.is_some()`),
+/// and `scratch` disables TMA for split-pair FP32 scratch launches (`Launch::Sums`).
+pub(crate) fn blackwell_smem_epilogue(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    exec_family: NvidiaIsaFamily,
+    has_elem_ops: bool,
+    scratch: bool,
+) -> Option<BlackwellTmaEpilogue> {
+    if scratch {
+        return None;
+    }
+    blackwell_tma_epilogue_inner(req, has_elem_ops, plan, exec_family)
+}
+
+/// Derives Blackwell `tcgen05` double-buffered 2D `TmaStore` / `TmaReduceAdd` epilogue geometry
+/// for dense TMA GEMMs (plain, fused epilogue, SwiGLU/GeGLU, and Split-K F32) whose drain chunk
+/// matches a TMA swizzle box (`32`/`64`/`128` B/row) inside the planned epilogue SMEM slack.
+fn blackwell_tma_epilogue(
+    spec: Stage4GemmSpec,
+    plan: GemmLaunchPlan,
+    exec_family: NvidiaIsaFamily,
+    hooks: Hooks<'_>,
+    launch: Launch,
+) -> Option<BlackwellTmaEpilogue> {
+    blackwell_smem_epilogue(
+        spec.req,
+        plan,
+        exec_family,
+        spec.epilogue_scales.has_b_column_scales || hooks.epilogue().is_some(),
+        launch != Launch::Whole,
+    )
+}
+
+fn blackwell_tma_epilogue_inner(
+    req: GemmPlanRequest,
+    has_elem_ops: bool,
+    plan: GemmLaunchPlan,
+    exec_family: NvidiaIsaFamily,
+) -> Option<BlackwellTmaEpilogue> {
+    if !super::plan::blackwell_dense_tma_epilogue_allowed(
+        req,
+        exec_family,
+        plan.uses_tma,
+        plan.b_uses_tma,
+        plan.splits,
+    ) {
+        return None;
+    }
+    let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
+    let local_m = plan.tile_m / cta_group;
+    let base_offset = plan
+        .stage_stride_bytes
+        .checked_mul(plan.stages)?
+        .checked_add(gemm_stage_trailer_bytes(plan.stages))?;
+    let slack = plan.smem_bytes.checked_sub(base_offset)?;
+    let (max_row_bytes, _, _) = blackwell_epilogue_smem_box(
+        req,
+        exec_family,
+        plan.tile_m,
+        plan.tile_n,
+        cta_group,
+        plan.splits,
+        slack,
+        true,
+    );
+    if max_row_bytes == 0 {
+        return None;
+    }
+    let out_elem = req.output_dtype.element_bytes();
+    let chunk = blackwell_tcgen05_drain_chunk(req, has_elem_ops, plan, cta_group);
+    let atom_bytes = chunk.checked_mul(out_elem)?;
+    if !matches!(atom_bytes, 32 | 64 | 128) || atom_bytes > max_row_bytes {
+        return None;
+    }
+    let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
+    if (out_n as u64) * (out_elem as u64) < (atom_bytes as u64) {
+        return None;
+    }
+    let seg_n = if req.epilogue.is_gated_packed() { (plan.tile_n / cta_group) / 2 } else { plan.tile_n };
+    let sub_bytes = local_m.checked_mul(atom_bytes)?;
+    if sub_bytes > slack {
+        return None;
+    }
+    let bufs = if seg_n > chunk && sub_bytes.checked_mul(2).is_some_and(|two| two <= slack) {
+        2u32
+    } else {
+        1u32
+    };
+    let tma_dtype = match req.output_dtype {
+        GemmOutputDType::F32 => TmaDataType::Float32,
+        GemmOutputDType::Bf16 => TmaDataType::BFloat16,
+        GemmOutputDType::F16 => TmaDataType::Float16,
+        GemmOutputDType::F8E4M3 => TmaDataType::Uint8,
+        GemmOutputDType::MxFp8 | GemmOutputDType::NvFp4 => return None,
+    };
+    let swizzle = match atom_bytes {
+        128 => SwizzleMode::B128,
+        64 => SwizzleMode::B64,
+        32 => SwizzleMode::B32,
+        _ => return None,
+    };
+    Some(BlackwellTmaEpilogue {
+        box_rows: local_m,
+        atom_bytes,
+        cols: chunk,
+        bufs,
+        sub_bytes,
+        base_offset,
+        swizzle,
+        tma_dtype,
+    })
 }
 
 /// Emits a 128-thread warpgroup-local barrier (`bar.sync 2, 128` for consumer WG 0, `bar.sync 3, 128` for WG 1).
@@ -482,15 +599,6 @@ fn emit_zeroed_a_rows(body: &mut Vec<String>, plan: &GemmLaunchPlan, atom_bytes:
     body.push(format!("bar.sync 1, {threads};"));
 }
 
-/// Cluster TMA multicast mode for `emit_tma_2d_atoms_stage4`: none, Hopper 2×1 B-multicast,
-/// or Blackwell `tcgen05` A-multicast across adjacent N-tile peers.
-#[derive(Clone, Copy)]
-pub(crate) enum TmaMcast<'a> {
-    None,
-    B(&'a str),
-    A { pred: &'a str, mask: &'a str },
-}
-
 /// Emits contiguous swizzle-atom 2D TMA loads for A `[rows_a, tile_k]` and B `[rows_b, tile_k]`.
 ///
 /// `swiglu_b_segments`:
@@ -519,7 +627,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
     a_bytes: u32,
     swiglu_b_segments: u32,
     b_kn_swz: Option<SwizzleMode>,
-    mcast: TmaMcast<'_>,
+    b_mcast_mask: Option<&str>,
 ) {
     let k_row_bytes = dtype.checked_tile_bytes(tile_k).unwrap_or(0);
     let atom_bytes = tma_atom_bytes(dtype, swizzle, tile_k);
@@ -539,11 +647,10 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
         ),
         None => ("shared::cta.global.tile.mbarrier::complete_tx::bytes", String::new()),
     };
-    let emit_a_atom = |body: &mut Vec<String>, k_cur: &str, atom: u32, mc: Option<&str>| {
-        let (scope, tail) = scope_tail(mc);
+    let emit_a_atom = |body: &mut Vec<String>, k_cur: &str, atom: u32| {
         let a_dst = dst_at(a_base_reg, atom * a_atom_bytes);
         body.push(format!(
-            "cp.async.bulk.tensor.2d.{scope} {a_dst}, [%rd_tmap_a, {{{k_cur}, {m_reg}}}], [{bar_reg}]{tail};"
+            "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes {a_dst}, [%rd_tmap_a, {{{k_cur}, {m_reg}}}], [{bar_reg}];"
         ));
     };
     let emit_b_atom = |body: &mut Vec<String>, k_cur: &str, atom: u32, mc: Option<&str>| {
@@ -581,9 +688,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
             body.push(format!("add.u32 %r_bcol_u1, %r_bcol_g1, {up_rows};"));
         }
     };
-    if let TmaMcast::B(mask) = mcast
-        && load_b
-    {
+    if let Some(mask) = b_mcast_mask.filter(|_| load_b) {
         let b_k_reg = if load_a && num_atoms > 1 {
             body.push(format!("mov.u32 %r_kcoord_b, {k_reg};"));
             "%r_kcoord_b"
@@ -595,7 +700,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
                 if atom > 0 {
                     body.push(format!("add.u32 {k_reg}, {k_reg}, {atom_elems};"));
                 }
-                emit_a_atom(body, k_reg, atom, None);
+                emit_a_atom(body, k_reg, atom);
             }
         }
         body.push("@!%p_leader bra L_MCAST_B_DONE;".into());
@@ -611,36 +716,6 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
         body.push("L_MCAST_B_DONE:".into());
         return;
     }
-    if let TmaMcast::A { pred, mask } = mcast
-        && load_a
-    {
-        let a_k_reg = if load_b && b_kn_swz.is_none() && num_atoms > 1 {
-            body.push(format!("mov.u32 %r_kcoord_a, {k_reg};"));
-            "%r_kcoord_a"
-        } else {
-            k_reg
-        };
-        if load_b {
-            emit_b_setup(body, k_reg, None);
-            if b_kn_swz.is_none() {
-                for atom in 0..num_atoms {
-                    if atom > 0 {
-                        body.push(format!("add.u32 {k_reg}, {k_reg}, {atom_elems};"));
-                    }
-                    emit_b_atom(body, k_reg, atom, None);
-                }
-            }
-        }
-        body.push(format!("@!{pred} bra L_MCAST_A_DONE;"));
-        for atom in 0..num_atoms {
-            if atom > 0 {
-                body.push(format!("add.u32 {a_k_reg}, {a_k_reg}, {atom_elems};"));
-            }
-            emit_a_atom(body, a_k_reg, atom, Some(mask));
-        }
-        body.push("L_MCAST_A_DONE:".into());
-        return;
-    }
     if load_b {
         emit_b_setup(body, k_reg, None);
     }
@@ -649,7 +724,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
             body.push(format!("add.u32 {k_reg}, {k_reg}, {atom_elems};"));
         }
         if load_a {
-            emit_a_atom(body, k_reg, atom, None);
+            emit_a_atom(body, k_reg, atom);
         }
         if load_b && b_kn_swz.is_none() {
             emit_b_atom(body, k_reg, atom, None);
@@ -771,7 +846,11 @@ fn build_stage4_gemm_abi_and_params(
         (None, GemmScaleMode::BlockScaledNvFp4) => DimConstraint::LogicalMultipleOf(64),
     };
     let tma_ep = hopper_tma_epilogue(req, plan, exec_family, launch);
-    let tma_out_align = tma_ep.map(|_| {
+    let bw_tma_ep = blackwell_tma_epilogue(spec, plan, exec_family, hooks, launch);
+    let out_tma = tma_ep
+        .map(|ep| (64u32, ep.cols, ep.tma_dtype, ep.swizzle))
+        .or_else(|| bw_tma_ep.map(|ep| (ep.box_rows, ep.cols, ep.tma_dtype, ep.swizzle)));
+    let tma_out_align = out_tma.map(|_| {
         let halved_b = if req.epilogue.is_gated_packed() && !parted { 2u32 } else { 1u32 };
         (16 / req.output_dtype.element_bytes()) * halved_b
     });
@@ -985,12 +1064,12 @@ fn build_stage4_gemm_abi_and_params(
         params.push(PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::Scratch(0));
         scratch_specs.push(sums());
-    } else if let Some(ep) = tma_ep {
+    } else if let Some((box_rows, cols, tma_dtype, swizzle)) = out_tma {
         let out_param_idx = params.len() as u8;
         params.push(PtxParam { name: "tmap_out".into(), kind: PtxParamKind::TensorMap });
         param_roles.push(FormalParamRole::TmaOutput(0));
         tma_expectations.push(
-            derive_expected_tma_spec_with_dtype(out_param_idx, 2, 64, ep.cols, ep.tma_dtype, ep.swizzle)
+            derive_expected_tma_spec_with_dtype(out_param_idx, 2, box_rows, cols, tma_dtype, swizzle)
                 .map_err(EmitError::<GemmPlanError>::Internal)?,
         );
         ret_specs.push(FormalBufferSpec {
@@ -1175,7 +1254,14 @@ fn build_stage4_blackwell_tcgen05(
     hooks: Hooks<'_>,
 ) -> PtxKernel {
     let dense_split_k = uses_dense_split_k(spec.req, plan, NvidiaIsaFamily::BlackwellTcgen05Tmem);
-    build_ws_tcgen05_dense_kernel(spec, plan, b_kn_swz, dense_split_k, false, kernel_name, params, hooks)
+    let bw_tma_ep = if params.iter().any(|p| p.name == "tmap_out") {
+        blackwell_tma_epilogue(spec, plan, NvidiaIsaFamily::BlackwellTcgen05Tmem, hooks, Launch::Whole)
+    } else {
+        None
+    };
+    build_ws_tcgen05_dense_kernel(
+        spec, plan, b_kn_swz, dense_split_k, false, bw_tma_ep, kernel_name, params, hooks,
+    )
 }
 
 /// Hopper (`sm_90a`) warp-specialized register split `(prod_dec, cons_inc)` for GEMM/GMM/TGMM:
@@ -1545,7 +1631,7 @@ fn build_stage4_hopper_wgmma(
             a_bytes,
             if is_swiglu { 2 } else { 0 },
             b_kn_swz,
-            if mcast { TmaMcast::B("%rh_mcast") } else { TmaMcast::None },
+            mcast.then_some("%rh_mcast"),
         );
     };
     if staged {
@@ -3127,7 +3213,7 @@ fn build_stage4_mma_sync(
                 a_region,
                 if is_swiglu { 4 } else { 0 },
                 None,
-                TmaMcast::None,
+                None,
             );
         };
         rings.push(ws_ring.produce(&mut body, ("P", "L_P_K", "L_P_NEXT"), Arrival::Transactions(tx_bytes), load_tma));
@@ -3334,12 +3420,15 @@ fn plan_dense(
         legalize_gemm_isa_request(spec.target_sm, spec.req, *plan, ef, facts)?;
         Ok(())
     };
+    let ep_elem_ops =
+        finish.is_none() && (spec.epilogue_scales.has_b_column_scales || hooks.epilogue.is_some());
     let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_launch(
         spec.req,
         &facts,
         (spec.b_kn, spec.b_parts),
         hooks.reads(),
         crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
+        ep_elem_ops,
         finish.map(|(req, _)| req),
         admit_plan,
     )?;
@@ -3558,7 +3647,7 @@ pub(crate) fn build_legacy_dense_gemm_kernel(
     };
     match plan.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => build_ws_tcgen05_dense_kernel(
-            stage4, launch_plan, None, false, true, spec.symbol.clone(), params, Hooks::default(),
+            stage4, launch_plan, None, false, true, None, spec.symbol.clone(), params, Hooks::default(),
         ),
         NvidiaIsaFamily::HopperWgmmaTma => build_stage4_hopper_wgmma(
             stage4, launch_plan, None, true, spec.symbol.clone(), params, Hooks::default(),
@@ -3646,8 +3735,8 @@ fn plan_pair<'a>(
         // The sums and the direct result can use different tile shapes.
         // Compare their actual launches plus materialization, instead of
         // a per-tile count that assumes both use the sums' tile.
-        let seconds = |tile, pair| crate::codegen::cost::gemm_product_seconds(
-            &spec.req, tile, &facts, spec.b_kn, hooks, pair,
+        let seconds = |tile, pair| crate::codegen::cost::gemm_product_seconds_for(
+            &spec.req, tile, &facts, spec.b_kn, hooks, spec.epilogue_scales.has_b_column_scales, pair,
         );
         let times = (seconds(&whole, false)?, seconds(&plan, true)?);
         let reject = match times {
