@@ -175,6 +175,8 @@ Build release artifacts from the version in `rust/Cargo.toml`:
 python3 rust/packaging/release.py wheel --out-dir dist
 ```
 
+Linux wheels (`x86_64` and `aarch64`) bundle `librime_xla.so` and the opt-in `rime_cuda` JAX PJRT plugin (`librime_pjrt_cuda.so`, registered via `[jax_plugins]`). Ordinary CPU and XLA CUDA processes never load `librime_pjrt_cuda.so`; deviceless `jax.experimental.topologies.get_topology_desc(..., platform="rime_cuda")` works with no GPU driver installed. Live `JAX_PLATFORMS=rime_cuda` execution currently requires NVIDIA driver 580 or later (CUDA 13.0) and has not yet been verified on physical CUDA 13 GPUs from the packaged wheel.
+
 ## Status and roadmap
 
 | Stage | Scope | Status |

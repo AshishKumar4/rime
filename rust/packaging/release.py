@@ -179,8 +179,13 @@ def _parse_elf64_shared_info(data: bytes) -> tuple[int, set[str]]:
     return e_machine, exports
 
 
-def _parse_elf64_soname(data: bytes) -> str | None:
-    """Returns the `DT_SONAME` string of a 64-bit ELF shared object, or `None` if absent."""
+_FORBIDDEN_CUDA_NEEDED_PREFIXES = ("libcuda", "libcudart", "libnccl", "libnvidia")
+_PJRT_CUDA_REQUIRED_SYMBOLS = frozenset({"GetPjrtApi"})
+_JAX_PLUGINS_ENTRY_POINTS = "[jax_plugins]\nrime_cuda = rime._pjrt_cuda\n"
+
+
+def _parse_elf64_dynamic(data: bytes) -> tuple[str | None, set[str]]:
+    """Returns `(dt_soname, dt_needed_names)` of a 64-bit ELF shared object."""
     if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] not in (1, 2):
         raise ValueError("not a 64-bit ELF binary")
     end = "<" if data[5] == 1 else ">"
@@ -199,6 +204,8 @@ def _parse_elf64_soname(data: bytes) -> str | None:
         sh_offset, sh_size, sh_link = struct.unpack_from(f"{end}QQI", data, off + 24)
         (sh_entsize,) = struct.unpack_from(f"{end}Q", data, off + 56)
         sections.append((sh_type, sh_offset, sh_size, sh_link, sh_entsize))
+    soname: str | None = None
+    needed: set[str] = set()
     for sh_type, sh_offset, sh_size, sh_link, sh_entsize in sections:
         if sh_type != 6:  # SHT_DYNAMIC
             continue
@@ -213,10 +220,14 @@ def _parse_elf64_soname(data: bytes) -> str | None:
             d_tag, d_val = struct.unpack_from(f"{end}qQ", data, pos)
             if d_tag == 0:
                 break
-            if d_tag == 14:  # DT_SONAME
-                return _read_cstr(data, str_off + d_val, str_off + str_size)
+            if d_tag == 1:  # DT_NEEDED
+                name = _read_cstr(data, str_off + d_val, str_off + str_size)
+                if name:
+                    needed.add(name)
+            elif d_tag == 14:  # DT_SONAME
+                soname = _read_cstr(data, str_off + d_val, str_off + str_size)
             pos += ent_sz
-    return None
+    return soname, needed
 
 
 def verify_xla_cdylib(lib_path: Path, arch: str, *, required_symbols: frozenset[str]) -> bytes:
@@ -226,7 +237,7 @@ def verify_xla_cdylib(lib_path: Path, arch: str, *, required_symbols: frozenset[
     e_machine, exports = _parse_elf64_shared_info(data)
     if e_machine != _ELF_MACHINE_BY_ARCH[arch]:
         raise ValueError(f"{lib_path} ELF machine {e_machine} disagrees with arch {arch!r}")
-    soname = _parse_elf64_soname(data)
+    soname, _ = _parse_elf64_dynamic(data)
     if soname != "librime_xla.so":
         raise ValueError(f"{lib_path} DT_SONAME is {soname!r}, expected 'librime_xla.so'")
     if exports != required_symbols:
@@ -234,6 +245,33 @@ def verify_xla_cdylib(lib_path: Path, arch: str, *, required_symbols: frozenset[
         extra = sorted(exports - required_symbols)
         raise ValueError(
             f"{lib_path} dynamic export set mismatch: missing={missing} extra={extra}"
+        )
+    return data
+
+
+def verify_pjrt_cuda_cdylib(lib_path: Path, arch: str) -> bytes:
+    """Validates a Linux `librime_pjrt_cuda.so` cdylib: ELF64 arch, `DT_SONAME=librime_pjrt_cuda.so`,
+    exact dynamic export set `{'GetPjrtApi'}`, and zero hard `DT_NEEDED` dependencies on CUDA/NCCL
+    driver libraries so CPU-only hosts can `dlopen` it for deviceless offline compilation."""
+    data = lib_path.read_bytes()
+    e_machine, exports = _parse_elf64_shared_info(data)
+    if e_machine != _ELF_MACHINE_BY_ARCH[arch]:
+        raise ValueError(f"{lib_path} ELF machine {e_machine} disagrees with arch {arch!r}")
+    soname, needed = _parse_elf64_dynamic(data)
+    if soname != "librime_pjrt_cuda.so":
+        raise ValueError(f"{lib_path} DT_SONAME is {soname!r}, expected 'librime_pjrt_cuda.so'")
+    if exports != _PJRT_CUDA_REQUIRED_SYMBOLS:
+        missing = sorted(_PJRT_CUDA_REQUIRED_SYMBOLS - exports)
+        extra = sorted(exports - _PJRT_CUDA_REQUIRED_SYMBOLS)
+        raise ValueError(
+            f"{lib_path} dynamic export set mismatch: missing={missing} extra={extra}"
+        )
+    forbidden = sorted(
+        dep for dep in needed if dep.startswith(_FORBIDDEN_CUDA_NEEDED_PREFIXES)
+    )
+    if forbidden:
+        raise ValueError(
+            f"{lib_path} must load CUDA/NCCL dynamically via dlopen, not DT_NEEDED: {forbidden}"
         )
     return data
 
@@ -431,6 +469,7 @@ def package_wheel(
     *,
     prebuilt_ext: Path | None = None,
     prebuilt_xla_lib: Path | None = None,
+    prebuilt_pjrt_cuda_lib: Path | None = None,
     platform_tag: str | None = None,
     glibc: str | None = None,
     version_override: str | None = None,
@@ -443,6 +482,11 @@ def package_wheel(
         raise ValueError(
             "wheel packaging with --prebuilt-ext requires --prebuilt-xla-lib "
             "(librime_xla.so must always be bundled)"
+        )
+    if prebuilt_ext is not None and prebuilt_pjrt_cuda_lib is None:
+        raise ValueError(
+            "wheel packaging with --prebuilt-ext requires --prebuilt-pjrt-cuda-lib "
+            "(librime_pjrt_cuda.so must always be bundled)"
         )
     with tempfile.TemporaryDirectory(prefix=".rime_ext_build_", dir=out_dir) as build_dir:
         ext_src = prebuilt_ext or built_library(
@@ -457,6 +501,10 @@ def package_wheel(
         xla_lib_bytes = verify_xla_cdylib(
             xla_src, arch, required_symbols=required_c_abi_symbols(repo_root)
         )
+        pjrt_cuda_src = prebuilt_pjrt_cuda_lib or built_library(
+            repo_root, Path(build_dir), "rime-pjrt-cuda", "librime_pjrt_cuda.so", glibc=glibc
+        )
+        pjrt_cuda_bytes = verify_pjrt_cuda_cdylib(pjrt_cuda_src, arch)
 
     pkg_dir = repo_root / "rust" / "packaging" / "rime"
     init_text = (pkg_dir / "__init__.py").read_text(encoding="utf-8")
@@ -484,16 +532,26 @@ def package_wheel(
     entries: list[tuple[str, bytes, bool]] = [
         ("rime/_rime.abi3.so", ext_bytes, True),
         ("rime/librime_xla.so", xla_lib_bytes, True),
+        ("rime/librime_pjrt_cuda.so", pjrt_cuda_bytes, True),
+        ("rime/_pjrt_cuda.py", (pkg_dir / "_pjrt_cuda.py").read_bytes(), False),
         ("rime/__init__.py", init_text.encode("utf-8"), False),
         ("rime/py.typed", (pkg_dir / "py.typed").read_bytes(), False),
-        # What sources each exported name, and librime_xla.so, rests on.
+        # What sources each exported name, librime_xla.so, and librime_pjrt_cuda.so rest on.
         (
             "rime/parts.json",
-            table_bytes(repo_root, library=xla_lib_bytes, prebuilt_library=prebuilt_xla_lib is not None, extension=ext_bytes if prebuilt_ext else None),
+            table_bytes(
+                repo_root,
+                library=xla_lib_bytes,
+                prebuilt_library=prebuilt_xla_lib is not None,
+                pjrt_cuda=pjrt_cuda_bytes,
+                prebuilt_pjrt_cuda=prebuilt_pjrt_cuda_lib is not None,
+                extension=ext_bytes if prebuilt_ext else None,
+            ),
             False,
         ),
         (f"{dist_info}/METADATA", metadata_bytes, False),
         (f"{dist_info}/WHEEL", wheel_info_bytes, False),
+        (f"{dist_info}/entry_points.txt", _JAX_PLUGINS_ENTRY_POINTS.encode("utf-8"), False),
         (f"{dist_info}/licenses/LICENSE", _find_apache_license(repo_root), False),
         (f"{dist_info}/licenses/highs-LICENSE", _find_highs_license(repo_root), False),
     ]
@@ -547,6 +605,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--prebuilt-ext", type=Path, default=None)
     parser.add_argument("--prebuilt-xla-lib", type=Path, default=None)
+    parser.add_argument("--prebuilt-pjrt-cuda-lib", type=Path, default=None)
     parser.add_argument("--platform-tag", type=str, default=None)
     parser.add_argument("--glibc", type=str, default=None)
     parser.add_argument("--version", type=str, default=None)
@@ -556,6 +615,9 @@ def main(argv: list[str]) -> int:
         args.out_dir.resolve(),
         prebuilt_ext=args.prebuilt_ext.resolve() if args.prebuilt_ext else None,
         prebuilt_xla_lib=args.prebuilt_xla_lib.resolve() if args.prebuilt_xla_lib else None,
+        prebuilt_pjrt_cuda_lib=(
+            args.prebuilt_pjrt_cuda_lib.resolve() if args.prebuilt_pjrt_cuda_lib else None
+        ),
         platform_tag=args.platform_tag,
         glibc=args.glibc,
         version_override=args.version,

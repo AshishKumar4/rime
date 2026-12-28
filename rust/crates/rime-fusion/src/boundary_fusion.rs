@@ -37,7 +37,7 @@ use crate::product_fusion::{
     DEFAULT_B_LAYOUT_KN, DenseMatmul, PrologueCapture, match_dense_matmul,
     match_plain_gemm_composite, parse_b_layout_str, wire_to_gemm_out_dtype,
 };
-use crate::{RewriteOptions, deterministic_splits, dram_bytes_per_sec, kernel_launch_seconds};
+use crate::{RewriteOptions, deterministic_splits, saved_kernel_dram_seconds};
 
 fn record_admitted(
     rep: Option<Replacement>,
@@ -808,12 +808,6 @@ fn attention_attrs_allow_bshd_rewrite(
         }
     }
     true
-}
-
-fn saved_kernel_dram_seconds(target: NvidiaTargetFacts, saved_bytes: u64, saved_launches: u32) -> f64 {
-    let bw = dram_bytes_per_sec(target);
-    let launch = kernel_launch_seconds(target);
-    (saved_bytes as f64) / bw + f64::from(saved_launches) * launch
 }
 
 /// Unwraps a chain of dtype-preserving `Reshape` / `Bitcast` nodes either forward (single-user,
