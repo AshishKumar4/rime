@@ -1003,10 +1003,8 @@ impl<'a> Program<'a> {
                         is_leader[pc + 1] = true;
                     }
                 }
-                PtxInst::Ret => {
-                    if pc + 1 < n_ops {
-                        is_leader[pc + 1] = true;
-                    }
+                PtxInst::Ret if pc + 1 < n_ops => {
+                    is_leader[pc + 1] = true;
                 }
                 _ => {}
             }
@@ -1238,9 +1236,9 @@ impl<'a> Program<'a> {
             for (c, &slot) in cross_regs.iter().enumerate() {
                 held[slot] = row[c];
             }
-            for pc in block_start[b]..block_start[b + 1] {
-                let op = &self.ops[pc];
-                visit(pc, op, &held, &place);
+            let start = block_start[b];
+            for (off, op) in self.ops[start..block_start[b + 1]].iter().enumerate() {
+                visit(start + off, op, &held, &place);
                 Self::step_provenance_op(op, symbols, &place, &mut held);
             }
         }
