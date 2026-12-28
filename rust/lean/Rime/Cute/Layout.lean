@@ -1743,20 +1743,32 @@ private theorem row_major_projectSpanSum_add_one (axes : List layout.ProjectionA
     omega
 
 /-- `FlatLayout::row_major_projection` characterizes every error variant (`ZeroExtent`, `OutOfBounds`,
-`Overflow`) and on acceptance builds an `AxisProjectionOk` projection whose exact `src_stride`,
-`shape`, `dst_stride`, and `codomain_size` discharge `axis_projection_project_spec` end to end. -/
+`Overflow`) with mutually exclusive rightmost-suffix conditions and on acceptance builds an
+`AxisProjectionOk` projection whose exact `src_stride`, `shape`, `dst_stride`, and `codomain_size`
+discharge `axis_projection_project_spec` end to end. -/
 theorem flat_layout_row_major_projection_spec (self : layout.FlatLayout) (axes : Slice Std.Usize) :
     layout.FlatLayout.row_major_projection self axes ⦃ r =>
       match r with
-      | .Err .ZeroExtent => ¬FlatLayoutOk self
+      | .Err .ZeroExtent =>
+          ∃ k < self.modes.val.length,
+            (self.modes.val[k]!).shape.val = 0 ∧
+            (∀ j, k + 1 ≤ j → j < self.modes.val.length → ModeOk (self.modes.val[j]!)) ∧
+            modeListSize (self.modes.val.drop (k + 1)) ≤ U64.max
       | .Err .OutOfBounds =>
           FlatLayoutOk self ∧ modeListSize self.modes.val ≤ U64.max ∧
-            ∃ a ∈ axes.val, self.modes.val.length ≤ a.val
+            ∃ j < axes.val.length,
+              self.modes.val.length ≤ (axes.val[j]!).val ∧
+              (∀ i, j + 1 ≤ i → i < axes.val.length → (axes.val[i]!).val < self.modes.val.length) ∧
+              modeListSize ((axes.val.drop (j + 1)).map fun a => self.modes.val[a.val]!) ≤ U64.max
       | .Err .Overflow =>
-          (∃ k < self.modes.val.length, U64.max < modeListSize (self.modes.val.drop k)) ∨
-            (FlatLayoutOk self ∧
+          (∃ k < self.modes.val.length,
+            (∀ j, k ≤ j → j < self.modes.val.length → ModeOk (self.modes.val[j]!)) ∧
+            modeListSize (self.modes.val.drop (k + 1)) ≤ U64.max ∧
+            U64.max < modeListSize (self.modes.val.drop k)) ∨
+            (FlatLayoutOk self ∧ modeListSize self.modes.val ≤ U64.max ∧
               ∃ j < axes.val.length,
                 (∀ i, j ≤ i → i < axes.val.length → (axes.val[i]!).val < self.modes.val.length) ∧
+                modeListSize ((axes.val.drop (j + 1)).map fun a => self.modes.val[a.val]!) ≤ U64.max ∧
                 U64.max < modeListSize ((axes.val.drop j).map fun a => self.modes.val[a.val]!))
       | .Err _ => False
       | .Ok proj =>
@@ -1780,8 +1792,16 @@ theorem flat_layout_row_major_projection_spec (self : layout.FlatLayout) (axes :
   have hs0_len : src0.val.length = self.modes.val.length := by
     rw [hsrc0_eq, List.length_replicate, alloc.vec.Vec.len_val]
   apply WP.spec_bind (Pₘ := fun (p : alloc.vec.Vec U64 × Option layout.LayoutError) =>
-    (p.2 = some layout.LayoutError.ZeroExtent → ¬FlatLayoutOk self) ∧
-    (p.2 = some layout.LayoutError.Overflow → ∃ k < self.modes.val.length, U64.max < modeListSize (self.modes.val.drop k)) ∧
+    (p.2 = some layout.LayoutError.ZeroExtent →
+      ∃ k < self.modes.val.length,
+        (self.modes.val[k]!).shape.val = 0 ∧
+        (∀ j, k + 1 ≤ j → j < self.modes.val.length → ModeOk (self.modes.val[j]!)) ∧
+        modeListSize (self.modes.val.drop (k + 1)) ≤ U64.max) ∧
+    (p.2 = some layout.LayoutError.Overflow →
+      ∃ k < self.modes.val.length,
+        (∀ j, k ≤ j → j < self.modes.val.length → ModeOk (self.modes.val[j]!)) ∧
+        modeListSize (self.modes.val.drop (k + 1)) ≤ U64.max ∧
+        U64.max < modeListSize (self.modes.val.drop k)) ∧
     (∀ e, p.2 = some e → e = layout.LayoutError.ZeroExtent ∨ e = layout.LayoutError.Overflow) ∧
     (p.2 = none →
       FlatLayoutOk self ∧
@@ -1794,8 +1814,16 @@ theorem flat_layout_row_major_projection_spec (self : layout.FlatLayout) (axes :
       (fun (st : alloc.vec.Vec U64 × U64 × Std.Usize × Option layout.LayoutError) =>
         st.2.2.1.val + if st.2.2.2.isNone then 1 else 0)
       (fun st => st.2.2.1.val ≤ self.modes.val.length ∧
-        (st.2.2.2 = some layout.LayoutError.ZeroExtent → ¬FlatLayoutOk self) ∧
-        (st.2.2.2 = some layout.LayoutError.Overflow → ∃ k < self.modes.val.length, U64.max < modeListSize (self.modes.val.drop k)) ∧
+        (st.2.2.2 = some layout.LayoutError.ZeroExtent →
+          ∃ k < self.modes.val.length,
+            (self.modes.val[k]!).shape.val = 0 ∧
+            (∀ j, k + 1 ≤ j → j < self.modes.val.length → ModeOk (self.modes.val[j]!)) ∧
+            modeListSize (self.modes.val.drop (k + 1)) ≤ U64.max) ∧
+        (st.2.2.2 = some layout.LayoutError.Overflow →
+          ∃ k < self.modes.val.length,
+            (∀ j, k ≤ j → j < self.modes.val.length → ModeOk (self.modes.val[j]!)) ∧
+            modeListSize (self.modes.val.drop (k + 1)) ≤ U64.max ∧
+            U64.max < modeListSize (self.modes.val.drop k)) ∧
         (∀ e, st.2.2.2 = some e → e = layout.LayoutError.ZeroExtent ∨ e = layout.LayoutError.Overflow) ∧
         (st.2.2.2 = none →
           st.1.val.length = self.modes.val.length ∧
@@ -1835,12 +1863,11 @@ theorem flat_layout_row_major_projection_spec (self : layout.FlatLayout) (axes :
         have hmv : self.modes.val[k1.val]! = m := by rw [getElem!_pos self.modes.val k1.val hk1_lt, hm]
         by_cases hz : m.shape = 0#u64
         · simp only [hz, ↓reduceIte, WP.spec_ok]
-          refine ⟨by omega, fun _ hok_all => ?_, fun h => (nomatch h),
+          refine ⟨by omega, fun _ => ?_, fun h => (nomatch h),
             fun e he => Or.inl (Option.some.inj he).symm, fun h => (nomatch h), by simp; omega⟩
-          have hm_mem : m ∈ self.modes.val := by rw [hm]; exact List.getElem_mem hk1_lt
-          have := hok_all m hm_mem
-          have hm0 : m.shape.val = 0 := by rw [hz]; rfl
-          unfold ModeOk at this; omega
+          refine ⟨k1.val, hk1_lt, ?_, fun j hj1 hj2 => hok_j j (by omega) hj2, ?_⟩
+          · rw [hmv, hz]; rfl
+          · rw [show k1.val + 1 = k.val by omega, ← hstr]; exact u64_val_le_max stride
         · have hm_pos : 0 < m.shape.val := by
             by_contra h0; apply hz; apply UScalar.eq_of_val_eq; change m.shape.val = 0; omega
           simp only [hz, ↓reduceIte]
@@ -1854,7 +1881,11 @@ theorem flat_layout_row_major_projection_spec (self : layout.FlatLayout) (axes :
             have hgt := u64_checked_mul_none hmul
             rw [hstr, show k.val = k1.val + 1 by omega, Nat.mul_comm,
               ← hmv, ← modeListSize_drop_eq self.modes.val hk1_lt] at hgt
-            exact ⟨k1.val, hk1_lt, hgt⟩
+            refine ⟨k1.val, hk1_lt, fun j hj1 hj2 => ?_, ?_, hgt⟩
+            · rcases Nat.eq_or_lt_of_le hj1 with rfl | hlt_j
+              · rw [hmv]; exact hm_pos
+              · exact hok_j j (by omega) hj2
+            · rw [show k1.val + 1 = k.val by omega, ← hstr]; exact u64_val_le_max stride
           | some next =>
             have hnext := u64_checked_mul_some hmul
             rw [WP.spec_ok]; dsimp only
@@ -1904,10 +1935,15 @@ theorem flat_layout_row_major_projection_spec (self : layout.FlatLayout) (axes :
       have hd0_len : dst0.val.length = axes.val.length := by
         rw [hdst0_eq, List.length_replicate, Slice.len_val]
       apply WP.spec_bind (Pₘ := fun (t : Option layout.LayoutError × alloc.vec.Vec U64 × U64) =>
-        (t.1 = some layout.LayoutError.OutOfBounds → ∃ a ∈ axes.val, self.modes.val.length ≤ a.val) ∧
+        (t.1 = some layout.LayoutError.OutOfBounds →
+          ∃ j < axes.val.length,
+            self.modes.val.length ≤ (axes.val[j]!).val ∧
+            (∀ i, j + 1 ≤ i → i < axes.val.length → (axes.val[i]!).val < self.modes.val.length) ∧
+            modeListSize ((axes.val.drop (j + 1)).map fun a => self.modes.val[a.val]!) ≤ U64.max) ∧
         (t.1 = some layout.LayoutError.Overflow →
           ∃ j < axes.val.length,
             (∀ i, j ≤ i → i < axes.val.length → (axes.val[i]!).val < self.modes.val.length) ∧
+            modeListSize ((axes.val.drop (j + 1)).map fun a => self.modes.val[a.val]!) ≤ U64.max ∧
             U64.max < modeListSize ((axes.val.drop j).map fun a => self.modes.val[a.val]!)) ∧
         (∀ e, t.1 = some e → e = layout.LayoutError.OutOfBounds ∨ e = layout.LayoutError.Overflow) ∧
         (t.1 = none →
@@ -1922,10 +1958,15 @@ theorem flat_layout_row_major_projection_spec (self : layout.FlatLayout) (axes :
           (fun (st : Option layout.LayoutError × alloc.vec.Vec U64 × U64 × Std.Usize) =>
             st.2.2.2.val + if st.1.isNone then 1 else 0)
           (fun st => st.2.2.2.val ≤ axes.val.length ∧
-            (st.1 = some layout.LayoutError.OutOfBounds → ∃ a ∈ axes.val, self.modes.val.length ≤ a.val) ∧
+            (st.1 = some layout.LayoutError.OutOfBounds →
+              ∃ j < axes.val.length,
+                self.modes.val.length ≤ (axes.val[j]!).val ∧
+                (∀ i, j + 1 ≤ i → i < axes.val.length → (axes.val[i]!).val < self.modes.val.length) ∧
+                modeListSize ((axes.val.drop (j + 1)).map fun a => self.modes.val[a.val]!) ≤ U64.max) ∧
             (st.1 = some layout.LayoutError.Overflow →
               ∃ j < axes.val.length,
                 (∀ i, j ≤ i → i < axes.val.length → (axes.val[i]!).val < self.modes.val.length) ∧
+                modeListSize ((axes.val.drop (j + 1)).map fun a => self.modes.val[a.val]!) ≤ U64.max ∧
                 U64.max < modeListSize ((axes.val.drop j).map fun a => self.modes.val[a.val]!)) ∧
             (∀ e, st.1 = some e → e = layout.LayoutError.OutOfBounds ∨ e = layout.LayoutError.Overflow) ∧
             (st.1 = none →
@@ -1970,8 +2011,10 @@ theorem flat_layout_row_major_projection_spec (self : layout.FlatLayout) (axes :
                 have := (UScalar.le_equiv (alloc.vec.Vec.len self.modes) axis).mp hoob
                 rwa [alloc.vec.Vec.len_val] at this
               simp only [hoob, ↓reduceIte, WP.spec_ok]
-              exact ⟨by omega, fun _ => ⟨axis, hax_mem, hge⟩, fun h => (nomatch h),
+              refine ⟨by omega, fun _ => ?_, fun h => (nomatch h),
                 fun e he => Or.inl (Option.some.inj he).symm, fun h => (nomatch h), by simp; omega⟩
+              refine ⟨j1.val, hj1_lt, by rwa [hax_get], fun i hi1 hi2 => hbnd i (by omega) hi2, ?_⟩
+              rw [show j1.val + 1 = j.val by omega, ← hdsz]; exact u64_val_le_max dsz
             · have hax_lt : axis.val < self.modes.val.length := by
                 have := mt (UScalar.le_equiv (alloc.vec.Vec.len self.modes) axis).mpr hoob
                 rw [alloc.vec.Vec.len_val] at this
@@ -1994,10 +2037,11 @@ theorem flat_layout_row_major_projection_spec (self : layout.FlatLayout) (axes :
                 have hgt := u64_checked_mul_none hmul
                 rw [hdsz, show j.val = j1.val + 1 by omega, Nat.mul_comm,
                   ← modeListSize_cons, ← hdrop_map] at hgt
-                refine ⟨j1.val, hj1_lt, fun i hi1 hi2 => ?_, hgt⟩
-                rcases Nat.eq_or_lt_of_le hi1 with rfl | hlt_i
-                · rw [hax_get]; exact hax_lt
-                · exact hbnd i (by omega) hi2
+                refine ⟨j1.val, hj1_lt, fun i hi1 hi2 => ?_, ?_, hgt⟩
+                · rcases Nat.eq_or_lt_of_le hi1 with rfl | hlt_i
+                  · rw [hax_get]; exact hax_lt
+                  · exact hbnd i (by omega) hi2
+                · rw [show j1.val + 1 = j.val by omega, ← hdsz]; exact u64_val_le_max dsz
               | some next =>
                 have hnext := u64_checked_mul_some hmul
                 rw [WP.spec_ok]; dsimp only
@@ -2035,7 +2079,7 @@ theorem flat_layout_row_major_projection_spec (self : layout.FlatLayout) (axes :
             exact ⟨hok, hsz_self_le, heo1 rfl⟩
           · change ok (core.result.Result.Err layout.LayoutError.Overflow) ⦃ _ ⦄
             rw [WP.spec_ok]
-            exact Or.inr ⟨hok, hov1 rfl⟩
+            exact Or.inr ⟨hok, hsz_self_le, hov1 rfl⟩
         | none =>
           obtain ⟨hbnd, hdst_len, hdsz_eq, hdst_eq⟩ := hgood1 rfl
           dsimp only at hdst_len hdsz_eq hdst_eq
