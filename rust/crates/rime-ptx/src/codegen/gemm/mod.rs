@@ -11690,6 +11690,42 @@ mod tests {
             ),
             Err(GemmPlanError::SmemBudgetExceeded),
         );
+
+        // MXFP8 `tile_k=192` requires `ceil(192/128) = 2` scale quartets (4 full + 2 trailing blocks)
+        // so products 4..5 read staged scales rather than unwritten TMEM slots.
+        let mxfp8_k192_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm,
+            dtype: MmaDType::F8E4M3,
+            output_dtype: GemmOutputDType::Bf16,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::BlockScaledMxFp8,
+            gather_mode: GemmGatherMode::None,
+            m: 32_768,
+            n: 3_072,
+            k: 4_096,
+            groups: 256,
+            persistent: true,
+            uses_pdl: false,
+            requested_tile_m: 128,
+            requested_tile_k: 192,
+            requested_stages: 5,
+            ..base_stage4_req()
+        };
+        assert_eq!(super::plan::block_scale_sf_slots(mxfp8_k192_req, 192), 2);
+        let mxfp8_k192_k = emit_grouped_gmm_ptx_with_facts(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: mxfp8_k192_req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            b300_facts,
+        )
+        .unwrap();
+        assert!(mxfp8_k192_k.ptx_text.contains("L_SSA_SLOW_wsp") || mxfp8_k192_k.ptx_text.contains("ssa_wsp_"));
         let mgot = read_f32s(&mbufs[4]);
         for row in [0usize, 4, 5, 11, 12, 17] {
             let eg = (0..mg).find(|&e| (row as i32) >= moff[e] && (row as i32) < moff[e + 1]).unwrap();

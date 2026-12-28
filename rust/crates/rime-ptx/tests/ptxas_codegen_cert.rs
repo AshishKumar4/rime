@@ -3191,6 +3191,38 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             );
         }
 
+        // Wide-prefill 320-thread 4-row NVFP4 batch (`64x128x64`, 3 stages, 2 CTAs/SM -> 96-reg budget).
+        let wo_prefill = emit_grouped_gmm_ptx(GroupedGemmSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                scale_mode: GemmScaleMode::WeightOnlyNvFp4,
+                epilogue: GemmEpilogue::Plain,
+                output_dtype: GemmOutputDType::Bf16,
+                gather_mode: GemmGatherMode::GatheredRows,
+                m: 32_768,
+                n: 3_072,
+                k: 4_096,
+                groups: 256,
+                ..base_req
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "gemm_s4_weight_only_nvfp4_prefill_4row_2cta",
+            &wo_prefill,
+            sm,
+            &wo_prefill.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
+        );
+
         let tgmm = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: sm,
         req: GemmPlanRequest {
             kind: GemmKernelKind::GroupedTgmm,

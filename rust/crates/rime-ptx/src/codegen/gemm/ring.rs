@@ -2106,6 +2106,100 @@ fn emit_tcgen05_commit(
     }
 }
 
+/// Stages all `ceil((tile_k / blk_size) / 4)` scale-factor quartets for one Blackwell warp-specialized
+/// K-stage (full 4-byte quartets plus any trailing 1..=3-byte partial quartet for e.g. MXFP8/MxFp4 `tile_k=192`).
+#[allow(clippy::too_many_arguments)]
+fn emit_stage_block_scale_slots(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    input_tiled_scales: bool,
+    tile_n: u32,
+    local_n: u32,
+    is_swiglu: bool,
+    tile_k: u32,
+    blk_size: u32,
+    sf_slots: u32,
+    sfb_chunks: u32,
+    a_base_row_reg: &str,
+    a_lim_row_reg: &str,
+    gather_a: Option<(&str, &str)>,
+    b_base_col_reg: &str,
+    b_lim_reg: &str,
+    kblk_bounds: Option<(&str, &str)>,
+    fast_u32_scales: bool,
+    tag: &str,
+    loop_lbl: &str,
+) {
+    let total_blks = (tile_k / blk_size).max(1);
+    let full_slots = total_blks / 4;
+    let rem_bytes = total_blks % 4;
+    debug_assert_eq!(sf_slots, full_slots + u32::from(rem_bytes > 0));
+    let panels_per_slot = 1 + sfb_chunks;
+
+    if full_slots > 0 {
+        if full_slots > 1 {
+            body.push("mov.u32 %r_sf_slot, 0;".into());
+            body.push(format!("{loop_lbl}:"));
+        }
+        emit_stage_block_scales_to_smem(
+            body,
+            dtype,
+            input_tiled_scales,
+            tile_n,
+            local_n,
+            is_swiglu,
+            "%r_sf_base",
+            "%rd_sfa",
+            "%rd_sfb",
+            a_base_row_reg,
+            a_lim_row_reg,
+            gather_a,
+            b_base_col_reg,
+            b_lim_reg,
+            "%r_kblk",
+            "%r_kblks",
+            kblk_bounds,
+            4,
+            fast_u32_scales,
+            tag,
+        );
+        if full_slots > 1 || rem_bytes > 0 {
+            body.push("add.u32 %r_kblk, %r_kblk, 4;".into());
+            body.push(format!("add.u32 %r_sf_base, %r_sf_base, {};", panels_per_slot * 512));
+        }
+        if full_slots > 1 {
+            body.push("add.u32 %r_sf_slot, %r_sf_slot, 1;".into());
+            body.push(format!("setp.lt.u32 %p_v, %r_sf_slot, {full_slots};"));
+            body.push(format!("@%p_v bra {loop_lbl};"));
+        }
+    }
+    if rem_bytes > 0 {
+        let ptag = format!("{tag}p");
+        emit_stage_block_scales_to_smem(
+            body,
+            dtype,
+            input_tiled_scales,
+            tile_n,
+            local_n,
+            is_swiglu,
+            "%r_sf_base",
+            "%rd_sfa",
+            "%rd_sfb",
+            a_base_row_reg,
+            a_lim_row_reg,
+            gather_a,
+            b_base_col_reg,
+            b_lim_reg,
+            "%r_kblk",
+            "%r_kblks",
+            kblk_bounds,
+            rem_bytes,
+            fast_u32_scales,
+            &ptag,
+        );
+    }
+}
+
 /// Emits the Blackwell Ultra (`sm_103a`) K=96 NVFP4 triple-stage MMA loop (`L_MMA_K96`):
 /// consumes 3 standard 128 B SW128 TMA stages (`X, Y, Z` = `768` FP4 elements) as 8 K=96
 /// `tcgen05.mma.*.kind::mxf4nvf4.block_scale.block16` instructions in absolute LBO mode (`bit 52 = 1`),
@@ -3480,53 +3574,32 @@ fn build_ws_tcgen05_kernel(
         if is_block_scaled_in {
             let a_lim_reg = if is_gmm { "%r_gend" } else { "%r_M" };
             let gather_a = has_gather.then_some(("%rd_gath", "%r_M_src"));
-            let n_bytes = if sf_slots > 1 {
-                4u32
-            } else {
-                (plan.tile_k / blk_size).min(4)
-            };
-            let panels_per_slot = 1 + sfb_chunks;
             body.push(format!(
                 "mul.lo.u32 %r_kblk, %r_kidx, {};",
                 plan.tile_k / blk_size
             ));
             body.push(format!("add.u32 %r_sf_base, %r_sbase, {};", a_bytes + b_bytes));
-            if sf_slots > 1 {
-                body.push("mov.u32 %r_sf_slot, 0;".into());
-                body.push("L_WS_SF_SLOT:".into());
-            }
-            emit_stage_block_scales_to_smem(
+            emit_stage_block_scale_slots(
                 &mut body,
                 req.dtype,
                 cfg.input_tiled_scales,
                 plan.tile_n,
                 local_n,
                 is_swiglu,
-                "%r_sf_base",
-                "%rd_sfa",
-                "%rd_sfb",
+                plan.tile_k,
+                blk_size,
+                sf_slots,
+                sfb_chunks,
                 "%r_arow",
                 a_lim_reg,
                 gather_a,
                 "%r_dcol",
                 "%r_N",
-                "%r_kblk",
-                "%r_kblks",
                 None,
-                n_bytes,
                 fast_u32_scales,
                 "ws",
+                "L_WS_SF_SLOT",
             );
-            if sf_slots > 1 {
-                body.push("add.u32 %r_kblk, %r_kblk, 4;".into());
-                body.push(format!(
-                    "add.u32 %r_sf_base, %r_sf_base, {};",
-                    panels_per_slot * 512
-                ));
-                body.push("add.u32 %r_sf_slot, %r_sf_slot, 1;".into());
-                body.push(format!("setp.lt.u32 %p_v, %r_sf_slot, {sf_slots};"));
-                body.push("@%p_v bra L_WS_SF_SLOT;".into());
-            }
         }
         if aux_writes {
             body.push("fence.proxy.async.shared::cta;".into());
@@ -4831,50 +4904,29 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 "%r_gend",
                 "wstg",
             );
-            let n_bytes = if sf_slots > 1 {
-                4u32
-            } else {
-                (tile_k / blk_size).min(4)
-            };
-            let panels_per_slot = 1 + sfb_chunks;
             body.push(format!("shr.u32 %r_kblk, %r_t, {blk_shift};"));
             body.push(format!("add.u32 %r_sf_base, %r_sbase, {};", a_bytes + b_bytes));
-            if sf_slots > 1 {
-                body.push("mov.u32 %r_sf_slot, 0;".into());
-                body.push("L_WSTG_SF_SLOT:".into());
-            }
-            emit_stage_block_scales_to_smem(
+            emit_stage_block_scale_slots(
                 &mut body,
                 req.dtype,
                 spec.input_tiled_scales,
                 tile_n,
                 local_n,
                 false,
-                "%r_sf_base",
-                "%rd_sfa",
-                "%rd_sfb",
+                tile_k,
+                blk_size,
+                sf_slots,
+                sfb_chunks,
                 "%r_my_nbase",
                 "%r_N",
                 None,
                 "%r_kbase",
                 "%r_K",
-                "%r_kblk",
-                "%r_kblks",
                 Some(("%r_kb_lo", "%r_kb_hi")),
-                n_bytes,
                 true,
                 "wstgs",
+                "L_WSTG_SF_SLOT",
             );
-            if sf_slots > 1 {
-                body.push("add.u32 %r_kblk, %r_kblk, 4;".into());
-                body.push(format!(
-                    "add.u32 %r_sf_base, %r_sf_base, {};",
-                    panels_per_slot * 512
-                ));
-                body.push("add.u32 %r_sf_slot, %r_sf_slot, 1;".into());
-                body.push(format!("setp.lt.u32 %p_v, %r_sf_slot, {sf_slots};"));
-                body.push("@%p_v bra L_WSTG_SF_SLOT;".into());
-            }
         } else if let Some((atom_a, atom_b)) = mn_atoms {
             emit_tgmm_rows_past_part(&mut body, tile_k, &[(0, a_bytes, atom_a), (a_bytes, b_bytes, atom_b)], 64);
         } else {

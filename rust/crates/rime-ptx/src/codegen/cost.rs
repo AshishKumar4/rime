@@ -1278,9 +1278,13 @@ fn gemm_work_for(
                     family,
                     NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
                 );
-                if core_matrix {
-                    copier_threads = 128;
-                }
+                copier_threads = match family {
+                    // Blackwell `ring.rs` runs transpose staging on warps 6..7 (64 threads);
+                    // Hopper uses its 128-thread producer warpgroup.
+                    NvidiaIsaFamily::BlackwellTcgen05Tmem => 64,
+                    NvidiaIsaFamily::HopperWgmmaTma => 128,
+                    _ => 0,
+                };
                 // `emit_tgmm_transpose_stage` computes transpose indices and writes zero/value SMEM on every
                 // padded slot (`staged / element`), while hooks execute only on in-bounds elements.
                 let staged_elems = staged / element;
@@ -1318,9 +1322,13 @@ fn gemm_work_for(
                 // otherwise), issuing synchronous 16B `ld.global.v4.u32` + hoisted row sides +
                 // vectorized column sides + packed `cvt.rn.{bf16,f16}x2.f32` + `st.shared.v4.u32`
                 // directly into the stage (no raw-slot round trip).
-                if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma) {
-                    copier_threads = if a.tma || b.tma { 64 } else { 128 };
-                }
+                // Blackwell `ring.rs` dedicates 1 warp (32 threads) per copied MN-major operand
+                // (32 when peer uses TMA, 64 when both copy); Hopper assigns 64 / 128 threads.
+                copier_threads = match family {
+                    NvidiaIsaFamily::BlackwellTcgen05Tmem => if a.tma || b.tma { 32 } else { 64 },
+                    NvidiaIsaFamily::HopperWgmmaTma => if a.tma || b.tma { 64 } else { 128 },
+                    _ => 0,
+                };
                 let mut copied_op_bytes = 0.0;
                 for (raw, hook_read, valid, width, lying_bytes, op_cols) in [
                     (reads.a, read_hooks.a, valid_a, req.n, a_lying, plan.tile_m),
@@ -1899,22 +1907,35 @@ fn rank_dense_gemm_tiles_pass(
     // 4096 at 128 x 208 (416-byte rows) at 0.66 of the rate of 128 x 200 with B K-minor, and 192- and 320-row products of
     // 6144 columns at 64 x 144 and 128 x 144 at 0.52 and 0.70 of the price's rate, where rows of 64 bytes ran at it.
     let row_k = 1024 / req.dtype.element_bits();
+    let red_k = if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
+        req.m.div_ceil(req.groups.max(1))
+    } else {
+        req.k
+    };
+    let is_mn_tgmm = matches!(req.kind, GemmKernelKind::GroupedTgmm) && !req.scale_mode.is_block_scaled();
     let hopper_or_blackwell = matches!(
         facts.family,
         NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
     );
     let part_rows = |plan: &GemmLaunchPlan, b_swizzle: Option<SwizzleMode>| {
-        hopper_or_blackwell
-            && ((req.k >= row_k && !plan.tile_k.is_multiple_of(row_k))
-                || b_swizzle.is_some_and(|swizzle| swizzle.bytes() < SwizzleMode::B64.bytes()))
+        if !hopper_or_blackwell {
+            return false;
+        }
+        if is_mn_tgmm {
+            match TgmmLoads::planned(req, *plan, reads) {
+                TgmmLoads::MnMajor { a, b } => {
+                    (req.n >= row_k && a.swizzle.bytes() < SwizzleMode::B64.bytes())
+                        || (req.k >= row_k && b.swizzle.bytes() < SwizzleMode::B64.bytes())
+                }
+                _ => false,
+            }
+        } else {
+            (red_k >= row_k && !plan.tile_k.is_multiple_of(row_k))
+                || b_swizzle.is_some_and(|swizzle| swizzle.bytes() < SwizzleMode::B64.bytes())
+        }
     };
     let walk = |plan: &GemmLaunchPlan| -> KWalk {
         let k_steps = gemm_cta_k_steps(&req, plan);
-        let red_k = if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
-            req.m.div_ceil(req.groups.max(1))
-        } else {
-            req.k
-        };
         let in_flight_k = plan.stages.min(k_steps).saturating_mul(plan.tile_k).min(red_k);
         (std::cmp::Reverse(in_flight_k), k_steps)
     };
@@ -2016,7 +2037,12 @@ fn rank_dense_gemm_tiles_pass(
         let max_k = (u128::from(facts.max_smem_bytes) * u128::from(smem_scale) * den) / bits_num;
         u64::try_from(max_k).unwrap_or(u64::MAX)
     };
-    let k_step = if !part_rows_only && hopper_or_blackwell && req.requested_tile_k == 0 && req.k >= row_k {
+    let k_step = if !part_rows_only
+        && hopper_or_blackwell
+        && req.requested_tile_k == 0
+        && !is_mn_tgmm
+        && red_k >= row_k
+    {
         has_part_rows = true;
         row_k
     } else {
@@ -7438,6 +7464,54 @@ mod tests {
                 rms_split_saved_s * 1e6,
             );
         }
+
+        // MN-major TGMM ranks by per-expert reduction depth (`M / G`), never forcing `tile_k = 64`
+        // onto a 16-row-per-expert contraction just because output `K` is wide.
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let short_tgmm_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedTgmm,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::F32,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::None,
+            gather_mode: GemmGatherMode::None,
+            m: 1024,
+            n: 512,
+            k: 2048,
+            groups: 64,
+            accumulate: false,
+            tiled_scales: false,
+            persistent: true,
+            uses_pdl: false,
+            uses_clc: false,
+            accurate: false,
+            requested_tile_m: 0,
+            requested_tile_n: 0,
+            requested_tile_k: 0,
+            requested_stages: 0,
+            requested_splits: 1,
+        };
+        let short_tgmm_plan = plan_grouped_tgmm_called(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: short_tgmm_req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            b300,
+            Hooks::default(),
+        )
+        .unwrap()
+        .launch_plan
+        .unwrap();
+        assert!(
+            short_tgmm_plan.tile_k <= 32,
+            "MN-major TGMM with M/G=16 must not inflate tile_k to 64 (got {})",
+            short_tgmm_plan.tile_k
+        );
 
         // 3. Slot side is coordinate-independent (1 word, not 32768 words) and stays L1-resident.
         let slot_hook = {

@@ -2242,18 +2242,18 @@ pub const fn uses_blackwell_warp_spec(
 }
 
 /// Number of `tcgen05.cp.32x128b.warpx4` scale subtile slots staged per K-step on Blackwell
-/// warp-specialized block-scaled kernels (`tile_k / 64` for NVFP4, `tile_k / 128` for MXFP8/MxFp4).
+/// warp-specialized block-scaled kernels (`ceil(tile_k / 64)` for NVFP4, `ceil(tile_k / 128)` for MXFP8/MxFp4).
 pub const fn block_scale_sf_slots(req: GemmPlanRequest, tile_k: u32) -> u32 {
     if matches!(req.scale_mode, GemmScaleMode::BlockScaledNvFp4)
         && matches!(req.dtype, MmaDType::NvFp4)
     {
-        let slots = tile_k / 64;
+        let slots = tile_k.div_ceil(64);
         if slots == 0 { 1 } else if slots > 128 { 128 } else { slots }
     } else if matches!(
         req.scale_mode,
         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
     ) {
-        let slots = tile_k / 128;
+        let slots = tile_k.div_ceil(128);
         if slots == 0 { 1 } else if slots > 128 { 128 } else { slots }
     } else {
         0
