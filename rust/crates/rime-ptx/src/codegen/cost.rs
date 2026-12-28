@@ -8704,7 +8704,13 @@ mod tests {
             &b300,
             (true, 1),
             GemmReads::NONE,
-            |_, plan| if plan.uses_cta_group_2 { Ok(()) } else { Err(()) },
+            |plan, _| {
+                if plan.uses_cta_group_2 {
+                    Ok(())
+                } else {
+                    Err(GemmPlanError::TileUnsupportedOnFamily)
+                }
+            },
         )
         .expect("deferred underfilled 2-CTA must stay reachable when admit requires uses_cta_group_2");
         assert!(forced_2cta.1.uses_cta_group_2);
