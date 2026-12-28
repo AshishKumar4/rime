@@ -5259,7 +5259,7 @@ fn canonical_reshape_views_and_tgmm_scale_cast_fusion() {
         let prog = maker.returns(&[out]);
         let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
         assert_eq!(found, want, "canonical reshape view diverged");
-        let names = launch_names(&compiled.steps);
+        let names = launch_names(&compiled);
         assert!(
             !names.contains(&"loops"),
             "pure `[64,256]->[1,64,4,64]->[256,64]` reshape must be a zero-copy view, got launches: {names:?}"
@@ -5280,9 +5280,9 @@ fn canonical_reshape_views_and_tgmm_scale_cast_fusion() {
         let scaled = maker.op(0, Op::Binary(Binary::Multiply), &[inv_b, dw0], (Element::F32, &[16384, 2560]));
         let narrow = maker.op(0, Op::Convert, &[scaled], (Element::Bf16, &[16384, 2560]));
         let prog = maker.returns(&[narrow]);
-        let h100 = Target { device: Some(h100_target()), devices: vec![0], ..Target::default() };
+        let h100 = Target { device: Some(DeviceTarget { sm_major: 9, sm_count: 132, ..B200 }), devices: vec![0], ..Target::default() };
         let compiled = compile(prog, &Options::default(), &h100).expect("compile vocab TGMM scale+cast");
-        let names = launch_names(&compiled.steps);
+        let names = launch_names(&compiled);
         assert_eq!(
             names,
             vec!["rime.grouped_tgmm"],
