@@ -4329,4 +4329,48 @@ fn copack_does_not_delay_view_read_past_intervening_donated_gemm() {
         Some(1),
         "intervening donated GEMM output Y must keep its y alias (not lost to X->R co-packing)"
     );
+
+    // Adjacent safe reader before an alias writer (`bf16(x)` returned before donated `x + 1`)
+    // must still merge into one launch while keeping `x` aliased.
+    let mut maker = Maker::new(207323);
+    let x = maker.param(Element::F32, &[512]);
+    let one = maker.splat(0, Element::F32, &[512], 1);
+    let narrow = maker.op(0, Op::Convert, &[x], (Element::Bf16, &[512]));
+    let bumped = maker.op(0, Op::Binary(Binary::Add), &[x, one], (Element::F32, &[512]));
+    maker.program.functions[0].params[0].alias = Some(1);
+    let prog = maker.returns(&[narrow, bumped]);
+    let (compiled, found, want) = both_on(&prog, &mut maker.random, B200);
+    assert_eq!(found, want);
+    assert_eq!(compiled.aliases[0], Some(1), "adjacent reader + alias writer must preserve donation");
+    let launches: usize = compiled.steps.iter().filter(|s| matches!(s.action, Action::Launch(_))).count();
+    assert_eq!(launches, 1, "bf16(x) and donated x + 1 must stay fused into one launch");
+
+    // Host transfers (`Doing::Transfer`) act as fences: `recv` donated to `x` followed by an
+    // independent `send(x)` on another token branch must never reorder `recv` after `send`.
+    let mut maker = Maker::new(207324);
+    let x = maker.param(Element::F32, &[16]);
+    let t_recv = maker.op(0, Op::After, &[], (Element::Token, &[]));
+    let t_send = maker.op(0, Op::After, &[], (Element::Token, &[]));
+    let received = maker.value(Element::F32, vec![16]);
+    let t_recv_out = maker.value(Element::Token, Vec::new());
+    maker.node(0, Op::Recv { channel: 1 }, &[t_recv], vec![received, t_recv_out]);
+    let t_send_out = maker.op(0, Op::Send { channel: 2 }, &[x, t_send], (Element::Token, &[]));
+    let done = maker.op(0, Op::After, &[t_recv_out, t_send_out], (Element::Token, &[]));
+    maker.program.functions[0].params[0].alias = Some(0);
+    let prog = maker.returns(&[received, done]);
+    let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let compiled = compile(prog, &Options::default(), &target).expect("compile host transfer program");
+    let transfers: Vec<(i64, bool)> = compiled
+        .steps
+        .iter()
+        .filter_map(|s| match s.action {
+            Action::Transfer { channel, to_host } => Some((channel, to_host)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        transfers,
+        vec![(1, false), (2, true)],
+        "defer_alias_writers must not reorder recv (channel 1) after send (channel 2)"
+    );
 }

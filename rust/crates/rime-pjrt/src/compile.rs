@@ -768,35 +768,12 @@ impl Placer<'_> {
 
     /// The places at which `work` reads `value`, itself or a view of it.
     fn reads(&self, work: &Work, value: Value) -> Vec<usize> {
-        (0..work.reads.len()).filter(|nth| self.views.overlaps(self.program, work.reads[*nth], value)).collect()
+        crate::fuse::reads_overlapping(work, value, &self.views, self.program)
     }
 
     /// Whether `work` can compute `value` where `old` is: it does not read that, or only what it is about to replace.
     fn updates(&self, work: &mut Work, value: Value, old: Value) -> bool {
-        // Each arm gets the original value in its goal. It decides where the
-        // old bytes are dead, just as a loop body does. A branch that returns
-        // the donor itself then performs no update.
-        if matches!(work.doing, Doing::Choose { .. }) {
-            return true;
-        }
-        let reads = self.reads(work, old);
-        let to = work.writes.iter().position(|write| *write == value).expect("the result being placed");
-        match reads[..] {
-            [] => true,
-            [from] if work.updates().contains(&(to, from)) => true,
-            [from] => {
-                let (loops, output, input) = match &mut work.doing {
-                    Doing::Loops(loops) => (loops.as_mut(), to, from),
-                    Doing::Phases(phases) => match (phases.stored(to), phases.given(from)) {
-                        (Some((phase, output)), Some((of, input))) if phase == of => (&mut phases.phases[phase], output, input),
-                        _ => return false,
-                    },
-                    _ => return false,
-                };
-                loops.try_update(output, input)
-            }
-            _ => false,
-        }
+        crate::fuse::try_update_work(work, value, old, &self.views, self.program)
     }
 
     /// The steps that `frame` is, with a result in each of `goals`. What it starts from has tensors.
