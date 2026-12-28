@@ -9,7 +9,7 @@ mod bounds;
 
 pub use bounds::*;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rime_facts::FactsError;
 use rime_facts::catalog::TargetSpec;
@@ -535,7 +535,7 @@ fn price_reduce_work(
     in_dt_opt: Option<&str>,
     forms_table: FormsTable,
     target: &TargetSpec,
-) -> Work {
+) -> Result<Work, FactsError> {
     let out_dt = in_dt_opt.unwrap_or("float32");
     let in_elems = [num_elements(operand_shape)];
     let out_elems = [num_elements(out_shape)];
@@ -557,46 +557,41 @@ fn price_reduce_work(
         dot_precision_names: &[],
         dot_asks_default: true,
     };
-    let mut work = operation_work_rules(&req, target).unwrap_or_default();
+    let mut work = operation_work_rules(&req, target)?;
     work.kernels += 1.0;
     work.kept_bytes += kept_bytes(out_elems[0], LANE_BYTES);
-    work
+    Ok(work)
 }
 
+/// Prices a validated `dot_general` contraction using Lean-verified [`crate::validate::kernel::dot_shape`].
+/// Returns `Ok(None)` when the batch/contracted axes are out of bounds, duplicated, or mismatched.
 fn price_dot_work(
     left: &[usize],
     right: &[usize],
     prod: &ProductParamInfo,
     forms_table: FormsTable,
     target: &TargetSpec,
-) -> Result<(Work, f64), FactsError> {
-    let mut out_shape = Vec::new();
-    for &ax in &prod.lhs_batch {
-        if let Some(&d) = left.get(ax) {
-            out_shape.push(d);
-        }
-    }
-    for (ax, &d) in left.iter().enumerate() {
-        if !prod.lhs_contracted.contains(&ax) && !prod.lhs_batch.contains(&ax) {
-            out_shape.push(d);
-        }
-    }
-    for (ax, &d) in right.iter().enumerate() {
-        if !prod.rhs_contracted.contains(&ax) && !prod.rhs_batch.contains(&ax) {
-            out_shape.push(d);
-        }
-    }
+) -> Result<Option<(Work, f64)>, FactsError> {
+    let Some(out_shape) = crate::validate::kernel::dot_shape(
+        left,
+        right,
+        &prod.lhs_batch,
+        &prod.rhs_batch,
+        &prod.lhs_contracted,
+        &prod.rhs_contracted,
+    ) else {
+        return Ok(None);
+    };
     let contracted_elems = prod
         .lhs_contracted
         .iter()
-        .filter_map(|&ax| left.get(ax))
-        .fold(1.0, |acc, &d| acc * (d as f64));
+        .fold(1.0, |acc, &ax| acc * (left[ax] as f64));
     let (Some(lhs_u32), Some(rhs_u32), Some(made_u32)) = (
         dtype_itemsize(&prod.lhs_dtype),
         dtype_itemsize(&prod.rhs_dtype),
         dtype_itemsize(&prod.made_dtype),
     ) else {
-        return Ok((Work::default(), f64::INFINITY));
+        return Ok(Some((Work::default(), f64::INFINITY)));
     };
     let lhs_item = f64::from(lhs_u32);
     let rhs_item = f64::from(rhs_u32);
@@ -624,13 +619,13 @@ fn price_dot_work(
         dot_precision_names: &prec_refs,
         dot_asks_default: prod.asks_default,
     };
-    let mut work = operation_work_rules(&req, target).unwrap_or_default();
+    let mut work = operation_work_rules(&req, target)?;
     let pad_w = cublas_padding_work(left, right, prod, target);
     work = work.add_parallel(&pad_w)?;
     work.shared_bytes += read_bytes;
     work.kernels += 1.0;
     work.kept_bytes += kept_bytes(out_elems_val, made_item);
-    Ok((work, 0.0))
+    Ok(Some((work, 0.0)))
 }
 
 /// Single-source-of-truth `(Work, stable_risk_extra)` pricer over any [`PricingNodeView`].
@@ -690,7 +685,7 @@ pub fn node_work_and_extra_view<V: PricingNodeView>(
                 view.class_dtype(op_cls),
                 spec.forms_table,
                 spec.target.spec(),
-            );
+            )?;
             (work, 0.0)
         }
         "TermDot" => {
@@ -707,7 +702,10 @@ pub fn node_work_and_extra_view<V: PricingNodeView>(
             let Some(prod) = spec.params.get(p_idx).and_then(|p| p.product.as_ref()) else {
                 return Ok((Work::default(), 0.0));
             };
-            price_dot_work(left, right, prod, spec.forms_table, spec.target.spec())?
+            match price_dot_work(left, right, prod, spec.forms_table, spec.target.spec())? {
+                Some(pair) => pair,
+                None => (Work::default(), f64::INFINITY),
+            }
         }
         "TermBinary" => {
             let op_name = view.child_str(1).unwrap_or("");
@@ -1205,9 +1203,15 @@ fn topo_sums_order(left: &[AxisTag], right: &[AxisTag], made: &[AxisTag]) -> Opt
 }
 
 /// One pruned equation priced directly under XLA's fused schedule by [`price_fused_equations`].
+///
+/// `in_ids` and `out_ids` carry canonical SSA value/literal identities (1:1 with `in_shapes` and
+/// `out_shapes`) so structurally identical language equations are deduplicated (priced once),
+/// matching `terms.py` hash-consing and `NativeSession` e-graph sharing.
 #[derive(Debug, Clone)]
 pub struct FusedEquationSpec {
     pub prim_name: String,
+    pub in_ids: Vec<i64>,
+    pub out_ids: Vec<i64>,
     pub in_shapes: Vec<Vec<usize>>,
     pub in_dtypes: Vec<String>,
     pub out_shapes: Vec<Vec<usize>>,
@@ -1219,10 +1223,19 @@ pub struct FusedEquationSpec {
     /// When `is_language == false`, whether the opaque primitive is entrywise so its equation
     /// work is attached to each live output leaf (`build_region_price_payload`'s `outside_work`).
     pub is_entrywise: bool,
-    /// Optional per-output liveness mask for multi-output opaque equations (`None` = all live).
+    /// Optional per-output liveness mask for multi-output opaque equations (`None` = all live;
+    /// when `Some`, length must equal `out_shapes.len()`).
     pub live_outs: Option<Vec<bool>>,
     /// Optional explicit physical byte width per output for opaque dtypes (`key<...>`, `float0`).
+    /// Must be empty or match `out_shapes.len()`.
     pub out_itemsizes: Vec<Option<u8>>,
+    /// Optional reduced axes for reductions (validated against `reduce_shape` when non-empty and
+    /// included in semantic CSE identity).
+    pub reduce_axes: Vec<usize>,
+    /// Optional canonical parameter discriminator for shape/layout ops (`transpose` permutation,
+    /// `broadcast_in_dim` dimensions, etc.) so distinct parameters over identical operands are
+    /// never conflated by CSE.
+    pub param_key: Option<String>,
     pub fp32_override: Option<bool>,
     pub reduce_precision_bits: Option<(u32, u32)>,
     pub int_pow_exponent: Option<i64>,
@@ -1230,12 +1243,62 @@ pub struct FusedEquationSpec {
     pub product: Option<ProductParamInfo>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ProductCseKey {
+    lhs_contracted: Vec<usize>,
+    rhs_contracted: Vec<usize>,
+    lhs_batch: Vec<usize>,
+    rhs_batch: Vec<usize>,
+    lhs_dtype: String,
+    rhs_dtype: String,
+    made_dtype: String,
+    dot_arith: Option<(bool, u8, u8, u32)>,
+    dot_tpu_preset: Option<String>,
+    precision_names: Vec<String>,
+    asks_default: bool,
+}
+
+impl ProductCseKey {
+    fn from_info(p: &ProductParamInfo) -> Self {
+        Self {
+            lhs_contracted: p.lhs_contracted.clone(),
+            rhs_contracted: p.rhs_contracted.clone(),
+            lhs_batch: p.lhs_batch.clone(),
+            rhs_batch: p.rhs_batch.clone(),
+            lhs_dtype: p.lhs_dtype.clone(),
+            rhs_dtype: p.rhs_dtype.clone(),
+            made_dtype: p.made_dtype.clone(),
+            dot_arith: p
+                .dot_arith
+                .map(|a| (a.tf32, a.lhs_bits, a.rhs_bits, a.operations)),
+            dot_tpu_preset: p.dot_tpu_preset.clone(),
+            precision_names: p.precision_names.clone(),
+            asks_default: p.asks_default,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FusedExprKey {
+    prim_name: String,
+    canon_in_ids: Vec<i64>,
+    out_shapes: Vec<Vec<usize>>,
+    out_dtypes: Vec<String>,
+    reduce_axes: Vec<usize>,
+    param_key: Option<String>,
+    fp32_override: Option<bool>,
+    reduce_precision_bits: Option<(u32, u32)>,
+    int_pow_exponent: Option<i64>,
+    convert_new_dtype: Option<String>,
+    product: Option<ProductCseKey>,
+}
+
 /// Prices a pruned equation sequence and its live input leaf byte footprints directly under XLA's
 /// `FusedSchedule` on `target`, returning `(work, seconds, extra)` without building an e-graph.
 ///
-/// Shares the exact same `price_reduce_work`, `price_dot_work`, `operation_work_rules`,
-/// `ExactWorkSum`, and `FusedSchedule` machinery as [`node_work_and_extra_view`], and applies the
-/// `min_kernels` launch floor (`1.0` for standalone XLA programs) before evaluating `seconds`.
+/// Deduplicates structurally identical language equations by canonical semantic identity (matching
+/// `terms.py` interning), validates all operand/output/mask/axis contracts via Lean-verified shape
+/// rules, propagates all `operation_work_rules` errors, and applies the `min_kernels` launch floor.
 pub fn price_fused_equations(
     equations: &[FusedEquationSpec],
     leaf_bytes: &[f64],
@@ -1266,15 +1329,64 @@ pub fn price_fused_equations(
         .map_err(|e| e.to_string())?;
     }
 
+    let mut canon_val: HashMap<i64, i64> = HashMap::new();
+    let mut seen_expr: HashMap<FusedExprKey, Vec<i64>> = HashMap::new();
+
     for (eq_idx, eq) in equations.iter().enumerate() {
+        if eq.in_shapes.len() != eq.in_dtypes.len() {
+            return Err(format!(
+                "equation {eq_idx} ({}) in_shapes/in_dtypes length mismatch ({} vs {})",
+                eq.prim_name,
+                eq.in_shapes.len(),
+                eq.in_dtypes.len()
+            ));
+        }
+        if eq.out_shapes.len() != eq.out_dtypes.len() {
+            return Err(format!(
+                "equation {eq_idx} ({}) out_shapes/out_dtypes length mismatch ({} vs {})",
+                eq.prim_name,
+                eq.out_shapes.len(),
+                eq.out_dtypes.len()
+            ));
+        }
+        if eq.in_ids.len() != eq.in_shapes.len() {
+            return Err(format!(
+                "equation {eq_idx} ({}) in_ids/in_shapes length mismatch ({} vs {})",
+                eq.prim_name,
+                eq.in_ids.len(),
+                eq.in_shapes.len()
+            ));
+        }
+        if eq.out_ids.len() != eq.out_shapes.len() {
+            return Err(format!(
+                "equation {eq_idx} ({}) out_ids/out_shapes length mismatch ({} vs {})",
+                eq.prim_name,
+                eq.out_ids.len(),
+                eq.out_shapes.len()
+            ));
+        }
+        if let Some(ref mask) = eq.live_outs
+            && mask.len() != eq.out_shapes.len()
+        {
+            return Err(format!(
+                "equation {eq_idx} ({}) live_outs length {} does not match out_shapes length {}",
+                eq.prim_name,
+                mask.len(),
+                eq.out_shapes.len()
+            ));
+        }
+        if !eq.out_itemsizes.is_empty() && eq.out_itemsizes.len() != eq.out_shapes.len() {
+            return Err(format!(
+                "equation {eq_idx} ({}) out_itemsizes length {} does not match out_shapes length {}",
+                eq.prim_name,
+                eq.out_itemsizes.len(),
+                eq.out_shapes.len()
+            ));
+        }
+
         if !eq.is_language {
-            if eq.out_shapes.len() != eq.out_dtypes.len() {
-                return Err(format!(
-                    "equation {eq_idx} ({}) out_shapes/out_dtypes length mismatch ({} vs {})",
-                    eq.prim_name,
-                    eq.out_shapes.len(),
-                    eq.out_dtypes.len()
-                ));
+            for &oid in &eq.out_ids {
+                canon_val.insert(oid, oid);
             }
             let entrywise_work = if eq.is_entrywise {
                 let in_dt_refs: Vec<&str> = eq.in_dtypes.iter().map(String::as_str).collect();
@@ -1304,11 +1416,9 @@ pub fn price_fused_equations(
                 None
             };
             for (out_i, (sh, dt)) in eq.out_shapes.iter().zip(eq.out_dtypes.iter()).enumerate() {
-                let is_live = eq
-                    .live_outs
-                    .as_ref()
-                    .is_none_or(|mask| mask.get(out_i).copied().unwrap_or(false));
-                if !is_live {
+                if let Some(ref mask) = eq.live_outs
+                    && !mask[out_i]
+                {
                     continue;
                 }
                 let itemsize_opt = eq
@@ -1337,6 +1447,39 @@ pub fn price_fused_equations(
             continue;
         }
 
+        // Semantic CSE matching `terms.py` hash-consing: canonicalize operands and deduplicate
+        // identical language equations (including shape views so downstream ops share operands).
+        let canon_in_ids: Vec<i64> = eq
+            .in_ids
+            .iter()
+            .map(|id| *canon_val.get(id).unwrap_or(id))
+            .collect();
+        let expr_key = FusedExprKey {
+            prim_name: eq.prim_name.clone(),
+            canon_in_ids,
+            out_shapes: eq.out_shapes.clone(),
+            out_dtypes: eq.out_dtypes.clone(),
+            reduce_axes: eq.reduce_axes.clone(),
+            param_key: eq.param_key.clone(),
+            fp32_override: eq.fp32_override,
+            reduce_precision_bits: eq.reduce_precision_bits,
+            int_pow_exponent: eq.int_pow_exponent,
+            convert_new_dtype: eq.convert_new_dtype.clone(),
+            product: eq.product.as_ref().map(ProductCseKey::from_info),
+        };
+        if !eq.out_ids.is_empty() {
+            if let Some(prev_outs) = seen_expr.get(&expr_key) {
+                for (&oid, &prev_oid) in eq.out_ids.iter().zip(prev_outs.iter()) {
+                    canon_val.insert(oid, prev_oid);
+                }
+                continue;
+            }
+            for &oid in &eq.out_ids {
+                canon_val.insert(oid, oid);
+            }
+            seen_expr.insert(expr_key, eq.out_ids.clone());
+        }
+
         if matches!(
             eq.prim_name.as_str(),
             "broadcast_in_dim" | "reshape" | "transpose" | "squeeze"
@@ -1351,6 +1494,15 @@ pub fn price_fused_equations(
                     eq.prim_name
                 ));
             };
+            if !eq.reduce_axes.is_empty()
+                && crate::validate::kernel::reduce_shape(in_sh, &eq.reduce_axes).as_deref()
+                    != Some(out_sh.as_slice())
+            {
+                return Err(format!(
+                    "reduction equation {eq_idx} ({}) reduce_axes {:?} disagrees with shapes {:?} -> {:?}",
+                    eq.prim_name, eq.reduce_axes, in_sh, out_sh
+                ));
+            }
             let w = price_reduce_work(
                 &eq.prim_name,
                 in_sh,
@@ -1358,7 +1510,8 @@ pub fn price_fused_equations(
                 eq.in_dtypes.first().map(String::as_str),
                 forms_table,
                 target.spec(),
-            );
+            )
+            .map_err(|e| e.to_string())?;
             acc.add(&w, 0.0).map_err(|e| e.to_string())?;
             continue;
         }
@@ -1374,8 +1527,14 @@ pub fn price_fused_equations(
                     "dot_general equation {eq_idx} missing 'product' metadata"
                 ));
             };
-            let (w, extra) = price_dot_work(left, right, prod, forms_table, target.spec())
-                .map_err(|e| e.to_string())?;
+            let Some((w, extra)) =
+                price_dot_work(left, right, prod, forms_table, target.spec())
+                    .map_err(|e| e.to_string())?
+            else {
+                return Err(format!(
+                    "dot_general equation {eq_idx} has invalid batch/contracted axes for shapes {left:?} and {right:?}"
+                ));
+            };
             acc.add(&w, extra).map_err(|e| e.to_string())?;
             continue;
         }
@@ -2532,40 +2691,37 @@ mod tests {
         let h100 = rime_facts::catalog::target_by_generation("sm90").unwrap();
         let priced = PricedTarget::new(h100).unwrap();
 
+        let make_eq = |prim: &str,
+                       in_ids: Vec<i64>,
+                       out_ids: Vec<i64>,
+                       in_shapes: Vec<Vec<usize>>,
+                       in_dtypes: Vec<&str>,
+                       out_shapes: Vec<Vec<usize>>,
+                       out_dtypes: Vec<&str>| FusedEquationSpec {
+            prim_name: prim.into(),
+            in_ids,
+            out_ids,
+            in_shapes,
+            in_dtypes: in_dtypes.into_iter().map(str::to_owned).collect(),
+            out_shapes,
+            out_dtypes: out_dtypes.into_iter().map(str::to_owned).collect(),
+            is_language: true,
+            is_entrywise: false,
+            live_outs: None,
+            out_itemsizes: vec![],
+            reduce_axes: vec![],
+            param_key: None,
+            fp32_override: None,
+            reduce_precision_bits: None,
+            int_pow_exponent: None,
+            convert_new_dtype: None,
+            product: None,
+        };
+
         // 1. Elementwise-only program gets min_kernels=1.0 launch floor and leaf read bytes.
         let elem_eqs = vec![
-            FusedEquationSpec {
-                prim_name: "add".into(),
-                in_shapes: vec![vec![64, 128], vec![64, 128]],
-                in_dtypes: vec!["bfloat16".into(), "bfloat16".into()],
-                out_shapes: vec![vec![64, 128]],
-                out_dtypes: vec!["bfloat16".into()],
-                is_language: true,
-                is_entrywise: false,
-                live_outs: None,
-                out_itemsizes: vec![],
-                fp32_override: None,
-                reduce_precision_bits: None,
-                int_pow_exponent: None,
-                convert_new_dtype: None,
-                product: None,
-            },
-            FusedEquationSpec {
-                prim_name: "broadcast_in_dim".into(),
-                in_shapes: vec![vec![64, 128]],
-                in_dtypes: vec!["bfloat16".into()],
-                out_shapes: vec![vec![2, 64, 128]],
-                out_dtypes: vec!["bfloat16".into()],
-                is_language: true,
-                is_entrywise: false,
-                live_outs: None,
-                out_itemsizes: vec![],
-                fp32_override: None,
-                reduce_precision_bits: None,
-                int_pow_exponent: None,
-                convert_new_dtype: None,
-                product: None,
-            },
+            make_eq("add", vec![0, 1], vec![2], vec![vec![64, 128], vec![64, 128]], vec!["bfloat16", "bfloat16"], vec![vec![64, 128]], vec!["bfloat16"]),
+            make_eq("broadcast_in_dim", vec![2], vec![3], vec![vec![64, 128]], vec!["bfloat16"], vec![vec![2, 64, 128]], vec!["bfloat16"]),
         ];
         let (w1, s1, ex1) =
             price_fused_equations(&elem_eqs, &[16384.0, 16384.0], &priced, 1.0, FormsTable::None)
@@ -2582,7 +2738,42 @@ mod tests {
                 .unwrap();
         assert_eq!(w0.kernels, 0.0);
 
-        // 2. Reduction + dot_general + opaque entrywise (reduce_precision) + opaque multi-out with dead slot.
+        // 2. Semantic CSE deduplication: repeated identical reduce_sum(x) is 1 kernel (even through
+        //    identical shape views), whereas equal-shaped distinct operands or distinct param_keys
+        //    remain 2 kernels.
+        let mut r_a = make_eq("reduce_sum", vec![0], vec![10], vec![vec![64, 128]], vec!["float32"], vec![vec![64]], vec!["float32"]);
+        r_a.reduce_axes = vec![1];
+        let mut r_dup = r_a.clone();
+        r_dup.out_ids = vec![11];
+        let (w_dup, _, _) = price_fused_equations(&[r_a.clone(), r_dup], &[], &priced, 1.0, FormsTable::None).unwrap();
+        assert_eq!(w_dup.kernels, 1.0);
+        assert_eq!(w_dup.operations, 64.0 * 128.0);
+
+        let mut r_distinct = r_a.clone();
+        r_distinct.in_ids = vec![1];
+        r_distinct.out_ids = vec![11];
+        let (w_dist, _, _) = price_fused_equations(&[r_a, r_distinct], &[], &priced, 1.0, FormsTable::None).unwrap();
+        assert_eq!(w_dist.kernels, 2.0);
+        assert_eq!(w_dist.operations, 2.0 * 64.0 * 128.0);
+
+        let mut t1 = make_eq("transpose", vec![0], vec![20], vec![vec![64, 64]], vec!["float32"], vec![vec![64, 64]], vec!["float32"]);
+        t1.param_key = Some("1,0".into());
+        let mut t2_same = t1.clone();
+        t2_same.out_ids = vec![21];
+        let mut rt1 = make_eq("reduce_sum", vec![20], vec![22], vec![vec![64, 64]], vec!["float32"], vec![vec![64]], vec!["float32"]);
+        rt1.reduce_axes = vec![1];
+        let mut rt2 = rt1.clone();
+        rt2.in_ids = vec![21];
+        rt2.out_ids = vec![23];
+        let (w_tr_same, _, _) = price_fused_equations(&[t1.clone(), t2_same, rt1.clone(), rt2.clone()], &[], &priced, 1.0, FormsTable::None).unwrap();
+        assert_eq!(w_tr_same.kernels, 1.0);
+        let mut t2_diff = t1.clone();
+        t2_diff.out_ids = vec![21];
+        t2_diff.param_key = Some("0,1".into());
+        let (w_tr_diff, _, _) = price_fused_equations(&[t1, t2_diff, rt1, rt2], &[], &priced, 1.0, FormsTable::None).unwrap();
+        assert_eq!(w_tr_diff.kernels, 2.0);
+
+        // 3. Reduction + dot_general + opaque entrywise (reduce_precision) + opaque multi-out with dead slot.
         let dot_prod = ProductParamInfo {
             lhs_contracted: vec![1],
             rhs_contracted: vec![0],
@@ -2596,85 +2787,51 @@ mod tests {
             precision_names: vec![],
             asks_default: true,
         };
-        let mixed_eqs = vec![
-            FusedEquationSpec {
-                prim_name: "reduce_sum".into(),
-                in_shapes: vec![vec![64, 128]],
-                in_dtypes: vec!["float32".into()],
-                out_shapes: vec![vec![64]],
-                out_dtypes: vec!["float32".into()],
-                is_language: true,
-                is_entrywise: false,
-                live_outs: None,
-                out_itemsizes: vec![],
-                fp32_override: None,
-                reduce_precision_bits: None,
-                int_pow_exponent: None,
-                convert_new_dtype: None,
-                product: None,
-            },
-            FusedEquationSpec {
-                prim_name: "dot_general".into(),
-                in_shapes: vec![vec![16, 32], vec![32, 64]],
-                in_dtypes: vec!["bfloat16".into(), "bfloat16".into()],
-                out_shapes: vec![vec![16, 64]],
-                out_dtypes: vec!["float32".into()],
-                is_language: true,
-                is_entrywise: false,
-                live_outs: None,
-                out_itemsizes: vec![],
-                fp32_override: None,
-                reduce_precision_bits: None,
-                int_pow_exponent: None,
-                convert_new_dtype: None,
-                product: Some(dot_prod),
-            },
-            FusedEquationSpec {
-                prim_name: "reduce_precision".into(),
-                in_shapes: vec![vec![64]],
-                in_dtypes: vec!["float32".into()],
-                out_shapes: vec![vec![64]],
-                out_dtypes: vec!["float32".into()],
-                is_language: false,
-                is_entrywise: true,
-                live_outs: Some(vec![true]),
-                out_itemsizes: vec![],
-                fp32_override: None,
-                reduce_precision_bits: Some((8, 7)),
-                int_pow_exponent: None,
-                convert_new_dtype: None,
-                product: None,
-            },
-            FusedEquationSpec {
-                prim_name: "slice".into(),
-                in_shapes: vec![vec![64]],
-                in_dtypes: vec!["float32".into()],
-                out_shapes: vec![vec![32], vec![32]],
-                out_dtypes: vec!["float32".into(), "float32".into()],
-                is_language: false,
-                is_entrywise: false,
-                live_outs: Some(vec![true, false]),
-                out_itemsizes: vec![],
-                fp32_override: None,
-                reduce_precision_bits: None,
-                int_pow_exponent: None,
-                convert_new_dtype: None,
-                product: None,
-            },
-        ];
+        let mut red = make_eq("reduce_sum", vec![0], vec![10], vec![vec![64, 128]], vec!["float32"], vec![vec![64]], vec!["float32"]);
+        red.reduce_axes = vec![1];
+        let mut dot = make_eq("dot_general", vec![1, 2], vec![11], vec![vec![16, 32], vec![32, 64]], vec!["bfloat16", "bfloat16"], vec![vec![16, 64]], vec!["float32"]);
+        dot.product = Some(dot_prod.clone());
+        let mut rp = make_eq("reduce_precision", vec![10], vec![12], vec![vec![64]], vec!["float32"], vec![vec![64]], vec!["float32"]);
+        rp.is_language = false;
+        rp.is_entrywise = true;
+        rp.live_outs = Some(vec![true]);
+        rp.reduce_precision_bits = Some((8, 7));
+        let mut sl = make_eq("slice", vec![12], vec![13, 14], vec![vec![64]], vec!["float32"], vec![vec![32], vec![32]], vec!["float32", "float32"]);
+        sl.is_language = false;
+        sl.live_outs = Some(vec![true, false]);
+
         let (wm, sm, exm) =
-            price_fused_equations(&mixed_eqs, &[], &priced, 1.0, FormsTable::None).unwrap();
+            price_fused_equations(&[red, dot.clone(), rp, sl.clone()], &[], &priced, 1.0, FormsTable::None).unwrap();
         assert_eq!(wm.kernels, 2.0); // 1 reduce + 1 dot, already >= min_kernels=1
         assert_eq!(wm.flops, 2.0 * 16.0 * 32.0 * 64.0);
         assert_eq!(wm.operations, 64.0 * 128.0);
         assert_eq!(wm.integer_operations, 64.0 * 8.0); // reduce_precision(f32 -> e8m7)
-        // Opaque live leaves: reduce_precision out (64*4=256) + live slice out0 (32*4=128) = 384 (dead out1 skipped)
         assert_eq!(wm.device_bytes, 384.0);
         assert_eq!(wm.shared_bytes, (16.0 * 32.0 + 32.0 * 64.0) * 2.0);
         assert_eq!(exm, 0.0);
         assert_eq!(sm, FusedSchedule { facts: &priced }.price(&wm));
 
-        // 3. Algebraic region facts: dtype_limits, reduction_fact, contraction_fact.
+        // 4. Strict validation: short live_outs, invalid dot axes, and unsupported TPU precision fail loudly.
+        let mut bad_mask = sl;
+        bad_mask.live_outs = Some(vec![true]);
+        assert!(price_fused_equations(&[bad_mask], &[], &priced, 1.0, FormsTable::None).is_err());
+
+        let mut bad_dot = dot.clone();
+        bad_dot.product = Some(ProductParamInfo { lhs_contracted: vec![9], ..dot_prod.clone() });
+        assert!(price_fused_equations(&[bad_dot], &[], &priced, 1.0, FormsTable::None).is_err());
+
+        let tpu = rime_facts::catalog::target_by_generation("v5e").unwrap();
+        let priced_tpu = PricedTarget::new(tpu).unwrap();
+        let mut bad_tpu_dot = dot;
+        bad_tpu_dot.product = Some(ProductParamInfo {
+            lhs_dtype: "float32".into(),
+            rhs_dtype: "float32".into(),
+            precision_names: vec!["BOGUS_TPU_PREC".into()],
+            ..dot_prod
+        });
+        assert!(price_fused_equations(&[bad_tpu_dot], &[], &priced_tpu, 1.0, FormsTable::None).is_err());
+
+        // 5. Algebraic region facts: dtype_limits, reduction_fact, contraction_fact.
         assert_eq!(dtype_limits("float32"), Some((127, -126)));
         assert_eq!(dtype_limits("bfloat16"), Some((127, -126)));
         assert_eq!(dtype_limits("float16"), Some((15, -14)));

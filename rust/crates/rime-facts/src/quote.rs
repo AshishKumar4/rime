@@ -15,7 +15,7 @@ use crate::catalog::{
     DEVICE_KIND_SKU_ALIASES, TargetSpec, default_sku, device_prefix_matches, pinned_facts_for,
     skus,
 };
-use crate::gbdt::{LaunchFeatureInput, extract_residual_features_from_facts, launch_features};
+use crate::gbdt::{LaunchFeatureInput, RESIDUAL_FEATURE_COUNT, launch_features};
 use crate::online_cal::NodeSiliconProfile;
 use crate::work::{self, PricedTarget, Work};
 
@@ -159,6 +159,21 @@ pub fn quote_tiled(sku: &str, family: &str, launches: &[LaunchFeatureInput], ana
     quote_demand(sku, family, launches, analytic, |work| work.l2_bytes.min(work.device_bytes))
 }
 
+fn quote_demand_with_features(
+    sku: &str,
+    family: &str,
+    launches: &[LaunchFeatureInput],
+    analytic: f64,
+    compulsory_l2: impl Fn(&crate::work::Work) -> f64,
+) -> Result<(f64, Option<[f64; RESIDUAL_FEATURE_COUNT]>), BoundsError> {
+    let Some(facts) = pinned_facts_for(sku) else {
+        return Ok((analytic, None));
+    };
+    let (physics, features) = launch_features(facts, launches, Some(analytic), None, compulsory_l2)?;
+    let estimate = shipped().predict_with_features(analytic, Some(sku), Some(family), Some(&features), true)?;
+    Ok((estimate.mu_seconds.max(physics), Some(features)))
+}
+
 fn quote_demand(
     sku: &str,
     family: &str,
@@ -166,12 +181,7 @@ fn quote_demand(
     analytic: f64,
     compulsory_l2: impl Fn(&crate::work::Work) -> f64,
 ) -> Result<f64, BoundsError> {
-    let Some(facts) = pinned_facts_for(sku) else {
-        return Ok(analytic);
-    };
-    let (physics, features) = launch_features(facts, launches, Some(analytic), None, compulsory_l2)?;
-    let estimate = shipped().predict_with_features(analytic, Some(sku), Some(family), Some(&features), true)?;
-    Ok(estimate.mu_seconds.max(physics))
+    Ok(quote_demand_with_features(sku, family, launches, analytic, compulsory_l2)?.0)
 }
 
 /// What a planner ranks `launches` by among the other candidates of one decision, the lowest first: comparable within
@@ -221,17 +231,12 @@ pub fn quote_calibrated(
     if physics_seconds <= 0.0 || launches.is_empty() {
         return Ok(physics_seconds);
     }
-    let seconds = quote(&sku, family, launches, physics_seconds)?;
+    let (seconds, extracted_features) =
+        quote_demand_with_features(&sku, family, launches, physics_seconds, |w| w.l2_bytes)?;
     let Some(prof) = profile else {
         return Ok(seconds);
     };
-    let features = if let Some(facts) = pinned_facts_for(&sku)
-        && launches.iter().any(|l| l.work.has_lean_work())
-    {
-        Some(extract_residual_features_from_facts(facts, launches, Some(physics_seconds), None)?.1)
-    } else {
-        None
-    };
+    let features = extracted_features.filter(|_| launches.iter().any(|l| l.work.has_lean_work()));
     let estimate = ResidualEstimate::from_lognormal(seconds, seconds.ln(), 0.0)?;
     Ok(prof
         .adjust_estimate(

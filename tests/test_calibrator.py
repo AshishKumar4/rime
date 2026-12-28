@@ -82,7 +82,7 @@ def test_stage2_native_pricing_quote_emitted_and_region_facts():
         live: tuple[int, ...] = ()
         shared_bytes_cta: int | None = None
 
-    b200 = rime.facts_target_by_sku("b200", "sm100")
+    b200 = rime.facts_target_by_sku("b200", "sm_100a")
     assert b200 is not None
     assert not rime.Work(kernels=1.0).has_lean_work
     assert not rime.Work(issue_excess=4.0).has_lean_work
@@ -109,10 +109,12 @@ def test_stage2_native_pricing_quote_emitted_and_region_facts():
     )
     assert rime.facts_calibrated_seconds("unknown-device", "gemm", quoted["launch_inputs"], 0.003) == 0.003
 
-    # Direct fused-equation pricing applies min_kernels launch floor and matches FusedSchedule.
+    # Direct fused-equation pricing applies min_kernels launch floor, semantic CSE dedup, and strict validation.
     eqs = [
         {
             "prim_name": "add",
+            "in_ids": [0, 1],
+            "out_ids": [2],
             "in_shapes": [[64, 128], [64, 128]],
             "in_dtypes": ["bfloat16", "bfloat16"],
             "out_shapes": [[64, 128]],
@@ -120,6 +122,8 @@ def test_stage2_native_pricing_quote_emitted_and_region_facts():
         },
         {
             "prim_name": "reduce_precision",
+            "in_ids": [2],
+            "out_ids": [3],
             "in_shapes": [[64, 128]],
             "in_dtypes": ["float32"],
             "out_shapes": [[64, 128]],
@@ -138,6 +142,24 @@ def test_stage2_native_pricing_quote_emitted_and_region_facts():
     fused_pieces = rime.facts_fused_pieces(priced["work"], b200)
     fused_span = rime.facts_spanned(priced["work"], rime.facts_step_latency(b200, device=True))[0]
     assert priced["seconds"] == pytest.approx(max(*fused_pieces, fused_span))
+
+    # Identical reduce_sum(x) deduplicates to 1 kernel; distinct equal-shaped operands stay 2 kernels.
+    red_a = {
+        "prim_name": "reduce_sum",
+        "in_ids": [0],
+        "out_ids": [10],
+        "in_shapes": [[64, 128]],
+        "in_dtypes": ["float32"],
+        "out_shapes": [[64]],
+        "out_dtypes": ["float32"],
+        "reduce_axes": [1],
+    }
+    red_dup = {**red_a, "out_ids": [11]}
+    red_distinct = {**red_a, "in_ids": [1], "out_ids": [11]}
+    assert rime.facts_price_fused_equations([red_a, red_dup], [], b200)["work"].kernels == 1.0
+    assert rime.facts_price_fused_equations([red_a, red_distinct], [], b200)["work"].kernels == 2.0
+    with pytest.raises(ValueError, match="live_outs"):
+        rime.facts_price_fused_equations([{**eqs[1], "live_outs": []}], [], b200)
 
     # Region algebraic facts: dtype limits, reduction facts, contraction facts.
     assert rime.algebra_dtype_limits("bfloat16") == (127, -126)

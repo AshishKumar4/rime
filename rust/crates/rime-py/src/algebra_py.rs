@@ -803,6 +803,14 @@ fn facts_price_fused_equations<'py>(
             .get_item("prim_name")?
             .ok_or_else(|| val_err("fused equation missing 'prim_name'"))?
             .extract()?;
+        let in_ids: Vec<i64> = d
+            .get_item("in_ids")?
+            .ok_or_else(|| val_err("fused equation missing 'in_ids'"))?
+            .extract()?;
+        let out_ids: Vec<i64> = d
+            .get_item("out_ids")?
+            .ok_or_else(|| val_err("fused equation missing 'out_ids'"))?
+            .extract()?;
         let in_shapes: Vec<Vec<usize>> = match d.get_item("in_shapes")? {
             Some(v) if !v.is_none() => v.extract()?,
             _ => Vec::new(),
@@ -835,6 +843,14 @@ fn facts_price_fused_equations<'py>(
             Some(v) if !v.is_none() => v.extract()?,
             _ => Vec::new(),
         };
+        let reduce_axes: Vec<usize> = match d.get_item("reduce_axes")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => Vec::new(),
+        };
+        let param_key: Option<String> = match d.get_item("param_key")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        };
         let fp32_override: Option<bool> = match d.get_item("fp32_override")? {
             Some(v) if !v.is_none() => Some(v.extract()?),
             _ => None,
@@ -858,6 +874,8 @@ fn facts_price_fused_equations<'py>(
         };
         parsed_eqs.push(FusedEquationSpec {
             prim_name,
+            in_ids,
+            out_ids,
             in_shapes,
             in_dtypes,
             out_shapes,
@@ -866,6 +884,8 @@ fn facts_price_fused_equations<'py>(
             is_entrywise,
             live_outs,
             out_itemsizes,
+            reduce_axes,
+            param_key,
             fp32_override,
             reduce_precision_bits,
             int_pow_exponent,
