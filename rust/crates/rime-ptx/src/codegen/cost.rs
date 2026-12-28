@@ -473,6 +473,7 @@ fn gemm_chains(
         }
         Some((fenced, settles))
     };
+    let (a_tma, b_tma) = blackwell_actual_tma(req, plan, reads);
     let waited = match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             // Aux warps (`L_AUX_K` in `ring.rs`) settle non-TMA staged rows in parallel with
@@ -503,7 +504,7 @@ fn gemm_chains(
             // drain (`1 / tiles_per_cta` when double-buffered TMEM overlaps turns, `1.0` otherwise).
             let products = if req.scale_mode.is_per_step()
                 || plan.stages <= 1
-                || !(plan.uses_tma || plan.b_uses_tma)
+                || !(a_tma || b_tma)
                 || req.scale_mode.is_weight_only()
             {
                 mma_steps
@@ -1542,20 +1543,43 @@ fn gemm_work(
     })
 }
 
+/// Actual per-operand TMA issue flags matching `ring.rs:2549-2554` (`GatheredRows` stages A via
+/// the copier even when `plan.uses_tma` is set) and `grouped.rs:5347` (`TgmmLoads::planned`).
+fn blackwell_actual_tma(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    reads: GemmReads,
+) -> (bool, bool) {
+    match req.kind {
+        GemmKernelKind::GroupedTgmm => match TgmmLoads::planned(*req, *plan, reads) {
+            TgmmLoads::KMajor => (true, true),
+            TgmmLoads::MnMajor { a, b } => (a.tma, b.tma),
+            TgmmLoads::Transposed => (false, false),
+        },
+        GemmKernelKind::GroupedGmm
+            if matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::GatheredRows) =>
+        {
+            (false, plan.b_uses_tma)
+        }
+        _ => (plan.uses_tma, plan.b_uses_tma),
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct TmaRingService {
     seconds: f64,
+    load_busy_s: f64,
     ring_starved: bool,
 }
 
 /// Steady-state TMA ring service lower bound (`Pipeline.lean`: `max(load_busy, mma_busy,
 /// (load_done + mma_done) / stages)` per K-step plus exposed tile-end sync drain) for a Blackwell
-/// `tcgen05` TMA pipeline, derived from `facts.ring` (`nvgpu-lean` L2/TMA/tensor capacities),
-/// separate L2 boost vs SM loaded clock domains, and catalog `product_latency` issue floor.
-/// Accounts actual raw L2 bytes per operand, applies the per-SM TMA issue cap divided by
-/// `ctas_per_sm` across all occupancy tiers (including partial resident waves), separates NVFP4
-/// K96 full triples from K64 remainder steps per split, and amortizes tile-end drain across
-/// double-buffered persistent TMEM turns (`plan.tmem_turns > 1`).
+/// `tcgen05` TMA pipeline, derived from `facts.ring` (`nvgpu-lean` L2/TMA/tensor capacities) and
+/// separate L2 boost vs SM loaded clock domains. Uses `blackwell_actual_tma` so `GatheredRows` A
+/// and non-TMA operands charge raw L2 bytes without TMA issue throttling, applies the per-SM TMA
+/// cap divided by `ctas_per_sm` across all occupancy tiers, separates NVFP4 K96 full triples from
+/// K64 remainder steps per split, and amortizes tile-end drain across double-buffered persistent
+/// TMEM turns (`plan.tmem_turns > 1`).
 fn tma_ring_service(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
@@ -1565,14 +1589,18 @@ fn tma_ring_service(
     programs: i64,
     resident: i64,
 ) -> Option<TmaRingService> {
-    if !matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        || !(plan.uses_tma || plan.b_uses_tma)
+    let exec_family = plan.exec_family();
+    if !matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         || !matches!(
             req.kind,
             GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
         )
         || req.scale_mode.is_weight_only()
     {
+        return None;
+    }
+    let (a_tma, b_tma) = blackwell_actual_tma(req, plan, reads);
+    if !(a_tma || b_tma) {
         return None;
     }
     let ring = facts.ring?;
@@ -1622,8 +1650,8 @@ fn tma_ring_service(
     let mut tma_bytes = 0u64;
     let mut raw_l2_bytes = 0u64;
     for (uses_tma, rows, raw) in [
-        (plan.uses_tma, u64::from(local_a_rows), reads.a),
-        (plan.b_uses_tma, u64::from(local_b_rows), reads.b),
+        (a_tma, u64::from(local_a_rows), reads.a),
+        (b_tma, u64::from(local_b_rows), reads.b),
     ] {
         let bytes = if uses_tma { rows * placed_row } else { rows * raw_row(raw)? };
         raw_l2_bytes = raw_l2_bytes.saturating_add(bytes);
@@ -1632,7 +1660,13 @@ fn tma_ring_service(
         }
     }
     let scale_bytes = u64::from(
-        crate::codegen::gemm::plan::block_scale_smem_bytes_per_stage(*req, plan.tile_n, plan.tile_k),
+        crate::codegen::gemm::plan::block_scale_smem_bytes_per_stage(
+            *req,
+            exec_family,
+            plan.uses_tma,
+            plan.tile_n,
+            plan.tile_k,
+        ),
     );
     raw_l2_bytes = raw_l2_bytes.saturating_add(scale_bytes);
     if raw_l2_bytes == 0 {
@@ -1659,15 +1693,21 @@ fn tma_ring_service(
     let bits = u64::from(req.dtype.element_bits());
     let eff_macs_16 = (u64::from(ring.macs_per_cycle_16) / ctas_per_sm).max(1);
     let per_cycle_slots = eff_macs_16 * 16;
-    let row_k = 1024 / req.dtype.element_bits();
-    let k_units = f64::from(plan.tile_k) / f64::from(row_k);
+    let k_unit = req.dtype.tcgen05_k();
+    let k_insts = u64::from((plan.tile_k / k_unit).max(1));
+    let min_inst_cyc = u64::from(
+        pinned.and_then(|p| p.tensor_tcgen05_min_cycles).unwrap_or(0),
+    );
     let drain_s = target.spec().product_latency().map_or(0.0, |(fixed, _)| fixed);
-    let base_floor_s = k_units * drain_s * (ctas_per_sm as f64);
 
-    let step_timing = |macs: u64, floor_s: f64| -> (f64, bool) {
-        let mma_busy_cyc =
+    let step_timing = |macs: u64, inst_num: u64, inst_den: u64| -> (f64, bool) {
+        let mac_cyc =
             crate::codegen::legalize::div_ceil_u64(macs.saturating_mul(bits), per_cycle_slots);
-        let mma_busy_s = ((mma_busy_cyc as f64) / loaded_clock_hz).max(floor_s);
+        let min_cyc = min_inst_cyc
+            .saturating_mul(ctas_per_sm)
+            .saturating_mul(inst_num)
+            .div_ceil(inst_den.max(1));
+        let mma_busy_s = (mac_cyc.max(min_cyc) as f64) / loaded_clock_hz;
         let busy_s = load_busy_s.max(mma_busy_s);
         let ring_fill_s = (load_done_s + mma_busy_s + drain_s) / f64::from(plan.stages.max(1));
         (busy_s.max(ring_fill_s), ring_fill_s > busy_s)
@@ -1681,9 +1721,9 @@ fn tma_ring_service(
         && crate::codegen::gemm::ring::k96_triples(facts.target_sm, *req, *plan, b_kn);
     let triple_steps = if is_k96 { (k_steps / 3) * 3 } else { 0 };
     let rem_steps = k_steps - triple_steps;
-    let (k64_s, k64_starved) = step_timing(base_macs, base_floor_s);
+    let (k64_s, k64_starved) = step_timing(base_macs, k_insts, 1);
     let (k96_s, k96_starved) = if triple_steps > 0 {
-        step_timing(base_macs.saturating_mul(2).div_ceil(3), base_floor_s * (2.0 / 3.0))
+        step_timing(base_macs.saturating_mul(2).div_ceil(3), k_insts.saturating_mul(2), 3)
     } else {
         (0.0, false)
     };
@@ -1696,6 +1736,7 @@ fn tma_ring_service(
         && ((triple_steps > 0 && k96_starved) || (rem_steps > 0 && k64_starved));
     Some(TmaRingService {
         seconds: loop_s + drain_share * drain_s,
+        load_busy_s,
         ring_starved,
     })
 }
@@ -8278,32 +8319,51 @@ mod tests {
         assert!((tail_step - k64_step).abs() <= 1e-12, "K=1024 tail ({tail_step}) must match K64 step ({k64_step})");
         assert!(s768 - s256 < 2.0 * k64_step, "K=768 full triple must discount below 3x K64 steps");
 
-        // (b) Partial resident wave (149 CTAs on 148 B300 SMs, resident=2) applies per-SM TMA cap / 2,
-        //     strictly exceeding the un-capped L2-per-CTA share (~141.5 GB/s -> 173.7 ns/step).
+        // (b) Partial resident wave (149 CTAs on 148 B300 SMs, resident=2) applies per-SM TMA cap / 2
+        //     only to operands actually issued by TMA: holding CTA count, tile (`64x192x64`, 32,768 B),
+        //     and compute (239.7 ns/step) fixed, Dense TMA (A+B via TMA -> 252.5 ns/step capped)
+        //     strictly exceeds GatheredRows GroupedGmm (`plan.uses_tma=true` but A staged by copier,
+        //     only B via TMA -> 231.6 ns/step uncapped L2 share), and both exceed 148-CTA L2 share.
         let pw_req = GemmPlanRequest {
-            persistent: false, uses_pdl: false, requested_tile_m: 64, requested_tile_n: 128,
-            requested_tile_k: 64, ..request(64, 149 * 128, 4096)
+            persistent: true, uses_pdl: false, requested_tile_m: 64, requested_tile_n: 192,
+            requested_tile_k: 64, ..request(64, 149 * 192, 4096)
+        };
+        let pw_gath_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm, groups: 1,
+            gather_mode: GemmGatherMode::GatheredRows, ..pw_req
         };
         let pw_plan = crate::codegen::gemm::plan::derive_gemm_plan(pw_req, b300).unwrap();
-        let svc_148 = tma_ring_service(&pw_req, &pw_plan, &b300, GemmReads::NONE, false, 148, 2).unwrap().seconds;
-        let svc_149 = tma_ring_service(&pw_req, &pw_plan, &b300, GemmReads::NONE, false, 149, 2).unwrap().seconds;
-        let l2_only_149 = 64.0 * (24_576.0 / (21_081_600_000_000.0 / 149.0));
+        let pw_gath_plan = crate::codegen::gemm::plan::derive_gemm_plan(pw_gath_req, b300).unwrap();
+        assert!(pw_gath_plan.uses_tma && pw_gath_plan.b_uses_tma);
+        assert_eq!(pw_plan.stages, pw_gath_plan.stages);
+        let svc_148 = tma_ring_service(&pw_req, &pw_plan, &b300, GemmReads::NONE, false, 148, 2).unwrap();
+        let svc_149 = tma_ring_service(&pw_req, &pw_plan, &b300, GemmReads::NONE, false, 149, 2).unwrap();
+        let svc_149_gath =
+            tma_ring_service(&pw_gath_req, &pw_gath_plan, &b300, GemmReads::NONE, false, 149, 2).unwrap();
+        let l2_only_step = 32_768.0 / (21_081_600_000_000.0 / 149.0);
         assert!(
-            svc_149 > l2_only_149 && svc_149 > 1.3 * svc_148,
-            "149 CTAs on 148 SMs (2 CTAs on busiest SM) must enforce per-SM TMA cap / 2: svc_149={svc_149}, l2_only={l2_only_149}, svc_148={svc_148}",
+            (svc_149_gath.load_busy_s - l2_only_step).abs() <= 2e-9,
+            "GatheredRows A must bypass TMA issue cap and sit on raw L2 share: got {}, l2_only={}",
+            svc_149_gath.load_busy_s, l2_only_step,
+        );
+        assert!(
+            svc_149.load_busy_s > svc_149_gath.load_busy_s + 15e-9
+                && svc_149.seconds > svc_149_gath.seconds + 64.0 * 10e-9
+                && svc_149.load_busy_s > svc_148.load_busy_s + 15e-9,
+            "149 CTAs on 148 SMs (2 CTAs on busiest SM) must enforce per-SM TMA cap / 2 on TMA operands: dense={svc_149:?}, gath={svc_149_gath:?}, 148={svc_148:?}",
         );
 
         // (c) Double-buffered persistent TMEM (`tmem_turns == 2`) amortizes tile-end drain across tiles_per_cta.
-        let db_1tile = GemmPlanRequest {
+        let db_2tiles = GemmPlanRequest {
             persistent: true, uses_pdl: false, requested_tile_m: 256, requested_tile_n: 256,
-            requested_tile_k: 64, ..request(256, 256, 1024)
+            requested_tile_k: 64, ..request(4096, 2048, 1024)
         };
-        let db_4tiles = GemmPlanRequest { m: 4096, n: 4096, ..db_1tile };
-        let p_db1 = crate::codegen::gemm::plan::derive_gemm_plan(db_1tile, b300).unwrap();
+        let db_4tiles = GemmPlanRequest { m: 4096, n: 4096, ..db_2tiles };
+        let p_db2 = crate::codegen::gemm::plan::derive_gemm_plan(db_2tiles, b300).unwrap();
         let p_db4 = crate::codegen::gemm::plan::derive_gemm_plan(db_4tiles, b300).unwrap();
-        assert_eq!((p_db1.tmem_turns, p_db4.tmem_turns), (2, 2));
-        let s_db1 = tma_ring_service(&db_1tile, &p_db1, &b300, GemmReads::NONE, false, 512, 1).unwrap().seconds;
+        assert_eq!((p_db2.tmem_turns, p_db4.tmem_turns), (2, 2));
+        let s_db2 = tma_ring_service(&db_2tiles, &p_db2, &b300, GemmReads::NONE, false, 512, 1).unwrap().seconds;
         let s_db4 = tma_ring_service(&db_4tiles, &p_db4, &b300, GemmReads::NONE, false, 512, 1).unwrap().seconds;
-        assert!(s_db4 < s_db1, "multi-tile double-buffered TMEM ({s_db4}) must expose less per-tile drain than 1-tile ({s_db1})");
+        assert!(s_db4 < s_db2, "4-tile double-buffered TMEM ({s_db4}) must expose less per-tile drain than 2-tile ({s_db2})");
     }
 }

@@ -1635,7 +1635,8 @@ fn pinned_row_unit(name: &str) -> Option<UnitKind> {
         | "tensor.fmaPerCycle4K96"
         | "tensor.fmaPerCycleF64" => Some(UnitKind::FmaPerCyclePerSm),
         "mem.l2NearHitLatency" | "mem.l2FarHitLatency" | "mem.dramLatency"
-        | "mem.smemLatency" | "sync.mbarrierLatency" | "sync.clusterMbarrierLatency"
+        | "mem.smemLatency" | "tensor.tcgen05MinCycles"
+        | "sync.mbarrierLatency" | "sync.clusterMbarrierLatency"
         | "sync.namedBarrierLatency" | "sync.fenceAcqRelSys" | "sync.atomAcqRelGpu"
         | "sync.atomRelaxedGpu" | "sync.ldAcquireGpu" | "sync.redReleaseGpu"
         | "FFMA" | "MUFU" | "MUFU.EX2" | "MUFU.EX2.F16x2" | "IMAD" | "IADD3" | "SHFL" => {
@@ -2495,6 +2496,8 @@ mod tests {
         assert_eq!(arch.legality.nonportable_max_cluster_ctas, 16);
         assert_eq!(arch.rates.exponentials_per_clock, Some(32.0));
         assert_eq!(unit_for("tensor.fmaPerCycle4K96"), Some(UnitKind::FmaPerCyclePerSm));
+        assert_eq!(unit_for("tensor.tcgen05MinCycles"), Some(UnitKind::Cycles));
+        assert_eq!(pinned_facts_for("b300").and_then(|p| p.tensor_tcgen05_min_cycles), Some(45));
         assert_eq!(arch.rates.tensor_rates.get("nvfp4_k96"), Some(&49152));
         let sm120 = architecture_for("sm120").unwrap();
         assert_eq!(sm120.rates.tensor_rates.get("nvfp4"), Some(&4096));
