@@ -427,9 +427,11 @@ theorem layout_col_major_spec (extents : Slice U64) :
       | .Err e => CompactErrorSpec extents.val false e
       | .Ok l =>
           LayoutOk l ∧
+          CompactPrefixOk extents.val false extents.length ∧
           modeListCosize (layoutFlatModes l) = modeListSize (layoutFlatModes l) ∧
           (∀ idx < modeListSize (layoutFlatModes l),
             crd2idxPrefix (layoutFlatModes l) idx (layoutFlatModes l).length = idx) ∧
+          (extents.length = 0 → layoutFlatModes l = [{ shape := 1#u64, stride := 0#u64 }]) ∧
           (0 < extents.length → (layoutFlatModes l).length = extents.length ∧
             ∀ j < extents.length, ((layoutFlatModes l)[j]!).shape = extents.val[j]! ∧
               ((layoutFlatModes l)[j]!).stride.val = compactStrideNat extents.val false j) ⦄ := by
@@ -442,7 +444,7 @@ theorem layout_col_major_spec (extents : Slice U64) :
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
     exact hr
   | Ok fl =>
-    obtain ⟨hfl_ok, hpos_len, hcos, hid, hdet⟩ := hr
+    obtain ⟨hfl_ok, hpos_len, hpref, hcos, hid, hempty, hdet⟩ := hr
     simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
     apply WP.spec_mono (layout_from_flat_spec fl)
     intro r2 hr2
@@ -456,7 +458,8 @@ theorem layout_col_major_spec (extents : Slice U64) :
       have hfm_eq : layoutFlatModes l = fl.modes.val := hfm hpos_len
       have hlen_eq : (layoutFlatModes l).length = fl.modes.length := by
         change (layoutFlatModes l).length = fl.modes.val.length; rw [hfm_eq]
-      refine ⟨hlok, by rw [hfm_eq]; exact hcos, fun idx hidx => ?_, fun hpos => ?_⟩
+      refine ⟨hlok, hpref, by rw [hfm_eq]; exact hcos, fun idx hidx => ?_,
+        fun h0 => by rw [hfm_eq]; exact hempty h0, fun hpos => ?_⟩
       · rw [hlen_eq, hfm_eq]; exact hid idx (by rwa [← hfm_eq])
       · rw [hfm_eq]; exact hdet hpos
 
@@ -469,7 +472,9 @@ theorem layout_row_major_spec (extents : Slice U64) :
       | .Err e => CompactErrorSpec extents.val true e
       | .Ok l =>
           LayoutOk l ∧
+          CompactPrefixOk extents.val true extents.length ∧
           modeListCosize (layoutFlatModes l) = modeListSize (layoutFlatModes l) ∧
+          (extents.length = 0 → layoutFlatModes l = [{ shape := 1#u64, stride := 0#u64 }]) ∧
           (0 < extents.length → (layoutFlatModes l).length = extents.length ∧
             ∀ k < extents.length,
               ((layoutFlatModes l)[extents.length - 1 - k]!).shape = extents.val[extents.length - 1 - k]! ∧
@@ -483,7 +488,7 @@ theorem layout_row_major_spec (extents : Slice U64) :
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
     exact hr
   | Ok fl =>
-    obtain ⟨hfl_ok, hpos_len, hcos, hdet⟩ := hr
+    obtain ⟨hfl_ok, hpos_len, hpref, hcos, hempty, hdet⟩ := hr
     simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
     apply WP.spec_mono (layout_from_flat_spec fl)
     intro r2 hr2
@@ -495,7 +500,8 @@ theorem layout_row_major_spec (extents : Slice U64) :
     | Ok l =>
       obtain ⟨_, hlok, _, _, hfm, _⟩ := hr2
       have hfm_eq : layoutFlatModes l = fl.modes.val := hfm hpos_len
-      refine ⟨hlok, by rw [hfm_eq]; exact hcos, fun hpos => ?_⟩
+      refine ⟨hlok, hpref, by rw [hfm_eq]; exact hcos,
+        fun h0 => by rw [hfm_eq]; exact hempty h0, fun hpos => ?_⟩
       rw [hfm_eq]; exact hdet hpos
 
 /-- `Layout::rank` returns `1` for a leaf layout and top-level child count for a tuple layout. -/
@@ -667,11 +673,20 @@ theorem layout_logical_product_spec (self tiler : layout.Layout)
               modeListCosize (layoutFlatModes tiler) ≤ modeListSize comp.modes.val ∧
               DisjointTiling (posModes (layoutFlatModes self)) comp.modes.val
                 (posModeSize (layoutFlatModes self) * modeListSize comp.modes.val) ∧
-              ∀ j < modeListSize (layoutFlatModes tiler),
+              (∀ j < modeListSize (layoutFlatModes tiler),
                 crd2idxPrefix repModes j repModes.length =
                   crd2idxPrefix comp.modes.val
                     (crd2idxPrefix (layoutFlatModes tiler) j (layoutFlatModes tiler).length)
-                    comp.modes.length ⦄ := by
+                    comp.modes.length) ∧
+              (∀ i₁ i₂, i₁ < posModeSize (layoutFlatModes self) → i₂ < posModeSize (layoutFlatModes self) →
+                ∀ j₁ j₂, j₁ < modeListSize (layoutFlatModes tiler) → j₂ < modeListSize (layoutFlatModes tiler) →
+                crd2idxMod (posModes (layoutFlatModes self)) i₁ +
+                  crd2idxPrefix repModes j₁ repModes.length =
+                crd2idxMod (posModes (layoutFlatModes self)) i₂ +
+                  crd2idxPrefix repModes j₂ repModes.length →
+                i₁ = i₂ ∧
+                  crd2idxPrefix (layoutFlatModes tiler) j₁ (layoutFlatModes tiler).length =
+                    crd2idxPrefix (layoutFlatModes tiler) j₂ (layoutFlatModes tiler).length) ⦄ := by
   unfold layout.Layout.logical_product
   apply WP.spec_bind (layout_flatten_spec self hs_fit hd_fit)
   intro r1 hr1
@@ -701,7 +716,7 @@ theorem layout_logical_product_spec (self tiler : layout.Layout)
         simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
       | Ok p =>
         rcases p with ⟨base, rep⟩
-        obtain ⟨rfl, _, _, hrep_ok, hrep_pos, hrep_le, hrep_sz, comp, hcomp_ok, hcomp_pos, hcos_le, _, hdt, hrep_crd, _⟩ := hr3
+        obtain ⟨rfl, _, _, hrep_ok, hrep_pos, hrep_le, hrep_sz, comp, hcomp_ok, hcomp_pos, hcos_le, _, hdt, hrep_crd, hdisj_off⟩ := hr3
         simp only [bind_ok]
         apply WP.spec_bind (layout_from_flat_spec base)
         intro r4 hr4
@@ -786,13 +801,16 @@ theorem layout_logical_product_spec (self tiler : layout.Layout)
                   | nil => rw [hl] at hbase_sh_len; simp only [List.length_nil] at hbase_sh_len; omega
                   | cons _ _ => rfl
                 simp [hne]
-              refine ⟨hprod_ok, rep.modes.val, hprod_fm, by rw [← htmodes]; exact hrep_sz,
-                comp, hcomp_ok, hcomp_pos, by rw [← htmodes]; exact hcos_le,
-                by rw [← hamodes]; exact hdt, fun j hj => ?_⟩
               have ht_len : (layoutFlatModes tiler).length = tfl.modes.length := by
                 change (layoutFlatModes tiler).length = tfl.modes.val.length; rw [htmodes]
-              rw [ht_len, ← htmodes]
-              exact hrep_crd j (by rwa [htmodes])
+              refine ⟨hprod_ok, rep.modes.val, hprod_fm, by rw [← htmodes]; exact hrep_sz,
+                comp, hcomp_ok, hcomp_pos, by rw [← htmodes]; exact hcos_le,
+                by rw [← hamodes]; exact hdt, fun j hj => ?_, fun i₁ i₂ hi₁ hi₂ j₁ j₂ hj₁ hj₂ heq => ?_⟩
+              · rw [ht_len, ← htmodes]
+                exact hrep_crd j (by rwa [htmodes])
+              · rw [ht_len, ← htmodes]
+                exact hdisj_off i₁ i₂ (by rwa [hamodes]) (by rwa [hamodes]) j₁ j₂
+                  (by rwa [htmodes]) (by rwa [htmodes]) (by simpa only [← hamodes, ← htmodes] using heq)
 
 /-- `Layout::contiguous_stride` is sound and complete for strided bijectivity of a hierarchical
 layout's flattened `crd2idx`. -/

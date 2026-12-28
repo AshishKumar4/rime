@@ -946,6 +946,7 @@ private theorem compact_spec (shapes : Slice U64) (row_major : Bool) :
       match r with
       | .Err e => CompactErrorSpec shapes.val row_major e
       | .Ok l => FlatLayoutOk l ∧ 0 < l.modes.length ∧
+          CompactPrefixOk shapes.val row_major shapes.length ∧
           modeListCosize l.modes.val = modeListSize l.modes.val ∧
           (shapes.length = 0 → l.modes.val = [{ shape := 1#u64, stride := 0#u64 }]) ∧
           (0 < shapes.length → l.modes.length = shapes.length ∧
@@ -976,7 +977,8 @@ private theorem compact_spec (shapes : Slice U64) (row_major : Bool) :
       simp; scalar_tac
     step with alloc.vec.Vec.push_spec as ⟨m1, hm1⟩
     have hm1v : m1.val = [{ shape := 1#u64, stride := 0#u64 }] := by simpa using hm1
-    refine ⟨fun m hm => ?_, by show 0 < m1.val.length; rw [hm1v]; simp, ?_, fun _ => hm1v, fun h => by omega⟩
+    refine ⟨fun m hm => ?_, by show 0 < m1.val.length; rw [hm1v]; simp,
+      fun j hj => by omega, ?_, fun _ => hm1v, fun h => by omega⟩
     · rw [hm1v, List.mem_singleton] at hm; subst hm; unfold ModeOk; decide
     · rw [hm1v]; decide
   · have hpos : 0 < shapes.length := by
@@ -992,6 +994,7 @@ private theorem compact_spec (shapes : Slice U64) (row_major : Bool) :
       match p.2 with
       | none =>
           p.1.length = shapes.length ∧
+          CompactPrefixOk shapes.val row_major shapes.length ∧
           ∀ k < shapes.length,
             let at_ := if row_major then shapes.length - 1 - k else k
             ModeOk (p.1.val[at_]!) ∧ (p.1.val[at_]!).shape = shapes.val[at_]! ∧
@@ -1020,8 +1023,9 @@ private theorem compact_spec (shapes : Slice U64) (row_major : Bool) :
         · rw [if_neg' (fun h => hlt ((lt_len_iff _ _).mp h)), WP.spec_ok]
           cases err with
           | none =>
-            obtain ⟨_, _, _, hall⟩ := hinv
-            exact ⟨hmsl, fun k hk => hall k (by omega)⟩
+            obtain ⟨_, _, hpref, hall⟩ := hinv
+            have hieq : i.val = shapes.length := by omega
+            exact ⟨hmsl, by rwa [← hieq], fun k hk => hall k (by omega)⟩
           | some e => exact hinv
         rw [if_pos' ((lt_len_iff _ _).mpr hlt)]
         cases err with
@@ -1129,7 +1133,7 @@ private theorem compact_spec (shapes : Slice U64) (row_major : Bool) :
           fun j hj => absurd hj (Nat.not_lt_zero _), fun k hk => absurd hk (Nat.not_lt_zero _)⟩⟩
     · rintro ⟨ms, err⟩ h
       rcases err with _ | e
-      · obtain ⟨hlen, hall⟩ := h
+      · obtain ⟨hlen, hpref, hall⟩ := h
         dsimp only at hlen hall
         have hmsv : ms.length = ms.val.length := rfl
         have hok_j : ∀ j < ms.val.length, ModeOk (ms.val[j]!) := by
@@ -1183,9 +1187,9 @@ private theorem compact_spec (shapes : Slice U64) (row_major : Bool) :
               rw [hget, hsh_t]
               simp
         simpa using And.intro hok (And.intro (show 0 < ms.length by omega)
-          (And.intro hcos (And.intro (fun (h0 : shapes.length = 0) => absurd h0 (by omega))
+          (And.intro hpref (And.intro hcos (And.intro (fun (h0 : shapes.length = 0) => absurd h0 (by omega))
             (fun (_ : 0 < shapes.length) =>
-              And.intro hlen (fun k hk => And.intro (hall k hk).2.1 (hall k hk).2.2)))))
+              And.intro hlen (fun k hk => And.intro (hall k hk).2.1 (hall k hk).2.2))))))
       · simpa [WP.spec_ok] using h
 
 /-- Accepted compact column-major layout has exact prefix-product strides, `cosize = size`,
@@ -1196,8 +1200,10 @@ theorem flat_layout_compact_col_major_spec (shapes : Slice U64) :
       match r with
       | .Err e => CompactErrorSpec shapes.val false e
       | .Ok l => FlatLayoutOk l ∧ 0 < l.modes.length ∧
+          CompactPrefixOk shapes.val false shapes.length ∧
           modeListCosize l.modes.val = modeListSize l.modes.val ∧
           (∀ idx < modeListSize l.modes.val, crd2idxPrefix l.modes.val idx l.modes.length = idx) ∧
+          (shapes.length = 0 → l.modes.val = [{ shape := 1#u64, stride := 0#u64 }]) ∧
           (0 < shapes.length → l.modes.length = shapes.length ∧
             ∀ j < shapes.length, (l.modes.val[j]!).shape = shapes.val[j]! ∧
               (l.modes.val[j]!).stride.val = compactStrideNat shapes.val false j) ⦄ := by
@@ -1206,10 +1212,10 @@ theorem flat_layout_compact_col_major_spec (shapes : Slice U64) :
   cases r with
   | Err _ => exact hr
   | Ok l =>
-    obtain ⟨hok, hpos, hcos, hempty, hdet⟩ := hr
+    obtain ⟨hok, hpos, hpref, hcos, hempty, hdet⟩ := hr
     have hok_j : ∀ j < l.modes.val.length, ModeOk (l.modes.val[j]!) := fun j hj =>
       hok (l.modes.val[j]!) (by rw [getElem!_pos l.modes.val j hj]; exact List.getElem_mem hj)
-    refine ⟨hok, hpos, hcos, fun idx hidx => ?_, fun hp => ?_⟩
+    refine ⟨hok, hpos, hpref, hcos, fun idx hidx => ?_, hempty, fun hp => ?_⟩
     · by_cases hs0 : shapes.length = 0
       · have hmv := hempty hs0
         have hlen1 : l.modes.length = 1 := by show l.modes.val.length = 1; rw [hmv]; rfl
@@ -1242,7 +1248,9 @@ theorem flat_layout_compact_row_major_spec (shapes : Slice U64) :
       match r with
       | .Err e => CompactErrorSpec shapes.val true e
       | .Ok l => FlatLayoutOk l ∧ 0 < l.modes.length ∧
+          CompactPrefixOk shapes.val true shapes.length ∧
           modeListCosize l.modes.val = modeListSize l.modes.val ∧
+          (shapes.length = 0 → l.modes.val = [{ shape := 1#u64, stride := 0#u64 }]) ∧
           (0 < shapes.length → l.modes.length = shapes.length ∧
             ∀ k < shapes.length,
               (l.modes.val[shapes.length - 1 - k]!).shape = shapes.val[shapes.length - 1 - k]! ∧
@@ -1252,8 +1260,8 @@ theorem flat_layout_compact_row_major_spec (shapes : Slice U64) :
   cases r with
   | Err _ => exact hr
   | Ok l =>
-    obtain ⟨hok, hpos, hcos, _, hdet⟩ := hr
-    exact ⟨hok, hpos, hcos, fun hp => by
+    obtain ⟨hok, hpos, hpref, hcos, hempty, hdet⟩ := hr
+    exact ⟨hok, hpos, hpref, hcos, hempty, fun hp => by
       obtain ⟨hlen, hks⟩ := hdet hp
       exact ⟨hlen, fun k hk => by simpa using hks k hk⟩⟩
 
