@@ -1051,7 +1051,7 @@ mod tests {
             Some(PlanDescription {
                 family: "gemm",
                 arithmetic: Some("bf16"),
-                fused: Some(false),
+                fused: Some(true),
             })
         );
         let vec_gemv = plan_for(RegionPlanRequest {
@@ -1072,7 +1072,7 @@ mod tests {
             Some(PlanDescription {
                 family: "gemm",
                 arithmetic: Some("f32"),
-                fused: Some(false),
+                fused: Some(true),
             })
         );
         let mut bad_gemv = Stage4GemmPlan::decode(&vec_gemv).unwrap();
