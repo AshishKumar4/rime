@@ -1118,4 +1118,16 @@ fn device_description_exposes_memory_bytes_attribute_when_target_states_memory()
     let no_mem_attrs = read_attrs(no_mem_topo);
     assert!(!no_mem_attrs.contains_key("memory_bytes"));
     destroy_topo(no_mem_topo);
+
+    // 4. Bare generation names (`sm90`, `sm100`, `sm103`, `sm86`) and explicit `sm_90a` resolve
+    //    to accelerated/valid targets with catalog memory, while explicit `sm_90` never promotes.
+    for (spec, want_cc) in [("sm90", "9.0"), ("sm100", "10.0"), ("sm103", "10.3"), ("sm86", "8.6"), ("sm_90a", "9.0")] {
+        let t = create_topo(spec, None);
+        let a = read_attrs(t);
+        assert_eq!(a.get("compute_capability").map(|v| v.2.as_str()), Some(want_cc), "{spec}");
+        assert!(a.get("memory_bytes").is_some_and(|v| v.0 == PJRT_NamedValue_kInt64 && v.1 > 0), "{spec}");
+        destroy_topo(t);
+    }
+    let err = Target::cuda_offline("sm_90", &[]).expect_err("explicit sm_90 must not silently promote to sm_90a");
+    assert_eq!(err.code, crate::Code::InvalidArgument);
 }
