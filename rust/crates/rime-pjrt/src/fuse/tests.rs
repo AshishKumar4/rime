@@ -5812,6 +5812,138 @@ fn cost_analysis_reports_exact_remat_counted_bounded_folded_and_unsized_flops() 
             assert_eq!(cost.model_flops, Some(want), "non_rematted_computation must not match rematted_computation");
         }
     }
+
+    // 10. Multi-product recognized `rime.attention` (QK + PV) resolves ALL replaced products:
+    //     named original QK + unnamed PV omits `model_flops` while preserving PV's `checkpoint_name`,
+    //     uniform remat QK + PV gives `Some(0.0)`, and explicit `rime.attention` + absorbed
+    //     `Convert(bf16)` preserves the producer composite's remat origin and checkpoint labels.
+    {
+        let dot_qk = Dot { batch: vec![(0, 0)], contract: vec![(2, 2)], accumulator: Some(Element::F32), tf32: false };
+        let dot_pv = Dot { batch: vec![(0, 0)], contract: vec![(2, 1)], accumulator: Some(Element::F32), tf32: false };
+        let build_attn = |qk_origin: Option<crate::program::Origin>, pv_origin: Option<crate::program::Origin>| {
+            let mut m = Maker::new(208485);
+            let q = m.param(Element::Bf16, &[2, 64, 64]);
+            let k = m.param(Element::Bf16, &[2, 64, 64]);
+            let v = m.param(Element::Bf16, &[2, 64, 64]);
+            let qk = m.op(0, Op::Dot(dot_qk.clone()), &[q, k], (Element::F32, &[2, 64, 64]));
+            let neg_inf_lit = Literal { bytes: f32::NEG_INFINITY.to_le_bytes().to_vec(), splat: true };
+            let neg_inf = m.op(0, Op::Constant(neg_inf_lit), &[], (Element::F32, &[]));
+            let max_body = m.body(&[neg_inf, neg_inf]);
+            let (ma, mb) = (m.program.bodies[max_body].args[0], m.program.bodies[max_body].args[1]);
+            let mmax = m.op(max_body, Op::Binary(Binary::Maximum), &[ma, mb], (Element::F32, &[]));
+            m.program.bodies[max_body].results = vec![mmax];
+            let row_max = m.op(0, Op::Reduce { dims: vec![2], body: max_body }, &[qk, neg_inf], (Element::F32, &[2, 64]));
+            let row_max_b = m.op(0, Op::Broadcast { dims: vec![0, 1] }, &[row_max], (Element::F32, &[2, 64, 64]));
+            let shifted = m.op(0, Op::Binary(Binary::Subtract), &[qk, row_max_b], (Element::F32, &[2, 64, 64]));
+            let exps = m.op(0, Op::Unary(Unary::Exp), &[shifted], (Element::F32, &[2, 64, 64]));
+            let zero_f = m.splat(0, Element::F32, &[], 0);
+            let sum_body = m.body(&[zero_f, zero_f]);
+            let (sa, sb) = (m.program.bodies[sum_body].args[0], m.program.bodies[sum_body].args[1]);
+            let ssum = m.op(sum_body, Op::Binary(Binary::Add), &[sa, sb], (Element::F32, &[]));
+            m.program.bodies[sum_body].results = vec![ssum];
+            let row_sum = m.op(0, Op::Reduce { dims: vec![2], body: sum_body }, &[exps, zero_f], (Element::F32, &[2, 64]));
+            let row_sum_b = m.op(0, Op::Broadcast { dims: vec![0, 1] }, &[row_sum], (Element::F32, &[2, 64, 64]));
+            let probs_f = m.op(0, Op::Binary(Binary::Divide), &[exps, row_sum_b], (Element::F32, &[2, 64, 64]));
+            let probs = m.op(0, Op::Convert, &[probs_f], (Element::Bf16, &[2, 64, 64]));
+            let pv = m.op(0, Op::Dot(dot_pv.clone()), &[probs, v], (Element::F32, &[2, 64, 64]));
+            if let Some(o) = qk_origin {
+                m.program.origins.insert(qk, o);
+            }
+            if let Some(o) = pv_origin {
+                m.program.origins.insert(pv, o);
+            }
+            (m.returns(&[pv]), pv)
+        };
+
+        // 10a. Named original QK + unnamed PV carrying checkpoint metadata -> model_flops omitted,
+        //      PV's `checkpoint_name` preserved.
+        let (prog_mixed, pv_val) = build_attn(
+            Some(crate::program::Origin { name: Some("jit(step)/attn/qk".into()), ..Default::default() }),
+            Some(crate::program::Origin { name: None, source: None, names: vec!["pv_ckpt".into()] }),
+        );
+        let c_mixed = compile(prog_mixed, &Options::default(), &b200).expect("compile mixed recognized attn");
+        assert!(launch_names(&c_mixed).contains(&"rime.attention"), "attention pattern must be recognized");
+        let cost_mixed = crate::plan::cost_analysis(&c_mixed);
+        assert!(cost_mixed.hardware_flops > 0.0);
+        assert_eq!(cost_mixed.model_flops, None, "named QK + unnamed PV must omit model_flops");
+        assert!(
+            c_mixed.program.origins.get(&pv_val).is_some_and(|o| o.names.iter().any(|n| n == "pv_ckpt")),
+            "PV's checkpoint_name metadata must be preserved across attention recognition"
+        );
+
+        // 10b. Uniform remat QK + PV -> model_flops == Some(0.0).
+        let remat_o = |tag: &str| crate::program::Origin {
+            name: Some(format!("jit(step)/rematted_computation/attn/{tag}")),
+            ..Default::default()
+        };
+        let (prog_remat, _) = build_attn(Some(remat_o("qk")), Some(remat_o("pv")));
+        let c_remat = compile(prog_remat, &Options::default(), &b200).expect("compile remat recognized attn");
+        assert!(launch_names(&c_remat).contains(&"rime.attention"));
+        let cost_remat = crate::plan::cost_analysis(&c_remat);
+        assert_eq!(cost_remat.hardware_flops, cost_mixed.hardware_flops);
+        assert_eq!(cost_remat.model_flops, Some(0.0));
+
+        // 10c. Explicit `rime.attention` (`rematted_computation`, `names: ["attn_out"]`) followed
+        //      by `Convert(bf16)` (`jit(step)/cast`) -> boundary fusion absorbs the cast while
+        //      preserving the attention composite's remat origin and checkpoint label.
+        let mut me = Maker::new(208486);
+        let q = me.param(Element::Bf16, &[2, 64, 64]);
+        let k = me.param(Element::Bf16, &[2, 64, 64]);
+        let v = me.param(Element::Bf16, &[2, 64, 64]);
+        let def_body = me.body(&[q, k, v]);
+        let def_o = me.splat(def_body, Element::F32, &[2, 64, 64], 0);
+        let def_lse = me.splat(def_body, Element::F32, &[2, 64], 0);
+        let def_max = me.splat(def_body, Element::F32, &[2, 64], 0);
+        me.program.bodies[def_body].results = vec![def_o, def_lse, def_max];
+        me.program.functions.push(Function {
+            name: "rime.attention".into(),
+            body: def_body,
+            params: vec![Param::default(); 3],
+            results: vec![None; 3],
+            spaces: vec![Space::Device; 3],
+        });
+        let fn_idx = me.program.functions.len() - 1;
+        let out_f32 = me.value(Element::F32, &[2, 64, 64]);
+        let out_lse = me.value(Element::F32, &[2, 64]);
+        let out_max = me.value(Element::F32, &[2, 64]);
+        me.node(
+            0,
+            Op::Composite(crate::program::Composite {
+                name: "rime.attention".into(),
+                version: 1,
+                attrs: vec![
+                    ("direction".into(), crate::program::Setting::Text("forward".into())),
+                    ("mask".into(), crate::program::Setting::Text("full".into())),
+                    ("scale".into(), crate::program::Setting::Float(0.125)),
+                    ("layout".into(), crate::program::Setting::Text("bhsd".into())),
+                    ("heads".into(), crate::program::Setting::Integer(2)),
+                ],
+                function: fn_idx,
+            }),
+            &[q, k, v],
+            vec![out_f32, out_lse, out_max],
+        );
+        me.program.origins.insert(out_f32, crate::program::Origin {
+            name: Some("jit(step)/rematted_computation/explicit_attn".into()),
+            source: None,
+            names: vec!["attn_out".into()],
+        });
+        let out_bf16 = me.op(0, Op::Convert, &[out_f32], (Element::Bf16, &[2, 64, 64]));
+        me.program.origins.insert(out_bf16, crate::program::Origin {
+            name: Some("jit(step)/cast".into()),
+            ..Default::default()
+        });
+        let c_exp = compile(me.returns(&[out_bf16, out_lse, out_max]), &Options::default(), &b200)
+            .expect("compile explicit remat attn + absorbed cast");
+        assert_eq!(launch_names(&c_exp), vec!["rime.attention"], "boundary fusion must absorb Convert(bf16)");
+        let cost_exp = crate::plan::cost_analysis(&c_exp);
+        assert!(cost_exp.hardware_flops > 0.0);
+        assert_eq!(cost_exp.model_flops, Some(0.0), "absorbed cast must not drop explicit attention remat origin");
+        assert!(
+            c_exp.program.origins.get(&out_bf16).is_some_and(|o| o.names.iter().any(|n| n == "attn_out")),
+            "explicit attention checkpoint label must transfer to fused output"
+        );
+    }
 }
 
 /// 1. Reshaping a `[2048, 4096]` tensor through `[1, 2048, 32, 128]` into `[65536, 128]` (splitting

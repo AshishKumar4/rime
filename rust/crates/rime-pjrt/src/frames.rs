@@ -487,7 +487,8 @@ impl Writer<'_> {
                     skipped_mids.extend(&target.mids);
                     let prod_origin = self.program.origins.get(&out).cloned();
                     let conv_origin = self.program.origins.get(&target.convert_dst).cloned();
-                    match Origin::merge_absorbed(prod_origin, conv_origin) {
+                    let extra = prod_origin.as_ref().map(|o| o.names.clone()).unwrap_or_default();
+                    match Origin::resolve_products([prod_origin], conv_origin, extra) {
                         Some(merged) => {
                             self.program.origins.insert(target.narrow_out, merged);
                         }

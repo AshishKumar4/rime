@@ -249,22 +249,45 @@ impl Read {
         let mut inside: Vec<_> = self.definition_nodes(program, found)
             .ok_or_else(|| broken("the admitted definition changed"))?.into_iter().cloned().collect();
         // What the composite makes anew was made where the region's own was, or else where the
-        // region's root was. When a replacement absorbs an epilogue onto a product (`Dot`,
-        // `Grouped`, or product `Composite`), the product node owns remat/op provenance so fused
-        // casts/reshapes never drop or overwrite it.
+        // region's root was. When a replacement covers one or more FLOP-bearing work ops (`Dot`,
+        // `Grouped`, or Stage 4 GEMM/attention/recurrence composites), resolve provenance across
+        // ALL replaced work ops so fused casts/epilogues never drop or overwrite remat provenance
+        // and mixed/missing multi-product regions (e.g. recognized attention QK + PV) omit
+        // `model_flops` while preserving every output's `checkpoint_name` labels.
         let body_nodes = &program.bodies[self.body].nodes;
         let root = body_nodes[at].results.iter().find_map(|value| program.origins.get(value)).cloned();
-        let product_node = removed
+        let surviving_values: HashSet<Value> = found
+            .results
             .iter()
-            .copied()
-            .find(|&idx| crate::kernel::product(&body_nodes[idx].op));
-        let product_origin = product_node.map(|idx| {
-            body_nodes[idx]
-                .results
-                .iter()
-                .find_map(|value| program.origins.get(value))
-                .cloned()
-        });
+            .filter_map(|slot| slot.value.map(|v| self.values[v.0 as usize]))
+            .collect();
+        let mut work_origins: Vec<Option<Origin>> = Vec::new();
+        let mut eliminated_labels: Vec<String> = Vec::new();
+        for &idx in &removed {
+            if !crate::kernel::is_work_op(&body_nodes[idx].op) {
+                continue;
+            }
+            let mut node_origin: Option<Origin> = None;
+            for &v in &body_nodes[idx].results {
+                if let Some(o) = program.origins.get(&v) {
+                    let entry = node_origin.get_or_insert_with(Origin::default);
+                    if entry.name.is_none() {
+                        entry.name.clone_from(&o.name);
+                    }
+                    if entry.source.is_none() {
+                        entry.source.clone_from(&o.source);
+                    }
+                    if !surviving_values.contains(&v) {
+                        for label in &o.names {
+                            if !eliminated_labels.contains(label) {
+                                eliminated_labels.push(label.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            work_origins.push(node_origin);
+        }
         let mut before = Vec::new();
         let mut operands = Vec::with_capacity(found.operands.len());
         for slot in &found.operands {
@@ -323,8 +346,12 @@ impl Read {
             let shape = Shape { element, dims: slot.composite_dims.clone() };
             match slot.value.map(|value| self.values[value.0 as usize]) {
                 Some(value) if program.values[value].dims == slot.composite_dims => {
-                    if let Some(prod_origin) = &product_origin {
-                        match Origin::merge_absorbed(prod_origin.clone(), program.origins.get(&value).cloned()) {
+                    if !work_origins.is_empty() {
+                        match Origin::resolve_products(
+                            work_origins.iter().cloned(),
+                            program.origins.get(&value).cloned(),
+                            eliminated_labels.iter().cloned(),
+                        ) {
                             Some(merged) => {
                                 program.origins.insert(value, merged);
                             }
@@ -338,11 +365,14 @@ impl Read {
                 }
                 Some(value) => {
                     let (made, reshaped) = (fresh(program, shape.clone()), fresh(program, shape));
-                    let origin = match &product_origin {
-                        Some(prod_origin) => {
-                            Origin::merge_absorbed(prod_origin.clone(), program.origins.get(&value).cloned())
-                        }
-                        None => program.origins.get(&value).or(root.as_ref()).cloned(),
+                    let origin = if !work_origins.is_empty() {
+                        Origin::resolve_products(
+                            work_origins.iter().cloned(),
+                            program.origins.get(&value).cloned(),
+                            eliminated_labels.iter().cloned(),
+                        )
+                    } else {
+                        program.origins.get(&value).or(root.as_ref()).cloned()
                     };
                     if let Some(origin) = origin {
                         program.origins.insert(made, origin);
@@ -355,9 +385,10 @@ impl Read {
                 // A result nothing reads, which the kernel writes and its definition has as zeros.
                 None => {
                     let made = fresh(program, shape.clone());
-                    let origin = match &product_origin {
-                        Some(prod_origin) => prod_origin.clone(),
-                        None => root.clone(),
+                    let origin = if !work_origins.is_empty() {
+                        Origin::resolve_products(work_origins.iter().cloned(), None, [])
+                    } else {
+                        root.clone()
                     };
                     if let Some(origin) = origin {
                         program.origins.insert(made, origin);

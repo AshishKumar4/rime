@@ -103,23 +103,65 @@ impl Origin {
         )
     }
 
-    /// Combines a product's own origin with an absorbed epilogue/cast node's origin so fused and
-    /// narrowed products preserve the product's remat/op name (never fabricating original
-    /// provenance from an absorbed epilogue if the product was unnamed) while retaining
-    /// `checkpoint_name` labels from both.
-    pub(crate) fn merge_absorbed(product: Option<Self>, absorbed: Option<Self>) -> Option<Self> {
-        if product.is_none() && absorbed.is_none() {
-            return None;
+    /// Resolves a composite's origin from all replaced work-op origins (`products`), keeping a
+    /// location `name` only when every replaced product resolves to the same known [`RematState`]
+    /// (`Original` or `Recomputed`). Mixed or missing product provenance clears `name` to `None` so
+    /// `model_flops` is omitted rather than guessed, while preserving `checkpoint_name` labels from
+    /// `slot_origin` plus any eliminated `extra_labels`.
+    pub(crate) fn resolve_products(
+        products: impl IntoIterator<Item = Option<Self>>,
+        slot_origin: Option<Self>,
+        extra_labels: impl IntoIterator<Item = String>,
+    ) -> Option<Self> {
+        let mut name: Option<String> = None;
+        let mut state: Option<RematState> = None;
+        let mut uniform = true;
+        let mut source: Option<(String, u64)> = None;
+        let mut saw_any = false;
+        for prod in products {
+            saw_any = true;
+            let remat = match prod.as_ref().and_then(Self::is_rematted) {
+                Some(true) => RematState::Recomputed,
+                Some(false) => RematState::Original,
+                None => RematState::Missing,
+            };
+            if remat == RematState::Missing {
+                uniform = false;
+            } else if let Some(prev) = state {
+                if prev != remat {
+                    uniform = false;
+                }
+            } else {
+                state = Some(remat);
+                name = prod.as_ref().and_then(|p| p.name.clone());
+            }
+            if source.is_none() {
+                source = prod.and_then(|p| p.source);
+            }
         }
-        let prod = product.unwrap_or_default();
-        let abs = absorbed.unwrap_or_default();
-        let mut names = prod.names;
-        for label in abs.names {
+        if !saw_any {
+            return slot_origin;
+        }
+        if !uniform {
+            name = None;
+        }
+        let mut names = Vec::new();
+        if let Some(slot) = slot_origin {
+            if source.is_none() {
+                source = slot.source;
+            }
+            for label in slot.names {
+                if !names.contains(&label) {
+                    names.push(label);
+                }
+            }
+        }
+        for label in extra_labels {
             if !names.contains(&label) {
                 names.push(label);
             }
         }
-        let merged = Self { name: prod.name, source: prod.source.or(abs.source), names };
+        let merged = Self { name, source, names };
         (merged != Self::default()).then_some(merged)
     }
 }

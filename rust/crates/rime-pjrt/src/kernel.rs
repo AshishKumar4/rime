@@ -16,7 +16,7 @@ use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
 use rime_xla::loops::{LoopTarget, Loops, Phases, Sort};
 use rime_xla::plan::{PlanOutcome, plan_region_with_output_dims};
 use rime_xla::schema::{
-    COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_VERSION, SUMMED_IN_PARTS,
+    COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_VERSION, CompositeFamily, SUMMED_IN_PARTS, schema_for,
 };
 use rime_xla::stage4_attention::{Stage4AttentionKind as Attention, Stage4AttentionPlan, is_stage4_attention_composite};
 use rime_xla::stage4_families::{MAGIC_STAGE4_FAMILIES_PLAN, Stage4FamilyPlan};
@@ -397,6 +397,25 @@ pub(crate) fn product(op: &Op) -> bool {
     match op {
         Op::Dot(_) | Op::Grouped(_) => true,
         Op::Composite(c) => is_stage4_gemm_composite(&c.name) || is_stage4_gemm_ext_composite(&c.name),
+        _ => false,
+    }
+}
+
+/// Whether `op` carries matrix, attention, or recurrence FLOPs whose provenance governs
+/// `model_flops` when a fused region absorbs casts or epilogues around it.
+pub(crate) fn is_work_op(op: &Op) -> bool {
+    match op {
+        Op::Dot(_) | Op::Grouped(_) => true,
+        Op::Composite(c) => schema_for(&c.name).is_some_and(|s| {
+            matches!(
+                s.family,
+                CompositeFamily::Gemm
+                    | CompositeFamily::GemmExt
+                    | CompositeFamily::AttentionPrefill
+                    | CompositeFamily::AttentionDecodeQsa
+                    | CompositeFamily::RecurrenceStep
+            )
+        }),
         _ => false,
     }
 }
