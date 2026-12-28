@@ -8,7 +8,7 @@ use super::chunk_bwd::{
     ChunkReadout, ChunkRecurrenceBwdSpec, emit_pack_quad, emit_query_exponent, emit_readout_mask,
     emit_tile_addr, emit_unpack_16_to_f32,
 };
-use super::heads::{CHUNK, Column, documents_within, emit_document_first_row, emit_key_range, emit_row_address, token_stride};
+use super::heads::{CHUNK, documents_within, emit_document_first_row, emit_key_range, emit_row_address, token_stride};
 use super::lanes::emit_exchange;
 
 const TILE: u32 = 8;
@@ -753,7 +753,7 @@ pub(super) fn pull(
             }
             let stride = token_stride(req.num_heads, width);
             let address = |body: &mut Vec<String>, dst, bytes: u32| {
-                emit_row_address(body, dst, "%r_lr", stride * u64::from(bytes), Column::Of("%r_d"), bytes);
+                emit_row_address(body, dst, "%r_lr", stride * u64::from(bytes), "%r_d", bytes);
             };
             address(body, "%rd_gdst", 4);
             body.push(format!("st.global.v4.f32 [%rd_ptr], {{{}}};", G.join(", ")));

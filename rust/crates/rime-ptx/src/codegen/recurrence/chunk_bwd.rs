@@ -38,7 +38,7 @@ use crate::codegen::recurrence::{
     legalize_recurrence_request, select_recurrence_tile,
 };
 use crate::codegen::recurrence::heads::{
-    CHUNK, Column, SPAN_F32, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand,
+    CHUNK, SPAN_F32, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand,
     documents_within, emit_batch_rows, emit_chunk_count, emit_chunk_span, emit_chunk_starts,
     emit_block_element, emit_document_first_row, emit_each_element, emit_each_quad, emit_first_document, emit_fork_entry,
     emit_heads, emit_entry_block, emit_entry_element, emit_last_document, emit_launch_chunk, emit_load_chunk,
@@ -866,7 +866,6 @@ pub(super) fn emit_rec_bwd_tc_mma_ss(
     b_mn: bool,
     follows: bool,
     continues: bool,
-    tag: &str,
 ) {
     let k_steps = k_dim / 16;
     let first = if let Accumulators::Carry(offset) = into { offset } else { 0 };
@@ -1102,19 +1101,16 @@ impl Carry {
             } else {
                 SLICE
             };
-            emit_rec_bwd_tc_mma_ss(
-                body, self.family, into, spec.req.dtype, n, CHUNK, base, offset, pitch, true,
-                right, tile, self.values * 2, true, false, false, &tag,
-            );
+            emit_rec_bwd_tc_mma_ss(body, self.family, into, spec.req.dtype, n, CHUNK, base, offset, pitch, true, right, tile, self.values * 2, true, false, false);
             if !self.direct() {
-                self.drain(body, n, (row, col), mode, &tag);
+                self.drain(body, n, (row, col), mode);
             }
             body.push("bar.sync 0;".into());
         }
     }
 
     /// A slice's product, accumulated apart (`direct` none: a carry in shared memory), into the carry.
-    fn drain(&self, body: &mut Vec<String>, n: u32, at: (u32, u32), mode: SmemAccumMode, tag: &str) {
+    fn drain(&self, body: &mut Vec<String>, n: u32, at: (u32, u32), mode: SmemAccumMode) {
         let (row, col) = at;
         emit_drain_tc_to_smem_f32(body, n, "%r_carry_addr", row, col, self.values, Some(mode));
     }
@@ -1818,10 +1814,7 @@ pub fn emit_scaled_query_adjoint(
             // Tensor-core `S = Q_c @ K_c^T` (`[64, dk_pad] @ [64, dk_pad]^T`).
             // Without decay or documents, steps 3-4 are skipped and `QDO_0_0` runs next without modifying `Q_c`
             // or `K_c`.
-            emit_rec_bwd_tc_mma_ss(
-                body, family, GRAM, req.dtype, c, dk_pad, "%r_q_addr", 0, dk_pad * 2, false,
-                "%r_k_addr", 0, dk_pad * 2, false, false, false, "S_QK",
-            );
+            emit_rec_bwd_tc_mma_ss(body, family, GRAM, req.dtype, c, dk_pad, "%r_q_addr", 0, dk_pad * 2, false, "%r_k_addr", 0, dk_pad * 2, false, false, false);
         }
         if !spec.score_tape && !by_threads {
             // Keep the pairs in registers while dH still reads Q.
@@ -1909,15 +1902,9 @@ pub fn emit_scaled_query_adjoint(
             let do_sl = slice_byte_offset(bv_off, bv * 2, true, core_matrix);
             let dh_sl = slice_byte_offset(bv_off, bv * 2, true, core_matrix);
             // First contraction: `S^T [64, 64] @ dO_c [64, nt]` (both MN-major -> zero transpose).
-            emit_rec_bwd_tc_mma_ss(
-                body, family, SLICE, req.dtype, nt, c, gram, 0, c * 2, true, "%r_do_addr",
-                do_sl, bv * 2, true, false, true, &format!("DV_INTRA_{bv_idx}"),
-            );
+            emit_rec_bwd_tc_mma_ss(body, family, SLICE, req.dtype, nt, c, gram, 0, c * 2, true, "%r_do_addr", do_sl, bv * 2, true, false, true);
             // Accumulate `K_dec @ dH_{c+1}` directly onto FP32 TMEM / `%f_c` accumulators.
-            emit_rec_bwd_tc_mma_ss(
-                body, family, SLICE, req.dtype, nt, dk_pad, "%r_k_addr", 0, dk_pad * 2, false,
-                "%r_dh16_addr", dh_sl, bv * 2, true, true, false, &format!("DV_INTER_{bv_idx}"),
-            );
+            emit_rec_bwd_tc_mma_ss(body, family, SLICE, req.dtype, nt, dk_pad, "%r_k_addr", 0, dk_pad * 2, false, "%r_dh16_addr", dh_sl, bv * 2, true, true, false);
             if req.delta_rule {
                 // Every warp has read this slice of `dO_c` before it is replaced.
                 body.push("bar.sync 0;".into());
@@ -1929,7 +1916,7 @@ pub fn emit_scaled_query_adjoint(
                     let f = r0 + ri * 2;
                     body.push(format!("{pack_op} %r_pk0, %f_c{}, %f_c{f};", f + 1));
                     body.push(format!("add.u32 %r_dc, %r_c2, {};", bv_off + g * 8));
-                    emit_row_address(body, "%rd_dvn_c", row_r, token_stride(hv, dv) * 2, Column::Of("%r_dc"), 2);
+                    emit_row_address(body, "%rd_dvn_c", row_r, token_stride(hv, dv) * 2, "%r_dc", 2);
                     body.push(format!("setp.lt.u32 %p_rowok, {row_r}, %r_valid;"));
                     body.push("@%p_rowok st.global.b32 [%rd_ptr], %r_pk0;".into());
                     if req.delta_rule {
@@ -2858,8 +2845,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
                 publish(body);
                 ("%r_sb_addr", "%r_sa_addr", 0)
             };
-            emit_rec_bwd_tc_mma_ss(body, family, SLICE, req.dtype, n, vq, a, 0, vq * 2, false,
-                                   b, start, vq * 2, false, false, false, &tag);
+            emit_rec_bwd_tc_mma_ss(body, family, SLICE, req.dtype, n, vq, a, 0, vq * 2, false, b, start, vq * 2, false, false, false);
             if adjoint && in_output && offset == 0 {
                 body.push("bar.sync 0;".into());
             }
@@ -3000,16 +2986,10 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
         while d_o < dk {
             let nt = product_columns(family, dk - d_o);
             let kq_sl = slice_byte_offset(d_o, dk * 2, true, core_matrix);
-            emit_rec_bwd_tc_mma_ss(
-                &mut body, family, SLICE, req.dtype, nt, c, "%r_ds_addr", 0, c * 2, false, "%r_sb_addr",
-                kq_sl, dk * 2, true, false, false, &format!("DQ_ITR_{d_i}"),
-            );
+            emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, req.dtype, nt, c, "%r_ds_addr", 0, c * 2, false, "%r_sb_addr", kq_sl, dk * 2, true, false, false);
             emit_drain_tc_to_smem_f32(&mut body, nt, "%r_dq_addr", 0, d_o, dk, Some(SmemAccumMode::Add));
             body.push("bar.sync 0;".into());
-            emit_rec_bwd_tc_mma_ss(
-                &mut body, family, SLICE, req.dtype, nt, c, "%r_ds_addr", 0, c * 2, true, "%r_sa_addr",
-                kq_sl, dk * 2, true, false, false, &format!("DK_ITR_{d_i}"),
-            );
+            emit_rec_bwd_tc_mma_ss(&mut body, family, SLICE, req.dtype, nt, c, "%r_ds_addr", 0, c * 2, true, "%r_sa_addr", kq_sl, dk * 2, true, false, false);
             emit_drain_tc_to_smem_f32(&mut body, nt, "%r_dk_addr", 0, d_o, dk, Some(SmemAccumMode::Add));
             body.push("bar.sync 0;".into());
             d_o += nt;

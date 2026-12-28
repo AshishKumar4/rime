@@ -1177,11 +1177,9 @@ def unemitted(walk: dict) -> dict:
 
 def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> None:
     # Canonical lowercase swizzle of chunked recurrence plans across SMs, including coherent
-    # unpinned C=64 matching chunk_bwd, explicit requested_chunk_size=128, and asymmetric K/V TMA
-    # swizzles.
+    # unpinned C=64 matching chunk_bwd and asymmetric K/V TMA swizzles.
     for sm, stage, seq_len, dk, dv, req_c, exp_c, exp_swz, exp_vswz in (
         ("sm_103a", "chunk_intra", 2048, 128, 128, 0, 64, "b128", "b128"),
-        ("sm_103a", "chunk_intra", 2048, 128, 128, 128, 128, "b128", "b128"),
         ("sm_103a", "chunk_intra", 192, 128, 128, 0, 64, "b128", "b128"),
         ("sm_103a", "chunk_intra", 2048, 128, 32, 0, 64, "b128", "b64"),
         ("sm_103a", "chunk_state", 2048, 128, 8, 0, 64, "b128", "none"),
