@@ -2156,14 +2156,14 @@ fn normalized_decode_plan(
     plan: &AttentionLaunchPlan,
     persistent: bool,
     facts: NvidiaTargetFacts,
-) -> AttentionLaunchPlan {
+) -> Result<AttentionLaunchPlan, AttentionPlanError> {
     let is_decode = matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv);
     if !is_decode || persistent {
-        return *plan;
+        return Ok(*plan);
     }
     let cap = forward_most_tiles(req, plan);
     if plan.stages <= cap {
-        return *plan;
+        return Ok(*plan);
     }
     derive_attention_plan(
         AttentionPlanRequest {
@@ -2175,7 +2175,6 @@ fn normalized_decode_plan(
         },
         facts,
     )
-    .unwrap_or(*plan)
 }
 
 fn blackwell_fwd_choice_for_plan(
@@ -2898,7 +2897,7 @@ fn attention_launch_geometry_with_grid(
     surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
 ) -> Option<Vec<(Work, LaunchGeometry, u32)>> {
-    let entries = attention_launch_entries_with_grid(req, plan, grid_z, surface, facts)?;
+    let entries = attention_launch_entries_with_grid(req, plan, grid_z, surface, facts).unwrap()?;
     Some(entries.into_iter().map(|(w, g, regs, _, _)| (w, g, regs)).collect())
 }
 
@@ -2910,17 +2909,20 @@ fn attention_launch_entries_with_grid(
     grid_z: (u32, u32),
     surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
-) -> Option<Vec<AttentionLaunchEntry>> {
-    let (work, programs, feature_programs, threads_override, smem_bytes, serial, zero_dkv_bytes) = match req.kind {
+) -> Result<Option<Vec<AttentionLaunchEntry>>, AttentionPlanError> {
+    let (work, programs, feature_programs, threads_override, smem_bytes, mut tmem, serial, zero_dkv_bytes) = match req.kind {
         AttentionScheduleKind::PrefillForward
         | AttentionScheduleKind::DecodeDirect
         | AttentionScheduleKind::DecodeSplitKv
             if plan.uses_tensor_core =>
         {
             let p_ctas = persistent_decode_batch_ctas(req, plan, surface.persistent_decode, facts);
-            let eff_plan = normalized_decode_plan(req, plan, p_ctas > 0, *facts);
-            let (work, smem_override) =
-                attention_work_with_grid(req, &eff_plan, grid_z, surface, p_ctas, facts.max_smem_bytes)?;
+            let eff_plan = normalized_decode_plan(req, plan, p_ctas > 0, *facts)?;
+            let Some((work, smem_override)) =
+                attention_work_with_grid(req, &eff_plan, grid_z, surface, p_ctas, facts.max_smem_bytes)
+            else {
+                return Ok(None);
+            };
             let is_decode = matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv);
             let packed = if is_decode { eff_plan.gqa_group_tile.max(1) } else { 1 };
             let tile_tokens = (eff_plan.block_q / packed).max(1);
@@ -2958,12 +2960,23 @@ fn attention_launch_entries_with_grid(
             // multi-warpgroup CTAs (`256x64` = 2 softmax WGs) ping-pong tensor & softmax internally.
             let serial = (is_decode && consumers == 1)
                 .then_some(rime_facts::work::Serial { consumers: 1, ahead: 0.0 });
-            (work, programs, feature_programs, threads, smem_override.unwrap_or(eff_plan.smem_bytes), serial, 0.0)
+            (
+                work,
+                programs,
+                feature_programs,
+                threads,
+                smem_override.unwrap_or(eff_plan.smem_bytes),
+                eff_plan.tmem_columns,
+                serial,
+                0.0,
+            )
         }
         AttentionScheduleKind::PrefillBackward
             if !crate::codegen::attention::plan::delta_of_output(true, req.makes) =>
         {
-            let (work, zero_dkv_bytes) = backward_attention_work_with_grid(req, plan, grid_z, surface)?;
+            let Some((work, zero_dkv_bytes)) = backward_attention_work_with_grid(req, plan, grid_z, surface) else {
+                return Ok(None);
+            };
             let walks_keys = crate::codegen::attention::plan::backward_walks_keys(true, req.makes);
             let programs = if walks_keys {
                 i64::from(req.seq_q.div_ceil(plan.block_q))
@@ -2983,25 +2996,38 @@ fn attention_launch_entries_with_grid(
                 } else {
                     1i64
                 };
-                let gqa_splits = validated_gqa_splits(effective_gqa(req, grid_z), surface)?;
+                let Some(gqa_splits) = validated_gqa_splits(effective_gqa(req, grid_z), surface) else {
+                    return Ok(None);
+                };
                 let kv_heads = i64::from(req.batch) * i64::from(req.num_kv_heads) * i64::from(grid_z.1.max(1));
                 i64::from(req.seq_kv.div_ceil(plan.block_kv))
                     * split_ctas
                     * kv_heads
                     * i64::from(gqa_splits)
             };
-            (work, programs, programs, plan.threads_per_block, plan.smem_bytes, None, zero_dkv_bytes)
+            (
+                work,
+                programs,
+                programs,
+                plan.threads_per_block,
+                plan.smem_bytes,
+                plan.tmem_columns,
+                None,
+                zero_dkv_bytes,
+            )
         }
-        _ => return None,
+        _ => return Ok(None),
     };
-    let mut tmem = plan.tmem_columns;
     if plan.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
         && req.kind == AttentionScheduleKind::PrefillBackward
         && !req.makes.adds_query_grads && req.makes.query_grads
     {
         let group = effective_gqa(req, grid_z);
         let walks_keys = crate::codegen::attention::backward_walks_keys(true, req.makes);
-        let heads = if walks_keys { 1 } else { group / validated_gqa_splits(group, surface)? };
+        let Some(splits) = validated_gqa_splits(group, surface) else {
+            return Ok(None);
+        };
+        let heads = if walks_keys { 1 } else { group / splits };
         let visits = max_walked_tiles_for_mask(walks_keys, req.mask, plan.block_q, plan.block_kv, heads);
         if let Some(single) = crate::codegen::attention::SingleVisit::of(
             walks_keys, req.makes.key_grads, visits, req.dtype, plan.block_kv, plan.head_dim, plan.value_dim,
@@ -3021,9 +3047,9 @@ fn attention_launch_entries_with_grid(
             kernels: 1.0,
             ..Work::default()
         };
-        Some(vec![(zero_work, (zero_programs, zero_resident, zero_threads, 0), 0, zero_programs, None), main_launch])
+        Ok(Some(vec![(zero_work, (zero_programs, zero_resident, zero_threads, 0), 0, zero_programs, None), main_launch]))
     } else {
-        Some(vec![main_launch])
+        Ok(Some(vec![main_launch]))
     }
 }
 
@@ -3038,7 +3064,7 @@ fn score_attention_with_grid<F, E>(
 where
     F: FnOnce(&str, &str, &[LaunchFeatureInput], f64) -> Result<f64, E>,
 {
-    let Some(launches) = attention_launch_entries_with_grid(req, plan, grid_z, surface, facts) else {
+    let Some(launches) = attention_launch_entries_with_grid(req, plan, grid_z, surface, facts)? else {
         return Ok(None);
     };
     score_launches_with_features(facts, "attention", &launches, scorer)
@@ -3296,7 +3322,7 @@ fn attention_analytic_seconds_with_grid(
     surface: AttentionCostSurface,
     facts: &NvidiaTargetFacts,
 ) -> Result<Option<f64>, AttentionPlanError> {
-    let Some(entries) = attention_launch_entries_with_grid(req, plan, grid_z, surface, facts) else {
+    let Some(entries) = attention_launch_entries_with_grid(req, plan, grid_z, surface, facts)? else {
         return Ok(None);
     };
     let target = priced_target(facts).map_err(AttentionPlanError::Legalize)?;
@@ -3318,7 +3344,7 @@ pub fn cheapest_decode_attention_plan(
 ) -> Result<AttentionLaunchPlan, AttentionPlanError> {
     let base_raw = derive_attention_plan(req, *facts)?;
     let base_p = persistent_decode_batch_ctas(&req, &base_raw, surface.persistent_decode, facts) > 0;
-    let base = normalized_decode_plan(&req, &base_raw, base_p, *facts);
+    let base = normalized_decode_plan(&req, &base_raw, base_p, *facts)?;
     if !base.uses_tensor_core
         || !matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv)
         || (req.requested_block_q > 0 && req.requested_block_kv > 0 && req.requested_stages > 0)
@@ -3374,7 +3400,7 @@ pub fn cheapest_decode_attention_plan(
                     continue;
                 }
                 let cand_p = persistent_decode_batch_ctas(&cand, &plan_raw, surface.persistent_decode, facts) > 0;
-                let plan = normalized_decode_plan(&cand, &plan_raw, cand_p, *facts);
+                let Ok(plan) = normalized_decode_plan(&cand, &plan_raw, cand_p, *facts) else { continue };
                 if let Some(key) = attention_analytic_seconds_with_grid(&cand, &plan, (1, 1), surface, facts)?
                     && key < best.0
                 {
@@ -7002,6 +7028,37 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sw_geom[0].1.3, sw_planned.smem_bytes, "cached DecodeSplitKv stage clamp + SMEM must match planner");
+
+        // Clamped DecodeSplitKv (`Bq=Bkv=D=Dv=64 st=3 Hq/Hkv=4 window=96 splits=4`, cap=1) drops TMEM 256 -> 128,
+        // yielding 4 resident CTAs/SM instead of 2 when pricing the raw unnormalized plan.
+        let sw64_req = AttentionPlanRequest {
+            head_dim: 64,
+            value_dim: 64,
+            requested_block_q: 64,
+            requested_stages: 3,
+            ..sw_split_req
+        };
+        let sw64_raw_plan = derive_attention_plan(sw64_req, b200).unwrap();
+        assert_eq!(sw64_raw_plan.tmem_columns, 256);
+        let sw64_spec = AttentionCodegenSpec {
+            block_q: 64,
+            head_dim: 64,
+            value_dim: 64,
+            stages: 3,
+            ..sw_split_spec
+        };
+        let sw64_planned = plan_attention_with_facts(&sw64_spec, b200).unwrap();
+        assert_eq!(sw64_planned.tmem_columns, 128);
+        let sw64_geom = attention_launch_geometry_with_grid(
+            &sw64_req,
+            &sw64_raw_plan,
+            (1, 1),
+            AttentionCostSurface::from_surface(&sw_split_surf, MmaDType::Bf16, 1),
+            &b200,
+        )
+        .unwrap();
+        assert_eq!(sw64_geom[0].1.1, 4, "clamped DecodeSplitKv TMEM 256->128 must yield 4 resident CTAs/SM");
+        assert_eq!(sw64_geom[0].1.3, sw64_planned.smem_bytes);
     }
 
     /// Behavioral pricing checks for B300 (`sm_103a`) staged-prologue settle chain, hardware L2 &
