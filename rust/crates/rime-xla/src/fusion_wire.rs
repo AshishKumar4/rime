@@ -2376,14 +2376,14 @@ mod tests {
                 "B-hooked quote delta must not multiply by G=64: g1={db_g1} g64={db_g64}");
 
             // Split-K pair sums with gathered B (`GatheredSteps`) also keep `uses_tma == false && b_uses_tma == false`.
-            let req_pair = make_req(128, GemmGatherMode::GatheredSteps);
+            let req_pair = GemmPlanRequest { groups: 1, ..make_req(128, GemmGatherMode::GatheredSteps) };
             let pair = plan_grouped_tgmm_pair(
                 make_spec(req_pair),
                 facts,
                 Hooks { epilogue: Some(&ep), a: Some(read_a), b: None },
             )
             .unwrap()
-            .expect("GatheredSteps M=4096 N=K=128 G=4 epilogue auto-splits into pair");
+            .expect("GatheredSteps M=4096 N=K=128 G=1 epilogue auto-splits into pair");
             assert!(!pair.sums.launch_plan.unwrap().uses_tma && !pair.sums.launch_plan.unwrap().b_uses_tma);
 
             // Deterministic split pinning must pin BOTH bare and fused (no fictitious bare pair):
