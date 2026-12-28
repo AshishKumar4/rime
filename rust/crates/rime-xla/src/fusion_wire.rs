@@ -2938,6 +2938,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn stage5_cross_template_boundary_fusion_complete_e2e() {
         use rime_fusion::ir::{AttrVal, BinaryOp, DotDims, Dtype as FusionDtype, Graph, Op, Shape, UnaryOp};
@@ -2953,14 +2954,35 @@ mod tests {
             let plan = plan_replacement(target, rep)
                 .expect("Stage 4 plan_replacement must not error")
                 .expect("Stage 4 must admit replacement");
-            assert!(plan.admitted, "Stage 4 declined {}: {}", rep.composite_name, plan.refusal_reason);
-            let compiled = crate::compile::compile_kernel(&crate::wire::CompileKernelRequest {
-                abi_version: crate::RIME_XLA_ABI_VERSION,
+            let operands: Vec<TensorDesc> = rep
+                .operands
+                .iter()
+                .map(|s| TensorDesc {
+                    dtype: fusion_dtype_to_wire(s.dtype).expect("admitted wire dtype"),
+                    dims: s.composite_dims.clone(),
+                    minor_to_major: row_major_layout(s.composite_dims.len()),
+                })
+                .collect();
+            let results: Vec<TensorDesc> = rep
+                .results
+                .iter()
+                .map(|s| TensorDesc {
+                    dtype: fusion_dtype_to_wire(s.dtype).expect("admitted wire dtype"),
+                    dims: s.composite_dims.clone(),
+                    minor_to_major: row_major_layout(s.composite_dims.len()),
+                })
+                .collect();
+            let compiled = compile_kernel(&CompileKernelRequest {
                 target,
-                composite_name: rep.composite_name.clone(),
                 backend_config: plan.backend_config.clone(),
+                operands,
+                results,
+                output_aliases: plan.output_aliases.clone(),
+                ptxas_path: None,
+                scratch_dir: None,
             })
             .expect("Stage 4 PTX codegen must succeed");
+            assert!(!compiled.launches.is_empty());
             (plan, compiled)
         };
 
@@ -3005,7 +3027,7 @@ mod tests {
             let gemm_rep = plan.replacements.iter().find(|r| r.composite_name == "rime.gemm").expect("fused W_o gemm");
             assert!(!gemm_rep.attrs.iter().any(|(k, _)| k == "prologue_a"), "W_o must stay TMA-clean without prologue_a");
             let (_, gemm_k) = compile_rep(gemm_rep);
-            assert!(!gemm_k.tma_descriptors.is_empty(), "W_o must keep hardware TMA");
+            assert!(!gemm_k.launches[0].tma_descriptors.is_empty(), "W_o must keep hardware TMA");
             compile_rep(attn_rep);
         }
 
@@ -3064,7 +3086,7 @@ mod tests {
             let (_, lse) = g.push_node(Op::Parameter(5), vec![], vec![Shape::new(FusionDtype::F32, [8, 128])]);
             let (_, lse_tail) = g.push_node(Op::Parameter(6), vec![], vec![Shape::new(FusionDtype::F32, [8, 128])]);
             let (_, d_val) = g.push_node(Op::Parameter(7), vec![], vec![Shape::new(FusionDtype::F32, [8, 128])]);
-            let (_, dq_z) = g.push_node(Op::Constant(rime_fusion::ir::ScalarConst::F64(0.0)), vec![], vec![Shape::new(FusionDtype::F32, [8, 128, 64])]);
+            let (_, dq_z) = g.push_node(Op::Constant(rime_fusion::ir::ScalarConst::F64(0.0f64.to_bits())), vec![], vec![Shape::new(FusionDtype::F32, [8, 128, 64])]);
             let bshd_to_bhsd = |g: &mut Graph, v: rime_fusion::ir::ValueId, h: u64| {
                 let dt = g.value_shape(v).dtype;
                 let (_, tr) = g.push_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![v], vec![Shape::new(dt, [2, h, 128, 64])]);
@@ -3159,7 +3181,7 @@ mod tests {
                     attrs: vec![("format".into(), AttrVal::Str("mxfp8".into()))],
                 },
                 vec![sw[0]],
-                vec![Shape::new(FusionDtype::F8E4M3, [256, 256]), Shape::new(FusionDtype::F8E8M0, [256, 8])],
+                vec![Shape::new(FusionDtype::F8E4M3Fn, [256, 256]), Shape::new(FusionDtype::F8E8M0Fnu, [256, 8])],
             );
             g.outputs = bq;
             let plan = rewrite_graph_admitted(&g, target, &opts).unwrap();
@@ -3191,7 +3213,7 @@ mod tests {
                     attrs: vec![("format".into(), AttrVal::Str("mxfp8".into()))],
                 },
                 vec![normed[0]],
-                vec![Shape::new(FusionDtype::F8E4M3, [128, 256]), Shape::new(FusionDtype::F8E8M0, [128, 8])],
+                vec![Shape::new(FusionDtype::F8E4M3Fn, [128, 256]), Shape::new(FusionDtype::F8E8M0Fnu, [128, 8])],
             );
             g.outputs = bq;
             let plan = rewrite_graph_admitted(&g, target, &opts).unwrap();
@@ -3202,6 +3224,52 @@ mod tests {
             assert_eq!(rep.operands.len(), 3, "must carry [x, inv_rms, weight] prologue_sides");
             assert_eq!(rep.operands[0].value, Some(x[0]));
             compile_rep(rep);
+        }
+
+        // 7. Split RMSNorm -> `rime.block_quantize(mxfp8)` fuses into `stats_only` +
+        //    `rime.block_quantize(prologue=...)` with `[x, msq, weight]`.
+        {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+            let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [1024])]);
+            let (_, norm) = g.push_node(
+                Op::Composite {
+                    name: "rime.row_norm_fwd".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                        ("has_weight".into(), AttrVal::Bool(true)),
+                        ("eps".into(), AttrVal::F64(1e-6)),
+                    ],
+                },
+                vec![x[0], w[0]],
+                vec![
+                    Shape::new(FusionDtype::Bf16, [512, 1024]),
+                    Shape::new(FusionDtype::F32, [512]),
+                ],
+            );
+            let (_, bq) = g.push_node(
+                Op::Composite {
+                    name: "rime.block_quantize".into(),
+                    version: 1,
+                    attrs: vec![("format".into(), AttrVal::Str("mxfp8".into()))],
+                },
+                vec![norm[0]],
+                vec![
+                    Shape::new(FusionDtype::F8E4M3Fn, [512, 1024]),
+                    Shape::new(FusionDtype::F8E8M0Fnu, [512, 32]),
+                ],
+            );
+            g.outputs = vec![bq[0], bq[1], norm[1]];
+            let plan = rewrite_graph_admitted(&g, target, &opts).unwrap();
+            let norm_rep = plan.replacements.iter().find(|r| r.composite_name == "rime.row_norm_fwd").expect("split stats_only norm");
+            assert!(norm_rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())));
+            let bq_rep = plan.replacements.iter().find(|r| r.composite_name == "rime.block_quantize").expect("fused block_quantize");
+            assert!(bq_rep.attrs.iter().any(|(k, _)| k == "prologue"));
+            assert_eq!(bq_rep.operands[0].value, Some(x[0]));
+            assert_eq!(bq_rep.operands.len(), 3, "must carry [x, msq, weight]");
+            compile_rep(norm_rep);
+            compile_rep(bq_rep);
         }
     }
 }

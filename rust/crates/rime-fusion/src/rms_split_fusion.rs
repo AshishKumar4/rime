@@ -28,8 +28,9 @@ use rime_ptx::codegen::gemm::plan::{
 use rime_ptx::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index, Program as HookProgram, Unary};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::rows::{
-    CollapsedHookOut, GateActivation, GateForm, GatedReadHooks, GatedReadSpec, ResidualMode,
-    RowNormEpilogue, RowNormKind, RowNormPriceOpts, RowNormSpec, plan_gated_read_with_facts,
+    BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, CollapsedHookOut, GateActivation,
+    GateForm, GatedReadHooks, GatedReadSpec, ResidualMode, RowNormEpilogue, RowNormKind,
+    RowNormPriceOpts, RowNormSpec, plan_block_quantize_with_options, plan_gated_read_with_facts,
     row_norm_fwd_warp_per_row,
 };
 
@@ -112,6 +113,22 @@ enum ConsumerKind {
         uses_pdl: bool,
         threads_per_block: u32,
         row_width_hint: u32,
+        rows: u64,
+        cols: u64,
+    },
+    BlockQuantize {
+        attrs: Vec<(String, AttrVal)>,
+        format: BlockQuantFormat,
+        transpose: bool,
+        tiled_scales: bool,
+        tiled_scales_col: bool,
+        dynamic_tensor_scale: bool,
+        accurate: bool,
+        uses_pdl: bool,
+        threads_per_block: u32,
+        scale_group_blocks: u32,
+        decoded_dtype: Option<rime_ptx::codegen::reduction::ReductionIoDType>,
+        kept_dtype: Option<rime_ptx::codegen::reduction::ReductionIoDType>,
         rows: u64,
         cols: u64,
     },
@@ -487,6 +504,9 @@ fn try_split_row_norm(
             Op::Composite { name, version: 1, attrs } if name == "rime.gated_read" => {
                 match_gated_read(graph, uid, attrs, consumed_val)?
             }
+            Op::Composite { name, version: 1, attrs } if name == "rime.block_quantize" => {
+                match_block_quantize(graph, uid, attrs, consumed_val)?
+            }
             _ => return None,
         };
         consumers.push(NormConsumer { node_id: uid, kind });
@@ -783,52 +803,19 @@ fn try_split_row_norm(
                     ..spec
                 };
                 plan_gated_read_with_facts(resolved_fused_spec, fused_hooks, target).ok()?;
-                let side_bytes: u64 = hook
-                    .sides
-                    .iter()
-                    .filter_map(|s| s.value)
-                    .map(|v| graph.value_shape(v).byte_size().unwrap_or(0))
-                    .sum();
-                let mut operands: Vec<SlotShape> = node
-                    .operands
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &val)| {
-                        if i == 1 {
-                            SlotShape::bound(source_val, source_dtype, vec![*rows, wcols])
-                        } else {
-                            let sh = graph.value_shape(val);
-                            SlotShape::bound(val, sh.dtype, sh.dims.clone())
-                        }
-                    })
-                    .collect();
-                operands.extend(hook.sides.iter().cloned());
-                let results: Vec<SlotShape> = node
-                    .results
-                    .iter()
-                    .map(|&val| {
-                        let sh = graph.value_shape(val);
-                        SlotShape::bound(val, sh.dtype, sh.dims.clone())
-                    })
-                    .collect();
-                let mut attrs: Vec<(String, AttrVal)> = orig_attrs
-                    .iter()
-                    .filter(|(k, _)| k != "accurate")
-                    .cloned()
-                    .collect();
-                attrs.push(("accurate".to_owned(), AttrVal::Bool(fused_accurate)));
-                attrs.push(("streams_prologue".to_owned(), AttrVal::Str(hook.program.canonical())));
-                let rep = Replacement {
-                    anchor: consumer.node_id,
-                    replaced_nodes: vec![consumer.node_id],
-                    composite_name: "rime.gated_read".to_owned(),
-                    attrs,
-                    operands,
-                    results,
-                    estimated_saved_seconds: 0.0,
-                    model_flops: 0.0,
-                    hardware_flops: 0.0,
-                };
+                let (rep, side_bytes) = build_norm_row_consumer_replacement(
+                    graph,
+                    consumer.node_id,
+                    "rime.gated_read",
+                    1,
+                    source_val,
+                    source_dtype,
+                    vec![*rows, wcols],
+                    orig_attrs,
+                    fused_accurate,
+                    "streams_prologue",
+                    &hook,
+                );
                 if !admit_single(&rep) {
                     return None;
                 }
@@ -851,6 +838,117 @@ fn try_split_row_norm(
                 .ok()?;
                 let gr_delta_s = (fused_gr_s - bare_gr_s) + (side_bytes as f64) / bw;
                 (rep, gr_delta_s)
+            }
+            ConsumerKind::BlockQuantize {
+                attrs: orig_attrs,
+                format,
+                transpose,
+                tiled_scales,
+                tiled_scales_col,
+                dynamic_tensor_scale,
+                accurate,
+                uses_pdl,
+                threads_per_block,
+                scale_group_blocks,
+                decoded_dtype,
+                kept_dtype,
+                rows,
+                cols,
+            } => {
+                let hook = build_norm_prologue_hook(
+                    norm,
+                    *rows,
+                    *cols,
+                    out_dtype,
+                    out_hdt,
+                    weight_dtype,
+                    weight_hdt,
+                )?;
+                let src_io = source_dtype.to_row_io_dtype()?;
+                let bare_io = out_dtype.to_row_io_dtype()?;
+                let fused_accurate = options.accurate || norm.accurate || *accurate;
+                let base_spec = BlockQuantizeSpec {
+                    target_sm: target.target_sm,
+                    io_dtype: src_io,
+                    format: *format,
+                    transpose: *transpose,
+                    tiled_scales: *tiled_scales,
+                    dual_orientation: false,
+                    tiled_scales_col: *tiled_scales_col,
+                    batched: false,
+                    has_live: false,
+                    rounded_to: None,
+                    dynamic_tensor_scale: *dynamic_tensor_scale,
+                    fused_gated_swiglu: false,
+                    keep_activation: false,
+                    accurate: fused_accurate,
+                    uses_pdl: *uses_pdl,
+                    threads_per_block: *threads_per_block,
+                };
+                let bq_rows = u32::try_from(*rows).ok()?;
+                let bq_cols = u32::try_from(*cols).ok()?;
+                let (fused_chosen, fused_bq_s) = resolve_row_plan_seconds(
+                    RowPriceSpec::BlockQuantize {
+                        spec: base_spec,
+                        input_parts: 1,
+                        decoded_dtype: *decoded_dtype,
+                        kept_dtype: *kept_dtype,
+                        scale_group_blocks: *scale_group_blocks,
+                    },
+                    bq_rows,
+                    bq_cols,
+                    &target,
+                )
+                .ok()?;
+                let resolved_fused_spec = BlockQuantizeSpec {
+                    threads_per_block: fused_chosen.requested_threads(),
+                    ..base_spec
+                };
+                let bq_opts = BlockQuantizeOptions {
+                    prologue: Some(&hook.program),
+                    input_parts: 1,
+                    decoded_dtype: *decoded_dtype,
+                    kept_dtype: *kept_dtype,
+                    scale_group_blocks: *scale_group_blocks,
+                    slices: &[],
+                };
+                plan_block_quantize_with_options(resolved_fused_spec, bq_opts, target).ok()?;
+                let (rep, side_bytes) = build_norm_row_consumer_replacement(
+                    graph,
+                    consumer.node_id,
+                    "rime.block_quantize",
+                    0,
+                    source_val,
+                    source_dtype,
+                    vec![*rows, *cols],
+                    orig_attrs,
+                    fused_accurate,
+                    "prologue",
+                    &hook,
+                );
+                if !admit_single(&rep) {
+                    return None;
+                }
+                let bare_spec = BlockQuantizeSpec {
+                    io_dtype: bare_io,
+                    accurate: options.accurate || *accurate,
+                    ..base_spec
+                };
+                let (_, bare_bq_s) = resolve_row_plan_seconds(
+                    RowPriceSpec::BlockQuantize {
+                        spec: bare_spec,
+                        input_parts: 1,
+                        decoded_dtype: *decoded_dtype,
+                        kept_dtype: *kept_dtype,
+                        scale_group_blocks: *scale_group_blocks,
+                    },
+                    bq_rows,
+                    bq_cols,
+                    &target,
+                )
+                .ok()?;
+                let bq_delta_s = (fused_bq_s - bare_bq_s) + (side_bytes as f64) / bw;
+                (rep, bq_delta_s)
             }
         };
         rep.estimated_saved_seconds = 0.0;
@@ -1257,6 +1355,201 @@ fn match_gated_read(
         rows,
         cols,
     })
+}
+
+fn match_block_quantize(
+    graph: &Graph,
+    node_id: NodeId,
+    attrs: &[(String, AttrVal)],
+    consumed_val: ValueId,
+) -> Option<ConsumerKind> {
+    use rime_ptx::codegen::reduction::ReductionIoDType;
+
+    let node = graph.node(node_id);
+    if node.operands.is_empty() || node.operands[0] != consumed_val || node.results.is_empty() {
+        return None;
+    }
+    let x_sh = graph.value_shape(consumed_val);
+    if x_sh.rank() != 2 {
+        return None;
+    }
+    let parse_io = |s: &str| match s {
+        "bf16" => Some(ReductionIoDType::Bf16),
+        "f16" => Some(ReductionIoDType::F16),
+        "f32" => Some(ReductionIoDType::F32),
+        _ => None,
+    };
+    let mut format: Option<BlockQuantFormat> = None;
+    let mut transpose = false;
+    let mut tiled_scales = false;
+    let mut tiled_scales_col = false;
+    let mut dynamic_tensor_scale = false;
+    let mut accurate = false;
+    let mut uses_pdl = false;
+    let mut threads_per_block = 0u32;
+    let mut scale_group_blocks = 1u32;
+    let mut decoded_dtype = None;
+    let mut kept_dtype = None;
+    for (k, v) in attrs {
+        match k.as_str() {
+            "format" => {
+                let AttrVal::Str(s) = v else { return None };
+                format = Some(match s.as_str() {
+                    "mxfp8" => BlockQuantFormat::MxFp8,
+                    "nvfp4" => BlockQuantFormat::NvFp4,
+                    _ => return None,
+                });
+            }
+            "transpose" => {
+                let AttrVal::Bool(b) = v else { return None };
+                transpose = *b;
+            }
+            "tiled_scales" => {
+                let AttrVal::Bool(b) = v else { return None };
+                tiled_scales = *b;
+            }
+            "tiled_scales_col" => {
+                let AttrVal::Bool(b) = v else { return None };
+                tiled_scales_col = *b;
+            }
+            "dynamic_tensor_scale" => {
+                let AttrVal::Bool(b) = v else { return None };
+                dynamic_tensor_scale = *b;
+            }
+            "accurate" => {
+                let AttrVal::Bool(b) = v else { return None };
+                accurate = *b;
+            }
+            "uses_pdl" => {
+                let AttrVal::Bool(b) = v else { return None };
+                uses_pdl = *b;
+            }
+            "threads_per_block" => {
+                let AttrVal::I64(x) = v else { return None };
+                threads_per_block = u32::try_from(*x).ok()?;
+            }
+            "scale_group_blocks" => {
+                let AttrVal::I64(x) = v else { return None };
+                scale_group_blocks = u32::try_from(*x).ok()?;
+            }
+            "decoded_dtype" => {
+                let AttrVal::Str(s) = v else { return None };
+                decoded_dtype = Some(parse_io(s)?);
+            }
+            "kept_dtype" => {
+                let AttrVal::Str(s) = v else { return None };
+                kept_dtype = Some(parse_io(s)?);
+            }
+            "tensor_scale" => {
+                if !matches!(v, AttrVal::F64(_)) {
+                    return None;
+                }
+            }
+            "batched" | "has_live" | "dual_orientation" | "fused_gated_swiglu"
+            | "keep_activation" => {
+                if *v != AttrVal::Bool(false) {
+                    return None;
+                }
+            }
+            "input_parts" => {
+                if *v != AttrVal::I64(1) {
+                    return None;
+                }
+            }
+            "slices" => {
+                if !matches!(v, AttrVal::I64List(xs) if xs.is_empty() || xs.as_slice() == [0]) {
+                    return None;
+                }
+            }
+            // Decline existing `prologue`, `rounded_to`, or any unknown attr.
+            _ => return None,
+        }
+    }
+    let rows = x_sh.dims[0];
+    let cols = x_sh.dims[1];
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    Some(ConsumerKind::BlockQuantize {
+        attrs: attrs.to_vec(),
+        format: format?,
+        transpose,
+        tiled_scales,
+        tiled_scales_col,
+        dynamic_tensor_scale,
+        accurate,
+        uses_pdl,
+        threads_per_block,
+        scale_group_blocks,
+        decoded_dtype,
+        kept_dtype,
+        rows,
+        cols,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_norm_row_consumer_replacement(
+    graph: &Graph,
+    node_id: NodeId,
+    composite_name: &str,
+    source_op_idx: usize,
+    source_val: ValueId,
+    source_dtype: Dtype,
+    source_dims: Vec<u64>,
+    orig_attrs: &[(String, AttrVal)],
+    fused_accurate: bool,
+    hook_attr_name: &str,
+    hook: &CompiledHook,
+) -> (Replacement, u64) {
+    let node = graph.node(node_id);
+    let side_bytes: u64 = hook
+        .sides
+        .iter()
+        .filter_map(|s| s.value)
+        .map(|v| graph.value_shape(v).byte_size().unwrap_or(0))
+        .sum();
+    let mut operands: Vec<SlotShape> = node
+        .operands
+        .iter()
+        .enumerate()
+        .map(|(i, &val)| {
+            if i == source_op_idx {
+                SlotShape::bound(source_val, source_dtype, source_dims.clone())
+            } else {
+                let sh = graph.value_shape(val);
+                SlotShape::bound(val, sh.dtype, sh.dims.clone())
+            }
+        })
+        .collect();
+    operands.extend(hook.sides.iter().cloned());
+    let results: Vec<SlotShape> = node
+        .results
+        .iter()
+        .map(|&val| {
+            let sh = graph.value_shape(val);
+            SlotShape::bound(val, sh.dtype, sh.dims.clone())
+        })
+        .collect();
+    let mut attrs: Vec<(String, AttrVal)> = orig_attrs
+        .iter()
+        .filter(|(k, _)| k != "accurate")
+        .cloned()
+        .collect();
+    attrs.push(("accurate".to_owned(), AttrVal::Bool(fused_accurate)));
+    attrs.push((hook_attr_name.to_owned(), AttrVal::Str(hook.program.canonical())));
+    let rep = Replacement {
+        anchor: node_id,
+        replaced_nodes: vec![node_id],
+        composite_name: composite_name.to_owned(),
+        attrs,
+        operands,
+        results,
+        estimated_saved_seconds: 0.0,
+        model_flops: 0.0,
+        hardware_flops: 0.0,
+    };
+    (rep, side_bytes)
 }
 
 /// Builds the exact 1-lane element `hooks::Program` matching `norm.rs::emit_fwd_norm_elem` over
