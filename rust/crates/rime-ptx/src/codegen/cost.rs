@@ -1638,6 +1638,7 @@ fn blackwell_actual_tma(
 #[derive(Debug, Clone, Copy)]
 struct TmaRingService {
     seconds: f64,
+    #[cfg(test)]
     load_busy_s: f64,
     ring_starved: bool,
 }
@@ -1806,6 +1807,7 @@ fn tma_ring_service(
         && ((triple_steps > 0 && k96_starved) || (rem_steps > 0 && k64_starved));
     Some(TmaRingService {
         seconds: loop_s + drain_share * drain_s,
+        #[cfg(test)]
         load_busy_s,
         ring_starved,
     })
@@ -8464,38 +8466,45 @@ mod tests {
         assert!((tail_step - k64_step).abs() <= 1e-12, "K=1024 tail ({tail_step}) must match K64 step ({k64_step})");
         assert!(s768 - s256 < 2.0 * k64_step, "K=768 full triple must discount below 3x K64 steps");
 
-        // (b) Partial resident wave (149 CTAs on 148 B300 SMs, resident=2) applies per-SM TMA cap / 2
-        //     only to operands actually issued by TMA: holding CTA count, tile (`64x192x64`, 32,768 B),
-        //     and compute (239.7 ns/step) fixed, Dense TMA (A+B via TMA -> 252.5 ns/step capped)
-        //     strictly exceeds GatheredRows GroupedGmm (`plan.uses_tma=true` but A staged by copier,
-        //     only B via TMA -> 231.6 ns/step uncapped L2 share), and both exceed 148-CTA L2 share.
+        // (b) Partial resident wave (`persistent: false`, `stages: 3`, actual `gemm_resident_ctas == 2`)
+        //     enforces per-SM TMA cap / 2 at 149 CTAs on 148 B300 SMs (252.5 ns/step > 239.7 ns MMA >
+        //     231.6 ns L2 share), and an underfilled wave (32 CTAs, actual `gemm_resident_ctas == 1`)
+        //     separates Dense TMA (A+B via TMA -> 126.2 ns/step TMA-capped) from GatheredRows GroupedGmm
+        //     (`plan.uses_tma=true` but A staged by copier, only B via TMA -> 94.7 ns/step TMA load).
         let pw_req = GemmPlanRequest {
-            persistent: true, uses_pdl: false, requested_tile_m: 64, requested_tile_n: 192,
-            requested_tile_k: 64, ..request(64, 149 * 192, 4096)
-        };
-        let pw_gath_req = GemmPlanRequest {
-            kind: GemmKernelKind::GroupedGmm, groups: 1,
-            gather_mode: GemmGatherMode::GatheredRows, ..pw_req
+            persistent: false, uses_pdl: false, requested_tile_m: 64, requested_tile_n: 192,
+            requested_tile_k: 64, requested_stages: 3, ..request(64, 149 * 192, 4096)
         };
         let pw_plan = crate::codegen::gemm::plan::derive_gemm_plan(pw_req, b300).unwrap();
-        let pw_gath_plan = crate::codegen::gemm::plan::derive_gemm_plan(pw_gath_req, b300).unwrap();
-        assert!(pw_gath_plan.uses_tma && pw_gath_plan.b_uses_tma);
-        assert_eq!(pw_plan.stages, pw_gath_plan.stages);
-        let svc_148 = tma_ring_service(&pw_req, &pw_plan, &b300, GemmReads::NONE, false, 148, 2).unwrap();
-        let svc_149 = tma_ring_service(&pw_req, &pw_plan, &b300, GemmReads::NONE, false, 149, 2).unwrap();
-        let svc_149_gath =
-            tma_ring_service(&pw_gath_req, &pw_gath_plan, &b300, GemmReads::NONE, false, 149, 2).unwrap();
-        let l2_only_step = 32_768.0 / (21_081_600_000_000.0 / 149.0);
+        let pw_res = gemm_resident_ctas(&pw_req, &pw_plan, &b300, GemmReads::NONE);
+        assert_eq!(pw_res, 2, "nonpersistent 3-stage 64x192x64 must actually fit 2 resident CTAs/SM");
+        let svc_148 = tma_ring_service(&pw_req, &pw_plan, &b300, GemmReads::NONE, false, 148, pw_res).unwrap();
+        let svc_149 = tma_ring_service(&pw_req, &pw_plan, &b300, GemmReads::NONE, false, 149, pw_res).unwrap();
+        let l2_only_149 = 32_768.0 / (21_081_600_000_000.0 / 149.0);
         assert!(
-            (svc_149_gath.load_busy_s - l2_only_step).abs() <= 2e-9,
-            "GatheredRows A must bypass TMA issue cap and sit on raw L2 share: got {}, l2_only={}",
-            svc_149_gath.load_busy_s, l2_only_step,
+            svc_149.load_busy_s > l2_only_149 + 15e-9 && svc_149.load_busy_s > svc_148.load_busy_s + 15e-9,
+            "149 CTAs on 148 SMs (2 CTAs on busiest SM) must enforce per-SM TMA cap / 2: 149={svc_149:?}, 148={svc_148:?}, l2_only={l2_only_149}",
         );
+        let uf_dense_req = GemmPlanRequest {
+            persistent: true, uses_pdl: false, requested_tile_m: 64, requested_tile_n: 192,
+            requested_tile_k: 64, ..request(64, 32 * 192, 4096)
+        };
+        let uf_gath_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm, groups: 1,
+            gather_mode: GemmGatherMode::GatheredRows, ..uf_dense_req
+        };
+        let uf_dense_plan = crate::codegen::gemm::plan::derive_gemm_plan(uf_dense_req, b300).unwrap();
+        let uf_gath_plan = crate::codegen::gemm::plan::derive_gemm_plan(uf_gath_req, b300).unwrap();
+        assert!(uf_gath_plan.uses_tma && uf_gath_plan.b_uses_tma);
+        assert_eq!(uf_dense_plan.stages, uf_gath_plan.stages);
+        let uf_res = gemm_resident_ctas(&uf_dense_req, &uf_dense_plan, &b300, GemmReads::NONE);
+        assert_eq!(uf_res, 1);
+        let svc_32_dense = tma_ring_service(&uf_dense_req, &uf_dense_plan, &b300, GemmReads::NONE, false, 32, uf_res).unwrap();
+        let svc_32_gath = tma_ring_service(&uf_gath_req, &uf_gath_plan, &b300, GemmReads::NONE, false, 32, uf_res).unwrap();
         assert!(
-            svc_149.load_busy_s > svc_149_gath.load_busy_s + 15e-9
-                && svc_149.seconds > svc_149_gath.seconds + 64.0 * 10e-9
-                && svc_149.load_busy_s > svc_148.load_busy_s + 15e-9,
-            "149 CTAs on 148 SMs (2 CTAs on busiest SM) must enforce per-SM TMA cap / 2 on TMA operands: dense={svc_149:?}, gath={svc_149_gath:?}, 148={svc_148:?}",
+            svc_32_dense.load_busy_s > svc_32_gath.load_busy_s + 25e-9
+                && svc_32_dense.seconds > svc_32_gath.seconds + 64.0 * 4e-9,
+            "underfilled wave must exclude GatheredRows A from TMA issue cap: dense={svc_32_dense:?}, gath={svc_32_gath:?}",
         );
 
         // (c) Double-buffered persistent TMEM (`tmem_turns == 2`) amortizes tile-end drain across tiles_per_cta.
