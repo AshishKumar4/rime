@@ -409,7 +409,7 @@ struct Jax<'py> {
     prng_key_dtype: Bound<'py, PyAny>,
     key_ty_cls: Bound<'py, PyAny>,
     prng_impl_cls: Bound<'py, PyAny>,
-    builtin_prng_impls: [(&'static str, Bound<'py, PyAny>); 3],
+    builtin_prng_impls: Vec<(String, Bound<'py, PyAny>)>,
     issubdtype: Bound<'py, PyAny>,
     key_data: Bound<'py, PyAny>,
     eqn_ctx_names: Bound<'py, PyAny>,
@@ -429,14 +429,21 @@ impl<'py> Jax<'py> {
         let jax_effects = py.import("jax._src.effects")?;
         let jax_dtypes = py.import("jax.dtypes")?;
         let jax_random = py.import("jax.random")?;
-        let jax_ext_random = py.import("jax.extend.random")?;
         let jax_prng = py.import("jax._src.random.prng")?;
         let jax_config = py.import("jax._src.config")?;
-        let builtin_prng_impls = [
-            ("threefry2x32", jax_ext_random.getattr("threefry_prng_impl")?),
-            ("rbg", jax_ext_random.getattr("rbg_prng_impl")?),
-            ("unsafe_rbg", jax_ext_random.getattr("unsafe_rbg_prng_impl")?),
-        ];
+        let prng_enum_values = jax
+            .getattr("config")?
+            .getattr("meta")?
+            .get_item("jax_default_prng_impl")?
+            .get_item(2)?
+            .get_item("enum_values")?;
+        let key_dtype_fn = jax_random.getattr("key_dtype")?;
+        let mut builtin_prng_impls = Vec::new();
+        for name_obj in prng_enum_values.try_iter()? {
+            let name: String = name_obj?.extract()?;
+            let impl_obj = key_dtype_fn.call1((&name,))?.getattr("_impl")?;
+            builtin_prng_impls.push((name, impl_obj));
+        }
         let layout_cls = py.import("jax.experimental.layout")?.getattr("Layout")?;
         let layout_auto = layout_cls.getattr("AUTO")?;
         let hi_prim_cls = py.import("jax._src.hijax")?.getattr("HiPrim")?;
@@ -1308,17 +1315,18 @@ impl<'py> Walk<'py> {
         Ok(None)
     }
 
-    /// Returns the portable built-in name iff `impl_obj` equals one of JAX's fixed built-in PRNG
-    /// implementations (never trusting mutable `prngs` registry membership, which also holds
-    /// user-registered custom impls).
-    fn builtin_prng_name(&self, impl_obj: &Bound<'py, PyAny>) -> PyResult<Option<&'static str>> {
+    /// Returns the portable built-in name iff `impl_obj` is identical (`is`) to one of JAX's
+    /// built-in default PRNG singletons derived from `jax.config.meta['jax_default_prng_impl']`
+    /// (never trusting mutable `prngs` registry membership and never invoking arbitrary `__eq__`
+    /// on custom `PRNGImpl` `NamedTuple` callables).
+    fn builtin_prng_name(&self, impl_obj: &Bound<'py, PyAny>) -> Option<&str> {
         let jax = self.jax.as_ref().expect("jax loaded");
         for (name, builtin) in &jax.builtin_prng_impls {
-            if impl_obj.is(builtin) || impl_obj.eq(builtin)? {
-                return Ok(Some(*name));
+            if impl_obj.is(builtin) {
+                return Some(name.as_str());
             }
         }
-        Ok(None)
+        None
     }
 
     /// Fingerprints a `jax.Array` or host array/literal, handling typed PRNG keys via
@@ -1422,7 +1430,7 @@ impl<'py> Walk<'py> {
             return Ok(None);
         };
         if value.is_instance(&jax.prng_impl_cls)? {
-            if let Some(name) = self.builtin_prng_name(value)? {
+            if let Some(name) = self.builtin_prng_name(value) {
                 let payload = format!("jax.prng\0{name}");
                 return self.alloc(NodeKind::Named, payload.as_bytes()).map(Some);
             }

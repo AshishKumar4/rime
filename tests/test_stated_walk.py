@@ -503,20 +503,23 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
     pk_rbg = rime.plain_key(k_rbg, domain=dom)
     pk_urbg = rime.plain_key(k_urbg, domain=dom)
     assert pk_rbg is not None and pk_urbg is not None and pk_rbg != pk_urbg
-    dt_rbg = rime.plain_key(jax.random.key_dtype("rbg"), domain=dom)
-    dt_urbg = rime.plain_key(jax.random.key_dtype("unsafe_rbg"), domain=dom)
-    assert dt_rbg is not None and dt_urbg is not None and dt_rbg != dt_urbg
-    # Built-in PRNGImpl equation params in `key`, `wrap_key_data`, and `split` Jaxprs stay portable and distinct.
+    # Every built-in default PRNG impl (all 6: threefry2x32/4x32, philox2x32/4x32, rbg, unsafe_rbg)
+    # produces non-None, pairwise-distinct portable keys for key_dtype, live keys, and seed Jaxprs.
+    builtin_names = tuple(jax.config.meta["jax_default_prng_impl"][2]["enum_values"])
+    assert len(builtin_names) >= 6
+    dt_keys = [rime.plain_key(jax.random.key_dtype(n), domain=dom) for n in builtin_names]
+    arr_keys = [rime.plain_key(jax.random.key(0, impl=n), domain=dom) for n in builtin_names]
+    seed_keys = [rime.plain_key(jax.make_jaxpr(lambda s, _n=n: jax.random.key(s, impl=_n))(0), domain=dom) for n in builtin_names]
+    assert all(k is not None for k in dt_keys) and len(set(dt_keys)) == len(builtin_names)
+    assert all(k is not None for k in arr_keys) and len(set(arr_keys)) == len(builtin_names)
+    assert all(k is not None for k in seed_keys) and len(set(seed_keys)) == len(builtin_names)
+    # Built-in PRNGImpl equation params in `split` and `wrap_key_data` Jaxprs stay portable and distinct.
     jp_split = jax.make_jaxpr(lambda k: jax.random.split(k))(k_rbg)
-    jp_seed_rbg = jax.make_jaxpr(lambda s: jax.random.key(s, impl="rbg"))(0)
-    jp_seed_urbg = jax.make_jaxpr(lambda s: jax.random.key(s, impl="unsafe_rbg"))(0)
     raw_rbg = jnp.zeros(jex_random.rbg_prng_impl.key_shape, jnp.uint32)
     jp_wrap_rbg = jax.make_jaxpr(lambda d: jax.random.wrap_key_data(d, impl="rbg"))(raw_rbg)
     jp_wrap_urbg = jax.make_jaxpr(lambda d: jax.random.wrap_key_data(d, impl="unsafe_rbg"))(raw_rbg)
     assert rime.plain_key(jp_split, domain=dom) is not None
-    pk_sr, pk_su = rime.plain_key(jp_seed_rbg, domain=dom), rime.plain_key(jp_seed_urbg, domain=dom)
     pk_wr, pk_wu = rime.plain_key(jp_wrap_rbg, domain=dom), rime.plain_key(jp_wrap_urbg, domain=dom)
-    assert pk_sr is not None and pk_su is not None and pk_sr != pk_su
     assert pk_wr is not None and pk_wu is not None and pk_wr != pk_wu
 
     def ask_with_fns(value, at, entry):
