@@ -3073,10 +3073,17 @@ mod tests {
         let gmm_plan = derive_gemm_plan(gmm_req, b300).unwrap();
         assert!(gmm_plan.uses_cta_group_2);
         assert_eq!((gmm_plan.tile_m, gmm_plan.cluster_ctas), (256, 2));
-        let gmm_k = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm103a,
-        req: gmm_req,
-        b_kn: false,
-        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
+        // Pin `requested_tile_m = 256` to exercise 2-CTA emission directly (unpinned CM02 search
+        // may choose 1-CTA when peer-relay barriers outweigh 2-CTA reuse on small 4-expert shapes).
+        let gmm_k = emit_grouped_gmm_ptx(GroupedGemmSpec {
+            target_sm: TargetSm::Sm103a,
+            req: GemmPlanRequest { requested_tile_m: 256, ..gmm_req },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        })
         .unwrap();
         assert_eq!(gmm_k.formal_abi.required_cluster, [2, 1, 1]);
         assert!(gmm_k.ptx_text.contains("tcgen05.mma.cta_group::2"));

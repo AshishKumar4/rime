@@ -1635,7 +1635,8 @@ fn pinned_row_unit(name: &str) -> Option<UnitKind> {
         | "tensor.fmaPerCycle4K96"
         | "tensor.fmaPerCycleF64" => Some(UnitKind::FmaPerCyclePerSm),
         "mem.l2NearHitLatency" | "mem.l2FarHitLatency" | "mem.dramLatency"
-        | "mem.smemLatency" | "sync.mbarrierLatency" | "sync.clusterMbarrierLatency"
+        | "mem.smemLatency" | "tensor.tcgen05MinCycles"
+        | "sync.mbarrierLatency" | "sync.clusterMbarrierLatency"
         | "sync.namedBarrierLatency" | "sync.fenceAcqRelSys" | "sync.atomAcqRelGpu"
         | "sync.atomRelaxedGpu" | "sync.ldAcquireGpu" | "sync.redReleaseGpu"
         | "FFMA" | "MUFU" | "MUFU.EX2" | "MUFU.EX2.F16x2" | "IMAD" | "IADD3" | "SHFL" => {
@@ -1952,7 +1953,6 @@ fn build_sku_from_pinned_facts(
         }
         "b300" => {
             let b200_clocks = b200_to_b300_clock_scale();
-            let (fixed, launch, handoff) = B200_MEASURED_OVERHEAD;
             spec.device_kind = "NVIDIA B300".into();
             spec.dense_peaks = peaks_map(&[(
                 "NVIDIA B300",
@@ -1964,17 +1964,6 @@ fn build_sku_from_pinned_facts(
             spec.l2_partitions = None;
             spec.triton_gemm_fusions = true;
             spec.host_links = links_map(&[("NVIDIA B300", 64e9), ("NVIDIA GB300", 450e9)]);
-            spec.measured = BTreeMap::from([(
-                "NVIDIA B300".into(),
-                Measured {
-                    fixed: Some(fixed),
-                    bytes_per_second: facts.dram_stream_bytes_per_sec,
-                    launch: Some(launch),
-                    handoff: Some(handoff),
-                    loaded_clock: Some(B200_LOADED_CLOCK_HZ / b200_clocks),
-                    ..Measured::default()
-                },
-            )]);
             spec.clocked = BTreeMap::from([(
                 "NVIDIA B300".into(),
                 scale_clocked_for_b300(&b200_clocked(), b200_clocks),
@@ -2061,17 +2050,6 @@ fn build_sku_from_pinned_facts(
             ),
             ProvenanceDep::ClockedGatherScaledByClock,
         );
-        for (field, dep, unit, desc) in [
-            ("measured.fixed", ProvenanceDep::MeasuredFixed, UnitKind::Seconds, "B200 fixed kernel overhead carried to B300 pending native B300 capture"),
-            ("measured.launch", ProvenanceDep::MeasuredLaunch, UnitKind::Seconds, "B200 host launch overhead carried to B300 pending native B300 capture"),
-            ("measured.handoff", ProvenanceDep::MeasuredHandoff, UnitKind::Seconds, "B200 inter-kernel handoff overhead carried to B300 pending native B300 capture"),
-            ("measured.loaded_clock", ProvenanceDep::MeasuredLoadedClock, UnitKind::Hertz, "B200 under-load SM clock scaled by B300/B200 boost clock ratio pending native B300 capture"),
-        ] {
-            push_bound(
-                prov(field, ProvenanceKind::Inferred, "NVIDIA B200", unit, desc),
-                dep,
-            );
-        }
     } else if sku == "h100" {
         push_bound(
             prov(
@@ -2495,6 +2473,8 @@ mod tests {
         assert_eq!(arch.legality.nonportable_max_cluster_ctas, 16);
         assert_eq!(arch.rates.exponentials_per_clock, Some(32.0));
         assert_eq!(unit_for("tensor.fmaPerCycle4K96"), Some(UnitKind::FmaPerCyclePerSm));
+        assert_eq!(unit_for("tensor.tcgen05MinCycles"), Some(UnitKind::Cycles));
+        assert_eq!(pinned_facts_for("b300").and_then(|p| p.tensor_tcgen05_min_cycles), Some(45));
         assert_eq!(arch.rates.tensor_rates.get("nvfp4_k96"), Some(&49152));
         let sm120 = architecture_for("sm120").unwrap();
         assert_eq!(sm120.rates.tensor_rates.get("nvfp4"), Some(&4096));

@@ -1617,10 +1617,9 @@ mod tests {
                     );
                 }
                 "master" => {
-                    // Structural dual-prologue composition (`prologue_a` split RMSNorm + `prologue_b`
+                    // Dual-prologue composition (`prologue_a` split RMSNorm + `prologue_b`
                     // f32-master B cast) on single M-tile (`256`, zero B-replay) over deep `K=32768`
-                    // planned and compiled to certified PTX (`use_cost_gate: false` since adding a
-                    // second staged operand beside TMA loses on B300).
+                    // wins the default cost gate and compiles to certified PTX.
                     let mut mg = Graph::default();
                     let (_, mx) = mg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [256, 32768])]);
                     let (_, msc) = mg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::F32, [32768])]);
@@ -1649,11 +1648,10 @@ mod tests {
                         vec![Shape::new(FusionDtype::Bf16, [256, split_n])],
                     );
                     mg.outputs = vec![mout[0]];
-                    let p = assert_all_plan_and_compile_declined(
+                    let p = assert_all_plan_and_compile(
                         kind,
                         &mg,
                         &["rime.row_norm_fwd", "rime.gemm"],
-                        &["rime.gemm"],
                     );
                     assert_eq!(p.replacements.len(), 2);
                     let _ = rep_by_anchor(&p, mnorm_id, "rime.row_norm_fwd");
@@ -1674,8 +1672,9 @@ mod tests {
                         vec![Shape::new(FusionDtype::Bf16, [split_rows, split_n])],
                     );
                     g.outputs = vec![out[0]];
-                    // GroupedGmm hardcodes `tile_k=64` (no tile search yet), so test structural
-                    // split-norm + grouped_gmm composition with `use_cost_gate: false`.
+                    // Without CM02 tile search on `grouped_gmm`, fixed `256x128` staged-prologue
+                    // settle costs more than standalone `row_norm_fwd` + TMA `grouped_gmm`, so the
+                    // default cost gate declines while structural rewrite + compilation stay valid.
                     let p = assert_all_plan_and_compile_declined(
                         "experts",
                         &g,
@@ -1739,8 +1738,8 @@ mod tests {
 
         // (ii) HC `GatedResidual` fan-out: `row_norm_fwd(residual="injected", weight_offset=true,
         // weight_period=4)` -> shared reshape `[2048, 2048] -> [512, 8192]` feeding BOTH
-        // `down+inject` `rime.gemm` AND `rime.gated_read` (structural multi-consumer composition
-        // check: `N=260` spans 2 N-tiles plus `gated_read` replay, so B300 TMA cost gate declines).
+        // `down+inject` `rime.gemm` (`N=260`, 2 N-tiles) AND `rime.gated_read`: splitting the
+        // `[2048, 2048]` BF16 norm write out of HBM beats the split-K bare GEMM + replay cost.
         let mut hcg = Graph::default();
         let (_, hc_x) = hcg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [2048, 2048])]);
         let (_, hc_w) = hcg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 2048])]);
@@ -1791,11 +1790,10 @@ mod tests {
             vec![Shape::new(FusionDtype::Bf16, [512, 2048])],
         );
         hcg.outputs = vec![hc_down[0], hc_read[0], hc_norm[1]];
-        let hc_plan = assert_all_plan_and_compile_declined(
+        let hc_plan = assert_all_plan_and_compile(
             "hc_fwd",
             &hcg,
             &["rime.row_norm_fwd", "rime.gemm", "rime.gated_read"],
-            &[],
         );
         assert_eq!(hc_plan.replacements.len(), 3);
         let hc_norm_rep = rep_by_anchor(&hc_plan, hc_norm_id, "rime.row_norm_fwd");

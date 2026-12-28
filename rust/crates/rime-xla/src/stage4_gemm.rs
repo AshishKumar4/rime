@@ -2181,8 +2181,8 @@ impl PlanResult {
         };
         let (plan, pair) = &**price;
         let (_, facts) = plan.to_spec_and_facts().map_err(|e| emission_failure(plan.composite_name(), e))?;
-        rime_ptx::codegen::cost::gemm_product_seconds(
-            &plan.req, launch, &facts, plan.b_kn, plan.hooks.hooks(), *pair,
+        rime_ptx::codegen::cost::gemm_product_seconds_for(
+            &plan.req, launch, &facts, plan.b_kn, plan.hooks.hooks(), plan.epilogue_scales.has_b_column_scales, *pair,
         ).map_err(|e| XlaError::Wire(format!("GEMM launch price: {e:?}")))
     }
 }
@@ -2705,10 +2705,79 @@ mod tests {
         );
         assert!(b300_plan.output_aliases.is_empty());
         assert!(b300_res.entry_symbol.starts_with("rime_gemm_bf16_"));
-        assert_eq!(b300_res.tma_descriptors.len(), 2);
-        assert!(b300_res.tma_descriptors.iter().all(|t| t.rank == 2 && !t.is_result));
+        assert_eq!(
+            b300_res.tma_descriptors.iter().filter(|t| !t.is_result).count(),
+            2,
+            "symbol={} tmas={:?}",
+            b300_res.entry_symbol,
+            b300_res.tma_descriptors,
+        );
+        assert!(b300_res.tma_descriptors.iter().all(|t| t.rank == 2));
         assert!(b300_res.use_pdl);
         assert!(matches!(b300_res.payload, CompiledKernelPayload::Ptx(_)));
+        // Full-SM-fill B300 dense BF16 selects a 32B-aligned tile and emits 2D TMA output store (`TmaOutput(0)`).
+        let (_, b300_full) = plan_and_compile(
+            COMPOSITE_STAGE4_GEMM,
+            b300,
+            vec![
+                tensor(Dtype::Bf16, &[4096, 1024], false),
+                tensor(Dtype::Bf16, &[4096, 1024], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[4096, 4096], false)],
+            vec![("uses_pdl".into(), AttrValue::Bool(true))],
+            false,
+        );
+        assert_eq!(b300_full.tma_descriptors.len(), 3);
+        assert!(!b300_full.tma_descriptors[0].is_result && !b300_full.tma_descriptors[1].is_result);
+        assert!(b300_full.tma_descriptors[2].is_result);
+        // Verify the 3 B300 TMA-count cases matching `ptxas_xla_cert`:
+        // saturated KN unsplit -> 3 TMA, tiny 256^3 bias+residual -> 2 TMA, tiny 256^3 MXFP8 -> 2 TMA
+        // (and 128x64 pinned MXFP8 -> 3 TMA).
+        let (_, kn_res) = plan_and_compile(
+            COMPOSITE_STAGE4_GEMM,
+            b300,
+            vec![tensor(Dtype::Bf16, &[2048, 512], false), tensor(Dtype::Bf16, &[512, 2048], false)],
+            vec![tensor(Dtype::Bf16, &[2048, 2048], false)],
+            vec![("output_dtype".into(), AttrValue::Str("bf16".into())), ("b_layout".into(), AttrValue::Str("kn".into()))],
+            false,
+        );
+        assert_eq!(kn_res.tma_descriptors.len(), 3);
+        let (_, br_res) = plan_and_compile(
+            COMPOSITE_STAGE4_GEMM,
+            b300,
+            vec![
+                tensor(Dtype::Bf16, &[256, 256], false),
+                tensor(Dtype::Bf16, &[256, 256], false),
+                tensor(Dtype::F32, &[256], false),
+                tensor(Dtype::Bf16, &[256, 256], false),
+            ],
+            vec![tensor(Dtype::Bf16, &[256, 256], false)],
+            vec![("epilogue".into(), AttrValue::Str("bias_residual_add".into()))],
+            false,
+        );
+        assert_eq!(br_res.tma_descriptors.len(), 2);
+        let mx_ops = vec![
+            tensor(Dtype::F8E4M3Fn, &[256, 256], false),
+            tensor(Dtype::F8E4M3Fn, &[256, 256], false),
+            tensor(Dtype::U8, &[2, 2, 32, 16], false),
+            tensor(Dtype::U8, &[2, 2, 32, 16], false),
+        ];
+        let mx_attrs = vec![
+            ("scale_mode".into(), AttrValue::Str("mxfp8".into())),
+            ("tiled_scales".into(), AttrValue::Bool(true)),
+        ];
+        let (_, mx_auto) = plan_and_compile(
+            COMPOSITE_STAGE4_GEMM, b300, mx_ops.clone(), vec![tensor(Dtype::Bf16, &[256, 256], false)],
+            mx_attrs.clone(), false,
+        );
+        assert_eq!(mx_auto.tma_descriptors.len(), 2);
+        let mut mx_tma_attrs = mx_attrs;
+        mx_tma_attrs.extend([("requested_tile_m".into(), AttrValue::I64(128)), ("requested_tile_n".into(), AttrValue::I64(64))]);
+        let (_, mx_tma) = plan_and_compile(
+            COMPOSITE_STAGE4_GEMM, b300, mx_ops, vec![tensor(Dtype::Bf16, &[256, 256], false)],
+            mx_tma_attrs, false,
+        );
+        assert_eq!(mx_tma.tma_descriptors.len(), 3);
 
         // 2. H100 BF16 SwiGLU packed epilogue (`[M, 2N] -> [M, N]`) with 2D TMA.
         let (h100_swiglu_plan, h100_swiglu) = plan_and_compile(
@@ -3663,7 +3732,8 @@ mod tests {
             vec![("b_layout".into(), AttrValue::Str("kn".into()))],
             false,
         );
-        assert_eq!(kn_comp.tma_descriptors.len(), 2);
+        assert_eq!(kn_comp.tma_descriptors.len(), 3);
+        assert!(kn_comp.tma_descriptors[2].is_result);
         let dec_kn = Stage4GemmPlan::decode(&kn_plan.backend_config).unwrap();
         assert!(dec_kn.b_kn && dec_kn.req.n == 256 && dec_kn.req.k == 256);
         assert_eq!(dec_kn.encode().unwrap(), kn_plan.backend_config);

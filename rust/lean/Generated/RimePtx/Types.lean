@@ -924,6 +924,13 @@ inductive codegen.gemm.plan.RawOperand where
 | Elements : codegen.ir.MmaDType → codegen.gemm.plan.RawOperand
 | Packed : Std.U32 → Std.U32 → codegen.gemm.plan.RawOperand
 
+/-- [rime_ptx::codegen::gemm::plan::GemmReads]
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
+    Visibility: public -/
+structure codegen.gemm.plan.GemmReads where
+  a : Option codegen.gemm.plan.RawOperand
+  b : Option codegen.gemm.plan.RawOperand
+
 /-- [rime_ptx::codegen::gemm::plan::GemmRows]
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 structure codegen.gemm.plan.GemmRows where
@@ -932,13 +939,6 @@ structure codegen.gemm.plan.GemmRows where
   b_n_minor : Bool
   a_raw : codegen.gemm.plan.RawOperand
   b_raw : codegen.gemm.plan.RawOperand
-
-/-- [rime_ptx::codegen::gemm::plan::GemmReads]
-    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs'
-    Visibility: public -/
-structure codegen.gemm.plan.GemmReads where
-  a : Option codegen.gemm.plan.RawOperand
-  b : Option codegen.gemm.plan.RawOperand
 
 /-- [rime_ptx::codegen::ir::Tcgen05Shape]
     Source: 'crates/rime-ptx/src/codegen/ir.rs'

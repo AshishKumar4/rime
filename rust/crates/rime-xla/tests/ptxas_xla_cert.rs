@@ -398,10 +398,10 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
             return;
         }
         "grouped_gmm_lora_r8_narrow_n_b300"
-            if launch.tma_descriptors[1].box_dims[1] != 16 =>
+            if launch.tma_descriptors[1].box_dims[1] != 8 =>
         {
             failures.push(format!(
-                "{}: expected narrow N=16 TMA box for r=8 LoRA, got {:?}",
+                "{}: expected zero-waste narrow N=8 TMA box for r=8 LoRA, got {:?}",
                 case.label, launch.tma_descriptors[1]
             ));
             return;
@@ -469,9 +469,9 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
     use KernelArgBinding::{Operand, Result as Res, ScalarF32Bits, ScalarU32};
 
     assert_eq!(rime_xla_abi_version(), RIME_XLA_ABI_VERSION);
-    let Some(ptxas) = resolve_ptxas_from_env().expect("resolve ptxas from env") else {
-        return;
-    };
+    let ptxas = resolve_ptxas_from_env()
+        .expect("resolve ptxas from env")
+        .expect("ptxas not found in DEW_PTXAS or PATH; cannot certify rime-xla C ABI composites");
     let fp = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas");
     require_blackwell_ptxas_if_enforced(fp.version).expect("blackwell ptxas version check");
 
@@ -513,23 +513,29 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
     let kn_b300 = CertCase {
         label: "gemm_bf16_b_layout_kn_b300",
         target: b300,
+        operands: vec![tensor(Dtype::Bf16, &[2048, 512]), tensor(Dtype::Bf16, &[512, 2048])],
+        results: vec![tensor(Dtype::Bf16, &[2048, 2048])],
+        expect_tma: 3,
+        expect_bindings: vec![Operand(0), Operand(1), Res(0), ScalarU32(2048), ScalarU32(2048), ScalarU32(512)],
+        ..kn.clone()
+    };
+    let mut kn_b300_split = CertCase {
+        label: "gemm_bf16_b_layout_kn_b300_split",
+        target: b300,
         operands: vec![tensor(Dtype::Bf16, &[512, 1024]), tensor(Dtype::Bf16, &[1024, 256])],
         results: vec![tensor(Dtype::Bf16, &[512, 256])],
         expect_tma: 2,
-        expect_bindings: vec![Operand(0), Operand(1), Res(0), ScalarU32(512), ScalarU32(256), ScalarU32(1024)],
+        expect_bindings: vec![
+            Operand(0), Operand(1), KernelArgBinding::Scratch { index: 0, byte_offset: 0 },
+            ScalarU32(512), ScalarU32(256), ScalarU32(1024),
+            KernelArgBinding::Scratch { index: 0, byte_offset: 0 }, Res(0),
+            ScalarU32(512), ScalarU32(256), ScalarU32(1024),
+        ],
         ..kn.clone()
     };
-    let mut kn_b300_split = kn_b300.clone();
-    kn_b300_split.label = "gemm_bf16_b_layout_kn_b300_split";
     kn_b300_split.attrs.push(("requested_splits".into(), AttrValue::I64(2)));
-    kn_b300_split.expect_bindings = vec![
-        Operand(0), Operand(1), KernelArgBinding::Scratch { index: 0, byte_offset: 0 },
-        ScalarU32(512), ScalarU32(256), ScalarU32(1024),
-        KernelArgBinding::Scratch { index: 0, byte_offset: 0 }, Res(0),
-        ScalarU32(512), ScalarU32(256), ScalarU32(1024),
-    ];
 
-    let cases = vec![
+    let mut cases = vec![
         // 1. Stage 4 dense GEMM: B300 TMA + PDL, H100 SwiGLU TMA, A100 in-place accumulate.
         CertCase {
             label: "gemm_s4_bf16_b300_tma",
@@ -542,7 +548,7 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             results: vec![tensor(Dtype::Bf16, &[512, 512])],
             attrs: vec![("uses_pdl".into(), AttrValue::Bool(true))],
             has_inplace_accumulator: false,
-            expect_tma: 2,
+            expect_tma: 3,
             expect_pdl: true,
             expect_aliases: Vec::new(),
             expect_bindings: vec![
@@ -2292,18 +2298,8 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             ],
             results: vec![tensor(Dtype::Bf16, &[256, 256])],
             attrs: vec![("epilogue".into(), AttrValue::Str("relu_sq".into()))],
-            has_inplace_accumulator: false,
-            expect_tma: 2,
-            expect_pdl: false,
-            expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Res(0),
-                ScalarU32(256),
-                ScalarU32(256),
-                ScalarU32(256),
-            ],
+            has_inplace_accumulator: false, expect_tma: 2, expect_pdl: false, expect_aliases: Vec::new(),
+            expect_bindings: vec![Operand(0), Operand(1), Res(0), ScalarU32(256), ScalarU32(256), ScalarU32(256)],
         },
         CertCase {
             label: "gemm_bias_res_b300_tma",
@@ -2316,24 +2312,9 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 tensor(Dtype::Bf16, &[256, 256]),
             ],
             results: vec![tensor(Dtype::Bf16, &[256, 256])],
-            attrs: vec![(
-                "epilogue".into(),
-                AttrValue::Str("bias_residual_add".into()),
-            )],
-            has_inplace_accumulator: false,
-            expect_tma: 2,
-            expect_pdl: false,
-            expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Operand(2),
-                Operand(3),
-                Res(0),
-                ScalarU32(256),
-                ScalarU32(256),
-                ScalarU32(256),
-            ],
+            attrs: vec![("epilogue".into(), AttrValue::Str("bias_residual_add".into()))],
+            has_inplace_accumulator: false, expect_tma: 2, expect_pdl: false, expect_aliases: Vec::new(),
+            expect_bindings: vec![Operand(0), Operand(1), Operand(2), Operand(3), Res(0), ScalarU32(256), ScalarU32(256), ScalarU32(256)],
         },
         CertCase {
             label: "grouped_gmm_res_b300",
@@ -2404,18 +2385,8 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             ],
             results: vec![tensor(Dtype::Bf16, &[256, 256])],
             attrs: vec![("epilogue".into(), AttrValue::Str("geglu_packed".into()))],
-            has_inplace_accumulator: false,
-            expect_tma: 2,
-            expect_pdl: false,
-            expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Res(0),
-                ScalarU32(256),
-                ScalarU32(512),
-                ScalarU32(256),
-            ],
+            has_inplace_accumulator: false, expect_tma: 3, expect_pdl: false, expect_aliases: Vec::new(),
+            expect_bindings: vec![Operand(0), Operand(1), Res(0), ScalarU32(256), ScalarU32(512), ScalarU32(256)],
         },
         CertCase {
             label: "splitk_gemv_dense_sp1_geglu_b300",
@@ -2808,20 +2779,8 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ("requested_tile_n".into(), AttrValue::I64(192)),
                 ("persistent".into(), AttrValue::Bool(false)),
             ],
-            has_inplace_accumulator: false,
-            expect_tma: 2,
-            expect_pdl: false,
-            expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Operand(2),
-                Operand(3),
-                Res(0),
-                ScalarU32(128),
-                ScalarU32(192),
-                ScalarU32(256),
-            ],
+            has_inplace_accumulator: false, expect_tma: 3, expect_pdl: false, expect_aliases: Vec::new(),
+            expect_bindings: vec![Operand(0), Operand(1), Operand(2), Operand(3), Res(0), ScalarU32(128), ScalarU32(192), ScalarU32(256)],
         },
         CertCase {
             label: "splitk_gemv_mxfp8_b300",
@@ -2901,22 +2860,10 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
             attrs: vec![
                 ("epilogue".into(), AttrValue::Str("swiglu_packed".into())),
                 ("uses_pdl".into(), AttrValue::Bool(true)),
+                ("requested_tile_m".into(), AttrValue::I64(256)),
             ],
-            has_inplace_accumulator: false,
-            expect_tma: 2,
-            expect_pdl: true,
-            expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Operand(2),
-                Res(0),
-                ScalarU32(4),
-                ScalarU32(256),
-                ScalarU32(128),
-                ScalarU32(1024),
-                ScalarU32(1024),
-            ],
+            has_inplace_accumulator: false, expect_tma: 2, expect_pdl: true, expect_aliases: Vec::new(),
+            expect_bindings: vec![Operand(0), Operand(1), Operand(2), Res(0), ScalarU32(4), ScalarU32(256), ScalarU32(128), ScalarU32(1024), ScalarU32(1024)],
         },
         CertCase {
             label: "grouped_tgmm_2cta_b300",
@@ -3068,20 +3015,8 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ("output_dtype".into(), AttrValue::Str("bf16".into())),
                 ("persistent".into(), AttrValue::Bool(true)),
             ],
-            has_inplace_accumulator: false,
-            expect_tma: 2,
-            expect_pdl: false,
-            expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Operand(2),
-                Operand(3),
-                Res(0),
-                ScalarU32(8192),
-                ScalarU32(4096),
-                ScalarU32(4096),
-            ],
+            has_inplace_accumulator: false, expect_tma: 3, expect_pdl: false, expect_aliases: Vec::new(),
+            expect_bindings: vec![Operand(0), Operand(1), Operand(2), Operand(3), Res(0), ScalarU32(8192), ScalarU32(4096), ScalarU32(4096)],
         },
         // B300 dense BF16 dW 8192x320x32768 -> 2-CTA 256x160 halves + Split-K F32 reduce.
         CertCase {
@@ -3093,22 +3028,9 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 tensor(Dtype::Bf16, &[320, 32768]),
             ],
             results: vec![tensor(Dtype::F32, &[8192, 320])],
-            attrs: vec![
-                ("output_dtype".into(), AttrValue::Str("f32".into())),
-                ("persistent".into(), AttrValue::Bool(true)),
-            ],
-            has_inplace_accumulator: false,
-            expect_tma: 2,
-            expect_pdl: false,
-            expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Res(0),
-                ScalarU32(8192),
-                ScalarU32(320),
-                ScalarU32(32768),
-            ],
+            attrs: vec![("output_dtype".into(), AttrValue::Str("f32".into())), ("persistent".into(), AttrValue::Bool(true))],
+            has_inplace_accumulator: false, expect_tma: 3, expect_pdl: false, expect_aliases: Vec::new(),
+            expect_bindings: vec![Operand(0), Operand(1), Res(0), ScalarU32(8192), ScalarU32(320), ScalarU32(32768)],
         },
         // B300 dense BF16 dW 320x8192x32768 -> exact 5x64 row tiles, 0% row waste.
         CertCase {
@@ -3120,22 +3042,9 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 tensor(Dtype::Bf16, &[8192, 32768]),
             ],
             results: vec![tensor(Dtype::F32, &[320, 8192])],
-            attrs: vec![
-                ("output_dtype".into(), AttrValue::Str("f32".into())),
-                ("persistent".into(), AttrValue::Bool(true)),
-            ],
-            has_inplace_accumulator: false,
-            expect_tma: 2,
-            expect_pdl: false,
-            expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Res(0),
-                ScalarU32(320),
-                ScalarU32(8192),
-                ScalarU32(32768),
-            ],
+            attrs: vec![("output_dtype".into(), AttrValue::Str("f32".into())), ("persistent".into(), AttrValue::Bool(true))],
+            has_inplace_accumulator: false, expect_tma: 3, expect_pdl: false, expect_aliases: Vec::new(),
+            expect_bindings: vec![Operand(0), Operand(1), Res(0), ScalarU32(320), ScalarU32(8192), ScalarU32(32768)],
         },
         // MoE expert LoRA unpadded narrow-N (r=8) grouped_gmm on B300.
         CertCase {
@@ -3448,18 +3357,8 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ("persistent".into(), AttrValue::Bool(true)),
                 ("uses_clc".into(), AttrValue::Bool(true)),
             ],
-            has_inplace_accumulator: false,
-            expect_tma: 2,
-            expect_pdl: false,
-            expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Res(0),
-                ScalarU32(4096),
-                ScalarU32(4096),
-                ScalarU32(4096),
-            ],
+            has_inplace_accumulator: false, expect_tma: 3, expect_pdl: false, expect_aliases: Vec::new(),
+            expect_bindings: vec![Operand(0), Operand(1), Res(0), ScalarU32(4096), ScalarU32(4096), ScalarU32(4096)],
         },
         // B300 dense `b_layout="kn"` (`B[K, N]` zero-copy MN-major TMA + tcgen05), unsplit and
         // pinned `requested_splits=2` split-pair scratch ABI, plus grouped `gmm` KN.
@@ -3560,20 +3459,8 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
                 ("scale_mode".into(), AttrValue::Str("mxfp8".into())),
                 ("tiled_scales".into(), AttrValue::Bool(true)),
             ],
-            has_inplace_accumulator: false,
-            expect_tma: 2,
-            expect_pdl: false,
-            expect_aliases: Vec::new(),
-            expect_bindings: vec![
-                Operand(0),
-                Operand(1),
-                Operand(2),
-                Operand(3),
-                Res(0),
-                ScalarU32(256),
-                ScalarU32(256),
-                ScalarU32(256),
-            ],
+            has_inplace_accumulator: false, expect_tma: 2, expect_pdl: false, expect_aliases: Vec::new(),
+            expect_bindings: vec![Operand(0), Operand(1), Operand(2), Operand(3), Res(0), ScalarU32(256), ScalarU32(256), ScalarU32(256)],
         },
         CertCase {
             label: "grouped_gmm_mxfp8_tiled_swiglu_b300",
@@ -4708,6 +4595,21 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
         },
     ];
 
+    // The same cases at a wide TMA-store tile, whose result a TMA store writes.
+    for (base, label, tm, tn) in [
+        ("gemm_relu_sq_b300_tma", "gemm_relu_sq_b300_tma_store", 64, 64),
+        ("gemm_bias_res_b300_tma", "gemm_bias_res_b300_tma_store", 64, 64),
+        ("gemm_mxfp8_tiled_in_b300", "gemm_mxfp8_tiled_in_b300_tma_store", 128, 64),
+    ] {
+        let mut case = cases.iter().find(|case| case.label == base).unwrap().clone();
+        case.label = label;
+        case.expect_tma = 3;
+        case.attrs.extend([
+            ("requested_tile_m".into(), AttrValue::I64(tm)),
+            ("requested_tile_n".into(), AttrValue::I64(tn)),
+        ]);
+        cases.push(case);
+    }
     for label in ON_HOPPER_TOO {
         assert!(cases.iter().any(|case| case.label == label), "{label} names no case");
     }
@@ -4717,12 +4619,23 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
         let mut failures = Vec::new();
         while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
             let sm = case.target.to_target_sm().expect("valid TargetSm");
-            if ptxas_supports_target(fp.version, sm) {
+            if !ptxas_supports_target(fp.version, sm) {
+                failures.push(format!(
+                    "{}: ptxas {} (v{}.{}.{}) does not support target {sm:?}",
+                    case.label, ptxas.display(), fp.version.0, fp.version.1, fp.version.2,
+                ));
+            } else {
                 certify_case(case, &ptxas, &scratch, &mut failures);
             }
             if ON_HOPPER_TOO.contains(&case.label) {
                 let hopper = CertCase { target: h100, ..case.clone() };
-                if ptxas_supports_target(fp.version, hopper.target.to_target_sm().expect("valid TargetSm")) {
+                let h_sm = hopper.target.to_target_sm().expect("valid TargetSm");
+                if !ptxas_supports_target(fp.version, h_sm) {
+                    failures.push(format!(
+                        "{}: ptxas {} (v{}.{}.{}) does not support target {h_sm:?}",
+                        case.label, ptxas.display(), fp.version.0, fp.version.1, fp.version.2,
+                    ));
+                } else {
                     let mut found = Vec::new();
                     certify_case(&hopper, &ptxas, &scratch, &mut found);
                     failures.extend(found.into_iter().map(|why| format!("{why} (on sm_90a)")));
