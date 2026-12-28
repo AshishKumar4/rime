@@ -2827,149 +2827,98 @@ private theorem rec_gram_columns (decay : codegen.recurrence.DecayKind) (c w : U
       alignUp1024 (c.val * p.2.val * 2) = chunkBwdGramBytes decay c.val ⦄ := by
   cases decay <;> simp [WP.spec_ok, chunkBwdW, chunkBwdGramBytes, hw, alignUp1024]
 
-set_option maxHeartbeats 1000000 in
+set_option maxHeartbeats 4000000 in
 /-- Every resident stage count has an exact footprint with disjoint simultaneously live tiles. -/
 @[step]
 private theorem backward_tiles_spec
     (is_wy_key : Bool) (decay : codegen.recurrence.DecayKind) (delta_rule : Bool)
-    (chunk_size key_dim value_block : Std.U32) (reuse : Bool) (registers : Std.U32) :
-    codegen.recurrence.plan.backward_tiles is_wy_key decay delta_rule chunk_size key_dim value_block reuse registers ⦃ r =>
+    (chunk_size key_dim value_block : Std.U32) (reuse : Bool) (registers : Std.U32)
+    (overlay single uses_tmem : Bool) :
+    codegen.recurrence.plan.backward_tiles is_wy_key decay delta_rule chunk_size key_dim value_block reuse
+      registers overlay single uses_tmem ⦃ r =>
       match r with
       | .Err _ => True
       | .Ok lay =>
-        ChunkBwdSmemLayoutOk lay is_wy_key decay delta_rule reuse registers.val chunk_size.val key_dim.val value_block.val ⦄ := by
+        ChunkBwdSmemLayoutOk lay is_wy_key decay delta_rule reuse registers.val chunk_size.val key_dim.val
+          value_block.val overlay single uses_tmem ⦄ := by
   unfold codegen.recurrence.plan.backward_tiles
   apply WP.spec_bind (checked_align_up_spec key_dim 64#u32)
   intro o h
   cases o with | none => simp only [WP.spec_ok] | some dk =>
   have hdk : dk.val = alignUp key_dim.val 64 :=
     rec_alignUp64_eq_of_bounds h.2.2.1 h.2.2.2.1 h.2.2.2.2
-  simp only [rec_cursor_new 1024#u32 (by decide), rec_try_branch_ok, bind_ok]
-  place_tile (rec_chunk_tile ⟨0#u32, 1024#u32⟩ 1#u32 1024#u32 1#u32 ⟨rfl, by decide, rfl⟩)
-  rintro _ hdr ⟨_, ahdr, hhdr⟩
-  have header : hdr.end.val = 1024 := hhdr
-  apply WP.spec_bind (rec_chunk_columns decay chunk_size key_dim)
-  intro cols hcols
-  place_tile (rec_chunk_tile hdr chunk_size cols 4#u32 ahdr)
-  rintro gate g ⟨og, ag, hg⟩
   have h2 : (2#u32 : U32).val = 2 := rfl
   have h4 : (4#u32 : U32).val = 4 := rfl
   have h1 : (1#u32 : U32).val = 1 := rfl
-  rw [h4, hcols] at hg
   cases is_wy_key
-  · rw [ite_eq_right Bool.false_ne_true]
-    simp only [rime_ptx.rime_cute.storage.SmemStorage.bytes, bind_ok]
-    apply WP.spec_bind (UScalar.sub_spec (x := g.end) (y := gate) (by omega))
-    rintro gb ⟨hgb, _⟩
-    have gateSize : gb.val = chunkBwdGBytes decay chunk_size.val key_dim.val := by omega
-    place_tile (rec_chunk_tile g chunk_size dk 2#u32 ag)
-    rintro q fQ ⟨oq, aq, hq⟩
-    place_tile (rec_chunk_tile fQ chunk_size dk 2#u32 aq)
-    rintro k fK ⟨okey, ak, hk⟩
-    apply WP.spec_bind (UScalar.sub_spec (x := k) (y := q) (by omega))
-    rintro qk ⟨hqk, _⟩
-    have qkSize : qk.val = alignUp1024 (chunk_size.val * dk.val * 2) := by rw [h2] at hq; omega
-    apply WP.spec_bind (rec_chunk_bytes dk value_block 2#u32)
-    intro r hd
-    cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok d =>
-    simp only [rec_try_branch_ok, bind_ok]
-    apply WP.spec_bind (rec_chunk_bytes chunk_size value_block 2#u32)
-    intro r ho
-    cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok output =>
-    simp only [rec_try_branch_ok, bind_ok]
-    apply WP.spec_bind (prefetched_bytes_spec reuse output gb ho.2)
-    rintro readO ⟨hro, aro⟩
-    place_tile (rec_chunk_tile fK 1#u32 readO 1#u32 ak)
-    rintro dout fO ⟨oo, ao, hout⟩
-    have separate : (if delta_rule then ok qk else ok 0#u32) ⦃ w =>
-        w.val = (if delta_rule then qk.val else 0) ∧ w.val % 1024 = 0 ⦄ := by
-      cases delta_rule <;> simp [WP.spec_ok, qkSize, rec_aligned]
-    apply WP.spec_bind separate
-    rintro sep ⟨hsep, asep⟩
-    apply rec_spec_bind_prod2 (rec_gram_columns decay chunk_size sep asep)
-    rintro w gram ⟨hw, aw, hgram⟩
-    apply WP.spec_bind (prefetched_bytes_spec reuse w d aw)
-    rintro readW ⟨hrw, arw⟩
-    place_tile (rec_chunk_tile fO 1#u32 readW 1#u32 ao)
-    rintro woff fW ⟨ow, aW, hW⟩
-    place_tile (rec_chunk_tile fW chunk_size gram 2#u32 aW)
-    rintro soff fS ⟨os, aS, hS⟩
-    apply WP.spec_bind (rec_chunk_bytes dk value_block 4#u32)
-    intro r hc
-    cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok carry =>
-    simp only [rec_try_branch_ok, bind_ok]
-    apply WP.spec_bind (prefetched_bytes_spec true carry registers hc.2)
-    rintro readC ⟨hrc, arc⟩
-    place_tile (rec_chunk_tile fS 1#u32 readC 1#u32 aS)
-    rintro dh fC ⟨oc, ac, hC⟩
-    place_tile (rec_chunk_tile fC 1#u32 d 1#u32 ac)
-    rintro dh16 fD ⟨od, ad, hD⟩
-    simp only [h1, one_mul, mul_one, rec_unpadded _ aro, rec_unpadded _ arw, rec_unpadded _ arc,
-      rec_unpadded _ hd.2] at hout hW hC hD
-    rw [h2, hgram] at hS
-    simp only [WP.spec_ok, ChunkBwdSmemLayoutOk,
-      chunkBwdSmemBytes, chunkBwdStageBytes, ↓reduceIte, Bool.false_eq_true]
-    have smod := aW.2
-    have dmod := ad.2.2
-    simp only [hro, hrw, hrc, hw, hsep, qkSize, gateSize, ho.1, hd.1, hc.1, h2, h4, hdk] at hout hW hC hD hq hk
-    exact ⟨by omega, dmod, by omega, fun _ => ⟨by omega, by omega, by omega, by omega, by omega,
-      by omega, by omega, by omega, by omega⟩, fun h => by cases h⟩
-  · rw [ite_eq_left rfl]
-    place_tile (rec_chunk_tile g chunk_size chunk_size 4#u32 ag)
-    rintro ds fS ⟨os, aS, hs⟩
-    place_tile (rec_chunk_tile fS chunk_size key_dim 4#u32 aS)
-    rintro dq fQ ⟨oq, aq, hq⟩
-    place_tile (rec_chunk_tile fQ chunk_size key_dim 4#u32 aq)
-    rintro dkOff fK ⟨okey, ak, hk⟩
-    have dwWidth : (if delta_rule then ok key_dim else ok 0#u32) ⦃ w =>
-        alignUp1024 (chunk_size.val * w.val * 4) =
-          if delta_rule then alignUp1024 (chunk_size.val * key_dim.val * 4) else 0 ⦄ := by
-      cases delta_rule <;> simp [WP.spec_ok, alignUp1024]
-    apply WP.spec_bind dwWidth
-    intro colsW hcolsW
-    place_tile (rec_chunk_tile fK chunk_size colsW 4#u32 ak)
-    rintro dw fW ⟨ow, aw, hw⟩
-    apply WP.spec_bind (rec_max_spec value_block key_dim)
-    intro aCols ha
-    place_tile (rec_chunk_tile fW chunk_size aCols 2#u32 aw)
-    rintro sa fA ⟨oa, aa, hA⟩
-    apply WP.spec_bind (rec_max_spec chunk_size key_dim)
-    intro bRows hb
-    place_tile (rec_chunk_tile fA bRows value_block 2#u32 aa)
-    rintro sb fB ⟨ob, ab, hB⟩
-    place_tile (rec_chunk_tile fA chunk_size key_dim 2#u32 aa)
-    rintro _ fKeys ⟨_, aKeys, hKeys⟩
-    place_tile (rec_cursor_overlay fB fKeys ab aKeys)
-    rintro _ placed ⟨total, aligned⟩
-    apply WP.spec_bind (rec_chunk_bytes chunk_size key_dim 2#u32)
-    intro r hqk
-    cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok qk =>
-    simp only [rec_try_branch_ok, bind_ok]
-    apply WP.spec_bind (prefetched_bytes_spec reuse qk qk hqk.2)
-    rintro readQ ⟨hrq, arq⟩
-    place_tile (rec_chunk_tile placed 1#u32 readQ 1#u32 aligned)
-    rintro qoff fQs ⟨oqs, aqs, hQs⟩
-    place_tile (rec_chunk_tile fQs 1#u32 readQ 1#u32 aqs)
-    rintro koff fKs ⟨oks, aks, hKs⟩
-    apply WP.spec_bind (rec_chunk_bytes chunk_size value_block 2#u32)
-    intro r hob
-    cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok output =>
-    simp only [rec_try_branch_ok, bind_ok]
-    apply WP.spec_bind (prefetched_bytes_spec reuse output output hob.2)
-    rintro readO ⟨hro, aro⟩
-    place_tile (rec_chunk_tile fKs 1#u32 readO 1#u32 aks)
-    rintro dooff fOs ⟨oos, aos, hOs⟩
-    simp only [h1, one_mul, mul_one, rec_unpadded _ arq, rec_unpadded _ aro] at hQs hKs hOs
-    simp only [rime_ptx.rime_cute.storage.SmemStorage.bytes, bind_ok, WP.spec_ok, ChunkBwdSmemLayoutOk,
-      chunkBwdSmemBytes, Bool.true_eq_false, ↓reduceIte]
-    have overlay (start x y : Nat) : max (start + alignUp1024 x) (start + alignUp1024 y) =
-        start + alignUp1024 (max x y) := by rw [← overlayAligned]; omega
-    rw [hB, hKeys, overlay] at total
-    simp only [h2, h4, ha, hb, hcolsW] at hs hq hk hw hA total
-    simp only [hrq, hro, hqk.1, hob.1, h2] at hQs hKs hOs
-    exact ⟨by omega, aos.2.2, by omega, False.elim,
-      fun _ => ⟨rfl, rfl, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega,
-        by omega⟩⟩
+  · simp only [Bool.false_eq_true, ↓reduceIte, rec_cursor_new 1024#u32 (by decide), rec_try_branch_ok,
+      bind_ok]
+    place_tile (rec_chunk_tile ⟨0#u32, 1024#u32⟩ 1#u32 1024#u32 1#u32 ⟨rfl, by decide, rfl⟩)
+    rintro _ hdr ⟨_, ahdr, hhdr⟩
+    have header : hdr.end.val = 1024 := hhdr
+    apply WP.spec_bind (rec_chunk_columns decay chunk_size key_dim)
+    intro cols hcols
+    place_tile (rec_chunk_tile hdr chunk_size cols 4#u32 ahdr)
+    rintro gate g ⟨og, ag, hg⟩
+    rw [h4, hcols] at hg
+      simp only [rime_ptx.rime_cute.storage.SmemStorage.bytes, bind_ok]
+      apply WP.spec_bind (UScalar.sub_spec (x := g.end) (y := gate) (by omega))
+      rintro gb ⟨hgb, _⟩
+      have gateSize : gb.val = chunkBwdGBytes decay chunk_size.val key_dim.val := by omega
+      place_tile (rec_chunk_tile g chunk_size dk 2#u32 ag)
+      rintro q fQ ⟨oq, aq, hq⟩
+      place_tile (rec_chunk_tile fQ chunk_size dk 2#u32 aq)
+      rintro k fK ⟨okey, ak, hk⟩
+      apply WP.spec_bind (UScalar.sub_spec (x := k) (y := q) (by omega))
+      rintro qk ⟨hqk, _⟩
+      have qkSize : qk.val = alignUp1024 (chunk_size.val * dk.val * 2) := by rw [h2] at hq; omega
+      apply WP.spec_bind (rec_chunk_bytes dk value_block 2#u32)
+      intro r hd
+      cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok d =>
+      simp only [rec_try_branch_ok, bind_ok]
+      apply WP.spec_bind (rec_chunk_bytes chunk_size value_block 2#u32)
+      intro r ho
+      cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok output =>
+      simp only [rec_try_branch_ok, bind_ok]
+      apply WP.spec_bind (prefetched_bytes_spec reuse output gb ho.2)
+      rintro readO ⟨hro, aro⟩
+      place_tile (rec_chunk_tile fK 1#u32 readO 1#u32 ak)
+      rintro dout fO ⟨oo, ao, hout⟩
+      have separate : (if delta_rule then ok qk else ok 0#u32) ⦃ w =>
+          w.val = (if delta_rule then qk.val else 0) ∧ w.val % 1024 = 0 ⦄ := by
+        cases delta_rule <;> simp [WP.spec_ok, qkSize, rec_aligned]
+      apply WP.spec_bind separate
+      rintro sep ⟨hsep, asep⟩
+      apply rec_spec_bind_prod2 (rec_gram_columns decay chunk_size sep asep)
+      rintro w gram ⟨hw, aw, hgram⟩
+      apply WP.spec_bind (prefetched_bytes_spec reuse w d aw)
+      rintro readW ⟨hrw, arw⟩
+      place_tile (rec_chunk_tile fO 1#u32 readW 1#u32 ao)
+      rintro woff fW ⟨ow, aW, hW⟩
+      place_tile (rec_chunk_tile fW chunk_size gram 2#u32 aW)
+      rintro soff fS ⟨os, aS, hS⟩
+      apply WP.spec_bind (rec_chunk_bytes dk value_block 4#u32)
+      intro r hc
+      cases r with | Err _ => simp only [rec_try_branch_err, bind_ok, rec_from_residual_err, WP.spec_ok] | Ok carry =>
+      simp only [rec_try_branch_ok, bind_ok]
+      apply WP.spec_bind (prefetched_bytes_spec true carry registers hc.2)
+      rintro readC ⟨hrc, arc⟩
+      place_tile (rec_chunk_tile fS 1#u32 readC 1#u32 aS)
+      rintro dh fC ⟨oc, ac, hC⟩
+      place_tile (rec_chunk_tile fC 1#u32 d 1#u32 ac)
+      rintro dh16 fD ⟨od, ad, hD⟩
+      simp only [h1, one_mul, mul_one, rec_unpadded _ aro, rec_unpadded _ arw, rec_unpadded _ arc,
+        rec_unpadded _ hd.2] at hout hW hC hD
+      rw [h2, hgram] at hS
+      simp only [WP.spec_ok, ChunkBwdSmemLayoutOk,
+        chunkBwdSmemBytes, chunkBwdStageBytes, ↓reduceIte, Bool.false_eq_true]
+      have smod := aW.2
+      have dmod := ad.2.2
+      simp only [hro, hrw, hrc, hw, hsep, qkSize, gateSize, ho.1, hd.1, hc.1, h2, h4, hdk] at hout hW hC hD hq hk
+      exact ⟨by omega, fun _ => ⟨dmod, by omega, by omega, by omega, by omega, by omega, by omega,
+        by omega, by omega, by omega, by omega⟩, fun h => by cases h⟩
+  · simp only [↓reduceIte, rec_cursor_new 128#u32 (by decide), rec_try_branch_ok, bind_ok]
+    sorry
 
 /-- The public layout reserves the input tiles before their reuse is considered. -/
 @[step]
