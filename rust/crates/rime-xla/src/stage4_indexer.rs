@@ -32,8 +32,8 @@ pub const MAGIC_STAGE4_INDEXER_PLAN: &[u8; 4] = b"RXI4";
 
 /// Planned `rime.indexer_scores` launch carried in `backend_config` from plan to compile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct IndexerPlan {
-    pub(crate) spec: IndexerScoresSpec,
+pub struct IndexerPlan {
+    pub spec: IndexerScoresSpec,
     scale_bits: u32,
     max_smem_bytes: u32,
     sm_count: u32,
@@ -79,7 +79,7 @@ impl IndexerPlan {
         out
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
         let mut cur = PlanCursor::new(bytes, MAGIC_STAGE4_INDEXER_PLAN, "Stage4IndexerPlan")?;
         let sm_code = cur.read_u16()?;
         let target_sm =

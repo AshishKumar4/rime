@@ -16,17 +16,18 @@ use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
 use rime_xla::loops::{LoopTarget, Loops, Phases, Sort};
 use rime_xla::plan::{PlanOutcome, plan_region_with_output_dims};
 use rime_xla::schema::{
-    COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_VERSION, CompositeFamily, SUMMED_IN_PARTS, schema_for,
+    COMPOSITE_ATTENTION_DECODE_MERGE, COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_LINEAR_CE_MERGE,
+    COMPOSITE_SPLITK_GEMV_MERGE, COMPOSITE_VERSION, CompositeFamily, SUMMED_IN_PARTS, schema_for,
 };
-use rime_xla::stage4_attention::{Stage4AttentionKind as Attention, Stage4AttentionPlan, is_stage4_attention_composite};
+use rime_xla::stage4_attention::{Stage4AttentionKind as Attention, Stage4AttentionPlan};
 use rime_xla::stage4_families::{MAGIC_STAGE4_FAMILIES_PLAN, Stage4FamilyPlan};
 use rime_xla::stage4_gemm::{COMPOSITE_STAGE4_GEMM, GemmWork, Stage4GemmPlan, is_stage4_gemm_composite};
 use rime_xla::stage4_gemm_ext::{
     COMPOSITE_BATCHED_GEMM, Stage4GemmExtKind, Stage4GemmExtPlan, is_stage4_gemm_ext_composite,
 };
-use rime_xla::stage4_recurrence::{Stage4RecurrenceKind as Recurrence, Stage4RecurrencePlan, is_stage4_recurrence_composite};
+use rime_xla::stage4_indexer::IndexerPlan;
+use rime_xla::stage4_recurrence::{Stage4RecurrenceKind as Recurrence, Stage4RecurrencePlan};
 use rime_xla::stage4_rows::MAGIC_STAGE4_ROWS_PLAN;
-use rime_xla::stage4_walk::is_stage4_walk_composite;
 use rime_xla::wire::{
     AttrValue, CompileKernelRequest, DeviceTarget, Dtype, KernelLaunchSpec, RegionPlanRequest, RegionPlanResponse,
     ScratchZeroRegion, TensorDesc,
@@ -70,6 +71,10 @@ impl KernelCost {
             unknown_work: false,
             folded_provenance: None,
         }
+    }
+
+    const fn unknown() -> Self {
+        Self { unknown_work: true, ..Self::exact(0.0) }
     }
 
     pub(crate) fn merge_folded(self, other: Self) -> Self {
@@ -401,21 +406,32 @@ pub(crate) fn product(op: &Op) -> bool {
     }
 }
 
-/// Whether `op` carries matrix, attention, or recurrence FLOPs whose provenance governs
+/// Whether `op` carries matrix, attention, recurrence, or indexer FLOPs whose provenance governs
 /// `model_flops` when a fused region absorbs casts or epilogues around it.
+/// Exhaustive over [`CompositeFamily`] so new Stage 4 families cannot be silently missed.
 pub(crate) fn is_work_op(op: &Op) -> bool {
     match op {
         Op::Dot(_) | Op::Grouped(_) => true,
-        Op::Composite(c) => schema_for(&c.name).is_some_and(|s| {
-            matches!(
-                s.family,
+        Op::Composite(c) => {
+            if matches!(
+                c.name.as_str(),
+                COMPOSITE_SPLITK_GEMV_MERGE | COMPOSITE_LINEAR_CE_MERGE | COMPOSITE_ATTENTION_DECODE_MERGE
+            ) {
+                return false;
+            }
+            schema_for(&c.name).is_some_and(|s| match s.family {
                 CompositeFamily::Gemm
-                    | CompositeFamily::GemmExt
-                    | CompositeFamily::AttentionPrefill
-                    | CompositeFamily::AttentionDecodeQsa
-                    | CompositeFamily::RecurrenceStep
-            )
-        }),
+                | CompositeFamily::GemmExt
+                | CompositeFamily::AttentionPrefill
+                | CompositeFamily::AttentionDecodeQsa
+                | CompositeFamily::RecurrenceStep
+                | CompositeFamily::IndexerScores => true,
+                CompositeFamily::Rows
+                | CompositeFamily::Reduction
+                | CompositeFamily::ChannelWalk
+                | CompositeFamily::BitPacking => false,
+            })
+        }
         _ => false,
     }
 }
@@ -884,25 +900,34 @@ fn fill_inputs(plain: &Plain, updates: &[(usize, usize)]) -> Vec<usize> {
 
 /// Logical multiply-adds on tensor cores and on CUDA cores (for overlap scheduling), plus exact
 /// per-launch FLOP accounting (`KernelCost`). A tile's padding is not part of a logical product.
+/// Exhaustive over [`CompositeFamily`] so every registered Stage 4 family has explicit accounting.
 fn work_of(
     name: &str, config: &[u8], operands: &[TensorDesc], launches: &[KernelLaunchSpec],
 ) -> Result<(f64, f64, KernelCost), XlaError> {
-    use rime_xla::schema::{COMPOSITE_LINEAR_CE_MERGE, COMPOSITE_SPLITK_GEMV_MERGE};
     let (config, _) = rime_xla::compile::plan_config(config)?;
     if config.starts_with(MAGIC_STAGE4_FAMILIES_PLAN) {
         return Ok(family_work(Stage4FamilyPlan::decode(config)?, operands));
     }
-    if config.starts_with(MAGIC_STAGE4_ROWS_PLAN) || is_stage4_walk_composite(name) {
+    if config.starts_with(MAGIC_STAGE4_ROWS_PLAN) {
         return Ok((0.0, 0.0, KernelCost::default()));
     }
-    let (products, cost) = match name {
-        COMPOSITE_SPLITK_GEMV_MERGE | COMPOSITE_LINEAR_CE_MERGE => {
-            let turns = operands.iter().map(|op| op.dims.iter().product::<u64>() as f64).sum();
-            return Ok((0.0, turns, KernelCost::default()));
+    if matches!(name, COMPOSITE_SPLITK_GEMV_MERGE | COMPOSITE_LINEAR_CE_MERGE) {
+        let turns = operands.iter().map(|op| op.dims.iter().product::<u64>() as f64).sum();
+        return Ok((0.0, turns, KernelCost::default()));
+    }
+    let Some(family) = schema_for(name).map(|s| s.family) else {
+        return Ok((0.0, 0.0, KernelCost::unknown()));
+    };
+    let (products, cost) = match family {
+        CompositeFamily::Rows | CompositeFamily::Reduction | CompositeFamily::ChannelWalk | CompositeFamily::BitPacking => {
+            return Ok((0.0, 0.0, KernelCost::default()));
+        }
+        CompositeFamily::AttentionPrefill => {
+            return Ok((0.0, 0.0, KernelCost::unknown()));
         }
         // The plan restores packed depths and pre-gate widths. In both
         // grouped directions its rows already count every group's tokens.
-        _ if is_stage4_gemm_composite(name) => {
+        CompositeFamily::Gemm => {
             let plan = Stage4GemmPlan::decode(config)?;
             let req = plan.req;
             let products = f64::from(req.m) * f64::from(req.n) * f64::from(req.k);
@@ -922,7 +947,7 @@ fn work_of(
                 },
             )
         }
-        _ if is_stage4_gemm_ext_composite(name) => {
+        CompositeFamily::GemmExt => {
             let products = match Stage4GemmExtPlan::decode(config)?.kind {
                 Stage4GemmExtKind::BatchedGemm { batch, m, n, k, .. } =>
                     f64::from(batch) * f64::from(m) * f64::from(n) * f64::from(k),
@@ -935,7 +960,7 @@ fn work_of(
             };
             (products, KernelCost::exact(2.0 * products))
         }
-        _ if is_stage4_attention_composite(name) => {
+        CompositeFamily::AttentionDecodeQsa => {
             let p = Stage4AttentionPlan::decode(config)?;
             let [b, h, q, n, d, v] = [p.batch, p.num_q_heads, p.seq_q, p.seq_kv, p.head_dim, p.value_dim].map(f64::from);
             let (turns, cost) = match p.kind {
@@ -961,7 +986,7 @@ fn work_of(
             };
             return Ok((0.0, turns, cost));
         }
-        _ if is_stage4_recurrence_composite(name) => {
+        CompositeFamily::RecurrenceStep => {
             let p = Stage4RecurrencePlan::decode(config)?;
             // Zero is an omitted request. A packed table has a row per
             // chunk, including any padding needed between documents.
@@ -1027,17 +1052,28 @@ fn work_of(
                 },
             )
         }
-        _ => (
-            0.0,
-            KernelCost {
-                hardware_flops: 0.0,
-                model_flops: 0.0,
-                bounded: false,
-                exact_group: None,
-                unknown_work: true,
-                folded_provenance: None,
-            },
-        ),
+        CompositeFamily::IndexerScores => {
+            let p = IndexerPlan::decode(config)?;
+            let s = p.spec;
+            let scored_keys = s.chunk.min(s.total_keys);
+            let products = f64::from(s.rows)
+                * f64::from(s.queries)
+                * f64::from(s.heads)
+                * f64::from(scored_keys)
+                * f64::from(s.width);
+            let flops = 2.0 * products;
+            (
+                products,
+                KernelCost {
+                    hardware_flops: flops,
+                    model_flops: flops,
+                    bounded: s.live.is_some() || s.offset.is_some() || s.paged.is_some(),
+                    exact_group: None,
+                    unknown_work: false,
+                    folded_provenance: None,
+                },
+            )
+        }
     };
     Ok((products, 0.0, cost))
 }
@@ -1286,4 +1322,59 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
     request.attrs = vec![("sinks".into(), AttrValue::Str("head".into()))];
     assert_eq!(work(&request), (0.0, 8192.0));
 
+    // Lightning indexer scores (`rime.indexer_scores`): exact when dense without runtime bounds,
+    // clamping padded `chunk > total_keys` to `total_keys`; bounded when `has_live`, `has_offset`,
+    // or `paged` (which can mask `-1` / out-of-pool page IDs at runtime) is set.
+    request.composite_name = rime_xla::stage4_indexer::COMPOSITE_INDEXER_SCORES.into();
+    request.results = vec![tensor(Dtype::F32, &[2, 16, 128])];
+    let idx_products = |keys: u64| 2.0 * 16.0 * 4.0 * (keys as f64) * 64.0;
+    for keys in [128u64, 96] {
+        request.operands = vec![tensor(Dtype::Bf16, &[2, 16, 4, 64]), tensor(Dtype::Bf16, &[2, keys, 64])];
+        request.attrs = vec![("scale".into(), AttrValue::F64(0.125))];
+        let (prod, turns, cost) = work_full(&request);
+        let want = idx_products(keys);
+        assert_eq!((prod, turns), (want, 0.0));
+        assert_eq!((cost.hardware_flops, cost.model_flops), (2.0 * want, 2.0 * want));
+        assert!(!cost.bounded && !cost.unknown_work);
+    }
+
+    // Runtime `has_live`: bounded.
+    request.operands.push(tensor(Dtype::S32, &[2]));
+    request.attrs.push(("has_live".into(), AttrValue::Bool(true)));
+    let (_, _, idx_live_cost) = work_full(&request);
+    assert!(idx_live_cost.bounded && !idx_live_cost.unknown_work && idx_live_cost.hardware_flops == 2.0 * idx_products(96));
+
+    // Paged-only (no `has_live` or `has_offset`): bounded because page table IDs can be masked.
+    request.operands = vec![
+        tensor(Dtype::Bf16, &[2, 16, 4, 64]),
+        tensor(Dtype::Bf16, &[8, 32, 64]),
+        tensor(Dtype::S32, &[2, 4]),
+    ];
+    request.attrs = vec![
+        ("scale".into(), AttrValue::F64(0.125)),
+        ("paged".into(), AttrValue::Bool(true)),
+        ("per".into(), AttrValue::I64(1)),
+        ("size".into(), AttrValue::I64(32)),
+    ];
+    let want_idx_prod = idx_products(128);
+    let (pg_prod, pg_turns, pg_cost) = work_full(&request);
+    assert_eq!((pg_prod, pg_turns), (want_idx_prod, 0.0));
+    assert!(pg_cost.bounded && !pg_cost.unknown_work && pg_cost.hardware_flops == 2.0 * want_idx_prod);
+
+    // Zero-FLOP merge ops are excluded from `is_work_op`.
+    assert!(!is_work_op(&Op::Composite(Composite {
+        name: COMPOSITE_ATTENTION_DECODE_MERGE.into(),
+        version: COMPOSITE_VERSION,
+        attrs: Vec::new(),
+        function: 0,
+    })));
+
+    // QSA bit packing (`CompositeFamily::BitPacking`) carries 0 matrix FLOPs and is sized (`!unknown_work`).
+    request.composite_name = rime_xla::schema::COMPOSITE_PACKED_BITS.into();
+    request.operands = vec![tensor(Dtype::U8, &[2, 64, 16]), tensor(Dtype::S32, &[2, 128])];
+    request.results = vec![tensor(Dtype::S32, &[2, 4, 64])];
+    request.attrs.clear();
+    let (bits_prod, bits_turns, bits_cost) = work_full(&request);
+    assert_eq!((bits_prod, bits_turns), (0.0, 0.0));
+    assert!(!bits_cost.unknown_work && bits_cost.hardware_flops == 0.0 && bits_cost.model_flops == 0.0);
 }
