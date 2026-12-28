@@ -901,7 +901,7 @@ impl WalkBody<'_> {
         u32_.extend(names("%r_ss", transfers));
         f32_.extend(names("%f_st", transfers));
         pred.extend(names("%p_b", 5));
-        pred.extend(["%p_x", "%p_y", "%p_o", "%p_k", "%p_gl", "%p_red"].map(String::from));
+        pred.extend(["%p_x", "%p_y", "%p_o", "%p_k", "%p_red"].map(String::from));
         f32_.extend(GATE_LAW_F32.map(String::from));
         u32_.extend(
             ["%r_da", "%r_smem", "%r_lane", "%r_warp", "%r_red", "%r_e", "%r_a", "%r_x", "%r_y", "%r_n", "%r_o", "%r_i"]

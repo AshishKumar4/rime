@@ -538,36 +538,38 @@ pub fn emit_gate_act_f32(
     }
 }
 
-/// Cancellation-safe in-place `lu = log1p(u)` (or `log2(1 + u)` when `base2` is true) for
-/// `u in [0, 1]` given precomputed `lu = 1 + u`, using Goldberg's identity: `u` (times `log2(e)` if
-/// `base2`) where `(1 + u) - 1 == 0`, else `log(1 + u) * (u / ((1 + u) - 1))`.
-///
-/// `u`, `lu`, and `tmp_du` must be distinct registers.
-pub(crate) fn emit_log1p_unit_f32(
-    body: &mut Vec<String>,
-    u: &str,
-    lu: &str,
-    tmp_du: &str,
-    pred: &str,
-    base2: bool,
-) {
-    let ln2_bits = std::f32::consts::LN_2.to_bits();
-    let log2e_bits = std::f32::consts::LOG2_E.to_bits();
-
-    body.push(format!("sub.f32 {tmp_du}, {lu}, 0f3f800000;"));
-    body.push(format!("setp.eq.f32 {pred}, {tmp_du}, 0f00000000;"));
-    body.push(format!("lg2.approx.f32 {lu}, {lu};"));
-    body.push(format!("@!{pred} div.approx.f32 {tmp_du}, {u}, {tmp_du};"));
-    body.push(format!("@!{pred} mul.f32 {lu}, {lu}, {tmp_du};"));
-    if base2 {
-        body.push(format!("@{pred} mul.f32 {lu}, {u}, 0f{log2e_bits:08x};"));
-    } else {
-        body.push(format!("@!{pred} mul.f32 {lu}, {lu}, 0f{ln2_bits:08x};"));
-        body.push(format!("@{pred} mov.f32 {lu}, {u};"));
+/// The terms of `log1p`'s series in `z = s^2 <= 1/9` (`emit_log1p_unit_f32`) whose tail lies under a
+/// quarter of fp32's epsilon.
+const LOG1P_TERMS: usize = {
+    let (mut terms, mut tail) = (1, 1.0 / 9.0);
+    while tail / (2 * terms + 1) as f64 >= f32::EPSILON as f64 / 4.0 {
+        terms += 1;
+        tail /= 9.0;
     }
+    terms
+};
+
+/// `lu = log1p(u)` (`log2(1 + u)` where `base2`) for `u in [0, 1]`, to a few ulps of its own size whatever
+/// `u`: `2 atanh(s)`, `s = u / (2 + u)` at most a third, its odd series `2 s sum z^k / (2k + 1)` in
+/// `z = s^2` to `LOG1P_TERMS` terms. `lg2.approx` is off by up to `2^-22` absolutely near one (CUDA's
+/// `__log2f` bound), as many parts of `log2(1 + u)` as that is small: a softplus of `1e-3`, Mamba's step,
+/// off by a part in 6000. `u` and `tmp` are overwritten; `u`, `lu` and `tmp` distinct registers.
+pub(crate) fn emit_log1p_unit_f32(body: &mut Vec<String>, u: &str, lu: &str, tmp: &str, base2: bool) {
+    let immediate = |value: f64| format!("0f{:08x}", (value as f32).to_bits());
+    body.push(format!("add.f32 {tmp}, {u}, {};", immediate(2.0)));
+    body.push(format!("div.approx.f32 {tmp}, {u}, {tmp};"));
+    body.push(format!("mul.f32 {u}, {tmp}, {tmp};"));
+    body.push(format!("mov.f32 {lu}, {};", immediate(1.0 / (2 * LOG1P_TERMS - 1) as f64)));
+    for k in (0..LOG1P_TERMS - 1).rev() {
+        body.push(format!("fma.rn.f32 {lu}, {lu}, {u}, {};", immediate(1.0 / (2 * k + 1) as f64)));
+    }
+    let twice = if base2 { 2.0 * std::f64::consts::LOG2_E } else { 2.0 };
+    body.push(format!("mul.f32 {tmp}, {tmp}, {};", immediate(twice)));
+    body.push(format!("mul.f32 {lu}, {lu}, {tmp};"));
 }
 
-/// Shared cancellation-safe `dst = max(src, 0) + log1p(exp(-|src|))` (or base-2 when `base2`).
+/// Shared cancellation-safe `dst = max(src, 0) + log1p(exp(-|src|))` (or base-2 when `base2`), its log of
+/// `1 + u` to its own size (`emit_log1p_unit_f32`).
 ///
 /// `dst` may alias `src`; `scratch = [tmp_u, tmp_lu, tmp_du]` must be distinct from `src` and each other.
 pub(crate) fn emit_softplus_f32(
@@ -575,7 +577,6 @@ pub(crate) fn emit_softplus_f32(
     src: &str,
     dst: &str,
     scratch: [&str; 3],
-    pred: &str,
     ex2: &str,
     base2: bool,
 ) {
@@ -588,8 +589,7 @@ pub(crate) fn emit_softplus_f32(
     body.push(format!("abs.f32 {tmp_u}, {src};"));
     body.push(format!("mul.f32 {tmp_u}, {tmp_u}, 0f{neg_scale_bits:08x};"));
     body.push(format!("{ex2} {tmp_u}, {tmp_u};"));
-    body.push(format!("add.f32 {tmp_lu}, {tmp_u}, 0f3f800000;"));
-    emit_log1p_unit_f32(body, tmp_u, tmp_lu, tmp_du, pred, base2);
+    emit_log1p_unit_f32(body, tmp_u, tmp_lu, tmp_du, base2);
     body.push(format!("max.f32 {dst}, {src}, 0f00000000;"));
     body.push(format!("add.f32 {dst}, {dst}, {tmp_lu};"));
 }
