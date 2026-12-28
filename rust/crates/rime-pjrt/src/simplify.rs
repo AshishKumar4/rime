@@ -12,7 +12,7 @@ use crate::Error;
 use crate::eval::{self, Alone, Bytes};
 use crate::flat::rename;
 use crate::number::{Element, Number};
-use crate::program::{Binary, Literal, Node, Op, Program, Shape, Unary, Value};
+use crate::program::{Literal, Node, Op, Program, Shape, Unary, Value};
 
 /// What makes two nodes of one body alike: what they do, their bodies by what those compute, of what, and what they
 /// make. A constant is what it holds, which is not written out as text.
@@ -34,53 +34,28 @@ pub(crate) fn projection(gather: &crate::program::Gather, from: &Shape, to: &Sha
     full.then(|| gather.from.iter().filter_map(|part| part.at).collect())
 }
 
-/// Whether `op` only performs value-level floating-point arithmetic/comparisons that ignore and
-/// canonicalize NaN payload bits, so canceling a value-exact float round trip (`T -> Wide -> T`)
-/// feeding it is unobservable.
-fn ignores_nan_payload(op: &Op) -> bool {
-    match op {
-        Op::Dot(_) | Op::Grouped(_) | Op::Fma | Op::Compare(_) | Op::Convert => true,
-        Op::Binary(b) => !matches!(b, Binary::Maximum | Binary::Minimum | Binary::Complex),
-        Op::Unary(u) => !matches!(u, Unary::Negate | Unary::Abs | Unary::Real | Unary::Imag),
-        Op::Composite(_) => crate::kernel::product(op),
-        _ => false,
-    }
-}
-
-/// Whether `op` can forward an input's raw NaN payload bits to its result without observing them
-/// directly (e.g. data movement, sign flips, complex pack/unpack, `select`, `min`/`max`).
-fn propagates_nan_payload(op: &Op) -> bool {
-    op.is_move()
-        || matches!(
-            op,
-            Op::Same
-                | Op::Select
-                | Op::Clamp
-                | Op::Gather(_)
-                | Op::Concatenate { .. }
-                | Op::Pad { .. }
-                | Op::Unary(Unary::Negate | Unary::Abs | Unary::Real | Unary::Imag)
-                | Op::Binary(Binary::Maximum | Binary::Minimum | Binary::Complex)
-        )
-}
-
-/// Values in `body` whose raw float NaN payload bits can be observed (through `Bitcast`, `Order`,
-/// `body.results`, captures, barriers, control flow, or opaque/non-product ops).
+/// Values in `body` whose raw float NaN payload bits can be observed (through `Bitcast`,
+/// `Order`, `body.results`, captures, barriers, control flow, or opaque/non-product ops).
+/// Only provably payload-blind sinks (`Dot`, `Grouped`, product composites, `Compare`,
+/// `IsFinite`) stop observation; every other value-producing op propagates it backward.
 fn bit_observed_values(nodes: &[Node], results: &[Value]) -> HashSet<Value> {
     let mut observed: HashSet<Value> = results.iter().copied().collect();
     for node in nodes {
         observed.extend(&node.captures);
     }
     for node in nodes.iter().rev() {
-        if ignores_nan_payload(&node.op) {
-            continue;
-        }
-        if propagates_nan_payload(&node.op) {
-            if node.results.iter().any(|r| observed.contains(r)) {
-                observed.extend(&node.operands);
+        match &node.op {
+            Op::Dot(_) | Op::Grouped(_) | Op::Compare(_) | Op::Unary(Unary::IsFinite) => continue,
+            Op::Composite(_) if crate::kernel::product(&node.op) => continue,
+            Op::Bitcast | Op::Order(_) => observed.extend(&node.operands),
+            op if is_each(op)
+                || matches!(op, Op::Same | Op::Gather(_) | Op::Concatenate { .. } | Op::Pad { .. }) =>
+            {
+                if node.results.iter().any(|r| observed.contains(r)) {
+                    observed.extend(&node.operands);
+                }
             }
-        } else {
-            observed.extend(&node.operands);
+            _ => observed.extend(&node.operands),
         }
     }
     observed
