@@ -62,13 +62,9 @@ fn weights(body: &mut Vec<String>, left: &str, right: &str) {
     body.push(format!("setp.ge.f32 %p_key, {right}, {left};"));
     body.push(format!("sub.f32 %f_diff, {right}, {left};"));
     body.push("abs.f32 %f_diff, %f_diff;".into());
-    body.push(format!("min.NaN.f32 %f_diff, %f_diff, {};", immediate(WEIGHED_NOTHING)));
-    body.push(format!("mul.rn.f32 %f_exp, %f_diff, {};", immediate(-std::f32::consts::LOG2_E)));
-    body.push(format!("fma.rn.f32 %f_rest, %f_diff, {}, %f_exp;", immediate(std::f32::consts::LOG2_E)));
-    body.push(format!("fma.rn.f32 %f_rest, %f_diff, {}, %f_rest;", immediate(LOG2_E_REST)));
-    body.push(format!("mul.f32 %f_rest, %f_rest, {};", immediate(-std::f32::consts::LN_2)));
-    body.push("ex2.approx.ftz.f32 %f_exp, %f_exp;".into());
-    body.push("fma.rn.f32 %f_diff, %f_exp, %f_rest, %f_exp;".into());
+    body.push(format!("mul.f32 %f_diff, %f_diff, 0f{:08x};", LOG2_E_BITS | (1 << 31)));
+    body.push("ex2.approx.ftz.f32 %f_diff, %f_diff;".into());
+    let _ = (WEIGHED_NOTHING, LOG2_E_REST, immediate(0.0));
     body.push(format!("selp.f32 %f_past, %f_diff, {ONE}, %p_key;"));
     body.push(format!("selp.f32 %f_now, {ONE}, %f_diff, %p_key;"));
 }
