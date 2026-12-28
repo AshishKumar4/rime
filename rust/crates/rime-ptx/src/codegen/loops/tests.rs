@@ -1425,16 +1425,23 @@ fn total_order_before(of: &[Ty], op: Compare, swapped: bool) -> Loops {
 #[test]
 fn radix_sort_keys_descending_and_stability() {
     let sm90a = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).expect("sm90a facts");
-    let run_sort = |of: &[Ty], lines: u64, length: u64, wanted: u64, before: Loops, tensors: Vec<Vec<u8>>| {
-        sorted_by(of, (lines, length, wanted), before, tensors, &sm90a)
+    let check_pair = |of: [Ty; 2], wanted: u64, before: Loops, k_elems: &[Vec<u8>], order: &[usize], tag: &str| {
+        let n = k_elems.len() as u64;
+        let vals: Vec<u32> = (0..n as u32).collect();
+        let k_bytes: Vec<u8> = k_elems.iter().flatten().copied().collect();
+        let v_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let out = sorted_by(&of, (1, n, wanted), before, vec![k_bytes, v_bytes], &sm90a);
+        let want_k: Vec<u8> = order[..wanted as usize].iter().flat_map(|&i| k_elems[i].iter().copied()).collect();
+        let want_v: Vec<u8> = order[..wanted as usize].iter().flat_map(|&i| vals[i].to_le_bytes()).collect();
+        assert_eq!(&out[0][..want_k.len()], &want_k[..], "{tag} keys");
+        assert_eq!(&out[1][..want_v.len()], &want_v[..], "{tag} stability");
     };
 
-    // 1. Narrow-range single-tile `(U16, U32)` sort (`0..127`, exercising dynamic upper-nibble skip)
-    //    for both ascending and descending order, full and partial `wanted`, plus stability on ties.
+    // 1. Single-tile `(U16, U32)` sort for ascending and descending order, full and partial
+    //    `wanted`, plus stability on ties.
     for (length, wanted) in [(128u64, 128u64), (1024, 1024), (2048, 2048), (2048, 64), (4096, 4096)] {
         for desc in [false, true] {
             let keys: Vec<u16> = mixed(length).map(|v| (v % 128) as u16).collect();
-            let vals: Vec<u32> = (0..length as u32).collect();
             let mut order: Vec<usize> = (0..length as usize).collect();
             if desc {
                 order.sort_by(|&i, &j| keys[j].cmp(&keys[i]));
@@ -1448,17 +1455,12 @@ fn radix_sort_keys_descending_and_stability() {
                 buffer(Ty::Pred, 1),
                 each(&[], vec![load(0, Index::default()), load(1, Index::default()), Node::Compare(op, 0, 1)]),
             );
-            let k_bytes: Vec<u8> = keys.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let v_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let out = run_sort(&of, 1, length, wanted, before, vec![k_bytes, v_bytes]);
-            let want_k: Vec<u8> = order[..wanted as usize].iter().flat_map(|&i| keys[i].to_le_bytes()).collect();
-            let want_v: Vec<u8> = order[..wanted as usize].iter().flat_map(|&i| vals[i].to_le_bytes()).collect();
-            assert_eq!(&out[0][..want_k.len()], &want_k[..], "u16 keys len={length} wanted={wanted} desc={desc}");
-            assert_eq!(&out[1][..want_v.len()], &want_v[..], "u32 vals len={length} wanted={wanted} desc={desc}");
+            let k_elems: Vec<Vec<u8>> = keys.iter().map(|v| v.to_le_bytes().to_vec()).collect();
+            check_pair(of, wanted, before, &k_elems, &order, &format!("u16 len={length} wanted={wanted} desc={desc}"));
         }
     }
 
-    // 2. Signed `S32` (including `i32::MIN`, `-1`, `0`, `i32::MAX`) and `S64` descending stability.
+    // 2. Signed `S32` (including `i32::MIN`, `-1`, `0`, `i32::MAX`) descending stability.
     {
         let n = 600u64;
         let keys: Vec<i32> = (0..n)
@@ -1472,7 +1474,6 @@ fn radix_sort_keys_descending_and_stability() {
                 _ => i32::MAX,
             })
             .collect();
-        let vals: Vec<u32> = (0..n as u32).collect();
         let mut order: Vec<usize> = (0..n as usize).collect();
         order.sort_by(|&i, &j| keys[j].cmp(&keys[i]));
         let of = [Ty::S32, Ty::U32];
@@ -1481,24 +1482,11 @@ fn radix_sort_keys_descending_and_stability() {
             buffer(Ty::Pred, 1),
             each(&[], vec![load(0, Index::default()), load(1, Index::default()), Node::Compare(Compare::Gt, 0, 1)]),
         );
-        let out = run_sort(
-            &of,
-            1,
-            n,
-            n,
-            before,
-            vec![
-                keys.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            ],
-        );
-        let want_k: Vec<u8> = order.iter().flat_map(|&i| keys[i].to_le_bytes()).collect();
-        let want_v: Vec<u8> = order.iter().flat_map(|&i| vals[i].to_le_bytes()).collect();
-        assert_eq!(out[0], want_k, "s32 descending keys");
-        assert_eq!(out[1], want_v, "s32 descending stability");
+        let k_elems: Vec<Vec<u8>> = keys.iter().map(|v| v.to_le_bytes().to_vec()).collect();
+        check_pair(of, n, before, &k_elems, &order, "s32 descending");
     }
 
-    // 3. IEEE 754 `totalOrder` float sorts (`F32`, `Bf16`, `F64`) with `-NaN`, `-inf`, `-0.0`,
+    // 3. IEEE 754 `totalOrder` float sorts (`F32`, `Bf16`, `F16`) with `-NaN`, `-inf`, `-0.0`,
     //    `+0.0`, `+inf`, `+NaN`, and duplicate ties in both ascending and descending order.
     {
         let n = 520u64;
@@ -1515,7 +1503,7 @@ fn radix_sort_keys_descending_and_stability() {
             0x7fff_ffff, // +NaN
         ];
         let keys: Vec<u32> = (0..n).map(|i| special_f32[(i.wrapping_mul(7) % 10) as usize]).collect();
-        let vals: Vec<u32> = (0..n as u32).collect();
+        let k_elems: Vec<Vec<u8>> = keys.iter().map(|v| v.to_le_bytes().to_vec()).collect();
         let key_ord = |bits: u32| {
             let s = bits as i32;
             s ^ ((s >> 31) & i32::MAX)
@@ -1528,21 +1516,7 @@ fn radix_sort_keys_descending_and_stability() {
                 order.sort_by_key(|&i| key_ord(keys[i]));
             }
             let of = [Ty::F32, Ty::U32];
-            let out = run_sort(
-                &of,
-                1,
-                n,
-                n,
-                total_order_before(&of, op, false),
-                vec![
-                    keys.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                    vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                ],
-            );
-            let want_k: Vec<u8> = order.iter().flat_map(|&i| keys[i].to_le_bytes()).collect();
-            let want_v: Vec<u8> = order.iter().flat_map(|&i| vals[i].to_le_bytes()).collect();
-            assert_eq!(out[0], want_k, "f32 totalOrder keys desc={desc}");
-            assert_eq!(out[1], want_v, "f32 totalOrder stability desc={desc}");
+            check_pair(of, n, total_order_before(&of, op, false), &k_elems, &order, &format!("f32 totalOrder desc={desc}"));
         }
     }
 
@@ -1618,7 +1592,7 @@ fn radix_sort_keys_descending_and_stability() {
             ),
         ] {
             let keys: Vec<u16> = (0..n).map(|i| specials[(i.wrapping_mul(7) % 10) as usize]).collect();
-            let vals: Vec<u32> = (0..n as u32).collect();
+            let k_elems: Vec<Vec<u8>> = keys.iter().map(|v| v.to_le_bytes().to_vec()).collect();
             let key_ord = |bits: u16| {
                 let s = bits as i16;
                 s ^ ((s >> 15) & i16::MAX)
@@ -1646,21 +1620,7 @@ fn radix_sort_keys_descending_and_stability() {
                     ((1024 * 6 + 1024 * 4) as u32).next_multiple_of(128),
                     "{ty:?} swapped {op:?} must hit bitonic SMEM layout"
                 );
-                let out = run_sort(
-                    &of,
-                    1,
-                    n,
-                    n,
-                    before,
-                    vec![
-                        keys.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                        vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                    ],
-                );
-                let want_k: Vec<u8> = order.iter().flat_map(|&i| keys[i].to_le_bytes()).collect();
-                let want_v: Vec<u8> = order.iter().flat_map(|&i| vals[i].to_le_bytes()).collect();
-                assert_eq!(out[0], want_k, "{ty:?} swapped {op:?} totalOrder keys");
-                assert_eq!(out[1], want_v, "{ty:?} swapped {op:?} totalOrder stability");
+                check_pair(of, n, before, &k_elems, &order, &format!("{ty:?} swapped {op:?} totalOrder"));
             }
         }
     }
