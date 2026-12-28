@@ -940,8 +940,14 @@ mod tests {
             };
             let plan_t = derive_gemm_plan(tgmm_req, facts).unwrap();
             assert_eq!(plan_t.splits > 1, splits);
+            let pinned_t = GemmPlanRequest {
+                requested_tile_m: plan_t.tile_m,
+                requested_tile_n: plan_t.tile_n,
+                requested_tile_k: plan_t.tile_k,
+                ..tgmm_req
+            };
             let tgmm = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80,
-            req: tgmm_req,
+            req: pinned_t,
             b_kn: false,
             b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
             .unwrap();
@@ -1057,8 +1063,14 @@ mod tests {
         };
         let plan_sp = derive_gemm_plan(split_req, facts).unwrap();
         assert!(plan_sp.splits >= 2);
+        let pinned_sp = GemmPlanRequest {
+            requested_tile_m: plan_sp.tile_m,
+            requested_tile_n: plan_sp.tile_n,
+            requested_tile_k: plan_sp.tile_k,
+            ..split_req
+        };
         let tgmm_sp = emit_grouped_tgmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80,
-        req: split_req,
+        req: pinned_sp,
         b_kn: false,
         b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
         .unwrap();
@@ -1120,12 +1132,12 @@ mod tests {
             uses_pdl: false,
             ..base
         };
-        let plan_g = derive_gemm_plan(gmm_req, facts).unwrap();
-        let gmm = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80,
+        let gmm_spec = GroupedGemmSpec { target_sm: TargetSm::Sm80,
         req: gmm_req,
         b_kn: false,
-        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
-        .unwrap();
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false };
+        let plan_g = plan_grouped_gmm_with_facts(gmm_spec, facts).unwrap().launch_plan.unwrap();
+        let gmm = emit_grouped_gmm_ptx(gmm_spec).unwrap();
         let gmm_binds = vec![
             Kpb::DeviceArg(0),
             Kpb::DeviceArg(1),
@@ -1395,12 +1407,12 @@ mod tests {
             ..base
         };
         let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
-        let plan_g = derive_gemm_plan(gmm_req, facts).unwrap();
-        let gmm = emit_grouped_gmm_ptx(GroupedGemmSpec { target_sm: TargetSm::Sm80,
+        let gmm_spec = GroupedGemmSpec { target_sm: TargetSm::Sm80,
         req: gmm_req,
         b_kn: false,
-        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false })
-        .unwrap();
+        b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false };
+        let plan_g = plan_grouped_gmm_with_facts(gmm_spec, facts).unwrap().launch_plan.unwrap();
+        let gmm = emit_grouped_gmm_ptx(gmm_spec).unwrap();
         let a_zero = vec![0.0f32; 16 * k_dim];
         let w_vals: Vec<f32> = (0..2 * 32 * k_dim)
             .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 1) % 13) as f32 - 6.0) * 0.25)))
@@ -3932,12 +3944,13 @@ mod tests {
             ..base
         };
         let hg_spec = GroupedGemmSpec { target_sm: TargetSm::Sm90a, req: hg_req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false };
-        let hg_plan = plan_grouped_gmm_with_facts(hg_spec, h_facts).unwrap().launch_plan.unwrap();
+        let hg_plan = derive_gemm_plan(hg_req, h_facts).unwrap();
+        let hg_planned = plan_grouped_gmm_with_facts(hg_spec, h_facts).unwrap();
         let hg_k = emit_grouped_gmm_ptx(hg_spec).unwrap();
         // Eight groups share the 512 rows 64 each: a tile of 64 rows, one consumer warpgroup beside the producer's.
         assert_eq!((hg_plan.tile_m, hg_plan.warpgroups, hg_plan.threads_per_block), (64, 1, 256));
-        assert_eq!(hg_k.threads_per_block, hg_plan.threads_per_block);
-        assert_eq!(hg_k.smem_bytes, hg_plan.smem_bytes);
+        assert_eq!(hg_k.threads_per_block, hg_planned.threads_per_block);
+        assert_eq!(hg_k.smem_bytes, hg_planned.launch_plan.unwrap().smem_bytes);
         assert!(hg_plan.uses_tma && hg_k.uses_tma);
         assert_eq!(hg_plan.swizzle, SwizzleMode::B128);
 
@@ -11468,7 +11481,7 @@ mod tests {
         );
         assert_eq!((plan.tile_m, plan.tile_n, plan.tile_k), (16, 64, 128));
         assert_eq!(plan.tmem_columns, 32);
-        assert_eq!(plan.threads_per_block, 256);
+        assert_eq!(plan.threads_per_block, super::plan::WEIGHT_ONLY_TCGEN05_THREADS);
         assert!(k.ptx_text.contains("tcgen05.mma.cta_group::1.kind::f16"));
         assert!(k.ptx_text.contains("cvt.rn.f16x2.e2m1x2"));
         assert!(!k.ptx_text.contains("mma.sync"));
@@ -11635,6 +11648,84 @@ mod tests {
         )
         .unwrap();
         assert_ne!(mkern.symbol, m512.kernel_name, "tcgen05 weight_only symbol must key on req.groups");
+
+        // Joint (K, stages) selection on real B300 facts: wide prefill picks 64x128x64 x 3 stages
+        // for 2 CTAs/SM, explicit requested_stages narrows auto K to fit, and explicit tile_k stays pinned.
+        let b300_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let prefill_req = GemmPlanRequest {
+            scale_mode: GemmScaleMode::WeightOnlyNvFp4,
+            m: 32_768,
+            n: 3_072,
+            k: 4_096,
+            groups: 256,
+            requested_tile_n: 0,
+            ..mreq
+        };
+        let prefill_plan = derive_gemm_plan(prefill_req, b300_facts).unwrap();
+        assert_eq!((prefill_plan.tile_m, prefill_plan.tile_n, prefill_plan.tile_k, prefill_plan.stages), (64, 128, 64, 3));
+        assert_eq!(prefill_plan.smem_bytes, 108_544);
+        assert!(prefill_plan.active_ctas >= b300_facts.multiprocessors * 2);
+        let pinned_s3 = derive_gemm_plan(
+            GemmPlanRequest {
+                requested_tile_m: 128,
+                requested_tile_n: 128,
+                requested_stages: 3,
+                ..prefill_req
+            },
+            b300_facts,
+        )
+        .unwrap();
+        assert_eq!((pinned_s3.tile_m, pinned_s3.tile_n, pinned_s3.tile_k, pinned_s3.stages), (128, 128, 64, 3));
+        assert_eq!(pinned_s3.smem_bytes, 165_888);
+        assert_eq!(
+            derive_gemm_plan(
+                GemmPlanRequest {
+                    requested_tile_m: 128,
+                    requested_tile_n: 128,
+                    requested_tile_k: 128,
+                    requested_stages: 3,
+                    ..prefill_req
+                },
+                b300_facts,
+            ),
+            Err(GemmPlanError::SmemBudgetExceeded),
+        );
+
+        // MXFP8 `tile_k=192` requires `ceil(192/128) = 2` scale quartets (4 full + 2 trailing blocks)
+        // so products 4..5 read staged scales rather than unwritten TMEM slots.
+        let mxfp8_k192_req = GemmPlanRequest {
+            kind: GemmKernelKind::GroupedGmm,
+            dtype: MmaDType::F8E4M3,
+            output_dtype: GemmOutputDType::Bf16,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::BlockScaledMxFp8,
+            gather_mode: GemmGatherMode::None,
+            m: 32_768,
+            n: 3_072,
+            k: 4_096,
+            groups: 256,
+            persistent: true,
+            uses_pdl: false,
+            requested_tile_m: 128,
+            requested_tile_k: 192,
+            requested_stages: 5,
+            ..base_stage4_req()
+        };
+        assert_eq!(super::plan::block_scale_sf_slots(mxfp8_k192_req, 192), 2);
+        let mxfp8_k192_k = emit_grouped_gmm_ptx_with_facts(
+            GroupedGemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: mxfp8_k192_req,
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            },
+            b300_facts,
+        )
+        .unwrap();
+        assert!(mxfp8_k192_k.ptx_text.contains("L_SSA_SLOW_wsp") || mxfp8_k192_k.ptx_text.contains("ssa_wsp_"));
         let mgot = read_f32s(&mbufs[4]);
         for row in [0usize, 4, 5, 11, 12, 17] {
             let eg = (0..mg).find(|&e| (row as i32) >= moff[e] && (row as i32) < moff[e + 1]).unwrap();
@@ -12843,7 +12934,11 @@ mod tests {
         let gmm_2cta_p = derive_gemm_plan(gmm_2cta_auto.req, sm100).unwrap();
         assert!(gmm_2cta_p.uses_cta_group_2 && gmm_2cta_p.cluster_ctas == 2);
         let gmm_2cta = GroupedGemmSpec {
-            req: GemmPlanRequest { requested_tile_m: 256, ..gmm_2cta_auto.req },
+            req: GemmPlanRequest {
+                requested_tile_m: 256,
+                requested_tile_n: 128,
+                ..gmm_2cta_auto.req
+            },
             ..gmm_2cta_auto
         };
         let gmm_2cta_k = emit_grouped_gmm_ptx_with_facts(gmm_2cta, sm100).expect("Blackwell GatheredRows 2-CTA");

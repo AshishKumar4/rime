@@ -2997,7 +2997,10 @@ mod tests {
             b300,
             tgmm_ops.clone(),
             vec![tensor(Dtype::F32, &[4, 128, 128], false)],
-            vec![("gather_mode".into(), AttrValue::Str("gathered_steps".into()))],
+            vec![
+                ("gather_mode".into(), AttrValue::Str("gathered_steps".into())),
+                ("requested_splits".into(), AttrValue::I64(32)),
+            ],
             false,
         );
         let dec_tgmm_f32 = Stage4GemmPlan::decode(&tgmm_f32_plan.backend_config).unwrap();
@@ -3021,6 +3024,7 @@ mod tests {
             vec![
                 ("gather_mode".into(), AttrValue::Str("gathered_steps".into())),
                 ("accumulate".into(), AttrValue::Bool(true)),
+                ("requested_splits".into(), AttrValue::I64(32)),
             ],
             false,
         );

@@ -43,8 +43,8 @@ use rime_ptx::codegen::gemm::{
     derive_gemm_plan_for_layout, derive_gemm_tma_box_mn, emit_gemm_ptx, emit_grouped_gmm_ptx,
     emit_grouped_tgmm_ptx_with_facts, emit_linear_ce_fwd_ptx,
     emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx, emit_splitk_gemv_ptx,
-    emit_stage4_gemm_ptx_with_facts, plan_grouped_gmm_with_facts, plan_stage4_gemm_with_facts,
-    validate_gemm_round_pre_act,
+    emit_stage4_gemm_ptx_with_facts, plan_grouped_gmm_with_facts, plan_grouped_tgmm_with_facts,
+    plan_stage4_gemm_with_facts, validate_gemm_round_pre_act,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::{
@@ -2274,40 +2274,45 @@ fn codegen_plan_gemm_launch<'py>(
     {
         return Err(val_err("grouped_tgmm spec unsupported on target"));
     }
-    let plan = if matches!(req.kind, GemmKernelKind::Dense) {
-        let spec = Stage4GemmSpec {
-            target_sm: sm,
-            req,
-            b_kn,
-            b_parts: 1,
-            epilogue_scales: GemmEpilogueScales::default(),
-            input_tiled_scales,
-            round_pre_act,
-        };
-        let planned = plan_stage4_gemm_with_facts(spec, facts)
+    let plan = match req.kind {
+        GemmKernelKind::Dense => {
+            let spec = Stage4GemmSpec {
+                target_sm: sm,
+                req,
+                b_kn,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales,
+                round_pre_act,
+            };
+            plan_stage4_gemm_with_facts(spec, facts)
+                .map_err(|err| val_err(format!("gemm launch plan rejected: {err:?}")))?
+                .launch_plan
+                .ok_or_else(|| val_err("dense gemm planner returned no launch plan"))?
+        }
+        GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
+            let spec = GroupedGemmSpec {
+                target_sm: sm,
+                req,
+                b_kn,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales,
+                round_pre_act,
+            };
+            let planned = if matches!(req.kind, GemmKernelKind::GroupedGmm) {
+                plan_grouped_gmm_with_facts(spec, facts)
+            } else {
+                plan_grouped_tgmm_with_facts(spec, facts)
+            }
             .map_err(|err| val_err(format!("gemm launch plan rejected: {err:?}")))?;
-        planned
-            .launch_plan
-            .ok_or_else(|| val_err("dense gemm planner returned no launch plan"))?
-    } else if matches!(req.kind, GemmKernelKind::GroupedGmm) {
-        let spec = GroupedGemmSpec {
-            target_sm: sm,
-            req,
-            b_kn,
-            b_parts: 1,
-            epilogue_scales: GemmEpilogueScales::default(),
-            input_tiled_scales,
-            round_pre_act,
-        };
-        let planned = plan_grouped_gmm_with_facts(spec, facts)
-            .map_err(|err| val_err(format!("gemm launch plan rejected: {err:?}")))?;
-        planned
-            .launch_plan
-            .ok_or_else(|| val_err("grouped gmm planner returned no launch plan"))?
-    } else {
-        derive_gemm_plan_for_layout(req, facts, (b_kn, 1), GemmReads::NONE)
+            planned
+                .launch_plan
+                .ok_or_else(|| val_err("grouped gemm planner returned no launch plan"))?
+        }
+        _ => derive_gemm_plan_for_layout(req, facts, (b_kn, 1), GemmReads::NONE)
             .map_err(|err| val_err(format!("gemm launch plan rejected: {err:?}")))?
-            .0
+            .0,
     };
     let d = PyDict::new(py);
     d.set_item("admitted", true)?;
