@@ -302,21 +302,21 @@ impl IndexerScoresSpec {
         let priced = cost::priced_target(&facts).ok();
         feasible
             .into_iter()
-            .min_by(|a, b| {
-                let sa = priced
+            .map(|lay| {
+                let secs = priced
                     .as_deref()
-                    .and_then(|p| indexer_layout_seconds(self, *a, &facts, p))
+                    .and_then(|p| indexer_layout_seconds(self, lay, &facts, p))
                     .unwrap_or(f64::INFINITY);
-                let sb = priced
-                    .as_deref()
-                    .and_then(|p| indexer_layout_seconds(self, *b, &facts, p))
-                    .unwrap_or(f64::INFINITY);
-                sa.total_cmp(&sb)
+                (lay, secs)
+            })
+            .min_by(|(a, sa), (b, sb)| {
+                sa.total_cmp(sb)
                     .then_with(|| b.k_resident.cmp(&a.k_resident))
                     .then_with(|| b.block_k.cmp(&a.block_k))
                     .then_with(|| b.block_m.cmp(&a.block_m))
                     .then_with(|| a.smem_bytes.cmp(&b.smem_bytes))
             })
+            .map(|(lay, _)| lay)
             .ok_or(last_err)
     }
 }
@@ -500,6 +500,14 @@ pub fn plan_indexer_scores_with_facts(
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedAttentionKernel, AttentionPlanError> {
     let lay = spec.layout(facts)?;
+    plan_indexer_scores_for_layout(spec, facts, lay)
+}
+
+fn plan_indexer_scores_for_layout(
+    spec: IndexerScoresSpec,
+    facts: NvidiaTargetFacts,
+    lay: IndexerLayout,
+) -> Result<PlannedAttentionKernel, AttentionPlanError> {
     let in_mask = dtype_bit(buffer_dtype(spec.dtype));
     let pointer = |name: &str| PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) };
     let mut operands: Vec<(&str, FormalBufferSpec)> =
@@ -874,8 +882,8 @@ pub fn emit_indexer_scores_ptx_with_facts(
     spec: IndexerScoresSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<AttentionPlanError>> {
-    let planned = plan_indexer_scores_with_facts(spec, facts)?;
     let lay = spec.layout(facts)?;
+    let planned = plan_indexer_scores_for_layout(spec, facts, lay)?;
     let vec8 = spec.width.is_multiple_of(8);
     let dot_regs = lay.m_tiles * lay.n_tiles * 4;
     let sum_regs = if lay.pack_heads { lay.n_tiles * 2 } else { dot_regs };
