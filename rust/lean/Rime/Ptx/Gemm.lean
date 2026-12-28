@@ -5626,8 +5626,9 @@ private theorem gemm_loaded_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
         · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
           exact ⟨hb2, fun _ _ h => absurd hmn_t h, fun h => absurd hmn_t h, rfl, rfl⟩
         · simp only [↓reduceIte]
-          step as ⟨b3, _⟩
-          exact ⟨hb2, fun _ _ h => absurd hmn_t h, fun h => absurd hmn_t h, rfl, rfl⟩
+          apply WP.spec_bind (tgmm_gather4_ok_spec f b_swz tile_k)
+          intro _ _
+          exact (WP.spec_ok _).mpr ⟨hb2, fun _ _ h => absurd hmn_t h, fun h => absurd hmn_t h, rfl, rfl⟩
   simp only [Bool.false_eq_true, ↓reduceIte]
   apply WP.spec_bind hbox
   rintro box_fits ⟨hlegal, hsync⟩
@@ -8122,7 +8123,8 @@ private theorem weight_only_cta_occupancy_spec
       1 ≤ c.val ⦄ := by
   unfold codegen.gemm.plan.weight_only_cta_occupancy
   simp only [lift, bind_ok]
-  step
+  step as ⟨c, hc⟩
+  exact hc
 
 @[step]
 private theorem weight_only_cta_smem_cap_spec
@@ -8131,12 +8133,12 @@ private theorem weight_only_cta_smem_cap_spec
       cap.val ≤ facts.max_smem_bytes.val ⦄ := by
   unfold codegen.gemm.plan.weight_only_cta_smem_cap
   by_cases hc0 : c = 0#u32
-  · simp only [hc0, ↓reduceIte, WP.spec_ok]; omega
+  · simp only [hc0, ↓reduceIte, WP.spec_ok]; exact Nat.zero_le _
   · simp only [hc0, ↓reduceIte]
     have hcnz : c.val ≠ 0 := fun h => hc0 (by scalar_tac)
     step as ⟨per_cta, _⟩
     by_cases hle : per_cta <= facts.reserved_smem_per_cta
-    · simp only [hle, ↓reduceIte, WP.spec_ok]; omega
+    · simp only [hle, ↓reduceIte, WP.spec_ok]; exact Nat.zero_le _
     · simp only [hle, ↓reduceIte]
       have hsub : facts.reserved_smem_per_cta.val ≤ per_cta.val := by scalar_tac
       step as ⟨usable, _⟩
@@ -8409,20 +8411,20 @@ private theorem weight_only_tcgen05_pick_k_spec
       apply WP.spec_bind (weight_only_tcgen05_k_fits_spec tile_m tile_n 32#u32 req.groups
         facts.max_smem_bytes facts.max_tmem_columns req.requested_stages 1#u32 htm htn (by decide))
       intro b _; cases b <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-    step as ⟨k1, _⟩
+    step as ⟨k1⟩
     by_cases hk1 : k1 > 0#u32
     · simp only [hk1, ↓reduceIte, WP.spec_ok]
     · simp only [hk1, ↓reduceIte]
-      step as ⟨k2, _⟩
+      step as ⟨k2⟩
       by_cases hk2 : k2 > 0#u32
       · simp only [hk2, ↓reduceIte, WP.spec_ok]
       · simp only [hk2, ↓reduceIte]
         by_cases hrs0 : req.requested_stages = 0#u32
         · simp only [hrs0, ↓reduceIte]
-          step as ⟨k3, _⟩
+          step as ⟨k3⟩
           by_cases hk3 : k3 > 0#u32
           · simp only [hk3, ↓reduceIte, WP.spec_ok]
-          · simp only [hk3, ↓reduceIte]; exact hlast
+          · simp only [hk3, ↓reduceIte]; rw [← hrs0]; exact hlast
         · simp only [hrs0, ↓reduceIte]; exact hlast
 
 /-- Widest fitting `(tile_m, tile_k)` search at fixed `tile_n` for Blackwell `tcgen05` weight-only. -/
