@@ -118,7 +118,7 @@ def cargo_settings(directory: Path) -> Iterator[tuple[str, bytes]]:
     """What Cargo builds the crate at `directory` under beside its files: the variables it and rustc read, but where
     they keep things, and each configuration file it merges, from that directory up and its home."""
     for name, value in sorted(os.environ.items()):
-        if re.fullmatch(r"RUSTFLAGS|RUSTC\w*|RUSTUP_TOOLCHAIN|CARGO_(?!HOME$|TARGET_DIR$|TERM_|NET_)\w+", name):
+        if re.fullmatch(r"(?:RUST|MIRI)FLAGS|RUSTC\w*|RUSTUP_TOOLCHAIN|CARGO_(?!HOME$|TARGET_DIR$|TERM_|NET_)\w+", name):
             yield name, value.encode()
     home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
     for held in dict.fromkeys((*(up / ".cargo" for up in (directory, *directory.parents)), home)):

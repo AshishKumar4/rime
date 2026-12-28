@@ -5,8 +5,8 @@
     python3 tools/ci/source_times.py restore RECORD    before the next, on the build directory the last one left
 
 A checkout writes every file anew, and Cargo builds again each crate that has a file newer than its last build. `restore`
-gives its time back to each tracked file that holds the bytes RECORD was kept with, and to no other: where there is no
-RECORD, every crate is built.
+gives its time back to each tracked file that holds the bytes RECORD was kept with, and the time it is now to every other:
+another run may have built and kept that directory after this checkout wrote them.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -33,10 +34,12 @@ def keep(record: Path) -> None:
 
 def restore(record: Path) -> None:
     held = json.loads(record.read_text()) if record.exists() else {}
-    same = [path for path, digest in digests().items() if path in held and held[path][0] == digest]
-    for path in same:
-        os.utime(path, ns=(held[path][1],) * 2)
-    print(f"{len(same)} of {len(held)} files are as the last build read them")
+    now, same = time.time_ns(), 0
+    for path, digest in digests().items():
+        kept, modified = held.get(path, (None, now))
+        same += kept == digest
+        os.utime(path, ns=(modified if kept == digest else now,) * 2)
+    print(f"{same} of {len(held)} files are as the last build read them")
 
 
 if __name__ == "__main__":

@@ -598,7 +598,8 @@ def test_a_crates_digest_moves_with_what_its_library_is_built_of_and_with_nothin
         before = digest()
         written(name, "second")
         assert (digest() != before) == moves, name
-    assert digest(RUSTFLAGS="-Copt-level=1") != digest() == digest(CARGO_TERM_COLOR="never")
+    assert len({digest(), digest(RUSTFLAGS="-Copt-level=1"), digest(MIRIFLAGS="-Zmiri-tree-borrows")}) == 3
+    assert digest() == digest(CARGO_TERM_COLOR="never")
 
 
 def test_the_auditors_digest_moves_with_an_audit_and_not_with_an_emitter(tmp_path: Path) -> None:

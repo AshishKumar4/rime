@@ -33,7 +33,8 @@ check_crate() {
 check_crate rime-ffi
 check_crate rime-xla
 check_crate rime-fs
-check_crate rime-pjrt rust/crates/rime-pjrt/tests/fixtures
+# rime-pjrt's build script reads the manifest, build script, sources and data of every crate.
+check_crate rime-pjrt rust/crates/rime-pjrt/tests/fixtures rust/crates/*/{Cargo.toml,build.rs,src,data}
 
 if [ "${#need[@]}" -eq 0 ]; then
   echo "All Miri crates passed on this build already."
@@ -96,29 +97,36 @@ spawn_worker() {
   log_files+=("$log")
 }
 
+# The library tests of crate $1 whose names $2 is in, one a line. There has to be one: libtest passes a filter that names
+# none.
+tests_of() {
+  local listed
+  listed=$(sh tools/miri.sh test --manifest-path rust/Cargo.toml -p "$1" --lib --locked -- ${2:+"$2"} --list --format terse) || return
+  python3 -c '
+import sys
+from tools.ci.test_bundle import parse_test_list
+tests = parse_test_list(sys.argv[3])
+if not tests:
+    raise SystemExit(f"{sys.argv[1]} has no test named {sys.argv[2]!r}")
+print("\n".join(tests))' "$1" "$2" "$listed"
+}
+
+# Those tests under Miri.
+run_suite() {
+  tests_of "$1" "$2" > /dev/null
+  sh tools/miri.sh test --manifest-path rust/Cargo.toml -p "$1" --lib --locked -- ${2:+"$2"}
+}
+
+# rime-fs's tests open files.
+run_fs() {
+  export MIRIFLAGS="-Zmiri-disable-isolation"
+  run_suite rime-fs ""
+}
+
 xla_halves=0
 if has_crate rime-xla; then
-  xla_list=$(CARGO_TARGET_DIR="$base_target" sh tools/miri.sh test \
-    --manifest-path rust/Cargo.toml -p rime-xla --lib --locked -- c_api:: --list --format terse)
-  mapfile -t xla_tests < <(python3 - "$xla_list" <<'PY'
-import sys
-tests = []
-for raw in sys.argv[1].splitlines():
-    line = raw.strip()
-    if not line:
-        continue
-    if line.endswith(": test"):
-        tests.append(line[:-6])
-    elif line.endswith(": benchmark"):
-        continue
-    else:
-        raise SystemExit(f"unrecognized libtest --list line for rime-xla: {raw!r}")
-if not tests:
-    raise SystemExit("no c_api:: tests discovered in rime-xla")
-for t in sorted(tests):
-    print(t)
-PY
-  )
+  xla_names=$(CARGO_TARGET_DIR="$base_target" tests_of rime-xla c_api::)
+  mapfile -t xla_tests <<< "$xla_names"
   if [ "${#xla_tests[@]}" -ge 2 ]; then
     even=()
     odd=()
@@ -134,20 +142,20 @@ PY
     spawn_worker rime-xla-1 sh tools/miri.sh test --manifest-path rust/Cargo.toml -p rime-xla --lib --locked -- --exact "${odd[@]}"
   else
     xla_halves=1
-    spawn_worker rime-xla-0 sh tools/miri.sh test --manifest-path rust/Cargo.toml -p rime-xla --lib --locked -- c_api::
+    spawn_worker rime-xla-0 run_suite rime-xla c_api::
   fi
 fi
 
 if has_crate rime-pjrt; then
-  spawn_worker rime-pjrt sh tools/miri.sh test --manifest-path rust/Cargo.toml -p rime-pjrt --lib --locked -- abi::
+  spawn_worker rime-pjrt run_suite rime-pjrt abi::
 fi
 
 if has_crate rime-ffi; then
-  spawn_worker rime-ffi sh tools/miri.sh test --manifest-path rust/Cargo.toml -p rime-ffi --lib --locked
+  spawn_worker rime-ffi run_suite rime-ffi ""
 fi
 
 if has_crate rime-fs; then
-  spawn_worker rime-fs env MIRIFLAGS="-Zmiri-disable-isolation" sh tools/miri.sh test --manifest-path rust/Cargo.toml -p rime-fs --lib --locked
+  spawn_worker rime-fs run_fs
 fi
 
 declare -A status_of
