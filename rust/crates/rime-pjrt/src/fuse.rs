@@ -1400,19 +1400,7 @@ fn beside(
                 }
                 let alias_hazard = reads_alias_of(before, &next) || reads_alias_of(&next, before);
                 if matches!(&before.doing, Doing::Loops(_)) && fit_beside(before, &next) {
-                    let merged = if !alias_hazard {
-                        let before = joined.remove(at);
-                        Some(join(before, next))
-                    } else {
-                        let candidate = join(before.clone(), next.clone());
-                        if can_alias_all(&candidate, alias_of, views, program) {
-                            joined.remove(at);
-                            Some(candidate)
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(merged) = merged {
+                    let place = |joined: &mut Vec<Work>, at: usize, merged: Work, hoist_zeros: &mut Vec<usize>| {
                         joined.insert(at, merged);
                         hoist_zeros.sort_unstable();
                         let mut moved = Vec::with_capacity(hoist_zeros.len());
@@ -1421,6 +1409,16 @@ fn beside(
                         }
                         moved.reverse();
                         joined.splice(at..at, moved);
+                    };
+                    if !alias_hazard {
+                        let before = joined.remove(at);
+                        place(&mut joined, at, join(before, next), &mut hoist_zeros);
+                        continue 'next;
+                    }
+                    let candidate = join(before.clone(), next.clone());
+                    if can_alias_all(&candidate, alias_of, views, program) {
+                        joined.remove(at);
+                        place(&mut joined, at, candidate, &mut hoist_zeros);
                         continue 'next;
                     }
                 }
