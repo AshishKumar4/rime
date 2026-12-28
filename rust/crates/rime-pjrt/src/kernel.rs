@@ -16,8 +16,8 @@ use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
 use rime_xla::loops::{LoopTarget, Loops, Phases, Sort};
 use rime_xla::plan::{PlanOutcome, plan_region_with_output_dims};
 use rime_xla::schema::{
-    COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_LINEAR_CE_MERGE, COMPOSITE_SPLITK_GEMV_MERGE,
-    COMPOSITE_VERSION, CompositeFamily, SUMMED_IN_PARTS, schema_for,
+    COMPOSITE_ATTENTION_DECODE_MERGE, COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_LINEAR_CE_MERGE,
+    COMPOSITE_SPLITK_GEMV_MERGE, COMPOSITE_VERSION, CompositeFamily, SUMMED_IN_PARTS, schema_for,
 };
 use rime_xla::stage4_attention::{Stage4AttentionKind as Attention, Stage4AttentionPlan};
 use rime_xla::stage4_families::{MAGIC_STAGE4_FAMILIES_PLAN, Stage4FamilyPlan};
@@ -409,7 +409,10 @@ pub(crate) fn is_work_op(op: &Op) -> bool {
     match op {
         Op::Dot(_) | Op::Grouped(_) => true,
         Op::Composite(c) => {
-            if matches!(c.name.as_str(), COMPOSITE_SPLITK_GEMV_MERGE | COMPOSITE_LINEAR_CE_MERGE) {
+            if matches!(
+                c.name.as_str(),
+                COMPOSITE_SPLITK_GEMV_MERGE | COMPOSITE_LINEAR_CE_MERGE | COMPOSITE_ATTENTION_DECODE_MERGE
+            ) {
                 return false;
             }
             schema_for(&c.name).is_some_and(|s| match s.family {
@@ -1070,10 +1073,11 @@ fn work_of(
         CompositeFamily::IndexerScores => {
             let p = IndexerPlan::decode(config)?;
             let s = p.spec;
+            let scored_keys = s.chunk.min(s.total_keys);
             let products = f64::from(s.rows)
                 * f64::from(s.queries)
                 * f64::from(s.heads)
-                * f64::from(s.chunk)
+                * f64::from(scored_keys)
                 * f64::from(s.width);
             let flops = 2.0 * products;
             (
@@ -1081,7 +1085,7 @@ fn work_of(
                 KernelCost {
                     hardware_flops: flops,
                     model_flops: flops,
-                    bounded: s.live.is_some() || s.offset.is_some(),
+                    bounded: s.live.is_some() || s.offset.is_some() || s.paged.is_some(),
                     exact_group: None,
                     unknown_work: false,
                     folded_provenance: None,
@@ -1337,7 +1341,8 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
     assert_eq!(work(&request), (0.0, 8192.0));
 
     // Lightning indexer scores (`rime.indexer_scores`): exact when dense without runtime bounds,
-    // bounded when `has_live` or `has_offset` can mask part of `chunk`.
+    // clamping padded `chunk > total_keys` to `total_keys`; bounded when `has_live`, `has_offset`,
+    // or `paged` (which can mask `-1` / out-of-pool page IDs at runtime) is set.
     request.composite_name = COMPOSITE_INDEXER_SCORES.into();
     request.operands = vec![tensor(Dtype::Bf16, &[2, 16, 4, 64]), tensor(Dtype::Bf16, &[2, 128, 64])];
     request.results = vec![tensor(Dtype::F32, &[2, 16, 128])];
@@ -1349,10 +1354,47 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
     assert_eq!(idx_cost.model_flops, 2.0 * want_idx_prod);
     assert!(!idx_cost.bounded && !idx_cost.unknown_work);
 
+    // Padded dense (`chunk = 128 > total_keys = 96`): logical products use `min(chunk, total_keys)`.
+    request.operands = vec![tensor(Dtype::Bf16, &[2, 16, 4, 64]), tensor(Dtype::Bf16, &[2, 96, 64])];
+    request.results = vec![tensor(Dtype::F32, &[2, 16, 128])];
+    request.attrs = vec![("scale".into(), AttrValue::F64(0.125))];
+    let (pad_prod, pad_turns, pad_cost) = work_full(&request);
+    let want_pad_prod = 2.0 * 16.0 * 4.0 * 96.0 * 64.0;
+    assert_eq!((pad_prod, pad_turns), (want_pad_prod, 0.0));
+    assert_eq!(pad_cost.hardware_flops, 2.0 * want_pad_prod);
+    assert_eq!(pad_cost.model_flops, 2.0 * want_pad_prod);
+    assert!(!pad_cost.bounded && !pad_cost.unknown_work);
+
+    // Runtime `has_live`: bounded.
     request.operands.push(tensor(Dtype::S32, &[2]));
     request.attrs.push(("has_live".into(), AttrValue::Bool(true)));
     let (_, _, idx_live_cost) = work_full(&request);
-    assert!(idx_live_cost.bounded && !idx_live_cost.unknown_work && idx_live_cost.hardware_flops == 2.0 * want_idx_prod);
+    assert!(idx_live_cost.bounded && !idx_live_cost.unknown_work && idx_live_cost.hardware_flops == 2.0 * want_pad_prod);
+
+    // Paged-only (no `has_live` or `has_offset`): bounded because page table IDs can be masked.
+    request.operands = vec![
+        tensor(Dtype::Bf16, &[2, 16, 4, 64]),
+        tensor(Dtype::Bf16, &[8, 32, 64]),
+        tensor(Dtype::S32, &[2, 4]),
+    ];
+    request.results = vec![tensor(Dtype::F32, &[2, 16, 128])];
+    request.attrs = vec![
+        ("scale".into(), AttrValue::F64(0.125)),
+        ("paged".into(), AttrValue::Bool(true)),
+        ("per".into(), AttrValue::I64(1)),
+        ("size".into(), AttrValue::I64(32)),
+    ];
+    let (pg_prod, pg_turns, pg_cost) = work_full(&request);
+    assert_eq!((pg_prod, pg_turns), (want_idx_prod, 0.0));
+    assert!(pg_cost.bounded && !pg_cost.unknown_work && pg_cost.hardware_flops == 2.0 * want_idx_prod);
+
+    // Zero-FLOP merge ops are excluded from `is_work_op`.
+    assert!(!is_work_op(&Op::Composite(Composite {
+        name: COMPOSITE_ATTENTION_DECODE_MERGE.into(),
+        version: COMPOSITE_VERSION,
+        attrs: Vec::new(),
+        function: 0,
+    })));
 
     // QSA bit packing (`CompositeFamily::BitPacking`) carries 0 matrix FLOPs and is sized (`!unknown_work`).
     request.composite_name = rime_xla::schema::COMPOSITE_PACKED_BITS.into();
