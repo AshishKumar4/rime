@@ -348,4 +348,96 @@ for mesh in explicit:
     want = np.einsum("bix,biy->xy", batches, np.tanh(batches @ w))
     np.testing.assert_allclose(np.asarray(total), want, rtol=1e-4, atol=1e-5)
     np.testing.assert_allclose(np.asarray(again), want * 2, rtol=1e-4, atol=1e-5)
+
+# Verify PJRT_Executable_GetCostAnalysis exposes `rime.memory_plan` across live compiled,
+# cache-hit deserialized, compile-only (deserialized topology), and zero-tensor executables.
+import base64
+from jax.experimental import serialize_executable, topologies
+
+sample_fn = jax.jit(lambda a: jnp.sin(a) + 1.0)
+with jax.default_device(RIME[0]):
+    live_arg = jax.device_put(x, RIME[0])
+    live_compiled = sample_fn.lower(live_arg).compile()
+    live_report = live_compiled.runtime_executable().cost_analysis()["rime.memory_plan"]
+    assert isinstance(live_report, str) and base64.b64decode(live_report).startswith(b"RMPL\x01\x00\x00\x00")
+
+    payload, in_tree, out_tree = serialize_executable.serialize(live_compiled)
+    cached_compiled = serialize_executable.deserialize_and_load(
+        payload, in_tree, out_tree, backend="rime_host", execution_devices=[RIME[0]]
+    )
+    cached_report = cached_compiled.runtime_executable().cost_analysis()["rime.memory_plan"]
+    assert cached_report == live_report
+
+    topo = topologies.TopologyDescription.deserialize(
+        topologies.get_attached_topology("rime_host").serialize()
+    )
+    abstract = jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=jax.sharding.SingleDeviceSharding(topo.devices[0]))
+    offline_compiled = sample_fn.lower(abstract).compile()
+    offline_report = offline_compiled.runtime_executable().cost_analysis()["rime.memory_plan"]
+    assert offline_report == live_report
+
+    direct_topo = topologies.get_topology_desc("", platform="rime_host", num_devices=2)
+    assert len(direct_topo.devices) == 2
+    assert direct_topo.devices[0].client.runtime_type == "compile_only_runtime"
+    direct_abstract = jax.ShapeDtypeStruct(
+        x.shape, x.dtype, sharding=jax.sharding.SingleDeviceSharding(direct_topo.devices[0])
+    )
+    direct_report = sample_fn.lower(direct_abstract).compile().runtime_executable().cost_analysis()["rime.memory_plan"]
+    assert direct_report == live_report
+
+    empty_compiled = jax.jit(lambda: ()).lower().compile()
+    empty_cost = empty_compiled.runtime_executable().cost_analysis()
+    empty_report = empty_cost["rime.memory_plan"]
+    # Format 1, 0 strings, 0 temporary_bytes, 0 steps, 0 tensors, 0 loops.
+    assert base64.b64decode(empty_report) == b"RMPL" + (1).to_bytes(4, "little") + bytes(5)
+    assert empty_cost["flops"] == 0.0 and empty_cost["hardware_flops"] == 0.0
+    assert empty_cost["model_flops"] == 0.0 and empty_cost["bounded_flops"] == 0.0
+    assert empty_cost["unsized_launches"] == 0.0
+
+    # Verify cost_analysis() FLOPs keys across live, cache-hit deserialized, and compile-only
+    # executables, including distinguishing remat (`jax.checkpoint`) `hardware_flops` vs `model_flops`.
+    a_small = normal((8, 16)).astype(np.float32)
+    w1_small = normal((16, 16)).astype(np.float32)
+    w2_small = normal((16, 16)).astype(np.float32)
+
+    def remat_loss(a, w1, w2):
+        @jax.checkpoint
+        def block(h):
+            return jnp.tanh(h @ w1)
+        return jnp.sum((block(a) @ w2) ** 2)
+
+    remat_fn = jax.jit(jax.value_and_grad(remat_loss, argnums=(0, 1, 2)))
+    live_remat = remat_fn.lower(
+        jax.device_put(a_small, RIME[0]),
+        jax.device_put(w1_small, RIME[0]),
+        jax.device_put(w2_small, RIME[0]),
+    ).compile()
+    remat_cost = live_remat.runtime_executable().cost_analysis()
+    dot_flops = 2.0 * 8 * 16 * 16
+    assert remat_cost["flops"] == remat_cost["hardware_flops"] == 7.0 * dot_flops, remat_cost
+    assert remat_cost["model_flops"] == 6.0 * dot_flops, remat_cost
+    assert remat_cost["bounded_flops"] == 0.0 and remat_cost["unsized_launches"] == 0.0
+
+    r_payload, r_in, r_out = serialize_executable.serialize(live_remat)
+    cached_remat = serialize_executable.deserialize_and_load(
+        r_payload, r_in, r_out, backend="rime_host", execution_devices=[RIME[0]]
+    )
+    assert cached_remat.runtime_executable().cost_analysis() == remat_cost
+
+    sd = lambda arr: jax.ShapeDtypeStruct(
+        arr.shape, arr.dtype, sharding=jax.sharding.SingleDeviceSharding(direct_topo.devices[0])
+    )
+    offline_remat = remat_fn.lower(sd(a_small), sd(w1_small), sd(w2_small)).compile()
+    assert offline_remat.runtime_executable().cost_analysis() == remat_cost
+
+    # Verify Host `Op::While` (`lax.scan` over 3 layers) reports exact 3x FLOPs.
+    ws_scan = normal((3, 16, 16)).astype(np.float32)
+    scan_fn = jax.jit(lambda a, ws: lax.scan(lambda h, w: (h @ w, None), a, ws)[0])
+    scan_cost = scan_fn.lower(
+        jax.device_put(a_small, RIME[0]), jax.device_put(ws_scan, RIME[0])
+    ).compile().runtime_executable().cost_analysis()
+    assert scan_cost["flops"] == scan_cost["hardware_flops"] == 3.0 * dot_flops, scan_cost
+    assert scan_cost["model_flops"] == 3.0 * dot_flops, scan_cost
+    assert scan_cost["bounded_flops"] == 0.0 and scan_cost["unsized_launches"] == 0.0
+
 print("JAX", jax.__version__, "ran on eight devices of", jax.devices("rime_host")[0].client.platform_version)

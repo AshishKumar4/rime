@@ -730,8 +730,25 @@ impl IntTuple {
         Self::Tuple(items)
     }
 
+    fn push_pair(mut items: Vec<IntTuple>, a: IntTuple, b: IntTuple) -> Vec<IntTuple> {
+        items.push(a);
+        items.push(b);
+        items
+    }
+
     pub fn pair(a: IntTuple, b: IntTuple) -> Self {
-        Self::Tuple(vec![a, b])
+        Self::Tuple(Self::push_pair(Vec::with_capacity(2), a, b))
+    }
+
+    /// Builds a 1-level tuple of leaf values.
+    pub fn leaves(values: &[u64]) -> Self {
+        let mut items = Vec::with_capacity(values.len());
+        let mut i = 0usize;
+        while i < values.len() {
+            items.push(Self::Leaf(values[i]));
+            i += 1;
+        }
+        Self::Tuple(items)
     }
 
     /// Top-level rank (1 for a leaf, `items.len()` for a tuple).
@@ -750,18 +767,38 @@ impl IntTuple {
         }
     }
 
+    fn size_range(items: &[Self], lo: usize, hi: usize, acc: u64) -> Result<u64, LayoutError> {
+        let len = hi - lo;
+        if len == 0 {
+            return Ok(acc);
+        }
+        if len == 1 {
+            let sub = items[lo].size()?;
+            return acc.checked_mul(sub).ok_or(LayoutError::Overflow);
+        }
+        let mid = lo + len / 2;
+        let acc = Self::size_range(items, lo, mid, acc)?;
+        Self::size_range(items, mid, hi, acc)
+    }
+
     /// Product of all leaf values.
     pub fn size(&self) -> Result<u64, LayoutError> {
         match self {
             Self::Leaf(v) => Ok(*v),
-            Self::Tuple(v) => {
-                let mut acc: u64 = 1;
-                for item in v {
-                    acc = acc.checked_mul(item.size()?).ok_or(LayoutError::Overflow)?;
-                }
-                Ok(acc)
-            }
+            Self::Tuple(v) => Self::size_range(v, 0, v.len(), 1),
         }
+    }
+
+    fn is_congruent_range(a: &[Self], b: &[Self], lo: usize, hi: usize) -> bool {
+        let len = hi - lo;
+        if len == 0 {
+            return true;
+        }
+        if len == 1 {
+            return a[lo].is_congruent(&b[lo]);
+        }
+        let mid = lo + len / 2;
+        Self::is_congruent_range(a, b, lo, mid) && Self::is_congruent_range(a, b, mid, hi)
     }
 
     /// Whether two `IntTuple` trees have identical nesting structure.
@@ -769,21 +806,31 @@ impl IntTuple {
         match (self, other) {
             (Self::Leaf(_), Self::Leaf(_)) => true,
             (Self::Tuple(a), Self::Tuple(b)) => {
-                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.is_congruent(y))
+                a.len() == b.len() && Self::is_congruent_range(a, b, 0, a.len())
             }
             _ => false,
         }
+    }
+
+    fn flatten_range(items: &[Self], lo: usize, hi: usize, out: &mut Vec<u64>) {
+        let len = hi - lo;
+        if len == 0 {
+            return;
+        }
+        if len == 1 {
+            items[lo].flatten(out);
+            return;
+        }
+        let mid = lo + len / 2;
+        Self::flatten_range(items, lo, mid, out);
+        Self::flatten_range(items, mid, hi, out);
     }
 
     /// Flattens leaves in colexicographical left-to-right order.
     pub fn flatten(&self, out: &mut Vec<u64>) {
         match self {
             Self::Leaf(v) => out.push(*v),
-            Self::Tuple(items) => {
-                for item in items {
-                    item.flatten(out);
-                }
-            }
+            Self::Tuple(items) => Self::flatten_range(items, 0, items.len(), out),
         }
     }
 }
@@ -803,7 +850,15 @@ impl Layout {
         }
         let mut s_flat = Vec::new();
         shape.flatten(&mut s_flat);
-        if s_flat.contains(&0) {
+        let mut has_zero = false;
+        let mut i = 0usize;
+        while !has_zero && i < s_flat.len() {
+            if s_flat[i] == 0 {
+                has_zero = true;
+            }
+            i += 1;
+        }
+        if has_zero {
             return Err(LayoutError::ZeroExtent);
         }
         Ok(Self { shape, stride })
@@ -827,8 +882,14 @@ impl Layout {
                 IntTuple::Leaf(flat.modes[0].stride),
             )
         } else {
-            let shapes = flat.modes.iter().map(|m| IntTuple::Leaf(m.shape)).collect();
-            let strides = flat.modes.iter().map(|m| IntTuple::Leaf(m.stride)).collect();
+            let mut shapes = Vec::with_capacity(flat.modes.len());
+            let mut strides = Vec::with_capacity(flat.modes.len());
+            let mut i = 0usize;
+            while i < flat.modes.len() {
+                shapes.push(IntTuple::Leaf(flat.modes[i].shape));
+                strides.push(IntTuple::Leaf(flat.modes[i].stride));
+                i += 1;
+            }
             Self::new(IntTuple::Tuple(shapes), IntTuple::Tuple(strides))
         }
     }
@@ -842,11 +903,12 @@ impl Layout {
         if s.len() != d.len() {
             return Err(LayoutError::CongruenceMismatch);
         }
-        let modes = s
-            .into_iter()
-            .zip(d)
-            .map(|(shape, stride)| Mode { shape, stride })
-            .collect();
+        let mut modes = Vec::with_capacity(s.len());
+        let mut i = 0usize;
+        while i < s.len() {
+            modes.push(Mode { shape: s[i], stride: d[i] });
+            i += 1;
+        }
         FlatLayout::new(modes)
     }
 
@@ -1220,5 +1282,24 @@ mod tests {
         let strided = mesh.select(&[1]).unwrap();
         assert_eq!(strided.contiguous_stride().unwrap(), Some(3));
         assert!(!strided.is_contiguous().unwrap());
+    }
+
+    #[test]
+    fn wide_int_tuple_uses_logarithmic_depth_and_preserves_left_first_overflow() {
+        let wide_a = IntTuple::Tuple(vec![IntTuple::Leaf(1); 16_384]);
+        let wide_b = IntTuple::Tuple(vec![IntTuple::Leaf(1); 16_384]);
+        assert!(wide_a.is_congruent(&wide_b));
+        assert_eq!(wide_a.size().unwrap(), 1);
+        let mut flat = Vec::new();
+        wide_a.flatten(&mut flat);
+        assert_eq!(flat.len(), 16_384);
+        assert!(flat.iter().all(|&x| x == 1));
+        // Left-first checked accumulation overflows before encountering a trailing zero.
+        let left_ovf = IntTuple::Tuple(vec![
+            IntTuple::Leaf(u64::MAX),
+            IntTuple::Leaf(2),
+            IntTuple::Leaf(0),
+        ]);
+        assert_eq!(left_ovf.size(), Err(LayoutError::Overflow));
     }
 }

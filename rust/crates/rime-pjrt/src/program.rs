@@ -84,6 +84,106 @@ pub struct Origin {
     pub names: Vec<String>,
 }
 
+/// Call-site remat provenance resolved from [`Program::origins`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RematState {
+    Original,
+    Recomputed,
+    Missing,
+}
+
+impl Origin {
+    /// Whether this origin's JAX name stack carries a `rematted_computation` scope token.
+    /// Returns `None` when the location name was stripped.
+    pub(crate) fn is_rematted(&self) -> Option<bool> {
+        let name = self.name.as_deref()?;
+        Some(
+            name.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|token| token == "rematted_computation"),
+        )
+    }
+
+    /// Resolves a composite's origin from all replaced work-op origins (`products`), keeping a
+    /// location `name` only when every replaced product resolves to the same known [`RematState`]
+    /// (`Original` or `Recomputed`). Mixed or missing product provenance clears `name` to `None` so
+    /// `model_flops` is omitted rather than guessed, while preserving `checkpoint_name` labels from
+    /// `slot_origin` plus any eliminated `extra_labels`.
+    pub(crate) fn resolve_products(
+        products: impl IntoIterator<Item = Option<Self>>,
+        slot_origin: Option<Self>,
+        extra_labels: impl IntoIterator<Item = String>,
+    ) -> Option<Self> {
+        let mut name: Option<String> = None;
+        let mut state: Option<RematState> = None;
+        let mut uniform = true;
+        let mut source: Option<(String, u64)> = None;
+        let mut saw_any = false;
+        for prod in products {
+            saw_any = true;
+            let remat = match prod.as_ref().and_then(Self::is_rematted) {
+                Some(true) => RematState::Recomputed,
+                Some(false) => RematState::Original,
+                None => RematState::Missing,
+            };
+            if remat == RematState::Missing {
+                uniform = false;
+            } else if let Some(prev) = state {
+                if prev != remat {
+                    uniform = false;
+                }
+            } else {
+                state = Some(remat);
+                name = prod.as_ref().and_then(|p| p.name.clone());
+            }
+            if source.is_none() {
+                source = prod.and_then(|p| p.source);
+            }
+        }
+        if !saw_any {
+            return slot_origin;
+        }
+        if !uniform {
+            name = None;
+        }
+        let mut names = Vec::new();
+        if let Some(slot) = slot_origin {
+            if source.is_none() {
+                source = slot.source;
+            }
+            for label in slot.names {
+                if !names.contains(&label) {
+                    names.push(label);
+                }
+            }
+        }
+        for label in extra_labels {
+            if !names.contains(&label) {
+                names.push(label);
+            }
+        }
+        let merged = Self { name, source, names };
+        (merged != Self::default()).then_some(merged)
+    }
+}
+
+impl Program {
+    /// Classifies remat provenance across `values` from `self.origins`: `Recomputed` if any value
+    /// carries a `rematted_computation` scope token, `Original` if at least one carries a
+    /// non-remat location name, and `Missing` if none carry a location name.
+    pub(crate) fn remat_state(&self, values: impl IntoIterator<Item = Value>) -> RematState {
+        let mut saw_name = false;
+        for value in values {
+            if let Some(is_remat) = self.origins.get(&value).and_then(Origin::is_rematted) {
+                if is_remat {
+                    return RematState::Recomputed;
+                }
+                saw_name = true;
+            }
+        }
+        if saw_name { RematState::Original } else { RematState::Missing }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Function {
     pub name: String,
@@ -247,7 +347,7 @@ pub enum Grouped {
 }
 
 /// Slices of a tensor, which start where another tensor has it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Gather {
     /// Where an element of the result is from, along each dimension of the operand.
     pub from: Vec<Along>,
@@ -272,7 +372,7 @@ pub struct Scatter {
 }
 
 /// Where an element is along one dimension: at the sum of what is here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Along {
     /// Which number of its start, moved so that all of the slice is inside.
     pub start: Option<usize>,
@@ -2146,6 +2246,12 @@ impl Dot {
         let a = (0..a).filter(|i| pairs().all(|(paired, _)| paired != i)).collect();
         let b = (0..b).filter(|j| pairs().all(|(_, paired)| paired != j)).collect();
         (a, b)
+    }
+
+    /// Total multiply-add count of this dot product given LHS shape `a` and result shape `to`.
+    pub(crate) fn products(&self, a: &Shape, to: &Shape) -> f64 {
+        let over = self.contract.iter().map(|(dim, _)| a.dims[*dim] as f64);
+        to.count() as f64 * over.product::<f64>()
     }
 }
 

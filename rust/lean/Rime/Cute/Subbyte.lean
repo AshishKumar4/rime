@@ -286,7 +286,7 @@ def blackwell128x4Modes (m_tiles k_sf_tiles m_stride : U64) : List layout.Mode :
     { shape := 4#u64, stride := 1#u64 },
     { shape := k_sf_tiles, stride := 512#u64 } ]
 
-private theorem blackwell128x4_crd2idx_eq (m_tiles k_sf_tiles m_stride : U64) (idx : ℕ)
+theorem blackwell128x4_crd2idx_eq (m_tiles k_sf_tiles m_stride : U64) (idx : ℕ)
     (hm : 0 < m_tiles.val) (_hk : 0 < k_sf_tiles.val) (hstr : m_stride.val = k_sf_tiles.val * 512)
     (hidx : idx < 512 * m_tiles.val * k_sf_tiles.val) :
     let ms := blackwell128x4Modes m_tiles k_sf_tiles m_stride

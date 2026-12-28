@@ -22,7 +22,7 @@ use rime_xla::wire::{ArchSuffix, DeviceTarget, ScratchZeroRegion};
 use crate::{BUILD, Error};
 use crate::compile::{Action, Compiled, Constant, Schedule, Stack, Step, Tensor, Until};
 use crate::exchange::{Exchange, Kind};
-use crate::kernel::{Code, Kernel, Launch};
+use crate::kernel::{Code, Kernel, KernelCost, Launch};
 use crate::number::Element;
 use crate::program::{
     Along, Binary, Body, Compare, Composite, Dot, Function, Gather, Grouped, Literal, Node, Op, Origin, Param, Program, Scatter,
@@ -36,7 +36,7 @@ const TOPOLOGY_DOMAIN: &str = "rime.pjrt.topology";
 const TOPOLOGY_FORMAT: u32 = 1;
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 18;
+const FORMAT: u32 = 19;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -501,7 +501,7 @@ fields!(Compiled {
 fields!(Tensor { shape, constant, space, in_workspace, origin, within });
 fields!(Origin { name, source, names });
 variants!(Constant { 0 => Literal(literal), 1 => Device });
-fields!(Step { action, reads, writes, definitions, assembling });
+fields!(Step { action, reads, writes, definitions, assembling, recomputed });
 fields!(Stack { tensor, complete, suffix });
 variants!(Action {
     0 => Define(node),
@@ -545,7 +545,8 @@ impl Serial for Arc<Kernel> {
     }
 }
 
-fields!(Kernel { name, launches, scratch, products, turns, updates, fill_inputs });
+fields!(KernelCost { hardware_flops, model_flops, bounded, exact_group, unknown_work, folded_provenance });
+fields!(Kernel { name, launches, scratch, products, turns, cost, updates, fill_inputs });
 fields!(Launch { code, args, rets, scalars, operands, results, scratch, zeroed_scratch });
 fields!(Code { symbol, target, ptx, abi, turns, repeatable });
 fields!(BufferContract { dtype, rank, dims });

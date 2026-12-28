@@ -23,6 +23,88 @@ namespace rime_cute
 variable [Division]
 set_option linter.concreteInstances false
 
+/-- [rime_cute::copy::CopySpace]
+    Source: 'crates/rime-cute/src/copy.rs'
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive copy.CopySpace where
+| Global : copy.CopySpace
+| Shared : copy.CopySpace
+| Register : copy.CopySpace
+| TensorMemory : copy.CopySpace
+
+/-- [rime_cute::copy::CopyScope]
+    Source: 'crates/rime-cute/src/copy.rs'
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive copy.CopyScope where
+| Thread : copy.CopyScope
+| Warp : copy.CopyScope
+| AsyncLeader : copy.CopyScope
+
+/-- [rime_cute::copy::CopyAtom]
+    Source: 'crates/rime-cute/src/copy.rs'
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive copy.CopyAtom where
+| TmaLoad : Std.U8 → Bool → copy.CopyAtom
+| TmaStore : Std.U8 → copy.CopyAtom
+| CpAsync : Std.U8 → Bool → copy.CopyAtom
+| LdMatrix : Std.U8 → Bool → copy.CopyAtom
+| StMatrix : Std.U8 → Bool → copy.CopyAtom
+| LdgVec : Std.U8 → copy.CopyAtom
+| StgVec : Std.U8 → copy.CopyAtom
+| Tcgen05Ld : Std.U16 → copy.CopyAtom
+| Tcgen05St : Std.U16 → copy.CopyAtom
+
+/-- [rime_cute::layout::IntTuple]
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive layout.IntTuple where
+| Leaf : Std.U64 → layout.IntTuple
+| Tuple : alloc.vec.Vec layout.IntTuple → layout.IntTuple
+
+/-- [rime_cute::layout::Layout]
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+structure layout.Layout where
+  shape : layout.IntTuple
+  stride : layout.IntTuple
+
+/-- [rime_cute::copy::TiledCopy]
+    Source: 'crates/rime-cute/src/copy.rs'
+    Visibility: public -/
+structure copy.TiledCopy where
+  atom : copy.CopyAtom
+  thr_layout : layout.Layout
+  val_layout : layout.Layout
+
+/-- [rime_cute::layout::LayoutError]
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive layout.LayoutError where
+| ZeroExtent : layout.LayoutError
+| CongruenceMismatch : layout.LayoutError
+| Overflow : layout.LayoutError
+| IndivisibleCompose : layout.LayoutError
+| InvalidComplement : layout.LayoutError
+| OutOfBounds : layout.LayoutError
+
+/-- [rime_cute::layout::Mode]
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+structure layout.Mode where
+  shape : Std.U64
+  stride : Std.U64
+
+/-- [rime_cute::layout::FlatLayout]
+    Source: 'crates/rime-cute/src/layout.rs'
+    Visibility: public -/
+structure layout.FlatLayout where
+  modes : alloc.vec.Vec layout.Mode
+
 /-- [rime_cute::copy::TmaSpecError]
     Source: 'crates/rime-cute/src/copy.rs'
     Visibility: public -/
@@ -139,31 +221,6 @@ structure copy.TmaTiledSpec where
   l2_promotion : copy.TmaL2Promotion
   oob_fill : copy.TmaOobFill
 
-/-- [rime_cute::layout::LayoutError]
-    Source: 'crates/rime-cute/src/layout.rs'
-    Visibility: public -/
-@[rime_discriminant isize]
-inductive layout.LayoutError where
-| ZeroExtent : layout.LayoutError
-| CongruenceMismatch : layout.LayoutError
-| Overflow : layout.LayoutError
-| IndivisibleCompose : layout.LayoutError
-| InvalidComplement : layout.LayoutError
-| OutOfBounds : layout.LayoutError
-
-/-- [rime_cute::layout::Mode]
-    Source: 'crates/rime-cute/src/layout.rs'
-    Visibility: public -/
-structure layout.Mode where
-  shape : Std.U64
-  stride : Std.U64
-
-/-- [rime_cute::layout::FlatLayout]
-    Source: 'crates/rime-cute/src/layout.rs'
-    Visibility: public -/
-structure layout.FlatLayout where
-  modes : alloc.vec.Vec layout.Mode
-
 /-- [rime_cute::layout::Digits]
     Source: 'crates/rime-cute/src/layout.rs' -/
 structure layout.Digits where
@@ -242,6 +299,23 @@ structure mma.TiledMma where
 structure storage.SmemStorage where
   «end» : Std.U32
   alignment : Std.U32
+
+/-- [rime_cute::subbyte::BlockScaleKind]
+    Source: 'crates/rime-cute/src/subbyte.rs'
+    Visibility: public -/
+@[rime_discriminant isize]
+inductive subbyte.BlockScaleKind where
+| MxFp8 : subbyte.BlockScaleKind
+| NvFp4 : subbyte.BlockScaleKind
+| MxFp4 : subbyte.BlockScaleKind
+| Ternary : Std.U32 → subbyte.BlockScaleKind
+
+/-- [rime_cute::subbyte::PackedLayout]
+    Source: 'crates/rime-cute/src/subbyte.rs'
+    Visibility: public -/
+structure subbyte.PackedLayout where
+  elem : subbyte.ElementBits
+  layout : layout.Layout
 
 /-- [rime_cute::swizzle::Swizzle]
     Source: 'crates/rime-cute/src/swizzle.rs'

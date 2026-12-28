@@ -133,6 +133,88 @@ theorem encode_smem_matrix_desc_val
   rw [hres, hi13, hi11, hi9]
   omega
 
+/-- Bitwise OR with `2 ^ k` equals addition whenever bit `k` of `a` is zero. -/
+theorem nat_or_pow2_eq_add (a k : ℕ) (hbit : a / 2 ^ k % 2 = 0) :
+    a ||| 2 ^ k = a + 2 ^ k := by
+  apply Nat.eq_of_testBit_eq
+  intro j
+  rw [Nat.testBit_or, Nat.testBit_two_pow]
+  by_cases hj : j = k
+  · rw [hj]
+    have hdiv : (a + 2 ^ k) / 2 ^ k = a / 2 ^ k + 1 := Nat.add_div_right a (Nat.two_pow_pos k)
+    have hmod : (a + 2 ^ k) / 2 ^ k % 2 = 1 := by rw [hdiv, Nat.add_mod, hbit]
+    rw [Nat.testBit_eq_decide_div_mod_eq, Nat.testBit_eq_decide_div_mod_eq, hbit, hmod]
+    simp
+  · simp only [Ne.symm hj, decide_false, Bool.or_false]
+    by_cases hlt : j < k
+    · rw [Nat.testBit_eq_decide_div_mod_eq, Nat.testBit_eq_decide_div_mod_eq]
+      obtain ⟨q, hq⟩ : 2 ^ j ∣ 2 ^ k := Nat.pow_dvd_pow 2 (by omega)
+      have hqeven : 2 ∣ q := by
+        have : 2 ^ (j + 1) ∣ 2 ^ k := Nat.pow_dvd_pow 2 (by omega)
+        rw [pow_succ, hq] at this
+        exact (Nat.mul_dvd_mul_iff_left (Nat.two_pow_pos j)).mp this
+      have hdiv : (a + 2 ^ k) / 2 ^ j = a / 2 ^ j + q := by
+        rw [hq, Nat.add_mul_div_left _ _ (Nat.two_pow_pos j)]
+      rw [hdiv]
+      obtain ⟨m, rfl⟩ := hqeven
+      simp [Nat.add_mul_mod_self_left]
+    · rw [Nat.testBit_eq_decide_div_mod_eq, Nat.testBit_eq_decide_div_mod_eq]
+      have hge : k + 1 ≤ j := by omega
+      obtain ⟨q, hq⟩ : 2 ^ (k + 1) ∣ 2 ^ j := Nat.pow_dvd_pow 2 hge
+      have hqpos : 1 ≤ q := by
+        rcases Nat.eq_zero_or_pos q with rfl | hp
+        · simp at hq
+        · exact hp
+      have h2j : 2 ^ j = 2 ^ k * (2 * q) := by rw [hq, Nat.pow_succ]; ring
+      have hrem_bit : (a % 2 ^ j) / 2 ^ k % 2 = 0 := by
+        have hdiv_eq : a = 2 ^ k * ((a / 2 ^ j) * (2 * q)) + a % 2 ^ j := by
+          have := Nat.div_add_mod a (2 ^ j)
+          calc a
+            _ = 2 ^ j * (a / 2 ^ j) + a % 2 ^ j := this.symm
+            _ = 2 ^ k * (2 * q) * (a / 2 ^ j) + a % 2 ^ j := by rw [h2j]
+            _ = 2 ^ k * ((a / 2 ^ j) * (2 * q)) + a % 2 ^ j := by ring
+        have h1 : a / 2 ^ k = (a / 2 ^ j) * (2 * q) + (a % 2 ^ j) / 2 ^ k := by
+          conv_lhs => rw [hdiv_eq]
+          rw [Nat.mul_add_div (Nat.two_pow_pos k)]
+        rw [h1, show (a / 2 ^ j) * (2 * q) = 2 * ((a / 2 ^ j) * q) by ring,
+          Nat.mul_add_mod] at hbit
+        exact hbit
+      have hrem_lt : a % 2 ^ j + 2 ^ k < 2 ^ j := by
+        have hk_lt : (a % 2 ^ j) / 2 ^ k < 2 * q := by
+          have : a % 2 ^ j < 2 ^ k * (2 * q) := by
+            rw [← h2j]; exact Nat.mod_lt _ (Nat.two_pow_pos j)
+          exact (Nat.div_lt_iff_lt_mul (Nat.two_pow_pos k)).mpr (by rw [Nat.mul_comm]; exact this)
+        have hk_le : (a % 2 ^ j) / 2 ^ k ≤ 2 * q - 2 := by omega
+        have hmodk : (a % 2 ^ j) % 2 ^ k < 2 ^ k := Nat.mod_lt _ (Nat.two_pow_pos k)
+        have hdecomp := Nat.div_add_mod (a % 2 ^ j) (2 ^ k)
+        have hmul : 2 ^ k * ((a % 2 ^ j) / 2 ^ k) ≤ 2 ^ k * (2 * q - 2) :=
+          Nat.mul_le_mul_left _ hk_le
+        have hmul2 : 2 ^ k * (2 * q - 2) + 2 ^ k + 2 ^ k = 2 ^ k * (2 * q) := by
+          have : 2 * q - 2 + 2 = 2 * q := by omega
+          calc 2 ^ k * (2 * q - 2) + 2 ^ k + 2 ^ k
+            _ = 2 ^ k * (2 * q - 2 + 2) := by ring
+            _ = 2 ^ k * (2 * q) := by rw [this]
+        calc a % 2 ^ j + 2 ^ k
+          _ = 2 ^ k * ((a % 2 ^ j) / 2 ^ k) + (a % 2 ^ j) % 2 ^ k + 2 ^ k := by rw [hdecomp]
+          _ < 2 ^ k * (2 * q - 2) + 2 ^ k + 2 ^ k :=
+            Nat.add_lt_add_right (Nat.add_lt_add_of_le_of_lt hmul hmodk) (2 ^ k)
+          _ = 2 ^ k * (2 * q) := hmul2
+          _ = 2 ^ j := h2j.symm
+      have hdiv : (a + 2 ^ k) / 2 ^ j = a / 2 ^ j := by
+        have hdm : a / 2 ^ j * 2 ^ j + a % 2 ^ j = a := by
+          rw [Nat.mul_comm]; exact Nat.div_add_mod a (2 ^ j)
+        have hlo : a / 2 ^ j * 2 ^ j ≤ a + 2 ^ k := by
+          calc a / 2 ^ j * 2 ^ j
+            _ ≤ a / 2 ^ j * 2 ^ j + a % 2 ^ j := Nat.le_add_right _ _
+            _ = a := hdm
+            _ ≤ a + 2 ^ k := Nat.le_add_right _ _
+        have hhi : a + 2 ^ k < (a / 2 ^ j + 1) * 2 ^ j := by
+          rw [Nat.add_mul, Nat.one_mul]
+          conv_lhs => rw [← hdm, Nat.add_assoc]
+          exact Nat.add_lt_add_left hrem_lt _
+        exact Nat.div_eq_of_lt_le hlo hhi
+      rw [hdiv]
+
 /-- The value `encode_tcgen05_smem_desc` packs: Hopper's, with version bit 46 set. -/
 theorem encode_tcgen05_smem_desc_val
     (start_addr lbo sbo : Std.U32) (base_off : Std.U8) (swz : _root_.rime_cute.swizzle.SwizzleMode) :
@@ -149,67 +231,7 @@ theorem encode_tcgen05_smem_desc_val
     decide
   have hor : (base ||| bit46).val = base.val + 2 ^ 46 := by
     rw [UScalar.val_or, hb46]
-    apply Nat.eq_of_testBit_eq
-    intro j
-    rw [Nat.testBit_or, Nat.testBit_two_pow]
-    by_cases hj : j = 46
-    · subst hj
-      have hdiv : (base.val + 2 ^ 46) / 2 ^ 46 = base.val / 2 ^ 46 + 1 := by omega
-      have hmod : (base.val + 2 ^ 46) / 2 ^ 46 % 2 = 1 := by
-        rw [hdiv, Nat.add_mod, hbit46]
-      rw [Nat.testBit_eq_decide_div_mod_eq, Nat.testBit_eq_decide_div_mod_eq, hbit46, hmod]
-      decide
-    · simp only [Ne.symm hj, decide_false, Bool.or_false]
-      by_cases hlt : j < 46
-      · rw [Nat.testBit_eq_decide_div_mod_eq, Nat.testBit_eq_decide_div_mod_eq]
-        have hd : 2 ^ j ∣ 2 ^ 46 := Nat.pow_dvd_pow 2 (by omega)
-        obtain ⟨q, hq⟩ := hd
-        have hqeven : 2 ∣ q := by
-          have : 2 ^ (j + 1) ∣ 2 ^ 46 := Nat.pow_dvd_pow 2 (by omega)
-          rw [pow_succ, hq] at this
-          exact (Nat.mul_dvd_mul_iff_left (Nat.two_pow_pos j)).mp this
-        have hdiv : (base.val + 2 ^ 46) / 2 ^ j = base.val / 2 ^ j + q := by
-          rw [hq, Nat.add_mul_div_left _ _ (Nat.two_pow_pos j)]
-        rw [hdiv]
-        obtain ⟨m, rfl⟩ := hqeven
-        simp [Nat.add_mul_mod_self_left]
-      · rw [Nat.testBit_eq_decide_div_mod_eq, Nat.testBit_eq_decide_div_mod_eq]
-        have hge : j ≥ 47 := by omega
-        have hdiv : (base.val + 2 ^ 46) / 2 ^ j = base.val / 2 ^ j := by
-          have hpow : 2 ^ 47 ∣ 2 ^ j := Nat.pow_dvd_pow 2 hge
-          obtain ⟨k, hk⟩ := hpow
-          have hkpos : 1 ≤ k := by
-            rcases Nat.eq_zero_or_pos k with rfl | hp
-            · simp at hk
-            · exact hp
-          have hrem_lt : base.val % 2 ^ j + 2 ^ 46 < 2 ^ j := by
-            have hrem46 : (base.val % 2 ^ j) / 2 ^ 46 % 2 = 0 := by
-              rw [hk]
-              have hq1 : base.val = (base.val / (2 ^ 47 * k)) * (2 ^ 47 * k) + base.val % (2 ^ 47 * k) := by
-                rw [Nat.mul_comm]; exact (Nat.div_add_mod base.val (2 ^ 47 * k)).symm
-              have hq2 : base.val / 2 ^ 46 = (base.val / (2 ^ 47 * k)) * (2 * k) + (base.val % (2 ^ 47 * k)) / 2 ^ 46 := by
-                have := congrArg (· / 2 ^ 46) hq1
-                have hmul : (base.val / (2 ^ 47 * k)) * (2 ^ 47 * k) = 2 ^ 46 * ((base.val / (2 ^ 47 * k)) * (2 * k)) := by ring
-                rw [hmul, Nat.mul_add_div (Nat.two_pow_pos 46)] at this
-                exact this
-              have hev := congrArg (· % 2) hq2
-              rw [show (base.val / (2 ^ 47 * k)) * (2 * k) = 2 * ((base.val / (2 ^ 47 * k)) * k) by ring,
-                Nat.mul_add_mod] at hev
-              omega
-            have hq3 : (base.val % 2 ^ j) / 2 ^ 46 < 2 * k := by
-              have hltj : base.val % 2 ^ j < 2 ^ 46 * (2 * k) := by
-                have : 2 ^ j = 2 ^ 46 * (2 * k) := by rw [hk]; ring
-                rw [← this]; exact Nat.mod_lt _ (Nat.two_pow_pos j)
-              exact Nat.div_lt_of_lt_mul hltj
-            have hq4 : (base.val % 2 ^ j) / 2 ^ 46 ≤ 2 * k - 2 := by omega
-            have hq5 : base.val % 2 ^ j < ((base.val % 2 ^ j) / 2 ^ 46 + 1) * 2 ^ 46 := by omega
-            have : 2 ^ j = (2 * k) * 2 ^ 46 := by rw [hk]; ring
-            omega
-          have hq : base.val + 2 ^ 46 = (base.val / 2 ^ j) * 2 ^ j + (base.val % 2 ^ j + 2 ^ 46) := by
-            rw [Nat.mul_comm, ← Nat.add_assoc, Nat.div_add_mod]
-          rw [hq, show (base.val / 2 ^ j) * 2 ^ j = 2 ^ j * (base.val / 2 ^ j) by ring,
-            Nat.mul_add_div (Nat.two_pow_pos j), Nat.div_eq_of_lt hrem_lt, Nat.add_zero]
-        rw [hdiv]
+    exact nat_or_pow2_eq_add base.val 46 hbit46
   rw [hor, hbase]
 
 private theorem pack_idesc_scaled

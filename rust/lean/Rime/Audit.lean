@@ -29,6 +29,8 @@ import Rime.Cute.Compose
 import Rime.Cute.Injective
 import Rime.Cute.Swizzle
 import Rime.Cute.Mma
+import Rime.Cute.Copy
+import Rime.Cute.Hierarchy
 import Rime.Ptx.Ir
 import Rime.Ptx.Storage
 import Rime.Ptx.Descriptors
@@ -640,6 +642,12 @@ def guarantees : List Guarantee := [
   { entry := `rime_cute.mma.MmaAtom.mma_sync,
     proof := `Rime.Cute.mma_atom_mma_sync_spec
     domain := "every MmaOperandType: MmaSync atom with m = 16, n = 8, and k * elemBits = 256" },
+  { entry := `rime_cute.mma.MmaAtom.wgmma,
+    proof := `Rime.Cute.mma_atom_wgmma_spec
+    domain := "every MmaOperandType, n, k: Wgmma atom with m = 64 and exact operand_type, n, k" },
+  { entry := `rime_cute.mma.MmaAtom.tcgen05,
+    proof := `Rime.Cute.mma_atom_tcgen05_spec
+    domain := "every MmaOperandType, cta_group, m, n, k, block_scaled: Tcgen05 atom preserving exact hardware shape and scaling metadata" },
   { entry := `rime_cute.mma.MmaAtom.threads,
     proof := `Rime.Cute.mma_atom_threads_spec
     domain := "every MmaAtom: exact participating thread count (32 for MmaSync, 128 for Wgmma/Tcgen05)" },
@@ -696,10 +704,10 @@ def guarantees : List Guarantee := [
     domain := "every FlatLayout and axis slice: mutually exclusive rightmost-suffix ZeroExtent, OutOfBounds, and Overflow characterization; Ok proj satisfies AxisProjectionOk (discharging AxisProjection.project) with exact row-major src_stride, shape, dst_stride, and codomain_size" },
   { entry := `rime_cute.layout.FlatLayout.compact_col_major,
     proof := `Rime.Cute.flat_layout_compact_col_major_spec
-    domain := "every shape slice: non-empty FlatLayoutOk with exact col-major prefix-product strides, cosize = size, and identity crd2idx on [0, size)" },
+    domain := "every shape slice: mutually exclusive first-error ZeroExtent/Overflow vs full CompactPrefixOk Ok characterization producing non-empty FlatLayoutOk ([1:0] on empty slice, else exact col-major prefix-product strides), cosize = size, and identity crd2idx on [0, size)" },
   { entry := `rime_cute.layout.FlatLayout.compact_row_major,
     proof := `Rime.Cute.flat_layout_compact_row_major_spec
-    domain := "every shape slice: non-empty FlatLayoutOk with exact row-major reverse-prefix-product strides and cosize = size" },
+    domain := "every shape slice: mutually exclusive first-error ZeroExtent/Overflow vs full CompactPrefixOk Ok characterization producing non-empty FlatLayoutOk ([1:0] on empty slice, else exact row-major reverse-prefix-product strides) and cosize = size" },
   { entry := `rime_cute.layout.FlatLayout.contiguous_stride,
     proof := `Rime.Cute.flat_layout_contiguous_stride_spec
     domain := "every FlatLayout: sound and complete — Err only on invalid layout or u64 overflow, Ok none iff no stride makes crd2idx a bijection onto multiples of s, Ok (some s) iff FlatLayoutOk, spanSum = s*(size-1), and crd2idx is a bijection [0, size) <-> {0, s, ..., (size-1)*s}" },
@@ -746,6 +754,139 @@ def guarantees : List Guarantee := [
   { entry := `rime_cute.layout.AxisProjection.project,
     proof := `Rime.Cute.axis_projection_project_spec
     domain := "every valid AxisProjectionOk and rank: panic-free exact projected rank strictly below codomain_size" },
+  { entry := `rime_cute.copy.CopyAtom.spaces,
+    proof := `Rime.Cute.copy_atom_spaces_spec
+    domain := "every CopyAtom variant: exact (source, destination) CopySpace pair" },
+  { entry := `rime_cute.copy.CopyAtom.scope,
+    proof := `Rime.Cute.copy_atom_scope_spec
+    domain := "every CopyAtom variant: exact execution CopyScope (AsyncLeader, Thread, or Warp)" },
+  { entry := `rime_cute.copy.CopyAtom.atom_threads,
+    proof := `Rime.Cute.copy_atom_atom_threads_spec
+    domain := "every CopyAtom variant: exact participating thread count (32 for Warp, 1 for Thread/AsyncLeader)" },
+  { entry := `rime_cute.copy.CopyAtom.bytes_per_thread,
+    proof := `Rime.Cute.copy_atom_bytes_per_thread_spec
+    domain := "every CopyAtom variant: none for descriptor-sized TMA, exact overflow-free per-thread bytes otherwise (bytes, matrices*4, cols_per_warp*4)" },
+  { entry := `rime_cute.layout.IntTuple.size,
+    proof := `Rime.Cute.int_tuple_size_spec
+    domain := "every IntTuple: exact leaf product on Ok, Overflow iff product > u64::MAX whenever all leaves are positive" },
+  { entry := `rime_cute.layout.IntTuple.is_congruent,
+    proof := `Rime.Cute.int_tuple_is_congruent_spec
+    domain := "every pair of IntTuples: exact structural tree congruence decision" },
+  { entry := `rime_cute.layout.IntTuple.flatten,
+    proof := `Rime.Cute.int_tuple_flatten_spec
+    domain := "every IntTuple and buffer with capacity for its leaves: appends leaves in exact left-to-right colexicographical order" },
+  { entry := `rime_cute.layout.Layout.new,
+    proof := `Rime.Cute.layout_new_spec
+    domain := "every (shape, stride) with leaf count <= Usize.max: mutually exclusive CongruenceMismatch, ZeroExtent, and Ok LayoutOk characterization" },
+  { entry := `rime_cute.layout.Layout.flatten,
+    proof := `Rime.Cute.layout_flatten_spec
+    domain := "every hierarchical Layout with leaf counts <= Usize.max: exact CongruenceMismatch/ZeroExtent/Ok FlatLayoutOk lowering preserving layoutFlatModes and exact size" },
+  { entry := `rime_cute.layout.Layout.size,
+    proof := `Rime.Cute.layout_size_spec
+    domain := "every hierarchical Layout: exact product of shape leaves with Overflow iff product > u64::MAX on positive shapes" },
+  { entry := `rime_cute.layout.Layout.cosize,
+    proof := `Rime.Cute.layout_cosize_spec
+    domain := "every hierarchical Layout with leaf counts <= Usize.max: exact CongruenceMismatch/ZeroExtent/Overflow characterization (Ok guaranteed on valid representable layouts) with exact flattened cosize" },
+  { entry := `rime_cute.layout.Layout.crd2idx,
+    proof := `Rime.Cute.layout_crd2idx_spec
+    domain := "every hierarchical Layout with leaf counts <= Usize.max and flat index: exact CongruenceMismatch/ZeroExtent/Overflow characterization (Ok guaranteed on valid representable layouts) and flattened offset strictly below cosize for all idx < size" },
+  { entry := `rime_cute.copy.TiledCopy.new,
+    proof := `Rime.Cute.tiled_copy_new_spec
+    domain := "every CopyAtom, thr_layout, val_layout: accepts iff both sizes fit u64 (exact on positive shapes)" },
+  { entry := `rime_cute.copy.TiledCopy.num_threads,
+    proof := `Rime.Cute.tiled_copy_num_threads_spec
+    domain := "every TiledCopy: exact thread count (product of thr_layout shape leaves)" },
+  { entry := `rime_cute.copy.TiledCopy.vals_per_thread,
+    proof := `Rime.Cute.tiled_copy_vals_per_thread_spec
+    domain := "every TiledCopy: exact values per thread (product of val_layout shape leaves)" },
+  { entry := `rime_cute.copy.TiledCopy.tile_elements,
+    proof := `Rime.Cute.tiled_copy_tile_elements_spec
+    domain := "every TiledCopy: exact num_threads * vals_per_thread product or Overflow" },
+  { entry := `rime_cute.copy.TiledCopy.tv_to_tile_offset,
+    proof := `Rime.Cute.tiled_copy_tv_to_tile_offset_spec
+    domain := "every TiledCopy with leaf counts <= Usize.max and (thr_idx, val_idx): exact OutOfBounds/CongruenceMismatch/ZeroExtent/Overflow characterization (Ok guaranteed on valid representable coordinates) and exact sum crd2idx(thr_layout, thr_idx) + crd2idx(val_layout, val_idx)" },
+  { entry := `rime_cute.copy.TiledCopy.is_collision_free,
+    proof := `Rime.Cute.tiled_copy_is_collision_free_spec
+    domain := "every TiledCopy with leaf and combined mode counts <= Usize.max: exact CongruenceMismatch/ZeroExtent/Overflow characterization (Ok guaranteed on valid representable layouts) and b = true iff distinct (thr_idx, val_idx) pairs map to strictly distinct tile offsets"
+    trusts := [`core.num.U64.abs_diff] },
+  { entry := `rime_cute.subbyte.PackedLayout.byte_and_bit_offset,
+    proof := `Rime.Cute.packed_layout_byte_and_bit_offset_spec
+    domain := "every PackedLayout with leaf counts <= Usize.max and flat index: exact CongruenceMismatch/ZeroExtent/Overflow characterization (Ok guaranteed on valid representable layouts), exact (byte, bit) with bit < 8 and byte*8 + bit = crd2idx*elemBits, and for every idx < size when cosize*elemBits <= u64::MAX proves storage_bytes succeeds with byte < storage_bytes"
+    runs := [`rime_cute.subbyte.PackedLayout.storage_bytes] },
+  { entry := `rime_cute.subbyte.PackedLayout.storage_bytes,
+    proof := `Rime.Cute.packed_layout_storage_bytes_spec
+    domain := "every PackedLayout with leaf counts <= Usize.max: exact CongruenceMismatch/ZeroExtent/Overflow characterization (Ok guaranteed on valid layouts with cosize*elemBits <= u64::MAX) and exact ceil(cosize * elemBits / 8) byte footprint" },
+  { entry := `rime_cute.swizzle.SwizzleMode.bytes,
+    proof := `Rime.Cute.swizzle_mode_bytes_spec
+    domain := "every SwizzleMode: exact byte span (0, 32, 64, 128)" },
+  { entry := `rime_cute.swizzle.SwizzleMode.swizzle,
+    proof := `Rime.Cute.swizzle_mode_swizzle_spec
+    domain := "every SwizzleMode: exact valid SwizzleOk hardware swizzle descriptor" },
+  { entry := `rime_cute.swizzle.SwizzleMode.apply,
+    proof := `Rime.Cute.swizzle_mode_apply_spec
+    domain := "every SwizzleMode and 32-bit offset: exact 32-bit swizzle involution" },
+  { entry := `rime_cute.swizzle.box_address,
+    proof := `Rime.Cute.box_address_spec
+    domain := "every SwizzleMode and 32-bit box coordinates whose linear offset fits u32: exact swizzled address and involution recovery" },
+  { entry := `rime_cute.swizzle.encode_tcgen05_smem_desc_abs,
+    proof := `Rime.Ptx.encode_tcgen05_smem_desc_abs_spec
+    domain := "every Blackwell K96 absolute-leading tcgen05 descriptor: NV.Async.Wgmma.Desc.decode recovers exact fields with version 0b001, absolute bit 52 = 1, and matching swizzle code" },
+  { entry := `rime_cute.subbyte.ElementBits.elems_per_byte,
+    proof := `Rime.Cute.element_bits_elems_per_byte_spec
+    domain := "every ElementBits: exact packing factor (elems_per_byte * bits = 8 for sub-byte, 1 for >=8-bit)" },
+  { entry := `rime_cute.subbyte.ElementBits.whole_bytes,
+    proof := `Rime.Cute.element_bits_whole_bytes_spec
+    domain := "every ElementBits: none iff bits < 8, exact some (bits / 8) otherwise" },
+  { entry := `rime_cute.subbyte.BlockScaleKind.elem_bits,
+    proof := `Rime.Cute.block_scale_kind_elem_bits_spec
+    domain := "every BlockScaleKind: exact hardware code element width" },
+  { entry := `rime_cute.subbyte.BlockScaleKind.scale_group_size,
+    proof := `Rime.Cute.block_scale_kind_scale_group_size_spec
+    domain := "every BlockScaleKind: exact hardware scale group size (32 for MXFP8/MXFP4, 16 for NVFP4, group_size for Ternary)" },
+  { entry := `rime_cute.subbyte.PackedLayout.new,
+    proof := `Rime.Cute.packed_layout_new_spec
+    domain := "every (ElementBits, Layout): exact PackedLayout constructor" },
+  { entry := `rime_cute.subbyte.blackwell_scale_factor_layout_128x4,
+    proof := `Rime.Cute.blackwell_scale_factor_layout_128x4_spec
+    domain := "every (m_tiles, k_sf_tiles): exact ZeroExtent/Overflow characterization; Ok produces valid hierarchical LayoutOk whose flattened 5 modes match blackwell128x4Modes and agree pointwise with blockScaleOffsetNat" },
+  { entry := `rime_cute.layout.Layout.from_flat,
+    proof := `Rime.Cute.layout_from_flat_spec
+    domain := "every FlatLayout: ZeroExtent iff not FlatLayoutOk; Ok produces valid LayoutOk preserving flat.modes verbatim (or [1:0] when empty)" },
+  { entry := `rime_cute.layout.Layout.col_major,
+    proof := `Rime.Cute.layout_col_major_spec
+    domain := "every extent slice: mutually exclusive first-error ZeroExtent/Overflow vs full CompactPrefixOk Ok characterization producing valid LayoutOk ([1:0] on empty slice, else col-major strides), cosize = size, and identity crd2idx on [0, size)" },
+  { entry := `rime_cute.layout.Layout.row_major,
+    proof := `Rime.Cute.layout_row_major_spec
+    domain := "every extent slice: mutually exclusive first-error ZeroExtent/Overflow vs full CompactPrefixOk Ok characterization producing valid LayoutOk ([1:0] on empty slice, else reverse-prefix-product row-major strides) and cosize = size" },
+  { entry := `rime_cute.layout.Layout.rank,
+    proof := `Rime.Cute.layout_rank_spec
+    domain := "every hierarchical Layout: exact top-level rank (1 for Leaf, child count for Tuple)" },
+  { entry := `rime_cute.layout.IntTuple.leaves,
+    proof := `Rime.Cute.int_tuple_leaves_spec
+    domain := "every u64 slice: exact 1-level IntTuple.Tuple of Leaf values preserving elements verbatim" },
+  { entry := `rime_cute.layout.Layout.coalesce,
+    proof := `Rime.Cute.layout_coalesce_spec
+    domain := "every hierarchical Layout with leaf counts <= Usize.max: Err CongruenceMismatch on mismatched leaf counts, Err ZeroExtent on zero shape leaves, Err Overflow only when total size > u64::MAX; Ok produces valid LayoutOk preserving size, cosize, and pointwise crd2idx on [0, size)"
+    trusts := [`core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+      `core.option.Option.Insts.CoreCmpPartialEqOption.eq.match_1] },
+  { entry := `rime_cute.layout.Layout.complement,
+    proof := `Rime.Cute.layout_complement_spec
+    domain := "every hierarchical Layout (leaf counts <= Usize.max, flat modes < Usize.max) and cotarget: rejects mismatched leaf counts (CongruenceMismatch) and zero shape leaves (ZeroExtent), and on matched positive shape leaves returns InvalidComplement/Overflow or Ok valid LayoutOk satisfying exact DisjointTiling bijection and spanSum+1 = posModeSize*size(comp) >= cotarget"
+    trusts := [`core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+      `core.option.Option.Insts.CoreCmpPartialEqOption.eq.match_1] },
+  { entry := `rime_cute.layout.Layout.logical_product,
+    proof := `Rime.Cute.layout_logical_product_spec
+    domain := "every hierarchical Layout self and tiler within room bounds: on Ok, valid LayoutOk with flat modes self ++ repModes satisfying exact complement, composition, and disjoint tile-offset laws"
+    trusts := [`core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+      `core.option.Option.Insts.CoreCmpPartialEqOption.eq.match_1] },
+  { entry := `rime_cute.layout.Layout.contiguous_stride,
+    proof := `Rime.Cute.layout_contiguous_stride_spec
+    domain := "every hierarchical Layout with leaf counts <= Usize.max: sound and complete strided-bijection characterization (Err only on mismatched leaf counts, zero shape leaves, or u64 overflow)" },
+  { entry := `rime_cute.layout.Layout.is_contiguous,
+    proof := `Rime.Cute.layout_is_contiguous_spec
+    domain := "every hierarchical Layout with leaf counts <= Usize.max: sound and complete unit-stride bijection characterization onto [0, size) (Err only on mismatched leaf counts, zero shape leaves, or u64 overflow)"
+    trusts := [`core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+      `core.option.Option.Insts.CoreCmpPartialEqOption.eq.match_1] },
   -- Stage 4 direct PTX codegen (`rime-ptx::codegen`): bitfield encoders, legalizer, reduction, TMA & wire codecs.
   { entry := `rime_cute.swizzle.Swizzle.apply_u64,
     proof := `Rime.Ptx.swizzle_addresses
@@ -985,7 +1126,7 @@ def guarantees : List Guarantee := [
     domain := "every ChunkedRecurrenceConfig: panic-free barrier header and TMEM slot, ring stages, Gram matrix and decays in order, key and value tile bytes, total exactly chunkedSmemBytesMin" },
   { entry := `rime_ptx.codegen.recurrence.plan.derive_chunk_bwd_smem_layout,
     proof := `Rime.Ptx.derive_chunk_bwd_smem_layout_spec
-    domain := "every is_wy_key, decay, delta_rule, chunk_size, key_dim and value_block: panic-free exact 1024B-aligned SMEM layout and exact prefix-sum disjoint offsets for chunked GDN/KDA/SSD backward" },
+    domain := "every is_wy_key, decay, delta_rule, chunk_size, key_dim and value_block: panic-free exact SMEM layout, 1024B-aligned for ChunkBwdDqDh and 128B-aligned for ChunkBwdWyKey, and exact prefix-sum disjoint offsets for chunked GDN/KDA/SSD backward" },
   { entry := `rime_ptx.codegen.recurrence.plan.derive_staged_step_smem_layout,
     proof := `Rime.Ptx.derive_staged_step_smem_layout_spec
     domain := "every decay, key_dim, value_dim, conv_width, state_elem_bytes and hist_elem_bytes: panic-free exact disjoint vector/history/state offsets, 16B alignment and 1024B total SMEM alignment for RecurrentStepStaged" },
@@ -995,6 +1136,9 @@ def guarantees : List Guarantee := [
   { entry := `rime_ptx.codegen.recurrence.plan.derive_recurrence_plan,
     proof := `Rime.Ptx.derive_recurrence_plan_sound
     domain := "every RecurrencePlanRequest and NvidiaTargetFacts: panic-free end-to-end RecurrencePlanOk across chunkwise (any T, its last chunk a tail; Dv%Vb=0, K+V TMA swizzle legality, exact SMEM/TMEM, dtype/family tile legality), chunked backward (DqDh & WyKey vq held-sum), single-step, state-pool decode, backward and arbitrary-width conv1d" },
+  { entry := `rime_ptx.codegen.recurrence.plan.derive_recurrence_plan_mode,
+    proof := `Rime.Ptx.derive_recurrence_plan_mode_sound
+    domain := "every RecurrencePlanRequest, NvidiaTargetFacts and striped mode: panic-free end-to-end RecurrencePlanOk in that mode, a ChunkBwdWyKey launch's exact SMEM its striped or whole-key layout's (residentBytes), 128B-aligned, every other kind's as derive_recurrence_plan certifies it" },
   { entry := `rime_ptx.codegen.tma.validate_tma_tiled_spec,
     proof := `Rime.Ptx.validate_tma_tiled_spec_sound
     domain := "every TmaTiledSpec, TargetSm and optional global address: panic-free; accepted descriptor satisfies TMA target support, non-zero req_align-aligned global address, canonical unused slots, active dim/box/stride bounds with req_align-aligned strides, and aligned swizzle-bounded inner box bytes"

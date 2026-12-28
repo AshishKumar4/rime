@@ -305,4 +305,92 @@ theorem swizzle_mode_desc_code_roundtrip (m : swizzle.SwizzleMode) :
     change ok swizzle.SwizzleMode.B128 ⦃ m' => m' = swizzle.SwizzleMode.B128 ⦄
     rw [WP.spec_ok]
 
+/-- Byte span of a hardware `SwizzleMode` (`0` for `None`, `32`/`64`/`128` for `B32`/`B64`/`B128`). -/
+def swizzleModeBytesNat : swizzle.SwizzleMode → ℕ
+  | .None => 0
+  | .B32 => 32
+  | .B64 => 64
+  | .B128 => 128
+
+/-- Canonical `Swizzle` descriptor associated with each hardware `SwizzleMode`. -/
+def swizzleModeSwizzle : swizzle.SwizzleMode → swizzle.Swizzle
+  | .None => swizzle.Swizzle.NONE
+  | .B32 => swizzle.Swizzle.B32
+  | .B64 => swizzle.Swizzle.B64
+  | .B128 => swizzle.Swizzle.B128
+
+theorem swizzleModeSwizzle_ok (m : swizzle.SwizzleMode) : SwizzleOk (swizzleModeSwizzle m) := by
+  cases m with
+  | None => simp only [swizzleModeSwizzle, swizzle.Swizzle.NONE, SwizzleOk]; refine ⟨by decide, by decide, by decide⟩
+  | B32 => simp only [swizzleModeSwizzle, swizzle.Swizzle.B32, SwizzleOk]; refine ⟨by decide, by decide, by decide⟩
+  | B64 => simp only [swizzleModeSwizzle, swizzle.Swizzle.B64, SwizzleOk]; refine ⟨by decide, by decide, by decide⟩
+  | B128 => simp only [swizzleModeSwizzle, swizzle.Swizzle.B128, SwizzleOk]; refine ⟨by decide, by decide, by decide⟩
+
+@[step]
+theorem swizzle_mode_bytes_spec (m : swizzle.SwizzleMode) :
+    swizzle.SwizzleMode.bytes m ⦃ b => b.val = swizzleModeBytesNat m ⦄ := by
+  cases m <;> simp [swizzle.SwizzleMode.bytes, swizzleModeBytesNat, WP.spec_ok]
+
+@[step]
+theorem swizzle_mode_swizzle_spec (m : swizzle.SwizzleMode) :
+    swizzle.SwizzleMode.swizzle m ⦃ s => s = swizzleModeSwizzle m ∧ SwizzleOk s ⦄ := by
+  have hok := swizzleModeSwizzle_ok m
+  cases m <;> (unfold swizzle.SwizzleMode.swizzle; rw [WP.spec_ok]; exact ⟨rfl, hok⟩)
+
+/-- `SwizzleMode::apply` computes the exact 32-bit hardware swizzle involution for every `SwizzleMode`. -/
+theorem swizzle_mode_apply_spec (m : swizzle.SwizzleMode) (x : U32) :
+    swizzle.SwizzleMode.apply m x ⦃ y =>
+      let s := swizzleModeSwizzle m
+      y.val = swizzleNat s.bits.val s.base.val s.shift.val x.val ∧
+      swizzleNat s.bits.val s.base.val s.shift.val y.val = x.val ⦄ := by
+  unfold swizzle.SwizzleMode.apply
+  apply WP.spec_bind (swizzle_mode_swizzle_spec m)
+  rintro s ⟨rfl, hok⟩
+  apply WP.spec_mono (swizzle_apply_u32_spec (swizzleModeSwizzle m) hok x)
+  intro y ⟨_, h32⟩
+  exact h32 (by
+    cases m with
+    | None => simp only [swizzleModeSwizzle, swizzle.Swizzle.NONE]; decide
+    | B32 => simp only [swizzleModeSwizzle, swizzle.Swizzle.B32]; decide
+    | B64 => simp only [swizzleModeSwizzle, swizzle.Swizzle.B64]; decide
+    | B128 => simp only [swizzleModeSwizzle, swizzle.Swizzle.B128]; decide)
+
+/-- `box_address` computes the exact swizzled TMA box byte address `swizzle(base_addr + row * max(row_bytes, span) + byte)`
+whenever the unswizzled byte offset fits `u32`, and applying the same swizzle recovers that linear offset. -/
+theorem box_address_spec (m : swizzle.SwizzleMode) (base_addr row row_bytes byte : U32)
+    (hfit : base_addr.val + row.val * max row_bytes.val (swizzleModeBytesNat m) + byte.val ≤ U32.max) :
+    swizzle.box_address m base_addr row row_bytes byte ⦃ addr =>
+      let s := swizzleModeSwizzle m
+      let lin := base_addr.val + row.val * max row_bytes.val (swizzleModeBytesNat m) + byte.val
+      addr.val = swizzleNat s.bits.val s.base.val s.shift.val lin ∧
+      swizzleNat s.bits.val s.base.val s.shift.val addr.val = lin ⦄ := by
+  unfold swizzle.box_address
+  apply WP.spec_bind (swizzle_mode_bytes_spec m)
+  intro span hspan
+  have hapart : (if row_bytes > span then ok row_bytes else ok span) ⦃ apart =>
+      apart.val = max row_bytes.val (swizzleModeBytesNat m) ⦄ := by
+    by_cases hgt : row_bytes > span
+    · simp only [hgt, ↓reduceIte, WP.spec_ok]
+      have hlt : span.val < row_bytes.val := (UScalar.lt_equiv span row_bytes).mp hgt
+      rw [hspan] at hlt; omega
+    · simp only [hgt, ↓reduceIte, WP.spec_ok]
+      have hle : row_bytes.val ≤ span.val := by
+        have := mt (UScalar.lt_equiv span row_bytes).mpr hgt; omega
+      rw [hspan] at hle ⊢; omega
+  apply WP.spec_bind hapart
+  intro apart hap
+  have hmul : row.val * apart.val ≤ U32.max := by rw [hap]; omega
+  apply WP.spec_bind (U32.mul_spec hmul); intro i hi
+  have hadd1 : base_addr.val + i.val ≤ U32.max := by rw [hi, hap]; omega
+  apply WP.spec_bind (U32.add_spec hadd1); intro i1 hi1
+  have hadd2 : i1.val + byte.val ≤ U32.max := by rw [hi1, hi, hap]; omega
+  apply WP.spec_bind (U32.add_spec hadd2); intro i2 hi2
+  apply WP.spec_mono (swizzle_mode_apply_spec m i2)
+  intro addr haddr
+  have hlin : i2.val = base_addr.val + row.val * max row_bytes.val (swizzleModeBytesNat m) + byte.val := by
+    rw [hi2, hi1, hi, hap]
+  dsimp only at haddr ⊢
+  rw [← hlin]
+  exact haddr
+
 end Rime.Cute

@@ -24,7 +24,7 @@ use crate::compile::Target;
 use crate::exchange::reduced_as;
 use crate::flat::{constants, counted, steady, turns};
 use crate::number::Element;
-use crate::program::{Binary, Body, Dot, Node, Op, Program, Shape, Value};
+use crate::program::{Binary, Body, Node, Op, Program, Shape, Value};
 use crate::sharding::{Axis, Grid, Sharding};
 
 /// The axes, by their numbers in the grid, over which each dimension of a tensor is split. Neighbouring parts are next
@@ -927,7 +927,7 @@ impl Reader<'_> {
                 let types = crate::composed::device_dot_types(dot, [a.element, b.element, to.element]);
                 let matrix = crate::kernel::tensor_arithmetic(dot, types)
                     .then(|| dot.batch.len()..a.dims.len() - dot.contract.len());
-                (products(dot, a, to), matrix)
+                (dot.products(a, to), matrix)
             }
             _ => (0.0, None),
         };
@@ -957,11 +957,6 @@ pub(super) fn own_axes(sharding: &Sharding, manual: &[Axis], grid: &Grid) -> Hel
     let dims = sharding.dims.iter().map(|dim| axes(&dim.axes)).collect();
     let shares = axes(&sharding.unreduced).into_iter().map(|axis| (axis, Binary::Add)).collect();
     Held { dims, shares }
-}
-
-fn products(dot: &Dot, a: &Shape, to: &Shape) -> f64 {
-    let over = dot.contract.iter().map(|(dim, _)| a.dims[*dim] as f64);
-    to.count() as f64 * over.product::<f64>()
 }
 
 // --- costs --------------------------------------------------------------------------------------
