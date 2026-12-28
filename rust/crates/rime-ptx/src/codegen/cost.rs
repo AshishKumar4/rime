@@ -63,7 +63,7 @@ use crate::codegen::rows::plan::{
 };
 use crate::codegen::rows::pointwise::{
     MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions, mhc_collapsed_vec_elems,
-    mhc_stream_mix_vec_elems, mixed_sources_est_regs, validate_mixed_sources_plan_with_options,
+    mhc_stream_mix_vec_elems, mixed_sources_est_regs, validate_mixed_sources_layout,
 };
 use crate::codegen::rows::quantize::{
     RouterGroupScore, RouterOptions, RouterScore, router_warp_grouped,
@@ -4591,7 +4591,7 @@ fn row_launch_work(
             Ok((work, programs, plan.threads_per_block, plan.smem_bytes, live_regs))
         }
         RowPriceSpec::MixedSources(spec, opts) => {
-            let plan = validate_mixed_sources_plan_with_options(spec, opts, *facts)?;
+            let (plan, layout) = validate_mixed_sources_layout(spec, opts, *facts)?;
             let elem = f64::from(spec.io_dtype.element_bytes());
             let s = f64::from(spec.sources);
             let explicit_s = f64::from(spec.sources - u32::from(opts.last_partial));
@@ -4602,8 +4602,12 @@ fn row_launch_work(
             let table_folded = opts.is_table_folded();
             let tr = f64::from(opts.table_rows);
             let active_knots = tr.clamp(1.0, 2.0);
+            let fast_r1 = layout.fast_r1_cols > 0
+                && cols <= layout.fast_r1_cols
+                && cols.is_multiple_of(4);
             let programs = if opts.backward && table_folded {
-                i64::from(derive_persistent_ctas(rows, plan.warps_per_block, 1, *facts)?)
+                let mult = if opts.table_rows == 1 { 2u32 } else { 1u32 };
+                i64::from(rows.min(facts.multiprocessors.saturating_mul(mult)).max(1))
             } else {
                 i64::from(rows)
             };
@@ -4667,8 +4671,15 @@ fn row_launch_work(
                 } else {
                     elems * 4.0 * s + if is_anchored { elems * 4.0 * s } else { 0.0 }
                 };
-                let reread = elems * elem * src_io_tensors + table_l2 + cot_reads * s;
+                let reread = if fast_r1 {
+                    (if layout.has_v_cache { 0.0 } else { elems * elem * src_io_tensors })
+                        + (if layout.has_cot_cache { 0.0 } else { cot_reads * s })
+                        + (if is_anchored { elems * 4.0 * s } else { 0.0 })
+                } else {
+                    elems * elem * src_io_tensors + table_l2 + cot_reads * s
+                };
                 let red_per_s = 3.0 + f64::from(u8::from(is_anchored)) + f64::from(u8::from(opts.emit_stream));
+                let red_passes = if fast_r1 { 2.0 } else { red_per_s * s };
                 let conv = if elem < 4.0 {
                     elems * (2.0 * src_io_tensors + if spec.shifted { if opts.emit_stream { 2.0 } else { 1.0 } } else { 0.0 })
                 } else {
@@ -4679,7 +4690,7 @@ fn row_launch_work(
                 } else {
                     0.0
                 };
-                (db, reread, red_per_s * s, elems * (9.0 * s + 4.0) + extra_ops, r * (s * 64.0 + tr * 16.0), conv)
+                (db, reread, red_passes, elems * (9.0 * s + 4.0) + extra_ops, r * (s * 64.0 + tr * 16.0), conv)
             };
             let work = Work {
                 device_bytes,
@@ -6425,6 +6436,52 @@ mod tests {
         assert!(
             w_tbl_fwd.device_bytes < w_mat_fwd.device_bytes,
             "table-folded mixed_sources must cut device traffic vs materialized tables"
+        );
+        let ms_fast_r1 = MixedSourcesSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            kind: crate::codegen::rows::plan::MixedSourcesKind::Anchored,
+            sources: 6,
+            scaled: true,
+            has_known: true,
+            has_valid: true,
+            shifted: true,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 0,
+            row_width_hint: 2048,
+        };
+        let ms_fast_r1_opts = MixedSourcesOptions {
+            backward: true,
+            last_partial: true,
+            emit_stream: true,
+            table_rows: 1,
+            want_dweights: false,
+            fixed_scores_cols: 4,
+            stream_f32: true,
+        };
+        let chosen_r1 = cheapest_row_spec(
+            RowPriceSpec::MixedSources(ms_fast_r1, ms_fast_r1_opts),
+            131072,
+            2048,
+            &sm103,
+        )
+        .unwrap();
+        let (plan_r1, layout_r1) = validate_mixed_sources_layout(
+            MixedSourcesSpec { threads_per_block: chosen_r1.requested_threads(), ..ms_fast_r1 },
+            ms_fast_r1_opts,
+            sm103,
+        )
+        .unwrap();
+        assert!(
+            chosen_r1.requested_threads() == 256
+                && plan_r1.min_cta_per_sm >= 2
+                && layout_r1.has_cot_cache
+                && layout_r1.has_v_cache,
+            "B300 fast_r1 must pick 256-thread 2-CTA/SM cached layout, got tpb={} min_cta={} smem={}",
+            chosen_r1.requested_threads(),
+            plan_r1.min_cta_per_sm,
+            plan_r1.total_smem_bytes,
         );
         let bq_g4 = cheapest_row_spec(
             RowPriceSpec::BlockQuantize {

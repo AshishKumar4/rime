@@ -391,6 +391,52 @@ pub(crate) fn emit_results_store(
 }
 
 /// 128-bit shared-memory load into `4` (F32) or `8` (BF16/FP16) f32 registers.
+/// 64-bit (`Bf16`/`F16`) or 128-bit (`F32`) SMEM load of 4 elements into `dsts[0..4]` f32 registers.
+pub fn emit_4elem_smem_load_to_f32(
+    body: &mut Vec<String>,
+    dsts: &[&str],
+    saddr_u32: &str,
+    io_dtype: ReductionIoDType,
+) {
+    match io_dtype {
+        ReductionIoDType::F32 => {
+            body.push(format!(
+                "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{saddr_u32}];",
+                dsts[0], dsts[1], dsts[2], dsts[3]
+            ));
+        }
+        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
+            body.push(format!(
+                "ld.shared.v2.b32 {{%b_vp0, %b_vp1}}, [{saddr_u32}];"
+            ));
+            emit_unpack_b32s_to_f32s(body, &["%b_vp0", "%b_vp1"], dsts, io_dtype);
+        }
+    }
+}
+
+/// 64-bit (`Bf16`/`F16`) or 128-bit (`F32`) SMEM store of 4 f32 registers `srcs[0..4]`.
+pub fn emit_4elem_smem_store_from_f32(
+    body: &mut Vec<String>,
+    saddr_u32: &str,
+    srcs: &[&str],
+    io_dtype: ReductionIoDType,
+) {
+    match io_dtype {
+        ReductionIoDType::F32 => {
+            body.push(format!(
+                "st.shared.v4.f32 [{saddr_u32}], {{{}, {}, {}, {}}};",
+                srcs[0], srcs[1], srcs[2], srcs[3]
+            ));
+        }
+        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
+            emit_pack_f32s_to_b32s(body, &["%b_vp0", "%b_vp1"], srcs, io_dtype);
+            body.push(format!(
+                "st.shared.v2.b32 [{saddr_u32}], {{%b_vp0, %b_vp1}};"
+            ));
+        }
+    }
+}
+
 pub fn emit_v4_smem_load_to_f32(
     body: &mut Vec<String>,
     dsts: &[&str],

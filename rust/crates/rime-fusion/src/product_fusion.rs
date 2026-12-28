@@ -247,13 +247,6 @@ pub fn fuse_products(
             out.push(rep);
             continue;
         }
-        if let Some(rep) = prune_dead_hook_outputs(graph, index, node)
-            && admit(&rep)
-        {
-            claimed.insert(node.id);
-            out.push(rep);
-            continue;
-        }
         let (mut mm, require_hook) = match &node.op {
             Op::Dot(dims) => match match_dense_matmul(graph, node.id, dims) {
                 Some(mm) => (mm, false),
@@ -1493,113 +1486,6 @@ fn reuse_add_operand(
         attrs: kept,
         operands: node.operands.iter().map(bind).collect(),
         results: vec![bind(&result)],
-        estimated_saved_seconds: 0.0,
-        model_flops: 0.0,
-        hardware_flops: 0.0,
-    })
-}
-
-/// Prunes dead tuple outputs (and any dead SSA nodes / epilogue sides they alone read) from
-/// multi-output hooked `rime.gemm` / `rime.grouped_gmm` composites (e.g. forward-only remat
-/// `rounded_gated` dropping unused `(gate, up)` stores or backward recompute dropping unused
-/// `hidden` + SiLU).
-fn prune_dead_hook_outputs(
-    graph: &Graph,
-    index: &GraphIndex,
-    node: &crate::ir::Node,
-) -> Option<Replacement> {
-    let Op::Composite { name, version: 1, attrs } = &node.op else { return None };
-    if !matches!(name.as_str(), "rime.gemm" | "rime.grouped_gmm") || node.results.len() <= 1 {
-        return None;
-    }
-    let keep: Vec<bool> = node
-        .results
-        .iter()
-        .map(|&v| !index.users_of(v).is_empty() || index.is_graph_output(v))
-        .collect();
-    let live_count = keep.iter().filter(|&&k| k).count();
-    if live_count == 0 || live_count == node.results.len() {
-        return None;
-    }
-    // `acc_in` accumulates strictly into primary output 0 (`gemm/hooked.rs`); never drop
-    // output 0 while `accumulate` or `inplace` is active.
-    if !keep[0]
-        && attrs.iter().any(|(k, v)| {
-            matches!((k.as_str(), v), ("accumulate" | "inplace", AttrVal::Bool(true)))
-        })
-    {
-        return None;
-    }
-    let text = attrs.iter().find_map(|(k, v)| match (k.as_str(), v) {
-        ("hook", AttrVal::Str(t)) => Some(t),
-        _ => None,
-    })?;
-    let program = HookProgram::parse(text).ok()?;
-    if program.outputs().len() != node.results.len() {
-        return None;
-    }
-    let (pruned, kept_sides) = program.prune_outputs(&keep).ok()?;
-    // Compute epilogue side operand slice (immediately before trailing `first`, `scatter`, and prologue sides).
-    let mut trailing = 0usize;
-    for (k, v) in attrs {
-        match (k.as_str(), v) {
-            ("first" | "scatter", AttrVal::Bool(true)) => trailing += 1,
-            ("prologue_a" | "prologue_b", AttrVal::Str(t)) => {
-                trailing += HookProgram::parse(t).ok()?.sides().len();
-            }
-            _ => {}
-        }
-    }
-    let n_ep_sides = program.sides().len();
-    let ep_end = node.operands.len().checked_sub(trailing)?;
-    let ep_start = ep_end.checked_sub(n_ep_sides)?;
-    let mut kept_operands = Vec::with_capacity(node.operands.len() - (n_ep_sides - kept_sides.len()));
-    let bind = |&v| {
-        let shape = graph.value_shape(v);
-        SlotShape::bound(v, shape.dtype, shape.dims.clone())
-    };
-    for v in &node.operands[..ep_start] {
-        kept_operands.push(bind(v));
-    }
-    for &s_idx in &kept_sides {
-        kept_operands.push(bind(&node.operands[ep_start + s_idx]));
-    }
-    for v in &node.operands[ep_end..] {
-        kept_operands.push(bind(v));
-    }
-    let kept_results: Vec<SlotShape> = node
-        .results
-        .iter()
-        .zip(keep.iter().copied())
-        .filter_map(|(v, live)| live.then(|| bind(v)))
-        .collect();
-    let out0_dtype_tag = match kept_results[0].dtype {
-        Dtype::F32 => Some("f32"),
-        Dtype::Bf16 => Some("bf16"),
-        Dtype::F16 => Some("f16"),
-        Dtype::F8E4M3Fn => Some("f8e4m3"),
-        _ => None,
-    };
-    let mut new_attrs = Vec::with_capacity(attrs.len());
-    for (k, v) in attrs {
-        if k == "hook" {
-            new_attrs.push((k.clone(), AttrVal::Str(pruned.canonical())));
-        } else if k == "output_dtype"
-            && let Some(tag) = out0_dtype_tag
-            && matches!(v, AttrVal::Str(s) if matches!(s.as_str(), "f32" | "bf16" | "f16" | "f8e4m3"))
-        {
-            new_attrs.push((k.clone(), AttrVal::Str(tag.to_owned())));
-        } else {
-            new_attrs.push((k.clone(), v.clone()));
-        }
-    }
-    Some(Replacement {
-        anchor: node.id,
-        replaced_nodes: vec![node.id],
-        composite_name: name.clone(),
-        attrs: new_attrs,
-        operands: kept_operands,
-        results: kept_results,
         estimated_saved_seconds: 0.0,
         model_flops: 0.0,
         hardware_flops: 0.0,

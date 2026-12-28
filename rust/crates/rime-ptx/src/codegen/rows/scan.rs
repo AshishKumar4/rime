@@ -8,7 +8,7 @@ use crate::codegen::abi::{
 };
 use crate::codegen::certify::EmitError;
 use crate::codegen::ratchet::Emitter;
-use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
+use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, align_up};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::plan::{
@@ -36,11 +36,21 @@ pub fn emit_top_k_mask_ptx(spec: TopKMaskSpec) -> Result<GeneratedKernel, EmitEr
     emit_top_k_mask_ptx_with_facts(spec, facts)
 }
 
+const RADIX_KEY_CACHE_ELEMS: u32 = 8192;
+
 fn plan_top_k_mask_inner(
     spec: TopKMaskSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
-    let plan = validate_top_k_mask_spec(spec, facts)?;
+    let mut plan = validate_top_k_mask_spec(spec, facts)?;
+    if !spec.emit_indices && !spec.emit_values && spec.mask_output {
+        let cand_off = plan.reduce_scratch_bytes + 8352;
+        let with_cache = align_up(cand_off + RADIX_KEY_CACHE_ELEMS * 4, 128);
+        if with_cache <= facts.max_smem_bytes {
+            plan.total_smem_bytes = with_cache;
+            plan.stage_smem_bytes = with_cache - plan.reduce_scratch_bytes;
+        }
+    }
     let threads = plan.threads_per_block;
     let top_k = spec.top_k;
     let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
@@ -512,11 +522,14 @@ fn emit_top_k_mask_radix_ptx(
     // indexed via `tid * slots_per_thread + slot`, statically race-free for every legal CTA width.
     let slots_per_thread = (2048 / threads).max(1);
 
+    let has_key_cache =
+        spec.mask_output && plan.total_smem_bytes >= cand_off + RADIX_KEY_CACHE_ELEMS * 4;
     let spec_key = format!(
-        "rime_rows_topk_radix_k{top_k}_{}{}{}{}_{}",
+        "rime_rows_topk_radix_k{top_k}_{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if spec.has_keep { "_keep" } else { "" },
         if spec.mask_output { "_u8" } else { "" },
+        if has_key_cache { "_kc8k" } else { "" },
         if spec.uses_pdl { "_pdl" } else { "" },
         arch,
     );
@@ -584,6 +597,17 @@ fn emit_top_k_mask_radix_ptx(
     body.push("selp.u32 %r_vcols, %r_vcols, 0, %p_vec4;".into());
     body.push("shr.u32 %r_vquads, %r_vcols, 2;".into());
     body.push("mov.u32 %r_act_quads, %r_vquads;".into());
+
+    if has_key_cache {
+        // Fast SMEM row-key cache for aligned `cols <= 8192 && cols % 4 == 0`: reads `logits`
+        // (and `keep`) ONCE in Pass 0 into 32 KiB SMEM `cand_base`, runs Passes 1, 2, and 4 purely
+        // from SMEM (4x less HBM traffic), and warp-aggregates `+0.0` / `bin == 0` histogram updates.
+        body.push(format!("setp.le.u32 %p_kcache, %r_cols, {RADIX_KEY_CACHE_ELEMS};"));
+        body.push("and.b32 %r_tmp, %r_cols, 3; setp.eq.u32 %p_done, %r_tmp, 0; and.pred %p_kcache, %p_kcache, %p_done;".into());
+        body.push("and.pred %p_kcache, %p_kcache, %p_vec4;".into());
+        body.push("cvt.u32.u64 %r_tmp, %rd_out_row; and.b32 %r_tmp, %r_tmp, 3; setp.eq.u32 %p_done, %r_tmp, 0; and.pred %p_kcache, %p_kcache, %p_done;".into());
+        body.push("@%p_kcache bra L_KC_ENTRY;".into());
+    }
 
     let emit_load4_f32 = |body: &mut Vec<String>, ptr: &str| {
         let dsts = ["%f_v0", "%f_v1", "%f_v2", "%f_v3"];
@@ -1088,6 +1112,226 @@ fn emit_top_k_mask_radix_ptx(
         body.push("bar.sync 0; bra L_P4;".into());
     }
 
+    if has_key_cache {
+        let max_quads = RADIX_KEY_CACHE_ELEMS / 4;
+        body.push("L_KC_ENTRY:".into());
+        // Passes 0, 1, 2 over 32 KiB SMEM key cache (`cand_base[0..cols)`).
+        let kc_passes: [(u32, u32, u32, u32); 3] = [
+            (21, 2048, 0x7FF, 0x0000_0000),
+            (10, 2048, 0x7FF, 0xFFE0_0000),
+            (0, 1024, 0x3FF, 0xFFFF_FC00),
+        ];
+        for (p, (shift, nbins, bin_mask, prefix_mask)) in kc_passes.into_iter().enumerate() {
+            let per_lane = nbins / 32;
+            if p > 0 {
+                body.push(format!("@%p_exact bra L_KC_P{p}_END;"));
+            }
+            // Zero SMEM histogram bins (`v4.u32`).
+            body.push("mov.u32 %r_tmp, 0; mov.u32 %r_i, %r_tid;".into());
+            body.push(format!("L_KC_Z{p}: setp.ge.u32 %p_done, %r_i, {}; @%p_done bra L_KC_ZE{p};", nbins / 4));
+            body.push("shl.b32 %r_soff, %r_i, 4; add.u32 %r_saddr, %r_hist_base, %r_soff;".into());
+            body.push("st.shared.v4.u32 [%r_saddr], {%r_tmp, %r_tmp, %r_tmp, %r_tmp};".into());
+            body.push(format!("add.u32 %r_i, %r_i, {threads}; bra L_KC_Z{p}; L_KC_ZE{p}: bar.sync 0;"));
+
+            body.push("mov.u32 %r_zcnt, 0; mov.u32 %r_p0cnt, 0;".into());
+            if p == 0 {
+                if spec.has_keep {
+                    body.push("mov.u32 %r_max_q, 0;".into());
+                }
+                // Pass 0: single HBM read -> compute 4 order keys -> store into SMEM `cand_base`,
+                // warp-aggregating masked zeros (`bin 0`) and ReLU `+0.0` (`key 0x8000_0000`, `bin 1024`).
+                body.push("mov.u32 %r_c, %r_tid;".into());
+                body.push(format!("L_KC_H0: setp.ge.u32 %p_done, %r_c, {max_quads}; @%p_done bra L_KC_H0E;"));
+                body.push("setp.ge.u32 %p_done, %r_c, %r_vquads; @%p_done bra L_KC_H0E;".into());
+                if spec.has_keep {
+                    body.push("mul.wide.u32 %rd_off, %r_c, 4; add.u64 %rd_ptr, %rd_keep_row, %rd_off;".into());
+                    body.push("ld.global.u32 %r_k4, [%rd_ptr]; setp.eq.u32 %p_kzero, %r_k4, 0;".into());
+                    body.push("@!%p_kzero bra L_KC_H0_LIVE;".into());
+                    body.push("shl.b32 %r_soff, %r_c, 4; add.u32 %r_saddr, %r_cand_base, %r_soff;".into());
+                    body.push("mov.u32 %r_tmp, 0; st.shared.v4.u32 [%r_saddr], {%r_tmp, %r_tmp, %r_tmp, %r_tmp};".into());
+                    body.push("add.u32 %r_zcnt, %r_zcnt, 4; bra L_KC_H0N;".into());
+                    body.push("L_KC_H0_LIVE: add.u32 %r_tmp, %r_c, 1; max.u32 %r_max_q, %r_max_q, %r_tmp;".into());
+                }
+                body.push(format!("mul.wide.u32 %rd_off, %r_c, {}; add.u64 %rd_ptr, %rd_in_row, %rd_off;", eb * 4));
+                emit_load4_f32(&mut body, "%rd_ptr");
+                for q in 0..4u32 {
+                    body.push(format!("mov.u32 %r_kk{q}, 0;"));
+                    if spec.has_keep {
+                        let mask = 0xffu32 << (q * 8);
+                        body.push(format!("and.b32 %r_kv, %r_k4, 0x{mask:08x}; setp.eq.u32 %p_kzero, %r_kv, 0;"));
+                        body.push("@%p_kzero add.u32 %r_zcnt, %r_zcnt, 1;".into());
+                        body.push(format!("@%p_kzero bra L_KC_H0Q_{q};"));
+                    }
+                    emit_f32_order_key_u32(&mut body, &format!("%r_kk{q}"), &format!("%f_v{q}"));
+                    body.push(format!("setp.eq.u32 %p_hit, %r_kk{q}, 0x80000000;"));
+                    body.push("@%p_hit add.u32 %r_p0cnt, %r_p0cnt, 1;".into());
+                    body.push(format!("@%p_hit bra L_KC_H0Q_{q};"));
+                    body.push(format!("shr.u32 %r_bin, %r_kk{q}, 21; shl.b32 %r_soff, %r_bin, 2; add.u32 %r_saddr, %r_hist_base, %r_soff;"));
+                    body.push("atom.shared.add.u32 %r_tmp, [%r_saddr], 1;".into());
+                    body.push(format!("L_KC_H0Q_{q}:"));
+                }
+                body.push("shl.b32 %r_soff, %r_c, 4; add.u32 %r_saddr, %r_cand_base, %r_soff;".into());
+                body.push("st.shared.v4.u32 [%r_saddr], {%r_kk0, %r_kk1, %r_kk2, %r_kk3};".into());
+                body.push(format!("L_KC_H0N: add.u32 %r_c, %r_c, {threads}; bra L_KC_H0; L_KC_H0E:"));
+                // Warp-reduce `%r_zcnt` -> `hist[0]` and `%r_p0cnt` -> `hist[1024]`.
+                for (cnt_reg, hist_byte_off) in [("%r_zcnt", 0u32), ("%r_p0cnt", 1024 * 4)] {
+                    for delta in [16u32, 8, 4, 2, 1] {
+                        body.push(format!("mov.b32 %b_shfl_in, {cnt_reg}; shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff; mov.b32 %r_peer, %b_shfl_out; add.u32 {cnt_reg}, {cnt_reg}, %r_peer;"));
+                    }
+                    body.push(format!("setp.ne.u32 %p_kzero, {cnt_reg}, 0; and.pred %p_kzero, %p_kzero, %p_lane0;"));
+                    body.push(format!("@%p_kzero atom.shared.add.u32 %r_tmp, [%r_hist_base + {hist_byte_off}], {cnt_reg};"));
+                }
+                if spec.has_keep {
+                    for delta in [16u32, 8, 4, 2, 1] {
+                        body.push(format!("mov.b32 %b_shfl_in, %r_max_q; shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff; mov.b32 %r_peer, %b_shfl_out; max.u32 %r_max_q, %r_max_q, %r_peer;"));
+                    }
+                    body.push("shl.b32 %r_soff, %r_warp, 2; add.u32 %r_saddr, %r_smem_base, %r_soff; @%p_lane0 st.shared.u32 [%r_saddr], %r_max_q;".into());
+                }
+            } else {
+                // Passes 1 & 2: purely from SMEM `cand_base` (0 HBM reads), warp-aggregating `bin == 0`.
+                body.push("mov.u32 %r_c, %r_tid;".into());
+                body.push(format!("L_KC_H{p}: setp.ge.u32 %p_done, %r_c, {max_quads}; @%p_done bra L_KC_H{p}E;"));
+                body.push(format!("setp.ge.u32 %p_done, %r_c, %r_vquads; @%p_done bra L_KC_H{p}E;"));
+                body.push("shl.b32 %r_soff, %r_c, 4; add.u32 %r_saddr, %r_cand_base, %r_soff;".into());
+                body.push("ld.shared.v4.u32 {%r_kk0, %r_kk1, %r_kk2, %r_kk3}, [%r_saddr];".into());
+                for q in 0..4u32 {
+                    body.push(format!("and.b32 %r_tmp, %r_kk{q}, 0x{prefix_mask:08x}; setp.eq.u32 %p_match, %r_tmp, %r_prefix; @!%p_match bra L_KC_H{p}Q_{q};"));
+                    if shift > 0 {
+                        body.push(format!("shr.u32 %r_bin, %r_kk{q}, {shift}; and.b32 %r_bin, %r_bin, 0x{bin_mask:x};"));
+                    } else {
+                        body.push(format!("and.b32 %r_bin, %r_kk{q}, 0x{bin_mask:x};"));
+                    }
+                    body.push("setp.eq.u32 %p_hit, %r_bin, 0; @%p_hit add.u32 %r_zcnt, %r_zcnt, 1;".into());
+                    body.push(format!("@%p_hit bra L_KC_H{p}Q_{q};"));
+                    body.push("shl.b32 %r_soff, %r_bin, 2; add.u32 %r_saddr, %r_hist_base, %r_soff; atom.shared.add.u32 %r_tmp, [%r_saddr], 1;".into());
+                    body.push(format!("L_KC_H{p}Q_{q}:"));
+                }
+                body.push(format!("add.u32 %r_c, %r_c, {threads}; bra L_KC_H{p}; L_KC_H{p}E:"));
+                for delta in [16u32, 8, 4, 2, 1] {
+                    body.push(format!("mov.b32 %b_shfl_in, %r_zcnt; shfl.sync.bfly.b32 %b_shfl_out, %b_shfl_in, {delta}, 31, 0xffffffff; mov.b32 %r_peer, %b_shfl_out; add.u32 %r_zcnt, %r_zcnt, %r_peer;"));
+                }
+                body.push("setp.ne.u32 %p_kzero, %r_zcnt, 0; and.pred %p_kzero, %p_kzero, %p_lane0;".into());
+                body.push("@%p_kzero atom.shared.add.u32 %r_tmp, [%r_hist_base], %r_zcnt;".into());
+            }
+
+            body.push("bar.sync 0;".into());
+            if spec.has_keep && p == 0 {
+                body.push("@!%p_t0 bra L_KC_MQ_D;".into());
+                body.push("mov.u32 %r_max_q, 0;".into());
+                for w in 0..warps {
+                    body.push(format!("ld.shared.u32 %r_tmp, [%r_smem_base + {}]; max.u32 %r_max_q, %r_max_q, %r_tmp;", w * 4));
+                }
+                body.push("st.shared.u32 [%r_warp_base + 4], %r_max_q; L_KC_MQ_D:".into());
+            }
+            // Warp 0 descending suffix scan (identical to streaming path).
+            body.push(format!("@!%p_w0 bra L_KC_S{p}_D;"));
+            body.push(format!("mul.lo.u32 %r_seg_hi, %r_lane, {per_lane}; sub.u32 %r_seg_hi, {}, %r_seg_hi;", nbins - 1));
+            body.push("mov.u32 %r_cnt, 0; mov.u32 %r_j, 0;".into());
+            body.push(format!("L_KC_SC{p}: setp.ge.u32 %p_done, %r_j, {per_lane}; @%p_done bra L_KC_SCE{p};"));
+            body.push("sub.u32 %r_b, %r_seg_hi, %r_j; shl.b32 %r_soff, %r_b, 2; add.u32 %r_saddr, %r_hist_base, %r_soff;".into());
+            body.push("ld.shared.u32 %r_hv, [%r_saddr]; add.u32 %r_cnt, %r_cnt, %r_hv;".into());
+            body.push(format!("add.u32 %r_j, %r_j, 1; bra L_KC_SC{p}; L_KC_SCE{p}:"));
+            body.push("mov.u32 %r_incl, %r_cnt;".into());
+            for delta in [1u32, 2, 4, 8, 16] {
+                body.push(format!("mov.b32 %b_shfl_in, %r_incl; shfl.sync.up.b32 %b_shfl_out, %b_shfl_in, {delta}, 0, 0xffffffff; mov.b32 %r_peer, %b_shfl_out; setp.ge.u32 %p_up, %r_lane, {delta}; add.u32 %r_tmp, %r_incl, %r_peer; selp.u32 %r_incl, %r_tmp, %r_incl, %p_up;"));
+            }
+            body.push("sub.u32 %r_excl, %r_incl, %r_cnt; setp.lt.u32 %p_lo, %r_excl, %r_rem_k; setp.le.u32 %p_hi, %r_rem_k, %r_incl; and.pred %p_win, %p_lo, %p_hi;".into());
+            body.push(format!("@!%p_win bra L_KC_S{p}_D;"));
+            body.push("mov.u32 %r_acc, %r_excl; mov.u32 %r_j, 0;".into());
+            body.push(format!("L_KC_SW{p}: setp.ge.u32 %p_done, %r_j, {per_lane}; @%p_done bra L_KC_S{p}_D;"));
+            body.push("sub.u32 %r_b, %r_seg_hi, %r_j; shl.b32 %r_soff, %r_b, 2; add.u32 %r_saddr, %r_hist_base, %r_soff;".into());
+            body.push("ld.shared.u32 %r_hv, [%r_saddr]; add.u32 %r_next_acc, %r_acc, %r_hv;".into());
+            body.push(format!("setp.ge.u32 %p_hit, %r_next_acc, %r_rem_k; @!%p_hit bra L_KC_SWN{p};"));
+            body.push("sub.u32 %r_new_rem, %r_rem_k, %r_acc;".into());
+            if shift > 0 {
+                body.push(format!("shl.b32 %r_b, %r_b, {shift};"));
+            }
+            body.push("or.b32 %r_new_pre, %r_prefix, %r_b; st.shared.u32 [%r_state_base], %r_new_pre; st.shared.u32 [%r_state_base + 4], %r_new_rem;".into());
+            if p < 2 {
+                body.push("setp.eq.u32 %p_hit, %r_hv, %r_new_rem; selp.u32 %r_tmp, 1, 0, %p_hit; st.shared.u32 [%r_warp_base], %r_tmp;".into());
+            }
+            body.push(format!("bra L_KC_S{p}_D; L_KC_SWN{p}: mov.u32 %r_acc, %r_next_acc; add.u32 %r_j, %r_j, 1; bra L_KC_SW{p};"));
+            body.push(format!("L_KC_S{p}_D: bar.sync 0;"));
+            body.push("ld.shared.u32 %r_prefix, [%r_state_base]; ld.shared.u32 %r_rem_k, [%r_state_base + 4];".into());
+            if spec.has_keep && p == 0 {
+                body.push("ld.shared.u32 %r_act_quads, [%r_warp_base + 4];".into());
+            }
+            if p < 2 {
+                body.push("ld.shared.u32 %r_tmp, [%r_warp_base]; setp.ne.u32 %p_done, %r_tmp, 0; or.pred %p_exact, %p_exact, %p_done;".into());
+            }
+            body.push(format!("L_KC_P{p}_END:"));
+        }
+
+        // Pass 4 (cached): read keys purely from SMEM `cand_base` (0 HBM reads of `logits`,
+        // and 0 HBM reads of `keep` whenever `prefix != 0`).
+        let half_bytes = warps * 4;
+        body.push("mov.u32 %r_run_ties, 0; mov.u32 %r_cbase, 0; mov.u32 %r_flip, 0;".into());
+        if spec.has_keep {
+            body.push("setp.eq.u32 %p_pzero, %r_prefix, 0;".into());
+        }
+        body.push("L_KC_P4:".into());
+        body.push(format!("setp.ge.u32 %p_done, %r_cbase, {max_quads}; @%p_done bra L_exit;"));
+        body.push("setp.ge.u32 %p_done, %r_cbase, %r_vquads; @%p_done bra L_exit;".into());
+        if spec.has_keep {
+            body.push("setp.ge.u32 %p_done, %r_cbase, %r_act_quads; @%p_done bra L_KC_ZTAIL;".into());
+        }
+        body.push("add.u32 %r_c, %r_cbase, %r_tid;".into());
+        body.push(format!("setp.lt.u32 %p_in, %r_c, {max_quads}; setp.lt.u32 %p_done, %r_c, %r_vquads; and.pred %p_in, %p_in, %p_done;"));
+        body.push("mov.u32 %r_tcnt, 0; mov.u32 %r_amask, 0; mov.u32 %r_tmask, 0;".into());
+        body.push("@!%p_in bra L_KC_P4_SCAN;".into());
+        body.push("shl.b32 %r_soff, %r_c, 4; add.u32 %r_saddr, %r_cand_base, %r_soff;".into());
+        body.push("ld.shared.v4.u32 {%r_kk0, %r_kk1, %r_kk2, %r_kk3}, [%r_saddr];".into());
+        if spec.has_keep {
+            body.push("mov.u32 %r_k4, 0xffffffff; @!%p_pzero bra L_KC_P4_CL;".into());
+            body.push("mul.wide.u32 %rd_koff, %r_c, 4; add.u64 %rd_ptr, %rd_keep_row, %rd_koff; ld.global.u32 %r_k4, [%rd_ptr];".into());
+            body.push("L_KC_P4_CL:".into());
+        }
+        for q in 0..4u32 {
+            if spec.has_keep {
+                let mask = 0xffu32 << (q * 8);
+                body.push(format!("and.b32 %r_kv, %r_k4, 0x{mask:08x}; setp.eq.u32 %p_kzero, %r_kv, 0; @%p_kzero bra L_KC_P4Q_{q};"));
+            }
+            body.push(format!("setp.gt.u32 %p_above, %r_kk{q}, %r_prefix; setp.eq.u32 %p_tie, %r_kk{q}, %r_prefix;"));
+            body.push(format!("@%p_above or.b32 %r_amask, %r_amask, {};", 1u32 << q));
+            body.push(format!("@%p_tie or.b32 %r_tmask, %r_tmask, {}; @%p_tie add.u32 %r_tcnt, %r_tcnt, 1;", 1u32 << q));
+            if spec.has_keep {
+                body.push(format!("L_KC_P4Q_{q}:"));
+            }
+        }
+        body.push("L_KC_P4_SCAN: mov.u32 %r_incl, %r_tcnt;".into());
+        for delta in [1u32, 2, 4, 8, 16] {
+            body.push(format!("mov.b32 %b_shfl_in, %r_incl; shfl.sync.up.b32 %b_shfl_out, %b_shfl_in, {delta}, 0, 0xffffffff; mov.b32 %r_peer, %b_shfl_out; setp.ge.u32 %p_up, %r_lane, {delta}; add.u32 %r_tmp, %r_incl, %r_peer; selp.u32 %r_incl, %r_tmp, %r_incl, %p_up;"));
+        }
+        body.push("sub.u32 %r_lrank, %r_incl, %r_tcnt; setp.eq.u32 %p_lane31, %r_lane, 31; @!%p_lane31 bra L_KC_P4_WST;".into());
+        body.push(format!("shl.b32 %r_soff, %r_warp, 2; mad.lo.u32 %r_soff, %r_flip, {half_bytes}, %r_soff; add.u32 %r_saddr, %r_smem_base, %r_soff; st.shared.u32 [%r_saddr], %r_incl;"));
+        body.push("L_KC_P4_WST: bar.sync 0; @!%p_t0 bra L_KC_P4_WSC;".into());
+        body.push(format!("mov.u32 %r_acc, 0; mad.lo.u32 %r_saddr, %r_flip, {half_bytes}, %r_smem_base;"));
+        for w in 0..warps {
+            let woff = w * 4;
+            body.push(format!("ld.shared.u32 %r_hv, [%r_saddr + {woff}]; st.shared.u32 [%r_saddr + {woff}], %r_acc; add.u32 %r_acc, %r_acc, %r_hv;"));
+        }
+        body.push("shl.b32 %r_tmp, %r_flip, 2; add.u32 %r_saddr, %r_state_base, %r_tmp; st.shared.u32 [%r_saddr + 8], %r_acc;".into());
+        body.push("L_KC_P4_WSC: bar.sync 0;".into());
+        body.push(format!("shl.b32 %r_soff, %r_warp, 2; mad.lo.u32 %r_soff, %r_flip, {half_bytes}, %r_soff; add.u32 %r_saddr, %r_smem_base, %r_soff; ld.shared.u32 %r_wpre, [%r_saddr];"));
+        body.push("shl.b32 %r_tmp, %r_flip, 2; add.u32 %r_saddr, %r_state_base, %r_tmp; ld.shared.u32 %r_cties, [%r_saddr + 8];".into());
+        body.push("@!%p_in bra L_KC_P4_NEXT;".into());
+        body.push("add.u32 %r_trank, %r_run_ties, %r_wpre; add.u32 %r_trank, %r_trank, %r_lrank; mov.u32 %r_mbyte, 0;".into());
+        for q in 0..4u32 {
+            body.push(format!("and.b32 %r_tmp, %r_amask, {}; setp.ne.u32 %p_above, %r_tmp, 0;", 1u32 << q));
+            body.push(format!("and.b32 %r_tmp, %r_tmask, {}; setp.ne.u32 %p_tie, %r_tmp, 0;", 1u32 << q));
+            body.push("setp.lt.u32 %p_tok, %r_trank, %r_rem_k; and.pred %p_twin, %p_tie, %p_tok; or.pred %p_sel, %p_above, %p_twin;".into());
+            body.push(format!("@%p_sel or.b32 %r_mbyte, %r_mbyte, 0x{:08x}; @%p_tie add.u32 %r_trank, %r_trank, 1;", 1u32 << (q * 8)));
+        }
+        body.push("mul.wide.u32 %rd_koff, %r_c, 4; add.u64 %rd_ptr, %rd_out_row, %rd_koff; st.global.u32 [%rd_ptr], %r_mbyte;".into());
+        body.push(format!("L_KC_P4_NEXT: add.u32 %r_run_ties, %r_run_ties, %r_cties; xor.b32 %r_flip, %r_flip, 1; add.u32 %r_cbase, %r_cbase, {threads}; bra L_KC_P4;"));
+        if spec.has_keep {
+            body.push("L_KC_ZTAIL: mov.u32 %r_mbyte, 0; add.u32 %r_c, %r_cbase, %r_tid;".into());
+            body.push("L_KC_Z4L: setp.ge.u32 %p_done, %r_c, %r_vquads; @%p_done bra L_exit;".into());
+            body.push("mul.wide.u32 %rd_koff, %r_c, 4; add.u64 %rd_ptr, %rd_out_row, %rd_koff; st.global.u32 [%rd_ptr], %r_mbyte;".into());
+            body.push(format!("add.u32 %r_c, %r_c, {threads}; bra L_KC_Z4L;"));
+        }
+    }
+
     body.push("L_exit:".into());
     if spec.uses_pdl {
         body.push("bar.sync 0;".into());
@@ -1102,7 +1346,7 @@ fn emit_top_k_mask_radix_ptx(
                 "%p_oob", "%p_w0", "%p_lane0", "%p_lane31", "%p_t0", "%p_done", "%p_keep",
                 "%p_match", "%p_up", "%p_lo", "%p_hi", "%p_win", "%p_hit", "%p_in", "%p_above",
                 "%p_tie", "%p_tok", "%p_twin", "%p_sel", "%p_ok_nan", "%p_ok_sign", "%p_vec4",
-                "%p_p4vec", "%p_fast", "%p_kzero", "%p_pzero", "%p_exact", "%p_smem_p2",
+                "%p_p4vec", "%p_fast", "%p_kzero", "%p_pzero", "%p_exact", "%p_smem_p2", "%p_kcache",
             ],
         ),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
@@ -1119,6 +1363,7 @@ fn emit_top_k_mask_radix_ptx(
                 "%r_run_ties", "%r_cbase", "%r_bmask", "%r_wcnt", "%r_lmask", "%r_lrank", "%r_wpre",
                 "%r_cties", "%r_trank", "%r_mbyte", "%r_cvt", "%r_ok_pos", "%r_ok_neg", "%r_tcnt",
                 "%r_amask", "%r_tmask", "%r_flip", "%r_max_q", "%r_act_quads", "%r_cidx", "%r_cand_n",
+                "%r_p0cnt", "%r_kk0", "%r_kk1", "%r_kk2", "%r_kk3",
             ],
         ),
         PtxRegDecl::named(

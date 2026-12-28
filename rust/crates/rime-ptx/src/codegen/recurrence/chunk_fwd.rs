@@ -568,39 +568,6 @@ impl Carry {
         });
     }
 
-    /// Whether the entering/adjoint state tape can be streamed out coalesced (`st.global.v4.b32`)
-    /// directly from the already-staged 16-bit shared tile (`%r_h16_addr` / `%r_dh16_addr`) after
-    /// the existing barrier, eliminating scattered `st.global.b32` stores with zero extra SMEM.
-    pub(super) fn coalesced_tape(&self, spec: ChunkRecurrenceBwdSpec) -> bool {
-        let req = spec.req;
-        let reverse = matches!(req.kind, RecurrenceKernelKind::ChunkBwdDqDh);
-        let stage = req.delta_rule || reverse;
-        spec.token_tape && stage && self.values.is_multiple_of(8) && req.value_dim.is_multiple_of(8)
-    }
-
-    /// Streams the already-staged `[dk, bv]` 16-bit state/adjoint tile from shared memory to
-    /// global memory using coalesced 128-bit `st.global.v4.b32` stores. Must run after a barrier
-    /// publishing `shared` (`%r_h16_addr` / `%r_dh16_addr`).
-    pub(super) fn publish_tape(&self, body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, threads: u32) {
-        if !self.coalesced_tape(spec) {
-            return;
-        }
-        let req = spec.req;
-        let (dk, dv) = (req.key_dim, req.value_dim);
-        let reverse = matches!(req.kind, RecurrenceKernelKind::ChunkBwdDqDh);
-        let (target, shared) = if reverse { ("%rd_dhc_c", "%r_dh16_addr") } else { ("%rd_hc_c", "%r_h16_addr") };
-        let matrix = self.family == NvidiaIsaFamily::HopperWgmmaTma;
-        emit_each_element(body, dk, self.values / 8, threads, "TAPE_V4", |body| {
-            body.push("shl.b32 %r_lcb, %r_lc, 4;".into());
-            emit_tile_addr(body, matrix, shared, "%r_lr", "%r_lcb", self.values * 2);
-            body.push("ld.shared.v4.b32 {%r_pk0, %r_pk1, %r_pk2, %r_pk3}, [%r_saddr];".into());
-            body.push(format!("mad.lo.u32 %r_idx, %r_lr, {}, %r_lc;", dv / 8));
-            body.push("mul.wide.u32 %rd_off, %r_idx, 16;".into());
-            body.push(format!("add.u64 %rd_ptr, {target}, %rd_off;"));
-            body.push("st.global.v4.b32 [%rd_ptr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
-        });
-    }
-
     /// Store the unscaled state (or its adjoint) and the narrow operand
     /// that the next product reads, then scale that same fragment. A row
     /// held in registers reads its terminal exponent just once.
@@ -611,7 +578,6 @@ impl Carry {
         let (target, shared) = if reverse { ("%rd_dhc_c", "%r_dh16_addr") } else { ("%rd_hc_c", "%r_h16_addr") };
         let matrix = self.family == NvidiaIsaFamily::HopperWgmmaTma;
         let packed = spec.token_tape;
-        let coalesced = self.coalesced_tape(spec);
         let tape_bytes = spec.tape_dtype().element_bytes();
         let stage = req.delta_rule || reverse;
         let pack = gram::pack_instruction(dtype);
@@ -655,12 +621,10 @@ impl Carry {
             } else {
                 values
             };
-            if !coalesced {
-                body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
-                emit_block_element(body, target, dv, tape_bytes);
-                if !packed {
-                    body.push(format!("@%p_in st.global.v{n}.f32 [%rd_ptr], {{{}}};", tape.join(", ")));
-                }
+            body.push(format!("setp.lt.u32 %p_in, %r_lr, {dk};"));
+            emit_block_element(body, target, dv, tape_bytes);
+            if !packed {
+                body.push(format!("@%p_in st.global.v{n}.f32 [%rd_ptr], {{{}}};", tape.join(", ")));
             }
             if stage || packed {
                 // A readout-only tape and a shared operand take the
@@ -672,7 +636,7 @@ impl Carry {
                     body.push(format!("{pack} %r_pk0, {}, {};", tape[1], tape[0]));
                     ("b32", "%r_pk0")
                 };
-                if packed && !coalesced {
+                if packed {
                     body.push(format!("@%p_in st.global.{ty} [%rd_ptr], {words};"));
                 }
                 if stage {
@@ -1634,7 +1598,6 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         let by_key = matches!(req.decay, DecayKind::PerKeyDim);
         carry.publish(body, spec, ex2);
         publish_tiles(body, core_matrix && delta);
-        carry.publish_tape(body, spec, THREADS);
         if spec.requested_chunks > 0 {
             body.push("@%p_oob bra L_CHUNK_SKIP;".into());
         }
@@ -1648,11 +1611,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         if delta {
             // 2. (The delta rule's.) `V_new = U - W H_c` a slice of values at a time, to `p_v_new` (a tail's rows none) and in place of
             //    `U`'s slice, which the state's update reads.
-            //    When `on_values` scales `V_new` into `%r_u_addr` and `bv <= 64 && bv <= dk_pad`, `%r_w_addr`
-            //    (`64 * dk_pad * 2 >= 64 * bv * 2`) is dead after the single `W @ H_c` MMA and stages unscaled
-            //    `V_new` for coalesced 128-bit `st.global.v4.b32` writeback.
-            let staged_vn = on_values && bv <= 64 && bv <= dk_pad && bv.is_multiple_of(8);
-            let coalesced_vn = (!on_values && bv.is_multiple_of(8)) || staged_vn;
+            let coalesced_vn = !on_values && bv.is_multiple_of(8);
             if on_values {
                 super::chunk_bwd::emit_write_scales(body, spec, ex2);
             }
@@ -1661,9 +1620,6 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                 let n = (bv - off).min(64);
                 let slice = slice_byte_offset(off, bv * 2, true, core_matrix);
                 emit_rec_bwd_tc_mma_ss(body, family, SLICE, dtype, n, dk_pad, "%r_w_addr", 0, dk_pad * 2, false, "%r_h16_addr", slice, bv * 2, true, false, false);
-                if staged_vn {
-                    body.push("bar.sync 0;".into());
-                }
                 for g in 0..(n / 8) {
                     for (ri, row) in [(0u32, "%r_row0"), (1u32, "%r_row1")] {
                         let f = g * 4 + ri * 2;
@@ -1678,11 +1634,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                         emit_unpack_16_to_f32(body, "%f_tmp", dtype);
                         body.push(format!("sub.f32 %f_c{}, %f_tmp, %f_c{};", f + 1, f + 1));
                         body.push(format!("{pack} %r_pk0, %f_c{}, %f_c{f};", f + 1));
-                        if staged_vn {
-                            emit_tile_addr(body, core_matrix, "%r_w_addr", row, "%r_lcb", bv * 2);
-                            body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
-                            emit_tile_addr(body, core_matrix, "%r_u_addr", row, "%r_lcb", bv * 2);
-                        } else if !coalesced_vn {
+                        if !coalesced_vn {
                             emit_row_address(body, "%rd_dst", row, value_rows, "%r_dc", 2);
                             body.push(format!("setp.lt.u32 %p_rowok, {row}, %r_valid;"));
                             body.push("@%p_rowok st.global.b32 [%rd_ptr], %r_pk0;".into());
@@ -1700,10 +1652,9 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                 off += n;
             }
             if coalesced_vn {
-                let vn_src = if staged_vn { "%r_w_addr" } else { "%r_u_addr" };
                 emit_each_element(body, c, bv / 8, THREADS, "VN_V4", |body| {
                     body.push("shl.b32 %r_lcb, %r_lc, 4;".into());
-                    emit_tile_addr(body, core_matrix, vn_src, "%r_lr", "%r_lcb", bv * 2);
+                    emit_tile_addr(body, core_matrix, "%r_u_addr", "%r_lr", "%r_lcb", bv * 2);
                     body.push("ld.shared.v4.b32 {%r_pk0, %r_pk1, %r_pk2, %r_pk3}, [%r_saddr];".into());
                     emit_row_address(body, "%rd_dst", "%r_lr", value_rows, "%r_lc", 16);
                     body.push("setp.lt.u32 %p_rowok, %r_lr, %r_valid;".into());
@@ -1899,19 +1850,16 @@ pub fn derive_chunk_fwd_o_layout(
     key_dim: u32,
     value_block: u32,
 ) -> Result<ChunkFwdOLayout, RecurrencePlanError> {
-    derive_chunk_fwd_o_layout_for(decay, key_dim, value_block, false, 0, 0)
+    derive_chunk_fwd_o_layout_for(decay, key_dim, value_block, false)
 }
 
-/// Derives `ChunkFwdOLayout`, reserving a dedicated 8 KiB store-staging scratch tile when
-/// `!wide && value_block > CHUNK` and it fits within `max_smem_bytes` (otherwise falling back to
-/// direct stores without rejecting any valid value block).
+/// Derives `ChunkFwdOLayout`, reusing the retired `Q` tile as coalesced store-staging scratch when
+/// `!wide && value_block <= CHUNK` (`0` extra SMEM).
 fn derive_chunk_fwd_o_layout_for(
     decay: DecayKind,
     key_dim: u32,
     value_block: u32,
     wide: bool,
-    max_smem_bytes: u32,
-    two_cta_cap: u32,
 ) -> Result<ChunkFwdOLayout, RecurrencePlanError> {
     let (mut tiles, dk) = chunk_storage(key_dim)?;
     let q_off = tiles.tile(CHUNK, dk, 2)?;
@@ -1924,25 +1872,8 @@ fn derive_chunk_fwd_o_layout_for(
     let vn_off = output.tile(CHUNK, value_block, 2)?;
     let h_off = output.tile(dk, value_block, 2)?;
     tiles.overlay(output)?;
-    let base_bytes = tiles.bytes();
-    let store_cap = if two_cta_cap > 0 && base_bytes <= two_cta_cap {
-        two_cta_cap.min(max_smem_bytes)
-    } else {
-        max_smem_bytes
-    };
-    let store_off = if wide {
-        None
-    } else if value_block <= CHUNK {
+    let store_off = if !wide && value_block <= CHUNK {
         Some(q_off)
-    } else if store_cap > 0 {
-        let mut with_store = tiles;
-        match with_store.tile(CHUNK, CHUNK, 2) {
-            Ok(off) if with_store.bytes() <= store_cap => {
-                tiles = with_store;
-                Some(off)
-            }
-            _ => None,
-        }
     } else {
         None
     };
@@ -1959,13 +1890,9 @@ fn plan_chunk_fwd_o_internal(
     let facts = super::chunk_facts(facts)?;
     check_chunk_request(spec, facts, ChunkStage::O)?;
     let req = spec.req;
-    let two_cta_cap = (facts.smem_per_sm / 2).saturating_sub(facts.reserved_smem_per_cta);
     let (bv, layout) = value_blocks(req)
         .find_map(|bv| {
-            let layout = derive_chunk_fwd_o_layout_for(
-                req.decay, req.key_dim, bv, spec.wide, facts.max_smem_bytes, two_cta_cap,
-            )
-            .ok()?;
+            let layout = derive_chunk_fwd_o_layout_for(req.decay, req.key_dim, bv, spec.wide).ok()?;
             (layout.total_bytes <= facts.max_smem_bytes).then_some((bv, layout))
         })
         .ok_or(RecurrencePlanError::SmemBudgetExceeded)?;

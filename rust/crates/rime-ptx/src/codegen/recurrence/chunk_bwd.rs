@@ -1970,7 +1970,6 @@ pub fn emit_scaled_query_adjoint(
             body.push("fence.proxy.async.shared::cta;".into());
         }
         body.push("bar.sync 0;".into());
-        carry.publish_tape(body, spec, threads);
 
         // The tape already consumed the terminal decay. The readout
         // used Q and K unscaled, so only now can they change in place. A head's decay of a key's write is its row's,

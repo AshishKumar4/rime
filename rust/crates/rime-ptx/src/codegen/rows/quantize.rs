@@ -2884,6 +2884,20 @@ pub fn emit_gather_row_ptx_with_facts(
                     _ => unreachable!(),
                 }
             };
+            let raw_copy_k1 = routes == 1
+                && !spec.has_weights
+                && !spec.has_initial
+                && spec.io_dtype == spec.out_dtype;
+            if raw_copy_k1 {
+                body.push("mov.b32 %b_gv0, 0; mov.b32 %b_gv1, 0; mov.b32 %b_gv2, 0; mov.b32 %b_gv3, 0;".into());
+                body.push("@%p_inv0 bra L_gcv_rc1;".into());
+                body.push("add.u64 %rd_ptr, %rd_src0, %rd_coff;".into());
+                body.push("ld.global.v4.b32 {%b_gv0, %b_gv1, %b_gv2, %b_gv3}, [%rd_ptr];".into());
+                body.push("L_gcv_rc1:".into());
+                body.push("add.u64 %rd_ptr, %rd_out_row, %rd_out_coff;".into());
+                body.push("st.global.v4.b32 [%rd_ptr], {%b_gv0, %b_gv1, %b_gv2, %b_gv3};".into());
+                body.push(format!("add.u32 %r_col, %r_col, {}; bra L_gcv; L_gcve:", stride * sum_vlen));
+            } else {
             if spec.has_initial {
                 body.push("add.u64 %rd_ptr, %rd_init_row, %rd_out_coff;".into());
                 emit_vec_load_to(&mut body, spec.out_dtype, "%f_ga", sum_vlen);
@@ -2933,6 +2947,7 @@ pub fn emit_gather_row_ptx_with_facts(
                 _ => unreachable!(),
             }
             body.push(format!("add.u32 %r_col, %r_col, {}; bra L_gcv; L_gcve:", stride * sum_vlen));
+            }
             body.push("add.u32 %r_col, %r_vcols, %r_tid;".into());
         } else {
             body.push("mov.u32 %r_col, %r_tid;".into());

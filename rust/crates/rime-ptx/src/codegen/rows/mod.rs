@@ -2592,7 +2592,7 @@ mod tests {
         // write fails loudly, covering Pass-0 `%p_exact`, ties across the 3rd chunk, `act_quads`
         // tail skip, `allowed < K` shortage, and narrow BF16 vectorized loads.
         let cols_v = 1540usize;
-        let rows_v = 3usize;
+        let rows_v = 4usize;
         let mut sc_v = vec![-5.0f32; rows_v * cols_v];
         let mut keep_v = vec![1u8; rows_v * cols_v];
         for c in 0..cols_v {
@@ -2618,7 +2618,24 @@ mod tests {
             let r2 = 2 * cols_v + c;
             keep_v[r2] = u8::from(matches!(c, 1 | 5 | 513 | 1025 | 1030 | 1200 | 1539));
             sc_v[r2] = (c as f32) * 0.25;
+            // Row 3: ReLU-shaped scores with 5 positive values and >50% exact `+0.0` (bin 1024 / bin 0
+            // warp aggregation + Pass-4 `+0.0` tie breaking across chunks).
+            let r3 = 3 * cols_v + c;
+            if c >= 1400 {
+                keep_v[r3] = 0;
+                sc_v[r3] = 50.0;
+            } else if matches!(c, 11 | 257 | 519 | 1028 | 1399) {
+                sc_v[r3] = 1.0 + (c as f32) * 0.01;
+            } else if c % 3 == 0 {
+                sc_v[r3] = -0.25;
+            } else {
+                sc_v[r3] = 0.0;
+            }
         }
+        assert!(
+            radix_u8.ptx_text.contains("L_KC_ENTRY:"),
+            "expected SMEM key-cache path emitted for u8 radix top_k_mask"
+        );
         let radix_bf16 = emit_top_k_mask_ptx(TopKMaskSpec {
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::Bf16,
@@ -3591,6 +3608,50 @@ mod tests {
                 "gather_sum f32 init/out [{c}]: got {} exp {exp}",
                 got_gs[c]
             );
+        }
+
+        // 4b. `routes == 1` raw 128-bit bit-copy path (`io_dtype == out_dtype`, unweighted, no init):
+        //     covers in-range copy plus negative and OOB zeroing across multiple 128-bit vectors.
+        let rc_cols = 16usize;
+        let rc_rows: Vec<f32> = (0..3 * rc_cols)
+            .map(|i| bf16_to_f32(f32_to_bf16(((i * 7 + 3) % 23) as f32 - 11.0)))
+            .collect();
+        let rc_tbl = vec![2i32, -1, 0, 5];
+        let gcopy = emit_gather_row_ptx(GatherRowSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            out_dtype: ReductionIoDType::Bf16,
+            kind: GatherRowKind::GatherSum,
+            routes: 1,
+            has_weights: false,
+            has_initial: false,
+            uses_pdl: false,
+            threads_per_block: 64,
+            row_width_hint: rc_cols as u32,
+        })
+        .unwrap();
+        assert!(gcopy.ptx_text.contains("L_gcv_rc1:"));
+        let gc_res = run_ptx_grid(
+            &gcopy.ptx_text,
+            [4, 1],
+            gcopy.threads_per_block,
+            gcopy.smem_bytes,
+            &[
+                ("p_rows", ParamVal::Buf(0)),
+                ("p_table", ParamVal::Buf(1)),
+                ("p_out", ParamVal::Buf(2)),
+                ("p_src_rows", ParamVal::U32(3)),
+                ("p_tokens", ParamVal::U32(4)),
+                ("p_cols", ParamVal::U32(rc_cols as u32)),
+            ],
+            vec![bf16_bytes(&rc_rows), s32_bytes(&rc_tbl), vec![0xffu8; 4 * rc_cols * 2]],
+        );
+        let got_gc = read_bf16s(&gc_res.buffers[2]);
+        for (ti, &idx) in rc_tbl.iter().enumerate() {
+            for c in 0..rc_cols {
+                let exp = if (0..3).contains(&idx) { rc_rows[idx as usize * rc_cols + c] } else { 0.0 };
+                assert_eq!(got_gc[ti * rc_cols + c].to_bits(), exp.to_bits(), "raw gather_copy t={ti} c={c}");
+            }
         }
 
         // 5. Row 19669: BF16 inverse_rounded=true unweighted RMSNorm backward matches the
@@ -7164,8 +7225,8 @@ mod tests {
             let kern = emit_mixed_sources_ptx_with_options(spec, opts, facts).unwrap();
             if r_knots == 1 && cols % 4 == 0 {
                 assert!(
-                    kern.ptx_text.contains("L_f1_entry:"),
-                    "expected fast_r1 path emitted for r_knots=1 cols={cols}"
+                    kern.ptx_text.contains("L_f1_entry:") && kern.ptx_text.contains("L_f1_cot:"),
+                    "expected fast_r1 cached path emitted for r_knots=1 cols={cols}"
                 );
             }
 
