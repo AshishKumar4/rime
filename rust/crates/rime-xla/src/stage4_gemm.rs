@@ -297,8 +297,9 @@ impl Stage4GemmPlan {
 
     /// Plain, unhooked, ungrouped BF16 dense products on architectures where XLA's native
     /// reference (cuBLAS / Triton) currently outruns Rime's default schedule are declined cleanly
-    /// so XLA compiles its own product (for both plain `Op::Dot` and `rime.gemm` composites).
-    /// Hooked, fused, grouped, packed, scaled, accumulated, multi-part, explicit-schedule
+    /// in post-fusion `plan_region` so XLA compiles its own product (for both plain `Op::Dot` and
+    /// unfused `rime.gemm` composites). Explicitly requested (`explicit=true`), hooked, fused,
+    /// grouped, packed, scaled, accumulated, multi-part, explicit-schedule
     /// (`persistent=false`/`requested_tile_*`/`uses_clc`/`uses_pdl`/`requested_splits > 1`),
     /// and Hopper (`sm_90a`) products stay on Rime.
     ///
@@ -1039,11 +1040,16 @@ fn parse_gemv_gather_mode(
     }
 }
 
+struct BuiltGemmPlan {
+    plan: Stage4GemmPlan,
+    explicit: bool,
+}
+
 fn build_gemm_plan(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
     results_optional: bool,
-) -> Result<Result<Stage4GemmPlan, String>, XlaError> {
+) -> Result<Result<BuiltGemmPlan, String>, XlaError> {
     let mut attrs = AttrMap::build(&req.composite_name, &req.attrs)?;
     let kind = match req.composite_name.as_str() {
         COMPOSITE_STAGE4_GEMM => GemmKernelKind::Dense,
@@ -1075,6 +1081,11 @@ fn build_gemm_plan(
     }
 
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
+    let explicit = if matches!(kind, GemmKernelKind::Dense) {
+        attrs.take_bool("explicit", false)?
+    } else {
+        false
+    };
 
     let plan = match kind {
         GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
@@ -2096,7 +2107,7 @@ fn build_gemm_plan(
     if let Err(reason) = plan.validate_kind_fields() {
         return Ok(Err(reason));
     }
-    Ok(Ok(plan))
+    Ok(Ok(BuiltGemmPlan { plan, explicit }))
 }
 
 /// The kernel a plan asks for, a dense or grouped GEMM's with its element programs (`PlanHooks`) and, a grouped
@@ -2126,11 +2137,11 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         Ok(sm) => sm,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let plan = match build_gemm_plan(req, target_sm, results_optional)? {
+    let BuiltGemmPlan { plan, explicit } = match build_gemm_plan(req, target_sm, results_optional)? {
         Ok(p) => p,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    if defer_to_xla_reference && plan.is_plain_bf16_dense_deferred_to_reference() {
+    if defer_to_xla_reference && !explicit && plan.is_plain_bf16_dense_deferred_to_reference() {
         return Ok(PlanResult::declined(format!(
             "plain dense BF16 product deferred to XLA reference on {}",
             target_sm.ptx_arch_name().unwrap_or("unknown")
@@ -2850,23 +2861,28 @@ mod tests {
                 );
             }
         }
-        // Explicit `persistent=false` overrides the schema default (`true`) and stays on Rime.
-        let nonpersistent_req = RegionPlanRequest {
-            composite_name: COMPOSITE_STAGE4_GEMM.into(),
-            composite_version: 1,
-            target: b300,
-            operands: vec![
-                tensor(Dtype::Bf16, &[256, 512], false),
-                tensor(Dtype::Bf16, &[256, 512], false),
-            ],
-            results: vec![tensor(Dtype::Bf16, &[256, 256], false)],
-            attrs: vec![("persistent".into(), AttrValue::Bool(false))],
-            has_inplace_accumulator: false,
-        };
-        assert!(
-            matches!(plan_region(&nonpersistent_req).unwrap(), PlanOutcome::Accepted(_)),
-            "explicit persistent=false must not be deferred on sm_103a",
-        );
+        // Explicit `persistent=false` or `explicit=true` overrides deferral and stays on Rime.
+        for (label, extra_attr) in [
+            ("persistent=false", ("persistent", AttrValue::Bool(false))),
+            ("explicit=true", ("explicit", AttrValue::Bool(true))),
+        ] {
+            let explicit_req = RegionPlanRequest {
+                composite_name: COMPOSITE_STAGE4_GEMM.into(),
+                composite_version: 1,
+                target: b300,
+                operands: vec![
+                    tensor(Dtype::Bf16, &[256, 512], false),
+                    tensor(Dtype::Bf16, &[256, 512], false),
+                ],
+                results: vec![tensor(Dtype::Bf16, &[256, 256], false)],
+                attrs: vec![(extra_attr.0.into(), extra_attr.1)],
+                has_inplace_accumulator: false,
+            };
+            assert!(
+                matches!(plan_region(&explicit_req).unwrap(), PlanOutcome::Accepted(_)),
+                "{label} must not be deferred on sm_103a",
+            );
+        }
         // Verify the 3 B300 TMA-count cases matching `ptxas_xla_cert`:
         // saturated KN unsplit (pinned tile_m=256) -> 3 TMA, tiny 256^3 bias+residual -> 2 TMA,
         // tiny 256^3 MXFP8 -> 2 TMA (and 128x64 pinned MXFP8 -> 3 TMA).

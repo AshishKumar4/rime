@@ -54,12 +54,16 @@ pub(crate) struct GemmControls {
     pub(crate) requested_tile_k: u32,
     pub(crate) requested_stages: u32,
     pub(crate) requested_splits: u32,
+    pub(crate) explicit: bool,
 }
 
 impl GemmControls {
     /// Appends canonical schedule/execution control attributes for `rime.gemm` / `rime.grouped_gmm`.
     pub(crate) fn push_attrs(&self, attrs: &mut Vec<(String, AttrVal)>, grouped: bool) {
         attrs.push(("persistent".to_owned(), AttrVal::Bool(self.persistent)));
+        if !grouped && self.explicit {
+            attrs.push(("explicit".to_owned(), AttrVal::Bool(true)));
+        }
         if self.uses_pdl {
             attrs.push(("uses_pdl".to_owned(), AttrVal::Bool(true)));
         }
@@ -96,6 +100,7 @@ impl Default for GemmControls {
             requested_tile_k: 0,
             requested_stages: 0,
             requested_splits: 0,
+            explicit: false,
         }
     }
 }
@@ -525,6 +530,10 @@ fn parse_plain_product_attrs(
             "requested_tile_k" => controls.requested_tile_k = req_u32(v)?,
             "requested_stages" => controls.requested_stages = req_u32(v)?,
             "requested_splits" if allow_splits => controls.requested_splits = req_u32(v)?,
+            "explicit" if allow_splits && allow_b_kn => {
+                let AttrVal::Bool(b) = v else { return None };
+                controls.explicit = *b;
+            }
             "b_layout" => {
                 let AttrVal::Str(s) = v else { return None };
                 b_kn = parse_b_layout_str(s)?;

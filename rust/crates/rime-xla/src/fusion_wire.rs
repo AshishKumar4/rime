@@ -4006,6 +4006,83 @@ mod tests {
                         "existing prologue_a consumer must decline norm split: {plan:?}"
                     );
                 }
+
+                // 10e. Post-fusion deferral seam on sm_103a: a plain BF16 `rime.gemm` after
+                //      `rime.row_norm_fwd` still fuses into `prologue_a` by default (`plan_region`
+                //      accepts the fused launch), while the same plain product alone defers to
+                //      XLA (`Op::Dot` emits 0 rewrites; standalone `rime.gemm` is declined) unless
+                //      `explicit=true` keeps it on Rime.
+                {
+                    let mut g = Graph::default();
+                    let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [16384, 1024])]);
+                    let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
+                    let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [128, 1024])]);
+                    let norm = add_norm(&mut g, x[0], nw[0], 16384, false);
+                    let (_, proj) = g.push_node(
+                        Op::Composite {
+                            name: "rime.gemm".into(),
+                            version: 1,
+                            attrs: vec![
+                                ("b_layout".into(), AttrVal::Str("nk".into())),
+                                ("output_dtype".into(), AttrVal::Str("bf16".into())),
+                            ],
+                        },
+                        vec![norm[0], w[0]],
+                        vec![Shape::new(FusionDtype::Bf16, [16384, 128])],
+                    );
+                    g.outputs = vec![proj[0], norm[1]];
+                    let fused = rewrite_graph_admitted(&g, target, &opts).unwrap();
+                    let gemm_rep = fused
+                        .replacements
+                        .iter()
+                        .find(|r| r.composite_name == "rime.gemm")
+                        .unwrap_or_else(|| panic!("norm + plain BF16 rime.gemm must fuse on sm_103a: {fused:?}"));
+                    assert!(gemm_rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
+                    assert!(fused.replacements.iter().any(|r| r.composite_name == "rime.row_norm_fwd"));
+                    compile_rep(gemm_rep);
+
+                    // Same product alone (`Op::Dot`) defers to XLA.
+                    let mut g_dot = Graph::default();
+                    let (_, a) = g_dot.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [16384, 1024])]);
+                    let (_, b) = g_dot.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [128, 1024])]);
+                    let (_, dot) = g_dot.push_node(
+                        Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![1] }),
+                        vec![a[0], b[0]],
+                        vec![Shape::new(FusionDtype::Bf16, [16384, 128])],
+                    );
+                    g_dot.outputs = vec![dot[0]];
+                    let plain_plan = rewrite_graph_admitted(&g_dot, target, &opts).unwrap();
+                    assert!(
+                        plain_plan.replacements.is_empty(),
+                        "standalone plain BF16 dot must defer to XLA on sm_103a: {plain_plan:?}"
+                    );
+
+                    // Same standalone `rime.gemm` defers in `plan_region`, stays with `explicit=true`.
+                    let standalone_req = |explicit: bool| RegionPlanRequest {
+                        composite_name: "rime.gemm".into(),
+                        composite_version: 1,
+                        target,
+                        operands: vec![
+                            TensorDesc { dtype: WireDtype::Bf16, dims: vec![16384, 1024], minor_to_major: vec![1, 0] },
+                            TensorDesc { dtype: WireDtype::Bf16, dims: vec![128, 1024], minor_to_major: vec![1, 0] },
+                        ],
+                        results: vec![TensorDesc { dtype: WireDtype::Bf16, dims: vec![16384, 128], minor_to_major: vec![1, 0] }],
+                        attrs: if explicit {
+                            vec![("explicit".into(), AttrValue::Bool(true))]
+                        } else {
+                            vec![]
+                        },
+                        has_inplace_accumulator: false,
+                    };
+                    assert!(
+                        matches!(plan_region(&standalone_req(false)).unwrap(), PlanOutcome::Declined(_)),
+                        "standalone plain BF16 rime.gemm must defer to XLA on sm_103a"
+                    );
+                    assert!(
+                        matches!(plan_region(&standalone_req(true)).unwrap(), PlanOutcome::Accepted(_)),
+                        "explicit=true plain BF16 rime.gemm must stay on Rime on sm_103a"
+                    );
+                }
             }
         }
     }

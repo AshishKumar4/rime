@@ -987,6 +987,13 @@ fn remaining_sm_l1_bytes(
     Some(unified_sram.saturating_sub(used_smem))
 }
 
+struct StagedProducerParams {
+    copier_threads: u32,
+    copier_ilp: f64,
+    l1_stall_ops: f64,
+    l2_stall_ops: f64,
+}
+
 /// Concurrent software-staging producer chain for warp-specialized tensor-core GEMM/TGMM kernels
 /// (`staging.rs::SETTLE` = 64 threads / 2 warps; `grouped.rs::L_PROD_COPY` = 64 or 128 threads).
 /// Scales per-SMSP pipes by `schedulers / copier_warps` and adds unhidden LSU dependency latency
@@ -996,11 +1003,14 @@ fn staged_producer_chain(
     programs: i64,
     resident: i64,
     producer_work: &Work,
-    copier_threads: u32,
-    copier_ilp: f64,
-    l1_stall_ops: f64,
-    l2_stall_ops: f64,
+    params: StagedProducerParams,
 ) -> Option<Chain> {
+    let StagedProducerParams {
+        copier_threads,
+        copier_ilp,
+        l1_stall_ops,
+        l2_stall_ops,
+    } = params;
     if copier_threads == 0
         || (producer_work.operations == 0.0
             && producer_work.exponentials == 0.0
@@ -1712,10 +1722,12 @@ fn gemm_work(
         programs,
         resident,
         &producer_work,
-        copier_threads,
-        copier_ilp,
-        l1_stall_ops,
-        l2_stall_ops,
+        StagedProducerParams {
+            copier_threads,
+            copier_ilp,
+            l1_stall_ops,
+            l2_stall_ops,
+        },
     ) {
         chains.push(prod_chain);
     }

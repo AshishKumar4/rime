@@ -12,7 +12,7 @@ use rime_canon::framing::to_hex;
 use rime_facts::TargetSm;
 use rime_xla::plan::{
     OutputDims as XlaOutputDims, PlanOutcome, plan_composite_output_dims,
-    plan_region_with_output_dims,
+    plan_region_standalone_with_output_dims,
 };
 use rime_xla::schema::{
     AttrDefault as XlaAttrDefault, COMPOSITE_SCHEMAS, COMPOSITE_VERSION, IO_DTYPE_TAGS,
@@ -5217,9 +5217,12 @@ fn xla_composite_output_dims<'py>(
     }
 }
 
-/// Emission-free XLA composite admission query backed directly by `rime_xla::plan::plan_region`
-/// (the exact single source of truth called by XLA's `RimeCompositeRewriter`, validating target
-/// hardware, composite contract, and launch ABI without emitting PTX on Stage 4 families).
+/// Emission-free XLA composite admission query backed by `rime_xla::plan::plan_region_standalone_with_output_dims`.
+///
+/// Admits plain dense products at trace time so emitted `rime.gemm` composites remain eligible for
+/// post-emission fusion (`rms_split_fusion`, `boundary_fusion`, `b_parts=2`, saved RMS stats);
+/// unfused plain dense products on reference-deferred targets are handed back to XLA in
+/// `rime_xla::plan::plan_region` unless explicitly requested (`explicit=true`).
 ///
 /// Accepts concrete shape descriptors either as `(dtype, dims)` tuples or objects with `.dtype`
 /// and `.shape` attributes (such as `jax.ShapeDtypeStruct` or array values). Returns
@@ -5270,7 +5273,7 @@ fn codegen_plan_xla_composite<'py>(
         driver_ptx_minor,
     )?;
     let out = PyDict::new(py);
-    let res = plan_region_with_output_dims(&req).map_err(map_xla_plan_error)?;
+    let res = plan_region_standalone_with_output_dims(&req).map_err(map_xla_plan_error)?;
     out.set_item("seconds", res.gemm_seconds().map_err(map_xla_plan_error)?)?;
     match res.outcome {
         PlanOutcome::Accepted(resp) => {
