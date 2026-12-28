@@ -3464,5 +3464,144 @@ mod tests {
             assert_eq!(rounded.replacements[0].results[0].dtype, FusionDtype::F32);
             compile_rep(&rounded.replacements[0]);
         }
+
+        // 9. Split `rime.row_norm_fwd` directly into packed/split (`b_parts=2`) SwiGLU GEMM/GMM
+        //    (+ optional `mxfp8` block_quantize), compiling every emitted kernel to B300 PTX,
+        //    verifying `norm.accurate` propagation and escaping-gate fallback.
+        {
+            let add_norm = |g: &mut Graph, x: rime_fusion::ir::ValueId, w: rime_fusion::ir::ValueId, acc: bool| {
+                let mut attrs = vec![
+                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                    ("has_weight".into(), AttrVal::Bool(true)),
+                    ("eps".into(), AttrVal::F64(1e-6)),
+                ];
+                if acc {
+                    attrs.push(("accurate".into(), AttrVal::Bool(true)));
+                }
+                g.push_node(
+                    Op::Composite { name: "rime.row_norm_fwd".into(), version: 1, attrs },
+                    vec![x, w],
+                    vec![
+                        Shape::new(FusionDtype::Bf16, [512, 1024]),
+                        Shape::new(FusionDtype::F32, [512]),
+                    ],
+                )
+                .1
+            };
+            let add_raw_sw = |g: &mut Graph, gate: rime_fusion::ir::ValueId, up: rime_fusion::ir::ValueId| {
+                let (_, sig) = g.push_node(Op::Unary(UnaryOp::Sigmoid), vec![gate], vec![Shape::new(FusionDtype::F32, [512, 1024])]);
+                let (_, silu) = g.push_node(Op::Binary(BinaryOp::Mul), vec![gate, sig[0]], vec![Shape::new(FusionDtype::F32, [512, 1024])]);
+                let (_, sw) = g.push_node(Op::Binary(BinaryOp::Mul), vec![silu[0], up], vec![Shape::new(FusionDtype::F32, [512, 1024])]);
+                g.push_node(Op::Convert, vec![sw[0]], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]).1[0]
+            };
+            let dot_nk = DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![1] };
+            let make_dense_split = |acc: bool| {
+                let mut g = Graph::default();
+                let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+                let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
+                let (_, wg) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1024])]);
+                let (_, wu) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1024])]);
+                let norm = add_norm(&mut g, x[0], nw[0], acc);
+                let (_, dg) = g.push_node(Op::Dot(dot_nk.clone()), vec![norm[0], wg[0]], vec![Shape::new(FusionDtype::F32, [512, 1024])]);
+                let (_, du) = g.push_node(Op::Dot(dot_nk.clone()), vec![norm[0], wu[0]], vec![Shape::new(FusionDtype::F32, [512, 1024])]);
+                (g, norm, dg[0], du[0])
+            };
+
+            // 9a. Dense split `Dot` + `Dot` -> raw SwiGLU -> `Bf16` (normal + escaping gate).
+            for escape_gate in [false, true] {
+                let (mut g, norm, dg, du) = make_dense_split(false);
+                let out = add_raw_sw(&mut g, dg, du);
+                g.outputs = if escape_gate { vec![out, dg, norm[1]] } else { vec![out, norm[1]] };
+                let plan = rewrite_graph_admitted(&g, target, &opts).unwrap();
+                let norm_rep = plan.replacements.iter().find(|r| r.composite_name == "rime.row_norm_fwd").expect("stats_only norm");
+                assert!(norm_rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("stats_only".into())));
+                let gemms: Vec<&Replacement> = plan.replacements.iter().filter(|r| r.composite_name == "rime.gemm").collect();
+                if escape_gate {
+                    assert_eq!(gemms.len(), 2, "escaping gate must fall back to 2 prologue_a gemms: {plan:?}");
+                    assert!(gemms.iter().all(|r| r.attrs.iter().any(|(k, _)| k == "prologue_a")));
+                } else {
+                    assert_eq!(gemms.len(), 1, "RMSNorm -> split SwiGLU must fuse into 1 gemm: {plan:?}");
+                    let rep = gemms[0];
+                    assert!(rep.attrs.iter().any(|(k, v)| k == "b_parts" && *v == AttrVal::I64(2)));
+                    assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("swiglu".into())));
+                    assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
+                    assert!(rep.attrs.iter().any(|(k, _)| k == "hook"));
+                    assert_eq!(rep.operands.len(), 5, "must carry [x, wg, wu, msq, nw]");
+                    compile_rep(norm_rep);
+                    compile_rep(rep);
+                }
+            }
+
+            // 9b. Dense packed `Dot([512, 2048])` -> half-slices -> raw SwiGLU -> `Bf16`.
+            {
+                let mut g = Graph::default();
+                let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+                let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
+                let (_, wp) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [2048, 1024])]);
+                let norm = add_norm(&mut g, x[0], nw[0], false);
+                let (_, dp) = g.push_node(Op::Dot(dot_nk.clone()), vec![norm[0], wp[0]], vec![Shape::new(FusionDtype::F32, [512, 2048])]);
+                let (_, s0) = g.push_node(Op::Slice { starts: vec![0, 0], limits: vec![512, 1024], strides: vec![1, 1] }, vec![dp[0]], vec![Shape::new(FusionDtype::F32, [512, 1024])]);
+                let (_, s1) = g.push_node(Op::Slice { starts: vec![0, 1024], limits: vec![512, 2048], strides: vec![1, 1] }, vec![dp[0]], vec![Shape::new(FusionDtype::F32, [512, 1024])]);
+                let out = add_raw_sw(&mut g, s0[0], s1[0]);
+                g.outputs = vec![out, norm[1]];
+                let plan = rewrite_graph_admitted(&g, target, &opts).unwrap();
+                let rep = plan.replacements.iter().find(|r| r.composite_name == "rime.gemm").expect("fused packed gemm");
+                assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("swiglu".into())));
+                assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
+                assert!(rep.attrs.iter().any(|(k, _)| k == "hook"));
+                assert_eq!(rep.operands.len(), 4, "must carry [x, wp, msq, nw]");
+                compile_rep(rep);
+            }
+
+            // 9c. MoE split `rime.grouped_gmm` + `rime.grouped_gmm` -> raw SwiGLU -> `Bf16`.
+            {
+                let mut g = Graph::default();
+                let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [512, 1024])]);
+                let (_, nw) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024])]);
+                let (_, wg) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 1024, 1024])]);
+                let (_, wu) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [4, 1024, 1024])]);
+                let (_, offs) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::S32, [5])]);
+                let norm = add_norm(&mut g, x[0], nw[0], false);
+                let gmm_op = Op::Composite { name: "rime.grouped_gmm".into(), version: 1, attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))] };
+                let (_, dg) = g.push_node(gmm_op.clone(), vec![norm[0], wg[0], offs[0]], vec![Shape::new(FusionDtype::F32, [512, 1024])]);
+                let (_, du) = g.push_node(gmm_op, vec![norm[0], wu[0], offs[0]], vec![Shape::new(FusionDtype::F32, [512, 1024])]);
+                let out = add_raw_sw(&mut g, dg[0], du[0]);
+                g.outputs = vec![out, norm[1]];
+                let plan = rewrite_graph_admitted(&g, target, &opts).unwrap();
+                let rep = plan.replacements.iter().find(|r| r.composite_name == "rime.grouped_gmm").expect("fused moe gmm");
+                assert!(rep.attrs.iter().any(|(k, v)| k == "b_parts" && *v == AttrVal::I64(2)));
+                assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("swiglu".into())));
+                assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
+                assert!(rep.attrs.iter().any(|(k, _)| k == "hook"));
+                assert_eq!(rep.operands.len(), 6, "must carry [x, wg, wu, offs, msq, nw]");
+                compile_rep(rep);
+            }
+
+            // 9d. Dense split `Dot` + `Dot` -> `rime.swiglu(apart)` -> `rime.block_quantize(mxfp8)`
+            //     with `accurate = true` propagated from `rime.row_norm_fwd`.
+            {
+                let (mut g, norm, dg, du) = make_dense_split(true);
+                let (_, sw) = g.push_node(
+                    Op::Composite { name: "rime.swiglu".into(), version: 1, attrs: vec![("layout".into(), AttrVal::Str("apart".into()))] },
+                    vec![dg, du],
+                    vec![Shape::new(FusionDtype::F32, [512, 1024])],
+                );
+                let (_, bq) = g.push_node(
+                    Op::Composite { name: "rime.block_quantize".into(), version: 1, attrs: vec![("format".into(), AttrVal::Str("mxfp8".into()))] },
+                    vec![sw[0]],
+                    vec![Shape::new(FusionDtype::F8E4M3Fn, [512, 1024]), Shape::new(FusionDtype::F8E8M0Fnu, [512, 32])],
+                );
+                g.outputs = vec![bq[0], bq[1], norm[1]];
+                let plan = rewrite_graph_admitted(&g, target, &opts).unwrap();
+                let rep = plan.replacements.iter().find(|r| r.composite_name == "rime.gemm").expect("fused mxfp8 swiglu gemm");
+                assert!(rep.attrs.iter().any(|(k, v)| k == "b_parts" && *v == AttrVal::I64(2)));
+                assert!(rep.attrs.iter().any(|(k, v)| k == "epilogue" && *v == AttrVal::Str("swiglu".into())));
+                assert!(rep.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("mxfp8".into())));
+                assert!(rep.attrs.iter().any(|(k, v)| k == "accurate" && *v == AttrVal::Bool(true)));
+                assert!(rep.attrs.iter().any(|(k, _)| k == "prologue_a"));
+                assert_eq!(rep.operands.len(), 5, "must carry [x, wg, wu, msq, nw]");
+                compile_rep(rep);
+            }
+        }
     }
 }

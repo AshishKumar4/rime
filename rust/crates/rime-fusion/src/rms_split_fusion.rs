@@ -36,12 +36,16 @@ use rime_ptx::codegen::rows::{
 };
 
 use crate::RewriteOptions;
+use crate::boundary_fusion::{
+    NormPrologueA, SwigluQuantFusion, try_fuse_norm_apart_swiglu,
+    try_fuse_norm_packed_swiglu_or_quant,
+};
 use crate::hook_build::CompiledHook;
 use crate::ir::{
     AttrVal, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, ValueId,
 };
 use crate::product_fusion::{
-    DenseMatmul, PrologueCapture, match_dense_matmul, match_plain_gemm_composite,
+    DenseMatmul, PrologueCapture, match_dense_matmul, match_plain_gemm_composite, plan_gemm_launch,
     try_fuse_matmul_with_synthetic_a,
 };
 
@@ -536,40 +540,92 @@ fn try_split_row_norm(
         local_claimed.insert(c.node_id);
     }
 
+    let allowed_matmuls: HashSet<NodeId> = consumers
+        .iter()
+        .filter(|c| matches!(c.kind, ConsumerKind::Matmul(_)))
+        .map(|c| c.node_id)
+        .collect();
+    let mut handled: HashSet<NodeId> = HashSet::new();
+    let make_synth = |m: u64, k: u64| -> Option<PrologueCapture> {
+        let root_mma = source_dtype.to_stored_mma_dtype()?;
+        let hook = build_norm_prologue_hook(
+            norm, m, k, out_dtype, out_hdt, weight_dtype, weight_hdt,
+        )?;
+        Some(PrologueCapture {
+            root_val: source_val,
+            root_stored: Stored::Elements(root_mma),
+            hook,
+            all_nodes: Vec::new(),
+        })
+    };
+
+    // Pre-pass: pair split gate/up matmul consumers of the same `row_norm_fwd` feeding SwiGLU
+    // (+ optional block_quantize) into ONE `b_parts=2, epilogue="swiglu", prologue_a=...` launch
+    // so `x`, `msq`, and `w` are read and normalized once instead of twice.
+    if allowed_matmuls.len() >= 2 {
+        for consumer in &consumers {
+            if handled.contains(&consumer.node_id) {
+                continue;
+            }
+            let ConsumerKind::Matmul(mm) = &consumer.kind else { continue };
+            let Some(synth) = make_synth(mm.m, mm.k) else { continue };
+            let mut pair_claimed = local_claimed.clone();
+            for &mid in &allowed_matmuls {
+                if !handled.contains(&mid) {
+                    pair_claimed.remove(&mid);
+                }
+            }
+            let Some(fusion) = try_fuse_norm_apart_swiglu(
+                graph, index, target, options, &pair_claimed, &allowed_matmuls, mm,
+                NormPrologueA { capture: &synth, accurate: norm.accurate },
+            ) else {
+                continue;
+            };
+            if fusion.matmul_nodes.iter().any(|mid| handled.contains(mid)) {
+                continue;
+            }
+            if let Some((mut rep, delta_s)) =
+                price_norm_swiglu_fusion(graph, target, options, admit_single, &synth, fusion)
+            {
+                rep.estimated_saved_seconds = 0.0;
+                total_consumer_delta_s += delta_s;
+                for &mid in &rep.replaced_nodes {
+                    if allowed_matmuls.contains(&mid) {
+                        handled.insert(mid);
+                    }
+                    local_claimed.insert(mid);
+                }
+                dependents.push(rep);
+            }
+        }
+    }
+
     for consumer in &consumers {
+        if handled.contains(&consumer.node_id) {
+            continue;
+        }
         local_claimed.remove(&consumer.node_id);
         let (mut rep, consumer_delta_s) = match &consumer.kind {
             ConsumerKind::Matmul(mm) => {
-                let root_mma = source_dtype.to_stored_mma_dtype()?;
-                let hook = build_norm_prologue_hook(
-                    norm,
-                    mm.m,
-                    mm.k,
-                    out_dtype,
-                    out_hdt,
-                    weight_dtype,
-                    weight_hdt,
-                )?;
-                let synth = PrologueCapture {
-                    root_val: source_val,
-                    root_stored: Stored::Elements(root_mma),
-                    hook,
-                    all_nodes: Vec::new(),
-                };
-                let mut mm_prec = mm.clone();
-                mm_prec.controls.accurate |= norm.accurate;
-                let cand = try_fuse_matmul_with_synthetic_a(
-                    graph,
-                    index,
-                    target,
-                    options,
-                    admit_single,
-                    &local_claimed,
-                    consumer.node_id,
-                    &mm_prec,
-                    synth,
-                )?;
-                (cand.replacement, cand.cost_delta_seconds)
+                let synth = make_synth(mm.m, mm.k)?;
+                // First try packed SwiGLU / post-GEMM block_quantize + `prologue_a` so packed
+                // MLP projections absorb both the norm prologue and SwiGLU/quant epilogue at once.
+                if let Some(fusion) = try_fuse_norm_packed_swiglu_or_quant(
+                    graph, index, target, options, &local_claimed, consumer.node_id, mm,
+                    NormPrologueA { capture: &synth, accurate: norm.accurate },
+                ) && let Some(priced) =
+                    price_norm_swiglu_fusion(graph, target, options, admit_single, &synth, fusion)
+                {
+                    priced
+                } else {
+                    let mut mm_prec = mm.clone();
+                    mm_prec.controls.accurate |= norm.accurate;
+                    let cand = try_fuse_matmul_with_synthetic_a(
+                        graph, index, target, options, admit_single,
+                        &local_claimed, consumer.node_id, &mm_prec, synth,
+                    )?;
+                    (cand.replacement, cand.cost_delta_seconds)
+                }
             }
             ConsumerKind::GroupedTgmm(tgmm) => {
                 let source_mma = source_dtype.to_stored_mma_dtype()?;
@@ -1023,6 +1079,67 @@ fn try_split_row_norm(
     };
 
     Some((dependents, norm_rep, view_nodes))
+}
+
+fn price_norm_swiglu_fusion(
+    graph: &Graph,
+    target: NvidiaTargetFacts,
+    options: &RewriteOptions,
+    admit_single: &dyn Fn(&Replacement) -> bool,
+    synth: &PrologueCapture,
+    fusion: SwigluQuantFusion,
+) -> Option<(Replacement, f64)> {
+    let epilogue = if fusion.swiglu_fused { GemmEpilogue::SwigluPacked } else { GemmEpilogue::Plain };
+    let fused_req = fusion.mm.plan_request(
+        fusion.output_dtype, epilogue, fusion.b_parts, fusion.tiled_scales, fusion.fused_accurate,
+    )?;
+    let read_a = Read { stored: synth.root_stored, program: &synth.hook.program };
+    let fused_hooks = Hooks { epilogue: fusion.hook_program.as_ref(), a: Some(read_a), b: None };
+    let epilogue_scales = GemmEpilogueScales {
+        has_out_tensor_scale_buf: fusion.has_out_tensor_scale_buf,
+        ..GemmEpilogueScales::default()
+    };
+    let (fused_planned, fused_is_split) = plan_gemm_launch(
+        target, fused_req, fusion.fused_b_kn, fusion.b_parts,
+        epilogue_scales, fusion.round_pre_act, fused_hooks,
+    )?;
+    if !admit_single(&fusion.replacement) {
+        return None;
+    }
+
+    // Compare strictly against the same boundary-fused SwiGLU/quant launch without `prologue_a`,
+    // since `boundary_fusion` already achieves SwiGLU/quant fusion when `split_row_norm` declines.
+    let base_req = GemmPlanRequest { accurate: fusion.base_accurate, ..fused_req };
+    let base_hooks = Hooks { epilogue: fusion.hook_program.as_ref(), a: None, b: None };
+    let (base_planned, base_is_split) = plan_gemm_launch(
+        target, base_req, fusion.fused_b_kn, fusion.b_parts,
+        epilogue_scales, fusion.round_pre_act, base_hooks,
+    )?;
+    let fused_secs = gemm_product_seconds(
+        &fused_req, fused_planned.launch_plan.as_ref()?, &target,
+        fusion.fused_b_kn, fused_hooks, fused_is_split,
+    )
+    .ok()?;
+    let base_secs = gemm_product_seconds(
+        &base_req, base_planned.launch_plan.as_ref()?, &target,
+        fusion.fused_b_kn, base_hooks, base_is_split,
+    )
+    .ok()?;
+    let delta_s = match (fused_secs, base_secs) {
+        (Some(fused_s), Some(base_s)) => fused_s - base_s,
+        _ if options.use_cost_gate => return None,
+        _ => {
+            let side_bytes: u64 = synth
+                .hook
+                .sides
+                .iter()
+                .filter_map(|s| s.value)
+                .map(|v| graph.value_shape(v).byte_size().unwrap_or(0))
+                .sum();
+            (side_bytes as f64) / crate::dram_bytes_per_sec(target)
+        }
+    };
+    Some((fusion.replacement, delta_s))
 }
 
 fn match_grouped_tgmm(
