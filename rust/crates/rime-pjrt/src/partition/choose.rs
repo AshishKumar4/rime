@@ -24,7 +24,7 @@ use crate::compile::Target;
 use crate::exchange::reduced_as;
 use crate::flat::{constants, counted, steady, turns};
 use crate::number::Element;
-use crate::program::{Binary, Body, Dot, Node, Op, Program, Shape, Value};
+use crate::program::{Binary, Body, Node, Op, Program, Shape, Value};
 use crate::sharding::{Axis, Grid, Sharding};
 
 /// The axes, by their numbers in the grid, over which each dimension of a tensor is split. Neighbouring parts are next
