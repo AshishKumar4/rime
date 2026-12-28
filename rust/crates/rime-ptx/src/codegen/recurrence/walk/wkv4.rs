@@ -7,6 +7,17 @@ use crate::codegen::recurrence::lanes::emit_mask_ptr;
 
 const ONE: &str = "0f3f800000";
 const STATE: [&str; 3] = ["%f_num", "%f_den", "%f_top"];
+
+/// What fp32's `log2(e)` drops of it: a weight's exponent `d log2(e)` to twice fp32's precision (`weights`).
+const LOG2_E_REST: f32 = (std::f64::consts::LOG2_E - std::f32::consts::LOG2_E as f64) as f32;
+
+/// A frame difference whose weight `2^(-d log2 e)` lies below every fp32 value, zero.
+const WEIGHED_NOTHING: f32 = f32::MAX_EXP as f32;
+
+/// `value` as a PTX fp32 immediate.
+fn immediate(value: f32) -> String {
+    format!("0f{:08x}", value.to_bits())
+}
 const ADJOINT: [&str; 3] = ["%f_dn", "%f_dden", "%f_de"];
 
 /// A mixed pair of keys and values has fp32 outputs and output cotangents.
@@ -38,12 +49,26 @@ pub(super) fn layout(spec: &ChannelWalkSpec, facts: NvidiaTargetFacts) -> Result
 
 /// Relative weights in the larger argument's frame. One is exactly one,
 /// the other exp(-abs(left-right)). The key (right) takes a tie.
+///
+/// A key's win weighs the whole carried state by the other, so it is as exact
+/// as `ex2` itself whatever the frames' distance `d`: `2^(h + l)`, `h` the
+/// exponent `-d log2(e)` rounded, `l` what the rounding and fp32's `log2(e)`
+/// dropped (the product's exact residual, `fma`), taken to first order as
+/// `2^h (1 + l ln 2)`. `ex2` of `h` alone is off by `|h|` half-ulps of the
+/// exponent, as many relative ulps of the weight. A distance past fp32's
+/// exponents weighs nothing: held there, an empty frame's (`-inf`, a reset's)
+/// residual is no NaN, and a NaN stays one.
 fn weights(body: &mut Vec<String>, left: &str, right: &str) {
     body.push(format!("setp.ge.f32 %p_key, {right}, {left};"));
     body.push(format!("sub.f32 %f_diff, {right}, {left};"));
     body.push("abs.f32 %f_diff, %f_diff;".into());
-    body.push(format!("mul.f32 %f_diff, %f_diff, 0f{:08x};", LOG2_E_BITS | (1 << 31)));
-    body.push("ex2.approx.ftz.f32 %f_diff, %f_diff;".into());
+    body.push(format!("min.NaN.f32 %f_diff, %f_diff, {};", immediate(WEIGHED_NOTHING)));
+    body.push(format!("mul.rn.f32 %f_exp, %f_diff, {};", immediate(-std::f32::consts::LOG2_E)));
+    body.push(format!("fma.rn.f32 %f_rest, %f_diff, {}, %f_exp;", immediate(std::f32::consts::LOG2_E)));
+    body.push(format!("fma.rn.f32 %f_rest, %f_diff, {}, %f_rest;", immediate(LOG2_E_REST)));
+    body.push(format!("mul.f32 %f_rest, %f_rest, {};", immediate(-std::f32::consts::LN_2)));
+    body.push("ex2.approx.ftz.f32 %f_exp, %f_exp;".into());
+    body.push("fma.rn.f32 %f_diff, %f_exp, %f_rest, %f_exp;".into());
     body.push(format!("selp.f32 %f_past, %f_diff, {ONE}, %p_key;"));
     body.push(format!("selp.f32 %f_now, {ONE}, %f_diff, %p_key;"));
 }
@@ -241,7 +266,8 @@ impl WalkBody<'_> {
         pred.push("%p_key".into());
         floats.extend(STATE.map(String::from));
         floats.extend([
-            "%f_origin", "%f_age", "%f_decay", "%f_bonus", "%f_diff", "%f_out", "%f_inv", "%f_own", "%f_past", "%f_now",
+            "%f_origin", "%f_age", "%f_decay", "%f_bonus", "%f_diff", "%f_exp", "%f_rest", "%f_out", "%f_inv", "%f_own",
+            "%f_past", "%f_now",
         ].map(String::from));
         if self.backward {
             floats.extend(ADJOINT.map(String::from));
@@ -289,6 +315,46 @@ mod tests {
         let (bars, _) = run_channel_walk(&spec, facts, true, operands, vec![4, 4, 4, 4, 12]);
         let found: Vec<_> = bars.iter().flat_map(|values| read_f32s(values)).collect();
         assert_eq!(found, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_winning_key_weighs_the_carried_state_as_exactly_as_its_exponential_whatever_its_distance() {
+        // Each channel's key wins by its own distance d from the aged frame, 4 to 12 units, over a carried
+        // denominator 2^10 e^d that its weight brings to 2^10: the denominator past the token holds that
+        // weight's error. Its exponent's rounding alone is off by up to |d log2 e| half-ulps of it.
+        let channels = 32usize;
+        let spec = ChannelWalkSpec {
+            target_sm: TargetSm::Sm80,
+            kind: WalkKind::Wkv4,
+            io_dtype: ReductionIoDType::F32,
+            gate_dtype: ReductionIoDType::F32,
+            gate_group: 1,
+            batch: 1,
+            seq_len: 1,
+            channels: channels as u32,
+            has_starts: false,
+            uses_pdl: false,
+            span_tokens: 0,
+        };
+        let facts = NvidiaTargetFacts::for_sm(spec.target_sm).unwrap();
+        let turns = layout(&spec, facts).unwrap().turns as usize;
+        let decay = -1.0f32;
+        let distance: Vec<f32> = (0..channels).map(|c| 4.0 + 0.25 * c as f32 + (c % 5) as f32 / 512.0).collect();
+        let key: Vec<f32> = distance.iter().map(|d| d + decay).collect();
+        let carried: Vec<f32> = distance.iter().map(|d| (1024.0 * f64::from(*d).exp()) as f32).collect();
+        let mut state = vec![0.0; 3 * channels];
+        state[channels..2 * channels].copy_from_slice(&carried);
+        let zeros = vec![0.0; channels];
+        let operands =
+            vec![f32_bytes(&key), f32_bytes(&zeros), f32_bytes(&vec![decay; channels]), f32_bytes(&zeros), f32_bytes(&state)];
+        let (out, _) = run_channel_walk(&spec, facts, false, operands, vec![4 * channels, 12 * channels, 12 * channels * turns]);
+        let ended = read_f32s(&out[1]);
+        for c in 0..channels {
+            let weight = (f64::from(decay) - f64::from(key[c])).exp();
+            let truth = f64::from(carried[c]).mul_add(weight, 1.0);
+            let error = (f64::from(ended[channels + c]) - truth).abs() / truth;
+            assert!(error <= 2.0 * f64::from(f32::EPSILON), "distance {}: {error:e} of {truth}", distance[c]);
+        }
     }
 
     #[test]
