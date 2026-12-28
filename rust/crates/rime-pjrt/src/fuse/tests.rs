@@ -5036,7 +5036,8 @@ fn direct_write_views_eliminate_dus_and_concat_copies() {
         let h0_2d = maker.op(0, Op::Dot(gemm_dot.clone()), &[x, w0], (Element::F32, &[64, 128]));
         let h0 = maker.op(0, Op::Reshape, &[h0_2d], (Element::F32, &[1, 64, 128]));
         let d0 = maker.op(0, Op::DynamicUpdateSlice, &[z, h0, c0, c0, c0], (Element::F32, &[2, 64, 128]));
-        let mid = maker.op(0, Op::Convert, &[h0_2d], (Element::Bf16, &[64, 128]));
+        let sq = maker.op(0, Op::Binary(Binary::Multiply), &[h0_2d, h0_2d], (Element::F32, &[64, 128]));
+        let mid = maker.op(0, Op::Convert, &[sq], (Element::Bf16, &[64, 128]));
         let h1_2d = maker.op(0, Op::Dot(gemm_dot.clone()), &[mid, w1], (Element::F32, &[64, 128]));
         let h1 = maker.op(0, Op::Reshape, &[h1_2d], (Element::F32, &[1, 64, 128]));
         let d1 = maker.op(0, Op::DynamicUpdateSlice, &[d0, h1, c1, c0, c0], (Element::F32, &[2, 64, 128]));
