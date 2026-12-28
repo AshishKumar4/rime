@@ -58,6 +58,7 @@ pub(crate) fn partition(
     hoist: bool,
 ) -> Result<Local, Error> {
     let mut program = flat(program)?;
+    composite::validate_composite_contracts(&program)?;
     // One may be in another's definition.
     loop {
         let places = over_devices(&program);

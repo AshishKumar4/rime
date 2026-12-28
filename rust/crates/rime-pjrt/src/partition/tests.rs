@@ -2135,6 +2135,23 @@ fn composite_partition_preserves_while_reshape_and_scaled_heads() {
         assert!(exchanges(&dev.steps).is_empty(), "4a: expected zero exchanges, got {:?}", exchanges(&dev.steps));
         assert_eq!(launch_names(&dev), vec!["rime.attention"], "4a: must emit native rime.attention");
         run_2gpu_vs_host(&prog, &dev, &host, 207427, 2e-2, "attn_bshd_tp2");
+
+        // Colliding invalid pin: global `heads=2` on global `Q=4` heads under TP=2 would match
+        // local `Q=2` after sharding, so pre-partition validation must reject it with InvalidArgument.
+        let mut bad_tp = prog.clone();
+        let bad_tp_body = bad_tp.main().body;
+        for node in &mut bad_tp.bodies[bad_tp_body].nodes {
+            if let Op::Composite(c) = &mut node.op && c.name == "rime.attention" {
+                for (k, v) in &mut c.attrs {
+                    if k == "heads" {
+                        *v = Setting::Integer(2);
+                    }
+                }
+            }
+        }
+        let err = compile(bad_tp, &Options { partitions: 2, ..Options::default() }, &dev2)
+            .expect_err("4a colliding global heads=2 on Q=4 under TP=2 must fail");
+        assert_eq!(err.code, crate::Code::InvalidArgument, "expected InvalidArgument, got {err}");
     }
 
     // 4b. Flattened `bhsd` `[B*H, S, D]` with `B == H == 2` (`BH = 4`, `heads = 2`) where `H` is
@@ -2188,108 +2205,115 @@ fn composite_partition_preserves_while_reshape_and_scaled_heads() {
         );
     }
 
-    // 4c. Global contract validation: invalid unsharded explicit `heads=8` or `gqa_ratio=4` on
-    //     BSHD `Q=4, K=2` (both top-level and nested inside an outer composite) must NEVER be
-    //     silently overwritten to match local shapes; Stage 4 must still decline them.
-    for (bad_attr, bad_val, expect_substr) in [
-        ("heads", 8i64, "heads=8"),
-        ("gqa_ratio", 4i64, "gqa_ratio=4"),
-    ] {
-        let mut m = Maker::new(207430);
-        let q = m.param(Element::Bf16, &[2, 64, 4, 64]);
-        let k = m.param(Element::Bf16, &[2, 64, 2, 64]);
-        let v = m.param(Element::Bf16, &[2, 64, 2, 64]);
-        let body = m.body(&[q, k, v]);
-        let [bq, _bk, _bv] = m.program.bodies[body].args[..] else { unreachable!() };
-        let o_b = m.op(body, Op::Convert, &[bq], (Element::F32, &[2, 64, 4, 64]));
-        let lse_b = m.op(body, Op::Constant(Literal { bytes: 0.0f32.to_le_bytes().to_vec(), splat: true }), &[], (Element::F32, &[2, 4, 64]));
-        let mx_b = m.op(body, Op::Constant(Literal { bytes: 0.0f32.to_le_bytes().to_vec(), splat: true }), &[], (Element::F32, &[2, 4, 64]));
-        m.program.bodies[body].results = vec![o_b, lse_b, mx_b];
-        let inner_fn = m.program.functions.len();
-        m.program.functions.push(Function {
-            name: "bad_attn_def".into(), body, params: vec![Param::default(); 3], results: vec![None; 3], spaces: vec![Space::Device],
-        });
-        let bad_attrs = vec![
+    // 4c. Global contract validation: invalid explicit `heads=8` or `gqa_ratio=4` on BSHD
+    //     `Q=4, K=2` (both top-level and nested inside an outer composite) plus mismatched
+    //     `rime.recurrence_bwd` `num_heads` vs `skip` must fail with typed `Code::InvalidArgument`,
+    //     while identical valid controls pass `partition`.
+    {
+        let dev1 = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+        let make_bshd = |attrs: Vec<(String, Setting)>, nested: bool| {
+            let mut m = Maker::new(207430);
+            let q = m.param(Element::Bf16, &[2, 64, 4, 64]);
+            let k = m.param(Element::Bf16, &[2, 64, 2, 64]);
+            let v = m.param(Element::Bf16, &[2, 64, 2, 64]);
+            let ib = m.body(&[q, k, v]);
+            let [ibq, _, _] = m.program.bodies[ib].args[..] else { unreachable!() };
+            let io = m.op(ib, Op::Convert, &[ibq], (Element::F32, &[2, 64, 4, 64]));
+            m.program.bodies[ib].results = vec![io];
+            let ifn = m.program.functions.len();
+            m.program.functions.push(Function {
+                name: "bshd_contract_inner".into(), body: ib, params: vec![Param::default(); 3], results: vec![None], spaces: vec![Space::Device],
+            });
+            let out = if nested {
+                let ob = m.body(&[q, k, v]);
+                let [obq, obk, obv] = m.program.bodies[ob].args[..] else { unreachable!() };
+                let oo = m.op(
+                    ob,
+                    Op::Composite(Composite { name: "rime.attention".into(), version: 1, attrs, function: ifn }),
+                    &[obq, obk, obv],
+                    (Element::F32, &[2, 64, 4, 64]),
+                );
+                m.program.bodies[ob].results = vec![oo];
+                let ofn = m.program.functions.len();
+                m.program.functions.push(Function {
+                    name: "bshd_contract_outer".into(), body: ob, params: vec![Param::default(); 3], results: vec![None], spaces: vec![Space::Device],
+                });
+                m.op(
+                    0,
+                    Op::Composite(Composite { name: "test.wrap".into(), version: 1, attrs: Vec::new(), function: ofn }),
+                    &[q, k, v],
+                    (Element::F32, &[2, 64, 4, 64]),
+                )
+            } else {
+                m.op(
+                    0,
+                    Op::Composite(Composite { name: "rime.attention".into(), version: 1, attrs, function: ifn }),
+                    &[q, k, v],
+                    (Element::F32, &[2, 64, 4, 64]),
+                )
+            };
+            m.returns(&[out])
+        };
+        let valid_attrs = vec![
             ("direction".into(), Setting::Text("forward".into())),
             ("layout".into(), Setting::Text("bshd".into())),
-            (bad_attr.into(), Setting::Integer(bad_val)),
+            ("heads".into(), Setting::Integer(4)),
+            ("gqa_ratio".into(), Setting::Integer(2)),
             ("mask".into(), Setting::Text("causal".into())),
             ("scale".into(), Setting::Float(0.125)),
         ];
-        // Top-level unsharded check
-        let (o_v, lse_v, mx_v) = (
-            m.value(Element::F32, &[2, 64, 4, 64]),
-            m.value(Element::F32, &[2, 4, 64]),
-            m.value(Element::F32, &[2, 4, 64]),
-        );
-        m.node(
-            0,
-            Op::Composite(Composite { name: "rime.attention".into(), version: 1, attrs: bad_attrs.clone(), function: inner_fn }),
-            &[q, k, v],
-            vec![o_v, lse_v, mx_v],
-        );
-        let prog = m.returns(&[o_v]);
-        let dev1 = Target { device: Some(B200), devices: vec![0], ..Target::default() };
-        let err = compile(prog, &Options::default(), &dev1).expect_err("invalid explicit attr must be declined");
-        assert!(
-            err.to_string().contains(expect_substr),
-            "expected decline mentioning {expect_substr}, got {err}"
-        );
+        for nested in [false, true] {
+            partition(&make_bshd(valid_attrs.clone(), nested), &Options::default(), &dev1, false)
+                .expect("valid BSHD control must pass partition");
+            for (bad_attr, bad_val) in [("heads", 8i64), ("gqa_ratio", 4i64)] {
+                let mut attrs = valid_attrs.clone();
+                for (k, v) in &mut attrs {
+                    if k == bad_attr {
+                        *v = Setting::Integer(bad_val);
+                    }
+                }
+                let err = partition(&make_bshd(attrs, nested), &Options::default(), &dev1, false)
+                    .err()
+                    .expect("invalid global attr must fail partition");
+                assert_eq!(err.code, crate::Code::InvalidArgument, "nested={nested} {bad_attr}={bad_val}: {err}");
+            }
+        }
 
-        // Nested composite unsharded check: `copy_in` must preserve invalid attr untouched too.
-        let mut m2 = Maker::new(207431);
-        let q2 = m2.param(Element::Bf16, &[2, 64, 4, 64]);
-        let k2 = m2.param(Element::Bf16, &[2, 64, 2, 64]);
-        let v2 = m2.param(Element::Bf16, &[2, 64, 2, 64]);
-        let ib = m2.body(&[q2, k2, v2]);
-        let [ibq, _, _] = m2.program.bodies[ib].args[..] else { unreachable!() };
-        let io = m2.op(ib, Op::Convert, &[ibq], (Element::F32, &[2, 64, 4, 64]));
-        m2.program.bodies[ib].results = vec![io];
-        let ifn = m2.program.functions.len();
-        m2.program.functions.push(Function {
-            name: "nested_bad_inner".into(), body: ib, params: vec![Param::default(); 3], results: vec![None], spaces: vec![Space::Device],
-        });
-        let ob = m2.body(&[q2, k2, v2]);
-        let [obq, obk, obv] = m2.program.bodies[ob].args[..] else { unreachable!() };
-        let oo = m2.op(
-            ob,
-            Op::Composite(Composite { name: "rime.attention".into(), version: 1, attrs: bad_attrs, function: ifn }),
-            &[obq, obk, obv],
-            (Element::F32, &[2, 64, 4, 64]),
-        );
-        m2.program.bodies[ob].results = vec![oo];
-        let ofn = m2.program.functions.len();
-        m2.program.functions.push(Function {
-            name: "nested_bad_outer".into(), body: ob, params: vec![Param::default(); 3], results: vec![None], spaces: vec![Space::Device],
-        });
-        let out2 = m2.op(
-            0,
-            Op::Composite(Composite { name: "test.wrap".into(), version: 1, attrs: Vec::new(), function: ofn }),
-            &[q2, k2, v2],
-            (Element::F32, &[2, 64, 4, 64]),
-        );
-        let prog2 = m2.returns(&[out2]);
-        let local2 = partition(&prog2, &Options::default(), &dev1, false).expect("part nested bad");
-        let nested_fn = local2.program.bodies[local2.program.main().body]
-            .nodes
-            .iter()
-            .find_map(|n| match &n.op {
-                Op::Composite(c) if c.name == "test.wrap" => Some(c.function),
-                _ => None,
-            })
-            .expect("outer wrapper");
-        let inner_attrs = local2.program.body_of(nested_fn)
-            .nodes
-            .iter()
-            .find_map(|n| match &n.op {
-                Op::Composite(c) if c.name == "rime.attention" => Some(&c.attrs),
-                _ => None,
-            })
-            .expect("nested rime.attention");
-        assert!(
-            inner_attrs.iter().any(|(k, v)| k == bad_attr && matches!(v, Setting::Integer(x) if *x == bad_val)),
-            "nested unsharded {bad_attr}={bad_val} must stay untouched, got {inner_attrs:?}"
-        );
+        // `rime.recurrence_bwd` `has_skip=true`: `num_heads` must match `skip[H]`.
+        let make_rec_bwd = |num_heads: i64| {
+            let mut m = Maker::new(207431);
+            let q = m.param(Element::F32, &[8, 16, 8]);
+            let skip = m.param(Element::F32, &[4]);
+            let b = m.body(&[q, skip]);
+            let [bq, _bs] = m.program.bodies[b].args[..] else { unreachable!() };
+            m.program.bodies[b].results = vec![bq];
+            let f = m.program.functions.len();
+            m.program.functions.push(Function {
+                name: "rec_bwd_skip".into(), body: b, params: vec![Param::default(); 2], results: vec![None], spaces: vec![Space::Device],
+            });
+            let out = m.op(
+                0,
+                Op::Composite(Composite {
+                    name: "rime.recurrence_bwd".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("decay".into(), Setting::Text("scalar".into())),
+                        ("delta_rule".into(), Setting::Bool(false)),
+                        ("has_skip".into(), Setting::Bool(true)),
+                        ("num_heads".into(), Setting::Integer(num_heads)),
+                    ],
+                    function: f,
+                }),
+                &[q, skip],
+                (Element::F32, &[8, 16, 8]),
+            );
+            m.returns(&[out])
+        };
+        partition(&make_rec_bwd(4), &Options::default(), &dev1, false).expect("valid recurrence_bwd skip control");
+        let err = partition(&make_rec_bwd(2), &Options::default(), &dev1, false)
+            .err()
+            .expect("mismatched recurrence_bwd num_heads=2 vs skip[4] must fail");
+        assert_eq!(err.code, crate::Code::InvalidArgument, "expected InvalidArgument, got {err}");
     }
 
     // 4d. BSHD `direction="delta"` MQA (`Hq=4, Hkv=1`, explicit `heads=4, gqa_ratio=4`) under TP=2
@@ -2389,6 +2413,23 @@ fn composite_partition_preserves_while_reshape_and_scaled_heads() {
         assert!(exchanges(&dev.steps).is_empty(), "4d: expected zero exchanges");
         assert_eq!(launch_names(&dev), vec!["rime.attention"], "4d: must emit native rime.attention delta");
         run_2gpu_vs_host(&prog, &dev, &host, 207432, 2e-2, "attn_delta_mqa_tp2");
+
+        // Colliding invalid pin: global `gqa_ratio=2` on global `Hq=4, Hkv=1` (true ratio 4) would
+        // accidentally match local `2/1 = 2` under TP=2; pre-partition validation must reject it.
+        let mut bad_gqa = prog.clone();
+        let bad_gqa_body = bad_gqa.main().body;
+        for node in &mut bad_gqa.bodies[bad_gqa_body].nodes {
+            if let Op::Composite(c) = &mut node.op && c.name == "rime.attention" {
+                for (k, v) in &mut c.attrs {
+                    if k == "gqa_ratio" {
+                        *v = Setting::Integer(2);
+                    }
+                }
+            }
+        }
+        let err = compile(bad_gqa, &Options { partitions: 2, ..Options::default() }, &dev2)
+            .expect_err("4d colliding global gqa_ratio=2 on Hq=4,Hkv=1 under TP=2 must fail");
+        assert_eq!(err.code, crate::Code::InvalidArgument, "expected InvalidArgument, got {err}");
     }
 
     // 4e. Ordinary unsplit flattened `bhsd` `rime.attention` (`BH=8, heads=4`, `B=2`) under DP=2

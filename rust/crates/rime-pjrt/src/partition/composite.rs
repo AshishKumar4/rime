@@ -14,6 +14,7 @@ use rime_xla::schema::{
 };
 
 use super::rules::{Dims, Role, Rule, rule};
+use crate::Error;
 use crate::program::{Body, Composite, Op, Program, Setting, Shape, Value};
 use crate::sharding::Grid;
 
@@ -85,6 +86,119 @@ fn head_layout(composite: &Composite) -> Option<HeadLayout> {
         }),
         _ => None,
     }
+}
+
+/// Validates explicit Stage 4 head-count and GQA attributes on every reachable `Op::Composite`
+/// (including nested composites) against its original global operand shapes before partitioning
+/// or `take_apart` runs, so invalid global pins can never accidentally match a sharded local shape.
+pub(super) fn validate_composite_contracts(program: &Program) -> Result<(), Error> {
+    let mut open = vec![program.main().body];
+    let mut seen = HashSet::new();
+    while let Some(body_id) = open.pop() {
+        if !seen.insert(body_id) {
+            continue;
+        }
+        for node in &program.bodies[body_id].nodes {
+            if let Op::Composite(composite) = &node.op {
+                validate_composite_head_contract(composite, &node.operands, &program.values)?;
+                open.push(program.functions[composite.function].body);
+            }
+            open.extend(node.op.bodies());
+        }
+    }
+    Ok(())
+}
+
+fn validate_composite_head_contract(
+    composite: &Composite,
+    operands: &[Value],
+    values: &[Shape],
+) -> Result<(), Error> {
+    let Some(layout) = head_layout(composite) else {
+        return Ok(());
+    };
+    let dims = |at: usize| operands.get(at).map(|&v| values[v].dims.as_slice());
+    match layout {
+        HeadLayout::Bshd { check_gqa } => {
+            let h = attr_u64(composite, "heads");
+            if h > 0
+                && let Some(oq) = dims(0)
+                && oq.len() == 4
+                && h != oq[2]
+            {
+                return Err(Error::invalid(format!(
+                    "{} heads={h} does not match global query heads {}",
+                    composite.name, oq[2]
+                )));
+            }
+            let g = attr_u64(composite, "gqa_ratio");
+            if check_gqa
+                && g > 0
+                && let (Some(oq), Some(ok)) = (dims(0), dims(1))
+                && oq.len() == 4
+                && ok.len() == 4
+                && ok[2].checked_mul(g) != Some(oq[2])
+            {
+                return Err(Error::invalid(format!(
+                    "{} gqa_ratio={g} disagrees with global Q/KV heads ({}/{})",
+                    composite.name, oq[2], ok[2]
+                )));
+            }
+        }
+        HeadLayout::Flattened { attr_name, check_gqa } => {
+            let h = attr_u64(composite, attr_name);
+            if h > 0
+                && let Some(oq) = dims(0)
+                && !oq.is_empty()
+            {
+                if !oq[0].is_multiple_of(h) {
+                    return Err(Error::invalid(format!(
+                        "{} {attr_name}={h} does not divide global leading dim {}",
+                        composite.name, oq[0]
+                    )));
+                }
+                if composite.name == COMPOSITE_RECURRENCE_BWD
+                    && attr_bool(composite, "has_skip")
+                    && let Some(&skip) = operands.last()
+                    && values[skip].dims.len() == 1
+                    && values[skip].dims[0] != h
+                {
+                    return Err(Error::invalid(format!(
+                        "{} num_heads={h} does not match skip dim {}",
+                        composite.name, values[skip].dims[0]
+                    )));
+                }
+            }
+            let g = attr_u64(composite, "gqa_ratio");
+            if check_gqa
+                && g > 0
+                && let (Some(oq), Some(ok)) = (dims(0), dims(1))
+                && !oq.is_empty()
+                && !ok.is_empty()
+                && ok[0].checked_mul(g) != Some(oq[0])
+            {
+                return Err(Error::invalid(format!(
+                    "{} gqa_ratio={g} disagrees with global Q/KV batch-heads ({}/{})",
+                    composite.name, oq[0], ok[0]
+                )));
+            }
+        }
+        HeadLayout::RecurrenceStaged { conv_width: 0, .. } => {
+            let kh = attr_u64(composite, "key_heads");
+            if kh > 0
+                && let Some(oq) = dims(0)
+                && oq.len() == 4
+                && kh != oq[2]
+            {
+                return Err(Error::invalid(format!(
+                    "{} key_heads={kh} does not match global key heads {}",
+                    composite.name, oq[2]
+                )));
+            }
+        }
+        HeadLayout::RecurrenceStaged { .. } => {}
+    }
+    Ok(())
 }
 
 /// The dimensions of a composite's operands and results that its definition computes each element
