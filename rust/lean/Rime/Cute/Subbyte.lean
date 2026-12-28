@@ -177,9 +177,14 @@ theorem block_scale_tiled_offset_128x4_spec (row k_block k_sf_tiles : U64) :
       | none => U64.max < blockScaleOffsetNat row.val k_block.val k_sf_tiles.val
       | some off => off.val = blockScaleOffsetNat row.val k_block.val k_sf_tiles.val ⦄ := by
   unfold subbyte.block_scale_tiled_offset_128x4
-  apply WP.spec_bind (U64.div_spec row (by decide : (128#u64).val ≠ 0))
+  simp only [subbyte.BLACKWELL_SCALE_TILE_128X4]
+  have hm_rows_fit : (32#u64).val * (4#u64).val ≤ U64.max := by rw [U64.max_eq]; decide
+  step as ⟨m_tile_rows, hm_rows⟩
+  have hm_rows_eq : m_tile_rows.val = 128 := by rw [hm_rows]
+  have hm_rows_ne : m_tile_rows.val ≠ 0 := by omega
+  apply WP.spec_bind (U64.div_spec row hm_rows_ne)
   intro m_tile hm_tile
-  apply WP.spec_bind (U64.rem_spec row (by decide : (128#u64).val ≠ 0))
+  apply WP.spec_bind (U64.rem_spec row hm_rows_ne)
   intro m_in_tile hm_in
   apply WP.spec_bind (U64.rem_spec m_in_tile (by decide : (32#u64).val ≠ 0))
   intro lane hlane
@@ -189,7 +194,7 @@ theorem block_scale_tiled_offset_128x4_spec (row k_block k_sf_tiles : U64) :
   intro k_tile hk_tile
   apply WP.spec_bind (U64.rem_spec k_block (by decide : (4#u64).val ≠ 0))
   intro k_in_tile hk_in
-  have h128 : (128#u64).val = 128 := rfl
+  have h128 : m_tile_rows.val = 128 := hm_rows_eq
   have h32 : (32#u64).val = 32 := rfl
   have h4 : (4#u64).val = 4 := rfl
   have h16 : (16#u64).val = 16 := rfl
@@ -250,14 +255,21 @@ theorem block_scale_tiled_offset_128x4_spec (row k_block k_sf_tiles : U64) :
           have h4_fit : rep.val * (4#u64).val ≤ U64.max := by
             rw [h4, U64.max_eq]; omega
           step as ⟨r4, hr4⟩
-          have hr4_add : r4.val + k_in_tile.val ≤ U64.max := by
-            rw [hr4, U64.max_eq]; omega
+          have h1 : (1#u64).val = 1 := rfl
+          have h1_fit : k_in_tile.val * (1#u64).val ≤ U64.max := by
+            rw [h1, U64.max_eq]; omega
+          step as ⟨k1, hk1⟩
+          have hk1_eq : k1.val = k_in_tile.val := by
+            rw [hk1]; omega
+          have hr4_add : r4.val + k1.val ≤ U64.max := by
+            rw [hr4, hk1_eq, U64.max_eq]; omega
           step as ⟨r4k, hr4k⟩
+          have hr4k' : r4k.val = r4.val + k_in_tile.val := by rw [hr4k, hk1_eq]
           cases h4c : U64.checked_add in_tile r4k with
           | none =>
             exfalso
             have hgt := u64_checked_add_none_sub h4c
-            rw [hin0, h16, hr4k, hr4, U64.max_eq] at hgt
+            rw [hin0, h16, hr4k', hr4, U64.max_eq] at hgt
             omega
           | some in_tile1 =>
             dsimp only
@@ -267,14 +279,14 @@ theorem block_scale_tiled_offset_128x4_spec (row k_block k_sf_tiles : U64) :
             | none =>
               have hgt := u64_checked_add_none_sub h5
               unfold blockScaleOffsetNat
-              rw [htb, h512, hti1, hti0, hm_tile', hk_tile', hin1, hin0, h16, hr4k, hr4,
+              rw [htb, h512, hti1, hti0, hm_tile', hk_tile', hin1, hin0, h16, hr4k', hr4,
                 hlane', hrep', hk_in'] at hgt
               simpa [Nat.add_assoc] using hgt
             | some off =>
               dsimp only
               have hoff := u64_checked_add_some_sub h5
               unfold blockScaleOffsetNat
-              rw [hoff, htb, h512, hti1, hti0, hm_tile', hk_tile', hin1, hin0, h16, hr4k, hr4,
+              rw [hoff, htb, h512, hti1, hti0, hm_tile', hk_tile', hin1, hin0, h16, hr4k', hr4,
                 hlane', hrep', hk_in']
               simp [Nat.add_assoc]
 
@@ -329,6 +341,43 @@ theorem blackwell128x4_crd2idx_eq (m_tiles k_sf_tiles m_stride : U64) (idx : ℕ
   rw [hsub_mod, hsub_div]
   ring
 
+/-- Shared spec for `blackwell_scale_factor_modes_128x4`: validates non-zero tile counts and
+`k_sf_tiles * 512 ≤ U64.max`, returning the exact 5-mode array from `BLACKWELL_SCALE_TILE_128X4`. -/
+theorem blackwell_scale_factor_modes_128x4_spec (m_tiles k_sf_tiles : U64) :
+    subbyte.blackwell_scale_factor_modes_128x4 m_tiles k_sf_tiles ⦃ r =>
+      match r with
+      | .Err .ZeroExtent => m_tiles.val = 0 ∨ k_sf_tiles.val = 0
+      | .Err .Overflow => 0 < m_tiles.val ∧ 0 < k_sf_tiles.val ∧ U64.max < k_sf_tiles.val * 512
+      | .Err _ => False
+      | .Ok modes =>
+          0 < m_tiles.val ∧ 0 < k_sf_tiles.val ∧ k_sf_tiles.val * 512 ≤ U64.max ∧
+            ∃ m_stride : U64,
+              m_stride.val = k_sf_tiles.val * 512 ∧
+              modes.val = blackwell128x4Modes m_tiles k_sf_tiles m_stride ⦄ := by
+  unfold subbyte.blackwell_scale_factor_modes_128x4
+  simp only [subbyte.BLACKWELL_SCALE_TILE_128X4]
+  by_cases hm0 : m_tiles = 0#u64
+  · simp only [hm0, ↓reduceIte, WP.spec_ok]
+    exact Or.inl rfl
+  have hm_pos : 0 < m_tiles.val := by
+    by_contra h0; apply hm0; apply UScalar.eq_of_val_eq; change m_tiles.val = 0; omega
+  simp only [hm0, ↓reduceIte]
+  by_cases hk0 : k_sf_tiles = 0#u64
+  · simp only [hk0, ↓reduceIte, WP.spec_ok]
+    exact Or.inr rfl
+  have hk_pos : 0 < k_sf_tiles.val := by
+    by_contra h0; apply hk0; apply UScalar.eq_of_val_eq; change k_sf_tiles.val = 0; omega
+  simp only [hk0, ↓reduceIte, lift, bind_ok]
+  cases hmul : U64.checked_mul k_sf_tiles 512#u64 with
+  | none =>
+    rw [WP.spec_ok]
+    exact ⟨hm_pos, hk_pos, u64_checked_mul_none_sub hmul⟩
+  | some m_stride =>
+    have hstr_eq : m_stride.val = k_sf_tiles.val * 512 := u64_checked_mul_some_sub hmul
+    have hstr_le : k_sf_tiles.val * 512 ≤ U64.max := by rw [← hstr_eq]; exact u64_val_le_max m_stride
+    rw [WP.spec_ok]
+    exact ⟨hm_pos, hk_pos, hstr_le, m_stride, hstr_eq, by rfl⟩
+
 /-- `blackwell_scale_factor_flat_128x4` characterizes `ZeroExtent` and `Overflow` exactly, produces
 a valid 5-mode `FlatLayout` of size and cosize `512 * m_tiles * k_sf_tiles`, agrees with
 `blockScaleOffsetNat`, and maps `[0, 512 * m_tiles * k_sf_tiles)` bijectively onto itself. -/
@@ -362,45 +411,36 @@ theorem blackwell_scale_factor_flat_128x4_spec (m_tiles k_sf_tiles : U64) :
               ∃ idx < 512 * m_tiles.val * k_sf_tiles.val,
                 crd2idxPrefix flat.modes.val idx 5 = off) ⦄ := by
   unfold subbyte.blackwell_scale_factor_flat_128x4
-  by_cases hm0 : m_tiles = 0#u64
-  · simp only [hm0, ↓reduceIte, WP.spec_ok]
-    exact Or.inl rfl
-  have hm_pos : 0 < m_tiles.val := by
-    by_contra h0; apply hm0; apply UScalar.eq_of_val_eq; change m_tiles.val = 0; omega
-  simp only [hm0, ↓reduceIte]
-  by_cases hk0 : k_sf_tiles = 0#u64
-  · simp only [hk0, ↓reduceIte, WP.spec_ok]
-    exact Or.inr rfl
-  have hk_pos : 0 < k_sf_tiles.val := by
-    by_contra h0; apply hk0; apply UScalar.eq_of_val_eq; change k_sf_tiles.val = 0; omega
-  simp only [hk0, ↓reduceIte, lift, bind_ok]
-  cases hmul : U64.checked_mul k_sf_tiles 512#u64 with
-  | none =>
-    simp [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+  apply WP.spec_bind (blackwell_scale_factor_modes_128x4_spec m_tiles k_sf_tiles)
+  intro r hr
+  cases r with
+  | Err e =>
+    cases e <;> simp [core.result.Result.Insts.CoreOpsTry.branch,
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual,
-      core.convert.FromSame.from, WP.spec_ok]
-    have hgt := u64_checked_mul_none_sub hmul
-    exact ⟨hm_pos, hk_pos, hgt⟩
-  | some m_stride =>
-    have hstr := u64_checked_mul_some_sub hmul
-    have hstr_eq : m_stride.val = k_sf_tiles.val * 512 := hstr
-    have hstr_le : k_sf_tiles.val * 512 ≤ U64.max := by rw [← hstr_eq]; exact u64_val_le_max m_stride
-    simp only [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
+      core.convert.FromSame.from, WP.spec_ok] at hr ⊢ <;> exact hr
+  | Ok modes =>
+    obtain ⟨hm_pos, hk_pos, hstr_le, m_stride, hstr_eq, hmodes_eq⟩ := hr
+    simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
     have hmax_usize : 5 < Usize.max := by scalar_tac
+    step with Array.index_usize_spec as ⟨m0, hm0⟩
     have hroom0 : (alloc.vec.Vec.new layout.Mode).val.length < Usize.max := by
       simp [alloc.vec.Vec.new]; omega
     step with alloc.vec.Vec.push_spec as ⟨v1, hv1⟩
+    step with Array.index_usize_spec as ⟨m1, hm1⟩
     have hroom1 : v1.val.length < Usize.max := by rw [hv1]; simp [alloc.vec.Vec.new]; omega
     step with alloc.vec.Vec.push_spec as ⟨v2, hv2⟩
+    step with Array.index_usize_spec as ⟨m2, hm2⟩
     have hroom2 : v2.val.length < Usize.max := by rw [hv2, hv1]; simp [alloc.vec.Vec.new]; omega
     step with alloc.vec.Vec.push_spec as ⟨v3, hv3⟩
+    step with Array.index_usize_spec as ⟨m3, hm3⟩
     have hroom3 : v3.val.length < Usize.max := by rw [hv3, hv2, hv1]; simp [alloc.vec.Vec.new]; omega
     step with alloc.vec.Vec.push_spec as ⟨v4, hv4⟩
+    step with Array.index_usize_spec as ⟨m4, hm4⟩
     have hroom4 : v4.val.length < Usize.max := by rw [hv4, hv3, hv2, hv1]; simp [alloc.vec.Vec.new]; omega
     step with alloc.vec.Vec.push_spec as ⟨v5, hv5⟩
     have hv5_eq : v5.val = blackwell128x4Modes m_tiles k_sf_tiles m_stride := by
       rw [hv5, hv4, hv3, hv2, hv1]
-      simp [alloc.vec.Vec.new, blackwell128x4Modes]
+      simp [alloc.vec.Vec.new, hm0, hm1, hm2, hm3, hm4, hmodes_eq, blackwell128x4Modes]
     apply WP.spec_mono (flat_layout_new_spec v5)
     rintro r hr
     cases r with

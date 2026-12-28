@@ -335,6 +335,48 @@ struct AttentionOperands {
 }
 
 /// The shape of a `rime.attention` call from its operands, laid out as `surface` states, with the bias of form `bias`.
+/// Validates explicit BSHD `heads` and optional `gqa_ratio` assertions against rank-4
+/// `Q [B, S, Hq, D]` (and optional `kv_heads`) dimensions. Zero means omitted (derived from
+/// the operand shape). Shared by Stage 4 attention/decode planners and Stage 6 partitioning.
+pub fn validate_bshd_head_contract(
+    name: &str,
+    explicit_heads: u64,
+    explicit_gqa_ratio: u64,
+    q_dims: &[u64],
+    kv_heads: Option<u64>,
+) -> Result<(), String> {
+    if explicit_heads > 0 && q_dims.len() == 4 && explicit_heads != q_dims[2] {
+        return Err(format!("{name} heads={explicit_heads} is not the queries' {}", q_dims[2]));
+    }
+    if explicit_gqa_ratio > 0
+        && q_dims.len() == 4
+        && let Some(kh) = kv_heads
+        && kh.checked_mul(explicit_gqa_ratio) != Some(q_dims[2])
+    {
+        return Err(format!(
+            "{name} gqa_ratio={explicit_gqa_ratio} disagrees with Q/KV heads ({}/{kh})",
+            q_dims[2]
+        ));
+    }
+    Ok(())
+}
+
+/// Validates an explicit `key_heads` attribute against rank-4 `Q [B, S, Hk, Dk]` on no-conv staged
+/// recurrence steps. Zero means omitted (derived from `q_dims[2]`).
+pub fn validate_rank4_key_heads(
+    name: &str,
+    explicit_key_heads: u64,
+    q_dims: &[u64],
+) -> Result<(), String> {
+    if explicit_key_heads > 0 && q_dims.len() == 4 && explicit_key_heads != q_dims[2] {
+        return Err(format!(
+            "{name} key_heads={explicit_key_heads} does not match key heads {}",
+            q_dims[2]
+        ));
+    }
+    Ok(())
+}
+
 fn attention_shape(
     operands: &[TensorDesc],
     surface: &AttentionSurface,
@@ -375,9 +417,13 @@ fn attention_shape(
     let (bh_q, bh_kv, heads) = match surface.layout {
         AttentionLayout::Bhsd => (q[0], k[0], surface.heads.max(1)),
         AttentionLayout::Bshd => {
-            if surface.heads != 0 && surface.heads != q[2] {
-                return Err(format!("rime.attention heads={} is not the queries' {}", surface.heads, q[2]));
-            }
+            validate_bshd_head_contract(
+                "rime.attention",
+                u64::from(surface.heads),
+                0,
+                &operands[0].dims,
+                None,
+            )?;
             let bh = |rows: &[u32]| rows[0].checked_mul(rows[2]).ok_or("rime.attention B * H exceeds u32");
             (bh(&q)?, bh(&k)?, q[2])
         }
@@ -2866,6 +2912,9 @@ fn decode_forward_call(
     if q.len() != 4 || k.len() != 4 {
         return Ok(Err(format!("{name} takes rank-4 queries and keys")));
     }
+    if let Err(reason) = validate_bshd_head_contract(name, u64::from(surface.heads), 0, q, None) {
+        return Ok(Err(reason));
+    }
     // The gate follows the values.
     let gate_at = if surface.values_in_key { 2 } else { 3 };
     let after_values = gate_at + usize::from(surface.gate.is_some());
@@ -4571,6 +4620,20 @@ mod tests {
             let PlanOutcome::Accepted(plan) = plan_region(&req).expect("quantized decode plan") else {
                 panic!("quantized decode ({codes}, {kv_scales}) must accept native {kv_dt:?}/{sc_dt:?}");
             };
+            if codes == "s8" {
+                let mut ok_heads = req.clone();
+                ok_heads.attrs.push(("heads".into(), AttrValue::I64(16)));
+                assert!(
+                    matches!(plan_region(&ok_heads).expect("matching heads"), PlanOutcome::Accepted(_)),
+                    "paged s8 decode must accept explicit heads=16 matching Q[2]=16"
+                );
+                let mut bad_heads = req.clone();
+                bad_heads.attrs.push(("heads".into(), AttrValue::I64(8)));
+                assert!(
+                    matches!(plan_region(&bad_heads).expect("mismatched heads"), PlanOutcome::Declined(_)),
+                    "paged s8 decode must decline explicit heads=8 when Q[2]=16"
+                );
+            }
             let compile_req = CompileKernelRequest {
                 backend_config: plan.backend_config,
                 target: h100,
