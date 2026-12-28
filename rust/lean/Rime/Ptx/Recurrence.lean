@@ -3706,24 +3706,24 @@ private theorem plan_chunk_bwd_mode_spec
           · simp only [hcw, ↓reduceIte]
             -- Each flag's test alone rewritten, the request the stages take left as it is.
             by_cases hsilu : req.has_silu = true
-            · rw [if_pos hsilu, WP.spec_ok]; trivial
-            rw [if_neg hsilu]
+            · rw [ite_eq_left hsilu, WP.spec_ok]; trivial
+            rw [ite_eq_right hsilu]
             by_cases hbias : req.has_bias = true
-            · rw [if_pos hbias, WP.spec_ok]; trivial
-            rw [if_neg hbias]
+            · rw [ite_eq_left hbias, WP.spec_ok]; trivial
+            rw [ite_eq_right hbias]
             by_cases hskip : req.has_skip = true
-            · rw [if_pos hskip, WP.spec_ok]; trivial
-            rw [if_neg hskip]
+            · rw [ite_eq_left hskip, WP.spec_ok]; trivial
+            rw [ite_eq_right hskip]
             by_cases hin : req.has_state_in = true
-            · rw [if_pos hin, WP.spec_ok]; trivial
-            rw [if_neg hin]
+            · rw [ite_eq_left hin, WP.spec_ok]; trivial
+            rw [ite_eq_right hin]
             cases is_wy_key
             · rw [ite_eq_right Bool.false_ne_true]
               exact plan_chunk_bwd_core_spec req facts false striped md hmd hbf16 hmatch hpdl
             · rw [ite_eq_left rfl]
               by_cases hout : req.has_state_out = true
-              · rw [if_pos hout, WP.spec_ok]; trivial
-              rw [if_neg hout]
+              · rw [ite_eq_left hout, WP.spec_ok]; trivial
+              rw [ite_eq_right hout]
               exact plan_chunk_bwd_core_spec req facts true striped md hmd hbf16 hmatch hpdl
 
 /-- A specification holds of a branch where it holds of both arms. -/
