@@ -2122,6 +2122,34 @@ fn a_product_of_a_few_blocks_is_folded_in_loops() {
         let device = DeviceTarget { sm_major: 8, sm_minor, arch_suffix: ArchSuffix::Base, sm_count: processors, ..B200 };
         assert_eq!(on(DeviceTarget { smem_per_block_optin: 99 * 1024, l2_bytes: l2, ..device }, 32, 16, 1024), loops);
     }
+    // `rime.gemm` composite with `explicit` absent or `false` folds identically to a plain dot,
+    // while `explicit=true` pins the GEMM kernel instead of folding to loops.
+    let b200_148 = DeviceTarget { sm_count: 148, ..B200 };
+    for (explicit, expect_loops) in [(None, true), (Some(false), true), (Some(true), false)] {
+        let mut maker = Maker::new(3);
+        let (x, w) = (maker.param(Element::Bf16, &[32, 1024]), maker.param(Element::Bf16, &[1024, 16]));
+        let mut comp = projection(&mut maker, x, w, 32, 16);
+        if let Some(flag) = explicit {
+            comp.attrs.push(("explicit".into(), crate::program::Setting::Bool(flag)));
+        }
+        let y = maker.op(0, Op::Composite(comp), &[x, w], (Element::Bf16, &[32, 16]));
+        let program = maker.returns(&[y]);
+        let (compiled, found, want) = both_on(&program, &mut maker.random, b200_148);
+        near(&found, &want, &compiled);
+        let names: BTreeSet<String> = compiled
+            .steps
+            .iter()
+            .filter_map(|step| match &step.action {
+                Action::Launch(kernel) => Some(kernel.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            names == loops,
+            expect_loops,
+            "explicit={explicit:?} expected loops={expect_loops}, got {names:?}"
+        );
+    }
 }
 
 /// A small loops that updates in place what the program is given, at a place that the loops before it found, is a phase

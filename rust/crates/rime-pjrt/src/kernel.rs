@@ -643,7 +643,7 @@ fn folded(work: &GemmWork, request: &RegionPlanRequest) -> bool {
         "b_layout" => true,
         // Product recognition spells these two defaults out even on a
         // bare dot. Explicit changes to either stay with its kernel.
-        "accurate" => matches!(value, AttrValue::Bool(false)),
+        "accurate" | "explicit" => matches!(value, AttrValue::Bool(false)),
         "persistent" => matches!(value, AttrValue::Bool(true)),
         "requested_splits" => matches!(value, AttrValue::I64(0 | 1)),
         _ => false,
