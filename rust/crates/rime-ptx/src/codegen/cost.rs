@@ -41,8 +41,9 @@ use crate::codegen::ir::{MmaDType, SwizzleMode};
 use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::gated_read::{
-    GatedReadPriceOpts, GatedReadSpec, gated_read_launch_plan, gated_read_vec_elems,
+    GatedReadHooks, GatedReadPriceOpts, GatedReadSpec, gated_read_launch_plan, gated_read_vec_elems,
 };
+use crate::codegen::rows::hooked::CollapsedHookOut;
 use crate::codegen::rows::norm::{
     RowNormPriceOpts, derive_row_norm_bwd_plan, derive_row_norm_fwd_plan, row_norm_fwd_warp_per_row,
 };
@@ -445,6 +446,52 @@ fn column_sectors(axis: Axis, columns: u32, bytes: u32) -> u64 {
     let sector = |element| element * u64::from(bytes) / crate::codegen::machine::SECTOR_BYTES;
     let last = first + (distinct - 1) * stride;
     distinct.min(sector(last) - sector(first) + 1)
+}
+
+/// Derives exact [`GatedReadPriceOpts`] for `hooks` over `[rows, cols]` using the shared
+/// [`side_footprint_bytes`] footprint model while keeping per-element conversion counts distinct.
+pub fn gated_read_price_opts(
+    hooks: GatedReadHooks<'_>,
+    ways: u32,
+    rows: u32,
+    cols: u32,
+) -> GatedReadPriceOpts {
+    let mut opts = GatedReadPriceOpts {
+        has_hooks: hooks.has_any(),
+        ..GatedReadPriceOpts::default()
+    };
+    if let Some((prog, outs)) = hooks.cotangent {
+        let mut out_bytes = 0u32;
+        let mut narrow_convs = 0u32;
+        for &out in outs {
+            let (lanes, dt) = match out {
+                CollapsedHookOut::Row(d) => (1u32, d),
+                CollapsedHookOut::Parted(d) => (ways, d),
+                CollapsedHookOut::RowSums(d) => (0u32, d),
+            };
+            out_bytes = out_bytes.saturating_add(lanes.saturating_mul(dt.bytes()));
+            if dt.bytes() < 4 {
+                narrow_convs = narrow_convs.saturating_add(lanes);
+            }
+        }
+        let mut seen: HashSet<(u8, Option<u16>)> = HashSet::new();
+        for node in prog.nodes() {
+            let (s, entry) = match *node {
+                Node::Side(s) => (s, None),
+                Node::Entry(s, at) => (s, Some(at)),
+                _ => continue,
+            };
+            if seen.insert((s, entry))
+                && prog.sides().get(usize::from(s)).is_some_and(|side| side.dtype.bytes() < 4)
+            {
+                narrow_convs = narrow_convs.saturating_add(1);
+            }
+        }
+        opts.cotangent_out_bytes_per_elem = Some(out_bytes);
+        opts.cotangent_side_bytes = side_footprint_bytes(prog, [rows, cols], 1);
+        opts.cotangent_narrow_convs_per_elem = narrow_convs;
+    }
+    opts
 }
 
 /// Distinct side-operand bytes touched by a program across its domain and groups.
@@ -3669,20 +3716,14 @@ fn row_launch_work(
                     Some(b) => elems * f64::from(b),
                     None => elems * w * io_e,
                 };
-                let cot_side_reads = elems * f64::from(opts.cotangent_side_bytes_per_elem)
-                    + r * f64::from(opts.cotangent_side_bytes_per_row);
+                let cot_side_reads = opts.cotangent_side_bytes as f64;
                 let db = elems
                     * (w * (2.0 * up_e + io_e)
                         + out_e
                         + if spec.has_other { w * io_e } else { 0.0 })
                     + d_streams_store
                     + cot_side_reads;
-                let hook_extra_conv = if opts.cotangent_out_bytes_per_elem.is_some() {
-                    f64::from(opts.cotangent_narrow_out_elems)
-                        + f64::from(opts.cotangent_narrow_side_elems)
-                } else {
-                    0.0
-                };
+                let hook_extra_conv = f64::from(opts.cotangent_narrow_convs_per_elem);
                 let conv = elems
                     * (w * (2.0 * f64::from(u8::from(up_e < 4.0))
                         + (2.0 + f64::from(u8::from(spec.has_other))) * f64::from(u8::from(io_e < 4.0)))
@@ -5689,11 +5730,12 @@ mod tests {
         let row_cot_outs = [crate::codegen::rows::CollapsedHookOut::Row(
             crate::codegen::hooks::Dtype::Bf16,
         )];
-        let row_cot_opts = crate::codegen::rows::GatedReadHooks {
-            streams_prologue: None,
-            cotangent: Some((&row_cot_prog, &row_cot_outs)),
-        }
-        .price_opts(4);
+        let row_cot_opts = gated_read_price_opts(
+            GatedReadHooks { streams_prologue: None, cotangent: Some((&row_cot_prog, &row_cot_outs)) },
+            4,
+            512,
+            256,
+        );
         let (row_cot_work, _, _, _, _) =
             row_launch_work(RowPriceSpec::GatedRead(gr_bwd_spec, row_cot_opts), 512, 256, &sm103).unwrap();
         assert_eq!(bare_bwd_work.device_bytes - row_cot_work.device_bytes, 786_432.0);
@@ -5711,17 +5753,60 @@ mod tests {
             }
             hb.finish().unwrap()
         };
-        let parted_cot_outs = [crate::codegen::rows::CollapsedHookOut::Parted(
-            crate::codegen::hooks::Dtype::Bf16,
-        )];
-        let parted_cot_opts = crate::codegen::rows::GatedReadHooks {
-            streams_prologue: None,
-            cotangent: Some((&parted_cot_prog, &parted_cot_outs)),
-        }
-        .price_opts(4);
+        let parted_cot_outs = [CollapsedHookOut::Parted(crate::codegen::hooks::Dtype::Bf16)];
+        let parted_cot_opts = gated_read_price_opts(
+            GatedReadHooks {
+                streams_prologue: None,
+                cotangent: Some((&parted_cot_prog, &parted_cot_outs)),
+            },
+            4,
+            512,
+            256,
+        );
         let (parted_cot_work, _, _, _, _) =
             row_launch_work(RowPriceSpec::GatedRead(gr_bwd_spec, parted_cot_opts), 512, 256, &sm103).unwrap();
         assert_eq!(parted_cot_work.device_bytes - bare_bwd_work.device_bytes, 1_048_576.0);
+
+        // Blocked (`row=EACH, col=Block(128)` -> 2,048 B), broadcast (`Index::COL` -> 512 B),
+        // and single-entry `Parts(4)` (reads only entry 0 -> 262,144 B) side footprint witness,
+        // keeping per-element narrow conversions distinct from side footprint.
+        let mixed_side_prog = {
+            use crate::codegen::hooks::{Axis, Binary, Builder, Dtype as HookDtype, Index};
+            let mut hb = Builder::new(4);
+            let blk = hb
+                .side(HookDtype::Bf16, Index { group: false, row: Axis::EACH, col: Axis::Block(128) })
+                .unwrap();
+            let col_bc = hb
+                .side(HookDtype::Bf16, Index { group: false, row: Axis::Broadcast, col: Axis::EACH })
+                .unwrap();
+            let parts = hb
+                .declare(HookDtype::Bf16, Index { group: false, row: Axis::EACH, col: Axis::Parts(4) })
+                .unwrap();
+            let p0 = hb.entry(parts, 0).unwrap();
+            let l0 = hb.lane(0).unwrap();
+            let t0 = hb.binary(Binary::Add, l0, blk).unwrap();
+            let t1 = hb.binary(Binary::Add, t0, col_bc).unwrap();
+            let out = hb.binary(Binary::Add, t1, p0).unwrap();
+            hb.output(out, HookDtype::Bf16).unwrap();
+            hb.finish().unwrap()
+        };
+        let mixed_opts = gated_read_price_opts(
+            GatedReadHooks {
+                streams_prologue: None,
+                cotangent: Some((&mixed_side_prog, &row_cot_outs)),
+            },
+            4,
+            512,
+            256,
+        );
+        // Footprint = 512*2*2 (2,048) + 1*256*2 (512) + 512*256*2 (262,144) = 264,704 B.
+        assert_eq!(mixed_opts.cotangent_side_bytes, 2_048 + 512 + 262_144);
+        // Conversions = 1 Row(Bf16) out + 3 BF16 side/entry reads (distinct from footprint).
+        assert_eq!(mixed_opts.cotangent_narrow_convs_per_elem, 4);
+        let (mixed_work, _, _, _, _) =
+            row_launch_work(RowPriceSpec::GatedRead(gr_bwd_spec, mixed_opts), 512, 256, &sm103).unwrap();
+        assert_eq!(mixed_work.device_bytes - row_cot_work.device_bytes, 264_704.0);
+        assert_eq!(mixed_work.conversions - row_cot_work.conversions, elems * 3.0);
     }
 
     #[test]

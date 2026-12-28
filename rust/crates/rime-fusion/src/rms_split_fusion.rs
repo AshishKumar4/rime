@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_ptx::codegen::cost::{
-    RowPriceSpec, gemm_product_seconds, resolve_row_plan_seconds,
+    RowPriceSpec, gated_read_price_opts, gemm_product_seconds, resolve_row_plan_seconds,
 };
 use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
 use rime_ptx::codegen::gemm::grouped::{
@@ -772,7 +772,7 @@ fn try_split_row_norm(
                     cotangent: cot_ref,
                 };
                 let (fused_chosen, fused_gr_s) = resolve_row_plan_seconds(
-                    RowPriceSpec::GatedRead(spec, fused_hooks.price_opts(*ways)),
+                    RowPriceSpec::GatedRead(spec, gated_read_price_opts(fused_hooks, *ways, gr_rows, gr_cols)),
                     gr_rows,
                     gr_cols,
                     &target,
@@ -843,7 +843,7 @@ fn try_split_row_norm(
                     cotangent: cot_ref,
                 };
                 let (_, bare_gr_s) = resolve_row_plan_seconds(
-                    RowPriceSpec::GatedRead(bare_spec, bare_hooks.price_opts(*ways)),
+                    RowPriceSpec::GatedRead(bare_spec, gated_read_price_opts(bare_hooks, *ways, gr_rows, gr_cols)),
                     gr_rows,
                     gr_cols,
                     &target,

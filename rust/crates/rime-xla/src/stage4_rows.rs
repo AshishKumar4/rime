@@ -12,7 +12,7 @@
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::certify::EmitError;
-use rime_ptx::codegen::cost::{RowPriceSpec, cheapest_row_spec};
+use rime_ptx::codegen::cost::{RowPriceSpec, cheapest_row_spec, gated_read_price_opts};
 use rime_ptx::codegen::hooks::{Dtype as HookDtype, Program};
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
@@ -612,14 +612,16 @@ impl Stage4RowsPlan {
                     streams_prologue,
                     cotangent,
                 } if spec.threads_per_block == 0 => {
+                    let rows = dim_u32(op0, 0)?;
+                    let cols = div_u32(op0, 1, spec.ways)?;
                     let hooks = GatedReadHooks {
                         streams_prologue: streams_prologue.as_ref(),
                         cotangent: cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
                     };
                     Some((
-                        RowPriceSpec::GatedRead(*spec, hooks.price_opts(spec.ways)),
-                        dim_u32(op0, 0)?,
-                        div_u32(op0, 1, spec.ways)?,
+                        RowPriceSpec::GatedRead(*spec, gated_read_price_opts(hooks, spec.ways, rows, cols)),
+                        rows,
+                        cols,
                     ))
                 }
                 Self::BlockQuantize {

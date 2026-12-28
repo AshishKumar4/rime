@@ -1992,7 +1992,9 @@ mod tests {
         {
             use crate::stage4_rows::Stage4RowsPlan;
             use rime_facts::TargetSm;
-            use rime_ptx::codegen::cost::{RowPriceSpec, resolve_row_plan_seconds, row_plan_seconds};
+            use rime_ptx::codegen::cost::{
+                RowPriceSpec, gated_read_price_opts, resolve_row_plan_seconds, row_plan_seconds,
+            };
             use rime_ptx::codegen::hooks::{Binary, Builder, Dtype as HookDtype};
             use rime_ptx::codegen::legalize::NvidiaTargetFacts;
             use rime_ptx::codegen::reduction::ReductionIoDType;
@@ -2169,16 +2171,24 @@ mod tests {
                 //    and reproduce `rms_split_fusion`'s reported `estimated_saved_seconds` exactly,
                 //    pricing the actual cotangent hook output bytes rather than a full `d_streams` store.
                 let unpinned = GatedReadSpec { threads_per_block: 0, ..bare_emitted };
-                let bare_opts = GatedReadHooks {
-                    streams_prologue: None,
-                    cotangent: bare_cot.as_ref().map(|(p, o)| (p, o.as_slice())),
-                }
-                .price_opts(4);
-                let fused_opts = GatedReadHooks {
-                    streams_prologue: streams_prologue.as_ref(),
-                    cotangent: fused_cot.as_ref().map(|(p, o)| (p, o.as_slice())),
-                }
-                .price_opts(4);
+                let bare_opts = gated_read_price_opts(
+                    GatedReadHooks {
+                        streams_prologue: None,
+                        cotangent: bare_cot.as_ref().map(|(p, o)| (p, o.as_slice())),
+                    },
+                    4,
+                    512,
+                    256,
+                );
+                let fused_opts = gated_read_price_opts(
+                    GatedReadHooks {
+                        streams_prologue: streams_prologue.as_ref(),
+                        cotangent: fused_cot.as_ref().map(|(p, o)| (p, o.as_slice())),
+                    },
+                    4,
+                    512,
+                    256,
+                );
                 if with_cotangent {
                     assert_eq!(bare_opts.cotangent_out_bytes_per_elem, Some(2));
                     assert_eq!(fused_opts.cotangent_out_bytes_per_elem, Some(2));
