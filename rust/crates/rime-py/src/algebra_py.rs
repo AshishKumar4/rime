@@ -1011,13 +1011,8 @@ fn algebra_product_work(
     Ok(PyWork { inner })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_price_spec(
+pub(crate) fn build_base_price_spec(
     target: &Bound<'_, PyAny>,
-    schedule: &str,
-    stable: bool,
-    forbid_derivation_markers: bool,
-    forms_kind: Option<&str>,
     leaves: &Bound<'_, PyDict>,
     params: &Bound<'_, PyList>,
     literals: Option<Vec<(Vec<usize>, String)>>,
@@ -1026,10 +1021,10 @@ pub(crate) fn build_price_spec(
     let handle = extract_target(target)?;
     Ok(RegionPriceSpec {
         target: (*handle.priced).clone(),
-        schedule: parse_schedule(schedule)?,
-        stable,
-        forbid_derivation_markers,
-        forms_table: FormsTable::from_name(forms_kind),
+        schedule: PriceSchedule::Fused,
+        stable: false,
+        forbid_derivation_markers: false,
+        forms_table: FormsTable::from_name(None),
         leaves: parse_leaves(leaves)?,
         params: parse_params(params)?,
         literals,
@@ -1038,6 +1033,20 @@ pub(crate) fn build_price_spec(
         allowed_state_sides: None,
         rescaled_ops: Vec::new(),
     })
+}
+
+pub(crate) fn apply_price_mode(
+    spec: &mut RegionPriceSpec,
+    schedule: &str,
+    stable: bool,
+    forbid_derivation_markers: bool,
+    forms_kind: Option<&str>,
+) -> PyResult<()> {
+    spec.schedule = parse_schedule(schedule)?;
+    spec.stable = stable;
+    spec.forbid_derivation_markers = forbid_derivation_markers;
+    spec.forms_table = FormsTable::from_name(forms_kind);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

@@ -1262,6 +1262,51 @@ struct FusedExprKey<'a> {
     product: Option<&'a ProductParamInfo>,
 }
 
+fn price_equation_op_work(
+    eq: &FusedEquationSpec,
+    forms_table: FormsTable,
+    target: &TargetSpec,
+    default_from_outputs: bool,
+) -> Result<Work, String> {
+    let in_dt_refs: Vec<&str> = eq.in_dtypes.iter().map(String::as_str).collect();
+    let out_dt_refs: Vec<&str> = eq.out_dtypes.iter().map(String::as_str).collect();
+    let in_elems: Vec<f64> = eq.in_shapes.iter().map(|s| num_elements(s)).collect();
+    let out_elems: Vec<f64> = eq.out_shapes.iter().map(|s| num_elements(s)).collect();
+    let fp32_override = if default_from_outputs {
+        eq.fp32_override.or_else(|| {
+            Some(!out_dt_refs.is_empty() && out_dt_refs.iter().all(|&d| d == "float32"))
+        })
+    } else {
+        eq.fp32_override
+    };
+    let convert_new_dtype = if default_from_outputs {
+        eq.convert_new_dtype
+            .as_deref()
+            .or_else(|| eq.out_dtypes.first().map(String::as_str))
+    } else {
+        eq.convert_new_dtype.as_deref()
+    };
+    let req = OpWorkRequest {
+        prim_name: &eq.prim_name,
+        in_dtypes: &in_dt_refs,
+        in_elements: &in_elems,
+        out_dtypes: &out_dt_refs,
+        out_elements: &out_elems,
+        forms_table,
+        custom_form_override: None,
+        fp32_override,
+        reduce_precision_bits: eq.reduce_precision_bits,
+        int_pow_exponent: eq.int_pow_exponent,
+        convert_new_dtype,
+        dot_contracted_elements: None,
+        dot_arith: None,
+        dot_tpu_preset: None,
+        dot_precision_names: &[],
+        dot_asks_default: true,
+    };
+    operation_work_rules(&req, target).map_err(|e| e.to_string())
+}
+
 /// Prices a pruned equation sequence and its live input leaf byte footprints directly under XLA's
 /// `FusedSchedule` on `target`, returning `(work, seconds, extra)` without building an e-graph.
 ///
@@ -1358,29 +1403,7 @@ pub fn price_fused_equations(
                 canon_val.insert(oid, oid);
             }
             let entrywise_work = if eq.is_entrywise {
-                let in_dt_refs: Vec<&str> = eq.in_dtypes.iter().map(String::as_str).collect();
-                let out_dt_refs: Vec<&str> = eq.out_dtypes.iter().map(String::as_str).collect();
-                let in_elems: Vec<f64> = eq.in_shapes.iter().map(|s| num_elements(s)).collect();
-                let out_elems: Vec<f64> = eq.out_shapes.iter().map(|s| num_elements(s)).collect();
-                let req = OpWorkRequest {
-                    prim_name: &eq.prim_name,
-                    in_dtypes: &in_dt_refs,
-                    in_elements: &in_elems,
-                    out_dtypes: &out_dt_refs,
-                    out_elements: &out_elems,
-                    forms_table,
-                    custom_form_override: None,
-                    fp32_override: eq.fp32_override,
-                    reduce_precision_bits: eq.reduce_precision_bits,
-                    int_pow_exponent: eq.int_pow_exponent,
-                    convert_new_dtype: eq.convert_new_dtype.as_deref(),
-                    dot_contracted_elements: None,
-                    dot_arith: None,
-                    dot_tpu_preset: None,
-                    dot_precision_names: &[],
-                    dot_asks_default: true,
-                };
-                Some(operation_work_rules(&req, target.spec()).map_err(|e| e.to_string())?)
+                Some(price_equation_op_work(eq, forms_table, target.spec(), false)?)
             } else {
                 None
             };
@@ -1551,35 +1574,7 @@ pub fn price_fused_equations(
             continue;
         }
 
-        let in_dt_refs: Vec<&str> = eq.in_dtypes.iter().map(String::as_str).collect();
-        let out_dt_refs: Vec<&str> = eq.out_dtypes.iter().map(String::as_str).collect();
-        let in_elems: Vec<f64> = eq.in_shapes.iter().map(|s| num_elements(s)).collect();
-        let out_elems: Vec<f64> = eq.out_shapes.iter().map(|s| num_elements(s)).collect();
-        let fp32 = eq.fp32_override.or_else(|| {
-            Some(!out_dt_refs.is_empty() && out_dt_refs.iter().all(|&d| d == "float32"))
-        });
-        let req = OpWorkRequest {
-            prim_name: &eq.prim_name,
-            in_dtypes: &in_dt_refs,
-            in_elements: &in_elems,
-            out_dtypes: &out_dt_refs,
-            out_elements: &out_elems,
-            forms_table,
-            custom_form_override: None,
-            fp32_override: fp32,
-            reduce_precision_bits: eq.reduce_precision_bits,
-            int_pow_exponent: eq.int_pow_exponent,
-            convert_new_dtype: eq
-                .convert_new_dtype
-                .as_deref()
-                .or_else(|| eq.out_dtypes.first().map(String::as_str)),
-            dot_contracted_elements: None,
-            dot_arith: None,
-            dot_tpu_preset: None,
-            dot_precision_names: &[],
-            dot_asks_default: true,
-        };
-        let w = operation_work_rules(&req, target.spec()).map_err(|e| e.to_string())?;
+        let w = price_equation_op_work(eq, forms_table, target.spec(), true)?;
         acc.add(&w, 0.0).map_err(|e| e.to_string())?;
     }
 
