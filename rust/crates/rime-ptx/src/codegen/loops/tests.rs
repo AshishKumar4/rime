@@ -496,7 +496,7 @@ fn a_phase_reads_what_the_phases_before_it_stored() {
         in_place: Vec::new(),
         scalars: Vec::new(),
     };
-    let device = Parallelism::of(TargetSm::Sm90a, 132);
+    let device = Parallelism::of(&NvidiaTargetFacts::for_sm(TargetSm::Sm90a).expect("sm90 facts")).expect("parallelism");
     assert_eq!(small_u8.steps(device).expect("small u8 steps"), 64);
     let multi_block_bf16 = Loops {
         inputs: vec![buffer(Ty::Bf16, 4096)],
