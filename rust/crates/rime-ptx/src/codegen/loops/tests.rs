@@ -472,8 +472,8 @@ fn a_phase_reads_what_the_phases_before_it_stored() {
     let turned: Vec<f32> = (0..count as usize).map(|nth| doubled[count as usize - 1 - nth] + vals[nth]).collect();
     let both: Vec<f32> = doubled.iter().zip(&turned).map(|(a, b)| a * b).collect();
     assert_eq!((read(&memory[2]), read(&memory[3]), read(&memory[4])), (doubled, turned, both));
-    // More steps than a block has threads are no phases (1024 f32s = 256 16-byte vectors fit in one
-    // block of 256 threads; 1028 f32s = 257 vectors exceed one block).
+    // More steps than a block has threads are no phases (1024 f32s pack into 256 16-byte vectors
+    // and fit one block; 1028 f32s need 257 vectors and exceed one block).
     let doubling = |count: u64| Loops {
         inputs: vec![buffer(Ty::F32, count)],
         outputs: vec![buffer(Ty::F32, count)],
@@ -484,6 +484,53 @@ fn a_phase_reads_what_the_phases_before_it_stored() {
     let wide = Phases { phases: vec![doubling(1028), doubling(1028)], bound: vec![vec![None], vec![Some((0, 0))]] };
     assert!(emit_phases(&Phases { phases: vec![doubling(1024), doubling(1024)], ..wide.clone() }, TargetSm::Sm90a).is_ok());
     assert!(emit_phases(&wide, TargetSm::Sm90a).is_err());
+
+    // Multipart phase whose scalar parts exceed one block (200 + 200 = 400 > 256) retains vector
+    // packing (50 + 50 = 100 <= 256) so it still fits a single block phase.
+    let multipart = Loops {
+        inputs: vec![buffer(Ty::F32, 200), buffer(Ty::F32, 200)],
+        outputs: vec![buffer(Ty::F32, 200), buffer(Ty::F32, 200)],
+        parts: vec![
+            each(&[200], vec![load(0, Index::dim(0)), Node::Binary(Binary::Add, 0, 0)]),
+            Part {
+                dims: vec![200],
+                nodes: vec![load(1, Index::dim(0)), Node::Binary(Binary::Add, 0, 0)],
+                fold: None,
+                stores: vec![Store::new(1, Index::dim(0), 1)],
+            },
+        ],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let device = Parallelism::of(&NvidiaTargetFacts::for_sm(TargetSm::Sm90a).expect("sm90 facts")).expect("parallelism");
+    assert_eq!(multipart.steps(device).expect("multipart packed steps"), 100);
+    assert!(
+        emit_phases(
+            &Phases { phases: vec![multipart, doubling(200)], bound: vec![vec![None, None], vec![Some((0, 0))]] },
+            TargetSm::Sm90a,
+        )
+        .is_ok()
+    );
+
+    // Single-block non-folding loops that already fit scalar (64 u8s <= 256) stay scalar across all
+    // 64 parallel threads instead of unrolling 16x onto 4 threads, while multi-block non-folding
+    // loops below `device.resident` (4096 bf16s = 512 16-byte vectors) still vectorize.
+    let small_u8 = Loops {
+        inputs: vec![buffer(Ty::U8, 64)],
+        outputs: vec![buffer(Ty::U8, 64)],
+        parts: vec![each(&[64], vec![load(0, Index::dim(0)), Node::Unary(Unary::Not, 0)])],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    assert_eq!(small_u8.steps(device).expect("small u8 steps"), 64);
+    let multi_block_bf16 = Loops {
+        inputs: vec![buffer(Ty::Bf16, 4096)],
+        outputs: vec![buffer(Ty::Bf16, 4096)],
+        parts: vec![each(&[4096], vec![load(0, Index::dim(0)), Node::Unary(Unary::Abs, 0)])],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    assert_eq!(multi_block_bf16.steps(device).expect("multi-block bf16 steps"), 512);
 }
 
 /// A phase updates in place what the kernel is given, after the phases before it stored what it adds.
