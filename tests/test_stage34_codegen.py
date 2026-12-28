@@ -699,11 +699,12 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     )
     assert plan_tgmm_det["splits"] == 1
 
-    # Hopper: plans on clusters of one CTA, TMA loads both operands and stores outputs via TMA; CLC rejected on sm_90a.
+    # Hopper: persistent m > 128 admits 2×1 cluster multicast (non-persistent stays 1-CTA); TMA loads both operands and stores outputs via TMA; CLC rejected on sm_90a.
     for m, n, k, persistent in ((1024, 1024, 1024, True), (256, 128, 64, False)):
         plan_h100 = rime.codegen_plan_gemm_launch("sm_90a", m, n, k, persistent=persistent)
         emit_h100 = rime.codegen_emit_stage4_gemm_ptx("sm_90a", m, n, k, persistent=persistent)
-        assert plan_h100["cluster_ctas"] == 1 and plan_h100["uses_tma"] and plan_h100["b_uses_tma"], plan_h100
+        expected_clusters = (1, 2) if persistent and m > 128 else (1,)
+        assert plan_h100["cluster_ctas"] in expected_clusters and plan_h100["uses_tma"] and plan_h100["b_uses_tma"], plan_h100
         assert "tma_output:0" in emit_h100["param_signature"], emit_h100["param_signature"]
         for key in ("threads_per_block", "smem_bytes", "uses_tma"):
             assert plan_h100[key] == emit_h100[key], (m, n, k, key)
