@@ -3567,8 +3567,21 @@ fn weighted_projection(rows: u64, cols: u64, out_cols: u64, training: bool) -> P
     if !training {
         return maker.returns(&[gemm_out, msq]);
     }
-    // Fallback body for `rime.row_norm_bwd(x, dy, msq, sc) -> (dx, dw[1, cols])`.
     let dy = maker.param(Element::Bf16, &[rows, cols]);
+    let (dx, dw) = push_row_norm_bwd(&mut maker, (rows, cols), (x, dy, msq, sc));
+    maker.returns(&[gemm_out, dx, dw])
+}
+
+/// Appends a `rime.row_norm_bwd(x, dy, msq, sc) -> (dx, dw[1, cols])` composite and its Host
+/// fallback body to `maker`, returning `(dx, dw)`.
+fn push_row_norm_bwd(
+    maker: &mut Maker,
+    (rows, cols): (u64, u64),
+    (x, dy, msq, sc): (Value, Value, Value, Value),
+) -> (Value, Value) {
+    use crate::program::{Composite, Setting};
+    let wide = (Element::F32, &[rows, cols][..]);
+    let row = (Element::F32, &[rows][..]);
     let bwd_body = maker.body(&[x, dy, msq, sc]);
     let [bx, bdy, bmsq, bsc] = maker.program.bodies[bwd_body].args[..] else { unreachable!() };
     let bx32 = maker.op(bwd_body, Op::Convert, &[bx], wide);
@@ -3580,7 +3593,12 @@ fn weighted_projection(rows: u64, cols: u64, out_cols: u64, training: bool) -> P
     let bdy_w = maker.op(bwd_body, Op::Binary(Binary::Multiply), &[bdy32, bsc_b], wide);
     let bprod = maker.op(bwd_body, Op::Binary(Binary::Multiply), &[bdy_w, bx32], wide);
     let bdot = maker.reduce(bwd_body, bprod, &[1], Binary::Add, 0);
-    let bcols = float_in(&mut maker, bwd_body, cols as f64, &[rows]);
+    let bcols = maker.op(
+        bwd_body,
+        Op::Constant(Literal { bytes: (cols as f32).to_le_bytes().to_vec(), splat: true }),
+        &[],
+        row,
+    );
     let bdot_m = maker.op(bwd_body, Op::Binary(Binary::Divide), &[bdot, bcols], row);
     let bcoeff = maker.op(bwd_body, Op::Binary(Binary::Divide), &[bdot_m, bmsq], row);
     let bcoeff_b = maker.op(bwd_body, Op::Broadcast { dims: vec![0] }, &[bcoeff], wide);
@@ -3613,8 +3631,7 @@ fn weighted_projection(rows: u64, cols: u64, out_cols: u64, training: bool) -> P
         &[x, dy, msq, sc],
         vec![dx, dw],
     );
-
-    maker.returns(&[gemm_out, dx, dw])
+    (dx, dw)
 }
 
 /// A projection reads the activation, statistic and scale directly. The
@@ -7316,6 +7333,300 @@ fn shared_grid_loop_fusion_swiglu_bwd_and_reshaped_stores_where_asked() {
             m.random.tensor(&dev.tensors[dev.inputs[2]].shape),
         ]];
         assert_eq!(run(&dev, &inputs), run(&host, &inputs), "reshaped stores_where_asked must match Host bit-for-bit");
+    }
+}
+
+/// Verifies the four Stage 6 hardware-peak compiler optimizations end to end against Host truth:
+/// 1. Expensive 0-D scalar schedules (`1 / -expm1(step * ln(beta))`) shared across multiple
+///    consumer groups whose grids exceed `parallel.resident` materialize into one 1-thread launch
+///    with zero `.f64` instructions (while single-group AdamW steps stay one launch).
+/// 2. `Reshape(Concatenate(a, b))` feeding a stored/GEMM consumer keeps `Concatenate` as a
+///    coalesced 2-part root and aliases `Reshape` zero-copy (`views.same`) without `Select`.
+/// 3. `rime.row_norm_bwd` absorbs a same-side `Reshape` + residual `Add` into its cotangent hook,
+///    while `Op::Barrier` (`stablehlo.optimization_barrier`) strictly separates pre-barrier
+///    producers from post-barrier consumers even at sole use.
+/// 4. Non-deterministic auto-split `rime.grouped_tgmm(f32) -> Convert(bf16)` narrows directly via
+///    CM02 cost comparison when narrow beats `wide + cast`, while deterministic and explicit
+///    `requested_splits > 1` pins preserve their split partition.
+#[test]
+fn hw_peak_scalar_schedule_concat_barrier_hoist_and_tgmm_narrowing() {
+    let b200 = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+
+    // 1. AdamW-style 0-D scalar bias correction shared across two distinct parameter groups
+    //    (`[64, 64]` and `[32, 96]`, total `7168 > 1-SM resident 2048`).
+    {
+        let mut m = Maker::new(207420);
+        let step = m.param(Element::S32, &[]);
+        let lr = m.param(Element::F32, &[]);
+        let p1 = m.param(Element::F32, &[64, 64]);
+        let g1 = m.param(Element::F32, &[64, 64]);
+        let p2 = m.param(Element::F32, &[32, 96]);
+        let g2 = m.param(Element::F32, &[32, 96]);
+        let step_f = m.op(0, Op::Convert, &[step], (Element::F32, &[]));
+        let ln_b1 = m.op(
+            0,
+            Op::Constant(Literal { bytes: 0.9f32.ln().to_le_bytes().to_vec(), splat: true }),
+            &[],
+            (Element::F32, &[]),
+        );
+        let prod = m.op(0, Op::Binary(Binary::Multiply), &[step_f, ln_b1], (Element::F32, &[]));
+        let em1 = m.op(0, Op::Unary(Unary::ExpMinusOne), &[prod], (Element::F32, &[]));
+        let neg = m.op(0, Op::Unary(Unary::Negate), &[em1], (Element::F32, &[]));
+        let scaled_lr = m.op(0, Op::Binary(Binary::Divide), &[lr, neg], (Element::F32, &[]));
+        let bcast1 = m.op(0, Op::Broadcast { dims: vec![] }, &[scaled_lr], (Element::F32, &[64, 64]));
+        let delta1 = m.op(0, Op::Binary(Binary::Multiply), &[g1, bcast1], (Element::F32, &[64, 64]));
+        let out1 = m.op(0, Op::Binary(Binary::Subtract), &[p1, delta1], (Element::F32, &[64, 64]));
+        let bcast2 = m.op(0, Op::Broadcast { dims: vec![] }, &[scaled_lr], (Element::F32, &[32, 96]));
+        let delta2 = m.op(0, Op::Binary(Binary::Multiply), &[g2, bcast2], (Element::F32, &[32, 96]));
+        let out2 = m.op(0, Op::Binary(Binary::Subtract), &[p2, delta2], (Element::F32, &[32, 96]));
+
+        let prog = m.returns(&[out1, out2]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host scalar sched");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev scalar sched");
+        let launch_steps: Vec<_> = dev
+            .steps
+            .iter()
+            .filter_map(|s| match &s.action {
+                Action::Launch(k) => Some((s, &k.launches[0])),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            launch_steps.len(),
+            2,
+            "expected 1 shared scalar prep launch + 1 packed multi-part parameter update launch"
+        );
+        assert_eq!(
+            launch_steps[0].1.code.abi.grid_rules[0],
+            rime_ptx::codegen::abi::GridDimRule::Fixed(1),
+            "scalar schedule must run in 1 block"
+        );
+        let scalar_tid = launch_steps[0].0.writes[0];
+        assert!(
+            launch_steps[1].0.reads.contains(&scalar_tid) && launch_steps[1].0.writes.len() == 2,
+            "packed parameter update launch must read the materialized 0-D scalar and write both outputs"
+        );
+        assert!(
+            launch_steps.iter().all(|(_, l)| !l.code.ptx.contains(".f64")),
+            "pure-F32 expm1 must emit zero .f64 instructions"
+        );
+        let inputs: Held = vec![vec![
+            5i32.to_le_bytes().to_vec(),
+            0.01f32.to_le_bytes().to_vec(),
+            m.random.tensor(&dev.tensors[dev.inputs[2]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[3]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[4]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[5]].shape),
+        ]];
+        near(&run(&dev, &inputs), &run(&host, &inputs), &dev);
+    }
+
+    // 2. `Reshape(Concatenate(a + 1, b * 2, dim=2) -> [2, 16, 32], [32, 32])` stays a coalesced
+    //    2-part root with zero-copy `Reshape` alias (even when `[13, 19]` parts have distinct grids
+    //    from a 1-part `[32, 32]` Select loop).
+    {
+        let mut m = Maker::new(207421);
+        let a = m.param(Element::F32, &[2, 16, 13]);
+        let b = m.param(Element::F32, &[2, 16, 19]);
+        let one = m.op(
+            0,
+            Op::Constant(Literal { bytes: 1.0f32.to_le_bytes().to_vec(), splat: true }),
+            &[],
+            (Element::F32, &[2, 16, 13]),
+        );
+        let two = m.op(
+            0,
+            Op::Constant(Literal { bytes: 2.0f32.to_le_bytes().to_vec(), splat: true }),
+            &[],
+            (Element::F32, &[2, 16, 19]),
+        );
+        let pa = m.op(0, Op::Binary(Binary::Add), &[a, one], (Element::F32, &[2, 16, 13]));
+        let pb = m.op(0, Op::Binary(Binary::Multiply), &[b, two], (Element::F32, &[2, 16, 19]));
+        let cat = m.op(0, Op::Concatenate { dim: 2 }, &[pa, pb], (Element::F32, &[2, 16, 32]));
+        let flat = m.op(0, Op::Reshape, &[cat], (Element::F32, &[32, 32]));
+
+        let prog = m.returns(&[flat]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host concat reshape");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev concat reshape");
+        let launches: Vec<_> = dev
+            .steps
+            .iter()
+            .filter_map(|s| match &s.action {
+                Action::Launch(k) => Some(&k.launches[0]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(launches.len(), 1, "Reshape(Concatenate) must stay 1 launch");
+        assert_eq!(dev.workspace, 0, "Reshape(Concatenate) must alias zero-copy");
+        // A 1-part `[32, 32]` F32 Select loop would vectorize to 256 threads (1 block); keeping
+        // `Concatenate` as a 2-part root keeps unaligned `[2, 16, 19]` at >1 block.
+        assert_ne!(
+            launches[0].code.abi.grid_rules[0],
+            rime_ptx::codegen::abi::GridDimRule::Fixed(1),
+            "Concatenate must stay a 2-part root rather than collapsing into a 1-part Select loop"
+        );
+        let inputs: Held = vec![vec![
+            m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
+        ]];
+        assert_eq!(run(&dev, &inputs), run(&host, &inputs));
+    }
+
+    // 3a. `Op::Barrier` (`stablehlo.optimization_barrier`) strictly separates pre-barrier `Op::Dot`
+    //     from post-barrier `Reshape + Add` even when the barrier output has sole use.
+    {
+        let mut m = Maker::new(207422);
+        let a = m.param(Element::Bf16, &[128, 128]);
+        let b = m.param(Element::Bf16, &[128, 128]);
+        let prev = m.param(Element::Bf16, &[1, 128, 128]);
+        let side = m.param(Element::Bf16, &[128, 128]);
+        let dot = m.op(
+            0,
+            Op::Dot(Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() }),
+            &[a, b],
+            (Element::Bf16, &[128, 128]),
+        );
+        let b_out = m.value(Element::Bf16, &[128, 128]);
+        let s_out = m.value(Element::Bf16, &[128, 128]);
+        m.program.bodies[0].nodes.push(Node {
+            op: Op::Barrier,
+            operands: vec![dot, side],
+            results: vec![b_out, s_out],
+            captures: Vec::new(),
+        });
+        let rsh = m.op(0, Op::Reshape, &[b_out], (Element::Bf16, &[1, 128, 128]));
+        let sum = m.op(0, Op::Binary(Binary::Add), &[prev, rsh], (Element::Bf16, &[1, 128, 128]));
+
+        let prog = m.returns(&[sum, s_out]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host barrier sep");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev barrier sep");
+        let names = launch_names(&dev);
+        assert_eq!(names.len(), 2, "Op::Barrier must prevent fusing post-barrier Add into pre-barrier GEMM, got {names:?}");
+        let inputs: Held = vec![vec![
+            m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[2]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[3]].shape),
+        ]];
+        near(&run(&dev, &inputs), &run(&host, &inputs), &dev);
+    }
+
+    // 3b. Same-side `Reshape` + residual `Add` after `rime.row_norm_bwd` fuses into its hook.
+    {
+        let (rows, cols) = (128u64, 128u64);
+        let mut m = Maker::new(207424);
+        let x = m.param(Element::Bf16, &[rows, cols]);
+        let dy = m.param(Element::Bf16, &[rows, cols]);
+        let msq = m.param(Element::F32, &[rows]);
+        let sc = m.param(Element::Bf16, &[cols]);
+        let residual = m.param(Element::Bf16, &[1, rows, cols]);
+        let (dx, dw) = push_row_norm_bwd(&mut m, (rows, cols), (x, dy, msq, sc));
+        let dx_rsh = m.op(0, Op::Reshape, &[dx], (Element::Bf16, &[1, rows, cols]));
+        let dx_sum = m.op(0, Op::Binary(Binary::Add), &[dx_rsh, residual], (Element::Bf16, &[1, rows, cols]));
+        let prog = m.returns(&[dx_sum, dw]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host norm bwd reshape add");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev norm bwd reshape add");
+        assert_eq!(
+            launch_names(&dev),
+            vec!["rime.row_norm_bwd"],
+            "same-side Reshape + residual Add must fuse into rime.row_norm_bwd hook"
+        );
+        let msq_vals: Vec<u8> = (0..rows).flat_map(|i| (1.0f32 + (i as f32) * 0.01).to_le_bytes()).collect();
+        let inputs: Held = vec![vec![
+            m.random.tensor(&dev.tensors[dev.inputs[0]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[1]].shape),
+            msq_vals,
+            m.random.tensor(&dev.tensors[dev.inputs[3]].shape),
+            m.random.tensor(&dev.tensors[dev.inputs[4]].shape),
+        ]];
+        near(&run(&dev, &inputs), &run(&host, &inputs), &dev);
+    }
+
+    // 4. CM02-priced `rime.grouped_tgmm(f32) -> Convert(bf16)` narrowing on H100 (132 SMs):
+    //    auto non-deterministic narrows `[1, 4096, 2560]` directly into 1 bf16 launch (0 cast loop),
+    //    deterministic preserves splits=1 parity, and explicit `requested_splits=2` declines narrowing.
+    {
+        let h100 = DeviceTarget {
+            sm_major: 9,
+            sm_minor: 0,
+            arch_suffix: ArchSuffix::Accelerated,
+            sm_count: 132,
+            clock_mhz: 0,
+            smem_per_block_optin: 227 * 1024,
+            l2_bytes: 50 * 1024 * 1024,
+            driver_ptx_major: 9,
+            driver_ptx_minor: 1,
+        };
+        let h100_target = Target { device: Some(h100), devices: vec![0], ..Target::default() };
+        let build_tgmm = |explicit_splits: Option<i64>| {
+            let mut m = Maker::new(207423);
+            let dy = m.param(Element::Bf16, &[2048, 4096]);
+            let x = m.param(Element::Bf16, &[2048, 2560]);
+            let offs = m.op(
+                0,
+                Op::Constant(Literal {
+                    bytes: [0i32, 2048i32].into_iter().flat_map(i32::to_le_bytes).collect(),
+                    splat: false,
+                }),
+                &[],
+                (Element::S32, &[2]),
+            );
+            let dw_f32 = if let Some(splits) = explicit_splits {
+                use crate::program::{Composite, Setting};
+                let fn_body = m.body(&[dy, x, offs]);
+                let [fdy, fx, foffs] = m.program.bodies[fn_body].args[..] else { unreachable!() };
+                let fdw = m.op(
+                    fn_body,
+                    Op::Grouped(crate::program::Grouped::Weight),
+                    &[fdy, fx, foffs],
+                    (Element::F32, &[1, 4096, 2560]),
+                );
+                m.program.bodies[fn_body].results = vec![fdw];
+                let fn_id = m.program.functions.len();
+                m.program.functions.push(Function {
+                    name: "rime.grouped_tgmm".into(),
+                    body: fn_body,
+                    params: vec![Param::default(); 3],
+                    results: vec![None],
+                    spaces: vec![Space::Device],
+                });
+                let attrs = vec![
+                    ("requested_splits".into(), Setting::Integer(splits)),
+                    ("output_dtype".into(), Setting::Text("f32".into())),
+                ];
+                m.op(
+                    0,
+                    Op::Composite(Composite { name: "rime.grouped_tgmm".into(), version: 1, attrs, function: fn_id }),
+                    &[dy, x, offs],
+                    (Element::F32, &[1, 4096, 2560]),
+                )
+            } else {
+                m.op(
+                    0,
+                    Op::Grouped(crate::program::Grouped::Weight),
+                    &[dy, x, offs],
+                    (Element::F32, &[1, 4096, 2560]),
+                )
+            };
+            let dw_bf16 = m.op(0, Op::Convert, &[dw_f32], (Element::Bf16, &[1, 4096, 2560]));
+            m.returns(&[dw_bf16])
+        };
+        let dev_auto = compile(build_tgmm(None), &Options::default(), &h100_target).expect("h100 auto tgmm");
+        assert_eq!(
+            launch_names(&dev_auto),
+            vec!["rime.grouped_tgmm"],
+            "CM02-profitable 4096x2560 TGMM cast must narrow directly into rime.grouped_tgmm"
+        );
+        assert_eq!(dev_auto.workspace, 0, "narrowed TGMM must allocate zero F32 workspace");
+        let det_opts = Options { deterministic: true, ..Options::default() };
+        let dev_det = compile(build_tgmm(None), &det_opts, &h100_target).expect("h100 det tgmm");
+        assert_eq!(launch_names(&dev_det), vec!["rime.grouped_tgmm"]);
+        let dev_pinned = compile(build_tgmm(Some(2)), &Options::default(), &h100_target).expect("h100 pinned tgmm");
+        assert_eq!(
+            launch_names(&dev_pinned).len(),
+            2,
+            "explicit requested_splits=2 must not silently narrow to 1 split"
+        );
     }
 }
 

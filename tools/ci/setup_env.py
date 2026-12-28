@@ -18,6 +18,16 @@ PACKAGING_PKGS = (
     "ziglang==0.17.1",
     "cargo-zigbuild==0.25.0",
 )
+# Build-time CUDA 13.0 headers + libclang for `bindgen` in `rime-pjrt-cuda` (`cuda-bindings`);
+# building against 13.0 (driver 580+) covers CUDA 13.0..13.4 hosts without requiring 13.4 drivers
+# (`libcuda.so.1` and `libnccl.so.2` are loaded via `dlopen` at runtime, zero NVIDIA files bundled).
+CUDA_HEADER_PKGS = (
+    "nvidia-cuda-runtime==13.0.88",
+    "nvidia-cuda-crt==13.0.88",
+    "nvidia-curand==10.4.4.72",
+    "nvidia-cuda-nvcc==13.0.88",
+    "libclang==18.1.1",
+)
 PTXAS_PKGS = ("nvidia-cuda-nvcc==13.4.92",)
 
 
@@ -33,6 +43,8 @@ def build_env_and_path(
     rust_home: Path,
     ptxas: Path | None = None,
     zig_dir: Path | None = None,
+    cuda_toolkit: Path | None = None,
+    libclang_dir: Path | None = None,
 ) -> tuple[list[str], list[str]]:
     """Compute GITHUB_ENV and GITHUB_PATH entries without dereferencing venv Python symlinks."""
     venv_py = Path(os.path.abspath(venv_python))
@@ -53,6 +65,10 @@ def build_env_and_path(
     if mode == "packages":
         if zig_dir is None:
             raise ValueError("mode='packages' requires zig_dir")
+        if cuda_toolkit is not None:
+            env_lines.append(f"CUDA_TOOLKIT_PATH={cuda_toolkit}")
+        if libclang_dir is not None:
+            env_lines.append(f"LIBCLANG_PATH={libclang_dir}")
         path_entries.append(str(zig_dir))
     path_entries.append(str(venv_bin))
     return env_lines, path_entries
@@ -81,6 +97,11 @@ def main(argv: list[str] | None = None) -> int:
         packages.extend(PTXAS_PKGS)
     if packages:
         subprocess.run(["uv", "pip", "install", "--python", str(py), *packages], check=True)
+    if args.mode == "packages":
+        subprocess.run(
+            ["uv", "pip", "install", "--python", str(py), "--no-deps", *CUDA_HEADER_PKGS],
+            check=True,
+        )
 
     ptxas: Path | None = None
     if args.mode in ("clippy", "test-run"):
@@ -104,6 +125,8 @@ def main(argv: list[str] | None = None) -> int:
         ptxas = Path(ptxas_str)
 
     zig_dir: Path | None = None
+    cuda_toolkit: Path | None = None
+    libclang_dir: Path | None = None
     if args.mode == "packages":
         zig_dir = Path(
             _run(
@@ -114,6 +137,13 @@ def main(argv: list[str] | None = None) -> int:
                 ]
             )
         )
+        site = Path(_run([str(py), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"]))
+        cuda_toolkit = site / "nvidia" / "cu13"
+        libclang_dir = site / "clang" / "native"
+        if not (cuda_toolkit / "include" / "cuda.h").is_file():
+            raise FileNotFoundError(f"CUDA headers missing under {cuda_toolkit}")
+        if not libclang_dir.is_dir():
+            raise FileNotFoundError(f"libclang native dir missing under {libclang_dir}")
 
     env_lines, path_entries = build_env_and_path(
         mode=args.mode,
@@ -121,6 +151,8 @@ def main(argv: list[str] | None = None) -> int:
         rust_home=Path.home() / ".cache" / "dew" / "rust",
         ptxas=ptxas,
         zig_dir=zig_dir,
+        cuda_toolkit=cuda_toolkit,
+        libclang_dir=libclang_dir,
     )
 
     with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_f:
