@@ -2038,6 +2038,9 @@ fn rank_dense_gemm_tiles_pass(
         facts.family,
         NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem
     );
+    let underfilled_bw_2cta = req.requested_tile_m == 0
+        && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm)
+        && crate::codegen::gemm::plan::hopper_tile_rows(req) <= 128;
     let part_rows = |plan: &GemmLaunchPlan, b_swizzle: Option<SwizzleMode>| {
         hopper_or_blackwell
             && ((req.k >= row_k && !plan.tile_k.is_multiple_of(row_k))
@@ -2046,7 +2049,8 @@ fn rank_dense_gemm_tiles_pass(
                     && plan.swizzle.bytes() < SwizzleMode::B64.bytes())
                 || b_swizzle.is_some_and(|swizzle| swizzle.bytes() < SwizzleMode::B64.bytes())
                 || (req.requested_tile_m == 0
-                    && crate::codegen::gemm::plan::hopper_mcast_2x1(plan)))
+                    && crate::codegen::gemm::plan::hopper_mcast_2x1(plan))
+                || (underfilled_bw_2cta && plan.uses_cta_group_2))
     };
     let walk = |plan: &GemmLaunchPlan| -> KWalk {
         let k_steps = gemm_cta_k_steps(&req, plan);
@@ -2105,14 +2109,12 @@ fn rank_dense_gemm_tiles_pass(
         u64,
     ) = match facts.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            let eff_m = if req.kind.is_tgmm() {
-                req.n
-            } else if matches!(req.kind, GemmKernelKind::GroupedGmm) {
-                req.m.div_ceil(req.groups.max(1))
+            let mut ms = vec![64, 128];
+            if !underfilled_bw_2cta || part_rows_only {
+                ms.push(256);
             } else {
-                req.m
-            };
-            let ms = if eff_m > 128 { vec![64, 128, 256] } else { vec![64, 128] };
+                has_part_rows = true;
+            }
             (ms, 8, 256, 256 * 256, dtype.tcgen05_k(), 16)
         }
         NvidiaIsaFamily::HopperWgmmaTma => {
@@ -7907,6 +7909,25 @@ mod tests {
             .expect("deferred Hopper 2x1 mcast must stay admissible when admit requires cluster_ctas == 2");
             assert_eq!((cl2_plan.tile_m, cl2_plan.cluster_ctas), (256, 2));
         }
+        // Unpinned Blackwell TM=256 on M<=128 Dense stays reachable via deferred fallback when
+        // `admit` requires `uses_cta_group_2`, while unrestricted ranking skips dead Rank-1 CTAs.
+        let bw_m128_req = GemmPlanRequest {
+            persistent: true, uses_pdl: false, requested_tile_n: 128, requested_tile_k: 64,
+            ..request(128, 4096, 4096)
+        };
+        let (_, bw_m128_auto, _) = cheapest_gemm_request_for_layout(
+            bw_m128_req, &b300, (false, 1), GemmReads::NONE, |_, _| Ok(()),
+        ).unwrap();
+        assert!(!bw_m128_auto.uses_cta_group_2, "unrestricted M=128 Dense must skip dead Rank-1 2-CTA: {bw_m128_auto:?}");
+        let (_, bw_m128_2cta, _) = cheapest_gemm_request_for_layout(
+            bw_m128_req,
+            &b300,
+            (false, 1),
+            GemmReads::NONE,
+            |plan, _| if plan.uses_cta_group_2 { Ok(()) } else { Err(GemmPlanError::TileUnsupportedOnFamily) },
+        )
+        .expect("deferred Blackwell M=128 2-CTA must stay admissible when admit requires uses_cta_group_2");
+        assert_eq!((bw_m128_2cta.tile_m, bw_m128_2cta.uses_cta_group_2), (256, true));
 
         // 5b. Ungathered GroupedGmm global TMA `[M, K]` map reads next group's rows on interior
         //     tails (`M=256, G=4, TM=128`: 128+128+128+64 = 448 A rows/N-tile), whereas gathered
