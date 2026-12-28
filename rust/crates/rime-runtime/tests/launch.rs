@@ -2035,18 +2035,29 @@ fn shared_workspace_tracks_workspace_and_simultaneous_total_peak_across_trim() {
     assert_eq!(after_trim.peak_pool, 2 * tensor_bytes + extra_bytes);
     assert_eq!(after_trim.peak_total, 2 * tensor_bytes + extra_bytes + during.mapped);
     drop(extra);
-    // Allocating a different size (4 MiB) while the 8 MiB block sits unused in `Kept`, and then
-    // re-taking the 8 MiB block from `Kept`, must not count unused `Kept` blocks toward peaks.
-    let other = gpu.zeros(&mut stream, BufferDType::F32, &[1u64 << 20]).unwrap();
+    // Allocating a different size (4 MiB) while the 8 MiB block sits unused in `Kept` must not
+    // count unused `Kept` blocks toward peaks. Keeping `other` (4 MiB) alive while re-taking the
+    // 8 MiB block after trim pushes `peak_pool` to 14 MiB while the workspace is unmapped (`0`),
+    // separating pool peak (14 MiB) from workspace peak (`W`): `peak_total` must equal
+    // `max(10 MiB + W, 14 MiB)` rather than `peak_pool + peak_mapped = 14 MiB + W`.
+    let other_count = 1u64 << 20; // 4 MiB f32 tensor
+    let other_bytes = other_count * 4;
+    let other = gpu.zeros(&mut stream, BufferDType::F32, &[other_count]).unwrap();
     stream.synchronize().unwrap();
     assert_eq!(gpu.pool_held().unwrap().used_most, after_trim.peak_pool);
     assert_eq!(gpu.workspace_memory().peak_pool, after_trim.peak_pool);
     assert_eq!(gpu.workspace_memory().peak_total, after_trim.peak_total);
-    drop(other);
     let reused = gpu.zeros(&mut stream, BufferDType::F32, &[extra_count]).unwrap();
     stream.synchronize().unwrap();
-    assert_eq!(gpu.workspace_memory().peak_pool, after_trim.peak_pool);
-    assert_eq!(gpu.workspace_memory().peak_total, after_trim.peak_total);
+    let pool_max = 2 * tensor_bytes + other_bytes + extra_bytes;
+    let expected_total = after_trim.peak_total.max(pool_max);
+    let after_reuse = gpu.workspace_memory();
+    assert_eq!(after_reuse.peak_pool, pool_max);
+    assert_eq!(after_reuse.peak_mapped, during.mapped);
+    assert_eq!(after_reuse.peak_total, expected_total);
+    assert!(after_reuse.peak_total < after_reuse.peak_pool + after_reuse.peak_mapped);
+    assert_eq!(gpu.pool_held().unwrap().used_most, pool_max);
     drop(reused);
+    drop(other);
     driver.assert_no_misuse();
 }
