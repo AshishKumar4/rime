@@ -39,8 +39,7 @@ use crate::codegen::hooks::Coordinate;
 use crate::codegen::hooks::emit::Run;
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmLaunchPlan, GemmOutputDType, GemmScaleMode,
-    WEIGHT_ONLY_TMEM_TURNS, weight_only_tcgen05_ep_rows, weight_only_tcgen05_packed_ring,
-    weight_only_tcgen05_stage_layout, weight_only_tcgen05_trailer_layout,
+    WEIGHT_ONLY_TMEM_TURNS, weight_only_tcgen05_resolved_layout, weight_only_tcgen05_stage_layout,
 };
 use crate::codegen::ir::{
     KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType,
@@ -120,10 +119,28 @@ impl WeightOnlyCuteLayout {
             Some(plan.tmem_columns)
         );
         let ring_bytes = plan.stages * stage_stride_bytes;
-        let (ep_rel, mbar_rel, prefix_rel, gath_rel, trailer_bytes) =
-            weight_only_tcgen05_trailer_layout(plan.tile_m, plan.tile_n, plan.stages, groups)
-                .expect("planned tcgen05 weight-only trailer fits SMEM");
-        let ep_rows = weight_only_tcgen05_ep_rows(plan.tile_m);
+        let (
+            ep_rows,
+            ep_rel,
+            mbar_rel,
+            prefix_rel,
+            gath_rel,
+            trailer_bytes,
+            packed_stages,
+            packed_slot_bytes,
+            packed_ring_bytes,
+        ) = weight_only_tcgen05_resolved_layout(
+            scale_mode,
+            req_k,
+            plan.tile_m,
+            plan.tile_n,
+            plan.tile_k,
+            plan.stages,
+            stage_stride_bytes,
+            groups,
+            facts,
+        )
+        .expect("planned tcgen05 weight-only trailer fits SMEM");
         let ep_off = ring_bytes + ep_rel;
         let full_bars_off = ring_bytes + mbar_rel;
         let empty_bars_off = full_bars_off + plan.stages * 8;
@@ -133,15 +150,6 @@ impl WeightOnlyCuteLayout {
         let prefix_off = ring_bytes + prefix_rel;
         let gath_off = ring_bytes + gath_rel;
         let base_smem = ring_bytes + trailer_bytes;
-        let (packed_stages, packed_slot_bytes, packed_ring_bytes) =
-            weight_only_tcgen05_packed_ring(
-                scale_mode,
-                req_k,
-                plan.tile_n,
-                plan.tile_k,
-                base_smem,
-                facts,
-            );
         let packed_off = base_smem;
         let smem_bytes = base_smem + packed_ring_bytes;
         debug_assert_eq!(smem_bytes, plan.smem_bytes);
@@ -1569,10 +1577,11 @@ pub(crate) fn build_tcgen05_weight_only(
     body.push("shl.b32 %r_tmp, %r_warp, 21;".into());
     body.push("add.u32 %r_tmem_cur, %r_tmem_cur, %r_tmp;".into());
 
-    // Stream `tile_m` FP32 accumulators from TMEM in `ep_rows` (16-row) passes into `ep_smem[16, tile_n]`
-    // (`<= 8 KiB`), releasing TMEM immediately after the last TMEM load before global stores.
+    // Stream `tile_m` FP32 accumulators from TMEM in `ep_rows`-row passes into
+    // `ep_smem[ep_rows, tile_n]`, releasing TMEM immediately after the last TMEM load before
+    // global stores (`ep_passes == 1` whenever full `tile_m` preserves residency and packed ring).
     let ep_rows = layout.ep_rows;
-    let tmem_chunk: u32 = ep_rows;
+    let tmem_chunk: u32 = ep_rows.min(32);
     let ep_passes = tile_m / ep_rows;
     let ep_ptrs = (bias_ptr, res_ptr, acc_in_ptr, b_col_ptr);
     let sums_rows = hooked.as_ref().is_some_and(|h| h.program.sums_rows());
@@ -1591,24 +1600,27 @@ pub(crate) fn build_tcgen05_weight_only(
         let ptag = format!("P{ep_pass}");
         body.push("shl.b32 %r_tmp, %r_lrow, 2;".into());
         body.push("add.u32 %r_dst, %r_ep_base, %r_tmp;".into());
-        let regs: String = (0..tmem_chunk).map(|i| format!("%f{i}")).collect::<Vec<_>>().join(",");
-        if m_base == 0 {
-            body.push("mov.u32 %r_tcol, %r_tmem_cur;".into());
-        } else {
-            body.push(format!("add.u32 %r_tcol, %r_tmem_cur, {m_base};"));
-        }
-        body.push(format!("tcgen05.ld.sync.aligned.32x32b.x{tmem_chunk}.b32 {{{regs}}}, [%r_tcol];"));
-        body.push("tcgen05.wait::ld.sync.aligned;".into());
-        body.push(format!("@!%p_row_base bra L_EP_WR_SKIP_{ptag};"));
-        for m in 0..tmem_chunk {
-            let off = m * tile_n * 4;
-            if off == 0 {
-                body.push("st.shared.f32 [%r_dst], %f0;".into());
+        for m_sub in (0..ep_rows).step_by(tmem_chunk as usize) {
+            let tcol_off = m_base + m_sub;
+            let regs: String = (0..tmem_chunk).map(|i| format!("%f{i}")).collect::<Vec<_>>().join(",");
+            if tcol_off == 0 {
+                body.push("mov.u32 %r_tcol, %r_tmem_cur;".into());
             } else {
-                body.push(format!("st.shared.f32 [%r_dst + {off}], %f{m};"));
+                body.push(format!("add.u32 %r_tcol, %r_tmem_cur, {tcol_off};"));
             }
+            body.push(format!("tcgen05.ld.sync.aligned.32x32b.x{tmem_chunk}.b32 {{{regs}}}, [%r_tcol];"));
+            body.push("tcgen05.wait::ld.sync.aligned;".into());
+            body.push(format!("@!%p_row_base bra L_EP_WR_SKIP_{ptag}_{m_sub};"));
+            for m in 0..tmem_chunk {
+                let off = (m_sub + m) * tile_n * 4;
+                if off == 0 {
+                    body.push("st.shared.f32 [%r_dst], %f0;".into());
+                } else {
+                    body.push(format!("st.shared.f32 [%r_dst + {off}], %f{m};"));
+                }
+            }
+            body.push(format!("L_EP_WR_SKIP_{ptag}_{m_sub}:"));
         }
-        body.push(format!("L_EP_WR_SKIP_{ptag}:"));
         if ep_pass + 1 == ep_passes {
             body.push("tcgen05.fence::before_thread_sync;".into());
             body.push("bar.warp.sync 0xffffffff;".into());

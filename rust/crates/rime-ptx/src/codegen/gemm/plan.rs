@@ -3589,11 +3589,11 @@ pub const fn weight_only_tcgen05_stage_layout(
     Ok((w_off, x_off, stage_stride, atom_bytes))
 }
 
-/// Row count staged per pass in Blackwell `tcgen05` weight-only epilogue SMEM (`ep_smem`):
-/// capped at 16 rows (`16 × tile_n × 4 B <= 8 KiB`) so `tile_m >= 32` drains in `tile_m / 16`
-/// clean passes, freeing 8–24 KiB of SMEM for the asynchronous `cp.async` packed-W ring while
-/// staying at 2 CTAs/SM.
-pub const fn weight_only_tcgen05_ep_rows(tile_m: u32) -> u32 {
+/// Minimum epilogue row count staged per pass in Blackwell `tcgen05` weight-only `ep_smem`:
+/// `16` rows (`<= 8 KiB`) when `tile_m > 16`, freeing SMEM so `tile_k=128` and async packed-W
+/// rings fit at 2 CTAs/SM while `weight_only_tcgen05_resolved_layout` expands `ep_rows` back up
+/// to the largest divisor of `tile_m` that preserves residency, stage count, and packed ring depth.
+pub const fn weight_only_tcgen05_min_ep_rows(tile_m: u32) -> u32 {
     if tile_m > 16 { 16 } else { tile_m }
 }
 
@@ -3641,48 +3641,122 @@ pub const fn weight_only_tcgen05_packed_ring(
     (0, 0, 0)
 }
 
-/// Recovers the planned async packed-W ring stage count (`0`, `2`, or `3`) directly from
-/// `plan.smem_bytes` (single source of truth for `grouped.rs` ABI/symbol and `weight_only.rs`).
-pub const fn weight_only_tcgen05_plan_packed_stages(
-    req: GemmPlanRequest,
-    plan: GemmLaunchPlan,
-) -> u32 {
-    if !is_weight_only_tcgen05(req, plan)
-        || !matches!(req.scale_mode, GemmScaleMode::WeightOnlyNvFp4)
-        || plan.tile_n != 128
-        || plan.tile_k != 128
-        || !req.k.is_multiple_of(64)
-    {
-        return 0;
-    }
-    let Ok((_, _, _, _, trailer_bytes)) =
-        weight_only_tcgen05_trailer_layout(plan.tile_m, plan.tile_n, plan.stages, req.groups)
-    else {
-        return 0;
-    };
-    let Some(ring) = plan.stage_stride_bytes.checked_mul(plan.stages) else {
-        return 0;
-    };
-    let Some(base_smem) = ring.checked_add(trailer_bytes) else {
-        return 0;
-    };
-    if plan.smem_bytes <= base_smem {
-        return 0;
-    }
-    let extra = plan.smem_bytes - base_smem;
-    let stages = extra / 9_216;
-    if stages >= 2 { stages } else { 0 }
-}
-
-/// Derives exact `rime-cute` `SmemStorage` trailer byte geometry shared by both the planner and
-/// `weight_only::WeightOnlyCuteLayout`: `(ep_rel, mbar_rel, prefix_rel, gath_rel, trailer_bytes)`.
-pub const fn weight_only_tcgen05_trailer_layout(
+/// Complete Blackwell `tcgen05` weight-only trailer + async packed-W SMEM layout for a planned
+/// `(tile_m, tile_n, tile_k, stages, stage_stride)`:
+/// returns `(ep_rows, ep_rel, mbar_rel, prefix_rel, gath_rel, trailer_bytes, packed_stages, packed_slot_bytes, packed_ring_bytes)`.
+///
+/// Selects the largest power-of-two `ep_rows` dividing `tile_m` (`>= min(tile_m, 16)`) that
+/// preserves the resident-CTA SMEM tier (`2` CTAs/SM when achievable), mainloop `stages`, and
+/// maximum async `cp.async` packed-W ring depth (`packed_stages`).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub const fn weight_only_tcgen05_resolved_layout(
+    scale_mode: GemmScaleMode,
+    req_k: u32,
     tile_m: u32,
     tile_n: u32,
+    tile_k: u32,
+    stages: u32,
+    stage_stride: u32,
+    groups: u32,
+    facts: NvidiaTargetFacts,
+) -> Result<(u32, u32, u32, u32, u32, u32, u32, u32, u32), GemmPlanError> {
+    let min_ep = weight_only_tcgen05_min_ep_rows(tile_m);
+    let Ok((min_ep_rel, min_mbar, min_pref, min_gath, min_trailer)) =
+        weight_only_tcgen05_trailer_layout_for_ep(tile_m, tile_n, min_ep, stages, groups)
+    else {
+        return Err(GemmPlanError::SmemBudgetExceeded);
+    };
+    let Some(ring) = stage_stride.checked_mul(stages) else {
+        return Err(GemmPlanError::SmemBudgetExceeded);
+    };
+    let Some(min_base) = ring.checked_add(min_trailer) else {
+        return Err(GemmPlanError::SmemBudgetExceeded);
+    };
+    if min_base > facts.max_smem_bytes {
+        return Err(GemmPlanError::SmemBudgetExceeded);
+    }
+    let cap2 = weight_only_cta_smem_cap(facts, 2);
+    let tier_cap = if cap2 > 0 && min_base <= cap2 { cap2 } else { facts.max_smem_bytes };
+    let (best_p, slot_bytes, best_packed) = weight_only_tcgen05_packed_ring(
+        scale_mode,
+        req_k,
+        tile_n,
+        tile_k,
+        min_base,
+        facts,
+    );
+    let mut ep = tile_m;
+    while ep > min_ep {
+        if tile_m.is_multiple_of(ep)
+            && let Ok((ep_rel, mbar_rel, pref_rel, gath_rel, trailer_bytes)) =
+                weight_only_tcgen05_trailer_layout_for_ep(tile_m, tile_n, ep, stages, groups)
+            && let Some(base) = ring.checked_add(trailer_bytes)
+            && let Some(total) = base.checked_add(best_packed)
+            && total <= tier_cap
+        {
+            return Ok((
+                ep,
+                ep_rel,
+                mbar_rel,
+                pref_rel,
+                gath_rel,
+                trailer_bytes,
+                best_p,
+                slot_bytes,
+                best_packed,
+            ));
+        }
+        ep /= 2;
+    }
+    Ok((
+        min_ep,
+        min_ep_rel,
+        min_mbar,
+        min_pref,
+        min_gath,
+        min_trailer,
+        best_p,
+        slot_bytes,
+        best_packed,
+    ))
+}
+
+/// Single-owner query for `(ep_rows, packed_stages)` of a planned Blackwell `tcgen05` weight-only
+/// launch (used by `grouped.rs` ABI/symbol naming to stay exact with `WeightOnlyCuteLayout`).
+pub const fn weight_only_tcgen05_plan_ep_and_packed(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    facts: NvidiaTargetFacts,
+) -> (u32, u32) {
+    if !is_weight_only_tcgen05(req, plan) {
+        return (plan.tile_m, 0);
+    }
+    match weight_only_tcgen05_resolved_layout(
+        req.scale_mode,
+        req.k,
+        plan.tile_m,
+        plan.tile_n,
+        plan.tile_k,
+        plan.stages,
+        plan.stage_stride_bytes,
+        req.groups,
+        facts,
+    ) {
+        Ok((ep_rows, _, _, _, _, _, packed_stages, _, _)) => (ep_rows, packed_stages),
+        Err(_) => (plan.tile_m, 0),
+    }
+}
+
+/// Derives exact `rime-cute` `SmemStorage` trailer byte geometry for an explicit `ep_rows`
+/// staging height (`(ep_rel, mbar_rel, prefix_rel, gath_rel, trailer_bytes)`).
+pub const fn weight_only_tcgen05_trailer_layout_for_ep(
+    tile_m: u32,
+    tile_n: u32,
+    ep_rows: u32,
     stages: u32,
     groups: u32,
 ) -> Result<(u32, u32, u32, u32, u32), GemmPlanError> {
-    if stages == 0 || groups == 0 {
+    if stages == 0 || groups == 0 || ep_rows == 0 || !tile_m.is_multiple_of(ep_rows) {
         return Err(GemmPlanError::SmemBudgetExceeded);
     }
     let Some(mbar_stage) = stages.checked_mul(2) else {
@@ -3703,7 +3777,6 @@ pub const fn weight_only_tcgen05_trailer_layout(
     let Ok(mut tail) = rime_cute::SmemStorage::new(128) else {
         return Err(GemmPlanError::SmemBudgetExceeded);
     };
-    let ep_rows = weight_only_tcgen05_ep_rows(tile_m);
     let Ok(ep_rel) = tail.tile(ep_rows, tile_n, 4) else {
         return Err(GemmPlanError::SmemBudgetExceeded);
     };
@@ -3720,6 +3793,22 @@ pub const fn weight_only_tcgen05_trailer_layout(
         return Err(GemmPlanError::SmemBudgetExceeded);
     };
     Ok((ep_rel, mbar_rel, prefix_rel, gath_rel, trailer_bytes))
+}
+
+/// Minimum-trailer (`ep_rows = min(tile_m, 16)`) layout used during K-depth and stage-count fitting.
+pub const fn weight_only_tcgen05_trailer_layout(
+    tile_m: u32,
+    tile_n: u32,
+    stages: u32,
+    groups: u32,
+) -> Result<(u32, u32, u32, u32, u32), GemmPlanError> {
+    weight_only_tcgen05_trailer_layout_for_ep(
+        tile_m,
+        tile_n,
+        weight_only_tcgen05_min_ep_rows(tile_m),
+        stages,
+        groups,
+    )
 }
 
 const fn weight_only_tile_k_ok(tile_k: u32, tcgen05: bool) -> bool {
@@ -3785,7 +3874,7 @@ fn weight_only_tile(req: GemmPlanRequest, facts: NvidiaTargetFacts) -> Result<(u
     let tcgen05 = weight_only_uses_tcgen05(facts.family, tile_n);
     let tile_m: u32 = if req.requested_tile_m > 0 {
         req.requested_tile_m
-    } else if req.m > req.groups.saturating_mul(96) && (tcgen05 || !is_gated) && facts.max_smem_bytes >= 65_536 {
+    } else if req.m > req.groups.saturating_mul(48) && (tcgen05 || !is_gated) && facts.max_smem_bytes >= 65_536 {
         64
     } else if req.m > req.groups.saturating_mul(16) {
         32
@@ -3987,7 +4076,7 @@ fn plan_weight_only_gmm(
     let (stages, stage_stride_bytes, smem_bytes, tmem_columns, tmem_turns, swizzle) = if use_tcgen05 {
         let (_, _, stage_stride, _) =
             weight_only_tcgen05_stage_layout(tile_m, tile_n, tile_k)?;
-        let (stages, base_smem) = weight_only_tcgen05_stages(
+        let (stages, _) = weight_only_tcgen05_stages(
             tile_m,
             tile_n,
             stage_stride,
@@ -3996,15 +4085,22 @@ fn plan_weight_only_gmm(
             threads_per_block,
             req.requested_stages,
         )?;
-        let (_, _, packed_ring_bytes) = weight_only_tcgen05_packed_ring(
-            req.scale_mode,
-            req.k,
-            tile_n,
-            tile_k,
-            base_smem,
-            facts,
-        );
-        let smem_bytes = base_smem.saturating_add(packed_ring_bytes);
+        let (_, _, _, _, _, trailer_bytes, _, _, packed_ring_bytes) =
+            weight_only_tcgen05_resolved_layout(
+                req.scale_mode,
+                req.k,
+                tile_m,
+                tile_n,
+                tile_k,
+                stages,
+                stage_stride,
+                req.groups,
+                facts,
+            )?;
+        let smem_bytes = stage_stride
+            .saturating_mul(stages)
+            .saturating_add(trailer_bytes)
+            .saturating_add(packed_ring_bytes);
         let tmem_cols = next_tmem_pow2(tile_m * WEIGHT_ONLY_TMEM_TURNS)?;
         if tmem_cols > facts.max_tmem_columns {
             return Err(GemmPlanError::TmemBudgetExceeded);

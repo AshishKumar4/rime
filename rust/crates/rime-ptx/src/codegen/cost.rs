@@ -241,6 +241,25 @@ fn gemm_chains(
     gemm_chains_for(req, plan, family, reads, false, false)
 }
 
+/// Hardware tensor-pipe effective N-column width per `tcgen05.mma` K-step on Blackwell:
+/// full datapath width is 256 cols for `cta_group::2` and 128 cols for `cta_group::1`; narrower
+/// tiles (`256×64`, `256×128`, `256×160`, `256×176`) occupy the full tensor-pipe slot width.
+fn blackwell_eff_tile_n(
+    family: NvidiaIsaFamily,
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+) -> u32 {
+    if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && !req.scale_mode.is_weight_only()
+        && plan.tile_m >= 128
+    {
+        let full_n = if plan.uses_cta_group_2 { 256u32 } else { 128u32 };
+        plan.tile_n.max(full_n)
+    } else {
+        plan.tile_n
+    }
+}
+
 fn gemm_chains_for(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
@@ -251,18 +270,7 @@ fn gemm_chains_for(
 ) -> Option<Vec<Chain>> {
     let k_steps = gemm_cta_k_steps(req, plan);
     let steps = f64::from(k_steps);
-    // On Blackwell `tcgen05` tensor pipes, full MMA N-width is 256 cols for `cta_group::2`
-    // and 128 cols for `cta_group::1`; narrow tiles (`256×64`, `256×80`, `256×128`) occupy the
-    // full tensor-pipe slot width per K-step (confirmed on B300 silicon across dense/GMM/TGMM).
-    let eff_chain_cols = if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        && !req.scale_mode.is_weight_only()
-        && plan.tile_m >= 128
-    {
-        let full_n = if plan.uses_cta_group_2 { 256u32 } else { 128u32 };
-        plan.tile_n.max(full_n)
-    } else {
-        plan.tile_n
-    };
+    let eff_chain_cols = blackwell_eff_tile_n(family, req, plan);
     let columns = steps * f64::from(eff_chain_cols);
     // A CTA stages its part of the tile's rows (a cluster pair's half of A; a Hopper or
     // 1-CTA Blackwell dense one-M-tile TMA product's A box is `req.m` rows).
@@ -1171,11 +1179,12 @@ fn gemm_work_for(
     } else {
         tiles_n
     };
-    let (rows, columns) = (
+    let eff_tile_n = blackwell_eff_tile_n(family, req, plan);
+    let (rows, tensor_columns) = (
         tiles_m.checked_mul(i64::from(plan.tile_m))?,
-        launched_tiles_n.checked_mul(i64::from(plan.tile_n))?,
+        launched_tiles_n.checked_mul(i64::from(eff_tile_n))?,
     );
-    let area = rows.checked_mul(columns)?;
+    let area = rows.checked_mul(tensor_columns)?;
     let mut tensor = match req.dtype {
         MmaDType::NvFp4 | MmaDType::MxFp4 => {
             let wide = crate::codegen::gemm::ring::k96_triples(facts.target_sm, *req, *plan, b_kn);
@@ -2013,6 +2022,11 @@ fn rank_dense_gemm_tiles_pass(
         GemmKernelKind::GroupedGmm if req.groups > 1 => req.m.div_ceil(req.groups),
         _ => req.m,
     };
+    let bw_ep_full_n = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm)
+        && !req.scale_mode.is_weight_only()
+        && !req.output_dtype.is_block_quant()
+        && (if req.kind.is_tgmm() { req.k } else { req.n }) >= 64;
     let part_rows = |plan: &GemmLaunchPlan, b_swizzle: Option<SwizzleMode>| {
         if !hopper_or_blackwell {
             return false;
@@ -2027,6 +2041,7 @@ fn rank_dense_gemm_tiles_pass(
             }
         } else {
             (red_k >= row_k && !plan.tile_k.is_multiple_of(row_k))
+                || (bw_ep_full_n && !plan.tile_n.is_multiple_of(64))
                 || (facts.family == NvidiaIsaFamily::BlackwellTcgen05Tmem
                     && plan.uses_cta_group_2
                     && eff_m <= 128)
@@ -7989,7 +8004,7 @@ mod tests {
         let (tail_work, _) = gemm_launch_geometry_with_hooks(
             &tail_req, &tail_plan, &bw128, GemmReads::NONE, OperandReadHooks::NONE, false,
         ).unwrap();
-        assert_eq!(tail_work.flops, 2.0 * 256.0 * (20.0 * 128.0) * 1024.0);
+        assert_eq!(tail_work.flops, 2.0 * 256.0 * (20.0 * 256.0) * 1024.0);
         assert_eq!(
             tail_work.l2_bytes,
             (5.0 * 256.0 * 1024.0 + 2176.0 * 1024.0 + 256.0 * 2176.0) * 2.0,

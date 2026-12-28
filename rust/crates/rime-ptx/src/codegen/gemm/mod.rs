@@ -1220,12 +1220,28 @@ mod tests {
             128, 256, true, box_n, plan.tile_k, MmaDType::NvFp4, TargetSm::Sm100a, plan.swizzle,
         )
         .unwrap();
+        let out_binding = match k.formal_abi.tma_expectations.iter().find(|e| e.param_index == 4) {
+            Some(exp) => {
+                let swz = match exp.swizzle {
+                    crate::codegen::tma::TmaSwizzle::B128 => SwizzleMode::B128,
+                    crate::codegen::tma::TmaSwizzle::B64 => SwizzleMode::B64,
+                    crate::codegen::tma::TmaSwizzle::B32 => SwizzleMode::B32,
+                    _ => SwizzleMode::None,
+                };
+                let spec = derive_tma_2d_descriptor(
+                    128, 128, true, exp.box_dim[1], exp.box_dim[0], MmaDType::Bf16, TargetSm::Sm100a, swz,
+                )
+                .unwrap();
+                Kpb::TmaOutput { ret_index: 0, spec }
+            }
+            None => Kpb::DeviceRet(0),
+        };
         let binds = vec![
             Kpb::TmaInput { arg_index: 0, spec: tma_a },
             Kpb::TmaInput { arg_index: 1, spec: tma_b },
             Kpb::DeviceArg(2),
             Kpb::DeviceArg(3),
-            Kpb::DeviceRet(0),
+            out_binding,
             Kpb::ScalarU32(128),
             Kpb::ScalarU32(128),
             Kpb::ScalarU32(256),
@@ -1245,9 +1261,10 @@ mod tests {
         assert!(measured.bound.terms.iter().any(|term| matches!(term.demand,
             rime_facts::bounds::Demand::Rate(cap, n) if cap == active && n == u128::from(macs)
         )));
-        // The same product in two narrower tiles. Check both possible
+        // The same product at a distinct tile width. Check both possible
         // selections against the launch prices and the rival's floor.
-        let narrow = GemmPlanRequest { requested_tile_n: 64, ..req };
+        let rival_n = if plan.tile_n == 64 { 128 } else { 64 };
+        let narrow = GemmPlanRequest { requested_tile_n: rival_n, ..req };
         let other = Stage4GemmSpec { req: narrow, ..spec };
         let tiled = plan_stage4_gemm_with_facts(other, facts).unwrap().launch_plan.unwrap();
         let alternate = crate::codegen::floor::Evidence::of(
@@ -7120,8 +7137,11 @@ mod tests {
             assert_eq!(plan.tmem_turns, 2);
             assert_eq!(plan.tmem_columns, 512);
             assert_eq!(plan.uses_clc, clc);
-            let emitted = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a, req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+            let emitted_auto = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a, req, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
+            let req_2cta = GemmPlanRequest { requested_tile_m: plan.tile_m, requested_tile_n: plan.tile_n, ..req };
+            let emitted = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: TargetSm::Sm103a, req: req_2cta, b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(), input_tiled_scales: false, round_pre_act: false }).unwrap();
             if clc {
+                assert!(emitted_auto.ptx_text.contains("clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes"));
                 assert!(emitted.ptx_text.contains(
                     "clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.multicast::cluster::all.b128"
                 ));
@@ -11677,7 +11697,46 @@ mod tests {
         )
         .unwrap();
         assert_eq!((pinned_s4.tile_m, pinned_s4.tile_n, pinned_s4.tile_k, pinned_s4.stages), (128, 128, 64, 4));
-        assert_eq!(pinned_s4.smem_bytes, 141_312);
+        assert_eq!(pinned_s4.smem_bytes, 198_656);
+        assert_eq!(
+            super::plan::weight_only_tcgen05_plan_ep_and_packed(
+                GemmPlanRequest {
+                    requested_tile_m: 128,
+                    requested_tile_n: 128,
+                    requested_stages: 4,
+                    ..prefill_req
+                },
+                pinned_s4,
+                b300_facts,
+            ),
+            (128, 0),
+            "1-CTA pinned 128x128x64 s=4 expands ep_rows to full 128 (single epilogue pass)"
+        );
+        // MXFP8 keeps single-pass ep_rows=32 on M=4096,G=128 and picks M64 (reading weights once) on M=8192,G=128;
+        // NVFP4 shrinks ep_rows to 16 on M=4096,G=128 only to fit the P=2 async packed-W ring at 2 CTAs/SM.
+        let mxfp8_m4k = GemmPlanRequest {
+            scale_mode: GemmScaleMode::WeightOnlyMxFp8,
+            m: 4_096,
+            n: 3_072,
+            k: 4_096,
+            groups: 128,
+            requested_tile_n: 0,
+            ..mreq
+        };
+        let p_mx4k = derive_gemm_plan(mxfp8_m4k, b300_facts).unwrap();
+        assert_eq!((p_mx4k.tile_m, p_mx4k.tile_n, p_mx4k.tile_k, p_mx4k.stages), (32, 128, 128, 2));
+        assert_eq!(super::plan::weight_only_tcgen05_plan_ep_and_packed(mxfp8_m4k, p_mx4k, b300_facts), (32, 0));
+        assert!(p_mx4k.active_ctas >= b300_facts.multiprocessors * 2);
+        let mxfp8_m8k = GemmPlanRequest { m: 8_192, ..mxfp8_m4k };
+        let p_mx8k = derive_gemm_plan(mxfp8_m8k, b300_facts).unwrap();
+        assert_eq!((p_mx8k.tile_m, p_mx8k.tile_n, p_mx8k.tile_k, p_mx8k.stages), (64, 128, 128, 2));
+        assert_eq!(super::plan::weight_only_tcgen05_plan_ep_and_packed(mxfp8_m8k, p_mx8k, b300_facts), (32, 0));
+        assert!(p_mx8k.active_ctas >= b300_facts.multiprocessors * 2);
+        let nvfp4_m4k = GemmPlanRequest { scale_mode: GemmScaleMode::WeightOnlyNvFp4, ..mxfp8_m4k };
+        let p_nv4k = derive_gemm_plan(nvfp4_m4k, b300_facts).unwrap();
+        assert_eq!((p_nv4k.tile_m, p_nv4k.tile_n, p_nv4k.tile_k, p_nv4k.stages), (32, 128, 128, 2));
+        assert_eq!(super::plan::weight_only_tcgen05_plan_ep_and_packed(nvfp4_m4k, p_nv4k, b300_facts), (16, 2));
+        assert!(p_nv4k.active_ctas >= b300_facts.multiprocessors * 2);
         assert_eq!(
             derive_gemm_plan(
                 GemmPlanRequest {
