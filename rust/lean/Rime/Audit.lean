@@ -654,6 +654,7 @@ def guarantees : List Guarantee := [
   { entry := `rime_cute.layout.FlatLayout.complement,
     proof := `Rime.Cute.flat_layout_complement_spec
     domain := "every FlatLayout (len < Usize.max) and cotarget: characterizes every error variant, produces valid non-empty complement c satisfying exact disjoint-tiling bijection (posModes self, c) <-> [0, posModeSize(self)*size(c)) (and concatenated (self, c) bijection when self has positive strides), spanSum(self)+spanSum(c)+1 = posModeSize(self)*size(c) >= cotarget"
+    runs := [`rime_cute.layout.FlatLayout.ordered_modes]
     trusts := [`core.option.Option.Insts.CoreCmpPartialEqOption.eq,
       `core.option.Option.Insts.CoreCmpPartialEqOption.eq.match_1] },
   { entry := `rime_cute.layout.FlatLayout.compose,

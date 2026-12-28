@@ -2205,6 +2205,14 @@ private theorem complementExtent_eq_one_of_posModeSize_eq_one (ms : List layout.
       rw [complementExtent_append, if_neg' hxs]
       exact ih hxs_gt1 hpos1
 
+unseal Result in
+private theorem spec_eq_ok {α : Type} {m : Result α} {p : WP.Post α} (h : m ⦃ p ⦄) :
+    ∃ v, m = ok v ∧ p v := by
+  cases m using Result.cases with
+  | ret v => exact ⟨v, rfl, (WP.spec_ok v).mp h⟩
+  | vis _ _ => exact absurd h (by simp)
+  | div => exact absurd h (by simp)
+
 /-- `complement(self, cotarget)` characterizes every error variant, and on acceptance produces a
 valid non-empty complement `c` such that:
 - `DisjointTiling (posModes self.modes) c.modes (posModeSize self * size c)` — `(i, j) ↦ crd2idx(posModes self, i) + crd2idx(c, j)` is a bijection `[0, posModeSize self) × [0, size c) ↔ [0, posModeSize self * size c)`.
@@ -2219,21 +2227,23 @@ theorem flat_layout_complement_spec (self : layout.FlatLayout) (cotarget : U64)
       | .Err .InvalidComplement =>
           cotarget.val = 0 ∨
             (0 < cotarget.val ∧ FlatLayoutOk self ∧
-              ∃ act : List layout.Mode,
-                act.Perm (self.modes.val.filter (fun m => decide (1 < m.shape.val))) ∧
-                SortedByStride act ∧
-                ∃ k < act.length, ComplementPrefixOk act k ∧
-                  0 < (act[k]!).stride.val ∧
-                  ¬(complementExtent (act.take k) ∣ (act[k]!).stride.val))
+              ∃ act : alloc.vec.Vec layout.Mode,
+                layout.FlatLayout.ordered_modes self = ok (.Ok act) ∧
+                act.val.Perm (self.modes.val.filter (fun m => decide (1 < m.shape.val))) ∧
+                SortedByStride act.val ∧
+                ∃ k < act.val.length, ComplementPrefixOk act.val k ∧
+                  0 < (act.val[k]!).stride.val ∧
+                  ¬(complementExtent (act.val.take k) ∣ (act.val[k]!).stride.val))
       | .Err .Overflow =>
           0 < cotarget.val ∧ FlatLayoutOk self ∧
-            ∃ act : List layout.Mode,
-              act.Perm (self.modes.val.filter (fun m => decide (1 < m.shape.val))) ∧
-              SortedByStride act ∧
-              ∃ k < act.length, ComplementPrefixOk act k ∧
-                0 < (act[k]!).stride.val ∧
-                complementExtent (act.take k) ∣ (act[k]!).stride.val ∧
-                U64.max < (act[k]!).stride.val * (act[k]!).shape.val
+            ∃ act : alloc.vec.Vec layout.Mode,
+              layout.FlatLayout.ordered_modes self = ok (.Ok act) ∧
+              act.val.Perm (self.modes.val.filter (fun m => decide (1 < m.shape.val))) ∧
+              SortedByStride act.val ∧
+              ∃ k < act.val.length, ComplementPrefixOk act.val k ∧
+                0 < (act.val[k]!).stride.val ∧
+                complementExtent (act.val.take k) ∣ (act.val[k]!).stride.val ∧
+                U64.max < (act.val[k]!).stride.val * (act.val[k]!).shape.val
       | .Err _ => False
       | .Ok c =>
           0 < cotarget.val ∧ FlatLayoutOk self ∧ FlatLayoutOk c ∧ 0 < c.modes.length ∧
@@ -2251,16 +2261,17 @@ theorem flat_layout_complement_spec (self : layout.FlatLayout) (cotarget : U64)
     exact Or.inl rfl
   have hct_pos : 0 < cotarget.val := by scalar_tac
   simp only [hct0, ↓reduceIte]
-  apply WP.spec_bind (ordered_modes_spec self)
-  intro r hr
+  obtain ⟨r, hord, hord_spec⟩ := spec_eq_ok (ordered_modes_spec self)
+  rw [hord]
+  simp only [bind_ok]
   cases r with
   | Err e =>
-    obtain ⟨rfl, hbad⟩ := hr
+    obtain ⟨rfl, hbad⟩ := hord_spec
     simp [core.result.Result.Insts.CoreOpsTry.branch,
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
     exact hbad
   | Ok act =>
-    obtain ⟨hok, hact_le, hgt1, hperm_act, hsort, _, hsp, hpos_sz, _, heqv_pos⟩ := hr
+    obtain ⟨hok, hact_le, hgt1, hperm_act, hsort, _, hsp, hpos_sz, _, heqv_pos⟩ := hord_spec
     have hact_room : act.length < Usize.max := by show act.val.length < Usize.max; omega
     simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
     step as ⟨cap, _⟩
@@ -2695,25 +2706,11 @@ theorem flat_layout_complement_spec (self : layout.FlatLayout) (cotarget : U64)
                 have htile_self := disjointTiling_congr_left htile_c heqv_self hsz_self_pm
                 exact disjointTiling_concat_bijection htile_self hok hc_ok
       · rcases hkind e rfl with rfl | rfl
-        · have hinc : cotarget.val = 0 ∨
-              (0 < cotarget.val ∧ FlatLayoutOk self ∧
-                ∃ a : List layout.Mode,
-                  a.Perm (self.modes.val.filter (fun m => decide (1 < m.shape.val))) ∧
-                  SortedByStride a ∧
-                  ∃ k < a.length, ComplementPrefixOk a k ∧
-                    0 < (a[k]!).stride.val ∧
-                    ¬(complementExtent (a.take k) ∣ (a[k]!).stride.val)) :=
-            Or.inr ⟨hct_pos, hok, act.val, hperm_act, hsort, he_inc rfl⟩
-          simpa [WP.spec_ok] using hinc
-        · have hovf : 0 < cotarget.val ∧ FlatLayoutOk self ∧
-              ∃ a : List layout.Mode,
-                a.Perm (self.modes.val.filter (fun m => decide (1 < m.shape.val))) ∧
-                SortedByStride a ∧
-                ∃ k < a.length, ComplementPrefixOk a k ∧
-                  0 < (a[k]!).stride.val ∧
-                  complementExtent (a.take k) ∣ (a[k]!).stride.val ∧
-                  U64.max < (a[k]!).stride.val * (a[k]!).shape.val :=
-            ⟨hct_pos, hok, act.val, hperm_act, hsort, he_ovf rfl⟩
-          simpa [WP.spec_ok] using hovf
+        · change ok (core.result.Result.Err layout.LayoutError.InvalidComplement) ⦃ _ ⦄
+          rw [WP.spec_ok]
+          exact Or.inr ⟨hct_pos, hok, act, rfl, hperm_act, hsort, he_inc rfl⟩
+        · change ok (core.result.Result.Err layout.LayoutError.Overflow) ⦃ _ ⦄
+          rw [WP.spec_ok]
+          exact ⟨hct_pos, hok, act, rfl, hperm_act, hsort, he_ovf rfl⟩
 
 end Rime.Cute
