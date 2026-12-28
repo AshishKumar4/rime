@@ -2525,6 +2525,29 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
     let scratch = scratch_root();
     let mut report = Report::default();
 
+    let default_req = |uses_pdl| GemmPlanRequest {
+        kind: GemmKernelKind::Dense,
+        dtype: MmaDType::Bf16,
+        output_dtype: GemmOutputDType::Bf16,
+        epilogue: GemmEpilogue::BiasResidualAdd,
+        scale_mode: GemmScaleMode::None,
+        gather_mode: GemmGatherMode::None,
+        m: 512,
+        n: 256,
+        k: 256,
+        groups: 1,
+        accumulate: false,
+        tiled_scales: false,
+        persistent: true,
+        uses_pdl,
+        uses_clc: false,
+        accurate: false,
+        requested_tile_m: 0,
+        requested_tile_n: 0,
+        requested_tile_k: 0,
+        requested_stages: 0,
+        requested_splits: 0,
+    };
     for sm in [
         TargetSm::Sm80,
         TargetSm::Sm89,
@@ -2540,29 +2563,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             sm,
             TargetSm::Sm90a | TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a
         );
-        let base_req = GemmPlanRequest {
-            kind: GemmKernelKind::Dense,
-            dtype: MmaDType::Bf16,
-            output_dtype: GemmOutputDType::Bf16,
-            epilogue: GemmEpilogue::BiasResidualAdd,
-            scale_mode: GemmScaleMode::None,
-            gather_mode: GemmGatherMode::None,
-            m: 512,
-            n: 256,
-            k: 256,
-            groups: 1,
-            accumulate: false,
-            tiled_scales: false,
-            persistent: true,
-            uses_pdl: pdl,
-            uses_clc: false,
-            accurate: false,
-            requested_tile_m: 0,
-            requested_tile_n: 0,
-            requested_tile_k: 0,
-            requested_stages: 0,
-            requested_splits: 0,
-        };
+        let base_req = default_req(pdl);
         let dense = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
         req: base_req,
         b_kn: false,
@@ -4017,9 +4018,33 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             }
         }
 
-        // Hopper 2×1 TMA cluster multicast (`tile_m = 256, cluster_ctas = 2, uses_cta_group_2 = false`):
-        // certify 0 B spills across K-minor, N-minor (`b_kn`), prefill peak `256×256×64`, SwiGLU, and
-        // hooked-A residual RMS prologue (`a_uses_tma = false, b_uses_tma = true`).
+        // Hopper `2×1` B-multicast & Blackwell `tcgen05` cluster A-multicast: certify 0 B spills.
+        let cert_mcast = |tag: &str, m: u32, tm: u32, tn: u32, ep: GemmEpilogue, b_kn: bool, want_cl: u32, rep: &mut Report| {
+            let k = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::Dense,
+                    dtype: MmaDType::Bf16,
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: ep,
+                    m,
+                    n: 4096,
+                    k: 4096,
+                    requested_tile_m: tm,
+                    requested_tile_n: tn,
+                    requested_tile_k: 64,
+                    ..base_req
+                },
+                b_kn,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            })
+            .unwrap();
+            assert_eq!(k.formal_abi.required_cluster, [want_cl, 1, 1], "{tag}");
+            check_clean_cubin(tag, &k, sm, &k.module.kernels[0].name, ptxas, &scratch, rep);
+        };
         if matches!(sm, TargetSm::Sm90a) {
             use rime_ptx::codegen::hooks as hk;
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
@@ -4029,30 +4054,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 ("hopper_mcast_256x256_bkn", 256, GemmEpilogue::Plain, true),
                 ("hopper_mcast_256x128_swiglu", 128, GemmEpilogue::SwigluPacked, false),
             ] {
-                let k = emit_stage4_gemm_ptx(Stage4GemmSpec {
-                    target_sm: sm,
-                    req: GemmPlanRequest {
-                        kind: GemmKernelKind::Dense,
-                        dtype: MmaDType::Bf16,
-                        output_dtype: GemmOutputDType::Bf16,
-                        epilogue: ep,
-                        m: 512,
-                        n: 4096,
-                        k: 4096,
-                        requested_tile_m: 256,
-                        requested_tile_n: tn,
-                        requested_tile_k: 64,
-                        ..base_req
-                    },
-                    b_kn,
-                    b_parts: 1,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false,
-                    round_pre_act: false,
-                })
-                .unwrap();
-                assert_eq!(k.formal_abi.required_cluster, [2, 1, 1], "{tag}");
-                check_clean_cubin(tag, &k, sm, &k.module.kernels[0].name, ptxas, &scratch, &mut report);
+                cert_mcast(tag, 512, 256, tn, ep, b_kn, 2, &mut report);
             }
             let mut rms_b = hk::Builder::new(1);
             let (lx, s_inv, s_w, c1) = (
@@ -4106,6 +4108,44 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &mut report,
             );
         }
+        if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+            for (tag, tm, tn, ep, b_kn, want_cl) in [
+                ("bw_amcast_g1_cl4_bkn", 64u32, 64u32, GemmEpilogue::Plain, true, 4u32),
+                ("bw_amcast_g2_cl8_kminor", 256, 128, GemmEpilogue::Plain, false, 8),
+                ("bw_amcast_g2_cl8_bkn", 256, 64, GemmEpilogue::Plain, true, 8),
+                ("bw_amcast_g2_cl8_swiglu", 256, 128, GemmEpilogue::SwigluPacked, true, 8),
+            ] {
+                cert_mcast(tag, 256, tm, tn, ep, b_kn, want_cl, &mut report);
+            }
+        }
+    }
+    if ptxas_supports_target(version, TargetSm::Sm86) {
+        // A10 (sm_86) wide vocabulary head planned through the cost search must emit a 0 B spill cubin.
+        let vocab_head_sm86 = emit_stage4_gemm_ptx(Stage4GemmSpec {
+            target_sm: TargetSm::Sm86,
+            req: GemmPlanRequest {
+                epilogue: GemmEpilogue::Plain,
+                m: 256,
+                n: 151_936,
+                k: 4096,
+                ..default_req(false)
+            },
+            b_kn: true,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        })
+        .unwrap();
+        check_clean_cubin(
+            "gemm_s4_sm86_vocab_head_bf16",
+            &vocab_head_sm86,
+            TargetSm::Sm86,
+            &vocab_head_sm86.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
+        );
     }
     report
 }

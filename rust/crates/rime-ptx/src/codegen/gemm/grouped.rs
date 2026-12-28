@@ -1143,10 +1143,8 @@ fn build_gmm_hopper(
         body.push(format!("mul.wide.u32 %rd_w_stride, {}, {w_row};", b_rows(spec.b_parts)));
     }
     staging.emit_setup(&mut body);
-    body.push(format!("add.u32 %r_tn, %r_N, {};", tile_n - 1));
-    body.push(format!("div.u32 %r_tn, %r_tn, {tile_n};"));
-    body.push(format!("add.u32 %r_kt, %r_K, {};", tile_k - 1));
-    body.push(format!("div.u32 %r_kt, %r_kt, {tile_k};"));
+    emit_pos_ceil_div_u32(&mut body, "%r_tn", "%r_N", tile_n);
+    emit_pos_ceil_div_u32(&mut body, "%r_kt", "%r_K", tile_k);
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
     body.push("and.b32 %r_twg, %r_tid, 127;".into());
@@ -2065,16 +2063,7 @@ fn build_gmm_mma_sync(
         // A group's matrix: B's rows, or a part's where B lies in two (`b_parts`).
         body.push(format!("mul.wide.u32 %rd_w_stride, {}, {w_row};", b_rows(spec.b_parts)));
     }
-    body.push(format!("add.u32 %r_tn, %r_N, {};", tile_n - 1));
-    body.push(format!("div.u32 %r_tn, %r_tn, {tile_n};"));
-    body.push(format!("add.u32 %r_kt, %r_K, {};", tile_k - 1));
-    body.push(format!("div.u32 %r_kt, %r_kt, {tile_k};"));
-
-    body.push("mov.u32 %r_tid, %tid.x;".into());
-    body.push("mov.u32 %r_cx, %ctaid.x;".into());
-    body.push("mov.u64 %rd_smem, smem_pool;".into());
-    body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
-    body.push("shl.b32 %r_t16, %r_tid, 4;".into());
+    emit_gmm_tile_and_smem_setup(&mut body, tile_n, tile_k);
     body.push(format!("add.u32 %r_bars, %r_smem, {bar_off};"));
     if w_uses_tma || ws_cp {
         let ebar_off = bar_off + stages * 8;
@@ -3188,16 +3177,7 @@ fn build_gmm_weight_only(
     }
     body.push("mul.wide.u32 %rd_w_stride, %r_N, %r_wkbytes;".into());
     body.push("mul.wide.u32 %rd_sf_stride, %r_N, %r_kblks;".into());
-    body.push(format!("add.u32 %r_tn, %r_N, {};", tile_n - 1));
-    body.push(format!("div.u32 %r_tn, %r_tn, {tile_n};"));
-    body.push(format!("add.u32 %r_kt, %r_K, {};", tile_k - 1));
-    body.push(format!("div.u32 %r_kt, %r_kt, {tile_k};"));
-
-    body.push("mov.u32 %r_tid, %tid.x;".into());
-    body.push("mov.u32 %r_cx, %ctaid.x;".into());
-    body.push("mov.u64 %rd_smem, smem_pool;".into());
-    body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
-    body.push("shl.b32 %r_t16, %r_tid, 4;".into());
+    emit_gmm_tile_and_smem_setup(&mut body, tile_n, tile_k);
 
     // `warps_m × warps_n` warp grid; precompute `ldmatrix.x4` A-lane address and `m16n8k16` B coords.
     body.push("shr.u32 %r_w, %r_tid, 5;".into());
@@ -4434,8 +4414,7 @@ pub(crate) fn emit_tgmm_transpose_stage(
                 body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {elem_bytes};"));
             }
             body.push(format!("add.u64 %rd_ep_ptr, {gptr}, %rd_ep_off;"));
-            body.push(format!("add.u32 %r_tmp, %r_gc, {vec_cols};"));
-            body.push(format!("setp.le.u32 %p_r_in, %r_tmp, {lim_c_reg};"));
+            emit_aligned_vec_in_bounds(body, "%p_r_in", "%r_tmp", "%r_gc", vec_cols, lim_c_reg);
             body.push("cvt.u32.u64 %r_tmp, %rd_ep_ptr;".into());
             body.push("and.b32 %r_tmp, %r_tmp, 3;".into());
             body.push("setp.eq.u32 %p_k_in, %r_tmp, 0;".into());
@@ -4878,8 +4857,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
             // Guard both remaining columns and runtime 16B address alignment so unaligned row
             // strides or partial tail pieces fall cleanly to the scalar element loop.
             if tgmm_mn_copy_vectorizes(dtype, read.stored.raw()) {
-                body.push(format!("add.u32 %r_mc_n, %r_mc_col, {per_piece};"));
-                body.push(format!("setp.le.u32 %p_mc, %r_mc_n, {};", op.extent));
+                emit_aligned_vec_in_bounds(body, "%p_mc", "%r_mc_n", "%r_mc_col", per_piece, op.extent);
                 body.push(format!("@!%p_mc bra L_MC_{tag}_TAIL;"));
                 body.push("and.b64 %rd_mc_ep, %rd_mc_src, 15;".into());
                 body.push("setp.eq.u64 %p_mc, %rd_mc_ep, 0;".into());
@@ -5048,6 +5026,65 @@ pub(crate) fn emit_tgmm_rows_past_part(body: &mut Vec<String>, tile_k: u32, oper
         body.push(format!("L_AUX_ROWS_{i}_DONE:"));
     }
     body.push("L_AUX_ROWS_ZEROED:".into());
+}
+
+/// Sets `pred` iff the `vec_cols`-aligned start `col` has all `vec_cols` elements strictly inside
+/// `extent` (`col + (vec_cols - 1) < extent`). Because `col` is a multiple of power-of-two
+/// `vec_cols`, `col + (vec_cols - 1)` never wraps in `u32` (at most `u32::MAX`).
+fn emit_aligned_vec_in_bounds(
+    body: &mut Vec<String>,
+    pred: &str,
+    tmp: &str,
+    col: &str,
+    vec_cols: u32,
+    extent: &str,
+) {
+    debug_assert!(vec_cols.is_power_of_two());
+    if vec_cols > 1 {
+        body.push(format!("add.u32 {tmp}, {col}, {};", vec_cols - 1));
+        body.push(format!("setp.lt.u32 {pred}, {tmp}, {extent};"));
+    } else {
+        body.push(format!("setp.lt.u32 {pred}, {col}, {extent};"));
+    }
+}
+
+/// Shared `gmm` tile-count (`%r_tn`, `%r_kt`) and thread/CTA/shared-memory prologue setup.
+fn emit_gmm_tile_and_smem_setup(body: &mut Vec<String>, tile_n: u32, tile_k: u32) {
+    emit_pos_ceil_div_u32(body, "%r_tn", "%r_N", tile_n);
+    emit_pos_ceil_div_u32(body, "%r_kt", "%r_K", tile_k);
+    body.push("mov.u32 %r_tid, %tid.x;".into());
+    body.push("mov.u32 %r_cx, %ctaid.x;".into());
+    body.push("mov.u64 %rd_smem, smem_pool;".into());
+    body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
+    body.push("shl.b32 %r_t16, %r_tid, 4;".into());
+}
+
+/// Ceiling division `(src - 1) / tile + 1` in `u32` for positive extents (`src >= 1`),
+/// preventing `src + tile - 1` wrap-around when `src > u32::MAX - tile + 1`.
+pub(crate) fn emit_pos_ceil_div_u32(body: &mut Vec<String>, dst: &str, src: &str, tile: u32) {
+    body.push(format!("sub.u32 {dst}, {src}, 1;"));
+    body.push(format!("div.u32 {dst}, {dst}, {tile};"));
+    body.push(format!("add.u32 {dst}, {dst}, 1;"));
+}
+
+/// Shared `tgmm` output stride and tile-grid setup (`%rd_dw_stride`, `%r_tm`, `%r_tn`,
+/// `%r_tiles_per_g`, `%r_tiles_per_sg`, `%r_total_tiles`) for positive `N, K >= 1`.
+pub(crate) fn emit_tgmm_grid_setup(
+    body: &mut Vec<String>,
+    out_eb: u32,
+    tile_m: u32,
+    tile_n: u32,
+    splits: u32,
+) {
+    body.push("mul.wide.u32 %rd_dw_stride, %r_N, %r_K;".into());
+    if out_eb > 1 {
+        body.push(format!("mul.lo.u64 %rd_dw_stride, %rd_dw_stride, {out_eb};"));
+    }
+    emit_pos_ceil_div_u32(body, "%r_tm", "%r_N", tile_m);
+    emit_pos_ceil_div_u32(body, "%r_tn", "%r_K", tile_n);
+    body.push("mul.lo.u32 %r_tiles_per_g, %r_tm, %r_tn;".into());
+    body.push(format!("mul.lo.u32 %r_tiles_per_sg, %r_tiles_per_g, {splits};"));
+    body.push("mul.lo.u32 %r_total_tiles, %r_tiles_per_sg, %r_G;".into());
 }
 
 /// Emits shared `tgmm` group/split/tile range setup (`%r_g, %r_sp, %r_nbase, %r_kbase, %r_sstart, %r_send`).
@@ -5331,17 +5368,7 @@ fn build_tgmm_hopper(
         }
     }
 
-    body.push("mul.wide.u32 %rd_dw_stride, %r_N, %r_K;".into());
-    if out_eb > 1 {
-        body.push(format!("mul.lo.u64 %rd_dw_stride, %rd_dw_stride, {out_eb};"));
-    }
-    body.push(format!("add.u32 %r_tm, %r_N, {};", tile_m - 1));
-    body.push(format!("div.u32 %r_tm, %r_tm, {tile_m};"));
-    body.push(format!("add.u32 %r_tn, %r_K, {};", tile_n - 1));
-    body.push(format!("div.u32 %r_tn, %r_tn, {tile_n};"));
-    body.push("mul.lo.u32 %r_tiles_per_g, %r_tm, %r_tn;".into());
-    body.push(format!("mul.lo.u32 %r_tiles_per_sg, %r_tiles_per_g, {splits};"));
-    body.push("mul.lo.u32 %r_total_tiles, %r_tiles_per_sg, %r_G;".into());
+    emit_tgmm_grid_setup(&mut body, out_eb, tile_m, tile_n, splits);
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
     body.push("and.b32 %r_twg, %r_tid, 127;".into());
@@ -5927,17 +5954,7 @@ fn build_tgmm_mma_sync(
     body.push("ld.param.u32 %r_M_tok, [p_m_tok];".into());
     body.push("ld.param.u32 %r_M_src, [p_m_src];".into());
 
-    body.push("mul.wide.u32 %rd_dw_stride, %r_N, %r_K;".into());
-    if out_eb > 1 {
-        body.push(format!("mul.lo.u64 %rd_dw_stride, %rd_dw_stride, {out_eb};"));
-    }
-    body.push(format!("add.u32 %r_tm, %r_N, {};", tile_m - 1));
-    body.push(format!("div.u32 %r_tm, %r_tm, {tile_m};"));
-    body.push(format!("add.u32 %r_tn, %r_K, {};", tile_n - 1));
-    body.push(format!("div.u32 %r_tn, %r_tn, {tile_n};"));
-    body.push("mul.lo.u32 %r_tiles_per_g, %r_tm, %r_tn;".into());
-    body.push(format!("mul.lo.u32 %r_tiles_per_sg, %r_tiles_per_g, {splits};"));
-    body.push("mul.lo.u32 %r_total_tiles, %r_tiles_per_sg, %r_G;".into());
+    emit_tgmm_grid_setup(&mut body, out_eb, tile_m, tile_n, splits);
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
     body.push("mov.u32 %r_cx, %ctaid.x;".into());

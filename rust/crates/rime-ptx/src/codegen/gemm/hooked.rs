@@ -141,6 +141,54 @@ impl Packing {
         self.planes.iter().flatten().copied()
     }
 
+    /// Constructs a validated packing from 1 or 2 planes, returning `None` if the planes do not tile `group`/`words`.
+    pub fn from_planes(group: u32, words: u32, planes: &[Plane]) -> Option<Self> {
+        let p0 = *planes.first()?;
+        let p1 = match planes.len() {
+            1 => None,
+            2 => Some(planes[1]),
+            _ => return None,
+        };
+        let packing = Self { group, words, planes: [Some(p0), p1] };
+        packing.is_valid().then_some(packing)
+    }
+
+    /// Parses canonical wire text `g{group} w{words} p{bits}.{words}.{offset}[ p...]` into a validated `Packing`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut fields = text.split(' ');
+        let group = fields.next()?.strip_prefix('g')?.parse().ok()?;
+        let words = fields.next()?.strip_prefix('w')?.parse().ok()?;
+        let mut planes = [None, None];
+        for (at, field) in fields.enumerate() {
+            let mut parts = field.strip_prefix('p')?.split('.');
+            let plane = Plane {
+                bits: parts.next()?.parse().ok()?,
+                words: parts.next()?.parse().ok()?,
+                offset: parts.next()?.parse().ok()?,
+            };
+            *planes.get_mut(at)? = Some(plane);
+            if parts.next().is_some() {
+                return None;
+            }
+        }
+        let packing = Self { group, words, planes };
+        packing.is_valid().then_some(packing)
+    }
+
+    /// Formats this packing in canonical wire text (`g{group} w{words} p{bits}.{words}.{offset}...`).
+    pub fn format(&self) -> String {
+        let mut out = format!("g{} w{}", self.group, self.words);
+        for plane in self.planes() {
+            out.push_str(&format!(" p{}.{}.{}", plane.bits, plane.words, plane.offset));
+        }
+        out
+    }
+
+    /// Whether this packing has at least one plane and its planes tile `group` within `words` without overlap.
+    pub fn is_valid(&self) -> bool {
+        self.group > 0 && self.words > 0 && self.planes[0].is_some() && self.tiles()
+    }
+
     /// Whether each stream's blocks tile its groups within the group's words: a group whole blocks of each
     /// (bits dividing 32), each stream's blocks within the words, apart from every other's.
     fn tiles(&self) -> bool {
@@ -918,5 +966,23 @@ pub fn epilogue_element(
             }
             reg.to_string()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Packing, Plane};
+
+    #[test]
+    fn packing_parse_and_from_planes_enforce_validity_at_boundary() {
+        let nvfp4 = Packing::parse("g16 w2 p4.1.0").expect("valid nvfp4 packing");
+        assert_eq!(nvfp4.format(), "g16 w2 p4.1.0");
+        assert_eq!(
+            Packing::from_planes(16, 2, &[Plane { bits: 4, words: 1, offset: 0 }]),
+            Some(nvfp4)
+        );
+        assert!(Packing::parse("g16 w2 p3.1.0").is_none(), "non-divisor bit width must be rejected");
+        assert!(Packing::parse("g16 w2").is_none(), "zero-plane packing must be rejected");
+        assert!(Packing::from_planes(16, 2, &[]).is_none());
     }
 }

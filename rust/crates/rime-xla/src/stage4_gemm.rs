@@ -237,36 +237,14 @@ pub struct PlanHooks {
     pub b: Option<(Stored, Program)>,
 }
 
-/// A packed operand's `Packing` from its composite's text: `g{group} w{words}` and each stream's
-/// `p{bits}.{words}.{offset}`, space apart (`gemm::Packing`, `gemm::Plane`).
 /// How an operand read through a program lies, of wire type `dtype`: packed in 32-bit words as `packing` says,
 /// or as its own type's elements.
 fn stored_as(packing: Option<&str>, dtype: Dtype) -> Option<Stored> {
     match (packing, dtype) {
-        (Some(text), Dtype::U32) => packing_of(text).map(Stored::Packed),
+        (Some(text), Dtype::U32) => Packing::parse(text).map(Stored::Packed),
         (None, dtype) => wire_dtype_to_mma_dtype(dtype).map(Stored::Elements),
         (Some(_), _) => None,
     }
-}
-
-fn packing_of(text: &str) -> Option<Packing> {
-    let mut fields = text.split(' ');
-    let group = fields.next()?.strip_prefix('g')?.parse().ok()?;
-    let words = fields.next()?.strip_prefix('w')?.parse().ok()?;
-    let mut planes = [None, None];
-    for (at, field) in fields.enumerate() {
-        let mut parts = field.strip_prefix('p')?.split('.');
-        let plane = Plane {
-            bits: parts.next()?.parse().ok()?,
-            words: parts.next()?.parse().ok()?,
-            offset: parts.next()?.parse().ok()?,
-        };
-        *planes.get_mut(at)? = Some(plane);
-        if parts.next().is_some() {
-            return None;
-        }
-    }
-    Some(Packing { group, words, planes })
 }
 
 /// A read operand's `Stored` on the wire: its tag, then its element type's, or its packing's counts.
@@ -2585,8 +2563,8 @@ mod tests {
                 COMPOSITE_STAGE4_GEMM,
                 b300,
                 vec![
-                    tensor(Dtype::Bf16, &[rows, 4096], false),
-                    tensor(Dtype::Bf16, &[2048, 4096], false),
+                    tensor(Dtype::Bf16, &[rows, 32768], false),
+                    tensor(Dtype::Bf16, &[2048, 32768], false),
                     tensor(Dtype::Bf16, &[rows, 2048], false),
                 ],
                 vec![tensor(Dtype::Bf16, &[rows, 2048], false)],
@@ -2610,8 +2588,8 @@ mod tests {
             composite_version: 1,
             target: b300,
             operands: vec![
-                tensor(Dtype::Bf16, &[64, 4096], false),
-                tensor(Dtype::Bf16, &[2048, 4096], false),
+                tensor(Dtype::Bf16, &[64, 32768], false),
+                tensor(Dtype::Bf16, &[2048, 32768], false),
                 tensor(Dtype::Bf16, &[64, 2048], false),
             ],
             results: vec![tensor(Dtype::Bf16, &[64, 2048], false)],
@@ -3740,14 +3718,14 @@ mod tests {
         bad_dense_oob.keep_oob_logsumexp = true;
         assert!(bad_dense_oob.encode().is_err());
 
-        // Dense Split-K F32 (`128x128x1024` on B300) populates `zeroed_output_indices == [0]`
+        // Dense Split-K F32 (`128x128x16384` on B300) populates `zeroed_output_indices == [0]`
         // directly from `FormalKernelAbi::zeroed_ret_indices`.
         let (_, splitk_comp) = plan_and_compile(
             COMPOSITE_STAGE4_GEMM,
             b300,
             vec![
-                tensor(Dtype::Bf16, &[128, 1024], false),
-                tensor(Dtype::Bf16, &[128, 1024], false),
+                tensor(Dtype::Bf16, &[128, 16384], false),
+                tensor(Dtype::Bf16, &[128, 16384], false),
             ],
             vec![tensor(Dtype::F32, &[128, 128], false)],
             Vec::new(),
@@ -3762,8 +3740,8 @@ mod tests {
                 COMPOSITE_STAGE4_GEMM,
                 b300,
                 vec![
-                    tensor(Dtype::Bf16, &[128, 1024], false),
-                    tensor(Dtype::Bf16, &[1024, 17], false),
+                    tensor(Dtype::Bf16, &[128, 16384], false),
+                    tensor(Dtype::Bf16, &[16384, 17], false),
                 ],
                 vec![tensor(Dtype::F32, &[128, 17], false)],
                 vec![
@@ -4317,11 +4295,11 @@ mod tests {
         bad_pack.attrs.push(("prologue_b_packing".into(), AttrValue::Str("int4:1".into())));
         assert!(matches!(plan_region(&bad_pack).unwrap(), PlanOutcome::Declined(_)));
 
-        // Concrete scratch coverage on skinny B300 dense split-K (`M=1, N=1536, K=2560` -> 6144 B
+        // Concrete scratch coverage on skinny B300 dense split-K (`M=1, N=1536, K=16384` -> 6144 B
         // FP32 scratch buffer): `red.global.add.v4.f32` must prove `end <= 6144 B` after col guard.
         let skinny_ops = vec![
-            tensor(Dtype::Bf16, &[1, 2560], false),
-            tensor(Dtype::Bf16, &[1536, 2560], false),
+            tensor(Dtype::Bf16, &[1, 16384], false),
+            tensor(Dtype::Bf16, &[1536, 16384], false),
         ];
         let skinny_req = RegionPlanRequest {
             composite_name: COMPOSITE_STAGE4_GEMM.to_string(),

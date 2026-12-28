@@ -674,7 +674,8 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
         "sm_103a", 4096, 2560, 5120, epilogue="bias_residual", persistent=True, uses_pdl=True
     )
     assert plan_b300["uses_cta_group_2"] is True and plan_b300["tmem_turns"] == 2
-    assert plan_b300["grid_block_n"] >= 4
+    n_peers = max(1, plan_b300["cluster_ctas"] // 2)
+    assert plan_b300["grid_block_n"] * n_peers >= 4
 
     # GatheredRows disables 2-CTA cluster multicast; GatheredSteps forces band=1 and derives split-K.
     plan_gmm = rime.codegen_plan_gemm_launch(
@@ -1023,15 +1024,16 @@ def test_stage4_gemm_and_moe_grouped_direct_ptx_codegen_and_abi() -> None:
     assert "tcgen05.mma" in tgmm_step["ptx_text"]
 
     # Raw FFI default (`allow_split_k=False`) selects overwrite schedule (`splits == 1`,
-    # `zeroed_ret_indices == []`); opt-in `allow_split_k=True` emits Split-K with `[0]`.
-    ow_plan = rime.codegen_plan_gemm_launch("sm_103a", 128, 128, 1024, output_dtype="f32")
-    ow_k = rime.codegen_emit_stage4_gemm_ptx("sm_103a", 128, 128, 1024, output_dtype="f32")
+    # `zeroed_ret_indices == []`); opt-in `allow_split_k=True` emits Split-K with `[0]` once K is
+    # deep enough to amortize the zeroing memset.
+    ow_plan = rime.codegen_plan_gemm_launch("sm_103a", 128, 128, 16384, output_dtype="f32")
+    ow_k = rime.codegen_emit_stage4_gemm_ptx("sm_103a", 128, 128, 16384, output_dtype="f32")
     assert ow_plan["splits"] == 1 and ow_k["zeroed_ret_indices"] == []
     sk_plan = rime.codegen_plan_gemm_launch(
-        "sm_103a", 128, 128, 1024, output_dtype="f32", allow_split_k=True
+        "sm_103a", 128, 128, 16384, output_dtype="f32", allow_split_k=True
     )
     sk_k = rime.codegen_emit_stage4_gemm_ptx(
-        "sm_103a", 128, 128, 1024, output_dtype="f32", allow_split_k=True
+        "sm_103a", 128, 128, 16384, output_dtype="f32", allow_split_k=True
     )
     assert sk_plan["splits"] > 1 and sk_k["zeroed_ret_indices"] == [0]
 
@@ -1566,3 +1568,16 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
         rime.row_chain_ops("add_const:1.0")
 
     assert rime.block_scale_layout() == (128, 4, 32, (0, 3, 2, 1, 4))
+
+    # Single Packing codec round-trips NVFP4, ternary, and window descriptors and rejects overlap.
+    for group, words, planes, text in [
+        (16, 2, [(4, 1, 0)], "g16 w2 p4.1.0"),
+        (256, 16, [(2, 16, 0)], "g256 w16 p2.16.0"),
+        (128, 52, [(8, 8, 0), (4, 8, 32)], "g128 w52 p8.8.0 p4.8.32"),
+    ]:
+        assert rime.packing_format(group, words, planes) == text
+        assert rime.packing_parse(text) == (group, words, planes)
+    with pytest.raises(ValueError):
+        rime.packing_format(16, 2, [(4, 1, 0), (4, 1, 1)])
+    with pytest.raises(ValueError):
+        rime.packing_parse("g16 w2 p3.1.0")
