@@ -2867,14 +2867,98 @@ mod tests {
             let wide_stride = RecurrencePlanRequest {
                 decay: DecayKind::PerHead,
                 batch: 1,
-                num_heads: 1,
+                num_heads: 2,
                 key_dim: 256,
                 value_dim: 4_194_304,
                 requested_value_block: 64,
                 ..base_req
             };
-            let emitted = emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(base_spec(wide_stride), sm90).unwrap();
-            assert!(emitted.ptx_text.contains("4294967296"), "64-bit head stride must not overflow u32");
+            let wide_wy = RecurrencePlanRequest {
+                kind: RecurrenceKernelKind::ChunkBwdWyKey,
+                value_dim: 256,
+                requested_value_block: 128,
+                ..wide_stride
+            };
+            // Both `ChunkBwdDqDh` (`Dk=256, Dv=4_194_304`, 4 GiB/head FP32 state) and
+            // `ChunkBwdWyKey` share `state_head_bytes` + `MulLoU64` without 32-bit overflow,
+            // and executing the shared 64-bit address helpers (`emit_heads`, `emit_block_offset`,
+            // `emit_wide_index_bytes`) at nonzero head/stripe/row/col produces exact >4 GiB
+            // byte offsets into a tiny output buffer.
+            let dqdh_wide = emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(base_spec(wide_stride), sm90).unwrap();
+            let wy_wide = emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(base_spec(wide_wy), sm90).unwrap();
+            let check_wide_muls = |emitted: &GeneratedKernel, want: u64, min_count: usize| {
+                let parsed = crate::codegen::machine::launch::parse_ptx_kernel_body(&emitted.ptx_text).unwrap();
+                let hits = parsed
+                    .stmts
+                    .iter()
+                    .filter(|s| matches!(
+                        s,
+                        crate::codegen::inst::PtxStmt::Op {
+                            inst: crate::codegen::inst::PtxInst::Scalar {
+                                op: crate::codegen::inst::ScalarOp::MulLoU64,
+                                srcs,
+                                ..
+                            },
+                            ..
+                        } if matches!(
+                            srcs.get(1),
+                            Some(crate::codegen::inst::Operand::Imm(crate::codegen::inst::Imm::Dec(v))) if *v == want
+                        )
+                    ))
+                    .count();
+                assert!(hits >= min_count, "expected >= {min_count} u64 multiplies by {want}, got {hits}");
+            };
+            let head_bytes = heads::state_head_bytes(wide_stride.key_dim, wide_stride.value_dim, 4);
+            assert_eq!(head_bytes, 1u64 << 32);
+            check_wide_muls(&dqdh_wide, head_bytes, 2);
+            check_wide_muls(&wy_wide, heads::state_head_bytes(wide_wy.key_dim, wide_wy.value_dim, 4), 1);
+
+            let mut probe = vec![
+                ".version 8.0".to_string(),
+                ".target sm_90a".to_string(),
+                ".address_size 64".to_string(),
+                ".visible .entry probe_wide(.param .u64 p_out)".to_string(),
+                "{".to_string(),
+                ".reg .u32 %r_b, %r_h, %r_hk, %r_bh, %r_lr, %r_lc, %r_stripe;".to_string(),
+                ".reg .u64 %rd_out, %rd_tmp, %rd_ptr, %rd_off, %rd_head, %rd_state, %rd_stripe;".to_string(),
+                "ld.param.u64 %rd_out, [p_out];".to_string(),
+                "cvta.to.global.u64 %rd_out, %rd_out;".to_string(),
+                "mov.u32 %r_bh, 3;".to_string(),
+                "mov.u32 %r_lr, 255;".to_string(),
+                "mov.u32 %r_lc, 4194240;".to_string(),
+                "mov.u32 %r_stripe, 128;".to_string(),
+                "mov.u64 %rd_head, 0;".to_string(),
+            ];
+            heads::emit_heads(&mut probe, base_spec(wide_stride), &[("%rd_head", "%r_h", u64::from(wide_stride.value_dim) * 2)]);
+            heads::emit_wide_index_bytes(&mut probe, "%rd_state", "%r_bh", head_bytes);
+            heads::emit_wide_index_bytes(&mut probe, "%rd_stripe", "%r_stripe", u64::from(wide_stride.value_dim) * 4);
+            heads::emit_block_offset(&mut probe, "%rd_off", "%rd_ptr", "%r_lr", wide_stride.value_dim, "%r_lc", 4);
+            probe.extend([
+                "st.global.u64 [%rd_out], %rd_head;".to_string(),
+                "st.global.u64 [%rd_out + 8], %rd_state;".to_string(),
+                "st.global.u64 [%rd_out + 16], %rd_stripe;".to_string(),
+                "st.global.u64 [%rd_out + 24], %rd_off;".to_string(),
+                "ret;".to_string(),
+                "}".to_string(),
+            ]);
+            let ran = crate::codegen::machine::launch::run_ptx_grid(
+                &probe.join("\n"),
+                [1, 1],
+                1,
+                0,
+                &[("p_out", crate::codegen::machine::launch::ParamVal::Buf(0))],
+                vec![vec![0u8; 32]],
+            );
+            let got: Vec<u64> = ran.buffers[0]
+                .chunks_exact(8)
+                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            assert_eq!(got, vec![
+                u64::from(wide_stride.value_dim) * 2,
+                3 * head_bytes,
+                128 * u64::from(wide_stride.value_dim) * 4,
+                (255u64 * u64::from(wide_stride.value_dim) + 4_194_240u64) * 4,
+            ]);
         }
     }
 }

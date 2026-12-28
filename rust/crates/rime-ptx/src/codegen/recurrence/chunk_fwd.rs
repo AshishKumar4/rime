@@ -44,12 +44,12 @@ use crate::codegen::recurrence::heads::{
     CHUNK, SPAN_F32, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand,
     documents_within, emit_batch_rows, emit_block_element, emit_chunk_count, emit_chunk_span, emit_chunk_starts,
     emit_document_first_row, emit_each_element, emit_each_quad, emit_first_document,
-    emit_fork_entry, emit_heads, fork_words,
+    emit_fork_entry, emit_heads, emit_wide_index_bytes, fork_words,
     emit_entry_block,
     emit_entry_element, emit_last_document, emit_launch_chunk, emit_load_chunk, emit_one_document_throughout,
     emit_row_address, emit_slot_block, emit_slot_element, head_keys, head_state,
     leading_operand, pointer, push_chunk_table,
-    push_reads, scalar, slot_states, table_tag, token_operand, token_stride, token_vector, value_head_rows,
+    push_reads, scalar, slot_states, state_head_bytes, table_tag, token_operand, token_stride, token_vector, value_head_rows,
 };
 use crate::codegen::recurrence::plan::{
     CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, RecurrenceKernelKind, RecurrenceLaunchPlan, RecurrencePlanError,
@@ -911,12 +911,13 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
         "setp.ge.u32 %p_oob, %r_cidx, %r_NC;".into(),
         "@%p_oob bra L_EXIT;".into(),
     ]);
-    let g_bytes = if by_key { dk * 4 } else { 4 };
-    let mut columns = vec![("%rd_beta", "%r_h", 4), ("%rd_w", "%r_h", dk * 2), ("%rd_u", "%r_h", dv * 2), ("%rd_a", "%r_h", c * 2)];
+    let g_bytes = if by_key { u64::from(dk) * 4 } else { 4 };
+    let (dk_b, dv_b) = (u64::from(dk) * 2, u64::from(dv) * 2);
+    let mut columns = vec![("%rd_beta", "%r_h", 4u64), ("%rd_w", "%r_h", dk_b), ("%rd_u", "%r_h", dv_b), ("%rd_a", "%r_h", u64::from(c) * 2)];
     if !uses_tma {
-        columns.extend([("%rd_k", "%r_hk", dk * 2), ("%rd_v", "%r_h", dv * 2)]);
+        columns.extend([("%rd_k", "%r_hk", dk_b), ("%rd_v", "%r_h", dv_b)]);
         if spec.reads {
-            columns.push(("%rd_r", "%r_hk", dk * 2));
+            columns.push(("%rd_r", "%r_hk", dk_b));
         }
     }
     if matches!(req.decay, DecayKind::PerHead) || (!uses_tma && by_key) {
@@ -1472,21 +1473,22 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         "@%p_oob bra L_EXIT;".into(),
     ]);
     // The token operands at the CTA's heads; the states (`[B, Hv, ..]`) at its row of value heads, `%r_bh`.
-    let mut columns = Vec::new();
+    let mut columns: Vec<(&str, &str, u64)> = Vec::new();
+    let (dk_b, dv_b) = (u64::from(dk) * 2, u64::from(dv) * 2);
     if !uses_tma {
-        columns.extend([("%rd_k", "%r_hk", dk * 2), ("%rd_u", "%r_h", dv * 2)]);
+        columns.extend([("%rd_k", "%r_hk", dk_b), ("%rd_u", "%r_h", dv_b)]);
         if delta {
-            columns.push(("%rd_w", "%r_h", dk * 2));
+            columns.push(("%rd_w", "%r_h", dk_b));
         }
     }
     if delta {
-        columns.push(("%rd_vn", "%r_h", dv * 2));
+        columns.push(("%rd_vn", "%r_h", dv_b));
     }
     if gated {
         columns.push(("%rd_beta", "%r_h", 4));
     }
     if matches!(req.decay, DecayKind::PerHead) || (!uses_tma && by_key_h) {
-        columns.push(("%rd_g", "%r_h", if by_key_h { dk * 4 } else { 4 }));
+        columns.push(("%rd_g", "%r_h", if by_key_h { u64::from(dk) * 4 } else { 4 }));
     }
     emit_heads(&mut body, spec, &columns);
     body.extend([
@@ -1495,9 +1497,10 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         format!("add.u32 %r_ring, %r_smem_base, {};", layout.ring_off),
         format!("add.u32 %r_carry_addr, %r_smem_base, {};", layout.h32_off),
         format!("add.u32 %r_h16_addr, %r_smem_base, {};", layout.h16_off),
-        // The head's state block and the values' block of the head's tokens.
-        "cvt.u64.u32 %rd_h_bh, %r_bh;".into(),
-        format!("mul.lo.u64 %rd_h_bh, %rd_h_bh, {};", u64::from(dk) * u64::from(dv) * 4),
+    ]);
+    // The head's state block and the values' block of the head's tokens.
+    emit_wide_index_bytes(&mut body, "%rd_h_bh", "%r_bh", state_head_bytes(dk, dv, 4));
+    body.extend([
         "mul.wide.u32 %rd_voff4, %r_voff, 4;".into(),
         "add.u64 %rd_h_bh, %rd_h_bh, %rd_voff4;".into(),
         "mul.wide.u32 %rd_tmp, %r_voff, 2;".into(),
@@ -1754,7 +1757,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         body.push("mul.wide.u32 %rd_hc_c, %r_bh, %r_NC;".into());
         body.push(format!("cvt.u64.u32 %rd_tmp, {chunk};"));
         body.push("add.u64 %rd_hc_c, %rd_hc_c, %rd_tmp;".into());
-        body.push(format!("mul.lo.u64 %rd_hc_c, %rd_hc_c, {};", u64::from(dk) * u64::from(dv) * u64::from(tape_bytes)));
+        body.push(format!("mul.lo.u64 %rd_hc_c, %rd_hc_c, {};", state_head_bytes(dk, dv, tape_bytes)));
         body.push("add.u64 %rd_hc_c, %rd_hc_c, %rd_hc;".into());
         // Empty chunks publish zeros and leave the live state intact.
         let documents = documents_within(spec);
@@ -2226,20 +2229,21 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     ]);
     // The output's elements: the tokens' dtype's, or fp32 where its caller reads it wide.
     let out_bytes: u32 = if spec.wide { 4 } else { 2 };
-    let mut columns = vec![("%rd_out", "%r_h", dv * out_bytes)];
+    let (dk_b, dv_b) = (u64::from(dk) * 2, u64::from(dv) * 2);
+    let mut columns = vec![("%rd_out", "%r_h", u64::from(dv) * u64::from(out_bytes))];
     if !uses_tma {
-        columns.extend([("%rd_q", "%r_hk", dk * 2), ("%rd_k", "%r_hk", dk * 2), ("%rd_vn", "%r_h", dv * 2)]);
+        columns.extend([("%rd_q", "%r_hk", dk_b), ("%rd_k", "%r_hk", dk_b), ("%rd_vn", "%r_h", dv_b)]);
     }
     if spec.score_tape {
         emit_load_global_ptr(&mut body, "%rd_scores", "p_scores");
-        columns.push(("%rd_scores", "%r_h", c * 2));
+        columns.push(("%rd_scores", "%r_h", u64::from(c) * 2));
     }
     if matches!(req.decay, DecayKind::PerHead) || (!uses_tma && by_key) {
-        columns.push(("%rd_g", "%r_h", if by_key { dk * 4 } else { 4 }));
+        columns.push(("%rd_g", "%r_h", if by_key { u64::from(dk) * 4 } else { 4 }));
     }
     if spec.own {
         // A value head's row of the own write's weights, `[Hv, Dk]` (no token's: the same at every one).
-        columns.push(("%rd_own", "%r_h", dk * 4));
+        columns.push(("%rd_own", "%r_h", u64::from(dk) * 4));
     }
     emit_heads(&mut body, spec, &columns);
     emit_launch_chunk(&mut body, spec, c, "%rd_row");
@@ -2428,7 +2432,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     body.push("cvt.u64.u32 %rd_off, %r_cidx;".into());
     body.push("add.u64 %rd_tmp, %rd_tmp, %rd_off;".into());
     let bytes = spec.tape_dtype().element_bytes();
-    body.push(format!("mul.lo.u64 %rd_src, %rd_tmp, {};", u64::from(dk) * u64::from(dv) * u64::from(bytes)));
+    body.push(format!("mul.lo.u64 %rd_src, %rd_tmp, {};", state_head_bytes(dk, dv, bytes)));
     body.push("add.u64 %rd_src, %rd_src, %rd_hc;".into());
     body.push(format!("mul.wide.u32 %rd_tmp, %r_voff, {bytes};"));
     body.push("add.u64 %rd_src, %rd_src, %rd_tmp;".into());
@@ -2769,25 +2773,26 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         "setp.ge.u32 %p_oob, %r_cidx, %r_NC;".into(),
         "@%p_oob bra L_EXIT;".into(),
     ]);
-    let mut columns = vec![("%rd_beta", "%r_h", 4), ("%rd_dk", "%r_h", dk * 2), ("%rd_dv", "%r_h", dv * 2), ("%rd_dbeta", "%r_h", 4)];
+    let (dk_b, dv_b) = (u64::from(dk) * 2, u64::from(dv) * 2);
+    let mut columns = vec![("%rd_beta", "%r_h", 4u64), ("%rd_dk", "%r_h", dk_b), ("%rd_dv", "%r_h", dv_b), ("%rd_dbeta", "%r_h", 4)];
     if !uses_tma {
         columns.extend([
-            ("%rd_k", "%r_hk", dk * 2), ("%rd_v", "%r_h", dv * 2), ("%rd_a", "%r_h", c * 2),
-            ("%rd_dw", "%r_h", dk * 2), ("%rd_du", "%r_h", dv * 2),
+            ("%rd_k", "%r_hk", dk_b), ("%rd_v", "%r_h", dv_b), ("%rd_a", "%r_h", u64::from(c) * 2),
+            ("%rd_dw", "%r_h", dk_b), ("%rd_du", "%r_h", dv_b),
         ]);
         if spec.reads {
-            columns.push(("%rd_r", "%r_hk", dk * 2));
+            columns.push(("%rd_r", "%r_hk", dk_b));
         }
     }
     if decays {
-        let g_bytes = if by_key { dk * 4 } else { 4 };
+        let g_bytes = if by_key { u64::from(dk) * 4 } else { 4 };
         if by_head || !uses_tma {
             columns.push(("%rd_g", "%r_h", g_bytes));
         }
         columns.push(("%rd_dg", "%r_h", g_bytes));
     }
     if spec.reads {
-        columns.push(("%rd_dr", "%r_h", dk * 2));
+        columns.push(("%rd_dr", "%r_h", dk_b));
     }
     emit_heads(&mut body, spec, &columns);
     emit_launch_chunk(&mut body, spec, c, "%rd_row");

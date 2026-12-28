@@ -47,11 +47,11 @@ use crate::codegen::recurrence::{
 use crate::codegen::recurrence::heads::{
     CHUNK, SPAN_F32, SPAN_PRED, SPAN_U32, SPAN_U64, chunk_grid, chunk_states, decay_operand,
     documents_within, emit_batch_rows, emit_chunk_count, emit_chunk_span, emit_chunk_starts,
-    emit_block_element, emit_document_first_row, emit_each_element, emit_each_quad, emit_first_document, emit_fork_entry,
+    emit_block_element, emit_block_offset, emit_document_first_row, emit_each_element, emit_each_quad, emit_first_document, emit_fork_entry,
     emit_heads, emit_entry_block, emit_entry_element, emit_last_document, emit_launch_chunk, emit_load_chunk,
-    emit_one_document_throughout, emit_row_address, emit_slot_block, emit_slot_element, head_state,
+    emit_one_document_throughout, emit_row_address, emit_slot_block, emit_slot_element, emit_wide_index_bytes, head_state,
     leading_operand, pointer, push_chunk_table,
-    scalar, slot_states, table_tag, token_operand, token_stride, value_head_rows,
+    scalar, slot_states, state_head_bytes, table_tag, token_operand, token_stride, value_head_rows,
 };
 use crate::codegen::recurrence::plan::{
     CUDA_MAX_GRID_YZ, ChunkBwdSmemLayout, RecurrenceKernelKind, RecurrencePlanError,
@@ -2193,23 +2193,24 @@ pub fn emit_scaled_query_adjoint(
     body.push(format!("setp.ge.u32 %p_oob, %r_voff, {dv};"));
     body.push("@%p_oob bra L_EXIT;".into());
     // Each non-TMA operand advanced to the head the CTA reads: the queries' and keys' its key head.
-    let mut columns = Vec::new();
+    let mut columns: Vec<(&str, &str, u64)> = Vec::new();
+    let (dk_b, dv_b) = (u64::from(dk) * 2, u64::from(dv) * 2);
     if !uses_tma {
-        columns.extend([("%rd_q", "%r_hk", dk * 2), ("%rd_k", "%r_hk", dk * 2), ("%rd_do", "%r_h", dv * 2)]);
+        columns.extend([("%rd_q", "%r_hk", dk_b), ("%rd_k", "%r_hk", dk_b), ("%rd_do", "%r_h", dv_b)]);
         if spec.score_tape {
-            columns.push(("%rd_scores", "%r_h", c * 2));
+            columns.push(("%rd_scores", "%r_h", u64::from(c) * 2));
         }
         if req.delta_rule {
-            columns.push(("%rd_w", "%r_h", dk * 2));
+            columns.push(("%rd_w", "%r_h", dk_b));
         }
     }
     match req.decay {
         DecayKind::None => {}
         DecayKind::PerHead => columns.push(("%rd_g", "%r_h", 4)),
-        DecayKind::PerKeyDim if !uses_tma => columns.push(("%rd_g", "%r_h", dk * 4)),
+        DecayKind::PerKeyDim if !uses_tma => columns.push(("%rd_g", "%r_h", u64::from(dk) * 4)),
         DecayKind::PerKeyDim => {}
     }
-    columns.push(("%rd_dvn", "%r_h", dv * 2));
+    columns.push(("%rd_dvn", "%r_h", dv_b));
     emit_heads(&mut body, spec, &columns);
 
     body.push("mov.u64 %rd_smem, smem_cbwd;".into());
@@ -2234,8 +2235,7 @@ pub fn emit_scaled_query_adjoint(
     emit_non_bw_lane_setup(&mut body);
 
     // Initialize `smem_dh_f32[dk_pad, bv]` from `p_dh_final[bh, :, v_off..]` or `0.0`.
-    body.push("cvt.u64.u32 %rd_dh_bh, %r_bh;".into());
-    body.push(format!("mul.lo.u64 %rd_dh_bh, %rd_dh_bh, {};", u64::from(dk) * u64::from(dv) * 4));
+    emit_wide_index_bytes(&mut body, "%rd_dh_bh", "%r_bh", state_head_bytes(dk, dv, 4));
     body.push("mul.wide.u32 %rd_voff_f32, %r_voff, 4;".into());
     let tape_bytes = spec.tape_dtype().element_bytes();
     body.push(format!("mul.wide.u32 %rd_voff_tape, %r_voff, {tape_bytes};"));
@@ -2426,7 +2426,7 @@ pub fn emit_scaled_query_adjoint(
         body.push("mul.wide.u32 %rd_bhc, %r_bh, %r_NC;".into());
         body.push("cvt.u64.u32 %rd_tmp, %r_cidx;".into());
         body.push("add.u64 %rd_bhc, %rd_bhc, %rd_tmp;".into());
-        body.push(format!("mul.lo.u64 %rd_dhc_c, %rd_bhc, {};", u64::from(dk) * u64::from(dv) * u64::from(tape_bytes)));
+        body.push(format!("mul.lo.u64 %rd_dhc_c, %rd_bhc, {};", state_head_bytes(dk, dv, tape_bytes)));
         body.push("add.u64 %rd_dhc_c, %rd_dhc, %rd_dhc_c;".into());
         body.push("add.u64 %rd_dhc_c, %rd_dhc_c, %rd_voff_tape;".into());
         if spec.requested_chunks > 0 {
@@ -3214,8 +3214,7 @@ impl StatePairs {
         let narrow = tape != ReductionIoDType::F32;
         self.packets(body, 0, self.keys, |body, group, word, pred| {
             let adjoint: [String; 4] = std::array::from_fn(|pair| format!("%b_adj{}", word + pair as u32));
-            body.push(format!("mad.lo.u32 %r_idx, %r_lr, {}, %r_lc;", req.value_dim));
-            body.push(format!("mul.wide.u32 %rd_off, %r_idx, {};", tape.element_bytes()));
+            emit_block_offset(body, "%rd_off", "%rd_ptr", "%r_lr", req.value_dim, "%r_lc", tape.element_bytes());
             if narrow {
                 let state = "%r_pk0, %r_pk1, %r_pk2, %r_pk3".to_string();
                 for (base, words) in [("%rd_hc_v", state), ("%rd_dhc_v", adjoint.join(", "))] {
@@ -3474,9 +3473,10 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     body.push("setp.ge.u32 %p_oob, %r_bh, %r_BH;".into());
     body.push("@%p_oob bra L_EXIT;".into());
     // The value streams belong to the CTA's head across all key stripes.
-    let mut columns = vec![("%rd_vn", "%r_h", dv * 2), ("%rd_do", "%r_h", dv * 2)];
+    let dv_b = u64::from(dv) * 2;
+    let mut columns = vec![("%rd_vn", "%r_h", dv_b), ("%rd_do", "%r_h", dv_b)];
     if req.delta_rule {
-        columns.push(("%rd_dvn", "%r_h", dv * 2));
+        columns.push(("%rd_dvn", "%r_h", dv_b));
     }
     emit_heads(&mut body, spec, &columns);
     // The chunk's tokens (`%r_valid`, fewer than `C` in a tail; a table's chunk of none exits before its tensor
@@ -3513,7 +3513,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     body.push("add.u64 %rd_bhc, %rd_bhc, %rd_tmp;".into());
     let tape = spec.tape_dtype();
     let tape_bytes = tape.element_bytes();
-    body.push(format!("mul.lo.u64 %rd_h_off, %rd_bhc, {};", width * dv * tape_bytes));
+    body.push(format!("mul.lo.u64 %rd_h_off, %rd_bhc, {};", state_head_bytes(width, dv, tape_bytes)));
 
     // Each stripe consumes the same score gradient. The first forms and packs it; the others
     // restart just the key-indexed accumulators and advance their global pointers by one stripe.
@@ -3623,7 +3623,7 @@ pub fn emit_recurrence_chunk_bwd_wy_key_ptx_with_facts(
     // H and its adjoint use the same [head, chunk, key, value] index.
     // Only the byte offset, shared by both, spans the key walk.
     if striped {
-        body.push(format!("mul.wide.u32 %rd_tmp, %r_stripe, {};", dv * tape_bytes));
+        emit_wide_index_bytes(&mut body, "%rd_tmp", "%r_stripe", u64::from(dv) * u64::from(tape_bytes));
         body.push("add.u64 %rd_voff_tape, %rd_voff_tape, %rd_tmp;".into());
     }
     body.push("add.u64 %rd_voff_tape, %rd_voff_tape, %rd_h_off;".into());
