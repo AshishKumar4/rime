@@ -1661,8 +1661,69 @@ fn derive_hopper_tile(
     Ok((eff_tm, tn, 1, cluster, cwg, pp))
 }
 
+/// Warp grid `(warps_m, warps_n)` for `AmpereAdaMmaSync` / `BlackwellConsumerMmaTma`:
+/// - `warpgroups >= 2` (8 warps, 256 threads): `(2, 4)` when `tile_n > tile_m` and divisible,
+///   else `(4, 2)` when divisible (halving per-thread accumulator registers and doubling warp occupancy).
+/// - `warpgroups == 1` (4 warps, 128 threads): `(2, 2)`.
+pub const fn mma_sync_warp_grid(tile_m: u32, tile_n: u32, warpgroups: u32) -> (u32, u32) {
+    if warpgroups >= 2 {
+        let ok_2x4 =
+            tile_m >= 32 && tile_m.is_multiple_of(32) && tile_n >= 32 && tile_n.is_multiple_of(32);
+        let ok_4x2 =
+            tile_m >= 64 && tile_m.is_multiple_of(64) && tile_n >= 16 && tile_n.is_multiple_of(16);
+        if tile_n > tile_m && ok_2x4 {
+            (2, 4)
+        } else if ok_4x2 {
+            (4, 2)
+        } else if ok_2x4 {
+            (2, 4)
+        } else {
+            (2, 2)
+        }
+    } else {
+        (2, 2)
+    }
+}
+
+/// Number of warpgroups (`2` = 8 warps / 256 threads, or `1` = 4 warps / 128 threads) for
+/// `AmpereAdaMmaSync` / `BlackwellConsumerMmaTma` tiles (`(tm, tn)`).
+const fn mma_sync_warpgroups(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    tm: u32,
+    tn: u32,
+) -> u32 {
+    if !req.kind.is_dense()
+        || !matches!(exec_family, NvidiaIsaFamily::AmpereAdaMmaSync)
+        || matches!(req.scale_mode, GemmScaleMode::StepScales1x128)
+        || req.dtype.is_block_scaled_fp4()
+        || (tm as u64).saturating_mul(tn as u64) < 64 * 64
+    {
+        return 1;
+    }
+    let (wm, wn) = mma_sync_warp_grid(tm, tn, 2);
+    if wm.saturating_mul(wn) != 8 {
+        return 1;
+    }
+    let warp_n = tn / wn;
+    let is_gated = req.epilogue.is_gated_packed();
+    let n_align_warp = if is_gated { 16 } else { 8 };
+    if warp_n == 0 || !warp_n.is_multiple_of(n_align_warp) {
+        return 1;
+    }
+    if req.output_dtype.is_block_quant() {
+        let blk = if matches!(req.output_dtype, GemmOutputDType::NvFp4) { 16 } else { 32 };
+        let seg = if is_gated { warp_n / 2 } else { warp_n };
+        if seg == 0 || !seg.is_multiple_of(blk) {
+            return 1;
+        }
+    }
+    2
+}
+
 fn derive_mma_sync_tile(
     req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
     facts: NvidiaTargetFacts,
 ) -> Result<(u32, u32, u32, u32, u32, bool), GemmPlanError> {
     let is_fp4 = req.dtype.is_block_scaled_fp4();
@@ -1678,7 +1739,19 @@ fn derive_mma_sync_tile(
     } else {
         base_n_align
     };
-    let max_area: u64 = if has_step_scales { 64 * 64 } else { 192 * 128 };
+    let dense_ampere_wg2 = req.kind.is_dense()
+        && matches!(exec_family, NvidiaIsaFamily::AmpereAdaMmaSync)
+        && !has_step_scales
+        && !is_fp4;
+    let max_area: u64 = if has_step_scales {
+        64 * 64
+    } else if dense_ampere_wg2 {
+        128 * 256
+    } else if matches!(exec_family, NvidiaIsaFamily::BlackwellConsumerMmaTma) {
+        192 * 128
+    } else {
+        128 * 128
+    };
     let tn_pref = if n_align >= 128 {
         n_align
     } else if has_step_scales || is_fp4 {
@@ -1738,10 +1811,20 @@ fn derive_mma_sync_tile(
     if tn < n_align || !tn.is_multiple_of(n_align) {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    if (tm as u64) * (tn as u64) > max_area {
+    let wg = mma_sync_warpgroups(req, exec_family, tm, tn);
+    let wg_area: u64 = if has_step_scales {
+        64 * 64
+    } else if wg >= 2 {
+        128 * 256
+    } else if matches!(exec_family, NvidiaIsaFamily::BlackwellConsumerMmaTma) {
+        192 * 128
+    } else {
+        128 * 128
+    };
+    if (tm as u64).saturating_mul(tn as u64) > wg_area {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    Ok((tm, tn, 1, 1, 1, false))
+    Ok((tm, tn, 1, 1, wg, false))
 }
 
 fn derive_gemm_family_tile(
@@ -1755,13 +1838,13 @@ fn derive_gemm_family_tile(
             NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma
         )
     {
-        return derive_mma_sync_tile(req, facts);
+        return derive_mma_sync_tile(req, exec_family, facts);
     }
     match exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => derive_blackwell_dc_tile(req, facts),
         NvidiaIsaFamily::HopperWgmmaTma => derive_hopper_tile(req, facts),
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
-            derive_mma_sync_tile(req, facts)
+            derive_mma_sync_tile(req, exec_family, facts)
         }
     }
 }
@@ -1769,8 +1852,10 @@ fn derive_gemm_family_tile(
 fn check_gemm_block_quant_tile(
     req: GemmPlanRequest,
     family: NvidiaIsaFamily,
+    tile_m: u32,
     tile_n: u32,
     cta_group: u32,
+    warpgroups: u32,
 ) -> Result<(), GemmPlanError> {
     if !req.kind.is_dense() || !req.output_dtype.is_block_quant() {
         return Ok(());
@@ -1797,10 +1882,12 @@ fn check_gemm_block_quant_tile(
             }
         }
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
+            let (_, wn) = mma_sync_warp_grid(tile_m, tile_n, warpgroups);
+            let warp_n = tile_n / wn;
             if is_swiglu {
-                tile_n / 4
+                warp_n / 2
             } else {
-                tile_n / 2
+                warp_n
             }
         }
     };
@@ -2697,7 +2784,7 @@ fn gemm_threads(
     } else if uses_blackwell_warp_spec(req, exec_family, uses_tma) || copies_beside(req, exec_family) {
         256
     } else {
-        128
+        warpgroups * 128
     };
     if threads > facts.max_threads_per_block || threads > 1024 {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
@@ -2858,6 +2945,30 @@ fn gemm_ring(
                 };
                 if ep_bytes > 0 && facts.max_smem_bytes > ep_bytes + 1024 {
                     facts.max_smem_bytes - ep_bytes
+                } else {
+                    facts.max_smem_bytes
+                }
+            }
+            _ => facts.max_smem_bytes,
+        }
+    } else if requested_stages == 0
+        && matches!(exec_family, NvidiaIsaFamily::AmpereAdaMmaSync)
+        && !loaded.a_tma
+        && warpgroups >= 2
+        && (tile_m as u64).saturating_mul(tile_n as u64) <= 128 * 128
+    {
+        // With 8 warps (256 threads) and <= 64 FP32 accumulators/thread, 2 CTAs fit in the
+        // 65,536-register file; cap SMEM at half the SM budget whenever >= 3 stages still fit
+        // (deriving 5 stages = 80 KiB on A100 and 3 stages = 48 KiB on A10 for 2 CTAs/SM).
+        let half = facts.smem_per_sm / 2;
+        match checked_align_up(raw_stage, 1024) {
+            Some(stride) if stride > 0 => {
+                let min3 = match stride.checked_mul(3) {
+                    Some(v) => v.saturating_add(1024),
+                    None => u32::MAX,
+                };
+                if min3 <= half && half <= facts.max_smem_bytes {
+                    half
                 } else {
                     facts.max_smem_bytes
                 }
@@ -3356,6 +3467,29 @@ pub fn hopper_epilogue_slack_smem(max_smem_bytes: u32, base_smem: u32) -> u32 {
 
 /// Plans a GEMM whose operands lie as `rows` says.
 #[allow(clippy::question_mark)]
+/// Whether a non-TMA 8-warp dense `AmpereAdaMmaSync` tile fits two concurrent CTAs per SM
+/// (SMEM `<= smem_per_sm / 2` and `<= 128 * 128` output area -> `<= 64` FP32 acc regs/thread,
+/// fitting `<= 128` regs/thread at 256 threads/CTA). Shared by `plan_gemm_rows` (2x persistent
+/// grid) and `build_stage4_mma_sync` (`.minnctapersm 2`).
+pub(crate) fn ampere_2cta_per_sm(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    facts: NvidiaTargetFacts,
+    tile_m: u32,
+    tile_n: u32,
+    warpgroups: u32,
+    uses_tma: bool,
+    stage_smem_bytes: u32,
+) -> bool {
+    req.kind.is_dense()
+        && matches!(exec_family, NvidiaIsaFamily::AmpereAdaMmaSync)
+        && !uses_tma
+        && warpgroups >= 2
+        && (tile_m as u64).saturating_mul(tile_n as u64) <= 128 * 128
+        && (stage_smem_bytes as u64).saturating_add(facts.reserved_smem_per_cta as u64)
+            <= (facts.smem_per_sm / 2) as u64
+}
+
 fn plan_gemm_rows(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
@@ -3366,7 +3500,7 @@ fn plan_gemm_rows(
     let (tile_m, tile_n, cta_group, cluster_ctas, warpgroups, pingpong) =
         derive_gemm_family_tile(req, exec_family, facts)?;
     let tile_k = gemm_tile_k(req, exec_family, facts, rows, (tile_m, tile_n, cta_group, cluster_ctas))?;
-    check_gemm_block_quant_tile(req, exec_family, tile_n, cta_group)?;
+    check_gemm_block_quant_tile(req, exec_family, tile_m, tile_n, cta_group, warpgroups)?;
     let tile = (tile_m, tile_n, tile_k, cta_group, cluster_ctas);
     let (swizzle, loaded, raw_bytes) = gemm_lay_rows(req, exec_family, rows, tile)?;
     if matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) && cluster_ctas > 1 && !loaded.b_tma {
@@ -3416,6 +3550,36 @@ fn plan_gemm_rows(
     );
     let ep_smem = if hop_ep > 0 { hop_ep } else { bw_total };
     let smem_bytes = base_smem + ep_smem;
+    let active_ctas = if persistent
+        && !req.uses_clc
+        && ampere_2cta_per_sm(
+            req,
+            exec_family,
+            facts,
+            tile_m,
+            tile_n,
+            warpgroups,
+            loaded.a_tma,
+            stages.saturating_mul(stage_stride_bytes),
+        )
+    {
+        let tiles_m = (req.m - 1) / tile_m + 1;
+        let tiles_n = (req.n - 1) / tile_n + 1;
+        let double_ctas = derive_gemm_active_ctas(
+            true,
+            facts.multiprocessors.saturating_mul(2),
+            cluster_ctas,
+            tiles_m.saturating_mul(splits),
+            tiles_n,
+        );
+        if can_launch(double_ctas as u64, 1, 1) {
+            double_ctas
+        } else {
+            active_ctas
+        }
+    } else {
+        active_ctas
+    };
 
     Ok(GemmLaunchPlan {
         family: facts.family,

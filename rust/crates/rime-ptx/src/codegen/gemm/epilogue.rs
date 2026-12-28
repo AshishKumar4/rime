@@ -1966,7 +1966,8 @@ impl NMinorB {
     pub(crate) fn planned(req: GemmPlanRequest, plan: GemmLaunchPlan, b_kn: bool, b_read: bool) -> Option<Self> {
         let mma_sync =
             matches!(plan.family, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma);
-        let warp_n = (plan.tile_n / 2).max(8);
+        let (_, warps_n) = crate::codegen::gemm::plan::mma_sync_warp_grid(plan.tile_m, plan.tile_n, plan.warpgroups);
+        let warp_n = (plan.tile_n / warps_n).max(8);
         (b_kn
             && mma_sync
             && !plan.b_uses_tma

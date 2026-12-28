@@ -153,7 +153,7 @@ fn check_clean_cubin(
     ptxas: &Path,
     scratch: &Path,
     report: &mut Report,
-) {
+) -> Option<u32> {
     let assembled = match assemble_ptx(&kernel.ptx_text, sm, ptxas, scratch, &[]) {
         Ok(a) => a,
         Err(err) => {
@@ -161,7 +161,7 @@ fn check_clean_cubin(
             let first_lines: String = short.lines().take(6).collect::<Vec<_>>().join("\n  ");
             eprintln!("[PTXAS FAIL] {label} ({sm}): {first_lines}");
             report.failures.push(format!("{label} ({sm}): {first_lines}"));
-            return;
+            return None;
         }
     };
     if !assembled.info.is_executable() {
@@ -169,7 +169,7 @@ fn check_clean_cubin(
             "{label} ({sm}): CUBIN is not ET_EXEC (e_type={})",
             assembled.info.elf_type
         ));
-        return;
+        return None;
     }
     let Some(entry) = assembled
         .info
@@ -181,17 +181,17 @@ fn check_clean_cubin(
             "{label} ({sm}): missing kernel entry `{expected_symbol}` in CUBIN ({:?})",
             assembled.info.kernels
         ));
-        return;
+        return None;
     };
     if !entry.is_kernel_entry || !entry.has_text {
         report.failures.push(format!(
             "{label} ({sm}): symbol `{expected_symbol}` is not an executable kernel entry"
         ));
-        return;
+        return None;
     }
     if !entry.has_regcount || entry.registers == 0 {
         report.failures.push(format!("{label} ({sm}): missing EIATTR_REGCOUNT ({entry:?})"));
-        return;
+        return None;
     }
     if entry.frame_bytes != 0 || entry.min_stack_bytes != 0 {
         let msg = format!(
@@ -200,7 +200,7 @@ fn check_clean_cubin(
         );
         eprintln!("[PTXAS SPILL] {msg}");
         report.failures.push(msg);
-        return;
+        return None;
     }
     let bad_notes: Vec<_> = assembled
         .notes
@@ -211,7 +211,7 @@ fn check_clean_cubin(
         report.failures.push(format!(
             "{label} ({sm}): ptxas emitted C7507 IGNORED_RAISE: {bad_notes:?}"
         ));
-        return;
+        return None;
     }
     eprintln!(
         "[PTXAS OK] {:<36} sm={:<7} sym={:<34} regs={:>3} frame={}B smem_static={}B notes={}",
@@ -223,6 +223,7 @@ fn check_clean_cubin(
         entry.static_smem_bytes,
         assembled.notes.len()
     );
+    Some(entry.registers)
 }
 
 fn certify_reduction(ptxas: &Path, version: Version) -> Report {
@@ -4168,6 +4169,48 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+    }
+    for (sm, label, m, n, k, tm, tn, tk, max_regs) in [
+        (TargetSm::Sm80, "gemm_s4_sm80_128x128x32_bf16", 1024, 4096, 4096, 128, 128, 32, 128u32),
+        (TargetSm::Sm80, "gemm_s4_sm80_128x256x64_bf16", 4096, 4096, 4096, 128, 256, 64, 255u32),
+        (TargetSm::Sm86, "gemm_s4_sm86_128x128x32_bf16", 1024, 4096, 4096, 128, 128, 32, 128u32),
+    ] {
+        if !ptxas_supports_target(version, sm) {
+            continue;
+        }
+        let k_amp = emit_stage4_gemm_ptx(Stage4GemmSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                epilogue: GemmEpilogue::Plain,
+                m,
+                n,
+                k,
+                requested_tile_m: tm,
+                requested_tile_n: tn,
+                requested_tile_k: tk,
+                ..default_req(false)
+            },
+            b_kn: true,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        })
+        .unwrap();
+        if let Some(regs) = check_clean_cubin(
+            label,
+            &k_amp,
+            sm,
+            &k_amp.module.kernels[0].name,
+            ptxas,
+            &scratch,
+            &mut report,
+        ) && regs > max_regs
+        {
+            report.failures.push(format!(
+                "{label} ({sm}): expected <= {max_regs} regs for target occupancy, got {regs}"
+            ));
+        }
     }
     report
 }
