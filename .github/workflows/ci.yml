@@ -62,7 +62,7 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'origin/main' }}
         run: |
-          python3 -m unittest tests/test_rust_duplicates.py tests/test_ci_plan.py
+          python3 -m unittest tests/test_rust_duplicates.py tests/test_ci_plan.py tests/test_rime_fs_trace.py
           python3 tools/duplicates.py --base "$BASE"
 
   # Derive which cells must run from event inputs and completed successful job evidence (skipping already-passed cells

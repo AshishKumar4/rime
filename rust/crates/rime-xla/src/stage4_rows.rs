@@ -12,7 +12,7 @@
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::certify::EmitError;
-use rime_ptx::codegen::cost::{RowPriceSpec, cheapest_row_spec};
+use rime_ptx::codegen::cost::{RowPriceSpec, cheapest_row_spec, gated_read_price_opts};
 use rime_ptx::codegen::hooks::{Dtype as HookDtype, Program};
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
@@ -482,6 +482,48 @@ impl Stage4RowsPlan {
         }
     }
 
+    /// Returns `(spec, backward, RowNormOperands)` when `self` is a `RowNorm` plan.
+    fn row_norm_operands(&self) -> Option<(RowNormSpec, bool, RowNormOperands<'_>)> {
+        let Self::RowNorm {
+            spec,
+            backward,
+            out_dtype,
+            weight_dtype,
+            gate_dtype,
+            branch_dtype,
+            has_total,
+            emit_msq,
+            stat_is_inv,
+            epilogue_hook,
+            cotangent,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some((
+            *spec,
+            *backward,
+            RowNormOperands {
+                out_dtype: *out_dtype,
+                weight_dtype: *weight_dtype,
+                gate_dtype: *gate_dtype,
+                branch_dtype: *branch_dtype,
+                has_total: !*backward && *has_total,
+                emit_msq: !*backward && *emit_msq,
+                stat_is_inv: *backward && *stat_is_inv,
+                epilogue_hook: epilogue_hook.as_ref(),
+                cotangent_hook: backward.then_some(cotangent.as_ref()).flatten(),
+            },
+        ))
+    }
+
+    /// Returns `(spec, backward, RowNormPriceOpts)` when `self` is a `RowNorm` plan.
+    pub(crate) fn row_norm_price_opts(&self) -> Option<(RowNormSpec, bool, RowNormPriceOpts)> {
+        self.row_norm_operands()
+            .map(|(spec, backward, ops)| (spec, backward, ops.price_opts()))
+    }
+
     fn select_ranked_threads(
         &mut self,
         operands: &[TensorDesc],
@@ -502,46 +544,25 @@ impl Stage4RowsPlan {
         let op0 = operands.first();
         let op1 = operands.get(1);
         let Some((price_spec, rows, cols)) = (|| -> Option<(RowPriceSpec, u32, u32)> {
-            match self {
-                Self::RowNorm {
-                    spec,
-                    backward,
-                    out_dtype,
-                    weight_dtype,
-                    gate_dtype,
-                    branch_dtype,
-                    has_total,
-                    epilogue_hook,
-                    cotangent,
-                    ..
-                } if spec.threads_per_block == 0 => {
-                    let fixed_ctas = if *backward && (spec.has_weight || spec.has_bias) {
-                        let partial_idx = 1
-                            + usize::from(spec.gate_form.is_gated())
-                            + usize::from(matches!(spec.residual, ResidualMode::Injected));
-                        dim_u32(results.get(partial_idx), 0)
-                    } else {
-                        None
-                    };
-                    Some((
-                        RowPriceSpec::RowNorm {
-                            spec: *spec,
-                            backward: *backward,
-                            fixed_ctas,
-                            opts: RowNormPriceOpts {
-                                out_dtype: *out_dtype,
-                                weight_dtype: *weight_dtype,
-                                gate_dtype: *gate_dtype,
-                                branch_dtype: *branch_dtype,
-                                has_total: *has_total,
-                                has_epilogue_hook: epilogue_hook.is_some(),
-                                has_cotangent_hook: cotangent.is_some(),
-                            },
-                        },
-                        dim_u32(op0, 0)?,
-                        dim_u32(op0, 1)?,
-                    ))
+            if let Some((spec, backward, opts)) = self.row_norm_price_opts() {
+                if spec.threads_per_block != 0 {
+                    return None;
                 }
+                let fixed_ctas = if backward && (spec.has_weight || spec.has_bias) {
+                    let partial_idx = 1
+                        + usize::from(spec.gate_form.is_gated())
+                        + usize::from(matches!(spec.residual, ResidualMode::Injected));
+                    dim_u32(results.get(partial_idx), 0)
+                } else {
+                    None
+                };
+                return Some((
+                    RowPriceSpec::RowNorm { spec, backward, fixed_ctas, opts },
+                    dim_u32(op0, 0)?,
+                    dim_u32(op0, 1)?,
+                ));
+            }
+            match self {
                 Self::Swiglu { spec } if spec.threads_per_block == 0 => {
                     let div = if matches!(spec.layout, SwigluLayout::Packed) { 2 } else { 1 };
                     Some((RowPriceSpec::Swiglu(*spec), dim_u32(op0, 0)?, div_u32(op0, 1, div)?))
@@ -590,11 +611,19 @@ impl Stage4RowsPlan {
                     spec,
                     streams_prologue,
                     cotangent,
-                } if spec.threads_per_block == 0 => Some((
-                    RowPriceSpec::GatedRead(*spec, streams_prologue.is_some() || cotangent.is_some()),
-                    dim_u32(op0, 0)?,
-                    div_u32(op0, 1, spec.ways)?,
-                )),
+                } if spec.threads_per_block == 0 => {
+                    let rows = dim_u32(op0, 0)?;
+                    let cols = div_u32(op0, 1, spec.ways)?;
+                    let hooks = GatedReadHooks {
+                        streams_prologue: streams_prologue.as_ref(),
+                        cotangent: cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
+                    };
+                    Some((
+                        RowPriceSpec::GatedRead(*spec, gated_read_price_opts(hooks, spec.ways, rows, cols)),
+                        rows,
+                        cols,
+                    ))
+                }
                 Self::BlockQuantize {
                     spec,
                     input_parts,
@@ -791,38 +820,15 @@ impl Stage4RowsPlan {
     }
 
     fn dispatch(&self) -> RowsDispatch<'_> {
+        if let Some((spec, backward, ops)) = self.row_norm_operands() {
+            return if backward {
+                RowsDispatch::RowNormBwd(spec, ops)
+            } else {
+                RowsDispatch::RowNormFwd(spec, ops)
+            };
+        }
         match self {
-            Self::RowNorm {
-                spec,
-                backward,
-                out_dtype,
-                weight_dtype,
-                gate_dtype,
-                branch_dtype,
-                has_total,
-                emit_msq,
-                stat_is_inv,
-                epilogue_hook,
-                cotangent,
-                ..
-            } => {
-                let ops = RowNormOperands {
-                    out_dtype: *out_dtype,
-                    weight_dtype: *weight_dtype,
-                    gate_dtype: *gate_dtype,
-                    branch_dtype: *branch_dtype,
-                    has_total: !*backward && *has_total,
-                    emit_msq: !*backward && *emit_msq,
-                    stat_is_inv: *backward && *stat_is_inv,
-                    epilogue_hook: epilogue_hook.as_ref(),
-                    cotangent_hook: backward.then_some(cotangent.as_ref()).flatten(),
-                };
-                if *backward {
-                    RowsDispatch::RowNormBwd(*spec, ops)
-                } else {
-                    RowsDispatch::RowNormFwd(*spec, ops)
-                }
-            }
+            Self::RowNorm { .. } => unreachable!(),
             Self::Swiglu { spec } => RowsDispatch::Swiglu(*spec),
             Self::MhcCollapsedNorm { spec, opts, formed, epilogue, cotangent, .. } => {
                 RowsDispatch::MhcCollapsedNorm(
