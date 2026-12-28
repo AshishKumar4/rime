@@ -281,23 +281,7 @@ private theorem crd2idxPrefix_lt_cosize (ms : List layout.Mode) (idx : ℕ)
       intro k hokl
       have hm : 0 < m.shape.val := hokl m (List.mem_cons_self ..)
       have hxs : ∀ x ∈ xs, ModeOk x := fun x hx => hokl x (List.mem_cons_of_mem m hx)
-      rw [crd2idxMod_cons]
-      have hsp_cons : modeListSpanSum (m :: xs) = (m.shape.val - 1) * m.stride.val + modeListSpanSum xs := by
-        have hfold : ∀ (ys : List layout.Mode) (a : ℕ),
-            ys.foldl (fun acc y => acc + (y.shape.val - 1) * y.stride.val) a =
-              a + ys.foldl (fun acc y => acc + (y.shape.val - 1) * y.stride.val) 0 := by
-          intro ys
-          induction ys with
-          | nil => intro a; simp
-          | cons y ys' ihy =>
-            intro a
-            simp only [List.foldl_cons, Nat.zero_add]
-            rw [ihy (a + (y.shape.val - 1) * y.stride.val), ihy ((y.shape.val - 1) * y.stride.val),
-              Nat.add_assoc]
-        unfold modeListSpanSum
-        simp only [List.foldl_cons, Nat.zero_add]
-        exact hfold xs ((m.shape.val - 1) * m.stride.val)
-      rw [hsp_cons]
+      rw [crd2idxMod_cons, modeListSpanSum_cons]
       have hmod_le : k % m.shape.val ≤ m.shape.val - 1 := by
         have := Nat.mod_lt k hm; omega
       have h1 : k % m.shape.val * m.stride.val ≤ (m.shape.val - 1) * m.stride.val :=
@@ -350,15 +334,34 @@ private theorem flat_layout_beside_spec (self other : layout.FlatLayout)
   step with extend_modes_spec v (alloc.vec.Vec.deref other.modes) hfit as ⟨v1, hv1⟩
   rw [hv1, hv, hderef]
 
-private theorem flat_layout_digits_spec (self : layout.FlatLayout) :
+private theorem flat_layout_digits_spec (self : layout.FlatLayout) (hok : FlatLayoutOk self) :
     layout.FlatLayout.digits self ⦃ d =>
-      d.carry = false ∧ d.used.val = List.replicate self.modes.length 0#u64 ⦄ := by
+      d.carry = false ∧
+      d.used.length = self.modes.length ∧
+      (∀ j < self.modes.val.length, (d.used.val[j]!).val = 0) ∧
+      (d.carry = false → ∀ j, j + 1 < self.modes.length →
+        (d.used.val[j]!).val < (self.modes.val[j]!).shape.val) ⦄ := by
   unfold layout.FlatLayout.digits
   apply WP.spec_bind
     (alloc.vec.from_elem_global_spec core.clone.CloneU64 0#u64 (alloc.vec.Vec.len self.modes) rfl)
   intro v ⟨hv_eq, _⟩
-  simp only [WP.spec_ok, true_and]
-  rw [hv_eq, alloc.vec.Vec.len_val]
+  have hlen : v.length = self.modes.length := by
+    show v.val.length = self.modes.length
+    rw [hv_eq, alloc.vec.Vec.len_val, List.length_replicate]
+  have hzero : ∀ j < self.modes.val.length, (v.val[j]!).val = 0 := by
+    intro j hj
+    have hget : v.val[j]! = 0#u64 := by
+      rw [hv_eq, alloc.vec.Vec.len_val,
+        getElem!_pos _ j (by rw [List.length_replicate]; exact hj), List.getElem_replicate]
+    rw [hget]; rfl
+  simp only [WP.spec_ok]
+  refine ⟨trivial, hlen, hzero, fun _ j hj => ?_⟩
+  change j + 1 < self.modes.val.length at hj
+  rw [hzero j (by omega)]
+  have hmj : ModeOk (self.modes.val[j]!) := by
+    rw [getElem!_pos self.modes.val j (by omega)]
+    exact hok _ (List.getElem_mem (by omega))
+  exact hmj
 
 /-! ## `first_run`, `occupy`, `compose_mode`, `compose_axes`, `matches_composition` -/
 
@@ -1301,22 +1304,8 @@ theorem flat_layout_compose_spec (self rhs : layout.FlatLayout)
     have hbase_crd : ∀ x, crd2idxPrefix base.modes.val x base.modes.length =
         crd2idxPrefix self.modes.val x self.modes.length := hbase_open rfl
     simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
-    apply WP.spec_bind (flat_layout_digits_spec base)
-    intro digits ⟨hd_carry, hd_used⟩
-    have hd_len : digits.used.length = base.modes.length := by
-      show digits.used.val.length = base.modes.length
-      rw [hd_used, List.length_replicate]
-    have hd_init : digits.carry = false →
-        ∀ j, j + 1 < base.modes.length → (digits.used.val[j]!).val < (base.modes.val[j]!).shape.val := by
-      intro _ j hj
-      change j + 1 < base.modes.val.length at hj
-      have hget : digits.used.val[j]! = 0#u64 := by
-        rw [hd_used, getElem!_pos _ j (by rw [List.length_replicate]; show j < base.modes.val.length; omega),
-          List.getElem_replicate]
-      rw [hget]
-      have hmj : ModeOk (base.modes.val[j]!) := by
-        rw [getElem!_pos base.modes.val j (by omega)]; exact hbase_ok _ (List.getElem_mem (by omega))
-      exact hmj
+    apply WP.spec_bind (flat_layout_digits_spec base hbase_ok)
+    intro digits ⟨_, hd_len, hd_zero, hd_init⟩
     step with compose_axes_spec base rhs digits hbase_ok hd_len hd_init hroom as ⟨r1, digits1, _, hr1⟩
     cases r1 with
     | Err e =>
@@ -1344,11 +1333,7 @@ theorem flat_layout_compose_spec (self rhs : layout.FlatLayout)
             digitUsed base.modes.val j src < (base.modes.val[j]!).shape.val := by
           intro j hj
           obtain ⟨hu, hlt⟩ := hdig_bound j hj
-          have hu0 : (digits.used.val[j]!).val = 0 := by
-            have hget : digits.used.val[j]! = 0#u64 := by
-              rw [hd_used, getElem!_pos _ j (by rw [List.length_replicate]; show j < base.modes.val.length; omega),
-                List.getElem_replicate]
-            rw [hget]; rfl
+          have hu0 := hd_zero j (by omega)
           omega
         have hres_j : ∀ j < res.modes.val.length, ModeOk (res.modes.val[j]!) := fun j hj => by
           rw [getElem!_pos res.modes.val j hj]; exact hres_ok _ (List.getElem_mem hj)
@@ -1419,23 +1404,8 @@ theorem flat_layout_logical_divide_spec (self tiler : layout.FlatLayout)
       | Ok comp =>
         obtain ⟨_, htiler_ok, hcomp_ok, hcomp_pos, hcomp_le, _, hcomp_cov, hcomp_tile, _⟩ := hr2
         simp only [bind_ok]
-        apply WP.spec_bind (flat_layout_digits_spec base)
-        intro digits ⟨hd_carry, hd_used⟩
-        have hd_len : digits.used.length = base.modes.length := by
-          show digits.used.val.length = base.modes.length
-          rw [hd_used, List.length_replicate]
-        have hd_init : digits.carry = false →
-            ∀ j, j + 1 < base.modes.length →
-              (digits.used.val[j]!).val < (base.modes.val[j]!).shape.val := by
-          intro _ j hj
-          change j + 1 < base.modes.val.length at hj
-          have hget : digits.used.val[j]! = 0#u64 := by
-            rw [hd_used, getElem!_pos _ j (by rw [List.length_replicate]; show j < base.modes.val.length; omega),
-              List.getElem_replicate]
-          rw [hget]
-          have hmj : ModeOk (base.modes.val[j]!) := by
-            rw [getElem!_pos base.modes.val j (by omega)]; exact hbase_ok _ (List.getElem_mem (by omega))
-          exact hmj
+        apply WP.spec_bind (flat_layout_digits_spec base hbase_ok)
+        intro digits ⟨_, hd_len, hd_zero, hd_init⟩
         step with compose_axes_spec base tiler digits hbase_ok hd_len hd_init (by omega) as ⟨r3, digits1, hd1_len, hr3⟩
         cases r3 with
         | Err e =>
@@ -1547,11 +1517,7 @@ theorem flat_layout_logical_divide_spec (self tiler : layout.FlatLayout)
                 intro j hj
                 obtain ⟨hu2, hlt2⟩ := hdig2_bound j hj
                 obtain ⟨hu1, _⟩ := hdig1_bound j hj
-                have hu0 : (digits.used.val[j]!).val = 0 := by
-                  have hget : digits.used.val[j]! = 0#u64 := by
-                    rw [hd_used, getElem!_pos _ j (by rw [List.length_replicate]; show j < base.modes.val.length; omega),
-                      List.getElem_replicate]
-                  rw [hget]; rfl
+                have hu0 := hd_zero j (by omega)
                 rw [digitUsed_append]
                 omega
               have hsrc_ok : ∀ m ∈ src_t ++ src_r, ModeOk m := fun m hm => by
