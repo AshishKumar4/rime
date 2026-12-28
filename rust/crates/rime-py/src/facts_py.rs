@@ -2665,22 +2665,38 @@ fn facts_calibrated_seconds(
 }
 
 /// Prices each emitted launch (dict or `EmittedLaunch`-like object) on `target` once in Rust,
-/// returning `{"total", "calibrated", "launch_inputs", "per_kernel", "by_kernel"}`.
+/// borrowing each `Work` without cloning and materializing `by_kernel` / `per_kernel` breakdowns
+/// only when requested.
 #[pyfunction]
-#[pyo3(signature = (launches, target, *, family=None, profile=None))]
+#[pyo3(signature = (launches, target, *, family=None, profile=None, by_kernel=true, per_kernel=false))]
 fn facts_quote_emitted<'py>(
     py: Python<'py>,
-    launches: &Bound<'_, PyAny>,
-    target: &Bound<'_, PyAny>,
+    launches: &Bound<'py, PyAny>,
+    target: &Bound<'py, PyAny>,
     family: Option<&str>,
-    profile: Option<PyRef<'_, PyNodeSiliconProfile>>,
+    profile: Option<PyRef<'py, PyNodeSiliconProfile>>,
+    by_kernel: bool,
+    per_kernel: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let handle = extract_target(target)?;
-    let mut emitted = Vec::new();
+    struct ParsedEmitted {
+        name: Option<String>,
+        work_obj: Py<PyWork>,
+        programs: u64,
+        resident: u64,
+        warps: f64,
+        live_regs: f64,
+        shared_bytes_cta: Option<u64>,
+    }
+    let mut parsed = Vec::new();
     for item in launches.try_iter()? {
         let item = item?;
-        let name: String = read_named_field(&item, "name")?;
-        let work: PyRef<'_, PyWork> = read_named_field(&item, "work")?;
+        let name = if by_kernel || per_kernel {
+            Some(read_named_field::<String>(&item, "name")?)
+        } else {
+            None
+        };
+        let work_obj: Py<PyWork> = read_named_field(&item, "work")?;
         let programs: i64 = read_named_field(&item, "programs")?;
         let resident: i64 = read_named_field(&item, "resident")?;
         let warps: f64 = read_named_field(&item, "warps")?;
@@ -2697,9 +2713,9 @@ fn facts_quote_emitted<'py>(
                 Some(v) => Some(v.extract()?),
                 None => None,
             };
-        emitted.push(rime_facts::quote::EmittedLaunchInput {
+        parsed.push(ParsedEmitted {
             name,
-            work: work.inner.clone(),
+            work_obj,
             programs: programs.max(1) as u64,
             resident: resident.max(1) as u64,
             warps,
@@ -2708,36 +2724,46 @@ fn facts_quote_emitted<'py>(
         });
     }
 
-    let quoted = rime_facts::quote::quote_emitted(
-        &emitted,
+    let work_refs: Vec<PyRef<'py, PyWork>> = parsed
+        .iter()
+        .map(|entry| entry.work_obj.borrow(py))
+        .collect();
+    let borrowed: Vec<rime_facts::quote::EmittedLaunchRef<'_>> = parsed
+        .iter()
+        .zip(work_refs.iter())
+        .map(|(entry, work)| rime_facts::quote::EmittedLaunchRef {
+            name: entry.name.as_deref(),
+            work: &work.inner,
+            programs: entry.programs,
+            resident: entry.resident,
+            warps: entry.warps,
+            live_regs: entry.live_regs,
+            shared_bytes_cta: entry.shared_bytes_cta,
+        })
+        .collect();
+    let quoted = rime_facts::quote::quote_emitted_borrowed(
+        &borrowed,
         &handle.priced,
         family,
         profile.as_deref().map(|p| &p.inner),
+        rime_facts::quote::EmittedQuoteOptions { by_kernel, per_kernel },
     )
     .map_err(val_err)?;
+    drop(borrowed);
+    drop(work_refs);
 
     let py_inputs = PyList::empty(py);
-    for (feat, shared_opt) in quoted.launch_inputs {
+    for entry in parsed {
         let d = PyDict::new(py);
-        d.set_item("work", PyWork { inner: feat.work })?;
-        d.set_item("programs", feat.programs)?;
-        d.set_item("resident", feat.resident)?;
-        d.set_item("warps", feat.warps)?;
-        d.set_item("live_regs", feat.live_regs)?;
-        if let Some(sb) = shared_opt {
+        d.set_item("work", entry.work_obj)?;
+        d.set_item("programs", entry.programs)?;
+        d.set_item("resident", entry.resident)?;
+        d.set_item("warps", entry.warps)?;
+        d.set_item("live_regs", entry.live_regs)?;
+        if let Some(sb) = entry.shared_bytes_cta {
             d.set_item("shared_bytes_cta", sb)?;
         }
         py_inputs.append(d)?;
-    }
-
-    let py_per_kernel = PyList::empty(py);
-    for (name, secs) in quoted.per_kernel {
-        py_per_kernel.append((name, secs))?;
-    }
-
-    let py_by_kernel = PyDict::new(py);
-    for (name, secs) in quoted.by_kernel {
-        py_by_kernel.set_item(name, secs)?;
     }
 
     let out = PyDict::new(py);
@@ -2747,8 +2773,20 @@ fn facts_quote_emitted<'py>(
         None => out.set_item("calibrated", py.None())?,
     }
     out.set_item("launch_inputs", py_inputs)?;
-    out.set_item("per_kernel", py_per_kernel)?;
-    out.set_item("by_kernel", py_by_kernel)?;
+    if per_kernel {
+        let py_per_kernel = PyList::empty(py);
+        for (name, secs) in quoted.per_kernel {
+            py_per_kernel.append((name, secs))?;
+        }
+        out.set_item("per_kernel", py_per_kernel)?;
+    }
+    if by_kernel {
+        let py_by_kernel = PyDict::new(py);
+        for (name, secs) in quoted.by_kernel {
+            py_by_kernel.set_item(name, secs)?;
+        }
+        out.set_item("by_kernel", py_by_kernel)?;
+    }
     Ok(out)
 }
 
