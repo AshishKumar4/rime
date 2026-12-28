@@ -464,8 +464,29 @@ fn certify_case(case: &CertCase, ptxas: &Path, scratch: &Path, failures: &mut Ve
     );
 }
 
+const XLA_CERT_PARTS: usize = 4;
+
 #[test]
-fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
+fn ptxas_certifies_rime_xla_composites_part_1_of_4() {
+    certify_rime_xla_composites_part(0, XLA_CERT_PARTS);
+}
+
+#[test]
+fn ptxas_certifies_rime_xla_composites_part_2_of_4() {
+    certify_rime_xla_composites_part(1, XLA_CERT_PARTS);
+}
+
+#[test]
+fn ptxas_certifies_rime_xla_composites_part_3_of_4() {
+    certify_rime_xla_composites_part(2, XLA_CERT_PARTS);
+}
+
+#[test]
+fn ptxas_certifies_rime_xla_composites_part_4_of_4() {
+    certify_rime_xla_composites_part(3, XLA_CERT_PARTS);
+}
+
+fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
     use KernelArgBinding::{Operand, Result as Res, ScalarF32Bits, ScalarU32};
 
     assert_eq!(rime_xla_abi_version(), RIME_XLA_ABI_VERSION);
@@ -4711,11 +4732,17 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
     for label in ON_HOPPER_TOO {
         assert!(cases.iter().any(|case| case.label == label), "{label} names no case");
     }
-    // Each core takes the next case, and Hopper's copy of one it certifies too.
+    let shard: Vec<&CertCase> = cases
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, case)| (idx % total_parts == part_index).then_some(case))
+        .collect();
+    assert!(!shard.is_empty(), "empty xla cert partition {part_index}/{total_parts}");
+    // Each core takes the next case in this partition, and Hopper's copy of one it certifies too.
     let next = AtomicUsize::new(0);
     let certify = || {
         let mut failures = Vec::new();
-        while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
+        while let Some(case) = shard.get(next.fetch_add(1, Ordering::Relaxed)).copied() {
             let sm = case.target.to_target_sm().expect("valid TargetSm");
             if ptxas_supports_target(fp.version, sm) {
                 certify_case(case, &ptxas, &scratch, &mut failures);
@@ -4733,14 +4760,15 @@ fn ptxas_certifies_all_rime_xla_composites_end_to_end_via_c_abi() {
     };
     let failures: Vec<String> = thread::scope(|scope| {
         let cores = thread::available_parallelism().expect("the cores");
-        let running: Vec<_> = (0..cores.get()).map(|_| scope.spawn(certify)).collect();
+        let running: Vec<_> = (0..cores.get().min(shard.len())).map(|_| scope.spawn(certify)).collect();
         running.into_iter().flat_map(|core| core.join().expect("a core's cases")).collect()
     });
     assert!(
         failures.is_empty(),
-        "rime-xla C ABI ptxas certification failed ({} / {} cases):\n{}",
+        "rime-xla C ABI ptxas certification part {}/{total_parts} failed ({} / {} cases):\n{}",
+        part_index + 1,
         failures.len(),
-        cases.len(),
+        shard.len(),
         failures.join("\n")
     );
 }

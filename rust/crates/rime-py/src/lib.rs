@@ -46,7 +46,7 @@ use rime_ffi::handler::{
 use rime_ffi::registry;
 use rime_ptx::codegen::abi::{CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z};
 use rime_ptx::cubin::{audit_sass, inspect_cubin};
-use rime_ptx::ptxas::{assemble_ptx, fingerprint_ptxas};
+use rime_ptx::ptxas::{assemble_ptx, fingerprint_ptxas, ptxas_flags};
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
@@ -291,19 +291,21 @@ fn assemble_and_inspect<'py>(
         &extra_flags,
     )
     .map_err(val_err)?;
+    let flags = ptxas_flags(sm, &extra_flags).map_err(val_err)?;
+    let assembler = fingerprint_ptxas(Path::new(ptxas_path), &flags).map_err(val_err)?;
 
     let out = PyDict::new(py);
     out.set_item("target_sm", assembled.target_sm.to_string())?;
     out.set_item("cubin", PyBytes::new(py, &assembled.cubin))?;
     out.set_item("cubin_blake3", to_hex(&assembled.cubin_blake3))?;
     out.set_item("elf_flags", assembled.info.elf_flags)?;
-    out.set_item("assembler_version", assembled.assembler.version)?;
-    out.set_item("assembler_build_id", assembled.assembler.build_id.clone())?;
+    out.set_item("assembler_version", assembler.version)?;
+    out.set_item("assembler_build_id", &assembler.build_id)?;
     out.set_item(
         "assembler_binary_blake3",
-        to_hex(&assembled.assembler.binary_blake3),
+        to_hex(&assembler.binary_blake3),
     )?;
-    out.set_item("assembler_digest", to_hex(&assembled.assembler.digest()))?;
+    out.set_item("assembler_digest", to_hex(&assembler.digest()))?;
 
     let kernels = kernel_cubin_list_to_py(py, &assembled.info.kernels)?;
     out.set_item("kernels", kernels)?;
