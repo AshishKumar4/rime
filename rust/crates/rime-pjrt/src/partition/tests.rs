@@ -2683,9 +2683,9 @@ fn composite_while_copy_in_preserves_origins_and_decode_heads_contract() {
         );
     }
 
-    // 2. Unified decode/staged head contracts: valid `heads=16` passes, mismatched `heads=8` and
+    // 2. Unified decode head contract: valid `heads=16` passes, while mismatched `heads=8` and
     //    malformed/negative `heads=-4` or non-integer `heads="bad"` fail with InvalidArgument
-    //    before `take_apart`, and no-conv staged `key_heads=2` vs `Q[2]=4` fails uniformly.
+    //    before `take_apart`.
     let make_decode = |heads_val: Setting| {
         let mut m = Maker::new(19021);
         let q = m.param(Element::Bf16, &[2, 1, 16, 128]);

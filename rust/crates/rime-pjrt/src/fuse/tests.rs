@@ -7648,6 +7648,7 @@ fn barrier_preserving_forwarding_and_native_recurrent_step_cost() {
                     attrs: vec![
                         ("decay".into(), Setting::Text("none".into())),
                         ("delta_rule".into(), Setting::Bool(delta_rule)),
+                        ("has_state_out".into(), Setting::Bool(true)),
                     ],
                     function: f,
                 }),
