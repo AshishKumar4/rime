@@ -1476,11 +1476,11 @@ impl<'py> Walk<'py> {
             if matches!(self.mode, KeyMode::Ask { .. }) {
                 let payload = if value.is_instance_of::<PyString>() {
                     let kname: String = value.get_type().getattr("__name__")?.extract()?;
-                    let sval: String = value.extract()?;
+                    let vlen = value.len()?;
+                    let sval: String = value.call_method1("__format__", ("",))?.extract()?;
                     format!(
-                        "T2:\0S{}:{kname}\0S{}:{sval}",
+                        "T2:\0S{}:{kname}\0S{vlen}:{sval}",
                         kname.chars().count(),
-                        sval.chars().count()
                     )
                 } else if value.is_instance_of::<PyInt>() {
                     let ival: String = self

@@ -29,6 +29,25 @@ class Opaque:
     pass
 
 
+def _saved_enum_payload(member) -> bytes:
+    """Independent reference matching Dew `_stated._plain_check(_keys.parameter_key(member))`."""
+    if isinstance(member, str):
+        kn = type(member).__name__
+        return f"T2:\0S{len(kn)}:{kn}\0S{len(member)}:{member}".encode()
+    if isinstance(member, int):
+        return f"T2:\0S3:int\0I{int(member)}".encode()
+    if isinstance(member, float):
+        h = float(member).hex()
+        return f"T2:\0S5:float\0S{len(h)}:{h}".encode()
+    if isinstance(member, complex):
+        rh, ih = member.real.hex(), member.imag.hex()
+        return f"T3:\0S7:complex\0S{len(rh)}:{rh}\0S{len(ih)}:{ih}".encode()
+    kind = type(member)
+    dotted = f"{kind.__module__}.{kind.__qualname__}"
+    tail = "N" if member.name is None else f"S{len(member.name)}:{member.name}"
+    return f"T3:\0S4:enum\0S{len(dotted)}:{dotted}\0{tail}".encode()
+
+
 def named(value, at, entry):
     """States a class by its name, `Opaque` as a leaf, and nothing else."""
     if isinstance(value, type):
@@ -403,6 +422,9 @@ def test_canonical_parameter_key_and_plain_key_cover_enums_dataclasses_cycles_an
     class CodeStr(enum.StrEnum):
         HI = "hi"
 
+    class ModeStrMixin(str, enum.Enum):
+        FAST = "fast"
+
     class CodeFloat(float, enum.Enum):
         HALF = 0.5
 
@@ -413,27 +435,14 @@ def test_canonical_parameter_key_and_plain_key_cover_enums_dataclasses_cycles_an
     of0 = OtherFlags(0)
     pf0 = PlainFlag(0)
     assert f0.name is None and f2.name is None and fab.name == "A|B" and pf0.name is None
+    assert len(ModeStrMixin.FAST) == 4 and f"{ModeStrMixin.FAST}" == "ModeStrMixin.FAST"
 
-    def expected_enum_payload(member) -> bytes:
-        if isinstance(member, str):
-            kn, sv = type(member).__name__, str(member)
-            return f"T2:\0S{len(kn)}:{kn}\0S{len(sv)}:{sv}".encode()
-        if isinstance(member, int):
-            return f"T2:\0S3:int\0I{int(member)}".encode()
-        if isinstance(member, float):
-            h = float(member).hex()
-            return f"T2:\0S5:float\0S{len(h)}:{h}".encode()
-        if isinstance(member, complex):
-            rh, ih = member.real.hex(), member.imag.hex()
-            return f"T3:\0S7:complex\0S{len(rh)}:{rh}\0S{len(ih)}:{ih}".encode()
-        kind = type(member)
-        dotted = f"{kind.__module__}.{kind.__qualname__}"
-        tail = "N" if member.name is None else f"S{len(member.name)}:{member.name}"
-        return f"T3:\0S4:enum\0S{len(dotted)}:{dotted}\0{tail}".encode()
-
-    for member in (Color.RED, f0, f1, f2, fab, of0, pf0, CodeInt.ONE, CodeStr.HI, CodeFloat.HALF, CodeComplex.UNIT):
+    for member in (
+        Color.RED, f0, f1, f2, fab, of0, pf0, CodeInt.ONE, CodeStr.HI, ModeStrMixin.FAST,
+        CodeFloat.HALF, CodeComplex.UNIT,
+    ):
         s = rime.CanonSession()
-        root = s.alloc_node(K.NATIVE, expected_enum_payload(member))
+        root = s.alloc_node(K.NATIVE, _saved_enum_payload(member))
         assert w.digest(member, "v", ROOT)[0] == s.finalize(root)[0], f"enum payload mismatch for {member!r}"
     # Distinct unnamed IntFlag values stay distinct in both `StatedWalk` (`I0` vs `I4`) and `plain_key`.
     assert len({w.digest(x, "v", ROOT)[0] for x in (f0, f1, f2, fab, 0, 4)}) == 6
@@ -619,28 +628,15 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
     class SavedStrEnum(enum.StrEnum):
         MODE = "fast"
 
+    class SavedStrMixin(str, enum.Enum):
+        FAST = "fast"
+
     class SavedIntEnum(enum.IntEnum):
         TWO = 2
 
     def ask_saved_form(value, at, entry, *, placed: bool, here: bool):
         if isinstance(value, enum.Enum):
-            if isinstance(value, str):
-                kn, sv = type(value).__name__, str(value)
-                payload = f"T2:\0S{len(kn)}:{kn}\0S{len(sv)}:{sv}"
-            elif isinstance(value, int):
-                payload = f"T2:\0S3:int\0I{int(value)}"
-            elif isinstance(value, float):
-                h = float(value).hex()
-                payload = f"T2:\0S5:float\0S{len(h)}:{h}"
-            elif isinstance(value, complex):
-                rh, ih = value.real.hex(), value.imag.hex()
-                payload = f"T3:\0S7:complex\0S{len(rh)}:{rh}\0S{len(ih)}:{ih}"
-            else:
-                kind = type(value)
-                dotted = f"{kind.__module__}.{kind.__qualname__}"
-                tail = "N" if value.name is None else f"S{len(value.name)}:{value.name}"
-                payload = f"T3:\0S4:enum\0S{len(dotted)}:{dotted}\0{tail}"
-            return rime.StatedLeaf(K.NATIVE, payload.encode())
+            return rime.StatedLeaf(K.NATIVE, _saved_enum_payload(value))
         if isinstance(value, jax.Array):
             weak = b"\x01" if jax.typeof(value).weak_type else b"\x00"
             if jnp.issubdtype(value.dtype, jax.dtypes.prng_key):
@@ -667,6 +663,7 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
         SavedFlags(0),
         SavedFlags(4),
         SavedStrEnum.MODE,
+        SavedStrMixin.FAST,
         SavedIntEnum.TWO,
         jax.lax.Precision.HIGHEST,
         jnp.arange(4.0),
