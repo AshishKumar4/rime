@@ -242,24 +242,6 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
                     "f32"
                 }),
             }),
-            Stage4FamilyPlan::Recurrence {
-                stage,
-                decay,
-                dtype,
-                ..
-            } => {
-                let arithmetic = if rime_ptx::codegen::recurrence::recurrence_stage_uses_direct_pkd_intra_gram(
-                    stage, decay,
-                ) {
-                    "f32"
-                } else {
-                    mma_dtype_arithmetic(dtype)
-                };
-                Some(PlanDescription {
-                    family: "recurrence",
-                    arithmetic: Some(arithmetic),
-                })
-            }
         }
     } else if inner.starts_with(crate::stage4_attention::MAGIC_STAGE4_ATTENTION_PLAN) {
         let plan = Stage4AttentionPlan::decode(inner).ok()?;

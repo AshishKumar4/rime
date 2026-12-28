@@ -11,8 +11,7 @@ import Rime.Ptx.Storage
 Unbounded Lean 4 proofs over all 4 Aeneas-extracted certifying planners and validators in
 `rime_ptx::codegen::recurrence::plan` (zero `sorry`, zero extra axioms):
 - `validate_chunked_recurrence_tiles_spec`: exact family, dtype, decay, tile bounds, and
-  dtype-specific K-alignment legality (`ChunkedFamilyTilesOk`), shared identically between
-  `derive_recurrence_plan` and `RecurrenceCodegenSpec::to_isa_request`.
+  dtype-specific K-alignment legality (`ChunkedFamilyTilesOk`), `derive_recurrence_plan`'s.
 - `derive_chunked_recurrence_resources_spec`: exact layout-size SMEM lower bound
   (`chunkedSmemBytesMin`), Blackwell TMEM sufficiency (`chunkedTmemMin ≤ tmem_columns ≤ 512`),
   a CTA of whole warps, and `ChunkedFamilyTilesOk`.
@@ -1159,8 +1158,7 @@ private theorem family_tiles_spec (cfg : codegen.recurrence.plan.ChunkedRecurren
         | Ok t => rw [← hs]; exact hfin t hr (fun _ => ⟨hs, htm128⟩)
 
 /-- `validate_chunked_recurrence_tiles`: where it accepts a config, its stages are `1 ..= 8` and its stage's tile is
-one its family's MMA takes in its dtype (`ChunkedFamilyTilesOk`), the tile shared with
-`RecurrenceCodegenSpec::to_isa_request`. -/
+one its family's MMA takes in its dtype (`ChunkedFamilyTilesOk`). -/
 @[step]
 theorem validate_chunked_recurrence_tiles_spec
     (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :
@@ -1486,7 +1484,7 @@ private theorem chunked_threads_spec (family : codegen.legalize.NvidiaIsaFamily)
 
 /-- `derive_chunked_recurrence_resources` never panics and certifies exact `ChunkedFamilyTilesOk`,
 exact `chunkedSmemBytesMin`, exact Blackwell TMEM sufficiency `chunkedTmemMin ≤ tmem_columns ≤ 512`,
-and a CTA of whole warps (shared single source of truth with `RecurrenceCodegenSpec`). -/
+and a CTA of whole warps. -/
 @[step]
 theorem derive_chunked_recurrence_resources_spec
     (cfg : codegen.recurrence.plan.ChunkedRecurrenceConfig) :

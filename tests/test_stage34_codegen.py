@@ -444,25 +444,14 @@ def test_stage4_packed_fp4_tma_and_all_families_ptx_generation() -> None:
             [],
         )
 
-    # Attention forward + backward + F4 FP16 per-key-dim intra_chunk_solve emit cleanly.
+    # Attention forward + backward emit cleanly.
     attn_fwd = rime.codegen_emit_attention_ptx(
         "rime_attn_fwd_sm100", "sm_100a", direction="forward", dtype="bf16"
     )
     attn_bwd = rime.codegen_emit_attention_ptx(
         "rime_attn_bwd_sm100", "sm_100a", direction="backward", dtype="bf16"
     )
-    rec_pkd_f16 = rime.codegen_emit_recurrence_ptx(
-        "rime_rec_intra_pkd_f16_sm100",
-        "sm_100a",
-        stage="intra_chunk_solve",
-        decay="per_key_dim",
-        delta_rule=True,
-        dtype="f16",
-        chunk_size=64,
-        key_dim=64,
-        value_block=64,
-    )
-    for gen in (attn_fwd, attn_bwd, rec_pkd_f16):
+    for gen in (attn_fwd, attn_bwd):
         assert ".visible .entry" in gen["ptx_text"]
         assert len(gen["abi_spec"]) > 0
         assert (
@@ -1187,9 +1176,9 @@ def unemitted(walk: dict) -> dict:
 
 
 def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> None:
-    # Canonical lowercase swizzle + plan -> emit chunked recurrence round-trip across SMs,
-    # including coherent unpinned C=64 matching chunk_bwd, explicit requested_chunk_size=128,
-    # and asymmetric K/V TMA swizzles.
+    # Canonical lowercase swizzle of chunked recurrence plans across SMs, including coherent
+    # unpinned C=64 matching chunk_bwd, explicit requested_chunk_size=128, and asymmetric K/V TMA
+    # swizzles.
     for sm, stage, seq_len, dk, dv, req_c, exp_c, exp_swz, exp_vswz in (
         ("sm_103a", "chunk_intra", 2048, 128, 128, 0, 64, "b128", "b128"),
         ("sm_103a", "chunk_intra", 2048, 128, 128, 128, 128, "b128", "b128"),
@@ -1212,25 +1201,6 @@ def test_stage4_recurrence_step_bwd_and_conv1d_direct_ptx_codegen_and_abi() -> N
             assert plan_rec["v_outer_box"] == 128
         assert seq_len % plan_rec["chunk_size"] == 0
         assert dv % plan_rec["value_block"] == 0
-        stage_name = {
-            "chunk_intra": "intra_chunk_solve",
-            "chunk_state": "inter_chunk_state",
-            "chunk_out": "chunk_output",
-        }[stage]
-        rec_gen = rime.codegen_emit_recurrence_ptx(
-            f"rime_rec_rt_{sm}_{stage}_{seq_len}_{dv}",
-            sm,
-            stage=stage_name,
-            decay="per_key_dim",
-            dtype="bf16",
-            chunk_size=plan_rec["chunk_size"],
-            key_dim=plan_rec["key_dim"],
-            value_block=plan_rec["value_block"],
-            stages=plan_rec["stages"],
-            swizzle=plan_rec["swizzle"],
-        )
-        assert rec_gen["smem_bytes"] == plan_rec["smem_bytes"]
-        assert rec_gen["tmem_columns"] == plan_rec["tmem_columns"]
 
     # Explicit scope enforcement (verdict `{admitted: False, reason: ...}`) & arbitrary long-tap conv1d (W=31).
     for bad_rec in (

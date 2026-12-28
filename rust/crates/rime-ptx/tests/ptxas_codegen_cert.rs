@@ -39,10 +39,9 @@ use rime_ptx::codegen::recurrence::walk::{
     ChannelWalkSpec, WalkKind, WalkSlots, emit_channel_walk_with_facts,
 };
 use rime_ptx::codegen::recurrence::{
-    ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, RecurrenceCodegenSpec,
-    RecurrenceKernelKind, RecurrencePlanRequest, RecurrenceStage, RecurrenceStepSpec,
-    emit_depthwise_conv1d_bwd_ptx, emit_depthwise_conv1d_fwd_ptx, emit_recurrence_bwd_ptx,
-    emit_recurrence_chunk_bwd_dq_dh_ptx, emit_recurrence_chunk_bwd_wy_key_ptx, emit_recurrence_ptx,
+    ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, RecurrenceKernelKind,
+    RecurrencePlanRequest, RecurrenceStepSpec, emit_depthwise_conv1d_bwd_ptx, emit_depthwise_conv1d_fwd_ptx,
+    emit_recurrence_bwd_ptx, emit_recurrence_chunk_bwd_dq_dh_ptx, emit_recurrence_chunk_bwd_wy_key_ptx,
     emit_recurrence_step_pool_ptx, emit_recurrence_step_ptx,
 };
 use rime_ptx::codegen::reduction::{
@@ -2028,45 +2027,6 @@ fn certify_recurrence(ptxas: &Path, version: Version) -> Report {
         for launch in walk.launches {
             let kernel = launch.kernel;
             check_clean_cubin("selective_fork_bwd", &kernel, sm, &kernel.symbol, ptxas, &scratch, &mut report);
-        }
-        let swz = if matches!(sm, TargetSm::Sm80 | TargetSm::Sm86) {
-            SwizzleMode::None
-        } else {
-            SwizzleMode::B128
-        };
-        for (stage_tag, stage, decay, dt) in [
-            ("intra_pkd_bf16", RecurrenceStage::IntraChunkSolve, DecayKind::PerKeyDim, MmaDType::Bf16),
-            ("intra_pkd_f16", RecurrenceStage::IntraChunkSolve, DecayKind::PerKeyDim, MmaDType::F16),
-            ("intra_ph_bf16", RecurrenceStage::IntraChunkSolve, DecayKind::PerHead, MmaDType::Bf16),
-            ("inter", RecurrenceStage::InterChunkState, DecayKind::PerHead, MmaDType::Bf16),
-            ("out", RecurrenceStage::ChunkOutput, DecayKind::PerHead, MmaDType::Bf16),
-            ("out_pkd", RecurrenceStage::ChunkOutput, DecayKind::PerKeyDim, MmaDType::Bf16),
-        ] {
-            let label = format!("rec_{stage_tag}_{}", sm.ptx_arch_name().unwrap());
-            let spec = RecurrenceCodegenSpec {
-                symbol: format!("rime_{label}"),
-                target_sm: sm,
-                stage,
-                decay,
-                delta_rule: true,
-                dtype: dt,
-                chunk_size: 64,
-                key_dim: 64,
-                value_block: 64,
-                stages: 2,
-                uses_pdl: matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a),
-                swizzle: swz,
-            };
-            let generated = emit_recurrence_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
-            check_clean_cubin(
-                &label,
-                &generated,
-                sm,
-                &spec.symbol,
-                ptxas,
-                &scratch,
-                &mut report,
-            );
         }
     }
     report
@@ -4841,32 +4801,6 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             );
         }
 
-        // Asymmetric V-swizzle & unpadded T=192 chunked recurrence certs on Blackwell DC.
-        if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
-            for (tag, stage, c, dk, vb, swz) in [
-                ("rec_s4_intra_t192_c64_dk128", RecurrenceStage::IntraChunkSolve, 64u32, 128u32, 128u32, SwizzleMode::B128),
-                ("rec_s4_intra_dk128_dv32", RecurrenceStage::IntraChunkSolve, 128, 128, 32, SwizzleMode::B128),
-                ("rec_s4_state_dk128_dv8", RecurrenceStage::InterChunkState, 64, 128, 8, SwizzleMode::B128),
-                ("rec_s4_out_dk384_dv64", RecurrenceStage::ChunkOutput, 64, 384, 64, SwizzleMode::B128),
-            ] {
-                let g = emit_recurrence_ptx(&RecurrenceCodegenSpec {
-                    symbol: format!("{tag}_{}", sm.ptx_arch_name().unwrap()),
-                    target_sm: sm,
-                    stage,
-                    decay: DecayKind::PerHead,
-                    delta_rule: true,
-                    dtype: MmaDType::Bf16,
-                    chunk_size: c,
-                    key_dim: dk,
-                    value_block: vb,
-                    stages: 2,
-                    uses_pdl: pdl,
-                    swizzle: swz,
-                })
-                .unwrap();
-                check_clean_cubin(tag, &g, sm, &g.module.kernels[0].name, ptxas, &scratch, &mut report);
-            }
-        }
     }
     report
 }

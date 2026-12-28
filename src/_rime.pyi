@@ -2519,20 +2519,6 @@ def codegen_emit_attention_ptx(
     output_only: bool = False,
     key_id_heads: int | None = None,
 ) -> GeneratedKernelDict: ...
-def codegen_emit_recurrence_ptx(
-    symbol: str,
-    target_sm: str,
-    stage: str = "inter_chunk_state",
-    decay: str = "per_head",
-    delta_rule: bool = True,
-    dtype: str = "bf16",
-    chunk_size: int = 64,
-    key_dim: int = 64,
-    value_block: int = 64,
-    stages: int = 2,
-    uses_pdl: bool = False,
-    swizzle: str = "b128",
-) -> GeneratedKernelDict: ...
 def codegen_emit_reduction_ptx(
     target_sm: str,
     kind: str = "rmsnorm",
