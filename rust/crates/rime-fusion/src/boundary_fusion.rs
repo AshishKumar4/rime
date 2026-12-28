@@ -220,7 +220,7 @@ pub fn fuse_product_boundaries(
             record_admitted(rep, admit, claimed, &mut out);
             continue;
         }
-        if matches!(node.op, Op::Binary(BinaryOp::Mul)) {
+        if options.recognize_patterns && matches!(node.op, Op::Binary(BinaryOp::Mul)) {
             let rep = try_fuse_raw_swiglu_gemm_and_quant(
                 graph, index, target, options, claimed, node.id,
             );
@@ -936,6 +936,7 @@ fn finalize_gemm_swiglu_and_quant(
     b_kn: bool,
     swiglu_fused: bool,
     swiglu_accurate: bool,
+    hook_program: Option<String>,
     post_val: ValueId,
     post_cols: u64,
     mut replaced_nodes: Vec<NodeId>,
@@ -1012,11 +1013,13 @@ fn finalize_gemm_swiglu_and_quant(
     mm_adj.controls.push_attrs(&mut attrs, mm_adj.grouped.is_some());
     if swiglu_fused {
         attrs.push(("epilogue".to_owned(), AttrVal::Str("swiglu".to_owned())));
-        // `stage4_gemm.rs:427`: `round_pre_act` applies only to f32/bf16/f16 outputs (not block-quant
-        // `mxfp8`/`nvfp4` outputs, which quantize directly from the epilogue's f32 registers).
-        if output_dtype_str.is_none()
+        if let Some(hook_text) = hook_program {
+            attrs.push(("hook".to_owned(), AttrVal::Str(hook_text)));
+        } else if output_dtype_str.is_none()
             && matches!(graph.value_shape(mm_adj.out_val).dtype, Dtype::Bf16 | Dtype::F16)
         {
+            // `stage4_gemm.rs:427`: `round_pre_act` applies only to f32/bf16/f16 outputs (not block-quant
+            // `mxfp8`/`nvfp4` outputs, which quantize directly from the epilogue's f32 registers).
             attrs.push(("round_pre_act".to_owned(), AttrVal::Bool(true)));
         }
     }
@@ -1137,6 +1140,7 @@ fn try_fuse_gemm_swiglu_and_quant(
         b_kn,
         swiglu_id.is_some(),
         swiglu_accurate,
+        None,
         post_val,
         post_cols,
         replaced_nodes,
@@ -1154,7 +1158,7 @@ struct ApartSwigluCandidate {
     out_val: ValueId,
     swiglu_nodes: Vec<NodeId>,
     accurate: bool,
-    allow_f32_narrow: bool,
+    raw: bool,
 }
 
 fn swiglu_output_dtype_ok(dot_out_dt: Dtype, out_dt: Dtype, allow_f32_narrow: bool) -> bool {
@@ -1181,6 +1185,43 @@ fn internal_results_contained(
                 .iter()
                 .all(|&r| r == out_val || !index.escapes(r, &rep_set))
     })
+}
+
+/// Compiles a raw gated SwiGLU HLO subgraph into a 2-lane `hooks::Program` (`lane 0 = gate`,
+/// `lane 1 = up`) so GEMM/GMM epilogue fusion rounds strictly where the HLO does (never inserting
+/// `round_pre_act`'s extra intermediate `silu(gate)` rounding).
+#[allow(clippy::too_many_arguments)]
+fn compile_raw_swiglu_hook(
+    graph: &Graph,
+    index: &GraphIndex,
+    rows: u64,
+    cols: u64,
+    lane_seeds: [ValueId; 2],
+    extra_views: &[&[NodeId]],
+    swiglu_nodes: &[NodeId],
+    out_val: ValueId,
+) -> Option<String> {
+    let mut hook_nodes: Vec<NodeId> = Vec::with_capacity(
+        swiglu_nodes.len() + extra_views.iter().map(|vs| vs.len()).sum::<usize>(),
+    );
+    for vs in extra_views {
+        hook_nodes.extend_from_slice(vs);
+    }
+    hook_nodes.extend_from_slice(swiglu_nodes);
+    hook_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+    hook_nodes.dedup();
+    let grid = TileGrid { rows, cols, row_dims: vec![rows] };
+    let compiled = compile_hook_subgraph(
+        graph,
+        index,
+        &grid,
+        &lane_seeds,
+        &hook_nodes,
+        &[out_val],
+        true,
+    )?;
+    (compiled.sides.is_empty() && compiled.outputs.len() == 1)
+        .then(|| compiled.program.canonical())
 }
 
 /// Fuses two split gate/up matmuls (`A @ W_gate` and `A @ W_up`) feeding `rime.swiglu(layout="apart")`
@@ -1214,14 +1255,15 @@ fn try_fuse_apart_gemm_swiglu_and_quant(
             out_val: sw_node.results[0],
             swiglu_nodes: vec![swiglu_id],
             accurate: sw_acc,
-            allow_f32_narrow: false,
+            raw: false,
         },
     )
 }
 
 /// Matches raw `silu(gate) * up` (+ optional `f32 -> bf16|f16` narrowing downcast) feeding off
 /// either a single packed matmul (`Slice(0..N)`, `Slice(N..2N)`) or two split gate/up matmuls
-/// (`A @ W_gate`, `A @ W_up`) into one `epilogue="swiglu"` `rime.gemm` or `rime.grouped_gmm`.
+/// (`A @ W_gate`, `A @ W_up`) into one hooked 2-lane `epilogue="swiglu"` `rime.gemm` or
+/// `rime.grouped_gmm`.
 #[allow(clippy::too_many_arguments)]
 fn try_fuse_raw_swiglu_gemm_and_quant(
     graph: &Graph,
@@ -1252,7 +1294,7 @@ fn try_fuse_raw_swiglu_gemm_and_quant(
             out_val: raw.out_val,
             swiglu_nodes: raw.nodes,
             accurate: options.accurate,
-            allow_f32_narrow: true,
+            raw: true,
         },
     )
 }
@@ -1298,6 +1340,17 @@ fn try_fuse_packed_raw_swiglu_gemm(
         return None;
     }
 
+    let hook_text = compile_raw_swiglu_hook(
+        graph,
+        index,
+        mm_adj.m,
+        post_cols,
+        [graph.node(s0).results[0], graph.node(s1).results[0]],
+        &[],
+        &raw.nodes,
+        raw.out_val,
+    )?;
+
     let quant_match = if sw_sh.dtype == Dtype::F32 {
         match_post_gemm_block_quantize(
             graph,
@@ -1331,6 +1384,7 @@ fn try_fuse_packed_raw_swiglu_gemm(
         b_kn,
         true,
         options.accurate,
+        Some(hook_text),
         raw.out_val,
         post_cols,
         replaced_nodes,
@@ -1383,7 +1437,7 @@ fn try_fuse_apart_gemm_swiglu_candidate(
     }
     let sw_res = cand.out_val;
     let sw_sh = graph.value_shape(sw_res);
-    if !swiglu_output_dtype_ok(dot_out_dt, sw_sh.dtype, cand.allow_f32_narrow)
+    if !swiglu_output_dtype_ok(dot_out_dt, sw_sh.dtype, cand.raw)
         || sw_sh.dims.last() != Some(&mm_gate.n)
         || sw_sh.num_elements() != mm_gate.m.checked_mul(mm_gate.n)
     {
@@ -1391,12 +1445,27 @@ fn try_fuse_apart_gemm_swiglu_candidate(
     }
 
     let mut replaced_nodes = vec![dot_gate, dot_up];
-    replaced_nodes.extend(cand.swiglu_nodes);
+    replaced_nodes.extend(&cand.swiglu_nodes);
     replaced_nodes.extend(&gate_views);
     replaced_nodes.extend(&up_views);
     if !internal_results_contained(graph, index, claimed, &replaced_nodes, sw_res) {
         return None;
     }
+
+    let hook_program = if cand.raw {
+        Some(compile_raw_swiglu_hook(
+            graph,
+            index,
+            mm_gate.m,
+            mm_gate.n,
+            [mm_gate.out_val, mm_up.out_val],
+            &[&gate_views, &up_views],
+            &cand.swiglu_nodes,
+            sw_res,
+        )?)
+    } else {
+        None
+    };
 
     let grouped = mm_gate.grouped.is_some();
     let (bg_u, bg_kn_u, bg_tr, bg_bytes) =
@@ -1442,6 +1511,7 @@ fn try_fuse_apart_gemm_swiglu_candidate(
         b_kn,
         true,
         cand.accurate,
+        hook_program,
         sw_res,
         mm_gate.n,
         replaced_nodes,
@@ -1781,7 +1851,7 @@ fn match_gate_act_core(
             None
         }
         _ => {
-            if let Some((g, sn)) = match_sigmoid_val(graph, index, claimed, val) {
+            if let Some((g, sn)) = crate::recognize::match_sigmoid(graph, index, claimed, val) {
                 return Some(("sigmoid", g, sn));
             }
             if let Some((g, spn)) = match_softplus_val(graph, index, claimed, val) {
@@ -1790,41 +1860,6 @@ fn match_gate_act_core(
             None
         }
     }
-}
-
-fn match_sigmoid_val(
-    graph: &Graph,
-    index: &GraphIndex,
-    claimed: &HashSet<NodeId>,
-    val: ValueId,
-) -> Option<(ValueId, Vec<NodeId>)> {
-    let (nid, _) = index.producer_of(val)?;
-    if claimed.contains(&nid) {
-        return None;
-    }
-    let node = graph.node(nid);
-    if matches!(node.op, Op::Unary(UnaryOp::Sigmoid)) {
-        return Some((node.operands[0], vec![nid]));
-    }
-    // `1 / (1 + exp(-x))`
-    let denom = if matches!(node.op, Op::Unary(UnaryOp::Recip)) {
-        node.operands[0]
-    } else if matches!(node.op, Op::Binary(BinaryOp::Div))
-        && index.scalar_const(graph, node.operands[0]).and_then(|c| c.as_f64()) == Some(1.0)
-    {
-        node.operands[1]
-    } else {
-        return None;
-    };
-    let (x, mut nodes) = crate::recognize::match_one_plus_exp(
-        graph,
-        index,
-        claimed,
-        denom,
-        crate::recognize::ExpSign::Negated,
-    )?;
-    nodes.push(nid);
-    Some((x, nodes))
 }
 
 fn match_softplus_val(
@@ -4190,22 +4225,27 @@ mod tests {
             }
         };
 
-        // 1. Split `Dot(F32)` -> raw `silu(g) * u` -> `Convert(Bf16)` fuses into one
-        //    `rime.gemm(b_parts=2, epilogue="swiglu")` with `round_pre_act` unset (`false`),
-        //    `Dot(Bf16)` -> upcast -> raw SwiGLU -> `Convert(Bf16)` sets `round_pre_act=true`,
-        //    and an escaping gate refuses `b_parts=2` fusion so the saved pre-activation stays live.
-        let build_split = |dot_dt: Dtype, escape_gate: bool| {
+        // 1. Split `Dot(F32)` and `Dot(Bf16)` -> raw `silu(g) * u` -> `Convert(Bf16)` fuse into
+        //    one `rime.gemm(b_parts=2, epilogue="swiglu", hook=...)` with NO `round_pre_act`: the
+        //    2-lane hook preserves the exact HLO rounding sequence (rounding `lane 0`/`lane 1`
+        //    only when dot outputs were `Bf16`, never rounding intermediate `silu(g)`).
+        //    An escaping gate or `recognize_patterns=false` refuses raw SwiGLU fusion.
+        let make_split_dots = |dot_dt: Dtype| {
             let mut g = Graph::default();
             let a = g.add_param(0, Shape::new(Dtype::Bf16, [128, 256]));
             let wg = g.add_param(1, Shape::new(Dtype::Bf16, [256, 256]));
             let wu = g.add_param(2, Shape::new(Dtype::Bf16, [256, 256]));
             let dg = g.add_node(Op::Dot(dot_kn.clone()), vec![a, wg], vec![Shape::new(dot_dt, [128, 256])])[0];
             let du = g.add_node(Op::Dot(dot_kn.clone()), vec![a, wu], vec![Shape::new(dot_dt, [128, 256])])[0];
+            (g, dg, du)
+        };
+        let build_split = |dot_dt: Dtype, escape_gate: bool| {
+            let (mut g, dg, du) = make_split_dots(dot_dt);
             let out = add_raw_swiglu(&mut g, dg, du, dot_dt, true);
             g.outputs = if escape_gate { vec![out, dg] } else { vec![out] };
             (g, out)
         };
-        for (dot_dt, expect_rpa) in [(Dtype::F32, None), (Dtype::Bf16, Some(true))] {
+        for (dot_dt, expect_seed_round) in [(Dtype::F32, false), (Dtype::Bf16, true)] {
             let (g, out) = build_split(dot_dt, false);
             let plan = rewrite_graph(&g, b300_facts(), &RewriteOptions::default());
             assert_eq!(plan.replacements.len(), 1, "dot_dt={dot_dt:?}: {plan:?}");
@@ -4213,7 +4253,20 @@ mod tests {
             assert_eq!(rep.composite_name, "rime.gemm");
             assert_eq!(attr_i64(&rep.attrs, "b_parts"), Some(2));
             assert_eq!(attr_str(&rep.attrs, "epilogue"), Some("swiglu"));
-            assert_eq!(attr_bool(&rep.attrs, "round_pre_act"), expect_rpa);
+            assert_eq!(attr_bool(&rep.attrs, "round_pre_act"), None);
+            let hook = rime_ptx::codegen::hooks::Program::parse(
+                attr_str(&rep.attrs, "hook").expect("raw swiglu must emit 2-lane hook"),
+            )
+            .expect("valid hook");
+            assert_eq!(hook.lanes(), 2);
+            assert_eq!(
+                hook.reads_lane_rounded_alone(0, rime_ptx::codegen::hooks::Dtype::Bf16),
+                expect_seed_round
+            );
+            assert_eq!(
+                hook.reads_lane_rounded_alone(1, rime_ptx::codegen::hooks::Dtype::Bf16),
+                expect_seed_round
+            );
             assert_eq!(rep.results[0].value, Some(out));
             assert_eq!(rep.results[0].dtype, Dtype::Bf16);
         }
@@ -4224,38 +4277,77 @@ mod tests {
                 !plan.replacements.iter().any(|r| attr_str(&r.attrs, "epilogue") == Some("swiglu")),
                 "escaping gate must refuse fused swiglu epilogue: {plan:?}"
             );
+            let (g_no_rec, _) = build_split(Dtype::F32, false);
+            let no_rec = RewriteOptions { recognize_patterns: false, ..RewriteOptions::default() };
+            let plan_no_rec = rewrite_graph(&g_no_rec, b300_facts(), &no_rec);
+            assert!(
+                !plan_no_rec.replacements.iter().any(|r| attr_str(&r.attrs, "epilogue") == Some("swiglu")),
+                "recognize_patterns=false must skip raw swiglu boundary fusion: {plan_no_rec:?}"
+            );
         }
 
-        // 2. Packed `Dot(F32, [128, 512])` -> half-slices -> raw `silu(g) * u` -> `Convert(Bf16)`
-        //    fuses into one `rime.gemm(epilogue="swiglu")` with `round_pre_act` unset.
-        {
+        // 2. Packed `Dot(F32|Bf16, [128, 512])` -> half-slices -> raw `silu(g) * u` -> `Convert(Bf16)`
+        //    fuses into one hooked 2-lane `rime.gemm(epilogue="swiglu")` with `round_pre_act` unset.
+        for (dot_dt, expect_seed_round) in [(Dtype::F32, false), (Dtype::Bf16, true)] {
             let mut g = Graph::default();
             let a = g.add_param(0, Shape::new(Dtype::Bf16, [128, 256]));
             let wp = g.add_param(1, Shape::new(Dtype::Bf16, [256, 512]));
-            let dp = g.add_node(Op::Dot(dot_kn), vec![a, wp], vec![Shape::new(Dtype::F32, [128, 512])])[0];
+            let dp = g.add_node(Op::Dot(dot_kn.clone()), vec![a, wp], vec![Shape::new(dot_dt, [128, 512])])[0];
             let s0 = g.add_node(
                 Op::Slice { starts: vec![0, 0], limits: vec![128, 256], strides: vec![1, 1] },
                 vec![dp],
-                vec![Shape::new(Dtype::F32, [128, 256])],
+                vec![Shape::new(dot_dt, [128, 256])],
             )[0];
             let s1 = g.add_node(
                 Op::Slice { starts: vec![0, 256], limits: vec![128, 512], strides: vec![1, 1] },
                 vec![dp],
-                vec![Shape::new(Dtype::F32, [128, 256])],
+                vec![Shape::new(dot_dt, [128, 256])],
             )[0];
-            let out = add_raw_swiglu(&mut g, s0, s1, Dtype::F32, true);
+            let out = add_raw_swiglu(&mut g, s0, s1, dot_dt, true);
             g.outputs = vec![out];
 
             let plan = rewrite_graph(&g, b300_facts(), &RewriteOptions::default());
-            assert_eq!(plan.replacements.len(), 1, "packed raw swiglu: {plan:?}");
+            assert_eq!(plan.replacements.len(), 1, "packed raw swiglu dot_dt={dot_dt:?}: {plan:?}");
             let rep = &plan.replacements[0];
             assert_eq!(rep.composite_name, "rime.gemm");
             assert_eq!(attr_i64(&rep.attrs, "b_parts"), None);
             assert_eq!(attr_str(&rep.attrs, "epilogue"), Some("swiglu"));
             assert_eq!(attr_bool(&rep.attrs, "round_pre_act"), None);
+            let hook = rime_ptx::codegen::hooks::Program::parse(
+                attr_str(&rep.attrs, "hook").expect("packed raw swiglu must emit 2-lane hook"),
+            )
+            .expect("valid hook");
+            assert_eq!(hook.lanes(), 2);
+            assert_eq!(
+                hook.reads_lane_rounded_alone(0, rime_ptx::codegen::hooks::Dtype::Bf16),
+                expect_seed_round
+            );
             assert_eq!(rep.operands.len(), 2);
             assert_eq!(rep.results[0].value, Some(out));
             assert_eq!(rep.results[0].dtype, Dtype::Bf16);
+        }
+
+        // 3. Non-unit or NaN numerators in `g * (c / (1 + exp(-g))) * u` must NOT match sigmoid.
+        for bad_num in [1.0000005_f32, f32::NAN] {
+            let (mut g, dg, du) = make_split_dots(Dtype::F32);
+            let ng = g.add_node(Op::Unary(UnaryOp::Neg), vec![dg], vec![Shape::new(Dtype::F32, [128, 256])])[0];
+            let eg = g.add_node(Op::Unary(UnaryOp::Exp), vec![ng], vec![Shape::new(Dtype::F32, [128, 256])])[0];
+            let one = g.add_node(Op::Constant(ScalarConst::from_f32(1.0)), vec![], vec![Shape::new(Dtype::F32, [])])[0];
+            let denom = g.add_node(Op::Binary(BinaryOp::Add), vec![one, eg], vec![Shape::new(Dtype::F32, [128, 256])])[0];
+            let num = g.add_node(Op::Constant(ScalarConst::from_f32(bad_num)), vec![], vec![Shape::new(Dtype::F32, [])])[0];
+            let sig = g.add_node(Op::Binary(BinaryOp::Div), vec![num, denom], vec![Shape::new(Dtype::F32, [128, 256])])[0];
+            let silu = g.add_node(Op::Binary(BinaryOp::Mul), vec![dg, sig], vec![Shape::new(Dtype::F32, [128, 256])])[0];
+            let sw = g.add_node(Op::Binary(BinaryOp::Mul), vec![silu, du], vec![Shape::new(Dtype::F32, [128, 256])])[0];
+            g.outputs = vec![sw];
+
+            let plan = rewrite_graph(&g, b300_facts(), &RewriteOptions::default());
+            assert!(
+                !plan.replacements.iter().any(|r| {
+                    r.composite_name == "rime.swiglu"
+                        || attr_str(&r.attrs, "epilogue") == Some("swiglu")
+                }),
+                "non-unit numerator {bad_num:?} must not match SwiGLU: {plan:?}"
+            );
         }
     }
 }

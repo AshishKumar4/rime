@@ -1046,7 +1046,7 @@ fn match_silu_operand(
     }
 }
 
-fn match_sigmoid(
+pub(crate) fn match_sigmoid(
     graph: &Graph,
     index: &GraphIndex,
     claimed: &HashSet<NodeId>,
@@ -1057,24 +1057,22 @@ fn match_sigmoid(
         return None;
     }
     let node = graph.node(nid);
-    match &node.op {
-        Op::Unary(UnaryOp::Sigmoid) => Some((node.operands[0], vec![nid])),
-        Op::Unary(UnaryOp::Recip) => {
-            let (x, mut ns) = match_one_plus_exp(graph, index, claimed, node.operands[0], ExpSign::Negated)?;
-            ns.push(nid);
-            Some((x, ns))
-        }
-        Op::Binary(BinaryOp::Div) => {
-            let one = index.scalar_const(graph, node.operands[0])?.as_f64()?;
-            if (one - 1.0).abs() > 1e-6 {
-                return None;
-            }
-            let (x, mut ns) = match_one_plus_exp(graph, index, claimed, node.operands[1], ExpSign::Negated)?;
-            ns.push(nid);
-            Some((x, ns))
-        }
-        _ => None,
+    if matches!(node.op, Op::Unary(UnaryOp::Sigmoid)) {
+        return Some((node.operands[0], vec![nid]));
     }
+    // `1 / (1 + exp(-x))` with exact numerator `1.0` (rejecting NaN or non-unit scales).
+    let denom = if matches!(node.op, Op::Unary(UnaryOp::Recip)) {
+        node.operands[0]
+    } else if matches!(node.op, Op::Binary(BinaryOp::Div))
+        && index.scalar_const(graph, node.operands[0]).and_then(|c| c.as_f64()) == Some(1.0)
+    {
+        node.operands[1]
+    } else {
+        return None;
+    };
+    let (x, mut ns) = match_one_plus_exp(graph, index, claimed, denom, ExpSign::Negated)?;
+    ns.push(nid);
+    Some((x, ns))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

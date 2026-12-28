@@ -6539,6 +6539,67 @@ fn moe_grouped_gmm_fusion_and_composed_origin_propagation() {
         assert_eq!(cost.model_flops, Some(0.0));
     }
 
+    // 1b. Exact rounding witness for widened BF16 raw SwiGLU (`gate=1.0`, `up=129/128`):
+    //     F32 `silu(1.0) * (129/128)` rounds once to BF16 `189/256` (`0x3f3d`), whereas
+    //     `round_pre_act=true` would round `silu(1.0)` first and produce `188/256` (`0x3f3c`).
+    //     Both split (`b_parts=2`) and packed (`Slice` halves) raw SwiGLU must fuse into one
+    //     hooked 2-lane `rime.gemm` launch and match Host bit-for-bit at `0x3f3d`.
+    for packed in [false, true] {
+        let mut m = Maker::new(207394);
+        let x = m.param(Element::Bf16, &[128, 128]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(1, 0)], ..Dot::default() };
+        let (gate, up, weights) = if packed {
+            let wp = m.param(Element::Bf16, &[128, 256]);
+            let dp = m.op(0, Op::Dot(dot), &[x, wp], (Element::Bf16, &[128, 256]));
+            let g = m.op(0, Op::Slice { start: vec![0, 0], stride: vec![1, 1] }, &[dp], (Element::Bf16, &[128, 128]));
+            let u = m.op(0, Op::Slice { start: vec![0, 128], stride: vec![1, 1] }, &[dp], (Element::Bf16, &[128, 128]));
+            let mut w_bytes = vec![0u8; 128 * 256 * 2];
+            for c in 0..128 {
+                w_bytes[c * 2..c * 2 + 2].copy_from_slice(&0x3f80u16.to_le_bytes()); // 1.0
+                w_bytes[(128 + c) * 2..(128 + c) * 2 + 2].copy_from_slice(&0x3f81u16.to_le_bytes()); // 129/128
+            }
+            (g, u, vec![w_bytes])
+        } else {
+            let wg = m.param(Element::Bf16, &[128, 128]);
+            let wu = m.param(Element::Bf16, &[128, 128]);
+            let g = m.op(0, Op::Dot(dot.clone()), &[x, wg], (Element::Bf16, &[128, 128]));
+            let u = m.op(0, Op::Dot(dot), &[x, wu], (Element::Bf16, &[128, 128]));
+            let mut wg_bytes = vec![0u8; 128 * 128 * 2];
+            let mut wu_bytes = vec![0u8; 128 * 128 * 2];
+            for c in 0..128 {
+                wg_bytes[c * 2..c * 2 + 2].copy_from_slice(&0x3f80u16.to_le_bytes());
+                wu_bytes[c * 2..c * 2 + 2].copy_from_slice(&0x3f81u16.to_le_bytes());
+            }
+            (g, u, vec![wg_bytes, wu_bytes])
+        };
+        let gf = m.op(0, Op::Convert, &[gate], (Element::F32, &[128, 128]));
+        let uf = m.op(0, Op::Convert, &[up], (Element::F32, &[128, 128]));
+        let sig = m.op(0, Op::Unary(Unary::Logistic), &[gf], (Element::F32, &[128, 128]));
+        let silu = m.op(0, Op::Binary(Binary::Multiply), &[gf, sig], (Element::F32, &[128, 128]));
+        let sw = m.op(0, Op::Binary(Binary::Multiply), &[silu, uf], (Element::F32, &[128, 128]));
+        let out = m.op(0, Op::Convert, &[sw], (Element::Bf16, &[128, 128]));
+
+        let prog = m.returns(&[out]);
+        let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host bf16 raw swiglu");
+        let dev = compile(prog, &Options::default(), &b200).expect("dev bf16 raw swiglu");
+        let mut x_bytes = vec![0u8; 128 * 128 * 2];
+        for r in 0..128 {
+            x_bytes[r * 128 * 2..r * 128 * 2 + 2].copy_from_slice(&0x3f80u16.to_le_bytes());
+        }
+        let mut args = vec![x_bytes];
+        args.extend(weights);
+        let inputs: Held = vec![args];
+        let found = run(&dev, &inputs);
+        let want = run(&host, &inputs);
+        assert_eq!(found, want, "packed={packed}: widened BF16 raw SwiGLU must match Host bit-for-bit");
+        assert!(
+            found[0][0].chunks_exact(2).all(|b| u16::from_le_bytes([b[0], b[1]]) == 0x3f3d),
+            "packed={packed}: expected exact BF16 189/256 (0x3f3d), not 188/256 (0x3f3c)"
+        );
+        assert_eq!(launch_names(&dev), vec!["rime.gemm"], "packed={packed}: expected 1 hooked rime.gemm launch");
+        assert_eq!(dev.workspace, 0, "packed={packed}: expected zero intermediate workspace");
+    }
+
     // 2. MoE `Op::Grouped(Grouped::Input)` (`b_layout="nk"`) `dX_gate + dX_up` -> native in-place
     //    `accumulate=true` with zero loops and zero intermediate workspace.
     {
