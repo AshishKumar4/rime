@@ -27,7 +27,7 @@ use crate::codegen::abi::{
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    GemmEpilogueScales, PlannedGemmKernel, TmaLoadCluster, TileRowSource, derive_gemm_plan_for_layout,
+    GemmEpilogueScales, PlannedGemmKernel, TmaLoadCluster, TileRowSource,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32, emit_epilogue_load_f32,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill, emit_load_block_scale_word,
     emit_load_epilogue_scales, emit_planar_snake_coords, emit_resolve_tile_row, emit_stage_kn_b_tile_to_smem,
@@ -4051,45 +4051,6 @@ pub fn plan_grouped_gmm_called(
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
     let req = spec.req;
-    let admit_gmm = |plan: &GemmLaunchPlan, b_kn_swz: Option<SwizzleMode>| -> Result<(), GemmPlanError> {
-        let ef = if is_weight_only && plan.tmem_columns == 0 {
-            NvidiaIsaFamily::AmpereAdaMmaSync
-        } else {
-            plan.exec_family()
-        };
-        hooks.sums_on(ef, plan.tile_n, req)?;
-        hooks.read_on(!spec.b_kn || b_kn_swz.is_some())?;
-        // A block's own `cp.async` ring (no copying warpgroup beside it, `plan::copies_beside`) drains at each of a CTA's
-        // tiles before it fills for the next: the protocol audit rejects that bubble wherever its launches hold many deep
-        // tiles, which a packed operand's pinned K and blockwise FP8's 128-deep steps give it (row 19773).
-        let own_ring = matches!(ef, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma)
-            && !plan.b_uses_tma
-            && plan.threads_per_block < 256;
-        if own_ring && hooks.packed_depth(req).is_some() {
-            return Err(GemmPlanError::ProgramUnfit);
-        }
-        if own_ring && matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
-            return Err(GemmPlanError::TileUnsupportedOnFamily);
-        }
-        legalize_gemm_isa_request(spec.target_sm, req, *plan, ef, facts)?;
-        Ok(())
-    };
-    let (plan, b_kn_swz) = if is_weight_only {
-        let (plan, b_kn_swz) =
-            derive_gemm_plan_for_layout(req, facts, (spec.b_kn, spec.b_parts), hooks.reads())?;
-        admit_gmm(&plan, b_kn_swz)?;
-        (plan, b_kn_swz)
-    } else {
-        let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_request_for_layout_hooked(
-            req,
-            &facts,
-            (spec.b_kn, spec.b_parts),
-            hooks.reads(),
-            crate::codegen::cost::OperandReadHooks::from_hooks(hooks),
-            admit_gmm,
-        )?;
-        (plan, b_kn_swz)
-    };
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let has_gather = matches!(req.gather_mode, GemmGatherMode::GatheredRows);
     let admit_plan = |plan: &GemmLaunchPlan, b_kn_swz: Option<SwizzleMode>| -> Result<(), GemmPlanError> {

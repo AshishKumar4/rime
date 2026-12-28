@@ -855,8 +855,11 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
 pub enum TmaLoadCluster<'a> {
     /// Standard single-CTA load onto local `shared::cta` mbarrier.
     Local,
-    /// Cluster multicast load onto `.shared::cluster` mbarriers matching `mask`.
+    /// Leader-only cluster multicast load onto `.shared::cluster` mbarriers matching `mask`.
     Multicast(&'a str),
+    /// Symmetric 2-CTA peer-sliced cluster multicast (each CTA rank loads half of B and multicasts
+    /// its slice to both CTAs via `mask`, doubling TMA issue bandwidth).
+    PeerSlicedMulticast { mask: &'a str, rank: &'a str },
     /// Blackwell `cta_group::2` direct-arrive load onto partner-leader `shared::cluster` mbarrier
     /// (PTX §9.7.10.28.5.3; eliminates `pfull_bars` software relay).
     Paired2Cta,
@@ -866,7 +869,7 @@ impl<'a> TmaLoadCluster<'a> {
     pub fn scope_tail(self) -> (&'static str, String) {
         match self {
             Self::Local => ("shared::cta.global.tile.mbarrier::complete_tx::bytes", String::new()),
-            Self::Multicast(mask) => (
+            Self::Multicast(mask) | Self::PeerSlicedMulticast { mask, .. } => (
                 "shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster",
                 format!(", {mask}"),
             ),
@@ -875,6 +878,34 @@ impl<'a> TmaLoadCluster<'a> {
                 String::new(),
             ),
         }
+    }
+}
+
+/// Whether Hopper `2×1` cluster B-multicast can symmetrically peer-slice B across both CTAs
+/// (`Rank 0` loads the first half / gate, `Rank 1` loads the second half / up).
+pub fn hopper_mcast_b_peer_sliced(
+    dtype: MmaDType,
+    b_kn_swz: Option<SwizzleMode>,
+    rows_b: u32,
+    swiglu_b_segments: u32,
+) -> bool {
+    if swiglu_b_segments == 2 {
+        return true;
+    }
+    if swiglu_b_segments != 0 {
+        return false;
+    }
+    if let Some(b_swz) = b_kn_swz {
+        let elem_bytes = match dtype {
+            MmaDType::Tf32 => 4u32,
+            MmaDType::Bf16 | MmaDType::F16 => 2u32,
+            _ => 1u32,
+        };
+        let b_atom_bytes = tma_atom_bytes(dtype, b_swz, rows_b);
+        let b_seg_atoms = (rows_b * elem_bytes).checked_div(b_atom_bytes).unwrap_or(1).max(1);
+        b_seg_atoms >= 2 && b_seg_atoms.is_multiple_of(2)
+    } else {
+        rows_b >= 16 && rows_b.is_multiple_of(2)
     }
 }
 
@@ -915,6 +946,57 @@ pub fn emit_tma_kn_b_atoms(
     let b_atom_smem_bytes = tile_k * b_atom_bytes;
     let segments = if is_gated { 2u32 } else { 1u32 };
 
+    let (scope, tail) = cluster.scope_tail();
+    let emit_atom = |body: &mut Vec<String>, base_reg: &str, off: u32, map: &str| {
+        let dst = if off == 0 { format!("[{base_reg}]") } else { format!("[{base_reg} + {off}]") };
+        let (dim, coords) = if let Some(g) = g_reg {
+            ("3d", format!("{{%r_bcol_u, {k_reg}, {g}}}"))
+        } else {
+            ("2d", format!("{{%r_bcol_u, {k_reg}}}"))
+        };
+        body.push(format!(
+            "cp.async.bulk.tensor.{dim}.{scope} {dst}, [{map}, {coords}], [{bar_reg}]{tail};"
+        ));
+    };
+
+    if let TmaLoadCluster::PeerSlicedMulticast { rank, .. } = cluster {
+        if is_gated {
+            // Rank 0 multicasts gate (`seg = 0`), Rank 1 multicasts up (`seg = 1`).
+            body.push("@!%p_leader bra L_MCAST_B_UP;".into());
+            body.push(format!("mov.u32 %r_bcol_u, {n_reg};"));
+            for atom in 0..b_seg_atoms {
+                if atom > 0 {
+                    body.push(format!("add.u32 %r_bcol_u, %r_bcol_u, {b_atom_elems};"));
+                }
+                emit_atom(body, b_base_reg, atom * b_atom_smem_bytes, tmap_reg);
+            }
+            body.push("bra L_MCAST_B_DONE;".into());
+            body.push("L_MCAST_B_UP:".into());
+            body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_cols};"));
+            for atom in 0..b_seg_atoms {
+                if atom > 0 {
+                    body.push(format!("add.u32 %r_bcol_u, %r_bcol_u, {b_atom_elems};"));
+                }
+                emit_atom(body, b_base_reg, (b_seg_atoms + atom) * b_atom_smem_bytes, up_map);
+            }
+            body.push("L_MCAST_B_DONE:".into());
+            return;
+        }
+        let half_atoms = b_seg_atoms / 2;
+        body.push(format!("mad.lo.u32 %r_bcol_u, {rank}, {}, {n_reg};", half_atoms * b_atom_elems));
+        body.push(format!(
+            "mad.lo.u32 %r_bbase_m, {rank}, {}, {b_base_reg};",
+            half_atoms * b_atom_smem_bytes
+        ));
+        for atom in 0..half_atoms {
+            if atom > 0 {
+                body.push(format!("add.u32 %r_bcol_u, %r_bcol_u, {b_atom_elems};"));
+            }
+            emit_atom(body, "%r_bbase_m", atom * b_atom_smem_bytes, tmap_reg);
+        }
+        return;
+    }
+
     for seg in 0..segments {
         let map = if seg == 0 { tmap_reg } else { up_map };
         if seg == 0 {
@@ -926,17 +1008,7 @@ pub fn emit_tma_kn_b_atoms(
             if atom > 0 {
                 body.push(format!("add.u32 %r_bcol_u, %r_bcol_u, {b_atom_elems};"));
             }
-            let off = (seg * b_seg_atoms + atom) * b_atom_smem_bytes;
-            let dst = if off == 0 { format!("[{b_base_reg}]") } else { format!("[{b_base_reg} + {off}]") };
-            let (dim, coords) = if let Some(g) = g_reg {
-                ("3d", format!("{{%r_bcol_u, {k_reg}, {g}}}"))
-            } else {
-                ("2d", format!("{{%r_bcol_u, {k_reg}}}"))
-            };
-            let (scope, tail) = cluster.scope_tail();
-            body.push(format!(
-                "cp.async.bulk.tensor.{dim}.{scope} {dst}, [{map}, {coords}], [{bar_reg}]{tail};"
-            ));
+            emit_atom(body, b_base_reg, (seg * b_seg_atoms + atom) * b_atom_smem_bytes, map);
         }
     }
 }

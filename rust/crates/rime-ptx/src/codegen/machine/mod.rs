@@ -6935,46 +6935,48 @@ impl<'a> Machine<'a> {
         self.check_aligned(at, 128)?;
         let by = self.agent(c, w, lane, Proxy::Async);
         let pieces = shape.pieces(at);
-        if cta_group_2 {
-            // PTX §9.7.10.28.5.3: `.cta_group::2.shared::cluster` writes into each destination CTA's
-            // local shared memory while delivering `complete_tx` onto the `mapa`-selected partner rank
-            // (non-multicast: `bar_cta`; multicast: `(target / 2) * 2 + (bar_cta % 2)`).
+        // PTX §9.7.10.28.5.3: `.cta_group::2.shared::cluster` writes into each destination CTA's
+        // local shared memory while delivering `complete_tx` onto the `mapa`-selected partner rank
+        // (non-multicast: `bar_cta`; multicast: `(target / 2) * 2 + (bar_cta % 2)`). Standard TMA
+        // delivers onto each destination CTA's own barrier at `bar`.
+        let (bar_cta, bar_off) = if cta_group_2 {
             let raw_bar = self.known_operand(place, &bar.base, "a barrier address")?;
-            let (bar_cta, bar_off) = if (raw_bar >> 32) > 0 {
+            if (raw_bar >> 32) > 0 {
                 self.cluster_addr(place, bar)?
             } else {
                 (c, (raw_bar as u32).wrapping_add(bar.offset as u32))
-            };
-            let bar_parity = bar_cta & 1;
-            for target in (0..self.ctas.len()).filter(|t| targets >> t & 1 == 1) {
-                let sig_cta = if peers.is_some() { (target & !1) | bar_parity } else { bar_cta };
-                if sig_cta != c || target != c {
-                    self.ctas[c].warps[w].touch_cluster(1 << lane);
-                }
-                let index = self.visible_barrier(sig_cta, by, bar_off)?;
-                if target == c {
-                    self.note_load(place, pc, index, &pieces, (shape.bytes(), targets))?;
-                }
-                let access = self.phase_access(index);
-                for &piece in &pieces {
-                    self.shared_write(target, by, piece, access, None, Val::unknown(pc))?;
-                }
-                self.deliver(sig_cta, by, bar_off, shape.bytes())?;
             }
-            return Ok(());
+        } else {
+            (c, self.shared_addr(place, bar)?)
+        };
+        let sig_for = |target: usize| {
+            if cta_group_2 {
+                if peers.is_some() { (target & !1) | (bar_cta & 1) } else { bar_cta }
+            } else {
+                target
+            }
+        };
+        // Record overlap needs across all destination CTAs before any `shared_write` overwrites
+        // lower-ranked peers' prior readers (e.g. Rank 1 issuing multicast TMA onto CTA 0 & CTA 1).
+        if (targets >> c) & 1 == 1 {
+            let sig_cta = sig_for(c);
+            if sig_cta != c {
+                self.ctas[c].warps[w].touch_cluster(1 << lane);
+            }
+            let index = self.visible_barrier(sig_cta, by, bar_off)?;
+            self.note_load(place, pc, index, &pieces, (shape.bytes(), targets))?;
         }
-        let bar = self.shared_addr(place, bar)?;
-        // Each CTA the load names takes the box at the same offsets of its shared memory, onto its own barrier there.
-        for target in (0..self.ctas.len()).filter(|t| targets >> t & 1 == 1) {
-            let index = self.visible_barrier(target, by, bar)?;
-            if target == c {
-                self.note_load(place, pc, index, &pieces, (shape.bytes(), targets))?;
+        for target in (0..self.ctas.len()).filter(|t| (targets >> t) & 1 == 1) {
+            let sig_cta = sig_for(target);
+            if sig_cta != c || target != c {
+                self.ctas[c].warps[w].touch_cluster(1 << lane);
             }
+            let index = self.visible_barrier(sig_cta, by, bar_off)?;
             let access = self.phase_access(index);
             for &piece in &pieces {
                 self.shared_write(target, by, piece, access, None, Val::unknown(pc))?;
             }
-            self.deliver(target, by, bar, shape.bytes())?;
+            self.deliver(sig_cta, by, bar_off, shape.bytes())?;
         }
         Ok(())
     }

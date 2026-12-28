@@ -417,16 +417,17 @@ impl WsRing<'_> {
     }
 
     /// Once-per-warpgroup arrival freeing the WGMMA slot at `at`, guarded by `pred` (`%p_rel` or `%p_held`, which
-    /// holds only on thread `%r_twg == 0` of each consumer warpgroup), plus the cluster leader CTA's empty barrier
-    /// from non-leader CTAs (`%p_nonleader`) when running in a 2-CTA multicast cluster.
+    /// holds only on thread `%r_twg == 0` of each consumer warpgroup), plus the cluster peer CTA's empty barrier
+    /// symmetrically when running in a 2-CTA peer-sliced multicast cluster.
     fn free_wgmma_slot(&self, body: &mut Vec<String>, at: &str, pred: &str) {
         body.push(format!("@{pred} add.u32 %r_fbar, {}, {at};", self.empty));
         body.push(format!("@{pred} {} [%r_fbar];", self.arrive));
         if let Some(peer) = self.cluster_peer {
-            body.push(format!("and.pred %p_peer_rel, {pred}, %p_nonleader;"));
-            body.push("@%p_peer_rel cvt.u64.u32 %rd_pbar, %r_fbar;".into());
-            body.push(format!("@%p_peer_rel mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, {peer};"));
-            body.push("@%p_peer_rel mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];".into());
+            body.push(format!("@{pred} cvt.u64.u32 %rd_pbar, %r_fbar;"));
+            body.push(format!("@{pred} mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, {peer};"));
+            body.push(format!(
+                "@{pred} mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];"
+            ));
         }
     }
 

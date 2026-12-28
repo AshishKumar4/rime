@@ -20,12 +20,14 @@ use crate::codegen::gemm::hooked::{
 };
 use crate::codegen::hooks::Extent;
 use crate::codegen::gemm::epilogue::{
-    GemmEpilogueScales, PlannedGemmKernel, TileRowSource, TmaLoadCluster, emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
-    emit_epilogue_store_f32, emit_gated_pair_f32, emit_load_block_scale_word, emit_load_epilogue_scales, emit_planar_snake_coords,
-    emit_quadlane_block_quantize_store, emit_stage_kn_b_tile_to_smem, emit_warp_block_quantize_store,
-    NMinorB, StageLayout, emit_mma_sync_row_swizzle, emit_stage_rowmajor_tile_to_smem,
-    emit_step_scale_column, emit_step_scale_row, mma_sync_row_swizzle,
-    emit_tma_kn_b_atoms, format_hopper_wgmma_ss_inst_major, legalize_gemm_aux_request, legalize_gemm_isa_request,
+    GemmEpilogueScales, PlannedGemmKernel, TileRowSource, TmaLoadCluster,
+    emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32,
+    emit_epilogue_store_f32, emit_gated_pair_f32, emit_load_block_scale_word,
+    emit_load_epilogue_scales, emit_planar_snake_coords, emit_quadlane_block_quantize_store,
+    emit_stage_kn_b_tile_to_smem, emit_warp_block_quantize_store, NMinorB, StageLayout,
+    emit_mma_sync_row_swizzle, emit_stage_rowmajor_tile_to_smem, emit_step_scale_column,
+    emit_step_scale_row, hopper_mcast_b_peer_sliced, mma_sync_row_swizzle, emit_tma_kn_b_atoms,
+    format_hopper_wgmma_ss_inst_major, legalize_gemm_aux_request, legalize_gemm_isa_request,
     step_scale_registers, step_scale_row, validate_gemm_round_pre_act,
 };
 use crate::codegen::gemm::plan::{
@@ -686,6 +688,78 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
             body.push(format!("add.u32 %r_bcol_u1, %r_bcol_g1, {up_rows};"));
         }
     };
+    if let TmaLoadCluster::PeerSlicedMulticast { mask, rank } = cluster
+        && load_b
+    {
+        let b_k_reg = if load_a && num_atoms > 1 {
+            body.push(format!("mov.u32 %r_kcoord_b, {k_reg};"));
+            "%r_kcoord_b"
+        } else {
+            k_reg
+        };
+        if load_a {
+            for atom in 0..num_atoms {
+                if atom > 0 {
+                    body.push(format!("add.u32 {k_reg}, {k_reg}, {atom_elems};"));
+                }
+                emit_a_atom(body, k_reg, atom);
+            }
+        }
+        let mc = TmaLoadCluster::PeerSlicedMulticast { mask, rank };
+        if let Some(b_swz) = b_kn_swz {
+            emit_tma_kn_b_atoms(
+                body, dtype, b_swz, tile_k, rows_b, "%rd_tmap_b", b_base_reg, n_reg, b_k_reg,
+                None, (up_map, up_rows), bar_reg, swiglu_b_segments == 2, mc,
+            );
+            return;
+        }
+        let (scope, tail) = mc.scope_tail();
+        let half_b = rows_b / 2;
+        let half_b_bytes = half_b * atom_bytes;
+        if swiglu_b_segments == 2 {
+            // Rank 0 multicasts gate, Rank 1 multicasts up.
+            body.push("@!%p_leader bra L_MCAST_B_UP;".into());
+            for atom in 0..num_atoms {
+                if atom > 0 {
+                    body.push(format!("add.u32 {b_k_reg}, {b_k_reg}, {atom_elems};"));
+                }
+                let dst = dst_at(b_base_reg, atom * b_atom_bytes);
+                body.push(format!(
+                    "cp.async.bulk.tensor.2d.{scope} {dst}, [%rd_tmap_b, {{{b_k_reg}, {n_reg}}}], [{bar_reg}]{tail};"
+                ));
+            }
+            body.push("bra L_MCAST_B_DONE;".into());
+            body.push("L_MCAST_B_UP:".into());
+            if num_atoms > 1 && load_a {
+                // Recompute starting K coord if A advanced `k_reg` (when `b_k_reg` held original K, reset not needed for Rank 1!).
+            }
+            body.push(format!("add.u32 %r_bcol_u, {n_reg}, {up_rows};"));
+            for atom in 0..num_atoms {
+                if atom > 0 {
+                    body.push(format!("add.u32 {b_k_reg}, {b_k_reg}, {atom_elems};"));
+                }
+                let dst = dst_at(b_base_reg, atom * b_atom_bytes + half_b_bytes);
+                body.push(format!(
+                    "cp.async.bulk.tensor.2d.{scope} {dst}, [{up_map}, {{{b_k_reg}, %r_bcol_u}}], [{bar_reg}]{tail};"
+                ));
+            }
+            body.push("L_MCAST_B_DONE:".into());
+            return;
+        }
+        // Plain K-major: zero-divergence symmetric half-B multicast (Rank 0: [0..half_b), Rank 1: [half_b..rows_b)).
+        body.push(format!("mad.lo.u32 %r_bcol_m, {rank}, {half_b}, {n_reg};"));
+        body.push(format!("mad.lo.u32 %r_bbase_m, {rank}, {half_b_bytes}, {b_base_reg};"));
+        for atom in 0..num_atoms {
+            if atom > 0 {
+                body.push(format!("add.u32 {b_k_reg}, {b_k_reg}, {atom_elems};"));
+            }
+            let dst = dst_at("%r_bbase_m", atom * b_atom_bytes);
+            body.push(format!(
+                "cp.async.bulk.tensor.2d.{scope} {dst}, [%rd_tmap_b, {{{b_k_reg}, %r_bcol_m}}], [{bar_reg}]{tail};"
+            ));
+        }
+        return;
+    }
     if let TmaLoadCluster::Multicast(mask) = cluster
         && load_b
     {
@@ -767,7 +841,20 @@ fn build_stage4_gemm_abi_and_params(
     };
     let cta_div = if plan.uses_cta_group_2 { 2 } else { 1 };
     let (tile_box_m, _) = derive_gemm_box_mn(plan, req.epilogue);
-    let (_, tma_box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
+    let (_, raw_tma_box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
+    let mcast_peer_sliced = super::plan::hopper_mcast_2x1(&plan)
+        && plan.b_uses_tma
+        && hopper_mcast_b_peer_sliced(
+            req.dtype,
+            b_kn_swz,
+            plan.tile_n,
+            if req.epilogue.is_gated_packed() { 2 } else { 0 },
+        );
+    let tma_box_n = if mcast_peer_sliced && b_kn_swz.is_none() && !req.epilogue.is_gated_packed() {
+        raw_tma_box_n / 2
+    } else {
+        raw_tma_box_n
+    };
     let tma_box_m = dense_a_box_rows(&req, &plan);
 
     let mut params = Vec::with_capacity(16);
@@ -1468,7 +1555,6 @@ fn build_stage4_hopper_wgmma(
         body.push("shr.u32 %r_clx, %r_cx, 1;".into());
         body.push("mov.u32 %r_rank, %cluster_ctarank;".into());
         body.push("setp.eq.u32 %p_leader, %r_rank, 0;".into());
-        body.push("setp.ne.u32 %p_nonleader, %r_rank, 0;".into());
         body.push("xor.b32 %r_peer, %r_rank, 1;".into());
         body.push("mov.u16 %rh_mcast, 3;".into());
     }
@@ -1482,17 +1568,11 @@ fn build_stage4_hopper_wgmma(
 
     body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
     body.push("@!%p_t0 bra L_MBAR_DONE;".into());
-    if mcast {
-        body.push(format!("selp.u32 %r_ecnt, {leader_empty_count}, {local_empty_count}, %p_leader;"));
-    }
+    let empty_count = if mcast { leader_empty_count } else { local_empty_count };
     for s in 0..stages {
         let off = s * 8;
         body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {full_arrivals};"));
-        if mcast {
-            body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], %r_ecnt;"));
-        } else {
-            body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {local_empty_count};"));
-        }
+        body.push(format!("mbarrier.init.shared::cta.b64 [%r_empty_bars + {off}], {empty_count};"));
         if plan.pingpong {
             body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars1 + {off}], {full_arrivals};"));
         }
@@ -1636,7 +1716,18 @@ fn build_stage4_hopper_wgmma(
             a_bytes,
             if is_swiglu { 2 } else { 0 },
             b_kn_swz,
-            if mcast { TmaLoadCluster::Multicast("%rh_mcast") } else { TmaLoadCluster::Local },
+            if !mcast {
+                TmaLoadCluster::Local
+            } else if hopper_mcast_b_peer_sliced(
+                req.dtype,
+                b_kn_swz,
+                plan.tile_n,
+                if is_swiglu { 2 } else { 0 },
+            ) {
+                TmaLoadCluster::PeerSlicedMulticast { mask: "%rh_mcast", rank: "%r_rank" }
+            } else {
+                TmaLoadCluster::Multicast("%rh_mcast")
+            },
         );
     };
     if staged {
@@ -2292,9 +2383,12 @@ fn build_stage4_hopper_wgmma(
         ),
     ];
     if mcast {
-        reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_leader", "%p_nonleader", "%p_peer_rel"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_leader"]));
         reg_decls.push(PtxRegDecl::named(PtxType::U16, &["%rh_mcast"]));
-        reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_rank", "%r_peer", "%r_clx", "%r_kcoord_b", "%r_ecnt"]));
+        reg_decls.push(PtxRegDecl::named(
+            PtxType::U32,
+            &["%r_rank", "%r_peer", "%r_clx", "%r_kcoord_b", "%r_bcol_m", "%r_bbase_m"],
+        ));
         reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_pbar"]));
     }
     if has_step_scales {
