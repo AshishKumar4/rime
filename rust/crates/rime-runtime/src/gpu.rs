@@ -567,7 +567,7 @@ impl Kept {
     }
 
     /// The bytes it keeps.
-    fn bytes(&self) -> usize {
+    pub(crate) fn bytes(&self) -> usize {
         self.lock().bytes
     }
 
