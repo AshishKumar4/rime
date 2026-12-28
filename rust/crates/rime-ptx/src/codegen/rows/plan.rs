@@ -452,7 +452,7 @@ pub const fn derive_row_warps(
     } else {
         let desired_warps = if gated {
             if width_hint > 0 && width_hint <= 128 {
-                2u32
+                1u32
             } else {
                 4u32
             }
@@ -540,7 +540,8 @@ pub const fn derive_row_launch_plan(
 }
 
 /// Pure Aeneas-extractable persistent CTA count for backward weight-gradient partial reduction
-/// (`_resident` heuristic: `min(ceil(rows / period), max(1, sm_count * max(2, 8 / warps) / period)) * period`).
+/// (`min(ceil(rows / period), max(1, sm_count * max(2, 32 / warps) / period)) * period`, targeting
+/// 32 warps/SM across narrow 1-warp and wide multi-warp rows).
 pub const fn derive_persistent_ctas(
     rows: u32,
     warps: u32,
@@ -555,7 +556,7 @@ pub const fn derive_persistent_ctas(
         Err(RowSpecError::InvalidThreadsPerBlock)
     } else {
         let per_sm = {
-            let by_warps = 8 / warps;
+            let by_warps = 32 / warps;
             if by_warps > 2 { by_warps } else { 2 }
         };
         let total_slots = (facts.multiprocessors as u64) * (per_sm as u64);

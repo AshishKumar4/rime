@@ -49,14 +49,15 @@ use rime_ptx::codegen::reduction::{
 };
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, ChunkedPrefixScanSpec,
-    GateActivation, GateForm, GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec,
-    MixedSourcesKind, MixedSourcesSpec, PrefixScanOp, ResidualMode, RouterSpec, RowChainOp,
-    RowChainReduce, RowChainSpec, RowNormEpilogue, RowNormKind, RowNormSpec, SinkhornSpec,
-    StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec, emit_block_quantize_ptx,
-    emit_block_quantize_ptx_with_options, emit_chunked_prefix_scan_ptx, emit_gather_row_ptx,
-    emit_mhc_collapsed_norm_ptx, emit_mhc_stream_mix_ptx, emit_mixed_sources_ptx, emit_router_ptx,
-    emit_row_chain_ptx, emit_row_norm_bwd_ptx, emit_row_norm_fwd_ptx, emit_sinkhorn_ptx,
-    emit_swiglu_ptx, emit_top_k_mask_ptx,
+    GateActivation, GateForm, GatedReadHooks, GatedReadSpec, GatherRowKind, GatherRowSpec,
+    MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec, PrefixScanOp,
+    ResidualMode, RouterSpec, RowChainOp, RowChainReduce, RowChainSpec, RowNormEpilogue,
+    RowNormKind, RowNormSpec, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec,
+    emit_block_quantize_ptx, emit_block_quantize_ptx_with_options, emit_chunked_prefix_scan_ptx,
+    emit_gated_read_ptx_with_facts, emit_gather_row_ptx, emit_mhc_collapsed_norm_ptx,
+    emit_mhc_stream_mix_ptx, emit_mixed_sources_ptx, emit_router_ptx, emit_row_chain_ptx,
+    emit_row_norm_bwd_ptx, emit_row_norm_fwd_ptx, emit_sinkhorn_ptx, emit_swiglu_ptx,
+    emit_top_k_mask_ptx,
 };
 use rime_ptx::ptxas::{
     assemble_ptx, fingerprint_ptxas, ptxas_scratch_dir, ptxas_supports_target,
@@ -2104,12 +2105,59 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             threads_per_block: 64,
             ..gated_rms
         };
+        let single_reg_rms = RowNormSpec {
+            residual: ResidualMode::Injected,
+            weight_period: 4,
+            inject_group_size: 4,
+            has_stream_cotangent: false,
+            threads_per_block: 256,
+            row_width_hint: 2048,
+            ..stream_rms
+        };
+        let gated_bwd_128 = RowNormSpec {
+            gate_form: GateForm::GateAfter,
+            gate_activation: GateActivation::Sigmoid,
+            weight_offset: false,
+            ..gated_rms
+        };
         for (tag, g) in [
             ("rows_gated_rmsnorm_fwd", emit_row_norm_fwd_ptx(gated_rms).unwrap()),
             ("rows_gated_rmsnorm_bwd", emit_row_norm_bwd_ptx(gated_rms).unwrap()),
+            ("rows_gated_rmsnorm_bwd_d128", emit_row_norm_bwd_ptx(gated_bwd_128).unwrap()),
+            ("rows_single_reg_rmsnorm_fwd_2048", emit_row_norm_fwd_ptx(single_reg_rms).unwrap()),
             ("rows_wpr2_ungated_rmsnorm_fwd_128", emit_row_norm_fwd_ptx(wpr2_ungated_rms).unwrap()),
             ("rows_wpr2_gated_rmsnorm_fwd_128", emit_row_norm_fwd_ptx(wpr2_gated_rms).unwrap()),
         ] {
+            let sym = &g.module.kernels[0].name;
+            check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
+        }
+        let row_facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        for (tag, backward, has_other, dt) in [
+            ("rows_gated_read_fwd_bf16", false, false, ReductionIoDType::Bf16),
+            ("rows_gated_read_bwd_bf16", true, false, ReductionIoDType::Bf16),
+            ("rows_gated_read_bwd_other_bf16", true, true, ReductionIoDType::Bf16),
+            ("rows_gated_read_bwd_f16", true, false, ReductionIoDType::F16),
+            ("rows_gated_read_bwd_f32", true, true, ReductionIoDType::F32),
+        ] {
+            let g = emit_gated_read_ptx_with_facts(
+                GatedReadSpec {
+                    target_sm: sm,
+                    io_dtype: dt,
+                    up_dtype: dt,
+                    out_dtype: dt,
+                    ways: 4,
+                    run_cols: 0,
+                    backward,
+                    has_other,
+                    accurate: false,
+                    uses_pdl: pdl,
+                    threads_per_block: 0,
+                    row_width_hint: 2048,
+                },
+                GatedReadHooks::default(),
+                row_facts,
+            )
+            .unwrap();
             let sym = &g.module.kernels[0].name;
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
         }
