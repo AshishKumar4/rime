@@ -20,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.23-rc.11"
+version = "0.2.23-rc.14"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Ashish Kumar Singh <ashishkmr472@gmail.com>"]
@@ -33,7 +33,7 @@ thiserror = "2.0"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(charon)', 'cfg(verus_keep_ghost)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(charon)', 'cfg(rime_auditor)', 'cfg(verus_keep_ghost)'] }
 
 [workspace.lints.clippy]
 all = "warn"

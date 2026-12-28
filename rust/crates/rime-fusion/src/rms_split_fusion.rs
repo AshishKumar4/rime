@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_ptx::codegen::cost::{
     BlockQuantizePriceOpts, RowPriceSpec, block_quantize_price_opts, gated_read_price_opts,
-    gemm_product_seconds, resolve_row_plan_seconds,
+    gemm_product_seconds_for, resolve_row_plan_seconds,
 };
 use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
 use rime_ptx::codegen::gemm::hooked::{
@@ -749,13 +749,13 @@ fn try_split_row_norm(
                 };
                 let (fused_k, fused_split) = plan_gemm_launch(target, fused_req, fused_opts, hooks_fused)?;
                 let (bare_k, bare_split) = plan_gemm_launch(target, bare_req, bare_opts, hooks_bare)?;
-                let fused_secs = gemm_product_seconds(
+                let fused_secs = gemm_product_seconds_for(
                     &fused_req, fused_k.launch_plan.as_ref()?, &target,
-                    eff_b_kn, hooks_fused, fused_split,
+                    eff_b_kn, hooks_fused, prod.epilogue_scales.has_b_column_scales, fused_split,
                 ).ok()?;
-                let bare_secs = gemm_product_seconds(
+                let bare_secs = gemm_product_seconds_for(
                     &bare_req, bare_k.launch_plan.as_ref()?, &target,
-                    prod.b_kn, hooks_bare, bare_split,
+                    prod.b_kn, hooks_bare, prod.epilogue_scales.has_b_column_scales, bare_split,
                 ).ok()?;
                 let replace_idx = usize::from(!prod.is_a);
                 let mut operands: Vec<SlotShape> = node
@@ -1379,6 +1379,9 @@ fn match_existing_product(
             "requested_tile_k" => requested_tile_k = req_u32(v)?,
             "requested_stages" => requested_stages = req_u32(v)?,
             "requested_splits" => requested_splits = req_u32(v)?,
+            "explicit" if matches!(kind, GemmKernelKind::Dense) => {
+                let AttrVal::Bool(_) = v else { return None };
+            }
             _ => return None,
         }
     }

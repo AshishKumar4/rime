@@ -48,6 +48,18 @@ pub(crate) fn kernel_launch_seconds(facts: NvidiaTargetFacts) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Estimates time saved (seconds) by eliminating `saved_bytes` of DRAM traffic and
+/// `saved_launches` standalone kernel launches on `target`.
+pub fn saved_kernel_dram_seconds(
+    target: NvidiaTargetFacts,
+    saved_bytes: u64,
+    saved_launches: u32,
+) -> f64 {
+    let bw = dram_bytes_per_sec(target);
+    let launch = kernel_launch_seconds(target);
+    (saved_bytes as f64) / bw + f64::from(saved_launches) * launch
+}
+
 /// Controls which fusion and recognition passes [`rewrite_graph`] runs.
 #[derive(Debug, Clone)]
 pub struct RewriteOptions {
@@ -2192,7 +2204,7 @@ mod tests {
         // than it saves in repeated operand staging. B always escapes.
         // Compare the admitted variants to the global winner.
         let mut decisions = HashSet::new();
-        for n in [128, 1024, 2048] {
+        for n in [128, 256, 512, 1024, 2048] {
             let mut g = Graph::default();
             let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
             let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [n, 1024])]);
@@ -2229,22 +2241,34 @@ mod tests {
                 }
             };
             let options = RewriteOptions::default();
+            let ungated = RewriteOptions { use_cost_gate: false, ..options };
             let score = |a| {
-                let plan = rewrite_graph_with_admission(&g, facts, &options, choose(a, false));
-                let [rep] = &plan.replacements[..] else { panic!("missing admitted variant for N={n}, A={a}") };
-                assert!(rep.estimated_saved_seconds > 0.0);
+                let gated = rewrite_graph_with_admission(&g, facts, &options, choose(a, false));
+                if let [rep] = &gated.replacements[..] {
+                    assert!(rep.estimated_saved_seconds > 0.0);
+                    assert_eq!(rep.replaced_nodes.contains(&ax_id), a);
+                    assert!(!rep.replaced_nodes.contains(&bw_id));
+                    return Some(rep.estimated_saved_seconds);
+                }
+                assert!(gated.replacements.is_empty());
+                let plan = rewrite_graph_with_admission(&g, facts, &ungated, choose(a, false));
+                let [rep] = &plan.replacements[..] else { panic!("missing variant for N={n}, A={a}") };
                 assert_eq!(rep.replaced_nodes.contains(&ax_id), a);
                 assert!(!rep.replaced_nodes.contains(&bw_id));
-                rep.estimated_saved_seconds
+                None
             };
             let (with_a, alone) = (score(true), score(false));
-            decisions.insert(with_a.total_cmp(&alone));
+            let alone = alone.unwrap_or_else(|| panic!("expected admitted bare+bias for N={n}"));
+            if let Some(s) = with_a {
+                decisions.insert(s.total_cmp(&alone));
+            }
             let best = rewrite_graph(&g, facts, &options);
             let [winner] = &best.replacements[..] else { panic!("expected a single product region") };
             assert_eq!(winner.composite_name, "rime.gemm");
-            assert!(choose(with_a > alone, false)(winner));
-            assert_eq!(winner.estimated_saved_seconds, with_a.max(alone));
-            assert_eq!(winner.replaced_nodes.contains(&ax_id), with_a > alone);
+            let prefer_a = with_a.is_some_and(|s| s > alone);
+            assert!(choose(prefer_a, false)(winner));
+            assert_eq!(winner.estimated_saved_seconds, with_a.map_or(alone, |s| s.max(alone)));
+            assert_eq!(winner.replaced_nodes.contains(&ax_id), prefer_a);
             assert!(!winner.replaced_nodes.contains(&bw_id));
 
             // Replaying the escaping B side is legal, but the extra
@@ -2252,7 +2276,6 @@ mod tests {
             let both = choose(true, true);
             let gated = rewrite_graph_with_admission(&g, facts, &options, both);
             assert!(gated.replacements.is_empty());
-            let ungated = RewriteOptions { use_cost_gate: false, ..options };
             let all = rewrite_graph_with_admission(&g, facts, &ungated, both);
             assert_eq!(all.replacements.len(), 1);
         }

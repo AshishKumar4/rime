@@ -1,27 +1,45 @@
 //! Structured All-NVIDIA PTX codegen modules (Stage 4: `sm_100a`/`sm_103a`, `sm_90a`,
 //! `sm_120a`, `sm_80`/`sm_86`/`sm_89`).
+//!
+//! Under `cfg(rime_auditor)` the crate is what audits a kernel and nothing that emits one. CI builds it so, which holds the
+//! auditor's digest (`tools/rust_inputs.py auditor-digest`) to all an audit depends on.
 
 pub mod abi;
 mod audit_dump;
+#[cfg(not(any(miri, rime_auditor)))]
+mod audited;
+#[cfg(not(rime_auditor))]
 pub mod attention;
+#[cfg(not(rime_auditor))]
 pub mod block_scales;
+#[cfg(not(rime_auditor))]
 pub mod cache;
+#[cfg(not(rime_auditor))]
 pub mod certify;
+#[cfg(not(rime_auditor))]
 pub mod cost;
+#[cfg(not(rime_auditor))]
 pub mod floor;
+#[cfg(not(rime_auditor))]
 pub mod gemm;
+#[cfg(not(rime_auditor))]
 pub mod hooks;
 pub mod inst;
 pub mod ir;
 pub mod legalize;
+#[cfg(not(rime_auditor))]
 pub mod loops;
 mod machine;
 pub mod pipeline;
+#[cfg(not(rime_auditor))]
 mod prefetch;
 pub mod protocol;
 pub mod ratchet;
+#[cfg(not(rime_auditor))]
 pub mod recurrence;
+#[cfg(not(rime_auditor))]
 pub mod reduction;
+#[cfg(not(rime_auditor))]
 pub mod rows;
 pub mod semantics;
 mod sync_check;

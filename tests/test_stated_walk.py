@@ -622,4 +622,49 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
             GoodHi(sample_fn, "boom"), domain=dom, stated_functions=StatedBase, unstated=UnstatedErr
         )
 
+    # `StatedWalk(..., jax_values=True)` must enforce portable plain-program semantics inside
+    # `ClosedJaxpr`/`Jaxpr` rather than delegating callback params to `ask`, while accepting
+    # matched pure nested `@jax.jit` programs (carrying `named_sharding.UNSPECIFIED`).
+    seen = []
+
+    @jax.jit
+    def pure_inner(v):
+        return v + 1
+
+    @jax.jit
+    def observed(v):
+        jax.debug.callback(seen.append, v)
+        return v
+
+    pure_nested = jax.make_jaxpr(lambda v: pure_inner(v) * 2)(1.0)
+    pure_nested_diff = jax.make_jaxpr(lambda v: pure_inner(v) * 3)(1.0)
+    cb_closed = jax.make_jaxpr(lambda v: observed(v) * 2)(1.0)
+    pk_pure = rime.plain_key(pure_nested, domain=dom, stated_functions=StatedBase, unstated=UnstatedErr)
+    pk_pure_diff = rime.plain_key(pure_nested_diff, domain=dom, stated_functions=StatedBase, unstated=UnstatedErr)
+    assert pk_pure is not None and pk_pure_diff is not None and pk_pure != pk_pure_diff
+    assert rime.plain_key(cb_closed, domain=dom, stated_functions=StatedBase, unstated=UnstatedErr) is None
+    w_cb = rime.StatedWalk(
+        ask_with_fns,
+        records,
+        {},
+        Refused,
+        jax_values=True,
+        own=True,
+        here=True,
+        stated_functions=StatedBase,
+        unstated=UnstatedErr,
+    )
+    d_pure = w_cb.digest(pure_nested, "prog", ROOT)[0]
+    d_pure_diff = w_cb.digest(pure_nested_diff, "prog", ROOT)[0]
+    assert d_pure != d_pure_diff
+    with pytest.raises(Refused, match=r"^prog: a program with a local dependency$"):
+        w_cb.digest(cb_closed, "prog", ROOT)
+    # Pure programs (including repeated occurrences and distinct captured constants) stay stated.
+    d_c1 = w_cb.digest((with_c1, with_c1), "prog", ROOT)[0]
+    d_c2 = w_cb.digest((with_c2, with_c2), "prog", ROOT)[0]
+    assert d_c1 != d_c2
+    assert w_cb.digest(closed, "prog", ROOT)[0] == w_cb.digest(closed2, "prog", ROOT)[0]
+    assert w_cb.digest(closed, "prog", ROOT)[0] != w_cb.digest(closed_diff, "prog", ROOT)[0]
+
+
 

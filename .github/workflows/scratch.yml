@@ -28,7 +28,8 @@ jobs:
         with:
           enable-cache: false
 
-      - name: Restore main's Linux x86-64 Rust toolchain, Cargo deps, prebuilt HiGHS, and build artifacts
+      # As ci.yml keeps them: GitHub finds an entry only by the very paths it was saved with.
+      - name: Restore main's Rust toolchain, registry, and HiGHS
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -37,16 +38,17 @@ jobs:
             ~/.cache/dew/rust/cargo/registry
             ~/.cache/dew/rust/cargo/git
             ~/.cache/dew/rust/highs
-            ~/.cache/dew/rust/src
-            ~/.cache/dew/rust/target
-            ~/.cache/zig
-            ~/.cache/cargo-zigbuild
-            ~/.cache/uv
-          key: rime-linux-x86_64-tests-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-${{ github.sha }}
+          key: rime-rust-base-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}
+          restore-keys: rime-rust-base-
+
+      - name: Restore main's Rust test target
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/dew/rust/target
+          key: rime-x86_64-tests-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
-            rime-linux-x86_64-tests-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock', 'rust/crates/rime-highs/build.rs', 'rust/crates/rime-highs/highs_pin.txt') }}-
-            rime-linux-x86_64-tests-
-            rime-linux-x86_64-clippy-
+            rime-x86_64-tests-target-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}-
+            rime-x86_64-tests-target-
 
       - name: Restore Charon, Aeneas, Lean 4 and Mathlib
         if: ${{ hashFiles('.scratch/lean') != '' }}
