@@ -5535,32 +5535,98 @@ fn gather_pullback_eliminates_large_intermediate_and_preserves_barrier_and_broad
         );
     }
 
-    // 2. Barrier boundaries: (a) `Gather` after `Barrier` must not pull through `Exp` before
-    //    `Barrier`; (b) `Gather` of a `Broadcast` whose `starts` comes from `Barrier` must keep
-    //    `starts` (not drop the barrier ordering edge).
+    // 2. Barrier boundaries through both `flat` and `simplify`:
+    //    (a) `Gather` after `Barrier` must not pull through `Exp` before `Barrier`;
+    //    (b) `Gather` of a `Broadcast` whose `starts` comes from `Barrier` must keep `starts`;
+    //    (c) chained shrinking `g1 = Gather(Convert(table), Barrier(i))` feeding `starts` of
+    //        `g2 = Gather(Broadcast(row), g1)` must propagate `order_dependent` to `g1`'s pulled
+    //        replacement so `g2` keeps `g1` and never dead-sweeps the barrier edge;
+    //    (d) direct whole-slice projection `Gather(row[16,1], Barrier(i))` in `flat` must also
+    //        retain `Barrier(i)` instead of dropping `starts`;
+    //    (e) nested `Case` capturing outer `Barrier(i)` must retain both direct projection and
+    //        broadcast pullback gathers inside the arm.
     {
         let mut maker = Maker::new(207381);
         let x = maker.param(Element::F32, &[16, 128]);
+        let table = maker.param(Element::S16, &[16, 128]);
         let idx = maker.param(Element::S32, &[16, 1, 1]);
         let scalar = maker.param(Element::F32, &[16, 1]);
+        let sel = maker.param(Element::S32, &[]);
         let exp = maker.op(0, Op::Unary(Unary::Exp), &[x], (Element::F32, &[16, 128]));
         let exp_b = maker.value(Element::F32, &[16, 128]);
         let idx_b = maker.value(Element::S32, &[16, 1, 1]);
         maker.node(0, Op::Barrier, &[exp, idx], vec![exp_b, idx_b]);
+
         let g_barrier_src = maker.op(0, Op::Gather(gather_row.clone()), &[exp_b, idx], (Element::F32, &[16, 1]));
         let sc_b = maker.op(0, Op::Broadcast { dims: vec![0, 1] }, &[scalar], (Element::F32, &[16, 128]));
-        let g_barrier_idx = maker.op(0, Op::Gather(gather_row), &[sc_b, idx_b], (Element::F32, &[16, 1]));
+        let g_barrier_idx = maker.op(0, Op::Gather(gather_row.clone()), &[sc_b, idx_b], (Element::F32, &[16, 1]));
 
-        let mut prog = maker.returns(&[g_barrier_src, g_barrier_idx]);
+        let table_i32 = maker.op(0, Op::Convert, &[table], (Element::S32, &[16, 128]));
+        let g_chain_idx = maker.op(0, Op::Gather(gather_row.clone()), &[table_i32, idx_b], (Element::S32, &[16, 1]));
+        let g_chain_idx_3d = maker.op(0, Op::Reshape, &[g_chain_idx], (Element::S32, &[16, 1, 1]));
+        let g_chain_use = maker.op(0, Op::Gather(gather_row.clone()), &[sc_b, g_chain_idx_3d], (Element::F32, &[16, 1]));
+
+        let g_direct_proj = maker.op(0, Op::Gather(gather_row.clone()), &[scalar, idx_b], (Element::F32, &[16, 1]));
+
+        // Nested Case arm capturing outer `idx_b` from main's Barrier.
+        let arm0 = maker.body(&[]);
+        let arm_sc_b = maker.op(arm0, Op::Broadcast { dims: vec![0, 1] }, &[scalar], (Element::F32, &[16, 128]));
+        let arm_g_bcast = maker.op(arm0, Op::Gather(gather_row.clone()), &[arm_sc_b, idx_b], (Element::F32, &[16, 1]));
+        let arm_g_proj = maker.op(arm0, Op::Gather(gather_row), &[scalar, idx_b], (Element::F32, &[16, 1]));
+        let arm_sum = maker.op(arm0, Op::Binary(Binary::Add), &[arm_g_bcast, arm_g_proj], (Element::F32, &[16, 1]));
+        maker.program.bodies[arm0].results = vec![arm_sum];
+        let arm1 = maker.body(&[]);
+        maker.program.bodies[arm1].results = vec![scalar];
+        let case_out = maker.value(Element::F32, &[16, 1]);
+        maker.node(0, Op::Case { bodies: vec![arm0, arm1] }, &[sel], vec![case_out]);
+        maker.program.bodies[0].nodes.last_mut().unwrap().captures.extend([scalar, idx_b]);
+
+        let raw = maker.returns(&[g_barrier_src, g_barrier_idx, g_chain_use, g_direct_proj, case_out]);
+        let mut prog = crate::flat::flat(&raw).expect("flat barrier gather");
         crate::simplify::simplify(&mut prog).expect("simplify barrier gather");
-        let gathers: Vec<&Node> = prog.bodies[0]
+
+        let body = &prog.bodies[prog.main().body];
+        let barrier = body.nodes.iter().find(|n| matches!(n.op, Op::Barrier)).expect("barrier node");
+        let (flat_exp_b, flat_idx_b) = (barrier.results[0], barrier.results[1]);
+        let gathers: Vec<&Node> = body.nodes.iter().filter(|n| matches!(n.op, Op::Gather(_))).collect();
+        // 5 top-level gathers: (a) g_barrier_src, (b) g_barrier_idx, (c) pulled g_chain_idx on S16
+        // table + g_chain_use reading its Reshape, and (d) g_direct_proj kept by flat.
+        assert_eq!(gathers.len(), 5, "all 5 top-level barrier-preserving gathers must survive flat + simplify: {gathers:?}");
+        assert!(
+            gathers.iter().any(|g| g.operands[0] == flat_exp_b),
+            "Gather must not cross Barrier onto pre-barrier Exp"
+        );
+        let idx_b_readers: Vec<&Node> = gathers.iter().copied().filter(|g| g.operands[1] == flat_idx_b).collect();
+        assert_eq!(
+            idx_b_readers.len(),
+            3,
+            "g_barrier_idx, pulled g_chain_idx (S16 table), and g_direct_proj must all still read flat_idx_b: {idx_b_readers:?}"
+        );
+        assert!(
+            idx_b_readers.iter().any(|g| prog.values[g.operands[0]].element == Element::S16),
+            "shrinking g_chain_idx should pull through Convert onto S16 table without being dead-swept"
+        );
+        assert!(
+            gathers.iter().any(|g| g.results == [body.results[2]]),
+            "g_chain_use must survive as Op::Gather preserving the pulled chain's ordering edge"
+        );
+        assert!(
+            gathers.iter().any(|g| g.results == [body.results[3]] && g.operands[1] == flat_idx_b),
+            "flat must not project away whole-slice Gather with barrier-ordered starts"
+        );
+        // Nested Case arm 0 must retain BOTH gathers capturing outer `flat_idx_b`.
+        let case_node = body.nodes.iter().find(|n| matches!(n.op, Op::Case { .. })).expect("case node");
+        let Op::Case { bodies } = &case_node.op else { unreachable!() };
+        let arm_gathers: Vec<&Node> = prog.bodies[bodies[0]]
             .nodes
             .iter()
-            .filter(|n| matches!(n.op, Op::Gather(_)))
+            .filter(|n| matches!(n.op, Op::Gather(_)) && n.operands[1] == flat_idx_b)
             .collect();
-        assert_eq!(gathers.len(), 2, "neither barrier-crossing Gather nor barrier-ordered starts may be dropped");
-        assert_eq!(gathers[0].operands[0], exp_b, "Gather must not cross Barrier onto pre-barrier Exp");
-        assert_eq!(gathers[1].operands[1], idx_b, "Gather must retain barrier-ordered starts operand");
+        assert_eq!(
+            arm_gathers.len(),
+            2,
+            "nested Case capturing outer Barrier starts must retain both Gather nodes: {arm_gathers:?}"
+        );
     }
 }
 

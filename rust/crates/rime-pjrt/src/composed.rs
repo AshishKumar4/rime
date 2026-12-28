@@ -2168,6 +2168,13 @@ fn compact_zero_scatter_adds(program: &mut Program) {
                         && !hosted.contains(&x)
                     {
                         let geometry = if scatter.unique {
+                            let el = program.values[*y].element;
+                            if !el.is_integer()
+                                && program.values[*updates].bytes().saturating_mul(2)
+                                    >= program.values[*y].bytes()
+                            {
+                                continue;
+                            }
                             None
                         } else {
                             let Some(geom) = compact_row_geometry(

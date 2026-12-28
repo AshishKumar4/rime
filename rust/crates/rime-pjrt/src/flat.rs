@@ -13,7 +13,16 @@ use crate::program::{Binary, Body, Compare, Composite, Function, Literal, Node, 
 pub(crate) fn flat(program: &Program) -> Result<Program, Error> {
     let main = program.main();
     let mut to = program.empty_like();
-    let mut writer = Writer { from: program, to: &mut to, names: HashMap::new(), within: false, bodies: Vec::new() };
+    let from_ordered = crate::simplify::order_dependent_values(program);
+    let mut writer = Writer {
+        from: program,
+        to: &mut to,
+        names: HashMap::new(),
+        within: false,
+        bodies: Vec::new(),
+        from_ordered,
+        order_dependent: HashSet::new(),
+    };
     // The function comes first, and its body once it is written.
     writer.to.functions.push(Function { body: 0, ..main.clone() });
     let body = writer.body(main.body);
@@ -31,7 +40,14 @@ pub(crate) struct Copied {
 /// `nodes` of `from` written again into `to`, which is `from` with more in it, each value of them a new one: those that
 /// `names` has are called so, and the others that they use from around them are themselves.
 pub(crate) fn copy(from: &Program, to: &mut Program, nodes: &[Node], names: HashMap<Value, Value>) -> Copied {
-    let mut writer = Writer { from, to, names, within: true, bodies: Vec::new() };
+    let from_ordered = crate::simplify::order_dependent_values(from);
+    let mut order_dependent = crate::simplify::order_dependent_values(to);
+    for (&old, &mapped) in &names {
+        if from_ordered.contains(&old) {
+            order_dependent.insert(mapped);
+        }
+    }
+    let mut writer = Writer { from, to, names, within: true, bodies: Vec::new(), from_ordered, order_dependent };
     let mut copied = Vec::with_capacity(nodes.len());
     writer.write(nodes, &mut copied);
     Copied { nodes: copied, names: writer.names, bodies: writer.bodies }
@@ -46,6 +62,11 @@ struct Writer<'p> {
     within: bool,
     /// Each body written so far, with the body it was written of.
     bodies: Vec<(usize, usize)>,
+    /// Values in `from` carrying a non-pure ordering dependency across all bodies and captures.
+    from_ordered: HashSet<Value>,
+    /// Output values in `to` that carry a non-pure ordering dependency (e.g. `Barrier`), so
+    /// whole-slice `Gather` projection never drops an order-dependent `starts` edge.
+    order_dependent: HashSet<Value>,
 }
 
 impl Writer<'_> {
@@ -53,6 +74,9 @@ impl Writer<'_> {
         self.to.values.push(self.from.values[value].clone());
         let new = self.to.values.len() - 1;
         self.names.insert(value, new);
+        if self.from_ordered.contains(&value) {
+            self.order_dependent.insert(new);
+        }
         if let Some(origin) = self.from.origins.get(&value) {
             self.to.origins.insert(new, origin.clone());
         }
@@ -114,7 +138,7 @@ impl Writer<'_> {
                     self.names.extend(node.results.iter().copied().zip(results));
                     continue;
                 }
-                Op::Gather(gather) => {
+                Op::Gather(gather) if !self.order_dependent.contains(&operands[1]) => {
                     let (source, target) = (&from.values[node.operands[0]], &from.values[node.results[0]]);
                     if let Some(dims) = crate::simplify::projection(gather, source, target) {
                         let (op, operand) =
@@ -144,7 +168,9 @@ impl Writer<'_> {
                 op => op.clone(),
             };
             let results = node.results.iter().map(|value| self.define(*value)).collect();
-            nodes.push(Node { op, operands, results, captures: Vec::new() });
+            let pushed = Node { op, operands, results, captures: Vec::new() };
+            crate::simplify::mark_order_dependent(&pushed, &mut self.order_dependent);
+            nodes.push(pushed);
         }
     }
 
@@ -175,7 +201,9 @@ impl Writer<'_> {
                 ends.push(self.define(*result));
             }
         }
-        nodes.push(Node { op: Op::While { condition, body }, operands: state, results: ends, captures: Vec::new() });
+        let pushed = Node { op: Op::While { condition, body }, operands: state, results: ends, captures: Vec::new() };
+        crate::simplify::mark_order_dependent(&pushed, &mut self.order_dependent);
+        nodes.push(pushed);
     }
 }
 

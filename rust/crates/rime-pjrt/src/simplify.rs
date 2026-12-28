@@ -82,15 +82,7 @@ fn is_gather_pullback_def(program: &Program, node: &Node, hosted: &HashSet<Value
     match &node.op {
         Op::Constant(lit) => lit.splat,
         Op::Broadcast { .. } => node.operands.len() == 1,
-        Op::Unary(_)
-        | Op::Binary(_)
-        | Op::Compare(_)
-        | Op::Order(_)
-        | Op::Select
-        | Op::Clamp
-        | Op::Fma
-        | Op::Convert
-        | Op::Bitcast => {
+        op if is_pointwise(op) => {
             let dst_dims = &program.values[dst].dims;
             !node.operands.is_empty()
                 && node
@@ -155,7 +147,7 @@ fn pull_back_gather(
     dst: Value,
     defs: &HashMap<Value, Node>,
     hosted: &HashSet<Value>,
-    order_dependent: &HashSet<Value>,
+    order_dependent: &mut HashSet<Value>,
     known: &mut HashMap<Value, Literal>,
     memo: &mut GatherMemo,
     kept: &mut Vec<Node>,
@@ -216,6 +208,7 @@ fn pull_back_gather(
     }
 
     // Pass 2: post-order iterative emission sharing `memo` across the barrier region.
+    let emitted_start = kept.len();
     let mut emit_stack: Vec<(Value, Gather, bool)> = vec![(src, gather.clone(), false)];
     while let Some((val, g, expanded)) = emit_stack.pop() {
         let mkey = (val, g.clone(), starts, dst_dims.clone());
@@ -282,7 +275,14 @@ fn pull_back_gather(
             }
         }
     }
-    Some(memo[&(src, gather.clone(), starts, dst_dims)].0)
+    for emitted in &kept[emitted_start..] {
+        mark_order_dependent(emitted, order_dependent);
+    }
+    let pulled = memo[&(src, gather.clone(), starts, dst_dims)].0;
+    if order_dependent.contains(&dst) {
+        order_dependent.insert(pulled);
+    }
+    Some(pulled)
 }
 
 /// Values in `body` whose raw float NaN payload bits can be observed (through `Bitcast`,
@@ -315,6 +315,7 @@ fn bit_observed_values(nodes: &[Node], results: &[Value]) -> HashSet<Value> {
 /// Folds and joins what `program`, which is as `flat` has it, computes.
 pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
     let hosted = crate::spaces::pinned(program);
+    let mut order_dependent = order_dependent_values(program);
     let mut same: HashMap<Value, Value> = HashMap::new();
     let mut known: HashMap<Value, Literal> = HashMap::new();
     for body in 0..program.bodies.len() {
@@ -355,7 +356,6 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
         let mut duses: HashMap<Value, (Value, Value, Vec<u64>)> = HashMap::new();
         let mut gather_defs: HashMap<Value, Node> = HashMap::new();
         let mut gather_memo: GatherMemo = HashMap::new();
-        let mut order_dependent: HashSet<Value> = HashSet::new();
         for mut node in nodes {
             if matches!(node.op, Op::Barrier) {
                 seen.clear();
@@ -373,11 +373,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     *value = *other;
                 }
             }
-            if !is_pure_value_op(&node.op)
-                || node.operands.iter().chain(&node.captures).any(|v| order_dependent.contains(v))
-            {
-                order_dependent.extend(&node.results);
-            }
+            mark_order_dependent(&node, &mut order_dependent);
             // Cancel identity casts (`T -> T`) and widening-then-narrowing round trips
             // (`T -> Wide -> T`, e.g. `bf16 -> f32 -> bf16`) so downstream fusion never wraps
             // hardware-TMA operands in no-op software-staged prologues. For IEEE floats whose
@@ -388,14 +384,14 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 let src_el = program.values[src].element;
                 let dst_el = program.values[dst].element;
                 if src_el == dst_el {
-                    same.insert(dst, src);
+                    record_same(dst, src, &mut same, &mut order_dependent);
                     continue;
                 }
                 if let Some(&orig) = converts.get(&src)
                     && program.values[orig].element == dst_el
                     && (dst_el.bit_round_trips_in(src_el) || !bit_observed.contains(&dst))
                 {
-                    same.insert(dst, orig);
+                    record_same(dst, orig, &mut same, &mut order_dependent);
                     continue;
                 }
             }
@@ -406,7 +402,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
             {
                 let composed: Vec<usize> = outer.iter().map(|&d| inner[d]).collect();
                 if composed.iter().enumerate().all(|(i, &d)| i == d) {
-                    same.insert(node.results[0], orig);
+                    record_same(node.results[0], orig, &mut same, &mut order_dependent);
                     continue;
                 }
                 node.op = Op::transpose(composed, &program.values[orig].dims);
@@ -424,7 +420,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     })
                 };
                 if let Some(&value) = selected {
-                    same.insert(node.results[0], value);
+                    record_same(node.results[0], value, &mut same, &mut order_dependent);
                     continue;
                 }
             }
@@ -436,7 +432,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
             {
                 let orig = same_bytes.get(&src).copied().unwrap_or(src);
                 if program.values[orig] == program.values[dst] {
-                    same.insert(dst, orig);
+                    record_same(dst, orig, &mut same, &mut order_dependent);
                     continue;
                 }
             }
@@ -451,7 +447,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 && known.contains_key(old)
                 && starts.iter().all(|s| known.contains_key(s))
             {
-                same.insert(*dst, *upd);
+                record_same(*dst, *upd, &mut same, &mut order_dependent);
                 continue;
             }
             // Lower constant-start `DynamicSlice` to static `Slice` before slice/concat/DUS rules.
@@ -537,7 +533,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     && start.iter().all(|&s| s == 0)
                     && program.values[src_after].dims == *out_dims
                 {
-                    same.insert(dst, src_after);
+                    record_same(dst, src_after, &mut same, &mut order_dependent);
                     continue;
                 }
             }
@@ -554,7 +550,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 if let [only] = non_empty[..]
                     && program.values[only] == program.values[dst]
                 {
-                    same.insert(dst, only);
+                    record_same(dst, only, &mut same, &mut order_dependent);
                     continue;
                 }
                 if let Some(&first_op) = non_empty.first()
@@ -584,7 +580,7 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                         true
                     });
                     if contiguous && expected == base_dims[dim] {
-                        same.insert(dst, base);
+                        record_same(dst, base, &mut same, &mut order_dependent);
                         continue;
                     }
                 }
@@ -602,13 +598,13 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     *dst,
                     &gather_defs,
                     &hosted,
-                    &order_dependent,
+                    &mut order_dependent,
                     &mut known,
                     &mut gather_memo,
                     &mut kept,
                 )
             {
-                same.insert(*dst, pulled);
+                record_same(*dst, pulled, &mut same, &mut order_dependent);
                 continue;
             }
             let made = match folded(program, &node, &known)? {
@@ -621,7 +617,9 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                 }
                 if let Some(key) = key(program, &node) {
                     if let Some(first) = seen.get(&key) {
-                        same.extend(node.results.iter().copied().zip(first.iter().copied()));
+                        for (&from, &to) in node.results.iter().zip(first.iter()) {
+                            record_same(from, to, &mut same, &mut order_dependent);
+                        }
                         continue;
                     }
                     seen.insert(key, node.results.clone());
@@ -700,6 +698,90 @@ fn propagate_same_origins(program: &mut Program, same: &HashMap<Value, Value>) {
             }
         }
     }
+}
+
+fn record_same(
+    from: Value,
+    to: Value,
+    same: &mut HashMap<Value, Value>,
+    order_dependent: &mut HashSet<Value>,
+) {
+    if order_dependent.contains(&from) {
+        order_dependent.insert(to);
+    }
+    same.insert(from, to);
+}
+
+/// Records `node`'s results in `order_dependent` whenever `node` is non-pure (e.g. `Barrier`,
+/// `After`, collectives, control flow) or depends on an already order-dependent operand/capture.
+/// Returns whether any new value was added.
+pub(crate) fn mark_order_dependent(node: &Node, order_dependent: &mut HashSet<Value>) -> bool {
+    let mut changed = false;
+    if !is_pure_value_op(&node.op)
+        || node.operands.iter().chain(&node.captures).any(|v| order_dependent.contains(v))
+    {
+        for &r in &node.results {
+            changed |= order_dependent.insert(r);
+        }
+    }
+    changed
+}
+
+/// Computes the whole-program set of values carrying a non-pure ordering dependency across all
+/// bodies, captures, calls, composites, and loop-carried arguments so neither `flat` nor `simplify`
+/// drops an ordering edge (including captured outer barriers inside `Case`/`While`).
+pub(crate) fn order_dependent_values(program: &Program) -> HashSet<Value> {
+    let mut ordered = HashSet::new();
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for body in &program.bodies {
+            for node in &body.nodes {
+                grew |= mark_order_dependent(node, &mut ordered);
+                match &node.op {
+                    Op::While { condition, body: turn } => {
+                        for (&op, (&ca, &ba)) in node
+                            .operands
+                            .iter()
+                            .zip(program.bodies[*condition].args.iter().zip(&program.bodies[*turn].args))
+                        {
+                            if ordered.contains(&op) {
+                                grew |= ordered.insert(ca);
+                                grew |= ordered.insert(ba);
+                            }
+                        }
+                        for (&res, (&ca, &ba)) in program.bodies[*turn]
+                            .results
+                            .iter()
+                            .zip(program.bodies[*condition].args.iter().zip(&program.bodies[*turn].args))
+                        {
+                            if ordered.contains(&res) {
+                                grew |= ordered.insert(ca);
+                                grew |= ordered.insert(ba);
+                            }
+                        }
+                    }
+                    Op::Call { function } | Op::Composite(crate::program::Composite { function, .. }) => {
+                        let callee = &program.bodies[program.functions[*function].body];
+                        for (&op, &arg) in node.operands.iter().zip(&callee.args) {
+                            if ordered.contains(&op) {
+                                grew |= ordered.insert(arg);
+                            }
+                        }
+                    }
+                    Op::Manual { body: inner, .. } => {
+                        for (&op, &arg) in node.operands.iter().zip(&program.bodies[*inner].args) {
+                            if ordered.contains(&op) {
+                                grew |= ordered.insert(arg);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    ordered
 }
 
 /// Pure single-body value ops with no side effects, ordering semantics, or nested bodies.
@@ -839,9 +921,8 @@ fn body_text(program: &Program, body: usize) -> String {
     text
 }
 
-/// Whether each element that `op` makes is of an element of each operand at one place, by itself: so of operands that
-/// each hold one value everywhere, it makes one.
-const fn is_each(op: &Op) -> bool {
+/// Whether `op` computes each output element purely from the same-coordinate elements of its operands.
+const fn is_pointwise(op: &Op) -> bool {
     matches!(
         op,
         Op::Unary(_)
@@ -853,7 +934,13 @@ const fn is_each(op: &Op) -> bool {
             | Op::Fma
             | Op::Convert
             | Op::Bitcast
-    ) || op.is_move()
+    )
+}
+
+/// Whether each element that `op` makes is of an element of each operand at one place, by itself: so of operands that
+/// each hold one value everywhere, it makes one.
+const fn is_each(op: &Op) -> bool {
+    is_pointwise(op) || op.is_move()
 }
 
 /// The constants that `node` makes, where constants alone make it, the reference computes it, and what they hold is no
