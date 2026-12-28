@@ -37,7 +37,7 @@ def digitUsed (base : List layout.Mode) (j : ℕ) : List layout.Mode → ℕ
   | [] => 0
   | m :: ms => (m.shape.val - 1) * radixDigit base j m.stride.val + digitUsed base j ms
 
-private theorem digitUsed_append (base : List layout.Mode) (j : ℕ) (l₁ l₂ : List layout.Mode) :
+theorem digitUsed_append (base : List layout.Mode) (j : ℕ) (l₁ l₂ : List layout.Mode) :
     digitUsed base j (l₁ ++ l₂) = digitUsed base j l₁ + digitUsed base j l₂ := by
   induction l₁ with
   | nil => simp [digitUsed]
@@ -176,7 +176,7 @@ private theorem crd2idxPrefix_mul_of_no_carry (base : List layout.Mode) (c d : �
     · rw [Nat.succ_mul, hdig_s j hj, hdig_k j hj, Nat.succ_mul]
     · rw [Nat.succ_mul, hcrd_s, hcrd_k, Nat.succ_mul]
 
-private theorem crd2idxPrefix_crd2idxMod_of_no_carry (base src out : List layout.Mode)
+theorem crd2idxPrefix_crd2idxMod_of_no_carry (base src out : List layout.Mode)
     (hok : ∀ m ∈ base, ModeOk m)
     (hsok : ∀ m ∈ src, ModeOk m)
     (hlen : out.length = src.length)
@@ -334,7 +334,7 @@ theorem flat_layout_beside_spec (self other : layout.FlatLayout)
   step with extend_modes_spec v (alloc.vec.Vec.deref other.modes) hfit as ⟨v1, hv1⟩
   rw [hv1, hv, hderef]
 
-private theorem flat_layout_digits_spec (self : layout.FlatLayout) (hok : FlatLayoutOk self) :
+theorem flat_layout_digits_spec (self : layout.FlatLayout) (hok : FlatLayoutOk self) :
     layout.FlatLayout.digits self ⦃ d =>
       d.carry = false ∧
       d.used.length = self.modes.length ∧
@@ -949,7 +949,7 @@ private theorem compose_mode_spec (self : layout.FlatLayout) (mode : layout.Mode
       rw [WP.spec_ok]
       exact ⟨hd1_len, trivial⟩
 
-private theorem compose_axes_spec (self rhs : layout.FlatLayout) (digits : layout.Digits)
+theorem compose_axes_spec (self rhs : layout.FlatLayout) (digits : layout.Digits)
     (hok : FlatLayoutOk self)
     (hulen : digits.used.length = self.modes.length)
     (hinit : digits.carry = false →
@@ -1165,7 +1165,7 @@ private theorem compose_axes_spec (self rhs : layout.FlatLayout) (digits : layou
              omega,
           hres_sz.trans hesz, src, out.val, hlen_s, hsok, heok, hsz, hesz, hcrd, hres_mod, hmatch, hdig⟩
 
-private theorem matches_composition_spec (self rhs candidate : layout.FlatLayout) :
+theorem matches_composition_spec (self rhs candidate : layout.FlatLayout) :
     layout.FlatLayout.matches_composition self rhs candidate ⦃ r =>
       match r with
       | .Err _ => True
@@ -1363,6 +1363,8 @@ theorem flat_layout_logical_divide_spec (self tiler : layout.FlatLayout)
       | .Ok (tile, rest) =>
           FlatLayoutOk self ∧ FlatLayoutOk tiler ∧ FlatLayoutOk tile ∧ FlatLayoutOk rest ∧
             0 < tile.modes.length ∧ 0 < rest.modes.length ∧
+            tile.modes.length ≤ max 1 (64 * tiler.modes.length) ∧
+            rest.modes.length ≤ max 1 (64 * (tiler.modes.length + 1)) ∧
             modeListSize tile.modes.val = modeListSize tiler.modes.val ∧
             ∃ comp : layout.FlatLayout,
               FlatLayoutOk comp ∧ 0 < comp.modes.length ∧
@@ -1452,7 +1454,8 @@ theorem flat_layout_logical_divide_spec (self tiler : layout.FlatLayout)
                 simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
               | Ok _ =>
                 simp only [bind_ok, WP.spec_ok]
-                refine ⟨hself_ok, htiler_ok, htile_ok, hrest_ok, htile_pos, hrest_pos, htile_sz,
+                refine ⟨hself_ok, htiler_ok, htile_ok, hrest_ok, htile_pos, hrest_pos,
+                  htile_le, by omega, htile_sz,
                   comp, hcomp_ok, hcomp_pos, hrest_sz, by rwa [← hbsz_eq], hcomp_tile,
                   fun i hi j hj => ?_⟩
                 set S := modeListSize tiler.modes.val
@@ -1546,7 +1549,8 @@ theorem flat_layout_logical_divide_spec (self tiler : layout.FlatLayout)
                   have heq_idx : k - out_t.length = k - src_t.length := by omega
                   rw [heq_idx]
                   exact hmatch_r (k - src_t.length) (by omega)
-              refine ⟨hself_ok, htiler_ok, htile_ok, hrest_ok, htile_pos, hrest_pos, htile_sz,
+              refine ⟨hself_ok, htiler_ok, htile_ok, hrest_ok, htile_pos, hrest_pos,
+                htile_le, by omega, htile_sz,
                 comp, hcomp_ok, hcomp_pos, hrest_sz, by rwa [← hbsz_eq], hcomp_tile,
                 fun i hi j hj => ?_⟩
               set S := modeListSize tiler.modes.val

@@ -61,7 +61,7 @@ theorem packed_layout_new_spec (elem : subbyte.ElementBits) (l : layout.Layout) 
     subbyte.PackedLayout.new elem l ⦃ pl => pl = { elem, layout := l } ⦄ := by
   simp [subbyte.PackedLayout.new, WP.spec_ok]
 
-private theorem int_tuple_pair_spec (a b : layout.IntTuple) :
+theorem int_tuple_pair_spec (a b : layout.IntTuple) :
     layout.IntTuple.pair a b ⦃ t =>
       ∃ v, t = .Tuple v ∧ v.val = [a, b] ∧
         intTupleLeaves t = intTupleLeaves a ++ intTupleLeaves b ⦄ := by
@@ -531,31 +531,28 @@ theorem layout_rank_spec (self : layout.Layout) :
 /-- `Layout::coalesce` characterizes every error variant and preserves `size`, `cosize`, and
 pointwise `crd2idx` across every in-bounds index `idx < size`. -/
 theorem layout_coalesce_spec (self : layout.Layout)
-    (hs_fit : (intTupleLeaves self.shape).length ≤ Usize.max)
-    (hd_fit : (intTupleLeaves self.stride).length ≤ Usize.max) :
+    (hs_fit : (intTupleLeaves self.shape).length ≤ Usize.max) :
     layout.Layout.coalesce self ⦃ r =>
       match r with
       | .Err .CongruenceMismatch =>
-          (intTupleLeaves self.shape).length ≠ (intTupleLeaves self.stride).length
+          intTupleCongruent self.shape self.stride = false
       | .Err .ZeroExtent =>
-          (intTupleLeaves self.shape).length = (intTupleLeaves self.stride).length ∧
+          intTupleCongruent self.shape self.stride = true ∧
           ∃ x ∈ intTupleLeaves self.shape, x.val = 0
       | .Err .Overflow =>
-          (intTupleLeaves self.shape).length = (intTupleLeaves self.stride).length ∧
-          (∀ x ∈ intTupleLeaves self.shape, 0 < x.val) ∧
+          LayoutOk self ∧
           U64.max < u64ListProd (intTupleLeaves self.shape)
       | .Err _ => False
       | .Ok l =>
+          LayoutOk self ∧
           LayoutOk l ∧
-          (intTupleLeaves self.shape).length = (intTupleLeaves self.stride).length ∧
-          (∀ x ∈ intTupleLeaves self.shape, 0 < x.val) ∧
           modeListSize (layoutFlatModes l) = modeListSize (layoutFlatModes self) ∧
           modeListCosize (layoutFlatModes l) = modeListCosize (layoutFlatModes self) ∧
           ∀ idx < modeListSize (layoutFlatModes self),
             crd2idxPrefix (layoutFlatModes l) idx (layoutFlatModes l).length =
               crd2idxPrefix (layoutFlatModes self) idx (layoutFlatModes self).length ⦄ := by
   unfold layout.Layout.coalesce
-  apply WP.spec_bind (layout_flatten_spec self hs_fit hd_fit)
+  apply WP.spec_bind (layout_flatten_spec self hs_fit)
   intro r1 hr1
   cases r1 with
   | Err e =>
@@ -563,7 +560,7 @@ theorem layout_coalesce_spec (self : layout.Layout)
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok] at hr1 ⊢
     all_goals exact hr1
   | Ok fl =>
-    obtain ⟨hlen, hpos, hfl_ok, _, hmodes, hsz⟩ := hr1
+    obtain ⟨hself_ok, hfl_ok, _, hmodes, hsz⟩ := hr1
     simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
     apply WP.spec_bind (flat_layout_coalesce_spec fl)
     intro r2 hr2
@@ -573,7 +570,7 @@ theorem layout_coalesce_spec (self : layout.Layout)
       · exact False.elim (hr2 hfl_ok)
       · rcases hr2 with hnot | hov
         · exact False.elim (hnot hfl_ok)
-        · exact ⟨hlen, hpos, by rwa [hsz] at hov⟩
+        · exact ⟨hself_ok, by rwa [hsz] at hov⟩
     | Ok cfl =>
       obtain ⟨_, hcfl_ok, hcfl_pos, _, hcfl_sz, hcfl_cos, hcfl_crd⟩ := hr2
       simp only [bind_ok]
@@ -591,7 +588,7 @@ theorem layout_coalesce_spec (self : layout.Layout)
           change (layoutFlatModes l).length = cfl.modes.val.length; rw [hfm_eq]
         have hfl_len : (layoutFlatModes self).length = fl.modes.length := by
           change (layoutFlatModes self).length = fl.modes.val.length; rw [hmodes]
-        refine ⟨hlok, hlen, hpos, by rw [hfm_eq, ← hmodes]; exact hcfl_sz,
+        refine ⟨hself_ok, hlok, by rw [hfm_eq, ← hmodes]; exact hcfl_sz,
           by rw [hfm_eq, ← hmodes]; exact hcfl_cos, fun idx hidx => ?_⟩
         rw [hl_len, hfl_len, hfm_eq, ← hmodes]
         exact hcfl_crd idx (by rwa [hmodes])
@@ -600,33 +597,27 @@ theorem layout_coalesce_spec (self : layout.Layout)
 exact disjoint-tiling bijection and span-sum / `cotarget` coverage theorem. -/
 theorem layout_complement_spec (self : layout.Layout) (cotarget : U64)
     (hs_fit : (intTupleLeaves self.shape).length ≤ Usize.max)
-    (hd_fit : (intTupleLeaves self.stride).length ≤ Usize.max)
     (hroom : (layoutFlatModes self).length < Usize.max) :
     layout.Layout.complement self cotarget ⦃ r =>
       match r with
       | .Err .CongruenceMismatch =>
-          (intTupleLeaves self.shape).length ≠ (intTupleLeaves self.stride).length
+          intTupleCongruent self.shape self.stride = false
       | .Err .ZeroExtent =>
-          (intTupleLeaves self.shape).length = (intTupleLeaves self.stride).length ∧
+          intTupleCongruent self.shape self.stride = true ∧
           ∃ x ∈ intTupleLeaves self.shape, x.val = 0
-      | .Err .InvalidComplement =>
-          (intTupleLeaves self.shape).length = (intTupleLeaves self.stride).length ∧
-          (∀ x ∈ intTupleLeaves self.shape, 0 < x.val)
-      | .Err .Overflow =>
-          (intTupleLeaves self.shape).length = (intTupleLeaves self.stride).length ∧
-          (∀ x ∈ intTupleLeaves self.shape, 0 < x.val)
+      | .Err .InvalidComplement => LayoutOk self
+      | .Err .Overflow => LayoutOk self
       | .Err _ => False
       | .Ok comp =>
+          LayoutOk self ∧
           LayoutOk comp ∧
-          (intTupleLeaves self.shape).length = (intTupleLeaves self.stride).length ∧
-          (∀ x ∈ intTupleLeaves self.shape, 0 < x.val) ∧
           DisjointTiling (posModes (layoutFlatModes self)) (layoutFlatModes comp)
             (posModeSize (layoutFlatModes self) * modeListSize (layoutFlatModes comp)) ∧
           modeListSpanSum (layoutFlatModes self) + modeListSpanSum (layoutFlatModes comp) + 1 =
             posModeSize (layoutFlatModes self) * modeListSize (layoutFlatModes comp) ∧
           cotarget.val ≤ posModeSize (layoutFlatModes self) * modeListSize (layoutFlatModes comp) ⦄ := by
   unfold layout.Layout.complement
-  apply WP.spec_bind (layout_flatten_spec self hs_fit hd_fit)
+  apply WP.spec_bind (layout_flatten_spec self hs_fit)
   intro r1 hr1
   cases r1 with
   | Err e =>
@@ -634,7 +625,7 @@ theorem layout_complement_spec (self : layout.Layout) (cotarget : U64)
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok] at hr1 ⊢
     all_goals exact hr1
   | Ok fl =>
-    obtain ⟨hlen, hpos, hfl_ok, _, hmodes, _⟩ := hr1
+    obtain ⟨hself_ok, hfl_ok, _, hmodes, _⟩ := hr1
     simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
     have hfl_room : fl.modes.length < Usize.max := by
       change fl.modes.val.length < Usize.max; rwa [hmodes]
@@ -644,8 +635,8 @@ theorem layout_complement_spec (self : layout.Layout) (cotarget : U64)
     | Err e =>
       cases e <;> simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok] at hr2 ⊢
       · exact False.elim (hr2 hfl_ok)
-      · exact ⟨hlen, hpos⟩
-      · exact ⟨hlen, hpos⟩
+      · exact hself_ok
+      · exact hself_ok
     | Ok cfl =>
       obtain ⟨_, _, hcfl_ok, hcfl_pos, _, hspan, hcov, hdt, _⟩ := hr2
       simp only [bind_ok]
@@ -659,27 +650,28 @@ theorem layout_complement_spec (self : layout.Layout) (cotarget : U64)
       | Ok comp =>
         obtain ⟨_, hlok, _, _, hfm, _⟩ := hr3
         have hfm_eq : layoutFlatModes comp = cfl.modes.val := hfm hcfl_pos
-        refine ⟨hlok, hlen, hpos, ?_, ?_, ?_⟩
+        refine ⟨hself_ok, hlok, ?_, ?_, ?_⟩
         · rw [hfm_eq, ← hmodes]; exact hdt
         · rw [hfm_eq, ← hmodes]; exact hspan
         · rw [hfm_eq, ← hmodes]; exact hcov
 
-/-- `Layout::logical_product` pairs `self` with its repetition layout `rep`, preserving `LayoutOk`,
-exact concatenated flat modes `layoutFlatModes self ++ repModes`, and the CuTe logical-product
-composition and disjoint-tile laws. -/
+/-- `Layout::logical_product` pairs `self` with its repetition layout `rep`, rejecting incongruent
+inputs with `CongruenceMismatch`, and on `Ok prod` preserving `LayoutOk`, exact concatenated flat
+modes `layoutFlatModes self ++ repModes`, and the CuTe logical-product composition and
+disjoint-tile laws. -/
 theorem layout_logical_product_spec (self tiler : layout.Layout)
     (hs_fit : (intTupleLeaves self.shape).length ≤ Usize.max)
-    (hd_fit : (intTupleLeaves self.stride).length ≤ Usize.max)
     (hts_fit : (intTupleLeaves tiler.shape).length ≤ Usize.max)
-    (htd_fit : (intTupleLeaves tiler.stride).length ≤ Usize.max)
     (hself_room : (layoutFlatModes self).length < Usize.max)
     (htiler_room : 64 * (layoutFlatModes tiler).length ≤ Usize.max)
     (hsum_fit : (layoutFlatModes self).length + 64 * (layoutFlatModes tiler).length ≤ Usize.max) :
     layout.Layout.logical_product self tiler ⦃ r =>
       match r with
-      | .Err _ => True
+      | .Err e =>
+          (intTupleCongruent self.shape self.stride = false ∨
+           intTupleCongruent tiler.shape tiler.stride = false) → e = .CongruenceMismatch
       | .Ok prod =>
-          LayoutOk prod ∧
+          LayoutOk self ∧ LayoutOk tiler ∧ LayoutOk prod ∧
           ∃ repModes : List layout.Mode,
             layoutFlatModes prod = layoutFlatModes self ++ repModes ∧
             modeListSize repModes = modeListSize (layoutFlatModes tiler) ∧
@@ -703,155 +695,173 @@ theorem layout_logical_product_spec (self tiler : layout.Layout)
                   crd2idxPrefix (layoutFlatModes tiler) j₁ (layoutFlatModes tiler).length =
                     crd2idxPrefix (layoutFlatModes tiler) j₂ (layoutFlatModes tiler).length) ⦄ := by
   unfold layout.Layout.logical_product
-  apply WP.spec_bind (layout_flatten_spec self hs_fit hd_fit)
-  intro r1 hr1
-  cases r1 with
-  | Err _ =>
+  apply WP.spec_bind (layout_check_congruent_spec self)
+  intro rc0 hrc0
+  cases rc0 with
+  | Err e =>
     simp [core.result.Result.Insts.CoreOpsTry.branch,
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
-  | Ok afl =>
-    obtain ⟨_, _, hafl_ok, hafl_pos, hamodes, _⟩ := hr1
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok, hrc0.1]
+  | Ok _ =>
     simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
-    apply WP.spec_bind (layout_flatten_spec tiler hts_fit htd_fit)
-    intro r2 hr2
-    cases r2 with
-    | Err _ =>
-      simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
-    | Ok tfl =>
-      obtain ⟨_, _, _, htfl_pos, htmodes, _⟩ := hr2
+    apply WP.spec_bind (layout_check_congruent_spec tiler)
+    intro rc1 hrc1
+    cases rc1 with
+    | Err e =>
+      simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok, hrc1.1]
+    | Ok _ =>
+      have hbad_absurd : ∀ (e : layout.LayoutError),
+          (intTupleCongruent self.shape self.stride = false ∨
+           intTupleCongruent tiler.shape tiler.stride = false) → e = .CongruenceMismatch := by
+        intro _ h; rcases h with h | h <;> simp_all
       simp only [bind_ok]
-      have ha_room : afl.modes.length < Usize.max := by
-        change afl.modes.val.length < Usize.max; rwa [hamodes]
-      have ht_room : 64 * tfl.modes.length ≤ Usize.max := by
-        change 64 * tfl.modes.val.length ≤ Usize.max; rwa [htmodes]
-      apply WP.spec_bind (flat_layout_logical_product_spec afl tfl ha_room ht_room)
-      intro r3 hr3
-      cases r3 with
-      | Err _ =>
+      apply WP.spec_bind (layout_flatten_spec self hs_fit)
+      intro r1 hr1
+      cases r1 with
+      | Err e =>
         simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
-      | Ok p =>
-        rcases p with ⟨base, rep⟩
-        obtain ⟨rfl, _, _, hrep_ok, hrep_pos, hrep_le, hrep_sz, comp, hcomp_ok, hcomp_pos, hcos_le, _, hdt, hrep_crd, hdisj_off⟩ := hr3
+        exact hbad_absurd e
+      | Ok afl =>
+        obtain ⟨hself_ok, hafl_ok, hafl_pos, hamodes, _⟩ := hr1
         simp only [bind_ok]
-        apply WP.spec_bind (layout_from_flat_spec base)
-        intro r4 hr4
-        cases r4 with
+        apply WP.spec_bind (layout_flatten_spec tiler hts_fit)
+        intro r2 hr2
+        cases r2 with
         | Err e =>
-          cases e with
-          | ZeroExtent => exact False.elim (hr4 hafl_ok)
-          | _ => exact False.elim hr4
-        | Ok base_l =>
-          obtain ⟨_, hbase_ok, hbase_sh_len, hbase_st_len, hbase_fm, _⟩ := hr4
+          simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
+          exact hbad_absurd e
+        | Ok tfl =>
+          obtain ⟨htiler_ok, _, htfl_pos, htmodes, _⟩ := hr2
           simp only [bind_ok]
-          apply WP.spec_bind (layout_from_flat_spec rep)
-          intro r5 hr5
-          cases r5 with
+          have ha_room : afl.modes.length < Usize.max := by
+            change afl.modes.val.length < Usize.max; rwa [hamodes]
+          have ht_room : 64 * tfl.modes.length ≤ Usize.max := by
+            change 64 * tfl.modes.val.length ≤ Usize.max; rwa [htmodes]
+          apply WP.spec_bind (flat_layout_logical_product_spec afl tfl ha_room ht_room)
+          intro r3 hr3
+          cases r3 with
           | Err e =>
-            cases e with
-            | ZeroExtent => exact False.elim (hr5 hrep_ok)
-            | _ => exact False.elim hr5
-          | Ok rep_l =>
-            obtain ⟨_, hrep_lok, hrep_sh_len, hrep_st_len, hrep_fm, _⟩ := hr5
+            simp [core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual, WP.spec_ok]
+            exact hbad_absurd e
+          | Ok p =>
+            rcases p with ⟨base, rep⟩
+            obtain ⟨rfl, _, _, hrep_ok, hrep_pos, hrep_le, hrep_sz, comp, hcomp_ok, hcomp_pos, hcos_le, _, hdt, hrep_crd, hdisj_off⟩ := hr3
             simp only [bind_ok]
-            apply WP.spec_bind (int_tuple_pair_spec base_l.shape rep_l.shape)
-            rintro sh_pair ⟨vsh, rfl, hvsh, hsh_leaves⟩
-            apply WP.spec_bind (int_tuple_pair_spec base_l.stride rep_l.stride)
-            rintro st_pair ⟨vst, rfl, hvst, hst_leaves⟩
-            have hbase_fm_eq : layoutFlatModes base_l = base.modes.val := hbase_fm hafl_pos
-            have hrep_fm_eq : layoutFlatModes rep_l = rep.modes.val := hrep_fm hrep_pos
-            have hfit_pair : (intTupleLeaves (.Tuple vsh)).length ≤ Usize.max := by
-              have hle_rep : rep.modes.val.length ≤ max 1 (64 * tfl.modes.val.length) := hrep_le
-              have htfl_pos' : 0 < tfl.modes.val.length := htfl_pos
-              rw [hsh_leaves, List.length_append, hbase_sh_len, hrep_sh_len, hamodes]
-              rw [htmodes] at hle_rep htfl_pos'
-              omega
-            have hpair_cong : intTupleCongruent (.Tuple vsh) (.Tuple vst) = true := by
-              rw [intTupleCongruent_tuple_tuple, hvsh, hvst, intTupleListCongruent_cons,
-                intTupleListCongruent_cons, intTupleListCongruent_nil, hbase_ok.1, hrep_lok.1]
-              rfl
-            have hpair_pos : ∀ x ∈ intTupleLeaves (.Tuple vsh), 0 < x.val := by
-              intro x hx
-              rw [hsh_leaves, List.mem_append] at hx
-              rcases hx with h1 | h2
-              · exact hbase_ok.2 x h1
-              · exact hrep_lok.2 x h2
-            apply WP.spec_mono (layout_new_spec (.Tuple vsh) (.Tuple vst) hfit_pair)
-            intro r6 hr6
-            cases r6 with
+            apply WP.spec_bind (layout_from_flat_spec base)
+            intro r4 hr4
+            cases r4 with
             | Err e =>
               cases e with
-              | CongruenceMismatch => rw [hpair_cong] at hr6; exact nomatch hr6
-              | ZeroExtent =>
-                obtain ⟨_, x, hx, hx0⟩ := hr6
-                have := hpair_pos x hx
-                omega
-              | _ => exact False.elim hr6
-            | Ok prod =>
-              obtain ⟨hprod_ok, rfl⟩ := hr6
-              have hprod_fm : layoutFlatModes { shape := .Tuple vsh, stride := .Tuple vst } =
-                  layoutFlatModes self ++ rep.modes.val := by
-                have hafl_pos' : 0 < base.modes.val.length := hafl_pos
-                have hrep_pos' : 0 < rep.modes.val.length := hrep_pos
-                have hbase_zip : List.zipWith (fun sh st => ({ shape := sh, stride := st } : layout.Mode))
-                    (intTupleLeaves base_l.shape) (intTupleLeaves base_l.stride) = base.modes.val := by
-                  unfold layoutFlatModes at hbase_fm_eq; dsimp only at hbase_fm_eq
-                  have hne : (intTupleLeaves base_l.shape).isEmpty = false := by
-                    cases hl : intTupleLeaves base_l.shape with
-                    | nil => rw [hl] at hbase_sh_len; simp only [List.length_nil] at hbase_sh_len; omega
-                    | cons _ _ => rfl
-                  simpa [hne] using hbase_fm_eq
-                have hrep_zip : List.zipWith (fun sh st => ({ shape := sh, stride := st } : layout.Mode))
-                    (intTupleLeaves rep_l.shape) (intTupleLeaves rep_l.stride) = rep.modes.val := by
-                  unfold layoutFlatModes at hrep_fm_eq; dsimp only at hrep_fm_eq
-                  have hne : (intTupleLeaves rep_l.shape).isEmpty = false := by
-                    cases hl : intTupleLeaves rep_l.shape with
-                    | nil => rw [hl] at hrep_sh_len; simp only [List.length_nil] at hrep_sh_len; omega
-                    | cons _ _ => rfl
-                  simpa [hne] using hrep_fm_eq
-                conv_lhs => unfold layoutFlatModes
-                dsimp only
-                rw [hsh_leaves, hst_leaves, List.zipWith_append (by omega), hbase_zip, hrep_zip, ← hamodes]
-                have hne : (intTupleLeaves base_l.shape ++ intTupleLeaves rep_l.shape).isEmpty = false := by
-                  cases hl : intTupleLeaves base_l.shape with
-                  | nil => rw [hl] at hbase_sh_len; simp only [List.length_nil] at hbase_sh_len; omega
-                  | cons _ _ => rfl
-                simp [hne]
-              have ht_len : (layoutFlatModes tiler).length = tfl.modes.length := by
-                change (layoutFlatModes tiler).length = tfl.modes.val.length; rw [htmodes]
-              refine ⟨hprod_ok, rep.modes.val, hprod_fm, by rw [← htmodes]; exact hrep_sz,
-                comp, hcomp_ok, hcomp_pos, by rw [← htmodes]; exact hcos_le,
-                by rw [← hamodes]; exact hdt, fun j hj => ?_, fun i₁ i₂ hi₁ hi₂ j₁ j₂ hj₁ hj₂ heq => ?_⟩
-              · rw [ht_len, ← htmodes]
-                exact hrep_crd j (by rwa [htmodes])
-              · rw [ht_len, ← htmodes]
-                exact hdisj_off i₁ i₂ (by rwa [hamodes]) (by rwa [hamodes]) j₁ j₂
-                  (by rwa [htmodes]) (by rwa [htmodes]) (by simpa only [← hamodes, ← htmodes] using heq)
+              | ZeroExtent => exact False.elim (hr4 hafl_ok)
+              | _ => exact False.elim hr4
+            | Ok base_l =>
+              obtain ⟨_, hbase_ok, hbase_sh_len, hbase_st_len, hbase_fm, _⟩ := hr4
+              simp only [bind_ok]
+              apply WP.spec_bind (layout_from_flat_spec rep)
+              intro r5 hr5
+              cases r5 with
+              | Err e =>
+                cases e with
+                | ZeroExtent => exact False.elim (hr5 hrep_ok)
+                | _ => exact False.elim hr5
+              | Ok rep_l =>
+                obtain ⟨_, hrep_lok, hrep_sh_len, hrep_st_len, hrep_fm, _⟩ := hr5
+                simp only [bind_ok]
+                apply WP.spec_bind (int_tuple_pair_spec base_l.shape rep_l.shape)
+                rintro sh_pair ⟨vsh, rfl, hvsh, hsh_leaves⟩
+                apply WP.spec_bind (int_tuple_pair_spec base_l.stride rep_l.stride)
+                rintro st_pair ⟨vst, rfl, hvst, hst_leaves⟩
+                have hbase_fm_eq : layoutFlatModes base_l = base.modes.val := hbase_fm hafl_pos
+                have hrep_fm_eq : layoutFlatModes rep_l = rep.modes.val := hrep_fm hrep_pos
+                have hfit_pair : (intTupleLeaves (.Tuple vsh)).length ≤ Usize.max := by
+                  have hle_rep : rep.modes.val.length ≤ max 1 (64 * tfl.modes.val.length) := hrep_le
+                  have htfl_pos' : 0 < tfl.modes.val.length := htfl_pos
+                  rw [hsh_leaves, List.length_append, hbase_sh_len, hrep_sh_len, hamodes]
+                  rw [htmodes] at hle_rep htfl_pos'
+                  omega
+                have hpair_cong : intTupleCongruent (.Tuple vsh) (.Tuple vst) = true := by
+                  rw [intTupleCongruent_tuple_tuple, hvsh, hvst, intTupleListCongruent_cons,
+                    intTupleListCongruent_cons, intTupleListCongruent_nil, hbase_ok.1, hrep_lok.1]
+                  rfl
+                have hpair_pos : ∀ x ∈ intTupleLeaves (.Tuple vsh), 0 < x.val := by
+                  intro x hx
+                  rw [hsh_leaves, List.mem_append] at hx
+                  rcases hx with h1 | h2
+                  · exact hbase_ok.2 x h1
+                  · exact hrep_lok.2 x h2
+                apply WP.spec_mono (layout_new_spec (.Tuple vsh) (.Tuple vst) hfit_pair)
+                intro r6 hr6
+                cases r6 with
+                | Err e =>
+                  cases e with
+                  | CongruenceMismatch => rw [hpair_cong] at hr6; exact nomatch hr6
+                  | ZeroExtent =>
+                    obtain ⟨_, x, hx, hx0⟩ := hr6
+                    have := hpair_pos x hx
+                    omega
+                  | _ => exact False.elim hr6
+                | Ok prod =>
+                  obtain ⟨hprod_ok, rfl⟩ := hr6
+                  have hprod_fm : layoutFlatModes { shape := .Tuple vsh, stride := .Tuple vst } =
+                      layoutFlatModes self ++ rep.modes.val := by
+                    have hafl_pos' : 0 < base.modes.val.length := hafl_pos
+                    have hrep_pos' : 0 < rep.modes.val.length := hrep_pos
+                    have hbase_zip : List.zipWith (fun sh st => ({ shape := sh, stride := st } : layout.Mode))
+                        (intTupleLeaves base_l.shape) (intTupleLeaves base_l.stride) = base.modes.val := by
+                      unfold layoutFlatModes at hbase_fm_eq; dsimp only at hbase_fm_eq
+                      have hne : (intTupleLeaves base_l.shape).isEmpty = false := by
+                        cases hl : intTupleLeaves base_l.shape with
+                        | nil => rw [hl] at hbase_sh_len; simp only [List.length_nil] at hbase_sh_len; omega
+                        | cons _ _ => rfl
+                      simpa [hne] using hbase_fm_eq
+                    have hrep_zip : List.zipWith (fun sh st => ({ shape := sh, stride := st } : layout.Mode))
+                        (intTupleLeaves rep_l.shape) (intTupleLeaves rep_l.stride) = rep.modes.val := by
+                      unfold layoutFlatModes at hrep_fm_eq; dsimp only at hrep_fm_eq
+                      have hne : (intTupleLeaves rep_l.shape).isEmpty = false := by
+                        cases hl : intTupleLeaves rep_l.shape with
+                        | nil => rw [hl] at hrep_sh_len; simp only [List.length_nil] at hrep_sh_len; omega
+                        | cons _ _ => rfl
+                      simpa [hne] using hrep_fm_eq
+                    conv_lhs => unfold layoutFlatModes
+                    dsimp only
+                    rw [hsh_leaves, hst_leaves, List.zipWith_append (by omega), hbase_zip, hrep_zip, ← hamodes]
+                    have hne : (intTupleLeaves base_l.shape ++ intTupleLeaves rep_l.shape).isEmpty = false := by
+                      cases hl : intTupleLeaves base_l.shape with
+                      | nil => rw [hl] at hbase_sh_len; simp only [List.length_nil] at hbase_sh_len; omega
+                      | cons _ _ => rfl
+                    simp [hne]
+                  have ht_len : (layoutFlatModes tiler).length = tfl.modes.length := by
+                    change (layoutFlatModes tiler).length = tfl.modes.val.length; rw [htmodes]
+                  refine ⟨hself_ok, htiler_ok, hprod_ok, rep.modes.val, hprod_fm, by rw [← htmodes]; exact hrep_sz,
+                    comp, hcomp_ok, hcomp_pos, by rw [← htmodes]; exact hcos_le,
+                    by rw [← hamodes]; exact hdt, fun j hj => ?_, fun i₁ i₂ hi₁ hi₂ j₁ j₂ hj₁ hj₂ heq => ?_⟩
+                  · rw [ht_len, ← htmodes]
+                    exact hrep_crd j (by rwa [htmodes])
+                  · rw [ht_len, ← htmodes]
+                    exact hdisj_off i₁ i₂ (by rwa [hamodes]) (by rwa [hamodes]) j₁ j₂
+                      (by rwa [htmodes]) (by rwa [htmodes]) (by simpa only [← hamodes, ← htmodes] using heq)
 
 /-- `Layout::contiguous_stride` is sound and complete for strided bijectivity of a hierarchical
 layout's flattened `crd2idx`. -/
 theorem layout_contiguous_stride_spec (self : layout.Layout)
-    (hs_fit : (intTupleLeaves self.shape).length ≤ Usize.max)
-    (hd_fit : (intTupleLeaves self.stride).length ≤ Usize.max) :
+    (hs_fit : (intTupleLeaves self.shape).length ≤ Usize.max) :
     layout.Layout.contiguous_stride self ⦃ r =>
       match r with
       | .Err _ =>
-          (intTupleLeaves self.shape).length ≠ (intTupleLeaves self.stride).length ∨
+          intTupleCongruent self.shape self.stride = false ∨
           (∃ x ∈ intTupleLeaves self.shape, x.val = 0) ∨
           (∃ m0 ∈ layoutFlatModes self, 1 < m0.shape.val ∧
             (∀ m ∈ layoutFlatModes self, 1 < m.shape.val → m0.stride.val ≤ m.stride.val) ∧
             U64.max < m0.stride.val * modeListSize (layoutFlatModes self))
       | .Ok none =>
-          (intTupleLeaves self.shape).length = (intTupleLeaves self.stride).length ∧
-          (∀ x ∈ intTupleLeaves self.shape, 0 < x.val) ∧
+          LayoutOk self ∧
           ∀ s, ¬HasContiguousStride (layoutFlatModes self) s
       | .Ok (some s) =>
-          (intTupleLeaves self.shape).length = (intTupleLeaves self.stride).length ∧
-          (∀ x ∈ intTupleLeaves self.shape, 0 < x.val) ∧
+          LayoutOk self ∧
           HasContiguousStride (layoutFlatModes self) s.val ∧
           modeListSpanSum (layoutFlatModes self) = s.val * (modeListSize (layoutFlatModes self) - 1) ∧
           (s.val ≠ 1 → ¬HasContiguousStride (layoutFlatModes self) 1) ⦄ := by
   unfold layout.Layout.contiguous_stride
-  apply WP.spec_bind (layout_flatten_spec self hs_fit hd_fit)
+  apply WP.spec_bind (layout_flatten_spec self hs_fit)
   intro r1 hr1
   cases r1 with
   | Err e =>
@@ -860,7 +870,7 @@ theorem layout_contiguous_stride_spec (self : layout.Layout)
     · exact Or.inr (Or.inl hr1.2)
     · exact Or.inl hr1
   | Ok fl =>
-    obtain ⟨hlen, hpos, hfl_ok, _, hmodes, _⟩ := hr1
+    obtain ⟨hself_ok, hfl_ok, _, hmodes, _⟩ := hr1
     simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
     apply WP.spec_mono (flat_layout_contiguous_stride_spec fl)
     intro r2 hr2
@@ -871,31 +881,29 @@ theorem layout_contiguous_stride_spec (self : layout.Layout)
       · exact Or.inr (Or.inr (by rwa [hmodes] at hov))
     | Ok opt =>
       cases opt with
-      | none => exact ⟨hlen, hpos, by rw [← hmodes]; exact hr2.2⟩
+      | none => exact ⟨hself_ok, by rw [← hmodes]; exact hr2.2⟩
       | some s =>
         obtain ⟨_, hcs, hspan, hne1⟩ := hr2
-        exact ⟨hlen, hpos, by rwa [hmodes] at hcs, by rwa [hmodes] at hspan, by rwa [hmodes] at hne1⟩
+        exact ⟨hself_ok, by rwa [hmodes] at hcs, by rwa [hmodes] at hspan, by rwa [hmodes] at hne1⟩
 
 /-- `Layout::is_contiguous` is sound and complete for unit-stride bijectivity of a hierarchical
 layout onto `[0, size)`. -/
 theorem layout_is_contiguous_spec (self : layout.Layout)
-    (hs_fit : (intTupleLeaves self.shape).length ≤ Usize.max)
-    (hd_fit : (intTupleLeaves self.stride).length ≤ Usize.max) :
+    (hs_fit : (intTupleLeaves self.shape).length ≤ Usize.max) :
     layout.Layout.is_contiguous self ⦃ r =>
       match r with
       | .Err _ =>
-          (intTupleLeaves self.shape).length ≠ (intTupleLeaves self.stride).length ∨
+          intTupleCongruent self.shape self.stride = false ∨
           (∃ x ∈ intTupleLeaves self.shape, x.val = 0) ∨
           (∃ m0 ∈ layoutFlatModes self, 1 < m0.shape.val ∧
             (∀ m ∈ layoutFlatModes self, 1 < m.shape.val → m0.stride.val ≤ m.stride.val) ∧
             U64.max < m0.stride.val * modeListSize (layoutFlatModes self))
       | .Ok b =>
-          (intTupleLeaves self.shape).length = (intTupleLeaves self.stride).length ∧
-          (∀ x ∈ intTupleLeaves self.shape, 0 < x.val) ∧
+          LayoutOk self ∧
           (b = true ↔ HasContiguousStride (layoutFlatModes self) 1) ∧
           (b = true → modeListCosize (layoutFlatModes self) = modeListSize (layoutFlatModes self)) ⦄ := by
   unfold layout.Layout.is_contiguous
-  apply WP.spec_bind (layout_flatten_spec self hs_fit hd_fit)
+  apply WP.spec_bind (layout_flatten_spec self hs_fit)
   intro r1 hr1
   cases r1 with
   | Err e =>
@@ -904,7 +912,7 @@ theorem layout_is_contiguous_spec (self : layout.Layout)
     · exact Or.inr (Or.inl hr1.2)
     · exact Or.inl hr1
   | Ok fl =>
-    obtain ⟨hlen, hpos, hfl_ok, _, hmodes, _⟩ := hr1
+    obtain ⟨hself_ok, hfl_ok, _, hmodes, _⟩ := hr1
     simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
     apply WP.spec_mono (flat_layout_is_contiguous_spec fl)
     intro r2 hr2
@@ -915,6 +923,6 @@ theorem layout_is_contiguous_spec (self : layout.Layout)
       · exact Or.inr (Or.inr (by rwa [hmodes] at hov))
     | Ok b =>
       obtain ⟨_, hiff, hcos⟩ := hr2
-      exact ⟨hlen, hpos, by rwa [hmodes] at hiff, by rwa [hmodes] at hcos⟩
+      exact ⟨hself_ok, by rwa [hmodes] at hiff, by rwa [hmodes] at hcos⟩
 
 end Rime.Cute

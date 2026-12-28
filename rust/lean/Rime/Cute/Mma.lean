@@ -494,4 +494,16 @@ theorem tiled_mma_tmem_columns_spec (self : mma.TiledMma) (accum_buffers : U32) 
               have htot := u32_checked_mul_some hm5
               exact ⟨hcpos, hrv_le, hc1_le, hc2_le, hc3_le, hc4_le, by rw [htot, hc4_eq]⟩
 
+/-- `MmaOperandType::elem_bits` maps each hardware MMA operand type to its exact bit width. -/
+theorem mma_operand_type_elem_bits_spec (op : mma.MmaOperandType) :
+    mma.MmaOperandType.elem_bits op ⦃ e =>
+      elemBitsNat e = mmaOperandBitsNat op ⦄ := by
+  cases op <;> simp [mma.MmaOperandType.elem_bits, elemBitsNat, mmaOperandBitsNat, WP.spec_ok]
+
+/-- `MmaOperandType::is_block_scaled_fp4` is `true` iff `op` is `NvFp4` or `MxFp4`. -/
+theorem mma_operand_type_is_block_scaled_fp4_spec (op : mma.MmaOperandType) :
+    mma.MmaOperandType.is_block_scaled_fp4 op ⦃ b =>
+      b = true ↔ (op = .NvFp4 ∨ op = .MxFp4) ⦄ := by
+  cases op <;> simp [mma.MmaOperandType.is_block_scaled_fp4, WP.spec_ok]
+
 end Rime.Cute

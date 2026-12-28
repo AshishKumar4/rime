@@ -759,11 +759,50 @@ impl IntTuple {
         }
     }
 
+    fn depth_range(items: &[Self], lo: usize, hi: usize) -> usize {
+        let len = hi - lo;
+        if len == 0 {
+            return 0;
+        }
+        if len == 1 {
+            return items[lo].depth();
+        }
+        let mid = lo + len / 2;
+        let a = Self::depth_range(items, lo, mid);
+        let b = Self::depth_range(items, mid, hi);
+        if a > b { a } else { b }
+    }
+
     /// Nesting depth (0 for a leaf, `1 + max child depth` for a tuple).
     pub fn depth(&self) -> usize {
         match self {
             Self::Leaf(_) => 0,
-            Self::Tuple(v) => 1 + v.iter().map(Self::depth).max().unwrap_or(0),
+            Self::Tuple(v) => 1 + Self::depth_range(v, 0, v.len()),
+        }
+    }
+
+    fn clone_range(items: &[Self], lo: usize, hi: usize, out: &mut Vec<Self>) {
+        let len = hi - lo;
+        if len == 0 {
+            return;
+        }
+        if len == 1 {
+            out.push(items[lo].clone_tree());
+            return;
+        }
+        let mid = lo + len / 2;
+        Self::clone_range(items, lo, mid, out);
+        Self::clone_range(items, mid, hi, out);
+    }
+
+    fn clone_tree(&self) -> Self {
+        match self {
+            Self::Leaf(v) => Self::Leaf(*v),
+            Self::Tuple(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                Self::clone_range(items, 0, items.len(), &mut out);
+                Self::Tuple(out)
+            }
         }
     }
 
@@ -894,15 +933,20 @@ impl Layout {
         }
     }
 
+    fn check_congruent(&self) -> Result<(), LayoutError> {
+        if !self.shape.is_congruent(&self.stride) {
+            return Err(LayoutError::CongruenceMismatch);
+        }
+        Ok(())
+    }
+
     /// Flattens this hierarchical layout into its equivalent [`FlatLayout`].
     pub fn flatten(&self) -> Result<FlatLayout, LayoutError> {
+        self.check_congruent()?;
         let mut s = Vec::new();
         let mut d = Vec::new();
         self.shape.flatten(&mut s);
         self.stride.flatten(&mut d);
-        if s.len() != d.len() {
-            return Err(LayoutError::CongruenceMismatch);
-        }
         let mut modes = Vec::with_capacity(s.len());
         let mut i = 0usize;
         while i < s.len() {
@@ -914,19 +958,28 @@ impl Layout {
 
     /// Extracts top-level sub-layout `mode_idx`.
     pub fn mode(&self, mode_idx: usize) -> Result<Self, LayoutError> {
+        self.check_congruent()?;
         match (&self.shape, &self.stride) {
             (IntTuple::Tuple(sv), IntTuple::Tuple(dv)) => {
-                let s = sv.get(mode_idx).ok_or(LayoutError::OutOfBounds)?.clone();
-                let d = dv.get(mode_idx).ok_or(LayoutError::OutOfBounds)?.clone();
-                Self::new(s, d)
+                if mode_idx >= sv.len() {
+                    return Err(LayoutError::OutOfBounds);
+                }
+                Self::new(sv[mode_idx].clone_tree(), dv[mode_idx].clone_tree())
             }
-            (IntTuple::Leaf(_), IntTuple::Leaf(_)) if mode_idx == 0 => Ok(self.clone()),
-            _ => Err(LayoutError::OutOfBounds),
+            (IntTuple::Leaf(s), IntTuple::Leaf(d)) => {
+                if mode_idx == 0 {
+                    Self::new(IntTuple::Leaf(*s), IntTuple::Leaf(*d))
+                } else {
+                    Err(LayoutError::OutOfBounds)
+                }
+            }
+            _ => Err(LayoutError::CongruenceMismatch),
         }
     }
 
     /// Projects this hierarchical layout onto the ordered subset of top-level modes `axes`.
     pub fn select(&self, axes: &[usize]) -> Result<Self, LayoutError> {
+        self.check_congruent()?;
         if axes.is_empty() {
             return Self::new(IntTuple::Leaf(1), IntTuple::Leaf(0));
         }
@@ -935,10 +988,20 @@ impl Layout {
         }
         let mut out_s = Vec::with_capacity(axes.len());
         let mut out_d = Vec::with_capacity(axes.len());
-        for &axis in axes {
-            let sub = self.mode(axis)?;
-            out_s.push(sub.shape);
-            out_d.push(sub.stride);
+        let mut err: Option<LayoutError> = None;
+        let mut i = 0usize;
+        while err.is_none() && i < axes.len() {
+            match self.mode(axes[i]) {
+                Ok(sub) => {
+                    out_s.push(sub.shape);
+                    out_d.push(sub.stride);
+                }
+                Err(e) => err = Some(e),
+            }
+            i += 1;
+        }
+        if let Some(e) = err {
+            return Err(e);
         }
         Self::new(IntTuple::Tuple(out_s), IntTuple::Tuple(out_d))
     }
@@ -963,22 +1026,36 @@ impl Layout {
         self.flatten()?.crd2idx(idx)
     }
 
+    fn eval_mode_step(&self, i: usize, c: u64, off: u64) -> Result<u64, LayoutError> {
+        let sub = self.mode(i)?;
+        if c >= sub.size()? {
+            return Err(LayoutError::OutOfBounds);
+        }
+        let part = sub.crd2idx(c)?;
+        off.checked_add(part).ok_or(LayoutError::Overflow)
+    }
+
     /// Evaluates the layout at top-level mode coordinates (each coordinate may be a flat index into
     /// its sub-layout).
     pub fn eval_modes(&self, coords: &[u64]) -> Result<u64, LayoutError> {
+        self.check_congruent()?;
         if coords.len() != self.rank() {
             return Err(LayoutError::CongruenceMismatch);
         }
         let mut off: u64 = 0;
-        for (i, &c) in coords.iter().enumerate() {
-            let sub = self.mode(i)?;
-            if c >= sub.size()? {
-                return Err(LayoutError::OutOfBounds);
+        let mut err: Option<LayoutError> = None;
+        let mut i = 0usize;
+        while err.is_none() && i < coords.len() {
+            match self.eval_mode_step(i, coords[i], off) {
+                Ok(next) => off = next,
+                Err(e) => err = Some(e),
             }
-            let part = sub.crd2idx(c)?;
-            off = off.checked_add(part).ok_or(LayoutError::Overflow)?;
+            i += 1;
         }
-        Ok(off)
+        match err {
+            Some(e) => Err(e),
+            None => Ok(off),
+        }
     }
 
     /// Coalesces the entire layout into its minimal flat form.
@@ -986,8 +1063,20 @@ impl Layout {
         Self::from_flat(&self.flatten()?.coalesce()?)
     }
 
+    fn compose_mode_step(
+        a_flat: &FlatLayout,
+        s: &IntTuple,
+        d: &IntTuple,
+        digits: &mut Digits,
+    ) -> Result<Self, LayoutError> {
+        let sub_rhs = Self::new(s.clone_tree(), d.clone_tree())?;
+        Self::from_flat(&a_flat.compose_axes(&sub_rhs.flatten()?, digits)?)
+    }
+
     /// Composes `self ∘ rhs` (preserving top-level tuple structure of `rhs` when mode-wise).
     pub fn compose(&self, rhs: &Self) -> Result<Self, LayoutError> {
+        self.check_congruent()?;
+        rhs.check_congruent()?;
         let a_flat = self.flatten()?;
         match (&rhs.shape, &rhs.stride) {
             (IntTuple::Tuple(rs), IntTuple::Tuple(rd)) => {
@@ -995,14 +1084,25 @@ impl Layout {
                 let mut digits = a_flat.digits();
                 let mut out_s = Vec::with_capacity(rs.len());
                 let mut out_d = Vec::with_capacity(rd.len());
-                for (s, d) in rs.iter().zip(rd.iter()) {
-                    let sub_rhs = Self::new(s.clone(), d.clone())?;
-                    let sub_res = Self::from_flat(&a_flat.compose_axes(&sub_rhs.flatten()?, &mut digits)?)?;
-                    out_s.push(sub_res.shape);
-                    out_d.push(sub_res.stride);
+                let mut err: Option<LayoutError> = None;
+                let mut i = 0usize;
+                while err.is_none() && i < rs.len() {
+                    match Self::compose_mode_step(&a_flat, &rs[i], &rd[i], &mut digits) {
+                        Ok(sub_res) => {
+                            out_s.push(sub_res.shape);
+                            out_d.push(sub_res.stride);
+                        }
+                        Err(e) => err = Some(e),
+                    }
+                    i += 1;
+                }
+                if let Some(e) = err {
+                    return Err(e);
                 }
                 let result = Self::new(IntTuple::Tuple(out_s), IntTuple::Tuple(out_d))?;
-                if digits.carry { a_flat.matches_composition(&rhs.flatten()?, &result.flatten()?)?; }
+                if digits.carry {
+                    a_flat.matches_composition(&rhs.flatten()?, &result.flatten()?)?;
+                }
                 Ok(result)
             }
             _ => Self::from_flat(&a_flat.compose(&rhs.flatten()?)?),
@@ -1014,39 +1114,70 @@ impl Layout {
         Self::from_flat(&self.flatten()?.complement(cotarget)?)
     }
 
+    fn divide_layouts(a: &Self, t: &Self) -> Result<(Self, Self), LayoutError> {
+        let (tile, rest) = a.flatten()?.logical_divide(&t.flatten()?)?;
+        let tile_l = Self::from_flat(&tile)?;
+        let rest_l = Self::from_flat(&rest)?;
+        Ok((tile_l, rest_l))
+    }
+
+    fn divide_mode_step(
+        asv: &[IntTuple],
+        adv: &[IntTuple],
+        tsv: &[IntTuple],
+        tdv: &[IntTuple],
+        i: usize,
+    ) -> Result<(Self, Self), LayoutError> {
+        let sub_a = Self::new(asv[i].clone_tree(), adv[i].clone_tree())?;
+        let sub_t = Self::new(tsv[i].clone_tree(), tdv[i].clone_tree())?;
+        Self::divide_layouts(&sub_a, &sub_t)
+    }
+
     /// CuTe logical divide `self / tiler`: returns a 2-mode layout `(tile, rest)` when `tiler` is
     /// a single layout, or mode-wise `((tile_0, rest_0), (tile_1, rest_1), ...)` when both `self`
     /// and `tiler` are tuples of matching rank.
     pub fn logical_divide(&self, tiler: &Self) -> Result<Self, LayoutError> {
+        self.check_congruent()?;
+        tiler.check_congruent()?;
         if let (IntTuple::Tuple(asv), IntTuple::Tuple(adv), IntTuple::Tuple(tsv), IntTuple::Tuple(tdv)) =
             (&self.shape, &self.stride, &tiler.shape, &tiler.stride)
             && asv.len() == tsv.len()
         {
             let mut out_s = Vec::with_capacity(asv.len());
             let mut out_d = Vec::with_capacity(asv.len());
-            for i in 0..asv.len() {
-                let sub_a = Self::new(asv[i].clone(), adv[i].clone())?;
-                let sub_t = Self::new(tsv[i].clone(), tdv[i].clone())?;
-                let (tile, rest) = sub_a.flatten()?.logical_divide(&sub_t.flatten()?)?;
-                let tile_l = Self::from_flat(&tile)?;
-                let rest_l = Self::from_flat(&rest)?;
-                out_s.push(IntTuple::pair(tile_l.shape, rest_l.shape));
-                out_d.push(IntTuple::pair(tile_l.stride, rest_l.stride));
+            let mut err: Option<LayoutError> = None;
+            let mut i = 0usize;
+            while err.is_none() && i < asv.len() {
+                match Self::divide_mode_step(asv, adv, tsv, tdv, i) {
+                    Ok((tile_l, rest_l)) => {
+                        out_s.push(IntTuple::pair(tile_l.shape, rest_l.shape));
+                        out_d.push(IntTuple::pair(tile_l.stride, rest_l.stride));
+                    }
+                    Err(e) => err = Some(e),
+                }
+                i += 1;
+            }
+            if let Some(e) = err {
+                return Err(e);
             }
             return Self::new(IntTuple::Tuple(out_s), IntTuple::Tuple(out_d));
         }
-        let (tile, rest) = self.flatten()?.logical_divide(&tiler.flatten()?)?;
-        let tile_l = Self::from_flat(&tile)?;
-        let rest_l = Self::from_flat(&rest)?;
+        let (tile_l, rest_l) = Self::divide_layouts(self, tiler)?;
         Self::new(
             IntTuple::pair(tile_l.shape, rest_l.shape),
             IntTuple::pair(tile_l.stride, rest_l.stride),
         )
     }
 
+    fn zipped_divide_step(&self, i: usize, tiler: &Self) -> Result<(Self, Self), LayoutError> {
+        let sub = self.mode(i)?;
+        Self::divide_layouts(&sub, tiler)
+    }
+
     /// CuTe zipped divide: partitions each mode `k` by `tilers[k]` and groups all tile modes into
     /// mode 0 and all rest modes into mode 1: `((tile_0, ..., tile_{r-1}), (rest_0, ..., rest_{r-1}))`.
     pub fn zipped_divide(&self, tilers: &[Layout]) -> Result<Self, LayoutError> {
+        self.check_congruent()?;
         if tilers.len() != self.rank() {
             return Err(LayoutError::CongruenceMismatch);
         }
@@ -1054,15 +1185,22 @@ impl Layout {
         let mut tile_d = Vec::with_capacity(tilers.len());
         let mut rest_s = Vec::with_capacity(tilers.len());
         let mut rest_d = Vec::with_capacity(tilers.len());
-        for (i, tiler) in tilers.iter().enumerate() {
-            let sub = self.mode(i)?;
-            let (tile, rest) = sub.flatten()?.logical_divide(&tiler.flatten()?)?;
-            let tl = Self::from_flat(&tile)?;
-            let rl = Self::from_flat(&rest)?;
-            tile_s.push(tl.shape);
-            tile_d.push(tl.stride);
-            rest_s.push(rl.shape);
-            rest_d.push(rl.stride);
+        let mut err: Option<LayoutError> = None;
+        let mut i = 0usize;
+        while err.is_none() && i < tilers.len() {
+            match self.zipped_divide_step(i, &tilers[i]) {
+                Ok((tl, rl)) => {
+                    tile_s.push(tl.shape);
+                    tile_d.push(tl.stride);
+                    rest_s.push(rl.shape);
+                    rest_d.push(rl.stride);
+                }
+                Err(e) => err = Some(e),
+            }
+            i += 1;
+        }
+        if let Some(e) = err {
+            return Err(e);
         }
         Self::new(
             IntTuple::pair(IntTuple::Tuple(tile_s), IntTuple::Tuple(rest_s)),
@@ -1072,6 +1210,8 @@ impl Layout {
 
     /// CuTe logical product `self * tiler` returning 2-mode layout `(tile, repetition)`.
     pub fn logical_product(&self, tiler: &Self) -> Result<Self, LayoutError> {
+        self.check_congruent()?;
+        tiler.check_congruent()?;
         let (base, rep) = self.flatten()?.logical_product(&tiler.flatten()?)?;
         let base_l = Self::from_flat(&base)?;
         let rep_l = Self::from_flat(&rep)?;
@@ -1301,5 +1441,70 @@ mod tests {
             IntTuple::Leaf(0),
         ]);
         assert_eq!(left_ovf.size(), Err(LayoutError::Overflow));
+        assert_eq!(wide_a.depth(), 1);
+    }
+
+    #[test]
+    fn hierarchical_ops_reject_incongruent_and_zero_extent_layouts() {
+        let valid = Layout::col_major(&[4, 8]).unwrap();
+        let scalar = Layout::col_major(&[2]).unwrap();
+        let flat8 = Layout::col_major(&[8]).unwrap();
+        let bad_rhs = Layout {
+            shape: IntTuple::pair(IntTuple::Leaf(2), IntTuple::Leaf(4)),
+            stride: IntTuple::Tuple(vec![IntTuple::Leaf(1)]),
+        };
+        assert_eq!(valid.compose(&bad_rhs), Err(LayoutError::CongruenceMismatch));
+        assert_eq!(valid.logical_divide(&bad_rhs), Err(LayoutError::CongruenceMismatch));
+        assert_eq!(bad_rhs.logical_divide(&valid), Err(LayoutError::CongruenceMismatch));
+        assert_eq!(bad_rhs.mode(0), Err(LayoutError::CongruenceMismatch));
+
+        // Mixed Tuple/Leaf with equal flattened leaf counts must fail congruence before flattening.
+        let mixed = Layout {
+            shape: IntTuple::pair(IntTuple::Leaf(2), IntTuple::Tuple(vec![])),
+            stride: IntTuple::Leaf(1),
+        };
+        assert_eq!(flat8.compose(&mixed), Err(LayoutError::CongruenceMismatch));
+        assert_eq!(mixed.compose(&scalar), Err(LayoutError::CongruenceMismatch));
+        assert_eq!(mixed.logical_divide(&scalar), Err(LayoutError::CongruenceMismatch));
+        assert_eq!(flat8.logical_divide(&mixed), Err(LayoutError::CongruenceMismatch));
+        assert_eq!(mixed.flatten(), Err(LayoutError::CongruenceMismatch));
+
+        // Unequal-length Tuple with equal flattened leaf counts must also fail under a scalar tiler.
+        let unequal_same_leaves = Layout {
+            shape: IntTuple::pair(IntTuple::Leaf(4), IntTuple::Tuple(vec![])),
+            stride: IntTuple::Tuple(vec![IntTuple::Leaf(1)]),
+        };
+        assert_eq!(
+            unequal_same_leaves.logical_divide(&scalar),
+            Err(LayoutError::CongruenceMismatch),
+        );
+
+        // Empty-rank incongruent layouts must fail even with empty coord/tiler/axes slices.
+        let empty_mixed = Layout {
+            shape: IntTuple::Tuple(vec![]),
+            stride: IntTuple::Leaf(1),
+        };
+        assert_eq!(empty_mixed.eval_modes(&[]), Err(LayoutError::CongruenceMismatch));
+        assert_eq!(empty_mixed.zipped_divide(&[]), Err(LayoutError::CongruenceMismatch));
+        assert_eq!(empty_mixed.select(&[]), Err(LayoutError::CongruenceMismatch));
+
+        // Valid empty-rank congruent layouts remain accepted and preserve rank 0.
+        let empty_ok = Layout::new(IntTuple::Tuple(vec![]), IntTuple::Tuple(vec![])).unwrap();
+        assert_eq!(empty_ok.eval_modes(&[]), Ok(0));
+        assert_eq!(flat8.compose(&empty_ok), Ok(empty_ok.clone()));
+        assert_eq!(empty_ok.zipped_divide(&[]).unwrap().rank(), 2);
+
+        // Nested sibling incongruence must fail mode(0) as well.
+        let nested_bad = Layout {
+            shape: IntTuple::pair(IntTuple::Leaf(4), IntTuple::Tuple(vec![IntTuple::Leaf(2)])),
+            stride: IntTuple::pair(IntTuple::Leaf(1), IntTuple::Leaf(1)),
+        };
+        assert_eq!(nested_bad.mode(0), Err(LayoutError::CongruenceMismatch));
+
+        let zero_leaf = Layout {
+            shape: IntTuple::Leaf(0),
+            stride: IntTuple::Leaf(1),
+        };
+        assert_eq!(zero_leaf.mode(0), Err(LayoutError::ZeroExtent));
     }
 }

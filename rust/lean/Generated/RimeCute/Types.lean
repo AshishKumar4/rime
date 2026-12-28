@@ -325,6 +325,14 @@ structure swizzle.Swizzle where
   base : Std.U8
   shift : Std.U8
 
+/-- [rime_cute::swizzle::ComposedLayout]
+    Source: 'crates/rime-cute/src/swizzle.rs'
+    Visibility: public -/
+structure swizzle.ComposedLayout where
+  swizzle : swizzle.Swizzle
+  offset : Std.U64
+  layout : layout.Layout
+
 /-- [rime_cute::swizzle::SwizzleMode]
     Source: 'crates/rime-cute/src/swizzle.rs'
     Visibility: public -/
