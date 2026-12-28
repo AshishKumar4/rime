@@ -32,7 +32,6 @@ pub const COMPOSITE_ROW_MAP: &str = "rime.row_map";
 // Stage 4 reduction / attention prefill / chunked recurrence families.
 pub const COMPOSITE_REDUCTION: &str = "rime.reduction";
 pub const COMPOSITE_ATTENTION: &str = "rime.attention";
-pub const COMPOSITE_RECURRENCE: &str = "rime.recurrence";
 
 // Stage 4 FlashDecoding attention family.
 pub const COMPOSITE_ATTENTION_DECODE_SPLIT_KV: &str = "rime.attention_decode_split_kv";
@@ -90,7 +89,6 @@ pub enum CompositeFamily {
     AttentionDecodeQsa,
     Gemm,
     GemmExt,
-    RecurrenceChunked,
     RecurrenceStep,
     ChannelWalk,
     BitPacking,
@@ -105,7 +103,6 @@ impl CompositeFamily {
             Self::AttentionDecodeQsa => "attention_decode_qsa",
             Self::Gemm => "gemm",
             Self::GemmExt => "gemm_ext",
-            Self::RecurrenceChunked => "recurrence_chunked",
             Self::RecurrenceStep => "recurrence_step",
             Self::ChannelWalk => "channel_walk",
             Self::BitPacking => "bit_packing",
@@ -730,18 +727,6 @@ const BATCHED_GEMM_ATTRS: &[AttrSpec] = &[
     opt_bool("uses_pdl", false),
 ];
 
-const RECURRENCE_CHUNKED_ATTRS: &[AttrSpec] = &[
-    req_str("stage", &["intra_chunk_solve", "inter_chunk_state", "chunk_output"]),
-    req_str("decay", DECAY_NAMES),
-    req_bool("delta_rule"),
-    opt_u32("chunk_size", 0),
-    opt_u32("key_dim", 0),
-    opt_u32("value_block", 0),
-    opt_u32("stages", 0),
-    opt_str_none("swizzle", SWIZZLE_NAMES),
-    opt_bool("uses_pdl", false),
-];
-
 const RECURRENCE_STEP_ATTRS: &[AttrSpec] = &[
     req_str("decay", DECAY_NAMES),
     req_bool("delta_rule"),
@@ -1298,19 +1283,6 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("dbias", "(direction == backward || direction == bwd) && bias_grads"),
             opt_slot("dbias_k", "(direction == backward || direction == bwd) && bias_grads && bias == separable"),
         ],
-    },
-    CompositeSchema {
-        name: COMPOSITE_RECURRENCE,
-        family: CompositeFamily::RecurrenceChunked,
-        version: COMPOSITE_VERSION,
-        attrs: RECURRENCE_CHUNKED_ATTRS,
-        operands: &[
-            req_slot("k"),
-            req_slot("v"),
-            req_slot("g"),
-            opt_slot("beta", "delta_rule"),
-        ],
-        results: &[req_slot("out")],
     },
     // --- Stage 4 FlashDecoding / QSA attention ---
     CompositeSchema {
@@ -2220,23 +2192,8 @@ mod tests {
         assert_eq!(lce.results[3].name, "tile_rest");
         assert_eq!(lce_m.operands[3].name, "tile_rest");
 
-        // 3. rime.recurrence mandatory (k, v, g) + optional beta, 1 output;
-        // recurrence_bwd mandatory dh_init with has_state_out=false;
+        // 3. recurrence_bwd mandatory dh_init with has_state_out=false;
         // recurrence_step_staged has no rng_keys with stochastic_bf16_state=true.
-        check_admitted(
-            COMPOSITE_RECURRENCE,
-            vec![
-                ("stage".into(), AttrValue::Str("inter_chunk_state".into())),
-                ("decay".into(), AttrValue::Str("per_head".into())),
-                ("delta_rule".into(), AttrValue::Bool(false)),
-            ],
-            vec![
-                td(Dtype::Bf16, &[4, 128, 64]),
-                td(Dtype::Bf16, &[4, 128, 64]),
-                td(Dtype::F32, &[4, 2, 64]),
-            ],
-            vec![td(Dtype::F32, &[4, 2, 64, 64])],
-        );
         check_admitted(
             COMPOSITE_RECURRENCE_BWD,
             vec![

@@ -134,9 +134,7 @@ fn dispatch_plan_uncached(
     };
     match schema.family {
         CompositeFamily::Rows => plan_rows_composite_detailed(req, results_optional),
-        CompositeFamily::Reduction
-        | CompositeFamily::AttentionPrefill
-        | CompositeFamily::RecurrenceChunked => {
+        CompositeFamily::Reduction | CompositeFamily::AttentionPrefill => {
             plan_stage4_family_composite_detailed(req, results_optional)
         }
         CompositeFamily::AttentionDecodeQsa => {

@@ -21,7 +21,6 @@ pub enum Emitter {
     AttentionBackward,
     Decode,
     DecodeMerge,
-    Recurrence,
     RecurrenceStep,
     RecurrenceStepBackward,
     ChunkForwardWeighted,

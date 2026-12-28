@@ -8,7 +8,7 @@ use rime_ptx::codegen::abi::{FormalKernelAbi, FormalParamRole, ScalarParamRule};
 use rime_ptx::codegen::attention::{AttentionDirection, AttentionLayout, AttentionMask, two_passes};
 use rime_ptx::codegen::cache::Cache;
 use rime_ptx::codegen::inst::{PtxInst, PtxStmt, RedOp};
-use rime_ptx::codegen::recurrence::{DecayKind, RECURRENCE_CHUNK, RecurrenceStage};
+use rime_ptx::codegen::recurrence::RECURRENCE_CHUNK;
 use rime_ptx::codegen::tma::BufferContract;
 pub use rime_ptx::codegen::tma::KernelParamBinding;
 use rime_xla::XlaError;
@@ -720,19 +720,6 @@ fn family_work(plan: Stage4FamilyPlan, operands: &[TensorDesc]) -> (f64, f64) {
             };
             heads * per_head
         }
-        Stage4FamilyPlan::Recurrence { stage, key_dim, value_block, chunk_size, decay, .. } => {
-            let heads = operands[0].dims[0] as f64;
-            let [k, v, c] = [key_dim, value_block, chunk_size].map(f64::from);
-            let blocks = heads * operands[0].dims[1].div_ceil(chunk_size.into()) as f64;
-            // Each standalone stage has one product. Per-key decays
-            // evaluate the strict lower triangle directly in FP32.
-            match stage {
-                RecurrenceStage::IntraChunkSolve if decay == DecayKind::PerKeyDim =>
-                    return (0.0, blocks * c * (c - 1.0) / 2.0 * k),
-                RecurrenceStage::IntraChunkSolve => blocks * c * c * k,
-                RecurrenceStage::InterChunkState | RecurrenceStage::ChunkOutput => blocks * c * k * v,
-            }
-        }
     };
     (products, 0.0)
 }
@@ -873,24 +860,4 @@ fn work_counts_logical_products_across_layouts_and_implicit_tiles() {
     request.attrs = vec![("sinks".into(), AttrValue::Str("head".into()))];
     assert_eq!(work(&request), (0.0, 8192.0));
 
-    request.composite_name = rime_xla::schema::COMPOSITE_RECURRENCE.into();
-    let keys = tensor(Dtype::Bf16, &[4, 200, 64]);
-    let chunks = tensor(Dtype::F32, &[4, 4, 64, 64]);
-    request.results = vec![chunks.clone()];
-    for (stage, rows, expected) in [
-        ("intra_chunk_solve", 200, (0.0, 16.0 * 64.0 * 63.0 / 2.0 * 64.0)),
-        ("inter_chunk_state", 200, (16.0 * 64.0 * 64.0 * 64.0, 0.0)),
-        ("chunk_output", 256, (16.0 * 64.0 * 64.0 * 64.0, 0.0)),
-    ] {
-        request.operands = vec![
-            keys.clone(), tensor(Dtype::Bf16, &[4, rows, 64]), chunks.clone(), tensor(Dtype::F32, &[4, 4, 64]),
-        ];
-        request.attrs = vec![
-            ("stage".into(), AttrValue::Str(stage.into())),
-            ("decay".into(), AttrValue::Str("per_key_dim".into())),
-            ("delta_rule".into(), AttrValue::Bool(true)),
-            ("chunk_size".into(), AttrValue::I64(64)),
-        ];
-        assert_eq!(work(&request), expected);
-    }
 }
