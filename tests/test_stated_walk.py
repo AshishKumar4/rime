@@ -383,12 +383,28 @@ def test_canonical_parameter_key_and_plain_key_cover_enums_dataclasses_cycles_an
     e2 = w.digest(Color.BLUE, "v", ROOT)[0]
     assert e1 != e2 and asked_enums == []
 
+    # Unnamed `enum.IntFlag` members (`name is None`) state by class + `.value` (never TypeError
+    # and never collapsing distinct unnamed values onto a shared `None` tag).
+    class Flags(enum.IntFlag):
+        A = 1
+
+    class OtherFlags(enum.IntFlag):
+        A = 1
+
+    f0, f1, f2 = Flags(0), Flags.A, Flags(2)
+    of0 = OtherFlags(0)
+    assert f0.name is None and f2.name is None
+    assert len({w.digest(x, "v", ROOT)[0] for x in (f0, f1, f2, of0, 0, 2)}) == 6
+    assert w.digest(Flags(0), "v", ROOT)[0] == w.digest(Flags(0), "v", ROOT)[0]
+    assert len({rime.plain_key(x, domain=dom) for x in (f0, f1, f2, of0, 0, 2)}) == 6
+    assert all(rime.plain_key(x, domain=dom) is not None for x in (f0, f1, f2, of0))
+
 
 def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
-    """When JAX is imported, `StatedWalk(..., jax_values=True, sized=, placed=, here=)`,
-    `canonical_parameter_key`, and `plain_key` natively walk `Jaxpr`/`ClosedJaxpr`, `ShapedArray`,
-    `Mesh`, `AbstractMesh`, `NamedSharding`, `PartitionSpec`, `Layout`, `jax.Array`, and refuse tracers."""
-    jax = pytest.importorskip("jax")
+    """`StatedWalk(..., jax_values=True, sized=, placed=, here=)`, `canonical_parameter_key`,
+    and `plain_key` natively walk `Jaxpr`/`ClosedJaxpr`, `ShapedArray`, `Mesh`, `AbstractMesh`,
+    `NamedSharding`, `PartitionSpec`, `Layout`, `jax.Array`, typed PRNG keys, and refuse tracers."""
+    import jax
     import jax.numpy as jnp
     from jax.sharding import AbstractMesh, AxisType, Mesh, NamedSharding, PartitionSpec
 
@@ -461,6 +477,66 @@ def test_jax_values_walk_jaxpr_sharding_layout_and_modes():
     assert w_here.digest(sh_a, "v", ROOT)[0] != w_global.digest(sh_a, "v", ROOT)[0]
     w_unplaced = rime.StatedWalk(named, records, {}, Refused, jax_values=True, own=True, placed=False)
     assert w_unplaced.digest(sh_a, "v", ROOT)[0] == w_unplaced.digest(sh_b, "v", ROOT)[0]
+
+    # Typed PRNG keys distinguish both built-in impls (rbg vs unsafe_rbg) and custom `define_prng_impl`
+    # with identical tag `?` and identical key_data bits across `StatedWalk`, `canonical_parameter_key`,
+    # `plain_key`, and `ShapedArray`.
+    from jax.extend import random as jex_random
+
+    def _flipped_bits(key, bit_width, shape):
+        return jnp.bitwise_not(jex_random.threefry_prng_impl.random_bits(key, bit_width, shape))
+
+    def _custom_key(*, flipped: bool):
+        tf = jex_random.threefry_prng_impl
+        impl = jex_random.define_prng_impl(
+            key_shape=tf.key_shape,
+            seed=tf.seed,
+            split=tf.split,
+            random_bits=_flipped_bits if flipped else tf.random_bits,
+            fold_in=tf.fold_in,
+        )
+        return jax.random.wrap_key_data(jnp.zeros(tf.key_shape, jnp.uint32), impl=impl)
+
+    k_rbg = jax.random.wrap_key_data(jax.random.key_data(jax.random.key(0, impl="rbg")), impl="rbg")
+    k_urbg = jax.random.wrap_key_data(jax.random.key_data(jax.random.key(0, impl="rbg")), impl="unsafe_rbg")
+    assert w_here.digest(k_rbg, "v", ROOT)[0] != w_here.digest(k_urbg, "v", ROOT)[0]
+    assert rime.plain_key(k_rbg, domain=dom) is not None
+    assert rime.plain_key(k_rbg, domain=dom) != rime.plain_key(k_urbg, domain=dom)
+    assert rime.plain_key(jax.make_jaxpr(lambda k: jax.random.split(k))(k_rbg), domain=dom) is not None
+
+    def ask_with_fns(value, at, entry):
+        if callable(value) and not isinstance(value, type):
+            return rime.StatedLeaf(K.FUNCTION, f"{value.__module__}\0{value.__qualname__}".encode())
+        t_val = type(value)
+        if t_val.__module__.partition(".")[0] == "jax":
+            slots = [
+                s
+                for cls in t_val.__mro__
+                for s in getattr(cls, "__slots__", ())
+                if s not in ("__weakref__", "__dict__")
+            ]
+            names = [*slots, *vars(value)] if hasattr(value, "__dict__") else slots
+            if names:
+                return rime.StatedNode(
+                    K.OBJECT,
+                    b"",
+                    [(t_val, at, entry), *((getattr(value, n), f"{at}.{n}", entry) for n in sorted(names))],
+                    interned=True,
+                )
+        return named(value, at, entry)
+
+    w_fn = rime.StatedWalk(ask_with_fns, records, {}, Refused, jax_values=True, own=True, here=True)
+    ck_a1 = _custom_key(flipped=False)
+    ck_a2 = _custom_key(flipped=False)
+    ck_b = _custom_key(flipped=True)
+    assert str(ck_a1.dtype) == str(ck_b.dtype)
+    assert w_fn.digest(ck_a1, "v", ROOT)[0] == w_fn.digest(ck_a2, "v", ROOT)[0]
+    assert w_fn.digest(ck_a1, "v", ROOT)[0] != w_fn.digest(ck_b, "v", ROOT)[0]
+    assert rime.canonical_parameter_key(ck_a1, domain=dom) == rime.canonical_parameter_key(ck_a2, domain=dom)
+    assert rime.canonical_parameter_key(ck_a1, domain=dom) != rime.canonical_parameter_key(ck_b, domain=dom)
+    assert rime.plain_key(ck_b, domain=dom) is None
+    assert w_fn.digest(jax.typeof(ck_a1), "v", ROOT)[0] != w_fn.digest(jax.typeof(ck_b), "v", ROOT)[0]
+    assert rime.canonical_parameter_key(jax.typeof(ck_a1), domain=dom) != rime.canonical_parameter_key(jax.typeof(ck_b), domain=dom)
 
     # Tracers are refused in `StatedWalk` (under both `own=True` and `own=False`) and `plain_key`.
     seen_tracer_refused = False

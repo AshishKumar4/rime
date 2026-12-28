@@ -409,6 +409,7 @@ struct Jax<'py> {
     prng_key_dtype: Bound<'py, PyAny>,
     issubdtype: Bound<'py, PyAny>,
     key_data: Bound<'py, PyAny>,
+    prng_impls: Option<Bound<'py, PyAny>>,
     eqn_ctx_names: Bound<'py, PyAny>,
     function_type: Bound<'py, PyAny>,
 }
@@ -427,6 +428,10 @@ impl<'py> Jax<'py> {
         let jax_dtypes = py.import("jax.dtypes")?;
         let jax_random = py.import("jax.random")?;
         let jax_config = py.import("jax._src.config")?;
+        let prng_impls = py
+            .import("jax._src.prng")
+            .ok()
+            .and_then(|m| m.getattr("prngs").ok());
         let layout_cls = py.import("jax.experimental.layout")?.getattr("Layout")?;
         let layout_auto = layout_cls.getattr("AUTO")?;
         let hi_prim_cls = py.import("jax._src.hijax")?.getattr("HiPrim")?;
@@ -463,6 +468,7 @@ impl<'py> Jax<'py> {
             prng_key_dtype: jax_dtypes.getattr("prng_key")?,
             issubdtype: jax_dtypes.getattr("issubdtype")?,
             key_data: jax_random.getattr("key_data")?,
+            prng_impls,
             eqn_ctx_names: jax_config.getattr("jaxpr_eqn_ctx_names")?,
             function_type,
         }))
@@ -1287,6 +1293,11 @@ impl<'py> Walk<'py> {
             return self.alloc(kind, digest.as_bytes()).map(Some);
         }
         if exact && value.is_instance(&numpy.dtype)? {
+            if let Some(jax) = &self.jax
+                && jax.issubdtype.call1((value, &jax.prng_key_dtype))?.is_truthy()?
+            {
+                return Ok(None);
+            }
             let name = value.str()?;
             return self
                 .alloc(NodeKind::DType, name.to_str()?.as_bytes())
@@ -1295,17 +1306,38 @@ impl<'py> Walk<'py> {
         Ok(None)
     }
 
+    /// Resolves a PRNG `KeyTy` dtype's implementation identity: returns the registered built-in
+    /// name (`str`) only when `dtype._impl` equals a registered built-in JAX PRNG implementation
+    /// (immune to colliding tag or name strings), otherwise returns the live `PRNGImpl` object
+    /// (or `dtype` itself) so the caller's policy states custom impls by their actual parts.
+    fn prng_impl_identity(&self, orig_dtype: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        let jax = self.jax.as_ref().expect("jax loaded");
+        let Ok(impl_obj) = orig_dtype.getattr("_impl") else {
+            return Ok(orig_dtype.clone());
+        };
+        if let Some(prngs) = &jax.prng_impls
+            && let Ok(name_obj) = impl_obj.getattr("name")
+            && let Ok(reg) = prngs.call_method1("get", (&name_obj,))
+            && !reg.is_none()
+            && impl_obj.eq(&reg)?
+        {
+            return Ok(name_obj);
+        }
+        Ok(impl_obj)
+    }
+
     /// Fingerprints a `jax.Array` or host array/literal, handling typed PRNG keys via
-    /// `jax.random.key_data` (`_keys.held_bits`).
+    /// `jax.random.key_data` (`_keys.held_bits`) and returning any PRNG implementation identity
+    /// to attach as a child of the array node.
     fn jax_array_leaf(
         &mut self,
         value: &Bound<'py, PyAny>,
         at: &Rc<At<'py>>,
-    ) -> PyResult<NodeId> {
+    ) -> PyResult<(NodeId, Option<Bound<'py, PyAny>>)> {
         let jax = self.jax.as_ref().expect("jax loaded");
         if value.is_instance(&jax.tracer_cls)? {
             let msg = format!("{}: a JAX tracer cannot be stated", at.text()?);
-            return self.refuse_or_opaque(value, msg);
+            return Ok((self.refuse_or_opaque(value, msg)?, None));
         }
         if value.is_instance(&jax.array_cls)? {
             if !value.getattr("is_fully_addressable")?.is_truthy()? {
@@ -1313,26 +1345,29 @@ impl<'py> Walk<'py> {
                     "{}: a non-addressable jax.Array cannot be read cross-process",
                     at.text()?
                 );
-                return self.refuse_or_opaque(value, msg);
+                return Ok((self.refuse_or_opaque(value, msg)?, None));
             }
             let orig_dtype = value.getattr("dtype")?;
             let is_prng = jax
                 .issubdtype
                 .call1((&orig_dtype, &jax.prng_key_dtype))?
                 .is_truthy()?;
-            let (tag, arr_val) = if is_prng {
+            let (tag, arr_val, prng_impl) = if is_prng {
                 let dt_path = type_path(&orig_dtype.get_type())?;
                 let dt_str: String = orig_dtype.str()?.extract()?;
+                let impl_val = self.prng_impl_identity(&orig_dtype)?;
                 (
                     format!("{dt_path}\0{dt_str}"),
                     jax.key_data.call1((value,))?,
+                    Some(impl_val),
                 )
             } else {
-                (orig_dtype.str()?.extract::<String>()?, value.clone())
+                (orig_dtype.str()?.extract::<String>()?, value.clone(), None)
             };
             let (raw_dt, digest) = self.fingerprint_host_array(&arr_val)?;
             let payload = format!("{tag}\0{raw_dt}\0{digest}");
-            return self.alloc(NodeKind::JaxArray, payload.as_bytes());
+            let leaf = self.alloc(NodeKind::JaxArray, payload.as_bytes())?;
+            return Ok((leaf, prng_impl));
         }
         // Host value inside a Jaxpr literal or ClosedJaxpr const.
         if let Some(numpy) = &self.numpy {
@@ -1344,12 +1379,12 @@ impl<'py> Walk<'py> {
                     at.text()?,
                     dtype.str()?
                 );
-                return self.refuse_or_opaque(value, msg);
+                return Ok((self.refuse_or_opaque(value, msg)?, None));
             }
         }
         let (raw_dt, digest) = self.fingerprint_host_array(value)?;
         let payload = format!("{raw_dt}\0{digest}");
-        self.alloc(NodeKind::JaxprLiteral, payload.as_bytes())
+        Ok((self.alloc(NodeKind::JaxprLiteral, payload.as_bytes())?, None))
     }
 
     /// Native Rust walker for `enum.Enum`, JAX programs (`Jaxpr`/`ClosedJaxpr`), and JAX library
@@ -1366,7 +1401,26 @@ impl<'py> Walk<'py> {
             && value.is_instance(enum_cls)?
         {
             let path = type_path(&value.get_type())?;
-            let name: String = value.getattr("name")?.extract()?;
+            let name_obj = value.getattr("name")?;
+            if name_obj.is_none() {
+                let (node, inserted) = self.intern(
+                    value,
+                    entry,
+                    use_known,
+                    NodeKind::EnumValue,
+                    path.as_bytes(),
+                )?;
+                if inserted {
+                    let val_child = Child {
+                        item: Item::Value(value.getattr("value")?),
+                        at: At::below(at, Step::Field(PyString::new(self.py, "value"))),
+                        entry: entry.clone(),
+                    };
+                    self.push(node, vec![val_child], use_known);
+                }
+                return Ok(Some(node));
+            }
+            let name: String = name_obj.extract()?;
             let payload = format!("{path}\0{name}");
             return self.alloc(NodeKind::EnumValue, payload.as_bytes()).map(Some);
         }
@@ -1398,7 +1452,7 @@ impl<'py> Walk<'py> {
                     .call1((value,))?
                     .getattr("weak_type")?
                     .is_truthy()?;
-                let bits_leaf = self.jax_array_leaf(value, at)?;
+                let (bits_leaf, prng_impl) = self.jax_array_leaf(value, at)?;
                 let payload = [u8::from(weak), u8::from(self.flags.placed)];
                 let node = self.alloc(NodeKind::JaxArray, &payload)?;
                 let mut children = vec![Child {
@@ -1406,6 +1460,13 @@ impl<'py> Walk<'py> {
                     at: at.clone(),
                     entry: entry.clone(),
                 }];
+                if let Some(impl_val) = prng_impl {
+                    children.push(Child {
+                        item: Item::Value(impl_val),
+                        at: At::below(at, Step::Field(PyString::new(self.py, "dtype"))),
+                        entry: entry.clone(),
+                    });
+                }
                 if self.flags.placed {
                     children.push(Child {
                         item: Item::Value(value.getattr("sharding")?),
@@ -1416,7 +1477,25 @@ impl<'py> Walk<'py> {
                 self.push(node, children, use_known);
                 return Ok(Some(node));
             }
-            return self.jax_array_leaf(value, at).map(Some);
+            let (bits_leaf, prng_impl) = self.jax_array_leaf(value, at)?;
+            if let Some(impl_val) = prng_impl {
+                let node = self.alloc(NodeKind::JaxArray, b"prng")?;
+                let children = vec![
+                    Child {
+                        item: Item::Ready(bits_leaf),
+                        at: at.clone(),
+                        entry: entry.clone(),
+                    },
+                    Child {
+                        item: Item::Value(impl_val),
+                        at: At::below(at, Step::Field(PyString::new(self.py, "dtype"))),
+                        entry: entry.clone(),
+                    },
+                ];
+                self.push(node, children, use_known);
+                return Ok(Some(node));
+            }
+            return Ok(Some(bits_leaf));
         }
         let mut is_typed_lit = false;
         for lit_cls in &jax.typed_literal_types {
@@ -1426,7 +1505,7 @@ impl<'py> Walk<'py> {
             }
         }
         if is_typed_lit {
-            return self.jax_array_leaf(value, at).map(Some);
+            return self.jax_array_leaf(value, at).map(|(leaf, _)| Some(leaf));
         }
         if value.is(&jax.layout_auto) {
             return self.alloc(NodeKind::LayoutAuto, b"").map(Some);
@@ -1570,6 +1649,10 @@ impl<'py> Walk<'py> {
         if value.is_instance(&jax.shaped_array_cls)? {
             let dtype = value.getattr("dtype")?;
             let dtype_name: String = dtype.getattr("name")?.extract()?;
+            let is_prng = jax
+                .issubdtype
+                .call1((&dtype, &jax.prng_key_dtype))?
+                .is_truthy()?;
             let (node, inserted) = self.intern(
                 value,
                 entry,
@@ -1584,6 +1667,14 @@ impl<'py> Walk<'py> {
                     self.child(value.getattr("memory_space")?, at, entry),
                     self.child(value.getattr("layout")?, at, entry),
                 ];
+                if is_prng {
+                    let impl_val = self.prng_impl_identity(&dtype)?;
+                    children.push(Child {
+                        item: Item::Value(impl_val),
+                        at: At::below(at, Step::Field(PyString::new(self.py, "dtype"))),
+                        entry: entry.clone(),
+                    });
+                }
                 if self.flags.placed {
                     let sharding = value.getattr("sharding")?;
                     let mesh = sharding.getattr("mesh")?;
